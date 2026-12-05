@@ -201,13 +201,14 @@
   <h3 class="mb-3 mt-8 text-sm font-semibold">Failing feeds</h3>
   <ul class="glass-card divide-y divide-white/10 px-3">
     {#each pageData.failingFeeds as feed (feed.id)}
+      {@const displayErrorCount = Math.max(1, Number(feed.error_count || 0))}
       <li class="flex items-center justify-between gap-3 py-3 text-sm">
         <div class="min-w-0 break-words">
           <a class="underline" href="/feeds/{feed.id}"
             >{feed.title || 'Untitled feed'}</a
           >
           <p class="text-error-300">
-            {feed.error_count} failed {feed.error_count === 1
+            {displayErrorCount} failed {displayErrorCount === 1
               ? 'attempt'
               : 'attempts'}{feed.last_error ? ` · ${feed.last_error}` : ''}
           </p>

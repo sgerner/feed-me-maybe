@@ -55,11 +55,18 @@ export class PublisherFetchError extends Error {
 }
 
 type PublisherDiagnosticsStore = {
+  now?: number | (() => number);
   failure: PublisherFetchFailure | null;
 };
 
 const publisherDiagnosticsStorage =
   new AsyncLocalStorage<PublisherDiagnosticsStore>();
+
+export function getPublisherDiagnosticsNow(): number {
+  const store = publisherDiagnosticsStorage.getStore();
+  if (!store || store.now === undefined) return Date.now();
+  return typeof store.now === 'function' ? store.now() : store.now;
+}
 
 export function recordPublisherFailure(failure: PublisherFetchFailure): void {
   const store = publisherDiagnosticsStorage.getStore();
@@ -70,8 +77,12 @@ export function recordPublisherFailure(failure: PublisherFetchFailure): void {
 
 export async function capturePublisherFetchFailure<T>(
   fn: () => Promise<T>,
+  options: { now?: number | (() => number) } = {},
 ): Promise<{ value: T; failure: PublisherFetchFailure | null }> {
-  const store: PublisherDiagnosticsStore = { failure: null };
+  const store: PublisherDiagnosticsStore = {
+    now: options.now,
+    failure: null,
+  };
   const value = await publisherDiagnosticsStorage.run(store, fn);
   return { value, failure: store.failure };
 }

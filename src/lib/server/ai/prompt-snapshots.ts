@@ -3,9 +3,11 @@ import type Database from 'better-sqlite3';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   normalizeArticlePromptInput,
+  normalizeArticleRankingInput,
   type NormalizedArticlePromptInput,
   type NormalizedArticleRankingInput,
   type PromptEquivalenceInput,
+  type RankingEquivalenceInput,
 } from './prompts';
 
 export const AI_PROMPT_SNAPSHOTS_SETTING = 'ai_prompt_snapshots';
@@ -204,6 +206,70 @@ export function recordPromptSnapshot(
     ...(scopeKey ? { s: scopeKey } : {}),
   });
   persistStore(db, entries, now);
+}
+
+/**
+ * Update an existing tracked snapshot's prompt hash when feed reconciliation
+ * intentionally updates `articles.summary` for live aggregator/comment churn
+ * without invalidating ready AI metadata (`ignoreSummaryChurn`).
+ */
+export function refreshTrackedPromptSnapshotForIgnoredChurn(
+  db: Database.Database,
+  articleId: string,
+  input: PromptEquivalenceInput,
+  now = Date.now(),
+): void {
+  const entries = getHydratedStore(db);
+  const existing = entries.get(articleId);
+  if (!existing) return;
+  const nextPromptHash = hashPromptEquivalenceInput(input);
+  if (existing.p === nextPromptHash) return;
+  entries.set(articleId, {
+    ...existing,
+    p: nextPromptHash,
+  });
+  persistStore(db, entries, now);
+}
+
+/**
+ * Refresh an existing tracked snapshot's prompt and/or ranking hash when feed
+ * ingestion mutates live aggregator/comment summary text that `ignoreSummaryChurn`
+ * classifies as equivalent to the already-analyzed article body.
+ */
+export function refreshTrackedPromptSnapshotForEquivalentChurn(
+  db: Database.Database,
+  articleId: string,
+  options: {
+    metadataId: string;
+    createdAt: number;
+    promptInput?: PromptEquivalenceInput;
+    rankingInput?: RankingEquivalenceInput;
+  },
+  now = Date.now(),
+): boolean {
+  const entries = getHydratedStore(db);
+  const entry = entries.get(articleId);
+  if (!entry) return false;
+  if (entry.m !== options.metadataId || entry.c !== options.createdAt) {
+    return false;
+  }
+
+  const nextPromptHash = options.promptInput
+    ? hashPromptEquivalenceInput(options.promptInput)
+    : entry.p;
+  const nextRankingHash = options.rankingInput
+    ? hashNormalizedRankingInput(
+        normalizeArticleRankingInput(options.rankingInput),
+      )
+    : entry.k;
+  if (nextPromptHash === entry.p && nextRankingHash === entry.k) {
+    return false;
+  }
+
+  entry.p = nextPromptHash;
+  entry.k = nextRankingHash;
+  persistStore(db, entries, now);
+  return true;
 }
 
 export function readPersistedPromptSnapshotForRow(

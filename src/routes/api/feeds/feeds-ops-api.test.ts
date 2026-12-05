@@ -409,6 +409,112 @@ describe('feed settings, refresh, and batch APIs', () => {
     ).toBeUndefined();
   });
 
+  it('supports batch retry and refresh for active feeds while honoring Retry-After and counting only paused feeds on enable', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { getJob } = await import('#lib/server/feed/job-queue.ts');
+    const { POST } = await import('./batch/+server');
+    const db = getDb();
+    const now = Date.now();
+    const retryAfterDeadline = now + 180_000;
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, enabled, error_count, last_error, last_fetch_status, created_at, updated_at)
+       VALUES ('active-backoff', 'https://backoff.example/rss', 1, 3, 'HTTP 503', 'error', ?, ?),
+              ('active-ratelimit', 'https://ratelimit.example/rss', 1, 2, 'HTTP 429', 'error', ?, ?),
+              ('paused-err', 'https://paused-err.example/rss', 0, 4, 'Paused timeout', 'error', ?, ?)`,
+    ).run(now, now, now, now, now, now);
+
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, scheduled_at, created_at)
+       VALUES ('job-backoff', 'feed_fetch', 'queued', ?, '{}', 'HTTP 503', 2, 4, ?, ?),
+              ('job-ratelimit', 'feed_fetch', 'queued', ?, ?, 'HTTP 429', 1, 4, ?, ?)`,
+    ).run(
+      JSON.stringify({ feedId: 'active-backoff' }),
+      now + 120_000,
+      now,
+      JSON.stringify({ feedId: 'active-ratelimit' }),
+      JSON.stringify({ retryAt: retryAfterDeadline }),
+      retryAfterDeadline,
+      now,
+    );
+
+    const noopEnable = await POST(
+      requestEvent('POST', {
+        feedIds: ['active-backoff', 'active-ratelimit'],
+        action: 'enable',
+      }),
+    );
+    expect(noopEnable.status).toBe(200);
+    expect(await noopEnable.json()).toEqual({
+      success: true,
+      action: 'enable',
+      updated: 0,
+    });
+    expect(pollerMocks.wakePoller).not.toHaveBeenCalled();
+    expect(
+      db
+        .prepare('SELECT error_count FROM feeds WHERE id = ?')
+        .get('active-backoff'),
+    ).toEqual({ error_count: 3 });
+
+    const retryRes = await POST(
+      requestEvent('POST', {
+        feedIds: ['active-backoff', 'active-ratelimit', 'paused-err'],
+        action: 'retry',
+      }),
+    );
+    expect(retryRes.status).toBe(200);
+    expect(await retryRes.json()).toMatchObject({
+      success: true,
+      action: 'retry',
+      updated: 2,
+      queued: 2,
+    });
+    expect(pollerMocks.wakePoller).toHaveBeenCalledTimes(1);
+
+    expect(
+      db
+        .prepare(
+          'SELECT enabled, error_count, last_error, last_fetch_status FROM feeds WHERE id = ?',
+        )
+        .get('active-backoff'),
+    ).toEqual({
+      enabled: 1,
+      error_count: 0,
+      last_error: null,
+      last_fetch_status: 'never',
+    });
+    expect(
+      db
+        .prepare('SELECT enabled, error_count FROM feeds WHERE id = ?')
+        .get('paused-err'),
+    ).toEqual({ enabled: 0, error_count: 4 });
+
+    const backoffJob = getJob('job-backoff')!;
+    expect(backoffJob.status).toBe('queued');
+    expect(backoffJob.attempts).toBe(0);
+    expect(backoffJob.scheduledAt).toBeLessThanOrEqual(Date.now());
+
+    const rateLimitJob = getJob('job-ratelimit')!;
+    expect(rateLimitJob.status).toBe('queued');
+    expect(rateLimitJob.attempts).toBe(0);
+    expect(rateLimitJob.scheduledAt).toBe(retryAfterDeadline);
+
+    const refreshRes = await POST(
+      requestEvent('POST', {
+        feedIds: ['active-backoff', 'paused-err'],
+        action: 'refresh',
+      }),
+    );
+    expect(refreshRes.status).toBe(200);
+    expect(await refreshRes.json()).toMatchObject({
+      success: true,
+      action: 'refresh',
+      updated: 1,
+      queued: 1,
+    });
+  });
+
   it('atomically renames and ungroups categories across active and paused feeds and preserves saved-search category references', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { createSavedSearch, listSavedSearches } =
@@ -2159,6 +2265,242 @@ describe('feed settings, refresh, and batch APIs', () => {
       attempts: 1,
       scheduledAt: retryAt,
     });
+  });
+
+  it('retires Retry-After-locked queued feed_fetch jobs on use_proxy change while preserving publisher Retry-After and waking ordinary backoff on batch enable', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { PATCH } = await import('./[id]/+server');
+    const { POST: batchPost } = await import('./batch/+server');
+    const db = getDb();
+    const now = Date.now();
+    const lockedUntil = now + 24 * 60 * 60 * 1000;
+
+    db.prepare(
+      "INSERT INTO feeds (id, url, enabled, use_proxy, error_count, last_error, last_fetch_status, created_at, updated_at) VALUES (?, ?, 1, 0, 1, 'HTTP error 429', 'error', ?, ?), (?, ?, 0, 0, 1, 'HTTP error 429', 'error', ?, ?), (?, ?, 0, 0, 2, 'HTTP error 503', 'error', ?, ?)",
+    ).run(
+      'feed-proxy-unlock',
+      'https://proxy-unlock.example/rss',
+      now,
+      now,
+      'feed-batch-preserve-429',
+      'https://batch-preserve-429.example/rss',
+      now,
+      now,
+      'feed-batch-wake-backoff',
+      'https://batch-wake-backoff.example/rss',
+      now,
+      now,
+    );
+
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, scheduled_at, created_at)
+       VALUES ('locked-proxy-job', 'feed_fetch', 'queued', ?, ?, 'HTTP error 429', 1, 4, ?, ?),
+              ('locked-batch-job', 'feed_fetch', 'queued', ?, ?, 'HTTP error 429', 2, 4, ?, ?),
+              ('backoff-batch-job', 'feed_fetch', 'queued', ?, '{}', 'HTTP error 503', 2, 4, ?, ?)`,
+    ).run(
+      JSON.stringify({ feedId: 'feed-proxy-unlock' }),
+      JSON.stringify({ retryAt: lockedUntil }),
+      lockedUntil,
+      now,
+      JSON.stringify({ feedId: 'feed-batch-preserve-429' }),
+      JSON.stringify({ retryAt: lockedUntil }),
+      lockedUntil,
+      now,
+      JSON.stringify({ feedId: 'feed-batch-wake-backoff' }),
+      now + 300_000,
+      now,
+    );
+
+    const patchRes = await PATCH(
+      requestEvent('PATCH', { use_proxy: true }, { id: 'feed-proxy-unlock' }),
+    );
+    expect(patchRes.status).toBe(200);
+
+    const oldProxyJob = db
+      .prepare('SELECT status, scheduled_at FROM jobs WHERE id = ?')
+      .get('locked-proxy-job') as {
+      status: string;
+      scheduled_at: number | null;
+    };
+    expect(oldProxyJob).toEqual({ status: 'completed', scheduled_at: null });
+
+    const newProxyJob = db
+      .prepare(
+        "SELECT id, attempts, scheduled_at FROM jobs WHERE type = 'feed_fetch' AND status = 'queued' AND json_extract(payload, '$.feedId') = 'feed-proxy-unlock'",
+      )
+      .get() as { id: string; attempts: number; scheduled_at: number };
+    expect(newProxyJob.id).not.toBe('locked-proxy-job');
+    expect(newProxyJob.attempts).toBe(0);
+    expect(newProxyJob.scheduled_at).toBeLessThanOrEqual(Date.now());
+
+    const batchRes = await batchPost(
+      requestEvent('POST', {
+        feedIds: ['feed-batch-preserve-429', 'feed-batch-wake-backoff'],
+        action: 'enable',
+      }),
+    );
+    expect(batchRes.status).toBe(200);
+
+    const preserved429Job = db
+      .prepare('SELECT status, attempts, scheduled_at FROM jobs WHERE id = ?')
+      .get('locked-batch-job') as {
+      status: string;
+      attempts: number;
+      scheduled_at: number;
+    };
+    expect(preserved429Job).toEqual({
+      status: 'queued',
+      attempts: 0,
+      scheduled_at: lockedUntil,
+    });
+
+    const wokenBackoffJob = db
+      .prepare('SELECT status, attempts, scheduled_at FROM jobs WHERE id = ?')
+      .get('backoff-batch-job') as {
+      status: string;
+      attempts: number;
+      scheduled_at: number;
+    };
+    expect(wokenBackoffJob.status).toBe('queued');
+    expect(wokenBackoffJob.attempts).toBe(0);
+    expect(wokenBackoffJob.scheduled_at).toBeLessThanOrEqual(Date.now());
+  });
+
+  it('blocks paused manual refresh, skips article commits and clears conditional headers on paused URL edits, and blocks paused live article ID fetches while keeping archive pagination', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { PATCH } = await import('./[id]/+server');
+    const { POST: refreshOne } = await import('./[id]/refresh/+server');
+    const { GET: getArticles } = await import('../articles/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, etag, last_modified_header, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?, ?, ?)',
+    ).run(
+      'feed-paused-lifecycle',
+      'https://paused-old.example/rss',
+      'Old Paused Feed',
+      '"old-etag"',
+      'Mon, 01 Jan 2026 00:00:00 GMT',
+      now,
+      now,
+    );
+    db.prepare(
+      'INSERT INTO articles (id, feed_id, url, title, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      'archived-art-1',
+      'feed-paused-lifecycle',
+      'https://paused-old.example/1',
+      'Historical Archived Post',
+      now,
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, scheduled_at, created_at)
+       VALUES ('paused-queued-fetch', 'feed_fetch', 'queued', ?, 1, 4, ?, ?)`,
+    ).run(
+      JSON.stringify({ feedId: 'feed-paused-lifecycle' }),
+      now + 30_000,
+      now,
+    );
+
+    // Pause feed -> deletes queued feed_fetch row
+    const pauseRes = await PATCH(
+      requestEvent(
+        'PATCH',
+        { enabled: false },
+        { id: 'feed-paused-lifecycle' },
+      ),
+    );
+    expect(pauseRes.status).toBe(200);
+    expect(
+      db.prepare("SELECT id FROM jobs WHERE id = 'paused-queued-fetch'").get(),
+    ).toBeUndefined();
+
+    // Refreshing paused feed returns 409, queues 0 jobs, calls fetchFeed 0 times
+    const refreshRes = await refreshOne(
+      requestEvent('POST', { force: true }, { id: 'feed-paused-lifecycle' }),
+    );
+    expect(refreshRes.status).toBe(409);
+    expect(await refreshRes.json()).toMatchObject({
+      queued: false,
+      skipped: true,
+      reason: 'feed_disabled',
+      job: null,
+    });
+    expect(fetcherMocks.fetchFeed).not.toHaveBeenCalled();
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE type = 'feed_fetch' AND json_extract(payload, '$.feedId') = 'feed-paused-lifecycle'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(0);
+
+    // Editing URL on paused feed updates metadata, clears etag/last_modified_header, and inserts 0 new articles
+    fetcherMocks.fetchFeed.mockResolvedValueOnce({
+      success: true,
+      subscriptionUrl: 'https://paused-new.example/feed.xml',
+      title: 'Updated Paused Title',
+      description: 'Updated Paused Desc',
+      link: 'https://paused-new.example',
+      etag: '"new-etag"',
+      lastModified: 'Tue, 02 Jan 2026 00:00:00 GMT',
+      items: [
+        {
+          guid: 'live-leak-1',
+          url: 'https://paused-new.example/leak',
+          title: 'Should Not Insert While Paused',
+          categories: [],
+        },
+      ],
+    });
+
+    const editPausedUrl = await PATCH(
+      requestEvent(
+        'PATCH',
+        { url: 'https://paused-new.example/feed.xml' },
+        { id: 'feed-paused-lifecycle' },
+      ),
+    );
+    expect(editPausedUrl.status).toBe(200);
+    const editedFeed = (await editPausedUrl.json()).feed;
+    expect(editedFeed).toMatchObject({
+      url: 'https://paused-new.example/feed.xml',
+      title: 'Updated Paused Title',
+      description: 'Updated Paused Desc',
+      enabled: 0,
+      etag: null,
+      last_modified_header: null,
+    });
+    expect(
+      db
+        .prepare('SELECT id FROM articles WHERE feed_id = ?')
+        .pluck()
+        .all('feed-paused-lifecycle'),
+    ).toEqual(['archived-art-1']);
+
+    // Live SSE ID lookup (isArticleIdRequest) requires f.enabled = 1 -> returns []
+    const liveIdRes = await getArticles({
+      locals: { sessionId: 'session-1' },
+      url: new URL(
+        'http://localhost/api/articles?feedId=feed-paused-lifecycle&id=archived-art-1',
+      ),
+    } as never);
+    expect((await liveIdRes.json()).articles).toEqual([]);
+
+    // Historical archive pagination (without id) still returns archived articles for paused feed
+    const archiveRes = await getArticles({
+      locals: { sessionId: 'session-1' },
+      url: new URL(
+        'http://localhost/api/articles?feedId=feed-paused-lifecycle',
+      ),
+    } as never);
+    expect((await archiveRes.json()).articles).toMatchObject([
+      { id: 'archived-art-1', title: 'Historical Archived Post' },
+    ]);
   });
 
   it('requires explicit reauthorization after a cross-origin permanent redirect while preserving masked settings and excluding secrets from OPML export', async () => {

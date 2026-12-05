@@ -7,13 +7,11 @@ import {
   hasArticleAnalysisText,
 } from '#lib/server/ai/prompts.ts';
 import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
-import {
-  fetchPublisherArticle,
-  isCloudflareChallenge,
-  isGarbageContent,
-  type PublisherArticleRequestOptions,
-  type PublisherArticleResult,
-  type PublisherFetchFailure,
+import * as archiveModule from '#lib/server/archive.ts';
+import type {
+  PublisherArticleRequestOptions,
+  PublisherArticleResult,
+  PublisherFetchFailure,
 } from '#lib/server/archive.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
@@ -114,10 +112,11 @@ export type ArticleCrawlOutcome =
       status: 'failed';
       upgraded: false;
       error: string;
-      retryable?: boolean;
+      retryable: boolean;
       retryAt?: number;
       httpStatus?: number;
       ssrfBlocked?: boolean;
+      failureReason?: PublisherFetchFailure['reason'];
     };
 
 export type ArticleCrawlRow = {
@@ -139,6 +138,7 @@ export type ArticleCrawlRow = {
   thumbs_down: number | null;
   thumbs_up: number | null;
   cleared_at: number | null;
+  jev_score: number | null;
   feed_enabled: number | null;
   feed_url: string;
   feed_use_proxy: number | null;
@@ -150,6 +150,7 @@ export type ArticleCrawlRow = {
   feed_user_agent: string | null;
   feed_remove_selector: string | null;
   ai_analysis_status: string | null;
+  ai_processed_at: number | null;
   ai_summary: string | null;
 };
 
@@ -164,9 +165,12 @@ export function hasNonEmptyArticleBody(content: unknown): boolean {
   const raw = typeof content === 'string' ? content : '';
   if (!raw.trim()) return false;
   if (stripHtml(raw).length > 0) {
-    return !isGarbageContent(raw);
+    return !archiveModule.isGarbageContent(raw);
   }
-  return RICH_MEDIA_BODY_TAG_RE.test(raw) && !isCloudflareChallenge(raw);
+  return (
+    RICH_MEDIA_BODY_TAG_RE.test(raw) &&
+    !archiveModule.isCloudflareChallenge(raw)
+  );
 }
 
 export function hasArticleBodyOriginColumn(db = getDb()): boolean {
@@ -270,7 +274,7 @@ export function getArticleCrawlRow(
                a.categories, a.summary, a.content,
                ${bodyOriginExpr},
                a.image_url, a.read, a.saved, a.hidden, a.rejected, a.thumbs_down,
-               a.thumbs_up, a.cleared_at,
+               a.thumbs_up, a.cleared_at, a.jev_score,
                f.url AS feed_url,
                f.enabled AS feed_enabled,
                f.use_proxy AS feed_use_proxy,
@@ -282,6 +286,7 @@ export function getArticleCrawlRow(
                f.cookie_header AS feed_cookie_header,
                f.user_agent AS feed_user_agent,
                am.analysis_status AS ai_analysis_status,
+               am.processed_at AS ai_processed_at,
                am.summary AS ai_summary
         FROM articles a
         JOIN feeds f ON f.id = a.feed_id
@@ -482,6 +487,7 @@ async function fetchArticlePublisherWithDiagnostics(
     ArticleCrawlRow,
     'url' | 'external_url' | 'feed_use_proxy' | 'feed_css_selector'
   > & { feed_id?: string | null; feed_remove_selector?: string | null },
+  options: { now?: number | (() => number) } = {},
 ): Promise<{
   extracted: PublisherArticleResult | null;
   failure: PublisherFetchFailure | null;
@@ -506,36 +512,69 @@ async function fetchArticlePublisherWithDiagnostics(
       : undefined;
   const cssSelector = row.feed_css_selector?.trim() || undefined;
   const removeSelector = row.feed_remove_selector?.trim() || undefined;
-  try {
-    const value = auth.options
-      ? await fetchPublisherArticle(targetUrl, proxyBaseUrl, cssSelector, {
-          ...auth.options,
-          ...(removeSelector ? { removeSelector } : {}),
-        })
+  const invokePublisherFetch = () =>
+    auth.options
+      ? archiveModule.fetchPublisherArticle(
+          targetUrl,
+          proxyBaseUrl,
+          cssSelector,
+          {
+            ...auth.options,
+            ...(removeSelector ? { removeSelector } : {}),
+          },
+        )
       : removeSelector
-        ? await fetchPublisherArticle(
+        ? archiveModule.fetchPublisherArticle(
             targetUrl,
             proxyBaseUrl,
             cssSelector,
             removeSelector,
           )
-        : await fetchPublisherArticle(targetUrl, proxyBaseUrl, cssSelector);
+        : archiveModule.fetchPublisherArticle(
+            targetUrl,
+            proxyBaseUrl,
+            cssSelector,
+          );
+
+  try {
+    const { value, failure: diagFailure } =
+      'withPublisherFetchDiagnostics' in archiveModule &&
+      typeof archiveModule.withPublisherFetchDiagnostics === 'function'
+        ? await archiveModule.withPublisherFetchDiagnostics(
+            invokePublisherFetch,
+            options,
+          )
+        : {
+            value: await invokePublisherFetch(),
+            failure: undefined,
+          };
     if (value && !value.content?.trim()) {
-      const retryable = Boolean(value.retryable);
+      const retryable = Boolean(value.retryable ?? diagFailure?.retryable);
+      const httpStatus = value.httpStatus ?? diagFailure?.httpStatus;
+      const retryAt = value.retryAt ?? diagFailure?.retryAt;
+      const ssrfBlocked = value.ssrfBlocked ?? diagFailure?.ssrfBlocked;
+      const reason = diagFailure?.reason;
       return {
         extracted: null,
         failure: {
-          error: value.error || 'Failed to extract full text from publisher',
+          error:
+            value.error ||
+            diagFailure?.error ||
+            'Failed to extract full text from publisher',
           retryable,
           permanent: !retryable,
-          ...(value.httpStatus !== undefined
-            ? { httpStatus: value.httpStatus }
-            : {}),
-          ...(value.retryAt !== undefined ? { retryAt: value.retryAt } : {}),
-          ...(value.ssrfBlocked ? { ssrfBlocked: true } : {}),
+          ...(httpStatus !== undefined ? { httpStatus } : {}),
+          ...(retryAt !== undefined ? { retryAt } : {}),
+          ...(ssrfBlocked ? { ssrfBlocked: true } : {}),
+          ...(reason ? { reason } : {}),
         },
       };
     }
+
+    if (!value) {
+      return { extracted: null, failure: diagFailure ?? null };
+    }
+
     return { extracted: value, failure: null };
   } catch (err) {
     const retryableFromObj =
@@ -633,6 +672,7 @@ export function updateArticleExtractedContent(
     now?: number;
     clearJev?: boolean;
     deleteQueuedJevJobs?: boolean;
+    clearAiJobs?: boolean;
     expectedContent?: string | null;
     markReadyAiStale?: boolean;
   },
@@ -692,8 +732,8 @@ export function updateArticleExtractedContent(
         DELETE FROM jobs
         WHERE type = 'jev_process'
           AND status != 'processing'
-          AND json_valid(payload) = 1
-          AND json_extract(payload, '$.articleId') = ?
+          AND CASE WHEN json_valid(payload) = 1
+                   THEN json_extract(payload, '$.articleId') END = ?
       `,
     ).run(articleId);
   } else if (options.clearJev) {
@@ -701,9 +741,21 @@ export function updateArticleExtractedContent(
       `
         DELETE FROM jobs
         WHERE type = 'jev_process'
-        AND status != 'processing'
-        AND json_valid(payload) = 1
-        AND json_extract(payload, '$.articleId') = ?
+          AND status != 'processing'
+          AND CASE WHEN json_valid(payload) = 1
+                   THEN json_extract(payload, '$.articleId') END = ?
+      `,
+    ).run(articleId);
+  }
+
+  if (options.clearAiJobs) {
+    db.prepare(
+      `
+        DELETE FROM jobs
+        WHERE type = 'ai_process'
+          AND status IN ('completed', 'failed')
+          AND CASE WHEN json_valid(payload) = 1
+                   THEN json_extract(payload, '$.articleId') END = ?
       `,
     ).run(articleId);
   }
@@ -1166,16 +1218,19 @@ export async function crawlAndSaveArticleFullText(
     forceOverwrite?: boolean;
     /** Whether to emit SSE `article_updated` on upgrade/unchanged (defaults to true). */
     broadcast?: boolean;
-    now?: number;
+    now?: number | (() => number);
   } = {},
 ): Promise<ArticleCrawlOutcome> {
   const db = getDb();
-  const commitNow = options.now ?? Date.now();
+  const initialNow =
+    typeof options.now === 'function'
+      ? options.now()
+      : (options.now ?? Date.now());
   const initial = getArticleCrawlRow(articleId, db);
   const initialSkip = getCrawlSkipOutcome(initial, options);
   if (initialSkip || !initial) {
     if (initial) {
-      queueFallbackScoringAfterTerminalCrawl(articleId, { now: commitNow });
+      queueFallbackScoringAfterTerminalCrawl(articleId, { now: initialNow });
       if (options.broadcast !== false) {
         broadcastArticleUpdated({
           articleId,
@@ -1203,8 +1258,10 @@ export async function crawlAndSaveArticleFullText(
     };
   }
 
-  const { extracted, failure } =
-    await fetchArticlePublisherWithDiagnostics(initial);
+  const { extracted, failure } = await fetchArticlePublisherWithDiagnostics(
+    initial,
+    { now: options.now },
+  );
   if (!extracted || !extracted.content?.trim()) {
     const retryable = Boolean(extracted?.retryable ?? failure?.retryable);
     const retryAt = extracted?.retryAt ?? failure?.retryAt;
@@ -1221,10 +1278,15 @@ export async function crawlAndSaveArticleFullText(
       ...(retryAt !== undefined ? { retryAt } : {}),
       ...(httpStatus !== undefined ? { httpStatus } : {}),
       ...(ssrfBlocked ? { ssrfBlocked: true } : {}),
+      ...(failure?.reason ? { failureReason: failure.reason } : {}),
     };
   }
 
   const selectorMatched = Boolean(extracted.selectorMatched);
+  const commitNow =
+    typeof options.now === 'function'
+      ? options.now()
+      : (options.now ?? Date.now());
   const source: ContentUpgradeSource =
     options.source ?? (options.interactive ? 'app_open' : 'background_crawl');
   const upgraded = applyArticleContentUpgrade(articleId, {

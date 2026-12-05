@@ -1928,6 +1928,7 @@ export function applyPreferenceModelToArticle(
 }
 
 export type ApplyPreferenceModelBatchOptions = {
+  unreadOnlyAutoHide?: boolean;
   db?: Database.Database;
   now?: number;
   skipHeuristicUpdate?: boolean;
@@ -1958,7 +1959,13 @@ export function applyPreferenceModelToArticles(
   const { rows, preferenceStates } = scoreArticlesBatch(uniqueIds, db, now);
   if (!rows.length) return new Set();
 
-  return autoHideScoredArticlesBatch(rows, preferenceStates, db, now);
+  return autoHideScoredArticlesBatch(
+    rows,
+    preferenceStates,
+    db,
+    now,
+    options.unreadOnlyAutoHide !== false,
+  );
 }
 
 /**
@@ -2008,7 +2015,7 @@ export function reconcileFeedArticlesPreferences(
         WHERE a.feed_id IN (SELECT value FROM json_each(?))
           AND f.enabled = 1
           AND a.cleared_at IS NULL
-          AND COALESCE(a.hidden, 0) = 0
+          AND (COALESCE(a.hidden, 0) = 0 OR COALESCE(a.saved, 0) = 1)
           AND COALESCE(a.rejected, 0) = 0
           AND COALESCE(a.thumbs_down, 0) = 0
       `,
@@ -3109,12 +3116,13 @@ function autoHideScoredArticlesBatch(
   preferenceStates: Map<string, PreferenceState>,
   db: Database.Database,
   now: number,
+  unreadOnly = true,
 ): Set<string> {
   const hiddenIds = new Set<string>();
   const autoHideCandidates: string[] = [];
   for (const row of rows) {
     if (
-      row.read ||
+      (unreadOnly && row.read) ||
       row.saved ||
       row.hidden ||
       row.rejected ||

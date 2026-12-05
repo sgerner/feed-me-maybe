@@ -173,6 +173,12 @@ export const POST: RequestHandler = async ({ request, locals }) => {
 
     getProviderCooldown(AI_PROCESS_JOB_TYPE, db, retryNow);
     let queued = 0;
+    const clearFailedAiJobs = db.prepare(
+      `DELETE FROM jobs
+       WHERE type = 'ai_process' AND status = 'failed'
+         AND CASE WHEN json_valid(payload) = 1
+                  THEN json_extract(payload, '$.articleId') END = ?`,
+    );
     for (const article of candidates) {
       const interactive =
         hasInteractiveCrawlUpgrade(article.article_id, db) ||
@@ -180,6 +186,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       if (!canAnalyzeExistingArticle(article.article_id, { interactive, db })) {
         continue;
       }
+      clearFailedAiJobs.run(article.article_id);
       const isHiddenUnsaved = Boolean(article.hidden) && !article.saved;
       if (
         !enqueueAiProcess(article.article_id, {
@@ -245,8 +252,8 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     })();
     if (enabled) {
       enqueueAiBackfill({ now, limit: 25 });
-      wakePoller();
     }
+    wakePoller();
     return Response.json({ success: true, aiEnabled: enabled });
   }
 
@@ -260,6 +267,18 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     const db = getDb();
     const now = Date.now();
     db.transaction(() => {
+      const currentActive = db
+        .prepare(
+          'SELECT provider_id, model_id FROM provider_configs WHERE enabled = 1 ORDER BY updated_at DESC, id DESC LIMIT 1',
+        )
+        .get() as { provider_id: string; model_id: string } | undefined;
+      if (currentActive) {
+        db.prepare(
+          `INSERT INTO app_settings (key, value, updated_at)
+           VALUES ('ai_last_configured_model', ?, ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+        ).run(`${currentActive.provider_id}\n${currentActive.model_id}`, now);
+      }
       const deleted = db.prepare('DELETE FROM provider_configs').run();
       clearPersistedPromptSnapshots(db);
       if (deleted.changes > 0) {
@@ -270,6 +289,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
         ).run();
       }
     })();
+    wakePoller();
     return Response.json({ success: true, cleared: true });
   }
 
@@ -450,6 +470,20 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       .map(([key, value]) => [key, String(value).trim()]),
   );
 
+  const lastConfiguredModelRow = db
+    .prepare(
+      "SELECT value FROM app_settings WHERE key = 'ai_last_configured_model'",
+    )
+    .get() as { value: string } | undefined;
+  const previousModelKey = previousActive
+    ? `${previousActive.provider_id}\n${previousActive.model_id}`
+    : typeof lastConfiguredModelRow?.value === 'string'
+      ? lastConfiguredModelRow.value
+      : null;
+  const nextModelKey = `${providerIdValue}\n${modelIdValue}`;
+  const modelChanged =
+    previousModelKey !== null && previousModelKey !== nextModelKey;
+
   const existingCredentials = decryptProviderCredentials(
     existing?.api_key_encrypted,
     existing?.api_key_nonce,
@@ -543,12 +577,77 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     db.prepare(
       'DELETE FROM provider_configs WHERE provider_id = ? AND id != ?',
     ).run(providerIdValue, activeId);
+    db.prepare(
+      `INSERT INTO app_settings (key, value, updated_at)
+       VALUES ('ai_last_configured_model', ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    ).run(nextModelKey, now);
 
     if (configChanged) {
       advanceAiConfigRevision(now, db);
     } else {
       db.prepare(
         "DELETE FROM app_settings WHERE key = 'provider_cooldown_ai_process'",
+      ).run();
+    }
+
+    if (modelChanged) {
+      db.prepare(
+        `UPDATE article_ai_metadata
+         SET analysis_status = 'pending', analysis_error = '', processed_at = NULL
+         WHERE analysis_status IN ('failed', 'skipped')`,
+      ).run();
+      db.prepare(
+        "DELETE FROM jobs WHERE type = 'ai_process' AND status = 'failed'",
+      ).run();
+    } else if (
+      configChanged ||
+      Object.keys(safeConfig).length > 0 ||
+      (previousActive &&
+        (previousActive.custom_base_url ?? null) !== validatedBaseUrl)
+    ) {
+      db.prepare(
+        `UPDATE article_ai_metadata
+         SET analysis_status = 'pending', analysis_error = '', processed_at = NULL
+         WHERE analysis_status IN ('failed', 'skipped')
+           AND NOT (
+             analysis_status = 'failed'
+             AND (
+               lower(COALESCE(analysis_error, '')) LIKE '%truncat%'
+               OR lower(COALESCE(analysis_error, '')) LIKE '%output limit%'
+               OR lower(COALESCE(analysis_error, '')) LIKE '%token limit%'
+             )
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM jobs ai_trunc
+             WHERE ai_trunc.type = 'ai_process'
+               AND ai_trunc.status = 'failed'
+               AND CASE WHEN json_valid(ai_trunc.payload) = 1
+                        THEN json_extract(ai_trunc.payload, '$.articleId') END = +article_ai_metadata.article_id
+               AND (
+                 COALESCE(
+                   CASE WHEN json_valid(ai_trunc.result) = 1
+                        THEN json_extract(ai_trunc.result, '$.truncation') END,
+                   0
+                 ) = 1
+                 OR lower(COALESCE(ai_trunc.error_message, '')) LIKE '%truncat%'
+                 OR lower(COALESCE(ai_trunc.error_message, '')) LIKE '%output limit%'
+                 OR lower(COALESCE(ai_trunc.error_message, '')) LIKE '%token limit%'
+               )
+           )`,
+      ).run();
+      db.prepare(
+        `DELETE FROM jobs
+         WHERE type = 'ai_process'
+           AND status = 'failed'
+           AND COALESCE(
+             CASE WHEN json_valid(result) = 1
+                  THEN json_extract(result, '$.truncation') END,
+             0
+           ) != 1
+           AND lower(COALESCE(error_message, '')) NOT LIKE '%truncat%'
+           AND lower(COALESCE(error_message, '')) NOT LIKE '%output limit%'
+           AND lower(COALESCE(error_message, '')) NOT LIKE '%token limit%'`,
       ).run();
     }
   })();

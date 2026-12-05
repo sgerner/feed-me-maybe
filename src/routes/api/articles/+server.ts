@@ -169,9 +169,7 @@ export const GET: RequestHandler = async ({ locals, url }) => {
     });
   }
 
-  let whereClause = feedId
-    ? 'a.hidden = 0 AND a.thumbs_down = 0'
-    : 'f.enabled = 1 AND a.hidden = 0 AND a.thumbs_down = 0';
+  let whereClause = 'f.enabled = 1 AND a.hidden = 0 AND a.thumbs_down = 0';
   const params: unknown[] = [];
 
   const category = normalizeCategory(url.searchParams.get('category'));

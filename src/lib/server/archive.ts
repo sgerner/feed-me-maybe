@@ -4,7 +4,6 @@ import {
   MIN_CSS_SELECTOR_TEXT_LENGTH,
   MIN_EXTRACTED_ARTICLE_TEXT_LENGTH,
 } from '#lib/constants/article-extraction.ts';
-import { readRetryAt } from '#lib/server/feed/fetcher.ts';
 import {
   decodeHtmlEntities,
   findTagEnd,
@@ -19,6 +18,7 @@ import {
   stripHtmlComments,
   toAsciiLowerCase,
 } from '#lib/utils/format.ts';
+import * as fetcherModule from './feed/fetcher';
 import {
   BROWSER_USER_AGENT,
   MAX_HTML_RESPONSE_BYTES,
@@ -31,6 +31,7 @@ import { stripHtml } from './normalization';
 import {
   PublisherFetchError,
   capturePublisherFetchFailure,
+  getPublisherDiagnosticsNow,
   isRetryablePublisherHttpStatus,
   recordPublisherFailure,
   type PublisherFetchFailure,
@@ -190,30 +191,178 @@ type FetchPageResult =
       httpStatus?: number;
       retryAt?: number;
       ssrfBlocked?: boolean;
+      reason?: PublisherFetchFailureReason;
       cause?: unknown;
     };
 
+function getErrorCode(value: unknown): string {
+  if (!value || typeof value !== 'object') return '';
+  const code = (value as { code?: unknown }).code;
+  return typeof code === 'string' ? code : '';
+}
+
+function isTimeoutOrAbortError(error: unknown): boolean {
+  const candidates = [
+    error,
+    error instanceof Error ? error.cause : undefined,
+  ].filter(Boolean);
+  for (const item of candidates) {
+    const name = item instanceof Error ? item.name : '';
+    if (name === 'TimeoutError' || name === 'AbortError') return true;
+    const code = getErrorCode(item).toUpperCase();
+    if (
+      code === 'ETIMEDOUT' ||
+      code === 'ESOCKETTIMEDOUT' ||
+      code === 'UND_ERR_CONNECT_TIMEOUT' ||
+      code === 'UND_ERR_HEADERS_TIMEOUT' ||
+      code === 'UND_ERR_BODY_TIMEOUT'
+    ) {
+      return true;
+    }
+    const msg = item instanceof Error ? item.message : String(item);
+    if (/\b(?:timed?\s*out|timeout|aborted)\b/i.test(msg)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function classifyPublisherFetchException(
+  error: unknown,
+): PublisherFetchFailure {
+  if (error instanceof PublisherFetchError) {
+    const retryable = error.retryable;
+    return {
+      error: error.message || 'Publisher request failed',
+      retryable,
+      permanent: !retryable,
+      ...(error.httpStatus !== undefined
+        ? { httpStatus: error.httpStatus }
+        : {}),
+      ...(error.retryAt !== undefined ? { retryAt: error.retryAt } : {}),
+      ...(error.ssrfBlocked ? { ssrfBlocked: true } : {}),
+      reason: error.ssrfBlocked
+        ? 'blocked_fetch'
+        : error.httpStatus !== undefined
+          ? 'http_error'
+          : 'network_error',
+      cause: error,
+    };
+  }
+
+  const cause = error instanceof Error ? error.cause : undefined;
+  const safeFetchErr =
+    error instanceof SafeFetchError
+      ? error
+      : cause instanceof SafeFetchError
+        ? cause
+        : undefined;
+  if (safeFetchErr) {
+    if (safeFetchErr.code === 'dns_failure') {
+      return {
+        error: safeFetchErr.message || 'Unable to resolve remote host',
+        retryable: true,
+        permanent: false,
+        reason: 'dns_failure',
+        cause: error,
+      };
+    }
+    const ssrfBlocked =
+      safeFetchErr.code === 'private_network' ||
+      safeFetchErr.code === 'invalid_url' ||
+      safeFetchErr.code === 'unsafe_redirect';
+    return {
+      error: safeFetchErr.message || 'Blocked publisher fetch',
+      retryable: false,
+      permanent: true,
+      reason: 'blocked_fetch',
+      ...(ssrfBlocked ? { ssrfBlocked: true } : {}),
+      cause: error,
+    };
+  }
+
+  if (isTimeoutOrAbortError(error)) {
+    const message =
+      error instanceof Error && error.message
+        ? error.message
+        : 'Publisher request timed out';
+    return {
+      error: message,
+      retryable: true,
+      permanent: false,
+      reason: 'timeout',
+      cause: error,
+    };
+  }
+
+  const code = (getErrorCode(error) || getErrorCode(cause)).toUpperCase();
+  if (code === 'ENOTFOUND' || code === 'EAI_AGAIN' || code === 'EAI_FAIL') {
+    return {
+      error:
+        error instanceof Error && error.message
+          ? error.message
+          : 'Unable to resolve remote host',
+      retryable: true,
+      permanent: false,
+      reason: 'dns_failure',
+      cause: error,
+    };
+  }
+
+  return {
+    error:
+      error instanceof Error && error.message
+        ? error.message
+        : 'Publisher network request failed',
+    retryable: true,
+    permanent: false,
+    reason: 'network_error',
+    cause: error,
+  };
+}
+
+export async function withPublisherFetchDiagnostics<T>(
+  fn: () => Promise<T>,
+  options: { now?: number | (() => number) } = {},
+): Promise<{ value: T | null; failure?: PublisherFetchFailure }> {
+  let caughtError: unknown;
+  let hasError = false;
+  const { value, failure } = await capturePublisherFetchFailure(async () => {
+    try {
+      return await fn();
+    } catch (error) {
+      hasError = true;
+      caughtError = error;
+      return null;
+    }
+  }, options);
+  if (hasError) {
+    return {
+      value: null,
+      failure: failure ?? classifyPublisherFetchException(caughtError),
+    };
+  }
+  return { value, failure: failure ?? undefined };
+}
+
 function parseRetryAfterHeader(value: string | null): number | undefined {
-  if (typeof readRetryAt === 'function') {
-    return readRetryAt(value);
+  const now = getPublisherDiagnosticsNow();
+  if (
+    'readRetryAt' in fetcherModule &&
+    typeof fetcherModule.readRetryAt === 'function'
+  ) {
+    return fetcherModule.readRetryAt(value, now);
   }
   const trimmed = value?.trim();
   if (!trimmed) return undefined;
   const time = /^\d+$/.test(trimmed)
-    ? Date.now() + Number(trimmed) * 1000
+    ? now + Number(trimmed) * 1000
     : Date.parse(trimmed);
   return Number.isSafeInteger(time) ? time : undefined;
 }
 
 function isRetryableHttpStatus(status: number): boolean {
   return isRetryablePublisherHttpStatus(status);
-}
-
-function isRetryableFetchError(error: unknown): boolean {
-  if (error instanceof SafeFetchError) {
-    return error.code === 'dns_failure';
-  }
-  return true;
 }
 
 async function fetchPage(
@@ -228,6 +377,7 @@ async function fetchPage(
       ok: false,
       error: 'Aborted',
       retryable: true,
+      reason: 'timeout',
     };
   }
   try {
@@ -265,42 +415,21 @@ async function fetchPage(
         error,
         httpStatus: response.status,
         retryable,
+        reason: 'http_error',
         ...(retryAt !== undefined ? { retryAt } : {}),
       };
     }
     const html = await readResponseText(response, MAX_HTML_RESPONSE_BYTES);
     return { ok: true, url: finalUrl, html };
   } catch (err: unknown) {
-    const retryable = isRetryableFetchError(err);
-    const ssrfBlocked =
-      err instanceof SafeFetchError &&
-      (err.code === 'private_network' ||
-        err.code === 'invalid_url' ||
-        err.code === 'unsafe_redirect');
-    const isTimeout =
-      err instanceof Error &&
-      (err.name === 'TimeoutError' || err.name === 'AbortError');
-    const reason: PublisherFetchFailureReason = ssrfBlocked
-      ? 'blocked_fetch'
-      : err instanceof SafeFetchError && err.code === 'dns_failure'
-        ? 'dns_failure'
-        : isTimeout
-          ? 'timeout'
-          : 'network_error';
-    const error = err instanceof Error ? err.message : 'Network error';
-    recordPublisherFailure({
-      error,
-      retryable,
-      permanent: !retryable,
-      reason,
-      ...(ssrfBlocked ? { ssrfBlocked: true } : {}),
-      cause: err,
-    });
+    const classified = classifyPublisherFetchException(err);
+    recordPublisherFailure(classified);
     return {
       ok: false,
-      error,
-      retryable,
-      ...(ssrfBlocked ? { ssrfBlocked: true } : {}),
+      error: classified.error,
+      retryable: classified.retryable,
+      reason: classified.reason,
+      ...(classified.ssrfBlocked ? { ssrfBlocked: true } : {}),
       cause: err,
     };
   }
@@ -1684,6 +1813,7 @@ export async function fetchPublisherArticle(
       error: page.error,
       retryable: page.retryable,
       permanent: !page.retryable,
+      ...(page.reason ? { reason: page.reason } : {}),
       ...(page.httpStatus !== undefined
         ? { reason: 'http_error' as const, httpStatus: page.httpStatus }
         : {}),
@@ -1718,7 +1848,15 @@ export async function fetchPublisherArticle(
   }
 
   const domHtml = stripDoctypeDeclarations(page.html);
-  if (!domHtml.trim()) return null;
+  if (!domHtml.trim()) {
+    recordPublisherFailure({
+      error: 'Failed to extract full text from publisher',
+      retryable: false,
+      permanent: true,
+      reason: 'empty_extraction',
+    });
+    return null;
+  }
 
   let document: ParsedDocument;
   try {
@@ -1760,11 +1898,25 @@ export async function fetchPublisherArticle(
     document,
     page.url,
   );
-  if (
-    !readabilityParsed ||
-    !readabilityParsed.content.trim() ||
-    isGarbageContent(readabilityParsed.content)
-  ) {
+  if (!readabilityParsed || !readabilityParsed.content.trim()) {
+    recordPublisherFailure({
+      error: 'Failed to extract full text from publisher',
+      retryable: false,
+      permanent: true,
+      reason: 'empty_extraction',
+    });
+    return null;
+  }
+  if (isCloudflareChallenge(readabilityParsed.content)) {
+    recordPublisherFailure({
+      error: 'Publisher returned a bot challenge page',
+      retryable: false,
+      permanent: true,
+      reason: 'challenge',
+    });
+    return null;
+  }
+  if (isGarbageContent(readabilityParsed.content)) {
     recordPublisherFailure({
       error: 'Failed to extract full text from publisher',
       retryable: false,
@@ -1782,22 +1934,34 @@ export async function fetchPublisherArticle(
   };
 }
 
+export async function fetchPublisherArticleDetailed(
+  url: string,
+  proxyBaseUrl?: string,
+  cssSelector?: string | null,
+  options: { now?: number | (() => number) } = {},
+) {
+  const { value, failure } = await withPublisherFetchDiagnostics(
+    () => fetchPublisherArticle(url, proxyBaseUrl, cssSelector),
+    options,
+  );
+  const article = value && value.content?.trim() ? value : null;
+  return { article, failure };
+}
+
 function extractWithFallbackFromLower(
   cleanedHtml: string,
   lowerHtml: string,
   pageUrl: string,
   fallbackTitle: string,
+  imageUrl: string | undefined,
   originalUrl?: string,
-  precomputedImageUrl?: string,
+  cachedTitle?: string,
 ): { title: string; content: string; imageUrl?: string } | null {
-  const title = extractTitleFromLower(cleanedHtml, lowerHtml, fallbackTitle);
-  const imageUrl =
-    precomputedImageUrl !== undefined
-      ? precomputedImageUrl
-      : extractImageFromLower(cleanedHtml, lowerHtml, pageUrl);
   const extractedHtml = extractCandidateHtmlFromLower(cleanedHtml, lowerHtml);
   const content = normalizeContent(extractedHtml, pageUrl, originalUrl);
   if (!content.trim()) return null;
+  const title =
+    cachedTitle ?? extractTitleFromLower(cleanedHtml, lowerHtml, fallbackTitle);
   return { title, content, imageUrl };
 }
 
@@ -1893,8 +2057,8 @@ function extractFromSnapshotPage(
     lowerHtml,
     pageUrl,
     fallbackTitle,
-    originalUrl,
     imageUrl,
+    originalUrl,
   );
   if (fallback && !isGarbageContent(fallback.content)) {
     return {
