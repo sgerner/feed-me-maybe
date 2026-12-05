@@ -213,27 +213,89 @@ describe('ranking freshness after explicit feedback', () => {
     ).toEqual({ n: 1 });
   });
 
-  it('drains local refresh work when the ranking provider key is missing', async () => {
-    await article('missing-key-refresh');
+  it('drains local refresh work and preserves existing external ranking scores when no ranking provider is configured', async () => {
+    await article('missing-key-refresh', { score: 0.85 });
+    await article('provider-none-refresh', { score: 0.75 });
     process.env.JEV_API_KEY = '';
     process.env.TYPESAFE_API_KEY = '';
     const { getDb } = await import('#lib/server/db/index.ts');
     const { markArticleForRankingRefresh, flushRankingRefreshQueue } =
       await import('./ranking-freshness');
     const { getNextQueuedJobAt } = await import('./feed/job-queue');
+    const db = getDb();
     const now = Date.now();
+
+    db.prepare(
+      'UPDATE articles SET jev_processed_at = ?, combined_score = 73 WHERE id = ?',
+    ).run(now - 5_000, 'missing-key-refresh');
 
     markArticleForRankingRefresh('missing-key-refresh', 1, now);
 
     expect(getNextQueuedJobAt()).toBeLessThanOrEqual(Date.now());
     await flushRankingRefreshQueue(now + 1);
     expect(
-      getDb()
+      db
         .prepare(
           'SELECT article_id FROM ranking_refresh_queue WHERE article_id = ?',
         )
         .get('missing-key-refresh'),
     ).toBeUndefined();
+    expect(
+      db
+        .prepare(
+          'SELECT jev_score, jev_processed_at, combined_score FROM articles WHERE id = ?',
+        )
+        .get('missing-key-refresh'),
+    ).toEqual({
+      jev_score: 0.85,
+      jev_processed_at: now - 5_000,
+      combined_score: 75,
+    });
+
+    // Also preserve external scores when JEV_API_KEY exists but active ranking_provider ('subq') has no API key configured
+    process.env.JEV_API_KEY = 'test-jev-key';
+    process.env.SUBQ_API_KEY = '';
+    try {
+      db.prepare(
+        "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ranking_provider', 'subq', ?)",
+      ).run(now);
+      db.prepare(
+        'UPDATE articles SET saved = 1, jev_processed_at = ?, combined_score = 65 WHERE id = ?',
+      ).run(now - 3_000, 'provider-none-refresh');
+
+      markArticleForRankingRefresh('provider-none-refresh', 2, now);
+      await flushRankingRefreshQueue(now + 2);
+
+      expect(
+        db
+          .prepare(
+            'SELECT article_id FROM ranking_refresh_queue WHERE article_id = ?',
+          )
+          .get('provider-none-refresh'),
+      ).toBeUndefined();
+      expect(
+        db
+          .prepare(
+            'SELECT jev_score, jev_processed_at, heuristic_score, combined_score FROM articles WHERE id = ?',
+          )
+          .get('provider-none-refresh'),
+      ).toEqual({
+        jev_score: 0.75,
+        jev_processed_at: now - 3_000,
+        heuristic_score: 60,
+        combined_score: 70,
+      });
+      expect(
+        db
+          .prepare("SELECT COUNT(*) FROM jobs WHERE type = 'jev_process'")
+          .pluck()
+          .get(),
+      ).toBe(0);
+    } finally {
+      db.prepare(
+        "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ranking_provider', 'jev', ?)",
+      ).run(now);
+    }
   });
 
   it('removes orphaned refresh rows before selecting due work', async () => {

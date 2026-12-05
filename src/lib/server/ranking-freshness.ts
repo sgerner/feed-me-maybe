@@ -843,7 +843,9 @@ export async function flushRankingRefreshQueue(
           { requested_revision: number } | undefined;
         if (!current || Number(current.requested_revision) !== revision)
           return false;
-        clearJevScoreStmt.run(row.article_id);
+        if (rankingProviderConfigured) {
+          clearJevScoreStmt.run(row.article_id);
+        }
         updateHeuristicScore(row.article_id);
         updateHeuristicRevisionStmt.run(revision, row.article_id, revision);
         return true;
