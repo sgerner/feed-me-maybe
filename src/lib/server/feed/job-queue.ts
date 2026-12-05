@@ -126,7 +126,6 @@ export function getArticleCrawlJobCooldownUntil(
   }
   return null;
 }
-
 export type CrawlExtractionSettings = {
   cssSelector: string;
   useProxy: boolean;
@@ -2191,7 +2190,12 @@ export function queueFallbackScoringAfterTerminalCrawl(
   if (aiConfigured && hasArticleAnalysisText(row.summary, row.content)) {
     const interactive =
       Boolean(options.interactive) || hasInteractiveCrawlUpgrade(articleId, db);
-    if (canAnalyzeExistingArticle(articleId, { interactive, db })) {
+    const skipOrdinaryReadArchive =
+      !interactive && Boolean(row.read) && !row.saved && !row.hidden;
+    if (
+      !skipOrdinaryReadArchive &&
+      canAnalyzeExistingArticle(articleId, { interactive, db })
+    ) {
       const needsAi = db
         .prepare(
           `
@@ -3473,7 +3477,7 @@ export function settleArticleCrawlJob(
     cssSelector: feedMeta?.css_selector,
     useProxy: feedMeta?.use_proxy,
   });
-  const effectiveFeedId = options.feedId ?? feedMeta?.feed_id;
+  const effectiveFeedId = options.feedId || feedMeta?.feed_id;
   const payloadObj: ArticleCrawlJobPayload = {
     articleId,
     ...(effectiveFeedId ? { feedId: effectiveFeedId } : {}),
@@ -3483,6 +3487,7 @@ export function settleArticleCrawlJob(
   const serializedPayload = JSON.stringify(payloadObj);
 
   let settledQueuedJob = false;
+  let queuedWasInteractive = false;
   db.transaction(() => {
     const queued = readActiveJobByStatus(
       ARTICLE_CRAWL_JOB_TYPE,
@@ -3491,6 +3496,16 @@ export function settleArticleCrawlJob(
       'queued',
     );
     if (queued) {
+      const queuedPayload = queued.payload as Record<string, unknown>;
+      queuedWasInteractive =
+        queuedPayload.interactive === true || queuedPayload.interactive === 1;
+      const mergedQueuedPayload = JSON.stringify({
+        ...queued.payload,
+        articleId,
+        ...(effectiveFeedId ? { feedId: effectiveFeedId } : {}),
+        cssSelector: settings.cssSelector,
+        useProxy: settings.useProxy,
+      } satisfies ArticleCrawlJobPayload);
       db.prepare(
         `
           UPDATE jobs
@@ -3500,7 +3515,7 @@ export function settleArticleCrawlJob(
         `,
       ).run(
         disposition,
-        serializedPayload,
+        mergedQueuedPayload,
         serializedResult,
         errorMessage,
         now,
@@ -3567,7 +3582,7 @@ export function settleArticleCrawlJob(
           `
             UPDATE jobs
             SET payload = ?, result = ?, error_message = ?, completed_at = ?
-            WHERE id = ?
+            WHERE id = ? AND status != 'processing'
           `,
         ).run(
           serializedPayload,
@@ -3583,7 +3598,7 @@ export function settleArticleCrawlJob(
           UPDATE jobs
           SET status = ?, payload = ?, result = ?, error_message = ?,
               attempts = MAX(attempts, 1), completed_at = ?, started_at = NULL, scheduled_at = NULL
-          WHERE id = ?
+          WHERE id = ? AND status != 'processing'
         `,
       ).run(
         disposition,
@@ -3616,8 +3631,20 @@ export function settleArticleCrawlJob(
     );
   }).immediate();
 
+  const resultSource =
+    options.result && typeof options.result.source === 'string'
+      ? options.result.source
+      : '';
+  const isInteractiveSettlement =
+    queuedWasInteractive ||
+    resultSource === 'app_open' ||
+    resultSource === 'manual' ||
+    resultSource === 'archive';
   if ((settledQueuedJob || disposition === 'failed') && !upgraded) {
-    queueFallbackScoringAfterTerminalCrawl(articleId, { now });
+    queueFallbackScoringAfterTerminalCrawl(articleId, {
+      now,
+      ...(isInteractiveSettlement ? { interactive: true } : {}),
+    });
   }
 }
 
