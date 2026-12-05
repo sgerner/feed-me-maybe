@@ -37,7 +37,7 @@ python -m pip install -r requirements-dev.txt
 
 `package.json` invokes `ruff` and `mypy` directly rather than `python3 -m ...` so standalone binaries, `.venv/bin`, and CI runners resolve tools consistently on `PATH`.
 
-- **Docker** (with `curl` on the host): Required for `jobs.docker` container smoke verification (`npm run test:container`).
+- **Docker** (including Docker Compose v2 via `docker compose`, and `curl` on the host): Required for `jobs.docker` container smoke verification (`npm run test:container`).
 - **Test secret**: Set `APP_SECRET` to a random value of at least 32 characters when running tests locally (`vitest.config.ts` isolates `.env` loading to `src/`, so a root `.env` file is not loaded during Vitest runs):
 
 ```bash
@@ -110,16 +110,18 @@ docker build -t feed-me-maybe:ci . && npm run test:container
 `vite build` sets `$app/env` `building = true`, which skips runtime startup hooks in `src/hooks.server.ts`, `docker-entrypoint.sh`, SQLite initialization in `/app/data`, and externalized `node_modules` resolution. Always run the container smoke check when touching `Dockerfile`, `docker-entrypoint.sh`, `package.json` dependencies, authentication, or server startup code:
 
 ```bash
+bash scripts/smoke-container.sh --manifests-only
 docker build -t feed-me-maybe:ci .
 npm run test:container
 ```
 
-`npm run test:container` runs [`scripts/smoke-container.sh`](scripts/smoke-container.sh), which:
+`npm run test:container` runs [`scripts/smoke-container.sh`](scripts/smoke-container.sh) (which also accepts `--manifests-only` in `jobs.docker` to pre-validate deployment manifests and emit the resolved `dockerfile` output before building), which:
 
-1. Starts `feed-me-maybe:ci` detached as `USER node` (`uid=1000`) on an ephemeral `127.0.0.1` port with runtime `APP_PASSWORD`, a 64-character hex `APP_SECRET`, `ORIGIN=http://127.0.0.1:3000`, and fast healthcheck overrides (`--health-interval=1s`, `--health-start-interval=250ms`, `--health-timeout=3s`, `--health-start-period=5s`, `--health-retries=5`).
-2. Polls `docker inspect` until the container reaches `running:healthy`, failing fast if it exits or becomes `unhealthy`.
-3. Verifies HTTP `200` on `GET /login` and `GET /service-worker.js`, HTTP `401` on unauthenticated `GET /api/feeds`, HTTP `200` + `feed-me-maybe-session` cookie issuance on `POST /api/login`, and HTTP `200` on authenticated `GET /api/feeds`.
-4. Stops the container cleanly with `docker stop -t 5` and removes temporary resources (or dumps health state and `docker logs` to `stderr` and exits `1` on failure).
+1. Validates [`captain-definition`](captain-definition) (`schemaVersion` `2` and an existing in-repo `dockerfilePath`) and [`docker-compose.yml`](docker-compose.yml) (confirming unset or empty `APP_PASSWORD` fails and checking `docker compose --env-file /dev/null config` service, port, environment, and `feed-me-maybe-data` volume settings).
+2. Starts `feed-me-maybe:ci` detached as `USER node` (`uid=1000`) on an ephemeral `127.0.0.1` port with runtime `APP_PASSWORD`, a 64-character hex `APP_SECRET`, `ORIGIN=http://127.0.0.1:3000`, offline DNS and `models.dev` isolation (`--dns 127.0.0.1` and `--add-host models.dev:127.0.0.1`), and fast healthcheck overrides (`--health-interval=1s`, `--health-start-interval=250ms`, `--health-timeout=3s`, `--health-start-period=5s`, `--health-retries=5`).
+3. Polls `docker inspect` until the container reaches `running:healthy`, failing fast if it exits or becomes `unhealthy`.
+4. Uses direct loopback requests (`curl --noproxy '*'`) to verify HTTP `200` on `GET /login` and `GET /service-worker.js`, HTTP `401` on unauthenticated `GET /api/feeds`, HTTP `200` + `feed-me-maybe-session` cookie issuance on `POST /api/login`, HTTP `200` on authenticated `GET /api/feeds`, CSRF enforcement on `POST /api/settings` (HTTP `403` without `Origin` and HTTP `200` with `Origin`), and `APP_SECRET` encryption/decryption round-tripping via loopback `customBaseUrl` (`http://127.0.0.1:11434/v1`) on `POST /api/ai/config` and `GET /api/ai/config`.
+5. Stops the container cleanly with `docker stop -t 5`, inspects `.State.Status`, `.State.ExitCode`, and `.State.OOMKilled` to require `exited:0:false`, and removes temporary resources (or dumps health state and `docker logs` to `stderr` and exits `1` on failure).
 
 Tip: If `feed-me-maybe:ci` has not been built yet, `npm run test:container` builds it automatically. After local edits, run `BUILD_IMAGE=1 npm run test:container` (or `docker build -t feed-me-maybe:ci . && npm run test:container`) so you test the latest image.
 
