@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('#lib/server/network.ts', async (importOriginal) => {
   const actual =
@@ -68,6 +68,39 @@ describe('GET /api/proxy', () => {
     vi.clearAllMocks();
   });
 
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('wraps sanitized HTML with mobile viewport metadata, dark color-scheme, padding, media sizing, and strict CSP', async () => {
+    mockUpstreamHtml(
+      '<html><head><script>alert(1)</script></head><body><h1>Proxied Story</h1><p>Body paragraph.</p><img src="/hero.jpg" alt="Hero"></body></html>',
+      { finalUrl: 'https://example.com/articles/story' },
+    );
+
+    const response = await callProxy('https://example.com/articles/story');
+
+    expect(response.status).toBe(200);
+    const csp = response.headers.get('Content-Security-Policy') || '';
+    expect(csp).toContain("script-src 'none'");
+    expect(csp).toContain("style-src 'unsafe-inline'");
+    expect(response.headers.get('X-Content-Type-Options')).toBe('nosniff');
+
+    const html = await response.text();
+    expect(html).not.toContain('<script');
+    expect(html).toMatch(/^<!doctype html><html lang="en"><head>/);
+    expect(html).toContain(
+      '<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">',
+    );
+    expect(html).toContain('<meta name="color-scheme" content="dark">');
+    expect(html).toContain('<meta name="theme-color" content="#0f172a">');
+    expect(html).toContain('<base href="https://example.com/articles/story">');
+    expect(html).toContain('color-scheme: dark');
+    expect(html).toContain('padding: 1rem');
+    expect(html).toContain('max-width: 100%; height: auto');
+    expect(html).toContain('Proxied Story');
+  });
+
   it('preserves and canonicalizes valid <html lang> tags on proxied documents', async () => {
     mockUpstreamHtml(
       '<!DOCTYPE html><html lang="zh-hans-cn"><head><title>Story</title></head><body><p>你好世界</p></body></html>',
@@ -77,9 +110,9 @@ describe('GET /api/proxy', () => {
 
     expect(response.status).toBe(200);
     const text = await response.text();
-    expect(text).toContain(
-      '<!doctype html><html lang="zh-Hans-CN"><head><base href="https://example.com/article"></head><body>',
-    );
+    expect(text).toMatch(/^<!doctype html><html lang="zh-Hans-CN"><head>/);
+    expect(text).toContain('<base href="https://example.com/article">');
+    expect(text).toContain('</head><body>');
     expect(text).toContain('<p>你好世界</p>');
   });
 
@@ -253,15 +286,25 @@ describe('GET /api/proxy', () => {
     },
   );
 
-  it('declares <!doctype html><html lang="en"> on non-OK upstream denial responses', async () => {
+  it('declares <!doctype html><html lang="en"> and wraps non-OK upstream denial responses in the mobile dark shell and strict CSP', async () => {
     mockUpstreamHtml('Forbidden', { status: 403 });
 
     const response = await callProxy('https://publisher.example/blocked');
+    const csp = response.headers.get('Content-Security-Policy') || '';
     const text = await response.text();
 
     expect(response.status).toBe(200);
-    expect(text).toBe(
-      '<!doctype html><html lang="en"><body><h2>Proxy Access Denied (403)</h2><p>This website is actively blocking automated access.</p><p>Try Reader mode or open the source directly.</p></body></html>',
+    expect(csp).toContain("script-src 'none'");
+    expect(csp).toContain("style-src 'unsafe-inline'");
+    expect(text).toMatch(/^<!doctype html><html lang="en"><head>/);
+    expect(text).toContain(
+      '<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">',
+    );
+    expect(text).toContain('<meta name="color-scheme" content="dark">');
+    expect(text).toContain('color-scheme: dark');
+    expect(text).toContain('padding: 1rem');
+    expect(text).toContain(
+      '<body><h2>Proxy Access Denied (403)</h2><p>This website is actively blocking automated access.</p><p>Try Reader mode or open the source directly.</p></body></html>',
     );
     expect(recordAppError).toHaveBeenCalledOnce();
   });
@@ -275,15 +318,16 @@ describe('GET /api/proxy', () => {
       status: 400,
     });
 
-    vi.mocked(fetchSafe).mockRejectedValueOnce(
-      new SafeFetchError(
-        'Private network URLs are not allowed',
-        'private_network',
-      ),
-    );
+    const actualNetwork = await vi.importActual<
+      typeof import('#lib/server/network.ts')
+    >('#lib/server/network.ts');
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    vi.mocked(fetchSafe).mockImplementationOnce(actualNetwork.fetchSafe);
     await expect(
-      callProxy('http://127.0.0.1/secret', 'sess-1'),
+      callProxy('http://127.0.0.1:8080/internal', 'sess-1'),
     ).rejects.toMatchObject({ status: 400 });
+    expect(fetchMock).not.toHaveBeenCalled();
 
     vi.mocked(fetchSafe).mockRejectedValueOnce(
       new SafeFetchError(

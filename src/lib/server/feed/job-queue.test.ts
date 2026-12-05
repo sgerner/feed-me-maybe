@@ -1963,6 +1963,75 @@ describe('feed job queue', () => {
     }
   });
 
+  it('permits ai_process queueing, backfill, and execution only for hide_on_open articles lacking ready AI metadata', async () => {
+    const { enqueueAiBackfill, enqueueAiProcess, runDueJobs } =
+      await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT OR REPLACE INTO feeds (id, url, title, enabled, created_at, updated_at)
+       VALUES ('feed-hide-open-q', 'https://example.com/hoq.xml', 'HOQ Feed', 1, ?, ?)`,
+    ).run(now, now);
+
+    // 1. Unanalyzed hide_on_open article with pending metadata -> eligible for enqueue & backfill
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, content, read, hidden, fetched_at, created_at, updated_at)
+       VALUES ('hoq-pending', 'feed-hide-open-q', 'https://example.com/hoq-1', 'HOQ Pending', 'Full content', 1, 1, ?, ?, ?)`,
+    ).run(now, now, now);
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, analysis_status, created_at)
+       VALUES ('meta-hoq-1', 'hoq-pending', 'pending', ?)`,
+    ).run(now);
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES
+         ('hoq-open-1', 'hoq-pending', 'open', ?, '{}'),
+         ('hoq-hide-1', 'hoq-pending', 'hide', ?, '{"auto":true,"reason":"hide_on_open"}')`,
+    ).run(now, now);
+
+    // 2. hide_on_open article that already has ready metadata -> skipped by enqueue & backfill
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, content, read, hidden, fetched_at, created_at, updated_at)
+       VALUES ('hoq-ready', 'feed-hide-open-q', 'https://example.com/hoq-2', 'HOQ Ready', 'Full content', 1, 1, ?, ?, ?)`,
+    ).run(now, now, now);
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, processed_at, created_at)
+       VALUES ('meta-hoq-2', 'hoq-ready', 'Ready summary', 'ready', ?, ?)`,
+    ).run(now, now);
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES
+         ('hoq-open-2', 'hoq-ready', 'open', ?, '{}'),
+         ('hoq-hide-2', 'hoq-ready', 'hide', ?, '{"auto":true,"reason":"hide_on_open"}')`,
+    ).run(now, now);
+
+    // 3. An older hide_on_open article without metadata is eligible for its first analysis.
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, content, read, hidden, saved, fetched_at, created_at, updated_at)
+       VALUES ('hoq-historic-unsaved', 'feed-hide-open-q', 'https://example.com/hoq-3', 'HOQ Historic', 'Full content', 1, 1, 0, ?, ?, ?)`,
+    ).run(now, now, now);
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES
+         ('hoq-open-3', 'hoq-historic-unsaved', 'open', ?, '{}'),
+         ('hoq-hide-3', 'hoq-historic-unsaved', 'hide', ?, '{"auto":true,"reason":"hide_on_open"}')`,
+    ).run(now, now);
+
+    expect(enqueueAiProcess('hoq-ready')).toBeNull();
+    expect(enqueueAiBackfill({ limit: 10 })).toBe(2);
+
+    aiMocks.processArticle.mockClear();
+    aiMocks.processArticle.mockResolvedValue(undefined);
+
+    const runResult = await runDueJobs({ maxJobs: 5 });
+    expect(runResult.completed).toBeGreaterThanOrEqual(1);
+    expect(aiMocks.processArticle).toHaveBeenCalledWith('hoq-pending');
+    expect(aiMocks.processArticle).not.toHaveBeenCalledWith('hoq-ready');
+    expect(aiMocks.processArticle).toHaveBeenCalledWith('hoq-historic-unsaved');
+  });
+
   it('allows forceOverwrite crawls to replace 2,682-char noisy Readability HTML with shorter clean selector output, skips saved=1 articles, and caps backfill at 25 with concurrency preserved', async () => {
     const archiveMod = await import('#lib/server/archive.ts');
     const {
