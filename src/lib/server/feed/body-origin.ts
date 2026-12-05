@@ -10,8 +10,15 @@ export const ARTICLE_BODY_ORIGINS = [
 export type ArticleBodyOrigin = (typeof ARTICLE_BODY_ORIGINS)[number];
 
 const RICH_MEDIA_RE = /<(?:img|picture|video|audio|svg|iframe)\b/i;
-const MULTI_BLOCK_ARTICLE_HTML_RE =
-  /<(?:h[1-6]|ul|ol|pre|blockquote|table|figure)\b|<p\b[\s\S]*?<\/p>[\s\S]*?<p\b/i;
+const BLOCK_STRUCTURE_TAG_RE =
+  /<(?:h[1-6]|ul|ol|pre|blockquote|table|figure)\b/i;
+const CLOSE_P_FOLLOWED_BY_OPEN_P_RE = /<\/p\s*>[\s\S]*?<p(?:\s|>|\/)/i;
+
+function hasMultiBlockArticleHtml(raw: string): boolean {
+  return (
+    BLOCK_STRUCTURE_TAG_RE.test(raw) || CLOSE_P_FOLLOWED_BY_OPEN_P_RE.test(raw)
+  );
+}
 
 export function isArticleBodyOrigin(
   value: unknown,
@@ -98,11 +105,14 @@ export function inferBodyOriginFromText(
   }
   if (
     !hasMedia &&
-    !MULTI_BLOCK_ARTICLE_HTML_RE.test(rawContent) &&
-    summaryPlainLen >= 480 &&
+    contentPlainLen >= 480 &&
     contentPlainLen > summaryPlainLen &&
-    contentPlainLen <= 1200
+    contentPlainLen <= 1200 &&
+    !hasMultiBlockArticleHtml(rawContent)
   ) {
+    if (contentPlainLen < 1200 && /(?:\.\.\.|…)+$/u.test(contentPlain)) {
+      return 'summary';
+    }
     const summaryPrefix = summaryPlain.replace(/(?:\.\.\.|…)+$/u, '').trimEnd();
     if (summaryPrefix.length >= 470 && contentPlain.startsWith(summaryPrefix)) {
       return 'summary';

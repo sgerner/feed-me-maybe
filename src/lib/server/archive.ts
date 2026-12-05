@@ -1380,6 +1380,7 @@ function extractFromDocumentWithCssSelector(
   pageUrl: string,
   cssSelector: string,
   resolveTitle: () => string,
+  originalUrl?: string,
 ): { title: string; content: string; selectorMatched: true } | null {
   const validation = normalizeCssSelectorSyntax(cssSelector);
   if (!validation.valid || !validation.normalized) {
@@ -1403,7 +1404,7 @@ function extractFromDocumentWithCssSelector(
       return null;
     }
 
-    const content = normalizeContent(combinedHtml, pageUrl);
+    const content = normalizeContent(combinedHtml, pageUrl, originalUrl);
     if (
       !content.trim() ||
       plainTextLength(content) < MIN_CSS_SELECTOR_TEXT_LENGTH ||
@@ -1491,22 +1492,6 @@ function extractFromDocumentWithReadability(
       title: article.title || '',
       content: normalizeContent(article.content, pageUrl, originalUrl),
     };
-  } catch {
-    return null;
-  }
-}
-
-function extractWithReadabilityFromDomHtml(
-  domHtml: string,
-  pageUrl: string,
-  originalUrl?: string,
-  removeSelector?: string | null,
-): { title: string; content: string } | null {
-  try {
-    if (!domHtml.trim()) return null;
-    const { document } = parseHTML(domHtml);
-    stripRemovedElements(document, removeSelector);
-    return extractFromDocumentWithReadability(document, pageUrl, originalUrl);
   } catch {
     return null;
   }
@@ -1833,7 +1818,11 @@ function extractWithFallbackFromLower(
   if (!content.trim()) return null;
   const title =
     cachedTitle ?? extractTitleFromLower(cleanedHtml, lowerHtml, fallbackTitle);
-  return { title, content, imageUrl };
+  const resolvedImageUrl =
+    imageUrl !== undefined
+      ? imageUrl
+      : extractImageFromLower(cleanedHtml, lowerHtml, pageUrl);
+  return { title, content, imageUrl: resolvedImageUrl };
 }
 
 export function isGarbageContent(content: string): boolean {
@@ -1872,6 +1861,7 @@ function extractFromSnapshotPage(
   fallbackTitle: string,
   originalUrl?: string,
   useHtmlTitleFallback = true,
+  cssSelector?: string | null,
 ): ArchivedArticle | null {
   if (isCloudflareChallenge(html)) return null;
   const domHtml = stripDoctypeDeclarations(html);
@@ -1880,24 +1870,49 @@ function extractFromSnapshotPage(
   const htmlTitle = useHtmlTitleFallback
     ? extractTitleFromLower(cleanedHtml, lowerHtml, fallbackTitle)
     : undefined;
+  const readabilityFallbackTitle = htmlTitle ?? fallbackTitle;
   const imageUrl = extractImageFromLower(cleanedHtml, lowerHtml, pageUrl);
 
+  let document: ParsedDocument | null;
+  try {
+    ({ document } = domHtml.trim() ? parseHTML(domHtml) : { document: null });
+  } catch {
+    document = null;
+  }
+
+  const trimmedSelector = cssSelector?.trim() || '';
+  if (document && trimmedSelector) {
+    const selectorParsed = extractFromDocumentWithCssSelector(
+      document,
+      pageUrl,
+      trimmedSelector,
+      () => extractTitleFromLower(cleanedHtml, lowerHtml, ''),
+      originalUrl,
+    );
+    if (selectorParsed?.content && !isGarbageContent(selectorParsed.content)) {
+      return {
+        archiveUrl: pageUrl,
+        title: selectorParsed.title || readabilityFallbackTitle,
+        content: selectorParsed.content,
+        imageUrl,
+      };
+    }
+  }
+
   // Try Readability first for clean extraction
-  const readability = extractWithReadabilityFromDomHtml(
-    domHtml,
-    pageUrl,
-    originalUrl,
-  );
+  const readability = document
+    ? extractFromDocumentWithReadability(document, pageUrl, originalUrl)
+    : null;
   if (readability?.content && !isGarbageContent(readability.content)) {
     return {
       archiveUrl: pageUrl,
-      title: readability.title || (htmlTitle ?? fallbackTitle),
+      title: readability.title || readabilityFallbackTitle,
       content: readability.content,
       imageUrl,
     };
   }
 
-  // Fallback to regex extraction
+  // Fallback to single-pass scan extraction reusing cleanedHtml and lowerHtml
   const fallback = extractWithFallbackFromLower(
     cleanedHtml,
     lowerHtml,
@@ -2175,6 +2190,7 @@ export async function fetchArchivedArticle(
   originalUrl: string,
   fallbackTitle: string,
   proxyBaseUrl?: string,
+  cssSelector?: string | null,
 ): Promise<ArchivedArticle | null> {
   try {
     // Validate before sending the URL to an archive mirror or extraction
@@ -2196,7 +2212,7 @@ export async function fetchArchivedArticle(
     return jinaResult;
   }
 
-  // 3. Last resort: fetch original directly with Readability
+  // 3. Last resort: fetch original directly with CSS selector or Readability
   const originalPage = await fetchPage(originalUrl, 8_000, proxyBaseUrl);
   if (originalPage.ok) {
     return extractFromSnapshotPage(
@@ -2205,6 +2221,7 @@ export async function fetchArchivedArticle(
       fallbackTitle,
       originalUrl,
       false,
+      cssSelector,
     );
   }
 
