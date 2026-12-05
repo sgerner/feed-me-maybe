@@ -442,4 +442,201 @@ describe('/articles/[id]/+page.server load', () => {
     };
     expect(secondOpen.markedReadOnOpen).toBe(false);
   });
+
+  it('blocks outbound publisher, archive, and proxy requests when feed credentials are unreadable and re-extracts on reopen once credentials decrypt', async () => {
+    const originalSecret = process.env.APP_SECRET;
+    const originalProxy = process.env.PROXY_BASE_URL;
+    const secretA = 'reader-secret-alpha-at-least-thirty-two-bytes-long!';
+    const secretB = 'reader-secret-bravo-at-least-thirty-two-bytes-long!';
+    process.env.APP_SECRET = secretA;
+    process.env.PROXY_BASE_URL = 'https://proxy.reader.test';
+
+    const archiveMod = await import('#lib/server/archive.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { protectFeedSecret, buildBasicAuthorizationHeader } =
+      await import('#lib/server/feed-auth.ts');
+    const { runDueJobs } = await import('#lib/server/feed/job-queue.ts');
+    const { POST: contentPost } =
+      await import('../../api/articles/[id]/content/+server');
+    const { load } = await import('./+page.server');
+    const db = getDb();
+    const now = Date.now();
+
+    const publisherSpy = vi.spyOn(archiveMod, 'fetchPublisherArticle');
+    const archiveSpy = vi.spyOn(archiveMod, 'fetchArchivedArticle');
+
+    try {
+      const encPw = protectFeedSecret('reader-pw');
+      const encCookie = protectFeedSecret('reader_sid=secret-token');
+
+      db.prepare(
+        `INSERT INTO feeds (
+          id, url, title, enabled, use_proxy, fetch_full_text,
+          auth_username, auth_password, cookie_header, created_at, updated_at
+        ) VALUES ('feed-reader-priv', 'https://subscribers.example/rss.xml', 'Subscribers Only', 1, 1, 1, 'sub', ?, ?, ?, ?)`,
+      ).run(encPw, encCookie, now, now);
+
+      // Article 1: unread stub with queued background crawl
+      // Article 2: previously settled crawl that ran without valid credentials (e.g. unauthenticated teaser >= 80 chars)
+      const lockedTeaser =
+        '<p>This article is for paying subscribers only. Sign in to continue reading the full investigative report.</p>';
+      db.prepare(
+        `INSERT INTO articles (
+          id, feed_id, guid, url, title, summary, content, body_origin, read, saved, state_version, fetched_at, created_at, updated_at
+        ) VALUES
+          ('art-priv-stub', 'feed-reader-priv', 'g-priv-1', 'https://subscribers.example/posts/1', 'Private Stub', 'Short RSS summary.', '<p>Short RSS summary.</p>', 'summary', 0, 0, 0, ?, ?, ?),
+          ('art-priv-prior-unauth', 'feed-reader-priv', 'g-priv-2', 'https://subscribers.example/posts/2', 'Locked Teaser Story', 'Short RSS summary.', ?, 'crawled', 1, 0, 0, ?, ?, ?)`,
+      ).run(now, now, now, lockedTeaser, now, now, now);
+
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, created_at)
+         VALUES ('job-priv-bg', 'article_crawl', 'queued', ?, 0, 3, ?)`,
+      ).run(
+        JSON.stringify({
+          articleId: 'art-priv-stub',
+          feedId: 'feed-reader-priv',
+          cssSelector: '',
+          removeSelector: '',
+          useProxy: false,
+        }),
+        now,
+      );
+
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, completed_at, created_at)
+         VALUES ('job-prior-unauth', 'article_crawl', 'completed', ?, 1, 2, ?, ?)`,
+      ).run(
+        JSON.stringify({
+          articleId: 'art-priv-prior-unauth',
+          feedId: 'feed-reader-priv',
+          cssSelector: '',
+          removeSelector: '',
+          useProxy: false,
+        }),
+        now - 500,
+        now - 1000,
+      );
+
+      // Switch to mismatched APP_SECRET
+      process.env.APP_SECRET = secretB;
+
+      // 1. Background crawl job settles as retryable failure with zero publisher/proxy requests and preserves article body
+      await runDueJobs({ now: now + 10, maxJobs: 5 });
+      expect(publisherSpy).not.toHaveBeenCalled();
+      const failedBgJob = db
+        .prepare(
+          "SELECT status, result, error_message FROM jobs WHERE id = 'job-priv-bg'",
+        )
+        .get() as { status: string; result: string; error_message: string };
+      expect(failedBgJob.status).toBe('failed');
+      expect(JSON.parse(failedBgJob.result)).toMatchObject({ retryable: true });
+      expect(
+        db
+          .prepare('SELECT content FROM articles WHERE id = ?')
+          .pluck()
+          .get('art-priv-stub'),
+      ).toBe('<p>Short RSS summary.</p>');
+
+      // 2. Opening /articles/[id] in app mode and archive mode sends zero outbound requests and strips secret columns
+      const appBlocked = (await load({
+        params: { id: 'art-priv-stub' },
+        locals: { sessionId: 'sess-1' },
+        url: new URL('http://localhost/articles/art-priv-stub?mode=app'),
+      } as never)) as {
+        article: Record<string, unknown>;
+        crawlStatus: string;
+      };
+      expect(appBlocked.crawlStatus).toBe('failed');
+      expect(appBlocked.article.content).toBe('<p>Short RSS summary.</p>');
+      expect('feed_auth_password' in appBlocked.article).toBe(false);
+      expect('feed_cookie_header' in appBlocked.article).toBe(false);
+      expect(publisherSpy).not.toHaveBeenCalled();
+
+      const archiveBlocked = (await load({
+        params: { id: 'art-priv-stub' },
+        locals: { sessionId: 'sess-1' },
+        url: new URL('http://localhost/articles/art-priv-stub?mode=archive'),
+      } as never)) as {
+        archiveFailed: boolean;
+      };
+      expect(archiveBlocked.archiveFailed).toBe(true);
+      expect(archiveSpy).not.toHaveBeenCalled();
+
+      // 3. POST /api/articles/[id]/content returns 502 retryable failure with zero outbound requests
+      const contentBlockedRes = await contentPost({
+        locals: { sessionId: 'sess-1' },
+        params: { id: 'art-priv-stub' },
+        request: new Request(
+          'http://localhost/api/articles/art-priv-stub/content',
+          {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ force: true }),
+          },
+        ),
+      } as never);
+      expect(contentBlockedRes.status).toBe(502);
+      expect(publisherSpy).not.toHaveBeenCalled();
+      expect(
+        db
+          .prepare('SELECT content FROM articles WHERE id = ?')
+          .pluck()
+          .get('art-priv-stub'),
+      ).toBe('<p>Short RSS summary.</p>');
+
+      // 4. Restore matching APP_SECRET: reopening art-priv-prior-unauth triggers fresh authenticated extraction over the unauthenticated teaser!
+      process.env.APP_SECRET = secretA;
+      publisherSpy.mockResolvedValueOnce({
+        title: 'Locked Teaser Story',
+        content:
+          '<p>Complete subscriber-only investigative report body with full paragraphs and verified authenticated access.</p>',
+        imageUrl: undefined,
+      });
+
+      const reopened = (await load({
+        params: { id: 'art-priv-prior-unauth' },
+        locals: { sessionId: 'sess-1' },
+        url: new URL(
+          'http://localhost/articles/art-priv-prior-unauth?mode=app',
+        ),
+      } as never)) as {
+        article: { content: string };
+        crawlStatus: string;
+      };
+      expect(reopened.crawlStatus).toBe('idle');
+      expect(reopened.article.content).toContain(
+        'Complete subscriber-only investigative report body',
+      );
+      expect(publisherSpy).toHaveBeenCalledTimes(1);
+      expect(publisherSpy).toHaveBeenCalledWith(
+        'https://subscribers.example/posts/2',
+        undefined,
+        undefined,
+        expect.objectContaining({
+          authorization: buildBasicAuthorizationHeader('sub', 'reader-pw'),
+          cookie: 'reader_sid=secret-token',
+          feedOrigin: 'https://subscribers.example',
+        }),
+      );
+
+      // Reopening a second time with matching authFingerprint does NOT re-fetch
+      publisherSpy.mockClear();
+      const secondReopen = (await load({
+        params: { id: 'art-priv-prior-unauth' },
+        locals: { sessionId: 'sess-1' },
+        url: new URL(
+          'http://localhost/articles/art-priv-prior-unauth?mode=app',
+        ),
+      } as never)) as { crawlStatus: string };
+      expect(secondReopen.crawlStatus).toBe('idle');
+      expect(publisherSpy).not.toHaveBeenCalled();
+    } finally {
+      publisherSpy.mockRestore();
+      archiveSpy.mockRestore();
+      if (originalSecret === undefined) delete process.env.APP_SECRET;
+      else process.env.APP_SECRET = originalSecret;
+      if (originalProxy === undefined) delete process.env.PROXY_BASE_URL;
+      else process.env.PROXY_BASE_URL = originalProxy;
+    }
+  });
 });

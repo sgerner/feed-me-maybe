@@ -1434,4 +1434,175 @@ describe('poller scheduling and startup reclaim', () => {
       fetchSpy.mockRestore();
     }
   });
+
+  it('suspends feeds with unreadable credentials across 15 poll cycles without hitting error_limit or sending outbound requests and resumes automatically once APP_SECRET matches', async () => {
+    const originalSecret = process.env.APP_SECRET;
+    const originalProxy = process.env.PROXY_BASE_URL;
+    const secretA = 'poller-secret-alpha-at-least-thirty-two-bytes-long!';
+    const secretB = 'poller-secret-bravo-at-least-thirty-two-bytes-long!';
+    process.env.APP_SECRET = secretA;
+    process.env.PROXY_BASE_URL = 'https://proxy.example.test';
+
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { protectFeedSecret, buildBasicAuthorizationHeader } =
+      await import('#lib/server/feed-auth.ts');
+    const { pollFeeds } = await import('./poller');
+    const { dispatchAllFeedsRefresh } = await import('./feed-management');
+    const { runDueJobs } = await import('#lib/server/feed/job-queue.ts');
+    const fetcher = await import('#lib/server/feed/fetcher.ts');
+    const archiveMod = await import('#lib/server/archive.ts');
+    const db = getDb();
+    const baseNow = Date.now();
+
+    const fetchSpy = vi
+      .spyOn(fetcher, 'fetchFeed')
+      .mockImplementation(async (url) => ({
+        success: true,
+        title: url.includes('manual') ? 'Manual Private' : 'Scheduled Private',
+        items: [
+          {
+            guid: `recovered-${url}`,
+            title: 'Recovered Authenticated Item',
+            url: url.replace('/rss.xml', '/posts/1'),
+            summary: 'Short RSS teaser.',
+            content: '<p>Short RSS teaser.</p>',
+            categories: [],
+          },
+        ],
+      }));
+    const crawlSpy = vi
+      .spyOn(archiveMod, 'fetchPublisherArticle')
+      .mockResolvedValue({
+        title: 'Recovered Authenticated Item',
+        content:
+          '<p>Full authenticated publisher article body extracted once APP_SECRET was restored on the container.</p>',
+        imageUrl: undefined,
+      });
+
+    try {
+      const encPw = protectFeedSecret('member-pw');
+      const encCookie = protectFeedSecret('member_session=abc123');
+
+      db.prepare(
+        `INSERT INTO feeds (
+          id, url, title, enabled, use_proxy, fetch_full_text, poll_interval_mins,
+          auth_username, auth_password, cookie_header, last_fetch_at, created_at, updated_at
+        ) VALUES
+          ('feed-sched-secret', 'https://scheduled-private.example/rss.xml', 'Scheduled Private', 1, 1, 1, 5, 'alice', ?, ?, NULL, ?, ?),
+          ('feed-manual-secret', 'https://manual-private.example/rss.xml', 'Manual Private', 1, 1, 0, 5, 'alice', ?, ?, NULL, ?, ?)`,
+      ).run(
+        encPw,
+        encCookie,
+        baseNow,
+        baseNow,
+        encPw,
+        encCookie,
+        baseNow,
+        baseNow,
+      );
+
+      // Simulate container restart with mismatched APP_SECRET and run 15 poll cycles (> 10 error_limit)
+      process.env.APP_SECRET = secretB;
+      for (let cycle = 0; cycle < 15; cycle++) {
+        await pollFeeds(baseNow + cycle * 60 * 60_000);
+      }
+
+      // Zero outbound/proxy requests and both feeds suspended as credentials_unreadable with error_count = 0 (never error_limit)
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(crawlSpy).not.toHaveBeenCalled();
+      const suspendedRows = db
+        .prepare(
+          'SELECT id, enabled, error_count, poll_suspended_reason, last_fetch_status FROM feeds ORDER BY id ASC',
+        )
+        .all();
+      expect(suspendedRows).toEqual([
+        {
+          id: 'feed-manual-secret',
+          enabled: 1,
+          error_count: 0,
+          poll_suspended_reason: 'credentials_unreadable',
+          last_fetch_status: 'error',
+        },
+        {
+          id: 'feed-sched-secret',
+          enabled: 1,
+          error_count: 0,
+          poll_suspended_reason: 'credentials_unreadable',
+          last_fetch_status: 'error',
+        },
+      ]);
+
+      // Manual refresh under wrong APP_SECRET keeps feeds suspended and sends zero requests
+      const blockedRefresh = dispatchAllFeedsRefresh({ force: true });
+      expect(blockedRefresh.queued).toBe(0);
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      // Restore matching APP_SECRET: manual refresh recovers feed-manual-secret, and scheduled pollFeeds recovers if suspended
+      process.env.APP_SECRET = secretA;
+
+      // Keep feed-sched-secret in credentials_unreadable with future last_fetch_at for manual test vs due scheduled poll test:
+      // Test dispatchAllFeedsRefresh on feed-manual-secret first by disabling feed-sched-secret momentarily, then re-enabling for scheduled pollFeeds!
+      db.prepare('UPDATE feeds SET enabled = 0 WHERE id = ?').run(
+        'feed-sched-secret',
+      );
+      const manualRecovery = dispatchAllFeedsRefresh({ force: true });
+      expect(manualRecovery.queued).toBe(1);
+      await runDueJobs({ now: baseNow + 20 * 60 * 60_000, maxJobs: 10 });
+      expect(
+        db
+          .prepare(
+            'SELECT poll_suspended_reason, error_count, last_fetch_status FROM feeds WHERE id = ?',
+          )
+          .get('feed-manual-secret'),
+      ).toEqual({
+        poll_suspended_reason: null,
+        error_count: 0,
+        last_fetch_status: 'success',
+      });
+
+      // Re-enable feed-sched-secret (still poll_suspended_reason = 'credentials_unreadable') and run scheduled pollFeeds()
+      db.prepare('UPDATE feeds SET enabled = 1 WHERE id = ?').run(
+        'feed-sched-secret',
+      );
+      await pollFeeds(baseNow + 21 * 60 * 60_000);
+
+      expect(
+        db
+          .prepare(
+            'SELECT poll_suspended_reason, error_count, last_fetch_status FROM feeds WHERE id = ?',
+          )
+          .get('feed-sched-secret'),
+      ).toEqual({
+        poll_suspended_reason: null,
+        error_count: 0,
+        last_fetch_status: 'success',
+      });
+
+      // Verify decrypted headers were used and proxy was bypassed for private feed & crawl
+      expect(fetchSpy).toHaveBeenCalledWith(
+        'https://scheduled-private.example/rss.xml',
+        expect.objectContaining({
+          proxyBaseUrl: undefined,
+          authorization: buildBasicAuthorizationHeader('alice', 'member-pw'),
+          cookie: 'member_session=abc123',
+        }),
+      );
+      expect(crawlSpy).toHaveBeenCalledWith(
+        'https://scheduled-private.example/posts/1',
+        undefined,
+        undefined,
+        expect.objectContaining({
+          authorization: buildBasicAuthorizationHeader('alice', 'member-pw'),
+          cookie: 'member_session=abc123',
+        }),
+      );
+    } finally {
+      fetchSpy.mockRestore();
+      crawlSpy.mockRestore();
+      if (originalSecret === undefined) delete process.env.APP_SECRET;
+      else process.env.APP_SECRET = originalSecret;
+      if (originalProxy === undefined) delete process.env.PROXY_BASE_URL;
+      else process.env.PROXY_BASE_URL = originalProxy;
+    }
+  });
 });
