@@ -347,12 +347,14 @@ export const load: PageServerLoad = async ({
       );
 
   const wasOpenable =
-    !article.hidden && !article.rejected && !article.thumbs_down;
+    !article.read &&
+    !article.hidden &&
+    !article.rejected &&
+    !article.thumbs_down;
   let markedReadOnOpen = false;
   if (wasOpenable) {
-    const wasUnread = !article.read;
     applyArticleState({ articleIds: [params.id], action: 'open' });
-    markedReadOnOpen = wasUnread;
+    markedReadOnOpen = true;
   }
 
   // Read state, scores, and explicit-hide flag after `open` so `read = 1` and

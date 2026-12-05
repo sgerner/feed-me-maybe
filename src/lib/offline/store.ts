@@ -4051,9 +4051,24 @@ async function reconcileCachedFeedMap(
         resolved.saved === true || protectedSavedKeys.has(article.key);
       const isHistoryItem = matchesOfflineVisibility(resolved, 'history');
       const isRecoveryItem = isCachedRecoveryCandidate(resolved);
+      const isHistoryVisible = matchesOfflineVisibility(resolved, 'history');
       if (action.type === 'clear') {
-        if (isSavedOrProtected || resolved.hidden === true || isRecoveryItem) {
-          updated.push(makeCachedArticle(scope, resolved, article, timestamp));
+        if (
+          isSavedOrProtected ||
+          isHistoryVisible ||
+          resolved.hidden === true ||
+          isRecoveryItem
+        ) {
+          updated.push(
+            makeCachedArticle(
+              scope,
+              isHistoryVisible && !isSavedOrProtected
+                ? { ...resolved, history_cached: true }
+                : resolved,
+              article,
+              timestamp,
+            ),
+          );
         }
         continue;
       }
