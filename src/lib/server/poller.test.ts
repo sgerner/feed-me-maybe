@@ -1395,4 +1395,43 @@ describe('poller scheduling and startup reclaim', () => {
       spy.mockRestore();
     }
   });
+
+  it('advances last_fetch_at on failed polls so poll cycles back off instead of looping at zero delay', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { pollFeeds } = await import('./poller');
+    const { getNextQueuedJobAt } =
+      await import('#lib/server/feed/job-queue.ts');
+    const fetcher = await import('#lib/server/feed/fetcher.ts');
+    const db = getDb();
+    const now = Date.now();
+    const staleAt = now - 72 * 60 * 60 * 1000;
+
+    const fetchSpy = vi.spyOn(fetcher, 'fetchFeed').mockResolvedValue({
+      success: false,
+      items: [],
+      error: 'Not Found',
+      httpStatus: 404,
+      permanentFailure: true,
+    });
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, enabled, poll_interval_mins, last_fetch_status, last_fetch_at, created_at, updated_at)
+       VALUES ('feed-404', 'https://missing.example/rss', 1, 15, 'success', ?, ?, ?)`,
+    ).run(staleAt, staleAt, staleAt);
+
+    try {
+      const firstCycle = await pollFeeds(now);
+      expect(firstCycle.due).toBe(1);
+      expect(firstCycle.worker.failed).toBe(1);
+
+      const nextDue = getNextQueuedJobAt(now);
+      expect(nextDue).toBeGreaterThanOrEqual(now + 30 * 60_000);
+
+      // Immediate follow-up poll cycle must not re-enqueue the failed feed
+      const secondCycle = await pollFeeds(now + 1_000);
+      expect(secondCycle.due).toBe(0);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
 });

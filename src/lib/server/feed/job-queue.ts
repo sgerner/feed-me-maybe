@@ -6316,7 +6316,11 @@ async function executeJob(
     if (!feedId)
       throw new FeedJobError('Feed fetch job is missing feedId', true);
     const force = payload.force === true || payload.force === 1;
-    const feed = getDb()
+    const db = getDb();
+    if (!isActiveJobAttempt(job, db)) {
+      return { feedId, skipped: true, reason: 'fetch_canceled' };
+    }
+    const feed = db
       .prepare(
         'SELECT enabled, error_count, poll_suspended_reason FROM feeds WHERE id = ?',
       )
@@ -6334,6 +6338,9 @@ async function executeJob(
       return { feedId, skipped: true, reason: 'poll_suspended' };
     }
     const { ingestFeed } = await import('#lib/server/feed/ingester.ts');
+    if (!isActiveJobAttempt(job, db)) {
+      return { feedId, skipped: true, reason: 'fetch_canceled' };
+    }
     const result = await ingestFeed({
       feedId,
       force,
