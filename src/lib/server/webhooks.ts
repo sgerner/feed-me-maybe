@@ -661,14 +661,26 @@ function readMaxWebhookDeliveryUpdatedAt(
   db: ReturnType<typeof getDb>,
   webhookId: string,
 ): number {
-  const maxUpdatedAt = db
+  const row = db
     .prepare(
-      'SELECT MAX(updated_at) FROM webhook_deliveries WHERE webhook_id = ?',
+      'SELECT MAX(updated_at) AS max_updated_at FROM webhook_deliveries WHERE webhook_id = ?',
     )
-    .pluck()
-    .get(webhookId) as number | null | undefined;
-  return typeof maxUpdatedAt === 'number' && Number.isFinite(maxUpdatedAt)
-    ? maxUpdatedAt
+    .get(webhookId) as { max_updated_at?: number | null } | undefined;
+  return typeof row?.max_updated_at === 'number' &&
+    Number.isFinite(row.max_updated_at)
+    ? row.max_updated_at
+    : 0;
+}
+
+function readWebhookUpdatedAt(
+  db: ReturnType<typeof getDb>,
+  webhookId: string,
+): number {
+  const row = db
+    .prepare('SELECT updated_at FROM webhooks WHERE id = ?')
+    .get(webhookId) as { updated_at?: number | null } | undefined;
+  return typeof row?.updated_at === 'number' && Number.isFinite(row.updated_at)
+    ? row.updated_at
     : 0;
 }
 
@@ -677,7 +689,11 @@ function nextWebhookActivityTimestamp(
   webhookId: string,
   floor = Date.now(),
 ): number {
-  return Math.max(floor, readMaxWebhookDeliveryUpdatedAt(db, webhookId) + 1);
+  return Math.max(
+    floor,
+    readWebhookUpdatedAt(db, webhookId),
+    readMaxWebhookDeliveryUpdatedAt(db, webhookId) + 1,
+  );
 }
 
 export type EnqueueWebhookEventResult = {
@@ -1365,6 +1381,17 @@ export async function testWebhook(id: string): Promise<WebhookTestResult> {
   }
 }
 
+export type PublicWebhookFailure = {
+  message: string;
+  failedAt: number;
+  event?: string;
+  status?: 'retrying' | 'failed';
+  attempts?: number | null;
+  maxAttempts?: number | null;
+  responseStatus?: number | null;
+  nextRetryAt?: number | null;
+};
+
 export type PublicWebhookRow = {
   id: string;
   name: string;
@@ -1382,11 +1409,10 @@ export type PublicWebhookRow = {
   failed_deliveries_count: number;
   last_error: string | null;
   last_error_at: number | null;
-  last_failure: { message: string; failedAt: number; event?: string } | null;
+  last_failure: PublicWebhookFailure | null;
 };
 
-export function getWebhooks(): PublicWebhookRow[] {
-  const db = getDb();
+export function getWebhooks(db = getDb()): PublicWebhookRow[] {
   const hooks = db
     .prepare(
       `SELECT id, name, url, preset, events, secret, headers, enabled, created_at, updated_at
@@ -1420,11 +1446,12 @@ export function getWebhooks(): PublicWebhookRow[] {
   const selectLatestActivityDelivery = db.prepare(
     `SELECT * FROM webhook_deliveries
      WHERE webhook_id = ?
+       AND status IN ('delivered', 'retrying', 'failed')
      ORDER BY updated_at DESC, created_at DESC, rowid DESC
      LIMIT 1`,
   );
   const countFailedDeliveries = db.prepare(
-    `SELECT COUNT(*) FROM webhook_deliveries
+    `SELECT COUNT(*) AS count FROM webhook_deliveries
      WHERE webhook_id = ? AND status IN ('failed', 'retrying')`,
   );
   for (const hook of hooks) {
@@ -1439,9 +1466,9 @@ export function getWebhooks(): PublicWebhookRow[] {
       hook.id,
       latestRow ? toDeliverySummary(latestRow) : null,
     );
-    const failedCount = countFailedDeliveries.pluck().get(hook.id) as
-      number | undefined;
-    failedCountByHookId.set(hook.id, Number(failedCount ?? 0));
+    const failedCountRow = countFailedDeliveries.get(hook.id) as
+      { count?: number | null } | undefined;
+    failedCountByHookId.set(hook.id, Number(failedCountRow?.count ?? 0));
   }
 
   const errorRows = db
@@ -1524,11 +1551,7 @@ export function getWebhooks(): PublicWebhookRow[] {
     const loggedFailure =
       latestErrorLogByHookId.get(hook.id) || legacyFailure || null;
 
-    let activeFailure: {
-      message: string;
-      failedAt: number;
-      event?: string;
-    } | null = null;
+    let activeFailure: PublicWebhookFailure | null = null;
     if (latestDelivery) {
       if (
         loggedFailure &&
@@ -1538,6 +1561,7 @@ export function getWebhooks(): PublicWebhookRow[] {
         activeFailure = {
           message: loggedFailure.message,
           failedAt: loggedFailure.failedAt,
+          status: 'failed',
           ...(loggedFailure.event ? { event: loggedFailure.event } : {}),
         };
       } else if (latestDelivery.status === 'retrying') {
@@ -1545,10 +1569,17 @@ export function getWebhooks(): PublicWebhookRow[] {
           message: latestDelivery.error_message || 'Delivery retrying',
           failedAt: latestDelivery.updated_at,
           event: latestDelivery.event_type,
+          status: 'retrying',
+          attempts: latestDelivery.attempts,
+          maxAttempts: latestDelivery.max_attempts,
+          responseStatus: latestDelivery.response_status,
+          nextRetryAt: latestDelivery.next_retry_at,
         };
       } else if (
         latestDelivery.status === 'failed' &&
-        (loggedFailure || latestDelivery.updated_at > hook.updated_at)
+        (loggedFailure ||
+          hook.updated_at <= hook.created_at ||
+          latestDelivery.updated_at >= hook.updated_at)
       ) {
         activeFailure = {
           message:
@@ -1557,12 +1588,18 @@ export function getWebhooks(): PublicWebhookRow[] {
             'Delivery failed',
           failedAt: latestDelivery.updated_at,
           event: latestDelivery.event_type,
+          status: 'failed',
+          attempts: latestDelivery.attempts,
+          maxAttempts: latestDelivery.max_attempts,
+          responseStatus: latestDelivery.response_status,
+          nextRetryAt: null,
         };
       }
     } else if (loggedFailure) {
       activeFailure = {
         message: loggedFailure.message,
         failedAt: loggedFailure.failedAt,
+        status: 'failed',
         ...(loggedFailure.event ? { event: loggedFailure.event } : {}),
       };
     }
@@ -1572,13 +1609,14 @@ export function getWebhooks(): PublicWebhookRow[] {
       : headersUnreadable
         ? UNREADABLE_HEADERS_ERROR
         : null;
-    const failure = unreadableError
+    const failure: PublicWebhookFailure | null = unreadableError
       ? {
           message: unreadableError,
           failedAt:
             activeFailure?.failedAt ??
             loggedFailure?.failedAt ??
             hook.updated_at,
+          status: 'failed',
           ...((activeFailure?.event ?? loggedFailure?.event)
             ? { event: activeFailure?.event ?? loggedFailure?.event }
             : {}),
@@ -1651,13 +1689,17 @@ export async function updateWebhook(
 ) {
   const db = getDb();
   const existing = db
-    .prepare('SELECT id, url, secret, headers FROM webhooks WHERE id = ?')
+    .prepare(
+      'SELECT id, url, secret, headers, created_at, updated_at FROM webhooks WHERE id = ?',
+    )
     .get(id) as
     | {
         id: string;
         url: string;
         secret: string | null;
         headers: string | null;
+        created_at: number;
+        updated_at: number;
       }
     | undefined;
   if (!existing) {
@@ -1727,18 +1769,21 @@ export async function updateWebhook(
 
   if (sets.length === 0) return;
 
-  const updatedAt = Math.max(
-    Date.now(),
-    readMaxWebhookDeliveryUpdatedAt(db, id),
-  );
-  sets.push('updated_at = ?');
-  params.push(updatedAt);
-
-  params.push(id);
   const canClearErrors =
     hasConfigUpdate &&
     !isSecretUnreadable(nextSecret) &&
     !isHeadersUnreadable(nextHeaders);
+  if (canClearErrors) {
+    const updatedAt = Math.max(
+      Date.now(),
+      existing.created_at + 1,
+      readMaxWebhookDeliveryUpdatedAt(db, id) + 1,
+    );
+    sets.push('updated_at = ?');
+    params.push(updatedAt);
+  }
+
+  params.push(id);
   const legacyTargetsToClear = canClearErrors
     ? getUnambiguousLegacyWebhookTargets(id, [existing.url])
     : [];
