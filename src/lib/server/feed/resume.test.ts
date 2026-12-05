@@ -85,7 +85,24 @@ describe('synchronous feed resume reconciliation', () => {
     archiveMocks.fetchPublisherArticle.mockReset();
     aiClientMocks.analyzeArticleWithMeta.mockReset();
     const { clearReaderProfileCache } = await import('#lib/server/ai/jev.ts');
+    const { clearPersistedPromptSnapshots } =
+      await import('#lib/server/ai/prompt-snapshots.ts');
     clearReaderProfileCache();
+    clearPersistedPromptSnapshots(testDb.db);
+    testDb.db
+      .prepare(
+        `DELETE FROM app_settings
+         WHERE key IN (
+           'ai_enabled',
+           'ai_config_revision',
+           'ai_last_configured_model',
+           'provider_cooldown_ai_process',
+           'provider_cooldown_jev_process',
+           'ranking_provider',
+           'ranking_provider_revision'
+         )`,
+      )
+      .run();
   });
 
   afterAll(() => {
@@ -839,7 +856,7 @@ describe('synchronous feed resume reconciliation', () => {
   it('bounds article work per request and stays responsive when toggling 500 feeds in batch', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { recordInteraction } = await import('#lib/server/interactions.ts');
-    const { MAX_RESUME_RECONCILE_ARTICLES } =
+    const { MAX_RESUME_AI_JOBS, MAX_RESUME_RECONCILE_ARTICLES } =
       await import('#lib/server/feed/resume.ts');
     const { POST: batchPost } =
       await import('../../../routes/api/feeds/batch/+server');
@@ -1020,7 +1037,7 @@ describe('synchronous feed resume reconciliation', () => {
       )
       .pluck()
       .get() as number;
-    expect(aiQueuedCount).toBe(MAX_RESUME_RECONCILE_ARTICLES - 50);
+    expect(aiQueuedCount).toBe(MAX_RESUME_AI_JOBS);
     expect(aiQueuedCount).toBeLessThanOrEqual(MAX_RESUME_RECONCILE_ARTICLES);
 
     // Disabling all 500 feeds in batch also succeeds cleanly and cancels queued article work
@@ -1046,9 +1063,10 @@ describe('synchronous feed resume reconciliation', () => {
     ).toBe(0);
   });
 
-  it('updates heuristics across all items and queues refreshes for all saved bookmarks on a 105-article feed while bounding crawl and AI jobs to 100 non-saved items', async () => {
+  it('updates heuristics across all items and queues refreshes for all saved bookmarks on a 105-article feed while bounding immediate crawl and AI wave sizes', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { recordInteraction } = await import('#lib/server/interactions.ts');
+    const { MAX_RESUME_AI_JOBS } = await import('./resume');
     const { PATCH } = await import('../../../routes/api/feeds/[id]/+server');
     const db = getDb();
     const now = Date.now();
@@ -1156,7 +1174,7 @@ describe('synchronous feed resume reconciliation', () => {
       .pluck()
       .get() as number;
     expect(crawlCount).toBe(100);
-    expect(aiCount).toBe(100);
+    expect(aiCount).toBe(MAX_RESUME_AI_JOBS);
   });
 
   it('hides all 750 disliked unread articles across 25 resumed feeds and lets enqueueJevBackfill rescore visible overflow items', async () => {
@@ -1514,11 +1532,10 @@ describe('synchronous feed resume reconciliation', () => {
 
     db.prepare(
       `INSERT INTO articles (id, feed_id, url, title, summary, content, saved, jev_score, jev_processed_at, ranking_refreshed_at, fetched_at, created_at, updated_at)
-       VALUES ('fair-art-a', 'resume-fair-a', 'https://fair-a.example/1', 'Consensus Paper A', ?, ?, 1, 0.75, ?, ?, ?, ?, ?),
+       VALUES ('fair-art-a', 'resume-fair-a', 'https://fair-a.example/1', 'Consensus Paper A', ?, '', 1, 0.75, ?, ?, ?, ?, ?),
               ('fair-art-b', 'resume-fair-b', 'https://fair-b.example/1', 'Consensus Paper B', ?, ?, 1, 0.75, ?, ?, ?, ?, ?)`,
     ).run(
       prose,
-      `<p>${prose}</p>`,
       now - 10_000,
       now - 10_000,
       now - 1_000,
@@ -1599,6 +1616,473 @@ describe('synchronous feed resume reconciliation', () => {
       )
       .all() as Array<{ article_id: string }>;
     expect(remainingRefreshes).toEqual([{ article_id: 'fair-art-b' }]);
+  });
+
+  it('skips AI enrichment and unscored ranking refreshes for 500 read unsaved archive stories while preserving saved items and stale read scores', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { PATCH: patchFeed } =
+      await import('../../../routes/api/feeds/[id]/+server');
+    const { POST: batchPost } =
+      await import('../../../routes/api/feeds/batch/+server');
+    const { refillAiBackfillWave } =
+      await import('#lib/server/feed/job-queue.ts');
+    const { recordInteraction } = await import('#lib/server/interactions.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    await configureAiProvider(now);
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feedback-anchor-feed',
+      'https://anchor.example/rss',
+      'Anchor',
+      now - 20_000,
+      now - 20_000,
+    );
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, categories, read, fetched_at, created_at, updated_at)
+       VALUES ('anchor-art', 'feedback-anchor-feed', 'https://anchor.example/1', 'Anchor Story', 'Anchor summary', '<p>Anchor summary</p>', '["systems"]', 1, ?, ?, ?)`,
+    ).run(now - 20_000, now - 20_000, now - 20_000);
+    recordInteraction('anchor-art', 'thumbs_up');
+    db.prepare('DELETE FROM ranking_refresh_queue').run();
+    db.prepare('DELETE FROM jobs').run();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?), (?, ?, ?, 0, ?, ?)',
+    ).run(
+      'archive-feed-1',
+      'https://archive-1.example/rss',
+      'Archive 1',
+      now,
+      now,
+      'archive-feed-2',
+      'https://archive-2.example/rss',
+      'Archive 2',
+      now,
+      now,
+    );
+
+    const insArchive = db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, read, saved, jev_score, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 1, 0, NULL, ?, ?, ?)`,
+    );
+    const archiveBody =
+      'Detailed archived engineering post body that would waste tokens if enriched.';
+    db.transaction(() => {
+      for (let i = 0; i < 250; i += 1) {
+        insArchive.run(
+          `arch-1-${i}`,
+          'archive-feed-1',
+          `https://archive-1.example/${i}`,
+          `Archived Post 1-${i}`,
+          archiveBody,
+          `<p>${archiveBody}</p>`,
+          now - i * 100,
+          now - i * 100,
+          now - i * 100,
+        );
+        insArchive.run(
+          `arch-2-${i}`,
+          'archive-feed-2',
+          `https://archive-2.example/${i}`,
+          `Archived Post 2-${i}`,
+          archiveBody,
+          `<p>${archiveBody}</p>`,
+          now - i * 100,
+          now - i * 100,
+          now - i * 100,
+        );
+      }
+    })();
+
+    const singleRes = await patchFeed(
+      feedPatchEvent('archive-feed-1', { enabled: true }),
+    );
+    expect(singleRes.status).toBe(200);
+    const batchRes = await batchPost(
+      feedBatchEvent({ feedIds: ['archive-feed-2'], action: 'enable' }),
+    );
+    expect(batchRes.status).toBe(200);
+
+    expect(
+      db
+        .prepare("SELECT COUNT(*) FROM jobs WHERE type = 'ai_process'")
+        .pluck()
+        .get(),
+    ).toBe(0);
+    expect(
+      db.prepare('SELECT COUNT(*) FROM ranking_refresh_queue').pluck().get(),
+    ).toBe(0);
+    expect(refillAiBackfillWave({ now })).toBe(0);
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?)',
+    ).run(
+      'archive-mixed',
+      'https://archive-mixed.example/rss',
+      'Mixed',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, read, saved, jev_score, jev_processed_at, fetched_at, created_at, updated_at)
+       VALUES ('read-saved-bookmark', 'archive-mixed', 'https://archive-mixed.example/saved', 'Saved Bookmark', ?, ?, 1, 1, NULL, NULL, ?, ?, ?),
+              ('read-stale-scored', 'archive-mixed', 'https://archive-mixed.example/stale', 'Stale Read Item', ?, ?, 1, 0, 0.77, ?, ?, ?, ?)`,
+    ).run(
+      archiveBody,
+      `<p>${archiveBody}</p>`,
+      now - 1_000,
+      now - 1_000,
+      now - 1_000,
+      archiveBody,
+      `<p>${archiveBody}</p>`,
+      now - 60_000,
+      now - 60_000,
+      now - 60_000,
+      now - 60_000,
+    );
+
+    const mixedRes = await patchFeed(
+      feedPatchEvent('archive-mixed', { enabled: true }),
+    );
+    expect(mixedRes.status).toBe(200);
+
+    const mixedAiIds = db
+      .prepare(
+        "SELECT json_extract(payload, '$.articleId') FROM jobs WHERE type = 'ai_process' AND status = 'queued'",
+      )
+      .pluck()
+      .all() as string[];
+    expect(mixedAiIds).toEqual(['read-saved-bookmark']);
+
+    const mixedRefreshIds = db
+      .prepare(
+        'SELECT article_id FROM ranking_refresh_queue ORDER BY article_id',
+      )
+      .pluck()
+      .all() as string[];
+    expect(mixedRefreshIds).toEqual([
+      'read-saved-bookmark',
+      'read-stale-scored',
+    ]);
+  });
+
+  it('caps immediate AI jobs at 25 for 100 unread stories, drains remaining waves in 25-item batches, and runs at most 1.0 SystemOne call per story', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { PATCH: patchFeed } =
+      await import('../../../routes/api/feeds/[id]/+server');
+    const jevModule = await import('#lib/server/ai/jev.ts');
+    const { runDueJobs } = await import('#lib/server/feed/job-queue.ts');
+    const { recordInteraction } = await import('#lib/server/interactions.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    await configureAiProvider(now);
+
+    aiClientMocks.analyzeArticleWithMeta.mockImplementation(async () => {
+      const activeNow = db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE type = 'ai_process' AND status IN ('queued', 'processing')",
+        )
+        .pluck()
+        .get() as number;
+      expect(activeNow).toBeLessThanOrEqual(25);
+      return {
+        analysis: {
+          summary: 'Concise AI summary.',
+          topics: ['distributed-systems'],
+          entities: ['SQLite'],
+          contentType: 'analysis',
+          relevanceScore: 0.85,
+          noveltyScore: 0.7,
+          qualityScore: 0.9,
+          signals: ['technical_depth'],
+        },
+        model: 'test-model',
+        usage: { promptTokens: 100, completionTokens: 40 },
+      };
+    });
+
+    const jevCalls = new Map<string, number>();
+    const jevSpy = vi
+      .spyOn(jevModule, 'processJevArticle')
+      .mockImplementation(async (articleId: string) => {
+        const meta = db
+          .prepare(
+            'SELECT analysis_status FROM article_ai_metadata WHERE article_id = ?',
+          )
+          .get(articleId) as { analysis_status: string } | undefined;
+        expect(meta?.analysis_status).toBe('ready');
+        jevCalls.set(articleId, (jevCalls.get(articleId) ?? 0) + 1);
+        const ts = Date.now();
+        db.prepare(
+          'UPDATE articles SET jev_score = 0.88, combined_score = 84, jev_processed_at = ?, ranking_refreshed_at = ? WHERE id = ?',
+        ).run(ts, ts, articleId);
+        return { model: 'systemone' };
+      });
+
+    try {
+      db.prepare(
+        'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?), (?, ?, ?, 1, ?, ?)',
+      ).run(
+        'wave-feed',
+        'https://wave.example/rss',
+        'Wave Feed',
+        now,
+        now,
+        'vote-feed',
+        'https://vote.example/rss',
+        'Vote Feed',
+        now,
+        now,
+      );
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, jev_score, fetched_at, created_at, updated_at)
+         VALUES ('vote-target', 'vote-feed', 'https://vote.example/1', 'Vote Target', 0.5, ?, ?, ?)`,
+      ).run(now - 500_000, now - 500_000, now - 500_000);
+
+      const ins = db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, content, read, saved, fetched_at, created_at, updated_at)
+         VALUES (?, 'wave-feed', ?, ?, ?, ?, 0, 0, ?, ?, ?)`,
+      );
+      const body =
+        'Detailed systems engineering benchmark covering WAL checkpoints and index selectivity.';
+      db.transaction(() => {
+        for (let i = 0; i < 100; i += 1) {
+          const id = `wave-art-${i.toString().padStart(3, '0')}`;
+          ins.run(
+            id,
+            `https://wave.example/${i}`,
+            `Wave Story ${i}`,
+            body,
+            `<p>${body} #${i}</p>`,
+            now - i * 1_000,
+            now - i * 1_000,
+            now - i * 1_000,
+          );
+        }
+      })();
+
+      const res = await patchFeed(
+        feedPatchEvent('wave-feed', { enabled: true }),
+      );
+      expect(res.status).toBe(200);
+
+      const initialQueuedAi = db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE type = 'ai_process' AND status = 'queued'",
+        )
+        .pluck()
+        .get() as number;
+      expect(initialQueuedAi).toBe(25);
+
+      recordInteraction('vote-target', 'thumbs_up');
+      db.prepare(
+        "DELETE FROM ranking_refresh_queue WHERE article_id = 'vote-target'",
+      ).run();
+
+      for (let cycle = 0; cycle < 30; cycle += 1) {
+        const activeBefore = db
+          .prepare(
+            "SELECT COUNT(*) FROM jobs WHERE type = 'ai_process' AND status IN ('queued', 'processing')",
+          )
+          .pluck()
+          .get() as number;
+        expect(activeBefore).toBeLessThanOrEqual(25);
+
+        const run = await runDueJobs({ now: Date.now() + 20_000, maxJobs: 30 });
+        if (run.processed === 0) break;
+      }
+
+      const readyCount = db
+        .prepare(
+          "SELECT COUNT(*) FROM article_ai_metadata WHERE article_id LIKE 'wave-art-%' AND analysis_status = 'ready'",
+        )
+        .pluck()
+        .get() as number;
+      expect(readyCount).toBe(100);
+      expect(aiClientMocks.analyzeArticleWithMeta).toHaveBeenCalledTimes(100);
+
+      const scoredCount = db
+        .prepare(
+          "SELECT COUNT(*) FROM articles WHERE id LIKE 'wave-art-%' AND jev_score IS NOT NULL",
+        )
+        .pluck()
+        .get() as number;
+      expect(scoredCount).toBe(100);
+
+      const totalJevCalls = [...jevCalls.values()].reduce((a, b) => a + b, 0);
+      expect(totalJevCalls).toBe(100);
+      expect(Math.max(...jevCalls.values())).toBe(1);
+    } finally {
+      jevSpy.mockRestore();
+    }
+  }, 15_000);
+
+  it('schedules AI enrichment on resume for pending and skipped rows after content upgrades despite 30-day failed job history', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { PATCH: patchFeed } =
+      await import('../../../routes/api/feeds/[id]/+server');
+    const { POST: upgradeContent } =
+      await import('../../../routes/api/articles/[id]/content/+server');
+    const { pruneOperationalHistory } = await import('#lib/server/logging.ts');
+    const db = getDb();
+    const now = Date.now();
+    const fiveDaysAgo = now - 5 * 24 * 60 * 60 * 1_000;
+
+    await configureAiProvider(now);
+
+    archiveMocks.fetchPublisherArticle.mockResolvedValue({
+      title: 'Upgraded Full Article',
+      content:
+        '<p>Full publisher article text extracted cleanly with comprehensive details and benchmarks across storage engines.</p>',
+    });
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'upgrade-feed',
+      'https://upgrade.example/rss',
+      'Upgrade Feed',
+      fiveDaysAgo,
+      fiveDaysAgo,
+    );
+
+    const insArt = db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, read, saved, fetched_at, created_at, updated_at)
+       VALUES (?, 'upgrade-feed', ?, ?, ?, ?, 0, 0, ?, ?, ?)`,
+    );
+    insArt.run(
+      'art-content-upgraded',
+      'https://upgrade.example/1',
+      'Upgraded Story',
+      'Short initial teaser.',
+      '<p>Short initial teaser.</p>',
+      fiveDaysAgo,
+      fiveDaysAgo,
+      fiveDaysAgo,
+    );
+    insArt.run(
+      'art-skipped-prior-fail',
+      'https://upgrade.example/2',
+      'Skipped Story',
+      'Readable summary after feed update.',
+      '<p>Readable summary after feed update.</p>',
+      fiveDaysAgo,
+      fiveDaysAgo,
+      fiveDaysAgo,
+    );
+    insArt.run(
+      'art-terminal-failed',
+      'https://upgrade.example/3',
+      'Still Failed Story',
+      'Readable summary that terminally failed.',
+      '<p>Readable summary that terminally failed.</p>',
+      fiveDaysAgo,
+      fiveDaysAgo,
+      fiveDaysAgo,
+    );
+    insArt.run(
+      'art-untracked-failed',
+      'https://upgrade.example/4',
+      'Untracked Failed Story',
+      'Readable summary with failed job and no metadata.',
+      '<p>Readable summary with failed job and no metadata.</p>',
+      fiveDaysAgo,
+      fiveDaysAgo,
+      fiveDaysAgo,
+    );
+
+    const insMeta = db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, analysis_status, analysis_error, processed_at, created_at)
+       VALUES (?, ?, ?, 'Earlier provider failure', ?, ?)`,
+    );
+    insMeta.run(
+      'meta-1',
+      'art-content-upgraded',
+      'failed',
+      fiveDaysAgo,
+      fiveDaysAgo,
+    );
+    insMeta.run(
+      'meta-2',
+      'art-skipped-prior-fail',
+      'skipped',
+      fiveDaysAgo,
+      fiveDaysAgo,
+    );
+    insMeta.run(
+      'meta-3',
+      'art-terminal-failed',
+      'failed',
+      fiveDaysAgo,
+      fiveDaysAgo,
+    );
+
+    const insFailedJob = db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, error_message, attempts, max_attempts, completed_at, created_at)
+       VALUES (?, 'ai_process', 'failed', ?, 'Earlier 500 error', 3, 3, ?, ?)`,
+    );
+    for (const id of [
+      'art-content-upgraded',
+      'art-skipped-prior-fail',
+      'art-terminal-failed',
+      'art-untracked-failed',
+    ]) {
+      insFailedJob.run(
+        `failed-${id}`,
+        JSON.stringify({ articleId: id, feedId: 'upgrade-feed' }),
+        fiveDaysAgo,
+        fiveDaysAgo,
+      );
+    }
+
+    const upgradeRes = await upgradeContent({
+      params: { id: 'art-content-upgraded' },
+      locals: { sessionId: 'sess-1' },
+    } as never);
+    expect(upgradeRes.status).toBe(200);
+
+    const pauseRes = await patchFeed(
+      feedPatchEvent('upgrade-feed', { enabled: false }),
+    );
+    expect(pauseRes.status).toBe(200);
+
+    pruneOperationalHistory(now);
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE type = 'ai_process' AND status = 'failed'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(4);
+
+    const resumeRes = await patchFeed(
+      feedPatchEvent('upgrade-feed', { enabled: true }),
+    );
+    expect(resumeRes.status).toBe(200);
+
+    const queuedAiIds = db
+      .prepare(
+        "SELECT json_extract(payload, '$.articleId') FROM jobs WHERE type = 'ai_process' AND status = 'queued' ORDER BY json_extract(payload, '$.articleId')",
+      )
+      .pluck()
+      .all() as string[];
+    expect(queuedAiIds).toEqual([
+      'art-content-upgraded',
+      'art-skipped-prior-fail',
+    ]);
+
+    const skippedResetStatus = db
+      .prepare(
+        'SELECT analysis_status FROM article_ai_metadata WHERE article_id = ?',
+      )
+      .pluck()
+      .get('art-skipped-prior-fail');
+    expect(skippedResetStatus).toBe('pending');
   });
 
   it('recomputes AI fallback combined_score on stale-score clear, guards tie lookups, and forwards explicit db handles', async () => {
@@ -2058,6 +2542,1211 @@ describe('synchronous feed resume reconciliation', () => {
     } finally {
       db.close();
       rmSync(planDir, { recursive: true, force: true });
+    }
+  });
+
+  it('reconciles single and bulk feed resume under active AI and Jev provider cooldowns while preserving recovery score write deduplication', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { PATCH: patchFeed } =
+      await import('../../../routes/api/feeds/[id]/+server');
+    const { POST: postBatch } =
+      await import('../../../routes/api/feeds/batch/+server');
+    const {
+      AI_PROCESS_JOB_TYPE,
+      getNextQueuedJobAt,
+      getProviderCooldown,
+      JEV_PROCESS_JOB_TYPE,
+      MAX_RETRY_DELAY_MS,
+      runDueJobs,
+    } = await import('#lib/server/feed/job-queue.ts');
+    const jevModule = await import('#lib/server/ai/jev.ts');
+    const { recordInteraction } = await import('#lib/server/interactions.ts');
+    const db = getDb();
+    const baseNow = Date.now();
+
+    await configureAiProvider(baseNow);
+
+    fetcherMocks.fetchFeed.mockImplementation(async (url: string) => ({
+      success: true,
+      title: `Fetched ${url}`,
+      description: 'Updated feed',
+      link: url,
+      items: [],
+    }));
+    archiveMocks.fetchPublisherArticle.mockImplementation(
+      async (url: string) => ({
+        title: `Extracted ${url}`,
+        content: `<p>Source ${url}: ${'Detailed distributed storage benchmark and recovery analysis. '.repeat(28)}</p>`,
+      }),
+    );
+    aiClientMocks.analyzeArticleWithMeta.mockResolvedValue({
+      analysis: {
+        summary: 'Structured summary after provider cooldown.',
+        topics: ['storage-engines'],
+        entities: ['SQLite'],
+        contentType: 'analysis',
+        relevanceScore: 0.88,
+        noveltyScore: 0.75,
+        qualityScore: 0.91,
+        signals: ['benchmarks'],
+      },
+      model: 'gpt-4o-mini',
+      usage: { promptTokens: 120, completionTokens: 45 },
+    });
+
+    const jevScoredIds: string[] = [];
+    const jevSpy = vi
+      .spyOn(jevModule, 'processJevArticle')
+      .mockImplementation(async (articleId: string) => {
+        const meta = db
+          .prepare(
+            'SELECT analysis_status FROM article_ai_metadata WHERE article_id = ?',
+          )
+          .get(articleId) as { analysis_status: string } | undefined;
+        expect(meta?.analysis_status).toBe('ready');
+        jevScoredIds.push(articleId);
+        const ts = Date.now();
+        db.prepare(
+          'UPDATE articles SET jev_score = 0.93, combined_score = 89, jev_processed_at = ?, ranking_refreshed_at = ? WHERE id = ?',
+        ).run(ts, ts, articleId);
+        return { model: 'systemone' };
+      });
+
+    try {
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, poll_interval_mins, created_at, updated_at)
+         VALUES
+           ('cd-train', 'https://cd-train.example/rss', 'Cooldown Train', 1, 0, 180, ?, ?),
+           ('cooldown-single', 'https://cd-single.example/rss', 'Cooldown Single', 0, 1, 180, ?, ?),
+           ('cooldown-bulk-1', 'https://cd-bulk-1.example/rss', 'Cooldown Bulk 1', 0, 1, 180, ?, ?),
+           ('cooldown-bulk-2', 'https://cd-bulk-2.example/rss', 'Cooldown Bulk 2', 0, 1, 180, ?, ?)`,
+      ).run(
+        baseNow - 60_000,
+        baseNow - 60_000,
+        baseNow - 60_000,
+        baseNow - 60_000,
+        baseNow - 60_000,
+        baseNow - 60_000,
+        baseNow - 60_000,
+        baseNow - 60_000,
+      );
+
+      for (let i = 0; i < 4; i += 1) {
+        const negId = `cd-neg-${i}`;
+        db.prepare(
+          `INSERT INTO articles (id, feed_id, url, title, summary, categories, fetched_at, created_at, updated_at)
+           VALUES (?, 'cd-train', ?, ?, 'Sponsored token giveaway', '["scam_giveaway","crypto_promo"]', ?, ?, ?)`,
+        ).run(
+          negId,
+          `https://cd-train.example/neg-${i}`,
+          `Crypto Token Giveaway ${i}`,
+          baseNow - 50_000 + i,
+          baseNow - 50_000,
+          baseNow - 50_000,
+        );
+        recordInteraction(negId, 'thumbs_down');
+      }
+
+      const staleScoredAt = Date.now() - 30_000;
+      const insertFeedArticles = (feedId: string) => {
+        db.prepare(
+          `INSERT INTO articles
+            (id, feed_id, url, title, summary, content, categories, read, saved, hidden, hidden_at, heuristic_score, jev_score, jev_processed_at, ranking_refreshed_at, fetched_at, created_at, updated_at)
+           VALUES
+            (?, ?, ?, ?, 'Readable summary of WAL recovery and B-tree page splits.', '<p>Readable summary teaser.</p>', '["storage_systems"]', 0, 0, 1, ?, 15, NULL, NULL, NULL, ?, ?, ?),
+            (?, ?, ?, ?, 'Sponsored token giveaway', '<p>Sponsored token giveaway</p>', '["scam_giveaway","crypto_promo"]', 0, 0, 0, NULL, 50, NULL, NULL, NULL, ?, ?, ?),
+            (?, ?, ?, ?, 'Readable summary of scheduler latency under load.', '<p>Readable summary teaser.</p>', '["kernel_systems"]', 0, 0, 0, NULL, 65, 0.91, ?, ?, ?, ?, ?)`,
+        ).run(
+          `${feedId}-recovered`,
+          feedId,
+          `https://${feedId}.example/recovered`,
+          `Systems Storage Essay (${feedId})`,
+          staleScoredAt,
+          staleScoredAt,
+          staleScoredAt,
+          staleScoredAt,
+          `${feedId}-disliked`,
+          feedId,
+          `https://${feedId}.example/disliked`,
+          `Crypto Token Giveaway Alert (${feedId})`,
+          staleScoredAt,
+          staleScoredAt,
+          staleScoredAt,
+          `${feedId}-stale`,
+          feedId,
+          `https://${feedId}.example/stale`,
+          `Kernel Scheduler Deep Dive (${feedId})`,
+          staleScoredAt,
+          staleScoredAt,
+          staleScoredAt,
+          staleScoredAt,
+          staleScoredAt,
+        );
+        db.prepare(
+          `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+           VALUES (?, ?, 'hide', ?, '{"auto":true,"reason":"preference_model"}')`,
+        ).run(`ui-${feedId}-recovered`, `${feedId}-recovered`, staleScoredAt);
+      };
+
+      for (const feedId of [
+        'cooldown-single',
+        'cooldown-bulk-1',
+        'cooldown-bulk-2',
+      ]) {
+        insertFeedArticles(feedId);
+      }
+
+      // Advance ranking feedback AFTER staleScoredAt so paused feeds' jev_score = 0.91 is stale
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, categories, read, jev_score, jev_processed_at, fetched_at, created_at, updated_at)
+         VALUES ('cd-pos-feedback', 'cd-train', 'https://cd-train.example/pos', 'Storage Engine Design', 'WAL checkpoints', '["storage_systems"]', 1, 0.85, ?, ?, ?, ?)`,
+      ).run(Date.now(), Date.now(), Date.now(), Date.now());
+      recordInteraction('cd-pos-feedback', 'thumbs_up');
+      db.prepare(
+        'UPDATE articles SET jev_score = 0.85, jev_processed_at = ? WHERE id = ?',
+      ).run(Date.now(), 'cd-pos-feedback');
+      db.prepare(
+        "DELETE FROM ranking_refresh_queue WHERE article_id = 'cd-pos-feedback'",
+      ).run();
+      db.prepare(
+        "DELETE FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = 'cd-pos-feedback'",
+      ).run();
+
+      // Track heuristic_score writes on articles to verify #274 single-pass score write deduplication
+      db.exec(`
+        CREATE TEMP TABLE cd_score_writes (article_id TEXT NOT NULL);
+        CREATE TEMP TRIGGER trg_cd_score_writes
+        AFTER UPDATE OF heuristic_score ON articles
+        BEGIN
+          INSERT INTO cd_score_writes (article_id) VALUES (NEW.id);
+        END;
+      `);
+
+      // 1. Single resume under oversized AI cooldown + active 20m Jev cooldown
+      const preSingleNow = Date.now();
+      const singleJevCooldown = preSingleNow + 20 * 60_000;
+      db.prepare(
+        `INSERT INTO app_settings (key, value, updated_at)
+         VALUES
+           ('provider_cooldown_ai_process', ?, ?),
+           ('provider_cooldown_jev_process', ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+      ).run(
+        String(preSingleNow + 365 * 24 * 60 * 60_000),
+        preSingleNow,
+        String(singleJevCooldown),
+        preSingleNow,
+      );
+
+      const singleRes = await patchFeed(
+        feedPatchEvent('cooldown-single', { enabled: true }),
+      );
+      expect(singleRes.status).toBe(200);
+      const afterSingleNow = Date.now();
+
+      getProviderCooldown(AI_PROCESS_JOB_TYPE, db, afterSingleNow);
+      const clampedAiCooldown = Number(
+        db
+          .prepare(
+            "SELECT value FROM app_settings WHERE key = 'provider_cooldown_ai_process'",
+          )
+          .pluck()
+          .get(),
+      );
+      expect(clampedAiCooldown).toBeGreaterThanOrEqual(
+        preSingleNow + MAX_RETRY_DELAY_MS,
+      );
+      expect(clampedAiCooldown).toBeLessThanOrEqual(
+        afterSingleNow + MAX_RETRY_DELAY_MS,
+      );
+      expect(
+        getProviderCooldown(JEV_PROCESS_JOB_TYPE, db, afterSingleNow),
+      ).toBe(singleJevCooldown);
+
+      // Verify #274 recovery score deduplication on single resume: exactly 1 heuristic_score write
+      expect(
+        db
+          .prepare(
+            "SELECT COUNT(*) FROM cd_score_writes WHERE article_id = 'cooldown-single-recovered'",
+          )
+          .pluck()
+          .get(),
+      ).toBe(1);
+      expect(
+        db
+          .prepare('SELECT hidden, jev_score FROM articles WHERE id = ?')
+          .get('cooldown-single-recovered'),
+      ).toEqual({ hidden: 0, jev_score: null });
+      expect(
+        db
+          .prepare('SELECT hidden FROM articles WHERE id = ?')
+          .get('cooldown-single-disliked'),
+      ).toEqual({ hidden: 1 });
+      expect(
+        db
+          .prepare('SELECT jev_score FROM articles WHERE id = ?')
+          .get('cooldown-single-stale'),
+      ).toEqual({ jev_score: null });
+
+      // 1b. Run worker immediately after single resume: feed_fetch (1) + article_crawl (2) execute while AI & Jev stay parked
+      const duringSingleCooldownNow = afterSingleNow + 1_000;
+      const singleCooldownRun = await runDueJobs({
+        now: duringSingleCooldownNow,
+        maxJobs: 15,
+      });
+      expect(singleCooldownRun.failed).toBe(0);
+      expect(singleCooldownRun.completed).toBe(3);
+      expect(aiClientMocks.analyzeArticleWithMeta).not.toHaveBeenCalled();
+      expect(jevScoredIds).toEqual([]);
+      expect(getNextQueuedJobAt(duringSingleCooldownNow)).toBe(
+        clampedAiCooldown,
+      );
+
+      // 2. Bulk resume under active 15m AI cooldown + oversized multi-day Jev cooldown
+      db.exec('DELETE FROM cd_score_writes');
+      const preBulkNow = Date.now();
+      const activeAiCooldown = preBulkNow + 15 * 60_000;
+      db.prepare(
+        `INSERT INTO app_settings (key, value, updated_at)
+         VALUES
+           ('provider_cooldown_ai_process', ?, ?),
+           ('provider_cooldown_jev_process', ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+      ).run(
+        String(activeAiCooldown),
+        preBulkNow,
+        String(preBulkNow + 30 * 24 * 60 * 60_000),
+        preBulkNow,
+      );
+
+      const bulkRes = await postBatch(
+        feedBatchEvent({
+          action: 'enable',
+          feedIds: ['cooldown-bulk-1', 'cooldown-bulk-2'],
+        }),
+      );
+      expect(bulkRes.status).toBe(200);
+      const afterBulkNow = Date.now();
+
+      getProviderCooldown(JEV_PROCESS_JOB_TYPE, db, afterBulkNow);
+      const clampedJevCooldown = Number(
+        db
+          .prepare(
+            "SELECT value FROM app_settings WHERE key = 'provider_cooldown_jev_process'",
+          )
+          .pluck()
+          .get(),
+      );
+      expect(clampedJevCooldown).toBeGreaterThanOrEqual(
+        preBulkNow + MAX_RETRY_DELAY_MS,
+      );
+      expect(clampedJevCooldown).toBeLessThanOrEqual(
+        afterBulkNow + MAX_RETRY_DELAY_MS,
+      );
+      expect(getProviderCooldown(AI_PROCESS_JOB_TYPE, db, afterBulkNow)).toBe(
+        activeAiCooldown,
+      );
+
+      // Verify #274 recovery score deduplication on bulk resume: 1 score write per recovered article
+      expect(
+        db
+          .prepare(
+            `SELECT article_id, COUNT(*) AS writes
+             FROM cd_score_writes
+             WHERE article_id IN ('cooldown-bulk-1-recovered', 'cooldown-bulk-2-recovered')
+             GROUP BY article_id
+             ORDER BY article_id`,
+          )
+          .all(),
+      ).toEqual([
+        { article_id: 'cooldown-bulk-1-recovered', writes: 1 },
+        { article_id: 'cooldown-bulk-2-recovered', writes: 1 },
+      ]);
+      for (const feedId of ['cooldown-bulk-1', 'cooldown-bulk-2']) {
+        expect(
+          db
+            .prepare('SELECT hidden FROM articles WHERE id = ?')
+            .get(`${feedId}-recovered`),
+        ).toEqual({ hidden: 0 });
+        expect(
+          db
+            .prepare('SELECT hidden FROM articles WHERE id = ?')
+            .get(`${feedId}-disliked`),
+        ).toEqual({ hidden: 1 });
+        expect(
+          db
+            .prepare('SELECT jev_score FROM articles WHERE id = ?')
+            .get(`${feedId}-stale`),
+        ).toEqual({ jev_score: null });
+      }
+
+      // 3. Under AI-only cooldown (Jev cooldown cleared): bulk feed_fetch (2) and article_crawl (4) run immediately while sqlArticleAiWaveHeld holds Jev behind parked AI jobs
+      db.prepare(
+        "DELETE FROM app_settings WHERE key = 'provider_cooldown_jev_process'",
+      ).run();
+      const duringCooldownNow = afterBulkNow + 1_000;
+      const cooldownRun = await runDueJobs({
+        now: duringCooldownNow,
+        maxJobs: 30,
+      });
+      expect(cooldownRun.failed).toBe(0);
+      expect(cooldownRun.completed).toBeGreaterThan(0);
+      expect(aiClientMocks.analyzeArticleWithMeta).not.toHaveBeenCalled();
+      expect(jevScoredIds).toEqual([]);
+      expect(getNextQueuedJobAt(duringCooldownNow)).toBeLessThanOrEqual(
+        activeAiCooldown,
+      );
+
+      // Restore clamped Jev cooldown so stage 4 exercises AI completion while Jev remains held
+      db.prepare(
+        `INSERT INTO app_settings (key, value, updated_at)
+         VALUES ('provider_cooldown_jev_process', ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+      ).run(String(clampedJevCooldown), duringCooldownNow);
+
+      // 4. Past AI cooldown (16m) but still inside Jev cooldown (1h): AI completes for all 6 visible articles while Jev stays held
+      const afterAiCooldownNow = activeAiCooldown + 60_000;
+      const aiDrainRun = await runDueJobs({
+        now: afterAiCooldownNow,
+        maxJobs: 30,
+      });
+      expect(aiDrainRun.failed).toBe(0);
+      expect(aiClientMocks.analyzeArticleWithMeta).toHaveBeenCalledTimes(6);
+      expect(jevScoredIds).toEqual([]);
+      expect(getNextQueuedJobAt(afterAiCooldownNow)).toBe(clampedJevCooldown);
+
+      // 5. Past Jev cooldown: ranking_refresh_queue flushes and all 6 visible resumed articles receive fresh SystemOne scores
+      const afterJevCooldownNow = clampedJevCooldown + 60_000;
+      for (let i = 0; i < 4; i += 1) {
+        const run = await runDueJobs({
+          now: afterJevCooldownNow + i * 5_000,
+          maxJobs: 30,
+        });
+        if (run.processed === 0) break;
+      }
+
+      const expectedVisibleIds = [
+        'cooldown-bulk-1-recovered',
+        'cooldown-bulk-1-stale',
+        'cooldown-bulk-2-recovered',
+        'cooldown-bulk-2-stale',
+        'cooldown-single-recovered',
+        'cooldown-single-stale',
+      ];
+      expect([...jevScoredIds].sort()).toEqual(expectedVisibleIds);
+      const finalScored = db
+        .prepare(
+          `SELECT id FROM articles
+           WHERE feed_id IN ('cooldown-single', 'cooldown-bulk-1', 'cooldown-bulk-2')
+             AND jev_score IS NOT NULL
+           ORDER BY id`,
+        )
+        .pluck()
+        .all();
+      expect(finalScored).toEqual(expectedVisibleIds);
+    } finally {
+      db.exec(`
+        DROP TRIGGER IF EXISTS trg_cd_score_writes;
+        DROP TABLE IF EXISTS cd_score_writes;
+      `);
+      jevSpy.mockRestore();
+    }
+  });
+
+  it('reconciles ranking provider switches, AI config rotations and model changes, overflow skipped bookmarks, and canceled mid-fetch resume across single and bulk resume', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { PATCH: patchFeed } =
+      await import('../../../routes/api/feeds/[id]/+server');
+    const { POST: postBatch } =
+      await import('../../../routes/api/feeds/batch/+server');
+    const { POST: postAiConfig } =
+      await import('../../../routes/api/ai/config/+server');
+    const modelsDevMod = await import('#lib/server/ai/models-dev.ts');
+    const { normalizeArticlePromptInput, normalizeArticleRankingInput } =
+      await import('#lib/server/ai/prompts.ts');
+    const { recordPromptSnapshot } =
+      await import('#lib/server/ai/prompt-snapshots.ts');
+    const { applySettingsMutation } = await import('#lib/server/settings.ts');
+    const { flushRankingRefreshQueue } =
+      await import('#lib/server/ranking-freshness.ts');
+    const { getRankingProviderSnapshot } =
+      await import('#lib/server/ranking-provider.ts');
+    const { runDueJobs } = await import('#lib/server/feed/job-queue.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    process.env.JEV_API_KEY = 'test-jev-key';
+    process.env.SUBQ_API_KEY = 'test-subq-key';
+
+    const getProviderSpy = vi
+      .spyOn(modelsDevMod, 'getProvider')
+      .mockImplementation(async (id: string) =>
+        id === 'openai'
+          ? {
+              id: 'openai',
+              name: 'OpenAI',
+              baseUrl: 'https://api.openai.com/v1',
+              requiredEnvVars: ['OPENAI_API_KEY'],
+              models: [
+                {
+                  id: 'gpt-4o-mini',
+                  name: 'GPT-4o mini',
+                  contextWindow: 128_000,
+                  inputPrice: 0.15,
+                  outputPrice: 0.6,
+                  temperature: true,
+                },
+                {
+                  id: 'gpt-4.1-mini',
+                  name: 'GPT-4.1 mini',
+                  contextWindow: 128_000,
+                  inputPrice: 0.4,
+                  outputPrice: 1.6,
+                  temperature: true,
+                },
+              ],
+            }
+          : undefined,
+      );
+
+    const subqScoredTitles: string[] = [];
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async (input, init) => {
+        const url =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        expect(url).toBe('https://api.subq.ai/v1/systemone');
+        const body = JSON.parse(String(init?.body || '{}')) as {
+          model?: string;
+          state?: { candidate?: { title?: string; summary?: string } };
+        };
+        expect(body.model).toBe('subq-snap-preview');
+        subqScoredTitles.push(String(body.state?.candidate?.title || ''));
+        return new Response(
+          JSON.stringify({
+            model: 'subq-snap-preview',
+            answers: { would_open: { noul: 0.84 } },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      });
+
+    fetcherMocks.fetchFeed.mockImplementation(async (url: string) => ({
+      success: true,
+      title: `Fetched ${url}`,
+      description: 'Updated feed',
+      link: url,
+      items: [],
+    }));
+    aiClientMocks.analyzeArticleWithMeta.mockImplementation(async () => ({
+      analysis: {
+        summary: 'Fresh AI summary after config/resume.',
+        topics: ['distributed_systems'],
+        entities: ['SQLite'],
+        contentType: 'analysis',
+        relevanceScore: 0.86,
+        noveltyScore: 0.72,
+        qualityScore: 0.9,
+        signals: ['technical_depth'],
+      },
+      model: 'gpt-4o-mini',
+      usage: { promptTokens: 110, completionTokens: 42 },
+    }));
+
+    const postAi = (payload: unknown) =>
+      postAiConfig({
+        request: new Request('http://localhost/api/ai/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        }),
+        locals: { sessionId: 'sess-1' },
+      } as Parameters<typeof postAiConfig>[0]);
+
+    try {
+      // Configure initial AI model (openai / gpt-4o-mini) before seeding paused feeds
+      expect(
+        (
+          await postAi({
+            providerId: 'openai',
+            modelId: 'gpt-4o-mini',
+            config: { OPENAI_API_KEY: 'sk-initial' },
+          })
+        ).status,
+      ).toBe(200);
+
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, poll_interval_mins, created_at, updated_at)
+         VALUES
+           ('prov-single', 'https://prov-single.example/rss', 'Provider Single', 0, 0, 180, ?, ?),
+           ('prov-bulk-1', 'https://prov-bulk-1.example/rss', 'Provider Bulk 1', 0, 0, 180, ?, ?),
+           ('prov-bulk-2', 'https://prov-bulk-2.example/rss', 'Provider Bulk 2', 0, 0, 180, ?, ?)`,
+      ).run(
+        now - 100_000,
+        now - 100_000,
+        now - 100_000,
+        now - 100_000,
+        now - 100_000,
+        now - 100_000,
+      );
+
+      // Seed mid-fetch canceled processing jobs on prov-single and prov-bulk-1 to verify has_active_fetch_log
+      db.prepare(
+        `INSERT INTO feed_fetch_logs (id, feed_id, status, started_at, completed_at, created_at)
+         VALUES
+           ('log-cancel-single', 'prov-single', 'canceled', ?, ?, ?),
+           ('log-cancel-bulk-1', 'prov-bulk-1', 'canceled', ?, ?, ?)`,
+      ).run(
+        now - 5_000,
+        now - 2_000,
+        now - 5_000,
+        now - 5_000,
+        now - 2_000,
+        now - 5_000,
+      );
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, scheduled_at, started_at, created_at)
+         VALUES
+           ('aborted-proc-single', 'feed_fetch', 'processing', ?, 1, 4, ?, ?, ?),
+           ('aborted-proc-bulk-1', 'feed_fetch', 'processing', ?, 1, 4, ?, ?, ?)`,
+      ).run(
+        JSON.stringify({ feedId: 'prov-single', force: true }),
+        now - 5_000,
+        now - 5_000,
+        now - 5_000,
+        JSON.stringify({ feedId: 'prov-bulk-1', force: true }),
+        now - 5_000,
+        now - 5_000,
+        now - 5_000,
+      );
+
+      const summaryBody =
+        'Detailed consensus protocol analysis with benchmark numbers and failure modes.';
+      const insArt = db.prepare(
+        `INSERT INTO articles
+          (id, feed_id, url, title, summary, content, read, saved, jev_score, jev_processed_at, fetched_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      const insMeta = db.prepare(
+        `INSERT INTO article_ai_metadata
+          (id, article_id, summary, analysis_status, analysis_error, processed_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      );
+      const insJob = db.prepare(
+        `INSERT INTO jobs
+          (id, type, status, payload, result, error_message, attempts, max_attempts, completed_at, created_at)
+         VALUES (?, 'ai_process', 'failed', ?, ?, ?, 3, 3, ?, ?)`,
+      );
+
+      // Seed 99 already-ready unread filler articles on prov-single so rank 102 saved bookmark lands outside allow_enrichment (MAX_PER_FEED_RECENT_ARTICLES = 100)
+      db.transaction(() => {
+        for (let i = 0; i < 99; i += 1) {
+          const id = `prov-single-ready-${i.toString().padStart(2, '0')}`;
+          const ts = now - 1_000 - i * 10;
+          insArt.run(
+            id,
+            'prov-single',
+            `https://prov-single.example/ready-${i}`,
+            `Ready Single Filler ${i}`,
+            summaryBody,
+            `<p>${summaryBody}</p>`,
+            1,
+            0,
+            null,
+            null,
+            ts,
+            ts,
+            ts,
+          );
+          insMeta.run(
+            `meta-${id}`,
+            id,
+            'Existing ready archive summary',
+            'ready',
+            '',
+            ts,
+            ts,
+          );
+        }
+      })();
+
+      // Key articles on prov-single (ranks 1, 2, 3, and rank 103 overflow saved bookmark)
+      insArt.run(
+        'prov-single-transient',
+        'prov-single',
+        'https://prov-single.example/transient',
+        'Single Transient Failed Story',
+        summaryBody,
+        `<p>${summaryBody}</p>`,
+        0,
+        0,
+        0.79,
+        now - 40_000,
+        now - 100,
+        now - 40_000,
+        now - 40_000,
+      );
+      insMeta.run(
+        'meta-single-transient',
+        'prov-single-transient',
+        '',
+        'failed',
+        '503 upstream gateway timeout',
+        now - 40_000,
+        now - 40_000,
+      );
+      insJob.run(
+        'job-single-transient',
+        JSON.stringify({
+          articleId: 'prov-single-transient',
+          feedId: 'prov-single',
+        }),
+        '{}',
+        '503 upstream gateway timeout',
+        now - 40_000,
+        now - 40_000,
+      );
+
+      insArt.run(
+        'prov-single-trunc',
+        'prov-single',
+        'https://prov-single.example/trunc',
+        'Single Truncated Story',
+        summaryBody,
+        `<p>${summaryBody}</p>`,
+        0,
+        0,
+        null,
+        null,
+        now - 200,
+        now - 40_000,
+        now - 40_000,
+      );
+      insMeta.run(
+        'meta-single-trunc',
+        'prov-single-trunc',
+        '',
+        'failed',
+        'Model output truncated at token limit',
+        now - 40_000,
+        now - 40_000,
+      );
+      insJob.run(
+        'job-single-trunc',
+        JSON.stringify({
+          articleId: 'prov-single-trunc',
+          feedId: 'prov-single',
+        }),
+        JSON.stringify({ permanent: true, truncation: true }),
+        'Model output truncated at token limit',
+        now - 40_000,
+        now - 40_000,
+      );
+
+      insArt.run(
+        'prov-single-prompt-stale',
+        'prov-single',
+        'https://prov-single.example/prompt-stale',
+        'Single Prompt Stale Story',
+        'Updated expanded article body after publisher edit.',
+        '<p>Updated expanded article body after publisher edit.</p>',
+        0,
+        0,
+        null,
+        null,
+        now - 300,
+        now - 40_000,
+        now - 40_000,
+      );
+      insMeta.run(
+        'meta-single-prompt-stale',
+        'prov-single-prompt-stale',
+        'Old teaser summary',
+        'ready',
+        '',
+        now - 40_000,
+        now - 40_000,
+      );
+      recordPromptSnapshot(
+        db,
+        'prov-single-prompt-stale',
+        {
+          metadataId: 'meta-single-prompt-stale',
+          createdAt: now - 40_000,
+          revision: 1,
+          promptInput: normalizeArticlePromptInput({
+            title: 'Single Prompt Stale Story',
+            author: '',
+            categories: '[]',
+            summary: 'Original short teaser before edit.',
+            content: '<p>Original short teaser before edit.</p>',
+          }),
+          rankingInput: normalizeArticleRankingInput({
+            title: 'Single Prompt Stale Story',
+            author: '',
+            categories: '[]',
+            summary: 'Original short teaser before edit.',
+            content: '<p>Original short teaser before edit.</p>',
+          }),
+        },
+        now - 40_000,
+      );
+
+      // Rank 103 on prov-single: saved bookmark outside allow_enrichment with analysis_status = 'skipped'
+      insArt.run(
+        'prov-single-overflow-saved',
+        'prov-single',
+        'https://prov-single.example/overflow-saved',
+        'Single Overflow Saved Bookmark',
+        summaryBody,
+        `<p>${summaryBody}</p>`,
+        1,
+        1,
+        null,
+        null,
+        now - 90_000,
+        now - 90_000,
+        now - 90_000,
+      );
+      insMeta.run(
+        'meta-single-overflow-saved',
+        'prov-single-overflow-saved',
+        '',
+        'skipped',
+        '',
+        now - 90_000,
+        now - 90_000,
+      );
+
+      // Bulk paused feeds: transient failed + permanent truncation + unscored unread
+      insArt.run(
+        'prov-bulk-1-transient',
+        'prov-bulk-1',
+        'https://prov-bulk-1.example/transient',
+        'Bulk 1 Transient Failed Story',
+        summaryBody,
+        `<p>${summaryBody}</p>`,
+        0,
+        0,
+        0.81,
+        now - 40_000,
+        now - 150,
+        now - 40_000,
+        now - 40_000,
+      );
+      insMeta.run(
+        'meta-bulk-1-transient',
+        'prov-bulk-1-transient',
+        '',
+        'failed',
+        '502 upstream bad gateway',
+        now - 40_000,
+        now - 40_000,
+      );
+      insJob.run(
+        'job-bulk-1-transient',
+        JSON.stringify({
+          articleId: 'prov-bulk-1-transient',
+          feedId: 'prov-bulk-1',
+        }),
+        '{}',
+        '502 upstream bad gateway',
+        now - 40_000,
+        now - 40_000,
+      );
+
+      insArt.run(
+        'prov-bulk-2-trunc',
+        'prov-bulk-2',
+        'https://prov-bulk-2.example/trunc',
+        'Bulk 2 Truncated Story',
+        summaryBody,
+        `<p>${summaryBody}</p>`,
+        0,
+        0,
+        null,
+        null,
+        now - 250,
+        now - 40_000,
+        now - 40_000,
+      );
+      insMeta.run(
+        'meta-bulk-2-trunc',
+        'prov-bulk-2-trunc',
+        '',
+        'failed',
+        'Output limit reached during generation',
+        now - 40_000,
+        now - 40_000,
+      );
+      insJob.run(
+        'job-bulk-2-trunc',
+        JSON.stringify({
+          articleId: 'prov-bulk-2-trunc',
+          feedId: 'prov-bulk-2',
+        }),
+        JSON.stringify({ permanent: true, truncation: true }),
+        'Output limit reached during generation',
+        now - 40_000,
+        now - 40_000,
+      );
+
+      // 1. Switch ranking_provider from jev -> subq while all 3 feeds are paused (with zero user_interactions)
+      db.prepare(
+        "DELETE FROM app_settings WHERE key = 'ranking_feedback_revision'",
+      ).run();
+      db.prepare(
+        `INSERT INTO app_settings (key, value, updated_at)
+         VALUES ('provider_cooldown_jev_process', ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+      ).run(String(now + 600_000), now);
+
+      const switchRes = applySettingsMutation('ranking_provider', 'subq');
+      expect(switchRes).toMatchObject({
+        success: true,
+        provider: 'subq',
+        configured: true,
+        changed: true,
+      });
+      expect(getRankingProviderSnapshot(db)).toEqual({
+        provider: 'subq',
+        revision: 1,
+      });
+      expect(
+        db
+          .prepare(
+            "SELECT value FROM app_settings WHERE key = 'provider_cooldown_jev_process'",
+          )
+          .get(),
+      ).toBeUndefined();
+
+      // Worker flush while feeds are paused purges paused-feed ranking_refresh_queue rows without calling SubQ
+      await flushRankingRefreshQueue(now + 1_000, 200);
+      expect(
+        db.prepare('SELECT COUNT(*) FROM ranking_refresh_queue').pluck().get(),
+      ).toBe(0);
+      expect(subqScoredTitles).toEqual([]);
+
+      // 2. Clear AI config, then re-save same model via keyless loopback, then rotate key on same model while feeds stay paused
+      expect((await postAi({ clear: true })).status).toBe(200);
+      expect(
+        (
+          await postAi({
+            providerId: 'openai',
+            modelId: 'gpt-4o-mini',
+            config: {},
+            customBaseUrl: 'http://127.0.0.1:11434/v1',
+          })
+        ).status,
+      ).toBe(200);
+
+      // Keyless loopback re-save on same model resets transient failures while preserving truncation tombstones
+      expect(
+        db
+          .prepare(
+            `SELECT article_id, analysis_status
+             FROM article_ai_metadata
+             WHERE article_id IN ('prov-single-transient', 'prov-single-trunc', 'prov-bulk-1-transient', 'prov-bulk-2-trunc')
+             ORDER BY article_id`,
+          )
+          .all(),
+      ).toEqual([
+        { article_id: 'prov-bulk-1-transient', analysis_status: 'pending' },
+        { article_id: 'prov-bulk-2-trunc', analysis_status: 'failed' },
+        { article_id: 'prov-single-transient', analysis_status: 'pending' },
+        { article_id: 'prov-single-trunc', analysis_status: 'failed' },
+      ]);
+
+      // Rotate key back to public endpoint on same model (gpt-4o-mini) while paused
+      expect(
+        (
+          await postAi({
+            providerId: 'openai',
+            modelId: 'gpt-4o-mini',
+            config: { OPENAI_API_KEY: 'sk-rotated-same-model' },
+            customBaseUrl: '',
+          })
+        ).status,
+      ).toBe(200);
+
+      // Record updated prompt snapshot for prov-single-prompt-stale against current scope/revision with stale prompt hash
+      const currentRev = Number(
+        db
+          .prepare(
+            "SELECT value FROM app_settings WHERE key = 'ai_config_revision'",
+          )
+          .pluck()
+          .get() || 0,
+      );
+      recordPromptSnapshot(
+        db,
+        'prov-single-prompt-stale',
+        {
+          metadataId: 'meta-single-prompt-stale',
+          createdAt: now - 40_000,
+          revision: currentRev,
+          modelScope: { providerId: 'openai', modelId: 'gpt-4o-mini' },
+          promptInput: normalizeArticlePromptInput({
+            title: 'Single Prompt Stale Story',
+            author: '',
+            categories: '[]',
+            summary: 'Original short teaser before edit.',
+            content: '<p>Original short teaser before edit.</p>',
+          }),
+          rankingInput: normalizeArticleRankingInput({
+            title: 'Single Prompt Stale Story',
+            author: '',
+            categories: '[]',
+            summary: 'Original short teaser before edit.',
+            content: '<p>Original short teaser before edit.</p>',
+          }),
+        },
+        now,
+      );
+
+      // 3. Resume single feed (PATCH) and bulk feeds (POST /api/feeds/batch)
+      const singleResumeRes = await patchFeed(
+        feedPatchEvent('prov-single', { enabled: true }),
+      );
+      expect(singleResumeRes.status).toBe(200);
+
+      const bulkResumeRes = await postBatch(
+        feedBatchEvent({
+          action: 'enable',
+          feedIds: ['prov-bulk-1', 'prov-bulk-2'],
+        }),
+      );
+      expect(bulkResumeRes.status).toBe(200);
+
+      // Canceled mid-fetch processing jobs did NOT suppress fresh queued forced feed_fetch jobs
+      const queuedFetchFeeds = db
+        .prepare(
+          `SELECT json_extract(payload, '$.feedId') AS feed_id
+           FROM jobs
+           WHERE type = 'feed_fetch' AND status = 'queued'
+           ORDER BY feed_id`,
+        )
+        .pluck()
+        .all();
+      expect(queuedFetchFeeds).toEqual([
+        'prov-bulk-1',
+        'prov-bulk-2',
+        'prov-single',
+      ]);
+
+      // Overflow saved bookmark (rank 103, allow_enrichment = 0) had skipped AI metadata reset to pending
+      expect(
+        db
+          .prepare(
+            'SELECT analysis_status FROM article_ai_metadata WHERE article_id = ?',
+          )
+          .pluck()
+          .get('prov-single-overflow-saved'),
+      ).toBe('pending');
+
+      // Stale prompt snapshot marked prov-single-prompt-stale processed_at = NULL and queued ai_process, while truncated items were NOT queued
+      const queuedAiIds = db
+        .prepare(
+          `SELECT json_extract(payload, '$.articleId') AS article_id
+           FROM jobs
+           WHERE type = 'ai_process' AND status = 'queued'
+           ORDER BY article_id`,
+        )
+        .pluck()
+        .all();
+      expect(queuedAiIds).toEqual([
+        'prov-bulk-1-transient',
+        'prov-single-prompt-stale',
+        'prov-single-transient',
+      ]);
+
+      // Ranking refresh queue re-queued unread + saved items via providerRevision > 0, skipping the 99 read-unsaved archive items
+      const queuedRefreshIds = db
+        .prepare(
+          'SELECT article_id FROM ranking_refresh_queue ORDER BY article_id',
+        )
+        .pluck()
+        .all();
+      expect(queuedRefreshIds).toEqual([
+        'prov-bulk-1-transient',
+        'prov-bulk-2-trunc',
+        'prov-single-overflow-saved',
+        'prov-single-prompt-stale',
+        'prov-single-transient',
+        'prov-single-trunc',
+      ]);
+
+      // Clean up the synthetic pre-canceled processing jobs so worker cycles drain cleanly
+      db.prepare(
+        "DELETE FROM jobs WHERE id IN ('aborted-proc-single', 'aborted-proc-bulk-1')",
+      ).run();
+
+      let drainNow = Date.now() + 5_000;
+      for (let i = 0; i < 8; i += 1) {
+        const run = await runDueJobs({ now: drainNow, maxJobs: 20 });
+        drainNow += 2_000;
+        if (run.processed === 0) break;
+      }
+
+      // Non-truncated items (3 immediate + 1 overflow saved bookmark via refillAiBackfillWave) were AI-enriched; truncated items stayed failed
+      expect(aiClientMocks.analyzeArticleWithMeta).toHaveBeenCalledTimes(4);
+      expect(
+        db
+          .prepare(
+            `SELECT article_id, analysis_status
+             FROM article_ai_metadata
+             WHERE article_id IN (
+               'prov-single-transient',
+               'prov-single-prompt-stale',
+               'prov-single-overflow-saved',
+               'prov-bulk-1-transient',
+               'prov-single-trunc',
+               'prov-bulk-2-trunc'
+             )
+             ORDER BY article_id`,
+          )
+          .all(),
+      ).toEqual([
+        { article_id: 'prov-bulk-1-transient', analysis_status: 'ready' },
+        { article_id: 'prov-bulk-2-trunc', analysis_status: 'failed' },
+        {
+          article_id: 'prov-single-overflow-saved',
+          analysis_status: 'ready',
+        },
+        { article_id: 'prov-single-prompt-stale', analysis_status: 'ready' },
+        { article_id: 'prov-single-transient', analysis_status: 'ready' },
+        { article_id: 'prov-single-trunc', analysis_status: 'failed' },
+      ]);
+
+      // All 6 unread/saved resumed items were prioritized and scored by SubQ (0.84)
+      expect(subqScoredTitles).toEqual(
+        expect.arrayContaining([
+          'Bulk 1 Transient Failed Story',
+          'Bulk 2 Truncated Story',
+          'Single Overflow Saved Bookmark',
+          'Single Prompt Stale Story',
+          'Single Transient Failed Story',
+          'Single Truncated Story',
+        ]),
+      );
+      expect(
+        db
+          .prepare(
+            `SELECT id, jev_score
+             FROM articles
+             WHERE id IN (
+               'prov-single-transient',
+               'prov-single-prompt-stale',
+               'prov-single-overflow-saved',
+               'prov-bulk-1-transient',
+               'prov-single-trunc',
+               'prov-bulk-2-trunc'
+             )
+             ORDER BY id`,
+          )
+          .all(),
+      ).toEqual([
+        { id: 'prov-bulk-1-transient', jev_score: 0.84 },
+        { id: 'prov-bulk-2-trunc', jev_score: 0.84 },
+        { id: 'prov-single-overflow-saved', jev_score: 0.84 },
+        { id: 'prov-single-prompt-stale', jev_score: 0.84 },
+        { id: 'prov-single-transient', jev_score: 0.84 },
+        { id: 'prov-single-trunc', jev_score: 0.84 },
+      ]);
+
+      // 4. Pause single + bulk feeds, switch AI model (gpt-4o-mini -> gpt-4.1-mini) while paused, then single + bulk resume
+      expect(
+        (await patchFeed(feedPatchEvent('prov-single', { enabled: false })))
+          .status,
+      ).toBe(200);
+      expect(
+        (
+          await postBatch(
+            feedBatchEvent({
+              action: 'disable',
+              feedIds: ['prov-bulk-1', 'prov-bulk-2'],
+            }),
+          )
+        ).status,
+      ).toBe(200);
+
+      aiClientMocks.analyzeArticleWithMeta.mockClear();
+      expect(
+        (
+          await postAi({
+            providerId: 'openai',
+            modelId: 'gpt-4.1-mini',
+            config: {},
+          })
+        ).status,
+      ).toBe(200);
+
+      // Model change while paused cleared truncation tombstones to pending without queueing paused feeds yet
+      expect(
+        db
+          .prepare(
+            "SELECT COUNT(*) FROM jobs WHERE type = 'ai_process' AND status = 'queued'",
+          )
+          .pluck()
+          .get(),
+      ).toBe(0);
+      expect(
+        db
+          .prepare(
+            `SELECT article_id, analysis_status
+             FROM article_ai_metadata
+             WHERE article_id IN ('prov-single-trunc', 'prov-bulk-2-trunc')
+             ORDER BY article_id`,
+          )
+          .all(),
+      ).toEqual([
+        { article_id: 'prov-bulk-2-trunc', analysis_status: 'pending' },
+        { article_id: 'prov-single-trunc', analysis_status: 'pending' },
+      ]);
+
+      // Single + bulk resume now queues and enriches both previously truncated items on the new model
+      expect(
+        (await patchFeed(feedPatchEvent('prov-single', { enabled: true })))
+          .status,
+      ).toBe(200);
+      expect(
+        (
+          await postBatch(
+            feedBatchEvent({
+              action: 'enable',
+              feedIds: ['prov-bulk-1', 'prov-bulk-2'],
+            }),
+          )
+        ).status,
+      ).toBe(200);
+
+      for (let i = 0; i < 6; i += 1) {
+        const run = await runDueJobs({ now: drainNow, maxJobs: 20 });
+        drainNow += 2_000;
+        if (run.processed === 0) break;
+      }
+
+      expect(aiClientMocks.analyzeArticleWithMeta).toHaveBeenCalledTimes(2);
+      expect(
+        db
+          .prepare(
+            `SELECT article_id, analysis_status
+             FROM article_ai_metadata
+             WHERE article_id IN ('prov-single-trunc', 'prov-bulk-2-trunc')
+             ORDER BY article_id`,
+          )
+          .all(),
+      ).toEqual([
+        { article_id: 'prov-bulk-2-trunc', analysis_status: 'ready' },
+        { article_id: 'prov-single-trunc', analysis_status: 'ready' },
+      ]);
+    } finally {
+      fetchSpy.mockRestore();
+      getProviderSpy.mockRestore();
     }
   });
 

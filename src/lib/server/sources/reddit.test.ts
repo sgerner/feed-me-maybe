@@ -937,6 +937,42 @@ describe('fetchRedditSource', () => {
     expect(mockFetch).not.toHaveBeenCalled();
   });
 
+  it('preserves multi-day Reddit Retry-After headers and ignores past Retry-After dates', async () => {
+    vi.mocked(fetchFeed).mockResolvedValue({
+      success: false,
+      items: [],
+      error: 'HTTP error 429',
+    });
+
+    const before = Date.now();
+    const mockFetch = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 429,
+      headers: new Headers({ 'retry-after': String(30 * 86_400) }),
+      text: async () => '',
+    });
+    vi.stubGlobal('fetch', mockFetch);
+
+    const source = normalizeRedditUrl('https://reddit.com/r/test');
+    const delayed = await fetchRedditSource(source);
+    const after = Date.now();
+    expect(delayed.httpStatus).toBe(429);
+    expect(delayed.retryAt).toBeGreaterThanOrEqual(before + 30 * 86_400_000);
+    expect(delayed.retryAt).toBeLessThanOrEqual(after + 30 * 86_400_000);
+
+    mockFetch.mockResolvedValue({
+      ok: false,
+      status: 503,
+      headers: new Headers({
+        'retry-after': new Date(before - 60_000).toUTCString(),
+      }),
+      text: async () => '',
+    });
+    const past = await fetchRedditSource(source);
+    expect(past.httpStatus).toBe(503);
+    expect(past.retryAt).toBeUndefined();
+  });
+
   it('attaches lazy sanitized bodies for 500-char summary checks on posts and live comments', async () => {
     const { getRawFetchedItemBodies } =
       await import('#lib/server/feed/fetcher.ts');

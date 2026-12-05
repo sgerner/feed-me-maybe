@@ -427,7 +427,7 @@ export const GET: RequestHandler = async ({ locals, url }) => {
     return Response.json({
       articles: queryGlobalArticleRankingByIds(
         db,
-        whereClause,
+        feedId ? `f.enabled = 1 AND (${whereClause})` : whereClause,
         params,
         articleIds,
         sort,

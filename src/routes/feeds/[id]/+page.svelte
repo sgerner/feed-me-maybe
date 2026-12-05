@@ -77,6 +77,7 @@
     last_http_status?: number | null;
     redirected_from_url?: string | null;
     saved_count?: number;
+    last_fetch_status?: string | null;
     last_error?: string | null;
     open_mode?: string | null;
     poll_interval_mins?: number | null;
@@ -1242,9 +1243,10 @@
           {/if}
         </div>
       {/if}
-      {#if feed.error_count > 0}
+      {#if feed.error_count > 0 || feed.last_fetch_status === 'error'}
+        {@const displayErrorCount = Math.max(1, Number(feed.error_count || 0))}
         <p class="mt-3 break-words text-sm text-error-300">
-          {feed.error_count} failed {feed.error_count === 1
+          {displayErrorCount} failed {displayErrorCount === 1
             ? 'attempt'
             : 'attempts'}
           {#if feed.last_error}<span class="block">{feed.last_error}</span>{/if}
@@ -2282,7 +2284,7 @@
     </FeedToolbar>
   {/if}
 
-  {#key `${pageData.feedId}:${currentUnreadOnly}:${currentSort}:${Boolean(pageData.showHiddenContent)}`}
+  {#key `${pageData.feedId}:${currentUnreadOnly}:${currentSort}:${Boolean(pageData.showHiddenContent)}:${Boolean(feed.enabled)}`}
     <ArticleList
       bind:articles
       totalPages={pageData.totalPages}
@@ -2291,7 +2293,7 @@
       initialNextCursor={pageData.nextCursor}
       feedId={pageData.feedId}
       unreadOnly={currentUnreadOnly}
-      liveUpdates={!pageData.showHiddenContent}
+      liveUpdates={!pageData.showHiddenContent && Boolean(feed.enabled)}
       {loadMoreSearchParams}
       showInfiniteScroll={!pageData.showHiddenContent}
       feedbackMode={pageData.showHiddenContent ? 'boost' : 'standard'}

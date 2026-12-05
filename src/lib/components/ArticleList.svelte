@@ -2247,6 +2247,7 @@
   }
 
   function handleNewArticles(event: Event): void {
+    if (!liveUpdates || liveUpdatesDisposed) return;
     const ids = extractLiveArticleIds(
       (event as CustomEvent<{ ids?: unknown; feedId?: unknown }>).detail,
       feedId,

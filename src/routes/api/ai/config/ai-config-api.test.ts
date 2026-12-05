@@ -869,6 +869,139 @@ describe('AI configuration API', () => {
     ).toEqual({ apiKey: 'sk-rotated-during-outage' });
   });
 
+  it('preserves truncation tombstones across same-model saves and clear+re-save, resets all failed jobs on explicit retryFailed, and resets truncation tombstones when provider or model changes', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    const initialSave = await post({
+      providerId: 'test-provider',
+      modelId: 'test-model',
+      config: { TEST_API_KEY: 'sk-initial' },
+    });
+    expect(initialSave.status).toBe(200);
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, enabled, created_at, updated_at) VALUES (?, ?, 1, ?, ?)',
+    ).run('trunc-api-feed', 'https://example.com/trunc-api', now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, read, saved, fetched_at, created_at, updated_at)
+       VALUES ('art-api-transient', 'trunc-api-feed', 'https://example.com/t1', 'Transient', 'Readable summary text', 0, 0, ?, ?, ?),
+              ('art-api-trunc', 'trunc-api-feed', 'https://example.com/t2', 'Truncated', 'Readable summary text', 0, 0, ?, ?, ?)`,
+    ).run(now, now, now, now - 1, now, now);
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, analysis_status, analysis_error, processed_at, created_at)
+       VALUES ('meta-transient', 'art-api-transient', 'failed', 'HTTP 503', ?, ?),
+              ('meta-trunc', 'art-api-trunc', 'failed', 'Truncated output', ?, ?)`,
+    ).run(now, now, now, now);
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, completed_at, created_at)
+       VALUES ('failed-job-transient', 'ai_process', 'failed', ?, '{}', 3, 3, ?, ?),
+              ('failed-job-trunc', 'ai_process', 'failed', ?, ?, 1, 3, ?, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'art-api-transient',
+        feedId: 'trunc-api-feed',
+      }),
+      now,
+      now,
+      JSON.stringify({
+        articleId: 'art-api-trunc',
+        feedId: 'trunc-api-feed',
+      }),
+      JSON.stringify({ truncation: true }),
+      now,
+      now,
+    );
+
+    const sameModelSave = await post({
+      providerId: 'test-provider',
+      modelId: 'test-model',
+      config: { TEST_API_KEY: 'sk-rotated' },
+    });
+    expect(sameModelSave.status).toBe(200);
+    expect(
+      db
+        .prepare("SELECT COUNT(*) FROM jobs WHERE id = 'failed-job-transient'")
+        .pluck()
+        .get(),
+    ).toBe(0);
+    expect(
+      db
+        .prepare("SELECT COUNT(*) FROM jobs WHERE id = 'failed-job-trunc'")
+        .pluck()
+        .get(),
+    ).toBe(1);
+
+    const clearRes = await post({ clear: true });
+    expect(clearRes.status).toBe(200);
+    const resaveSameModel = await post({
+      providerId: 'test-provider',
+      modelId: 'test-model',
+      config: { TEST_API_KEY: 'sk-resaved' },
+    });
+    expect(resaveSameModel.status).toBe(200);
+    expect(
+      db
+        .prepare("SELECT COUNT(*) FROM jobs WHERE id = 'failed-job-trunc'")
+        .pluck()
+        .get(),
+    ).toBe(1);
+
+    db.prepare("DELETE FROM jobs WHERE status = 'queued'").run();
+    db.prepare(
+      "UPDATE article_ai_metadata SET analysis_status = 'failed' WHERE article_id = 'art-api-transient'",
+    ).run();
+    const retryRes = await post({ retryFailed: true });
+    expect(retryRes.status).toBe(200);
+    expect(await retryRes.json()).toMatchObject({ queued: 2 });
+    expect(
+      db
+        .prepare("SELECT COUNT(*) FROM jobs WHERE id = 'failed-job-trunc'")
+        .pluck()
+        .get(),
+    ).toBe(0);
+
+    db.prepare("DELETE FROM jobs WHERE status = 'queued'").run();
+    db.prepare(
+      "UPDATE article_ai_metadata SET analysis_status = 'failed' WHERE article_id = 'art-api-trunc'",
+    ).run();
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, completed_at, created_at)
+       VALUES ('failed-job-trunc', 'ai_process', 'failed', ?, ?, 1, 3, ?, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'art-api-trunc',
+        feedId: 'trunc-api-feed',
+      }),
+      JSON.stringify({ truncation: true }),
+      now,
+      now,
+    );
+
+    const switchedModelSave = await post({
+      providerId: 'test-provider',
+      modelId: 'local-qwen:32b',
+      config: { TEST_API_KEY: 'sk-resaved' },
+      customBaseUrl: 'http://127.0.0.1:11434/v1',
+    });
+    expect(switchedModelSave.status).toBe(200);
+    expect(
+      db
+        .prepare("SELECT COUNT(*) FROM jobs WHERE id = 'failed-job-trunc'")
+        .pluck()
+        .get(),
+    ).toBe(0);
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE type = 'ai_process' AND status = 'queued' AND json_extract(payload, '$.articleId') = 'art-api-trunc'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(1);
+  });
+
   it('retryFailed preserves current ready metadata despite old failed jobs while recovering upgrade-stale ready rows and interactive hide_on_open articles', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const db = getDb();

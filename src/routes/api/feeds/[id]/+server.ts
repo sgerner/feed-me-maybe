@@ -38,6 +38,7 @@ import { isRedditUrl } from '#lib/server/sources/reddit.ts';
 import {
   cancelQueuedArticleWorkForFeeds,
   cancelQueuedCrawlWorkForFeeds,
+  cancelQueuedFeedFetchJobsForFeeds,
   deleteJobsForFeeds,
   enqueueFeedCrawlBackfill,
   enqueueFeedFetch,
@@ -219,9 +220,10 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
       );
     }
     nextFetchFullText = body.fetch_full_text;
-    fullTextEnabledNow = !existing.fetch_full_text && body.fetch_full_text;
     fullTextDisabledNow =
       Boolean(existing.fetch_full_text) && !body.fetch_full_text;
+    fullTextEnabledNow =
+      !existing.fetch_full_text && Boolean(body.fetch_full_text);
     updates.push('fetch_full_text = ?');
     values.push(body.fetch_full_text ? 1 : 0);
   }
@@ -813,8 +815,8 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         );
         values.push(
           url,
-          validatedUrlResult.etag || null,
-          validatedUrlResult.lastModified || null,
+          nextEnabled ? validatedUrlResult.etag || null : null,
+          nextEnabled ? validatedUrlResult.lastModified || null : null,
           nextRedirectedFromUrl,
         );
       } else if (existing.poll_suspended_reason && nextEnabled) {
@@ -960,18 +962,38 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
 
         if (disabledNow) {
           cancelActiveFetchLogsForFeeds([params.id], now, db);
+          cancelQueuedFeedFetchJobsForFeeds([params.id], now, db);
           cancelQueuedArticleWorkForFeeds([params.id], db);
-        } else if (fullTextDisabledNow) {
-          cancelQueuedCrawlWorkForFeeds([params.id], db);
+        } else {
+          if (urlChanged) {
+            cancelActiveFetchLogsForFeeds([params.id], now, db);
+          }
+          if (fullTextDisabledNow) {
+            cancelQueuedCrawlWorkForFeeds([params.id], db);
+          }
+        }
+
+        if (urlChanged || useProxyChanged) {
+          // Retry delays belong to the previous URL or proxy transport.
+          db.prepare(
+            `UPDATE jobs
+             SET status = 'completed',
+                 result = CASE
+                   WHEN json_valid(result) = 1 THEN json_set(result, '$.skipped', json('true'), '$.reason', 'superseded')
+                   ELSE '{"skipped":true,"reason":"superseded"}'
+                 END,
+                 error_message = '',
+                 completed_at = ?,
+                 started_at = NULL,
+                 scheduled_at = NULL
+             WHERE type = ?
+               AND status = 'queued'
+               AND json_valid(payload) = 1
+               AND json_extract(payload, '$.feedId') = ?`,
+          ).run(now, FEED_FETCH_JOB_TYPE, params.id);
         }
 
         if (urlChanged) {
-          cancelActiveFetchLogsForFeeds([params.id], now, db);
-          // Retry delays belong to the previous subscription URL.
-          db.prepare(
-            `UPDATE jobs SET status = 'completed', completed_at = ?
-            WHERE type = ? AND status = 'queued' AND json_extract(payload, '$.feedId') = ?`,
-          ).run(now, FEED_FETCH_JOB_TYPE, params.id);
           if (reEnabled && nextEnabled) {
             reconcileResumedFeeds([params.id], {
               now,
@@ -998,11 +1020,8 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
             (!validatedUrlResult || validatedUrlResult.items.length === 0)
           ) {
             enqueueFeedFetch(params.id, {
-              force: Boolean(
-                existing.error_count ||
-                resumedSuspended ||
-                authOrHeadersChanged,
-              ),
+              force: true,
+              resetAttempts: true,
               now,
             });
           }
@@ -1044,6 +1063,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
       );
 
     if (
+      nextEnabled &&
       (urlChanged || resumedSuspended) &&
       validatedUrlResult &&
       validatedUrlResult.items.length > 0

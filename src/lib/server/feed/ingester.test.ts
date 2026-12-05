@@ -907,6 +907,170 @@ describe('feed ingester identity and duplicate handling', () => {
     }
   });
 
+  it('cancels mid-fetch pauses and URL edits without logging success or stranding fetching, and preserves latest success log on prune', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { getFeedHealth, getLatestFeedFetchLog } =
+      await import('#lib/server/feed-management.ts');
+    const { pruneOperationalHistory } = await import('#lib/server/logging.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+    const threeDaysAgo = now - 72 * 60 * 60 * 1000;
+    const fortyDaysAgo = now - 40 * 24 * 60 * 60 * 1000;
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, enabled, last_fetch_status, last_fetch_at, created_at, updated_at)
+       VALUES ('feed-pause-mid', 'https://example.com/pause.xml', 1, 'success', ?, ?, ?)`,
+    ).run(fortyDaysAgo, fortyDaysAgo, fortyDaysAgo);
+    db.prepare(
+      `INSERT INTO feed_fetch_logs (id, feed_id, status, started_at, completed_at, created_at)
+       VALUES ('prior-ok-pause', 'feed-pause-mid', 'success', ?, ?, ?)`,
+    ).run(fortyDaysAgo - 100, fortyDaysAgo, fortyDaysAgo - 100);
+
+    vi.mocked(fetchFeed).mockImplementationOnce(async () => {
+      const midRow = db
+        .prepare(
+          'SELECT last_fetch_status, last_fetch_at FROM feeds WHERE id = ?',
+        )
+        .get('feed-pause-mid') as {
+        last_fetch_status: string;
+        last_fetch_at: number;
+      };
+      expect(midRow).toEqual({
+        last_fetch_status: 'fetching',
+        last_fetch_at: fortyDaysAgo,
+      });
+      db.prepare('UPDATE feeds SET enabled = 0 WHERE id = ?').run(
+        'feed-pause-mid',
+      );
+      return {
+        success: true,
+        items: [
+          {
+            guid: 'discard-pause',
+            url: 'https://example.com/discard-pause',
+            title: 'Should Be Discarded',
+            categories: [],
+          },
+        ],
+      };
+    });
+
+    const pausedRes = await ingestFeed({ feedId: 'feed-pause-mid' });
+    expect(pausedRes).toMatchObject({
+      success: true,
+      skipped: true,
+      articlesNew: 0,
+    });
+    expect(
+      db
+        .prepare(
+          'SELECT last_fetch_status, last_fetch_at FROM feeds WHERE id = ?',
+        )
+        .get('feed-pause-mid'),
+    ).toEqual({
+      last_fetch_status: 'success',
+      last_fetch_at: fortyDaysAgo,
+    });
+    expect(
+      db
+        .prepare(
+          'SELECT status FROM feed_fetch_logs WHERE feed_id = ? ORDER BY created_at ASC, rowid ASC',
+        )
+        .pluck()
+        .all('feed-pause-mid'),
+    ).toEqual(['success', 'canceled']);
+    expect(
+      db
+        .prepare('SELECT COUNT(*) FROM articles WHERE feed_id = ?')
+        .pluck()
+        .get('feed-pause-mid'),
+    ).toBe(0);
+
+    pruneOperationalHistory(now + 31 * 24 * 60 * 60 * 1000);
+    expect(
+      db
+        .prepare(
+          'SELECT id, status FROM feed_fetch_logs WHERE feed_id = ? ORDER BY created_at ASC, rowid ASC',
+        )
+        .all('feed-pause-mid'),
+    ).toEqual([
+      { id: 'prior-ok-pause', status: 'success' },
+      expect.objectContaining({ status: 'canceled' }),
+    ]);
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, enabled, error_count, last_error, last_fetch_status, last_fetch_at, created_at, updated_at)
+       VALUES ('feed-url-mid', 'https://example.com/old.xml', 1, 0, '', 'success', ?, ?, ?)`,
+    ).run(threeDaysAgo, threeDaysAgo, threeDaysAgo);
+    db.prepare(
+      `INSERT INTO feed_fetch_logs (id, feed_id, status, started_at, completed_at, created_at)
+       VALUES ('prior-ok-url', 'feed-url-mid', 'success', ?, ?, ?)`,
+    ).run(threeDaysAgo - 100, threeDaysAgo, threeDaysAgo - 100);
+
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(now);
+    try {
+      vi.mocked(fetchFeed).mockResolvedValueOnce({
+        success: false,
+        items: [],
+        error: 'Upstream timeout',
+      });
+      const failedPoll = await ingestFeed({ feedId: 'feed-url-mid' });
+      expect(failedPoll.success).toBe(false);
+      const afterFailHealth = getFeedHealth('feed-url-mid', now);
+      expect(afterFailHealth).toMatchObject({
+        status: 'error',
+        stale: true,
+        lastSuccessAt: threeDaysAgo,
+        lastFetchAt: now,
+      });
+
+      vi.mocked(fetchFeed).mockImplementationOnce(async () => {
+        db.prepare('UPDATE feeds SET url = ? WHERE id = ?').run(
+          'https://example.com/new.xml',
+          'feed-url-mid',
+        );
+        return {
+          success: true,
+          items: [
+            {
+              guid: 'discard-url',
+              url: 'https://example.com/discard-url',
+              title: 'Old URL Article',
+              categories: [],
+            },
+          ],
+        };
+      });
+      const editedRes = await ingestFeed({ feedId: 'feed-url-mid' });
+      expect(editedRes).toMatchObject({ success: true, articlesNew: 0 });
+    } finally {
+      nowSpy.mockRestore();
+    }
+
+    const afterEditFeed = db
+      .prepare('SELECT last_fetch_status FROM feeds WHERE id = ?')
+      .get('feed-url-mid') as { last_fetch_status: string };
+    expect(afterEditFeed.last_fetch_status).toBe('error');
+    expect(getLatestFeedFetchLog('feed-url-mid')?.status).toBe('canceled');
+    expect(getFeedHealth('feed-url-mid', now)?.lastSuccessAt).toBe(
+      threeDaysAgo,
+    );
+
+    pruneOperationalHistory(now + 31 * 24 * 60 * 60 * 1000);
+    expect(
+      db
+        .prepare(
+          'SELECT id, status FROM feed_fetch_logs WHERE feed_id = ? ORDER BY created_at ASC, rowid ASC',
+        )
+        .all('feed-url-mid'),
+    ).toEqual([
+      { id: 'prior-ok-url', status: 'success' },
+      expect.objectContaining({ status: 'canceled' }),
+    ]);
+  });
+
   it('suppresses article.ingested webhooks for auto-hidden items and includes feed metadata for visible items', async () => {
     const { fetchFeed } = await import('./fetcher');
     const { ingestFeed } = await import('./ingester');
@@ -3994,6 +4158,98 @@ describe('feed ingester identity and duplicate handling', () => {
       { guid: 't3_dup1', title: 'Dup Canon Updated' },
       { guid: 'reddit_dup1', title: 'Dup Old' },
     ]);
+  });
+
+  it('counts failure when feeds.error_count is 0 even with countFailure=false and skips disabled feeds in commitFetchedFeedResult', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { commitFetchedFeedResult, ingestFeed } = await import('./ingester');
+    const { broadcast } = await import('#lib/server/realtime.ts');
+    const { dispatchWebhookEvent } = await import('#lib/server/webhooks.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    vi.mocked(broadcast).mockClear();
+    vi.mocked(dispatchWebhookEvent).mockClear();
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, enabled, error_count, created_at, updated_at) VALUES (?, ?, 1, 0, ?, ?)',
+    ).run('feed-floor', 'https://example.com/floor.xml', now, now);
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: false,
+      items: [],
+      error: 'HTTP error 503',
+      httpStatus: 503,
+    });
+    await ingestFeed({ feedId: 'feed-floor', countFailure: false });
+    expect(
+      db
+        .prepare(
+          'SELECT error_count, last_fetch_status FROM feeds WHERE id = ?',
+        )
+        .get('feed-floor'),
+    ).toEqual({ error_count: 1, last_fetch_status: 'error' });
+
+    // Once error_count >= 1, countFailure=false keeps error_count unchanged
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: false,
+      items: [],
+      error: 'HTTP error 503',
+      httpStatus: 503,
+    });
+    await ingestFeed({ feedId: 'feed-floor', countFailure: false });
+    expect(
+      db
+        .prepare('SELECT error_count FROM feeds WHERE id = ?')
+        .pluck()
+        .get('feed-floor'),
+    ).toBe(1);
+
+    // Disabled feed guard inside commitFetchedFeedResult inserts and broadcasts zero articles
+    db.prepare(
+      'INSERT INTO feeds (id, url, enabled, created_at, updated_at) VALUES (?, ?, 0, ?, ?)',
+    ).run(
+      'feed-paused-commit',
+      'https://example.com/paused-commit.xml',
+      now,
+      now,
+    );
+
+    const commitRes = commitFetchedFeedResult({
+      feedId: 'feed-paused-commit',
+      fetchResult: {
+        success: true,
+        etag: '"paused-etag"',
+        lastModified: 'Wed, 21 Oct 2026 07:28:00 GMT',
+        items: [
+          {
+            guid: 'paused-item-1',
+            url: 'https://example.com/paused-1',
+            title: 'Should Not Commit',
+            categories: [],
+          },
+        ],
+      },
+    });
+    expect(commitRes).toMatchObject({
+      success: true,
+      skipped: true,
+      articlesNew: 0,
+      articlesFound: 0,
+    });
+    expect(
+      db
+        .prepare('SELECT COUNT(*) FROM articles WHERE feed_id = ?')
+        .pluck()
+        .get('feed-paused-commit'),
+    ).toBe(0);
+    expect(
+      db
+        .prepare('SELECT etag, last_modified_header FROM feeds WHERE id = ?')
+        .get('feed-paused-commit'),
+    ).toEqual({ etag: null, last_modified_header: null });
+    expect(broadcast).not.toHaveBeenCalled();
+    expect(dispatchWebhookEvent).not.toHaveBeenCalled();
   });
 
   it('applies shorter RSS retractions and <a href> link repairs on GUID matches while deferring sanitizeHtml on unchanged polls', async () => {
