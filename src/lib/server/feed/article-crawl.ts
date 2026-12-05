@@ -1,6 +1,9 @@
 import { MIN_CSS_SELECTOR_TEXT_LENGTH } from '#lib/constants/article-extraction.ts';
 import { decrypt } from '#lib/server/ai/crypto.ts';
-import { isArticleEligibleForInteractiveAi } from '#lib/server/ai/eligibility.ts';
+import {
+  hasPreferenceModelAutoHide,
+  isArticleEligibleForInteractiveAi,
+} from '#lib/server/ai/eligibility.ts';
 import {
   areArticlePromptInputsEquivalent,
   areRankingExcerptsEquivalent,
@@ -1064,7 +1067,16 @@ export function applyArticleContentUpgrade(
           now: commitNow,
           clearJev: shouldClearJev,
           deleteQueuedJevJobs: Boolean(fresh.hidden),
-          markReadyAiStale: promptChanged && (!fresh.hidden || isSaved),
+          markReadyAiStale:
+            promptChanged &&
+            hasAnalysisText &&
+            (!fresh.hidden ||
+              isSaved ||
+              (!fresh.cleared_at &&
+                !fresh.rejected &&
+                !fresh.thumbs_down &&
+                !hasExplicitHide(articleId, db) &&
+                (interactive || !hasPreferenceModelAutoHide(articleId, db)))),
           expectedContent:
             options.expectedCurrentContent !== undefined
               ? options.expectedCurrentContent
