@@ -146,7 +146,7 @@ function evaluateRowAiEligibility(
     return true;
   }
 
-  if (row.analysis_status === 'ready') {
+  if (row.analysis_status === 'ready' && row.processed_at != null) {
     return false;
   }
 

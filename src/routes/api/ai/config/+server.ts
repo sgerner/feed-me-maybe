@@ -32,8 +32,11 @@ import {
 } from '#lib/server/ai/eligibility.ts';
 import {
   clearPersistedPromptSnapshots,
+  hasMatchingPersistedPromptSnapshot,
   markTrackedReadyRowsWithChangedPromptsStale,
 } from '#lib/server/ai/prompt-snapshots.ts';
+import { hasArticleAnalysisText } from '#lib/server/ai/prompts.ts';
+import { hasExplicitHide } from '#lib/server/preferences.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
 
 function isValidCustomModelId(value: string): boolean {
@@ -133,7 +136,10 @@ export const POST: RequestHandler = async ({ request, locals }) => {
            FROM jobs
            WHERE type = 'ai_process' AND status = 'failed'
          )
-         SELECT a.id AS article_id, a.feed_id, a.hidden, a.saved, am.analysis_status
+         SELECT a.id AS article_id, a.feed_id, a.title, a.author, a.categories,
+                a.summary, a.content, a.hidden, a.saved,
+                am.id AS metadata_id, am.created_at AS metadata_created_at,
+                am.analysis_status, am.processed_at
          FROM retry_evidence e
          JOIN articles a ON a.id = e.article_id
          JOIN feeds f ON f.id = a.feed_id
@@ -142,6 +148,12 @@ export const POST: RequestHandler = async ({ request, locals }) => {
            AND COALESCE(a.rejected, 0) = 0 AND COALESCE(a.thumbs_down, 0) = 0
            AND (COALESCE(a.hidden, 0) = 0 OR COALESCE(a.saved, 0) = 1 OR ${buildPureHideOnOpenWhereClause('a')})
            AND (
+             am.analysis_status IS NULL
+             OR am.analysis_status NOT IN ('ready', 'skipped')
+             OR length(strip_html(COALESCE(a.summary, ''))) > 0
+             OR length(strip_html(COALESCE(a.content, ''))) > 0
+           )
+           AND (
              am.analysis_status IS NULL OR am.analysis_status <> 'ready'
              OR ((COALESCE(a.hidden, 0) = 0 OR COALESCE(a.saved, 0) = 1) AND (
                am.processed_at IS NULL OR EXISTS (
@@ -149,6 +161,16 @@ export const POST: RequestHandler = async ({ request, locals }) => {
                  WHERE c.type = 'article_crawl' AND c.status = 'completed'
                    AND json_extract(CASE WHEN json_valid(c.payload) THEN c.payload ELSE '{}' END, '$.articleId') = +a.id
                    AND json_extract(CASE WHEN json_valid(c.result) THEN c.result ELSE '{}' END, '$.upgraded') = 1
+                   AND COALESCE(c.completed_at, c.created_at) > am.processed_at
+               )
+             ))
+             OR (${buildPureHideOnOpenWhereClause('a')} AND (
+               am.processed_at IS NULL OR EXISTS (
+                 SELECT 1 FROM jobs c
+                 WHERE c.type = 'article_crawl' AND c.status = 'completed'
+                   AND json_extract(CASE WHEN json_valid(c.payload) THEN c.payload ELSE '{}' END, '$.articleId') = +a.id
+                   AND json_extract(CASE WHEN json_valid(c.result) THEN c.result ELSE '{}' END, '$.upgraded') = 1
+                   AND json_extract(CASE WHEN json_valid(c.result) THEN c.result ELSE '{}' END, '$.source') IN ('app_open', 'manual', 'archive')
                    AND COALESCE(c.completed_at, c.created_at) > am.processed_at
                )
              ))
@@ -166,13 +188,26 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       .all() as Array<{
       article_id: string;
       feed_id: string;
+      title: string | null;
+      author: string | null;
+      categories: string | null;
+      summary: string | null;
+      content: string | null;
       hidden: number | null;
       saved: number | null;
+      metadata_id: string | null;
+      metadata_created_at: number | null;
       analysis_status: string | null;
+      processed_at: number | null;
     }>;
 
     getProviderCooldown(AI_PROCESS_JOB_TYPE, db, retryNow);
     let queued = 0;
+    const markReadyStale = db.prepare(
+      `UPDATE article_ai_metadata
+       SET analysis_error = '', processed_at = NULL
+       WHERE article_id = ? AND analysis_status = 'ready'`,
+    );
     const clearFailedAiJobs = db.prepare(
       `DELETE FROM jobs
        WHERE type = 'ai_process' AND status = 'failed'
@@ -180,9 +215,40 @@ export const POST: RequestHandler = async ({ request, locals }) => {
                   THEN json_extract(payload, '$.articleId') END = ?`,
     );
     for (const article of candidates) {
+      if (
+        (article.analysis_status === 'ready' ||
+          article.analysis_status === 'skipped') &&
+        !hasArticleAnalysisText(article.summary, article.content)
+      ) {
+        continue;
+      }
       const interactive =
         hasInteractiveCrawlUpgrade(article.article_id, db) ||
         (Boolean(article.hidden) && hasPureHideOnOpen(article.article_id));
+      if (article.analysis_status === 'ready' && article.processed_at != null) {
+        if (
+          article.metadata_id &&
+          article.metadata_created_at != null &&
+          hasMatchingPersistedPromptSnapshot(db, article.article_id, {
+            metadataId: article.metadata_id,
+            metadataCreatedAt: article.metadata_created_at,
+            title: article.title,
+            author: article.author,
+            categories: article.categories,
+            summary: article.summary,
+            content: article.content,
+          })
+        ) {
+          continue;
+        }
+        if (
+          !article.hidden ||
+          (!hasExplicitHide(article.article_id, db) &&
+            (Boolean(article.saved) || interactive))
+        ) {
+          markReadyStale.run(article.article_id);
+        }
+      }
       if (!canAnalyzeExistingArticle(article.article_id, { interactive, db })) {
         continue;
       }
@@ -198,11 +264,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
         continue;
       }
       if (article.analysis_status === 'ready') {
-        db.prepare(
-          `UPDATE article_ai_metadata
-           SET analysis_error = '', processed_at = NULL
-           WHERE article_id = ? AND analysis_status = 'ready'`,
-        ).run(article.article_id);
+        markReadyStale.run(article.article_id);
       } else {
         db.prepare(
           `UPDATE article_ai_metadata
