@@ -386,8 +386,12 @@ export function applyMutationToArticle(
     }
     case 'save':
       return { ...article, saved: true };
-    case 'unsave':
-      return { ...article, saved: false };
+    case 'unsave': {
+      const next = { ...article, saved: false };
+      return matchesOfflineVisibility(next, 'history')
+        ? { ...next, history_cached: true }
+        : next;
+    }
     case 'hide':
       return {
         ...article,
@@ -397,8 +401,8 @@ export function applyMutationToArticle(
         hide_reason:
           article.thumbs_down || article.rejected ? 'rejected' : 'manual_hide',
       };
-    case 'unhide':
-      return {
+    case 'unhide': {
+      const next = {
         ...article,
         hidden: false,
         thumbs_down: false,
@@ -406,9 +410,13 @@ export function applyMutationToArticle(
         hide_on_open: false,
         ...(article.hide_reason !== undefined ? { hide_reason: null } : {}),
       };
+      return !next.saved && matchesOfflineVisibility(next, 'history')
+        ? { ...next, history_cached: true }
+        : next;
+    }
     case 'thumbs_up': {
       const wasRejected = Boolean(article.thumbs_down || article.rejected);
-      return {
+      const next: OfflineArticle = {
         ...article,
         thumbs_up: true,
         ...(wasRejected && article.boosted !== undefined
@@ -425,6 +433,9 @@ export function applyMutationToArticle(
             ? { hide_reason: article.hidden ? 'manual_hide' : null }
             : {}),
       };
+      return !next.saved && matchesOfflineVisibility(next, 'history')
+        ? { ...next, history_cached: true }
+        : next;
     }
     case 'unthumbs_up':
       return {
@@ -432,8 +443,8 @@ export function applyMutationToArticle(
         thumbs_up: false,
         ...(article.boosted !== undefined ? { boosted: false } : {}),
       };
-    case 'boost':
-      return {
+    case 'boost': {
+      const next = {
         ...article,
         thumbs_up: true,
         ...(article.boosted !== undefined ? { boosted: true } : {}),
@@ -443,6 +454,10 @@ export function applyMutationToArticle(
         hide_on_open: false,
         ...(article.hide_reason !== undefined ? { hide_reason: null } : {}),
       };
+      return !next.saved && matchesOfflineVisibility(next, 'history')
+        ? { ...next, history_cached: true }
+        : next;
+    }
     case 'thumbs_down':
       return {
         ...article,
@@ -455,8 +470,8 @@ export function applyMutationToArticle(
         history_cached: false,
         hide_reason: 'rejected',
       };
-    case 'restore':
-      return {
+    case 'restore': {
+      const next = {
         ...article,
         thumbs_down: false,
         rejected: false,
@@ -464,5 +479,9 @@ export function applyMutationToArticle(
         hide_on_open: false,
         ...(article.hide_reason !== undefined ? { hide_reason: null } : {}),
       };
+      return !next.saved && matchesOfflineVisibility(next, 'history')
+        ? { ...next, history_cached: true }
+        : next;
+    }
   }
 }

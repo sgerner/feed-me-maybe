@@ -3598,7 +3598,7 @@ describe('offline article cache', () => {
         feed_category: 'Archived Security',
       });
 
-      // 3. Bulk clear across ['feed-b', 'feed-c'] drops unsaved items on feed-c while keeping protected saved items on feed-b
+      // 3. Bulk clear across ['feed-b', 'feed-c'] drops unread unsaved items on feed-c while keeping protected saved items on feed-b and previously hidden recovery items on feed-c
       dispatchedEvents.length = 0;
       replaceSpy.mockClear();
       await syncOfflineFeedAction('reader', ['feed-b', 'feed-c'], {
@@ -3613,6 +3613,7 @@ describe('offline article cache', () => {
         'a-recovery-saved',
         'b-auth-blocked-save',
         'b-local-only-saved',
+        'c-recovery-pref',
         'u-unsaved',
       ]);
 
@@ -4127,5 +4128,512 @@ describe('offline article cache', () => {
     expect(
       afterFollowUp.find((item) => item.id === 'unread-large-crawled')?.content,
     ).toBe(largeCrawledHtml);
+  });
+
+  it('reconciles history pages with visibility="history" while retaining hide_on_open and paused-feed reads and filtering pending local dismissals', async () => {
+    const { reconcileArticlesWithOfflineState } = await import('./store');
+    const { enqueueOfflineMutation } = await import('./outbox');
+
+    await activateOfflineUser('reader');
+    // Seed stale manual_hide in cache to confirm server pure hide_on_open: true row is not clobbered
+    await cacheArticles('reader', [
+      {
+        id: 'hist-auto-hidden',
+        url: 'https://example.com/hist-auto',
+        title: 'Auto Hidden Read',
+        read: true,
+        hidden: true,
+        hide_reason: 'manual_hide',
+      },
+    ]);
+    await enqueueOfflineMutation('reader', {
+      articleId: 'hist-pending-unread',
+      type: 'unread',
+    });
+    await enqueueOfflineMutation('reader', {
+      articleId: 'hist-pending-hide',
+      type: 'hide',
+    });
+    await enqueueOfflineMutation('reader', {
+      articleId: 'hist-pending-reject',
+      type: 'thumbs_down',
+    });
+
+    const pageTwoFromServer = [
+      {
+        id: 'hist-auto-hidden',
+        url: 'https://example.com/hist-auto',
+        title: 'Auto Hidden Read',
+        read: true,
+        read_at: 9_000,
+        hidden: true,
+        hide_on_open: true,
+        feed_enabled: true,
+      },
+      {
+        id: 'hist-paused-feed',
+        url: 'https://example.com/hist-paused',
+        title: 'Paused Feed Read',
+        read: true,
+        read_at: 8_500,
+        hidden: false,
+        feed_enabled: false,
+      },
+      {
+        id: 'hist-pending-unread',
+        url: 'https://example.com/hist-unread',
+        title: 'Marked Unread Locally',
+        read: true,
+        read_at: 8_000,
+        hidden: false,
+        feed_enabled: true,
+      },
+      {
+        id: 'hist-pending-hide',
+        url: 'https://example.com/hist-hide',
+        title: 'Manually Hidden Locally',
+        read: true,
+        read_at: 7_500,
+        hidden: false,
+        feed_enabled: true,
+      },
+      {
+        id: 'hist-pending-reject',
+        url: 'https://example.com/hist-reject',
+        title: 'Thumbs Down Locally',
+        read: true,
+        read_at: 7_000,
+        hidden: false,
+        feed_enabled: true,
+      },
+    ];
+
+    const reconciled = await reconcileArticlesWithOfflineState(
+      'reader',
+      pageTwoFromServer,
+      {
+        visibility: 'history',
+      },
+    );
+
+    expect(reconciled.map((item) => item.id)).toEqual([
+      'hist-auto-hidden',
+      'hist-paused-feed',
+    ]);
+  });
+
+  it('retains history and recovery stories across feed pause, category edits, and feed clear matching SQLite clearFeedArticles', async () => {
+    await activateOfflineUser('reader');
+    await cacheOfflineSnapshot('reader', {
+      snapshotAt: 1_710_000_000_000,
+      articles: [
+        {
+          id: 'f1-unread',
+          feed_id: 'feed-1',
+          feed_title: 'Feed 1',
+          feed_category: 'Tech',
+          feed_enabled: true,
+          url: 'https://example.com/f1-unread',
+          title: 'Unread Visible',
+          read: false,
+          saved: false,
+          hidden: false,
+        },
+      ],
+      savedArticles: [
+        {
+          id: 'f1-saved',
+          feed_id: 'feed-1',
+          feed_title: 'Feed 1',
+          feed_category: 'Tech',
+          feed_enabled: true,
+          url: 'https://example.com/f1-saved',
+          title: 'Saved Bookmark',
+          read: false,
+          saved: true,
+          hidden: false,
+        },
+      ],
+      historyArticles: [
+        {
+          id: 'f1-hist-open',
+          feed_id: 'feed-1',
+          feed_title: 'Feed 1',
+          feed_category: 'Tech',
+          feed_enabled: true,
+          url: 'https://example.com/f1-hist-open',
+          title: 'Auto Hidden History Story',
+          read: true,
+          read_at: 10_000,
+          saved: false,
+          hidden: true,
+          hide_on_open: true,
+          hide_reason: 'hide_on_open',
+        },
+        {
+          id: 'f1-hist-plain',
+          feed_id: 'feed-1',
+          feed_title: 'Feed 1',
+          feed_category: 'Tech',
+          feed_enabled: true,
+          url: 'https://example.com/f1-hist-plain',
+          title: 'Visible Read History Story',
+          read: true,
+          read_at: 9_500,
+          saved: false,
+          hidden: false,
+        },
+      ],
+      recoveryArticles: [
+        {
+          id: 'f1-rec-manual',
+          feed_id: 'feed-1',
+          feed_title: 'Feed 1',
+          feed_category: 'Tech',
+          feed_enabled: true,
+          url: 'https://example.com/f1-rec-manual',
+          title: 'Manual Hide Recovery Story',
+          read: false,
+          saved: false,
+          hidden: true,
+          hide_reason: 'manual_hide',
+          state_changed_at: 9_000,
+        },
+        {
+          id: 'f1-rec-rejected',
+          feed_id: 'feed-1',
+          feed_title: 'Feed 1',
+          feed_category: 'Tech',
+          feed_enabled: true,
+          url: 'https://example.com/f1-rec-rejected',
+          title: 'Rejected Recovery Story',
+          read: false,
+          saved: false,
+          hidden: true,
+          thumbs_down: true,
+          rejected: true,
+          hide_reason: 'rejected',
+          state_changed_at: 8_500,
+        },
+      ],
+    });
+
+    // 1. Pausing feed-1 drops unread visible items while keeping saved, history, and recovery stories
+    await reconcileCachedFeed('reader', 'feed-1', {
+      type: 'update',
+      enabled: false,
+    });
+    expect(
+      (await getCachedArticles('reader')).map((item) => item.id).sort(),
+    ).toEqual([
+      'f1-hist-open',
+      'f1-hist-plain',
+      'f1-rec-manual',
+      'f1-rec-rejected',
+      'f1-saved',
+    ]);
+    expect((await getCachedHistoryArticles('reader')).map((a) => a.id)).toEqual(
+      ['f1-hist-open', 'f1-hist-plain'],
+    );
+
+    // 2. Editing category while feed-1 is paused updates metadata without dropping history or recovery items
+    await reconcileCachedFeed('reader', 'feed-1', {
+      type: 'update',
+      category: 'Engineering',
+    });
+    const afterCategoryRename = await getCachedArticles('reader');
+    expect(afterCategoryRename.map((item) => item.id).sort()).toEqual([
+      'f1-hist-open',
+      'f1-hist-plain',
+      'f1-rec-manual',
+      'f1-rec-rejected',
+      'f1-saved',
+    ]);
+    for (const item of afterCategoryRename) {
+      expect(item.feed_category).toBe('Engineering');
+      expect(item.feed_enabled).toBe(false);
+    }
+
+    // 3. Clearing feed-1 matches clearFeedArticles (COALESCE(hidden, 0) = 0 AND COALESCE(saved, 0) = 0):
+    //    drops non-hidden unsaved items (f1-hist-plain) while keeping saved, hide_on_open history, and hidden/rejected recovery stories
+    await reconcileCachedFeed('reader', 'feed-1', { type: 'clear' });
+    expect(
+      (await getCachedArticles('reader')).map((item) => item.id).sort(),
+    ).toEqual(['f1-hist-open', 'f1-rec-manual', 'f1-rec-rejected', 'f1-saved']);
+  });
+
+  it('updates cached category briefings across active and paused feeds on rename and deletes cleared category briefings on ungroup', async () => {
+    const { selectCachedBriefing } = await import('#lib/client/digest.ts');
+
+    await activateOfflineUser('reader');
+    await cacheArticles('reader', [
+      {
+        id: 'active-tech',
+        feed_id: 'feed-active',
+        feed_title: 'Active Tech Feed',
+        feed_category: 'Tech',
+        feed_enabled: true,
+        url: 'https://example.com/active-tech',
+        title: 'Active Tech Story',
+        read: false,
+      },
+      {
+        id: 'paused-tech-hist',
+        feed_id: 'feed-paused',
+        feed_title: 'Paused Tech Feed',
+        feed_category: 'Tech',
+        feed_enabled: false,
+        url: 'https://example.com/paused-tech',
+        title: 'Paused Tech Read Story',
+        read: true,
+        read_at: 5_000,
+        history_cached: true,
+      },
+    ]);
+
+    await cacheDigest('reader', {
+      id: 'briefing-cat-tech-7',
+      generatedAt: 1_725_000_000,
+      payload: {
+        windowDays: 7,
+        category: 'Tech',
+        feedId: null,
+        aiGenerated: true,
+        synthesisStatus: 'ai',
+        headline: 'Tech Weekly Signal',
+        allArticles: [
+          {
+            id: 'active-tech',
+            feed_id: 'feed-active',
+            feed_title: 'Active Tech Feed',
+            feed_category: 'Tech',
+            feed_enabled: true,
+            url: 'https://example.com/active-tech',
+            title: 'Active Tech Story',
+          },
+          {
+            id: 'paused-tech-hist',
+            feed_id: 'feed-paused',
+            feed_title: 'Paused Tech Feed',
+            feed_category: 'Tech',
+            feed_enabled: false,
+            url: 'https://example.com/paused-tech',
+            title: 'Paused Tech Read Story',
+          },
+        ],
+        topStories: [
+          {
+            article: {
+              id: 'paused-tech-hist',
+              feed_id: 'feed-paused',
+              feed_title: 'Paused Tech Feed',
+              feed_category: 'Tech',
+              feed_enabled: false,
+              url: 'https://example.com/paused-tech',
+              title: 'Paused Tech Read Story',
+            },
+            reason: 'Key signal from now-paused feed',
+            relatedArticleIds: ['paused-tech-hist'],
+          },
+        ],
+      },
+    });
+    await cacheDigest('reader', {
+      id: 'briefing-7',
+      generatedAt: 1_725_000_000,
+      payload: {
+        windowDays: 7,
+        category: null,
+        feedId: null,
+        aiGenerated: true,
+        synthesisStatus: 'ai',
+        headline: 'Global Weekly Signal',
+        allArticles: [
+          {
+            id: 'active-tech',
+            feed_id: 'feed-active',
+            feed_title: 'Active Tech Feed',
+            feed_category: 'Tech',
+            feed_enabled: true,
+            url: 'https://example.com/active-tech',
+            title: 'Active Tech Story',
+          },
+        ],
+      },
+    });
+
+    // 1. Renaming category Tech -> Engineering across active + paused feeds updates payload.category and preserves paused-feed digest stories
+    await reconcileCachedFeeds('reader', ['feed-active', 'feed-paused'], {
+      type: 'update',
+      category: 'Engineering',
+    });
+
+    const digestsAfterRename = await getCachedDigests('reader');
+    expect(
+      selectCachedBriefing(digestsAfterRename, {
+        days: 7,
+        category: 'Tech',
+        feedId: null,
+      }),
+    ).toBeUndefined();
+    const renamedMatch = selectCachedBriefing(digestsAfterRename, {
+      days: 7,
+      category: 'Engineering',
+      feedId: null,
+    });
+    expect(renamedMatch).not.toBeNull();
+    const renamedPayload = renamedMatch!.payload as {
+      category: string | null;
+      allArticles: Array<{ id: string; feed_category: string | null }>;
+    };
+    expect(renamedPayload.category).toBe('Engineering');
+    expect(renamedPayload.allArticles.map((a) => a.id)).toEqual([
+      'active-tech',
+      'paused-tech-hist',
+    ]);
+    expect(
+      renamedPayload.allArticles.every(
+        (a) => a.feed_category === 'Engineering',
+      ),
+    ).toBe(true);
+
+    // 2. Deleting/ungrouping Engineering (category: '') removes the category briefing while keeping the global briefing updated
+    await reconcileCachedFeeds('reader', ['feed-active', 'feed-paused'], {
+      type: 'update',
+      category: '',
+    });
+    const digestsAfterUngroup = await getCachedDigests('reader');
+    expect(
+      selectCachedBriefing(digestsAfterUngroup, {
+        days: 7,
+        category: 'Engineering',
+        feedId: null,
+      }),
+    ).toBeUndefined();
+    const globalMatch = selectCachedBriefing(digestsAfterUngroup, {
+      days: 7,
+      category: null,
+      feedId: null,
+    });
+    expect(globalMatch).not.toBeNull();
+    expect(
+      (
+        globalMatch!.payload as {
+          allArticles: Array<{ feed_category: string | null }>;
+        }
+      ).allArticles[0]?.feed_category,
+    ).toBeNull();
+  });
+
+  it('backfills >30 KB full-text bodies in 50-ID batches for historyArticles and stamps history_cached on unsave of read bookmarks', async () => {
+    const { enqueueOfflineMutation } = await import('./outbox');
+    await activateOfflineUser('reader');
+
+    const longBody = `<article>${'<p>Full crawled history paragraph with rich detail.</p>'.repeat(700)}</article>`;
+    expect(longBody.length).toBeGreaterThan(30_000);
+
+    const fiftyFiveUnreadStubs = Array.from({ length: 55 }, (_, idx) => ({
+      id: `unread-stub-${idx + 1}`,
+      url: `https://example.com/u-${idx + 1}`,
+      title: `Unread Stub ${idx + 1}`,
+      content: null,
+      body_origin: 'crawled' as const,
+      read: false,
+      saved: false,
+      offline_rank_score: 200 - idx,
+    }));
+    const historyLargeStub = {
+      id: 'history-large-crawled',
+      url: 'https://example.com/history-large',
+      title: 'Large Crawled History Story',
+      content: null,
+      body_origin: 'crawled' as const,
+      read: true,
+      read_at: 50_000,
+      saved: false,
+      hidden: true,
+      hide_on_open: true,
+    };
+
+    const postBatches: string[][] = [];
+    await refreshOfflineArticleBodies('reader', async (_input, init) => {
+      if (init?.method === 'POST') {
+        const parsed = JSON.parse(String(init.body)) as { ids: string[] };
+        postBatches.push(parsed.ids);
+        return Response.json({
+          articles: parsed.ids.map((id) => ({
+            id,
+            url: `https://example.com/${id}`,
+            title: `Backfilled ${id}`,
+            content:
+              id === 'history-large-crawled'
+                ? longBody
+                : '<p>Backfilled unread crawled body</p>',
+            body_origin: 'crawled',
+            read: id === 'history-large-crawled',
+            read_at: id === 'history-large-crawled' ? 50_000 : null,
+            saved: false,
+          })),
+        });
+      }
+      return Response.json({
+        snapshotAt: 1_726_000_000_000,
+        articles: fiftyFiveUnreadStubs,
+        savedArticles: [
+          {
+            id: 'saved-read-story',
+            url: 'https://example.com/saved-read',
+            title: 'Read Bookmark To Unsave',
+            content: '<p>Saved read article</p>',
+            body_origin: 'crawled',
+            read: true,
+            read_at: 60_000,
+            saved: true,
+          },
+        ],
+        historyArticles: [historyLargeStub],
+      });
+    });
+
+    expect(postBatches).toHaveLength(2);
+    expect(postBatches[0]).toHaveLength(50);
+    expect(postBatches[1]).toHaveLength(6);
+    expect(postBatches[1]).toContain('history-large-crawled');
+
+    const cachedHistory = await getCachedHistoryArticles('reader');
+    const hydratedHistoryItem = cachedHistory.find(
+      (item) => item.id === 'history-large-crawled',
+    );
+    expect(hydratedHistoryItem).toMatchObject({
+      id: 'history-large-crawled',
+      content: longBody,
+      body_origin: 'crawled',
+      history_cached: true,
+    });
+
+    // Unsaving a read bookmark stamps history_cached: true so subsequent trimArticles keeps it in the 50-item history pool
+    await enqueueOfflineMutation('reader', {
+      articleId: 'saved-read-story',
+      type: 'unsave',
+    });
+    const afterUnsave = (await getCachedArticles('reader')).find(
+      (item) => item.id === 'saved-read-story',
+    );
+    expect(afterUnsave).toMatchObject({
+      id: 'saved-read-story',
+      saved: false,
+      read: true,
+      history_cached: true,
+    });
+
+    // Even when a fresh snapshot has 0 unread/saved articles and omits historyArticles, saved-read-story stays retained via history_cached
+    await cacheOfflineSnapshot('reader', {
+      snapshotAt: 1_726_000_010_000,
+      articles: [],
+      savedArticles: [],
+    });
+    expect(
+      (await getCachedHistoryArticles('reader')).map((item) => item.id),
+    ).toContain('saved-read-story');
   });
 });

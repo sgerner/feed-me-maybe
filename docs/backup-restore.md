@@ -208,7 +208,7 @@ npm run dev
 
 ## Post-Restore Client Reconciliation (IndexedDB)
 
-Authenticated browsers cache a bounded private library (`feed-me-maybe-offline`, capped at `150` unread articles, `100` saved articles, and `8` digests per account) alongside an offline mutation outbox. When you restore an earlier SQLite snapshot and existing browser sessions reconnect, clients reconcile local IndexedDB state automatically using the server's monotonic `serverStateAt` watermark (`GET /api/offline/articles` and `/saved`):
+Authenticated browsers cache a bounded private library (`feed-me-maybe-offline`, capped at `150` unread articles, `100` saved articles, `50` history articles, `100` recovery articles, and `8` digests per account) alongside an offline mutation outbox. When you restore an earlier SQLite snapshot and existing browser sessions reconnect, clients reconcile local IndexedDB state automatically using the server's monotonic `serverStateAt` watermark (`GET /api/offline/articles`, batched `POST /api/offline/articles` full-text backfills for `>30 KB` crawled bodies, and `/saved`):
 
 - **Pre-backup articles saved after the backup**: When `serverStateAt` regresses below the browser's recorded watermark (or a queued `save` mutation receives HTTP `404`), the client re-queues `save` mutations for cached bookmarks missing from the restored server state. Because those pre-backup article rows still exist in SQLite, reconnecting replays `POST /api/interactions` and restores `saved = 1` on the server automatically.
 - **Post-backup articles saved after the backup**: Bookmarks and cached full-text HTML bodies for articles ingested after the backup was taken are protected in IndexedDB instead of being evicted by the older server snapshot. They remain readable on `/saved` as local bookmarks while their `save` mutations stay queued in the outbox.
@@ -355,7 +355,7 @@ To inspect cached briefing windows and history snapshots in `app_settings` as we
 docker exec -e BACKUP_DB="${BACKUP_DB:-/app/data/feed-me-maybe.db}" feed-me-maybe node --input-type=module -e "import Database from 'better-sqlite3'; const db = new Database(process.env.BACKUP_DB, { readonly: true }); const rows = db.prepare(\"SELECT key, json_valid(value) AS valid_json, updated_at FROM app_settings WHERE key = 'calm_daily_briefing_history' OR key = 'weekly_digest_cache' OR key LIKE 'weekly_digest_cache:%' ORDER BY key\").all(); console.log(rows); db.close();"
 ```
 
-After restarting the container, sign in from a browser and allow background sync (`GET /api/offline/articles`) to run—or open `/digest` directly—to confirm that IndexedDB `articles`, `savedArticles`, and cached `digests` repopulate from the restored SQLite caches without triggering new AI requests.
+After restarting the container, sign in from a browser and allow background sync (`GET /api/offline/articles`, plus batched `POST /api/offline/articles` full-text body backfills for `>30 KB` crawled articles) to run—or open `/digest` directly—to confirm that IndexedDB `articles`, `savedArticles`, `historyArticles`, `recoveryArticles`, and cached `digests` repopulate from the restored SQLite caches without triggering new AI requests.
 
 > **Warning: External writes require `strip_html`.** Do not `INSERT`, `UPDATE`, or
 > `DELETE` rows in `articles` or `feeds` from standalone `sqlite3` CLI sessions,

@@ -1881,12 +1881,34 @@
    * @param {OfflineMutationType} type
    */
   function applyActionToRecord(article, type) {
+    const isHistoryEligible = () => {
+      if (
+        !article.read ||
+        article.cleared_at != null ||
+        article.thumbs_down ||
+        article.rejected
+      ) {
+        return false;
+      }
+      if (!article.hidden) return true;
+      return (
+        Boolean(
+          article.hide_on_open || article.hide_reason === 'hide_on_open',
+        ) &&
+        article.hide_reason !== 'manual_hide' &&
+        article.hide_reason !== 'preference_model' &&
+        article.hide_reason !== 'rejected'
+      );
+    };
+
     if (type === 'open' || type === 'read') {
       article.read = true;
       article.read_at = article.read_at || Date.now();
+      article.history_cached = true;
     } else if (type === 'unread') {
       article.read = false;
       article.read_at = null;
+      article.history_cached = false;
       if (
         (article.hide_on_open || article.hide_reason === 'hide_on_open') &&
         !article.thumbs_down &&
@@ -1897,11 +1919,17 @@
         article.hide_on_open = false;
         article.hide_reason = null;
       }
-    } else if (type === 'save') article.saved = true;
-    else if (type === 'unsave') article.saved = false;
-    else if (type === 'hide') {
+    } else if (type === 'save') {
+      article.saved = true;
+    } else if (type === 'unsave') {
+      article.saved = false;
+      if (isHistoryEligible()) {
+        article.history_cached = true;
+      }
+    } else if (type === 'hide') {
       article.hidden = true;
       article.hide_on_open = false;
+      article.history_cached = false;
       article.hide_reason =
         article.thumbs_down || article.rejected ? 'rejected' : 'manual_hide';
     } else if (type === 'unhide' || type === 'restore') {
@@ -1910,12 +1938,22 @@
       article.rejected = false;
       article.hide_on_open = false;
       article.hide_reason = null;
+      if (!article.saved && isHistoryEligible()) {
+        article.history_cached = true;
+      }
     } else if (type === 'thumbs_up') {
+      const wasRejected = Boolean(article.thumbs_down || article.rejected);
       article.thumbs_up = true;
       article.thumbs_down = false;
       article.rejected = false;
-      if (article.hide_reason === 'rejected') {
+      if (wasRejected) {
+        article.hidden = false;
+        article.hide_reason = null;
+      } else if (article.hide_reason === 'rejected') {
         article.hide_reason = article.hidden ? 'manual_hide' : null;
+      }
+      if (!article.saved && isHistoryEligible()) {
+        article.history_cached = true;
       }
     } else if (type === 'unthumbs_up') {
       article.thumbs_up = false;
@@ -1924,12 +1962,18 @@
       article.thumbs_down = false;
       article.rejected = false;
       article.hidden = false;
+      article.hide_on_open = false;
       article.hide_reason = null;
+      if (!article.saved && isHistoryEligible()) {
+        article.history_cached = true;
+      }
     } else if (type === 'thumbs_down') {
       article.thumbs_down = true;
       article.rejected = true;
       article.thumbs_up = false;
       article.hidden = true;
+      article.hide_on_open = false;
+      article.history_cached = false;
       article.hide_reason = 'rejected';
     }
     article.updatedAt = Date.now();

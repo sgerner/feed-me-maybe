@@ -23,6 +23,7 @@ import {
   mutationDedupeKey,
   parseStoredHideOnOpen,
   resolveOfflineHideReason,
+  type OfflineVisibilityFilter,
 } from './state';
 import { clearReaderSessionState } from '#lib/reader-queue.ts';
 import {
@@ -566,6 +567,9 @@ function preserveHideReason(
   if (isValidOfflineHideReason(incoming.hide_reason)) {
     return incoming.hide_reason;
   }
+  if (incoming.hide_on_open === true) {
+    return 'hide_on_open';
+  }
   if (isValidOfflineHideReason(previous?.hide_reason)) {
     return previous.hide_reason;
   }
@@ -581,7 +585,16 @@ function mergeArticleWithPrevious(
   const withExtra = extra
     ? mergeDefinedArticleFields(mergedFields, extra as OfflineArticle)
     : mergedFields;
-  const hideReason = preserveHideReason(withExtra, previous);
+  const hideReason = preserveHideReason(
+    {
+      ...withExtra,
+      hide_reason:
+        extra && 'hide_reason' in extra
+          ? extra.hide_reason
+          : incoming.hide_reason,
+    },
+    previous,
+  );
   const stateChangedAt =
     withExtra.state_changed_at !== undefined
       ? withExtra.state_changed_at
@@ -616,9 +629,14 @@ function mergeArticleWithPrevious(
     previous?.content &&
     nextContent === previous.content
   ) {
-    nextBodyOrigin = previous.body_origin ?? incoming.body_origin;
+    nextBodyOrigin =
+      previous.body_origin ??
+      (incoming.body_origin === 'crawled' ? null : incoming.body_origin);
   } else if (!hasNonEmptyContent && nextBodyOrigin === 'crawled') {
-    nextBodyOrigin = previous?.body_origin ?? null;
+    nextBodyOrigin =
+      previous?.body_origin && previous.body_origin !== 'crawled'
+        ? previous.body_origin
+        : null;
   }
   return {
     ...withExtra,
@@ -1928,6 +1946,7 @@ export async function reconcileArticlesWithOfflineState<
     savedOnly?: boolean;
     unreadOnly?: boolean;
     visibleOnly?: boolean;
+    visibility?: OfflineVisibilityFilter;
     includeRetainedSaved?: boolean;
     isFullSavedSnapshot?: boolean;
     snapshotAt?: number | null;
@@ -1935,6 +1954,8 @@ export async function reconcileArticlesWithOfflineState<
   } = {},
 ): Promise<T[]> {
   const scope = normalizeOfflineScope(userScope);
+  const visibilityFilter: OfflineVisibilityFilter | undefined =
+    options.visibility ?? (options.visibleOnly ? 'visible' : undefined);
   const { hideOnOpen: defaultHideOnOpen } =
     await getOfflineGlobalSettingsInternal(scope);
   const cachedArticles = await getScopedArticles(scope);
@@ -1979,7 +2000,12 @@ export async function reconcileArticlesWithOfflineState<
     ) as unknown as T;
     if (options.savedOnly && !resolved.saved) continue;
     if (options.unreadOnly && Boolean(resolved.read)) continue;
-    if (options.visibleOnly && !matchesOfflineVisibility(resolved)) continue;
+    if (
+      visibilityFilter &&
+      !matchesOfflineVisibility(resolved, visibilityFilter)
+    ) {
+      continue;
+    }
     seenIds.add(resolved.id);
     reconciled.push(resolved);
   }
@@ -2957,6 +2983,7 @@ export async function cacheOfflineSnapshot(
     );
     const reconciled = new Map<string, CachedArticle>();
     const savedSnapshotIds = hasAuthoritativeSavedList ? serverSavedIds : null;
+    const hasAuthoritativeHistoryList = Array.isArray(snapshot.historyArticles);
 
     const feedOrRecoveryIds = new Set(
       [
@@ -3129,15 +3156,23 @@ export async function cacheOfflineSnapshot(
         );
         continue;
       }
+      const preserveExistingHistoryWhenOmitted =
+        !hasAuthoritativeHistoryList &&
+        resolvedPrevious.history_cached === true &&
+        matchesOfflineVisibility(resolvedPrevious, 'history');
       if (
-        previous.read === true &&
-        previous.saved !== true &&
-        previous.cleared_at == null &&
-        previous.feed_enabled !== false &&
-        !isCachedRecoveryCandidate(previous) &&
-        previous.body_origin === 'crawled'
+        preserveExistingHistoryWhenOmitted ||
+        (previous.read === true &&
+          previous.saved !== true &&
+          previous.cleared_at == null &&
+          previous.feed_enabled !== false &&
+          !isCachedRecoveryCandidate(previous) &&
+          previous.body_origin === 'crawled')
       ) {
-        reconciled.set(previous.key, previous);
+        reconciled.set(
+          previous.key,
+          makeCachedArticle(scope, resolvedPrevious, previous, timestamp),
+        );
       }
     }
 
@@ -3309,10 +3344,102 @@ function isFlagTrue(value: unknown): boolean {
   return value === true || value === 1;
 }
 
+function collectDigestFeedIds(record: Record<string, unknown>): Set<string> {
+  const feedIds = new Set<string>();
+  const addFromArticle = (rawArticle: unknown): void => {
+    if (
+      !rawArticle ||
+      typeof rawArticle !== 'object' ||
+      Array.isArray(rawArticle)
+    ) {
+      return;
+    }
+    const feedId = (rawArticle as Record<string, unknown>).feed_id;
+    if (typeof feedId === 'string' && feedId.trim()) {
+      feedIds.add(feedId);
+    }
+  };
+  const addFromStoryArray = (rawStories: unknown): void => {
+    if (!Array.isArray(rawStories)) return;
+    for (const rawStory of rawStories) {
+      if (
+        rawStory &&
+        typeof rawStory === 'object' &&
+        !Array.isArray(rawStory)
+      ) {
+        addFromArticle((rawStory as Record<string, unknown>).article);
+      }
+    }
+  };
+
+  if (Array.isArray(record.allArticles)) {
+    for (const item of record.allArticles) addFromArticle(item);
+  }
+  addFromStoryArray(record.topStories);
+  addFromStoryArray(record.missedStories);
+  if (
+    record.briefing &&
+    typeof record.briefing === 'object' &&
+    !Array.isArray(record.briefing)
+  ) {
+    const briefingObj = record.briefing as Record<string, unknown>;
+    addFromStoryArray(briefingObj.topSignal);
+    addFromStoryArray(briefingObj.worthYourTime);
+    addFromStoryArray(briefingObj.whatChanged);
+  }
+  if (Array.isArray(record.themes)) {
+    for (const rawTheme of record.themes) {
+      if (
+        rawTheme &&
+        typeof rawTheme === 'object' &&
+        !Array.isArray(rawTheme)
+      ) {
+        const articles = (rawTheme as Record<string, unknown>).articles;
+        if (Array.isArray(articles)) {
+          for (const item of articles) addFromArticle(item);
+        }
+      }
+    }
+  }
+  if (Array.isArray(record.activeFeeds)) {
+    for (const rawFeed of record.activeFeeds) {
+      if (rawFeed && typeof rawFeed === 'object' && !Array.isArray(rawFeed)) {
+        const feedId = (rawFeed as Record<string, unknown>).feedId;
+        if (typeof feedId === 'string' && feedId.trim()) {
+          feedIds.add(feedId);
+        }
+      }
+    }
+  }
+  if (Array.isArray(record.clusters)) {
+    for (const rawCluster of record.clusters) {
+      if (
+        rawCluster &&
+        typeof rawCluster === 'object' &&
+        !Array.isArray(rawCluster)
+      ) {
+        const clusterFeedIds = (rawCluster as Record<string, unknown>).feedIds;
+        if (Array.isArray(clusterFeedIds)) {
+          for (const feedId of clusterFeedIds) {
+            if (typeof feedId === 'string' && feedId.trim()) {
+              feedIds.add(feedId);
+            }
+          }
+        }
+      }
+    }
+  }
+  return feedIds;
+}
+
 function reconcileDigestPayloadForFeed(
   payload: OfflineJsonValue,
   feedId: string,
   action: ReconcileCachedFeedAction,
+  context?: {
+    actionsByFeedId?: ReadonlyMap<string, ReconcileCachedFeedAction>;
+    previousFeedCategories?: ReadonlyMap<string, string | null>;
+  },
 ): { changed: boolean; empty: boolean; payload: OfflineJsonValue } {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
     return { changed: false, empty: false, payload };
@@ -3321,6 +3448,98 @@ function reconcileDigestPayloadForFeed(
   const record = payload as Record<string, unknown>;
   let changed = false;
   const removedIds = new Set<string>();
+  const normalizedActionCategory =
+    action.type === 'update' && action.category !== undefined
+      ? typeof action.category === 'string' && action.category.trim().length > 0
+        ? action.category.trim()
+        : null
+      : undefined;
+
+  const rawDigestCategory =
+    record.isHistorical !== true &&
+    typeof record.category === 'string' &&
+    record.category.trim().length > 0
+      ? record.category.trim()
+      : null;
+  const digestCategoryKey = rawDigestCategory
+    ? normalizeCategoryKey(rawDigestCategory)
+    : '';
+  let nextDigestCategory: string | null | undefined;
+  let removeFeedFromCategoryDigest = false;
+
+  if (
+    digestCategoryKey &&
+    action.type === 'update' &&
+    normalizedActionCategory !== undefined
+  ) {
+    const targetCategoryKey = normalizeCategoryKey(normalizedActionCategory);
+    if (targetCategoryKey !== digestCategoryKey) {
+      const digestFeedIds = collectDigestFeedIds(record);
+      const prevFeedCategoryKey = normalizeCategoryKey(
+        context?.previousFeedCategories?.get(feedId),
+      );
+      const feedMatchesCategoryDigest =
+        digestFeedIds.has(feedId) || prevFeedCategoryKey === digestCategoryKey;
+
+      if (feedMatchesCategoryDigest) {
+        let siblingRemainsInDigestCategory = false;
+        const isFeedMovingToTarget = (otherFeedId: string): boolean => {
+          const otherAction = context?.actionsByFeedId?.get(otherFeedId);
+          if (!otherAction) return false;
+          if (otherAction.type === 'delete') return true;
+          if (otherAction.type === 'update') {
+            if (otherAction.enabled === false) return true;
+            if (otherAction.category !== undefined) {
+              const otherTarget =
+                typeof otherAction.category === 'string' &&
+                otherAction.category.trim().length > 0
+                  ? otherAction.category.trim()
+                  : null;
+              return normalizeCategoryKey(otherTarget) === targetCategoryKey;
+            }
+          }
+          return false;
+        };
+
+        if (digestFeedIds.size > 0) {
+          for (const otherFeedId of digestFeedIds) {
+            if (otherFeedId === feedId) continue;
+            if (!isFeedMovingToTarget(otherFeedId)) {
+              siblingRemainsInDigestCategory = true;
+              break;
+            }
+          }
+        }
+        if (
+          !siblingRemainsInDigestCategory &&
+          context?.previousFeedCategories
+        ) {
+          for (const [otherFeedId, prevCat] of context.previousFeedCategories) {
+            if (otherFeedId === feedId) continue;
+            if (normalizeCategoryKey(prevCat) !== digestCategoryKey) continue;
+            if (!isFeedMovingToTarget(otherFeedId)) {
+              siblingRemainsInDigestCategory = true;
+              break;
+            }
+          }
+        }
+
+        if (!siblingRemainsInDigestCategory) {
+          if (normalizedActionCategory === null) {
+            return {
+              changed: true,
+              empty: true,
+              payload: { ...record, category: null } as OfflineJsonValue,
+            };
+          }
+          nextDigestCategory = normalizedActionCategory;
+          changed = true;
+        } else {
+          removeFeedFromCategoryDigest = true;
+        }
+      }
+    }
+  }
 
   const reconcileArticleRecord = (
     rawArticle: unknown,
@@ -3337,7 +3556,7 @@ function reconcileDigestPayloadForFeed(
       return { keep: true, article: art };
     }
     const artId = typeof art.id === 'string' ? art.id : '';
-    if (action.type === 'delete') {
+    if (action.type === 'delete' || removeFeedFromCategoryDigest) {
       changed = true;
       if (artId) removedIds.add(artId);
       return { keep: false, article: null };
@@ -3350,11 +3569,7 @@ function reconcileDigestPayloadForFeed(
       if (artId) removedIds.add(artId);
       return { keep: false, article: null };
     }
-    const isDisabled =
-      action.enabled === false ||
-      (action.enabled === undefined &&
-        (art.feed_enabled === false || art.feed_enabled === 0));
-    if (isDisabled) {
+    if (action.enabled === false) {
       changed = true;
       if (artId) removedIds.add(artId);
       return { keep: false, article: null };
@@ -3363,7 +3578,9 @@ function reconcileDigestPayloadForFeed(
     const nextTitle =
       action.title !== undefined ? action.title : art.feed_title;
     const nextCategory =
-      action.category !== undefined ? action.category : art.feed_category;
+      normalizedActionCategory !== undefined
+        ? normalizedActionCategory
+        : art.feed_category;
     const nextOpenMode =
       action.openMode !== undefined ? action.openMode : art.feed_open_mode;
     if (
@@ -3377,8 +3594,8 @@ function reconcileDigestPayloadForFeed(
         article: {
           ...art,
           ...(action.title !== undefined ? { feed_title: action.title } : {}),
-          ...(action.category !== undefined
-            ? { feed_category: action.category }
+          ...(normalizedActionCategory !== undefined
+            ? { feed_category: normalizedActionCategory }
             : {}),
           ...(action.openMode !== undefined
             ? { feed_open_mode: action.openMode }
@@ -3520,6 +3737,7 @@ function reconcileDigestPayloadForFeed(
               ),
             )
           : action.type === 'delete' ||
+              removeFeedFromCategoryDigest ||
               (action.type === 'update' && action.enabled === false)
             ? rawFeedIds.filter((id) => id !== feedId)
             : rawFeedIds;
@@ -3642,6 +3860,7 @@ function reconcileDigestPayloadForFeed(
       if (
         action.type === 'delete' ||
         action.type === 'clear' ||
+        removeFeedFromCategoryDigest ||
         (action.type === 'update' && action.enabled === false)
       ) {
         changed = true;
@@ -3666,6 +3885,9 @@ function reconcileDigestPayloadForFeed(
 
   const nextRecord: Record<string, unknown> = {
     ...record,
+    ...(nextDigestCategory !== undefined
+      ? { category: nextDigestCategory }
+      : {}),
     ...(Array.isArray(record.allArticles)
       ? { allArticles: nextAllArticles }
       : {}),
@@ -3793,6 +4015,19 @@ async function reconcileCachedFeedMap(
       }
     }
 
+    const previousFeedCategories = new Map<string, string | null>();
+    for (const article of existing) {
+      if (!article.feed_id) continue;
+      const cat =
+        typeof article.feed_category === 'string' &&
+        article.feed_category.trim().length > 0
+          ? article.feed_category.trim()
+          : null;
+      if (!previousFeedCategories.has(article.feed_id) || cat !== null) {
+        previousFeedCategories.set(article.feed_id, cat);
+      }
+    }
+
     for (const article of existing) {
       const action = article.feed_id
         ? actionsByFeedId.get(article.feed_id)
@@ -3814,8 +4049,10 @@ async function reconcileCachedFeedMap(
       );
       const isSavedOrProtected =
         resolved.saved === true || protectedSavedKeys.has(article.key);
+      const isHistoryItem = matchesOfflineVisibility(resolved, 'history');
+      const isRecoveryItem = isCachedRecoveryCandidate(resolved);
       if (action.type === 'clear') {
-        if (isSavedOrProtected) {
+        if (isSavedOrProtected || resolved.hidden === true || isRecoveryItem) {
           updated.push(makeCachedArticle(scope, resolved, article, timestamp));
         }
         continue;
@@ -3825,7 +4062,12 @@ async function reconcileCachedFeedMap(
         action.enabled === false ||
         (action.enabled === undefined &&
           (article.feed_enabled === false || article.feed_enabled === 0));
-      if (isDisabled && !isSavedOrProtected) {
+      if (
+        isDisabled &&
+        !isSavedOrProtected &&
+        !isHistoryItem &&
+        !isRecoveryItem
+      ) {
         continue;
       }
       updated.push(
@@ -3872,8 +4114,12 @@ async function reconcileCachedFeedMap(
       (item) =>
         item.scope === scope && item.cacheVersion === OFFLINE_CACHE_VERSION,
     );
-    const updatedDigests: CachedDigest[] = [];
-    const deletedDigestKeys: string[] = [];
+    const updatedDigestsByKey = new Map<string, CachedDigest>();
+    const deletedDigestKeys = new Set<string>();
+    const digestContext = {
+      actionsByFeedId,
+      previousFeedCategories,
+    };
     for (const digest of existingDigests) {
       let currentPayload = digest.payload;
       let digestChanged = false;
@@ -3883,6 +4129,7 @@ async function reconcileCachedFeedMap(
           currentPayload,
           feedId,
           action,
+          digestContext,
         );
         if (!reconciled.changed) continue;
         digestChanged = true;
@@ -3894,17 +4141,47 @@ async function reconcileCachedFeedMap(
       }
       if (!digestChanged) continue;
       if (digestEmpty) {
-        deletedDigestKeys.push(digest.key);
+        deletedDigestKeys.add(digest.key);
         continue;
       }
-      updatedDigests.push({
+      updatedDigestsByKey.set(digest.key, {
         ...digest,
         payload: currentPayload,
         updatedAt: digest.updatedAt,
       });
     }
-    if (updatedDigests.length > 0 || deletedDigestKeys.length > 0) {
-      await replaceRecords('digests', updatedDigests, deletedDigestKeys);
+    if (updatedDigestsByKey.size > 0) {
+      const survivingBySlot = new Map<string, CachedDigest>();
+      for (const item of existingDigests) {
+        if (deletedDigestKeys.has(item.key)) continue;
+        const candidate = updatedDigestsByKey.get(item.key) ?? item;
+        const slotKey = getDigestSlotKey(candidate);
+        if (!slotKey) continue;
+        const prev = survivingBySlot.get(slotKey);
+        if (!prev) {
+          survivingBySlot.set(slotKey, candidate);
+          continue;
+        }
+        const candidateAuth = isAuthoritativeDigestRecord(candidate);
+        const prevAuth = isAuthoritativeDigestRecord(prev);
+        const candidateWins =
+          candidateAuth !== prevAuth
+            ? candidateAuth
+            : (candidate.generatedAt ?? 0) >= (prev.generatedAt ?? 0);
+        const loser = candidateWins ? prev : candidate;
+        deletedDigestKeys.add(loser.key);
+        updatedDigestsByKey.delete(loser.key);
+        if (candidateWins) {
+          survivingBySlot.set(slotKey, candidate);
+        }
+      }
+    }
+    if (updatedDigestsByKey.size > 0 || deletedDigestKeys.size > 0) {
+      await replaceRecords(
+        'digests',
+        [...updatedDigestsByKey.values()],
+        [...deletedDigestKeys],
+      );
     }
   });
 }
@@ -4101,11 +4378,15 @@ export async function refreshOfflineArticleBodies(
     ? snapshot.recoveryArticles.filter(isOfflineArticle)
     : undefined;
 
+  const existingScoped = await getScopedArticles(normalizedScope);
+  if (generation !== clearGeneration) return false;
+  const existingById = new Map(existingScoped.map((item) => [item.id, item]));
+
   const snapshotIds = new Set<string>();
   const reconcileIds: string[] = [];
   const reconcileSeen = new Set<string>();
   const pushReconcileId = (id: string) => {
-    if (!id || reconcileSeen.has(id) || reconcileIds.length >= 50) return;
+    if (!id || reconcileSeen.has(id)) return;
     reconcileSeen.add(id);
     reconcileIds.push(id);
   };
@@ -4119,12 +4400,18 @@ export async function refreshOfflineArticleBodies(
     for (const item of list) {
       snapshotIds.add(item.id);
       if (item.body_origin === 'crawled' && !item.content) {
-        pushReconcileId(item.id);
+        const cached = existingById.get(item.id);
+        const hasCachedCrawledBody =
+          cached?.body_origin === 'crawled' &&
+          typeof cached.content === 'string' &&
+          cached.content.length > 0;
+        if (!hasCachedCrawledBody) {
+          pushReconcileId(item.id);
+        }
       }
     }
   }
 
-  const existingScoped = await getScopedArticles(normalizedScope);
   const missingReadCandidates = existingScoped
     .filter(
       (item) =>
@@ -4136,26 +4423,32 @@ export async function refreshOfflineArticleBodies(
         !isCachedRecoveryCandidate(item) &&
         item.body_origin !== 'crawled',
     )
-    .sort((a, b) => b.updatedAt - a.updatedAt);
+    .sort((a, b) => b.updatedAt - a.updatedAt)
+    .slice(0, 50);
   for (const item of missingReadCandidates) {
     pushReconcileId(item.id);
   }
 
   const reconciledReadArticles: OfflineArticle[] = [];
   if (reconcileIds.length > 0) {
-    try {
-      const postRes = await fetchImpl('/api/offline/articles', {
-        method: 'POST',
-        credentials: 'include',
-        cache: 'no-store',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Offline-Protocol': OFFLINE_CACHE_VERSION,
-        },
-        body: JSON.stringify({ ids: reconcileIds }),
-        signal: AbortSignal.timeout(15_000),
-      });
-      if (postRes.ok) {
+    const byId = new Map<string, OfflineArticle>();
+    const batchSize = 50;
+    for (let offset = 0; offset < reconcileIds.length; offset += batchSize) {
+      if (generation !== clearGeneration) return false;
+      const batchIds = reconcileIds.slice(offset, offset + batchSize);
+      try {
+        const postRes = await fetchImpl('/api/offline/articles', {
+          method: 'POST',
+          credentials: 'include',
+          cache: 'no-store',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Offline-Protocol': OFFLINE_CACHE_VERSION,
+          },
+          body: JSON.stringify({ ids: batchIds }),
+          signal: AbortSignal.timeout(15_000),
+        });
+        if (!postRes.ok) continue;
         const postPayload: unknown = await postRes.json();
         if (
           postPayload &&
@@ -4164,65 +4457,67 @@ export async function refreshOfflineArticleBodies(
           !('savedArticles' in postPayload) &&
           Array.isArray((postPayload as { articles?: unknown }).articles)
         ) {
-          const byId = new Map<string, OfflineArticle>();
           for (const entry of (postPayload as { articles: unknown[] })
             .articles) {
             if (isOfflineArticle(entry) && reconcileSeen.has(entry.id)) {
               byId.set(entry.id, entry);
             }
           }
-          const backfillList = (list: OfflineArticle[]) =>
-            list.map((item) => {
-              const found = byId.get(item.id);
-              if (found && typeof found.content === 'string' && found.content) {
-                return {
-                  ...item,
-                  content: found.content,
-                  body_origin: found.body_origin ?? item.body_origin,
-                  ...(found.image_url && !item.image_url
-                    ? { image_url: found.image_url }
-                    : {}),
-                };
-              }
-              return item;
-            });
-          unreadArticles.splice(
-            0,
-            unreadArticles.length,
-            ...backfillList(unreadArticles),
-          );
-          savedArticles.splice(
-            0,
-            savedArticles.length,
-            ...backfillList(savedArticles),
-          );
-          historyArticles.splice(
-            0,
-            historyArticles.length,
-            ...backfillList(historyArticles),
-          );
-          if (recoveryArticles) {
-            recoveryArticles.splice(
-              0,
-              recoveryArticles.length,
-              ...backfillList(recoveryArticles),
-            );
+        }
+      } catch {
+        // Targeted POST reconciliation is best-effort; keep bulk GET snapshot.
+      }
+    }
+
+    if (byId.size > 0) {
+      const backfillList = (list: OfflineArticle[]) =>
+        list.map((item) => {
+          const found = byId.get(item.id);
+          if (found && typeof found.content === 'string' && found.content) {
+            return {
+              ...item,
+              content: found.content,
+              body_origin: found.body_origin ?? item.body_origin,
+              ...(found.image_url && !item.image_url
+                ? { image_url: found.image_url }
+                : {}),
+            };
           }
-          for (const item of missingReadCandidates) {
-            const found = byId.get(item.id);
-            if (
-              found &&
-              found.cleared_at == null &&
-              found.feed_enabled !== false &&
-              found.feed_enabled !== 0
-            ) {
-              reconciledReadArticles.push(found);
-            }
-          }
+          return item;
+        });
+      unreadArticles.splice(
+        0,
+        unreadArticles.length,
+        ...backfillList(unreadArticles),
+      );
+      savedArticles.splice(
+        0,
+        savedArticles.length,
+        ...backfillList(savedArticles),
+      );
+      historyArticles.splice(
+        0,
+        historyArticles.length,
+        ...backfillList(historyArticles),
+      );
+      if (recoveryArticles) {
+        recoveryArticles.splice(
+          0,
+          recoveryArticles.length,
+          ...backfillList(recoveryArticles),
+        );
+      }
+      for (const item of missingReadCandidates) {
+        const found = byId.get(item.id);
+        if (
+          found &&
+          found.cleared_at == null &&
+          found.feed_enabled !== false &&
+          found.feed_enabled !== 0
+        ) {
+          reconciledReadArticles.push(found);
         }
       }
-    } catch {
-      // Targeted POST reconciliation is best-effort; keep bulk GET snapshot.
     }
   }
 
