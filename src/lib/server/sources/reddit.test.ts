@@ -650,6 +650,132 @@ describe('parseRedditPost', () => {
     expect(rendered).not.toContain('window.pwned');
     expect(rendered).not.toMatch(/<script\b/i);
   });
+
+  it('preserves multi-backtick code spans, indented and unclosed fenced blocks, autolinks, void/structural tags, and 6-level nested generics', () => {
+    const mdPost = parseRedditPost({
+      id: 'mdpost2',
+      title: 'Edge Cases in Reddit Markdown',
+      permalink: '/r/rust/comments/mdpost2/edge_cases/',
+      author: 'grace',
+      subreddit: 'rust',
+      is_self: true,
+      selftext_html: null,
+      selftext: [
+        'Nested 6 levels: Outer&lt;L2&lt;L3&lt;L4&lt;L5&lt;L6&lt;u8&gt;&gt;&gt;&gt;&gt;, Error&gt; and Result&lt;Vec&lt;Option&lt;u8&gt;&gt;, Error&gt;.',
+        '',
+        '```SingleLine&lt;Span&gt;``` alongside Inline&lt;Generic&gt;.',
+        '',
+        'Multi-backtick span: ``foo ` bar &lt;InnerGeneric&gt;`` and unclosed ``` literal backticks before `kept&lt;Code&gt;` and Prose&lt;After&gt;.',
+        'Inline span across blank lines: `Start&lt;Generic&gt;\n\nMiddle&lt;Generic&gt;\n\nEnd&lt;Generic&gt;` and Outside&lt;Generic&gt;.',
+        '',
+        'Contacts: &lt;https://example.com/status&gt;, &lt;mailto:team@example.com&gt;, &lt;tel:+15550199&gt;.',
+        '',
+        'HTML &amp; custom tags: &lt;strong&gt;bold&lt;/strong&gt;&lt;br&gt; Vec&lt;A&gt; Vec&lt;B&gt; Vec&lt;C&gt; Vec&lt;D&gt; Vec&lt;E&gt; &lt;CustomPair&gt;paired text&lt;/CustomPair&gt; &lt;/ClosedBefore&gt; trailing &lt;ClosedBefore and &lt;UnmatchedTag.',
+        '',
+        '    const indentedSpaces: Box&lt;String&gt; = init();',
+        '\tconst indentedTab: Arc&lt;Mutex&lt;u8&gt;&gt; = init();',
+        '',
+        '~~~ts',
+        'type TildeFence = Map&lt;string, Set&lt;number&gt;&gt;;',
+        '~~~',
+        '',
+        '```rust',
+        'fn unclosed_fence() -> Result&lt;Vec&lt;u8&gt;, IoError&gt; {',
+        '  &lt;UnclosedFenceTag /&gt;',
+      ].join('\n'),
+    });
+
+    const rendered = renderContent(mdPost.content, mdPost.url);
+    expect(rendered).toContain(
+      'Outer&lt;L2&lt;L3&lt;L4&lt;L5&lt;L6&lt;u8&gt;&gt;&gt;&gt;&gt;, Error&gt;',
+    );
+    expect(rendered).toContain(
+      'Result&lt;Vec&lt;Option&lt;u8&gt;&gt;, Error&gt;',
+    );
+    expect(rendered).toContain('<code>foo ` bar &lt;InnerGeneric&gt;</code>');
+    expect(rendered).toMatch(
+      /<code>Start&lt;Generic&gt;\s+Middle&lt;Generic&gt;\s+End&lt;Generic&gt;<\/code>/,
+    );
+    expect(rendered).toContain('Outside&lt;Generic&gt;');
+    expect(rendered).toContain('<code>kept&lt;Code&gt;</code>');
+    expect(rendered).toContain('Prose&lt;After&gt;');
+    expect(rendered).toContain('<code>SingleLine&lt;Span&gt;</code>');
+    expect(rendered).toContain('Inline&lt;Generic&gt;');
+    expect(rendered).toContain('href="https://example.com/status"');
+    expect(rendered).toContain('href="mailto:team@example.com"');
+    expect(rendered).toContain('href="tel:+15550199"');
+    expect(rendered).toContain('<strong>bold</strong>');
+    expect(rendered).toContain('<br />');
+    expect(rendered).toContain('paired text');
+    expect(rendered).not.toContain('&lt;CustomPair&gt;');
+    expect(rendered).toContain('trailing &lt;ClosedBefore');
+    expect(rendered).toContain('and &lt;UnmatchedTag');
+    expect(rendered).toContain(
+      'const indentedSpaces: Box&lt;String&gt; = init();',
+    );
+    expect(rendered).toContain(
+      'const indentedTab: Arc&lt;Mutex&lt;u8&gt;&gt; = init();',
+    );
+    expect(rendered).toContain(
+      'type TildeFence = Map&lt;string, Set&lt;number&gt;&gt;;',
+    );
+    expect(rendered).toContain(
+      'fn unclosed_fence() -&gt; Result&lt;Vec&lt;u8&gt;, IoError&gt;',
+    );
+    expect(rendered).toContain('&lt;UnclosedFenceTag /&gt;');
+  });
+
+  it('processes unclosed backtick runs and repeated unmatched generic markers in linear time', () => {
+    const cubicSmall = 'marker ' + '`'.repeat(300) + 'a'.repeat(600);
+    const cubicMed = 'marker ' + '`'.repeat(600) + 'a'.repeat(1200);
+    const quadSmall = '<T '.repeat(3000);
+    const quadMed = '<T '.repeat(12000);
+
+    const renderSelftext = (selftext: string): string | undefined => {
+      const item = parseRedditPost({
+        id: 'perf1',
+        title: 'Scaling Check',
+        permalink: '/r/rust/comments/perf1/scaling_check/',
+        is_self: true,
+        selftext_html: null,
+        selftext,
+      });
+      return item.content;
+    };
+
+    const measureMinMs = (selftext: string, runs = 3): number => {
+      let best = Infinity;
+      for (let i = 0; i < runs; i++) {
+        const start = performance.now();
+        const out = renderSelftext(selftext);
+        const elapsed = performance.now() - start;
+        expect(out).toBeTruthy();
+        if (elapsed < best) best = elapsed;
+      }
+      return best;
+    };
+
+    // Warm up JIT before timing comparisons
+    expect(renderSelftext(cubicSmall)).toContain('marker ');
+    expect(renderSelftext(quadSmall)).toContain('&lt;T ');
+
+    const cubicSmallMs = measureMinMs(cubicSmall);
+    const cubicMedMs = measureMinMs(cubicMed);
+    expect(cubicMedMs).toBeLessThan(200);
+    expect(cubicMedMs).toBeLessThanOrEqual(Math.max(cubicSmallMs, 2) * 6);
+
+    const quadSmallMs = measureMinMs(quadSmall);
+    const quadMedMs = measureMinMs(quadMed);
+    expect(quadMedMs).toBeLessThan(300);
+    expect(quadMedMs).toBeLessThanOrEqual(Math.max(quadSmallMs, 5) * 8);
+
+    const cubicMedOut = renderSelftext(cubicMed)!;
+    expect(cubicMedOut).toContain('marker ');
+    expect(cubicMedOut).toContain('a'.repeat(1200));
+
+    const quadMedOut = renderSelftext(quadMed)!;
+    expect(quadMedOut).toContain('&lt;T '.repeat(100));
+  });
 });
 
 describe('fetchRedditSource', () => {

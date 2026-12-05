@@ -405,14 +405,29 @@ function isLikelyRawHtml(text: string): boolean {
   return RAW_STRUCTURAL_HTML_RE.test(withoutCodeSpans);
 }
 
+const CLOSING_TAG_RE = /<\/\s*([A-Za-z_][A-Za-z0-9_:-]*)\s*>/g;
+const AUTOLINK_AT_OFFSET_RE = /<(?:https?:\/\/|mailto:|tel:)[^\s<>]+>/iy;
+
+function indexClosingTags(text: string): Map<string, number> {
+  const lastClosingTagIndex = new Map<string, number>();
+  CLOSING_TAG_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = CLOSING_TAG_RE.exec(text)) !== null) {
+    lastClosingTagIndex.set(match[1].toLowerCase(), match.index);
+  }
+  return lastClosingTagIndex;
+}
+
 function escapeProseGenericsSlice(slice: string): string {
+  if (!slice.includes('<')) return slice;
+  let lastClosingTagIndex = indexClosingTags(slice);
   let current = slice;
   for (let pass = 0; pass < 6; pass++) {
     let changed = false;
     current = current.replace(
       /([A-Za-z0-9_:])<([A-Za-z_][A-Za-z0-9_,\s[\]&;:'*?=.-]*)>/g,
       (full, prefix: string, inner: string) => {
-        const tagMatch = /^([A-Za-z_][A-Za-z0-9:-]*)/.exec(inner);
+        const tagMatch = /^([A-Za-z_][A-Za-z0-9_:-]*)/.exec(inner);
         if (!tagMatch) return full;
         const rawTag = tagMatch[1];
         const lowerTag = rawTag.toLowerCase();
@@ -421,22 +436,21 @@ function escapeProseGenericsSlice(slice: string): string {
         if (LOWERCASE_VOID_HTML_TAGS.has(lowerTag) && rawTag === lowerTag) {
           return full;
         }
-        const closingRe = new RegExp(
-          `<\\/\\s*${rawTag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*>`,
-          'i',
-        );
-        if (closingRe.test(slice)) return full;
+        if (lastClosingTagIndex.has(lowerTag)) return full;
         changed = true;
         return `${prefix}&lt;${inner}&gt;`;
       },
     );
     if (!changed) break;
   }
+  if (current !== slice && lastClosingTagIndex.size > 0) {
+    lastClosingTagIndex = indexClosingTags(current);
+  }
   return current.replace(
     /<(?=[A-Za-z_])([A-Za-z_][A-Za-z0-9_:-]*)/g,
     (match, rawName: string, offset: number, source: string) => {
-      const rest = source.slice(offset);
-      if (/^<(?:https?:\/\/|mailto:|tel:)[^\s<>]+>/i.test(rest)) {
+      AUTOLINK_AT_OFFSET_RE.lastIndex = offset;
+      if (AUTOLINK_AT_OFFSET_RE.test(source)) {
         return match;
       }
       const lowerName = rawName.toLowerCase();
@@ -447,32 +461,267 @@ function escapeProseGenericsSlice(slice: string): string {
       ) {
         return match;
       }
-      const closingRe = new RegExp(
-        `<\\/\\s*${rawName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*>`,
-        'i',
-      );
-      if (closingRe.test(rest)) return match;
+      if ((lastClosingTagIndex.get(lowerName) ?? -1) > offset) return match;
       return `&lt;${rawName}`;
     },
   );
 }
 
-function escapeProseGenericTypes(markdown: string): string {
-  const codeBlockOrSpanRe =
-    /(?:^|\n)(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:\n\1[ \t]*(?=\n|$)|$)|(?:^|\n)(?:(?: {4}|\t)[^\n]*(?:\n|$))+|(`+)(?:(?!\2)[\s\S])+?\2/g;
-  let out = '';
-  let lastIndex = 0;
-  let match: RegExpExecArray | null;
-  while ((match = codeBlockOrSpanRe.exec(markdown)) !== null) {
-    if (match.index > lastIndex) {
-      out += escapeProseGenericsSlice(markdown.slice(lastIndex, match.index));
+function parseFenceOpener(
+  markdown: string,
+  lineStart: number,
+  lineContentEnd: number,
+): { fenceChar: number; fenceLen: number } | null {
+  let pos = lineStart;
+  while (
+    pos < lineContentEnd &&
+    pos - lineStart < 3 &&
+    markdown.charCodeAt(pos) === 32
+  ) {
+    pos++;
+  }
+  if (pos >= lineContentEnd) return null;
+  const fenceChar = markdown.charCodeAt(pos);
+  if (fenceChar !== 96 && fenceChar !== 126) return null;
+  let runEnd = pos + 1;
+  while (runEnd < lineContentEnd && markdown.charCodeAt(runEnd) === fenceChar) {
+    runEnd++;
+  }
+  const fenceLen = runEnd - pos;
+  if (fenceLen < 3) return null;
+  if (fenceChar === 96) {
+    for (let i = runEnd; i < lineContentEnd; i++) {
+      if (markdown.charCodeAt(i) === 96) return null;
     }
-    out += match[0];
-    lastIndex = match.index + match[0].length;
   }
-  if (lastIndex < markdown.length) {
-    out += escapeProseGenericsSlice(markdown.slice(lastIndex));
+  return { fenceChar, fenceLen };
+}
+
+function isFenceCloser(
+  markdown: string,
+  lineStart: number,
+  lineContentEnd: number,
+  fenceChar: number,
+  fenceLen: number,
+): boolean {
+  let pos = lineStart;
+  while (
+    pos < lineContentEnd &&
+    pos - lineStart < 3 &&
+    markdown.charCodeAt(pos) === 32
+  ) {
+    pos++;
   }
+  let runEnd = pos;
+  while (runEnd < lineContentEnd && markdown.charCodeAt(runEnd) === fenceChar) {
+    runEnd++;
+  }
+  if (runEnd - pos < fenceLen) return false;
+  for (let i = runEnd; i < lineContentEnd; i++) {
+    const ch = markdown.charCodeAt(i);
+    if (ch !== 32 && ch !== 9) return false;
+  }
+  return true;
+}
+
+function escapeInlineCodeAndProse(segment: string): string {
+  if (!segment.includes('`')) {
+    return escapeProseGenericsSlice(segment);
+  }
+
+  const runs: Array<{ start: number; len: number }> = [];
+  const runsByLength = new Map<number, number[]>();
+  let idx = 0;
+  while (idx < segment.length) {
+    if (segment.charCodeAt(idx) !== 96) {
+      idx++;
+      continue;
+    }
+    const start = idx;
+    idx++;
+    while (idx < segment.length && segment.charCodeAt(idx) === 96) {
+      idx++;
+    }
+    const len = idx - start;
+    runs.push({ start, len });
+    let list = runsByLength.get(len);
+    if (!list) {
+      list = [];
+      runsByLength.set(len, list);
+    }
+    list.push(start);
+  }
+
+  const cursorByLength = new Map<number, number>();
+  let out = '';
+  let proseStart = 0;
+
+  for (const run of runs) {
+    if (run.start < proseStart) continue;
+    const starts = runsByLength.get(run.len)!;
+    let cursor = cursorByLength.get(run.len) ?? 0;
+    while (cursor < starts.length && starts[cursor] <= run.start) {
+      cursor++;
+    }
+    if (cursor < starts.length) {
+      const closeStart = starts[cursor];
+      cursorByLength.set(run.len, cursor + 1);
+      if (run.start > proseStart) {
+        out += escapeProseGenericsSlice(segment.slice(proseStart, run.start));
+      }
+      out += segment
+        .slice(run.start, closeStart + run.len)
+        .replace(/\r\n?|\n/g, ' ');
+      proseStart = closeStart + run.len;
+    } else {
+      cursorByLength.set(run.len, cursor);
+    }
+  }
+
+  if (proseStart < segment.length) {
+    out += escapeProseGenericsSlice(segment.slice(proseStart));
+  }
+  return out;
+}
+
+function isBlankLine(
+  markdown: string,
+  lineStart: number,
+  lineContentEnd: number,
+): boolean {
+  for (let i = lineStart; i < lineContentEnd; i++) {
+    const ch = markdown.charCodeAt(i);
+    if (ch !== 32 && ch !== 9) return false;
+  }
+  return true;
+}
+
+function toggleInlineBacktickRuns(
+  markdown: string,
+  start: number,
+  end: number,
+  unmatchedRunLengths: Set<number>,
+): void {
+  let pos = start;
+  while (pos < end) {
+    if (markdown.charCodeAt(pos) !== 96) {
+      pos++;
+      continue;
+    }
+    const runStart = pos;
+    pos++;
+    while (pos < end && markdown.charCodeAt(pos) === 96) {
+      pos++;
+    }
+    const runLength = pos - runStart;
+    if (unmatchedRunLengths.has(runLength)) {
+      unmatchedRunLengths.delete(runLength);
+    } else {
+      unmatchedRunLengths.add(runLength);
+    }
+  }
+}
+
+function escapeProseGenericTypes(markdown: string): string {
+  if (!markdown) return markdown;
+
+  let out = '';
+  let inlineStart = -1;
+  const unmatchedInlineRunLengths = new Set<number>();
+  let codeStart = -1;
+  let activeFence: { fenceChar: number; fenceLen: number } | null = null;
+  let lineStart = 0;
+
+  while (lineStart < markdown.length) {
+    const newlineIdx = markdown.indexOf('\n', lineStart);
+    const rawLineEnd = newlineIdx === -1 ? markdown.length : newlineIdx;
+    const lineContentEnd =
+      rawLineEnd > lineStart && markdown.charCodeAt(rawLineEnd - 1) === 13
+        ? rawLineEnd - 1
+        : rawLineEnd;
+    const nextLineStart = newlineIdx === -1 ? markdown.length : newlineIdx + 1;
+
+    if (activeFence !== null) {
+      if (
+        isFenceCloser(
+          markdown,
+          lineStart,
+          lineContentEnd,
+          activeFence.fenceChar,
+          activeFence.fenceLen,
+        )
+      ) {
+        out += markdown.slice(codeStart, nextLineStart);
+        codeStart = -1;
+        activeFence = null;
+      }
+      lineStart = nextLineStart;
+      continue;
+    }
+
+    if (isBlankLine(markdown, lineStart, lineContentEnd)) {
+      if (inlineStart !== -1 && unmatchedInlineRunLengths.size === 0) {
+        out += escapeInlineCodeAndProse(markdown.slice(inlineStart, lineStart));
+        inlineStart = -1;
+      }
+      if (inlineStart === -1 && codeStart === -1) {
+        codeStart = lineStart;
+      }
+      lineStart = nextLineStart;
+      continue;
+    }
+
+    const fenceOpener = parseFenceOpener(markdown, lineStart, lineContentEnd);
+    const isIndentedCode =
+      fenceOpener === null &&
+      (markdown.charCodeAt(lineStart) === 9 ||
+        (lineContentEnd - lineStart >= 4 &&
+          markdown.startsWith('    ', lineStart)));
+
+    if (fenceOpener !== null) {
+      if (inlineStart !== -1) {
+        out += escapeInlineCodeAndProse(markdown.slice(inlineStart, lineStart));
+        inlineStart = -1;
+        unmatchedInlineRunLengths.clear();
+      }
+      if (codeStart === -1) {
+        codeStart = lineStart;
+      }
+      activeFence = fenceOpener;
+    } else if (isIndentedCode) {
+      if (inlineStart !== -1) {
+        out += escapeInlineCodeAndProse(markdown.slice(inlineStart, lineStart));
+        inlineStart = -1;
+        unmatchedInlineRunLengths.clear();
+      }
+      if (codeStart === -1) {
+        codeStart = lineStart;
+      }
+    } else {
+      if (codeStart !== -1) {
+        out += markdown.slice(codeStart, lineStart);
+        codeStart = -1;
+      }
+      if (inlineStart === -1) {
+        inlineStart = lineStart;
+      }
+      toggleInlineBacktickRuns(
+        markdown,
+        lineStart,
+        lineContentEnd,
+        unmatchedInlineRunLengths,
+      );
+    }
+
+    lineStart = nextLineStart;
+  }
+
+  if (codeStart !== -1) {
+    out += markdown.slice(codeStart);
+  } else if (inlineStart !== -1) {
+    out += escapeInlineCodeAndProse(markdown.slice(inlineStart));
+  }
+
   return out;
 }
 
