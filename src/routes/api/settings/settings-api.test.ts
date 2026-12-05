@@ -2419,4 +2419,417 @@ describe('settings API mutations', () => {
       db.prepare("DELETE FROM jobs WHERE type = 'jev_process'").run();
     }
   });
+
+  it('groups mixed-polarity and balanced archives by (type, label) and restores full groups without false auto-hides or decay resurrection', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applySettingsMutation } = await import('#lib/server/settings.ts');
+    const { calculateHeuristicScore } =
+      await import('#lib/server/preferences.ts');
+    const { formatPreferenceType } =
+      await import('#lib/utils/preference-format.ts');
+    const { load } = await import('../../settings/memory/+page.server');
+    const db = getDb();
+    const now = Date.now();
+    const dayMs = 24 * 60 * 60 * 1000;
+
+    expect(formatPreferenceType('negative_filter', 'neutral')).toBe(
+      'Content Filter',
+    );
+    expect(formatPreferenceType('topic', 'neutral')).toBe('Topic');
+
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(now);
+
+      db.exec(`
+        DELETE FROM ranking_refresh_queue;
+        DELETE FROM article_ai_metadata;
+        DELETE FROM user_interactions;
+        DELETE FROM jobs;
+        DELETE FROM articles;
+        DELETE FROM feeds;
+        DELETE FROM user_preference_memory;
+        DELETE FROM user_preference_memory_archive;
+      `);
+
+      db.prepare(
+        'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+      ).run('mixed-feed', 'https://example.com/mixed.xml', 'Mixed', now, now);
+
+      const insertArticle = db.prepare(
+        `INSERT INTO articles
+           (id, feed_id, url, title, summary, categories, read, hidden, heuristic_score, combined_score, fetched_at, created_at, updated_at)
+         VALUES (?, 'mixed-feed', ?, ?, ?, ?, 0, 0, 50, 50, ?, ?, ?)`,
+      );
+      for (let i = 1; i <= 5; i++) {
+        insertArticle.run(
+          `obit-unread-${i}`,
+          `https://example.com/obit-${i}`,
+          `Obituary: Pioneer ${i} Remembered`,
+          'Tribute and life retrospective.',
+          '["Obituaries"]',
+          now - i * 1000,
+          now,
+          now,
+        );
+      }
+      insertArticle.run(
+        'crypto-unread',
+        'https://example.com/crypto-1',
+        'Crypto Protocol Governance Analysis',
+        'Deep dive into consensus.',
+        '["Crypto"]',
+        now - 6000,
+        now,
+        now,
+      );
+      insertArticle.run(
+        'gossip-unread',
+        'https://example.com/gossip-1',
+        'Celebrity Rumor Mill Weekly',
+        'Rumor roundup.',
+        '["RumorMill"]',
+        now - 7000,
+        now,
+        now,
+      );
+
+      // 1. Mixed-polarity rules (net positive) whose negative halves alone would trigger preference_model auto-hide
+      const insertActive = db.prepare(
+        `INSERT INTO user_preference_memory
+           (id, label, type, polarity, strength, raw_mass, evidence_count, last_reinforced, explanation, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      insertActive.run(
+        'obit-filter-pos',
+        'negative_filter:obituary',
+        'negative_filter',
+        'positive',
+        1.0,
+        1.6,
+        5,
+        now,
+        'Boosted tributes while downvoting routine notices.',
+        now - 10_000,
+      );
+      insertActive.run(
+        'obit-filter-neg',
+        'negative_filter:obituary',
+        'negative_filter',
+        'negative',
+        1.0,
+        1.35,
+        3,
+        now,
+        'Avoided obituary notices.',
+        now - 9_000,
+      );
+      insertActive.run(
+        'obit-topic-pos',
+        'topic:obituaries',
+        'topic',
+        'positive',
+        1.0,
+        1.8,
+        5,
+        now,
+        'Saved memorials.',
+        now - 8_000,
+      );
+      insertActive.run(
+        'obit-topic-neg',
+        'topic:obituaries',
+        'topic',
+        'negative',
+        1.0,
+        1.4,
+        4,
+        now,
+        'Hid routine notices.',
+        now - 7_000,
+      );
+
+      const baselineObitScore = calculateHeuristicScore('obit-unread-1', {
+        db,
+        now,
+      });
+      expect(baselineObitScore).toBeGreaterThan(50);
+
+      expect(
+        applySettingsMutation('delete_pref_obit-filter-pos', 'true'),
+      ).toMatchObject({
+        success: true,
+      });
+      vi.setSystemTime(now + 1000);
+      expect(
+        applySettingsMutation('delete_pref_obit-topic-pos', 'true'),
+      ).toMatchObject({
+        success: true,
+      });
+
+      const afterMixedDelete = (await load({
+        locals: { sessionId: 's' },
+      } as never)) as {
+        preferences: Array<{ id: string }>;
+        archivedPreferences: Array<{
+          id: string;
+          label: string;
+          polarity: string;
+          strength: number;
+          evidence_count: number;
+          opposing_evidence_count: number;
+          displayType: string;
+          archived_at: number;
+        }>;
+      };
+      expect(afterMixedDelete.preferences).toHaveLength(0);
+      expect(afterMixedDelete.archivedPreferences).toHaveLength(2);
+      expect(afterMixedDelete.archivedPreferences[0]).toMatchObject({
+        id: 'obit-topic-pos',
+        label: 'topic:obituaries',
+        polarity: 'positive',
+        evidence_count: 5,
+        opposing_evidence_count: 4,
+        displayType: 'Topic',
+        archived_at: now + 1000,
+      });
+      expect(afterMixedDelete.archivedPreferences[0]!.strength).toBeCloseTo(
+        0.4,
+        2,
+      );
+      expect(afterMixedDelete.archivedPreferences[1]).toMatchObject({
+        id: 'obit-filter-pos',
+        label: 'negative_filter:obituary',
+        polarity: 'positive',
+        evidence_count: 5,
+        opposing_evidence_count: 3,
+        displayType: 'Content Filter (Allowed)',
+        archived_at: now,
+      });
+      expect(afterMixedDelete.archivedPreferences[1]!.strength).toBeCloseTo(
+        0.25,
+        2,
+      );
+
+      // Restoring by either polarity's original_id restores the entire (type, label) group atomically
+      expect(
+        applySettingsMutation('restore_pref_obit-filter-neg', 'true'),
+      ).toMatchObject({ success: true });
+      expect(
+        applySettingsMutation('restore_pref_obit-topic-pos', 'true'),
+      ).toMatchObject({ success: true });
+
+      const hiddenObits = db
+        .prepare(
+          "SELECT COUNT(*) AS count FROM articles WHERE id LIKE 'obit-unread-%' AND hidden = 1",
+        )
+        .get() as { count: number };
+      expect(hiddenObits.count).toBe(0);
+
+      for (let i = 1; i <= 5; i++) {
+        const row = db
+          .prepare('SELECT hidden, heuristic_score FROM articles WHERE id = ?')
+          .get(`obit-unread-${i}`) as {
+          hidden: number;
+          heuristic_score: number;
+        };
+        expect(row).toEqual({
+          hidden: 0,
+          heuristic_score: baselineObitScore,
+        });
+      }
+
+      // 2. Equal-mass opposing rows archived via reset_training render one Balanced (neutral) card and restore to neutral scoring
+      db.prepare('DELETE FROM user_preference_memory').run();
+      db.prepare('DELETE FROM user_preference_memory_archive').run();
+      insertActive.run(
+        'crypto-tie-pos',
+        'topic:crypto',
+        'topic',
+        'positive',
+        0.9,
+        0.9,
+        2,
+        now,
+        '',
+        now,
+      );
+      insertActive.run(
+        'crypto-tie-neg',
+        'topic:crypto',
+        'topic',
+        'negative',
+        0.9,
+        0.9,
+        2,
+        now,
+        '',
+        now,
+      );
+
+      expect(applySettingsMutation('reset_training', 'true')).toMatchObject({
+        success: true,
+      });
+
+      const afterTieReset = (await load({
+        locals: { sessionId: 's' },
+      } as never)) as {
+        preferences: Array<{ id: string }>;
+        archivedPreferences: Array<{
+          id: string;
+          label: string;
+          polarity: string;
+          strength: number;
+          evidence_count: number;
+          opposing_evidence_count: number;
+          displayLabel: string;
+          displayType: string;
+          archive_reason: string;
+        }>;
+      };
+      expect(afterTieReset.preferences).toHaveLength(0);
+      expect(afterTieReset.archivedPreferences).toHaveLength(1);
+      expect(afterTieReset.archivedPreferences[0]).toMatchObject({
+        label: 'topic:crypto',
+        polarity: 'neutral',
+        strength: 0,
+        evidence_count: 2,
+        opposing_evidence_count: 2,
+        displayLabel: 'Crypto',
+        displayType: 'Topic',
+        archive_reason: 'reset_training',
+      });
+
+      const tieCardId = afterTieReset.archivedPreferences[0]!.id;
+      expect(
+        applySettingsMutation(`restore_pref_${tieCardId}`, 'true'),
+      ).toMatchObject({ success: true });
+
+      const restoredTieRows = db
+        .prepare(
+          "SELECT polarity, strength, raw_mass, evidence_count FROM user_preference_memory WHERE label = 'topic:crypto' ORDER BY polarity ASC",
+        )
+        .all();
+      expect(restoredTieRows).toEqual([
+        {
+          polarity: 'negative',
+          strength: 0.9,
+          raw_mass: 0.9,
+          evidence_count: 2,
+        },
+        {
+          polarity: 'positive',
+          strength: 0.9,
+          raw_mass: 0.9,
+          evidence_count: 2,
+        },
+      ]);
+      expect(
+        db
+          .prepare('SELECT hidden, heuristic_score FROM articles WHERE id = ?')
+          .get('crypto-unread'),
+      ).toEqual({ hidden: 0, heuristic_score: 50 });
+
+      // 3. Multi-delete bulk restore preserves decayed last_reinforced timestamps, handles original_id collisions, and counts distinct (type, label) groups
+      db.prepare('DELETE FROM user_preference_memory').run();
+      db.prepare('DELETE FROM user_preference_memory_archive').run();
+
+      const staleTimestamp = now - 180 * dayMs;
+      // Active negative row has 2 interactions (below 2.5 auto-hide threshold) and collides with archived original_id
+      insertActive.run(
+        'rumor-collide-id',
+        'topic:rumormill',
+        'topic',
+        'negative',
+        1.0,
+        2.5,
+        2,
+        now,
+        'Recent rumor dislikes',
+        now,
+      );
+      // Stale archived negative row from 180 days ago (4 * 0.0625 = 0.25 decayed evidence -> total 2.25 < 2.5)
+      db.prepare(
+        `INSERT INTO user_preference_memory_archive
+           (original_id, label, type, polarity, strength, raw_mass, evidence_count, last_reinforced, explanation, created_at, archive_reason, archived_at)
+         VALUES
+           ('rumor-collide-id', 'topic:rumormill', 'topic', 'negative', 1.0, 2.0, 4, ?, 'Old rumor dislikes', ?, 'user_deleted', ?),
+           ('sqlite-arch-pos', 'topic:sqlite', 'topic', 'positive', 0.8, 1.2, 3, ?, 'Saved SQLite posts', ?, 'reset_training', ?),
+           ('sqlite-arch-neg', 'topic:sqlite', 'topic', 'negative', 0.4, 0.4, 1, ?, 'Hid minor note', ?, 'user_deleted', ?)`,
+      ).run(
+        staleTimestamp,
+        staleTimestamp,
+        now - 4000,
+        now - 10 * dayMs,
+        now - 10 * dayMs,
+        now - 5000,
+        now - 5 * dayMs,
+        now - 5 * dayMs,
+        now - 1000,
+      );
+
+      const beforeBulkRestore = (await load({
+        locals: { sessionId: 's' },
+      } as never)) as {
+        archivedPreferences: Array<{
+          label: string;
+          archived_at: number;
+          archive_reason: string;
+        }>;
+      };
+      expect(beforeBulkRestore.archivedPreferences).toHaveLength(2);
+      expect(beforeBulkRestore.archivedPreferences[0]).toMatchObject({
+        label: 'topic:sqlite',
+        archived_at: now - 1000,
+        archive_reason: 'user_deleted',
+      });
+
+      const bulkRes = applySettingsMutation(
+        'restore_archived_training',
+        'true',
+      );
+      expect(bulkRes).toEqual({
+        success: true,
+        message: '2 preferences restored',
+      });
+
+      const rumorRows = db
+        .prepare(
+          "SELECT id, strength, raw_mass, evidence_count, last_reinforced FROM user_preference_memory WHERE label = 'topic:rumormill' ORDER BY last_reinforced ASC",
+        )
+        .all() as Array<{
+        id: string;
+        strength: number;
+        raw_mass: number;
+        evidence_count: number;
+        last_reinforced: number;
+      }>;
+      expect(rumorRows).toHaveLength(2);
+      expect(rumorRows[0]).toMatchObject({
+        strength: 1.0,
+        raw_mass: 2.0,
+        evidence_count: 4,
+        last_reinforced: staleTimestamp,
+      });
+      expect(rumorRows[0]!.id).not.toBe('rumor-collide-id');
+      expect(rumorRows[1]).toMatchObject({
+        id: 'rumor-collide-id',
+        strength: 1.0,
+        raw_mass: 2.5,
+        evidence_count: 2,
+        last_reinforced: now,
+      });
+
+      // Because decayed negative evidence stayed at 2.25 (< 2.5), gossip-unread is NOT falsely auto-hidden
+      const gossipRow = db
+        .prepare('SELECT hidden, heuristic_score FROM articles WHERE id = ?')
+        .get('gossip-unread') as { hidden: number; heuristic_score: number };
+      expect(gossipRow).toEqual({
+        hidden: 0,
+        heuristic_score: calculateHeuristicScore('gossip-unread', { db, now }),
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

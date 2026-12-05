@@ -71,7 +71,7 @@ export function formatPreferenceLabel(rawLabel: string, type = ''): string {
 
 export function formatPreferenceType(
   type: string,
-  polarity?: 'positive' | 'negative',
+  polarity?: 'positive' | 'negative' | 'neutral',
 ): string {
   const normalized = (type || '').trim().toLowerCase();
   switch (normalized) {

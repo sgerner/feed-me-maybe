@@ -556,6 +556,48 @@ export type ResolvedNetPreference = {
   createdAt: number;
 };
 
+export type ArchivedPreferenceInputRow = {
+  original_id?: string;
+  id?: string;
+  type: string;
+  label: string;
+  polarity: string;
+  strength: number | null | undefined;
+  raw_mass?: number | null | undefined;
+  evidence_count: number | null | undefined;
+  last_reinforced: number | null | undefined;
+  explanation?: string | null | undefined;
+  created_at?: number | null | undefined;
+  archive_reason?: string | null | undefined;
+  archived_at?: number | null | undefined;
+};
+
+export type ResolvedArchivedPreference = {
+  id: string;
+  originalId: string;
+  type: string;
+  label: string;
+  polarity: 'positive' | 'negative' | 'neutral';
+  strength: number;
+  signedStrength: number;
+  netMass: number;
+  positiveStrength: number;
+  negativeStrength: number;
+  positiveMass: number;
+  negativeMass: number;
+  evidenceCount: number;
+  positiveEvidenceCount: number;
+  negativeEvidenceCount: number;
+  opposingEvidenceCount: number;
+  positiveDecayedEvidence: number;
+  negativeDecayedEvidence: number;
+  lastReinforced: number;
+  explanation: string;
+  createdAt: number;
+  archiveReason: 'user_deleted' | 'reset_training';
+  archivedAt: number;
+};
+
 const NET_MASS_EPSILON = 1e-12;
 
 export function getDecayMultiplier(
@@ -795,6 +837,290 @@ export function resolveNetPreferences(
       lastReinforced: rep?.lastReinforced || 0,
       explanation: rep?.explanation || '',
       createdAt: rep?.createdAt || 0,
+    });
+  }
+
+  return resolved;
+}
+
+type ArchivedPolarityRepresentative = PolarityRepresentative & {
+  archivedAt: number;
+};
+
+function isPreferredArchiveRepresentative(
+  candidate: ArchivedPolarityRepresentative,
+  current: ArchivedPolarityRepresentative | null,
+): boolean {
+  if (!current) return true;
+  if (candidate.decayedMass !== current.decayedMass) {
+    return candidate.decayedMass > current.decayedMass;
+  }
+  if (candidate.lastReinforced !== current.lastReinforced) {
+    return candidate.lastReinforced > current.lastReinforced;
+  }
+  if (candidate.archivedAt !== current.archivedAt) {
+    return candidate.archivedAt > current.archivedAt;
+  }
+  return candidate.id.localeCompare(current.id) < 0;
+}
+
+export function resolveArchivedPreferences(
+  rows: Iterable<ArchivedPreferenceInputRow>,
+  options: {
+    now?: number;
+    decayMissingFromEpoch?: boolean;
+    normalizeKey?: (
+      row: ArchivedPreferenceInputRow,
+    ) => { type: string; label: string } | null;
+  } = {},
+): ResolvedArchivedPreference[] {
+  const now = options.now ?? Date.now();
+  const decayMissingFromEpoch = Boolean(options.decayMissingFromEpoch);
+  const grouped = new Map<
+    string,
+    {
+      type: string;
+      label: string;
+      positiveStrength: number;
+      negativeStrength: number;
+      positiveMass: number;
+      negativeMass: number;
+      positiveEvidenceCount: number;
+      negativeEvidenceCount: number;
+      positiveDecayedEvidence: number;
+      negativeDecayedEvidence: number;
+      positiveRep: ArchivedPolarityRepresentative | null;
+      negativeRep: ArchivedPolarityRepresentative | null;
+      archiveReason: 'user_deleted' | 'reset_training';
+      archivedAt: number;
+    }
+  >();
+
+  for (const row of rows) {
+    const archiveReason =
+      row.archive_reason === 'reset_training'
+        ? 'reset_training'
+        : row.archive_reason === 'user_deleted'
+          ? 'user_deleted'
+          : null;
+    if (!archiveReason) continue;
+
+    const normalized = options.normalizeKey
+      ? options.normalizeKey(row)
+      : { type: row.type, label: row.label };
+    if (!normalized) continue;
+    const trimmedType = (normalized.type || '').trim();
+    const trimmedLabel = (normalized.label || '').trim();
+    if (!trimmedType || !trimmedLabel) continue;
+    const lowerLabel = trimmedLabel.toLowerCase();
+    if (
+      lowerLabel.includes('objectobject') ||
+      lowerLabel.includes('[object') ||
+      lowerLabel.includes('undefined')
+    ) {
+      continue;
+    }
+
+    const polarity =
+      row.polarity === 'negative'
+        ? 'negative'
+        : row.polarity === 'positive'
+          ? 'positive'
+          : null;
+    if (!polarity) continue;
+
+    const rowId = String(row.original_id ?? row.id ?? '').trim();
+    if (!rowId) continue;
+
+    const evidence = Math.max(0, Number(row.evidence_count ?? 0));
+    if (evidence <= 0) continue;
+
+    const lastReinforced = Number(row.last_reinforced || 0);
+    const archivedAt = Number(row.archived_at || 0);
+    const decayMultiplier = getDecayMultiplier(
+      lastReinforced,
+      now,
+      decayMissingFromEpoch,
+    );
+    const { storedStrength, storedMass } = readStoredStrengthAndMass(
+      row.strength,
+      row.raw_mass,
+    );
+    const decayedStrength = storedStrength * decayMultiplier;
+    const decayedMass = storedMass * decayMultiplier;
+    const decayedEvidence = evidence * decayMultiplier;
+
+    const key = `${normalized.type}|${normalized.label}`;
+    const existing = grouped.get(key);
+    const current = existing || {
+      type: normalized.type,
+      label: normalized.label,
+      positiveStrength: 0,
+      negativeStrength: 0,
+      positiveMass: 0,
+      negativeMass: 0,
+      positiveEvidenceCount: 0,
+      negativeEvidenceCount: 0,
+      positiveDecayedEvidence: 0,
+      negativeDecayedEvidence: 0,
+      positiveRep: null,
+      negativeRep: null,
+      archiveReason,
+      archivedAt,
+    };
+
+    if (existing && archivedAt > current.archivedAt) {
+      current.archivedAt = archivedAt;
+      current.archiveReason = archiveReason;
+    }
+
+    const candidateRep: ArchivedPolarityRepresentative = {
+      id: rowId,
+      decayedMass,
+      lastReinforced,
+      explanation: String(row.explanation || ''),
+      createdAt: Number(row.created_at || 0),
+      archivedAt,
+    };
+
+    if (polarity === 'positive') {
+      current.positiveStrength = Math.min(
+        1,
+        current.positiveStrength + decayedStrength,
+      );
+      current.positiveMass += decayedMass;
+      current.positiveEvidenceCount += evidence;
+      current.positiveDecayedEvidence += decayedEvidence;
+      if (isPreferredArchiveRepresentative(candidateRep, current.positiveRep)) {
+        current.positiveRep = candidateRep;
+      }
+    } else {
+      current.negativeStrength = Math.min(
+        1,
+        current.negativeStrength + decayedStrength,
+      );
+      current.negativeMass += decayedMass;
+      current.negativeEvidenceCount += evidence;
+      current.negativeDecayedEvidence += decayedEvidence;
+      if (isPreferredArchiveRepresentative(candidateRep, current.negativeRep)) {
+        current.negativeRep = candidateRep;
+      }
+    }
+
+    grouped.set(key, current);
+  }
+
+  const resolved: ResolvedArchivedPreference[] = [];
+  for (const item of grouped.values()) {
+    const netMass = item.positiveMass - item.negativeMass;
+    const hasBothPolarities =
+      item.positiveEvidenceCount > 0 && item.negativeEvidenceCount > 0;
+
+    let polarity: 'positive' | 'negative' | 'neutral';
+    let strength: number;
+    let signedStrength: number;
+
+    if (Math.abs(netMass) <= NET_MASS_EPSILON) {
+      if (hasBothPolarities) {
+        polarity = 'neutral';
+        strength = 0;
+        signedStrength = 0;
+      } else if (item.positiveEvidenceCount > 0) {
+        polarity = 'positive';
+        strength = 0;
+        signedStrength = 0;
+      } else {
+        polarity = 'negative';
+        strength = 0;
+        signedStrength = 0;
+      }
+    } else {
+      const candidatePolarity: 'positive' | 'negative' =
+        netMass > 0 ? 'positive' : 'negative';
+      const winningStrength =
+        candidatePolarity === 'positive'
+          ? item.positiveStrength
+          : item.negativeStrength;
+      const candidateStrength = Math.min(
+        1,
+        Math.min(winningStrength, Math.abs(netMass)),
+      );
+      if (hasBothPolarities && candidateStrength <= NET_MASS_EPSILON) {
+        polarity = 'neutral';
+        strength = 0;
+        signedStrength = 0;
+      } else {
+        polarity = candidatePolarity;
+        strength = candidateStrength;
+        signedStrength =
+          candidatePolarity === 'positive'
+            ? candidateStrength
+            : -candidateStrength;
+      }
+    }
+
+    let rep: ArchivedPolarityRepresentative | null;
+    let explanation: string;
+    if (polarity === 'positive') {
+      rep = item.positiveRep;
+      explanation = rep?.explanation || '';
+    } else if (polarity === 'negative') {
+      rep = item.negativeRep;
+      explanation = rep?.explanation || '';
+    } else {
+      const posRep = item.positiveRep;
+      const negRep = item.negativeRep;
+      if (posRep && negRep) {
+        rep = isPreferredArchiveRepresentative(negRep, posRep)
+          ? negRep
+          : posRep;
+      } else {
+        rep = posRep ?? negRep;
+      }
+      const otherRep = rep === posRep ? negRep : posRep;
+      explanation = (rep?.explanation || '').trim()
+        ? rep!.explanation
+        : (otherRep?.explanation || '').trim()
+          ? otherRep!.explanation
+          : '';
+    }
+
+    const evidenceCount =
+      polarity === 'negative'
+        ? item.negativeEvidenceCount
+        : item.positiveEvidenceCount;
+    const opposingEvidenceCount =
+      polarity === 'negative'
+        ? item.positiveEvidenceCount
+        : item.negativeEvidenceCount;
+
+    const resolvedId = rep?.id || '';
+    if (!resolvedId) continue;
+
+    resolved.push({
+      id: resolvedId,
+      originalId: resolvedId,
+      type: item.type,
+      label: item.label,
+      polarity,
+      strength,
+      signedStrength,
+      netMass,
+      positiveStrength: item.positiveStrength,
+      negativeStrength: item.negativeStrength,
+      positiveMass: item.positiveMass,
+      negativeMass: item.negativeMass,
+      evidenceCount,
+      positiveEvidenceCount: item.positiveEvidenceCount,
+      negativeEvidenceCount: item.negativeEvidenceCount,
+      opposingEvidenceCount,
+      positiveDecayedEvidence: item.positiveDecayedEvidence,
+      negativeDecayedEvidence: item.negativeDecayedEvidence,
+      lastReinforced: rep?.lastReinforced || 0,
+      explanation,
+      createdAt: rep?.createdAt || 0,
+      archiveReason: item.archiveReason,
+      archivedAt: item.archivedAt,
     });
   }
 

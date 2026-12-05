@@ -9,9 +9,9 @@ import { isRankingProviderConfigured } from '#lib/server/ai/jev.ts';
 import { clearProviderScoresAndRefreshCombinedScores } from '#lib/server/scoring.ts';
 import {
   applyPreferenceModelToArticles,
-  getDecayMultiplier,
   readStoredStrengthAndMass,
   reconcileAutoHiddenArticlesWithDetails,
+  resolveArchivedPreferences,
 } from '#lib/server/preferences.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import {
@@ -72,22 +72,14 @@ function isValidRestorableArchiveRow(row: ArchivedPreferenceRow): boolean {
 function restoreArchivedRows(
   rows: ArchivedPreferenceRow[],
   now: number,
-): number {
+): {
+  restoredRowCount: number;
+  restoredGroupCount: number;
+  hasNegativeNetMass: boolean;
+} {
   const db = getDb();
-  const findMatching = db.prepare(
-    `SELECT id, strength, raw_mass, evidence_count, last_reinforced, explanation
-     FROM user_preference_memory
-     WHERE type = ? AND label = ? AND polarity = ?
-     ORDER BY COALESCE(raw_mass, strength, 0) DESC, strength DESC
-     LIMIT 1`,
-  );
   const idExists = db.prepare(
     'SELECT 1 FROM user_preference_memory WHERE id = ? LIMIT 1',
-  );
-  const updateExisting = db.prepare(
-    `UPDATE user_preference_memory
-     SET strength = ?, raw_mass = ?, evidence_count = ?, last_reinforced = ?, explanation = ?
-     WHERE id = ?`,
   );
   const insertRestored = db.prepare(
     `INSERT INTO user_preference_memory
@@ -98,76 +90,54 @@ function restoreArchivedRows(
     'DELETE FROM user_preference_memory_archive WHERE original_id = ?',
   );
 
-  let restoredCount = 0;
+  const restoredRows: ArchivedPreferenceRow[] = [];
+  const restoredGroups = new Set<string>();
   for (const row of rows) {
     if (!isValidRestorableArchiveRow(row)) continue;
     const rowStored = readStoredStrengthAndMass(row.strength, row.raw_mass);
-    const existing = findMatching.get(row.type, row.label, row.polarity) as
-      | {
-          id: string;
-          strength: number;
-          raw_mass: number | null;
-          evidence_count: number;
-          last_reinforced: number;
-          explanation: string | null;
-        }
-      | undefined;
+    const targetId = idExists.get(row.original_id)
+      ? crypto.randomUUID()
+      : row.original_id;
+    const rawEvidence = Number(row.evidence_count);
+    const restoredEvidence =
+      Number.isFinite(rawEvidence) && rawEvidence > 0 ? rawEvidence : 1;
+    const rawLastReinforced = Number(row.last_reinforced);
+    const restoredLastReinforced =
+      Number.isFinite(rawLastReinforced) && rawLastReinforced > 0
+        ? rawLastReinforced
+        : now;
+    const rawCreatedAt = Number(row.created_at);
+    const restoredCreatedAt =
+      Number.isFinite(rawCreatedAt) && rawCreatedAt > 0 ? rawCreatedAt : now;
 
-    if (existing) {
-      const existingStored = readStoredStrengthAndMass(
-        existing.strength,
-        existing.raw_mass,
-      );
-      const combinedMass = Math.max(
-        0.02,
-        existingStored.storedMass *
-          getDecayMultiplier(Number(existing.last_reinforced || 0), now) +
-          rowStored.storedMass *
-            getDecayMultiplier(Number(row.last_reinforced || 0), now),
-      );
-      const combinedStrength = Math.max(0.02, Math.min(1, combinedMass));
-      const combinedEvidence = Math.max(
-        1,
-        Math.max(0, Number(existing.evidence_count || 0)) +
-          Math.max(0, Number(row.evidence_count || 0)),
-      );
-      const explanation =
-        (existing.explanation || '').trim() || (row.explanation || '').trim();
-      updateExisting.run(
-        combinedStrength,
-        combinedMass,
-        combinedEvidence,
-        now,
-        explanation,
-        existing.id,
-      );
-    } else {
-      const targetId = idExists.get(row.original_id)
-        ? crypto.randomUUID()
-        : row.original_id;
-      const restoredStrength = Math.max(
-        0.02,
-        Math.min(1, rowStored.storedStrength),
-      );
-      const restoredMass = Math.max(restoredStrength, rowStored.storedMass);
-      insertRestored.run(
-        targetId,
-        row.label,
-        row.type,
-        row.polarity,
-        restoredStrength,
-        restoredMass,
-        Math.max(1, Number(row.evidence_count || 1)),
-        Number(row.last_reinforced || now),
-        row.explanation ?? '',
-        Number(row.created_at || now),
-      );
-    }
+    insertRestored.run(
+      targetId,
+      row.label,
+      row.type,
+      row.polarity,
+      rowStored.storedStrength,
+      rowStored.storedMass,
+      restoredEvidence,
+      restoredLastReinforced,
+      row.explanation ?? '',
+      restoredCreatedAt,
+    );
     deleteArchived.run(row.original_id);
-    restoredCount += 1;
+    restoredRows.push(row);
+    restoredGroups.add(`${row.type}|${row.label}`);
   }
 
-  return restoredCount;
+  const hasNegativeNetMass =
+    restoredRows.length > 0 &&
+    resolveArchivedPreferences(restoredRows, { now }).some(
+      (group) => group.polarity === 'negative',
+    );
+
+  return {
+    restoredRowCount: restoredRows.length,
+    restoredGroupCount: restoredGroups.size,
+    hasNegativeNetMass,
+  };
 }
 
 function updateRankingProvider(value: string): {
@@ -443,23 +413,37 @@ export function applySettingsMutation(
     const now = Date.now();
     const restored = db
       .transaction(() => {
+        const target = db
+          .prepare(
+            `SELECT type, label
+             FROM user_preference_memory_archive
+             WHERE original_id = ?
+               AND ${USER_ARCHIVED_PREFERENCE_WHERE}`,
+          )
+          .get(prefId) as { type: string; label: string } | undefined;
+        if (!target) return 0;
+
         const rows = db
           .prepare(
             `SELECT original_id, label, type, polarity, strength, raw_mass, evidence_count,
                     last_reinforced, explanation, created_at, archive_reason, archived_at
              FROM user_preference_memory_archive
-             WHERE original_id = ?
-               AND ${USER_ARCHIVED_PREFERENCE_WHERE}`,
+             WHERE type = ? AND label = ?
+               AND ${USER_ARCHIVED_PREFERENCE_WHERE}
+             ORDER BY archived_at ASC, original_id ASC`,
           )
-          .all(prefId) as ArchivedPreferenceRow[];
-        const count = restoreArchivedRows(rows, now);
-        if (count > 0) {
-          if (rows.some((row) => row.polarity === 'negative')) {
+          .all(target.type, target.label) as ArchivedPreferenceRow[];
+        const { restoredGroupCount, hasNegativeNetMass } = restoreArchivedRows(
+          rows,
+          now,
+        );
+        if (restoredGroupCount > 0) {
+          if (hasNegativeNetMass) {
             applyRestoredNegativePreferences();
           }
           refreshRankingAfterGlobalProfileMutation();
         }
-        return count;
+        return restoredGroupCount;
       })
       .immediate();
     if (restored === 0) {
@@ -484,14 +468,17 @@ export function applySettingsMutation(
              ORDER BY archived_at ASC, original_id ASC`,
           )
           .all() as ArchivedPreferenceRow[];
-        const count = restoreArchivedRows(rows, now);
-        if (count > 0) {
-          if (rows.some((row) => row.polarity === 'negative')) {
+        const { restoredGroupCount, hasNegativeNetMass } = restoreArchivedRows(
+          rows,
+          now,
+        );
+        if (restoredGroupCount > 0) {
+          if (hasNegativeNetMass) {
             applyRestoredNegativePreferences();
           }
           refreshRankingAfterGlobalProfileMutation();
         }
-        return count;
+        return restoredGroupCount;
       })
       .immediate();
     if (restored === 0) {
