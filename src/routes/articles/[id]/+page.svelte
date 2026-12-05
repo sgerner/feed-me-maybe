@@ -116,6 +116,7 @@
     shareArticleLink,
     type ReaderHideReason,
   } from '#lib/client/triage.ts';
+  import { applyMutationToArticle } from '#lib/offline/state.ts';
   import {
     cacheArticles,
     enqueueOfflineMutation,
@@ -1042,6 +1043,9 @@
       feed_site_url: article.feed_site_url,
       feed_category: article.feed_category,
       feed_open_mode: article.feed_open_mode,
+      ...(article.feed_enabled !== undefined
+        ? { feed_enabled: article.feed_enabled }
+        : {}),
       read: state.read,
       read_at: state.read
         ? (state.readAt ??
@@ -3446,9 +3450,9 @@
                 disliked = state.thumbsDown;
               }
             }
-            void cacheReaderState(state, targetArticleId, optimisticSnapshot);
+            await cacheReaderState(state, targetArticleId, optimisticSnapshot);
           } else if (result.mode === 'offline') {
-            void cacheReaderState(
+            await cacheReaderState(
               {
                 read: prevRead,
                 saved: optimistic.saved,
@@ -3581,9 +3585,11 @@
     const cached = await getCachedArticles(scope).catch(() => []);
     const found = cached.find((entry) => entry.id === id);
     if (!found) return false;
+    const hideOnOpen = Boolean(page.data.globalSettings?.hideOnOpen);
     const recordOpen = shouldRecordArticleOpen(found);
-    const nextRead =
-      !recordOpen || found.read ? found : { ...found, read: true };
+    const nextRead = recordOpen
+      ? applyMutationToArticle(found, 'open', { hideOnOpen })
+      : found;
     await openCachedArticle(nextRead, {
       origin: preservedFrom ?? returnPath,
     });
@@ -3591,6 +3597,8 @@
       await enqueueOfflineMutation(scope, {
         articleId: found.id,
         type: 'open',
+        hideOnOpen,
+        articleSnapshot: found,
       }).catch(() => undefined);
     }
     return true;
@@ -3749,7 +3757,7 @@
               explicitlyHidden = finalExplicitlyHidden;
               hideReason = finalHideReason;
             }
-            void cacheReaderState(
+            await cacheReaderState(
               {
                 read: finalRead,
                 saved: result.after ? result.after.saved : snapSaved,
@@ -3768,7 +3776,7 @@
               optimisticSnapshot,
             );
           } else if (result.mode === 'offline') {
-            void cacheReaderState(
+            await cacheReaderState(
               {
                 read: nextRead,
                 saved: snapSaved,
