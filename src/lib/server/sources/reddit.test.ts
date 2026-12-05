@@ -663,9 +663,10 @@ describe('parseRedditPost', () => {
       selftext: [
         'Nested 6 levels: Outer&lt;L2&lt;L3&lt;L4&lt;L5&lt;L6&lt;u8&gt;&gt;&gt;&gt;&gt;, Error&gt; and Result&lt;Vec&lt;Option&lt;u8&gt;&gt;, Error&gt;.',
         '',
-        'Multi-backtick span: ``foo ` bar &lt;InnerGeneric&gt;`` and unclosed ``` literal backticks before `kept&lt;Code&gt;` and Prose&lt;After&gt;.',
-        '',
         '```SingleLine&lt;Span&gt;``` alongside Inline&lt;Generic&gt;.',
+        '',
+        'Multi-backtick span: ``foo ` bar &lt;InnerGeneric&gt;`` and unclosed ``` literal backticks before `kept&lt;Code&gt;` and Prose&lt;After&gt;.',
+        'Inline span across blank lines: `Start&lt;Generic&gt;\n\nMiddle&lt;Generic&gt;\n\nEnd&lt;Generic&gt;` and Outside&lt;Generic&gt;.',
         '',
         'Contacts: &lt;https://example.com/status&gt;, &lt;mailto:team@example.com&gt;, &lt;tel:+15550199&gt;.',
         '',
@@ -692,6 +693,10 @@ describe('parseRedditPost', () => {
       'Result&lt;Vec&lt;Option&lt;u8&gt;&gt;, Error&gt;',
     );
     expect(rendered).toContain('<code>foo ` bar &lt;InnerGeneric&gt;</code>');
+    expect(rendered).toMatch(
+      /<code>Start&lt;Generic&gt;\s+Middle&lt;Generic&gt;\s+End&lt;Generic&gt;<\/code>/,
+    );
+    expect(rendered).toContain('Outside&lt;Generic&gt;');
     expect(rendered).toContain('<code>kept&lt;Code&gt;</code>');
     expect(rendered).toContain('Prose&lt;After&gt;');
     expect(rendered).toContain('<code>SingleLine&lt;Span&gt;</code>');

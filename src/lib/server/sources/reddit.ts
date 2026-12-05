@@ -569,7 +569,9 @@ function escapeInlineCodeAndProse(segment: string): string {
       if (run.start > proseStart) {
         out += escapeProseGenericsSlice(segment.slice(proseStart, run.start));
       }
-      out += segment.slice(run.start, closeStart + run.len);
+      out += segment
+        .slice(run.start, closeStart + run.len)
+        .replace(/\r\n?|\n/g, ' ');
       proseStart = closeStart + run.len;
     } else {
       cursorByLength.set(run.len, cursor);
@@ -594,11 +596,38 @@ function isBlankLine(
   return true;
 }
 
+function toggleInlineBacktickRuns(
+  markdown: string,
+  start: number,
+  end: number,
+  unmatchedRunLengths: Set<number>,
+): void {
+  let pos = start;
+  while (pos < end) {
+    if (markdown.charCodeAt(pos) !== 96) {
+      pos++;
+      continue;
+    }
+    const runStart = pos;
+    pos++;
+    while (pos < end && markdown.charCodeAt(pos) === 96) {
+      pos++;
+    }
+    const runLength = pos - runStart;
+    if (unmatchedRunLengths.has(runLength)) {
+      unmatchedRunLengths.delete(runLength);
+    } else {
+      unmatchedRunLengths.add(runLength);
+    }
+  }
+}
+
 function escapeProseGenericTypes(markdown: string): string {
   if (!markdown) return markdown;
 
   let out = '';
   let inlineStart = -1;
+  const unmatchedInlineRunLengths = new Set<number>();
   let codeStart = -1;
   let activeFence: { fenceChar: number; fenceLen: number } | null = null;
   let lineStart = 0;
@@ -631,11 +660,11 @@ function escapeProseGenericTypes(markdown: string): string {
     }
 
     if (isBlankLine(markdown, lineStart, lineContentEnd)) {
-      if (inlineStart !== -1) {
+      if (inlineStart !== -1 && unmatchedInlineRunLengths.size === 0) {
         out += escapeInlineCodeAndProse(markdown.slice(inlineStart, lineStart));
         inlineStart = -1;
       }
-      if (codeStart === -1) {
+      if (inlineStart === -1 && codeStart === -1) {
         codeStart = lineStart;
       }
       lineStart = nextLineStart;
@@ -653,6 +682,7 @@ function escapeProseGenericTypes(markdown: string): string {
       if (inlineStart !== -1) {
         out += escapeInlineCodeAndProse(markdown.slice(inlineStart, lineStart));
         inlineStart = -1;
+        unmatchedInlineRunLengths.clear();
       }
       if (codeStart === -1) {
         codeStart = lineStart;
@@ -662,6 +692,7 @@ function escapeProseGenericTypes(markdown: string): string {
       if (inlineStart !== -1) {
         out += escapeInlineCodeAndProse(markdown.slice(inlineStart, lineStart));
         inlineStart = -1;
+        unmatchedInlineRunLengths.clear();
       }
       if (codeStart === -1) {
         codeStart = lineStart;
@@ -674,6 +705,12 @@ function escapeProseGenericTypes(markdown: string): string {
       if (inlineStart === -1) {
         inlineStart = lineStart;
       }
+      toggleInlineBacktickRuns(
+        markdown,
+        lineStart,
+        lineContentEnd,
+        unmatchedInlineRunLengths,
+      );
     }
 
     lineStart = nextLineStart;
