@@ -8,6 +8,7 @@ import { markTrackedReadyRowsWithChangedPromptsStale } from '#lib/server/ai/prom
 import { hasArticleAnalysisText } from '#lib/server/ai/prompts.ts';
 import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import { getDb } from '#lib/server/db/index.ts';
+import { inspectStoredFeedSecrets } from '#lib/server/feed-auth.ts';
 import { sqlHasPermanentTruncationFailure } from '#lib/server/feed/enrichment-sql.ts';
 import {
   isArticleBodyOrigin,
@@ -93,6 +94,10 @@ type ResumeArticleCandidateRow = {
   fetch_full_text: number;
   css_selector: string | null;
   use_proxy: number;
+  auth_username: string | null;
+  auth_password: string | null;
+  cookie_header: string | null;
+  poll_suspended_reason: string | null;
   ai_article_id: string | null;
   ai_analysis_status: string | null;
   ai_processed_at: number | null;
@@ -366,6 +371,10 @@ export function reconcileResumedFeeds(
                COALESCE(f.fetch_full_text, 0) AS fetch_full_text,
                f.css_selector,
                COALESCE(f.use_proxy, 0) AS use_proxy,
+               f.auth_username,
+               f.auth_password,
+               f.cookie_header,
+               f.poll_suspended_reason,
                am.article_id AS ai_article_id,
                am.analysis_status AS ai_analysis_status,
                am.processed_at AS ai_processed_at,
@@ -472,11 +481,16 @@ export function reconcileResumedFeeds(
         !isHidden &&
         row.fetch_full_text === 1 &&
         row.has_any_crawl_job === 0 &&
+        !inspectStoredFeedSecrets(row).hasUnreadableSecret &&
         !(row.saved === 1 && stripHtml(row.content || '').length > 0)
       ) {
         const crawlSettings = normalizeCrawlSettings({
           cssSelector: row.css_selector,
           useProxy: row.use_proxy,
+          authUsername: row.auth_username,
+          authPassword: row.auth_password,
+          cookieHeader: row.cookie_header,
+          pollSuspendedReason: row.poll_suspended_reason,
         });
         const olderThanJobRetention =
           row.fetched_at < now - JOB_HISTORY_RETENTION_MS;
@@ -503,6 +517,9 @@ export function reconcileResumedFeeds(
               feedId: row.feed_id,
               cssSelector: crawlSettings.cssSelector,
               useProxy: crawlSettings.useProxy,
+              ...(crawlSettings.authFingerprint
+                ? { authFingerprint: crawlSettings.authFingerprint }
+                : {}),
               ...(crawlSettings.cssSelector && row.body_origin === 'full'
                 ? { force: true }
                 : {}),

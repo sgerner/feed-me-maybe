@@ -320,9 +320,7 @@ export const GET: RequestHandler = async ({ locals }) => {
     .prepare(
       `SELECT f.id, f.url, f.title, f.description, f.site_url, f.category,
               f.icon_url, f.enabled, f.use_proxy, f.fetch_full_text, f.css_selector, f.remove_selector,
-              f.auth_username, f.user_agent,
-              CASE WHEN f.auth_password IS NOT NULL AND f.auth_password != '' THEN 1 ELSE 0 END AS has_auth_password,
-              CASE WHEN f.cookie_header IS NOT NULL AND f.cookie_header != '' THEN 1 ELSE 0 END AS has_cookie_header,
+              f.auth_username, f.user_agent, f.auth_password, f.cookie_header,
               f.error_count, f.poll_suspended_reason, f.last_http_status, f.redirected_from_url, f.last_fetch_status, f.last_fetch_at, f.last_error,
               f.source_type, f.source_metadata, f.created_at, f.updated_at,
               COUNT(CASE WHEN COALESCE(a.read, 0) = 0 AND COALESCE(a.hidden, 0) = 0 AND COALESCE(a.rejected, 0) = 0 AND COALESCE(a.thumbs_down, 0) = 0 THEN 1 END) AS unread_count,
@@ -338,8 +336,8 @@ export const GET: RequestHandler = async ({ locals }) => {
     .all() as Array<{
     id: string;
     enabled: number;
-    has_auth_password: number;
-    has_cookie_header: number;
+    auth_password: string | null;
+    cookie_header: string | null;
     unread_count: number;
     saved_count: number;
     visible_count: number;
@@ -357,9 +355,7 @@ export const GET: RequestHandler = async ({ locals }) => {
 
   return Response.json({
     feeds: rows.map((feed) => ({
-      ...feed,
-      has_auth_password: Boolean(feed.has_auth_password),
-      has_cookie_header: Boolean(feed.has_cookie_header),
+      ...redactFeedSecrets(feed),
       health: healthByFeed.get(feed.id) ?? null,
     })),
     totalUnread,

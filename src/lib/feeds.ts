@@ -557,6 +557,15 @@ export function resolveFeedDisplayStatus(feed: {
   }
 }
 
+export function formatFeedSuspensionLabel(
+  reason: string | null | undefined,
+): string {
+  if (reason === 'gone_410') return 'Retired (410)';
+  if (reason === 'auth_redirect') return 'Reauth needed';
+  if (reason === 'credentials_unreadable') return 'Credentials unreadable';
+  return 'Auto-paused';
+}
+
 export function isErroredFeed(feed: {
   enabled?: boolean | number | null;
   poll_suspended_reason?: string | null;

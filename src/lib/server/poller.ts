@@ -15,6 +15,7 @@ import {
 import {
   getEffectivePollIntervalMins,
   getGlobalPollIntervalMins,
+  recoverFeedsWithRestoredCredentials,
 } from '#lib/server/feed-management.ts';
 import {
   pruneOperationalHistory,
@@ -209,6 +210,7 @@ export function pollFeeds(now?: number): Promise<PollCycleResult> {
   // makes a newly restarted process safe even if the first poll interval has
   // not elapsed yet.
   recoverAbandonedJobs(effectiveNow);
+  recoverFeedsWithRestoredCredentials({ now: effectiveNow });
   activePollCycles += 1;
   return runPollCycle(effectiveNow, now).finally(() => {
     activePollCycles = Math.max(0, activePollCycles - 1);
