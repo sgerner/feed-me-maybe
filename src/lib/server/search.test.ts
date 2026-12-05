@@ -1779,6 +1779,176 @@ describe('personal search engine', () => {
     }
   });
 
+  it('excludes unsaved cleared rows from is:hidden search, counts, and neighbors while preserving idx_articles_search_counts and populating hideOnOpen', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const {
+      buildBatchCountQuery,
+      countSearchMatchesBatch,
+      findSearchNeighbors,
+      parseSearchQuery,
+      searchArticles,
+    } = await import('./search');
+    const { recordInteraction } = await import('./interactions');
+    const db = getDb();
+
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('hide_on_open', 'true', ?)",
+    ).run(now);
+
+    const insertArticle = db.prepare(
+      `INSERT INTO articles
+        (id, feed_id, url, title, author, summary, content, categories,
+         published_at, fetched_at, read, read_at, saved, hidden, hidden_at,
+         thumbs_down, rejected, cleared_at, created_at, updated_at)
+       VALUES (?, 'feed-science', ?, ?, 'Search Author', 'Summary', 'Content', '["science"]',
+               ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?)`,
+    );
+
+    // 1. Unsaved cleared item (hidden=1, read=1, saved=0, cleared_at != null) -> excluded from is:hidden
+    insertArticle.run(
+      'search-cleared-unsaved',
+      'https://example.com/cleared-unsaved',
+      'ClearedProbe Cleared Unsaved',
+      now - 400,
+      now - 400,
+      1,
+      now - 400,
+      0,
+      1,
+      now - 400,
+      now - 400,
+      now - 400,
+      now - 400,
+    );
+    // 2. Saved cleared item (hidden=1, read=0, saved=1, cleared_at != null) -> retained in is:hidden
+    insertArticle.run(
+      'search-cleared-saved',
+      'https://example.com/cleared-saved',
+      'ClearedProbe Cleared Saved',
+      now - 300,
+      now - 300,
+      0,
+      null,
+      1,
+      1,
+      now - 300,
+      now - 300,
+      now - 300,
+      now - 300,
+    );
+    // 3. Pure hide_on_open read item -> included in is:read and is:hidden with hideOnOpen: true
+    insertArticle.run(
+      'search-pure-open-hidden',
+      'https://example.com/pure-open-hidden',
+      'ClearedProbe Pure Open Hidden',
+      now - 200,
+      now - 200,
+      0,
+      null,
+      0,
+      0,
+      null,
+      null,
+      now - 200,
+      now - 200,
+    );
+    recordInteraction('search-pure-open-hidden', 'open');
+
+    // 4. Manually hidden read item -> hideOnOpen: false
+    insertArticle.run(
+      'search-manual-hidden',
+      'https://example.com/manual-hidden',
+      'ClearedProbe Manual Hidden',
+      now - 100,
+      now - 100,
+      1,
+      now - 100,
+      0,
+      0,
+      null,
+      null,
+      now - 100,
+      now - 100,
+    );
+    recordInteraction('search-manual-hidden', 'hide');
+
+    const hiddenSearch = searchArticles({
+      query: 'ClearedProbe is:hidden',
+      sort: 'recent',
+    });
+    expect(hiddenSearch.articles.map((a) => a.id)).toEqual([
+      'search-manual-hidden',
+      'search-pure-open-hidden',
+      'search-cleared-saved',
+    ]);
+    expect(
+      hiddenSearch.articles.find((a) => a.id === 'search-pure-open-hidden')
+        ?.hideOnOpen,
+    ).toBe(true);
+    expect(
+      hiddenSearch.articles.find((a) => a.id === 'search-manual-hidden')
+        ?.hideOnOpen,
+    ).toBe(false);
+
+    const readSearch = searchArticles({
+      query: 'ClearedProbe is:read',
+      sort: 'recent',
+    });
+    expect(readSearch.articles.map((a) => a.id)).toContain(
+      'search-pure-open-hidden',
+    );
+    expect(readSearch.articles.map((a) => a.id)).not.toContain(
+      'search-cleared-unsaved',
+    );
+    expect(
+      readSearch.articles.find((a) => a.id === 'search-pure-open-hidden')
+        ?.hideOnOpen,
+    ).toBe(true);
+
+    // Batch match counts exclude unsaved cleared rows in both unread-only and total count modes
+    const [hiddenCountsWithTotal] = countSearchMatchesBatch(
+      [parseSearchQuery('ClearedProbe is:hidden')],
+      { includeTotal: true },
+    );
+    expect(hiddenCountsWithTotal).toEqual({
+      totalCount: 3,
+      unreadCount: 1,
+    });
+    const [hiddenCountsUnreadOnly] = countSearchMatchesBatch(
+      [parseSearchQuery('ClearedProbe is:hidden')],
+      { includeTotal: false },
+    );
+    expect(hiddenCountsUnreadOnly).toEqual({
+      totalCount: 0,
+      unreadCount: 1,
+    });
+
+    // Unread count query without is:hidden preserves COVERING INDEX idx_articles_search_counts
+    const builtUnreadPlan = buildBatchCountQuery(
+      [parseSearchQuery('feed:feed-science')],
+      { includeTotal: false },
+    );
+    const planDetails = (
+      db
+        .prepare(`EXPLAIN QUERY PLAN ${builtUnreadPlan.sql}`)
+        .all(...builtUnreadPlan.params) as Array<{ detail: string }>
+    ).map((row) => row.detail);
+    expect(
+      planDetails.some((detail) =>
+        detail.includes('COVERING INDEX idx_articles_search_counts'),
+      ),
+    ).toBe(true);
+
+    // Neighbors for unsaved cleared item return null on is:hidden
+    expect(
+      findSearchNeighbors('search-cleared-unsaved', {
+        query: 'ClearedProbe is:hidden',
+        sort: 'recent',
+        db,
+      }),
+    ).toEqual({ previous: null, next: null });
+  });
+
   it('upgrades a populated v16/v17 database to v18/v19 with HTML normalization before the single FTS rebuild, stays idempotent on second startup, and preserves FTS and read-scope ordering across rowid churn', async () => {
     const { closeDb, getDb } = await import('#lib/server/db/index.ts');
     const { initializeDatabase } = await import('#lib/server/db/migrate.ts');

@@ -554,7 +554,7 @@ export function clearFeedArticles(feedId: string): {
          SET hidden = 1, hidden_at = COALESCE(hidden_at, ?),
              read = 1, read_at = COALESCE(read_at, ?),
              cleared_at = ?, updated_at = ?, state_version = state_version + 1
-         WHERE feed_id = ? AND COALESCE(hidden, 0) = 0 AND COALESCE(saved, 0) = 0`,
+         WHERE feed_id = ? AND COALESCE(read, 0) = 0 AND COALESCE(hidden, 0) = 0 AND COALESCE(saved, 0) = 0`,
         )
         .run(now, now, now, now, feedId);
       cancelQueuedWorkForClearedArticles(feedId, db);

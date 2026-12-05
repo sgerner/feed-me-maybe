@@ -3814,9 +3814,19 @@ async function reconcileCachedFeedMap(
       );
       const isSavedOrProtected =
         resolved.saved === true || protectedSavedKeys.has(article.key);
+      const isHistoryVisible = matchesOfflineVisibility(resolved, 'history');
       if (action.type === 'clear') {
-        if (isSavedOrProtected) {
-          updated.push(makeCachedArticle(scope, resolved, article, timestamp));
+        if (isSavedOrProtected || isHistoryVisible) {
+          updated.push(
+            makeCachedArticle(
+              scope,
+              isHistoryVisible && !isSavedOrProtected
+                ? { ...resolved, history_cached: true }
+                : resolved,
+              article,
+              timestamp,
+            ),
+          );
         }
         continue;
       }

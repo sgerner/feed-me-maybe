@@ -4128,4 +4128,86 @@ describe('offline article cache', () => {
       afterFollowUp.find((item) => item.id === 'unread-large-crawled')?.content,
     ).toBe(largeCrawledHtml);
   });
+
+  it('retains read history stories alongside saved bookmarks when clearing a feed in IndexedDB', async () => {
+    const { searchCachedArticles } = await import('#lib/search-query.ts');
+    await cacheArticles('reader', [
+      {
+        id: 'clear-cache-unread',
+        feed_id: 'feed-noisy',
+        feed_title: 'Noisy Feed',
+        feed_enabled: true,
+        url: 'https://example.com/clear-cache-unread',
+        title: 'Unread Clutter',
+        read: false,
+        saved: false,
+        hidden: false,
+      },
+      {
+        id: 'clear-cache-saved',
+        feed_id: 'feed-noisy',
+        feed_title: 'Noisy Feed',
+        feed_enabled: true,
+        url: 'https://example.com/clear-cache-saved',
+        title: 'Saved Bookmark',
+        read: false,
+        saved: true,
+        hidden: false,
+      },
+      {
+        id: 'clear-cache-read-unhidden',
+        feed_id: 'feed-noisy',
+        feed_title: 'Noisy Feed',
+        feed_enabled: true,
+        url: 'https://example.com/clear-cache-read-unhidden',
+        title: 'Unhidden Read Story',
+        read: true,
+        read_at: 20_000,
+        saved: false,
+        hidden: false,
+      },
+      {
+        id: 'clear-cache-read-open-hidden',
+        feed_id: 'feed-noisy',
+        feed_title: 'Noisy Feed',
+        feed_enabled: true,
+        url: 'https://example.com/clear-cache-read-open-hidden',
+        title: 'Auto-Hidden Read Story',
+        read: true,
+        read_at: 30_000,
+        saved: false,
+        hidden: true,
+        hide_on_open: true,
+        hide_reason: 'hide_on_open',
+      },
+    ]);
+
+    await syncOfflineFeedAction('reader', ['feed-noisy'], { type: 'clear' });
+
+    const remainingIds = (await getCachedArticles('reader'))
+      .map((item) => item.id)
+      .sort();
+    expect(remainingIds).toEqual([
+      'clear-cache-read-open-hidden',
+      'clear-cache-read-unhidden',
+      'clear-cache-saved',
+    ]);
+
+    const historyIds = (await getCachedHistoryArticles('reader')).map(
+      (item) => item.id,
+    );
+    expect(historyIds).toEqual([
+      'clear-cache-read-open-hidden',
+      'clear-cache-read-unhidden',
+    ]);
+
+    const offlineReadSearch = searchCachedArticles(
+      await getCachedArticles('reader'),
+      { query: 'is:read', sort: 'recent', now: 50_000 },
+    );
+    expect(offlineReadSearch.articles.map((item) => item.id)).toEqual([
+      'clear-cache-read-open-hidden',
+      'clear-cache-read-unhidden',
+    ]);
+  });
 });

@@ -331,15 +331,12 @@ export function applyMutationToArticle(
   const timestamp = options.timestamp ?? Date.now();
   switch (type) {
     case 'open': {
+      if (article.hidden || article.rejected || article.thumbs_down) {
+        return article;
+      }
       const hideOnOpen =
         options.hideOnOpen ?? DEFAULT_OFFLINE_GLOBAL_SETTINGS.hideOnOpen;
       const willAutoHide = Boolean(hideOnOpen && !article.saved);
-      const nextHideReason: OfflineHideReason =
-        article.thumbs_down || article.rejected
-          ? 'rejected'
-          : article.hidden && isValidOfflineHideReason(article.hide_reason)
-            ? article.hide_reason
-            : 'hide_on_open';
       return {
         ...article,
         read: true,
@@ -348,8 +345,8 @@ export function applyMutationToArticle(
         ...(willAutoHide
           ? {
               hidden: true,
-              hide_on_open: nextHideReason === 'hide_on_open',
-              hide_reason: nextHideReason,
+              hide_on_open: true,
+              hide_reason: 'hide_on_open',
             }
           : {}),
       };

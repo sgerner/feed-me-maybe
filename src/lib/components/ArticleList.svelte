@@ -1107,6 +1107,7 @@
     return getCardTriageActions(article, {
       savedOnly,
       historyOnly: isHistoryView,
+      allowOpenHiddenHide: !allowHiddenInStream,
       feedbackMode,
     });
   }

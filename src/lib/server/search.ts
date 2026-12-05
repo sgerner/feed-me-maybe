@@ -2,6 +2,7 @@ import type Database from 'better-sqlite3';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   buildPureHideOnOpenWhereClause,
+  getPureHideOnOpenArticleIds,
   readOrderExpression,
 } from '#lib/server/history.ts';
 import {
@@ -63,6 +64,7 @@ export type SearchArticle = {
   read: number;
   saved: number;
   hidden: number;
+  hideOnOpen: boolean;
   thumbsUp: number;
   boosted: number;
   thumbsDown: number;
@@ -406,10 +408,14 @@ export function appendSearchFilterClauses(
   }
   if (filters.hidden) {
     if (anchorArticleId) {
-      whereParts.push('(a.hidden = 1 OR a.id = ?)');
+      whereParts.push(
+        '((a.hidden = 1 AND (a.cleared_at IS NULL OR a.saved = 1)) OR a.id = ?)',
+      );
       params.push(anchorArticleId);
     } else {
-      whereParts.push('a.hidden = 1');
+      whereParts.push(
+        '(a.hidden = 1 AND (a.cleared_at IS NULL OR a.saved = 1))',
+      );
     }
   }
   if (filters.rejected) {
@@ -492,7 +498,10 @@ function formatHighlight(value: unknown): string | null {
   return formatted.includes('<mark>') ? formatted : null;
 }
 
-function toSearchArticle(row: Record<string, unknown>): SearchArticle {
+function toSearchArticle(
+  row: Record<string, unknown>,
+  hideOnOpen = false,
+): SearchArticle {
   return {
     id: String(row.id),
     feedId: String(row.feed_id),
@@ -509,6 +518,7 @@ function toSearchArticle(row: Record<string, unknown>): SearchArticle {
     read: Number(row.read),
     saved: Number(row.saved),
     hidden: Number(row.hidden),
+    hideOnOpen,
     thumbsUp: Number(row.thumbs_up),
     boosted: Number(row.boosted || 0),
     thumbsDown: Number(row.thumbs_down),
@@ -658,7 +668,7 @@ export function buildBatchCountQuery(
         conds.push('f.enabled = 1');
       }
       if (filters.hidden) {
-        conds.push('a.hidden = 1');
+        conds.push('a.hidden = 1', '(a.cleared_at IS NULL OR a.saved = 1)');
       } else if (
         filters.excludeHidden ||
         (!filters.rejected && !filters.saved && !alwaysVisible)
@@ -733,7 +743,9 @@ export function buildBatchCountQuery(
           : `(a.hidden = 0 OR (a.read = 1 AND ${buildPureHideOnOpenWhereClause('a')}))`,
       );
     }
-    if (filters.hidden) conds.push('a.hidden = 1');
+    if (filters.hidden) {
+      conds.push('a.hidden = 1', '(a.cleared_at IS NULL OR a.saved = 1)');
+    }
     if (filters.rejected) conds.push('(a.rejected = 1 OR a.thumbs_down = 1)');
 
     const matchExpr =
@@ -1030,7 +1042,22 @@ export function searchArticles(
 
   const hasMore = rows.length > limit;
   const resultRows = hasMore ? rows.slice(0, limit) : rows;
-  const articles = resultRows.map(toSearchArticle);
+  const pureHideOnOpenCandidates = resultRows
+    .filter(
+      (row) =>
+        Boolean(row.read) &&
+        Boolean(row.hidden) &&
+        !row.rejected &&
+        !row.thumbs_down,
+    )
+    .map((row) => String(row.id));
+  const pureHideOnOpenIds =
+    pureHideOnOpenCandidates.length > 0
+      ? getPureHideOnOpenArticleIds(pureHideOnOpenCandidates, db)
+      : new Set<string>();
+  const articles = resultRows.map((row) =>
+    toSearchArticle(row, pureHideOnOpenIds.has(String(row.id))),
+  );
   const last = resultRows.at(-1);
   const lastArticle = articles.at(-1);
   const nextCursor =
@@ -1303,6 +1330,9 @@ export function findSearchNeighbors(
       !target.saved &&
       !hadPriorSearchState(db, articleId, 'saved')
     ) {
+      return { previous: null, next: null };
+    }
+    if (filters.hidden && target.cleared_at !== null && !target.saved) {
       return { previous: null, next: null };
     }
     if (

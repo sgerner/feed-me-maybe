@@ -116,6 +116,8 @@
     shareArticleLink,
     type ReaderHideReason,
   } from '#lib/client/triage.ts';
+  import { applyMutationToArticle } from '#lib/offline/state.ts';
+  import { getCachedOfflineGlobalSettings } from '#lib/offline/store.ts';
   import {
     cacheArticles,
     enqueueOfflineMutation,
@@ -3582,8 +3584,13 @@
     const found = cached.find((entry) => entry.id === id);
     if (!found) return false;
     const recordOpen = shouldRecordArticleOpen(found);
-    const nextRead =
-      !recordOpen || found.read ? found : { ...found, read: true };
+    const hideOnOpen =
+      page.data.globalSettings?.hideOnOpen !== undefined
+        ? Boolean(page.data.globalSettings.hideOnOpen)
+        : Boolean(getCachedOfflineGlobalSettings(scope)?.hideOnOpen);
+    const nextRead = recordOpen
+      ? applyMutationToArticle(found, 'open', { hideOnOpen })
+      : found;
     await openCachedArticle(nextRead, {
       origin: preservedFrom ?? returnPath,
     });
@@ -3591,6 +3598,8 @@
       await enqueueOfflineMutation(scope, {
         articleId: found.id,
         type: 'open',
+        hideOnOpen,
+        articleSnapshot: found,
       }).catch(() => undefined);
     }
     return true;

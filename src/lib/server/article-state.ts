@@ -590,6 +590,14 @@ function stateAfterAction(
   const after = { ...before };
   switch (action) {
     case 'open':
+      if (
+        before.read ||
+        before.hidden ||
+        before.rejected ||
+        before.thumbsDown
+      ) {
+        break;
+      }
       after.read = true;
       after.readAt ??= now;
       if (options.hideOnOpen && !before.saved && !before.hidden) {
@@ -1372,6 +1380,7 @@ export function applyArticleState(
     throw new ArticleStateError('hideOnOpen must be a boolean', 400);
   }
   const articleIds = normalizeArticleIds(input.articleIds);
+  const hasExplicitIdempotencyKey = Boolean(input.idempotencyKey?.trim());
   const idempotencyKey = normalizeIdempotencyKey(input.idempotencyKey);
   const replay = existingMutation(idempotencyKey, input.action);
   if (replay) return replay;
@@ -1532,20 +1541,27 @@ export function applyArticleState(
         const after = item.changed
           ? (afterStates.get(item.articleId) ?? item.next)
           : item.before;
-        historyRows.push({
-          id: crypto.randomUUID(),
-          operationId,
-          idempotencyKey,
-          articleId: item.articleId,
-          action: input.action,
-          beforeState: JSON.stringify(item.before),
-          afterState: JSON.stringify(after),
-          createdAt: now,
-        });
+        const stateChanged = !sameState(item.before, after);
+        if (
+          stateChanged ||
+          input.action !== 'open' ||
+          hasExplicitIdempotencyKey
+        ) {
+          historyRows.push({
+            id: crypto.randomUUID(),
+            operationId,
+            idempotencyKey,
+            articleId: item.articleId,
+            action: input.action,
+            beforeState: JSON.stringify(item.before),
+            afterState: JSON.stringify(after),
+            createdAt: now,
+          });
+        }
         output.push({
           articleId: item.articleId,
           action: input.action,
-          changed: !sameState(item.before, after),
+          changed: stateChanged,
           before: item.before,
           after,
           operationId,
@@ -1686,6 +1702,7 @@ export function applyArticleState(
         const repeatChangedIds: string[] = [];
         for (const change of output) {
           const eligibleForOpenSignal =
+            !change.before.read &&
             !change.before.hidden &&
             !change.before.rejected &&
             !change.before.thumbsDown;
@@ -1732,26 +1749,6 @@ export function applyArticleState(
             preserveHiddenArticleIds,
             wakePoller: false,
           });
-          const alreadyReadFirstOpenIds = firstOpenChanges
-            .filter((change) => change.before.read)
-            .map((change) => change.articleId);
-          for (
-            let offset = 0;
-            offset < alreadyReadFirstOpenIds.length;
-            offset += UPDATE_IN_CHUNK_SIZE
-          ) {
-            const chunk = alreadyReadFirstOpenIds.slice(
-              offset,
-              offset + UPDATE_IN_CHUNK_SIZE,
-            );
-            db.prepare(
-              `UPDATE user_interactions
-               SET metadata = json_set(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.already_read', 1)
-               WHERE article_id IN (${chunk.map(() => '?').join(', ')})
-                 AND interaction_type = 'open'
-                 AND COALESCE(json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.operation_id'), '') = ?`,
-            ).run(...chunk, operationId);
-          }
           shouldWakePoller ||= refresh.enabledArticleIds.length > 0;
         }
 
@@ -2214,6 +2211,7 @@ export function undoArticleState(
           `SELECT 1 FROM article_state_history
            WHERE article_id = ?
              AND undone_at IS NULL
+             AND before_state != after_state
              AND id != ?
              AND (
                created_at > ?

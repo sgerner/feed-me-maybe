@@ -1,3 +1,4 @@
+import type Database from 'better-sqlite3';
 import type { OfflineArticle } from '#lib/offline/types.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
@@ -106,12 +107,15 @@ export function buildHistoryVisibleWhereClause(alias = 'a'): string {
 
 const HISTORY_IN_CHUNK_SIZE = 400;
 
-export function getPureHideOnOpenArticleIds(articleIds: string[]): Set<string> {
+export function getPureHideOnOpenArticleIds(
+  articleIds: string[],
+  dbOverride?: Database.Database,
+): Set<string> {
   const uniqueIds = [...new Set(articleIds)].filter(Boolean);
   const matched = new Set<string>();
   if (!uniqueIds.length) return matched;
 
-  const db = getDb();
+  const db = dbOverride ?? getDb();
   for (
     let offset = 0;
     offset < uniqueIds.length;
