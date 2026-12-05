@@ -154,4 +154,86 @@ describe('Search and Recovery initial disclosure and ARIA contracts', () => {
       ),
     ).toBe(true);
   });
+
+  it('renders grouped mixed-polarity and Balanced archive cards with net strength, opposing counts, and accessible Restore labels on /settings/memory', () => {
+    mockPage.url = new URL('http://localhost/settings/memory');
+    const doc = renderDom(MemoryPage, {
+      data: {
+        preferences: [],
+        archivedPreferences: [
+          {
+            id: 'arch-obit',
+            polarity: 'positive',
+            type: 'negative_filter',
+            label: 'negative_filter:obituary',
+            displayLabel: 'Obituary',
+            displayType: 'Content Filter (Allowed)',
+            strength: 0.25,
+            evidence_count: 5,
+            opposing_evidence_count: 3,
+            explanation: 'Boosted tributes while downvoting routine notices.',
+            archive_reason: 'user_deleted',
+          },
+          {
+            id: 'arch-crypto',
+            polarity: 'neutral',
+            type: 'topic',
+            label: 'topic:crypto',
+            displayLabel: 'Crypto',
+            displayType: 'Topic',
+            strength: 0,
+            evidence_count: 2,
+            opposing_evidence_count: 2,
+            archive_reason: 'reset_training',
+          },
+          {
+            id: 'arch-clickbait',
+            polarity: 'negative',
+            type: 'signal',
+            label: 'signal:clickbait',
+            displayLabel: 'Clickbait',
+            displayType: 'Quality Signal',
+            strength: 0.4,
+            evidence_count: 4,
+            opposing_evidence_count: 1,
+            archive_reason: 'user_deleted',
+          },
+        ],
+      },
+    });
+
+    const archivedSection = doc.querySelector(
+      'section[aria-labelledby="archived-preferences-heading"]',
+    );
+    expect(archivedSection).not.toBeNull();
+    const text = (archivedSection?.textContent ?? '').replace(/\s+/g, ' ');
+
+    expect(text).toContain('Archived Preferences (3)');
+    expect(text).toContain('Restore all (3)');
+    expect(text).toContain('Preferred');
+    expect(text).toContain('Content Filter (Allowed)');
+    expect(text).toContain('25% net strength · 5 positive · 3 negative');
+    expect(text).toContain('Balanced');
+    expect(text).toContain('0% net strength · 2 positive · 2 negative');
+    expect(text).toContain('Avoided');
+    expect(text).toContain('40% net strength · 4 negative · 1 positive');
+
+    for (const [id, label] of [
+      ['arch-obit', 'Obituary'],
+      ['arch-crypto', 'Crypto'],
+      ['arch-clickbait', 'Clickbait'],
+    ] as const) {
+      const btn = doc.getElementById(`restore-pref-${id}`);
+      expect(btn).not.toBeNull();
+      expect(btn?.getAttribute('aria-label')).toBe(
+        `Restore preference "${label}"`,
+      );
+      expect(
+        hasExactVisibleLabelPrefix(
+          btn?.getAttribute('aria-label') ?? '',
+          btn?.textContent?.trim() ?? '',
+        ),
+      ).toBe(true);
+    }
+  });
 });
