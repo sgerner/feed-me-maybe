@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { openUrlInBackgroundTab } from '#lib/client/article-card.ts';
   import { fade, fly } from 'svelte/transition';
   import { getContext, onMount, tick, untrack } from 'svelte';
   import { beforeNavigate, goto, refreshAll } from '$app/navigation';
@@ -172,6 +173,7 @@
     explicitly_hidden?: boolean | number | null;
     rejected?: boolean | null;
     archive_url?: string | null;
+    feed_remove_selector?: string | null;
   };
 
   let { data: pageData } = $props<{
@@ -849,6 +851,11 @@
       disliked,
       hideReason,
     }),
+  );
+  const hasFeedSelectors = $derived(
+    Boolean(
+      article.feed_css_selector?.trim() || article.feed_remove_selector?.trim(),
+    ),
   );
   const primaryExternalHref = $derived(
     resolveArticlePrimaryExternalUrl(article) || article.url,
@@ -2920,6 +2927,11 @@
       window.open(sourceHref, '_blank', 'noopener,noreferrer');
       return true;
     }
+    if (key === 'b') {
+      event.preventDefault();
+      openUrlInBackgroundTab(resolveArticlePrimaryExternalUrl(article));
+      return true;
+    }
     if (key === 'v') {
       event.preventDefault();
       window.open(primaryExternalHref, '_blank', 'noopener,noreferrer');
@@ -3737,7 +3749,7 @@
                 force:
                   crawlStatus === 'failed' ||
                   Boolean(fetchContentError) ||
-                  Boolean(article.feed_css_selector?.trim()),
+                  hasFeedSelectors,
               });
             })}
           onkeydown={(event) => {

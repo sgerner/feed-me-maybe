@@ -305,7 +305,8 @@ export const load: PageServerLoad = async ({
     SELECT a.*, f.title as feed_title, f.url as feed_url, f.site_url as feed_site_url,
            f.category as feed_category,
            f.use_proxy as feed_use_proxy, f.open_mode as feed_open_mode,
-           f.fetch_full_text as feed_fetch_full_text, f.css_selector as feed_css_selector
+           f.fetch_full_text as feed_fetch_full_text, f.css_selector as feed_css_selector,
+           f.remove_selector as feed_remove_selector
     FROM articles a
     JOIN feeds f ON f.id = a.feed_id
     WHERE a.id = ?

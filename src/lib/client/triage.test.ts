@@ -33,6 +33,7 @@ import {
   resolveReaderInteraction,
   resolveReaderToggleRead,
   executeArticleTriage,
+  sendArticleToExternalService,
   shareArticleLink,
   toOfflineMutationType,
   toStateAction,
@@ -167,6 +168,55 @@ describe('shared client triage helper', () => {
 
     expect(writeText).toHaveBeenCalledWith('https://example.com/a');
     expect(mocks.addToast).toHaveBeenCalledWith('Link copied', 'success');
+  });
+
+  it('sends article to external service without mutating local triage or offline state', async () => {
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({ success: true, queued: 2, deliveryIds: ['d1', 'd2'] }),
+    );
+
+    const sent = await sendArticleToExternalService({
+      id: 'art/1',
+      title: 'Story',
+    });
+    expect(sent).toEqual({ ok: true, queued: 2 });
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledWith(
+      '/api/articles/art%2F1/save',
+      { method: 'POST' },
+    );
+    expect(mocks.applyMutationToCachedArticle).not.toHaveBeenCalled();
+    expect(mocks.enqueueOfflineMutation).not.toHaveBeenCalled();
+    expect(mocks.invalidate).not.toHaveBeenCalled();
+    expect(mocks.addToast).toHaveBeenCalledWith(
+      'Sent to 2 external services',
+      'success',
+    );
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({ success: true, queued: 0, deliveryIds: [] }),
+    );
+    const noneQueued = await sendArticleToExternalService({ id: 'art-2' });
+    expect(noneQueued).toEqual({ ok: true, queued: 0 });
+    expect(mocks.addToast).toHaveBeenLastCalledWith(
+      'No active external save webhooks configured — add one in Settings → Webhooks',
+      'info',
+    );
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json(
+        {
+          error:
+            'Webhook signing secret is unreadable. Restore APP_SECRET or replace the signing secret.',
+        },
+        { status: 409 },
+      ),
+    );
+    const unreadable = await sendArticleToExternalService({ id: 'art-3' });
+    expect(unreadable).toEqual({ ok: false, queued: 0 });
+    expect(mocks.addToast).toHaveBeenLastCalledWith(
+      'Webhook signing secret is unreadable. Restore APP_SECRET or replace the signing secret.',
+      'error',
+    );
   });
 
   it('queues online 401 mutations in outbox with blockedStatus 401 and notifies layout status', async () => {

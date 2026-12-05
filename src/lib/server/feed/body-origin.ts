@@ -105,11 +105,14 @@ export function inferBodyOriginFromText(
   }
   if (
     !hasMedia &&
-    summaryPlainLen >= 480 &&
+    contentPlainLen >= 480 &&
     contentPlainLen > summaryPlainLen &&
     contentPlainLen <= 1200 &&
     !hasMultiBlockArticleHtml(rawContent)
   ) {
+    if (contentPlainLen < 1200 && /(?:\.\.\.|…)+$/u.test(contentPlain)) {
+      return 'summary';
+    }
     const summaryPrefix = summaryPlain.replace(/(?:\.\.\.|…)+$/u, '').trimEnd();
     if (summaryPrefix.length >= 470 && contentPlain.startsWith(summaryPrefix)) {
       return 'summary';

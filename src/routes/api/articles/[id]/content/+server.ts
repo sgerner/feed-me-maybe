@@ -17,12 +17,38 @@ import { readJsonObject } from '#lib/server/request-body.ts';
 import { stripHtmlToText } from '#lib/utils/format.ts';
 
 const MAX_SSE_ARTICLE_CONTENT_CHARS = 250_000;
-export const POST: RequestHandler = async ({ locals, params, request }) => {
+
+export const POST: RequestHandler = async ({
+  locals,
+  params,
+  request,
+  url,
+}) => {
   if (!locals.sessionId)
     return Response.json({ error: 'Unauthorized' }, { status: 401 });
 
-  const body = request ? await readJsonObject(request) : null;
-  const force = body?.force === true;
+  let force =
+    url?.searchParams.get('force') === '1' ||
+    url?.searchParams.get('force') === 'true';
+  if (request) {
+    const contentLength = request.headers.get('content-length');
+    const contentType = request.headers.get('content-type') || '';
+    if (
+      (contentLength && contentLength !== '0') ||
+      contentType.includes('application/json')
+    ) {
+      const body = await readJsonObject(request);
+      if (body && body.force !== undefined) {
+        if (typeof body.force !== 'boolean') {
+          return Response.json(
+            { error: 'force must be a boolean' },
+            { status: 400 },
+          );
+        }
+        if (body.force) force = true;
+      }
+    }
+  }
 
   const db = getDb();
   const article = getArticleCrawlRow(params.id, db);
@@ -33,7 +59,9 @@ export const POST: RequestHandler = async ({ locals, params, request }) => {
     stripHtmlToText(article.content).length,
     stripHtmlToText(article.summary).length,
   );
-  const hasCustomSelector = Boolean(article.feed_css_selector?.trim());
+  const hasCustomSelector = Boolean(
+    article.feed_css_selector?.trim() || article.feed_remove_selector?.trim(),
+  );
 
   const { extracted, failure } = await fetchArticlePublisherOutcome(article);
   if (!extracted || !extracted.content.trim()) {
