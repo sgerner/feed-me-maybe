@@ -215,6 +215,9 @@ export const POST: RequestHandler = async ({ params, request, locals }) => {
   }
 
   const auth = readSchemaTolerantFeedPublisherAuth(db, params.id, targetUrl);
+  if (auth.unreadableError) {
+    return Response.json({ error: auth.unreadableError }, { status: 422 });
+  }
   const proxyBaseUrl =
     useProxy && !auth.hasSensitiveHeaders
       ? getConfiguredProxyBaseUrl()

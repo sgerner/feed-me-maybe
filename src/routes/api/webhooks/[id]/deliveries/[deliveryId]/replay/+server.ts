@@ -1,5 +1,6 @@
 import type { RequestHandler } from './$types';
 import {
+  WebhookDisabledError,
   replayWebhookDelivery,
   WebhookDeliveryNotFoundError,
   WebhookNotFoundError,
@@ -23,6 +24,9 @@ export const POST: RequestHandler = async ({ params, locals }) => {
     const delivery = await replayWebhookDelivery(id, deliveryId);
     return Response.json({ success: true, delivery });
   } catch (err: any) {
+    if (err instanceof WebhookDisabledError) {
+      return Response.json({ error: err.message }, { status: 409 });
+    }
     if (
       err instanceof WebhookNotFoundError ||
       err instanceof WebhookDeliveryNotFoundError

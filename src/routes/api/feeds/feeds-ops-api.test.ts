@@ -4376,4 +4376,273 @@ describe('feed settings, refresh, and batch APIs', () => {
       publisherSpy.mockRestore();
     }
   });
+
+  it('guards unreadable credentials across GET/PATCH/preview/batch under mismatched APP_SECRET, preserves ciphertext on metadata saves, and recovers on credential replacement or clear', async () => {
+    const originalSecret = process.env.APP_SECRET;
+    const secretA = 'secret-key-alpha-at-least-thirty-two-bytes-long!';
+    const secretB = 'secret-key-bravo-at-least-thirty-two-bytes-long!';
+    process.env.APP_SECRET = secretA;
+
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { protectFeedSecret } = await import('#lib/server/feed-auth.ts');
+    const { GET: listGet } = await import('./+server');
+    const { GET: detailGet, PATCH } = await import('./[id]/+server');
+    const { POST: previewPost } =
+      await import('./[id]/preview-selector/+server');
+    const { POST: batchPost } = await import('./batch/+server');
+    const { load: loadFeedDetail } =
+      await import('../../feeds/[id]/+page.server');
+    const archiveMod = await import('#lib/server/archive.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    const previewSpy = vi.spyOn(archiveMod, 'previewPublisherArticle');
+    proxyMocks.getConfiguredProxyBaseUrl.mockReturnValue('https://proxy.test');
+
+    try {
+      const encryptedPw = protectFeedSecret('orig-basic-pass');
+      const encryptedCookie = protectFeedSecret('member_sid=orig-cookie');
+
+      db.prepare(
+        `INSERT INTO feeds (
+          id, url, title, category, enabled, use_proxy, fetch_full_text,
+          auth_username, auth_password, cookie_header,
+          poll_suspended_reason, error_count, last_error, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, 1, 1, 1, ?, ?, ?, 'credentials_unreadable', 0, 'Stored feed credentials cannot be decrypted with current APP_SECRET', ?, ?),
+        (?, ?, ?, ?, 1, 1, 1, ?, ?, ?, 'credentials_unreadable', 0, 'Stored feed credentials cannot be decrypted with current APP_SECRET', ?, ?)`,
+      ).run(
+        'feed-broken-replace',
+        'https://vault.example/rss.xml',
+        'Vault Feed',
+        'Security',
+        'reader',
+        encryptedPw,
+        encryptedCookie,
+        now,
+        now,
+        'feed-broken-clear',
+        'https://clearable.example/rss.xml',
+        'Clearable Feed',
+        'Security',
+        'reader',
+        encryptedPw,
+        encryptedCookie,
+        now,
+        now,
+      );
+
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, guid, url, title, summary, content, read, saved, fetched_at, created_at, updated_at)
+         VALUES ('art-stub-unread', 'feed-broken-replace', 'g-stub', 'https://vault.example/posts/stub', 'Unread Stub', 'Short teaser.', '<p>Short teaser.</p>', 0, 0, ?, ?, ?),
+                ('art-unauth-settled', 'feed-broken-replace', 'g-settled', 'https://vault.example/posts/settled', 'Previously Unauth Crawled', 'Teaser.', '<p>Unauthenticated paywall teaser paragraph that exceeded eighty characters during an earlier unauthenticated crawl.</p>', 0, 0, ?, ?, ?)`,
+      ).run(now, now, now, now, now, now);
+
+      // Simulate an earlier crawl that settled without valid credentials (no authFingerprint)
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, completed_at, created_at)
+         VALUES ('job-unauth-prior', 'article_crawl', 'completed', ?, 1, 2, ?, ?)`,
+      ).run(
+        JSON.stringify({
+          articleId: 'art-unauth-settled',
+          feedId: 'feed-broken-replace',
+          cssSelector: '',
+          removeSelector: '',
+          useProxy: false,
+        }),
+        now - 1000,
+        now - 2000,
+      );
+
+      // Switch to mismatched APP_SECRET
+      process.env.APP_SECRET = secretB;
+
+      // 1. GET /api/feeds, GET /api/feeds/[id], and /feeds/[id] server load report false saved flags and true unreadable flags without leaking secrets
+      const listRes = await listGet(requestEvent('GET'));
+      expect(listRes.status).toBe(200);
+      const listJson = (await listRes.json()) as {
+        feeds: Array<Record<string, unknown>>;
+      };
+      const listedBroken = listJson.feeds.find(
+        (f) => f.id === 'feed-broken-replace',
+      );
+      expect(listedBroken).toMatchObject({
+        has_auth_password: false,
+        auth_password_unreadable: true,
+        has_cookie_header: false,
+        cookie_header_unreadable: true,
+      });
+      expect(JSON.stringify(listJson)).not.toContain(encryptedPw);
+      expect(JSON.stringify(listJson)).not.toContain('orig-basic-pass');
+
+      const detailRes = await detailGet(
+        requestEvent('GET', undefined, { id: 'feed-broken-replace' }),
+      );
+      expect(detailRes.status).toBe(200);
+      const detailJson = (await detailRes.json()) as {
+        feed: Record<string, unknown>;
+      };
+      expect(detailJson.feed).toMatchObject({
+        has_auth_password: false,
+        auth_password_unreadable: true,
+        has_cookie_header: false,
+        cookie_header_unreadable: true,
+      });
+
+      const pageData = (await loadFeedDetail({
+        locals: { sessionId: 'session-1' },
+        params: { id: 'feed-broken-replace' },
+        url: new URL('http://localhost/feeds/feed-broken-replace'),
+      } as never)) as { feed: Record<string, unknown> };
+      expect(pageData.feed).toMatchObject({
+        has_auth_password: false,
+        auth_password_unreadable: true,
+        has_cookie_header: false,
+        cookie_header_unreadable: true,
+      });
+
+      // 2. Selector preview and same-origin URL edits fail fast with 422 and zero outbound/proxy requests
+      const previewRes = await previewPost(
+        requestEvent(
+          'POST',
+          {
+            article_id: 'art-stub-unread',
+            css_selector: 'article',
+            use_proxy: true,
+          },
+          { id: 'feed-broken-replace' },
+        ),
+      );
+      expect(previewRes.status).toBe(422);
+      expect(previewSpy).not.toHaveBeenCalled();
+
+      const sameOriginUrlRes = await PATCH(
+        requestEvent(
+          'PATCH',
+          { url: 'https://vault.example/atom.xml' },
+          { id: 'feed-broken-replace' },
+        ),
+      );
+      expect(sameOriginUrlRes.status).toBe(422);
+      expect(fetcherMocks.fetchFeed).not.toHaveBeenCalled();
+
+      // 3. Non-URL metadata saves succeed while preserving stored ciphertext and suspension
+      const metadataSaveRes = await PATCH(
+        requestEvent(
+          'PATCH',
+          {
+            url: 'https://vault.example/rss.xml',
+            title: 'Vault Feed Renamed',
+            category: 'Ops',
+            enabled: true,
+          },
+          { id: 'feed-broken-replace' },
+        ),
+      );
+      expect(metadataSaveRes.status).toBe(200);
+      expect(fetcherMocks.fetchFeed).not.toHaveBeenCalled();
+      expect(
+        db
+          .prepare(
+            'SELECT title, category, auth_password, cookie_header, poll_suspended_reason FROM feeds WHERE id = ?',
+          )
+          .get('feed-broken-replace'),
+      ).toEqual({
+        title: 'Vault Feed Renamed',
+        category: 'Ops',
+        auth_password: encryptedPw,
+        cookie_header: encryptedCookie,
+        poll_suspended_reason: 'credentials_unreadable',
+      });
+
+      // 4. Batch refresh skips feeds with unreadable credentials without queueing fetch jobs
+      const batchRefreshRes = await batchPost(
+        requestEvent('POST', {
+          action: 'refresh',
+          feedIds: ['feed-broken-replace'],
+        }),
+      );
+      expect(batchRefreshRes.status).toBe(200);
+      expect(
+        db
+          .prepare("SELECT COUNT(*) FROM jobs WHERE type = 'feed_fetch'")
+          .pluck()
+          .get(),
+      ).toBe(0);
+
+      // 5. Saving replacement credentials encrypts under current APP_SECRET, clears suspension, resets error_count, syncs, and queues unread + unauthenticated crawls
+      pollerMocks.wakePoller.mockClear();
+      const replaceRes = await PATCH(
+        requestEvent(
+          'PATCH',
+          {
+            url: 'https://vault.example/rss.xml',
+            enabled: true,
+            auth_username: 'reader',
+            auth_password: 'replacement-password',
+            cookie_header: 'member_sid=fresh-cookie',
+          },
+          { id: 'feed-broken-replace' },
+        ),
+      );
+      expect(replaceRes.status).toBe(200);
+      const replaceBody = (await replaceRes.json()) as {
+        feed: Record<string, unknown>;
+        queuedCrawls: number;
+      };
+      expect(replaceBody.feed).toMatchObject({
+        has_auth_password: true,
+        auth_password_unreadable: false,
+        has_cookie_header: true,
+        cookie_header_unreadable: false,
+        poll_suspended_reason: null,
+        error_count: 0,
+      });
+      expect(replaceBody.queuedCrawls).toBe(2);
+      expect(pollerMocks.wakePoller).toHaveBeenCalled();
+      expect(
+        db
+          .prepare(
+            "SELECT COUNT(*) FROM jobs WHERE type = 'feed_fetch' AND status = 'queued' AND json_extract(payload, '$.feedId') = 'feed-broken-replace'",
+          )
+          .pluck()
+          .get(),
+      ).toBe(1);
+
+      // 6. Clearing broken secrets also clears suspension, resets error_count, and queues sync
+      const clearRes = await PATCH(
+        requestEvent(
+          'PATCH',
+          {
+            auth_password: null,
+            cookie_header: null,
+          },
+          { id: 'feed-broken-clear' },
+        ),
+      );
+      expect(clearRes.status).toBe(200);
+      const clearBody = (await clearRes.json()) as {
+        feed: Record<string, unknown>;
+      };
+      expect(clearBody.feed).toMatchObject({
+        has_auth_password: false,
+        auth_password_unreadable: false,
+        has_cookie_header: false,
+        cookie_header_unreadable: false,
+        poll_suspended_reason: null,
+        error_count: 0,
+      });
+      expect(
+        db
+          .prepare(
+            "SELECT COUNT(*) FROM jobs WHERE type = 'feed_fetch' AND status = 'queued' AND json_extract(payload, '$.feedId') = 'feed-broken-clear'",
+          )
+          .pluck()
+          .get(),
+      ).toBe(1);
+    } finally {
+      previewSpy.mockRestore();
+      if (originalSecret === undefined) delete process.env.APP_SECRET;
+      else process.env.APP_SECRET = originalSecret;
+    }
+  });
 });

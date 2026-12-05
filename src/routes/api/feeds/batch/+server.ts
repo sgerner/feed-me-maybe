@@ -2,12 +2,19 @@ import type { RequestHandler } from './$types';
 import { normalizeCategory, normalizeCategoryKey } from '#lib/category.ts';
 import { renameCategoryInSearchQuery } from '#lib/search-query.ts';
 import { getDb } from '#lib/server/db/index.ts';
+import {
+  CREDENTIALS_UNREADABLE_SUSPENDED_REASON,
+  inspectStoredFeedSecrets,
+} from '#lib/server/feed-auth.ts';
 import { cancelActiveFetchLogsForFeeds } from '#lib/server/feed-management.ts';
 import {
   cancelQueuedArticleWorkForFeeds,
+  cancelQueuedCrawlWorkForFeeds,
   cancelQueuedFeedFetchJobsForFeeds,
   deleteJobsForFeeds,
   enqueueFeedFetch,
+  enqueueUnreadStubCrawlsForFeed,
+  retryFailedArticleCrawlsForFeed,
 } from '#lib/server/feed/job-queue.ts';
 import { reconcileResumedFeeds } from '#lib/server/feed/resume.ts';
 import { wakePoller } from '#lib/server/poller.ts';
@@ -234,82 +241,206 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       if (action === 'enable') {
         const candidateRows = db
           .prepare(
-            `SELECT id, enabled FROM feeds
+            `SELECT id, enabled, poll_suspended_reason, auth_password, cookie_header FROM feeds
              WHERE id IN (${placeholders})
                AND (enabled = 0 OR COALESCE(poll_suspended_reason, '') != '')`,
           )
-          .all(...feedIds) as Array<{ id: string; enabled: number | null }>;
+          .all(...feedIds) as Array<{
+          id: string;
+          enabled: number | null;
+          poll_suspended_reason: string | null;
+          auth_password: string | null;
+          cookie_header: string | null;
+        }>;
         if (candidateRows.length === 0) {
           return 0;
         }
-        const result = db
-          .prepare(
-            `
-            UPDATE feeds
-            SET enabled = 1,
-                error_count = CASE WHEN enabled = 0 OR COALESCE(poll_suspended_reason, '') != '' THEN 0 ELSE error_count END,
-                last_error = CASE WHEN enabled = 0 OR COALESCE(poll_suspended_reason, '') != '' THEN NULL ELSE last_error END,
-                poll_suspended_reason = CASE WHEN enabled = 0 OR COALESCE(poll_suspended_reason, '') != '' THEN NULL ELSE poll_suspended_reason END,
-                last_http_status = CASE WHEN enabled = 0 OR COALESCE(poll_suspended_reason, '') != '' THEN NULL ELSE last_http_status END,
-                last_fetch_status = CASE WHEN (enabled = 0 OR COALESCE(poll_suspended_reason, '') != '') AND last_fetch_status = 'error' THEN 'never' ELSE last_fetch_status END,
-                updated_at = ?
-            WHERE id IN (${placeholders})
-              AND (enabled = 0 OR COALESCE(poll_suspended_reason, '') != '')
-          `,
-          )
-          .run(now, ...feedIds);
-        const resumedDisabledIds = candidateRows
-          .filter((row) => !row.enabled)
-          .map((row) => row.id);
-        const resumedSuspendedIds = candidateRows
-          .filter((row) => Boolean(row.enabled))
-          .map((row) => row.id);
-        if (resumedDisabledIds.length > 0) {
-          reconcileResumedFeeds(resumedDisabledIds, { now, db });
+        const readableRows: typeof candidateRows = [];
+        const unreadableRows: Array<{
+          row: (typeof candidateRows)[number];
+          error: string;
+        }> = [];
+        for (const row of candidateRows) {
+          const inspected = inspectStoredFeedSecrets(row);
+          if (inspected.unreadableError) {
+            unreadableRows.push({ row, error: inspected.unreadableError });
+          } else {
+            readableRows.push(row);
+          }
         }
-        for (const suspendedId of resumedSuspendedIds) {
-          enqueueFeedFetch(suspendedId, { force: true, now });
+
+        let changes = 0;
+        if (readableRows.length > 0) {
+          const readableIds = readableRows.map((row) => row.id);
+          const readablePlaceholders = readableIds.map(() => '?').join(', ');
+          changes += db
+            .prepare(
+              `
+              UPDATE feeds
+              SET enabled = 1,
+                  error_count = CASE WHEN enabled = 0 OR COALESCE(poll_suspended_reason, '') != '' THEN 0 ELSE error_count END,
+                  last_error = CASE WHEN enabled = 0 OR COALESCE(poll_suspended_reason, '') != '' THEN NULL ELSE last_error END,
+                  poll_suspended_reason = CASE WHEN enabled = 0 OR COALESCE(poll_suspended_reason, '') != '' THEN NULL ELSE poll_suspended_reason END,
+                  last_http_status = CASE WHEN enabled = 0 OR COALESCE(poll_suspended_reason, '') != '' THEN NULL ELSE last_http_status END,
+                  last_fetch_status = CASE WHEN (enabled = 0 OR COALESCE(poll_suspended_reason, '') != '') AND last_fetch_status = 'error' THEN 'never' ELSE last_fetch_status END,
+                  updated_at = ?
+              WHERE id IN (${readablePlaceholders})
+                AND (enabled = 0 OR COALESCE(poll_suspended_reason, '') != '')
+            `,
+            )
+            .run(now, ...readableIds).changes;
+
+          const resumedDisabledIds = readableRows
+            .filter((row) => !row.enabled)
+            .map((row) => row.id);
+          const resumedSuspendedRows = readableRows.filter((row) =>
+            Boolean(row.enabled),
+          );
+          if (resumedDisabledIds.length > 0) {
+            reconcileResumedFeeds(resumedDisabledIds, { now, db });
+          }
+          for (const suspendedRow of resumedSuspendedRows) {
+            enqueueFeedFetch(suspendedRow.id, {
+              force: true,
+              resetAttempts: true,
+              now,
+            });
+            if (
+              suspendedRow.poll_suspended_reason ===
+              CREDENTIALS_UNREADABLE_SUSPENDED_REASON
+            ) {
+              retryFailedArticleCrawlsForFeed(suspendedRow.id, { now });
+              enqueueUnreadStubCrawlsForFeed(suspendedRow.id, {
+                now,
+                reextractUnauthenticatedCrawls: true,
+              });
+            }
+          }
+          shouldWakePoller = true;
         }
-        shouldWakePoller = candidateRows.length > 0;
-        return result.changes;
+
+        for (const { row, error } of unreadableRows) {
+          changes += db
+            .prepare(
+              `
+              UPDATE feeds
+              SET enabled = 1,
+                  error_count = CASE WHEN enabled = 0 THEN 0 ELSE COALESCE(error_count, 0) END,
+                  last_error = ?,
+                  poll_suspended_reason = ?,
+                  last_http_status = NULL,
+                  last_fetch_status = 'error',
+                  updated_at = ?
+              WHERE id = ?
+            `,
+            )
+            .run(
+              error,
+              CREDENTIALS_UNREADABLE_SUSPENDED_REASON,
+              now,
+              row.id,
+            ).changes;
+          cancelQueuedFeedFetchJobsForFeeds([row.id], now, db);
+          cancelQueuedCrawlWorkForFeeds([row.id], db);
+        }
+        return changes;
       }
 
       if (action === 'retry' || action === 'refresh') {
         const activeRows = db
           .prepare(
-            `SELECT id FROM feeds WHERE id IN (${placeholders}) AND enabled = 1`,
+            `SELECT id, poll_suspended_reason, auth_password, cookie_header
+             FROM feeds WHERE id IN (${placeholders}) AND enabled = 1`,
           )
-          .all(...feedIds) as Array<{ id: string }>;
+          .all(...feedIds) as Array<{
+          id: string;
+          poll_suspended_reason: string | null;
+          auth_password: string | null;
+          cookie_header: string | null;
+        }>;
         if (activeRows.length === 0) {
           queuedCount = 0;
           return 0;
         }
-        const result = db
-          .prepare(
-            `
-            UPDATE feeds
-            SET error_count = 0,
-                last_error = NULL,
-                poll_suspended_reason = NULL,
-                last_http_status = NULL,
-                last_fetch_status = CASE WHEN last_fetch_status = 'error' THEN 'never' ELSE last_fetch_status END,
-                updated_at = ?
-            WHERE id IN (${placeholders}) AND enabled = 1
-          `,
-          )
-          .run(now, ...feedIds);
-        let queued = 0;
+        const readableRows: typeof activeRows = [];
+        const unreadableRows: Array<{
+          row: (typeof activeRows)[number];
+          error: string;
+        }> = [];
         for (const row of activeRows) {
-          const job = enqueueFeedFetch(row.id, {
-            force: true,
-            resetAttempts: true,
-            now,
-          });
-          if (job.status === 'queued') queued += 1;
+          const inspected = inspectStoredFeedSecrets(row);
+          if (inspected.unreadableError) {
+            unreadableRows.push({ row, error: inspected.unreadableError });
+          } else {
+            readableRows.push(row);
+          }
         }
+
+        let changes = 0;
+        let queued = 0;
+        if (readableRows.length > 0) {
+          const readableIds = readableRows.map((row) => row.id);
+          const readablePlaceholders = readableIds.map(() => '?').join(', ');
+          changes += db
+            .prepare(
+              `
+              UPDATE feeds
+              SET error_count = 0,
+                  last_error = NULL,
+                  poll_suspended_reason = NULL,
+                  last_http_status = NULL,
+                  last_fetch_status = CASE WHEN last_fetch_status = 'error' THEN 'never' ELSE last_fetch_status END,
+                  updated_at = ?
+              WHERE id IN (${readablePlaceholders}) AND enabled = 1
+            `,
+            )
+            .run(now, ...readableIds).changes;
+          for (const row of readableRows) {
+            const job = enqueueFeedFetch(row.id, {
+              force: true,
+              resetAttempts: true,
+              now,
+            });
+            if (job.status === 'queued') queued += 1;
+            if (
+              row.poll_suspended_reason ===
+              CREDENTIALS_UNREADABLE_SUSPENDED_REASON
+            ) {
+              retryFailedArticleCrawlsForFeed(row.id, { now });
+              enqueueUnreadStubCrawlsForFeed(row.id, {
+                now,
+                reextractUnauthenticatedCrawls: true,
+              });
+            }
+          }
+          shouldWakePoller = true;
+        }
+
+        for (const { row, error } of unreadableRows) {
+          changes += db
+            .prepare(
+              `
+              UPDATE feeds
+              SET last_error = ?,
+                  poll_suspended_reason = ?,
+                  last_http_status = NULL,
+                  last_fetch_status = 'error',
+                  updated_at = ?
+              WHERE id = ? AND enabled = 1
+            `,
+            )
+            .run(
+              error,
+              CREDENTIALS_UNREADABLE_SUSPENDED_REASON,
+              now,
+              row.id,
+            ).changes;
+          cancelQueuedFeedFetchJobsForFeeds([row.id], now, db);
+          cancelQueuedCrawlWorkForFeeds([row.id], db);
+        }
+
         queuedCount = queued;
-        shouldWakePoller = activeRows.length > 0;
-        return result.changes;
+        return changes;
       }
 
       if (action === 'disable') {

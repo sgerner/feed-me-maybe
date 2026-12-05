@@ -1731,7 +1731,7 @@ describe('Webhooks', () => {
     }
   });
 
-  it('replays deliveries while an attempt is actively running or while the webhook is disabled', async () => {
+  it('replays deliveries while an attempt is running and blocks replay while the webhook is disabled', async () => {
     const db = getDb();
     const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
     try {
@@ -1841,7 +1841,7 @@ describe('Webhooks', () => {
       });
       expect(getWebhooks().find((h) => h.id === hookId)?.last_error).toBeNull();
 
-      // 2. Replay while the webhook is disabled (including retry backoff on the replay job)
+      // 2. A disabled webhook cannot manually replay a failed delivery.
       fetchMock.mockResolvedValueOnce(
         new Response('Bad Request', { status: 400 }),
       );
@@ -1877,62 +1877,32 @@ describe('Webhooks', () => {
       expect(skippedWhileDisabled.queued).toBe(0);
       expect(fetchMock).not.toHaveBeenCalled();
 
-      // Manual replay while disabled: first attempt gets 503 (enters retrying), second attempt gets 200 (delivers!)
-      const disabledReplayHeaders: string[] = [];
-      let disabledReplayCall = 0;
-      fetchMock.mockImplementation(
-        async (_input: string | URL, init?: RequestInit) => {
-          disabledReplayHeaders.push(
-            new Headers(init?.headers).get('x-feed-me-maybe-delivery') || '',
-          );
-          disabledReplayCall += 1;
-          if (disabledReplayCall === 1) {
-            return new Response('Temporary Outage', { status: 503 });
-          }
-          return new Response('Accepted On Retry While Disabled', {
-            status: 200,
-          });
-        },
-      );
+      await expect(
+        replayWebhookDelivery(hookId, disabledDeliveryId),
+      ).rejects.toThrow(/webhook is disabled/i);
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(
+        db
+          .prepare('SELECT status, attempts FROM webhook_deliveries WHERE id = ?')
+          .get(disabledDeliveryId),
+      ).toEqual({ status: 'failed', attempts: 1 });
 
-      const replayAttempt1 = await replayWebhookDelivery(
+      await updateWebhook(hookId, { enabled: true });
+      fetchMock.mockResolvedValueOnce(
+        new Response('Accepted After Enabling', { status: 200 }),
+      );
+      const replayedAfterEnable = await replayWebhookDelivery(
         hookId,
         disabledDeliveryId,
       );
-      expect(replayAttempt1).toMatchObject({
-        id: disabledDeliveryId,
-        status: 'retrying',
-        attempts: 1,
-        response_status: 503,
-      });
-
-      await runDueJobs({
-        now: (replayAttempt1.next_retry_at ?? Date.now()) + 1_000,
-        types: [WEBHOOK_DELIVER_JOB_TYPE],
-      });
-
-      const disabledHookAfterReplay = getWebhooks().find(
-        (h) => h.id === hookId,
-      )!;
-      expect(disabledHookAfterReplay.enabled).toBe(0);
-      expect(
-        disabledHookAfterReplay.deliveries.find(
-          (d) => d.id === disabledDeliveryId,
-        ),
-      ).toMatchObject({
+      expect(replayedAfterEnable).toMatchObject({
         id: disabledDeliveryId,
         status: 'delivered',
-        attempts: 2,
         response_status: 200,
       });
-      expect(disabledReplayHeaders).toEqual([
-        disabledDeliveryId,
-        disabledDeliveryId,
-      ]);
 
       // 3. Disabling a webhook while a non-replay retry is queued pauses the retry
-      // in a pending state without sending an extra HTTP attempt or inflating attempts,
-      // while manual replay still succeeds with the same deliveryId.
+      // in a pending state without sending an extra HTTP attempt or inflating attempts.
       await updateWebhook(hookId, { enabled: true });
       fetchMock.mockResolvedValueOnce(
         new Response('Upstream Retry Needed', { status: 503 }),
@@ -1983,20 +1953,15 @@ describe('Webhooks', () => {
         next_retry_at: null,
       });
 
-      fetchMock.mockImplementationOnce(
-        async (_input: string | URL, init?: RequestInit) => {
-          expect(
-            new Headers(init?.headers).get('x-feed-me-maybe-delivery'),
-          ).toBe(midRetryDeliveryId);
-          return new Response('Delivered On Manual Replay While Disabled', {
-            status: 200,
-          });
-        },
+      await expect(
+        replayWebhookDelivery(hookId, midRetryDeliveryId),
+      ).rejects.toThrow(/webhook is disabled/i);
+      expect(fetchMock).not.toHaveBeenCalled();
+      await updateWebhook(hookId, { enabled: true });
+      fetchMock.mockResolvedValueOnce(
+        new Response('Delivered After Enabling', { status: 200 }),
       );
-      const recoveredMidRetry = await replayWebhookDelivery(
-        hookId,
-        midRetryDeliveryId,
-      );
+      const recoveredMidRetry = await replayWebhookDelivery(hookId, midRetryDeliveryId);
       expect(recoveredMidRetry).toMatchObject({
         id: midRetryDeliveryId,
         status: 'delivered',
@@ -3022,6 +2987,20 @@ describe('Webhooks', () => {
       const afterPing = getWebhooks().find((h) => h.id === hookId)!;
       expect(afterPing.retryable_failed_count).toBe(1);
       expect(afterPing.last_error).toBe('HTTP 401: Unauthorized');
+
+      await updateWebhook(hookId, { enabled: false });
+      fetchMock.mockClear();
+      const disabledBatchResult = await retryFailedWebhookDeliveries(hookId);
+      expect(disabledBatchResult).toEqual({
+        ok: false,
+        retried: 0,
+        delivered: 0,
+        retrying: 0,
+        failed: 1,
+        error: 'Webhook is disabled. Enable it before retrying failed deliveries.',
+      });
+      expect(fetchMock).not.toHaveBeenCalled();
+      await updateWebhook(hookId, { enabled: true });
 
       // Retry all failed items succeeds and clears last_error
       fetchMock.mockResolvedValueOnce(

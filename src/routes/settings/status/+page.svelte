@@ -122,6 +122,15 @@
         last_http_status?: number | null;
         redirected_from_url?: string | null;
       }>;
+      unreadableCredentialFeeds?: Array<{
+        id: string;
+        title: string;
+        enabled: boolean;
+        poll_suspended_reason: string | null;
+        auth_password_unreadable: boolean;
+        cookie_header_unreadable: boolean;
+        error: string;
+      }>;
       recentErrors?: RecentError[];
     };
   }>();
@@ -129,6 +138,7 @@
   function suspensionBadgeLabel(reason: string): string {
     if (reason === 'gone_410') return 'Retired (410)';
     if (reason === 'auth_redirect') return 'Reauth needed';
+    if (reason === 'credentials_unreadable') return 'Credentials unreadable';
     return 'Auto-paused';
   }
 
@@ -157,7 +167,9 @@
           ? 'Duplicate redirect'
           : feed.poll_suspended_reason === 'auth_redirect'
             ? 'Cross-origin redirect'
-            : `${feed.error_count} failed ${feed.error_count === 1 ? 'attempt' : 'attempts'}`;
+            : feed.poll_suspended_reason === 'credentials_unreadable'
+              ? 'Credentials unreadable'
+              : `${feed.error_count} failed ${feed.error_count === 1 ? 'attempt' : 'attempts'}`;
     return feed.last_error ? `${prefix} · ${feed.last_error}` : prefix;
   }
 
@@ -242,6 +254,69 @@
     {/if}
   </div>
 </div>
+
+{#if pageData.unreadableCredentialFeeds?.length}
+  <h3 class="mb-3 mt-8 text-sm font-semibold text-warning-300">
+    Unreadable feed credentials
+  </h3>
+  <div
+    class="glass-card border p-4 text-xs"
+    style="border-color: color-mix(in oklch, var(--color-warning-500) 24%, transparent);"
+  >
+    <p class="text-surface-200">
+      Stored feed credentials cannot be decrypted with the current
+      <code>APP_SECRET</code>. Outbound feed polls and publisher extractions are
+      blocked for affected feeds until you restore the matching
+      <code>APP_SECRET</code> or replace credentials in feed settings.
+    </p>
+    <ul class="mt-3 divide-y divide-white/10">
+      {#each pageData.unreadableCredentialFeeds as feed (feed.id)}
+        <li class="flex flex-wrap items-center justify-between gap-3 py-2.5">
+          <div class="min-w-0 break-words">
+            <div class="flex flex-wrap items-center gap-2">
+              <a class="text-sm underline" href="/feeds/{feed.id}"
+                >{feed.title || 'Untitled feed'}</a
+              >
+              {#if feed.auth_password_unreadable}
+                <span
+                  class="inline-flex items-center px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider"
+                  style="background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--color-warning-300); border-radius: 2px;"
+                >
+                  Password unreadable
+                </span>
+              {/if}
+              {#if feed.cookie_header_unreadable}
+                <span
+                  class="inline-flex items-center px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider"
+                  style="background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--color-warning-300); border-radius: 2px;"
+                >
+                  Cookie unreadable
+                </span>
+              {/if}
+              {#if !feed.enabled}
+                <span
+                  class="inline-flex items-center px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-surface-300"
+                  style="background: color-mix(in oklch, var(--color-surface-200) 10%, transparent); border-radius: 2px;"
+                >
+                  Paused
+                </span>
+              {/if}
+            </div>
+            {#if feed.error}
+              <p class="mt-0.5 text-warning-300">{feed.error}</p>
+            {/if}
+          </div>
+          <a
+            class="btn preset-tonal px-3 py-1.5 text-xs no-underline"
+            href="/feeds/{feed.id}"
+          >
+            Open settings
+          </a>
+        </li>
+      {/each}
+    </ul>
+  </div>
+{/if}
 
 {#if pageData.failingFeeds?.length}
   <h3 class="mb-3 mt-8 text-sm font-semibold">Failing feeds</h3>

@@ -58,6 +58,13 @@ export class WebhookNotFoundError extends Error {
   }
 }
 
+export class WebhookDisabledError extends Error {
+  constructor(id: string) {
+    super(`Webhook is disabled: ${id}`);
+    this.name = 'WebhookDisabledError';
+  }
+}
+
 export class WebhookDeliveryNotFoundError extends Error {
   constructor(id: string) {
     super(`Webhook delivery not found: ${id}`);
@@ -1361,17 +1368,21 @@ export async function replayWebhookDelivery(
 ): Promise<WebhookDeliverySummary> {
   const db = getDb();
   const hook = db
-    .prepare('SELECT id, url, secret, headers FROM webhooks WHERE id = ?')
+    .prepare('SELECT id, url, secret, headers, enabled FROM webhooks WHERE id = ?')
     .get(webhookId) as
     | {
         id: string;
         url: string;
         secret: string | null;
         headers: string | null;
+        enabled: number;
       }
     | undefined;
   if (!hook) {
     throw new WebhookNotFoundError(webhookId);
+  }
+  if (!hook.enabled) {
+    throw new WebhookDisabledError(webhookId);
   }
 
   const existing = db
@@ -1471,13 +1482,14 @@ export async function retryFailedWebhookDeliveries(
 ): Promise<RetryFailedWebhookDeliveriesResult> {
   const db = getDb();
   const hook = db
-    .prepare('SELECT id, url, secret, headers FROM webhooks WHERE id = ?')
+    .prepare('SELECT id, url, secret, headers, enabled FROM webhooks WHERE id = ?')
     .get(webhookId) as
     | {
         id: string;
         url: string;
         secret: string | null;
         headers: string | null;
+        enabled: number;
       }
     | undefined;
   if (!hook) {
@@ -1494,6 +1506,17 @@ export async function retryFailedWebhookDeliveries(
        ORDER BY created_at ASC, rowid ASC`,
     )
     .all(webhookId) as Array<{ id: string; event_type: string }>;
+
+  if (!hook.enabled) {
+    return {
+      ok: false,
+      retried: 0,
+      delivered: 0,
+      retrying: 0,
+      failed: failedRows.length,
+      error: 'Webhook is disabled. Enable it before retrying failed deliveries.',
+    };
+  }
 
   const unreadableError = getUnreadableCredentialError(hook);
   if (unreadableError) {

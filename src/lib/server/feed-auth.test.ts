@@ -1,7 +1,10 @@
+import crypto from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import {
   buildBasicAuthorizationHeader,
+  buildFeedAuthCacheFingerprint,
   buildPublisherArticleRequestOptions,
+  buildStoredFeedCrawlAuthFingerprint,
   extractFeedUrlCredentials,
   MAX_FEED_AUTH_PASSWORD_LENGTH,
   MAX_FEED_AUTH_USERNAME_LENGTH,
@@ -19,6 +22,68 @@ import {
 } from './feed-auth';
 
 describe('feed-auth encryption, URL extraction, validation, and redaction', () => {
+  it('keys preview and crawl credential fingerprints with APP_SECRET', () => {
+    const previousSecret = process.env.APP_SECRET;
+    const secretA = 'a'.repeat(32);
+    const secretB = 'b'.repeat(32);
+    try {
+      process.env.APP_SECRET = secretA;
+      const authorization = 'Bearer private-feed-token';
+      const cookie = 'sid=private-session';
+      const userAgent = 'FeedBot/1.0';
+      const previewFingerprint = buildFeedAuthCacheFingerprint({
+        authorization,
+        cookie,
+        userAgent,
+      });
+      expect(previewFingerprint).toBe(
+        crypto
+          .createHmac('sha256', secretA)
+          .update(`${authorization}\u0000${cookie}\u0000${userAgent}`, 'utf8')
+          .digest('hex'),
+      );
+      expect(previewFingerprint).not.toBe(
+        crypto
+          .createHash('sha256')
+          .update(`${authorization}\u0000${cookie}\u0000${userAgent}`, 'utf8')
+          .digest('hex'),
+      );
+
+      const crawlFingerprint = buildStoredFeedCrawlAuthFingerprint({
+        url: 'https://member.example.com/rss.xml',
+        auth_username: 'reader',
+        auth_password: protectFeedSecret('private-password'),
+        cookie_header: protectFeedSecret(cookie),
+      });
+      const crawlAuthorization = buildBasicAuthorizationHeader(
+        'reader',
+        'private-password',
+      )!;
+      expect(crawlFingerprint).toBe(
+        crypto
+          .createHmac('sha256', secretA)
+          .update(`${crawlAuthorization}\u0000${cookie}`, 'utf8')
+          .digest('hex'),
+      );
+
+      process.env.APP_SECRET = secretB;
+      expect(
+        buildFeedAuthCacheFingerprint({ authorization, cookie, userAgent }),
+      ).not.toBe(previewFingerprint);
+      expect(
+        buildStoredFeedCrawlAuthFingerprint({
+          url: 'https://member.example.com/rss.xml',
+          auth_username: 'reader',
+          auth_password: protectFeedSecret('private-password'),
+          cookie_header: protectFeedSecret(cookie),
+        }),
+      ).not.toBe(crawlFingerprint);
+    } finally {
+      if (previousSecret === undefined) delete process.env.APP_SECRET;
+      else process.env.APP_SECRET = previousSecret;
+    }
+  });
+
   it('encrypts non-empty secrets with v1 prefix and decrypts round-trip', () => {
     expect(protectFeedSecret('')).toBe('');
     expect(protectFeedSecret(null)).toBe('');
@@ -201,12 +266,63 @@ describe('feed-auth encryption, URL extraction, validation, and redaction', () =
       url: 'https://example.com/rss',
       auth_username: 'alice',
       has_auth_password: true,
+      auth_password_unreadable: false,
       has_cookie_header: true,
+      cookie_header_unreadable: false,
       user_agent: 'CustomUA/1.0',
     });
     expect('auth_password' in redacted).toBe(false);
     expect('cookie_header' in redacted).toBe(false);
     expect(JSON.stringify(redacted)).not.toContain('top-secret');
     expect(JSON.stringify(redacted)).not.toContain('v1:');
+  });
+
+  it('reports unreadable secret flags and blocks publisher options when APP_SECRET mismatches stored ciphertext', () => {
+    const encryptedPass = protectFeedSecret('secret-basic-pass');
+    const encryptedCookie = protectFeedSecret('session=secret-cookie');
+    const previousSecret = process.env.APP_SECRET;
+    try {
+      process.env.APP_SECRET = 'mismatched-secret-key-at-least-32-chars!!';
+      const redacted = redactFeedSecrets({
+        id: 'feed-unreadable',
+        url: 'https://member.example.com/rss.xml',
+        auth_username: 'alice',
+        auth_password: encryptedPass,
+        cookie_header: encryptedCookie,
+        user_agent: 'CustomUA/1.0',
+      });
+      expect(redacted).toEqual({
+        id: 'feed-unreadable',
+        url: 'https://member.example.com/rss.xml',
+        auth_username: 'alice',
+        has_auth_password: false,
+        auth_password_unreadable: true,
+        has_cookie_header: false,
+        cookie_header_unreadable: true,
+        user_agent: 'CustomUA/1.0',
+      });
+      expect(JSON.stringify(redacted)).not.toContain('secret-basic-pass');
+      expect(JSON.stringify(redacted)).not.toContain('secret-cookie');
+      expect(JSON.stringify(redacted)).not.toContain('v1:');
+
+      expect(() =>
+        buildPublisherArticleRequestOptions(
+          {
+            url: 'https://member.example.com/rss.xml',
+            auth_username: 'alice',
+            auth_password: encryptedPass,
+            cookie_header: encryptedCookie,
+            user_agent: 'CustomUA/1.0',
+          },
+          'https://member.example.com/posts/1',
+        ),
+      ).toThrow(/unreadable/i);
+    } finally {
+      if (previousSecret === undefined) {
+        delete process.env.APP_SECRET;
+      } else {
+        process.env.APP_SECRET = previousSecret;
+      }
+    }
   });
 });

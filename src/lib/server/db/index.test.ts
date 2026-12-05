@@ -42,7 +42,7 @@ function createDockerExecHarness(
   directory: string,
   liveContainerDbPath: string,
 ): {
-  run: (backupDb?: string) => string;
+  run: (backupDb?: string, options?: { containerAppSecret?: string }) => string;
   readInvocations: () => RecordedDockerExec[];
 } {
   const binDir = join(directory, 'mock-docker-bin');
@@ -64,9 +64,13 @@ if (args[0] !== 'exec') {
 
 // Simulate docker exec env isolation: host env vars (like BACKUP_DB) are NOT
 // inherited inside the container unless passed explicitly via -e / --env.
+// MOCK_CONTAINER_APP_SECRET models the container's own startup APP_SECRET.
 const containerEnv = {
   PATH: process.env.PATH ?? '',
   HOME: process.env.HOME ?? '',
+  ...(process.env.MOCK_CONTAINER_APP_SECRET !== undefined
+    ? { APP_SECRET: process.env.MOCK_CONTAINER_APP_SECRET }
+    : {}),
 };
 const envFlags = [];
 
@@ -162,12 +166,20 @@ process.exit(result.status ?? 1);
 
   const verifyCmd = extractVerificationShellCommand();
   return {
-    run(backupDb?: string): string {
+    run(backupDb?: string, options?: { containerAppSecret?: string }): string {
+      const defaultSecret =
+        process.env.APP_SECRET && process.env.APP_SECRET.length >= 32
+          ? process.env.APP_SECRET
+          : 'ci-only-test-key-not-for-production';
       const hostEnv: NodeJS.ProcessEnv = {
         ...process.env,
         PATH: `${binDir}:${process.env.PATH ?? ''}`,
         MOCK_DOCKER_LOG: logPath,
         MOCK_CONTAINER_LIVE_DB: liveContainerDbPath,
+        MOCK_CONTAINER_APP_SECRET:
+          options?.containerAppSecret !== undefined
+            ? options.containerAppSecret
+            : defaultSecret,
       };
       if (backupDb === undefined) {
         delete hostEnv.BACKUP_DB;
@@ -699,6 +711,160 @@ describe('Database initialization', () => {
       expect(() => dockerHarness.run(unstrippedTitlePath)).toThrow(
         /article_search stripped text mismatch/,
       );
+      // 5) Verify read-only credential decryption checks across feed, webhook,
+      // and AI provider secrets on a 0555 snapshot directory.
+      const backupSecret = 'backup-verification-secret-key-32chars!!';
+      const wrongSecret = 'mismatched-restore-secret-key-32chars!!';
+      const prevAppSecret = process.env.APP_SECRET;
+      const { encrypt } = await import('../ai/crypto');
+      const { protectFeedSecret } = await import('../feed-auth');
+
+      const makeCredentialSnapshot = (
+        name: string,
+        mutate?: (credDb: InstanceType<typeof Database>) => void,
+      ) => {
+        const snapDir = join(directory, `ro-${name}`);
+        mkdirSync(snapDir);
+        const workPath = join(directory, `work-${name}.db`);
+        copyFileSync(stagedPath, workPath);
+        const credDb = new Database(workPath);
+        try {
+          registerDbFunctions(credDb);
+          process.env.APP_SECRET = backupSecret;
+          const encryptedFeedPass = protectFeedSecret('feed-basic-pass');
+          const encryptedFeedCookie = protectFeedSecret('sid=member-cookie');
+          const webhookSig = encrypt('webhook-hmac-secret');
+          const webhookHdrs = encrypt(
+            JSON.stringify({ Authorization: 'Bearer hook-token' }),
+          );
+          const aiKey = encrypt('sk-live-provider-key');
+          const nowTs = Date.now();
+
+          credDb
+            .prepare(
+              'UPDATE feeds SET auth_username = ?, auth_password = ?, cookie_header = ? WHERE id = ?',
+            )
+            .run(
+              'member-user',
+              encryptedFeedPass,
+              encryptedFeedCookie,
+              'backup-feed',
+            );
+          credDb
+            .prepare(
+              `INSERT INTO webhooks (id, name, url, secret, preset, headers, events, enabled, created_at, updated_at)
+               VALUES (?, ?, ?, ?, 'json', ?, '["article.saved"]', 1, ?, ?)`,
+            )
+            .run(
+              'backup-hook',
+              'Backup Hook',
+              'https://hooks.example.com/ingest',
+              `v1:${webhookSig.nonce}:${webhookSig.encrypted}`,
+              `v1:${webhookHdrs.nonce}:${webhookHdrs.encrypted}`,
+              nowTs,
+              nowTs,
+            );
+          credDb
+            .prepare(
+              `INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at)
+               VALUES (?, 'openai', 'gpt-4o-mini', ?, ?, 1, ?, ?)`,
+            )
+            .run('backup-ai', aiKey.encrypted, aiKey.nonce, nowTs, nowTs);
+          mutate?.(credDb);
+          expect(credDb.pragma('journal_mode = DELETE', { simple: true })).toBe(
+            'delete',
+          );
+        } finally {
+          if (prevAppSecret === undefined) {
+            delete process.env.APP_SECRET;
+          } else {
+            process.env.APP_SECRET = prevAppSecret;
+          }
+          credDb.close();
+        }
+        const roSnapPath = join(snapDir, 'backup.db');
+        copyFileSync(workPath, roSnapPath);
+        chmodSync(snapDir, 0o555);
+        return { snapDir, roSnapPath };
+      };
+
+      const allValidSnap = makeCredentialSnapshot('all-valid');
+      const badFeedSnap = makeCredentialSnapshot('bad-feed', (credDb) => {
+        process.env.APP_SECRET = wrongSecret;
+        credDb
+          .prepare('UPDATE feeds SET cookie_header = ? WHERE id = ?')
+          .run(protectFeedSecret('sid=wrong-key-cookie'), 'backup-feed');
+      });
+      const badWebhookSnap = makeCredentialSnapshot('bad-webhook', (credDb) => {
+        process.env.APP_SECRET = wrongSecret;
+        const badHook = encrypt('wrong-key-webhook-secret');
+        credDb
+          .prepare('UPDATE webhooks SET secret = ? WHERE id = ?')
+          .run(`v1:${badHook.nonce}:${badHook.encrypted}`, 'backup-hook');
+      });
+      const badAiSnap = makeCredentialSnapshot('bad-ai', (credDb) => {
+        process.env.APP_SECRET = wrongSecret;
+        const badAi = encrypt('sk-wrong-key');
+        credDb
+          .prepare(
+            'UPDATE provider_configs SET api_key_encrypted = ?, api_key_nonce = ? WHERE id = ?',
+          )
+          .run(badAi.encrypted, badAi.nonce, 'backup-ai');
+      });
+
+      try {
+        const validCredOut = dockerHarness.run(allValidSnap.roSnapPath, {
+          containerAppSecret: backupSecret,
+        });
+        expect(validCredOut).toContain("integrity: 'ok'");
+        expect(validCredOut).toContain('feeds: 2');
+        expect(validCredOut).toContain('webhooks: 2');
+        expect(validCredOut).toContain('aiProviders: 1');
+        expect(readdirSync(allValidSnap.snapDir)).toEqual(['backup.db']);
+
+        expect(() =>
+          dockerHarness.run(allValidSnap.roSnapPath, {
+            containerAppSecret: '',
+          }),
+        ).toThrow(/APP_SECRET must be set/);
+        expect(readdirSync(allValidSnap.snapDir)).toEqual(['backup.db']);
+
+        expect(() =>
+          dockerHarness.run(badFeedSnap.roSnapPath, {
+            containerAppSecret: backupSecret,
+          }),
+        ).toThrow(
+          /Credential decryption failed for feed:backup-feed:cookie_header/,
+        );
+        expect(readdirSync(badFeedSnap.snapDir)).toEqual(['backup.db']);
+
+        expect(() =>
+          dockerHarness.run(badWebhookSnap.roSnapPath, {
+            containerAppSecret: backupSecret,
+          }),
+        ).toThrow(
+          /Credential decryption failed for webhook:backup-hook:secret/,
+        );
+        expect(readdirSync(badWebhookSnap.snapDir)).toEqual(['backup.db']);
+
+        expect(() =>
+          dockerHarness.run(badAiSnap.roSnapPath, {
+            containerAppSecret: backupSecret,
+          }),
+        ).toThrow(
+          /Credential decryption failed for provider_config:backup-ai:openai/,
+        );
+        expect(readdirSync(badAiSnap.snapDir)).toEqual(['backup.db']);
+      } finally {
+        for (const snap of [
+          allValidSnap,
+          badFeedSnap,
+          badWebhookSnap,
+          badAiSnap,
+        ]) {
+          chmodSync(snap.snapDir, 0o755);
+        }
+      }
     } finally {
       chmodSync(readonlyDir, 0o755);
       rmSync(directory, { recursive: true, force: true });
@@ -3672,7 +3838,9 @@ describe('Database initialization', () => {
       expect(redactFeedSecrets(storedAfterWrite)).toEqual({
         auth_username: 'upgraded-reader',
         has_auth_password: true,
+        auth_password_unreadable: false,
         has_cookie_header: true,
+        cookie_header_unreadable: false,
         user_agent: 'UpgradedAgent/1.0',
       });
 

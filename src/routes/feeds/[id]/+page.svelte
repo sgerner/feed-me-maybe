@@ -91,7 +91,9 @@
     css_selector?: string | null;
     auth_username?: string | null;
     has_auth_password?: boolean;
+    auth_password_unreadable?: boolean;
     has_cookie_header?: boolean;
+    cookie_header_unreadable?: boolean;
     user_agent?: string | null;
     remove_selector?: string | null;
     source_type?: string | null;
@@ -190,9 +192,11 @@
     Boolean(
       authUsername.trim() ||
       authPassword.length > 0 ||
-      (feed.has_auth_password && !clearAuthPassword) ||
+      ((feed.has_auth_password || feed.auth_password_unreadable) &&
+        !clearAuthPassword) ||
       cookieHeader.trim().length > 0 ||
-      (feed.has_cookie_header && !clearCookieHeader),
+      ((feed.has_cookie_header || feed.cookie_header_unreadable) &&
+        !clearCookieHeader),
     ),
   );
 
@@ -1483,7 +1487,7 @@
         {/if}
       {/if}
 
-      {#if !feed.enabled || feed.poll_suspended_reason || feed.redirected_from_url || feed.use_proxy || feed.fetch_full_text || feed.auth_username || feed.has_auth_password || feed.has_cookie_header || feed.user_agent || pageData.showHiddenContent}
+      {#if !feed.enabled || feed.poll_suspended_reason || feed.redirected_from_url || feed.use_proxy || feed.fetch_full_text || feed.auth_username || feed.has_auth_password || feed.auth_password_unreadable || feed.has_cookie_header || feed.cookie_header_unreadable || feed.user_agent || pageData.showHiddenContent}
         <div class="mt-3 flex flex-wrap items-center gap-2">
           {#if !feed.enabled}
             <span
@@ -1502,6 +1506,12 @@
               class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
               style="background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--color-warning-300); border-radius: 2px;"
               >Reauth needed</span
+            >
+          {:else if feed.poll_suspended_reason === 'credentials_unreadable'}
+            <span
+              class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
+              style="background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--color-warning-300); border-radius: 2px;"
+              >Credentials unreadable</span
             >
           {:else if feed.poll_suspended_reason}
             <span
@@ -1532,14 +1542,26 @@
               >Full Text</span
             >
           {/if}
-          {#if feed.auth_username || feed.has_auth_password}
+          {#if feed.auth_password_unreadable}
+            <span
+              class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
+              style="background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--color-warning-300); border-radius: 2px;"
+              >Password unreadable</span
+            >
+          {:else if feed.auth_username || feed.has_auth_password}
             <span
               class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
               style="background: color-mix(in oklch, var(--color-primary-500) 14%, transparent); color: var(--color-primary-300); border-radius: 2px;"
               >Basic Auth</span
             >
           {/if}
-          {#if feed.has_cookie_header}
+          {#if feed.cookie_header_unreadable}
+            <span
+              class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
+              style="background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--color-warning-300); border-radius: 2px;"
+              >Cookie unreadable</span
+            >
+          {:else if feed.has_cookie_header}
             <span
               class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
               style="background: color-mix(in oklch, var(--color-secondary-500) 14%, transparent); color: var(--color-secondary-300); border-radius: 2px;"
@@ -2286,7 +2308,7 @@
                 >
                   HTTP Basic Auth Password
                 </label>
-                {#if feed.has_auth_password}
+                {#if feed.has_auth_password || feed.auth_password_unreadable}
                   <div class="flex items-center gap-2">
                     {#if clearAuthPassword}
                       <span
@@ -2306,7 +2328,30 @@
                         onkeydown={(event) =>
                           guardAriaDisabledKeydown(event, saving)}
                       >
-                        Keep saved
+                        {feed.auth_password_unreadable
+                          ? 'Undo clear'
+                          : 'Keep saved'}
+                      </button>
+                    {:else if feed.auth_password_unreadable}
+                      <span
+                        class="rounded-sm px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider"
+                        style="background: color-mix(in oklch, var(--color-warning-500) 15%, transparent); color: var(--color-warning-300);"
+                      >
+                        Password unreadable
+                      </span>
+                      <button
+                        type="button"
+                        class="text-xs font-medium text-error-300 underline underline-offset-2 hover:text-error-200"
+                        aria-disabled={saving}
+                        onclick={(event) => {
+                          if (guardAriaDisabledClick(event, saving)) return;
+                          clearAuthPassword = true;
+                          authPassword = '';
+                        }}
+                        onkeydown={(event) =>
+                          guardAriaDisabledKeydown(event, saving)}
+                      >
+                        Clear password
                       </button>
                     {:else}
                       <span
@@ -2349,9 +2394,11 @@
                 }}
                 placeholder={clearAuthPassword
                   ? 'Password will be removed on save'
-                  : feed.has_auth_password
-                    ? 'Leave blank to keep saved password'
-                    : 'Optional password'}
+                  : feed.auth_password_unreadable
+                    ? 'Enter a new password to replace unreadable password'
+                    : feed.has_auth_password
+                      ? 'Leave blank to keep saved password'
+                      : 'Optional password'}
                 readonly={saving}
                 aria-disabled={saving ? 'true' : undefined}
                 aria-invalid={saveErrorField === 'auth_password'
@@ -2374,7 +2421,7 @@
                 >
                   Cookie Header
                 </label>
-                {#if feed.has_cookie_header}
+                {#if feed.has_cookie_header || feed.cookie_header_unreadable}
                   <div class="flex items-center gap-2">
                     {#if clearCookieHeader}
                       <span
@@ -2394,7 +2441,30 @@
                         onkeydown={(event) =>
                           guardAriaDisabledKeydown(event, saving)}
                       >
-                        Keep saved
+                        {feed.cookie_header_unreadable
+                          ? 'Undo clear'
+                          : 'Keep saved'}
+                      </button>
+                    {:else if feed.cookie_header_unreadable}
+                      <span
+                        class="rounded-sm px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider"
+                        style="background: color-mix(in oklch, var(--color-warning-500) 15%, transparent); color: var(--color-warning-300);"
+                      >
+                        Cookie unreadable
+                      </span>
+                      <button
+                        type="button"
+                        class="text-xs font-medium text-error-300 underline underline-offset-2 hover:text-error-200"
+                        aria-disabled={saving}
+                        onclick={(event) => {
+                          if (guardAriaDisabledClick(event, saving)) return;
+                          clearCookieHeader = true;
+                          cookieHeader = '';
+                        }}
+                        onkeydown={(event) =>
+                          guardAriaDisabledKeydown(event, saving)}
+                      >
+                        Clear cookie
                       </button>
                     {:else}
                       <span
@@ -2437,9 +2507,11 @@
                 }}
                 placeholder={clearCookieHeader
                   ? 'Cookie will be removed on save'
-                  : feed.has_cookie_header
-                    ? 'Leave blank to keep saved cookie'
-                    : 'e.g., session=...; tier=subscriber'}
+                  : feed.cookie_header_unreadable
+                    ? 'Enter a new cookie to replace unreadable cookie'
+                    : feed.has_cookie_header
+                      ? 'Leave blank to keep saved cookie'
+                      : 'e.g., session=...; tier=subscriber'}
                 readonly={saving}
                 aria-disabled={saving ? 'true' : undefined}
                 aria-invalid={saveErrorField === 'cookie_header'

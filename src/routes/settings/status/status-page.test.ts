@@ -600,4 +600,107 @@ describe('settings status page load', () => {
       ],
     });
   });
+
+  it('reports unreadableCredentialFeeds under mismatched APP_SECRET without leaking secrets and renders warning badges on /settings/status', async () => {
+    const originalSecret = process.env.APP_SECRET;
+    process.env.APP_SECRET =
+      'status-page-secret-alpha-at-least-thirty-two-chars!';
+    const { protectFeedSecret } = await import('#lib/server/feed-auth.ts');
+    const { render } = await import('svelte/server');
+    const { default: StatusPage } = await import('./+page.svelte');
+
+    try {
+      const encPw = protectFeedSecret('status-secret-pw');
+      const encCookie = protectFeedSecret('sid=status-secret-cookie');
+      process.env.APP_SECRET =
+        'status-page-secret-bravo-at-least-thirty-two-chars!';
+
+      mockGetDb.mockReturnValue({
+        prepare: vi.fn((sql: string) => ({
+          get: vi.fn(() => {
+            if (sql.includes('FROM feeds')) return { c: 1 };
+            if (sql.includes('COUNT(jev_score)')) {
+              return { total: 0, scored: 0, missing: 0 };
+            }
+            if (sql.includes('FROM articles')) return { c: 0 };
+            if (sql.includes("status = 'queued'")) return { c: 0 };
+            return undefined;
+          }),
+          all: vi.fn(() => {
+            if (
+              sql.includes('auth_password') &&
+              sql.includes('cookie_header')
+            ) {
+              return [
+                {
+                  id: 'feed-unreadable-status',
+                  title: 'Private Status Feed',
+                  url: 'https://private.example/rss',
+                  enabled: 1,
+                  poll_suspended_reason: 'credentials_unreadable',
+                  auth_password: encPw,
+                  cookie_header: encCookie,
+                },
+              ];
+            }
+            if (
+              sql.includes('FROM feeds') &&
+              sql.includes("COALESCE(poll_suspended_reason, '') != ''")
+            ) {
+              return [
+                {
+                  id: 'feed-unreadable-status',
+                  title: 'Private Status Feed',
+                  url: 'https://private.example/rss',
+                  last_error:
+                    'Stored feed credentials cannot be decrypted with current APP_SECRET',
+                  error_count: 0,
+                  poll_suspended_reason: 'credentials_unreadable',
+                  last_http_status: null,
+                  redirected_from_url: null,
+                },
+              ];
+            }
+            return [];
+          }),
+        })),
+      });
+      mockIsJevConfigured.mockReturnValue(false);
+      mockIsRankingProviderConfigured.mockReturnValue(false);
+      mockIsSubqConfigured.mockReturnValue(false);
+      mockGetRankingProvider.mockReturnValue('none');
+
+      const result = (await load(eventWithSession('user-session'))) as Exclude<
+        Awaited<ReturnType<typeof load>>,
+        void
+      > &
+        import('svelte').ComponentProps<typeof StatusPage>['data'];
+      expect(result.unreadableCredentialFeeds).toEqual([
+        {
+          id: 'feed-unreadable-status',
+          title: 'Private Status Feed',
+          enabled: true,
+          poll_suspended_reason: 'credentials_unreadable',
+          auth_password_unreadable: true,
+          cookie_header_unreadable: true,
+          error:
+            'Feed Basic Auth password is unreadable. Restore APP_SECRET or replace the password.',
+        },
+      ]);
+      expect(JSON.stringify(result)).not.toContain(encPw);
+      expect(JSON.stringify(result)).not.toContain('status-secret-pw');
+
+      const rendered = render(StatusPage, { props: { data: result } });
+      expect(rendered.body).toContain('Unreadable feed credentials');
+      expect(rendered.body).toContain('Private Status Feed');
+      expect(rendered.body).toContain('Password unreadable');
+      expect(rendered.body).toContain('Cookie unreadable');
+      expect(rendered.body).toContain('Credentials unreadable');
+      expect(rendered.body).not.toContain(encPw);
+      expect(rendered.body).not.toContain('status-secret-pw');
+    } finally {
+      if (originalSecret === undefined) delete process.env.APP_SECRET;
+      else process.env.APP_SECRET = originalSecret;
+    }
+  });
 });

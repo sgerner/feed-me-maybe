@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { decrypt, encrypt } from '#lib/server/ai/crypto.ts';
+import { readPrivateEnv } from '#lib/server/env.ts';
 
 const ENCRYPTED_SECRET_PREFIX = 'v1:';
 
@@ -14,6 +15,12 @@ export const MAX_FEED_AUTH_PASSWORD_LENGTH = 512;
 export const MAX_FEED_USER_AGENT_LENGTH = 512;
 export const MAX_FEED_COOKIE_HEADER_LENGTH = 4096;
 
+export const UNREADABLE_FEED_PASSWORD_ERROR =
+  'Feed Basic Auth password is unreadable. Restore APP_SECRET or replace the password.';
+export const UNREADABLE_FEED_COOKIE_ERROR =
+  'Feed Cookie header is unreadable. Restore APP_SECRET or replace the cookie.';
+export const CREDENTIALS_UNREADABLE_SUSPENDED_REASON = 'credentials_unreadable';
+
 export type FeedAuthField =
   'auth_username' | 'auth_password' | 'cookie_header' | 'user_agent';
 
@@ -27,6 +34,20 @@ export type FeedStoredAuthRow = {
   auth_password?: string | null;
   cookie_header?: string | null;
   user_agent?: string | null;
+  poll_suspended_reason?: string | null;
+};
+
+export type FeedSecretReadability = {
+  hasAuthPassword: boolean;
+  authPasswordUnreadable: boolean;
+  hasCookieHeader: boolean;
+  cookieHeaderUnreadable: boolean;
+  hasAnyStoredSecret: boolean;
+  hasUnreadableSecret: boolean;
+  unreadableField: 'auth_password' | 'cookie_header' | null;
+  unreadableError: string | null;
+  authPassword: string;
+  cookieHeader: string;
 };
 
 export type ResolvedFeedOutboundHeaders = {
@@ -42,6 +63,16 @@ export type PublisherArticleAuthOptions = {
   cookie?: string;
   userAgent?: string;
 };
+
+function buildFeedAuthFingerprint(value: string): string {
+  const appSecret = readPrivateEnv('APP_SECRET');
+  if (!appSecret || appSecret.length < 32) {
+    throw new Error(
+      'APP_SECRET must be set to a random value of at least 32 characters before storing encrypted credentials.',
+    );
+  }
+  return crypto.createHmac('sha256', appSecret).update(value, 'utf8').digest('hex');
+}
 
 function safeDecodeUrlComponent(value: string): string {
   if (!value) return '';
@@ -67,6 +98,76 @@ export function revealFeedSecret(stored: string | undefined | null): string {
     stored.slice(separator + 1),
     stored.slice(ENCRYPTED_SECRET_PREFIX.length, separator),
   );
+}
+
+export function isFeedSecretUnreadable(stored: unknown): boolean {
+  if (typeof stored !== 'string' || !stored) return false;
+  return revealFeedSecret(stored).length === 0;
+}
+
+export function inspectStoredFeedSecrets(
+  row:
+    | Pick<FeedStoredAuthRow, 'auth_password' | 'cookie_header'>
+    | null
+    | undefined,
+): FeedSecretReadability {
+  const rawPassword =
+    typeof row?.auth_password === 'string' ? row.auth_password : '';
+  const authPassword = revealFeedSecret(rawPassword);
+  const authPasswordUnreadable = Boolean(rawPassword && !authPassword);
+  const hasAuthPassword = Boolean(authPassword);
+
+  const rawCookie =
+    typeof row?.cookie_header === 'string' ? row.cookie_header : '';
+  const cookieHeader = revealFeedSecret(rawCookie);
+  const cookieHeaderUnreadable = Boolean(rawCookie && !cookieHeader);
+  const hasCookieHeader = Boolean(cookieHeader.trim());
+
+  const hasAnyStoredSecret = Boolean(rawPassword || rawCookie);
+  const hasUnreadableSecret = authPasswordUnreadable || cookieHeaderUnreadable;
+  const unreadableField = authPasswordUnreadable
+    ? 'auth_password'
+    : cookieHeaderUnreadable
+      ? 'cookie_header'
+      : null;
+  const unreadableError = authPasswordUnreadable
+    ? UNREADABLE_FEED_PASSWORD_ERROR
+    : cookieHeaderUnreadable
+      ? UNREADABLE_FEED_COOKIE_ERROR
+      : null;
+
+  return {
+    hasAuthPassword,
+    authPasswordUnreadable,
+    hasCookieHeader,
+    cookieHeaderUnreadable,
+    hasAnyStoredSecret,
+    hasUnreadableSecret,
+    unreadableField,
+    unreadableError,
+    authPassword,
+    cookieHeader,
+  };
+}
+
+export function hasStoredSensitiveFeedCredentials(
+  row:
+    | Pick<
+        FeedStoredAuthRow,
+        'auth_username' | 'auth_password' | 'cookie_header'
+      >
+    | null
+    | undefined,
+): boolean {
+  if (!row) return false;
+  const hasUsername =
+    typeof row.auth_username === 'string' &&
+    row.auth_username.trim().length > 0;
+  const hasPassword =
+    typeof row.auth_password === 'string' && row.auth_password.length > 0;
+  const hasCookie =
+    typeof row.cookie_header === 'string' && row.cookie_header.length > 0;
+  return hasUsername || hasPassword || hasCookie;
 }
 
 export function extractFeedUrlCredentials(rawUrl: string): {
@@ -297,22 +398,14 @@ export function resolveStoredFeedOutboundHeaders(
   row: FeedStoredAuthRow,
   options: { strictSecretRead?: boolean } = {},
 ): ResolvedFeedOutboundHeaders {
-  const authPassword = revealFeedSecret(row.auth_password);
-  if (options.strictSecretRead && row.auth_password && !authPassword) {
-    throw new Error(
-      'Feed Basic Auth password is unreadable. Restore APP_SECRET or replace the password.',
-    );
-  }
-  const cookieHeader = revealFeedSecret(row.cookie_header);
-  if (options.strictSecretRead && row.cookie_header && !cookieHeader) {
-    throw new Error(
-      'Feed Cookie header is unreadable. Restore APP_SECRET or replace the cookie.',
-    );
+  const inspected = inspectStoredFeedSecrets(row);
+  if (options.strictSecretRead && inspected.unreadableError) {
+    throw new Error(inspected.unreadableError);
   }
   return resolvePlainFeedOutboundHeaders({
     authUsername: row.auth_username,
-    authPassword,
-    cookieHeader,
+    authPassword: inspected.authPassword,
+    cookieHeader: inspected.cookieHeader,
     userAgent: row.user_agent,
   });
 }
@@ -344,10 +437,14 @@ export function buildPublisherArticleRequestOptions(
   feedRow: FeedStoredAuthRow,
   targetUrl: string,
 ): PublisherArticleAuthOptions | undefined {
-  const resolved = resolveStoredFeedOutboundHeaders(feedRow);
+  const resolved = resolveStoredFeedOutboundHeaders(feedRow, {
+    strictSecretRead: true,
+  });
   const feedOrigin = getHttpOrigin(feedRow.url);
   const sameOrigin = Boolean(
-    feedOrigin && getHttpOrigin(targetUrl) === feedOrigin,
+    feedOrigin &&
+    feedRow.poll_suspended_reason !== 'auth_redirect' &&
+    getHttpOrigin(targetUrl) === feedOrigin,
   );
   const authorization = sameOrigin ? resolved.authorization : undefined;
   const cookie = sameOrigin ? resolved.cookie : undefined;
@@ -415,10 +512,29 @@ export function buildFeedAuthCacheFingerprint(input?: {
   if (!authorization && !cookie && !userAgent) {
     return '';
   }
-  return crypto
-    .createHash('sha256')
-    .update(`${authorization}\u0000${cookie}\u0000${userAgent}`, 'utf8')
-    .digest('hex');
+  return buildFeedAuthFingerprint(
+    `${authorization}\u0000${cookie}\u0000${userAgent}`,
+  );
+}
+
+export function buildStoredFeedCrawlAuthFingerprint(
+  row: FeedStoredAuthRow | null | undefined,
+): string {
+  if (!row || row.poll_suspended_reason === 'auth_redirect') {
+    return '';
+  }
+  const inspected = inspectStoredFeedSecrets(row);
+  if (inspected.hasUnreadableSecret) {
+    return '';
+  }
+  const authorization =
+    buildBasicAuthorizationHeader(row.auth_username, inspected.authPassword) ??
+    '';
+  const cookie = inspected.cookieHeader.trim();
+  if (!authorization && !cookie) {
+    return '';
+  }
+  return buildFeedAuthFingerprint(`${authorization}\u0000${cookie}`);
 }
 
 export function redactFeedSecrets<
@@ -430,12 +546,20 @@ export function redactFeedSecrets<
   row: T,
 ): Omit<T, 'auth_password' | 'cookie_header'> & {
   has_auth_password: boolean;
+  auth_password_unreadable: boolean;
   has_cookie_header: boolean;
+  cookie_header_unreadable: boolean;
 } {
   const { auth_password, cookie_header, ...rest } = row;
+  const inspected = inspectStoredFeedSecrets({
+    auth_password: typeof auth_password === 'string' ? auth_password : null,
+    cookie_header: typeof cookie_header === 'string' ? cookie_header : null,
+  });
   return {
     ...rest,
-    has_auth_password: Boolean(auth_password),
-    has_cookie_header: Boolean(cookie_header),
+    has_auth_password: inspected.hasAuthPassword,
+    auth_password_unreadable: inspected.authPasswordUnreadable,
+    has_cookie_header: inspected.hasCookieHeader,
+    cookie_header_unreadable: inspected.cookieHeaderUnreadable,
   };
 }

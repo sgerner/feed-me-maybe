@@ -1,5 +1,6 @@
 import type { PageServerLoad } from './$types';
 import { getDb } from '#lib/server/db/index.ts';
+import { inspectStoredFeedSecrets } from '#lib/server/feed-auth.ts';
 import {
   isJevConfigured,
   isRankingProviderConfigured,
@@ -308,6 +309,36 @@ export const load: PageServerLoad = async ({ locals }) => {
     last_http_status: number | null;
     redirected_from_url: string | null;
   }>;
+  const credentialFeedRows = db
+    .prepare(
+      `SELECT id, title, enabled, poll_suspended_reason, auth_password, cookie_header
+       FROM feeds
+       WHERE COALESCE(auth_password, '') != '' OR COALESCE(cookie_header, '') != ''
+       ORDER BY updated_at DESC, id`,
+    )
+    .all() as Array<{
+    id: string;
+    title: string | null;
+    enabled: number;
+    poll_suspended_reason: string | null;
+    auth_password: string | null;
+    cookie_header: string | null;
+  }>;
+  const unreadableCredentialFeeds = credentialFeedRows.flatMap((row) => {
+    const inspected = inspectStoredFeedSecrets(row);
+    if (!inspected.hasUnreadableSecret) return [];
+    return [
+      {
+        id: row.id,
+        title: row.title || '',
+        enabled: Boolean(row.enabled),
+        poll_suspended_reason: row.poll_suspended_reason || null,
+        auth_password_unreadable: inspected.authPasswordUnreadable,
+        cookie_header_unreadable: inspected.cookieHeaderUnreadable,
+        error: inspected.unreadableError || '',
+      },
+    ];
+  });
   const recentJobs = db
     .prepare(
       `SELECT id, feed_id, status, articles_found, articles_new,
@@ -405,5 +436,6 @@ export const load: PageServerLoad = async ({ locals }) => {
     jev,
     failingFeeds,
     suspendedFeeds,
+    unreadableCredentialFeeds,
   };
 };

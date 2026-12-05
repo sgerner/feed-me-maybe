@@ -69,7 +69,9 @@
     visible_count: number;
     auth_username?: string | null;
     has_auth_password?: boolean;
+    auth_password_unreadable?: boolean;
     has_cookie_header?: boolean;
+    cookie_header_unreadable?: boolean;
     user_agent?: string | null;
     last_published_at?: number | null;
   };
@@ -1262,9 +1264,16 @@
     if (displayStatus === 'paused') return 'Paused';
     if (displayStatus === 'fetching') return 'Syncing';
     if (displayStatus === 'queued') return 'Queued';
-    if (feed.poll_suspended_reason === 'gone_410') return 'Retired (410)';
-    if (feed.poll_suspended_reason === 'auth_redirect') return 'Reauth needed';
-    if (feed.poll_suspended_reason?.trim()) return 'Auto-paused';
+    if (feed.poll_suspended_reason?.trim()) {
+      if (feed.poll_suspended_reason === 'gone_410') return 'Retired (410)';
+      if (feed.poll_suspended_reason === 'auth_redirect') {
+        return 'Reauth needed';
+      }
+      if (feed.poll_suspended_reason === 'credentials_unreadable') {
+        return 'Credentials unreadable';
+      }
+      return 'Auto-paused';
+    }
     switch (displayStatus) {
       case 'error':
         return 'Needs attention';
@@ -1726,6 +1735,25 @@
           )}">{statusLabel(feed)}</span
         >
       </div>
+
+      {#if feed.auth_password_unreadable || feed.cookie_header_unreadable}
+        <div class="mt-2.5 flex flex-wrap items-center gap-1.5">
+          {#if feed.auth_password_unreadable}
+            <span
+              class="inline-flex items-center px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
+              style="background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--color-warning-300); border-radius: 2px;"
+              >Password unreadable</span
+            >
+          {/if}
+          {#if feed.cookie_header_unreadable}
+            <span
+              class="inline-flex items-center px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
+              style="background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--color-warning-300); border-radius: 2px;"
+              >Cookie unreadable</span
+            >
+          {/if}
+        </div>
+      {/if}
 
       <div class="my-3">
         {#if editingCategoryFeedId === feed.id}

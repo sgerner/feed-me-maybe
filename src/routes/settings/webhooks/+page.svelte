@@ -1314,7 +1314,7 @@
                 >
                   {testingId === hook.id ? 'Testing…' : 'Test'}
                 </button>
-                {#if retryableFailedCountFor(hook) > 0}
+                {#if hook.enabled && retryableFailedCountFor(hook) > 0}
                   <button
                     type="button"
                     data-webhook-retry-failed={hook.id}

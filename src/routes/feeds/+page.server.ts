@@ -1,6 +1,7 @@
 import { error } from '@sveltejs/kit';
 import type { PageServerLoad } from './$types';
 import { getDb } from '#lib/server/db/index.ts';
+import { redactFeedSecrets } from '#lib/server/feed-auth.ts';
 import { getAllFeedHealth } from '#lib/server/feed-management.ts';
 
 export const load: PageServerLoad = async ({ locals }) => {
@@ -12,8 +13,7 @@ export const load: PageServerLoad = async ({ locals }) => {
       `
       SELECT f.id, f.url, f.title, f.category, f.icon_url,
              f.enabled, f.auth_username, f.user_agent,
-             CASE WHEN f.auth_password IS NOT NULL AND f.auth_password != '' THEN 1 ELSE 0 END AS has_auth_password,
-             CASE WHEN f.cookie_header IS NOT NULL AND f.cookie_header != '' THEN 1 ELSE 0 END AS has_cookie_header,
+             f.auth_password, f.cookie_header,
              f.error_count, f.poll_suspended_reason, f.last_http_status, f.redirected_from_url, f.last_fetch_status, f.last_fetch_at,
              f.last_error,
              COUNT(CASE WHEN COALESCE(a.read, 0) = 0 AND COALESCE(a.hidden, 0) = 0 AND COALESCE(a.rejected, 0) = 0 AND COALESCE(a.thumbs_down, 0) = 0 THEN 1 END) AS unread_count,
@@ -36,8 +36,8 @@ export const load: PageServerLoad = async ({ locals }) => {
     enabled: number;
     auth_username: string | null;
     user_agent: string | null;
-    has_auth_password: number;
-    has_cookie_header: number;
+    auth_password: string | null;
+    cookie_header: string | null;
     error_count: number;
     poll_suspended_reason: string | null;
     last_http_status: number | null;
@@ -57,6 +57,7 @@ export const load: PageServerLoad = async ({ locals }) => {
 
   return {
     feeds: feeds.map((feed) => {
+      const redacted = redactFeedSecrets(feed);
       const health = healthByFeed.get(feed.id);
       const lastSuccessAt =
         health?.lastSuccessAt ??
@@ -64,11 +65,9 @@ export const load: PageServerLoad = async ({ locals }) => {
           ? (feed.last_fetch_at ?? null)
           : null);
       return {
-        ...feed,
+        ...redacted,
         last_error: health?.lastError ?? feed.last_error,
         last_success_at: lastSuccessAt,
-        has_auth_password: Boolean(feed.has_auth_password),
-        has_cookie_header: Boolean(feed.has_cookie_header),
         health_status: health?.status ?? 'never',
         health_stale: health?.stale ?? false,
         crawl_failure_count: health?.crawlFailureCount ?? 0,

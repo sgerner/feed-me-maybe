@@ -879,6 +879,28 @@ describe('settings webhooks page disclosure and focus management', () => {
     );
   });
 
+  it('does not offer Retry all failed for disabled webhooks', () => {
+    const { target } = renderPage([
+      {
+        id: 'hook-disabled-ui',
+        name: 'Disabled Hook',
+        url: 'https://example.com/hook',
+        preset: 'json',
+        enabled: false,
+        events: ['article.saved'],
+        failed_deliveries_count: 1,
+        retryable_failed_count: 1,
+        paused_deliveries_count: 1,
+        deliveries: [],
+      } as WebhookFixture & Record<string, unknown>,
+    ]);
+
+    expect(target.textContent).not.toContain('Retry all failed');
+    expect(
+      domDocument.querySelector('[data-webhook-retry-failed="hook-disabled-ui"]'),
+    ).toBeNull();
+  });
+
   it('renders retained custom header chips, merges token/header edits, skips validation on hidden incomplete rows when clearing headers, and triggers Retry all failed', async () => {
     const { target } = renderPage([
       {

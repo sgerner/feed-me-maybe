@@ -4,7 +4,11 @@ import {
   normalizeFeedSourceUrl,
 } from '#lib/server/source-url.ts';
 import { getDb } from '#lib/server/db/index.ts';
-import { isSameHttpOrigin } from '#lib/server/feed-auth.ts';
+import {
+  CREDENTIALS_UNREADABLE_SUSPENDED_REASON,
+  inspectStoredFeedSecrets,
+  isSameHttpOrigin,
+} from '#lib/server/feed-auth.ts';
 import { validatePublicUrl } from '#lib/server/network.ts';
 import {
   fetchFeed,
@@ -21,6 +25,7 @@ import {
 import {
   cancelQueuedWorkForClearedArticles,
   enqueueFeedFetch,
+  enqueueUnreadStubCrawlsForFeed,
   isClaimableFeedFetchJob,
   MAX_CONCURRENT_ARTICLE_CRAWLS,
   retryFailedArticleCrawlsForFeed,
@@ -708,6 +713,78 @@ export function dispatchFeedCrawlRetry(
   };
 }
 
+export function recoverFeedsWithRestoredCredentials(
+  options: {
+    feedIds?: string[];
+    now?: number;
+    db?: ReturnType<typeof getDb>;
+  } = {},
+): string[] {
+  const db = options.db ?? getDb();
+  const now = options.now ?? Date.now();
+  const scopedIds = options.feedIds
+    ? Array.from(
+        new Set(options.feedIds.map((id) => id.trim()).filter(Boolean)),
+      )
+    : null;
+  if (scopedIds && scopedIds.length === 0) return [];
+
+  const filterClause = scopedIds
+    ? ` AND id IN (${scopedIds.map(() => '?').join(', ')})`
+    : '';
+  const candidates = db
+    .prepare(
+      `SELECT id, auth_password, cookie_header
+       FROM feeds
+       WHERE enabled = 1
+         AND poll_suspended_reason = ?${filterClause}`,
+    )
+    .all(
+      CREDENTIALS_UNREADABLE_SUSPENDED_REASON,
+      ...(scopedIds ?? []),
+    ) as Array<{
+    id: string;
+    auth_password: string | null;
+    cookie_header: string | null;
+  }>;
+  if (candidates.length === 0) return [];
+
+  const readableIds = candidates
+    .filter((row) => !inspectStoredFeedSecrets(row).hasUnreadableSecret)
+    .map((row) => row.id);
+  if (readableIds.length === 0) return [];
+
+  const placeholders = readableIds.map(() => '?').join(', ');
+  const runRecovery = () => {
+    db.prepare(
+      `UPDATE feeds
+       SET poll_suspended_reason = NULL,
+           error_count = 0,
+           last_error = NULL,
+           last_http_status = NULL,
+           last_fetch_status = CASE WHEN last_fetch_status = 'error' THEN 'never' ELSE last_fetch_status END,
+           last_fetch_at = NULL,
+           updated_at = ?
+       WHERE id IN (${placeholders})
+         AND poll_suspended_reason = ?`,
+    ).run(now, ...readableIds, CREDENTIALS_UNREADABLE_SUSPENDED_REASON);
+  };
+  if (db.inTransaction) {
+    runRecovery();
+  } else {
+    db.transaction(runRecovery).immediate();
+  }
+
+  for (const feedId of readableIds) {
+    retryFailedArticleCrawlsForFeed(feedId, { now });
+    enqueueUnreadStubCrawlsForFeed(feedId, {
+      now,
+      reextractUnauthenticatedCrawls: true,
+    });
+  }
+  return readableIds;
+}
+
 export function dispatchFeedRefresh(
   feedId: string,
   options: { force: boolean; path?: string },
@@ -737,6 +814,9 @@ export function dispatchFeedRefresh(
     };
   }
 
+  const now = Date.now();
+  recoverFeedsWithRestoredCredentials({ feedIds: [feedId], now });
+
   if (!options.force) {
     wakePoller();
     return {
@@ -748,7 +828,6 @@ export function dispatchFeedRefresh(
     };
   }
 
-  const now = Date.now();
   const job = enqueueFeedFetch(feedId, {
     force: true,
     resetAttempts: true,
@@ -785,6 +864,9 @@ export function dispatchAllFeedsRefresh(options: { force: boolean }): {
   alreadyActive: number;
   jobs: JobRecord[];
 } {
+  const now = Date.now();
+  recoverFeedsWithRestoredCredentials({ now });
+
   if (!options.force) {
     wakePoller();
     return {
@@ -803,7 +885,6 @@ export function dispatchAllFeedsRefresh(options: { force: boolean }): {
     .all() as {
     id: string;
   }[];
-  const now = Date.now();
   const jobs = feeds.map((feed) =>
     enqueueFeedFetch(feed.id, { force: true, resetAttempts: true, now }),
   );

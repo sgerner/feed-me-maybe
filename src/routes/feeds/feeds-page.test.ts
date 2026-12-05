@@ -144,6 +144,59 @@ describe('/feeds +page.server load', () => {
     );
     expect(totalUnread).toBe(2);
   });
+
+  it('verifies stored credential decryption at runtime in /feeds load under matching and mismatched APP_SECRET', async () => {
+    const originalSecret = process.env.APP_SECRET;
+    process.env.APP_SECRET =
+      'feeds-page-secret-alpha-at-least-thirty-two-chars!';
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { protectFeedSecret } = await import('#lib/server/feed-auth.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    try {
+      const encPw = protectFeedSecret('top-secret-pw');
+      const encCookie = protectFeedSecret('sid=top-secret-cookie');
+      db.prepare(
+        `INSERT INTO feeds (
+          id, url, title, enabled, auth_username, auth_password, cookie_header, created_at, updated_at
+        ) VALUES ('f-secret', 'https://private.example/rss', 'Private Feed', 1, 'alice', ?, ?, ?, ?)`,
+      ).run(encPw, encCookie, now, now);
+
+      const matchingLoad = (await load({
+        locals: { sessionId: 'sess-1' },
+      } as Parameters<typeof load>[0])) as {
+        feeds: Array<Record<string, unknown>>;
+      };
+      expect(matchingLoad.feeds[0]).toMatchObject({
+        id: 'f-secret',
+        has_auth_password: true,
+        auth_password_unreadable: false,
+        has_cookie_header: true,
+        cookie_header_unreadable: false,
+      });
+
+      process.env.APP_SECRET =
+        'feeds-page-secret-bravo-at-least-thirty-two-chars!';
+      const mismatchedLoad = (await load({
+        locals: { sessionId: 'sess-1' },
+      } as Parameters<typeof load>[0])) as {
+        feeds: Array<Record<string, unknown>>;
+      };
+      expect(mismatchedLoad.feeds[0]).toMatchObject({
+        id: 'f-secret',
+        has_auth_password: false,
+        auth_password_unreadable: true,
+        has_cookie_header: false,
+        cookie_header_unreadable: true,
+      });
+      expect(JSON.stringify(mismatchedLoad)).not.toContain(encPw);
+      expect(JSON.stringify(mismatchedLoad)).not.toContain('top-secret-pw');
+    } finally {
+      if (originalSecret === undefined) delete process.env.APP_SECRET;
+      else process.env.APP_SECRET = originalSecret;
+    }
+  });
 });
 
 type TestFeed = {
@@ -2643,5 +2696,34 @@ describe('feeds page batch delete alertdialog accessibility', () => {
     await flushUi();
 
     expect(findButtonByText(target, 'Retry crawls')).not.toBeNull();
+  });
+
+  it('renders Credentials unreadable, Password unreadable, and Cookie unreadable warning badges on /feeds cards without Saved badges', async () => {
+    const target = mountFeedsPage([
+      {
+        id: 'feed-unreadable-card',
+        url: 'https://private.example/rss.xml',
+        title: 'Encrypted Newsletter',
+        category: 'Private',
+        enabled: 1,
+        error_count: 0,
+        poll_suspended_reason: 'credentials_unreadable',
+        last_error:
+          'Stored feed credentials cannot be decrypted with current APP_SECRET',
+        health_status: 'suspended',
+        unread_count: 2,
+        saved_count: 0,
+        visible_count: 2,
+        has_auth_password: false,
+        auth_password_unreadable: true,
+        has_cookie_header: false,
+        cookie_header_unreadable: true,
+      } as TestFeed,
+    ]);
+
+    expect(target.textContent).toContain('Credentials unreadable');
+    expect(target.textContent).toContain('Password unreadable');
+    expect(target.textContent).toContain('Cookie unreadable');
+    expect(target.textContent).not.toContain('Saved ••••••••');
   });
 });

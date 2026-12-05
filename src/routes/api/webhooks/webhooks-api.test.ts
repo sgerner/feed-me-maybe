@@ -329,7 +329,7 @@ describe('webhooks API request bodies', () => {
           .get('api-art-1'),
       ).toBe(0);
 
-      // Disable the webhook, then replay the delivery while disabled and verify the same delivery ID is sent
+      // Disabled webhooks reject both replay and batch retry before another request is sent.
       const disableRes = await PATCH_BY_ID({
         params: { id: hookId },
         request: new Request(`http://localhost/api/webhooks/${hookId}`, {
@@ -341,8 +341,37 @@ describe('webhooks API request bodies', () => {
       } as Parameters<typeof PATCH_BY_ID>[0]);
       expect(disableRes.status).toBe(200);
 
-      // Replay the failed delivery once remote recovers (200), even while disabled
       statusToReturn = 200;
+      const retryRes = await RETRY_ALL({
+        params: { id: hookId },
+        locals: { sessionId: 'test-session' },
+      } as Parameters<typeof RETRY_ALL>[0]);
+      expect(retryRes.status).toBe(409);
+      expect(await retryRes.json()).toMatchObject({
+        error: 'Webhook is disabled. Enable it before retrying failed deliveries.',
+      });
+
+      const disabledReplayRes = await REPLAY_DELIVERY({
+        params: { id: hookId, deliveryId },
+        locals: { sessionId: 'test-session' },
+      } as Parameters<typeof REPLAY_DELIVERY>[0]);
+      expect(disabledReplayRes.status).toBe(409);
+      expect(await disabledReplayRes.json()).toMatchObject({
+        error: `Webhook is disabled: ${hookId}`,
+      });
+      expect(capturedRequests).toHaveLength(1);
+
+      const enableRes = await PATCH_BY_ID({
+        params: { id: hookId },
+        request: new Request(`http://localhost/api/webhooks/${hookId}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enabled: true }),
+        }),
+        locals: { sessionId: 'test-session' },
+      } as Parameters<typeof PATCH_BY_ID>[0]);
+      expect(enableRes.status).toBe(200);
+
       const replayRes = await REPLAY_DELIVERY({
         params: { id: hookId, deliveryId },
         locals: { sessionId: 'test-session' },
