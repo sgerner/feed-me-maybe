@@ -27,11 +27,19 @@
     explanation?: string;
   };
 
-  type ArchivedPreferenceItem = PreferenceItem & {
+  type ArchivedPreferenceItem = Omit<PreferenceItem, 'polarity'> & {
+    polarity: 'positive' | 'negative' | 'neutral';
     original_id?: string;
     archive_reason: 'user_deleted' | 'reset_training';
     archived_at?: number;
   };
+
+  function samePreferenceGroup(
+    a: { type: string; label: string },
+    b: { type: string; label: string },
+  ): boolean {
+    return a.type === b.type && a.label === b.label;
+  }
 
   function formatReinforcedAgo(timestamp?: number): string {
     if (!timestamp || !Number.isFinite(timestamp)) return '';
@@ -146,11 +154,7 @@
         preferences = preferences.filter(
           (preference) =>
             preference.id !== id &&
-            !(
-              removedItem &&
-              preference.type === removedItem.type &&
-              preference.label === removedItem.label
-            ),
+            !(removedItem && samePreferenceGroup(preference, removedItem)),
         );
         if (removedItem) {
           archivedPreferences = [
@@ -160,24 +164,37 @@
               archive_reason: 'user_deleted',
               archived_at: now,
             },
-            ...archivedPreferences.filter((item) => item.id !== removedItem.id),
+            ...archivedPreferences.filter(
+              (item) =>
+                item.id !== removedItem.id &&
+                !samePreferenceGroup(item, removedItem),
+            ),
           ];
         }
       } else {
-        const newlyArchived: ArchivedPreferenceItem[] = previousPreferences.map(
-          (item) => ({
+        const newlyArchived = previousPreferences
+          .filter(
+            (item, index, arr) =>
+              arr.findIndex((other) => samePreferenceGroup(other, item)) ===
+              index,
+          )
+          .map((item): ArchivedPreferenceItem => ({
             ...item,
             original_id: item.id,
             archive_reason: 'reset_training',
             archived_at: now,
-          }),
-        );
+          }));
         const newlyArchivedIds = new Set(newlyArchived.map((item) => item.id));
+        const newlyArchivedGroups = new Set(
+          newlyArchived.map((item) => `${item.type}|${item.label}`),
+        );
         preferences = [];
         archivedPreferences = [
           ...newlyArchived,
           ...archivedPreferences.filter(
-            (item) => !newlyArchivedIds.has(item.id),
+            (item) =>
+              !newlyArchivedIds.has(item.id) &&
+              !newlyArchivedGroups.has(`${item.type}|${item.label}`),
           ),
         ];
       }
@@ -232,11 +249,23 @@
       });
       if (!response.ok) throw new Error('Preference restore failed');
       archivedPreferences = archivedPreferences.filter(
-        (archived) => archived.id !== item.id,
+        (archived) =>
+          archived.id !== item.id && !samePreferenceGroup(archived, item),
       );
-      preferences = [...preferences, item].sort(
-        (a, b) => b.strength - a.strength,
-      );
+      if (item.polarity !== 'neutral') {
+        const restoredActive: PreferenceItem = {
+          ...item,
+          polarity: item.polarity,
+        };
+        preferences = [
+          ...preferences.filter(
+            (preference) =>
+              preference.id !== restoredActive.id &&
+              !samePreferenceGroup(preference, restoredActive),
+          ),
+          restoredActive,
+        ].sort((a, b) => b.strength - a.strength);
+      }
       msg = 'Preference restored.';
       pending = false;
       await refreshMemoryData();
@@ -279,9 +308,31 @@
         }),
       });
       if (!response.ok) throw new Error('Archived restore failed');
-      preferences = [...preferences, ...archivedPreferences].sort(
-        (a, b) => b.strength - a.strength,
+      const restorableActive = archivedPreferences
+        .filter(
+          (
+            item,
+          ): item is ArchivedPreferenceItem & {
+            polarity: 'positive' | 'negative';
+          } => item.polarity !== 'neutral',
+        )
+        .filter(
+          (item, index, arr) =>
+            arr.findIndex((other) => samePreferenceGroup(other, item)) ===
+            index,
+        );
+      const restoredIds = new Set(restorableActive.map((item) => item.id));
+      const restoredGroups = new Set(
+        restorableActive.map((item) => `${item.type}|${item.label}`),
       );
+      preferences = [
+        ...preferences.filter(
+          (preference) =>
+            !restoredIds.has(preference.id) &&
+            !restoredGroups.has(`${preference.type}|${preference.label}`),
+        ),
+        ...restorableActive,
+      ].sort((a, b) => b.strength - a.strength);
       archivedPreferences = [];
       msg =
         restoreCount === 1
@@ -757,6 +808,12 @@
                   >
                     Preferred
                   </span>
+                {:else if item.polarity === 'neutral'}
+                  <span
+                    class="inline-flex items-center gap-1 rounded border border-white/10 bg-surface-200/10 px-2 py-0.5 text-[11px] font-bold uppercase tracking-wider text-surface-200"
+                  >
+                    Balanced
+                  </span>
                 {:else}
                   <span
                     class="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-bold uppercase tracking-wider text-warning-300"
@@ -790,8 +847,15 @@
                 </p>
               {/if}
               <p class="text-xs text-surface-300">
-                {(item.strength * 100).toFixed(0)}% decayed strength · {item.evidence_count}
-                {item.evidence_count === 1 ? 'interaction' : 'interactions'}
+                {#if item.polarity === 'neutral' || (item.opposing_evidence_count && item.opposing_evidence_count > 0)}
+                  {(item.strength * 100).toFixed(0)}% net strength · {item.evidence_count}
+                  {item.polarity === 'negative' ? 'negative' : 'positive'} · {item.opposing_evidence_count ??
+                    0}
+                  {item.polarity === 'negative' ? 'positive' : 'negative'}
+                {:else}
+                  {(item.strength * 100).toFixed(0)}% decayed strength · {item.evidence_count}
+                  {item.evidence_count === 1 ? 'interaction' : 'interactions'}
+                {/if}
               </p>
             </div>
 
