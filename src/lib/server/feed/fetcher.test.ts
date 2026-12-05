@@ -1737,6 +1737,122 @@ describe('Feed Fetcher', () => {
     );
   });
 
+  it('scans unclosed entity-encoded Atom tags and comments in linear time while preserving title and body allowlists', async () => {
+    const { fetchFeed } = await import('./fetcher');
+
+    const unclosedTags = '&lt;p&gt;'.repeat(32000);
+    const atomXml = `<?xml version="1.0" encoding="utf-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title><![CDATA[${unclosedTags}]]></title>
+        <entry>
+          <id>urn:test:redos</id>
+          <title><![CDATA[${unclosedTags}]]></title>
+          <link href="https://example.com/1"/>
+          <content type="html"><![CDATA[${unclosedTags}]]></content>
+        </entry>
+      </feed>`;
+
+    const unclosedComments = '&lt;!--'.repeat(32000);
+    const unclosedOpenStarts = `${'&lt;p '.repeat(32000)}&gt;`;
+    const commentAndNestedXml = `<?xml version="1.0" encoding="utf-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title><![CDATA[${unclosedComments}]]></title>
+        <entry>
+          <id>urn:test:redos-comments</id>
+          <title><![CDATA[${unclosedOpenStarts}]]></title>
+          <link href="https://example.com/2"/>
+          <summary type="html"><![CDATA[${unclosedComments}]]></summary>
+          <content type="html"><![CDATA[${unclosedOpenStarts}]]></content>
+        </entry>
+      </feed>`;
+
+    // Warm up JIT and parser path before measuring linear-time execution
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(atomXml, {
+          headers: { 'content-type': 'application/atom+xml' },
+        }),
+      ),
+    );
+    await fetchFeed('https://example.com/warmup.atom');
+
+    for (const [payload, expectedFeedTitle, expectedContentPrefix] of [
+      [atomXml, unclosedTags, '&lt;p&gt;&lt;p&gt;'],
+      [commentAndNestedXml, unclosedComments, '&lt;p &lt;p '],
+    ] as const) {
+      let minElapsedMs = Number.POSITIVE_INFINITY;
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        vi.stubGlobal(
+          'fetch',
+          vi.fn().mockResolvedValue(
+            new Response(payload, {
+              headers: { 'content-type': 'application/atom+xml' },
+            }),
+          ),
+        );
+        const start = performance.now();
+        const res = await fetchFeed('https://example.com/redos.atom');
+        minElapsedMs = Math.min(minElapsedMs, performance.now() - start);
+
+        expect(res.success).toBe(true);
+        expect(res.title).toBe(expectedFeedTitle);
+        expect(res.items).toHaveLength(1);
+        expect(res.items[0].content?.startsWith(expectedContentPrefix)).toBe(
+          true,
+        );
+      }
+      expect(minElapsedMs).toBeLessThan(1000);
+    }
+
+    const allowlistXml = `<?xml version="1.0" encoding="utf-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title type="html">&amp;lt;!-- note --&amp;gt;Clean Title</title>
+        <subtitle>&amp;lt;style&amp;gt;body{color:red}&amp;lt;/style&amp;gt;Clean Subtitle</subtitle>
+        <entry>
+          <id>urn:test:allowlist-unsafe</id>
+          <title>&amp;lt;script&amp;gt;init()&amp;lt;/script&amp;gt;Entry Heading</title>
+          <link href="https://example.com/allowlist-1"/>
+          <summary type="html">&amp;lt;script&amp;gt;init()&amp;lt;/script&amp;gt;</summary>
+          <content type="html">&amp;lt;!-- keep-escaped --&amp;gt; &amp;lt;style&amp;gt;p{}&amp;lt;/style&amp;gt;</content>
+        </entry>
+        <entry>
+          <id>urn:test:allowlist-blocks</id>
+          <title type="html">&amp;lt;p &amp;lt;/p&amp;gt;</title>
+          <link href="https://example.com/allowlist-2"/>
+          <summary type="html">Line 1&amp;lt;br/&amp;gt;Line 2</summary>
+          <content type="html">&amp;lt;ul&amp;gt;&amp;lt;li&amp;gt;Item&amp;lt;/li&amp;gt;&amp;lt;/ul&amp;gt;&amp;lt;pre&amp;gt;Vec&amp;amp;lt;String&amp;amp;gt;&amp;lt;/pre&amp;gt;</content>
+        </entry>
+      </feed>`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(allowlistXml, {
+          headers: { 'content-type': 'application/atom+xml' },
+        }),
+      ),
+    );
+    const allowlistRes = await fetchFeed('https://example.com/allowlist.atom');
+    expect(allowlistRes.success).toBe(true);
+    expect(allowlistRes.title).toBe('Clean Title');
+    expect(allowlistRes.description).toBe('Clean Subtitle');
+    expect(allowlistRes.items[0].title).toBe('Entry Heading');
+    expect(allowlistRes.items[0].summary).toBe(
+      '&lt;script&gt;init()&lt;/script&gt;',
+    );
+    expect(allowlistRes.items[0].content).toBe(
+      '&lt;!-- keep-escaped --&gt; &lt;style&gt;p{}&lt;/style&gt;',
+    );
+    expect(allowlistRes.items[1].title).toBe('<p </p>');
+    expect(allowlistRes.items[1].summary).toContain('Line 1');
+    expect(allowlistRes.items[1].summary).toContain('Line 2');
+    expect(allowlistRes.items[1].content).toContain('<ul><li>Item</li></ul>');
+    expect(allowlistRes.items[1].content).toContain(
+      '<pre tabindex="0">Vec&lt;String&gt;</pre>',
+    );
+  });
+
   it('advertises application/json in Accept headers and follows content-negotiated alternate links while ignoring empty hrefs', async () => {
     const fetchMock = vi.fn(
       async (input: string | URL, init?: RequestInit): Promise<Response> => {
