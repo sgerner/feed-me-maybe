@@ -306,6 +306,76 @@ describe('submitArticleOpenIntent', () => {
       articleSnapshot: sampleArticle,
     });
   });
+
+  it('queues blockedStatus 401 with hideOnOpen intact on session-expired opens and syncs server hidden flag to cache', async () => {
+    const enqueueMutation = vi.fn(async () => ({}));
+    const applyCachedMutation = vi.fn(async () => undefined);
+
+    const expiredResult = await submitArticleOpenIntent({
+      scope: 'user-1',
+      article: sampleArticle,
+      hideOnOpen: true,
+      idempotencyKey: 'article-ext-1:auth-401',
+      queuedAt: 30_000,
+      isOnline: true,
+      fetchImpl: async () =>
+        Response.json({ error: 'Unauthorized' }, { status: 401 }),
+      applyCachedMutation: applyCachedMutation as never,
+      enqueueMutation: enqueueMutation as never,
+    });
+
+    expect(expiredResult).toEqual({
+      mode: 'queued',
+      idempotencyKey: 'article-ext-1:auth-401',
+    });
+    expect(applyCachedMutation).not.toHaveBeenCalled();
+    expect(enqueueMutation).toHaveBeenCalledWith('user-1', {
+      articleId: 'article-ext-1',
+      type: 'open',
+      idempotencyKey: 'article-ext-1:auth-401',
+      queuedAt: 30_000,
+      hideOnOpen: true,
+      articleSnapshot: sampleArticle,
+      blockedStatus: 401,
+    });
+
+    // When server keeps hidden=false on an already-read story, cache reconciliation honors hidden: false
+    const alreadyRead = { ...sampleArticle, read: true, hidden: false };
+    expect(
+      resolveOpenCardTransition({
+        article: alreadyRead,
+        hideOnOpen: true,
+        savedOnly: false,
+        feedbackMode: 'standard',
+        unreadOnly: false,
+      }),
+    ).toEqual({
+      shouldRemove: false,
+      willAutoHide: false,
+      nextArticle: alreadyRead,
+    });
+
+    await submitArticleOpenIntent({
+      scope: 'user-1',
+      article: alreadyRead,
+      hideOnOpen: true,
+      idempotencyKey: 'article-ext-1:already-read',
+      isOnline: true,
+      fetchImpl: async () =>
+        Response.json({ success: true, read: true, hidden: false }),
+      applyCachedMutation: applyCachedMutation as never,
+      enqueueMutation: enqueueMutation as never,
+    });
+    expect(applyCachedMutation).toHaveBeenCalledWith(
+      'user-1',
+      'article-ext-1',
+      'open',
+      {
+        hideOnOpen: false,
+        fallbackArticle: alreadyRead,
+      },
+    );
+  });
 });
 
 describe('safeExternalArticleUrl', () => {
