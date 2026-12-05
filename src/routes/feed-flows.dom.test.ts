@@ -948,10 +948,11 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
       string,
       unknown
     >;
+    expect(keepBody).toEqual({});
     expect(keepBody).not.toHaveProperty('auth_password');
     expect(keepBody).not.toHaveProperty('cookie_header');
-    expect(keepBody.auth_username).toBe('alice');
-    expect(keepBody.user_agent).toBe('CustomAgent/1.0');
+    expect(keepBody).not.toHaveProperty('url');
+    expect(keepBody).not.toHaveProperty('enabled');
 
     // Settings panel stays open after save; clear password independently while keeping cookie saved
     await vi.waitFor(() => {

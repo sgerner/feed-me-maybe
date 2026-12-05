@@ -25,6 +25,11 @@
   import { goto, refreshAll } from '$app/navigation';
   import { page as pageStore } from '$app/state';
   import { normalizeCategory } from '#lib/category.ts';
+  import {
+    extractRedirectTargetUrlFromError,
+    formatUrlOriginHost,
+    sanitizeDisplayHttpUrl,
+  } from '#lib/redirect-banner.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import {
     getCachedArticles,
@@ -256,7 +261,43 @@
   let syncStatusAnnouncement = $state('');
   let activeSyncRunId = 0;
   let refreshButtonEl = $state<HTMLButtonElement | null>(null);
+  let settingsButtonEl = $state<HTMLButtonElement | null>(null);
   let settingsPanelEl = $state<HTMLDivElement | null>(null);
+  let bannerAction = $state<'authorize' | 'pause' | null>(null);
+  let bannerError = $state('');
+  let pendingCredentialRedirectConfirm = $state(false);
+  let authorizeRedirectBtnEl = $state<HTMLButtonElement | null>(null);
+  let pauseRedirectBtnEl = $state<HTMLButtonElement | null>(null);
+
+  const showRedirectBanner = $derived(
+    Boolean(feed.enabled) &&
+      (feed.poll_suspended_reason === 'auth_redirect' ||
+        feed.poll_suspended_reason === 'duplicate_redirect'),
+  );
+  const redirectBannerTargetUrl = $derived(
+    extractRedirectTargetUrlFromError(feed.last_error),
+  );
+  const redirectFromHost = $derived(formatUrlOriginHost(feed.url));
+  const redirectToHost = $derived(formatUrlOriginHost(redirectBannerTargetUrl));
+  const redirectFromDisplay = $derived(
+    redirectFromHost || sanitizeDisplayHttpUrl(feed.url) || 'original origin',
+  );
+  const redirectToDisplay = $derived(
+    redirectToHost || redirectBannerTargetUrl || 'new publisher origin',
+  );
+  const redirectCredentialLabel = $derived(
+    (feed.auth_username || feed.has_auth_password) && feed.has_cookie_header
+      ? 'saved Basic Auth and cookie credentials'
+      : feed.has_cookie_header
+        ? 'saved cookie credentials'
+        : feed.auth_username || feed.has_auth_password
+          ? 'saved Basic Auth credentials'
+          : 'saved credentials',
+  );
+  const blockedCrawlCount = $derived(
+    Math.max(0, Number(pageData.feedHealth?.crawlFailureCount || 0)),
+  );
+  const bannerBusy = $derived(bannerAction !== null);
 
   async function handleRetryCrawls() {
     if (retryingCrawls) return;
@@ -515,6 +556,15 @@
       urlCandidates = [];
       selectedCandidateUrl = '';
       submittedDiscoveryUrl = '';
+      bannerError = '';
+      pendingCredentialRedirectConfirm = false;
+    }
+    if (
+      incomingFeed.poll_suspended_reason !== 'auth_redirect' &&
+      incomingFeed.poll_suspended_reason !== 'duplicate_redirect'
+    ) {
+      bannerError = '';
+      pendingCredentialRedirectConfirm = false;
     }
     feed = incomingFeed;
     const selectingNow = untrack(() => urlCandidates.length > 1);
@@ -609,6 +659,253 @@
     }
   }
 
+  function applySavedFeedState(savedFeed: FeedData) {
+    urlCandidates = [];
+    selectedCandidateUrl = '';
+    submittedDiscoveryUrl = '';
+    feed = savedFeed;
+    title = String(savedFeed.title || '');
+    feedUrl = savedFeed.url || '';
+    category = normalizeCategory(savedFeed.category);
+    enabled = Boolean(savedFeed.enabled);
+    openMode = savedFeed.open_mode ?? '';
+    pollInterval =
+      savedFeed.poll_interval_mins == null
+        ? ''
+        : String(savedFeed.poll_interval_mins);
+    useProxy = Boolean(savedFeed.use_proxy);
+    fetchFullText = Boolean(savedFeed.fetch_full_text);
+    cssSelector = String(savedFeed.css_selector ?? '');
+    authUsername = String(savedFeed.auth_username ?? '');
+    userAgent = String(savedFeed.user_agent ?? '');
+    authPassword = '';
+    clearAuthPassword = false;
+    cookieHeader = '';
+    clearCookieHeader = false;
+    removeSelector = String(savedFeed.remove_selector ?? '');
+    if (
+      savedFeed.poll_suspended_reason !== 'auth_redirect' &&
+      savedFeed.poll_suspended_reason !== 'duplicate_redirect'
+    ) {
+      bannerError = '';
+      pendingCredentialRedirectConfirm = false;
+    }
+  }
+
+  async function authorizeRedirectFromBanner() {
+    if (bannerBusy || saving) return;
+    const focusGuard = createFocusGuard(authorizeRedirectBtnEl);
+    const wasEnabled = Boolean(feed.enabled);
+    const previousUrl = String(feed.url ?? '');
+    bannerAction = 'authorize';
+    bannerError = '';
+    let mutationId: number | undefined;
+    try {
+      const res = await fetchWithCsrf(`/api/feeds/${pageData.feedId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ confirm_redirect: true }),
+        timeoutMs: null,
+      });
+      const data = (await res.json().catch(() => null)) as {
+        error?: string;
+        feed?: FeedData;
+        queuedCrawls?: number;
+      } | null;
+      if (!res.ok || !data?.feed) {
+        throw new Error(data?.error || 'Failed to authorize redirect');
+      }
+      if (!unmounted) {
+        applySavedFeedState(data.feed);
+      }
+      const savedTitle = String(data.feed.title || '');
+      const savedCategory = normalizeCategory(data.feed.category);
+      const savedEnabled = Boolean(data.feed.enabled);
+      const savedOpenMode = data.feed.open_mode ?? null;
+      if (Boolean(data.feed.url) && data.feed.url !== previousUrl) {
+        cancelActiveClientSync();
+        syncStatusAnnouncement = '';
+      }
+      if (typeof data.queuedCrawls === 'number' && data.queuedCrawls > 0) {
+        addToast(
+          `Redirect authorized · queued full-text extraction for ${data.queuedCrawls} unread ${data.queuedCrawls === 1 ? 'article' : 'articles'}`,
+          'success',
+        );
+      } else {
+        addToast('Redirect authorized', 'success');
+      }
+      mutationId = emitFeedStateMutation({
+        type: 'update_feed',
+        feedId: pageData.feedId,
+        title: savedTitle,
+        category: savedCategory,
+        enabled: savedEnabled,
+      });
+      await syncOfflineFeedAction(
+        offlineScope,
+        [pageData.feedId],
+        {
+          type: 'update',
+          enabled: savedEnabled,
+          title: savedTitle,
+          category: savedCategory,
+          openMode: savedOpenMode,
+        },
+        { resumed: !wasEnabled && savedEnabled },
+      ).catch(() => undefined);
+    } catch (error) {
+      if (!unmounted) {
+        bannerError =
+          error instanceof Error
+            ? error.message
+            : 'Failed to authorize redirect';
+        bannerAction = null;
+        if (focusGuard.shouldRestore()) {
+          await tick();
+          focusGuard.restore([
+            () => authorizeRedirectBtnEl,
+            () => refreshButtonEl,
+          ]);
+        }
+      }
+      return;
+    }
+
+    bannerAction = null;
+    let refreshSucceeded = false;
+    try {
+      await refreshAll();
+      refreshSucceeded = true;
+    } catch {
+      addToast(
+        'Redirect authorized, but failed to refresh the view.',
+        'warning',
+      );
+    } finally {
+      if (mutationId !== undefined) {
+        completeFeedStateMutation(mutationId, { refreshSucceeded });
+      }
+    }
+    if (!unmounted && focusGuard.shouldRestore()) {
+      try {
+        await tick();
+        focusGuard.restore([
+          () => authorizeRedirectBtnEl,
+          () => refreshButtonEl,
+          () => settingsButtonEl,
+        ]);
+      } catch {
+        // Ignore focus restoration errors.
+      }
+    }
+  }
+
+  async function openUpdateCredentialsFromBanner() {
+    if (bannerBusy || saving) return;
+    bannerError = '';
+    saveError = '';
+    saveErrorField = null;
+    showSettings = true;
+    pendingCredentialRedirectConfirm =
+      feed.poll_suspended_reason === 'auth_redirect';
+    await tick();
+    const targetInput =
+      typeof document !== 'undefined'
+        ? feed.has_cookie_header &&
+          !feed.has_auth_password &&
+          !feed.auth_username
+          ? document.querySelector<HTMLInputElement>(
+              '#feed-settings-cookie-header',
+            )
+          : document.querySelector<HTMLInputElement>(
+              '#feed-settings-auth-password',
+            )
+        : null;
+    (targetInput ?? feedUrlInputEl)?.focus();
+  }
+
+  async function pauseFeedFromBanner() {
+    if (bannerBusy || saving) return;
+    const focusGuard = createFocusGuard(pauseRedirectBtnEl);
+    bannerAction = 'pause';
+    bannerError = '';
+    let mutationId: number | undefined;
+    try {
+      const res = await fetchWithCsrf(`/api/feeds/${pageData.feedId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: false }),
+      });
+      const data = (await res.json().catch(() => null)) as {
+        error?: string;
+        feed?: FeedData;
+      } | null;
+      if (!res.ok || !data?.feed) {
+        throw new Error(data?.error || 'Failed to pause feed');
+      }
+      cancelActiveClientSync();
+      syncStatusAnnouncement = 'Feed is paused. Enable it to sync.';
+      if (!unmounted) {
+        applySavedFeedState(data.feed);
+      }
+      const savedTitle = String(data.feed.title || '');
+      const savedCategory = normalizeCategory(data.feed.category);
+      const savedOpenMode = data.feed.open_mode ?? null;
+      addToast('Feed paused', 'info');
+      mutationId = emitFeedStateMutation({
+        type: 'update_feed',
+        feedId: pageData.feedId,
+        title: savedTitle,
+        category: savedCategory,
+        enabled: false,
+      });
+      await syncOfflineFeedAction(
+        offlineScope,
+        [pageData.feedId],
+        {
+          type: 'update',
+          enabled: false,
+          title: savedTitle,
+          category: savedCategory,
+          openMode: savedOpenMode,
+        },
+        { resumed: false },
+      ).catch(() => undefined);
+    } catch (error) {
+      if (!unmounted) {
+        bannerError =
+          error instanceof Error ? error.message : 'Failed to pause feed';
+        bannerAction = null;
+        if (focusGuard.shouldRestore()) {
+          await tick();
+          focusGuard.restore([() => pauseRedirectBtnEl, () => refreshButtonEl]);
+        }
+      }
+      return;
+    }
+
+    bannerAction = null;
+    let refreshSucceeded = false;
+    try {
+      await refreshAll();
+      refreshSucceeded = true;
+    } catch {
+      addToast('Feed paused, but failed to refresh the view.', 'warning');
+    } finally {
+      if (mutationId !== undefined) {
+        completeFeedStateMutation(mutationId, { refreshSucceeded });
+      }
+    }
+    if (!unmounted && focusGuard.shouldRestore()) {
+      try {
+        await tick();
+        focusGuard.restore([() => settingsButtonEl, () => refreshButtonEl]);
+      } catch {
+        // Ignore focus restoration errors.
+      }
+    }
+  }
+
   async function saveSettings() {
     if (saving) return;
     const submittingCandidate = isSelectingCandidate;
@@ -653,45 +950,24 @@
     let mutationId: number;
     try {
       const existingTitle = String(feed.title ?? '').trim();
-      const payload: Record<string, unknown> = {
-        url: targetUrl,
-        category,
-        enabled,
-        open_mode: openMode || null,
-        use_proxy: useProxy,
-        fetch_full_text: fetchFullText,
-        css_selector: cssSelector.trim(),
-        auth_username: authUsername.trim(),
-        user_agent: userAgent.trim(),
-        remove_selector: removeSelector.trim(),
-      };
-      if (authPassword.length > 0) {
-        payload.auth_password = authPassword;
-      } else if (clearAuthPassword) {
-        payload.auth_password = null;
-      }
-      if (cookieHeader.trim().length > 0) {
-        payload.cookie_header = cookieHeader.trim();
-      } else if (clearCookieHeader) {
-        payload.cookie_header = null;
-      }
-      if (title.trim() !== existingTitle) {
-        payload.title = title;
-      }
-      if (submittingCandidate) {
-        payload.discover = false;
-        if (
-          title.trim() === existingTitle &&
-          !feed.custom_title &&
-          selectedCandidate?.title
-        ) {
-          payload.candidateTitle = selectedCandidate.title;
-        }
-      }
+      const existingUrl = String(feed.url ?? '').trim();
+      const existingCategory = normalizeCategory(feed.category);
+      const existingEnabled = Boolean(feed.enabled);
+      const existingOpenMode = feed.open_mode ?? null;
+      const existingPollInterval =
+        feed.poll_interval_mins == null
+          ? null
+          : Number(feed.poll_interval_mins);
+      const existingUseProxy = Boolean(feed.use_proxy);
+      const existingFetchFullText = Boolean(feed.fetch_full_text);
+      const existingCssSelector = String(feed.css_selector ?? '').trim();
+      const existingRemoveSelector = String(feed.remove_selector ?? '').trim();
+      const existingAuthUsername = String(feed.auth_username ?? '').trim();
+      const existingUserAgent = String(feed.user_agent ?? '').trim();
+
+      let nextPollInterval: number | null = null;
       const trimmedInterval = String(pollInterval ?? '').trim();
-      if (trimmedInterval === '') {
-        payload.poll_interval_mins = null;
-      } else {
+      if (trimmedInterval !== '') {
         const parsedInterval = Number(trimmedInterval);
         if (
           !Number.isInteger(parsedInterval) ||
@@ -703,7 +979,73 @@
             'Poll interval must be a whole number from 1 to 1440 minutes.',
           );
         }
-        payload.poll_interval_mins = parsedInterval;
+        nextPollInterval = parsedInterval;
+      }
+
+      const payload: Record<string, unknown> = {};
+      if (submittingCandidate || targetUrl !== existingUrl) {
+        payload.url = targetUrl;
+      }
+      if (title.trim() !== existingTitle) {
+        payload.title = title;
+      }
+      if (normalizeCategory(category) !== existingCategory) {
+        payload.category = category;
+      }
+      if (enabled !== existingEnabled) {
+        payload.enabled = enabled;
+      }
+      if ((openMode || null) !== existingOpenMode) {
+        payload.open_mode = openMode || null;
+      }
+      if (nextPollInterval !== existingPollInterval) {
+        payload.poll_interval_mins = nextPollInterval;
+      }
+      if (useProxy !== existingUseProxy) {
+        payload.use_proxy = useProxy;
+      }
+      if (fetchFullText !== existingFetchFullText) {
+        payload.fetch_full_text = fetchFullText;
+      }
+      if (cssSelector.trim() !== existingCssSelector) {
+        payload.css_selector = cssSelector.trim();
+      }
+      if (removeSelector.trim() !== existingRemoveSelector) {
+        payload.remove_selector = removeSelector.trim();
+      }
+      if (authUsername.trim() !== existingAuthUsername) {
+        payload.auth_username = authUsername.trim();
+      }
+      if (authPassword.length > 0) {
+        payload.auth_password = authPassword;
+      } else if (clearAuthPassword) {
+        payload.auth_password = null;
+      }
+      if (cookieHeader.trim().length > 0) {
+        payload.cookie_header = cookieHeader.trim();
+      } else if (clearCookieHeader) {
+        payload.cookie_header = null;
+      }
+      if (userAgent.trim() !== existingUserAgent) {
+        payload.user_agent = userAgent.trim();
+      }
+      if (submittingCandidate) {
+        payload.discover = false;
+        if (
+          title.trim() === existingTitle &&
+          !feed.custom_title &&
+          selectedCandidate?.title
+        ) {
+          payload.candidateTitle = selectedCandidate.title;
+        }
+      }
+      if (
+        pendingCredentialRedirectConfirm &&
+        feed.poll_suspended_reason === 'auth_redirect' &&
+        enabled &&
+        payload.url === undefined
+      ) {
+        payload.confirm_redirect = true;
       }
 
       const res = await fetchWithCsrf(`/api/feeds/${pageData.feedId}`, {
@@ -760,30 +1102,8 @@
       const savedOpenMode = data.feed.open_mode ?? null;
 
       if (!unmounted) {
-        urlCandidates = [];
-        selectedCandidateUrl = '';
-        submittedDiscoveryUrl = '';
         saveSuccess = true;
-        feed = data.feed;
-        title = savedTitle;
-        feedUrl = data.feed.url || '';
-        category = savedCategory;
-        enabled = savedEnabled;
-        openMode = savedOpenMode ?? '';
-        pollInterval =
-          data.feed.poll_interval_mins == null
-            ? ''
-            : String(data.feed.poll_interval_mins);
-        useProxy = Boolean(data.feed.use_proxy);
-        fetchFullText = Boolean(data.feed.fetch_full_text);
-        cssSelector = String(data.feed.css_selector ?? '');
-        authUsername = String(data.feed.auth_username ?? '');
-        userAgent = String(data.feed.user_agent ?? '');
-        authPassword = '';
-        clearAuthPassword = false;
-        cookieHeader = '';
-        clearCookieHeader = false;
-        removeSelector = String(data.feed.remove_selector ?? '');
+        applySavedFeedState(data.feed);
         saving = false;
       }
       if (typeof data.queuedCrawls === 'number' && data.queuedCrawls > 0) {
@@ -1243,7 +1563,7 @@
           {/if}
         </div>
       {/if}
-      {#if feed.error_count > 0 || feed.last_fetch_status === 'error'}
+      {#if !showRedirectBanner && (feed.error_count > 0 || feed.last_fetch_status === 'error')}
         {@const displayErrorCount = Math.max(1, Number(feed.error_count || 0))}
         <p class="mt-3 break-words text-sm text-error-300">
           {displayErrorCount} failed {displayErrorCount === 1
@@ -1253,7 +1573,7 @@
         </p>
       {/if}
 
-      {#if Number(pageData.feedHealth?.crawlFailureCount || 0) > 0 || Number(pageData.feedHealth?.crawlPendingCount || 0) > 0}
+      {#if !showRedirectBanner && (Number(pageData.feedHealth?.crawlFailureCount || 0) > 0 || Number(pageData.feedHealth?.crawlPendingCount || 0) > 0)}
         <p class="mt-3 break-words text-xs text-warning-300">
           {#if Number(pageData.feedHealth?.crawlFailureCount || 0) > 0}
             {pageData.feedHealth?.crawlFailureCount} failed full-text {pageData
@@ -1280,7 +1600,7 @@
     {/snippet}
 
     {#snippet actions()}
-      {#if Number(pageData.feedHealth?.crawlFailureCount || 0) > 0}
+      {#if !showRedirectBanner && Number(pageData.feedHealth?.crawlFailureCount || 0) > 0}
         <SpinnerButton
           bind:buttonEl={retryCrawlsButtonEl}
           baseClass="btn preset-tonal inline-flex h-10 items-center justify-center gap-2 px-3 text-xs"
@@ -1356,11 +1676,15 @@
         {/snippet}
       </ToggleButton>
       <button
+        bind:this={settingsButtonEl}
         type="button"
         class="btn preset-filled-surface-200-800 flex h-10 w-10 items-center justify-center p-0 lg:w-auto lg:gap-2 lg:px-3.5"
         onclick={() => {
           showSettings = !showSettings;
-          if (!showSettings) confirmingAction = null;
+          if (!showSettings) {
+            confirmingAction = null;
+            pendingCredentialRedirectConfirm = false;
+          }
         }}
         aria-label="Settings"
         aria-expanded={showSettings}
@@ -1382,6 +1706,133 @@
       </button>
     {/snippet}
   </StreamHeader>
+
+  {#if showRedirectBanner}
+    <section
+      aria-labelledby="feed-redirect-banner-heading"
+      class="mb-6 rounded-xl border border-amber-500/30 bg-amber-950/25 px-5 py-4 shadow-sm"
+    >
+      <div
+        class="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between"
+      >
+        <div class="max-w-3xl space-y-1.5">
+          <div class="flex items-center gap-2">
+            <svg
+              class="h-4 w-4 shrink-0 text-amber-400"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              viewBox="0 0 24 24"
+              aria-hidden="true"
+            >
+              <path
+                d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+            <h2
+              id="feed-redirect-banner-heading"
+              class="text-sm font-semibold text-amber-200"
+            >
+              {feed.poll_suspended_reason === 'auth_redirect'
+                ? 'Cross-origin redirect requires confirmation'
+                : 'Redirect target matches an existing subscription'}
+            </h2>
+          </div>
+
+          {#if feed.poll_suspended_reason === 'auth_redirect'}
+            <p class="text-xs leading-relaxed text-amber-100/85">
+              Publisher permanently moved from
+              <span class="font-mono text-amber-200">{redirectFromDisplay}</span
+              >
+              to
+              <span class="font-mono text-amber-200">{redirectToDisplay}</span>.
+              Confirm before forwarding {redirectCredentialLabel} to the new origin,
+              or edit category and feed settings safely without migrating.
+            </p>
+            <p class="text-[11px] text-amber-300/70">
+              {#if blockedCrawlCount > 0}
+                Saved origin history and {blockedCrawlCount} blocked full-text {blockedCrawlCount ===
+                1
+                  ? 'crawl'
+                  : 'crawls'} will recover automatically once confirmed.
+              {:else}
+                Saved origin history will be preserved for OPML deduplication
+                once confirmed.
+              {/if}
+            </p>
+          {:else}
+            <p class="text-xs leading-relaxed text-amber-100/85">
+              Publisher permanently moved from
+              <span class="font-mono text-amber-200">{redirectFromDisplay}</span
+              >
+              to
+              <span class="font-mono text-amber-200"
+                >{redirectBannerTargetUrl || redirectToDisplay}</span
+              >, which already exists in your subscriptions. Remove the
+              duplicate feed before authorizing migration, or edit metadata and
+              settings safely without migrating.
+            </p>
+          {/if}
+
+          {#if bannerError}
+            <p class="pt-1 text-xs text-error-300" role="alert">
+              {bannerError}
+            </p>
+          {/if}
+        </div>
+
+        <div class="flex shrink-0 flex-wrap items-center gap-2">
+          <button
+            bind:this={authorizeRedirectBtnEl}
+            type="button"
+            class="rounded-lg bg-amber-500 px-3.5 py-2 text-xs font-semibold text-slate-950 shadow-sm transition-colors hover:bg-amber-400 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
+            aria-disabled={bannerBusy || saving}
+            aria-busy={bannerAction === 'authorize' || undefined}
+            onclick={(event) => {
+              if (guardAriaDisabledClick(event, bannerBusy || saving)) return;
+              void authorizeRedirectFromBanner();
+            }}
+            onkeydown={(event) =>
+              guardAriaDisabledKeydown(event, bannerBusy || saving)}
+          >
+            {bannerAction === 'authorize'
+              ? 'Authorizing…'
+              : 'Authorize redirect'}
+          </button>
+          <button
+            type="button"
+            class="rounded-lg border border-amber-500/30 bg-amber-950/60 px-3.5 py-2 text-xs font-medium text-amber-200 transition-colors hover:bg-amber-900/60 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
+            aria-disabled={bannerBusy || saving}
+            onclick={(event) => {
+              if (guardAriaDisabledClick(event, bannerBusy || saving)) return;
+              void openUpdateCredentialsFromBanner();
+            }}
+            onkeydown={(event) =>
+              guardAriaDisabledKeydown(event, bannerBusy || saving)}
+          >
+            Update credentials
+          </button>
+          <button
+            bind:this={pauseRedirectBtnEl}
+            type="button"
+            class="rounded-lg px-3 py-2 text-xs font-medium text-amber-300/80 transition-colors hover:bg-amber-950/40 hover:text-amber-200 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
+            aria-disabled={bannerBusy || saving}
+            aria-busy={bannerAction === 'pause' || undefined}
+            onclick={(event) => {
+              if (guardAriaDisabledClick(event, bannerBusy || saving)) return;
+              void pauseFeedFromBanner();
+            }}
+            onkeydown={(event) =>
+              guardAriaDisabledKeydown(event, bannerBusy || saving)}
+          >
+            {bannerAction === 'pause' ? 'Pausing…' : 'Pause feed'}
+          </button>
+        </div>
+      </div>
+    </section>
+  {/if}
 
   {#if pageData.showHiddenContent}
     <div
