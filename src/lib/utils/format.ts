@@ -3,7 +3,7 @@ import {
   hasShortcutModifiers,
   isEditableTarget,
   isModalTargetOrOpen,
-} from '#lib/utils/keyboard-shortcuts.ts';
+} from '#lib/utils/shortcut-targets.ts';
 
 const ALLOWED_TAGS = new Set<string>([
   'a',
