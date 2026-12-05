@@ -37,7 +37,7 @@ python -m pip install -r requirements-dev.txt
 
 `package.json` invokes `ruff` and `mypy` directly rather than `python3 -m ...` so standalone binaries, `.venv/bin`, and CI runners resolve tools consistently on `PATH`.
 
-- **Docker** (with `curl` on the host): Required for `jobs.docker` container smoke verification (`npm run test:container`).
+- **Docker** (including Docker Compose v2 via `docker compose`, and `curl` on the host): Required for `jobs.docker` container smoke verification (`npm run test:container`).
 - **Test secret**: Set `APP_SECRET` to a random value of at least 32 characters when running tests locally (`vitest.config.ts` isolates `.env` loading to `src/`, so a root `.env` file is not loaded during Vitest runs):
 
 ```bash
