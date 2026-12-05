@@ -994,6 +994,194 @@ export function extractFirstImgSrc(html: string, baseUrl?: string): string {
   return foundSrc;
 }
 
+const ENTITY_ONLY_VOID_TAGS = new Set(['br', 'hr', 'img', 'wbr']);
+
+const ENTITY_ONLY_HTML_CONTAINER_TAGS = new Set([
+  'a',
+  'abbr',
+  'b',
+  'bdi',
+  'bdo',
+  'blockquote',
+  'cite',
+  'code',
+  'del',
+  'dfn',
+  'div',
+  'em',
+  'h1',
+  'h2',
+  'h3',
+  'h4',
+  'h5',
+  'h6',
+  'i',
+  'ins',
+  'kbd',
+  'mark',
+  'p',
+  'q',
+  's',
+  'samp',
+  'script',
+  'small',
+  'span',
+  'strong',
+  'style',
+  'sub',
+  'sup',
+  'time',
+  'u',
+  'var',
+]);
+
+const ENTITY_ONLY_SAFE_CONTAINER_TAGS = new Set([
+  'a',
+  'abbr',
+  'article',
+  'b',
+  'bdi',
+  'bdo',
+  'blockquote',
+  'cite',
+  'code',
+  'del',
+  'dfn',
+  'div',
+  'em',
+  'figure',
+  'h1',
+  'h2',
+  'h3',
+  'h4',
+  'h5',
+  'h6',
+  'i',
+  'ins',
+  'kbd',
+  'li',
+  'mark',
+  'ol',
+  'p',
+  'pre',
+  'q',
+  's',
+  'samp',
+  'section',
+  'small',
+  'span',
+  'strong',
+  'sub',
+  'sup',
+  'table',
+  'time',
+  'u',
+  'ul',
+  'var',
+]);
+
+const MAX_ENTITY_ONLY_TAG_NAME_LENGTH = 10;
+
+function hasEntityDecodedHtmlTag(
+  decoded: string,
+  containerTags: ReadonlySet<string>,
+  allowComments: boolean,
+): boolean {
+  const len = decoded.length;
+  let openTags: Set<string> | undefined;
+  let pendingOpenTags: Set<string> | undefined;
+  let pendingTagEnd = -1;
+  let checkedUnclosedComment = false;
+  let nextGt = -1;
+  let cursor = 0;
+
+  while (cursor < len) {
+    const lt = decoded.indexOf('<', cursor);
+    if (lt === -1 || lt + 3 >= len) return false;
+
+    if (pendingTagEnd !== -1 && lt > pendingTagEnd) {
+      if (pendingOpenTags) {
+        openTags ??= new Set();
+        for (const pendingTag of pendingOpenTags) {
+          openTags.add(pendingTag);
+        }
+        pendingOpenTags.clear();
+      }
+      pendingTagEnd = -1;
+    }
+
+    if (decoded.startsWith('<!--', lt)) {
+      if (allowComments && !checkedUnclosedComment) {
+        if (decoded.indexOf('-->', lt + 4) !== -1) {
+          return true;
+        }
+        checkedUnclosedComment = true;
+      }
+      cursor = lt + 4;
+      continue;
+    }
+
+    const isClosing = decoded.charCodeAt(lt + 1) === 0x2f; /* / */
+    const nameStart = isClosing ? lt + 2 : lt + 1;
+    const firstCode = decoded.charCodeAt(nameStart);
+    const isFirstAlpha =
+      (firstCode >= 0x41 && firstCode <= 0x5a) ||
+      (firstCode >= 0x61 && firstCode <= 0x7a);
+    if (!isFirstAlpha) {
+      cursor = lt + 1;
+      continue;
+    }
+
+    let nameEnd = nameStart + 1;
+    while (nameEnd < len && isAsciiWordChar(decoded.charCodeAt(nameEnd))) {
+      nameEnd += 1;
+    }
+    if (nameEnd >= len) return false;
+
+    if (nextGt < nameEnd) {
+      nextGt = decoded.indexOf('>', nameEnd);
+      if (nextGt === -1) return false;
+    }
+
+    let nextCursor = nameEnd;
+    if (nameEnd - nameStart <= MAX_ENTITY_ONLY_TAG_NAME_LENGTH) {
+      const tagName = decoded.slice(nameStart, nameEnd).toLowerCase();
+      if (ENTITY_ONLY_VOID_TAGS.has(tagName)) {
+        return true;
+      }
+
+      if (isClosing) {
+        if (openTags?.has(tagName)) {
+          let ws = nameEnd;
+          while (ws < nextGt && isXmlWhitespace(decoded, ws)) {
+            ws += 1;
+          }
+          if (ws === nextGt) {
+            return true;
+          }
+          nextCursor = ws;
+        }
+      } else if (containerTags.has(tagName)) {
+        if (nextGt === nameEnd) {
+          openTags ??= new Set();
+          openTags.add(tagName);
+          cursor = nextGt + 1;
+          continue;
+        }
+        if (!openTags?.has(tagName)) {
+          pendingOpenTags ??= new Set();
+          pendingOpenTags.add(tagName);
+          pendingTagEnd = nextGt;
+        }
+      }
+    }
+
+    cursor = nextCursor;
+  }
+
+  return false;
+}
+
 function parseAtom(
   xml: string,
   baseUrl: string,
@@ -1161,13 +1349,14 @@ function parseAtom(
     }
     return undefined;
   };
-  const entityOnlyHtmlTagRe =
-    /<!--[\s\S]*?-->|<\/?(?:br|hr|img|wbr)\b[^>]*\/?>|<(a|abbr|b|bdi|bdo|blockquote|cite|code|del|dfn|div|em|h[1-6]|i|ins|kbd|mark|p|q|s|samp|script|small|span|strong|style|sub|sup|time|u|var)\b[^>]*>[\s\S]*?<\/\1\s*>/i;
   const isEntityOnlyHtml = (value: string) => {
     if (/<(?:!--|\/?[a-zA-Z!])/.test(value)) return false;
     if (!/&(?:lt|gt|#0*6[02]|#x0*3[ce]);/i.test(value)) return false;
     const decoded = decodeHtmlEntities(value);
-    return decoded !== value && entityOnlyHtmlTagRe.test(decoded);
+    return (
+      decoded !== value &&
+      hasEntityDecodedHtmlTag(decoded, ENTITY_ONLY_HTML_CONTAINER_TAGS, true)
+    );
   };
   const atomPlainText = (index: ElementIndex, name: string) => {
     const element = index.atom.get(name)?.[0];
@@ -1190,13 +1379,14 @@ function parseAtom(
     }
     return content;
   };
-  const entityOnlySafeContainerRe =
-    /<\/?(?:br|hr|img|wbr)\b[^>]*\/?>|<(a|abbr|article|b|bdi|bdo|blockquote|cite|code|del|dfn|div|em|figure|h[1-6]|i|ins|kbd|li|mark|ol|p|pre|q|s|samp|section|small|span|strong|sub|sup|table|time|u|ul|var)\b[^>]*>[\s\S]*?<\/\1\s*>/i;
   const isEntityOnlySafeHtml = (value: string) => {
     if (/<(?:!--|\/?[a-zA-Z!])/.test(value)) return false;
     if (!/&(?:lt|gt|#0*6[02]|#x0*3[ce]);/i.test(value)) return false;
     const decoded = decodeHtmlEntities(value);
-    return decoded !== value && entityOnlySafeContainerRe.test(decoded);
+    return (
+      decoded !== value &&
+      hasEntityDecodedHtmlTag(decoded, ENTITY_ONLY_SAFE_CONTAINER_TAGS, false)
+    );
   };
   const atomText = (
     index: ElementIndex,
