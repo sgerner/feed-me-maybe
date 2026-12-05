@@ -3830,4 +3830,110 @@ describe('synchronous feed resume reconciliation', () => {
       interactive: true,
     });
   });
+
+  it('queues and executes a fresh forced fetch when a feed is paused mid-fetch and immediately resumed before the canceled processing job unwinds', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const fetcherModule = await import('#lib/server/feed/fetcher.ts');
+    const {
+      enqueueFeedFetch,
+      runDueJobs,
+      setFeedFetchSettledHandler,
+      wakeActiveWorker,
+    } = await import('#lib/server/feed/job-queue.ts');
+    const { PATCH: patchFeed } =
+      await import('../../../routes/api/feeds/[id]/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, last_fetch_status, last_fetch_at, created_at, updated_at)
+       VALUES ('mid-cancel-resume', 'https://mid-cancel-resume.example/rss', 'Mid Cancel Resume', 1, 'success', ?, ?, ?)`,
+    ).run(now - 5_000, now - 10_000, now - 5_000);
+    db.prepare(
+      `INSERT INTO feed_fetch_logs (id, feed_id, status, started_at, completed_at, created_at)
+       VALUES ('prior-ok-mcr', 'mid-cancel-resume', 'success', ?, ?, ?)`,
+    ).run(now - 5_100, now - 5_000, now - 5_100);
+
+    let releaseFirstHttp!: () => void;
+    const firstHttpEntered = new Promise<void>((resolve) => {
+      vi.spyOn(fetcherModule, 'fetchFeed')
+        .mockImplementationOnce(async () => {
+          resolve();
+          await new Promise<void>((resumeHttp) => {
+            releaseFirstHttp = resumeHttp;
+          });
+          return {
+            success: true,
+            title: 'Stale Unwinding Response',
+            items: [
+              {
+                guid: 'stale-unwinding-item',
+                url: 'https://mid-cancel-resume.example/stale',
+                title: 'Should Be Canceled',
+                summary: 'Canceled mid-flight',
+                categories: [],
+              },
+            ],
+          };
+        })
+        .mockResolvedValueOnce({
+          success: true,
+          title: 'Fresh Resumed Response',
+          items: [
+            {
+              guid: 'fresh-resumed-item',
+              url: 'https://mid-cancel-resume.example/fresh',
+              title: 'Freshly Ingested On Resume',
+              summary: 'Fresh item after resume',
+              categories: [],
+            },
+          ],
+        });
+    });
+
+    setFeedFetchSettledHandler(() => {
+      wakeActiveWorker({ maxJobs: 12 });
+    });
+
+    try {
+      enqueueFeedFetch('mid-cancel-resume', { force: true, now });
+      const workerPromise = runDueJobs({ maxJobs: 12 });
+      await firstHttpEntered;
+
+      // Pause mid-fetch while processing forced fetch #1 is still in flight
+      const pauseRes = await patchFeed(
+        feedPatchEvent('mid-cancel-resume', { enabled: false }),
+      );
+      expect(pauseRes.status).toBe(200);
+
+      // Immediately resume while processing forced fetch #1 is still unwinding
+      const resumeRes = await patchFeed(
+        feedPatchEvent('mid-cancel-resume', { enabled: true }),
+      );
+      expect(resumeRes.status).toBe(200);
+
+      // Release slow HTTP call #1 -> fetch #1 aborts as 'canceled' and follow-up fetch #2 runs immediately
+      releaseFirstHttp();
+      await workerPromise;
+      await runDueJobs({ maxJobs: 12 });
+
+      const ingestedGuids = db
+        .prepare(
+          "SELECT guid FROM articles WHERE feed_id = 'mid-cancel-resume' ORDER BY guid",
+        )
+        .pluck()
+        .all() as string[];
+      expect(ingestedGuids).toEqual(['fresh-resumed-item']);
+
+      const logStatuses = db
+        .prepare(
+          "SELECT status FROM feed_fetch_logs WHERE feed_id = 'mid-cancel-resume' ORDER BY created_at ASC, rowid ASC",
+        )
+        .pluck()
+        .all() as string[];
+      expect(logStatuses).toEqual(['success', 'canceled', 'success']);
+    } finally {
+      setFeedFetchSettledHandler(null);
+    }
+  });
 });
