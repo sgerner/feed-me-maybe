@@ -20,17 +20,48 @@ export const POST: RequestHandler = async ({ params, locals }) => {
             result.errors[0] ||
             'Failed to send article to external service due to unreadable webhook credentials',
           queued: 0,
+          delivered: 0,
+          retrying: 0,
           failed: result.failed,
           deliveryIds: result.deliveryIds,
         },
         { status: 409 },
       );
     }
+
+    const statusSuffix =
+      typeof result.lastStatus === 'number'
+        ? ` (HTTP ${result.lastStatus})`
+        : '';
+    const retryMessage =
+      result.retrying > 0
+        ? `External save queued for retry${statusSuffix}`
+        : undefined;
+    const failureMessage =
+      result.failed > 0
+        ? result.errors[0] || `External save failed${statusSuffix}`
+        : undefined;
+
     return Response.json({
-      success: true,
+      success:
+        result.failed === 0 &&
+        result.retrying === 0 &&
+        (result.delivered > 0 || result.queued === 0),
       queued: result.queued,
-      ...(result.failed > 0
-        ? { failed: result.failed, warning: result.errors[0] }
+      delivered: result.delivered,
+      retrying: result.retrying,
+      failed: result.failed,
+      ...(typeof result.lastStatus === 'number'
+        ? { status: result.lastStatus }
+        : {}),
+      ...(result.retrying > 0 && result.failed === 0 && retryMessage
+        ? { warning: retryMessage }
+        : {}),
+      ...(result.failed > 0 && result.delivered === 0 && result.retrying === 0
+        ? { error: failureMessage }
+        : {}),
+      ...(result.failed > 0 && (result.delivered > 0 || result.retrying > 0)
+        ? { warning: failureMessage }
         : {}),
       deliveryIds: result.deliveryIds,
     });

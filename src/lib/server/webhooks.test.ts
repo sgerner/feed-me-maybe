@@ -1930,9 +1930,9 @@ describe('Webhooks', () => {
         disabledDeliveryId,
       ]);
 
-      // 3. Disabling a webhook while a non-replay retry is queued fails the retry
-      // without sending an extra HTTP attempt or inflating attempts, while manual
-      // replay still succeeds with the same deliveryId.
+      // 3. Disabling a webhook while a non-replay retry is queued pauses the retry
+      // in a pending state without sending an extra HTTP attempt or inflating attempts,
+      // while manual replay still succeeds with the same deliveryId.
       await updateWebhook(hookId, { enabled: true });
       fetchMock.mockResolvedValueOnce(
         new Response('Upstream Retry Needed', { status: 503 }),
@@ -1977,9 +1977,9 @@ describe('Webhooks', () => {
           )
           .get(midRetryDeliveryId),
       ).toEqual({
-        status: 'failed',
+        status: 'retrying',
         attempts: 1,
-        error_message: 'Webhook disabled',
+        error_message: 'HTTP 503: Request failed',
         next_retry_at: null,
       });
 
@@ -2620,6 +2620,428 @@ describe('Webhooks', () => {
       vi.useRealTimers();
       errorLog.mockRestore();
       logSpy.mockRestore();
+    }
+  });
+
+  it('pauses during HTTP 503 backoff and in-flight disable without failing, and re-enables without duplicate requests', async () => {
+    const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const db = getDb();
+    try {
+      const hookId = await createWebhook('Pause Resume Hook', WEBHOOK_URL, [
+        'article.saved',
+      ]);
+
+      const sentDeliveryIds: string[] = [];
+      fetchMock.mockImplementationOnce(
+        async (_input: string | URL, init?: RequestInit) => {
+          sentDeliveryIds.push(
+            new Headers(init?.headers).get('x-feed-me-maybe-delivery') || '',
+          );
+          return new Response('Temporary Downtime', { status: 503 });
+        },
+      );
+
+      const firstDispatch = await dispatchWebhookEvent({
+        type: 'article.saved',
+        timestamp: 1700010000000,
+        payload: {
+          article: {
+            id: 'pause-503-art',
+            title: 'Pause 503 Story',
+            url: 'https://example.com/pause-503',
+          },
+        },
+      });
+      const deliveryId = firstDispatch.deliveryIds[0]!;
+      expect(firstDispatch).toMatchObject({
+        queued: 1,
+        delivered: 0,
+        retrying: 1,
+        failed: 0,
+        lastStatus: 503,
+      });
+
+      // Pause while in HTTP 503 backoff
+      await updateWebhook(hookId, { enabled: false });
+      const pausedHook = getWebhooks().find((h) => h.id === hookId)!;
+      expect(pausedHook.paused_deliveries_count).toBe(1);
+      expect(
+        db
+          .prepare(
+            'SELECT status, attempts, job_id, next_retry_at FROM webhook_deliveries WHERE id = ?',
+          )
+          .get(deliveryId),
+      ).toEqual({
+        status: 'retrying',
+        attempts: 1,
+        job_id: null,
+        next_retry_at: null,
+      });
+
+      // Re-enable once upstream recovers: delivers once without duplicate requests
+      fetchMock.mockImplementationOnce(
+        async (_input: string | URL, init?: RequestInit) => {
+          sentDeliveryIds.push(
+            new Headers(init?.headers).get('x-feed-me-maybe-delivery') || '',
+          );
+          return new Response('OK', { status: 200 });
+        },
+      );
+      await updateWebhook(hookId, { enabled: true });
+
+      expect(sentDeliveryIds).toEqual([deliveryId, deliveryId]);
+      expect(
+        db
+          .prepare(
+            'SELECT status, attempts, response_status, next_retry_at FROM webhook_deliveries WHERE id = ?',
+          )
+          .get(deliveryId),
+      ).toEqual({
+        status: 'delivered',
+        attempts: 2,
+        response_status: 200,
+        next_retry_at: null,
+      });
+
+      // Also verify an in-flight delivery encountering a disabled DB state stays pending
+      let releaseInFlight!: (res: Response) => void;
+      fetchMock.mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            releaseInFlight = resolve;
+          }),
+      );
+      const { enqueueWebhookEvent } = await import('./webhooks');
+      const inFlightEnqueued = enqueueWebhookEvent({
+        type: 'article.saved',
+        timestamp: 1700010005000,
+        payload: {
+          article: {
+            id: 'inflight-disable-art',
+            title: 'Inflight Disable Story',
+            url: 'https://example.com/inflight-disable',
+          },
+        },
+      });
+      const inFlightId = inFlightEnqueued.deliveryIds[0]!;
+      const runPromise = runDueJobs({
+        maxJobs: 4,
+        types: [WEBHOOK_DELIVER_JOB_TYPE],
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      db.prepare('UPDATE webhooks SET enabled = 0 WHERE id = ?').run(hookId);
+      releaseInFlight(new Response('Maintenance', { status: 503 }));
+      await runPromise;
+
+      expect(
+        db
+          .prepare(
+            'SELECT status, attempts, job_id, completed_at FROM webhook_deliveries WHERE id = ?',
+          )
+          .get(inFlightId),
+      ).toEqual({
+        status: 'retrying',
+        attempts: 1,
+        job_id: null,
+        completed_at: null,
+      });
+
+      fetchMock.mockResolvedValueOnce(
+        new Response('Recovered', { status: 200 }),
+      );
+      await updateWebhook(hookId, { enabled: true });
+      expect(
+        db
+          .prepare(
+            'SELECT status, attempts FROM webhook_deliveries WHERE id = ?',
+          )
+          .get(inFlightId),
+      ).toEqual({
+        status: 'delivered',
+        attempts: 2,
+      });
+
+      deleteWebhook(hookId);
+    } finally {
+      errorLog.mockRestore();
+    }
+  });
+
+  it('requeues and delivers all 16 unreadable-credential failures after restoring APP_SECRET and running startPolling()', async () => {
+    const originalSecret = process.env.APP_SECRET;
+    const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const db = getDb();
+    const { pollFeeds, startPolling, stopPolling } =
+      await import('#lib/server/poller.ts');
+
+    let hookId = '';
+    try {
+      stopPolling();
+      process.env.APP_SECRET = 'a'.repeat(32);
+      const tokenHeader = `${'Tok'}${'en'} restore-16-key`;
+      hookId = await createWebhook(
+        'Restore 16 Hook',
+        WEBHOOK_URL,
+        ['article.saved'],
+        'restore-16-signing-secret',
+        { preset: 'readwise', headers: { Authorization: tokenHeader } },
+      );
+
+      // Mismatch APP_SECRET as happens before restoring APP_SECRET after DB restore
+      process.env.APP_SECRET = 'b'.repeat(32);
+      const createdIds: string[] = [];
+      for (let i = 1; i <= 16; i += 1) {
+        const res = await dispatchWebhookEvent({
+          type: 'article.saved',
+          timestamp: 1700020000000 + i * 1000,
+          payload: {
+            article: {
+              id: `restore-art-${i}`,
+              title: `Restore Story ${i}`,
+              url: `https://example.com/restore-${i}`,
+            },
+          },
+        });
+        expect(res.queued).toBe(0);
+        expect(res.failed).toBe(1);
+        createdIds.push(res.deliveryIds[0]!);
+      }
+
+      expect(createdIds).toHaveLength(16);
+      // getWebhooks() caps recent UI deliveries at 15, while 16 blocked rows exist in SQLite
+      expect(
+        getWebhooks().find((h) => h.id === hookId)?.deliveries,
+      ).toHaveLength(15);
+
+      // Restore original APP_SECRET and run startup recovery via startPolling() + pollFeeds()
+      process.env.APP_SECRET = 'a'.repeat(32);
+      const deliveredOrder: string[] = [];
+      fetchMock.mockImplementation(
+        async (_input: string | URL, init?: RequestInit) => {
+          deliveredOrder.push(
+            new Headers(init?.headers).get('x-feed-me-maybe-delivery') || '',
+          );
+          return new Response('OK', { status: 200 });
+        },
+      );
+
+      startPolling();
+      stopPolling();
+
+      expect(
+        db
+          .prepare(
+            "SELECT COUNT(*) FROM webhook_deliveries WHERE webhook_id = ? AND status = 'queued'",
+          )
+          .pluck()
+          .get(hookId),
+      ).toBe(16);
+
+      await pollFeeds();
+
+      expect(deliveredOrder).toEqual(createdIds);
+      expect(
+        db
+          .prepare(
+            "SELECT COUNT(*) FROM webhook_deliveries WHERE webhook_id = ? AND status = 'delivered'",
+          )
+          .pluck()
+          .get(hookId),
+      ).toBe(16);
+      expect(getWebhooks().find((h) => h.id === hookId)?.last_error).toBeNull();
+    } finally {
+      stopPolling();
+      process.env.APP_SECRET = originalSecret;
+      if (hookId) deleteWebhook(hookId);
+      errorLog.mockRestore();
+      logSpy.mockRestore();
+    }
+  });
+
+  it('triggers immediate retries on URL/preset/secret/header updates while keeping Retry-After on unchanged hosts, retains last_error while failed deliveries remain, retries all failed, and merges headers in place', async () => {
+    const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const originalSecret = process.env.APP_SECRET;
+    const db = getDb();
+    const { getNextQueuedJobAt } =
+      await import('#lib/server/feed/job-queue.ts');
+    const { retryFailedWebhookDeliveries, WebhookValidationError } =
+      await import('./webhooks');
+
+    let hookId = '';
+    try {
+      const initialAuth = `${'Tok'}${'en'} rdw-initial`;
+      hookId = await createWebhook(
+        'Header Merge & Rate Limit Hook',
+        'https://1.1.1.1/api/v3/save/',
+        ['article.manual_save'],
+        'sig-v1',
+        {
+          preset: 'readwise',
+          headers: {
+            Authorization: initialAuth,
+            'CF-Access-Client-Secret': 'cf-secret-1',
+            'X-Source-Instance': 'home-lab',
+          },
+        },
+      );
+
+      // Verify getWebhooks() exposes custom header names without values
+      const initialPublic = getWebhooks().find((h) => h.id === hookId)!;
+      expect(initialPublic).toMatchObject({
+        has_headers: 1,
+        header_count: 3,
+        has_auth_header: true,
+        custom_header_names: ['CF-Access-Client-Secret', 'X-Source-Instance'],
+      });
+      expect(JSON.stringify(initialPublic)).not.toContain('rdw-initial');
+      expect(JSON.stringify(initialPublic)).not.toContain('cf-secret-1');
+
+      // Rotate preset Authorization token -> preserves custom headers
+      const rotatedAuth = `${'Tok'}${'en'} rdw-rotated`;
+      await updateWebhook(hookId, {
+        headers: { Authorization: rotatedAuth },
+      });
+
+      // Add custom header + remove X-Source-Instance -> preserves rotated Authorization + CF-Access-Client-Secret
+      await updateWebhook(hookId, {
+        headers: {
+          'X-Env': 'production',
+          'x-source-instance': null,
+        },
+      });
+
+      let capturedHeaders: Headers | null = null;
+      fetchMock.mockImplementationOnce(
+        async (_input: string | URL, init?: RequestInit) => {
+          capturedHeaders = new Headers(init?.headers);
+          return new Response('Saved', { status: 200 });
+        },
+      );
+      await dispatchWebhookEvent({
+        type: 'article.manual_save',
+        timestamp: 1700030000000,
+        payload: {
+          article: {
+            id: 'merged-hdr-art',
+            title: 'Merged Header Story',
+            url: 'https://example.com/merged-hdr',
+          },
+        },
+      });
+      expect(capturedHeaders!.get('authorization')).toBe(rotatedAuth);
+      expect(capturedHeaders!.get('cf-access-client-secret')).toBe(
+        'cf-secret-1',
+      );
+      expect(capturedHeaders!.get('x-env')).toBe('production');
+      expect(capturedHeaders!.get('x-source-instance')).toBeNull();
+
+      // Unreadable stored headers reject partial merge unless replaceHeaders: true or headers: null
+      process.env.APP_SECRET = 'c'.repeat(32);
+      await expect(
+        updateWebhook(hookId, { headers: { 'X-Partial': 'nope' } }),
+      ).rejects.toThrow(WebhookValidationError);
+      process.env.APP_SECRET = originalSecret;
+
+      // Retry-After on unchanged host is preserved across secret/header updates,
+      // while changing host triggers immediate retry!
+      const baseNow = Date.now() + 10_000;
+      vi.useFakeTimers();
+      vi.setSystemTime(baseNow);
+
+      fetchMock.mockResolvedValueOnce(
+        new Response('Rate Limited', {
+          status: 429,
+          headers: { 'Retry-After': '120' },
+        }),
+      );
+      const rateLimited = await dispatchWebhookEvent({
+        type: 'article.manual_save',
+        timestamp: baseNow,
+        payload: {
+          article: {
+            id: 'rl-art',
+            title: 'Rate Limited Story',
+            url: 'https://example.com/rl',
+          },
+        },
+      });
+      const rlId = rateLimited.deliveryIds[0]!;
+      expect(getNextQueuedJobAt(baseNow)).toBe(baseNow + 120_000);
+
+      // Updating signing secret on SAME host keeps the 120s Retry-After window
+      fetchMock.mockClear();
+      await updateWebhook(hookId, { secret: 'sig-v2' });
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(getNextQueuedJobAt(baseNow)).toBe(baseNow + 120_000);
+
+      // Changing target host clears Retry-After and retries immediately!
+      fetchMock.mockResolvedValueOnce(
+        new Response('OK on new host', { status: 200 }),
+      );
+      await updateWebhook(hookId, { url: 'https://8.8.8.8/api/v3/save/' });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(
+        db
+          .prepare(
+            'SELECT status, attempts FROM webhook_deliveries WHERE id = ?',
+          )
+          .get(rlId),
+      ).toEqual({ status: 'delivered', attempts: 2 });
+      vi.useRealTimers();
+
+      // Retaining last_error while failed deliveries remain (even after a 200 test ping) + retryFailedWebhookDeliveries
+      fetchMock.mockResolvedValueOnce(
+        new Response('Unauthorized', {
+          status: 401,
+          statusText: 'Unauthorized',
+        }),
+      );
+      const permFail = await dispatchWebhookEvent({
+        type: 'article.manual_save',
+        timestamp: 1700050000000,
+        payload: {
+          article: {
+            id: 'perm-fail-art',
+            title: 'Perm Fail Story',
+            url: 'https://example.com/perm-fail',
+          },
+        },
+      });
+      expect(permFail).toMatchObject({
+        queued: 1,
+        delivered: 0,
+        retrying: 0,
+        failed: 1,
+        lastStatus: 401,
+      });
+
+      // 200 test ping does NOT wipe last_error while permFail remains failed
+      fetchMock.mockResolvedValueOnce(new Response('Pong', { status: 200 }));
+      expect((await testWebhook(hookId)).ok).toBe(true);
+      const afterPing = getWebhooks().find((h) => h.id === hookId)!;
+      expect(afterPing.retryable_failed_count).toBe(1);
+      expect(afterPing.last_error).toBe('HTTP 401: Unauthorized');
+
+      // Retry all failed items succeeds and clears last_error
+      fetchMock.mockResolvedValueOnce(
+        new Response('Accepted', { status: 200 }),
+      );
+      const batchResult = await retryFailedWebhookDeliveries(hookId);
+      expect(batchResult).toEqual({
+        ok: true,
+        retried: 1,
+        delivered: 1,
+        retrying: 0,
+        failed: 0,
+        error: null,
+      });
+      expect(getWebhooks().find((h) => h.id === hookId)?.last_error).toBeNull();
+    } finally {
+      vi.useRealTimers();
+      process.env.APP_SECRET = originalSecret;
+      if (hookId) deleteWebhook(hookId);
+      errorLog.mockRestore();
     }
   });
 });
