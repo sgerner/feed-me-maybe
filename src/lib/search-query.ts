@@ -1311,6 +1311,22 @@ export function hasExplicitStateFilter(rawQuery: string): boolean {
   );
 }
 
+export function streamIncludesHiddenOrRejectedSearch(
+  rawQuery: string,
+): boolean {
+  try {
+    const parsed = parseSearchQuery(rawQuery);
+    return Boolean(parsed.filters.hidden || parsed.filters.rejected);
+  } catch {
+    const analyzed = analyzeQueryStateTokens(rawQuery);
+    return (
+      !analyzed.hasInvalidStateToken &&
+      (analyzed.effectiveState === 'hidden' ||
+        analyzed.effectiveState === 'rejected')
+    );
+  }
+}
+
 export function isReadOnlySearchQuery(rawQuery: string): boolean {
   try {
     const parsed = parseSearchQuery(rawQuery);
@@ -1693,6 +1709,8 @@ export function shouldRemoveOfflineUpdatedArticle(
   },
   options: StreamRemovalOptions & {
     wasHiddenOrRejected?: boolean;
+    feedbackMode?: 'standard' | 'boost';
+    allowHidden?: boolean;
   } = {},
 ): boolean {
   if (options.historyOnly) {
@@ -1710,6 +1728,11 @@ export function shouldRemoveOfflineUpdatedArticle(
   const effectiveRemoveOnUnsave = Boolean(
     options.savedOnly || options.removeOnUnsave,
   );
+  const allowHidden =
+    Boolean(options.savedOnly) ||
+    Boolean(options.keepHiddenCards) ||
+    Boolean(options.allowHidden) ||
+    options.feedbackMode === 'boost';
   const isNowHiddenOrRejected = Boolean(
     updated.hidden || updated.thumbs_down || updated.rejected,
   );
@@ -1718,7 +1741,7 @@ export function shouldRemoveOfflineUpdatedArticle(
   );
 
   return Boolean(
-    (!options.savedOnly && !options.keepHiddenCards && isNowHiddenOrRejected) ||
+    (!allowHidden && isNowHiddenOrRejected) ||
     (effectiveRemoveOnUnsave && !updated.saved) ||
     (options.removeOnRestore && becameRestored) ||
     (options.unreadOnly && !options.savedOnly && updated.read),

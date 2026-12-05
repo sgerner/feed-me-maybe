@@ -207,7 +207,10 @@ export function installOfflineSync(
     } | null;
     if (
       message?.type === 'FEED_ME_MAYBE_OUTBOX_RESULT' &&
-      (message.scope === normalizedScope || message.scope === userScope) &&
+      (message.scope === normalizedScope ||
+        message.scope === userScope ||
+        (typeof message.scope === 'string' &&
+          normalizeOfflineScope(message.scope) === normalizedScope)) &&
       message.result
     ) {
       options.onReplay?.(message.result);
@@ -225,7 +228,8 @@ export function installOfflineSync(
       message?.type === 'FEED_ME_MAYBE_REPLAY_OUTBOX' &&
       (!message.scope ||
         message.scope === normalizedScope ||
-        message.scope === userScope)
+        message.scope === userScope ||
+        normalizeOfflineScope(message.scope) === normalizedScope)
     ) {
       replay({ resumeAuth: false });
     }

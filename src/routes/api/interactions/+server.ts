@@ -106,12 +106,30 @@ export const POST: RequestHandler = async ({ request, locals }) => {
   }
   const articleId = rawArticleId.trim();
   const visibleArticleIds = readVisibleArticleIds(body.visibleArticleIds);
+  if (body.hideOnOpen !== undefined && typeof body.hideOnOpen !== 'boolean') {
+    return Response.json(
+      { error: 'hideOnOpen must be a boolean' },
+      { status: 400 },
+    );
+  }
+  const hideOnOpen = body.hideOnOpen;
   const rawQueuedAt =
     typeof body.queuedAt === 'number'
       ? body.queuedAt
       : Number(request.headers.get('x-offline-queued-at') || NaN);
   const queuedAt =
     Number.isFinite(rawQueuedAt) && rawQueuedAt > 0 ? rawQueuedAt : undefined;
+
+  const rawIdempotencyKey =
+    request.headers.get('idempotency-key') ??
+    request.headers.get('x-idempotency-key') ??
+    (typeof body.idempotencyKey === 'string' ? body.idempotencyKey : null);
+  const onlineIdempotencyKey =
+    typeof rawIdempotencyKey === 'string' &&
+    rawIdempotencyKey.trim().length > 0 &&
+    rawIdempotencyKey.trim().length <= 180
+      ? `open:${rawIdempotencyKey.trim()}`
+      : undefined;
 
   const actions: Partial<Record<string, ArticleStateAction>> = {
     read: 'read',
@@ -125,13 +143,19 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     thumbs_down: 'reject',
     boost: 'boost',
     restore: 'restore',
+    open: 'open',
   };
 
   // The service worker replays mutations through this compatibility endpoint
-  // so older clients and the installed PWA share one queue contract. Route
-  // all non-open state mutations through the versioned state API for unified,
-  // idempotent behavior across online and offline callers.
-  if (hasOfflineProtocol && offlineKey) {
+  // so older clients and the installed PWA share one queue contract, and
+  // idempotent/explicit-intent `open` requests route through the versioned
+  // state API while legacy online `open` calls preserve recordInteraction
+  // compatibility.
+  if (
+    (hasOfflineProtocol && offlineKey) ||
+    (type === 'open' &&
+      (Boolean(onlineIdempotencyKey) || hideOnOpen !== undefined))
+  ) {
     const action = actions[type as InteractionType];
     if (!action) {
       return Response.json(
@@ -139,21 +163,34 @@ export const POST: RequestHandler = async ({ request, locals }) => {
         { status: 400 },
       );
     }
+    const resolvedIdempotencyKey =
+      hasOfflineProtocol && offlineKey
+        ? `offline:${offlineKey}`
+        : onlineIdempotencyKey;
     const previousServerStateAt = readServerStateWatermark();
     try {
       const result = applyArticleState({
         articleIds: [articleId],
         action,
-        idempotencyKey: `offline:${offlineKey}`,
-        ...(queuedAt !== undefined ? { queuedAt } : {}),
+        ...(resolvedIdempotencyKey
+          ? { idempotencyKey: resolvedIdempotencyKey }
+          : {}),
+        ...(hasOfflineProtocol && queuedAt !== undefined ? { queuedAt } : {}),
+        ...(action === 'open' && hideOnOpen !== undefined
+          ? { hideOnOpen }
+          : {}),
         ...(REACTION_TYPES.has(type as InteractionType) &&
         visibleArticleIds.length
           ? { visibleArticleIds }
           : {}),
       });
       const serverStateAt = readServerStateWatermark();
+      const after = result.changes?.[0]?.after;
       return Response.json({
         success: true,
+        ...(action === 'open' && after
+          ? { read: after.read, hidden: after.hidden }
+          : {}),
         ...result,
         ...(previousServerStateAt !== undefined
           ? { previousServerStateAt }

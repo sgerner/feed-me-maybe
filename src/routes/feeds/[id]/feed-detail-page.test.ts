@@ -15,6 +15,7 @@ import {
   it,
   vi,
 } from 'vitest';
+import { ARTICLE_SORT_OPTIONS } from '#lib/constants/article-sort.ts';
 import {
   buildFeedFirstPageHref,
   formatClearFeedResultToast,
@@ -324,6 +325,7 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
         'export const fade = () => ({ duration: 0 });',
         'export const fly = () => ({ duration: 0 });',
         'export const ARTICLE_OPEN_MODES = [{ value: "reader", label: "Reader" }, { value: "tab", label: "Original Tab" }];',
+        `export const ARTICLE_SORT_OPTIONS = ${JSON.stringify(ARTICLE_SORT_OPTIONS)};`,
         'export const goto = (...args) => globalThis.__feedDetailTestMocks.goto(...args);',
         'export const refreshAll = (...args) => globalThis.__feedDetailTestMocks.refreshAll(...args);',
         'export const page = { get url() { return globalThis.__feedDetailTestMocks.pageStore.url; }, get data() { return globalThis.__feedDetailTestMocks.pageStore.data; } };',
@@ -410,6 +412,10 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
           `from ${JSON.stringify(stubsUrl)}`,
         )
         .replace(
+          /from\s+['"]#lib\/constants\/article-sort\.ts['"]/g,
+          `from ${JSON.stringify(stubsUrl)}`,
+        )
+        .replace(
           /from\s+['"]#lib\/client\/csrf\.ts['"]/g,
           `from ${JSON.stringify(stubsUrl)}`,
         )
@@ -477,6 +483,10 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
       'src/lib/components/PullToRefresh.svelte',
       'PullToRefresh.mjs',
     );
+    const articleSortPillsUrl = await compileFile(
+      'src/lib/components/ArticleSortPills.svelte',
+      'ArticleSortPills.mjs',
+    );
     const feedConfirmDialogUrl = await compileFile(
       'src/lib/components/FeedConfirmDialog.svelte',
       'FeedConfirmDialog.mjs',
@@ -509,6 +519,7 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
       {
         '#lib/components/PullToRefresh.svelte': pullToRefreshUrl,
         '#lib/components/ArticleList.svelte': stubArticleListUrl,
+        '#lib/components/ArticleSortPills.svelte': articleSortPillsUrl,
         '#lib/components/FeedConfirmDialog.svelte': feedConfirmDialogUrl,
         '#lib/components/SpinnerButton.svelte': spinnerButtonUrl,
         '#lib/components/StreamHeader.svelte': streamHeaderUrl,

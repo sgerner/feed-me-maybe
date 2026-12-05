@@ -4,7 +4,7 @@ import { normalizeCategory } from '#lib/category.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   parseArticleSort,
-  queryGlobalArticleRanking,
+  queryGlobalArticlePage,
 } from '#lib/server/ranking.ts';
 
 export const load: PageServerLoad = async ({ locals, url }) => {
@@ -15,8 +15,6 @@ export const load: PageServerLoad = async ({ locals, url }) => {
   const db = getDb();
   const category = normalizeCategory(url.searchParams.get('category'));
   const sort = parseArticleSort(url.searchParams.get('sort'));
-  const conditions = category ? ' AND normalize_category(f.category) = ?' : '';
-  const parameters = category ? [category] : [];
 
   const page = Math.max(
     1,
@@ -25,27 +23,23 @@ export const load: PageServerLoad = async ({ locals, url }) => {
   const limit = 25;
   const offset = (page - 1) * limit;
   const snapshotAt = Date.now();
-  const whereClause =
-    'f.enabled = 1 AND a.hidden = 0 AND a.thumbs_down = 0' +
-    conditions +
-    ' AND a.fetched_at <= ?';
 
-  const initialRows = queryGlobalArticleRanking(
-    db,
-    whereClause,
-    [...parameters, snapshotAt],
-    limit + 1,
-    offset,
+  const pageResult = queryGlobalArticlePage(db, {
+    category,
     sort,
-  );
-  const articles = initialRows.slice(0, limit);
+    snapshotAt,
+    limit,
+    offset,
+  });
 
   return {
     category,
     sort,
-    articles,
+    articles: pageResult.articles,
     page,
-    initialHasMore: initialRows.length > limit,
-    snapshotAt,
+    initialHasMore: pageResult.hasMore,
+    nextCursor: pageResult.nextCursor,
+    snapshotAt: pageResult.snapshotAt,
+    snapshotRevision: pageResult.snapshotRevision,
   };
 };

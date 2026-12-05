@@ -598,7 +598,7 @@ describe('Reader speech and toolbar focus retention', () => {
                   export const cacheArticles = async () => {};
                   export const getCachedArticles = async () => [];
                   export const applyMutationToCachedArticle = async () => {};
-                  export const clearSupersededOfflineMutations = async () => {};
+                  export const clearSupersededOfflineMutations = async () => [];
                   export const enqueueOfflineMutation = async () => {};
                 `,
                 loader: 'js',
@@ -1659,6 +1659,7 @@ describe('Reader speech and toolbar focus retention', () => {
           '<p><a href="#fig-1">Jump to Figure 1</a></p>',
           '<p><a name="fig-1"><img src="/img/fig-1.png" alt="Figure 1"></a></p>',
           '<p><a href="https://example.com/interactive"><img src="/img/dashboard.png" alt="Dashboard"></a></p>',
+          '<p><a href="https://example.com/reference">External reference</a></p>',
         ].join(''),
       },
     });
@@ -1674,7 +1675,16 @@ describe('Reader speech and toolbar focus retention', () => {
     ) as HTMLButtonElement | null;
     expect(zoomButton).not.toBeNull();
 
-    function dispatchLeftClick(el: HTMLElement) {
+    function dispatchClick(
+      el: HTMLElement,
+      modifiers: Partial<{
+        button: number;
+        metaKey: boolean;
+        ctrlKey: boolean;
+        shiftKey: boolean;
+        altKey: boolean;
+      }> = {},
+    ) {
       el.focus();
       const ev = Object.assign(
         new ctx.Event('click', {
@@ -1687,17 +1697,44 @@ describe('Reader speech and toolbar focus retention', () => {
           ctrlKey: false,
           shiftKey: false,
           altKey: false,
+          ...modifiers,
         },
       );
       el.dispatchEvent(ev);
       return ev;
     }
 
+    // Normal external link click and modified clicks on #fragment / image links fall back to the normal browser click path
+    const externalLink = ctx.target.querySelector(
+      'a[href="https://example.com/reference"]',
+    ) as HTMLAnchorElement | null;
+    expect(externalLink).not.toBeNull();
+    expect(dispatchClick(externalLink!).defaultPrevented).toBe(false);
+    expect(
+      ctx.target.querySelector('[aria-label="Article image viewer"]'),
+    ).toBeNull();
+
     const jumpLink = ctx.target.querySelector(
       'a[href="#user-content-fig-1"]',
     ) as HTMLAnchorElement | null;
     expect(jumpLink).not.toBeNull();
-    dispatchLeftClick(jumpLink!);
+    expect(dispatchClick(jumpLink!, { ctrlKey: true }).defaultPrevented).toBe(
+      false,
+    );
+    expect(ctx.document.activeElement).toBe(jumpLink);
+
+    const linkedImageAnchor = ctx.target.querySelector(
+      'a[data-image-link="true"]',
+    ) as HTMLAnchorElement | null;
+    expect(linkedImageAnchor).not.toBeNull();
+    expect(
+      dispatchClick(linkedImageAnchor!, { metaKey: true }).defaultPrevented,
+    ).toBe(false);
+    expect(
+      ctx.target.querySelector('[aria-label="Article image viewer"]'),
+    ).toBeNull();
+
+    expect(dispatchClick(jumpLink!).defaultPrevented).toBe(true);
     await ctx.flushUi();
 
     expect(
@@ -1720,11 +1757,7 @@ describe('Reader speech and toolbar focus retention', () => {
       ctx.target.querySelector('[aria-label="Article image viewer"]'),
     ).toBeNull();
 
-    const linkedImageAnchor = ctx.target.querySelector(
-      'a[data-image-link="true"]',
-    ) as HTMLAnchorElement | null;
-    expect(linkedImageAnchor).not.toBeNull();
-    dispatchLeftClick(linkedImageAnchor!);
+    expect(dispatchClick(linkedImageAnchor!).defaultPrevented).toBe(true);
     await ctx.flushUi();
 
     const dialog = ctx.target.querySelector(

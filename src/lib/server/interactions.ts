@@ -8,6 +8,7 @@ import {
   type ArticleStateAction,
 } from '#lib/server/article-state.ts';
 import { wakePoller } from '#lib/server/poller.ts';
+import { bumpServerStateRevision } from '#lib/server/state-revision.ts';
 import { dispatchWebhookEvent } from '#lib/server/webhooks.ts';
 import { buildArticleWebhookPayload } from '#lib/server/webhook-payload.ts';
 
@@ -92,6 +93,15 @@ export function recordInteraction(
         };
       }
 
+      // Pin legacy NULL saved_at / read_at before any UPDATE touches updated_at
+      // so unrelated state transitions cannot shift saved or history keyset order.
+      db.prepare(
+        `UPDATE articles
+         SET saved_at = CASE WHEN saved = 1 THEN COALESCE(saved_at, updated_at, fetched_at) ELSE NULL END,
+             read_at = CASE WHEN read = 1 THEN COALESCE(read_at, updated_at, fetched_at) ELSE NULL END
+         WHERE id = ? AND ((saved = 1 AND saved_at IS NULL) OR (read = 1 AND read_at IS NULL))`,
+      ).run(articleId);
+
       // An article can be loaded more than once by SSR, reloads, or client
       // navigation. Keep one implicit open signal per article so repeat visits
       // do not overwhelm explicit feedback, while allowing a single re-open
@@ -114,9 +124,12 @@ export function recordInteraction(
       }
 
       // Open implies read
-      db.prepare(
-        'UPDATE articles SET read = 1, read_at = COALESCE(read_at, ?), state_version = state_version + 1, updated_at = ? WHERE id = ? AND read = 0',
-      ).run(now, now, articleId);
+      const readUpdated = db
+        .prepare(
+          'UPDATE articles SET read = 1, read_at = COALESCE(read_at, ?), state_version = state_version + 1, updated_at = ? WHERE id = ? AND read = 0',
+        )
+        .run(now, now, articleId);
+      const openWasAlreadyRead = readUpdated.changes === 0;
 
       if (firstOpen && !current.read) pendingWebhook = 'article.read';
 
@@ -168,6 +181,7 @@ export function recordInteraction(
         // A prior unread action may have changed the heuristic inputs since the
         // first open, even though this visit adds no new preference evidence.
         updateHeuristicScore(articleId);
+        bumpServerStateRevision(db, now);
         return { skipped: false as const, flags: readCurrentFlags() };
       }
 
@@ -178,7 +192,17 @@ export function recordInteraction(
         includeFeedSiblings: false,
         wakePoller: false,
       });
+      if (openWasAlreadyRead) {
+        db.prepare(
+          `UPDATE user_interactions
+           SET metadata = json_set(${safeMeta}, '$.already_read', 1)
+           WHERE article_id = ?
+             AND interaction_type = 'open'
+             AND COALESCE(json_extract(${safeMeta}, '$.undone_at'), 0) = 0`,
+        ).run(articleId);
+      }
       shouldWakePoller = refresh.enabledArticleIds.length > 0;
+      bumpServerStateRevision(db, now);
       return { skipped: false as const, flags: readCurrentFlags() };
     })
     .immediate();

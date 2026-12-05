@@ -19,8 +19,16 @@ import {
   readOrderExpression,
 } from '#lib/server/history.ts';
 import { ARTICLE_CRAWL_JOB_TYPE } from '#lib/server/feed/job-queue.ts';
-import { rankingOrderExpression } from '#lib/server/ranking.ts';
+import {
+  buildFeedDiversityCte,
+  chronologicalOrderByClause,
+  diversifiedOrderByClause,
+  diversifiedScoreExpression,
+  rankingOrderExpression,
+  savedOrderByClause,
+} from '#lib/server/ranking.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
+import { getServerStateRevision } from '#lib/server/state-revision.ts';
 import { safeFeedSiteUrl } from '#lib/utils/article-links.ts';
 
 const SAVED_ARTICLE_LIMIT = DEFAULT_OFFLINE_LIMITS.savedArticles;
@@ -124,6 +132,7 @@ export const GET: RequestHandler = async ({ locals }) => {
   if (!locals.sessionId) throw error(401, 'Unauthorized');
 
   const db = getDb();
+  const serverRevision = getServerStateRevision(db);
   const optionalHideReasonExpr = buildOptionalHideReasonExpression('a');
   const recoveryHideReasonExpr = buildRecoveryHideReasonExpression('a');
   const stateChangedExpr = 'COALESCE(a.hidden_at, a.rejected_at, a.fetched_at)';
@@ -141,7 +150,6 @@ export const GET: RequestHandler = async ({ locals }) => {
                    f.site_url AS feed_site_url, f.category AS feed_category,
                    f.open_mode AS feed_open_mode, f.enabled AS feed_enabled`;
   const aiSummaryJoin = `LEFT JOIN article_ai_metadata am ON am.article_id = a.id AND am.analysis_status = 'ready'`;
-  const savedSort = `ORDER BY COALESCE(a.saved_at, a.updated_at, a.fetched_at) DESC, a.id DESC`;
   const savedArticles = db
     .prepare(
       `SELECT ${baseColumns},
@@ -156,7 +164,7 @@ export const GET: RequestHandler = async ({ locals }) => {
        JOIN feeds f ON f.id = a.feed_id
        ${aiSummaryJoin}
        WHERE a.saved = 1
-       ${savedSort}
+       ORDER BY ${savedOrderByClause('a')}
        LIMIT ?`,
     )
     .all(MAX_BODY_CHARS, SAVED_ARTICLE_LIMIT) as OfflineArticle[];
@@ -172,6 +180,7 @@ export const GET: RequestHandler = async ({ locals }) => {
       .prepare(
         `SELECT ${baseColumns},
                 (${optionalHideReasonExpr}) AS hide_reason,
+                CASE WHEN ${buildPureHideOnOpenWhereClause('a')} THEN 1 ELSE 0 END AS hide_on_open,
                 CASE
                   WHEN a.hidden = 1 OR a.rejected = 1 OR a.thumbs_down = 1
                   THEN ${stateChangedExpr}
@@ -206,42 +215,35 @@ export const GET: RequestHandler = async ({ locals }) => {
     0,
     UNREAD_ARTICLE_LIMIT - briefingReadArticles.length,
   );
+  const offlineUnreadWhere = `
+    a.saved = 0 AND a.read = 0 AND f.enabled = 1
+    AND COALESCE(a.hidden, 0) = 0
+    AND COALESCE(a.rejected, 0) = 0
+    AND COALESCE(a.thumbs_down, 0) = 0
+    AND a.cleared_at IS NULL
+  `;
   const unreadArticles =
     unreadLimit > 0
       ? (db
           .prepare(
-            `WITH ranked_unread AS (
-               SELECT a.id,
-                      (${scoreExpr}) AS rank_score,
-                      ROW_NUMBER() OVER (
-                        PARTITION BY a.feed_id
-                        ORDER BY ${scoreExpr} DESC,
-                                 COALESCE(a.published_at, a.fetched_at) DESC,
-                                 a.id DESC
-                      ) AS feed_rank
-               FROM articles a
-               JOIN feeds f ON f.id = a.feed_id
-               WHERE a.saved = 0 AND a.read = 0 AND f.enabled = 1
-                 AND COALESCE(a.hidden, 0) = 0
-                 AND COALESCE(a.rejected, 0) = 0
-                 AND COALESCE(a.thumbs_down, 0) = 0
-                 AND a.cleared_at IS NULL
-               ORDER BY rank_score - MIN((feed_rank - 1) * 2.5, 15) DESC,
-                        COALESCE(a.published_at, a.fetched_at) DESC,
-                        a.id DESC
+            `WITH ${buildFeedDiversityCte(offlineUnreadWhere, { partitionBy: 'a.feed_id' })},
+             ranked_unread AS (
+               SELECT id, published_at, fetched_at,
+                      ${diversifiedScoreExpression()} AS offline_rank_score
+               FROM ranked_article_ids
+               ORDER BY ${diversifiedOrderByClause()}
                LIMIT ?
              )
              SELECT ${baseColumns},
                     NULL AS hide_reason,
                     0 AS hide_on_open,
-                    (r.rank_score - MIN((r.feed_rank - 1) * 2.5, 15)) AS offline_rank_score
+                    r.offline_rank_score AS offline_rank_score
              FROM ranked_unread r
              JOIN articles a ON a.id = r.id
              JOIN feeds f ON f.id = a.feed_id
              ${aiSummaryJoin}
-             ORDER BY offline_rank_score DESC,
-                      COALESCE(a.published_at, a.fetched_at) DESC,
-                      a.id DESC`,
+             ORDER BY r.offline_rank_score DESC,
+                      ${chronologicalOrderByClause('newest', 'r')}`,
           )
           .all(unreadLimit, MAX_BODY_CHARS) as OfflineArticle[])
       : [];
@@ -337,6 +339,7 @@ export const GET: RequestHandler = async ({ locals }) => {
       recoveryArticles: recoveryArticles.map(normalizeOfflineArticleRow),
       snapshotAt,
       serverStateAt,
+      serverRevision,
     },
     {
       headers: NO_STORE_HEADERS,

@@ -46,6 +46,8 @@ const offlineMocks = vi.hoisted(() => ({
   getCachedArticles: vi.fn(async () => []),
   getCachedLayoutFeedSummary: vi.fn(async () => null),
   installOfflineSync: vi.fn(() => () => undefined),
+  isOfflineQueueDrained: vi.fn(() => true),
+  persistOfflineGlobalSettings: vi.fn(async () => undefined),
   retryBlockedOfflineMutations: vi.fn(async () => ({
     remaining: 0,
     blocked: 0,
@@ -53,6 +55,7 @@ const offlineMocks = vi.hoisted(() => ({
     synced: 0,
   })),
   reconcileCachedFeed: vi.fn(async () => undefined),
+  syncOfflineFeedAction: vi.fn(async () => undefined),
 }));
 
 const pageState = vi.hoisted(() => ({

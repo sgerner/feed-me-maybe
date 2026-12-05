@@ -4,9 +4,11 @@
   import { page as pageStore } from '$app/state';
   import PullToRefresh from '#lib/components/PullToRefresh.svelte';
   import ArticleList from '#lib/components/ArticleList.svelte';
+  import ArticleSortPills from '#lib/components/ArticleSortPills.svelte';
   import StreamHeader from '#lib/components/StreamHeader.svelte';
   import FeedToolbar from '#lib/components/FeedToolbar.svelte';
   import { normalizeCategory } from '#lib/category.ts';
+  import type { ArticleSort } from '#lib/constants/article-sort.ts';
   import { syncFeeds } from '#lib/feeds.ts';
   import {
     hasSyntheticOfflineFallback,
@@ -19,7 +21,6 @@
     buildCategoryStreamHref,
   } from '#lib/utils/sidebar-state.ts';
 
-  type ArticleSort = 'ranked' | 'newest' | 'oldest';
   type Article = {
     id: string;
     url: string;
@@ -40,12 +41,6 @@
     thumbs_down?: boolean | null;
   };
 
-  const SORT_OPTIONS: Array<{ value: ArticleSort; label: string }> = [
-    { value: 'ranked', label: 'Ranked' },
-    { value: 'newest', label: 'Newest' },
-    { value: 'oldest', label: 'Oldest' },
-  ];
-
   let {
     data,
   }: {
@@ -53,9 +48,12 @@
       articles: Article[];
       totalPages: number;
       totalArticles: number;
+      initialHasMore?: boolean;
+      nextCursor?: string | null;
       category: string;
       sort?: ArticleSort;
       snapshotAt: number;
+      snapshotRevision?: number;
       offlineFallback?: boolean;
     };
   } = $props();
@@ -64,7 +62,10 @@
   let snapshotCountDelta = $state(0);
   let baseUnreadCount = $state(0);
   let unreadSnapshotAt = $state(0);
+  let unreadSnapshotRevision = $state<number | undefined>(undefined);
   let activeTotalPages = $state(1);
+  let activeInitialHasMore = $state<boolean | undefined>(undefined);
+  let activeNextCursor = $state<string | null | undefined>(undefined);
   let activeCategory = $state(untrack(() => data.category || ''));
   let activeSort = $state<ArticleSort>(untrack(() => data.sort || 'ranked'));
   let syncing = $state(false);
@@ -146,6 +147,12 @@
         hasLiveUnreadSnapshot ? unreadSnapshotAt : data.snapshotAt,
       ),
     };
+    const effectiveRevision = hasLiveUnreadSnapshot
+      ? unreadSnapshotRevision
+      : data.snapshotRevision;
+    if (effectiveRevision !== undefined) {
+      params.snapshotRevision = String(effectiveRevision);
+    }
     if (activeCategory) params.category = activeCategory;
     if (currentSort !== 'ranked') params.sort = currentSort;
     return params;
@@ -155,20 +162,6 @@
     buildCategorySearchUnreadHref(activeCategory || ''),
   );
 
-  function setSort(nextSort: ArticleSort) {
-    const next = new URL(pageStore.url.href);
-    if (nextSort === 'ranked') {
-      next.searchParams.delete('sort');
-    } else {
-      next.searchParams.set('sort', nextSort);
-    }
-    next.searchParams.delete('page');
-    void goto(`${next.pathname}${next.search}`, {
-      replace: true,
-      reset: false,
-    });
-  }
-
   function setCategoryUnreadMode(unreadOnly: boolean) {
     if (!activeCategory || unreadOnly) return;
     const target = buildCategoryStreamHref(activeCategory, false, currentSort);
@@ -177,7 +170,6 @@
       reset: false,
     });
   }
-
   // Count refreshes can replace page data while reusing the loaded articles.
   const loadedArticles = $derived(data.articles);
 
@@ -204,12 +196,18 @@
     if (loadedArticles === lastLoadedArticles && !viewChanged) return;
     lastLoadedArticles = loadedArticles;
     if (!isPageFallback) {
-      if (data.snapshotAt !== unreadSnapshotAt) {
+      if (
+        data.snapshotAt !== unreadSnapshotAt ||
+        data.snapshotRevision !== unreadSnapshotRevision
+      ) {
         unreadSnapshotAt = data.snapshotAt;
+        unreadSnapshotRevision = data.snapshotRevision;
         liveUnreadArticleIds = [];
         snapshotCountDelta = 0;
       }
       activeTotalPages = data.totalPages;
+      activeInitialHasMore = data.initialHasMore;
+      activeNextCursor = data.nextCursor;
       baseUnreadCount = data.totalArticles;
       articles = loadedArticles;
       return;
@@ -225,7 +223,10 @@
       return;
     }
     unreadSnapshotAt = 0;
+    unreadSnapshotRevision = undefined;
     activeTotalPages = 1;
+    activeInitialHasMore = false;
+    activeNextCursor = null;
     liveUnreadArticleIds = [];
     snapshotCountDelta = 0;
     baseUnreadCount = 0;
@@ -236,7 +237,10 @@
     if (typeof window === 'undefined') return;
     const handlePrivateDataCleared = () => {
       unreadSnapshotAt = 0;
+      unreadSnapshotRevision = undefined;
       activeTotalPages = 1;
+      activeInitialHasMore = false;
+      activeNextCursor = null;
       liveUnreadArticleIds = [];
       snapshotCountDelta = 0;
       baseUnreadCount = 0;
@@ -317,17 +321,11 @@
         >
       </div>
     {/if}
-    <div class="feed-sort-tabs" role="group" aria-label="Sort unread stories">
-      {#each SORT_OPTIONS as option (option.value)}
-        <button
-          type="button"
-          class="feed-sort-tab"
-          class:feed-sort-tab-active={currentSort === option.value}
-          aria-pressed={currentSort === option.value}
-          onclick={() => setSort(option.value)}>{option.label}</button
-        >
-      {/each}
-    </div>
+    <ArticleSortPills
+      sort={currentSort}
+      ariaLabel="Sort unread stories"
+      replace
+    />
     {#snippet actions()}
       <a href={searchUnreadHref} class="btn preset-tonal no-underline"
         >Search unread</a
@@ -339,6 +337,12 @@
     <ArticleList
       bind:articles
       totalPages={hasLiveUnreadSnapshot ? activeTotalPages : data.totalPages}
+      initialHasMore={hasLiveUnreadSnapshot
+        ? activeInitialHasMore
+        : data.initialHasMore}
+      initialNextCursor={hasLiveUnreadSnapshot
+        ? activeNextCursor
+        : data.nextCursor}
       hasLiveSnapshot={hasLiveUnreadSnapshot}
       isOfflineFallback={isPageFallback && !hasLiveUnreadSnapshot}
       liveUpdates

@@ -19,8 +19,10 @@ import { replayOfflineMutations } from './lib/offline/outbox';
 import {
   getCachedLayoutFeedSummary,
   pruneImmutableChunkCache,
+  refreshOfflineArticleBodies,
   shouldSkipWaitingForUpgradedClients,
 } from './lib/offline/store';
+import { parseStoredHideOnOpen } from './lib/offline/state';
 import type { CachedLayoutFeedSummary } from './lib/offline/types';
 
 declare let self: ServiceWorkerGlobalScope &
@@ -43,6 +45,9 @@ export function buildOfflineSvelteKitDataResponse(
   url: URL,
   options: {
     scope?: string;
+    userId?: string;
+    articleOpenMode?: string;
+    hideOnOpen?: boolean;
     layoutSummary?: CachedLayoutFeedSummary | null;
   } = {},
 ): Response | null {
@@ -79,6 +84,7 @@ export function buildOfflineSvelteKitDataResponse(
   const sort =
     rawSort === 'newest' || rawSort === 'oldest' ? rawSort : 'ranked';
   const invalidated = url.searchParams.get('x-sveltekit-invalidated') || '';
+  const resolvedScope = options.scope || options.userId || 'admin';
   const layoutSummary = options.layoutSummary;
   const feedCategories = Array.isArray(layoutSummary?.feedCategories)
     ? layoutSummary.feedCategories.filter(
@@ -98,8 +104,13 @@ export function buildOfflineSvelteKitDataResponse(
       ? Math.min(totalFeeds, Math.floor(layoutSummary.pausedFeeds))
       : 0;
   const articleOpenMode =
-    layoutSummary?.globalSettings?.articleOpenMode || 'app';
-  const hideOnOpen = Boolean(layoutSummary?.globalSettings?.hideOnOpen);
+    layoutSummary?.globalSettings?.articleOpenMode ||
+    options.articleOpenMode ||
+    'app';
+  const hideOnOpen =
+    layoutSummary?.globalSettings?.hideOnOpen !== undefined
+      ? Boolean(layoutSummary.globalSettings.hideOnOpen)
+      : Boolean(options.hideOnOpen);
   const categoryStartIndex = 11;
   const categoryIndices = feedCategories.map(
     (_, index) => categoryStartIndex + index,
@@ -125,7 +136,7 @@ export function buildOfflineSvelteKitDataResponse(
           pausedFeeds,
           categoryIndices,
           'offline',
-          options.scope || 'admin',
+          resolvedScope,
           { articleOpenMode: 8, hideOnOpen: 9 },
           articleOpenMode,
           hideOnOpen,
@@ -171,7 +182,7 @@ export function buildOfflineSvelteKitDataResponse(
   } else if (isFeedsListRoute) {
     pageNode = {
       type: 'data',
-      data: [{ feeds: 1, userId: 2 }, [], options.scope || 'admin'],
+      data: [{ feeds: 1, userId: 2 }, [], resolvedScope],
       uses: {},
     };
   } else if (feedDetailMatch) {
@@ -262,12 +273,31 @@ registerRoute(
       if (typeof activeScope === 'string' && activeScope) {
         const invalidated =
           url.searchParams.get('x-sveltekit-invalidated') || '';
-        const layoutSummary = invalidated.startsWith('1')
-          ? await getCachedLayoutFeedSummary(activeScope).catch(() => null)
-          : null;
+        const [layoutSummary, storedHideOnOpen, storedOpenMode] =
+          invalidated.startsWith('1')
+            ? await Promise.all([
+                getCachedLayoutFeedSummary(activeScope).catch(() => null),
+                getMetaValue(`hide-on-open:${activeScope}`).catch(
+                  () => undefined,
+                ),
+                getMetaValue(`article-open-mode:${activeScope}`).catch(
+                  () => undefined,
+                ),
+              ])
+            : [null, undefined, undefined];
         const fallback = buildOfflineSvelteKitDataResponse(url, {
           scope: activeScope,
           layoutSummary,
+          articleOpenMode:
+            typeof storedOpenMode === 'string' && storedOpenMode
+              ? storedOpenMode
+              : undefined,
+          hideOnOpen:
+            storedHideOnOpen !== undefined
+              ? parseStoredHideOnOpen(
+                  storedHideOnOpen as string | number | boolean | null,
+                )
+              : undefined,
         });
         if (fallback) return fallback;
       }
@@ -359,6 +389,11 @@ async function replayForClients(scope?: string): Promise<void> {
   const result = await replayOfflineMutations(resolvedScope, {
     fetchImpl: fetch.bind(self),
   });
+  if (result.synced > 0 || result.conflicts > 0) {
+    await refreshOfflineArticleBodies(resolvedScope, fetch.bind(self)).catch(
+      () => false,
+    );
+  }
   await notifyClients({
     type: 'FEED_ME_MAYBE_OUTBOX_RESULT',
     scope: resolvedScope,

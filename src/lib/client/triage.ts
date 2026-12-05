@@ -11,6 +11,11 @@ import {
   type OfflineArticle,
   type OfflineMutationType,
 } from '#lib/offline/index.ts';
+import {
+  beginOnlineSave,
+  clearSettledOnlineSave,
+  recordSettledOnlineSave,
+} from '#lib/offline/online-saves.ts';
 
 async function recordMutationWatermarkAndRefreshIfRolledBack(
   scope: string,
@@ -71,6 +76,7 @@ export type ReaderReactionState = {
 export function deriveInitialReaderHideReason(article: {
   hidden?: boolean | number | null;
   explicitly_hidden?: boolean | number | null;
+  hide_on_open?: boolean | number | null;
   thumbs_down?: boolean | number | null;
   rejected?: boolean | number | null;
   hide_reason?: ReaderHideReason | null;
@@ -78,7 +84,9 @@ export function deriveInitialReaderHideReason(article: {
   if (article.thumbs_down || article.rejected) return 'rejected';
   if (article.explicitly_hidden) return 'manual_hide';
   if (!article.hidden) return null;
-  return article.hide_reason ?? 'manual_hide';
+  if (article.hide_reason) return article.hide_reason;
+  if (article.hide_on_open) return 'hide_on_open';
+  return 'manual_hide';
 }
 
 export function isOpenHiddenReaderState(state: {
@@ -209,10 +217,25 @@ export type TriageArticleFlags = {
   rejected?: boolean | number | null;
 };
 
+export function isPureOpenHiddenCard(
+  article: Pick<
+    TriageArticleFlags,
+    'hidden' | 'thumbs_down' | 'rejected' | 'hide_on_open' | 'hide_reason'
+  >,
+): boolean {
+  return Boolean(
+    article.hidden &&
+    !article.thumbs_down &&
+    !article.rejected &&
+    (article.hide_on_open || article.hide_reason === 'hide_on_open'),
+  );
+}
+
 export type CardTriageContext = {
   savedOnly?: boolean;
   historyOnly?: boolean;
   feedbackMode?: 'standard' | 'boost';
+  allowOpenHiddenHide?: boolean;
 };
 
 export type CardTriageActions = {
@@ -235,7 +258,7 @@ export type SearchStateFilters = {
 export function getCardTriageActions(
   article: Pick<
     TriageArticleFlags,
-    'hidden' | 'hide_on_open' | 'hide_reason' | 'thumbs_down' | 'rejected'
+    'hidden' | 'thumbs_down' | 'rejected' | 'hide_on_open' | 'hide_reason'
   >,
   context: CardTriageContext = {},
 ): CardTriageActions {
@@ -264,12 +287,11 @@ export function getCardTriageActions(
   }
 
   const isRejected = Boolean(article.thumbs_down || article.rejected);
-  const isPureHistoryOpenHide =
-    Boolean(context.historyOnly) &&
-    !isRejected &&
-    Boolean(article.hide_on_open || article.hide_reason === 'hide_on_open');
+  const pureOpenHidden =
+    Boolean(context.historyOnly || context.allowOpenHiddenHide) &&
+    isPureOpenHiddenCard(article);
   const isHiddenOrRejected =
-    (Boolean(article.hidden) && !isPureHistoryOpenHide) || isRejected;
+    (Boolean(article.hidden) && !pureOpenHidden) || isRejected;
   return {
     canHide: !isHiddenOrRejected,
     canRestore: isHiddenOrRejected,
@@ -286,25 +308,24 @@ export function applyTriageActionToArticle<T extends TriageArticleFlags>(
 ): T {
   const hasRejectedField = 'rejected' in article;
   const hasBoostedField = 'boosted' in article;
-  const hasReadAtField = 'read_at' in article;
   const hasHideOnOpenField = 'hide_on_open' in article;
   const hasHideReasonField = 'hide_reason' in article;
-  const clearOpenHideOnUnread = Boolean(
-    article.hide_on_open || article.hide_reason === 'hide_on_open',
-  );
+  const hasReadAtField = 'read_at' in article;
+  const pureOpenHidden = isPureOpenHiddenCard(article);
+
   switch (action) {
     case 'read':
       return {
         ...article,
         read: true,
-        ...(hasReadAtField ? { read_at: Date.now() } : {}),
+        ...(hasReadAtField ? { read_at: article.read_at ?? Date.now() } : {}),
       };
     case 'unread':
       return {
         ...article,
         read: false,
         ...(hasReadAtField ? { read_at: null } : {}),
-        ...(clearOpenHideOnUnread
+        ...(pureOpenHidden
           ? {
               hidden: false,
               ...(hasHideOnOpenField ? { hide_on_open: false } : {}),
@@ -321,15 +342,23 @@ export function applyTriageActionToArticle<T extends TriageArticleFlags>(
         ...article,
         hidden: true,
         ...(hasHideOnOpenField ? { hide_on_open: false } : {}),
+        ...(hasHideReasonField ? { hide_reason: 'manual_hide' } : {}),
       };
     case 'unhide':
+      return {
+        ...article,
+        hidden: false,
+        ...(hasHideOnOpenField ? { hide_on_open: false } : {}),
+        ...(hasHideReasonField ? { hide_reason: null } : {}),
+      };
     case 'restore':
       return {
         ...article,
         hidden: false,
         thumbs_down: false,
-        ...(hasHideOnOpenField ? { hide_on_open: false } : {}),
         ...(hasRejectedField ? { rejected: false } : {}),
+        ...(hasHideOnOpenField ? { hide_on_open: false } : {}),
+        ...(hasHideReasonField ? { hide_reason: null } : {}),
       };
     case 'thumbs_up':
       return {
@@ -342,6 +371,12 @@ export function applyTriageActionToArticle<T extends TriageArticleFlags>(
         hidden:
           article.thumbs_down || article.rejected ? false : article.hidden,
         ...(hasRejectedField ? { rejected: false } : {}),
+        ...(article.thumbs_down || article.rejected
+          ? {
+              ...(hasHideOnOpenField ? { hide_on_open: false } : {}),
+              ...(hasHideReasonField ? { hide_reason: null } : {}),
+            }
+          : {}),
       };
     case 'unthumbs_up':
       return {
@@ -356,8 +391,9 @@ export function applyTriageActionToArticle<T extends TriageArticleFlags>(
         ...(hasBoostedField ? { boosted: false } : {}),
         thumbs_down: true,
         hidden: true,
-        ...(hasHideOnOpenField ? { hide_on_open: false } : {}),
         ...(hasRejectedField ? { rejected: true } : {}),
+        ...(hasHideOnOpenField ? { hide_on_open: false } : {}),
+        ...(hasHideReasonField ? { hide_reason: 'rejected' } : {}),
       };
     case 'boost':
       return {
@@ -366,8 +402,9 @@ export function applyTriageActionToArticle<T extends TriageArticleFlags>(
         ...(hasBoostedField ? { boosted: true } : {}),
         thumbs_down: false,
         hidden: false,
-        ...(hasHideOnOpenField ? { hide_on_open: false } : {}),
         ...(hasRejectedField ? { rejected: false } : {}),
+        ...(hasHideOnOpenField ? { hide_on_open: false } : {}),
+        ...(hasHideReasonField ? { hide_reason: null } : {}),
       };
   }
 }
@@ -402,7 +439,13 @@ export function parseSearchStateFilters(rawQuery: string): SearchStateFilters {
 export function matchesSearchStateFilters(
   article: Pick<
     TriageArticleFlags,
-    'read' | 'saved' | 'hidden' | 'thumbs_down' | 'rejected'
+    | 'read'
+    | 'saved'
+    | 'hidden'
+    | 'thumbs_down'
+    | 'rejected'
+    | 'hide_on_open'
+    | 'hide_reason'
   >,
   filters: SearchStateFilters,
 ): boolean {
@@ -410,11 +453,18 @@ export function matchesSearchStateFilters(
   const isSaved = Boolean(article.saved);
   const isHidden = Boolean(article.hidden);
   const isRejected = Boolean(article.rejected || article.thumbs_down);
+  const pureOpenHidden = isPureOpenHiddenCard(article);
 
   if (filters.unread && isRead) return false;
   if (filters.read && !isRead) return false;
   if (filters.saved && !isSaved) return false;
-  if (!filters.hidden && !filters.rejected && !filters.saved && isHidden) {
+  if (
+    !filters.hidden &&
+    !filters.rejected &&
+    !filters.saved &&
+    isHidden &&
+    !pureOpenHidden
+  ) {
     return false;
   }
   if (filters.hidden && !isHidden) return false;
@@ -491,16 +541,48 @@ export async function executeArticleTriage(options: {
     return { mode: 'offline' };
   }
 
-  const res = await fetchWithCsrf('/api/article-state', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      articleId,
-      action: toStateAction(action),
-      ...(visibleArticleIds?.length ? { visibleArticleIds } : {}),
-    }),
-  });
+  if (action === 'unsave') {
+    clearSettledOnlineSave(scope, articleId);
+  }
+  const finishOnlineSave =
+    action === 'save' ? beginOnlineSave(scope, articleId) : null;
+  if (action === 'save') {
+    if (cacheSnapshot) {
+      void cacheArticles(scope, [{ ...cacheSnapshot, saved: true }]).catch(
+        () => undefined,
+      );
+    } else {
+      void applyMutationToCachedArticle(scope, articleId, 'save').catch(
+        () => undefined,
+      );
+    }
+  }
+
+  let res: Response;
+  try {
+    res = await fetchWithCsrf('/api/article-state', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        articleId,
+        action: toStateAction(action),
+        ...(visibleArticleIds?.length ? { visibleArticleIds } : {}),
+      }),
+    });
+  } catch (error) {
+    if (finishOnlineSave) {
+      finishOnlineSave({ committed: false });
+      void applyMutationToCachedArticle(scope, articleId, 'unsave').catch(
+        () => undefined,
+      );
+    }
+    throw error;
+  }
+
   if (res.status === 401) {
+    if (finishOnlineSave) {
+      finishOnlineSave({ committed: false });
+    }
     if (
       cacheSnapshot &&
       (action === 'save' || action === 'thumbs_up' || action === 'boost')
@@ -526,7 +608,14 @@ export async function executeArticleTriage(options: {
     addToast('Session expired — action saved. Sign in to sync.', 'warning');
     return { mode: 'offline' };
   }
+
   if (!res.ok) {
+    if (finishOnlineSave) {
+      finishOnlineSave({ committed: false });
+      void applyMutationToCachedArticle(scope, articleId, 'unsave').catch(
+        () => undefined,
+      );
+    }
     const errPayload = (await res.json().catch(() => null)) as {
       serverStateAt?: number;
     } | null;
@@ -542,7 +631,7 @@ export async function executeArticleTriage(options: {
         scope,
         articleId,
         offlineType,
-      ).catch(() => 0);
+      ).catch(() => []);
       await applyMutationToCachedArticle(scope, articleId, offlineType).catch(
         () => undefined,
       );
@@ -556,8 +645,9 @@ export async function executeArticleTriage(options: {
     throw new Error('Request failed');
   }
 
-  const result = (await res.json()) as {
+  let result: {
     operationId: string;
+    serverRevision?: number;
     previousServerStateAt?: number;
     serverStateAt?: number;
     changes: Array<{
@@ -566,9 +656,29 @@ export async function executeArticleTriage(options: {
       after?: ArticleStatePayload;
     }>;
   };
-  const change = result.changes[0];
+  try {
+    result = (await res.json()) as {
+      operationId: string;
+      serverRevision?: number;
+      previousServerStateAt?: number;
+      serverStateAt?: number;
+      changes: Array<{
+        changed: boolean;
+        createdAt?: number;
+        after?: ArticleStatePayload;
+      }>;
+    };
+  } catch (error) {
+    if (finishOnlineSave) {
+      finishOnlineSave({ committed: false });
+    }
+    throw error;
+  }
+
+  const changes = Array.isArray(result?.changes) ? result.changes : [];
+  const change = changes[0];
   const after = change?.after;
-  const changed = result.changes.some((item) => item.changed);
+  const changed = changes.some((item) => item.changed);
   const effectiveWatermark =
     typeof result.serverStateAt === 'number' &&
     Number.isFinite(result.serverStateAt)
@@ -579,7 +689,7 @@ export async function executeArticleTriage(options: {
         : undefined;
 
   await clearSupersededOfflineMutations(scope, articleId, offlineType).catch(
-    () => 0,
+    () => [],
   );
   if (
     cacheSnapshot &&
@@ -591,6 +701,7 @@ export async function executeArticleTriage(options: {
   ) {
     const enrichedSnapshot = {
       ...cacheSnapshot,
+      ...(action === 'save' ? { saved: after?.saved ?? true } : {}),
       ...(action === 'save' && typeof change?.createdAt === 'number'
         ? { saved_at: change.createdAt }
         : {}),
@@ -598,11 +709,25 @@ export async function executeArticleTriage(options: {
         ? { syncedServerStateAt: effectiveWatermark }
         : {}),
     } as OfflineArticle;
-    await cacheArticles(scope, [enrichedSnapshot]).catch(() => undefined);
-  } else {
-    await applyMutationToCachedArticle(scope, articleId, offlineType).catch(
+    const writePromise = cacheArticles(scope, [enrichedSnapshot]).catch(
       () => undefined,
     );
+    if (action === 'save') {
+      await writePromise;
+    } else {
+      void writePromise;
+    }
+  } else {
+    const updatePromise = applyMutationToCachedArticle(
+      scope,
+      articleId,
+      offlineType,
+    ).catch(() => undefined);
+    if (action === 'save') {
+      await updatePromise;
+    } else {
+      void updatePromise;
+    }
   }
   if (
     typeof result.previousServerStateAt === 'number' ||
@@ -625,6 +750,11 @@ export async function executeArticleTriage(options: {
     }
   }
 
+  finishOnlineSave?.({
+    committed: after ? after.saved : true,
+    serverRevision: result.serverRevision,
+  });
+
   invalidateReaderCounts();
 
   const label = triageActionLabel(action);
@@ -646,6 +776,7 @@ export async function executeArticleTriage(options: {
           const outcome = (await undoRes.json()) as {
             restoredArticleIds: string[];
             conflicts?: string[];
+            serverRevision?: number;
           };
           if (
             outcome.conflicts?.length ||
@@ -653,6 +784,49 @@ export async function executeArticleTriage(options: {
           ) {
             addToast('Article changed since this action', 'warning');
             return;
+          }
+          if (action === 'save') {
+            clearSettledOnlineSave(scope, articleId);
+            await applyMutationToCachedArticle(
+              scope,
+              articleId,
+              'unsave',
+            ).catch(() => undefined);
+          } else if (action === 'unsave') {
+            recordSettledOnlineSave(scope, articleId, outcome.serverRevision);
+            if (cacheSnapshot) {
+              await cacheArticles(scope, [
+                { ...cacheSnapshot, saved: true },
+              ]).catch(() => undefined);
+            } else {
+              await applyMutationToCachedArticle(
+                scope,
+                articleId,
+                'save',
+              ).catch(() => undefined);
+            }
+          } else {
+            const inverseMutation: OfflineMutationType | null =
+              action === 'read'
+                ? 'unread'
+                : action === 'unread'
+                  ? 'read'
+                  : action === 'hide' || action === 'thumbs_down'
+                    ? 'restore'
+                    : action === 'restore' || action === 'unhide'
+                      ? 'hide'
+                      : action === 'thumbs_up' || action === 'boost'
+                        ? 'unthumbs_up'
+                        : action === 'unthumbs_up'
+                          ? 'thumbs_up'
+                          : null;
+            if (inverseMutation) {
+              void applyMutationToCachedArticle(
+                scope,
+                articleId,
+                inverseMutation,
+              ).catch(() => undefined);
+            }
           }
           await onUndo();
           invalidateReaderCounts();

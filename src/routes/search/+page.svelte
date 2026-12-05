@@ -1,7 +1,7 @@
 <script lang="ts">
-  import { getContext, onMount, tick, untrack } from 'svelte';
-  import { SvelteURLSearchParams } from 'svelte/reactivity';
-  import { goto, replaceState } from '$app/navigation';
+  import { getContext, onDestroy, onMount, tick, untrack } from 'svelte';
+  import { SvelteSet, SvelteURLSearchParams } from 'svelte/reactivity';
+  import { beforeNavigate, goto, replaceState } from '$app/navigation';
   import { page as pageStore } from '$app/state';
   import type { PageProps } from './$types';
   import ArticleList from '#lib/components/ArticleList.svelte';
@@ -28,7 +28,7 @@
   import {
     invalidateReaderCounts,
     matchesSearchStateFilters,
-    parseSearchStateFilters,
+    type ReaderHideReason,
   } from '#lib/client/triage.ts';
   import {
     getCachedArticles,
@@ -53,10 +53,15 @@
     type SearchOperatorSuggestion,
     type SearchScope,
   } from '#lib/search-dsl.ts';
-  import type { ReaderQueuePagination } from '#lib/reader-queue.ts';
+  import {
+    READER_QUEUE_STORAGE_KEY,
+    readDismissedQueueIds,
+    type ReaderQueuePagination,
+  } from '#lib/reader-queue.ts';
   import {
     applyMatchCountDelta,
     buildSearchOriginUrl,
+    canonicalizeSearchQuery,
     findActiveSavedSearchId,
     isReadOnlySearchQuery,
     isSavedSearchLoaded,
@@ -102,6 +107,7 @@
     read?: boolean | null;
     read_at?: number | null;
     hidden?: boolean | null;
+    hide_reason?: ReaderHideReason | null;
     rejected?: boolean | null;
     hide_on_open?: boolean | null;
     thumbs_up?: boolean | null;
@@ -118,6 +124,22 @@
     nextCursor?: string | null;
     sort?: SearchSort;
   };
+
+  type SearchSessionSnapshot = {
+    scope: string;
+    articles: Article[];
+    nextCursor: string | null;
+    total: number;
+    sort: SearchSort;
+    activeSearchQuery: string;
+    activeSearchSort: SearchSort;
+    scrollTop: number;
+    awaitingReaderReturn?: boolean;
+  };
+
+  const MAX_SNAPSHOT_ITEMS = 250;
+  const SEARCH_SNAPSHOT_KEY_PREFIX = 'feed-me-maybe:search-snapshot:';
+  const ARTICLE_LIST_SCROLL_KEY_PREFIX = 'feed-me-maybe:article-list-scroll:';
 
   const FILTERS = SEARCH_STATE_FILTERS;
 
@@ -155,6 +177,12 @@
   );
   const SortLabelUnused = sortLabel;
   void SortLabelUnused;
+
+  function offlineScope(): string {
+    return (
+      shellFeedState?.getUserId() || String(pageStore.data?.userId || 'admin')
+    );
+  }
 
   function canQueryUseRelevance(rawQuery: string): boolean {
     const trimmed = rawQuery.trim();
@@ -195,6 +223,7 @@
   let snapshotCountDelta = $state(0);
   const total = $derived(applyMatchCountDelta(baseTotal, snapshotCountDelta));
   let nextCursor = $state<string | null>(null);
+  let boundedNextCursor = $state<string | null>(null);
   let loading = $state(false);
   let loadingMore = $state(false);
   let searched = $state(false);
@@ -233,6 +262,12 @@
   let searchSequence = 0;
   let searchController: AbortController | null = null;
   let loadMoreController: AbortController | null = null;
+  let scrollContainerEl: HTMLElement | null = null;
+  let lastKnownScrollTop = 0;
+  let restoringSearchScroll = false;
+  let scrollSnapshotTimer: ReturnType<typeof setTimeout> | null = null;
+  let awaitingReaderReturnFlag = false;
+
   const savedSearchesLoader = createSavedSearchesLoader({
     onLoaded: (next) => {
       savedSearches = next;
@@ -326,7 +361,23 @@
     };
   });
 
+  function parseReaderHideReason(value: unknown): ReaderHideReason | null {
+    return value === 'preference_model' ||
+      value === 'manual_hide' ||
+      value === 'rejected' ||
+      value === 'hide_on_open' ||
+      value === 'cleared'
+      ? value
+      : null;
+  }
+
   function toListArticle(article: Record<string, unknown>): Article {
+    const rejected = Boolean(
+      article.rejected ?? article.thumbsDown ?? article.thumbs_down,
+    );
+    const thumbsDown = Boolean(
+      article.thumbsDown ?? article.thumbs_down ?? article.rejected,
+    );
     return {
       id: String(article.id),
       feed_id:
@@ -405,15 +456,14 @@
         null,
       saved: Boolean(article.saved),
       hidden: Boolean(article.hidden),
+      hide_reason: parseReaderHideReason(
+        article.hideReason ?? article.hide_reason,
+      ),
+      rejected,
+      hide_on_open: Boolean(article.hideOnOpen ?? article.hide_on_open),
       thumbs_up: Boolean(article.thumbsUp ?? article.thumbs_up),
       boosted: Boolean(article.boosted),
-      thumbs_down: Boolean(
-        article.thumbsDown ?? article.thumbs_down ?? article.rejected,
-      ),
-      rejected: Boolean(
-        article.rejected ?? article.thumbsDown ?? article.thumbs_down,
-      ),
-      hide_on_open: Boolean(article.hideOnOpen ?? article.hide_on_open),
+      thumbs_down: thumbsDown,
     };
   }
 
@@ -435,13 +485,6 @@
     buildSearchOriginUrl(activeSearchQuery, activeSearchSort),
   );
 
-  const activeSearchStateFilters = $derived(
-    parseSearchStateFilters(activeSearchQuery),
-  );
-  function matchesActiveSearchArticle(article: Article): boolean {
-    return matchesSearchStateFilters(article, activeSearchStateFilters);
-  }
-
   const searchQueuePagination = $derived<ReaderQueuePagination | null>(
     searched && !offlineResults
       ? {
@@ -462,14 +505,194 @@
     }
   });
 
-  function handleSnapshotCountDelta(delta: number) {
-    snapshotCountDelta += delta;
+  function handleSnapshotCountDelta(delta: number): void {
+    snapshotCountDelta = Math.max(-baseTotal, snapshotCountDelta + delta);
+  }
+
+  function matchesActiveSearchArticle(article: Article): boolean {
+    const filters = activeParsedFilters ?? {};
+    if (filters.excludeHidden && article.hidden) return false;
+    return matchesSearchStateFilters(article, filters);
   }
 
   function buildSearchQuery(stripIncomplete = false): string {
     return stripIncomplete
       ? stripIncompleteTrailingOperators(query)
       : query.trim();
+  }
+
+  function buildCanonicalSearchOrigin(
+    rawQuery: string,
+    searchSort: SearchSort,
+  ): string {
+    return buildSearchOriginUrl(
+      rawQuery,
+      resolveEffectiveSearchSort(rawQuery, searchSort),
+    );
+  }
+
+  function searchSnapshotKey(origin: string): string {
+    return `${SEARCH_SNAPSHOT_KEY_PREFIX}${origin}`;
+  }
+
+  function readArticleListScrollFallback(): number | null {
+    try {
+      const currentKey = `${ARTICLE_LIST_SCROLL_KEY_PREFIX}${pageStore.url.pathname}${pageStore.url.search}`;
+      const raw = sessionStorage.getItem(currentKey);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as { scrollTop?: unknown } | null;
+      const value = Number(parsed?.scrollTop);
+      return Number.isFinite(value) && value >= 0 ? Math.round(value) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function clearArticleListScrollKeys(canonicalOrigin: string): void {
+    try {
+      sessionStorage.removeItem(
+        `${ARTICLE_LIST_SCROLL_KEY_PREFIX}${pageStore.url.pathname}${pageStore.url.search}`,
+      );
+      sessionStorage.removeItem(
+        `${ARTICLE_LIST_SCROLL_KEY_PREFIX}${canonicalOrigin}`,
+      );
+    } catch {
+      // Ignore storage errors.
+    }
+  }
+
+  function writeSearchSnapshot(
+    explicitScrollTop?: number,
+    awaitingReaderReturn?: boolean,
+  ): void {
+    if (typeof window === 'undefined' || !searched || offlineResults) return;
+    if (awaitingReaderReturn !== undefined) {
+      awaitingReaderReturnFlag = awaitingReaderReturn;
+    }
+    const origin = buildCanonicalSearchOrigin(
+      activeSearchQuery,
+      activeSearchSort,
+    );
+    const scrollTop =
+      explicitScrollTop !== undefined
+        ? Math.max(0, Math.round(explicitScrollTop))
+        : lastKnownScrollTop;
+    const boundedArticles = articles.slice(0, MAX_SNAPSHOT_ITEMS);
+    const cursorForSnapshot =
+      articles.length <= MAX_SNAPSHOT_ITEMS ? nextCursor : boundedNextCursor;
+    const snapshot: SearchSessionSnapshot = {
+      scope: offlineScope(),
+      articles: boundedArticles,
+      nextCursor: cursorForSnapshot,
+      total,
+      sort,
+      activeSearchQuery,
+      activeSearchSort,
+      scrollTop,
+      ...(awaitingReaderReturnFlag ? { awaitingReaderReturn: true } : {}),
+    };
+    try {
+      sessionStorage.setItem(
+        searchSnapshotKey(origin),
+        JSON.stringify(snapshot),
+      );
+    } catch {
+      // Session snapshot is a convenience enhancement; ignore quota failures.
+    }
+  }
+
+  function readSearchSnapshot(origin: string): SearchSessionSnapshot | null {
+    if (typeof window === 'undefined') return null;
+    try {
+      const raw = sessionStorage.getItem(searchSnapshotKey(origin));
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as Partial<SearchSessionSnapshot> | null;
+      if (!parsed || !Array.isArray(parsed.articles)) return null;
+      if (parsed.scope && parsed.scope !== offlineScope()) return null;
+      const parsedSort: SearchSort =
+        parsed.sort === 'recent' ? 'recent' : 'relevance';
+      const parsedActiveSort: SearchSort =
+        parsed.activeSearchSort === 'recent' ? 'recent' : parsedSort;
+      return {
+        scope: parsed.scope || offlineScope(),
+        articles: parsed.articles
+          .slice(0, MAX_SNAPSHOT_ITEMS)
+          .map((item) =>
+            toListArticle(item as unknown as Record<string, unknown>),
+          ),
+        nextCursor:
+          typeof parsed.nextCursor === 'string' && parsed.nextCursor.trim()
+            ? parsed.nextCursor
+            : null,
+        total: Math.max(0, Number(parsed.total ?? parsed.articles.length) || 0),
+        sort: parsedSort,
+        activeSearchQuery: String(parsed.activeSearchQuery ?? ''),
+        activeSearchSort: parsedActiveSort,
+        scrollTop: Math.max(0, Math.round(Number(parsed.scrollTop ?? 0) || 0)),
+        awaitingReaderReturn: Boolean(parsed.awaitingReaderReturn),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  function clearSearchSnapshot(origin: string): void {
+    if (typeof window === 'undefined') return;
+    try {
+      sessionStorage.removeItem(searchSnapshotKey(origin));
+    } catch {
+      // Ignore storage errors.
+    }
+  }
+
+  function resetSearchScrollAndSnapshot(): void {
+    awaitingReaderReturnFlag = false;
+    const origin = buildCanonicalSearchOrigin(
+      buildSearchQuery(true),
+      preferredSort,
+    );
+    clearSearchSnapshot(origin);
+    if (activeSearchQuery) {
+      clearSearchSnapshot(
+        buildCanonicalSearchOrigin(activeSearchQuery, activeSearchSort),
+      );
+    }
+    lastKnownScrollTop = 0;
+    if (scrollContainerEl) {
+      scrollContainerEl.scrollTop = 0;
+    }
+  }
+
+  function flushSearchSnapshot(awaitingReaderReturn?: boolean): void {
+    if (scrollSnapshotTimer) {
+      clearTimeout(scrollSnapshotTimer);
+      scrollSnapshotTimer = null;
+    }
+    if (!searched || offlineResults) return;
+    const domScroll = scrollContainerEl
+      ? Math.max(0, Math.round(scrollContainerEl.scrollTop))
+      : 0;
+    const fallbackScroll =
+      domScroll > 0
+        ? domScroll
+        : (readArticleListScrollFallback() ?? lastKnownScrollTop);
+    lastKnownScrollTop = fallbackScroll;
+    writeSearchSnapshot(fallbackScroll, awaitingReaderReturn);
+  }
+
+  async function restoreSearchScrollPosition(targetTop: number): Promise<void> {
+    restoringSearchScroll = true;
+    lastKnownScrollTop = Math.max(0, Math.round(targetTop));
+    await tick();
+    await tick();
+    const container =
+      scrollContainerEl ??
+      document.querySelector<HTMLElement>('#main-content, main');
+    scrollContainerEl = container;
+    if (container) {
+      container.scrollTop = lastKnownScrollTop;
+    }
+    restoringSearchScroll = false;
   }
 
   function syncInputCursor() {
@@ -493,6 +716,7 @@
       }
     });
     if (suggestion.complete) {
+      resetSearchScrollAndSnapshot();
       void runSearch(true, { allowIncompleteStrip: true });
     }
   }
@@ -604,9 +828,7 @@
   }): Promise<void> {
     const { sequence, searchQuery, requestedSort, updateUrl, params } = options;
     try {
-      const cached = await getCachedArticles(
-        shellFeedState?.getUserId() || String(pageStore.data.userId || 'admin'),
-      ).catch(() => []);
+      const cached = await getCachedArticles(offlineScope()).catch(() => []);
       if (sequence !== searchSequence) return;
       const result = searchCachedArticles(cached, {
         query: searchQuery,
@@ -620,7 +842,9 @@
       activeSearchQuery = searchQuery;
       activeSearchSort = result.sort;
       baseTotal = result.total;
+      snapshotCountDelta = 0;
       nextCursor = null;
+      boundedNextCursor = null;
       searched = true;
       offlineResults = true;
       showFilters = true;
@@ -637,7 +861,9 @@
       offlineResults = false;
       articles = [];
       baseTotal = 0;
+      snapshotCountDelta = 0;
       nextCursor = null;
+      boundedNextCursor = null;
       if (offlineError instanceof SearchQueryError) {
         errorMessage = offlineError.message;
         statusAnnouncement = '';
@@ -710,14 +936,20 @@
       );
       activeSearchQuery = searchQuery;
       activeSearchSort = sort;
-      baseTotal = payload.total ?? payload.totalArticles ?? articles.length;
+      const incomingTotal =
+        payload.total ?? payload.totalArticles ?? articles.length;
+      baseTotal = incomingTotal;
       snapshotCountDelta = 0;
       nextCursor = payload.nextCursor ?? null;
+      boundedNextCursor = nextCursor;
       searched = true;
       offlineResults = false;
       showFilters = true;
       params.set('sort', sort);
-      statusAnnouncement = `${total} ${total === 1 ? 'match' : 'matches'} found.`;
+      statusAnnouncement = `${incomingTotal} ${incomingTotal === 1 ? 'match' : 'matches'} found.`;
+      lastKnownScrollTop = 0;
+      awaitingReaderReturnFlag = false;
+      writeSearchSnapshot(0, false);
 
       if (updateUrl) {
         await syncSearchUrl(params);
@@ -780,15 +1012,21 @@
         sort = payload.sort;
         activeSearchSort = payload.sort;
       }
-      const existingIds = new Set(articles.map((item) => item.id));
+      const existingIds = new SvelteSet(articles.map((item) => item.id));
       const incoming = (payload.articles || []).map((article) =>
         toListArticle(article as unknown as Record<string, unknown>),
       );
       const deduped = incoming.filter((item) => !existingIds.has(item.id));
       const firstNewItemId = deduped[0]?.id ?? null;
-      articles = [...articles, ...deduped];
+      const nextArticles = [...articles, ...deduped];
+      const incomingCursor = payload.nextCursor ?? null;
+      if (nextArticles.length <= MAX_SNAPSHOT_ITEMS) {
+        boundedNextCursor = incomingCursor;
+      }
+      articles = nextArticles;
       const lastItemId = articles[articles.length - 1]?.id ?? null;
-      nextCursor = payload.nextCursor ?? null;
+      nextCursor = incomingCursor;
+      writeSearchSnapshot();
       statusAnnouncement = `Loaded more results. ${articles.length} articles shown.`;
       loadMoreController = null;
       loadingMore = false;
@@ -912,6 +1150,7 @@
         ) {
           preferredSort = created.sort;
           sort = created.sort;
+          resetSearchScrollAndSnapshot();
           void runSearch(true);
         }
       }
@@ -1144,13 +1383,15 @@
     preferredSort = nextSort;
     sort = nextSort;
     showFilters = true;
-    void runSearch();
+    resetSearchScrollAndSnapshot();
+    void runSearch(true, { allowIncompleteStrip: true });
   }
 
   function applyFilter(value: SearchStateFilter) {
     query = setQueryStateFilter(query, value);
     cursorIndex = query.length;
     showFilters = true;
+    resetSearchScrollAndSnapshot();
     void runSearch(true, { allowIncompleteStrip: true });
   }
 
@@ -1161,6 +1402,7 @@
     showFilters = true;
     if (result.hasCompleteSearchTerm) {
       if (buildSearchQuery(true) || searched) {
+        resetSearchScrollAndSnapshot();
         void runSearch(true, { allowIncompleteStrip: true });
       }
       return;
@@ -1179,6 +1421,7 @@
     cursorIndex = query.length;
     showFilters = true;
     if (buildSearchQuery(true) || searched) {
+      resetSearchScrollAndSnapshot();
       void runSearch(true, { allowIncompleteStrip: true });
     }
   }
@@ -1188,6 +1431,7 @@
     cursorIndex = query.length;
     showFilters = true;
     if (buildSearchQuery(true) || searched) {
+      resetSearchScrollAndSnapshot();
       void runSearch(true, { allowIncompleteStrip: true });
     }
   }
@@ -1198,6 +1442,7 @@
     cursorIndex = query.length;
     showFilters = true;
     if (buildSearchQuery(true) || searched) {
+      resetSearchScrollAndSnapshot();
       void runSearch(true, { allowIncompleteStrip: true });
     }
   }
@@ -1212,6 +1457,7 @@
     query = toggleQueryFeedExclusion(query, feedTitle);
     cursorIndex = query.length;
     showFilters = true;
+    resetSearchScrollAndSnapshot();
     void runSearch(true, { allowIncompleteStrip: true });
   }
 
@@ -1246,9 +1492,62 @@
     preferredSort = nextSort;
     sort = nextSort;
     if (searched || buildSearchQuery(true)) {
+      resetSearchScrollAndSnapshot();
       void runSearch(true, { allowIncompleteStrip: true });
     }
   }
+
+  beforeNavigate(({ to }) => {
+    const goingToReader = Boolean(to?.url.pathname.startsWith('/articles/'));
+    flushSearchSnapshot(goingToReader);
+  });
+
+  onMount(() => {
+    scrollContainerEl = document.querySelector<HTMLElement>(
+      '#main-content, main',
+    );
+    const onScroll = () => {
+      if (
+        restoringSearchScroll ||
+        !scrollContainerEl ||
+        !searched ||
+        offlineResults
+      ) {
+        return;
+      }
+      lastKnownScrollTop = Math.max(0, Math.round(scrollContainerEl.scrollTop));
+      if (scrollSnapshotTimer) clearTimeout(scrollSnapshotTimer);
+      scrollSnapshotTimer = setTimeout(() => {
+        scrollSnapshotTimer = null;
+        writeSearchSnapshot(lastKnownScrollTop);
+      }, 150);
+    };
+    const onPageHide = () => {
+      flushSearchSnapshot();
+    };
+    scrollContainerEl?.addEventListener('scroll', onScroll, { passive: true });
+    window.addEventListener('pagehide', onPageHide);
+    return () => {
+      scrollContainerEl?.removeEventListener('scroll', onScroll);
+      window.removeEventListener('pagehide', onPageHide);
+    };
+  });
+
+  onDestroy(() => {
+    if (scrollSnapshotTimer) {
+      clearTimeout(scrollSnapshotTimer);
+      scrollSnapshotTimer = null;
+    }
+  });
+
+  $effect(() => {
+    if (!searched || offlineResults || loading || loadingMore) return;
+    void articles.length;
+    if (articles.length <= MAX_SNAPSHOT_ITEMS) {
+      boundedNextCursor = nextCursor;
+    }
+    writeSearchSnapshot();
+  });
 
   $effect(() => {
     const url = pageStore.url;
@@ -1283,11 +1582,13 @@
       baseTotal = 0;
       snapshotCountDelta = 0;
       nextCursor = null;
+      boundedNextCursor = null;
       searched = false;
       offlineResults = false;
       errorMessage = '';
       loadMoreError = '';
       statusAnnouncement = '';
+      awaitingReaderReturnFlag = false;
       return;
     }
 
@@ -1308,6 +1609,65 @@
     preferredSort = urlSort;
     sort = resolveEffectiveSearchSort(initialQuery, urlSort);
     showFilters = true;
+
+    const canonicalOrigin = buildCanonicalSearchOrigin(initialQuery, urlSort);
+    const snapshot = readSearchSnapshot(canonicalOrigin);
+    if (
+      snapshot &&
+      snapshot.awaitingReaderReturn &&
+      typeof navigator !== 'undefined' &&
+      navigator.onLine !== false
+    ) {
+      const dismissedIds = new SvelteSet(
+        readDismissedQueueIds(
+          sessionStorage.getItem(READER_QUEUE_STORAGE_KEY),
+          canonicalOrigin,
+          offlineScope(),
+        ),
+      );
+      const restoredArticles =
+        dismissedIds.size > 0
+          ? snapshot.articles.filter((item) => !dismissedIds.has(item.id))
+          : snapshot.articles;
+      const prunedCount = snapshot.articles.length - restoredArticles.length;
+      if (!(
+        restoredArticles.length === 0 &&
+        prunedCount > 0 &&
+        snapshot.nextCursor
+      )) {
+        clearArticleListScrollKeys(canonicalOrigin);
+        searchSequence += 1;
+        searchController?.abort();
+        loadMoreController?.abort();
+        loading = false;
+        loadingMore = false;
+        errorMessage = '';
+        loadMoreError = '';
+        sort = snapshot.sort;
+        preferredSort = urlSort;
+        activeSearchQuery =
+          snapshot.activeSearchQuery || canonicalizeSearchQuery(initialQuery);
+        activeSearchSort = snapshot.activeSearchSort;
+        articles = restoredArticles;
+        nextCursor = snapshot.nextCursor;
+        boundedNextCursor = snapshot.nextCursor;
+        const restoredTotal = Math.max(
+          restoredArticles.length,
+          snapshot.total - prunedCount,
+        );
+        baseTotal = restoredTotal;
+        snapshotCountDelta = 0;
+        searched = true;
+        offlineResults = false;
+        showFilters = true;
+        statusAnnouncement = `${restoredTotal} ${restoredTotal === 1 ? 'match' : 'matches'} found.`;
+        awaitingReaderReturnFlag = false;
+        writeSearchSnapshot(snapshot.scrollTop, false);
+        void restoreSearchScrollPosition(snapshot.scrollTop);
+        return;
+      }
+    }
+
     void runSearch(false);
   });
 
@@ -1446,6 +1806,7 @@
     onsubmit={(event) => {
       event.preventDefault();
       inputFocused = false;
+      resetSearchScrollAndSnapshot();
       void runSearch();
     }}
   >
@@ -2075,7 +2436,10 @@
       <button
         class="btn preset-tonal mt-4"
         type="button"
-        onclick={() => void runSearch()}>Try again</button
+        onclick={() => {
+          resetSearchScrollAndSnapshot();
+          void runSearch();
+        }}>Try again</button
       >
     </div>
   {:else if loading}

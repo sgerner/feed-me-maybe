@@ -9,10 +9,81 @@ import {
   listHistoryArticles,
 } from '#lib/server/history.ts';
 import {
+  ArticleCursorError,
+  buildGlobalStreamFilter,
+  decodeArticleCursor,
+  encodeArticleCursor,
   parseArticleSort,
-  queryGlobalArticleRanking,
+  parseStrictArticleSort,
+  queryGlobalArticlePage,
   queryGlobalArticleRankingByIds,
+  savedOrderByClause,
+  savedTimestampExpression,
+  type ArticleCursor,
+  type ArticleCursorScope,
+  type ArticleSort,
 } from '#lib/server/ranking.ts';
+import {
+  captureStateSnapshot,
+  getServerStateRevision,
+} from '#lib/server/state-revision.ts';
+
+type SavedCursorRow = Record<string, unknown> & {
+  id: string;
+  _cursor_ts: number;
+};
+
+const SAFE_UI_META_SQL =
+  "CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END";
+const SAFE_PRIOR_UI_META_SQL =
+  "CASE WHEN json_valid(prior_ui.metadata) THEN prior_ui.metadata ELSE '{}' END";
+
+function buildPostWatermarkSaveExclusionClause(
+  alias: string,
+  ashId: number,
+  uiId: number,
+): { sql: string; params: [number, number, number, number] } {
+  return {
+    sql: `NOT (
+      COALESCE((
+        SELECT json_extract(ash.before_state, '$.saved')
+        FROM article_state_history ash
+        WHERE ash.article_id = ${alias}.id
+          AND ash.rowid > ?
+          AND ash.undone_at IS NULL
+          AND json_valid(ash.before_state) = 1
+        ORDER BY ash.rowid ASC
+        LIMIT 1
+      ), -1) = 0
+      OR (
+        NOT EXISTS (
+          SELECT 1
+          FROM article_state_history ash
+          WHERE ash.article_id = ${alias}.id
+            AND ash.rowid > ?
+            AND ash.undone_at IS NULL
+        )
+        AND EXISTS (
+          SELECT 1
+          FROM user_interactions ui
+          WHERE ui.article_id = ${alias}.id
+            AND ui.rowid > ?
+            AND ui.interaction_type = 'save'
+            AND COALESCE(json_extract(${SAFE_UI_META_SQL}, '$.undone_at'), 0) = 0
+        )
+        AND NOT EXISTS (
+          SELECT 1
+          FROM user_interactions prior_ui
+          WHERE prior_ui.article_id = ${alias}.id
+            AND prior_ui.rowid <= ?
+            AND prior_ui.interaction_type IN ('save', 'unsave')
+            AND COALESCE(json_extract(${SAFE_PRIOR_UI_META_SQL}, '$.undone_at'), 0) = 0
+        )
+      )
+    )`,
+    params: [ashId, ashId, uiId, uiId],
+  };
+}
 
 export const GET: RequestHandler = async ({ locals, url }) => {
   if (!locals.sessionId) {
@@ -28,7 +99,14 @@ export const GET: RequestHandler = async ({ locals, url }) => {
   const unreadOnly = url.searchParams.get('unread') === '1';
   const savedOnly = url.searchParams.get('saved') === '1';
   const historyOnly = url.searchParams.get('history') === '1';
-  const sort = parseArticleSort(url.searchParams.get('sort'));
+  if (savedOnly && historyOnly) {
+    return Response.json(
+      { error: 'Cannot combine saved and history stream scopes' },
+      { status: 400 },
+    );
+  }
+  const rawSort = url.searchParams.get('sort');
+  const rawCursor = url.searchParams.get('cursor');
   const requestedIds = url.searchParams.getAll('id');
   const isArticleIdRequest = requestedIds.length > 0;
   const rawLimit = url.searchParams.get('limit');
@@ -57,10 +135,98 @@ export const GET: RequestHandler = async ({ locals, url }) => {
     excludeIds.length > 0 ? Math.max(0, offset - excludeIds.length) : offset;
 
   const rawSnapshotAt = url.searchParams.get('snapshotAt');
-  const snapshotAt =
-    rawSnapshotAt && /^\d{1,13}$/.test(rawSnapshotAt)
-      ? Number(rawSnapshotAt)
+  const parsedSnapshotAt =
+    rawSnapshotAt !== null && rawSnapshotAt !== ''
+      ? /^\d{1,13}$/.test(rawSnapshotAt)
+        ? Number(rawSnapshotAt)
+        : NaN
       : undefined;
+  const snapshotAt =
+    parsedSnapshotAt !== undefined && Number.isSafeInteger(parsedSnapshotAt)
+      ? parsedSnapshotAt
+      : undefined;
+
+  const rawSnapshotRevision = url.searchParams.get('snapshotRevision');
+  if (
+    rawSnapshotRevision !== null &&
+    rawSnapshotRevision !== '' &&
+    !/^\d{1,12}$/.test(rawSnapshotRevision)
+  ) {
+    return Response.json(
+      { error: 'Invalid snapshotRevision' },
+      { status: 400 },
+    );
+  }
+  const parsedSnapshotRevision =
+    rawSnapshotRevision !== null && rawSnapshotRevision !== ''
+      ? Number(rawSnapshotRevision)
+      : undefined;
+  const snapshotRevision =
+    parsedSnapshotRevision !== undefined &&
+    Number.isSafeInteger(parsedSnapshotRevision) &&
+    parsedSnapshotRevision >= 0
+      ? parsedSnapshotRevision
+      : undefined;
+
+  const expectedScope: ArticleCursorScope = savedOnly
+    ? 'saved'
+    : historyOnly
+      ? 'history'
+      : 'live';
+
+  let sort: ArticleSort;
+  let decodedCursor: ArticleCursor | undefined;
+  if (rawCursor !== null) {
+    try {
+      if (savedOnly || historyOnly) {
+        if (
+          rawSort !== null &&
+          rawSort !== '' &&
+          rawSort !== 'newest' &&
+          rawSort !== 'latest'
+        ) {
+          throw new ArticleCursorError(
+            savedOnly
+              ? 'Saved articles cursor only supports newest sort'
+              : 'History articles cursor only supports newest sort',
+          );
+        }
+        sort = 'newest';
+      } else {
+        sort = parseStrictArticleSort(rawSort);
+      }
+      decodedCursor = decodeArticleCursor(rawCursor, sort, expectedScope);
+      if (
+        rawSnapshotAt !== null &&
+        rawSnapshotAt !== '' &&
+        snapshotAt !== decodedCursor.snapshotAt
+      ) {
+        throw new ArticleCursorError(
+          'Cursor snapshot does not match requested snapshotAt',
+        );
+      }
+      if (
+        snapshotRevision !== undefined &&
+        snapshotRevision !== decodedCursor.revision
+      ) {
+        throw new ArticleCursorError(
+          'Cursor revision does not match requested snapshotRevision',
+        );
+      }
+    } catch (err: unknown) {
+      return Response.json(
+        {
+          error:
+            err instanceof ArticleCursorError
+              ? err.message
+              : 'Invalid article cursor',
+        },
+        { status: 400 },
+      );
+    }
+  } else {
+    sort = parseArticleSort(rawSort);
+  }
 
   if (savedOnly) {
     let savedWhere = 'a.saved = 1';
@@ -91,7 +257,7 @@ export const GET: RequestHandler = async ({ locals, url }) => {
         new Set(requestedIds.filter((id) => id.length > 0 && id.length <= 128)),
       ).slice(0, 100);
       if (articleIds.length === 0) {
-        return Response.json({ articles: [] });
+        return Response.json({ articles: [], nextCursor: null });
       }
       const placeholders = articleIds.map(() => '?').join(', ');
       const articles = db
@@ -101,126 +267,192 @@ export const GET: RequestHandler = async ({ locals, url }) => {
           FROM articles a
           JOIN feeds f ON f.id = a.feed_id
           WHERE ${savedWhere} AND a.id IN (${placeholders})
-          ORDER BY COALESCE(a.saved_at, a.updated_at, a.fetched_at) DESC, a.id DESC
+          ORDER BY ${savedOrderByClause('a')}
         `,
         )
         .all(...savedParams, ...articleIds);
-      return Response.json({ articles });
+      return Response.json({ articles, nextCursor: null });
     }
 
-    if (snapshotAt !== undefined && Number.isSafeInteger(snapshotAt)) {
-      savedWhere +=
-        ' AND COALESCE(a.saved_at, a.updated_at, a.fetched_at) <= ?';
+    const currentServerRevision = getServerStateRevision(db);
+    const initialSnapshot = decodedCursor
+      ? null
+      : captureStateSnapshot(db, snapshotAt);
+    const savedSnapshotAt = decodedCursor?.snapshotAt ?? snapshotAt;
+    if (!decodedCursor && snapshotAt !== undefined) {
+      savedWhere += ` AND ${savedTimestampExpression('a')} <= ?`;
       savedParams.push(snapshotAt);
     }
 
-    if (excludeIds.length > 0) {
+    if (decodedCursor) {
+      savedWhere += ` AND ${savedTimestampExpression('a')} <= ? AND (${savedTimestampExpression('a')}, a.id) < (?, ?)`;
+      savedParams.push(
+        decodedCursor.timestamp,
+        decodedCursor.timestamp,
+        decodedCursor.id,
+      );
+      if (
+        decodedCursor.ashId !== undefined &&
+        decodedCursor.uiId !== undefined &&
+        decodedCursor.revision !== undefined &&
+        currentServerRevision !== decodedCursor.revision
+      ) {
+        const watermarkClause = buildPostWatermarkSaveExclusionClause(
+          'a',
+          decodedCursor.ashId,
+          decodedCursor.uiId,
+        );
+        savedWhere += ` AND ${watermarkClause.sql}`;
+        savedParams.push(...watermarkClause.params);
+      }
+    } else if (excludeIds.length > 0) {
       savedWhere += ` AND a.id NOT IN (${excludeIds.map(() => '?').join(', ')})`;
       savedParams.push(...excludeIds);
     }
 
-    const articles = db
+    const rows = db
       .prepare(
         `
-        SELECT ${savedSelectColumns}
+        SELECT ${savedSelectColumns},
+               ${savedTimestampExpression('a')} AS _cursor_ts
         FROM articles a
-        JOIN feeds f ON f.id = a.feed_id
+        CROSS JOIN feeds f ON f.id = a.feed_id
         WHERE ${savedWhere}
-        ORDER BY COALESCE(a.saved_at, a.updated_at, a.fetched_at) DESC, a.id DESC
+        ORDER BY ${savedOrderByClause('a')}
         LIMIT ? OFFSET ?
       `,
       )
-      .all(...savedParams, limit, effectiveOffset);
+      .all(
+        ...savedParams,
+        limit + 1,
+        decodedCursor ? 0 : effectiveOffset,
+      ) as SavedCursorRow[];
 
-    return Response.json({ articles });
-  }
+    const hasMore = rows.length > limit;
+    const pageRows = hasMore ? rows.slice(0, limit) : rows;
+    const lastRow = pageRows.at(-1);
+    const cursorSnapshotAt = savedSnapshotAt ?? initialSnapshot!.snapshotAt;
+    const cursorRevision =
+      decodedCursor?.revision ?? snapshotRevision ?? initialSnapshot!.revision;
+    const cursorAshId =
+      decodedCursor?.ashId ?? initialSnapshot?.historyWatermark;
+    const cursorUiId =
+      decodedCursor?.uiId ?? initialSnapshot?.interactionWatermark;
+    const nextCursor =
+      hasMore && lastRow
+        ? encodeArticleCursor({
+            sort: 'newest',
+            snapshotAt: cursorSnapshotAt,
+            scope: 'saved',
+            revision: cursorRevision,
+            ...(typeof cursorAshId === 'number' ? { ashId: cursorAshId } : {}),
+            ...(typeof cursorUiId === 'number' ? { uiId: cursorUiId } : {}),
+            timestamp: Number(lastRow._cursor_ts ?? 0),
+            id: String(lastRow.id),
+          })
+        : null;
+    const articles = pageRows.map(({ _cursor_ts, ...article }) => {
+      void _cursor_ts;
+      return article;
+    });
 
-  if (historyOnly) {
-    return Response.json(
-      listHistoryArticles({
-        page,
-        limit,
-        offset: effectiveOffset,
-        snapshotAt:
-          snapshotAt !== undefined && Number.isSafeInteger(snapshotAt)
-            ? snapshotAt
-            : undefined,
-        excludeIds,
-        requestedIds: isArticleIdRequest ? requestedIds : undefined,
-      }),
-    );
-  }
-
-  if (feedId && !isArticleIdRequest) {
     return Response.json({
-      articles: getFeedArticles({
-        feedId,
-        page,
-        limit,
-        offset: effectiveOffset,
-        unreadOnly,
-        sort,
-        snapshotAt:
-          snapshotAt !== undefined && Number.isSafeInteger(snapshotAt)
-            ? snapshotAt
-            : undefined,
-        excludeIds,
-      }).articles,
+      articles,
+      nextCursor,
+      snapshotAt: cursorSnapshotAt,
+      snapshotRevision: cursorRevision,
     });
   }
 
-  let whereClause = 'f.enabled = 1 AND a.hidden = 0 AND a.thumbs_down = 0';
-  const params: unknown[] = [];
+  if (historyOnly) {
+    try {
+      return Response.json(
+        listHistoryArticles({
+          page,
+          limit,
+          offset: effectiveOffset,
+          snapshotAt,
+          snapshotRevision,
+          cursor: decodedCursor,
+          excludeIds,
+          requestedIds: isArticleIdRequest ? requestedIds : undefined,
+        }),
+      );
+    } catch (err: unknown) {
+      return Response.json(
+        {
+          error:
+            err instanceof ArticleCursorError
+              ? err.message
+              : 'Invalid article cursor',
+        },
+        { status: 400 },
+      );
+    }
+  }
+
+  if (feedId && !isArticleIdRequest) {
+    const feedPage = getFeedArticles({
+      feedId,
+      page,
+      limit,
+      offset: effectiveOffset,
+      unreadOnly,
+      sort,
+      snapshotAt,
+      snapshotRevision,
+      cursor: decodedCursor,
+      excludeIds,
+    });
+    return Response.json({
+      articles: feedPage.articles,
+      nextCursor: feedPage.nextCursor,
+      snapshotAt: feedPage.snapshotAt,
+      snapshotRevision: feedPage.snapshotRevision,
+    });
+  }
 
   const category = normalizeCategory(url.searchParams.get('category'));
-  if (category) {
-    whereClause += ' AND normalize_category(f.category) = ?';
-    params.push(category);
-  }
-
-  if (unreadOnly) {
-    whereClause += ' AND a.read = 0';
-  }
-
-  if (feedId) {
-    whereClause += ' AND a.feed_id = ?';
-    params.push(feedId);
-  }
 
   if (isArticleIdRequest) {
     const articleIds = Array.from(
       new Set(requestedIds.filter((id) => id.length > 0 && id.length <= 128)),
     ).slice(0, 100);
+    const { whereClause, params } = buildGlobalStreamFilter({
+      category,
+      unreadOnly,
+      feedId,
+    });
 
     return Response.json({
       articles: queryGlobalArticleRankingByIds(
         db,
-        whereClause,
+        feedId ? `f.enabled = 1 AND (${whereClause})` : whereClause,
         params,
         articleIds,
         sort,
       ),
+      nextCursor: null,
     });
   }
 
-  if (snapshotAt !== undefined && Number.isSafeInteger(snapshotAt)) {
-    whereClause += ' AND a.fetched_at <= ?';
-    params.push(snapshotAt);
-  }
-
-  if (excludeIds.length > 0) {
-    whereClause += ` AND a.id NOT IN (${excludeIds.map(() => '?').join(', ')})`;
-    params.push(...excludeIds);
-  }
-
-  const articles = queryGlobalArticleRanking(
-    db,
-    whereClause,
-    params,
-    limit,
-    effectiveOffset,
+  const pageResult = queryGlobalArticlePage(db, {
+    category: category ?? undefined,
+    unreadOnly,
+    feedId,
     sort,
-  );
+    snapshotAt,
+    snapshotRevision,
+    cursor: decodedCursor,
+    limit,
+    offset: effectiveOffset,
+    excludeIds,
+  });
 
-  return Response.json({ articles });
+  return Response.json({
+    articles: pageResult.articles,
+    nextCursor: pageResult.nextCursor,
+    snapshotAt: pageResult.snapshotAt,
+    snapshotRevision: pageResult.snapshotRevision,
+  });
 };

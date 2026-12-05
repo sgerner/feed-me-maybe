@@ -1474,6 +1474,23 @@ const migrations: Migration[] = [
     },
   },
   {
+    version: 22,
+    name: 'visible_chronological_article_indexes',
+    apply: (db) => {
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_articles_visible_order
+          ON articles (COALESCE(published_at, fetched_at) DESC, id DESC)
+          WHERE hidden = 0;
+        CREATE INDEX IF NOT EXISTS idx_articles_feed_visible_order
+          ON articles (feed_id, COALESCE(published_at, fetched_at) DESC, id DESC)
+          WHERE hidden = 0;
+        CREATE INDEX IF NOT EXISTS idx_articles_read_order
+          ON articles (read, COALESCE(read_at, updated_at, fetched_at) DESC, id DESC)
+          WHERE read = 1;
+      `);
+    },
+  },
+  {
     version: 23,
     name: 'ai_cache_lookup_and_status_indexes',
     apply: (db) => {
@@ -1786,6 +1803,12 @@ export function initializeDatabase(): void {
   ).run();
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_articles_effective_publication ON articles(COALESCE(published_at, fetched_at))',
+  ).run();
+  db.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_articles_visible_order ON articles(COALESCE(published_at, fetched_at) DESC, id DESC) WHERE hidden = 0',
+  ).run();
+  db.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_articles_feed_visible_order ON articles(feed_id, COALESCE(published_at, fetched_at) DESC, id DESC) WHERE hidden = 0',
   ).run();
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_articles_search_counts ON articles(read, hidden, rejected, thumbs_down, saved, feed_id, COALESCE(published_at, fetched_at), categories, id) WHERE read = 0',

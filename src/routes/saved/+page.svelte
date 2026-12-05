@@ -9,6 +9,7 @@
     cacheArticles,
     cacheSavedArticles,
     getServerStateWatermark,
+    hasInFlightOnlineSaves,
     hasSyntheticOfflineFallback,
     OFFLINE_ARTICLES_CHANGED_EVENT,
     OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
@@ -16,6 +17,7 @@
     refreshOfflineArticleBodies,
     shouldIgnoreStaleOfflineFallback,
     type OfflineArticle,
+    waitForInFlightOnlineSaves,
   } from '#lib/offline/index.ts';
   import { DEFAULT_OFFLINE_LIMITS } from '#lib/offline/types.ts';
   import {
@@ -30,7 +32,9 @@
       totalPages: number;
       totalArticles: number;
       initialHasMore: boolean;
+      nextCursor?: string | null;
       snapshotAt: number;
+      snapshotRevision?: number;
       serverStateAt?: number | null;
       offlineFallback?: boolean;
     };
@@ -42,10 +46,12 @@
   let snapshotCountDelta = $state(0);
   let baseSavedCount = $state(0);
   let savedSnapshotAt = $state<number | null>(null);
+  let savedSnapshotRevision = $state<number | undefined>(undefined);
   let liveServerSnapshot = $state<OfflineArticle[]>([]);
   let activePage = $state(1);
   let activeTotalPages = $state(1);
   let activeInitialHasMore = $state(false);
+  let activeNextCursor = $state<string | null | undefined>(undefined);
   let activeServerStateAt = $state<number | null | undefined>(undefined);
   let privateDataCleared = $state(false);
   let initialReconcileDone = $state(false);
@@ -79,6 +85,11 @@
       ? data.snapshotAt
       : (savedSnapshotAt ?? 0),
   );
+  const effectiveSnapshotRevision = $derived(
+    !isFallbackPageData && data.snapshotRevision !== undefined
+      ? data.snapshotRevision
+      : savedSnapshotRevision,
+  );
 
   const loadMoreSearchParams = $derived.by(() => {
     const params: Record<string, string> = {
@@ -86,6 +97,9 @@
     };
     if (effectiveSnapshotAt > 0) {
       params.snapshotAt = String(effectiveSnapshotAt);
+      if (effectiveSnapshotRevision !== undefined) {
+        params.snapshotRevision = String(effectiveSnapshotRevision);
+      }
     }
     return params;
   });
@@ -99,8 +113,12 @@
     lastLoadedArticles = loadedArticles;
     if (!isFallbackPageData) {
       privateDataCleared = false;
-      if (data.snapshotAt !== savedSnapshotAt) {
+      if (
+        data.snapshotAt !== savedSnapshotAt ||
+        data.snapshotRevision !== savedSnapshotRevision
+      ) {
         savedSnapshotAt = data.snapshotAt;
+        savedSnapshotRevision = data.snapshotRevision;
         snapshotCountDelta = 0;
         reconciledRemovedIds.clear();
         initialReconcileDone = false;
@@ -108,6 +126,7 @@
       activePage = data.page;
       activeTotalPages = data.totalPages;
       activeInitialHasMore = data.initialHasMore;
+      activeNextCursor = data.nextCursor;
       activeServerStateAt = data.serverStateAt;
       liveServerSnapshot = loadedArticles;
       baseSavedCount = data.totalArticles ?? loadedArticles.length;
@@ -133,10 +152,12 @@
       return;
     }
     savedSnapshotAt = null;
+    savedSnapshotRevision = undefined;
     liveServerSnapshot = [];
     activePage = 1;
     activeTotalPages = 1;
     activeInitialHasMore = false;
+    activeNextCursor = null;
     activeServerStateAt = undefined;
     snapshotCountDelta = 0;
     reconciledRemovedIds.clear();
@@ -150,10 +171,12 @@
     const handlePrivateDataCleared = () => {
       privateDataCleared = true;
       savedSnapshotAt = null;
+      savedSnapshotRevision = undefined;
       liveServerSnapshot = [];
       activePage = 1;
       activeTotalPages = 1;
       activeInitialHasMore = false;
+      activeNextCursor = null;
       activeServerStateAt = undefined;
       snapshotCountDelta = 0;
       reconciledRemovedIds.clear();
@@ -219,6 +242,7 @@
       shellFeedState?.getUserId() || String(page.data.userId || 'admin');
     const serverArticles = liveServerSnapshot;
     const snapshotAt = savedSnapshotAt;
+    const snapshotRevision = savedSnapshotRevision;
     const serverStateAt = activeServerStateAt;
     const currentPage = activePage;
     const currentTotalPages = activeTotalPages;
@@ -255,6 +279,7 @@
           includeRetainedSaved: currentPage === 1,
           isFullSavedSnapshot: isFullSinglePage,
           snapshotAt,
+          snapshotRevision,
         },
       );
       if (cancelled || privateDataCleared) return;
@@ -310,8 +335,14 @@
       try {
         if (navigator.onLine !== false) {
           if (currentPage === 1) {
+            if (hasInFlightOnlineSaves(scope)) {
+              await reconcileSavedView();
+              await waitForInFlightOnlineSaves(scope);
+              if (cancelled || privateDataCleared) return;
+            }
             await cacheSavedArticles(scope, serverArticles, {
               snapshotAt,
+              snapshotRevision,
               serverStateAt,
               offlineFallback: isFallbackData,
               page: currentPage,
@@ -369,6 +400,9 @@
     initialHasMore={hasLiveSavedSnapshot
       ? activeInitialHasMore
       : data.initialHasMore}
+    initialNextCursor={hasLiveSavedSnapshot
+      ? activeNextCursor
+      : data.nextCursor}
     totalPages={hasLiveSavedSnapshot ? activeTotalPages : data.totalPages}
     hasLiveSnapshot={hasLiveSavedSnapshot}
     isOfflineFallback={isFallbackPageData && !hasLiveSavedSnapshot}

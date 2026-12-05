@@ -25,7 +25,10 @@ import {
   type WeeklyDigestArticleContext,
 } from '#lib/server/ai/digest-prompts.ts';
 import type { FeedArticleRow } from '#lib/server/feed/articles.ts';
-import { hasExplicitHide } from '#lib/server/preferences.ts';
+import {
+  getExplicitlyHiddenArticleIds,
+  hasExplicitHide,
+} from '#lib/server/preferences.ts';
 import {
   rankingOrderExpression,
   rankingScoreExpression,
@@ -36,6 +39,7 @@ import {
   type OfflineJsonValue,
 } from '#lib/offline/types.ts';
 import {
+  EMPTY_DIGEST_INCLUSION_COUNTS,
   WEEKLY_DIGEST_LIMIT,
   type CalmDailyBriefing as SharedCalmDailyBriefing,
   type DigestArticle,
@@ -2104,57 +2108,22 @@ function selectHeuristicMissedStories(
   return [...unread, ...read].slice(0, 2);
 }
 
-function getExplicitlyHiddenArticleIds(
-  db: ReturnType<typeof getDb>,
+function getWindowExplicitlyHiddenArticleIds(
   windowArticles: DigestArticleRow[],
+  db?: ReturnType<typeof getDb>,
 ): Set<string> {
   const candidateIds: string[] = [];
-  const seen = new Set<string>();
   for (const article of windowArticles) {
     if (
       !article.thumbs_down &&
       !article.rejected &&
       article.hidden &&
-      article.read &&
-      !seen.has(article.id)
+      article.read
     ) {
-      seen.add(article.id);
       candidateIds.push(article.id);
     }
   }
-  if (candidateIds.length === 0) return new Set();
-
-  const rows = db
-    .prepare(
-      `
-      WITH latest_visibility AS (
-        SELECT
-          ui.article_id,
-          ui.interaction_type,
-          ROW_NUMBER() OVER (
-            PARTITION BY ui.article_id
-            ORDER BY ui.timestamp DESC, ui.rowid DESC
-          ) AS rn
-        FROM json_each(?) AS target
-        CROSS JOIN user_interactions ui ON ui.article_id = target.value
-        WHERE ui.interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
-          AND (ui.interaction_type != 'hide' OR COALESCE(json_extract(
-            CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END,
-            '$.auto'
-          ), 0) = 0)
-          AND COALESCE(json_extract(
-            CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END,
-            '$.undone_at'
-          ), 0) = 0
-      )
-      SELECT article_id
-      FROM latest_visibility
-      WHERE rn = 1 AND interaction_type = 'hide'
-      `,
-    )
-    .all(JSON.stringify(candidateIds)) as Array<{ article_id: string }>;
-
-  return new Set(rows.map((row) => row.article_id));
+  return getExplicitlyHiddenArticleIds(candidateIds, db);
 }
 
 function getInclusionCounts(
@@ -2622,14 +2591,20 @@ function hydrateSnapshotDigest(
           (orderIndex.get(b.id) ?? Number.MAX_SAFE_INTEGER),
       );
       windowArticles = allArticles;
-      explicitlyHiddenIds = getExplicitlyHiddenArticleIds(db, windowArticles);
+      explicitlyHiddenIds = getWindowExplicitlyHiddenArticleIds(
+        windowArticles,
+        db,
+      );
     }
   } else {
     windowArticles = queryWindowArticles(db, windowStart, windowEnd, {
       category: snapshot.category,
       feedId: snapshot.feedId,
     });
-    explicitlyHiddenIds = getExplicitlyHiddenArticleIds(db, windowArticles);
+    explicitlyHiddenIds = getWindowExplicitlyHiddenArticleIds(
+      windowArticles,
+      db,
+    );
     allArticles = filterEligibleArticles(windowArticles, explicitlyHiddenIds);
   }
 
@@ -2800,7 +2775,10 @@ export async function getWeeklyDigestArticles(
   const windowStart = now - windowDays * DAY_MS;
   const windowEnd = now;
   const windowArticles = queryWindowArticles(db, windowStart, windowEnd, scope);
-  const explicitlyHiddenIds = getExplicitlyHiddenArticleIds(db, windowArticles);
+  const explicitlyHiddenIds = getWindowExplicitlyHiddenArticleIds(
+    windowArticles,
+    db,
+  );
   const allArticles = filterEligibleArticles(
     windowArticles,
     explicitlyHiddenIds,
@@ -3458,6 +3436,9 @@ export type DigestNeighborQuery = {
   category?: string | null;
   feedId?: string | null;
   signature?: string | null;
+  query?: string | null;
+  clusterId?: string | null;
+  showAll?: boolean;
 };
 
 /**
@@ -3467,23 +3448,87 @@ export type DigestNeighborQuery = {
 export function getCachedDigestNeighbors(
   articleId: string,
   requestedQuery?: number | DigestNeighborQuery | null,
+  legacyFilters?: {
+    query?: string | null;
+    clusterId?: string | null;
+    feedId?: string | null;
+    category?: string | null;
+    signature?: string | null;
+    showAll?: boolean;
+  },
 ): { previous: string | null; next: string | null } {
   const db = getDb();
-  const normalizedQuery: DigestNeighborQuery =
+  const normalizedInput: DigestNeighborQuery =
     typeof requestedQuery === 'number' || requestedQuery == null
-      ? { windowDays: requestedQuery ?? null }
-      : requestedQuery;
+      ? {
+          windowDays: requestedQuery ?? null,
+          ...legacyFilters,
+        }
+      : {
+          ...legacyFilters,
+          ...requestedQuery,
+        };
 
-  const requestedWindowDays = normalizedQuery.windowDays;
-  const requestedCategory = normalizeScopeValue(normalizedQuery.category);
-  const requestedFeedId = normalizeScopeValue(normalizedQuery.feedId);
-  const requestedSignature = normalizeScopeValue(normalizedQuery.signature);
+  const requestedWindowDays = normalizedInput.windowDays;
+  const requestedCategory = normalizeScopeValue(normalizedInput.category);
+  const requestedFeedId = normalizeScopeValue(normalizedInput.feedId);
+  const requestedSignature = normalizeScopeValue(normalizedInput.signature);
+  const normalizedSearchQuery =
+    normalizedInput.query?.trim().toLowerCase() || '';
+  const requestedClusterId = normalizedInput.clusterId?.trim() || '';
+  const showAll = Boolean(normalizedInput.showAll);
 
   if (requestedSignature) {
     const history = loadHistory(db);
     const snapshot = findSnapshotBySignature(db, requestedSignature, history);
     if (!snapshot) return { previous: null, next: null };
     const digestResult = hydrateSnapshotDigest(db, snapshot, false, [], true);
+    const snapshotFeedId = normalizeScopeValue(snapshot.feedId);
+    const filterByFeedId =
+      requestedFeedId && requestedFeedId !== snapshotFeedId
+        ? requestedFeedId
+        : '';
+    if (normalizedSearchQuery || requestedClusterId || filterByFeedId) {
+      const matchedCluster = requestedClusterId
+        ? digestResult.clusters.find(
+            (cluster) =>
+              cluster.representativeId === requestedClusterId ||
+              cluster.id === requestedClusterId ||
+              cluster.articleIds.includes(requestedClusterId),
+          )
+        : null;
+      const clusterIds = matchedCluster
+        ? new Set(matchedCluster.articleIds)
+        : requestedClusterId
+          ? new Set([requestedClusterId])
+          : null;
+      const filteredIds = digestResult.allArticles
+        .filter((article) => {
+          if (clusterIds && !clusterIds.has(article.id)) return false;
+          if (filterByFeedId && article.feed_id !== filterByFeedId) {
+            return false;
+          }
+          if (!normalizedSearchQuery) return true;
+          return `${article.title} ${article.feed_title || ''}`
+            .toLowerCase()
+            .includes(normalizedSearchQuery);
+        })
+        .map((article) => article.id);
+      return (
+        findNeighborsInIds(filteredIds, articleId) ?? {
+          previous: null,
+          next: null,
+        }
+      );
+    }
+    if (showAll) {
+      return (
+        findNeighborsInIds(
+          digestResult.allArticles.map((item) => item.id),
+          articleId,
+        ) ?? { previous: null, next: null }
+      );
+    }
     return (
       findNeighborsInDigestResult(digestResult, articleId) ?? {
         previous: null,
@@ -3518,6 +3563,10 @@ export function getCachedDigestNeighbors(
   if (hasExplicitWindow) {
     const exact = loadCache(db, cacheKey(requestedWindowDays, scope));
     if (exact?.raw) caches.push(exact);
+    if (caches.length === 0 && isScoped && !requestedCategory) {
+      const unscopedFallback = loadCache(db, cacheKey(requestedWindowDays));
+      if (unscopedFallback?.raw) caches.push(unscopedFallback);
+    }
   } else if (isScoped) {
     const defaultScoped = loadCache(
       db,
@@ -3544,6 +3593,10 @@ export function getCachedDigestNeighbors(
         // Ignore malformed cache entries.
       }
     }
+    if (caches.length === 0 && !requestedCategory) {
+      const unscopedPrimary = loadCache(db, WEEKLY_DIGEST_CACHE_KEY);
+      if (unscopedPrimary?.raw) caches.push(unscopedPrimary);
+    }
   } else {
     const primary = loadCache(db, WEEKLY_DIGEST_CACHE_KEY);
     if (primary?.raw) caches.push(primary);
@@ -3569,28 +3622,417 @@ export function getCachedDigestNeighbors(
     }
   }
 
+  if (caches.length === 0) {
+    return { previous: null, next: null };
+  }
+
+  const target = db
+    .prepare(
+      `
+      SELECT COALESCE(a.published_at, a.fetched_at) AS effective_ts,
+             a.read, a.hidden, a.thumbs_down, a.rejected, a.cleared_at,
+             f.enabled AS feed_enabled
+      FROM articles a
+      JOIN feeds f ON f.id = a.feed_id
+      WHERE a.id = ?
+    `,
+    )
+    .get(articleId) as
+    | {
+        effective_ts: number;
+        read: number;
+        hidden: number;
+        thumbs_down: number;
+        rejected: number | null;
+        cleared_at: number | null;
+        feed_enabled: number;
+      }
+    | undefined;
+
+  if (!target || !target.feed_enabled) {
+    return { previous: null, next: null };
+  }
+
+  const targetPreExcluded = Boolean(
+    target.cleared_at ||
+    target.thumbs_down ||
+    target.rejected ||
+    (target.hidden && !target.read),
+  );
+  let resolvedTargetLastOpenTs: number | null | undefined = undefined;
+
+  const resolveWindowInteractions = (
+    windowArticles: DigestArticleRow[],
+  ): {
+    explicitlyHiddenIds: Set<string>;
+    targetLastOpenTs: number | null;
+  } => {
+    const candidateIds: string[] = [];
+    for (const article of windowArticles) {
+      if (
+        !article.thumbs_down &&
+        !article.rejected &&
+        article.hidden &&
+        article.read
+      ) {
+        candidateIds.push(article.id);
+      }
+    }
+    const candidateIdSet = new Set(candidateIds);
+    const needTargetOpen =
+      resolvedTargetLastOpenTs === undefined &&
+      (targetPreExcluded || candidateIdSet.has(articleId));
+
+    if (!needTargetOpen) {
+      return {
+        explicitlyHiddenIds: getExplicitlyHiddenArticleIds(candidateIds, db),
+        targetLastOpenTs: resolvedTargetLastOpenTs ?? null,
+      };
+    }
+
+    const queryIds = [...new Set([...candidateIds, articleId].filter(Boolean))];
+    const rows = db
+      .prepare(
+        `
+        WITH active AS (
+          SELECT ui.article_id,
+                 ui.interaction_type,
+                 ui.timestamp,
+                 ui.rowid AS ui_rowid,
+                 COALESCE(json_extract(
+                   CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END,
+                   '$.auto'
+                 ), 0) AS is_auto
+          FROM user_interactions ui
+          WHERE ui.article_id IN (SELECT value FROM json_each(?))
+            AND ui.interaction_type IN ('open', 'hide', 'unhide', 'restore', 'unreject', 'boost')
+            AND COALESCE(json_extract(
+              CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END,
+              '$.undone_at'
+            ), 0) = 0
+        ),
+        ranked AS (
+          SELECT article_id,
+                 interaction_type,
+                 ROW_NUMBER() OVER (
+                   PARTITION BY article_id
+                   ORDER BY timestamp DESC, ui_rowid DESC
+                 ) AS rn
+          FROM active
+          WHERE interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
+            AND (interaction_type != 'hide' OR is_auto = 0)
+        )
+        SELECT 'hidden' AS kind, article_id AS id, NULL AS ts
+        FROM ranked
+        WHERE rn = 1 AND interaction_type = 'hide'
+        UNION ALL
+        SELECT 'open' AS kind, ? AS id, MAX(timestamp) AS ts
+        FROM active
+        WHERE article_id = ? AND interaction_type = 'open'
+      `,
+      )
+      .all(JSON.stringify(queryIds), articleId, articleId) as Array<{
+      kind: 'hidden' | 'open';
+      id: string;
+      ts: number | null;
+    }>;
+
+    const explicitlyHiddenIds = new Set<string>();
+    let targetOpenTs: number | null = null;
+    for (const row of rows) {
+      if (row.kind === 'hidden' && candidateIdSet.has(row.id)) {
+        explicitlyHiddenIds.add(row.id);
+      } else if (row.kind === 'open') {
+        targetOpenTs = row.ts ?? null;
+      }
+    }
+    resolvedTargetLastOpenTs = targetOpenTs;
+    return { explicitlyHiddenIds, targetLastOpenTs: targetOpenTs };
+  };
+
+  const compareDigestAnchor = (
+    left: FeedArticleRow,
+    right: FeedArticleRow,
+  ): number => {
+    const leftScore = scoreArticle(left);
+    const rightScore = scoreArticle(right);
+    if (leftScore !== rightScore) {
+      return leftScore - rightScore;
+    }
+    const leftTs = left.published_at ?? left.fetched_at ?? 0;
+    const rightTs = right.published_at ?? right.fetched_at ?? 0;
+    if (leftTs !== rightTs) {
+      return leftTs - rightTs;
+    }
+    return left.id < right.id ? -1 : left.id > right.id ? 1 : 0;
+  };
+
+  const seekAnchorInOrderedList = (
+    orderedLive: readonly FeedArticleRow[],
+    anchorArticle: FeedArticleRow,
+  ): { previous: string | null; next: string | null } => {
+    let previous: string | null = null;
+    let next: string | null = null;
+    for (const candidate of orderedLive) {
+      const cmp = compareDigestAnchor(candidate, anchorArticle);
+      if (cmp > 0) {
+        previous = candidate.id;
+      } else if (cmp < 0) {
+        next = candidate.id;
+        break;
+      }
+    }
+    return { previous, next };
+  };
+
+  const seenWindows = new Set<string>();
+  const baseEligiblePredicate =
+    'a.cleared_at IS NULL AND COALESCE(a.thumbs_down, 0) = 0 AND COALESCE(a.rejected, 0) = 0 AND (COALESCE(a.hidden, 0) = 0 OR COALESCE(a.read, 0) != 0)';
+
   for (const cached of caches) {
     const normalizedRaw = normalizeStoredDigestRaw(cached.raw);
     if (!normalizedRaw) continue;
     const windowDays = normalizeWindowDays(cached.windowDays);
-    const digestResult = hydrateSnapshotDigest(
-      db,
-      {
-        signature: cached.signature,
-        generatedAt: cached.generatedAt,
-        windowDays,
-        category: normalizeScopeValue(cached.category) ?? requestedCategory,
-        feedId: normalizeScopeValue(cached.feedId) ?? requestedFeedId,
-        articleIds: cached.articleIds,
-        source: cached.source,
-        raw: normalizedRaw,
-      },
-      false,
-      [],
-      false,
+    const windowEnd = Number.isFinite(cached.generatedAt)
+      ? cached.generatedAt
+      : Date.now();
+    const windowStart = windowEnd - windowDays * DAY_MS;
+    if (target.effective_ts < windowStart || target.effective_ts > windowEnd) {
+      continue;
+    }
+
+    const cachedCategory = normalizeScopeValue(cached.category);
+    const cachedFeedId = normalizeScopeValue(cached.feedId);
+    const windowKey = `${windowStart}:${windowEnd}:${cachedCategory ?? ''}:${cachedFeedId ?? ''}:${cached.signature ?? ''}`;
+    if (seenWindows.has(windowKey)) continue;
+    seenWindows.add(windowKey);
+
+    const scopeWhereParts: string[] = [];
+    const scopeParams: Array<string | number> = [];
+    if (cachedCategory) {
+      scopeWhereParts.push('normalize_category(f.category) = ?');
+      scopeParams.push(cachedCategory);
+    }
+    if (cachedFeedId) {
+      scopeWhereParts.push('a.feed_id = ?');
+      scopeParams.push(cachedFeedId);
+    }
+    const scopeSuffix =
+      scopeWhereParts.length > 0 ? ` AND ${scopeWhereParts.join(' AND ')}` : '';
+    const liveSelect = `${buildFeedArticleSelect()} WHERE f.enabled = 1 AND ${baseEligiblePredicate} AND COALESCE(a.published_at, a.fetched_at) >= ? AND COALESCE(a.published_at, a.fetched_at) <= ?${scopeSuffix} ORDER BY ${rankingOrderExpression('a')} DESC, COALESCE(a.published_at, a.fetched_at) DESC, a.id DESC`;
+    const targetSelect = `${buildFeedArticleSelect()} WHERE f.enabled = 1 AND a.id = ? AND COALESCE(a.published_at, a.fetched_at) >= ? AND COALESCE(a.published_at, a.fetched_at) <= ?${scopeSuffix} LIMIT 1`;
+
+    const liveWindowArticles = (
+      db
+        .prepare(liveSelect)
+        .all(windowStart, windowEnd, ...scopeParams) as DigestQueryArticleRow[]
+    ).map(normalizeDigestArticleRow);
+    const { explicitlyHiddenIds, targetLastOpenTs } =
+      resolveWindowInteractions(liveWindowArticles);
+
+    const allArticles = filterEligibleArticles(
+      liveWindowArticles,
+      explicitlyHiddenIds,
     );
-    const match = findNeighborsInDigestResult(digestResult, articleId);
-    if (match) return match;
+
+    const targetIsLive = allArticles.some(
+      (article) => article.id === articleId,
+    );
+    let anchorArticle: DigestArticleRow | null = null;
+    if (!targetIsLive) {
+      if (targetLastOpenTs === null) {
+        return { previous: null, next: null };
+      }
+      const targetRow = db
+        .prepare(targetSelect)
+        .get(articleId, windowStart, windowEnd, ...scopeParams) as
+        DigestQueryArticleRow | undefined;
+      if (!targetRow) {
+        continue;
+      }
+      anchorArticle = normalizeDigestArticleRow(targetRow);
+      if (
+        target.hidden &&
+        !target.thumbs_down &&
+        !target.rejected &&
+        targetLastOpenTs < windowEnd
+      ) {
+        return { previous: null, next: null };
+      }
+    }
+
+    const { clusters } = deduplicateDigestArticles(allArticles);
+    const digestResult = buildDigestResult(
+      normalizedRaw,
+      allArticles,
+      windowStart,
+      windowEnd,
+      windowEnd,
+      windowDays,
+      true,
+      windowEnd,
+      false,
+      isPreservedAiCachePayload(cached),
+      EMPTY_DIGEST_INCLUSION_COUNTS,
+      clusters,
+      [],
+      {
+        category: cachedCategory,
+        feedId: cachedFeedId,
+        signature: cached.signature,
+        isHistorical: false,
+      },
+    );
+
+    const clientFilterFeedId =
+      requestedFeedId && requestedFeedId !== cachedFeedId
+        ? requestedFeedId
+        : '';
+    const hasIncludedFilter = Boolean(
+      normalizedSearchQuery || requestedClusterId || clientFilterFeedId,
+    );
+
+    if (hasIncludedFilter) {
+      const matchedCluster = requestedClusterId
+        ? digestResult.clusters.find(
+            (cluster) =>
+              cluster.representativeId === requestedClusterId ||
+              cluster.id === requestedClusterId ||
+              cluster.articleIds.includes(requestedClusterId),
+          )
+        : null;
+      const clusterIds = matchedCluster
+        ? new Set(matchedCluster.articleIds)
+        : requestedClusterId
+          ? new Set([requestedClusterId])
+          : null;
+      const matchesIncludedFilters = (article: FeedArticleRow): boolean => {
+        if (clusterIds && !clusterIds.has(article.id)) {
+          if (anchorArticle && article.id === articleId && requestedClusterId) {
+            const { clusters: anchoredClusters } = deduplicateDigestArticles([
+              ...allArticles,
+              anchorArticle,
+            ]);
+            const anchoredMatch = anchoredClusters.find(
+              (c) =>
+                c.representativeId === requestedClusterId ||
+                c.id === requestedClusterId ||
+                c.articleIds.includes(requestedClusterId),
+            );
+            if (
+              !anchoredMatch ||
+              !anchoredMatch.articleIds.includes(articleId)
+            ) {
+              return false;
+            }
+          } else {
+            return false;
+          }
+        }
+        if (clientFilterFeedId && article.feed_id !== clientFilterFeedId) {
+          return false;
+        }
+        if (!normalizedSearchQuery) return true;
+        return `${article.title} ${article.feed_title || ''}`
+          .toLowerCase()
+          .includes(normalizedSearchQuery);
+      };
+
+      const filteredIncluded = digestResult.allArticles.filter(
+        matchesIncludedFilters,
+      );
+      if (targetIsLive) {
+        const filteredMatch = findNeighborsInIds(
+          filteredIncluded.map((item) => item.id),
+          articleId,
+        );
+        if (filteredMatch) return filteredMatch;
+        continue;
+      }
+      if (anchorArticle && matchesIncludedFilters(anchorArticle)) {
+        return seekAnchorInOrderedList(filteredIncluded, anchorArticle);
+      }
+      continue;
+    }
+
+    if (showAll) {
+      if (targetIsLive) {
+        const allMatch = findNeighborsInIds(
+          digestResult.allArticles.map((item) => item.id),
+          articleId,
+        );
+        if (allMatch) return allMatch;
+        continue;
+      }
+      if (anchorArticle) {
+        return seekAnchorInOrderedList(digestResult.allArticles, anchorArticle);
+      }
+      continue;
+    }
+
+    const rankedIds = [
+      ...(digestResult.briefing?.topSignal || digestResult.topStories || []),
+      ...(digestResult.briefing?.worthYourTime ||
+        digestResult.missedStories ||
+        []),
+      ...(digestResult.briefing?.whatChanged || []),
+    ].map((story) => story.article.id);
+    if (targetIsLive) {
+      const rankedMatch = findNeighborsInIds(rankedIds, articleId);
+      if (rankedMatch) return rankedMatch;
+
+      for (const theme of digestResult.themes) {
+        const themeMatch = findNeighborsInIds(
+          theme.articles.slice(0, 3).map((item) => item.id),
+          articleId,
+        );
+        if (themeMatch) return themeMatch;
+      }
+
+      const allMatch = findNeighborsInIds(
+        digestResult.allArticles.map((item) => item.id),
+        articleId,
+      );
+      if (allMatch) return allMatch;
+      continue;
+    }
+
+    if (anchorArticle) {
+      const rawRankedIds = [
+        ...(normalizedRaw.topSignal || normalizedRaw.topStories || []),
+        ...(normalizedRaw.worthYourTime || normalizedRaw.missedStories || []),
+        ...(normalizedRaw.whatChanged || []),
+      ].map((story) => story.articleId);
+      const liveRankedSet = new Set(rankedIds);
+      if (rawRankedIds.includes(articleId)) {
+        const anchoredRankedMatch = findNeighborsInIds(
+          rawRankedIds.filter(
+            (id) => id === articleId || liveRankedSet.has(id),
+          ),
+          articleId,
+        );
+        if (anchoredRankedMatch) return anchoredRankedMatch;
+      }
+
+      for (const rawTheme of normalizedRaw.themes || []) {
+        if (!rawTheme.articleIds?.includes(articleId)) continue;
+        const liveTheme = digestResult.themes.find(
+          (theme) => theme.name === rawTheme.name,
+        );
+        const liveThemeIds = new Set(
+          (liveTheme?.articles.slice(0, 3) || []).map((item) => item.id),
+        );
+        const anchoredThemeMatch = findNeighborsInIds(
+          rawTheme.articleIds.filter(
+            (id) => id === articleId || liveThemeIds.has(id),
+          ),
+          articleId,
+        );
+        if (anchoredThemeMatch) return anchoredThemeMatch;
+      }
+
+      return seekAnchorInOrderedList(digestResult.allArticles, anchorArticle);
+    }
   }
 
   return { previous: null, next: null };

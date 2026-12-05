@@ -23,7 +23,9 @@
       totalPages: number;
       totalArticles: number;
       initialHasMore?: boolean;
+      nextCursor?: string | null;
       snapshotAt: number;
+      snapshotRevision?: number;
     };
   } = $props();
 
@@ -31,6 +33,9 @@
   let baseHistoryCount = $state(untrack(() => data.totalArticles));
   let snapshotCountDelta = $state(0);
   let historySnapshotAt = $state(untrack(() => data.snapshotAt));
+  let historySnapshotRevision = $state(
+    untrack(() => data.snapshotRevision ?? 0),
+  );
   let lastLoadedArticles: HistoryArticle[] | null = untrack(
     () => data.articles,
   );
@@ -48,6 +53,9 @@
     };
     if (data.snapshotAt > 0) {
       params.snapshotAt = String(data.snapshotAt);
+      if (data.snapshotRevision !== undefined) {
+        params.snapshotRevision = String(data.snapshotRevision);
+      }
     }
     return params;
   });
@@ -57,8 +65,13 @@
   $effect(() => {
     if (loadedArticles === lastLoadedArticles) return;
     lastLoadedArticles = loadedArticles;
-    if (data.snapshotAt !== historySnapshotAt) {
+    const nextRevision = data.snapshotRevision ?? 0;
+    if (
+      data.snapshotAt !== historySnapshotAt ||
+      nextRevision !== historySnapshotRevision
+    ) {
       historySnapshotAt = data.snapshotAt;
+      historySnapshotRevision = nextRevision;
       snapshotCountDelta = 0;
     }
     baseHistoryCount = data.totalArticles;
@@ -127,6 +140,7 @@
     bind:articles
     initialPage={data.page}
     initialHasMore={data.initialHasMore}
+    initialNextCursor={data.nextCursor}
     totalPages={data.totalPages}
     historyOnly
     onSnapshotCountDelta={applySnapshotCountDelta}

@@ -199,10 +199,13 @@ vi.mock('@vite-pwa/workbox-swkit/routing', () => ({
 
 import * as categoryModule from '#lib/category.ts';
 import * as articleCardModule from '#lib/client/article-card.ts';
+import * as articleListPaginationModule from '#lib/client/article-list-pagination.ts';
 import * as authModule from '#lib/client/auth.ts';
 import * as csrfModule from '#lib/client/csrf.ts';
 import * as liveArticlesModule from '#lib/client/live-articles.ts';
+import * as openArticleModule from '#lib/client/open-article.ts';
 import * as triageModule from '#lib/client/triage.ts';
+import * as articleSortModule from '#lib/constants/article-sort.ts';
 import * as feedsModule from '#lib/feeds.ts';
 import * as offlineIndexModule from '#lib/offline/index.ts';
 import * as offlineTypesModule from '#lib/offline/types.ts';
@@ -557,10 +560,13 @@ describe('#142/#149/#249/#146 stale-fallback race, reconnect, and logout integra
       feeds: { ...feedsModule, syncFeeds: vi.fn(async () => true) },
       category: categoryModule,
       articleCard: articleCardModule,
+      articleListPagination: articleListPaginationModule,
       auth: authModule,
       csrf: csrfModule,
       liveArticles: liveArticlesModule,
+      openArticle: openArticleModule,
       triage: triageModule,
+      articleSort: articleSortModule,
       offlineIndex: offlineIndexModule,
       offlineTypes: offlineTypesModule,
       readerQueue: readerQueueModule,
@@ -705,13 +711,25 @@ describe('#142/#149/#249/#146 stale-fallback race, reconnect, and logout integra
         'article-card.mjs',
         'articleCard',
       ),
+      '#lib/client/article-list-pagination.ts': writeBridgeModule(
+        'article-list-pagination.mjs',
+        'articleListPagination',
+      ),
       '#lib/client/auth.ts': writeBridgeModule('auth.mjs', 'auth'),
       '#lib/client/csrf.ts': writeBridgeModule('csrf.mjs', 'csrf'),
       '#lib/client/live-articles.ts': writeBridgeModule(
         'live-articles.mjs',
         'liveArticles',
       ),
+      '#lib/client/open-article.ts': writeBridgeModule(
+        'open-article.mjs',
+        'openArticle',
+      ),
       '#lib/client/triage.ts': writeBridgeModule('triage.mjs', 'triage'),
+      '#lib/constants/article-sort.ts': writeBridgeModule(
+        'article-sort.mjs',
+        'articleSort',
+      ),
       '#lib/offline/index.ts': writeBridgeModule(
         'offline-index.mjs',
         'offlineIndex',
@@ -782,6 +800,11 @@ describe('#142/#149/#249/#146 stale-fallback race, reconnect, and logout integra
       return pathToFileURL(outPath).href;
     };
 
+    moduleMap['#lib/components/ArticleSortPills.svelte'] =
+      await compileSvelteComponent(
+        'src/lib/components/ArticleSortPills.svelte',
+        'ArticleSortPills.mjs',
+      );
     moduleMap['#lib/components/StreamHeader.svelte'] =
       await compileSvelteComponent(
         'src/lib/components/StreamHeader.svelte',

@@ -470,6 +470,7 @@ describe('/recovery +page.svelte restores beyond the 100-item cached slice', () 
     fs.writeFileSync(
       stubsPath,
       [
+        'export const beforeNavigate = () => {};',
         'export const goto = (...args) => globalThis.__recoveryPageTestMocks.goto(...args);',
         'export const invalidate = (...args) => globalThis.__recoveryPageTestMocks.invalidate(...args);',
         'export const page = {',
@@ -493,7 +494,7 @@ describe('/recovery +page.svelte restores beyond the 100-item cached slice', () 
         'export const toOfflineCacheArticle = (...args) => globalThis.__recoveryPageTestMocks.recoveryClient.toOfflineCacheArticle(...args);',
         'export const createFocusGuard = (...args) => globalThis.__recoveryPageTestMocks.focusUtils.createFocusGuard(...args);',
         'export const findElementById = (...args) => globalThis.__recoveryPageTestMocks.focusUtils.findElementById(...args);',
-        'export const focusElement = (...args) => globalThis.__recoveryPageTestMocks.focusUtils.focusElement(...args);',
+        'export const focusElement = (...args) => globalThis.__recoveryPageTestMocks.focusElement ? globalThis.__recoveryPageTestMocks.focusElement(...args) : globalThis.__recoveryPageTestMocks.focusUtils.focusElement(...args);',
         'export const guardAriaDisabledClick = (...args) => globalThis.__recoveryPageTestMocks.focusUtils.guardAriaDisabledClick(...args);',
         'export const isAriaDisabled = (...args) => globalThis.__recoveryPageTestMocks.focusUtils.isAriaDisabled(...args);',
         'export const restorePaginationFocus = (...args) => globalThis.__recoveryPageTestMocks.focusUtils.restorePaginationFocus(...args);',
@@ -503,7 +504,10 @@ describe('/recovery +page.svelte restores beyond the 100-item cached slice', () 
         'export const getCachedArticles = (...args) => globalThis.__recoveryPageTestMocks.offline.getCachedArticles(...args);',
         'export const resolveOfflineHideReason = (...args) => globalThis.__recoveryPageTestMocks.offline.resolveOfflineHideReason(...args);',
         'export const buildReaderArticleHref = (...args) => globalThis.__recoveryPageTestMocks.readerQueue.buildReaderArticleHref(...args);',
+        'export const canSkipServerNeighbors = (...args) => globalThis.__recoveryPageTestMocks.readerQueue.canSkipServerNeighbors(...args);',
+        'export const normalizeReaderQueue = (...args) => globalThis.__recoveryPageTestMocks.readerQueue.normalizeReaderQueue(...args);',
         'export const READER_QUEUE_STORAGE_KEY = globalThis.__recoveryPageTestMocks.readerQueue.READER_QUEUE_STORAGE_KEY;',
+        'export const readDismissedQueueIds = (...args) => globalThis.__recoveryPageTestMocks.readerQueue.readDismissedQueueIds(...args);',
         'export const serializeReaderQueue = (...args) => globalThis.__recoveryPageTestMocks.readerQueue.serializeReaderQueue(...args);',
         'export const validateStreamOrigin = (...args) => globalThis.__recoveryPageTestMocks.readerQueue.validateStreamOrigin(...args);',
       ].join('\n'),

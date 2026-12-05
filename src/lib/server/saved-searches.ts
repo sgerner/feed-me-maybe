@@ -127,7 +127,7 @@ function mapSavedSearchesBatch(
     try {
       const batchCounts = countSearchMatchesBatch(validQueries, options);
       for (let i = 0; i < validRowIndices.length; i += 1) {
-        countsByRow[validRowIndices[i]] = batchCounts[i] ?? ZERO_COUNTS;
+        countsByRow[validRowIndices[i]!] = batchCounts[i] ?? ZERO_COUNTS;
       }
     } catch {
       // Fall back safely if an unexpected FTS5 runtime error occurs.
@@ -135,7 +135,7 @@ function mapSavedSearchesBatch(
   }
 
   return rows.map((row, index) =>
-    toSavedSearch(row, evaluated[index].sort, countsByRow[index]),
+    toSavedSearch(row, evaluated[index]!.sort, countsByRow[index]!),
   );
 }
 

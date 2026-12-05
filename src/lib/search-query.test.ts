@@ -34,6 +34,7 @@ import {
   shouldRemoveOfflineUpdatedArticle,
   splitPrimaryStateFilter,
   splitSearchStateFilters,
+  streamIncludesHiddenOrRejectedSearch,
   stripSearchStateFilters,
   stripUnquotedStateOperators,
   type CachedSearchableArticle,
@@ -739,6 +740,27 @@ describe('unread, history, and triage removal rules across streams', () => {
       ),
     ).toBe(true);
 
+    expect(
+      shouldRemoveOfflineUpdatedArticle(
+        { read: true, saved: false, hidden: true, thumbs_down: false },
+        { unreadOnly: false, savedOnly: false, allowHidden: true },
+      ),
+    ).toBe(false);
+  });
+
+  it('detects unquoted is:hidden and is:rejected search tokens while ignoring quoted phrases', () => {
+    expect(streamIncludesHiddenOrRejectedSearch('rust is:hidden')).toBe(true);
+    expect(streamIncludesHiddenOrRejectedSearch('rust is:REJECTED')).toBe(true);
+    expect(streamIncludesHiddenOrRejectedSearch('rust is:unread,hidden')).toBe(
+      true,
+    );
+    expect(streamIncludesHiddenOrRejectedSearch('rust "is:hidden"')).toBe(
+      false,
+    );
+    expect(streamIncludesHiddenOrRejectedSearch('rust is:unread')).toBe(false);
+  });
+
+  it('preserves pure hide_on_open items in history offline updates while removing unread or manually hidden items', () => {
     expect(
       shouldRemoveOfflineUpdatedArticle(
         {

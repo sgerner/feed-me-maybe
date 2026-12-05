@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type Database from 'better-sqlite3';
+import Database from 'better-sqlite3';
 import { closeDb, getDb } from './index';
 import { initializeDatabase } from './migrate';
 
@@ -33,33 +33,46 @@ export function createTestDb(prefix = 'feed-me-maybe-test-'): TestDbHandle {
   const dbPath = join(dir, 'test.db');
 
   closeDb();
+  // Temporary test databases live in mkdtemp directories and are removed in
+  // cleanup(); pre-enabling WAL with synchronous = OFF avoids OS fsyncs both
+  // during getDb() bootstrap and across initializeDatabase() / reset().
+  const bootstrapDb = new Database(dbPath);
+  bootstrapDb.pragma('synchronous = OFF');
+  bootstrapDb.pragma('journal_mode = WAL');
+  bootstrapDb.close();
+
   process.env.DATABASE_URL = dbPath;
-  initializeDatabase();
   const db = getDb();
+  db.pragma('synchronous = OFF');
+  initializeDatabase();
+
+  const resetTables = db.transaction(() => {
+    db.exec(`
+      DELETE FROM ranking_refresh_queue;
+      DELETE FROM article_state_history;
+      DELETE FROM article_ai_metadata;
+      DELETE FROM user_interactions;
+      DELETE FROM feed_fetch_logs;
+      DELETE FROM jobs;
+      DELETE FROM articles;
+      DELETE FROM feeds;
+      DELETE FROM saved_searches;
+      DELETE FROM user_preference_memory;
+      DELETE FROM user_preference_memory_archive;
+      DELETE FROM provider_configs;
+      DELETE FROM webhook_deliveries;
+      DELETE FROM webhooks;
+      DELETE FROM app_error_logs;
+      DELETE FROM sessions;
+    `);
+  });
 
   return {
     db,
     dbPath,
     dir,
     reset() {
-      db.exec(`
-        DELETE FROM ranking_refresh_queue;
-        DELETE FROM article_state_history;
-        DELETE FROM article_ai_metadata;
-        DELETE FROM user_interactions;
-        DELETE FROM feed_fetch_logs;
-        DELETE FROM jobs;
-        DELETE FROM articles;
-        DELETE FROM feeds;
-        DELETE FROM saved_searches;
-        DELETE FROM user_preference_memory;
-        DELETE FROM user_preference_memory_archive;
-        DELETE FROM provider_configs;
-        DELETE FROM webhook_deliveries;
-        DELETE FROM webhooks;
-        DELETE FROM app_error_logs;
-        DELETE FROM sessions;
-      `);
+      resetTables();
     },
     cleanup() {
       closeDb();

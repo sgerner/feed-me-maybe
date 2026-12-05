@@ -7,7 +7,7 @@ import {
 import type { LayoutServerLoad } from './$types';
 
 export const load: LayoutServerLoad = async ({ locals, depends, url }) => {
-  depends('app:reader-counts');
+  depends?.('app:reader-counts');
   if (!locals.sessionId) {
     return {
       feeds: [],

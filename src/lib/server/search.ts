@@ -5,7 +5,12 @@ import {
   readOrderExpression,
 } from '#lib/server/history.ts';
 import {
+  queryKeysetNeighbors,
+  queryWindowNeighbors,
+} from '#lib/server/neighbor-window.ts';
+import {
   effectiveScoreExpression,
+  effectiveTimestampExpression,
   rankingScoreExpression,
 } from '#lib/server/ranking.ts';
 import {
@@ -128,7 +133,7 @@ function decodeCursor(value: string, sort: SearchSort): SearchCursor {
 }
 
 function dateExpression(): string {
-  return 'COALESCE(a.published_at, a.fetched_at)';
+  return effectiveTimestampExpression('a');
 }
 
 function sortDateExpression(parsed: ParsedSearchQuery): string {
@@ -289,11 +294,17 @@ function resolveStandaloneNegation(parsed: ParsedSearchQuery): string | null {
 export function appendSearchFilterClauses(
   parsed: ParsedSearchQuery,
   options: {
+    anchorArticleId?: string;
     includeUnreadArticleId?: string;
     constrainToVisibleStream?: boolean;
   } = {},
 ): SearchFilterClauses {
-  const { includeUnreadArticleId, constrainToVisibleStream = false } = options;
+  const {
+    anchorArticleId,
+    includeUnreadArticleId,
+    constrainToVisibleStream = false,
+  } = options;
+  const unreadAnchorId = anchorArticleId ?? includeUnreadArticleId;
   const { filters } = parsed;
   const params: Array<string | number> = [];
   const whereParts: string[] = [];
@@ -312,19 +323,40 @@ export function appendSearchFilterClauses(
     );
     params.push(standaloneNegation);
   }
+
   appendStructuredFilterPredicates(whereParts, params, filters);
+
   if (filters.unread) {
-    if (includeUnreadArticleId && !filters.read) {
+    if (unreadAnchorId && !filters.read) {
       whereParts.push('(a.read = 0 OR a.id = ?)');
-      params.push(includeUnreadArticleId);
+      params.push(unreadAnchorId);
     } else {
       whereParts.push('a.read = 0');
     }
   }
-  if (filters.read) whereParts.push('a.read = 1');
-  if (filters.saved) whereParts.push('a.saved = 1');
+  if (filters.read) {
+    if (anchorArticleId && !filters.unread) {
+      whereParts.push('(a.read = 1 OR a.id = ?)');
+      params.push(anchorArticleId);
+    } else {
+      whereParts.push('a.read = 1');
+    }
+  }
+  if (filters.saved) {
+    if (anchorArticleId) {
+      whereParts.push('(a.saved = 1 OR a.id = ?)');
+      params.push(anchorArticleId);
+    } else {
+      whereParts.push('a.saved = 1');
+    }
+  }
   if (filters.excludeHidden) {
-    whereParts.push('a.hidden = 0');
+    if (anchorArticleId) {
+      whereParts.push('(a.hidden = 0 OR a.id = ?)');
+      params.push(anchorArticleId);
+    } else {
+      whereParts.push('a.hidden = 0');
+    }
   }
   if (constrainToVisibleStream) {
     if (
@@ -340,17 +372,53 @@ export function appendSearchFilterClauses(
     // and read stories hidden solely via automatic hide_on_open remain searchable
     // in default keyword and is:read queries.
     if (!filters.hidden && !filters.rejected && !filters.saved) {
-      whereParts.push('a.rejected = 0', 'a.thumbs_down = 0');
-      if (!filters.excludeHidden) {
+      if (anchorArticleId) {
         whereParts.push(
-          `(a.hidden = 0 OR (a.read = 1 AND ${buildPureHideOnOpenWhereClause('a')}))`,
+          '(COALESCE(a.rejected, 0) = 0 OR a.id = ?)',
+          '(a.thumbs_down = 0 OR a.id = ?)',
         );
+        params.push(anchorArticleId, anchorArticleId);
+      } else {
+        whereParts.push('a.rejected = 0', 'a.thumbs_down = 0');
+      }
+
+      if (!filters.excludeHidden) {
+        const unreadOnly = Boolean(filters.unread && !filters.read);
+        if (anchorArticleId) {
+          if (unreadOnly) {
+            whereParts.push('(a.hidden = 0 OR a.id = ?)');
+            params.push(anchorArticleId);
+          } else {
+            whereParts.push(
+              `(a.hidden = 0 OR (a.read = 1 AND ${buildPureHideOnOpenWhereClause('a')}) OR a.id = ?)`,
+            );
+            params.push(anchorArticleId);
+          }
+        } else if (unreadOnly) {
+          whereParts.push('a.hidden = 0');
+        } else {
+          whereParts.push(
+            `(a.hidden = 0 OR (a.read = 1 AND ${buildPureHideOnOpenWhereClause('a')}))`,
+          );
+        }
       }
     }
   }
-  if (filters.hidden) whereParts.push('a.hidden = 1');
+  if (filters.hidden) {
+    if (anchorArticleId) {
+      whereParts.push('(a.hidden = 1 OR a.id = ?)');
+      params.push(anchorArticleId);
+    } else {
+      whereParts.push('a.hidden = 1');
+    }
+  }
   if (filters.rejected) {
-    whereParts.push('(a.rejected = 1 OR a.thumbs_down = 1)');
+    if (anchorArticleId) {
+      whereParts.push('(a.rejected = 1 OR a.thumbs_down = 1 OR a.id = ?)');
+      params.push(anchorArticleId);
+    } else {
+      whereParts.push('(a.rejected = 1 OR a.thumbs_down = 1)');
+    }
   }
 
   return { searchJoin, whereParts, params, hasPositiveFts };
@@ -358,10 +426,10 @@ export function appendSearchFilterClauses(
 
 function buildQueryParts(
   parsed: ParsedSearchQuery,
-  includeUnreadArticleId?: string,
+  anchorArticleId?: string,
 ): QueryParts {
   const clauses = appendSearchFilterClauses(parsed, {
-    includeUnreadArticleId,
+    anchorArticleId,
     constrainToVisibleStream: true,
   });
   const from = clauses.searchJoin
@@ -782,7 +850,7 @@ export function searchArticles(
   const snapshotAt = decodedCursor?.snapshotAt ?? Date.now();
 
   const recentCursorWhere = decodedCursor
-    ? ` AND (${expression} < ? OR (${expression} = ? AND a.id < ?))`
+    ? ` AND ${expression} <= ? AND (${expression}, a.id) < (?, ?)`
     : '';
   const recentCursorParams = decodedCursor
     ? [decodedCursor.timestamp, decodedCursor.timestamp, decodedCursor.id]
@@ -926,12 +994,16 @@ export function searchArticles(
       unknown
     >[];
   } else {
+    const recentFrom = parts.from.replace(
+      /^FROM\s+articles a JOIN feeds f\b/i,
+      'FROM articles a CROSS JOIN feeds f',
+    );
     rows = db
       .prepare(
         `WITH matched AS (
            SELECT a.id,
                   ${expression} AS effective_date
-           ${parts.from}
+           ${recentFrom}
            WHERE ${parts.where}${recentCursorWhere}
            ORDER BY effective_date DESC, a.id DESC
            LIMIT ?
@@ -985,6 +1057,155 @@ export function searchArticles(
   };
 }
 
+const ACTIVE_INTERACTION_SQL =
+  "COALESCE(json_extract(CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END, '$.undone_at'), 0) = 0";
+
+function hadPriorSearchState(
+  db: Database.Database,
+  articleId: string,
+  stateField: 'read' | 'saved' | 'hidden' | 'rejected',
+): boolean {
+  const historyExpr =
+    stateField === 'rejected'
+      ? "(json_extract(ash.before_state, '$.rejected') = 1 OR json_extract(ash.before_state, '$.thumbsDown') = 1)"
+      : `json_extract(ash.before_state, '$.${stateField}') = 1`;
+  const interactionTypes =
+    stateField === 'rejected'
+      ? "('thumbs_down', 'reject', 'unreject', 'unhide', 'restore')"
+      : stateField === 'saved'
+        ? "('save', 'unsave')"
+        : stateField === 'hidden'
+          ? "('hide', 'unhide', 'restore')"
+          : "('read', 'unread', 'open')";
+
+  const row = db
+    .prepare(
+      `
+      SELECT
+        EXISTS (
+          SELECT 1
+          FROM article_state_history ash
+          WHERE ash.article_id = ?
+            AND json_valid(ash.before_state) = 1
+            AND ${historyExpr}
+            AND ash.undone_at IS NULL
+        ) AS had_history,
+        EXISTS (
+          SELECT 1
+          FROM user_interactions ui
+          WHERE ui.article_id = ?
+            AND ui.interaction_type IN ${interactionTypes}
+            AND ${ACTIVE_INTERACTION_SQL}
+        ) AS had_interaction
+    `,
+    )
+    .get(articleId, articleId) as
+    { had_history: number; had_interaction: number } | undefined;
+  return Boolean(row?.had_history || row?.had_interaction);
+}
+
+function hadPriorUnreadSearchState(
+  db: Database.Database,
+  articleId: string,
+): boolean {
+  const row = db
+    .prepare(
+      `
+      SELECT
+        EXISTS (
+          SELECT 1
+          FROM article_state_history ash
+          WHERE ash.article_id = ?
+            AND json_valid(ash.before_state) = 1
+            AND json_extract(ash.before_state, '$.read') = 0
+            AND ash.undone_at IS NULL
+        ) AS had_history,
+        EXISTS (
+          SELECT 1
+          FROM user_interactions ui
+          WHERE ui.article_id = ?
+            AND (
+              ui.interaction_type = 'read'
+              OR (
+                ui.interaction_type = 'open'
+                AND COALESCE(json_extract(CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END, '$.already_read'), 0) = 0
+              )
+            )
+            AND ${ACTIVE_INTERACTION_SQL}
+        ) AS had_interaction
+    `,
+    )
+    .get(articleId, articleId) as
+    { had_history: number; had_interaction: number } | undefined;
+  return Boolean(row?.had_history || row?.had_interaction);
+}
+
+function hadPriorVisibleSearchState(
+  db: Database.Database,
+  articleId: string,
+): boolean {
+  const row = db
+    .prepare(
+      `
+      SELECT
+        EXISTS (
+          SELECT 1
+          FROM article_state_history ash
+          WHERE ash.article_id = ?
+            AND json_valid(ash.before_state) = 1
+            AND json_extract(ash.before_state, '$.hidden') = 0
+            AND COALESCE(json_extract(ash.before_state, '$.rejected'), 0) = 0
+            AND COALESCE(json_extract(ash.before_state, '$.thumbsDown'), 0) = 0
+            AND ash.undone_at IS NULL
+        ) AS had_history,
+        EXISTS (
+          SELECT 1
+          FROM user_interactions ui
+          WHERE ui.article_id = ?
+            AND (
+              (
+                ui.interaction_type IN ('hide', 'thumbs_down', 'reject')
+                AND COALESCE(json_extract(CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END, '$.reason'), '') != 'preference_model'
+              )
+              OR (
+                ui.interaction_type = 'open'
+                AND COALESCE(json_extract(CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END, '$.hide_on_open'), 0) = 1
+              )
+            )
+            AND ${ACTIVE_INTERACTION_SQL}
+        ) AS had_interaction,
+        EXISTS (
+          SELECT 1
+          FROM user_interactions pref
+          WHERE pref.article_id = ?
+            AND pref.interaction_type = 'hide'
+            AND COALESCE(json_extract(CASE WHEN json_valid(pref.metadata) THEN pref.metadata ELSE '{}' END, '$.auto'), 0) = 1
+            AND json_extract(CASE WHEN json_valid(pref.metadata) THEN pref.metadata ELSE '{}' END, '$.reason') = 'preference_model'
+            AND COALESCE(json_extract(CASE WHEN json_valid(pref.metadata) THEN pref.metadata ELSE '{}' END, '$.undone_at'), 0) = 0
+            AND NOT EXISTS (
+              SELECT 1
+              FROM user_interactions restore_ui
+              WHERE restore_ui.article_id = pref.article_id
+                AND restore_ui.interaction_type IN ('unhide', 'restore', 'unreject', 'boost')
+                AND restore_ui.timestamp >= pref.timestamp
+                AND COALESCE(json_extract(CASE WHEN json_valid(restore_ui.metadata) THEN restore_ui.metadata ELSE '{}' END, '$.undone_at'), 0) = 0
+            )
+        ) AS has_unrestored_pref_hide
+    `,
+    )
+    .get(articleId, articleId, articleId) as
+    | {
+        had_history: number;
+        had_interaction: number;
+        has_unrestored_pref_hide: number;
+      }
+    | undefined;
+  if (!row || row.has_unrestored_pref_hide) {
+    return false;
+  }
+  return Boolean(row.had_history || row.had_interaction);
+}
+
 export function findSearchNeighbors(
   articleId: string,
   options: {
@@ -994,71 +1215,168 @@ export function findSearchNeighbors(
   } = {},
 ): { previous: string | null; next: string | null } {
   try {
+    const db = options.db ?? getDb();
     const rawQuery = options.query || '';
     const parsed = parseSearchQuery(rawQuery);
-    const parts = buildQueryParts(parsed, articleId);
+    const liveParts = buildQueryParts(parsed);
+    const anchoredParts = buildQueryParts(parsed, articleId);
     const rawSort = options.sort;
     const sort = resolveSearchSort(
       parsed,
       rawSort === 'recent' || rawSort === 'relevance' ? rawSort : undefined,
     );
-
     const expression = sortDateExpression(parsed);
-    const db = options.db ?? getDb();
+
+    const target = db
+      .prepare(
+        `
+        SELECT ${expression} AS ts,
+               a.read,
+               a.saved,
+               a.hidden,
+               a.rejected,
+               a.thumbs_down,
+               a.cleared_at,
+               CASE
+                 WHEN a.read = 1 AND ${buildPureHideOnOpenWhereClause('a')} THEN 1
+                 ELSE 0
+               END AS is_pure_hide_on_open
+        ${anchoredParts.from}
+        WHERE a.id = ? AND ${anchoredParts.where}
+      `,
+      )
+      .get(articleId, ...anchoredParts.params) as
+      | {
+          ts: number;
+          read: number;
+          saved: number;
+          hidden: number;
+          rejected: number;
+          thumbs_down: number;
+          cleared_at: number | null;
+          is_pure_hide_on_open: number;
+        }
+      | undefined;
+    if (!target) {
+      return { previous: null, next: null };
+    }
+
+    const { filters } = parsed;
+    if (
+      (filters.unread && filters.read) ||
+      (filters.hidden && filters.excludeHidden)
+    ) {
+      return { previous: null, next: null };
+    }
+
+    const requiresVisibleStream =
+      filters.excludeHidden ||
+      (!filters.hidden && !filters.rejected && !filters.saved);
+    const allowsPureHideOnOpen =
+      !filters.excludeHidden && !(filters.unread && !filters.read);
+    const isHiddenWithoutExemption =
+      Boolean(target.hidden) &&
+      !(allowsPureHideOnOpen && Boolean(target.is_pure_hide_on_open));
+    const isRejectedInVisibleStream =
+      !filters.hidden &&
+      !filters.rejected &&
+      !filters.saved &&
+      Boolean(target.rejected || target.thumbs_down);
+
+    if (
+      requiresVisibleStream &&
+      (target.cleared_at !== null ||
+        ((isHiddenWithoutExemption || isRejectedInVisibleStream) &&
+          !hadPriorVisibleSearchState(db, articleId)))
+    ) {
+      return { previous: null, next: null };
+    }
+    if (
+      filters.unread &&
+      target.read &&
+      !hadPriorUnreadSearchState(db, articleId)
+    ) {
+      return { previous: null, next: null };
+    }
+    if (
+      filters.saved &&
+      !target.saved &&
+      !hadPriorSearchState(db, articleId, 'saved')
+    ) {
+      return { previous: null, next: null };
+    }
+    if (
+      filters.hidden &&
+      !target.hidden &&
+      !hadPriorSearchState(db, articleId, 'hidden')
+    ) {
+      return { previous: null, next: null };
+    }
+    if (
+      filters.rejected &&
+      !target.rejected &&
+      !target.thumbs_down &&
+      !hadPriorSearchState(db, articleId, 'rejected')
+    ) {
+      return { previous: null, next: null };
+    }
+    if (
+      filters.read &&
+      !target.read &&
+      !hadPriorSearchState(db, articleId, 'read')
+    ) {
+      return { previous: null, next: null };
+    }
+
+    if (sort === 'recent' && !liveParts.hasPositiveFts) {
+      const fromWithoutKeyword = liveParts.from
+        .replace(/^FROM\s+/i, '')
+        .replace(
+          /^articles a JOIN feeds f\b/i,
+          'articles a CROSS JOIN feeds f',
+        );
+      return queryKeysetNeighbors(db, {
+        fromClause: fromWithoutKeyword,
+        whereClause: liveParts.where,
+        whereParams: liveParts.params,
+        sortExpr: expression,
+        idExpr: 'a.id',
+        targetSortValue: target.ts,
+        articleId,
+      });
+    }
+
     const scoreExpr =
       sort === 'relevance'
-        ? parts.hasPositiveFts
+        ? anchoredParts.hasPositiveFts
           ? hybridRelevanceExpression('a')
           : rankingScoreExpression('a', Date.now())
         : null;
-    const orderClause =
-      sort === 'relevance'
-        ? 'relevance DESC, effective_date DESC, id DESC'
-        : 'effective_date DESC, id DESC';
+    const matchedCte = scoreExpr
+      ? `matched AS MATERIALIZED (
+           SELECT a.id,
+                  ${scoreExpr} AS relevance,
+                  ${expression} AS effective_date
+           ${anchoredParts.from}
+           WHERE ${anchoredParts.where}
+         )`
+      : `matched AS (
+           SELECT a.id,
+                  ${expression} AS effective_date
+           ${anchoredParts.from}
+           WHERE ${anchoredParts.where}
+         )`;
+    const orderBy = scoreExpr
+      ? 'relevance DESC, effective_date DESC, id DESC'
+      : 'effective_date DESC, id DESC';
 
-    const row = scoreExpr
-      ? (db
-          .prepare(
-            `WITH matched AS MATERIALIZED (
-               SELECT a.id,
-                      ${scoreExpr} AS relevance,
-                      ${expression} AS effective_date
-               ${parts.from}
-               WHERE ${parts.where}
-             ),
-             ordered AS (
-               SELECT id,
-                      LAG(id) OVER (ORDER BY ${orderClause}) AS previous_id,
-                      LEAD(id) OVER (ORDER BY ${orderClause}) AS next_id
-               FROM matched
-             )
-             SELECT previous_id, next_id FROM ordered WHERE id = ?`,
-          )
-          .get(...parts.params, articleId) as
-          { previous_id: string | null; next_id: string | null } | undefined)
-      : (db
-          .prepare(
-            `WITH matched AS (
-               SELECT a.id,
-                      ${expression} AS effective_date
-               ${parts.from}
-               WHERE ${parts.where}
-             ),
-             ordered AS (
-               SELECT id,
-                      LAG(id) OVER (ORDER BY ${orderClause}) AS previous_id,
-                      LEAD(id) OVER (ORDER BY ${orderClause}) AS next_id
-               FROM matched
-             )
-             SELECT previous_id, next_id FROM ordered WHERE id = ?`,
-          )
-          .get(...parts.params, articleId) as
-          { previous_id: string | null; next_id: string | null } | undefined);
-
-    return {
-      previous: row?.previous_id ?? null,
-      next: row?.next_id ?? null,
-    };
+    return queryWindowNeighbors(db, {
+      withCtes: [matchedCte],
+      fromClause: 'matched',
+      orderBy,
+      params: anchoredParts.params,
+      articleId,
+    });
   } catch {
     return { previous: null, next: null };
   }

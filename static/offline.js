@@ -1828,9 +1828,10 @@
 
   /**
    * @param {OfflineMutationType} type
-   * @returns {'read' | 'save' | 'hide' | 'thumbs_up'}
+   * @returns {'open' | 'read' | 'save' | 'hide' | 'thumbs_up'}
    */
   function dedupeGroupForType(type) {
+    if (type === 'open') return 'open';
     if (type === 'read' || type === 'unread') return 'read';
     if (type === 'save' || type === 'unsave') return 'save';
     if (
@@ -1852,6 +1853,9 @@
   function supersedesOfflineType(incoming, prior) {
     if (dedupeGroupForType(incoming) === dedupeGroupForType(prior)) {
       return true;
+    }
+    if (incoming === 'open') {
+      return prior === 'read' || prior === 'unread';
     }
     if (incoming === 'boost') {
       return (
@@ -1877,7 +1881,7 @@
    * @param {OfflineMutationType} type
    */
   function applyActionToRecord(article, type) {
-    if (type === 'read') {
+    if (type === 'open' || type === 'read') {
       article.read = true;
       article.read_at = article.read_at || Date.now();
     } else if (type === 'unread') {
@@ -1886,7 +1890,8 @@
       if (
         (article.hide_on_open || article.hide_reason === 'hide_on_open') &&
         !article.thumbs_down &&
-        !article.rejected
+        !article.rejected &&
+        article.cleared_at == null
       ) {
         article.hidden = false;
         article.hide_on_open = false;
@@ -2114,7 +2119,8 @@
       article.thumbs_down ||
       article.rejected ||
       (article.hidden &&
-        (path === '/recovery' || article.hide_reason !== 'hide_on_open')),
+        (path === '/recovery' ||
+          (!article.hide_on_open && article.hide_reason !== 'hide_on_open'))),
     );
     hideBtn.textContent = canRestore ? 'Restore' : 'Hide';
     hideBtn.addEventListener('click', () => {
@@ -2526,7 +2532,7 @@
    * @param {CachedDigest[]} digests
    */
   function renderDigest(digests) {
-    const sorted = digests.sort(
+    const sorted = [...digests].sort(
       (left, right) =>
         Number(isAuthoritativeDigestEntry(right)) -
           Number(isAuthoritativeDigestEntry(left)) ||
@@ -2992,7 +2998,13 @@
                 article.cleared_at == null &&
                 !article.thumbs_down &&
                 !article.rejected &&
-                (!article.hidden || Boolean(article.hide_on_open)),
+                (!article.hidden ||
+                  (Boolean(
+                    article.hide_on_open ||
+                    article.hide_reason === 'hide_on_open',
+                  ) &&
+                    article.hide_reason !== 'manual_hide' &&
+                    article.hide_reason !== 'preference_model')),
             )
             .sort(
               (left, right) =>

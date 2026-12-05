@@ -89,7 +89,19 @@
   import { registerAuthenticatedServiceWorker } from '#lib/client/pwa.ts';
   import { syncFeeds } from '#lib/feeds.ts';
   import { parseArticleUpdatedPayload } from '#lib/client/reader-crawl.ts';
-  import { isActiveArticleReaderPage } from '#lib/reader-queue.ts';
+  import {
+    safeExternalArticleUrl,
+    shouldRecordArticleOpen,
+  } from '#lib/client/open-article.ts';
+  import {
+    clearReaderSessionState,
+    getQueueDismissalChange,
+    isActiveArticleReaderPage,
+    READER_QUEUE_STORAGE_KEY,
+    resolveOfflineQueueNeighbors,
+    serializeReaderQueue,
+    validateStreamOrigin,
+  } from '#lib/reader-queue.ts';
   import type { LayoutProps } from './$types';
   import {
     activateOfflineUser,
@@ -112,6 +124,7 @@
     installOfflineSync,
     OFFLINE_OUTBOX_CHANGE_EVENT,
     OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
+    persistOfflineGlobalSettings,
     retryBlockedOfflineMutations,
     scheduleOfflineArticleBodyRefresh,
   } from '#lib/offline/index.ts';
@@ -395,12 +408,15 @@
   $effect(() => {
     if (typeof window === 'undefined') return;
     const handlePrivateDataCleared = () => {
+      clearReaderSessionState();
       cachedLayoutSummary = null;
       cachedPinnedSearches = [];
       if (cachedReader?.open) {
         cachedReader.close();
       }
       cachedArticle = null;
+      cachedReaderOrigin = null;
+      cachedAvailableArticles = [];
     };
     window.addEventListener(
       OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
@@ -416,6 +432,16 @@
 
   let cachedReader = $state<HTMLDialogElement>();
   let cachedArticle = $state<OfflineArticle | null>(null);
+  let cachedReaderOrigin = $state<string | null>(null);
+  let cachedAvailableArticles = $state<OfflineArticle[]>([]);
+  let cachedQueueVersion = $state(0);
+  const cachedArticleSourceHref = $derived(
+    safeExternalArticleUrl(
+      cachedArticle
+        ? resolveArticlePrimaryExternalUrl(cachedArticle) || cachedArticle.url
+        : null,
+    ),
+  );
 
   onMount(() => {
     const syncSidebarPreferences = () => {
@@ -577,35 +603,151 @@
     }
   });
 
-  setContext('openCachedArticle', async (article: OfflineArticle) => {
-    if (!showAppShell || !cachedReader) return;
-    cachedArticle = article;
-    await tick();
-    if (!cachedReader.open) {
-      cachedReader.showModal();
-    }
-    const scope = userId;
-    const cached = await getCachedArticles(scope).catch(() => []);
-    if (
-      cachedReader?.open &&
-      cachedArticle?.id === article.id &&
-      showAppShell
-    ) {
-      const matched = cached.find((entry) => entry.id === article.id);
-      if (matched) {
-        cachedArticle = {
-          ...matched,
-          author: matched.author || article.author || null,
-          summary: matched.summary || article.summary || null,
-          feed_id: matched.feed_id || article.feed_id || null,
-          feed_title: matched.feed_title || article.feed_title || null,
-          read: Boolean(article.read || matched.read),
-        };
+  setContext(
+    'openCachedArticle',
+    async (article: OfflineArticle, options?: { origin?: string | null }) => {
+      if (!showAppShell || !cachedReader) return;
+      cachedReaderOrigin = validateStreamOrigin(
+        options?.origin ?? `${page.url.pathname}${page.url.search}`,
+      );
+      const normalizedUrl = safeExternalArticleUrl(article.url) ?? '';
+      cachedArticle = {
+        ...article,
+        url: normalizedUrl,
+      };
+      await tick();
+      if (!cachedReader.open) {
+        cachedReader.showModal();
       }
+      const scope = userId;
+      const cached = await getCachedArticles(scope).catch(() => []);
+      if (cachedReader?.open && showAppShell && scope === userId) {
+        cachedAvailableArticles = cached;
+        if (cachedArticle?.id === article.id) {
+          const matched = cached.find((entry) => entry.id === article.id);
+          if (matched) {
+            cachedArticle = {
+              ...matched,
+              url: safeExternalArticleUrl(matched.url) ?? normalizedUrl,
+              author: matched.author || article.author || null,
+              summary: matched.summary || article.summary || null,
+              feed_id: matched.feed_id || article.feed_id || null,
+              feed_title: matched.feed_title || article.feed_title || null,
+              read: Boolean(cachedArticle.read || article.read || matched.read),
+              hidden: Boolean(
+                cachedArticle.hidden || article.hidden || matched.hidden,
+              ),
+            };
+          }
+        }
+      }
+    },
+  );
+
+  let cachedActionPending = $state(false);
+
+  const cachedQueueNeighbors = $derived.by(() => {
+    void cachedQueueVersion;
+    if (
+      !cachedArticle ||
+      !cachedReaderOrigin ||
+      typeof window === 'undefined'
+    ) {
+      return { previous: null as string | null, next: null as string | null };
+    }
+    try {
+      const resolved = resolveOfflineQueueNeighbors(
+        sessionStorage.getItem(READER_QUEUE_STORAGE_KEY),
+        {
+          articleId: cachedArticle.id,
+          origin: cachedReaderOrigin,
+          scope: userId,
+          cachedArticleIds: cachedAvailableArticles.map((item) => item.id),
+        },
+      );
+      return { previous: resolved.previous, next: resolved.next };
+    } catch {
+      return { previous: null as string | null, next: null as string | null };
     }
   });
 
-  let cachedActionPending = $state(false);
+  function syncOfflineQueueDismissal(
+    articleId: string,
+    type: OfflineMutationType,
+  ): void {
+    if (!cachedReaderOrigin || typeof window === 'undefined') return;
+    const dismissal = getQueueDismissalChange(cachedReaderOrigin, type);
+    if (dismissal === null) return;
+    try {
+      const resolved = resolveOfflineQueueNeighbors(
+        sessionStorage.getItem(READER_QUEUE_STORAGE_KEY),
+        {
+          articleId,
+          origin: cachedReaderOrigin,
+          scope: userId,
+        },
+      );
+      if (!resolved.queue) return;
+      const currentDismissed = resolved.queue.dismissedIds ?? [];
+      const nextDismissed = dismissal
+        ? currentDismissed.includes(articleId)
+          ? currentDismissed
+          : [...currentDismissed, articleId]
+        : currentDismissed.filter((id) => id !== articleId);
+      const serialized = serializeReaderQueue({
+        ...resolved.queue,
+        dismissedIds: nextDismissed,
+      });
+      if (serialized) {
+        sessionStorage.setItem(READER_QUEUE_STORAGE_KEY, serialized);
+        cachedQueueVersion += 1;
+      }
+    } catch {
+      // Ignore restricted sessionStorage errors.
+    }
+  }
+
+  async function openCachedQueueNeighbor(targetId: string | null) {
+    if (!targetId || cachedActionPending || !showAppShell) return;
+    const scope = userId;
+    const latestCached = await getCachedArticles(scope).catch(
+      () => cachedAvailableArticles,
+    );
+    if (scope !== userId) return;
+    cachedAvailableArticles = latestCached;
+    const target = latestCached.find((entry) => entry.id === targetId);
+    if (!target) return;
+    const normalizedUrl = safeExternalArticleUrl(target.url) ?? '';
+    const hideOnOpen = Boolean(data.globalSettings?.hideOnOpen);
+    const shouldRecordOpen = shouldRecordArticleOpen(target);
+    const nextRead = shouldRecordOpen
+      ? applyMutationToArticle({ ...target, url: normalizedUrl }, 'open', {
+          hideOnOpen,
+        })
+      : { ...target, url: normalizedUrl };
+    cachedArticle = nextRead;
+    if (shouldRecordOpen) {
+      try {
+        await enqueueOfflineMutation(scope, {
+          articleId: target.id,
+          type: 'open',
+          hideOnOpen,
+          articleSnapshot: target,
+        });
+        cachedAvailableArticles = cachedAvailableArticles.map((entry) =>
+          entry.id === target.id ? nextRead : entry,
+        );
+        window.dispatchEvent(
+          new CustomEvent('feed-me-maybe:offline-article-updated', {
+            detail: nextRead,
+          }),
+        );
+        void refreshOfflineStatus(scope);
+      } catch {
+        // Ignore read queue errors while browsing offline.
+      }
+    }
+  }
 
   async function updateCachedArticle(type: OfflineMutationType) {
     const article = cachedArticle;
@@ -619,6 +761,10 @@
       if (cachedArticle?.id === article.id) {
         const updated = applyMutationToArticle(cachedArticle, type);
         cachedArticle = updated;
+        cachedAvailableArticles = cachedAvailableArticles.map((entry) =>
+          entry.id === updated.id ? updated : entry,
+        );
+        syncOfflineQueueDismissal(article.id, type);
         window.dispatchEvent(
           new CustomEvent('feed-me-maybe:offline-article-updated', {
             detail: updated,
@@ -1058,6 +1204,7 @@
           stopOfflineSync = null;
         },
         onServerLoggedOut: () => {
+          clearReaderSessionState();
           signedOut = true;
           signedOutSessionId = sessionId ?? '__signed_out__';
           sidebarOpen = false;
@@ -1075,6 +1222,8 @@
             cachedReader.close();
           }
           cachedArticle = null;
+          cachedReaderOrigin = null;
+          cachedAvailableArticles = [];
           cachedLayoutSummary = null;
           cachedPinnedSearches = [];
         },
@@ -1089,6 +1238,23 @@
       loggingOut = false;
     }
   }
+
+  // Persist server-supplied global reader preferences for offline reloads and SW responses.
+  $effect(() => {
+    if (
+      typeof window === 'undefined' ||
+      !showAppShell ||
+      isFallbackLayout ||
+      sessionId === 'offline' ||
+      !data.globalSettings
+    ) {
+      return;
+    }
+    void persistOfflineGlobalSettings(userId, {
+      articleOpenMode: data.globalSettings.articleOpenMode || 'app',
+      hideOnOpen: Boolean(data.globalSettings.hideOnOpen),
+    }).catch(() => undefined);
+  });
 
   $effect(() =>
     registerAuthenticatedServiceWorker({
@@ -1114,11 +1280,14 @@
       return;
     }
     if (activeScopeActivation && activeScopeActivation.scope !== scope) {
+      clearReaderSessionState();
       queuedActions = 0;
       syncNeedsAttention = false;
       syncNeedsSignIn = false;
       liveStreamNeedsSignIn = false;
       cachedArticle = null;
+      cachedReaderOrigin = null;
+      cachedAvailableArticles = [];
       cachedLayoutSummary = null;
       cachedPinnedSearches = [];
       showQuickJump = false;
@@ -2032,7 +2201,7 @@
                     savedSearch.query,
                   )}
                   {@const badgeCount = isReadOnlySearch
-                    ? savedSearch.totalCount
+                    ? (savedSearch.totalCount ?? 0)
                     : savedSearch.unreadCount}
                   <a
                     href={savedSearchHref(savedSearch)}
@@ -2719,16 +2888,40 @@
       aria-labelledby="offline-article-title"
       class="fixed inset-0 m-auto max-h-[90dvh] w-[min(45rem,calc(100%-2rem))] overflow-auto rounded-md bg-surface-900 p-5 text-surface-100 backdrop:bg-black/70 md:p-8"
       onclick={handleCachedReaderClick}
-      onclose={() => (cachedArticle = null)}
+      onclose={() => {
+        cachedArticle = null;
+        cachedReaderOrigin = null;
+      }}
     >
       <form
         method="dialog"
         class="sticky top-0 mb-4 flex items-center justify-between gap-3 bg-surface-900 py-2"
       >
         <span class="text-sm text-surface-300">Offline article</span>
-        <button type="submit" class="btn preset-filled-surface-200-800"
-          >Close</button
-        >
+        <div class="flex items-center gap-2">
+          {#if cachedQueueNeighbors.previous || cachedQueueNeighbors.next}
+            <button
+              type="button"
+              class="btn preset-tonal"
+              disabled={!cachedQueueNeighbors.previous || cachedActionPending}
+              onclick={() =>
+                openCachedQueueNeighbor(cachedQueueNeighbors.previous)}
+            >
+              Previous
+            </button>
+            <button
+              type="button"
+              class="btn preset-tonal"
+              disabled={!cachedQueueNeighbors.next || cachedActionPending}
+              onclick={() => openCachedQueueNeighbor(cachedQueueNeighbors.next)}
+            >
+              Next
+            </button>
+          {/if}
+          <button type="submit" class="btn preset-filled-surface-200-800"
+            >Close</button
+          >
+        </div>
       </form>
       {#if cachedArticle}
         {@const offlineBody =
@@ -2751,8 +2944,7 @@
             <!-- eslint-disable-next-line svelte/no-at-html-tags -->
             {@html renderContent(
               offlineBody,
-              resolveArticlePrimaryExternalUrl(cachedArticle) ||
-                cachedArticle.url,
+              cachedArticleSourceHref || undefined,
             )}
           </div>
         {:else}
@@ -2788,7 +2980,8 @@
             onclick={() =>
               updateCachedArticle(
                 (cachedArticle?.hidden &&
-                  cachedArticle?.hide_reason !== 'hide_on_open') ||
+                  cachedArticle?.hide_reason !== 'hide_on_open' &&
+                  !cachedArticle?.hide_on_open) ||
                   cachedArticle?.rejected ||
                   cachedArticle?.thumbs_down
                   ? 'restore'
@@ -2796,12 +2989,41 @@
               )}
           >
             {(cachedArticle.hidden &&
-              cachedArticle.hide_reason !== 'hide_on_open') ||
+              cachedArticle.hide_reason !== 'hide_on_open' &&
+              !cachedArticle.hide_on_open) ||
             cachedArticle.rejected ||
             cachedArticle.thumbs_down
               ? 'Restore'
               : 'Hide'}
           </button>
+          {#if cachedArticleSourceHref}
+            <a
+              href={cachedArticleSourceHref}
+              target="_blank"
+              rel="noopener noreferrer"
+              class="btn preset-tonal inline-flex items-center gap-1.5 no-underline"
+            >
+              <span>Open source</span>
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                width="14"
+                height="14"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M15 3h6v6" />
+                <path d="M10 14 21 3" />
+                <path
+                  d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"
+                />
+              </svg>
+            </a>
+          {/if}
         </div>
       {/if}
       {#if cachedArticle && toasts.length > 0}

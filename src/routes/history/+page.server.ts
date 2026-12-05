@@ -2,8 +2,9 @@ import { error } from '@sveltejs/kit';
 import type { PageServerLoad } from './$types';
 import { listHistoryArticles } from '#lib/server/history.ts';
 
-export const load: PageServerLoad = async ({ locals, url }) => {
+export const load: PageServerLoad = async ({ locals, url, depends }) => {
   if (!locals.sessionId) throw error(401, 'Unauthorized');
+  depends?.('app:reader-counts');
 
   const page = Math.max(
     1,
@@ -22,6 +23,8 @@ export const load: PageServerLoad = async ({ locals, url }) => {
     totalPages: result.totalPages,
     totalArticles: result.totalArticles,
     initialHasMore: result.hasMore,
-    snapshotAt,
+    nextCursor: result.nextCursor,
+    snapshotAt: result.snapshotAt,
+    snapshotRevision: result.snapshotRevision,
   };
 };

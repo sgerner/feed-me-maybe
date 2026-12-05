@@ -25,6 +25,7 @@ vi.mock('$app/state', () => ({
 }));
 
 vi.mock('$app/navigation', () => ({
+  afterNavigate: vi.fn(),
   beforeNavigate: vi.fn(),
   goto: vi.fn(),
   invalidate: vi.fn(),
@@ -244,6 +245,45 @@ describe('ArticleList and Reader accessible toggle controls', () => {
     expect(keepAndBoost).not.toBeNull();
     expect(keepAndBoost?.hasAttribute('aria-pressed')).toBe(false);
     expect(keepAndBoost?.closest('[data-card-action-cluster]')).not.toBeNull();
+
+    // Tab-mode cards expose an accessible Open in reader (?mode=app) link in [data-article-overflow]
+    // while keeping direct publisher URLs on a.article-card-link and omitting external overlays.
+    expect(
+      standardDoc.querySelector('[data-article-overflow] a[href*="mode=app"]'),
+    ).toBeNull();
+
+    mockPage.url = new URL('http://localhost/inbox');
+    const tabModeDoc = renderDom(ArticleList, {
+      articles: [
+        {
+          ...sampleArticles[0],
+          feed_open_mode: 'tab',
+        },
+        sampleArticles[1],
+      ],
+      feedbackMode: 'standard',
+    });
+    assertAllVisibleLabelsMatchAccessibleNames(tabModeDoc);
+
+    const cardLink = tabModeDoc.querySelector(
+      '#article-art-unsaved a.article-card-link',
+    );
+    expect(cardLink?.getAttribute('href')).toBe('https://example.com/1');
+    expect(cardLink?.getAttribute('target')).toBe('_blank');
+
+    const readerOverflowLink = tabModeDoc.querySelector(
+      '#article-art-unsaved [data-article-overflow] a[aria-label="Open in reader Quantum Kernel Notes"]',
+    );
+    expect(readerOverflowLink).not.toBeNull();
+    expect(readerOverflowLink?.getAttribute('href')).toBe(
+      '/articles/art-unsaved?mode=app&from=%2Finbox',
+    );
+    expect(readerOverflowLink?.textContent?.trim()).toBe('Open in reader');
+    expect(
+      tabModeDoc.querySelector(
+        '#article-art-saved [data-article-overflow] a[href*="mode=app"]',
+      ),
+    ).toBeNull();
   });
 
   it('exposes accurate constant labels and aria-pressed states in the reader toolbar and overflow menu', () => {

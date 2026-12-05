@@ -1791,7 +1791,10 @@ function computePreferenceStateFromFeatures(
 
 export function getPreferenceStateForArticle(
   articleId: string,
-  options: { now?: number; db?: Database.Database } = {},
+  options: {
+    now?: number;
+    db?: Database.Database;
+  } = {},
 ): PreferenceState {
   const db = options.db ?? getDb();
   const ctx = getArticleContext(articleId, db);
@@ -2417,8 +2420,8 @@ export type ArticleHideReason =
 
 export function getArticleHideReason(
   articleId: string,
+  db: Database.Database = getDb(),
 ): ArticleHideReason | null {
-  const db = getDb();
   const article = db
     .prepare(
       'SELECT hidden, rejected, thumbs_down, cleared_at FROM articles WHERE id = ?',
@@ -2493,26 +2496,23 @@ export function getArticleHideReason(
 }
 
 export function getArticleHideReasonsMap(
-  articleIds: string[],
+  articleIds: readonly string[],
+  db: Database.Database = getDb(),
 ): Map<string, ArticleHideReason | null> {
   const result = new Map<string, ArticleHideReason | null>();
-  const uniqueIds = [...new Set(articleIds)].filter(Boolean);
+  const uniqueIds = [...new Set(articleIds.filter(Boolean))];
   if (!uniqueIds.length) return result;
   if (uniqueIds.length === 1) {
-    result.set(uniqueIds[0], getArticleHideReason(uniqueIds[0]));
+    result.set(uniqueIds[0], getArticleHideReason(uniqueIds[0], db));
     return result;
   }
 
-  const db = getDb();
+  const chunkSize = 400;
   const safeMeta = "CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END";
   const hiddenRows: Array<{ id: string; cleared_at: number | null }> = [];
 
-  for (
-    let offset = 0;
-    offset < uniqueIds.length;
-    offset += SQLITE_IN_CHUNK_SIZE
-  ) {
-    const chunk = uniqueIds.slice(offset, offset + SQLITE_IN_CHUNK_SIZE);
+  for (let offset = 0; offset < uniqueIds.length; offset += chunkSize) {
+    const chunk = uniqueIds.slice(offset, offset + chunkSize);
     const rows = db
       .prepare(
         `SELECT id, hidden, rejected, thumbs_down, cleared_at
@@ -2540,19 +2540,15 @@ export function getArticleHideReasonsMap(
   if (!hiddenRows.length) return result;
 
   const explicitHideIds = new Set<string>();
-  for (
-    let offset = 0;
-    offset < hiddenRows.length;
-    offset += SQLITE_IN_CHUNK_SIZE
-  ) {
+  for (let offset = 0; offset < hiddenRows.length; offset += chunkSize) {
     const chunkIds = hiddenRows
-      .slice(offset, offset + SQLITE_IN_CHUNK_SIZE)
+      .slice(offset, offset + chunkSize)
       .map((row) => row.id);
     const rows = db
       .prepare(
         `SELECT article_id, interaction_type
          FROM (
-          SELECT article_id, interaction_type,
+           SELECT article_id, interaction_type,
                   ROW_NUMBER() OVER (
                     PARTITION BY article_id
                     ORDER BY timestamp DESC, rowid DESC
@@ -2596,12 +2592,8 @@ export function getArticleHideReasonsMap(
     string,
     { interaction_type: string; is_auto: number; reason: string | null }
   >();
-  for (
-    let offset = 0;
-    offset < unresolvedIds.length;
-    offset += SQLITE_IN_CHUNK_SIZE
-  ) {
-    const chunkIds = unresolvedIds.slice(offset, offset + SQLITE_IN_CHUNK_SIZE);
+  for (let offset = 0; offset < unresolvedIds.length; offset += chunkSize) {
+    const chunkIds = unresolvedIds.slice(offset, offset + chunkSize);
     const rows = db
       .prepare(
         `SELECT article_id, interaction_type, is_auto, reason
@@ -2647,12 +2639,12 @@ export function getArticleHideReasonsMap(
 }
 
 export function getExplicitlyHiddenArticleIds(
-  articleIds: string[],
+  articleIds: readonly string[],
   db: Database.Database = getDb(),
   options?: { excludeTrainingReset?: boolean },
 ): Set<string> {
   const result = new Set<string>();
-  const uniqueIds = [...new Set(articleIds)].filter(Boolean);
+  const uniqueIds = [...new Set(articleIds.filter(Boolean))];
   if (!uniqueIds.length) return result;
   const trainingResetClause = options?.excludeTrainingReset
     ? `AND (interaction_type != 'hide' OR COALESCE(json_extract(
@@ -2739,11 +2731,13 @@ export function hasExplicitHide(
   return state?.interaction_type === 'hide';
 }
 
-export function getActivelyHiddenArticleIds(articleIds: string[]): Set<string> {
+export function getActivelyHiddenArticleIds(
+  articleIds: readonly string[],
+  db: Database.Database = getDb(),
+): Set<string> {
   const result = new Set<string>();
-  const uniqueIds = [...new Set(articleIds)].filter(Boolean);
+  const uniqueIds = [...new Set(articleIds.filter(Boolean))];
   if (!uniqueIds.length) return result;
-  const db = getDb();
   const safeMeta =
     "CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END";
 
@@ -2795,6 +2789,45 @@ export function getActivelyHiddenArticleIds(articleIds: string[]): Set<string> {
     }
   }
   return result;
+}
+
+export function hasActiveHide(
+  articleId: string,
+  db: Database.Database = getDb(),
+): boolean {
+  const safeMeta =
+    "CASE WHEN json_valid(ui.metadata) THEN metadata ELSE '{}' END";
+  const state = db
+    .prepare(
+      `
+      SELECT ui.interaction_type
+      FROM user_interactions ui
+      WHERE ui.article_id = ?
+        AND (
+          (
+            ui.interaction_type IN ('hide', 'unhide', 'restore', 'unreject')
+            AND COALESCE(json_extract(${safeMeta}, '$.undone_at'), 0) = 0
+          )
+          OR (
+            ui.interaction_type = 'boost'
+            AND (
+              COALESCE(json_extract(${safeMeta}, '$.undone_at'), 0) = 0
+              OR EXISTS (
+                SELECT 1 FROM article_state_history ash
+                WHERE ash.article_id = ui.article_id
+                  AND ash.operation_id = json_extract(${safeMeta}, '$.operation_id')
+                  AND ash.undone_at IS NULL
+              )
+            )
+          )
+        )
+      ORDER BY ui.timestamp DESC, ui.rowid DESC
+      LIMIT 1
+    `,
+    )
+    .get(articleId) as { interaction_type: string } | undefined;
+
+  return state?.interaction_type === 'hide';
 }
 
 export function calculateHeuristicScoresForArticles(

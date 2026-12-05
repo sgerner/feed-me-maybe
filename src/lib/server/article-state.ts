@@ -15,6 +15,7 @@ import {
   hasExplicitHide,
   restorePreferenceMemoryDeltasBatch,
   reversePreferenceMemoryDeltasBatch,
+  updateHeuristicScores,
 } from '#lib/server/preferences.ts';
 import {
   appendSearchFilterClauses,
@@ -23,8 +24,14 @@ import {
   SearchQueryError,
   type ParsedSearchQuery,
 } from '#lib/server/search.ts';
+import {
+  bumpServerStateRevision,
+  getServerStateRevision,
+} from '#lib/server/state-revision.ts';
 import { dispatchWebhookEvent } from '#lib/server/webhooks.ts';
 import { buildArticleWebhookPayloadsBatch } from '#lib/server/webhook-payload.ts';
+
+export { getServerStateRevision };
 
 export const ARTICLE_STATE_ACTIONS = [
   'read',
@@ -39,6 +46,7 @@ export const ARTICLE_STATE_ACTIONS = [
   'thumbs_up',
   'unthumbs_up',
   'boost',
+  'open',
 ] as const;
 
 export type ArticleStateAction = (typeof ARTICLE_STATE_ACTIONS)[number];
@@ -78,6 +86,7 @@ export type StateMutationResult = {
   operationId: string;
   idempotencyKey: string;
   idempotent: boolean;
+  serverRevision: number;
   changes: StateChange[];
 };
 
@@ -85,6 +94,7 @@ export type UndoResult = {
   operationId: string;
   idempotencyKey: string;
   alreadyUndone: boolean;
+  serverRevision: number;
   restoredArticleIds: string[];
   conflicts: string[];
 };
@@ -575,10 +585,18 @@ function stateAfterAction(
   action: HistoryAction,
   now: number,
   patch: ArticleStatePatch = {},
-  options: { keepHiddenOnThumbsUp?: boolean } = {},
+  options: { hideOnOpen?: boolean; keepHiddenOnThumbsUp?: boolean } = {},
 ): ArticleState {
   const after = { ...before };
   switch (action) {
+    case 'open':
+      after.read = true;
+      after.readAt ??= now;
+      if (options.hideOnOpen && !before.saved && !before.hidden) {
+        after.hidden = true;
+        after.hiddenAt ??= now;
+      }
+      break;
     case 'read':
       after.read = true;
       after.readAt ??= now;
@@ -760,31 +778,71 @@ function mapHistoryRow(row: HistoryRow): StateChange {
   };
 }
 
+function openIdempotencyCandidates(
+  idempotencyKey: string,
+  action: HistoryAction,
+): string[] {
+  if (action !== 'open') return [idempotencyKey];
+  const raw = idempotencyKey.startsWith('offline:')
+    ? idempotencyKey.slice('offline:'.length)
+    : idempotencyKey.startsWith('open:')
+      ? idempotencyKey.slice('open:'.length)
+      : idempotencyKey;
+  if (!raw) return [idempotencyKey];
+  return [...new Set([idempotencyKey, `open:${raw}`, `offline:${raw}`, raw])];
+}
+
 function existingMutation(
   idempotencyKey: string,
   action: HistoryAction,
 ): StateMutationResult | null {
   const db = getDb();
+  const candidates = openIdempotencyCandidates(idempotencyKey, action);
   const rows = db
     .prepare(
       `SELECT id, operation_id, idempotency_key, article_id, action,
               before_state, after_state, created_at, undone_at
        FROM article_state_history
-       WHERE idempotency_key = ? ORDER BY created_at ASC, id ASC`,
+       WHERE idempotency_key IN (${candidates.map(() => '?').join(', ')})
+       ORDER BY created_at ASC, id ASC`,
     )
-    .all(idempotencyKey) as HistoryRow[];
+    .all(...candidates) as HistoryRow[];
   if (rows.length === 0) return null;
-  if (rows.some((row) => row.action !== action)) {
-    throw new ArticleStateError(
-      'Idempotency key was already used for a different state action',
-      409,
-    );
+
+  const exactRows = rows.filter(
+    (row) => row.idempotency_key === idempotencyKey,
+  );
+  if (exactRows.length > 0) {
+    if (exactRows.some((row) => row.action !== action)) {
+      throw new ArticleStateError(
+        'Idempotency key was already used for a different state action',
+        409,
+      );
+    }
+    return {
+      operationId: exactRows[0].operation_id,
+      idempotencyKey,
+      idempotent: true,
+      serverRevision: getServerStateRevision(db),
+      changes: exactRows.map(mapHistoryRow),
+    };
   }
+
+  const matchingAliasKey = candidates.find((candidate) =>
+    rows.some(
+      (row) => row.idempotency_key === candidate && row.action === action,
+    ),
+  );
+  if (!matchingAliasKey) return null;
+  const aliasRows = rows.filter(
+    (row) => row.idempotency_key === matchingAliasKey && row.action === action,
+  );
   return {
-    operationId: rows[0].operation_id,
+    operationId: aliasRows[0].operation_id,
     idempotencyKey,
     idempotent: true,
-    changes: rows.map(mapHistoryRow),
+    serverRevision: getServerStateRevision(db),
+    changes: aliasRows.map(mapHistoryRow),
   };
 }
 
@@ -795,6 +853,7 @@ type ArticleStateMutationInput = {
   visibleArticleIds?: unknown;
   queuedAt?: number;
   expectedStateVersion?: number;
+  hideOnOpen?: boolean;
 };
 
 type ArticleStateDomain = 'read' | 'save' | 'hide' | 'thumbs_up' | 'reject';
@@ -811,8 +870,14 @@ const DOMAIN_INTERACTION_TYPES: Record<ArticleStateDomain, readonly string[]> =
 function domainsForAction(
   action: HistoryAction,
   patch: ArticleStatePatch = {},
+  options: { hideOnOpen?: boolean; includePassiveOpen?: boolean } = {},
 ): Set<ArticleStateDomain> {
   switch (action) {
+    case 'open':
+      if (!options.includePassiveOpen) {
+        return new Set();
+      }
+      return options.hideOnOpen ? new Set(['read', 'hide']) : new Set(['read']);
     case 'read':
     case 'unread':
       return new Set(['read']);
@@ -883,9 +948,13 @@ function latestServerStateMutationMap(
   articleIds: string[],
   action: HistoryAction,
   patch: ArticleStatePatch = {},
+  options: { hideOnOpen?: boolean } = {},
 ): Map<string, number> {
   const latestById = new Map<string, number>();
-  const targetDomains = domainsForAction(action, patch);
+  const targetDomains = domainsForAction(action, patch, {
+    hideOnOpen: options.hideOnOpen,
+    includePassiveOpen: true,
+  });
   const uniqueIds = [...new Set(articleIds)].filter(Boolean);
   if (targetDomains.size === 0 || !uniqueIds.length) return latestById;
 
@@ -1122,9 +1191,15 @@ function batchUpdateArticles(
        )
        UPDATE articles SET
          read = state_updates.read,
-         read_at = state_updates.read_at,
+         read_at = CASE
+           WHEN state_updates.read = 1 THEN COALESCE(state_updates.read_at, articles.read_at, articles.updated_at, articles.fetched_at)
+           ELSE NULL
+         END,
          saved = state_updates.saved,
-         saved_at = state_updates.saved_at,
+         saved_at = CASE
+           WHEN state_updates.saved = 1 THEN COALESCE(state_updates.saved_at, articles.saved_at, articles.updated_at, articles.fetched_at)
+           ELSE NULL
+         END,
          hidden = state_updates.hidden,
          hidden_at = state_updates.hidden_at,
          thumbs_up = state_updates.thumbs_up,
@@ -1268,6 +1343,7 @@ export function applyArticleState(
     visibleArticleIds?: unknown;
     queuedAt?: number;
     expectedStateVersion?: number;
+    hideOnOpen?: boolean;
     patch?: ArticleStatePatch;
   } = Array.isArray(inputOrArticleIds)
     ? {
@@ -1292,6 +1368,9 @@ export function applyArticleState(
   ) {
     throw new ArticleStateError('Unsupported article state action');
   }
+  if (input.hideOnOpen !== undefined && typeof input.hideOnOpen !== 'boolean') {
+    throw new ArticleStateError('hideOnOpen must be a boolean', 400);
+  }
   const articleIds = normalizeArticleIds(input.articleIds);
   const idempotencyKey = normalizeIdempotencyKey(input.idempotencyKey);
   const replay = existingMutation(idempotencyKey, input.action);
@@ -1304,9 +1383,23 @@ export function applyArticleState(
     input.queuedAt !== undefined && Number.isFinite(input.queuedAt)
       ? Math.min(now, input.queuedAt)
       : now;
+  const firstOpenArticleIds = new Set<string>();
   let shouldWakePoller = false;
+  let serverRevision = 0;
   const changes = db
     .transaction(() => {
+      const hideOnOpen =
+        input.action === 'open'
+          ? typeof input.hideOnOpen === 'boolean'
+            ? input.hideOnOpen
+            : (
+                db
+                  .prepare(
+                    "SELECT value FROM app_settings WHERE key = 'hide_on_open'",
+                  )
+                  .get() as { value: string } | undefined
+              )?.value === 'true'
+          : false;
       const beforeStates = getStatesMap(articleIds);
       for (const articleId of articleIds) {
         const before = beforeStates.get(articleId);
@@ -1326,6 +1419,7 @@ export function applyArticleState(
           articleIds,
           input.action,
           input.patch,
+          { hideOnOpen },
         );
         for (const articleId of articleIds) {
           if ((latestMap.get(articleId) || 0) > input.queuedAt) {
@@ -1371,7 +1465,7 @@ export function applyArticleState(
           input.action,
           stateTimestamp,
           input.patch,
-          { keepHiddenOnThumbsUp },
+          { hideOnOpen, keepHiddenOnThumbsUp },
         );
         const clearingOpenHide =
           checkOpenHide &&
@@ -1407,11 +1501,18 @@ export function applyArticleState(
         if (item.clearingOpenHide) {
           openHideClearedIds.push(item.articleId);
         }
+        const shouldClearClearedAt =
+          (item.before.hidden && !item.next.hidden) ||
+          input.action === 'unhide' ||
+          input.action === 'unreject' ||
+          input.action === 'restore' ||
+          input.action === 'boost' ||
+          input.action === 'reject' ||
+          (input.action === 'state_change' && input.patch?.hidden === false);
         pendingUpdates.push({
           id: item.articleId,
           state: item.next,
-          clearClearedAt:
-            !item.next.hidden || input.action === 'reject' ? 1 : 0,
+          clearClearedAt: shouldClearClearedAt ? 1 : 0,
         });
       }
       const openHideClearedSet = new Set(openHideClearedIds);
@@ -1518,6 +1619,144 @@ export function applyArticleState(
             wakePoller: false,
           });
           shouldWakePoller ||= refresh.enabledArticleIds.length > 0;
+        }
+      } else if (input.action === 'open') {
+        const autoHideRows: InteractionInsertRow[] = [];
+        for (const change of output) {
+          if (!change.before.hidden && change.after.hidden) {
+            // Automatic hides are state management, not negative feedback.
+            autoHideRows.push({
+              id: crypto.randomUUID(),
+              articleId: change.articleId,
+              interactionType: 'hide',
+              timestamp: now,
+              metadata: '{"auto":true,"reason":"hide_on_open"}',
+            });
+          }
+        }
+        if (autoHideRows.length > 0) {
+          const autoHideIds = autoHideRows.map((row) => row.articleId);
+          for (
+            let offset = 0;
+            offset < autoHideIds.length;
+            offset += UPDATE_IN_CHUNK_SIZE
+          ) {
+            const chunk = autoHideIds.slice(
+              offset,
+              offset + UPDATE_IN_CHUNK_SIZE,
+            );
+            db.prepare(
+              `DELETE FROM user_interactions
+             WHERE article_id IN (${chunk.map(() => '?').join(', ')})
+               AND interaction_type = 'hide'
+               AND COALESCE(json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.auto'), 0) = 1
+               AND COALESCE(json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.reason'), '') = 'hide_on_open'
+               AND COALESCE(json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.undone_at'), 0) != 0`,
+            ).run(...chunk);
+          }
+        }
+        batchInsertInteractions(autoHideRows);
+
+        const alreadyOpenedIds = new Set<string>();
+        const candidateIds = output.map((change) => change.articleId);
+        for (
+          let offset = 0;
+          offset < candidateIds.length;
+          offset += SELECT_IN_CHUNK_SIZE
+        ) {
+          const chunk = candidateIds.slice(
+            offset,
+            offset + SELECT_IN_CHUNK_SIZE,
+          );
+          const rows = db
+            .prepare(
+              `SELECT DISTINCT article_id
+             FROM user_interactions
+             WHERE article_id IN (${chunk.map(() => '?').join(', ')})
+               AND interaction_type = 'open'
+               AND COALESCE(json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.undone_at'), 0) = 0`,
+            )
+            .all(...chunk) as Array<{ article_id: string }>;
+          for (const row of rows) {
+            alreadyOpenedIds.add(row.article_id);
+          }
+        }
+
+        const firstOpenChanges: StateChange[] = [];
+        const repeatChangedIds: string[] = [];
+        for (const change of output) {
+          const eligibleForOpenSignal =
+            !change.before.hidden &&
+            !change.before.rejected &&
+            !change.before.thumbsDown;
+          if (
+            eligibleForOpenSignal &&
+            !alreadyOpenedIds.has(change.articleId)
+          ) {
+            alreadyOpenedIds.add(change.articleId);
+            firstOpenArticleIds.add(change.articleId);
+            firstOpenChanges.push(change);
+          } else if (change.changed) {
+            repeatChangedIds.push(change.articleId);
+          }
+        }
+
+        if (firstOpenChanges.length > 0) {
+          const firstOpenIds = firstOpenChanges.map(
+            (change) => change.articleId,
+          );
+          for (
+            let offset = 0;
+            offset < firstOpenIds.length;
+            offset += UPDATE_IN_CHUNK_SIZE
+          ) {
+            const chunk = firstOpenIds.slice(
+              offset,
+              offset + UPDATE_IN_CHUNK_SIZE,
+            );
+            db.prepare(
+              `DELETE FROM user_interactions
+             WHERE article_id IN (${chunk.map(() => '?').join(', ')})
+               AND interaction_type = 'open'
+               AND COALESCE(json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.undone_at'), 0) != 0`,
+            ).run(...chunk);
+          }
+          const refresh = refreshRankingAfterFeedback({
+            articleIds: firstOpenIds,
+            type: 'open',
+            visibleArticleIds: input.visibleArticleIds,
+            operationId,
+            idempotencyKey,
+            queuedAt: input.queuedAt,
+            includeFeedSiblings: false,
+            preserveHiddenArticleIds,
+            wakePoller: false,
+          });
+          const alreadyReadFirstOpenIds = firstOpenChanges
+            .filter((change) => change.before.read)
+            .map((change) => change.articleId);
+          for (
+            let offset = 0;
+            offset < alreadyReadFirstOpenIds.length;
+            offset += UPDATE_IN_CHUNK_SIZE
+          ) {
+            const chunk = alreadyReadFirstOpenIds.slice(
+              offset,
+              offset + UPDATE_IN_CHUNK_SIZE,
+            );
+            db.prepare(
+              `UPDATE user_interactions
+               SET metadata = json_set(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.already_read', 1)
+               WHERE article_id IN (${chunk.map(() => '?').join(', ')})
+                 AND interaction_type = 'open'
+                 AND COALESCE(json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.operation_id'), '') = ?`,
+            ).run(...chunk, operationId);
+          }
+          shouldWakePoller ||= refresh.enabledArticleIds.length > 0;
+        }
+
+        if (repeatChangedIds.length > 0) {
+          updateHeuristicScores(repeatChangedIds);
         }
       } else if (
         input.action === 'unread' ||
@@ -1648,6 +1887,10 @@ export function applyArticleState(
           }
         }
       }
+      serverRevision =
+        changedForAi.length > 0 || firstOpenArticleIds.size > 0
+          ? bumpServerStateRevision(db, now)
+          : getServerStateRevision(db);
       return output;
     })
     .immediate();
@@ -1657,7 +1900,7 @@ export function applyArticleState(
   }
 
   const webhookEventType =
-    input.action === 'read'
+    input.action === 'read' || input.action === 'open'
       ? 'article.read'
       : input.action === 'save'
         ? 'article.saved'
@@ -1667,6 +1910,13 @@ export function applyArticleState(
   if (webhookEventType) {
     const webhookArticleIds = changes
       .filter((change) => {
+        if (input.action === 'open') {
+          return (
+            firstOpenArticleIds.has(change.articleId) &&
+            !change.before.read &&
+            change.after.read
+          );
+        }
         if (!change.changed) return false;
         if (webhookEventType === 'article.read') {
           return !change.before.read && change.after.read;
@@ -1698,7 +1948,13 @@ export function applyArticleState(
       }
     }
   }
-  return { operationId, idempotencyKey, idempotent: false, changes };
+  return {
+    operationId,
+    idempotencyKey,
+    idempotent: false,
+    serverRevision,
+    changes,
+  };
 }
 
 function markOperationInteractionsUndoneBatch(
@@ -1919,6 +2175,7 @@ export function undoArticleState(
       operationId: rows[0].operation_id,
       idempotencyKey: rows[0].idempotency_key,
       alreadyUndone: true,
+      serverRevision: getServerStateRevision(db),
       restoredArticleIds: [],
       conflicts: [],
     };
@@ -1927,6 +2184,7 @@ export function undoArticleState(
   const undoOperationId = crypto.randomUUID();
   const now = Date.now();
   let shouldWakePoller = false;
+  let serverRevision = 0;
   const restoredArticleIds = db
     .transaction(() => {
       const activeRows = rows.filter((row) => row.undone_at === null);
@@ -2251,6 +2509,10 @@ export function undoArticleState(
         });
         shouldWakePoller ||= refresh.enabledArticleIds.length > 0;
       }
+      serverRevision =
+        restored.length > 0
+          ? bumpServerStateRevision(db, now)
+          : getServerStateRevision(db);
       return restored;
     })
     .immediate();
@@ -2268,6 +2530,7 @@ export function undoArticleState(
     operationId: rows[0].operation_id,
     idempotencyKey: rows[0].idempotency_key,
     alreadyUndone: false,
+    serverRevision,
     restoredArticleIds,
     conflicts: [...new Set(conflicts)],
   };

@@ -17,6 +17,7 @@ export const DEFAULT_OFFLINE_LIMITS = {
 } as const;
 
 export type OfflineMutationType =
+  | 'open'
   | 'read'
   | 'unread'
   | 'save'
@@ -28,6 +29,11 @@ export type OfflineMutationType =
   | 'thumbs_down'
   | 'boost'
   | 'restore';
+
+export interface OfflineGlobalSettings {
+  articleOpenMode: string;
+  hideOnOpen: boolean;
+}
 
 export type OfflineMutationState =
   'pending' | 'processing' | 'blocked' | 'conflict';
@@ -83,6 +89,7 @@ export interface OfflineArticle {
   combined_score?: number | null;
   offline_rank_score?: number | null;
   local_only?: boolean;
+  syncedServerStateAt?: number | null;
 }
 
 export interface GetCachedArticlesOptions {
@@ -152,6 +159,7 @@ export interface OfflineMutation {
   scope: string;
   articleId: string;
   type: OfflineMutationType;
+  hideOnOpen?: boolean;
   visibleArticleIds?: string[];
   dedupeKey: string;
   sequence: number;
@@ -174,6 +182,7 @@ export interface OfflineStorageLimits {
 
 export interface CacheSavedArticlesOptions extends OfflineStorageLimits {
   snapshotAt?: number | null;
+  snapshotRevision?: number;
   offlineFallback?: boolean;
   serverStateAt?: number | null;
   partial?: boolean;
@@ -189,6 +198,7 @@ export interface OfflineLibrarySnapshot {
   historyArticles?: OfflineArticle[];
   recoveryArticles?: OfflineArticle[];
   digests?: OfflineDigest[];
+  serverRevision?: number;
   snapshotAt?: number | null;
   offlineFallback?: boolean;
   sessionId?: string | null;

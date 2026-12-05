@@ -316,6 +316,7 @@ describe('Database initialization', () => {
         ...Array.from({ length: 19 }, (_, i) => i + 1),
         20,
         21,
+        22,
         23,
         156,
         162,
@@ -334,6 +335,8 @@ describe('Database initialization', () => {
         .all();
       expect(articleIndexes).toContain('idx_articles_feed_url_noguid');
       expect(articleIndexes).toContain('idx_articles_feed_url_lookup');
+      expect(articleIndexes).toContain('idx_articles_visible_order');
+      expect(articleIndexes).toContain('idx_articles_feed_visible_order');
       expect(articleIndexes).toContain('idx_articles_url');
       expect(articleIndexes).toContain('idx_articles_normalized_title');
       expect(articleIndexes).toContain('idx_articles_read_order');
@@ -443,7 +446,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 23, 156, 162, 172, 222,
+        21, 22, 23, 156, 162, 172, 222,
       ]);
       expect(db.pragma('table_info(feeds)')).toEqual(
         expect.arrayContaining([
@@ -736,7 +739,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 23, 156, 162, 172, 222,
+        21, 22, 23, 156, 162, 172, 222,
       ]);
       expect(upgraded.pragma('integrity_check', { simple: true })).toBe('ok');
 
@@ -840,7 +843,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 23, 156, 162, 172, 222,
+        21, 22, 23, 156, 162, 172, 222,
       ]);
       expect(
         secondStartup
@@ -913,11 +916,13 @@ describe('Database initialization', () => {
           DROP INDEX IF EXISTS idx_articles_url;
           DROP INDEX IF EXISTS idx_articles_normalized_title;
           DROP INDEX IF EXISTS idx_article_ai_metadata_status_recency;
+          DROP INDEX IF EXISTS idx_articles_visible_order;
+          DROP INDEX IF EXISTS idx_articles_feed_visible_order;
           ALTER TABLE articles DROP COLUMN normalized_title;
           ALTER TABLE article_ai_metadata DROP COLUMN provider_id;
           ALTER TABLE article_ai_metadata DROP COLUMN model_id;
           ALTER TABLE article_ai_metadata DROP COLUMN custom_base_url;
-          DELETE FROM schema_migrations WHERE version IN (23, 162);
+          DELETE FROM schema_migrations WHERE version IN (22, 23, 162);
         `);
         rawV16.pragma('foreign_keys = ON');
 
@@ -1052,7 +1057,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 23, 156, 162, 172, 222,
+        21, 22, 23, 156, 162, 172, 222,
       ]);
       expect(
         db
@@ -1289,11 +1294,13 @@ describe('Database initialization', () => {
           DROP INDEX IF EXISTS idx_articles_url;
           DROP INDEX IF EXISTS idx_articles_normalized_title;
           DROP INDEX IF EXISTS idx_article_ai_metadata_status_recency;
+          DROP INDEX IF EXISTS idx_articles_visible_order;
+          DROP INDEX IF EXISTS idx_articles_feed_visible_order;
           ALTER TABLE articles DROP COLUMN normalized_title;
           ALTER TABLE article_ai_metadata DROP COLUMN provider_id;
           ALTER TABLE article_ai_metadata DROP COLUMN model_id;
           ALTER TABLE article_ai_metadata DROP COLUMN custom_base_url;
-          DELETE FROM schema_migrations WHERE version IN (17, 18, 19, 23, 162);
+          DELETE FROM schema_migrations WHERE version IN (17, 18, 19, 22, 23, 162);
         `);
         rawDb.pragma('foreign_keys = ON');
 
@@ -1625,7 +1632,7 @@ describe('Database initialization', () => {
 
       const expectedVersions = [
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 23, 156, 162, 172, 222,
+        21, 22, 23, 156, 162, 172, 222,
       ];
       expect(
         firstCombined
@@ -2112,6 +2119,42 @@ describe('Database initialization', () => {
         comments_url: '',
       },
     ]);
+
+    // Simulate upgrading a populated v16 database to coordinated migration 22
+    db.exec(`
+      DROP INDEX IF EXISTS idx_articles_visible_order;
+      DROP INDEX IF EXISTS idx_articles_feed_visible_order;
+      DROP INDEX IF EXISTS idx_articles_read_order;
+    `);
+    db.prepare('DELETE FROM schema_migrations WHERE version = 22').run();
+
+    initializeDatabase();
+    const afterUpgradeVersions = db
+      .prepare('SELECT version FROM schema_migrations ORDER BY version')
+      .pluck()
+      .all();
+    expect(afterUpgradeVersions).toEqual([
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
+      22, 23, 156, 162, 172, 222,
+    ]);
+    const upgradedIndexes = db
+      .prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'articles'",
+      )
+      .pluck()
+      .all();
+    expect(upgradedIndexes).toContain('idx_articles_visible_order');
+    expect(upgradedIndexes).toContain('idx_articles_feed_visible_order');
+    expect(upgradedIndexes).toContain('idx_articles_read_order');
+
+    // Second initializeDatabase() call is a clean idempotent no-op
+    initializeDatabase();
+    expect(
+      db
+        .prepare('SELECT version FROM schema_migrations ORDER BY version')
+        .pluck()
+        .all(),
+    ).toEqual(afterUpgradeVersions);
   });
 
   it('backfills raw_mass and caps unbounded strength to 1.0 in migration 20', async () => {
@@ -2270,7 +2313,7 @@ describe('Database initialization', () => {
         .all(),
     ).toEqual([
       1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
-      23, 156, 162, 172, 222,
+      22, 23, 156, 162, 172, 222,
     ]);
   });
 
@@ -2637,7 +2680,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 23, 156, 162, 172, 222,
+        21, 22, 23, 156, 162, 172, 222,
       ]);
 
       expect(
@@ -2789,7 +2832,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 23, 156, 162, 172, 222,
+        21, 22, 23, 156, 162, 172, 222,
       ]);
     } finally {
       closeDb();
@@ -2945,7 +2988,7 @@ describe('Database initialization', () => {
       const upgradedDb = getDb();
       const expectedUpgradedVersions = [
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 23, 156, 162, 172, 222,
+        21, 22, 23, 156, 162, 172, 222,
       ];
 
       expect(

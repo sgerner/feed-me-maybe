@@ -469,4 +469,115 @@ describe('reading history query, routes, and offline snapshot', () => {
     expect(snapshotData.historyArticles[0]?.id).toBe('hist-after-snapshot');
     expect(snapshotData.historyArticles[1]?.id).toBe('hist-59');
   });
+
+  it('keeps history keyset cursor pagination index-backed pre/post-ANALYZE and isolates same-ms post-snapshot reads with Undo support', async () => {
+    const { applyArticleState, undoArticleState } =
+      await import('./article-state');
+    const {
+      buildHistoryVisibleWhereClause,
+      listHistoryArticles,
+      readOrderExpression,
+    } = await import('./history');
+    const db = testDb.db;
+    const now = Date.now();
+    const feedId = insertTestFeed(db, { id: 'feed-hist-cursor', now });
+
+    for (let i = 1; i <= 5; i += 1) {
+      const id = `hc-${i}`;
+      const ts = now - i * 1_000;
+      insertTestArticle(db, {
+        id,
+        feedId,
+        read: i <= 4 ? 1 : 0,
+        hidden: 0,
+        publishedAt: ts,
+        fetchedAt: ts,
+        now: ts,
+      });
+      if (i <= 4) {
+        db.prepare('UPDATE articles SET read_at = ? WHERE id = ?').run(ts, id);
+      }
+    }
+
+    const page1 = listHistoryArticles({ limit: 2 });
+    expect(page1.articles.map((a) => a.id)).toEqual(['hc-1', 'hc-2']);
+    expect(page1.nextCursor).toBeTruthy();
+
+    // Post-snapshot read with exact same timestamp as `hc-2` (`now - 2_000`) and lexicographically smaller id (`a-hc-same-ms < hc-2`)
+    insertTestArticle(db, {
+      id: 'a-hc-same-ms',
+      feedId,
+      read: 0,
+      hidden: 0,
+      publishedAt: now - 2_000,
+      fetchedAt: now - 2_000,
+      now: now - 2_000,
+    });
+    const postRead = applyArticleState({
+      articleIds: ['a-hc-same-ms'],
+      action: 'read',
+      queuedAt: now - 2_000,
+      idempotencyKey: 'same-ms-hist-read',
+    });
+
+    // Watermark exclusion prevents `a-hc-same-ms` from leaking into Page 2 despite matching `(ts, id) < (hc-2.ts, 'hc-2')`!
+    const page2 = listHistoryArticles({
+      cursor: page1.nextCursor!,
+      snapshotRevision: page1.snapshotRevision,
+      limit: 5,
+    });
+    expect(page2.articles.map((a) => a.id)).toEqual(['hc-3', 'hc-4']);
+
+    // Mark `hc-3` unread then Undo -> `hc-3` reappears on Page 2 while `a-hc-same-ms` stays excluded
+    const unreadHc3 = applyArticleState({
+      articleIds: ['hc-3'],
+      action: 'unread',
+    });
+    expect(
+      listHistoryArticles({
+        cursor: page1.nextCursor!,
+        limit: 5,
+      }).articles.map((a) => a.id),
+    ).toEqual(['hc-4']);
+
+    undoArticleState(unreadHc3.operationId);
+    undoArticleState(postRead.operationId);
+    expect(
+      listHistoryArticles({
+        cursor: page1.nextCursor!,
+        limit: 5,
+      }).articles.map((a) => a.id),
+    ).toEqual(['hc-3', 'hc-4']);
+
+    // Keyset cursor EXPLAIN QUERY PLAN pre- and post-ANALYZE uses idx_articles_read_order without temp B-tree
+    const checkKeysetPlan = () => {
+      const planRows = db
+        .prepare(
+          `EXPLAIN QUERY PLAN
+           SELECT a.id, f.title
+           FROM articles a
+           JOIN feeds f ON f.id = a.feed_id
+           WHERE ${buildHistoryVisibleWhereClause('a')}
+             AND ${readOrderExpression('a')} <= ?
+             AND (${readOrderExpression('a')}, a.id) < (?, ?)
+           ORDER BY ${readOrderExpression('a')} DESC, a.id DESC
+           LIMIT 25 OFFSET 0`,
+        )
+        .all(now - 2_000, now - 2_000, 'hc-2') as Array<{
+        parent: number;
+        detail: string;
+      }>;
+      const outer = planRows
+        .filter((row) => row.parent === 0)
+        .map((row) => row.detail)
+        .join(' | ');
+      expect(outer).toContain('SEARCH');
+      expect(outer).toContain('idx_articles_read_order');
+      expect(outer).not.toContain('USE TEMP B-TREE FOR ORDER BY');
+    };
+
+    checkKeysetPlan();
+    db.exec('ANALYZE');
+    checkKeysetPlan();
+  });
 });

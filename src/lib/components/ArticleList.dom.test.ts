@@ -1,0 +1,496 @@
+import { flushSync, mount, tick, unmount } from 'svelte';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { READER_QUEUE_STORAGE_KEY } from '#lib/reader-queue.ts';
+import { setupDomTestEnv, type DomTestEnv } from '#lib/test-utils/dom.ts';
+import {
+  SHORTCUT_SHELL_CONTEXT_KEY,
+  type ShortcutKeyEvent,
+  type ShortcutShellContext,
+} from '#lib/utils/keyboard-shortcuts.ts';
+
+const navMocks = vi.hoisted(() => ({
+  goto: vi.fn(async () => undefined),
+  invalidate: vi.fn(async () => undefined),
+  refreshAll: vi.fn(async () => undefined),
+}));
+
+const csrfMocks = vi.hoisted(() => ({
+  fetchWithCsrf: vi.fn(),
+}));
+
+const offlineMocks = vi.hoisted(() => ({
+  applyMutationToCachedArticle: vi.fn(async () => undefined),
+  cacheArticles: vi.fn(async () => undefined),
+  clearSupersededOfflineMutations: vi.fn(async () => undefined),
+  enqueueOfflineMutation: vi.fn(async () => ({})),
+  getCachedArticles: vi.fn(async () => []),
+  getCachedHistoryArticles: vi.fn(async () => []),
+  getCachedOfflineGlobalSettings: vi.fn(() => undefined),
+  hasSyntheticOfflineFallback: vi.fn(() => false),
+  matchesOfflineVisibility: vi.fn(() => true),
+  OFFLINE_PRIVATE_DATA_CLEARED_EVENT: 'feed-me-maybe:private-data-cleared',
+  reconcileArticlesWithOfflineState: vi.fn(
+    async (_scope: string, items: unknown[]) => items,
+  ),
+}));
+
+const pageState = vi.hoisted(() => ({
+  page: {
+    url: new URL('http://localhost/'),
+    data: {
+      sessionId: 'sess-1',
+      userId: 'admin',
+      feeds: [],
+      totalFeeds: 1,
+      pausedFeeds: 0,
+      globalSettings: {
+        articleOpenMode: 'tab',
+        hideOnOpen: false,
+      },
+    } as Record<string, unknown>,
+  },
+}));
+
+vi.mock('$app/navigation', () => navMocks);
+vi.mock('$app/state', () => pageState);
+vi.mock('#lib/client/csrf.ts', () => ({
+  fetchWithCsrf: csrfMocks.fetchWithCsrf,
+}));
+vi.mock('#lib/offline/index.ts', () => offlineMocks);
+
+import ArticleList from './ArticleList.svelte';
+
+function createStorageMock(): Storage {
+  const store = new Map<string, string>();
+  return {
+    get length() {
+      return store.size;
+    },
+    clear() {
+      store.clear();
+    },
+    getItem(key: string) {
+      return store.get(key) ?? null;
+    },
+    key(index: number) {
+      return [...store.keys()][index] ?? null;
+    },
+    removeItem(key: string) {
+      store.delete(key);
+    },
+    setItem(key: string, value: string) {
+      store.set(key, String(value));
+    },
+  };
+}
+
+function dispatchPointerMouseEvent(
+  env: DomTestEnv,
+  target: Element,
+  type: 'click' | 'auxclick' | 'mousedown',
+  init: Partial<{
+    button: number;
+    detail: number;
+    metaKey: boolean;
+    ctrlKey: boolean;
+    shiftKey: boolean;
+    altKey: boolean;
+  }> = {},
+): MouseEvent {
+  const event = Object.assign(
+    new env.window.Event(type, {
+      bubbles: true,
+      cancelable: true,
+    }),
+    {
+      button: 0,
+      detail: 1,
+      metaKey: false,
+      ctrlKey: false,
+      shiftKey: false,
+      altKey: false,
+      ...init,
+    },
+  ) as unknown as MouseEvent;
+  target.dispatchEvent(event);
+  flushSync();
+  return event;
+}
+
+describe('ArticleList tab triage, b shortcut, overflow reader link, and normal click fallbacks', () => {
+  let env: DomTestEnv;
+  let mounted: Record<string, unknown> | null = null;
+  let windowOpenMock: ReturnType<typeof vi.fn>;
+  let sessionStorageMock: Storage;
+
+  beforeEach(() => {
+    env = setupDomTestEnv();
+    navMocks.goto.mockReset();
+    navMocks.goto.mockResolvedValue(undefined);
+    navMocks.invalidate.mockReset();
+    navMocks.invalidate.mockResolvedValue(undefined);
+    navMocks.refreshAll.mockReset();
+    navMocks.refreshAll.mockResolvedValue(undefined);
+    csrfMocks.fetchWithCsrf.mockReset();
+    csrfMocks.fetchWithCsrf.mockResolvedValue(Response.json({ success: true }));
+    offlineMocks.applyMutationToCachedArticle.mockReset();
+    offlineMocks.applyMutationToCachedArticle.mockResolvedValue(undefined);
+    offlineMocks.cacheArticles.mockReset();
+    offlineMocks.cacheArticles.mockResolvedValue(undefined);
+    offlineMocks.enqueueOfflineMutation.mockReset();
+    offlineMocks.enqueueOfflineMutation.mockResolvedValue({});
+
+    windowOpenMock = vi.fn();
+    sessionStorageMock = createStorageMock();
+    class MockIntersectionObserver {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+      takeRecords() {
+        return [];
+      }
+    }
+    vi.stubGlobal('IntersectionObserver', MockIntersectionObserver);
+    Object.assign(env.window, {
+      IntersectionObserver: MockIntersectionObserver,
+      open: windowOpenMock,
+      sessionStorage: sessionStorageMock,
+      getSelection: () => ({
+        isCollapsed: true,
+        rangeCount: 0,
+        toString: () => '',
+      }),
+    });
+    const htmlElProto = env.window.HTMLElement.prototype as {
+      scrollIntoView?: () => void;
+    };
+    if (!htmlElProto.scrollIntoView) {
+      htmlElProto.scrollIntoView = () => undefined;
+    }
+    Object.defineProperty(globalThis, 'sessionStorage', {
+      configurable: true,
+      writable: true,
+      value: sessionStorageMock,
+    });
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      writable: true,
+      value: {
+        userAgent: 'Linkedom',
+        platform: 'Linux x86_64',
+        onLine: true,
+      },
+    });
+
+    const detailsProto = (
+      (env.window as unknown as { HTMLDetailsElement?: { prototype: object } })
+        .HTMLDetailsElement ?? env.window.HTMLElement
+    ).prototype as { open?: boolean };
+    if (!Object.getOwnPropertyDescriptor(detailsProto, 'open')) {
+      Object.defineProperty(detailsProto, 'open', {
+        configurable: true,
+        get(this: Element) {
+          return this.hasAttribute('open');
+        },
+        set(this: Element, value: boolean) {
+          if (value) {
+            this.setAttribute('open', '');
+          } else {
+            this.removeAttribute('open');
+          }
+        },
+      });
+    }
+
+    pageState.page.url = new URL('http://localhost/');
+    pageState.page.data = {
+      sessionId: 'sess-1',
+      userId: 'admin',
+      feeds: [],
+      totalFeeds: 1,
+      pausedFeeds: 0,
+      globalSettings: {
+        articleOpenMode: 'tab',
+        hideOnOpen: false,
+      },
+    };
+  });
+
+  afterEach(async () => {
+    if (mounted) {
+      await unmount(mounted);
+      mounted = null;
+    }
+    env.cleanup();
+  });
+
+  it('tracks modified and middle clicks on tab-mode links and card bodies while routing unmodified clicks through the normal openArticle path and rolling back failed online removals', async () => {
+    const articles = [
+      {
+        id: 'art-tab-1',
+        url: 'https://publisher.example.com/story-1',
+        title: 'Tab Story One',
+        summary: '<p>Summary paragraph one.</p>',
+        feed_title: 'Systems Daily',
+        feed_open_mode: 'tab',
+        read: false,
+        saved: false,
+        hidden: false,
+      },
+      {
+        id: 'art-tab-2',
+        url: 'https://publisher.example.com/story-2',
+        title: 'Tab Story Two',
+        summary: '<p>Summary paragraph two.</p>',
+        feed_title: 'Systems Daily',
+        feed_open_mode: 'tab',
+        read: false,
+        saved: false,
+        hidden: false,
+      },
+    ];
+
+    mounted = mount(ArticleList, {
+      target: env.container,
+      props: {
+        articles,
+        showInfiniteScroll: false,
+      },
+    });
+    flushSync();
+
+    const firstLink = env.container.querySelector(
+      '#article-art-tab-1 a.article-card-link',
+    ) as HTMLAnchorElement;
+    expect(firstLink).toBeTruthy();
+    expect(firstLink.getAttribute('href')).toBe(
+      'https://publisher.example.com/story-1',
+    );
+    expect(firstLink.getAttribute('target')).toBe('_blank');
+
+    // Modified primary click on a.article-card-link allows native new-tab click (defaultPrevented === false) and records idempotent open
+    const cmdClick = dispatchPointerMouseEvent(env, firstLink, 'click', {
+      button: 0,
+      metaKey: true,
+    });
+    expect(cmdClick.defaultPrevented).toBe(false);
+    expect(windowOpenMock).not.toHaveBeenCalled();
+    await vi.waitFor(() => {
+      expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledTimes(1);
+    });
+    const [, firstReqInit] = csrfMocks.fetchWithCsrf.mock.calls[0] as [
+      string,
+      RequestInit,
+    ];
+    expect(JSON.parse(String(firstReqInit.body))).toMatchObject({
+      articleId: 'art-tab-1',
+      type: 'open',
+      hideOnOpen: false,
+    });
+
+    // Middle auxclick on .article-card-body opens external tab via window.open and records open
+    const secondBody = env.container.querySelector(
+      '#article-art-tab-2 .article-card-body',
+    ) as HTMLElement;
+    const middleBodyClick = dispatchPointerMouseEvent(
+      env,
+      secondBody,
+      'auxclick',
+      { button: 1 },
+    );
+    expect(middleBodyClick.defaultPrevented).toBe(true);
+    expect(windowOpenMock).toHaveBeenCalledWith(
+      'https://publisher.example.com/story-2',
+      '_blank',
+      'noopener,noreferrer',
+    );
+    await vi.waitFor(() => {
+      expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledTimes(2);
+    });
+
+    // Right click and Alt click do not record open
+    dispatchPointerMouseEvent(env, firstLink, 'auxclick', { button: 2 });
+    dispatchPointerMouseEvent(env, firstLink, 'click', {
+      button: 0,
+      altKey: true,
+    });
+    expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledTimes(2);
+
+    // Unmodified primary click on a.article-card-link uses openArticle normal click path,
+    // and if online open drops with 503 while hideOnOpen=true, queues idempotent open in outbox without leaving removedFromPage skewed
+    windowOpenMock.mockClear();
+    pageState.page.data.globalSettings = {
+      articleOpenMode: 'tab',
+      hideOnOpen: true,
+    };
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      new Response('Unavailable', { status: 503 }),
+    );
+
+    const normalClick = dispatchPointerMouseEvent(env, firstLink, 'click', {
+      button: 0,
+    });
+    expect(normalClick.defaultPrevented).toBe(true);
+    expect(windowOpenMock).toHaveBeenCalledWith(
+      'https://publisher.example.com/story-1',
+      '_blank',
+      'noopener,noreferrer',
+    );
+    await vi.waitFor(() => {
+      expect(offlineMocks.enqueueOfflineMutation).toHaveBeenCalledWith(
+        'admin',
+        expect.objectContaining({
+          articleId: 'art-tab-1',
+          type: 'open',
+          hideOnOpen: true,
+        }),
+      );
+    });
+  });
+
+  it('supports b background-tab shortcut (with window.open fallback) and Open in reader overflow normal vs modified click fallback, plus app-mode offline modal fallback', async () => {
+    let registeredShortcut:
+      ((event: ShortcutKeyEvent) => boolean | void) | undefined;
+    const shortcutShell: ShortcutShellContext = {
+      registerViewHandler: (handler) => {
+        registeredShortcut = handler.onShortcut;
+        return () => {
+          registeredShortcut = undefined;
+        };
+      },
+      focusMainContent: () => undefined,
+    };
+    const openCachedArticle = vi.fn(async () => undefined);
+
+    mounted = mount(ArticleList, {
+      target: env.container,
+      context: new Map<unknown, unknown>([
+        [SHORTCUT_SHELL_CONTEXT_KEY, shortcutShell],
+        ['openCachedArticle', openCachedArticle],
+      ]),
+      props: {
+        articles: [
+          {
+            id: 'art-tab-reader',
+            url: 'https://publisher.example.com/deep-dive',
+            title: 'Deep Dive Story',
+            feed_title: 'Kernel Notes',
+            feed_open_mode: 'tab',
+            read: false,
+            saved: false,
+            hidden: false,
+          },
+        ],
+        showInfiniteScroll: false,
+      },
+    });
+    flushSync();
+
+    const cardLink = env.container.querySelector(
+      '#article-art-tab-reader a.article-card-link',
+    ) as HTMLAnchorElement;
+    cardLink.focus();
+    cardLink.dispatchEvent(new env.window.Event('focusin', { bubbles: true }));
+    flushSync();
+
+    // 1. Pressing `b` dispatches synthetic Ctrl+click on a temporary _blank anchor; when cancelled, falls back to window.open
+    let syntheticAnchorClicks = 0;
+    const cancelSyntheticClick = (ev: Event) => {
+      const target = ev.target as Element | null;
+      if (
+        target?.tagName?.toLowerCase() === 'a' &&
+        !target.classList.contains('article-card-link')
+      ) {
+        syntheticAnchorClicks += 1;
+        ev.preventDefault();
+      }
+    };
+    env.document.body.addEventListener('click', cancelSyntheticClick);
+    try {
+      const handled = registeredShortcut?.({
+        key: 'b',
+        shiftKey: false,
+        ctrlKey: false,
+        metaKey: false,
+        altKey: false,
+        repeat: false,
+        isComposing: false,
+        defaultPrevented: false,
+        target: cardLink,
+        preventDefault: vi.fn(),
+      });
+      expect(handled).toBe(true);
+      expect(syntheticAnchorClicks).toBe(1);
+      expect(windowOpenMock).toHaveBeenCalledWith(
+        'https://publisher.example.com/deep-dive',
+        '_blank',
+        'noopener,noreferrer',
+      );
+      await vi.waitFor(() => {
+        expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledTimes(1);
+      });
+    } finally {
+      env.document.body.removeEventListener('click', cancelSyntheticClick);
+    }
+
+    // 2. Overflow menu `Open in reader`: modified click writes queue and falls back to normal <a href> new-tab navigation
+    const details = env.container.querySelector(
+      '#article-art-tab-reader [data-article-overflow]',
+    ) as HTMLDetailsElement;
+    details.open = true;
+    details.dispatchEvent(new env.window.Event('toggle'));
+    flushSync();
+
+    const readerOverflowLink = details.querySelector(
+      'a[aria-label="Open in reader Deep Dive Story"]',
+    ) as HTMLAnchorElement;
+    expect(readerOverflowLink).toBeTruthy();
+    expect(readerOverflowLink.getAttribute('href')).toContain(
+      '/articles/art-tab-reader?mode=app',
+    );
+
+    const modifiedReaderClick = dispatchPointerMouseEvent(
+      env,
+      readerOverflowLink,
+      'click',
+      { button: 0, ctrlKey: true },
+    );
+    expect(modifiedReaderClick.defaultPrevented).toBe(false);
+    expect(details.open).toBe(false);
+    expect(navMocks.goto).not.toHaveBeenCalled();
+    expect(sessionStorageMock.getItem(READER_QUEUE_STORAGE_KEY)).toContain(
+      'art-tab-reader',
+    );
+
+    // 3. Unmodified primary click on `Open in reader` routes through openArticle({ modeOverride: 'app' }),
+    //    and if goto rejects (e.g. sudden offline drop), falls back to openCachedArticle modal + enqueues open
+    details.open = true;
+    details.dispatchEvent(new env.window.Event('toggle'));
+    flushSync();
+    navMocks.goto.mockRejectedValueOnce(new Error('Offline navigation failed'));
+
+    const normalReaderClick = dispatchPointerMouseEvent(
+      env,
+      readerOverflowLink,
+      'click',
+      { button: 0 },
+    );
+    expect(normalReaderClick.defaultPrevented).toBe(true);
+    expect(details.open).toBe(false);
+    await tick();
+    await vi.waitFor(() => {
+      expect(navMocks.goto).toHaveBeenCalledWith(
+        expect.stringContaining('/articles/art-tab-reader?mode=app'),
+      );
+      expect(openCachedArticle).toHaveBeenCalledTimes(1);
+      expect(offlineMocks.enqueueOfflineMutation).toHaveBeenCalledWith(
+        'admin',
+        expect.objectContaining({
+          articleId: 'art-tab-reader',
+          type: 'open',
+          hideOnOpen: false,
+        }),
+      );
+    });
+  });
+});

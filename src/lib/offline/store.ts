@@ -1,3 +1,4 @@
+import { normalizeCategoryKey } from '#lib/category.ts';
 import {
   clearOfflineStores,
   getAllRecords,
@@ -9,14 +10,21 @@ import {
   scopedKey,
 } from './db';
 import {
+  clearOnlineSaves,
+  clearSettledOnlineSave,
+  getProtectedOnlineSaveKeys,
+} from './online-saves';
+import {
   applyMutationToArticle,
+  DEFAULT_OFFLINE_GLOBAL_SETTINGS,
   hasSyntheticOfflineFallback,
   isValidOfflineHideReason,
   matchesOfflineVisibility,
   mutationDedupeKey,
+  parseStoredHideOnOpen,
   resolveOfflineHideReason,
 } from './state';
-import { normalizeCategoryKey } from '#lib/category.ts';
+import { clearReaderSessionState } from '#lib/reader-queue.ts';
 import {
   inferDigestSynthesisStatus,
   WEEKLY_DIGEST_LIMIT,
@@ -33,6 +41,7 @@ import {
   type OfflineArticle,
   type OfflineArticleSort,
   type OfflineDigest,
+  type OfflineGlobalSettings,
   type OfflineHideReason,
   type OfflineJsonValue,
   type OfflineLibrarySnapshot,
@@ -47,8 +56,15 @@ const LAYOUT_SUMMARY_KEY_PREFIX = 'layout-feed-summary:';
 const READING_PROGRESS_STORAGE_KEY = 'feed-me-maybe:reading-progress';
 const SIDEBAR_OPEN_CATEGORIES_STORAGE_KEY =
   'feed-me-maybe:sidebar-open-categories';
-const READER_QUEUE_STORAGE_KEY = 'feed-me-maybe:reader-queue';
-const ARTICLE_LIST_SCROLL_KEY_PREFIX = 'feed-me-maybe:article-list-scroll:';
+const cachedGlobalSettingsByScope = new Map<string, OfflineGlobalSettings>();
+
+function hideOnOpenMetaKey(scope: string): string {
+  return `hide-on-open:${scope}`;
+}
+
+function articleOpenModeMetaKey(scope: string): string {
+  return `article-open-mode:${scope}`;
+}
 
 export const IMMUTABLE_CHUNKS_CACHE_NAME = 'feed-me-maybe-immutable-chunks-v1';
 export const OFFLINE_ARTICLES_CHANGED_EVENT =
@@ -217,20 +233,7 @@ function removeReaderWebStorageEntries(): void {
   }
 
   try {
-    const sessionStore = host.sessionStorage;
-    if (sessionStore) {
-      sessionStore.removeItem(READER_QUEUE_STORAGE_KEY);
-      const keysToRemove: string[] = [];
-      for (let index = 0; index < sessionStore.length; index += 1) {
-        const key = sessionStore.key(index);
-        if (key?.startsWith(ARTICLE_LIST_SCROLL_KEY_PREFIX)) {
-          keysToRemove.push(key);
-        }
-      }
-      for (const key of keysToRemove) {
-        sessionStore.removeItem(key);
-      }
-    }
+    clearReaderSessionState(host.sessionStorage ?? null);
   } catch {
     // Ignore storage access errors in restricted contexts.
   }
@@ -302,6 +305,8 @@ async function activateOfflineUserInternal(
   if (previousScope !== undefined && previousScope !== scope) {
     clearGeneration += 1;
     activeGeneration = clearGeneration;
+    cachedGlobalSettingsByScope.clear();
+    clearOnlineSaves();
     try {
       await clearOfflineStores();
     } finally {
@@ -323,6 +328,77 @@ async function activateOfflineUserInternal(
     await putMetaValue('cache-version', OFFLINE_CACHE_VERSION);
   }
   return scope;
+}
+
+async function getOfflineGlobalSettingsInternal(
+  scope: string,
+): Promise<OfflineGlobalSettings> {
+  const [rawHideOnOpen, rawOpenMode] = await Promise.all([
+    getMetaValue(hideOnOpenMetaKey(scope)),
+    getMetaValue(articleOpenModeMetaKey(scope)),
+  ]);
+  const cached = cachedGlobalSettingsByScope.get(scope);
+  const resolved: OfflineGlobalSettings = {
+    articleOpenMode:
+      typeof rawOpenMode === 'string' && rawOpenMode
+        ? rawOpenMode
+        : (cached?.articleOpenMode ??
+          DEFAULT_OFFLINE_GLOBAL_SETTINGS.articleOpenMode),
+    hideOnOpen:
+      rawHideOnOpen !== undefined
+        ? parseStoredHideOnOpen(rawHideOnOpen)
+        : (cached?.hideOnOpen ?? DEFAULT_OFFLINE_GLOBAL_SETTINGS.hideOnOpen),
+  };
+  cachedGlobalSettingsByScope.set(scope, resolved);
+  return resolved;
+}
+
+export async function getOfflineGlobalSettings(
+  userScope: string,
+): Promise<OfflineGlobalSettings> {
+  const scope = normalizeOfflineScope(userScope);
+  return getOfflineGlobalSettingsInternal(scope);
+}
+
+export function getCachedOfflineGlobalSettings(
+  userScope: string,
+): OfflineGlobalSettings | undefined {
+  try {
+    return cachedGlobalSettingsByScope.get(normalizeOfflineScope(userScope));
+  } catch {
+    return undefined;
+  }
+}
+
+export async function persistOfflineGlobalSettings(
+  userScope: string,
+  settings: Partial<OfflineGlobalSettings>,
+): Promise<OfflineGlobalSettings> {
+  const generation = clearGeneration;
+  return serialize(async () => {
+    const scope = await resolveWritableScopeInternal(userScope, generation);
+    if (!scope || generation !== clearGeneration) {
+      return DEFAULT_OFFLINE_GLOBAL_SETTINGS;
+    }
+    const current = await getOfflineGlobalSettingsInternal(scope);
+    const next: OfflineGlobalSettings = {
+      articleOpenMode:
+        typeof settings.articleOpenMode === 'string' && settings.articleOpenMode
+          ? settings.articleOpenMode
+          : current.articleOpenMode,
+      hideOnOpen:
+        typeof settings.hideOnOpen === 'boolean'
+          ? settings.hideOnOpen
+          : current.hideOnOpen,
+    };
+    cachedGlobalSettingsByScope.set(scope, next);
+    await putMetaValue(
+      hideOnOpenMetaKey(scope),
+      next.hideOnOpen ? 'true' : 'false',
+    );
+    await putMetaValue(articleOpenModeMetaKey(scope), next.articleOpenMode);
+    return next;
+  });
 }
 
 export async function activateOfflineUser(userScope: string): Promise<string> {
@@ -638,7 +714,7 @@ function hasCachedArticleChanged(
     Boolean(previous.hidden) !== Boolean(next.hidden) ||
     Boolean(previous.hide_on_open) !== Boolean(next.hide_on_open) ||
     Boolean(previous.history_cached) !== Boolean(next.history_cached) ||
-    Boolean(previous.rejected) !== Boolean(next.rejected) ||
+    (previous.rejected ?? null) !== (next.rejected ?? null) ||
     Boolean(previous.thumbs_up) !== Boolean(next.thumbs_up) ||
     (previous.boosted ?? null) !== (next.boosted ?? null) ||
     Boolean(previous.thumbs_down) !== Boolean(next.thumbs_down) ||
@@ -704,6 +780,9 @@ function normalizeArticleFlags<T extends OfflineArticle>(article: T): T {
       : {}),
     ...(article.history_cached !== undefined && article.history_cached !== null
       ? { history_cached: Boolean(article.history_cached) }
+      : {}),
+    ...(article.boosted !== undefined && article.boosted !== null
+      ? { boosted: Boolean(article.boosted) }
       : {}),
     ...(article.rejected !== undefined && article.rejected !== null
       ? { rejected }
@@ -787,6 +866,14 @@ function isActiveOutboxMutation(mutation: OfflineMutation): boolean {
   );
 }
 
+function isRetainedMissingSave(mutation: OfflineMutation): boolean {
+  return (
+    mutation.type === 'save' &&
+    (mutation.state === 'pending' || mutation.state === 'blocked') &&
+    mutation.blockedStatus === 404
+  );
+}
+
 function buildActiveMutationsByArticleId(
   scope: string,
   mutations: OfflineMutation[],
@@ -795,7 +882,8 @@ function buildActiveMutationsByArticleId(
   const active = mutations
     .filter(
       (mutation) =>
-        mutation.scope === scope && isActiveOutboxMutation(mutation),
+        mutation.scope === scope &&
+        (isActiveOutboxMutation(mutation) || isRetainedMissingSave(mutation)),
     )
     .sort((a, b) => a.sequence - b.sequence);
   for (const mutation of active) {
@@ -812,13 +900,18 @@ function buildActiveMutationsByArticleId(
 function applyPendingIntentFromIndex<T extends OfflineArticle>(
   article: T,
   activeByArticleId: ReadonlyMap<string, readonly OfflineMutation[]>,
+  defaultHideOnOpen = DEFAULT_OFFLINE_GLOBAL_SETTINGS.hideOnOpen,
 ): T {
   const articleMutations = activeByArticleId.get(article.id);
   if (!articleMutations || articleMutations.length === 0) {
     return article;
   }
   return articleMutations.reduce(
-    (current, mutation) => applyMutationToArticle(current, mutation.type) as T,
+    (current, mutation) =>
+      applyMutationToArticle(current, mutation.type, {
+        hideOnOpen: mutation.hideOnOpen ?? defaultHideOnOpen,
+        timestamp: mutation.queuedAt,
+      }) as T,
     article,
   );
 }
@@ -874,17 +967,30 @@ function trimArticles(
   protectedSavedKeys: Set<string> = new Set(),
   pendingArticleKeys: Set<string> = new Set(),
   pendingVisibleKeys: Set<string> = pendingArticleKeys,
+  transientOnlineSaveKeys: ReadonlySet<string> = new Set(),
 ): CachedArticle[] {
   const savedArticles = records
     .filter((article) => article.saved === true)
     .sort(sortSavedArticles);
+  const transientOnlineSaved = savedArticles.filter(
+    (article) =>
+      transientOnlineSaveKeys.has(article.key) &&
+      protectedSavedKeys.has(article.key),
+  );
+  const transientKeySet = new Set(
+    transientOnlineSaved.map((article) => article.key),
+  );
   const protectedSaved = savedArticles
-    .filter((article) => protectedSavedKeys.has(article.key))
+    .filter(
+      (article) =>
+        protectedSavedKeys.has(article.key) &&
+        !transientKeySet.has(article.key),
+    )
     .slice(0, limits.savedArticles);
   const otherSaved = savedArticles
     .filter((article) => !protectedSavedKeys.has(article.key))
     .slice(0, Math.max(0, limits.savedArticles - protectedSaved.length));
-  const saved = [...protectedSaved, ...otherSaved];
+  const saved = [...transientOnlineSaved, ...protectedSaved, ...otherSaved];
   const nonSaved = records.filter((article) => article.saved !== true);
   const historyPool = nonSaved
     .filter(
@@ -941,7 +1047,8 @@ function getPendingSaveArticleIds(
     .filter(
       (candidate) =>
         candidate.scope === scope &&
-        isActiveOutboxMutation(candidate) &&
+        (isActiveOutboxMutation(candidate) ||
+          isRetainedMissingSave(candidate)) &&
         (candidate.type === 'save' || candidate.type === 'unsave'),
     )
     .sort((a, b) => a.sequence - b.sequence)) {
@@ -973,7 +1080,8 @@ function getPendingArticleKeys(
     mutations
       .filter(
         (mutation) =>
-          mutation.scope === scope && isActiveOutboxMutation(mutation),
+          mutation.scope === scope &&
+          (isActiveOutboxMutation(mutation) || isRetainedMissingSave(mutation)),
       )
       .map((mutation) => scopedKey(scope, mutation.articleId)),
   );
@@ -1005,7 +1113,8 @@ function getFailedSaveArticleIds(
         (mutation) =>
           mutation.scope === scope &&
           mutation.type === 'save' &&
-          !isActiveOutboxMutation(mutation),
+          !isActiveOutboxMutation(mutation) &&
+          !isRetainedMissingSave(mutation),
       )
       .map((mutation) => mutation.articleId),
   );
@@ -1016,14 +1125,40 @@ function getProtectedSavedKeys(
   activeByArticleId: ReadonlyMap<string, readonly OfflineMutation[]>,
   pendingSaveKeys: Set<string>,
   failedSaveIds: ReadonlySet<string> = new Set(),
+  onlineSaveKeys?: ReadonlySet<string>,
+  defaultHideOnOpen = DEFAULT_OFFLINE_GLOBAL_SETTINGS.hideOnOpen,
 ): Set<string> {
   const protectedKeys = new Set(pendingSaveKeys);
+  if (onlineSaveKeys) {
+    const existingByKey = new Map(
+      existing.map((article) => [article.key, article]),
+    );
+    for (const key of onlineSaveKeys) {
+      const existingArticle = existingByKey.get(key);
+      if (existingArticle) {
+        const resolved = applyPendingIntentFromIndex(
+          { ...existingArticle, saved: true },
+          activeByArticleId,
+          defaultHideOnOpen,
+        );
+        if (resolved.saved === true) {
+          protectedKeys.add(key);
+        }
+      } else {
+        protectedKeys.add(key);
+      }
+    }
+  }
   for (const article of existing) {
     if (article.local_only !== true) continue;
     if (failedSaveIds.has(article.id) && !pendingSaveKeys.has(article.key)) {
       continue;
     }
-    const resolved = applyPendingIntentFromIndex(article, activeByArticleId);
+    const resolved = applyPendingIntentFromIndex(
+      article,
+      activeByArticleId,
+      defaultHideOnOpen,
+    );
     if (resolved.saved === true) {
       protectedKeys.add(article.key);
     }
@@ -1035,11 +1170,14 @@ export async function getProtectedSavedState(
   userScope: string,
 ): Promise<ProtectedSavedState> {
   const scope = normalizeOfflineScope(userScope);
+  const { hideOnOpen: defaultHideOnOpen } =
+    await getOfflineGlobalSettingsInternal(scope);
   const existing = await getScopedArticles(scope);
   const pending = await getAllRecords<OfflineMutation>('outbox');
   const activeByArticleId = buildActiveMutationsByArticleId(scope, pending);
   const pendingSaveIds = getPendingSaveArticleIds(scope, pending);
   const failedSaveIds = getFailedSaveArticleIds(scope, pending);
+  const onlineSaveKeys = getProtectedOnlineSaveKeys(scope);
   const unsavedIds = new Set<string>();
   for (const [articleId, mutations] of activeByArticleId) {
     const lastSaveGroup = [...mutations]
@@ -1052,12 +1190,17 @@ export async function getProtectedSavedState(
   const protectedIds = new Set<string>(pendingSaveIds);
   const protectedArticles: CachedArticle[] = [];
   for (const article of existing) {
-    const resolved = applyPendingIntentFromIndex(article, activeByArticleId);
+    const isOnlineSaved = onlineSaveKeys.has(article.key);
+    const resolved = applyPendingIntentFromIndex(
+      isOnlineSaved ? { ...article, saved: true } : article,
+      activeByArticleId,
+      defaultHideOnOpen,
+    );
     const isProtectedLocal =
       article.local_only === true && !failedSaveIds.has(article.id);
     if (
       resolved.saved === true &&
-      (pendingSaveIds.has(article.id) || isProtectedLocal) &&
+      (pendingSaveIds.has(article.id) || isProtectedLocal || isOnlineSaved) &&
       !unsavedIds.has(article.id)
     ) {
       protectedIds.add(article.id);
@@ -1436,12 +1579,13 @@ async function wakeRegeneratedSaves(
     if (
       mutation.scope === scope &&
       mutation.type === 'save' &&
-      mutation.state === 'pending' &&
+      (mutation.state === 'pending' || mutation.state === 'blocked') &&
       mutation.blockedStatus === 404 &&
       incomingIds.has(mutation.articleId)
     ) {
       const updated: OfflineMutation = {
         ...mutation,
+        state: 'pending',
         attempts: 0,
         blockedStatus: undefined,
         nextAttemptAt: timestamp,
@@ -1469,6 +1613,8 @@ export async function cacheArticles(
     const timestamp = now();
     const scope = await resolveWritableScopeInternal(userScope, generation);
     if (!scope || generation !== clearGeneration) return;
+    const { hideOnOpen: defaultHideOnOpen } =
+      await getOfflineGlobalSettingsInternal(scope);
     const existing = await getScopedArticles(scope);
     const pending = await getAllRecords<OfflineMutation>('outbox');
     if (generation !== clearGeneration) return;
@@ -1486,11 +1632,14 @@ export async function cacheArticles(
     const activeByArticleId = buildActiveMutationsByArticleId(scope, pending);
     const pendingSaveKeys = getPendingSaveKeys(scope, pending);
     const failedSaveIds = getFailedSaveArticleIds(scope, pending);
+    const onlineSaveKeys = getProtectedOnlineSaveKeys(scope);
     const protectedSavedKeys = getProtectedSavedKeys(
       existing,
       activeByArticleId,
       pendingSaveKeys,
       failedSaveIds,
+      onlineSaveKeys,
+      defaultHideOnOpen,
     );
     const merged = new Map(existing.map((article) => [article.key, article]));
     for (const article of articles) {
@@ -1508,6 +1657,7 @@ export async function cacheArticles(
               : {}),
           }),
           activeByArticleId,
+          defaultHideOnOpen,
         );
         merged.set(
           key,
@@ -1521,6 +1671,11 @@ export async function cacheArticles(
       protectedSavedKeys,
       getPendingArticleKeys(scope, pending),
       getPendingVisibleArticleKeys(scope, pending),
+      new Set(
+        [...onlineSaveKeys].filter(
+          (key) => !pendingSaveKeys.has(key) && !merged.get(key)?.local_only,
+        ),
+      ),
     );
     if (generation !== clearGeneration) return;
     await commitArticleChanges(existing, kept);
@@ -1563,6 +1718,8 @@ export async function cacheSavedArticles(
     const timestamp = now();
     const scope = await resolveWritableScopeInternal(userScope, generation);
     if (!scope || generation !== clearGeneration) return;
+    const { hideOnOpen: defaultHideOnOpen } =
+      await getOfflineGlobalSettingsInternal(scope);
 
     const normalizedLimits = normalizeLimits(options);
     const watermarkEval = await evaluateServerWatermark(
@@ -1630,11 +1787,19 @@ export async function cacheSavedArticles(
       requeued || woken
         ? buildActiveMutationsByArticleId(scope, pending)
         : initialActiveByArticleId;
+    const onlineSaveKeys = getProtectedOnlineSaveKeys(scope, {
+      snapshotRevision: options.snapshotRevision,
+      snapshotAt: options.snapshotAt,
+      incomingIds,
+    });
+    const currentPendingSaveKeys = getPendingSaveKeys(scope, pending);
     const protectedSavedKeys = getProtectedSavedKeys(
       existing,
       activeByArticleId,
-      pendingSaveKeys,
-      failedSaveIds,
+      currentPendingSaveKeys,
+      getFailedSaveArticleIds(scope, pending),
+      onlineSaveKeys,
+      defaultHideOnOpen,
     );
 
     const retained = existing
@@ -1642,9 +1807,13 @@ export async function cacheSavedArticles(
         const resolved = applyPendingIntentFromIndex(
           article,
           activeByArticleId,
+          defaultHideOnOpen,
         );
         const isUnconfirmedSave =
-          resolved.saved === true && !incomingIds.has(article.id);
+          resolved.saved === true &&
+          !incomingIds.has(article.id) &&
+          (article.local_only === true ||
+            currentPendingSaveKeys.has(article.key));
         return makeCachedArticle(
           scope,
           {
@@ -1684,6 +1853,7 @@ export async function cacheSavedArticles(
             : {}),
         }),
         activeByArticleId,
+        defaultHideOnOpen,
       );
       return makeCachedArticle(scope, withLocalIntent, previous, timestamp);
     });
@@ -1694,6 +1864,12 @@ export async function cacheSavedArticles(
       protectedSavedKeys,
       getPendingArticleKeys(scope, pending),
       getPendingVisibleArticleKeys(scope, pending),
+      new Set(
+        [...onlineSaveKeys].filter(
+          (key) =>
+            !currentPendingSaveKeys.has(key) && !merged.get(key)?.local_only,
+        ),
+      ),
     );
     if (generation !== clearGeneration) return;
     await commitArticleChanges(existing, kept);
@@ -1706,7 +1882,7 @@ export async function getCachedArticles(
   options: GetCachedArticlesOptions = {},
 ): Promise<CachedArticle[]> {
   const scope = normalizeOfflineScope(userScope);
-  const category = normalizeCategoryKey(options.category);
+  const categoryKey = normalizeCategoryKey(options.category);
   const sort = options.sort ?? 'ranked';
   const articles = (await getScopedArticles(scope))
     .filter((article) => {
@@ -1720,13 +1896,13 @@ export async function getCachedArticles(
       }
       if (options.unreadOnly && article.read === true) return false;
       if (options.feedId && article.feed_id !== options.feedId) return false;
-      if (category) {
-        const articleCategory =
+      if (categoryKey) {
+        const articleCategoryKey =
           normalizeCategoryKey(article.feed_category) ||
           (article.feed_id
             ? normalizeCategoryKey(options.feedCategoryById?.[article.feed_id])
             : '');
-        if (articleCategory !== category) return false;
+        if (articleCategoryKey !== categoryKey) return false;
       }
       return true;
     })
@@ -1755,9 +1931,12 @@ export async function reconcileArticlesWithOfflineState<
     includeRetainedSaved?: boolean;
     isFullSavedSnapshot?: boolean;
     snapshotAt?: number | null;
+    snapshotRevision?: number;
   } = {},
 ): Promise<T[]> {
   const scope = normalizeOfflineScope(userScope);
+  const { hideOnOpen: defaultHideOnOpen } =
+    await getOfflineGlobalSettingsInternal(scope);
   const cachedArticles = await getScopedArticles(scope);
   const pending = (await getAllRecords<OfflineMutation>('outbox')).filter(
     (mutation) => mutation.scope === scope,
@@ -1769,6 +1948,11 @@ export async function reconcileArticlesWithOfflineState<
   const serverIds = new Set(
     articles.filter((item) => !item.local_only).map((item) => item.id),
   );
+  const onlineSaveKeys = getProtectedOnlineSaveKeys(scope, {
+    snapshotRevision: options.snapshotRevision,
+    snapshotAt: options.snapshotAt ?? undefined,
+    incomingIds: serverIds,
+  });
 
   const reconciled: T[] = [];
   const seenIds = new Set<string>();
@@ -1791,6 +1975,7 @@ export async function reconcileArticlesWithOfflineState<
         }),
       ),
       activeByArticleId,
+      defaultHideOnOpen,
     ) as unknown as T;
     if (options.savedOnly && !resolved.saved) continue;
     if (options.unreadOnly && Boolean(resolved.read)) continue;
@@ -1802,21 +1987,33 @@ export async function reconcileArticlesWithOfflineState<
   if (options.includeRetainedSaved) {
     const retained = cachedArticles
       .sort(sortSavedArticles)
-      .map((item) => ({
-        original: item,
-        resolved: applyPendingIntentFromIndex(item, activeByArticleId),
-      }))
+      .map((item) => {
+        const isOnlineSaved = onlineSaveKeys.has(item.key);
+        return {
+          original: item,
+          isOnlineSaved,
+          resolved: applyPendingIntentFromIndex(
+            isOnlineSaved ? { ...item, saved: true } : item,
+            activeByArticleId,
+            defaultHideOnOpen,
+          ),
+        };
+      })
       .filter(
-        ({ original, resolved }) =>
+        ({ original, isOnlineSaved, resolved }) =>
           resolved.saved === true &&
           !serverIds.has(resolved.id) &&
           !seenIds.has(resolved.id) &&
           !(
-            failedSaveIds.has(resolved.id) && !pendingSaveIds.has(resolved.id)
+            failedSaveIds.has(resolved.id) &&
+            !pendingSaveIds.has(resolved.id) &&
+            !isOnlineSaved
           ) &&
           (options.isFullSavedSnapshot
             ? true
-            : Boolean(original.local_only) || pendingSaveIds.has(resolved.id)),
+            : Boolean(original.local_only) ||
+              pendingSaveIds.has(resolved.id) ||
+              isOnlineSaved),
       )
       .map(
         ({ resolved }) => ({ ...resolved, local_only: true }) as unknown as T,
@@ -1830,7 +2027,6 @@ export async function reconcileArticlesWithOfflineState<
 
   return reconciled;
 }
-
 export async function cacheHistoryArticles(
   userScope: string,
   articles: OfflineArticle[],
@@ -2674,6 +2870,8 @@ export async function cacheOfflineSnapshot(
     const timestamp = now();
     const scope = await resolveWritableScopeInternal(userScope, generation);
     if (!scope || generation !== clearGeneration) return;
+    const { hideOnOpen: defaultHideOnOpen } =
+      await getOfflineGlobalSettingsInternal(scope);
 
     const normalizedLimits = normalizeLimits(limits);
     const watermarkEval = await evaluateServerWatermark(
@@ -2769,15 +2967,63 @@ export async function cacheOfflineSnapshot(
         .map((article) => article.id)
         .filter(Boolean),
     );
+    const rawIncomingIds = new Set(
+      [
+        ...(snapshot.articles ?? []),
+        ...(snapshot.recoveryArticles ?? []),
+        ...(snapshot.savedArticles ?? []),
+        ...(snapshot.historyArticles ?? []),
+      ]
+        .map((article) => article.id)
+        .filter(Boolean),
+    );
+    const woken = await wakeRegeneratedSaves(
+      scope,
+      pending,
+      rawIncomingIds,
+      generation,
+    );
+    shouldReplay = requeued || woken;
+
+    const activeByArticleId =
+      requeued || woken
+        ? buildActiveMutationsByArticleId(scope, pending)
+        : initialActiveByArticleId;
+    const onlineSaveKeys = getProtectedOnlineSaveKeys(scope, {
+      snapshotRevision: snapshot.serverRevision,
+      snapshotAt: snapshot.snapshotAt,
+      incomingIds: serverSavedIds,
+    });
+    const currentPendingSaveKeys = getPendingSaveKeys(scope, pending);
+    const protectedSavedKeys = getProtectedSavedKeys(
+      existing,
+      activeByArticleId,
+      currentPendingSaveKeys,
+      getFailedSaveArticleIds(scope, pending),
+      onlineSaveKeys,
+      defaultHideOnOpen,
+    );
+    const pendingArticleKeys = getPendingArticleKeys(scope, pending);
+
     const incomingArticles = [
       ...(snapshot.articles ?? []).map((article) =>
         savedSnapshotIds && article.saved === undefined
-          ? { ...article, saved: savedSnapshotIds.has(article.id) }
+          ? {
+              ...article,
+              saved:
+                savedSnapshotIds.has(article.id) ||
+                protectedSavedKeys.has(scopedKey(scope, article.id)),
+            }
           : article,
       ),
       ...(snapshot.recoveryArticles ?? []).map((article) =>
         savedSnapshotIds && article.saved === undefined
-          ? { ...article, saved: savedSnapshotIds.has(article.id) }
+          ? {
+              ...article,
+              saved:
+                savedSnapshotIds.has(article.id) ||
+                protectedSavedKeys.has(scopedKey(scope, article.id)),
+            }
           : article,
       ),
       ...(snapshot.savedArticles ?? []).map((article) => ({
@@ -2790,28 +3036,6 @@ export async function cacheOfflineSnapshot(
         history_cached: true,
       })),
     ];
-    const incomingIds = new Set(
-      incomingArticles.map((article) => article.id).filter(Boolean),
-    );
-    const woken = await wakeRegeneratedSaves(
-      scope,
-      pending,
-      incomingIds,
-      generation,
-    );
-    shouldReplay = requeued || woken;
-
-    const activeByArticleId =
-      requeued || woken
-        ? buildActiveMutationsByArticleId(scope, pending)
-        : initialActiveByArticleId;
-    const protectedSavedKeys = getProtectedSavedKeys(
-      existing,
-      activeByArticleId,
-      pendingSaveKeys,
-      failedSaveIds,
-    );
-    const pendingArticleKeys = getPendingArticleKeys(scope, pending);
 
     for (const article of incomingArticles) {
       if (!article.id) continue;
@@ -2840,6 +3064,7 @@ export async function cacheOfflineSnapshot(
             : {}),
         }),
         activeByArticleId,
+        defaultHideOnOpen,
       );
       if (
         withLocalIntent.saved !== true &&
@@ -2863,6 +3088,7 @@ export async function cacheOfflineSnapshot(
       const resolvedPrevious = applyPendingIntentFromIndex(
         previous,
         activeByArticleId,
+        defaultHideOnOpen,
       );
       const isProtectedSaved = protectedSavedKeys.has(previous.key);
       const preserveExistingSavedWhenOmitted =
@@ -2883,6 +3109,7 @@ export async function cacheOfflineSnapshot(
               : { syncedServerStateAt: null }),
           },
           activeByArticleId,
+          defaultHideOnOpen,
         );
         reconciled.set(
           previous.key,
@@ -2891,7 +3118,9 @@ export async function cacheOfflineSnapshot(
             {
               ...withLocalIntent,
               local_only: hasAuthoritativeSavedList
-                ? withLocalIntent.saved === true
+                ? withLocalIntent.saved === true &&
+                  (Boolean(previous.local_only) ||
+                    currentPendingSaveKeys.has(previous.key))
                 : Boolean(previous.local_only),
             },
             previous,
@@ -2918,6 +3147,13 @@ export async function cacheOfflineSnapshot(
       protectedSavedKeys,
       pendingArticleKeys,
       getPendingVisibleArticleKeys(scope, pending),
+      new Set(
+        [...onlineSaveKeys].filter(
+          (key) =>
+            !currentPendingSaveKeys.has(key) &&
+            !reconciled.get(key)?.local_only,
+        ),
+      ),
     );
     if (generation !== clearGeneration) return;
     await commitArticleChanges(existing, kept);
@@ -3529,6 +3765,8 @@ async function reconcileCachedFeedMap(
     const scope = await resolveWritableScopeInternal(userScope, generation);
     if (!scope || generation !== clearGeneration) return;
     const timestamp = now();
+    const { hideOnOpen: defaultHideOnOpen } =
+      await getOfflineGlobalSettingsInternal(scope);
     const existing = await getScopedArticles(scope);
     const pending = await getAllRecords<OfflineMutation>('outbox');
     if (generation !== clearGeneration) return;
@@ -3538,6 +3776,8 @@ async function reconcileCachedFeedMap(
       activeByArticleId,
       getPendingSaveKeys(scope, pending),
       getFailedSaveArticleIds(scope, pending),
+      getProtectedOnlineSaveKeys(scope),
+      defaultHideOnOpen,
     );
     const updated: CachedArticle[] = [];
     let hasExplicitDeletedArticleIds = false;
@@ -3567,7 +3807,11 @@ async function reconcileCachedFeedMap(
         }
         continue;
       }
-      const resolved = applyPendingIntentFromIndex(article, activeByArticleId);
+      const resolved = applyPendingIntentFromIndex(
+        article,
+        activeByArticleId,
+        defaultHideOnOpen,
+      );
       const isSavedOrProtected =
         resolved.saved === true || protectedSavedKeys.has(article.key);
       if (action.type === 'clear') {
@@ -3818,6 +4062,7 @@ export async function refreshOfflineArticleBodies(
     articles?: unknown;
     savedArticles?: unknown;
     historyArticles?: unknown;
+    serverRevision?: unknown;
     recoveryArticles?: unknown;
     offlineFallback?: unknown;
     sessionId?: unknown;
@@ -3834,6 +4079,12 @@ export async function refreshOfflineArticleBodies(
   ) {
     return false;
   }
+  const serverRevision =
+    typeof snapshot.serverRevision === 'number' &&
+    Number.isSafeInteger(snapshot.serverRevision) &&
+    snapshot.serverRevision >= 0
+      ? snapshot.serverRevision
+      : undefined;
 
   const scopeAfterFetch = await resolveWritableScope(
     normalizedScope,
@@ -3843,6 +4094,9 @@ export async function refreshOfflineArticleBodies(
 
   const unreadArticles = snapshot.articles.filter(isOfflineArticle);
   const savedArticles = snapshot.savedArticles.filter(isOfflineArticle);
+  const historyArticles = Array.isArray(snapshot.historyArticles)
+    ? snapshot.historyArticles.filter(isOfflineArticle)
+    : [];
   const recoveryArticles = Array.isArray(snapshot.recoveryArticles)
     ? snapshot.recoveryArticles.filter(isOfflineArticle)
     : undefined;
@@ -3856,7 +4110,12 @@ export async function refreshOfflineArticleBodies(
     reconcileIds.push(id);
   };
 
-  for (const list of [unreadArticles, savedArticles, recoveryArticles ?? []]) {
+  for (const list of [
+    unreadArticles,
+    savedArticles,
+    historyArticles,
+    recoveryArticles ?? [],
+  ]) {
     for (const item of list) {
       snapshotIds.add(item.id);
       if (item.body_origin === 'crawled' && !item.content) {
@@ -3937,6 +4196,11 @@ export async function refreshOfflineArticleBodies(
             savedArticles.length,
             ...backfillList(savedArticles),
           );
+          historyArticles.splice(
+            0,
+            historyArticles.length,
+            ...backfillList(historyArticles),
+          );
           if (recoveryArticles) {
             recoveryArticles.splice(
               0,
@@ -3968,9 +4232,8 @@ export async function refreshOfflineArticleBodies(
     {
       articles: [...unreadArticles, ...reconciledReadArticles],
       savedArticles,
-      historyArticles: Array.isArray(snapshot.historyArticles)
-        ? snapshot.historyArticles.filter(isOfflineArticle)
-        : [],
+      historyArticles,
+      serverRevision,
       digests: Array.isArray(snapshot.digests)
         ? snapshot.digests.filter(isOfflineDigest)
         : [],
@@ -4059,7 +4322,12 @@ export function scheduleOfflineArticleBodyRefresh(
 
 export async function applyMutationsToCachedArticles(
   userScope: string,
-  mutations: ReadonlyArray<{ articleId: string; type: OfflineMutationType }>,
+  mutations: ReadonlyArray<{
+    articleId: string;
+    type: OfflineMutationType;
+    hideOnOpen?: boolean;
+    fallbackArticle?: OfflineArticle;
+  }>,
   expectedGeneration = clearGeneration,
 ): Promise<void> {
   if (
@@ -4073,6 +4341,12 @@ export async function applyMutationsToCachedArticles(
   return serialize(async () => {
     const scope = await resolveWritableScopeInternal(userScope, generation);
     if (!scope || generation !== clearGeneration) return;
+    const needsDefaultHideOnOpen = mutations.some(
+      (item) => item.type === 'open' && item.hideOnOpen === undefined,
+    );
+    const defaultHideOnOpen = needsDefaultHideOnOpen
+      ? (await getOfflineGlobalSettingsInternal(scope)).hideOnOpen
+      : undefined;
     const unsaveIds = new Set(
       mutations
         .filter((item) => item.type === 'unsave')
@@ -4097,11 +4371,26 @@ export async function applyMutationsToCachedArticles(
     if (generation !== clearGeneration) return;
     const byId = new Map(articles.map((item) => [item.id, item]));
     const changed = new Map<string, CachedArticle>();
-    for (const { articleId, type } of mutations) {
+    for (const { articleId, type, hideOnOpen, fallbackArticle } of mutations) {
+      if (type === 'unsave') {
+        clearSettledOnlineSave(scope, articleId);
+      }
       const original = byId.get(articleId);
       const current = changed.get(articleId) ?? original;
-      if (!current || !original) continue;
-      const applied = applyMutationToArticle(current, type);
+      const base = current
+        ? fallbackArticle?.hide_reason !== undefined
+          ? { ...current, hide_reason: fallbackArticle.hide_reason }
+          : current
+        : fallbackArticle;
+      if (!base) continue;
+      const effectiveHideOnOpen = hideOnOpen ?? defaultHideOnOpen;
+      const applied = applyMutationToArticle(
+        base,
+        type,
+        effectiveHideOnOpen !== undefined
+          ? { hideOnOpen: effectiveHideOnOpen }
+          : undefined,
+      );
       const updated = makeCachedArticle(
         scope,
         {
@@ -4109,7 +4398,7 @@ export async function applyMutationsToCachedArticles(
           ...(type === 'unsave'
             ? {
                 local_only: false,
-                ...(current.syncedServerStateAt !== undefined
+                ...(base.syncedServerStateAt !== undefined
                   ? { syncedServerStateAt: null }
                   : {}),
               }
@@ -4117,10 +4406,10 @@ export async function applyMutationsToCachedArticles(
         },
         original,
       );
-      if (updated !== original) {
-        changed.set(articleId, updated);
-      } else {
+      if (original && updated === original) {
         changed.delete(articleId);
+      } else {
+        changed.set(articleId, updated);
       }
     }
     if (changed.size === 0 || generation !== clearGeneration) return;
@@ -4133,11 +4422,39 @@ export async function applyMutationToCachedArticle(
   userScope: string,
   articleId: string,
   type: OfflineMutationType,
+  optionsOrFallbackOrGeneration?:
+    | number
+    | { hideOnOpen?: boolean; fallbackArticle?: OfflineArticle }
+    | OfflineArticle,
   expectedGeneration = clearGeneration,
 ): Promise<void> {
+  if (typeof optionsOrFallbackOrGeneration === 'number') {
+    return applyMutationsToCachedArticles(
+      userScope,
+      [{ articleId, type }],
+      optionsOrFallbackOrGeneration,
+    );
+  }
+  const optionsOrFallback = optionsOrFallbackOrGeneration;
+  const isOptionsBag =
+    optionsOrFallback !== undefined &&
+    ('hideOnOpen' in optionsOrFallback ||
+      'fallbackArticle' in optionsOrFallback) &&
+    !('id' in optionsOrFallback && 'url' in optionsOrFallback);
+  const hideOnOpen = isOptionsBag ? optionsOrFallback.hideOnOpen : undefined;
+  const fallbackArticle = isOptionsBag
+    ? optionsOrFallback.fallbackArticle
+    : (optionsOrFallback as OfflineArticle | undefined);
   return applyMutationsToCachedArticles(
     userScope,
-    [{ articleId, type }],
+    [
+      {
+        articleId,
+        type,
+        hideOnOpen,
+        fallbackArticle,
+      },
+    ],
     expectedGeneration,
   );
 }
@@ -4148,10 +4465,14 @@ export async function clearOfflinePrivateData(): Promise<void> {
   clearGeneration += 1;
   const clearGen = clearGeneration;
   inFlightClears += 1;
+  cachedGlobalSettingsByScope.clear();
+  clearOnlineSaves();
   clearReaderWebStorage();
   try {
     await serialize(async () => {
       let cleanupError: unknown;
+      cachedGlobalSettingsByScope.clear();
+      clearOnlineSaves();
 
       removeReaderWebStorageEntries();
 

@@ -35,7 +35,7 @@ import {
   getArticleHideReason,
   hasExplicitHide,
 } from '#lib/server/preferences.ts';
-import { recordInteraction } from '#lib/server/interactions.ts';
+import { applyArticleState } from '#lib/server/article-state.ts';
 import { fetchArchivedArticle, isGarbageContent } from '#lib/server/archive.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
@@ -321,33 +321,37 @@ export const load: PageServerLoad = async ({
   article.feed_site_url = safeFeedSiteUrl(article.feed_site_url);
   article.ai_summary = readReaderVisibleAiSummary(params.id, db);
 
-  // Resolve stream-aware neighbors BEFORE recordInteraction mutates `read` or
-  // `hidden` flags (e.g. marking an `/inbox` item read or `hide_on_open`).
-  // Skip server neighbor SQL when an active client queue drives a `/__data.json` transition.
   const rawFrom = url.searchParams.get('from');
-  const { neighbors, returnPath } =
-    Boolean(isDataRequest) && url.searchParams.get('queued') === '1'
-      ? {
-          neighbors: { previous: null, next: null },
-          returnPath: validateStreamOrigin(rawFrom) ?? '/',
-        }
-      : resolveStreamNeighbors(
-          db,
-          {
-            id: String(article.id),
-            feed_id: String(article.feed_id),
-            published_at: (article.published_at as number | null) ?? null,
-            fetched_at: (article.fetched_at as number | null) ?? null,
-          },
-          rawFrom,
-        );
+  const skipServerNeighbors =
+    Boolean(isDataRequest) && url.searchParams.get('queued') === '1';
 
-  let markedReadOnOpen = false;
+  // Resolve stream-aware neighbors BEFORE applyArticleState mutates `read` or
+  // `hidden` flags (e.g. marking an `/inbox` item read or `hide_on_open`).
+  // Client-side SvelteKit data transitions with a valid `sessionStorage` queue
+  // pass `queued=1` so the server skips redundant neighbor SQL; full SSR/reload
+  // loads (`isDataRequest === false`) always compute fallback neighbors.
+  const { neighbors, returnPath } = skipServerNeighbors
+    ? {
+        neighbors: { previous: null, next: null },
+        returnPath: validateStreamOrigin(rawFrom) ?? '/',
+      }
+    : resolveStreamNeighbors(
+        db,
+        {
+          id: String(article.id),
+          feed_id: String(article.feed_id),
+          published_at: (article.published_at as number | null) ?? null,
+          fetched_at: (article.fetched_at as number | null) ?? null,
+        },
+        rawFrom,
+      );
+
   const wasOpenable =
     !article.hidden && !article.rejected && !article.thumbs_down;
+  let markedReadOnOpen = false;
   if (wasOpenable) {
     const wasUnread = !article.read;
-    recordInteraction(params.id, 'open');
+    applyArticleState({ articleIds: [params.id], action: 'open' });
     markedReadOnOpen = wasUnread;
   }
 
