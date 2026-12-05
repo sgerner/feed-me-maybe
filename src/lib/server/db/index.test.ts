@@ -606,6 +606,99 @@ describe('Database initialization', () => {
         envFlags: [`BACKUP_DB=${blankFtsPath}`],
         cmd: 'node',
       });
+
+      // 5) Snapshot with numeric entities, quoted '>' inside HTML attributes,
+      //    named entities, markup-only title, and orphaned articles passes in a 0555 dir.
+      const edgeDir = join(directory, 'readonly-edge-snapshot');
+      mkdirSync(edgeDir);
+      const edgeSnapshotPath = join(edgeDir, 'edge-backup.db');
+      copyFileSync(stagedPath, edgeSnapshotPath);
+      const edgeDb = new Database(edgeSnapshotPath);
+      try {
+        registerDbFunctions(edgeDb);
+        edgeDb.pragma('recursive_triggers = ON');
+        edgeDb
+          .prepare(
+            `INSERT INTO articles
+              (id, feed_id, url, title, author, summary, content, read, saved, fetched_at, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?)`,
+          )
+          .run(
+            'backup-entities-quoted-gt',
+            'backup-feed',
+            'https://example.com/entities-gt',
+            '<span title="a > b" data-expr=\'x > y\'>Quoted &ldquo;Bracket&rdquo; &mdash; &#8212; &#x1f680; &hellip;</span>',
+            'Grace Hopper',
+            '<div data-cmp="10 > 2">Summary &ndash; &#60;Vec&#62; &rsquo;ok&rsquo;</div>',
+            '<article data-rule="left > right"><!-- comment --><script type="text/plain">const skip = 1;</script><p>Body &#x2014; &lsquo;clean&rsquo; text</p></article>',
+            now,
+            now,
+            now,
+          );
+        edgeDb
+          .prepare(
+            `INSERT INTO articles
+              (id, feed_id, url, title, author, summary, content, read, saved, fetched_at, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?)`,
+          )
+          .run(
+            'backup-markup-only-title',
+            'backup-feed',
+            'https://example.com/markup-title',
+            '<span class="empty-badge"><!-- empty --></span>',
+            'Alan Turing',
+            'Summary for markup-only headline.',
+            '<p>Searchable body for markup-only headline.</p>',
+            now,
+            now,
+            now,
+          );
+        edgeDb.pragma('foreign_keys = OFF');
+        edgeDb
+          .prepare(
+            `INSERT INTO articles
+              (id, feed_id, url, title, summary, content, read, saved, fetched_at, created_at, updated_at)
+             VALUES ('orphan-no-feed', 'missing-feed-id', 'https://example.com/orphan', 'Orphan Headline', 'Orphan summary', 'Orphan body', 0, 0, ?, ?, ?)`,
+          )
+          .run(now, now, now);
+        edgeDb.pragma('foreign_keys = ON');
+        expect(edgeDb.pragma('journal_mode = DELETE', { simple: true })).toBe(
+          'delete',
+        );
+      } finally {
+        edgeDb.close();
+      }
+      chmodSync(edgeDir, 0o555);
+      try {
+        const edgeOut = dockerHarness.run(edgeSnapshotPath);
+        expect(edgeOut).toContain("integrity: 'ok'");
+        expect(edgeOut).toContain('articles: 5');
+        expect(edgeOut).toContain('activeArticles: 4');
+        expect(readdirSync(edgeDir)).toEqual(['edge-backup.db']);
+      } finally {
+        chmodSync(edgeDir, 0o755);
+      }
+
+      // 6) Snapshot with unstripped HTML in article_search.title fails stripped text validation.
+      const unstrippedTitlePath = join(directory, 'unstripped-title-fts.db');
+      copyFileSync(edgeSnapshotPath, unstrippedTitlePath);
+      const unstrippedDb = new Database(unstrippedTitlePath);
+      try {
+        registerDbFunctions(unstrippedDb);
+        const mapped = unstrippedDb
+          .prepare(
+            'SELECT fts_rowid AS rowid FROM article_search_map WHERE article_id = ?',
+          )
+          .get('backup-entities-quoted-gt') as { rowid: number };
+        unstrippedDb
+          .prepare('UPDATE article_search SET title = ? WHERE rowid = ?')
+          .run('<b>Unstripped Headline</b>', mapped.rowid);
+      } finally {
+        unstrippedDb.close();
+      }
+      expect(() => dockerHarness.run(unstrippedTitlePath)).toThrow(
+        /article_search stripped text mismatch/,
+      );
     } finally {
       chmodSync(readonlyDir, 0o755);
       rmSync(directory, { recursive: true, force: true });
@@ -674,11 +767,16 @@ describe('Database initialization', () => {
           )
           .run(now - 1000, now - 1000, now, now);
 
+        const { recordPromptSnapshot, resetInMemoryPromptSnapshots } =
+          await import('#lib/server/ai/prompt-snapshots.ts');
+        const { normalizeArticlePromptInput, normalizeArticleRankingInput } =
+          await import('#lib/server/ai/prompts.ts');
+
         const over239Title = `<h1>${'A'.repeat(255)}</h1>`;
         const insertV13Article = rawV13.prepare(
           `INSERT INTO articles
-           (id, feed_id, guid, url, title, summary, content, fetched_at, created_at, updated_at)
-           VALUES (?, 'v13-feed', ?, ?, ?, ?, ?, ?, ?, ?)`,
+           (id, feed_id, guid, url, title, summary, content, saved, heuristic_score, jev_score, combined_score, fetched_at, created_at, updated_at)
+           VALUES (?, 'v13-feed', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         );
         insertV13Article.run(
           'v13-html-title',
@@ -687,6 +785,10 @@ describe('Database initialization', () => {
           '  <strong>Breaking &amp; Systems</strong>  ',
           'Summary 1',
           'Body 1',
+          0,
+          50,
+          null,
+          null,
           now,
           now,
           now,
@@ -698,6 +800,10 @@ describe('Database initialization', () => {
           over239Title,
           'Summary 2',
           'Body 2',
+          0,
+          50,
+          null,
+          null,
           now,
           now,
           now,
@@ -709,6 +815,40 @@ describe('Database initialization', () => {
           'Failed Story',
           'Summary 3',
           'Body 3',
+          0,
+          50,
+          null,
+          null,
+          now,
+          now,
+          now,
+        );
+        insertV13Article.run(
+          'v13-angle-ready',
+          'g-angle',
+          'https://example.com/v13-angle',
+          'Rust Vec&lt;String&gt; Guide',
+          'Summary with Vec&lt;String&gt; and a &lt; b &amp;&amp; c &gt; d',
+          '<p>Ownership rules for <code>Vec&lt;String&gt;</code> when len &gt; 0.</p>',
+          1,
+          76,
+          0.85,
+          80,
+          now,
+          now,
+          now,
+        );
+        insertV13Article.run(
+          'v13-wrapped-ready',
+          'g-wrapped',
+          'https://example.com/v13-wrapped',
+          'Wrapped Analyzed Story',
+          '&lt;p&gt;Entity wrapped teaser with &amp;lt;Pin&amp;gt;&lt;/p&gt;',
+          '&lt;div&gt;&lt;p&gt;Entity wrapped body with &amp;lt;Pin&amp;gt; details&lt;/p&gt;&lt;/div&gt;',
+          1,
+          74,
+          0.8,
+          77,
           now,
           now,
           now,
@@ -717,13 +857,85 @@ describe('Database initialization', () => {
         rawV13
           .prepare(
             `INSERT INTO article_ai_metadata
-             (id, article_id, summary, analysis_status, analysis_error, processed_at, created_at)
+             (id, article_id, summary, topics, ai_relevance_score, quality_score, novelty_score, analysis_status, analysis_error, processed_at, created_at)
              VALUES
-               ('m-ready', 'v13-html-title', 'Existing ready summary', 'ready', '', ?, ?),
-               ('m-pending', 'v13-long-title', '', 'pending', '', NULL, ?),
-               ('m-failed', 'v13-failed-art', '', 'failed', 'HTTP 429', ?, ?)`,
+               ('m-ready', 'v13-html-title', 'Existing ready summary', '[]', 0, 0, 0, 'ready', '', ?, ?),
+               ('m-pending', 'v13-long-title', '', '[]', 0, 0, 0, 'pending', '', NULL, ?),
+               ('m-failed', 'v13-failed-art', '', '[]', 0, 0, 0, 'failed', 'HTTP 429', ?, ?),
+               ('m-angle-ready', 'v13-angle-ready', 'Preserved Rust generics AI summary', '["rust","memory"]', 0.9, 0.85, 0.7, 'ready', '', ?, ?),
+               ('m-wrapped-ready', 'v13-wrapped-ready', 'Preserved unwrapped AI summary', '["systems"]', 0.88, 0.8, 0.65, 'ready', '', ?, ?)`,
           )
-          .run(now, now, now, now, now);
+          .run(now, now, now, now, now, now, now, now, now);
+
+        recordPromptSnapshot(
+          rawV13,
+          'v13-angle-ready',
+          {
+            metadataId: 'm-angle-ready',
+            createdAt: now,
+            revision: 1,
+            promptInput: normalizeArticlePromptInput({
+              title: 'Rust Vec&lt;String&gt; Guide',
+              author: '',
+              categories: '[]',
+              summary:
+                'Summary with Vec&lt;String&gt; and a &lt; b &amp;&amp; c &gt; d',
+              content:
+                '<p>Ownership rules for <code>Vec&lt;String&gt;</code> when len &gt; 0.</p>',
+            }),
+            rankingInput: normalizeArticleRankingInput({
+              title: 'Rust Vec&lt;String&gt; Guide',
+              author: '',
+              categories: '[]',
+              summary:
+                'Summary with Vec&lt;String&gt; and a &lt; b &amp;&amp; c &gt; d',
+              aiSummary: 'Preserved Rust generics AI summary',
+              content:
+                '<p>Ownership rules for <code>Vec&lt;String&gt;</code> when len &gt; 0.</p>',
+            }),
+            modelScope: {
+              providerId: 'openrouter',
+              modelId: 'anthropic/claude-3.5-haiku',
+              customBaseUrl: 'https://gateway.example/v1',
+            },
+          },
+          now,
+        );
+        recordPromptSnapshot(
+          rawV13,
+          'v13-wrapped-ready',
+          {
+            metadataId: 'm-wrapped-ready',
+            createdAt: now,
+            revision: 1,
+            promptInput: normalizeArticlePromptInput({
+              title: 'Wrapped Analyzed Story',
+              author: '',
+              categories: '[]',
+              summary:
+                '&lt;p&gt;Entity wrapped teaser with &amp;lt;Pin&amp;gt;&lt;/p&gt;',
+              content:
+                '&lt;div&gt;&lt;p&gt;Entity wrapped body with &amp;lt;Pin&amp;gt; details&lt;/p&gt;&lt;/div&gt;',
+            }),
+            rankingInput: normalizeArticleRankingInput({
+              title: 'Wrapped Analyzed Story',
+              author: '',
+              categories: '[]',
+              summary:
+                '&lt;p&gt;Entity wrapped teaser with &amp;lt;Pin&amp;gt;&lt;/p&gt;',
+              aiSummary: 'Preserved unwrapped AI summary',
+              content:
+                '&lt;div&gt;&lt;p&gt;Entity wrapped body with &amp;lt;Pin&amp;gt; details&lt;/p&gt;&lt;/div&gt;',
+            }),
+            modelScope: {
+              providerId: 'openrouter',
+              modelId: 'anthropic/claude-3.5-haiku',
+              customBaseUrl: 'https://gateway.example/v1',
+            },
+          },
+          now,
+        );
+        resetInMemoryPromptSnapshots();
       } finally {
         rawV13.close();
       }
@@ -752,6 +964,11 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         {
+          id: 'v13-angle-ready',
+          normalized_title: 'rust vec<string> guide',
+          comments_url: '',
+        },
+        {
           id: 'v13-failed-art',
           normalized_title: 'failed story',
           comments_url: '',
@@ -767,21 +984,38 @@ describe('Database initialization', () => {
           normalized_title: 'a'.repeat(239),
           comments_url: '',
         },
+        {
+          id: 'v13-wrapped-ready',
+          normalized_title: 'wrapped analyzed story',
+          comments_url: '',
+        },
       ]);
 
       // Schema migration stays decoupled from credential/config policy: legacy rows keep neutral empty scope defaults
+      // while completed AI summaries, topics, and scores are preserved on both unchanged angle-bracket and unwrapped articles.
       expect(
         upgraded
           .prepare(
-            `SELECT article_id, analysis_status, provider_id, model_id, custom_base_url
+            `SELECT article_id, analysis_status, summary, topics, provider_id, model_id, custom_base_url
              FROM article_ai_metadata
              ORDER BY article_id`,
           )
           .all(),
       ).toEqual([
         {
+          article_id: 'v13-angle-ready',
+          analysis_status: 'ready',
+          summary: 'Preserved Rust generics AI summary',
+          topics: '["rust","memory"]',
+          provider_id: '',
+          model_id: '',
+          custom_base_url: '',
+        },
+        {
           article_id: 'v13-failed-art',
           analysis_status: 'failed',
+          summary: '',
+          topics: '[]',
           provider_id: '',
           model_id: '',
           custom_base_url: '',
@@ -789,6 +1023,8 @@ describe('Database initialization', () => {
         {
           article_id: 'v13-html-title',
           analysis_status: 'ready',
+          summary: 'Existing ready summary',
+          topics: '[]',
           provider_id: '',
           model_id: '',
           custom_base_url: '',
@@ -796,11 +1032,102 @@ describe('Database initialization', () => {
         {
           article_id: 'v13-long-title',
           analysis_status: 'pending',
+          summary: '',
+          topics: '[]',
+          provider_id: '',
+          model_id: '',
+          custom_base_url: '',
+        },
+        {
+          article_id: 'v13-wrapped-ready',
+          analysis_status: 'ready',
+          summary: 'Preserved unwrapped AI summary',
+          topics: '["systems"]',
           provider_id: '',
           model_id: '',
           custom_base_url: '',
         },
       ]);
+
+      expect(
+        upgraded
+          .prepare(
+            `SELECT id, heuristic_score, jev_score, combined_score
+             FROM articles
+             WHERE id IN ('v13-angle-ready', 'v13-wrapped-ready')
+             ORDER BY id`,
+          )
+          .all(),
+      ).toEqual([
+        {
+          id: 'v13-angle-ready',
+          heuristic_score: 76,
+          jev_score: 0.85,
+          combined_score: 80,
+        },
+        {
+          id: 'v13-wrapped-ready',
+          heuristic_score: 74,
+          jev_score: 0.8,
+          combined_score: 77,
+        },
+      ]);
+      expect(
+        upgraded
+          .prepare(
+            'SELECT article_id FROM ranking_refresh_queue ORDER BY article_id',
+          )
+          .pluck()
+          .all(),
+      ).toEqual([]);
+
+      const {
+        hashNormalizedRankingInput: hashRankAfter,
+        hashPromptEquivalenceInput: hashPromptAfter,
+        markTrackedReadyRowsWithChangedPromptsStale: markStaleAfter,
+        readPersistedPromptSnapshotForRow: readSnapshotAfter,
+      } = await import('#lib/server/ai/prompt-snapshots.ts');
+      const { normalizeArticleRankingInput: normRankAfter } =
+        await import('#lib/server/ai/prompts.ts');
+      const unwrappedRow = upgraded
+        .prepare('SELECT summary, content FROM articles WHERE id = ?')
+        .get('v13-wrapped-ready') as { summary: string; content: string };
+      expect(unwrappedRow.summary).toBe(
+        '<p>Entity wrapped teaser with &lt;Pin&gt;</p>',
+      );
+      expect(unwrappedRow.content).toContain(
+        '<p>Entity wrapped body with &lt;Pin&gt; details</p>',
+      );
+      const wrappedMetaCreatedAt = upgraded
+        .prepare('SELECT created_at FROM article_ai_metadata WHERE id = ?')
+        .pluck()
+        .get('m-wrapped-ready') as number;
+      expect(
+        readSnapshotAfter(upgraded, 'v13-wrapped-ready', {
+          metadataId: 'm-wrapped-ready',
+          createdAt: wrappedMetaCreatedAt,
+        }),
+      ).toMatchObject({
+        m: 'm-wrapped-ready',
+        p: hashPromptAfter({
+          title: 'Wrapped Analyzed Story',
+          author: '',
+          categories: '[]',
+          summary: unwrappedRow.summary,
+          content: unwrappedRow.content,
+        }),
+        k: hashRankAfter(
+          normRankAfter({
+            title: 'Wrapped Analyzed Story',
+            author: '',
+            categories: '[]',
+            summary: unwrappedRow.summary,
+            aiSummary: 'Preserved unwrapped AI summary',
+            content: unwrappedRow.content,
+          }),
+        ),
+      });
+      expect(markStaleAfter(upgraded)).toBe(0);
 
       // Post-upgrade INSERT and UPDATE triggers maintain normalized_title
       const postNow = Date.now();
@@ -862,6 +1189,268 @@ describe('Database initialization', () => {
       }
       initializeDatabase();
       rmSync(upgradeDir, { recursive: true, force: true });
+    }
+  });
+
+  it('repairs post-v18 stranded AI summaries, cleans indexed HTML titles, and rebuilds personalized scores offline', async () => {
+    const repairDir = mkdtempSync(join(tmpdir(), 'feed-db-post-v18-repair-'));
+    const repairDbPath = join(repairDir, 'post-v18.db');
+    const previousDbUrl = process.env.DATABASE_URL;
+    const { closeDb, getDb, registerDbFunctions } = await import('./index');
+    const { initializeDatabase, runPendingRankingRepair } =
+      await import('./migrate');
+    const { rebuildArticleHeuristicScores } =
+      await import('#lib/server/preferences.ts');
+    const { searchArticles } = await import('#lib/server/search.ts');
+    const {
+      markTrackedReadyRowsWithChangedPromptsStale,
+      readPersistedPromptSnapshotForRow,
+      recordPromptSnapshot,
+      resetInMemoryPromptSnapshots,
+    } = await import('#lib/server/ai/prompt-snapshots.ts');
+    const { normalizeArticlePromptInput, normalizeArticleRankingInput } =
+      await import('#lib/server/ai/prompts.ts');
+
+    try {
+      closeDb();
+      process.env.DATABASE_URL = repairDbPath;
+      initializeDatabase();
+      closeDb();
+
+      const now = Date.now();
+      let ftsMapBeforeRepair: Array<{ article_id: string; fts_rowid: number }> =
+        [];
+      const rawPostV18 = new Database(repairDbPath);
+      try {
+        registerDbFunctions(rawPostV18);
+        rawPostV18.pragma('recursive_triggers = ON');
+        rawPostV18
+          .prepare(
+            'INSERT INTO feeds (id, url, title, category, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)',
+          )
+          .run(
+            'post-v18-feed',
+            'https://example.com/post-v18.xml',
+            'Systems Dispatch',
+            'Engineering',
+            now,
+            now,
+          );
+        rawPostV18
+          .prepare(
+            `INSERT INTO user_preference_memory
+              (id, label, type, polarity, strength, raw_mass, evidence_count, last_reinforced, created_at)
+             VALUES ('pref-rust', 'topic:rust', 'topic', 'positive', 1, 3.0, 4, ?, ?)`,
+          )
+          .run(now, now);
+
+        // Simulate faulty Migration 18 state:
+        // 1) FTS triggers without strip_html on title and unstripped HTML in article_search.title
+        rawPostV18.exec(`
+          DROP TRIGGER IF EXISTS articles_search_after_insert;
+          CREATE TRIGGER articles_search_after_insert
+          AFTER INSERT ON articles
+          BEGIN
+            INSERT INTO article_search_map(article_id) VALUES (NEW.id);
+            INSERT INTO article_search(rowid, article_id, title, author, summary, content, feed_title, category)
+            SELECT m.fts_rowid, NEW.id, COALESCE(NEW.title, ''), COALESCE(NEW.author, ''),
+                   strip_html(COALESCE(NEW.summary, '')), strip_html(COALESCE(NEW.content, '')),
+                   COALESCE(f.title, ''), COALESCE(f.category, '')
+            FROM feeds f JOIN article_search_map m ON m.article_id = NEW.id
+            WHERE f.id = NEW.feed_id;
+          END;
+        `);
+
+        rawPostV18
+          .prepare(
+            `INSERT INTO articles
+              (id, feed_id, guid, url, title, author, summary, content, saved, heuristic_score, combined_score, fetched_at, created_at, updated_at)
+             VALUES
+              ('stranded-saved-generics', 'post-v18-feed', 'g-s1', 'https://example.com/s1',
+               '<span class="legacytitleattr" data-slot="banner">Rust &amp; Vec&lt;T&gt; Lifetimes</span>',
+               'Graydon Hoare',
+               'Ownership with Vec&lt;T&gt; when len &gt; 0',
+               '<p>Deep dive into <code>Vec&lt;T&gt;</code> borrowing.</p>',
+               1, 60, NULL, ?, ?, ?),
+              ('stranded-unwrapped', 'post-v18-feed', 'g-s2', 'https://example.com/s2',
+               '<em data-tag="italicdecoy">Async</em> Pinning Notes',
+               'Niko Matsakis',
+               'Unwrapped Pin summary',
+               '<p>Unwrapped Pin &lt;T&gt; body after faulty migration 18.</p>',
+               0, 50, NULL, ?, ?, ?)`,
+          )
+          .run(now, now, now, now, now, now);
+
+        // 2) AI summaries already exist, but faulty v18 set analysis_status = 'pending' and processed_at = NULL
+        rawPostV18
+          .prepare(
+            `INSERT INTO article_ai_metadata
+              (id, article_id, summary, topics, ai_relevance_score, quality_score, novelty_score, analysis_status, analysis_error, processed_at, created_at)
+             VALUES
+              ('meta-s1', 'stranded-saved-generics', 'AI summary for Rust Vec<T> lifetimes', '["rust"]', 0.95, 0.9, 0.8, 'pending', '', NULL, ?),
+              ('meta-s2', 'stranded-unwrapped', 'AI summary for Async Pinning', '["rust"]', 0.9, 0.85, 0.75, 'pending', '', NULL, ?)`,
+          )
+          .run(now - 5_000, now - 5_000);
+
+        // Record stale pre-unwrap prompt hash on meta-s2 to verify snapshot refresh
+        recordPromptSnapshot(
+          rawPostV18,
+          'stranded-unwrapped',
+          {
+            metadataId: 'meta-s2',
+            createdAt: now - 5_000,
+            revision: 1,
+            promptInput: normalizeArticlePromptInput({
+              title: '<em data-tag="italicdecoy">Async</em> Pinning Notes',
+              author: 'Niko Matsakis',
+              categories: '[]',
+              summary: '&lt;p&gt;Unwrapped Pin summary&lt;/p&gt;',
+              content:
+                '&lt;p&gt;Unwrapped Pin &amp;lt;T&amp;gt; body after faulty migration 18.&lt;/p&gt;',
+            }),
+            rankingInput: normalizeArticleRankingInput({
+              title: '<em data-tag="italicdecoy">Async</em> Pinning Notes',
+              author: 'Niko Matsakis',
+              categories: '[]',
+              summary: '&lt;p&gt;Unwrapped Pin summary&lt;/p&gt;',
+              aiSummary: 'AI summary for Async Pinning',
+              content:
+                '&lt;p&gt;Unwrapped Pin &amp;lt;T&amp;gt; body after faulty migration 18.&lt;/p&gt;',
+            }),
+          },
+          now - 5_000,
+        );
+        rawPostV18
+          .prepare(
+            'INSERT INTO ranking_refresh_queue (article_id, requested_revision, heuristic_revision, not_before, created_at) VALUES (?, 1, NULL, ?, ?)',
+          )
+          .run('stranded-saved-generics', now, now);
+        rawPostV18
+          .prepare(
+            "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ranking_rebuild_pending', 'false', ?)",
+          )
+          .run(now);
+
+        ftsMapBeforeRepair = rawPostV18
+          .prepare(
+            'SELECT article_id, fts_rowid FROM article_search_map ORDER BY article_id',
+          )
+          .all() as Array<{ article_id: string; fts_rowid: number }>;
+        resetInMemoryPromptSnapshots();
+      } finally {
+        rawPostV18.close();
+      }
+
+      // Boot sequence: initializeDatabase() + runPendingRankingRepair(rebuildArticleHeuristicScores)
+      initializeDatabase();
+      const rebuiltCount = runPendingRankingRepair(
+        rebuildArticleHeuristicScores,
+      );
+      expect(rebuiltCount).toBe(2);
+
+      const repaired = getDb();
+      expect(
+        repaired
+          .prepare(
+            'SELECT article_id, analysis_status, summary, processed_at IS NOT NULL AS has_processed_at FROM article_ai_metadata ORDER BY article_id',
+          )
+          .all(),
+      ).toEqual([
+        {
+          article_id: 'stranded-saved-generics',
+          analysis_status: 'ready',
+          summary: 'AI summary for Rust Vec<T> lifetimes',
+          has_processed_at: 1,
+        },
+        {
+          article_id: 'stranded-unwrapped',
+          analysis_status: 'ready',
+          summary: 'AI summary for Async Pinning',
+          has_processed_at: 1,
+        },
+      ]);
+
+      // Personalized scores recalculated locally using restored AI topics & quality without external jobs
+      const scoredRows = repaired
+        .prepare(
+          'SELECT id, heuristic_score, combined_score FROM articles ORDER BY id',
+        )
+        .all() as Array<{
+        id: string;
+        heuristic_score: number;
+        combined_score: number | null;
+      }>;
+      expect(scoredRows[0]?.id).toBe('stranded-saved-generics');
+      expect(scoredRows[0]?.heuristic_score).toBeGreaterThan(60);
+      expect(scoredRows[0]?.combined_score).toBeGreaterThan(70);
+      expect(scoredRows[1]?.id).toBe('stranded-unwrapped');
+      expect(scoredRows[1]?.heuristic_score).toBeGreaterThan(50);
+      expect(scoredRows[1]?.combined_score).toBeGreaterThan(65);
+
+      expect(repaired.prepare('SELECT COUNT(*) FROM jobs').pluck().get()).toBe(
+        0,
+      );
+      expect(
+        repaired
+          .prepare('SELECT COUNT(*) FROM ranking_refresh_queue')
+          .pluck()
+          .get(),
+      ).toBe(0);
+      expect(markTrackedReadyRowsWithChangedPromptsStale(repaired)).toBe(0);
+      expect(
+        readPersistedPromptSnapshotForRow(repaired, 'stranded-unwrapped', {
+          metadataId: 'meta-s2',
+          createdAt: now - 5_000,
+        }),
+      ).toBeTruthy();
+
+      // HTML attributes and tags in titles are cleaned from article_search without disturbing fts_rowid
+      expect(
+        repaired
+          .prepare(
+            'SELECT article_id, fts_rowid FROM article_search_map ORDER BY article_id',
+          )
+          .all(),
+      ).toEqual(ftsMapBeforeRepair);
+      expect(
+        searchArticles({ query: 'legacytitleattr', sort: 'relevance' })
+          .articles,
+      ).toHaveLength(0);
+      expect(
+        searchArticles({ query: 'italicdecoy', sort: 'relevance' }).articles,
+      ).toHaveLength(0);
+      const lifetimeHits = searchArticles({
+        query: 'Lifetimes',
+        sort: 'relevance',
+      });
+      expect(lifetimeHits.articles.map((a) => a.id)).toEqual([
+        'stranded-saved-generics',
+      ]);
+      expect(lifetimeHits.articles[0]?.titleHighlight).toBe(
+        'Rust &amp; Vec&lt;T&gt; <mark>Lifetimes</mark>',
+      );
+
+      // Second startup is a no-op and does not re-trigger ranking rebuild
+      closeDb();
+      resetInMemoryPromptSnapshots();
+      initializeDatabase();
+      expect(runPendingRankingRepair(rebuildArticleHeuristicScores)).toBe(0);
+      expect(
+        getDb()
+          .prepare(
+            'SELECT article_id, fts_rowid FROM article_search_map ORDER BY article_id',
+          )
+          .all(),
+      ).toEqual(ftsMapBeforeRepair);
+    } finally {
+      closeDb();
+      if (previousDbUrl === undefined) {
+        delete process.env.DATABASE_URL;
+      } else {
+        process.env.DATABASE_URL = previousDbUrl;
+      }
+      initializeDatabase();
+      rmSync(repairDir, { recursive: true, force: true });
     }
   });
 
