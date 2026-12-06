@@ -559,6 +559,8 @@ describe('offline PWA contract', () => {
       digests?: Array<Record<string, unknown>>;
       metaEntries?: Array<{ key: string; value: unknown }>;
       outbox?: Array<Record<string, unknown>>;
+      windowExtras?: Record<string, unknown>;
+      navigatorExtras?: Record<string, unknown>;
     }
 
     async function bootOfflinePage(options: TestOfflineEnvOptions = {}) {
@@ -835,6 +837,7 @@ describe('offline PWA contract', () => {
       };
       const fakeNavigator: Record<string, unknown> & { onLine: boolean } = {
         onLine: options.onLine ?? false,
+        ...(options.navigatorExtras ?? {}),
         ...(options.withServiceWorker
           ? {
               serviceWorker: {
@@ -883,6 +886,7 @@ describe('offline PWA contract', () => {
       const fakeWindow = {
         location: fakeLocation,
         history: fakeHistory,
+        ...(options.windowExtras ?? {}),
         addEventListener: (type: string, cb: () => void) => {
           const list = listeners.get(type) ?? [];
           list.push(cb);
@@ -3818,6 +3822,264 @@ describe('offline PWA contract', () => {
         history_cached: true,
       });
       expect(env.outboxStore.size).toBe(2);
+    });
+
+    it('renders collapsible Table of contents outline and full local TTS + MediaSession + paragraph tap + auto-advance in static/offline.js without network calls', async () => {
+      const fetchSpy = vi.fn(async () => {
+        throw new Error('Unexpected network request while offline');
+      });
+      const localMap = new Map<string, string>();
+      const sessionMap = new Map<string, string>();
+      const makeStore = (map: Map<string, string>) => ({
+        get length() {
+          return map.size;
+        },
+        clear: () => map.clear(),
+        getItem: (k: string) => map.get(k) ?? null,
+        key: (i: number) => Array.from(map.keys())[i] ?? null,
+        removeItem: (k: string) => {
+          map.delete(k);
+        },
+        setItem: (k: string, v: string) => {
+          map.set(k, String(v));
+        },
+      });
+
+      const voices = [
+        {
+          voiceURI: 'voice.en.samantha',
+          name: 'Samantha',
+          lang: 'en-US',
+          localService: true,
+          default: true,
+        },
+        {
+          voiceURI: 'voice.fr.thomas',
+          name: 'Thomas',
+          lang: 'fr-FR',
+          localService: true,
+          default: false,
+        },
+      ];
+      const utterances: Array<{
+        text: string;
+        rate: number;
+        lang: string;
+        voice: unknown;
+        onend: (() => void) | null;
+        onerror: (() => void) | null;
+      }> = [];
+      let synthPaused = false;
+      const synth = {
+        get paused() {
+          return synthPaused;
+        },
+        getVoices: () => voices,
+        cancel: vi.fn(() => {
+          synthPaused = false;
+        }),
+        pause: vi.fn(() => {
+          synthPaused = true;
+        }),
+        resume: vi.fn(() => {
+          synthPaused = false;
+        }),
+        speak: vi.fn((u) => {
+          synthPaused = false;
+          utterances.push(u);
+        }),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      };
+      class MockUtterance {
+        text: string;
+        rate = 1;
+        lang = '';
+        voice: unknown = null;
+        onend: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        constructor(text = '') {
+          this.text = text;
+        }
+      }
+      const mediaActions = new Map<string, (() => void) | null>();
+      const mediaSession = {
+        metadata: null as unknown,
+        playbackState: 'none',
+        setActionHandler: (action: string, handler: (() => void) | null) => {
+          mediaActions.set(action, handler);
+        },
+      };
+      class MockMediaMetadata {
+        title: string;
+        artist: string;
+        album: string;
+        artwork: unknown[];
+        constructor(init: Record<string, unknown>) {
+          this.title = String(init.title ?? '');
+          this.artist = String(init.artist ?? '');
+          this.album = String(init.album ?? '');
+          this.artwork = Array.isArray(init.artwork) ? init.artwork : [];
+        }
+      }
+
+      sessionMap.set(
+        'feed-me-maybe:reader-queue',
+        JSON.stringify({ ids: ['off-1', 'off-2'] }),
+      );
+
+      const env = await bootOfflinePage({
+        pathname: '/articles/off-1',
+        onLine: false,
+        fetchImpl: fetchSpy as unknown as typeof fetch,
+        navigatorExtras: {
+          language: 'en-US',
+          mediaSession,
+        },
+        windowExtras: {
+          localStorage: makeStore(localMap),
+          sessionStorage: makeStore(sessionMap),
+          speechSynthesis: synth,
+          SpeechSynthesisUtterance: MockUtterance,
+          MediaMetadata: MockMediaMetadata,
+          history: { replaceState: vi.fn() },
+        },
+        articles: [
+          {
+            id: 'off-1',
+            title: 'Offline Architecture Guide',
+            author: 'Grace Hopper',
+            feed_title: 'Systems Weekly',
+            image_url: 'https://cdn.example.com/arch.png',
+            url: 'https://example.com/off-1',
+            offline_rank_score: 20,
+            content:
+              '<h1>Offline Architecture Guide</h1><h2>Storage Layer</h2><p id="p-first">IndexedDB stores cached articles locally.</p><h3>Outbox Queue</h3><p id="p-second">Mutations replay when connectivity returns.</p>',
+          },
+          {
+            id: 'off-2',
+            title: 'Second Offline Essay',
+            feed_title: 'Systems Weekly',
+            url: 'https://example.com/off-2',
+            offline_rank_score: 10,
+            content: '<p>Single paragraph without multiple headings.</p>',
+          },
+        ],
+      });
+
+      // 1. Table of contents outline (>= 2 non-duplicate headings)
+      const outlineNav = env.results.querySelector(
+        'nav[aria-label="Table of contents"]',
+      );
+      expect(outlineNav).not.toBeNull();
+      const outlineToggle = outlineNav!.querySelector(
+        '[data-offline-outline-toggle]',
+      ) as HTMLButtonElement;
+      const outlineList = outlineNav!.querySelector(
+        '#offline-reader-outline-list',
+      ) as HTMLElement;
+      expect(outlineToggle.textContent).toBe('Table of contents (2)');
+      expect(outlineList.hidden).toBe(true);
+      outlineToggle.click();
+      expect(outlineList.hidden).toBe(false);
+      expect(outlineToggle.getAttribute('aria-expanded')).toBe('true');
+
+      const secondHeadingLink = outlineList.querySelectorAll('a')[1]!;
+      expect(secondHeadingLink.textContent).toBe('Outbox Queue');
+      secondHeadingLink.dispatchEvent(
+        new env.LinkedomEvent('click', { bubbles: true, cancelable: true }),
+      );
+      expect(env.scrolledIds).toContain('user-content-outbox-queue');
+
+      // 2. Grouped Voice selector & local TTS controls
+      const voiceSelect = env.results.querySelector(
+        '[data-offline-speech-voice]',
+      ) as HTMLSelectElement;
+      expect(voiceSelect.querySelectorAll('optgroup').length).toBe(2);
+
+      const listenBtn = env.results.querySelector(
+        '[data-offline-speech-toggle]',
+      ) as HTMLButtonElement;
+      expect(listenBtn.textContent).toBe('Listen');
+      listenBtn.click();
+
+      expect(utterances.length).toBe(1);
+      expect(utterances[0]?.text).toBe('Offline Architecture Guide');
+      expect(env.heading.getAttribute('data-tts-active')).toBe('true');
+
+      // MediaSession metadata & handlers populated
+      expect(mediaSession.playbackState).toBe('playing');
+      expect(mediaSession.metadata).toMatchObject({
+        title: 'Offline Architecture Guide',
+        artist: 'Grace Hopper',
+        album: 'Systems Weekly',
+      });
+
+      // Increase speed & change voice while speaking -> immediately re-speaks current block
+      (
+        env.results.querySelector(
+          '[data-offline-speech-faster]',
+        ) as HTMLButtonElement
+      ).click();
+      expect(localMap.get('feed-me-maybe:speech-rate')).toBe('1.25');
+
+      for (const opt of Array.from(voiceSelect.querySelectorAll('option'))) {
+        opt.selected = opt.value === 'voice.fr.thomas';
+      }
+      voiceSelect.dispatchEvent(new env.LinkedomEvent('change'));
+      expect(localMap.get('feed-me-maybe:speech-voice')).toBe(
+        'voice.fr.thomas',
+      );
+      expect(utterances.at(-1)?.voice).toEqual(voices[1]);
+      expect(utterances.at(-1)?.rate).toBe(1.25);
+
+      // 3. Tap paragraph to jump speech immediately while keeping rate & voice
+      const pSecond = env.results.querySelectorAll(
+        '.article-body p',
+      )[1] as HTMLElement;
+      expect(pSecond).toBeDefined();
+      const clickEv = new env.LinkedomEvent('click', {
+        bubbles: true,
+        cancelable: true,
+      }) as Event & { button?: number };
+      clickEv.button = 0;
+      pSecond.dispatchEvent(clickEv);
+
+      expect(utterances.at(-1)?.text).toBe(
+        'Mutations replay when connectivity returns.',
+      );
+      expect(utterances.at(-1)?.rate).toBe(1.25);
+      expect(utterances.at(-1)?.voice).toEqual(voices[1]);
+      expect(pSecond.getAttribute('data-tts-active')).toBe('true');
+
+      // 4. Enable Auto-advance and finish final block -> transitions to off-2 at block 0 with zero network calls
+      (
+        env.results.querySelector(
+          '[data-offline-speech-auto-advance]',
+        ) as HTMLButtonElement
+      ).click();
+      expect(localMap.get('feed-me-maybe:speech-auto-advance')).toBe('true');
+
+      utterances.at(-1)?.onend?.();
+      await env.flush();
+
+      expect(env.heading.textContent).toBe('Second Offline Essay');
+      expect(utterances.at(-1)?.text).toBe('Second Offline Essay');
+      // Single-heading/no-heading article omits Table of contents
+      expect(
+        env.results.querySelector('nav[aria-label="Table of contents"]'),
+      ).toBeNull();
+
+      // 5. Stop cancels active utterance and clears MediaSession; zero fetch calls occurred
+      (
+        env.results.querySelector(
+          '[data-offline-speech-stop]',
+        ) as HTMLButtonElement
+      ).click();
+      expect(synth.cancel).toHaveBeenCalled();
+      expect(mediaSession.playbackState).toBe('none');
+      expect(mediaSession.metadata).toBeNull();
+      expect(fetchSpy).not.toHaveBeenCalled();
     });
   });
 

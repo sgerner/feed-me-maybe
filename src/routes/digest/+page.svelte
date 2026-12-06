@@ -48,7 +48,6 @@
     type OfflineArticle,
     type OfflineJsonValue,
   } from '#lib/offline/index.ts';
-  import { shouldRecordArticleOpen } from '#lib/client/open-article.ts';
   import {
     SHELL_FEED_STATE_CONTEXT_KEY,
     type ShellFeedStateContext,
@@ -1619,7 +1618,7 @@
           void reconcileCachedDigestsInStore(scope).catch(() => undefined);
         },
       });
-      if (hasLoaded) {
+      if (hasResolvedDigest) {
         const snapshotDigest = $state.snapshot(digest);
         void cacheDigest(
           scope,
@@ -2099,7 +2098,7 @@
       }
 
       if (res.status === 401) {
-        if (!isStillActiveQuery()) return;
+        if (!isStillActiveQuery()) return 'aborted';
         markSessionExpired();
         sessionExpired = true;
         usingCachedFallback = false;
@@ -2108,7 +2107,7 @@
         selectedDays = query.days;
         errorMessage = 'Session expired — sign in to load your briefing.';
         statusAnnouncement = errorMessage;
-        return;
+        return 'error';
       }
 
       if (!res.ok) {
