@@ -215,4 +215,397 @@ describe('processArticleCrawlJob origin-scoped feed auth and headers', () => {
       secrets: [],
     });
   });
+
+  it('coalesces concurrent reader open, manual POST /api/articles/[id]/content, and worker crawls into one publisher fetch and settles upgraded: true', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { fetchPublisherArticle } = await import('#lib/server/archive.ts');
+    const { getInFlightPublisherFetchCount } = await import('./article-crawl');
+    const { enqueueArticleCrawl, runDueJobs } = await import('./job-queue');
+    const { load: loadReaderPage } =
+      await import('../../../routes/articles/[id]/+page.server');
+    const { POST: postManualContent } =
+      await import('../../../routes/api/articles/[id]/content/+server');
+
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, use_proxy, fetch_full_text, created_at, updated_at)
+       VALUES ('feed-coalesce', 'https://pub.example.com/rss.xml', 'Coalesce Feed', 1, 0, 1, ?, ?)`,
+    ).run(now, now);
+    db.prepare(
+      `INSERT INTO articles (
+        id, feed_id, url, title, summary, content, body_origin,
+        read, saved, hidden, state_version, fetched_at, created_at, updated_at
+      ) VALUES (
+        'art-coalesce-3way', 'feed-coalesce', 'https://pub.example.com/posts/1',
+        'Coalesced Story', 'Short teaser…', '<p>Short teaser…</p>', 'summary',
+        0, 0, 0, 0, ?, ?, ?
+      )`,
+    ).run(now, now, now);
+
+    const crawlJob = enqueueArticleCrawl('art-coalesce-3way', {
+      feedId: 'feed-coalesce',
+      now,
+    });
+    expect(crawlJob?.status).toBe('queued');
+
+    let markFetchEntered!: () => void;
+    const fetchEntered = new Promise<void>((resolve) => {
+      markFetchEntered = resolve;
+    });
+    let releaseFetch!: (value: {
+      title: string;
+      content: string;
+      imageUrl?: string;
+    }) => void;
+    const fetchGate = new Promise<{
+      title: string;
+      content: string;
+      imageUrl?: string;
+    }>((resolve) => {
+      releaseFetch = resolve;
+    });
+
+    vi.mocked(fetchPublisherArticle).mockImplementation(async () => {
+      markFetchEntered();
+      return await fetchGate;
+    });
+
+    const fullExtractedHtml =
+      '<p>Complete coalesced publisher article paragraph one with rich architectural details.</p>' +
+      '<p>Complete coalesced publisher article paragraph two shared across worker, reader, and manual API.</p>';
+
+    // 1. Start background worker crawl first so job transitions to 'processing' and enters publisher fetch
+    const workerPromise = runDueJobs({ now: now + 10, maxJobs: 1 });
+    await fetchEntered;
+    expect(getInFlightPublisherFetchCount()).toBe(1);
+
+    // 2. While worker fetch is in-flight, concurrently open reader page AND fire manual POST /content
+    const readerPromise = loadReaderPage({
+      params: { id: 'art-coalesce-3way' },
+      locals: { sessionId: 'sess-coalesce' },
+      url: new URL('http://localhost/articles/art-coalesce-3way'),
+    } as never) as Promise<{
+      article: { content: string; body_origin: string };
+      crawlStatus: string;
+    }>;
+
+    const manualPromise = postManualContent({
+      params: { id: 'art-coalesce-3way' },
+      locals: { sessionId: 'sess-coalesce' },
+      request: new Request(
+        'http://localhost/api/articles/art-coalesce-3way/content',
+        { method: 'POST' },
+      ),
+      url: new URL('http://localhost/api/articles/art-coalesce-3way/content'),
+    } as never);
+
+    expect(getInFlightPublisherFetchCount()).toBe(1);
+
+    releaseFetch({
+      title: 'Coalesced Story',
+      content: fullExtractedHtml,
+      imageUrl: 'https://pub.example.com/hero.jpg',
+    });
+
+    const [workerRes, readerData, manualRes] = await Promise.all([
+      workerPromise,
+      readerPromise,
+      manualPromise,
+    ]);
+
+    expect(fetchPublisherArticle).toHaveBeenCalledTimes(1);
+    expect(getInFlightPublisherFetchCount()).toBe(0);
+    expect(workerRes.completed).toBe(1);
+    expect(readerData.article.content).toContain(
+      'Complete coalesced publisher article paragraph two',
+    );
+    expect(manualRes.status).toBe(200);
+    const manualBody = (await manualRes.json()) as { content: string };
+    expect(manualBody.content).toContain(
+      'Complete coalesced publisher article paragraph two',
+    );
+
+    const storedArticle = db
+      .prepare('SELECT content, body_origin FROM articles WHERE id = ?')
+      .get('art-coalesce-3way') as { content: string; body_origin: string };
+    expect(storedArticle.body_origin).toBe('crawled');
+    expect(storedArticle.content).toContain(
+      'Complete coalesced publisher article paragraph one',
+    );
+
+    const settledJob = db
+      .prepare(
+        `SELECT status, result FROM jobs
+         WHERE type = 'article_crawl'
+           AND json_extract(payload, '$.articleId') = 'art-coalesce-3way'`,
+      )
+      .get() as { status: string; result: string };
+    expect(settledJob.status).toBe('completed');
+    expect(JSON.parse(settledJob.result)).toMatchObject({ upgraded: true });
+  });
+
+  it('evicts failed singleflight promises in finally without leaking memory so subsequent retries issue a fresh publisher fetch', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { fetchPublisherArticle } = await import('#lib/server/archive.ts');
+    const { crawlAndSaveArticleFullText, getInFlightPublisherFetchCount } =
+      await import('./article-crawl');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, use_proxy, fetch_full_text, created_at, updated_at)
+       VALUES ('feed-evict', 'https://evict.example.com/rss.xml', 'Evict Feed', 1, 0, 1, ?, ?)`,
+    ).run(now, now);
+    db.prepare(
+      `INSERT INTO articles (
+        id, feed_id, url, title, summary, content, body_origin,
+        read, saved, hidden, fetched_at, created_at, updated_at
+      ) VALUES (
+        'art-evict', 'feed-evict', 'https://evict.example.com/posts/fail-then-ok',
+        'Transient Failure Post', 'Short teaser…', '<p>Short teaser…</p>', 'summary',
+        0, 0, 0, ?, ?, ?
+      )`,
+    ).run(now, now, now);
+
+    let rejectFlight!: (err: Error) => void;
+    const failingPromise = new Promise<never>((_resolve, reject) => {
+      rejectFlight = reject;
+    });
+    vi.mocked(fetchPublisherArticle).mockImplementationOnce(
+      () => failingPromise,
+    );
+
+    const attemptA = crawlAndSaveArticleFullText('art-evict', {
+      interactive: true,
+      now,
+    });
+    const attemptB = crawlAndSaveArticleFullText('art-evict', {
+      interactive: false,
+      now,
+    });
+    expect(getInFlightPublisherFetchCount()).toBe(1);
+
+    rejectFlight(
+      Object.assign(new Error('HTTP 503 Service Unavailable'), {
+        httpStatus: 503,
+        retryable: true,
+      }),
+    );
+
+    const [resA, resB] = await Promise.all([attemptA, attemptB]);
+    expect(fetchPublisherArticle).toHaveBeenCalledTimes(1);
+    expect(getInFlightPublisherFetchCount()).toBe(0);
+    expect(resA).toMatchObject({ status: 'failed', upgraded: false });
+    expect(resB).toMatchObject({ status: 'failed', upgraded: false });
+
+    // Because finally evicted the failed flight, a fresh crawl invokes fetchPublisherArticle again and succeeds
+    vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
+      title: 'Recovered Post',
+      content:
+        '<p>Recovered full article body fetched cleanly on the next attempt after finally eviction.</p>',
+    });
+
+    const retryRes = await crawlAndSaveArticleFullText('art-evict', {
+      interactive: true,
+      now: now + 1_000,
+    });
+    expect(fetchPublisherArticle).toHaveBeenCalledTimes(2);
+    expect(getInFlightPublisherFetchCount()).toBe(0);
+    expect(retryRes).toMatchObject({ status: 'upgraded', upgraded: true });
+  });
+
+  it('monotonically retains upgraded: true and longest Retry-After across both interactive-first and worker-first settlement orders', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { fetchPublisherArticle } = await import('#lib/server/archive.ts');
+    const { enqueueArticleCrawl, getJob, runDueJobs, settleArticleCrawlJob } =
+      await import('./job-queue');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, use_proxy, fetch_full_text, created_at, updated_at)
+       VALUES ('feed-monotonic', 'https://mono.example.com/rss.xml', 'Monotonic Feed', 1, 0, 1, ?, ?)`,
+    ).run(now, now);
+
+    const insertStub = (id: string) => {
+      db.prepare(
+        `INSERT INTO articles (
+          id, feed_id, url, title, summary, content, body_origin,
+          read, saved, hidden, fetched_at, created_at, updated_at
+        ) VALUES (?, 'feed-monotonic', ?, 'Stub', 'Teaser…', '<p>Teaser…</p>', 'summary', 0, 0, 0, ?, ?, ?)`,
+      ).run(id, `https://mono.example.com/${id}`, now, now, now);
+    };
+
+    // Case 1: Interactive settles upgraded: true while worker is 'processing', then worker errors -> stays completed + upgraded: true
+    insertStub('art-upgrade-interactive-first');
+    const job1 = enqueueArticleCrawl('art-upgrade-interactive-first', {
+      feedId: 'feed-monotonic',
+      now,
+    })!;
+    let markJob1Entered!: () => void;
+    const job1Entered = new Promise<void>((r) => {
+      markJob1Entered = r;
+    });
+    let rejectJob1!: (err: Error) => void;
+    vi.mocked(fetchPublisherArticle).mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          markJob1Entered();
+          rejectJob1 = reject;
+        }),
+    );
+    const run1 = runDueJobs({ now: now + 10, maxJobs: 1 });
+    await job1Entered;
+    settleArticleCrawlJob('art-upgrade-interactive-first', 'completed', {
+      feedId: 'feed-monotonic',
+      now: now + 20,
+      result: { upgraded: true, status: 'upgraded', source: 'manual' },
+    });
+    rejectJob1(
+      Object.assign(new Error('HTTP 502 Bad Gateway'), {
+        httpStatus: 502,
+        retryable: true,
+      }),
+    );
+    await run1;
+    expect(getJob(job1.id)).toMatchObject({
+      status: 'completed',
+      errorMessage: '',
+      result: { upgraded: true },
+    });
+
+    // Case 2: Worker settles upgraded: true first, then late interactive settles upgraded: false / failed -> stays completed + upgraded: true
+    insertStub('art-upgrade-worker-first');
+    const job2 = enqueueArticleCrawl('art-upgrade-worker-first', {
+      feedId: 'feed-monotonic',
+      now,
+    })!;
+    vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
+      title: 'Upgraded by Worker',
+      content:
+        '<p>Full text extracted by background worker before late interactive settlement runs.</p>',
+    });
+    await runDueJobs({ now: now + 50, maxJobs: 1 });
+    expect(getJob(job2.id)).toMatchObject({
+      status: 'completed',
+      result: { upgraded: true },
+    });
+    settleArticleCrawlJob('art-upgrade-worker-first', 'completed', {
+      feedId: 'feed-monotonic',
+      recordIfMissing: true,
+      now: now + 60,
+      result: { upgraded: false, status: 'unchanged', source: 'app_open' },
+    });
+    settleArticleCrawlJob('art-upgrade-worker-first', 'failed', {
+      feedId: 'feed-monotonic',
+      recordIfMissing: true,
+      now: now + 70,
+      errorMessage: 'HTTP 503',
+      result: { upgraded: false, status: 'failed', retryable: true },
+    });
+    expect(getJob(job2.id)).toMatchObject({
+      status: 'completed',
+      errorMessage: '',
+      result: { upgraded: true },
+    });
+
+    // Case 3: Interactive records Retry-After: 3600s while worker is 'processing', then worker fails with shorter 60s Retry-After -> retains 3600s
+    const retryAfter3600 = now + 3_600_000;
+    const retryAfter60 = now + 60_000;
+    insertStub('art-retry-interactive-first');
+    const job3 = enqueueArticleCrawl('art-retry-interactive-first', {
+      feedId: 'feed-monotonic',
+      now,
+    })!;
+    let markJob3Entered!: () => void;
+    const job3Entered = new Promise<void>((r) => {
+      markJob3Entered = r;
+    });
+    let rejectJob3!: (err: Error) => void;
+    vi.mocked(fetchPublisherArticle).mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          markJob3Entered();
+          rejectJob3 = reject;
+        }),
+    );
+    const run3 = runDueJobs({ now: now + 100, maxJobs: 1 });
+    await job3Entered;
+    settleArticleCrawlJob('art-retry-interactive-first', 'failed', {
+      feedId: 'feed-monotonic',
+      recordIfMissing: true,
+      now: now + 110,
+      errorMessage: 'HTTP 429 Too Many Requests',
+      result: {
+        upgraded: false,
+        status: 'failed',
+        retryable: true,
+        permanent: false,
+        httpStatus: 429,
+        retryAt: retryAfter3600,
+        cooldownUntil: retryAfter3600,
+      },
+    });
+    rejectJob3(
+      Object.assign(new Error('HTTP 429 Short Window'), {
+        httpStatus: 429,
+        retryable: true,
+        retryAt: retryAfter60,
+      }),
+    );
+    await run3;
+    expect(getJob(job3.id)).toMatchObject({
+      status: 'queued',
+      scheduledAt: retryAfter3600,
+      result: {
+        retryAt: retryAfter3600,
+        cooldownUntil: retryAfter3600,
+      },
+    });
+
+    // Case 4: Worker requeues with Retry-After: 3600s first, then late interactive fails with shorter 60s Retry-After -> retains 3600s
+    insertStub('art-retry-worker-first');
+    const job4 = enqueueArticleCrawl('art-retry-worker-first', {
+      feedId: 'feed-monotonic',
+      now,
+    })!;
+    vi.mocked(fetchPublisherArticle).mockRejectedValueOnce(
+      Object.assign(new Error('HTTP 429 Publisher Rate Limit'), {
+        httpStatus: 429,
+        retryable: true,
+        retryAt: retryAfter3600,
+      }),
+    );
+    await runDueJobs({ now: now + 200, maxJobs: 1 });
+    expect(getJob(job4.id)).toMatchObject({
+      status: 'queued',
+      scheduledAt: retryAfter3600,
+      result: { retryAt: retryAfter3600 },
+    });
+    settleArticleCrawlJob('art-retry-worker-first', 'failed', {
+      feedId: 'feed-monotonic',
+      recordIfMissing: true,
+      now: now + 210,
+      errorMessage: 'HTTP 429 Short Interactive Window',
+      result: {
+        upgraded: false,
+        status: 'failed',
+        retryable: true,
+        permanent: false,
+        httpStatus: 429,
+        retryAt: retryAfter60,
+        cooldownUntil: retryAfter60,
+      },
+    });
+    expect(getJob(job4.id)).toMatchObject({
+      status: 'queued',
+      scheduledAt: retryAfter3600,
+      result: {
+        retryAt: retryAfter3600,
+        cooldownUntil: retryAfter3600,
+      },
+    });
+  });
 });
