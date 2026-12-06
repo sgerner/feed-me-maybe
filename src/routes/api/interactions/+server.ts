@@ -167,7 +167,6 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       hasOfflineProtocol && offlineKey
         ? `offline:${offlineKey}`
         : onlineIdempotencyKey;
-    const previousServerStateAt = readServerStateWatermark();
     try {
       const result = applyArticleState({
         articleIds: [articleId],
@@ -184,7 +183,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
           ? { visibleArticleIds }
           : {}),
       });
-      const serverStateAt = readServerStateWatermark();
+      const { previousServerStateAt, serverStateAt } = result;
       const after = result.changes?.[0]?.after;
       return Response.json({
         success: true,

@@ -17,7 +17,7 @@ const STATE_FILTER_VALUES = [
   'rejected',
 ] as const;
 
-type ExplicitSearchStateFilter = (typeof STATE_FILTER_VALUES)[number];
+export type ExplicitSearchStateFilter = (typeof STATE_FILTER_VALUES)[number];
 
 export const SEARCH_STATE_FILTERS = [
   { value: 'all', label: 'Everything', operator: '' },
@@ -1374,6 +1374,77 @@ export function renameCategoryInSearchQuery(
   return changed ? rewritten.join(' ').trim() : rawQuery;
 }
 
+export function removeCategoryFromSearchQuery(
+  rawQuery: string,
+  sourceCategory: string,
+  options: { caseInsensitive?: boolean } = {},
+): string {
+  const fromTrimmed = normalizeCategory(sourceCategory);
+  if (!fromTrimmed || !rawQuery.trim()) {
+    return rawQuery;
+  }
+  const caseInsensitive = options.caseInsensitive !== false;
+  const fromNormalized = caseInsensitive
+    ? normalizeCategoryKey(fromTrimmed)
+    : fromTrimmed;
+
+  const isMatchingCategoryToken = (token: string): boolean => {
+    if (isQuotedToken(token)) return false;
+    const match = token.match(/^(-?)category\s*:(.*)$/i);
+    if (!match) return false;
+    const value = normalizeCategory(unquoteSearchValue(match[2]));
+    if (!value) return false;
+    return caseInsensitive
+      ? normalizeCategoryKey(value) === fromNormalized
+      : value === fromTrimmed;
+  };
+
+  const tokens = tokenizeSearchInput(rawQuery);
+  let changed = false;
+  const kept: string[] = [];
+
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (
+      token === 'NOT' &&
+      i + 1 < tokens.length &&
+      isMatchingCategoryToken(tokens[i + 1])
+    ) {
+      changed = true;
+      i += 1;
+      continue;
+    }
+    if (isMatchingCategoryToken(token)) {
+      changed = true;
+      continue;
+    }
+    kept.push(token);
+  }
+
+  if (!changed) {
+    return rawQuery;
+  }
+
+  const cleaned: string[] = [];
+  for (const token of kept) {
+    if (token === 'OR') {
+      const prev = cleaned.at(-1);
+      if (!prev || prev === 'OR' || prev === 'NOT') {
+        continue;
+      }
+    }
+    cleaned.push(token);
+  }
+  while (
+    cleaned.length > 0 &&
+    (cleaned[cleaned.length - 1] === 'OR' ||
+      cleaned[cleaned.length - 1] === 'NOT')
+  ) {
+    cleaned.pop();
+  }
+
+  return cleaned.join(' ').trim();
+}
 export function applyMatchCountDelta(
   currentTotal: number,
   delta: number,
