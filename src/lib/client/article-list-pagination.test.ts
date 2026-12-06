@@ -319,6 +319,348 @@ describe('ArticleList cursor pagination and scroll restoration', () => {
     expect(componentSource).not.toContain('removedFromPage');
   });
 
+  it('preserves exact query parameter order and deduplicates items in allowPageFallback mode', async () => {
+    const streamUrl = buildArticlesStreamUrl({
+      origin: 'http://localhost',
+      cursor: 'opaque-cursor-1',
+      limit: 15,
+      feedId: 'feed-7',
+      searchParams: {
+        snapshotAt: '1700000000000',
+        unread: '1',
+        page: '99',
+        offset: '50',
+        limit: '500',
+        excludeIds: 'x,y',
+        excludeId: 'z',
+        feedId: 'ignored-feed',
+        cursor: 'ignored-cursor',
+        category: 'systems',
+      },
+    });
+    expect(Array.from(streamUrl.searchParams.entries())).toEqual([
+      ['limit', '15'],
+      ['feedId', 'feed-7'],
+      ['snapshotAt', '1700000000000'],
+      ['unread', '1'],
+      ['category', 'systems'],
+      ['cursor', 'opaque-cursor-1'],
+    ]);
+
+    let uncalledCount = 0;
+    const disabledFallback = await fetchNextArticlesPage({
+      articles: [{ id: 'a1' }],
+      page: 1,
+      nextCursor: null,
+      origin: 'http://localhost',
+      fetcher: (async () => {
+        uncalledCount += 1;
+        return new Response(JSON.stringify({ articles: [{ id: 'a2' }] }));
+      }) as typeof fetch,
+    });
+    expect(uncalledCount).toBe(0);
+    expect(disabledFallback).toEqual({
+      ok: true,
+      articles: [{ id: 'a1' }],
+      appendedArticles: [],
+      page: 1,
+      nextCursor: null,
+      hasMore: false,
+      advanced: false,
+    });
+
+    const requestedUrls: URL[] = [];
+    const fallbackResult = await fetchNextArticlesPage({
+      articles: [{ id: 'a1' }, { id: 'a2' }],
+      page: 2,
+      nextCursor: null,
+      allowPageFallback: true,
+      origin: 'http://localhost',
+      limit: 3,
+      feedId: 'feed-42',
+      searchParams: {
+        snapshotAt: '1700000000000',
+        unread: '1',
+        page: '99',
+        offset: '25',
+        limit: '100',
+        excludeIds: 'a1,a2',
+        excludeId: 'a1',
+        feedId: 'wrong-feed',
+        cursor: 'wrong-cursor',
+        category: 'ai',
+      },
+      fetcher: (async (input) => {
+        requestedUrls.push(new URL(String(input)));
+        return new Response(
+          JSON.stringify({
+            articles: [{ id: 'a2' }, { id: 'a3' }, { id: 'a3' }],
+            nextCursor: '  next-cur-3  ',
+          }),
+          { status: 200 },
+        );
+      }) as typeof fetch,
+    });
+
+    expect(requestedUrls).toHaveLength(1);
+    expect(Array.from(requestedUrls[0]!.searchParams.entries())).toEqual([
+      ['page', '3'],
+      ['limit', '3'],
+      ['feedId', 'feed-42'],
+      ['snapshotAt', '1700000000000'],
+      ['unread', '1'],
+      ['category', 'ai'],
+    ]);
+    expect(fallbackResult).toEqual({
+      ok: true,
+      articles: [{ id: 'a1' }, { id: 'a2' }, { id: 'a3' }],
+      appendedArticles: [{ id: 'a3' }],
+      page: 3,
+      nextCursor: 'next-cur-3',
+      hasMore: true,
+      advanced: true,
+    });
+
+    const emptyFallback = await fetchNextArticlesPage({
+      articles: [{ id: 'a1' }],
+      page: 2,
+      nextCursor: null,
+      allowPageFallback: true,
+      origin: 'http://localhost',
+      fetcher: (async () =>
+        new Response(JSON.stringify({ articles: [], nextCursor: 'ignored' }), {
+          status: 200,
+        })) as typeof fetch,
+    });
+    expect(emptyFallback).toEqual({
+      ok: true,
+      articles: [{ id: 'a1' }],
+      appendedArticles: [],
+      page: 2,
+      nextCursor: null,
+      hasMore: false,
+      advanced: false,
+    });
+  });
+
+  it('stops on self-referential cursors in fetchNextArticlesPage and restoreArticlesThroughPage', async () => {
+    let overlappingCalls = 0;
+    const overlappingSelfRef = await fetchNextArticlesPage({
+      articles: [{ id: 'a1' }],
+      page: 1,
+      nextCursor: 'cur-self',
+      origin: 'http://localhost',
+      fetcher: (async () => {
+        overlappingCalls += 1;
+        return new Response(
+          JSON.stringify({
+            articles: [{ id: 'a1' }],
+            nextCursor: '  cur-self  ',
+          }),
+          { status: 200 },
+        );
+      }) as typeof fetch,
+    });
+    expect(overlappingCalls).toBe(1);
+    expect(overlappingSelfRef).toEqual({
+      ok: true,
+      articles: [{ id: 'a1' }],
+      appendedArticles: [],
+      page: 1,
+      nextCursor: null,
+      hasMore: false,
+      advanced: false,
+    });
+
+    let advancingCalls = 0;
+    const newItemsSelfRef = await fetchNextArticlesPage({
+      articles: [{ id: 'a1' }],
+      page: 1,
+      nextCursor: 'cur-self-2',
+      origin: 'http://localhost',
+      fetcher: (async () => {
+        advancingCalls += 1;
+        return new Response(
+          JSON.stringify({
+            articles: [{ id: 'a1' }, { id: 'a2' }],
+            nextCursor: 'cur-self-2',
+          }),
+          { status: 200 },
+        );
+      }) as typeof fetch,
+    });
+    expect(advancingCalls).toBe(1);
+    expect(newItemsSelfRef).toEqual({
+      ok: true,
+      articles: [{ id: 'a1' }, { id: 'a2' }],
+      appendedArticles: [{ id: 'a2' }],
+      page: 2,
+      nextCursor: null,
+      hasMore: false,
+      advanced: true,
+    });
+
+    let restoreCalls = 0;
+    const restoredSelfRef = await restoreArticlesThroughPage({
+      articles: [{ id: 'a1' }],
+      page: 1,
+      targetPage: 4,
+      hasMore: true,
+      nextCursor: 'restore-self',
+      origin: 'http://localhost',
+      pageSize: 2,
+      fetcher: (async () => {
+        restoreCalls += 1;
+        return new Response(
+          JSON.stringify({
+            articles: [{ id: 'a1' }, { id: 'a2' }, { id: 'a2' }],
+            nextCursor: 'restore-self',
+          }),
+          { status: 200 },
+        );
+      }) as typeof fetch,
+    });
+    expect(restoreCalls).toBe(1);
+    expect(restoredSelfRef).toEqual({
+      articles: [{ id: 'a1' }, { id: 'a2' }],
+      page: 3,
+      nextCursor: null,
+      hasMore: false,
+      error: false,
+    });
+  });
+
+  it('handles non-OK responses and exits immediately on AbortError across pagination and restoration', async () => {
+    const fallbackNonOk = await fetchNextArticlesPage({
+      articles: [{ id: 'a1' }],
+      page: 1,
+      nextCursor: null,
+      allowPageFallback: true,
+      origin: 'http://localhost',
+      fetcher: (async () =>
+        new Response('Bad Gateway', { status: 502 })) as typeof fetch,
+    });
+    expect(fallbackNonOk).toEqual({ ok: false, status: 502 });
+
+    let cursorNonOkCalls = 0;
+    const cursorNonOk = await fetchNextArticlesPage({
+      articles: [{ id: 'a1' }],
+      page: 1,
+      nextCursor: 'cur-1',
+      origin: 'http://localhost',
+      fetcher: (async () => {
+        cursorNonOkCalls += 1;
+        return new Response('Service Unavailable', { status: 503 });
+      }) as typeof fetch,
+    });
+    expect(cursorNonOkCalls).toBe(1);
+    expect(cursorNonOk).toEqual({ ok: false, status: 503 });
+
+    let restoreNonOkCalls = 0;
+    const restoreNonOk = await restoreArticlesThroughPage({
+      articles: [{ id: 'a1' }],
+      page: 1,
+      targetPage: 3,
+      hasMore: true,
+      nextCursor: 'cur-1',
+      origin: 'http://localhost',
+      pageSize: 1,
+      fetcher: (async (input) => {
+        restoreNonOkCalls += 1;
+        const url = new URL(String(input));
+        if (url.searchParams.get('cursor') === 'cur-1') {
+          return new Response(
+            JSON.stringify({ articles: [{ id: 'a2' }], nextCursor: 'cur-2' }),
+            { status: 200 },
+          );
+        }
+        return new Response('Upstream error', { status: 502 });
+      }) as typeof fetch,
+    });
+    expect(restoreNonOkCalls).toBe(2);
+    expect(restoreNonOk).toEqual({
+      articles: [{ id: 'a1' }, { id: 'a2' }],
+      page: 2,
+      nextCursor: 'cur-2',
+      hasMore: true,
+      error: false,
+    });
+
+    const controller = new AbortController();
+    controller.abort();
+    const abortErr = new DOMException(
+      'The operation was aborted.',
+      'AbortError',
+    );
+    let receivedSignal: AbortSignal | undefined;
+    let cursorAbortCalls = 0;
+
+    await expect(
+      fetchNextArticlesPage({
+        articles: [{ id: 'a1' }],
+        page: 1,
+        nextCursor: 'cur-abort',
+        origin: 'http://localhost',
+        signal: controller.signal,
+        fetcher: (async (_input, init) => {
+          cursorAbortCalls += 1;
+          receivedSignal = init?.signal ?? undefined;
+          throw abortErr;
+        }) as typeof fetch,
+      }),
+    ).rejects.toBe(abortErr);
+    expect(cursorAbortCalls).toBe(1);
+    expect(receivedSignal).toBe(controller.signal);
+
+    let fallbackAbortCalls = 0;
+    await expect(
+      fetchNextArticlesPage({
+        articles: [{ id: 'a1' }],
+        page: 1,
+        nextCursor: null,
+        allowPageFallback: true,
+        origin: 'http://localhost',
+        signal: controller.signal,
+        fetcher: (async () => {
+          fallbackAbortCalls += 1;
+          throw abortErr;
+        }) as typeof fetch,
+      }),
+    ).rejects.toBe(abortErr);
+    expect(fallbackAbortCalls).toBe(1);
+
+    let restoreAbortCalls = 0;
+    const restoreAborted = await restoreArticlesThroughPage({
+      articles: [{ id: 'a1' }],
+      page: 1,
+      targetPage: 3,
+      hasMore: true,
+      nextCursor: 'cur-1',
+      origin: 'http://localhost',
+      pageSize: 1,
+      createSignal: () => controller.signal,
+      fetcher: (async (input) => {
+        restoreAbortCalls += 1;
+        const url = new URL(String(input));
+        if (url.searchParams.get('cursor') === 'cur-1') {
+          return new Response(
+            JSON.stringify({ articles: [{ id: 'a2' }], nextCursor: 'cur-2' }),
+            { status: 200 },
+          );
+        }
+        throw abortErr;
+      }) as typeof fetch,
+    });
+    expect(restoreAbortCalls).toBe(2);
+    expect(restoreAborted).toEqual({
+      articles: [{ id: 'a1' }, { id: 'a2' }],
+      page: 2,
+      nextCursor: 'cur-2',
+      hasMore: true,
+      error: true,
+    });
+  });
+
   it('advances across rank-dropped overlapping cursor batches and deduplicates rank changes between pages', async () => {
     const { load: homeLoad } = await import('../../routes/+page.server');
     const { GET } = await import('../../routes/api/articles/+server');
