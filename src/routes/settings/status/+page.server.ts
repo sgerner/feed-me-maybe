@@ -89,7 +89,11 @@ export const load: PageServerLoad = async ({ locals }) => {
        WHERE j.type = ?
          AND j.status = 'failed'
          AND f.enabled = 1
-         AND (COALESCE(f.fetch_full_text, 0) = 1 OR COALESCE(TRIM(f.css_selector), '') != '')
+         AND (
+           COALESCE(f.fetch_full_text, 0) = 1
+           OR COALESCE(TRIM(f.css_selector), '') != ''
+           OR COALESCE(TRIM(f.remove_selector), '') != ''
+         )
          AND COALESCE(a.read, 0) = 0
          AND COALESCE(a.hidden, 0) = 0
          AND COALESCE(a.rejected, 0) = 0
@@ -100,6 +104,7 @@ export const load: PageServerLoad = async ({ locals }) => {
          AND (
            COALESCE(a.body_origin, 'empty') IN ('empty', 'summary')
            OR COALESCE(TRIM(f.css_selector), '') != ''
+           OR COALESCE(TRIM(f.remove_selector), '') != ''
          )
          AND NOT EXISTS (
            SELECT 1 FROM jobs active

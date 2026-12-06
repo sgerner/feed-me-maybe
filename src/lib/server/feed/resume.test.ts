@@ -3936,4 +3936,77 @@ describe('synchronous feed resume reconciliation', () => {
       setFeedFetchSettledHandler(null);
     }
   });
+
+  it('queues forced article_crawl jobs with removeSelector for unread full-body items on resume without premature body auto-hides while protecting saved snapshots', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { recordInteraction } = await import('#lib/server/interactions.ts');
+    const { reconcileResumedFeeds } =
+      await import('#lib/server/feed/resume.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, css_selector, remove_selector, use_proxy, created_at, updated_at)
+       VALUES
+         ('feed-resume-train-obit', 'https://resume-train.example/rss', 'Resume Train', 1, 0, '', '', 0, ?, ?),
+         ('feed-resume-rm', 'https://resume-rm.example/rss', 'Resume Remove Selector', 1, 1, '', '  .sponsor-obit  ', 0, ?, ?)`,
+    ).run(now, now, now, now);
+
+    for (let i = 1; i <= 4; i += 1) {
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, content, categories, fetched_at, created_at, updated_at)
+         VALUES (?, 'feed-resume-train-obit', ?, ?, 'Obituary notice', '<p>In memoriam notice.</p>', '[]', ?, ?, ?)`,
+      ).run(
+        `res-obit-${i}`,
+        `https://resume-train.example/obit-${i}`,
+        `In Memoriam Notice ${i}`,
+        now - i * 1000,
+        now,
+        now,
+      );
+      recordInteraction(`res-obit-${i}`, 'thumbs_down');
+    }
+    db.prepare('DELETE FROM jobs').run();
+    db.prepare('DELETE FROM ranking_refresh_queue').run();
+
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, read, saved, hidden, fetched_at, created_at, updated_at)
+       VALUES
+         ('res-rm-unread-full', 'feed-resume-rm', 'https://resume-rm.example/1', 'Database WAL Internals', 'Short summary.', '<article><p>Deep technical analysis of write-ahead logging.</p><div class="sponsor-obit">In Memoriam: sponsored tribute.</div></article>', 'full', 0, 0, 0, ?, ?, ?),
+         ('res-rm-saved-full', 'feed-resume-rm', 'https://resume-rm.example/2', 'Saved WAL Bookmark', 'Short summary.', '<p>Saved full body snapshot.</p>', 'full', 0, 1, 0, ?, ?, ?)`,
+    ).run(now - 100, now, now, now - 200, now, now);
+
+    const resumed = reconcileResumedFeeds(['feed-resume-rm'], {
+      now,
+      enqueueFetch: false,
+      db,
+    });
+    expect(resumed.articlesHidden).toBe(0);
+    expect(resumed.crawlJobsQueued).toBe(1);
+
+    expect(
+      db
+        .prepare('SELECT hidden FROM articles WHERE id = ?')
+        .pluck()
+        .get('res-rm-unread-full'),
+    ).toBe(0);
+
+    const crawlPayloads = db
+      .prepare(
+        "SELECT payload FROM jobs WHERE type = 'article_crawl' AND status = 'queued'",
+      )
+      .pluck()
+      .all()
+      .map((raw) => JSON.parse(String(raw)));
+    expect(crawlPayloads).toEqual([
+      {
+        articleId: 'res-rm-unread-full',
+        feedId: 'feed-resume-rm',
+        cssSelector: '',
+        removeSelector: '.sponsor-obit',
+        useProxy: false,
+        force: true,
+      },
+    ]);
+  });
 });

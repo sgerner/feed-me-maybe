@@ -163,6 +163,7 @@ function isFetchLogStillActive(
   columnOptions?: {
     includeFetchFullText?: boolean;
     includeCssSelector?: boolean;
+    includeRemoveSelector?: boolean;
     includeUseProxy?: boolean;
     includeSourceType?: boolean;
   },
@@ -171,6 +172,7 @@ function isFetchLogStillActive(
       active: true;
       fetchFullText: boolean;
       cssSelector: string | null;
+      removeSelector: string | null;
       useProxy: number | null;
       sourceType: string | null;
     }
@@ -182,6 +184,7 @@ function isFetchLogStillActive(
                f.enabled,
                ${columnOptions?.includeFetchFullText ? 'f.fetch_full_text' : '0'} AS fetch_full_text,
                ${columnOptions?.includeCssSelector ? 'f.css_selector' : "''"} AS css_selector,
+               ${columnOptions?.includeRemoveSelector ? 'f.remove_selector' : "''"} AS remove_selector,
                ${columnOptions?.includeUseProxy ? 'f.use_proxy' : '0'} AS use_proxy,
                ${columnOptions?.includeSourceType ? 'f.source_type' : "'rss'"} AS source_type,
                l.status AS log_status,
@@ -203,6 +206,7 @@ function isFetchLogStillActive(
         enabled: number | null;
         fetch_full_text: number | null;
         css_selector: string | null;
+        remove_selector: string | null;
         use_proxy: number | null;
         source_type: string | null;
         log_status: string | null;
@@ -228,6 +232,7 @@ function isFetchLogStillActive(
     active: true,
     fetchFullText: Boolean(row.fetch_full_text),
     cssSelector: row.css_selector ?? null,
+    removeSelector: row.remove_selector ?? null,
     useProxy: row.use_proxy ?? null,
     sourceType: row.source_type ?? null,
   };
@@ -1280,12 +1285,15 @@ export function commitFetchedFeedResult(options: {
     payload: ArticleWebhookPayload;
   }> = [];
   const crawlQueuedArticleIds = new Set<string>();
+  const crawlPendingArticleIds = new Set<string>();
+  const deferredBodyPrefIds = new Set<string>();
   const aiQueuedArticleIds = new Set<string>();
   const rankingArticleIds = new Set<string>();
   const queueAi = fetchResult.items.length > 0 && isAiProcessingConfigured();
   const supportsExternalUrl = hasArticleColumn('external_url');
   const supportsBodyOrigin = hasArticleColumn('body_origin');
   const supportsCssSelector = hasFeedColumn('css_selector');
+  const supportsRemoveSelector = hasFeedColumn('remove_selector');
   const supportsUseProxy = hasFeedColumn('use_proxy');
   const supportsSourceType = hasFeedColumn('source_type');
   const supportsCommentsUrl = hasArticleColumn('comments_url');
@@ -1307,6 +1315,7 @@ export function commitFetchedFeedResult(options: {
         {
           includeFetchFullText: supportsFetchFullText,
           includeCssSelector: supportsCssSelector,
+          includeRemoveSelector: supportsRemoveSelector,
           includeUseProxy: supportsUseProxy,
           includeSourceType: supportsSourceType,
         },
@@ -1328,6 +1337,7 @@ export function commitFetchedFeedResult(options: {
       isRedditFeed = state.sourceType === 'reddit';
       crawlSettings = normalizeCrawlSettings({
         cssSelector: state.cssSelector,
+        removeSelector: state.removeSelector,
         useProxy: state.useProxy,
       });
       queueFullTextCrawl = Boolean(
@@ -1339,6 +1349,7 @@ export function commitFetchedFeedResult(options: {
           `SELECT url, enabled,
                   ${supportsFetchFullText ? 'fetch_full_text' : '0 AS fetch_full_text'},
                   ${supportsCssSelector ? 'css_selector' : "'' AS css_selector"},
+                  ${supportsRemoveSelector ? 'remove_selector' : "'' AS remove_selector"},
                   ${supportsUseProxy ? 'use_proxy' : '0 AS use_proxy'},
                   ${supportsSourceType ? 'source_type' : "'rss' AS source_type"}
            FROM feeds WHERE id = ?`,
@@ -1349,6 +1360,7 @@ export function commitFetchedFeedResult(options: {
             enabled: number | null;
             fetch_full_text: number | null;
             css_selector: string | null;
+            remove_selector: string | null;
             use_proxy: number | null;
             source_type: string | null;
           }
@@ -1368,6 +1380,7 @@ export function commitFetchedFeedResult(options: {
       isRedditFeed = feedCrawlConfig.source_type === 'reddit';
       crawlSettings = normalizeCrawlSettings({
         cssSelector: feedCrawlConfig.css_selector,
+        removeSelector: feedCrawlConfig.remove_selector,
         useProxy: feedCrawlConfig.use_proxy,
       });
       const liveFeed = feedCrawlConfig;
@@ -2205,36 +2218,39 @@ export function commitFetchedFeedResult(options: {
       let existingVisible =
         !existing.hidden && !existing.rejected && !existing.thumbs_down;
 
-      const maybeEnqueueExistingCrawl = () => {
+      const resolveExistingShouldCrawl = (): boolean => {
         if (
-          queueFullTextCrawl &&
-          existingVisible &&
-          !existing.read &&
-          !(existing.saved && existing.has_content) &&
-          Boolean((existing.external_url || existing.url).trim())
+          !queueFullTextCrawl ||
+          !existingVisible ||
+          existing.read ||
+          (existing.saved && existing.has_content) ||
+          !(existing.external_url || existing.url).trim()
         ) {
-          let origin = isArticleBodyOrigin(existing.body_origin)
-            ? existing.body_origin
-            : undefined;
-          if (!origin) {
-            origin = checkIsCrawledBody()
-              ? 'crawled'
-              : resolveArticleBodyOrigin({
-                  bodyOrigin: shouldUpgradeContent
-                    ? item.bodyOrigin
-                    : undefined,
-                  summary: existing.summary,
-                  content: getStoredContent(),
-                });
-          }
-          if (shouldCrawlArticleBody(origin, crawlSettings.cssSelector)) {
-            crawlCandidateIds.push(existing.id);
-          }
+          return false;
         }
+        let origin = isArticleBodyOrigin(existing.body_origin)
+          ? existing.body_origin
+          : undefined;
+        if (!origin) {
+          origin = checkIsCrawledBody()
+            ? 'crawled'
+            : resolveArticleBodyOrigin({
+                bodyOrigin: shouldUpgradeContent ? item.bodyOrigin : undefined,
+                summary: existing.summary,
+                content: getStoredContent(),
+              });
+        }
+        return shouldCrawlArticleBody(
+          origin,
+          crawlSettings.cssSelector,
+          crawlSettings.removeSelector,
+        );
       };
 
       if (!textOrMetaMutated) {
-        maybeEnqueueExistingCrawl();
+        if (resolveExistingShouldCrawl()) {
+          crawlCandidateIds.push(existing.id);
+        }
         return;
       }
 
@@ -2261,13 +2277,20 @@ export function commitFetchedFeedResult(options: {
         prevAuthor === existing.author &&
         prevCategories === existing.categories;
 
+      const existingShouldCrawl = resolveExistingShouldCrawl();
+
       if (
         !onlyIgnoredSummaryChurn &&
         existingVisible &&
         !existing.read &&
         !existing.saved
       ) {
-        if (options.now !== undefined) {
+        if (existingShouldCrawl) {
+          preferencesMod.applyPreferenceModelToArticle(existing.id, {
+            ...(options.now !== undefined ? { db, now: batchFetchedAt } : {}),
+            ignoreBodyContent: true,
+          });
+        } else if (options.now !== undefined) {
           preferencesMod.applyPreferenceModelToArticle(existing.id, {
             db,
             now: batchFetchedAt,
@@ -2294,9 +2317,20 @@ export function commitFetchedFeedResult(options: {
         }
       }
 
-      maybeEnqueueExistingCrawl();
+      if (existingVisible && existingShouldCrawl) {
+        crawlCandidateIds.push(existing.id);
+        if (!onlyIgnoredSummaryChurn && !existing.read && !existing.saved) {
+          deferredBodyPrefIds.add(existing.id);
+        }
+      }
 
-      preferencesMod.updateHeuristicScore(existing.id);
+      if (existingVisible && existingShouldCrawl) {
+        preferencesMod.updateHeuristicScore(existing.id, {
+          ignoreBodyContent: true,
+        });
+      } else {
+        preferencesMod.updateHeuristicScore(existing.id);
+      }
       refreshCombinedScore(existing.id);
 
       if (existing.read && !existing.saved) return;
@@ -2590,7 +2624,11 @@ export function commitFetchedFeedResult(options: {
         shouldCrawl:
           queueFullTextCrawl &&
           Boolean((item.externalUrl || normalizedUrl).trim()) &&
-          shouldCrawlArticleBody(bodyOrigin, crawlSettings.cssSelector),
+          shouldCrawlArticleBody(
+            bodyOrigin,
+            crawlSettings.cssSelector,
+            crawlSettings.removeSelector,
+          ),
       });
       storedContentById.set(articleId, sanitizedContent);
 
@@ -2637,6 +2675,13 @@ export function commitFetchedFeedResult(options: {
     flushPendingInserts();
 
     if (newArticleIds.length > 0) {
+      const newIgnoreBodyIds = new Set<string>();
+      for (const meta of newlyInsertedMeta) {
+        if (meta.shouldCrawl) {
+          newIgnoreBodyIds.add(meta.articleId);
+        }
+      }
+
       let batchHiddenIds: Set<string> | null = null;
       if (
         'applyPreferenceModelToArticles' in preferencesMod &&
@@ -2644,14 +2689,25 @@ export function commitFetchedFeedResult(options: {
       ) {
         const result = preferencesMod.applyPreferenceModelToArticles(
           newArticleIds,
-          { db, now: batchFetchedAt },
+          {
+            db,
+            now: batchFetchedAt,
+            ...(newIgnoreBodyIds.size > 0
+              ? { ignoreBodyContentIds: newIgnoreBodyIds }
+              : {}),
+          },
         );
         if (result instanceof Set) {
           batchHiddenIds = result;
         }
       } else {
         for (const articleId of newArticleIds) {
-          if (options.now !== undefined) {
+          if (newIgnoreBodyIds.has(articleId)) {
+            preferencesMod.applyPreferenceModelToArticle(articleId, {
+              ...(options.now !== undefined ? { db, now: batchFetchedAt } : {}),
+              ignoreBodyContent: true,
+            });
+          } else if (options.now !== undefined) {
             preferencesMod.applyPreferenceModelToArticle(articleId, {
               db,
               now: batchFetchedAt,
@@ -2720,6 +2776,7 @@ export function commitFetchedFeedResult(options: {
           visibleNewArticleIds.push(articleId);
           if (shouldCrawl) {
             crawlCandidateIds.push(articleId);
+            deferredBodyPrefIds.add(articleId);
           }
           if (queueAi && hasAnalysisText) {
             aiCandidateIds.push(articleId);
@@ -2753,10 +2810,72 @@ export function commitFetchedFeedResult(options: {
         now: batchFetchedAt,
         db,
         queuedIds: crawlQueuedArticleIds,
+        activeOrQueuedIds: crawlPendingArticleIds,
       });
     }
+
+    const settledDeferredIds =
+      deferredBodyPrefIds.size > 0
+        ? [...deferredBodyPrefIds].filter(
+            (id) => !crawlPendingArticleIds.has(id),
+          )
+        : [];
+    const postDeferredHiddenIds = new Set<string>();
+    if (settledDeferredIds.length > 0) {
+      if (
+        'applyPreferenceModelToArticles' in preferencesMod &&
+        typeof preferencesMod.applyPreferenceModelToArticles === 'function'
+      ) {
+        const hidden = preferencesMod.applyPreferenceModelToArticles(
+          settledDeferredIds,
+          { db, now: batchFetchedAt },
+        );
+        if (hidden instanceof Set) {
+          for (const id of hidden) {
+            postDeferredHiddenIds.add(id);
+          }
+        }
+      } else {
+        for (const id of settledDeferredIds) {
+          if (options.now !== undefined) {
+            preferencesMod.applyPreferenceModelToArticle(id, {
+              db,
+              now: batchFetchedAt,
+            });
+          } else {
+            preferencesMod.applyPreferenceModelToArticle(id);
+          }
+          const vis = db
+            .prepare(
+              'SELECT hidden, rejected, thumbs_down FROM articles WHERE id = ?',
+            )
+            .get(id) as
+            | { hidden: number; rejected: number; thumbs_down: number }
+            | undefined;
+          if (!vis || vis.hidden || vis.rejected || vis.thumbs_down) {
+            postDeferredHiddenIds.add(id);
+          }
+        }
+      }
+      for (const hiddenId of postDeferredHiddenIds) {
+        cancelQueuedArticleWork.run(hiddenId);
+        rankingArticleIds.delete(hiddenId);
+        const existingEntry = existingById.get(hiddenId);
+        if (existingEntry) {
+          existingEntry.hidden = 1;
+        }
+      }
+      if (postDeferredHiddenIds.size > 0 && webhookDispatches.length > 0) {
+        for (let i = webhookDispatches.length - 1; i >= 0; i -= 1) {
+          if (postDeferredHiddenIds.has(webhookDispatches[i].articleId)) {
+            webhookDispatches.splice(i, 1);
+          }
+        }
+      }
+    }
+
     const eligibleAiIds = aiCandidateIds.filter(
-      (id) => !crawlQueuedArticleIds.has(id),
+      (id) => !crawlPendingArticleIds.has(id) && !postDeferredHiddenIds.has(id),
     );
     if (eligibleAiIds.length > 0) {
       enqueueAiProcessBatch(eligibleAiIds, {
@@ -2833,7 +2952,7 @@ export function commitFetchedFeedResult(options: {
   for (const articleId of rankingArticleIds) {
     if (
       !aiQueuedArticleIds.has(articleId) &&
-      !crawlQueuedArticleIds.has(articleId)
+      !crawlPendingArticleIds.has(articleId)
     ) {
       jevArticleIds.push(articleId);
     }

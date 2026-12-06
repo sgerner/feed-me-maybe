@@ -8269,4 +8269,271 @@ describe('feed job queue', () => {
       errorMessage: 'Feed not found',
     });
   });
+
+  it('unifies removeSelector across crawl readiness SQL, backfills, retries, legacy stamping, and evaluates deferred preferences on terminal crawls', async () => {
+    const archiveMod = await import('#lib/server/archive.ts');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const { recordInteraction } = await import('#lib/server/interactions.ts');
+    const { sqlArticleCrawlUnsettled, sqlArticleNeedsEligibleCrawl } =
+      await import('./enrichment-sql');
+    const {
+      doesCrawlPayloadMatchSettings,
+      enqueueArticleCrawlBackfill,
+      enqueueUnreadStubCrawlsForFeed,
+      normalizeCrawlSettings,
+      retryFailedArticleCrawls,
+      runDueJobs,
+      stampLegacyCrawlJobSettingsForFeed,
+    } = await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+    const originalJevApiKey = process.env.JEV_API_KEY;
+    process.env.JEV_API_KEY = 'test-jev-key';
+
+    const config = encrypt(JSON.stringify({ apiKey: 'fixture-key' }));
+    db.prepare(
+      'INSERT INTO provider_configs (id, provider_id, model_id, enabled, api_key_encrypted, api_key_nonce, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?, ?, ?)',
+    ).run(
+      'provider-rm-queue',
+      'test-provider',
+      'test-model',
+      config.encrypted,
+      config.nonce,
+      now,
+      now,
+    );
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, css_selector, remove_selector, created_at, updated_at)
+       VALUES
+         ('feed-train-q', 'https://train-q.example/rss', 'Train Q', 1, 0, '', '', ?, ?),
+         ('feed-rm-q', 'https://rm-q.example/rss', 'Remove Selector Queue Feed', 1, 1, '', ' .ad-slot, .obit-banner ', ?, ?)`,
+    ).run(now, now, now, now);
+
+    for (let i = 1; i <= 4; i += 1) {
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, content, categories, fetched_at, created_at, updated_at)
+         VALUES (?, 'feed-train-q', ?, ?, 'Obituary notice', '<p>In memoriam notice.</p>', '[]', ?, ?, ?)`,
+      ).run(
+        `q-obit-${i}`,
+        `https://train-q.example/obit-${i}`,
+        `In Memoriam Notice ${i}`,
+        now - i * 1000,
+        now,
+        now,
+      );
+      recordInteraction(`q-obit-${i}`, 'thumbs_down');
+    }
+    db.prepare('DELETE FROM jobs').run();
+    db.prepare('DELETE FROM ranking_refresh_queue').run();
+
+    // Unit checks on normalizeCrawlSettings and doesCrawlPayloadMatchSettings
+    const normalized = normalizeCrawlSettings({
+      cssSelector: '  ',
+      removeSelector: ' .ad-slot, .obit-banner ',
+      useProxy: false,
+    });
+    expect(normalized).toEqual({
+      cssSelector: '',
+      removeSelector: '.ad-slot, .obit-banner',
+      useProxy: false,
+      authFingerprint: '',
+    });
+    expect(
+      doesCrawlPayloadMatchSettings(
+        { articleId: 'x', cssSelector: '', useProxy: false },
+        normalized,
+      ),
+    ).toBe(false);
+    expect(
+      doesCrawlPayloadMatchSettings(
+        {
+          articleId: 'x',
+          cssSelector: '',
+          removeSelector: '.ad-slot, .obit-banner',
+          useProxy: false,
+        },
+        normalized,
+      ),
+    ).toBe(true);
+
+    const pollutedRssBody = `<article><p>${'Detailed compiler optimization report with register allocation benchmarks. '.repeat(8)}</p><aside class="obit-banner">In Memoriam: sponsored memorial notice.</aside></article>`;
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, read, saved, hidden, fetched_at, created_at, updated_at)
+       VALUES
+         ('rm-upgrade-ok', 'feed-rm-q', 'https://rm-q.example/upgrade', 'Compiler Register Allocation', 'Short summary.', ?, 'full', 0, 0, 0, ?, ?, ?),
+         ('rm-crawl-fail', 'feed-rm-q', 'https://rm-q.example/fail', 'Linker Throughput Notes', 'Short summary.', ?, 'full', 0, 0, 0, ?, ?, ?),
+         ('rm-saved-snap', 'feed-rm-q', 'https://rm-q.example/saved', 'Saved Snapshot Story', 'Short summary.', '<p>Protected saved snapshot content.</p>', 'full', 0, 1, 0, ?, ?, ?)`,
+    ).run(
+      pollutedRssBody,
+      now - 10,
+      now,
+      now,
+      pollutedRssBody,
+      now - 20,
+      now,
+      now,
+      now - 30,
+      now,
+      now,
+    );
+
+    const checkNeedsCrawl = db.prepare(
+      `SELECT CASE WHEN ${sqlArticleNeedsEligibleCrawl('a', 'f')} THEN 1 ELSE 0 END AS needs_crawl,
+                CASE WHEN ${sqlArticleCrawlUnsettled('a', 'f')} THEN 1 ELSE 0 END AS unsettled
+         FROM articles a
+         JOIN feeds f ON f.id = a.feed_id
+         WHERE a.id = ?`,
+    );
+    expect(checkNeedsCrawl.get('rm-upgrade-ok')).toEqual({
+      needs_crawl: 1,
+      unsettled: 1,
+    });
+    expect(checkNeedsCrawl.get('rm-saved-snap')).toEqual({
+      needs_crawl: 0,
+      unsettled: 0,
+    });
+
+    // enqueueArticleCrawlBackfill picks up 'full' items on remove_selector feeds with force=true and skips saved snapshots
+    expect(enqueueArticleCrawlBackfill({ now, limit: 10 })).toBe(2);
+    const backfilledPayloads = db
+      .prepare(
+        `SELECT payload FROM jobs WHERE type = 'article_crawl' AND status = 'queued' ORDER BY json_extract(payload, '$.articleId') ASC`,
+      )
+      .pluck()
+      .all()
+      .map((raw) => JSON.parse(String(raw)));
+    expect(backfilledPayloads).toEqual([
+      {
+        articleId: 'rm-crawl-fail',
+        feedId: 'feed-rm-q',
+        cssSelector: '',
+        removeSelector: '.ad-slot, .obit-banner',
+        useProxy: false,
+        force: true,
+      },
+      {
+        articleId: 'rm-upgrade-ok',
+        feedId: 'feed-rm-q',
+        cssSelector: '',
+        removeSelector: '.ad-slot, .obit-banner',
+        useProxy: false,
+        force: true,
+      },
+    ]);
+
+    const crawlSpy = vi
+      .spyOn(archiveMod, 'fetchPublisherArticle')
+      .mockImplementation(async (url: string, _proxy, _css, removeSelector) => {
+        expect(removeSelector).toBe('.ad-slot, .obit-banner');
+        if (url.endsWith('/fail')) {
+          throw new Error('Publisher HTTP 503');
+        }
+        return {
+          title: 'Compiler Register Allocation',
+          content: `<p>${'Cleaned publisher body without any sponsor memorial banner at all. '.repeat(8)}</p>`,
+        };
+      });
+
+    try {
+      // Force single attempt on rm-crawl-fail so it terminally fails on first runDueJobs pass
+      db.prepare(
+        `UPDATE jobs SET max_attempts = 1 WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = 'rm-crawl-fail'`,
+      ).run();
+
+      await runDueJobs({ now: now + 5_000, maxJobs: 10 });
+
+      // 1. Upgraded article stripped the sponsor banner -> stays visible (hidden=0) and queues AI!
+      const upgradedRow = db
+        .prepare(
+          'SELECT hidden, body_origin, content FROM articles WHERE id = ?',
+        )
+        .get('rm-upgrade-ok') as {
+        hidden: number;
+        body_origin: string;
+        content: string;
+      };
+      expect(upgradedRow.hidden).toBe(0);
+      expect(upgradedRow.body_origin).toBe('crawled');
+      expect(upgradedRow.content).not.toContain('In Memoriam');
+      expect(checkNeedsCrawl.get('rm-upgrade-ok')).toEqual({
+        needs_crawl: 0,
+        unsettled: 0,
+      });
+
+      // 2. Failed crawl evaluated deferred preferences on fallback body -> auto-hidden, with zero fallback AI or Jev jobs!
+      const failedRow = db
+        .prepare('SELECT hidden, body_origin FROM articles WHERE id = ?')
+        .get('rm-crawl-fail') as { hidden: number; body_origin: string };
+      expect(failedRow).toEqual({ hidden: 1, body_origin: 'full' });
+      expect(
+        db
+          .prepare(
+            `SELECT COUNT(*) FROM jobs
+             WHERE type IN ('ai_process', 'jev_process')
+               AND json_extract(payload, '$.articleId') = 'rm-crawl-fail'`,
+          )
+          .pluck()
+          .get(),
+      ).toBe(0);
+
+      // Unhide rm-crawl-fail manually and verify retryFailedArticleCrawls re-queues with removeSelector + force=true
+      db.prepare('UPDATE articles SET hidden = 0 WHERE id = ?').run(
+        'rm-crawl-fail',
+      );
+      db.prepare(
+        `UPDATE jobs SET result = '{"retryable":true}' WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = 'rm-crawl-fail'`,
+      ).run();
+      expect(
+        retryFailedArticleCrawls({ feedId: 'feed-rm-q', now: now + 10_000 }),
+      ).toBe(1);
+      const retriedPayload = JSON.parse(
+        String(
+          db
+            .prepare(
+              `SELECT payload FROM jobs WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = 'rm-crawl-fail'`,
+            )
+            .pluck()
+            .get(),
+        ),
+      );
+      expect(retriedPayload).toEqual({
+        articleId: 'rm-crawl-fail',
+        feedId: 'feed-rm-q',
+        cssSelector: '',
+        removeSelector: '.ad-slot, .obit-banner',
+        useProxy: false,
+        force: true,
+      });
+
+      // Verify stampLegacyCrawlJobSettingsForFeed + enqueueUnreadStubCrawlsForFeed re-extracts when remove_selector changes
+      db.prepare(
+        `UPDATE jobs
+         SET payload = json_object('articleId', 'rm-upgrade-ok', 'feedId', 'feed-rm-q')
+         WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = 'rm-upgrade-ok'`,
+      ).run();
+      expect(
+        stampLegacyCrawlJobSettingsForFeed('feed-rm-q', {
+          cssSelector: '',
+          removeSelector: '.ad-slot, .obit-banner',
+          useProxy: false,
+        }),
+      ).toBe(1);
+      db.prepare(
+        `UPDATE feeds SET remove_selector = '.ad-slot, .obit-banner, .promo' WHERE id = 'feed-rm-q'`,
+      ).run();
+      expect(
+        enqueueUnreadStubCrawlsForFeed('feed-rm-q', {
+          now: now + 15_000,
+          clearTombstones: true,
+          reextractCrawledWithSelector: true,
+        }),
+      ).toBe(2);
+    } finally {
+      crawlSpy.mockRestore();
+      if (originalJevApiKey === undefined) delete process.env.JEV_API_KEY;
+      else process.env.JEV_API_KEY = originalJevApiKey;
+    }
+  });
 });
