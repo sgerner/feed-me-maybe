@@ -3735,4 +3735,354 @@ describe('parseOpml', () => {
     ).toBe(0);
     expect(wakePoller).not.toHaveBeenCalled();
   });
+
+  it('executes constant O(1) SQLite queries on zero-change 200-feed OPML re-imports including Reddit and redirected feeds', () => {
+    const db = getDb();
+    testDb.reset();
+    try {
+      const outlines: string[] = [];
+      for (let i = 0; i < 200; i++) {
+        if (i % 10 === 0) {
+          outlines.push(
+            `<outline text="Subreddit ${i}" type="rss" xmlUrl="https://old.reddit.com/r/topic_${i}/.rss" category="Reddit" fmmEnabled="true" fmmUseProxy="false" fmmFetchFullText="false" fmmCustomTitle="true" />`,
+          );
+        } else if (i % 7 === 0) {
+          outlines.push(
+            `<outline text="Redirected ${i}" type="rss" xmlUrl="https://canon-${i}.example/feed.xml" fmmRedirectedFromUrl="https://legacy-${i}.example/rss" category="Tech" fmmEnabled="true" fmmUseProxy="false" fmmFetchFullText="true" fmmCssSelector="article.body" fmmCustomTitle="true" />`,
+          );
+        } else {
+          outlines.push(
+            `<outline text="Feed ${i}" type="rss" xmlUrl="https://feed-${i}.example/rss.xml" category="News" fmmEnabled="true" fmmUseProxy="false" fmmFetchFullText="true" fmmCssSelector=".post-content" fmmRemoveSelector=".ads" fmmCustomTitle="true" />`,
+          );
+        }
+      }
+      const opmlXml = `<?xml version="1.0" encoding="UTF-8"?>\n<opml version="2.0"><body>\n${outlines.join('\n')}\n</body></opml>`;
+
+      const initialSummary = importOpml(opmlXml);
+      expect(initialSummary).toMatchObject({
+        imported: 200,
+        added: 200,
+        updated: 0,
+        unchanged: 0,
+        errors: [],
+      });
+
+      let queryExecutions = 0;
+      let txInvocations = 0;
+      const origPrepare = db.prepare.bind(db);
+      const origTx = db.transaction.bind(db);
+      const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+        sql: string,
+      ) => {
+        const stmt = origPrepare(sql);
+        return new Proxy(stmt, {
+          get(target, prop, receiver) {
+            const val = Reflect.get(target, prop, receiver);
+            if (
+              typeof val === 'function' &&
+              (prop === 'run' || prop === 'get' || prop === 'all')
+            ) {
+              return (...args: unknown[]) => {
+                queryExecutions += 1;
+                return (val as (...a: unknown[]) => unknown).apply(
+                  target,
+                  args,
+                );
+              };
+            }
+            return typeof val === 'function' ? val.bind(target) : val;
+          },
+        });
+      }) as typeof db.prepare);
+      const txSpy = vi.spyOn(db, 'transaction').mockImplementation(((
+        fn: (...args: unknown[]) => unknown,
+      ) => {
+        const wrapped = origTx(fn);
+        const proxyFn = ((...args: unknown[]) => {
+          txInvocations += 1;
+          return wrapped(...args);
+        }) as ReturnType<typeof db.transaction>;
+        proxyFn.deferred = ((...args: unknown[]) => {
+          txInvocations += 1;
+          return wrapped.deferred(...args);
+        }) as typeof wrapped.deferred;
+        proxyFn.immediate = ((...args: unknown[]) => {
+          txInvocations += 1;
+          return wrapped.immediate(...args);
+        }) as typeof wrapped.immediate;
+        proxyFn.exclusive = ((...args: unknown[]) => {
+          txInvocations += 1;
+          return wrapped.exclusive(...args);
+        }) as typeof wrapped.exclusive;
+        return proxyFn;
+      }) as typeof db.transaction);
+
+      let reimportSummary;
+      try {
+        reimportSummary = importOpml(opmlXml);
+      } finally {
+        prepareSpy.mockRestore();
+        txSpy.mockRestore();
+      }
+
+      expect(reimportSummary).toMatchObject({
+        imported: 0,
+        added: 0,
+        updated: 0,
+        unchanged: 200,
+        errors: [],
+        updatedFeeds: [],
+      });
+      // Exactly 1 preload SELECT and 1 outer transaction (0 per-outline savepoints or lookups)
+      expect(queryExecutions).toBe(1);
+      expect(txInvocations).toBe(1);
+    } finally {
+      testDb.reset();
+    }
+  });
+
+  it('preserves exact DB rows, summaries, secret ciphertexts, and queued jobs when duplicate OPML outlines flip fmmEnabled, fmmCssSelector, or fmmRemoveSelector', async () => {
+    const { protectFeedSecret } = await import('./feed-auth');
+    const db = getDb();
+    testDb.reset();
+    try {
+      const fixedNow = 1_700_000_000_000;
+      const origPassCipher = protectFeedSecret('same-secret');
+      const origCookieCipher = protectFeedSecret('sid=same');
+
+      const insFeed = db.prepare(
+        `INSERT INTO feeds (
+          id, url, title, custom_title, category, enabled, use_proxy, fetch_full_text,
+          css_selector, remove_selector, auth_username, auth_password, cookie_header,
+          created_at, updated_at
+        ) VALUES (?, ?, ?, 1, 'Tech', ?, 0, 1, ?, ?, 'reader', ?, ?, ?, ?)`,
+      );
+      // 1. Enabled 1 -> 0 -> 1 (net unchanged, secret ciphertexts & updated_at restored)
+      insFeed.run(
+        'flip-enabled-net-same',
+        'https://flip-en-same.example/rss',
+        'Flip En Same',
+        1,
+        'article',
+        '',
+        origPassCipher,
+        origCookieCipher,
+        fixedNow,
+        fixedNow,
+      );
+      // 2. Enabled 1 -> 0 (net disabled, cancels active feed_fetch & crawl jobs)
+      insFeed.run(
+        'flip-enabled-net-off',
+        'https://flip-en-off.example/rss',
+        'Flip En Off',
+        1,
+        'article',
+        '',
+        '',
+        '',
+        fixedNow,
+        fixedNow,
+      );
+      // 3. CssSelector '.old' -> '.mid' -> '.final' (stamps '.old' onto legacy job and queues stub crawl with '.final')
+      insFeed.run(
+        'flip-css-net-changed',
+        'https://flip-css-chg.example/rss',
+        'Flip Css Changed',
+        1,
+        '.old',
+        '',
+        '',
+        '',
+        fixedNow,
+        fixedNow,
+      );
+      // 4. CssSelector '.keep' -> '.temp' -> '.keep' (net unchanged)
+      insFeed.run(
+        'flip-css-net-same',
+        'https://flip-css-same.example/rss',
+        'Flip Css Same',
+        1,
+        '.keep',
+        '',
+        '',
+        '',
+        fixedNow,
+        fixedNow,
+      );
+      // 5. RemoveSelector '' -> '.ad' -> '.sponsor' (queues forceOverwrite backfill)
+      insFeed.run(
+        'flip-rem-net-changed',
+        'https://flip-rem-chg.example/rss',
+        'Flip Rem Changed',
+        1,
+        'article',
+        '',
+        '',
+        '',
+        fixedNow,
+        fixedNow,
+      );
+      // 6. RemoveSelector '.keep-rm' -> '' -> '.keep-rm' (net unchanged)
+      insFeed.run(
+        'flip-rem-net-same',
+        'https://flip-rem-same.example/rss',
+        'Flip Rem Same',
+        1,
+        'article',
+        '.keep-rm',
+        '',
+        '',
+        fixedNow,
+        fixedNow,
+      );
+
+      const insArt = db.prepare(
+        `INSERT INTO articles (
+          id, feed_id, url, title, summary, content, body_origin, read, saved, hidden, published_at, fetched_at, created_at, updated_at
+        ) VALUES (?, ?, ?, 'Post', 'Stub', '<p>Stub</p>', 'summary', 0, 0, 0, ?, ?, ?, ?)`,
+      );
+      insArt.run(
+        'art-en-off',
+        'flip-enabled-net-off',
+        'https://flip-en-off.example/1',
+        fixedNow,
+        fixedNow,
+        fixedNow,
+        fixedNow,
+      );
+      insArt.run(
+        'art-css-chg',
+        'flip-css-net-changed',
+        'https://flip-css-chg.example/1',
+        fixedNow,
+        fixedNow,
+        fixedNow,
+        fixedNow,
+      );
+      insArt.run(
+        'art-rem-chg',
+        'flip-rem-net-changed',
+        'https://flip-rem-chg.example/1',
+        fixedNow,
+        fixedNow,
+        fixedNow,
+        fixedNow,
+      );
+
+      // Seed active job on flip-enabled-net-off to ensure disable cancels it, and legacy completed job on flip-css-net-changed
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, scheduled_at, created_at)
+         VALUES ('job-off-crawl', 'article_crawl', 'queued', '{"articleId":"art-en-off","feedId":"flip-enabled-net-off"}', '{}', '', 0, 2, ?, ?),
+                ('job-css-legacy', 'article_crawl', 'completed', '{"articleId":"art-css-chg","feedId":"flip-css-net-changed"}', '{"upgraded":true}', '', 1, 2, ?, ?)`,
+      ).run(fixedNow, fixedNow, fixedNow, fixedNow);
+
+      const flipXml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline text="Flip En Same" xmlUrl="https://reader:temp-secret@flip-en-same.example/rss" frssCookie="sid=temp" fmmEnabled="false" />
+    <outline text="Flip En Same" xmlUrl="https://reader:same-secret@flip-en-same.example/rss" frssCookie="sid=same" fmmEnabled="true" />
+
+    <outline text="Flip En Off" xmlUrl="https://flip-en-off.example/rss" fmmEnabled="true" />
+    <outline text="Flip En Off" xmlUrl="https://flip-en-off.example/rss" fmmEnabled="false" />
+
+    <outline text="Flip Css Changed" xmlUrl="https://flip-css-chg.example/rss" fmmCssSelector=".mid" />
+    <outline text="Flip Css Changed" xmlUrl="https://flip-css-chg.example/rss" fmmCssSelector=".final" />
+
+    <outline text="Flip Css Same" xmlUrl="https://flip-css-same.example/rss" fmmCssSelector=".temp" />
+    <outline text="Flip Css Same" xmlUrl="https://flip-css-same.example/rss" fmmCssSelector=".keep" />
+
+    <outline text="Flip Rem Changed" xmlUrl="https://flip-rem-chg.example/rss" fmmRemoveSelector=".ad" />
+    <outline text="Flip Rem Changed" xmlUrl="https://flip-rem-chg.example/rss" fmmRemoveSelector=".sponsor" />
+
+    <outline text="Flip Rem Same" xmlUrl="https://flip-rem-same.example/rss" fmmRemoveSelector="" />
+    <outline text="Flip Rem Same" xmlUrl="https://flip-rem-same.example/rss" fmmRemoveSelector=".keep-rm" />
+  </body>
+</opml>`;
+
+      const summary = importOpml(flipXml);
+      expect(summary).toMatchObject({
+        imported: 3,
+        added: 0,
+        updated: 3,
+        unchanged: 3,
+        errors: [],
+      });
+      expect(summary.updatedFeeds.map((f) => f.id).sort()).toEqual([
+        'flip-css-net-changed',
+        'flip-enabled-net-off',
+        'flip-rem-net-changed',
+      ]);
+
+      // Unchanged secret & timestamp restoration
+      expect(
+        db
+          .prepare(
+            'SELECT enabled, auth_password, cookie_header, updated_at FROM feeds WHERE id = ?',
+          )
+          .get('flip-enabled-net-same'),
+      ).toEqual({
+        enabled: 1,
+        auth_password: origPassCipher,
+        cookie_header: origCookieCipher,
+        updated_at: fixedNow,
+      });
+      expect(
+        db
+          .prepare('SELECT css_selector, updated_at FROM feeds WHERE id = ?')
+          .get('flip-css-net-same'),
+      ).toEqual({ css_selector: '.keep', updated_at: fixedNow });
+      expect(
+        db
+          .prepare('SELECT remove_selector, updated_at FROM feeds WHERE id = ?')
+          .get('flip-rem-net-same'),
+      ).toEqual({ remove_selector: '.keep-rm', updated_at: fixedNow });
+
+      // Updated rows & queued/cancelled jobs
+      expect(
+        db
+          .prepare('SELECT enabled FROM feeds WHERE id = ?')
+          .get('flip-enabled-net-off'),
+      ).toEqual({ enabled: 0 });
+      expect(
+        db
+          .prepare("SELECT COUNT(*) FROM jobs WHERE id = 'job-off-crawl'")
+          .pluck()
+          .get(),
+      ).toBe(0);
+
+      expect(
+        db
+          .prepare('SELECT css_selector FROM feeds WHERE id = ?')
+          .get('flip-css-net-changed'),
+      ).toEqual({ css_selector: '.final' });
+      const cssJob = db
+        .prepare("SELECT status, payload FROM jobs WHERE id = 'job-css-legacy'")
+        .get() as { status: string; payload: string };
+      expect(cssJob.status).toBe('queued');
+      expect(JSON.parse(cssJob.payload)).toMatchObject({
+        articleId: 'art-css-chg',
+        feedId: 'flip-css-net-changed',
+        cssSelector: '.final',
+      });
+
+      expect(
+        db
+          .prepare('SELECT remove_selector FROM feeds WHERE id = ?')
+          .get('flip-rem-net-changed'),
+      ).toEqual({ remove_selector: '.sponsor' });
+      const remJob = db
+        .prepare(
+          "SELECT status, payload FROM jobs WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = 'art-rem-chg'",
+        )
+        .get() as { status: string; payload: string };
+      expect(remJob.status).toBe('queued');
+      expect(JSON.parse(remJob.payload)).toMatchObject({
+        articleId: 'art-rem-chg',
+        feedId: 'flip-rem-net-changed',
+        forceOverwrite: true,
+      });
+    } finally {
+      testDb.reset();
+    }
+  });
 });
