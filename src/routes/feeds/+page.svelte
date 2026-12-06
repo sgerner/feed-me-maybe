@@ -3,7 +3,7 @@
   import { SvelteSet } from 'svelte/reactivity';
   import { fade, fly } from 'svelte/transition';
   import { refreshAll } from '$app/navigation';
-  import { normalizeCategory } from '#lib/category.ts';
+  import { normalizeCategory, normalizeCategoryKey } from '#lib/category.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import FeedConfirmDialog from '#lib/components/FeedConfirmDialog.svelte';
   import FeedIcon from '#lib/components/FeedIcon.svelte';
@@ -39,6 +39,7 @@
     completeFeedStateMutation,
     emitFeedStateMutation,
     type FeedStateMutation,
+    previewClearCategorySavedSearches,
     removeSidebarCategory,
     renameSidebarCategory,
     SHELL_FEED_STATE_CONTEXT_KEY,
@@ -87,7 +88,29 @@
     { value: 'last_sync', label: 'Last sync' },
   ];
 
-  let { data }: { data: { feeds: Feed[]; userId?: string | null } } = $props();
+  type SavedSearchSummary = {
+    id: string;
+    name: string;
+    query: string;
+    sort?: 'relevance' | 'recent';
+    pinned?: boolean;
+  };
+
+  type UngroupCategoryConfirmation = {
+    category: string;
+    updated: Array<{ search: SavedSearchSummary; nextQuery: string }>;
+    deleted: SavedSearchSummary[];
+  };
+
+  let {
+    data,
+  }: {
+    data: {
+      feeds: Feed[];
+      userId?: string | null;
+      savedSearches?: SavedSearchSummary[];
+    };
+  } = $props();
   let query = $state('');
   let statusFilter = $state<StatusFilter>('all');
   let sortBy = $state<FeedSort>('category');
@@ -114,6 +137,10 @@
   let renamingGroupCategory = $state<string | null>(null);
   let renamingGroupValue = $state('');
   let groupActionPending = $state<string | null>(null);
+  let confirmingUngroupCategory = $state<UngroupCategoryConfirmation | null>(
+    null,
+  );
+  let ungroupConfirmDialogEl = $state<HTMLDivElement | null>(null);
   type PendingLocalFeedMutation = {
     id: number;
     mutation: FeedStateMutation;
@@ -125,6 +152,9 @@
 
   const shellFeedState = getContext<ShellFeedStateContext | undefined>(
     SHELL_FEED_STATE_CONTEXT_KEY,
+  );
+  const availableSavedSearches = $derived<readonly SavedSearchSummary[]>(
+    shellFeedState?.getSavedSearches() ?? data.savedSearches ?? [],
   );
   const offlineScope = $derived(
     shellFeedState?.getUserId() || String(data.userId || 'admin'),
@@ -311,6 +341,17 @@
         });
       }
     }
+    if (
+      confirmingUngroupCategory &&
+      groupActionPending !== confirmingUngroupCategory.category &&
+      !effectiveFeeds.some(
+        (feed) =>
+          normalizeCategory(feed.category) ===
+          confirmingUngroupCategory?.category,
+      )
+    ) {
+      confirmingUngroupCategory = null;
+    }
   });
 
   $effect(() => {
@@ -360,6 +401,7 @@
 
       if (
         confirmingBatchDelete ||
+        confirmingUngroupCategory !== null ||
         isEditableTarget(event.target) ||
         (activeEl && isEditableTarget(activeEl))
       ) {
@@ -476,6 +518,19 @@
       group.push(feed);
     }
     return Object.entries(groups);
+  });
+
+  const visibleNamedCategories = $derived.by(() => {
+    const groups: Record<string, Feed[]> = Object.create(null);
+    for (const feed of sortedFeeds) {
+      const name = normalizeCategory(feed.category);
+      if (!name) continue;
+      const group = groups[name] || (groups[name] = []);
+      group.push(feed);
+    }
+    return Object.entries(groups).sort(([left], [right]) =>
+      left.localeCompare(right),
+    );
   });
 
   const totalCategoryCounts = $derived.by(() => {
@@ -741,15 +796,87 @@
     }
   }
 
+  function formatUngroupSavedSearchDescription(
+    confirmation: UngroupCategoryConfirmation,
+  ): string {
+    const { category, updated, deleted } = confirmation;
+    if (updated.length > 0) {
+      const previews = updated
+        .map(({ search, nextQuery }) => `"${search.name}" → ${nextQuery}`)
+        .join(', ');
+      return `Ungrouping ${category} will strip category: filters from ${updated.length === 1 ? '1 saved search' : `${updated.length} saved searches`} (${previews}).`;
+    }
+    return `Ungrouping ${category} affects ${deleted.length === 1 ? '1 saved search' : `${deleted.length} saved searches`} scoped only to this category.`;
+  }
+
+  function formatUngroupSavedSearchWarning(
+    confirmation: UngroupCategoryConfirmation,
+  ): string {
+    const { deleted } = confirmation;
+    if (deleted.length === 0) return '';
+    const names = deleted.map((search) => `"${search.name}"`).join(', ');
+    return `${deleted.length === 1 ? '1 category-only saved search' : `${deleted.length} category-only saved searches`} will be deleted because no other search terms remain: ${names}.`;
+  }
+
+  function requestUngroupCategory(
+    category: string,
+    triggerEl?: HTMLElement | null,
+  ) {
+    if (groupActionPending || savingCategory || batchPending) return;
+    const sourceCategory = normalizeCategory(category);
+    const sourceKey = normalizeCategoryKey(sourceCategory);
+    const hasAlternateCaseCategory = effectiveFeeds.some((feed) => {
+      const normalized = normalizeCategory(feed.category);
+      return (
+        Boolean(normalized) &&
+        normalized !== sourceCategory &&
+        normalizeCategoryKey(normalized) === sourceKey
+      );
+    });
+    const preview = previewClearCategorySavedSearches(
+      availableSavedSearches,
+      sourceCategory,
+      { caseInsensitive: !hasAlternateCaseCategory },
+    );
+    if (preview.updated.length === 0 && preview.deleted.length === 0) {
+      confirmingUngroupCategory = null;
+      void ungroupCategory(category, triggerEl);
+      return;
+    }
+    confirmingUngroupCategory = {
+      category,
+      updated: preview.updated,
+      deleted: preview.deleted,
+    };
+  }
+
+  async function cancelUngroupCategory() {
+    if (groupActionPending) return;
+    const pending = confirmingUngroupCategory;
+    confirmingUngroupCategory = null;
+    if (!pending) return;
+    await tick();
+    if (
+      !focusElement(() =>
+        findElementById(
+          `feed-group-ungroup-btn-${groupDomKey(pending.category)}`,
+        ),
+      )
+    ) {
+      focusFirstAvailable([() => searchInputEl, () => feedsHeadingEl]);
+    }
+  }
+
   async function ungroupCategory(
     category: string,
     triggerEl?: HTMLElement | null,
   ) {
     if (groupActionPending || savingCategory || batchPending) return;
-    const focusGuard = createFocusGuard(
-      triggerEl ??
-        findElementById(`feed-group-ungroup-btn-${groupDomKey(category)}`),
-    );
+    const focusGuard = createFocusGuard([
+      ungroupConfirmDialogEl,
+      triggerEl,
+      findElementById(`feed-group-ungroup-btn-${groupDomKey(category)}`),
+    ]);
     if (isOffline()) {
       addToast(
         'Cannot ungroup category while offline. Reconnect and try again.',
@@ -802,6 +929,9 @@
           renamingGroupCategory = null;
           renamingGroupValue = '';
         }
+        if (confirmingUngroupCategory?.category === category) {
+          confirmingUngroupCategory = null;
+        }
         closedNoop = true;
         addToast(`No feeds found in ${sourceCategory} to ungroup.`, 'info');
         try {
@@ -823,6 +953,9 @@
         if (renamingGroupCategory === category) {
           renamingGroupCategory = null;
           renamingGroupValue = '';
+        }
+        if (confirmingUngroupCategory?.category === category) {
+          confirmingUngroupCategory = null;
         }
         addToast(
           `Ungrouped ${count} ${count === 1 ? 'feed' : 'feeds'} from ${sourceCategory}`,
@@ -1701,6 +1834,27 @@
     {/if}
   {/if}
 
+  {#if confirmingUngroupCategory}
+    <FeedConfirmDialog
+      bind:element={ungroupConfirmDialogEl}
+      idPrefix="confirm-ungroup-category"
+      tone="warning"
+      heading={`Confirm ungrouping ${confirmingUngroupCategory.category}`}
+      description={formatUngroupSavedSearchDescription(
+        confirmingUngroupCategory,
+      )}
+      warning={formatUngroupSavedSearchWarning(confirmingUngroupCategory)}
+      confirmLabel="Confirm ungroup"
+      busyLabel="Ungrouping…"
+      busy={groupActionPending === confirmingUngroupCategory.category}
+      onConfirm={(triggerEl) => {
+        if (!confirmingUngroupCategory) return;
+        void ungroupCategory(confirmingUngroupCategory.category, triggerEl);
+      }}
+      onCancel={cancelUngroupCategory}
+    />
+  {/if}
+
   {#snippet feedCard(feed: Feed, index: number)}
     <div
       class="glass-card glass-card-hover group flex min-h-44 min-w-0 flex-col p-4"
@@ -2013,7 +2167,7 @@
                   type="button"
                   class="btn preset-tonal px-2.5 py-1 text-xs"
                   onclick={(event) =>
-                    void ungroupCategory(category, event.currentTarget)}
+                    requestUngroupCategory(category, event.currentTarget)}
                   disabled={groupActionPending === category}
                   aria-label="Ungroup {category}"
                 >
@@ -2032,6 +2186,110 @@
       {/each}
     </div>
   {:else}
+    {#if visibleNamedCategories.length > 0}
+      <section aria-label="Categories" class="glass-card mb-6 p-4">
+        <p class="eyebrow mb-3 text-surface-300">Categories</p>
+        <div class="flex flex-col gap-3">
+          {#each visibleNamedCategories as [category, feeds] (category)}
+            {@const allInGroupSelected = areAllGroupFeedsSelected(feeds)}
+            {@const totalInCategory =
+              totalCategoryCounts[category] ?? feeds.length}
+            <div
+              data-feed-category-section={category}
+              class="flex flex-col gap-2 border-b border-white/5 pb-3 last:border-b-0 last:pb-0 sm:flex-row sm:items-center sm:justify-between"
+            >
+              <div class="min-w-0 flex-1">
+                {#if renamingGroupCategory === category}
+                  <form
+                    class="flex flex-wrap items-center gap-2"
+                    onsubmit={(event) => void saveGroupRename(category, event)}
+                  >
+                    <input
+                      id="feed-group-rename-input-{groupDomKey(category)}"
+                      type="text"
+                      class="input glass-input w-56 max-w-full py-1.5 text-sm"
+                      list="feed-categories"
+                      bind:value={renamingGroupValue}
+                      placeholder="Category name"
+                      aria-label="Category name for {category}"
+                      disabled={groupActionPending === category}
+                    />
+                    <button
+                      type="submit"
+                      class="btn preset-filled-primary-500 px-3 py-1.5 text-xs"
+                      disabled={groupActionPending === category}
+                    >
+                      Save
+                    </button>
+                    <button
+                      type="button"
+                      class="btn preset-tonal px-3 py-1.5 text-xs"
+                      onclick={() => void cancelGroupRename()}
+                      disabled={groupActionPending === category}
+                    >
+                      Cancel
+                    </button>
+                  </form>
+                {:else}
+                  <div class="flex flex-wrap items-baseline gap-2">
+                    <a
+                      href="/?category={encodeURIComponent(category)}"
+                      class="text-sm font-semibold text-surface-100 hover:text-primary-300"
+                    >
+                      {category}
+                    </a>
+                    <span
+                      class="text-xs uppercase tracking-[0.18em] text-surface-300"
+                    >
+                      {#if totalInCategory > feeds.length}
+                        {feeds.length} of {totalInCategory} feeds
+                      {:else}
+                        {feeds.length} {feeds.length === 1 ? 'feed' : 'feeds'}
+                      {/if}
+                    </span>
+                  </div>
+                {/if}
+              </div>
+              <div class="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  class="btn preset-tonal px-2.5 py-1 text-xs"
+                  onclick={() => toggleSelectCategoryFeeds(feeds)}
+                  aria-label="{allInGroupSelected
+                    ? 'Deselect all'
+                    : 'Select all'} in {category}"
+                >
+                  {allInGroupSelected ? 'Deselect all' : 'Select all'}
+                </button>
+                {#if renamingGroupCategory !== category}
+                  <button
+                    id="feed-group-rename-btn-{groupDomKey(category)}"
+                    type="button"
+                    class="btn preset-tonal px-2.5 py-1 text-xs"
+                    onclick={() => void startGroupRename(category)}
+                    disabled={groupActionPending === category}
+                    aria-label="Rename {category}"
+                  >
+                    Rename
+                  </button>
+                  <button
+                    id="feed-group-ungroup-btn-{groupDomKey(category)}"
+                    type="button"
+                    class="btn preset-tonal px-2.5 py-1 text-xs"
+                    onclick={(event) =>
+                      requestUngroupCategory(category, event.currentTarget)}
+                    disabled={groupActionPending === category}
+                    aria-label="Ungroup {category}"
+                  >
+                    Ungroup
+                  </button>
+                {/if}
+              </div>
+            </div>
+          {/each}
+        </div>
+      </section>
+    {/if}
     <div class="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
       {#each sortedFeeds as feed, index (feed.id)}
         {@render feedCard(feed, index)}

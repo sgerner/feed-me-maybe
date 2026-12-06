@@ -32,7 +32,9 @@
   } from '#lib/client/triage.ts';
   import {
     getCachedArticles,
+    reconcileArticlesWithOfflineState,
     searchCachedArticles,
+    type OfflineArticle,
   } from '#lib/offline/index.ts';
   import {
     applyOperatorSuggestionToQuery,
@@ -350,7 +352,12 @@
     const handleFeedStateSync = (event: Event) => {
       const detail = (event as CustomEvent<FeedStateSyncEventDetail>).detail;
       if (!detail || detail.phase !== 'apply') return;
-      if (detail.mutation.type !== 'rename_category') return;
+      if (
+        detail.mutation.type !== 'rename_category' &&
+        detail.mutation.type !== 'clear_category'
+      ) {
+        return;
+      }
       savedSearches = sortSavedSearches(
         applyFeedStateMutationToSearches(savedSearches, detail.mutation),
       );
@@ -1612,12 +1619,7 @@
 
     const canonicalOrigin = buildCanonicalSearchOrigin(initialQuery, urlSort);
     const snapshot = readSearchSnapshot(canonicalOrigin);
-    if (
-      snapshot &&
-      snapshot.awaitingReaderReturn &&
-      typeof navigator !== 'undefined' &&
-      navigator.onLine !== false
-    ) {
+    if (snapshot && snapshot.awaitingReaderReturn) {
       const dismissedIds = new SvelteSet(
         readDismissedQueueIds(
           sessionStorage.getItem(READER_QUEUE_STORAGE_KEY),
@@ -1630,13 +1632,16 @@
           ? snapshot.articles.filter((item) => !dismissedIds.has(item.id))
           : snapshot.articles;
       const prunedCount = snapshot.articles.length - restoredArticles.length;
+      const isOnline =
+        typeof navigator === 'undefined' || navigator.onLine !== false;
       if (!(
         restoredArticles.length === 0 &&
         prunedCount > 0 &&
-        snapshot.nextCursor
+        snapshot.nextCursor &&
+        isOnline
       )) {
         clearArticleListScrollKeys(canonicalOrigin);
-        searchSequence += 1;
+        const restoreSequence = ++searchSequence;
         searchController?.abort();
         loadMoreController?.abort();
         loading = false;
@@ -1645,8 +1650,9 @@
         loadMoreError = '';
         sort = snapshot.sort;
         preferredSort = urlSort;
-        activeSearchQuery =
+        const resolvedQuery =
           snapshot.activeSearchQuery || canonicalizeSearchQuery(initialQuery);
+        activeSearchQuery = resolvedQuery;
         activeSearchSort = snapshot.activeSearchSort;
         articles = restoredArticles;
         nextCursor = snapshot.nextCursor;
@@ -1663,7 +1669,47 @@
         statusAnnouncement = `${restoredTotal} ${restoredTotal === 1 ? 'match' : 'matches'} found.`;
         awaitingReaderReturnFlag = false;
         writeSearchSnapshot(snapshot.scrollTop, false);
+        let parsedSnapshotFilters:
+          ReturnType<typeof parseSearchQuery>['filters'] | null = null;
+        try {
+          parsedSnapshotFilters = parseSearchQuery(resolvedQuery).filters;
+        } catch {
+          parsedSnapshotFilters = null;
+        }
         void restoreSearchScrollPosition(snapshot.scrollTop);
+        void (async () => {
+          try {
+            const reconciledRaw = await reconcileArticlesWithOfflineState(
+              offlineScope(),
+              restoredArticles as unknown as OfflineArticle[],
+            );
+            if (restoreSequence !== searchSequence) return;
+            const mapped = reconciledRaw
+              .map((item) =>
+                toListArticle(item as unknown as Record<string, unknown>),
+              )
+              .filter((item) => {
+                const filters = parsedSnapshotFilters ?? {};
+                if (filters.excludeHidden && item.hidden) return false;
+                return matchesSearchStateFilters(item, filters);
+              });
+            const extraPruned = restoredArticles.length - mapped.length;
+            articles = mapped;
+            if (extraPruned > 0) {
+              const nextTotal = Math.max(
+                mapped.length,
+                restoredTotal - extraPruned,
+              );
+              baseTotal = nextTotal;
+              snapshotCountDelta = 0;
+              statusAnnouncement = `${nextTotal} ${nextTotal === 1 ? 'match' : 'matches'} found.`;
+            }
+            writeSearchSnapshot(snapshot.scrollTop, false);
+            await restoreSearchScrollPosition(snapshot.scrollTop);
+          } catch {
+            // Keep snapshot articles when IndexedDB is unavailable.
+          }
+        })();
         return;
       }
     }

@@ -153,17 +153,25 @@ export const POST: RequestHandler = async ({
     );
   }
   if (outcome.status === 'unchanged') {
+    const freshAfterUnchanged = getArticleCrawlRow(params.id, db);
+    const coalescedConcurrentUpgrade =
+      freshAfterUnchanged?.body_origin === 'crawled' &&
+      (freshAfterUnchanged.content || '') !== (article.content || '');
     if (
-      outcome.content &&
-      stripHtmlToText(outcome.content).length > initialLength
+      coalescedConcurrentUpgrade ||
+      (outcome.content &&
+        stripHtmlToText(outcome.content).length > initialLength)
     ) {
+      const resolvedContent =
+        freshAfterUnchanged?.content || outcome.content || '';
+      const resolvedImageUrl =
+        freshAfterUnchanged?.image_url || outcome.imageUrl;
       return Response.json({
-        content: outcome.content,
-        ...(outcome.imageUrl ? { imageUrl: outcome.imageUrl } : {}),
+        content: resolvedContent,
+        ...(resolvedImageUrl ? { imageUrl: resolvedImageUrl } : {}),
         ai_summary: readReaderVisibleAiSummary(params.id, db),
       });
     }
-    const freshAfterUnchanged = getArticleCrawlRow(params.id, db);
     const origin = resolveArticleBodyOrigin({
       bodyOrigin: freshAfterUnchanged?.body_origin ?? article.body_origin,
       summary: freshAfterUnchanged?.summary ?? article.summary,

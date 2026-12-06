@@ -38,7 +38,9 @@ const offlineMocks = vi.hoisted(() => ({
     lastError: null as string | null,
   })),
   getCachedArticles: vi.fn(async () => []),
-  installOfflineSync: vi.fn(() => () => undefined),
+  installOfflineSync: vi.fn(
+    (_scope?: string, _opts?: Record<string, unknown>) => () => undefined,
+  ),
   replayOfflineMutations: vi.fn(async () => ({
     state: 'idle' as const,
     synced: 0,
@@ -465,6 +467,17 @@ describe('+layout.svelte logout resilience in DOM', () => {
     expect(mobileNavItems).toHaveLength(5);
 
     // 2. Sidebar unread badge counts only active feeds (3, NOT 3 + 7 = 10)
+    const engFolder = domEnv.container.querySelector<HTMLElement>(
+      '#app-sidebar [data-sidebar-category="Engineering"]',
+    );
+    expect(engFolder).not.toBeNull();
+    expect(engFolder?.textContent).toContain('3');
+    expect(engFolder?.textContent).not.toContain('10');
+    engFolder
+      ?.querySelector<HTMLButtonElement>('button.nav-folder-toggle')
+      ?.click();
+    flushSync();
+    await tick();
     const sidebarText =
       domEnv.container.querySelector('#app-sidebar')?.textContent ?? '';
     expect(sidebarText).toContain('Active Systems');
@@ -543,5 +556,235 @@ describe('+layout.svelte logout resilience in DOM', () => {
     expect(
       domEnv.container.querySelector('[aria-labelledby="quick-jump-title"]'),
     ).toBeNull();
+  });
+
+  it('skips refreshAll() on clean live outbox sync (invalidating app:reader-counts and dispatching offline-sync-reconciled) while preserving refreshAll() on synthetic fallback, conflicts, rollback, and dismiss', async () => {
+    const { OFFLINE_SYNC_RECONCILED_EVENT } =
+      await import('#lib/client/triage.ts');
+    let capturedOnReplay:
+      | ((result: {
+          state: 'idle' | 'retrying' | 'blocked';
+          synced: number;
+          retried: number;
+          blocked: number;
+          conflicts: number;
+          remaining: number;
+          rollbackDetected?: boolean;
+          needsSignIn?: boolean;
+          nextAttemptAt: number | null;
+          lastError: string | null;
+        }) => void)
+      | null = null;
+
+    offlineMocks.installOfflineSync.mockImplementation(
+      (_scope?: string, opts?: { onReplay?: typeof capturedOnReplay }) => {
+        capturedOnReplay = opts?.onReplay ?? null;
+        return () => undefined;
+      },
+    );
+
+    const reconciledScopes: string[] = [];
+    const onReconciled = (event: Event) => {
+      reconciledScopes.push(
+        (event as CustomEvent<{ scope: string }>).detail?.scope ?? '',
+      );
+    };
+    window.addEventListener(OFFLINE_SYNC_RECONCILED_EVENT, onReconciled);
+
+    try {
+      pageState.page.url = new URL('http://localhost/inbox');
+      pageState.page.data = {
+        ...layoutData,
+        snapshotAt: 1_700_000_123_000,
+        sessionId: 'sess-live',
+      };
+
+      const children = createRawSnippet(() => ({
+        render: () => '<section id="inbox-view">Inbox</section>',
+      }));
+
+      mounted = mount(Layout, {
+        target: domEnv.container,
+        props: {
+          data: { ...layoutData },
+          children,
+        },
+      });
+      flushSync();
+      await tick();
+
+      expect(capturedOnReplay).toBeTypeOf('function');
+      navMocks.refreshAll.mockClear();
+      navMocks.invalidate.mockClear();
+
+      // 1. Clean outbox replay on a live snapshot skips refreshAll(), invalidates app:reader-counts, and dispatches reconciliation event
+      capturedOnReplay!({
+        state: 'idle',
+        synced: 3,
+        retried: 0,
+        blocked: 0,
+        conflicts: 0,
+        remaining: 0,
+        rollbackDetected: false,
+        nextAttemptAt: null,
+        lastError: null,
+      });
+      flushSync();
+      await tick();
+
+      expect(navMocks.refreshAll).not.toHaveBeenCalled();
+      expect(navMocks.invalidate).toHaveBeenCalledWith('app:reader-counts');
+      expect(reconciledScopes).toEqual(['admin']);
+
+      // 2. retryOfflineActions on a live blocked item that drains cleanly ALSO skips refreshAll() and reconciles in place
+      offlineMocks.getOfflineSyncStatus.mockResolvedValueOnce({
+        pendingCount: 1,
+        state: 'blocked',
+        needsSignIn: false,
+        lastSyncedAt: null,
+        nextAttemptAt: null,
+        lastError: 'Temporary failure',
+      });
+      capturedOnReplay!({
+        state: 'blocked',
+        synced: 0,
+        retried: 0,
+        blocked: 1,
+        conflicts: 0,
+        remaining: 1,
+        nextAttemptAt: null,
+        lastError: 'Temporary failure',
+      });
+      flushSync();
+      await tick();
+
+      const retryBtn = await vi.waitFor(() => {
+        const btn = Array.from(
+          domEnv.container.querySelectorAll<HTMLButtonElement>('button'),
+        ).find((el) => el.textContent?.trim() === 'Retry');
+        expect(btn).toBeDefined();
+        return btn!;
+      });
+
+      navMocks.refreshAll.mockClear();
+      navMocks.invalidate.mockClear();
+      offlineMocks.retryBlockedOfflineMutations.mockResolvedValueOnce({
+        state: 'idle',
+        synced: 1,
+        retried: 1,
+        blocked: 0,
+        conflicts: 0,
+        remaining: 0,
+        nextAttemptAt: null,
+        lastError: null,
+      });
+      retryBtn.click();
+      await vi.waitFor(() =>
+        expect(navMocks.invalidate).toHaveBeenCalledWith('app:reader-counts'),
+      );
+      expect(navMocks.refreshAll).not.toHaveBeenCalled();
+      expect(reconciledScopes).toEqual(['admin', 'admin']);
+
+      // 3. Synthetic offline fallback (snapshotAt === 0 or sessionId === 'offline') STILL calls refreshAll()
+      pageState.page.data = {
+        ...layoutData,
+        snapshotAt: 0,
+        offlineFallback: true,
+        sessionId: 'offline',
+      };
+      navMocks.refreshAll.mockClear();
+      capturedOnReplay!({
+        state: 'idle',
+        synced: 2,
+        retried: 0,
+        blocked: 0,
+        conflicts: 0,
+        remaining: 0,
+        nextAttemptAt: null,
+        lastError: null,
+      });
+      flushSync();
+      await tick();
+      expect(navMocks.refreshAll).toHaveBeenCalledTimes(1);
+
+      // 4. Conflicts or rollbackDetected on live snapshot STILL call refreshAll()
+      pageState.page.data = {
+        ...layoutData,
+        snapshotAt: 1_700_000_123_000,
+        sessionId: 'sess-live',
+      };
+      navMocks.refreshAll.mockClear();
+      capturedOnReplay!({
+        state: 'blocked',
+        synced: 0,
+        retried: 0,
+        blocked: 0,
+        conflicts: 1,
+        remaining: 1,
+        nextAttemptAt: null,
+        lastError: 'Conflict',
+      });
+      flushSync();
+      await tick();
+      expect(navMocks.refreshAll).toHaveBeenCalledTimes(1);
+
+      navMocks.refreshAll.mockClear();
+      capturedOnReplay!({
+        state: 'idle',
+        synced: 1,
+        retried: 0,
+        blocked: 0,
+        conflicts: 0,
+        remaining: 0,
+        rollbackDetected: true,
+        nextAttemptAt: null,
+        lastError: null,
+      });
+      flushSync();
+      await tick();
+      expect(navMocks.refreshAll).toHaveBeenCalledTimes(1);
+
+      // 5. dismissOfflineActions STILL calls refreshAll()
+      offlineMocks.getOfflineSyncStatus.mockResolvedValueOnce({
+        pendingCount: 1,
+        state: 'blocked',
+        needsSignIn: false,
+        lastSyncedAt: null,
+        nextAttemptAt: null,
+        lastError: 'Conflict',
+      });
+      capturedOnReplay!({
+        state: 'blocked',
+        synced: 0,
+        retried: 0,
+        blocked: 1,
+        conflicts: 0,
+        remaining: 1,
+        nextAttemptAt: null,
+        lastError: 'Conflict',
+      });
+      flushSync();
+      await tick();
+
+      const dismissBtn = await vi.waitFor(() => {
+        const btn = Array.from(
+          domEnv.container.querySelectorAll<HTMLButtonElement>('button'),
+        ).find((el) => el.textContent?.trim() === 'Dismiss');
+        expect(btn).toBeDefined();
+        return btn!;
+      });
+      navMocks.refreshAll.mockClear();
+      offlineMocks.dismissBlockedOfflineMutations.mockResolvedValueOnce({
+        dismissed: 1,
+        remaining: 0,
+        refreshed: true,
+      });
+      dismissBtn.click();
+      await vi.waitFor(() =>
+        expect(navMocks.refreshAll).toHaveBeenCalledTimes(1),
+      );
+    } finally {
+      window.removeEventListener(OFFLINE_SYNC_RECONCILED_EVENT, onReconciled);
+    }
   });
 });

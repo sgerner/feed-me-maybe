@@ -208,6 +208,13 @@
       </div>
     {/if}
     <ArticleSortPills sort={currentSort} ariaLabel="Sort articles" replace />
+    {#snippet actions()}
+      {#if activeCategory}
+        <a href="/feeds" class="btn preset-tonal no-underline">
+          Manage feeds
+        </a>
+      {/if}
+    {/snippet}
   </FeedToolbar>
   {#key `${activeCategory}:${currentSort}`}
     <ArticleList
