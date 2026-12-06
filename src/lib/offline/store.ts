@@ -13,9 +13,11 @@ import {
   clearOnlineSaves,
   clearSettledOnlineSave,
   getProtectedOnlineSaveKeys,
+  type ProtectedOnlineSaveQueryOptions,
 } from './online-saves';
 import {
   applyMutationToArticle,
+  createOfflineId,
   DEFAULT_OFFLINE_GLOBAL_SETTINGS,
   hasSyntheticOfflineFallback,
   isValidOfflineHideReason,
@@ -1304,11 +1306,6 @@ async function commitArticleChanges(
   }
 }
 
-function createOfflineId(prefix: string): string {
-  const uuid = globalThis.crypto?.randomUUID?.();
-  return `${prefix}-${uuid || `${Date.now()}-${Math.random().toString(36).slice(2)}`}`;
-}
-
 export async function getServerStateWatermark(
   userScope: string,
 ): Promise<number | null> {
@@ -1620,12 +1617,35 @@ async function wakeRegeneratedSaves(
   return true;
 }
 
-export async function cacheArticles(
+interface ArticleCacheWriteContext {
+  scope: string;
+  generation: number;
+  timestamp: number;
+  defaultHideOnOpen: boolean;
+  normalizedLimits: ReturnType<typeof normalizeLimits>;
+}
+
+interface ReconciledSaveState {
+  existing: CachedArticle[];
+  pending: OfflineMutation[];
+  activeByArticleId: Map<string, OfflineMutation[]>;
+  pendingSaveKeys: Set<string>;
+  failedSaveIds: Set<string>;
+  onlineSaveKeys: Set<string>;
+  protectedSavedKeys: Set<string>;
+  pendingArticleKeys: Set<string>;
+  pendingVisibleKeys: Set<string>;
+  shouldReplay: boolean;
+}
+
+async function runSerializedArticleCacheWrite(
   userScope: string,
-  articles: OfflineArticle[],
-  limits: OfflineStorageLimits = {},
+  limits: OfflineStorageLimits | undefined,
+  generation: number,
+  write: (
+    context: ArticleCacheWriteContext,
+  ) => Promise<{ shouldReplay?: boolean } | void>,
 ): Promise<void> {
-  const generation = clearGeneration;
   let shouldReplay = false;
   await serialize(async () => {
     const timestamp = now();
@@ -1633,72 +1653,219 @@ export async function cacheArticles(
     if (!scope || generation !== clearGeneration) return;
     const { hideOnOpen: defaultHideOnOpen } =
       await getOfflineGlobalSettingsInternal(scope);
-    const existing = await getScopedArticles(scope);
-    const pending = await getAllRecords<OfflineMutation>('outbox');
     if (generation !== clearGeneration) return;
-    const incomingIds = new Set(
-      articles
-        .filter((article) => article.id && !article.local_only)
-        .map((article) => article.id),
-    );
-    shouldReplay = await wakeRegeneratedSaves(
+    const normalizedLimits = normalizeLimits(limits);
+    const result = await write({
       scope,
+      generation,
+      timestamp,
+      defaultHideOnOpen,
+      normalizedLimits,
+    });
+    shouldReplay = Boolean(result?.shouldReplay);
+  });
+  if (shouldReplay && generation === clearGeneration) {
+    dispatchOutboxReplay();
+  }
+}
+
+async function advanceSnapshotWatermark(
+  metaKey: string,
+  snapshotAt: number | null | undefined,
+  isRollback: boolean,
+  generation: number,
+  options: { abortOnStale: boolean; writeOnTie?: boolean },
+): Promise<boolean> {
+  if (
+    typeof snapshotAt === 'number' &&
+    Number.isFinite(snapshotAt) &&
+    snapshotAt > 0
+  ) {
+    const prevValue = await getMetaValue(metaKey);
+    if (generation !== clearGeneration) return false;
+    const hasPrev = typeof prevValue === 'number' && Number.isFinite(prevValue);
+    if (!isRollback && hasPrev && snapshotAt < prevValue) {
+      return !options.abortOnStale;
+    }
+    const normalized = Math.floor(snapshotAt);
+    if (
+      isRollback ||
+      !hasPrev ||
+      (options.writeOnTie !== false
+        ? normalized >= prevValue
+        : normalized > prevValue)
+    ) {
+      await putMetaValue(metaKey, normalized);
+      if (generation !== clearGeneration) return false;
+    }
+    return true;
+  }
+  if (isRollback) {
+    await putMetaValue(metaKey, 0);
+    if (generation !== clearGeneration) return false;
+  }
+  return true;
+}
+
+async function reconcileScopedSaveState(
+  context: ArticleCacheWriteContext,
+  options: {
+    wakeIds: Set<string>;
+    onlineSaveOptions?: ProtectedOnlineSaveQueryOptions;
+    rollback?: {
+      serverSavedIds: Set<string>;
+      maxSaved: number;
+      restoredWatermark: number | null;
+      previousWatermark: number | null;
+    };
+  },
+): Promise<ReconciledSaveState | null> {
+  const { scope, generation, defaultHideOnOpen } = context;
+  const existing = await getScopedArticles(scope);
+  const pending = await getAllRecords<OfflineMutation>('outbox');
+  if (generation !== clearGeneration) return null;
+
+  let initialActiveByArticleId: Map<string, OfflineMutation[]> | undefined;
+  let requeued = false;
+  if (options.rollback) {
+    initialActiveByArticleId = buildActiveMutationsByArticleId(scope, pending);
+    requeued = await requeueRollbackSaves(
+      scope,
+      existing,
       pending,
-      incomingIds,
+      initialActiveByArticleId,
+      getPendingSaveKeys(scope, pending),
+      getFailedSaveArticleIds(scope, pending),
+      options.rollback.serverSavedIds,
+      options.rollback.maxSaved,
+      options.rollback.restoredWatermark,
+      options.rollback.previousWatermark,
       generation,
     );
-    const activeByArticleId = buildActiveMutationsByArticleId(scope, pending);
-    const pendingSaveKeys = getPendingSaveKeys(scope, pending);
-    const failedSaveIds = getFailedSaveArticleIds(scope, pending);
-    const onlineSaveKeys = getProtectedOnlineSaveKeys(scope);
-    const protectedSavedKeys = getProtectedSavedKeys(
-      existing,
-      activeByArticleId,
-      pendingSaveKeys,
-      failedSaveIds,
-      onlineSaveKeys,
-      defaultHideOnOpen,
-    );
-    const merged = new Map(existing.map((article) => [article.key, article]));
-    for (const article of articles) {
-      if (article.id) {
-        const key = scopedKey(scope, article.id);
-        const previous = merged.get(key);
-        const incomingRecord = article as OfflineArticle & {
-          syncedServerStateAt?: number | null;
-        };
-        const withLocalIntent = applyPendingIntentFromIndex(
-          mergeArticleWithPrevious(article, previous, {
-            local_only: article.local_only ?? false,
-            ...(incomingRecord.syncedServerStateAt !== undefined
-              ? { syncedServerStateAt: incomingRecord.syncedServerStateAt }
-              : {}),
-          }),
-          activeByArticleId,
-          defaultHideOnOpen,
-        );
-        merged.set(
-          key,
-          makeCachedArticle(scope, withLocalIntent, previous, timestamp),
-        );
+    if (generation !== clearGeneration) return null;
+  }
+
+  const woken = await wakeRegeneratedSaves(
+    scope,
+    pending,
+    options.wakeIds,
+    generation,
+  );
+  if (generation !== clearGeneration) return null;
+
+  const activeByArticleId =
+    requeued || woken || !initialActiveByArticleId
+      ? buildActiveMutationsByArticleId(scope, pending)
+      : initialActiveByArticleId;
+  const pendingSaveKeys = getPendingSaveKeys(scope, pending);
+  const failedSaveIds = getFailedSaveArticleIds(scope, pending);
+  const onlineSaveKeys = options.onlineSaveOptions
+    ? getProtectedOnlineSaveKeys(scope, options.onlineSaveOptions)
+    : getProtectedOnlineSaveKeys(scope);
+  const protectedSavedKeys = getProtectedSavedKeys(
+    existing,
+    activeByArticleId,
+    pendingSaveKeys,
+    failedSaveIds,
+    onlineSaveKeys,
+    defaultHideOnOpen,
+  );
+
+  return {
+    existing,
+    pending,
+    activeByArticleId,
+    pendingSaveKeys,
+    failedSaveIds,
+    onlineSaveKeys,
+    protectedSavedKeys,
+    pendingArticleKeys: getPendingArticleKeys(scope, pending),
+    pendingVisibleKeys: getPendingVisibleArticleKeys(scope, pending),
+    shouldReplay: requeued || woken,
+  };
+}
+
+async function trimAndCommitScopedArticles(
+  recordsByKey: ReadonlyMap<string, CachedArticle>,
+  normalizedLimits: ReturnType<typeof normalizeLimits>,
+  state: ReconciledSaveState,
+  generation: number,
+): Promise<void> {
+  const transientOnlineSaveKeys = new Set(
+    [...state.onlineSaveKeys].filter(
+      (key) =>
+        !state.pendingSaveKeys.has(key) && !recordsByKey.get(key)?.local_only,
+    ),
+  );
+  const kept = trimArticles(
+    [...recordsByKey.values()],
+    normalizedLimits,
+    state.protectedSavedKeys,
+    state.pendingArticleKeys,
+    state.pendingVisibleKeys,
+    transientOnlineSaveKeys,
+  );
+  if (generation !== clearGeneration) return;
+  await commitArticleChanges(state.existing, kept);
+}
+
+export async function cacheArticles(
+  userScope: string,
+  articles: OfflineArticle[],
+  limits: OfflineStorageLimits = {},
+): Promise<void> {
+  const generation = clearGeneration;
+  await runSerializedArticleCacheWrite(
+    userScope,
+    limits,
+    generation,
+    async (context) => {
+      const { scope, timestamp, defaultHideOnOpen, normalizedLimits } = context;
+      const incomingIds = new Set(
+        articles
+          .filter((article) => article.id && !article.local_only)
+          .map((article) => article.id),
+      );
+      const state = await reconcileScopedSaveState(context, {
+        wakeIds: incomingIds,
+      });
+      if (!state) return;
+
+      const merged = new Map(
+        state.existing.map((article) => [article.key, article]),
+      );
+      for (const article of articles) {
+        if (article.id) {
+          const key = scopedKey(scope, article.id);
+          const previous = merged.get(key);
+          const incomingRecord = article as OfflineArticle & {
+            syncedServerStateAt?: number | null;
+          };
+          const withLocalIntent = applyPendingIntentFromIndex(
+            mergeArticleWithPrevious(article, previous, {
+              local_only: article.local_only ?? false,
+              ...(incomingRecord.syncedServerStateAt !== undefined
+                ? { syncedServerStateAt: incomingRecord.syncedServerStateAt }
+                : {}),
+            }),
+            state.activeByArticleId,
+            defaultHideOnOpen,
+          );
+          merged.set(
+            key,
+            makeCachedArticle(scope, withLocalIntent, previous, timestamp),
+          );
+        }
       }
-    }
-    const kept = trimArticles(
-      [...merged.values()],
-      normalizeLimits(limits),
-      protectedSavedKeys,
-      getPendingArticleKeys(scope, pending),
-      getPendingVisibleArticleKeys(scope, pending),
-      new Set(
-        [...onlineSaveKeys].filter(
-          (key) => !pendingSaveKeys.has(key) && !merged.get(key)?.local_only,
-        ),
-      ),
-    );
-    if (generation !== clearGeneration) return;
-    await commitArticleChanges(existing, kept);
-  });
-  if (shouldReplay && generation === clearGeneration) dispatchOutboxReplay();
+      await trimAndCommitScopedArticles(
+        merged,
+        normalizedLimits,
+        state,
+        generation,
+      );
+      return { shouldReplay: state.shouldReplay };
+    },
+  );
 }
 
 export async function cacheSavedArticles(
@@ -1731,168 +1898,112 @@ export async function cacheSavedArticles(
 
   const serverStateAt = options.serverStateAt ?? legacyOptions.serverStateAt;
   const generation = clearGeneration;
-  let shouldReplay = false;
-  await serialize(async () => {
-    const timestamp = now();
-    const scope = await resolveWritableScopeInternal(userScope, generation);
-    if (!scope || generation !== clearGeneration) return;
-    const { hideOnOpen: defaultHideOnOpen } =
-      await getOfflineGlobalSettingsInternal(scope);
-
-    const normalizedLimits = normalizeLimits(options);
-    const watermarkEval = await evaluateServerWatermark(
-      scope,
-      serverStateAt,
-      generation,
-    );
-    if (generation !== clearGeneration) return;
-
-    if (
-      typeof options.snapshotAt === 'number' &&
-      Number.isFinite(options.snapshotAt) &&
-      options.snapshotAt > 0
-    ) {
-      const savedSnapshotKey = `last-saved-snapshot-at:${scope}`;
-      const prevSavedAt = await getMetaValue(savedSnapshotKey);
+  await runSerializedArticleCacheWrite(
+    userScope,
+    options,
+    generation,
+    async (context) => {
+      const { scope, timestamp, defaultHideOnOpen, normalizedLimits } = context;
+      const watermarkEval = await evaluateServerWatermark(
+        scope,
+        serverStateAt,
+        generation,
+      );
       if (generation !== clearGeneration) return;
-      if (
-        !watermarkEval.isRollback &&
-        typeof prevSavedAt === 'number' &&
-        Number.isFinite(prevSavedAt) &&
-        options.snapshotAt < prevSavedAt
-      ) {
-        return;
-      }
-      await putMetaValue(savedSnapshotKey, Math.floor(options.snapshotAt));
-    } else if (watermarkEval.isRollback) {
-      await putMetaValue(`last-saved-snapshot-at:${scope}`, 0);
-    }
 
-    const existing = await getScopedArticles(scope);
-    const pending = await getAllRecords<OfflineMutation>('outbox');
-    if (generation !== clearGeneration) return;
-    const initialActiveByArticleId = buildActiveMutationsByArticleId(
-      scope,
-      pending,
-    );
-    const pendingSaveKeys = getPendingSaveKeys(scope, pending);
-    const failedSaveIds = getFailedSaveArticleIds(scope, pending);
-    const incomingIds = new Set(articles.map((article) => article.id));
-    const requeued = watermarkEval.isRollback
-      ? await requeueRollbackSaves(
-          scope,
-          existing,
-          pending,
-          initialActiveByArticleId,
-          pendingSaveKeys,
-          failedSaveIds,
+      const accepted = await advanceSnapshotWatermark(
+        `last-saved-snapshot-at:${scope}`,
+        options.snapshotAt,
+        watermarkEval.isRollback,
+        generation,
+        { abortOnStale: true },
+      );
+      if (!accepted) return;
+
+      const incomingIds = new Set(articles.map((article) => article.id));
+      const state = await reconcileScopedSaveState(context, {
+        wakeIds: incomingIds,
+        onlineSaveOptions: {
+          snapshotRevision: options.snapshotRevision,
+          snapshotAt: options.snapshotAt,
           incomingIds,
-          normalizedLimits.savedArticles,
-          watermarkEval.restoredWatermark,
-          watermarkEval.previousWatermark,
-          generation,
-        )
-      : false;
-    const woken = await wakeRegeneratedSaves(
-      scope,
-      pending,
-      incomingIds,
-      generation,
-    );
-    shouldReplay = requeued || woken;
+        },
+        rollback: watermarkEval.isRollback
+          ? {
+              serverSavedIds: incomingIds,
+              maxSaved: normalizedLimits.savedArticles,
+              restoredWatermark: watermarkEval.restoredWatermark,
+              previousWatermark: watermarkEval.previousWatermark,
+            }
+          : undefined,
+      });
+      if (!state) return;
 
-    const activeByArticleId =
-      requeued || woken
-        ? buildActiveMutationsByArticleId(scope, pending)
-        : initialActiveByArticleId;
-    const onlineSaveKeys = getProtectedOnlineSaveKeys(scope, {
-      snapshotRevision: options.snapshotRevision,
-      snapshotAt: options.snapshotAt,
-      incomingIds,
-    });
-    const currentPendingSaveKeys = getPendingSaveKeys(scope, pending);
-    const protectedSavedKeys = getProtectedSavedKeys(
-      existing,
-      activeByArticleId,
-      currentPendingSaveKeys,
-      getFailedSaveArticleIds(scope, pending),
-      onlineSaveKeys,
-      defaultHideOnOpen,
-    );
-
-    const retained = existing
-      .map((article) => {
-        const resolved = applyPendingIntentFromIndex(
-          article,
-          activeByArticleId,
+      const retained = state.existing
+        .map((article) => {
+          const resolved = applyPendingIntentFromIndex(
+            article,
+            state.activeByArticleId,
+            defaultHideOnOpen,
+          );
+          const isUnconfirmedSave =
+            resolved.saved === true &&
+            !incomingIds.has(article.id) &&
+            (article.local_only === true ||
+              state.pendingSaveKeys.has(article.key));
+          return makeCachedArticle(
+            scope,
+            {
+              ...resolved,
+              ...(isUnconfirmedSave ? { local_only: true } : {}),
+              ...(resolved.saved !== true &&
+              article.syncedServerStateAt !== undefined
+                ? { syncedServerStateAt: null }
+                : {}),
+            },
+            article,
+            timestamp,
+          );
+        })
+        .filter(
+          (article) =>
+            article.saved !== true ||
+            incomingIds.has(article.id) ||
+            state.protectedSavedKeys.has(article.key),
+        );
+      const merged = new Map(retained.map((article) => [article.key, article]));
+      const incoming = articles.map((article) => {
+        const key = scopedKey(scope, article.id);
+        const previous = merged.get(key);
+        const syncedStamp = resolveSavedWatermarkStamp(
+          true,
+          false,
+          previous,
+          watermarkEval.incomingWatermark,
+        );
+        const withLocalIntent = applyPendingIntentFromIndex(
+          mergeArticleWithPrevious(article, previous, {
+            local_only: false,
+            saved: true,
+            ...(syncedStamp !== undefined
+              ? { syncedServerStateAt: syncedStamp }
+              : {}),
+          }),
+          state.activeByArticleId,
           defaultHideOnOpen,
         );
-        const isUnconfirmedSave =
-          resolved.saved === true &&
-          !incomingIds.has(article.id) &&
-          (article.local_only === true ||
-            currentPendingSaveKeys.has(article.key));
-        return makeCachedArticle(
-          scope,
-          {
-            ...resolved,
-            ...(isUnconfirmedSave ? { local_only: true } : {}),
-            ...(resolved.saved !== true &&
-            article.syncedServerStateAt !== undefined
-              ? { syncedServerStateAt: null }
-              : {}),
-          },
-          article,
-          timestamp,
-        );
-      })
-      .filter(
-        (article) =>
-          article.saved !== true ||
-          incomingIds.has(article.id) ||
-          protectedSavedKeys.has(article.key),
+        return makeCachedArticle(scope, withLocalIntent, previous, timestamp);
+      });
+      for (const article of incoming) merged.set(article.key, article);
+      await trimAndCommitScopedArticles(
+        merged,
+        normalizedLimits,
+        state,
+        generation,
       );
-    const merged = new Map(retained.map((article) => [article.key, article]));
-    const incoming = articles.map((article) => {
-      const key = scopedKey(scope, article.id);
-      const previous = merged.get(key);
-      const syncedStamp = resolveSavedWatermarkStamp(
-        true,
-        false,
-        previous,
-        watermarkEval.incomingWatermark,
-      );
-      const withLocalIntent = applyPendingIntentFromIndex(
-        mergeArticleWithPrevious(article, previous, {
-          local_only: false,
-          saved: true,
-          ...(syncedStamp !== undefined
-            ? { syncedServerStateAt: syncedStamp }
-            : {}),
-        }),
-        activeByArticleId,
-        defaultHideOnOpen,
-      );
-      return makeCachedArticle(scope, withLocalIntent, previous, timestamp);
-    });
-    for (const article of incoming) merged.set(article.key, article);
-    const kept = trimArticles(
-      [...merged.values()],
-      normalizedLimits,
-      protectedSavedKeys,
-      getPendingArticleKeys(scope, pending),
-      getPendingVisibleArticleKeys(scope, pending),
-      new Set(
-        [...onlineSaveKeys].filter(
-          (key) =>
-            !currentPendingSaveKeys.has(key) && !merged.get(key)?.local_only,
-        ),
-      ),
-    );
-    if (generation !== clearGeneration) return;
-    await commitArticleChanges(existing, kept);
-  });
-  if (shouldReplay && generation === clearGeneration) dispatchOutboxReplay();
+      return { shouldReplay: state.shouldReplay };
+    },
+  );
 }
 
 export async function getCachedArticles(
@@ -2281,6 +2392,21 @@ function getDigestSlotKey(
   return `${category}\u0000${feedId}\u0000${days}`;
 }
 
+function registerBoundedDigestArticle(
+  article: DigestPayloadRecord,
+  referencedIds: Set<string>,
+  referencedArticles: Map<string, DigestPayloadRecord>,
+): DigestPayloadRecord {
+  const boundedArticle = boundDigestArticleRecord(article);
+  if (typeof boundedArticle.id === 'string' && boundedArticle.id) {
+    referencedIds.add(boundedArticle.id);
+    if (!referencedArticles.has(boundedArticle.id)) {
+      referencedArticles.set(boundedArticle.id, boundedArticle);
+    }
+  }
+  return boundedArticle;
+}
+
 function boundStoryArray(
   stories: unknown,
   referencedIds: Set<string>,
@@ -2309,14 +2435,11 @@ function boundStoryArray(
       }
       return nextStory;
     }
-    const boundedArticle = boundDigestArticleRecord(article);
-    if (typeof boundedArticle.id === 'string' && boundedArticle.id) {
-      referencedIds.add(boundedArticle.id);
-      if (!referencedArticles.has(boundedArticle.id)) {
-        referencedArticles.set(boundedArticle.id, boundedArticle);
-      }
-    }
-    nextStory.article = boundedArticle;
+    nextStory.article = registerBoundedDigestArticle(
+      article,
+      referencedIds,
+      referencedArticles,
+    );
     return nextStory;
   });
 }
@@ -2346,14 +2469,11 @@ function boundThemeArray(
         if (!article) {
           return cloneOfflineJsonValue(rawArticle as OfflineJsonValue);
         }
-        const boundedArticle = boundDigestArticleRecord(article);
-        if (typeof boundedArticle.id === 'string' && boundedArticle.id) {
-          referencedIds.add(boundedArticle.id);
-          if (!referencedArticles.has(boundedArticle.id)) {
-            referencedArticles.set(boundedArticle.id, boundedArticle);
-          }
-        }
-        return boundedArticle;
+        return registerBoundedDigestArticle(
+          article,
+          referencedIds,
+          referencedArticles,
+        );
       });
     }
     return nextTheme;
@@ -2874,6 +2994,26 @@ export async function getCachedDigests(
   return limit === undefined ? digests : digests.slice(0, Math.max(0, limit));
 }
 
+function hydrateSnapshotSavedState(
+  scope: string,
+  articles: OfflineArticle[] | undefined,
+  savedSnapshotIds: ReadonlySet<string> | null,
+  protectedSavedKeys: ReadonlySet<string>,
+): OfflineArticle[] {
+  if (!articles || articles.length === 0) return [];
+  if (!savedSnapshotIds) return [...articles];
+  return articles.map((article) =>
+    article.saved === undefined
+      ? {
+          ...article,
+          saved:
+            savedSnapshotIds.has(article.id) ||
+            protectedSavedKeys.has(scopedKey(scope, article.id)),
+        }
+      : article,
+  );
+}
+
 export async function cacheOfflineSnapshot(
   userScope: string,
   snapshot: OfflineLibrarySnapshot,
@@ -2890,311 +3030,242 @@ export async function cacheOfflineSnapshot(
   }
 
   const generation = expectedGeneration;
-  let shouldReplay = false;
   let acceptedSnapshot = false;
-  await serialize(async () => {
-    const timestamp = now();
-    const scope = await resolveWritableScopeInternal(userScope, generation);
-    if (!scope || generation !== clearGeneration) return;
-    const { hideOnOpen: defaultHideOnOpen } =
-      await getOfflineGlobalSettingsInternal(scope);
-
-    const normalizedLimits = normalizeLimits(limits);
-    const watermarkEval = await evaluateServerWatermark(
-      scope,
-      snapshot.serverStateAt,
-      generation,
-    );
-    if (generation !== clearGeneration) return;
-
-    if (
-      typeof snapshot.snapshotAt === 'number' &&
-      Number.isFinite(snapshot.snapshotAt) &&
-      snapshot.snapshotAt > 0
-    ) {
-      const snapshotKey = `last-snapshot-at:${scope}`;
-      const prevSnapshotAt = await getMetaValue(snapshotKey);
+  await runSerializedArticleCacheWrite(
+    userScope,
+    limits,
+    generation,
+    async (context) => {
+      const { scope, timestamp, defaultHideOnOpen, normalizedLimits } = context;
+      const watermarkEval = await evaluateServerWatermark(
+        scope,
+        snapshot.serverStateAt,
+        generation,
+      );
       if (generation !== clearGeneration) return;
-      if (
-        !watermarkEval.isRollback &&
-        typeof prevSnapshotAt === 'number' &&
-        Number.isFinite(prevSnapshotAt) &&
-        snapshot.snapshotAt < prevSnapshotAt
-      ) {
-        return;
-      }
-      const normalizedSnapshotAt = Math.floor(snapshot.snapshotAt);
-      await putMetaValue(snapshotKey, normalizedSnapshotAt);
-      if (watermarkEval.isRollback || Array.isArray(snapshot.savedArticles)) {
-        const savedSnapshotKey = `last-saved-snapshot-at:${scope}`;
-        const prevSavedAt = await getMetaValue(savedSnapshotKey);
-        if (generation !== clearGeneration) return;
-        if (
-          watermarkEval.isRollback ||
-          typeof prevSavedAt !== 'number' ||
-          !Number.isFinite(prevSavedAt) ||
-          normalizedSnapshotAt > prevSavedAt
-        ) {
-          await putMetaValue(savedSnapshotKey, normalizedSnapshotAt);
-        }
-      }
-    } else if (watermarkEval.isRollback) {
-      await putMetaValue(`last-snapshot-at:${scope}`, 0);
-      if (generation === clearGeneration) {
-        await putMetaValue(`last-saved-snapshot-at:${scope}`, 0);
-      }
-    }
 
-    acceptedSnapshot = true;
-    const existing = await getScopedArticles(scope);
-    const pending = await getAllRecords<OfflineMutation>('outbox');
-    if (generation !== clearGeneration) return;
-    const initialActiveByArticleId = buildActiveMutationsByArticleId(
-      scope,
-      pending,
-    );
-    const pendingSaveKeys = getPendingSaveKeys(scope, pending);
-    const failedSaveIds = getFailedSaveArticleIds(scope, pending);
-    const hasAuthoritativeSavedList = Array.isArray(snapshot.savedArticles);
-    const serverSavedIds = new Set(
-      (snapshot.savedArticles ?? [])
-        .map((article) => article.id)
-        .filter(Boolean),
-    );
-    const requeued =
-      watermarkEval.isRollback && hasAuthoritativeSavedList
-        ? await requeueRollbackSaves(
-            scope,
-            existing,
-            pending,
-            initialActiveByArticleId,
-            pendingSaveKeys,
-            failedSaveIds,
-            serverSavedIds,
-            normalizedLimits.savedArticles,
-            watermarkEval.restoredWatermark,
-            watermarkEval.previousWatermark,
-            generation,
-          )
-        : false;
-
-    const existingByKey = new Map(
-      existing.map((article) => [article.key, article]),
-    );
-    const reconciled = new Map<string, CachedArticle>();
-    const savedSnapshotIds = hasAuthoritativeSavedList ? serverSavedIds : null;
-    const hasAuthoritativeHistoryList = Array.isArray(snapshot.historyArticles);
-
-    const feedOrRecoveryIds = new Set(
-      [
-        ...(snapshot.articles ?? []),
-        ...(snapshot.recoveryArticles ?? []),
-        ...(snapshot.historyArticles ?? []),
-      ]
-        .map((article) => article.id)
-        .filter(Boolean),
-    );
-    const rawIncomingIds = new Set(
-      [
-        ...(snapshot.articles ?? []),
-        ...(snapshot.recoveryArticles ?? []),
-        ...(snapshot.savedArticles ?? []),
-        ...(snapshot.historyArticles ?? []),
-      ]
-        .map((article) => article.id)
-        .filter(Boolean),
-    );
-    const woken = await wakeRegeneratedSaves(
-      scope,
-      pending,
-      rawIncomingIds,
-      generation,
-    );
-    shouldReplay = requeued || woken;
-
-    const activeByArticleId =
-      requeued || woken
-        ? buildActiveMutationsByArticleId(scope, pending)
-        : initialActiveByArticleId;
-    const onlineSaveKeys = getProtectedOnlineSaveKeys(scope, {
-      snapshotRevision: snapshot.serverRevision,
-      snapshotAt: snapshot.snapshotAt,
-      incomingIds: serverSavedIds,
-    });
-    const currentPendingSaveKeys = getPendingSaveKeys(scope, pending);
-    const protectedSavedKeys = getProtectedSavedKeys(
-      existing,
-      activeByArticleId,
-      currentPendingSaveKeys,
-      getFailedSaveArticleIds(scope, pending),
-      onlineSaveKeys,
-      defaultHideOnOpen,
-    );
-    const pendingArticleKeys = getPendingArticleKeys(scope, pending);
-
-    const incomingArticles = [
-      ...(snapshot.articles ?? []).map((article) =>
-        savedSnapshotIds && article.saved === undefined
-          ? {
-              ...article,
-              saved:
-                savedSnapshotIds.has(article.id) ||
-                protectedSavedKeys.has(scopedKey(scope, article.id)),
-            }
-          : article,
-      ),
-      ...(snapshot.recoveryArticles ?? []).map((article) =>
-        savedSnapshotIds && article.saved === undefined
-          ? {
-              ...article,
-              saved:
-                savedSnapshotIds.has(article.id) ||
-                protectedSavedKeys.has(scopedKey(scope, article.id)),
-            }
-          : article,
-      ),
-      ...(snapshot.savedArticles ?? []).map((article) => ({
-        ...article,
-        saved: true,
-      })),
-      ...(snapshot.historyArticles ?? []).map((article) => ({
-        ...article,
-        read: true,
-        history_cached: true,
-      })),
-    ];
-
-    for (const article of incomingArticles) {
-      if (!article.id) continue;
-      const key = scopedKey(scope, article.id);
-      const previous = reconciled.get(key) ?? existingByKey.get(key);
-      const serverSaved =
-        article.saved !== undefined
-          ? Boolean(article.saved)
-          : !hasAuthoritativeSavedList && Boolean(previous?.saved);
-      const syncedStamp = resolveSavedWatermarkStamp(
-        serverSaved,
-        false,
-        existingByKey.get(key),
-        watermarkEval.incomingWatermark,
+      const snapshotAccepted = await advanceSnapshotWatermark(
+        `last-snapshot-at:${scope}`,
+        snapshot.snapshotAt,
+        watermarkEval.isRollback,
+        generation,
+        { abortOnStale: true },
       );
-      const withLocalIntent = applyPendingIntentFromIndex(
-        mergeArticleWithPrevious(article, previous, {
-          local_only: false,
-          ...(article.saved === undefined &&
-          !hasAuthoritativeSavedList &&
-          previous?.saved !== undefined
-            ? { saved: previous.saved }
-            : {}),
-          ...(syncedStamp !== undefined
-            ? { syncedServerStateAt: syncedStamp }
-            : {}),
-        }),
-        activeByArticleId,
-        defaultHideOnOpen,
-      );
-      if (
-        withLocalIntent.saved !== true &&
-        !feedOrRecoveryIds.has(article.id)
-      ) {
-        continue;
+      if (!snapshotAccepted) return;
+
+      const hasAuthoritativeSavedList = Array.isArray(snapshot.savedArticles);
+      if (watermarkEval.isRollback || hasAuthoritativeSavedList) {
+        const savedAccepted = await advanceSnapshotWatermark(
+          `last-saved-snapshot-at:${scope}`,
+          snapshot.snapshotAt,
+          watermarkEval.isRollback,
+          generation,
+          { abortOnStale: false, writeOnTie: false },
+        );
+        if (!savedAccepted) return;
       }
-      reconciled.set(
-        key,
-        makeCachedArticle(
+
+      acceptedSnapshot = true;
+      const serverSavedIds = new Set(
+        (snapshot.savedArticles ?? [])
+          .map((article) => article.id)
+          .filter(Boolean),
+      );
+      const savedSnapshotIds = hasAuthoritativeSavedList
+        ? serverSavedIds
+        : null;
+      const hasAuthoritativeHistoryList = Array.isArray(
+        snapshot.historyArticles,
+      );
+      const feedOrRecoveryIds = new Set(
+        [
+          ...(snapshot.articles ?? []),
+          ...(snapshot.recoveryArticles ?? []),
+          ...(snapshot.historyArticles ?? []),
+        ]
+          .map((article) => article.id)
+          .filter(Boolean),
+      );
+      const rawIncomingIds = new Set(
+        [
+          ...(snapshot.articles ?? []),
+          ...(snapshot.recoveryArticles ?? []),
+          ...(snapshot.savedArticles ?? []),
+          ...(snapshot.historyArticles ?? []),
+        ]
+          .map((article) => article.id)
+          .filter(Boolean),
+      );
+
+      const state = await reconcileScopedSaveState(context, {
+        wakeIds: rawIncomingIds,
+        onlineSaveOptions: {
+          snapshotRevision: snapshot.serverRevision,
+          snapshotAt: snapshot.snapshotAt,
+          incomingIds: serverSavedIds,
+        },
+        rollback:
+          watermarkEval.isRollback && hasAuthoritativeSavedList
+            ? {
+                serverSavedIds,
+                maxSaved: normalizedLimits.savedArticles,
+                restoredWatermark: watermarkEval.restoredWatermark,
+                previousWatermark: watermarkEval.previousWatermark,
+              }
+            : undefined,
+      });
+      if (!state) return;
+
+      const existingByKey = new Map(
+        state.existing.map((article) => [article.key, article]),
+      );
+      const reconciled = new Map<string, CachedArticle>();
+
+      const incomingArticles = [
+        ...hydrateSnapshotSavedState(
           scope,
-          withLocalIntent,
-          existingByKey.get(key),
-          timestamp,
+          snapshot.articles,
+          savedSnapshotIds,
+          state.protectedSavedKeys,
         ),
-      );
-    }
+        ...hydrateSnapshotSavedState(
+          scope,
+          snapshot.recoveryArticles,
+          savedSnapshotIds,
+          state.protectedSavedKeys,
+        ),
+        ...(snapshot.savedArticles ?? []).map((article) => ({
+          ...article,
+          saved: true,
+        })),
+        ...(snapshot.historyArticles ?? []).map((article) => ({
+          ...article,
+          read: true,
+          history_cached: true,
+        })),
+      ];
 
-    for (const previous of existing) {
-      if (reconciled.has(previous.key)) continue;
-      const resolvedPrevious = applyPendingIntentFromIndex(
-        previous,
-        activeByArticleId,
-        defaultHideOnOpen,
-      );
-      const isProtectedSaved = protectedSavedKeys.has(previous.key);
-      const preserveExistingSavedWhenOmitted =
-        !hasAuthoritativeSavedList && resolvedPrevious.saved === true;
-      if (
-        isProtectedSaved ||
-        preserveExistingSavedWhenOmitted ||
-        pendingArticleKeys.has(previous.key)
-      ) {
-        const effectiveSaved =
-          isProtectedSaved || preserveExistingSavedWhenOmitted;
+      for (const article of incomingArticles) {
+        if (!article.id) continue;
+        const key = scopedKey(scope, article.id);
+        const previous = reconciled.get(key) ?? existingByKey.get(key);
+        const serverSaved =
+          article.saved !== undefined
+            ? Boolean(article.saved)
+            : !hasAuthoritativeSavedList && Boolean(previous?.saved);
+        const syncedStamp = resolveSavedWatermarkStamp(
+          serverSaved,
+          false,
+          existingByKey.get(key),
+          watermarkEval.incomingWatermark,
+        );
         const withLocalIntent = applyPendingIntentFromIndex(
-          {
-            ...previous,
-            saved: effectiveSaved,
-            ...(effectiveSaved || previous.syncedServerStateAt === undefined
-              ? {}
-              : { syncedServerStateAt: null }),
-          },
-          activeByArticleId,
+          mergeArticleWithPrevious(article, previous, {
+            local_only: false,
+            ...(article.saved === undefined &&
+            !hasAuthoritativeSavedList &&
+            previous?.saved !== undefined
+              ? { saved: previous.saved }
+              : {}),
+            ...(syncedStamp !== undefined
+              ? { syncedServerStateAt: syncedStamp }
+              : {}),
+          }),
+          state.activeByArticleId,
           defaultHideOnOpen,
         );
+        if (
+          withLocalIntent.saved !== true &&
+          !feedOrRecoveryIds.has(article.id)
+        ) {
+          continue;
+        }
         reconciled.set(
-          previous.key,
+          key,
           makeCachedArticle(
             scope,
-            {
-              ...withLocalIntent,
-              local_only: hasAuthoritativeSavedList
-                ? withLocalIntent.saved === true &&
-                  (Boolean(previous.local_only) ||
-                    currentPendingSaveKeys.has(previous.key))
-                : Boolean(previous.local_only),
-            },
-            previous,
+            withLocalIntent,
+            existingByKey.get(key),
             timestamp,
           ),
         );
-        continue;
       }
-      const preserveExistingHistoryWhenOmitted =
-        !hasAuthoritativeHistoryList &&
-        resolvedPrevious.history_cached === true &&
-        matchesOfflineVisibility(resolvedPrevious, 'history');
-      if (
-        preserveExistingHistoryWhenOmitted ||
-        (previous.read === true &&
-          previous.saved !== true &&
-          previous.cleared_at == null &&
-          previous.feed_enabled !== false &&
-          !isCachedRecoveryCandidate(previous) &&
-          previous.body_origin === 'crawled')
-      ) {
-        reconciled.set(
-          previous.key,
-          makeCachedArticle(scope, resolvedPrevious, previous, timestamp),
+
+      for (const previous of state.existing) {
+        if (reconciled.has(previous.key)) continue;
+        const resolvedPrevious = applyPendingIntentFromIndex(
+          previous,
+          state.activeByArticleId,
+          defaultHideOnOpen,
         );
+        const isProtectedSaved = state.protectedSavedKeys.has(previous.key);
+        const preserveExistingSavedWhenOmitted =
+          !hasAuthoritativeSavedList && resolvedPrevious.saved === true;
+        if (
+          isProtectedSaved ||
+          preserveExistingSavedWhenOmitted ||
+          state.pendingArticleKeys.has(previous.key)
+        ) {
+          const effectiveSaved =
+            isProtectedSaved || preserveExistingSavedWhenOmitted;
+          const withLocalIntent = applyPendingIntentFromIndex(
+            {
+              ...previous,
+              saved: effectiveSaved,
+              ...(effectiveSaved || previous.syncedServerStateAt === undefined
+                ? {}
+                : { syncedServerStateAt: null }),
+            },
+            state.activeByArticleId,
+            defaultHideOnOpen,
+          );
+          reconciled.set(
+            previous.key,
+            makeCachedArticle(
+              scope,
+              {
+                ...withLocalIntent,
+                local_only: hasAuthoritativeSavedList
+                  ? withLocalIntent.saved === true &&
+                    (Boolean(previous.local_only) ||
+                      state.pendingSaveKeys.has(previous.key))
+                  : Boolean(previous.local_only),
+              },
+              previous,
+              timestamp,
+            ),
+          );
+          continue;
+        }
+        const preserveExistingHistoryWhenOmitted =
+          !hasAuthoritativeHistoryList &&
+          resolvedPrevious.history_cached === true &&
+          matchesOfflineVisibility(resolvedPrevious, 'history');
+        if (
+          preserveExistingHistoryWhenOmitted ||
+          (previous.read === true &&
+            previous.saved !== true &&
+            previous.cleared_at == null &&
+            previous.feed_enabled !== false &&
+            !isCachedRecoveryCandidate(previous) &&
+            previous.body_origin === 'crawled')
+        ) {
+          reconciled.set(
+            previous.key,
+            makeCachedArticle(scope, resolvedPrevious, previous, timestamp),
+          );
+        }
       }
-    }
 
-    const kept = trimArticles(
-      [...reconciled.values()],
-      normalizedLimits,
-      protectedSavedKeys,
-      pendingArticleKeys,
-      getPendingVisibleArticleKeys(scope, pending),
-      new Set(
-        [...onlineSaveKeys].filter(
-          (key) =>
-            !currentPendingSaveKeys.has(key) &&
-            !reconciled.get(key)?.local_only,
-        ),
-      ),
-    );
-    if (generation !== clearGeneration) return;
-    await commitArticleChanges(existing, kept);
-  });
-
-  if (shouldReplay && generation === clearGeneration) dispatchOutboxReplay();
+      await trimAndCommitScopedArticles(
+        reconciled,
+        normalizedLimits,
+        state,
+        generation,
+      );
+      return { shouldReplay: state.shouldReplay };
+    },
+  );
 
   if (acceptedSnapshot && generation === clearGeneration) {
     for (const digest of [...(snapshot.digests ?? [])].reverse()) {

@@ -89,15 +89,19 @@ import {
   getOfflineMutations,
   getOfflineSyncStatus,
   isOfflineQueueDrained,
+  removeOfflineMutationsForArticles,
   replayMutationBatch,
   replayOfflineMutations,
   requeueBlockedMutations,
+  resetPendingOfflineMutations,
   retryBlockedOfflineMutations,
   type OfflineOutboxChangeDetail,
 } from './outbox';
 import { mutationDedupeKey } from './state';
 import {
+  activateOfflineUser,
   cacheArticles,
+  clearOfflinePrivateData,
   getCachedArticles,
   persistOfflineGlobalSettings,
 } from './store';
@@ -330,6 +334,171 @@ describe('offline mutation outbox', () => {
     expect(requeued.idempotencyKey).toMatch(
       /^offline-idempotency-\d+-[a-z0-9]+$/,
     );
+  });
+
+  it('resets future pending mutation backoff timers and emits outbox-change only when mutations change', async () => {
+    const futurePending = mutation(1, 'article-reset-1', 'save', {
+      nextAttemptAt: 10_000,
+    });
+    const readyPending = mutation(2, 'article-reset-2', 'read', {
+      nextAttemptAt: 500,
+    });
+    const blockedItem = mutation(3, 'article-reset-3', 'hide', {
+      state: 'blocked',
+      blockedStatus: 500,
+      nextAttemptAt: 10_000,
+    });
+    await memory.putRecords('outbox', [
+      futurePending,
+      readyPending,
+      blockedItem,
+    ]);
+    memory.outboxWrites = 0;
+
+    const events: OfflineOutboxChangeDetail[] = [];
+    vi.stubGlobal('dispatchEvent', (event: Event) => {
+      if (event.type === OFFLINE_OUTBOX_CHANGE_EVENT) {
+        events.push((event as CustomEvent<OfflineOutboxChangeDetail>).detail);
+      }
+      return true;
+    });
+
+    const resetCount = await resetPendingOfflineMutations('test-user', 1_000);
+    expect(resetCount).toBe(1);
+    expect(memory.outboxWrites).toBe(1);
+    expect(events).toEqual([
+      {
+        scope: 'test-user',
+        pendingCount: 2,
+        blocked: true,
+        needsSignIn: false,
+      },
+    ]);
+    const stored = await getOfflineMutations('test-user');
+    expect(stored.map((item) => item.nextAttemptAt)).toEqual([
+      1_000, 500, 10_000,
+    ]);
+
+    const noopCount = await resetPendingOfflineMutations('test-user', 1_000);
+    expect(noopCount).toBe(0);
+    expect(memory.outboxWrites).toBe(1);
+    expect(events).toHaveLength(1);
+  });
+
+  it('removes scoped mutations for trimmed target article IDs without touching other scopes or empty inputs', async () => {
+    const targetOne = mutation(1, 'article-drop-1', 'save');
+    const targetTwo = mutation(2, 'article-drop-2', 'hide', {
+      state: 'processing',
+      processingAt: 100,
+    });
+    const keepSameScope = mutation(3, 'article-keep', 'read');
+    const otherScope = mutation(4, 'article-drop-1', 'save', {
+      id: 'other-scope-mutation',
+      scope: 'other-user',
+    });
+    await memory.putRecords('outbox', [
+      targetOne,
+      targetTwo,
+      keepSameScope,
+      otherScope,
+    ]);
+    memory.outboxWrites = 0;
+
+    const events: OfflineOutboxChangeDetail[] = [];
+    vi.stubGlobal('dispatchEvent', (event: Event) => {
+      if (event.type === OFFLINE_OUTBOX_CHANGE_EVENT) {
+        events.push((event as CustomEvent<OfflineOutboxChangeDetail>).detail);
+      }
+      return true;
+    });
+
+    expect(
+      await removeOfflineMutationsForArticles('test-user', ['   ', '']),
+    ).toBe(0);
+    expect(memory.outboxWrites).toBe(0);
+
+    const removed = await removeOfflineMutationsForArticles('test-user', [
+      '  article-drop-1  ',
+      'article-drop-2',
+      'article-drop-1',
+    ]);
+    expect(removed).toBe(2);
+    expect(memory.outboxWrites).toBe(1);
+    expect(events).toEqual([
+      {
+        scope: 'test-user',
+        pendingCount: 1,
+        blocked: false,
+        needsSignIn: false,
+      },
+    ]);
+    expect(
+      (await getOfflineMutations('test-user')).map((item) => item.id),
+    ).toEqual([keepSameScope.id]);
+    expect(
+      (await getOfflineMutations('other-user')).map((item) => item.id),
+    ).toEqual([otherScope.id]);
+  });
+
+  it('aborts fenced outbox mutators when clearOfflinePrivateData increments the generation fence mid-flight', async () => {
+    const outboxStore = memory.stores.get('outbox')!;
+    const events: OfflineOutboxChangeDetail[] = [];
+    vi.stubGlobal('dispatchEvent', (event: Event) => {
+      if (event.type === OFFLINE_OUTBOX_CHANGE_EVENT) {
+        events.push((event as CustomEvent<OfflineOutboxChangeDetail>).detail);
+      }
+      return true;
+    });
+
+    const runMidFlightClear = async <T>(
+      seed: OfflineMutation,
+      operation: () => Promise<T>,
+    ): Promise<T> => {
+      await activateOfflineUser('test-user');
+      outboxStore.set(seed.id, seed);
+      memory.outboxWrites = 0;
+      const originalValues = outboxStore.values.bind(outboxStore);
+      let clearDone: Promise<void> | undefined;
+      vi.spyOn(outboxStore, 'values').mockImplementationOnce(() => {
+        const snapshot = [...originalValues()];
+        clearDone = clearOfflinePrivateData();
+        return snapshot.values();
+      });
+      const result = await operation();
+      await clearDone;
+      vi.restoreAllMocks();
+      return result;
+    };
+
+    expect(
+      await runMidFlightClear(
+        mutation(1, 'fenced-reset', 'save', { nextAttemptAt: 9_000 }),
+        () => resetPendingOfflineMutations('test-user', 1_000),
+      ),
+    ).toBe(0);
+    expect(memory.outboxWrites).toBe(0);
+    expect(outboxStore.size).toBe(0);
+
+    expect(
+      await runMidFlightClear(mutation(2, 'fenced-remove', 'hide'), () =>
+        removeOfflineMutationsForArticles('test-user', ['fenced-remove']),
+      ),
+    ).toBe(0);
+    expect(memory.outboxWrites).toBe(0);
+    expect(outboxStore.size).toBe(0);
+
+    expect(
+      await runMidFlightClear(mutation(3, 'fenced-supersede', 'read'), () =>
+        clearSupersededOfflineMutations(
+          'test-user',
+          'fenced-supersede',
+          'unread',
+        ),
+      ),
+    ).toEqual([]);
+    expect(memory.outboxWrites).toBe(0);
+    expect(outboxStore.size).toBe(0);
+    expect(events).toEqual([]);
   });
 
   it('builds a replay request with a stable idempotency identity', () => {
