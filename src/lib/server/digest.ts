@@ -1,4 +1,5 @@
 import { normalizeCategory } from '#lib/category.ts';
+import { resolveArticlePrimaryExternalUrl } from '#lib/utils/article-links.ts';
 import { stripHtml } from '#lib/server/normalization.ts';
 import crypto from 'node:crypto';
 import { getDb } from '#lib/server/db/index.ts';
@@ -239,7 +240,7 @@ const DIGEST_PROJECTED_SUMMARY_MAX_CHARS = 300;
 
 function buildFeedArticleSelect(): string {
   return `
-    SELECT a.id, a.feed_id, a.url, a.title, a.author, a.summary,
+    SELECT a.id, a.feed_id, a.url, a.external_url, a.comments_url, a.title, a.author, a.summary,
            am.summary AS ai_summary,
            substr(a.content, 1, ${DIGEST_CONTENT_EXCERPT_SQL_CHARS}) AS content_excerpt,
            a.image_url, a.categories,
@@ -458,11 +459,24 @@ function articleTitleTokens(title: string): Set<string> {
   );
 }
 
+function canonicalCoverageUrls(article: FeedArticleRow): string[] {
+  const urls = new Set<string>();
+  const entryUrl = canonicalArticleUrl(article.url);
+  if (entryUrl) urls.add(entryUrl);
+  const primaryExternalUrl = resolveArticlePrimaryExternalUrl(article);
+  if (primaryExternalUrl) {
+    const canonicalExternal = canonicalArticleUrl(primaryExternalUrl);
+    if (canonicalExternal) urls.add(canonicalExternal);
+  }
+  return [...urls];
+}
+
 function relatedCoverage(
   article: FeedArticleRow,
   candidate: FeedArticleRow,
 ): boolean {
-  if (canonicalArticleUrl(article.url) === canonicalArticleUrl(candidate.url))
+  const candidateUrls = new Set(canonicalCoverageUrls(candidate));
+  if (canonicalCoverageUrls(article).some((url) => candidateUrls.has(url)))
     return true;
 
   const left = articleTitleTokens(article.title);
@@ -2438,12 +2452,16 @@ function projectDigestArticle(
     id: article.id,
     feed_id: article.feed_id,
     url: article.url,
+    external_url: article.external_url ?? null,
+    comments_url: article.comments_url ?? null,
     title: article.title,
+    author: article.author ?? null,
     summary: clipText(
       resolveArticleSummary(article),
       DIGEST_PROJECTED_SUMMARY_MAX_CHARS,
     ),
     feed_title: article.feed_title ?? null,
+    feed_open_mode: article.feed_open_mode ?? null,
     published_at: article.published_at ?? null,
     fetched_at: article.fetched_at ?? null,
     read: Number(article.read),
