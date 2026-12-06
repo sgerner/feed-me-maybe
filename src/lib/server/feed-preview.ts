@@ -6,14 +6,24 @@ import type {
 import { getDb } from '#lib/server/db/index.ts';
 import {
   buildFeedAuthCacheFingerprint,
+  extractFeedUrlCredentials,
+  getHttpOrigin,
   isSameHttpOrigin,
   redactUrlCredentials,
+  resolvePlainFeedOutboundHeaders,
+  validateFeedAuthPassword,
+  validateFeedAuthUsername,
+  type FeedAuthField,
+  type ResolvedFeedOutboundHeaders,
+  type ValidatedFeedAuthRequestFields,
 } from '#lib/server/feed-auth.ts';
 import {
   findExistingRedditFeedId,
+  normalizeFeedInputUrl,
   normalizeFeedUrl,
   type DiscoveredFeedSource,
 } from '#lib/server/feed-management.ts';
+import { validatePublicUrl } from '#lib/server/network.ts';
 import type {
   FeedFormat,
   FetchedItem,
@@ -37,6 +47,7 @@ export type CachedPreviewStream = {
   useProxy: boolean;
   autoEnabledProxy: boolean;
   hasStreamTitle?: boolean;
+  isMultiDiscoverySelfLink?: boolean;
   fetchResult: FetchResult;
   defaultTitle: string;
   format: FeedFormat | 'reddit';
@@ -44,13 +55,186 @@ export type CachedPreviewStream = {
   expiresAt: number;
 };
 
+export type CachedPreviewDiscoveryCandidate = {
+  url: string;
+  redirectedFromUrl?: string;
+  title: string;
+  type: FeedPreviewFormat;
+  format: FeedPreviewFormat;
+  mimeType?: string;
+  siteUrl?: string;
+  description?: string;
+  hasStreamTitle?: boolean;
+};
+
+export type CachedPreviewDiscovery = {
+  requestedUrl: string;
+  candidates: CachedPreviewDiscoveryCandidate[];
+  useProxy: boolean;
+  autoEnabledProxy: boolean;
+  cachedAt: number;
+  expiresAt: number;
+};
+
+export type CandidateAuthContext = {
+  cleanUrl: string;
+  authUsername: string;
+  authPassword: string;
+  cookieHeader: string;
+  userAgent: string;
+  outboundHeaders: ResolvedFeedOutboundHeaders;
+  authFingerprint: string;
+  hadEmbeddedCredentials: boolean;
+  embeddedUsername: string;
+  embeddedPassword: string;
+  leftOriginScope: boolean;
+};
+
 type CacheRecord = {
   stream: CachedPreviewStream;
   aliases: string[];
 };
 
+const previewDiscoveryCache = new Map<string, CachedPreviewDiscovery>();
 const previewStreamCache = new Map<string, CacheRecord>();
 const aliasToCanonicalKey = new Map<string, string>();
+
+export function parseFeedOriginScopeUrl(
+  rawOriginUrl: unknown,
+  options: { invalidUrlError?: string } = {},
+):
+  | { valid: true; originScopeUrl: string | null }
+  | { valid: false; error: string; field: 'url' } {
+  if (rawOriginUrl === undefined || rawOriginUrl === null) {
+    return { valid: true, originScopeUrl: null };
+  }
+  if (typeof rawOriginUrl !== 'string') {
+    return {
+      valid: false,
+      error: 'origin_url must be a string',
+      field: 'url',
+    };
+  }
+  if (!rawOriginUrl.trim()) {
+    return { valid: true, originScopeUrl: null };
+  }
+  const cleanOrigin = extractFeedUrlCredentials(
+    normalizeFeedInputUrl(rawOriginUrl),
+  ).cleanUrl;
+  if (!getHttpOrigin(cleanOrigin)) {
+    return {
+      valid: false,
+      error:
+        options.invalidUrlError ??
+        'Only public http/https feed URLs are supported',
+      field: 'url',
+    };
+  }
+  return { valid: true, originScopeUrl: cleanOrigin };
+}
+
+export function resolveCandidateAuthContext(
+  rawUrl: string,
+  authFields: ValidatedFeedAuthRequestFields,
+  originScopeUrl: string | null,
+  options: { invalidUrlError?: string } = {},
+):
+  | { valid: true; context: CandidateAuthContext }
+  | { valid: false; error: string; field: FeedAuthField | 'url' } {
+  const extracted = extractFeedUrlCredentials(normalizeFeedInputUrl(rawUrl));
+  let cleanUrl: string;
+  try {
+    cleanUrl = normalizeFeedUrl(validatePublicUrl(extracted.cleanUrl).href);
+  } catch {
+    return {
+      valid: false,
+      error:
+        options.invalidUrlError ??
+        'Only public http/https feed URLs are supported',
+      field: 'url',
+    };
+  }
+
+  const urlUsernameValidation = validateFeedAuthUsername(extracted.username);
+  if (!urlUsernameValidation.valid) {
+    return {
+      valid: false,
+      error: urlUsernameValidation.error,
+      field: 'auth_username',
+    };
+  }
+  const urlPasswordValidation = validateFeedAuthPassword(extracted.password);
+  if (!urlPasswordValidation.valid) {
+    return {
+      valid: false,
+      error: urlPasswordValidation.error,
+      field: 'auth_password',
+    };
+  }
+
+  const leftOriginScope = Boolean(
+    originScopeUrl && !isSameFeedAuthScope(cleanUrl, originScopeUrl),
+  );
+  const allowOriginSensitive = !leftOriginScope;
+  const authUsername = !allowOriginSensitive
+    ? ''
+    : authFields.explicitUsernameProvided
+      ? authFields.authUsername
+      : urlUsernameValidation.value || authFields.authUsername;
+  const authPassword = !allowOriginSensitive
+    ? ''
+    : authFields.explicitPasswordProvided
+      ? authFields.authPassword
+      : urlPasswordValidation.value || authFields.authPassword;
+  const cookieHeader = allowOriginSensitive ? authFields.cookieHeader : '';
+  const userAgent = authFields.userAgent;
+
+  const outboundHeaders = resolvePlainFeedOutboundHeaders({
+    authUsername,
+    authPassword,
+    cookieHeader,
+    userAgent,
+  });
+
+  return {
+    valid: true,
+    context: {
+      cleanUrl,
+      authUsername,
+      authPassword,
+      cookieHeader,
+      userAgent,
+      outboundHeaders,
+      authFingerprint: buildFeedAuthCacheFingerprint(outboundHeaders),
+      hadEmbeddedCredentials: extracted.hadEmbeddedCredentials,
+      embeddedUsername: urlUsernameValidation.value,
+      embeddedPassword: urlPasswordValidation.value,
+      leftOriginScope,
+    },
+  };
+}
+
+export function scopePersistedStreamCredentials(
+  context: CandidateAuthContext,
+  resolvedNormalizedUrl: string,
+  originScopeUrl: string | null = null,
+): {
+  authUsername: string;
+  authPassword: string;
+  cookieHeader: string;
+  userAgent: string;
+} {
+  const sameOrigin =
+    isSameFeedAuthScope(resolvedNormalizedUrl, context.cleanUrl) &&
+    (!originScopeUrl ||
+      isSameFeedAuthScope(resolvedNormalizedUrl, originScopeUrl));
+  return {
+    authUsername: sameOrigin ? context.authUsername : '',
+    authPassword: sameOrigin ? context.authPassword : '',
+    cookieHeader: sameOrigin ? context.cookieHeader : '',
+    userAgent: context.userAgent,
+  };
+}
 
 export function isSameFeedAuthScope(
   candidateUrl: string | null | undefined,
@@ -100,12 +284,46 @@ function removeCacheRecord(canonicalKey: string): void {
   }
 }
 
+function pruneExpiredDiscoveryEntries(nowMs: number): void {
+  for (const [key, entry] of previewDiscoveryCache) {
+    if (entry.expiresAt <= nowMs) {
+      previewDiscoveryCache.delete(key);
+    }
+  }
+}
+
 function pruneExpiredPreviewEntries(nowMs: number): void {
   for (const [canonicalKey, record] of previewStreamCache) {
     if (record.stream.expiresAt <= nowMs) {
       removeCacheRecord(canonicalKey);
     }
   }
+}
+
+function upsertCachedDiscovery(
+  discovery: CachedPreviewDiscovery,
+  options: {
+    proxyBaseUrl?: string;
+    authFingerprint?: string;
+    nowMs: number;
+  },
+): void {
+  pruneExpiredDiscoveryEntries(options.nowMs);
+
+  const key = buildCacheKey(
+    discovery.requestedUrl,
+    options.proxyBaseUrl,
+    options.authFingerprint,
+  );
+  if (previewDiscoveryCache.has(key)) {
+    previewDiscoveryCache.delete(key);
+  }
+  while (previewDiscoveryCache.size >= PREVIEW_CACHE_MAX_ENTRIES) {
+    const oldestKey = previewDiscoveryCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    previewDiscoveryCache.delete(oldestKey);
+  }
+  previewDiscoveryCache.set(key, discovery);
 }
 
 function upsertCachedStream(
@@ -208,12 +426,58 @@ export function cacheDiscoveredFeedPreview(input: {
     return;
   }
 
+  const normalizedRequestedUrl = normalizeFeedUrl(cleanRequestedUrl);
   const singleStream = discovered.candidates.length === 1;
+  if (!singleStream) {
+    upsertCachedDiscovery(
+      {
+        requestedUrl: normalizedRequestedUrl,
+        candidates: discovered.candidates.map((candidate) => {
+          const cleanCandidateUrl = redactUrlCredentials(candidate.url);
+          return {
+            url: cleanCandidateUrl,
+            ...(candidate.redirectedFromUrl
+              ? {
+                  redirectedFromUrl: redactUrlCredentials(
+                    candidate.redirectedFromUrl,
+                  ),
+                }
+              : {}),
+            title:
+              candidate.title === candidate.url
+                ? cleanCandidateUrl
+                : candidate.title,
+            type: candidate.type,
+            format: candidate.format,
+            ...(candidate.mimeType ? { mimeType: candidate.mimeType } : {}),
+            ...(candidate.siteUrl
+              ? { siteUrl: redactUrlCredentials(candidate.siteUrl) }
+              : {}),
+            ...(candidate.description
+              ? { description: candidate.description }
+              : {}),
+            ...(candidate.hasStreamTitle ? { hasStreamTitle: true } : {}),
+          };
+        }),
+        useProxy: discovered.useProxy,
+        autoEnabledProxy: discovered.autoEnabledProxy,
+        cachedAt: nowMs,
+        expiresAt,
+      },
+      {
+        proxyBaseUrl,
+        authFingerprint: fullFingerprint,
+        nowMs,
+      },
+    );
+  }
+
   const hasSensitiveOutbound = Boolean(
     input.outboundHeaders?.authorization || input.outboundHeaders?.cookie,
   );
   for (const candidate of discovered.candidates) {
     const cleanCandidateUrl = redactUrlCredentials(candidate.url);
+    const normalizedCandidateUrl = normalizeFeedUrl(cleanCandidateUrl);
     const candidateFeedTitle = coerceText(candidate.fetchResult.title);
     const defaultTitle = candidate.hasStreamTitle
       ? candidate.title
@@ -238,6 +502,9 @@ export function cacheDiscoveredFeedPreview(input: {
         useProxy: candidate.useProxy,
         autoEnabledProxy: candidate.autoEnabledProxy,
         hasStreamTitle: candidate.hasStreamTitle,
+        ...(!singleStream && normalizedCandidateUrl === normalizedRequestedUrl
+          ? { isMultiDiscoverySelfLink: true }
+          : {}),
         fetchResult: stripDiscoveredFeeds(candidate.fetchResult),
         defaultTitle,
         format: candidate.format,
@@ -263,11 +530,34 @@ export function cacheDiscoveredFeedPreview(input: {
   }
 }
 
+export function getCachedFeedDiscovery(
+  url: string,
+  proxyBaseUrl?: string,
+  nowMs = Date.now(),
+  authFingerprint = '',
+): CachedPreviewDiscovery | null {
+  pruneExpiredDiscoveryEntries(nowMs);
+
+  const normalizedInput = normalizeFeedUrl(redactUrlCredentials(url));
+  const key = buildCacheKey(normalizedInput, proxyBaseUrl, authFingerprint);
+  const record = previewDiscoveryCache.get(key);
+  if (!record) return null;
+  if (record.expiresAt <= nowMs) {
+    previewDiscoveryCache.delete(key);
+    return null;
+  }
+  // Refresh LRU order on hit
+  previewDiscoveryCache.delete(key);
+  previewDiscoveryCache.set(key, record);
+  return record;
+}
+
 export function getCachedFeedPreview(
   url: string,
   proxyBaseUrl?: string,
   nowMs = Date.now(),
   authFingerprint = '',
+  options: { discover?: boolean } = {},
 ): CachedPreviewStream | null {
   pruneExpiredPreviewEntries(nowMs);
 
@@ -291,6 +581,9 @@ export function getCachedFeedPreview(
     }
     if (record.stream.expiresAt <= nowMs) {
       removeCacheRecord(canonicalKey);
+      continue;
+    }
+    if (options.discover && record.stream.isMultiDiscoverySelfLink) {
       continue;
     }
     // Refresh LRU order on hit
@@ -339,6 +632,7 @@ export function deleteCachedFeedPreview(
 }
 
 export function clearFeedPreviewCache(): void {
+  previewDiscoveryCache.clear();
   previewStreamCache.clear();
   aliasToCanonicalKey.clear();
 }
@@ -448,21 +742,195 @@ function computeStreamActivity(
   };
 }
 
+function findSingleUrlFeedMatchId(
+  rawUrl: string,
+  db: ReturnType<typeof getDb>,
+  excludeFeedId: string | null,
+): string | null {
+  const clean = redactUrlCredentials(rawUrl.trim());
+  if (!clean) return null;
+  if (isRedditUrl(clean)) {
+    return findExistingRedditFeedId(
+      normalizeRedditUrl(clean).normalizedUrl,
+      db,
+      excludeFeedId ? { excludeFeedId } : {},
+    );
+  }
+  const normalized = normalizeFeedUrl(clean);
+  const directRow = (
+    excludeFeedId
+      ? db
+          .prepare('SELECT id FROM feeds WHERE url = ? AND id != ? LIMIT 1')
+          .get(normalized, excludeFeedId)
+      : db.prepare('SELECT id FROM feeds WHERE url = ? LIMIT 1').get(normalized)
+  ) as { id: string } | undefined;
+  if (directRow) return directRow.id;
+
+  const redirectedRow = (
+    excludeFeedId
+      ? db
+          .prepare(
+            'SELECT id FROM feeds WHERE redirected_from_url = ? AND id != ? LIMIT 1',
+          )
+          .get(normalized, excludeFeedId)
+      : db
+          .prepare('SELECT id FROM feeds WHERE redirected_from_url = ? LIMIT 1')
+          .get(normalized)
+  ) as { id: string } | undefined;
+  return redirectedRow?.id ?? null;
+}
+
 export function findExistingSubscribedFeedId(
   candidateUrl: string,
   db = getDb(),
+  options: {
+    excludeFeedId?: string;
+    redirectedFromUrl?: string | null;
+  } = {},
 ): string | null {
-  if (isRedditUrl(candidateUrl)) {
-    return findExistingRedditFeedId(
-      normalizeRedditUrl(candidateUrl).normalizedUrl,
+  const excludeFeedId = options.excludeFeedId?.trim() || null;
+  const directMatch = findSingleUrlFeedMatchId(candidateUrl, db, excludeFeedId);
+  if (directMatch) return directMatch;
+
+  if (options.redirectedFromUrl?.trim()) {
+    return findSingleUrlFeedMatchId(
+      options.redirectedFromUrl,
       db,
+      excludeFeedId,
     );
   }
-  const normalized = normalizeFeedUrl(candidateUrl);
-  const row = db
-    .prepare('SELECT id FROM feeds WHERE url = ? LIMIT 1')
-    .get(normalized) as { id: string } | undefined;
-  return row?.id ?? null;
+  return null;
+}
+
+function collectExistingNonRedditFeedUrls(
+  candidateUrls: readonly string[],
+  db: ReturnType<typeof getDb>,
+  excludeFeedId: string | null,
+): Set<string> {
+  const normalizedUrls = Array.from(
+    new Set(
+      candidateUrls
+        .map((entry) => normalizeFeedUrl(redactUrlCredentials(entry)))
+        .filter((entry) => Boolean(entry) && !isRedditUrl(entry)),
+    ),
+  );
+  const existing = new Set<string>();
+  if (normalizedUrls.length === 0) return existing;
+
+  const placeholders = normalizedUrls.map(() => '?').join(', ');
+  const rows = (
+    excludeFeedId
+      ? db
+          .prepare(
+            `SELECT url, redirected_from_url FROM feeds WHERE id != ? AND (url IN (${placeholders}) OR redirected_from_url IN (${placeholders}))`,
+          )
+          .all(excludeFeedId, ...normalizedUrls, ...normalizedUrls)
+      : db
+          .prepare(
+            `SELECT url, redirected_from_url FROM feeds WHERE url IN (${placeholders}) OR redirected_from_url IN (${placeholders})`,
+          )
+          .all(...normalizedUrls, ...normalizedUrls)
+  ) as Array<{
+    url: string;
+    redirected_from_url: string | null;
+  }>;
+  for (const row of rows) {
+    if (row.url) existing.add(normalizeFeedUrl(row.url));
+    if (row.redirected_from_url) {
+      existing.add(normalizeFeedUrl(row.redirected_from_url));
+    }
+  }
+  return existing;
+}
+
+function isUrlInSubscribedSet(
+  rawUrl: string | undefined,
+  existingNonRedditUrls: ReadonlySet<string>,
+  db: ReturnType<typeof getDb>,
+  excludeFeedId: string | null,
+): boolean {
+  if (!rawUrl) return false;
+  const cleanUrl = redactUrlCredentials(rawUrl.trim());
+  if (!cleanUrl) return false;
+  if (isRedditUrl(cleanUrl)) {
+    return Boolean(
+      findExistingRedditFeedId(
+        normalizeRedditUrl(cleanUrl).normalizedUrl,
+        db,
+        excludeFeedId ? { excludeFeedId } : {},
+      ),
+    );
+  }
+  return existingNonRedditUrls.has(normalizeFeedUrl(cleanUrl));
+}
+
+export function buildDiscoveredCandidateOptions(
+  candidates: ReadonlyArray<{
+    url: string;
+    redirectedFromUrl?: string;
+    title: string;
+    type: FeedPreviewFormat;
+    format: FeedPreviewFormat;
+    mimeType?: string;
+    siteUrl?: string;
+    description?: string;
+  }>,
+  options: {
+    db?: ReturnType<typeof getDb>;
+    excludeFeedId?: string;
+  } = {},
+) {
+  const db = options.db ?? getDb();
+  const excludeFeedId = options.excludeFeedId?.trim() || null;
+  const lookupUrls: string[] = [];
+  for (const candidate of candidates) {
+    lookupUrls.push(redactUrlCredentials(candidate.url));
+    if (candidate.redirectedFromUrl) {
+      lookupUrls.push(redactUrlCredentials(candidate.redirectedFromUrl));
+    }
+  }
+  const existingNonRedditUrls = collectExistingNonRedditFeedUrls(
+    lookupUrls,
+    db,
+    excludeFeedId,
+  );
+
+  return candidates.map((candidate) => {
+    const cleanCandidateUrl = redactUrlCredentials(candidate.url);
+    const cleanRedirectedFromUrl = candidate.redirectedFromUrl
+      ? redactUrlCredentials(candidate.redirectedFromUrl)
+      : undefined;
+    const alreadySubscribed =
+      isUrlInSubscribedSet(
+        cleanCandidateUrl,
+        existingNonRedditUrls,
+        db,
+        excludeFeedId,
+      ) ||
+      isUrlInSubscribedSet(
+        cleanRedirectedFromUrl,
+        existingNonRedditUrls,
+        db,
+        excludeFeedId,
+      );
+
+    return {
+      url: cleanCandidateUrl,
+      ...(cleanRedirectedFromUrl
+        ? { redirectedFromUrl: cleanRedirectedFromUrl }
+        : {}),
+      title:
+        candidate.title === candidate.url ? cleanCandidateUrl : candidate.title,
+      type: candidate.type,
+      format: candidate.format,
+      ...(candidate.mimeType ? { mimeType: candidate.mimeType } : {}),
+      ...(candidate.siteUrl
+        ? { siteUrl: redactUrlCredentials(candidate.siteUrl) }
+        : {}),
+      ...(candidate.description ? { description: candidate.description } : {}),
+      alreadySubscribed,
+    };
+  });
 }
 
 function buildFallbackRedditDescription(sourceMetadataJson: string): string {
@@ -486,10 +954,12 @@ export function buildFeedPreviewCandidates(
   options: {
     db?: ReturnType<typeof getDb>;
     nowMs?: number;
+    excludeFeedId?: string;
   } = {},
 ): FeedPreviewCandidate[] {
   const db = options.db ?? getDb();
   const nowMs = options.nowMs ?? Date.now();
+  const excludeFeedId = options.excludeFeedId?.trim() || null;
 
   if (discovered.sourceType === 'reddit') {
     const cleanNormalizedUrl = redactUrlCredentials(discovered.normalizedUrl);
@@ -516,53 +986,60 @@ export function buildFeedPreviewCandidates(
         format: 'reddit',
         type: 'reddit',
         alreadySubscribed: Boolean(
-          findExistingRedditFeedId(cleanNormalizedUrl, db),
+          findExistingRedditFeedId(
+            cleanNormalizedUrl,
+            db,
+            excludeFeedId ? { excludeFeedId } : {},
+          ),
         ),
         ...activity,
       },
     ];
   }
 
-  const nonRedditUrls = discovered.candidates
-    .map((candidate) => redactUrlCredentials(candidate.url))
-    .filter((candidateUrl) => !isRedditUrl(candidateUrl));
-  const existingNonRedditUrls = new Set<string>();
-  if (nonRedditUrls.length > 0) {
-    const placeholders = nonRedditUrls.map(() => '?').join(', ');
-    const rows = db
-      .prepare(`SELECT url FROM feeds WHERE url IN (${placeholders})`)
-      .all(...nonRedditUrls) as Array<{ url: string }>;
-    for (const row of rows) {
-      existingNonRedditUrls.add(row.url);
+  const lookupUrls: string[] = [];
+  for (const candidate of discovered.candidates) {
+    lookupUrls.push(redactUrlCredentials(candidate.url));
+    if (candidate.redirectedFromUrl) {
+      lookupUrls.push(redactUrlCredentials(candidate.redirectedFromUrl));
     }
   }
+  const existingNonRedditUrls = collectExistingNonRedditFeedUrls(
+    lookupUrls,
+    db,
+    excludeFeedId,
+  );
 
   return discovered.candidates.map((candidate) => {
     const cleanCandidateUrl = redactUrlCredentials(candidate.url);
+    const cleanRedirectedFromUrl = candidate.redirectedFromUrl
+      ? redactUrlCredentials(candidate.redirectedFromUrl)
+      : undefined;
     const cleanTitle =
       candidate.title === candidate.url
         ? cleanCandidateUrl
         : cleanPreviewText(candidate.title, 160) || cleanCandidateUrl;
     const activity = computeStreamActivity(candidate.fetchResult.items, nowMs);
     const format: FeedPreviewFormat = candidate.format;
-    const alreadySubscribed = isRedditUrl(cleanCandidateUrl)
-      ? Boolean(
-          findExistingRedditFeedId(
-            normalizeRedditUrl(cleanCandidateUrl).normalizedUrl,
-            db,
-          ),
-        )
-      : existingNonRedditUrls.has(cleanCandidateUrl);
+    const alreadySubscribed =
+      isUrlInSubscribedSet(
+        cleanCandidateUrl,
+        existingNonRedditUrls,
+        db,
+        excludeFeedId,
+      ) ||
+      isUrlInSubscribedSet(
+        cleanRedirectedFromUrl,
+        existingNonRedditUrls,
+        db,
+        excludeFeedId,
+      );
 
     return {
       url: cleanCandidateUrl,
       title: cleanTitle,
-      ...(candidate.redirectedFromUrl
-        ? {
-            redirectedFromUrl: redactUrlCredentials(
-              candidate.redirectedFromUrl,
-            ),
-          }
+      ...(cleanRedirectedFromUrl
+        ? { redirectedFromUrl: cleanRedirectedFromUrl }
         : {}),
       description: cleanPreviewText(
         candidate.description ?? candidate.fetchResult.description,

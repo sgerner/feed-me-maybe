@@ -8287,4 +8287,185 @@ describe('feed job queue', () => {
       errorMessage: 'Feed not found',
     });
   });
+
+  it('retries failed jev_process jobs and unscored jev_error articles on enabled visible feeds via retryFailedJevJobs and POST /api/feeds/jev-retry', async () => {
+    const { getJob, retryFailedJevJobs } = await import('./job-queue');
+    const { POST: jevRetryPost } =
+      await import('../../../routes/api/feeds/jev-retry/+server');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+       VALUES
+         ('feed-jev-retry-on', 'https://jev-on.example/rss', 'JEV On Feed', 1, ?, ?),
+         ('feed-jev-retry-off', 'https://jev-off.example/rss', 'JEV Off Feed', 0, ?, ?)`,
+    ).run(now, now, now, now);
+
+    db.prepare(
+      `INSERT INTO articles
+         (id, feed_id, url, title, hidden, jev_score, rejected, jev_error, jev_processed_at, fetched_at, created_at, updated_at)
+       VALUES
+         ('art-jev-failed-job', 'feed-jev-retry-on', 'https://jev-on.example/1', 'Failed Job Story', 0, NULL, 0, 'Provider HTTP 502', ?, ?, ?, ?),
+         ('art-jev-orphan-err', 'feed-jev-retry-on', 'https://jev-on.example/2', 'Orphan Error Story', 0, NULL, 0, 'Rate limited', ?, ?, ?, ?),
+         ('art-jev-hidden', 'feed-jev-retry-on', 'https://jev-on.example/3', 'Hidden Error Story', 1, NULL, 0, 'Provider HTTP 502', ?, ?, ?, ?),
+         ('art-jev-rejected', 'feed-jev-retry-on', 'https://jev-on.example/4', 'Rejected Story', 0, NULL, 1, 'Rejected', ?, ?, ?, ?),
+         ('art-jev-disabled', 'feed-jev-retry-off', 'https://jev-off.example/5', 'Paused Feed Story', 0, NULL, 0, 'Provider HTTP 502', ?, ?, ?, ?),
+         ('art-jev-queued', 'feed-jev-retry-on', 'https://jev-on.example/6', 'Already Queued Story', 0, NULL, 0, 'Transient', ?, ?, ?, ?)`,
+    ).run(
+      now - 2_000,
+      now,
+      now,
+      now,
+      now - 500,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+    );
+
+    const insertJob = db.prepare(
+      `INSERT INTO jobs
+         (id, type, status, payload, attempts, max_attempts, error_message, completed_at, created_at)
+       VALUES (?, 'jev_process', ?, ?, ?, 3, ?, ?, ?)`,
+    );
+    insertJob.run(
+      'jev-job-failed-visible',
+      'failed',
+      JSON.stringify({
+        articleId: 'art-jev-failed-job',
+        feedId: 'feed-jev-retry-on',
+      }),
+      3,
+      'Provider HTTP 502',
+      now - 1_000,
+      now - 5_000,
+    );
+    insertJob.run(
+      'jev-job-failed-hidden',
+      'failed',
+      JSON.stringify({
+        articleId: 'art-jev-hidden',
+        feedId: 'feed-jev-retry-on',
+      }),
+      3,
+      'Provider HTTP 502',
+      now - 1_000,
+      now - 5_000,
+    );
+    insertJob.run(
+      'jev-job-active-queued',
+      'queued',
+      JSON.stringify({
+        articleId: 'art-jev-queued',
+        feedId: 'feed-jev-retry-on',
+      }),
+      0,
+      '',
+      null,
+      now - 500,
+    );
+
+    const failedJob = { id: 'jev-job-failed-visible' };
+    const hiddenJob = { id: 'jev-job-failed-hidden' };
+    const activeJob = { id: 'jev-job-active-queued' };
+
+    // 1. Auth and body validation on POST /api/feeds/jev-retry
+    const unauthRes = await jevRetryPost({
+      locals: {},
+      request: new Request('http://localhost/api/feeds/jev-retry', {
+        method: 'POST',
+      }),
+    } as never);
+    expect(unauthRes.status).toBe(401);
+
+    for (const invalidBody of ['null', '[]', 'not-json', '{"limit":0}']) {
+      const badRes = await jevRetryPost({
+        locals: { sessionId: 'sess-jev' },
+        request: new Request('http://localhost/api/feeds/jev-retry', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: invalidBody,
+        }),
+      } as never);
+      expect(badRes.status).toBe(400);
+    }
+
+    // 2. Direct retryFailedJevJobs with limit=1 requeues the newest eligible failure first (art-jev-orphan-err at now - 500)
+    expect(retryFailedJevJobs({ limit: 1, now })).toBe(1);
+    expect(getJob(failedJob.id)?.status).toBe('failed');
+
+    // Next call via POST /api/feeds/jev-retry requeues art-jev-failed-job in place while skipping hidden, rejected, disabled, and already-queued rows
+    const okRes = await jevRetryPost({
+      locals: { sessionId: 'sess-jev' },
+      request: new Request('http://localhost/api/feeds/jev-retry', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ limit: 20 }),
+      }),
+    } as never);
+    expect(okRes.status).toBe(200);
+    const okPayload = (await okRes.json()) as {
+      success: boolean;
+      retried: number;
+      queuedCount: number;
+    };
+    expect(okPayload).toMatchObject({
+      success: true,
+      retried: 1,
+      queuedCount: 1,
+    });
+
+    expect(getJob(failedJob.id)).toMatchObject({
+      status: 'queued',
+      attempts: 0,
+      errorMessage: '',
+    });
+
+    const clearedArticles = db
+      .prepare(
+        `SELECT id, jev_error
+         FROM articles
+         WHERE id IN ('art-jev-failed-job', 'art-jev-orphan-err')
+         ORDER BY id ASC`,
+      )
+      .all();
+    expect(clearedArticles).toEqual([
+      { id: 'art-jev-failed-job', jev_error: '' },
+      { id: 'art-jev-orphan-err', jev_error: '' },
+    ]);
+
+    // Hidden, rejected, disabled-feed, and already-queued articles were untouched
+    expect(getJob(hiddenJob.id)?.status).toBe('failed');
+    expect(getJob(activeJob.id)?.status).toBe('queued');
+    const untouchedErrors = db
+      .prepare(
+        `SELECT id, jev_error
+         FROM articles
+         WHERE id IN ('art-jev-hidden', 'art-jev-rejected', 'art-jev-disabled')
+         ORDER BY id ASC`,
+      )
+      .all();
+    expect(untouchedErrors).toEqual([
+      { id: 'art-jev-disabled', jev_error: 'Provider HTTP 502' },
+      { id: 'art-jev-hidden', jev_error: 'Provider HTTP 502' },
+      { id: 'art-jev-rejected', jev_error: 'Rejected' },
+    ]);
+  });
 });
