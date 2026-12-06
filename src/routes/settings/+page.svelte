@@ -1,6 +1,6 @@
 <script lang="ts">
   import { refreshAll } from '$app/navigation';
-  import { tick } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { enhance } from '$app/forms';
   import ThemeChooser from '#lib/components/ThemeChooser.svelte';
   import OpmlImportSummary from '#lib/components/OpmlImportSummary.svelte';
@@ -9,6 +9,19 @@
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import { importOpmlWithToasts, type OpmlImportResult } from '#lib/feeds.ts';
   import { createFocusGuard } from '#lib/utils/focus.ts';
+  import {
+    DEFAULT_SPEECH_AUTO_ADVANCE,
+    getAvailableSpeechVoices,
+    groupSpeechVoicesByLanguage,
+    readStoredSpeechAutoAdvance,
+    readStoredSpeechVoice,
+    SPEECH_AUTO_ADVANCE_STORAGE_KEY,
+    SPEECH_PREFERENCES_CHANGED_EVENT,
+    SPEECH_VOICE_STORAGE_KEY,
+    syncSelectElementValue,
+    writeStoredSpeechAutoAdvance,
+    writeStoredSpeechVoice,
+  } from '#lib/utils/reader-tts.ts';
 
   let { data, form } = $props();
   let rankingProvider = $state<'jev' | 'subq'>('jev');
@@ -77,6 +90,82 @@
   let opmlErrorsOpen = $state(false);
   let opmlErrorsDetailsEl = $state<HTMLDetailsElement | null>(null);
   let importOpmlButtonEl = $state<HTMLButtonElement | null>(null);
+  let speechVoices = $state<SpeechSynthesisVoice[]>([]);
+  let preferredSpeechVoice = $state('');
+  let speechAutoAdvance = $state(DEFAULT_SPEECH_AUTO_ADVANCE);
+
+  const groupedSpeechVoices = $derived(
+    groupSpeechVoicesByLanguage(
+      speechVoices,
+      typeof document !== 'undefined' ? document.documentElement.lang : null,
+    ),
+  );
+  const selectedSpeechVoice = $derived.by(() => {
+    if (!preferredSpeechVoice) return '';
+    if (speechVoices.length === 0) return preferredSpeechVoice;
+    const matched = speechVoices.find(
+      (voice) =>
+        voice.voiceURI === preferredSpeechVoice ||
+        voice.name === preferredSpeechVoice,
+    );
+    return matched ? matched.voiceURI || matched.name : '';
+  });
+
+  onMount(() => {
+    preferredSpeechVoice = readStoredSpeechVoice();
+    speechAutoAdvance = readStoredSpeechAutoAdvance();
+    speechVoices = getAvailableSpeechVoices();
+
+    const refreshVoices = () => {
+      speechVoices = getAvailableSpeechVoices();
+    };
+    const syncSpeechPreferences = (event?: Event) => {
+      if (
+        event &&
+        'key' in event &&
+        (event as StorageEvent).key !== null &&
+        (event as StorageEvent).key !== SPEECH_VOICE_STORAGE_KEY &&
+        (event as StorageEvent).key !== SPEECH_AUTO_ADVANCE_STORAGE_KEY
+      ) {
+        return;
+      }
+      preferredSpeechVoice = readStoredSpeechVoice();
+      speechAutoAdvance = readStoredSpeechAutoAdvance();
+    };
+
+    const synth = 'speechSynthesis' in window ? window.speechSynthesis : null;
+    if (synth && typeof synth.addEventListener === 'function') {
+      synth.addEventListener('voiceschanged', refreshVoices);
+    }
+    window.addEventListener('storage', syncSpeechPreferences);
+    window.addEventListener(
+      SPEECH_PREFERENCES_CHANGED_EVENT,
+      syncSpeechPreferences,
+    );
+
+    return () => {
+      if (synth && typeof synth.removeEventListener === 'function') {
+        synth.removeEventListener('voiceschanged', refreshVoices);
+      }
+      window.removeEventListener('storage', syncSpeechPreferences);
+      window.removeEventListener(
+        SPEECH_PREFERENCES_CHANGED_EVENT,
+        syncSpeechPreferences,
+      );
+    };
+  });
+
+  function handleSettingsVoiceChange(event: Event): void {
+    const selectEl = event.currentTarget as HTMLSelectElement | null;
+    if (!selectEl) return;
+    preferredSpeechVoice = writeStoredSpeechVoice(selectEl.value);
+  }
+
+  function handleSettingsAutoAdvanceChange(event: Event): void {
+    const checkboxEl = event.currentTarget as HTMLInputElement | null;
+    if (!checkboxEl) return;
+    speechAutoAdvance = writeStoredSpeechAutoAdvance(checkboxEl.checked);
+  }
 
   async function dismissOpmlSummary(trigger?: HTMLElement | null) {
     const focusGuard = createFocusGuard(trigger);
@@ -357,6 +446,73 @@
         Save reading settings
       </button>
     </form>
+
+    <div class="mt-5 border-t border-white/10 pt-4">
+      <h3
+        class="text-xs font-semibold tracking-wide text-surface-200 uppercase"
+      >
+        Read aloud
+      </h3>
+      <p class="mt-1 text-xs leading-5 text-surface-300">
+        Choose a device voice and queue handoff preference for built-in speech
+        playback. Saved on this device and available offline.
+      </p>
+      <div class="mt-3 grid grid-cols-1 gap-4 md:grid-cols-2">
+        <label class="label">
+          <span class="mb-1 block text-xs text-surface-300">
+            Speech voice
+          </span>
+          <select
+            id="speech-voice-select"
+            data-settings-speech-voice
+            class="select glass-input min-h-11 text-sm"
+            use:syncSelectElementValue={{
+              value: selectedSpeechVoice,
+              count: speechVoices.length,
+            }}
+            onchange={handleSettingsVoiceChange}
+          >
+            <option value="" selected={selectedSpeechVoice === ''}>
+              Automatic (article language)
+            </option>
+            {#if preferredSpeechVoice && speechVoices.length === 0}
+              <option
+                value={preferredSpeechVoice}
+                selected={selectedSpeechVoice === preferredSpeechVoice}
+              >
+                Saved voice ({preferredSpeechVoice})
+              </option>
+            {/if}
+            {#each groupedSpeechVoices as group (group.lang)}
+              <optgroup label={group.label}>
+                {#each group.voices as voice (voice.voiceURI || `${voice.name}-${voice.lang}`)}
+                  {@const voiceOptionValue = voice.voiceURI || voice.name}
+                  <option
+                    value={voiceOptionValue}
+                    selected={selectedSpeechVoice === voiceOptionValue}
+                  >
+                    {voice.name}{voice.default ? ' · Default' : ''}
+                  </option>
+                {/each}
+              </optgroup>
+            {/each}
+          </select>
+        </label>
+        <label class="flex min-h-11 items-center gap-3 md:pt-5">
+          <input
+            type="checkbox"
+            id="speech-auto-advance"
+            data-settings-speech-auto-advance
+            checked={speechAutoAdvance}
+            onchange={handleSettingsAutoAdvanceChange}
+            class="checkbox"
+          />
+          <span class="text-sm text-surface-200">
+            Auto-advance to next article while listening
+          </span>
+        </label>
+      </div>
+    </div>
   </section>
 
   <details class="glass-card p-5" in:fly={{ y: 12, duration: 300, delay: 100 }}>
