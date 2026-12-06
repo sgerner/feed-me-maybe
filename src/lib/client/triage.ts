@@ -217,7 +217,7 @@ export type TriageArticleFlags = {
   rejected?: boolean | number | null;
 };
 
-export function isPureOpenHiddenCard(
+function isPureOpenHiddenCard(
   article: Pick<
     TriageArticleFlags,
     'hidden' | 'thumbs_down' | 'rejected' | 'hide_on_open' | 'hide_reason'
@@ -407,33 +407,6 @@ export function applyTriageActionToArticle<T extends TriageArticleFlags>(
         ...(hasHideReasonField ? { hide_reason: null } : {}),
       };
   }
-}
-
-export function parseSearchStateFilters(rawQuery: string): SearchStateFilters {
-  const filters: SearchStateFilters = {};
-  const tokens = rawQuery.trim().match(/(?:[^\s"]+|"[^"]*")+/g) || [];
-  for (const token of tokens) {
-    const match = token.match(/^is\s*:(.*)$/i);
-    if (!match) continue;
-    const rawValue = match[1].trim();
-    const unquoted =
-      rawValue.length >= 2 && rawValue.startsWith('"') && rawValue.endsWith('"')
-        ? rawValue.slice(1, -1).replace(/""/g, '"')
-        : rawValue;
-    const states = unquoted
-      .toLowerCase()
-      .split(',')
-      .map((item) => item.trim())
-      .filter(Boolean);
-    for (const state of states) {
-      if (state === 'unread') filters.unread = true;
-      else if (state === 'read') filters.read = true;
-      else if (state === 'saved') filters.saved = true;
-      else if (state === 'hidden') filters.hidden = true;
-      else if (state === 'rejected') filters.rejected = true;
-    }
-  }
-  return filters;
 }
 
 export function matchesSearchStateFilters(
