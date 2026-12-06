@@ -3787,6 +3787,31 @@ describe('feed job queue', () => {
       aiDup: 0,
     });
 
+    const { enqueueAiRetryBatch } = await import('./job-queue');
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES ('ui-jq-batch-7-open', 'jq-batch-7', 'open', ?, '{}'),
+              ('ui-jq-batch-7-hide', 'jq-batch-7', 'hide', ?, '{"auto":true,"reason":"hide_on_open"}')`,
+    ).run(now, now);
+    // jq-batch-0..6 already have active crawl + ai jobs; jq-batch-7 is hidden unsaved hide_on_open with no active crawl
+    const retriedIds = enqueueAiRetryBatch(
+      articleIds.map((articleId) => ({
+        articleId,
+        feedId: 'feed-batch-jq',
+        interactive: true,
+      })),
+      { now, limit: 25, db },
+    );
+    expect(retriedIds).toEqual(['jq-batch-7']);
+    expect(
+      db
+        .prepare(
+          "SELECT json_extract(payload, '$.interactive') FROM jobs WHERE type = 'ai_process' AND status = 'queued' AND json_extract(payload, '$.articleId') = 'jq-batch-7'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(1);
+
     const jevFirst = enqueueJevProcessBatch(articleIds, {
       feedId: 'feed-batch-jq',
       now,
