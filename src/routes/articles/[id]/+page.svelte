@@ -107,6 +107,11 @@
     type ScrollIntoContainerOptions,
   } from '#lib/client/reader-scroll.ts';
   import {
+    extractMutationWatermarkMetadata,
+    hasMutationWatermarkPayload,
+    recordMutationWatermarkAndRefreshIfRolledBack,
+  } from '#lib/client/watermark-sync.ts';
+  import {
     canRestoreReaderArticle,
     deriveInitialReaderHideReason,
     executeArticleTriage,
@@ -207,6 +212,14 @@
       archiveFailed?: boolean;
       markedReadOnOpen?: boolean;
       crawlStatus?: ReaderCrawlStatus;
+      previousServerStateAt?: number | null;
+      serverStateAt?: number | null;
+      previousServerRevision?: number;
+      serverRevision?: number;
+      stateLineageId?: string | null;
+      previousStateHistoryAnchor?: string | null;
+      stateHistoryAnchor?: string | null;
+      stateAnchorPresent?: boolean;
     };
   } = $props();
 
@@ -851,6 +864,8 @@
     syncQueueSessionStorage(next);
   }
 
+  let lastRecordedOpenWatermarkKey = '';
+
   $effect(() => {
     const nextArticleId = article.id;
     const isSwitchingArticle = activeArticleId !== nextArticleId;
@@ -873,6 +888,25 @@
     ) {
       lastInvalidatedReadOpenId = nextArticleId;
       invalidateReaderCounts();
+    }
+    if (
+      typeof window !== 'undefined' &&
+      hasMutationWatermarkPayload(
+        pageData as unknown as Record<string, unknown>,
+      )
+    ) {
+      const watermarkKey = `${nextArticleId}:${pageData.previousServerStateAt ?? ''}:${pageData.serverStateAt ?? ''}:${pageData.serverRevision ?? ''}:${pageData.stateHistoryAnchor ?? ''}`;
+      if (lastRecordedOpenWatermarkKey !== watermarkKey) {
+        lastRecordedOpenWatermarkKey = watermarkKey;
+        void recordMutationWatermarkAndRefreshIfRolledBack(
+          offlineScope(),
+          pageData.previousServerStateAt,
+          pageData.serverStateAt,
+          extractMutationWatermarkMetadata(
+            pageData as unknown as Record<string, unknown>,
+          ),
+        );
+      }
     }
 
     if (isSwitchingArticle) {

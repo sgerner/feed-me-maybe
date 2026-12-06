@@ -22,6 +22,8 @@ export {
   getClearGeneration,
   getOfflineGlobalSettings,
   getProtectedSavedState,
+  getCachedServerStateAnchor,
+  getServerStateAnchor,
   getServerStateWatermark,
   IMMUTABLE_CHUNKS_CACHE_NAME,
   OFFLINE_ARTICLES_CHANGED_EVENT,
@@ -43,6 +45,7 @@ export {
   syncOfflineFeedUpdates,
   type ReconcileCachedFeedAction,
   type ReconcileCachedFeedUpdateEntry,
+  type ServerMutationWatermarkMetadata,
   type SyncOfflineFeedActionOptions,
 } from './store';
 export {

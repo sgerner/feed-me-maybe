@@ -26,13 +26,19 @@ import {
 } from '#lib/server/search.ts';
 import {
   bumpServerStateRevision,
+  captureStateSnapshot,
   getServerStateRevision,
+  verifyClientStateAnchor,
 } from '#lib/server/state-revision.ts';
 import { getUnreadableCredentialError } from '#lib/server/webhook-credentials.ts';
 import { dispatchWebhookEvent } from '#lib/server/webhooks.ts';
 import { buildArticleWebhookPayloadsBatch } from '#lib/server/webhook-payload.ts';
 
-export { getServerStateRevision };
+export {
+  captureStateSnapshot,
+  getServerStateRevision,
+  verifyClientStateAnchor,
+};
 
 export const ARTICLE_STATE_ACTIONS = [
   'read',
@@ -96,7 +102,14 @@ export type UndoResult = {
   operationId: string;
   idempotencyKey: string;
   alreadyUndone: boolean;
+  previousServerStateAt: number;
+  serverStateAt: number;
+  previousServerRevision: number;
   serverRevision: number;
+  stateLineageId: string;
+  previousStateHistoryAnchor: string | null;
+  stateHistoryAnchor: string | null;
+  stateAnchorPresent?: boolean;
   restoredArticleIds: string[];
   conflicts: string[];
 };
@@ -1139,7 +1152,7 @@ export function getServerStateWatermark(): number {
           SELECT MAX(
             MAX(
               COALESCE(saved_at, 0),
-              CASE WHEN saved = 1 THEN COALESCE(updated_at, created_at, fetched_at, 0) ELSE 0 END,
+              CASE WHEN saved = 1 THEN COALESCE(saved_at, created_at, fetched_at, 0) ELSE 0 END,
               COALESCE(rejected_at, 0),
               CASE WHEN cleared_at IS NULL THEN COALESCE(read_at, 0) ELSE 0 END
             )
@@ -2164,6 +2177,7 @@ export function undoArticleState(input: {
   operationId?: string;
   idempotencyKey?: string;
   visibleArticleIds?: unknown;
+  stateHistoryAnchor?: string | null;
 }): UndoResult;
 export function undoArticleState(operationId: string): UndoResult;
 export function undoArticleState(
@@ -2172,6 +2186,7 @@ export function undoArticleState(
         operationId?: string;
         idempotencyKey?: string;
         visibleArticleIds?: unknown;
+        stateHistoryAnchor?: string | null;
       }
     | string,
 ): UndoResult {
@@ -2179,11 +2194,16 @@ export function undoArticleState(
     typeof input === 'string' ? input.trim() : input.operationId?.trim();
   const idempotencyKey =
     typeof input === 'string' ? undefined : input.idempotencyKey?.trim();
+  const clientAnchor =
+    typeof input === 'string' ? undefined : input.stateHistoryAnchor;
   if (!operationId && !idempotencyKey) {
     throw new ArticleStateError('operationId or idempotencyKey is required');
   }
 
   const db = getDb();
+  const preSnapshot = captureStateSnapshot(db);
+  const previousServerStateAt = getServerStateWatermark();
+  const stateAnchorPresent = verifyClientStateAnchor(clientAnchor, db);
   const where = operationId ? 'operation_id = ?' : 'idempotency_key = ?';
   const value = operationId || idempotencyKey;
   const rows = db
@@ -2203,7 +2223,14 @@ export function undoArticleState(
       operationId: rows[0].operation_id,
       idempotencyKey: rows[0].idempotency_key,
       alreadyUndone: true,
-      serverRevision: getServerStateRevision(db),
+      previousServerStateAt,
+      serverStateAt: previousServerStateAt,
+      previousServerRevision: preSnapshot.revision,
+      serverRevision: preSnapshot.revision,
+      stateLineageId: preSnapshot.stateLineageId,
+      previousStateHistoryAnchor: preSnapshot.historyAnchor,
+      stateHistoryAnchor: preSnapshot.historyAnchor,
+      ...(stateAnchorPresent !== undefined ? { stateAnchorPresent } : {}),
       restoredArticleIds: [],
       conflicts: [],
     };
@@ -2540,7 +2567,7 @@ export function undoArticleState(
       }
       serverRevision =
         restored.length > 0
-          ? bumpServerStateRevision(db, now)
+          ? bumpServerStateRevision(db, now, rows[0].operation_id)
           : getServerStateRevision(db);
       return restored;
     })
@@ -2550,6 +2577,8 @@ export function undoArticleState(
     wakePoller();
   }
 
+  const postSnapshot = captureStateSnapshot(db, now);
+  const serverStateAt = getServerStateWatermark();
   const restoredSet = new Set(restoredArticleIds);
   const conflicts = rows
     .filter((row) => row.undone_at === null && !restoredSet.has(row.article_id))
@@ -2559,7 +2588,14 @@ export function undoArticleState(
     operationId: rows[0].operation_id,
     idempotencyKey: rows[0].idempotency_key,
     alreadyUndone: false,
+    previousServerStateAt,
+    serverStateAt,
+    previousServerRevision: preSnapshot.revision,
     serverRevision,
+    stateLineageId: postSnapshot.stateLineageId,
+    previousStateHistoryAnchor: preSnapshot.historyAnchor,
+    stateHistoryAnchor: postSnapshot.historyAnchor,
+    ...(stateAnchorPresent !== undefined ? { stateAnchorPresent } : {}),
     restoredArticleIds,
     conflicts: [...new Set(conflicts)],
   };
