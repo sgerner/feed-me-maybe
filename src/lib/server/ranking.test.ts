@@ -26,7 +26,7 @@ describe('ranking recency boost for undated articles', () => {
 
   it('gives zero recency boost when published_at is null so fresh dated stories outrank undated archives', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
-    const { queryGlobalArticleRanking } = await import('./ranking');
+    const { queryGlobalArticlePage } = await import('./ranking');
     const db = getDb();
     const now = Date.now();
 
@@ -64,41 +64,30 @@ describe('ranking recency boost for undated articles', () => {
       now,
     );
 
-    const ranked = queryGlobalArticleRanking(
-      db,
-      'a.hidden = 0',
-      [],
-      10,
-      0,
-    ) as Array<{
-      id: string;
-    }>;
+    const { articles: ranked } = queryGlobalArticlePage<{ id: string }>(db, {
+      snapshotAt: now,
+      limit: 10,
+    });
     expect(ranked.map((row) => row.id)).toEqual([
       'fresh-dated',
       'undated-archive',
     ]);
 
-    const newest = queryGlobalArticleRanking(
-      db,
-      'a.hidden = 0',
-      [],
-      10,
-      0,
-      'newest',
-    ) as Array<{ id: string }>;
+    const { articles: newest } = queryGlobalArticlePage<{ id: string }>(db, {
+      sort: 'newest',
+      snapshotAt: now,
+      limit: 10,
+    });
     expect(newest.map((row) => row.id)).toEqual([
       'undated-archive',
       'fresh-dated',
     ]);
 
-    const oldest = queryGlobalArticleRanking(
-      db,
-      'a.hidden = 0',
-      [],
-      10,
-      0,
-      'oldest',
-    ) as Array<{ id: string }>;
+    const { articles: oldest } = queryGlobalArticlePage<{ id: string }>(db, {
+      sort: 'oldest',
+      snapshotAt: now,
+      limit: 10,
+    });
     expect(oldest.map((row) => row.id)).toEqual([
       'fresh-dated',
       'undated-archive',
@@ -109,7 +98,7 @@ describe('ranking recency boost for undated articles', () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const {
       buildGlobalStreamFilter,
-      queryGlobalArticleRanking,
+      queryGlobalArticlePage,
       queryGlobalArticleRankingByIds,
     } = await import('./ranking');
     const { ARTICLE_SORT_OPTIONS, parseArticleSort } =
@@ -167,14 +156,13 @@ describe('ranking recency boost for undated articles', () => {
       snapshotAt: now,
     });
 
-    const paged = queryGlobalArticleRanking(
-      db,
-      whereClause,
-      params,
-      10,
-      0,
-      'ranked',
-    ) as Array<{ id: string }>;
+    const { articles: paged } = queryGlobalArticlePage<{ id: string }>(db, {
+      category: 'Tech',
+      unreadOnly: true,
+      sort: 'ranked',
+      snapshotAt: now,
+      limit: 10,
+    });
     expect(paged.map((row) => row.id)).toEqual(expectedOrder);
 
     const byIds = queryGlobalArticleRankingByIds(
@@ -206,12 +194,8 @@ describe('ranking recency boost for undated articles', () => {
 
   it('preserves prolific feed_rank 6..10 across snapshot keyset cursors and matches full-corpus ranking and neighbors', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
-    const {
-      ArticleCursorError,
-      decodeArticleCursor,
-      queryGlobalArticlePage,
-      queryGlobalArticleRanking,
-    } = await import('./ranking');
+    const { ArticleCursorError, decodeArticleCursor, queryGlobalArticlePage } =
+      await import('./ranking');
     const { resolveStreamNeighbors } = await import('./reader-neighbors');
     const db = getDb();
     const now = Date.now();
@@ -264,15 +248,14 @@ describe('ranking recency boost for undated articles', () => {
       insertScored(`peer-mid-${f}`, `peer-${f}`, 82.5, (50 + f) * 1000);
     }
 
-    const fullCorpus = queryGlobalArticleRanking(
+    const { articles: fullCorpus } = queryGlobalArticlePage<{ id: string }>(
       db,
-      'f.enabled = 1 AND a.hidden = 0 AND a.thumbs_down = 0 AND a.fetched_at <= ?',
-      [now],
-      50,
-      0,
-      'ranked',
-      { snapshotAt: now },
-    ) as Array<{ id: string }>;
+      {
+        sort: 'ranked',
+        snapshotAt: now,
+        limit: 50,
+      },
+    );
     const fullIds = fullCorpus.map((r) => r.id);
 
     const page1 = queryGlobalArticlePage<{ id: string }>(db, {
