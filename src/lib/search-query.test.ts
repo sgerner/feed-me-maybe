@@ -5,11 +5,8 @@ import {
   buildPinnedSearchHref,
   buildPinnedSearchQuery,
   buildSearchQuery,
-  buildUnreadSearchQuery,
   canonicalizeSearchQuery,
   deriveToolbarStateFromQuery,
-  extractCategorySearchFilter,
-  extractSearchStateFilters,
   extractStandaloneNegation,
   findActiveSavedSearchId,
   findActiveTokenBounds,
@@ -29,14 +26,12 @@ import {
   resolveSearchSort,
   searchCachedArticles,
   SearchQueryError,
+  setQueryCategoryFilter,
   setQueryStateFilter,
   shouldRemoveArticleFromStream,
   shouldRemoveOfflineUpdatedArticle,
-  splitPrimaryStateFilter,
-  splitSearchStateFilters,
   streamIncludesHiddenOrRejectedSearch,
   stripSearchStateFilters,
-  stripUnquotedStateOperators,
   type CachedSearchableArticle,
   type SavedSearchQueryTarget,
 } from './search-query';
@@ -248,9 +243,18 @@ describe('shared runtime-neutral search-query parser and contract', () => {
       excludeHidden: true,
     });
 
-    expect(extractSearchStateFilters('IS:SAVED,UNREAD')).toEqual(['unread']);
-    expect(extractSearchStateFilters('is:unread,saved')).toEqual(['saved']);
-    expect(extractSearchStateFilters('is:hidden -is:hidden')).toEqual([]);
+    expect(parseSearchQuery('IS:SAVED,UNREAD').filters).toEqual({
+      unread: true,
+    });
+    expect(deriveToolbarStateFromQuery('IS:SAVED,UNREAD').stateFilter).toBe(
+      'unread',
+    );
+    expect(deriveToolbarStateFromQuery('is:unread,saved').stateFilter).toBe(
+      'saved',
+    );
+    expect(
+      deriveToolbarStateFromQuery('is:hidden -is:hidden').stateFilter,
+    ).toBe('all');
   });
 
   it('keeps extractStandaloneNegation quote-safe so quoted NOT inside negated phrases never corrupts FTS5 syntax', () => {
@@ -380,46 +384,29 @@ describe('shared runtime-neutral search-query parser and contract', () => {
     expect(isReadOnlySearchQuery('"is:read"')).toBe(false);
   });
 
-  it('splits state filters and canonicalizes repeated or comma-separated is: tokens to their effective last state', () => {
-    expect(splitSearchStateFilters('quantum')).toEqual({
-      textQuery: 'quantum',
-      activeFilter: 'all',
-      stateFilters: [],
-      valid: true,
-    });
-    expect(splitSearchStateFilters('quantum is:saved')).toEqual({
-      textQuery: 'quantum',
-      activeFilter: 'saved',
-      stateFilters: ['saved'],
-      valid: true,
-    });
-    expect(splitSearchStateFilters('quantum is:unread,saved')).toEqual({
-      textQuery: 'quantum',
-      activeFilter: 'saved',
-      stateFilters: ['saved'],
-      valid: true,
-    });
-    expect(splitSearchStateFilters('quantum is:saved is:unread')).toEqual({
-      textQuery: 'quantum',
-      activeFilter: 'unread',
-      stateFilters: ['unread'],
-      valid: true,
-    });
-    expect(splitSearchStateFilters('quantum is:unread,starred')).toEqual({
-      textQuery: 'quantum is:unread,starred',
-      activeFilter: null,
-      stateFilters: [],
-      valid: false,
-    });
+  it('derives toolbar state filters and canonicalizes repeated or comma-separated is: tokens to their effective last state', () => {
+    expect(deriveToolbarStateFromQuery('quantum').stateFilter).toBe('all');
+    expect(deriveToolbarStateFromQuery('quantum is:saved').stateFilter).toBe(
+      'saved',
+    );
+    expect(
+      deriveToolbarStateFromQuery('quantum is:unread,saved').stateFilter,
+    ).toBe('saved');
+    expect(
+      deriveToolbarStateFromQuery('quantum is:saved is:unread').stateFilter,
+    ).toBe('unread');
+    expect(stripSearchStateFilters('quantum is:unread,starred')).toBe(
+      'quantum is:unread,starred',
+    );
 
     expect(
       stripSearchStateFilters(
         'quantum is:unread,saved category:science is:hidden "is:read"',
       ),
     ).toBe('quantum category:science "is:read"');
-    expect(
-      stripUnquotedStateOperators('quantum is:unread,saved "is:read"'),
-    ).toBe('quantum "is:read"');
+    expect(stripSearchStateFilters('quantum is:unread,saved "is:read"')).toBe(
+      'quantum "is:read"',
+    );
 
     expect(canonicalizeSearchQuery('quantum is:unread,saved')).toBe(
       'quantum is:saved',
@@ -469,7 +456,10 @@ describe('offline searchCachedArticles parity with server scopes, DSL, and ranki
 
     expect(
       searchCachedArticles(SAMPLE_ARTICLES, {
-        query: buildUnreadSearchQuery('Deep "Tech" Briefs'),
+        query: setQueryStateFilter(
+          setQueryCategoryFilter('', 'Deep "Tech" Briefs'),
+          'unread',
+        ),
         feeds: [
           {
             id: 'feed-sec',
@@ -819,32 +809,42 @@ describe('unread, history, and triage removal rules across streams', () => {
   });
 });
 
-describe('is: state token composition and primary filter extraction', () => {
-  it('extracts the last recognized state filter and replaces prior unquoted is: tokens while preserving quoted phrases and invalid tokens', () => {
-    expect(splitPrimaryStateFilter('quantum is:unread is:read')).toEqual({
-      textQuery: 'quantum',
-      primaryFilter: 'read',
-    });
-    expect(splitPrimaryStateFilter('is:SAVED quantum is:unread')).toEqual({
-      textQuery: 'quantum',
-      primaryFilter: 'unread',
-    });
-    expect(splitPrimaryStateFilter('quantum is:unread,saved')).toEqual({
-      textQuery: 'quantum',
-      primaryFilter: 'saved',
-    });
-    expect(splitPrimaryStateFilter('quantum -is:hidden')).toEqual({
-      textQuery: 'quantum -is:hidden',
-      primaryFilter: 'all',
-    });
-    expect(splitPrimaryStateFilter('quantum is:starred')).toEqual({
-      textQuery: 'quantum is:starred',
-      primaryFilter: null,
-    });
-    expect(splitPrimaryStateFilter('quantum "is:unread"')).toEqual({
-      textQuery: 'quantum "is:unread"',
-      primaryFilter: 'all',
-    });
+describe('is: state token composition and toolbar state derivation', () => {
+  it('derives the last recognized state filter and replaces prior unquoted is: tokens while preserving quoted phrases and invalid tokens', () => {
+    expect(
+      deriveToolbarStateFromQuery('quantum is:unread is:read').stateFilter,
+    ).toBe('read');
+    expect(stripSearchStateFilters('quantum is:unread is:read')).toBe(
+      'quantum',
+    );
+    expect(
+      deriveToolbarStateFromQuery('is:SAVED quantum is:unread').stateFilter,
+    ).toBe('unread');
+    expect(stripSearchStateFilters('is:SAVED quantum is:unread')).toBe(
+      'quantum',
+    );
+    expect(
+      deriveToolbarStateFromQuery('quantum is:unread,saved').stateFilter,
+    ).toBe('saved');
+    expect(stripSearchStateFilters('quantum is:unread,saved')).toBe('quantum');
+    expect(deriveToolbarStateFromQuery('quantum -is:hidden').stateFilter).toBe(
+      'all',
+    );
+    expect(canonicalizeSearchQuery('quantum -is:hidden')).toBe(
+      'quantum -is:hidden',
+    );
+    expect(stripSearchStateFilters('quantum is:starred')).toBe(
+      'quantum is:starred',
+    );
+    expect(canonicalizeSearchQuery('quantum is:starred')).toBe(
+      'quantum is:starred',
+    );
+    expect(deriveToolbarStateFromQuery('quantum "is:unread"').stateFilter).toBe(
+      'all',
+    );
+    expect(stripSearchStateFilters('quantum "is:unread"')).toBe(
+      'quantum "is:unread"',
+    );
 
     expect(canonicalizeSearchQuery('is:UNREAD quantum is:saved')).toBe(
       'quantum is:saved',
@@ -1048,13 +1048,15 @@ describe('category unread search scoping and match count deltas', () => {
       'category:"Sci ""Fi"" Lab"',
     );
 
-    expect(buildUnreadSearchQuery('')).toBe('is:unread');
-    expect(buildUnreadSearchQuery('science')).toBe(
-      'category:science is:unread',
+    expect(setQueryStateFilter(setQueryCategoryFilter('', ''), 'unread')).toBe(
+      'is:unread',
     );
-    expect(buildUnreadSearchQuery('Sci "Fi" Lab')).toBe(
-      'category:"Sci ""Fi"" Lab" is:unread',
-    );
+    expect(
+      setQueryStateFilter(setQueryCategoryFilter('', 'science'), 'unread'),
+    ).toBe('category:science is:unread');
+    expect(
+      setQueryStateFilter(setQueryCategoryFilter('', 'Sci "Fi" Lab'), 'unread'),
+    ).toBe('category:"Sci ""Fi"" Lab" is:unread');
   });
 
   it('applies triage and undo count deltas without dropping below zero', () => {
@@ -1088,15 +1090,21 @@ describe('category unread search scoping and match count deltas', () => {
     ).toBe('"category:Tech" category:Platform');
 
     expect(
-      extractCategorySearchFilter('rust category:"Engineering & Infra"'),
-    ).toEqual({
-      category: 'Engineering & Infra',
-      remainingQuery: 'rust',
-    });
-    expect(extractCategorySearchFilter('"category:Tech" wasm')).toEqual({
-      category: null,
-      remainingQuery: '"category:Tech" wasm',
-    });
+      deriveToolbarStateFromQuery('rust category:"Engineering & Infra"')
+        .categoryValue,
+    ).toBe('Engineering & Infra');
+    expect(
+      parseSearchQuery('rust category:"Engineering & Infra"').filters.category,
+    ).toBe('Engineering & Infra');
+    expect(
+      setQueryCategoryFilter('rust category:"Engineering & Infra"', ''),
+    ).toBe('rust');
+    expect(
+      deriveToolbarStateFromQuery('"category:Tech" wasm').categoryValue,
+    ).toBe('');
+    expect(
+      parseSearchQuery('"category:Tech" wasm').filters.category,
+    ).toBeUndefined();
   });
 });
 
@@ -1348,12 +1356,12 @@ describe('offline search evaluator and parser edge cases', () => {
         SearchQueryError,
       );
     }
-    expect(splitSearchStateFilters('quantum is:starred')).toEqual({
-      textQuery: 'quantum is:starred',
-      activeFilter: null,
-      stateFilters: [],
-      valid: false,
-    });
+    expect(canonicalizeSearchQuery('quantum is:starred')).toBe(
+      'quantum is:starred',
+    );
+    expect(stripSearchStateFilters('quantum is:starred')).toBe(
+      'quantum is:starred',
+    );
 
     // Autocomplete active token bounds and suggestions
     const activeBounds = findActiveTokenBounds('quantum cat', 11);

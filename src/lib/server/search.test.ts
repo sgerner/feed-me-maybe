@@ -152,7 +152,8 @@ describe('personal search engine', () => {
 
   it('filters unread matches by quoted category operators including spaces and escaped quotes', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
-    const { buildUnreadSearchQuery } = await import('#lib/search-query.ts');
+    const { setQueryCategoryFilter, setQueryStateFilter } =
+      await import('#lib/search-query.ts');
     const { parseSearchQuery, searchArticles } = await import('./search');
     const db = getDb();
 
@@ -207,7 +208,10 @@ describe('personal search engine', () => {
       now,
     );
 
-    const query = buildUnreadSearchQuery('Deep "Tech" Briefs');
+    const query = setQueryStateFilter(
+      setQueryCategoryFilter('', 'Deep "Tech" Briefs'),
+      'unread',
+    );
     expect(query).toBe('category:"Deep ""Tech"" Briefs" is:unread');
     expect(parseSearchQuery(query).filters).toEqual({
       category: 'Deep "Tech" Briefs',
@@ -947,7 +951,8 @@ describe('personal search engine', () => {
   });
 
   it('supports relative date windows in parseDate and rejects malformed intervals', async () => {
-    const { parseDate, parseSearchQuery, searchArticles, SearchQueryError } =
+    const { parseDate } = await import('#lib/search-query.ts');
+    const { parseSearchQuery, searchArticles, SearchQueryError } =
       await import('./search');
     const fixedNow = Date.UTC(2026, 5, 15, 12, 0, 0);
 
@@ -1002,10 +1007,14 @@ describe('personal search engine', () => {
     ).toEqual(['article-quantum', 'article-climate']);
   });
 
-  it('applies source, category, field, and domain exclusions consistently across searchArticles, countSearchMatches, and findSearchNeighbors', async () => {
+  it('applies source, category, field, and domain exclusions consistently across searchArticles, countSearchMatchesBatch, and findSearchNeighbors', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
-    const { searchArticles, countSearchMatches, findSearchNeighbors } =
-      await import('./search');
+    const {
+      countSearchMatchesBatch,
+      findSearchNeighbors,
+      parseSearchQuery,
+      searchArticles,
+    } = await import('./search');
     const db = getDb();
 
     db.prepare(
@@ -1067,12 +1076,18 @@ describe('personal search engine', () => {
     expect(hits.sort).toBe('relevance');
     expect(hits.articles.map((a) => a.id)).toEqual(['article-tech-1']);
 
-    const counts = countSearchMatches(q);
+    const [counts] = countSearchMatchesBatch([parseSearchQuery(q)], {
+      includeTotal: true,
+    });
     expect(counts).toEqual({ totalCount: 1, unreadCount: 1 });
 
     // Negated -category:tech leaves Science Feed articles (1 unread: article-quantum score 80, 1 read: article-climate score 70)
     const catExclQuery = 'NOT category:tech -domain:evil.org';
-    expect(countSearchMatches(catExclQuery)).toEqual({
+    expect(
+      countSearchMatchesBatch([parseSearchQuery(catExclQuery)], {
+        includeTotal: true,
+      })[0],
+    ).toEqual({
       totalCount: 2,
       unreadCount: 1,
     });
@@ -1242,7 +1257,7 @@ describe('personal search engine', () => {
   it('anchors filter-only relevance cursors to snapshotAt, counts paused/hidden saved badges, and resolves relevance neighbors', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const {
-      countSearchMatches,
+      countSearchMatchesBatch,
       findSearchNeighbors,
       resolveSearchSort,
       parseSearchQuery,
@@ -1324,7 +1339,11 @@ describe('personal search engine', () => {
       now,
     );
 
-    expect(countSearchMatches('is:saved')).toEqual({
+    expect(
+      countSearchMatchesBatch([parseSearchQuery('is:saved')], {
+        includeTotal: true,
+      })[0],
+    ).toEqual({
       totalCount: 4,
       unreadCount: 3,
     });
@@ -1402,7 +1421,6 @@ describe('personal search engine', () => {
       SavedSearchError,
     } = await import('./saved-searches');
     const {
-      countSearchMatches,
       countSearchMatchesBatch,
       parseSearchQuery,
       searchArticles,
@@ -1714,14 +1732,18 @@ describe('personal search engine', () => {
           ).toEqual(onlineIds);
         }
 
-        const singleCount = countSearchMatches(query);
-        const batchedCount = batchCounts[idx];
+        const [singleBatchCount] = countSearchMatchesBatch(
+          [parseSearchQuery(query, { now })],
+          { includeTotal: true },
+        );
+        const batchedCount = batchCounts[idx]!;
         expect(batchedCount, `batch count parity for "${query}"`).toEqual(
-          singleCount,
+          singleBatchCount,
         );
-        expect(singleCount.totalCount, `totalCount parity for "${query}"`).toBe(
-          onlineIds.length,
-        );
+        expect(
+          batchedCount.totalCount,
+          `totalCount parity for "${query}"`,
+        ).toBe(onlineIds.length);
 
         const saved = createSavedSearch({
           name: `Parity ${idx}`,
@@ -1737,7 +1759,7 @@ describe('personal search engine', () => {
       for (let idx = 0; idx < queries.length; idx += 1) {
         const query = queries[idx]!;
         const id = createdIds[idx]!;
-        const expected = countSearchMatches(query);
+        const expected = batchCounts[idx]!;
         const fullItem = listed.find((s) => s.id === id)!;
         const pinnedItem = pinned.find((s) => s.id === id)!;
         expect(
@@ -1808,9 +1830,13 @@ describe('personal search engine', () => {
           searchCachedArticles(liveOfflineSnapshot, { query: invalid, now }),
         `live offline "${invalid}"`,
       ).toThrow(SearchQueryError);
-      expect(() => countSearchMatches(invalid), `count "${invalid}"`).toThrow(
-        SearchQueryError,
-      );
+      expect(
+        () =>
+          countSearchMatchesBatch([parseSearchQuery(invalid, { now })], {
+            includeTotal: true,
+          }),
+        `count "${invalid}"`,
+      ).toThrow(SearchQueryError);
       expect(
         () =>
           createSavedSearch({
