@@ -214,7 +214,10 @@
   let showPreviewHtmlSource = $state(false);
   let previewTriggerEl = $state<HTMLButtonElement | null>(null);
   let previewDrawerEl = $state<HTMLElement | null>(null);
+  let previewTestButtonEl = $state<HTMLButtonElement | null>(null);
+  let previewModeToggleEl = $state<HTMLButtonElement | null>(null);
   let previewPreviouslyFocused: HTMLElement | null = null;
+  let previewRestoreFocusOnClose = true;
   let reloadButtonEl = $state<HTMLButtonElement | null>(null);
   let urlCandidates = $state<DiscoveredCandidateOption[]>([]);
   let selectedCandidateUrl = $state('');
@@ -1082,6 +1085,12 @@
         submittedDiscoveryUrl = targetUrl;
         selectedCandidateUrl = firstUnsubscribed?.url ?? '';
         saving = false;
+        if (!showSettings) {
+          showSettings = true;
+        }
+        if (showPreviewDrawer) {
+          closePreviewDrawer({ restoreFocus: false });
+        }
         await tick();
         if (firstUnsubscribed) {
           const focusTarget =
@@ -1243,6 +1252,15 @@
 
   async function runSelectorPreview() {
     if (previewLoading) return;
+    const previousActive =
+      typeof document !== 'undefined'
+        ? (document.activeElement as HTMLElement | null)
+        : null;
+    const focusGuard = createFocusGuard(
+      previousActive && previewDrawerEl?.contains(previousActive)
+        ? previousActive
+        : null,
+    );
     previewLoading = true;
     previewError = '';
     try {
@@ -1277,6 +1295,28 @@
           : 'Could not preview selectors for this article.';
     } finally {
       previewLoading = false;
+      if (!unmounted && showPreviewDrawer && focusGuard.shouldRestore()) {
+        await tick();
+        if (
+          !unmounted &&
+          showPreviewDrawer &&
+          (!previewDrawerEl ||
+            typeof document === 'undefined' ||
+            !previewDrawerEl.contains(document.activeElement))
+        ) {
+          focusGuard.restore([
+            () =>
+              previousActive &&
+              previousActive !== previewDrawerEl &&
+              previewDrawerEl?.contains(previousActive)
+                ? previousActive
+                : null,
+            () => previewTestButtonEl,
+            () => previewModeToggleEl,
+            () => previewDrawerEl,
+          ]);
+        }
+      }
     }
   }
 
@@ -1285,11 +1325,14 @@
       (typeof document !== 'undefined'
         ? (document.activeElement as HTMLElement | null)
         : null) ?? previewTriggerEl;
+    previewRestoreFocusOnClose = true;
     showPreviewDrawer = true;
     void runSelectorPreview();
   }
 
-  function closePreviewDrawer() {
+  function closePreviewDrawer(options: { restoreFocus?: boolean } = {}) {
+    if (!showPreviewDrawer) return;
+    previewRestoreFocusOnClose = options.restoreFocus ?? true;
     showPreviewDrawer = false;
   }
 
@@ -1301,9 +1344,10 @@
       container: () => previewDrawerEl,
       initialFocus: 'first',
       initialFocusTiming: 'tick',
+      restoreFocus: () => previewRestoreFocusOnClose,
       previouslyFocused: opener,
       fallbackFocus: () => previewTriggerEl,
-      onEscape: closePreviewDrawer,
+      onEscape: () => closePreviewDrawer(),
     });
   });
 
@@ -1943,7 +1987,7 @@
       aria-busy={saving || undefined}
       in:fly={{ y: -10, duration: 200 }}
     >
-      {#if saveError}
+      {#if saveError && !showPreviewDrawer}
         <p
           id="feed-settings-error"
           class="mb-4 text-sm text-error-300"
@@ -2108,7 +2152,9 @@
               readonly={saving}
               aria-disabled={saving ? 'true' : undefined}
               aria-invalid={saveErrorField === 'url' ? 'true' : undefined}
-              aria-describedby={saveErrorField === 'url' && saveError
+              aria-describedby={saveErrorField === 'url' &&
+              saveError &&
+              !showPreviewDrawer
                 ? 'feed-settings-error'
                 : undefined}
             />
@@ -2174,7 +2220,8 @@
               ? 'true'
               : undefined}
             aria-describedby={saveErrorField === 'poll_interval_mins' &&
-            saveError
+            saveError &&
+            !showPreviewDrawer
               ? 'feed-settings-error'
               : undefined}
           />
@@ -2261,7 +2308,9 @@
             aria-invalid={saveErrorField === 'css_selector'
               ? 'true'
               : undefined}
-            aria-describedby={saveErrorField === 'css_selector' && saveError
+            aria-describedby={saveErrorField === 'css_selector' &&
+            saveError &&
+            !showPreviewDrawer
               ? 'feed-css-selector-help feed-settings-error'
               : 'feed-css-selector-help'}
           />
@@ -2312,7 +2361,8 @@
                   ? 'true'
                   : undefined}
                 aria-describedby={saveErrorField === 'auth_username' &&
-                saveError
+                saveError &&
+                !showPreviewDrawer
                   ? 'feed-settings-error'
                   : undefined}
               />
@@ -2330,71 +2380,38 @@
                 </label>
                 {#if feed.has_auth_password || feed.auth_password_unreadable}
                   <div class="flex items-center gap-2">
-                    {#if clearAuthPassword}
-                      <span
-                        class="rounded-sm px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider"
-                        style="background: color-mix(in oklch, var(--color-warning-500) 15%, transparent); color: var(--color-warning-300);"
-                      >
-                        Will clear on save
-                      </span>
-                      <button
-                        type="button"
-                        class="text-xs font-medium text-primary-300 underline underline-offset-2 hover:text-primary-200"
-                        aria-disabled={saving}
-                        onclick={(event) => {
-                          if (guardAriaDisabledClick(event, saving)) return;
-                          clearAuthPassword = false;
-                        }}
-                        onkeydown={(event) =>
-                          guardAriaDisabledKeydown(event, saving)}
-                      >
-                        {feed.auth_password_unreadable
-                          ? 'Undo clear'
-                          : 'Keep saved'}
-                      </button>
-                    {:else if feed.auth_password_unreadable}
-                      <span
-                        class="rounded-sm px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider"
-                        style="background: color-mix(in oklch, var(--color-warning-500) 15%, transparent); color: var(--color-warning-300);"
-                      >
-                        Password unreadable
-                      </span>
-                      <button
-                        type="button"
-                        class="text-xs font-medium text-error-300 underline underline-offset-2 hover:text-error-200"
-                        aria-disabled={saving}
-                        onclick={(event) => {
-                          if (guardAriaDisabledClick(event, saving)) return;
-                          clearAuthPassword = true;
+                    <span
+                      class="rounded-sm px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider"
+                      style={clearAuthPassword || feed.auth_password_unreadable
+                        ? 'background: color-mix(in oklch, var(--color-warning-500) 15%, transparent); color: var(--color-warning-300);'
+                        : 'background: color-mix(in oklch, var(--color-success-500) 15%, transparent); color: var(--color-success-300);'}
+                    >
+                      {clearAuthPassword
+                        ? 'Will clear on save'
+                        : feed.auth_password_unreadable
+                          ? 'Password unreadable'
+                          : 'Saved ••••••••'}
+                    </span>
+                    <ToggleButton
+                      class="rounded-sm border px-2 py-0.5 text-xs font-medium transition"
+                      pressedClass="border-warning-400/45 bg-warning-500/20 text-warning-200"
+                      unpressedClass="border-error-400/35 bg-error-500/10 text-error-300 hover:border-error-400/55 hover:bg-error-500/18 hover:text-error-200"
+                      pressed={clearAuthPassword}
+                      label="Clear password"
+                      disabled={saving}
+                      contextKey={feed.id}
+                      title={clearAuthPassword
+                        ? feed.auth_password_unreadable
+                          ? 'Undo clear password'
+                          : 'Keep saved password'
+                        : 'Clear saved password on save'}
+                      onclick={() => {
+                        clearAuthPassword = !clearAuthPassword;
+                        if (clearAuthPassword) {
                           authPassword = '';
-                        }}
-                        onkeydown={(event) =>
-                          guardAriaDisabledKeydown(event, saving)}
-                      >
-                        Clear password
-                      </button>
-                    {:else}
-                      <span
-                        class="rounded-sm px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider"
-                        style="background: color-mix(in oklch, var(--color-success-500) 15%, transparent); color: var(--color-success-300);"
-                      >
-                        Saved ••••••••
-                      </span>
-                      <button
-                        type="button"
-                        class="text-xs font-medium text-error-300 underline underline-offset-2 hover:text-error-200"
-                        aria-disabled={saving}
-                        onclick={(event) => {
-                          if (guardAriaDisabledClick(event, saving)) return;
-                          clearAuthPassword = true;
-                          authPassword = '';
-                        }}
-                        onkeydown={(event) =>
-                          guardAriaDisabledKeydown(event, saving)}
-                      >
-                        Clear password
-                      </button>
-                    {/if}
+                        }
+                      }}
+                    />
                   </div>
                 {/if}
               </div>
@@ -2425,7 +2442,8 @@
                   ? 'true'
                   : undefined}
                 aria-describedby={saveErrorField === 'auth_password' &&
-                saveError
+                saveError &&
+                !showPreviewDrawer
                   ? 'feed-settings-error'
                   : undefined}
               />
@@ -2443,71 +2461,38 @@
                 </label>
                 {#if feed.has_cookie_header || feed.cookie_header_unreadable}
                   <div class="flex items-center gap-2">
-                    {#if clearCookieHeader}
-                      <span
-                        class="rounded-sm px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider"
-                        style="background: color-mix(in oklch, var(--color-warning-500) 15%, transparent); color: var(--color-warning-300);"
-                      >
-                        Will clear on save
-                      </span>
-                      <button
-                        type="button"
-                        class="text-xs font-medium text-primary-300 underline underline-offset-2 hover:text-primary-200"
-                        aria-disabled={saving}
-                        onclick={(event) => {
-                          if (guardAriaDisabledClick(event, saving)) return;
-                          clearCookieHeader = false;
-                        }}
-                        onkeydown={(event) =>
-                          guardAriaDisabledKeydown(event, saving)}
-                      >
-                        {feed.cookie_header_unreadable
-                          ? 'Undo clear'
-                          : 'Keep saved'}
-                      </button>
-                    {:else if feed.cookie_header_unreadable}
-                      <span
-                        class="rounded-sm px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider"
-                        style="background: color-mix(in oklch, var(--color-warning-500) 15%, transparent); color: var(--color-warning-300);"
-                      >
-                        Cookie unreadable
-                      </span>
-                      <button
-                        type="button"
-                        class="text-xs font-medium text-error-300 underline underline-offset-2 hover:text-error-200"
-                        aria-disabled={saving}
-                        onclick={(event) => {
-                          if (guardAriaDisabledClick(event, saving)) return;
-                          clearCookieHeader = true;
+                    <span
+                      class="rounded-sm px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider"
+                      style={clearCookieHeader || feed.cookie_header_unreadable
+                        ? 'background: color-mix(in oklch, var(--color-warning-500) 15%, transparent); color: var(--color-warning-300);'
+                        : 'background: color-mix(in oklch, var(--color-success-500) 15%, transparent); color: var(--color-success-300);'}
+                    >
+                      {clearCookieHeader
+                        ? 'Will clear on save'
+                        : feed.cookie_header_unreadable
+                          ? 'Cookie unreadable'
+                          : 'Saved ••••••••'}
+                    </span>
+                    <ToggleButton
+                      class="rounded-sm border px-2 py-0.5 text-xs font-medium transition"
+                      pressedClass="border-warning-400/45 bg-warning-500/20 text-warning-200"
+                      unpressedClass="border-error-400/35 bg-error-500/10 text-error-300 hover:border-error-400/55 hover:bg-error-500/18 hover:text-error-200"
+                      pressed={clearCookieHeader}
+                      label="Clear cookie"
+                      disabled={saving}
+                      contextKey={feed.id}
+                      title={clearCookieHeader
+                        ? feed.cookie_header_unreadable
+                          ? 'Undo clear cookie'
+                          : 'Keep saved cookie'
+                        : 'Clear saved cookie on save'}
+                      onclick={() => {
+                        clearCookieHeader = !clearCookieHeader;
+                        if (clearCookieHeader) {
                           cookieHeader = '';
-                        }}
-                        onkeydown={(event) =>
-                          guardAriaDisabledKeydown(event, saving)}
-                      >
-                        Clear cookie
-                      </button>
-                    {:else}
-                      <span
-                        class="rounded-sm px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider"
-                        style="background: color-mix(in oklch, var(--color-success-500) 15%, transparent); color: var(--color-success-300);"
-                      >
-                        Saved ••••••••
-                      </span>
-                      <button
-                        type="button"
-                        class="text-xs font-medium text-error-300 underline underline-offset-2 hover:text-error-200"
-                        aria-disabled={saving}
-                        onclick={(event) => {
-                          if (guardAriaDisabledClick(event, saving)) return;
-                          clearCookieHeader = true;
-                          cookieHeader = '';
-                        }}
-                        onkeydown={(event) =>
-                          guardAriaDisabledKeydown(event, saving)}
-                      >
-                        Clear cookie
-                      </button>
-                    {/if}
+                        }
+                      }}
+                    />
                   </div>
                 {/if}
               </div>
@@ -2538,7 +2523,8 @@
                   ? 'true'
                   : undefined}
                 aria-describedby={saveErrorField === 'cookie_header' &&
-                saveError
+                saveError &&
+                !showPreviewDrawer
                   ? 'feed-settings-error'
                   : undefined}
               />
@@ -2566,7 +2552,9 @@
                 aria-invalid={saveErrorField === 'user_agent'
                   ? 'true'
                   : undefined}
-                aria-describedby={saveErrorField === 'user_agent' && saveError
+                aria-describedby={saveErrorField === 'user_agent' &&
+                saveError &&
+                !showPreviewDrawer
                   ? 'feed-settings-error'
                   : undefined}
               />
@@ -2593,7 +2581,9 @@
             aria-invalid={saveErrorField === 'remove_selector'
               ? 'true'
               : undefined}
-            aria-describedby={saveErrorField === 'remove_selector' && saveError
+            aria-describedby={saveErrorField === 'remove_selector' &&
+            saveError &&
+            !showPreviewDrawer
               ? 'feed-remove-selector-help feed-settings-error'
               : 'feed-remove-selector-help'}
           />
@@ -2696,7 +2686,7 @@
             class="btn preset-filled-primary-500"
             aria-disabled={saveInactive}
             aria-busy={saving}
-            aria-describedby={saveError
+            aria-describedby={saveError && !showPreviewDrawer
               ? 'feed-settings-error'
               : saveSuccess
                 ? 'feed-settings-saved'
@@ -2901,7 +2891,7 @@
         <button
           type="button"
           class="btn preset-tonal px-2.5 py-1.5 text-xs"
-          onclick={closePreviewDrawer}
+          onclick={() => closePreviewDrawer()}
           aria-label="Close selector preview"
         >
           Close
@@ -2948,9 +2938,21 @@
               class="input glass-input font-mono text-xs"
               type="text"
               bind:value={cssSelector}
+              oninput={() => {
+                if (saveErrorField === 'css_selector') {
+                  saveError = '';
+                  saveErrorField = null;
+                }
+              }}
               placeholder="e.g. article .post-body"
-              readonly={previewLoading}
-              aria-disabled={previewLoading ? 'true' : undefined}
+              readonly={previewLoading || saving}
+              aria-disabled={previewLoading || saving ? 'true' : undefined}
+              aria-invalid={saveErrorField === 'css_selector'
+                ? 'true'
+                : undefined}
+              aria-describedby={saveErrorField === 'css_selector' && saveError
+                ? 'selector-preview-save-error'
+                : undefined}
             />
           </label>
           <label class="label block">
@@ -2961,9 +2963,22 @@
               class="input glass-input font-mono text-xs"
               type="text"
               bind:value={removeSelector}
+              oninput={() => {
+                if (saveErrorField === 'remove_selector') {
+                  saveError = '';
+                  saveErrorField = null;
+                }
+              }}
               placeholder="e.g. .ads, #sidebar"
-              readonly={previewLoading}
-              aria-disabled={previewLoading ? 'true' : undefined}
+              readonly={previewLoading || saving}
+              aria-disabled={previewLoading || saving ? 'true' : undefined}
+              aria-invalid={saveErrorField === 'remove_selector'
+                ? 'true'
+                : undefined}
+              aria-describedby={saveErrorField === 'remove_selector' &&
+              saveError
+                ? 'selector-preview-save-error'
+                : undefined}
             />
           </label>
         </div>
@@ -2971,6 +2986,7 @@
         <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
           <div class="flex flex-wrap items-center gap-2">
             <button
+              bind:this={previewTestButtonEl}
               type="button"
               class="btn preset-filled-primary-500 px-3 py-1.5 text-xs"
               aria-disabled={previewLoading}
@@ -2984,21 +3000,31 @@
             >
               {previewLoading ? 'Testing…' : 'Test Preview'}
             </button>
-            {#if previewResult}
-              <button
-                type="button"
-                class="btn preset-tonal px-3 py-1.5 text-xs"
-                onclick={() => (showPreviewHtmlSource = !showPreviewHtmlSource)}
-              >
-                {showPreviewHtmlSource ? 'Rendered View' : 'Sanitized HTML'}
-              </button>
-            {/if}
+            <ToggleButton
+              bind:buttonEl={previewModeToggleEl}
+              class="btn px-3 py-1.5 text-xs"
+              pressedClass="border border-primary-400/45 bg-primary-500/20 text-primary-100"
+              unpressedClass="preset-tonal"
+              pressed={showPreviewHtmlSource}
+              label="Sanitized HTML"
+              disabled={!previewResult || previewLoading}
+              contextKey={feed.id}
+              title={showPreviewHtmlSource
+                ? 'Show rendered article preview'
+                : 'Show sanitized HTML source'}
+              onclick={() => {
+                showPreviewHtmlSource = !showPreviewHtmlSource;
+              }}
+            />
           </div>
           <button
             type="button"
             class="btn preset-filled-surface-200-800 px-3 py-1.5 text-xs"
             aria-disabled={saving || previewLoading || saveInactive}
             aria-busy={saving}
+            aria-describedby={saveError
+              ? 'selector-preview-save-error'
+              : undefined}
             onclick={async (event) => {
               if (
                 guardAriaDisabledClick(
@@ -3009,7 +3035,7 @@
                 return;
               }
               await saveSettings();
-              if (!saveError) closePreviewDrawer();
+              if (!saveError && showPreviewDrawer) closePreviewDrawer();
             }}
             onkeydown={(event) =>
               guardAriaDisabledKeydown(
@@ -3023,6 +3049,16 @@
       </div>
 
       <div class="flex-1 overflow-y-auto px-5 py-4">
+        {#if saveError}
+          <div
+            id="selector-preview-save-error"
+            role="alert"
+            class="mb-4 rounded-sm border px-3 py-2.5 text-sm text-error-300"
+            style="background: color-mix(in oklch, var(--color-error-500) 10%, transparent); border-color: color-mix(in oklch, var(--color-error-500) 24%, transparent);"
+          >
+            {saveError}
+          </div>
+        {/if}
         {#if previewError}
           <div
             role="alert"
