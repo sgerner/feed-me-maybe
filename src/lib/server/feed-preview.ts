@@ -3,6 +3,7 @@ import type {
   FeedPreviewFormat,
   FeedPreviewSampleItem,
 } from '#lib/feed-preview.ts';
+import { sanitizeExternalHttpUrl as sanitizeExternalHttpUrlOrNull } from '#lib/redirect-banner.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   buildFeedAuthCacheFingerprint,
@@ -349,18 +350,7 @@ export function getFeedPreviewCacheSize(nowMs = Date.now()): number {
 }
 
 function sanitizeExternalHttpUrl(rawUrl: unknown): string {
-  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return '';
-  try {
-    const parsed = new URL(rawUrl.trim());
-    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-      parsed.username = '';
-      parsed.password = '';
-      return parsed.href;
-    }
-    return '';
-  } catch {
-    return '';
-  }
+  return sanitizeExternalHttpUrlOrNull(rawUrl) ?? '';
 }
 
 function cleanPreviewText(raw: unknown, maxLength: number): string {

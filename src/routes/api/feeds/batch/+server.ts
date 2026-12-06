@@ -6,7 +6,10 @@ import {
   CREDENTIALS_UNREADABLE_SUSPENDED_REASON,
   inspectStoredFeedSecrets,
 } from '#lib/server/feed-auth.ts';
-import { cancelActiveFetchLogsForFeeds } from '#lib/server/feed-management.ts';
+import {
+  cancelActiveFetchLogsForFeeds,
+  getAllFeedHealth,
+} from '#lib/server/feed-management.ts';
 import {
   cancelQueuedArticleWorkForFeeds,
   cancelQueuedCrawlWorkForFeeds,
@@ -195,19 +198,36 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     });
   }
 
-  if (
-    !Array.isArray(body.feedIds) ||
-    body.feedIds.length === 0 ||
-    body.feedIds.some((id) => typeof id !== 'string' || !id.trim())
-  ) {
-    return Response.json(
-      { error: 'feedIds must be a non-empty array of feed IDs' },
-      { status: 400 },
+  let resolvedFeedIds: string[];
+  if (body.feedIds === undefined && body.statusFilter === 'dormant') {
+    resolvedFeedIds = getAllFeedHealth(now)
+      .filter((entry) => entry.status === 'dormant')
+      .map((entry) => entry.feedId);
+    if (resolvedFeedIds.length === 0) {
+      return Response.json({
+        success: true,
+        action,
+        updated: 0,
+        ...(action === 'retry' || action === 'refresh' ? { queued: 0 } : {}),
+        ...(action === 'delete' ? { deletedArticleIds: [] } : {}),
+      });
+    }
+  } else {
+    if (
+      !Array.isArray(body.feedIds) ||
+      body.feedIds.length === 0 ||
+      body.feedIds.some((id) => typeof id !== 'string' || !id.trim())
+    ) {
+      return Response.json(
+        { error: 'feedIds must be a non-empty array of feed IDs' },
+        { status: 400 },
+      );
+    }
+    resolvedFeedIds = Array.from(
+      new Set(body.feedIds.map((id) => (id as string).trim())),
     );
   }
-  const feedIds = Array.from(
-    new Set(body.feedIds.map((id) => (id as string).trim())),
-  );
+  const feedIds = resolvedFeedIds;
   if (feedIds.length > MAX_BATCH_SIZE) {
     return Response.json(
       { error: `Cannot modify more than ${MAX_BATCH_SIZE} feeds at once` },

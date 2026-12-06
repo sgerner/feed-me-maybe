@@ -689,11 +689,15 @@ export async function ingestFeed(
       });
     }
 
+    const feedExtraSecrets = [
+      secretState.authPassword,
+      secretState.cookieHeader,
+    ];
     const suspendRedirectFailure = (
       reason: 'duplicate_redirect' | 'auth_redirect',
       rawMessage: string,
     ): IngestResult => {
-      const safeError = redactSecrets(rawMessage);
+      const safeError = redactSecrets(rawMessage, feedExtraSecrets);
       const increment = options.countFailure === false ? 0 : 1;
       const suspendOutcome = db
         .transaction(() => {
@@ -799,6 +803,7 @@ export async function ingestFeed(
             : feedRecord.poll_suspended_reason || null;
       const safeFetchError = redactSecrets(
         fetchResult.error || 'Unknown error',
+        feedExtraSecrets,
       );
       const failedOutcome = db
         .transaction(() => {
@@ -1131,6 +1136,7 @@ export async function ingestFeed(
   } catch (err) {
     const errorMessage = redactSecrets(
       err instanceof Error ? err.message : 'Feed ingestion failed',
+      [secretState.authPassword, secretState.cookieHeader],
     );
     const priorErrorCount = Math.max(0, Number(feedRecord.error_count || 0));
     const increment = options.countFailure === false ? 0 : 1;

@@ -73,16 +73,31 @@
     has_cookie_header?: boolean;
     cookie_header_unreadable?: boolean;
     user_agent?: string | null;
+    total_items?: number;
     last_published_at?: number | null;
+    last_activity_at?: number | null;
+    last_activity_undated?: boolean;
+    posts_30d?: number;
+    posts_per_week?: number;
+    read_count_30d?: number;
+    hidden_count_30d?: number;
+    hidden_rate_30d?: number;
+    is_dormant?: boolean;
+    effective_poll_interval_mins?: number;
+    quiet_backoff_multiplier?: number;
   };
 
-  type StatusFilter = 'all' | 'active' | 'suspended' | 'paused' | 'errored';
-  type FeedSort = 'category' | 'errors' | 'oldest_post' | 'last_sync';
+  type StatusFilter =
+    'all' | 'active' | 'dormant' | 'suspended' | 'paused' | 'errored';
+  type FeedSort =
+    'category' | 'errors' | 'oldest_post' | 'volume' | 'noise' | 'last_sync';
 
   const SORT_OPTIONS: Array<{ value: FeedSort; label: string }> = [
     { value: 'category', label: 'Category' },
     { value: 'errors', label: 'Errors' },
     { value: 'oldest_post', label: 'Oldest post' },
+    { value: 'volume', label: 'Volume' },
+    { value: 'noise', label: 'Noise' },
     { value: 'last_sync', label: 'Last sync' },
   ];
 
@@ -199,7 +214,9 @@
             health_status:
               feed.health_status === 'disabled' ||
               feed.health_status === 'suspended'
-                ? undefined
+                ? feed.is_dormant
+                  ? 'dormant'
+                  : undefined
                 : feed.health_status,
           };
         },
@@ -375,9 +392,15 @@
     return Boolean(feed.enabled) && Boolean(feed.poll_suspended_reason?.trim());
   }
 
+  function isDormantFeedCard(feed: Feed): boolean {
+    if (!feed.enabled || isSuspendedFeed(feed)) return false;
+    return resolveFeedDisplayStatus(feed) === 'dormant';
+  }
+
   function matchesStatusFilter(feed: Feed, filter: StatusFilter): boolean {
     if (filter === 'active')
       return Boolean(feed.enabled) && !isSuspendedFeed(feed);
+    if (filter === 'dormant') return isDormantFeedCard(feed);
     if (filter === 'suspended') return isSuspendedFeed(feed);
     if (filter === 'paused') return !feed.enabled;
     if (filter === 'errored') return isErroredFeed(feed);
@@ -389,6 +412,7 @@
     active: effectiveFeeds.filter(
       (feed) => Boolean(feed.enabled) && !isSuspendedFeed(feed),
     ).length,
+    dormant: effectiveFeeds.filter((feed) => isDormantFeedCard(feed)).length,
     suspended: effectiveFeeds.filter((feed) => isSuspendedFeed(feed)).length,
     paused: effectiveFeeds.filter((feed) => !feed.enabled).length,
     errored: effectiveFeeds.filter((feed) => isErroredFeed(feed)).length,
@@ -436,9 +460,45 @@
     }
     if (sortBy === 'oldest_post') {
       return list.sort((a, b) => {
-        const aPub = a.last_published_at ?? Number.POSITIVE_INFINITY;
-        const bPub = b.last_published_at ?? Number.POSITIVE_INFINITY;
-        if (aPub !== bPub) return aPub - bPub;
+        const aActivity = effectiveLastActivityAt(a);
+        const bActivity = effectiveLastActivityAt(b);
+        const aZeroItems =
+          (a.total_items !== undefined && a.total_items === 0) ||
+          aActivity == null;
+        const bZeroItems =
+          (b.total_items !== undefined && b.total_items === 0) ||
+          bActivity == null;
+        if (aZeroItems !== bZeroItems) return aZeroItems ? -1 : 1;
+        if (!aZeroItems && !bZeroItems && aActivity !== bActivity) {
+          return (aActivity ?? 0) - (bActivity ?? 0);
+        }
+        return compareFeedTitle(a, b);
+      });
+    }
+    if (sortBy === 'volume') {
+      return list.sort((a, b) => {
+        const cadenceDiff =
+          Number(b.posts_per_week ?? 0) - Number(a.posts_per_week ?? 0);
+        if (cadenceDiff !== 0) return cadenceDiff;
+        const recentDiff = Number(b.posts_30d ?? 0) - Number(a.posts_30d ?? 0);
+        if (recentDiff !== 0) return recentDiff;
+        const totalDiff =
+          Number(b.total_items ?? 0) - Number(a.total_items ?? 0);
+        if (totalDiff !== 0) return totalDiff;
+        return compareFeedTitle(a, b);
+      });
+    }
+    if (sortBy === 'noise') {
+      return list.sort((a, b) => {
+        const rateDiff =
+          Number(b.hidden_rate_30d ?? 0) - Number(a.hidden_rate_30d ?? 0);
+        if (rateDiff !== 0) return rateDiff;
+        const hiddenDiff =
+          Number(b.hidden_count_30d ?? 0) - Number(a.hidden_count_30d ?? 0);
+        if (hiddenDiff !== 0) return hiddenDiff;
+        const cadenceDiff =
+          Number(b.posts_per_week ?? 0) - Number(a.posts_per_week ?? 0);
+        if (cadenceDiff !== 0) return cadenceDiff;
         return compareFeedTitle(a, b);
       });
     }
@@ -1279,6 +1339,8 @@
         return 'Needs attention';
       case 'stale':
         return 'Stale';
+      case 'dormant':
+        return 'Dormant';
       case 'healthy':
         return 'Healthy';
       case 'never':
@@ -1303,6 +1365,8 @@
     switch (displayStatus) {
       case 'error':
         return 'text-error-300 bg-error-500/10';
+      case 'dormant':
+        return 'text-warning-300 bg-warning-500/10';
       case 'healthy':
         return 'text-success-300 bg-success-500/10';
       case 'stale':
@@ -1343,6 +1407,30 @@
     const days = Math.floor(minutes / 1440);
     if (days < 365) return `${days}d ago`;
     return `${Math.floor(days / 365)}y ago`;
+  }
+
+  function effectiveLastActivityAt(feed: Feed): number | null {
+    return feed.last_activity_at ?? feed.last_published_at ?? null;
+  }
+
+  function isLastActivityUndated(feed: Feed): boolean {
+    if (feed.last_activity_undated !== undefined) {
+      return Boolean(feed.last_activity_undated);
+    }
+    return feed.last_activity_at != null && feed.last_published_at == null;
+  }
+
+  function formatLastPostLabel(feed: Feed): string {
+    const ts = effectiveLastActivityAt(feed);
+    if (!ts) return 'None';
+    const age = relativePostTime(ts);
+    return isLastActivityUndated(feed) ? `${age} (undated)` : age;
+  }
+
+  function formatWeeklyCadence(postsPerWeek?: number): string {
+    const val = Number(postsPerWeek ?? 0);
+    if (!Number.isFinite(val) || val <= 0) return '0/wk';
+    return `${Number.isInteger(val) ? val : val.toFixed(1)}/wk`;
   }
 </script>
 
@@ -1530,7 +1618,7 @@
         role="group"
         aria-label="Filter feeds by status"
       >
-        {#each [{ key: 'all', label: 'All', count: statusCounts.all }, { key: 'active', label: 'Active', count: statusCounts.active }, { key: 'suspended', label: 'Suspended', count: statusCounts.suspended }, { key: 'paused', label: 'Paused', count: statusCounts.paused }, { key: 'errored', label: 'Errored', count: statusCounts.errored }] as tab (tab.key)}
+        {#each [{ key: 'all', label: 'All', count: statusCounts.all }, { key: 'active', label: 'Active', count: statusCounts.active }, { key: 'dormant', label: 'Dormant', count: statusCounts.dormant }, { key: 'suspended', label: 'Suspended', count: statusCounts.suspended }, { key: 'paused', label: 'Paused', count: statusCounts.paused }, { key: 'errored', label: 'Errored', count: statusCounts.errored }] as tab (tab.key)}
           <button
             type="button"
             class="btn px-3 py-1.5 text-xs {statusFilter === tab.key
@@ -1797,10 +1885,8 @@
         {:else}
           <div class="flex items-center justify-between gap-2 text-xs">
             <span class="min-w-0 truncate text-surface-300">
-              Category: {normalizeCategory(feed.category) || 'Unsorted'} · Last post:
-              {relativePostTime(
-                feed.last_published_at,
-              )}{#if Number(feed.saved_count || 0) > 0}
+              Category: {normalizeCategory(feed.category) ||
+                'Unsorted'}{#if Number(feed.saved_count || 0) > 0}
                 · {feed.saved_count} saved{/if}
             </span>
             <button
@@ -1812,6 +1898,28 @@
               Edit category
             </button>
           </div>
+          <p
+            class="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-surface-300"
+          >
+            <span>Last post: {formatLastPostLabel(feed)}</span>
+            {#if feed.posts_per_week !== undefined || feed.read_count_30d !== undefined || feed.hidden_rate_30d !== undefined}
+              <span class="text-surface-400">
+                · 30d: {formatWeeklyCadence(feed.posts_per_week)} · {Number(
+                  feed.read_count_30d ?? 0,
+                )} read · {Number(feed.hidden_rate_30d ?? 0)}% hidden
+              </span>
+            {/if}
+            {#if Boolean(feed.enabled) && !isSuspendedFeed(feed) && Number(feed.quiet_backoff_multiplier ?? 1) > 1}
+              <span
+                class="inline-flex items-center rounded-sm bg-surface-200/10 px-1.5 py-0.5 text-[10px] font-medium text-surface-300"
+                title={feed.effective_poll_interval_mins
+                  ? `Quiet-poll backoff: every ${feed.effective_poll_interval_mins}m`
+                  : `Quiet-poll backoff: ${feed.quiet_backoff_multiplier}x interval`}
+              >
+                {feed.quiet_backoff_multiplier}x quiet backoff
+              </span>
+            {/if}
+          </p>
         {/if}
       </div>
 

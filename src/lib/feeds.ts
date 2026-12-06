@@ -518,12 +518,21 @@ export function formatClearFeedResultToast(result: {
 }
 
 export type FeedDisplayStatus =
-  'paused' | 'error' | 'queued' | 'fetching' | 'stale' | 'never' | 'healthy';
+  | 'paused'
+  | 'error'
+  | 'queued'
+  | 'fetching'
+  | 'stale'
+  | 'never'
+  | 'dormant'
+  | 'healthy';
 
 export function resolveFeedDisplayStatus(feed: {
   enabled?: boolean | number | null;
+  poll_suspended_reason?: string | null;
   health_status?: string | null;
   health_stale?: boolean | null;
+  is_dormant?: boolean | null;
   error_count?: number | null;
   last_fetch_status?: string | null;
 }): FeedDisplayStatus {
@@ -541,6 +550,8 @@ export function resolveFeedDisplayStatus(feed: {
       return 'stale';
     case 'never':
       return 'never';
+    case 'dormant':
+      return 'dormant';
     case 'healthy':
       return 'healthy';
     default:
@@ -552,9 +563,29 @@ export function resolveFeedDisplayStatus(feed: {
       }
       if (feed.last_fetch_status === 'fetching') return 'fetching';
       if (feed.health_stale) return 'stale';
+      if (
+        feed.is_dormant &&
+        !feed.poll_suspended_reason?.trim() &&
+        feed.last_fetch_status === 'success'
+      ) {
+        return 'dormant';
+      }
       if (feed.last_fetch_status === 'success') return 'healthy';
       return 'never';
   }
+}
+
+export function isDormantFeed(feed: {
+  enabled?: boolean | number | null;
+  poll_suspended_reason?: string | null;
+  health_status?: string | null;
+  health_stale?: boolean | null;
+  is_dormant?: boolean | null;
+  error_count?: number | null;
+  last_fetch_status?: string | null;
+}): boolean {
+  if (!feed.enabled || feed.poll_suspended_reason?.trim()) return false;
+  return resolveFeedDisplayStatus(feed) === 'dormant';
 }
 
 export function formatFeedSuspensionLabel(

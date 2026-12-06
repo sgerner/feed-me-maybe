@@ -1041,4 +1041,166 @@ describe('feed management', () => {
     }).articles.map((a) => a.id);
     expect(hiddenSearchIds).toEqual(['clear-open-hidden-read']);
   });
+
+  it('classifies 30-day empty and 90-day inactive feeds as dormant, reports quiet-poll backoff multipliers, and returns up to 15 redacted fetch logs', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { protectFeedSecret } = await import('#lib/server/feed-auth.ts');
+    const { pruneOperationalHistory } = await import('#lib/server/logging.ts');
+    const { getFeedHealth, getRecentFeedFetchLogs } =
+      await import('./feed-management');
+    const db = getDb();
+    const now = Date.now();
+    const dayMs = 24 * 60 * 60 * 1000;
+
+    // 1. Zero items after 31 days -> dormant; zero items at 10 days -> healthy
+    db.prepare(
+      `INSERT OR REPLACE INTO feeds (
+         id, url, title, enabled, poll_interval_mins, fetch_count_since_change,
+         error_count, last_fetch_status, last_fetch_at, created_at, updated_at
+       ) VALUES
+         ('dormant-empty-31d', 'https://empty31.example/rss', 'Empty 31d', 1, 15, 15, 0, 'success', ?, ?, ?),
+         ('fresh-empty-10d', 'https://empty10.example/rss', 'Empty 10d', 1, 15, 0, 0, 'success', ?, ?, ?),
+         ('dormant-inactive-95d', 'https://inactive95.example/rss', 'Inactive 95d', 1, 15, 55, 0, 'success', ?, ?, ?),
+         ('undated-active-5d', 'https://undated5.example/rss', 'Undated 5d', 1, 15, 0, 0, 'success', ?, ?, ?)`,
+    ).run(
+      now - 5 * 60_000,
+      now - 31 * dayMs,
+      now,
+      now - 5 * 60_000,
+      now - 10 * dayMs,
+      now,
+      now - 5 * 60_000,
+      now - 120 * dayMs,
+      now,
+      now - 5 * 60_000,
+      now - 120 * dayMs,
+      now,
+    );
+
+    db.prepare(
+      `INSERT OR REPLACE INTO articles (
+         id, feed_id, guid, url, title, published_at, fetched_at, created_at, updated_at
+       ) VALUES
+         ('art-95d', 'dormant-inactive-95d', 'g-95d', 'https://inactive95.example/1', 'Old Post', ?, ?, ?, ?),
+         ('art-undated-5d', 'undated-active-5d', 'g-5d', 'https://undated5.example/1', 'Undated Post', NULL, ?, ?, ?)`,
+    ).run(
+      now - 95 * dayMs,
+      now - 95 * dayMs,
+      now - 95 * dayMs,
+      now - 95 * dayMs,
+      now - 5 * dayMs,
+      now - 5 * dayMs,
+      now - 5 * dayMs,
+    );
+
+    expect(getFeedHealth('dormant-empty-31d', now)).toMatchObject({
+      status: 'dormant',
+      dormant: true,
+      basePollIntervalMins: 15,
+      effectivePollIntervalMins: 30,
+      quietBackoffMultiplier: 2,
+      totalItemCount: 0,
+      lastActivityAt: null,
+    });
+    expect(getFeedHealth('fresh-empty-10d', now)).toMatchObject({
+      status: 'healthy',
+      dormant: false,
+      quietBackoffMultiplier: 1,
+    });
+    expect(getFeedHealth('dormant-inactive-95d', now)).toMatchObject({
+      status: 'dormant',
+      dormant: true,
+      basePollIntervalMins: 15,
+      effectivePollIntervalMins: 60,
+      quietBackoffMultiplier: 4,
+      totalItemCount: 1,
+      lastActivityAt: now - 95 * dayMs,
+    });
+    expect(getFeedHealth('undated-active-5d', now)).toMatchObject({
+      status: 'healthy',
+      dormant: false,
+      totalItemCount: 1,
+      lastActivityAt: now - 5 * dayMs,
+    });
+
+    // 2. Stored feed secrets + sensitive headers redacted across 18 logs (capped at 15) + 30d retention
+    const encryptedPass = protectFeedSecret('MyStoredFeedPass99!');
+    const encryptedCookie = protectFeedSecret('member_sid=MyCookieSecret88');
+    db.prepare(
+      `INSERT OR REPLACE INTO feeds (
+         id, url, title, enabled, auth_username, auth_password, cookie_header,
+         error_count, last_fetch_status, last_fetch_at, last_error, created_at, updated_at
+       ) VALUES (?, ?, ?, 1, 'member', ?, ?, 1, 'error', ?, ?, ?, ?)`,
+    ).run(
+      'feed-secret-logs',
+      'https://vault.example/rss.xml',
+      'Vault Feed',
+      encryptedPass,
+      encryptedCookie,
+      now - 60_000,
+      'Upstream failed with Cookie: member_sid=MyCookieSecret88 and pass MyStoredFeedPass99!',
+      now,
+      now,
+    );
+
+    // Insert 1 old (>30d) error log, 1 old (>30d) latest-success log, and 17 recent logs (total 19 before prune -> 18 after prune -> 15 returned)
+    db.prepare(
+      `INSERT INTO feed_fetch_logs (id, feed_id, status, articles_found, articles_new, error_message, started_at, completed_at, created_at)
+       VALUES
+         ('log-old-err', 'feed-secret-logs', 'error', 0, 0, '40d old error', ?, ?, ?),
+         ('log-old-ok', 'feed-secret-logs', 'success', 4, 2, NULL, ?, ?, ?)`,
+    ).run(
+      now - 40 * dayMs,
+      now - 40 * dayMs,
+      now - 40 * dayMs,
+      now - 35 * dayMs,
+      now - 35 * dayMs,
+      now - 35 * dayMs,
+    );
+    for (let i = 1; i <= 17; i += 1) {
+      const ts = now - (20 - i) * 60_000;
+      const errMsg =
+        i === 17
+          ? '401 at https://member:MyStoredFeedPass99!@vault.example/rss.xml (Cookie: member_sid=MyCookieSecret88) Authorization: Bearer live_tok_999'
+          : '';
+      db.prepare(
+        `INSERT INTO feed_fetch_logs (id, feed_id, status, articles_found, articles_new, error_message, started_at, completed_at, created_at)
+         VALUES (?, 'feed-secret-logs', ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        `log-recent-${i}`,
+        i === 17 ? 'error' : 'success',
+        5,
+        i % 3,
+        errMsg || null,
+        ts - 500,
+        ts,
+        ts,
+      );
+    }
+
+    pruneOperationalHistory(now);
+    // Old (>30d) non-newest error log pruned, recent logs retained
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM feed_fetch_logs WHERE id = 'log-old-err'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(0);
+
+    const logs = getRecentFeedFetchLogs('feed-secret-logs', 15);
+    expect(logs).toHaveLength(15);
+    expect(logs[0]?.id).toBe('log-recent-17');
+    expect(logs[14]?.id).toBe('log-recent-3');
+    expect(logs[0]?.errorMessage).not.toContain('MyStoredFeedPass99!');
+    expect(logs[0]?.errorMessage).not.toContain('MyCookieSecret88');
+    expect(logs[0]?.errorMessage).not.toContain('live_tok_999');
+    expect(logs[0]?.errorMessage).toContain('Cookie: [REDACTED]');
+    expect(logs[0]?.errorMessage).toContain('Authorization: Bearer [REDACTED]');
+
+    const secretHealth = getFeedHealth('feed-secret-logs', now);
+    expect(secretHealth?.lastError).not.toContain('MyStoredFeedPass99!');
+    expect(secretHealth?.lastError).not.toContain('MyCookieSecret88');
+  });
 });
