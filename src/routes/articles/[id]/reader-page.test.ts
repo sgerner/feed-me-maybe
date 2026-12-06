@@ -747,6 +747,8 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
     content?: string;
     summary?: string | null;
     title?: string;
+    pageUrl?: string;
+    pageDataOverrides?: Record<string, unknown>;
     articleOverrides?: Record<string, unknown>;
     withMain?: boolean;
     prefersReducedMotion?: boolean;
@@ -785,7 +787,7 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
       invalidate: vi.fn().mockResolvedValue(undefined),
       refreshAll: vi.fn().mockResolvedValue(undefined),
       page: {
-        url: new URL('http://localhost/articles/art-1'),
+        url: new URL(options?.pageUrl ?? 'http://localhost/articles/art-1'),
         data: {
           userId: 'admin',
           sessionId: 'test-session',
@@ -844,6 +846,7 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
         previous: 'art-0',
         next: 'art-2',
       },
+      ...(options?.pageDataOverrides ?? {}),
     });
 
     const context = new Map<unknown, unknown>([
@@ -2423,5 +2426,144 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
     expect(document.activeElement).toBe(jumpLink);
 
     statusStrip.remove();
+  });
+
+  it('posts mode: "archive" on Fetch archived text / Refresh archived snapshot and dismisses Blocked frame recovery in proxy mode', async () => {
+    const contentRequests: Array<{ url: string; body: unknown }> = [];
+    let callIndex = 0;
+
+    const archiveMount = await mountReaderPage({
+      pageUrl: 'http://localhost/articles/art-1?mode=archive',
+      pageDataOverrides: {
+        effectiveMode: 'archive',
+        archiveFailed: true,
+      },
+      summary: 'Multi-block teaser summary.',
+      content:
+        '<p>Multi-block teaser summary.</p><p>Subscribe to read the complete story on our site.</p>',
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        if (url.endsWith('/api/articles/art-1/content')) {
+          callIndex += 1;
+          contentRequests.push({
+            url,
+            body: init?.body ? JSON.parse(String(init.body)) : null,
+          });
+          if (callIndex === 1) {
+            return Response.json({
+              content:
+                '<p>Complete archived snapshot text retrieved on demand from archive mirror.</p>',
+              archiveUrl:
+                'https://archive.is/20260801/https://example.com/posts/art-1',
+            });
+          }
+          return Response.json({
+            content:
+              '<p>Refreshed archived snapshot text retrieved on force refresh.</p>',
+            archiveUrl:
+              'https://web.archive.org/web/20260802/https://example.com/posts/art-1',
+          });
+        }
+        return Response.json({ ok: true });
+      },
+    });
+
+    expect(
+      (archiveMount.target.textContent ?? '').replace(/\s+/g, ' '),
+    ).toContain(
+      'Archived snapshot was unavailable or shorter than stored text; showing saved feed content instead.',
+    );
+
+    const fetchArchiveBtn = Array.from(
+      archiveMount.target.querySelectorAll<HTMLButtonElement>('article button'),
+    ).find((b) => b.textContent?.trim() === 'Fetch archived text')!;
+    expect(fetchArchiveBtn).toBeDefined();
+
+    fetchArchiveBtn.click();
+    await archiveMount.flushUi();
+
+    expect(contentRequests).toEqual([
+      {
+        url: '/api/articles/art-1/content',
+        body: { mode: 'archive' },
+      },
+    ]);
+    expect(archiveMount.target.textContent).toContain(
+      'Complete archived snapshot text retrieved on demand from archive mirror.',
+    );
+    expect(
+      (archiveMount.target.textContent ?? '').replace(/\s+/g, ' '),
+    ).not.toContain(
+      'Archived snapshot was unavailable or shorter than stored text',
+    );
+    expect(fetchArchiveBtn.textContent?.trim()).toBe('Archived text loaded');
+    expect(fetchArchiveBtn.getAttribute('aria-disabled')).toBe('true');
+
+    const originalLink = archiveMount.target.querySelector(
+      '#reader-more-actions a[aria-label="Source (archived)"]',
+    );
+    expect(originalLink?.getAttribute('href')).toBe(
+      'https://archive.is/20260801/https://example.com/posts/art-1',
+    );
+
+    const refreshArchiveBtn = Array.from(
+      archiveMount.target.querySelectorAll<HTMLButtonElement>('article button'),
+    ).find((b) => b.textContent?.trim() === 'Refresh archived snapshot')!;
+    expect(refreshArchiveBtn).toBeDefined();
+
+    refreshArchiveBtn.click();
+    await archiveMount.flushUi();
+
+    expect(contentRequests).toEqual([
+      {
+        url: '/api/articles/art-1/content',
+        body: { mode: 'archive' },
+      },
+      {
+        url: '/api/articles/art-1/content',
+        body: { force: true, mode: 'archive' },
+      },
+    ]);
+    expect(archiveMount.target.textContent).toContain(
+      'Refreshed archived snapshot text retrieved on force refresh.',
+    );
+    expect(originalLink?.getAttribute('href')).toBe(
+      'https://web.archive.org/web/20260802/https://example.com/posts/art-1',
+    );
+
+    // Shortcut 'd' also triggers forced archive snapshot refresh
+    const { handled } = archiveMount.triggerShortcut('d');
+    expect(handled).toBe(true);
+    await archiveMount.flushUi();
+    expect(contentRequests).toHaveLength(3);
+    expect(contentRequests[2]).toEqual({
+      url: '/api/articles/art-1/content',
+      body: { force: true, mode: 'archive' },
+    });
+  });
+
+  it('renders and dismisses Blocked frame recovery in proxy mode', async () => {
+    const proxyMount = await mountReaderPage({
+      pageUrl: 'http://localhost/articles/art-1?mode=proxy',
+      pageDataOverrides: {
+        effectiveMode: 'proxy',
+      },
+    });
+
+    const proxyRecovery = proxyMount.target.querySelector(
+      '[role="region"][aria-label="Blocked frame recovery"]',
+    );
+    expect(proxyRecovery).not.toBeNull();
+    const dismissBtn = proxyRecovery?.querySelector(
+      'button[aria-label="Dismiss frame notice"]',
+    ) as HTMLButtonElement;
+    expect(dismissBtn).not.toBeNull();
+    dismissBtn.click();
+    await proxyMount.flushUi();
+    expect(
+      proxyMount.target.querySelector(
+        '[role="region"][aria-label="Blocked frame recovery"]',
+      ),
+    ).toBeNull();
   });
 });

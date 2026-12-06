@@ -15,6 +15,7 @@ vi.mock('#lib/server/archive.ts', async (importOriginal) => {
   return {
     ...actual,
     fetchPublisherArticle: vi.fn(),
+    fetchArchivedArticle: vi.fn(actual.fetchArchivedArticle),
   };
 });
 vi.mock('#lib/server/poller.ts', () => ({
@@ -41,9 +42,16 @@ describe('POST /api/articles/[id]/content', () => {
 
   beforeEach(async () => {
     testDb.reset();
-    const { fetchPublisherArticle } = await import('#lib/server/archive.ts');
+    const actualArchive = await vi.importActual<
+      typeof import('#lib/server/archive.ts')
+    >('#lib/server/archive.ts');
+    const { fetchPublisherArticle, fetchArchivedArticle } =
+      await import('#lib/server/archive.ts');
     const { wakePoller } = await import('#lib/server/poller.ts');
     vi.mocked(fetchPublisherArticle).mockReset();
+    vi.mocked(fetchArchivedArticle)
+      .mockReset()
+      .mockImplementation(actualArchive.fetchArchivedArticle);
     vi.mocked(wakePoller).mockClear();
   });
 
@@ -1513,5 +1521,207 @@ describe('POST /api/articles/[id]/content', () => {
         feedOrigin: 'https://members.example.com',
       },
     );
+  });
+
+  it('supports mode: "archive", calls fetchArchivedArticle, persists archiveUrl in jobs.result, and supports forced archive refresh', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { fetchPublisherArticle, fetchArchivedArticle } =
+      await import('#lib/server/archive.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, css_selector, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+    ).run(
+      'feed-api-archive',
+      'https://example.com/rss-arch',
+      'Archive API Feed',
+      'article.story-body',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'full', ?, ?, ?)`,
+    ).run(
+      'art-api-archive',
+      'feed-api-archive',
+      'https://example.com/posts/arch-1',
+      'Archive API Story',
+      'Lead teaser paragraph from RSS.',
+      '<p>Lead teaser paragraph from RSS.</p><p>Second teaser paragraph before paywall.</p>',
+      now,
+      now,
+      now,
+    );
+
+    // 1. Shorter snapshot when no verified archive exists -> 422 with alreadyFullText: false
+    vi.mocked(fetchArchivedArticle).mockResolvedValueOnce({
+      archiveUrl: 'https://archive.is/newest/https://example.com/posts/arch-1',
+      title: 'Archive API Story',
+      content: '<p>Short mirror snippet.</p>',
+    });
+
+    const shorterRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-api-archive' },
+      url: new URL('http://localhost/api/articles/art-api-archive/content'),
+      request: new Request(
+        'http://localhost/api/articles/art-api-archive/content',
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ mode: 'archive' }),
+        },
+      ),
+    } as Parameters<typeof POST>[0]);
+    expect(shorterRes.status).toBe(422);
+    expect(await shorterRes.json()).toMatchObject({
+      alreadyFullText: false,
+    });
+    expect(fetchPublisherArticle).not.toHaveBeenCalled();
+
+    // 2. Full archived snapshot -> 200, upgrades content, returns archiveUrl, and stores archiveUrl in jobs.result
+    vi.mocked(fetchArchivedArticle).mockResolvedValueOnce({
+      archiveUrl:
+        'https://archive.is/20260701/https://example.com/posts/arch-1',
+      title: 'Archive API Story',
+      content:
+        '<p>Lead teaser paragraph from RSS.</p><p>Complete archived full-text body recovered from mirror with detailed analysis and quotes.</p>',
+      imageUrl: 'https://example.com/arch-hero.jpg',
+    });
+
+    const upgradeRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-api-archive' },
+      url: new URL('http://localhost/api/articles/art-api-archive/content'),
+      request: new Request(
+        'http://localhost/api/articles/art-api-archive/content',
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ mode: 'archive' }),
+        },
+      ),
+    } as Parameters<typeof POST>[0]);
+    expect(upgradeRes.status).toBe(200);
+    expect(fetchArchivedArticle).toHaveBeenLastCalledWith(
+      'https://example.com/posts/arch-1',
+      'Archive API Story',
+      undefined,
+      'article.story-body',
+    );
+    const upgradeBody = (await upgradeRes.json()) as {
+      content: string;
+      archiveUrl?: string;
+      imageUrl?: string;
+    };
+    expect(upgradeBody.archiveUrl).toBe(
+      'https://archive.is/20260701/https://example.com/posts/arch-1',
+    );
+    expect(upgradeBody.imageUrl).toBe('https://example.com/arch-hero.jpg');
+    expect(upgradeBody.content).toContain(
+      'Complete archived full-text body recovered from mirror',
+    );
+
+    const jobRow = db
+      .prepare(
+        "SELECT result FROM jobs WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = ? ORDER BY created_at DESC LIMIT 1",
+      )
+      .get('art-api-archive') as { result: string };
+    expect(JSON.parse(jobRow.result)).toEqual({
+      upgraded: true,
+      status: 'upgraded',
+      source: 'archive',
+      archiveUrl:
+        'https://archive.is/20260701/https://example.com/posts/arch-1',
+    });
+
+    // 3. Forced archive refresh with distinct snapshot text -> 200 and updates archiveUrl
+    vi.mocked(fetchArchivedArticle).mockResolvedValueOnce({
+      archiveUrl:
+        'https://web.archive.org/web/20260702/https://example.com/posts/arch-1',
+      title: 'Archive API Story',
+      content:
+        '<p>Refreshed Wayback Machine snapshot with corrected paragraphs and updated archival text.</p>',
+    });
+
+    const refreshRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-api-archive' },
+      url: new URL('http://localhost/api/articles/art-api-archive/content'),
+      request: new Request(
+        'http://localhost/api/articles/art-api-archive/content',
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ mode: 'archive', force: true }),
+        },
+      ),
+    } as Parameters<typeof POST>[0]);
+    expect(refreshRes.status).toBe(200);
+    expect(await refreshRes.json()).toMatchObject({
+      archiveUrl:
+        'https://web.archive.org/web/20260702/https://example.com/posts/arch-1',
+    });
+  });
+
+  it('rejects invalid mode values with 400 and enforces SSRF checks in mode: "archive"', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run('feed-ssrf-arch', 'https://example.com/rss', 'SSRF Feed', now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 'Stub', '<p>Stub</p>', ?, ?, ?)`,
+    ).run(
+      'art-ssrf-arch',
+      'feed-ssrf-arch',
+      'http://127.0.0.1:8080/internal-admin',
+      'Loopback Article',
+      now,
+      now,
+      now,
+    );
+
+    const invalidModeRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-ssrf-arch' },
+      url: new URL('http://localhost/api/articles/art-ssrf-arch/content'),
+      request: new Request(
+        'http://localhost/api/articles/art-ssrf-arch/content',
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ mode: 'iframe' }),
+        },
+      ),
+    } as Parameters<typeof POST>[0]);
+    expect(invalidModeRes.status).toBe(400);
+
+    const fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+    try {
+      const ssrfBlockedRes = await POST({
+        locals: { sessionId: 'sess-1' },
+        params: { id: 'art-ssrf-arch' },
+        url: new URL('http://localhost/api/articles/art-ssrf-arch/content'),
+        request: new Request(
+          'http://localhost/api/articles/art-ssrf-arch/content',
+          {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ mode: 'archive' }),
+          },
+        ),
+      } as Parameters<typeof POST>[0]);
+      expect(ssrfBlockedRes.status).toBe(422);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

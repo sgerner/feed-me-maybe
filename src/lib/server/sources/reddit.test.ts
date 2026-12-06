@@ -1857,34 +1857,45 @@ describe('Reddit bidirectional .rss/.json ingestion and publisher crawl integrat
       undefined,
     );
 
-    // Already-upgraded full text from manual extraction is reused in archive mode without hitting mirrors
-    await loadArticlePage({
-      locals: { sessionId: 'sess-test' },
-      params: { id: linkArticle.id },
-      url: new URL(`http://localhost/articles/${linkArticle.id}?mode=archive`),
-    } as Parameters<typeof loadArticlePage>[0]);
-    expect(archiveMocks.fetchArchivedArticle).not.toHaveBeenCalled();
-
-    // Reset to the original ingested Reddit .rss link-post stub to verify archive mode fetches external_url
-    db.prepare(
-      'UPDATE articles SET content = ?, body_origin = ? WHERE id = ?',
-    ).run(crawlRow.content, crawlRow.body_origin ?? 'summary', linkArticle.id);
-
+    // Unarchived 'crawled' row from manual publisher extraction still fetches archive mirrors for external_url
     archiveMocks.fetchArchivedArticle.mockResolvedValueOnce({
       title: 'Archived Async & Await',
       content:
         '<p>Archived full text from publisher snapshot with comprehensive technical details beyond the extracted article body so archive mode verifies target URL resolution cleanly.</p>',
       archiveUrl: 'https://archive.example/snapshot/1',
     });
-    await loadArticlePage({
+    const firstArchiveLoad = (await loadArticlePage({
       locals: { sessionId: 'sess-test' },
       params: { id: linkArticle.id },
       url: new URL(`http://localhost/articles/${linkArticle.id}?mode=archive`),
-    } as Parameters<typeof loadArticlePage>[0]);
+    } as Parameters<typeof loadArticlePage>[0])) as {
+      article: { archive_url?: string };
+      archiveFailed: boolean;
+    };
     expect(archiveMocks.fetchArchivedArticle).toHaveBeenCalledWith(
       'https://blog.rust-lang.example/2026/async-await',
       'Async & Await — "2026" Edition',
       undefined,
+    );
+    expect(firstArchiveLoad.archiveFailed).toBe(false);
+    expect(firstArchiveLoad.article.archive_url).toBe(
+      'https://archive.example/snapshot/1',
+    );
+
+    // Subsequent archive mode visit reuses the verified 'archive' job without hitting mirrors
+    archiveMocks.fetchArchivedArticle.mockClear();
+    const secondArchiveLoad = (await loadArticlePage({
+      locals: { sessionId: 'sess-test' },
+      params: { id: linkArticle.id },
+      url: new URL(`http://localhost/articles/${linkArticle.id}?mode=archive`),
+    } as Parameters<typeof loadArticlePage>[0])) as {
+      article: { archive_url?: string };
+      archiveFailed: boolean;
+    };
+    expect(archiveMocks.fetchArchivedArticle).not.toHaveBeenCalled();
+    expect(secondArchiveLoad.archiveFailed).toBe(false);
+    expect(secondArchiveLoad.article.archive_url).toBe(
+      'https://archive.example/snapshot/1',
     );
   });
 });
