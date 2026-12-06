@@ -703,4 +703,75 @@ describe('settings status page load', () => {
       else process.env.APP_SECRET = originalSecret;
     }
   });
+
+  it('renders Reauthorize and Review duplicate ?settings=1 links on redirect rows while keeping Retry buttons on gone_410 and error_limit rows', async () => {
+    const { render } = await import('svelte/server');
+    const { default: StatusPage } = await import('./+page.svelte');
+    const rendered = render(StatusPage, {
+      props: {
+        data: {
+          feedCount: 4,
+          articleCount: 12,
+          jobCount: 0,
+          suspendedFeeds: [
+            {
+              id: 'susp-auth',
+              title: 'Auth Redirect Feed',
+              url: 'https://old.example/rss',
+              last_error:
+                'Feed permanently redirects to a new origin (https://new.example/rss)',
+              error_count: 1,
+              poll_suspended_reason: 'auth_redirect',
+              last_http_status: 401,
+              redirected_from_url: null,
+            },
+            {
+              id: 'susp-dup',
+              title: 'Duplicate Redirect Feed',
+              url: 'https://alias.example/rss',
+              last_error:
+                'Feed permanently redirects to existing subscription (https://canonical.example/rss)',
+              error_count: 1,
+              poll_suspended_reason: 'duplicate_redirect',
+              last_http_status: 200,
+              redirected_from_url: null,
+            },
+            {
+              id: 'susp-410',
+              title: 'Retired 410 Feed',
+              url: 'https://gone.example/rss',
+              last_error: 'HTTP error 410',
+              error_count: 1,
+              poll_suspended_reason: 'gone_410',
+              last_http_status: 410,
+              redirected_from_url: null,
+            },
+            {
+              id: 'susp-err',
+              title: 'Error Limit Feed',
+              url: 'https://broken.example/rss',
+              last_error: 'HTTP error 502',
+              error_count: 10,
+              poll_suspended_reason: 'error_limit',
+              last_http_status: 502,
+              redirected_from_url: null,
+            },
+          ],
+        } as import('svelte').ComponentProps<typeof StatusPage>['data'],
+      },
+    });
+
+    expect(rendered.body).toContain('href="/feeds/susp-auth?settings=1"');
+    expect(rendered.body).toContain('Reauthorize');
+    expect(rendered.body).toContain('href="/feeds/susp-dup?settings=1"');
+    expect(rendered.body).toContain('Review duplicate');
+    expect(rendered.body).not.toContain(
+      'aria-label="Retry Auth Redirect Feed"',
+    );
+    expect(rendered.body).not.toContain(
+      'aria-label="Retry Duplicate Redirect Feed"',
+    );
+    expect(rendered.body).toContain('aria-label="Retry Retired 410 Feed"');
+    expect(rendered.body).toContain('aria-label="Retry Error Limit Feed"');
+  });
 });

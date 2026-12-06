@@ -1544,4 +1544,122 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
     expect(target.textContent).not.toContain('Cookie unreadable');
     expect(target.textContent).not.toContain('Credentials unreadable');
   });
+
+  it('auto-opens settings via ?settings=1, adopts pendingRedirectUrl from source_metadata, and replaces Saved badges with cross-origin reset prompts before saving', async () => {
+    mocks.pageStore.url = new URL('http://localhost/feeds/feed-1?settings=1');
+
+    const target = mountFeedDetail({
+      feed: {
+        id: 'feed-1',
+        url: 'https://legacy.example.com/private.xml',
+        redirected_from_url: 'https://original.example.com/private.xml',
+        title: 'Subscriber Journal',
+        category: 'Engineering',
+        enabled: 1,
+        poll_suspended_reason: 'auth_redirect',
+        last_error: 'Cross-origin redirect requires reauthorization',
+        source_metadata: JSON.stringify({
+          pendingRedirectUrl: 'https://migrated.example.org/private.xml',
+        }),
+        error_count: 1,
+        auth_username: 'alice',
+        has_auth_password: true,
+        auth_password_unreadable: false,
+        has_cookie_header: true,
+        cookie_header_unreadable: false,
+      },
+      feedHealth: {
+        status: 'suspended',
+        pollSuspendedReason: 'auth_redirect',
+        crawlFailureCount: 0,
+        crawlPendingCount: 0,
+      },
+    });
+    await flushUi();
+
+    // 1. Settings panel auto-opened from ?settings=1 and initially shows Saved badges on the current origin
+    const urlInput = target.querySelector(
+      '#feed-settings-url',
+    ) as HTMLInputElement | null;
+    expect(urlInput).not.toBeNull();
+    expect(urlInput?.value).toBe('https://legacy.example.com/private.xml');
+    expect(target.textContent).toContain('Saved ••••••••');
+
+    const pwInput = target.querySelector(
+      '#feed-settings-auth-password',
+    ) as HTMLInputElement;
+    const cookieInput = target.querySelector(
+      '#feed-settings-cookie-header',
+    ) as HTMLInputElement;
+    expect(pwInput.getAttribute('placeholder')).toBe(
+      'Leave blank to keep saved password',
+    );
+    expect(cookieInput.getAttribute('placeholder')).toBe(
+      'Leave blank to keep saved cookie',
+    );
+
+    // 2. Clicking "Adopt target URL" populates feedUrl from source_metadata.pendingRedirectUrl and immediately replaces Saved badges & placeholders
+    const adoptBtn = findButtonByText(target, 'Adopt target URL');
+    expect(adoptBtn).not.toBeNull();
+    adoptBtn.click();
+    await flushUi();
+
+    expect(urlInput?.value).toBe('https://migrated.example.org/private.xml');
+    expect(target.textContent).not.toContain('Adopt target URL');
+    expect(target.textContent).not.toContain('Saved ••••••••');
+    expect(target.textContent).toContain('Cross-origin reset');
+    expect(pwInput.getAttribute('placeholder')).toBe(
+      'Saved password resets on new origin — enter new password',
+    );
+    expect(cookieInput.getAttribute('placeholder')).toBe(
+      'Saved cookie resets on new origin — enter new cookie',
+    );
+
+    // 3. Submitting new credentials for the adopted URL sends url + credentials to PATCH /api/feeds/[id]
+    pwInput.value = 'new-origin-pass';
+    pwInput.dispatchEvent(new Event('input', { bubbles: true }));
+    cookieInput.value = 'new_sid=abc123';
+    cookieInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+    expect(target.textContent).toContain('Replacing on save');
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        feed: {
+          id: 'feed-1',
+          url: 'https://migrated.example.org/private.xml',
+          redirected_from_url: 'https://original.example.com/private.xml',
+          title: 'Subscriber Journal',
+          category: 'Engineering',
+          enabled: 1,
+          poll_suspended_reason: null,
+          source_metadata: '{}',
+          error_count: 0,
+          auth_username: 'alice',
+          has_auth_password: true,
+          auth_password_unreadable: false,
+          has_cookie_header: true,
+          cookie_header_unreadable: false,
+        },
+      }),
+    });
+
+    findButtonByText(target, 'Save Changes').click();
+    await flushUi();
+
+    const patchPayload = JSON.parse(
+      (mocks.fetchWithCsrf.mock.calls.at(-1)?.[1] as { body: string }).body,
+    ) as Record<string, unknown>;
+    expect(patchPayload).toMatchObject({
+      url: 'https://migrated.example.org/private.xml',
+      auth_username: 'alice',
+      auth_password: 'new-origin-pass',
+      cookie_header: 'new_sid=abc123',
+    });
+    expect(target.textContent).toContain(
+      'Migrated from https://original.example.com/private.xml',
+    );
+  });
 });

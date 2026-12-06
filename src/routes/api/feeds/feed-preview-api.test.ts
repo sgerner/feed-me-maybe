@@ -2153,4 +2153,47 @@ describe('POST /api/feeds/preview and cached POST /api/feeds confirmation', () =
       feedId: batchBody.feeds[0]?.id,
     });
   });
+
+  it('returns a reauthorization message naming the target URL when previewing a cross-origin 301 feed or homepage with credentials', async () => {
+    const { fetchFeed } = await import('#lib/server/feed/fetcher.ts');
+    // 1. Direct feed URL redirecting 301 cross-origin then 302 to /login
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: false,
+      items: [],
+      permanentRedirectUrl: 'https://migrated-members.example.org/rss.xml',
+      crossOriginAuthTargetUrl: 'https://migrated-members.example.org/rss.xml',
+      error:
+        'No feed was advertised by this website. Enter the feed URL directly.',
+    });
+    const feedPreviewRes = await sendPreview({
+      url: 'https://legacy-members.example.com/rss.xml',
+      cookie_header: 'member_sid=preview-token',
+    });
+    expect(feedPreviewRes.status).toBe(422);
+    expect(await feedPreviewRes.json()).toEqual({
+      error:
+        'Feed permanently redirects to a new origin (https://migrated-members.example.org/rss.xml); enter that URL directly to authorize credentials for the new origin.',
+      field: 'url',
+    });
+
+    // 2. Homepage advertising a cross-origin 401/403 feed candidate when credentials were supplied
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: false,
+      items: [],
+      httpStatus: 401,
+      crossOriginAuthTargetUrl: 'https://auth-feeds.example.net/private.atom',
+      error: 'The website advertised feeds, but none returned a readable feed.',
+    });
+    const homepagePreviewRes = await sendPreview({
+      url: 'https://publication.example.com',
+      auth_username: 'subscriber',
+      auth_password: 'preview-password',
+    });
+    expect(homepagePreviewRes.status).toBe(422);
+    expect(await homepagePreviewRes.json()).toEqual({
+      error:
+        'Advertised feed requires reauthorization on a new origin (https://auth-feeds.example.net/private.atom); enter that URL directly to authorize credentials for the new origin.',
+      field: 'url',
+    });
+  });
 });

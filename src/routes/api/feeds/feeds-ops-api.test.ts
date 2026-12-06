@@ -3327,7 +3327,7 @@ describe('feed settings, refresh, and batch APIs', () => {
     expect(reenableJob).toBeDefined();
     expect(JSON.parse(reenableJob!.payload).force).toBe(true);
 
-    // 3. Batch enable on enabled=1 suspended feed clears suspension and queues forced fetch
+    // 3. Batch enable on enabled=1 suspended feed keeps poll_suspended_reason and last_http_status until forced fetch succeeds
     const batchEnableRes = await batchPost(
       requestEvent('POST', { feedIds: ['susp-batch'], action: 'enable' }),
     );
@@ -3344,10 +3344,10 @@ describe('feed settings, refresh, and batch APIs', () => {
         .get('susp-batch'),
     ).toEqual({
       enabled: 1,
-      poll_suspended_reason: null,
-      last_http_status: null,
-      error_count: 0,
-      last_error: null,
+      poll_suspended_reason: 'duplicate_redirect',
+      last_http_status: 200,
+      error_count: 1,
+      last_error: 'Duplicate',
     });
 
     // 4. POST /api/feeds/[id]/refresh queues and executes a live forced probe even if a deferred job existed

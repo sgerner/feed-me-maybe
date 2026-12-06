@@ -917,6 +917,158 @@ describe('feed management', () => {
     } finally {
       spy.mockRestore();
     }
+
+    // End-to-end with real fetchFeed:
+    // 1. Cross-origin 301 -> 302 /login (HTML with no feed links) reports reauthorization naming the 301 target URL
+    // 2. Homepage with credentials advertising a cross-origin 403 feed reports reauthorization naming the candidate URL
+    // 3. Homepage with credentials advertising a cross-origin feed blocked directly (502) falls back to proxy WITHOUT credentials
+    const dnsMod = await import('node:dns/promises');
+    const dnsSpy = vi
+      .spyOn(dnsMod.default, 'lookup')
+      .mockImplementation(
+        async () => [{ address: '93.184.216.34', family: 4 }] as never,
+      );
+    const observedRequests: Array<{
+      url: string;
+      cookie: string | null;
+      authorization: string | null;
+    }> = [];
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const reqUrl =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        const headers = new Headers(init?.headers);
+        observedRequests.push({
+          url: reqUrl,
+          cookie: headers.get('cookie'),
+          authorization: headers.get('authorization'),
+        });
+        if (reqUrl === 'https://legacy-member.example/feed.xml') {
+          return new Response(null, {
+            status: 301,
+            headers: { location: 'https://new-member.example/feed.xml' },
+          });
+        }
+        if (reqUrl === 'https://new-member.example/feed.xml') {
+          return new Response(null, {
+            status: 302,
+            headers: { location: 'https://new-member.example/login' },
+          });
+        }
+        if (reqUrl === 'https://new-member.example/login') {
+          return new Response(
+            '<!doctype html><html><body>Login</body></html>',
+            {
+              status: 200,
+              headers: { 'content-type': 'text/html' },
+            },
+          );
+        }
+        if (reqUrl === 'https://portal.example/home') {
+          return new Response(
+            '<!doctype html><html><head><link rel="alternate" type="application/rss+xml" href="https://private-cdn.example/member.xml" /></head><body>Home</body></html>',
+            { status: 200, headers: { 'content-type': 'text/html' } },
+          );
+        }
+        if (reqUrl === 'https://private-cdn.example/member.xml') {
+          return new Response('Forbidden', { status: 403 });
+        }
+        if (reqUrl === 'https://portal-proxy.example/home') {
+          return new Response(
+            '<!doctype html><html><head><link rel="alternate" type="application/rss+xml" href="https://public-cdn.example/feed.xml" /></head><body>Home</body></html>',
+            { status: 200, headers: { 'content-type': 'text/html' } },
+          );
+        }
+        if (reqUrl === 'https://public-cdn.example/feed.xml') {
+          return new Response('Bot protection', { status: 403 });
+        }
+        if (reqUrl.startsWith('https://proxy.example.workers.dev/')) {
+          if (
+            reqUrl.includes(
+              encodeURIComponent('https://private-cdn.example/member.xml'),
+            )
+          ) {
+            return new Response('Forbidden', { status: 403 });
+          }
+          return new Response(
+            '<?xml version="1.0"?><rss version="2.0"><channel><title>Proxied Public Feed</title><item><guid>p1</guid><title>Post</title><link>https://public-cdn.example/p1</link></item></channel></rss>',
+            { status: 200, headers: { 'content-type': 'application/rss+xml' } },
+          );
+        }
+        return new Response('Not found', { status: 404 });
+      },
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const { discoverAndValidateFeedSource } =
+        await import('./feed-management');
+
+      const loginBounceDiscovery = await discoverAndValidateFeedSource({
+        url: 'https://legacy-member.example/feed.xml',
+        cookie: 'member_sid=active-token',
+      });
+      expect(loginBounceDiscovery).toMatchObject({
+        ok: false,
+        error:
+          'Feed permanently redirects to a new origin (https://new-member.example/feed.xml); enter that URL directly to authorize credentials for the new origin.',
+      });
+
+      observedRequests.length = 0;
+      const candidate403Discovery = await discoverAndValidateFeedSource({
+        url: 'https://portal.example/home',
+        cookie: 'member_sid=active-token',
+        proxyBaseUrl: 'https://proxy.example.workers.dev',
+      });
+      expect(candidate403Discovery).toMatchObject({
+        ok: false,
+        error:
+          'Advertised feed requires reauthorization on a new origin (https://private-cdn.example/member.xml); enter that URL directly to authorize credentials for the new origin.',
+      });
+      // Proxy fallback was attempted for the cross-origin candidate with zero credentials
+      expect(
+        observedRequests.some(
+          (req) =>
+            req.url.startsWith('https://proxy.example.workers.dev/') &&
+            req.cookie === null &&
+            req.authorization === null,
+        ),
+      ).toBe(true);
+      expect(
+        observedRequests.some(
+          (req) =>
+            req.url.startsWith('https://proxy.example.workers.dev/') &&
+            (req.cookie !== null || req.authorization !== null),
+        ),
+      ).toBe(false);
+
+      observedRequests.length = 0;
+      const candidateProxySuccess = await discoverAndValidateFeedSource({
+        url: 'https://portal-proxy.example/home',
+        cookie: 'member_sid=active-token',
+        proxyBaseUrl: 'https://proxy.example.workers.dev',
+      });
+      expect(candidateProxySuccess).toMatchObject({
+        ok: true,
+        normalizedUrl: 'https://public-cdn.example/feed.xml',
+        useProxy: true,
+        autoEnabledProxy: true,
+      });
+      expect(
+        observedRequests.some(
+          (req) =>
+            req.url.startsWith('https://proxy.example.workers.dev/') &&
+            req.cookie === null &&
+            req.authorization === null,
+        ),
+      ).toBe(true);
+    } finally {
+      dnsSpy.mockRestore();
+      vi.unstubAllGlobals();
+    }
   });
 
   it('clears only unread unsaved unhidden stories while keeping already-read stories in history and read search', async () => {
