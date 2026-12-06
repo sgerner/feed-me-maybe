@@ -16,6 +16,7 @@ export type QuickJumpFeedInput = {
   id: string;
   title?: string | null;
   category?: string | null;
+  enabled?: boolean | number | null;
   unread_count?: number | null;
   icon_url?: string | null;
 };
@@ -37,6 +38,8 @@ export type QuickJumpItem = {
   badge?: string;
   href: string;
   keywords: string[];
+  paused?: boolean;
+  unreadCount?: number;
 };
 
 const VIEW_DEFINITIONS: ReadonlyArray<{
@@ -118,6 +121,25 @@ function buildSavedSearchHref(search: {
   return buildPinnedSearchHref(search);
 }
 
+function isQuickJumpFeedEnabled(feed: QuickJumpFeedInput): boolean {
+  return feed.enabled === undefined || feed.enabled === null
+    ? true
+    : Boolean(feed.enabled);
+}
+
+const KIND_PRIORITY: Record<QuickJumpKind, number> = {
+  category: 0,
+  search: 1,
+  view: 2,
+  feed: 3,
+};
+
+function quickJumpItemTier(item: QuickJumpItem): number {
+  if (item.paused) return 2;
+  if ((item.unreadCount ?? 0) > 0) return 0;
+  return 1;
+}
+
 export function buildQuickJumpItems(options: {
   feeds: readonly QuickJumpFeedInput[];
   feedCategories?: readonly string[];
@@ -150,34 +172,53 @@ export function buildQuickJumpItems(options: {
       feedCount: 0,
       unreadCount: 0,
     };
-    stats.feedCount += 1;
-    stats.unreadCount += Math.max(0, Number(feed.unread_count || 0));
+    if (isQuickJumpFeedEnabled(feed)) {
+      stats.feedCount += 1;
+      stats.unreadCount += Math.max(0, Number(feed.unread_count || 0));
+    }
     categoryStats.set(category, stats);
   }
 
   const categoryItems: QuickJumpItem[] = Array.from(categoryStats.entries())
     .sort(([left], [right]) => left.localeCompare(right))
-    .map(([category, stats]) => ({
-      id: `category:${category}`,
-      kind: 'category',
-      label: category,
-      subtitle:
-        stats.feedCount > 0
-          ? `Category · ${stats.feedCount} ${stats.feedCount === 1 ? 'feed' : 'feeds'}`
-          : 'Category · Paused feeds',
-      badge: `${stats.unreadCount} unread`,
-      href: buildCategoryStreamHref(category, preferUnreadCategory, activeSort),
-      keywords: ['category', 'folder', category.toLowerCase()],
-    }));
+    .map(([category, stats]) => {
+      const paused = stats.feedCount === 0;
+      return {
+        id: `category:${category}`,
+        kind: 'category',
+        label: category,
+        subtitle: paused
+          ? 'Category · Paused feeds'
+          : `Category · ${stats.feedCount} ${stats.feedCount === 1 ? 'feed' : 'feeds'}`,
+        badge: `${stats.unreadCount} unread`,
+        href: buildCategoryStreamHref(
+          category,
+          preferUnreadCategory,
+          activeSort,
+        ),
+        keywords: [
+          'category',
+          'folder',
+          category.toLowerCase(),
+          ...(paused ? ['paused'] : []),
+        ],
+        paused,
+        unreadCount: stats.unreadCount,
+      };
+    });
 
   const searchItems: QuickJumpItem[] = savedSearches.map((search) => {
     const readOnly = isReadOnlySearchQuery(search.query);
+    const unreadCount =
+      !readOnly && typeof search.unreadCount === 'number'
+        ? Math.max(0, search.unreadCount)
+        : 0;
     const badge = readOnly
       ? typeof search.totalCount === 'number'
         ? `${Math.max(0, search.totalCount)} read`
         : undefined
       : typeof search.unreadCount === 'number'
-        ? `${Math.max(0, search.unreadCount)} unread`
+        ? `${unreadCount} unread`
         : undefined;
     return {
       id: `search:${search.id}`,
@@ -187,6 +228,8 @@ export function buildQuickJumpItems(options: {
       badge,
       href: buildSavedSearchHref(search),
       keywords: ['saved search', 'search', search.query.toLowerCase()],
+      paused: false,
+      unreadCount,
     };
   });
 
@@ -197,6 +240,8 @@ export function buildQuickJumpItems(options: {
     subtitle: view.subtitle,
     href: withPreservedArticleSort(view.href, currentUrl),
     keywords: ['view', 'page', ...view.keywords],
+    paused: false,
+    unreadCount: 0,
   }));
 
   const feedItems: QuickJumpItem[] = [...feeds]
@@ -208,13 +253,18 @@ export function buildQuickJumpItems(options: {
     .map((feed) => {
       const title = feed.title?.trim() || 'Untitled';
       const category = normalizeCategory(feed.category);
-      const unread = Math.max(0, Number(feed.unread_count || 0));
+      const enabled = isQuickJumpFeedEnabled(feed);
+      const unread = enabled ? Math.max(0, Number(feed.unread_count || 0)) : 0;
       return {
         id: `feed:${feed.id}`,
         kind: 'feed',
         label: title,
         subtitle: category ? `Feed · ${category}` : 'Feed · Unsorted',
-        badge: unread > 0 ? `${unread} unread` : '0 unread',
+        badge: !enabled
+          ? 'Paused'
+          : unread > 0
+            ? `${unread} unread`
+            : '0 unread',
         href: withPreservedArticleSort(
           `/feeds/${encodeURIComponent(feed.id)}`,
           currentUrl,
@@ -223,11 +273,28 @@ export function buildQuickJumpItems(options: {
           'feed',
           'source',
           ...(category ? [category.toLowerCase()] : ['unsorted']),
+          ...(!enabled ? ['paused'] : []),
         ],
+        paused: !enabled,
+        unreadCount: unread,
       };
     });
 
-  return [...categoryItems, ...searchItems, ...viewItems, ...feedItems];
+  const combined = [
+    ...categoryItems,
+    ...searchItems,
+    ...viewItems,
+    ...feedItems,
+  ];
+  return combined
+    .map((item, index) => ({ item, index }))
+    .sort(
+      (left, right) =>
+        quickJumpItemTier(left.item) - quickJumpItemTier(right.item) ||
+        KIND_PRIORITY[left.item.kind] - KIND_PRIORITY[right.item.kind] ||
+        left.index - right.index,
+    )
+    .map((entry) => entry.item);
 }
 
 function scoreQuickJumpItem(item: QuickJumpItem, needle: string): number {
@@ -258,13 +325,6 @@ function scoreQuickJumpItem(item: QuickJumpItem, needle: string): number {
   return 0;
 }
 
-const KIND_PRIORITY: Record<QuickJumpKind, number> = {
-  category: 0,
-  search: 1,
-  view: 2,
-  feed: 3,
-};
-
 export function filterQuickJumpItems(
   items: readonly QuickJumpItem[],
   rawQuery: string,
@@ -285,6 +345,7 @@ export function filterQuickJumpItems(
   scored.sort(
     (left, right) =>
       right.score - left.score ||
+      quickJumpItemTier(left.item) - quickJumpItemTier(right.item) ||
       KIND_PRIORITY[left.item.kind] - KIND_PRIORITY[right.item.kind] ||
       left.item.label.localeCompare(right.item.label),
   );

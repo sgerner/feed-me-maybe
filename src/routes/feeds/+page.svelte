@@ -1414,7 +1414,7 @@
       <label class="relative block w-full md:w-72">
         <span class="sr-only">Search feeds</span>
         <svg
-          class="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-surface-300"
+          class="glass-input-icon pointer-events-none absolute left-3 top-1/2 z-10 -translate-y-1/2 text-surface-300"
           xmlns="http://www.w3.org/2000/svg"
           width="17"
           height="17"

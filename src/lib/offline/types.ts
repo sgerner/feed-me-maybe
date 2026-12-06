@@ -118,6 +118,7 @@ export interface CachedLayoutFeedItem {
   icon_url: string | null;
   category: string | null;
   unread_count: number;
+  enabled?: boolean | number;
 }
 
 export interface CachedLayoutFeedSummary {

@@ -392,7 +392,10 @@
       return categories.includes(categoryFilter) ? 1 : 0;
     }
     return activeFeeds.filter(
-      (feed: { category?: string | null }) =>
+      (feed: { category?: string | null; enabled?: boolean | number | null }) =>
+        (feed.enabled === undefined ||
+          feed.enabled === null ||
+          Boolean(feed.enabled)) &&
         normalizeCategory(feed.category) === categoryFilter,
     ).length;
   });

@@ -260,6 +260,7 @@
         title?: unknown;
         url?: unknown;
         category?: unknown;
+        enabled?: unknown;
       }>
     )
       .filter(
@@ -270,7 +271,14 @@
           title?: unknown;
           url?: unknown;
           category?: unknown;
-        } => typeof feed?.id === 'string' && feed.id.trim().length > 0,
+          enabled?: unknown;
+        } =>
+          typeof feed?.id === 'string' &&
+          feed.id.trim().length > 0 &&
+          (feed.enabled === undefined ||
+            feed.enabled === null ||
+            Boolean(feed.enabled) ||
+            feed.id.trim() === selectedFeedId),
       )
       .map((feed) => ({
         id: feed.id.trim(),
