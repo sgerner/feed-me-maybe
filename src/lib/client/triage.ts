@@ -487,8 +487,20 @@ export function triageActionLabel(action: TriageAction): string {
   return ACTION_LABELS[action];
 }
 
+export const OFFLINE_SYNC_RECONCILED_EVENT =
+  'feed-me-maybe:offline-sync-reconciled';
+
 export function invalidateReaderCounts(): void {
   void invalidate('app:reader-counts');
+}
+
+export function dispatchOfflineSyncReconciled(scope: string): void {
+  if (typeof window === 'undefined') return;
+  window.dispatchEvent(
+    new CustomEvent<{ scope: string }>(OFFLINE_SYNC_RECONCILED_EVENT, {
+      detail: { scope },
+    }),
+  );
 }
 
 export async function executeArticleTriage(options: {

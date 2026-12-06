@@ -52,7 +52,8 @@ describe('/saved load and GET /api/articles?saved=1 pagination', () => {
       serverStateAt: number;
     };
 
-    expect(registeredDeps).toContain('app:reader-counts');
+    expect(registeredDeps).not.toContain('app:reader-counts');
+    expect(registeredDeps).toEqual([]);
     expect(empty.articles).toEqual([]);
     expect(empty.page).toBe(1);
     expect(empty.totalPages).toBe(1);

@@ -190,7 +190,6 @@ export const POST: RequestHandler = async ({ request, locals }) => {
         : undefined);
     const stateAnchorPresent = readStateAnchorPresent(clientAnchor);
     const preSnapshot = readStateSnapshot();
-    const previousServerStateAt = readServerStateWatermark();
     try {
       const result = applyArticleState({
         articleIds: [articleId],
@@ -207,8 +206,12 @@ export const POST: RequestHandler = async ({ request, locals }) => {
           ? { visibleArticleIds }
           : {}),
       });
-      const postSnapshot = readStateSnapshot();
-      const serverStateAt = readServerStateWatermark();
+      const postSnapshot = result.idempotent
+        ? preSnapshot
+        : readStateSnapshot();
+      const previousServerStateAt =
+        result.previousServerStateAt ?? readServerStateWatermark();
+      const serverStateAt = result.serverStateAt ?? readServerStateWatermark();
       const after = result.changes?.[0]?.after;
       return Response.json({
         success: true,

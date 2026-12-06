@@ -1949,6 +1949,38 @@ const migrations: Migration[] = [
     },
   },
   {
+    version: 24,
+    name: 'state_watermark_indexes',
+    apply: (db) => {
+      const savedTs =
+        '(CASE WHEN saved_at IS NOT NULL THEN saved_at ELSE 0 END)';
+      const savedFallbackTs =
+        '(CASE WHEN saved = 1 THEN CASE WHEN saved_at IS NOT NULL THEN saved_at WHEN created_at IS NOT NULL THEN created_at WHEN fetched_at IS NOT NULL THEN fetched_at ELSE 0 END ELSE 0 END)';
+      const rejectedTs =
+        '(CASE WHEN rejected_at IS NOT NULL THEN rejected_at ELSE 0 END)';
+      const unclearedReadTs =
+        '(CASE WHEN cleared_at IS NULL AND read_at IS NOT NULL THEN read_at ELSE 0 END)';
+      const maxSavedPair = `(CASE WHEN ${savedTs} >= ${savedFallbackTs} THEN ${savedTs} ELSE ${savedFallbackTs} END)`;
+      const maxReadRejectPair = `(CASE WHEN ${rejectedTs} >= ${unclearedReadTs} THEN ${rejectedTs} ELSE ${unclearedReadTs} END)`;
+      const articleStateWatermarkExpr = `CASE WHEN ${maxSavedPair} >= ${maxReadRejectPair} THEN ${maxSavedPair} ELSE ${maxReadRejectPair} END`;
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_article_state_history_watermark
+          ON article_state_history (
+            CASE WHEN (CASE WHEN undone_at IS NOT NULL THEN undone_at ELSE 0 END) > (CASE WHEN created_at IS NOT NULL THEN created_at ELSE 0 END)
+                 THEN (CASE WHEN undone_at IS NOT NULL THEN undone_at ELSE 0 END)
+                 ELSE (CASE WHEN created_at IS NOT NULL THEN created_at ELSE 0 END)
+            END DESC
+          );
+        CREATE INDEX IF NOT EXISTS idx_user_interactions_manual_watermark
+          ON user_interactions (timestamp DESC)
+          WHERE CASE WHEN json_valid(metadata) = 1 AND (metadata ->> '$.auto') IS NOT NULL THEN (metadata ->> '$.auto') ELSE 0 END = 0;
+        CREATE INDEX IF NOT EXISTS idx_articles_state_watermark
+          ON articles (${articleStateWatermarkExpr} DESC)
+          WHERE saved = 1 OR saved_at IS NOT NULL OR rejected_at IS NOT NULL OR (cleared_at IS NULL AND read_at IS NOT NULL);
+      `);
+    },
+  },
+  {
     version: 156,
     name: 'webhooks_presets_and_durable_deliveries',
     apply: (db) => {
@@ -2284,6 +2316,44 @@ export function initializeDatabase(): void {
   ).run();
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_articles_feed_recovery_uncleared_order ON articles (feed_id, COALESCE(hidden_at, rejected_at, fetched_at) DESC, id DESC) WHERE cleared_at IS NULL AND (hidden = 1 OR rejected = 1 OR thumbs_down = 1)',
+  ).run();
+  const savedWatermarkTs =
+    '(CASE WHEN saved_at IS NOT NULL THEN saved_at ELSE 0 END)';
+  const savedFallbackWatermarkTs =
+    '(CASE WHEN saved = 1 THEN CASE WHEN saved_at IS NOT NULL THEN saved_at WHEN created_at IS NOT NULL THEN created_at WHEN fetched_at IS NOT NULL THEN fetched_at ELSE 0 END ELSE 0 END)';
+  const rejectedWatermarkTs =
+    '(CASE WHEN rejected_at IS NOT NULL THEN rejected_at ELSE 0 END)';
+  const unclearedReadWatermarkTs =
+    '(CASE WHEN cleared_at IS NULL AND read_at IS NOT NULL THEN read_at ELSE 0 END)';
+  const maxSavedWatermarkPair = `(CASE WHEN ${savedWatermarkTs} >= ${savedFallbackWatermarkTs} THEN ${savedWatermarkTs} ELSE ${savedFallbackWatermarkTs} END)`;
+  const maxReadRejectWatermarkPair = `(CASE WHEN ${rejectedWatermarkTs} >= ${unclearedReadWatermarkTs} THEN ${rejectedWatermarkTs} ELSE ${unclearedReadWatermarkTs} END)`;
+  const articleStateWatermarkExpr = `CASE WHEN ${maxSavedWatermarkPair} >= ${maxReadRejectWatermarkPair} THEN ${maxSavedWatermarkPair} ELSE ${maxReadRejectWatermarkPair} END`;
+  db.prepare(
+    `CREATE INDEX IF NOT EXISTS idx_article_state_history_watermark
+      ON article_state_history (
+        CASE WHEN (CASE WHEN undone_at IS NOT NULL THEN undone_at ELSE 0 END) > (CASE WHEN created_at IS NOT NULL THEN created_at ELSE 0 END)
+             THEN (CASE WHEN undone_at IS NOT NULL THEN undone_at ELSE 0 END)
+             ELSE (CASE WHEN created_at IS NOT NULL THEN created_at ELSE 0 END)
+        END DESC
+      )`,
+  ).run();
+  db.prepare(
+    `CREATE INDEX IF NOT EXISTS idx_user_interactions_manual_watermark
+      ON user_interactions (timestamp DESC)
+      WHERE CASE WHEN json_valid(metadata) = 1 AND (metadata ->> '$.auto') IS NOT NULL THEN (metadata ->> '$.auto') ELSE 0 END = 0`,
+  ).run();
+  const existingArticleWatermarkIndex = db
+    .prepare(
+      "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_articles_state_watermark'",
+    )
+    .get() as { sql: string | null } | undefined;
+  if (existingArticleWatermarkIndex?.sql?.includes('updated_at')) {
+    db.prepare('DROP INDEX IF EXISTS idx_articles_state_watermark').run();
+  }
+  db.prepare(
+    `CREATE INDEX IF NOT EXISTS idx_articles_state_watermark
+      ON articles (${articleStateWatermarkExpr} DESC)
+      WHERE saved = 1 OR saved_at IS NOT NULL OR rejected_at IS NOT NULL OR (cleared_at IS NULL AND read_at IS NOT NULL)`,
   ).run();
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_pref_type_label ON user_preference_memory(type, label)',
