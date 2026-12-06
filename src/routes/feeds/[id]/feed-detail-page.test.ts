@@ -314,6 +314,9 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
     const focusTrapModuleUrl = pathToFileURL(
       path.join(repoRoot, 'src/lib/utils/focus-trap.ts'),
     ).href;
+    const articleCardUiModuleUrl = pathToFileURL(
+      path.join(repoRoot, 'src/lib/utils/article-card-ui.ts'),
+    ).href;
 
     svelteClient = (await import(svelteClientUrl)) as typeof import('svelte');
     tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'feed-detail-test-'));
@@ -440,6 +443,10 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
           `from ${JSON.stringify(focusTrapModuleUrl)}`,
         )
         .replace(
+          /from\s+['"]#lib\/utils\/article-card-ui\.ts['"]/g,
+          `from ${JSON.stringify(articleCardUiModuleUrl)}`,
+        )
+        .replace(
           /from\s+['"]#lib\/utils\/keyboard-shortcuts\.ts['"]/g,
           `from ${JSON.stringify(stubsUrl)}`,
         )
@@ -508,7 +515,7 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
       'ToggleButton.mjs',
     );
     const stubArticleListUrl = await compileSourceToMjs(
-      `<script lang="ts">let { articles = $bindable([]) } = $props();</script><div data-testid="article-list-stub">{articles.length}</div>`,
+      `<script lang="ts">let { articles = $bindable([]) } = $props();</script><div data-testid="article-list-stub">{articles.length}</div><button type="button" data-testid="append-page-stub" onclick={() => { articles = [...articles, { id: 'extra-' + articles.length, title: 'Extra', url: 'https://alpha.example.com/' + articles.length }]; }}>Append</button>`,
       path.join(tempDir, 'ArticleListStub.svelte'),
       'ArticleListStub.mjs',
     );
@@ -635,7 +642,7 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
     svelteClient.flushSync();
   }
 
-  it('disables Refresh feed and PullToRefresh when paused, refreshes UI on failed sync, and preserves filters when resetting page > 1', async () => {
+  it('disables Refresh feed and PullToRefresh when paused, preserves multi-page articles on failed/skipped/canceled syncs, and refreshes or resets page > 1 only on completed sync', async () => {
     // 1. Paused feed disables manual sync button and blocks pull-to-refresh gesture
     const target = mountFeedDetail({
       feed: { enabled: 0 },
@@ -669,16 +676,22 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
 
     expect(mocks.syncFeed).not.toHaveBeenCalled();
 
-    // 2. Enabled feed: failed sync calls refreshAll() and announces failure
+    // 2. Enabled feed with multiple infinite-scroll pages loaded: failed, skipped, and canceled syncs keep loaded articles without calling refreshAll() or goto()
     await svelteClient.unmount(mountedInstance!);
     mountedInstance = null;
     target.innerHTML = '';
 
-    mocks.syncFeed.mockResolvedValueOnce('failed');
     mocks.pageStore.url = new URL(
       'http://localhost/feeds/feed-1?page=3&unread=1&sort=newest&showHidden=1',
     );
     mountFeedDetail({
+      articles: [
+        {
+          id: 'art-1',
+          title: 'Page 1 Item',
+          url: 'https://alpha.example.com/1',
+        },
+      ],
       page: 3,
       totalPages: 4,
       unreadOnly: true,
@@ -687,16 +700,35 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
       feed: { enabled: 1 },
     });
 
+    const appendPageBtn = target.querySelector(
+      '[data-testid="append-page-stub"]',
+    ) as HTMLButtonElement;
+    appendPageBtn.click();
+    await flushUi();
+    const listStub = target.querySelector(
+      '[data-testid="article-list-stub"]',
+    ) as HTMLElement;
+    expect(listStub.textContent).toBe('2');
+
     const enabledRefreshBtn = findButtonByText(target, 'Refresh feed');
     expect(enabledRefreshBtn.getAttribute('aria-disabled')).toBe('false');
-    enabledRefreshBtn.click();
-    await flushUi();
-
-    expect(mocks.syncFeed).toHaveBeenCalledWith('feed-1');
-    expect(mocks.refreshAll).toHaveBeenCalledTimes(1);
-    expect(mocks.goto).not.toHaveBeenCalled();
     const liveStatus = target.querySelector('[role="status"]');
-    expect(liveStatus?.textContent?.trim()).toBe('Feed sync failed.');
+
+    for (const [outcome, expectedAnnouncement] of [
+      ['failed', 'Feed sync failed.'],
+      ['skipped', 'Feed sync skipped because this feed is paused.'],
+      ['canceled', 'Feed sync canceled.'],
+    ] as const) {
+      mocks.syncFeed.mockResolvedValueOnce(outcome);
+      enabledRefreshBtn.click();
+      await flushUi();
+
+      expect(mocks.syncFeed).toHaveBeenLastCalledWith('feed-1');
+      expect(mocks.refreshAll).not.toHaveBeenCalled();
+      expect(mocks.goto).not.toHaveBeenCalled();
+      expect(listStub.textContent).toBe('2');
+      expect(liveStatus?.textContent?.trim()).toBe(expectedAnnouncement);
+    }
 
     // 3. Completed sync on page > 1 navigates to page 1 while keeping ?unread=1, ?sort=newest, and ?showHidden=1
     mocks.syncFeed.mockResolvedValueOnce('completed');
@@ -707,7 +739,28 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
       '/feeds/feed-1?unread=1&sort=newest&showHidden=1',
       { replace: false },
     );
+    expect(mocks.refreshAll).not.toHaveBeenCalled();
     expect(liveStatus?.textContent?.trim()).toBe('Feed sync finished.');
+
+    // 4. Completed sync on page 1 calls refreshAll()
+    await svelteClient.unmount(mountedInstance!);
+    mountedInstance = null;
+    target.innerHTML = '';
+    mocks.goto.mockClear();
+    mocks.refreshAll.mockClear();
+    mocks.pageStore.url = new URL('http://localhost/feeds/feed-1');
+    mountFeedDetail({
+      page: 1,
+      totalPages: 2,
+      feed: { enabled: 1 },
+    });
+
+    mocks.syncFeed.mockResolvedValueOnce('completed');
+    findButtonByText(target, 'Refresh feed').click();
+    await flushUi();
+
+    expect(mocks.refreshAll).toHaveBeenCalledTimes(1);
+    expect(mocks.goto).not.toHaveBeenCalled();
   });
 
   it('opens accessible alertdialogs for Delete Feed and Clear Items, warns on saved bookmarks, formats clear counts, and isolates refreshAll errors', async () => {

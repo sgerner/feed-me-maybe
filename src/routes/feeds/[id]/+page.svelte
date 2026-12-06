@@ -626,14 +626,9 @@
       }
       shouldRestoreRefreshFocus = focusGuard.shouldRestore();
       syncStatusAnnouncement = getFeedSyncAnnouncement(result);
-      if (
-        result === 'completed' ||
-        result === 'failed' ||
-        result === 'skipped' ||
-        result === 'canceled'
-      ) {
+      if (result === 'completed') {
         try {
-          if (result === 'completed' && pageData.page > 1) {
+          if (pageData.page > 1) {
             const targetHref = buildFeedFirstPageHref(pageData.feedId, {
               unreadOnly: pageData.unreadOnly,
               sort: pageData.sort,
