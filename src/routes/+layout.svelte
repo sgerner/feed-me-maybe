@@ -166,8 +166,9 @@
     data,
   }: {
     children: LayoutProps['children'];
-    data: Omit<LayoutProps['data'], 'savedSearches'> & {
+    data: Omit<LayoutProps['data'], 'savedSearches' | 'setupComplete'> & {
       savedSearches?: LayoutProps['data']['savedSearches'];
+      setupComplete?: LayoutProps['data']['setupComplete'];
     };
   } = $props();
   const toasts = getToasts();
@@ -182,7 +183,11 @@
     page.url.pathname === '/login' || page.url.pathname.startsWith('/login/'),
   );
   const showAppShell = $derived(
-    isSignedInShellActive(effectiveSessionId, page.url.pathname),
+    isSignedInShellActive(
+      effectiveSessionId,
+      page.url.pathname,
+      data.setupComplete,
+    ),
   );
   const userId = $derived(String(data.userId || 'admin'));
   const isFallbackLayout = $derived(hasSyntheticOfflineFallback(data));
@@ -1258,6 +1263,7 @@
       enabled: !import.meta.env.DEV,
       sessionId: effectiveSessionId,
       pathname: page.url.pathname,
+      setupComplete: data.setupComplete,
     }),
   );
 
@@ -1511,6 +1517,16 @@
   $effect(() => {
     if (!showAppShell) {
       shortcutDispatcher.reset();
+      showAddFeedModal = false;
+      addFeedBusy = false;
+      showQuickJump = false;
+      showShortcuts = false;
+      sidebarOpen = false;
+      cachedArticle = null;
+      cachedReaderOrigin = null;
+      if (cachedReader?.open) {
+        cachedReader.close();
+      }
       return;
     }
 
@@ -1657,7 +1673,8 @@
 
   // Real-time updates via SSE
   $effect(() => {
-    if (!showAppShell || syncNeedsSignIn) return;
+    const setupReady = data.setupComplete !== false;
+    if (!showAppShell || !setupReady || syncNeedsSignIn) return;
 
     type NetworkInformation = { saveData?: boolean };
     type NavigatorWithConnection = Navigator & {
@@ -1669,6 +1686,7 @@
     let probeController: AbortController | null = null;
     let reconnectAttempt = 0;
     let authBlocked = false;
+    let setupBlocked = false;
     let disposed = false;
     const reconnectBaseMs = 5000;
     const reconnectMaxMs = 60_000;
@@ -1678,6 +1696,7 @@
       const connection = (navigator as NavigatorWithConnection).connection;
       return (
         !authBlocked &&
+        !setupBlocked &&
         document.visibilityState === 'visible' &&
         navigator.onLine !== false &&
         connection?.saveData !== true
@@ -1751,6 +1770,12 @@
               'warning',
             );
           }
+          return;
+        }
+
+        if (res.status === 409) {
+          setupBlocked = true;
+          closeConnection();
           return;
         }
       } catch {
