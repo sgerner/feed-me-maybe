@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { getContext, onDestroy, tick, untrack } from 'svelte';
+  import { getContext, onDestroy, tick, untrack, type Snippet } from 'svelte';
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import PullToRefresh from '#lib/components/PullToRefresh.svelte';
   import ArticleList from '#lib/components/ArticleList.svelte';
@@ -1452,6 +1452,184 @@
   <title>{feed.title || 'Feed'} · Feed Me Maybe</title>
 </svelte:head>
 
+{#snippet guardedSelect(
+  className: string,
+  inactive: boolean,
+  getValue: () => string,
+  setValue: (next: string) => void,
+  options: Snippet,
+  onchange?: () => void,
+)}
+  <select
+    class={className}
+    bind:value={getValue, setValue}
+    {onchange}
+    aria-disabled={inactive ? 'true' : undefined}
+    onmousedown={(event) => guardAriaDisabledClick(event, inactive)}
+    onclick={(event) => guardAriaDisabledClick(event, inactive)}
+    onkeydown={(event) =>
+      guardAriaDisabledKeydown(event, inactive, {
+        keys: SELECT_ACTIVATION_KEYS,
+      })}
+  >
+    {@render options()}
+  </select>
+{/snippet}
+
+{#snippet openModeOptions()}
+  <option value="">Use Global Default</option>
+  {#each ARTICLE_OPEN_MODES as option (option.value)}
+    <option value={option.value}>{option.label}</option>
+  {/each}
+{/snippet}
+
+{#snippet sampleArticleOptions()}
+  {#each articles as sample (sample.id)}
+    <option value={sample.id}>
+      {sample.title || sample.url}
+    </option>
+  {/each}
+{/snippet}
+
+{#snippet sampleArticlePicker(
+  selectClass: string,
+  inactive: boolean,
+  onchange?: () => void,
+)}
+  {@render guardedSelect(
+    selectClass,
+    inactive,
+    () => selectedPreviewArticleId,
+    (next) => (selectedPreviewArticleId = next),
+    sampleArticleOptions,
+    onchange,
+  )}
+{/snippet}
+
+{#snippet guardedCheckbox(
+  label: string,
+  getChecked: () => boolean,
+  setChecked: (next: boolean) => void,
+  wrapperClass = 'flex items-center gap-3',
+  disabled = false,
+)}
+  <label class={wrapperClass}>
+    <input
+      type="checkbox"
+      bind:checked={getChecked, setChecked}
+      class="checkbox"
+      {disabled}
+      aria-disabled={!disabled && saving ? 'true' : undefined}
+      onclick={(event) => {
+        if (!disabled) guardAriaDisabledClick(event, saving);
+      }}
+      onkeydown={(event) => {
+        if (!disabled) guardAriaDisabledKeydown(event, saving);
+      }}
+    />
+    <span class="text-sm">{label}</span>
+  </label>
+{/snippet}
+
+{#snippet secretField(
+  field: 'auth_password' | 'cookie_header',
+  inputId: string,
+  label: string,
+  noun: 'password' | 'cookie',
+  nounTitle: 'Password' | 'Cookie',
+  maxlength: number,
+  autocomplete: 'new-password' | 'off',
+  emptyPlaceholder: string,
+  hasSaved: boolean | undefined,
+  unreadable: boolean | undefined,
+  clearing: boolean,
+  setClearing: (next: boolean) => void,
+  getValue: () => string,
+  setValue: (next: string) => void,
+)}
+  <div class="label block">
+    <div class="mb-1 flex flex-wrap items-center justify-between gap-2">
+      <label for={inputId} class="text-sm font-medium">
+        {label}
+      </label>
+      {#if hasSaved || unreadable}
+        <div class="flex items-center gap-2">
+          {#if clearing}
+            <span
+              class="rounded-sm px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider"
+              style="background: color-mix(in oklch, var(--color-warning-500) 15%, transparent); color: var(--color-warning-300);"
+            >
+              Will clear on save
+            </span>
+            <button
+              type="button"
+              class="text-xs font-medium text-primary-300 underline underline-offset-2 hover:text-primary-200"
+              aria-disabled={saving}
+              onclick={(event) => {
+                if (guardAriaDisabledClick(event, saving)) return;
+                setClearing(false);
+              }}
+              onkeydown={(event) => guardAriaDisabledKeydown(event, saving)}
+            >
+              {unreadable ? 'Undo clear' : 'Keep saved'}
+            </button>
+          {:else}
+            <span
+              class="rounded-sm px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider"
+              style={unreadable
+                ? 'background: color-mix(in oklch, var(--color-warning-500) 15%, transparent); color: var(--color-warning-300);'
+                : 'background: color-mix(in oklch, var(--color-success-500) 15%, transparent); color: var(--color-success-300);'}
+            >
+              {unreadable ? `${nounTitle} unreadable` : 'Saved ••••••••'}
+            </span>
+            <button
+              type="button"
+              class="text-xs font-medium text-error-300 underline underline-offset-2 hover:text-error-200"
+              aria-disabled={saving}
+              onclick={(event) => {
+                if (guardAriaDisabledClick(event, saving)) return;
+                setClearing(true);
+                setValue('');
+              }}
+              onkeydown={(event) => guardAriaDisabledKeydown(event, saving)}
+            >
+              Clear {noun}
+            </button>
+          {/if}
+        </div>
+      {/if}
+    </div>
+    <input
+      id={inputId}
+      class="input glass-input"
+      type="password"
+      {maxlength}
+      {autocomplete}
+      bind:value={getValue, setValue}
+      oninput={(event) => {
+        if (event.currentTarget.value.length > 0) setClearing(false);
+        if (saveErrorField === field) {
+          saveError = '';
+          saveErrorField = null;
+        }
+      }}
+      placeholder={clearing
+        ? `${nounTitle} will be removed on save`
+        : unreadable
+          ? `Enter a new ${noun} to replace unreadable ${noun}`
+          : hasSaved
+            ? `Leave blank to keep saved ${noun}`
+            : emptyPlaceholder}
+      readonly={saving}
+      aria-disabled={saving ? 'true' : undefined}
+      aria-invalid={saveErrorField === field ? 'true' : undefined}
+      aria-describedby={saveErrorField === field && saveError
+        ? 'feed-settings-error'
+        : undefined}
+    />
+  </div>
+{/snippet}
+
 <PullToRefresh
   onSync={handleSync}
   {syncing}
@@ -2134,22 +2312,13 @@
         </datalist>
         <label class="label">
           <span class="mb-1 block text-sm font-medium">Open Mode Override</span>
-          <select
-            class="select glass-input"
-            bind:value={openMode}
-            aria-disabled={saving ? 'true' : undefined}
-            onmousedown={(event) => guardAriaDisabledClick(event, saving)}
-            onclick={(event) => guardAriaDisabledClick(event, saving)}
-            onkeydown={(event) =>
-              guardAriaDisabledKeydown(event, saving, {
-                keys: SELECT_ACTIVATION_KEYS,
-              })}
-          >
-            <option value="">Use Global Default</option>
-            {#each ARTICLE_OPEN_MODES as option (option.value)}
-              <option value={option.value}>{option.label}</option>
-            {/each}
-          </select>
+          {@render guardedSelect(
+            'select glass-input',
+            saving,
+            () => openMode,
+            (next) => (openMode = next),
+            openModeOptions,
+          )}
         </label>
         <label class="label">
           <span class="mb-1 block text-sm font-medium">
@@ -2179,40 +2348,20 @@
               : undefined}
           />
         </label>
-        <label class="flex items-center gap-3 pt-5">
-          <input
-            type="checkbox"
-            bind:checked={enabled}
-            class="checkbox"
-            aria-disabled={saving ? 'true' : undefined}
-            onclick={(event) => guardAriaDisabledClick(event, saving)}
-            onkeydown={(event) => guardAriaDisabledKeydown(event, saving)}
-          />
-          <span class="text-sm">Feed enabled</span>
-        </label>
+        {@render guardedCheckbox(
+          'Feed enabled',
+          () => enabled,
+          (next) => (enabled = next),
+          'flex items-center gap-3 pt-5',
+        )}
         <div class="flex flex-col gap-2 pt-5">
-          <label class="flex items-center gap-3">
-            <input
-              type="checkbox"
-              bind:checked={useProxy}
-              class="checkbox"
-              disabled={!pageData.proxyAvailable}
-              aria-disabled={pageData.proxyAvailable && saving
-                ? 'true'
-                : undefined}
-              onclick={(event) => {
-                if (pageData.proxyAvailable) {
-                  guardAriaDisabledClick(event, saving);
-                }
-              }}
-              onkeydown={(event) => {
-                if (pageData.proxyAvailable) {
-                  guardAriaDisabledKeydown(event, saving);
-                }
-              }}
-            />
-            <span class="text-sm">Fetch through proxy</span>
-          </label>
+          {@render guardedCheckbox(
+            'Fetch through proxy',
+            () => useProxy,
+            (next) => (useProxy = next),
+            'flex items-center gap-3',
+            !pageData.proxyAvailable,
+          )}
           {#if !pageData.proxyAvailable}
             <p class="text-xs" style="color: var(--color-surface-300);">
               Set <code>PROXY_BASE_URL</code> to enable proxy fetching for this feed.
@@ -2226,17 +2375,11 @@
           {/if}
         </div>
         <div class="flex flex-col gap-2 pt-5">
-          <label class="flex items-center gap-3">
-            <input
-              type="checkbox"
-              bind:checked={fetchFullText}
-              class="checkbox"
-              aria-disabled={saving ? 'true' : undefined}
-              onclick={(event) => guardAriaDisabledClick(event, saving)}
-              onkeydown={(event) => guardAriaDisabledKeydown(event, saving)}
-            />
-            <span class="text-sm">Fetch full text automatically</span>
-          </label>
+          {@render guardedCheckbox(
+            'Fetch full text automatically',
+            () => fetchFullText,
+            (next) => (fetchFullText = next),
+          )}
           <p class="text-xs" style="color: var(--color-surface-300);">
             Queue background publisher extraction for summary-only articles.
           </p>
@@ -2318,231 +2461,39 @@
               />
             </label>
 
-            <div class="label block">
-              <div
-                class="mb-1 flex flex-wrap items-center justify-between gap-2"
-              >
-                <label
-                  for="feed-settings-auth-password"
-                  class="text-sm font-medium"
-                >
-                  HTTP Basic Auth Password
-                </label>
-                {#if feed.has_auth_password || feed.auth_password_unreadable}
-                  <div class="flex items-center gap-2">
-                    {#if clearAuthPassword}
-                      <span
-                        class="rounded-sm px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider"
-                        style="background: color-mix(in oklch, var(--color-warning-500) 15%, transparent); color: var(--color-warning-300);"
-                      >
-                        Will clear on save
-                      </span>
-                      <button
-                        type="button"
-                        class="text-xs font-medium text-primary-300 underline underline-offset-2 hover:text-primary-200"
-                        aria-disabled={saving}
-                        onclick={(event) => {
-                          if (guardAriaDisabledClick(event, saving)) return;
-                          clearAuthPassword = false;
-                        }}
-                        onkeydown={(event) =>
-                          guardAriaDisabledKeydown(event, saving)}
-                      >
-                        {feed.auth_password_unreadable
-                          ? 'Undo clear'
-                          : 'Keep saved'}
-                      </button>
-                    {:else if feed.auth_password_unreadable}
-                      <span
-                        class="rounded-sm px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider"
-                        style="background: color-mix(in oklch, var(--color-warning-500) 15%, transparent); color: var(--color-warning-300);"
-                      >
-                        Password unreadable
-                      </span>
-                      <button
-                        type="button"
-                        class="text-xs font-medium text-error-300 underline underline-offset-2 hover:text-error-200"
-                        aria-disabled={saving}
-                        onclick={(event) => {
-                          if (guardAriaDisabledClick(event, saving)) return;
-                          clearAuthPassword = true;
-                          authPassword = '';
-                        }}
-                        onkeydown={(event) =>
-                          guardAriaDisabledKeydown(event, saving)}
-                      >
-                        Clear password
-                      </button>
-                    {:else}
-                      <span
-                        class="rounded-sm px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider"
-                        style="background: color-mix(in oklch, var(--color-success-500) 15%, transparent); color: var(--color-success-300);"
-                      >
-                        Saved ••••••••
-                      </span>
-                      <button
-                        type="button"
-                        class="text-xs font-medium text-error-300 underline underline-offset-2 hover:text-error-200"
-                        aria-disabled={saving}
-                        onclick={(event) => {
-                          if (guardAriaDisabledClick(event, saving)) return;
-                          clearAuthPassword = true;
-                          authPassword = '';
-                        }}
-                        onkeydown={(event) =>
-                          guardAriaDisabledKeydown(event, saving)}
-                      >
-                        Clear password
-                      </button>
-                    {/if}
-                  </div>
-                {/if}
-              </div>
-              <input
-                id="feed-settings-auth-password"
-                class="input glass-input"
-                type="password"
-                maxlength={512}
-                autocomplete="new-password"
-                bind:value={authPassword}
-                oninput={() => {
-                  if (authPassword.length > 0) clearAuthPassword = false;
-                  if (saveErrorField === 'auth_password') {
-                    saveError = '';
-                    saveErrorField = null;
-                  }
-                }}
-                placeholder={clearAuthPassword
-                  ? 'Password will be removed on save'
-                  : feed.auth_password_unreadable
-                    ? 'Enter a new password to replace unreadable password'
-                    : feed.has_auth_password
-                      ? 'Leave blank to keep saved password'
-                      : 'Optional password'}
-                readonly={saving}
-                aria-disabled={saving ? 'true' : undefined}
-                aria-invalid={saveErrorField === 'auth_password'
-                  ? 'true'
-                  : undefined}
-                aria-describedby={saveErrorField === 'auth_password' &&
-                saveError
-                  ? 'feed-settings-error'
-                  : undefined}
-              />
-            </div>
+            {@render secretField(
+              'auth_password',
+              'feed-settings-auth-password',
+              'HTTP Basic Auth Password',
+              'password',
+              'Password',
+              512,
+              'new-password',
+              'Optional password',
+              feed.has_auth_password,
+              feed.auth_password_unreadable,
+              clearAuthPassword,
+              (next) => (clearAuthPassword = next),
+              () => authPassword,
+              (next) => (authPassword = next),
+            )}
 
-            <div class="label block">
-              <div
-                class="mb-1 flex flex-wrap items-center justify-between gap-2"
-              >
-                <label
-                  for="feed-settings-cookie-header"
-                  class="text-sm font-medium"
-                >
-                  Cookie Header
-                </label>
-                {#if feed.has_cookie_header || feed.cookie_header_unreadable}
-                  <div class="flex items-center gap-2">
-                    {#if clearCookieHeader}
-                      <span
-                        class="rounded-sm px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider"
-                        style="background: color-mix(in oklch, var(--color-warning-500) 15%, transparent); color: var(--color-warning-300);"
-                      >
-                        Will clear on save
-                      </span>
-                      <button
-                        type="button"
-                        class="text-xs font-medium text-primary-300 underline underline-offset-2 hover:text-primary-200"
-                        aria-disabled={saving}
-                        onclick={(event) => {
-                          if (guardAriaDisabledClick(event, saving)) return;
-                          clearCookieHeader = false;
-                        }}
-                        onkeydown={(event) =>
-                          guardAriaDisabledKeydown(event, saving)}
-                      >
-                        {feed.cookie_header_unreadable
-                          ? 'Undo clear'
-                          : 'Keep saved'}
-                      </button>
-                    {:else if feed.cookie_header_unreadable}
-                      <span
-                        class="rounded-sm px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider"
-                        style="background: color-mix(in oklch, var(--color-warning-500) 15%, transparent); color: var(--color-warning-300);"
-                      >
-                        Cookie unreadable
-                      </span>
-                      <button
-                        type="button"
-                        class="text-xs font-medium text-error-300 underline underline-offset-2 hover:text-error-200"
-                        aria-disabled={saving}
-                        onclick={(event) => {
-                          if (guardAriaDisabledClick(event, saving)) return;
-                          clearCookieHeader = true;
-                          cookieHeader = '';
-                        }}
-                        onkeydown={(event) =>
-                          guardAriaDisabledKeydown(event, saving)}
-                      >
-                        Clear cookie
-                      </button>
-                    {:else}
-                      <span
-                        class="rounded-sm px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider"
-                        style="background: color-mix(in oklch, var(--color-success-500) 15%, transparent); color: var(--color-success-300);"
-                      >
-                        Saved ••••••••
-                      </span>
-                      <button
-                        type="button"
-                        class="text-xs font-medium text-error-300 underline underline-offset-2 hover:text-error-200"
-                        aria-disabled={saving}
-                        onclick={(event) => {
-                          if (guardAriaDisabledClick(event, saving)) return;
-                          clearCookieHeader = true;
-                          cookieHeader = '';
-                        }}
-                        onkeydown={(event) =>
-                          guardAriaDisabledKeydown(event, saving)}
-                      >
-                        Clear cookie
-                      </button>
-                    {/if}
-                  </div>
-                {/if}
-              </div>
-              <input
-                id="feed-settings-cookie-header"
-                class="input glass-input"
-                type="password"
-                maxlength={4096}
-                autocomplete="off"
-                bind:value={cookieHeader}
-                oninput={() => {
-                  if (cookieHeader.length > 0) clearCookieHeader = false;
-                  if (saveErrorField === 'cookie_header') {
-                    saveError = '';
-                    saveErrorField = null;
-                  }
-                }}
-                placeholder={clearCookieHeader
-                  ? 'Cookie will be removed on save'
-                  : feed.cookie_header_unreadable
-                    ? 'Enter a new cookie to replace unreadable cookie'
-                    : feed.has_cookie_header
-                      ? 'Leave blank to keep saved cookie'
-                      : 'e.g., session=...; tier=subscriber'}
-                readonly={saving}
-                aria-disabled={saving ? 'true' : undefined}
-                aria-invalid={saveErrorField === 'cookie_header'
-                  ? 'true'
-                  : undefined}
-                aria-describedby={saveErrorField === 'cookie_header' &&
-                saveError
-                  ? 'feed-settings-error'
-                  : undefined}
-              />
-            </div>
+            {@render secretField(
+              'cookie_header',
+              'feed-settings-cookie-header',
+              'Cookie Header',
+              'cookie',
+              'Cookie',
+              4096,
+              'off',
+              'e.g., session=...; tier=subscriber',
+              feed.has_cookie_header,
+              feed.cookie_header_unreadable,
+              clearCookieHeader,
+              (next) => (clearCookieHeader = next),
+              () => cookieHeader,
+              (next) => (cookieHeader = next),
+            )}
 
             <label class="label block">
               <span class="mb-1 block text-sm font-medium">
@@ -2616,23 +2567,10 @@
                 Sample article for selector preview
               </span>
               {#if articles.length > 0}
-                <select
-                  class="select glass-input text-sm"
-                  bind:value={selectedPreviewArticleId}
-                  aria-disabled={saving ? 'true' : undefined}
-                  onmousedown={(event) => guardAriaDisabledClick(event, saving)}
-                  onclick={(event) => guardAriaDisabledClick(event, saving)}
-                  onkeydown={(event) =>
-                    guardAriaDisabledKeydown(event, saving, {
-                      keys: SELECT_ACTIVATION_KEYS,
-                    })}
-                >
-                  {#each articles as sample (sample.id)}
-                    <option value={sample.id}>
-                      {sample.title || sample.url}
-                    </option>
-                  {/each}
-                </select>
+                {@render sampleArticlePicker(
+                  'select glass-input text-sm',
+                  saving,
+                )}
               {:else}
                 <p class="text-xs text-surface-300">
                   Uses the latest stored article in this feed without saving
@@ -2917,25 +2855,11 @@
             <span class="mb-1 block text-xs font-medium text-surface-200">
               Stored article
             </span>
-            <select
-              class="select glass-input text-xs"
-              bind:value={selectedPreviewArticleId}
-              onchange={() => void runSelectorPreview()}
-              aria-disabled={previewLoading ? 'true' : undefined}
-              onmousedown={(event) =>
-                guardAriaDisabledClick(event, previewLoading)}
-              onclick={(event) => guardAriaDisabledClick(event, previewLoading)}
-              onkeydown={(event) =>
-                guardAriaDisabledKeydown(event, previewLoading, {
-                  keys: SELECT_ACTIVATION_KEYS,
-                })}
-            >
-              {#each articles as sample (sample.id)}
-                <option value={sample.id}>
-                  {sample.title || sample.url}
-                </option>
-              {/each}
-            </select>
+            {@render sampleArticlePicker(
+              'select glass-input text-xs',
+              previewLoading,
+              () => void runSelectorPreview(),
+            )}
           </label>
         {/if}
 
