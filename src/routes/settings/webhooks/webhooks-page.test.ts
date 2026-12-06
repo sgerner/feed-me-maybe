@@ -886,18 +886,29 @@ describe('settings webhooks page disclosure and focus management', () => {
         name: 'Disabled Hook',
         url: 'https://example.com/hook',
         preset: 'json',
+        has_secret: 0,
+        secret_unreadable: false,
+        has_headers: 0,
+        headers_unreadable: false,
+        header_count: 0,
+        has_auth_header: false,
+        custom_header_names: [],
         enabled: false,
         events: ['article.saved'],
         failed_deliveries_count: 1,
         retryable_failed_count: 1,
         paused_deliveries_count: 1,
         deliveries: [],
+        last_error: null,
+        last_error_at: null,
       } as WebhookFixture & Record<string, unknown>,
     ]);
 
     expect(target.textContent).not.toContain('Retry all failed');
     expect(
-      domDocument.querySelector('[data-webhook-retry-failed="hook-disabled-ui"]'),
+      domDocument.querySelector(
+        '[data-webhook-retry-failed="hook-disabled-ui"]',
+      ),
     ).toBeNull();
   });
 

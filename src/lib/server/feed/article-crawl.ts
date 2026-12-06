@@ -1,5 +1,4 @@
 import { MIN_CSS_SELECTOR_TEXT_LENGTH } from '#lib/constants/article-extraction.ts';
-import { decrypt } from '#lib/server/ai/crypto.ts';
 import {
   hasPreferenceModelAutoHide,
   isArticleEligibleForInteractiveAi,

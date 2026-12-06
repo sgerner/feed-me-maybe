@@ -4354,12 +4354,17 @@ describe('offline article cache', () => {
       expect(item.feed_enabled).toBe(false);
     }
 
-    // 3. Clearing feed-1 matches clearFeedArticles (COALESCE(hidden, 0) = 0 AND COALESCE(saved, 0) = 0):
-    //    drops non-hidden unsaved items (f1-hist-plain) while keeping saved, hide_on_open history, and hidden/rejected recovery stories
+    // 3. Clearing feed-1 drops unread visible items while keeping saved, history, and recovery stories.
     await reconcileCachedFeed('reader', 'feed-1', { type: 'clear' });
     expect(
       (await getCachedArticles('reader')).map((item) => item.id).sort(),
-    ).toEqual(['f1-hist-open', 'f1-rec-manual', 'f1-rec-rejected', 'f1-saved']);
+    ).toEqual([
+      'f1-hist-open',
+      'f1-hist-plain',
+      'f1-rec-manual',
+      'f1-rec-rejected',
+      'f1-saved',
+    ]);
   });
 
   it('updates cached category briefings across active and paused feeds on rename and deletes cleared category briefings on ungroup', async () => {

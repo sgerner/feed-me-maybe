@@ -71,7 +71,10 @@ function buildFeedAuthFingerprint(value: string): string {
       'APP_SECRET must be set to a random value of at least 32 characters before storing encrypted credentials.',
     );
   }
-  return crypto.createHmac('sha256', appSecret).update(value, 'utf8').digest('hex');
+  return crypto
+    .createHmac('sha256', appSecret)
+    .update(value, 'utf8')
+    .digest('hex');
 }
 
 function safeDecodeUrlComponent(value: string): string {

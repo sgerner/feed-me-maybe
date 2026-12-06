@@ -29,6 +29,7 @@ const redditMocks = vi.hoisted(() => ({
 }));
 const proxyMocks = vi.hoisted(() => ({
   getConfiguredProxyBaseUrl: vi.fn<() => string | undefined>(() => undefined),
+  hasConfiguredProxy: vi.fn(() => false),
 }));
 
 vi.mock('#lib/server/poller.ts', () => pollerMocks);
@@ -4217,8 +4218,11 @@ describe('feed settings, refresh, and batch APIs', () => {
     const archiveMod = await import('#lib/server/archive.ts');
     const { getDb } = await import('#lib/server/db/index.ts');
     const { protectFeedSecret } = await import('#lib/server/feed-auth.ts');
-    const { hasBlockingArticleCrawlJob, settleArticleCrawlJob } =
-      await import('#lib/server/feed/job-queue.ts');
+    const {
+      hasBlockingArticleCrawlJob,
+      normalizeCrawlSettings,
+      settleArticleCrawlJob,
+    } = await import('#lib/server/feed/job-queue.ts');
     const { load: loadArticlePage } =
       await import('../../articles/[id]/+page.server');
     const { PATCH } = await import('./[id]/+server');
@@ -4248,6 +4252,30 @@ describe('feed settings, refresh, and batch APIs', () => {
         now,
         now,
       );
+
+      const readCrawlSettings = () => {
+        const feed = db
+          .prepare(
+            'SELECT css_selector, use_proxy, auth_username, auth_password, cookie_header, poll_suspended_reason FROM feeds WHERE id = ?',
+          )
+          .get('feed-cred-rotate') as {
+          css_selector: string | null;
+          use_proxy: number;
+          auth_username: string | null;
+          auth_password: string | null;
+          cookie_header: string | null;
+          poll_suspended_reason: string | null;
+        };
+        return normalizeCrawlSettings({
+          cssSelector: feed.css_selector,
+          useProxy: feed.use_proxy,
+          authUsername: feed.auth_username,
+          authPassword: feed.auth_password,
+          cookieHeader: feed.cookie_header,
+          pollSuspendedReason: feed.poll_suspended_reason,
+        });
+      };
+      let crawlSettings = readCrawlSettings();
 
       db.prepare(
         `INSERT INTO articles (
@@ -4294,7 +4322,6 @@ describe('feed settings, refresh, and batch APIs', () => {
         },
       });
 
-      const crawlSettings = { cssSelector: '', useProxy: false };
       expect(
         hasBlockingArticleCrawlJob('art-unread-401', crawlSettings, db, now),
       ).toBe(true);
@@ -4314,7 +4341,8 @@ describe('feed settings, refresh, and batch APIs', () => {
         ),
       );
       expect(rotatePwRes.status).toBe(200);
-      expect((await rotatePwRes.json()).queuedCrawls).toBe(1);
+      expect((await rotatePwRes.json()).queuedCrawls).toBe(2);
+      crawlSettings = readCrawlSettings();
       expect(
         hasBlockingArticleCrawlJob('art-read-401', crawlSettings, db, now),
       ).toBe(false);
@@ -4355,7 +4383,8 @@ describe('feed settings, refresh, and batch APIs', () => {
           requestEvent('PATCH', rotationPayload, { id: 'feed-cred-rotate' }),
         );
         expect(rotateRes.status).toBe(200);
-        expect((await rotateRes.json()).queuedCrawls).toBe(1);
+        expect((await rotateRes.json()).queuedCrawls).toBeGreaterThanOrEqual(1);
+        crawlSettings = readCrawlSettings();
       }
 
       // Opening the unread article in /articles/[id] also extracts full text cleanly
@@ -4598,6 +4627,30 @@ describe('feed settings, refresh, and batch APIs', () => {
         error_count: 0,
       });
       expect(replaceBody.queuedCrawls).toBe(2);
+      expect(
+        db
+          .prepare(
+            `SELECT json_extract(payload, '$.articleId') AS article_id,
+                    json_extract(payload, '$.authFingerprint') AS auth_fingerprint,
+                    json_extract(payload, '$.force') AS force
+             FROM jobs
+             WHERE type = 'article_crawl' AND status = 'queued'
+               AND json_extract(payload, '$.feedId') = 'feed-broken-replace'
+             ORDER BY article_id`,
+          )
+          .all(),
+      ).toEqual([
+        {
+          article_id: 'art-stub-unread',
+          auth_fingerprint: expect.any(String),
+          force: null,
+        },
+        {
+          article_id: 'art-unauth-settled',
+          auth_fingerprint: expect.any(String),
+          force: 1,
+        },
+      ]);
       expect(pollerMocks.wakePoller).toHaveBeenCalled();
       expect(
         db

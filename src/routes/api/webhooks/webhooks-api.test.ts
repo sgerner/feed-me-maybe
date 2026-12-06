@@ -348,7 +348,8 @@ describe('webhooks API request bodies', () => {
       } as Parameters<typeof RETRY_ALL>[0]);
       expect(retryRes.status).toBe(409);
       expect(await retryRes.json()).toMatchObject({
-        error: 'Webhook is disabled. Enable it before retrying failed deliveries.',
+        error:
+          'Webhook is disabled. Enable it before retrying failed deliveries.',
       });
 
       const disabledReplayRes = await REPLAY_DELIVERY({

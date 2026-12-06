@@ -917,16 +917,16 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
             cookieUpdateMode = 'clear';
           }
         }
+        const existingOriginUrl = existing.redirected_from_url
+          ? normalizeFeedUrl(existing.redirected_from_url)
+          : normalizeFeedUrl(existing.url);
         const priorOriginUrl =
           requestedNormalizedUrl === existing.url &&
           existing.redirected_from_url
-            ? normalizeFeedUrl(existing.redirected_from_url)
-            : null;
-        const nextRedirectedFromUrl = priorOriginUrl
-          ? priorOriginUrl === url
-            ? null
-            : priorOriginUrl
-          : resolvedRedirectedFromUrl;
+            ? existingOriginUrl
+            : (resolvedRedirectedFromUrl ?? existingOriginUrl);
+        const nextRedirectedFromUrl =
+          priorOriginUrl === url ? null : priorOriginUrl;
         updates.push(
           'url = ?',
           'etag = ?',
@@ -1132,7 +1132,13 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         }
 
         if (!disabledNow && shouldClearCrawlTombstonesForAuth) {
-          clearFailedArticleCrawlTombstonesForFeed(params.id, { now, db });
+          clearFailedArticleCrawlTombstonesForFeed(params.id, {
+            now,
+            preserveCompleted: Boolean(
+              authOrHeadersChanged || recoveredUnreadableSuspension,
+            ),
+            db,
+          });
         }
 
         if (urlChanged || useProxyChanged) {

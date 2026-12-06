@@ -2812,6 +2812,7 @@ export function clearFailedArticleCrawlTombstonesForFeed(
   options: {
     now?: number;
     force?: boolean;
+    preserveCompleted?: boolean;
     db?: ReturnType<typeof getDb>;
   } = {},
 ): number {
@@ -2857,6 +2858,7 @@ export function clearFailedArticleCrawlTombstonesForFeed(
                     ELSE 0
                   END = 1
             )
+            AND NOT (? = 1 AND status = 'completed')
             AND NOT (
               ? = 0
               AND status = 'failed'
@@ -2876,6 +2878,7 @@ export function clearFailedArticleCrawlTombstonesForFeed(
         ARTICLE_CRAWL_JOB_TYPE,
         feedId,
         feedId,
+        options.preserveCompleted ? 1 : 0,
         options.force ? 1 : 0,
         settings.useProxy ? 1 : 0,
         now,

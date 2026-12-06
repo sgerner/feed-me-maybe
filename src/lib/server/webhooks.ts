@@ -1368,7 +1368,9 @@ export async function replayWebhookDelivery(
 ): Promise<WebhookDeliverySummary> {
   const db = getDb();
   const hook = db
-    .prepare('SELECT id, url, secret, headers, enabled FROM webhooks WHERE id = ?')
+    .prepare(
+      'SELECT id, url, secret, headers, enabled FROM webhooks WHERE id = ?',
+    )
     .get(webhookId) as
     | {
         id: string;
@@ -1482,7 +1484,9 @@ export async function retryFailedWebhookDeliveries(
 ): Promise<RetryFailedWebhookDeliveriesResult> {
   const db = getDb();
   const hook = db
-    .prepare('SELECT id, url, secret, headers, enabled FROM webhooks WHERE id = ?')
+    .prepare(
+      'SELECT id, url, secret, headers, enabled FROM webhooks WHERE id = ?',
+    )
     .get(webhookId) as
     | {
         id: string;
@@ -1514,7 +1518,8 @@ export async function retryFailedWebhookDeliveries(
       delivered: 0,
       retrying: 0,
       failed: failedRows.length,
-      error: 'Webhook is disabled. Enable it before retrying failed deliveries.',
+      error:
+        'Webhook is disabled. Enable it before retrying failed deliveries.',
     };
   }
 
@@ -2139,19 +2144,19 @@ export function getWebhooks(db = getDb()): PublicWebhookRow[] {
      LIMIT 1`,
   );
   const countFailedDeliveries = db.prepare(
-    `SELECT COUNT(*) FROM webhook_deliveries
+    `SELECT COUNT(*) AS count FROM webhook_deliveries
      WHERE webhook_id = ?
        AND event_type != 'webhook.test'
        AND status IN ('failed', 'retrying')`,
   );
   const countRetryableFailedDeliveries = db.prepare(
-    `SELECT COUNT(*) FROM webhook_deliveries
+    `SELECT COUNT(*) AS count FROM webhook_deliveries
      WHERE webhook_id = ?
        AND event_type != 'webhook.test'
        AND status = 'failed'`,
   );
   const countPendingDeliveries = db.prepare(
-    `SELECT COUNT(*) FROM webhook_deliveries
+    `SELECT COUNT(*) AS count FROM webhook_deliveries
      WHERE webhook_id = ?
        AND event_type != 'webhook.test'
        AND status IN ('queued', 'retrying', 'processing')`,
@@ -2175,19 +2180,23 @@ export function getWebhooks(db = getDb()): PublicWebhookRow[] {
       hook.id,
       latestFailedEventRow ? toDeliverySummary(latestFailedEventRow) : null,
     );
-    const retryableFailedCount = countRetryableFailedDeliveries
-      .pluck()
-      .get(hook.id) as number | undefined;
-    retryableFailedCountByHookId.set(
+    const retryableFailedCountRow = countRetryableFailedDeliveries.get(
       hook.id,
-      Number(retryableFailedCount ?? 0),
-    );
+    ) as { count?: number | null } | undefined;
+    const retryableFailedCount = Number(retryableFailedCountRow?.count ?? 0);
+    retryableFailedCountByHookId.set(hook.id, retryableFailedCount);
     const failedCount = hook.enabled
-      ? (countFailedDeliveries.pluck().get(hook.id) as number | undefined)
+      ? (
+          countFailedDeliveries.get(hook.id) as
+            { count?: number | null } | undefined
+        )?.count
       : retryableFailedCount;
     failedCountByHookId.set(hook.id, Number(failedCount ?? 0));
     const pausedCount = !hook.enabled
-      ? (countPendingDeliveries.pluck().get(hook.id) as number | undefined)
+      ? (
+          countPendingDeliveries.get(hook.id) as
+            { count?: number | null } | undefined
+        )?.count
       : 0;
     pausedCountByHookId.set(hook.id, Number(pausedCount ?? 0));
   }
@@ -2330,11 +2339,20 @@ export function getWebhooks(db = getDb()): PublicWebhookRow[] {
           responseStatus: latestDelivery.response_status,
           nextRetryAt: null,
         };
-      } else if (latestFailedEventDelivery) {
+      } else if (
+        latestFailedEventDelivery &&
+        (latestDelivery.event_type === 'webhook.test' ||
+          latestDelivery.status === 'failed')
+      ) {
         activeFailure = {
           message: latestFailedEventDelivery.error_message || 'Delivery failed',
           failedAt: latestFailedEventDelivery.updated_at,
           event: latestFailedEventDelivery.event_type,
+          status: 'failed',
+          attempts: latestFailedEventDelivery.attempts,
+          maxAttempts: latestFailedEventDelivery.max_attempts,
+          responseStatus: latestFailedEventDelivery.response_status,
+          nextRetryAt: null,
         };
       }
     } else if (loggedFailure) {

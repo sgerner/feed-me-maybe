@@ -1883,7 +1883,9 @@ describe('Webhooks', () => {
       expect(fetchMock).not.toHaveBeenCalled();
       expect(
         db
-          .prepare('SELECT status, attempts FROM webhook_deliveries WHERE id = ?')
+          .prepare(
+            'SELECT status, attempts FROM webhook_deliveries WHERE id = ?',
+          )
           .get(disabledDeliveryId),
       ).toEqual({ status: 'failed', attempts: 1 });
 
@@ -1961,7 +1963,10 @@ describe('Webhooks', () => {
       fetchMock.mockResolvedValueOnce(
         new Response('Delivered After Enabling', { status: 200 }),
       );
-      const recoveredMidRetry = await replayWebhookDelivery(hookId, midRetryDeliveryId);
+      const recoveredMidRetry = await replayWebhookDelivery(
+        hookId,
+        midRetryDeliveryId,
+      );
       expect(recoveredMidRetry).toMatchObject({
         id: midRetryDeliveryId,
         status: 'delivered',
@@ -2997,7 +3002,8 @@ describe('Webhooks', () => {
         delivered: 0,
         retrying: 0,
         failed: 1,
-        error: 'Webhook is disabled. Enable it before retrying failed deliveries.',
+        error:
+          'Webhook is disabled. Enable it before retrying failed deliveries.',
       });
       expect(fetchMock).not.toHaveBeenCalled();
       await updateWebhook(hookId, { enabled: true });
