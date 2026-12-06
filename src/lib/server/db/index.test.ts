@@ -1748,7 +1748,7 @@ describe('Database initialization', () => {
           ALTER TABLE article_ai_metadata DROP COLUMN model_id;
           ALTER TABLE article_ai_metadata DROP COLUMN custom_base_url;
           DROP TABLE IF EXISTS article_score_history;
-          DELETE FROM schema_migrations WHERE version IN (22, 23, 24, 162);
+          DELETE FROM schema_migrations WHERE version IN (22, 23, 24, 162, 223);
         `);
         rawV16.pragma('foreign_keys = ON');
 
@@ -1759,11 +1759,9 @@ describe('Database initialization', () => {
             .all(),
         ).toEqual([
           ...Array.from({ length: 21 }, (_, i) => i + 1),
-          24,
           156,
           172,
           222,
-          223,
           224,
           225,
         ]);
@@ -2131,7 +2129,7 @@ describe('Database initialization', () => {
           ALTER TABLE article_ai_metadata DROP COLUMN model_id;
           ALTER TABLE article_ai_metadata DROP COLUMN custom_base_url;
           DROP TABLE IF EXISTS article_score_history;
-          DELETE FROM schema_migrations WHERE version IN (17, 18, 19, 22, 23, 24, 162);
+          DELETE FROM schema_migrations WHERE version IN (17, 18, 19, 22, 23, 24, 162, 223);
         `);
         rawDb.pragma('foreign_keys = ON');
 
@@ -2144,11 +2142,9 @@ describe('Database initialization', () => {
           ...Array.from({ length: 16 }, (_, i) => i + 1),
           20,
           21,
-          24,
           156,
           172,
           222,
-          223,
           224,
           225,
         ]);

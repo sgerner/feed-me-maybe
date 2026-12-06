@@ -24,12 +24,7 @@ type SavedRowWithCursor = OfflineArticle & {
   _cursor_ts: number;
 };
 
-export const load: PageServerLoad = async ({
-  locals,
-  url,
-  depends,
-  request,
-}) => {
+export const load: PageServerLoad = async ({ locals, url, request }) => {
   if (!locals.sessionId) throw error(401, 'Unauthorized');
   const db = getDb();
   const hideReasonExpr = buildOptionalHideReasonExpression('a');

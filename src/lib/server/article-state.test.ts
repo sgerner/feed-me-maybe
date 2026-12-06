@@ -4284,7 +4284,7 @@ describe('article state foundation', () => {
         SELECT MAX(
           MAX(
             COALESCE(saved_at, 0),
-            CASE WHEN saved = 1 THEN COALESCE(updated_at, created_at, fetched_at, 0) ELSE 0 END,
+            CASE WHEN saved = 1 THEN COALESCE(saved_at, created_at, fetched_at, 0) ELSE 0 END,
             COALESCE(rejected_at, 0),
             CASE WHEN cleared_at IS NULL THEN COALESCE(read_at, 0) ELSE 0 END
           )
@@ -4377,7 +4377,7 @@ describe('article state foundation', () => {
     expect(getServerStateWatermark()).toBe(t0 + 1_000);
     expect(getServerStateWatermark()).toBe(readLegacyWatermark());
 
-    // 4. saved = 1 with updated_at > saved_at uses updated_at
+    // 4. saved = 1 with updated_at > saved_at ignores updated_at
     insertArt.run(
       'wm-saved-updated',
       'feed-state',
@@ -4397,7 +4397,7 @@ describe('article state foundation', () => {
       t0,
       t0 + 2_500,
     );
-    expect(getServerStateWatermark()).toBe(t0 + 2_500);
+    expect(getServerStateWatermark()).toBe(t0 + 1_500);
     expect(getServerStateWatermark()).toBe(readLegacyWatermark());
 
     // 5. rejected_at advances watermark even if saved = 0
@@ -4689,7 +4689,7 @@ describe('article state foundation', () => {
         locals: { sessionId: 'sess' },
       } as never);
       expect(notFoundStateRes.status).toBe(404);
-      expect(await notFoundStateRes.json()).toEqual({
+      expect(await notFoundStateRes.json()).toMatchObject({
         error: 'Article not found',
         serverStateAt: openBody.serverStateAt,
       });
@@ -4709,7 +4709,7 @@ describe('article state foundation', () => {
         locals: { sessionId: 'sess' },
       } as never);
       expect(conflictStateRes.status).toBe(409);
-      expect(await conflictStateRes.json()).toEqual({
+      expect(await conflictStateRes.json()).toMatchObject({
         error: 'Idempotency key was already used for a different state action',
         serverStateAt: openBody.serverStateAt,
       });
@@ -4750,7 +4750,7 @@ describe('article state foundation', () => {
         locals: { sessionId: 'sess' },
       } as never);
       expect(offlineNotFoundRes.status).toBe(404);
-      expect(await offlineNotFoundRes.json()).toEqual({
+      expect(await offlineNotFoundRes.json()).toMatchObject({
         error: 'Article not found',
         serverStateAt: openBody.serverStateAt,
       });

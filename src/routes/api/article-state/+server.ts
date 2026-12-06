@@ -85,7 +85,6 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     const db = getDb();
     const stateAnchorPresent = verifyClientStateAnchor(clientAnchor, db);
     const preSnapshot = captureStateSnapshot(db);
-    const previousServerStateAt = getServerStateWatermark();
     const result = applyArticleState({
       articleIds: articleIds(body),
       action,
@@ -95,11 +94,8 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       ...(action === 'open' && hideOnOpen !== undefined ? { hideOnOpen } : {}),
     });
     const postSnapshot = captureStateSnapshot(db);
-    const serverStateAt = getServerStateWatermark();
     return Response.json({
       ...result,
-      previousServerStateAt,
-      serverStateAt,
       previousServerRevision: preSnapshot.revision,
       serverRevision: postSnapshot.revision,
       stateLineageId: postSnapshot.stateLineageId,
