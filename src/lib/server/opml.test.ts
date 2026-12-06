@@ -3735,4 +3735,79 @@ describe('parseOpml', () => {
     ).toBe(0);
     expect(wakePoller).not.toHaveBeenCalled();
   });
+
+  it('normalizes feed:// URIs and @user@domain Mastodon handles during OPML import without misinterpreting handles as Basic Auth credentials', () => {
+    const db = getDb();
+
+    const opmlXml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline text="Fediverse &amp; Podcasts">
+      <outline text="Example Feed Scheme" xmlUrl="feed://discovery-opml.example.com/rss.xml" />
+      <outline text="Example Feed HTTPS" xmlUrl="feed:https://discovery-opml.example.com/atom.xml" />
+      <outline text="Example Feed HTTP" xmlUrl="feed:http://legacy.discovery-opml.example.com/rss" />
+      <outline text="Eugen Rochko" xmlUrl="@Gargron@mastodon.social" />
+      <outline text="Protected Podcast" xmlUrl="feed://patron:s3cr3t@members.discovery-opml.example.com/private.xml" />
+      <outline text="Blocked Loopback" xmlUrl="feed://127.0.0.1/private.xml" />
+      <outline text="Blocked Handle" xmlUrl="@admin@localhost" />
+      <outline text="Blocked JS" xmlUrl="feed:javascript:alert(1)" />
+    </outline>
+  </body>
+</opml>`;
+
+    const summary = importOpml(opmlXml);
+    expect(summary.added).toBe(5);
+    expect(summary.errors).toHaveLength(3);
+
+    const rows = db
+      .prepare(
+        'SELECT url, title, auth_username, auth_password FROM feeds WHERE category = ? ORDER BY url',
+      )
+      .all('Fediverse & Podcasts') as Array<{
+      url: string;
+      title: string;
+      auth_username: string;
+      auth_password: string;
+    }>;
+
+    expect(rows).toEqual([
+      {
+        url: 'http://legacy.discovery-opml.example.com/rss',
+        title: 'Example Feed HTTP',
+        auth_username: '',
+        auth_password: '',
+      },
+      {
+        url: 'https://discovery-opml.example.com/atom.xml',
+        title: 'Example Feed HTTPS',
+        auth_username: '',
+        auth_password: '',
+      },
+      {
+        url: 'https://discovery-opml.example.com/rss.xml',
+        title: 'Example Feed Scheme',
+        auth_username: '',
+        auth_password: '',
+      },
+      {
+        url: 'https://mastodon.social/@Gargron.rss',
+        title: 'Eugen Rochko',
+        auth_username: '',
+        auth_password: '',
+      },
+      {
+        url: 'https://members.discovery-opml.example.com/private.xml',
+        title: 'Protected Podcast',
+        auth_username: 'patron',
+        auth_password: expect.stringMatching(/^v1:/),
+      },
+    ]);
+
+    const exported = exportOpml();
+    expect(exported).toContain('xmlUrl="https://mastodon.social/@Gargron.rss"');
+    expect(exported).toContain(
+      'xmlUrl="https://discovery-opml.example.com/rss.xml"',
+    );
+    expect(exported).not.toContain('s3cr3t');
+  });
 });

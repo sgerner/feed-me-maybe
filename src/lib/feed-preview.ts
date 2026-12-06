@@ -10,6 +10,7 @@ export type FeedPreviewCandidate = {
   url: string;
   redirectedFromUrl?: string;
   title: string;
+  streamLabel?: string;
   description: string;
   siteUrl: string;
   format: FeedPreviewFormat;

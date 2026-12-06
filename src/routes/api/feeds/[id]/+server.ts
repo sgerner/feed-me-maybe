@@ -785,6 +785,10 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
                     candidate.title === candidate.url
                       ? cleanCandidateUrl
                       : candidate.title,
+                  ...(candidate.streamLabel
+                    ? { streamLabel: candidate.streamLabel }
+                    : {}),
+                  ...(candidate.hasStreamTitle ? { hasStreamTitle: true } : {}),
                   type: candidate.type,
                   format: candidate.format,
                   ...(candidate.mimeType
