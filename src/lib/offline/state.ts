@@ -304,6 +304,16 @@ export function supersedesMutationType(
   if (incoming === 'open') {
     return prior === 'read' || prior === 'unread';
   }
+  if (prior === 'open') {
+    return (
+      incoming === 'unread' ||
+      incoming === 'read' ||
+      incoming === 'hide' ||
+      incoming === 'unhide' ||
+      incoming === 'restore' ||
+      incoming === 'thumbs_down'
+    );
+  }
   if (incoming === 'boost') {
     return (
       prior === 'hide' ||
@@ -312,10 +322,16 @@ export function supersedesMutationType(
       prior === 'thumbs_down'
     );
   }
-  if (incoming === 'thumbs_down') {
+  if (prior === 'boost') {
     return (
-      prior === 'thumbs_up' || prior === 'unthumbs_up' || prior === 'boost'
+      incoming === 'hide' ||
+      incoming === 'unhide' ||
+      incoming === 'restore' ||
+      incoming === 'thumbs_down'
     );
+  }
+  if (incoming === 'thumbs_down') {
+    return prior === 'thumbs_up' || prior === 'unthumbs_up';
   }
   if (incoming === 'thumbs_up') {
     return prior === 'thumbs_down';
