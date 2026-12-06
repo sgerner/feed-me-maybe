@@ -94,6 +94,10 @@
     shouldRecordArticleOpen,
   } from '#lib/client/open-article.ts';
   import {
+    dispatchOfflineSyncReconciled,
+    invalidateReaderCounts,
+  } from '#lib/client/triage.ts';
+  import {
     clearReaderSessionState,
     getQueueDismissalChange,
     isActiveArticleReaderPage,
@@ -979,18 +983,22 @@
           result.blocked > 0 ||
           result.conflicts > 0,
       );
+      const isSyntheticFallback = hasSyntheticOfflineFallback(page.data, data);
       const shouldRefreshFallback =
         queueDrained &&
         result.blocked === 0 &&
         result.conflicts === 0 &&
-        hasSyntheticOfflineFallback(page.data, data);
+        isSyntheticFallback;
       if (
-        (result.synced > 0 && queueDrained) ||
         result.conflicts > 0 ||
         result.rollbackDetected ||
-        shouldRefreshFallback
+        shouldRefreshFallback ||
+        (result.synced > 0 && queueDrained && isSyntheticFallback)
       ) {
         void refreshAll();
+      } else if (result.synced > 0 && queueDrained) {
+        invalidateReaderCounts();
+        dispatchOfflineSyncReconciled(scope);
       }
       if (result.synced > 0 && queueDrained) {
         addToast(
@@ -1151,18 +1159,27 @@
         if (queueDrained) {
           const syncedCount = pendingSyncedCount;
           pendingSyncedCount = 0;
+          const isSyntheticFallback = hasSyntheticOfflineFallback(
+            page.data,
+            data,
+          );
           const shouldRefreshFallback =
             navigator.onLine !== false &&
             result.blocked === 0 &&
             result.conflicts === 0 &&
-            hasSyntheticOfflineFallback(page.data, data);
+            isSyntheticFallback;
           if (
-            syncedCount > 0 ||
             result.conflicts > 0 ||
             result.rollbackDetected ||
-            shouldRefreshFallback
+            shouldRefreshFallback ||
+            (syncedCount > 0 &&
+              navigator.onLine !== false &&
+              isSyntheticFallback)
           ) {
             void refreshAll();
+          } else if (syncedCount > 0) {
+            invalidateReaderCounts();
+            dispatchOfflineSyncReconciled(scope);
           }
           if (syncedCount > 0) {
             addToast(
