@@ -27,12 +27,17 @@ import { hasExactVisibleLabelPrefix } from '#lib/utils/toggle-button.ts';
 interface ClientBundleModule {
   mount: (
     component: unknown,
-    options: { target: Element; props?: Record<string, unknown> },
+    options: {
+      target: Element;
+      props?: Record<string, unknown>;
+      context?: Map<unknown, unknown>;
+    },
   ) => Record<string, unknown>;
   unmount: (component: Record<string, unknown>) => Promise<void> | void;
   flushSync: (fn?: () => void) => void;
   tick: () => Promise<void>;
   Page: unknown;
+  SHORTCUT_SHELL_CONTEXT_KEY: unknown;
   cacheDigest: (
     scope: string,
     digest: { id: string; generatedAt?: number | null; payload: unknown },
@@ -65,6 +70,8 @@ const GLOBAL_DOM_KEYS = [
   'window',
   'document',
   'navigator',
+  'localStorage',
+  'sessionStorage',
   'Element',
   'HTMLElement',
   'HTMLButtonElement',
@@ -106,6 +113,30 @@ function createMemoryOfflineDb(): MemoryOfflineDb {
   };
 }
 
+function createMemoryStorage(): Storage {
+  const store = new Map<string, string>();
+  return {
+    get length() {
+      return store.size;
+    },
+    clear() {
+      store.clear();
+    },
+    getItem(key: string) {
+      return store.has(key) ? store.get(key)! : null;
+    },
+    key(index: number) {
+      return Array.from(store.keys())[index] ?? null;
+    },
+    removeItem(key: string) {
+      store.delete(key);
+    },
+    setItem(key: string, value: string) {
+      store.set(key, String(value));
+    },
+  };
+}
+
 function installLinkedomDom() {
   const savedDescriptors = new Map<string, PropertyDescriptor | undefined>();
   for (const key of GLOBAL_DOM_KEYS) {
@@ -116,6 +147,8 @@ function installLinkedomDom() {
     '<!doctype html><html><head></head><body><div id="app"></div></body></html>',
   );
   const { window, document, Event, CustomEvent } = parsed;
+  const localStorage = createMemoryStorage();
+  const sessionStorage = createMemoryStorage();
 
   const focusState: { current: Element | null } = { current: document.body };
   const focusCalls: Array<{ element: Element; options?: FocusOptions }> = [];
@@ -367,6 +400,7 @@ function installLinkedomDom() {
   (
     window.Element.prototype as unknown as {
       scrollIntoView?: (options?: ScrollIntoViewOptions | boolean) => void;
+      getClientRects?: () => Array<Record<string, number>>;
     }
   ).scrollIntoView = function (
     this: Element,
@@ -374,11 +408,36 @@ function installLinkedomDom() {
   ) {
     scrollCalls.push({ element: this, options });
   };
+  (
+    window.Element.prototype as unknown as {
+      getClientRects?: () => Array<Record<string, number>>;
+    }
+  ).getClientRects = function (this: Element) {
+    if (!this.isConnected) return [];
+    let parent = this.parentElement;
+    while (parent) {
+      if (parent.tagName === 'DETAILS' && !parent.hasAttribute('open')) {
+        return [];
+      }
+      parent = parent.parentElement;
+    }
+    return [
+      { top: 0, left: 0, right: 320, bottom: 80, width: 320, height: 80 },
+    ];
+  };
+  const windowOpenSpy = vi.fn();
+  Object.assign(window as unknown as Record<string, unknown>, {
+    open: windowOpenSpy,
+    localStorage,
+    sessionStorage,
+  });
 
   const domGlobals: Record<string, unknown> = {
     window,
     document,
     navigator: window.navigator ?? { userAgent: 'node', onLine: true },
+    localStorage,
+    sessionStorage,
     Element: window.Element,
     HTMLElement: window.HTMLElement,
     HTMLButtonElement: window.HTMLButtonElement ?? window.HTMLElement,
@@ -419,9 +478,12 @@ function installLinkedomDom() {
   return {
     document: document as unknown as Document,
     Event: Event as unknown as typeof globalThis.Event,
+    localStorage,
+    sessionStorage,
     target,
     focusCalls,
     scrollCalls,
+    windowOpenSpy,
     restore() {
       for (const key of GLOBAL_DOM_KEYS) {
         const desc = savedDescriptors.get(key);
@@ -729,12 +791,17 @@ describe('Calm Daily Briefing consolidated client controls, snapshots, offline b
     const pagePath = resolve(process.cwd(), 'src/routes/digest/+page.svelte');
     const offlineStorePath = resolve(process.cwd(), 'src/lib/offline/store.ts');
     const offlineDbPath = resolve(process.cwd(), 'src/lib/offline/db.ts');
+    const keyboardShortcutsPath = resolve(
+      process.cwd(),
+      'src/lib/utils/keyboard-shortcuts.ts',
+    );
 
     const wrapperSource = `
       import { mount, unmount, flushSync, tick } from 'svelte';
       import Page from ${JSON.stringify(pagePath)};
       import { cacheDigest, getCachedDigests } from ${JSON.stringify(offlineStorePath)};
-      export { mount, unmount, flushSync, tick, Page, cacheDigest, getCachedDigests };
+      import { SHORTCUT_SHELL_CONTEXT_KEY } from ${JSON.stringify(keyboardShortcutsPath)};
+      export { mount, unmount, flushSync, tick, Page, SHORTCUT_SHELL_CONTEXT_KEY, cacheDigest, getCachedDigests };
     `;
 
     const result = await build({
@@ -949,9 +1016,41 @@ describe('Calm Daily Briefing consolidated client controls, snapshots, offline b
       `${pathToFileURL(bundlePath).href}?t=${Date.now()}-${Math.random()}`
     )) as ClientBundleModule;
 
+    let registeredShortcutHandler:
+      | ((event: {
+          key: string;
+          shiftKey?: boolean;
+          altKey?: boolean;
+          ctrlKey?: boolean;
+          metaKey?: boolean;
+          isComposing?: boolean;
+          repeat?: boolean;
+          defaultPrevented?: boolean;
+          target?: unknown;
+          preventDefault: () => void;
+        }) => boolean)
+      | null = null;
+
     const instance = mod.mount(mod.Page, {
       target: dom.target,
       props: options.ssrData ? { data: options.ssrData } : {},
+      context: new Map([
+        [
+          mod.SHORTCUT_SHELL_CONTEXT_KEY,
+          {
+            registerViewHandler(entry: {
+              onShortcut: NonNullable<typeof registeredShortcutHandler>;
+            }) {
+              registeredShortcutHandler = entry.onShortcut;
+              return () => {
+                if (registeredShortcutHandler === entry.onShortcut) {
+                  registeredShortcutHandler = null;
+                }
+              };
+            },
+          },
+        ],
+      ]),
     });
     let unmounted = false;
     const unmountPage = async () => {
@@ -995,6 +1094,25 @@ describe('Calm Daily Briefing consolidated client controls, snapshots, offline b
       return match as HTMLButtonElement;
     }
 
+    function pressShortcut(key: string): {
+      handled: boolean;
+      defaultPrevented: boolean;
+    } {
+      if (!registeredShortcutHandler) {
+        throw new Error('No shortcut handler registered on /digest');
+      }
+      let prevented = false;
+      const handled = registeredShortcutHandler({
+        key,
+        target: dom.document.activeElement,
+        defaultPrevented: false,
+        preventDefault() {
+          prevented = true;
+        },
+      });
+      return { handled, defaultPrevented: prevented };
+    }
+
     return {
       ...dom,
       mod,
@@ -1005,6 +1123,7 @@ describe('Calm Daily Briefing consolidated client controls, snapshots, offline b
       activateButton,
       findButtonByText,
       findButtonByAriaLabel,
+      pressShortcut,
     };
   }
 
@@ -1490,7 +1609,7 @@ describe('Calm Daily Briefing consolidated client controls, snapshots, offline b
     expect(includedSection.querySelectorAll('article')).toHaveLength(1);
   });
 
-  it('moves focus across filter jumps, focuses newly revealed story links on pagination, and preserves Refresh/Retry focus via aria-disabled', async () => {
+  it('moves focus across filter jumps, focuses newly revealed story links on pagination, and preserves Refresh/Cancel/Retry focus', async () => {
     let pendingResolve: ((res: Response) => void) | null = null;
     let pendingReject: ((err: Error) => void) | null = null;
     let callCount = 0;
@@ -1562,26 +1681,41 @@ describe('Calm Daily Briefing consolidated client controls, snapshots, offline b
       document.getElementById('digest-included-title-art-121'),
     );
 
-    // 2. Refresh keeps focus via aria-disabled="true", blocks duplicate clicks, and respects user tab-away
+    // 2. Refresh swaps in-place to an active Cancel button, aborts on click while preserving loaded briefing, and respects user tab-away
     const refreshBtn = findButtonByAriaLabel('Refresh briefing');
     activateButton(refreshBtn);
     await flushUi();
 
     expect(fetchMock).toHaveBeenCalledTimes(2);
+    const secondFetchInit = fetchMock.mock.calls[1]?.[1] as
+      RequestInit | undefined;
     expect(refreshBtn.hasAttribute('disabled')).toBe(false);
-    expect(refreshBtn.getAttribute('aria-disabled')).toBe('true');
-    expect(refreshBtn.getAttribute('aria-busy')).toBe('true');
+    expect(refreshBtn.hasAttribute('aria-disabled')).toBe(false);
+    expect(refreshBtn.getAttribute('aria-label')).toBe('Cancel briefing');
+    expect(refreshBtn.textContent?.replace(/\s+/g, ' ').trim()).toBe('Cancel');
+    expect(document.activeElement).toBe(refreshBtn);
+    assertAllVisibleLabelsMatchAccessibleNames(target);
+
+    // Clicking Cancel aborts the active fetch, clears busy state, preserves the loaded 130-story briefing, and restores focus to Refresh
+    activateButton(refreshBtn);
+    await flushUi();
+    expect(secondFetchInit?.signal?.aborted).toBe(true);
+    expect(refreshBtn.getAttribute('aria-label')).toBe('Refresh briefing');
+    expect(target.querySelector('[aria-busy="true"]')).toBeNull();
+    expect(target.textContent?.replace(/\s+/g, ' ')).toContain(
+      '130 eligible stories',
+    );
+    expect(target.textContent).toContain('Included Story 130');
     expect(document.activeElement).toBe(refreshBtn);
 
-    refreshBtn.dispatchEvent(
-      new target.ownerDocument.defaultView!.Event('click', { bubbles: true }),
-    );
+    // Starting a new refresh and letting it resolve keeps focus on Refresh briefing
+    activateButton(refreshBtn);
     await flushUi();
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(refreshBtn.getAttribute('aria-label')).toBe('Cancel briefing');
     pendingResolve!(Response.json(makeLargePaginationFixture(20)));
     await flushUi();
-    expect(refreshBtn.getAttribute('aria-disabled')).toBe('false');
+    expect(refreshBtn.getAttribute('aria-label')).toBe('Refresh briefing');
     expect(document.activeElement).toBe(refreshBtn);
 
     // Tab away during in-flight refresh -> focus is NOT stolen back
@@ -2039,6 +2173,518 @@ describe('Calm Daily Briefing consolidated client controls, snapshots, offline b
       'Interconnection queue reform finalized',
     );
 
+    await ctx.unmountPage();
+  });
+
+  it('renders LoadingState and active Cancel button during Retry after initial error and Return to live briefing from snapshotUnavailable without flashing Quiet window or zero stories', async () => {
+    memoryOfflineDb.reset();
+
+    let pendingResolve: ((res: Response) => void) | null = null;
+    let pendingSignal: AbortSignal | undefined;
+    let mode: 'fail-immediately' | 'hold' = 'fail-immediately';
+
+    const errorCtx = await mountDigestPage(async (_url, init) => {
+      pendingSignal = init?.signal ?? undefined;
+      if (mode === 'fail-immediately') {
+        return new Response('Upstream synthesis error', { status: 502 });
+      }
+      return await new Promise<Response>((resolve, reject) => {
+        pendingResolve = resolve;
+        init?.signal?.addEventListener(
+          'abort',
+          () => {
+            reject(new DOMException('Aborted', 'AbortError'));
+          },
+          { once: true },
+        );
+      });
+    });
+
+    const normalizedText = (root: Element) =>
+      (root.textContent ?? '').replace(/\s+/g, ' ');
+
+    await errorCtx.flushUi();
+    expect(normalizedText(errorCtx.target)).toContain('Briefing unavailable');
+    expect(normalizedText(errorCtx.target)).toContain('Past 7 days');
+    expect(normalizedText(errorCtx.target)).not.toContain('Quiet window');
+    expect(normalizedText(errorCtx.target)).not.toContain('0 eligible');
+
+    // Retry from initial failure -> shows LoadingState + active Cancel button, never Quiet window or 0 stories
+    mode = 'hold';
+    const retryBtn = errorCtx.findButtonByText('Retry');
+    errorCtx.activateButton(retryBtn);
+    await errorCtx.flushUi();
+
+    const loadingRegion = errorCtx.target.querySelector(
+      '[role="status"][aria-busy="true"]',
+    );
+    expect(loadingRegion).not.toBeNull();
+    expect(loadingRegion?.textContent).toContain('Loading briefing');
+    const cancelBtn = errorCtx.findButtonByAriaLabel('Cancel briefing');
+    expect(cancelBtn.hasAttribute('disabled')).toBe(false);
+    expect(document.activeElement).toBe(cancelBtn);
+    expect(normalizedText(errorCtx.target)).toContain('Past 7 days');
+    expect(normalizedText(errorCtx.target)).not.toContain('Quiet window');
+    expect(normalizedText(errorCtx.target)).not.toContain(
+      'Nothing needs your attention yet',
+    );
+    expect(normalizedText(errorCtx.target)).not.toContain('0 eligible');
+    assertAllVisibleLabelsMatchAccessibleNames(errorCtx.target);
+
+    // Cancel before any briefing has resolved -> aborts request, clears busy state, focuses Retry without showing Quiet window
+    const retrySignal = pendingSignal;
+    errorCtx.activateButton(cancelBtn);
+    await errorCtx.flushUi();
+    expect(retrySignal?.aborted).toBe(true);
+    expect(errorCtx.target.querySelector('[aria-busy="true"]')).toBeNull();
+    expect(normalizedText(errorCtx.target)).toContain(
+      'Briefing request canceled.',
+    );
+    expect(normalizedText(errorCtx.target)).not.toContain('Quiet window');
+    expect(normalizedText(errorCtx.target)).not.toContain('0 eligible');
+    const retryAfterCancel = errorCtx.findButtonByText('Retry');
+    expect(document.activeElement).toBe(retryAfterCancel);
+
+    // Retry again and let synthesis finish -> resolves cleanly
+    errorCtx.activateButton(retryAfterCancel);
+    await errorCtx.flushUi();
+    expect(
+      errorCtx.target.querySelector('[role="status"][aria-busy="true"]'),
+    ).not.toBeNull();
+    pendingResolve!(
+      Response.json(
+        makeBriefingFixture({ headline: 'Recovered Live Briefing' }),
+      ),
+    );
+    await errorCtx.flushUi();
+    expect(errorCtx.target.querySelector('h1')?.textContent?.trim()).toBe(
+      'Recovered Live Briefing',
+    );
+    expect(normalizedText(errorCtx.target)).toContain('3 eligible stories');
+
+    // Mid-flight window switch canceled -> preserves previously loaded 7d briefing and selector state
+    const windowSelect = errorCtx.document.getElementById(
+      'briefing-window',
+    ) as HTMLSelectElement;
+    windowSelect.value = '30';
+    windowSelect.dispatchEvent(new errorCtx.Event('change', { bubbles: true }));
+    await errorCtx.flushUi();
+
+    const windowSwitchSignal = pendingSignal;
+    const cancelSwitchBtn = errorCtx.findButtonByAriaLabel('Cancel briefing');
+    errorCtx.activateButton(cancelSwitchBtn);
+    await errorCtx.flushUi();
+
+    expect(windowSwitchSignal?.aborted).toBe(true);
+    expect(errorCtx.target.querySelector('h1')?.textContent?.trim()).toBe(
+      'Recovered Live Briefing',
+    );
+    expect(windowSelect.value).toBe('7');
+    expect(document.activeElement).toBe(
+      errorCtx.findButtonByAriaLabel('Refresh briefing'),
+    );
+
+    await errorCtx.unmountPage();
+
+    // SSR snapshotUnavailable -> Return to live briefing shows LoadingState + Cancel button, never Quiet window or 0 stories
+    const snapCtx = await mountDigestPage(
+      async (_url, init) => {
+        pendingSignal = init?.signal ?? undefined;
+        return await new Promise<Response>((resolve, reject) => {
+          pendingResolve = resolve;
+          init?.signal?.addEventListener(
+            'abort',
+            () => {
+              reject(new DOMException('Aborted', 'AbortError'));
+            },
+            { once: true },
+          );
+        });
+      },
+      {
+        initialUrl: 'http://localhost/digest?days=7&signature=sig-expired',
+        ssrData: {
+          snapshotUnavailable: true,
+          requestedSignature: 'sig-expired',
+          windowDays: 7,
+        },
+      },
+    );
+    await snapCtx.flushUi();
+
+    expect(
+      snapCtx.target.querySelector('[data-snapshot-unavailable]'),
+    ).not.toBeNull();
+    expect(normalizedText(snapCtx.target)).toContain('Past 7 days');
+    expect(normalizedText(snapCtx.target)).not.toContain('Quiet window');
+    expect(normalizedText(snapCtx.target)).not.toContain('0 eligible');
+
+    const returnBtn = snapCtx.findButtonByText('Return to live briefing');
+    snapCtx.activateButton(returnBtn);
+    await snapCtx.flushUi();
+
+    expect(
+      snapCtx.target.querySelector('[role="status"][aria-busy="true"]'),
+    ).not.toBeNull();
+    const liveCancelBtn = snapCtx.findButtonByAriaLabel('Cancel briefing');
+    expect(document.activeElement).toBe(liveCancelBtn);
+    expect(normalizedText(snapCtx.target)).not.toContain('Quiet window');
+    expect(normalizedText(snapCtx.target)).not.toContain(
+      'Nothing needs your attention yet',
+    );
+    expect(normalizedText(snapCtx.target)).not.toContain('0 eligible');
+
+    pendingResolve!(
+      Response.json(
+        makeBriefingFixture({ headline: 'Live Briefing After Snapshot' }),
+      ),
+    );
+    await snapCtx.flushUi();
+    expect(snapCtx.target.querySelector('h1')?.textContent?.trim()).toBe(
+      'Live Briefing After Snapshot',
+    );
+    expect(document.activeElement).toBe(
+      snapCtx.findButtonByAriaLabel('Refresh briefing'),
+    );
+
+    await snapCtx.unmountPage();
+  });
+
+  it('routes aggregator Open source, inline Discuss links, tab open-mode clicks, and shortcuts o, v, b, and c while recording open interactions and keeping hidden-read stories visible', async () => {
+    memoryOfflineDb.reset();
+
+    const now = 1_760_000_000_000;
+    const hnArticle: DigestArticle = {
+      ...makeDigestArticle(
+        'art-hn',
+        'feed-hn',
+        'Hacker News',
+        'Zero-Copy Async IO in Rust',
+        98,
+        now,
+      ),
+      url: 'https://news.ycombinator.com/item?id=424242',
+      external_url: 'https://publisher.example.org/zero-copy-io',
+      comments_url: 'https://news.ycombinator.com/item?id=424242',
+      feed_open_mode: 'tab',
+    };
+    const lobstersArticle: DigestArticle = {
+      ...makeDigestArticle(
+        'art-lobsters',
+        'feed-lobsters',
+        'Lobsters',
+        'Deterministic Simulation Testing Notes',
+        91,
+        now,
+      ),
+      url: 'https://lobste.rs/s/sim777',
+      external_url: 'https://engineering.example.org/sim-testing',
+      comments_url: 'https://lobste.rs/s/sim777',
+      feed_open_mode: 'app',
+    };
+    const directArticle: DigestArticle = {
+      ...makeDigestArticle(
+        'art-direct',
+        'feed-blog',
+        'Kernel Notes',
+        'Scheduler Wakeup Latency Analysis',
+        86,
+        now,
+      ),
+      url: 'https://kernel.example.org/wakeup-latency',
+      external_url: null,
+      comments_url: null,
+      feed_open_mode: 'iframe',
+    };
+
+    const fixture = makeBriefingFixture({
+      generatedAt: now,
+      allArticles: [hnArticle, lobstersArticle, directArticle],
+      totalArticles: 3,
+      themes: [
+        {
+          name: 'Systems IO',
+          summary: '2 articles centered on Systems IO.',
+          articles: [hnArticle, lobstersArticle],
+        },
+      ],
+      topStories: [
+        {
+          article: hnArticle,
+          reason: 'Publisher benchmark linked from aggregator.',
+          status: 'new',
+          sourceCount: 1,
+          relatedArticleIds: ['art-hn'],
+        },
+      ],
+      missedStories: [
+        {
+          article: lobstersArticle,
+          reason: 'Testing write-up with active thread.',
+          status: 'new',
+          sourceCount: 1,
+          relatedArticleIds: ['art-lobsters'],
+        },
+        {
+          article: directArticle,
+          reason: 'Direct kernel engineering post.',
+          status: 'ongoing',
+          sourceCount: 1,
+          relatedArticleIds: ['art-direct'],
+        },
+      ],
+      briefing: {
+        headline: 'Aggregator & Reader Routing Briefing',
+        summary: 'Publisher links and discussion threads.',
+        topSignal: [
+          {
+            article: hnArticle,
+            reason: 'Publisher benchmark linked from aggregator.',
+            status: 'new',
+            sourceCount: 1,
+            relatedArticleIds: ['art-hn'],
+          },
+        ],
+        worthYourTime: [
+          {
+            article: lobstersArticle,
+            reason: 'Testing write-up with active thread.',
+            status: 'new',
+            sourceCount: 1,
+            relatedArticleIds: ['art-lobsters'],
+          },
+          {
+            article: directArticle,
+            reason: 'Direct kernel engineering post.',
+            status: 'ongoing',
+            sourceCount: 1,
+            relatedArticleIds: ['art-direct'],
+          },
+        ],
+        whatChanged: [],
+        uncertainty: [],
+      },
+    });
+
+    const interactionPayloads: Array<Record<string, unknown>> = [];
+    const ctx = await mountDigestPage(
+      async (url, init) => {
+        if (url.pathname === '/api/interactions') {
+          const parsed = JSON.parse(String(init?.body || '{}')) as Record<
+            string,
+            unknown
+          >;
+          interactionPayloads.push(parsed);
+          return Response.json({
+            ok: true,
+            hidden: Boolean(parsed.hideOnOpen),
+          });
+        }
+        return Response.json(fixture);
+      },
+      {
+        pageData: {
+          globalSettings: {
+            articleOpenMode: 'app',
+            hideOnOpen: true,
+          },
+        },
+      },
+    );
+    await ctx.flushUi();
+
+    // Expand All included so all three card surfaces (Recommended, Related themes, All included) are mounted
+    ctx.activateButton(ctx.findButtonByText('Browse 3'));
+    await ctx.flushUi();
+    assertAllVisibleLabelsMatchAccessibleNames(ctx.target);
+
+    // Track synthetic background-tab clicks dispatched on temporary <a> elements appended to document.body
+    const backgroundTabClicks: Array<{
+      href: string;
+      ctrlKey: boolean;
+      metaKey: boolean;
+    }> = [];
+    const onBodyClick = (ev: Event) => {
+      const anchor = ev.target as HTMLAnchorElement | null;
+      if (
+        anchor?.tagName === 'A' &&
+        !ctx.target.contains(anchor) &&
+        anchor.getAttribute('target') === '_blank'
+      ) {
+        const mouseEv = ev as MouseEvent;
+        backgroundTabClicks.push({
+          href: anchor.getAttribute('href') || anchor.href,
+          ctrlKey: Boolean(mouseEv.ctrlKey),
+          metaKey: Boolean(mouseEv.metaKey),
+        });
+      }
+    };
+    ctx.document.body.addEventListener('click', onBodyClick);
+
+    // 1. Open source anchors across Recommended reading, Related themes, and All included bind to external_url
+    for (const selector of [
+      'article[data-digest-card="recommended:art-hn"] a[data-digest-source-link]',
+      'article[data-digest-card="theme:0:art-hn"] a[data-digest-source-link]',
+      'article[data-digest-card="included:art-hn"] a[data-digest-source-link]',
+    ]) {
+      const sourceAnchor = ctx.target.querySelector(
+        selector,
+      ) as HTMLAnchorElement | null;
+      expect(sourceAnchor?.getAttribute('href')).toBe(
+        'https://publisher.example.org/zero-copy-io',
+      );
+      expect(sourceAnchor?.getAttribute('rel')).toBe('noopener noreferrer');
+    }
+
+    // 2. Inline Discuss links render when resolveArticleDiscussionUrl returns a distinct URL, and omit when none exists
+    for (const selector of [
+      'article[data-digest-card="recommended:art-hn"] a[data-digest-discussion-link]',
+      'article[data-digest-card="theme:0:art-hn"] a[data-digest-discussion-link]',
+      'article[data-digest-card="included:art-hn"] a[data-digest-discussion-link]',
+    ]) {
+      const discussAnchor = ctx.target.querySelector(
+        selector,
+      ) as HTMLAnchorElement | null;
+      expect(discussAnchor?.getAttribute('href')).toBe(
+        'https://news.ycombinator.com/item?id=424242',
+      );
+    }
+    expect(
+      ctx.target.querySelector(
+        'article[data-digest-card="recommended:art-direct"] a[data-digest-discussion-link]',
+      ),
+    ).toBeNull();
+
+    // 3. Pressing 'o' on a tab-mode feed opens external_url in a new tab, records 'open', updates Read/Unread/hiddenRead, and keeps card visible
+    const hnPrimary = ctx.target.querySelector(
+      'article[data-digest-card="recommended:art-hn"] a[data-digest-primary-link]',
+    ) as HTMLAnchorElement;
+    expect(hnPrimary.getAttribute('href')).toBe(
+      'https://publisher.example.org/zero-copy-io',
+    );
+    hnPrimary.focus();
+
+    expect(ctx.pressShortcut('c')).toEqual({
+      handled: true,
+      defaultPrevented: true,
+    });
+    expect(ctx.windowOpenSpy).toHaveBeenLastCalledWith(
+      'https://news.ycombinator.com/item?id=424242',
+      '_blank',
+      'noopener,noreferrer',
+    );
+    expect(interactionPayloads).toHaveLength(0);
+
+    expect(ctx.pressShortcut('o')).toEqual({
+      handled: true,
+      defaultPrevented: true,
+    });
+    await ctx.flushUi();
+
+    expect(ctx.windowOpenSpy).toHaveBeenLastCalledWith(
+      'https://publisher.example.org/zero-copy-io',
+      '_blank',
+      'noopener,noreferrer',
+    );
+    expect(interactionPayloads).toHaveLength(1);
+    expect(interactionPayloads[0]).toMatchObject({
+      articleId: 'art-hn',
+      type: 'open',
+      hideOnOpen: true,
+    });
+    expect(ctx.target.textContent).toContain('1 hidden read included');
+    expect(
+      ctx.target.querySelector('article[data-digest-card="recommended:art-hn"]')
+        ?.textContent,
+    ).toContain('Hidden read');
+    expect(
+      ctx.target.querySelector('article[data-digest-card="included:art-hn"]')
+        ?.textContent,
+    ).toContain('hidden read');
+
+    // 4. Clicking Open source on lobsters aggregator story opens external_url and records 'open'
+    const lobstersSource = ctx.target.querySelector(
+      'article[data-digest-card="recommended:art-lobsters"] a[data-digest-source-link]',
+    ) as HTMLAnchorElement;
+    lobstersSource.dispatchEvent(new ctx.Event('click', { bubbles: true }));
+    await ctx.flushUi();
+
+    expect(ctx.windowOpenSpy).toHaveBeenLastCalledWith(
+      'https://engineering.example.org/sim-testing',
+      '_blank',
+      'noopener,noreferrer',
+    );
+    expect(interactionPayloads).toHaveLength(2);
+    expect(interactionPayloads[1]).toMatchObject({
+      articleId: 'art-lobsters',
+      type: 'open',
+      hideOnOpen: true,
+    });
+    expect(ctx.target.textContent).toContain('2 hidden read included');
+
+    // 5. Pressing 'o' on iframe-mode feed navigates to /articles/[id] without hardcoded mode=app; 'c' ignores when no discussion URL; 'b' opens background tab & marks read; 'v' opens external tab
+    const directPrimary = ctx.target.querySelector(
+      'article[data-digest-card="recommended:art-direct"] a[data-digest-primary-link]',
+    ) as HTMLAnchorElement;
+    expect(directPrimary.getAttribute('href')).toBe(
+      '/articles/art-direct?from=%2Fdigest',
+    );
+    directPrimary.focus();
+
+    expect(ctx.pressShortcut('c')).toEqual({
+      handled: false,
+      defaultPrevented: false,
+    });
+
+    expect(ctx.pressShortcut('o')).toEqual({
+      handled: true,
+      defaultPrevented: true,
+    });
+    await ctx.flushUi();
+    expect(ctx.sessionStorage.getItem('feed-me-maybe:reader-queue')).toContain(
+      '"art-direct"',
+    );
+    expect(ctx.bridge.gotoCalls).toContain(
+      '/articles/art-direct?from=%2Fdigest&queued=1',
+    );
+    expect(ctx.bridge.gotoCalls.some((href) => href.includes('mode='))).toBe(
+      false,
+    );
+
+    expect(ctx.pressShortcut('b')).toEqual({
+      handled: true,
+      defaultPrevented: true,
+    });
+    await ctx.flushUi();
+    expect(backgroundTabClicks).toHaveLength(1);
+    expect(backgroundTabClicks[0]?.href).toBe(
+      'https://kernel.example.org/wakeup-latency',
+    );
+    expect(interactionPayloads).toHaveLength(3);
+    expect(interactionPayloads[2]).toMatchObject({
+      articleId: 'art-direct',
+      type: 'open',
+      hideOnOpen: true,
+    });
+    expect(ctx.target.textContent).toContain('3 hidden read included');
+
+    // Pressing 'v' on lobsters story opens publisher external_url in foreground tab
+    const lobstersPrimary = ctx.target.querySelector(
+      'article[data-digest-card="recommended:art-lobsters"] a[data-digest-primary-link]',
+    ) as HTMLAnchorElement;
+    lobstersPrimary.focus();
+    expect(ctx.pressShortcut('v')).toEqual({
+      handled: true,
+      defaultPrevented: true,
+    });
+    await ctx.flushUi();
+    expect(ctx.windowOpenSpy).toHaveBeenLastCalledWith(
+      'https://engineering.example.org/sim-testing',
+      '_blank',
+      'noopener,noreferrer',
+    );
+
+    ctx.document.body.removeEventListener('click', onBodyClick);
     await ctx.unmountPage();
   });
 });

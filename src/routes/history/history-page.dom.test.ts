@@ -98,6 +98,7 @@ import {
   getCachedHistoryArticles,
 } from '#lib/offline/index.ts';
 import HistoryPage from './+page.svelte';
+import SavedPage from '../saved/+page.svelte';
 
 function createStorageMock(): Storage {
   const store = new Map<string, string>();
@@ -162,14 +163,22 @@ describe('/history +page.svelte pagination, offline shelf fallback, sign-out cle
         private cb: IntersectionObserverCallback;
         constructor(cb: IntersectionObserverCallback) {
           this.cb = cb;
-          triggerSentinelIntersect = () => {
-            this.cb(
-              [{ isIntersecting: true } as IntersectionObserverEntry],
-              this as unknown as IntersectionObserver,
-            );
-          };
         }
-        observe() {}
+        observe(el: Element) {
+          if (!(el as HTMLElement)?.dataset?.articleId) {
+            triggerSentinelIntersect = () => {
+              this.cb(
+                [
+                  {
+                    isIntersecting: true,
+                    target: el,
+                  } as IntersectionObserverEntry,
+                ],
+                this as unknown as IntersectionObserver,
+              );
+            };
+          }
+        }
         unobserve() {}
         disconnect() {}
       },
@@ -546,5 +555,340 @@ describe('/history +page.svelte pagination, offline shelf fallback, sign-out cle
       expect(env.container.textContent).toContain('Initial Cached Read 1');
       expect(env.container.textContent).toContain('Initial Cached Read 2');
     });
+  });
+
+  it('retains page 2+ cards and active button focus across Like, Save, SSE count invalidations, and OFFLINE_ARTICLES_CHANGED_EVENT on /history and /saved', async () => {
+    csrfMocks.fetchWithCsrf.mockImplementation(
+      async (_url: string, init?: RequestInit) => {
+        const payload = JSON.parse(String(init?.body ?? '{}')) as {
+          action?: string;
+        };
+        const action = payload.action;
+        return Response.json({
+          operationId: `op-${action}`,
+          serverRevision: 12,
+          serverStateAt: 1_727_000_005_000,
+          changes: [
+            {
+              changed: true,
+              createdAt: 1_727_000_005_000,
+              after: {
+                read: true,
+                saved: action === 'unsave' ? false : true,
+                hidden: false,
+                thumbsUp: action === 'thumbs_up',
+                thumbsDown: false,
+              },
+            },
+          ],
+        });
+      },
+    );
+
+    const historyPage1 = Array.from({ length: 25 }, (_, i) => ({
+      id: `hist-p1-${i + 1}`,
+      url: `https://example.com/hist-p1-${i + 1}`,
+      title: `History Page 1 Story ${i + 1}`,
+      feed_id: 'feed-1',
+      feed_title: 'Active Feed',
+      feed_enabled: true,
+      read: true,
+      saved: false,
+      thumbs_up: false,
+      read_at: 50_000 - i * 10,
+      hidden: false,
+    }));
+
+    const fetchMock = vi.fn(async () =>
+      Response.json({
+        articles: [
+          {
+            id: 'hist-p2-1',
+            url: 'https://example.com/hist-p2-1',
+            title: 'History Page 2 Story 1',
+            feed_id: 'feed-1',
+            feed_title: 'Active Feed',
+            feed_enabled: true,
+            read: true,
+            saved: false,
+            thumbs_up: false,
+            read_at: 20_000,
+            hidden: false,
+          },
+        ],
+        page: 2,
+        hasMore: false,
+        nextCursor: null,
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const historyData = createReactiveBox({
+      articles: historyPage1,
+      page: 1,
+      totalPages: 2,
+      totalArticles: 26,
+      initialHasMore: true,
+      nextCursor: 'cursor-hist-p2' as string | null,
+      snapshotAt: 1_727_000_000_000,
+      snapshotRevision: 11,
+      offlineFallback: false,
+    });
+
+    mounted = mount(HistoryPage, {
+      target: mainEl,
+      props: {
+        get data() {
+          return historyData.current;
+        },
+      },
+    });
+    flushSync();
+    await tick();
+
+    expect(env.container.textContent).toContain('26 read stories.');
+
+    // Load page 2
+    triggerSentinelIntersect!();
+    flushSync();
+    await vi.waitFor(() => {
+      expect(env.container.querySelector('#article-hist-p2-1')).toBeTruthy();
+    });
+
+    // Focus and click Like on page 2 card; simulate layout app:reader-counts refresh + SSE new_articles refresh
+    const p2Card = env.container.querySelector('#article-hist-p2-1')!;
+    const p2LikeBtn = p2Card.querySelector(
+      'button[aria-label="Like History Page 2 Story 1"]',
+    ) as HTMLButtonElement;
+    p2LikeBtn.focus();
+    expect(env.document.activeElement).toBe(p2LikeBtn);
+    p2LikeBtn.click();
+    flushSync();
+
+    await vi.waitFor(() => {
+      expect(navMocks.invalidate).toHaveBeenCalledWith('app:reader-counts');
+    });
+    // Simulate layout data replacement caused by invalidate('app:reader-counts') and SSE new_articles
+    pageState.page.data = {
+      ...pageState.page.data,
+      totalUnread: 14,
+    };
+    flushSync();
+    await tick();
+
+    expect(env.container.querySelector('#article-hist-p2-1')).toBeTruthy();
+    expect(env.document.activeElement).toBe(p2LikeBtn);
+
+    // Focus and click Save on page 2 card
+    const p2SaveBtn = p2Card.querySelector(
+      'button[aria-label="Save History Page 2 Story 1"]',
+    ) as HTMLButtonElement;
+    p2SaveBtn.focus();
+    p2SaveBtn.click();
+    flushSync();
+    await tick();
+    pageState.page.data = {
+      ...pageState.page.data,
+      savedCount: 1,
+    };
+    flushSync();
+    await tick();
+
+    expect(env.container.querySelector('#article-hist-p2-1')).toBeTruthy();
+    expect(env.document.activeElement).toBe(p2SaveBtn);
+    expect(env.container.textContent).toContain('26 read stories.');
+
+    // Offline mutation on /history reconciles header story count via OFFLINE_ARTICLES_CHANGED_EVENT
+    await enqueueOfflineMutation('reader', {
+      articleId: 'hist-p2-1',
+      type: 'unread',
+    });
+    flushSync();
+    await vi.waitFor(() => {
+      expect(env.container.textContent).toContain('25 read stories.');
+      expect(env.container.querySelector('#article-hist-p2-1')).toBeNull();
+    });
+
+    await unmount(mounted);
+    mounted = null;
+    mainEl.innerHTML = '';
+    navMocks.invalidate.mockClear();
+
+    // Now verify /saved retains page 2+ cards and active button focus across Like & SSE, and does not resurrect unsaved solo cards
+    pageState.page.url = new URL('http://localhost/saved');
+    const savedPage1 = Array.from({ length: 25 }, (_, i) => ({
+      id: `saved-p1-${i + 1}`,
+      url: `https://example.com/saved-p1-${i + 1}`,
+      title: `Saved Page 1 Story ${i + 1}`,
+      feed_id: 'feed-1',
+      feed_title: 'Active Feed',
+      feed_enabled: true,
+      read: false,
+      saved: true,
+      thumbs_up: false,
+      hidden: false,
+    }));
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        Response.json({
+          articles: [
+            {
+              id: 'saved-p2-1',
+              url: 'https://example.com/saved-p2-1',
+              title: 'Saved Page 2 Story 1',
+              feed_id: 'feed-1',
+              feed_title: 'Active Feed',
+              feed_enabled: true,
+              read: false,
+              saved: true,
+              thumbs_up: false,
+              hidden: false,
+            },
+          ],
+          page: 2,
+          hasMore: false,
+          nextCursor: null,
+        }),
+      ),
+    );
+
+    const savedData = createReactiveBox({
+      articles: savedPage1,
+      page: 1,
+      totalPages: 2,
+      totalArticles: 26,
+      initialHasMore: true,
+      nextCursor: 'cursor-saved-p2' as string | null,
+      snapshotAt: 1_727_000_010_000,
+      snapshotRevision: 15,
+      serverStateAt: 1_727_000_010_000,
+      offlineFallback: false,
+    });
+
+    mounted = mount(SavedPage, {
+      target: mainEl,
+      props: {
+        get data() {
+          return savedData.current;
+        },
+      },
+    });
+    flushSync();
+    await vi.waitFor(() => {
+      expect(env.container.textContent).toContain('26 saved articles');
+    });
+
+    triggerSentinelIntersect!();
+    flushSync();
+    await vi.waitFor(() => {
+      expect(env.container.querySelector('#article-saved-p2-1')).toBeTruthy();
+    });
+
+    const savedP2Card = env.container.querySelector('#article-saved-p2-1')!;
+    const savedP2LikeBtn = savedP2Card.querySelector(
+      'button[aria-label="Like Saved Page 2 Story 1"]',
+    ) as HTMLButtonElement;
+    savedP2LikeBtn.focus();
+    savedP2LikeBtn.click();
+    flushSync();
+
+    await vi.waitFor(() => {
+      expect(navMocks.invalidate).toHaveBeenCalledWith('app:reader-counts');
+    });
+    // Simulate SSE new_articles layout count refresh
+    pageState.page.data = {
+      ...pageState.page.data,
+      totalUnread: 20,
+    };
+    flushSync();
+    await tick();
+
+    expect(env.container.querySelector('#article-saved-p2-1')).toBeTruthy();
+    expect(env.document.activeElement).toBe(savedP2LikeBtn);
+    expect(env.container.textContent).toContain('26 saved articles');
+  });
+
+  it('updates /saved header count to 0, focuses named emptyState region, and does not resurrect an unsaved solo server card on OFFLINE_ARTICLES_CHANGED_EVENT', async () => {
+    pageState.page.url = new URL('http://localhost/saved');
+    csrfMocks.fetchWithCsrf.mockImplementation(async () =>
+      Response.json({
+        operationId: 'op-unsave-solo',
+        serverRevision: 19,
+        serverStateAt: 1_727_000_025_000,
+        changes: [
+          {
+            changed: true,
+            createdAt: 1_727_000_025_000,
+            after: {
+              read: false,
+              saved: false,
+              hidden: false,
+              thumbsUp: false,
+              thumbsDown: false,
+            },
+          },
+        ],
+      }),
+    );
+
+    mounted = mount(SavedPage, {
+      target: mainEl,
+      props: {
+        data: {
+          articles: [
+            {
+              id: 'saved-solo-1',
+              url: 'https://example.com/saved-solo-1',
+              title: 'Solo Saved Story',
+              feed_id: 'feed-1',
+              feed_title: 'Active Feed',
+              feed_enabled: true,
+              read: false,
+              saved: true,
+              thumbs_up: false,
+              hidden: false,
+            },
+          ],
+          page: 1,
+          totalPages: 1,
+          totalArticles: 1,
+          initialHasMore: false,
+          nextCursor: null,
+          snapshotAt: 1_727_000_020_000,
+          snapshotRevision: 18,
+          serverStateAt: 1_727_000_020_000,
+          offlineFallback: false,
+        },
+      },
+    });
+    flushSync();
+    await vi.waitFor(() => {
+      expect(env.container.textContent).toContain('1 saved article');
+    });
+
+    const soloUnsaveBtn = env.container.querySelector(
+      'button[aria-label="Save Solo Saved Story"][aria-pressed="true"]',
+    ) as HTMLButtonElement;
+    soloUnsaveBtn.focus();
+    soloUnsaveBtn.click();
+    flushSync();
+
+    await vi.waitFor(() => {
+      expect(env.container.textContent).toContain('0 saved articles');
+      expect(env.container.querySelector('#article-saved-solo-1')).toBeNull();
+      const emptyRegion = env.container.querySelector('[role="region"]');
+      expect(emptyRegion).toBeTruthy();
+      expect(env.document.activeElement).toBe(emptyRegion);
+    });
+
+    // Dispatching OFFLINE_ARTICLES_CHANGED_EVENT must not resurrect the unsaved card or double-decrement savedCount
+    env.window.dispatchEvent(
+      new env.window.Event('feed-me-maybe:offline-articles-changed'),
+    );
+    flushSync();
+    await tick();
+    expect(env.container.textContent).toContain('0 saved articles');
+    expect(env.container.querySelector('#article-saved-solo-1')).toBeNull();
   });
 });
