@@ -1,6 +1,10 @@
 import { DOMParser } from 'linkedom';
 import Parser from 'rss-parser';
-import { ensureHttpsWww, isRedditUrl } from '#lib/reddit-comments.ts';
+import {
+  deriveRedditThreadPermalink,
+  ensureHttpsWww,
+  isRedditUrl,
+} from '#lib/reddit-comments.ts';
 import {
   decodeHtmlEntities,
   escapeHtmlAttribute,
@@ -482,7 +486,7 @@ export function areEquivalentRedditTargetUrls(
 }
 
 const MAX_ATOM_FOOTER_SCAN_CHARS = 16_384;
-const REDDIT_COMMENT_ENTRY_ID_RE = /^(?:tag:[^:]+,\d+:)?t1_[a-z0-9_-]+$/i;
+const REDDIT_COMMENT_ENTRY_ID_RE = /^(?:tag:[^:]+,\d+:)?t1_([a-z0-9_-]+)$/i;
 
 function findAnchorCloseTagEnd(html: string, closeStart: number): number {
   if (
@@ -512,9 +516,11 @@ export function extractRedditAtomFooterLinks(options: {
   if (!entryIsReddit && !baseIsReddit) return {};
 
   const resolvedBase = baseUrl || entryUrl || 'https://www.reddit.com';
-  const isCommentEntry = REDDIT_COMMENT_ENTRY_ID_RE.test(
+  const commentEntryMatch = REDDIT_COMMENT_ENTRY_ID_RE.exec(
     (entryId || '').trim(),
   );
+  const isCommentEntry = Boolean(commentEntryMatch);
+  const commentEntryId = commentEntryMatch?.[1];
   let linkHref = '';
   let commentsHref = '';
 
@@ -590,17 +596,21 @@ export function extractRedditAtomFooterLinks(options: {
   if (commentsHref) {
     const resolvedComments = safeHttpUrl(commentsHref, resolvedBase);
     if (resolvedComments) {
-      commentsUrl = resolvedComments;
+      commentsUrl = isCommentEntry
+        ? deriveRedditThreadPermalink(resolvedComments, {
+            isComment: true,
+            commentId: commentEntryId,
+          })
+        : resolvedComments;
     }
   }
-  if (!commentsUrl && !isCommentEntry && entryIsReddit) {
-    try {
-      if (new URL(entryUrl).pathname.toLowerCase().includes('/comments/')) {
-        commentsUrl = entryUrl;
-      }
-    } catch {
-      // Ignore malformed entry URLs.
-    }
+  if (!commentsUrl && entryIsReddit) {
+    commentsUrl = isCommentEntry
+      ? deriveRedditThreadPermalink(entryUrl, {
+          isComment: true,
+          commentId: commentEntryId,
+        })
+      : deriveRedditThreadPermalink(entryUrl);
   }
 
   return {

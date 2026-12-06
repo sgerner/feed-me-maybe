@@ -419,6 +419,13 @@ describe('parseRedditPost', () => {
       't1',
     );
     expect(comment.guid).toBe('t1_com1');
+    expect(comment.url).toBe(
+      'https://www.reddit.com/r/rust/comments/abc/async_rust/com1/',
+    );
+    expect(comment.commentsUrl).toBe(
+      'https://www.reddit.com/r/rust/comments/abc/async_rust/',
+    );
+    expect(comment.externalUrl).toBeUndefined();
     expect(comment.title).toBe('/u/carol on Async & Await in Rust — 2026');
     expect(comment.content).toContain('<b>insight</b>');
     expect(comment.content).not.toContain('script');
@@ -475,6 +482,13 @@ describe('parseRedditPost', () => {
       },
       't1',
     );
+    expect(commentFromHtml.url).toBe(
+      'https://www.reddit.com/r/reactjs/comments/jsx/comhtml1/',
+    );
+    expect(commentFromHtml.commentsUrl).toBe(
+      'https://www.reddit.com/r/reactjs/comments/jsx/',
+    );
+    expect(commentFromHtml.externalUrl).toBeUndefined();
     expect(commentFromHtml.content).toContain(
       '<code>&lt;Button variant="primary" /&gt;</code>',
     );
@@ -1383,8 +1397,332 @@ describe('fetchRedditSource', () => {
       'https://www.reddit.com/r/test/comments/self1/self_post/',
     );
     expect(result.items[2]?.externalUrl).toBeUndefined();
+    expect(result.items[2]?.commentsUrl).toBe(
+      'https://www.reddit.com/r/test/comments/self1/self_post/',
+    );
     expect(result.items[3]?.externalUrl).toBeUndefined();
     expect(result.items[4]?.externalUrl).toBeUndefined();
+  });
+
+  it('passes REDDIT_USER_AGENT or per-feed userAgent override to primary .rss requests', async () => {
+    const originalUa = process.env.REDDIT_USER_AGENT;
+    try {
+      delete process.env.REDDIT_USER_AGENT;
+      vi.mocked(fetchFeed).mockResolvedValue({
+        success: true,
+        items: [
+          {
+            title: 'RSS Post',
+            url: 'https://www.reddit.com/r/test/comments/a/b/',
+          } as any,
+        ],
+      });
+
+      const source = normalizeRedditUrl('https://www.reddit.com/r/test');
+      await fetchRedditSource(source);
+      expect(fetchFeed).toHaveBeenLastCalledWith(
+        source.fetchUrl,
+        expect.objectContaining({
+          userAgent: 'web:feed-me-maybe:v1.0 (by /u/sgerner)',
+        }),
+      );
+
+      process.env.REDDIT_USER_AGENT =
+        'web:feed-me-maybe:v1.0 (by /u/your_reddit_username)';
+      await fetchRedditSource(source);
+      expect(fetchFeed).toHaveBeenLastCalledWith(
+        source.fetchUrl,
+        expect.objectContaining({
+          userAgent: 'web:feed-me-maybe:v1.0 (by /u/your_reddit_username)',
+        }),
+      );
+
+      await fetchRedditSource(source, {
+        userAgent: '  custom:per-feed:v1.0  ',
+      });
+      expect(fetchFeed).toHaveBeenLastCalledWith(
+        source.fetchUrl,
+        expect.objectContaining({
+          userAgent: 'custom:per-feed:v1.0',
+        }),
+      );
+    } finally {
+      if (originalUa === undefined) delete process.env.REDDIT_USER_AGENT;
+      else process.env.REDDIT_USER_AGENT = originalUa;
+    }
+  });
+
+  it('falls back to .json on .rss HTTP 429, preserves rssResult.retryAt unless .json supplies a newer Retry-After, and short-circuits 410 and SSRF errors', async () => {
+    const source = normalizeRedditUrl('https://www.reddit.com/r/test');
+    const rssRetryAt = Date.now() + 300_000;
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: false,
+      items: [],
+      httpStatus: 429,
+      retryAt: rssRetryAt,
+      error: 'HTTP error 429',
+    });
+    const mockJsonOk = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-type': 'application/json' }),
+      text: async () =>
+        JSON.stringify({
+          data: {
+            children: [
+              {
+                kind: 't3',
+                data: {
+                  id: 'ok429',
+                  title: 'Recovered via JSON',
+                  permalink: '/r/test/comments/ok429/recovered/',
+                  is_self: true,
+                  subreddit: 'test',
+                },
+              },
+            ],
+          },
+        }),
+    });
+    vi.stubGlobal('fetch', mockJsonOk);
+
+    const recovered = await fetchRedditSource(source);
+    expect(recovered.success).toBe(true);
+    expect(recovered.items[0]?.title).toBe('Recovered via JSON');
+    expect(mockJsonOk).toHaveBeenCalledTimes(1);
+
+    // Both .rss and .json fail, and .json omits Retry-After -> preserve rssResult.retryAt
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: false,
+      items: [],
+      httpStatus: 429,
+      retryAt: rssRetryAt,
+      error: 'HTTP error 429',
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: false,
+        status: 403,
+        headers: new Headers(),
+        text: async () => 'Blocked',
+      }),
+    );
+    const preservedOn403 = await fetchRedditSource(source);
+    expect(preservedOn403).toMatchObject({
+      success: false,
+      httpStatus: 403,
+      retryAt: rssRetryAt,
+    });
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: false,
+      items: [],
+      httpStatus: 429,
+      retryAt: rssRetryAt,
+      error: 'HTTP error 429',
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: false,
+        status: 429,
+        headers: new Headers(),
+        text: async () => '',
+      }),
+    );
+    const preservedOn429 = await fetchRedditSource(source);
+    expect(preservedOn429).toMatchObject({
+      success: false,
+      httpStatus: 429,
+      retryAt: rssRetryAt,
+    });
+
+    // .json supplies a newer valid Retry-After -> use .json retryAt
+    const before = Date.now();
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: false,
+      items: [],
+      httpStatus: 429,
+      retryAt: before + 60_000,
+      error: 'HTTP error 429',
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: false,
+        status: 429,
+        headers: new Headers({ 'retry-after': '900' }),
+        text: async () => '',
+      }),
+    );
+    const replacedRetry = await fetchRedditSource(source);
+    expect(replacedRetry.retryAt).toBeGreaterThanOrEqual(before + 900_000);
+
+    // HTTP 410 and SSRF error codes short-circuit without hitting .json
+    const neverCalledFetch = vi.fn();
+    vi.stubGlobal('fetch', neverCalledFetch);
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: false,
+      items: [],
+      httpStatus: 410,
+      permanentFailure: true,
+      error: 'HTTP error 410',
+    });
+    const gone = await fetchRedditSource(source);
+    expect(gone.httpStatus).toBe(410);
+    expect(neverCalledFetch).not.toHaveBeenCalled();
+
+    for (const errorCode of [
+      'invalid_url',
+      'private_network',
+      'unsafe_redirect',
+      'too_many_redirects',
+    ] as const) {
+      vi.mocked(fetchFeed).mockResolvedValueOnce({
+        success: false,
+        items: [],
+        errorCode,
+        permanentFailure: true,
+        error: `Blocked: ${errorCode}`,
+      });
+      const ssrfResult = await fetchRedditSource(source);
+      expect(ssrfResult.errorCode).toBe(errorCode);
+      expect(neverCalledFetch).not.toHaveBeenCalled();
+    }
+  });
+
+  it('preserves validators on headerless .rss 304 and resolves .json fallback validators from .json first, then rssResult, then options', async () => {
+    const source = normalizeRedditUrl('https://www.reddit.com/search?q=quiet');
+    const neverCalledFetch = vi.fn();
+    vi.stubGlobal('fetch', neverCalledFetch);
+
+    // Primary .rss 304 without repeated ETag / Last-Modified headers preserves options
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      notModified: true,
+      httpStatus: 304,
+      items: [],
+    });
+    const rss304 = await fetchRedditSource(source, {
+      etag: 'W/"cached-rss-etag"',
+      lastModified: 'Sun, 06 Dec 2026 00:00:00 GMT',
+    });
+    expect(rss304).toMatchObject({
+      success: true,
+      notModified: true,
+      httpStatus: 304,
+      etag: 'W/"cached-rss-etag"',
+      lastModified: 'Sun, 06 Dec 2026 00:00:00 GMT',
+    });
+    expect(neverCalledFetch).not.toHaveBeenCalled();
+
+    // Zero-item .rss HTTP 200 + headerless .json HTTP 200 preserves rssResult validators over options
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      httpStatus: 200,
+      items: [],
+      etag: 'W/"fresh-rss-empty-etag"',
+      lastModified: 'Sun, 06 Dec 2026 01:00:00 GMT',
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        text: async () => JSON.stringify({ data: { children: [] } }),
+      }),
+    );
+    const emptyRssValidators = await fetchRedditSource(source, {
+      etag: 'W/"stale-options-etag"',
+      lastModified: 'Sat, 05 Dec 2026 00:00:00 GMT',
+    });
+    expect(emptyRssValidators).toMatchObject({
+      success: true,
+      items: [],
+      etag: 'W/"fresh-rss-empty-etag"',
+      lastModified: 'Sun, 06 Dec 2026 01:00:00 GMT',
+    });
+  });
+
+  it('collapses Atom /comments/ thread entries lazily into one t3_ post with <=500-char Top comments', async () => {
+    const { getRawFetchedItemBodies } =
+      await import('#lib/server/feed/fetcher.ts');
+    const formatMod = await import('#lib/utils/format.ts');
+    const sanitizeSpy = vi.spyOn(formatMod, 'sanitizeHtml');
+
+    try {
+      const opItem = attachLazySanitizedBodies(
+        {
+          guid: 'tag:reddit.com,2005:t3_thread1',
+          url: 'https://www.reddit.com/r/rust/comments/thread1/deep_dive/',
+          title: 'Deep Dive Into Async',
+          author: '/u/alice',
+          categories: ['rust'],
+        },
+        {
+          rawSummary:
+            '<!-- SC_OFF --><div class="md"><p>OP intro paragraph.</p></div><!-- SC_ON -->',
+          summaryBase:
+            'https://www.reddit.com/r/rust/comments/thread1/deep_dive/',
+          rawContent:
+            '<!-- SC_OFF --><div class="md"><p>OP intro paragraph.</p></div><!-- SC_ON -->',
+          contentBase:
+            'https://www.reddit.com/r/rust/comments/thread1/deep_dive/',
+        },
+      );
+      const reply1 = attachLazySanitizedBodies(
+        {
+          guid: 't1_rep1',
+          url: 'https://www.reddit.com/r/rust/comments/thread1/deep_dive/rep1/',
+          title: '/u/bob on Deep Dive Into Async',
+          author: '/u/bob',
+          categories: ['rust'],
+        },
+        {
+          rawSummary: '',
+          summaryBase:
+            'https://www.reddit.com/r/rust/comments/thread1/deep_dive/rep1/',
+          rawContent:
+            '<!-- SC_OFF --><div class="md"><p>Great writeup! <script>alert(1)</script>' +
+            'z'.repeat(520) +
+            '</p></div><!-- SC_ON --> &#32; submitted by &#32; <a href="https://www.reddit.com/user/bob">/u/bob</a>',
+          contentBase:
+            'https://www.reddit.com/r/rust/comments/thread1/deep_dive/rep1/',
+        },
+      );
+
+      vi.mocked(fetchFeed).mockResolvedValueOnce({
+        success: true,
+        items: [opItem, reply1],
+      });
+
+      sanitizeSpy.mockClear();
+      const source = normalizeRedditUrl(
+        'https://www.reddit.com/r/rust/comments/thread1/deep_dive',
+      );
+      const result = await fetchRedditSource(source);
+
+      expect(result.success).toBe(true);
+      expect(result.items).toHaveLength(1);
+      expect(result.items[0]?.guid).toBe('t3_thread1');
+      expect(sanitizeSpy).not.toHaveBeenCalled();
+
+      const rawBodies = getRawFetchedItemBodies(result.items[0]!);
+      expect(rawBodies?.rawSummary).toContain('Top comments:');
+      expect(rawBodies?.rawSummary).not.toContain('submitted by');
+
+      const summary = result.items[0]!.summary!;
+      expect(summary).toContain('Top comments:');
+      expect(summary).toContain('u/bob: Great writeup!');
+      expect(summary).not.toContain('script');
+      expect(summary.length).toBeLessThanOrEqual(500);
+    } finally {
+      sanitizeSpy.mockRestore();
+    }
   });
 });
 
@@ -1735,17 +2073,342 @@ describe('Reddit bidirectional .rss/.json ingestion and publisher crawl integrat
 
     const commentRows = db
       .prepare(
-        'SELECT guid, title, read, jev_score FROM articles WHERE feed_id = ?',
+        'SELECT guid, url, external_url, comments_url, title, read, jev_score FROM articles WHERE feed_id = ?',
       )
       .all('feed-json-first');
     expect(commentRows).toEqual([
       {
         guid: 't1_com201',
+        url: 'https://www.reddit.com/r/rust/comments/p200/borrowing_lifetimes/com201',
+        external_url: '',
+        comments_url:
+          'https://www.reddit.com/r/rust/comments/p200/borrowing_lifetimes/',
         title: '/u/carol on Borrowing & Lifetimes',
         read: 1,
         jev_score: 0.91,
       },
     ]);
+
+    // Also verify fresh .rss-first /user/<name>/comments ingestion stores parent-thread comments_url
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, source_type, enabled, created_at, updated_at)
+       VALUES (?, ?, ?, 'reddit', 1, ?, ?)`,
+    ).run(
+      'feed-user-comments-rss-first',
+      'https://www.reddit.com/user/carol/comments?limit=10',
+      'u/carol comments rss',
+      now,
+      now,
+    );
+    mode = 'rss-ok';
+    const rssCommentsIngest = await ingestFeed({
+      feedId: 'feed-user-comments-rss-first',
+    });
+    expect(rssCommentsIngest).toMatchObject({
+      success: true,
+      articlesFound: 1,
+      articlesNew: 1,
+    });
+    const rssCommentRow = db
+      .prepare(
+        'SELECT guid, url, external_url, comments_url FROM articles WHERE feed_id = ?',
+      )
+      .get('feed-user-comments-rss-first');
+    expect(rssCommentRow).toEqual({
+      guid: 't1_com201',
+      url: 'https://www.reddit.com/r/rust/comments/p200/borrowing_lifetimes/com201',
+      external_url: '',
+      comments_url:
+        'https://www.reddit.com/r/rust/comments/p200/borrowing_lifetimes/',
+    });
+  });
+
+  it('succeeds in one poll on .rss 429 -> .json 200, persists zero-item .rss validators for conditional 304 polls, and collapses /comments/ threads across .rss and .json switches', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { ingestFeed } = await import('#lib/server/feed/ingester.ts');
+    const { discoverAndValidateFeedSource } =
+      await import('#lib/server/feed-management.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    // 1. Discovery + ingestFeed succeed in one poll when .rss returns HTTP 429 and .json returns HTTP 200
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation(async (input: unknown) => {
+        const url = String(input);
+        if (url.includes('.rss')) {
+          return new Response('Too Many Requests', {
+            status: 429,
+            headers: { 'retry-after': '120', 'content-type': 'text/plain' },
+          });
+        }
+        return new Response(JSON.stringify(SUBREDDIT_JSON_PAYLOAD), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }),
+    );
+
+    const discovered = await discoverAndValidateFeedSource({
+      url: 'https://www.reddit.com/r/rust',
+    });
+    expect(discovered.ok).toBe(true);
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, source_type, enabled, created_at, updated_at)
+       VALUES (?, ?, ?, 'reddit', 1, ?, ?)`,
+    ).run(
+      'feed-429-fallback',
+      'https://www.reddit.com/r/rust',
+      'r/rust',
+      now,
+      now,
+    );
+    const poll429 = await ingestFeed({ feedId: 'feed-429-fallback' });
+    expect(poll429).toMatchObject({
+      success: true,
+      articlesFound: 2,
+      articlesNew: 2,
+    });
+
+    // 2. Zero-item Reddit feed stores .rss validators in SQLite and short-circuits subsequent polls on .rss HTTP 304
+    const EMPTY_SEARCH_ATOM_XML = `<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>search results : rarequery</title>
+</feed>`;
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, source_type, enabled, created_at, updated_at)
+       VALUES (?, ?, ?, 'reddit', 1, ?, ?)`,
+    ).run(
+      'feed-quiet-search',
+      'https://www.reddit.com/search?q=rarequery',
+      'search: rarequery',
+      now,
+      now,
+    );
+
+    const quietFetchSpy = vi
+      .fn()
+      .mockImplementation(async (input: unknown, init?: RequestInit) => {
+        const url = String(input);
+        const reqHeaders = new Headers(init?.headers);
+        if (url.includes('.rss')) {
+          if (
+            reqHeaders.get('if-none-match') === 'W/"quiet-rss-v1"' &&
+            reqHeaders.get('if-modified-since') ===
+              'Sun, 06 Dec 2026 02:00:00 GMT'
+          ) {
+            return new Response(null, { status: 304 });
+          }
+          return new Response(EMPTY_SEARCH_ATOM_XML, {
+            status: 200,
+            headers: {
+              'content-type': 'application/atom+xml; charset=UTF-8',
+              etag: 'W/"quiet-rss-v1"',
+              'last-modified': 'Sun, 06 Dec 2026 02:00:00 GMT',
+            },
+          });
+        }
+        return new Response(JSON.stringify({ data: { children: [] } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      });
+    vi.stubGlobal('fetch', quietFetchSpy);
+
+    const quietFirst = await ingestFeed({ feedId: 'feed-quiet-search' });
+    expect(quietFirst).toMatchObject({
+      success: true,
+      articlesFound: 0,
+      articlesNew: 0,
+    });
+    expect(quietFetchSpy).toHaveBeenCalledTimes(2);
+    expect(
+      db
+        .prepare('SELECT etag, last_modified_header FROM feeds WHERE id = ?')
+        .get('feed-quiet-search'),
+    ).toEqual({
+      etag: 'W/"quiet-rss-v1"',
+      last_modified_header: 'Sun, 06 Dec 2026 02:00:00 GMT',
+    });
+
+    quietFetchSpy.mockClear();
+    const quietSecond = await ingestFeed({ feedId: 'feed-quiet-search' });
+    expect(quietSecond).toMatchObject({
+      success: true,
+      articlesFound: 0,
+      articlesNew: 0,
+    });
+    expect(quietFetchSpy).toHaveBeenCalledTimes(1);
+    expect(String(quietFetchSpy.mock.calls[0]?.[0])).toContain('.rss');
+
+    quietFetchSpy.mockClear();
+    const quietThird = await ingestFeed({ feedId: 'feed-quiet-search' });
+    expect(quietThird.success).toBe(true);
+    expect(quietFetchSpy).toHaveBeenCalledTimes(1);
+    expect(String(quietFetchSpy.mock.calls[0]?.[0])).toContain('.rss');
+
+    // 3. Single-thread /r/<sub>/comments/<id> subscription stores one t3_ article with Top comments and zero t1_ rows across .rss <-> .json switches
+    const THREAD_ATOM_XML = `<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Thread Title : rust</title>
+  <entry>
+    <id>t3_th900</id>
+    <title>Thread Title</title>
+    <link href="https://www.reddit.com/r/rust/comments/th900/thread_title/" />
+    <author><name>/u/alice</name></author>
+    <category term="rust" label="r/rust" />
+    <published>2026-03-01T15:00:00+00:00</published>
+    <content type="html">&lt;!-- SC_OFF --&gt;&lt;div class=&quot;md&quot;&gt;&lt;p&gt;Thread OP body.&lt;/p&gt;&lt;/div&gt;&lt;!-- SC_ON --&gt; &amp;#32; submitted by &amp;#32; &lt;a href=&quot;https://www.reddit.com/user/alice&quot;&gt;/u/alice&lt;/a&gt; &lt;br/&gt; &lt;span&gt;&lt;a href=&quot;https://www.reddit.com/r/rust/comments/th900/thread_title/&quot;&gt;[link]&lt;/a&gt;&lt;/span&gt; &amp;#32; &lt;span&gt;&lt;a href=&quot;https://www.reddit.com/r/rust/comments/th900/thread_title/&quot;&gt;[comments]&lt;/a&gt;&lt;/span&gt;</content>
+  </entry>
+  <entry>
+    <id>t1_thc1</id>
+    <title>/u/bob on Thread Title</title>
+    <link href="https://www.reddit.com/r/rust/comments/th900/thread_title/thc1/" />
+    <author><name>/u/bob</name></author>
+    <category term="rust" label="r/rust" />
+    <published>2026-03-01T15:05:00+00:00</published>
+    <content type="html">&lt;!-- SC_OFF --&gt;&lt;div class=&quot;md&quot;&gt;&lt;p&gt;First top comment.&lt;/p&gt;&lt;/div&gt;&lt;!-- SC_ON --&gt;</content>
+  </entry>
+  <entry>
+    <id>t1_thc2</id>
+    <title>/u/carol on Thread Title</title>
+    <link href="https://www.reddit.com/r/rust/comments/th900/thread_title/thc2/" />
+    <author><name>/u/carol</name></author>
+    <category term="rust" label="r/rust" />
+    <published>2026-03-01T15:10:00+00:00</published>
+    <content type="html">&lt;!-- SC_OFF --&gt;&lt;div class=&quot;md&quot;&gt;&lt;p&gt;Second top comment.&lt;/p&gt;&lt;/div&gt;&lt;!-- SC_ON --&gt;</content>
+  </entry>
+</feed>`;
+
+    const THREAD_JSON_PAYLOAD = [
+      {
+        kind: 'Listing',
+        data: {
+          children: [
+            {
+              kind: 't3',
+              data: {
+                id: 'th900',
+                name: 't3_th900',
+                title: 'Thread Title',
+                permalink: '/r/rust/comments/th900/thread_title/',
+                author: 'alice',
+                is_self: true,
+                selftext: 'Thread OP body.',
+                subreddit: 'rust',
+                created_utc: 1772377200,
+              },
+            },
+          ],
+        },
+      },
+      {
+        kind: 'Listing',
+        data: {
+          children: [
+            {
+              kind: 't1',
+              data: {
+                id: 'thc1',
+                name: 't1_thc1',
+                author: 'bob',
+                body: 'First top comment.',
+                score: 15,
+                created_utc: 1772377500,
+              },
+            },
+            {
+              kind: 't1',
+              data: {
+                id: 'thc2',
+                name: 't1_thc2',
+                author: 'carol',
+                body: 'Second top comment.',
+                score: 9,
+                created_utc: 1772377800,
+              },
+            },
+          ],
+        },
+      },
+    ];
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, source_type, enabled, created_at, updated_at)
+       VALUES (?, ?, ?, 'reddit', 1, ?, ?)`,
+    ).run(
+      'feed-thread-sub',
+      'https://www.reddit.com/r/rust/comments/th900/thread_title',
+      'Thread sub',
+      now,
+      now,
+    );
+
+    let threadMode: 'rss' | 'json' = 'rss';
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation(async (input: unknown) => {
+        const url = String(input);
+        if (url.includes('.rss')) {
+          if (threadMode === 'rss') {
+            return new Response(THREAD_ATOM_XML, {
+              status: 200,
+              headers: {
+                'content-type': 'application/atom+xml; charset=UTF-8',
+              },
+            });
+          }
+          return new Response('Rate limited', { status: 429 });
+        }
+        return new Response(JSON.stringify(THREAD_JSON_PAYLOAD), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }),
+    );
+
+    const threadRssFirst = await ingestFeed({ feedId: 'feed-thread-sub' });
+    expect(threadRssFirst).toMatchObject({
+      success: true,
+      articlesFound: 1,
+      articlesNew: 1,
+    });
+
+    threadMode = 'json';
+    const threadJsonFallback = await ingestFeed({ feedId: 'feed-thread-sub' });
+    expect(threadJsonFallback).toMatchObject({
+      success: true,
+      articlesFound: 1,
+      articlesNew: 0,
+    });
+
+    threadMode = 'rss';
+    const threadRssRecovery = await ingestFeed({ feedId: 'feed-thread-sub' });
+    expect(threadRssRecovery).toMatchObject({
+      success: true,
+      articlesFound: 1,
+      articlesNew: 0,
+    });
+
+    const threadRows = db
+      .prepare(
+        'SELECT guid, summary, comments_url FROM articles WHERE feed_id = ?',
+      )
+      .all('feed-thread-sub') as Array<{
+      guid: string;
+      summary: string;
+      comments_url: string;
+    }>;
+    expect(threadRows).toHaveLength(1);
+    expect(threadRows[0]?.guid).toBe('t3_th900');
+    expect(threadRows[0]?.summary).toContain('Top comments:');
+    expect(threadRows[0]?.summary).toContain('First top comment.');
+    expect(threadRows[0]?.summary.length).toBeLessThanOrEqual(500);
+    expect(threadRows[0]?.comments_url).toBe(
+      'https://www.reddit.com/r/rust/comments/th900/thread_title/',
+    );
   });
 
   it('routes background crawl, manual content extraction, and archive mode for .rss link posts to the external publisher URL', async () => {
