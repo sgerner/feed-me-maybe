@@ -510,7 +510,7 @@
   }
 
   $effect(() => {
-    loadProviders();
+    void loadProviders();
   });
 </script>
 

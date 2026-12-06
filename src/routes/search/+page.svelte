@@ -810,7 +810,7 @@
     lastAppliedUrlSearch = nextSearch;
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
       try {
-        replaceState(target, pageStore.state);
+        await replaceState(target, pageStore.state);
       } catch {
         // Non-navigation test contexts may not have a router state.
       }

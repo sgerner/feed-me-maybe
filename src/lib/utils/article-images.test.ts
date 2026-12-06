@@ -786,39 +786,49 @@ describe('extractArticleImages', () => {
         });
       }
 
-      const server = http.createServer(async (req, res) => {
-        const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
-        if (req.method === 'GET' && reqUrl.pathname === '/login') {
-          const data = await loadLogin({
-            cookies: { get: () => undefined },
-            url: reqUrl,
-          } as unknown as Parameters<typeof loadLogin>[0]);
-          const rendered = render(LoginPage, {
-            props: { data: data as never, form: null },
-          });
-          res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-          res.end(rendered.body);
-          return;
-        }
+      const server = http.createServer((req, res) => {
+        (async () => {
+          const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
+          if (req.method === 'GET' && reqUrl.pathname === '/login') {
+            const data = await loadLogin({
+              cookies: { get: () => undefined },
+              url: reqUrl,
+            } as unknown as Parameters<typeof loadLogin>[0]);
+            const rendered = render(LoginPage, {
+              props: { data: data as never, form: null },
+            });
+            res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+            res.end(rendered.body);
+            return;
+          }
 
-        if (req.method === 'GET' && reqUrl.pathname.startsWith('/articles/')) {
-          const id = reqUrl.pathname.slice('/articles/'.length);
-          mockPage.url = reqUrl;
-          const data = await loadArticle({
-            params: { id },
-            locals: { sessionId: 'sess-redos' },
-            url: reqUrl,
-          } as unknown as Parameters<typeof loadArticle>[0]);
-          const rendered = render(ReaderPage, {
-            props: { data: data as never },
-          });
-          res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-          res.end(rendered.body);
-          return;
-        }
+          if (
+            req.method === 'GET' &&
+            reqUrl.pathname.startsWith('/articles/')
+          ) {
+            const id = reqUrl.pathname.slice('/articles/'.length);
+            mockPage.url = reqUrl;
+            const data = await loadArticle({
+              params: { id },
+              locals: { sessionId: 'sess-redos' },
+              url: reqUrl,
+            } as unknown as Parameters<typeof loadArticle>[0]);
+            const rendered = render(ReaderPage, {
+              props: { data: data as never },
+            });
+            res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+            res.end(rendered.body);
+            return;
+          }
 
-        res.writeHead(404);
-        res.end();
+          res.writeHead(404);
+          res.end();
+        })().catch((err) => {
+          if (!res.headersSent) {
+            res.writeHead(500);
+          }
+          res.end(String(err));
+        });
       });
 
       await new Promise<void>((resolve) => {

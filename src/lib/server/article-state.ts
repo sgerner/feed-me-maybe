@@ -3,6 +3,7 @@ import { settlePendingAiMetadataIfIneligibleForArticles } from '#lib/server/ai/e
 import { getDb } from '#lib/server/db/index.ts';
 import { enqueueAiForEligibleArticles } from '#lib/server/feed/job-queue.ts';
 import type { InteractionType } from '#lib/server/interactions.ts';
+import { recordAppError } from '#lib/server/logging.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import {
   refreshRankingAfterFeedback,
@@ -1957,11 +1958,23 @@ export function applyArticleState(
         for (const articleId of webhookArticleIds) {
           const webhookPayload = payloadsById.get(articleId);
           if (webhookPayload) {
-            void dispatchWebhookEvent({
-              type: webhookEventType,
-              timestamp: now,
-              payload: webhookPayload,
-              idempotencyKey: `${operationId}:${webhookEventType}:${articleId}`,
+            void Promise.resolve(
+              dispatchWebhookEvent({
+                type: webhookEventType,
+                timestamp: now,
+                payload: webhookPayload,
+                idempotencyKey: `${operationId}:${webhookEventType}:${articleId}`,
+              }),
+            ).catch((error) => {
+              recordAppError({
+                source: 'article-state.webhook',
+                error,
+                details: {
+                  operationId,
+                  articleId,
+                  eventType: webhookEventType,
+                },
+              });
             });
           }
         }
