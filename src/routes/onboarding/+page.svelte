@@ -490,8 +490,10 @@
           viewBox="0 0 24 24"
           fill="none"
           stroke="currentColor"
-          stroke-width="1.5"><path d="M20 6 9 17l-5-5" /></svg
+          stroke-width="1.5"
         >
+          <path d="M20 6 9 17l-5-5" />
+        </svg>
       </div>
       <h1 class="text-2xl font-bold text-surface-50">You're ready to read</h1>
       {#if addedFeeds.length > 0}

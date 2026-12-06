@@ -985,9 +985,9 @@
       title="Redirected from {candidate.redirectedFromUrl}"
     >
       Redirected from
-      <span class="text-surface-300"
-        >{formatDisplaySiteUrl(candidate.redirectedFromUrl)}</span
-      >
+      <span class="text-surface-300">
+        {formatDisplaySiteUrl(candidate.redirectedFromUrl)}
+      </span>
     </p>
   {/if}
 
@@ -1242,9 +1242,9 @@
     </section>
   {:else}
     <label class="label block">
-      <span class="mb-1 block text-sm font-medium text-surface-200"
-        >Feed URL</span
-      >
+      <span class="mb-1 block text-sm font-medium text-surface-200">
+        Feed URL
+      </span>
       <input
         bind:this={urlInputEl}
         id="{idPrefix}-url"
@@ -1668,13 +1668,14 @@
         stroke-width="2"
         class="shrink-0"
         aria-hidden="true"
-        ><circle cx="12" cy="12" r="10" /><line
+      >
+        <circle cx="12" cy="12" r="10" /><line
           x1="12"
           y1="8"
           x2="12"
           y2="12"
-        /><line x1="12" y1="16" x2="12.01" y2="16" /></svg
-      >
+        /><line x1="12" y1="16" x2="12.01" y2="16" />
+      </svg>
       <span>{feedError}</span>
     </div>
   {/if}

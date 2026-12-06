@@ -25,7 +25,9 @@
     type ShellFeedStateContext,
   } from '#lib/utils/sidebar-state.ts';
 
-  let { data } = $props<{
+  let {
+    data,
+  }: {
     data: {
       articles: OfflineArticle[];
       page: number;
@@ -38,7 +40,7 @@
       serverStateAt?: number | null;
       offlineFallback?: boolean;
     };
-  }>();
+  } = $props();
   const shellFeedState = getContext<ShellFeedStateContext | undefined>(
     SHELL_FEED_STATE_CONTEXT_KEY,
   );

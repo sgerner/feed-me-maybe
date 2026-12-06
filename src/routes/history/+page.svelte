@@ -225,9 +225,9 @@
     subtitle={`${historyCount} read ${historyCount === 1 ? 'story' : 'stories'}.`}
   >
     {#snippet actions()}
-      <a href="/search?q=is%3Aread" class="btn preset-tonal no-underline"
-        >Search read</a
-      >
+      <a href="/search?q=is%3Aread" class="btn preset-tonal no-underline">
+        Search read
+      </a>
     {/snippet}
   </StreamHeader>
 

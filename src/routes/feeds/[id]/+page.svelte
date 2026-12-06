@@ -120,7 +120,9 @@
     finalUrl: string;
   };
 
-  let { data: pageData } = $props<{
+  let {
+    data: pageData,
+  }: {
     data: {
       articles: FeedArticle[];
       feed: FeedData;
@@ -144,7 +146,7 @@
       feedCategories?: string[];
       userId?: string | null;
     };
-  }>();
+  } = $props();
 
   let articles = $state<FeedArticle[]>([]);
   let feed = $state<FeedData>({ error_count: 0 });
@@ -1468,8 +1470,9 @@
             <span
               class="inline-flex items-center gap-1 px-1.5 py-0.5 font-medium"
               style="background: color-mix(in oklch, var(--color-primary-500) 10%, transparent); color: var(--color-primary-300); border-radius: 2px;"
-              >Reddit</span
             >
+              Reddit
+            </span>
             {#if meta.subreddit}
               <span>{meta.subreddit}</span>
             {/if}
@@ -1480,8 +1483,9 @@
               <span>Search: {meta.query}</span>
             {/if}
             {#if meta.redditKind}
-              <span class="capitalize">{meta.redditKind.replace('_', ' ')}</span
-              >
+              <span class="capitalize">
+                {meta.redditKind.replace('_', ' ')}
+              </span>
             {/if}
           </div>
         {/if}
@@ -1493,87 +1497,100 @@
             <span
               class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
               style="background: color-mix(in oklch, var(--color-warning-500) 12%, transparent); color: var(--color-warning-300); border-radius: 2px;"
-              >Disabled</span
             >
+              Disabled
+            </span>
           {:else if feed.poll_suspended_reason === 'gone_410'}
             <span
               class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
               style="background: color-mix(in oklch, var(--color-error-500) 14%, transparent); color: var(--color-error-300); border-radius: 2px;"
-              >Retired (410)</span
             >
+              Retired (410)
+            </span>
           {:else if feed.poll_suspended_reason === 'auth_redirect'}
             <span
               class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
               style="background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--color-warning-300); border-radius: 2px;"
-              >Reauth needed</span
             >
+              Reauth needed
+            </span>
           {:else if feed.poll_suspended_reason === 'credentials_unreadable'}
             <span
               class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
               style="background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--color-warning-300); border-radius: 2px;"
-              >Credentials unreadable</span
             >
+              Credentials unreadable
+            </span>
           {:else if feed.poll_suspended_reason}
             <span
               class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
               style="background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--color-warning-300); border-radius: 2px;"
-              >Auto-paused</span
             >
+              Auto-paused
+            </span>
           {/if}
           {#if feed.redirected_from_url}
             <span
               class="inline-flex max-w-full items-center gap-1 truncate px-2 py-0.5 text-[10px] font-medium"
               style="background: color-mix(in oklch, var(--color-surface-400) 14%, transparent); color: var(--color-surface-200); border-radius: 2px;"
               title="Migrated from {feed.redirected_from_url}"
-              >Migrated from {feed.redirected_from_url}</span
             >
+              Migrated from {feed.redirected_from_url}
+            </span>
           {/if}
           {#if feed.use_proxy}
             <span
               class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
               style="background: color-mix(in oklch, var(--color-primary-500) 12%, transparent); color: var(--color-primary-300); border-radius: 2px;"
-              >Proxy</span
             >
+              Proxy
+            </span>
           {/if}
           {#if feed.fetch_full_text}
             <span
               class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
               style="background: color-mix(in oklch, var(--color-success-500) 14%, transparent); color: var(--color-success-300); border-radius: 2px;"
-              >Full Text</span
             >
+              Full Text
+            </span>
           {/if}
           {#if feed.auth_password_unreadable}
             <span
               class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
               style="background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--color-warning-300); border-radius: 2px;"
-              >Password unreadable</span
             >
+              Password unreadable
+            </span>
           {:else if feed.auth_username || feed.has_auth_password}
             <span
               class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
               style="background: color-mix(in oklch, var(--color-primary-500) 14%, transparent); color: var(--color-primary-300); border-radius: 2px;"
-              >Basic Auth</span
             >
+              Basic Auth
+            </span>
           {/if}
           {#if feed.cookie_header_unreadable}
             <span
               class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
               style="background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--color-warning-300); border-radius: 2px;"
-              >Cookie unreadable</span
             >
+              Cookie unreadable
+            </span>
           {:else if feed.has_cookie_header}
             <span
               class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
               style="background: color-mix(in oklch, var(--color-secondary-500) 14%, transparent); color: var(--color-secondary-300); border-radius: 2px;"
-              >Cookie</span
             >
+              Cookie
+            </span>
           {/if}
           {#if feed.user_agent}
             <span
               class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
               style="background: color-mix(in oklch, var(--color-surface-200) 14%, transparent); color: var(--color-surface-200); border-radius: 2px;"
-              >User-Agent</span
             >
+              User-Agent
+            </span>
           {/if}
           {#if pageData.showHiddenContent}
             <span
@@ -1613,9 +1630,9 @@
               : 'crawls'} pending
           {/if}
           {#if pageData.feedHealth?.lastCrawlError}
-            <span class="block text-surface-300"
-              >{pageData.feedHealth.lastCrawlError}</span
-            >
+            <span class="block text-surface-300">
+              {pageData.feedHealth.lastCrawlError}
+            </span>
           {/if}
         </p>
       {/if}
@@ -1720,10 +1737,11 @@
           fill="none"
           stroke="currentColor"
           stroke-width="2"
-          ><path
-            d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.1a2 2 0 0 1-1-1.72v-.51a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"
-          /><circle cx="12" cy="12" r="3" /></svg
         >
+          <path
+            d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.1a2 2 0 0 1-1-1.72v-.51a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"
+          /><circle cx="12" cy="12" r="3" />
+        </svg>
         <span class="hidden lg:inline">Settings</span>
       </button>
     {/snippet}
@@ -1766,8 +1784,9 @@
           {#if feed.poll_suspended_reason === 'auth_redirect'}
             <p class="text-xs leading-relaxed text-amber-100/85">
               Publisher permanently moved from
-              <span class="font-mono text-amber-200">{redirectFromDisplay}</span
-              >
+              <span class="font-mono text-amber-200">
+                {redirectFromDisplay}
+              </span>
               to
               <span class="font-mono text-amber-200">{redirectToDisplay}</span>.
               Confirm before forwarding {redirectCredentialLabel} to the new origin,
@@ -1787,12 +1806,13 @@
           {:else}
             <p class="text-xs leading-relaxed text-amber-100/85">
               Publisher permanently moved from
-              <span class="font-mono text-amber-200">{redirectFromDisplay}</span
-              >
+              <span class="font-mono text-amber-200">
+                {redirectFromDisplay}
+              </span>
               to
-              <span class="font-mono text-amber-200"
-                >{redirectBannerTargetUrl || redirectToDisplay}</span
-              >, which already exists in your subscriptions. Remove the
+              <span class="font-mono text-amber-200">
+                {redirectBannerTargetUrl || redirectToDisplay}
+              </span>, which already exists in your subscriptions. Remove the
               duplicate feed before authorizing migration, or edit metadata and
               settings safely without migrating.
             </p>
@@ -2132,9 +2152,9 @@
           </select>
         </label>
         <label class="label">
-          <span class="mb-1 block text-sm font-medium"
-            >Poll Interval (minutes)</span
-          >
+          <span class="mb-1 block text-sm font-medium">
+            Poll Interval (minutes)
+          </span>
           <input
             class="input glass-input"
             type="number"
@@ -2222,9 +2242,9 @@
           </p>
         </div>
         <label class="label">
-          <span class="mb-1 block text-sm font-medium"
-            >CSS Selector Rules (optional)</span
-          >
+          <span class="mb-1 block text-sm font-medium">
+            CSS Selector Rules (optional)
+          </span>
           <input
             class="input glass-input font-mono text-sm"
             type="text"
@@ -2554,9 +2574,9 @@
           </div>
         </div>
         <label class="label">
-          <span class="mb-1 block text-sm font-medium"
-            >Remove Elements Selector (optional)</span
-          >
+          <span class="mb-1 block text-sm font-medium">
+            Remove Elements Selector (optional)
+          </span>
           <input
             class="input glass-input font-mono text-sm"
             type="text"
@@ -2699,8 +2719,10 @@
               id="feed-settings-saved"
               class="text-sm text-success-400"
               role="status"
-              in:fade>Settings saved!</span
+              in:fade
             >
+              Settings saved!
+            </span>
           {/if}
         </div>
         <div class="flex flex-wrap items-center gap-3">
@@ -2786,15 +2808,19 @@
           class="feed-sort-tab"
           class:feed-sort-tab-active={!currentUnreadOnly}
           aria-pressed={!currentUnreadOnly}
-          onclick={() => setUnreadFilter(false)}>All</button
+          onclick={() => setUnreadFilter(false)}
         >
+          All
+        </button>
         <button
           type="button"
           class="feed-sort-tab"
           class:feed-sort-tab-active={currentUnreadOnly}
           aria-pressed={currentUnreadOnly}
-          onclick={() => setUnreadFilter(true)}>Unread</button
+          onclick={() => setUnreadFilter(true)}
         >
+          Unread
+        </button>
       </div>
       {#snippet actions()}
         <ArticleSortPills
@@ -3041,9 +3067,9 @@
               class="rounded-sm border border-white/10 bg-white/5 px-2 py-1 text-surface-200"
             >
               Plain text:
-              <strong
-                >{previewResult.plainTextLength.toLocaleString()} chars</strong
-              >
+              <strong>
+                {previewResult.plainTextLength.toLocaleString()} chars
+              </strong>
             </span>
           </div>
 

@@ -1392,8 +1392,10 @@
       <button
         type="button"
         class="btn preset-filled-primary-500"
-        onclick={openAddFeed}>Add feed</button
+        onclick={openAddFeed}
       >
+        Add feed
+      </button>
       <button
         bind:this={importOpmlButtonEl}
         type="button"
@@ -1420,8 +1422,9 @@
           fill="none"
           stroke="currentColor"
           stroke-width="2"
-          ><circle cx="11" cy="11" r="7" /><path d="m20 20-4-4" /></svg
         >
+          <circle cx="11" cy="11" r="7" /><path d="m20 20-4-4" />
+        </svg>
         <input
           bind:this={searchInputEl}
           class="input glass-input w-full pl-10"
@@ -1732,8 +1735,10 @@
         <span
           class="shrink-0 rounded-full px-2 py-1 text-[10px] font-semibold uppercase tracking-wider {statusClass(
             feed,
-          )}">{statusLabel(feed)}</span
+          )}"
         >
+          {statusLabel(feed)}
+        </span>
       </div>
 
       {#if feed.auth_password_unreadable || feed.cookie_header_unreadable}
@@ -1742,15 +1747,17 @@
             <span
               class="inline-flex items-center px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
               style="background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--color-warning-300); border-radius: 2px;"
-              >Password unreadable</span
             >
+              Password unreadable
+            </span>
           {/if}
           {#if feed.cookie_header_unreadable}
             <span
               class="inline-flex items-center px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
               style="background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--color-warning-300); border-radius: 2px;"
-              >Cookie unreadable</span
             >
+              Cookie unreadable
+            </span>
           {/if}
         </div>
       {/if}
@@ -1888,8 +1895,9 @@
         class="btn preset-tonal mt-5"
         type="button"
         onclick={(event) => void clearFilters(event.currentTarget)}
-        >Clear filters</button
       >
+        Clear filters
+      </button>
     </div>
   {:else if sortBy === 'category'}
     <div class="space-y-10">
@@ -1946,9 +1954,9 @@
               {:else}
                 <h2 class="text-xl font-semibold text-surface-100">
                   {#if isNamedCategory}
-                    <a href="/?category={encodeURIComponent(category)}"
-                      >{category}</a
-                    >
+                    <a href="/?category={encodeURIComponent(category)}">
+                      {category}
+                    </a>
                   {:else}
                     {category}
                   {/if}

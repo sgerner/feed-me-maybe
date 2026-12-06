@@ -862,12 +862,13 @@
         stroke="currentColor"
         stroke-width="2"
         aria-hidden="true"
-        ><path
+      >
+        <path
           d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"
         /><path
           d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"
-        /></svg
-      >
+        />
+      </svg>
       Register New Webhook
     </h2>
 
@@ -954,9 +955,9 @@
 
       <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
         <label class="label">
-          <span class="mb-1 block font-medium opacity-80"
-            >{activePresetInfo.authLabel}</span
-          >
+          <span class="mb-1 block font-medium opacity-80">
+            {activePresetInfo.authLabel}
+          </span>
           <input
             id="webhook-auth-token"
             type="password"
@@ -979,9 +980,9 @@
         </label>
 
         <label class="label">
-          <span class="mb-1 block font-medium opacity-80"
-            >Signing Secret (Optional)</span
-          >
+          <span class="mb-1 block font-medium opacity-80">
+            Signing Secret (Optional)
+          </span>
           <input
             id="webhook-secret"
             type="password"
@@ -991,9 +992,9 @@
             aria-describedby="webhook-secret-help"
           />
           <p id="webhook-secret-help" class="mt-1 text-xs opacity-60">
-            If provided, payloads are signed with HMAC-SHA256 (<code
-              >sha256=&lt;hex&gt;</code
-            >) in <code>X-Feed-Me-Maybe-Signature</code>.
+            If provided, payloads are signed with HMAC-SHA256 (<code>
+              sha256=&lt;hex&gt;
+            </code>) in <code>X-Feed-Me-Maybe-Signature</code>.
           </p>
         </label>
       </div>
@@ -1001,13 +1002,12 @@
       <div class="space-y-2 rounded border border-white/10 bg-white/[0.02] p-3">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <span class="block text-xs font-semibold text-surface-200"
-              >Encrypted Custom Headers (Optional)</span
-            >
-            <span class="block text-xs opacity-60"
-              >Encrypted at rest using AES-256-GCM and never returned by the
-              API.</span
-            >
+            <span class="block text-xs font-semibold text-surface-200">
+              Encrypted Custom Headers (Optional)
+            </span>
+            <span class="block text-xs opacity-60">
+              Encrypted at rest using AES-256-GCM and never returned by the API.
+            </span>
           </div>
           <button
             type="button"
@@ -1065,9 +1065,9 @@
         <legend class="font-medium opacity-80">Events (required)</legend>
         <p id="webhook-events-help" class="text-xs opacity-60">
           Choose at least one event to receive. Include
-          <code>Send to External Service</code> for on-demand outbound saves (<kbd
-            >Shift + S</kbd
-          >).
+          <code>Send to External Service</code> for on-demand outbound saves (<kbd>
+            Shift + S
+          </kbd>).
         </p>
         <div class="flex flex-wrap gap-4">
           {#each EVENT_OPTIONS as option (option.value)}
@@ -1114,8 +1114,10 @@
               fill="none"
               stroke="currentColor"
               stroke-width="2"
-              aria-hidden="true"><path d="M5 12h14" /><path d="M12 5v14" /></svg
+              aria-hidden="true"
             >
+              <path d="M5 12h14" /><path d="M12 5v14" />
+            </svg>
             Add Webhook
           {/if}
         </button>
@@ -1136,8 +1138,10 @@
         fill="none"
         stroke="currentColor"
         stroke-width="2"
-        aria-hidden="true"><path d="M22 12h-4l-3 9L9 3l-3 9H2" /></svg
+        aria-hidden="true"
       >
+        <path d="M22 12h-4l-3 9L9 3l-3 9H2" />
+      </svg>
       Active Webhooks
     </h2>
 
@@ -1165,19 +1169,21 @@
             >
               <div class="min-w-0 flex-1 space-y-2">
                 <div class="flex flex-wrap items-center gap-2">
-                  <span class="text-sm font-bold text-surface-50"
-                    >{hook.name}</span
-                  >
+                  <span class="text-sm font-bold text-surface-50">
+                    {hook.name}
+                  </span>
                   {#if !hook.enabled}
                     <span
                       class="rounded-full bg-surface-200/15 px-2.5 py-0.5 text-xs font-semibold uppercase tracking-wider text-surface-300"
-                      >Disabled</span
                     >
+                      Disabled
+                    </span>
                   {:else}
                     <span
                       class="rounded-full bg-success-500/15 px-2.5 py-0.5 text-xs font-semibold uppercase tracking-wider text-success-300"
-                      >Active</span
                     >
+                      Active
+                    </span>
                   {/if}
                   <span
                     class="rounded-full bg-primary-500/15 px-2.5 py-0.5 text-xs font-semibold text-primary-200"
@@ -1187,75 +1193,88 @@
                   {#if hook.headers_unreadable}
                     <span
                       class="rounded-full bg-warning-500/15 px-2.5 py-0.5 text-xs font-semibold text-warning-300"
-                      >Headers unreadable</span
                     >
+                      Headers unreadable
+                    </span>
                   {:else if hook.has_headers}
                     <span
                       class="rounded-full bg-primary-500/15 px-2.5 py-0.5 text-xs font-semibold text-primary-300"
-                      >Encrypted headers{typeof hook.header_count ===
-                        'number' && hook.header_count > 0
-                        ? ` (${hook.header_count} stored)`
-                        : ''}</span
                     >
+                      Encrypted headers{typeof hook.header_count === 'number' &&
+                      hook.header_count > 0
+                        ? ` (${hook.header_count} stored)`
+                        : ''}
+                    </span>
                   {/if}
                   {#if hook.secret_unreadable}
                     <span
                       class="rounded-full bg-warning-500/15 px-2.5 py-0.5 text-xs font-semibold text-warning-300"
-                      >Secret unreadable</span
                     >
+                      Secret unreadable
+                    </span>
                   {:else if hook.has_secret}
                     <span
                       class="rounded-full bg-primary-500/15 px-2.5 py-0.5 text-xs font-semibold text-primary-300"
-                      >Signed (HMAC-SHA256)</span
                     >
+                      Signed (HMAC-SHA256)
+                    </span>
                   {:else}
                     <span
                       class="rounded-full bg-surface-200/10 px-2.5 py-0.5 text-xs text-surface-300"
-                      >Unsigned</span
                     >
+                      Unsigned
+                    </span>
                   {/if}
                   {#if hook.last_error && ((!hook.secret_unreadable && !hook.headers_unreadable) || hook.last_error_at)}
                     <span
                       class="rounded-full bg-error-500/15 px-2.5 py-0.5 text-xs font-semibold text-error-300"
-                      >Delivery failed</span
                     >
+                      Delivery failed
+                    </span>
                     {#if (hook.paused_deliveries_count ?? 0) > 0}
                       <span
                         class="rounded-full bg-warning-500/15 px-2.5 py-0.5 text-xs font-semibold text-warning-300"
-                        >{hook.paused_deliveries_count} paused</span
                       >
+                        {hook.paused_deliveries_count} paused
+                      </span>
                     {/if}
                   {:else if (hook.failed_deliveries_count ?? 0) > 0 && (hook.paused_deliveries_count ?? 0) > 0}
                     <span
                       class="rounded-full bg-warning-500/15 px-2.5 py-0.5 text-xs font-semibold text-warning-300"
-                      >{hook.failed_deliveries_count} failed · {hook.paused_deliveries_count}
-                      paused</span
                     >
+                      {hook.failed_deliveries_count} failed · {hook.paused_deliveries_count}
+                      paused
+                    </span>
                   {:else if hook.failed_deliveries_count > 0}
                     <span
                       class="rounded-full bg-warning-500/15 px-2.5 py-0.5 text-xs font-semibold text-warning-300"
-                      >{hook.failed_deliveries_count} failed {hook.failed_deliveries_count ===
+                    >
+                      {hook.failed_deliveries_count} failed {hook.failed_deliveries_count ===
                       1
                         ? 'delivery'
-                        : 'deliveries'}</span
-                    >
+                        : 'deliveries'}
+                    </span>
                   {:else if (hook.paused_deliveries_count ?? 0) > 0}
                     <span
                       class="rounded-full bg-warning-500/15 px-2.5 py-0.5 text-xs font-semibold text-warning-300"
-                      >{hook.paused_deliveries_count} paused</span
                     >
+                      {hook.paused_deliveries_count} paused
+                    </span>
                   {/if}
                 </div>
                 <code
                   class="block max-w-full break-all text-xs text-surface-300"
-                  title={hook.url}>{hook.url}</code
+                  title={hook.url}
                 >
+                  {hook.url}
+                </code>
                 <div class="flex flex-wrap gap-1.5">
                   {#each hook.events as event (event)}
                     <span
                       class="rounded bg-primary-500/10 px-2 py-0.5 text-xs font-medium text-primary-300"
-                      >{event}</span
                     >
+                      {event}
+                    </span>
                   {/each}
                 </div>
                 {#if hook.last_error}
@@ -1407,18 +1426,18 @@
                           {#if !hook.enabled && (delivery.status === 'queued' || delivery.status === 'retrying')}
                             <span class="text-warning-300">Paused</span>
                           {/if}
-                          <code class="text-primary-300"
-                            >{delivery.event_type}</code
-                          >
+                          <code class="text-primary-300">
+                            {delivery.event_type}
+                          </code>
                           {#if delivery.response_status != null}
-                            <span class="text-surface-300"
-                              >HTTP {delivery.response_status}</span
-                            >
+                            <span class="text-surface-300">
+                              HTTP {delivery.response_status}
+                            </span>
                           {/if}
                           {#if delivery.duration_ms != null}
-                            <span class="text-surface-400"
-                              >{delivery.duration_ms}ms</span
-                            >
+                            <span class="text-surface-400">
+                              {delivery.duration_ms}ms
+                            </span>
                           {/if}
                           <span class="text-surface-400">
                             attempt {delivery.attempts}/{delivery.max_attempts}
@@ -1478,8 +1497,9 @@
                   <label class="label">
                     <span
                       class="mb-1 block text-xs font-medium text-surface-200"
-                      >Service Preset</span
                     >
+                      Service Preset
+                    </span>
                     <select
                       bind:value={editPreset}
                       class="select glass-input text-sm"
@@ -1492,8 +1512,9 @@
                   <label class="label">
                     <span
                       class="mb-1 block text-xs font-medium text-surface-200"
-                      >Name</span
                     >
+                      Name
+                    </span>
                     <input
                       id="edit-hook-name-{hook.id}"
                       type="text"
@@ -1505,8 +1526,9 @@
                   <label class="label">
                     <span
                       class="mb-1 block text-xs font-medium text-surface-200"
-                      >Target URL</span
                     >
+                      Target URL
+                    </span>
                     <input
                       type="url"
                       bind:value={editUrl}
@@ -1625,8 +1647,10 @@
                           <code
                             class={markedRemoved
                               ? 'line-through opacity-75'
-                              : 'text-primary-200'}>{headerName}</code
+                              : 'text-primary-200'}
                           >
+                            {headerName}
+                          </code>
                           <span class="text-surface-400">
                             · {markedRemoved ? 'Remove on save' : 'Stored'}
                           </span>
@@ -1686,16 +1710,16 @@
                         bind:checked={editClearHeaders}
                         class="checkbox"
                       />
-                      <span class="text-surface-300"
-                        >Clear stored encrypted headers on save</span
-                      >
+                      <span class="text-surface-300">
+                        Clear stored encrypted headers on save
+                      </span>
                     </label>
                   {/if}
                 </div>
                 <fieldset class="space-y-1.5">
-                  <legend class="text-xs font-medium text-surface-200"
-                    >Events</legend
-                  >
+                  <legend class="text-xs font-medium text-surface-200">
+                    Events
+                  </legend>
                   <div class="flex flex-wrap gap-3">
                     {#each EVENT_OPTIONS as option (option.value)}
                       <label class="flex min-h-7 items-center gap-2 text-xs">
@@ -1757,10 +1781,11 @@
         stroke="currentColor"
         stroke-width="2"
         aria-hidden="true"
-        ><path
-          d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1-2.5-2.5Z"
-        /><path d="M8 7h6" /><path d="M8 11h8" /></svg
       >
+        <path
+          d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1-2.5-2.5Z"
+        /><path d="M8 7h6" /><path d="M8 11h8" />
+      </svg>
       Integration Guide
     </h2>
     <div class="prose prose-sm max-w-none dark:prose-invert">
@@ -1773,8 +1798,10 @@
           href="https://github.com/opencclaw"
           target="_blank"
           rel="noreferrer"
-          class="text-primary-400 hover:underline">OpenCCLaw</a
-        >).
+          class="text-primary-400 hover:underline"
+        >
+          OpenCCLaw
+        </a>).
       </p>
 
       <div class="mt-4 grid grid-cols-1 gap-6 sm:grid-cols-2">

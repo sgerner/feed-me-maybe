@@ -1970,8 +1970,9 @@
           stroke="currentColor"
           stroke-width="2"
           aria-hidden="true"
-          ><path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z" /></svg
         >
+          <path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z" />
+        </svg>
       {/snippet}
     </ToggleButton>
 
@@ -1999,12 +2000,13 @@
           stroke-linecap="round"
           stroke-linejoin="round"
           aria-hidden="true"
-          >{#if read}<path d="M20 6 9 17l-5-5" />{:else}<circle
+        >
+          {#if read}<path d="M20 6 9 17l-5-5" />{:else}<circle
               cx="12"
               cy="12"
               r="9"
-            />{/if}</svg
-        >
+            />{/if}
+        </svg>
       {/snippet}
     </ToggleButton>
 
@@ -2027,10 +2029,11 @@
         stroke-linecap="round"
         stroke-linejoin="round"
         aria-hidden="true"
-        ><path d="M3 6h18" /><path
-          d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"
-        /><path d="M8 6V4a2 2 0 0 1 2-2h4c1 0 2 1 2 2v2" /></svg
       >
+        <path d="M3 6h18" /><path
+          d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"
+        /><path d="M8 6V4a2 2 0 0 1 2-2h4c1 0 2 1 2 2v2" />
+      </svg>
       <span class={compact ? 'sr-only sm:not-sr-only' : ''}>Hide</span>
     </button>
 
@@ -2056,10 +2059,11 @@
           stroke="currentColor"
           stroke-width="2"
           aria-hidden="true"
-          ><path d="M7 10v12" /><path
-            d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2h0a3.13 3.13 0 0 1 3 3.88Z"
-          /></svg
         >
+          <path d="M7 10v12" /><path
+            d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2h0a3.13 3.13 0 0 1 3 3.88Z"
+          />
+        </svg>
       {/snippet}
     </ToggleButton>
 
@@ -2081,10 +2085,11 @@
         stroke="currentColor"
         stroke-width="2"
         aria-hidden="true"
-        ><path d="M17 14V2" /><path
-          d="M9 18.12 10 14H4.17a2 2 0 0 1-1.92-2.56l2.33-8A2 2 0 0 1 6.5 2H20a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2.76a2 2 0 0 0-1.79 1.11L12 22h0a3.13 3.13 0 0 1-3-3.88Z"
-        /></svg
       >
+        <path d="M17 14V2" /><path
+          d="M9 18.12 10 14H4.17a2 2 0 0 1-1.92-2.56l2.33-8A2 2 0 0 1 6.5 2H20a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2.76a2 2 0 0 0-1.79 1.11L12 22h0a3.13 3.13 0 0 1-3-3.88Z"
+        />
+      </svg>
       <span class={compact ? 'sr-only' : 'hidden xl:inline'}>Dislike</span>
     </button>
   </div>
@@ -2100,9 +2105,9 @@
         class="flex min-h-7 cursor-pointer items-center text-lg font-semibold text-surface-50"
       >
         Briefing history
-        <span class="ml-1 text-xs font-normal text-surface-300"
-          >({Math.min(visibleHistory.length, 12)})</span
-        >
+        <span class="ml-1 text-xs font-normal text-surface-300">
+          ({Math.min(visibleHistory.length, 12)})
+        </span>
       </summary>
       <div class="mt-4 space-y-2">
         {#each visibleHistory.slice(0, 12) as item, historyIndex (`${historyIndex}:${item.windowDays}-${item.generatedAt}-${item.signature}`)}
@@ -2125,24 +2130,24 @@
               <div
                 class="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-surface-400"
               >
-                <span
-                  >{item.windowDays}d · {item.totalArticles}
-                  {item.totalArticles === 1 ? 'story' : 'stories'}</span
-                >
+                <span>
+                  {item.windowDays}d · {item.totalArticles}
+                  {item.totalArticles === 1 ? 'story' : 'stories'}
+                </span>
                 {#if item.category}
                   <span>·</span>
                   <span class="text-primary-300">{item.category}</span>
                 {:else if item.feedTitle || item.feedId}
                   <span>·</span>
-                  <span class="truncate text-primary-300"
-                    >{item.feedTitle || item.feedId}</span
-                  >
+                  <span class="truncate text-primary-300">
+                    {item.feedTitle || item.feedId}
+                  </span>
                 {/if}
                 {#if active}
                   <span>·</span>
-                  <span class="font-semibold text-primary-300"
-                    >{digest.isHistorical ? 'Viewing' : 'Latest'}</span
-                  >
+                  <span class="font-semibold text-primary-300">
+                    {digest.isHistorical ? 'Viewing' : 'Latest'}
+                  </span>
                 {/if}
               </div>
             </div>
@@ -2225,15 +2230,17 @@
               <option
                 value="category:{selectedCategory}"
                 selected={selectedScopeValue === `category:${selectedCategory}`}
-                >{selectedCategory}</option
               >
+                {selectedCategory}
+              </option>
             {/if}
             {#each availableCategories as category (category)}
               <option
                 value="category:{category}"
                 selected={selectedScopeValue === `category:${category}`}
-                >{category}</option
               >
+                {category}
+              </option>
             {/each}
           </optgroup>
         {/if}
@@ -2243,15 +2250,17 @@
               <option
                 value="feed:{selectedFeedId}"
                 selected={selectedScopeValue === `feed:${selectedFeedId}`}
-                >{selectedFeedTitle}</option
               >
+                {selectedFeedTitle}
+              </option>
             {/if}
             {#each availableFeeds as feed (feed.id)}
               <option
                 value="feed:{feed.id}"
                 selected={selectedScopeValue === `feed:${feed.id}`}
-                >{feed.title}</option
               >
+                {feed.title}
+              </option>
             {/each}
           </optgroup>
         {/if}
@@ -2268,8 +2277,9 @@
         </button>
       {/if}
 
-      <label class="sr-only" for="briefing-window">Briefing window</label
-      ><select
+      <label class="sr-only" for="briefing-window">
+        Briefing window
+      </label><select
         id="briefing-window"
         bind:this={windowSelectEl}
         class="input min-w-32"
@@ -2280,12 +2290,14 @@
           }
         }
         onchange={(event) => void handleWindowChange(event)}
-        >{#each windowOptions as days (days)}<option
+      >
+        {#each windowOptions as days (days)}<option
             value={String(days)}
             selected={selectedDays === days}
-            >{formatWindowOptionLabel(days)}</option
-          >{/each}</select
-      ><button
+          >
+            {formatWindowOptionLabel(days)}
+          </option>{/each}
+      </select><button
         bind:this={refreshButtonEl}
         type="button"
         class="btn preset-filled-surface-200-800 {refreshing
@@ -2295,11 +2307,12 @@
         aria-disabled={refreshing}
         aria-busy={refreshing}
         aria-label="Refresh briefing"
-        >{#if refreshing}<span
+      >
+        {#if refreshing}<span
             aria-hidden="true"
             class="inline-block h-4 w-4 animate-spin rounded-full border-2 border-current border-t-transparent"
-          ></span>{:else}Refresh{/if}</button
-      >
+          ></span>{:else}Refresh{/if}
+      </button>
     </div>
   </header>
 
@@ -2354,8 +2367,9 @@
         type="button"
         class="btn preset-filled-surface-200-800 mt-6"
         onclick={(event) => void handleRefresh(event.currentTarget)}
-        >Retry</button
       >
+        Retry
+      </button>
     </div>
   {:else}
     {#if usingCachedFallback}
@@ -2376,25 +2390,21 @@
           </span>
           <p class="leading-relaxed text-surface-200">
             {#if fallbackWindowNotice && fallbackWindowNotice.requestedDays !== fallbackWindowNotice.loadedDays}
-              Offline fallback: <strong
-                >{formatWindowOptionLabel(
-                  fallbackWindowNotice.requestedDays,
-                )}</strong
-              >
+              Offline fallback: <strong>
+                {formatWindowOptionLabel(fallbackWindowNotice.requestedDays)}
+              </strong>
               is not cached on this device. Showing cached
-              <strong
-                >{formatWindowOptionLabel(
-                  fallbackWindowNotice.loadedDays,
-                )}</strong
-              >
+              <strong>
+                {formatWindowOptionLabel(fallbackWindowNotice.loadedDays)}
+              </strong>
               briefing instead ({retainedArticleCount}{hasBoundedArticleSet
                 ? ` of ${digest.totalArticles} full-window`
                 : ''}
               {retainedArticleCount === 1 ? 'story' : 'stories'} retained offline).
             {:else}
-              Offline mode: showing cached <strong
-                >{formatWindowOptionLabel(selectedDays)}</strong
-              >
+              Offline mode: showing cached <strong>
+                {formatWindowOptionLabel(selectedDays)}
+              </strong>
               briefing saved {timeAgo(digest.generatedAt)} ({retainedArticleCount}{hasBoundedArticleSet
                 ? ` of ${digest.totalArticles} full-window`
                 : ''}
@@ -2549,22 +2559,29 @@
                 : 'Heuristic briefing'}
         </span><span
           class="rounded-full bg-success-500/10 px-3 py-1.5 text-success-300"
-          >Read + unread processed</span
-        ><span
+        >
+          Read + unread processed
+        </span><span
           class="rounded-full bg-primary-500/10 px-3 py-1.5 text-primary-300"
-          >{digest.inclusionCounts.hiddenRead} hidden read included</span
-        >{#if digest.inclusionCounts.duplicateArticles > 0}<span
+        >
+          {digest.inclusionCounts.hiddenRead} hidden read included
+        </span>{#if digest.inclusionCounts.duplicateArticles > 0}<span
             class="rounded-full bg-warning-500/10 px-3 py-1.5 text-warning-300"
-            >{digest.inclusionCounts.duplicateArticles} related duplicates grouped</span
-          >{/if}{#if digest.isHistorical}<span
+          >
+            {digest.inclusionCounts.duplicateArticles} related duplicates grouped
+          </span>{/if}{#if digest.isHistorical}<span
             class="rounded-full bg-primary-500/15 px-3 py-1.5 text-primary-200"
-            >Snapshot · {snapshotDateLabel(digest.generatedAt)}</span
-          >{:else if digest.cacheHit}<span
+          >
+            Snapshot · {snapshotDateLabel(digest.generatedAt)}
+          </span>{:else if digest.cacheHit}<span
             class="rounded-full bg-surface-200/10 px-3 py-1.5"
-            >Cached · {timeAgo(digest.generatedAt)}</span
-          >{:else}<span class="rounded-full bg-surface-200/10 px-3 py-1.5"
-            >Updated {timeAgo(digest.generatedAt)}</span
-          >{/if}
+          >
+            Cached · {timeAgo(digest.generatedAt)}
+          </span>{:else}<span
+            class="rounded-full bg-surface-200/10 px-3 py-1.5"
+          >
+            Updated {timeAgo(digest.generatedAt)}
+          </span>{/if}
       </div>
       {#if digest.takeaways.length > 0}<div
           class="mt-6 grid gap-3 border-t border-surface-200/10 pt-5 md:grid-cols-3"
@@ -2643,10 +2660,10 @@
                 Recommended reading
               </h2>
             </div>
-            <span class="text-xs text-surface-300"
-              >{rankedStories.length}
-              {rankedStories.length === 1 ? 'story' : 'stories'}</span
-            >
+            <span class="text-xs text-surface-300">
+              {rankedStories.length}
+              {rankedStories.length === 1 ? 'story' : 'stories'}
+            </span>
           </div>
           {#if rankedStories.length > 0}<div class="space-y-3">
               {#each rankedStories as story, index (`${index}:${story.article.id}`)}
@@ -2675,9 +2692,9 @@
                       <div
                         class="mb-1 flex flex-wrap items-center gap-2 text-[11px] font-semibold uppercase tracking-wider text-surface-300"
                       >
-                        <span style="color: {story.accent};"
-                          >{story.section}</span
-                        ><span>·</span><button
+                        <span style="color: {story.accent};">
+                          {story.section}
+                        </span><span>·</span><button
                           type="button"
                           class="inline-flex min-h-6 items-center rounded px-1.5 py-0.5 text-left transition hover:bg-surface-200/10 hover:text-primary-200"
                           aria-label="{formatFeedTitle(
@@ -2689,13 +2706,15 @@
                               formatFeedTitle(story.article.feed_title),
                               event.currentTarget,
                             )}
-                          >{formatFeedTitle(story.article.feed_title)}</button
-                        ><span>·</span><span
-                          >{timeAgo(articleDate(story.article))}</span
-                        ><span
+                        >
+                          {formatFeedTitle(story.article.feed_title)}
+                        </button><span>·</span><span>
+                          {timeAgo(articleDate(story.article))}
+                        </span><span
                           class="rounded-full bg-surface-200/10 px-2 py-0.5"
-                          >{story.status}</span
-                        >{#if clusterLabel}<button
+                        >
+                          {story.status}
+                        </span>{#if clusterLabel}<button
                             type="button"
                             data-cluster-filter
                             class="inline-flex min-h-6 items-center rounded-full bg-primary-500/10 px-2.5 py-0.5 text-primary-300 transition hover:bg-primary-500/20"
@@ -2705,8 +2724,9 @@
                             )} clustered stories for {story.article.title}"
                             onclick={(event) =>
                               void filterByCluster(story, event.currentTarget)}
-                            >{clusterLabel}</button
-                          >{/if}
+                          >
+                            {clusterLabel}
+                          </button>{/if}
                       </div>
                       <a
                         data-digest-primary-link
@@ -2723,8 +2743,9 @@
                             rankedStoryIds,
                           )}
                         class="block min-h-7 py-0.5 text-base font-semibold leading-snug text-surface-50 underline decoration-transparent underline-offset-4 transition group-hover:decoration-primary-300/50 md:text-lg"
-                        >{story.article.title}</a
-                      >{#if story.reason}<div
+                      >
+                        {story.article.title}
+                      </a>{#if story.reason}<div
                           class="mt-2 text-sm leading-relaxed text-surface-300 [&_a]:text-primary-300 [&_a]:underline [&_ul]:list-disc [&_ul]:pl-4"
                         >
                           <!-- eslint-disable-next-line svelte/no-at-html-tags -->
@@ -2749,16 +2770,21 @@
                             rel="noreferrer"
                             aria-label="Open source for {story.article.title}"
                             class="inline-flex min-h-6 items-center gap-1 py-1 text-primary-300 underline decoration-primary-400/30 underline-offset-2 hover:text-primary-200"
-                            ><span>Open source</span><span aria-hidden="true"
-                              >↗</span
-                            ></a
-                          >{#if isTrue(story.article.saved)}<span
-                              class="text-success-300">Saved</span
-                            >{/if}{#if isTrue(story.article.read)}<span
-                              class="text-surface-300">Read</span
-                            >{:else}<span class="text-secondary-300"
-                              >Unread</span
-                            >{/if}
+                          >
+                            <span>Open source</span><span aria-hidden="true">
+                              ↗
+                            </span>
+                          </a>{#if isTrue(story.article.saved)}<span
+                              class="text-success-300"
+                            >
+                              Saved
+                            </span>{/if}{#if isTrue(story.article.read)}<span
+                              class="text-surface-300"
+                            >
+                              Read
+                            </span>{:else}<span class="text-secondary-300">
+                              Unread
+                            </span>{/if}
                         </div>
                         {@render triageButtons(story.article, false)}
                       </div>
@@ -2782,12 +2808,12 @@
             >
               Related themes <span
                 class="ml-1 text-xs font-normal text-surface-300"
-                >({digest.themes.length})</span
               >
+                ({digest.themes.length})
+              </span>
             </summary>
             <div class="mt-4 space-y-4">
-              {#each digest.themes as theme, themeIndex (`${themeIndex}:${theme.name.toLowerCase()}`)}<div
-                >
+              {#each digest.themes as theme, themeIndex (`${themeIndex}:${theme.name.toLowerCase()}`)}<div>
                   <div class="text-sm font-semibold text-surface-100">
                     {theme.name}
                   </div>
@@ -2834,16 +2860,18 @@
                                   .map((item) => item.id),
                               )}
                             class="line-clamp-2 min-h-6 flex-1 py-0.5 text-xs font-medium text-primary-300 hover:text-primary-200"
-                            >{article.title}</a
                           >
+                            {article.title}
+                          </a>
                           <a
                             href={article.url}
                             target="_blank"
                             rel="noreferrer"
                             aria-label="Open source for {article.title}"
                             class="inline-flex min-h-6 min-w-6 flex-none items-center justify-center text-xs text-surface-400 hover:text-primary-200"
-                            ><span aria-hidden="true">↗</span></a
                           >
+                            <span aria-hidden="true">↗</span>
+                          </a>
                         </div>
                         <div class="mt-1.5 border-t border-surface-200/10 pt-1">
                           {@render triageButtons(article, true)}
@@ -2863,9 +2891,9 @@
             <summary
               class="flex min-h-7 cursor-pointer items-center text-lg font-semibold text-surface-50"
             >
-              Sources <span class="ml-1 text-xs font-normal text-surface-300"
-                >({displayedActiveFeeds.length})</span
-              >
+              Sources <span class="ml-1 text-xs font-normal text-surface-300">
+                ({displayedActiveFeeds.length})
+              </span>
             </summary>
             {#if hasBoundedArticleSet || (usingCachedFallback && displayedActiveFeeds.length < digest.totalFeeds)}
               <p class="mt-2 text-xs text-surface-400">
@@ -2901,12 +2929,15 @@
                   <span
                     class="truncate {activeFeedId === feed.feedId
                       ? 'font-medium text-primary-200'
-                      : 'text-surface-200'}">{feed.title}</span
-                  ><span
+                      : 'text-surface-200'}"
+                  >
+                    {feed.title}
+                  </span><span
                     aria-hidden="true"
                     class="flex-none rounded-full bg-surface-200/10 px-2 py-0.5 text-xs text-surface-300"
-                    >{feed.count}</span
                   >
+                    {feed.count}
+                  </span>
                 </button>
               {/each}
             </div>
@@ -2948,9 +2979,9 @@
             </p>
           </div>
           <div class="flex flex-wrap items-center gap-2">
-            <label class="sr-only" for="all-included-search"
-              >Filter included articles</label
-            ><input
+            <label class="sr-only" for="all-included-search">
+              Filter included articles
+            </label><input
               id="all-included-search"
               bind:this={allIncludedSearchEl}
               class="input w-48"
@@ -2969,10 +3000,11 @@
                 resetIncludedPagination();
                 showAll = !isAllListVisible;
               }}
-              >{isAllListVisible
-                ? 'Hide list'
-                : `Browse ${retainedArticleCount}`}</button
             >
+              {isAllListVisible
+                ? 'Hide list'
+                : `Browse ${retainedArticleCount}`}
+            </button>
           </div>
         </div>
         {#if activeClusterFilter || activeFeedId || allQuery.trim()}
@@ -2989,10 +3021,10 @@
                 onclick={(event) =>
                   void clearClusterFilter(event.currentTarget)}
               >
-                <span
-                  >Cluster: {activeClusterFilter.title} ({activeClusterFilter
-                    .articleIds.length})</span
-                >
+                <span>
+                  Cluster: {activeClusterFilter.title} ({activeClusterFilter
+                    .articleIds.length})
+                </span>
                 <span aria-hidden="true">×</span>
               </button>
             {/if}
@@ -3065,20 +3097,27 @@
                           filteredAllArticleIds,
                         )}
                       class="line-clamp-2 min-h-6 py-0.5 text-sm font-medium text-surface-100 hover:text-primary-200"
-                      >{article.title}</a
                     >
+                      {article.title}
+                    </a>
                     <div
                       class="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-surface-500"
                     >
-                      <span>{formatFeedTitle(article.feed_title)}</span><span
-                        >·</span
-                      ><span>{timeAgo(articleDate(article))}</span
-                      >{#if isTrue(article.read)}<span class="text-surface-300"
-                          >read</span
-                        >{:else}<span class="text-secondary-300">unread</span
-                        >{/if}{#if isTrue(article.hidden)}<span
-                          class="text-warning-300">hidden read</span
-                        >{/if}
+                      <span>{formatFeedTitle(article.feed_title)}</span><span>
+                        ·
+                      </span><span>
+                        {timeAgo(articleDate(article))}
+                      </span>{#if isTrue(article.read)}<span
+                          class="text-surface-300"
+                        >
+                          read
+                        </span>{:else}<span class="text-secondary-300">
+                          unread
+                        </span>{/if}{#if isTrue(article.hidden)}<span
+                          class="text-warning-300"
+                        >
+                          hidden read
+                        </span>{/if}
                     </div>
                   </div>
                   <a
@@ -3087,8 +3126,9 @@
                     rel="noreferrer"
                     aria-label="Open source for {article.title}"
                     class="inline-flex min-h-6 min-w-6 flex-none items-center justify-center text-xs text-primary-300"
-                    ><span aria-hidden="true">↗</span></a
                   >
+                    <span aria-hidden="true">↗</span>
+                  </a>
                 </div>
                 <div class="border-t border-surface-200/10 pt-1.5">
                   {@render triageButtons(article, true)}

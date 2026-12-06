@@ -34,8 +34,10 @@
         <label class="label">
           <span
             class="mb-1 block text-sm font-medium"
-            style="color: var(--color-surface-100);">Password</span
+            style="color: var(--color-surface-100);"
           >
+            Password
+          </span>
           <input
             class="input glass-input w-full"
             type="password"
@@ -67,13 +69,14 @@
               fill="none"
               stroke="currentColor"
               stroke-width="2"
-              ><circle cx="12" cy="12" r="10" /><line
+            >
+              <circle cx="12" cy="12" r="10" /><line
                 x1="12"
                 y1="8"
                 x2="12"
                 y2="12"
-              /><line x1="12" y1="16" x2="12.01" y2="16" /></svg
-            >
+              /><line x1="12" y1="16" x2="12.01" y2="16" />
+            </svg>
             {#if form && 'retryAfterSeconds' in form && typeof form.retryAfterSeconds === 'number'}
               Too many attempts. Wait {form.retryAfterSeconds} seconds before trying
               again.
@@ -95,10 +98,11 @@
             fill="none"
             stroke="currentColor"
             stroke-width="2"
-            ><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4" /><polyline
-              points="10 17 15 12 10 7"
-            /><line x1="15" y1="12" x2="3" y2="12" /></svg
           >
+            <path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4" /><polyline
+              points="10 17 15 12 10 7"
+            /><line x1="15" y1="12" x2="3" y2="12" />
+          </svg>
           Sign in
         </button>
       </form>

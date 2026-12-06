@@ -217,6 +217,8 @@ export default [
       '@typescript-eslint/no-explicit-any': 'off',
       'svelte/no-at-debug-tags': 'error',
       'svelte/no-inspect': 'error',
+      // vite.config.ts fixes the app base to '/', so internal paths need no base resolution.
+      'svelte/no-navigation-without-resolve': 'off',
     },
   },
   // Shared modules (isomorphic across runtimes unless overridden below)

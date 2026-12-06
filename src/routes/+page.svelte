@@ -24,7 +24,9 @@
     feed_category?: string | null;
   };
 
-  let { data: pageData } = $props<{
+  let {
+    data: pageData,
+  }: {
     data: {
       category?: string;
       sort?: ArticleSort;
@@ -36,7 +38,7 @@
       snapshotRevision?: number;
       offlineFallback?: boolean;
     };
-  }>();
+  } = $props();
 
   let articles = $state<Article[]>([]);
   let activeSnapshotAt = $state(0);
@@ -190,14 +192,18 @@
           type="button"
           class="feed-sort-tab feed-sort-tab-active"
           aria-pressed={true}
-          onclick={() => setCategoryUnreadMode(false)}>All</button
+          onclick={() => setCategoryUnreadMode(false)}
         >
+          All
+        </button>
         <button
           type="button"
           class="feed-sort-tab"
           aria-pressed={false}
-          onclick={() => setCategoryUnreadMode(true)}>Unread</button
+          onclick={() => setCategoryUnreadMode(true)}
         >
+          Unread
+        </button>
       </div>
     {/if}
     <ArticleSortPills sort={currentSort} ariaLabel="Sort articles" replace />

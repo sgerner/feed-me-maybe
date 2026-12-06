@@ -171,9 +171,9 @@
           onchange={updateShortcutPreference}
         />
         <span class="space-y-1">
-          <span class="block text-sm font-semibold"
-            >Enable single-character shortcuts</span
-          >
+          <span class="block text-sm font-semibold">
+            Enable single-character shortcuts
+          </span>
           <span class="block text-xs leading-relaxed text-surface-300">
             Turn this off to disable single-key and g-chord navigation, search,
             sync, outline, speech, and article triage shortcuts.
@@ -192,9 +192,9 @@
             <div class="space-y-2.5">
               {#each section.items as shortcut (`${section.title}:${shortcut.key}`)}
                 <div class="flex items-center justify-between gap-3">
-                  <span class="text-sm text-surface-300"
-                    >{shortcut.description}</span
-                  >
+                  <span class="text-sm text-surface-300">
+                    {shortcut.description}
+                  </span>
                   <kbd
                     class="shrink-0 rounded border border-white/10 bg-white/5 px-2 py-1 text-xs font-mono text-primary-400"
                   >
@@ -209,8 +209,10 @@
       <p class="mt-5 text-xs text-surface-300">
         Press <kbd
           class="rounded border border-white/10 bg-white/5 px-1.5 py-0.5 font-mono text-primary-300"
-          >?</kbd
-        > outside a text field to open this list while single-key shortcuts are enabled.
+        >
+          ?
+        </kbd> outside a text field to open this list while single-key shortcuts are
+        enabled.
       </p>
     </div>
   </div>

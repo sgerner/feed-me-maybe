@@ -3,7 +3,7 @@
     Object.create(null);
   let timeAgoCacheCount = 0;
 
-  function timeAgo(date: number | null): string {
+  function timeAgo(date: number | null | undefined): string {
     if (!date) return '';
     const now = Date.now();
     const cached = timeAgoCache[date];
@@ -233,7 +233,7 @@
     emptyCtaHref,
     emptyCtaLabel,
     emptyCtaAction,
-  } = $props<{
+  }: {
     articles: Article[];
     totalPages?: number;
     initialHasMore?: boolean;
@@ -267,7 +267,7 @@
     emptyCtaHref?: string | null;
     emptyCtaLabel?: string;
     emptyCtaAction?: (() => void) | null;
-  }>();
+  } = $props();
 
   const openCachedArticle = getContext<
     | ((
@@ -2891,13 +2891,14 @@
           stroke="currentColor"
           stroke-width="2"
           aria-hidden="true"
-          ><line x1="12" y1="5" x2="12" y2="19" /><line
+        >
+          <line x1="12" y1="5" x2="12" y2="19" /><line
             x1="5"
             y1="12"
             x2="19"
             y2="12"
-          /></svg
-        >
+          />
+        </svg>
         {resolvedEmptyCtaLabel}
       </button>
     {:else if resolvedEmptyCtaHref}
@@ -2914,13 +2915,14 @@
           stroke="currentColor"
           stroke-width="2"
           aria-hidden="true"
-          ><line x1="12" y1="5" x2="12" y2="19" /><line
+        >
+          <line x1="12" y1="5" x2="12" y2="19" /><line
             x1="5"
             y1="12"
             x2="19"
             y2="12"
-          /></svg
-        >
+          />
+        </svg>
         {resolvedEmptyCtaLabel}
       </a>
     {/if}
@@ -2979,10 +2981,11 @@
                       fill="none"
                       stroke="currentColor"
                       stroke-width="2"
-                      ><path
-                        d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"
-                      /><path d="M3 3v5h5" /></svg
                     >
+                      <path
+                        d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"
+                      /><path d="M3 3v5h5" />
+                    </svg>
                   {:else}
                     <svg
                       xmlns="http://www.w3.org/2000/svg"
@@ -2992,10 +2995,11 @@
                       fill={swipeIndicator.willUnsave ? 'none' : 'currentColor'}
                       stroke="currentColor"
                       stroke-width="2"
-                      ><path
-                        d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"
-                      /></svg
                     >
+                      <path
+                        d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"
+                      />
+                    </svg>
                   {/if}
                   {swipeIndicator.label}
                 </div>
@@ -3012,10 +3016,11 @@
                     fill="none"
                     stroke="currentColor"
                     stroke-width="2"
-                    ><path d="M3 6h18" /><path
-                      d="M19 6v14c1 1-1 2-2 2H7c-1 0-2-1-2-2V6"
-                    /><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2" /></svg
                   >
+                    <path d="M3 6h18" /><path
+                      d="M19 6v14c1 1-1 2-2 2H7c-1 0-2-1-2-2V6"
+                    /><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2" />
+                  </svg>
                 </div>
               </div>
             {/if}
@@ -3087,10 +3092,11 @@
                   fill="none"
                   stroke="currentColor"
                   stroke-width="2"
-                  ><circle cx="12" cy="12" r="10" /><polyline
-                    points="12 6 12 12 16 14"
-                  /></svg
                 >
+                  <circle cx="12" cy="12" r="10" /><polyline
+                    points="12 6 12 12 16 14"
+                  />
+                </svg>
                 {timeAgo(articleDate)}
               </span>
               {#if !isBoostReview && article.read}
@@ -3107,8 +3113,10 @@
                     stroke-width="2"
                     stroke-linecap="round"
                     stroke-linejoin="round"
-                    aria-hidden="true"><path d="m5 12 4 4L19 6" /></svg
+                    aria-hidden="true"
                   >
+                    <path d="m5 12 4 4L19 6" />
+                  </svg>
                   Read
                 </span>
               {/if}
@@ -3188,10 +3196,11 @@
                       stroke="currentColor"
                       stroke-width="2"
                       aria-hidden="true"
-                      ><path
-                        d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"
-                      /></svg
                     >
+                      <path
+                        d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"
+                      />
+                    </svg>
                   {/snippet}
                 </ToggleButton>
               </div>
@@ -3269,10 +3278,11 @@
                       stroke-linecap="round"
                       stroke-linejoin="round"
                       aria-hidden="true"
-                      ><path
-                        d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"
-                      /><path d="M3 3v5h5" /></svg
                     >
+                      <path
+                        d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"
+                      /><path d="M3 3v5h5" />
+                    </svg>
                     <span>Restore</span>
                   </button>
                 {:else if cardActions.canHide}
@@ -3300,10 +3310,11 @@
                       stroke-linecap="round"
                       stroke-linejoin="round"
                       aria-hidden="true"
-                      ><path d="M3 6h18" /><path
-                        d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"
-                      /><path d="M8 6V4a2 2 0 0 1 2-2h4c1 0 2 1 2 2v2" /></svg
                     >
+                      <path d="M3 6h18" /><path
+                        d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"
+                      /><path d="M8 6V4a2 2 0 0 1 2-2h4c1 0 2 1 2 2v2" />
+                    </svg>
                     <span>Hide</span>
                   </button>
                 {/if}
@@ -3334,10 +3345,11 @@
                       stroke="currentColor"
                       stroke-width="2"
                       aria-hidden="true"
-                      ><path
-                        d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"
-                      /></svg
                     >
+                      <path
+                        d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"
+                      />
+                    </svg>
                   {/snippet}
                 </ToggleButton>
                 {#if discussionHref}
@@ -3362,10 +3374,11 @@
                       stroke="currentColor"
                       stroke-width="2"
                       aria-hidden="true"
-                      ><path
-                        d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"
-                      /></svg
                     >
+                      <path
+                        d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"
+                      />
+                    </svg>
                     <span class="hidden md:inline">Discuss</span>
                   </a>
                 {/if}
@@ -3533,12 +3546,13 @@
                           stroke-linecap="round"
                           stroke-linejoin="round"
                           aria-hidden="true"
-                          ><path
+                        >
+                          <path
                             d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"
                           /><path
                             d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"
-                          /></svg
-                        >
+                          />
+                        </svg>
                         Open in reader
                       </a>
                     {/if}
@@ -3564,10 +3578,11 @@
                           stroke-linecap="round"
                           stroke-linejoin="round"
                           aria-hidden="true"
-                          ><path
-                            d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"
-                          /><path d="M3 3v5h5" /></svg
                         >
+                          <path
+                            d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"
+                          /><path d="M3 3v5h5" />
+                        </svg>
                         Restore
                       </button>
                     {:else if cardActions.canHide}
@@ -3592,12 +3607,11 @@
                           stroke-linecap="round"
                           stroke-linejoin="round"
                           aria-hidden="true"
-                          ><path d="M3 6h18" /><path
-                            d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"
-                          /><path
-                            d="M8 6V4a2 2 0 0 1 2-2h4c1 0 2 1 2 2v2"
-                          /></svg
                         >
+                          <path d="M3 6h18" /><path
+                            d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"
+                          /><path d="M8 6V4a2 2 0 0 1 2-2h4c1 0 2 1 2 2v2" />
+                        </svg>
                         Hide
                       </button>
                     {/if}
@@ -3623,10 +3637,11 @@
                           stroke-linecap="round"
                           stroke-linejoin="round"
                           aria-hidden="true"
-                          ><path
-                            d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"
-                          /></svg
                         >
+                          <path
+                            d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"
+                          />
+                        </svg>
                         Open discussion
                       </a>
                     {/if}
@@ -3651,10 +3666,9 @@
                         stroke-linecap="round"
                         stroke-linejoin="round"
                         aria-hidden="true"
-                        ><path d="M22 2 11 13" /><path
-                          d="m22 2-7 20-4-9-9-4Z"
-                        /></svg
                       >
+                        <path d="M22 2 11 13" /><path d="m22 2-7 20-4-9-9-4Z" />
+                      </svg>
                       Send to external service
                     </button>
                     <button
@@ -3677,14 +3691,15 @@
                         stroke-linecap="round"
                         stroke-linejoin="round"
                         aria-hidden="true"
-                        ><circle cx="18" cy="5" r="3" /><circle
+                      >
+                        <circle cx="18" cy="5" r="3" /><circle
                           cx="6"
                           cy="12"
                           r="3"
                         /><circle cx="18" cy="19" r="3" /><path
                           d="m8.6 13.5 6.8 4"
-                        /><path d="m15.4 6.5-6.8 4" /></svg
-                      >
+                        /><path d="m15.4 6.5-6.8 4" />
+                      </svg>
                       Share
                     </button>
                     <button
@@ -3712,8 +3727,10 @@
                         stroke-width="2"
                         stroke-linecap="round"
                         stroke-linejoin="round"
-                        aria-hidden="true"><path d="m5 12 4 4L19 6" /></svg
+                        aria-hidden="true"
                       >
+                        <path d="m5 12 4 4L19 6" />
+                      </svg>
                       {article.read ? 'Mark as unread' : 'Mark as read'}
                     </button>
                   </div>
@@ -3740,9 +3757,9 @@
           class="h-4 w-4 animate-spin rounded-full border-2 border-primary-500 border-t-transparent"
         ></div>
         <div class="flex flex-col">
-          <span class="text-sm font-semibold text-surface-50"
-            >{openingArticle.label}</span
-          >
+          <span class="text-sm font-semibold text-surface-50">
+            {openingArticle.label}
+          </span>
           <span class="text-xs text-surface-300">Please wait a moment.</span>
         </div>
       </div>
