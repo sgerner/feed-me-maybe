@@ -71,10 +71,12 @@ const memory = vi.hoisted(() => {
 vi.mock('#lib/offline/db.ts', () => memory);
 
 import {
+  activateOfflineUser,
   applyMutationsToCachedArticles,
   cacheArticles,
   enqueueOfflineMutations,
   getCachedArticles,
+  reconcileArticlesWithOfflineState,
   resolveOfflineHideReason,
 } from '#lib/offline/index.ts';
 import type { OfflineMutation } from '#lib/offline/types.ts';
@@ -120,6 +122,7 @@ type RecoveryPageMocks = {
     cacheArticles: typeof cacheArticles;
     enqueueOfflineMutations: typeof enqueueOfflineMutations;
     getCachedArticles: typeof getCachedArticles;
+    reconcileArticlesWithOfflineState: typeof reconcileArticlesWithOfflineState;
     resolveOfflineHideReason: typeof resolveOfflineHideReason;
   };
   recoveryClient: typeof recoveryClient;
@@ -315,9 +318,32 @@ function createDomEnvironment() {
 
 function stubDomGlobals(dom: ReturnType<typeof parseHTML>) {
   class StubMediaElement {}
+  const store = new Map<string, string>();
+  const storageMock: Storage = {
+    get length() {
+      return store.size;
+    },
+    clear() {
+      store.clear();
+    },
+    getItem(key: string) {
+      return store.get(key) ?? null;
+    },
+    key(index: number) {
+      return [...store.keys()][index] ?? null;
+    },
+    removeItem(key: string) {
+      store.delete(key);
+    },
+    setItem(key: string, value: string) {
+      store.set(key, String(value));
+    },
+  };
+  Object.assign(dom.window, { sessionStorage: storageMock });
   const globalsToStub: Record<string, unknown> = {
     window: dom.window,
     document: dom.document,
+    sessionStorage: storageMock,
     navigator: { userAgent: 'node', onLine: true },
     fetch: (input: RequestInfo | URL, init?: RequestInit) =>
       globalThis.__recoveryPageTestMocks!.fetchWithCsrf(String(input), init),
@@ -502,6 +528,7 @@ describe('/recovery +page.svelte restores beyond the 100-item cached slice', () 
         'export const cacheArticles = (...args) => globalThis.__recoveryPageTestMocks.offline.cacheArticles(...args);',
         'export const enqueueOfflineMutations = (...args) => globalThis.__recoveryPageTestMocks.offline.enqueueOfflineMutations(...args);',
         'export const getCachedArticles = (...args) => globalThis.__recoveryPageTestMocks.offline.getCachedArticles(...args);',
+        'export const reconcileArticlesWithOfflineState = (...args) => globalThis.__recoveryPageTestMocks.offline.reconcileArticlesWithOfflineState(...args);',
         'export const resolveOfflineHideReason = (...args) => globalThis.__recoveryPageTestMocks.offline.resolveOfflineHideReason(...args);',
         'export const buildReaderArticleHref = (...args) => globalThis.__recoveryPageTestMocks.readerQueue.buildReaderArticleHref(...args);',
         'export const canSkipServerNeighbors = (...args) => globalThis.__recoveryPageTestMocks.readerQueue.canSkipServerNeighbors(...args);',
@@ -556,6 +583,7 @@ describe('/recovery +page.svelte restores beyond the 100-item cached slice', () 
         cacheArticles,
         enqueueOfflineMutations,
         getCachedArticles,
+        reconcileArticlesWithOfflineState,
         resolveOfflineHideReason,
       },
       recoveryClient,
@@ -609,6 +637,7 @@ describe('/recovery +page.svelte restores beyond the 100-item cached slice', () 
         cacheArticles,
         enqueueOfflineMutations,
         getCachedArticles,
+        reconcileArticlesWithOfflineState,
         resolveOfflineHideReason,
       },
       recoveryClient,
@@ -1227,5 +1256,137 @@ describe('/recovery +page.svelte restores beyond the 100-item cached slice', () 
     expect(toastCalls.at(-1)?.message).toBe(
       '120 restores queued — will sync when you’re online',
     );
+  });
+
+  it('restores awaitingReaderReturn recovery snapshots while offline with queued mutation reconciliation and preserves snapshots across failed loads until explicit filter changes', async () => {
+    const mainEl = dom.document.createElement('main');
+    mainEl.id = 'main-content';
+    Object.defineProperty(mainEl, 'scrollTop', {
+      value: 0,
+      writable: true,
+      configurable: true,
+    });
+    const target = dom.document.getElementById('app')!;
+    dom.document.body.insertBefore(mainEl, target);
+
+    try {
+      const items = [
+        makeRecoveryArticle(0),
+        makeRecoveryArticle(1),
+        makeRecoveryArticle(2),
+      ];
+      await activateOfflineUser('reader');
+      await cacheOfflineSnapshot('reader', {
+        articles: [],
+        recoveryArticles: [
+          recoveryClient.toOfflineCacheArticle(items[0]),
+          recoveryClient.toOfflineCacheArticle(items[1]),
+          recoveryClient.toOfflineCacheArticle(items[2]),
+        ],
+        digests: [],
+      });
+      // Queue an offline restore (hidden: false) on rec-001 while rec-000 is dismissed in reader queue
+      await enqueueOfflineMutations('reader', [
+        {
+          articleId: 'rec-001',
+          type: 'restore',
+        },
+      ]);
+
+      sessionStorage.setItem(
+        readerQueue.READER_QUEUE_STORAGE_KEY,
+        readerQueue.serializeReaderQueue({
+          source: '/recovery',
+          ids: ['rec-000', 'rec-001', 'rec-002'],
+          dismissedIds: ['rec-000'],
+          scope: 'reader',
+        })!,
+      );
+      sessionStorage.setItem(
+        'feed-me-maybe:recovery-snapshot:/recovery',
+        JSON.stringify({
+          scope: 'reader',
+          articles: items,
+          reasonCounts: {
+            actionable: 3,
+            all: 3,
+            manual_hide: 1,
+            rejected: 0,
+            preference_model: 2,
+            hide_on_open: 0,
+          },
+          feeds: [],
+          nextCursor: 'cur-page-3',
+          scrollTop: 940,
+          awaitingReaderReturn: true,
+        }),
+      );
+
+      vi.stubGlobal('navigator', { userAgent: 'node', onLine: false });
+
+      mountedInstance = svelteClient.mount(RecoveryPageComponent, {
+        target,
+        context: new Map([['refreshFeedSidebar', vi.fn()]]),
+      }) as Record<string, unknown>;
+      await flushUi();
+
+      // rec-000 (dismissed) and rec-001 (queued offline restore hidden=false) are pruned; rec-002 + nextCursor + scrollTop preserved!
+      const renderedArticles = Array.from(target.querySelectorAll('article'));
+      expect(renderedArticles).toHaveLength(1);
+      expect(renderedArticles[0].textContent).toContain('Recovery Story 2');
+      expect(
+        Array.from(target.querySelectorAll('button')).some((btn) =>
+          btn.textContent?.includes('Load more'),
+        ),
+      ).toBe(true);
+      expect(mainEl.scrollTop).toBe(940);
+
+      await svelteClient.unmount(mountedInstance);
+      mountedInstance = null;
+      target.innerHTML = '';
+
+      // Non-reader failed/offline initial load must NOT clear stored recovery snapshot
+      sessionStorage.setItem(
+        'feed-me-maybe:recovery-snapshot:/recovery',
+        JSON.stringify({
+          articles: [items[2]],
+          counts: {
+            all: 1,
+            manual_hide: 0,
+            thumbs_down: 0,
+            preference_model: 1,
+          },
+          nextCursor: 'cur-keep',
+          scrollTop: 420,
+          awaitingReaderReturn: false,
+          savedAt: Date.now(),
+        }),
+      );
+      mocks.fetchWithCsrf.mockRejectedValue(new Error('Offline network error'));
+
+      mountedInstance = svelteClient.mount(RecoveryPageComponent, {
+        target,
+        context: new Map([['refreshFeedSidebar', vi.fn()]]),
+      }) as Record<string, unknown>;
+      await flushUi();
+
+      expect(
+        sessionStorage.getItem('feed-me-maybe:recovery-snapshot:/recovery'),
+      ).not.toBeNull();
+
+      // Explicit filter change DOES clear the stored snapshot
+      const manualTab = Array.from(target.querySelectorAll('button')).find(
+        (btn) => btn.textContent?.includes('Manual'),
+      ) as HTMLButtonElement;
+      expect(manualTab).toBeTruthy();
+      manualTab.click();
+      await flushUi();
+
+      expect(
+        sessionStorage.getItem('feed-me-maybe:recovery-snapshot:/recovery'),
+      ).toBeNull();
+    } finally {
+      mainEl.remove();
+    }
   });
 });

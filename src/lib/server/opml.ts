@@ -1170,6 +1170,7 @@ export function importOpml(xml: string): OpmlImportSummary {
           const storedUrl = redditSource?.normalizedUrl || feedUrl;
           const existingId = redditSource
             ? (feedIdByUrl.get(storedUrl) ??
+              firstFeedIdByOrder(feedIdsByRedirectedFromUrl.get(storedUrl)) ??
               redditFeedIdByNormalizedUrl.get(storedUrl) ??
               null)
             : (feedIdByUrl.get(storedUrl) ??
@@ -1558,11 +1559,7 @@ export function importOpml(xml: string): OpmlImportSummary {
               };
             }
 
-            if (nextRedirectedFromUrl !== existing.redirected_from_url) {
-              removeRedirectedUrl(existing.redirected_from_url, existing.id);
-              addRedirectedUrl(nextRedirectedFromUrl, existing.id);
-            }
-            feedsById.set(existing.id, {
+            const updatedRow: PreloadedOpmlFeedRow = {
               ...existing,
               title: nextTitle,
               custom_title: nextCustomTitle,
@@ -1584,7 +1581,21 @@ export function importOpml(xml: string): OpmlImportSummary {
               poll_suspended_reason: nextSuspendedReason,
               redirected_from_url: nextRedirectedFromUrl,
               updated_at: now,
-            });
+            };
+            feedsById.set(existing.id, updatedRow);
+            if (nextRedirectedFromUrl !== existing.redirected_from_url) {
+              removeRedirectedUrl(existing.redirected_from_url, existing.id);
+              addRedirectedUrl(nextRedirectedFromUrl, existing.id);
+              if (updatedRow.source_type === 'reddit') {
+                redditFeedIdByNormalizedUrl.clear();
+                for (const feedRow of feedsById.values()) {
+                  registerNormalizedRedditFeed(
+                    redditFeedIdByNormalizedUrl,
+                    feedRow,
+                  );
+                }
+              }
+            }
 
             return {
               status: 'updated',
