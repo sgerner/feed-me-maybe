@@ -1,0 +1,527 @@
+import { flushSync, mount, tick, unmount } from 'svelte';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  setInputValue,
+  setupDomTestEnv,
+  type DomTestEnv,
+} from '#lib/test-utils/dom.ts';
+import { hasExactVisibleLabelPrefix } from '#lib/utils/toggle-button.ts';
+
+type EnhanceCallbackResult = (args: {
+  result: { type: 'success' | 'failure' | 'error' };
+  update: (opts?: { reset?: boolean }) => Promise<void>;
+}) => Promise<void>;
+
+type EnhanceSubmitFn = () => EnhanceCallbackResult;
+
+const formEnhancers = vi.hoisted(() => new Map<string, EnhanceSubmitFn>());
+
+const navMocks = vi.hoisted(() => ({
+  afterNavigate: vi.fn(),
+  beforeNavigate: vi.fn(),
+  goto: vi.fn(async () => undefined),
+  invalidate: vi.fn(async () => undefined),
+  invalidateAll: vi.fn(async () => undefined),
+  refreshAll: vi.fn(async () => undefined),
+}));
+
+const csrfMocks = vi.hoisted(() => ({
+  fetchWithCsrf: vi.fn(),
+}));
+
+const feedsMocks = vi.hoisted(() => ({
+  importOpmlWithToasts: vi.fn(),
+  retryFailedCrawls: vi.fn(async () => undefined),
+  syncFeed: vi.fn(async () => undefined),
+}));
+
+vi.mock('$app/env', () => ({
+  browser: true,
+  building: false,
+  dev: false,
+}));
+
+vi.mock('$app/navigation', () => navMocks);
+
+vi.mock('$app/forms', () => ({
+  enhance: (formEl: HTMLFormElement, submit?: EnhanceSubmitFn) => {
+    const action = formEl.getAttribute('action') ?? '';
+    if (submit) {
+      formEnhancers.set(action, submit);
+    }
+    return {
+      destroy() {
+        formEnhancers.delete(action);
+      },
+    };
+  },
+}));
+
+vi.mock('#lib/client/csrf.ts', () => ({
+  fetchWithCsrf: csrfMocks.fetchWithCsrf,
+}));
+
+vi.mock('#lib/feeds.ts', () => feedsMocks);
+
+import SettingsGeneralPage from './+page.svelte';
+import SettingsMemoryPage from './memory/+page.svelte';
+import SettingsStatusPage from './status/+page.svelte';
+
+const selectValueDesc = Object.getOwnPropertyDescriptor(
+  HTMLSelectElement.prototype,
+  'value',
+);
+if (selectValueDesc && !selectValueDesc.set) {
+  Object.defineProperty(HTMLSelectElement.prototype, 'value', {
+    configurable: true,
+    get() {
+      return selectValueDesc.get?.call(this) ?? '';
+    },
+    set(next: string) {
+      const target = String(next);
+      const options = Array.from(
+        (this as HTMLSelectElement).querySelectorAll('option'),
+      );
+      for (const opt of options) {
+        if (opt.getAttribute('value') === target || opt.value === target) {
+          opt.selected = true;
+        } else {
+          opt.selected = false;
+        }
+      }
+    },
+  });
+}
+
+describe('Settings inline feedback, memory archive controls, and status retry in DOM', () => {
+  let domEnv: DomTestEnv;
+  let mounted: Record<string, unknown> | null = null;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    formEnhancers.clear();
+    domEnv = setupDomTestEnv();
+    domEnv.document.head.innerHTML =
+      '<meta name="theme-color" content="#121212" />';
+  });
+
+  afterEach(() => {
+    if (mounted) {
+      unmount(mounted);
+      mounted = null;
+    }
+    domEnv.cleanup();
+  });
+
+  it('renders 6 themes, rotates open-aware disclosure chevrons, and shows busy + polite saved confirmations on /settings', async () => {
+    mounted = mount(SettingsGeneralPage, {
+      target: domEnv.container,
+      props: {
+        data: {
+          userId: 'admin',
+          pollInterval: 15,
+          articleOpenMode: 'app',
+          hideOnOpen: false,
+          rankingProvider: 'jev',
+          rankingProviderConfigured: { jev: true, subq: false },
+        } as never,
+        form: null,
+      },
+    });
+    flushSync();
+    await tick();
+
+    // 1. Appearance shows 6 themes instead of 22 themes
+    const appearanceSection = domEnv.container.querySelector(
+      'section[aria-labelledby="appearance-heading"]',
+    );
+    expect(appearanceSection?.textContent).toContain('6 themes');
+    expect(appearanceSection?.textContent).not.toContain('22 themes');
+
+    // 2. Both <details> summaries replace static "+" with open-aware rotating chevron SVGs
+    const detailsBlocks = Array.from(
+      domEnv.container.querySelectorAll<HTMLDetailsElement>('details'),
+    );
+    expect(detailsBlocks).toHaveLength(2);
+    for (const details of detailsBlocks) {
+      const summary = details.querySelector('summary');
+      expect(summary).not.toBeNull();
+      expect(summary?.textContent).not.toContain('+');
+      const chevron = summary?.querySelector('svg');
+      expect(chevron).not.toBeNull();
+      expect(chevron?.getAttribute('class')).toContain('group-open:rotate-180');
+      expect(chevron?.getAttribute('class')).not.toContain(' rotate-180');
+    }
+
+    // Opening disclosures updates open-aware chevron class
+    detailsBlocks[0]!.open = true;
+    detailsBlocks[0]!.dispatchEvent(new Event('toggle'));
+    detailsBlocks[1]!.open = true;
+    detailsBlocks[1]!.dispatchEvent(new Event('toggle'));
+    flushSync();
+    await tick();
+    expect(
+      detailsBlocks[0]!.querySelector('summary svg')?.getAttribute('class'),
+    ).toContain('rotate-180');
+    expect(
+      detailsBlocks[1]!.querySelector('summary svg')?.getAttribute('class'),
+    ).toContain('rotate-180');
+
+    // 3. Reading form use:enhance disables submit while busy and announces polite saved confirmation
+    const readingForm = domEnv.container.querySelector<HTMLFormElement>(
+      'form[action="?/updateArticleSettings"]',
+    );
+    const readingSubmit = readingForm?.querySelector<HTMLButtonElement>(
+      'button[type="submit"]',
+    );
+    const articleEnhancer = formEnhancers.get('?/updateArticleSettings');
+    expect(articleEnhancer).toBeDefined();
+
+    const finishArticleSubmit = articleEnhancer!();
+    flushSync();
+    expect(readingSubmit?.disabled).toBe(true);
+    expect(readingSubmit?.getAttribute('aria-busy')).toBe('true');
+    expect(readingSubmit?.textContent).toContain('Saving…');
+
+    await finishArticleSubmit({
+      result: { type: 'success' },
+      update: async () => undefined,
+    });
+    flushSync();
+    await tick();
+
+    expect(readingSubmit?.disabled).toBe(false);
+    const readingStatus = domEnv.container.querySelector(
+      '#article-settings-status',
+    );
+    expect(readingStatus?.getAttribute('role')).toBe('status');
+    expect(readingStatus?.getAttribute('aria-live')).toBe('polite');
+    expect(readingStatus?.textContent?.trim()).toBe('Reading settings saved.');
+
+    // 4. Polling form use:enhance disables submit while busy and announces polite saved confirmation
+    const pollingForm = domEnv.container.querySelector<HTMLFormElement>(
+      'form[action="?/updatePolling"]',
+    );
+    const pollingSubmit = pollingForm?.querySelector<HTMLButtonElement>(
+      'button[type="submit"]',
+    );
+    const pollingEnhancer = formEnhancers.get('?/updatePolling');
+    expect(pollingEnhancer).toBeDefined();
+
+    const finishPollingSubmit = pollingEnhancer!();
+    flushSync();
+    expect(pollingSubmit?.disabled).toBe(true);
+    expect(pollingSubmit?.getAttribute('aria-busy')).toBe('true');
+    expect(pollingSubmit?.textContent).toContain('Saving…');
+
+    await finishPollingSubmit({
+      result: { type: 'success' },
+      update: async () => undefined,
+    });
+    flushSync();
+    await tick();
+
+    expect(pollingSubmit?.disabled).toBe(false);
+    const pollingStatus = domEnv.container.querySelector(
+      '#poll-interval-status',
+    );
+    expect(pollingStatus?.getAttribute('role')).toBe('status');
+    expect(pollingStatus?.getAttribute('aria-live')).toBe('polite');
+    expect(pollingStatus?.textContent?.trim()).toBe('Poll interval saved.');
+  });
+
+  it('handles error alert tokens, empty polarity filter card, disabled Reset All Training, and archive search/delete/clear on /settings/memory', async () => {
+    mounted = mount(SettingsMemoryPage, {
+      target: domEnv.container,
+      props: {
+        data: {
+          hasTrainingHistory: false,
+          preferences: [],
+          archivedPreferences: [
+            {
+              id: 'arch-rust',
+              polarity: 'positive',
+              type: 'topic',
+              label: 'topic:rust',
+              displayLabel: 'Rust',
+              displayType: 'Topic',
+              strength: 0.82,
+              evidence_count: 3,
+              archive_reason: 'user_deleted',
+            },
+            {
+              id: 'arch-ads',
+              polarity: 'negative',
+              type: 'signal',
+              label: 'signal:sponsored',
+              displayLabel: 'Sponsored',
+              displayType: 'Quality Signal',
+              strength: 0.65,
+              evidence_count: 2,
+              archive_reason: 'reset_training',
+            },
+          ],
+        } as never,
+      },
+    });
+    flushSync();
+    await tick();
+
+    // 1. Reset All Training is disabled when zero learned rules and zero un-reset interactions exist
+    const resetTrigger = domEnv.container.querySelector<HTMLButtonElement>(
+      '#reset-training-trigger',
+    );
+    expect(resetTrigger).not.toBeNull();
+    expect(resetTrigger?.disabled).toBe(true);
+
+    // 2. Archive remove buttons satisfy visible-label-prefix accessibility
+    const removeRustBtn = domEnv.container.querySelector<HTMLButtonElement>(
+      '#delete-archived-pref-arch-rust',
+    );
+    expect(removeRustBtn).not.toBeNull();
+    expect(
+      hasExactVisibleLabelPrefix(
+        removeRustBtn?.getAttribute('aria-label') ?? '',
+        removeRustBtn?.textContent?.trim() ?? '',
+      ),
+    ).toBe(true);
+
+    // 3. Client-side archive search filters archived items and supports "Clear search"
+    const searchInput = domEnv.container.querySelector<HTMLInputElement>(
+      '#archived-preferences-search',
+    );
+    expect(searchInput).not.toBeNull();
+    setInputValue(searchInput!, 'sponsored');
+    flushSync();
+    await tick();
+    expect(
+      domEnv.container.querySelector('#delete-archived-pref-arch-rust'),
+    ).toBeNull();
+    expect(
+      domEnv.container.querySelector('#delete-archived-pref-arch-ads'),
+    ).not.toBeNull();
+
+    setInputValue(searchInput!, 'nonexistent-query');
+    flushSync();
+    await tick();
+    expect(domEnv.container.textContent).toContain(
+      'No archived preferences match',
+    );
+    const clearSearchBtn = Array.from(
+      domEnv.container.querySelectorAll<HTMLButtonElement>('button'),
+    ).find((btn) => btn.textContent?.trim() === 'Clear search');
+    expect(clearSearchBtn).toBeDefined();
+    clearSearchBtn!.click();
+    flushSync();
+    await tick();
+    expect(
+      domEnv.container.querySelector('#delete-archived-pref-arch-rust'),
+    ).not.toBeNull();
+
+    // 4. Failed mutation applies --color-error-500 background and border styles on the alert banner
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({ error: 'Server error' }, { status: 500 }),
+    );
+    domEnv.container
+      .querySelector<HTMLButtonElement>('#delete-archived-pref-arch-rust')!
+      .click();
+    await vi.waitFor(() =>
+      expect(domEnv.container.querySelector('[role="alert"]')).not.toBeNull(),
+    );
+    flushSync();
+    const errorBanner =
+      domEnv.container.querySelector<HTMLElement>('[role="alert"]');
+    expect(errorBanner?.textContent).toContain(
+      'Could not remove archived preference.',
+    );
+    expect(errorBanner?.getAttribute('style')).toMatch(
+      /background:\s*color-mix\(in oklch,\s*var\(--color-error-500\)\s*10%,\s*transparent\)/,
+    );
+    expect(errorBanner?.getAttribute('style')).toMatch(
+      /border:\s*1px solid color-mix\(in oklch,\s*var\(--color-error-500\)\s*20%,\s*transparent\)/,
+    );
+
+    // 5. Permanent single-item archive deletion calls delete_archived_pref_{id}
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({ success: true }, { status: 200 }),
+    );
+    domEnv.container
+      .querySelector<HTMLButtonElement>('#delete-archived-pref-arch-rust')!
+      .click();
+    await vi.waitFor(() =>
+      expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledTimes(2),
+    );
+    flushSync();
+    await tick();
+    expect(csrfMocks.fetchWithCsrf).toHaveBeenLastCalledWith(
+      '/api/settings',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({
+          key: 'delete_archived_pref_arch-rust',
+          value: 'true',
+        }),
+      }),
+    );
+    expect(
+      domEnv.container.querySelector('#delete-archived-pref-arch-rust'),
+    ).toBeNull();
+    const statusBanner =
+      domEnv.container.querySelector<HTMLElement>('[role="status"]');
+    expect(statusBanner?.textContent).toContain('Archived preference removed.');
+    expect(statusBanner?.getAttribute('style')).toContain(
+      'var(--color-success-500)',
+    );
+
+    // 6. Confirmed bulk clear calls clear_archived_training
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({ success: true }, { status: 200 }),
+    );
+    domEnv.container
+      .querySelector<HTMLButtonElement>('#clear-archived-prefs-trigger')!
+      .click();
+    flushSync();
+    await tick();
+    const confirmClearBtn = domEnv.container.querySelector<HTMLButtonElement>(
+      '#confirm-clear-archived-prefs',
+    );
+    expect(confirmClearBtn).not.toBeNull();
+    confirmClearBtn!.click();
+    await vi.waitFor(() =>
+      expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledTimes(3),
+    );
+    flushSync();
+    await tick();
+    expect(csrfMocks.fetchWithCsrf).toHaveBeenLastCalledWith(
+      '/api/settings',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({
+          key: 'clear_archived_training',
+          value: 'true',
+        }),
+      }),
+    );
+    expect(
+      domEnv.container.querySelector(
+        'section[aria-labelledby="archived-preferences-heading"]',
+      ),
+    ).toBeNull();
+
+    // 7. Remount with positive-only active preferences to verify empty polarity filter card + "Show all preferences"
+    unmount(mounted);
+    mounted = mount(SettingsMemoryPage, {
+      target: domEnv.container,
+      props: {
+        data: {
+          hasTrainingHistory: true,
+          preferences: [
+            {
+              id: 'pref-pos-only',
+              polarity: 'positive',
+              type: 'topic',
+              label: 'topic:sqlite',
+              displayLabel: 'SQLite',
+              displayType: 'Topic',
+              strength: 0.9,
+              evidence_count: 4,
+            },
+          ],
+          archivedPreferences: [],
+        } as never,
+      },
+    });
+    flushSync();
+    await tick();
+
+    expect(
+      domEnv.container.querySelector<HTMLButtonElement>(
+        '#reset-training-trigger',
+      )?.disabled,
+    ).toBe(false);
+
+    const avoidedFilterBtn = Array.from(
+      domEnv.container.querySelectorAll<HTMLButtonElement>('button'),
+    ).find((btn) => btn.textContent?.includes('Avoided (0)'));
+    expect(avoidedFilterBtn).toBeDefined();
+    avoidedFilterBtn!.click();
+    flushSync();
+    await tick();
+
+    expect((domEnv.container.textContent ?? '').replace(/\s+/g, ' ')).toContain(
+      'No avoided preferences match this filter.',
+    );
+    const showAllBtn = Array.from(
+      domEnv.container.querySelectorAll<HTMLButtonElement>('button'),
+    ).find((btn) => btn.textContent?.trim() === 'Show all preferences');
+    expect(showAllBtn).toBeDefined();
+    showAllBtn!.click();
+    flushSync();
+    await tick();
+    expect(domEnv.container.textContent).toContain('SQLite');
+  });
+
+  it('triggers POST /api/feeds/jev-retry from #retry-failed-jev-jobs and refreshes status data on /settings/status', async () => {
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({ success: true, retried: 2 }, { status: 200 }),
+    );
+
+    mounted = mount(SettingsStatusPage, {
+      target: domEnv.container,
+      props: {
+        data: {
+          jev: {
+            configured: true,
+            activeProvider: 'jev',
+            activeProviderConfigured: true,
+            retryableFailedCount: 2,
+            scored: 12,
+            missing: 2,
+            jobs: [{ status: 'failed', count: 2 }],
+            recentJobs: [
+              {
+                id: 'jev-job-1',
+                status: 'failed',
+                attempts: 3,
+                max_attempts: 3,
+                scheduled_at: null,
+                error_message: 'Provider HTTP 502',
+                article_id: 'art-rank-1',
+                article_title: 'Deep Dive Into Local-First Sync',
+              },
+            ],
+            errors: [],
+          },
+        },
+      },
+    });
+    flushSync();
+    await tick();
+
+    const articleLink = domEnv.container.querySelector<HTMLAnchorElement>(
+      'a[href="/articles/art-rank-1"]',
+    );
+    expect(articleLink?.textContent).toContain(
+      'Deep Dive Into Local-First Sync',
+    );
+
+    const retryBtn = domEnv.container.querySelector<HTMLButtonElement>(
+      '#retry-failed-jev-jobs',
+    );
+    expect(retryBtn).not.toBeNull();
+    expect(retryBtn?.textContent).toContain('Retry failed ranking jobs (2)');
+
+    retryBtn!.click();
+    await vi.waitFor(() => expect(navMocks.refreshAll).toHaveBeenCalledOnce());
+    expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledWith(
+      '/api/feeds/jev-retry',
+      expect.objectContaining({ method: 'POST' }),
+    );
+    flushSync();
+    await tick();
+
+    expect(domEnv.container.textContent).toContain(
+      'Queued 2 ranking jobs for retry.',
+    );
+  });
+});
