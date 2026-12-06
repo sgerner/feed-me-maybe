@@ -45,6 +45,14 @@ import {
   resolveArticleBodyOrigin,
   shouldCrawlArticleBody,
 } from '#lib/server/feed/body-origin.ts';
+import {
+  buildRetryArticleCrawlPayload,
+  extractCrawlPayloadFlags,
+  isCrawlResultBlockedFromRetry,
+  isSavedArticleBlockedFromCrawlRetry,
+  sqlCrawlJobArticleIdExpr,
+  sqlRetryableFailedCrawlWhereClause,
+} from '#lib/server/feed/crawl-eligibility.ts';
 import { stripHtml } from '#lib/server/normalization.ts';
 import { hasExplicitHide } from '#lib/server/preferences.ts';
 import {
@@ -3619,26 +3627,15 @@ export function retryFailedArticleCrawls(
                    f.cookie_header AS feed_cookie_header, f.poll_suspended_reason AS feed_poll_suspended_reason
             FROM jobs j
             JOIN articles a
-              ON a.id = CASE WHEN json_valid(j.payload) = 1
-                             THEN json_extract(j.payload, '$.articleId') END
+              ON a.id = ${sqlCrawlJobArticleIdExpr('j')}
             JOIN feeds f ON f.id = a.feed_id
-            WHERE j.type = ?
-              AND j.status = 'failed'
-              AND f.enabled = 1
-              AND f.fetch_full_text = 1
-              AND a.cleared_at IS NULL
-              AND (COALESCE(a.hidden, 0) = 0 OR COALESCE(a.saved, 0) = 1)
-              AND COALESCE(a.rejected, 0) = 0
-              AND COALESCE(a.thumbs_down, 0) = 0
-              AND (? IS NULL OR a.feed_id = ?)
-              AND j.rowid = (
-                SELECT j2.rowid FROM jobs j2
-                WHERE j2.type = j.type
-                  AND CASE WHEN json_valid(j2.payload) = 1
-                           THEN json_extract(j2.payload, '$.articleId') END = a.id
-                ORDER BY COALESCE(j2.completed_at, j2.created_at) DESC, j2.rowid DESC
-                LIMIT 1
-              )
+            WHERE ${sqlRetryableFailedCrawlWhereClause({
+              jobAlias: 'j',
+              articleAlias: 'a',
+              feedAlias: 'f',
+              includePermanent: Boolean(options.includePermanent),
+              filterFeedParam: true,
+            })}
             ORDER BY COALESCE(j.completed_at, j.created_at) DESC, j.rowid DESC
           `,
         )
@@ -3674,25 +3671,30 @@ export function retryFailedArticleCrawls(
         if (seenArticleIds.has(row.article_id)) continue;
         seenArticleIds.add(row.article_id);
 
+        const payloadFlags = extractCrawlPayloadFlags(row.payload);
         const origin = resolveArticleBodyOrigin({
           bodyOrigin: row.body_origin,
           summary: row.summary,
           content: row.content,
         });
         if (
-          row.saved &&
-          stripHtml(row.content || '').length > 0 &&
-          (origin === 'full' || origin === 'crawled')
+          isSavedArticleBlockedFromCrawlRetry(
+            {
+              saved: row.saved,
+              bodyOrigin: row.body_origin,
+              summary: row.summary,
+              content: row.content,
+            },
+            payloadFlags,
+          )
         ) {
           continue;
         }
         const parsedResult = parseJsonObject(row.result);
-        if (parsedResult.ssrfBlocked === true) {
-          continue;
-        }
         if (
-          !options.includePermanent &&
-          (parsedResult.permanent === true || parsedResult.retryable === false)
+          isCrawlResultBlockedFromRetry(parsedResult, {
+            includePermanent: options.includePermanent,
+          })
         ) {
           continue;
         }
@@ -3720,21 +3722,14 @@ export function retryFailedArticleCrawls(
           cookieHeader: row.feed_cookie_header,
           pollSuspendedReason: row.feed_poll_suspended_reason,
         });
-        const existingPayload = parseJsonObject(row.payload);
-        const nextPayload: ArticleCrawlJobPayload = {
+        const nextPayload = buildRetryArticleCrawlPayload({
           articleId: row.article_id,
           feedId: row.feed_id,
-          cssSelector: settings.cssSelector,
-          useProxy: settings.useProxy,
-          ...(settings.authFingerprint
-            ? { authFingerprint: settings.authFingerprint }
-            : {}),
-          ...(existingPayload.force === true ||
-          Boolean(settings.cssSelector && origin === 'full')
-            ? { force: true }
-            : {}),
-          ...(row.saved ? { interactive: true } : {}),
-        };
+          settings,
+          existingPayload: row.payload,
+          saved: Boolean(row.saved),
+          origin,
+        });
         const retryFloor = parseRetryAt(parsedResult.retryAt) ?? 0;
         const scheduledAt = Math.max(
           now + getArticleCrawlBatchDelayMs(retried),
