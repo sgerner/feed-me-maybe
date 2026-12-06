@@ -490,18 +490,31 @@ describe('ESLint guardrail against unroled aria-label and aria-labelledby', () =
       ],
     ];
 
-    for (const [filePath, source] of promiseProbes) {
-      const [result] = await eslint.lintText(source, { filePath });
-      const ruleIds = result.messages.map((msg) => msg.ruleId);
-      expect(
-        ruleIds,
-        `expected floating and misused promise errors in ${filePath}`,
-      ).toEqual(
-        expect.arrayContaining([
-          '@typescript-eslint/no-floating-promises',
-          '@typescript-eslint/no-misused-promises',
-        ]),
-      );
+    const previousCi = process.env.CI;
+    process.env.CI = 'true';
+    try {
+      const ciEslint = new ESLint({ cwd: process.cwd() });
+      for (const [filePath, source] of promiseProbes) {
+        for (let pass = 0; pass < 2; pass += 1) {
+          const [result] = await ciEslint.lintText(source, { filePath });
+          const ruleIds = result.messages.map((msg) => msg.ruleId);
+          expect(
+            ruleIds,
+            `expected floating and misused promise errors in ${filePath} (pass ${pass + 1})`,
+          ).toEqual(
+            expect.arrayContaining([
+              '@typescript-eslint/no-floating-promises',
+              '@typescript-eslint/no-misused-promises',
+            ]),
+          );
+        }
+      }
+    } finally {
+      if (previousCi === undefined) {
+        delete process.env.CI;
+      } else {
+        process.env.CI = previousCi;
+      }
     }
   }, 20_000);
 });

@@ -230,6 +230,7 @@ export default [
         project: './tsconfig.json',
         tsconfigRootDir: import.meta.dirname,
         extraFileExtensions: ['.svelte'],
+        disallowAutomaticSingleRunInference: true,
       },
     },
     rules: {
@@ -244,6 +245,7 @@ export default [
       parserOptions: {
         project: './tsconfig.sw.json',
         tsconfigRootDir: import.meta.dirname,
+        disallowAutomaticSingleRunInference: true,
       },
     },
     rules: {
@@ -267,6 +269,7 @@ export default [
       parserOptions: {
         project: './tsconfig.scripts.json',
         tsconfigRootDir: import.meta.dirname,
+        disallowAutomaticSingleRunInference: true,
       },
     },
     rules: {
@@ -281,6 +284,7 @@ export default [
       parserOptions: {
         project: './tsconfig.worker.json',
         tsconfigRootDir: import.meta.dirname,
+        disallowAutomaticSingleRunInference: true,
       },
     },
     rules: {
