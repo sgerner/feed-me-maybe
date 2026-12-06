@@ -243,7 +243,9 @@ export function reconcileResumedFeeds(
     rankingProviderSnapshot.provider,
   );
   if (aiConfigured) {
-    markTrackedReadyRowsWithChangedPromptsStale(db, now);
+    markTrackedReadyRowsWithChangedPromptsStale(db, now, {
+      feedIds: uniqueFeedIds,
+    });
   }
 
   // Restore decayed preference_model auto-hides before selection and scoring.
