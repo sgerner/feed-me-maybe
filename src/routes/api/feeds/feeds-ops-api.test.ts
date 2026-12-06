@@ -5501,4 +5501,288 @@ describe('feed settings, refresh, and batch APIs', () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it('merges unsaved draft preview credentials in memory with origin scoping, proxy bypass, unreadable-secret override, redaction, and zero DB writes', async () => {
+    const originalSecret = process.env.APP_SECRET;
+    process.env.APP_SECRET =
+      'preview-draft-secret-alpha-at-least-thirty-two-chars!';
+    const archiveMod = await import('#lib/server/archive.ts');
+    const { protectFeedSecret } = await import('#lib/server/feed-auth.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { POST: previewPost } =
+      await import('./[id]/preview-selector/+server');
+
+    const db = getDb();
+    const now = Date.now();
+    const storedPassEnc = protectFeedSecret('stored-pass-value');
+    const storedCookieEnc = protectFeedSecret('sid=stored-cookie-value');
+
+    proxyMocks.getConfiguredProxyBaseUrl.mockReturnValue('https://proxy.test');
+
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, enabled, use_proxy, fetch_full_text, css_selector, remove_selector,
+        auth_username, auth_password, cookie_header, user_agent, created_at, updated_at
+      ) VALUES (?, ?, ?, 1, 1, 0, 'article', '', ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'feed-draft-preview',
+      'https://member.example/rss.xml',
+      'Draft Auth Feed',
+      'stored-user',
+      storedPassEnc,
+      storedCookieEnc,
+      'StoredAgent/1.0',
+      now,
+      now,
+    );
+
+    db.prepare(
+      `INSERT INTO articles (
+        id, feed_id, url, external_url, title, summary, content, read, saved, hidden, fetched_at, created_at, updated_at
+      ) VALUES
+        ('art-draft-same', 'feed-draft-preview', 'https://member.example/posts/10', NULL, 'Draft Same Origin', 'Summary', '<p>Original</p>', 0, 0, 0, ?, ?, ?),
+        ('art-draft-moved', 'feed-draft-preview', 'https://migrated.example/posts/20', NULL, 'Draft Moved Origin', 'Summary', '<p>Original</p>', 0, 0, 0, ?, ?, ?)`,
+    ).run(now, now, now, now - 1000, now - 1000, now - 1000);
+
+    const previewSpy = vi
+      .spyOn(archiveMod, 'previewPublisherArticle')
+      .mockResolvedValue({
+        title: 'Previewed Title',
+        content: '<p>Draft-authenticated preview body.</p>',
+        plainTextLength: 36,
+        selectorMatches: 1,
+        removedMatches: 0,
+        matchCounts: { selector: 1, removed: 0 },
+        mode: 'selector',
+        usedFallback: false,
+        finalUrl: 'https://member.example/posts/10',
+      });
+
+    try {
+      // 1. Draft Basic Auth, Cookie, and User-Agent override stored headers in memory, bypass proxy, and leave SQLite untouched
+      const draftPass = 'draft-secret-pass-77';
+      const draftCookie = 'session=draft-cookie-77';
+      const expectedDraftBasic = `Basic ${Buffer.from(`draft-user:${draftPass}`, 'utf8').toString('base64')}`;
+
+      const res1 = await previewPost(
+        requestEvent(
+          'POST',
+          {
+            article_id: 'art-draft-same',
+            css_selector: 'article .entry',
+            use_proxy: true,
+            auth_username: 'draft-user',
+            auth_password: draftPass,
+            cookie_header: draftCookie,
+            user_agent: 'DraftAgent/2.0',
+          },
+          { id: 'feed-draft-preview' },
+        ),
+      );
+      expect(res1.status).toBe(200);
+      expect(previewSpy).toHaveBeenLastCalledWith(
+        'https://member.example/posts/10',
+        {
+          proxyBaseUrl: undefined,
+          cssSelector: 'article .entry',
+          removeSelector: '',
+          feedOrigin: 'https://member.example',
+          authorization: expectedDraftBasic,
+          cookie: draftCookie,
+          userAgent: 'DraftAgent/2.0',
+        },
+      );
+
+      // Zero DB writes to stored feed credentials
+      expect(
+        db
+          .prepare(
+            'SELECT auth_username, auth_password, cookie_header, user_agent FROM feeds WHERE id = ?',
+          )
+          .get('feed-draft-preview'),
+      ).toEqual({
+        auth_username: 'stored-user',
+        auth_password: storedPassEnc,
+        cookie_header: storedCookieEnc,
+        user_agent: 'StoredAgent/1.0',
+      });
+
+      // 2. Draft feed_url scopes origin matching: credentials go to migrated.example but NOT to old member.example
+      const resCross = await previewPost(
+        requestEvent(
+          'POST',
+          {
+            article_id: 'art-draft-same',
+            use_proxy: true,
+            feed_url: 'https://migrated.example/rss.xml',
+            auth_username: 'draft-user',
+            auth_password: draftPass,
+            cookie_header: draftCookie,
+            user_agent: 'DraftAgent/2.0',
+          },
+          { id: 'feed-draft-preview' },
+        ),
+      );
+      expect(resCross.status).toBe(200);
+      expect(previewSpy).toHaveBeenLastCalledWith(
+        'https://member.example/posts/10',
+        {
+          proxyBaseUrl: 'https://proxy.test',
+          cssSelector: 'article',
+          removeSelector: '',
+          feedOrigin: 'https://migrated.example',
+          userAgent: 'DraftAgent/2.0',
+        },
+      );
+
+      const resMigratedSame = await previewPost(
+        requestEvent(
+          'POST',
+          {
+            article_id: 'art-draft-moved',
+            use_proxy: true,
+            feed_url: 'https://migrated.example/rss.xml',
+            auth_username: 'draft-user',
+            auth_password: draftPass,
+            cookie_header: draftCookie,
+          },
+          { id: 'feed-draft-preview' },
+        ),
+      );
+      expect(resMigratedSame.status).toBe(200);
+      expect(previewSpy).toHaveBeenLastCalledWith(
+        'https://migrated.example/posts/20',
+        expect.objectContaining({
+          proxyBaseUrl: undefined,
+          feedOrigin: 'https://migrated.example',
+          authorization: expectedDraftBasic,
+          cookie: draftCookie,
+        }),
+      );
+
+      // 3. Under rotated APP_SECRET, draft replacement or clear_auth_password/clear_cookie_header unblocks preview
+      process.env.APP_SECRET =
+        'preview-draft-secret-bravo-at-least-thirty-two-chars!';
+
+      const blockedRes = await previewPost(
+        requestEvent(
+          'POST',
+          { article_id: 'art-draft-same' },
+          { id: 'feed-draft-preview' },
+        ),
+      );
+      expect(blockedRes.status).toBe(422);
+
+      const clearedDraftRes = await previewPost(
+        requestEvent(
+          'POST',
+          {
+            article_id: 'art-draft-same',
+            auth_username: '',
+            clear_auth_password: true,
+            clear_cookie_header: true,
+            user_agent: '',
+          },
+          { id: 'feed-draft-preview' },
+        ),
+      );
+      expect(clearedDraftRes.status).toBe(200);
+
+      // 4. Error responses redact both draft secrets and embedded feed_url credentials
+      previewSpy.mockRejectedValueOnce(
+        new Error(
+          `Failed with ${draftPass} and ${draftCookie} against https://url-user:url-pass-99@member.example/rss.xml`,
+        ),
+      );
+      const errRes = await previewPost(
+        requestEvent(
+          'POST',
+          {
+            article_id: 'art-draft-same',
+            feed_url: 'https://url-user:url-pass-99@member.example/rss.xml',
+            auth_password: draftPass,
+            cookie_header: draftCookie,
+          },
+          { id: 'feed-draft-preview' },
+        ),
+      );
+      expect(errRes.status).toBe(422);
+      const errJson = JSON.stringify(await errRes.json());
+      expect(errJson).not.toContain(draftPass);
+      expect(errJson).not.toContain(draftCookie);
+      expect(errJson).not.toContain('url-pass-99');
+    } finally {
+      previewSpy.mockRestore();
+      if (originalSecret === undefined) delete process.env.APP_SECRET;
+      else process.env.APP_SECRET = originalSecret;
+    }
+  });
+
+  it('queues unread crawl backfill when non-empty css_selector is saved with fetch_full_text=false and skips permanent config suspensions in batch retry/refresh', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { PATCH } = await import('./[id]/+server');
+    const { POST: batchPost } = await import('./batch/+server');
+
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, css_selector, remove_selector, created_at, updated_at)
+       VALUES ('feed-summary-sel', 'https://summary-sel.example/rss', 'Summary Selector Feed', 1, 0, '', '', ?, ?)`,
+    ).run(now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, read, saved, hidden, fetched_at, created_at, updated_at)
+       VALUES ('art-sum-1', 'feed-summary-sel', 'https://summary-sel.example/p1', 'Summary Post', 'Short', '<p>Short</p>', 0, 0, 0, ?, ?, ?)`,
+    ).run(now, now, now);
+
+    pollerMocks.wakePoller.mockClear();
+    const selRes = await PATCH(
+      requestEvent(
+        'PATCH',
+        { css_selector: 'article .main-body' },
+        { id: 'feed-summary-sel' },
+      ),
+    );
+    expect(selRes.status).toBe(200);
+    const selBody = (await selRes.json()) as { queuedCrawls: number };
+    expect(selBody.queuedCrawls).toBe(1);
+    expect(pollerMocks.wakePoller).toHaveBeenCalledTimes(1);
+
+    // Batch retry/refresh skips gone_410, auth_redirect, and duplicate_redirect while retrying error_limit
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, error_count, poll_suspended_reason, last_http_status, created_at, updated_at)
+       VALUES
+         ('batch-410', 'https://410.example/rss', 'Gone Feed', 1, 1, 'gone_410', 410, ?, ?),
+         ('batch-auth-redir', 'https://auth-redir.example/rss', 'Auth Redirect Feed', 1, 1, 'auth_redirect', 301, ?, ?),
+         ('batch-dup-redir', 'https://dup-redir.example/rss', 'Dup Redirect Feed', 1, 1, 'duplicate_redirect', 308, ?, ?),
+         ('batch-err-limit', 'https://err-limit.example/rss', 'Error Limit Feed', 1, 5, 'error_limit', 503, ?, ?)`,
+    ).run(now, now, now, now, now, now, now, now);
+
+    const retryBatchRes = await batchPost(
+      requestEvent('POST', {
+        feedIds: [
+          'batch-410',
+          'batch-auth-redir',
+          'batch-dup-redir',
+          'batch-err-limit',
+        ],
+        action: 'retry',
+      }),
+    );
+    expect(retryBatchRes.status).toBe(200);
+    const retryBatchBody = (await retryBatchRes.json()) as { queued: number };
+    expect(retryBatchBody.queued).toBe(1);
+
+    const postRetryStates = db
+      .prepare(
+        `SELECT id, poll_suspended_reason FROM feeds WHERE id IN ('batch-410', 'batch-auth-redir', 'batch-dup-redir', 'batch-err-limit') ORDER BY id`,
+      )
+      .all();
+    expect(postRetryStates).toEqual([
+      { id: 'batch-410', poll_suspended_reason: 'gone_410' },
+      { id: 'batch-auth-redir', poll_suspended_reason: 'auth_redirect' },
+      { id: 'batch-dup-redir', poll_suspended_reason: 'duplicate_redirect' },
+      { id: 'batch-err-limit', poll_suspended_reason: null },
+    ]);
+  });
 });

@@ -3,6 +3,7 @@
   import { fly } from 'svelte/transition';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import { retryFailedCrawls, syncFeed } from '#lib/feeds.ts';
+  import { isConfigSuspendedReason } from '#lib/redirect-banner.ts';
   type RecentJob = {
     id?: string;
     feed_id?: string | null;
@@ -139,6 +140,12 @@
         poll_suspended_reason: string;
         last_http_status?: number | null;
         redirected_from_url?: string | null;
+        redirect_target_url?: string | null;
+        colliding_feed?: {
+          id: string;
+          title: string;
+          url: string;
+        } | null;
       }>;
       unreadableCredentialFeeds?: Array<{
         id: string;
@@ -156,8 +163,19 @@
   function suspensionBadgeLabel(reason: string): string {
     if (reason === 'gone_410') return 'Retired (410)';
     if (reason === 'auth_redirect') return 'Reauth needed';
+    if (reason === 'duplicate_redirect') return 'Duplicate redirect';
     if (reason === 'credentials_unreadable') return 'Credentials unreadable';
     return 'Auto-paused';
+  }
+
+  function suspendedSettingsActionLabel(reason: string): string {
+    if (reason === 'auth_redirect' || reason === 'duplicate_redirect') {
+      return 'Review redirect';
+    }
+    if (reason === 'credentials_unreadable') {
+      return 'Update credentials';
+    }
+    return 'Open settings';
   }
 
   function formatQueuedAgo(timestamp: number): string {
@@ -443,7 +461,7 @@
           </div>
           <a
             class="btn preset-tonal px-3 py-1.5 text-xs no-underline"
-            href="/feeds/{feed.id}"
+            href="/feeds/{feed.id}?settings=1"
           >
             Open settings
           </a>
@@ -487,7 +505,9 @@
   <h3 class="mb-3 mt-8 text-sm font-semibold">Suspended feeds</h3>
   <ul class="glass-card divide-y divide-white/10 px-3">
     {#each pageData.suspendedFeeds as feed (feed.id)}
-      <li class="flex items-center justify-between gap-3 py-3 text-sm">
+      <li
+        class="flex flex-wrap items-center justify-between gap-3 py-3 text-sm"
+      >
         <div class="min-w-0 break-words">
           <div class="flex flex-wrap items-center gap-2">
             <a class="underline" href="/feeds/{feed.id}">
@@ -505,16 +525,52 @@
           <p class="mt-0.5 text-xs text-surface-300">
             {suspensionSummary(feed)}
           </p>
+          {#if feed.colliding_feed}
+            <p class="mt-1 text-xs text-warning-200">
+              Matches existing subscription:
+              <a
+                class="font-medium underline"
+                href="/feeds/{feed.colliding_feed.id}"
+              >
+                {feed.colliding_feed.title}
+              </a>
+            </p>
+          {/if}
         </div>
-        <button
-          type="button"
-          class="btn preset-filled-surface-200-800"
-          aria-label="Retry {feed.title || 'Untitled feed'}"
-          disabled={refreshing !== null}
-          onclick={() => retryFeed(feed.id)}
-        >
-          {refreshing === feed.id ? 'Queuing…' : 'Retry'}
-        </button>
+        <div class="flex shrink-0 flex-wrap items-center gap-2">
+          {#if feed.colliding_feed}
+            <a
+              class="btn preset-tonal px-3 py-1.5 text-xs no-underline"
+              href="/feeds/{feed.colliding_feed.id}"
+            >
+              Open duplicate feed
+            </a>
+          {/if}
+          {#if isConfigSuspendedReason(feed.poll_suspended_reason)}
+            <a
+              class="btn preset-tonal px-3 py-1.5 text-xs no-underline"
+              href="/feeds/{feed.id}?settings=1"
+            >
+              {suspendedSettingsActionLabel(feed.poll_suspended_reason)}
+            </a>
+          {:else}
+            <a
+              class="btn preset-tonal px-3 py-1.5 text-xs no-underline"
+              href="/feeds/{feed.id}?settings=1"
+            >
+              Open settings
+            </a>
+            <button
+              type="button"
+              class="btn preset-filled-surface-200-800"
+              aria-label="Retry {feed.title || 'Untitled feed'}"
+              disabled={refreshing !== null}
+              onclick={() => retryFeed(feed.id)}
+            >
+              {refreshing === feed.id ? 'Queuing…' : 'Retry'}
+            </button>
+          {/if}
+        </div>
       </li>
     {/each}
   </ul>

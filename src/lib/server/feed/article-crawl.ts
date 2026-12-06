@@ -24,9 +24,11 @@ import {
   shouldCrawlArticleBody,
 } from '#lib/server/feed/body-origin.ts';
 import {
+  type DraftFeedPublisherAuthInput,
   hasStoredSensitiveFeedCredentials,
   inspectStoredFeedSecrets,
   isSameHttpOrigin,
+  resolveDraftOrStoredFeedPublisherAuth,
 } from '#lib/server/feed-auth.ts';
 import {
   ARTICLE_CRAWL_JOB_TYPE,
@@ -526,6 +528,7 @@ export function readSchemaTolerantFeedPublisherAuth(
   db: ReturnType<typeof getDb>,
   feedId: string | null | undefined,
   targetUrl: string,
+  draft?: DraftFeedPublisherAuthInput,
 ): {
   options?: Omit<PublisherArticleRequestOptions, 'removeSelector'>;
   hasSensitiveHeaders: boolean;
@@ -546,7 +549,7 @@ export function readSchemaTolerantFeedPublisherAuth(
     cols.has('auth_password') ||
     cols.has('cookie_header') ||
     cols.has('user_agent');
-  if (!hasAuthCols) {
+  if (!hasAuthCols && !draft) {
     return {
       hasSensitiveHeaders: false,
       hasStoredCredentials: false,
@@ -583,71 +586,7 @@ export function readSchemaTolerantFeedPublisherAuth(
     };
   }
 
-  const hasStoredCredentials = hasStoredSensitiveFeedCredentials(row);
-  const inspected = inspectStoredFeedSecrets(row);
-  if (inspected.unreadableError) {
-    return {
-      hasSensitiveHeaders: true,
-      hasStoredCredentials: true,
-      unreadableError: inspected.unreadableError,
-      secrets: [],
-    };
-  }
-
-  const authUsername = row.auth_username?.trim() || '';
-  const authPassword = inspected.authPassword;
-  const cookieHeader = inspected.cookieHeader.trim();
-  const userAgent = row.user_agent?.trim() || '';
-  const secrets = [authPassword, cookieHeader].filter(Boolean);
-
-  const feedUrl = row.url?.trim() || '';
-  let feedOrigin = '';
-  try {
-    const parsed = new URL(feedUrl);
-    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-      feedOrigin = parsed.origin;
-    }
-  } catch {
-    feedOrigin = '';
-  }
-
-  const allowCredentials =
-    Boolean(feedOrigin) &&
-    row.poll_suspended_reason !== 'auth_redirect' &&
-    isSameHttpOrigin(targetUrl, feedOrigin);
-  const sameOriginStoredCredentials =
-    Boolean(feedOrigin) &&
-    isSameHttpOrigin(targetUrl, feedOrigin) &&
-    hasStoredCredentials;
-
-  const authorization =
-    allowCredentials && (authUsername || authPassword)
-      ? `Basic ${Buffer.from(`${authUsername}:${authPassword}`, 'utf8').toString('base64')}`
-      : undefined;
-  const cookie = allowCredentials && cookieHeader ? cookieHeader : undefined;
-  const hasSensitiveHeaders = Boolean(
-    authorization || cookie || sameOriginStoredCredentials,
-  );
-
-  if (!authorization && !cookie && !userAgent) {
-    return {
-      hasSensitiveHeaders,
-      hasStoredCredentials,
-      secrets,
-    };
-  }
-
-  return {
-    options: {
-      ...(feedOrigin ? { feedOrigin } : {}),
-      ...(authorization ? { authorization } : {}),
-      ...(cookie ? { cookie } : {}),
-      ...(userAgent ? { userAgent } : {}),
-    },
-    hasSensitiveHeaders,
-    hasStoredCredentials,
-    secrets,
-  };
+  return resolveDraftOrStoredFeedPublisherAuth(row, targetUrl, draft);
 }
 
 type PublisherFetchDiagnosticsOutcome = {

@@ -1046,4 +1046,120 @@ describe('settings status page load', () => {
       memDb.close();
     }
   });
+
+  it('derives colliding_feed for redirect-suspended feeds and renders settings/duplicate links instead of Retry for config-suspended reasons', async () => {
+    const { render } = await import('svelte/server');
+    const { default: StatusPage } = await import('./+page.svelte');
+
+    mockGetDb.mockReturnValue({
+      prepare: vi.fn((sql: string) => ({
+        get: vi.fn(() => {
+          if (sql.includes('FROM feeds')) return { c: 5 };
+          if (sql.includes('COUNT(jev_score)')) {
+            return { total: 0, scored: 0, missing: 0 };
+          }
+          if (sql.includes('FROM articles')) return { c: 0 };
+          if (sql.includes("status = 'queued'")) return { c: 0 };
+          return undefined;
+        }),
+        all: vi.fn(() => {
+          if (
+            sql.includes('FROM feeds') &&
+            sql.includes("COALESCE(poll_suspended_reason, '') != ''")
+          ) {
+            return [
+              {
+                id: 'susp-410',
+                title: 'Retired Blog',
+                url: 'https://retired.example/rss',
+                last_error: 'HTTP error 410 (Gone)',
+                error_count: 1,
+                poll_suspended_reason: 'gone_410',
+                last_http_status: 410,
+                redirected_from_url: null,
+              },
+              {
+                id: 'susp-dup',
+                title: 'Legacy Duplicate Blog',
+                url: 'https://legacy.example/rss',
+                last_error:
+                  'Permanent redirect target https://canonical.example/feed.xml is already subscribed.',
+                error_count: 1,
+                poll_suspended_reason: 'duplicate_redirect',
+                last_http_status: 301,
+                redirected_from_url: null,
+              },
+              {
+                id: 'susp-err-limit',
+                title: 'Transient Timeout Blog',
+                url: 'https://timeout.example/rss',
+                last_error: 'HTTP error 503',
+                error_count: 5,
+                poll_suspended_reason: 'error_limit',
+                last_http_status: 503,
+                redirected_from_url: null,
+              },
+            ];
+          }
+          if (sql.includes('redirected_from_url IN')) {
+            return [
+              {
+                id: 'canonical-feed',
+                title: 'Canonical Blog',
+                url: 'https://canonical.example/feed.xml',
+                redirected_from_url: null,
+              },
+            ];
+          }
+          return [];
+        }),
+      })),
+    });
+    mockIsJevConfigured.mockReturnValue(false);
+    mockIsRankingProviderConfigured.mockReturnValue(false);
+    mockIsSubqConfigured.mockReturnValue(false);
+    mockGetRankingProvider.mockReturnValue('none');
+
+    const result = (await load(eventWithSession('user-session'))) as Exclude<
+      Awaited<ReturnType<typeof load>>,
+      void
+    > &
+      import('svelte').ComponentProps<typeof StatusPage>['data'];
+
+    expect(result.suspendedFeeds).toEqual([
+      expect.objectContaining({
+        id: 'susp-410',
+        poll_suspended_reason: 'gone_410',
+        colliding_feed: null,
+      }),
+      expect.objectContaining({
+        id: 'susp-dup',
+        poll_suspended_reason: 'duplicate_redirect',
+        redirect_target_url: 'https://canonical.example/feed.xml',
+        colliding_feed: {
+          id: 'canonical-feed',
+          title: 'Canonical Blog',
+          url: 'https://canonical.example/feed.xml',
+        },
+      }),
+      expect.objectContaining({
+        id: 'susp-err-limit',
+        poll_suspended_reason: 'error_limit',
+        colliding_feed: null,
+      }),
+    ]);
+
+    const rendered = render(StatusPage, { props: { data: result } });
+    expect(rendered.body).toContain('href="/feeds/susp-410?settings=1"');
+    expect(rendered.body).toContain('href="/feeds/susp-dup?settings=1"');
+    expect(rendered.body).toContain('href="/feeds/canonical-feed"');
+    expect(rendered.body).toContain('Canonical Blog');
+    expect(rendered.body).toContain(
+      'aria-label="Retry Transient Timeout Blog"',
+    );
+    expect(rendered.body).not.toContain('aria-label="Retry Retired Blog"');
+    expect(rendered.body).not.toContain(
+      'aria-label="Retry Legacy Duplicate Blog"',
+    );
+  });
 });

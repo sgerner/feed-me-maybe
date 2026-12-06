@@ -1551,4 +1551,322 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
     expect(target.textContent).not.toContain('Cookie unreadable');
     expect(target.textContent).not.toContain('Credentials unreadable');
   });
+
+  it('hydrates enabled feeds without a Disabled flash, opens ?settings=1, preserves dirty fields across refresh/reload/Save Rules, and forwards draft preview credentials', async () => {
+    mocks.pageStore.url = new URL('http://localhost/feeds/feed-1?settings=1');
+
+    const target = document.getElementById('app') as HTMLElement;
+    const propsState = svelteClient.flushSync(() => {
+      // Mount with reactive state wrapper so we can simulate refreshAll() updating pageData
+      return {
+        articles: [
+          {
+            id: 'art-sample-1',
+            url: 'https://alpha.example.com/posts/1',
+            title: 'Sample Story One',
+          },
+        ],
+        previewArticles: [
+          {
+            id: 'art-sample-1',
+            url: 'https://alpha.example.com/posts/1',
+            title: 'Sample Story One',
+          },
+        ],
+        feedId: 'feed-1',
+        page: 1,
+        totalPages: 1,
+        unreadOnly: false,
+        sort: 'ranked',
+        showHiddenContent: false,
+        proxyAvailable: true,
+        feedCategories: ['Engineering', 'Security'],
+        userId: 'reader',
+        feed: {
+          id: 'feed-1',
+          url: 'https://alpha.example.com/rss.xml',
+          title: 'Alpha Feed',
+          category: 'Engineering',
+          enabled: 1,
+          error_count: 0,
+          fetch_full_text: 0,
+          css_selector: '',
+          remove_selector: '',
+          auth_username: '',
+          user_agent: '',
+        },
+      };
+    });
+
+    mountedInstance = svelteClient.mount(FeedDetailComponent, {
+      target,
+      props: { data: propsState },
+    });
+    // Check immediately before async ticks: no Disabled flash and Settings panel already open via ?settings=1
+    expect(target.textContent).not.toContain('Disabled');
+    expect(target.querySelector('#feed-settings-auth-password')).not.toBeNull();
+    await flushUi();
+
+    const textInputs = Array.from(
+      target.querySelectorAll('input[type="text"]'),
+    ) as HTMLInputElement[];
+    const titleInput = textInputs[0];
+    const urlInput = target.querySelector(
+      'input[inputmode="url"]',
+    ) as HTMLInputElement;
+    const cssInput = target.querySelector(
+      'input[aria-describedby*="feed-css-selector-help"]',
+    ) as HTMLInputElement;
+    const removeInput = target.querySelector(
+      'input[aria-describedby*="feed-remove-selector-help"]',
+    ) as HTMLInputElement;
+    const pwInput = target.querySelector(
+      '#feed-settings-auth-password',
+    ) as HTMLInputElement;
+    const cookieInput = target.querySelector(
+      '#feed-settings-cookie-header',
+    ) as HTMLInputElement;
+    const usernameInput = target.querySelector(
+      'input[placeholder="Optional username"]',
+    ) as HTMLInputElement;
+    const uaInput = target.querySelector(
+      'input[placeholder="Use default Feed Me Maybe User-Agent"]',
+    ) as HTMLInputElement;
+
+    titleInput.value = 'Draft Custom Title';
+    titleInput.dispatchEvent(new Event('input', { bubbles: true }));
+    urlInput.value = 'https://draft-origin.example.com/rss.xml';
+    urlInput.dispatchEvent(new Event('input', { bubbles: true }));
+    usernameInput.value = 'draft-member';
+    usernameInput.dispatchEvent(new Event('input', { bubbles: true }));
+    pwInput.value = 'draft-password-123';
+    pwInput.dispatchEvent(new Event('input', { bubbles: true }));
+    cookieInput.value = 'sid=draft-cookie-456';
+    cookieInput.dispatchEvent(new Event('input', { bubbles: true }));
+    uaInput.value = 'DraftReader/3.0';
+    uaInput.dispatchEvent(new Event('input', { bubbles: true }));
+    cssInput.value = 'article .entry-body';
+    cssInput.dispatchEvent(new Event('input', { bubbles: true }));
+    removeInput.value = '.promo-box';
+    removeInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+
+    expect(target.querySelectorAll('[data-dirty-badge]').length).toBe(8);
+
+    // 1. Reload Unread Articles rebases ONLY fetchFullText/cssSelector/removeSelector and preserves dirty Title, URL, and Auth inputs
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        feed: {
+          id: 'feed-1',
+          url: 'https://alpha.example.com/rss.xml',
+          title: 'Alpha Feed',
+          category: 'Engineering',
+          enabled: 1,
+          error_count: 0,
+          fetch_full_text: 0,
+          css_selector: 'article .entry-body',
+          remove_selector: '.promo-box',
+          auth_username: '',
+          user_agent: '',
+        },
+        queuedCrawls: 2,
+      }),
+    });
+
+    findButtonByText(target, 'Reload Unread Articles').click();
+    await flushUi();
+
+    expect(titleInput.value).toBe('Draft Custom Title');
+    expect(urlInput.value).toBe('https://draft-origin.example.com/rss.xml');
+    expect(usernameInput.value).toBe('draft-member');
+    expect(pwInput.value).toBe('draft-password-123');
+    expect(cookieInput.value).toBe('sid=draft-cookie-456');
+    expect(uaInput.value).toBe('DraftReader/3.0');
+    // Selector fields were rebased to saved baseline, leaving 6 non-selector dirty badges
+    expect(target.querySelectorAll('[data-dirty-badge]').length).toBe(6);
+
+    // 2. Preview Selectors forwards unsaved draft feed_url, auth_username, auth_password, cookie_header, and user_agent
+    cssInput.value = 'article .updated-selector';
+    cssInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        article: {
+          id: 'art-sample-1',
+          title: 'Sample Story One',
+          url: 'https://alpha.example.com/posts/1',
+        },
+        title: 'Sample Story One',
+        content: '<p>Preview extracted with draft credentials.</p>',
+        plainTextLength: 42,
+        selectorMatches: 1,
+        removedMatches: 1,
+        matchCounts: { selector: 1, removed: 1 },
+        mode: 'selector',
+        usedFallback: false,
+        finalUrl: 'https://alpha.example.com/posts/1',
+      }),
+    });
+
+    findButtonByText(target, 'Preview Selectors').click();
+    await flushUi();
+
+    const previewCall = mocks.fetchWithCsrf.mock.calls.at(-1);
+    expect(previewCall?.[0]).toBe('/api/feeds/feed-1/preview-selector');
+    const previewBody = JSON.parse(
+      (previewCall?.[1] as { body: string }).body,
+    ) as Record<string, unknown>;
+    expect(previewBody).toEqual({
+      article_id: 'art-sample-1',
+      css_selector: 'article .updated-selector',
+      remove_selector: '.promo-box',
+      use_proxy: false,
+      feed_url: 'https://draft-origin.example.com/rss.xml',
+      auth_username: 'draft-member',
+      auth_password: 'draft-password-123',
+      cookie_header: 'sid=draft-cookie-456',
+      user_agent: 'DraftReader/3.0',
+    });
+
+    // 3. Clicking Save Rules inside drawer PATCHes ONLY { css_selector, remove_selector } and preserves all dirty non-selector inputs
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        feed: {
+          id: 'feed-1',
+          url: 'https://alpha.example.com/rss.xml',
+          title: 'Alpha Feed',
+          category: 'Engineering',
+          enabled: 1,
+          error_count: 0,
+          fetch_full_text: 0,
+          css_selector: 'article .updated-selector',
+          remove_selector: '.promo-box',
+          auth_username: '',
+          user_agent: '',
+        },
+        queuedCrawls: 1,
+      }),
+    });
+
+    const drawer = target.querySelector('[role="dialog"]') as HTMLElement;
+    expect(drawer).not.toBeNull();
+    findButtonByText(drawer, 'Save Rules').click();
+    await flushUi();
+
+    const saveRulesCall = mocks.fetchWithCsrf.mock.calls.at(-1);
+    expect(saveRulesCall?.[0]).toBe('/api/feeds/feed-1');
+    expect(JSON.parse((saveRulesCall?.[1] as { body: string }).body)).toEqual({
+      css_selector: 'article .updated-selector',
+      remove_selector: '.promo-box',
+    });
+    expect(target.querySelector('[role="dialog"]')).toBeNull();
+    expect(titleInput.value).toBe('Draft Custom Title');
+    expect(urlInput.value).toBe('https://draft-origin.example.com/rss.xml');
+    expect(pwInput.value).toBe('draft-password-123');
+    expect(cookieInput.value).toBe('sid=draft-cookie-456');
+  });
+
+  it('guards Preview Selectors when zero stored articles exist, preserves preview samples when unread filter empties stream, and renders guided suspension banners', async () => {
+    // 1. Zero stored articles disables Preview Selectors with inline guidance
+    mocks.pageStore.url = new URL('http://localhost/feeds/feed-1?settings=1');
+    const target = mountFeedDetail({
+      articles: [],
+      previewArticles: [],
+      feed: { enabled: 1 },
+    });
+
+    const previewBtn = findButtonByText(target, 'Preview Selectors');
+    expect(previewBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(target.textContent).toContain('No stored articles available yet.');
+    previewBtn.click();
+    await flushUi();
+    expect(target.querySelector('[role="dialog"]')).toBeNull();
+    expect(mocks.fetchWithCsrf).not.toHaveBeenCalled();
+
+    // 2. Unread filter emptying articles still keeps Preview Selectors enabled via previewArticles; gone_410 & duplicate_redirect render guided recovery
+    await svelteClient.unmount(mountedInstance!);
+    mountedInstance = null;
+    target.innerHTML = '';
+
+    mountFeedDetail({
+      articles: [],
+      unreadOnly: true,
+      previewArticles: [
+        {
+          id: 'stored-read-art',
+          title: 'Archived Read Story',
+          url: 'https://retired.example/p1',
+        },
+      ],
+      redirectTargetUrl: 'https://replacement.example/feed.xml',
+      feed: {
+        id: 'feed-1',
+        title: 'Retired Feed',
+        url: 'https://retired.example/rss.xml',
+        enabled: 1,
+        error_count: 1,
+        poll_suspended_reason: 'gone_410',
+        last_http_status: 410,
+      },
+    });
+
+    const enabledPreviewBtn = findButtonByText(target, 'Preview Selectors');
+    expect(enabledPreviewBtn.getAttribute('aria-disabled')).toBe('false');
+    expect(target.textContent).toContain('Archived Read Story');
+
+    const goneBanner = target.querySelector(
+      'section[aria-labelledby="feed-suspension-banner-heading"]',
+    );
+    expect(goneBanner).not.toBeNull();
+    expect(goneBanner?.textContent).toContain(
+      'Publisher retired this feed URL (HTTP 410 Gone)',
+    );
+    const refreshBtn = findButtonByText(target, 'Refresh feed');
+    expect(refreshBtn.className).toContain('opacity-70');
+
+    findButtonByText(goneBanner as HTMLElement, 'Use redirected URL').click();
+    await flushUi();
+    const urlInput = target.querySelector(
+      'input[inputmode="url"]',
+    ) as HTMLInputElement;
+    expect(urlInput.value).toBe('https://replacement.example/feed.xml');
+    expect(document.activeElement).toBe(urlInput);
+
+    // 3. duplicate_redirect surfaces direct link to colliding subscription
+    await svelteClient.unmount(mountedInstance!);
+    mountedInstance = null;
+    target.innerHTML = '';
+
+    mountFeedDetail({
+      collidingFeed: {
+        id: 'feed-canonical',
+        title: 'Canonical Subscription',
+        url: 'https://canonical.example/feed.xml',
+      },
+      feed: {
+        id: 'feed-1',
+        title: 'Duplicate Feed',
+        url: 'https://legacy.example/rss.xml',
+        enabled: 1,
+        error_count: 1,
+        poll_suspended_reason: 'duplicate_redirect',
+        last_error:
+          'Permanent redirect target https://canonical.example/feed.xml is already subscribed.',
+      },
+    });
+
+    const dupBanner = target.querySelector(
+      'section[aria-labelledby="feed-redirect-banner-heading"]',
+    ) as HTMLElement;
+    expect(dupBanner).not.toBeNull();
+    const dupLinks = Array.from(
+      dupBanner.querySelectorAll('a[href="/feeds/feed-canonical"]'),
+    );
+    expect(dupLinks.length).toBeGreaterThanOrEqual(1);
+    expect(dupBanner.textContent).toContain('Canonical Subscription');
+  });
 });
