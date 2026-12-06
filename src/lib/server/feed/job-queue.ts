@@ -71,6 +71,7 @@ export const DEFAULT_ARTICLE_CRAWL_BACKFILL_BATCH_SIZE = 8;
 export const ARTICLE_CRAWL_BATCH_STAGGER_MS = 2_000;
 export const ARTICLE_CRAWL_TRANSIENT_COOLDOWN_MS = 5 * 60 * 1000;
 export const MAX_MANUAL_CRAWL_RETRY_BATCH = 25;
+export const MAX_MANUAL_JEV_RETRY_BATCH = 25;
 export const DEFAULT_AI_PROCESS_MAX_ATTEMPTS = 3;
 export const DEFAULT_AI_QUEUE_CAPACITY = 25;
 export const DEFAULT_AI_BACKFILL_BATCH_SIZE = 25;
@@ -5383,6 +5384,154 @@ export function enqueueJevBackfill(
   });
 
   return enqueueTx.immediate();
+}
+
+export function retryFailedJevJobs(
+  options: { limit?: number; now?: number } = {},
+): number {
+  const db = getDb();
+  const now = options.now ?? Date.now();
+  const limit = Math.max(
+    1,
+    Math.floor(options.limit ?? MAX_MANUAL_JEV_RETRY_BATCH),
+  );
+
+  const runRetry = (): number => {
+    getProviderCooldown(JEV_PROCESS_JOB_TYPE, db, now);
+
+    const candidates = db
+      .prepare(
+        `
+          SELECT
+            a.id AS article_id,
+            a.feed_id AS feed_id,
+            MAX(COALESCE(j.completed_at, j.created_at, a.jev_processed_at, 0)) AS failed_at
+          FROM articles a
+          JOIN feeds f ON f.id = a.feed_id
+          LEFT JOIN jobs j
+            ON j.type = ?
+           AND j.status = 'failed'
+           AND CASE WHEN json_valid(j.payload) = 1
+                    THEN json_extract(j.payload, '$.articleId') END = +a.id
+          WHERE f.enabled = 1
+            AND a.cleared_at IS NULL
+            AND COALESCE(a.hidden, 0) = 0
+            AND COALESCE(a.rejected, 0) = 0
+            AND COALESCE(a.thumbs_down, 0) = 0
+            AND (
+              j.id IS NOT NULL
+              OR (a.jev_score IS NULL AND COALESCE(a.jev_error, '') != '')
+            )
+            AND (a.jev_score IS NULL OR COALESCE(a.jev_error, '') != '')
+            AND NOT EXISTS (
+              SELECT 1 FROM jobs active
+              WHERE active.type = ?
+                AND active.status IN ('queued', 'processing')
+                AND CASE WHEN json_valid(active.payload) = 1
+                         THEN json_extract(active.payload, '$.articleId') END = +a.id
+            )
+          GROUP BY a.id
+          ORDER BY failed_at DESC, a.id DESC
+          LIMIT ?
+        `,
+      )
+      .all(JEV_PROCESS_JOB_TYPE, JEV_PROCESS_JOB_TYPE, limit) as Array<{
+      article_id: string;
+      feed_id: string;
+      failed_at: number;
+    }>;
+
+    const findLatestFailedJob = db.prepare(
+      `
+        SELECT id FROM jobs
+        WHERE type = ?
+          AND status = 'failed'
+          AND CASE WHEN json_valid(payload) = 1
+                   THEN json_extract(payload, '$.articleId') END = ?
+        ORDER BY COALESCE(completed_at, created_at) DESC, rowid DESC
+        LIMIT 1
+      `,
+    );
+    const requeueFailedJob = db.prepare(
+      `
+        UPDATE jobs
+        SET status = 'queued',
+            payload = ?,
+            result = '{}',
+            error_message = '',
+            attempts = 0,
+            max_attempts = ?,
+            scheduled_at = ?,
+            started_at = NULL,
+            completed_at = NULL,
+            created_at = ?
+        WHERE id = ? AND status = 'failed'
+      `,
+    );
+    const pruneExtraSettledJobs = db.prepare(
+      `
+        DELETE FROM jobs
+        WHERE type = ?
+          AND status IN ('completed', 'failed')
+          AND id != ?
+          AND CASE WHEN json_valid(payload) = 1
+                   THEN json_extract(payload, '$.articleId') END = ?
+      `,
+    );
+    const clearArticleJevError = db.prepare(
+      `
+        UPDATE articles
+        SET jev_error = ''
+        WHERE id = ? AND COALESCE(jev_error, '') != ''
+      `,
+    );
+
+    let retried = 0;
+    for (const candidate of candidates) {
+      if (
+        readActiveJob(JEV_PROCESS_JOB_TYPE, 'articleId', candidate.article_id)
+      ) {
+        continue;
+      }
+      const nextPayload: JevProcessJobPayload = {
+        articleId: candidate.article_id,
+        feedId: candidate.feed_id,
+      };
+      const existingFailed = findLatestFailedJob.get(
+        JEV_PROCESS_JOB_TYPE,
+        candidate.article_id,
+      ) as { id: string } | undefined;
+
+      if (existingFailed) {
+        const updated = requeueFailedJob.run(
+          JSON.stringify(nextPayload),
+          DEFAULT_JEV_PROCESS_MAX_ATTEMPTS,
+          now,
+          now,
+          existingFailed.id,
+        );
+        if (updated.changes === 0) continue;
+        pruneExtraSettledJobs.run(
+          JEV_PROCESS_JOB_TYPE,
+          existingFailed.id,
+          candidate.article_id,
+        );
+      } else {
+        insertQueuedJobRecord(db, {
+          type: JEV_PROCESS_JOB_TYPE,
+          payload: nextPayload,
+          maxAttempts: DEFAULT_JEV_PROCESS_MAX_ATTEMPTS,
+          now,
+        });
+      }
+      clearArticleJevError.run(candidate.article_id);
+      retried += 1;
+    }
+
+    return retried;
+  };
+
+  return db.inTransaction ? runRetry() : db.transaction(runRetry).immediate();
 }
 
 export function enqueueAiBackfill(
