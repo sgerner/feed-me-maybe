@@ -4203,4 +4203,561 @@ describe('article state foundation', () => {
         .get('reopen-triage-read-1'),
     ).toEqual({ read: 0, hidden: 0 });
   });
+
+  it('uses SEARCH ... USING INDEX across all three watermark subqueries before and after ANALYZE and preserves exact numerical equivalence', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { getServerStateWatermark } = await import('./article-state');
+    const { clearFeedArticles } = await import('./feed-management');
+    const db = getDb();
+
+    db.exec(`
+      DELETE FROM article_state_history;
+      DELETE FROM user_interactions;
+      DELETE FROM articles;
+    `);
+    expect(getServerStateWatermark()).toBe(0);
+
+    let capturedWatermarkSql = '';
+    const origPrepare = db.prepare.bind(db);
+    const spy = vi.spyOn(db, 'prepare').mockImplementation(((sql: string) => {
+      if (sql.includes('AS watermark')) {
+        capturedWatermarkSql = sql;
+      }
+      return origPrepare(sql);
+    }) as typeof db.prepare);
+    try {
+      getServerStateWatermark();
+    } finally {
+      spy.mockRestore();
+    }
+    expect(capturedWatermarkSql).toContain('AS watermark');
+
+    const assertIndexedWatermarkPlan = () => {
+      const planDetails = (
+        db
+          .prepare(`EXPLAIN QUERY PLAN ${capturedWatermarkSql}`)
+          .all() as Array<{
+          detail: string;
+        }>
+      ).map((row) => row.detail);
+
+      expect(
+        planDetails.some((detail) =>
+          /SEARCH article_state_history USING (?:COVERING )?INDEX idx_article_state_history_watermark\b/.test(
+            detail,
+          ),
+        ),
+      ).toBe(true);
+      expect(
+        planDetails.some((detail) =>
+          /SEARCH user_interactions USING (?:COVERING )?INDEX idx_user_interactions_manual_watermark\b/.test(
+            detail,
+          ),
+        ),
+      ).toBe(true);
+      expect(
+        planDetails.some((detail) =>
+          /SEARCH articles USING (?:COVERING )?INDEX idx_articles_state_watermark\b/.test(
+            detail,
+          ),
+        ),
+      ).toBe(true);
+      expect(
+        planDetails.some((detail) => /^SCAN (?!CONSTANT ROW\b)/.test(detail)),
+      ).toBe(false);
+    };
+
+    // Verify before ANALYZE on empty/seeded tables
+    assertIndexedWatermarkPlan();
+
+    const legacyWatermarkStmt = db.prepare(`SELECT MAX(
+      COALESCE((
+        SELECT MAX(MAX(COALESCE(created_at, 0), COALESCE(undone_at, 0)))
+        FROM article_state_history
+      ), 0),
+      COALESCE((
+        SELECT MAX(COALESCE(timestamp, 0))
+        FROM user_interactions
+        WHERE COALESCE(json_extract(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.auto'), 0) = 0
+      ), 0),
+      COALESCE((
+        SELECT MAX(
+          MAX(
+            COALESCE(saved_at, 0),
+            CASE WHEN saved = 1 THEN COALESCE(updated_at, created_at, fetched_at, 0) ELSE 0 END,
+            COALESCE(rejected_at, 0),
+            CASE WHEN cleared_at IS NULL THEN COALESCE(read_at, 0) ELSE 0 END
+          )
+        )
+        FROM articles
+      ), 0)
+    ) AS watermark`);
+    const readLegacyWatermark = () =>
+      Math.max(
+        0,
+        Math.floor(
+          Number(
+            (
+              legacyWatermarkStmt.get() as
+                { watermark: number | null } | undefined
+            )?.watermark || 0,
+          ),
+        ),
+      );
+
+    const t0 = 1_710_000_000_000;
+    db.prepare(
+      'INSERT OR IGNORE INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'wm-feed-clear',
+      'https://example.com/wm-clear.xml',
+      'Clear Feed',
+      t0,
+      t0,
+    );
+
+    const insertArt = db.prepare(`
+      INSERT INTO articles (
+        id, feed_id, url, title, read, read_at, saved, saved_at,
+        hidden, hidden_at, cleared_at, rejected, rejected_at,
+        published_at, fetched_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    // 1. Fresh unread articles do not advance watermark
+    for (let i = 0; i < 40; i += 1) {
+      insertArt.run(
+        `wm-unread-${i}`,
+        'wm-feed-clear',
+        `https://example.com/wm-unread-${i}`,
+        `Unread ${i}`,
+        0,
+        null,
+        0,
+        null,
+        0,
+        null,
+        null,
+        0,
+        null,
+        t0 + i,
+        t0 + i,
+        t0 + i,
+        t0 + i,
+      );
+    }
+    expect(getServerStateWatermark()).toBe(0);
+    expect(getServerStateWatermark()).toBe(readLegacyWatermark());
+
+    // 2. clearFeedArticles sets read=1, read_at=now, cleared_at=now; cleared rows do NOT advance watermark
+    clearFeedArticles('wm-feed-clear');
+    expect(getServerStateWatermark()).toBe(0);
+    expect(getServerStateWatermark()).toBe(readLegacyWatermark());
+
+    // 3. Uncleared read_at advances watermark
+    insertArt.run(
+      'wm-read',
+      'feed-state',
+      'https://example.com/wm-read',
+      'Read Item',
+      1,
+      t0 + 1_000,
+      0,
+      null,
+      0,
+      null,
+      null,
+      0,
+      null,
+      t0,
+      t0,
+      t0,
+      t0 + 500,
+    );
+    expect(getServerStateWatermark()).toBe(t0 + 1_000);
+    expect(getServerStateWatermark()).toBe(readLegacyWatermark());
+
+    // 4. saved = 1 with updated_at > saved_at uses updated_at
+    insertArt.run(
+      'wm-saved-updated',
+      'feed-state',
+      'https://example.com/wm-saved-updated',
+      'Saved Updated',
+      0,
+      null,
+      1,
+      t0 + 1_500,
+      0,
+      null,
+      null,
+      0,
+      null,
+      t0,
+      t0,
+      t0,
+      t0 + 2_500,
+    );
+    expect(getServerStateWatermark()).toBe(t0 + 2_500);
+    expect(getServerStateWatermark()).toBe(readLegacyWatermark());
+
+    // 5. rejected_at advances watermark even if saved = 0
+    insertArt.run(
+      'wm-rejected',
+      'feed-state',
+      'https://example.com/wm-rejected',
+      'Rejected Item',
+      0,
+      null,
+      0,
+      null,
+      1,
+      t0 + 3_000,
+      null,
+      1,
+      t0 + 3_200,
+      t0,
+      t0,
+      t0,
+      t0 + 3_000,
+    );
+    expect(getServerStateWatermark()).toBe(t0 + 3_200);
+    expect(getServerStateWatermark()).toBe(readLegacyWatermark());
+
+    // 6. Auto user_interactions (boolean true and numeric 1) are ignored; manual / invalid-JSON interactions count
+    const insertUi = db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    );
+    insertUi.run(
+      'wm-ui-auto-bool',
+      'wm-read',
+      'hide',
+      t0 + 9_000,
+      '{"auto":true,"reason":"hide_on_open"}',
+    );
+    insertUi.run(
+      'wm-ui-auto-num',
+      'wm-read',
+      'hide',
+      t0 + 9_500,
+      '{"auto":1,"reason":"preference_model"}',
+    );
+    expect(getServerStateWatermark()).toBe(t0 + 3_200);
+    expect(getServerStateWatermark()).toBe(readLegacyWatermark());
+
+    insertUi.run(
+      'wm-ui-manual-false',
+      'wm-read',
+      'save',
+      t0 + 4_100,
+      '{"auto":false}',
+    );
+    expect(getServerStateWatermark()).toBe(t0 + 4_100);
+    expect(getServerStateWatermark()).toBe(readLegacyWatermark());
+
+    insertUi.run('wm-ui-malformed', 'wm-read', 'read', t0 + 4_400, 'not-json');
+    expect(getServerStateWatermark()).toBe(t0 + 4_400);
+    expect(getServerStateWatermark()).toBe(readLegacyWatermark());
+
+    // 7. article_state_history tracks MAX(created_at, undone_at)
+    const insertHist = db.prepare(`
+      INSERT INTO article_state_history (
+        id, operation_id, idempotency_key, article_id, action, before_state, after_state, created_at, undone_at
+      ) VALUES (?, ?, ?, ?, ?, '{}', '{}', ?, ?)
+    `);
+    insertHist.run(
+      'wm-hist-1',
+      'op-wm-1',
+      'key-wm-1',
+      'wm-read',
+      'read',
+      t0 + 5_000,
+      null,
+    );
+    expect(getServerStateWatermark()).toBe(t0 + 5_000);
+    expect(getServerStateWatermark()).toBe(readLegacyWatermark());
+
+    db.prepare(
+      'UPDATE article_state_history SET undone_at = ? WHERE id = ?',
+    ).run(t0 + 6_200, 'wm-hist-1');
+    expect(getServerStateWatermark()).toBe(t0 + 6_200);
+    expect(getServerStateWatermark()).toBe(readLegacyWatermark());
+
+    // 8. Verify EXPLAIN QUERY PLAN after ANALYZE still uses all three watermark indexes and preserves idx_articles_feed_id for feed queries
+    db.exec('ANALYZE');
+    assertIndexedWatermarkPlan();
+
+    const feedLookupPlan = (
+      db
+        .prepare(
+          'EXPLAIN QUERY PLAN SELECT COUNT(*) FROM articles WHERE feed_id = ? AND COALESCE(saved, 0) = 1 AND COALESCE(hidden, 0) = 0',
+        )
+        .all('feed-state') as Array<{ detail: string }>
+    ).map((row) => row.detail);
+    expect(
+      feedLookupPlan.some((detail) => detail.includes('idx_articles_feed_id')),
+    ).toBe(true);
+    expect(
+      feedLookupPlan.some((detail) =>
+        detail.includes('idx_articles_state_watermark'),
+      ),
+    ).toBe(false);
+  });
+
+  it('returns atomic previousServerStateAt and serverStateAt from applyArticleState and replays without extra route watermark queries', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { OFFLINE_PROTOCOL_HEADER, OFFLINE_PROTOCOL_VERSION } =
+      await import('#lib/server/auth/csrf.ts');
+    const { applyArticleState, getServerStateWatermark } =
+      await import('./article-state');
+    const { POST: postArticleState } =
+      await import('../../routes/api/article-state/+server');
+    const { POST: postInteraction } =
+      await import('../../routes/api/interactions/+server');
+    const db = getDb();
+
+    let t = Date.now() + 50_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => t);
+    const origPrepare = db.prepare.bind(db);
+    let watermarkExecutions = 0;
+    const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      const stmt = origPrepare(sql);
+      if (!sql.includes('AS watermark')) return stmt;
+      return new Proxy(stmt, {
+        get(target, prop, receiver) {
+          const val = Reflect.get(target, prop, receiver);
+          if (prop === 'get') {
+            return (...args: unknown[]) => {
+              watermarkExecutions += 1;
+              return (val as (...a: unknown[]) => unknown).apply(target, args);
+            };
+          }
+          return typeof val === 'function' ? val.bind(target) : val;
+        },
+      });
+    }) as typeof db.prepare);
+
+    try {
+      const baseline = getServerStateWatermark();
+      watermarkExecutions = 0;
+
+      // 1. Direct applyArticleState populates previousServerStateAt and serverStateAt atomically
+      t += 1_000;
+      const direct = applyArticleState({
+        articleIds: ['state-a'],
+        action: 'save',
+        idempotencyKey: 'wm-direct-save',
+      });
+      expect(direct.previousServerStateAt).toBe(baseline);
+      expect(direct.serverStateAt).toBe(t);
+      expect(watermarkExecutions).toBe(2);
+
+      // 2. Idempotent replay on existingMutation queries watermark ONCE
+      watermarkExecutions = 0;
+      t += 1_000;
+      const directReplay = applyArticleState({
+        articleIds: ['state-a'],
+        action: 'save',
+        idempotencyKey: 'wm-direct-save',
+      });
+      expect(directReplay.idempotent).toBe(true);
+      expect(directReplay.previousServerStateAt).toBe(direct.serverStateAt);
+      expect(directReplay.serverStateAt).toBe(direct.serverStateAt);
+      expect(watermarkExecutions).toBe(1);
+
+      // 3. POST /api/article-state reuses applyArticleState watermarks (2 in-tx queries, 0 external)
+      watermarkExecutions = 0;
+      t += 1_000;
+      const apiRes = await postArticleState({
+        request: new Request('http://localhost/api/article-state', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            articleIds: ['state-b'],
+            action: 'read',
+            idempotencyKey: 'wm-api-read',
+          }),
+        }),
+        locals: { sessionId: 'sess' },
+      } as never);
+      expect(apiRes.status).toBe(200);
+      const apiBody = (await apiRes.json()) as {
+        previousServerStateAt: number;
+        serverStateAt: number;
+      };
+      expect(apiBody.previousServerStateAt).toBe(direct.serverStateAt);
+      expect(apiBody.serverStateAt).toBe(t);
+      expect(watermarkExecutions).toBe(2);
+
+      // Replay on POST /api/article-state runs 1 watermark query
+      watermarkExecutions = 0;
+      const apiReplayRes = await postArticleState({
+        request: new Request('http://localhost/api/article-state', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            articleIds: ['state-b'],
+            action: 'read',
+            idempotencyKey: 'wm-api-read',
+          }),
+        }),
+        locals: { sessionId: 'sess' },
+      } as never);
+      expect(apiReplayRes.status).toBe(200);
+      expect(await apiReplayRes.json()).toMatchObject({
+        idempotent: true,
+        previousServerStateAt: apiBody.serverStateAt,
+        serverStateAt: apiBody.serverStateAt,
+      });
+      expect(watermarkExecutions).toBe(1);
+
+      // 4. POST /api/interactions (idempotent open + offline replay + alias replay) reuses applyArticleState watermarks
+      db.prepare(
+        'INSERT INTO articles (id, feed_id, url, title, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      ).run(
+        'state-c',
+        'feed-state',
+        'https://example.com/c',
+        'State C',
+        baseline,
+        baseline,
+        baseline,
+      );
+      watermarkExecutions = 0;
+      t += 1_000;
+      const openRes = await postInteraction({
+        request: new Request('http://localhost/api/interactions', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'idempotency-key': 'shared-open-1',
+          },
+          body: JSON.stringify({
+            articleId: 'state-c',
+            type: 'open',
+            hideOnOpen: false,
+          }),
+        }),
+        locals: { sessionId: 'sess' },
+      } as never);
+      expect(openRes.status).toBe(200);
+      const openBody = (await openRes.json()) as {
+        previousServerStateAt: number;
+        serverStateAt: number;
+      };
+      expect(openBody.previousServerStateAt).toBe(apiBody.serverStateAt);
+      expect(openBody.serverStateAt).toBe(t);
+      expect(watermarkExecutions).toBe(2);
+
+      // Offline alias replay (`offline:shared-open-1` matching `open:shared-open-1`) runs 1 watermark query
+      watermarkExecutions = 0;
+      const offlineOpenReplay = await postInteraction({
+        request: new Request('http://localhost/api/interactions', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-offline-idempotency-key': 'shared-open-1',
+            [OFFLINE_PROTOCOL_HEADER]: OFFLINE_PROTOCOL_VERSION,
+          },
+          body: JSON.stringify({
+            articleId: 'state-c',
+            type: 'open',
+          }),
+        }),
+        locals: { sessionId: 'sess' },
+      } as never);
+      expect(offlineOpenReplay.status).toBe(200);
+      expect(await offlineOpenReplay.json()).toMatchObject({
+        idempotent: true,
+        previousServerStateAt: openBody.serverStateAt,
+        serverStateAt: openBody.serverStateAt,
+      });
+      expect(watermarkExecutions).toBe(1);
+
+      // 5. Preserve error watermark responses on 404/409 in /api/article-state and caught errors in /api/interactions
+      watermarkExecutions = 0;
+      const notFoundStateRes = await postArticleState({
+        request: new Request('http://localhost/api/article-state', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            articleIds: ['missing-article-xyz'],
+            action: 'save',
+          }),
+        }),
+        locals: { sessionId: 'sess' },
+      } as never);
+      expect(notFoundStateRes.status).toBe(404);
+      expect(await notFoundStateRes.json()).toEqual({
+        error: 'Article not found',
+        serverStateAt: openBody.serverStateAt,
+      });
+      expect(watermarkExecutions).toBe(1);
+
+      watermarkExecutions = 0;
+      const conflictStateRes = await postArticleState({
+        request: new Request('http://localhost/api/article-state', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            articleIds: ['state-a'],
+            action: 'read',
+            idempotencyKey: 'wm-direct-save',
+          }),
+        }),
+        locals: { sessionId: 'sess' },
+      } as never);
+      expect(conflictStateRes.status).toBe(409);
+      expect(await conflictStateRes.json()).toEqual({
+        error: 'Idempotency key was already used for a different state action',
+        serverStateAt: openBody.serverStateAt,
+      });
+      expect(watermarkExecutions).toBe(1);
+
+      watermarkExecutions = 0;
+      const badReqStateRes = await postArticleState({
+        request: new Request('http://localhost/api/article-state', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            articleIds: [],
+            action: 'save',
+          }),
+        }),
+        locals: { sessionId: 'sess' },
+      } as never);
+      expect(badReqStateRes.status).toBe(400);
+      expect(await badReqStateRes.json()).toEqual({
+        error: 'At least one articleId is required',
+      });
+      expect(watermarkExecutions).toBe(0);
+
+      watermarkExecutions = 0;
+      const offlineNotFoundRes = await postInteraction({
+        request: new Request('http://localhost/api/interactions', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-offline-idempotency-key': 'missing-save-1',
+            [OFFLINE_PROTOCOL_HEADER]: OFFLINE_PROTOCOL_VERSION,
+          },
+          body: JSON.stringify({
+            articleId: 'missing-article-xyz',
+            type: 'save',
+          }),
+        }),
+        locals: { sessionId: 'sess' },
+      } as never);
+      expect(offlineNotFoundRes.status).toBe(404);
+      expect(await offlineNotFoundRes.json()).toEqual({
+        error: 'Article not found',
+        serverStateAt: openBody.serverStateAt,
+      });
+      expect(watermarkExecutions).toBe(1);
+    } finally {
+      prepareSpy.mockRestore();
+      nowSpy.mockRestore();
+    }
+  });
 });

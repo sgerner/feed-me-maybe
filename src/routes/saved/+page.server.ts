@@ -21,9 +21,8 @@ type SavedRowWithCursor = OfflineArticle & {
   _cursor_ts: number;
 };
 
-export const load: PageServerLoad = async ({ locals, url, depends }) => {
+export const load: PageServerLoad = async ({ locals, url }) => {
   if (!locals.sessionId) throw error(401, 'Unauthorized');
-  depends?.('app:reader-counts');
   const db = getDb();
   const hideReasonExpr = buildOptionalHideReasonExpression('a');
   const stateChangedExpr = `CASE WHEN COALESCE(a.hidden, 0) = 1 OR COALESCE(a.rejected, 0) = 1 OR COALESCE(a.thumbs_down, 0) = 1 THEN COALESCE(a.hidden_at, a.rejected_at, a.fetched_at) ELSE NULL END`;
