@@ -42,15 +42,37 @@ export function buildOfflineDataEnvelope(
   nodes: [Record<string, unknown> | null, Record<string, unknown>];
 } | null {
   const routePath = url.pathname.replace(/\/__data\.json$/, '') || '/';
+  const feedDetailMatch = /^\/feeds\/([^/]+)$/.exec(routePath);
+  const isStreamRoute =
+    routePath === '/' ||
+    routePath === '/inbox' ||
+    routePath === '/saved' ||
+    routePath === '/history';
+  const isSearchRoute = routePath === '/search';
+  const isDigestRoute = routePath === '/digest';
+  const isRecoveryRoute = routePath === '/recovery';
+  const isFeedsListRoute = routePath === '/feeds';
   if (
-    routePath !== '/' &&
-    routePath !== '/inbox' &&
-    routePath !== '/saved' &&
-    routePath !== '/history' &&
-    routePath !== '/search'
+    !isStreamRoute &&
+    !isSearchRoute &&
+    !isDigestRoute &&
+    !isRecoveryRoute &&
+    !isFeedsListRoute &&
+    !feedDetailMatch
   ) {
     return null;
   }
+
+  let decodedFeedId = '';
+  if (feedDetailMatch) {
+    try {
+      decodedFeedId = decodeURIComponent(feedDetailMatch[1]);
+    } catch {
+      return null;
+    }
+    if (!decodedFeedId) return null;
+  }
+
   const category = url.searchParams.get('category')?.trim() || '';
   const rawSort = url.searchParams.get('sort');
   const sort =
@@ -87,38 +109,125 @@ export function buildOfflineDataEnvelope(
         uses: { dependencies: ['app:reader-counts'] },
       }
     : null;
-  const pageNode =
-    routePath === '/search'
-      ? {
-          type: 'data',
-          data: [{ savedSearches: 1 }, []],
-          uses: { dependencies: ['app:reader-counts'] },
-        }
-      : {
-          type: 'data',
-          data: [
-            {
-              category: 1,
-              sort: 2,
-              articles: 3,
-              page: 4,
-              totalPages: 4,
-              totalArticles: 5,
-              initialHasMore: 6,
-              snapshotAt: 5,
-              snapshotRevision: 5,
-              offlineFallback: 7,
-            },
-            category,
-            sort,
-            [],
-            1,
-            0,
-            false,
-            true,
-          ],
-          uses: { url: 1 },
-        };
+
+  let pageNode: Record<string, unknown>;
+  if (isSearchRoute) {
+    pageNode = {
+      type: 'data',
+      data: [{ savedSearches: 1, offlineFallback: 2 }, [], true],
+      uses: { dependencies: ['app:reader-counts'] },
+    };
+  } else if (isDigestRoute) {
+    const rawDays = (
+      url.searchParams.get('days') ??
+      url.searchParams.get('windowDays') ??
+      '7'
+    ).trim();
+    const parsedDays = /^\d+$/.test(rawDays) ? Number(rawDays) : NaN;
+    const windowDays =
+      Number.isInteger(parsedDays) && parsedDays >= 1 && parsedDays <= 30
+        ? parsedDays
+        : 7;
+    const digestCategory = category || null;
+    const rawDigestFeed = (
+      url.searchParams.get('feedId') ??
+      url.searchParams.get('feed') ??
+      ''
+    ).trim();
+    const digestFeedId = !digestCategory ? rawDigestFeed || null : null;
+    pageNode = {
+      type: 'data',
+      data: [
+        {
+          windowDays: 1,
+          category: 2,
+          feedId: 3,
+          offlineFallback: 4,
+        },
+        windowDays,
+        digestCategory,
+        digestFeedId,
+        true,
+      ],
+      uses: { url: 1 },
+    };
+  } else if (isRecoveryRoute) {
+    pageNode = {
+      type: 'data',
+      data: [{ offlineFallback: 1 }, true],
+      uses: {},
+    };
+  } else if (isFeedsListRoute) {
+    pageNode = {
+      type: 'data',
+      data: [{ feeds: 1, userId: 2, offlineFallback: 3 }, [], userId, true],
+      uses: {},
+    };
+  } else if (feedDetailMatch) {
+    const showHiddenContent = url.searchParams.get('showHidden') === '1';
+    const unreadOnly = url.searchParams.get('unread') === '1';
+    pageNode = {
+      type: 'data',
+      data: [
+        {
+          feed: 1,
+          articles: 5,
+          page: 6,
+          totalPages: 6,
+          hiddenContentLimit: 7,
+          showHiddenContent: 8,
+          unreadOnly: 9,
+          sort: 10,
+          snapshotAt: 3,
+          feedId: 2,
+          proxyAvailable: 11,
+          offlineFallback: 4,
+        },
+        { id: 2, error_count: 3, enabled: 4, saved_count: 3 },
+        decodedFeedId,
+        0,
+        true,
+        [],
+        1,
+        null,
+        showHiddenContent,
+        unreadOnly,
+        sort,
+        false,
+      ],
+      uses: { params: ['id'], url: 1 },
+    };
+  } else {
+    pageNode = {
+      type: 'data',
+      data: [
+        {
+          category: 1,
+          sort: 2,
+          articles: 3,
+          page: 4,
+          totalPages: 4,
+          totalArticles: 5,
+          initialHasMore: 6,
+          snapshotAt: 5,
+          snapshotRevision: 5,
+          offlineFallback: 7,
+        },
+        category,
+        sort,
+        [],
+        1,
+        0,
+        false,
+        true,
+      ],
+      uses: { url: 1 },
+    };
+  }
+
+  if (invalidated.length >= 2 && invalidated[1] === '0') {
+    pageNode = { type: 'skip' };
+  }
   return {
     type: 'data',
     nodes: [layoutNode, pageNode],

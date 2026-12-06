@@ -59,10 +59,14 @@ export function buildOfflineSvelteKitDataResponse(
     routePath === '/saved' ||
     routePath === '/history';
   const isSearchRoute = routePath === '/search';
+  const isDigestRoute = routePath === '/digest';
+  const isRecoveryRoute = routePath === '/recovery';
   const isFeedsListRoute = routePath === '/feeds';
   if (
     !isStreamRoute &&
     !isSearchRoute &&
+    !isDigestRoute &&
+    !isRecoveryRoute &&
     !isFeedsListRoute &&
     !feedDetailMatch
   ) {
@@ -176,13 +180,58 @@ export function buildOfflineSvelteKitDataResponse(
   } else if (isSearchRoute) {
     pageNode = {
       type: 'data',
-      data: [{ savedSearches: 1 }, []],
+      data: [{ savedSearches: 1, offlineFallback: 2 }, [], true],
       uses: { dependencies: ['app:reader-counts'] },
+    };
+  } else if (isDigestRoute) {
+    const rawDays = (
+      url.searchParams.get('days') ??
+      url.searchParams.get('windowDays') ??
+      '7'
+    ).trim();
+    const parsedDays = /^\d+$/.test(rawDays) ? Number(rawDays) : NaN;
+    const windowDays =
+      Number.isInteger(parsedDays) && parsedDays >= 1 && parsedDays <= 30
+        ? parsedDays
+        : 7;
+    const digestCategory = category || null;
+    const rawDigestFeed = (
+      url.searchParams.get('feedId') ??
+      url.searchParams.get('feed') ??
+      ''
+    ).trim();
+    const digestFeedId = !digestCategory ? rawDigestFeed || null : null;
+    pageNode = {
+      type: 'data',
+      data: [
+        {
+          windowDays: 1,
+          category: 2,
+          feedId: 3,
+          offlineFallback: 4,
+        },
+        windowDays,
+        digestCategory,
+        digestFeedId,
+        true,
+      ],
+      uses: { url: 1 },
+    };
+  } else if (isRecoveryRoute) {
+    pageNode = {
+      type: 'data',
+      data: [{ offlineFallback: 1 }, true],
+      uses: {},
     };
   } else if (isFeedsListRoute) {
     pageNode = {
       type: 'data',
-      data: [{ feeds: 1, userId: 2 }, [], resolvedScope],
+      data: [
+        { feeds: 1, userId: 2, offlineFallback: 3 },
+        [],
+        resolvedScope,
+        true,
+      ],
       uses: {},
     };
   } else if (feedDetailMatch) {
@@ -203,6 +252,7 @@ export function buildOfflineSvelteKitDataResponse(
           snapshotAt: 3,
           feedId: 2,
           proxyAvailable: 11,
+          offlineFallback: 4,
         },
         { id: 2, error_count: 3, enabled: 4, saved_count: 3 },
         decodedFeedId,

@@ -3077,9 +3077,9 @@ describe('offline PWA contract', () => {
       expect(unflatten(searchJson.nodes[0]!.data)).toMatchObject({
         userId: 'user-42',
       });
-      expect(searchJson.nodes[1]).toMatchObject({
-        type: 'data',
-        data: [{ savedSearches: 1 }, []],
+      expect(unflatten(searchJson.nodes[1]!.data)).toEqual({
+        savedSearches: [],
+        offlineFallback: true,
       });
 
       const feedsRes = buildFallback(
@@ -3095,6 +3095,7 @@ describe('offline PWA contract', () => {
       expect(unflatten(feedsJson.nodes[1]!.data)).toEqual({
         feeds: [],
         userId: 'user-42',
+        offlineFallback: true,
       });
 
       const detailRes = buildFallback(
@@ -3123,7 +3124,39 @@ describe('offline PWA contract', () => {
         snapshotAt: 0,
         feedId: 'feed alpha',
         proxyAvailable: false,
+        offlineFallback: true,
       });
+
+      const digestRes = buildFallback(
+        new URL(
+          'http://localhost/digest/__data.json?x-sveltekit-invalidated=11',
+        ),
+        'user-42',
+      );
+      const digestJson = (await digestRes!.json()) as {
+        nodes: Array<{ data: unknown[] } | null>;
+      };
+      expect(unflatten(digestJson.nodes[1]!.data)).toEqual({
+        windowDays: 7,
+        category: null,
+        feedId: null,
+        offlineFallback: true,
+      });
+
+      const recoveryRes = buildFallback(
+        new URL(
+          'http://localhost/recovery/__data.json?x-sveltekit-invalidated=10',
+        ),
+        'user-42',
+      );
+      const recoveryJson = (await recoveryRes!.json()) as {
+        nodes: Array<{ type?: string; data?: unknown[] } | null>;
+      };
+      expect(unflatten(recoveryJson.nodes[0]!.data!)).toMatchObject({
+        userId: 'user-42',
+        offlineFallback: true,
+      });
+      expect(recoveryJson.nodes[1]).toEqual({ type: 'skip' });
     });
   });
 });

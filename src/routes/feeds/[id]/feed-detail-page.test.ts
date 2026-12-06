@@ -22,6 +22,7 @@ import {
   formatSavedBookmarkDeleteWarning,
   getFeedSyncAnnouncement,
 } from '#lib/feeds.ts';
+import { hasSyntheticOfflineFallback } from '#lib/offline/state.ts';
 import {
   hasShortcutModifiers,
   isEditableTarget,
@@ -44,6 +45,7 @@ type FeedDetailMocks = {
   syncFeed: ReturnType<typeof vi.fn>;
   cancelFeedSync: ReturnType<typeof vi.fn>;
   getCachedArticles: ReturnType<typeof vi.fn>;
+  hasSyntheticOfflineFallback: typeof hasSyntheticOfflineFallback;
   syncOfflineFeedAction: ReturnType<typeof vi.fn>;
   addToast: ReturnType<typeof vi.fn>;
   pageStore: {
@@ -333,6 +335,7 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
         'export const syncFeed = (...args) => globalThis.__feedDetailTestMocks.syncFeed(...args);',
         'export const cancelFeedSync = (...args) => globalThis.__feedDetailTestMocks.cancelFeedSync(...args);',
         'export const getCachedArticles = (...args) => globalThis.__feedDetailTestMocks.getCachedArticles(...args);',
+        'export const hasSyntheticOfflineFallback = (...args) => globalThis.__feedDetailTestMocks.hasSyntheticOfflineFallback(...args);',
         'export const syncOfflineFeedAction = (...args) => globalThis.__feedDetailTestMocks.syncOfflineFeedAction(...args);',
         'export const addToast = (...args) => globalThis.__feedDetailTestMocks.addToast(...args);',
         'export const buildFeedFirstPageHref = (...args) => globalThis.__feedDetailTestMocks.buildFeedFirstPageHref(...args);',
@@ -557,6 +560,7 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
       syncFeed: vi.fn().mockResolvedValue('completed'),
       cancelFeedSync: vi.fn(),
       getCachedArticles: vi.fn().mockResolvedValue([]),
+      hasSyntheticOfflineFallback,
       syncOfflineFeedAction: vi.fn().mockResolvedValue(undefined),
       addToast: vi.fn(),
       pageStore: {
@@ -1543,5 +1547,168 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
     expect(target.textContent).not.toContain('Password unreadable');
     expect(target.textContent).not.toContain('Cookie unreadable');
     expect(target.textContent).not.toContain('Credentials unreadable');
+  });
+
+  it('hydrates cached shelves for paused feeds and showHiddenContent views when offlineFallback is true while navigator.onLine is true', async () => {
+    vi.stubGlobal('navigator', { userAgent: 'node', onLine: true });
+
+    // 1. Paused feed with offlineFallback: true while navigator.onLine === true
+    mocks.getCachedArticles.mockResolvedValueOnce([
+      {
+        id: 'paused-art-1',
+        url: 'https://paused.example.com/1',
+        title: 'Paused Feed Cached Story',
+        feed_id: 'feed-paused',
+        feed_title: 'Paused Engineering Feed',
+        feed_category: 'Engineering',
+        feed_enabled: false,
+        hidden: false,
+        thumbs_down: false,
+      },
+      {
+        id: 'paused-art-hidden',
+        url: 'https://paused.example.com/2',
+        title: 'Paused Feed Auto Hidden Story',
+        feed_id: 'feed-paused',
+        feed_title: 'Paused Engineering Feed',
+        feed_category: 'Engineering',
+        feed_enabled: false,
+        hidden: true,
+        hide_reason: 'preference_model',
+      },
+    ]);
+
+    const target = document.getElementById('app') as HTMLElement;
+    mountedInstance = svelteClient.mount(FeedDetailComponent, {
+      target,
+      props: {
+        data: {
+          articles: [],
+          feed: {
+            id: 'feed-paused',
+            error_count: 0,
+            enabled: true,
+            saved_count: 0,
+          },
+          feedId: 'feed-paused',
+          page: 1,
+          totalPages: 1,
+          unreadOnly: false,
+          sort: 'ranked',
+          showHiddenContent: false,
+          snapshotAt: 0,
+          proxyAvailable: false,
+          offlineFallback: true,
+        },
+      },
+      context: new Map([
+        [
+          SHELL_FEED_STATE_CONTEXT_KEY,
+          {
+            getFeeds: () => [
+              {
+                id: 'feed-paused',
+                title: 'Paused Engineering Feed',
+                category: 'Engineering',
+                enabled: 0,
+                unread_count: 1,
+              },
+            ],
+            getFeedCategories: () => ['Engineering'],
+            getSavedSearches: () => [],
+            getUserId: () => 'reader',
+            getTotalFeeds: () => 1,
+            getPausedFeeds: () => 1,
+          },
+        ],
+      ]),
+    });
+    svelteClient.flushSync();
+    await flushUi();
+
+    expect(target.querySelector('h1')?.textContent?.trim()).toBe(
+      'Paused Engineering Feed',
+    );
+    expect(target.textContent).toContain('Paused');
+    expect(
+      target.querySelector('[data-testid="article-list-stub"]')?.textContent,
+    ).toBe('1');
+
+    await svelteClient.unmount(mountedInstance);
+    mountedInstance = null;
+    target.innerHTML = '';
+
+    // 2. Hidden-item view (?showHidden=1) with offlineFallback: true while navigator.onLine === true
+    mocks.getCachedArticles.mockResolvedValueOnce([
+      {
+        id: 'visible-art-1',
+        url: 'https://alpha.example.com/visible',
+        title: 'Visible Story',
+        feed_id: 'feed-1',
+        hidden: false,
+      },
+      {
+        id: 'model-hidden-1',
+        url: 'https://alpha.example.com/hidden-model',
+        title: 'Auto Hidden By Model',
+        feed_id: 'feed-1',
+        hidden: true,
+        hide_reason: 'preference_model',
+      },
+      {
+        id: 'manual-hidden-1',
+        url: 'https://alpha.example.com/hidden-manual',
+        title: 'Manually Hidden',
+        feed_id: 'feed-1',
+        hidden: true,
+        hide_reason: 'manual_hide',
+      },
+    ]);
+
+    mountedInstance = svelteClient.mount(FeedDetailComponent, {
+      target,
+      props: {
+        data: {
+          articles: [],
+          feed: { id: 'feed-1', error_count: 0, enabled: true, saved_count: 0 },
+          feedId: 'feed-1',
+          page: 1,
+          totalPages: 1,
+          unreadOnly: false,
+          sort: 'ranked',
+          showHiddenContent: true,
+          snapshotAt: 0,
+          proxyAvailable: false,
+          offlineFallback: true,
+        },
+      },
+      context: new Map([
+        [
+          SHELL_FEED_STATE_CONTEXT_KEY,
+          {
+            getFeeds: () => [
+              {
+                id: 'feed-1',
+                title: 'Alpha Feed',
+                category: 'Systems',
+                enabled: 1,
+                unread_count: 1,
+              },
+            ],
+            getFeedCategories: () => ['Systems'],
+            getSavedSearches: () => [],
+            getUserId: () => 'reader',
+            getTotalFeeds: () => 1,
+            getPausedFeeds: () => 0,
+          },
+        ],
+      ]),
+    });
+    svelteClient.flushSync();
+    await flushUi();
+
+    expect(
+      target.querySelector('[data-testid="article-list-stub"]')?.textContent,
+    ).toBe('1');
   });
 });
