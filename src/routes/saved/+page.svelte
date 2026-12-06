@@ -205,6 +205,51 @@
     snapshotCountDelta += delta;
   }
 
+  let savedFeedFormat = $state<'rss' | 'atom' | 'json'>('rss');
+  let copiedSavedFeed = $state(false);
+
+  const savedFeedUrl = $derived(
+    `${page.url.origin}/syndication/saved.${savedFeedFormat}`,
+  );
+  const savedFeedTokensHref = $derived(
+    `/settings/tokens?stream=saved&format=${savedFeedFormat}`,
+  );
+
+  async function copySavedFeedUrl(): Promise<void> {
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(savedFeedUrl);
+        copiedSavedFeed = true;
+        setTimeout(() => {
+          copiedSavedFeed = false;
+        }, 2500);
+        return;
+      } catch {
+        // Fall through to document copy fallback.
+      }
+    }
+    if (typeof document === 'undefined') return;
+    try {
+      const textarea = document.createElement('textarea');
+      textarea.value = savedFeedUrl;
+      textarea.setAttribute('readonly', 'true');
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.select();
+      const copied = document.execCommand('copy');
+      document.body.removeChild(textarea);
+      if (copied) {
+        copiedSavedFeed = true;
+        setTimeout(() => {
+          copiedSavedFeed = false;
+        }, 2500);
+      }
+    } catch {
+      // Ignore clipboard errors in restricted environments.
+    }
+  }
+
   $effect(() => {
     if (
       typeof window === 'undefined' ||
@@ -403,7 +448,31 @@
   <StreamHeader
     title="Saved"
     subtitle={`${savedCount} saved ${savedCount === 1 ? 'article' : 'articles'}`}
-  />
+  >
+    {#snippet actions()}
+      <select
+        id="saved-feed-format"
+        aria-label="Saved feed format"
+        bind:value={savedFeedFormat}
+        class="select glass-input h-9 !w-auto pr-8 pl-2.5 py-0 text-xs"
+      >
+        <option value="rss">RSS 2.0</option>
+        <option value="atom">Atom 1.0</option>
+        <option value="json">JSON Feed</option>
+      </select>
+      <button
+        type="button"
+        data-copy-saved-feed
+        class="btn preset-tonal h-9 px-3 text-xs"
+        onclick={() => void copySavedFeedUrl()}
+      >
+        {copiedSavedFeed ? 'Copied feed URL' : 'Copy feed URL'}
+      </button>
+      <a href={savedFeedTokensHref} class="btn preset-tonal h-9 px-3 text-xs">
+        Tokens &amp; feeds
+      </a>
+    {/snippet}
+  </StreamHeader>
   <ArticleList
     bind:articles
     initialPage={hasLiveSavedSnapshot ? activePage : data.page}

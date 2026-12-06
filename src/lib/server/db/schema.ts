@@ -16,6 +16,24 @@ export const sessions = sqliteTable('sessions', {
   expiresAt: integer('expires_at', { mode: 'timestamp' }).notNull(),
 });
 
+export const readTokens = sqliteTable(
+  'read_tokens',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id').notNull().default('admin'),
+    name: text('name').notNull(),
+    tokenPrefix: text('token_prefix').notNull(),
+    tokenHash: text('token_hash').notNull(),
+    scope: text('scope').notNull().default('feeds'),
+    lastUsedAt: integer('last_used_at', { mode: 'timestamp' }),
+    createdAt: integer('created_at', { mode: 'timestamp' }).notNull(),
+  },
+  (table) => [
+    uniqueIndex('idx_read_tokens_hash').on(table.tokenHash),
+    index('idx_read_tokens_created').on(sql`${table.createdAt} DESC`),
+  ],
+);
+
 export const schemaMigrations = sqliteTable('schema_migrations', {
   version: integer('version').primaryKey(),
   name: text('name').notNull(),
