@@ -1,6 +1,15 @@
 <script lang="ts">
-  let { size = 36, class: className = '' }: { size?: number; class?: string } =
-    $props();
+  let {
+    size = 36,
+    class: className = '',
+    loading = undefined,
+    decoding = undefined,
+  }: {
+    size?: number;
+    class?: string;
+    loading?: 'eager' | 'lazy';
+    decoding?: 'sync' | 'async' | 'auto';
+  } = $props();
 </script>
 
 <img
@@ -10,5 +19,7 @@
   alt=""
   aria-hidden="true"
   draggable="false"
+  {loading}
+  {decoding}
   class={className}
 />
