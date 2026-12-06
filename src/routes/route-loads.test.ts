@@ -314,4 +314,51 @@ describe('pruned route server loads', () => {
 
     expect(result.feed.saved_count).toBe(2);
   });
+
+  it('loads unfiltered previewArticles and collidingFeed metadata on /feeds/[id]', async () => {
+    const { load } = await import('./feeds/[id]/+page.server');
+    const db = testDb.db;
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, enabled, poll_suspended_reason, last_error, created_at, updated_at
+      ) VALUES
+        ('canonical-sub', 'https://canonical.example/feed.xml', 'Canonical Tech Blog', 1, NULL, NULL, ?, ?),
+        ('dup-redir-sub', 'https://legacy.example/rss.xml', 'Legacy Tech Blog', 1, 'duplicate_redirect', 'Permanent redirect target https://canonical.example/feed.xml is already subscribed.', ?, ?)`,
+    ).run(now, now, now, now);
+
+    insertTestArticle(db, {
+      id: 'read-sample-1',
+      feedId: 'dup-redir-sub',
+      title: 'Already Read Sample',
+      read: 1,
+      now,
+    });
+
+    const result = (await load({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'dup-redir-sub' },
+      url: new URL('http://localhost/feeds/dup-redir-sub?unread=1'),
+    } as never)) as {
+      articles: Array<{ id: string }>;
+      previewArticles: Array<{ id: string; title: string }>;
+      redirectTargetUrl: string | null;
+      collidingFeed: { id: string; title: string; url: string } | null;
+    };
+
+    expect(result.articles).toEqual([]);
+    expect(result.previewArticles).toEqual([
+      expect.objectContaining({
+        id: 'read-sample-1',
+        title: 'Already Read Sample',
+      }),
+    ]);
+    expect(result.redirectTargetUrl).toBe('https://canonical.example/feed.xml');
+    expect(result.collidingFeed).toEqual({
+      id: 'canonical-sub',
+      title: 'Canonical Tech Blog',
+      url: 'https://canonical.example/feed.xml',
+    });
+  });
 });

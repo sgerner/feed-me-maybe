@@ -67,3 +67,32 @@ export function formatUrlOriginHost(
     return null;
   }
 }
+
+export const PERMANENT_CONFIG_SUSPENDED_REASONS = [
+  'gone_410',
+  'auth_redirect',
+  'duplicate_redirect',
+] as const;
+
+export const CONFIG_SUSPENDED_REASONS = [
+  ...PERMANENT_CONFIG_SUSPENDED_REASONS,
+  'credentials_unreadable',
+] as const;
+
+export function isPermanentConfigSuspendedReason(
+  reason: string | null | undefined,
+): boolean {
+  if (!reason) return false;
+  return (PERMANENT_CONFIG_SUSPENDED_REASONS as readonly string[]).includes(
+    reason.trim(),
+  );
+}
+
+export function isConfigSuspendedReason(
+  reason: string | null | undefined,
+): boolean {
+  if (!reason) return false;
+  return (CONFIG_SUSPENDED_REASONS as readonly string[]).includes(
+    reason.trim(),
+  );
+}
