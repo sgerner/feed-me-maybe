@@ -46,6 +46,7 @@ import {
   shouldCrawlArticleBody,
 } from '#lib/server/feed/body-origin.ts';
 import { stripHtml } from '#lib/server/normalization.ts';
+import * as preferencesMod from '#lib/server/preferences.ts';
 import { hasExplicitHide } from '#lib/server/preferences.ts';
 import {
   getLatestRankingFeedbackTimestamp,
@@ -2312,6 +2313,9 @@ export function queueFallbackScoringAfterTerminalCrawl(
     .prepare(
       `
         SELECT a.id, a.feed_id, a.summary, a.content, a.jev_score,
+               COALESCE(a.read, 0) AS read,
+               COALESCE(a.saved, 0) AS saved,
+               COALESCE(a.thumbs_up, 0) AS thumbs_up,
                a.hidden, a.rejected, a.thumbs_down, a.cleared_at,
                f.enabled AS feed_enabled,
                am.analysis_status
@@ -2328,6 +2332,9 @@ export function queueFallbackScoringAfterTerminalCrawl(
         summary: string | null;
         content: string | null;
         jev_score: number | null;
+        read: number;
+        saved: number;
+        thumbs_up: number;
         hidden: number | null;
         rejected: number | null;
         thumbs_down: number | null;
@@ -2361,6 +2368,43 @@ export function queueFallbackScoringAfterTerminalCrawl(
     )
     .get(ARTICLE_CRAWL_JOB_TYPE, articleId);
   if (activeCrawl) return;
+
+  if (
+    !row.read &&
+    !row.saved &&
+    !row.thumbs_up &&
+    typeof preferencesMod.applyPreferenceModelToArticle === 'function'
+  ) {
+    preferencesMod.applyPreferenceModelToArticle(articleId, { db, now });
+    const refreshed = db
+      .prepare(
+        'SELECT hidden, rejected, thumbs_down, cleared_at FROM articles WHERE id = ?',
+      )
+      .get(articleId) as
+      | {
+          hidden: number | null;
+          rejected: number | null;
+          thumbs_down: number | null;
+          cleared_at: number | null;
+        }
+      | undefined;
+    if (
+      !refreshed ||
+      refreshed.cleared_at != null ||
+      refreshed.hidden ||
+      refreshed.rejected ||
+      refreshed.thumbs_down
+    ) {
+      db.prepare(
+        `DELETE FROM jobs
+         WHERE type IN (?, ?)
+           AND status != 'processing'
+           AND CASE WHEN json_valid(payload) = 1
+                    THEN json_extract(payload, '$.articleId') END = ?`,
+      ).run(AI_PROCESS_JOB_TYPE, JEV_PROCESS_JOB_TYPE, articleId);
+      return;
+    }
+  }
 
   const activeAi = readActiveJob(AI_PROCESS_JOB_TYPE, 'articleId', articleId);
   if (activeAi) {
@@ -3020,6 +3064,7 @@ export function enqueueUnreadStubCrawlsForFeed(
     cookieHeader: feed.cookie_header,
     pollSuspendedReason: feed.poll_suspended_reason,
   });
+  const hasSelector = Boolean(settings.cssSelector || settings.removeSelector);
 
   const txResult = db
     .transaction(() => {
@@ -3141,7 +3186,7 @@ export function enqueueUnreadStubCrawlsForFeed(
         );
         const reextractSelectorCandidate = Boolean(
           options.reextractCrawledWithSelector &&
-          settings.cssSelector &&
+          hasSelector &&
           origin === 'crawled',
         );
         const reextractUnauthenticatedCandidate = Boolean(
@@ -3304,7 +3349,7 @@ export function enqueueUnreadStubCrawlsForFeed(
         );
         const reextractSelectorCandidate = Boolean(
           options.reextractCrawledWithSelector &&
-          settings.cssSelector &&
+          hasSelector &&
           origin === 'crawled',
         );
         const reextractUnauthenticatedCandidate = Boolean(
@@ -4170,6 +4215,7 @@ export function enqueueArticleCrawlBatch(
     now?: number;
     db?: Database.Database;
     queuedIds?: Set<string>;
+    activeOrQueuedIds?: Set<string>;
   } = {},
 ): number {
   const uniqueIds = [...new Set(articleIds)].filter(Boolean);
@@ -4302,6 +4348,7 @@ export function enqueueArticleCrawlBatch(
           doesCrawlPayloadMatchSettings(row.payload, meta.settings)
         ) {
           blockedIds.add(row.article_id);
+          options.activeOrQueuedIds?.add(row.article_id);
         }
         continue;
       }
@@ -4351,6 +4398,7 @@ export function enqueueArticleCrawlBatch(
           : {}),
       });
       options.queuedIds?.add(articleId);
+      options.activeOrQueuedIds?.add(articleId);
     }
 
     return insertQueuedJobsBatch(
@@ -4630,6 +4678,8 @@ export function settleArticleCrawlJob(
       const queuedPayloadWithoutAuth = { ...queued.payload };
       delete (queuedPayloadWithoutAuth as Record<string, unknown>)
         .authFingerprint;
+      delete (queuedPayloadWithoutAuth as Record<string, unknown>)
+        .removeSelector;
       const mergedQueuedPayload = JSON.stringify({
         ...queuedPayloadWithoutAuth,
         articleId,

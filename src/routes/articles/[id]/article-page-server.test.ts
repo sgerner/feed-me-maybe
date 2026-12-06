@@ -1090,4 +1090,102 @@ describe('/articles/[id]/+page.server load', () => {
       archiveSpy.mockRestore();
     }
   });
+
+  it('forces live publisher extraction in mode=app for full-body articles on remove_selector-only feeds and settles matching removeSelector payloads', async () => {
+    const archiveMod = await import('#lib/server/archive.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { load } = await import('./+page.server');
+    const db = getDb();
+    const now = Date.now();
+
+    const publisherSpy = vi
+      .spyOn(archiveMod, 'fetchPublisherArticle')
+      .mockResolvedValue({
+        title: 'Clean Publisher Story',
+        content: `<p>${'Clean extracted publisher prose with newsletter CTA removed cleanly. '.repeat(6)}</p>`,
+        imageUrl: undefined,
+      });
+
+    try {
+      db.prepare(
+        `INSERT INTO feeds (id, url, site_url, title, enabled, fetch_full_text, css_selector, remove_selector, open_mode, created_at, updated_at)
+         VALUES ('feed-app-rm', 'https://rm-reader.example/rss', 'https://rm-reader.example', 'RM Reader Feed', 1, 1, '', ' .newsletter-cta ', 'app', ?, ?)`,
+      ).run(now, now);
+
+      const bloatedFullBody = `<article><p>${'Original inline RSS full body with bloated newsletter signup widget attached. '.repeat(8)}</p><div class="newsletter-cta">Subscribe now!</div></article>`;
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, guid, url, title, summary, content, body_origin, read, saved, state_version, fetched_at, created_at, updated_at)
+         VALUES ('art-app-rm-full', 'feed-app-rm', 'g-rm-1', 'https://rm-reader.example/posts/1', 'Clean Publisher Story', 'Short teaser.', ?, 'full', 0, 0, 0, ?, ?, ?)`,
+      ).run(bloatedFullBody, now, now, now);
+
+      const opened = (await load({
+        params: { id: 'art-app-rm-full' },
+        locals: { sessionId: 'sess-1' },
+        url: new URL('http://localhost/articles/art-app-rm-full?mode=app'),
+      } as never)) as {
+        article: { content: string; body_origin: string };
+        crawlStatus: string;
+      };
+
+      expect(opened.crawlStatus).toBe('idle');
+      expect(opened.article.body_origin).toBe('crawled');
+      expect(opened.article.content).toContain(
+        'Clean extracted publisher prose',
+      );
+      expect(opened.article.content).not.toContain('Subscribe now!');
+      expect(publisherSpy).toHaveBeenCalledTimes(1);
+      expect(publisherSpy).toHaveBeenCalledWith(
+        'https://rm-reader.example/posts/1',
+        undefined,
+        undefined,
+        '.newsletter-cta',
+      );
+
+      const settledJob = db
+        .prepare(
+          `SELECT status, payload FROM jobs WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = 'art-app-rm-full'`,
+        )
+        .get() as { status: string; payload: string };
+      expect(settledJob.status).toBe('completed');
+      expect(JSON.parse(settledJob.payload)).toEqual({
+        articleId: 'art-app-rm-full',
+        feedId: 'feed-app-rm',
+        cssSelector: '',
+        removeSelector: '.newsletter-cta',
+        useProxy: false,
+      });
+
+      // Second open with unchanged remove_selector sees matching settled job and does not re-fetch
+      publisherSpy.mockClear();
+      const secondOpen = (await load({
+        params: { id: 'art-app-rm-full' },
+        locals: { sessionId: 'sess-1' },
+        url: new URL('http://localhost/articles/art-app-rm-full?mode=app'),
+      } as never)) as { crawlStatus: string };
+      expect(secondOpen.crawlStatus).toBe('idle');
+      expect(publisherSpy).not.toHaveBeenCalled();
+
+      // Updating remove_selector invalidates settled payload match and re-extracts on mode=app open
+      db.prepare(
+        `UPDATE feeds SET remove_selector = '.newsletter-cta, .related-links' WHERE id = 'feed-app-rm'`,
+      ).run();
+      publisherSpy.mockResolvedValueOnce({
+        title: 'Clean Publisher Story',
+        content: `<p>${'Re-extracted publisher prose with both newsletter CTA and related links stripped. '.repeat(6)}</p>`,
+        imageUrl: undefined,
+      });
+      const thirdOpen = (await load({
+        params: { id: 'art-app-rm-full' },
+        locals: { sessionId: 'sess-1' },
+        url: new URL('http://localhost/articles/art-app-rm-full?mode=app'),
+      } as never)) as { article: { content: string }; crawlStatus: string };
+      expect(thirdOpen.crawlStatus).toBe('idle');
+      expect(thirdOpen.article.content).toContain(
+        'Re-extracted publisher prose',
+      );
+      expect(publisherSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      publisherSpy.mockRestore();
+    }
+  });
 });

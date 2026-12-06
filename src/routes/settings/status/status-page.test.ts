@@ -887,4 +887,163 @@ describe('settings status page load', () => {
     expect(rendered.body).not.toContain(dynamicApiToken);
     expect(rendered.body).not.toContain('feedpass123');
   });
+
+  it('counts failed full-body crawls on remove_selector feeds in retryableFailedCount and enables manual retry', async () => {
+    const Database = (await import('better-sqlite3')).default;
+    const { render } = await import('svelte/server');
+    const { default: StatusPage } = await import('./+page.svelte');
+    const memDb = new Database(':memory:');
+
+    try {
+      memDb.exec(`
+        CREATE TABLE app_settings (key TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE feeds (
+          id TEXT PRIMARY KEY,
+          title TEXT,
+          url TEXT NOT NULL,
+          enabled INTEGER DEFAULT 1,
+          fetch_full_text INTEGER DEFAULT 0,
+          css_selector TEXT DEFAULT '',
+          remove_selector TEXT DEFAULT '',
+          last_error TEXT DEFAULT '',
+          error_count INTEGER DEFAULT 0,
+          last_fetch_status TEXT,
+          last_http_status INTEGER,
+          poll_suspended_reason TEXT,
+          redirected_from_url TEXT,
+          auth_password TEXT,
+          cookie_header TEXT,
+          updated_at INTEGER DEFAULT 0
+        );
+        CREATE TABLE articles (
+          id TEXT PRIMARY KEY,
+          feed_id TEXT NOT NULL,
+          title TEXT NOT NULL,
+          body_origin TEXT DEFAULT 'empty',
+          read INTEGER DEFAULT 0,
+          saved INTEGER DEFAULT 0,
+          hidden INTEGER DEFAULT 0,
+          rejected INTEGER DEFAULT 0,
+          thumbs_down INTEGER DEFAULT 0,
+          cleared_at INTEGER,
+          jev_score REAL,
+          jev_error TEXT,
+          jev_processed_at INTEGER
+        );
+        CREATE TABLE jobs (
+          id TEXT PRIMARY KEY,
+          type TEXT NOT NULL,
+          status TEXT NOT NULL,
+          payload TEXT,
+          result TEXT,
+          attempts INTEGER DEFAULT 0,
+          max_attempts INTEGER DEFAULT 3,
+          scheduled_at INTEGER,
+          completed_at INTEGER,
+          created_at INTEGER NOT NULL,
+          error_message TEXT
+        );
+        CREATE TABLE feed_fetch_logs (
+          id TEXT PRIMARY KEY,
+          feed_id TEXT,
+          status TEXT,
+          articles_found INTEGER,
+          articles_new INTEGER,
+          error_message TEXT,
+          started_at INTEGER,
+          completed_at INTEGER,
+          created_at INTEGER
+        );
+        CREATE TABLE app_error_logs (
+          id TEXT PRIMARY KEY,
+          source TEXT,
+          message TEXT,
+          details TEXT,
+          path TEXT,
+          method TEXT,
+          created_at INTEGER
+        );
+        CREATE TABLE webhooks (
+          id TEXT PRIMARY KEY,
+          name TEXT,
+          url TEXT,
+          preset TEXT,
+          events TEXT,
+          secret TEXT,
+          headers TEXT,
+          enabled INTEGER DEFAULT 1,
+          created_at INTEGER,
+          updated_at INTEGER
+        );
+        CREATE TABLE webhook_deliveries (
+          id TEXT PRIMARY KEY,
+          webhook_id TEXT,
+          event_type TEXT,
+          payload TEXT,
+          status TEXT,
+          attempts INTEGER,
+          max_attempts INTEGER,
+          response_status INTEGER,
+          duration_ms INTEGER,
+          error_message TEXT,
+          next_retry_at INTEGER,
+          completed_at INTEGER,
+          created_at INTEGER,
+          updated_at INTEGER
+        );
+      `);
+
+      const now = 100_000;
+      memDb
+        .prepare(
+          `INSERT INTO feeds (id, title, url, enabled, fetch_full_text, css_selector, remove_selector, updated_at)
+           VALUES
+             ('feed-rm-status', 'Remove Selector Feed', 'https://rm-status.example/rss', 1, 1, '', ' .ad-banner ', ?),
+             ('feed-plain-status', 'Plain Full Feed', 'https://plain-status.example/rss', 1, 1, '', '', ?)`,
+        )
+        .run(now, now);
+      memDb
+        .prepare(
+          `INSERT INTO articles (id, feed_id, title, body_origin, read, saved, hidden, rejected, thumbs_down)
+           VALUES
+             ('art-rm-full', 'feed-rm-status', 'Uncleaned Full Story', 'full', 0, 0, 0, 0, 0),
+             ('art-rm-saved', 'feed-rm-status', 'Saved Full Snapshot', 'full', 0, 1, 0, 0, 0),
+             ('art-plain-full', 'feed-plain-status', 'Already Full Without Selector', 'full', 0, 0, 0, 0, 0)`,
+        )
+        .run();
+      memDb
+        .prepare(
+          `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, completed_at, created_at, error_message)
+           VALUES
+             ('job-fail-rm', 'article_crawl', 'failed', '{"articleId":"art-rm-full","feedId":"feed-rm-status"}', '{"retryable":true}', 3, 3, ?, ?, 'HTTP 502'),
+             ('job-fail-saved', 'article_crawl', 'failed', '{"articleId":"art-rm-saved","feedId":"feed-rm-status"}', '{"retryable":true}', 3, 3, ?, ?, 'HTTP 502'),
+             ('job-fail-plain', 'article_crawl', 'failed', '{"articleId":"art-plain-full","feedId":"feed-plain-status"}', '{"retryable":true}', 3, 3, ?, ?, 'HTTP 502')`,
+        )
+        .run(now, now - 1000, now, now - 1000, now, now - 1000);
+
+      mockGetDb.mockReturnValue(memDb);
+      mockIsJevConfigured.mockReturnValue(false);
+      mockIsRankingProviderConfigured.mockReturnValue(false);
+      mockIsSubqConfigured.mockReturnValue(false);
+      mockGetRankingProvider.mockReturnValue('none');
+
+      const result = (await load(eventWithSession('user-session'))) as Exclude<
+        Awaited<ReturnType<typeof load>>,
+        void
+      > &
+        import('svelte').ComponentProps<typeof StatusPage>['data'];
+
+      // Only the unsaved unread 'full' article on the remove_selector feed is retryable
+      expect(result.crawl?.counts.failed).toBe(3);
+      expect(result.crawl?.retryableFailedCount).toBe(1);
+
+      const rendered = render(StatusPage, { props: { data: result } });
+      expect(rendered.body).toContain('Retry failed crawls (1)');
+      expect(rendered.body).not.toMatch(
+        /<button[^>]*disabled[^>]*>\s*Retry failed crawls \(1\)/,
+      );
+    } finally {
+      memDb.close();
+    }
+  });
 });

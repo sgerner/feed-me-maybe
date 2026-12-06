@@ -5761,4 +5761,275 @@ describe('feed ingester identity and duplicate handling', () => {
         .get(),
     ).toBe(0);
   });
+
+  it('queues forced crawls on remove_selector feeds, defers body-based auto-hides, holds AI and Jev, and leaves fetch_full_text=0 feeds unchanged', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const preferencesMock = await import('#lib/server/preferences.ts');
+    const actualPreferences = await vi.importActual<
+      typeof import('#lib/server/preferences.ts')
+    >('#lib/server/preferences.ts');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+    const originalJevApiKey = process.env.JEV_API_KEY;
+    process.env.JEV_API_KEY = 'test-jev-key';
+
+    vi.mocked(preferencesMock.applyPreferenceModelToArticle).mockImplementation(
+      actualPreferences.applyPreferenceModelToArticle,
+    );
+    vi.mocked(preferencesMock.updateHeuristicScore).mockImplementation(
+      actualPreferences.updateHeuristicScore,
+    );
+
+    try {
+      const config = encrypt(JSON.stringify({ apiKey: 'fixture-key' }));
+      db.prepare(
+        'INSERT INTO provider_configs (id, provider_id, model_id, enabled, api_key_encrypted, api_key_nonce, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?, ?, ?)',
+      ).run(
+        'provider-rm-ingest',
+        'test-provider',
+        'test-model',
+        config.encrypted,
+        config.nonce,
+        now,
+        now,
+      );
+
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, css_selector, remove_selector, created_at, updated_at)
+         VALUES
+           ('feed-train-ingest', 'https://train-ingest.example/rss', 'Train Ingest', 1, 0, '', '', ?, ?),
+           ('feed-rm-ingest', 'https://rm-ingest.example/rss', 'Remove Selector Ingest', 1, 1, '', ' .obit-banner, .ad-box ', ?, ?),
+           ('feed-rm-off', 'https://rm-off.example/rss', 'Full Text Off With Remove Selector', 1, 0, '', '.obit-banner', ?, ?)`,
+      ).run(now, now, now, now, now, now);
+
+      // Train strong negative preferences for body-detected obituary content_type and sponsored categories
+      for (let i = 1; i <= 4; i += 1) {
+        db.prepare(
+          `INSERT INTO articles (id, feed_id, url, title, summary, content, categories, fetched_at, created_at, updated_at)
+           VALUES
+             (?, 'feed-train-ingest', ?, ?, 'Obituary notice', '<p>In memoriam notice.</p>', '[]', ?, ?, ?),
+             (?, 'feed-train-ingest', ?, ?, 'Partner post', '<p>Regular update.</p>', '["sponsored","advertorial"]', ?, ?, ?)`,
+        ).run(
+          `train-obit-${i}`,
+          `https://train-ingest.example/obit-${i}`,
+          `In Memoriam Notice ${i}`,
+          now - i * 1000,
+          now,
+          now,
+          `train-spon-${i}`,
+          `https://train-ingest.example/spon-${i}`,
+          `Partner Post ${i}`,
+          now - i * 1000,
+          now,
+          now,
+        );
+        actualPreferences.updatePreferenceMemoryFromInteractions([
+          { articleId: `train-obit-${i}`, type: 'thumbs_down' },
+          { articleId: `train-spon-${i}`, type: 'thumbs_down' },
+        ]);
+      }
+      db.prepare('DELETE FROM jobs').run();
+      db.prepare('DELETE FROM ranking_refresh_queue').run();
+
+      const pollutedFullHtml = `<article><p>${'Detailed distributed consensus benchmark analysis across geo-replicated clusters. '.repeat(8)}</p><aside class="obit-banner">In Memoriam: sponsored memorial notice.</aside></article>`;
+
+      // Pre-seed an existing unread 'full' item whose matching remove_selector crawl already settled as unchanged,
+      // plus a saved snapshot that must never be overwritten or re-crawled.
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, guid, url, title, summary, content, body_origin, read, saved, hidden, fetched_at, created_at, updated_at)
+         VALUES
+           ('rm-settled-existing', 'feed-rm-ingest', 'guid-settled', 'https://rm-ingest.example/settled', 'Settled Story', 'Short summary.', '<p>Initial clean full body exceeding summary length easily.</p>', 'full', 0, 0, 0, ?, ?, ?),
+           ('rm-saved-existing', 'feed-rm-ingest', 'guid-saved', 'https://rm-ingest.example/saved', 'Saved Story', 'Short summary.', '<p>Protected saved snapshot content exceeding summary.</p>', 'full', 0, 1, 0, ?, ?, ?)`,
+      ).run(
+        now - 5000,
+        now - 5000,
+        now - 5000,
+        now - 5000,
+        now - 5000,
+        now - 5000,
+      );
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, completed_at, created_at)
+         VALUES ('job-settled-rm', 'article_crawl', 'completed', ?, '{"status":"unchanged"}', 1, 3, ?, ?)`,
+      ).run(
+        JSON.stringify({
+          articleId: 'rm-settled-existing',
+          feedId: 'feed-rm-ingest',
+          cssSelector: '',
+          removeSelector: '.obit-banner, .ad-box',
+          useProxy: false,
+          force: true,
+        }),
+        now - 4000,
+        now - 4500,
+      );
+
+      vi.mocked(fetchFeed).mockResolvedValueOnce({
+        success: true,
+        items: [
+          {
+            guid: 'guid-new-full',
+            url: 'https://rm-ingest.example/new-full',
+            title: 'Geo-Replicated Consensus Benchmarks',
+            summary: 'Short summary.',
+            content: pollutedFullHtml,
+            categories: ['systems'],
+          },
+          {
+            guid: 'guid-new-sponsored',
+            url: 'https://rm-ingest.example/new-sponsored',
+            title: 'Vendor Cloud Pitch',
+            summary: 'Short summary.',
+            content: pollutedFullHtml,
+            categories: ['sponsored', 'advertorial'],
+          },
+          {
+            guid: 'guid-settled',
+            url: 'https://rm-ingest.example/settled',
+            title: 'Settled Story',
+            summary: 'Short summary.',
+            content: pollutedFullHtml,
+            categories: ['systems'],
+          },
+          {
+            guid: 'guid-saved',
+            url: 'https://rm-ingest.example/saved',
+            title: 'Saved Story',
+            summary: 'Short summary.',
+            content: pollutedFullHtml,
+            categories: ['systems'],
+          },
+        ],
+      });
+
+      const res = await ingestFeed({ feedId: 'feed-rm-ingest', now });
+      expect(res.success).toBe(true);
+      expect(res.articlesNew).toBe(2);
+
+      // 1. New 'full' item on remove_selector feed stays visible (body obituary auto-hide deferred!),
+      //    queues forced crawl with removeSelector, and holds AI + Jev jobs until crawl settles.
+      const newFullRow = db
+        .prepare(
+          'SELECT id, hidden, body_origin FROM articles WHERE guid = ? AND feed_id = ?',
+        )
+        .get('guid-new-full', 'feed-rm-ingest') as {
+        id: string;
+        hidden: number;
+        body_origin: string;
+      };
+      expect(newFullRow.hidden).toBe(0);
+      expect(newFullRow.body_origin).toBe('full');
+
+      const queuedJobsForNewFull = db
+        .prepare(
+          `SELECT type, payload FROM jobs
+           WHERE status = 'queued' AND json_extract(payload, '$.articleId') = ?`,
+        )
+        .all(newFullRow.id) as Array<{ type: string; payload: string }>;
+      expect(queuedJobsForNewFull).toHaveLength(1);
+      expect(queuedJobsForNewFull[0]?.type).toBe('article_crawl');
+      expect(JSON.parse(queuedJobsForNewFull[0]!.payload)).toEqual({
+        articleId: newFullRow.id,
+        feedId: 'feed-rm-ingest',
+        cssSelector: '',
+        removeSelector: '.obit-banner, .ad-box',
+        useProxy: false,
+        force: true,
+      });
+
+      // 2. Non-body metadata dislike (category 'sponsored') still auto-hides immediately without queuing crawl/AI/Jev.
+      const sponsoredRow = db
+        .prepare(
+          'SELECT id, hidden FROM articles WHERE guid = ? AND feed_id = ?',
+        )
+        .get('guid-new-sponsored', 'feed-rm-ingest') as {
+        id: string;
+        hidden: number;
+      };
+      expect(sponsoredRow.hidden).toBe(1);
+      expect(
+        db
+          .prepare(
+            `SELECT COUNT(*) FROM jobs WHERE status = 'queued' AND json_extract(payload, '$.articleId') = ?`,
+          )
+          .pluck()
+          .get(sponsoredRow.id),
+      ).toBe(0);
+
+      // 3. Existing item whose matching remove_selector crawl already settled as 'unchanged' is NOT left un-evaluated:
+      //    post-enqueue fallback evaluates full body preferences and auto-hides it without queuing AI/Jev.
+      expect(
+        db
+          .prepare('SELECT hidden FROM articles WHERE id = ?')
+          .pluck()
+          .get('rm-settled-existing'),
+      ).toBe(1);
+      expect(
+        db
+          .prepare(
+            `SELECT COUNT(*) FROM jobs WHERE status = 'queued' AND json_extract(payload, '$.articleId') = 'rm-settled-existing'`,
+          )
+          .pluck()
+          .get(),
+      ).toBe(0);
+
+      // 4. Saved snapshot remains protected and untouched with no crawl queued.
+      expect(
+        db
+          .prepare('SELECT content FROM articles WHERE id = ?')
+          .pluck()
+          .get('rm-saved-existing'),
+      ).toBe('<p>Protected saved snapshot content exceeding summary.</p>');
+      expect(
+        db
+          .prepare(
+            `SELECT COUNT(*) FROM jobs WHERE type = 'article_crawl' AND status = 'queued' AND json_extract(payload, '$.articleId') = 'rm-saved-existing'`,
+          )
+          .pluck()
+          .get(),
+      ).toBe(0);
+
+      // 5. fetch_full_text = 0 feed with remove_selector does NOT queue crawls and immediately evaluates body preferences.
+      vi.mocked(fetchFeed).mockResolvedValueOnce({
+        success: true,
+        items: [
+          {
+            guid: 'guid-off-full',
+            url: 'https://rm-off.example/post-1',
+            title: 'Regular Poll Only Post',
+            summary: 'Short summary.',
+            content: pollutedFullHtml,
+            categories: ['systems'],
+          },
+        ],
+      });
+      const offRes = await ingestFeed({
+        feedId: 'feed-rm-off',
+        now: now + 100,
+      });
+      expect(offRes.success).toBe(true);
+      const offRow = db
+        .prepare(
+          'SELECT id, hidden FROM articles WHERE guid = ? AND feed_id = ?',
+        )
+        .get('guid-off-full', 'feed-rm-off') as { id: string; hidden: number };
+      expect(offRow.hidden).toBe(1);
+      expect(
+        db
+          .prepare(
+            `SELECT COUNT(*) FROM jobs WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = ?`,
+          )
+          .pluck()
+          .get(offRow.id),
+      ).toBe(0);
+    } finally {
+      vi.mocked(preferencesMock.applyPreferenceModelToArticle).mockReset();
+      vi.mocked(preferencesMock.updateHeuristicScore).mockReset();
+      if (originalJevApiKey === undefined) delete process.env.JEV_API_KEY;
+      else process.env.JEV_API_KEY = originalJevApiKey;
+    }
+  });
 });
