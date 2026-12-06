@@ -18,6 +18,7 @@ const OMITTED_CURSOR_QUERY_KEYS = new Set([
   'excludeId',
   'feedId',
   'cursor',
+  'since',
 ]);
 
 /**

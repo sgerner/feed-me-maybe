@@ -628,4 +628,112 @@ describe('feed article queries', () => {
       comments_url: 'https://www.reddit.com/r/rust/comments/xyz/async_traits/',
     });
   });
+
+  it('filters feed articles strictly above since watermark across ranked, newest, oldest, and unreadOnly modes', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { getFeedArticles } = await import('./articles');
+    const { GET } = await import('../../../routes/api/articles/+server');
+    const db = getDb();
+    const watermark = 1_700_000_500_000;
+
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-since',
+      'https://since.example/rss',
+      'Since Feed',
+      watermark,
+      watermark,
+    );
+
+    const rows = [
+      {
+        id: 'fs-at-watermark',
+        score: 99,
+        read: 0,
+        hidden: 0,
+        fetchedAt: watermark,
+      },
+      {
+        id: 'fs-new-unread-low',
+        score: 40,
+        read: 0,
+        hidden: 0,
+        fetchedAt: watermark + 1_000,
+      },
+      {
+        id: 'fs-new-read-high',
+        score: 95,
+        read: 1,
+        hidden: 0,
+        fetchedAt: watermark + 2_000,
+      },
+      {
+        id: 'fs-new-unread-mid',
+        score: 75,
+        read: 0,
+        hidden: 0,
+        fetchedAt: watermark + 3_000,
+      },
+      {
+        id: 'fs-new-hidden',
+        score: 100,
+        read: 0,
+        hidden: 1,
+        fetchedAt: watermark + 4_000,
+      },
+    ];
+    for (const row of rows) {
+      db.prepare(
+        `INSERT INTO articles
+         (id, feed_id, url, title, heuristic_score, combined_score, read, hidden, published_at, fetched_at, created_at, updated_at)
+         VALUES (?, 'feed-since', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        row.id,
+        `https://since.example/${row.id}`,
+        row.id,
+        row.score,
+        row.score,
+        row.read,
+        row.hidden,
+        row.fetchedAt,
+        row.fetchedAt,
+        row.fetchedAt,
+        row.fetchedAt,
+      );
+    }
+
+    expect(
+      getFeedArticles({
+        feedId: 'feed-since',
+        since: watermark,
+        sort: 'ranked',
+      }).articles.map((a) => a.id),
+    ).toEqual(['fs-new-read-high', 'fs-new-unread-mid', 'fs-new-unread-low']);
+
+    expect(
+      getFeedArticles({
+        feedId: 'feed-since',
+        since: watermark,
+        sort: 'oldest',
+      }).articles.map((a) => a.id),
+    ).toEqual(['fs-new-unread-low', 'fs-new-read-high', 'fs-new-unread-mid']);
+
+    const unreadApiRes = await GET({
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        `http://localhost/api/articles?feedId=feed-since&unread=1&sort=newest&since=${watermark}`,
+      ),
+    } as never);
+    expect(unreadApiRes.status).toBe(200);
+    const unreadApiBody = (await unreadApiRes.json()) as {
+      articles: Array<{ id: string }>;
+      nextCursor: string | null;
+    };
+    expect(unreadApiBody.articles.map((a) => a.id)).toEqual([
+      'fs-new-unread-mid',
+      'fs-new-unread-low',
+    ]);
+    expect(unreadApiBody.nextCursor).toBeNull();
+  });
 });

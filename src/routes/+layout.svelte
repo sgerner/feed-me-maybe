@@ -86,6 +86,11 @@
     performLogout,
   } from '#lib/client/auth.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
+  import {
+    LIVE_SSE_RECONNECTED_EVENT,
+    LIVE_SSE_RECONNECT_SETTLED_EVENT,
+    setLiveEventStreamState,
+  } from '#lib/client/live-articles.ts';
   import { registerAuthenticatedServiceWorker } from '#lib/client/pwa.ts';
   import { syncFeeds } from '#lib/feeds.ts';
   import { parseArticleUpdatedPayload } from '#lib/client/reader-crawl.ts';
@@ -1047,7 +1052,10 @@
     }
   }
 
-  // Trigger sync on open and visibility change
+  // Trigger initial silent sync after first paint; wake syncs are sequenced
+  // with SSE reconnection below so live broadcasts are never missed.
+  let pendingWakeSilentSync = false;
+
   $effect(() => {
     if (!showAppShell || syncNeedsSignIn) return;
 
@@ -1056,23 +1064,15 @@
     const initialSyncTimeout =
       document.visibilityState === 'visible'
         ? window.setTimeout(() => {
+            if (pendingWakeSilentSync) return;
             void syncFeeds({ silent: true });
           }, 450)
         : null;
 
-    // Sync on visibility change (re-opening the tab/app)
-    const handleVisibilityChange = () => {
-      if (document.visibilityState === 'visible') {
-        syncFeeds({ silent: true });
-      }
-    };
-
-    document.addEventListener('visibilitychange', handleVisibilityChange);
     return () => {
       if (initialSyncTimeout !== null) {
         window.clearTimeout(initialSyncTimeout);
       }
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
   });
 
@@ -1828,12 +1828,36 @@
     }
 
     function connect() {
-      if (disposed || eventSource || !canUseLiveUpdates()) return;
+      if (disposed || eventSource) return;
+      if (typeof EventSource === 'undefined') {
+        setLiveEventStreamState('unmanaged');
+        if (pendingWakeSilentSync) {
+          pendingWakeSilentSync = false;
+          void syncFeeds({ silent: true });
+        }
+        return;
+      }
+      if (!canUseLiveUpdates()) {
+        setLiveEventStreamState('closed');
+        if (
+          pendingWakeSilentSync &&
+          navigator.onLine !== false &&
+          !authBlocked
+        ) {
+          pendingWakeSilentSync = false;
+          void syncFeeds({ silent: true });
+        }
+        return;
+      }
 
+      setLiveEventStreamState('connecting');
       eventSource = new EventSource('/api/events');
 
       eventSource.onopen = () => {
+        setLiveEventStreamState('open');
         const isReconnect = hasConnectedOnce || sawDisconnect;
+        const shouldRunSilentSync = pendingWakeSilentSync;
+        pendingWakeSilentSync = false;
         hasConnectedOnce = true;
         sawDisconnect = false;
         reconnectAttempt = 0;
@@ -1843,12 +1867,14 @@
         }
         if (isReconnect) {
           scheduleOfflineArticleBodyRefresh(userId);
-          window.dispatchEvent(
-            new CustomEvent('feed-me-maybe:sse-reconnected'),
-          );
+          void invalidate('app:reader-counts');
+          window.dispatchEvent(new CustomEvent(LIVE_SSE_RECONNECTED_EVENT));
           if (cachedReader?.open && cachedArticle?.id) {
             reconcileCachedReaderArticle(cachedArticle.id);
           }
+        }
+        if (shouldRunSilentSync) {
+          void syncFeeds({ silent: true });
         }
       };
 
@@ -1922,24 +1948,56 @@
       eventSource.onerror = (err) => {
         console.error('[sse] EventSource error, probing auth...', err);
         sawDisconnect = true;
+        const shouldRunSilentSync = pendingWakeSilentSync;
+        pendingWakeSilentSync = false;
         closeConnection();
-        void probeAuthOrReconnect();
+        setLiveEventStreamState('closed');
+        window.dispatchEvent(new CustomEvent(LIVE_SSE_RECONNECT_SETTLED_EVENT));
+        void probeAuthOrReconnect().then(() => {
+          if (
+            shouldRunSilentSync &&
+            !disposed &&
+            !authBlocked &&
+            navigator.onLine !== false
+          ) {
+            void syncFeeds({ silent: true });
+          }
+        });
       };
     }
 
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
         reconnectAttempt = 0;
+        if (
+          eventSource &&
+          typeof EventSource !== 'undefined' &&
+          eventSource.readyState === EventSource.OPEN
+        ) {
+          void syncFeeds({ silent: true });
+          return;
+        }
+        pendingWakeSilentSync = true;
         connect();
       } else {
+        pendingWakeSilentSync = false;
         closeConnection();
+        setLiveEventStreamState('closed');
       }
     };
-    const handleOnline = () => connect();
+    const handleOnline = () => {
+      reconnectAttempt = 0;
+      if (document.visibilityState === 'visible' && !eventSource) {
+        pendingWakeSilentSync = true;
+      }
+      connect();
+    };
     const handleOffline = () => {
       sawDisconnect = true;
+      pendingWakeSilentSync = false;
       cancelScheduledOfflineArticleBodyRefresh();
       closeConnection();
+      setLiveEventStreamState('closed');
     };
 
     document.addEventListener('visibilitychange', handleVisibilityChange);
@@ -1949,11 +2007,13 @@
 
     return () => {
       disposed = true;
+      pendingWakeSilentSync = false;
       cancelScheduledOfflineArticleBodyRefresh();
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
       closeConnection();
+      setLiveEventStreamState('unmanaged');
     };
   });
 </script>

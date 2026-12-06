@@ -70,6 +70,7 @@ type FeedArticlesQueryOptions = {
   sort?: ArticleSort;
   snapshotAt?: number;
   snapshotRevision?: number;
+  since?: number;
   cursor?: string | ArticleCursor;
   excludeIds?: readonly string[];
 };
@@ -228,13 +229,25 @@ export function getFeedArticles(
     );
   }
 
+  const explicitSince =
+    typeof options.since === 'number' &&
+    Number.isSafeInteger(options.since) &&
+    options.since >= 0
+      ? options.since
+      : undefined;
+  if (decodedCursor && explicitSince !== undefined) {
+    throw new ArticleCursorError('Cannot combine cursor with since watermark');
+  }
+
   const explicitSnapshotAt =
-    decodedCursor?.snapshotAt ??
-    (typeof options.snapshotAt === 'number' &&
-    Number.isSafeInteger(options.snapshotAt) &&
-    options.snapshotAt >= 0
-      ? options.snapshotAt
-      : undefined);
+    explicitSince !== undefined
+      ? undefined
+      : (decodedCursor?.snapshotAt ??
+        (typeof options.snapshotAt === 'number' &&
+        Number.isSafeInteger(options.snapshotAt) &&
+        options.snapshotAt >= 0
+          ? options.snapshotAt
+          : undefined));
   const initialSnapshot = decodedCursor
     ? null
     : captureStateSnapshot(db, explicitSnapshotAt);
@@ -263,7 +276,10 @@ export function getFeedArticles(
   if (options.unreadOnly) {
     filterWhere.push('a.read = 0');
   }
-  if (explicitSnapshotAt !== undefined) {
+  if (explicitSince !== undefined) {
+    filterWhere.push('a.fetched_at > ?');
+    filterParams.push(explicitSince);
+  } else if (explicitSnapshotAt !== undefined) {
     filterWhere.push('a.fetched_at <= ?');
     filterParams.push(explicitSnapshotAt);
   }
@@ -350,7 +366,11 @@ export function getFeedArticles(
       }
     }
 
-    const scoreExpr = rankingOrderExpression('a', cursorSnapshotAt);
+    const referenceTimeMs =
+      explicitSince !== undefined
+        ? Math.max(cursorSnapshotAt, explicitSince)
+        : cursorSnapshotAt;
+    const scoreExpr = rankingOrderExpression('a', referenceTimeMs);
     rawRows = db
       .prepare(
         `
@@ -386,7 +406,7 @@ export function getFeedArticles(
   const pageRows = hasMore ? rawRows.slice(0, limit) : rawRows;
   const last = pageRows.at(-1);
   const nextCursor =
-    hasMore && last
+    explicitSince === undefined && hasMore && last
       ? encodeArticleCursor({
           sort,
           snapshotAt: cursorSnapshotAt,
