@@ -5420,4 +5420,171 @@ describe('feed ingester identity and duplicate handling', () => {
       last_fetch_status: 'error',
     });
   });
+
+  it('heals misclassified full and summary provenance on unread active-poll entries while preserving saved, crawled, read, and rotated-out rows', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { enqueueArticleCrawl } = await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at)
+       VALUES (?, ?, ?, 1, 1, ?, ?)`,
+    ).run(
+      'feed-heal-origin',
+      'https://heal.example/rss.xml',
+      'Provenance Heal Feed',
+      now,
+      now,
+    );
+
+    const wpTeaserHtml =
+      '<p>WordPress teaser paragraph ending in ellipsis [&hellip;]</p>' +
+      '<p>The post <a href="https://heal.example/wp-teaser">WP Teaser</a> appeared first on <a href="https://heal.example">Heal Blog</a>.</p>';
+    const rssEssayHtml =
+      '<p>First complete paragraph of a multi-block RSS description essay explaining state machine invariants and deterministic testing strategies.</p>' +
+      '<p>Second complete paragraph concluding the RSS essay with concrete architectural trade-offs and zero teaser markers.</p>';
+    const crawledHtml =
+      '<p>Previously extracted full publisher text that must keep crawled provenance across subsequent feed polls.</p>';
+
+    db.prepare(
+      `INSERT INTO articles (
+        id, feed_id, guid, url, title, summary, content, body_origin,
+        read, saved, hidden, fetched_at, created_at, updated_at
+      ) VALUES
+        ('art-mis-full', 'feed-heal-origin', 'g-mis-full', 'https://heal.example/wp-teaser', 'WP Teaser', 'Short excerpt', ?, 'full', 0, 0, 0, ?, ?, ?),
+        ('art-mis-summary', 'feed-heal-origin', 'g-mis-summary', 'https://heal.example/rss-essay', 'RSS Essay', ?, ?, 'summary', 0, 0, 0, ?, ?, ?),
+        ('art-saved-snap', 'feed-heal-origin', 'g-saved', 'https://heal.example/saved', 'Saved Snapshot', 'Short excerpt', ?, 'full', 0, 1, 0, ?, ?, ?),
+        ('art-crawled', 'feed-heal-origin', 'g-crawled', 'https://heal.example/crawled', 'Crawled Story', 'Short excerpt', ?, 'crawled', 0, 0, 0, ?, ?, ?),
+        ('art-read-old', 'feed-heal-origin', 'g-read', 'https://heal.example/read', 'Read Teaser', 'Short excerpt', ?, 'full', 1, 0, 0, ?, ?, ?),
+        ('art-rotated-out', 'feed-heal-origin', 'g-rotated', 'https://heal.example/rotated', 'Rotated Out Teaser', 'Short excerpt', ?, 'full', 0, 0, 0, ?, ?, ?)`,
+    ).run(
+      wpTeaserHtml,
+      now,
+      now,
+      now,
+      rssEssayHtml,
+      rssEssayHtml,
+      now,
+      now,
+      now,
+      wpTeaserHtml,
+      now,
+      now,
+      now,
+      crawledHtml,
+      now,
+      now,
+      now,
+      wpTeaserHtml,
+      now,
+      now,
+      now,
+      wpTeaserHtml,
+      now,
+      now,
+      now,
+    );
+
+    // Pre-existing queued crawl job on the misclassified RSS essay should be cancelled once healed to 'full'
+    const staleQueuedCrawl = enqueueArticleCrawl('art-mis-summary', {
+      feedId: 'feed-heal-origin',
+      now,
+    });
+    expect(staleQueuedCrawl?.status).toBe('queued');
+
+    // Re-poll revisits the active items with identical feed text ( except rotated-out historical item )
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: [
+        {
+          guid: 'g-mis-full',
+          url: 'https://heal.example/wp-teaser',
+          title: 'WP Teaser',
+          summary: 'Short excerpt',
+          content: wpTeaserHtml,
+          bodyOrigin: 'summary',
+          categories: [],
+        },
+        {
+          guid: 'g-mis-summary',
+          url: 'https://heal.example/rss-essay',
+          title: 'RSS Essay',
+          summary: rssEssayHtml,
+          content: rssEssayHtml,
+          bodyOrigin: 'full',
+          categories: [],
+        },
+        {
+          guid: 'g-saved',
+          url: 'https://heal.example/saved',
+          title: 'Saved Snapshot',
+          summary: 'Short excerpt',
+          content: wpTeaserHtml,
+          bodyOrigin: 'summary',
+          categories: [],
+        },
+        {
+          guid: 'g-crawled',
+          url: 'https://heal.example/crawled',
+          title: 'Crawled Story',
+          summary: 'Short excerpt',
+          content: wpTeaserHtml,
+          bodyOrigin: 'summary',
+          categories: [],
+        },
+        {
+          guid: 'g-read',
+          url: 'https://heal.example/read',
+          title: 'Read Teaser',
+          summary: 'Short excerpt',
+          content: wpTeaserHtml,
+          bodyOrigin: 'summary',
+          categories: [],
+        },
+      ],
+    });
+
+    const pollRes = await ingestFeed({
+      feedId: 'feed-heal-origin',
+      now: now + 5_000,
+    });
+    expect(pollRes.success).toBe(true);
+    expect(pollRes.articlesNew).toBe(0);
+
+    const originsById = Object.fromEntries(
+      (
+        db
+          .prepare(
+            "SELECT id, body_origin FROM articles WHERE feed_id = 'feed-heal-origin'",
+          )
+          .all() as Array<{ id: string; body_origin: string }>
+      ).map((row) => [row.id, row.body_origin]),
+    );
+
+    expect(originsById).toEqual({
+      'art-mis-full': 'summary',
+      'art-mis-summary': 'full',
+      'art-saved-snap': 'full',
+      'art-crawled': 'crawled',
+      'art-read-old': 'full',
+      'art-rotated-out': 'full',
+    });
+
+    const queuedCrawlIds = (
+      db
+        .prepare(
+          `SELECT json_extract(payload, '$.articleId') AS article_id
+           FROM jobs
+           WHERE type = 'article_crawl' AND status = 'queued'`,
+        )
+        .all() as Array<{ article_id: string }>
+    ).map((row) => row.article_id);
+
+    // Healed 'full' -> 'summary' enqueued crawl, while healed 'summary' -> 'full' cancelled its redundant queued crawl
+    expect(queuedCrawlIds).toContain('art-mis-full');
+    expect(queuedCrawlIds).not.toContain('art-mis-summary');
+  });
 });
