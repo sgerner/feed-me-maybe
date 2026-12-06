@@ -26,6 +26,7 @@
   import { page as pageStore } from '$app/state';
   import { normalizeCategory } from '#lib/category.ts';
   import {
+    extractClientUrlCredentials,
     extractRedirectTargetUrlFromError,
     formatUrlOriginHost,
     sanitizeDisplayHttpUrl,
@@ -276,6 +277,11 @@
   let urlCandidates = $state<DiscoveredCandidateOption[]>([]);
   let selectedCandidateUrl = $state('');
   let submittedDiscoveryUrl = $state('');
+  let candidateFallbackAuth = $state<{
+    origin: string | null;
+    username: string;
+    password: string;
+  } | null>(null);
   let feedUrlInputEl = $state<HTMLInputElement | null>(null);
   let candidateFieldsetEl = $state<HTMLFieldSetElement | null>(null);
   let changeCandidateUrlBtnEl = $state<HTMLButtonElement | null>(null);
@@ -373,6 +379,7 @@
     urlCandidates = [];
     selectedCandidateUrl = '';
     submittedDiscoveryUrl = '';
+    candidateFallbackAuth = null;
     saveError = '';
     saveErrorField = null;
     await tick();
@@ -690,6 +697,7 @@
       urlCandidates = [];
       selectedCandidateUrl = '';
       submittedDiscoveryUrl = '';
+      candidateFallbackAuth = null;
       bannerError = '';
       pendingCredentialRedirectConfirm = false;
     }
@@ -830,6 +838,7 @@
     urlCandidates = [];
     selectedCandidateUrl = '';
     submittedDiscoveryUrl = '';
+    candidateFallbackAuth = null;
     feed = savedFeed;
     const normalizedSavedFeed: FeedData = {
       ...savedFeed,
@@ -872,6 +881,7 @@
       urlCandidates = [];
       selectedCandidateUrl = '';
       submittedDiscoveryUrl = '';
+      candidateFallbackAuth = null;
       feedUrl = prefillUrl.trim();
     }
     await tick();
@@ -1201,11 +1211,15 @@
       }
       if (authUsername.trim() !== existingAuthUsername) {
         payload.auth_username = authUsername.trim();
+      } else if (submittingCandidate && candidateFallbackAuth) {
+        payload.auth_username = candidateFallbackAuth.username;
       }
       if (authPassword.length > 0) {
         payload.auth_password = authPassword;
       } else if (clearAuthPassword) {
         payload.auth_password = null;
+      } else if (submittingCandidate && candidateFallbackAuth?.password) {
+        payload.auth_password = candidateFallbackAuth.password;
       }
       if (cookieHeader.trim().length > 0) {
         payload.cookie_header = cookieHeader.trim();
@@ -1217,6 +1231,11 @@
       }
       if (submittingCandidate) {
         payload.discover = false;
+        const effectiveOriginUrl =
+          candidateFallbackAuth?.origin || submittedDiscoveryUrl;
+        if (effectiveOriginUrl) {
+          payload.origin_url = effectiveOriginUrl;
+        }
         if (
           title.trim() === existingTitle &&
           !feed.custom_title &&
@@ -1253,13 +1272,22 @@
       const data = await res.json();
       if (Array.isArray(data?.candidates) && data.candidates.length > 1) {
         if (unmounted) return;
+        const extractedUrl = extractClientUrlCredentials(targetUrl);
         const discoveredCandidates =
           data.candidates as DiscoveredCandidateOption[];
         const firstUnsubscribed = discoveredCandidates.find(
           (candidate) => !candidate.alreadySubscribed,
         );
         urlCandidates = discoveredCandidates;
-        submittedDiscoveryUrl = targetUrl;
+        submittedDiscoveryUrl = extractedUrl.cleanUrl;
+        candidateFallbackAuth =
+          extractedUrl.username || extractedUrl.password
+            ? {
+                origin: extractedUrl.origin,
+                username: extractedUrl.username,
+                password: extractedUrl.password,
+              }
+            : null;
         selectedCandidateUrl = firstUnsubscribed?.url ?? '';
         saving = false;
         await tick();

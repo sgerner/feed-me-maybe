@@ -59,6 +59,7 @@ import type { FeedPreviewResponse } from '#lib/feed-preview.ts';
 import {
   clearFeedPreviewCache,
   getCachedFeedPreview,
+  getFeedDiscoveryCacheSize,
   getFeedPreviewCacheSize,
   PREVIEW_CACHE_MAX_ENTRIES,
   PREVIEW_CACHE_TTL_MS,
@@ -2152,5 +2153,315 @@ describe('POST /api/feeds/preview and cached POST /api/feeds confirmation', () =
       field: 'url',
       feedId: batchBody.feeds[0]?.id,
     });
+  });
+
+  it('splits previewDiscoveryCache and previewStreamCache so repeat POST /api/feeds discover:true on self-linked pages returns cached candidates while discover:false hits stream cache', async () => {
+    vi.useFakeTimers();
+    const { fetchFeed } = await import('#lib/server/feed/fetcher.ts');
+
+    const selfStreamResult = {
+      success: true,
+      httpStatus: 200,
+      subscriptionUrl: 'https://self-hub.example.com/',
+      title: 'Self Hub Main Stream',
+      description: 'Root stream',
+      format: 'rss' as const,
+      items: [
+        {
+          title: 'Root Post',
+          url: 'https://self-hub.example.com/posts/1',
+          guid: 'root-1',
+          categories: [],
+        },
+      ],
+    };
+    const notesStreamResult = {
+      success: true,
+      httpStatus: 200,
+      subscriptionUrl: 'https://self-hub.example.com/notes.xml',
+      title: 'Self Hub Notes',
+      description: 'Notes stream',
+      format: 'atom' as const,
+      items: [
+        {
+          title: 'Notes Post',
+          url: 'https://self-hub.example.com/notes/1',
+          guid: 'notes-1',
+          categories: [],
+        },
+      ],
+    };
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      ...selfStreamResult,
+      discoveredFeeds: [
+        {
+          url: 'https://self-hub.example.com/',
+          linkTitle: 'Main',
+          mimeType: 'application/rss+xml',
+          format: 'rss',
+          fetchResult: selfStreamResult,
+        },
+        {
+          url: 'https://self-hub.example.com/notes.xml',
+          linkTitle: 'Notes',
+          mimeType: 'application/atom+xml',
+          format: 'atom',
+          fetchResult: notesStreamResult,
+        },
+      ],
+    });
+
+    const firstDiscover = await sendCreate({
+      url: 'https://self-hub.example.com/',
+      discover: true,
+    });
+    expect(firstDiscover.status).toBe(200);
+    const firstBody = (await firstDiscover.json()) as {
+      candidates: Array<{ url: string; alreadySubscribed?: boolean }>;
+    };
+    expect(firstBody.candidates).toHaveLength(2);
+    expect(
+      firstBody.candidates.map((candidate) => ({
+        url: candidate.url,
+        alreadySubscribed: candidate.alreadySubscribed,
+      })),
+    ).toEqual([
+      { url: 'https://self-hub.example.com/', alreadySubscribed: false },
+      {
+        url: 'https://self-hub.example.com/notes.xml',
+        alreadySubscribed: false,
+      },
+    ]);
+    expect(fetchFeed).toHaveBeenCalledTimes(1);
+    expect(getFeedDiscoveryCacheSize()).toBe(1);
+    expect(getFeedPreviewCacheSize()).toBe(2);
+
+    // Repeat POST /api/feeds with discover:true hits previewDiscoveryCache and returns { candidates } instead of single-stream auto-subscribing
+    const repeatDiscover = await sendCreate({
+      url: 'https://self-hub.example.com/',
+      discover: true,
+    });
+    expect(repeatDiscover.status).toBe(200);
+    const repeatBody = (await repeatDiscover.json()) as {
+      candidates: Array<{ url: string; alreadySubscribed?: boolean }>;
+    };
+    expect(repeatBody.candidates).toHaveLength(2);
+    expect(fetchFeed).toHaveBeenCalledTimes(1);
+
+    // Confirming Candidate 2 with discover:false hits previewStreamCache with 0 extra fetches
+    const confirmNotes = await sendCreate({
+      url: 'https://self-hub.example.com/notes.xml',
+      discover: false,
+    });
+    expect(confirmNotes.status).toBe(201);
+    expect(fetchFeed).toHaveBeenCalledTimes(1);
+
+    // Repeat discover:true still serves { candidates } from previewDiscoveryCache and dynamically refreshes alreadySubscribed
+    const afterSubscribeDiscover = await sendCreate({
+      url: 'https://self-hub.example.com/',
+      discover: true,
+    });
+    expect(afterSubscribeDiscover.status).toBe(200);
+    const afterSubscribeBody = (await afterSubscribeDiscover.json()) as {
+      candidates: Array<{ url: string; alreadySubscribed?: boolean }>;
+    };
+    expect(
+      afterSubscribeBody.candidates.map((candidate) => ({
+        url: candidate.url,
+        alreadySubscribed: candidate.alreadySubscribed,
+      })),
+    ).toEqual([
+      { url: 'https://self-hub.example.com/', alreadySubscribed: false },
+      {
+        url: 'https://self-hub.example.com/notes.xml',
+        alreadySubscribed: true,
+      },
+    ]);
+    expect(fetchFeed).toHaveBeenCalledTimes(1);
+
+    // Confirming the self-linked Candidate 1 with discover:false hits previewStreamCache directly
+    const confirmSelf = await sendCreate({
+      url: 'https://self-hub.example.com/',
+      discover: false,
+    });
+    expect(confirmSelf.status).toBe(201);
+    expect(fetchFeed).toHaveBeenCalledTimes(1);
+
+    // Bounded LRU max entries (PREVIEW_CACHE_MAX_ENTRIES = 50) and TTL (PREVIEW_CACHE_TTL_MS = 5 min) apply to previewDiscoveryCache
+    for (let i = 0; i < PREVIEW_CACHE_MAX_ENTRIES + 5; i += 1) {
+      const aUrl = `https://cap-${i}.example.com/a.xml`;
+      const bUrl = `https://cap-${i}.example.com/b.xml`;
+      vi.mocked(fetchFeed).mockResolvedValueOnce({
+        success: true,
+        subscriptionUrl: aUrl,
+        title: `Cap ${i} A`,
+        format: 'rss',
+        items: [],
+        discoveredFeeds: [
+          {
+            url: aUrl,
+            mimeType: 'application/rss+xml',
+            format: 'rss',
+            fetchResult: {
+              success: true,
+              subscriptionUrl: aUrl,
+              title: `Cap ${i} A`,
+              format: 'rss',
+              items: [],
+            },
+          },
+          {
+            url: bUrl,
+            mimeType: 'application/rss+xml',
+            format: 'rss',
+            fetchResult: {
+              success: true,
+              subscriptionUrl: bUrl,
+              title: `Cap ${i} B`,
+              format: 'rss',
+              items: [],
+            },
+          },
+        ],
+      });
+      const res = await sendPreview({ url: `https://cap-${i}.example.com/` });
+      expect(res.status).toBe(200);
+    }
+    expect(getFeedDiscoveryCacheSize()).toBe(PREVIEW_CACHE_MAX_ENTRIES);
+    expect(getFeedPreviewCacheSize()).toBe(PREVIEW_CACHE_MAX_ENTRIES);
+
+    vi.advanceTimersByTime(PREVIEW_CACHE_TTL_MS + 1);
+    expect(getFeedDiscoveryCacheSize()).toBe(0);
+    expect(getFeedPreviewCacheSize()).toBe(0);
+  });
+
+  it('sets alreadySubscribed:true in POST /api/feeds/preview when candidate url or redirectedFromUrl matches feeds.url or feeds.redirected_from_url', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { fetchFeed } = await import('#lib/server/feed/fetcher.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, redirected_from_url, title, category, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'sub-direct',
+      'https://canonical-pub.example.com/feed.xml',
+      'https://legacy-pub.example.com/rss.xml',
+      'Canonical Pub',
+      'Tech',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO feeds (id, url, redirected_from_url, title, category, source_type, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 'reddit', ?, ?)`,
+    ).run(
+      'sub-reddit',
+      'https://www.reddit.com/r/sveltejs',
+      'https://legacy-reddit-hop.example.com/svelte.rss',
+      'r/sveltejs',
+      'Tech',
+      now,
+      now,
+    );
+
+    const makeResult = (url: string, title: string) => ({
+      success: true as const,
+      httpStatus: 200,
+      subscriptionUrl: url,
+      title,
+      format: 'rss' as const,
+      items: [],
+    });
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      ...makeResult('https://canonical-pub.example.com/feed.xml', 'Cand 1'),
+      discoveredFeeds: [
+        {
+          // 1. candidate.url matches feeds.url
+          url: 'https://canonical-pub.example.com/feed.xml',
+          mimeType: 'application/rss+xml',
+          format: 'rss',
+          fetchResult: makeResult(
+            'https://canonical-pub.example.com/feed.xml',
+            'Direct URL Match',
+          ),
+        },
+        {
+          // 2. candidate.url matches feeds.redirected_from_url
+          url: 'https://legacy-pub.example.com/rss.xml',
+          mimeType: 'application/rss+xml',
+          format: 'rss',
+          fetchResult: makeResult(
+            'https://legacy-pub.example.com/rss.xml',
+            'Legacy URL Match',
+          ),
+        },
+        {
+          // 3. candidate.redirectedFromUrl matches feeds.url
+          url: 'https://cdn-mirror-1.example.com/feed.xml',
+          redirectedFromUrl: 'https://canonical-pub.example.com/feed.xml',
+          mimeType: 'application/rss+xml',
+          format: 'rss',
+          fetchResult: makeResult(
+            'https://cdn-mirror-1.example.com/feed.xml',
+            'RedirectedFrom Matches Canonical',
+          ),
+        },
+        {
+          // 4. candidate.redirectedFromUrl matches feeds.redirected_from_url
+          url: 'https://cdn-mirror-2.example.com/feed.xml',
+          redirectedFromUrl: 'https://legacy-reddit-hop.example.com/svelte.rss',
+          mimeType: 'application/rss+xml',
+          format: 'rss',
+          fetchResult: makeResult(
+            'https://cdn-mirror-2.example.com/feed.xml',
+            'RedirectedFrom Matches Legacy',
+          ),
+        },
+        {
+          // 5. Reddit alias redirectedFromUrl matches canonical Reddit feed
+          url: 'https://cdn-mirror-3.example.com/feed.xml',
+          redirectedFromUrl: 'https://old.reddit.com/r/sveltejs/.rss',
+          mimeType: 'application/rss+xml',
+          format: 'rss',
+          fetchResult: makeResult(
+            'https://cdn-mirror-3.example.com/feed.xml',
+            'Reddit Alias Match',
+          ),
+        },
+        {
+          // 6. Fresh unsubscribed candidate
+          url: 'https://brand-new.example.com/feed.xml',
+          mimeType: 'application/rss+xml',
+          format: 'rss',
+          fetchResult: makeResult(
+            'https://brand-new.example.com/feed.xml',
+            'Brand New Feed',
+          ),
+        },
+      ],
+    });
+
+    const previewRes = await sendPreview({
+      url: 'https://directory.example.com/',
+    });
+    expect(previewRes.status).toBe(200);
+    const previewBody = (await previewRes.json()) as FeedPreviewResponse;
+    expect(
+      previewBody.candidates.map((candidate) => ({
+        title: candidate.title,
+        alreadySubscribed: candidate.alreadySubscribed,
+      })),
+    ).toEqual([
+      { title: 'Direct URL Match', alreadySubscribed: true },
+      { title: 'Legacy URL Match', alreadySubscribed: true },
+      { title: 'RedirectedFrom Matches Canonical', alreadySubscribed: true },
+      { title: 'RedirectedFrom Matches Legacy', alreadySubscribed: true },
+      { title: 'Reddit Alias Match', alreadySubscribed: true },
+      { title: 'Brand New Feed', alreadySubscribed: false },
+    ]);
   });
 });

@@ -674,7 +674,13 @@ describe('feed settings, refresh, and batch APIs', () => {
       unreadCount: 1,
     });
 
-    // Clear Engineering & Infra category -> moves both active and paused feeds to Unsorted ('') while keeping saved_searches valid
+    // Clear Engineering & Infra category -> moves both active and paused feeds to Unsorted ('') while stripping category: filters and removing pure category searches
+    const pureCategorySearch = createSavedSearch({
+      name: 'Engineering Only',
+      query: 'category:"Engineering & Infra"',
+      pinned: true,
+    });
+
     const clearRes = await POST(
       requestEvent('POST', {
         action: 'clear_category',
@@ -690,11 +696,48 @@ describe('feed settings, refresh, and batch APIs', () => {
       feedIds: ['tech-active', 'tech-paused'],
     });
 
+    const searchesAfterClear = new Map(
+      listSavedSearches().map((entry) => [entry.id, entry]),
+    );
+    expect(searchesAfterClear.has(pureCategorySearch.id)).toBe(false);
+    expect(searchesAfterClear.get(pinnedCategorySearch.id)).toMatchObject({
+      query: 'is:unread',
+      sort: 'relevance',
+      pinned: true,
+    });
+    expect(searchesAfterClear.get(topicCategorySearch.id)).toMatchObject({
+      query: 'rust -hype',
+      sort: 'relevance',
+      pinned: false,
+    });
+    expect(searchesAfterClear.get(unrelatedSearch.id)).toMatchObject({
+      query: 'category:AI is:unread',
+      sort: 'recent',
+    });
+    expect(searchesAfterClear.get(quotedPhraseSearch.id)?.query).toBe(
+      '"category:Tech"',
+    );
+
     const layoutAfterClear = (await layoutLoad({
       locals: { sessionId: 'session-1' },
       depends: () => undefined,
-    } as never)) as { feedCategories: string[] };
+    } as never)) as {
+      feedCategories: string[];
+      pinnedSearches: Array<{ id: string; query: string; unreadCount: number }>;
+    };
     expect(layoutAfterClear.feedCategories).toEqual(['AI']);
+    expect(
+      layoutAfterClear.pinnedSearches.some(
+        (item) => item.id === pureCategorySearch.id,
+      ),
+    ).toBe(false);
+    expect(
+      layoutAfterClear.pinnedSearches.find(
+        (item) => item.id === pinnedCategorySearch.id,
+      ),
+    ).toMatchObject({
+      query: 'is:unread',
+    });
   });
 
   it('normalizes legacy categories with non-ASCII whitespace identically across atomic rename, stream queries, and #263 OPML imports', async () => {
@@ -4915,6 +4958,255 @@ describe('feed settings, refresh, and batch APIs', () => {
     }
   });
 
+  it('scopes credentials to origin_url in PATCH /api/feeds/[id], hits previewStreamCache with PROXY_BASE_URL, sends zero auth headers cross-origin, and saves same-origin encrypted credentials', async () => {
+    const originalSecret = process.env.APP_SECRET;
+    process.env.APP_SECRET = 'ops-test-origin-scoping-secret-key-32bytes!';
+    try {
+      const { getDb } = await import('#lib/server/db/index.ts');
+      const { protectFeedSecret, revealFeedSecret } =
+        await import('#lib/server/feed-auth.ts');
+      const { PATCH } = await import('./[id]/+server');
+      const db = getDb();
+      const now = Date.now();
+
+      proxyMocks.getConfiguredProxyBaseUrl.mockReturnValue(
+        'https://proxy.example.workers.dev',
+      );
+
+      db.prepare(
+        `INSERT INTO feeds (
+           id, url, title, category, enabled, use_proxy,
+           auth_username, auth_password, cookie_header, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, 1, 0, ?, ?, ?, ?, ?)`,
+      ).run(
+        'feed-cross-confirm',
+        'https://legacy-private.example.com/rss.xml',
+        'Legacy Private',
+        'Tech',
+        'stored-user',
+        protectFeedSecret('stored-pass'),
+        protectFeedSecret('sid=stored-cookie'),
+        now,
+        now,
+      );
+
+      db.prepare(
+        `INSERT INTO feeds (
+           id, url, title, category, enabled, use_proxy,
+           auth_username, auth_password, cookie_header, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, 1, 0, '', '', '', ?, ?)`,
+      ).run(
+        'feed-same-confirm',
+        'https://before-edit.example.com/rss.xml',
+        'Before Same-Origin Edit',
+        'Tech',
+        now,
+        now,
+      );
+
+      db.prepare(
+        `INSERT INTO feeds (
+           id, url, title, category, enabled, use_proxy,
+           auth_username, auth_password, cookie_header, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, 1, 0, ?, ?, ?, ?, ?)`,
+      ).run(
+        'feed-cross-uncached',
+        'https://hub.example.com/old.xml',
+        'Uncached Cross-Origin',
+        'Tech',
+        'stored-hub-user',
+        protectFeedSecret('stored-hub-pass'),
+        protectFeedSecret('sid=stored-hub'),
+        now,
+        now,
+      );
+
+      const hubUser = 'hub-member';
+      const hubPass = ['hub', 'secret'].join('-');
+      const hubCreds = [hubUser, hubPass].join(':');
+
+      const sameOriginStream = {
+        success: true as const,
+        httpStatus: 200,
+        subscriptionUrl: 'https://hub.example.com/members.xml',
+        title: 'Hub Members Stream',
+        format: 'rss' as const,
+        items: [
+          {
+            title: 'Member Story',
+            link: 'https://hub.example.com/posts/1',
+            guid: 'member-1',
+          },
+        ],
+      };
+      const crossOriginStream = {
+        success: true as const,
+        httpStatus: 200,
+        subscriptionUrl: 'https://cdn-public.example.com/public.xml',
+        title: 'Public CDN Stream',
+        format: 'atom' as const,
+        items: [
+          {
+            title: 'Public Story',
+            link: 'https://cdn-public.example.com/posts/1',
+            guid: 'public-1',
+          },
+        ],
+      };
+
+      fetcherMocks.fetchFeed.mockResolvedValueOnce({
+        ...sameOriginStream,
+        discoveredFeeds: [
+          {
+            url: 'https://hub.example.com/members.xml',
+            format: 'rss',
+            fetchResult: sameOriginStream,
+          },
+          {
+            url: 'https://cdn-public.example.com/public.xml',
+            format: 'atom',
+            fetchResult: crossOriginStream,
+          },
+        ],
+      });
+
+      // Step 1: Multi-stream discovery with embedded URL credentials on hub.example.com caches same-origin with auth and cross-origin without auth
+      const discoverRes = await PATCH(
+        requestEvent(
+          'PATCH',
+          {
+            url: `https://${hubCreds}@hub.example.com/`,
+            discover: true,
+          },
+          { id: 'feed-cross-confirm' },
+        ),
+      );
+      expect(discoverRes.status).toBe(200);
+      const discoverBody = (await discoverRes.json()) as {
+        candidates: Array<{ url: string }>;
+      };
+      expect(discoverBody.candidates.map((c) => c.url)).toEqual([
+        'https://hub.example.com/members.xml',
+        'https://cdn-public.example.com/public.xml',
+      ]);
+      expect(fetcherMocks.fetchFeed).toHaveBeenCalledTimes(1);
+
+      // Step 2 (AC1): Confirming cross-origin candidate hits unauthenticated previewStreamCache (0 extra fetches) and clears stored secrets
+      const confirmCrossRes = await PATCH(
+        requestEvent(
+          'PATCH',
+          {
+            url: 'https://cdn-public.example.com/public.xml',
+            discover: false,
+            origin_url: 'https://hub.example.com',
+            auth_username: hubUser,
+            auth_password: hubPass,
+          },
+          { id: 'feed-cross-confirm' },
+        ),
+      );
+      expect(confirmCrossRes.status).toBe(200);
+      expect(fetcherMocks.fetchFeed).toHaveBeenCalledTimes(1);
+      const crossRow = db
+        .prepare(
+          'SELECT url, auth_username, auth_password, cookie_header FROM feeds WHERE id = ?',
+        )
+        .get('feed-cross-confirm') as {
+        url: string;
+        auth_username: string;
+        auth_password: string;
+        cookie_header: string;
+      };
+      expect(crossRow).toEqual({
+        url: 'https://cdn-public.example.com/public.xml',
+        auth_username: '',
+        auth_password: '',
+        cookie_header: '',
+      });
+
+      // Step 3 (AC2): Confirming same-origin candidate from embedded-credential URL edit hits authenticated previewStreamCache and saves encrypted credentials
+      const confirmSameRes = await PATCH(
+        requestEvent(
+          'PATCH',
+          {
+            url: 'https://hub.example.com/members.xml',
+            discover: false,
+            origin_url: 'https://hub.example.com',
+            auth_username: hubUser,
+            auth_password: hubPass,
+          },
+          { id: 'feed-same-confirm' },
+        ),
+      );
+      expect(confirmSameRes.status).toBe(200);
+      expect(fetcherMocks.fetchFeed).toHaveBeenCalledTimes(1);
+      const sameRow = db
+        .prepare(
+          'SELECT url, auth_username, auth_password, cookie_header FROM feeds WHERE id = ?',
+        )
+        .get('feed-same-confirm') as {
+        url: string;
+        auth_username: string;
+        auth_password: string;
+        cookie_header: string;
+      };
+      expect(sameRow.url).toBe('https://hub.example.com/members.xml');
+      expect(sameRow.auth_username).toBe(hubUser);
+      expect(sameRow.auth_password).not.toBe(hubPass);
+      expect(revealFeedSecret(sameRow.auth_password)).toBe(hubPass);
+      expect(sameRow.cookie_header).toBe('');
+
+      // Step 4 (Req 4): Uncached cross-origin candidate strips explicit, embedded, and stored secrets BEFORE fetchFeed and clears stored secrets on save
+      const leakCreds = ['leak-user', 'leak-pass'].join(':');
+      fetcherMocks.fetchFeed.mockResolvedValueOnce({
+        success: true,
+        httpStatus: 200,
+        subscriptionUrl: 'https://untrusted-cdn.example.com/live.xml',
+        title: 'Untrusted CDN Live',
+        format: 'rss',
+        items: [],
+      });
+      const uncachedCrossRes = await PATCH(
+        requestEvent(
+          'PATCH',
+          {
+            url: `https://${leakCreds}@untrusted-cdn.example.com/live.xml`,
+            discover: false,
+            origin_url: 'https://hub.example.com',
+            auth_username: 'explicit-user',
+            auth_password: ['explicit', 'pass'].join('-'),
+            cookie_header: 'sid=explicit-cookie',
+          },
+          { id: 'feed-cross-uncached' },
+        ),
+      );
+      expect(uncachedCrossRes.status).toBe(200);
+      expect(fetcherMocks.fetchFeed).toHaveBeenCalledTimes(2);
+      expect(fetcherMocks.fetchFeed.mock.calls[1]?.[0]).toBe(
+        'https://untrusted-cdn.example.com/live.xml',
+      );
+      const uncachedCrossOpts = fetcherMocks.fetchFeed.mock.calls[1]?.[1] as
+        Record<string, unknown> | undefined;
+      expect(uncachedCrossOpts?.authorization).toBeUndefined();
+      expect(uncachedCrossOpts?.cookie).toBeUndefined();
+      expect(
+        db
+          .prepare(
+            'SELECT url, auth_username, auth_password, cookie_header FROM feeds WHERE id = ?',
+          )
+          .get('feed-cross-uncached'),
+      ).toEqual({
+        url: 'https://untrusted-cdn.example.com/live.xml',
+        auth_username: '',
+        auth_password: '',
+        cookie_header: '',
+      });
+    } finally {
+      if (originalSecret === undefined) delete process.env.APP_SECRET;
+      else process.env.APP_SECRET = originalSecret;
+    }
+  });
+
   it('queues unread crawl backfill when non-empty css_selector is saved with fetch_full_text=false and skips permanent config suspensions in batch retry/refresh', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { PATCH } = await import('./[id]/+server');
@@ -4981,5 +5273,148 @@ describe('feed settings, refresh, and batch APIs', () => {
       { id: 'batch-dup-redir', poll_suspended_reason: 'duplicate_redirect' },
       { id: 'batch-err-limit', poll_suspended_reason: null },
     ]);
+  });
+
+  it('serves cached candidates on repeat PATCH /api/feeds/[id] discover:true for self-linked pages and enforces redirectedFromUrl duplicate checks with excludeFeedId', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { PATCH } = await import('./[id]/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    proxyMocks.getConfiguredProxyBaseUrl.mockReturnValue(
+      'https://proxy.example.workers.dev',
+    );
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, redirected_from_url, title, category, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'feed-editing',
+      'https://self-edit.example.com/',
+      'https://legacy-self-edit.example.com/rss.xml',
+      'Currently Edited Feed',
+      'Tech',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO feeds (id, url, redirected_from_url, title, category, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'feed-other',
+      'https://other-canonical.example.com/feed.xml',
+      'https://other-legacy.example.com/old.xml',
+      'Other Subscribed Feed',
+      'Tech',
+      now,
+      now,
+    );
+
+    const selfResult = {
+      success: true as const,
+      httpStatus: 200,
+      subscriptionUrl: 'https://self-edit.example.com/',
+      title: 'Self Edit Main',
+      format: 'rss' as const,
+      items: [],
+    };
+    const collidingResult = {
+      success: true as const,
+      httpStatus: 200,
+      subscriptionUrl: 'https://cdn-other.example.com/new.xml',
+      title: 'Colliding Via RedirectedFrom',
+      format: 'rss' as const,
+      items: [],
+    };
+    const freshResult = {
+      success: true as const,
+      httpStatus: 200,
+      subscriptionUrl: 'https://self-edit.example.com/podcast.xml',
+      title: 'Podcast Stream',
+      format: 'rss' as const,
+      items: [],
+    };
+
+    fetcherMocks.fetchFeed.mockResolvedValueOnce({
+      ...selfResult,
+      discoveredFeeds: [
+        {
+          url: 'https://self-edit.example.com/',
+          format: 'rss',
+          fetchResult: selfResult,
+        },
+        {
+          url: 'https://cdn-other.example.com/new.xml',
+          redirectedFromUrl: 'https://other-legacy.example.com/old.xml',
+          format: 'rss',
+          fetchResult: collidingResult,
+        },
+        {
+          url: 'https://self-edit.example.com/podcast.xml',
+          format: 'rss',
+          fetchResult: freshResult,
+        },
+      ],
+    });
+
+    const firstRes = await PATCH(
+      requestEvent(
+        'PATCH',
+        { url: 'https://self-edit.example.com/directory', discover: true },
+        { id: 'feed-editing' },
+      ),
+    );
+    expect(firstRes.status).toBe(200);
+    const firstBody = (await firstRes.json()) as {
+      candidates: Array<{ url: string; alreadySubscribed?: boolean }>;
+    };
+    expect(firstBody.candidates).toEqual([
+      expect.objectContaining({
+        url: 'https://self-edit.example.com/',
+        alreadySubscribed: false,
+      }),
+      expect.objectContaining({
+        url: 'https://cdn-other.example.com/new.xml',
+        alreadySubscribed: true,
+      }),
+      expect.objectContaining({
+        url: 'https://self-edit.example.com/podcast.xml',
+        alreadySubscribed: false,
+      }),
+    ]);
+    expect(fetcherMocks.fetchFeed).toHaveBeenCalledTimes(1);
+
+    // Repeat PATCH with discover:true on self-linked hub hits previewDiscoveryCache and returns { candidates }
+    const secondRes = await PATCH(
+      requestEvent(
+        'PATCH',
+        { url: 'https://self-edit.example.com/directory', discover: true },
+        { id: 'feed-editing' },
+      ),
+    );
+    expect(secondRes.status).toBe(200);
+    const secondBody = (await secondRes.json()) as {
+      candidates: Array<{ url: string; alreadySubscribed?: boolean }>;
+    };
+    expect(secondBody.candidates).toHaveLength(3);
+    expect(fetcherMocks.fetchFeed).toHaveBeenCalledTimes(1);
+
+    // Confirming Candidate 2 returns HTTP 409 because its cached redirectedFromUrl matches feed-other.redirected_from_url
+    const collisionConfirm = await PATCH(
+      requestEvent(
+        'PATCH',
+        {
+          url: 'https://cdn-other.example.com/new.xml',
+          discover: false,
+        },
+        { id: 'feed-editing' },
+      ),
+    );
+    expect(collisionConfirm.status).toBe(409);
+    expect(await collisionConfirm.json()).toEqual({
+      error: 'Feed URL already exists',
+      field: 'url',
+    });
+    expect(fetcherMocks.fetchFeed).toHaveBeenCalledTimes(1);
   });
 });
