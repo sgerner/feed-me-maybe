@@ -1,5 +1,6 @@
 import type { RequestHandler } from './$types';
 import { normalizeCategory, normalizeCategoryKey } from '#lib/category.ts';
+import { isPermanentConfigSuspendedReason } from '#lib/redirect-banner.ts';
 import { renameCategoryInSearchQuery } from '#lib/search-query.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
@@ -347,17 +348,21 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       }
 
       if (action === 'retry' || action === 'refresh') {
-        const activeRows = db
-          .prepare(
-            `SELECT id, poll_suspended_reason, auth_password, cookie_header
-             FROM feeds WHERE id IN (${placeholders}) AND enabled = 1`,
-          )
-          .all(...feedIds) as Array<{
-          id: string;
-          poll_suspended_reason: string | null;
-          auth_password: string | null;
-          cookie_header: string | null;
-        }>;
+        const activeRows = (
+          db
+            .prepare(
+              `SELECT id, poll_suspended_reason, auth_password, cookie_header
+               FROM feeds WHERE id IN (${placeholders}) AND enabled = 1`,
+            )
+            .all(...feedIds) as Array<{
+            id: string;
+            poll_suspended_reason: string | null;
+            auth_password: string | null;
+            cookie_header: string | null;
+          }>
+        ).filter(
+          (row) => !isPermanentConfigSuspendedReason(row.poll_suspended_reason),
+        );
         if (activeRows.length === 0) {
           queuedCount = 0;
           return 0;

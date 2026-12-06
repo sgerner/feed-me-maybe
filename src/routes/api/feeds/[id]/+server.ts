@@ -1086,16 +1086,18 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
 
   const now = Date.now();
   const disabledNow = Boolean(existing.enabled) && !nextEnabled;
+  const selectorBackfillWhenSummaryOnly =
+    !nextFetchFullText &&
+    ((cssSelectorChanged && Boolean(nextCssSelector)) ||
+      (removeSelectorChanged &&
+        (Boolean(nextCssSelector) || Boolean(nextRemoveSelector))));
   const shouldForceOverwriteBackfill =
     nextEnabled &&
     !disabledNow &&
     !fullTextDisabledNow &&
     (reloadArticles ||
-      (removeSelectorChanged &&
-        body.fetch_full_text !== false &&
-        (nextFetchFullText ||
-          Boolean(nextCssSelector) ||
-          Boolean(nextRemoveSelector))));
+      (removeSelectorChanged && nextFetchFullText) ||
+      selectorBackfillWhenSummaryOnly);
   updates.push('updated_at = ?');
   values.push(now);
   values.push(params.id);
@@ -1321,7 +1323,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
       resumedSuspended ||
       fullTextEnabledNow ||
       fullTextDisabledNow ||
-      (nextFetchFullText && cssSelectorChanged) ||
+      ((nextFetchFullText || Boolean(nextCssSelector)) && cssSelectorChanged) ||
       shouldForceOverwriteBackfill ||
       queuedCrawls > 0) &&
     nextEnabled
