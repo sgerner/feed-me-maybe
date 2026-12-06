@@ -1159,6 +1159,22 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
                AND json_valid(payload) = 1
                AND json_extract(payload, '$.feedId') = ?`,
           ).run(now, FEED_FETCH_JOB_TYPE, params.id);
+          db.prepare(
+            `UPDATE jobs
+             SET result = CASE
+                   WHEN json_valid(result) = 1 THEN json_set(result, '$.reason', 'superseded')
+                   ELSE '{"reason":"superseded"}'
+                 END
+             WHERE type = ?
+               AND status = 'failed'
+               AND json_valid(payload) = 1
+               AND json_extract(payload, '$.feedId') = ?
+               AND COALESCE(
+                     CASE WHEN json_valid(result) = 1
+                          THEN CAST(json_extract(result, '$.retryAt') AS INTEGER) END,
+                     0
+                   ) > ?`,
+          ).run(FEED_FETCH_JOB_TYPE, params.id, now);
         }
 
         if (urlChanged) {
