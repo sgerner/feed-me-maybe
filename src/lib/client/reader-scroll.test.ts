@@ -13,6 +13,7 @@ import {
   filterReaderOutlineHeadings,
   findReaderFragmentTarget,
   getReaderScrollBehavior,
+  hasReachedSavedReadThreshold,
   MAX_READING_PROGRESS_ENTRIES,
   openClosedDetailsAncestors,
   READING_PROGRESS_DEBOUNCE_MS,
@@ -20,6 +21,7 @@ import {
   resolveHeadingElements,
   scrollElementIntoContainer,
   scrollElementTo,
+  shouldShowResumeCheckpointBanner,
   type SavedReadingProgress,
 } from './reader-scroll';
 
@@ -816,5 +818,59 @@ describe('outline heading filtering, cached heading sync, and collapsed outline 
 
     stripRect = makeRect(628, 656); // visible 28px mobile status strip stacked above action bar
     expect(computeSpeechComfortBottomLimit(mainRect, mockDoc)).toBe(612);
+  });
+
+  it('evaluates saved 95% auto-read threshold and Resume reading checkpoint banner eligibility', () => {
+    expect(hasReachedSavedReadThreshold(0, 0)).toBe(false);
+    expect(hasReachedSavedReadThreshold(949, 1000)).toBe(false);
+    expect(hasReachedSavedReadThreshold(950, 1000)).toBe(true);
+    expect(hasReachedSavedReadThreshold(1000, 1000)).toBe(true);
+
+    expect(shouldShowResumeCheckpointBanner(null, null)).toBe(false);
+    expect(
+      shouldShowResumeCheckpointBanner(
+        { ratio: 0.03, headingId: null, headingText: null, updatedAt: 100 },
+        null,
+      ),
+    ).toBe(false);
+    expect(
+      shouldShowResumeCheckpointBanner(
+        { ratio: 0.995, headingId: null, headingText: null, updatedAt: 100 },
+        null,
+      ),
+    ).toBe(false);
+    expect(
+      shouldShowResumeCheckpointBanner(
+        {
+          ratio: 0.45,
+          headingId: 'part-2',
+          headingText: 'Part 2',
+          updatedAt: 100,
+        },
+        null,
+      ),
+    ).toBe(true);
+    expect(
+      shouldShowResumeCheckpointBanner(
+        {
+          ratio: 0.45,
+          headingId: 'part-2',
+          headingText: 'Part 2',
+          updatedAt: 100,
+        },
+        { ratio: 0.42 },
+      ),
+    ).toBe(false);
+    expect(
+      shouldShowResumeCheckpointBanner(
+        {
+          ratio: 0.45,
+          headingId: 'part-2',
+          headingText: 'Part 2',
+          updatedAt: 100,
+        },
+        { ratio: 0.35 },
+      ),
+    ).toBe(true);
   });
 });

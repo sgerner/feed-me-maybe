@@ -1,6 +1,7 @@
 import type { RequestHandler } from './$types';
 import {
   recordInteraction,
+  saveReadingCheckpoint,
   type InteractionType,
 } from '#lib/server/interactions.ts';
 import * as articleState from '#lib/server/article-state.ts';
@@ -89,6 +90,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     'unhide',
     'unsave',
     'open',
+    ...(!hasOfflineProtocol ? ['reading_checkpoint'] : []),
     ...(hasOfflineProtocol ? ['restore'] : []),
   ];
 
@@ -105,6 +107,55 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     );
   }
   const articleId = rawArticleId.trim();
+
+  if (type === 'reading_checkpoint') {
+    if (
+      typeof body.ratio !== 'number' ||
+      !Number.isFinite(body.ratio) ||
+      body.ratio < 0 ||
+      body.ratio > 1
+    ) {
+      return Response.json(
+        { error: 'ratio must be a number between 0 and 1' },
+        { status: 400 },
+      );
+    }
+    if (
+      body.headingId !== undefined &&
+      body.headingId !== null &&
+      typeof body.headingId !== 'string'
+    ) {
+      return Response.json(
+        { error: 'headingId must be a string or null' },
+        { status: 400 },
+      );
+    }
+    if (
+      body.headingText !== undefined &&
+      body.headingText !== null &&
+      typeof body.headingText !== 'string'
+    ) {
+      return Response.json(
+        { error: 'headingText must be a string or null' },
+        { status: 400 },
+      );
+    }
+    const outcome = saveReadingCheckpoint(articleId, {
+      ratio: body.ratio,
+      headingId: (body.headingId as string | null | undefined) ?? null,
+      headingText: (body.headingText as string | null | undefined) ?? null,
+      ...(typeof body.updatedAt === 'number' && Number.isFinite(body.updatedAt)
+        ? { updatedAt: body.updatedAt }
+        : {}),
+    });
+    if (outcome.status === 'not_found') {
+      return Response.json({ error: 'Article not found' }, { status: 404 });
+    }
+    return Response.json({
+      success: true,
+      checkpoint: outcome.checkpoint,
+    });
+  }
   const visibleArticleIds = readVisibleArticleIds(body.visibleArticleIds);
   if (body.hideOnOpen !== undefined && typeof body.hideOnOpen !== 'boolean') {
     return Response.json(

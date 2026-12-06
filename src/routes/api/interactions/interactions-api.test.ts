@@ -1,12 +1,18 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { recordInteractionMock, applyArticleStateMock } = vi.hoisted(() => ({
+const {
+  recordInteractionMock,
+  saveReadingCheckpointMock,
+  applyArticleStateMock,
+} = vi.hoisted(() => ({
   recordInteractionMock: vi.fn(),
+  saveReadingCheckpointMock: vi.fn(),
   applyArticleStateMock: vi.fn(() => ({ updatedCount: 1 })),
 }));
 
 vi.mock('#lib/server/interactions.ts', () => ({
   recordInteraction: recordInteractionMock,
+  saveReadingCheckpoint: saveReadingCheckpointMock,
 }));
 
 vi.mock('#lib/server/article-state.ts', () => ({
@@ -40,6 +46,7 @@ function post(
 describe('interaction API freshness context', () => {
   beforeEach(() => {
     recordInteractionMock.mockClear();
+    saveReadingCheckpointMock.mockClear();
     applyArticleStateMock.mockClear();
   });
 
@@ -201,5 +208,53 @@ describe('interaction API freshness context', () => {
       read: false,
       hidden: true,
     });
+  });
+
+  it('validates and persists reading_checkpoint without invoking applyArticleState or recordInteraction', async () => {
+    const checkpoint = {
+      ratio: 0.45,
+      headingId: 'deep-dive',
+      headingText: 'Deep Dive',
+      updatedAt: 1_700_000_000_000,
+    };
+    saveReadingCheckpointMock.mockReturnValueOnce({
+      status: 'saved',
+      checkpoint,
+    });
+
+    const okRes = await post({
+      articleId: 'article-saved-1',
+      type: 'reading_checkpoint',
+      ratio: 0.45,
+      headingId: 'deep-dive',
+      headingText: 'Deep Dive',
+    });
+    expect(okRes.status).toBe(200);
+    expect(await okRes.json()).toEqual({
+      success: true,
+      checkpoint,
+    });
+    expect(saveReadingCheckpointMock).toHaveBeenCalledWith('article-saved-1', {
+      ratio: 0.45,
+      headingId: 'deep-dive',
+      headingText: 'Deep Dive',
+    });
+    expect(recordInteractionMock).not.toHaveBeenCalled();
+    expect(applyArticleStateMock).not.toHaveBeenCalled();
+
+    const invalidRatioRes = await post({
+      articleId: 'article-saved-1',
+      type: 'reading_checkpoint',
+      ratio: 1.5,
+    });
+    expect(invalidRatioRes.status).toBe(400);
+
+    saveReadingCheckpointMock.mockReturnValueOnce({ status: 'not_found' });
+    const missingRes = await post({
+      articleId: 'missing-article',
+      type: 'reading_checkpoint',
+      ratio: 0.3,
+    });
+    expect(missingRes.status).toBe(404);
   });
 });

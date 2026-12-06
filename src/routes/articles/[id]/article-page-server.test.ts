@@ -639,4 +639,82 @@ describe('/articles/[id]/+page.server load', () => {
       else process.env.PROXY_BASE_URL = originalProxy;
     }
   });
+
+  it('keeps unread saved bookmarks unread on initial reader open while loading readingCheckpoint metadata', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { saveReadingCheckpoint } =
+      await import('#lib/server/interactions.ts');
+    const { load } = await import('./+page.server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('hide_on_open', 'true', ?)",
+    ).run(now);
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, open_mode, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?, ?)',
+    ).run(
+      'feed-saved-open',
+      'https://example.com/saved-open.xml',
+      'Saved Open Feed',
+      'app',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles (
+        id, feed_id, url, title, summary, content, saved, saved_at, read, hidden,
+        state_version, fetched_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, 0, 0, 0, ?, ?, ?)`,
+    ).run(
+      'art-saved-unread',
+      'feed-saved-open',
+      'https://example.com/saved-unread',
+      'Longform Saved Essay',
+      'Summary',
+      '<h2 id="part-two">Part Two</h2><p>Deep essay body text that is long enough to not need full text extraction.</p>',
+      now,
+      now,
+      now,
+      now,
+    );
+
+    const savedOutcome = saveReadingCheckpoint('art-saved-unread', {
+      ratio: 0.42,
+      headingId: 'part-two',
+      headingText: 'Part Two',
+    });
+    expect(savedOutcome.status).toBe('saved');
+    const savedCheckpoint =
+      savedOutcome.status === 'saved' ? savedOutcome.checkpoint : null;
+
+    const loaded = (await load({
+      params: { id: 'art-saved-unread' },
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/articles/art-saved-unread?from=%2Fsaved'),
+    } as never)) as {
+      article: { read: number | boolean; hidden: number | boolean };
+      markedReadOnOpen: boolean;
+      readingCheckpoint: {
+        ratio: number;
+        headingId: string | null;
+        headingText: string | null;
+        updatedAt: number;
+      } | null;
+    };
+
+    expect(loaded.markedReadOnOpen).toBe(false);
+    expect(Boolean(loaded.article.read)).toBe(false);
+    expect(Boolean(loaded.article.hidden)).toBe(false);
+    expect(loaded.readingCheckpoint).toEqual(savedCheckpoint);
+
+    const row = db
+      .prepare('SELECT read, hidden, saved FROM articles WHERE id = ?')
+      .get('art-saved-unread') as {
+      read: number;
+      hidden: number;
+      saved: number;
+    };
+    expect(row).toEqual({ read: 0, hidden: 0, saved: 1 });
+  });
 });

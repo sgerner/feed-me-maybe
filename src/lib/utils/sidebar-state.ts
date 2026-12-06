@@ -361,8 +361,13 @@ export function getUnreadToggleHref(url: UrlLike): string | null {
     return buildCategoryStreamHref(category, url.pathname !== '/inbox', sort);
   }
 
-  if (url.pathname.startsWith('/feeds/')) {
-    if (url.searchParams.get('showHidden')) return null;
+  if (url.pathname === '/saved' || url.pathname.startsWith('/feeds/')) {
+    if (
+      url.pathname.startsWith('/feeds/') &&
+      url.searchParams.get('showHidden')
+    ) {
+      return null;
+    }
     const next = new URL(url.href);
     if (next.searchParams.get('unread') === '1') {
       next.searchParams.delete('unread');
