@@ -1,6 +1,6 @@
 <script lang="ts">
   import '../app.css';
-  import { onMount, setContext, tick } from 'svelte';
+  import { onMount, setContext, tick, untrack } from 'svelte';
   import { SvelteURLSearchParams } from 'svelte/reactivity';
   import {
     extractArticleHeadings,
@@ -82,8 +82,12 @@
 
   import {
     buildSignInHref,
+    clearSessionExpired,
+    isSessionExpired,
     isSignedInShellActive,
+    markSessionExpired,
     performLogout,
+    subscribeSessionAuth,
   } from '#lib/client/auth.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import { registerAuthenticatedServiceWorker } from '#lib/client/pwa.ts';
@@ -150,7 +154,8 @@
   >('online');
   let queuedActions = $state(0);
   let syncNeedsAttention = $state(false);
-  let syncNeedsSignIn = $state(false);
+  let syncNeedsSignIn = $state(isSessionExpired());
+  let coordinatorNeedsSignIn = $state(isSessionExpired());
   let liveStreamNeedsSignIn = $state(false);
   let showAddFeedModal = $state(false);
   let addFeedBusy = $state(false);
@@ -196,6 +201,38 @@
       signedOut = false;
       signedOutSessionId = null;
     }
+  });
+
+  let lastObservedSessionId: string | undefined = undefined;
+  $effect(() => {
+    const currentSessionId = effectiveSessionId;
+    if (
+      currentSessionId &&
+      lastObservedSessionId !== undefined &&
+      currentSessionId !== lastObservedSessionId
+    ) {
+      liveStreamNeedsSignIn = false;
+      clearSessionExpired();
+      void refreshOfflineStatus(userId);
+    }
+    lastObservedSessionId = currentSessionId;
+  });
+
+  $effect(() => {
+    if (typeof window === 'undefined') return;
+    coordinatorNeedsSignIn = isSessionExpired();
+    return subscribeSessionAuth((expired) => {
+      coordinatorNeedsSignIn = expired;
+      if (expired) {
+        syncNeedsSignIn = true;
+        if (!isOffline()) {
+          applyOfflineStatus(queuedActions, true);
+        }
+      } else {
+        liveStreamNeedsSignIn = false;
+      }
+      void refreshOfflineStatus(userId);
+    });
   });
 
   let invalidatedLoginSessionId: string | null = null;
@@ -894,21 +931,30 @@
     return typeof navigator !== 'undefined' && navigator.onLine === false;
   }
 
+  function hasExpiredSessionAttention(): boolean {
+    return coordinatorNeedsSignIn || liveStreamNeedsSignIn;
+  }
+
   async function refreshOfflineStatus(scope: string) {
     if (typeof window === 'undefined') return;
 
     try {
       const status = await getOfflineSyncStatus(scope);
-      syncNeedsSignIn = status.needsSignIn || liveStreamNeedsSignIn;
+      if (status.needsSignIn) {
+        markSessionExpired();
+      }
+      const expired = status.needsSignIn || hasExpiredSessionAttention();
+      syncNeedsSignIn = expired;
       applyOfflineStatus(
         status.pendingCount,
-        status.state === 'blocked' || liveStreamNeedsSignIn,
+        status.state === 'blocked' || (!isOffline() && expired),
       );
     } catch {
-      syncNeedsSignIn = syncNeedsSignIn || liveStreamNeedsSignIn;
+      const expired = syncNeedsSignIn || hasExpiredSessionAttention();
+      syncNeedsSignIn = expired;
       applyOfflineStatus(
         queuedActions,
-        syncNeedsAttention || liveStreamNeedsSignIn,
+        syncNeedsAttention || (!isOffline() && expired),
       );
     }
   }
@@ -971,13 +1017,22 @@
       const result = await retryBlockedOfflineMutations(scope, {
         fetchImpl: offlineBrowserFetch,
       });
-      const queueDrained = isOfflineQueueDrained(result) && !result.needsSignIn;
+      if (result.needsSignIn) {
+        markSessionExpired();
+      } else if (result.synced > 0) {
+        liveStreamNeedsSignIn = false;
+        clearSessionExpired();
+      }
+      const expired = result.needsSignIn || hasExpiredSessionAttention();
+      syncNeedsSignIn = expired;
+      const queueDrained = isOfflineQueueDrained(result) && !expired;
       syncing = false;
       applyOfflineStatus(
         result.remaining,
         result.state === 'blocked' ||
           result.blocked > 0 ||
-          result.conflicts > 0,
+          result.conflicts > 0 ||
+          (!isOffline() && expired),
       );
       const shouldRefreshFallback =
         queueDrained &&
@@ -1137,13 +1192,21 @@
     let notifiedBlocked = false;
     return installOfflineSync(scope, {
       onReplay: (result) => {
+        if (result.needsSignIn) {
+          markSessionExpired();
+        } else if (result.synced > 0) {
+          liveStreamNeedsSignIn = false;
+          clearSessionExpired();
+        }
+        const expired = result.needsSignIn || hasExpiredSessionAttention();
+        syncNeedsSignIn = expired;
         const hasAttentionItems =
           result.state === 'blocked' ||
           result.blocked > 0 ||
-          result.conflicts > 0;
+          result.conflicts > 0 ||
+          (!isOffline() && expired);
         pendingSyncedCount += result.synced;
-        const queueDrained =
-          isOfflineQueueDrained(result) && !result.needsSignIn;
+        const queueDrained = isOfflineQueueDrained(result) && !expired;
         applyOfflineStatus(result.remaining, hasAttentionItems);
         if (result.synced > 0) {
           void refreshOfflineStatus(scope);
@@ -1352,10 +1415,15 @@
       ).detail;
       if (detail?.scope && detail.scope !== normalizedScope) return;
       if (typeof detail?.pendingCount === 'number') {
-        syncNeedsSignIn = Boolean(detail.needsSignIn) || liveStreamNeedsSignIn;
+        if (detail.needsSignIn) {
+          markSessionExpired();
+        }
+        const expired =
+          Boolean(detail.needsSignIn) || hasExpiredSessionAttention();
+        syncNeedsSignIn = expired;
         applyOfflineStatus(
           detail.pendingCount,
-          Boolean(detail.blocked) || liveStreamNeedsSignIn,
+          Boolean(detail.blocked) || (!isOffline() && expired),
         );
         return;
       }
@@ -1655,9 +1723,9 @@
     }
   });
 
-  // Real-time updates via SSE
+  // Real-time updates via SSE (with lightweight auth probe on Data Saver resume)
   $effect(() => {
-    if (!showAppShell || syncNeedsSignIn) return;
+    if (!showAppShell) return;
 
     type NetworkInformation = { saveData?: boolean };
     type NavigatorWithConnection = Navigator & {
@@ -1667,20 +1735,38 @@
     let eventSource: EventSource | null = null;
     let reconnectTimeout: ReturnType<typeof setTimeout> | null = null;
     let probeController: AbortController | null = null;
+    let inFlightAuthProbe: Promise<void> | null = null;
+    let lastAuthProbeCompletedAt = 0;
     let reconnectAttempt = 0;
-    let authBlocked = false;
+    let authBlocked = untrack(
+      () => syncNeedsSignIn || coordinatorNeedsSignIn || liveStreamNeedsSignIn,
+    );
     let disposed = false;
     const reconnectBaseMs = 5000;
     const reconnectMaxMs = 60_000;
-    liveStreamNeedsSignIn = false;
+    const authProbeCoalesceMs = 250;
+
+    function isSaveDataEnabled(): boolean {
+      const connection = (navigator as NavigatorWithConnection).connection;
+      return connection?.saveData === true;
+    }
+
+    function isSessionBlockedByAuth(): boolean {
+      return (
+        authBlocked ||
+        untrack(
+          () =>
+            syncNeedsSignIn || coordinatorNeedsSignIn || liveStreamNeedsSignIn,
+        )
+      );
+    }
 
     function canUseLiveUpdates() {
-      const connection = (navigator as NavigatorWithConnection).connection;
       return (
-        !authBlocked &&
+        !isSessionBlockedByAuth() &&
         document.visibilityState === 'visible' &&
         navigator.onLine !== false &&
-        connection?.saveData !== true
+        !isSaveDataEnabled()
       );
     }
 
@@ -1696,6 +1782,7 @@
         probeController.abort();
         probeController = null;
       }
+      inFlightAuthProbe = null;
     }
 
     function closeConnection() {
@@ -1720,47 +1807,122 @@
       }, exponentialDelay + jitter);
     }
 
-    async function probeAuthOrReconnect() {
-      if (disposed || !canUseLiveUpdates()) return;
-      abortProbe();
-      const controller = new AbortController();
-      probeController = controller;
-      try {
-        const res = await fetch('/api/events', {
-          method: 'GET',
-          headers: { Accept: 'text/event-stream' },
-          cache: 'no-store',
-          credentials: 'same-origin',
-          signal: controller.signal,
-        });
-        if (probeController === controller) {
-          probeController = null;
-        }
-        controller.abort();
-        if (disposed) return;
-
-        if (res.status === 401) {
-          authBlocked = true;
-          closeConnection();
-          if (!liveStreamNeedsSignIn) {
-            liveStreamNeedsSignIn = true;
-            syncNeedsSignIn = true;
-            applyOfflineStatus(queuedActions, true);
-            addToast(
-              'Session expired — sign in to resume live updates',
-              'warning',
-            );
-          }
-          return;
-        }
-      } catch {
-        if (probeController === controller) {
-          probeController = null;
-        }
-        if (disposed) return;
+    function checkSessionAuthLightweight(
+      options: { reconnectOnSuccess?: boolean; coalesce?: boolean } = {},
+    ): Promise<void> {
+      const { reconnectOnSuccess = false, coalesce = true } = options;
+      if (
+        disposed ||
+        document.visibilityState !== 'visible' ||
+        navigator.onLine === false
+      ) {
+        return Promise.resolve();
+      }
+      if (inFlightAuthProbe) {
+        return inFlightAuthProbe;
+      }
+      if (
+        coalesce &&
+        lastAuthProbeCompletedAt > 0 &&
+        Date.now() - lastAuthProbeCompletedAt < authProbeCoalesceMs
+      ) {
+        return Promise.resolve();
       }
 
-      scheduleReconnect();
+      const controller = new AbortController();
+      probeController = controller;
+      let run: Promise<void> | null = null;
+      run = (async () => {
+        let shouldScheduleReconnect = reconnectOnSuccess;
+        try {
+          const res = await fetch('/api/events', {
+            method: 'HEAD',
+            cache: 'no-store',
+            credentials: 'same-origin',
+            signal: controller.signal,
+          });
+          if (probeController === controller) {
+            probeController = null;
+          }
+          controller.abort();
+          if (disposed) return;
+
+          if (res.status === 401) {
+            authBlocked = true;
+            shouldScheduleReconnect = false;
+            closeConnection();
+            const alreadyExpired = untrack(
+              () =>
+                syncNeedsSignIn ||
+                coordinatorNeedsSignIn ||
+                liveStreamNeedsSignIn,
+            );
+            liveStreamNeedsSignIn = true;
+            markSessionExpired();
+            syncNeedsSignIn = true;
+            applyOfflineStatus(
+              untrack(() => queuedActions),
+              true,
+            );
+            if (!alreadyExpired) {
+              addToast(
+                isSaveDataEnabled()
+                  ? 'Session expired — sign in to sync'
+                  : 'Session expired — sign in to resume live updates',
+                'warning',
+              );
+            }
+            return;
+          }
+
+          if (
+            res.status === 204 ||
+            res.headers.get('x-session-authenticated') === '1'
+          ) {
+            const wasBlocked = isSessionBlockedByAuth();
+            authBlocked = false;
+            if (wasBlocked) {
+              liveStreamNeedsSignIn = false;
+              clearSessionExpired();
+              void retryBlockedOfflineMutations(userId, {
+                fetchImpl: offlineBrowserFetch,
+              })
+                .then(() => refreshOfflineStatus(userId))
+                .catch(() => refreshOfflineStatus(userId));
+            }
+            if (!isSaveDataEnabled()) {
+              shouldScheduleReconnect = false;
+              connect();
+            }
+            return;
+          }
+        } catch {
+          if (probeController === controller) {
+            probeController = null;
+          }
+          if (disposed) return;
+        } finally {
+          if (inFlightAuthProbe === run) {
+            inFlightAuthProbe = null;
+            lastAuthProbeCompletedAt = Date.now();
+          }
+        }
+
+        if (shouldScheduleReconnect) {
+          scheduleReconnect();
+        }
+      })();
+
+      inFlightAuthProbe = run;
+      return run;
+    }
+
+    async function probeAuthOrReconnect() {
+      if (disposed || isSaveDataEnabled()) return;
+      await checkSessionAuthLightweight({
+        reconnectOnSuccess: true,
+        coalesce: false,
+      });
     }
 
     let hasConnectedOnce = false;
@@ -1775,8 +1937,12 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ids: [targetId] }),
       })
-        .then((res) =>
-          res.ok
+        .then((res) => {
+          if (res.status === 401) {
+            markSessionExpired();
+            return null;
+          }
+          return res.ok
             ? (res.json() as Promise<{
                 articles?: Array<
                   OfflineArticle & {
@@ -1784,8 +1950,8 @@
                   }
                 >;
               }>)
-            : null,
-        )
+            : null;
+        })
         .then((payload) => {
           if (
             disposed ||
@@ -1837,8 +2003,13 @@
         hasConnectedOnce = true;
         sawDisconnect = false;
         reconnectAttempt = 0;
-        if (liveStreamNeedsSignIn) {
+        authBlocked = false;
+        if (
+          liveStreamNeedsSignIn ||
+          untrack(() => coordinatorNeedsSignIn || syncNeedsSignIn)
+        ) {
           liveStreamNeedsSignIn = false;
+          clearSessionExpired();
           void refreshOfflineStatus(userId);
         }
         if (isReconnect) {
@@ -1927,30 +2098,84 @@
       };
     }
 
+    const handleShellResume = () => {
+      if (disposed || document.visibilityState !== 'visible') return;
+      if (navigator.onLine === false) return;
+      if (isSaveDataEnabled()) {
+        if (eventSource) {
+          closeConnection();
+        }
+        void checkSessionAuthLightweight({
+          reconnectOnSuccess: false,
+          coalesce: true,
+        });
+        return;
+      }
+      if (isSessionBlockedByAuth()) {
+        void checkSessionAuthLightweight({
+          reconnectOnSuccess: true,
+          coalesce: true,
+        });
+        return;
+      }
+      reconnectAttempt = 0;
+      connect();
+    };
+
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
-        reconnectAttempt = 0;
-        connect();
+        handleShellResume();
       } else {
         closeConnection();
       }
     };
-    const handleOnline = () => connect();
+    const handleFocus = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (isSaveDataEnabled() || isSessionBlockedByAuth()) {
+        handleShellResume();
+      }
+    };
+    const handleOnline = () => handleShellResume();
     const handleOffline = () => {
       sawDisconnect = true;
       cancelScheduledOfflineArticleBodyRefresh();
       closeConnection();
     };
 
+    const unsubscribeAuth = subscribeSessionAuth((expired) => {
+      if (expired) {
+        authBlocked = true;
+        closeConnection();
+      } else {
+        authBlocked = false;
+      }
+    });
     document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('focus', handleFocus);
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
-    connect();
+    if (document.visibilityState === 'visible' && navigator.onLine !== false) {
+      if (isSaveDataEnabled()) {
+        void checkSessionAuthLightweight({
+          reconnectOnSuccess: false,
+          coalesce: true,
+        });
+      } else if (isSessionBlockedByAuth()) {
+        void checkSessionAuthLightweight({
+          reconnectOnSuccess: true,
+          coalesce: true,
+        });
+      } else {
+        connect();
+      }
+    }
 
     return () => {
       disposed = true;
+      unsubscribeAuth();
       cancelScheduledOfflineArticleBodyRefresh();
       document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('focus', handleFocus);
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
       closeConnection();

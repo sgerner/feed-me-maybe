@@ -9,6 +9,12 @@
   import StreamHeader from '#lib/components/StreamHeader.svelte';
   import FeedToolbar from '#lib/components/FeedToolbar.svelte';
   import ToggleButton from '#lib/components/ToggleButton.svelte';
+  import {
+    buildSignInHref,
+    clearSessionExpired,
+    markSessionExpired,
+    subscribeSessionAuth,
+  } from '#lib/client/auth.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import {
     createSavedSearchesLoader,
@@ -229,7 +235,10 @@
   let searched = $state(false);
   let offlineResults = $state(false);
   let errorMessage = $state('');
+  let searchUnauthorized = $state(false);
   let loadMoreError = $state('');
+  let loadMoreUnauthorized = $state(false);
+  let savedSearchUnauthorized = $state(false);
   let statusAnnouncement = $state('');
   let savedSearches = $state<SavedSearchItem[]>(initialSavedSearches);
   let showSaveSearch = $state(false);
@@ -347,6 +356,13 @@
   );
 
   onMount(() => {
+    const unsubscribeSessionAuth = subscribeSessionAuth((expired) => {
+      if (!expired) {
+        searchUnauthorized = false;
+        loadMoreUnauthorized = false;
+        savedSearchUnauthorized = false;
+      }
+    });
     const handleFeedStateSync = (event: Event) => {
       const detail = (event as CustomEvent<FeedStateSyncEventDetail>).detail;
       if (!detail || detail.phase !== 'apply') return;
@@ -357,6 +373,7 @@
     };
     window.addEventListener(FEED_STATE_SYNC_EVENT, handleFeedStateSync);
     return () => {
+      unsubscribeSessionAuth();
       window.removeEventListener(FEED_STATE_SYNC_EVENT, handleFeedStateSync);
     };
   });
@@ -772,7 +789,16 @@
     savedSearchError = '';
     savedSearchErrorId = null;
     savedSearchErrorField = null;
+    savedSearchUnauthorized = false;
   }
+
+  const signInHref = $derived(
+    buildSignInHref(
+      pageStore.url.pathname,
+      pageStore.url.search,
+      pageStore.url.hash,
+    ),
+  );
 
   async function savedSearchResponseError(
     response: Response,
@@ -883,10 +909,12 @@
     loadMoreController?.abort();
     loadingMore = false;
     loadMoreError = '';
+    loadMoreUnauthorized = false;
     const controller = new AbortController();
     searchController = controller;
     loading = true;
     errorMessage = '';
+    searchUnauthorized = false;
     statusAnnouncement = 'Searching your library.';
 
     const searchQuery = buildSearchQuery(Boolean(options.allowIncompleteStrip));
@@ -918,12 +946,22 @@
         ]),
       });
       if (!response.ok) {
-        httpErrorMessage = await responseError(
-          response,
-          'Search is unavailable right now.',
-        );
+        if (response.status === 401) {
+          markSessionExpired();
+          searchUnauthorized = true;
+          httpErrorMessage =
+            'Session expired — sign in to search your library.';
+        } else {
+          httpErrorMessage = await responseError(
+            response,
+            'Search is unavailable right now.',
+          );
+        }
         throw new Error(httpErrorMessage);
       }
+
+      clearSessionExpired();
+      searchUnauthorized = false;
 
       const payload = (await response.json()) as SearchResponse;
       if (sequence !== searchSequence) return;
@@ -989,6 +1027,7 @@
     loadMoreController = controller;
     loadingMore = true;
     loadMoreError = '';
+    loadMoreUnauthorized = false;
     try {
       const params = new SvelteURLSearchParams({
         q: activeSearchQuery,
@@ -1002,10 +1041,17 @@
         ]),
       });
       if (!response.ok) {
+        if (response.status === 401) {
+          markSessionExpired();
+          loadMoreUnauthorized = true;
+          throw new Error('Session expired — sign in to load more results.');
+        }
         throw new Error(
           await responseError(response, 'Could not load more results.'),
         );
       }
+      clearSessionExpired();
+      loadMoreUnauthorized = false;
       const payload = (await response.json()) as SearchResponse;
       if (sequence !== searchSequence) return;
       if (payload.sort === 'recent' || payload.sort === 'relevance') {
@@ -1123,6 +1169,15 @@
         }),
       });
       if (!response.ok) {
+        if (response.status === 401) {
+          markSessionExpired();
+          savedSearchUnauthorized = true;
+          savedSearchError =
+            'Session expired — sign in to manage saved searches.';
+          savedSearchErrorId = null;
+          savedSearchErrorField = 'form';
+          return;
+        }
         const failed = await savedSearchResponseError(
           response,
           'Could not save this search.',
@@ -1132,6 +1187,7 @@
         savedSearchErrorField = failed.field;
         return;
       }
+      clearSessionExpired();
       const payload = (await response.json()) as {
         search?: Partial<SavedSearchItem>;
       };
@@ -1215,6 +1271,16 @@
         body: JSON.stringify({ id, ...updates }),
       });
       if (!response.ok) {
+        if (response.status === 401) {
+          markSessionExpired();
+          savedSearchUnauthorized = true;
+          savedSearchError =
+            'Session expired — sign in to manage saved searches.';
+          savedSearchErrorId = id;
+          savedSearchErrorField = 'form';
+          statusAnnouncement = '';
+          return null;
+        }
         if (response.status === 404) {
           void loadSavedSearches();
         }
@@ -1228,6 +1294,7 @@
         statusAnnouncement = '';
         return null;
       }
+      clearSessionExpired();
       const payload = (await response.json()) as {
         search?: Partial<SavedSearchItem>;
       };
@@ -1335,6 +1402,16 @@
         body: JSON.stringify({ id }),
       });
       if (!response.ok) {
+        if (response.status === 401) {
+          markSessionExpired();
+          savedSearchUnauthorized = true;
+          savedSearchError =
+            'Session expired — sign in to manage saved searches.';
+          savedSearchErrorId = id;
+          savedSearchErrorField = 'form';
+          statusAnnouncement = '';
+          return;
+        }
         if (response.status === 404) {
           void loadSavedSearches();
         }
@@ -1348,6 +1425,7 @@
         statusAnnouncement = '';
         return;
       }
+      clearSessionExpired();
       savedSearches = savedSearches.filter((search) => search.id !== id);
       if (editingSavedSearchId === id) {
         editingSavedSearchId = null;
@@ -2173,6 +2251,9 @@
           role="alert"
         >
           {savedSearchError}
+          {#if savedSearchUnauthorized}
+            <a href={signInHref} class="ml-2 underline">Sign in</a>
+          {/if}
         </p>
       {/if}
       {#if savedSearches.length > 0}
@@ -2431,6 +2512,9 @@
                   role="alert"
                 >
                   {savedSearchError}
+                  {#if savedSearchUnauthorized}
+                    <a href={signInHref} class="ml-2 underline">Sign in</a>
+                  {/if}
                 </p>
               {/if}
             </div>
@@ -2455,20 +2539,28 @@
   {/if}
 
   {#if errorMessage}
-    <div class="glass-card p-8 text-center">
+    <div
+      class="glass-card p-8 text-center"
+      data-search-signin-notice={searchUnauthorized ? '' : undefined}
+    >
       <p class="text-lg font-semibold text-error-300" role="alert">
         {errorMessage}
       </p>
-      <button
-        class="btn preset-tonal mt-4"
-        type="button"
-        onclick={() => {
-          resetSearchScrollAndSnapshot();
-          void runSearch();
-        }}
-      >
-        Try again
-      </button>
+      <div class="mt-4 flex flex-wrap items-center justify-center gap-3">
+        {#if searchUnauthorized}
+          <a href={signInHref} class="btn preset-filled-primary-500">Sign in</a>
+        {/if}
+        <button
+          class="btn preset-tonal"
+          type="button"
+          onclick={() => {
+            resetSearchScrollAndSnapshot();
+            void runSearch();
+          }}
+        >
+          Try again
+        </button>
+      </div>
     </div>
   {:else if loading}
     <div
@@ -2583,15 +2675,22 @@
       emptyCtaLabel="Return to the feed"
     />
     {#if nextCursor}
-      <PaginationControl
-        bind:buttonEl={loadMoreButtonEl}
-        label="Load more results"
-        busyLabel="Loading…"
-        busyAnnouncement="Loading more search results."
-        busy={loadingMore}
-        error={loadMoreError}
-        onActivate={(button) => loadMoreSearch(button)}
-      />
+      <div class="flex flex-col items-center gap-2">
+        <PaginationControl
+          bind:buttonEl={loadMoreButtonEl}
+          label="Load more results"
+          busyLabel="Loading…"
+          busyAnnouncement="Loading more search results."
+          busy={loadingMore}
+          error={loadMoreError}
+          onActivate={(button) => loadMoreSearch(button)}
+        />
+        {#if loadMoreUnauthorized}
+          <a href={signInHref} class="btn btn-sm preset-filled-primary-500">
+            Sign in
+          </a>
+        {/if}
+      </div>
     {/if}
   {/if}
 </div>

@@ -286,6 +286,7 @@ export function buildReaderArticleHref(
     mode?: string | null;
     from?: string | null;
     queued?: boolean;
+    skipOpen?: boolean;
   } = {},
 ): string {
   const params = new URLSearchParams();
@@ -298,6 +299,9 @@ export function buildReaderArticleHref(
   }
   if (options.queued) {
     params.set('queued', '1');
+  }
+  if (options.skipOpen) {
+    params.set('skipOpen', '1');
   }
   const query = params.toString();
   return `/articles/${encodeURIComponent(articleId)}${query ? `?${query}` : ''}`;
