@@ -921,11 +921,8 @@
     });
     try {
       const synced = await syncFeeds();
-      if (
-        (synced || !isOffline()) &&
-        hasSyntheticOfflineFallback(page.data, data)
-      ) {
-        void refreshAll();
+      if (synced || !isOffline()) {
+        await refreshAll();
       }
     } finally {
       guardSyncStatusFocus(() => {

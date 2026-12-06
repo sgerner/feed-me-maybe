@@ -2224,11 +2224,13 @@ export function commitFetchedFeedResult(options: {
       );
 
       if (aiPromptChanged) {
-        db.prepare(
-          `UPDATE article_ai_metadata
-           SET analysis_error = '', processed_at = NULL
-           WHERE article_id = ? AND analysis_status = 'ready'`,
-        ).run(existing.id);
+        if (hasArticleAnalysisText(existing.summary, nextContent)) {
+          db.prepare(
+            `UPDATE article_ai_metadata
+             SET analysis_error = '', processed_at = NULL
+             WHERE article_id = ? AND analysis_status = 'ready'`,
+          ).run(existing.id);
+        }
         if (shouldUpgradeContent) {
           db.prepare(
             `DELETE FROM jobs

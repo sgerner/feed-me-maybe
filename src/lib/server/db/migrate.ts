@@ -1,4 +1,5 @@
 import { getDb, registerDbFunctions } from './index';
+import { refreshTrackedPromptSnapshotForEquivalentChurn } from '#lib/server/ai/prompt-snapshots.ts';
 import {
   coerceText,
   decodeHtmlEntities,
@@ -38,6 +39,314 @@ function ensureColumn(
 ): void {
   if (!hasColumn(db, table, column)) {
     db.prepare(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`).run();
+  }
+}
+
+function hasExistingAiMetadataOutput(meta: {
+  summary: string | null;
+  topics: string | null;
+  entities: string | null;
+  content_type: string | null;
+  signals: string | null;
+  ai_relevance_score: number | null;
+  novelty_score: number | null;
+  quality_score: number | null;
+}): boolean {
+  if ((meta.summary || '').trim().length > 0) return true;
+  if ((meta.content_type || '').trim().length > 0) return true;
+  for (const rawJson of [meta.topics, meta.entities, meta.signals]) {
+    if (parseJsonTextArray(rawJson).length > 0) return true;
+  }
+  return (
+    Number(meta.ai_relevance_score || 0) > 0 ||
+    Number(meta.novelty_score || 0) > 0 ||
+    Number(meta.quality_score || 0) > 0
+  );
+}
+
+function repairPostV18MetadataAndSearchTitles(db: Database): void {
+  const now = Date.now();
+
+  const strandedRows = db
+    .prepare(
+      `
+        SELECT am.id AS metadata_id,
+               am.article_id,
+               am.created_at,
+               am.summary AS ai_summary,
+               a.id AS has_article,
+               a.title,
+               a.author,
+               a.categories,
+               a.summary AS article_summary,
+               a.content AS article_content
+        FROM article_ai_metadata am
+        LEFT JOIN articles a ON a.id = am.article_id
+        WHERE am.analysis_status = 'pending'
+          AND TRIM(COALESCE(am.summary, '')) != ''
+      `,
+    )
+    .all() as Array<{
+    metadata_id: string;
+    article_id: string;
+    created_at: number;
+    ai_summary: string | null;
+    has_article: string | null;
+    title: string | null;
+    author: string | null;
+    categories: string | null;
+    article_summary: string | null;
+    article_content: string | null;
+  }>;
+
+  if (strandedRows.length > 0) {
+    const restoreMetaStmt = db.prepare(
+      `
+        UPDATE article_ai_metadata
+        SET analysis_status = 'ready',
+            analysis_error = '',
+            processed_at = COALESCE(processed_at, created_at, ?)
+        WHERE id = ?
+      `,
+    );
+    const deleteRefreshQueueStmt = db.prepare(
+      'DELETE FROM ranking_refresh_queue WHERE article_id = ?',
+    );
+    db.transaction(() => {
+      for (const row of strandedRows) {
+        restoreMetaStmt.run(now, row.metadata_id);
+        deleteRefreshQueueStmt.run(row.article_id);
+        if (row.has_article) {
+          refreshTrackedPromptSnapshotForEquivalentChurn(
+            db,
+            row.article_id,
+            {
+              metadataId: row.metadata_id,
+              createdAt: row.created_at,
+              promptInput: {
+                title: row.title,
+                author: row.author,
+                categories: row.categories,
+                summary: row.article_summary,
+                content: row.article_content,
+              },
+              rankingInput: {
+                title: row.title,
+                author: row.author,
+                categories: row.categories,
+                summary: row.article_summary,
+                aiSummary: row.ai_summary,
+                content: row.article_content,
+              },
+            },
+            now,
+          );
+        }
+      }
+      db.prepare(
+        `
+          INSERT INTO app_settings (key, value, updated_at)
+          VALUES ('ranking_rebuild_pending', 'true', ?)
+          ON CONFLICT(key) DO UPDATE SET
+            value = 'true',
+            updated_at = excluded.updated_at
+        `,
+      ).run(now);
+    })();
+  }
+
+  const hasSearchMap = Boolean(
+    db
+      .prepare(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'article_search_map'",
+      )
+      .get(),
+  );
+  const hasArticleSearch = Boolean(
+    db
+      .prepare(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'article_search'",
+      )
+      .get(),
+  );
+  if (!hasSearchMap || !hasArticleSearch) return;
+
+  const triggerRows = db
+    .prepare(
+      `
+        SELECT name, sql
+        FROM sqlite_master
+        WHERE type = 'trigger'
+          AND name IN (
+            'articles_search_after_insert',
+            'articles_search_after_update',
+            'articles_search_after_delete',
+            'feeds_search_after_update'
+          )
+      `,
+    )
+    .all() as Array<{ name: string; sql: string | null }>;
+  const triggerSqlByName = new Map(
+    triggerRows.map((row) => [row.name, row.sql || '']),
+  );
+  const insertTriggerSql =
+    triggerSqlByName.get('articles_search_after_insert') || '';
+  const updateTriggerSql =
+    triggerSqlByName.get('articles_search_after_update') || '';
+  const deleteTriggerSql =
+    triggerSqlByName.get('articles_search_after_delete') || '';
+  const feedTriggerSql =
+    triggerSqlByName.get('feeds_search_after_update') || '';
+
+  const triggersNeedRepair =
+    !/strip_html\s*\(\s*(?:coalesce\s*\(\s*)?new\.title/i.test(
+      insertTriggerSql,
+    ) ||
+    !/strip_html\s*\(\s*(?:coalesce\s*\(\s*)?new\.title/i.test(
+      updateTriggerSql,
+    ) ||
+    !deleteTriggerSql ||
+    !/strip_html\s*\(\s*(?:coalesce\s*\(\s*)?a\.title/i.test(feedTriggerSql);
+
+  if (triggersNeedRepair) {
+    db.exec(`
+      DROP TRIGGER IF EXISTS articles_search_after_insert;
+      DROP TRIGGER IF EXISTS articles_search_after_update;
+      DROP TRIGGER IF EXISTS articles_search_after_delete;
+      DROP TRIGGER IF EXISTS feeds_search_after_update;
+
+      CREATE TRIGGER articles_search_after_insert
+      AFTER INSERT ON articles
+      BEGIN
+        DELETE FROM article_search
+        WHERE rowid IN (SELECT fts_rowid FROM article_search_map WHERE article_id = NEW.id);
+        DELETE FROM article_search_map WHERE article_id = NEW.id;
+        INSERT INTO article_search_map(article_id)
+        SELECT NEW.id FROM feeds f WHERE f.id = NEW.feed_id;
+        INSERT INTO article_search(rowid, article_id, title, author, summary, content, feed_title, category)
+        SELECT m.fts_rowid, NEW.id, strip_html(COALESCE(NEW.title, '')), COALESCE(NEW.author, ''),
+               strip_html(COALESCE(NEW.summary, '')), strip_html(COALESCE(NEW.content, '')),
+               COALESCE(f.title, ''),
+               TRIM(COALESCE(f.category, '') || ' ' || COALESCE(NEW.categories, ''))
+        FROM feeds f
+        JOIN article_search_map m ON m.article_id = NEW.id
+        WHERE f.id = NEW.feed_id;
+      END;
+
+      CREATE TRIGGER articles_search_after_update
+      AFTER UPDATE OF id, feed_id, title, author, summary, content, categories ON articles
+      WHEN OLD.id IS NOT NEW.id
+        OR OLD.feed_id IS NOT NEW.feed_id
+        OR OLD.title IS NOT NEW.title
+        OR OLD.author IS NOT NEW.author
+        OR OLD.summary IS NOT NEW.summary
+        OR OLD.content IS NOT NEW.content
+        OR OLD.categories IS NOT NEW.categories
+      BEGIN
+        DELETE FROM article_search
+        WHERE rowid IN (SELECT fts_rowid FROM article_search_map WHERE article_id IN (OLD.id, NEW.id));
+        DELETE FROM article_search_map WHERE article_id IN (OLD.id, NEW.id);
+        INSERT INTO article_search_map(article_id)
+        SELECT NEW.id FROM feeds f WHERE f.id = NEW.feed_id;
+        INSERT INTO article_search(rowid, article_id, title, author, summary, content, feed_title, category)
+        SELECT m.fts_rowid, NEW.id, strip_html(COALESCE(NEW.title, '')), COALESCE(NEW.author, ''),
+               strip_html(COALESCE(NEW.summary, '')), strip_html(COALESCE(NEW.content, '')),
+               COALESCE(f.title, ''),
+               TRIM(COALESCE(f.category, '') || ' ' || COALESCE(NEW.categories, ''))
+        FROM feeds f
+        JOIN article_search_map m ON m.article_id = NEW.id
+        WHERE f.id = NEW.feed_id;
+      END;
+
+      CREATE TRIGGER articles_search_after_delete
+      AFTER DELETE ON articles
+      BEGIN
+        DELETE FROM article_search
+        WHERE rowid IN (SELECT fts_rowid FROM article_search_map WHERE article_id = OLD.id);
+        DELETE FROM article_search_map WHERE article_id = OLD.id;
+      END;
+
+      CREATE TRIGGER feeds_search_after_update
+      AFTER UPDATE OF title, category ON feeds
+      WHEN OLD.title IS NOT NEW.title OR OLD.category IS NOT NEW.category
+      BEGIN
+        DELETE FROM article_search
+        WHERE rowid IN (
+          SELECT m.fts_rowid
+          FROM article_search_map m
+          JOIN articles a ON a.id = m.article_id
+          WHERE a.feed_id = OLD.id
+        );
+        DELETE FROM article_search_map
+        WHERE article_id IN (SELECT id FROM articles WHERE feed_id = OLD.id);
+        INSERT INTO article_search_map(article_id)
+        SELECT a.id FROM articles a WHERE a.feed_id = NEW.id;
+        INSERT INTO article_search(rowid, article_id, title, author, summary, content, feed_title, category)
+        SELECT m.fts_rowid, a.id, strip_html(COALESCE(a.title, '')), COALESCE(a.author, ''),
+               strip_html(COALESCE(a.summary, '')), strip_html(COALESCE(a.content, '')),
+               COALESCE(NEW.title, ''),
+               TRIM(COALESCE(NEW.category, '') || ' ' || COALESCE(a.categories, ''))
+        FROM articles a
+        JOIN article_search_map m ON m.article_id = a.id
+        WHERE a.feed_id = NEW.id;
+      END;
+    `);
+  }
+
+  const dirtySearchRows = db
+    .prepare(
+      `
+        SELECT m.fts_rowid,
+               a.id AS article_id,
+               strip_html(COALESCE(a.title, '')) AS clean_title,
+               COALESCE(a.author, '') AS author,
+               strip_html(COALESCE(a.summary, '')) AS clean_summary,
+               strip_html(COALESCE(a.content, '')) AS clean_content,
+               COALESCE(f.title, '') AS feed_title,
+               TRIM(COALESCE(f.category, '') || ' ' || COALESCE(a.categories, '')) AS category
+        FROM article_search_map m
+        JOIN articles a ON a.id = m.article_id
+        JOIN feeds f ON f.id = a.feed_id
+        JOIN article_search s ON s.rowid = m.fts_rowid
+        WHERE s.title IS NOT strip_html(COALESCE(a.title, ''))
+      `,
+    )
+    .all() as Array<{
+    fts_rowid: number;
+    article_id: string;
+    clean_title: string;
+    author: string;
+    clean_summary: string;
+    clean_content: string;
+    feed_title: string;
+    category: string;
+  }>;
+
+  if (dirtySearchRows.length > 0) {
+    const deleteFtsRow = db.prepare(
+      'DELETE FROM article_search WHERE rowid = ?',
+    );
+    const insertFtsRow = db.prepare(
+      `
+        INSERT INTO article_search(rowid, article_id, title, author, summary, content, feed_title, category)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `,
+    );
+    db.transaction(() => {
+      for (const row of dirtySearchRows) {
+        deleteFtsRow.run(row.fts_rowid);
+        insertFtsRow.run(
+          row.fts_rowid,
+          row.article_id,
+          row.clean_title,
+          row.author,
+          row.clean_summary,
+          row.clean_content,
+          row.feed_title,
+          row.category,
+        );
+      }
+    })();
   }
 }
 
@@ -684,7 +993,7 @@ const migrations: Migration[] = [
           JOIN feeds f ON f.id = a.feed_id
           ORDER BY a.rowid;
           INSERT INTO article_search(rowid, article_id, title, author, summary, content, feed_title, category)
-          SELECT m.fts_rowid, a.id, COALESCE(a.title, ''), COALESCE(a.author, ''),
+          SELECT m.fts_rowid, a.id, strip_html(COALESCE(a.title, '')), COALESCE(a.author, ''),
                  strip_html(COALESCE(a.summary, '')), strip_html(COALESCE(a.content, '')),
                  COALESCE(f.title, ''),
                  TRIM(COALESCE(f.category, '') || ' ' || COALESCE(a.categories, ''))
@@ -702,7 +1011,7 @@ const migrations: Migration[] = [
 
         DELETE FROM article_search;
         INSERT INTO article_search(rowid, article_id, title, author, summary, content, feed_title, category)
-        SELECT a.rowid, a.id, COALESCE(a.title, ''), COALESCE(a.author, ''),
+        SELECT a.rowid, a.id, strip_html(COALESCE(a.title, '')), COALESCE(a.author, ''),
                strip_html(COALESCE(a.summary, '')), strip_html(COALESCE(a.content, '')),
                COALESCE(f.title, ''),
                TRIM(COALESCE(f.category, '') || ' ' || COALESCE(a.categories, ''))
@@ -712,7 +1021,7 @@ const migrations: Migration[] = [
         AFTER INSERT ON articles
         BEGIN
           INSERT INTO article_search(rowid, article_id, title, author, summary, content, feed_title, category)
-          SELECT NEW.rowid, NEW.id, COALESCE(NEW.title, ''), COALESCE(NEW.author, ''),
+          SELECT NEW.rowid, NEW.id, strip_html(COALESCE(NEW.title, '')), COALESCE(NEW.author, ''),
                  strip_html(COALESCE(NEW.summary, '')), strip_html(COALESCE(NEW.content, '')),
                  COALESCE(f.title, ''),
                  TRIM(COALESCE(f.category, '') || ' ' || COALESCE(NEW.categories, ''))
@@ -730,7 +1039,7 @@ const migrations: Migration[] = [
         BEGIN
           DELETE FROM article_search WHERE rowid = OLD.rowid;
           INSERT INTO article_search(rowid, article_id, title, author, summary, content, feed_title, category)
-          SELECT NEW.rowid, NEW.id, COALESCE(NEW.title, ''), COALESCE(NEW.author, ''),
+          SELECT NEW.rowid, NEW.id, strip_html(COALESCE(NEW.title, '')), COALESCE(NEW.author, ''),
                  strip_html(COALESCE(NEW.summary, '')), strip_html(COALESCE(NEW.content, '')),
                  COALESCE(f.title, ''),
                  TRIM(COALESCE(f.category, '') || ' ' || COALESCE(NEW.categories, ''))
@@ -750,7 +1059,7 @@ const migrations: Migration[] = [
           DELETE FROM article_search
           WHERE rowid IN (SELECT rowid FROM articles WHERE feed_id = OLD.id);
           INSERT INTO article_search(rowid, article_id, title, author, summary, content, feed_title, category)
-          SELECT a.rowid, a.id, COALESCE(a.title, ''), COALESCE(a.author, ''),
+          SELECT a.rowid, a.id, strip_html(COALESCE(a.title, '')), COALESCE(a.author, ''),
                  strip_html(COALESCE(a.summary, '')), strip_html(COALESCE(a.content, '')),
                  COALESCE(NEW.title, ''),
                  TRIM(COALESCE(NEW.category, '') || ' ' || COALESCE(a.categories, ''))
@@ -1077,6 +1386,9 @@ const migrations: Migration[] = [
           `
             SELECT a.id,
                    a.url,
+                   a.title,
+                   a.author,
+                   a.categories,
                    a.summary,
                    a.content,
                    a.cleared_at,
@@ -1093,6 +1405,9 @@ const migrations: Migration[] = [
         .all() as Array<{
         id: string;
         url: string | null;
+        title: string | null;
+        author: string | null;
+        categories: string | null;
         summary: string | null;
         content: string | null;
         cleared_at: number | null;
@@ -1125,14 +1440,16 @@ const migrations: Migration[] = [
           false,
         );
         if (unwrappedSummary !== null || unwrappedContent !== null) {
-          updateLegacyHtml.run(
-            unwrappedSummary ?? (row.summary || ''),
-            unwrappedContent ?? (row.content || ''),
-            row.id,
-          );
+          const nextSummary = unwrappedSummary ?? (row.summary || '');
+          const nextContent = unwrappedContent ?? (row.content || '');
+          updateLegacyHtml.run(nextSummary, nextContent, row.id);
           unwrappedIds.push(row.id);
+          affectedRows.push({
+            ...row,
+            summary: nextSummary,
+            content: nextContent,
+          });
         }
-        affectedRows.push(row);
       }
 
       if (unwrappedIds.length > 0 && hasColumn(db, 'articles', 'body_origin')) {
@@ -1249,6 +1566,33 @@ const migrations: Migration[] = [
             not_before = MIN(ranking_refresh_queue.not_before, excluded.not_before)
         `,
       );
+      const readAiMetadataForRow = db.prepare(
+        `
+          SELECT id,
+                 created_at,
+                 summary,
+                 topics,
+                 entities,
+                 content_type,
+                 signals,
+                 ai_relevance_score,
+                 novelty_score,
+                 quality_score,
+                 analysis_status,
+                 processed_at
+          FROM article_ai_metadata
+          WHERE article_id = ?
+        `,
+      );
+      const preserveReadyAiMetadata = db.prepare(
+        `
+          UPDATE article_ai_metadata
+          SET analysis_status = 'ready',
+              analysis_error = '',
+              processed_at = COALESCE(processed_at, created_at, ?)
+          WHERE article_id = ?
+        `,
+      );
       const markAiMetadataPending = db.prepare(
         `
           UPDATE article_ai_metadata
@@ -1260,6 +1604,54 @@ const migrations: Migration[] = [
       );
 
       for (const row of affectedRows) {
+        const meta = readAiMetadataForRow.get(row.id) as
+          | {
+              id: string;
+              created_at: number;
+              summary: string | null;
+              topics: string | null;
+              entities: string | null;
+              content_type: string | null;
+              signals: string | null;
+              ai_relevance_score: number | null;
+              novelty_score: number | null;
+              quality_score: number | null;
+              analysis_status: string | null;
+              processed_at: number | null;
+            }
+          | undefined;
+
+        if (meta && hasExistingAiMetadataOutput(meta)) {
+          if (meta.analysis_status !== 'ready' || meta.processed_at == null) {
+            preserveReadyAiMetadata.run(now, row.id);
+          }
+          refreshTrackedPromptSnapshotForEquivalentChurn(
+            db,
+            row.id,
+            {
+              metadataId: meta.id,
+              createdAt: meta.created_at,
+              promptInput: {
+                title: row.title,
+                author: row.author,
+                categories: row.categories,
+                summary: row.summary,
+                content: row.content,
+              },
+              rankingInput: {
+                title: row.title,
+                author: row.author,
+                categories: row.categories,
+                summary: row.summary,
+                aiSummary: meta.summary,
+                content: row.content,
+              },
+            },
+            now,
+          );
+          continue;
+        }
+
         markAiMetadataPending.run(row.id);
 
         if (
@@ -1300,7 +1692,7 @@ const migrations: Migration[] = [
         ORDER BY a.rowid;
 
         INSERT INTO article_search(rowid, article_id, title, author, summary, content, feed_title, category)
-        SELECT m.fts_rowid, a.id, COALESCE(a.title, ''), COALESCE(a.author, ''),
+        SELECT m.fts_rowid, a.id, strip_html(COALESCE(a.title, '')), COALESCE(a.author, ''),
                strip_html(COALESCE(a.summary, '')), strip_html(COALESCE(a.content, '')),
                COALESCE(f.title, ''),
                TRIM(COALESCE(f.category, '') || ' ' || COALESCE(a.categories, ''))
@@ -1317,7 +1709,7 @@ const migrations: Migration[] = [
           INSERT INTO article_search_map(article_id)
           SELECT NEW.id FROM feeds f WHERE f.id = NEW.feed_id;
           INSERT INTO article_search(rowid, article_id, title, author, summary, content, feed_title, category)
-          SELECT m.fts_rowid, NEW.id, COALESCE(NEW.title, ''), COALESCE(NEW.author, ''),
+          SELECT m.fts_rowid, NEW.id, strip_html(COALESCE(NEW.title, '')), COALESCE(NEW.author, ''),
                  strip_html(COALESCE(NEW.summary, '')), strip_html(COALESCE(NEW.content, '')),
                  COALESCE(f.title, ''),
                  TRIM(COALESCE(f.category, '') || ' ' || COALESCE(NEW.categories, ''))
@@ -1342,7 +1734,7 @@ const migrations: Migration[] = [
           INSERT INTO article_search_map(article_id)
           SELECT NEW.id FROM feeds f WHERE f.id = NEW.feed_id;
           INSERT INTO article_search(rowid, article_id, title, author, summary, content, feed_title, category)
-          SELECT m.fts_rowid, NEW.id, COALESCE(NEW.title, ''), COALESCE(NEW.author, ''),
+          SELECT m.fts_rowid, NEW.id, strip_html(COALESCE(NEW.title, '')), COALESCE(NEW.author, ''),
                  strip_html(COALESCE(NEW.summary, '')), strip_html(COALESCE(NEW.content, '')),
                  COALESCE(f.title, ''),
                  TRIM(COALESCE(f.category, '') || ' ' || COALESCE(NEW.categories, ''))
@@ -1375,7 +1767,7 @@ const migrations: Migration[] = [
           INSERT INTO article_search_map(article_id)
           SELECT a.id FROM articles a WHERE a.feed_id = NEW.id;
           INSERT INTO article_search(rowid, article_id, title, author, summary, content, feed_title, category)
-          SELECT m.fts_rowid, a.id, COALESCE(a.title, ''), COALESCE(a.author, ''),
+          SELECT m.fts_rowid, a.id, strip_html(COALESCE(a.title, '')), COALESCE(a.author, ''),
                  strip_html(COALESCE(a.summary, '')), strip_html(COALESCE(a.content, '')),
                  COALESCE(NEW.title, ''),
                  TRIM(COALESCE(NEW.category, '') || ' ' || COALESCE(a.categories, ''))
@@ -1779,6 +2171,7 @@ export function initializeDatabase(): void {
   ).run();
 
   runVersionedMigrations();
+  repairPostV18MetadataAndSearchTitles(db);
 
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_articles_feed_id ON articles(feed_id)',

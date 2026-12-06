@@ -1,3 +1,4 @@
+import { builtinModules } from 'node:module';
 import js from '@eslint/js';
 import tsPlugin from 'typescript-eslint';
 import globals from 'globals';
@@ -35,6 +36,127 @@ const NON_BROWSER_STORAGE_OVERRIDES = {
   sessionStorage: 'off',
   Storage: 'off',
 };
+
+const NODE_BUILTIN_PATHS = Array.from(
+  new Set(
+    builtinModules.flatMap((name) =>
+      name.startsWith('node:') ? [name, name.slice(5)] : [name, `node:${name}`],
+    ),
+  ),
+);
+
+const SERVER_PACKAGE_PATHS = [
+  '@mozilla/readability',
+  '@sveltejs/adapter-node',
+  '@sveltejs/kit',
+  '@sveltejs/kit/env',
+  '@sveltejs/kit/hooks',
+  '@sveltejs/kit/node',
+  '@sveltejs/kit/vite',
+  'better-sqlite3',
+  'drizzle-kit',
+  'drizzle-orm',
+  'linkedom',
+  'rss-parser',
+  'undici',
+];
+
+const SVELTE_PACKAGE_PATHS = [
+  'svelte',
+  'svelte/animate',
+  'svelte/attachments',
+  'svelte/compiler',
+  'svelte/easing',
+  'svelte/elements',
+  'svelte/events',
+  'svelte/legacy',
+  'svelte/motion',
+  'svelte/reactivity',
+  'svelte/reactivity/window',
+  'svelte/server',
+  'svelte/store',
+  'svelte/transition',
+];
+
+const BROWSER_FORBIDDEN_SVELTE_PATHS = ['svelte/compiler', 'svelte/server'];
+
+const ALL_SVELTEKIT_APP_PATHS = [
+  '$app/env',
+  '$app/env/private',
+  '$app/env/public',
+  '$app/environment',
+  '$app/forms',
+  '$app/navigation',
+  '$app/paths',
+  '$app/server',
+  '$app/state',
+  '$app/stores',
+  '$service-worker',
+];
+
+const SERVER_ONLY_SVELTEKIT_PATHS = [
+  '$app/env/private',
+  '$app/server',
+  '$env/dynamic/private',
+  '$env/static/private',
+  '$service-worker',
+];
+
+const BROWSER_ONLY_SVELTEKIT_PATHS = [
+  '$app/forms',
+  '$app/navigation',
+  '$app/state',
+  '$app/stores',
+  '$service-worker',
+];
+
+const NODE_PROTOCOL_REGEX = '^node:';
+
+const SERVER_PACKAGE_SUBPATH_REGEX =
+  '^(?:@mozilla/readability|@sveltejs/adapter-node|@sveltejs/kit|better-sqlite3|drizzle-kit|drizzle-orm|linkedom|rss-parser|undici)(?:$|/)';
+
+const SVELTE_PACKAGE_REGEX = '^svelte(?:$|/)';
+
+const ALL_SVELTEKIT_VIRTUAL_REGEX =
+  '^(?:\\$app|\\$env|\\$service-worker)(?:$|/)';
+
+const SERVER_ONLY_SVELTEKIT_REGEX =
+  '^(?:\\$app/(?:env/private|server)|\\$env/(?:dynamic|static)/private|\\$service-worker)(?:$|/)';
+
+const BROWSER_ONLY_SVELTEKIT_REGEX =
+  '^(?:\\$app/(?:forms|navigation|state|stores)|\\$service-worker)(?:$|/)';
+
+const ALL_VITE_PWA_REGEX = '^@vite-pwa/(?:sveltekit|workbox-swkit)(?:$|/)';
+const VITE_PWA_SVELTEKIT_REGEX = '^@vite-pwa/sveltekit(?:$|/)';
+const WORKBOX_SWKIT_REGEX = '^@vite-pwa/workbox-swkit(?:$|/)';
+
+const SERVER_MODULE_REGEX =
+  '^(?:#lib/server|(?:\\.\\.?/)+(?:src/)?(?:lib/)?server)(?:$|/)|(?:^|/)(?:hooks\\.server|\\+(?:page|layout)\\.server|\\+server)(?:\\.[tj]s)?$|^(?:\\.\\.?/)+(?:src/)?env(?:\\.[tj]s)?$|^(?:\\.\\.?/)+scripts(?:$|/)|^scripts/';
+
+const BROWSER_MODULE_REGEX =
+  '\\.svelte(?:\\.[tj]s)?$|^(?:#lib|(?:\\.\\.?/)+(?:src/)?lib)/(?:client|components|stores)(?:$|/)|^(?:\\.\\./)+(?:client|components|stores)(?:$|/)|^(?:#lib|(?:\\.\\.?/)+(?:src/)?lib)/feeds(?:\\.[tj]s)?$|^(?:\\.\\./)+feeds(?:\\.[tj]s)?$|(?:^|/)(?:article-card-ui|disclosure-menu|focus|focus-trap|keyboard-shortcuts|quick-jump|reader-tts|sidebar-state)(?:\\.[tj]s)?$|^(?:#lib|(?:\\.\\.?/)+(?:src/)?lib)/offline(?:/(?:sync|index)(?:\\.[tj]s)?|/?$)|^(?:\\.\\./)+offline(?:/(?:sync|index)(?:\\.[tj]s)?|/?$)|(?:^|/)\\+(?:page|layout)(?:\\.[tj]s)?$|^(?:\\.\\.?/)+static/|^static/';
+
+const SHARED_LOCAL_BROWSER_REGEX =
+  '^\\./(?:client|components|stores)(?:$|/)|^\\./feeds(?:\\.[tj]s)?$';
+
+const ALL_OFFLINE_MODULE_REGEX =
+  '^(?:#lib|(?:\\.\\.?/)+(?:src/)?lib)/offline(?:$|/)|^(?:\\.\\.?/)+offline(?:$|/)';
+
+const SERVER_RESTRICTED_OFFLINE_REGEX =
+  '^(?:#lib|(?:\\.\\.?/)+(?:src/)?lib)/offline(?:/(?!types(?:\\.[tj]s)?$).*)?$|^(?:\\.\\.?/)+offline(?:/(?!types(?:\\.[tj]s)?$).*)?$';
+
+const SERVER_OFFLINE_TYPES_REGEX =
+  '^(?:#lib|(?:\\.\\.?/)+(?:src/)?lib)/offline/types(?:\\.[tj]s)?$|^(?:\\.\\.?/)+offline/types(?:\\.[tj]s)?$';
+
+const SERVICE_WORKER_ENTRY_REGEX =
+  '^(?:\\.\\.?/)+(?:src/)?sw(?:\\.[tj]s)?$|^src/sw(?:\\.[tj]s)?$';
+
+const CLOUDFLARE_WORKER_REGEX =
+  '^(?:\\.\\.?/)+reddit-proxy(?:$|/)|^reddit-proxy(?:$|/)';
+
+/** @param {readonly string[]} names */
+const withTypeImportsAllowed = (names) =>
+  names.map((name) => ({ name, allowTypeImports: true }));
 
 const UNROLED_ARIA_LABEL_SELECTOR = [
   'SvelteElement[kind="html"]:matches([name.name="div"], [name.name="span"], [name.name="pre"], [name.name="p"], [name.name="code"])',
@@ -113,6 +235,63 @@ export default [
         ...WORKER_STORAGE_GLOBALS,
         ...NODE_ONLY_GLOBALS,
       ],
+      'no-restricted-imports': [
+        'error',
+        {
+          paths: [
+            ...NODE_BUILTIN_PATHS,
+            ...SERVER_PACKAGE_PATHS,
+            ...SVELTE_PACKAGE_PATHS,
+            ...ALL_SVELTEKIT_APP_PATHS,
+          ],
+          patterns: [
+            { regex: NODE_PROTOCOL_REGEX },
+            { regex: SERVER_PACKAGE_SUBPATH_REGEX },
+            { regex: SVELTE_PACKAGE_REGEX },
+            { regex: ALL_SVELTEKIT_VIRTUAL_REGEX },
+            { regex: ALL_VITE_PWA_REGEX },
+            { regex: SERVER_MODULE_REGEX },
+            { regex: BROWSER_MODULE_REGEX },
+            { regex: SHARED_LOCAL_BROWSER_REGEX },
+            { regex: ALL_OFFLINE_MODULE_REGEX },
+            { regex: SERVICE_WORKER_ENTRY_REGEX },
+            { regex: CLOUDFLARE_WORKER_REGEX },
+          ],
+        },
+      ],
+    },
+  },
+  // Shared modules under src/lib/offline/ must not relative-import worker/browser offline siblings
+  {
+    files: ['src/lib/offline/**/*.ts', 'src/lib/offline/**/*.js'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          paths: [
+            ...NODE_BUILTIN_PATHS,
+            ...SERVER_PACKAGE_PATHS,
+            ...SVELTE_PACKAGE_PATHS,
+            ...ALL_SVELTEKIT_APP_PATHS,
+          ],
+          patterns: [
+            { regex: NODE_PROTOCOL_REGEX },
+            { regex: SERVER_PACKAGE_SUBPATH_REGEX },
+            { regex: SVELTE_PACKAGE_REGEX },
+            { regex: ALL_SVELTEKIT_VIRTUAL_REGEX },
+            { regex: ALL_VITE_PWA_REGEX },
+            { regex: SERVER_MODULE_REGEX },
+            { regex: BROWSER_MODULE_REGEX },
+            { regex: ALL_OFFLINE_MODULE_REGEX },
+            {
+              regex:
+                '^\\./(?:db|index|outbox|state|store|sync|types)(?:\\.[tj]s)?$|^\\./?$',
+            },
+            { regex: SERVICE_WORKER_ENTRY_REGEX },
+            { regex: CLOUDFLARE_WORKER_REGEX },
+          ],
+        },
+      ],
     },
   },
   // Browser modules and Svelte components
@@ -129,10 +308,12 @@ export default [
       'src/lib/stores/**/*.ts',
       'src/lib/stores/**/*.js',
       'src/lib/feeds.ts',
+      'src/lib/utils/article-card-ui.ts',
       'src/lib/utils/disclosure-menu.ts',
       'src/lib/utils/focus.ts',
       'src/lib/utils/focus-trap.ts',
       'src/lib/utils/keyboard-shortcuts.ts',
+      'src/lib/utils/quick-jump.ts',
       'src/lib/utils/reader-tts.ts',
       'src/lib/utils/sidebar-state.ts',
       'src/lib/offline/sync.ts',
@@ -149,11 +330,32 @@ export default [
     },
     rules: {
       'no-restricted-globals': ['error', ...NODE_ONLY_GLOBALS],
+      'no-restricted-imports': [
+        'error',
+        {
+          paths: withTypeImportsAllowed([
+            ...NODE_BUILTIN_PATHS,
+            ...SERVER_PACKAGE_PATHS,
+            ...BROWSER_FORBIDDEN_SVELTE_PATHS,
+            ...SERVER_ONLY_SVELTEKIT_PATHS,
+          ]),
+          patterns: [
+            { regex: NODE_PROTOCOL_REGEX, allowTypeImports: true },
+            { regex: SERVER_PACKAGE_SUBPATH_REGEX, allowTypeImports: true },
+            { regex: SERVER_ONLY_SVELTEKIT_REGEX, allowTypeImports: true },
+            { regex: ALL_VITE_PWA_REGEX, allowTypeImports: true },
+            { regex: SERVER_MODULE_REGEX, allowTypeImports: true },
+            { regex: SERVICE_WORKER_ENTRY_REGEX, allowTypeImports: true },
+            { regex: CLOUDFLARE_WORKER_REGEX, allowTypeImports: true },
+          ],
+        },
+      ],
     },
   },
   // Server, Node CLI scripts, and build/ORM config files
   {
     files: [
+      'src/app.d.ts',
       'src/hooks.server.ts',
       'src/hooks.server.js',
       'src/env.ts',
@@ -183,13 +385,54 @@ export default [
         ...DOM_ONLY_GLOBALS,
         ...WORKER_STORAGE_GLOBALS,
       ],
+      'no-restricted-imports': [
+        'error',
+        {
+          paths: withTypeImportsAllowed([
+            ...SVELTE_PACKAGE_PATHS,
+            ...BROWSER_ONLY_SVELTEKIT_PATHS,
+          ]),
+          patterns: [
+            { regex: SVELTE_PACKAGE_REGEX, allowTypeImports: true },
+            { regex: BROWSER_ONLY_SVELTEKIT_REGEX, allowTypeImports: true },
+            { regex: ALL_VITE_PWA_REGEX, allowTypeImports: true },
+            { regex: BROWSER_MODULE_REGEX, allowTypeImports: true },
+            { regex: SERVER_RESTRICTED_OFFLINE_REGEX, allowTypeImports: true },
+            {
+              regex: SERVER_OFFLINE_TYPES_REGEX,
+              allowImportNames: ['DEFAULT_OFFLINE_LIMITS'],
+              allowTypeImports: true,
+            },
+            { regex: SERVICE_WORKER_ENTRY_REGEX, allowTypeImports: true },
+            { regex: CLOUDFLARE_WORKER_REGEX, allowTypeImports: true },
+          ],
+        },
+      ],
     },
   },
-  // Cloudflare Worker and worker-safe offline modules
+  // Root build, test, lint, and ORM config files allow framework/compiler config packages
+  {
+    files: ['*.config.ts', '*.config.js', '*.config.mjs', '*.config.cjs'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          paths: withTypeImportsAllowed([...ALL_SVELTEKIT_APP_PATHS]),
+          patterns: [
+            { regex: ALL_SVELTEKIT_VIRTUAL_REGEX, allowTypeImports: true },
+            { regex: WORKBOX_SWKIT_REGEX, allowTypeImports: true },
+            { regex: BROWSER_MODULE_REGEX, allowTypeImports: true },
+            { regex: ALL_OFFLINE_MODULE_REGEX, allowTypeImports: true },
+            { regex: SERVICE_WORKER_ENTRY_REGEX, allowTypeImports: true },
+            { regex: CLOUDFLARE_WORKER_REGEX, allowTypeImports: true },
+          ],
+        },
+      ],
+    },
+  },
+  // Worker-safe offline modules shared between Browser and Service Worker
   {
     files: [
-      'reddit-proxy/**/*.js',
-      'reddit-proxy/**/*.ts',
       'src/lib/offline/db.ts',
       'src/lib/offline/outbox.ts',
       'src/lib/offline/state.ts',
@@ -208,6 +451,68 @@ export default [
         ...DOM_ONLY_GLOBALS,
         ...NODE_ONLY_GLOBALS,
       ],
+      'no-restricted-imports': [
+        'error',
+        {
+          paths: [
+            ...NODE_BUILTIN_PATHS,
+            ...SERVER_PACKAGE_PATHS,
+            ...SVELTE_PACKAGE_PATHS,
+            ...ALL_SVELTEKIT_APP_PATHS,
+          ],
+          patterns: [
+            { regex: NODE_PROTOCOL_REGEX },
+            { regex: SERVER_PACKAGE_SUBPATH_REGEX },
+            { regex: SVELTE_PACKAGE_REGEX },
+            { regex: ALL_SVELTEKIT_VIRTUAL_REGEX },
+            { regex: ALL_VITE_PWA_REGEX },
+            { regex: SERVER_MODULE_REGEX },
+            { regex: BROWSER_MODULE_REGEX },
+            { regex: '^\\./(?:sync|index)(?:\\.[tj]s)?$|^\\./?$' },
+            { regex: SERVICE_WORKER_ENTRY_REGEX },
+            { regex: CLOUDFLARE_WORKER_REGEX },
+          ],
+        },
+      ],
+    },
+  },
+  // Cloudflare Worker proxy
+  {
+    files: ['reddit-proxy/**/*.js', 'reddit-proxy/**/*.ts'],
+    languageOptions: {
+      globals: {
+        ...globals.worker,
+        ...NON_BROWSER_STORAGE_OVERRIDES,
+      },
+    },
+    rules: {
+      'no-restricted-globals': [
+        'error',
+        ...DOM_ONLY_GLOBALS,
+        ...NODE_ONLY_GLOBALS,
+      ],
+      'no-restricted-imports': [
+        'error',
+        {
+          paths: [
+            ...NODE_BUILTIN_PATHS,
+            ...SERVER_PACKAGE_PATHS,
+            ...SVELTE_PACKAGE_PATHS,
+            ...ALL_SVELTEKIT_APP_PATHS,
+          ],
+          patterns: [
+            { regex: NODE_PROTOCOL_REGEX },
+            { regex: SERVER_PACKAGE_SUBPATH_REGEX },
+            { regex: SVELTE_PACKAGE_REGEX },
+            { regex: ALL_SVELTEKIT_VIRTUAL_REGEX },
+            { regex: ALL_VITE_PWA_REGEX },
+            { regex: SERVER_MODULE_REGEX },
+            { regex: BROWSER_MODULE_REGEX },
+            { regex: ALL_OFFLINE_MODULE_REGEX },
+            { regex: SERVICE_WORKER_ENTRY_REGEX },
+          ],
+        },
+      ],
     },
   },
   // Service Worker
@@ -225,12 +530,34 @@ export default [
         ...DOM_ONLY_GLOBALS,
         ...NODE_ONLY_GLOBALS,
       ],
+      'no-restricted-imports': [
+        'error',
+        {
+          paths: [
+            ...NODE_BUILTIN_PATHS,
+            ...SERVER_PACKAGE_PATHS,
+            ...SVELTE_PACKAGE_PATHS,
+            ...ALL_SVELTEKIT_APP_PATHS,
+          ],
+          patterns: [
+            { regex: NODE_PROTOCOL_REGEX },
+            { regex: SERVER_PACKAGE_SUBPATH_REGEX },
+            { regex: SVELTE_PACKAGE_REGEX },
+            { regex: ALL_SVELTEKIT_VIRTUAL_REGEX },
+            { regex: VITE_PWA_SVELTEKIT_REGEX },
+            { regex: SERVER_MODULE_REGEX },
+            { regex: BROWSER_MODULE_REGEX },
+            { regex: CLOUDFLARE_WORKER_REGEX },
+          ],
+        },
+      ],
     },
   },
   // Vitest setup and unit test suites (Node runner with stubbed DOM/worker globals)
   {
     files: [
       'src/test-setup.ts',
+      'src/lib/test-utils/dom.ts',
       '**/*.test.ts',
       '**/*.test.js',
       '**/*.spec.ts',
@@ -244,6 +571,7 @@ export default [
     },
     rules: {
       'no-restricted-globals': 'off',
+      'no-restricted-imports': 'off',
     },
   },
 ];

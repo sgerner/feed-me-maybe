@@ -208,7 +208,7 @@ npm run dev
 
 ## Post-Restore Client Reconciliation (IndexedDB)
 
-Authenticated browsers cache a bounded private library (`feed-me-maybe-offline`, capped at `150` unread articles, `100` saved articles, and `8` digests per account) alongside an offline mutation outbox. When you restore an earlier SQLite snapshot and existing browser sessions reconnect, clients reconcile local IndexedDB state automatically using the server's monotonic `serverStateAt` watermark (`GET /api/offline/articles` and `/saved`):
+Authenticated browsers cache a bounded private library (`feed-me-maybe-offline`, capped at `150` unread articles, `100` saved articles, `50` history articles, `100` recovery articles, and `8` digests per account) alongside an offline mutation outbox. When you restore an earlier SQLite snapshot and existing browser sessions reconnect, clients reconcile local IndexedDB state automatically using the server's monotonic `serverStateAt` watermark (`GET /api/offline/articles`, batched `POST /api/offline/articles` full-text backfills for `>30 KB` crawled bodies, and `/saved`):
 
 - **Pre-backup articles saved after the backup**: When `serverStateAt` regresses below the browser's recorded watermark (or a queued `save` mutation receives HTTP `404`), the client re-queues `save` mutations for cached bookmarks missing from the restored server state. Because those pre-backup article rows still exist in SQLite, reconnecting replays `POST /api/interactions` and restores `saved = 1` on the server automatically.
 - **Post-backup articles saved after the backup**: Bookmarks and cached full-text HTML bodies for articles ingested after the backup was taken are protected in IndexedDB instead of being evicted by the older server snapshot. They remain readable on `/saved` as local bookmarks while their `save` mutations stay queued in the outbox.
@@ -245,26 +245,188 @@ docker exec -e BACKUP_DB="${BACKUP_DB:-/app/data/feed-me-maybe.db}" feed-me-mayb
   if (!dbPath) {
     throw new Error('BACKUP_DB must be passed into the container (e.g. docker exec -e BACKUP_DB=/app/data/feed-me-maybe.db)');
   }
-  const plain = (value) =>
-    String(value ?? '')
-      .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/gi, '\$1')
-      .replace(/<script\b[\s\S]*?<\/script>/gi, ' ')
-      .replace(/<style\b[\s\S]*?<\/style>/gi, ' ')
-      .replace(/<!--[\s\S]*?-->/g, ' ')
-      .replace(/<\?[\s\S]*?\?>/g, ' ')
-      .replace(/<\/?[a-z!][^>]*>/gi, ' ')
-      .replace(/&(amp|apos|gt|lt|nbsp|quot|#39|#160|#xa0|#60|#x3c|#62|#x3e);/gi, (m) => {
-        const lower = m.toLowerCase();
-        if (lower === '&amp;') return '&';
-        if (lower === '&lt;' || lower === '&#60;' || lower === '&#x3c;') return '<';
-        if (lower === '&gt;' || lower === '&#62;' || lower === '&#x3e;') return '>';
-        if (lower === '&quot;') return '\"';
-        if (lower === '&apos;' || lower === '&#39;') return \"'\";
-        return ' ';
-      })
-      .replace(/\s+/g, ' ')
-      .trim();
+  const NAMED_HTML_ENTITIES = {
+    amp: '&',
+    apos: \"'\",
+    gt: '>',
+    hellip: '\u2026',
+    ldquo: '\u201c',
+    lsquo: '\u2018',
+    lt: '<',
+    mdash: '\u2014',
+    nbsp: ' ',
+    ndash: '\u2013',
+    quot: '\"',
+    rdquo: '\u201d',
+    rsquo: '\u2019',
+  };
+  const decodeHtmlEntities = (value) => {
+    if (!value.includes('&')) return value;
+    return value.replace(/&(#x?[0-9a-f]+|[a-z]+);/gi, (match, entity) => {
+      const lower = entity.toLowerCase();
+      if (lower in NAMED_HTML_ENTITIES) return NAMED_HTML_ENTITIES[lower];
+      if (lower.startsWith('#x')) {
+        const code = Number.parseInt(lower.slice(2), 16);
+        return Number.isInteger(code) && code > 0 && code <= 0x10ffff
+          ? String.fromCodePoint(code)
+          : match;
+      }
+      if (lower.startsWith('#')) {
+        const code = Number.parseInt(lower.slice(1), 10);
+        return Number.isInteger(code) && code > 0 && code <= 0x10ffff
+          ? String.fromCodePoint(code)
+          : match;
+      }
+      return match;
+    });
+  };
+  const isAsciiAlpha = (c) => (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a);
+  const isTagNameCont = (c) => isAsciiAlpha(c) || (c >= 0x30 && c <= 0x39) || c === 0x2d || c === 0x5f || c === 0x3a;
+  const isAsciiWs = (c) => c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0c || c === 0x0d;
+  const matchesAsciiWord = (src, off, word) => {
+    if (off + word.length > src.length) return false;
+    for (let i = 0; i < word.length; i++) {
+      if ((src.charCodeAt(off + i) | 32) !== word.charCodeAt(i)) return false;
+    }
+    return true;
+  };
+  const findRawTagEnd = (src, from) => {
+    let quote = 0;
+    for (let i = from; i < src.length; i++) {
+      const ch = src.charCodeAt(i);
+      if (quote !== 0) {
+        if (ch === quote) quote = 0;
+        continue;
+      }
+      if (ch === 0x3e) return i;
+      if (ch === 0x22 || ch === 0x27) quote = ch;
+    }
+    return -1;
+  };
+  const isSelfClosingTagEnd = (src, attrStart, tagEnd) => {
+    let pos = tagEnd - 1;
+    while (pos >= attrStart && isAsciiWs(src.charCodeAt(pos))) pos--;
+    return pos >= attrStart && src.charCodeAt(pos) === 0x2f;
+  };
+  const findRawTextCloseEnd = (src, from, tag) => {
+    let pos = from;
+    while (pos < src.length) {
+      const closeIdx = src.indexOf('</', pos);
+      if (closeIdx === -1) return -1;
+      const nameStart = closeIdx + 2;
+      if (!matchesAsciiWord(src, nameStart, tag)) {
+        pos = nameStart;
+        continue;
+      }
+      let after = nameStart + tag.length;
+      while (after < src.length && isAsciiWs(src.charCodeAt(after))) after++;
+      if (after >= src.length) return -1;
+      if (src.charCodeAt(after) === 0x3e) return after + 1;
+      pos = after;
+    }
+    return -1;
+  };
+  const stripHtml = (raw) => {
+    const value = String(raw ?? '');
+    let firstLt = value.indexOf('<');
+    if (firstLt === -1) return decodeHtmlEntities(value).replace(/\s+/g, ' ').trim();
+    const chunks = [];
+    let textStart = 0;
+    let scanPos = firstLt;
+    while (scanPos < value.length) {
+      const lt = firstLt !== -1 ? firstLt : value.indexOf('<', scanPos);
+      firstLt = -1;
+      if (lt === -1 || lt + 1 >= value.length) break;
+      if (value.startsWith('<!--', lt)) {
+        if (lt > textStart) chunks.push(value.slice(textStart, lt));
+        chunks.push(' ');
+        if (value.charCodeAt(lt + 4) === 0x3e) {
+          textStart = lt + 5;
+          scanPos = textStart;
+          continue;
+        }
+        if (value.charCodeAt(lt + 4) === 0x2d && value.charCodeAt(lt + 5) === 0x3e) {
+          textStart = lt + 6;
+          scanPos = textStart;
+          continue;
+        }
+        const commentEnd = value.indexOf('-->', lt + 4);
+        if (commentEnd === -1) {
+          textStart = value.length;
+          break;
+        }
+        textStart = commentEnd + 3;
+        scanPos = textStart;
+        continue;
+      }
+      if (matchesAsciiWord(value, lt + 1, 'script') && !isTagNameCont(value.charCodeAt(lt + 7))) {
+        if (lt > textStart) chunks.push(value.slice(textStart, lt));
+        chunks.push(' ');
+        const tagEnd = findRawTagEnd(value, lt + 7);
+        if (tagEnd === -1) {
+          textStart = value.length;
+          break;
+        }
+        if (isSelfClosingTagEnd(value, lt + 7, tagEnd)) {
+          textStart = tagEnd + 1;
+          scanPos = textStart;
+          continue;
+        }
+        const closeEnd = findRawTextCloseEnd(value, tagEnd + 1, 'script');
+        if (closeEnd === -1) {
+          textStart = value.length;
+          break;
+        }
+        textStart = closeEnd;
+        scanPos = textStart;
+        continue;
+      }
+      if (matchesAsciiWord(value, lt + 1, 'style') && !isTagNameCont(value.charCodeAt(lt + 6))) {
+        if (lt > textStart) chunks.push(value.slice(textStart, lt));
+        chunks.push(' ');
+        const tagEnd = findRawTagEnd(value, lt + 6);
+        if (tagEnd === -1) {
+          textStart = value.length;
+          break;
+        }
+        if (isSelfClosingTagEnd(value, lt + 6, tagEnd)) {
+          textStart = tagEnd + 1;
+          scanPos = textStart;
+          continue;
+        }
+        const closeEnd = findRawTextCloseEnd(value, tagEnd + 1, 'style');
+        if (closeEnd === -1) {
+          textStart = value.length;
+          break;
+        }
+        textStart = closeEnd;
+        scanPos = textStart;
+        continue;
+      }
+      const c1 = value.charCodeAt(lt + 1);
+      const tagNameChar = c1 === 0x2f ? value.charCodeAt(lt + 2) : c1;
+      if (isAsciiAlpha(tagNameChar) || tagNameChar === 0x21) {
+        if (lt > textStart) chunks.push(value.slice(textStart, lt));
+        chunks.push(' ');
+        const tagEnd = findRawTagEnd(value, c1 === 0x2f ? lt + 3 : lt + 2);
+        if (tagEnd === -1) {
+          textStart = value.length;
+          break;
+        }
+        textStart = tagEnd + 1;
+        scanPos = textStart;
+        continue;
+      }
+      scanPos = lt + 1;
+    }
+    if (textStart < value.length) chunks.push(value.slice(textStart));
+    const withoutTags = chunks.length === 1 ? chunks[0] : chunks.join('');
+    return decodeHtmlEntities(withoutTags).replace(/\s+/g, ' ').trim();
+  };
   const db = new Database(dbPath, { readonly: true });
+  db.function('strip_html', { deterministic: true }, (value) =>
+    typeof value === 'string' ? stripHtml(value) : '',
+  );
   try {
     const integrity = db.pragma('integrity_check', { simple: true });
     if (integrity !== 'ok') {
@@ -279,6 +441,9 @@ docker exec -e BACKUP_DB="${BACKUP_DB:-/app/data/feed-me-maybe.db}" feed-me-mayb
         db.prepare('SELECT COUNT(*) AS count FROM ' + table).get().count,
       ]),
     );
+    const activeArticles = db
+      .prepare('SELECT COUNT(*) AS count FROM articles a JOIN feeds f ON f.id = a.feed_id')
+      .get().count;
     const savedArticles = db
       .prepare('SELECT COUNT(*) AS count FROM articles WHERE saved = 1')
       .get().count;
@@ -297,35 +462,36 @@ docker exec -e BACKUP_DB="${BACKUP_DB:-/app/data/feed-me-maybe.db}" feed-me-mayb
         'SELECT COUNT(*) AS count FROM article_search_map m LEFT JOIN articles a ON a.id = m.article_id LEFT JOIN feeds f ON f.id = a.feed_id LEFT JOIN article_search s ON s.rowid = m.fts_rowid WHERE a.id IS NULL OR f.id IS NULL OR s.rowid IS NULL',
       )
       .get().count;
-    if (missingSearch > 0 || orphanSearch > 0 || orphanMap > 0 || counts.articles !== counts.article_search || counts.articles !== counts.article_search_map) {
+    if (missingSearch > 0 || orphanSearch > 0 || orphanMap > 0 || activeArticles !== counts.article_search || activeArticles !== counts.article_search_map) {
       throw new Error(
         'article_search row parity mismatch: ' +
-          JSON.stringify({ articles: counts.articles, article_search_map: counts.article_search_map, article_search: counts.article_search, missingSearch, orphanSearch, orphanMap }),
+          JSON.stringify({ articles: counts.articles, activeArticles, article_search_map: counts.article_search_map, article_search: counts.article_search, missingSearch, orphanSearch, orphanMap }),
       );
     }
-    const suspectRows = db
+    const blankSearch = db
       .prepare(
-        \"SELECT a.id, a.title, a.author, a.summary, a.content, s.title AS s_title, s.author AS s_author, s.summary AS s_summary, s.content AS s_content FROM articles a JOIN feeds f ON f.id = a.feed_id JOIN article_search_map m ON m.article_id = a.id JOIN article_search s ON s.rowid = m.fts_rowid WHERE (TRIM(COALESCE(a.title, '')) != '' AND TRIM(COALESCE(s.title, '')) = '') OR (TRIM(COALESCE(a.author, '')) != '' AND TRIM(COALESCE(s.author, '')) = '') OR (TRIM(COALESCE(a.summary, '')) != '' AND TRIM(COALESCE(s.summary, '')) = '') OR (TRIM(COALESCE(a.content, '')) != '' AND TRIM(COALESCE(s.content, '')) = '')\",
+        \"SELECT COUNT(*) AS count FROM articles a JOIN feeds f ON f.id = a.feed_id JOIN article_search_map m ON m.article_id = a.id JOIN article_search s ON s.rowid = m.fts_rowid WHERE (strip_html(COALESCE(a.title, '')) != '' AND TRIM(COALESCE(s.title, '')) = '') OR (TRIM(COALESCE(a.author, '')) != '' AND TRIM(COALESCE(s.author, '')) = '') OR (strip_html(COALESCE(a.summary, '')) != '' AND TRIM(COALESCE(s.summary, '')) = '') OR (strip_html(COALESCE(a.content, '')) != '' AND TRIM(COALESCE(s.content, '')) = '')\",
       )
-      .all();
-    const blankSearch = suspectRows.filter(
-      (row) =>
-        (String(row.title ?? '').trim() && !String(row.s_title ?? '').trim()) ||
-        (String(row.author ?? '').trim() && !String(row.s_author ?? '').trim()) ||
-        (plain(row.summary) && !String(row.s_summary ?? '').trim()) ||
-        (plain(row.content) && !String(row.s_content ?? '').trim()),
-    );
-    if (blankSearch.length > 0) {
-      throw new Error('article_search contains blank text for non-empty articles: ' + blankSearch.length);
+      .get().count;
+    if (blankSearch > 0) {
+      throw new Error('article_search contains blank text for non-empty articles: ' + blankSearch);
+    }
+    const strippedMismatch = db
+      .prepare(
+        \"SELECT COUNT(*) AS count FROM articles a JOIN feeds f ON f.id = a.feed_id JOIN article_search_map m ON m.article_id = a.id JOIN article_search s ON s.rowid = m.fts_rowid WHERE COALESCE(s.title, '') != strip_html(COALESCE(a.title, '')) OR COALESCE(s.author, '') != COALESCE(a.author, '') OR COALESCE(s.summary, '') != strip_html(COALESCE(a.summary, '')) OR COALESCE(s.content, '') != strip_html(COALESCE(a.content, ''))\",
+      )
+      .get().count;
+    if (strippedMismatch > 0) {
+      throw new Error('article_search stripped text mismatch: ' + strippedMismatch);
     }
     const sampleRows = db
       .prepare(
-        \"SELECT a.title, a.author, a.summary, a.content FROM articles a JOIN feeds f ON f.id = a.feed_id WHERE TRIM(COALESCE(a.title, '') || COALESCE(a.author, '') || COALESCE(a.summary, '') || COALESCE(a.content, '')) != '' LIMIT 25\",
+        \"SELECT a.title, a.author, a.summary, a.content FROM articles a JOIN feeds f ON f.id = a.feed_id WHERE TRIM(strip_html(COALESCE(a.title, '')) || COALESCE(a.author, '') || strip_html(COALESCE(a.summary, '')) || strip_html(COALESCE(a.content, ''))) != '' LIMIT 25\",
       )
       .all();
     let sampleToken = null;
     for (const row of sampleRows) {
-      const text = [row.title, row.author, plain(row.summary), plain(row.content)].join(' ');
+      const text = [stripHtml(row.title), row.author, stripHtml(row.summary), stripHtml(row.content)].join(' ');
       const match = text.match(/[\p{L}\p{N}]+/u);
       if (match) {
         sampleToken = match[0];
@@ -339,7 +505,7 @@ docker exec -e BACKUP_DB="${BACKUP_DB:-/app/data/feed-me-maybe.db}" feed-me-mayb
     if (sampleToken && matchCount < 1) {
       throw new Error('article_search MATCH returned 0 rows for token: ' + sampleToken);
     }
-    console.log({ dbPath, integrity, schemaVersion, ...counts, savedArticles, matchToken: sampleToken, matchCount });
+    console.log({ dbPath, integrity, schemaVersion, ...counts, activeArticles, savedArticles, matchToken: sampleToken, matchCount });
   } finally {
     db.close();
   }
@@ -355,7 +521,7 @@ To inspect cached briefing windows and history snapshots in `app_settings` as we
 docker exec -e BACKUP_DB="${BACKUP_DB:-/app/data/feed-me-maybe.db}" feed-me-maybe node --input-type=module -e "import Database from 'better-sqlite3'; const db = new Database(process.env.BACKUP_DB, { readonly: true }); const rows = db.prepare(\"SELECT key, json_valid(value) AS valid_json, updated_at FROM app_settings WHERE key = 'calm_daily_briefing_history' OR key = 'weekly_digest_cache' OR key LIKE 'weekly_digest_cache:%' ORDER BY key\").all(); console.log(rows); db.close();"
 ```
 
-After restarting the container, sign in from a browser and allow background sync (`GET /api/offline/articles`) to run—or open `/digest` directly—to confirm that IndexedDB `articles`, `savedArticles`, and cached `digests` repopulate from the restored SQLite caches without triggering new AI requests.
+After restarting the container, sign in from a browser and allow background sync (`GET /api/offline/articles`, plus batched `POST /api/offline/articles` full-text body backfills for `>30 KB` crawled articles) to run—or open `/digest` directly—to confirm that IndexedDB `articles`, `savedArticles`, `historyArticles`, `recoveryArticles`, and cached `digests` repopulate from the restored SQLite caches without triggering new AI requests.
 
 > **Warning: External writes require `strip_html`.** Do not `INSERT`, `UPDATE`, or
 > `DELETE` rows in `articles` or `feeds` from standalone `sqlite3` CLI sessions,

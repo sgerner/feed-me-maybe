@@ -1,9 +1,11 @@
+import { extractRedirectTargetUrlFromError } from '#lib/redirect-banner.ts';
 import {
   normalizeFeedInputUrl,
   normalizeFeedSourceUrl,
 } from '#lib/server/source-url.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import { isSameHttpOrigin } from '#lib/server/feed-auth.ts';
+import { validatePublicUrl } from '#lib/server/network.ts';
 import {
   fetchFeed,
   type FeedFormat,
@@ -900,12 +902,25 @@ export type DiscoveredFeedSource =
       fetchResult: FetchResult;
     };
 
+export function extractSuspendedRedirectTargetUrl(
+  lastError: string | null | undefined,
+): string | null {
+  const candidate = extractRedirectTargetUrlFromError(lastError);
+  if (!candidate) return null;
+  try {
+    return normalizeFeedUrl(validatePublicUrl(candidate).href);
+  } catch {
+    return null;
+  }
+}
+
 export async function discoverAndValidateFeedSource(input: {
   url: string;
   proxyBaseUrl?: string;
   requestedUseProxy?: boolean;
   allowProxyFallback?: boolean;
   discover?: boolean;
+  authorizeCrossOriginRedirect?: boolean;
   authorization?: string;
   cookie?: string;
   userAgent?: string;
@@ -916,6 +931,7 @@ export async function discoverAndValidateFeedSource(input: {
     requestedUseProxy = false,
     allowProxyFallback = true,
     discover = true,
+    authorizeCrossOriginRedirect = false,
     authorization,
     cookie,
     userAgent,
@@ -1019,6 +1035,42 @@ export async function discoverAndValidateFeedSource(input: {
       autoEnabledProxy = true;
     }
   }
+  let authorizedCrossOriginTarget = false;
+  if (
+    authorizeCrossOriginRedirect &&
+    hasSensitiveAuthHeaders &&
+    !overallDeadline.aborted &&
+    !result.success &&
+    result.permanentRedirect === true &&
+    result.subscriptionUrl &&
+    !isSameHttpOrigin(result.subscriptionUrl, url) &&
+    (result.httpStatus === 401 || result.httpStatus === 403)
+  ) {
+    let directTargetUrl: string | null;
+    try {
+      directTargetUrl = normalizeFeedUrl(
+        validatePublicUrl(result.subscriptionUrl).href,
+      );
+    } catch {
+      directTargetUrl = null;
+    }
+    if (directTargetUrl) {
+      const directResult = await fetchFeed(directTargetUrl, {
+        discover,
+        proxyBaseUrl: undefined,
+        deadline: overallDeadline,
+        ...authFetchOptions,
+      });
+      result = {
+        ...directResult,
+        permanentRedirect: true,
+        subscriptionUrl: directResult.subscriptionUrl || directTargetUrl,
+      };
+      if (directResult.success) {
+        authorizedCrossOriginTarget = true;
+      }
+    }
+  }
   if (!result.success || !result.subscriptionUrl) {
     const crossOriginAuthRedirectTarget =
       hasSensitiveAuthHeaders &&
@@ -1100,7 +1152,8 @@ export async function discoverAndValidateFeedSource(input: {
         fetchResult: result,
         usedSensitiveAuthHeaders: Boolean(
           hasSensitiveAuthHeaders &&
-          isSameHttpOrigin(normalizedCandidateUrl, url),
+          (authorizedCrossOriginTarget ||
+            isSameHttpOrigin(normalizedCandidateUrl, url)),
         ),
       },
     ];

@@ -1044,6 +1044,9 @@
       feed_site_url: article.feed_site_url,
       feed_category: article.feed_category,
       feed_open_mode: article.feed_open_mode,
+      ...(article.feed_enabled !== undefined
+        ? { feed_enabled: article.feed_enabled }
+        : {}),
       read: state.read,
       read_at: state.read
         ? (state.readAt ??
@@ -3448,9 +3451,9 @@
                 disliked = state.thumbsDown;
               }
             }
-            void cacheReaderState(state, targetArticleId, optimisticSnapshot);
+            await cacheReaderState(state, targetArticleId, optimisticSnapshot);
           } else if (result.mode === 'offline') {
-            void cacheReaderState(
+            await cacheReaderState(
               {
                 read: prevRead,
                 saved: optimistic.saved,
@@ -3758,7 +3761,7 @@
               explicitlyHidden = finalExplicitlyHidden;
               hideReason = finalHideReason;
             }
-            void cacheReaderState(
+            await cacheReaderState(
               {
                 read: finalRead,
                 saved: result.after ? result.after.saved : snapSaved,
@@ -3777,7 +3780,7 @@
               optimisticSnapshot,
             );
           } else if (result.mode === 'offline') {
-            void cacheReaderState(
+            await cacheReaderState(
               {
                 read: nextRead,
                 saved: snapSaved,

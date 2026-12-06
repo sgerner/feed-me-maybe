@@ -284,12 +284,27 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
     await flushRankingRefreshQueue(10);
     await runDueJobs();
 
-    // Only the unanalyzed hide_on_open article invoked LLM; zero paid ranking calls ran
-    expect(llmPrompts).toHaveLength(1);
+    // Both upgraded hide_on_open articles refreshed AI summaries on full text; zero paid ranking calls ran
+    expect(llmPrompts).toHaveLength(2);
     expect(llmPrompts[0]).toContain('reduces tail latency by 38 percent');
     expect(llmPrompts[0]).not.toContain('__pwned');
+    expect(llmPrompts[1]).toContain('reduces tail latency by 38 percent');
+    expect(llmPrompts[1]).not.toContain('__pwned');
     expect(jevCalls).toBe(0);
 
+    expect(
+      db
+        .prepare(
+          'SELECT summary, topics, analysis_status, processed_at IS NOT NULL AS settled FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('art-hoo-ready'),
+    ).toEqual({
+      summary:
+        'Grounded full-text summary: Linux scheduler patch cuts database tail latency by 38%.',
+      topics: '["linux","databases","performance"]',
+      analysis_status: 'ready',
+      settled: 1,
+    });
     expect(
       db
         .prepare(

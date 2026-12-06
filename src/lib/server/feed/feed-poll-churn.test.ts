@@ -656,7 +656,7 @@ describe('end-to-end feed poll, crawl, and prompt equivalence billing guardrails
       };
     };
 
-    // 1. Already-ready hide_on_open article (#219/#221) preserves ready AI metadata and combined_score with 0 extra LLM/SystemOne calls
+    // 1. Already-ready hide_on_open teaser upgraded on open preserves last-good summary and combined_score until 1 interactive LLM refresh completes with 0 SystemOne calls
     expect(readyHideOpenPage.article.read).toBe(1);
     expect(readyHideOpenPage.article.hidden).toBe(1);
     expect(readyHideOpenPage.article.ai_summary).toBe(
@@ -671,7 +671,7 @@ describe('end-to-end feed poll, crawl, and prompt equivalence billing guardrails
         .get(hideOpenId),
     ).toEqual({
       analysis_status: 'ready',
-      hasProcessedAt: 1,
+      hasProcessedAt: 0,
     });
     await runDueJobs({ now: (cursorNow += 20_000), maxJobs: 20 });
     enqueueAiBackfill({ now: (cursorNow += 5_000) });
@@ -686,7 +686,10 @@ describe('end-to-end feed poll, crawl, and prompt equivalence billing guardrails
       analysis_status: 'ready',
       hasProcessedAt: 1,
     });
-    expect(llmCalls).toHaveLength(5);
+    expect(llmCalls).toHaveLength(6);
+    expect(llmCalls[5]?.prompt).toContain(
+      'Complete full-text publisher investigation loaded interactively on reader open',
+    );
     expect(systemOneCalls).toHaveLength(3);
 
     // 2. Unanalyzed hide_on_open teaser opened in reader runs initial full-text AI enrichment with 0 SystemOne calls
@@ -707,9 +710,9 @@ describe('end-to-end feed poll, crawl, and prompt equivalence billing guardrails
     expect(unanalyzedPage.article.ai_summary).toBeNull();
 
     await runDueJobs({ now: (cursorNow += 20_000), maxJobs: 20 });
-    expect(llmCalls).toHaveLength(6);
+    expect(llmCalls).toHaveLength(7);
     expect(systemOneCalls).toHaveLength(3);
-    expect(llmCalls[5]?.prompt).toContain(
+    expect(llmCalls[6]?.prompt).toContain(
       'Complete full-text publisher investigation loaded interactively on reader open',
     );
     expect(
@@ -770,7 +773,7 @@ describe('end-to-end feed poll, crawl, and prompt equivalence billing guardrails
     });
 
     await runDueJobs({ now: cursorNow + 20_000, maxJobs: 20 });
-    expect(llmCalls).toHaveLength(7);
+    expect(llmCalls).toHaveLength(8);
     expect(systemOneCalls).toHaveLength(3);
     expect(
       db

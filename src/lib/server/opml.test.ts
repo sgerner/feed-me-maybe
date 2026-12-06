@@ -1965,20 +1965,21 @@ describe('parseOpml', () => {
     );
     expect(stored.user_agent).toBe('FreshRSS-Compat/1.2');
 
-    // Export writes non-secret fmmUserAgent and omits all usernames, passwords, and cookies
+    // Export writes non-secret fmmUserAgent and fmmAuthUsername while omitting all passwords and cookies
     const exported = exportOpml();
     expect(exported).toContain(
       'xmlUrl="https://private-opml.example/feed.xml"',
     );
     expect(exported).toContain('fmmUserAgent="FreshRSS-Compat/1.2"');
-    expect(exported).not.toContain('member@site.test');
+    expect(exported).toContain('fmmAuthUsername="member@site.test"');
+    expect(exported).not.toContain('member@site.test@');
     expect(exported).not.toContain('member%40site.test');
     expect(exported).not.toContain('s3cr3t');
     expect(exported).not.toContain('cookie-secret-123');
     expect(exported).not.toContain('CURLOPT_COOKIE');
     expect(exported).not.toContain('v1:');
 
-    // Re-importing exported OPML preserves fmmUserAgent without secrets
+    // Re-importing exported OPML preserves fmmUserAgent and fmmAuthUsername without secrets
     db.prepare('DELETE FROM feeds WHERE url = ?').run(
       'https://private-opml.example/feed.xml',
     );
@@ -1990,7 +1991,7 @@ describe('parseOpml', () => {
         )
         .get('https://private-opml.example/feed.xml'),
     ).toEqual({
-      auth_username: '',
+      auth_username: 'member@site.test',
       auth_password: '',
       cookie_header: '',
       user_agent: 'FreshRSS-Compat/1.2',
@@ -2072,23 +2073,24 @@ describe('parseOpml', () => {
     expect(xml).toContain('xmlUrl="https://old.reddit.com/r/privatesub"');
     expect(xml).toContain('fmmUserAgent="VaultAgent/1.0"');
     expect(xml).toContain('fmmUserAgent="RedditCustomUA/2.0"');
+    expect(xml).toContain('fmmAuthUsername="explicit-vault-user"');
+    expect(xml).toContain('fmmAuthUsername="raw-title-user"');
+    expect(xml).toContain('fmmAuthUsername="reddit-api-user"');
 
     for (const forbidden of [
       'legacy-user',
       'legacy-pass',
       'site-user',
       'site-pass',
-      'title-user',
+      'https://title-user',
+      'title-user:',
       'title-pass',
-      'raw-title-user',
       'raw-title-password',
       'raw-title-cookie',
-      'explicit-vault-user',
       'explicit-vault-password',
       'ultra-secret-cookie',
       'reddit-user',
       'reddit-pass',
-      'reddit-api-user',
       'reddit-api-pass',
       'secret-reddit-cookie',
       'CURLOPT_COOKIE',
@@ -2181,9 +2183,13 @@ describe('parseOpml', () => {
     expect(reExported).toContain(
       'text="https://imported.example.com/custom.xml"',
     );
-    expect(reExported).not.toContain('outline-user');
+    expect(reExported).toContain('fmmAuthUsername="outline-user"');
+    expect(reExported).toContain('fmmAuthUsername="custom-user"');
+    expect(reExported).not.toContain('outline-user:');
+    expect(reExported).not.toContain('outline-user@');
     expect(reExported).not.toContain('outline-pass');
-    expect(reExported).not.toContain('custom-user');
+    expect(reExported).not.toContain('custom-user:');
+    expect(reExported).not.toContain('custom-user@');
     expect(reExported).not.toContain('custom-pass');
   });
 
@@ -2692,10 +2698,14 @@ describe('parseOpml', () => {
         expect(consoleText).not.toContain(secretValue);
       }
 
-      // Usernames and v1: ciphertexts must also never appear in labels, OPML exports, import summaries, fetch logs, error logs, or console output
+      // v1: ciphertexts must never appear anywhere, and usernames must never appear in summaries, URLs, fetch logs, error logs, or console output (exported OPML uses fmmAuthUsername)
+      expect(exportedOpmlText).not.toContain('v1:');
+      expect(exportedOpmlText).toContain(`fmmAuthUsername="${newUser}"`);
+      expect(exportedOpmlText).toContain(`fmmAuthUsername="${updateUser}"`);
+      expect(exportedOpmlText).not.toContain(`${newUser}@`);
+      expect(exportedOpmlText).not.toContain(`${updateUser}@`);
       for (const userOrCipher of [newUser, updateUser, 'v1:']) {
         expect(importSummaryText).not.toContain(userOrCipher);
-        expect(exportedOpmlText).not.toContain(userOrCipher);
         expect(fetchLogsText).not.toContain(userOrCipher);
         expect(feedErrorsText).not.toContain(userOrCipher);
         expect(appErrorLogsText).not.toContain(userOrCipher);
@@ -3088,7 +3098,7 @@ describe('parseOpml', () => {
         .get(),
     ).toBe(1);
 
-    // 2. Explicit fmmEnabled="true" clears suspension on an enabled=1 suspended feed, whereas flat OPML without fmmEnabled preserves suspension
+    // 2. Flat OPML and fmmEnabled="true" on an already enabled=1 suspended feed preserve suspension, whereas explicit fmmSuspendedReason="" clears suspension
     db.prepare(
       "DELETE FROM jobs WHERE json_extract(payload, '$.feedId') = 'migrated-feed-1'",
     ).run();
@@ -3127,11 +3137,36 @@ describe('parseOpml', () => {
         .get(),
     ).toBe('error_limit');
 
-    const explicitResumeOpml = `<?xml version="1.0" encoding="UTF-8"?>
+    const alreadyEnabledOpml = `<?xml version="1.0" encoding="UTF-8"?>
 <opml version="2.0">
   <body>
     <outline text="MigratedFolder">
       <outline text="Updated Via Legacy URL" xmlUrl="https://new-canonical.example/feed.xml" fmmEnabled="true" />
+    </outline>
+  </body>
+</opml>`;
+    expect(importOpml(alreadyEnabledOpml)).toEqual({
+      imported: 0,
+      added: 0,
+      updated: 0,
+      unchanged: 1,
+      errors: [],
+      updatedFeeds: [],
+    });
+    expect(
+      db
+        .prepare(
+          "SELECT poll_suspended_reason FROM feeds WHERE id = 'migrated-feed-1'",
+        )
+        .pluck()
+        .get(),
+    ).toBe('error_limit');
+
+    const explicitResumeOpml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline text="MigratedFolder">
+      <outline text="Updated Via Legacy URL" xmlUrl="https://new-canonical.example/feed.xml" fmmEnabled="true" fmmSuspendedReason="" />
     </outline>
   </body>
 </opml>`;
@@ -3222,7 +3257,7 @@ describe('parseOpml', () => {
     ).toBe(0);
 
     // 4. Embedded URL credentials are redacted in redactUrlCredentials, exportOpml, and importOpml error strings
-    const credPair = ['member', 's3cr3t-tok'].join(':');
+    const credPair = ['urlonly-member', 's3cr3t-tok'].join(':');
     const credFeedUrl = `https://${credPair}@private-opml.example/feed.xml`;
     const credSiteUrl = `https://${credPair}@private-opml.example/`;
 
@@ -3239,7 +3274,7 @@ describe('parseOpml', () => {
       'xmlUrl="https://private-opml.example/feed.xml"',
     );
     expect(exported).toContain('htmlUrl="https://private-opml.example/"');
-    expect(exported).not.toContain('member');
+    expect(exported).not.toContain('urlonly-member');
     expect(exported).not.toContain('s3cr3t-tok');
 
     const credentialImport = importOpml(
@@ -3473,11 +3508,11 @@ describe('parseOpml', () => {
         .get(),
     ).toBe(1);
 
-    // 2. Explicit fmmEnabled="true" on a suspended feed clears poll_suspended_reason and queues forced feed_fetch
+    // 2. Explicit fmmSuspendedReason="" on an enabled=1 suspended feed clears poll_suspended_reason and queues forced feed_fetch
     vi.mocked(wakePoller).mockClear();
     const resumeSuspended = importOpml(
       `<opml version="1.0"><body>
-        <outline text="Migrated Miniflux Feed" xmlUrl="https://canonical.example/feed.xml" fmmEnabled="true"/>
+        <outline text="Migrated Miniflux Feed" xmlUrl="https://canonical.example/feed.xml" fmmEnabled="true" fmmSuspendedReason=""/>
       </body></opml>`,
     );
     expect(resumeSuspended.updated).toBe(1);
@@ -3527,5 +3562,177 @@ describe('parseOpml', () => {
     ).toEqual({
       remove_selector: '.cookie-banner, #promo',
     });
+  });
+
+  it('round-trips unmodified exportOpml keeping gone_410 and auth_redirect feeds suspended with 0 forced feed_fetch jobs while preserving fmmRedirectedFromUrl and fmmAuthUsername', async () => {
+    const { protectFeedSecret } = await import('./feed-auth');
+    const db = getDb();
+    const now = Date.now();
+    const legacyRedirectCreds = ['legacy-redir-user', 'legacy-redir-pass'].join(
+      ':',
+    );
+
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, redirected_from_url, title, category, enabled,
+        poll_suspended_reason, last_http_status, error_count, last_error, last_fetch_status,
+        auth_username, auth_password, cookie_header, created_at, updated_at
+      ) VALUES
+        (?, ?, ?, ?, 'Retired', 1, 'gone_410', 410, 1, 'HTTP 410 Gone', 'error', '', '', '', ?, ?),
+        (?, ?, ?, ?, 'Members', 1, 'auth_redirect', 401, 1, 'Cross-origin permanent redirect to https://auth-new.example/feed.xml paused to protect stored credentials.', 'error', ?, ?, ?, ?, ?)`,
+    ).run(
+      'rt-gone-410',
+      'https://retired-410.example/feed.xml',
+      `https://${legacyRedirectCreds}@retired-old.example/rss.xml`,
+      'Retired 410 Feed',
+      now,
+      now,
+      'rt-auth-redirect',
+      'https://auth-current.example/rss.xml',
+      'https://auth-legacy.example/rss.xml',
+      'Members Redirected Feed',
+      'subscriber@members.example',
+      protectFeedSecret('roundtrip-secret-password'),
+      protectFeedSecret('session=roundtrip-secret-cookie'),
+      now,
+      now,
+    );
+
+    db.prepare(
+      "DELETE FROM jobs WHERE type = 'feed_fetch' AND json_extract(payload, '$.feedId') IN ('rt-gone-410', 'rt-auth-redirect')",
+    ).run();
+
+    const exportedXml = exportOpml();
+    expect(exportedXml).toContain('fmmSuspendedReason="gone_410"');
+    expect(exportedXml).toContain('fmmSuspendedReason="auth_redirect"');
+    expect(exportedXml).toContain(
+      'fmmRedirectedFromUrl="https://retired-old.example/rss.xml"',
+    );
+    expect(exportedXml).toContain(
+      'fmmRedirectedFromUrl="https://auth-legacy.example/rss.xml"',
+    );
+    expect(exportedXml).toContain(
+      'fmmAuthUsername="subscriber@members.example"',
+    );
+    for (const secret of [
+      'legacy-redir-user',
+      'legacy-redir-pass',
+      'roundtrip-secret-password',
+      'roundtrip-secret-cookie',
+      'v1:',
+    ]) {
+      expect(exportedXml).not.toContain(secret);
+    }
+
+    const parsedOutlines = parseOpml(exportedXml);
+    const parsedGone = parsedOutlines.find(
+      (item) => item.xmlUrl === 'https://retired-410.example/feed.xml',
+    );
+    const parsedAuth = parsedOutlines.find(
+      (item) => item.xmlUrl === 'https://auth-current.example/rss.xml',
+    );
+    expect(parsedGone).toMatchObject({
+      fmmEnabled: 'true',
+      fmmSuspendedReason: 'gone_410',
+      fmmRedirectedFromUrl: 'https://retired-old.example/rss.xml',
+    });
+    expect(parsedAuth).toMatchObject({
+      fmmEnabled: 'true',
+      fmmSuspendedReason: 'auth_redirect',
+      fmmRedirectedFromUrl: 'https://auth-legacy.example/rss.xml',
+      fmmAuthUsername: 'subscriber@members.example',
+    });
+
+    // 1. Re-importing unmodified exportOpml over existing rows keeps both feeds suspended with 0 forced feed_fetch jobs
+    const inPlaceSummary = importOpml(exportedXml);
+    expect(inPlaceSummary.errors).toEqual([]);
+    expect(
+      db
+        .prepare(
+          'SELECT id, enabled, poll_suspended_reason, redirected_from_url, auth_username FROM feeds WHERE id IN (?, ?) ORDER BY id',
+        )
+        .all('rt-auth-redirect', 'rt-gone-410'),
+    ).toEqual([
+      {
+        id: 'rt-auth-redirect',
+        enabled: 1,
+        poll_suspended_reason: 'auth_redirect',
+        redirected_from_url: 'https://auth-legacy.example/rss.xml',
+        auth_username: 'subscriber@members.example',
+      },
+      {
+        id: 'rt-gone-410',
+        enabled: 1,
+        poll_suspended_reason: 'gone_410',
+        redirected_from_url: 'https://retired-old.example/rss.xml',
+        auth_username: '',
+      },
+    ]);
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE type = 'feed_fetch' AND status = 'queued' AND json_extract(payload, '$.feedId') IN ('rt-gone-410', 'rt-auth-redirect')",
+        )
+        .pluck()
+        .get(),
+    ).toBe(0);
+
+    // 2. Deleting both feeds and importing unmodified exportOpml restores suspension, redirect history, and username with 0 forced feed_fetch jobs
+    db.prepare('DELETE FROM feeds WHERE id IN (?, ?)').run(
+      'rt-gone-410',
+      'rt-auth-redirect',
+    );
+    vi.mocked(wakePoller).mockClear();
+    const freshImportSummary = importOpml(exportedXml);
+    expect(freshImportSummary.errors).toEqual([]);
+    expect(freshImportSummary.added).toBe(2);
+
+    const restoredRows = db
+      .prepare(
+        'SELECT id, url, enabled, poll_suspended_reason, redirected_from_url, auth_username, auth_password, cookie_header FROM feeds WHERE url IN (?, ?) ORDER BY url',
+      )
+      .all(
+        'https://auth-current.example/rss.xml',
+        'https://retired-410.example/feed.xml',
+      ) as Array<{
+      id: string;
+      url: string;
+      enabled: number;
+      poll_suspended_reason: string | null;
+      redirected_from_url: string | null;
+      auth_username: string;
+      auth_password: string;
+      cookie_header: string;
+    }>;
+    expect(restoredRows).toMatchObject([
+      {
+        url: 'https://auth-current.example/rss.xml',
+        enabled: 1,
+        poll_suspended_reason: 'auth_redirect',
+        redirected_from_url: 'https://auth-legacy.example/rss.xml',
+        auth_username: 'subscriber@members.example',
+        auth_password: '',
+        cookie_header: '',
+      },
+      {
+        url: 'https://retired-410.example/feed.xml',
+        enabled: 1,
+        poll_suspended_reason: 'gone_410',
+        redirected_from_url: 'https://retired-old.example/rss.xml',
+        auth_username: '',
+        auth_password: '',
+        cookie_header: '',
+      },
+    ]);
+    const restoredIds = restoredRows.map((row) => row.id);
+    expect(
+      db
+        .prepare(
+          `SELECT COUNT(*) FROM jobs WHERE type = 'feed_fetch' AND status = 'queued' AND json_extract(payload, '$.feedId') IN (?, ?)`,
+        )
+        .pluck()
+        .get(restoredIds[0], restoredIds[1]),
+    ).toBe(0);
+    expect(wakePoller).not.toHaveBeenCalled();
   });
 });
