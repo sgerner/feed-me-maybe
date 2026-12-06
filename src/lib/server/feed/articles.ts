@@ -17,7 +17,7 @@ import {
 } from '#lib/server/state-revision.ts';
 
 export const HIDDEN_FEED_CONTENT_LIMIT = 30;
-export const DEFAULT_FEED_PAGE_LIMIT = 25;
+const DEFAULT_FEED_PAGE_LIMIT = 25;
 
 export type FeedArticleRow = {
   id: string;
@@ -127,17 +127,6 @@ export function buildAutoHiddenFeedQuery(
     ORDER BY ${effectiveTimestampExpression('a')} DESC, a.fetched_at DESC
     LIMIT ?
   `;
-}
-
-export function buildFeedOrderByClause(
-  sort: ArticleSort,
-  alias = 'a',
-  referenceTimeMs?: number,
-): string {
-  if (sort === 'newest' || sort === 'oldest') {
-    return chronologicalOrderByClause(sort, alias);
-  }
-  return `${rankingOrderExpression(alias, referenceTimeMs)} DESC, ${chronologicalOrderByClause('newest', alias)}`;
 }
 
 export function getFeedArticles(

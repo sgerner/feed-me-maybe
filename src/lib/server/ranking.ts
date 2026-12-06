@@ -105,7 +105,7 @@ export function diversifiedOrderByClause(alias?: string): string {
   return `${diversifiedScoreExpression(alias)} DESC, ${chronologicalOrderByClause('newest', alias ?? '')}`;
 }
 
-export type SnapshotWatermarks = {
+type SnapshotWatermarks = {
   ashId?: number;
   uiId?: number;
   revisionChanged?: boolean;
@@ -248,7 +248,7 @@ export function decodeArticleCursor(
   };
 }
 
-export function buildSnapshotUnreadClause(
+function buildSnapshotUnreadClause(
   alias: string,
   snapshotAt: number,
   watermarks?: SnapshotWatermarks,
@@ -372,7 +372,7 @@ export function buildSnapshotUnreadClause(
   };
 }
 
-export function buildSnapshotVisibleClause(
+function buildSnapshotVisibleClause(
   alias: string,
   snapshotAt: number,
   watermarks?: SnapshotWatermarks,
@@ -693,7 +693,7 @@ export function buildFeedDiversityCte(
     )`;
 }
 
-export type GlobalStreamFilterOptions = {
+type GlobalStreamFilterOptions = {
   category?: string | null;
   unreadOnly?: boolean;
   unreadSnapshotAt?: number;
@@ -798,7 +798,7 @@ const ARTICLE_COLUMNS = `
   f.title as feed_title, f.category as feed_category, f.url as feed_url, f.open_mode as feed_open_mode
 `;
 
-export type GlobalArticlePageOptions = {
+type GlobalArticlePageOptions = {
   category?: string | null;
   feedId?: string | null;
   unreadOnly?: boolean;
@@ -811,7 +811,7 @@ export type GlobalArticlePageOptions = {
   excludeIds?: readonly string[];
 };
 
-export type GlobalArticlePageResult<T = Record<string, unknown>> = {
+type GlobalArticlePageResult<T = Record<string, unknown>> = {
   articles: T[];
   hasMore: boolean;
   nextCursor: string | null;
@@ -1155,68 +1155,6 @@ export function queryGlobalArticlePage<
     snapshotAt,
     snapshotRevision,
   };
-}
-
-/**
- * Read a page from the globally ranked article list, projecting only rank
- * inputs into the window and fetching display fields for selected rows.
- */
-export function queryGlobalArticleRanking(
-  db: Database.Database,
-  whereClause: string,
-  whereParams: unknown[],
-  limit: number,
-  offset = 0,
-  sort: ArticleSort = 'ranked',
-  options?: {
-    cursor?: string | ArticleCursor;
-    snapshotAt?: number;
-    unreadOnly?: boolean;
-    excludeIds?: readonly string[];
-  },
-): unknown[] {
-  const decodedCursor =
-    typeof options?.cursor === 'string'
-      ? decodeArticleCursor(options.cursor, sort)
-      : options?.cursor;
-  if (decodedCursor && decodedCursor.sort !== sort) {
-    throw new ArticleCursorError('Cursor sort does not match requested sort');
-  }
-  const referenceTimeMs = decodedCursor?.snapshotAt ?? options?.snapshotAt;
-  const unreadOnly = Boolean(options?.unreadOnly);
-
-  let partitionReadExpr = 'a.read';
-  let partitionParams: unknown[] = [];
-  let preWindowWhere = whereClause;
-  let preWindowParams = [...whereParams];
-
-  if (sort === 'ranked' && referenceTimeMs !== undefined) {
-    const snapshotUnread = buildSnapshotUnreadClause('a', referenceTimeMs);
-    if (unreadOnly) {
-      preWindowWhere = `(${whereClause}) AND ${snapshotUnread.sql}`;
-      preWindowParams = [...whereParams, ...snapshotUnread.params];
-      partitionReadExpr = '0';
-    } else {
-      partitionReadExpr = `CASE WHEN ${snapshotUnread.sql} THEN 0 ELSE 1 END`;
-      partitionParams = [...snapshotUnread.params];
-    }
-  }
-
-  const rows = executeGlobalArticleQuery(db, {
-    preWindowWhere,
-    preWindowParams,
-    partitionReadExpr,
-    partitionParams,
-    postWindowUnreadOnly: unreadOnly,
-    sort,
-    referenceTimeMs,
-    decodedCursor,
-    excludeIds: options?.excludeIds,
-    limit,
-    offset,
-  });
-
-  return rows.map((row) => stripCursorColumns(row));
 }
 
 /**
