@@ -232,6 +232,67 @@ describe('sidebar-state utilities', () => {
     ).toBeNull();
   });
 
+  it('toggles /search between is:unread and all while preserving effective sort and keeping explicit state filters intact', () => {
+    expect(
+      getUnreadToggleHref(
+        new URL('http://localhost/search?q=quantum+is%3Aunread&sort=relevance'),
+      ),
+    ).toBe('/search?q=quantum&sort=relevance');
+
+    expect(
+      getUnreadToggleHref(
+        new URL('http://localhost/search?q=quantum&sort=recent'),
+      ),
+    ).toBe('/search?q=quantum+is%3Aunread&sort=recent');
+
+    expect(
+      getUnreadToggleHref(new URL('http://localhost/search?q=quantum')),
+    ).toBe('/search?q=quantum+is%3Aunread&sort=relevance');
+
+    expect(
+      getUnreadToggleHref(
+        new URL(
+          'http://localhost/search?q=category%3A%22AI%22+is%3Aunread&sort=recent',
+        ),
+      ),
+    ).toBe('/search?q=category%3A%22AI%22&sort=recent');
+
+    expect(
+      getUnreadToggleHref(
+        new URL('http://localhost/search?q=quantum+-is%3Aread&sort=relevance'),
+      ),
+    ).toBe('/search?q=quantum&sort=relevance');
+
+    // Empty queries and bare state-only queries stay intact
+    expect(getUnreadToggleHref(new URL('http://localhost/search'))).toBeNull();
+    expect(
+      getUnreadToggleHref(new URL('http://localhost/search?q=%20%20')),
+    ).toBeNull();
+    expect(
+      getUnreadToggleHref(new URL('http://localhost/search?q=is%3Aunread')),
+    ).toBeNull();
+    expect(
+      getUnreadToggleHref(new URL('http://localhost/search?q=-is%3Ahidden')),
+    ).toBeNull();
+
+    // Explicit non-unread state filters and invalid state tokens return null
+    for (const query of [
+      'quantum is:saved',
+      'is:saved',
+      'quantum is:hidden',
+      'quantum is:rejected',
+      'quantum is:read',
+      'quantum -is:unread',
+      'quantum NOT is:unread',
+      'quantum is:invalid',
+    ]) {
+      const url = new URL('http://localhost/search');
+      url.searchParams.set('q', query);
+      url.searchParams.set('sort', 'relevance');
+      expect(getUnreadToggleHref(url)).toBeNull();
+    }
+  });
+
   it('scopes Search unread links to active category with valid search query syntax', () => {
     expect(buildCategorySearchUnreadHref('')).toBe('/search?q=is%3Aunread');
 

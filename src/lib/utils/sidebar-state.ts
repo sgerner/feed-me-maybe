@@ -1,5 +1,11 @@
 import { normalizeCategory } from '#lib/category.ts';
-import { renameCategoryInSearchQuery } from '#lib/search-query.ts';
+import {
+  buildSearchQuery,
+  renameCategoryInSearchQuery,
+  resolveEffectiveSearchSort,
+  splitSearchStateFilters,
+  stripSearchStateFilters,
+} from '#lib/search-query.ts';
 
 export type ArticleStreamSort = 'ranked' | 'newest' | 'oldest';
 
@@ -371,6 +377,31 @@ export function getUnreadToggleHref(url: UrlLike): string | null {
     }
     next.searchParams.delete('page');
     return `${next.pathname}${next.search}`;
+  }
+
+  if (url.pathname === '/search') {
+    const rawQuery = (url.searchParams.get('q') ?? '').trim();
+    if (!rawQuery || !stripSearchStateFilters(rawQuery)) return null;
+
+    const split = splitSearchStateFilters(rawQuery);
+    if (
+      !split.valid ||
+      (split.activeFilter !== 'unread' && split.activeFilter !== 'all')
+    ) {
+      return null;
+    }
+
+    const nextFilter = split.activeFilter === 'unread' ? 'all' : 'unread';
+    const nextQuery = buildSearchQuery(rawQuery, nextFilter);
+    if (!nextQuery) return null;
+
+    const params = new URLSearchParams();
+    params.set('q', nextQuery);
+    params.set(
+      'sort',
+      resolveEffectiveSearchSort(nextQuery, url.searchParams.get('sort')),
+    );
+    return `/search?${params.toString()}`;
   }
 
   return null;
