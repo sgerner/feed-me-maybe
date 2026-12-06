@@ -87,6 +87,58 @@ describe('article-links', () => {
         comments_url: 'https://news.ycombinator.com/item?id=100',
       }),
     ).toBe('');
+
+    expect(
+      isRedditCommentsPermalink('https://www.reddit.com/user/carol/comments/'),
+    ).toBe(false);
+  });
+
+  it('derives parent-thread /comments/ URLs for Reddit comment items while keeping publisher URL on the specific reply', () => {
+    const commentWithParentThread = {
+      url: 'https://www.reddit.com/r/rust/comments/p200/borrowing_lifetimes/com201/',
+      external_url: '',
+      comments_url:
+        'https://www.reddit.com/r/rust/comments/p200/borrowing_lifetimes/',
+    };
+    expect(resolveArticlePrimaryExternalUrl(commentWithParentThread)).toBe(
+      'https://www.reddit.com/r/rust/comments/p200/borrowing_lifetimes/com201/',
+    );
+    expect(resolveArticleDiscussionUrl(commentWithParentThread)).toBe(
+      'https://www.reddit.com/r/rust/comments/p200/borrowing_lifetimes/',
+    );
+    expect(resolveRedditThreadPermalink(commentWithParentThread)).toBe(
+      'https://www.reddit.com/r/rust/comments/p200/borrowing_lifetimes/',
+    );
+
+    const legacyCommentWithoutCommentsUrl = {
+      url: 'https://www.reddit.com/r/rust/comments/p200/borrowing_lifetimes/com201/?context=3',
+      external_url: '',
+      comments_url: '',
+    };
+    expect(
+      resolveArticlePrimaryExternalUrl(legacyCommentWithoutCommentsUrl),
+    ).toBe(
+      'https://www.reddit.com/r/rust/comments/p200/borrowing_lifetimes/com201/?context=3',
+    );
+    expect(resolveArticleDiscussionUrl(legacyCommentWithoutCommentsUrl)).toBe(
+      'https://www.reddit.com/r/rust/comments/p200/borrowing_lifetimes/',
+    );
+    expect(resolveRedditThreadPermalink(legacyCommentWithoutCommentsUrl)).toBe(
+      'https://www.reddit.com/r/rust/comments/p200/borrowing_lifetimes/',
+    );
+
+    const legacyCommentWithReplyInCommentsUrl = {
+      url: 'https://www.reddit.com/r/rust/comments/p200/borrowing_lifetimes/com201/',
+      external_url: '',
+      comments_url:
+        'https://www.reddit.com/r/rust/comments/p200/borrowing_lifetimes/com201/',
+    };
+    expect(
+      resolveArticleDiscussionUrl(legacyCommentWithReplyInCommentsUrl),
+    ).toBe('https://www.reddit.com/r/rust/comments/p200/borrowing_lifetimes/');
+    expect(
+      resolveRedditThreadPermalink(legacyCommentWithReplyInCommentsUrl),
+    ).toBe('https://www.reddit.com/r/rust/comments/p200/borrowing_lifetimes/');
   });
 
   it('reserves overflow menu height allowance only when a discussion link is available', () => {
