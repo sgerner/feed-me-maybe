@@ -355,6 +355,11 @@
       enableSaveDefault
     />
     {#snippet actions()}
+      {#if activeCategory}
+        <a href="/feeds" class="btn preset-tonal no-underline">
+          Manage feeds
+        </a>
+      {/if}
       <a href={searchUnreadHref} class="btn preset-tonal no-underline">
         Search unread
       </a>

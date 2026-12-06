@@ -1217,7 +1217,242 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
     expect(env.document.activeElement).toBe(namedFigAnchor);
   });
 
-  it('opens Browse sources feed links in Unread mode on /inbox and preserves active sort across g a, g u, and brand link', async () => {
+  it('extracts embedded URL credentials during /feeds/[id] multi-stream discovery, forwards origin_url and fallback credentials on confirmation, and clears them on Change URL', async () => {
+    pageState.page.url = new URL('http://localhost/feeds/feed-embed');
+    const embeddedUser = 'editor-user';
+    const embeddedPass = ['editor', 'secret'].join('-');
+    const embeddedCreds = [embeddedUser, embeddedPass].join(':');
+
+    csrfMocks.fetchWithCsrf
+      // 1st discovery with embedded URL credentials -> returns 2 candidates
+      .mockResolvedValueOnce(
+        Response.json({
+          candidates: [
+            makePreviewCandidate({
+              url: 'https://private-hub.example.com/members.xml',
+              title: 'Members Stream',
+            }),
+            makePreviewCandidate({
+              url: 'https://cdn-public.example.com/public.atom',
+              title: 'Public Mirror',
+            }),
+          ],
+        }),
+      )
+      // After Change URL -> 2nd discovery without embedded credentials
+      .mockResolvedValueOnce(
+        Response.json({
+          candidates: [
+            makePreviewCandidate({
+              url: 'https://open-hub.example.com/news.xml',
+              title: 'Open News',
+            }),
+            makePreviewCandidate({
+              url: 'https://open-hub.example.com/dev.atom',
+              title: 'Open Dev',
+            }),
+          ],
+        }),
+      )
+      // Confirming candidate from 2nd discovery (must NOT leak 1st discovery's fallback credentials)
+      .mockResolvedValueOnce(
+        Response.json({
+          feed: {
+            id: 'feed-embed',
+            url: 'https://open-hub.example.com/news.xml',
+            title: 'Open News',
+            category: 'Tech',
+            enabled: 1,
+            error_count: 0,
+            use_proxy: 0,
+            fetch_full_text: 0,
+            css_selector: '',
+          },
+        }),
+      )
+      // Re-open settings -> 3rd discovery with embedded credentials and immediate confirmation
+      .mockResolvedValueOnce(
+        Response.json({
+          candidates: [
+            makePreviewCandidate({
+              url: 'https://private-hub.example.com/members.xml',
+              title: 'Members Stream',
+            }),
+            makePreviewCandidate({
+              url: 'https://cdn-public.example.com/public.atom',
+              title: 'Public Mirror',
+            }),
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          feed: {
+            id: 'feed-embed',
+            url: 'https://private-hub.example.com/members.xml',
+            title: 'Members Stream',
+            category: 'Tech',
+            enabled: 1,
+            error_count: 0,
+            use_proxy: 0,
+            fetch_full_text: 0,
+            css_selector: '',
+            auth_username: embeddedUser,
+            has_auth_password: true,
+          },
+        }),
+      );
+
+    mounted = mount(FeedDetailPage, {
+      target: env.container,
+      props: {
+        data: {
+          articles: [],
+          feed: {
+            id: 'feed-embed',
+            url: 'https://initial.example.com/rss.xml',
+            title: 'Initial Feed',
+            category: 'Tech',
+            enabled: true,
+            error_count: 0,
+            use_proxy: 0,
+            fetch_full_text: 0,
+            css_selector: '',
+          },
+          feedId: 'feed-embed',
+          page: 1,
+          totalPages: 1,
+          proxyAvailable: true,
+        },
+      },
+    });
+    flushSync();
+
+    const settingsBtn = env.container.querySelector(
+      'button[aria-label="Settings"]',
+    ) as HTMLButtonElement;
+    settingsBtn.click();
+    flushSync();
+
+    const getUrlInput = () =>
+      Array.from(
+        env.container.querySelectorAll<HTMLInputElement>('input[type="text"]'),
+      ).find((el) => el.getAttribute('inputmode') === 'url')!;
+
+    setInputValue(
+      getUrlInput(),
+      `https://${embeddedCreds}@private-hub.example.com/directory`,
+    );
+    flushSync();
+
+    const clickButtonWithText = (label: string) => {
+      const btn = Array.from(
+        env.container.querySelectorAll<HTMLButtonElement>('button'),
+      ).find((el) => el.textContent?.includes(label))!;
+      expect(btn).toBeTruthy();
+      btn.click();
+    };
+
+    clickButtonWithText('Save Changes');
+
+    await vi.waitFor(() => {
+      flushSync();
+      expect(
+        env.container.querySelectorAll('input[type="radio"]'),
+      ).toHaveLength(2);
+    });
+    await tick();
+    flushSync();
+
+    // Picker header displays redacted submittedDiscoveryUrl without leaking embedded user/password
+    expect(env.container.textContent).toContain(
+      'Choose a stream from https://private-hub.example.com/directory',
+    );
+    expect(env.container.textContent).not.toContain(embeddedUser);
+    expect(env.container.textContent).not.toContain(embeddedPass);
+
+    // Clicking Change URL resets candidate selection, submittedDiscoveryUrl, and fallback credentials
+    clickButtonWithText('Change URL');
+    await tick();
+    flushSync();
+    expect(env.container.querySelectorAll('input[type="radio"]')).toHaveLength(
+      0,
+    );
+
+    setInputValue(getUrlInput(), 'https://open-hub.example.com/');
+    flushSync();
+    clickButtonWithText('Save Changes');
+
+    await vi.waitFor(() => {
+      flushSync();
+      expect(
+        env.container.querySelectorAll('input[type="radio"]'),
+      ).toHaveLength(2);
+    });
+    await tick();
+    flushSync();
+
+    clickButtonWithText('Confirm & Save Changes');
+    await vi.waitFor(() => {
+      flushSync();
+      expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledTimes(3);
+      expect(getUrlInput()).toBeTruthy();
+    });
+    await tick();
+    flushSync();
+
+    const [, cleanConfirmInit] = csrfMocks.fetchWithCsrf.mock.calls[2] as [
+      string,
+      RequestInit,
+    ];
+    const cleanConfirmPayload = JSON.parse(
+      String(cleanConfirmInit.body),
+    ) as Record<string, unknown>;
+    expect(cleanConfirmPayload).toMatchObject({
+      url: 'https://open-hub.example.com/news.xml',
+      discover: false,
+      origin_url: 'https://open-hub.example.com/',
+    });
+    expect(cleanConfirmPayload.auth_username).toBeUndefined();
+    expect(cleanConfirmPayload.auth_password).toBeUndefined();
+
+    // Discover with embedded URL credentials and confirm: forwards clean origin_url + fallback credentials
+    setInputValue(
+      getUrlInput(),
+      `https://${embeddedCreds}@private-hub.example.com/directory`,
+    );
+    flushSync();
+    clickButtonWithText('Save Changes');
+
+    await vi.waitFor(() => {
+      flushSync();
+      expect(
+        env.container.querySelectorAll('input[type="radio"]'),
+      ).toHaveLength(2);
+    });
+    await tick();
+    flushSync();
+
+    clickButtonWithText('Confirm & Save Changes');
+    await vi.waitFor(() => {
+      expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledTimes(5);
+    });
+
+    const [, authConfirmInit] = csrfMocks.fetchWithCsrf.mock.calls[4] as [
+      string,
+      RequestInit,
+    ];
+    expect(JSON.parse(String(authConfirmInit.body))).toMatchObject({
+      url: 'https://private-hub.example.com/members.xml',
+      discover: false,
+      origin_url: 'https://private-hub.example.com',
+      auth_username: embeddedUser,
+      auth_password: embeddedPass,
+      candidateTitle: 'Members Stream',
+    });
+  });
+
+  it('opens sidebar feed links in Unread mode on /inbox and preserves active sort across g a, g u, and brand link', async () => {
     const Layout = (await import('./+layout.svelte')).default;
     const children = createRawSnippet(() => ({
       render: () => '<div data-testid="child">Stream</div>',
@@ -1259,6 +1494,14 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
         },
       },
     });
+    flushSync();
+
+    const techToggle = env.container.querySelector<HTMLButtonElement>(
+      '[data-sidebar-category="Tech"] button.nav-folder-toggle',
+    );
+    expect(techToggle).toBeTruthy();
+    techToggle!.click();
+    await tick();
     flushSync();
 
     const feedAnchor = Array.from(

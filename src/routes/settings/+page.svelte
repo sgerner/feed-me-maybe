@@ -9,6 +9,7 @@
     ARTICLE_SORT_OPTIONS,
     FEED_FILTER_OPTIONS,
   } from '#lib/constants/article-sort.ts';
+  import { THEMES } from '#lib/stores/theme.svelte.ts';
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import { fly } from 'svelte/transition';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
@@ -76,7 +77,12 @@
   }
 
   let importingOpml = $state(false);
+  let syncPollingOpen = $state(false);
   let dataPrivacyOpen = $state(false);
+  let savingArticleSettings = $state(false);
+  let articleSettingsMessage = $state('');
+  let savingPolling = $state(false);
+  let pollingMessage = $state('');
   let opmlImportResult = $state<OpmlImportResult | null>(null);
   let opmlImportError = $state('');
   let opmlErrorsOpen = $state(false);
@@ -265,7 +271,9 @@
           Choose the color system for the app.
         </p>
       </div>
-      <span class="shrink-0 text-xs text-surface-300">22 themes</span>
+      <span class="shrink-0 text-xs text-surface-300">
+        {THEMES.length} themes
+      </span>
     </div>
     <ThemeChooser />
   </section>
@@ -287,29 +295,36 @@
     <form
       method="POST"
       action="?/updateArticleSettings"
-      use:enhance={({ formData }) => {
-        const submittedSort = formData.get('defaultArticleSort');
-        const submittedFilter = formData.get('defaultFeedFilter');
+      use:enhance={(submitInput?: { formData?: FormData }) => {
+        const submittedSort = submitInput?.formData?.get('defaultArticleSort');
+        const submittedFilter = submitInput?.formData?.get('defaultFeedFilter');
+        savingArticleSettings = true;
+        articleSettingsMessage = '';
         return async ({ result, update }) => {
-          await update({ reset: false });
-          if (result.type === 'success') {
-            if (typeof window !== 'undefined') {
-              window.dispatchEvent(
-                new CustomEvent('feed-me-maybe:stream-defaults-saved', {
-                  detail: {
-                    sort:
-                      typeof submittedSort === 'string'
-                        ? submittedSort
-                        : undefined,
-                    feedFilter:
-                      typeof submittedFilter === 'string'
-                        ? submittedFilter
-                        : undefined,
-                  },
-                }),
-              );
+          try {
+            await update({ reset: false });
+            if (result.type === 'success') {
+              articleSettingsMessage = 'Reading settings saved.';
+              if (typeof window !== 'undefined') {
+                window.dispatchEvent(
+                  new CustomEvent('feed-me-maybe:stream-defaults-saved', {
+                    detail: {
+                      sort:
+                        typeof submittedSort === 'string'
+                          ? submittedSort
+                          : undefined,
+                      feedFilter:
+                        typeof submittedFilter === 'string'
+                          ? submittedFilter
+                          : undefined,
+                    },
+                  }),
+                );
+              }
+              addToast('Reading settings saved', 'success');
             }
-            addToast('Reading settings saved', 'success');
+          } finally {
+            savingArticleSettings = false;
           }
         };
       }}
@@ -328,6 +343,9 @@
             name="defaultArticleSort"
             class="select glass-input text-sm"
             value={data.defaultArticleSort ?? 'ranked'}
+            onchange={() => {
+              articleSettingsMessage = '';
+            }}
             required
             aria-invalid={form?.action === 'updateArticleSettings' &&
             form?.field === 'defaultArticleSort'
@@ -352,6 +370,9 @@
             name="defaultFeedFilter"
             class="select glass-input text-sm"
             value={data.defaultFeedFilter ?? 'all'}
+            onchange={() => {
+              articleSettingsMessage = '';
+            }}
             required
             aria-invalid={form?.action === 'updateArticleSettings' &&
             form?.field === 'defaultFeedFilter'
@@ -376,6 +397,9 @@
             name="openMode"
             class="select glass-input text-sm"
             value={data.articleOpenMode}
+            onchange={() => {
+              articleSettingsMessage = '';
+            }}
             required
             aria-invalid={form?.action === 'updateArticleSettings' &&
             form?.field === 'openMode'
@@ -396,6 +420,9 @@
             type="checkbox"
             name="hideOnOpen"
             checked={data.hideOnOpen}
+            onchange={() => {
+              articleSettingsMessage = '';
+            }}
             class="checkbox"
             id="hideOnOpen"
           />
@@ -413,32 +440,50 @@
           {form.error}
         </p>
       {/if}
-      <button
-        type="submit"
-        class="btn preset-filled-primary-500 inline-flex min-h-11 items-center gap-2 text-sm"
-      >
-        <svg
-          xmlns="http://www.w3.org/2000/svg"
-          width="14"
-          height="14"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="2"
-          aria-hidden="true"
+      <div class="flex flex-wrap items-center gap-3">
+        <button
+          type="submit"
+          class="btn preset-filled-primary-500 inline-flex min-h-11 items-center gap-2 text-sm"
+          disabled={savingArticleSettings}
+          aria-busy={savingArticleSettings}
         >
-          <path
-            d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"
-          /><polyline points="17 21 17 13 7 13 7 21" /><polyline
-            points="7 3 7 8 15 8"
-          />
-        </svg>
-        Save reading settings
-      </button>
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            width="14"
+            height="14"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            aria-hidden="true"
+          >
+            <path
+              d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"
+            /><polyline points="17 21 17 13 7 13 7 21" /><polyline
+              points="7 3 7 8 15 8"
+            />
+          </svg>
+          {savingArticleSettings ? 'Saving…' : 'Save reading settings'}
+        </button>
+        {#if !savingArticleSettings && !(form?.action === 'updateArticleSettings' && form?.error) && (articleSettingsMessage || (form?.action === 'updateArticleSettings' && form?.success))}
+          <p
+            id="article-settings-status"
+            class="text-xs text-success-300"
+            role="status"
+            aria-live="polite"
+          >
+            {articleSettingsMessage || 'Reading settings saved.'}
+          </p>
+        {/if}
+      </div>
     </form>
   </section>
 
-  <details class="glass-card p-5" in:fly={{ y: 12, duration: 300, delay: 100 }}>
+  <details
+    bind:open={syncPollingOpen}
+    class="group glass-card p-5"
+    in:fly={{ y: 12, duration: 300, delay: 100 }}
+  >
     <summary
       class="flex min-h-11 cursor-pointer list-none items-center justify-between gap-4"
     >
@@ -450,13 +495,40 @@
           Every {data.pollInterval} minutes · adaptive polling on
         </span>
       </span>
-      <span class="text-lg text-surface-300" aria-hidden="true">+</span>
+      <svg
+        xmlns="http://www.w3.org/2000/svg"
+        width="16"
+        height="16"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="2"
+        class="shrink-0 text-surface-300 transition-transform duration-200 group-open:rotate-180 {syncPollingOpen
+          ? 'rotate-180'
+          : ''}"
+        aria-hidden="true"
+      >
+        <path d="m6 9 6 6 6-6" />
+      </svg>
     </summary>
     <div class="mt-5 border-t border-white/10 pt-5">
       <form
         method="POST"
         action="?/updatePolling"
-        use:enhance
+        use:enhance={() => {
+          savingPolling = true;
+          pollingMessage = '';
+          return async ({ result, update }) => {
+            try {
+              await update({ reset: false });
+              if (result.type === 'success') {
+                pollingMessage = 'Poll interval saved.';
+              }
+            } finally {
+              savingPolling = false;
+            }
+          };
+        }}
         class="flex flex-col gap-4 sm:flex-row sm:items-end"
         aria-describedby={form?.action === 'updatePolling' && form?.error
           ? 'poll-interval-error'
@@ -474,6 +546,9 @@
             max="1440"
             step="1"
             value={data.pollInterval}
+            oninput={() => {
+              pollingMessage = '';
+            }}
             class="input glass-input text-sm"
             required
             aria-invalid={form?.action === 'updatePolling' &&
@@ -494,6 +569,8 @@
         <button
           type="submit"
           class="btn preset-filled-primary-500 inline-flex min-h-11 items-center justify-center gap-2 text-sm"
+          disabled={savingPolling}
+          aria-busy={savingPolling}
         >
           <svg
             xmlns="http://www.w3.org/2000/svg"
@@ -511,7 +588,7 @@
               points="7 3 7 8 15 8"
             />
           </svg>
-          Save
+          {savingPolling ? 'Saving…' : 'Save'}
         </button>
         {#if form?.action === 'updatePolling' && form?.error}
           <p
@@ -523,6 +600,16 @@
           </p>
         {/if}
       </form>
+      {#if !savingPolling && !(form?.action === 'updatePolling' && form?.error) && (pollingMessage || (form?.action === 'updatePolling' && form?.success))}
+        <p
+          id="poll-interval-status"
+          class="mt-3 text-xs text-success-300"
+          role="status"
+          aria-live="polite"
+        >
+          {pollingMessage || 'Poll interval saved.'}
+        </p>
+      {/if}
       <p class="mt-3 text-xs leading-5 text-surface-300">
         Feeds are polled every {data.pollInterval} minutes. Feeds that have not changed
         in a while are polled less often to save bandwidth.
@@ -532,7 +619,7 @@
 
   <details
     bind:open={dataPrivacyOpen}
-    class="glass-card p-5"
+    class="group glass-card p-5"
     in:fly={{ y: 12, duration: 300, delay: 140 }}
   >
     <summary
@@ -546,7 +633,21 @@
           Import, export, and server privacy details
         </span>
       </span>
-      <span class="text-lg text-surface-300" aria-hidden="true">+</span>
+      <svg
+        xmlns="http://www.w3.org/2000/svg"
+        width="16"
+        height="16"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="2"
+        class="shrink-0 text-surface-300 transition-transform duration-200 group-open:rotate-180 {dataPrivacyOpen
+          ? 'rotate-180'
+          : ''}"
+        aria-hidden="true"
+      >
+        <path d="m6 9 6 6 6-6" />
+      </svg>
     </summary>
     <div class="mt-5 space-y-5 border-t border-white/10 pt-5">
       <section aria-labelledby="password-heading">

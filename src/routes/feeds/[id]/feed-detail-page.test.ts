@@ -308,14 +308,14 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
     const categoryModuleUrl = pathToFileURL(
       path.join(repoRoot, 'src/lib/category.ts'),
     ).href;
+    const redirectBannerModuleUrl = pathToFileURL(
+      path.join(repoRoot, 'src/lib/redirect-banner.ts'),
+    ).href;
     const focusModuleUrl = pathToFileURL(
       path.join(repoRoot, 'src/lib/utils/focus.ts'),
     ).href;
     const focusTrapModuleUrl = pathToFileURL(
       path.join(repoRoot, 'src/lib/utils/focus-trap.ts'),
-    ).href;
-    const redirectBannerModuleUrl = pathToFileURL(
-      path.join(repoRoot, 'src/lib/redirect-banner.ts'),
     ).href;
 
     svelteClient = (await import(svelteClientUrl)) as typeof import('svelte');
