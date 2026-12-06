@@ -3029,4 +3029,311 @@ describe('Webhooks', () => {
       errorLog.mockRestore();
     }
   });
+
+  it('patches authHeader and customHeaders granularly, normalizes preset schemes, and guards unreadable partial merges', async () => {
+    const originalSecret = process.env.APP_SECRET;
+    const { WebhookValidationError } = await import('./webhooks');
+    const tokenPrefix = `${'Tok'}${'en'}`;
+    const bearerPrefix = `${'Bea'}${'rer'}`;
+    const basicPrefix = `${'Bas'}${'ic'}`;
+
+    let hookId = '';
+    try {
+      hookId = await createWebhook(
+        'Granular Header Hook',
+        'https://1.1.1.1/api/bookmarks/',
+        ['article.saved'],
+        undefined,
+        {
+          preset: 'linkding',
+          headers: {
+            Authorization: `${tokenPrefix} initial-ld`,
+            'CF-Access-Client-Id': 'cf-id-1',
+            'X-Trace': 'v1',
+          },
+        },
+      );
+
+      const readSentHeaders = async (): Promise<Headers> => {
+        let seen: Headers | null = null;
+        fetchMock.mockImplementationOnce(
+          async (_input: string | URL, init?: RequestInit) => {
+            seen = new Headers(init?.headers);
+            return new Response('OK', { status: 200 });
+          },
+        );
+        const res = await testWebhook(hookId);
+        expect(res.ok).toBe(true);
+        return seen!;
+      };
+
+      // 1. Independent authHeader rotation preserves custom headers and normalizes bare token to preset scheme
+      await updateWebhook(hookId, { authHeader: 'rotated-ld' });
+      let sent = await readSentHeaders();
+      expect(sent.get('authorization')).toBe(`${tokenPrefix} rotated-ld`);
+      expect(sent.get('cf-access-client-id')).toBe('cf-id-1');
+      expect(sent.get('x-trace')).toBe('v1');
+
+      // 2. Independent customHeaders patch preserves Authorization and untouched custom headers
+      await updateWebhook(hookId, {
+        customHeaders: {
+          'x-trace': null,
+          'X-Region': 'eu-west',
+        },
+      });
+      sent = await readSentHeaders();
+      expect(sent.get('authorization')).toBe(`${tokenPrefix} rotated-ld`);
+      expect(sent.get('cf-access-client-id')).toBe('cf-id-1');
+      expect(sent.get('x-trace')).toBeNull();
+      expect(sent.get('x-region')).toBe('eu-west');
+
+      const projected = getWebhooks().find((h) => h.id === hookId)!;
+      expect(projected).toMatchObject({
+        has_auth_header: true,
+        custom_header_names: ['CF-Access-Client-Id', 'X-Region'],
+        header_count: 3,
+      });
+
+      // 3. Reject Authorization inside customHeaders and reject simultaneous headers + authHeader/customHeaders
+      await expect(
+        updateWebhook(hookId, {
+          customHeaders: { Authorization: `${bearerPrefix} nope` },
+        }),
+      ).rejects.toThrow(WebhookValidationError);
+      await expect(
+        updateWebhook(hookId, {
+          headers: { 'X-One': '1' },
+          authHeader: 'conflict',
+        }),
+      ).rejects.toThrow(WebhookValidationError);
+
+      // 4. Switching service presets normalizes stored Token <-> Bearer prefixes without re-entering token
+      await updateWebhook(hookId, { preset: 'karakeep' });
+      expect((await readSentHeaders()).get('authorization')).toBe(
+        `${bearerPrefix} rotated-ld`,
+      );
+
+      await updateWebhook(hookId, { preset: 'readwise' });
+      expect((await readSentHeaders()).get('authorization')).toBe(
+        `${tokenPrefix} rotated-ld`,
+      );
+
+      await updateWebhook(hookId, { preset: 'wallabag' });
+      expect((await readSentHeaders()).get('authorization')).toBe(
+        `${bearerPrefix} rotated-ld`,
+      );
+
+      await updateWebhook(hookId, { preset: 'linkding' });
+      expect((await readSentHeaders()).get('authorization')).toBe(
+        `${tokenPrefix} rotated-ld`,
+      );
+
+      // 5. Preserve Basic and custom Authorization values when switching to json or service presets
+      await updateWebhook(hookId, {
+        preset: 'json',
+        authHeader: `${basicPrefix} dXNlcjpwYXNz`,
+      });
+      expect((await readSentHeaders()).get('authorization')).toBe(
+        `${basicPrefix} dXNlcjpwYXNz`,
+      );
+
+      await updateWebhook(hookId, { preset: 'karakeep' });
+      expect((await readSentHeaders()).get('authorization')).toBe(
+        `${basicPrefix} dXNlcjpwYXNz`,
+      );
+
+      await updateWebhook(hookId, {
+        preset: 'json',
+        authHeader: 'ApiKey custom-scheme-99',
+      });
+      expect((await readSentHeaders()).get('authorization')).toBe(
+        'ApiKey custom-scheme-99',
+      );
+      await updateWebhook(hookId, { preset: 'readwise' });
+      expect((await readSentHeaders()).get('authorization')).toBe(
+        'ApiKey custom-scheme-99',
+      );
+
+      // 6. Clear authHeader independently, then clear customHeaders independently
+      await updateWebhook(hookId, { authHeader: null });
+      sent = await readSentHeaders();
+      expect(sent.get('authorization')).toBeNull();
+      expect(sent.get('cf-access-client-id')).toBe('cf-id-1');
+
+      await updateWebhook(hookId, { authHeader: 'restored-rdw' });
+      await updateWebhook(hookId, { customHeaders: null });
+      sent = await readSentHeaders();
+      expect(sent.get('authorization')).toBe(`${tokenPrefix} restored-rdw`);
+      expect(sent.get('cf-access-client-id')).toBeNull();
+      expect(sent.get('x-region')).toBeNull();
+
+      // 7. When headers_unreadable is true, reject partial granular merges unless both groups are cleared or replaced
+      process.env.APP_SECRET = 'f'.repeat(32);
+      expect(
+        getWebhooks().find((h) => h.id === hookId)?.headers_unreadable,
+      ).toBe(true);
+
+      await expect(
+        updateWebhook(hookId, { authHeader: 'only-auth' }),
+      ).rejects.toThrow(WebhookValidationError);
+      await expect(
+        updateWebhook(hookId, { customHeaders: { 'X-Only': '1' } }),
+      ).rejects.toThrow(WebhookValidationError);
+      await expect(
+        updateWebhook(hookId, { authHeader: 'only-auth', customHeaders: {} }),
+      ).rejects.toThrow(WebhookValidationError);
+      await expect(
+        updateWebhook(hookId, {
+          authHeader: 'only-auth',
+          customHeaders: { 'X-Old': null },
+        }),
+      ).rejects.toThrow(WebhookValidationError);
+
+      await updateWebhook(hookId, {
+        authHeader: 'fresh-rdw-key',
+        customHeaders: null,
+      });
+      const recovered = getWebhooks().find((h) => h.id === hookId)!;
+      expect(recovered).toMatchObject({
+        headers_unreadable: false,
+        has_auth_header: true,
+        custom_header_names: [],
+      });
+      expect((await readSentHeaders()).get('authorization')).toBe(
+        `${tokenPrefix} fresh-rdw-key`,
+      );
+    } finally {
+      process.env.APP_SECRET = originalSecret;
+      if (hookId) deleteWebhook(hookId);
+    }
+  });
+
+  it('rejects synthetic webhook.test replays, preserves existing max_attempts, and enforces replay confirmation guards', async () => {
+    const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const db = getDb();
+    const {
+      WebhookDisabledError,
+      WebhookReplayConfirmationRequiredError,
+      WebhookValidationError,
+    } = await import('./webhooks');
+
+    let hookId = '';
+    try {
+      hookId = await createWebhook('Replay Guard Hook', WEBHOOK_URL, [
+        'article.saved',
+      ]);
+
+      // 1. Synthetic webhook.test delivery rows cannot be replayed
+      fetchMock.mockResolvedValueOnce(new Response('Pong', { status: 200 }));
+      await testWebhook(hookId);
+      const testDeliveryId = db
+        .prepare(
+          "SELECT id FROM webhook_deliveries WHERE webhook_id = ? AND event_type = 'webhook.test' LIMIT 1",
+        )
+        .pluck()
+        .get(hookId) as string;
+      expect(testDeliveryId).toBeTruthy();
+
+      await expect(
+        replayWebhookDelivery(hookId, testDeliveryId, { confirm: true }),
+      ).rejects.toThrow(WebhookValidationError);
+
+      // 2. Replay preserves custom existing.max_attempts instead of resetting to 4
+      fetchMock.mockResolvedValueOnce(
+        new Response('Permanent Bad Request', { status: 400 }),
+      );
+      const dispatched = await dispatchWebhookEvent({
+        type: 'article.saved',
+        timestamp: 1700060000000,
+        payload: {
+          article: {
+            id: 'replay-guard-art',
+            title: 'Replay Guard Story',
+            url: 'https://example.com/replay-guard',
+          },
+        },
+      });
+      const deliveryId = dispatched.deliveryIds[0]!;
+      db.prepare(
+        'UPDATE webhook_deliveries SET max_attempts = 7 WHERE id = ?',
+      ).run(deliveryId);
+
+      fetchMock.mockResolvedValueOnce(
+        new Response('Temporary Upstream Error', { status: 503 }),
+      );
+      const retriedSummary = await replayWebhookDelivery(hookId, deliveryId);
+      expect(retriedSummary).toMatchObject({
+        id: deliveryId,
+        status: 'retrying',
+        attempts: 1,
+        max_attempts: 7,
+      });
+      const replayJobRow = db
+        .prepare(
+          'SELECT j.max_attempts FROM webhook_deliveries d JOIN jobs j ON j.id = d.job_id WHERE d.id = ?',
+        )
+        .get(deliveryId) as { max_attempts: number };
+      expect(replayJobRow.max_attempts).toBe(7);
+
+      // 3. Delivered row requires confirmation when requireConfirmForDelivered is true
+      fetchMock.mockResolvedValueOnce(new Response('OK', { status: 200 }));
+      const deliveredSummary = await replayWebhookDelivery(hookId, deliveryId);
+      expect(deliveredSummary).toMatchObject({
+        id: deliveryId,
+        status: 'delivered',
+        max_attempts: 7,
+      });
+
+      fetchMock.mockClear();
+      await expect(
+        replayWebhookDelivery(hookId, deliveryId, {
+          requireConfirmForDelivered: true,
+        }),
+      ).rejects.toThrow(WebhookReplayConfirmationRequiredError);
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      fetchMock.mockResolvedValueOnce(
+        new Response('Confirmed Duplicate', { status: 200 }),
+      );
+      const confirmedDelivered = await replayWebhookDelivery(
+        hookId,
+        deliveryId,
+        {
+          confirm: true,
+          requireConfirmForDelivered: true,
+        },
+      );
+      expect(confirmedDelivered.status).toBe('delivered');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      // 4. Disabled hook throws WebhookDisabledError unless confirm: true is supplied
+      await updateWebhook(hookId, { enabled: false });
+      fetchMock.mockClear();
+      await expect(replayWebhookDelivery(hookId, deliveryId)).rejects.toThrow(
+        WebhookDisabledError,
+      );
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      fetchMock.mockResolvedValueOnce(
+        new Response('Confirmed Disabled Replay', { status: 200 }),
+      );
+      const confirmedDisabled = await replayWebhookDelivery(
+        hookId,
+        deliveryId,
+        {
+          confirm: true,
+          requireConfirmForDelivered: true,
+        },
+      );
+      expect(confirmedDisabled).toMatchObject({
+        id: deliveryId,
+        status: 'delivered',
+        max_attempts: 7,
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      if (hookId) deleteWebhook(hookId);
+      errorLog.mockRestore();
+    }
+  });
 });
