@@ -1,6 +1,7 @@
 import { error } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { normalizeCategory } from '#lib/category.ts';
+import { hasReadApiAuth } from '#lib/server/auth/tokens.ts';
 import { buildOptionalHideReasonExpression } from '#lib/server/article-state.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import { getFeedArticles } from '#lib/server/feed/articles.ts';
@@ -86,7 +87,7 @@ function buildPostWatermarkSaveExclusionClause(
 }
 
 export const GET: RequestHandler = async ({ locals, url }) => {
-  if (!locals.sessionId) {
+  if (!hasReadApiAuth(locals)) {
     throw error(401, 'Unauthorized');
   }
 
@@ -454,5 +455,14 @@ export const GET: RequestHandler = async ({ locals, url }) => {
     nextCursor: pageResult.nextCursor,
     snapshotAt: pageResult.snapshotAt,
     snapshotRevision: pageResult.snapshotRevision,
+  });
+};
+
+export const HEAD: RequestHandler = async (event) => {
+  const response = await GET(event);
+  return new Response(null, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers,
   });
 };

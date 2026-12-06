@@ -63,6 +63,7 @@ export function createTestDb(prefix = 'feed-me-maybe-test-'): TestDbHandle {
       DELETE FROM webhook_deliveries;
       DELETE FROM webhooks;
       DELETE FROM app_error_logs;
+      DELETE FROM read_tokens;
       DELETE FROM sessions;
     `);
   });
