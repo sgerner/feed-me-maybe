@@ -346,6 +346,78 @@ const ALLOWED_ATTRIBUTES: Record<string, Set<string>> = {
   th: new Set(['id', 'colspan', 'rowspan', 'headers', 'scope', 'abbr']),
 };
 
+const CASE_SENSITIVE_HTML_ENTITIES: Record<string, string> = {
+  '&Agrave;': 'À',
+  '&Aacute;': 'Á',
+  '&Acirc;': 'Â',
+  '&Atilde;': 'Ã',
+  '&Auml;': 'Ä',
+  '&Aring;': 'Å',
+  '&AElig;': 'Æ',
+  '&Ccedil;': 'Ç',
+  '&Egrave;': 'È',
+  '&Eacute;': 'É',
+  '&Ecirc;': 'Ê',
+  '&Euml;': 'Ë',
+  '&Igrave;': 'Ì',
+  '&Iacute;': 'Í',
+  '&Icirc;': 'Î',
+  '&Iuml;': 'Ï',
+  '&ETH;': 'Ð',
+  '&Ntilde;': 'Ñ',
+  '&Ograve;': 'Ò',
+  '&Oacute;': 'Ó',
+  '&Ocirc;': 'Ô',
+  '&Otilde;': 'Õ',
+  '&Ouml;': 'Ö',
+  '&Oslash;': 'Ø',
+  '&OElig;': 'Œ',
+  '&Scaron;': 'Š',
+  '&Ugrave;': 'Ù',
+  '&Uacute;': 'Ú',
+  '&Ucirc;': 'Û',
+  '&Uuml;': 'Ü',
+  '&Yacute;': 'Ý',
+  '&Yuml;': 'Ÿ',
+  '&THORN;': 'Þ',
+  '&agrave;': 'à',
+  '&aacute;': 'á',
+  '&acirc;': 'â',
+  '&atilde;': 'ã',
+  '&auml;': 'ä',
+  '&aring;': 'å',
+  '&aelig;': 'æ',
+  '&ccedil;': 'ç',
+  '&egrave;': 'è',
+  '&eacute;': 'é',
+  '&ecirc;': 'ê',
+  '&euml;': 'ë',
+  '&igrave;': 'ì',
+  '&iacute;': 'í',
+  '&icirc;': 'î',
+  '&iuml;': 'ï',
+  '&eth;': 'ð',
+  '&ntilde;': 'ñ',
+  '&ograve;': 'ò',
+  '&oacute;': 'ó',
+  '&ocirc;': 'ô',
+  '&otilde;': 'õ',
+  '&ouml;': 'ö',
+  '&oslash;': 'ø',
+  '&oelig;': 'œ',
+  '&scaron;': 'š',
+  '&ugrave;': 'ù',
+  '&uacute;': 'ú',
+  '&ucirc;': 'û',
+  '&uuml;': 'ü',
+  '&yacute;': 'ý',
+  '&yuml;': 'ÿ',
+  '&thorn;': 'þ',
+  '&szlig;': 'ß',
+  '&Prime;': '″',
+  '&prime;': '′',
+};
+
 const NAMED_ENTITIES: Record<string, string> = {
   '&amp;': '&',
   '&lt;': '<',
@@ -357,6 +429,14 @@ const NAMED_ENTITIES: Record<string, string> = {
   '&#x2f;': '/',
   '&#47;': '/',
   '&nbsp;': ' ',
+  '&ensp;': '\u2002',
+  '&emsp;': '\u2003',
+  '&thinsp;': '\u2009',
+  '&shy;': '\u00ad',
+  '&zwj;': '\u200d',
+  '&zwnj;': '\u200c',
+  '&lrm;': '\u200e',
+  '&rlm;': '\u200f',
   '&colon;': ':',
   '&tab;': '\t',
   '&newline;': '\n',
@@ -367,28 +447,99 @@ const NAMED_ENTITIES: Record<string, string> = {
   '&ndash;': '–',
   '&rdquo;': '”',
   '&rsquo;': '’',
+  '&sbquo;': '‚',
+  '&bdquo;': '„',
+  '&laquo;': '«',
+  '&raquo;': '»',
+  '&lsaquo;': '‹',
+  '&rsaquo;': '›',
+  '&bull;': '•',
+  '&middot;': '·',
+  '&copy;': '©',
+  '&reg;': '®',
+  '&trade;': '™',
+  '&deg;': '°',
+  '&plusmn;': '±',
+  '&times;': '×',
+  '&divide;': '÷',
+  '&sect;': '§',
+  '&para;': '¶',
+  '&euro;': '€',
+  '&pound;': '£',
+  '&yen;': '¥',
+  '&cent;': '¢',
+  '&curren;': '¤',
+  '&rarr;': '→',
+  '&larr;': '←',
+  '&uarr;': '↑',
+  '&darr;': '↓',
+  '&harr;': '↔',
 };
 
 export function decodeHtmlEntities(text: string): string {
   if (!text.includes('&')) return text;
   return text.replace(
-    /&(?:amp|lt|gt|quot|apos|nbsp|colon|tab|newline|hellip|ldquo|lsquo|mdash|ndash|rdquo|rsquo|#39|#x27|#x2F|#47|#(\d+)|#x([0-9a-fA-F]+));/gi,
+    /&(?:#(\d+)|#x([0-9a-fA-F]+)|[a-zA-Z][a-zA-Z0-9]{1,31});/g,
     (match, dec, hex) => {
       if (dec !== undefined) {
         const code = Number.parseInt(dec, 10);
-        return Number.isFinite(code) && code >= 0 && code <= 0x10ffff
+        return Number.isFinite(code) &&
+          code >= 0 &&
+          code <= 0x10ffff &&
+          (code < 0xd800 || code > 0xdfff)
           ? String.fromCodePoint(code)
           : match;
       }
       if (hex !== undefined) {
         const code = Number.parseInt(hex, 16);
-        return Number.isFinite(code) && code >= 0 && code <= 0x10ffff
+        return Number.isFinite(code) &&
+          code >= 0 &&
+          code <= 0x10ffff &&
+          (code < 0xd800 || code > 0xdfff)
           ? String.fromCodePoint(code)
           : match;
       }
-      return NAMED_ENTITIES[match.toLowerCase()] ?? match;
+      return (
+        CASE_SENSITIVE_HTML_ENTITIES[match] ??
+        NAMED_ENTITIES[match.toLowerCase()] ??
+        match
+      );
     },
   );
+}
+
+export function decodeXmlBytes(bytes: Uint8Array, contentType = ''): string {
+  const first = bytes.subarray(0, 384);
+  let encoding: string | undefined;
+  if (
+    (first[0] === 0xff && first[1] === 0xfe) ||
+    (first[0] === 0x3c && first[1] === 0)
+  ) {
+    encoding = 'utf-16le';
+  } else if (
+    (first[0] === 0xfe && first[1] === 0xff) ||
+    (first[0] === 0 && first[1] === 0x3c)
+  ) {
+    encoding = 'utf-16be';
+  } else if (first[0] === 0xef && first[1] === 0xbb && first[2] === 0xbf) {
+    encoding = 'utf-8';
+  }
+  encoding ??= /charset\s*=\s*["']?([^;"'\s]+)/i.exec(contentType)?.[1];
+  if (!encoding) {
+    let asciiPrefix = '';
+    for (let i = 0; i < first.length; i += 1) {
+      asciiPrefix += String.fromCharCode(first[i] & 0x7f);
+    }
+    encoding = /^\s*<\?xml[^>]*encoding\s*=\s*["']([^"']+)/i.exec(
+      asciiPrefix,
+    )?.[1];
+  }
+  try {
+    return new TextDecoder(encoding || 'utf-8').decode(bytes);
+  } catch {
+    // Unknown charset labels are common in hand-written feeds and OPML files.
+    return new TextDecoder('utf-8').decode(bytes);
+  }
 }
 
 const HTML_ATTRIBUTE_ESCAPES: Record<string, string> = {
