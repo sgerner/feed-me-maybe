@@ -29,6 +29,7 @@
     extractRedirectTargetUrlFromError,
     formatUrlOriginHost,
     sanitizeDisplayHttpUrl,
+    sanitizeExternalHttpUrl,
   } from '#lib/redirect-banner.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import {
@@ -75,6 +76,8 @@
     id?: string;
     title?: string | null;
     custom_title?: boolean | number | null;
+    description?: string | null;
+    site_url?: string | null;
     category?: string | null;
     enabled?: boolean | number;
     error_count: number;
@@ -83,6 +86,7 @@
     redirected_from_url?: string | null;
     saved_count?: number;
     last_fetch_status?: string | null;
+    last_fetch_at?: number | null;
     last_error?: string | null;
     open_mode?: string | null;
     poll_interval_mins?: number | null;
@@ -98,6 +102,18 @@
     remove_selector?: string | null;
     source_type?: string | null;
     source_metadata?: string | null;
+  };
+
+  type FeedFetchLogItem = {
+    id: string;
+    feedId: string;
+    status: string;
+    articlesFound: number;
+    articlesNew: number;
+    errorMessage: string;
+    startedAt: number | null;
+    completedAt: number | null;
+    createdAt: number;
   };
 
   type SelectorPreviewResponse = {
@@ -127,10 +143,21 @@
       articles: FeedArticle[];
       feed: FeedData;
       feedHealth?: {
+        status?: string;
+        dormant?: boolean;
+        basePollIntervalMins?: number;
+        effectivePollIntervalMins?: number;
+        quietBackoffMultiplier?: number;
+        nextDueAt?: number | null;
+        lastFetchAt?: number | null;
+        lastSuccessAt?: number | null;
+        lastFetchStatus?: string;
+        lastError?: string;
         crawlFailureCount?: number;
         crawlPendingCount?: number;
         lastCrawlError?: string;
       } | null;
+      fetchLogs?: FeedFetchLogItem[];
       feedId: string;
       page: number;
       totalPages: number;
@@ -304,6 +331,116 @@
     Math.max(0, Number(pageData.feedHealth?.crawlFailureCount || 0)),
   );
   const bannerBusy = $derived(bannerAction !== null);
+  const validatedSiteUrl = $derived(
+    sanitizeExternalHttpUrl(feed.site_url ?? pageData.feed?.site_url),
+  );
+  const siteDisplayLabel = $derived(
+    formatUrlOriginHost(validatedSiteUrl) || validatedSiteUrl || '',
+  );
+  const plainFeedDescription = $derived(
+    String(feed.description ?? pageData.feed?.description ?? '').trim(),
+  );
+  const diagnosticLastCheckAt = $derived(
+    pageData.feedHealth?.lastFetchAt ??
+      feed.last_fetch_at ??
+      pageData.feed?.last_fetch_at ??
+      pageData.feedHealth?.lastSuccessAt ??
+      null,
+  );
+  const diagnosticIntervalMins = $derived(
+    pageData.feedHealth?.effectivePollIntervalMins ??
+      (Number(
+        feed.poll_interval_mins ?? pageData.feed?.poll_interval_mins ?? 0,
+      ) > 0
+        ? Number(feed.poll_interval_mins ?? pageData.feed?.poll_interval_mins)
+        : null),
+  );
+  const diagnosticQuietMultiplier = $derived(
+    Math.max(1, Number(pageData.feedHealth?.quietBackoffMultiplier ?? 1)),
+  );
+  const diagnosticNextDueAt = $derived(pageData.feedHealth?.nextDueAt ?? null);
+  const hasPollDiagnostics = $derived(
+    Boolean(
+      pageData.feedHealth?.effectivePollIntervalMins !== undefined ||
+      pageData.feedHealth?.lastFetchAt !== undefined ||
+      pageData.feedHealth?.nextDueAt !== undefined ||
+      diagnosticLastCheckAt !== null,
+    ),
+  );
+  const recentFetchLogs = $derived(
+    Array.isArray(pageData.fetchLogs) ? pageData.fetchLogs.slice(0, 15) : null,
+  );
+
+  function formatDiagnosticPastTime(timestamp: number | null): string {
+    if (!timestamp) return 'Never';
+    const refNow = pageData.snapshotAt ?? Date.now();
+    const diffMins = Math.max(0, Math.floor((refNow - timestamp) / 60_000));
+    if (diffMins < 1) return 'Just now';
+    if (diffMins < 60) return `${diffMins}m ago`;
+    if (diffMins < 1440) return `${Math.floor(diffMins / 60)}h ago`;
+    return `${Math.floor(diffMins / 1440)}d ago`;
+  }
+
+  function formatDiagnosticNextDue(
+    nextDueAt: number | null,
+    isEnabled: boolean,
+    isSuspended: boolean,
+  ): string {
+    if (!isEnabled) return 'Paused';
+    if (isSuspended) return 'Suspended';
+    if (nextDueAt == null) return 'Scheduled';
+    const refNow = pageData.snapshotAt ?? Date.now();
+    const deltaMins = Math.ceil((nextDueAt - refNow) / 60_000);
+    if (deltaMins <= 0) return 'Due now';
+    if (deltaMins < 60) return `in ${deltaMins}m`;
+    if (deltaMins < 1440) return `in ${Math.round(deltaMins / 60)}h`;
+    return `in ${Math.round(deltaMins / 1440)}d`;
+  }
+
+  function formatFetchLogStatus(status: string): string {
+    switch (status) {
+      case 'success':
+        return 'Success';
+      case 'error':
+        return 'Error';
+      case 'canceled':
+        return 'Canceled';
+      case 'fetching':
+        return 'Syncing';
+      case 'pending':
+        return 'Pending';
+      default:
+        return status || 'Unknown';
+    }
+  }
+
+  function fetchLogStatusStyle(status: string): string {
+    if (status === 'success') {
+      return 'background: color-mix(in oklch, var(--color-success-500) 14%, transparent); color: var(--color-success-300);';
+    }
+    if (status === 'error') {
+      return 'background: color-mix(in oklch, var(--color-error-500) 14%, transparent); color: var(--color-error-300);';
+    }
+    if (status === 'fetching' || status === 'pending') {
+      return 'background: color-mix(in oklch, var(--color-primary-500) 14%, transparent); color: var(--color-primary-300);';
+    }
+    return 'background: color-mix(in oklch, var(--color-surface-300) 14%, transparent); color: var(--color-surface-300);';
+  }
+
+  function formatFetchLogTimestamp(log: FeedFetchLogItem): string {
+    const ts = log.completedAt ?? log.startedAt ?? log.createdAt;
+    if (!ts) return 'Unknown time';
+    try {
+      return new Date(ts).toLocaleString(undefined, {
+        month: 'short',
+        day: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+    } catch {
+      return new Date(ts).toISOString();
+    }
+  }
 
   async function handleRetryCrawls() {
     if (retryingCrawls) return;
@@ -1458,7 +1595,59 @@
   disabled={!feed.enabled}
   statusMessage={syncStatusAnnouncement}
 >
-  <StreamHeader title={feed.title || 'Untitled Feed'}>
+  <StreamHeader title={feed.title || pageData.feed?.title || 'Untitled Feed'}>
+    {#snippet subtitle()}
+      {#if plainFeedDescription || validatedSiteUrl || hasPollDiagnostics}
+        <div class="mt-1.5 space-y-1.5">
+          {#if plainFeedDescription}
+            <p class="max-w-3xl text-sm leading-relaxed text-surface-200">
+              {plainFeedDescription}
+            </p>
+          {/if}
+          {#if validatedSiteUrl || hasPollDiagnostics}
+            <div
+              class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-surface-300"
+            >
+              {#if validatedSiteUrl}
+                <a
+                  href={validatedSiteUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="inline-flex items-center gap-1 font-medium text-primary-300 underline decoration-primary-400/40 underline-offset-2 hover:text-primary-200"
+                >
+                  <span>{siteDisplayLabel}</span>
+                  <span aria-hidden="true">↗</span>
+                </a>
+              {/if}
+              {#if hasPollDiagnostics}
+                <span>
+                  Last check: {formatDiagnosticPastTime(diagnosticLastCheckAt)}
+                </span>
+                {#if diagnosticIntervalMins !== null}
+                  <span>
+                    {diagnosticQuietMultiplier > 1
+                      ? `Poll: every ${diagnosticIntervalMins}m (${diagnosticQuietMultiplier}x quiet backoff)`
+                      : `Poll: every ${diagnosticIntervalMins}m`}
+                  </span>
+                {/if}
+                <span>
+                  Next check: {formatDiagnosticNextDue(
+                    diagnosticNextDueAt,
+                    Boolean(feed.enabled ?? pageData.feed?.enabled ?? true),
+                    Boolean(
+                      (
+                        feed.poll_suspended_reason ??
+                        pageData.feed?.poll_suspended_reason
+                      )?.trim(),
+                    ),
+                  )}
+                </span>
+              {/if}
+            </div>
+          {/if}
+        </div>
+      {/if}
+    {/snippet}
     {#snippet badges()}
       {#if feed.source_type === 'reddit'}
         {@const meta = parseRedditMeta(feed.source_metadata)}
@@ -1491,7 +1680,7 @@
         {/if}
       {/if}
 
-      {#if !feed.enabled || feed.poll_suspended_reason || feed.redirected_from_url || feed.use_proxy || feed.fetch_full_text || feed.auth_username || feed.has_auth_password || feed.auth_password_unreadable || feed.has_cookie_header || feed.cookie_header_unreadable || feed.user_agent || pageData.showHiddenContent}
+      {#if !feed.enabled || feed.poll_suspended_reason || pageData.feedHealth?.status === 'dormant' || feed.redirected_from_url || feed.use_proxy || feed.fetch_full_text || feed.auth_username || feed.has_auth_password || feed.auth_password_unreadable || feed.has_cookie_header || feed.cookie_header_unreadable || feed.user_agent || pageData.showHiddenContent}
         <div class="mt-3 flex flex-wrap items-center gap-2">
           {#if !feed.enabled}
             <span
@@ -1527,6 +1716,13 @@
               style="background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--color-warning-300); border-radius: 2px;"
             >
               Auto-paused
+            </span>
+          {:else if pageData.feedHealth?.status === 'dormant'}
+            <span
+              class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
+              style="background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--color-warning-300); border-radius: 2px;"
+            >
+              Dormant
             </span>
           {/if}
           {#if feed.redirected_from_url}
@@ -1746,6 +1942,69 @@
       </button>
     {/snippet}
   </StreamHeader>
+
+  {#if recentFetchLogs !== null}
+    <details
+      data-sync-history
+      class="glass-card mb-6 px-4 py-3 text-xs text-surface-200"
+    >
+      <summary
+        class="flex cursor-pointer items-center justify-between gap-3 font-medium text-surface-100 select-none"
+      >
+        <span class="flex flex-wrap items-center gap-2">
+          <span>Sync history</span>
+          <span class="text-surface-400">
+            ({recentFetchLogs.length}
+            {recentFetchLogs.length === 1 ? 'recent poll' : 'recent polls'})
+          </span>
+        </span>
+        <span class="text-[11px] text-surface-400">Toggle logs</span>
+      </summary>
+      {#if recentFetchLogs.length === 0}
+        <p class="mt-3 text-surface-400">No sync attempts recorded yet.</p>
+      {:else}
+        <ul class="mt-3 divide-y divide-white/10">
+          {#each recentFetchLogs as log (log.id)}
+            {@const logTimestamp =
+              log.completedAt ?? log.startedAt ?? log.createdAt}
+            <li class="py-2.5 first:pt-1 last:pb-0.5">
+              <div
+                class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1"
+              >
+                <div class="flex flex-wrap items-center gap-2">
+                  <span
+                    class="inline-flex items-center px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider"
+                    style="{fetchLogStatusStyle(
+                      log.status,
+                    )} border-radius: 2px;"
+                  >
+                    {formatFetchLogStatus(log.status)}
+                  </span>
+                  <time
+                    datetime={new Date(logTimestamp).toISOString()}
+                    class="text-surface-200"
+                  >
+                    {formatFetchLogTimestamp(log)}
+                  </time>
+                  <span class="text-surface-400">
+                    ({formatDiagnosticPastTime(logTimestamp)})
+                  </span>
+                </div>
+                <span class="text-surface-300">
+                  {log.articlesFound} found · {log.articlesNew} new
+                </span>
+              </div>
+              {#if log.errorMessage}
+                <p class="mt-1 break-words text-error-300">
+                  {log.errorMessage}
+                </p>
+              {/if}
+            </li>
+          {/each}
+        </ul>
+      {/if}
+    </details>
+  {/if}
 
   {#if showRedirectBanner}
     <section
