@@ -2,6 +2,8 @@ import { getDb } from '#lib/server/db/index.ts';
 import {
   ArticleCursorError,
   buildArticleCursorWhereClause,
+  buildSnapshotUnreadClause,
+  buildSnapshotVisibleClause,
   chronologicalOrderByClause,
   decodeArticleCursor,
   effectiveTimestampExpression,
@@ -10,9 +12,11 @@ import {
   rankingOrderExpression,
   type ArticleCursor,
   type ArticleSort,
+  type SnapshotWatermarks,
 } from '#lib/server/ranking.ts';
 import {
   captureStateSnapshot,
+  getScoreHistoryWatermark,
   getServerStateRevision,
 } from '#lib/server/state-revision.ts';
 
@@ -251,6 +255,7 @@ export function getFeedArticles(
     decodedCursor?.ashId ?? initialSnapshot?.historyWatermark;
   const snapshotUiId =
     decodedCursor?.uiId ?? initialSnapshot?.interactionWatermark;
+  const snapshotShId = decodedCursor?.shId ?? initialSnapshot?.scoreWatermark;
 
   const filterWhere = [
     'a.hidden = 0',
@@ -329,7 +334,65 @@ export function getFeedArticles(
       FeedArticleRow & { _cursor_score: number; _cursor_ts: number }
     >;
   } else {
-    const postWhere: string[] = ['1 = 1'];
+    const useSnapshotRetention = Boolean(
+      decodedCursor || offset > 0 || (options.excludeIds?.length ?? 0) > 0,
+    );
+    const rankedPreWhere: string[] = [];
+    const rankedPreParams: Array<string | number> = [];
+
+    if (useSnapshotRetention) {
+      const currentServerRevision = getServerStateRevision(db);
+      const watermarks: SnapshotWatermarks | undefined =
+        typeof snapshotAshId === 'number' &&
+        Number.isSafeInteger(snapshotAshId) &&
+        snapshotAshId >= 0 &&
+        typeof snapshotUiId === 'number' &&
+        Number.isSafeInteger(snapshotUiId) &&
+        snapshotUiId >= 0
+          ? {
+              ashId: snapshotAshId,
+              uiId: snapshotUiId,
+              revisionChanged:
+                decodedCursor?.revision !== undefined
+                  ? currentServerRevision !== decodedCursor.revision
+                  : false,
+            }
+          : undefined;
+      const snapshotVisible = buildSnapshotVisibleClause(
+        'a',
+        cursorSnapshotAt,
+        watermarks,
+      );
+      rankedPreWhere.push(snapshotVisible.sql);
+      rankedPreParams.push(...snapshotVisible.params);
+      if (options.unreadOnly) {
+        const snapshotUnread = buildSnapshotUnreadClause(
+          'a',
+          cursorSnapshotAt,
+          watermarks,
+        );
+        rankedPreWhere.push(snapshotUnread.sql);
+        rankedPreParams.push(...snapshotUnread.params);
+      }
+      rankedPreWhere.push('a.feed_id = ?', 'a.fetched_at <= ?');
+      rankedPreParams.push(options.feedId, cursorSnapshotAt);
+    } else {
+      rankedPreWhere.push(...filterWhere);
+      rankedPreParams.push(...filterParams);
+      if (explicitSnapshotAt === undefined) {
+        rankedPreWhere.push('a.fetched_at <= ?');
+        rankedPreParams.push(cursorSnapshotAt);
+      }
+    }
+
+    const postWhere: string[] = useSnapshotRetention
+      ? [
+          's.hidden = 0',
+          's.thumbs_down = 0',
+          's.rejected = 0',
+          ...(options.unreadOnly ? ['s.read = 0'] : []),
+        ]
+      : ['1 = 1'];
     const postParams: Array<string | number> = [];
 
     if (decodedCursor) {
@@ -350,16 +413,32 @@ export function getFeedArticles(
       }
     }
 
-    const scoreExpr = rankingOrderExpression('a', cursorSnapshotAt);
+    const reconstructScoreWatermark =
+      useSnapshotRetention &&
+      typeof snapshotShId === 'number' &&
+      Number.isSafeInteger(snapshotShId) &&
+      snapshotShId >= 0 &&
+      getScoreHistoryWatermark(db) > snapshotShId
+        ? snapshotShId
+        : undefined;
+    const scoreExpr = rankingOrderExpression(
+      'a',
+      cursorSnapshotAt,
+      reconstructScoreWatermark,
+    );
     rawRows = db
       .prepare(
         `
         WITH scored AS (
           SELECT a.id,
+                 a.read,
+                 a.hidden,
+                 COALESCE(a.rejected, 0) AS rejected,
+                 a.thumbs_down,
                  ${effectiveTimestampExpression('a')} AS effective_ts,
                  ${scoreExpr} AS effective_score
           FROM articles a
-          WHERE ${filterWhere.join(' AND ')}
+          WHERE ${rankedPreWhere.join(' AND ')}
         ),
         page AS (
           SELECT s.id, s.effective_ts, s.effective_score
@@ -377,7 +456,12 @@ export function getFeedArticles(
         ORDER BY p.effective_score DESC, p.effective_ts DESC, p.id DESC
       `,
       )
-      .all(...filterParams, ...postParams, limit + 1, effectiveOffset) as Array<
+      .all(
+        ...rankedPreParams,
+        ...postParams,
+        limit + 1,
+        effectiveOffset,
+      ) as Array<
       FeedArticleRow & { _cursor_score: number; _cursor_ts: number }
     >;
   }
@@ -396,6 +480,9 @@ export function getFeedArticles(
             ? { ashId: snapshotAshId }
             : {}),
           ...(typeof snapshotUiId === 'number' ? { uiId: snapshotUiId } : {}),
+          ...(sort === 'ranked' && typeof snapshotShId === 'number'
+            ? { shId: snapshotShId }
+            : {}),
           ...(sort === 'ranked'
             ? { score: Number(last._cursor_score ?? 0) }
             : {}),

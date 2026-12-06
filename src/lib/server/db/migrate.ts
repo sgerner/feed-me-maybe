@@ -1980,6 +1980,33 @@ const migrations: Migration[] = [
     },
   },
   {
+    version: 223,
+    name: 'article_score_history',
+    apply: (db) => {
+      db.prepare(
+        `CREATE TABLE IF NOT EXISTS article_score_history (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          article_id TEXT NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
+          before_score REAL NOT NULL,
+          after_score REAL NOT NULL,
+          base_watermark INTEGER NOT NULL DEFAULT 0,
+          reason TEXT NOT NULL DEFAULT '',
+          trigger_article_id TEXT,
+          created_at INTEGER NOT NULL
+        )`,
+      ).run();
+      db.prepare(
+        'CREATE INDEX IF NOT EXISTS idx_article_score_history_lookup ON article_score_history(article_id, id, before_score)',
+      ).run();
+      db.prepare(
+        'CREATE INDEX IF NOT EXISTS idx_article_score_history_trigger_open ON article_score_history(trigger_article_id, id) WHERE trigger_article_id IS NOT NULL',
+      ).run();
+      db.prepare(
+        'CREATE INDEX IF NOT EXISTS idx_article_score_history_created_at ON article_score_history(created_at)',
+      ).run();
+    },
+  },
+  {
     version: 156,
     name: 'webhooks_presets_and_durable_deliveries',
     apply: (db) => {

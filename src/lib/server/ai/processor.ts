@@ -35,6 +35,7 @@ import {
   applyPreferenceModelToArticle,
   updateHeuristicScore,
 } from '#lib/server/preferences.ts';
+import { withScoreMutationContext } from '#lib/server/score-history.ts';
 import { markArticleForRankingRefresh } from '#lib/server/ranking-freshness.ts';
 import { isRankingProviderConfigured } from './jev';
 import { redactSecrets } from './redact';
@@ -1081,16 +1082,18 @@ export async function processArticle(
         ).run(articleId);
       }
 
-      if (
-        visible &&
-        !readerState.read &&
-        !readerState.saved &&
-        !readerState.thumbs_up
-      ) {
-        applyPreferenceModelToArticle(articleId);
-      } else {
-        updateHeuristicScore(articleId);
-      }
+      withScoreMutationContext({ db, reason: 'background' }, () => {
+        if (
+          visible &&
+          !readerState.read &&
+          !readerState.saved &&
+          !readerState.thumbs_up
+        ) {
+          applyPreferenceModelToArticle(articleId);
+        } else {
+          updateHeuristicScore(articleId);
+        }
+      });
 
       if (
         refreshRanking &&

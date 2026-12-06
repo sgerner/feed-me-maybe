@@ -16,6 +16,12 @@ import {
 } from '#lib/server/preferences.ts';
 import type { InteractionType } from '#lib/server/interactions.ts';
 import { wakePoller } from '#lib/server/poller.ts';
+import {
+  captureAllEffectiveScores,
+  captureEffectiveScores,
+  recordScoreChangesFromBeforeMap,
+  withScoreMutationContext,
+} from '#lib/server/score-history.ts';
 
 const FEEDBACK_REVISION_SETTING = 'ranking_feedback_revision';
 const VISIBLE_ARTICLE_LIMIT = 30;
@@ -396,13 +402,20 @@ export function refreshRankingAfterProfileMutations(
            requested_revision = MAX(ranking_refresh_queue.requested_revision, excluded.requested_revision),
            not_before = MAX(ranking_refresh_queue.not_before, excluded.not_before)`,
       ).run(revision, now, RANKING_REFRESH_RATE_LIMIT_MS, now, enabledJson);
+      const beforeClearScores = captureEffectiveScores(db, allEnabledIds);
       db.prepare(
         `UPDATE articles
          SET jev_score = NULL, jev_processed_at = NULL, jev_error = '', combined_score = NULL
          WHERE id IN (SELECT value FROM json_each(?))`,
       ).run(enabledJson);
+      recordScoreChangesFromBeforeMap(db, beforeClearScores, {
+        now,
+        reason: 'reversal',
+      });
     }
-    updateHeuristicScores(allExistingIds, { now, db });
+    withScoreMutationContext({ db, reason: 'reversal' }, () => {
+      updateHeuristicScores(allExistingIds, { now, db });
+    });
     if (allEnabledIds.length > 0) {
       db.prepare(
         `UPDATE ranking_refresh_queue
@@ -506,10 +519,14 @@ function refreshCohortTargets(input: {
         input.now,
         enabledJson,
       );
+      const beforeClearScores = captureEffectiveScores(db, enabledTargetIds);
       db.prepare(
         `UPDATE articles SET jev_score = NULL, jev_processed_at = NULL, jev_error = '', combined_score = NULL
          WHERE id IN (SELECT value FROM json_each(?))`,
       ).run(enabledJson);
+      recordScoreChangesFromBeforeMap(db, beforeClearScores, {
+        now: input.now,
+      });
     }
 
     const unhiddenSet = new Set(reconciled.unhiddenArticleIds);
@@ -639,24 +656,32 @@ export function refreshRankingAfterFeedback(input: {
     ? runMemoryUpdate()
     : db.transaction(runMemoryUpdate).immediate();
 
-  const { targetIds, enabledTargetIds } = refreshCohortTargets({
-    articleIds,
-    changedFeatureKeys: [...learnedFeatures],
-    visibleArticleIds: input.visibleArticleIds,
-    includeFeedSiblings:
-      input.includeFeedSiblings ??
-      (input.type !== 'read' && input.type !== 'open'),
-    preserveHiddenArticleIds: input.preserveHiddenArticleIds,
-    preserveCachedRankingIds:
-      input.type === 'open' ? getHiddenArticleIds(articleIds) : [],
-    allowAutoHideReconcileUnhide:
-      input.type === 'thumbs_up' ||
-      input.type === 'boost' ||
-      input.type === 'save',
-    revision,
-    now,
-    wakePoller: input.wakePoller,
-  });
+  const { targetIds, enabledTargetIds } = withScoreMutationContext(
+    {
+      db,
+      reason: input.type,
+      triggerArticleId: articleIds.length === 1 ? articleIds[0] : null,
+    },
+    () =>
+      refreshCohortTargets({
+        articleIds,
+        changedFeatureKeys: [...learnedFeatures],
+        visibleArticleIds: input.visibleArticleIds,
+        includeFeedSiblings:
+          input.includeFeedSiblings ??
+          (input.type !== 'read' && input.type !== 'open'),
+        preserveHiddenArticleIds: input.preserveHiddenArticleIds,
+        preserveCachedRankingIds:
+          input.type === 'open' ? getHiddenArticleIds(articleIds) : [],
+        allowAutoHideReconcileUnhide:
+          input.type === 'thumbs_up' ||
+          input.type === 'boost' ||
+          input.type === 'save',
+        revision,
+        now,
+        wakePoller: input.wakePoller,
+      }),
+  );
 
   return {
     revision,
@@ -1133,6 +1158,7 @@ export function refreshRankingAfterGlobalProfileMutation(
         db.prepare('SELECT 1 FROM user_preference_memory LIMIT 1').get(),
       );
 
+      const beforeRebuildScores = captureAllEffectiveScores(db);
       if (interactionsCleared && !hasPreferences) {
         // After reset_training clears preferences and training interactions,
         // every article's heuristic score equals the non-personalized base
@@ -1353,6 +1379,11 @@ export function refreshRankingAfterGlobalProfileMutation(
           ).run(overridesJson);
         }
       }
+
+      recordScoreChangesFromBeforeMap(db, beforeRebuildScores, {
+        now,
+        reason: 'preference',
+      });
 
       const activeCount = queueActiveWindowRankingRefresh({
         now,

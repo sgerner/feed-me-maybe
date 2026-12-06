@@ -211,6 +211,34 @@ export const articles = sqliteTable(
   },
 );
 
+// ── Article Score History ──
+export const articleScoreHistory = sqliteTable(
+  'article_score_history',
+  {
+    id: integer('id').primaryKey({ autoIncrement: true }),
+    articleId: text('article_id')
+      .notNull()
+      .references(() => articles.id, { onDelete: 'cascade' }),
+    beforeScore: real('before_score').notNull(),
+    afterScore: real('after_score').notNull(),
+    baseWatermark: integer('base_watermark').notNull().default(0),
+    reason: text('reason').notNull().default(''),
+    triggerArticleId: text('trigger_article_id'),
+    createdAt: integer('created_at', { mode: 'timestamp' }).notNull(),
+  },
+  (table) => [
+    index('idx_article_score_history_lookup').on(
+      table.articleId,
+      table.id,
+      table.beforeScore,
+    ),
+    index('idx_article_score_history_trigger_open')
+      .on(table.triggerArticleId, table.id)
+      .where(sql`${table.triggerArticleId} IS NOT NULL`),
+    index('idx_article_score_history_created_at').on(table.createdAt),
+  ],
+);
+
 // ── Article AI Metadata ──
 export const articleAiMetadata = sqliteTable(
   'article_ai_metadata',

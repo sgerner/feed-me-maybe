@@ -28,6 +28,7 @@ import {
   bumpServerStateRevision,
   getServerStateRevision,
 } from '#lib/server/state-revision.ts';
+import { withScoreMutationContext } from '#lib/server/score-history.ts';
 import { getUnreadableCredentialError } from '#lib/server/webhook-credentials.ts';
 import { dispatchWebhookEvent } from '#lib/server/webhooks.ts';
 import { buildArticleWebhookPayloadsBatch } from '#lib/server/webhook-payload.ts';
@@ -1793,7 +1794,9 @@ export function applyArticleState(
         }
 
         if (repeatChangedIds.length > 0) {
-          updateHeuristicScores(repeatChangedIds);
+          withScoreMutationContext({ db, reason: 'hide_on_open' }, () => {
+            updateHeuristicScores(repeatChangedIds);
+          });
         }
       } else if (
         input.action === 'unread' ||
@@ -1823,15 +1826,24 @@ export function applyArticleState(
               }),
             })),
           );
-          const refresh = refreshRankingAfterReversal({
-            articleIds: changedArticleIds,
-            changedFeatureKeys: [...reversedFeatures],
-            visibleArticleIds: input.visibleArticleIds,
-            includeFeedSiblings: input.action !== 'unread',
-            preserveHiddenArticleIds,
-            allowAutoHideReconcileUnhide: reversedNegativeFeedback,
-            wakePoller: false,
-          });
+          const refresh = withScoreMutationContext(
+            {
+              db,
+              reason: input.action === 'unread' ? 'unread' : 'reversal',
+              triggerArticleId:
+                changedArticleIds.length === 1 ? changedArticleIds[0] : null,
+            },
+            () =>
+              refreshRankingAfterReversal({
+                articleIds: changedArticleIds,
+                changedFeatureKeys: [...reversedFeatures],
+                visibleArticleIds: input.visibleArticleIds,
+                includeFeedSiblings: input.action !== 'unread',
+                preserveHiddenArticleIds,
+                allowAutoHideReconcileUnhide: reversedNegativeFeedback,
+                wakePoller: false,
+              }),
+          );
           shouldWakePoller ||= refresh.enabledArticleIds.length > 0;
         }
       } else if (input.action === 'state_change') {
@@ -1893,15 +1905,36 @@ export function applyArticleState(
           for (const key of patchReversal.reversedFeatures) {
             reversedFeatures.add(key);
           }
-          const refresh = refreshRankingAfterReversal({
-            articleIds: changedArticleIds,
-            changedFeatureKeys: [...reversedFeatures],
-            visibleArticleIds: input.visibleArticleIds,
-            includeFeedSiblings: hasExplicitPatchChange,
-            preserveHiddenArticleIds,
-            allowAutoHideReconcileUnhide: reversedNegativeFeedback,
-            wakePoller: false,
-          });
+          const patchMarkedUnread = changedItems.some(
+            (change) => change.before.read && !change.after.read,
+          );
+          const patchMarkedRead =
+            !patchMarkedUnread &&
+            changedItems.some(
+              (change) => !change.before.read && change.after.read,
+            );
+          const refresh = withScoreMutationContext(
+            {
+              db,
+              reason: patchMarkedUnread
+                ? 'unread'
+                : patchMarkedRead
+                  ? 'read'
+                  : 'reversal',
+              triggerArticleId:
+                changedArticleIds.length === 1 ? changedArticleIds[0] : null,
+            },
+            () =>
+              refreshRankingAfterReversal({
+                articleIds: changedArticleIds,
+                changedFeatureKeys: [...reversedFeatures],
+                visibleArticleIds: input.visibleArticleIds,
+                includeFeedSiblings: hasExplicitPatchChange,
+                preserveHiddenArticleIds,
+                allowAutoHideReconcileUnhide: reversedNegativeFeedback,
+                wakePoller: false,
+              }),
+          );
           shouldWakePoller ||= refresh.enabledArticleIds.length > 0;
         }
       }
@@ -2555,16 +2588,28 @@ export function undoArticleState(
         if (enqueueAiForEligibleArticles(changedRestored, { now }) > 0) {
           shouldWakePoller = true;
         }
-        const refresh = refreshRankingAfterReversal({
-          articleIds: changedRestored,
-          changedFeatureKeys: [...reversedFeatures],
-          visibleArticleIds:
-            typeof input === 'string' ? undefined : input.visibleArticleIds,
-          includeFeedSiblings: hasExplicitUndoChange,
-          preserveHiddenArticleIds,
-          allowAutoHideReconcileUnhide: canUnhideSiblings,
-          wakePoller: false,
-        });
+        const undoMarkedUnread = pendingArticleRestores.some(
+          (item) => !item.state.read,
+        );
+        const refresh = withScoreMutationContext(
+          {
+            db,
+            reason: undoMarkedUnread ? 'unread' : 'reversal',
+            triggerArticleId:
+              changedRestored.length === 1 ? changedRestored[0] : null,
+          },
+          () =>
+            refreshRankingAfterReversal({
+              articleIds: changedRestored,
+              changedFeatureKeys: [...reversedFeatures],
+              visibleArticleIds:
+                typeof input === 'string' ? undefined : input.visibleArticleIds,
+              includeFeedSiblings: hasExplicitUndoChange,
+              preserveHiddenArticleIds,
+              allowAutoHideReconcileUnhide: canUnhideSiblings,
+              wakePoller: false,
+            }),
+        );
         shouldWakePoller ||= refresh.enabledArticleIds.length > 0;
       }
       serverRevision =

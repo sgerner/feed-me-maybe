@@ -30,6 +30,7 @@ import {
   truncateSummary,
 } from '#lib/server/normalization.ts';
 import { refreshCombinedScore } from '#lib/server/scoring.ts';
+import { withScoreHistorySuppressed } from '#lib/server/score-history.ts';
 import { dispatchWebhookEvent } from '#lib/server/webhooks.ts';
 import {
   buildArticleWebhookPayloadsBatch,
@@ -2738,30 +2739,34 @@ export function commitFetchedFeedResult(options: {
     flushPendingInserts();
 
     if (newArticleIds.length > 0) {
-      let batchHiddenIds: Set<string> | null = null;
-      if (
-        'applyPreferenceModelToArticles' in preferencesMod &&
-        typeof preferencesMod.applyPreferenceModelToArticles === 'function'
-      ) {
-        const result = preferencesMod.applyPreferenceModelToArticles(
-          newArticleIds,
-          { db, now: batchFetchedAt },
-        );
-        if (result instanceof Set) {
-          batchHiddenIds = result;
-        }
-      } else {
-        for (const articleId of newArticleIds) {
-          if (options.now !== undefined) {
-            preferencesMod.applyPreferenceModelToArticle(articleId, {
-              db,
-              now: batchFetchedAt,
-            });
-          } else {
-            preferencesMod.applyPreferenceModelToArticle(articleId);
+      const batchHiddenIds = withScoreHistorySuppressed(
+        (): Set<string> | null => {
+          if (
+            'applyPreferenceModelToArticles' in preferencesMod &&
+            typeof preferencesMod.applyPreferenceModelToArticles === 'function'
+          ) {
+            const result = preferencesMod.applyPreferenceModelToArticles(
+              newArticleIds,
+              { db, now: batchFetchedAt },
+            );
+            if (result instanceof Set) {
+              return result;
+            }
+            return null;
           }
-        }
-      }
+          for (const articleId of newArticleIds) {
+            if (options.now !== undefined) {
+              preferencesMod.applyPreferenceModelToArticle(articleId, {
+                db,
+                now: batchFetchedAt,
+              });
+            } else {
+              preferencesMod.applyPreferenceModelToArticle(articleId);
+            }
+          }
+          return null;
+        },
+      );
 
       const visibilityById = new Map<
         string,
