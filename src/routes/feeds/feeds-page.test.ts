@@ -24,6 +24,7 @@ import {
 } from '#lib/utils/keyboard-shortcuts.ts';
 import { isBrokenThumbnailElement } from '#lib/client/article-card.ts';
 import {
+  buildOpmlExportHref,
   formatSavedBookmarkDeleteWarning,
   isErroredFeed,
   resolveFeedDisplayStatus,
@@ -227,6 +228,8 @@ type FeedsPageMocks = {
   refreshAll: ReturnType<typeof vi.fn>;
   fetchWithCsrf: ReturnType<typeof vi.fn>;
   importOpmlWithToasts: ReturnType<typeof vi.fn>;
+  importOpmlUrlWithToasts: ReturnType<typeof vi.fn>;
+  buildOpmlExportHref: typeof buildOpmlExportHref;
   cancelFeedSync: ReturnType<typeof vi.fn>;
   retryFailedCrawls: ReturnType<typeof vi.fn>;
   syncOfflineFeedAction: ReturnType<typeof vi.fn>;
@@ -822,6 +825,8 @@ describe('feeds page batch delete alertdialog accessibility', () => {
         'export const refreshAll = (...args) => globalThis.__feedsPageTestMocks.refreshAll(...args);',
         'export const fetchWithCsrf = (...args) => globalThis.__feedsPageTestMocks.fetchWithCsrf(...args);',
         'export const importOpmlWithToasts = (...args) => globalThis.__feedsPageTestMocks.importOpmlWithToasts(...args);',
+        'export const importOpmlUrlWithToasts = (...args) => globalThis.__feedsPageTestMocks.importOpmlUrlWithToasts(...args);',
+        'export const buildOpmlExportHref = (...args) => globalThis.__feedsPageTestMocks.buildOpmlExportHref(...args);',
         'export const cancelFeedSync = (...args) => globalThis.__feedsPageTestMocks.cancelFeedSync(...args);',
         'export const retryFailedCrawls = (...args) => globalThis.__feedsPageTestMocks.retryFailedCrawls(...args);',
         'export const syncOfflineFeedAction = (...args) => globalThis.__feedsPageTestMocks.syncOfflineFeedAction(...args);',
@@ -950,12 +955,17 @@ describe('feeds page batch delete alertdialog accessibility', () => {
       'src/lib/components/FeedIcon.svelte',
       'FeedIcon.mjs',
     );
+    const opmlImportSummaryUrl = await compileSvelteToMjs(
+      'src/lib/components/OpmlImportSummary.svelte',
+      'OpmlImportSummary.mjs',
+    );
     const feedsPageUrl = await compileSvelteToMjs(
       'src/routes/feeds/+page.svelte',
       'FeedsPage.mjs',
       {
         '#lib/components/FeedConfirmDialog.svelte': feedConfirmDialogUrl,
         '#lib/components/FeedIcon.svelte': feedIconUrl,
+        '#lib/components/OpmlImportSummary.svelte': opmlImportSummaryUrl,
       },
     );
 
@@ -990,6 +1000,8 @@ describe('feeds page batch delete alertdialog accessibility', () => {
         json: async () => ({ updated: 1 }),
       }),
       importOpmlWithToasts: vi.fn(),
+      importOpmlUrlWithToasts: vi.fn().mockResolvedValue(undefined),
+      buildOpmlExportHref,
       cancelFeedSync: vi.fn(),
       retryFailedCrawls: vi.fn().mockResolvedValue(true),
       syncOfflineFeedAction: vi.fn().mockResolvedValue(undefined),
@@ -2725,5 +2737,135 @@ describe('feeds page batch delete alertdialog accessibility', () => {
     expect(target.textContent).toContain('Password unreadable');
     expect(target.textContent).toContain('Cookie unreadable');
     expect(target.textContent).not.toContain('Saved ••••••••');
+  });
+
+  it('displays per-outline OPML warnings inside OpmlImportSummary, imports remote OPML URLs inline, and supports inline + bulk Export OPML filters on /feeds', async () => {
+    const target = mountFeedsPage([
+      {
+        id: 'feed-active-tech',
+        url: 'https://tech.example/rss.xml',
+        title: 'Tech Active',
+        category: 'Tech',
+        enabled: 1,
+        error_count: 0,
+        health_status: 'healthy',
+        unread_count: 4,
+        saved_count: 0,
+        visible_count: 10,
+      },
+      {
+        id: 'feed-paused-tech',
+        url: 'https://paused.example/rss.xml',
+        title: 'Tech Paused',
+        category: 'Tech',
+        enabled: 0,
+        error_count: 0,
+        health_status: 'disabled',
+        unread_count: 0,
+        saved_count: 0,
+        visible_count: 2,
+      },
+      {
+        id: 'feed-410-news',
+        url: 'https://retired.example/rss.xml',
+        title: 'Retired News',
+        category: 'News',
+        enabled: 1,
+        poll_suspended_reason: 'gone_410',
+        error_count: 1,
+        health_status: 'suspended',
+        unread_count: 1,
+        saved_count: 0,
+        visible_count: 3,
+      } as TestFeed,
+    ]);
+
+    // 1. Inline remote OPML URL submission surfaces invalid fmmCssSelector warning via OpmlImportSummary.svelte
+    const urlInput = document.getElementById(
+      'feeds-remote-opml-url',
+    ) as HTMLInputElement;
+    expect(urlInput).not.toBeNull();
+    urlInput.value = 'https://example.org/team-feeds.opml';
+    urlInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+
+    const importUrlBtn = findButtonByText(target, 'Import URL');
+    expect(importUrlBtn.getAttribute('aria-disabled')).not.toBe('true');
+    importUrlBtn.click();
+    await flushUi();
+
+    expect(mocks.importOpmlUrlWithToasts).toHaveBeenCalledTimes(1);
+    expect(mocks.importOpmlUrlWithToasts.mock.calls[0]?.[0]).toBe(
+      'https://example.org/team-feeds.opml',
+    );
+    const remoteCallOpts = mocks.importOpmlUrlWithToasts.mock.calls[0]?.[1] as {
+      onStart?: () => void;
+      onResult?: (res: {
+        imported: number;
+        added: number;
+        updated: number;
+        unchanged: number;
+        errors: string[];
+        warnings?: string[];
+      }) => void;
+    };
+    remoteCallOpts.onStart?.();
+    remoteCallOpts.onResult?.({
+      imported: 1,
+      added: 1,
+      updated: 0,
+      unchanged: 0,
+      errors: [],
+      warnings: [
+        'Ignored invalid fmmCssSelector "div[" on https://tech.example/rss.xml; imported subscription without custom selector.',
+      ],
+    });
+    await flushUi();
+
+    expect(target.textContent).toContain('OPML import summary');
+    expect(target.textContent).toContain(
+      'Ignored invalid fmmCssSelector "div[" on https://tech.example/rss.xml',
+    );
+    findButtonByText(target, 'Dismiss').click();
+    await flushUi();
+
+    // 2. Inline Export OPML menu exposes Active only, All subscriptions, and category filters in <= 2 clicks
+    const exportTrigger = document.getElementById(
+      'feeds-export-opml-trigger',
+    ) as HTMLButtonElement;
+    expect(exportTrigger).not.toBeNull();
+    expect(exportTrigger.getAttribute('aria-expanded')).toBe('false');
+    exportTrigger.click();
+    await flushUi();
+
+    expect(exportTrigger.getAttribute('aria-expanded')).toBe('true');
+    const exportMenu = document.getElementById('feeds-export-opml-menu');
+    expect(exportMenu).not.toBeNull();
+    const menuHrefs = Array.from(exportMenu!.querySelectorAll('a')).map((a) =>
+      a.getAttribute('href'),
+    );
+    expect(menuHrefs).toContain('/api/opml/export?status=active');
+    expect(menuHrefs).toContain('/api/opml/export?status=all');
+    expect(menuHrefs).toContain('/api/opml/export?status=active&category=Tech');
+
+    // Pressing Escape closes the menu and restores focus to Export OPML trigger
+    dispatchEscape(exportMenu!);
+    await flushUi();
+    expect(document.getElementById('feeds-export-opml-menu')).toBeNull();
+    expect(document.activeElement).toBe(exportTrigger);
+
+    // 3. Selecting feeds exposes Export OPML in bulk selection actions
+    findButtonByText(target, 'Select shown').click();
+    await flushUi();
+
+    const bulkRegion = target.querySelector('[aria-label="Bulk feed actions"]');
+    expect(bulkRegion).not.toBeNull();
+    const bulkExportLink = Array.from(bulkRegion!.querySelectorAll('a')).find(
+      (a) => a.textContent?.trim() === 'Export OPML',
+    );
+    expect(bulkExportLink).not.toBeUndefined();
+    expect(bulkExportLink?.getAttribute('href')).toBe(
+      '/api/opml/export?status=active&id=feed-active-tech&id=feed-paused-tech&id=feed-410-news',
+    );
   });
 });

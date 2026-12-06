@@ -23,7 +23,9 @@ type OpmlViewsMocks = {
   goto: ReturnType<typeof vi.fn>;
   fetchWithCsrf: ReturnType<typeof vi.fn>;
   importOpmlWithToasts: ReturnType<typeof vi.fn>;
+  importOpmlUrlWithToasts: ReturnType<typeof vi.fn>;
   openOpmlImportPicker: ReturnType<typeof vi.fn>;
+  importOpmlUrl: ReturnType<typeof vi.fn>;
   reconcileOpmlOfflineCache: ReturnType<typeof vi.fn>;
   pageData: Record<string, unknown>;
 };
@@ -357,7 +359,9 @@ describe('OPML structured summary and full error disclosure across /settings and
                   return {
                     contents: `
                       export const importOpmlWithToasts = (...a) => globalThis.__opmlViewsTestMocks.importOpmlWithToasts(...a);
+                      export const importOpmlUrlWithToasts = (...a) => globalThis.__opmlViewsTestMocks.importOpmlUrlWithToasts(...a);
                       export const openOpmlImportPicker = (...a) => globalThis.__opmlViewsTestMocks.openOpmlImportPicker(...a);
+                      export const importOpmlUrl = (...a) => globalThis.__opmlViewsTestMocks.importOpmlUrl(...a);
                       export const reconcileOpmlOfflineCache = (...a) => globalThis.__opmlViewsTestMocks.reconcileOpmlOfflineCache(...a);
                     `,
                     loader: 'js',
@@ -401,7 +405,9 @@ describe('OPML structured summary and full error disclosure across /settings and
         json: async () => ({ success: true }),
       }),
       importOpmlWithToasts: vi.fn(),
+      importOpmlUrlWithToasts: vi.fn().mockResolvedValue(undefined),
       openOpmlImportPicker: vi.fn(),
+      importOpmlUrl: vi.fn().mockResolvedValue(undefined),
       reconcileOpmlOfflineCache: vi.fn().mockResolvedValue(undefined),
       pageData: { feedCategories: ['Tech'], userId: 'admin' },
     };
@@ -868,5 +874,84 @@ describe('OPML structured summary and full error disclosure across /settings and
     expect(dom.target.textContent).toContain('Step 1 of 2');
     expect(dom.target.textContent).toContain('Added feeds (4)');
     expect(dom.target.textContent).toContain('Continue (4)');
+
+    // Inline remote OPML URL form on /onboarding submits trimmed URL via importOpmlUrl
+    const onboardingUrlInput = dom.document.getElementById(
+      'onboarding-remote-opml-url',
+    ) as HTMLInputElement | null;
+    expect(onboardingUrlInput).not.toBeNull();
+    onboardingUrlInput!.value = 'https://remote.example/onboarding.opml';
+    onboardingUrlInput!.dispatchEvent(
+      new dom.document.defaultView!.Event('input', { bubbles: true }),
+    );
+    await flushUi(mod);
+
+    const onboardingForm = onboardingUrlInput!.closest('form');
+    expect(onboardingForm).not.toBeNull();
+    onboardingForm!.dispatchEvent(
+      new dom.document.defaultView!.Event('submit', {
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    await flushUi(mod);
+    expect(mocks.importOpmlUrl).toHaveBeenCalledWith(
+      'https://remote.example/onboarding.opml',
+      expect.any(Object),
+    );
+  });
+
+  it('submits inline remote OPML URLs from /settings Data and privacy section', async () => {
+    const dom = installLinkedomDom();
+    cleanupFns.push(() => dom.restore());
+
+    const mod = (await import(
+      pathToFileURL(bundlePath).href
+    )) as ViewsBundleModule;
+    bundleMod = mod;
+    const instance = mod.mount(mod.SettingsPage, {
+      target: dom.target,
+      props: {
+        data: {
+          userId: 'admin',
+          pollInterval: 30,
+          articleOpenMode: 'inline',
+          hideOnOpen: false,
+          rankingProvider: 'jev',
+          rankingProviderConfigured: { jev: true, subq: false },
+        },
+        form: null,
+      },
+    });
+    cleanupFns.push(() => mod.unmount(instance));
+    await mod.tick();
+    mod.flushSync();
+
+    const settingsUrlInput = dom.document.getElementById(
+      'settings-remote-opml-url',
+    ) as HTMLInputElement | null;
+    expect(settingsUrlInput).not.toBeNull();
+    settingsUrlInput!.value = 'https://remote.example/settings-feeds.opml';
+    settingsUrlInput!.dispatchEvent(
+      new dom.document.defaultView!.Event('input', { bubbles: true }),
+    );
+    await mod.tick();
+    mod.flushSync();
+
+    const settingsForm = settingsUrlInput!.closest('form');
+    expect(settingsForm).not.toBeNull();
+    settingsForm!.dispatchEvent(
+      new dom.document.defaultView!.Event('submit', {
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    await mod.tick();
+    mod.flushSync();
+
+    expect(mocks.importOpmlUrlWithToasts).toHaveBeenCalledWith(
+      'https://remote.example/settings-feeds.opml',
+      expect.objectContaining({ userScope: 'admin' }),
+    );
   });
 });

@@ -220,9 +220,21 @@ export function extractFeedUrlCredentials(rawUrl: string): {
 }
 
 export function redactUrlCredentials(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  const nestedFeedMatch = /^(feed:)(https?:\/\/[\s\S]*)$/i.exec(trimmed);
+  if (nestedFeedMatch) {
+    const redactedInner = redactUrlCredentials(nestedFeedMatch[2]);
+    return redactedInner === nestedFeedMatch[2]
+      ? rawUrl
+      : `${nestedFeedMatch[1]}${redactedInner}`;
+  }
   try {
-    const parsed = new URL(rawUrl.trim());
-    if (!parsed.username && !parsed.password) return rawUrl;
+    const parsed = new URL(trimmed);
+    if (!parsed.username && !parsed.password) {
+      return /\/\/[^/\s?#]+@/.test(rawUrl)
+        ? rawUrl.replace(/\/\/[^/\s?#]+@/g, '//')
+        : rawUrl;
+    }
     parsed.username = '';
     parsed.password = '';
     return parsed.href;

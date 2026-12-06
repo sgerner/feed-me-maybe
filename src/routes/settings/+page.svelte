@@ -7,7 +7,11 @@
   import { ARTICLE_OPEN_MODES } from '#lib/constants/article-open-modes.ts';
   import { fly } from 'svelte/transition';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
-  import { importOpmlWithToasts, type OpmlImportResult } from '#lib/feeds.ts';
+  import {
+    importOpmlUrlWithToasts,
+    importOpmlWithToasts,
+    type OpmlImportResult,
+  } from '#lib/feeds.ts';
   import { createFocusGuard } from '#lib/utils/focus.ts';
 
   let { data, form } = $props();
@@ -77,6 +81,10 @@
   let opmlErrorsOpen = $state(false);
   let opmlErrorsDetailsEl = $state<HTMLDetailsElement | null>(null);
   let importOpmlButtonEl = $state<HTMLButtonElement | null>(null);
+  let remoteOpmlUrl = $state('');
+  let remoteOpmlInputEl = $state<HTMLInputElement | null>(null);
+  let remoteOpmlSubmitEl = $state<HTMLButtonElement | null>(null);
+  let opmlDismissRestoreTarget = $state<'file' | 'url'>('file');
 
   async function dismissOpmlSummary(trigger?: HTMLElement | null) {
     const focusGuard = createFocusGuard(trigger);
@@ -84,14 +92,23 @@
     opmlImportError = '';
     opmlErrorsOpen = false;
     await tick();
-    focusGuard.restore([() => importOpmlButtonEl]);
+    focusGuard.restore([
+      () =>
+        opmlDismissRestoreTarget === 'url'
+          ? (remoteOpmlInputEl ?? importOpmlButtonEl)
+          : importOpmlButtonEl,
+      () => importOpmlButtonEl,
+    ]);
   }
 
-  function importOpml() {
-    importOpmlWithToasts({
+  function buildSettingsOpmlImportOptions(
+    triggerTarget: () => HTMLElement | null,
+    clearUrlOnCleanSuccess = false,
+  ) {
+    return {
       userScope: String(data.userId || 'admin'),
       isBusy: () => importingOpml,
-      setBusy: (busy) => {
+      setBusy: (busy: boolean) => {
         importingOpml = busy;
       },
       onStart: () => {
@@ -99,15 +116,18 @@
         opmlImportError = '';
         opmlErrorsOpen = false;
       },
-      onError: (message) => {
+      onError: (message: string) => {
         dataPrivacyOpen = true;
         opmlImportError = message;
       },
-      onResult: (result) => {
+      onResult: (result: OpmlImportResult) => {
         dataPrivacyOpen = true;
         opmlImportResult = result;
         opmlErrorsOpen =
           result.added + result.updated === 0 && result.errors.length > 0;
+        if (clearUrlOnCleanSuccess && result.errors.length === 0) {
+          remoteOpmlUrl = '';
+        }
       },
       onInspectErrors: async () => {
         dataPrivacyOpen = true;
@@ -128,8 +148,29 @@
           // Keep post-import summary and error disclosure if background refresh fails.
         }
       },
-      trigger: () => importOpmlButtonEl,
-    });
+      trigger: triggerTarget,
+    };
+  }
+
+  function importOpml() {
+    opmlDismissRestoreTarget = 'file';
+    importOpmlWithToasts(
+      buildSettingsOpmlImportOptions(() => importOpmlButtonEl),
+    );
+  }
+
+  async function importRemoteOpml(event: SubmitEvent) {
+    event.preventDefault();
+    const trimmed = remoteOpmlUrl.trim();
+    if (importingOpml || !trimmed) return;
+    opmlDismissRestoreTarget = 'url';
+    await importOpmlUrlWithToasts(
+      trimmed,
+      buildSettingsOpmlImportOptions(
+        () => remoteOpmlSubmitEl ?? remoteOpmlInputEl ?? importOpmlButtonEl,
+        true,
+      ),
+    );
   }
 </script>
 
@@ -546,6 +587,31 @@
             </svg>
             {importingOpml ? 'Importing…' : 'Import OPML'}
           </button>
+          <form
+            class="flex flex-1 items-center gap-2 sm:min-w-64"
+            onsubmit={(event) => void importRemoteOpml(event)}
+          >
+            <label class="sr-only" for="settings-remote-opml-url">
+              Remote OPML URL
+            </label>
+            <input
+              bind:this={remoteOpmlInputEl}
+              id="settings-remote-opml-url"
+              type="url"
+              class="input glass-input min-h-11 min-w-0 flex-1 text-xs"
+              bind:value={remoteOpmlUrl}
+              placeholder="https://…/feeds.opml"
+              disabled={importingOpml}
+            />
+            <button
+              bind:this={remoteOpmlSubmitEl}
+              type="submit"
+              class="action-btn min-h-11 shrink-0 px-3 py-2 text-xs"
+              disabled={importingOpml || !remoteOpmlUrl.trim()}
+            >
+              Import URL
+            </button>
+          </form>
           <a
             href="/api/opml/export"
             class="btn preset-filled-primary-500 inline-flex min-h-11 items-center justify-center gap-2 text-xs no-underline"

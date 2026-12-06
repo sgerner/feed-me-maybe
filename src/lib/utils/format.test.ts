@@ -8,6 +8,7 @@ import {
   MAX_OPEN_TAG_DEPTH,
   countUserContentIds,
   decodeHtmlEntities,
+  decodeXmlBytes,
   escapeHtmlAttribute,
   extractArticleHeadings,
   extractSameDocumentFragment,
@@ -1252,5 +1253,74 @@ describe('shared HTML scanner and entity helpers', () => {
         '<!DOCTYPE html [ <!ENTITY broken "a > b"> <p>Should be stripped</p><script>alert(1)</script>',
       ),
     ).toBe('');
+  });
+
+  it('decodes named HTML entities and XML byte encodings (UTF-8 BOM, UTF-16LE/BE, ISO-8859-1, windows-1252) without U+FFFD replacement characters', () => {
+    expect(
+      decodeHtmlEntities(
+        'Tech &mdash; News &nbsp; &copy; 2026 &reg; &trade; &euro; Café &eacute; &Eacute; &uuml; &Uuml; &ntilde; &OElig; &#xD800;',
+      ),
+    ).toBe('Tech — News   © 2026 ® ™ € Café é É ü Ü ñ Œ &#xD800;');
+
+    // ISO-8859-1 XML prolog bytes for "Café Münchner — Übung"
+    const latin1Header =
+      '<?xml version="1.0" encoding="ISO-8859-1"?><opml><body><outline text="Caf';
+    const latin1Tail = ' M\xfcnchner \xa9"/></body></opml>';
+    const latin1Str = `${latin1Header}\xe9${latin1Tail}`;
+    const latin1Bytes = Uint8Array.from(latin1Str, (ch) => ch.charCodeAt(0));
+    const decodedLatin1 = decodeXmlBytes(latin1Bytes);
+    expect(decodedLatin1).toContain('Café Münchner ©');
+    expect(decodedLatin1).not.toContain('\uFFFD');
+
+    // windows-1252 smart punctuation (0x93 “, 0x94 ”, 0x97 —)
+    const cp1252Prefix =
+      '<?xml version="1.0" encoding="windows-1252"?><opml><body><outline text="';
+    const cp1252Suffix = '"/></body></opml>';
+    const cp1252Bytes = new Uint8Array([
+      ...Array.from(cp1252Prefix, (c) => c.charCodeAt(0)),
+      0x93,
+      0x43,
+      0x61,
+      0x66,
+      0xe9,
+      0x20,
+      0x97,
+      0x20,
+      0xc9,
+      0x64,
+      0x94,
+      ...Array.from(cp1252Suffix, (c) => c.charCodeAt(0)),
+    ]);
+    const decodedCp1252 = decodeXmlBytes(cp1252Bytes);
+    expect(decodedCp1252).toContain('“Café — Éd”');
+    expect(decodedCp1252).not.toContain('\uFFFD');
+
+    // UTF-16LE with BOM
+    const utf16Text =
+      '<?xml version="1.0" encoding="UTF-16"?><opml><body><outline text="Ångström Café"/></body></opml>';
+    const utf16LeBytes = new Uint8Array(2 + utf16Text.length * 2);
+    utf16LeBytes[0] = 0xff;
+    utf16LeBytes[1] = 0xfe;
+    for (let i = 0; i < utf16Text.length; i += 1) {
+      const code = utf16Text.charCodeAt(i);
+      utf16LeBytes[2 + i * 2] = code & 0xff;
+      utf16LeBytes[2 + i * 2 + 1] = code >> 8;
+    }
+    const decodedUtf16Le = decodeXmlBytes(utf16LeBytes);
+    expect(decodedUtf16Le).toContain('Ångström Café');
+    expect(decodedUtf16Le).not.toContain('\uFFFD');
+
+    // UTF-16BE with BOM
+    const utf16BeBytes = new Uint8Array(2 + utf16Text.length * 2);
+    utf16BeBytes[0] = 0xfe;
+    utf16BeBytes[1] = 0xff;
+    for (let i = 0; i < utf16Text.length; i += 1) {
+      const code = utf16Text.charCodeAt(i);
+      utf16BeBytes[2 + i * 2] = code >> 8;
+      utf16BeBytes[2 + i * 2 + 1] = code & 0xff;
+    }
+    const decodedUtf16Be = decodeXmlBytes(utf16BeBytes);
+    expect(decodedUtf16Be).toContain('Ångström Café');
+    expect(decodedUtf16Be).not.toContain('\uFFFD');
   });
 });
