@@ -90,11 +90,6 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   }
 
   const db = getDb();
-  const feedCols = new Set(
-    (
-      db.prepare('PRAGMA table_info(feeds)').all() as Array<{ name: string }>
-    ).map((col) => col.name),
-  );
   const existing = db
     .prepare(
       `SELECT url, title, custom_title, source_type, enabled, use_proxy, fetch_full_text, css_selector, remove_selector, auth_username, auth_password, cookie_header, user_agent, poll_interval_mins, error_count, last_error, poll_suspended_reason, redirected_from_url FROM feeds WHERE id = ?`,
@@ -890,6 +885,13 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
           crossesOrigin = true;
         }
         if (crossesOrigin && !targetOriginAuthorized) {
+          const feedCols = new Set(
+            (
+              db.prepare('PRAGMA table_info(feeds)').all() as Array<{
+                name: string;
+              }>
+            ).map((col) => col.name),
+          );
           if (
             feedCols.has('auth_username') &&
             body.auth_username === undefined &&
@@ -1155,9 +1157,10 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
                  started_at = NULL,
                  scheduled_at = NULL
              WHERE type = ?
+               AND status IN ('queued', 'processing')
                AND status = 'queued'
-               AND json_valid(payload) = 1
-               AND json_extract(payload, '$.feedId') = ?`,
+               AND CASE WHEN json_valid(payload) = 1
+                        THEN json_extract(payload, '$.feedId') END = ?`,
           ).run(now, FEED_FETCH_JOB_TYPE, params.id);
         }
 
@@ -1194,7 +1197,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
             });
           }
           if (shouldForceOverwriteBackfill) {
-            queuedCrawls = enqueueFeedCrawlBackfill(params.id, { now });
+            queuedCrawls = enqueueFeedCrawlBackfill(params.id, { now, db });
           } else if (
             nextEnabled &&
             nextFetchFullText &&
@@ -1239,10 +1242,11 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
               reextractUnauthenticatedCrawls: Boolean(
                 authOrHeadersChanged || recoveredUnreadableSuspension,
               ),
+              db,
             });
             const retriedFailed =
               authOrHeadersChanged || recoveredUnreadableSuspension
-                ? retryFailedArticleCrawlsForFeed(params.id, { now })
+                ? retryFailedArticleCrawlsForFeed(params.id, { now, db })
                 : 0;
             queuedCrawls = unreadQueued + retriedFailed;
           }
@@ -1271,7 +1275,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
       });
     }
     if (shouldForceOverwriteBackfill && urlChanged) {
-      queuedCrawls = enqueueFeedCrawlBackfill(params.id, { now });
+      queuedCrawls = enqueueFeedCrawlBackfill(params.id, { now, db });
     } else if (
       urlChanged &&
       nextEnabled &&
@@ -1291,6 +1295,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         reextractCrawledWithSelector: Boolean(
           cssSelectorChanged && nextCssSelector,
         ),
+        db,
       });
     }
   } catch (error) {

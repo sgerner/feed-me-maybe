@@ -8269,4 +8269,371 @@ describe('feed job queue', () => {
       errorMessage: 'Feed not found',
     });
   });
+
+  it('queues up to 25 unread unsaved items in enqueueFeedCrawlBackfill without per-article savepoints or N+1 jobs queries, reusing settled jobs', async () => {
+    const { enqueueFeedCrawlBackfill } = await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, enabled, fetch_full_text, css_selector, remove_selector, created_at, updated_at
+      ) VALUES ('feed-bf-batch', 'https://bf-batch.example/rss', 'Batch Backfill', 1, 1, 'article', '.promo', ?, ?)`,
+    ).run(now, now);
+
+    const insertArticle = db.prepare(
+      `INSERT INTO articles (
+        id, feed_id, url, title, summary, content, body_origin, read, saved, hidden, published_at, fetched_at, created_at, updated_at
+      ) VALUES (?, 'feed-bf-batch', ?, ?, 'Short', '<p>Body</p>', 'crawled', 0, ?, 0, ?, ?, ?, ?)`,
+    );
+    for (let i = 0; i < 35; i++) {
+      const saved = i < 3 ? 1 : 0;
+      const ts = now - i * 1000;
+      insertArticle.run(
+        `bf-art-${i}`,
+        `https://bf-batch.example/p/${i}`,
+        `Post ${i}`,
+        saved,
+        ts,
+        ts,
+        ts,
+        ts,
+      );
+    }
+
+    const insertJob = db.prepare(
+      `INSERT INTO jobs (
+        id, type, status, payload, result, error_message, attempts, max_attempts, scheduled_at, completed_at, created_at
+      ) VALUES (?, 'article_crawl', ?, ?, ?, '', ?, 2, ?, ?, ?)`,
+    );
+    // Existing queued job on bf-art-3 (first unsaved unread item) that lacks forceOverwrite
+    insertJob.run(
+      'bf-job-queued',
+      'queued',
+      JSON.stringify({ articleId: 'bf-art-3', feedId: 'feed-bf-batch' }),
+      JSON.stringify({ retryAt: now + 60_000 }),
+      1,
+      now + 60_000,
+      null,
+      now - 500,
+    );
+    // Settled completed job + duplicate failed row on bf-art-4
+    insertJob.run(
+      'bf-job-settled-latest',
+      'completed',
+      JSON.stringify({ articleId: 'bf-art-4', feedId: 'feed-bf-batch' }),
+      JSON.stringify({ upgraded: true }),
+      1,
+      now - 2000,
+      now - 1000,
+      now - 2000,
+    );
+    insertJob.run(
+      'bf-job-settled-dup',
+      'failed',
+      JSON.stringify({ articleId: 'bf-art-4', feedId: 'feed-bf-batch' }),
+      JSON.stringify({ retryable: true }),
+      2,
+      now - 4000,
+      now - 3000,
+      now - 4000,
+    );
+
+    let queryExecutions = 0;
+    let transactionInvocations = 0;
+    const origPrepare = db.prepare.bind(db);
+    const origTransaction = db.transaction.bind(db);
+    const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      const stmt = origPrepare(sql);
+      return new Proxy(stmt, {
+        get(target, prop, receiver) {
+          const val = Reflect.get(target, prop, receiver);
+          if (
+            typeof val === 'function' &&
+            (prop === 'run' || prop === 'get' || prop === 'all')
+          ) {
+            return (...args: unknown[]) => {
+              queryExecutions += 1;
+              return (val as (...a: unknown[]) => unknown).apply(target, args);
+            };
+          }
+          return typeof val === 'function' ? val.bind(target) : val;
+        },
+      });
+    }) as typeof db.prepare);
+    const txSpy = vi.spyOn(db, 'transaction').mockImplementation(((
+      fn: (...args: unknown[]) => unknown,
+    ) => {
+      const wrapped = origTransaction(fn);
+      const proxyFn = (...args: unknown[]) => {
+        transactionInvocations += 1;
+        return wrapped(...args);
+      };
+      Object.assign(proxyFn, {
+        default: (...args: unknown[]) => {
+          transactionInvocations += 1;
+          return wrapped.default(...args);
+        },
+        deferred: (...args: unknown[]) => {
+          transactionInvocations += 1;
+          return wrapped.deferred(...args);
+        },
+        immediate: (...args: unknown[]) => {
+          transactionInvocations += 1;
+          return wrapped.immediate(...args);
+        },
+        exclusive: (...args: unknown[]) => {
+          transactionInvocations += 1;
+          return wrapped.exclusive(...args);
+        },
+      });
+      return proxyFn as ReturnType<typeof db.transaction>;
+    }) as typeof db.transaction);
+
+    let queued: number;
+    try {
+      queued = enqueueFeedCrawlBackfill('feed-bf-batch', { now });
+    } finally {
+      prepareSpy.mockRestore();
+      txSpy.mockRestore();
+    }
+
+    expect(queued).toBe(25);
+    expect(transactionInvocations).toBe(1);
+    expect(queryExecutions).toBeLessThanOrEqual(8);
+
+    const jobRows = db
+      .prepare(
+        `SELECT id, status, payload, result, attempts, scheduled_at
+         FROM jobs
+         WHERE type = 'article_crawl'
+         ORDER BY id ASC`,
+      )
+      .all() as Array<{
+      id: string;
+      status: string;
+      payload: string;
+      result: string;
+      attempts: number;
+      scheduled_at: number;
+    }>;
+    expect(jobRows).toHaveLength(25);
+    expect(jobRows.every((r) => r.status === 'queued')).toBe(true);
+    expect(
+      jobRows.every((r) => JSON.parse(r.payload).forceOverwrite === true),
+    ).toBe(true);
+    // Duplicate settled row was pruned and primary settled row was reused in-place
+    expect(jobRows.some((r) => r.id === 'bf-job-settled-latest')).toBe(true);
+    expect(jobRows.some((r) => r.id === 'bf-job-settled-dup')).toBe(false);
+    // Existing queued row was upgraded to forceOverwrite and its retry backoff cleared
+    const upgradedQueued = jobRows.find((r) => r.id === 'bf-job-queued');
+    expect(upgradedQueued).toMatchObject({
+      status: 'queued',
+      attempts: 0,
+      result: '{}',
+      scheduled_at: now,
+    });
+    // Saved articles (bf-art-0..2) were never queued
+    const queuedArticleIds = new Set(
+      jobRows.map((r) => JSON.parse(r.payload).articleId as string),
+    );
+    expect(queuedArticleIds.has('bf-art-0')).toBe(false);
+    expect(queuedArticleIds.has('bf-art-1')).toBe(false);
+    expect(queuedArticleIds.has('bf-art-2')).toBe(false);
+    expect(queuedArticleIds.has('bf-art-3')).toBe(true);
+    expect(queuedArticleIds.has('bf-art-27')).toBe(true);
+    expect(queuedArticleIds.has('bf-art-28')).toBe(false);
+  });
+
+  it('seeks indexed feed and article lookups after ANALYZE with zero SCAN feeds or full idx_jobs_article_lookup (type=?) scans', async () => {
+    const {
+      cancelQueuedArticleWorkForFeeds,
+      cancelQueuedCrawlWorkForFeeds,
+      cancelQueuedFeedFetchJobsForFeeds,
+      clearFailedArticleCrawlTombstonesForFeed,
+      clearFailedArticleCrawlTombstonesForFeeds,
+      enqueueFeedCrawlBackfill,
+      enqueueFeedFetchBatch,
+      enqueueFeedsCrawlBackfill,
+      enqueueUnreadStubCrawlsForFeed,
+      enqueueUnreadStubCrawlsForFeeds,
+      stampLegacyCrawlJobSettingsForFeed,
+      stampLegacyCrawlJobSettingsForFeeds,
+    } = await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.transaction(() => {
+      const insFeed = db.prepare(
+        `INSERT INTO feeds (
+          id, url, title, enabled, use_proxy, fetch_full_text, css_selector, remove_selector, created_at, updated_at
+        ) VALUES (?, ?, ?, 1, 0, 1, '.entry', '', ?, ?)`,
+      );
+      const insArt = db.prepare(
+        `INSERT INTO articles (
+          id, feed_id, url, title, summary, content, body_origin, read, saved, hidden, published_at, fetched_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, 'Stub', '<p>Stub</p>', 'summary', ?, 0, 0, ?, ?, ?, ?)`,
+      );
+      const insJob = db.prepare(
+        `INSERT INTO jobs (
+          id, type, status, payload, result, error_message, attempts, max_attempts, scheduled_at, completed_at, created_at
+        ) VALUES (?, ?, ?, ?, '{}', '', 0, 2, ?, ?, ?)`,
+      );
+      for (let f = 0; f < 60; f++) {
+        const feedId = `eqp-feed-${f}`;
+        insFeed.run(
+          feedId,
+          `https://eqp-${f}.example/rss`,
+          `EQP ${f}`,
+          now,
+          now,
+        );
+        for (let a = 0; a < 30; a++) {
+          const artId = `eqp-art-${f}-${a}`;
+          const ts = now - a * 1000;
+          insArt.run(
+            artId,
+            feedId,
+            `https://eqp-${f}.example/${a}`,
+            `T ${a}`,
+            a < 10 ? 0 : 1,
+            ts,
+            ts,
+            ts,
+            ts,
+          );
+          insJob.run(
+            `eqp-job-${f}-${a}`,
+            'article_crawl',
+            a % 3 === 0 ? 'failed' : 'completed',
+            JSON.stringify({ articleId: artId, feedId }),
+            ts,
+            ts,
+            ts,
+          );
+        }
+      }
+    })();
+
+    db.exec('ANALYZE');
+
+    const capturedPlans: Array<{ sql: string; details: string[] }> = [];
+    const origPrepare = db.prepare.bind(db);
+    const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      const stmt = origPrepare(sql);
+      const trimmed = sql.trim();
+      const canExplain = /^(SELECT|UPDATE|DELETE)\b/i.test(trimmed);
+      const recordPlan = (args: unknown[]) => {
+        if (!canExplain) return;
+        const planRows = origPrepare(`EXPLAIN QUERY PLAN ${trimmed}`).all(
+          ...args,
+        ) as Array<{ detail: string }>;
+        capturedPlans.push({
+          sql: trimmed,
+          details: planRows.map((r) => r.detail),
+        });
+      };
+      return new Proxy(stmt, {
+        get(target, prop, receiver) {
+          const val = Reflect.get(target, prop, receiver);
+          if (
+            typeof val === 'function' &&
+            (prop === 'run' || prop === 'get' || prop === 'all')
+          ) {
+            return (...args: unknown[]) => {
+              recordPlan(args);
+              return (val as (...a: unknown[]) => unknown).apply(target, args);
+            };
+          }
+          return typeof val === 'function' ? val.bind(target) : val;
+        },
+      });
+    }) as typeof db.prepare);
+
+    try {
+      stampLegacyCrawlJobSettingsForFeed(
+        'eqp-feed-0',
+        { cssSelector: '', useProxy: 0 },
+        db,
+      );
+      stampLegacyCrawlJobSettingsForFeeds(
+        [
+          {
+            feedId: 'eqp-feed-1',
+            previousSettings: { cssSelector: '', useProxy: 0 },
+          },
+          {
+            feedId: 'eqp-feed-2',
+            previousSettings: { cssSelector: '', useProxy: 0 },
+          },
+        ],
+        db,
+      );
+      clearFailedArticleCrawlTombstonesForFeed('eqp-feed-0', { now, db });
+      clearFailedArticleCrawlTombstonesForFeeds(['eqp-feed-1', 'eqp-feed-2'], {
+        now,
+        db,
+      });
+      enqueueUnreadStubCrawlsForFeed('eqp-feed-0', {
+        now,
+        clearTombstones: true,
+        reextractCrawledWithSelector: true,
+        db,
+      });
+      enqueueUnreadStubCrawlsForFeeds(
+        [
+          {
+            feedId: 'eqp-feed-1',
+            clearTombstones: true,
+            reextractCrawledWithSelector: true,
+          },
+          {
+            feedId: 'eqp-feed-2',
+            clearTombstones: true,
+            reextractCrawledWithSelector: false,
+          },
+        ],
+        { now, db },
+      );
+      enqueueFeedCrawlBackfill('eqp-feed-3', { now, db });
+      enqueueFeedsCrawlBackfill(['eqp-feed-4', 'eqp-feed-5'], { now, db });
+      enqueueFeedFetchBatch(['eqp-feed-0', 'eqp-feed-1'], {
+        force: true,
+        now,
+        db,
+      });
+      cancelQueuedCrawlWorkForFeeds(['eqp-feed-1', 'eqp-feed-2'], db);
+      cancelQueuedFeedFetchJobsForFeeds(['eqp-feed-0', 'eqp-feed-1'], now, db);
+      cancelQueuedArticleWorkForFeeds(['eqp-feed-4', 'eqp-feed-5'], db);
+    } finally {
+      prepareSpy.mockRestore();
+    }
+
+    expect(capturedPlans.length).toBeGreaterThan(10);
+    for (const plan of capturedPlans) {
+      for (const detail of plan.details) {
+        expect(detail, `Unexpected SCAN feeds in:\n${plan.sql}`).not.toMatch(
+          /\bSCAN (?:feeds|f)\b/,
+        );
+        expect(detail, `Unexpected SCAN jobs in:\n${plan.sql}`).not.toMatch(
+          /\bSCAN (?:jobs|j|j1|j2)\b/,
+        );
+        expect(
+          detail,
+          `Unexpected unselective idx_jobs_article_lookup (type=?) scan in:\n${plan.sql}`,
+        ).not.toContain('idx_jobs_article_lookup (type=?)');
+      }
+    }
+    expect(
+      capturedPlans.some((p) =>
+        p.details.some((d) => d.includes('idx_articles_feed_visible_order')),
+      ),
+    ).toBe(true);
+  });
 });
