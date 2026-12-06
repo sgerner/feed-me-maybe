@@ -1,17 +1,40 @@
 import { SvelteURLSearchParams } from 'svelte/reactivity';
 import {
   matchesOfflineVisibility,
+  OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
   resolveOfflineHideReason,
   type OfflineArticle,
   type OfflineHideReason,
 } from '#lib/offline/index.ts';
 import {
+  clearOfflineSearchTokenCache,
   EMPTY_SEARCH_QUERY_MESSAGE,
   searchCachedArticles,
   SearchQueryError,
   type CachedSearchableArticle,
   type SearchFeedMetadata,
 } from '#lib/search-query.ts';
+
+const registeredWindowClearListeners = new WeakSet<
+  (type: string, listener: () => void) => void
+>();
+
+function ensureWindowOfflineSearchClearListener(): void {
+  if (
+    typeof window !== 'undefined' &&
+    (window as unknown) !== (globalThis as unknown) &&
+    typeof window.addEventListener === 'function' &&
+    !registeredWindowClearListeners.has(window.addEventListener)
+  ) {
+    registeredWindowClearListeners.add(window.addEventListener);
+    window.addEventListener(
+      OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
+      clearOfflineSearchTokenCache,
+    );
+  }
+}
+
+ensureWindowOfflineSearchClearListener();
 
 export type HideReason = OfflineHideReason;
 
@@ -33,6 +56,11 @@ export type RecoveryFeedOption = {
   count: number;
 };
 
+export type RecoveryCachedArticle = OfflineArticle & {
+  scope?: string | null;
+  updatedAt?: number | null;
+};
+
 export type RecoveryArticle = {
   id: string;
   title: string;
@@ -47,7 +75,7 @@ export type RecoveryArticle = {
   thumbsUp?: boolean;
   hideReason?: HideReason;
   stateChangedAt?: number | null;
-  cached?: OfflineArticle;
+  cached?: RecoveryCachedArticle;
 };
 
 export const REASON_OPTIONS: ReadonlyArray<{
@@ -196,7 +224,7 @@ export function toOfflineCacheArticle(
 }
 
 export function mapCachedToRecoveryArticle(
-  item: OfflineArticle & { updatedAt?: number },
+  item: RecoveryCachedArticle,
   feedMetaById?: ReadonlyMap<string, SearchFeedMetadata>,
 ): RecoveryArticle {
   const rejected = Boolean(item.thumbs_down || item.rejected);
@@ -229,6 +257,7 @@ export function mapCachedToRecoveryArticle(
 function toCachedSearchableArticle(
   article: RecoveryArticle,
 ): CachedSearchableArticle {
+  ensureWindowOfflineSearchClearListener();
   const cached = article.cached;
   const rawFeedTitle =
     cached?.feed_title !== undefined
@@ -238,14 +267,23 @@ function toCachedSearchableArticle(
         : null;
   return {
     id: article.id,
+    scope: cached?.scope ?? null,
     url: article.url,
     title: article.title,
-    author: cached?.author ?? null,
-    summary: cached?.summary ?? null,
-    content: cached?.content ?? null,
+    get author() {
+      return cached?.author ?? null;
+    },
+    get summary() {
+      return cached?.summary ?? null;
+    },
+    get content() {
+      return cached?.content ?? null;
+    },
     categories: cached?.categories ?? null,
     published_at: cached?.published_at ?? null,
     fetched_at: cached?.fetched_at ?? null,
+    updatedAt: cached?.updatedAt ?? null,
+    updated_at: cached?.updated_at ?? null,
     feed_id: article.feedId ?? cached?.feed_id ?? null,
     feed_title: rawFeedTitle,
     feed_url: cached?.feed_url ?? null,
@@ -296,7 +334,7 @@ export type OfflineRecoveryProjection = {
 };
 
 export function projectOfflineRecovery(
-  cached: Array<OfflineArticle & { updatedAt?: number }>,
+  cached: Array<RecoveryCachedArticle>,
   filters: {
     reason: RecoveryReasonFilter;
     feedId: string;
