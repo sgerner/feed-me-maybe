@@ -69,6 +69,7 @@ type FeedArticlesQueryOptions = {
   unreadOnly?: boolean;
   sort?: ArticleSort;
   snapshotAt?: number;
+  afterSnapshotAt?: number;
   snapshotRevision?: number;
   cursor?: string | ArticleCursor;
   excludeIds?: readonly string[];
@@ -228,6 +229,16 @@ export function getFeedArticles(
     );
   }
 
+  const explicitAfterSnapshotAt =
+    typeof options.afterSnapshotAt === 'number' &&
+    Number.isSafeInteger(options.afterSnapshotAt) &&
+    options.afterSnapshotAt >= 0
+      ? options.afterSnapshotAt
+      : undefined;
+  if (decodedCursor && explicitAfterSnapshotAt !== undefined) {
+    throw new ArticleCursorError('Cannot combine cursor with afterSnapshotAt');
+  }
+
   const explicitSnapshotAt =
     decodedCursor?.snapshotAt ??
     (typeof options.snapshotAt === 'number' &&
@@ -263,7 +274,10 @@ export function getFeedArticles(
   if (options.unreadOnly) {
     filterWhere.push('a.read = 0');
   }
-  if (explicitSnapshotAt !== undefined) {
+  if (explicitAfterSnapshotAt !== undefined) {
+    filterWhere.push('a.fetched_at > ?');
+    filterParams.push(explicitAfterSnapshotAt);
+  } else if (explicitSnapshotAt !== undefined) {
     filterWhere.push('a.fetched_at <= ?');
     filterParams.push(explicitSnapshotAt);
   }
@@ -350,7 +364,10 @@ export function getFeedArticles(
       }
     }
 
-    const scoreExpr = rankingOrderExpression('a', cursorSnapshotAt);
+    const scoreExpr = rankingOrderExpression(
+      'a',
+      explicitAfterSnapshotAt !== undefined ? Date.now() : cursorSnapshotAt,
+    );
     rawRows = db
       .prepare(
         `
