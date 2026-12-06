@@ -6556,12 +6556,13 @@ describe('feed job queue', () => {
       getJob,
       getNextQueuedJobAt,
       getProviderCooldown,
+      hasBlockingArticleCrawlJob,
+      normalizeCrawlSettings,
       reclaimInterruptedProcessingJobs,
       recoverAbandonedJobs,
       runDueJobs,
       setProviderCooldown,
       settleArticleCrawlJob,
-      shouldExtractArticleCrawlInAppMode,
       wakeActiveWorker,
     } = await import('./job-queue');
     const { getDb } = await import('#lib/server/db/index.ts');
@@ -7184,18 +7185,23 @@ describe('feed job queue', () => {
         recordIfMissing: true,
         now: tD + 12_000,
       });
+      const retryRulesCrawlSettings = normalizeCrawlSettings({});
       expect(
-        shouldExtractArticleCrawlInAppMode(
+        hasBlockingArticleCrawlJob(
           'art-crawl-48h',
+          retryRulesCrawlSettings,
+          db,
           tD + 24 * 3_600_000,
         ),
-      ).toBe('skip');
+      ).toBe(true);
       expect(
-        shouldExtractArticleCrawlInAppMode(
+        hasBlockingArticleCrawlJob(
           'art-crawl-48h',
+          retryRulesCrawlSettings,
+          db,
           fortyEightHoursLater + 1,
         ),
-      ).toBe('extract_missing');
+      ).toBe(false);
 
       // Scenario E: Stale pre-pause feed_fetch lease expiring across pause + reconcileResumedFeeds resume
       // discards its late result without overwriting resumed feed state or bounded AI wave
@@ -7908,12 +7914,13 @@ describe('feed job queue', () => {
       getJob,
       getNextQueuedJobAt,
       getProviderCooldown,
+      hasBlockingArticleCrawlJob,
+      normalizeCrawlSettings,
       reclaimInterruptedProcessingJobs,
       recoverAbandonedJobs,
       runDueJobs,
       setProviderCooldown,
       settleArticleCrawlJob,
-      shouldExtractArticleCrawlInAppMode,
     } = await import('./job-queue');
     const { getDb } = await import('#lib/server/db/index.ts');
     const db = getDb();
@@ -8071,12 +8078,23 @@ describe('feed job queue', () => {
       recordIfMissing: true,
       now,
     });
+    const cooldownCrawlSettings = normalizeCrawlSettings({});
     expect(
-      shouldExtractArticleCrawlInAppMode('art-crawl-6h', now + 2 * 3_600_000),
-    ).toBe('skip');
+      hasBlockingArticleCrawlJob(
+        'art-crawl-6h',
+        cooldownCrawlSettings,
+        db,
+        now + 2 * 3_600_000,
+      ),
+    ).toBe(true);
     expect(
-      shouldExtractArticleCrawlInAppMode('art-crawl-6h', sixHoursLater + 1),
-    ).toBe('extract_missing');
+      hasBlockingArticleCrawlJob(
+        'art-crawl-6h',
+        cooldownCrawlSettings,
+        db,
+        sixHoursLater + 1,
+      ),
+    ).toBe(false);
   });
 
   it('evaluates SQL readiness predicates consistently and hands unchanged crawls to Jev when AI is already settled', async () => {

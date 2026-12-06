@@ -59,7 +59,6 @@ import type { FeedPreviewResponse } from '#lib/feed-preview.ts';
 import {
   clearFeedPreviewCache,
   getCachedFeedPreview,
-  getFeedPreviewCacheSize,
   PREVIEW_CACHE_MAX_ENTRIES,
   PREVIEW_CACHE_TTL_MS,
 } from '#lib/server/feed-preview.ts';
@@ -750,7 +749,6 @@ describe('POST /api/feeds/preview and cached POST /api/feeds confirmation', () =
       }
     }
 
-    expect(getFeedPreviewCacheSize(Date.now())).toBe(PREVIEW_CACHE_MAX_ENTRIES);
     expect(
       getCachedFeedPreview(
         'https://cap-0.example.com/rss.xml',
@@ -758,20 +756,28 @@ describe('POST /api/feeds/preview and cached POST /api/feeds confirmation', () =
         Date.now(),
       ),
     ).not.toBeNull();
-    expect(
-      getCachedFeedPreview(
-        'https://cap-1.example.com/rss.xml',
-        'https://proxy.example.workers.dev',
-        Date.now(),
-      ),
-    ).toBeNull();
-    expect(
-      getCachedFeedPreview(
-        `https://cap-${PREVIEW_CACHE_MAX_ENTRIES + 4}.example.com/rss.xml`,
-        'https://proxy.example.workers.dev',
-        Date.now(),
-      ),
-    ).not.toBeNull();
+    for (let evictedIndex = 1; evictedIndex <= 5; evictedIndex += 1) {
+      expect(
+        getCachedFeedPreview(
+          `https://cap-${evictedIndex}.example.com/rss.xml`,
+          'https://proxy.example.workers.dev',
+          Date.now(),
+        ),
+      ).toBeNull();
+    }
+    for (
+      let retainedIndex = 6;
+      retainedIndex < PREVIEW_CACHE_MAX_ENTRIES + 5;
+      retainedIndex += 1
+    ) {
+      expect(
+        getCachedFeedPreview(
+          `https://cap-${retainedIndex}.example.com/rss.xml`,
+          'https://proxy.example.workers.dev',
+          Date.now(),
+        ),
+      ).not.toBeNull();
+    }
   });
 
   it('authenticates preview requests, strips credentials from preview and error responses, scopes cache by auth fingerprint, and scopes multi-stream confirmation credentials by origin', async () => {
