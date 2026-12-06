@@ -70,6 +70,8 @@ const GLOBAL_DOM_KEYS = [
   'window',
   'document',
   'navigator',
+  'localStorage',
+  'sessionStorage',
   'Element',
   'HTMLElement',
   'HTMLButtonElement',
@@ -111,6 +113,30 @@ function createMemoryOfflineDb(): MemoryOfflineDb {
   };
 }
 
+function createMemoryStorage(): Storage {
+  const store = new Map<string, string>();
+  return {
+    get length() {
+      return store.size;
+    },
+    clear() {
+      store.clear();
+    },
+    getItem(key: string) {
+      return store.has(key) ? store.get(key)! : null;
+    },
+    key(index: number) {
+      return Array.from(store.keys())[index] ?? null;
+    },
+    removeItem(key: string) {
+      store.delete(key);
+    },
+    setItem(key: string, value: string) {
+      store.set(key, String(value));
+    },
+  };
+}
+
 function installLinkedomDom() {
   const savedDescriptors = new Map<string, PropertyDescriptor | undefined>();
   for (const key of GLOBAL_DOM_KEYS) {
@@ -121,6 +147,8 @@ function installLinkedomDom() {
     '<!doctype html><html><head></head><body><div id="app"></div></body></html>',
   );
   const { window, document, Event, CustomEvent } = parsed;
+  const localStorage = createMemoryStorage();
+  const sessionStorage = createMemoryStorage();
 
   const focusState: { current: Element | null } = { current: document.body };
   const focusCalls: Array<{ element: Element; options?: FocusOptions }> = [];
@@ -398,16 +426,18 @@ function installLinkedomDom() {
     ];
   };
   const windowOpenSpy = vi.fn();
-  (
-    window as unknown as {
-      open: typeof windowOpenSpy;
-    }
-  ).open = windowOpenSpy;
+  Object.assign(window as unknown as Record<string, unknown>, {
+    open: windowOpenSpy,
+    localStorage,
+    sessionStorage,
+  });
 
   const domGlobals: Record<string, unknown> = {
     window,
     document,
     navigator: window.navigator ?? { userAgent: 'node', onLine: true },
+    localStorage,
+    sessionStorage,
     Element: window.Element,
     HTMLElement: window.HTMLElement,
     HTMLButtonElement: window.HTMLButtonElement ?? window.HTMLElement,
@@ -448,6 +478,8 @@ function installLinkedomDom() {
   return {
     document: document as unknown as Document,
     Event: Event as unknown as typeof globalThis.Event,
+    localStorage,
+    sessionStorage,
     target,
     focusCalls,
     scrollCalls,
@@ -2385,8 +2417,14 @@ describe('Calm Daily Briefing consolidated client controls, snapshots, offline b
       defaultPrevented: true,
     });
     await ctx.flushUi();
+    expect(ctx.sessionStorage.getItem('feed-me-maybe:reader-queue')).toContain(
+      '"art-direct"',
+    );
     expect(ctx.bridge.gotoCalls).toContain(
-      '/articles/art-direct?from=%2Fdigest',
+      '/articles/art-direct?from=%2Fdigest&queued=1',
+    );
+    expect(ctx.bridge.gotoCalls.some((href) => href.includes('mode='))).toBe(
+      false,
     );
 
     expect(ctx.pressShortcut('b')).toEqual({
