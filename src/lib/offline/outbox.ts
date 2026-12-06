@@ -17,6 +17,7 @@ import {
   type OfflineMutation,
   type OfflineMutationState,
   type OfflineMutationType,
+  type OfflineReplayedAfterState,
   type OfflineReplayResult,
   type OfflineSyncStatus,
 } from './types';
@@ -24,6 +25,7 @@ import {
   applyMutationsToCachedArticles,
   getClearGeneration,
   getOfflineGlobalSettings,
+  reconcileReplayedOfflineMutations,
   recordServerMutationWatermark,
   refreshOfflineArticleBodies,
   resolveWritableScope,
@@ -769,6 +771,49 @@ export async function enqueueOfflineMutations(
               ),
             );
           }
+          const activeBoostArticleIds = new Set<string>();
+          for (const prior of orderMutations(existing)) {
+            if (prior.type === 'boost') {
+              activeBoostArticleIds.add(prior.articleId);
+            } else if (
+              prior.dedupeKey === mutationDedupeKey(prior.articleId, 'boost') ||
+              supersedesMutationType(prior.type, 'boost')
+            ) {
+              activeBoostArticleIds.delete(prior.articleId);
+            }
+          }
+          const cachedArticleMutations = normalizedInputs.map(
+            ({ articleId, type, hideOnOpen, articleSnapshot }) => {
+              if (type === 'boost') {
+                activeBoostArticleIds.add(articleId);
+                return {
+                  articleId,
+                  type,
+                  hideOnOpen,
+                  fallbackArticle: articleSnapshot,
+                };
+              }
+              const supersededBoost =
+                type === 'unthumbs_up'
+                  ? activeBoostArticleIds.delete(articleId)
+                  : false;
+              if (
+                type !== 'unthumbs_up' &&
+                (mutationDedupeKey(articleId, type) ===
+                  mutationDedupeKey(articleId, 'boost') ||
+                  supersedesMutationType(type, 'boost'))
+              ) {
+                activeBoostArticleIds.delete(articleId);
+              }
+              return {
+                articleId,
+                type,
+                hideOnOpen,
+                fallbackArticle: articleSnapshot,
+                ...(supersededBoost ? { restorePreBoost: true } : {}),
+              };
+            },
+          );
           const coalesced = coalesceMutations([...existing, ...batchBuilt]);
           const nextKeys = new Set(coalesced.map((item) => item.id));
           const removed = existing
@@ -787,6 +832,7 @@ export async function enqueueOfflineMutations(
             built: batchBuilt,
             next: coalesced,
             hasAuthBlock: coalesced.some(isAuthBlockedMutation),
+            cachedArticleMutations,
           };
         },
       );
@@ -795,14 +841,7 @@ export async function enqueueOfflineMutations(
       }
       await applyMutationsToCachedArticles(
         scope,
-        normalizedInputs.map(
-          ({ articleId, type, hideOnOpen, articleSnapshot }) => ({
-            articleId,
-            type,
-            hideOnOpen,
-            fallbackArticle: articleSnapshot,
-          }),
-        ),
+        fenced.value.cachedArticleMutations,
         generation,
       );
       return fenced.value;
@@ -850,15 +889,14 @@ export async function clearSupersededOfflineMutations(
             normalizedArticleId,
             incomingType,
           );
-          const removedIds = existing
-            .filter(
-              (mutation) =>
-                mutation.articleId === normalizedArticleId &&
-                mutation.state !== 'processing' &&
-                (mutation.dedupeKey === incomingDedupeKey ||
-                  supersedesMutationType(incomingType, mutation.type)),
-            )
-            .map((mutation) => mutation.id);
+          const removedMutations = existing.filter(
+            (mutation) =>
+              mutation.articleId === normalizedArticleId &&
+              mutation.state !== 'processing' &&
+              (mutation.dedupeKey === incomingDedupeKey ||
+                supersedesMutationType(incomingType, mutation.type)),
+          );
+          const removedIds = removedMutations.map((mutation) => mutation.id);
           if (removedIds.length === 0 || generation !== getClearGeneration()) {
             return null;
           }
@@ -866,6 +904,9 @@ export async function clearSupersededOfflineMutations(
           await replaceRecords('outbox', [], removedIds);
           return {
             removedIds,
+            supersededBoost:
+              incomingType === 'unthumbs_up' &&
+              removedMutations.some((mutation) => mutation.type === 'boost'),
             remaining: existing.filter(
               (mutation) => !removedSet.has(mutation.id),
             ),
@@ -873,6 +914,19 @@ export async function clearSupersededOfflineMutations(
         },
       );
       if (!fenced.ok || !fenced.value) return [];
+      if (fenced.value.supersededBoost) {
+        await applyMutationsToCachedArticles(
+          scope,
+          [
+            {
+              articleId: normalizedArticleId,
+              type: 'unthumbs_up',
+              restorePreBoost: true,
+            },
+          ],
+          generation,
+        );
+      }
       emitOutboxChange(scope, fenced.value.remaining);
       return fenced.value.removedIds;
     });
@@ -979,6 +1033,41 @@ export async function replayOfflineMutations(
   );
 }
 
+function parseReplayedAfterState(
+  raw: unknown,
+): OfflineReplayedAfterState | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return undefined;
+  }
+  const record = raw as Record<string, unknown>;
+  if (
+    typeof record.read !== 'boolean' ||
+    typeof record.saved !== 'boolean' ||
+    typeof record.hidden !== 'boolean' ||
+    typeof record.thumbsUp !== 'boolean' ||
+    typeof record.thumbsDown !== 'boolean'
+  ) {
+    return undefined;
+  }
+  return {
+    read: record.read,
+    ...(record.readAt === null || typeof record.readAt === 'number'
+      ? { readAt: record.readAt }
+      : {}),
+    saved: record.saved,
+    ...(record.savedAt === null || typeof record.savedAt === 'number'
+      ? { savedAt: record.savedAt }
+      : {}),
+    hidden: record.hidden,
+    thumbsUp: record.thumbsUp,
+    ...(typeof record.boosted === 'boolean' ? { boosted: record.boosted } : {}),
+    thumbsDown: record.thumbsDown,
+    ...(typeof record.rejected === 'boolean'
+      ? { rejected: record.rejected }
+      : {}),
+  };
+}
+
 function emptyIdleReplayResult(): OfflineReplayResult {
   return {
     state: 'idle',
@@ -1035,6 +1124,14 @@ async function replayScopedMutations(
       ? requeueUnauthorizedMutations(all, currentTime)
       : all;
     pendingAuthResume = false;
+    const replayedByMutationId = new Map<
+      string,
+      {
+        articleId: string;
+        type: OfflineMutationType;
+        after?: OfflineReplayedAfterState;
+      }
+    >();
     const result = await replayMutationBatch(
       candidates,
       async (mutation) => {
@@ -1045,6 +1142,7 @@ async function replayScopedMutations(
             signal: AbortSignal.timeout(15_000),
           });
           let parsedError: string | undefined;
+          let parsedAfter: OfflineReplayedAfterState | undefined;
           const rawText = await response.text().catch(() => '');
           if (rawText) {
             try {
@@ -1052,6 +1150,7 @@ async function replayScopedMutations(
                 error?: unknown;
                 previousServerStateAt?: unknown;
                 serverStateAt?: unknown;
+                changes?: unknown;
               };
               const prevWatermark =
                 typeof parsed.previousServerStateAt === 'number'
@@ -1073,12 +1172,39 @@ async function replayScopedMutations(
                 );
                 if (detected) rollbackDetected = true;
               }
+              if (response.ok && Array.isArray(parsed.changes)) {
+                const matchingChange =
+                  parsed.changes.find(
+                    (
+                      entry,
+                    ): entry is { articleId?: unknown; after?: unknown } =>
+                      Boolean(
+                        entry &&
+                        typeof entry === 'object' &&
+                        (entry as { articleId?: unknown }).articleId ===
+                          mutation.articleId,
+                      ),
+                  ) ??
+                  (parsed.changes[0] as
+                    { articleId?: unknown; after?: unknown } | undefined);
+                parsedAfter = parseReplayedAfterState(matchingChange?.after);
+              }
               if (!response.ok && typeof parsed.error === 'string') {
                 parsedError = parsed.error;
               }
             } catch {
               // Non-JSON response body (e.g. plain-text 404 or gateway error).
             }
+          }
+          if (
+            response.ok ||
+            (response.status >= 200 && response.status < 300)
+          ) {
+            replayedByMutationId.set(mutation.id, {
+              articleId: mutation.articleId,
+              type: mutation.type,
+              ...(parsedAfter ? { after: parsedAfter } : {}),
+            });
           }
           return {
             ok: response.ok,
@@ -1112,6 +1238,36 @@ async function replayScopedMutations(
     });
     if (!settled.ok) {
       return emptyIdleReplayResult();
+    }
+
+    const settledReplayed: Array<{
+      articleId: string;
+      type: OfflineMutationType;
+      after?: OfflineReplayedAfterState;
+    }> = [];
+    for (const removedId of result.removedIds) {
+      const replayed = replayedByMutationId.get(removedId);
+      if (replayed) {
+        settledReplayed.push(replayed);
+        continue;
+      }
+      const removedMutation = original.get(removedId);
+      if (removedMutation?.type === 'boost') {
+        settledReplayed.push({
+          articleId: removedMutation.articleId,
+          type: removedMutation.type,
+        });
+      }
+    }
+    if (settledReplayed.length > 0) {
+      await reconcileReplayedOfflineMutations(
+        scope,
+        settledReplayed,
+        generation,
+      );
+      if (generation !== getClearGeneration()) {
+        return emptyIdleReplayResult();
+      }
     }
 
     for (const updated of result.updated) {
@@ -1416,22 +1572,49 @@ export async function dismissBlockedOfflineMutations(
               .map((mutation) => mutation.articleId),
           ),
         ];
+        const remainingBoostIds = new Set(
+          nextRemaining
+            .filter((mutation) => mutation.type === 'boost')
+            .map((mutation) => mutation.articleId),
+        );
+        const dismissedBoostArticleIds = [
+          ...new Set(
+            dismissable
+              .filter(
+                (mutation) =>
+                  mutation.type === 'boost' &&
+                  !remainingBoostIds.has(mutation.articleId),
+              )
+              .map((mutation) => mutation.articleId),
+          ),
+        ];
         return {
           dismissed: dismissableIds.length,
           remaining: nextRemaining.length,
           nextRemaining,
           dismissedSaveArticleIds,
+          dismissedBoostArticleIds,
         };
       },
     );
     if (!fenced.ok || !fenced.value) return null;
-    if (fenced.value.dismissedSaveArticleIds.length > 0) {
+    if (
+      fenced.value.dismissedSaveArticleIds.length > 0 ||
+      fenced.value.dismissedBoostArticleIds.length > 0
+    ) {
       await applyMutationsToCachedArticles(
         scope,
-        fenced.value.dismissedSaveArticleIds.map((articleId) => ({
-          articleId,
-          type: 'unsave' as const,
-        })),
+        [
+          ...fenced.value.dismissedSaveArticleIds.map((articleId) => ({
+            articleId,
+            type: 'unsave' as const,
+          })),
+          ...fenced.value.dismissedBoostArticleIds.map((articleId) => ({
+            articleId,
+            type: 'unthumbs_up' as const,
+            restorePreBoost: true,
+          })),
+        ],
         generation,
       );
       if (generation !== getClearGeneration()) return null;

@@ -103,6 +103,26 @@ export interface GetCachedArticlesOptions {
   limit?: number;
 }
 
+export interface OfflinePreBoostState {
+  hidden: boolean;
+  hide_on_open?: boolean | null;
+  hide_reason?: OfflineHideReason | null;
+  rejected?: boolean | null;
+  thumbs_down: boolean;
+}
+
+export interface OfflineReplayedAfterState {
+  read: boolean;
+  readAt?: number | null;
+  saved: boolean;
+  savedAt?: number | null;
+  hidden: boolean;
+  thumbsUp: boolean;
+  boosted?: boolean;
+  thumbsDown: boolean;
+  rejected?: boolean;
+}
+
 export interface CachedArticle extends OfflineArticle {
   cacheVersion: typeof OFFLINE_CACHE_VERSION;
   scope: string;
@@ -110,6 +130,7 @@ export interface CachedArticle extends OfflineArticle {
   cachedAt: number;
   updatedAt: number;
   syncedServerStateAt?: number | null;
+  preBoostState?: OfflinePreBoostState | null;
 }
 
 export interface CachedLayoutFeedItem {

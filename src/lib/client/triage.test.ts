@@ -706,4 +706,104 @@ describe('shared client triage helper', () => {
     expect(mocks.addToast).toHaveBeenCalledWith('Saved', 'success');
     expect(mocks.addToast).toHaveBeenCalledWith(credentialWarning, 'warning');
   });
+
+  it('forwards pre-mutation baseline snapshot to enqueueOfflineMutation for offline and 401 boosts without writing optimistic boost flags via cacheArticles', async () => {
+    const preBoostSnapshot = {
+      id: 'a-boost-offline',
+      url: 'https://example.com/a-boost-offline',
+      title: 'Hidden Story Before Boost',
+      hidden: true,
+      hide_reason: 'preference_model' as const,
+      thumbs_up: false,
+      boosted: false,
+      thumbs_down: true,
+      rejected: true,
+    };
+    const optimisticBoostSnapshot = {
+      ...preBoostSnapshot,
+      hidden: false,
+      hide_reason: null,
+      thumbs_up: true,
+      boosted: true,
+      thumbs_down: false,
+      rejected: false,
+    };
+
+    // 1. Disconnected offline boost
+    vi.stubGlobal('navigator', { onLine: false });
+    const offlineRes = await executeArticleTriage({
+      articleId: 'a-boost-offline',
+      action: 'boost',
+      scope: 'user-1',
+      visibleArticleIds: ['a-boost-offline', 'a-2'],
+      cacheSnapshot: optimisticBoostSnapshot,
+      previousSnapshot: preBoostSnapshot,
+    });
+
+    expect(offlineRes).toEqual({ mode: 'offline' });
+    expect(mocks.cacheArticles).not.toHaveBeenCalled();
+    expect(mocks.enqueueOfflineMutation).toHaveBeenCalledWith('user-1', {
+      articleId: 'a-boost-offline',
+      type: 'boost',
+      articleSnapshot: preBoostSnapshot,
+      visibleArticleIds: ['a-boost-offline', 'a-2'],
+    });
+
+    // 2. Expired session HTTP 401 boost
+    vi.clearAllMocks();
+    vi.stubGlobal('navigator', { onLine: true });
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401 }),
+    );
+    const expiredRes = await executeArticleTriage({
+      articleId: 'a-boost-offline',
+      action: 'boost',
+      scope: 'user-1',
+      cacheSnapshot: optimisticBoostSnapshot,
+      previousSnapshot: preBoostSnapshot,
+    });
+
+    expect(expiredRes).toEqual({ mode: 'offline' });
+    expect(mocks.cacheArticles).not.toHaveBeenCalled();
+    expect(mocks.enqueueOfflineMutation).toHaveBeenCalledWith('user-1', {
+      articleId: 'a-boost-offline',
+      type: 'boost',
+      blockedStatus: 401,
+      articleSnapshot: preBoostSnapshot,
+    });
+
+    // 3. Online 200 OK boost still persists optimistic cacheSnapshot via cacheArticles
+    vi.clearAllMocks();
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        operationId: 'op-boost-online',
+        changes: [
+          {
+            changed: true,
+            after: {
+              read: false,
+              saved: false,
+              hidden: false,
+              thumbsUp: true,
+              boosted: true,
+              thumbsDown: false,
+            },
+          },
+        ],
+      }),
+    );
+
+    const onlineRes = await executeArticleTriage({
+      articleId: 'a-boost-offline',
+      action: 'boost',
+      scope: 'user-1',
+      cacheSnapshot: optimisticBoostSnapshot,
+      previousSnapshot: preBoostSnapshot,
+    });
+
+    expect(onlineRes.mode).toBe('online');
+    expect(mocks.cacheArticles).toHaveBeenCalledWith('user-1', [
+      optimisticBoostSnapshot,
+    ]);
+  });
 });
