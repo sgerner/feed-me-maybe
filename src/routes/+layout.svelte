@@ -615,9 +615,16 @@
         ...article,
         url: normalizedUrl,
       };
+      const wasAlreadyOpen = cachedReader.open;
+      if (wasAlreadyOpen) {
+        cachedReader.scrollTop = 0;
+      }
       await tick();
       if (!cachedReader.open) {
         cachedReader.showModal();
+      }
+      if (wasAlreadyOpen) {
+        cachedReader.scrollTop = 0;
       }
       const scope = userId;
       const cached = await getCachedArticles(scope).catch(() => []);
@@ -707,8 +714,17 @@
     }
   }
 
-  async function openCachedQueueNeighbor(targetId: string | null) {
-    if (!targetId || cachedActionPending || !showAppShell) return;
+  async function openCachedQueueNeighbor(
+    targetId: string | null,
+    options: { bypassPending?: boolean } = {},
+  ) {
+    if (
+      !targetId ||
+      (cachedActionPending && !options.bypassPending) ||
+      !showAppShell
+    ) {
+      return;
+    }
     const scope = userId;
     const latestCached = await getCachedArticles(scope).catch(
       () => cachedAvailableArticles,
@@ -718,7 +734,10 @@
     const target = latestCached.find((entry) => entry.id === targetId);
     if (!target) return;
     const normalizedUrl = safeExternalArticleUrl(target.url) ?? '';
-    const hideOnOpen = Boolean(data.globalSettings?.hideOnOpen);
+    const hideOnOpen =
+      data.globalSettings?.hideOnOpen !== undefined
+        ? Boolean(data.globalSettings.hideOnOpen)
+        : Boolean(cachedLayoutSummary?.globalSettings?.hideOnOpen);
     const shouldRecordOpen = shouldRecordArticleOpen(target);
     const nextRead = shouldRecordOpen
       ? applyMutationToArticle({ ...target, url: normalizedUrl }, 'open', {
@@ -726,6 +745,13 @@
         })
       : { ...target, url: normalizedUrl };
     cachedArticle = nextRead;
+    if (cachedReader) {
+      cachedReader.scrollTop = 0;
+    }
+    await tick();
+    if (cachedReader) {
+      cachedReader.scrollTop = 0;
+    }
     if (shouldRecordOpen) {
       try {
         await enqueueOfflineMutation(scope, {
@@ -752,11 +778,18 @@
   async function updateCachedArticle(type: OfflineMutationType) {
     const article = cachedArticle;
     if (!article || cachedActionPending) return;
+    const shouldAdvanceOnDismiss =
+      type === 'hide' ||
+      type === 'thumbs_down' ||
+      (cachedReaderOrigin !== null &&
+        getQueueDismissalChange(cachedReaderOrigin, type) === true);
+    const nextNeighborBeforeDismiss = cachedQueueNeighbors.next;
     cachedActionPending = true;
     try {
       await enqueueOfflineMutation(userId, {
         articleId: article.id,
         type,
+        articleSnapshot: article,
       });
       if (cachedArticle?.id === article.id) {
         const updated = applyMutationToArticle(cachedArticle, type);
@@ -770,6 +803,19 @@
             detail: updated,
           }),
         );
+        if (shouldAdvanceOnDismiss) {
+          const candidateNext =
+            cachedQueueNeighbors.next ?? nextNeighborBeforeDismiss;
+          const nextTarget =
+            candidateNext && candidateNext !== article.id
+              ? candidateNext
+              : null;
+          if (nextTarget) {
+            await openCachedQueueNeighbor(nextTarget, { bypassPending: true });
+          } else {
+            cachedReader?.close();
+          }
+        }
       }
       addToast('Action queued for sync', 'info');
       void refreshOfflineStatus(userId);
@@ -2911,23 +2957,30 @@
     <dialog
       bind:this={cachedReader}
       aria-labelledby="offline-article-title"
-      class="fixed inset-0 m-auto max-h-[90dvh] w-[min(45rem,calc(100%-2rem))] overflow-auto rounded-md bg-surface-900 p-5 text-surface-100 backdrop:bg-black/70 md:p-8"
+      class="fixed inset-0 m-auto max-h-[90dvh] w-[min(45rem,calc(100%-2rem))] overflow-auto rounded-md bg-surface-900 px-5 py-0 text-surface-100 backdrop:bg-black/70 md:px-8"
       onclick={handleCachedReaderClick}
       onclose={() => {
+        const originToRestore = cachedReaderOrigin;
+        if (cachedReader) {
+          cachedReader.scrollTop = 0;
+        }
         cachedArticle = null;
         cachedReaderOrigin = null;
+        if (originToRestore && isActiveArticleReaderPage(page)) {
+          void goto(originToRestore, { replace: true }).catch(() => undefined);
+        }
       }}
     >
       <form
         method="dialog"
-        class="sticky top-0 mb-4 flex items-center justify-between gap-3 bg-surface-900 py-2"
+        class="sticky top-0 z-20 mb-4 flex items-center justify-between gap-3 bg-surface-900 pt-4 pb-2 md:pt-6"
       >
         <span class="text-sm text-surface-300">Offline article</span>
         <div class="flex items-center gap-2">
           {#if cachedQueueNeighbors.previous || cachedQueueNeighbors.next}
             <button
               type="button"
-              class="btn preset-tonal"
+              class="btn preset-tonal min-h-11 px-3"
               disabled={!cachedQueueNeighbors.previous || cachedActionPending}
               onclick={() =>
                 openCachedQueueNeighbor(cachedQueueNeighbors.previous)}
@@ -2936,14 +2989,17 @@
             </button>
             <button
               type="button"
-              class="btn preset-tonal"
+              class="btn preset-tonal min-h-11 px-3"
               disabled={!cachedQueueNeighbors.next || cachedActionPending}
               onclick={() => openCachedQueueNeighbor(cachedQueueNeighbors.next)}
             >
               Next
             </button>
           {/if}
-          <button type="submit" class="btn preset-filled-surface-200-800">
+          <button
+            type="submit"
+            class="btn preset-filled-surface-200-800 min-h-11 px-3"
+          >
             Close
           </button>
         </div>
@@ -2976,90 +3032,94 @@
           <p>This article’s text is unavailable offline.</p>
         {/if}
         <div
-          class="mt-4 flex flex-wrap gap-2"
-          role="group"
-          aria-label="Offline article actions"
+          class="sticky bottom-0 z-20 mt-4 flex flex-col gap-2.5 border-t border-white/10 bg-surface-900 pt-3 pb-5 md:pb-6"
         >
-          <button
-            type="button"
-            class="btn preset-tonal"
-            disabled={cachedActionPending}
-            onclick={() =>
-              updateCachedArticle(cachedArticle?.read ? 'unread' : 'read')}
-          >
-            {cachedArticle.read ? 'Mark unread' : 'Mark read'}
-          </button>
-          <button
-            type="button"
-            class="btn preset-tonal"
-            disabled={cachedActionPending}
-            onclick={() =>
-              updateCachedArticle(cachedArticle?.saved ? 'unsave' : 'save')}
-          >
-            {cachedArticle.saved ? 'Unsave' : 'Save'}
-          </button>
-          <button
-            type="button"
-            class="btn preset-tonal"
-            disabled={cachedActionPending}
-            onclick={() =>
-              updateCachedArticle(
-                (cachedArticle?.hidden &&
-                  cachedArticle?.hide_reason !== 'hide_on_open' &&
-                  !cachedArticle?.hide_on_open) ||
-                  cachedArticle?.rejected ||
-                  cachedArticle?.thumbs_down
-                  ? 'restore'
-                  : 'hide',
-              )}
-          >
-            {(cachedArticle.hidden &&
-              cachedArticle.hide_reason !== 'hide_on_open' &&
-              !cachedArticle.hide_on_open) ||
-            cachedArticle.rejected ||
-            cachedArticle.thumbs_down
-              ? 'Restore'
-              : 'Hide'}
-          </button>
-          {#if cachedArticleSourceHref}
-            <a
-              href={cachedArticleSourceHref}
-              target="_blank"
-              rel="noopener noreferrer"
-              class="btn preset-tonal inline-flex items-center gap-1.5 no-underline"
+          {#if toasts.length > 0}
+            <div
+              class="app-toasts flex max-h-[30dvh] w-full flex-col gap-2 overflow-y-auto"
+              aria-live="polite"
+              aria-atomic="false"
             >
-              <span>Open source</span>
-              <svg
-                xmlns="http://www.w3.org/2000/svg"
-                width="14"
-                height="14"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                aria-hidden="true"
-              >
-                <path d="M15 3h6v6" />
-                <path d="M10 14 21 3" />
-                <path
-                  d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"
-                />
-              </svg>
-            </a>
+              {#each toasts as toast (toast.id)}
+                {@render toastCard(toast)}
+              {/each}
+            </div>
           {/if}
-        </div>
-      {/if}
-      {#if cachedArticle && toasts.length > 0}
-        <div
-          class="app-toasts fixed right-5 bottom-5 z-50 flex max-h-[40dvh] max-w-[min(24rem,calc(100vw-2rem))] flex-col gap-2.5 overflow-y-auto"
-          aria-live="polite"
-          aria-atomic="false"
-        >
-          {#each toasts as toast (toast.id)}
-            {@render toastCard(toast)}
-          {/each}
+          <div
+            class="flex flex-wrap gap-2"
+            role="group"
+            aria-label="Offline article actions"
+          >
+            <button
+              type="button"
+              class="btn preset-tonal min-h-11 px-3"
+              disabled={cachedActionPending}
+              onclick={() =>
+                updateCachedArticle(cachedArticle?.read ? 'unread' : 'read')}
+            >
+              {cachedArticle.read ? 'Mark unread' : 'Mark read'}
+            </button>
+            <button
+              type="button"
+              class="btn preset-tonal min-h-11 px-3"
+              disabled={cachedActionPending}
+              onclick={() =>
+                updateCachedArticle(cachedArticle?.saved ? 'unsave' : 'save')}
+            >
+              {cachedArticle.saved ? 'Unsave' : 'Save'}
+            </button>
+            <button
+              type="button"
+              class="btn preset-tonal min-h-11 px-3"
+              disabled={cachedActionPending}
+              onclick={() =>
+                updateCachedArticle(
+                  (cachedArticle?.hidden &&
+                    cachedArticle?.hide_reason !== 'hide_on_open' &&
+                    !cachedArticle?.hide_on_open) ||
+                    cachedArticle?.rejected ||
+                    cachedArticle?.thumbs_down
+                    ? 'restore'
+                    : 'hide',
+                )}
+            >
+              {(cachedArticle.hidden &&
+                cachedArticle.hide_reason !== 'hide_on_open' &&
+                !cachedArticle.hide_on_open) ||
+              cachedArticle.rejected ||
+              cachedArticle.thumbs_down
+                ? 'Restore'
+                : 'Hide'}
+            </button>
+            {#if cachedArticleSourceHref}
+              <a
+                href={cachedArticleSourceHref}
+                target="_blank"
+                rel="noopener noreferrer"
+                class="btn preset-tonal inline-flex min-h-11 items-center gap-1.5 px-3 no-underline"
+              >
+                <span>Open source</span>
+                <svg
+                  xmlns="http://www.w3.org/2000/svg"
+                  width="14"
+                  height="14"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M15 3h6v6" />
+                  <path d="M10 14 21 3" />
+                  <path
+                    d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"
+                  />
+                </svg>
+              </a>
+            {/if}
+          </div>
         </div>
       {/if}
     </dialog>
