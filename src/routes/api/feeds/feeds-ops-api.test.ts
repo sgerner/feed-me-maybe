@@ -674,7 +674,13 @@ describe('feed settings, refresh, and batch APIs', () => {
       unreadCount: 1,
     });
 
-    // Clear Engineering & Infra category -> moves both active and paused feeds to Unsorted ('') while keeping saved_searches valid
+    // Clear Engineering & Infra category -> moves both active and paused feeds to Unsorted ('') while stripping category: filters and removing pure category searches
+    const pureCategorySearch = createSavedSearch({
+      name: 'Engineering Only',
+      query: 'category:"Engineering & Infra"',
+      pinned: true,
+    });
+
     const clearRes = await POST(
       requestEvent('POST', {
         action: 'clear_category',
@@ -690,11 +696,48 @@ describe('feed settings, refresh, and batch APIs', () => {
       feedIds: ['tech-active', 'tech-paused'],
     });
 
+    const searchesAfterClear = new Map(
+      listSavedSearches().map((entry) => [entry.id, entry]),
+    );
+    expect(searchesAfterClear.has(pureCategorySearch.id)).toBe(false);
+    expect(searchesAfterClear.get(pinnedCategorySearch.id)).toMatchObject({
+      query: 'is:unread',
+      sort: 'relevance',
+      pinned: true,
+    });
+    expect(searchesAfterClear.get(topicCategorySearch.id)).toMatchObject({
+      query: 'rust -hype',
+      sort: 'relevance',
+      pinned: false,
+    });
+    expect(searchesAfterClear.get(unrelatedSearch.id)).toMatchObject({
+      query: 'category:AI is:unread',
+      sort: 'recent',
+    });
+    expect(searchesAfterClear.get(quotedPhraseSearch.id)?.query).toBe(
+      '"category:Tech"',
+    );
+
     const layoutAfterClear = (await layoutLoad({
       locals: { sessionId: 'session-1' },
       depends: () => undefined,
-    } as never)) as { feedCategories: string[] };
+    } as never)) as {
+      feedCategories: string[];
+      pinnedSearches: Array<{ id: string; query: string; unreadCount: number }>;
+    };
     expect(layoutAfterClear.feedCategories).toEqual(['AI']);
+    expect(
+      layoutAfterClear.pinnedSearches.some(
+        (item) => item.id === pureCategorySearch.id,
+      ),
+    ).toBe(false);
+    expect(
+      layoutAfterClear.pinnedSearches.find(
+        (item) => item.id === pinnedCategorySearch.id,
+      ),
+    ).toMatchObject({
+      query: 'is:unread',
+    });
   });
 
   it('normalizes legacy categories with non-ASCII whitespace identically across atomic rename, stream queries, and #263 OPML imports', async () => {
