@@ -846,4 +846,176 @@ describe('/saved load and GET /api/articles?saved=1 pagination', () => {
     expect(page2.articles).toHaveLength(3);
     expect(page2.savedArticleIds).toBeUndefined();
   });
+
+  it('supports unread=1 and ranked, newest, and oldest keyset cursors on /saved and GET /api/articles?saved=1 without HTTP 400 errors', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const baseTime = Date.now() - 300_000;
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+    ).run(
+      'feed-saved-filter',
+      'https://example.com/saved-filter.xml',
+      'Saved Filter Feed',
+      1,
+      baseTime,
+      baseTime,
+    );
+
+    const insertArticle = db.prepare(`
+      INSERT INTO articles (
+        id, feed_id, url, title, summary, content, saved, saved_at, read,
+        heuristic_score, combined_score, published_at, fetched_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    for (let i = 1; i <= 32; i += 1) {
+      const id = `sf-${String(i).padStart(2, '0')}`;
+      const savedAt = baseTime + i * 1_000;
+      const read = i <= 4 ? 1 : 0; // 28 unread saved items (sf-05 .. sf-32), 4 read saved items (sf-01 .. sf-04)
+      const score = ((i * 7) % 29) + 10;
+      insertArticle.run(
+        id,
+        'feed-saved-filter',
+        `https://example.com/sf/${id}`,
+        `Saved Filter ${i}`,
+        `Summary ${i}`,
+        `<p>Content ${i}</p>`,
+        savedAt,
+        read,
+        score,
+        score,
+        baseTime,
+        baseTime,
+        baseTime,
+        savedAt,
+      );
+    }
+
+    // 1. /saved?unread=1 (default sort = newest)
+    const unreadNewestPage1 = (await load({
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/saved?unread=1'),
+    } as unknown as Parameters<typeof load>[0])) as {
+      articles: Array<{ id: string; read: number }>;
+      totalArticles: number;
+      initialHasMore: boolean;
+      nextCursor: string | null;
+      unreadOnly: boolean;
+      sort: string;
+      snapshotAt: number;
+    };
+
+    expect(unreadNewestPage1.unreadOnly).toBe(true);
+    expect(unreadNewestPage1.sort).toBe('newest');
+    expect(unreadNewestPage1.totalArticles).toBe(28);
+    expect(unreadNewestPage1.initialHasMore).toBe(true);
+    expect(unreadNewestPage1.articles).toHaveLength(25);
+    expect(unreadNewestPage1.articles.every((a) => a.read === 0)).toBe(true);
+    expect(unreadNewestPage1.articles[0]?.id).toBe('sf-32');
+    expect(unreadNewestPage1.articles[24]?.id).toBe('sf-08');
+
+    const unreadNewestPage2Res = await GET({
+      locals: { sessionId: 'sess-1' },
+      url: new URL(
+        `http://localhost/api/articles?saved=1&unread=1&limit=25&snapshotAt=${unreadNewestPage1.snapshotAt}&cursor=${encodeURIComponent(unreadNewestPage1.nextCursor!)}`,
+      ),
+    } as never);
+    expect(unreadNewestPage2Res.status).toBe(200);
+    const unreadNewestPage2 = (await unreadNewestPage2Res.json()) as {
+      articles: Array<{ id: string }>;
+      nextCursor: string | null;
+    };
+    expect(unreadNewestPage2.articles.map((a) => a.id)).toEqual([
+      'sf-07',
+      'sf-06',
+      'sf-05',
+    ]);
+    expect(unreadNewestPage2.nextCursor).toBeNull();
+
+    // 2. /saved?unread=1&sort=oldest
+    const unreadOldestPage1 = (await load({
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/saved?unread=1&sort=oldest'),
+    } as unknown as Parameters<typeof load>[0])) as {
+      articles: Array<{ id: string }>;
+      nextCursor: string | null;
+      sort: string;
+      snapshotAt: number;
+    };
+    expect(unreadOldestPage1.sort).toBe('oldest');
+    expect(unreadOldestPage1.articles[0]?.id).toBe('sf-05');
+    expect(unreadOldestPage1.articles[24]?.id).toBe('sf-29');
+
+    const unreadOldestPage2Res = await GET({
+      locals: { sessionId: 'sess-1' },
+      url: new URL(
+        `http://localhost/api/articles?saved=1&unread=1&sort=oldest&limit=25&snapshotAt=${unreadOldestPage1.snapshotAt}&cursor=${encodeURIComponent(unreadOldestPage1.nextCursor!)}`,
+      ),
+    } as never);
+    expect(unreadOldestPage2Res.status).toBe(200);
+    const unreadOldestPage2 = (await unreadOldestPage2Res.json()) as {
+      articles: Array<{ id: string }>;
+      nextCursor: string | null;
+    };
+    expect(unreadOldestPage2.articles.map((a) => a.id)).toEqual([
+      'sf-30',
+      'sf-31',
+      'sf-32',
+    ]);
+    expect(unreadOldestPage2.nextCursor).toBeNull();
+
+    // 3. /saved?unread=1&sort=ranked
+    const unreadRankedPage1 = (await load({
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/saved?unread=1&sort=ranked'),
+    } as unknown as Parameters<typeof load>[0])) as {
+      articles: Array<{ id: string }>;
+      nextCursor: string | null;
+      sort: string;
+      snapshotAt: number;
+    };
+    expect(unreadRankedPage1.sort).toBe('ranked');
+    expect(unreadRankedPage1.articles).toHaveLength(25);
+    expect(typeof unreadRankedPage1.nextCursor).toBe('string');
+
+    const unreadRankedPage2Res = await GET({
+      locals: { sessionId: 'sess-1' },
+      url: new URL(
+        `http://localhost/api/articles?saved=1&unread=1&sort=ranked&limit=25&snapshotAt=${unreadRankedPage1.snapshotAt}&cursor=${encodeURIComponent(unreadRankedPage1.nextCursor!)}`,
+      ),
+    } as never);
+    expect(unreadRankedPage2Res.status).toBe(200);
+    const unreadRankedPage2 = (await unreadRankedPage2Res.json()) as {
+      articles: Array<{ id: string }>;
+      nextCursor: string | null;
+    };
+    expect(unreadRankedPage2.articles).toHaveLength(3);
+    expect(unreadRankedPage2.nextCursor).toBeNull();
+
+    const combinedRankedIds = [
+      ...unreadRankedPage1.articles.map((a) => a.id),
+      ...unreadRankedPage2.articles.map((a) => a.id),
+    ];
+    expect(new Set(combinedRankedIds).size).toBe(28);
+    expect(combinedRankedIds.some((id) => id <= 'sf-04')).toBe(false);
+
+    // 4. Verify SQLite uses idx_articles_saved_order without temp B-tree on unread=1
+    const planRows = db
+      .prepare(
+        `
+        EXPLAIN QUERY PLAN
+        SELECT a.id
+        FROM articles a CROSS JOIN feeds f ON f.id = a.feed_id
+        WHERE a.saved = 1 AND +a.read = 0
+        ORDER BY COALESCE(a.saved_at, a.updated_at, a.fetched_at) ASC, a.id ASC
+        LIMIT 26 OFFSET 0
+      `,
+      )
+      .all() as Array<{ detail: string }>;
+    const planDetails = planRows.map((row) => row.detail).join(' | ');
+    expect(planDetails).toContain('idx_articles_saved_order');
+    expect(planDetails).not.toContain('USE TEMP B-TREE FOR ORDER BY');
+  });
 });

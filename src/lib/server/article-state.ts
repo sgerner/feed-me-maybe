@@ -1558,11 +1558,15 @@ export function applyArticleState(
       const pendingUpdates: ArticleStateUpdateRow[] = [];
       const changedLookupIds: string[] = [];
       const openHideClearedIds: string[] = [];
+      const unsavedCleanupIds: string[] = [];
       for (const item of planned) {
         if (!item.changed) continue;
         changedLookupIds.push(item.articleId);
         if (item.clearingOpenHide) {
           openHideClearedIds.push(item.articleId);
+        }
+        if (item.before.saved && !item.next.saved) {
+          unsavedCleanupIds.push(item.articleId);
         }
         const shouldClearClearedAt =
           (item.before.hidden && !item.next.hidden) ||
@@ -1582,6 +1586,14 @@ export function applyArticleState(
 
       batchUpdateArticles(pendingUpdates, now);
       batchMarkOpenAutoHideUndone(openHideClearedIds, operationId, now);
+      if (unsavedCleanupIds.length > 0) {
+        const placeholders = unsavedCleanupIds.map(() => '?').join(', ');
+        db.prepare(
+          `DELETE FROM user_interactions
+           WHERE interaction_type = 'reading_checkpoint'
+             AND article_id IN (${placeholders})`,
+        ).run(...unsavedCleanupIds);
+      }
 
       // Compatibility triggers can fill missing timestamps on older rows.
       const afterStates =

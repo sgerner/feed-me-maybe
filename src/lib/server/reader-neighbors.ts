@@ -34,7 +34,9 @@ import {
   diversifiedScoreExpression,
   effectiveTimestampExpression,
   parseArticleSort,
+  parseSavedArticleSort,
   rankingOrderExpression,
+  rankingScoreExpression,
   savedTimestampExpression,
   type ArticleSort,
 } from '#lib/server/ranking.ts';
@@ -751,11 +753,115 @@ function recoverPriorSavedTimestamp(
 function querySavedNeighbors(
   db: Database.Database,
   articleId: string,
+  options: {
+    unreadOnly?: boolean;
+    sort?: ArticleSort;
+  } = {},
 ): ArticleNeighbors {
+  const unreadOnly = Boolean(options.unreadOnly);
+  const sort = options.sort ?? 'newest';
+
+  if (sort === 'ranked') {
+    const nowMs = Date.now();
+    const scoreExpr = rankingScoreExpression('a', nowMs);
+    const targetScoreExpr = rankingScoreExpression('target', nowMs);
+    const tsExpr = savedTimestampExpression('a');
+    const target = db
+      .prepare(
+        `
+        SELECT target.saved,
+               target.read,
+               target.saved_at,
+               target.fetched_at,
+               ${targetScoreExpr} AS rank_score,
+               ${savedTimestampExpression('target')} AS ts
+        FROM articles target
+        JOIN feeds f ON f.id = target.feed_id
+        WHERE target.id = ?
+      `,
+      )
+      .get(articleId) as
+      | {
+          saved: number;
+          read: number;
+          saved_at: number | null;
+          fetched_at: number;
+          rank_score: number;
+          ts: number;
+        }
+      | undefined;
+    if (!target) {
+      return { previous: null, next: null };
+    }
+
+    let effectiveSavedAt: number | null = target.saved ? target.ts : null;
+    if (effectiveSavedAt === null) {
+      effectiveSavedAt =
+        target.saved_at ??
+        recoverPriorSavedTimestamp(db, articleId, target.fetched_at);
+    }
+    if (effectiveSavedAt === null) {
+      return { previous: null, next: null };
+    }
+    if (
+      unreadOnly &&
+      target.read !== 0 &&
+      !hadPriorUnreadStreamState(db, articleId)
+    ) {
+      return { previous: null, next: null };
+    }
+
+    const whereClause = unreadOnly
+      ? 'a.saved = 1 AND +a.read = 0'
+      : 'a.saved = 1';
+    const row = db
+      .prepare(
+        `
+        SELECT
+          (
+            SELECT a.id
+            FROM articles a
+            CROSS JOIN feeds f ON f.id = a.feed_id
+            WHERE ${whereClause}
+              AND a.id != ?
+              AND (${scoreExpr}, ${tsExpr}, a.id) > (?, ?, ?)
+            ORDER BY ${scoreExpr} ASC, ${tsExpr} ASC, a.id ASC
+            LIMIT 1
+          ) AS previous_id,
+          (
+            SELECT a.id
+            FROM articles a
+            CROSS JOIN feeds f ON f.id = a.feed_id
+            WHERE ${whereClause}
+              AND a.id != ?
+              AND (${scoreExpr}, ${tsExpr}, a.id) < (?, ?, ?)
+            ORDER BY ${scoreExpr} DESC, ${tsExpr} DESC, a.id DESC
+            LIMIT 1
+          ) AS next_id
+      `,
+      )
+      .get(
+        articleId,
+        target.rank_score,
+        effectiveSavedAt,
+        articleId,
+        articleId,
+        target.rank_score,
+        effectiveSavedAt,
+        articleId,
+      ) as { previous_id: string | null; next_id: string | null } | undefined;
+
+    return {
+      previous: row?.previous_id ?? null,
+      next: row?.next_id ?? null,
+    };
+  }
+
   const target = db
     .prepare(
       `
       SELECT a.saved,
+             a.read,
              a.saved_at,
              a.fetched_at,
              ${savedTimestampExpression('a')} AS ts
@@ -767,6 +873,7 @@ function querySavedNeighbors(
     .get(articleId) as
     | {
         saved: number;
+        read: number;
         saved_at: number | null;
         fetched_at: number;
         ts: number;
@@ -785,14 +892,22 @@ function querySavedNeighbors(
   if (effectiveSavedAt === null) {
     return { previous: null, next: null };
   }
+  if (
+    unreadOnly &&
+    target.read !== 0 &&
+    !hadPriorUnreadStreamState(db, articleId)
+  ) {
+    return { previous: null, next: null };
+  }
 
   return queryKeysetNeighbors(db, {
     fromClause: 'articles a CROSS JOIN feeds f ON f.id = a.feed_id',
-    whereClause: 'a.saved = 1',
+    whereClause: unreadOnly ? 'a.saved = 1 AND +a.read = 0' : 'a.saved = 1',
     sortExpr: savedTimestampExpression('a'),
     idExpr: 'a.id',
     targetSortValue: effectiveSavedAt,
     articleId,
+    ascending: sort === 'oldest',
   });
 }
 
@@ -1368,7 +1483,10 @@ export function resolveStreamNeighbors(
   if (pathname === '/saved') {
     return {
       returnPath: validFrom,
-      neighbors: querySavedNeighbors(db, article.id),
+      neighbors: querySavedNeighbors(db, article.id, {
+        unreadOnly: fromUrl.searchParams.get('unread') === '1',
+        sort: parseSavedArticleSort(fromUrl.searchParams.get('sort')),
+      }),
     };
   }
 

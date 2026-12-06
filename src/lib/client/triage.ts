@@ -510,14 +510,22 @@ export async function executeArticleTriage(options: {
   visibleArticleIds?: string[];
   cacheSnapshot?: OfflineArticle;
   onUndo?: () => void | Promise<void>;
+  silent?: boolean;
 }): Promise<{
   mode: 'offline' | 'online';
   operationId?: string;
   changed?: boolean;
   after?: ArticleStatePayload;
 }> {
-  const { articleId, action, scope, visibleArticleIds, cacheSnapshot, onUndo } =
-    options;
+  const {
+    articleId,
+    action,
+    scope,
+    visibleArticleIds,
+    cacheSnapshot,
+    onUndo,
+    silent = false,
+  } = options;
   const offlineType = toOfflineMutationType(action);
   const sendVisibility =
     visibleArticleIds?.length &&
@@ -539,7 +547,9 @@ export async function executeArticleTriage(options: {
         : {}),
       ...(sendVisibility ? { visibleArticleIds } : {}),
     });
-    addToast('Action queued — will sync when you’re online', 'info');
+    if (!silent) {
+      addToast('Action queued — will sync when you’re online', 'info');
+    }
     return { mode: 'offline' };
   }
 
@@ -768,7 +778,9 @@ export async function executeArticleTriage(options: {
   invalidateReaderCounts();
 
   const label = triageActionLabel(action);
-  if (changed && onUndo) {
+  if (silent) {
+    // Caller owns user feedback.
+  } else if (changed && onUndo) {
     addToast(label, 'success', 3000, {
       label: 'Undo',
       run: async () => {

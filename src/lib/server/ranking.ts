@@ -3,7 +3,9 @@ import { normalizeCategory } from '#lib/category.ts';
 import {
   ArticleCursorError,
   parseArticleSort,
+  parseSavedArticleSort,
   parseStrictArticleSort,
+  parseStrictSavedArticleSort,
   type ArticleCursor,
   type ArticleCursorScope,
   type ArticleSort,
@@ -17,7 +19,9 @@ import {
 export {
   ArticleCursorError,
   parseArticleSort,
+  parseSavedArticleSort,
   parseStrictArticleSort,
+  parseStrictSavedArticleSort,
   type ArticleCursor,
   type ArticleCursorScope,
   type ArticleSort,
@@ -53,9 +57,17 @@ export function savedTimestampExpression(alias = 'a'): string {
   return `COALESCE(${prefix}saved_at, ${prefix}updated_at, ${prefix}fetched_at)`;
 }
 
-export function savedOrderByClause(alias = 'a'): string {
+export function savedOrderByClause(
+  alias = 'a',
+  sort: ArticleSort = 'newest',
+  referenceTimeMs?: number,
+): string {
   const prefix = alias ? `${alias}.` : '';
-  return `${savedTimestampExpression(alias)} DESC, ${prefix}id DESC`;
+  if (sort === 'ranked') {
+    return `${rankingScoreExpression(alias, referenceTimeMs)} DESC, ${savedTimestampExpression(alias)} DESC, ${prefix}id DESC`;
+  }
+  const dir = sort === 'oldest' ? 'ASC' : 'DESC';
+  return `${savedTimestampExpression(alias)} ${dir}, ${prefix}id ${dir}`;
 }
 
 function resolveReferenceTimeExpression(referenceTimeMs?: number): string {

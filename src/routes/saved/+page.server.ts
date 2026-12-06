@@ -9,6 +9,8 @@ import { getDb } from '#lib/server/db/index.ts';
 import { buildPureHideOnOpenWhereClause } from '#lib/server/history.ts';
 import {
   encodeArticleCursor,
+  parseSavedArticleSort,
+  rankingScoreExpression,
   savedOrderByClause,
   savedTimestampExpression,
 } from '#lib/server/ranking.ts';
@@ -18,6 +20,7 @@ import {
 } from '#lib/server/state-revision.ts';
 
 type SavedRowWithCursor = OfflineArticle & {
+  _cursor_score?: number;
   _cursor_ts: number;
 };
 
@@ -35,6 +38,8 @@ export const load: PageServerLoad = async ({
     1,
     parseInt(url?.searchParams.get('page') || '1', 10) || 1,
   );
+  const unreadOnly = url?.searchParams.get('unread') === '1';
+  const sort = parseSavedArticleSort(url?.searchParams.get('sort'));
   const limit = 25;
   const offset = (page - 1) * limit;
   const clientAnchor =
@@ -45,7 +50,13 @@ export const load: PageServerLoad = async ({
   const stateAnchorPresent = verifyClientStateAnchor(clientAnchor, db);
   const snapshotAt = snapshot.snapshotAt;
   const snapshotRevision = snapshot.revision;
-  const whereClause = 'a.saved = 1';
+  const whereClause = unreadOnly
+    ? 'a.saved = 1 AND +a.read = 0'
+    : 'a.saved = 1';
+  const cursorScoreSelect =
+    sort === 'ranked'
+      ? `${rankingScoreExpression('a', snapshotAt)} AS _cursor_score,`
+      : '';
 
   const savedArticleIds =
     page === 1
@@ -76,13 +87,14 @@ export const load: PageServerLoad = async ({
            (${hideReasonExpr}) as hide_reason,
            (${stateChangedExpr}) as state_changed_at,
            CASE WHEN ${buildPureHideOnOpenWhereClause('a')} THEN 1 ELSE 0 END AS hide_on_open,
+           ${cursorScoreSelect}
            ${savedTimestampExpression('a')} AS _cursor_ts,
            f.title as feed_title, f.url as feed_url,
            f.site_url as feed_site_url, f.category as feed_category,
            f.open_mode as feed_open_mode, f.enabled as feed_enabled
     FROM articles a CROSS JOIN feeds f ON f.id = a.feed_id
     WHERE ${whereClause}
-    ORDER BY ${savedOrderByClause('a')}
+    ORDER BY ${savedOrderByClause('a', sort, snapshotAt)}
     LIMIT ? OFFSET ?
   `,
     )
@@ -94,17 +106,21 @@ export const load: PageServerLoad = async ({
   const nextCursor =
     initialHasMore && lastRow
       ? encodeArticleCursor({
-          sort: 'newest',
+          sort,
           snapshotAt,
           scope: 'saved',
           revision: snapshotRevision,
           ashId: snapshot.historyWatermark,
           uiId: snapshot.interactionWatermark,
+          ...(sort === 'ranked'
+            ? { score: Number(lastRow._cursor_score ?? 0) }
+            : {}),
           timestamp: Number(lastRow._cursor_ts ?? 0),
           id: String(lastRow.id),
         })
       : null;
-  const articles = pageRows.map(({ _cursor_ts, ...article }) => {
+  const articles = pageRows.map(({ _cursor_score, _cursor_ts, ...article }) => {
+    void _cursor_score;
     void _cursor_ts;
     return article as OfflineArticle;
   });
@@ -119,6 +135,8 @@ export const load: PageServerLoad = async ({
     totalArticles,
     initialHasMore,
     nextCursor,
+    unreadOnly,
+    sort,
     snapshotAt,
     snapshotRevision,
     serverStateAt: getServerStateWatermark(),
