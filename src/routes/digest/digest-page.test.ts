@@ -1817,4 +1817,173 @@ describe('Calm Daily Briefing consolidated client controls, snapshots, offline b
 
     await ctx.unmountPage();
   });
+
+  it('skips live clustering on /digest?signature=... SSR loads when snapshots store clusters while keeping all included stories searchable and filterable online', async () => {
+    const { createTestDb } = await import('#lib/server/db/test-db.ts');
+    const { getWeeklyDigestArticles } = await import('#lib/server/digest.ts');
+    const { load: loadDigestSsr } = await import('./+page.server');
+
+    const testDb = createTestDb('feed-me-maybe-digest-ssr-clusters-');
+    try {
+      const db = testDb.db;
+      const now = Date.UTC(2026, 11, 5, 12, 0, 0);
+      db.prepare(
+        'INSERT INTO feeds (id, url, title, category, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)',
+      ).run(
+        'ssr-feed-a',
+        'https://ssr-a.example.com/rss',
+        'Alpha Systems',
+        'Tech',
+        now,
+        now,
+      );
+      db.prepare(
+        'INSERT INTO feeds (id, url, title, category, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)',
+      ).run(
+        'ssr-feed-b',
+        'https://ssr-b.example.com/rss',
+        'Beta Research',
+        'Tech',
+        now,
+        now,
+      );
+
+      const nouns = [
+        'acoustic',
+        'ballistic',
+        'cryogenic',
+        'dielectric',
+        'ephemeris',
+        'photonic',
+        'geodesic',
+        'hydraulic',
+      ];
+      const topics = [
+        'aperture',
+        'busbar',
+        'cathode',
+        'dosimeter',
+        'encoder',
+        'flywheel',
+        'gimbal',
+        'heatsink',
+        'inductor',
+      ];
+      const insertArt = db.prepare(
+        `INSERT INTO articles
+           (id, feed_id, url, title, summary, published_at, fetched_at,
+            heuristic_score, combined_score, categories, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '["tech"]', ?, ?)`,
+      );
+      for (let i = 1; i <= 68; i += 1) {
+        const id = `ssr-art-${String(i).padStart(2, '0')}`;
+        const feedId = i % 2 === 1 ? 'ssr-feed-a' : 'ssr-feed-b';
+        const ts = now - i * 60_000;
+        const score = 96 - i * 0.5;
+        insertArt.run(
+          id,
+          feedId,
+          `https://${feedId}.example.com/${id}`,
+          `${nouns[(i - 1) % nouns.length]} ${topics[Math.floor((i - 1) / nouns.length) % topics.length]} bulletin ${i}`,
+          `Detailed summary for ${id}.`,
+          ts,
+          ts,
+          score,
+          score,
+          now,
+          now,
+        );
+      }
+
+      const initial = await getWeeklyDigestArticles({
+        now,
+        windowDays: 7,
+        forceRefresh: true,
+      });
+
+      // Persist a custom cluster grouping ssr-art-01 with deep-tail ssr-art-68 (unrelated title/URL)
+      // in calm_daily_briefing_history to prove loadDigestSsr reuses stored clusters without deduplicateDigestArticles!
+      const histRow = db
+        .prepare(
+          "SELECT value FROM app_settings WHERE key = 'calm_daily_briefing_history'",
+        )
+        .get() as { value: string };
+      const hist = JSON.parse(histRow.value) as Array<{
+        signature: string;
+        deduplicatedArticles: number;
+        clusters?: Array<{
+          id: string;
+          representativeId: string;
+          articleIds: string[];
+          feedIds: string[];
+        }>;
+      }>;
+      const customClusters = [
+        ...(hist[0]!.clusters ?? []),
+        {
+          id: 'ssr-art-01',
+          representativeId: 'ssr-art-01',
+          articleIds: ['ssr-art-01', 'ssr-art-68'],
+          feedIds: ['ssr-feed-a', 'ssr-feed-b'],
+        },
+      ];
+      hist[0]!.clusters = customClusters;
+      hist[0]!.deduplicatedArticles = 67;
+      db.prepare(
+        "UPDATE app_settings SET value = ? WHERE key = 'calm_daily_briefing_history'",
+      ).run(JSON.stringify(hist));
+
+      const ssrLoaded = (await loadDigestSsr({
+        locals: { sessionId: 'sess-ssr' },
+        url: new URL(
+          `http://localhost/digest?days=7&signature=${encodeURIComponent(initial.signature)}`,
+        ),
+      } as never)) as WeeklyDigestResult;
+
+      expect(ssrLoaded.isHistorical).toBe(true);
+      // Online view retains all 68 stories (unbounded) so search, source filter, and cluster filter find tail stories!
+      expect(ssrLoaded.allArticles).toHaveLength(68);
+      expect(ssrLoaded.deduplicatedArticles).toBe(67);
+      expect(ssrLoaded.briefing.topSignal[0]?.article.id).toBe('ssr-art-01');
+      expect(ssrLoaded.briefing.topSignal[0]?.relatedArticleIds).toEqual([
+        'ssr-art-01',
+        'ssr-art-68',
+      ]);
+
+      const ctx = await mountDigestPage(async () => Response.json(ssrLoaded), {
+        initialUrl: `http://localhost/digest?days=7&signature=${encodeURIComponent(initial.signature)}`,
+        ssrData: ssrLoaded as unknown as Record<string, unknown>,
+      });
+      await ctx.flushUi();
+
+      // Default showAll is false, Browse button shows full 68 count, and local search finds tail item #68!
+      const browseBtn = [
+        ...ctx.target.querySelectorAll(
+          'section[aria-labelledby="all-included"] button',
+        ),
+      ].find((btn) => btn.textContent?.includes('Browse')) as HTMLButtonElement;
+      expect(browseBtn?.textContent?.trim()).toBe('Browse 68');
+      ctx.activateButton(browseBtn);
+      await ctx.flushUi();
+
+      const searchInput = ctx.target.querySelector(
+        '#all-included-search',
+      ) as HTMLInputElement;
+      expect(searchInput).not.toBeNull();
+      searchInput.value = 'bulletin 68';
+      searchInput.dispatchEvent(new ctx.Event('input', { bubbles: true }));
+      await ctx.flushUi();
+
+      const matchedIds = [
+        ...ctx.target.querySelectorAll(
+          'section[aria-labelledby="all-included"] article[data-article-id]',
+        ),
+      ].map((el) => el.getAttribute('data-article-id'));
+      expect(matchedIds).toEqual(['ssr-art-68']);
+
+      await ctx.unmountPage();
+    } finally {
+      testDb.cleanup();
+    }
+  });
 });
