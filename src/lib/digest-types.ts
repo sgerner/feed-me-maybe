@@ -102,6 +102,7 @@ export type DigestHistoryEntry = {
   feedTitle?: string | null;
   source?: 'ai' | 'empty' | 'fallback';
   articleIds?: string[];
+  clusters?: DigestCluster[];
   raw?: WeeklyDigestRaw;
 };
 
