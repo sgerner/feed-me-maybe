@@ -18,6 +18,7 @@ export type QuickJumpFeedInput = {
   category?: string | null;
   unread_count?: number | null;
   icon_url?: string | null;
+  enabled?: boolean | number | null;
 };
 
 export type QuickJumpSavedSearchInput = {
@@ -146,12 +147,15 @@ export function buildQuickJumpItems(options: {
   for (const feed of feeds) {
     const category = normalizeCategory(feed.category);
     if (!category) continue;
+    const isEnabled = feed.enabled !== false && feed.enabled !== 0;
     const stats = categoryStats.get(category) ?? {
       feedCount: 0,
       unreadCount: 0,
     };
     stats.feedCount += 1;
-    stats.unreadCount += Math.max(0, Number(feed.unread_count || 0));
+    if (isEnabled) {
+      stats.unreadCount += Math.max(0, Number(feed.unread_count || 0));
+    }
     categoryStats.set(category, stats);
   }
 
@@ -208,13 +212,19 @@ export function buildQuickJumpItems(options: {
     .map((feed) => {
       const title = feed.title?.trim() || 'Untitled';
       const category = normalizeCategory(feed.category);
+      const isPaused = feed.enabled === false || feed.enabled === 0;
       const unread = Math.max(0, Number(feed.unread_count || 0));
+      const baseSubtitle = category ? `Feed · ${category}` : 'Feed · Unsorted';
       return {
         id: `feed:${feed.id}`,
         kind: 'feed',
         label: title,
-        subtitle: category ? `Feed · ${category}` : 'Feed · Unsorted',
-        badge: unread > 0 ? `${unread} unread` : '0 unread',
+        subtitle: isPaused ? `${baseSubtitle} · Paused` : baseSubtitle,
+        badge: isPaused
+          ? 'Paused'
+          : unread > 0
+            ? `${unread} unread`
+            : '0 unread',
         href: withPreservedArticleSort(
           `/feeds/${encodeURIComponent(feed.id)}`,
           currentUrl,
@@ -223,6 +233,7 @@ export function buildQuickJumpItems(options: {
           'feed',
           'source',
           ...(category ? [category.toLowerCase()] : ['unsorted']),
+          ...(isPaused ? ['paused', 'archive'] : []),
         ],
       };
     });

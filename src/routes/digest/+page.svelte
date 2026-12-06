@@ -15,14 +15,24 @@
     type ShortcutShellContext,
   } from '#lib/utils/keyboard-shortcuts.ts';
   import {
+    applyMutationToArticle,
     cacheArticles,
     cacheDigest,
+    enqueueOfflineMutation,
     getCachedArticles,
     getCachedDigests,
+    getOfflineGlobalSettings,
+    reconcileCachedDigestsInStore,
+    reconcileCachedDigestsWithOfflineState,
     type CachedDigest,
     type OfflineArticle,
     type OfflineJsonValue,
   } from '#lib/offline/index.ts';
+  import { shouldRecordArticleOpen } from '#lib/client/open-article.ts';
+  import {
+    SHELL_FEED_STATE_CONTEXT_KEY,
+    type ShellFeedStateContext,
+  } from '#lib/utils/sidebar-state.ts';
   import { formatContent } from '#lib/utils/format.ts';
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import LoadingState from '#lib/components/LoadingState.svelte';
@@ -216,9 +226,14 @@
   const shortcutShell = getContext<ShortcutShellContext | undefined>(
     SHORTCUT_SHELL_CONTEXT_KEY,
   );
+  const shellFeedState = getContext<ShellFeedStateContext | undefined>(
+    SHELL_FEED_STATE_CONTEXT_KEY,
+  );
 
   function offlineScope(): string {
-    return String(pageStore.data.userId || 'admin');
+    return (
+      shellFeedState?.getUserId() || String(pageStore.data.userId || 'admin')
+    );
   }
 
   function formatWindowOptionLabel(days: number): string {
@@ -241,7 +256,11 @@
   });
 
   const availableCategories = $derived.by<string[]>(() => {
-    const raw = pageStore.data.feedCategories;
+    const pageCategories = pageStore.data.feedCategories;
+    const raw =
+      Array.isArray(pageCategories) && pageCategories.length > 0
+        ? pageCategories
+        : (shellFeedState?.getFeedCategories() ?? []);
     if (!Array.isArray(raw)) return [];
     return raw
       .filter(
@@ -252,7 +271,11 @@
   });
 
   const availableFeeds = $derived.by<ScopeFeedOption[]>(() => {
-    const raw = pageStore.data.feeds;
+    const pageFeeds = pageStore.data.feeds;
+    const raw =
+      Array.isArray(pageFeeds) && pageFeeds.length > 0
+        ? pageFeeds
+        : (shellFeedState?.getFeeds() ?? []);
     if (!Array.isArray(raw)) return [];
     return (
       raw as Array<{
@@ -260,6 +283,7 @@
         title?: unknown;
         url?: unknown;
         category?: unknown;
+        enabled?: unknown;
       }>
     )
       .filter(
@@ -270,7 +294,12 @@
           title?: unknown;
           url?: unknown;
           category?: unknown;
-        } => typeof feed?.id === 'string' && feed.id.trim().length > 0,
+          enabled?: unknown;
+        } =>
+          typeof feed?.id === 'string' &&
+          feed.id.trim().length > 0 &&
+          feed.enabled !== false &&
+          feed.enabled !== 0,
       )
       .map((feed) => ({
         id: feed.id.trim(),
@@ -297,6 +326,10 @@
     if (!selectedFeedId) return null;
     const match = availableFeeds.find((feed) => feed.id === selectedFeedId);
     if (match) return match.title;
+    const shellMatch = shellFeedState
+      ?.getFeeds()
+      .find((feed) => feed.id === selectedFeedId);
+    if (shellMatch?.title?.trim()) return shellMatch.title.trim();
     const fromActive = digest.activeFeeds?.[0]?.title;
     return fromActive || selectedFeedId;
   });
@@ -475,31 +508,63 @@
       found?.feed_id || article.feed_id || digestMeta?.feed_id || null;
     const resolvedFeedTitle =
       found?.feed_title || article.feed_title || digestMeta?.feed_title || null;
-    await openCachedArticle(
-      found
-        ? {
-            ...found,
-            author: resolvedAuthor,
-            summary: resolvedSummary,
-            feed_id: resolvedFeedId,
-            feed_title: resolvedFeedTitle,
-          }
-        : {
-            id: article.id,
-            ...(resolvedFeedId ? { feed_id: resolvedFeedId } : {}),
-            url: article.url,
-            title: article.title,
-            author: resolvedAuthor,
-            summary: resolvedSummary,
-            feed_title: resolvedFeedTitle,
-            published_at: article.published_at ?? null,
-            fetched_at: article.fetched_at ?? null,
-            read: isTrue(article.read),
-            saved: isTrue(article.saved),
-            hidden: isTrue(article.hidden),
-          },
-      { origin: digestSource },
-    );
+    const baseResolved: OfflineArticle = found
+      ? {
+          ...found,
+          author: resolvedAuthor,
+          summary: resolvedSummary,
+          feed_id: resolvedFeedId,
+          feed_title: resolvedFeedTitle,
+        }
+      : {
+          id: article.id,
+          ...(resolvedFeedId ? { feed_id: resolvedFeedId } : {}),
+          url: article.url,
+          title: article.title,
+          author: resolvedAuthor,
+          summary: resolvedSummary,
+          feed_title: resolvedFeedTitle,
+          published_at: article.published_at ?? null,
+          fetched_at: article.fetched_at ?? null,
+          read: isTrue(article.read),
+          saved: isTrue(article.saved),
+          hidden: isTrue(article.hidden),
+        };
+    const hideOnOpen =
+      pageStore.data.globalSettings?.hideOnOpen !== undefined
+        ? Boolean(pageStore.data.globalSettings.hideOnOpen)
+        : (
+            await getOfflineGlobalSettings(scope).catch(() => ({
+              articleOpenMode: 'app',
+              hideOnOpen: false,
+            }))
+          ).hideOnOpen;
+    const shouldRecordOpen = shouldRecordArticleOpen(baseResolved);
+    const nextRead = shouldRecordOpen
+      ? applyMutationToArticle(baseResolved, 'open', { hideOnOpen })
+      : baseResolved;
+    if (shouldRecordOpen) {
+      try {
+        await enqueueOfflineMutation(scope, {
+          articleId: baseResolved.id,
+          type: 'open',
+          hideOnOpen,
+          articleSnapshot: baseResolved,
+        });
+        digest = applyOfflineArticleUpdateToDigest(digest, nextRead);
+        void reconcileCachedDigestsInStore(scope).catch(() => undefined);
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(
+            new CustomEvent('feed-me-maybe:offline-article-updated', {
+              detail: nextRead,
+            }),
+          );
+        }
+      } catch {
+        // Ignore read queue errors while browsing offline.
+      }
+    }
+    await openCachedArticle(nextRead, { origin: digestSource });
   }
 
   async function openDigestArticle(
@@ -1001,6 +1066,95 @@
     };
   }
 
+  function applyOfflineArticleUpdateToDigest(
+    current: WeeklyDigest,
+    updated: OfflineArticle,
+  ): WeeklyDigest {
+    if (!updated?.id) return current;
+    const isExcluded = Boolean(
+      (updated.cleared_at != null && !updated.saved) ||
+      updated.thumbs_down ||
+      updated.rejected ||
+      (updated.hidden &&
+        updated.hide_reason !== 'hide_on_open' &&
+        !updated.hide_on_open &&
+        !(updated.read && !updated.hide_reason)),
+    );
+    if (isExcluded) {
+      return applyOptimisticDigestTriage(current, updated.id, 'hide');
+    }
+    const patchItem = (item: DigestArticle): DigestArticle => {
+      if (item.id !== updated.id) return item;
+      return {
+        ...item,
+        read: updated.read === undefined ? item.read : updated.read ? 1 : 0,
+        saved: updated.saved === undefined ? item.saved : updated.saved ? 1 : 0,
+        hidden:
+          updated.hidden === undefined ? item.hidden : updated.hidden ? 1 : 0,
+        thumbs_up:
+          updated.thumbs_up === undefined
+            ? item.thumbs_up
+            : updated.thumbs_up
+              ? 1
+              : 0,
+        thumbs_down:
+          updated.thumbs_down === undefined
+            ? item.thumbs_down
+            : updated.thumbs_down
+              ? 1
+              : 0,
+      };
+    };
+    const patchStories = (stories: DigestStory[] | undefined): DigestStory[] =>
+      (stories || []).map((story) =>
+        story.article.id === updated.id
+          ? { ...story, article: patchItem(story.article) }
+          : story,
+      );
+    const nextAllArticles = current.allArticles.map(patchItem);
+    let readCount = 0;
+    let unreadCount = 0;
+    let savedCount = 0;
+    let hiddenReadCount = 0;
+    for (const item of nextAllArticles) {
+      if (isTrue(item.read)) {
+        readCount += 1;
+        if (isTrue(item.hidden)) hiddenReadCount += 1;
+      } else {
+        unreadCount += 1;
+      }
+      if (isTrue(item.saved)) savedCount += 1;
+    }
+    return {
+      ...current,
+      unreadArticles: unreadCount,
+      savedArticles: savedCount,
+      allArticles: nextAllArticles,
+      topStories: patchStories(current.topStories),
+      missedStories: patchStories(current.missedStories),
+      themes: (current.themes || []).map((theme) => ({
+        ...theme,
+        articles: theme.articles.map(patchItem),
+      })),
+      briefing: current.briefing
+        ? {
+            ...current.briefing,
+            topSignal: patchStories(current.briefing.topSignal),
+            worthYourTime: patchStories(current.briefing.worthYourTime),
+            whatChanged: patchStories(current.briefing.whatChanged),
+          }
+        : current.briefing,
+      inclusionCounts: {
+        ...current.inclusionCounts,
+        read: readCount,
+        unread: unreadCount,
+        visibleUnread: unreadCount,
+        saved: savedCount,
+        hiddenRead: hiddenReadCount,
+      },
+    };
+  }
+
   function getVisibleDigestCardElements(): HTMLElement[] {
     if (typeof document === 'undefined') return [];
     return Array.from(
@@ -1082,29 +1236,77 @@
     }
 
     try {
+      const scope = offlineScope();
       const cacheSnapshot =
         action === 'save'
           ? toOfflineSnapshot(targetArticle, { saved: true })
-          : action === 'thumbs_up'
-            ? toOfflineSnapshot(targetArticle, {
-                thumbs_up: true,
-                thumbs_down: false,
-              })
-            : undefined;
+          : action === 'unsave'
+            ? toOfflineSnapshot(targetArticle, { saved: false })
+            : action === 'read'
+              ? toOfflineSnapshot(targetArticle, { read: true })
+              : action === 'unread'
+                ? toOfflineSnapshot(targetArticle, { read: false })
+                : action === 'thumbs_up'
+                  ? toOfflineSnapshot(targetArticle, {
+                      thumbs_up: true,
+                      thumbs_down: false,
+                      rejected: false,
+                    })
+                  : action === 'unthumbs_up'
+                    ? toOfflineSnapshot(targetArticle, { thumbs_up: false })
+                    : action === 'thumbs_down'
+                      ? toOfflineSnapshot(targetArticle, {
+                          thumbs_down: true,
+                          rejected: true,
+                          thumbs_up: false,
+                          hidden: true,
+                          hide_reason: 'rejected',
+                        })
+                      : action === 'hide'
+                        ? toOfflineSnapshot(targetArticle, {
+                            hidden: true,
+                            hide_reason: 'manual_hide',
+                          })
+                        : toOfflineSnapshot(targetArticle);
 
       await executeArticleTriage({
         articleId,
         action,
-        scope: offlineScope(),
+        scope,
         visibleArticleIds,
         cacheSnapshot,
         onUndo: () => {
-          void cacheArticles(offlineScope(), [previousOfflineSnapshot]).catch(
+          void cacheArticles(scope, [previousOfflineSnapshot]).catch(
             () => undefined,
           );
           digest = previousDigest;
+          if (previousDigest.totalArticles > 0) {
+            void cacheDigest(
+              scope,
+              buildCacheDigestRecord(
+                previousDigest,
+                previousDigest.windowDays || selectedDays,
+              ),
+              {},
+              { preserveArticleOrder: true },
+            ).catch(() => undefined);
+          }
+          void reconcileCachedDigestsInStore(scope).catch(() => undefined);
         },
       });
+      if (hasLoaded) {
+        const snapshotDigest = $state.snapshot(digest);
+        void cacheDigest(
+          scope,
+          buildCacheDigestRecord(
+            snapshotDigest,
+            snapshotDigest.windowDays || selectedDays,
+          ),
+          {},
+          { preserveArticleOrder: true },
+        ).catch(() => undefined);
+      }
+      void reconcileCachedDigestsInStore(scope).catch(() => undefined);
     } catch (err) {
       digest = previousDigest;
       console.error('Briefing triage action failed', err);
@@ -1501,9 +1703,12 @@
           errorPayload.code === 'SNAPSHOT_UNAVAILABLE'
         ) {
           if (!isStillActiveQuery()) return;
-          const cached = await getCachedDigests(offlineScope(), 12).catch(
-            () => [],
-          );
+          const scope = offlineScope();
+          const rawCached = await getCachedDigests(scope, 12).catch(() => []);
+          const cached = await reconcileCachedDigestsWithOfflineState(
+            scope,
+            rawCached,
+          ).catch(() => rawCached);
           if (!isStillActiveQuery()) return;
           const exactSnapshot = pickOfflineCachedBriefing(cached, query);
           if (exactSnapshot) {
@@ -1617,7 +1822,12 @@
       }
     } catch (err) {
       if (!isStillActiveQuery()) return;
-      const cached = await getCachedDigests(offlineScope(), 12).catch(() => []);
+      const scope = offlineScope();
+      const rawCached = await getCachedDigests(scope, 12).catch(() => []);
+      const cached = await reconcileCachedDigestsWithOfflineState(
+        scope,
+        rawCached,
+      ).catch(() => rawCached);
       if (!isStillActiveQuery()) return;
 
       const cachedBriefing = pickOfflineCachedBriefing(cached, query);
@@ -1720,7 +1930,22 @@
       void loadDigest({ force: effectiveInitialRefresh, query: currentQuery });
     }
 
+    const handleOfflineArticleUpdated = (event: Event) => {
+      const detail = (event as CustomEvent<OfflineArticle | undefined>).detail;
+      if (!detail?.id) return;
+      digest = applyOfflineArticleUpdateToDigest(digest, detail);
+      void reconcileCachedDigestsInStore(offlineScope()).catch(() => undefined);
+    };
+    window.addEventListener(
+      'feed-me-maybe:offline-article-updated',
+      handleOfflineArticleUpdated,
+    );
+
     return () => {
+      window.removeEventListener(
+        'feed-me-maybe:offline-article-updated',
+        handleOfflineArticleUpdated,
+      );
       unregisterShortcuts?.();
       requestTracker.abortAll();
     };

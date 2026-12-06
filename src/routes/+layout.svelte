@@ -117,6 +117,7 @@
     getCachedLayoutFeedSummary,
     hasSyntheticOfflineFallback,
     isOfflineQueueDrained,
+    type CachedLayoutFeedItem,
     type CachedLayoutFeedSummary,
     type OfflineArticle,
     type OfflineMutationType,
@@ -210,7 +211,7 @@
     }
   });
 
-  let lastLiveFeeds = $state<NonNullable<typeof data.feeds>>([]);
+  let lastLiveFeeds = $state<CachedLayoutFeedItem[]>([]);
   let lastLiveFeedCategories = $state<string[] | undefined>(undefined);
   let lastLivePinnedSearches = $state<NonNullable<typeof data.pinnedSearches>>(
     [],
@@ -254,11 +255,18 @@
     let current = baseShellFeeds;
     for (const entry of pendingShellFeedMutations) {
       current = applyFeedStateMutationToFeeds(current, entry.mutation, {
-        activeOnly: true,
+        activeOnly: false,
       });
     }
     return current;
   });
+  const activeShellFeeds = $derived(
+    shellFeeds.filter((feed) => feed.enabled !== false && feed.enabled !== 0),
+  );
+  const shellPausedFeedCount = $derived(
+    shellFeeds.filter((feed) => feed.enabled === false || feed.enabled === 0)
+      .length,
+  );
   const shellFeedCategories = $derived.by(() => {
     let current = baseShellFeedCategories;
     for (const entry of pendingShellFeedMutations) {
@@ -267,24 +275,40 @@
     return current;
   });
   const effectivePausedFeeds = $derived(
-    isFallbackLayout
-      ? Number(
-          data.pausedFeeds ||
-            cachedLayoutSummary?.pausedFeeds ||
-            lastLivePausedFeeds ||
-            0,
+    shellFeeds.length > 0
+      ? Math.max(
+          shellPausedFeedCount,
+          pendingShellFeedMutations.length === 0
+            ? isFallbackLayout
+              ? Number(
+                  data.pausedFeeds ||
+                    cachedLayoutSummary?.pausedFeeds ||
+                    lastLivePausedFeeds ||
+                    0,
+                )
+              : Number(data.pausedFeeds ?? 0)
+            : 0,
         )
-      : Number(data.pausedFeeds ?? 0),
+      : isFallbackLayout
+        ? Number(
+            data.pausedFeeds ||
+              cachedLayoutSummary?.pausedFeeds ||
+              lastLivePausedFeeds ||
+              0,
+          )
+        : Number(data.pausedFeeds ?? 0),
   );
   const effectiveTotalFeeds = $derived(
-    isFallbackLayout
-      ? Number(
-          data.totalFeeds ||
-            cachedLayoutSummary?.totalFeeds ||
-            lastLiveTotalFeeds ||
-            shellFeeds.length,
-        )
-      : Number(data.totalFeeds ?? shellFeeds.length),
+    shellFeeds.length > 0 && pendingShellFeedMutations.length > 0
+      ? shellFeeds.length
+      : isFallbackLayout
+        ? Number(
+            data.totalFeeds ||
+              cachedLayoutSummary?.totalFeeds ||
+              lastLiveTotalFeeds ||
+              shellFeeds.length,
+          )
+        : Number(data.totalFeeds ?? shellFeeds.length),
   );
 
   $effect(() => {
@@ -323,14 +347,12 @@
       lastLivePinnedSearches = pinnedSearches;
       lastLiveSavedSearches = shellSavedSearches;
       lastLiveUserId = String(data.userId || 'admin');
-      lastLivePausedFeeds = Number(data.pausedFeeds ?? 0);
-      lastLiveTotalFeeds = Number(
-        data.totalFeeds ?? shellFeeds.length + lastLivePausedFeeds,
-      );
+      lastLivePausedFeeds = effectivePausedFeeds;
+      lastLiveTotalFeeds = Number(data.totalFeeds ?? shellFeeds.length);
     }
   });
   const sidebarFilteredSources = $derived(
-    filterSidebarFeedGroups(shellFeeds, sidebarUnreadOnly),
+    filterSidebarFeedGroups(activeShellFeeds, sidebarUnreadOnly),
   );
   const openCategorySet = $derived(new Set(openCategories));
   const activeArticleSort = $derived(getActiveArticleSort(page.url));
@@ -338,7 +360,7 @@
     resolveAutoExpandedSidebarTargets(
       page.url.pathname,
       page.url.searchParams,
-      shellFeeds,
+      activeShellFeeds,
     ),
   );
   const modalCategories = $derived.by(() => {
@@ -522,7 +544,7 @@
     const targets = resolveAutoExpandedSidebarTargets(
       page.url.pathname,
       page.url.searchParams,
-      shellFeeds,
+      activeShellFeeds,
     );
     const routeKey = `${page.url.pathname}?category=${normalizeCategory(page.url.searchParams.get('category'))}&feedId=${(page.url.searchParams.get('feedId') ?? '').trim()}:${targets.expandCategory || ''}`;
     if (routeKey === lastAutoExpandedRouteKey) return;
@@ -556,7 +578,7 @@
     return attachFocusTrap({
       container: sidebar,
       includeSummary: true,
-      initialFocus: 'first',
+      initialFocus: sidebar.contains(document.activeElement) ? false : 'first',
       initialFocusTiming: 'tick',
       wrapContainerBackward: false,
       wrapContainerForward: false,
@@ -1426,9 +1448,9 @@
   });
 
   function openQuickJumpModal() {
-    if (isMobileViewport && sidebarOpen) closeSidebar(false);
     showQuickJump = true;
   }
+  setContext('openQuickJump', openQuickJumpModal);
 
   type GChordAction = { type: 'route'; href: string } | { type: 'quick-jump' };
 
@@ -2131,7 +2153,7 @@
         aria-modal={isMobileViewport && sidebarOpen ? 'true' : undefined}
         aria-label="Application navigation"
       >
-        <div class="flex items-center justify-between p-2">
+        <div class="flex items-center justify-between gap-2 p-2">
           <a
             href="/"
             data-sveltekit-preload-data
@@ -2142,6 +2164,29 @@
               Feed Me <span class="italic">Maybe</span>
             </span>
           </a>
+          <button
+            type="button"
+            data-quick-jump-trigger
+            aria-haspopup="dialog"
+            title="Quick jump (⌘K)"
+            class="btn preset-tonal inline-flex h-9 items-center gap-1.5 rounded-full px-3 text-xs font-medium md:hidden"
+            onclick={openQuickJumpModal}
+          >
+            <svg
+              xmlns="http://www.w3.org/2000/svg"
+              width="15"
+              height="15"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              aria-hidden="true"
+            >
+              <circle cx="11" cy="11" r="7" />
+              <path d="m20 20-4-4" />
+            </svg>
+            <span>Jump</span>
+          </button>
           {#if isMobileViewport && sidebarOpen}
             <button
               type="button"
@@ -2269,7 +2314,7 @@
                 Sources
               </div>
               <div class="flex items-center gap-1.5">
-                {#if shellFeeds.length > 0}
+                {#if activeShellFeeds.length > 0}
                   <button
                     type="button"
                     data-sidebar-unread-toggle
@@ -2311,7 +2356,7 @@
                 </button>
               </div>
             </div>
-            {#if shellFeeds.length > 0}
+            {#if activeShellFeeds.length > 0}
               <details
                 class="nav-feed-group"
                 data-sidebar-browse-sources
@@ -3141,6 +3186,9 @@
       feedCategories={modalCategories}
       savedSearches={shellSavedSearches}
       currentUrl={page.url}
+      onSelect={() => {
+        if (isMobileViewport && sidebarOpen) closeSidebar(false);
+      }}
     />
     <KeyboardShortcuts bind:open={showShortcuts} reader={isArticleView} />
   </div>

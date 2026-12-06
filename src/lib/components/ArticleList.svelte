@@ -392,7 +392,9 @@
       return categories.includes(categoryFilter) ? 1 : 0;
     }
     return activeFeeds.filter(
-      (feed: { category?: string | null }) =>
+      (feed: { category?: string | null; enabled?: boolean | number }) =>
+        feed.enabled !== false &&
+        feed.enabled !== 0 &&
         normalizeCategory(feed.category) === categoryFilter,
     ).length;
   });
@@ -1891,7 +1893,8 @@
         : await getCachedArticles(offlineScope(), {
             limit: 150,
             savedOnly,
-            visibleOnly: !savedOnly && feedbackMode !== 'boost',
+            visibleOnly: !savedOnly,
+            showHidden: feedbackMode === 'boost',
             unreadOnly: isUnreadOnlyView,
             feedId,
             category: savedOnly ? '' : categoryFilter,
@@ -1926,6 +1929,8 @@
           !matchesOfflineVisibility(effectiveArticle, {
             filter: isHistoryView ? 'history' : 'visible',
             category: categoryFilter,
+            feedId,
+            showHidden: feedbackMode === 'boost',
           })
         ) {
           return false;

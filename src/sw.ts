@@ -60,10 +60,12 @@ export function buildOfflineSvelteKitDataResponse(
     routePath === '/history';
   const isSearchRoute = routePath === '/search';
   const isFeedsListRoute = routePath === '/feeds';
+  const isDigestRoute = routePath === '/digest';
   if (
     !isStreamRoute &&
     !isSearchRoute &&
     !isFeedsListRoute &&
+    !isDigestRoute &&
     !feedDetailMatch
   ) {
     return null;
@@ -184,6 +186,12 @@ export function buildOfflineSvelteKitDataResponse(
       type: 'data',
       data: [{ feeds: 1, userId: 2 }, [], resolvedScope],
       uses: {},
+    };
+  } else if (isDigestRoute) {
+    pageNode = {
+      type: 'data',
+      data: [{ offlineFallback: 1 }, true],
+      uses: { url: 1 },
     };
   } else if (feedDetailMatch) {
     const showHiddenContent = url.searchParams.get('showHidden') === '1';

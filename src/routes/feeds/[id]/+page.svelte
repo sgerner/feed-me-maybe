@@ -497,14 +497,16 @@
 
   $effect(() => {
     if (typeof navigator === 'undefined' || navigator.onLine !== false) return;
-    if (loadedArticles.length > 0 || pageData.showHiddenContent) return;
+    if (loadedArticles.length > 0) return;
     const targetFeedId = pageData.feedId;
     const unreadOnly = currentUnreadOnly;
     const sort = currentSort;
+    const showHidden = Boolean(pageData.showHiddenContent);
     const scope = offlineScope;
     let cancelled = false;
     void getCachedArticles(scope, {
       visibleOnly: true,
+      ...(showHidden ? { showHidden: true } : {}),
       feedId: targetFeedId,
       unreadOnly,
       sort,
@@ -549,6 +551,24 @@
           url: offlineFallbackFeed.url ?? rawIncomingFeed.url,
           category: offlineFallbackFeed.category ?? rawIncomingFeed.category,
           enabled: offlineFallbackFeed.enabled ?? rawIncomingFeed.enabled,
+          poll_suspended_reason:
+            offlineFallbackFeed.poll_suspended_reason ??
+            rawIncomingFeed.poll_suspended_reason,
+          last_http_status:
+            offlineFallbackFeed.last_http_status ??
+            rawIncomingFeed.last_http_status,
+          redirected_from_url:
+            offlineFallbackFeed.redirected_from_url ??
+            rawIncomingFeed.redirected_from_url,
+          error_count:
+            offlineFallbackFeed.error_count ?? rawIncomingFeed.error_count,
+          last_fetch_status:
+            offlineFallbackFeed.last_fetch_status ??
+            rawIncomingFeed.last_fetch_status,
+          last_error:
+            offlineFallbackFeed.last_error ?? rawIncomingFeed.last_error,
+          saved_count:
+            offlineFallbackFeed.saved_count ?? rawIncomingFeed.saved_count,
         }
       : rawIncomingFeed;
     const previousFeedId = lastSyncedFeedId;
@@ -1458,7 +1478,10 @@
   disabled={!feed.enabled}
   statusMessage={syncStatusAnnouncement}
 >
-  <StreamHeader title={feed.title || 'Untitled Feed'}>
+  <StreamHeader
+    title={feed.title || 'Untitled Feed'}
+    showQuickJump={Boolean(pageData.showHiddenContent)}
+  >
     {#snippet badges()}
       {#if feed.source_type === 'reddit'}
         {@const meta = parseRedditMeta(feed.source_metadata)}
