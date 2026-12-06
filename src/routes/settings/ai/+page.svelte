@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { fly, fade } from 'svelte/transition';
   import type { AiProvider, AiModel } from '#lib/server/ai/types.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
@@ -10,6 +10,14 @@
     type SavedProviderSummary,
   } from '#lib/client/ai-settings-state.ts';
   import LoadingState from '#lib/components/LoadingState.svelte';
+  import {
+    createFocusGuard,
+    escapeDismiss,
+    findElementById,
+    focusFirstAvailable,
+    guardAriaDisabledClick,
+    guardAriaDisabledKeydown,
+  } from '#lib/utils/focus.ts';
 
   let providers = $state<AiProvider[]>([]);
   let searchQuery = $state('');
@@ -29,6 +37,7 @@
   let hasSavedCredential = $state(false);
   let logoLoadFailed = $state(false);
   let loading = $state(true);
+  let retryingRegistry = $state(false);
   let message = $state('');
   let messageIsError = $state(false);
   let registryError = $state('');
@@ -48,6 +57,12 @@
   let aiJobCounts = $state({ queued: 0, processing: 0, failed: 0 });
   let aiCooldownUntil = $state<number | null>(null);
   let retryingFailures = $state(false);
+  const retryAnalysesDisabled = $derived(
+    retryingFailures ||
+      !aiEnabled ||
+      !aiConfigured ||
+      analysisCounts.failed + analysisCounts.skipped + aiJobCounts.failed === 0,
+  );
   let confirmingClearConfig = $state(false);
   let clearTriggerEl = $state<HTMLButtonElement | null>(null);
   let clearConfirmButtonEl = $state<HTMLButtonElement | null>(null);
@@ -227,9 +242,19 @@
     ),
   );
 
-  async function loadProviders() {
-    loading = true;
-    registryError = '';
+  async function loadProviders(
+    options: { manual?: boolean; trigger?: HTMLElement | null } = {},
+  ) {
+    const isManualRetry = Boolean(options.manual);
+    if (retryingRegistry || (isManualRetry && loading)) return;
+    const focusGuard = isManualRetry ? createFocusGuard(options.trigger) : null;
+    if (isManualRetry) {
+      retryingRegistry = true;
+      aiStatusMessage = 'Retrying model registry…';
+    } else {
+      loading = true;
+      registryError = '';
+    }
     message = '';
     messageIsError = false;
     try {
@@ -238,19 +263,21 @@
         fetch('/api/ai/config'),
       ]);
 
+      let nextRegistryError = '';
       if (providerResult.status === 'fulfilled' && providerResult.value.ok) {
         try {
           const data = await providerResult.value.json();
           providers = Array.isArray(data.providers) ? data.providers : [];
           if (providers.length === 0) {
-            registryError = 'The model registry returned no providers.';
+            nextRegistryError = 'The model registry returned no providers.';
           }
         } catch {
-          registryError = 'Could not load the model registry. Try again.';
+          nextRegistryError = 'Could not load the model registry. Try again.';
         }
       } else {
-        registryError = 'Could not load the model registry. Try again.';
+        nextRegistryError = 'Could not load the model registry. Try again.';
       }
+      registryError = nextRegistryError;
 
       if (configResult.status === 'fulfilled' && configResult.value.ok) {
         applyConfigData(await configResult.value.json());
@@ -267,11 +294,25 @@
       if (hasSavedCredential && !messageIsError) {
         message = STORED_CREDENTIAL_MESSAGE;
       }
+      if (isManualRetry) {
+        aiStatusMessage = nextRegistryError
+          ? nextRegistryError
+          : 'Model registry loaded.';
+      }
     } catch {
       message = 'Failed to load AI settings.';
       messageIsError = true;
+      if (isManualRetry) {
+        aiStatusMessage = 'Failed to load AI settings.';
+      }
     } finally {
-      loading = false;
+      if (isManualRetry) {
+        retryingRegistry = false;
+        await tick();
+        focusGuard?.retain(() => findElementById('ai-model-search'));
+      } else {
+        loading = false;
+      }
     }
   }
 
@@ -312,7 +353,12 @@
   }
 
   async function setAiEnabled(event: Event) {
-    const nextEnabled = (event.currentTarget as HTMLInputElement).checked;
+    const input = event.currentTarget as HTMLInputElement;
+    if (savingAiEnabled) {
+      input.checked = aiEnabled;
+      return;
+    }
+    const nextEnabled = input.checked;
     const previousEnabled = aiEnabled;
     savingAiEnabled = true;
     aiStatusMessage = '';
@@ -329,6 +375,7 @@
         : 'Background AI processing is paused.';
     } catch {
       aiEnabled = previousEnabled;
+      input.checked = previousEnabled;
       aiStatusMessage = 'Could not update AI processing.';
     } finally {
       savingAiEnabled = false;
@@ -336,6 +383,7 @@
   }
 
   async function retryFailedAnalyses() {
+    if (retryingFailures) return;
     retryingFailures = true;
     aiStatusMessage = '';
     try {
@@ -408,6 +456,7 @@
   }
 
   async function saveConfig() {
+    if (saving) return;
     message = '';
     messageIsError = false;
     saving = true;
@@ -449,23 +498,35 @@
   }
 
   function requestClearSelectedModel(event?: MouseEvent) {
+    if (saving) return;
+    const trigger = (event?.currentTarget as HTMLButtonElement | null) ?? null;
     if (!hasSavedConfig) {
-      void clearSelectedModel();
+      void clearSelectedModel(trigger);
       return;
     }
-    clearTriggerEl = (event?.currentTarget as HTMLButtonElement | null) ?? null;
+    clearTriggerEl = trigger;
     confirmingClearConfig = true;
     void tick().then(() => clearConfirmButtonEl?.focus());
   }
 
   function cancelClearSelectedModel() {
+    if (saving) return;
     confirmingClearConfig = false;
-    void tick().then(() => clearTriggerEl?.focus());
+    void tick().then(() =>
+      focusFirstAvailable([
+        () => clearTriggerEl,
+        () => findElementById('ai-model-search'),
+      ]),
+    );
   }
 
-  async function clearSelectedModel() {
-    confirmingClearConfig = false;
+  async function clearSelectedModel(triggerEl?: HTMLElement | null) {
+    if (saving) return;
+    const focusGuard = createFocusGuard(
+      triggerEl ?? clearConfirmButtonEl ?? clearTriggerEl,
+    );
     if (!hasSavedConfig) {
+      confirmingClearConfig = false;
       selectedProviderId = '';
       selectedModelId = '';
       customModelId = '';
@@ -483,6 +544,8 @@
       modelSuggestionsDismissed = false;
       message = '';
       messageIsError = false;
+      await tick();
+      focusGuard.restore(() => findElementById('ai-model-search'));
       return;
     }
 
@@ -506,11 +569,14 @@
       messageIsError = true;
     } finally {
       saving = false;
+      confirmingClearConfig = false;
+      await tick();
+      focusGuard.restore(() => findElementById('ai-model-search'));
     }
   }
 
-  $effect(() => {
-    loadProviders();
+  onMount(() => {
+    void loadProviders();
   });
 </script>
 
@@ -538,8 +604,14 @@
     <button
       type="button"
       class="btn preset-tonal-error btn-sm"
-      onclick={() => void loadProviders()}
-      disabled={loading}
+      aria-disabled={loading || retryingRegistry}
+      aria-busy={retryingRegistry}
+      onclick={(event) => {
+        if (guardAriaDisabledClick(event, loading || retryingRegistry)) return;
+        void loadProviders({ manual: true, trigger: event.currentTarget });
+      }}
+      onkeydown={(event) =>
+        guardAriaDisabledKeydown(event, loading || retryingRegistry)}
     >
       Retry
     </button>
@@ -574,8 +646,15 @@
             type="checkbox"
             class="h-4 w-4 accent-primary-500"
             checked={aiEnabled}
+            aria-disabled={savingAiEnabled}
+            aria-busy={savingAiEnabled}
+            onclick={(event) => {
+              guardAriaDisabledClick(event, savingAiEnabled);
+            }}
+            onkeydown={(event) => {
+              guardAriaDisabledKeydown(event, savingAiEnabled);
+            }}
             onchange={setAiEnabled}
-            disabled={savingAiEnabled}
             aria-label="Enable background AI processing"
           />
           <span>{aiEnabled ? 'Enabled' : 'Paused'}</span>
@@ -622,14 +701,14 @@
         <button
           type="button"
           class="btn preset-tonal-surface btn-sm"
-          onclick={retryFailedAnalyses}
-          disabled={retryingFailures ||
-            !aiEnabled ||
-            !aiConfigured ||
-            analysisCounts.failed +
-              analysisCounts.skipped +
-              aiJobCounts.failed ===
-              0}
+          aria-disabled={retryAnalysesDisabled}
+          aria-busy={retryingFailures}
+          onclick={(event) => {
+            if (guardAriaDisabledClick(event, retryAnalysesDisabled)) return;
+            void retryFailedAnalyses();
+          }}
+          onkeydown={(event) =>
+            guardAriaDisabledKeydown(event, retryAnalysesDisabled)}
         >
           {retryingFailures
             ? 'Queueing retries…'
@@ -812,6 +891,10 @@
         class="glass-card flex flex-wrap items-center justify-between gap-4 border border-error-500/30 bg-error-500/10 p-4"
         role="region"
         aria-label="Confirm clearing saved AI configuration"
+        use:escapeDismiss={{
+          enabled: !saving,
+          onEscape: () => cancelClearSelectedModel(),
+        }}
       >
         <p class="text-sm text-white">
           Clear the saved AI provider configuration and stored credentials?
@@ -821,16 +904,25 @@
             type="button"
             class="btn preset-tonal-error btn-sm"
             bind:this={clearConfirmButtonEl}
-            onclick={() => void clearSelectedModel()}
-            disabled={saving}
+            aria-disabled={saving}
+            aria-busy={saving}
+            onclick={(event) => {
+              if (guardAriaDisabledClick(event, saving)) return;
+              void clearSelectedModel(event.currentTarget);
+            }}
+            onkeydown={(event) => guardAriaDisabledKeydown(event, saving)}
           >
             Confirm clear
           </button>
           <button
             type="button"
             class="btn preset-tonal btn-sm"
-            onclick={cancelClearSelectedModel}
-            disabled={saving}
+            aria-disabled={saving}
+            onclick={(event) => {
+              if (guardAriaDisabledClick(event, saving)) return;
+              cancelClearSelectedModel();
+            }}
+            onkeydown={(event) => guardAriaDisabledKeydown(event, saving)}
           >
             Cancel
           </button>
@@ -850,8 +942,12 @@
         <button
           type="button"
           class="btn preset-tonal-error btn-sm"
-          onclick={requestClearSelectedModel}
-          disabled={saving}
+          aria-disabled={saving}
+          onclick={(event) => {
+            if (guardAriaDisabledClick(event, saving)) return;
+            requestClearSelectedModel(event);
+          }}
+          onkeydown={(event) => guardAriaDisabledKeydown(event, saving)}
         >
           Clear saved configuration
         </button>
@@ -925,8 +1021,12 @@
             class="btn-icon variant-soft-surface btn-sm"
             aria-label="Clear saved model configuration"
             title="Clear saved model configuration"
-            onclick={requestClearSelectedModel}
-            disabled={saving}
+            aria-disabled={saving}
+            onclick={(event) => {
+              if (guardAriaDisabledClick(event, saving)) return;
+              requestClearSelectedModel(event);
+            }}
+            onkeydown={(event) => guardAriaDisabledKeydown(event, saving)}
           >
             <svg
               xmlns="http://www.w3.org/2000/svg"
@@ -1042,14 +1142,30 @@
 
         <div class="flex items-center justify-between pt-4">
           <button
+            type="button"
             class="btn preset-filled-primary-500 flex items-center gap-2"
-            onclick={saveConfig}
-            disabled={saving}
+            aria-disabled={saving}
+            aria-busy={saving}
+            onclick={(event) => {
+              if (guardAriaDisabledClick(event, saving)) return;
+              void saveConfig();
+            }}
+            onkeydown={(event) => guardAriaDisabledKeydown(event, saving)}
           >
             {#if saving}
-              <div
-                class="h-4 w-4 animate-spin rounded-full border-2 border-white border-t-transparent"
-              ></div>
+              <svg
+                class="animate-spin"
+                xmlns="http://www.w3.org/2000/svg"
+                width="18"
+                height="18"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                aria-hidden="true"
+              >
+                <path d="M21 12a9 9 0 1 1-6.219-8.56" />
+              </svg>
             {:else}
               <svg
                 xmlns="http://www.w3.org/2000/svg"
@@ -1059,6 +1175,7 @@
                 fill="none"
                 stroke="currentColor"
                 stroke-width="2"
+                aria-hidden="true"
               >
                 <path
                   d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"

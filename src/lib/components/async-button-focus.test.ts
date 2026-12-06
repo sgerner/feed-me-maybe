@@ -37,10 +37,13 @@ function createDeferred<T>(): Deferred<T> {
 type TestMocks = {
   goto: ReturnType<typeof vi.fn>;
   invalidate: ReturnType<typeof vi.fn>;
+  invalidateAll: ReturnType<typeof vi.fn>;
   refreshAll: ReturnType<typeof vi.fn>;
   afterNavigate: ReturnType<typeof vi.fn>;
   syncFeed: ReturnType<typeof vi.fn>;
   syncFeeds: ReturnType<typeof vi.fn>;
+  retryFailedCrawls: ReturnType<typeof vi.fn>;
+  importOpmlWithToasts: ReturnType<typeof vi.fn>;
   openOpmlImportPicker: ReturnType<typeof vi.fn>;
   reconcileOpmlOfflineCache: ReturnType<typeof vi.fn>;
   fetchWithCsrf: ReturnType<typeof vi.fn>;
@@ -66,6 +69,7 @@ type MockIntersectionCallback = (
 const repoRoot = process.cwd();
 let tempDir = '';
 let svelteClient: typeof import('svelte');
+let svelteInternalClient: { proxy: <T>(value: T) => T };
 let SpinnerButtonClient: Parameters<typeof import('svelte').mount>[0];
 let PaginationControlClient: Parameters<typeof import('svelte').mount>[0];
 let ToggleButtonClient: Parameters<typeof import('svelte').mount>[0];
@@ -75,6 +79,11 @@ let OnboardingPageClient: Parameters<typeof import('svelte').mount>[0];
 let ArticleListClient: Parameters<typeof import('svelte').mount>[0];
 let FeedDetailPageClient: Parameters<typeof import('svelte').mount>[0];
 let LayoutClient: Parameters<typeof import('svelte').mount>[0];
+let StatusPageClient: Parameters<typeof import('svelte').mount>[0];
+let FeedsPageClient: Parameters<typeof import('svelte').mount>[0];
+let SettingsPageClient: Parameters<typeof import('svelte').mount>[0];
+let AiSettingsPageClient: Parameters<typeof import('svelte').mount>[0];
+let MemoryPageClient: Parameters<typeof import('svelte').mount>[0];
 let resetActiveElement: () => void = () => {};
 let intersectionObservers: Array<{
   callback: MockIntersectionCallback;
@@ -164,6 +173,45 @@ function createDomEnvironment() {
     },
     configurable: true,
   });
+
+  if (dom.window.HTMLSelectElement?.prototype) {
+    Object.defineProperty(dom.window.HTMLSelectElement.prototype, 'value', {
+      configurable: true,
+      get(this: HTMLSelectElement) {
+        const options = Array.from(this.querySelectorAll('option'));
+        const selectedOpt = options.find(
+          (opt) =>
+            (opt as HTMLOptionElement).selected || opt.hasAttribute('selected'),
+        );
+        if (selectedOpt) {
+          return (
+            (selectedOpt as HTMLOptionElement & { __value?: string }).__value ??
+            selectedOpt.getAttribute('value') ??
+            selectedOpt.textContent ??
+            ''
+          );
+        }
+        return this.getAttribute('value') ?? '';
+      },
+      set(this: HTMLSelectElement, next: string) {
+        const normalized = String(next ?? '');
+        this.setAttribute('value', normalized);
+        for (const opt of Array.from(this.querySelectorAll('option'))) {
+          const val =
+            (opt as HTMLOptionElement & { __value?: string }).__value ??
+            opt.getAttribute('value') ??
+            '';
+          const isMatch = val === normalized;
+          (opt as HTMLOptionElement).selected = isMatch;
+          if (isMatch) {
+            opt.setAttribute('selected', '');
+          } else {
+            opt.removeAttribute('selected');
+          }
+        }
+      },
+    });
+  }
 
   const setActiveElement = (el: Element | null) => {
     activeEl = el;
@@ -417,6 +465,9 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
     ).href;
 
     svelteClient = (await import(svelteClientUrl)) as typeof import('svelte');
+    svelteInternalClient = (await import(svelteInternalClientUrl)) as {
+      proxy: <T>(value: T) => T;
+    };
 
     tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'async-btn-focus-test-'));
     const stubsPath = path.join(tempDir, 'stubs.mjs');
@@ -425,15 +476,17 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
       [
         'export const fade = () => ({ duration: 0 });',
         'export const fly = () => ({ duration: 0 });',
+        'export const enhance = () => ({ destroy() {} });',
         'export const goto = (...args) => globalThis.__asyncButtonFocusMocks.goto(...args);',
         'export const invalidate = (...args) => globalThis.__asyncButtonFocusMocks.invalidate(...args);',
+        'export const invalidateAll = (...args) => globalThis.__asyncButtonFocusMocks.invalidateAll(...args);',
         'export const refreshAll = (...args) => globalThis.__asyncButtonFocusMocks.refreshAll(...args);',
         'export const afterNavigate = (...args) => globalThis.__asyncButtonFocusMocks.afterNavigate(...args);',
         'export const page = new Proxy({}, { get: (_t, prop) => globalThis.__asyncButtonFocusMocks.page[prop] });',
         'export const navigating = new Proxy({}, { get: (_t, prop) => globalThis.__asyncButtonFocusMocks.navigating[prop] });',
         'export const syncFeed = (...args) => globalThis.__asyncButtonFocusMocks.syncFeed(...args);',
         'export const syncFeeds = (...args) => globalThis.__asyncButtonFocusMocks.syncFeeds(...args);',
-        'export const retryFailedCrawls = async () => ({ queuedCount: 0 });',
+        'export const retryFailedCrawls = (...args) => globalThis.__asyncButtonFocusMocks.retryFailedCrawls(...args);',
         'export const cancelFeedSync = () => undefined;',
         'export const buildFeedFirstPageHref = (feedId) => `/feeds/${encodeURIComponent(feedId)}`;',
         'export const formatClearFeedResultToast = () => ({ message: "Feed items cleared", type: "success" });',
@@ -443,7 +496,7 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
         'export const resolveFeedDisplayStatus = () => "healthy";',
         'export const openOpmlImportPicker = (...args) => globalThis.__asyncButtonFocusMocks.openOpmlImportPicker(...args);',
         'export const reconcileOpmlOfflineCache = (...args) => globalThis.__asyncButtonFocusMocks.reconcileOpmlOfflineCache(...args);',
-        'export const importOpmlWithToasts = () => undefined;',
+        'export const importOpmlWithToasts = (...args) => globalThis.__asyncButtonFocusMocks.importOpmlWithToasts(...args);',
         'export const fetchWithCsrf = (...args) => globalThis.__asyncButtonFocusMocks.fetchWithCsrf(...args);',
         'export const isUnauthorizedError = () => false;',
         'export const redirectToLoginOnUnauthorized = async () => undefined;',
@@ -484,6 +537,7 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
         'export const OFFLINE_OUTBOX_CHANGE_EVENT = "feed-me-maybe:offline-outbox-change";',
         'export const OFFLINE_PRIVATE_DATA_CLEARED_EVENT = "feed-me-maybe:private-data-cleared";',
         'export const OFFLINE_ARTICLES_CHANGED_EVENT = "feed-me-maybe:offline-articles-changed";',
+        'export const themeStore = { current: "cerberus", set() {}, init() {} };',
       ].join('\n'),
       'utf8',
     );
@@ -491,12 +545,14 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
 
     const stubbedSpecifiers = new Set([
       'svelte/transition',
+      '$app/forms',
       '$app/navigation',
       '$app/state',
       '#lib/feeds.ts',
       '#lib/client/csrf.ts',
       '#lib/client/auth.ts',
       '#lib/client/pwa.ts',
+      '#lib/stores/theme.svelte.ts',
       '#lib/stores/toast.svelte.ts',
       '#lib/offline/index.ts',
     ]);
@@ -636,6 +692,21 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
       'src/routes/feeds/[id]/+page.svelte',
     );
     LayoutClient = await loadClientComponent('src/routes/+layout.svelte');
+    StatusPageClient = await loadClientComponent(
+      'src/routes/settings/status/+page.svelte',
+    );
+    FeedsPageClient = await loadClientComponent(
+      'src/routes/feeds/+page.svelte',
+    );
+    SettingsPageClient = await loadClientComponent(
+      'src/routes/settings/+page.svelte',
+    );
+    AiSettingsPageClient = await loadClientComponent(
+      'src/routes/settings/ai/+page.svelte',
+    );
+    MemoryPageClient = await loadClientComponent(
+      'src/routes/settings/memory/+page.svelte',
+    );
   });
 
   afterAll(() => {
@@ -661,10 +732,13 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
         (document.activeElement as HTMLElement | null)?.blur?.();
       }),
       invalidate: vi.fn().mockResolvedValue(undefined),
+      invalidateAll: vi.fn().mockResolvedValue(undefined),
       refreshAll: vi.fn().mockResolvedValue(undefined),
       afterNavigate: vi.fn(),
       syncFeed: vi.fn().mockResolvedValue('completed'),
       syncFeeds: vi.fn().mockResolvedValue(true),
+      retryFailedCrawls: vi.fn().mockResolvedValue({ queuedCount: 1 }),
+      importOpmlWithToasts: vi.fn(),
       openOpmlImportPicker: vi.fn(),
       reconcileOpmlOfflineCache: vi.fn().mockResolvedValue(undefined),
       fetchWithCsrf: vi.fn().mockResolvedValue({
@@ -716,8 +790,13 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
     Component: Parameters<typeof import('svelte').mount>[0],
     props: Record<string, unknown>,
     target: HTMLElement = document.getElementById('app') as HTMLElement,
+    context?: Map<unknown, unknown>,
   ) {
-    const instance = svelteClient.mount(Component, { target, props });
+    const instance = svelteClient.mount(Component, {
+      target,
+      props,
+      ...(context ? { context } : {}),
+    });
     mountedInstances.push(instance);
     svelteClient.flushSync();
     return target;
@@ -2400,6 +2479,1335 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
       expect(document.activeElement).toBe(saveBtn);
       expect(target.querySelector('#feed-settings-error')).toBeNull();
       expect(target.textContent).toContain('Settings saved!');
+    });
+  });
+
+  describe('/settings/status retry focus retention and fallbacks', () => {
+    it('retains focus across failing feed Retry, suspended feed Retry, and Retry failed crawls in flight, on HTTP 500, and when rows unmount on HTTP 200', async () => {
+      const state = svelteInternalClient.proxy({
+        data: {
+          failingFeeds: [
+            {
+              id: 'fail-1',
+              title: 'Failing Feed Alpha',
+              last_error: 'HTTP 502 Bad Gateway',
+              error_count: 3,
+              last_http_status: 502,
+            },
+            {
+              id: 'fail-2',
+              title: 'Failing Feed Beta',
+              last_error: 'Timeout',
+              error_count: 2,
+              last_http_status: 504,
+            },
+          ],
+          suspendedFeeds: [
+            {
+              id: 'susp-1',
+              title: 'Suspended Feed Gamma',
+              last_error: 'HTTP 410 Gone',
+              error_count: 5,
+              poll_suspended_reason: 'gone',
+              last_http_status: 410,
+            },
+          ],
+          crawl: {
+            counts: { queued: 0, processing: 0, completed: 10, failed: 2 },
+            retryableFailedCount: 2,
+            recentFailures: [],
+          },
+        },
+      });
+
+      const target = mountComponent(StatusPageClient, state);
+      await flushUi();
+
+      // 1. Failing feed Retry: in-flight focus, sibling aria-disabled, HTTP 500 retention, HTTP 200 unmount fallback
+      const failBtn1 = target.querySelector(
+        'button[aria-label="Retry Failing Feed Alpha"]',
+      ) as HTMLButtonElement;
+      const failBtn2 = target.querySelector(
+        'button[aria-label="Retry Failing Feed Beta"]',
+      ) as HTMLButtonElement;
+      expect(failBtn1.hasAttribute('disabled')).toBe(false);
+      failBtn1.focus();
+
+      const syncFail500 = createDeferred<string>();
+      mocks.syncFeed.mockReturnValueOnce(syncFail500.promise);
+
+      pressKey(failBtn1, 'Enter');
+      await flushUi();
+
+      expect(document.activeElement).toBe(failBtn1);
+      expect(failBtn1.getAttribute('aria-busy')).toBe('true');
+      expect(failBtn1.getAttribute('aria-disabled')).toBe('true');
+      expect(failBtn2.getAttribute('aria-disabled')).toBe('true');
+      expect(failBtn2.hasAttribute('disabled')).toBe(false);
+
+      // Duplicate activations on self and sibling are blocked
+      failBtn1.click();
+      expect(pressKey(failBtn1, 'Enter').defaultPrevented).toBe(true);
+      failBtn2.click();
+      expect(pressKey(failBtn2, ' ').defaultPrevented).toBe(true);
+      expect(mocks.syncFeed).toHaveBeenCalledTimes(1);
+
+      // Simulate HTTP 500 error path (syncFeed returns 'failed', row stays mounted)
+      syncFail500.resolve('failed');
+      await flushUi();
+      expect(document.activeElement).toBe(failBtn1);
+      expect(failBtn1.getAttribute('aria-busy')).toBe('false');
+      expect(failBtn1.getAttribute('aria-disabled')).toBe('false');
+
+      // Simulate HTTP 200 transition where feed moves from failingFeeds to suspendedFeeds -> focuses #status-feed-link-fail-1
+      mocks.syncFeed.mockResolvedValueOnce('completed');
+      mocks.refreshAll.mockImplementationOnce(async () => {
+        state.data.failingFeeds = state.data.failingFeeds.filter(
+          (f) => f.id !== 'fail-1',
+        );
+        state.data.suspendedFeeds = [
+          {
+            id: 'fail-1',
+            title: 'Failing Feed Alpha',
+            last_error: 'HTTP 410 Gone',
+            error_count: 4,
+            poll_suspended_reason: 'gone_410',
+            last_http_status: 410,
+          },
+          ...state.data.suspendedFeeds,
+        ];
+      });
+      failBtn1.click();
+      await flushUi();
+      expect((document.activeElement as HTMLElement | null)?.id).toBe(
+        'status-feed-link-fail-1',
+      );
+
+      // Simulate HTTP 200 recovery where Failing Feed Beta disappears completely -> falls back to #main-content
+      failBtn2.focus();
+      mocks.syncFeed.mockResolvedValueOnce('completed');
+      mocks.refreshAll.mockImplementationOnce(async () => {
+        state.data.failingFeeds = state.data.failingFeeds.filter(
+          (f) => f.id !== 'fail-2',
+        );
+      });
+      failBtn2.click();
+      await flushUi();
+      expect(document.activeElement).toBe(
+        document.getElementById('main-content'),
+      );
+
+      // 2. Suspended feed Retry: in-flight focus, HTTP 500 retention, HTTP 200 retention + unmount fallback
+      const suspBtn = target.querySelector(
+        'button[aria-label="Retry Suspended Feed Gamma"]',
+      ) as HTMLButtonElement;
+      suspBtn.focus();
+
+      const syncSuspDeferred = createDeferred<string>();
+      mocks.syncFeed.mockReturnValueOnce(syncSuspDeferred.promise);
+
+      pressKey(suspBtn, ' ');
+      await flushUi();
+
+      expect(document.activeElement).toBe(suspBtn);
+      expect(suspBtn.getAttribute('aria-busy')).toBe('true');
+      expect(suspBtn.getAttribute('aria-disabled')).toBe('true');
+
+      // Simulate HTTP 500 (rejects) -> retains focus on Retry button
+      syncSuspDeferred.reject(new Error('HTTP 500 Internal Server Error'));
+      await flushUi();
+      expect(document.activeElement).toBe(suspBtn);
+      expect(suspBtn.getAttribute('aria-busy')).toBe('false');
+
+      // Simulate HTTP 200 where row stays mounted -> retains focus on Retry button
+      mocks.syncFeed.mockResolvedValueOnce('completed');
+      suspBtn.click();
+      await flushUi();
+      expect(document.activeElement).toBe(suspBtn);
+
+      // 3. Full-Text Crawling Retry failed crawls: in-flight, HTTP 500, and HTTP 200 when retryableFailedCount drops to 0
+      const retryCrawlsBtn = findButtonByText(
+        target,
+        'Retry failed crawls (2)',
+      );
+      retryCrawlsBtn.focus();
+
+      const crawl500 = createDeferred<{ queuedCount: number } | null>();
+      mocks.retryFailedCrawls.mockReturnValueOnce(crawl500.promise);
+
+      pressKey(retryCrawlsBtn, 'Enter');
+      await flushUi();
+
+      expect(document.activeElement).toBe(retryCrawlsBtn);
+      expect(retryCrawlsBtn.getAttribute('aria-busy')).toBe('true');
+      expect(retryCrawlsBtn.getAttribute('aria-disabled')).toBe('true');
+      expect(pressKey(retryCrawlsBtn, 'Enter').defaultPrevented).toBe(true);
+      expect(mocks.retryFailedCrawls).toHaveBeenCalledTimes(1);
+
+      // HTTP 500 (returns null) -> keeps focus on Retry failed crawls (2)
+      crawl500.resolve(null);
+      await flushUi();
+      expect(document.activeElement).toBe(retryCrawlsBtn);
+      expect(retryCrawlsBtn.getAttribute('aria-disabled')).toBe('false');
+
+      // HTTP 200 -> retryableFailedCount drops to 0, button stays mounted with aria-disabled="true" and retains focus
+      mocks.retryFailedCrawls.mockResolvedValueOnce({ queuedCount: 2 });
+      mocks.refreshAll.mockImplementationOnce(async () => {
+        state.data.crawl.retryableFailedCount = 0;
+      });
+
+      retryCrawlsBtn.click();
+      await flushUi();
+
+      expect(document.activeElement).toBe(retryCrawlsBtn);
+      expect(retryCrawlsBtn.hasAttribute('disabled')).toBe(false);
+      expect(retryCrawlsBtn.getAttribute('aria-disabled')).toBe('true');
+      expect(retryCrawlsBtn.textContent?.trim()).toBe('Retry failed crawls');
+    });
+  });
+
+  describe('/feeds per-card Retry crawls focus retention and fallback', () => {
+    it('retains focus on per-card Retry crawls in flight and on HTTP 500, and falls back to #feed-card-link-{id} when unmounted', async () => {
+      const state = svelteInternalClient.proxy({
+        data: {
+          feeds: [
+            {
+              id: 'feed-crawl-1',
+              title: 'Crawl Feed One',
+              url: 'https://example.com/1.xml',
+              site_url: 'https://example.com',
+              category: 'Tech',
+              enabled: true,
+              error_count: 0,
+              crawl_failure_count: 3,
+              article_count: 12,
+              unread_count: 4,
+            },
+            {
+              id: 'feed-crawl-2',
+              title: 'Crawl Feed Two',
+              url: 'https://example.com/2.xml',
+              site_url: 'https://example.com',
+              category: 'Tech',
+              enabled: true,
+              error_count: 0,
+              crawl_failure_count: 1,
+              article_count: 8,
+              unread_count: 2,
+            },
+          ],
+          categories: ['Tech'],
+          proxyAvailable: false,
+        },
+      });
+
+      const target = mountComponent(
+        FeedsPageClient,
+        state,
+        document.getElementById('app') as HTMLElement,
+        new Map([['openAddFeed', () => undefined]]),
+      );
+      await flushUi();
+
+      const retryBtns = Array.from(target.querySelectorAll('button')).filter(
+        (btn) => btn.textContent?.trim() === 'Retry crawls',
+      ) as HTMLButtonElement[];
+      expect(retryBtns).toHaveLength(2);
+      const [retryBtn1, retryBtn2] = retryBtns;
+
+      retryBtn1.focus();
+      expect(document.activeElement).toBe(retryBtn1);
+
+      const crawlDeferred = createDeferred<{ queuedCount: number } | null>();
+      mocks.retryFailedCrawls.mockReturnValueOnce(crawlDeferred.promise);
+
+      pressKey(retryBtn1, 'Enter');
+      await flushUi();
+
+      // Both self and sibling card Retry crawls use aria-disabled without native disabled
+      expect(document.activeElement).toBe(retryBtn1);
+      expect(retryBtn1.hasAttribute('disabled')).toBe(false);
+      expect(retryBtn1.getAttribute('aria-busy')).toBe('true');
+      expect(retryBtn1.getAttribute('aria-disabled')).toBe('true');
+      expect(retryBtn2.hasAttribute('disabled')).toBe(false);
+      expect(retryBtn2.getAttribute('aria-disabled')).toBe('true');
+
+      // Duplicate pointer and keyboard activations on self and sibling are blocked
+      retryBtn1.click();
+      expect(pressKey(retryBtn1, 'Enter').defaultPrevented).toBe(true);
+      retryBtn2.click();
+      expect(pressKey(retryBtn2, ' ').defaultPrevented).toBe(true);
+      expect(mocks.retryFailedCrawls).toHaveBeenCalledTimes(1);
+
+      // HTTP 500 (null) -> retains focus on Retry crawls button
+      crawlDeferred.resolve(null);
+      await flushUi();
+      expect(document.activeElement).toBe(retryBtn1);
+      expect(retryBtn1.getAttribute('aria-busy')).toBe('false');
+      expect(retryBtn1.getAttribute('aria-disabled')).toBe('false');
+
+      // HTTP 200 where crawl_failure_count drops to 0 -> button unmounts, focus lands on #feed-card-link-feed-crawl-1
+      mocks.retryFailedCrawls.mockResolvedValueOnce({ queuedCount: 3 });
+      mocks.refreshAll.mockImplementationOnce(async () => {
+        state.data.feeds = state.data.feeds.map((f) =>
+          f.id === 'feed-crawl-1' ? { ...f, crawl_failure_count: 0 } : f,
+        );
+      });
+
+      retryBtn1.click();
+      await flushUi();
+
+      const cardLink1 = target.querySelector(
+        '#feed-card-link-feed-crawl-1',
+      ) as HTMLAnchorElement;
+      expect(cardLink1).not.toBeNull();
+      expect(retryBtn1.isConnected).toBe(false);
+      expect(document.activeElement).toBe(cardLink1);
+    });
+  });
+
+  describe('/settings ranking provider confirmation and OPML import focus', () => {
+    it('supports Escape dismissal when idle, keeps Confirm switch mounted and focused in flight, and restores #save-ranking-provider-trigger across HTTP 200 and HTTP 500', async () => {
+      const target = mountComponent(SettingsPageClient, {
+        data: {
+          userId: 'admin',
+          rankingProvider: 'jev',
+          rankingProviderConfigured: { jev: true, subq: true },
+          articleOpenMode: 'app',
+          hideOnOpen: false,
+        },
+        form: null,
+      });
+      await flushUi();
+
+      const saveTrigger = target.querySelector(
+        '#save-ranking-provider-trigger',
+      ) as HTMLButtonElement;
+      expect(saveTrigger.hasAttribute('disabled')).toBe(false);
+      expect(saveTrigger.getAttribute('aria-disabled')).toBe('true');
+
+      // Guarded while unchanged
+      saveTrigger.focus();
+      saveTrigger.click();
+      expect(pressKey(saveTrigger, 'Enter').defaultPrevented).toBe(true);
+      expect(
+        target.querySelector('[aria-label="Confirm ranking provider switch"]'),
+      ).toBeNull();
+
+      // Switch provider select to subq
+      const providerSelect = target.querySelector(
+        'select[aria-describedby="ranking-provider-status"]',
+      ) as HTMLSelectElement;
+      providerSelect.value = 'subq';
+      providerSelect.dispatchEvent(new Event('change', { bubbles: true }));
+      await flushUi();
+
+      expect(saveTrigger.getAttribute('aria-disabled')).toBe('false');
+      saveTrigger.focus();
+      pressKey(saveTrigger, 'Enter');
+      await flushUi();
+
+      // Inline confirmation opens with initial focus on #confirm-ranking-provider-switch
+      const confirmGroup = target.querySelector(
+        '[aria-label="Confirm ranking provider switch"]',
+      ) as HTMLElement;
+      const confirmBtn = target.querySelector(
+        '#confirm-ranking-provider-switch',
+      ) as HTMLButtonElement;
+      expect(confirmGroup).not.toBeNull();
+      expect(document.activeElement).toBe(confirmBtn);
+
+      // Escape when idle closes confirmation and restores focus to #save-ranking-provider-trigger
+      const escIdle = pressKey(confirmBtn, 'Escape');
+      await flushUi();
+      expect(escIdle.defaultPrevented).toBe(true);
+      expect(
+        target.querySelector('[aria-label="Confirm ranking provider switch"]'),
+      ).toBeNull();
+      expect(document.activeElement).toBe(saveTrigger);
+
+      // Re-open confirmation and test HTTP 500 in-flight + settlement
+      saveTrigger.click();
+      await flushUi();
+      const confirmBtn500 = target.querySelector(
+        '#confirm-ranking-provider-switch',
+      ) as HTMLButtonElement;
+      const cancelBtn500 = findButtonByText(
+        target.querySelector(
+          '[aria-label="Confirm ranking provider switch"]',
+        ) as HTMLElement,
+        'Cancel',
+      );
+      expect(document.activeElement).toBe(confirmBtn500);
+
+      const save500 = createDeferred<{
+        ok: boolean;
+        status: number;
+        json: () => Promise<unknown>;
+      }>();
+      mocks.fetchWithCsrf.mockReturnValueOnce(save500.promise);
+
+      pressKey(confirmBtn500, 'Enter');
+      await flushUi();
+
+      // Confirmation stays mounted and Confirm switch stays focused with aria-disabled="true" & aria-busy="true"
+      expect(
+        target.querySelector('[aria-label="Confirm ranking provider switch"]'),
+      ).not.toBeNull();
+      expect(document.activeElement).toBe(confirmBtn500);
+      expect(confirmBtn500.hasAttribute('disabled')).toBe(false);
+      expect(confirmBtn500.getAttribute('aria-disabled')).toBe('true');
+      expect(confirmBtn500.getAttribute('aria-busy')).toBe('true');
+      expect(cancelBtn500.getAttribute('aria-disabled')).toBe('true');
+
+      // Escape, Cancel, and duplicate Enter/Space are blocked while savingRankingProvider is true
+      pressKey(confirmBtn500, 'Escape');
+      cancelBtn500.click();
+      expect(pressKey(confirmBtn500, 'Enter').defaultPrevented).toBe(true);
+      await flushUi();
+      expect(
+        target.querySelector('[aria-label="Confirm ranking provider switch"]'),
+      ).not.toBeNull();
+      expect(mocks.fetchWithCsrf).toHaveBeenCalledTimes(1);
+
+      // Settle HTTP 500 -> confirmation closes and focus lands on #save-ranking-provider-trigger (still enabled to retry)
+      save500.resolve({
+        ok: false,
+        status: 500,
+        json: async () => ({ error: 'Internal Server Error' }),
+      });
+      await flushUi();
+
+      expect(
+        target.querySelector('[aria-label="Confirm ranking provider switch"]'),
+      ).toBeNull();
+      expect(document.activeElement).toBe(saveTrigger);
+      expect(saveTrigger.getAttribute('aria-disabled')).toBe('false');
+
+      // Re-open and settle HTTP 200 -> focus lands on #save-ranking-provider-trigger (now aria-disabled="true", not native disabled)
+      saveTrigger.click();
+      await flushUi();
+      const confirmBtn200 = target.querySelector(
+        '#confirm-ranking-provider-switch',
+      ) as HTMLButtonElement;
+      mocks.fetchWithCsrf.mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          success: true,
+          provider: 'subq',
+          configured: true,
+        }),
+      });
+      confirmBtn200.click();
+      await flushUi();
+
+      expect(document.activeElement).toBe(saveTrigger);
+      expect(saveTrigger.hasAttribute('disabled')).toBe(false);
+      expect(saveTrigger.getAttribute('aria-disabled')).toBe('true');
+    });
+
+    it('keeps Import OPML focusable with aria-disabled while importing', async () => {
+      let setBusyFn: ((busy: boolean) => void) | undefined;
+      mocks.importOpmlWithToasts.mockImplementationOnce(
+        (opts: { setBusy: (b: boolean) => void }) => {
+          setBusyFn = opts.setBusy;
+          opts.setBusy(true);
+        },
+      );
+
+      const target = mountComponent(SettingsPageClient, {
+        data: {
+          userId: 'admin',
+          rankingProvider: 'jev',
+          rankingProviderConfigured: { jev: true, subq: false },
+          articleOpenMode: 'app',
+          hideOnOpen: false,
+        },
+        form: null,
+      });
+      await flushUi();
+
+      const importBtn = findButtonByText(target, 'Import OPML');
+      importBtn.focus();
+      pressKey(importBtn, 'Enter');
+      await flushUi();
+
+      expect(document.activeElement).toBe(importBtn);
+      expect(importBtn.hasAttribute('disabled')).toBe(false);
+      expect(importBtn.getAttribute('aria-disabled')).toBe('true');
+      expect(importBtn.getAttribute('aria-busy')).toBe('true');
+      expect(pressKey(importBtn, 'Enter').defaultPrevented).toBe(true);
+      expect(mocks.importOpmlWithToasts).toHaveBeenCalledTimes(1);
+
+      setBusyFn?.(false);
+      await flushUi();
+      expect(document.activeElement).toBe(importBtn);
+      expect(importBtn.getAttribute('aria-disabled')).toBe('false');
+    });
+  });
+
+  describe('/settings/ai registry retry, async actions, and clear confirmation focus', () => {
+    const sampleProviders = [
+      {
+        id: 'openai',
+        name: 'OpenAI',
+        baseUrl: 'https://api.openai.com/v1',
+        requiredEnvVars: [],
+        models: [
+          {
+            id: 'gpt-4o-mini',
+            name: 'GPT-4o mini',
+            contextWindow: 128000,
+            reasoning: false,
+            toolCall: true,
+            inputPrice: 0.15,
+            outputPrice: 0.6,
+          },
+        ],
+      },
+    ];
+
+    it('keeps [role="alert"] and Retry mounted in flight during manual registry retry, announces status politely, and focuses #ai-model-search on recovery', async () => {
+      // Initial load fails on /api/ai/providers so [role="alert"] renders
+      fetchMock.mockImplementation(async (url: string) => {
+        if (String(url).includes('/api/ai/providers')) {
+          return {
+            ok: false,
+            status: 503,
+            json: async () => ({ error: 'Registry unavailable' }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            aiEnabled: true,
+            aiConfigured: false,
+            configs: [],
+          }),
+        };
+      });
+
+      const target = mountComponent(AiSettingsPageClient, {});
+      await flushUi();
+
+      const alertBox = target.querySelector('[role="alert"]') as HTMLElement;
+      expect(alertBox).not.toBeNull();
+      const retryBtn = findButtonByText(alertBox, 'Retry');
+      retryBtn.focus();
+      expect(document.activeElement).toBe(retryBtn);
+
+      // Manual retry 1: fails with HTTP 500 while keeping [role="alert"] mounted and Retry focused
+      const retry500Providers = createDeferred<{
+        ok: boolean;
+        status: number;
+        json: () => Promise<unknown>;
+      }>();
+      fetchMock.mockImplementation((url: string) => {
+        if (String(url).includes('/api/ai/providers')) {
+          return retry500Providers.promise;
+        }
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            aiEnabled: true,
+            aiConfigured: false,
+            configs: [],
+          }),
+        });
+      });
+
+      pressKey(retryBtn, 'Enter');
+      await flushUi();
+
+      expect(target.querySelector('[role="alert"]')).toBe(alertBox);
+      expect(document.activeElement).toBe(retryBtn);
+      expect(retryBtn.hasAttribute('disabled')).toBe(false);
+      expect(retryBtn.getAttribute('aria-disabled')).toBe('true');
+      expect(retryBtn.getAttribute('aria-busy')).toBe('true');
+      expect(retryBtn.textContent?.trim()).toBe('Retry');
+      expect(target.textContent).not.toContain(
+        'Fetching global model registry...',
+      );
+      expect(target.querySelector('[role="status"]')?.textContent).toContain(
+        'Retrying model registry…',
+      );
+
+      // Duplicate activation blocked
+      expect(pressKey(retryBtn, 'Enter').defaultPrevented).toBe(true);
+
+      retry500Providers.resolve({
+        ok: false,
+        status: 500,
+        json: async () => ({ error: 'Still down' }),
+      });
+      await flushUi();
+
+      expect(document.activeElement).toBe(retryBtn);
+      expect(retryBtn.getAttribute('aria-busy')).toBe('false');
+      expect(retryBtn.getAttribute('aria-disabled')).toBe('false');
+
+      // Manual retry 2: succeeds with HTTP 200 -> [role="alert"] unmounts, [role="status"] announces, and #ai-model-search receives focus
+      fetchMock.mockImplementation(async (url: string) => {
+        if (String(url).includes('/api/ai/providers')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ providers: sampleProviders }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            aiEnabled: true,
+            aiConfigured: false,
+            configs: [],
+          }),
+        };
+      });
+
+      retryBtn.click();
+      await flushUi();
+
+      expect(target.querySelector('[role="alert"]')).toBeNull();
+      expect(target.querySelector('[role="status"]')?.textContent).toContain(
+        'Model registry loaded.',
+      );
+      const searchInput = target.querySelector(
+        '#ai-model-search',
+      ) as HTMLInputElement;
+      expect(searchInput).not.toBeNull();
+      expect(document.activeElement).toBe(searchInput);
+    });
+
+    it('preserves focus across AI toggle, Retry failed or skipped analyses, Save Configuration, unsaved clear, and Confirm clear (including Escape dismissal)', async () => {
+      let configPayload: Record<string, unknown> = {
+        aiEnabled: true,
+        aiConfigured: true,
+        analysisCounts: { pending: 0, ready: 5, failed: 2, skipped: 1 },
+        aiJobCounts: { queued: 0, processing: 0, failed: 0 },
+        recentFailures: [],
+        configs: [
+          {
+            id: 'cfg-1',
+            provider_id: 'openai',
+            model_id: 'gpt-4o-mini',
+            enabled: 1,
+            has_api_key: true,
+            model_available: true,
+          },
+        ],
+      };
+
+      fetchMock.mockImplementation(async (url: string) => {
+        if (String(url).includes('/api/ai/providers')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ providers: sampleProviders }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => configPayload,
+        };
+      });
+
+      const target = mountComponent(AiSettingsPageClient, {});
+      await flushUi();
+
+      // 1. Enable background AI processing checkbox
+      const aiToggle = target.querySelector(
+        'input[type="checkbox"]',
+      ) as HTMLInputElement;
+      aiToggle.focus();
+      const toggleDeferred = createDeferred<{
+        ok: boolean;
+        status: number;
+        json: () => Promise<unknown>;
+      }>();
+      mocks.fetchWithCsrf.mockReturnValueOnce(toggleDeferred.promise);
+
+      aiToggle.checked = false;
+      aiToggle.dispatchEvent(new Event('change', { bubbles: true }));
+      await flushUi();
+
+      expect(document.activeElement).toBe(aiToggle);
+      expect(aiToggle.hasAttribute('disabled')).toBe(false);
+      expect(aiToggle.getAttribute('aria-disabled')).toBe('true');
+      expect(pressKey(aiToggle, ' ').defaultPrevented).toBe(true);
+
+      // HTTP 500 reverts toggle while keeping focus
+      toggleDeferred.resolve({
+        ok: false,
+        status: 500,
+        json: async () => ({ error: 'Toggle failed' }),
+      });
+      await flushUi();
+      expect(document.activeElement).toBe(aiToggle);
+      expect(aiToggle.getAttribute('aria-disabled')).toBe('false');
+
+      // HTTP 200 keeps focus on checkbox
+      mocks.fetchWithCsrf.mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ success: true }),
+      });
+      aiToggle.checked = false;
+      aiToggle.dispatchEvent(new Event('change', { bubbles: true }));
+      await flushUi();
+      expect(document.activeElement).toBe(aiToggle);
+
+      // Restore aiEnabled = true for retry test
+      mocks.fetchWithCsrf.mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ success: true }),
+      });
+      aiToggle.checked = true;
+      aiToggle.dispatchEvent(new Event('change', { bubbles: true }));
+      await flushUi();
+
+      // 2. Retry failed or skipped analyses: in-flight, HTTP 500, and HTTP 200 when counts become 0
+      const retryAnalysesBtn = findButtonByText(
+        target,
+        'Retry failed or skipped analyses',
+      );
+      retryAnalysesBtn.focus();
+
+      const retryAnalyses500 = createDeferred<{
+        ok: boolean;
+        status: number;
+        json: () => Promise<unknown>;
+      }>();
+      mocks.fetchWithCsrf.mockReturnValueOnce(retryAnalyses500.promise);
+
+      pressKey(retryAnalysesBtn, 'Enter');
+      await flushUi();
+
+      expect(document.activeElement).toBe(retryAnalysesBtn);
+      expect(retryAnalysesBtn.hasAttribute('disabled')).toBe(false);
+      expect(retryAnalysesBtn.getAttribute('aria-disabled')).toBe('true');
+      expect(retryAnalysesBtn.getAttribute('aria-busy')).toBe('true');
+      expect(pressKey(retryAnalysesBtn, 'Enter').defaultPrevented).toBe(true);
+
+      retryAnalyses500.resolve({
+        ok: false,
+        status: 500,
+        json: async () => ({ error: 'Queue failed' }),
+      });
+      await flushUi();
+      expect(document.activeElement).toBe(retryAnalysesBtn);
+      expect(retryAnalysesBtn.getAttribute('aria-disabled')).toBe('false');
+
+      // HTTP 200 where counts become 0 -> button stays focused with aria-disabled="true"
+      configPayload = {
+        ...configPayload,
+        analysisCounts: { pending: 3, ready: 5, failed: 0, skipped: 0 },
+      };
+      mocks.fetchWithCsrf.mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ queued: 3 }),
+      });
+      retryAnalysesBtn.click();
+      await flushUi();
+
+      expect(document.activeElement).toBe(retryAnalysesBtn);
+      expect(retryAnalysesBtn.hasAttribute('disabled')).toBe(false);
+      expect(retryAnalysesBtn.getAttribute('aria-disabled')).toBe('true');
+
+      // 3. Save Configuration: in-flight, HTTP 500, and HTTP 200
+      const saveBtn = findButtonByText(target, 'Save Configuration');
+      saveBtn.focus();
+
+      const saveDeferred = createDeferred<{
+        ok: boolean;
+        status: number;
+        json: () => Promise<unknown>;
+      }>();
+      mocks.fetchWithCsrf.mockReturnValueOnce(saveDeferred.promise);
+
+      pressKey(saveBtn, 'Enter');
+      await flushUi();
+
+      expect(document.activeElement).toBe(saveBtn);
+      expect(saveBtn.hasAttribute('disabled')).toBe(false);
+      expect(saveBtn.getAttribute('aria-disabled')).toBe('true');
+      expect(saveBtn.getAttribute('aria-busy')).toBe('true');
+      expect(pressKey(saveBtn, ' ').defaultPrevented).toBe(true);
+
+      saveDeferred.resolve({
+        ok: false,
+        status: 500,
+        json: async () => ({ error: 'Save failed' }),
+      });
+      await flushUi();
+      expect(document.activeElement).toBe(saveBtn);
+      expect(saveBtn.getAttribute('aria-disabled')).toBe('false');
+
+      mocks.fetchWithCsrf.mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ success: true }),
+      });
+      saveBtn.click();
+      await flushUi();
+      expect(document.activeElement).toBe(saveBtn);
+
+      // 4. Inline confirmation: Confirm clearing saved AI configuration (Escape when idle + in-flight retention + #ai-model-search after clear)
+      const clearIconBtn = target.querySelector(
+        'button[aria-label="Clear saved model configuration"]',
+      ) as HTMLButtonElement;
+      clearIconBtn.focus();
+      pressKey(clearIconBtn, 'Enter');
+      await flushUi();
+
+      const confirmClearRegion = target.querySelector(
+        '[aria-label="Confirm clearing saved AI configuration"]',
+      ) as HTMLElement;
+      expect(confirmClearRegion).not.toBeNull();
+      const confirmClearBtn = findButtonByText(
+        confirmClearRegion,
+        'Confirm clear',
+      );
+      expect(document.activeElement).toBe(confirmClearBtn);
+
+      // Escape when idle closes confirmation and restores focus to Clear saved model configuration button
+      const escClear = pressKey(confirmClearBtn, 'Escape');
+      await flushUi();
+      expect(escClear.defaultPrevented).toBe(true);
+      expect(
+        target.querySelector(
+          '[aria-label="Confirm clearing saved AI configuration"]',
+        ),
+      ).toBeNull();
+      expect(document.activeElement).toBe(clearIconBtn);
+
+      // Re-open and confirm clear -> stays mounted and focused in flight, then focuses #ai-model-search
+      clearIconBtn.click();
+      await flushUi();
+      const activeClearRegion = target.querySelector(
+        '[aria-label="Confirm clearing saved AI configuration"]',
+      ) as HTMLElement;
+      const activeConfirmClearBtn = findButtonByText(
+        activeClearRegion,
+        'Confirm clear',
+      );
+      const cancelClearBtn = findButtonByText(activeClearRegion, 'Cancel');
+
+      const clearDeferred = createDeferred<{
+        ok: boolean;
+        status: number;
+        json: () => Promise<unknown>;
+      }>();
+      mocks.fetchWithCsrf.mockReturnValueOnce(clearDeferred.promise);
+      configPayload = {
+        aiEnabled: true,
+        aiConfigured: false,
+        analysisCounts: { pending: 0, ready: 5, failed: 0, skipped: 0 },
+        aiJobCounts: { queued: 0, processing: 0, failed: 0 },
+        recentFailures: [],
+        configs: [],
+      };
+
+      pressKey(activeConfirmClearBtn, 'Enter');
+      await flushUi();
+
+      expect(
+        target.querySelector(
+          '[aria-label="Confirm clearing saved AI configuration"]',
+        ),
+      ).not.toBeNull();
+      expect(document.activeElement).toBe(activeConfirmClearBtn);
+      expect(activeConfirmClearBtn.hasAttribute('disabled')).toBe(false);
+      expect(activeConfirmClearBtn.getAttribute('aria-disabled')).toBe('true');
+      expect(activeConfirmClearBtn.getAttribute('aria-busy')).toBe('true');
+      expect(cancelClearBtn.getAttribute('aria-disabled')).toBe('true');
+
+      // Escape and Cancel are blocked while saving is true
+      pressKey(activeConfirmClearBtn, 'Escape');
+      cancelClearBtn.click();
+      await flushUi();
+      expect(
+        target.querySelector(
+          '[aria-label="Confirm clearing saved AI configuration"]',
+        ),
+      ).not.toBeNull();
+
+      clearDeferred.resolve({
+        ok: true,
+        status: 200,
+        json: async () => ({ success: true }),
+      });
+      await flushUi();
+
+      const searchInput = target.querySelector(
+        '#ai-model-search',
+      ) as HTMLInputElement;
+      expect(
+        target.querySelector(
+          '[aria-label="Confirm clearing saved AI configuration"]',
+        ),
+      ).toBeNull();
+      expect(document.activeElement).toBe(searchInput);
+
+      // 5. Unsaved model clear (no saved config) -> immediately clears and focuses #ai-model-search
+      setInputValue(searchInput, 'gpt');
+      await flushUi();
+      const firstOption = target.querySelector(
+        '#ai-model-option-0',
+      ) as HTMLButtonElement;
+      firstOption.click();
+      await flushUi();
+
+      const unsavedClearBtn = target.querySelector(
+        'button[aria-label="Clear saved model configuration"]',
+      ) as HTMLButtonElement;
+      unsavedClearBtn.focus();
+      unsavedClearBtn.click();
+      await flushUi();
+
+      expect(document.activeElement).toBe(searchInput);
+
+      // 6. Unavailable saved model banner Clear saved configuration trigger: Escape dismissal + Confirm clear -> #ai-model-search
+      configPayload = {
+        aiEnabled: true,
+        aiConfigured: true,
+        analysisCounts: { pending: 0, ready: 0, failed: 0, skipped: 0 },
+        aiJobCounts: { queued: 0, processing: 0, failed: 0 },
+        recentFailures: [],
+        configs: [
+          {
+            id: 'cfg-unavail',
+            provider_id: 'retired-provider',
+            model_id: 'retired-gpt-model',
+            enabled: 1,
+            has_api_key: true,
+            model_available: false,
+          },
+        ],
+      };
+      // Trigger reload via manual retry path is idle; remount in clean container to verify unavailable banner trigger
+      const unavailHost = document.createElement('div');
+      target.appendChild(unavailHost);
+      mountComponent(AiSettingsPageClient, {}, unavailHost);
+      await flushUi();
+
+      const clearSavedBannerBtn = findButtonByText(
+        unavailHost,
+        'Clear saved configuration',
+      );
+      clearSavedBannerBtn.focus();
+      pressKey(clearSavedBannerBtn, 'Enter');
+      await flushUi();
+
+      const bannerConfirmRegion = unavailHost.querySelector(
+        '[aria-label="Confirm clearing saved AI configuration"]',
+      ) as HTMLElement;
+      const bannerConfirmBtn = findButtonByText(
+        bannerConfirmRegion,
+        'Confirm clear',
+      );
+      expect(document.activeElement).toBe(bannerConfirmBtn);
+
+      pressKey(bannerConfirmBtn, 'Escape');
+      await flushUi();
+      expect(document.activeElement).toBe(clearSavedBannerBtn);
+    });
+  });
+
+  describe('/settings/memory inline confirmations, restore actions, and Show more list expansion', () => {
+    it('supports Escape dismissal, in-flight aria-disabled focus retention, and fallback restoration across delete, reset, restore, restore all, and Show more buttons', async () => {
+      const makePhrases = (count: number) =>
+        Array.from({ length: count }, (_, idx) => ({
+          id: `phrase-${idx + 1}`,
+          polarity: 'positive' as const,
+          type: 'phrase',
+          label: `systems phrase ${idx + 1}`,
+          strength: 0.7,
+          evidence_count: 3,
+        }));
+
+      const makeArchived = (count: number) =>
+        Array.from({ length: count }, (_, idx) => ({
+          id: `arch-${idx + 1}`,
+          polarity: 'negative' as 'positive' | 'negative',
+          type: 'topic',
+          label: `archived topic ${idx + 1}`,
+          strength: 0.5,
+          evidence_count: 2,
+          archive_reason: 'user_deleted' as const,
+        }));
+
+      const state = svelteInternalClient.proxy({
+        data: {
+          preferences: [
+            {
+              id: 'topic-1',
+              polarity: 'positive' as const,
+              type: 'topic',
+              label: 'distributed systems',
+              strength: 0.9,
+              evidence_count: 5,
+            },
+            {
+              id: 'topic-2',
+              polarity: 'positive' as const,
+              type: 'topic',
+              label: 'compilers',
+              strength: 0.8,
+              evidence_count: 4,
+            },
+            ...makePhrases(38),
+          ],
+          archivedPreferences: makeArchived(38),
+        },
+      });
+
+      const target = mountComponent(MemoryPageClient, state);
+      await flushUi();
+
+      // 1. Delete preference inline confirmation: initial focus, Escape dismissal when idle, in-flight guard, HTTP 500, and HTTP 200 next-item focus
+      const deleteTopic1Btn = target.querySelector(
+        '#delete-pref-topic-1',
+      ) as HTMLButtonElement;
+      deleteTopic1Btn.focus();
+      pressKey(deleteTopic1Btn, 'Enter');
+      await flushUi();
+
+      const confirmDelete1Btn = target.querySelector(
+        '#confirm-delete-pref-topic-1',
+      ) as HTMLButtonElement;
+      expect(confirmDelete1Btn).not.toBeNull();
+      expect(document.activeElement).toBe(confirmDelete1Btn);
+
+      // Escape when idle closes confirmation and restores focus to #delete-pref-topic-1
+      const escDelete = pressKey(confirmDelete1Btn, 'Escape');
+      await flushUi();
+      expect(escDelete.defaultPrevented).toBe(true);
+      expect(target.querySelector('#confirm-delete-pref-topic-1')).toBeNull();
+      const restoredDeleteTopic1Btn = target.querySelector(
+        '#delete-pref-topic-1',
+      ) as HTMLButtonElement;
+      expect(restoredDeleteTopic1Btn).not.toBeNull();
+      expect(document.activeElement).toBe(restoredDeleteTopic1Btn);
+
+      // Re-open and test in-flight + HTTP 500 + HTTP 200
+      restoredDeleteTopic1Btn.click();
+      await flushUi();
+      const activeConfirmDel = target.querySelector(
+        '#confirm-delete-pref-topic-1',
+      ) as HTMLButtonElement;
+      const deleteDeferred = createDeferred<{
+        ok: boolean;
+        status: number;
+        json: () => Promise<unknown>;
+      }>();
+      mocks.fetchWithCsrf.mockReturnValueOnce(deleteDeferred.promise);
+
+      pressKey(activeConfirmDel, 'Enter');
+      await flushUi();
+
+      expect(document.activeElement).toBe(activeConfirmDel);
+      expect(activeConfirmDel.hasAttribute('disabled')).toBe(false);
+      expect(activeConfirmDel.getAttribute('aria-disabled')).toBe('true');
+      expect(activeConfirmDel.getAttribute('aria-busy')).toBe('true');
+
+      // Escape and duplicate Enter are blocked while pending
+      pressKey(activeConfirmDel, 'Escape');
+      expect(pressKey(activeConfirmDel, 'Enter').defaultPrevented).toBe(true);
+      await flushUi();
+      expect(
+        target.querySelector('#confirm-delete-pref-topic-1'),
+      ).not.toBeNull();
+
+      // HTTP 500 -> retains focus on activeConfirmDel (confirmation stays open or button stays focused)
+      deleteDeferred.resolve({
+        ok: false,
+        status: 500,
+        json: async () => ({ error: 'Delete failed' }),
+      });
+      await flushUi();
+      expect(document.activeElement).toBe(activeConfirmDel);
+      expect(activeConfirmDel.getAttribute('aria-disabled')).toBe('false');
+
+      // HTTP 200 -> deletes topic-1 and focuses #delete-pref-topic-2
+      mocks.fetchWithCsrf.mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ success: true }),
+      });
+      mocks.invalidateAll.mockImplementationOnce(async () => {
+        const removed = state.data.preferences.find((p) => p.id === 'topic-1');
+        state.data.preferences = state.data.preferences.filter(
+          (p) => p.id !== 'topic-1',
+        );
+        if (removed) {
+          state.data.archivedPreferences = [
+            {
+              ...removed,
+              archive_reason: 'user_deleted' as const,
+            },
+            ...state.data.archivedPreferences,
+          ];
+        }
+      });
+      activeConfirmDel.click();
+      await flushUi();
+
+      const deleteTopic2Btn = target.querySelector(
+        '#delete-pref-topic-2',
+      ) as HTMLButtonElement;
+      expect(document.activeElement).toBe(deleteTopic2Btn);
+
+      // 2. Show more title phrases: focuses delete-pref-{firstNewId} on both intermediate batch and final batch when button unmounts
+      const expandPhrasesToggle = findButtonByText(
+        target,
+        'Show 38 title phrases',
+      );
+      expandPhrasesToggle.click();
+      await flushUi();
+
+      const showMorePhrasesBtn = findButtonByText(
+        target,
+        'Show more title phrases (26 remaining)',
+      );
+      showMorePhrasesBtn.focus();
+      pressKey(showMorePhrasesBtn, 'Enter');
+      await flushUi();
+
+      // Intermediate batch (12 -> 36): button stays mounted and focus moves to #delete-pref-phrase-13
+      expect(showMorePhrasesBtn.isConnected).toBe(true);
+      expect((document.activeElement as HTMLElement | null)?.id).toBe(
+        'delete-pref-phrase-13',
+      );
+
+      // Final batch (36 -> 38): button unmounts and focus moves to #delete-pref-phrase-37
+      showMorePhrasesBtn.focus();
+      pressKey(showMorePhrasesBtn, 'Enter');
+      await flushUi();
+
+      expect(showMorePhrasesBtn.isConnected).toBe(false);
+      expect((document.activeElement as HTMLElement | null)?.id).toBe(
+        'delete-pref-phrase-37',
+      );
+
+      // 3. Show more archived preferences (now 39 items after archiving topic-1): focuses restore-pref-{firstNewId} on both intermediate and final batches
+      const showMoreArchivedBtn = findButtonByText(
+        target,
+        'Show more archived preferences (27 remaining)',
+      );
+      showMoreArchivedBtn.focus();
+      pressKey(showMoreArchivedBtn, 'Enter');
+      await flushUi();
+
+      expect(showMoreArchivedBtn.isConnected).toBe(true);
+      expect((document.activeElement as HTMLElement | null)?.id).toBe(
+        'restore-pref-arch-12',
+      );
+
+      showMoreArchivedBtn.focus();
+      pressKey(showMoreArchivedBtn, 'Enter');
+      await flushUi();
+
+      expect(showMoreArchivedBtn.isConnected).toBe(false);
+      expect((document.activeElement as HTMLElement | null)?.id).toBe(
+        'restore-pref-arch-36',
+      );
+
+      // 4. Restore single archived preference: in-flight focus retention + HTTP 500 + HTTP 200 next item focus
+      const restoreArch1Btn = target.querySelector(
+        '#restore-pref-arch-1',
+      ) as HTMLButtonElement;
+      restoreArch1Btn.focus();
+
+      const restoreDeferred = createDeferred<{
+        ok: boolean;
+        status: number;
+        json: () => Promise<unknown>;
+      }>();
+      mocks.fetchWithCsrf.mockReturnValueOnce(restoreDeferred.promise);
+
+      pressKey(restoreArch1Btn, 'Enter');
+      await flushUi();
+
+      expect((document.activeElement as HTMLElement | null)?.id).toBe(
+        'restore-pref-arch-1',
+      );
+      expect(restoreArch1Btn.hasAttribute('disabled')).toBe(false);
+      expect(restoreArch1Btn.getAttribute('aria-disabled')).toBe('true');
+      expect(restoreArch1Btn.getAttribute('aria-busy')).toBe('true');
+      expect(pressKey(restoreArch1Btn, 'Enter').defaultPrevented).toBe(true);
+
+      // HTTP 500 keeps focus on #restore-pref-arch-1
+      restoreDeferred.resolve({
+        ok: false,
+        status: 500,
+        json: async () => ({ error: 'Restore failed' }),
+      });
+      await flushUi();
+      expect((document.activeElement as HTMLElement | null)?.id).toBe(
+        'restore-pref-arch-1',
+      );
+
+      // HTTP 200 removes arch-1 and focuses #restore-pref-arch-2
+      mocks.fetchWithCsrf.mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ restored: true }),
+      });
+      mocks.invalidateAll.mockImplementationOnce(async () => {
+        state.data.archivedPreferences = state.data.archivedPreferences.filter(
+          (p) => p.id !== 'arch-1',
+        );
+      });
+      restoreArch1Btn.click();
+      await flushUi();
+
+      expect((document.activeElement as HTMLElement | null)?.id).toBe(
+        'restore-pref-arch-2',
+      );
+
+      // 5. Restore all archived preferences: in-flight focus retention + HTTP 200 fallback to #memory-preferences-heading
+      const restoreAllBtn = target.querySelector(
+        '#restore-all-archived-prefs',
+      ) as HTMLButtonElement;
+      restoreAllBtn.focus();
+
+      const restoreAllDeferred = createDeferred<{
+        ok: boolean;
+        status: number;
+        json: () => Promise<unknown>;
+      }>();
+      mocks.fetchWithCsrf.mockReturnValueOnce(restoreAllDeferred.promise);
+
+      pressKey(restoreAllBtn, 'Enter');
+      await flushUi();
+
+      expect((document.activeElement as HTMLElement | null)?.id).toBe(
+        'restore-all-archived-prefs',
+      );
+      expect(restoreAllBtn.hasAttribute('disabled')).toBe(false);
+      expect(restoreAllBtn.getAttribute('aria-disabled')).toBe('true');
+      expect(restoreAllBtn.getAttribute('aria-busy')).toBe('true');
+
+      // HTTP 500 keeps focus on #restore-all-archived-prefs
+      restoreAllDeferred.resolve({
+        ok: false,
+        status: 500,
+        json: async () => ({ error: 'Restore all failed' }),
+      });
+      await flushUi();
+      expect((document.activeElement as HTMLElement | null)?.id).toBe(
+        'restore-all-archived-prefs',
+      );
+
+      // HTTP 200 restores all and focuses #memory-preferences-heading
+      mocks.fetchWithCsrf.mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ restoredCount: 38 }),
+      });
+      mocks.invalidateAll.mockImplementationOnce(async () => {
+        state.data.archivedPreferences = [];
+      });
+      restoreAllBtn.click();
+      await flushUi();
+
+      expect((document.activeElement as HTMLElement | null)?.id).toBe(
+        'memory-preferences-heading',
+      );
+
+      // 6. Reset all training inline confirmation: initial focus, Escape dismissal when idle, in-flight guard, and HTTP 200 fallback to #memory-preferences-heading
+      const resetTrigger = target.querySelector(
+        '#reset-training-trigger',
+      ) as HTMLButtonElement;
+      resetTrigger.focus();
+      pressKey(resetTrigger, 'Enter');
+      await flushUi();
+
+      const confirmResetBtn = target.querySelector(
+        '#confirm-reset-training',
+      ) as HTMLButtonElement;
+      expect(confirmResetBtn).not.toBeNull();
+      expect((document.activeElement as HTMLElement | null)?.id).toBe(
+        'confirm-reset-training',
+      );
+
+      // Escape when idle closes confirmation and restores focus to #reset-training-trigger
+      const escReset = pressKey(confirmResetBtn, 'Escape');
+      await flushUi();
+      expect(escReset.defaultPrevented).toBe(true);
+      expect(target.querySelector('#confirm-reset-training')).toBeNull();
+      const restoredResetTrigger = target.querySelector(
+        '#reset-training-trigger',
+      ) as HTMLButtonElement;
+      expect(restoredResetTrigger).not.toBeNull();
+      expect((document.activeElement as HTMLElement | null)?.id).toBe(
+        'reset-training-trigger',
+      );
+
+      // Re-open and confirm reset
+      restoredResetTrigger.click();
+      await flushUi();
+      const activeConfirmReset = target.querySelector(
+        '#confirm-reset-training',
+      ) as HTMLButtonElement;
+
+      const resetDeferred = createDeferred<{
+        ok: boolean;
+        status: number;
+        json: () => Promise<unknown>;
+      }>();
+      mocks.fetchWithCsrf.mockReturnValueOnce(resetDeferred.promise);
+
+      pressKey(activeConfirmReset, 'Enter');
+      await flushUi();
+
+      expect((document.activeElement as HTMLElement | null)?.id).toBe(
+        'confirm-reset-training',
+      );
+      expect(activeConfirmReset.hasAttribute('disabled')).toBe(false);
+      expect(activeConfirmReset.getAttribute('aria-disabled')).toBe('true');
+      expect(activeConfirmReset.getAttribute('aria-busy')).toBe('true');
+
+      // Escape is blocked while pending
+      pressKey(activeConfirmReset, 'Escape');
+      await flushUi();
+      expect(target.querySelector('#confirm-reset-training')).not.toBeNull();
+
+      // HTTP 500 keeps focus on #confirm-reset-training
+      resetDeferred.resolve({
+        ok: false,
+        status: 500,
+        json: async () => ({ error: 'Reset failed' }),
+      });
+      await flushUi();
+      expect((document.activeElement as HTMLElement | null)?.id).toBe(
+        'confirm-reset-training',
+      );
+
+      // HTTP 200 resets all and focuses #memory-preferences-heading
+      mocks.fetchWithCsrf.mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ success: true }),
+      });
+      mocks.invalidateAll.mockImplementationOnce(async () => {
+        state.data.preferences = [];
+      });
+      activeConfirmReset.click();
+      await flushUi();
+
+      expect(target.querySelector('#confirm-reset-training')).toBeNull();
+      expect((document.activeElement as HTMLElement | null)?.id).toBe(
+        'memory-preferences-heading',
+      );
     });
   });
 });
