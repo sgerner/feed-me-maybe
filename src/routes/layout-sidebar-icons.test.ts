@@ -106,7 +106,7 @@ describe('FeedIcon and +layout.svelte SSR sidebar icon gating', () => {
     expect(eagerImg?.hasAttribute('decoding')).toBe(false);
   });
 
-  it('passes null icon sources during SSR across primary and auto-expanded routes while preserving disclosure markup and feed links', () => {
+  it('passes null icon sources during SSR across primary and auto-expanded routes while preserving split folder rows and feed links', () => {
     const children = createRawSnippet(() => ({
       render: () => '<main id="ssr-route-body">Stream</main>',
     }));
@@ -141,28 +141,31 @@ describe('FeedIcon and +layout.svelte SSR sidebar icon gating', () => {
         },
       });
 
-      const browseDetails = doc.querySelector(
-        '#app-sidebar details[data-sidebar-browse-sources]',
+      const sourcesContainer = doc.querySelector(
+        '#app-sidebar [data-sidebar-sources]',
       );
-      expect(browseDetails).not.toBeNull();
+      expect(sourcesContainer).not.toBeNull();
+      expect(
+        doc.querySelector('#app-sidebar [data-sidebar-browse-sources]'),
+      ).toBeNull();
 
-      const categoryDisclosures = Array.from(
-        doc.querySelectorAll('#app-sidebar details[data-sidebar-category]'),
+      const categoryGroups = Array.from(
+        doc.querySelectorAll('#app-sidebar [data-sidebar-category]'),
       );
       expect(
-        categoryDisclosures.map((el) =>
-          el.getAttribute('data-sidebar-category'),
-        ),
+        categoryGroups.map((el) => el.getAttribute('data-sidebar-category')),
       ).toEqual(['AI', 'Tech']);
 
+      const isAutoExpanded =
+        href.endsWith('/feeds/feed-ai') || href.endsWith('/?category=AI');
       const feedLinks = Array.from(
         doc.querySelectorAll('#app-sidebar a[href^="/feeds/"]'),
       );
-      expect(feedLinks).toHaveLength(3);
+      expect(feedLinks).toHaveLength(isAutoExpanded ? 2 : 1);
 
       // Zero feed icon <img> elements inside #app-sidebar during SSR; inline placeholder SVGs are rendered instead
       expect(
-        doc.querySelectorAll('#app-sidebar [data-sidebar-browse-sources] img'),
+        doc.querySelectorAll('#app-sidebar [data-sidebar-sources] img'),
       ).toHaveLength(0);
       for (const sidebarImg of Array.from(
         doc.querySelectorAll('#app-sidebar img'),
@@ -178,13 +181,16 @@ describe('FeedIcon and +layout.svelte SSR sidebar icon gating', () => {
         ),
       ).toBe(true);
 
-      const isAutoExpanded =
-        href.endsWith('/feeds/feed-ai') || href.endsWith('/?category=AI');
-      expect(browseDetails?.hasAttribute('open')).toBe(isAutoExpanded);
-      const aiDetails = doc.querySelector(
-        '#app-sidebar details[data-sidebar-category="AI"]',
+      const aiToggle = doc.querySelector(
+        '#app-sidebar [data-sidebar-category="AI"] button.nav-folder-toggle',
       );
-      expect(aiDetails?.hasAttribute('open')).toBe(isAutoExpanded);
+      expect(aiToggle?.getAttribute('aria-expanded')).toBe(
+        String(isAutoExpanded),
+      );
+      const techToggle = doc.querySelector(
+        '#app-sidebar [data-sidebar-category="Tech"] button.nav-folder-toggle',
+      );
+      expect(techToggle?.getAttribute('aria-expanded')).toBe('false');
     }
   });
 });

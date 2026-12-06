@@ -56,10 +56,17 @@ function resolveTarget<T>(value: MaybeGetter<T> | undefined): T | undefined {
 }
 
 function isElementVisible(element: HTMLElement): boolean {
+  if (
+    element.hasAttribute?.('hidden') ||
+    Boolean((element as HTMLElement & { inert?: boolean }).inert) ||
+    element.closest?.('[hidden], [inert]')
+  ) {
+    return false;
+  }
   if (typeof element.getClientRects === 'function') {
     return element.getClientRects().length > 0;
   }
-  return !element.hasAttribute?.('hidden');
+  return true;
 }
 
 export function getFocusableElements(

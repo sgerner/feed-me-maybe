@@ -6,7 +6,6 @@ import { getToasts, removeToast } from '#lib/stores/toast.svelte.ts';
 import {
   emitFeedStateMutation,
   resetSidebarSessionStateForTests,
-  setBrowseSourcesOpen,
   setOpenSidebarCategories,
 } from '#lib/utils/sidebar-state.ts';
 
@@ -135,6 +134,10 @@ const sampleFeeds = [
   },
 ];
 
+const categorizedOnlyFeeds = sampleFeeds.filter((feed) =>
+  Boolean(feed.category),
+);
+
 const baseLayoutData = {
   userId: 'alice',
   sessionId: 'sess-alice',
@@ -152,7 +155,7 @@ const baseLayoutData = {
 function getSidebarFeedImages(container: ParentNode): HTMLImageElement[] {
   return Array.from(
     container.querySelectorAll<HTMLImageElement>(
-      '#app-sidebar [data-sidebar-browse-sources] img',
+      '#app-sidebar [data-sidebar-sources] img',
     ),
   );
 }
@@ -260,7 +263,7 @@ describe('+layout.svelte sidebar icon gating in DOM', () => {
     vi.unstubAllGlobals();
   });
 
-  it('fires zero sidebar icon requests on cold desktop and mobile loads across /, /inbox, /saved, /articles/[id], /search, and /digest while caching offline feed summaries with icon_url', async () => {
+  it('fires zero closed-folder icon requests on cold desktop and mobile loads across /, /inbox, /saved, /articles/[id], /search, and /digest while caching offline feed summaries with icon_url', async () => {
     const routes = [
       'http://localhost/',
       'http://localhost/inbox',
@@ -283,10 +286,17 @@ describe('+layout.svelte sidebar icon gating in DOM', () => {
           render: () => '<section>Stream</section>',
         }));
 
+        const routeData = {
+          ...baseLayoutData,
+          feeds: categorizedOnlyFeeds,
+          totalFeeds: categorizedOnlyFeeds.length,
+        };
+        pageState.page.data = routeData;
+
         mounted = mount(Layout, {
           target: domEnv.container,
           props: {
-            data: { ...baseLayoutData },
+            data: routeData,
             children,
           },
         });
@@ -299,8 +309,10 @@ describe('+layout.svelte sidebar icon gating in DOM', () => {
           expect(img.getAttribute('decoding')).toBe('async');
         }
         expect(
-          domEnv.container.querySelectorAll('#app-sidebar a[href^="/feeds/"]'),
-        ).toHaveLength(3);
+          domEnv.container.querySelectorAll(
+            '#app-sidebar [data-sidebar-category]',
+          ),
+        ).toHaveLength(2);
 
         await unmount(mounted);
         mounted = null;
@@ -321,9 +333,8 @@ describe('+layout.svelte sidebar icon gating in DOM', () => {
     );
   });
 
-  it('evaluates mobile matchMedia before hydration so saved open Browse sources and categories mount zero <img> elements until sidebarOpen becomes true', async () => {
+  it('evaluates mobile matchMedia before hydration so loose feeds and saved open categories mount zero <img> elements until sidebarOpen becomes true', async () => {
     isMobileMatches = true;
-    setBrowseSourcesOpen(true);
     setOpenSidebarCategories(['AI']);
 
     const observedSidebarImgMutations: string[] = [];
@@ -333,12 +344,12 @@ describe('+layout.svelte sidebar icon gating in DOM', () => {
           if (node instanceof Element) {
             if (
               node.localName === 'img' &&
-              node.closest('[data-sidebar-browse-sources]')
+              node.closest('[data-sidebar-sources]')
             ) {
               observedSidebarImgMutations.push(node.getAttribute('src') || '');
             }
             for (const img of Array.from(node.querySelectorAll('img'))) {
-              if (img.closest('[data-sidebar-browse-sources]')) {
+              if (img.closest('[data-sidebar-sources]')) {
                 observedSidebarImgMutations.push(img.getAttribute('src') || '');
               }
             }
@@ -406,7 +417,7 @@ describe('+layout.svelte sidebar icon gating in DOM', () => {
     expect(getSidebarFeedImages(domEnv.container)).toHaveLength(0);
   });
 
-  it('loads icons only for uncategorized feeds and open categories when Browse sources opens on desktop, keeps icons mounted when collapsing an opened category, and resets on logout or user switch', async () => {
+  it('loads icons only for loose feeds and open categories on desktop, keeps icons mounted when collapsing an opened category, and resets on logout or user switch', async () => {
     isMobileMatches = false;
     setOpenSidebarCategories(['AI']);
 
@@ -440,18 +451,7 @@ describe('+layout.svelte sidebar icon gating in DOM', () => {
     flushSync();
     await tick();
 
-    // Even with AI saved in openCategories, Browse sources is closed -> zero icons
-    expect(getSidebarFeedImages(domEnv.container)).toHaveLength(0);
-
-    // 1. Open Browse sources on desktop -> loads uncategorized + open category (AI), keeps closed category (Tech) at zero
-    const browseSummary = domEnv.container.querySelector<HTMLElement>(
-      '#app-sidebar details[data-sidebar-browse-sources] > summary',
-    );
-    expect(browseSummary).not.toBeNull();
-    browseSummary!.click();
-    flushSync();
-    await tick();
-
+    // 1. Hydrated desktop sidebar loads loose root feed + saved open category (AI), keeping closed category (Tech) at zero
     expect(getSidebarIconSources(domEnv.container)).toEqual([
       'https://ai.example/favicon.ico',
       'https://root.example/favicon.ico',
@@ -462,29 +462,34 @@ describe('+layout.svelte sidebar icon gating in DOM', () => {
     }
 
     // 2. Open Tech category -> loads Tech icon as well
-    const techSummary = domEnv.container.querySelector<HTMLElement>(
-      '#app-sidebar details[data-sidebar-category="Tech"] > summary',
+    const techToggle = domEnv.container.querySelector<HTMLButtonElement>(
+      '#app-sidebar [data-sidebar-category="Tech"] button.nav-folder-toggle',
     );
-    expect(techSummary).not.toBeNull();
-    techSummary!.click();
+    expect(techToggle).not.toBeNull();
+    expect(techToggle?.getAttribute('aria-expanded')).toBe('false');
+    techToggle!.click();
     flushSync();
     await tick();
 
+    expect(techToggle?.getAttribute('aria-expanded')).toBe('true');
     expect(getSidebarIconSources(domEnv.container)).toEqual([
       'https://ai.example/favicon.ico',
       'https://root.example/favicon.ico',
       'https://tech.example/favicon.ico',
     ]);
 
-    // 3. Collapse Tech category -> keeps Tech <img> mounted in session state
-    techSummary!.click();
+    // 3. Collapse Tech category -> keeps Tech <img> mounted in hidden/inert session panel
+    techToggle!.click();
     flushSync();
     await tick();
 
-    const techDetails = domEnv.container.querySelector(
-      '#app-sidebar details[data-sidebar-category="Tech"]',
+    expect(techToggle?.getAttribute('aria-expanded')).toBe('false');
+    const techPanel = domEnv.container.querySelector<HTMLElement>(
+      '#app-sidebar [data-sidebar-category="Tech"] .nav-folder-children',
     );
-    expect(techDetails?.hasAttribute('open')).toBe(false);
+    expect(techPanel).not.toBeNull();
+    expect(techPanel?.hasAttribute('hidden')).toBe(true);
+    expect(isElementInert(techPanel)).toBe(true);
     expect(getSidebarIconSources(domEnv.container)).toEqual([
       'https://ai.example/favicon.ico',
       'https://root.example/favicon.ico',
@@ -516,18 +521,18 @@ describe('+layout.svelte sidebar icon gating in DOM', () => {
     flushSync();
     await tick();
 
-    // Browse sources remains open, so uncategorized root feed still has its icon, while collapsed categories reset to placeholders
+    // Uncategorized root feed remains visible, while collapsed categories unmount/reset
     expect(getSidebarIconSources(domEnv.container)).toEqual([
       'https://root.example/favicon.ico',
     ]);
 
     // Re-open AI as bob, collapse it, then log out -> resets session state
-    const bobAiSummary = domEnv.container.querySelector<HTMLElement>(
-      '#app-sidebar details[data-sidebar-category="AI"] > summary',
+    const bobAiToggle = domEnv.container.querySelector<HTMLButtonElement>(
+      '#app-sidebar [data-sidebar-category="AI"] button.nav-folder-toggle',
     );
-    bobAiSummary!.click();
+    bobAiToggle!.click();
     flushSync();
-    bobAiSummary!.click();
+    bobAiToggle!.click();
     flushSync();
     expect(getSidebarIconSources(domEnv.container)).toEqual([
       'https://ai.example/favicon.ico',
