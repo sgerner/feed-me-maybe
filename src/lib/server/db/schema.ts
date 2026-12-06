@@ -143,6 +143,13 @@ export const articles = sqliteTable(
     const readOrderExpr = sql`CASE WHEN ${table.readAt} IS NOT NULL THEN ${table.readAt} WHEN ${table.updatedAt} IS NOT NULL THEN ${table.updatedAt} ELSE ${table.fetchedAt} END DESC`;
     const recoveryOrderExpr = sql`CASE WHEN ${table.hiddenAt} IS NOT NULL THEN ${table.hiddenAt} WHEN ${table.rejectedAt} IS NOT NULL THEN ${table.rejectedAt} ELSE ${table.fetchedAt} END DESC`;
     const effectivePublicationExpr = sql`CASE WHEN ${table.publishedAt} IS NOT NULL THEN ${table.publishedAt} ELSE ${table.fetchedAt} END`;
+    const savedWatermarkTs = sql`(CASE WHEN ${table.savedAt} IS NOT NULL THEN ${table.savedAt} ELSE 0 END)`;
+    const savedFallbackWatermarkTs = sql`(CASE WHEN ${table.saved} = 1 THEN CASE WHEN ${table.updatedAt} IS NOT NULL THEN ${table.updatedAt} WHEN ${table.createdAt} IS NOT NULL THEN ${table.createdAt} WHEN ${table.fetchedAt} IS NOT NULL THEN ${table.fetchedAt} ELSE 0 END ELSE 0 END)`;
+    const rejectedWatermarkTs = sql`(CASE WHEN ${table.rejectedAt} IS NOT NULL THEN ${table.rejectedAt} ELSE 0 END)`;
+    const unclearedReadWatermarkTs = sql`(CASE WHEN ${table.clearedAt} IS NULL AND ${table.readAt} IS NOT NULL THEN ${table.readAt} ELSE 0 END)`;
+    const maxSavedWatermarkPair = sql`(CASE WHEN ${savedWatermarkTs} >= ${savedFallbackWatermarkTs} THEN ${savedWatermarkTs} ELSE ${savedFallbackWatermarkTs} END)`;
+    const maxReadRejectWatermarkPair = sql`(CASE WHEN ${rejectedWatermarkTs} >= ${unclearedReadWatermarkTs} THEN ${rejectedWatermarkTs} ELSE ${unclearedReadWatermarkTs} END)`;
+    const stateWatermarkExpr = sql`CASE WHEN ${maxSavedWatermarkPair} >= ${maxReadRejectWatermarkPair} THEN ${maxSavedWatermarkPair} ELSE ${maxReadRejectWatermarkPair} END DESC`;
     return [
       index('idx_articles_feed_id').on(table.feedId),
       index('idx_articles_published_at').on(sql`${table.publishedAt} DESC`),
@@ -213,6 +220,11 @@ export const articles = sqliteTable(
         .where(
           sql`${table.clearedAt} IS NULL AND (${table.hidden} = 1 OR ${table.rejected} = 1 OR ${table.thumbsDown} = 1)`,
         ),
+      index('idx_articles_state_watermark')
+        .on(stateWatermarkExpr)
+        .where(
+          sql`${table.saved} = 1 OR ${table.savedAt} IS NOT NULL OR ${table.rejectedAt} IS NOT NULL OR (${table.clearedAt} IS NULL AND ${table.readAt} IS NOT NULL)`,
+        ),
     ];
   },
 );
@@ -276,6 +288,9 @@ export const articleStateHistory = sqliteTable(
     uniqueIndex('idx_article_state_history_idempotency').on(
       table.idempotencyKey,
       table.articleId,
+    ),
+    index('idx_article_state_history_watermark').on(
+      sql`CASE WHEN (CASE WHEN ${table.undoneAt} IS NOT NULL THEN ${table.undoneAt} ELSE 0 END) > (CASE WHEN ${table.createdAt} IS NOT NULL THEN ${table.createdAt} ELSE 0 END) THEN (CASE WHEN ${table.undoneAt} IS NOT NULL THEN ${table.undoneAt} ELSE 0 END) ELSE (CASE WHEN ${table.createdAt} IS NOT NULL THEN ${table.createdAt} ELSE 0 END) END DESC`,
     ),
   ],
 );
@@ -415,7 +430,8 @@ export const userInteractions = sqliteTable(
   (table) => {
     const visibilityTypePredicate = sql`(${table.interactionType} = 'hide' OR ${table.interactionType} = 'unhide' OR ${table.interactionType} = 'restore' OR ${table.interactionType} = 'unreject' OR ${table.interactionType} = 'boost')`;
     const activeUndonePredicate = sql`CASE WHEN json_valid(${table.metadata}) = 1 AND (${table.metadata} ->> '$.undone_at') IS NOT NULL THEN (${table.metadata} ->> '$.undone_at') ELSE 0 END = 0`;
-    const manualHidePredicate = sql`(${table.interactionType} != 'hide' OR CASE WHEN json_valid(${table.metadata}) = 1 AND (${table.metadata} ->> '$.auto') IS NOT NULL THEN (${table.metadata} ->> '$.auto') ELSE 0 END = 0)`;
+    const manualInteractionPredicate = sql`CASE WHEN json_valid(${table.metadata}) = 1 AND (${table.metadata} ->> '$.auto') IS NOT NULL THEN (${table.metadata} ->> '$.auto') ELSE 0 END = 0`;
+    const manualHidePredicate = sql`(${table.interactionType} != 'hide' OR ${manualInteractionPredicate})`;
     return [
       index('idx_interactions_article').on(table.articleId),
       index('idx_user_interactions_type_article').on(
@@ -430,6 +446,9 @@ export const userInteractions = sqliteTable(
         .where(
           sql`${visibilityTypePredicate} AND ${manualHidePredicate} AND ${activeUndonePredicate}`,
         ),
+      index('idx_user_interactions_manual_watermark')
+        .on(sql`${table.timestamp} DESC`)
+        .where(manualInteractionPredicate),
     ];
   },
 );
