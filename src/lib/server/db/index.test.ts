@@ -336,6 +336,7 @@ describe('Database initialization', () => {
         172,
         222,
         223,
+        224,
       ];
       expect(versions).toEqual(expectedVersions);
       expect(db.pragma('table_info(articles)')).toEqual(
@@ -603,7 +604,7 @@ describe('Database initialization', () => {
 
       const defaultOut = dockerHarness.run();
       expect(defaultOut).toContain("integrity: 'ok'");
-      expect(defaultOut).toContain('schemaVersion: 223');
+      expect(defaultOut).toContain('schemaVersion: 224');
       expect(defaultOut).toContain('savedArticles: 2');
       expect(dockerHarness.readInvocations().at(-1)).toMatchObject({
         containerName: 'feed-me-maybe',
@@ -613,7 +614,7 @@ describe('Database initialization', () => {
 
       const healthyOut = dockerHarness.run(readonlySnapshot);
       expect(healthyOut).toContain("integrity: 'ok'");
-      expect(healthyOut).toContain('schemaVersion: 223');
+      expect(healthyOut).toContain('schemaVersion: 224');
       expect(healthyOut).toContain('savedArticles: 2');
       expect(healthyOut).toContain(readonlySnapshot);
       expect(dockerHarness.readInvocations().at(-1)).toMatchObject({
@@ -1762,6 +1763,7 @@ describe('Database initialization', () => {
           172,
           222,
           223,
+          224,
         ]);
 
         const insFeed = rawV16.prepare(
@@ -2145,6 +2147,7 @@ describe('Database initialization', () => {
           172,
           222,
           223,
+          224,
         ]);
 
         const now = Date.now();
@@ -3963,14 +3966,14 @@ describe('Database initialization', () => {
     }
   });
 
-  it('upgrades an existing database cleanly via migration 223 to create read_tokens and indexes', async () => {
+  it('upgrades an existing database cleanly via migration 224 to create read_tokens and indexes', async () => {
     const { getDb } = await import('./index');
     const { initializeDatabase } = await import('./migrate');
     const db = getDb();
 
     db.exec(`
       DROP TABLE IF EXISTS read_tokens;
-      DELETE FROM schema_migrations WHERE version = 223;
+      DELETE FROM schema_migrations WHERE version = 224;
     `);
 
     initializeDatabase();
@@ -3978,11 +3981,11 @@ describe('Database initialization', () => {
     expect(
       db
         .prepare(
-          'SELECT version, name FROM schema_migrations WHERE version = 223',
+          'SELECT version, name FROM schema_migrations WHERE version = 224',
         )
         .get(),
     ).toEqual({
-      version: 223,
+      version: 224,
       name: 'read_tokens_and_outbound_syndication',
     });
     expect(
