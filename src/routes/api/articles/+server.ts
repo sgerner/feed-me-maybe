@@ -168,6 +168,28 @@ export const GET: RequestHandler = async ({ locals, url }) => {
       ? parsedSnapshotRevision
       : undefined;
 
+  const rawSince = url.searchParams.get('since');
+  if (rawSince !== null && rawSince !== '' && !/^\d{1,13}$/.test(rawSince)) {
+    return Response.json({ error: 'Invalid since' }, { status: 400 });
+  }
+  const parsedSince =
+    rawSince !== null && rawSince !== '' ? Number(rawSince) : undefined;
+  const since =
+    parsedSince !== undefined &&
+    Number.isSafeInteger(parsedSince) &&
+    parsedSince >= 0
+      ? parsedSince
+      : undefined;
+  if (rawSince !== null && rawSince !== '' && since === undefined) {
+    return Response.json({ error: 'Invalid since' }, { status: 400 });
+  }
+  if (rawCursor !== null && since !== undefined) {
+    return Response.json(
+      { error: 'Cannot combine cursor with since watermark' },
+      { status: 400 },
+    );
+  }
+
   const expectedScope: ArticleCursorScope = savedOnly
     ? 'saved'
     : historyOnly
@@ -279,7 +301,10 @@ export const GET: RequestHandler = async ({ locals, url }) => {
       ? null
       : captureStateSnapshot(db, snapshotAt);
     const savedSnapshotAt = decodedCursor?.snapshotAt ?? snapshotAt;
-    if (!decodedCursor && snapshotAt !== undefined) {
+    if (!decodedCursor && since !== undefined) {
+      savedWhere += ' AND a.fetched_at > ?';
+      savedParams.push(since);
+    } else if (!decodedCursor && snapshotAt !== undefined) {
       savedWhere += ` AND ${savedTimestampExpression('a')} <= ?`;
       savedParams.push(snapshotAt);
     }
@@ -339,7 +364,7 @@ export const GET: RequestHandler = async ({ locals, url }) => {
     const cursorUiId =
       decodedCursor?.uiId ?? initialSnapshot?.interactionWatermark;
     const nextCursor =
-      hasMore && lastRow
+      since === undefined && hasMore && lastRow
         ? encodeArticleCursor({
             sort: 'newest',
             snapshotAt: cursorSnapshotAt,
@@ -401,6 +426,7 @@ export const GET: RequestHandler = async ({ locals, url }) => {
       sort,
       snapshotAt,
       snapshotRevision,
+      since,
       cursor: decodedCursor,
       excludeIds,
     });
@@ -422,6 +448,7 @@ export const GET: RequestHandler = async ({ locals, url }) => {
       category,
       unreadOnly,
       feedId,
+      since,
     });
 
     return Response.json({
@@ -443,6 +470,7 @@ export const GET: RequestHandler = async ({ locals, url }) => {
     sort,
     snapshotAt,
     snapshotRevision,
+    since,
     cursor: decodedCursor,
     limit,
     offset: effectiveOffset,

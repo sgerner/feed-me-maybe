@@ -978,4 +978,250 @@ describe('ranking recency boost for undated articles', () => {
     db.exec('ANALYZE');
     await assertIndexKeysetPlans();
   });
+
+  it('filters incremental deltas above since watermark across global, unread, category, and feed scopes while preserving Page 1 diversity order', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState } = await import('./article-state');
+    const { queryGlobalArticlePage } = await import('./ranking');
+    const { GET: getArticlesApi } =
+      await import('../../routes/api/articles/+server');
+    const db = getDb();
+    const baseTs = 1_700_000_000_000;
+
+    for (const [id, category] of [
+      ['delta-feed-a', 'Systems'],
+      ['delta-feed-b', 'Systems'],
+      ['delta-feed-paused', 'Systems'],
+      ['delta-feed-other', 'Design'],
+    ] as const) {
+      db.prepare(
+        'INSERT INTO feeds (id, url, title, category, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      ).run(
+        id,
+        `https://${id}.example/rss`,
+        id,
+        category,
+        id === 'delta-feed-paused' ? 0 : 1,
+        baseTs,
+        baseTs,
+      );
+    }
+
+    const insertRow = (opts: {
+      id: string;
+      feedId: string;
+      score: number;
+      fetchedAt: number;
+      publishedAt?: number;
+      read?: number;
+      hidden?: number;
+      thumbsDown?: number;
+      rejected?: number;
+      clearedAt?: number | null;
+    }) => {
+      db.prepare(
+        `INSERT INTO articles (
+          id, feed_id, url, title, heuristic_score, combined_score,
+          read, hidden, thumbs_down, rejected, cleared_at,
+          published_at, fetched_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        opts.id,
+        opts.feedId,
+        `https://example.com/${opts.id}`,
+        `Story ${opts.id}`,
+        opts.score,
+        opts.score,
+        opts.read ?? 0,
+        opts.hidden ?? 0,
+        opts.thumbsDown ?? 0,
+        opts.rejected ?? 0,
+        opts.clearedAt ?? null,
+        opts.publishedAt ?? opts.fetchedAt,
+        opts.fetchedAt,
+        opts.fetchedAt,
+        opts.fetchedAt,
+      );
+    };
+
+    // Pre-watermark snapshot stories (fetched_at <= baseTs)
+    insertRow({
+      id: 'snap-a-1',
+      feedId: 'delta-feed-a',
+      score: 95,
+      fetchedAt: baseTs - 200,
+    });
+    insertRow({
+      id: 'snap-a-2',
+      feedId: 'delta-feed-a',
+      score: 94,
+      fetchedAt: baseTs - 100,
+    });
+    insertRow({
+      id: 'snap-b-1',
+      feedId: 'delta-feed-b',
+      score: 93,
+      fetchedAt: baseTs,
+    });
+
+    const initialPage1 = queryGlobalArticlePage<{ id: string }>(db, {
+      category: 'Systems',
+      sort: 'ranked',
+      snapshotAt: baseTs,
+      limit: 25,
+    });
+    // Feed diversity puts snap-b-1 (93, feed_rank 1) ahead of snap-a-2 (94 - 2.5 = 91.5, feed_rank 2)
+    expect(initialPage1.articles.map((a) => a.id)).toEqual([
+      'snap-a-1',
+      'snap-b-1',
+      'snap-a-2',
+    ]);
+
+    // Opening snap-a-1 in an external tab marks it read on the server, while a passive wake delta query
+    // fetches ONLY stories with fetched_at > baseTs so existing Page 1 unread order [snap-b-1, snap-a-2] never reshuffles.
+    applyArticleState({ articleIds: ['snap-a-1'], action: 'read' });
+
+    // Post-watermark stories (fetched_at > baseTs), including filtered-out states
+    insertRow({
+      id: 'delta-a-unread',
+      feedId: 'delta-feed-a',
+      score: 88,
+      fetchedAt: baseTs + 1_000,
+    });
+    insertRow({
+      id: 'delta-b-read',
+      feedId: 'delta-feed-b',
+      score: 92,
+      fetchedAt: baseTs + 2_000,
+      read: 1,
+    });
+    insertRow({
+      id: 'delta-other-cat',
+      feedId: 'delta-feed-other',
+      score: 99,
+      fetchedAt: baseTs + 3_000,
+    });
+    insertRow({
+      id: 'delta-hidden',
+      feedId: 'delta-feed-a',
+      score: 99,
+      fetchedAt: baseTs + 3_100,
+      hidden: 1,
+    });
+    insertRow({
+      id: 'delta-thumbs-down',
+      feedId: 'delta-feed-a',
+      score: 99,
+      fetchedAt: baseTs + 3_200,
+      thumbsDown: 1,
+    });
+    insertRow({
+      id: 'delta-rejected',
+      feedId: 'delta-feed-a',
+      score: 99,
+      fetchedAt: baseTs + 3_300,
+      rejected: 1,
+    });
+    insertRow({
+      id: 'delta-cleared',
+      feedId: 'delta-feed-a',
+      score: 99,
+      fetchedAt: baseTs + 3_400,
+      clearedAt: baseTs + 3_400,
+    });
+    insertRow({
+      id: 'delta-paused',
+      feedId: 'delta-feed-paused',
+      score: 99,
+      fetchedAt: baseTs + 3_500,
+    });
+
+    // Global delta (even when snapshotAt=baseTs is also present) returns only visible enabled stories with fetched_at > baseTs
+    const globalDeltaRes = await getArticlesApi({
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        `http://localhost/api/articles?since=${baseTs}&snapshotAt=${baseTs}&sort=newest`,
+      ),
+    } as never);
+    expect(globalDeltaRes.status).toBe(200);
+    const globalDelta = (await globalDeltaRes.json()) as {
+      articles: Array<{ id: string }>;
+      nextCursor: string | null;
+    };
+    expect(globalDelta.articles.map((a) => a.id)).toEqual([
+      'delta-other-cat',
+      'delta-b-read',
+      'delta-a-unread',
+    ]);
+    expect(globalDelta.nextCursor).toBeNull();
+
+    // Oldest sort delta returns ascending order
+    const oldestDeltaRes = await getArticlesApi({
+      locals: { sessionId: 'sess' },
+      url: new URL(`http://localhost/api/articles?since=${baseTs}&sort=oldest`),
+    } as never);
+    const oldestDelta = (await oldestDeltaRes.json()) as {
+      articles: Array<{ id: string }>;
+    };
+    expect(oldestDelta.articles.map((a) => a.id)).toEqual([
+      'delta-a-unread',
+      'delta-b-read',
+      'delta-other-cat',
+    ]);
+
+    // Unread + category delta returns only unread visible stories in Systems
+    const unreadCatRes = await getArticlesApi({
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        `http://localhost/api/articles?since=${baseTs}&unread=1&category=Systems`,
+      ),
+    } as never);
+    const unreadCatDelta = (await unreadCatRes.json()) as {
+      articles: Array<{ id: string }>;
+    };
+    expect(unreadCatDelta.articles.map((a) => a.id)).toEqual([
+      'delta-a-unread',
+    ]);
+
+    // Feed-scoped delta (all vs unread)
+    const feedAllRes = await getArticlesApi({
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        `http://localhost/api/articles?feedId=delta-feed-b&since=${baseTs}`,
+      ),
+    } as never);
+    const feedAll = (await feedAllRes.json()) as {
+      articles: Array<{ id: string }>;
+    };
+    expect(feedAll.articles.map((a) => a.id)).toEqual(['delta-b-read']);
+
+    const feedUnreadRes = await getArticlesApi({
+      locals: { sessionId: 'sess' },
+      url: new URL(
+        `http://localhost/api/articles?feedId=delta-feed-b&unread=1&since=${baseTs}`,
+      ),
+    } as never);
+    const feedUnread = (await feedUnreadRes.json()) as {
+      articles: Array<{ id: string }>;
+    };
+    expect(feedUnread.articles).toEqual([]);
+
+    // Rejects malformed since or combining cursor with since
+    const cursorPage = queryGlobalArticlePage(db, {
+      sort: 'newest',
+      snapshotAt: baseTs,
+      limit: 1,
+    });
+    for (const invalidUrl of [
+      'http://localhost/api/articles?since=-5',
+      'http://localhost/api/articles?since=notanumber',
+      `http://localhost/api/articles?sort=newest&since=${baseTs}&cursor=${encodeURIComponent(cursorPage.nextCursor!)}`,
+    ]) {
+      const badRes = await getArticlesApi({
+        locals: { sessionId: 'sess' },
+        url: new URL(invalidUrl),
+      } as never);
+      expect(badRes.status).toBe(400);
+    }
+  });
 });

@@ -1216,4 +1216,157 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
     expect(dialog.scrollTop).toBe(536);
     expect(env.document.activeElement).toBe(namedFigAnchor);
   });
+
+  it('reconnects EventSource before dispatching sse-reconnected and waking silent sync, while manual sync still invokes refreshAll', async () => {
+    const { syncFeeds } = await import('#lib/feeds.ts');
+    const { getLiveEventStreamState } =
+      await import('#lib/client/live-articles.ts');
+    const syncFeedsMock = vi.mocked(syncFeeds);
+    syncFeedsMock.mockClear();
+    navMocks.invalidate.mockClear();
+    navMocks.refreshAll.mockClear();
+
+    const eventOrder: string[] = [];
+    syncFeedsMock.mockImplementation(async (opts?: { silent?: boolean }) => {
+      eventOrder.push(opts?.silent ? 'syncFeeds:silent' : 'syncFeeds:manual');
+      return true;
+    });
+
+    class FakeEventSource {
+      static CONNECTING = 0;
+      static OPEN = 1;
+      static CLOSED = 2;
+      static instances: FakeEventSource[] = [];
+
+      url: string;
+      readyState = FakeEventSource.CONNECTING;
+      onopen: (() => void) | null = null;
+      onerror: ((err: unknown) => void) | null = null;
+
+      constructor(url: string) {
+        this.url = url;
+        FakeEventSource.instances.push(this);
+        eventOrder.push('EventSource:connect');
+      }
+
+      addEventListener() {}
+
+      open() {
+        this.readyState = FakeEventSource.OPEN;
+        eventOrder.push('EventSource:open');
+        this.onopen?.();
+      }
+
+      close() {
+        this.readyState = FakeEventSource.CLOSED;
+        eventOrder.push('EventSource:close');
+      }
+    }
+
+    let visibility: 'visible' | 'hidden' = 'visible';
+    Object.defineProperty(env.document, 'visibilityState', {
+      configurable: true,
+      get: () => visibility,
+    });
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      writable: true,
+      value: { userAgent: 'Linkedom', onLine: true },
+    });
+    vi.stubGlobal('EventSource', FakeEventSource);
+
+    const onSseReconnected = () => {
+      eventOrder.push('window:sse-reconnected');
+    };
+    env.window.addEventListener(
+      'feed-me-maybe:sse-reconnected',
+      onSseReconnected,
+    );
+
+    const children = createRawSnippet(() => ({
+      render: () => '<div>Stream Content</div>',
+    }));
+
+    try {
+      mounted = mount(Layout, {
+        target: env.container,
+        props: {
+          children,
+          data: {
+            sessionId: 'sess-1',
+            userId: 'admin',
+            feeds: [
+              {
+                id: 'f-1',
+                title: 'Feed 1',
+                icon_url: null,
+                category: 'Tech',
+                unread_count: 3,
+              },
+            ],
+            pinnedSearches: [],
+            savedSearches: [],
+            totalFeeds: 1,
+            pausedFeeds: 0,
+            feedCategories: ['Tech'],
+            globalSettings: {
+              articleOpenMode: 'app',
+              hideOnOpen: false,
+            },
+          },
+        },
+      });
+      flushSync();
+
+      expect(FakeEventSource.instances).toHaveLength(1);
+      expect(getLiveEventStreamState()).toBe('connecting');
+      FakeEventSource.instances[0]!.open();
+      expect(getLiveEventStreamState()).toBe('open');
+
+      // Tab goes to background -> closes EventSource
+      visibility = 'hidden';
+      env.document.dispatchEvent(new env.window.Event('visibilitychange'));
+      expect(getLiveEventStreamState()).toBe('closed');
+
+      // Tab wakes up -> EventSource connects FIRST, silent sync waits until onopen
+      eventOrder.length = 0;
+      visibility = 'visible';
+      env.document.dispatchEvent(new env.window.Event('visibilitychange'));
+
+      expect(FakeEventSource.instances).toHaveLength(2);
+      expect(getLiveEventStreamState()).toBe('connecting');
+      expect(eventOrder).toEqual(['EventSource:connect']);
+      expect(syncFeedsMock).not.toHaveBeenCalled();
+
+      // Now EventSource finishes connecting -> dispatches sse-reconnected and THEN runs silent sync
+      FakeEventSource.instances[1]!.open();
+      expect(getLiveEventStreamState()).toBe('open');
+      expect(eventOrder).toEqual([
+        'EventSource:connect',
+        'EventSource:open',
+        'window:sse-reconnected',
+        'syncFeeds:silent',
+      ]);
+      expect(navMocks.invalidate).toHaveBeenCalledWith('app:reader-counts');
+      expect(navMocks.refreshAll).not.toHaveBeenCalled();
+
+      // Explicit manual Sync button still performs a full stream refresh via refreshAll()
+      const syncBtn = Array.from(env.container.querySelectorAll('button')).find(
+        (btn) => btn.textContent?.includes('Sync now'),
+      );
+      expect(syncBtn).toBeTruthy();
+      syncBtn!.click();
+      flushSync();
+      await vi.waitFor(() => {
+        expect(navMocks.refreshAll).toHaveBeenCalledTimes(1);
+      });
+      expect(eventOrder).toContain('syncFeeds:manual');
+    } finally {
+      env.window.removeEventListener(
+        'feed-me-maybe:sse-reconnected',
+        onSseReconnected,
+      );
+      vi.unstubAllGlobals();
+    }
+  });
 });

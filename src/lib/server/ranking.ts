@@ -703,6 +703,7 @@ export type GlobalStreamFilterOptions = {
   anchorVisibility?: boolean;
   feedId?: string | null;
   snapshotAt?: number;
+  since?: number;
   excludeIds?: readonly string[];
 };
 
@@ -780,6 +781,15 @@ export function buildGlobalStreamFilter(
     params.push(options.snapshotAt);
   }
 
+  if (
+    options.since !== undefined &&
+    Number.isSafeInteger(options.since) &&
+    options.since >= 0
+  ) {
+    parts.push('a.fetched_at > ?');
+    params.push(options.since);
+  }
+
   if (options.excludeIds && options.excludeIds.length > 0) {
     parts.push(`a.id NOT IN (${options.excludeIds.map(() => '?').join(', ')})`);
     params.push(...options.excludeIds);
@@ -805,6 +815,7 @@ export type GlobalArticlePageOptions = {
   sort?: ArticleSort | string | null;
   snapshotAt?: number;
   snapshotRevision?: number;
+  since?: number;
   cursor?: string | ArticleCursor;
   limit?: number;
   offset?: number;
@@ -1046,10 +1057,23 @@ export function queryGlobalArticlePage<
     );
   }
 
+  const explicitSince =
+    options.since !== undefined &&
+    Number.isSafeInteger(options.since) &&
+    options.since >= 0
+      ? options.since
+      : undefined;
+  if (decodedCursor && explicitSince !== undefined) {
+    throw new ArticleCursorError('Cannot combine cursor with since watermark');
+  }
+
   const currentServerRevision = getServerStateRevision(db);
   const initialSnapshot = decodedCursor
     ? null
-    : captureStateSnapshot(db, options.snapshotAt);
+    : captureStateSnapshot(
+        db,
+        explicitSince !== undefined ? undefined : options.snapshotAt,
+      );
   const snapshotAt = decodedCursor?.snapshotAt ?? initialSnapshot!.snapshotAt;
   const snapshotRevision =
     decodedCursor?.revision ??
@@ -1073,11 +1097,13 @@ export function queryGlobalArticlePage<
       : undefined;
 
   const unreadOnly = Boolean(options.unreadOnly);
-  const useSnapshotRetention = Boolean(
-    decodedCursor ||
-    (options.offset ?? 0) > 0 ||
-    (options.excludeIds?.length ?? 0) > 0,
-  );
+  const useSnapshotRetention =
+    explicitSince === undefined &&
+    Boolean(
+      decodedCursor ||
+      (options.offset ?? 0) > 0 ||
+      (options.excludeIds?.length ?? 0) > 0,
+    );
   const { whereClause: preWindowWhere, params: preWindowParams } =
     buildGlobalStreamFilter({
       category: options.category,
@@ -1091,7 +1117,8 @@ export function queryGlobalArticlePage<
         sort === 'ranked' && useSnapshotRetention ? snapshotAt : undefined,
       watermarks:
         sort === 'ranked' && useSnapshotRetention ? watermarks : undefined,
-      snapshotAt,
+      snapshotAt: explicitSince !== undefined ? undefined : snapshotAt,
+      since: explicitSince,
     });
 
   let partitionReadExpr = 'a.read';
@@ -1111,6 +1138,11 @@ export function queryGlobalArticlePage<
     }
   }
 
+  const referenceTimeMs =
+    explicitSince !== undefined
+      ? Math.max(snapshotAt, explicitSince)
+      : snapshotAt;
+
   const rows = executeGlobalArticleQuery(db, {
     preWindowWhere,
     preWindowParams,
@@ -1119,7 +1151,7 @@ export function queryGlobalArticlePage<
     postWindowUnreadOnly: unreadOnly,
     retainSnapshotRanks: useSnapshotRetention,
     sort,
-    referenceTimeMs: snapshotAt,
+    referenceTimeMs,
     decodedCursor,
     excludeIds: options.excludeIds,
     limit: limit + 1,
@@ -1130,7 +1162,7 @@ export function queryGlobalArticlePage<
   const pageRows = hasMore ? rows.slice(0, limit) : rows;
   const last = pageRows.at(-1);
   const nextCursor =
-    hasMore && last
+    explicitSince === undefined && hasMore && last
       ? encodeArticleCursor({
           sort,
           snapshotAt,

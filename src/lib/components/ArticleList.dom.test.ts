@@ -690,4 +690,500 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
       ),
     ).toBeNull();
   });
+
+  it('retains multi-page cards, scroll offset, sessionStorage state, focus, and Page 1 diversity order across wake delta refreshes without calling refreshAll', async () => {
+    const { setLiveEventStreamState } =
+      await import('#lib/client/live-articles.ts');
+    setLiveEventStreamState('unmanaged');
+
+    Object.defineProperty(env.document, 'visibilityState', {
+      configurable: true,
+      get: () => 'visible',
+    });
+
+    const mainEl = env.document.createElement('main');
+    mainEl.id = 'main-content';
+    let currentScrollTop = 0;
+    Object.defineProperty(mainEl, 'scrollHeight', {
+      configurable: true,
+      get: () =>
+        5_000 +
+        Math.max(
+          0,
+          mainEl.querySelectorAll('article.article-card').length - 75,
+        ) *
+          180,
+    });
+    Object.defineProperty(mainEl, 'clientHeight', {
+      configurable: true,
+      get: () => 800,
+    });
+    Object.defineProperty(mainEl, 'scrollTop', {
+      configurable: true,
+      get: () => currentScrollTop,
+      set: (val: number) => {
+        currentScrollTop = val;
+      },
+    });
+    env.document.body.appendChild(mainEl);
+    mainEl.appendChild(env.container);
+
+    const snapshotAt = 1_700_000_000_000;
+    const makePageArticles = (pageNum: number) =>
+      Array.from({ length: 25 }, (_, idx) => {
+        const num = (pageNum - 1) * 25 + idx + 1;
+        const feedSlot = idx % 3 === 1 ? 'feed-b' : 'feed-a';
+        return {
+          id: `card-${num}`,
+          url: `https://publisher.example.com/card-${num}`,
+          title: `Card ${num}`,
+          feed_id: feedSlot,
+          feed_title: feedSlot === 'feed-a' ? 'Feed Alpha' : 'Feed Beta',
+          feed_open_mode: 'tab',
+          fetched_at: snapshotAt - num * 100,
+          read: false,
+          saved: false,
+          hidden: false,
+        };
+      });
+
+    const page1Articles = makePageArticles(1);
+    const page2Articles = makePageArticles(2);
+    const page3Articles = makePageArticles(3);
+
+    const seenFetchUrls: URL[] = [];
+    let deltaBatchStage = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const reqUrl = new URL(String(input), 'http://localhost');
+      seenFetchUrls.push(reqUrl);
+      const cursor = reqUrl.searchParams.get('cursor');
+      if (cursor === 'cursor-p1') {
+        return Response.json({
+          articles: page2Articles,
+          nextCursor: 'cursor-p2',
+          snapshotAt,
+        });
+      }
+      if (cursor === 'cursor-p2') {
+        return Response.json({
+          articles: page3Articles,
+          nextCursor: 'cursor-p3',
+          snapshotAt,
+        });
+      }
+      if (reqUrl.searchParams.has('since')) {
+        if (deltaBatchStage === 0) {
+          deltaBatchStage = 1;
+          return Response.json({
+            articles: [
+              {
+                id: 'live-delta-2',
+                url: 'https://publisher.example.com/live-delta-2',
+                title: 'Live Delta Two',
+                feed_id: 'feed-b',
+                feed_title: 'Feed Beta',
+                feed_open_mode: 'tab',
+                fetched_at: snapshotAt + 2_000,
+                read: false,
+                saved: false,
+                hidden: false,
+              },
+              {
+                id: 'live-delta-1',
+                url: 'https://publisher.example.com/live-delta-1',
+                title: 'Live Delta One',
+                feed_id: 'feed-a',
+                feed_title: 'Feed Alpha',
+                feed_open_mode: 'tab',
+                fetched_at: snapshotAt + 1_000,
+                read: false,
+                saved: false,
+                hidden: false,
+              },
+            ],
+            nextCursor: null,
+          });
+        }
+        return Response.json({
+          articles: [
+            {
+              id: 'live-delta-3',
+              url: 'https://publisher.example.com/live-delta-3',
+              title: 'Live Delta Three',
+              feed_id: 'feed-a',
+              feed_title: 'Feed Alpha',
+              feed_open_mode: 'tab',
+              fetched_at: snapshotAt + 5_000,
+              read: false,
+              saved: false,
+              hidden: false,
+            },
+          ],
+          nextCursor: null,
+        });
+      }
+      return Response.json({ articles: [], nextCursor: null });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const observerState: {
+      callback: ((entries: Array<{ isIntersecting: boolean }>) => void) | null;
+    } = { callback: null };
+    class SentinelIntersectionObserver {
+      private cb: (entries: Array<{ isIntersecting: boolean }>) => void;
+      constructor(
+        cb: (entries: Array<{ isIntersecting: boolean }>) => void,
+        opts?: { threshold?: number },
+      ) {
+        this.cb = cb;
+        if (!opts?.threshold) {
+          observerState.callback = cb;
+        }
+      }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+      takeRecords() {
+        return [];
+      }
+    }
+    vi.stubGlobal('IntersectionObserver', SentinelIntersectionObserver);
+    Object.assign(env.window, {
+      IntersectionObserver: SentinelIntersectionObserver,
+    });
+
+    const onLiveArticlesAdded = vi.fn();
+    let nowMs = 1_700_000_010_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+
+    try {
+      mounted = mount(ArticleList, {
+        target: env.container,
+        props: {
+          articles: [...page1Articles],
+          initialPage: 1,
+          initialHasMore: true,
+          initialNextCursor: 'cursor-p1',
+          hasLiveSnapshot: true,
+          liveUpdates: true,
+          onLiveArticlesAdded,
+          loadMoreSearchParams: {
+            snapshotAt: String(snapshotAt),
+          },
+        },
+      });
+      flushSync();
+      await tick();
+
+      // Paginate down through Page 2 and Page 3 (75 cards loaded)
+      currentScrollTop = 4_600;
+      observerState.callback?.([{ isIntersecting: true }]);
+      await vi.waitFor(() => {
+        expect(
+          env.container.querySelectorAll('article.article-card').length,
+        ).toBe(50);
+      });
+      observerState.callback?.([{ isIntersecting: true }]);
+      await vi.waitFor(() => {
+        expect(
+          env.container.querySelectorAll('article.article-card').length,
+        ).toBe(75);
+      });
+
+      // Scroll to 4200 on Page 3 and focus card-52, then open card-1 in a publisher tab
+      currentScrollTop = 4_200;
+      const page1UnreadBeforeOpen = Array.from(
+        env.container.querySelectorAll('article.article-card'),
+      )
+        .slice(1, 25)
+        .map((el) => el.getAttribute('data-article-id'));
+
+      const card1Link = env.container.querySelector(
+        '#article-card-1 a.article-card-link',
+      ) as HTMLAnchorElement;
+      dispatchPointerMouseEvent(env, card1Link, 'click', { button: 0 });
+      await vi.waitFor(() => {
+        expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledTimes(1);
+        expect(navMocks.invalidate).toHaveBeenCalledWith('app:reader-counts');
+      });
+      expect(
+        JSON.parse(
+          sessionStorageMock.getItem('feed-me-maybe:article-list-scroll:/') ||
+            '{}',
+        ),
+      ).toEqual({
+        scrollTop: 4_200,
+        page: 3,
+      });
+
+      // Remaining unread cards on Page 1 keep their exact diversity order
+      const page1UnreadAfterOpen = Array.from(
+        env.container.querySelectorAll('article.article-card'),
+      )
+        .slice(1, 25)
+        .map((el) => el.getAttribute('data-article-id'));
+      expect(page1UnreadAfterOpen).toEqual(page1UnreadBeforeOpen);
+
+      // Focus card-52 on Page 3 before switching back from publisher tab
+      const card52Link = env.container.querySelector(
+        '#article-card-52 a.article-card-link',
+      ) as HTMLAnchorElement;
+      card52Link.focus();
+      card52Link.dispatchEvent(
+        new env.window.Event('focusin', { bubbles: true }),
+      );
+      flushSync();
+      expect(env.document.activeElement).toBe(card52Link);
+
+      // While SSE is connecting, passive focus/visibility wake defers until sse-reconnected
+      navMocks.invalidate.mockClear();
+      seenFetchUrls.length = 0;
+      nowMs += 3_000;
+      setLiveEventStreamState('connecting');
+      env.window.dispatchEvent(new env.window.Event('focus'));
+      env.document.dispatchEvent(new env.window.Event('visibilitychange'));
+      await tick();
+      expect(seenFetchUrls).toHaveLength(0);
+      expect(navMocks.refreshAll).not.toHaveBeenCalled();
+
+      // SSE reconnects -> runs incremental delta catch-up above snapshotAt
+      setLiveEventStreamState('open');
+      env.window.dispatchEvent(
+        new env.window.CustomEvent('feed-me-maybe:sse-reconnected'),
+      );
+
+      await vi.waitFor(() => {
+        expect(
+          env.container.querySelectorAll('article.article-card').length,
+        ).toBe(77);
+      });
+
+      expect(navMocks.refreshAll).not.toHaveBeenCalled();
+      expect(seenFetchUrls).toHaveLength(1);
+      expect(seenFetchUrls[0]!.pathname).toBe('/api/articles');
+      expect(seenFetchUrls[0]!.searchParams.get('since')).toBe(
+        String(snapshotAt),
+      );
+      expect(seenFetchUrls[0]!.searchParams.get('snapshotAt')).toBeNull();
+      expect(seenFetchUrls[0]!.searchParams.get('cursor')).toBeNull();
+      expect(onLiveArticlesAdded).toHaveBeenCalledWith([
+        'live-delta-2',
+        'live-delta-1',
+      ]);
+      expect(navMocks.invalidate).toHaveBeenCalledWith('app:reader-counts');
+
+      // New stories prepended without duplicates, scrollTop compensated by +360, page=3 preserved in sessionStorage, focus anchored on card-52
+      const renderedIdsAfterFirstWake = Array.from(
+        env.container.querySelectorAll('article.article-card'),
+      ).map((el) => el.getAttribute('data-article-id'));
+      expect(renderedIdsAfterFirstWake.slice(0, 4)).toEqual([
+        'live-delta-2',
+        'live-delta-1',
+        'card-1',
+        'card-2',
+      ]);
+      expect(renderedIdsAfterFirstWake.slice(3, 27)).toEqual(
+        page1UnreadBeforeOpen,
+      );
+      expect(currentScrollTop).toBe(4_560);
+      expect(
+        JSON.parse(
+          sessionStorageMock.getItem('feed-me-maybe:article-list-scroll:/') ||
+            '{}',
+        ),
+      ).toEqual({
+        scrollTop: 4_560,
+        page: 3,
+      });
+      expect(env.document.activeElement).toBe(card52Link);
+
+      // Next passive focus after LIVE_REFRESH_COOLDOWN_MS advances since to snapshotAt + 2000
+      seenFetchUrls.length = 0;
+      nowMs += 2_500;
+      env.window.dispatchEvent(new env.window.Event('focus'));
+      await vi.waitFor(() => {
+        expect(
+          env.container.querySelectorAll('article.article-card').length,
+        ).toBe(78);
+      });
+      expect(seenFetchUrls).toHaveLength(1);
+      expect(seenFetchUrls[0]!.searchParams.get('since')).toBe(
+        String(snapshotAt + 2_000),
+      );
+      expect(navMocks.refreshAll).not.toHaveBeenCalled();
+    } finally {
+      nowSpy.mockRestore();
+      setLiveEventStreamState('unmanaged');
+      mainEl.remove();
+    }
+  });
+
+  it('appends wake deltas at the tail on ascending oldest-first streams without shifting scrollTop and keeps them at the tail across loadMore', async () => {
+    const { setLiveEventStreamState } =
+      await import('#lib/client/live-articles.ts');
+    setLiveEventStreamState('unmanaged');
+
+    Object.defineProperty(env.document, 'visibilityState', {
+      configurable: true,
+      get: () => 'visible',
+    });
+
+    const mainEl = env.document.createElement('main');
+    mainEl.id = 'main-content';
+    let currentScrollTop = 650;
+    Object.defineProperty(mainEl, 'scrollHeight', {
+      configurable: true,
+      get: () =>
+        2_000 +
+        Math.max(
+          0,
+          mainEl.querySelectorAll('article.article-card').length - 1,
+        ) *
+          240,
+    });
+    Object.defineProperty(mainEl, 'clientHeight', {
+      configurable: true,
+      get: () => 800,
+    });
+    Object.defineProperty(mainEl, 'scrollTop', {
+      configurable: true,
+      get: () => currentScrollTop,
+      set: (val: number) => {
+        currentScrollTop = val;
+      },
+    });
+    env.document.body.appendChild(mainEl);
+    mainEl.appendChild(env.container);
+
+    const snapshotAt = 1_700_000_000_000;
+    const observerState: {
+      callback: ((entries: Array<{ isIntersecting: boolean }>) => void) | null;
+    } = { callback: null };
+    class SentinelIntersectionObserver {
+      constructor(
+        cb: (entries: Array<{ isIntersecting: boolean }>) => void,
+        opts?: { threshold?: number },
+      ) {
+        if (!opts?.threshold) {
+          observerState.callback = cb;
+        }
+      }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+      takeRecords() {
+        return [];
+      }
+    }
+    vi.stubGlobal('IntersectionObserver', SentinelIntersectionObserver);
+    Object.assign(env.window, {
+      IntersectionObserver: SentinelIntersectionObserver,
+    });
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const reqUrl = new URL(String(input), 'http://localhost');
+      if (reqUrl.searchParams.has('since')) {
+        return Response.json({
+          articles: [
+            {
+              id: 'oldest-live-tail',
+              url: 'https://publisher.example.com/oldest-live-tail',
+              title: 'Newest Arrived Story',
+              feed_title: 'Chrono Feed',
+              fetched_at: snapshotAt + 3_000,
+              read: false,
+              saved: false,
+              hidden: false,
+            },
+          ],
+          nextCursor: null,
+        });
+      }
+      if (reqUrl.searchParams.get('cursor') === 'oldest-cursor-1') {
+        return Response.json({
+          articles: [
+            {
+              id: 'oldest-snap-2',
+              url: 'https://publisher.example.com/oldest-snap-2',
+              title: 'Snapshot Page Two Story',
+              feed_title: 'Chrono Feed',
+              fetched_at: snapshotAt - 100,
+              read: false,
+              saved: false,
+              hidden: false,
+            },
+          ],
+          nextCursor: null,
+          snapshotAt,
+        });
+      }
+      return Response.json({ articles: [], nextCursor: null });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      mounted = mount(ArticleList, {
+        target: env.container,
+        props: {
+          articles: [
+            {
+              id: 'oldest-snap-1',
+              url: 'https://publisher.example.com/oldest-snap-1',
+              title: 'Oldest Snapshot Story',
+              feed_title: 'Chrono Feed',
+              fetched_at: snapshotAt - 500,
+              read: false,
+              saved: false,
+              hidden: false,
+            },
+          ],
+          initialPage: 1,
+          initialHasMore: true,
+          initialNextCursor: 'oldest-cursor-1',
+          hasLiveSnapshot: true,
+          liveUpdates: true,
+          loadMoreSearchParams: {
+            snapshotAt: String(snapshotAt),
+            sort: 'oldest',
+          },
+        },
+      });
+      flushSync();
+      await tick();
+
+      env.window.dispatchEvent(
+        new env.window.CustomEvent('feed-me-maybe:sse-reconnected'),
+      );
+      await vi.waitFor(() => {
+        expect(
+          env.container.querySelectorAll('article.article-card').length,
+        ).toBe(2);
+      });
+
+      // Tail-appended, scrollTop NOT shifted despite scrollHeight growing
+      expect(
+        Array.from(env.container.querySelectorAll('article.article-card')).map(
+          (el) => el.getAttribute('data-article-id'),
+        ),
+      ).toEqual(['oldest-snap-1', 'oldest-live-tail']);
+      expect(currentScrollTop).toBe(650);
+
+      // Subsequent loadMore inserts snapshot Page 2 before the post-snapshot live tail
+      currentScrollTop = 1_800;
+      observerState.callback?.([{ isIntersecting: true }]);
+      await vi.waitFor(() => {
+        expect(
+          env.container.querySelectorAll('article.article-card').length,
+        ).toBe(3);
+      });
+      expect(
+        Array.from(env.container.querySelectorAll('article.article-card')).map(
+          (el) => el.getAttribute('data-article-id'),
+        ),
+      ).toEqual(['oldest-snap-1', 'oldest-snap-2', 'oldest-live-tail']);
+      expect(navMocks.refreshAll).not.toHaveBeenCalled();
+    } finally {
+      mainEl.remove();
+    }
+  });
 });

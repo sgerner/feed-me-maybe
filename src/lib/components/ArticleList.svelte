@@ -78,8 +78,14 @@
     type OverflowMenuPlacement,
   } from '#lib/client/article-card.ts';
   import {
+    advanceLiveWatermark,
+    buildLiveDeltaArticlesUrl,
     extractLiveArticleIds,
+    getLiveEventStreamState,
+    LIVE_SSE_RECONNECTED_EVENT,
+    LIVE_SSE_RECONNECT_SETTLED_EVENT,
     mergeLiveArticles,
+    resolveInitialLiveWatermark,
   } from '#lib/client/live-articles.ts';
   import {
     fetchNextArticlesPage,
@@ -782,6 +788,7 @@
           openingArticle = null;
         }
         isRestoringScroll = false;
+        flushPendingWakeRefresh();
         scheduleLiveArticleFetch(50);
       }
     }
@@ -798,10 +805,15 @@
   let liveArticleFetchTimer: ReturnType<typeof setTimeout> | null = null;
   let fetchingLiveArticles = false;
   let liveArticleRequestController: AbortController | null = null;
+  let liveDeltaRequestController: AbortController | null = null;
   let liveUpdatesDisposed = false;
   let lastLiveRefreshAt = 0;
   let liveRefreshInFlight = false;
+  let pendingWakeRefresh = false;
+  let pendingForceWakeRefresh = false;
   const LIVE_REFRESH_COOLDOWN_MS = 2_000;
+  const LIVE_DELTA_FETCH_LIMIT = 200;
+  let liveWatermark: number | null = null;
   let liveOnlyArticleIds = new SvelteSet<string>();
   let lastSnapshotAt: number | null = null;
   let lastPaginationKey: string | null = null;
@@ -996,6 +1008,17 @@
     if (snapshotAt !== lastSnapshotAt) {
       liveOnlyArticleIds.clear();
       lastSnapshotAt = snapshotAt;
+      liveWatermark = resolveInitialLiveWatermark({
+        snapshotAt,
+        articles,
+        fallbackNow: isSyntheticFallback ? null : Date.now(),
+      });
+    } else if (liveWatermark === null && !isSyntheticFallback) {
+      liveWatermark = resolveInitialLiveWatermark({
+        snapshotAt,
+        articles,
+        fallbackNow: Date.now(),
+      });
     }
   });
 
@@ -1362,6 +1385,7 @@
     } finally {
       const { [articleId]: _pending, ...rest } = pendingArticleIds;
       pendingArticleIds = rest;
+      flushPendingWakeRefresh();
       if (removedOptimistically) void tick().then(maybeLoadMore);
     }
   }
@@ -1535,6 +1559,13 @@
       validateStreamOrigin(
         `${pageStore.url.pathname}${pageStore.url.search}`,
       ) ?? '/'
+    );
+  }
+
+  function currentOrigin(): string {
+    return (
+      (typeof window !== 'undefined' && window.location?.origin) ||
+      pageStore.url.origin
     );
   }
 
@@ -2023,7 +2054,7 @@
         page,
         nextCursor,
         allowPageFallback,
-        origin: window.location.origin,
+        origin: currentOrigin(),
         feedId,
         searchParams: loadMoreSearchParams,
         signal: AbortSignal.timeout(12_000),
@@ -2060,10 +2091,7 @@
           appendedArticles = reconciledArticles;
         }
         const firstNewItemId = appendedArticles[0]?.id ?? null;
-        articles =
-          appendedArticles.length > 0
-            ? [...articles, ...appendedArticles]
-            : [...articles];
+        articles = mergeAppendedSnapshotArticles(articles, appendedArticles);
         page = result.page;
         nextCursor = result.nextCursor;
         hasMore = result.hasMore;
@@ -2138,6 +2166,90 @@
     }
   }
 
+  function mergeAppendedSnapshotArticles(
+    baseArticles: Article[],
+    appendedArticles: Article[],
+  ): Article[] {
+    if (appendedArticles.length === 0) {
+      return [...baseArticles];
+    }
+    if (sortOrder === 'oldest' && liveOnlyArticleIds.size > 0) {
+      const snapshotPart: Article[] = [];
+      const liveTailPart: Article[] = [];
+      for (const item of baseArticles) {
+        if (liveOnlyArticleIds.has(item.id)) {
+          liveTailPart.push(item);
+        } else {
+          snapshotPart.push(item);
+        }
+      }
+      return [...snapshotPart, ...appendedArticles, ...liveTailPart];
+    }
+    return [...baseArticles, ...appendedArticles];
+  }
+
+  async function applyIncomingLiveArticles(incomingArticles: Article[]) {
+    syncFocusedIndexFromDom();
+    const preserveFocusedArticle = focusedIndex >= 0;
+    const rawSnapshotAt = Number(loadMoreSearchParams.snapshotAt);
+    const effectiveSnapshotAt =
+      Number.isFinite(rawSnapshotAt) && rawSnapshotAt > 0
+        ? rawSnapshotAt
+        : (liveWatermark ?? undefined);
+    const merged = mergeLiveArticles({
+      existingArticles: articles,
+      incomingArticles,
+      snapshotAt: effectiveSnapshotAt,
+      focusedIndex,
+      preserveFocusedArticle,
+      sort: sortOrder,
+    });
+
+    if (merged.newArticles.length > 0) {
+      for (const id of merged.addedAfterSnapshot) {
+        liveOnlyArticleIds.add(id);
+      }
+      if (merged.addedAfterSnapshot.length > 0) {
+        onLiveArticlesAdded?.(merged.addedAfterSnapshot);
+      }
+
+      const previousScrollTop = scrollContainerEl?.scrollTop ?? 0;
+      const previousScrollHeight = scrollContainerEl?.scrollHeight ?? 0;
+      focusedIndex = merged.focusedIndex;
+      articles = merged.articles;
+      await tick();
+
+      if (
+        merged.prepended &&
+        !liveUpdatesDisposed &&
+        scrollContainerEl &&
+        !isRestoringScroll &&
+        previousScrollTop > 0
+      ) {
+        if (
+          document
+            .querySelector('[data-article-overflow][open]')
+            ?.contains(document.activeElement)
+        ) {
+          armOverflowFocusScrollGuard();
+        }
+        const heightDelta =
+          (scrollContainerEl.scrollHeight ?? 0) - previousScrollHeight;
+        if (heightDelta !== 0) {
+          scrollContainerEl.scrollTop = Math.max(
+            0,
+            previousScrollTop + heightDelta,
+          );
+          if (readScrollRestoreState() !== null) {
+            writeScrollRestoreState();
+          }
+        }
+      }
+    }
+
+    return merged;
+  }
+
   function scheduleLiveArticleFetch(delay = 300): void {
     if (
       !liveUpdates ||
@@ -2174,10 +2286,13 @@
     for (const id of ids) pendingLiveArticleIds.delete(id);
 
     try {
-      const url = new URL('/api/articles', window.location.origin);
+      const url = new URL('/api/articles', currentOrigin());
       if (feedId) url.searchParams.set('feedId', feedId);
       for (const [key, value] of Object.entries(loadMoreSearchParams)) {
         url.searchParams.set(key, String(value));
+      }
+      if (isUnreadOnlyView && !url.searchParams.has('unread')) {
+        url.searchParams.set('unread', '1');
       }
       for (const id of ids) url.searchParams.append('id', id);
 
@@ -2196,46 +2311,12 @@
       if (liveUpdatesDisposed || requestPaginationKey !== buildPaginationKey())
         return;
 
-      const preserveFocusedArticle = focusedIndex >= 0;
-      const merged = mergeLiveArticles({
-        existingArticles: articles,
-        incomingArticles: data.articles as Article[],
-        snapshotAt: Number(loadMoreSearchParams.snapshotAt),
-        focusedIndex,
-        preserveFocusedArticle,
-      });
-
-      if (merged.newArticles.length > 0) {
-        for (const id of merged.addedAfterSnapshot) {
-          liveOnlyArticleIds.add(id);
-        }
-        if (merged.addedAfterSnapshot.length > 0) {
-          onLiveArticlesAdded?.(merged.addedAfterSnapshot);
-        }
-
-        const previousScrollTop = scrollContainerEl?.scrollTop ?? 0;
-        const previousScrollHeight = scrollContainerEl?.scrollHeight ?? 0;
-        focusedIndex = merged.focusedIndex;
-        articles = merged.articles;
-        await tick();
-
-        if (
-          !liveUpdatesDisposed &&
-          scrollContainerEl &&
-          !isRestoringScroll &&
-          previousScrollTop > 0
-        ) {
-          if (
-            document
-              .querySelector('[data-article-overflow][open]')
-              ?.contains(document.activeElement)
-          ) {
-            armOverflowFocusScrollGuard();
-          }
-          scrollContainerEl.scrollTop =
-            previousScrollTop +
-            (scrollContainerEl.scrollHeight - previousScrollHeight);
-        }
+      const incoming = Array.isArray(data?.articles)
+        ? (data.articles as Article[])
+        : [];
+      await applyIncomingLiveArticles(incoming);
+      if (!pendingForceWakeRefresh && pendingLiveArticleIds.size === 0) {
+        liveWatermark = advanceLiveWatermark(liveWatermark, incoming);
       }
     } catch (error) {
       if (
@@ -2271,8 +2352,9 @@
     scheduleLiveArticleFetch();
   }
 
-  async function refreshLiveStream(): Promise<void> {
+  function flushPendingWakeRefresh(): void {
     if (
+      !pendingWakeRefresh ||
       !liveUpdates ||
       liveUpdatesDisposed ||
       liveRefreshInFlight ||
@@ -2282,20 +2364,137 @@
     ) {
       return;
     }
+    const shouldForce = pendingForceWakeRefresh;
+    pendingWakeRefresh = false;
+    pendingForceWakeRefresh = false;
+    void refreshLiveStream({ force: shouldForce });
+  }
 
-    const now = Date.now();
-    if (now - lastLiveRefreshAt < LIVE_REFRESH_COOLDOWN_MS) {
+  async function refreshLiveStream(
+    options: { force?: boolean } = {},
+  ): Promise<void> {
+    const { force = false } = options;
+    if (!liveUpdates || liveUpdatesDisposed || navigator.onLine === false) {
       return;
     }
 
+    if (!force && getLiveEventStreamState() === 'connecting') {
+      pendingWakeRefresh = true;
+      return;
+    }
+
+    if (
+      liveRefreshInFlight ||
+      isRestoringScroll ||
+      Object.keys(pendingArticleIds).length > 0
+    ) {
+      pendingWakeRefresh = true;
+      if (force) {
+        pendingForceWakeRefresh = true;
+      }
+      return;
+    }
+
+    const now = Date.now();
+    if (
+      !force &&
+      !pendingForceWakeRefresh &&
+      now - lastLiveRefreshAt < LIVE_REFRESH_COOLDOWN_MS
+    ) {
+      return;
+    }
+
+    pendingWakeRefresh = false;
+    pendingForceWakeRefresh = false;
     lastLiveRefreshAt = now;
     liveRefreshInFlight = true;
+    const requestPaginationKey = buildPaginationKey();
+    const controller = new AbortController();
+    liveDeltaRequestController = controller;
+
     try {
-      await refreshAll();
+      if (isSyntheticFallback && !effectiveHasLiveSnapshot) {
+        await refreshAll();
+        return;
+      }
+
+      const rawSnapshotAt = Number(loadMoreSearchParams.snapshotAt);
+      const sinceWatermark =
+        liveWatermark ??
+        resolveInitialLiveWatermark({
+          snapshotAt: Number.isFinite(rawSnapshotAt) ? rawSnapshotAt : null,
+          articles,
+          fallbackNow: 0,
+        }) ??
+        0;
+
+      const url = buildLiveDeltaArticlesUrl({
+        origin: currentOrigin(),
+        since: sinceWatermark,
+        limit: LIVE_DELTA_FETCH_LIMIT,
+        feedId,
+        unreadOnly: isUnreadOnlyView,
+        searchParams: loadMoreSearchParams,
+      });
+
+      const response = await fetch(url.toString(), {
+        signal: AbortSignal.any([
+          controller.signal,
+          AbortSignal.timeout(12_000),
+        ]),
+      });
+      if (
+        liveUpdatesDisposed ||
+        requestPaginationKey !== buildPaginationKey()
+      ) {
+        return;
+      }
+      if (!response.ok) {
+        throw new Error(`Live delta request failed: ${response.status}`);
+      }
+
+      const data = (await response.json()) as { articles?: unknown } | null;
+      if (
+        liveUpdatesDisposed ||
+        requestPaginationKey !== buildPaginationKey()
+      ) {
+        return;
+      }
+
+      const incoming = Array.isArray(data?.articles)
+        ? (data.articles as Article[])
+        : [];
+      for (const item of incoming) {
+        if (typeof item?.id === 'string') {
+          pendingLiveArticleIds.delete(item.id);
+        }
+      }
+
+      await applyIncomingLiveArticles(incoming);
+      if (incoming.length < LIVE_DELTA_FETCH_LIMIT || sortOrder === 'oldest') {
+        liveWatermark = advanceLiveWatermark(
+          liveWatermark ?? sinceWatermark,
+          incoming,
+        );
+      }
+      if (!liveUpdatesDisposed) {
+        await invalidate('app:reader-counts');
+      }
     } catch (error) {
-      console.error('Failed to refresh live article stream', error);
+      if (
+        !liveUpdatesDisposed &&
+        requestPaginationKey === buildPaginationKey()
+      ) {
+        console.error('Failed to refresh live article stream', error);
+      }
     } finally {
       liveRefreshInFlight = false;
+      if (liveDeltaRequestController === controller) {
+        liveDeltaRequestController = null;
+      }
+      if (!liveUpdatesDisposed) {
+        flushPendingWakeRefresh();
+      }
     }
   }
 
@@ -2308,6 +2507,18 @@
   function handleLiveWake(): void {
     if (document.visibilityState === 'visible') {
       void refreshLiveStream();
+    }
+  }
+
+  function handleLiveSseReconnected(): void {
+    if (document.visibilityState === 'visible') {
+      void refreshLiveStream({ force: true });
+    }
+  }
+
+  function handleLiveSseReconnectSettled(): void {
+    if (document.visibilityState === 'visible') {
+      flushPendingWakeRefresh();
     }
   }
 
@@ -2330,7 +2541,14 @@
     liveUpdatesDisposed = false;
     if (liveUpdates) {
       window.addEventListener('feed-me-maybe:new-articles', handleNewArticles);
-      window.addEventListener('feed-me-maybe:sse-reconnected', handleLiveWake);
+      window.addEventListener(
+        LIVE_SSE_RECONNECTED_EVENT,
+        handleLiveSseReconnected,
+      );
+      window.addEventListener(
+        LIVE_SSE_RECONNECT_SETTLED_EVENT,
+        handleLiveSseReconnectSettled,
+      );
       window.addEventListener('online', handleLiveWake);
       window.addEventListener('focus', handleLiveWake);
       document.addEventListener('visibilitychange', handleLiveVisibilityChange);
@@ -2534,7 +2752,11 @@
 
     const onPageShow = (event: PageTransitionEvent) => {
       if (event.persisted && navigator.onLine !== false) {
-        void refreshAll();
+        if (liveUpdates && effectiveHasLiveSnapshot) {
+          void refreshLiveStream({ force: true });
+        } else {
+          void refreshAll();
+        }
       }
     };
 
@@ -2620,7 +2842,7 @@
             targetPage: restoreState.page,
             hasMore,
             nextCursor,
-            origin: window.location.origin,
+            origin: currentOrigin(),
             feedId,
             searchParams: loadMoreSearchParams,
             createSignal: () => AbortSignal.timeout(12_000),
@@ -2643,6 +2865,7 @@
       } finally {
         isRestoringScroll = false;
         maybeLoadMore();
+        flushPendingWakeRefresh();
         scheduleLiveArticleFetch(50);
       }
     };
@@ -2651,15 +2874,23 @@
 
     return () => {
       liveUpdatesDisposed = true;
+      pendingWakeRefresh = false;
+      pendingForceWakeRefresh = false;
       liveArticleRequestController?.abort();
       liveArticleRequestController = null;
+      liveDeltaRequestController?.abort();
+      liveDeltaRequestController = null;
       window.removeEventListener(
         'feed-me-maybe:new-articles',
         handleNewArticles,
       );
       window.removeEventListener(
-        'feed-me-maybe:sse-reconnected',
-        handleLiveWake,
+        LIVE_SSE_RECONNECTED_EVENT,
+        handleLiveSseReconnected,
+      );
+      window.removeEventListener(
+        LIVE_SSE_RECONNECT_SETTLED_EVENT,
+        handleLiveSseReconnectSettled,
       );
       window.removeEventListener('online', handleLiveWake);
       window.removeEventListener('focus', handleLiveWake);
