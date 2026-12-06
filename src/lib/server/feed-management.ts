@@ -32,6 +32,11 @@ import {
   runDueJobs,
   type JobRecord,
 } from '#lib/server/feed/job-queue.ts';
+import {
+  sqlCrawlJobArticleIdExpr,
+  sqlCrawlJobPriorityOrderBy,
+  sqlEligibleCrawlJobPredicate,
+} from '#lib/server/feed/crawl-eligibility.ts';
 import { recordAppError } from '#lib/server/logging.ts';
 import { scheduleNextPoll, wakePoller } from '#lib/server/poller.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
@@ -98,6 +103,8 @@ type FeedHealthRow = {
   id: string;
   enabled: number | null;
   fetch_full_text: number | null;
+  auth_password?: string | null;
+  cookie_header?: string | null;
   poll_interval_mins: number | null;
   fetch_count_since_change: number | null;
   error_count: number | null;
@@ -178,6 +185,8 @@ const GROUPED_FEED_HEALTH_SELECT = `
     f.id,
     f.enabled,
     f.fetch_full_text,
+    f.auth_password,
+    f.cookie_header,
     f.poll_interval_mins,
     f.fetch_count_since_change,
     f.error_count,
@@ -252,52 +261,47 @@ const GROUPED_FEED_HEALTH_SELECT = `
       MAX(CASE WHEN status = 'failed' AND err_rn = 1 THEN error_message END) AS last_crawl_error
     FROM (
       SELECT
-        feed_id,
-        status,
-        error_message,
+        latest.feed_id,
+        latest.status,
+        latest.error_message,
         ROW_NUMBER() OVER (
-          PARTITION BY feed_id, CASE WHEN status = 'failed' THEN 0 ELSE 1 END
+          PARTITION BY latest.feed_id, CASE WHEN latest.status = 'failed' THEN 0 ELSE 1 END
           ORDER BY
-            CASE WHEN COALESCE(error_message, '') != '' THEN 0 ELSE 1 END,
-            sort_ts DESC,
-            created_at DESC,
-            job_rowid DESC
+            CASE WHEN COALESCE(latest.error_message, '') != '' THEN 0 ELSE 1 END,
+            latest.sort_ts DESC,
+            latest.created_at DESC,
+            latest.job_rowid DESC
         ) AS err_rn
       FROM (
         SELECT
+          a.id AS article_id,
           a.feed_id,
           cj.status,
+          cj.payload,
+          cj.result,
           cj.error_message,
           COALESCE(cj.completed_at, cj.started_at, cj.created_at) AS sort_ts,
           cj.created_at,
           cj.rowid AS job_rowid,
           ROW_NUMBER() OVER (
             PARTITION BY a.id
-            ORDER BY COALESCE(cj.completed_at, cj.started_at, cj.created_at) DESC,
-                     cj.created_at DESC,
-                     cj.rowid DESC
+            ORDER BY ${sqlCrawlJobPriorityOrderBy('cj')}
           ) AS art_rn
         FROM jobs cj
         JOIN articles a
-          ON a.id = CASE WHEN json_valid(cj.payload) = 1 THEN json_extract(cj.payload, '$.articleId') END
+          ON a.id = ${sqlCrawlJobArticleIdExpr('cj')}
         WHERE cj.type = 'article_crawl'
-          AND a.cleared_at IS NULL
-          AND COALESCE(a.rejected, 0) = 0
-          AND COALESCE(a.thumbs_down, 0) = 0
-          AND (
-            COALESCE(a.hidden, 0) = 0
-            OR COALESCE(a.saved, 0) = 1
-            OR (
-              cj.status IN ('queued', 'processing')
-              AND COALESCE(a.read, 0) = 1
-            )
-          )
-      )
-      WHERE art_rn = 1
-        AND (
-          status IN ('queued', 'processing')
-          OR status = 'failed'
-        )
+      ) latest
+      JOIN articles a ON a.id = latest.article_id
+      JOIN feeds cf ON cf.id = latest.feed_id
+      WHERE latest.art_rn = 1
+        AND latest.status IN ('queued', 'processing', 'failed')
+        AND ${sqlEligibleCrawlJobPredicate({
+          jobAlias: 'latest',
+          articleAlias: 'a',
+          feedAlias: 'cf',
+          includePermanent: true,
+        })}
     )
     GROUP BY feed_id
   ) c ON c.feed_id = f.id
@@ -371,6 +375,10 @@ function buildFeedHealthFromRow(
   else if (lastSuccessAt == null) status = 'never';
   else status = 'healthy';
 
+  const canRunFeedCrawls =
+    Boolean(feed.enabled) &&
+    !inspectStoredFeedSecrets(feed).hasUnreadableSecret;
+
   return {
     feedId: feed.id,
     status,
@@ -397,18 +405,14 @@ function buildFeedHealthFromRow(
     lastFetchAt: feed.last_fetch_at,
     lastSuccessAt,
     lastError: feed.last_error || '',
-    crawlFailureCount:
-      feed.enabled && feed.fetch_full_text
-        ? Number(feed.crawl_failure_count || 0)
-        : 0,
-    crawlPendingCount:
-      feed.enabled && feed.fetch_full_text
-        ? Number(feed.crawl_pending_count || 0)
-        : 0,
+    crawlFailureCount: canRunFeedCrawls
+      ? Number(feed.crawl_failure_count || 0)
+      : 0,
+    crawlPendingCount: canRunFeedCrawls
+      ? Number(feed.crawl_pending_count || 0)
+      : 0,
     lastCrawlError:
-      feed.enabled &&
-      feed.fetch_full_text &&
-      Number(feed.crawl_failure_count || 0) > 0
+      canRunFeedCrawls && Number(feed.crawl_failure_count || 0) > 0
         ? feed.last_crawl_error || ''
         : '',
     activeJob,
