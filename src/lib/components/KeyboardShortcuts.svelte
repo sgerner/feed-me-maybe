@@ -9,7 +9,15 @@
     setSingleKeyShortcutsEnabled,
   } from '#lib/utils/keyboard-shortcuts.ts';
 
-  let { open = $bindable(false), reader = false } = $props();
+  let {
+    open = $bindable(false),
+    reader = false,
+    readerMode = null,
+  }: {
+    open?: boolean;
+    reader?: boolean;
+    readerMode?: 'app' | 'iframe' | 'proxy' | 'archive' | null;
+  } = $props();
   let dialogEl = $state<HTMLDivElement | null>(null);
   let singleKeyShortcutsEnabled = $state(true);
 
@@ -64,32 +72,56 @@
     ],
   };
 
-  const readerSection: ShortcutSection = {
+  const isEmbeddedReaderMode = $derived(
+    reader && (readerMode === 'iframe' || readerMode === 'proxy'),
+  );
+
+  const readerSection = $derived.by<ShortcutSection>(() => ({
     title: 'Article Reader',
     items: [
       { key: 'j', description: 'Go to next article' },
       { key: 'k', description: 'Go to previous article' },
       { key: 'u', description: 'Return to article list' },
       { key: 'Esc', description: 'Close overlay or return to list' },
-      { key: 'o', description: 'Open original article' },
+      {
+        key: 'o',
+        description:
+          reader && readerMode === 'archive'
+            ? 'Open archived source in new tab'
+            : reader && readerMode !== null
+              ? 'Open original source in new tab'
+              : 'Open source in new tab (archived in Archive mode)',
+      },
       { key: 'v', description: 'Open original link in new tab' },
       { key: 'b', description: 'Open original link in background tab' },
       { key: 'c', description: 'Open discussion in new tab' },
-      { key: 'd', description: 'Fetch full article text' },
-      { key: '[', description: 'Toggle table of contents' },
-      { key: 'p', description: 'Listen, pause, or resume speech' },
-      { key: 'Shift+P', description: 'Stop speech playback' },
-      { key: ',', description: 'Decrease speech speed' },
-      { key: '.', description: 'Increase speech speed' },
-      { key: '←', description: 'Previous spoken block' },
-      { key: '→', description: 'Next spoken block' },
+      ...(!isEmbeddedReaderMode
+        ? [
+            {
+              key: 'd',
+              description:
+                reader && readerMode === 'archive'
+                  ? 'Fetch or refresh archived snapshot'
+                  : reader && readerMode === 'app'
+                    ? 'Fetch or refresh full article text'
+                    : 'Fetch full or archived text',
+            },
+            { key: '[', description: 'Toggle table of contents' },
+            { key: 'p', description: 'Listen, pause, or resume speech' },
+            { key: 'Shift+P', description: 'Stop speech playback' },
+            { key: ',', description: 'Decrease speech speed' },
+            { key: '.', description: 'Increase speech speed' },
+            { key: '←', description: 'Previous spoken block' },
+            { key: '→', description: 'Next spoken block' },
+          ]
+        : []),
       { key: 'h', description: 'Hide or restore this article' },
       { key: 's', description: 'Toggle saved for this article' },
       { key: 'm', description: 'Toggle read / unread for this article' },
       { key: 'l', description: 'Like this article' },
       { key: 'x', description: 'Dislike and hide this article' },
     ],
-  };
+  }));
 
   const shortcutSections = $derived(
     reader

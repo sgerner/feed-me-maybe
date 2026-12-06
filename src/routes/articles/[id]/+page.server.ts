@@ -13,9 +13,9 @@ import { getDb } from '#lib/server/db/index.ts';
 import {
   applyArticleContentUpgrade,
   crawlAndSaveArticleFullText,
+  findVerifiedArchiveCrawl,
   hasArticleBodyOriginColumn,
   hasNonEmptyArticleBody,
-  hasStoredFullArticleText,
   readReaderVisibleAiSummary,
   shouldExtractArticleFullText,
 } from '#lib/server/feed/article-crawl.ts';
@@ -424,25 +424,16 @@ export const load: PageServerLoad = async ({
   }
 
   let archiveFailed = false;
-  if (effectiveMode === 'archive' && !hasStoredFullArticleText(article)) {
-    const feedSecrets = inspectStoredFeedSecrets({
-      auth_password:
-        typeof article.feed_auth_password === 'string'
-          ? article.feed_auth_password
-          : null,
-      cookie_header:
-        typeof article.feed_cookie_header === 'string'
-          ? article.feed_cookie_header
-          : null,
-    });
-    if (feedSecrets.hasUnreadableSecret) {
-      archiveFailed = true;
+  if (effectiveMode === 'archive') {
+    const verifiedArchive = hasNonEmptyArticleBody(article.content)
+      ? findVerifiedArchiveCrawl(params.id, db)
+      : null;
+    if (verifiedArchive) {
+      if (verifiedArchive.archiveUrl) {
+        article.archive_url = verifiedArchive.archiveUrl;
+      }
     } else {
-      const hasStoredCredentials = hasStoredSensitiveFeedCredentials({
-        auth_username:
-          typeof article.feed_auth_username === 'string'
-            ? article.feed_auth_username
-            : null,
+      const feedSecrets = inspectStoredFeedSecrets({
         auth_password:
           typeof article.feed_auth_password === 'string'
             ? article.feed_auth_password
@@ -452,73 +443,88 @@ export const load: PageServerLoad = async ({
             ? article.feed_cookie_header
             : null,
       });
-      const targetUrl =
-        String(article.external_url || '').trim() || String(article.url || '');
-      const cssSelector =
-        typeof article.feed_css_selector === 'string'
-          ? article.feed_css_selector.trim() || undefined
-          : undefined;
-      const archived = await fetchArchivedArticle(
-        targetUrl,
-        String(article.title || 'Archived Article'),
-        article.feed_use_proxy && !hasStoredCredentials
-          ? getConfiguredProxyBaseUrl()
-          : undefined,
-        ...(cssSelector ? [cssSelector] : []),
-      );
-
-      if (archived && archived.content && !isGarbageContent(archived.content)) {
-        const sanitizedArchivedContent = sanitizeHtml(
-          archived.content,
-          archived.archiveUrl || targetUrl,
+      if (feedSecrets.hasUnreadableSecret) {
+        archiveFailed = true;
+      } else {
+        const hasStoredCredentials = hasStoredSensitiveFeedCredentials({
+          auth_username:
+            typeof article.feed_auth_username === 'string'
+              ? article.feed_auth_username
+              : null,
+          auth_password:
+            typeof article.feed_auth_password === 'string'
+              ? article.feed_auth_password
+              : null,
+          cookie_header:
+            typeof article.feed_cookie_header === 'string'
+              ? article.feed_cookie_header
+              : null,
+        });
+        const targetUrl =
+          String(article.external_url || '').trim() ||
+          String(article.url || '');
+        const cssSelector =
+          typeof article.feed_css_selector === 'string'
+            ? article.feed_css_selector.trim() || undefined
+            : undefined;
+        const archived = await fetchArchivedArticle(
           targetUrl,
+          String(article.title || 'Archived Article'),
+          article.feed_use_proxy && !hasStoredCredentials
+            ? getConfiguredProxyBaseUrl()
+            : undefined,
+          ...(cssSelector ? [cssSelector] : []),
         );
-        const existingLength = Math.max(
-          stripHtmlText(article.content).length,
-          stripHtmlText(article.summary).length,
-        );
-        const archivedLength = stripHtmlText(sanitizedArchivedContent).length;
-        article.archive_url = archived.archiveUrl;
-        article.image_url = archived.imageUrl || article.image_url;
 
-        if (archivedLength >= existingLength || !existingLength) {
-          article.title = archived.title || article.title;
-          const upgradeOutcome = applyArticleContentUpgrade(params.id, {
-            title: String(article.title || ''),
-            content: sanitizedArchivedContent,
-            imageUrl: archived.imageUrl,
-            archiveUrl: archived.archiveUrl,
-            source: 'archive',
-            allowFootnoteIdRepair: true,
-          });
-          if (upgradeOutcome.status === 'upgraded') {
-            upgradedReaderContent = true;
-            article.content = upgradeOutcome.content;
-            article.body_origin = 'crawled';
-            if (!article.image_url && upgradeOutcome.imageUrl) {
-              article.image_url = upgradeOutcome.imageUrl;
-            }
-            refreshArticleUpgradeState(db, article, params.id);
-            if (upgradeOutcome.queuedWork) {
-              wakePoller();
+        if (
+          archived &&
+          archived.content &&
+          !isGarbageContent(archived.content)
+        ) {
+          const sanitizedArchivedContent = sanitizeHtml(
+            archived.content,
+            archived.archiveUrl || targetUrl,
+            targetUrl,
+          );
+          const existingLength = Math.max(
+            stripHtmlText(article.content).length,
+            stripHtmlText(article.summary).length,
+          );
+          const archivedLength = stripHtmlText(sanitizedArchivedContent).length;
+
+          if (archivedLength >= existingLength || !existingLength) {
+            const nextTitle = archived.title || String(article.title || '');
+            const upgradeOutcome = applyArticleContentUpgrade(params.id, {
+              title: nextTitle,
+              content: sanitizedArchivedContent,
+              imageUrl: archived.imageUrl,
+              archiveUrl: archived.archiveUrl,
+              source: 'archive',
+              allowFootnoteIdRepair: true,
+            });
+            if (upgradeOutcome.status === 'upgraded') {
+              upgradedReaderContent = true;
+              article.title = nextTitle;
+              article.archive_url = archived.archiveUrl;
+              article.image_url =
+                archived.imageUrl ||
+                article.image_url ||
+                upgradeOutcome.imageUrl;
+              article.content = upgradeOutcome.content;
+              article.body_origin = 'crawled';
+              refreshArticleUpgradeState(db, article, params.id);
+              if (upgradeOutcome.queuedWork) {
+                wakePoller();
+              }
+            } else {
+              archiveFailed = true;
             }
           } else {
-            article.content = sanitizedArchivedContent;
-            settleArticleCrawlJob(params.id, 'completed', {
-              feedId: String(article.feed_id || ''),
-              recordIfMissing: true,
-              result: {
-                upgraded: false,
-                status: 'unchanged',
-                source: 'archive',
-              },
-            });
+            archiveFailed = true;
           }
         } else {
           archiveFailed = true;
         }
-      } else {
-        archiveFailed = true;
       }
     }
   }

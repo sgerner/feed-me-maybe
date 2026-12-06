@@ -31,7 +31,7 @@ describe('/articles/[id]/+page.server load', () => {
     testDb.cleanup();
   });
 
-  it('serves stored upgraded full text right away in archive mode with zero external archive requests', async () => {
+  it('serves stored verified archive text right away in archive mode with zero external archive requests', async () => {
     const archiveMod = await import('#lib/server/archive.ts');
     const { getDb } = await import('#lib/server/db/index.ts');
     const { load } = await import('./+page.server');
@@ -55,6 +55,23 @@ describe('/articles/[id]/+page.server load', () => {
       now,
       now,
     );
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, created_at, completed_at)
+       VALUES ('verified-arch-job-1', 'article_crawl', 'completed', ?, ?, 1, 1, ?, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'art-upgraded-archive',
+        feedId: 'feed-arch-1',
+      }),
+      JSON.stringify({
+        upgraded: true,
+        source: 'archive',
+        archiveUrl:
+          'https://archive.is/newest/https://example.com/upgraded-story',
+      }),
+      now,
+      now,
+    );
 
     const archiveSpy = vi.spyOn(archiveMod, 'fetchArchivedArticle');
 
@@ -65,12 +82,15 @@ describe('/articles/[id]/+page.server load', () => {
         'http://localhost/articles/art-upgraded-archive?mode=archive',
       ),
     } as never)) as {
-      article: { content: string };
+      article: { content: string; archive_url?: string };
       archiveFailed: boolean;
     };
 
     expect(archiveSpy).not.toHaveBeenCalled();
     expect(loaded.archiveFailed).toBe(false);
+    expect(loaded.article.archive_url).toBe(
+      'https://archive.is/newest/https://example.com/upgraded-story',
+    );
     expect(loaded.article.content).toContain(
       'Substantial already-upgraded full article body stored locally',
     );
@@ -147,9 +167,20 @@ describe('/articles/[id]/+page.server load', () => {
     );
     expect(
       db
-        .prepare("SELECT status FROM jobs WHERE id = 'queued-crawl-arch'")
+        .prepare(
+          "SELECT status, result FROM jobs WHERE id = 'queued-crawl-arch'",
+        )
         .get(),
-    ).toEqual({ status: 'completed' });
+    ).toEqual({
+      status: 'completed',
+      result: JSON.stringify({
+        upgraded: true,
+        status: 'upgraded',
+        source: 'archive',
+        archiveUrl:
+          'https://archive.is/newest/https://example.com/summary-story',
+      }),
+    });
 
     archiveSpy.mockClear();
 
@@ -158,12 +189,15 @@ describe('/articles/[id]/+page.server load', () => {
       locals: { sessionId: 'sess-1' },
       url: new URL('http://localhost/articles/art-summary-only?mode=archive'),
     } as never)) as {
-      article: { content: string };
+      article: { content: string; archive_url?: string };
       archiveFailed: boolean;
     };
 
     expect(archiveSpy).not.toHaveBeenCalled();
     expect(secondVisit.archiveFailed).toBe(false);
+    expect(secondVisit.article.archive_url).toBe(
+      'https://archive.is/newest/https://example.com/summary-story',
+    );
     expect(secondVisit.article.content).toContain(
       'Complete archived article body retrieved from mirror',
     );
@@ -638,5 +672,126 @@ describe('/articles/[id]/+page.server load', () => {
       if (originalProxy === undefined) delete process.env.PROXY_BASE_URL;
       else process.env.PROXY_BASE_URL = originalProxy;
     }
+  });
+
+  it('calls fetchArchivedArticle on multi-block RSS teasers and unarchived crawled articles, setting archiveFailed when mirrors return shorter text', async () => {
+    const archiveMod = await import('#lib/server/archive.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { load } = await import('./+page.server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-arch-unverified',
+      'https://example.com/rss-unverified',
+      'Unverified Feed',
+      now,
+      now,
+    );
+
+    // 1. Multi-block RSS teaser (body_origin = 'full', two paragraphs, no archive job)
+    const multiBlockRssTeaser =
+      '<p>Lead paragraph from multi-block RSS feed teaser before subscriber paywall.</p><p>Read the rest on our website by subscribing today.</p>';
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, state_version, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'full', 0, ?, ?, ?)`,
+    ).run(
+      'art-multiblock-teaser',
+      'feed-arch-unverified',
+      'https://example.com/multiblock-teaser',
+      'Multi-block Teaser Story',
+      'Lead paragraph from multi-block RSS feed teaser before subscriber paywall.',
+      multiBlockRssTeaser,
+      now,
+      now,
+      now,
+    );
+
+    // 2. Unarchived crawled row (body_origin = 'crawled', settled background_crawl job, no archive job)
+    const unarchivedCrawledHtml =
+      '<p>Publisher intro paragraph captured by unauthenticated background crawl.</p><p>Sign in to continue reading the full investigation.</p>';
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, state_version, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'crawled', 0, ?, ?, ?)`,
+    ).run(
+      'art-unarchived-crawled',
+      'feed-arch-unverified',
+      'https://example.com/unarchived-crawled',
+      'Unarchived Crawled Story',
+      'Publisher intro paragraph.',
+      unarchivedCrawledHtml,
+      now,
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, created_at, completed_at)
+       VALUES ('bg-crawl-only', 'article_crawl', 'completed', ?, ?, 1, 1, ?, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'art-unarchived-crawled',
+        feedId: 'feed-arch-unverified',
+      }),
+      JSON.stringify({ upgraded: true, source: 'background_crawl' }),
+      now,
+      now,
+    );
+
+    const archiveSpy = vi.spyOn(archiveMod, 'fetchArchivedArticle');
+
+    // Multi-block teaser: mirror returns shorter text -> archiveFailed = true and stored content preserved
+    archiveSpy.mockResolvedValueOnce({
+      archiveUrl:
+        'https://archive.is/newest/https://example.com/multiblock-teaser',
+      title: 'Multi-block Teaser Story',
+      content: '<p>Shorter mirror snippet.</p>',
+    });
+
+    const teaserResult = (await load({
+      params: { id: 'art-multiblock-teaser' },
+      locals: { sessionId: 'sess-1' },
+      url: new URL(
+        'http://localhost/articles/art-multiblock-teaser?mode=archive',
+      ),
+    } as never)) as {
+      article: { content: string; archive_url?: string };
+      archiveFailed: boolean;
+    };
+
+    expect(archiveSpy).toHaveBeenCalledTimes(1);
+    expect(teaserResult.archiveFailed).toBe(true);
+    expect(teaserResult.article.content).toBe(multiBlockRssTeaser);
+    expect(teaserResult.article.archive_url).toBeUndefined();
+
+    // Unarchived crawled row: mirror returns longer snapshot -> upgrades and stores archiveUrl
+    archiveSpy.mockResolvedValueOnce({
+      archiveUrl:
+        'https://archive.is/20260601/https://example.com/unarchived-crawled',
+      title: 'Unarchived Crawled Story',
+      content:
+        '<p>Publisher intro paragraph captured by unauthenticated background crawl.</p><p>Full archived investigative report with complete analysis, primary source quotes, and concluding findings beyond the paywall.</p>',
+    });
+
+    const crawledResult = (await load({
+      params: { id: 'art-unarchived-crawled' },
+      locals: { sessionId: 'sess-1' },
+      url: new URL(
+        'http://localhost/articles/art-unarchived-crawled?mode=archive',
+      ),
+    } as never)) as {
+      article: { content: string; archive_url?: string };
+      archiveFailed: boolean;
+    };
+
+    expect(archiveSpy).toHaveBeenCalledTimes(2);
+    expect(crawledResult.archiveFailed).toBe(false);
+    expect(crawledResult.article.archive_url).toBe(
+      'https://archive.is/20260601/https://example.com/unarchived-crawled',
+    );
+    expect(crawledResult.article.content).toContain(
+      'Full archived investigative report with complete analysis',
+    );
   });
 });
