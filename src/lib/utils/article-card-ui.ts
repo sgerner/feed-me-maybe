@@ -64,6 +64,7 @@ export type CloseOpenOverflowMenusOptions = {
   now?: number;
   focusScrollGuardMs?: number;
   restoreFocusSummary?: boolean;
+  preserveFocusedMenu?: boolean;
 };
 
 export function isWithinOverflowFocusScrollGuard(options: {
@@ -85,6 +86,16 @@ function menuContainsFocusTarget(
   target: unknown,
 ): boolean {
   if (!target || typeof target !== 'object') return false;
+  if (menu.isConnected === false) return false;
+  const targetLike = target as {
+    isConnected?: boolean;
+    tagName?: unknown;
+  };
+  if (targetLike.isConnected === false) return false;
+  if (typeof targetLike.tagName === 'string') {
+    const upperTag = targetLike.tagName.toUpperCase();
+    if (upperTag === 'BODY' || upperTag === 'HTML') return false;
+  }
   if (menu === target) return true;
 
   if (typeof menu.contains === 'function') {
@@ -163,8 +174,16 @@ export function closeOpenOverflowMenus(
       continue;
     }
 
+    if (menu.isConnected === false) {
+      closeDisclosureMenu(menu as unknown as Element, { focusSummary: false });
+      menu.open = false;
+      menu.removeAttribute?.('open');
+      closed += 1;
+      continue;
+    }
+
     const menuHasFocus = menuContainsFocusTarget(menu, activeElement);
-    if (guardActive && menuHasFocus) {
+    if ((guardActive || options.preserveFocusedMenu) && menuHasFocus) {
       continue;
     }
 

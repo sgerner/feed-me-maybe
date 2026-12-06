@@ -78,8 +78,10 @@
     type OverflowMenuPlacement,
   } from '#lib/client/article-card.ts';
   import {
+    buildLiveArticlesRequestUrl,
     extractLiveArticleIds,
     mergeLiveArticles,
+    type LiveArticleStateUpdate,
   } from '#lib/client/live-articles.ts';
   import {
     fetchNextArticlesPage,
@@ -146,10 +148,15 @@
   import PaginationControl from '#lib/components/PaginationControl.svelte';
   import ToggleButton from '#lib/components/ToggleButton.svelte';
   import {
+    captureArticleCardControl,
     createFocusGuard,
     findArticleCardAnchor,
+    findArticleCardControl,
     findElementById,
+    isBodyOrMissingFocus,
     restorePaginationFocus,
+    type ArticleCardControlDescriptor,
+    type FocusGuard,
   } from '#lib/utils/focus.ts';
   import {
     isHistoryStream,
@@ -797,13 +804,17 @@
   let pendingLiveArticleIds = new SvelteSet<string>();
   let liveArticleFetchTimer: ReturnType<typeof setTimeout> | null = null;
   let fetchingLiveArticles = false;
+  let activeLiveFetchPromise: Promise<void> | null = null;
+  let pendingLiveDeltaReconcile = false;
   let liveArticleRequestController: AbortController | null = null;
   let liveUpdatesDisposed = false;
+  let isMounted = $state(false);
   let lastLiveRefreshAt = 0;
   let liveRefreshInFlight = false;
   const LIVE_REFRESH_COOLDOWN_MS = 2_000;
   let liveOnlyArticleIds = new SvelteSet<string>();
   let lastSnapshotAt: number | null = null;
+  let mountedAtWatermark = Date.now();
   let lastPaginationKey: string | null = null;
   let pendingArticleIds = $state<Record<string, boolean>>({});
   let sentinelEl = $state<HTMLDivElement | null>(null);
@@ -993,14 +1004,73 @@
     loadMoreError = false;
     retryingLoadMore = false;
     offlineRemovedArticles.clear();
+    mountedAtWatermark = Date.now();
     if (snapshotAt !== lastSnapshotAt) {
       liveOnlyArticleIds.clear();
       lastSnapshotAt = snapshotAt;
     }
   });
 
+  type PendingMovedCardFocus = {
+    articleId: string;
+    control: ArticleCardControlDescriptor | null;
+    guard: FocusGuard;
+  };
+
   let previousArticleIds: string[] = [];
   let pendingFocusRestoreIndex: number | null = null;
+  let pendingMovedCardFocus: PendingMovedCardFocus | null = null;
+
+  function syncMovedCardFocusAndMenus(
+    moved: PendingMovedCardFocus | null,
+    ids: readonly string[],
+  ): void {
+    if (typeof document === 'undefined') return;
+
+    if (moved && ids.includes(moved.articleId)) {
+      const nextCardIndex = ids.indexOf(moved.articleId);
+      if (nextCardIndex >= 0 && untrack(() => focusedIndex) !== nextCardIndex) {
+        focusedIndex = nextCardIndex;
+      }
+      const resolvedTarget = findArticleCardControl(
+        moved.articleId,
+        moved.control,
+        document,
+      );
+      if (
+        resolvedTarget &&
+        (document.activeElement as unknown) !== resolvedTarget &&
+        isBodyOrMissingFocus(document.activeElement, document)
+      ) {
+        moved.guard.restore(() => resolvedTarget, { preventScroll: true });
+      }
+      const cardEl = document.getElementById(`article-${moved.articleId}`);
+      const openDetails = cardEl?.querySelector<HTMLDetailsElement>(
+        '[data-article-overflow][open]',
+      );
+      if (openDetails && openDetails.contains(document.activeElement)) {
+        const matchedArticle = untrack(() =>
+          articles.find((item: Article) => item.id === moved.articleId),
+        );
+        openOverflowArticleId = moved.articleId;
+        applyOverflowMenuLayout(
+          moved.articleId,
+          computeOverflowLayoutForDetails(openDetails, matchedArticle),
+        );
+      }
+    }
+
+    closeOpenOverflowMenus(document, {
+      isRestoringScroll: untrack(() => isRestoringScroll),
+      preserveFocusedMenu: true,
+    });
+    if (
+      untrack(() => openOverflowArticleId) !== null &&
+      !document.querySelector('[data-article-overflow][open]')
+    ) {
+      clearClosedOverflowMenuState();
+    }
+  }
 
   $effect.pre(() => {
     const nextIds = articleIds;
@@ -1009,17 +1079,37 @@
         document.activeElement instanceof HTMLElement
           ? document.activeElement
           : null;
-      const activeId =
-        active?.closest<HTMLElement>('[data-article-id]')?.dataset.articleId;
-      if (activeId && !nextIds.includes(activeId)) {
-        const prevIdx = previousArticleIds.indexOf(activeId);
-        pendingFocusRestoreIndex =
-          prevIdx >= 0
-            ? prevIdx
-            : Math.max(
-                0,
-                untrack(() => focusedIndex),
-              );
+      const activeCard = active?.closest<HTMLElement>('[data-article-id]');
+      const activeId = activeCard?.dataset.articleId;
+      if (activeId) {
+        if (!nextIds.includes(activeId)) {
+          pendingMovedCardFocus = null;
+          const departingMenu = activeCard?.querySelector<HTMLDetailsElement>(
+            '[data-article-overflow][open]',
+          );
+          if (departingMenu) {
+            closeDisclosureMenu(departingMenu, { focusSummary: false });
+            departingMenu.open = false;
+            departingMenu.removeAttribute('open');
+            clearClosedOverflowMenuState(activeId);
+          }
+          const prevIdx = previousArticleIds.indexOf(activeId);
+          pendingFocusRestoreIndex =
+            prevIdx >= 0
+              ? prevIdx
+              : Math.max(
+                  0,
+                  untrack(() => focusedIndex),
+                );
+        } else if (active) {
+          pendingMovedCardFocus = {
+            articleId: activeId,
+            control: captureArticleCardControl(active, document),
+            guard: createFocusGuard(active, { doc: document }),
+          };
+        }
+      } else {
+        pendingMovedCardFocus = null;
       }
     }
     previousArticleIds = nextIds;
@@ -1032,7 +1122,24 @@
     } else if (focusedIndex >= ids.length) {
       focusedIndex = ids.length - 1;
     }
-    if (pendingFocusRestoreIndex === null || typeof document === 'undefined') {
+    if (typeof document === 'undefined') {
+      return;
+    }
+
+    const movedFocus = pendingMovedCardFocus;
+    pendingMovedCardFocus = null;
+    syncMovedCardFocusAndMenus(movedFocus, ids);
+    if (movedFocus) {
+      void tick().then(() => {
+        if (typeof document === 'undefined' || liveUpdatesDisposed) return;
+        syncMovedCardFocusAndMenus(
+          movedFocus,
+          untrack(() => articleIds),
+        );
+      });
+    }
+
+    if (pendingFocusRestoreIndex === null) {
       return;
     }
     const targetIndex = pendingFocusRestoreIndex;
@@ -2138,6 +2245,50 @@
     }
   }
 
+  function resolveLiveDeltaWatermark(): number | null {
+    const rawParam = loadMoreSearchParams.snapshotAt;
+    const parsedParam =
+      rawParam !== undefined && rawParam !== '' ? Number(rawParam) : NaN;
+    let baseWatermark: number | null =
+      Number.isFinite(parsedParam) && parsedParam >= 0
+        ? Math.floor(parsedParam)
+        : lastSnapshotAt;
+
+    if (baseWatermark === null) {
+      let maxFetchedAt = -1;
+      for (const item of articles) {
+        if (
+          typeof item.fetched_at === 'number' &&
+          Number.isFinite(item.fetched_at) &&
+          item.fetched_at > maxFetchedAt
+        ) {
+          maxFetchedAt = Math.floor(item.fetched_at);
+        }
+      }
+      baseWatermark = maxFetchedAt >= 0 ? maxFetchedAt : mountedAtWatermark;
+    }
+
+    if (liveOnlyArticleIds.size > 180 && baseWatermark !== null) {
+      const liveFetchedDesc: number[] = [];
+      for (const item of articles) {
+        if (
+          liveOnlyArticleIds.has(item.id) &&
+          typeof item.fetched_at === 'number' &&
+          Number.isFinite(item.fetched_at)
+        ) {
+          liveFetchedDesc.push(Math.floor(item.fetched_at));
+        }
+      }
+      liveFetchedDesc.sort((a, b) => b - a);
+      const cutoff = liveFetchedDesc[179];
+      if (cutoff !== undefined && cutoff > baseWatermark) {
+        return cutoff;
+      }
+    }
+
+    return baseWatermark;
+  }
+
   function scheduleLiveArticleFetch(delay = 300): void {
     if (
       !liveUpdates ||
@@ -2145,7 +2296,7 @@
       liveArticleFetchTimer ||
       fetchingLiveArticles ||
       isRestoringScroll ||
-      pendingLiveArticleIds.size === 0
+      (!pendingLiveDeltaReconcile && pendingLiveArticleIds.size === 0)
     )
       return;
 
@@ -2155,16 +2306,32 @@
     }, delay);
   }
 
-  async function fetchLiveArticles(): Promise<void> {
+  async function fetchLiveArticles(
+    options: { reconcileDelta?: boolean } = {},
+  ): Promise<void> {
+    if (options.reconcileDelta) {
+      pendingLiveDeltaReconcile = true;
+      if (liveArticleFetchTimer) {
+        clearTimeout(liveArticleFetchTimer);
+        liveArticleFetchTimer = null;
+      }
+      if (activeLiveFetchPromise) {
+        await activeLiveFetchPromise;
+      }
+    }
+
     if (
       !liveUpdates ||
       liveUpdatesDisposed ||
       fetchingLiveArticles ||
       isRestoringScroll ||
-      pendingLiveArticleIds.size === 0
-    )
+      (!pendingLiveDeltaReconcile && pendingLiveArticleIds.size === 0)
+    ) {
       return;
+    }
 
+    const isDeltaRequest = pendingLiveDeltaReconcile;
+    pendingLiveDeltaReconcile = false;
     fetchingLiveArticles = true;
     const requestPaginationKey = buildPaginationKey();
     const controller = new AbortController();
@@ -2173,88 +2340,141 @@
     let nextBatchDelay = 300;
     for (const id of ids) pendingLiveArticleIds.delete(id);
 
-    try {
-      const url = new URL('/api/articles', window.location.origin);
-      if (feedId) url.searchParams.set('feedId', feedId);
-      for (const [key, value] of Object.entries(loadMoreSearchParams)) {
-        url.searchParams.set(key, String(value));
-      }
-      for (const id of ids) url.searchParams.append('id', id);
+    let runPromise: Promise<void> | null = null;
+    runPromise = (async () => {
+      try {
+        const deltaWatermark = isDeltaRequest
+          ? resolveLiveDeltaWatermark()
+          : null;
+        const renderedStateIds = isDeltaRequest
+          ? articles
+              .filter((item: Article) => !item.local_only && Boolean(item.id))
+              .map((item: Article) => item.id)
+              .slice(0, 500)
+          : [];
+        const url = buildLiveArticlesRequestUrl({
+          origin: window.location?.origin ?? pageStore.url.origin,
+          feedId,
+          searchParams: loadMoreSearchParams,
+          isDeltaRequest,
+          deltaWatermark,
+          liveOnlyIds: liveOnlyArticleIds,
+          renderedStateIds,
+          requestedIds: ids,
+        });
 
-      const response = await fetch(url.toString(), {
-        signal: AbortSignal.any([
-          controller.signal,
-          AbortSignal.timeout(12_000),
-        ]),
-      });
-      if (liveUpdatesDisposed || requestPaginationKey !== buildPaginationKey())
-        return;
-      if (!response.ok)
-        throw new Error(`Live article request failed: ${response.status}`);
-
-      const data = await response.json();
-      if (liveUpdatesDisposed || requestPaginationKey !== buildPaginationKey())
-        return;
-
-      const preserveFocusedArticle = focusedIndex >= 0;
-      const merged = mergeLiveArticles({
-        existingArticles: articles,
-        incomingArticles: data.articles as Article[],
-        snapshotAt: Number(loadMoreSearchParams.snapshotAt),
-        focusedIndex,
-        preserveFocusedArticle,
-      });
-
-      if (merged.newArticles.length > 0) {
-        for (const id of merged.addedAfterSnapshot) {
-          liveOnlyArticleIds.add(id);
-        }
-        if (merged.addedAfterSnapshot.length > 0) {
-          onLiveArticlesAdded?.(merged.addedAfterSnapshot);
-        }
-
-        const previousScrollTop = scrollContainerEl?.scrollTop ?? 0;
-        const previousScrollHeight = scrollContainerEl?.scrollHeight ?? 0;
-        focusedIndex = merged.focusedIndex;
-        articles = merged.articles;
-        await tick();
-
+        const response = await fetch(url.toString(), {
+          signal: AbortSignal.any([
+            controller.signal,
+            AbortSignal.timeout(12_000),
+          ]),
+        });
         if (
-          !liveUpdatesDisposed &&
-          scrollContainerEl &&
-          !isRestoringScroll &&
-          previousScrollTop > 0
+          !liveUpdates ||
+          liveUpdatesDisposed ||
+          requestPaginationKey !== buildPaginationKey()
         ) {
-          if (
-            document
-              .querySelector('[data-article-overflow][open]')
-              ?.contains(document.activeElement)
-          ) {
-            armOverflowFocusScrollGuard();
+          return;
+        }
+        if (!response.ok) {
+          throw new Error(`Live article request failed: ${response.status}`);
+        }
+
+        const data = (await response.json()) as {
+          articles?: Article[];
+          articleStates?: LiveArticleStateUpdate[];
+        };
+        if (
+          !liveUpdates ||
+          liveUpdatesDisposed ||
+          requestPaginationKey !== buildPaginationKey()
+        ) {
+          return;
+        }
+
+        const rawSnapshotAt = Number(loadMoreSearchParams.snapshotAt);
+        const effectiveSnapshotAt = Number.isFinite(rawSnapshotAt)
+          ? rawSnapshotAt
+          : (deltaWatermark ?? undefined);
+        const preserveFocusedArticle = focusedIndex >= 0;
+        const merged = mergeLiveArticles({
+          existingArticles: articles,
+          incomingArticles: Array.isArray(data.articles) ? data.articles : [],
+          stateUpdates: Array.isArray(data.articleStates)
+            ? data.articleStates
+            : undefined,
+          snapshotAt: effectiveSnapshotAt,
+          focusedIndex,
+          preserveFocusedArticle,
+        });
+
+        if (merged.newArticles.length > 0) {
+          for (const id of merged.addedAfterSnapshot) {
+            liveOnlyArticleIds.add(id);
           }
-          scrollContainerEl.scrollTop =
-            previousScrollTop +
-            (scrollContainerEl.scrollHeight - previousScrollHeight);
+          if (merged.addedAfterSnapshot.length > 0) {
+            onLiveArticlesAdded?.(merged.addedAfterSnapshot);
+          }
+
+          const previousScrollTop = scrollContainerEl?.scrollTop ?? 0;
+          const previousScrollHeight = scrollContainerEl?.scrollHeight ?? 0;
+          focusedIndex = merged.focusedIndex;
+          articles = merged.articles;
+          writeReaderQueue();
+          await tick();
+
+          if (
+            !liveUpdatesDisposed &&
+            scrollContainerEl &&
+            !isRestoringScroll &&
+            previousScrollTop > 0
+          ) {
+            if (
+              document
+                .querySelector('[data-article-overflow][open]')
+                ?.contains(document.activeElement)
+            ) {
+              armOverflowFocusScrollGuard();
+            }
+            scrollContainerEl.scrollTop =
+              previousScrollTop +
+              (scrollContainerEl.scrollHeight - previousScrollHeight);
+          }
+        } else if (merged.updatedIds.length > 0) {
+          articles = merged.articles;
+          await tick();
+        }
+      } catch (error) {
+        if (
+          liveUpdates &&
+          !liveUpdatesDisposed &&
+          !controller.signal.aborted &&
+          requestPaginationKey === buildPaginationKey()
+        ) {
+          console.error('Failed to load live articles', error);
+          for (const id of ids) pendingLiveArticleIds.add(id);
+          nextBatchDelay = 2000;
+        }
+      } finally {
+        fetchingLiveArticles = false;
+        if (liveArticleRequestController === controller) {
+          liveArticleRequestController = null;
+        }
+        if (activeLiveFetchPromise === runPromise) {
+          activeLiveFetchPromise = null;
+        }
+        if (
+          liveUpdates &&
+          !liveUpdatesDisposed &&
+          (pendingLiveDeltaReconcile || pendingLiveArticleIds.size > 0)
+        ) {
+          scheduleLiveArticleFetch(nextBatchDelay);
         }
       }
-    } catch (error) {
-      if (
-        !liveUpdatesDisposed &&
-        requestPaginationKey === buildPaginationKey()
-      ) {
-        console.error('Failed to load live articles', error);
-        for (const id of ids) pendingLiveArticleIds.add(id);
-        nextBatchDelay = 2000;
-      }
-    } finally {
-      fetchingLiveArticles = false;
-      if (liveArticleRequestController === controller) {
-        liveArticleRequestController = null;
-      }
-      if (!liveUpdatesDisposed && pendingLiveArticleIds.size > 0) {
-        scheduleLiveArticleFetch(nextBatchDelay);
-      }
-    }
+    })();
+
+    activeLiveFetchPromise = runPromise;
+    await runPromise;
   }
 
   function handleNewArticles(event: Event): void {
@@ -2291,7 +2511,11 @@
     lastLiveRefreshAt = now;
     liveRefreshInFlight = true;
     try {
-      await refreshAll();
+      await fetchLiveArticles({ reconcileDelta: true });
+      if (!liveUpdates || liveUpdatesDisposed) {
+        return;
+      }
+      await invalidate('app:reader-counts');
     } catch (error) {
       console.error('Failed to refresh live article stream', error);
     } finally {
@@ -2311,6 +2535,43 @@
     }
   }
 
+  $effect(() => {
+    if (!isMounted || !liveUpdates) {
+      if (liveArticleFetchTimer) {
+        clearTimeout(liveArticleFetchTimer);
+        liveArticleFetchTimer = null;
+      }
+      liveArticleRequestController?.abort();
+      liveArticleRequestController = null;
+      return;
+    }
+
+    window.addEventListener('feed-me-maybe:new-articles', handleNewArticles);
+    window.addEventListener('feed-me-maybe:sse-reconnected', handleLiveWake);
+    window.addEventListener('online', handleLiveWake);
+    document.addEventListener('visibilitychange', handleLiveVisibilityChange);
+
+    if (pendingLiveArticleIds.size > 0) {
+      scheduleLiveArticleFetch(50);
+    }
+
+    return () => {
+      window.removeEventListener(
+        'feed-me-maybe:new-articles',
+        handleNewArticles,
+      );
+      window.removeEventListener(
+        'feed-me-maybe:sse-reconnected',
+        handleLiveWake,
+      );
+      window.removeEventListener('online', handleLiveWake);
+      document.removeEventListener(
+        'visibilitychange',
+        handleLiveVisibilityChange,
+      );
+    };
+  });
+
   function isNearBottom(): boolean {
     if (!scrollContainerEl) return false;
     return (
@@ -2328,13 +2589,7 @@
 
   onMount(() => {
     liveUpdatesDisposed = false;
-    if (liveUpdates) {
-      window.addEventListener('feed-me-maybe:new-articles', handleNewArticles);
-      window.addEventListener('feed-me-maybe:sse-reconnected', handleLiveWake);
-      window.addEventListener('online', handleLiveWake);
-      window.addEventListener('focus', handleLiveWake);
-      document.addEventListener('visibilitychange', handleLiveVisibilityChange);
-    }
+    isMounted = true;
 
     const handleOfflineArticleUpdated = (event: Event) => {
       const updated = (event as CustomEvent<OfflineArticle | undefined>).detail;
@@ -2650,7 +2905,12 @@
     void restoreScrollPosition();
 
     return () => {
+      isMounted = false;
       liveUpdatesDisposed = true;
+      if (liveArticleFetchTimer) {
+        clearTimeout(liveArticleFetchTimer);
+        liveArticleFetchTimer = null;
+      }
       liveArticleRequestController?.abort();
       liveArticleRequestController = null;
       window.removeEventListener(
@@ -2662,7 +2922,6 @@
         handleLiveWake,
       );
       window.removeEventListener('online', handleLiveWake);
-      window.removeEventListener('focus', handleLiveWake);
       document.removeEventListener(
         'visibilitychange',
         handleLiveVisibilityChange,
