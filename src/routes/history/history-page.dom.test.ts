@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setupDomTestEnv, type DomTestEnv } from '#lib/test-utils/dom.ts';
 import { createReactiveBox } from '#lib/test-utils/reactive-props.svelte.ts';
 import { getToasts, removeToast } from '#lib/stores/toast.svelte.ts';
+import type { OfflineArticle } from '#lib/offline/index.ts';
 
 const memory = vi.hoisted(() => {
   const stores = new Map<string, Map<string, unknown>>();
@@ -447,5 +448,103 @@ describe('/history +page.svelte pagination, offline shelf fallback, sign-out cle
         (toast) => toast.message === 'Showing your saved offline reading shelf',
       ),
     ).toBe(true);
+  });
+
+  it('keeps cached read stories and counts intact and re-hydrates newly read items across repeat offline visits', async () => {
+    await cacheHistoryArticles('reader', [
+      {
+        id: 'hist-initial-1',
+        url: 'https://example.com/hist-1',
+        title: 'Initial Cached Read 1',
+        feed_id: 'feed-1',
+        feed_title: 'Systems Weekly',
+        feed_enabled: true,
+        read: true,
+        read_at: 50_000,
+        hidden: false,
+      },
+      {
+        id: 'hist-initial-2',
+        url: 'https://example.com/hist-2',
+        title: 'Initial Cached Read 2',
+        feed_id: 'feed-1',
+        feed_title: 'Systems Weekly',
+        feed_enabled: true,
+        read: true,
+        read_at: 40_000,
+        hidden: false,
+      },
+    ]);
+
+    vi.stubGlobal('navigator', { onLine: false });
+    pageState.page.data = {
+      ...pageState.page.data,
+      sessionId: 'offline',
+      offlineFallback: true,
+    };
+
+    const reactiveData = createReactiveBox({
+      articles: [] as OfflineArticle[],
+      page: 1,
+      totalPages: 1,
+      totalArticles: 0,
+      initialHasMore: false,
+      nextCursor: null as string | null,
+      snapshotAt: 0,
+      offlineFallback: true,
+    });
+
+    mounted = mount(HistoryPage, {
+      target: mainEl,
+      props: {
+        get data() {
+          return reactiveData.current;
+        },
+      },
+    });
+    flushSync();
+
+    await vi.waitFor(() => {
+      expect(env.container.textContent).toContain('2 read stories.');
+      expect(env.container.textContent).toContain('Initial Cached Read 1');
+      expect(env.container.textContent).toContain('Initial Cached Read 2');
+    });
+
+    // Reader marks another story read offline, then re-visits /history (new synthetic fallback delivery)
+    await cacheHistoryArticles('reader', [
+      {
+        id: 'hist-repeat-3',
+        url: 'https://example.com/hist-3',
+        title: 'Newly Read Offline Story 3',
+        feed_id: 'feed-1',
+        feed_title: 'Systems Weekly',
+        feed_enabled: true,
+        read: true,
+        read_at: 60_000,
+        hidden: false,
+      },
+    ]);
+
+    reactiveData.current = {
+      articles: [],
+      page: 1,
+      totalPages: 1,
+      totalArticles: 0,
+      initialHasMore: false,
+      nextCursor: null,
+      snapshotAt: 0,
+      offlineFallback: true,
+    };
+    flushSync();
+
+    // Existing shelf must not flash to 0 during repeat offline fallback delivery
+    expect(env.container.textContent).toContain('Initial Cached Read 1');
+
+    await vi.waitFor(() => {
+      expect(env.container.textContent).toContain('3 read stories.');
+      expect(env.container.textContent).toContain('Newly Read Offline Story 3');
+      expect(env.container.textContent).toContain('Initial Cached Read 1');
+      expect(env.container.textContent).toContain('Initial Cached Read 2');
+    });
   });
 });

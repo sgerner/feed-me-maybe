@@ -33,6 +33,7 @@
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import {
     getCachedArticles,
+    hasSyntheticOfflineFallback,
     syncOfflineFeedAction,
   } from '#lib/offline/index.ts';
   import {
@@ -145,6 +146,7 @@
       proxyAvailable?: boolean;
       feedCategories?: string[];
       userId?: string | null;
+      offlineFallback?: boolean;
     };
   } = $props();
 
@@ -486,45 +488,153 @@
 
   // Count refreshes can replace page data while reusing the loaded articles.
   const loadedArticles = $derived(pageData.articles);
+  const isFallbackData = $derived(
+    hasSyntheticOfflineFallback(pageData, pageStore.data),
+  );
+  const shouldHydrateOfflineFeed = $derived(
+    isFallbackData ||
+      (typeof navigator !== 'undefined' && navigator.onLine === false),
+  );
+  const currentArticlesViewKey = $derived(
+    `${pageData.feedId}:${currentUnreadOnly}:${currentSort}:${Boolean(pageData.showHiddenContent)}`,
+  );
   let lastLoadedArticles: FeedArticle[] | null = null;
+  let lastLoadedViewKey = '';
 
   $effect(() => {
-    if (loadedArticles !== lastLoadedArticles) {
-      lastLoadedArticles = loadedArticles;
-      articles = loadedArticles;
+    const viewChanged = currentArticlesViewKey !== lastLoadedViewKey;
+    if (loadedArticles === lastLoadedArticles && !viewChanged) return;
+    lastLoadedArticles = loadedArticles;
+    lastLoadedViewKey = currentArticlesViewKey;
+    if (
+      !viewChanged &&
+      isFallbackData &&
+      loadedArticles.length === 0 &&
+      untrack(() => articles.length > 0)
+    ) {
+      return;
     }
+    articles = loadedArticles;
   });
 
   $effect(() => {
-    if (typeof navigator === 'undefined' || navigator.onLine !== false) return;
-    if (loadedArticles.length > 0 || pageData.showHiddenContent) return;
+    if (!shouldHydrateOfflineFeed) return;
+    if (loadedArticles.length > 0) return;
     const targetFeedId = pageData.feedId;
+    const showHidden = Boolean(pageData.showHiddenContent);
     const unreadOnly = currentUnreadOnly;
     const sort = currentSort;
     const scope = offlineScope;
+    const hiddenLimit = pageData.hiddenContentLimit ?? 30;
+    const shellFeed = shellFeedState
+      ?.getFeeds()
+      .find((item) => item.id === targetFeedId);
+    const knownPaused =
+      shellFeed?.enabled === false ||
+      shellFeed?.enabled === 0 ||
+      pageData.feed.enabled === false ||
+      pageData.feed.enabled === 0;
     let cancelled = false;
-    void getCachedArticles(scope, {
-      visibleOnly: true,
-      feedId: targetFeedId,
-      unreadOnly,
-      sort,
-      limit: 150,
-    })
-      .then((cached) => {
+
+    const loadCachedFeedArticles = async () => {
+      if (showHidden) {
+        const allFeedCached = await getCachedArticles(scope, {
+          feedId: targetFeedId,
+          unreadOnly,
+          sort,
+          limit: 150,
+        });
+        return {
+          raw: allFeedCached,
+          filtered: allFeedCached
+            .filter(
+              (item) =>
+                Boolean(item.hidden) &&
+                !item.thumbs_down &&
+                !item.rejected &&
+                (item.cleared_at == null || Boolean(item.saved)) &&
+                !item.hide_on_open &&
+                item.hide_reason !== 'hide_on_open' &&
+                item.hide_reason !== 'manual_hide' &&
+                item.hide_reason !== 'rejected',
+            )
+            .slice(0, hiddenLimit),
+        };
+      }
+
+      if (!knownPaused) {
+        const visible = await getCachedArticles(scope, {
+          visibleOnly: true,
+          feedId: targetFeedId,
+          unreadOnly,
+          sort,
+          limit: 150,
+        });
+        if (visible.length > 0) {
+          return { raw: visible, filtered: visible };
+        }
+      }
+
+      const allFeedCached = await getCachedArticles(scope, {
+        feedId: targetFeedId,
+        unreadOnly,
+        sort,
+        limit: 150,
+      });
+      const hasPausedFeedItems =
+        knownPaused ||
+        allFeedCached.some(
+          (item) => item.feed_enabled === false || item.feed_enabled === 0,
+        );
+      if (!hasPausedFeedItems) {
+        return { raw: allFeedCached, filtered: [] };
+      }
+      return {
+        raw: allFeedCached,
+        filtered: allFeedCached.filter(
+          (item) =>
+            !item.hidden &&
+            !item.thumbs_down &&
+            !item.rejected &&
+            (item.cleared_at == null || Boolean(item.saved)),
+        ),
+      };
+    };
+
+    void loadCachedFeedArticles()
+      .then(({ raw, filtered }) => {
         if (cancelled || loadedArticles.length > 0) return;
-        articles = cached.map((item) => ({
+        articles = filtered.map((item) => ({
           ...item,
           read: item.read ?? undefined,
           saved: item.saved ?? undefined,
           hidden: item.hidden ?? undefined,
         }));
-        if (!feed.title && cached[0]?.feed_title) {
-          feed = {
-            ...feed,
-            title: cached[0].feed_title,
-            url: feed.url || cached[0].feed_url || '',
-            category: feed.category ?? cached[0].feed_category ?? null,
-          };
+        const metaSource = filtered[0] ?? raw[0];
+        if (metaSource) {
+          const nextTitle = feed.title || metaSource.feed_title || null;
+          const nextUrl = feed.url || metaSource.feed_url || '';
+          const nextCategory =
+            feed.category ?? metaSource.feed_category ?? null;
+          const nextEnabled =
+            !shellFeed &&
+            (metaSource.feed_enabled === false || metaSource.feed_enabled === 0)
+              ? metaSource.feed_enabled
+              : feed.enabled;
+          if (
+            nextTitle !== feed.title ||
+            nextUrl !== feed.url ||
+            nextCategory !== feed.category ||
+            nextEnabled !== feed.enabled
+          ) {
+            feed = {
+              ...feed,
+              title: nextTitle,
+              url: nextUrl,
+              category: nextCategory,
+              enabled: nextEnabled,
+            };
+          }
         }
       })
       .catch(() => undefined);
@@ -537,9 +647,7 @@
     const rawIncomingFeed = pageData.feed;
     const incomingFeedId = pageData.feedId;
     const offlineFallbackFeed =
-      !rawIncomingFeed.title &&
-      typeof navigator !== 'undefined' &&
-      navigator.onLine === false
+      !rawIncomingFeed.title && shouldHydrateOfflineFeed
         ? shellFeedState?.getFeeds().find((item) => item.id === incomingFeedId)
         : undefined;
     const incomingFeed: FeedData = offlineFallbackFeed
@@ -2842,6 +2950,8 @@
       initialNextCursor={pageData.nextCursor}
       feedId={pageData.feedId}
       unreadOnly={currentUnreadOnly}
+      allowOfflineFallback={!pageData.showHiddenContent &&
+        Boolean(feed.enabled)}
       liveUpdates={!pageData.showHiddenContent && Boolean(feed.enabled)}
       {loadMoreSearchParams}
       showInfiniteScroll={!pageData.showHiddenContent}
