@@ -8,19 +8,11 @@ import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
 import { recordAppError } from '#lib/server/logging.ts';
 import { validateCssSelector } from '#lib/server/archive.ts';
 import {
-  buildFeedAuthCacheFingerprint,
   extractFeedUrlCredentials,
-  getHttpOrigin,
   protectFeedSecret,
   redactFeedSecrets,
   redactUrlCredentials,
-  resolvePlainFeedOutboundHeaders,
-  validateFeedAuthPassword,
   validateFeedAuthRequestFields,
-  validateFeedAuthUsername,
-  type FeedAuthField,
-  type ResolvedFeedOutboundHeaders,
-  type ValidatedFeedAuthRequestFields,
 } from '#lib/server/feed-auth.ts';
 import { validatePublicUrl } from '#lib/server/network.ts';
 import {
@@ -31,12 +23,17 @@ import {
   normalizeFeedUrl,
 } from '#lib/server/feed-management.ts';
 import {
+  buildDiscoveredCandidateOptions,
   cacheDiscoveredFeedPreview,
   deleteCachedFeedPreview,
   findExistingSubscribedFeedId,
+  getCachedFeedDiscovery,
   getCachedFeedPreview,
-  isSameFeedAuthScope,
+  parseFeedOriginScopeUrl,
+  resolveCandidateAuthContext,
+  scopePersistedStreamCredentials,
   type CachedPreviewStream,
+  type CandidateAuthContext,
 } from '#lib/server/feed-preview.ts';
 import type { FetchResult } from '#lib/server/feed/fetcher.ts';
 import { coerceText } from '#lib/server/normalization.ts';
@@ -44,16 +41,6 @@ import { readJsonObject } from '#lib/server/request-body.ts';
 import crypto from 'node:crypto';
 
 const MAX_MULTI_SUBSCRIBE_URLS = 20;
-
-type CandidateAuthContext = {
-  cleanUrl: string;
-  authUsername: string;
-  authPassword: string;
-  cookieHeader: string;
-  userAgent: string;
-  outboundHeaders: ResolvedFeedOutboundHeaders;
-  authFingerprint: string;
-};
 
 type ResolvedStreamToPersist = {
   requestedUrl: string;
@@ -72,106 +59,15 @@ type ResolvedStreamToPersist = {
   authFingerprint: string;
 };
 
-function resolveCandidateAuthContext(
-  rawUrl: string,
-  authFields: ValidatedFeedAuthRequestFields,
-  originScopeUrl: string | null,
-):
-  | { valid: true; context: CandidateAuthContext }
-  | { valid: false; error: string; field: FeedAuthField | 'url' } {
-  const extracted = extractFeedUrlCredentials(normalizeFeedInputUrl(rawUrl));
-  let cleanUrl: string;
-  try {
-    cleanUrl = normalizeFeedUrl(validatePublicUrl(extracted.cleanUrl).href);
-  } catch {
-    return {
-      valid: false,
-      error: 'Only public http/https feed URLs are supported',
-      field: 'url',
-    };
-  }
-
-  const urlUsernameValidation = validateFeedAuthUsername(extracted.username);
-  if (!urlUsernameValidation.valid) {
-    return {
-      valid: false,
-      error: urlUsernameValidation.error,
-      field: 'auth_username',
-    };
-  }
-  const urlPasswordValidation = validateFeedAuthPassword(extracted.password);
-  if (!urlPasswordValidation.valid) {
-    return {
-      valid: false,
-      error: urlPasswordValidation.error,
-      field: 'auth_password',
-    };
-  }
-
-  const allowTopLevelSensitive =
-    !originScopeUrl || isSameFeedAuthScope(cleanUrl, originScopeUrl);
-  const authUsername =
-    allowTopLevelSensitive && authFields.explicitUsernameProvided
-      ? authFields.authUsername
-      : urlUsernameValidation.value ||
-        (allowTopLevelSensitive ? authFields.authUsername : '');
-  const authPassword =
-    allowTopLevelSensitive && authFields.explicitPasswordProvided
-      ? authFields.authPassword
-      : urlPasswordValidation.value ||
-        (allowTopLevelSensitive ? authFields.authPassword : '');
-  const cookieHeader = allowTopLevelSensitive ? authFields.cookieHeader : '';
-  const userAgent = authFields.userAgent;
-
-  const outboundHeaders = resolvePlainFeedOutboundHeaders({
-    authUsername,
-    authPassword,
-    cookieHeader,
-    userAgent,
-  });
-
-  return {
-    valid: true,
-    context: {
-      cleanUrl,
-      authUsername,
-      authPassword,
-      cookieHeader,
-      userAgent,
-      outboundHeaders,
-      authFingerprint: buildFeedAuthCacheFingerprint(outboundHeaders),
-    },
-  };
-}
-
-function scopePersistedStreamCredentials(
-  context: CandidateAuthContext,
-  resolvedNormalizedUrl: string,
-): {
-  authUsername: string;
-  authPassword: string;
-  cookieHeader: string;
-  userAgent: string;
-} {
-  const sameOrigin = isSameFeedAuthScope(
-    resolvedNormalizedUrl,
-    context.cleanUrl,
-  );
-  return {
-    authUsername: sameOrigin ? context.authUsername : '',
-    authPassword: sameOrigin ? context.authPassword : '',
-    cookieHeader: sameOrigin ? context.cookieHeader : '',
-    userAgent: context.userAgent,
-  };
-}
-
 function toPersistableStream(
   context: CandidateAuthContext,
   cached: CachedPreviewStream,
+  originScopeUrl: string | null,
 ): ResolvedStreamToPersist {
   const scopedAuth = scopePersistedStreamCredentials(
     context,
     cached.normalizedUrl,
+    originScopeUrl,
   );
   const redirectedFromUrl =
     cached.redirectedFromUrl !== undefined
@@ -447,30 +343,17 @@ export const POST: RequestHandler = async ({ request, locals }) => {
   }
   const authFields = authFieldsValidation.value;
 
-  let originScopeUrl: string | null = null;
-  if (body.origin_url !== undefined && body.origin_url !== null) {
-    if (typeof body.origin_url !== 'string') {
-      return Response.json(
-        { error: 'origin_url must be a string', field: 'url' },
-        { status: 400 },
-      );
-    }
-    if (body.origin_url.trim()) {
-      const cleanOrigin = extractFeedUrlCredentials(
-        normalizeFeedInputUrl(body.origin_url),
-      ).cleanUrl;
-      if (!getHttpOrigin(cleanOrigin)) {
-        return Response.json(
-          {
-            error: 'Only public http/https feed URLs are supported',
-            field: 'url',
-          },
-          { status: 400 },
-        );
-      }
-      originScopeUrl = cleanOrigin;
-    }
+  const originScopeValidation = parseFeedOriginScopeUrl(body.origin_url);
+  if (!originScopeValidation.valid) {
+    return Response.json(
+      {
+        error: originScopeValidation.error,
+        field: originScopeValidation.field,
+      },
+      { status: 400 },
+    );
   }
+  const originScopeUrl = originScopeValidation.originScopeUrl;
   let removeSelector = '';
   if (body.remove_selector !== undefined && body.remove_selector !== null) {
     if (typeof body.remove_selector !== 'string') {
@@ -542,6 +425,27 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     }
 
     for (const candidateContext of dedupedContexts) {
+      if (discover) {
+        const cachedDiscovery = getCachedFeedDiscovery(
+          candidateContext.cleanUrl,
+          proxyBaseUrl,
+          nowMs,
+          candidateContext.authFingerprint,
+        );
+        if (
+          cachedDiscovery &&
+          (!cachedDiscovery.useProxy || cachedDiscovery.autoEnabledProxy)
+        ) {
+          return Response.json(
+            {
+              error:
+                'Multiple feeds were found at this website; select individual stream URLs',
+              field: 'url',
+            },
+            { status: 422 },
+          );
+        }
+      }
       if (findExistingSubscribedFeedId(candidateContext.cleanUrl, db)) {
         return Response.json(
           { error: 'Feed URL already exists', field: 'url' },
@@ -559,13 +463,18 @@ export const POST: RequestHandler = async ({ request, locals }) => {
         proxyBaseUrl,
         nowMs,
         candidateContext.authFingerprint,
+        { discover },
       );
       const canReuseCached =
         cached !== null && (!cached.useProxy || cached.autoEnabledProxy);
       let resolved: ResolvedStreamToPersist;
 
       if (canReuseCached && cached) {
-        resolved = toPersistableStream(candidateContext, cached);
+        resolved = toPersistableStream(
+          candidateContext,
+          cached,
+          originScopeUrl,
+        );
       } else {
         const discovered = await discoverAndValidateFeedSource({
           url: candidateUrl,
@@ -605,6 +514,13 @@ export const POST: RequestHandler = async ({ request, locals }) => {
           discovered.sourceType === 'rss' &&
           discovered.candidates.length > 1
         ) {
+          cacheDiscoveredFeedPreview({
+            requestedUrl: candidateUrl,
+            discovered,
+            proxyBaseUrl,
+            outboundHeaders: candidateContext.outboundHeaders,
+            nowMs,
+          });
           return Response.json(
             {
               error:
@@ -617,6 +533,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
         const scopedAuth = scopePersistedStreamCredentials(
           candidateContext,
           discovered.normalizedUrl,
+          originScopeUrl,
         );
         const fallbackTitle = resolveFallbackStreamTitle({
           candidateTitle: !discover
@@ -650,6 +567,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       const existingResolvedId = findExistingSubscribedFeedId(
         resolved.normalizedUrl,
         db,
+        { redirectedFromUrl: resolved.redirectedFromUrl },
       );
       if (existingResolvedId) {
         return Response.json(
@@ -750,6 +668,29 @@ export const POST: RequestHandler = async ({ request, locals }) => {
   const url = candidateContext.cleanUrl;
   const id = crypto.randomUUID();
 
+  if (discover) {
+    const cachedDiscovery = getCachedFeedDiscovery(
+      url,
+      proxyBaseUrl,
+      nowMs,
+      candidateContext.authFingerprint,
+    );
+    if (
+      cachedDiscovery &&
+      (!cachedDiscovery.useProxy || cachedDiscovery.autoEnabledProxy)
+    ) {
+      return Response.json(
+        {
+          candidates: buildDiscoveredCandidateOptions(
+            cachedDiscovery.candidates,
+            { db },
+          ),
+        },
+        { status: 200 },
+      );
+    }
+  }
+
   if (findExistingSubscribedFeedId(url, db)) {
     return Response.json(
       { error: 'Feed URL already exists', field: 'url' },
@@ -763,13 +704,20 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     proxyBaseUrl,
     nowMs,
     candidateContext.authFingerprint,
+    { discover },
   );
   const canReuseCached =
     cached !== null && (!cached.useProxy || cached.autoEnabledProxy);
   if (canReuseCached && cached) {
+    const candidateStream = toPersistableStream(
+      candidateContext,
+      cached,
+      originScopeUrl,
+    );
     const existingCachedId = findExistingSubscribedFeedId(
-      cached.normalizedUrl,
+      candidateStream.normalizedUrl,
       db,
+      { redirectedFromUrl: candidateStream.redirectedFromUrl },
     );
     if (existingCachedId) {
       return Response.json(
@@ -781,7 +729,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
         { status: 409 },
       );
     }
-    resolvedStream = toPersistableStream(candidateContext, cached);
+    resolvedStream = candidateStream;
   } else {
     const discovered = await discoverAndValidateFeedSource({
       url,
@@ -825,16 +773,6 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       discovered.sourceType === 'rss' &&
       discovered.candidates.length > 1
     ) {
-      const cleanCandidateUrls = discovered.candidates.map((candidate) =>
-        redactUrlCredentials(candidate.url),
-      );
-      const placeholders = cleanCandidateUrls.map(() => '?').join(', ');
-      const existingRows = db
-        .prepare(`SELECT url FROM feeds WHERE url IN (${placeholders})`)
-        .all(...cleanCandidateUrls) as Array<{
-        url: string;
-      }>;
-      const existingUrls = new Set(existingRows.map((row) => row.url));
       cacheDiscoveredFeedPreview({
         requestedUrl: url,
         discovered,
@@ -845,41 +783,22 @@ export const POST: RequestHandler = async ({ request, locals }) => {
 
       return Response.json(
         {
-          candidates: discovered.candidates.map((candidate) => {
-            const cleanCandidateUrl = redactUrlCredentials(candidate.url);
-            return {
-              url: cleanCandidateUrl,
-              ...(candidate.redirectedFromUrl
-                ? {
-                    redirectedFromUrl: redactUrlCredentials(
-                      candidate.redirectedFromUrl,
-                    ),
-                  }
-                : {}),
-              title:
-                candidate.title === candidate.url
-                  ? cleanCandidateUrl
-                  : candidate.title,
-              type: candidate.type,
-              format: candidate.format,
-              ...(candidate.mimeType ? { mimeType: candidate.mimeType } : {}),
-              ...(candidate.siteUrl
-                ? { siteUrl: redactUrlCredentials(candidate.siteUrl) }
-                : {}),
-              ...(candidate.description
-                ? { description: candidate.description }
-                : {}),
-              alreadySubscribed: existingUrls.has(cleanCandidateUrl),
-            };
+          candidates: buildDiscoveredCandidateOptions(discovered.candidates, {
+            db,
           }),
         },
         { status: 200 },
       );
     }
 
+    const discoveredRedirectedFromUrl =
+      discovered.sourceType === 'rss'
+        ? (discovered.candidates[0]?.redirectedFromUrl ?? null)
+        : null;
     const existingAfterDiscovery = findExistingSubscribedFeedId(
       discovered.normalizedUrl,
       db,
+      { redirectedFromUrl: discoveredRedirectedFromUrl },
     );
     if (existingAfterDiscovery) {
       return Response.json(
@@ -895,6 +814,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     const scopedAuth = scopePersistedStreamCredentials(
       candidateContext,
       discovered.normalizedUrl,
+      originScopeUrl,
     );
     const fallbackTitle = resolveFallbackStreamTitle({
       candidateTitle: !discover ? candidateTitle : '',
@@ -909,10 +829,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       requestedUrl: url,
       sourceType: discovered.sourceType,
       normalizedUrl: discovered.normalizedUrl,
-      redirectedFromUrl:
-        discovered.sourceType === 'rss'
-          ? (discovered.candidates[0]?.redirectedFromUrl ?? null)
-          : null,
+      redirectedFromUrl: discoveredRedirectedFromUrl,
       sourceMetadata: discovered.sourceMetadata,
       useProxy: discovered.useProxy,
       hasStreamTitle: fallbackTitle.hasStreamTitle,
