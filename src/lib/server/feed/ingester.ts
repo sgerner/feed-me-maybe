@@ -47,6 +47,7 @@ import {
   enqueueJevProcessBatch,
   FEED_FETCH_JOB_TYPE,
   normalizeCrawlSettings,
+  queueFallbackScoringAfterTerminalCrawl,
 } from '#lib/server/feed/job-queue.ts';
 import {
   isArticleBodyOrigin,
@@ -192,6 +193,7 @@ function isFetchLogStillActive(
   columnOptions?: {
     includeFetchFullText?: boolean;
     includeCssSelector?: boolean;
+    includeRemoveSelector?: boolean;
     includeUseProxy?: boolean;
     includeSourceType?: boolean;
   },
@@ -200,6 +202,7 @@ function isFetchLogStillActive(
       active: true;
       fetchFullText: boolean;
       cssSelector: string | null;
+      removeSelector: string | null;
       useProxy: number | null;
       sourceType: string | null;
     }
@@ -211,6 +214,7 @@ function isFetchLogStillActive(
                f.enabled,
                ${columnOptions?.includeFetchFullText ? 'f.fetch_full_text' : '0'} AS fetch_full_text,
                ${columnOptions?.includeCssSelector ? 'f.css_selector' : "''"} AS css_selector,
+               ${columnOptions?.includeRemoveSelector ? 'f.remove_selector' : "''"} AS remove_selector,
                ${columnOptions?.includeUseProxy ? 'f.use_proxy' : '0'} AS use_proxy,
                ${columnOptions?.includeSourceType ? 'f.source_type' : "'rss'"} AS source_type,
                l.status AS log_status,
@@ -232,6 +236,7 @@ function isFetchLogStillActive(
         enabled: number | null;
         fetch_full_text: number | null;
         css_selector: string | null;
+        remove_selector: string | null;
         use_proxy: number | null;
         source_type: string | null;
         log_status: string | null;
@@ -257,6 +262,7 @@ function isFetchLogStillActive(
     active: true,
     fetchFullText: Boolean(row.fetch_full_text),
     cssSelector: row.css_selector ?? null,
+    removeSelector: row.remove_selector ?? null,
     useProxy: row.use_proxy ?? null,
     sourceType: row.source_type ?? null,
   };
@@ -1214,10 +1220,12 @@ export function commitFetchedFeedResult(options: {
   const crawlQueuedArticleIds = new Set<string>();
   const aiQueuedArticleIds = new Set<string>();
   const rankingArticleIds = new Set<string>();
+  const healedToFullArticleIds = new Set<string>();
   const queueAi = fetchResult.items.length > 0 && isAiProcessingConfigured();
   const supportsExternalUrl = hasArticleColumn('external_url');
   const supportsBodyOrigin = hasArticleColumn('body_origin');
   const supportsCssSelector = hasFeedColumn('css_selector');
+  const supportsRemoveSelector = hasFeedColumn('remove_selector');
   const supportsUseProxy = hasFeedColumn('use_proxy');
   const supportsSourceType = hasFeedColumn('source_type');
   const supportsCommentsUrl = hasArticleColumn('comments_url');
@@ -1230,6 +1238,7 @@ export function commitFetchedFeedResult(options: {
     let queueFullTextCrawl = false;
     let isRedditFeed = false;
     let crawlSettings = normalizeCrawlSettings({});
+    let feedRemoveSelector = '';
     if (options.logId) {
       const state = isFetchLogStillActive(
         db,
@@ -1239,6 +1248,7 @@ export function commitFetchedFeedResult(options: {
         {
           includeFetchFullText: supportsFetchFullText,
           includeCssSelector: supportsCssSelector,
+          includeRemoveSelector: supportsRemoveSelector,
           includeUseProxy: supportsUseProxy,
           includeSourceType: supportsSourceType,
         },
@@ -1262,6 +1272,7 @@ export function commitFetchedFeedResult(options: {
         cssSelector: state.cssSelector,
         useProxy: state.useProxy,
       });
+      feedRemoveSelector = (state.removeSelector || '').trim();
       queueFullTextCrawl = Boolean(
         fetchResult.items.length > 0 && state.fetchFullText,
       );
@@ -1271,6 +1282,7 @@ export function commitFetchedFeedResult(options: {
           `SELECT url, enabled,
                   ${supportsFetchFullText ? 'fetch_full_text' : '0 AS fetch_full_text'},
                   ${supportsCssSelector ? 'css_selector' : "'' AS css_selector"},
+                  ${supportsRemoveSelector ? 'remove_selector' : "'' AS remove_selector"},
                   ${supportsUseProxy ? 'use_proxy' : '0 AS use_proxy'},
                   ${supportsSourceType ? 'source_type' : "'rss' AS source_type"}
            FROM feeds WHERE id = ?`,
@@ -1281,6 +1293,7 @@ export function commitFetchedFeedResult(options: {
             enabled: number | null;
             fetch_full_text: number | null;
             css_selector: string | null;
+            remove_selector: string | null;
             use_proxy: number | null;
             source_type: string | null;
           }
@@ -1302,6 +1315,7 @@ export function commitFetchedFeedResult(options: {
         cssSelector: feedCrawlConfig.css_selector,
         useProxy: feedCrawlConfig.use_proxy,
       });
+      feedRemoveSelector = (feedCrawlConfig.remove_selector || '').trim();
       const liveFeed = feedCrawlConfig;
       if (
         options.expectedUrl !== undefined &&
@@ -1407,6 +1421,15 @@ export function commitFetchedFeedResult(options: {
          AND type IN ('article_crawl', 'ai_process', 'jev_process')
          AND json_valid(payload) = 1
          AND json_extract(payload, '$.articleId') = ?`,
+    );
+    const cancelNonForcedQueuedArticleCrawl = db.prepare(
+      `DELETE FROM jobs
+       WHERE status = 'queued'
+         AND type = 'article_crawl'
+         AND json_valid(payload) = 1
+         AND json_extract(payload, '$.articleId') = ?
+         AND COALESCE(json_extract(payload, '$.force'), 0) NOT IN (1, true)
+         AND COALESCE(json_extract(payload, '$.forceOverwrite'), 0) NOT IN (1, true)`,
     );
     const existingByUrl = new Map<string, ExistingArticle[]>();
     const existingByGuid = new Map<string, ExistingArticle>();
@@ -1671,6 +1694,18 @@ export function commitFetchedFeedResult(options: {
         !existing.rejected &&
         !existing.thumbs_down &&
         !existing.read
+      ) {
+        contentPreloadIds.add(existing.id);
+        continue;
+      }
+      if (
+        supportsBodyOrigin &&
+        !existing.read &&
+        !(existing.saved && (existing.has_content || existing.has_summary)) &&
+        existing.body_origin !== 'crawled' &&
+        existing.has_content &&
+        (!isArticleBodyOrigin(existing.body_origin) ||
+          existing.body_origin !== (prepared.item.bodyOrigin ?? ''))
       ) {
         contentPreloadIds.add(existing.id);
         continue;
@@ -2126,6 +2161,62 @@ export function commitFetchedFeedResult(options: {
         }
         needsUpdate = true;
         textOrMetaMutated = true;
+      } else if (
+        supportsBodyOrigin &&
+        !existing.read &&
+        !(existing.saved && (existing.has_content || existing.has_summary))
+      ) {
+        const alreadyUpdatedBodyOrigin =
+          articleUpdates.includes('body_origin = ?');
+        if (!alreadyUpdatedBodyOrigin) {
+          if (checkIsCrawledBody()) {
+            if (existing.body_origin !== 'crawled') {
+              articleUpdates.push('body_origin = ?');
+              params.push('crawled');
+              existing.body_origin = 'crawled';
+              needsUpdate = true;
+            }
+          } else if (
+            !isArticleBodyOrigin(existing.body_origin) ||
+            existing.body_origin !== (item.bodyOrigin ?? '')
+          ) {
+            const storedContent = existing.has_content
+              ? getStoredContent() || ''
+              : '';
+            const storedSummary = existing.summary || '';
+            const candidateRawContent = rawBodies
+              ? rawBodies.rawContent
+              : item.content || '';
+            const matchesPolledFeedBody =
+              !existing.has_content ||
+              (rawBodies ? rawBodies.rawContent === storedContent : false) ||
+              (item.content || '') === storedContent ||
+              (candidateRawContent.length > 0 &&
+                stripHtml(storedContent) === stripHtml(candidateRawContent));
+            const healedOrigin = normalizePersistedBodyOrigin(
+              matchesPolledFeedBody ? item.bodyOrigin : undefined,
+              storedSummary,
+              storedContent,
+            );
+            if (healedOrigin !== existing.body_origin) {
+              articleUpdates.push('body_origin = ?');
+              params.push(healedOrigin);
+              existing.body_origin = healedOrigin;
+              needsUpdate = true;
+              if (
+                healedOrigin === 'full' &&
+                !shouldCrawlArticleBody(
+                  'full',
+                  crawlSettings.cssSelector,
+                  feedRemoveSelector,
+                )
+              ) {
+                cancelNonForcedQueuedArticleCrawl.run(existing.id);
+                healedToFullArticleIds.add(existing.id);
+              }
+            }
+          }
+        }
       }
 
       if (needsUpdate) {
@@ -2160,7 +2251,13 @@ export function commitFetchedFeedResult(options: {
                   content: getStoredContent(),
                 });
           }
-          if (shouldCrawlArticleBody(origin, crawlSettings.cssSelector)) {
+          if (
+            shouldCrawlArticleBody(
+              origin,
+              crawlSettings.cssSelector,
+              feedRemoveSelector,
+            )
+          ) {
             crawlCandidateIds.push(existing.id);
           }
         }
@@ -2523,7 +2620,11 @@ export function commitFetchedFeedResult(options: {
         shouldCrawl:
           queueFullTextCrawl &&
           Boolean((item.externalUrl || normalizedUrl).trim()) &&
-          shouldCrawlArticleBody(bodyOrigin, crawlSettings.cssSelector),
+          shouldCrawlArticleBody(
+            bodyOrigin,
+            crawlSettings.cssSelector,
+            feedRemoveSelector,
+          ),
       });
       storedContentById.set(articleId, sanitizedContent);
 
@@ -2767,12 +2868,31 @@ export function commitFetchedFeedResult(options: {
   if (
     webhookDispatches.length > 0 ||
     articlesNew > 0 ||
-    jevArticleIds.length > 0
+    jevArticleIds.length > 0 ||
+    healedToFullArticleIds.size > 0
   ) {
     const postCommitFeed = db
       .prepare('SELECT enabled FROM feeds WHERE id = ?')
       .get(feedId) as { enabled: number | null } | undefined;
     if (postCommitFeed?.enabled) {
+      for (const healedId of healedToFullArticleIds) {
+        if (
+          !crawlQueuedArticleIds.has(healedId) &&
+          !aiQueuedArticleIds.has(healedId)
+        ) {
+          try {
+            queueFallbackScoringAfterTerminalCrawl(healedId, {
+              now: commitTimestamp,
+            });
+          } catch (err) {
+            recordAppError({
+              source: 'feed.ingester.healed_origin.enqueue',
+              error: err,
+              details: { articleId: healedId, feedId },
+            });
+          }
+        }
+      }
       for (const { articleId, payload: webhookPayload } of webhookDispatches) {
         void dispatchWebhookEvent({
           type: 'article.ingested',
