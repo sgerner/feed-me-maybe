@@ -1510,6 +1510,51 @@ function plainTextLength(html: string): number {
   return stripTags(html).replace(/\s+/g, ' ').trim().length;
 }
 
+function evaluateCssSelectorOnDocument(
+  document: ParsedDocument,
+  pageUrl: string,
+  normalizedCss: string,
+  originalUrl?: string,
+): { selectorMatches: number; content: string | null } | null {
+  try {
+    const matches = Array.from(document.querySelectorAll(normalizedCss));
+    if (matches.length === 0) {
+      return { selectorMatches: 0, content: null };
+    }
+
+    const topLevelMatches = filterTopLevelMatches(matches);
+    const matchCount = topLevelMatches.length;
+    const prunedFragments = topLevelMatches
+      .map((element) => serializePrunedSelectorMatch(element))
+      .filter(Boolean);
+    if (prunedFragments.length === 0) {
+      return { selectorMatches: matchCount, content: null };
+    }
+
+    const combinedHtml = prunedFragments.join('\n');
+    if (!combinedHtml.trim()) {
+      return { selectorMatches: matchCount, content: null };
+    }
+
+    const content = normalizeContent(combinedHtml, pageUrl, originalUrl);
+    if (
+      !content.trim() ||
+      plainTextLength(content) < MIN_CSS_SELECTOR_TEXT_LENGTH ||
+      isCloudflareChallenge(content) ||
+      isGarbageContent(content)
+    ) {
+      return { selectorMatches: matchCount, content: null };
+    }
+
+    return {
+      selectorMatches: matchCount,
+      content,
+    };
+  } catch {
+    return null;
+  }
+}
+
 function extractFromDocumentWithCssSelector(
   document: ParsedDocument,
   pageUrl: string,
@@ -1522,41 +1567,21 @@ function extractFromDocumentWithCssSelector(
     return null;
   }
 
-  try {
-    const matches = Array.from(
-      document.querySelectorAll(validation.normalized),
-    );
-    if (matches.length === 0) {
-      return null;
-    }
-
-    const topLevelMatches = filterTopLevelMatches(matches);
-    const combinedHtml = topLevelMatches
-      .map((element) => serializePrunedSelectorMatch(element))
-      .filter(Boolean)
-      .join('\n');
-    if (!combinedHtml.trim()) {
-      return null;
-    }
-
-    const content = normalizeContent(combinedHtml, pageUrl, originalUrl);
-    if (
-      !content.trim() ||
-      plainTextLength(content) < MIN_CSS_SELECTOR_TEXT_LENGTH ||
-      isCloudflareChallenge(content) ||
-      isGarbageContent(content)
-    ) {
-      return null;
-    }
-
-    return {
-      title: resolveTitle(),
-      content,
-      selectorMatched: true,
-    };
-  } catch {
+  const evaluated = evaluateCssSelectorOnDocument(
+    document,
+    pageUrl,
+    validation.normalized,
+    originalUrl,
+  );
+  if (!evaluated || !evaluated.content) {
     return null;
   }
+
+  return {
+    title: resolveTitle(),
+    content: evaluated.content,
+    selectorMatched: true,
+  };
 }
 
 function stripRemovedElements(
@@ -1684,26 +1709,16 @@ export function previewHtmlWithSelectors(
   let selectorContent: string | null = null;
 
   if (normalizedCss) {
-    try {
-      const matches = Array.from(document.querySelectorAll(normalizedCss));
-      const topLevelMatches = filterTopLevelMatches(matches);
-      selectorMatches = topLevelMatches.length;
-
-      if (topLevelMatches.length > 0) {
-        const combinedHtml = topLevelMatches
-          .map((element) => element.outerHTML || element.innerHTML || '')
-          .filter(Boolean)
-          .join('\n');
-        if (combinedHtml.trim()) {
-          const normalized = normalizeContent(combinedHtml, pageUrl);
-          if (normalized.trim() && !isGarbageContent(normalized)) {
-            selectorContent = normalized;
-          }
-        }
-      }
-    } catch {
+    const evaluated = evaluateCssSelectorOnDocument(
+      document,
+      pageUrl,
+      normalizedCss,
+    );
+    if (!evaluated) {
       return null;
     }
+    selectorMatches = evaluated.selectorMatches;
+    selectorContent = evaluated.content;
   }
 
   if (selectorContent !== null) {
@@ -1726,6 +1741,7 @@ export function previewHtmlWithSelectors(
   if (
     !readability ||
     !readability.content.trim() ||
+    isCloudflareChallenge(readability.content) ||
     isGarbageContent(readability.content)
   ) {
     return null;
@@ -2002,6 +2018,7 @@ function extractFromSnapshotPage(
   originalUrl?: string,
   useHtmlTitleFallback = true,
   cssSelector?: string | null,
+  removeSelector?: string | null,
 ): ArchivedArticle | null {
   if (isCloudflareChallenge(html)) return null;
   const domHtml = stripDoctypeDeclarations(html);
@@ -2018,6 +2035,10 @@ function extractFromSnapshotPage(
   } catch {
     document = null;
   }
+
+  const removedMatches = document
+    ? stripRemovedElements(document, removeSelector)
+    : 0;
 
   const trimmedSelector = cssSelector?.trim() || '';
   if (document && trimmedSelector) {
@@ -2052,9 +2073,19 @@ function extractFromSnapshotPage(
   }
 
   // Fallback to single-pass scan extraction reusing cleanedHtml and lowerHtml
+  const fallbackHtml =
+    removedMatches > 0 && document
+      ? stripHtmlComments(
+          document.documentElement?.outerHTML ??
+            document.body?.outerHTML ??
+            cleanedHtml,
+        )
+      : cleanedHtml;
+  const fallbackLower =
+    removedMatches > 0 && document ? toAsciiLowerCase(fallbackHtml) : lowerHtml;
   const fallback = extractWithFallbackFromLower(
-    cleanedHtml,
-    lowerHtml,
+    fallbackHtml,
+    fallbackLower,
     pageUrl,
     fallbackTitle,
     imageUrl,
@@ -2084,6 +2115,8 @@ async function tryArchiveMirror(
   fallbackTitle: string,
   deadline: AbortSignal,
   callbacks: MirrorProbeCallbacks,
+  cssSelector?: string | null,
+  removeSelector?: string | null,
 ): Promise<ArchivedArticle | null> {
   const searchUrl = `${mirror}/${originalUrl}`;
   const searchPage = await fetchPage(
@@ -2103,6 +2136,9 @@ async function tryArchiveMirror(
       searchPage.url,
       fallbackTitle,
       originalUrl,
+      true,
+      cssSelector,
+      removeSelector,
     );
     if (result) {
       callbacks.onFound(result);
@@ -2170,6 +2206,9 @@ async function tryArchiveMirror(
             snapshotPage.url,
             fallbackTitle,
             originalUrl,
+            true,
+            cssSelector,
+            removeSelector,
           );
           if (result) {
             foundArticle ??= result;
@@ -2201,6 +2240,8 @@ async function tryArchiveMirror(
 async function probeArchiveMirrors(
   originalUrl: string,
   fallbackTitle: string,
+  cssSelector?: string | null,
+  removeSelector?: string | null,
 ): Promise<ArchivedArticle | null> {
   const mirrorController = new AbortController();
   const mirrorDeadline = AbortSignal.any([
@@ -2240,6 +2281,8 @@ async function probeArchiveMirrors(
         fallbackTitle,
         mirrorDeadline,
         callbacks,
+        cssSelector,
+        removeSelector,
       );
     }
   });
@@ -2329,6 +2372,7 @@ export async function fetchArchivedArticle(
   fallbackTitle: string,
   proxyBaseUrl?: string,
   cssSelector?: string | null,
+  removeSelector?: string | null,
 ): Promise<ArchivedArticle | null> {
   try {
     // Validate before sending the URL to an archive mirror or extraction
@@ -2339,7 +2383,12 @@ export async function fetchArchivedArticle(
   }
 
   // 1. Probe archive mirrors concurrently with a bounded mirror deadline
-  const mirrorResult = await probeArchiveMirrors(originalUrl, fallbackTitle);
+  const mirrorResult = await probeArchiveMirrors(
+    originalUrl,
+    fallbackTitle,
+    cssSelector,
+    removeSelector,
+  );
   if (mirrorResult) {
     return mirrorResult;
   }
@@ -2360,6 +2409,7 @@ export async function fetchArchivedArticle(
       originalUrl,
       false,
       cssSelector,
+      removeSelector,
     );
   }
 

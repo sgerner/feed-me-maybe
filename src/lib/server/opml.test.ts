@@ -3735,4 +3735,119 @@ describe('parseOpml', () => {
     ).toBe(0);
     expect(wakePoller).not.toHaveBeenCalled();
   });
+
+  it('stamps prior legacy jobs, clears failed stub tombstones, and stamps all three settings without wildcards on combined OPML selector edits', () => {
+    const db = getDb();
+    const now = Date.now();
+    vi.mocked(wakePoller).mockClear();
+
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, category, enabled, use_proxy, fetch_full_text, css_selector, remove_selector, created_at, updated_at
+      ) VALUES ('opml-rm-feed', 'https://opml-selectors.example/rss.xml', 'OPML Selector Feed', 'Tech', 1, 0, 1, '.old-body', '', ?, ?)`,
+    ).run(now, now);
+
+    // Seed 26 unread crawled articles + 1 failed stub tombstone, with legacy unstamped completed jobs
+    for (let i = 1; i <= 26; i++) {
+      const ts = now - i * 1_000;
+      const artId = `opml-art-${String(i).padStart(2, '0')}`;
+      db.prepare(
+        `INSERT INTO articles (
+          id, feed_id, url, title, summary, content, body_origin, read, saved, published_at, fetched_at, created_at, updated_at
+        ) VALUES (?, 'opml-rm-feed', ?, ?, 'Teaser', '<p>Previously crawled article body with sponsor block.</p>', 'crawled', 0, 0, ?, ?, ?, ?)`,
+      ).run(
+        artId,
+        `https://opml-selectors.example/posts/${i}`,
+        `OPML Post ${i}`,
+        ts,
+        ts,
+        ts,
+        ts,
+      );
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, completed_at, created_at)
+         VALUES (?, 'article_crawl', 'completed', ?, '{"status":"upgraded","upgraded":true}', 1, 3, ?, ?)`,
+      ).run(
+        `opml-legacy-job-${i}`,
+        JSON.stringify({ articleId: artId, feedId: 'opml-rm-feed' }),
+        ts,
+        ts,
+      );
+    }
+
+    db.prepare(
+      `INSERT INTO articles (
+        id, feed_id, url, title, summary, content, body_origin, read, saved, published_at, fetched_at, created_at, updated_at
+      ) VALUES ('opml-stub-failed', 'opml-rm-feed', 'https://opml-selectors.example/posts/stub', 'Failed Stub', 'Stub', '<p>Stub</p>', 'summary', 0, 0, ?, ?, ?, ?)`,
+    ).run(now - 50_000, now - 50_000, now - 50_000, now - 50_000);
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, completed_at, created_at)
+       VALUES ('opml-stub-tombstone', 'article_crawl', 'failed', ?, '{"permanent":true,"retryable":false}', 'No content', 3, 3, ?, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'opml-stub-failed',
+        feedId: 'opml-rm-feed',
+      }),
+      now - 40_000,
+      now - 40_000,
+    );
+
+    const opmlXml = `<?xml version="1.0" encoding="UTF-8"?>
+      <opml version="2.0">
+        <body>
+          <outline text="Tech" title="Tech">
+            <outline type="rss" text="OPML Selector Feed" title="OPML Selector Feed"
+              xmlUrl="https://opml-selectors.example/rss.xml"
+              fmmFetchFullText="true"
+              fmmUseProxy="true"
+              fmmCssSelector="article.new-body"
+              fmmRemoveSelector=".sponsor-unit, aside.promo" />
+          </outline>
+        </body>
+      </opml>`;
+
+    const summary = importOpml(opmlXml);
+    expect(summary.errors).toEqual([]);
+    expect(summary.updated).toBe(1);
+    expect(wakePoller).toHaveBeenCalled();
+
+    // Failed stub tombstone was cleared
+    expect(
+      db.prepare("SELECT id FROM jobs WHERE id = 'opml-stub-tombstone'").get(),
+    ).toBeUndefined();
+
+    // Rank 26 settled job was stamped with previous settings (.old-body, '', false)
+    const rank26Job = db
+      .prepare(
+        "SELECT status, payload FROM jobs WHERE id = 'opml-legacy-job-26'",
+      )
+      .get() as { status: string; payload: string };
+    expect(rank26Job.status).toBe('completed');
+    expect(JSON.parse(rank26Job.payload)).toEqual({
+      articleId: 'opml-art-26',
+      feedId: 'opml-rm-feed',
+      cssSelector: '.old-body',
+      removeSelector: '',
+      useProxy: false,
+    });
+
+    // Ranks 1..25 queued forceOverwrite jobs carry all three new settings with zero wildcards
+    const queuedPayloads = db
+      .prepare(
+        "SELECT payload FROM jobs WHERE type = 'article_crawl' AND status = 'queued' AND json_extract(payload, '$.feedId') = 'opml-rm-feed'",
+      )
+      .pluck()
+      .all() as string[];
+    expect(queuedPayloads).toHaveLength(25);
+    for (const raw of queuedPayloads) {
+      expect(JSON.parse(raw)).toEqual({
+        articleId: expect.stringMatching(/^opml-art-(0[1-9]|1\d|2[0-5])$/),
+        feedId: 'opml-rm-feed',
+        cssSelector: 'article.new-body',
+        removeSelector: '.sponsor-unit, aside.promo',
+        useProxy: true,
+        forceOverwrite: true,
+      });
+    }
+  });
 });

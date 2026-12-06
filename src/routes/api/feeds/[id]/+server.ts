@@ -1131,6 +1131,30 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
           }
         }
 
+        if (
+          !disabledNow &&
+          !fullTextDisabledNow &&
+          (cssSelectorChanged ||
+            removeSelectorChanged ||
+            useProxyChanged ||
+            authOrHeadersChanged ||
+            recoveredUnreadableSuspension)
+        ) {
+          stampLegacyCrawlJobSettingsForFeed(
+            params.id,
+            {
+              cssSelector: existing.css_selector,
+              removeSelector: existing.remove_selector,
+              useProxy: existing.use_proxy,
+              authUsername: existing.auth_username,
+              authPassword: existing.auth_password,
+              cookieHeader: existing.cookie_header,
+              pollSuspendedReason: existing.poll_suspended_reason,
+            },
+            db,
+          );
+        }
+
         if (!disabledNow && shouldClearCrawlTombstonesForAuth) {
           clearFailedArticleCrawlTombstonesForFeed(params.id, {
             now,
@@ -1194,6 +1218,14 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
             });
           }
           if (shouldForceOverwriteBackfill) {
+            clearFailedArticleCrawlTombstonesForFeed(params.id, {
+              now,
+              force: reloadArticles,
+              preserveCompleted: Boolean(
+                authOrHeadersChanged || recoveredUnreadableSuspension,
+              ),
+              db,
+            });
             queuedCrawls = enqueueFeedCrawlBackfill(params.id, { now });
           } else if (
             nextEnabled &&
@@ -1205,30 +1237,12 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
               recoveredUnreadableSuspension ||
               shouldClearCrawlTombstonesForAuth)
           ) {
-            if (
-              cssSelectorChanged ||
-              useProxyChanged ||
-              authOrHeadersChanged ||
-              recoveredUnreadableSuspension
-            ) {
-              stampLegacyCrawlJobSettingsForFeed(
-                params.id,
-                {
-                  cssSelector: existing.css_selector,
-                  useProxy: existing.use_proxy,
-                  authUsername: existing.auth_username,
-                  authPassword: existing.auth_password,
-                  cookieHeader: existing.cookie_header,
-                  pollSuspendedReason: existing.poll_suspended_reason,
-                },
-                db,
-              );
-            }
             const unreadQueued = enqueueUnreadStubCrawlsForFeed(params.id, {
               now,
               clearTombstones: Boolean(
                 fullTextEnabledNow ||
                 cssSelectorChanged ||
+                useProxyChanged ||
                 authOrHeadersChanged ||
                 recoveredUnreadableSuspension ||
                 shouldClearCrawlTombstonesForAuth,
@@ -1271,6 +1285,14 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
       });
     }
     if (shouldForceOverwriteBackfill && urlChanged) {
+      clearFailedArticleCrawlTombstonesForFeed(params.id, {
+        now,
+        force: reloadArticles,
+        preserveCompleted: Boolean(
+          authOrHeadersChanged || recoveredUnreadableSuspension,
+        ),
+        db,
+      });
       queuedCrawls = enqueueFeedCrawlBackfill(params.id, { now });
     } else if (
       urlChanged &&
@@ -1286,6 +1308,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         clearTombstones: Boolean(
           fullTextEnabledNow ||
           cssSelectorChanged ||
+          useProxyChanged ||
           shouldClearCrawlTombstonesForAuth,
         ),
         reextractCrawledWithSelector: Boolean(
@@ -1321,7 +1344,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
       resumedSuspended ||
       fullTextEnabledNow ||
       fullTextDisabledNow ||
-      (nextFetchFullText && cssSelectorChanged) ||
+      (nextFetchFullText && (cssSelectorChanged || removeSelectorChanged)) ||
       shouldForceOverwriteBackfill ||
       queuedCrawls > 0) &&
     nextEnabled

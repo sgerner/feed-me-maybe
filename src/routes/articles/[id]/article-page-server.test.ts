@@ -639,4 +639,163 @@ describe('/articles/[id]/+page.server load', () => {
       else process.env.PROXY_BASE_URL = originalProxy;
     }
   });
+
+  it('replaces bloated full-HTML feed clutter in mode=app with force: true, re-crawls stale removeSelector crawled items with forceOverwrite, and threads removeSelector in mode=archive', async () => {
+    const archiveMod = await import('#lib/server/archive.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { load } = await import('./+page.server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, enabled, fetch_full_text, css_selector, remove_selector, open_mode, created_at, updated_at
+      ) VALUES ('feed-reader-rm', 'https://reader-rm.example/rss', 'Reader Remove Feed', 1, 1, '', '.feed-clutter, .inline-ad', 'app', ?, ?)`,
+    ).run(now, now);
+
+    // 1. Full-HTML article with bloated feed-only clutter (longer than clean publisher body)
+    const bloatedFeedHtml = `<p>${'Clean story lead paragraph from RSS feed. '.repeat(6)}</p><div class="feed-clutter"><p>${'Bloated RSS sponsor footer text that makes the stored feed body much longer than the clean publisher article. '.repeat(8)}</p></div>`;
+    db.prepare(
+      `INSERT INTO articles (
+        id, feed_id, url, title, summary, content, body_origin, read, saved, fetched_at, created_at, updated_at
+      ) VALUES ('art-app-full-rm', 'feed-reader-rm', 'https://reader-rm.example/full-1', 'Full Cluttered Story', 'Short summary.', ?, 'full', 0, 0, ?, ?, ?)`,
+    ).run(bloatedFeedHtml, now, now, now);
+
+    const cleanPublisherBody = `<p>${'Clean publisher article prose without any RSS sponsor footer clutter. '.repeat(4)}</p>`;
+    const publisherSpy = vi
+      .spyOn(archiveMod, 'fetchPublisherArticle')
+      .mockResolvedValueOnce({
+        title: 'Full Cluttered Story',
+        content: cleanPublisherBody,
+        removedSelectorMatched: true,
+      });
+
+    const archiveSpy = vi.spyOn(archiveMod, 'fetchArchivedArticle');
+
+    try {
+      const openedFull = (await load({
+        params: { id: 'art-app-full-rm' },
+        locals: { sessionId: 'sess-1' },
+        url: new URL('http://localhost/articles/art-app-full-rm?mode=app'),
+      } as never)) as {
+        article: { content: string; body_origin: string };
+        crawlStatus: string;
+      };
+      expect(openedFull.crawlStatus).toBe('idle');
+      expect(openedFull.article.body_origin).toBe('crawled');
+      expect(openedFull.article.content).toContain(
+        'Clean publisher article prose',
+      );
+      expect(openedFull.article.content).not.toContain(
+        'Bloated RSS sponsor footer',
+      );
+      expect(publisherSpy).toHaveBeenCalledWith(
+        'https://reader-rm.example/full-1',
+        undefined,
+        undefined,
+        '.feed-clutter, .inline-ad',
+      );
+
+      const settledPayload = db
+        .prepare(
+          "SELECT payload FROM jobs WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = 'art-app-full-rm'",
+        )
+        .pluck()
+        .get() as string;
+      expect(JSON.parse(settledPayload)).toMatchObject({
+        articleId: 'art-app-full-rm',
+        feedId: 'feed-reader-rm',
+        cssSelector: '',
+        removeSelector: '.feed-clutter, .inline-ad',
+        useProxy: false,
+      });
+
+      // 2. Crawled article whose settled job was recorded with old removeSelector ('') re-crawls with forceOverwrite: true on mode=app open
+      db.prepare(
+        `INSERT INTO articles (
+          id, feed_id, url, title, summary, content, body_origin, read, saved, fetched_at, created_at, updated_at
+        ) VALUES ('art-app-stale-crawled', 'feed-reader-rm', 'https://reader-rm.example/crawled-2', 'Stale Crawled Story', 'Short summary.', ?, 'crawled', 0, 0, ?, ?, ?)`,
+      ).run(bloatedFeedHtml, now, now, now);
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, completed_at, created_at)
+         VALUES ('job-stale-rm', 'article_crawl', 'completed', ?, '{"status":"upgraded","upgraded":true}', 1, 3, ?, ?)`,
+      ).run(
+        JSON.stringify({
+          articleId: 'art-app-stale-crawled',
+          feedId: 'feed-reader-rm',
+          cssSelector: '',
+          removeSelector: '',
+          useProxy: false,
+        }),
+        now,
+        now,
+      );
+
+      publisherSpy.mockResolvedValueOnce({
+        title: 'Stale Crawled Story',
+        content: cleanPublisherBody,
+        removedSelectorMatched: false,
+      });
+
+      const openedStale = (await load({
+        params: { id: 'art-app-stale-crawled' },
+        locals: { sessionId: 'sess-1' },
+        url: new URL(
+          'http://localhost/articles/art-app-stale-crawled?mode=app',
+        ),
+      } as never)) as {
+        article: { content: string };
+        crawlStatus: string;
+      };
+      expect(openedStale.crawlStatus).toBe('idle');
+      expect(openedStale.article.content).toContain(
+        'Clean publisher article prose',
+      );
+      expect(openedStale.article.content).not.toContain(
+        'Bloated RSS sponsor footer',
+      );
+
+      // 3. Opening an article in mode=archive threads removeSelector to fetchArchivedArticle and saves shorter clean stripped HTML
+      db.prepare(
+        `INSERT INTO articles (
+          id, feed_id, url, title, summary, content, body_origin, read, saved, fetched_at, created_at, updated_at
+        ) VALUES ('art-archive-rm', 'feed-reader-rm', 'https://reader-rm.example/arch-3', 'Archive Cluttered Story', 'Short summary.', ?, 'full', 0, 0, ?, ?, ?)`,
+      ).run(bloatedFeedHtml, now, now, now);
+
+      archiveSpy.mockResolvedValueOnce({
+        title: 'Archive Cluttered Story',
+        content: cleanPublisherBody,
+        archiveUrl: 'https://archive.is/snap-clean-3',
+      });
+
+      const openedArchive = (await load({
+        params: { id: 'art-archive-rm' },
+        locals: { sessionId: 'sess-1' },
+        url: new URL('http://localhost/articles/art-archive-rm?mode=archive'),
+      } as never)) as {
+        article: { content: string; archive_url: string };
+        archiveFailed: boolean;
+      };
+      expect(archiveSpy).toHaveBeenCalledWith(
+        'https://reader-rm.example/arch-3',
+        'Archive Cluttered Story',
+        undefined,
+        undefined,
+        '.feed-clutter, .inline-ad',
+      );
+      expect(openedArchive.archiveFailed).toBe(false);
+      expect(openedArchive.article.archive_url).toBe(
+        'https://archive.is/snap-clean-3',
+      );
+      expect(openedArchive.article.content).toContain(
+        'Clean publisher article prose',
+      );
+      expect(openedArchive.article.content).not.toContain(
+        'Bloated RSS sponsor footer',
+      );
+    } finally {
+      publisherSpy.mockRestore();
+      archiveSpy.mockRestore();
+    }
+  });
 });
