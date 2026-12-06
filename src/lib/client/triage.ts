@@ -586,6 +586,29 @@ export async function executeArticleTriage(options: {
       }),
     });
   } catch (error) {
+    const isNetworkFailure =
+      error instanceof TypeError ||
+      (typeof DOMException !== 'undefined' &&
+        error instanceof DOMException &&
+        error.name === 'TimeoutError');
+    if (isNetworkFailure) {
+      if (finishOnlineSave) {
+        finishOnlineSave({ committed: false });
+      }
+      if (cacheSnapshot && snapshotPersistedViaCacheArticles) {
+        await cacheArticles(scope, [cacheSnapshot]).catch(() => undefined);
+      }
+      await enqueueOfflineMutation(scope, {
+        articleId,
+        type: offlineType,
+        ...(cacheSnapshot && !snapshotPersistedViaCacheArticles
+          ? { articleSnapshot: cacheSnapshot }
+          : {}),
+        ...(sendVisibility ? { visibleArticleIds } : {}),
+      });
+      addToast('Action queued — will sync when you’re online', 'info');
+      return { mode: 'offline' };
+    }
     if (finishOnlineSave) {
       finishOnlineSave({ committed: false });
       void applyMutationToCachedArticle(scope, articleId, 'unsave').catch(

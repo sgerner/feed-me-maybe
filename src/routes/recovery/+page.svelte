@@ -543,7 +543,14 @@
     }
 
     try {
-      if (navigator.onLine === false && !append) {
+      if (
+        (navigator.onLine === false ||
+          Boolean(
+            (pageStore.data as { offlineFallback?: boolean } | null | undefined)
+              ?.offlineFallback,
+          )) &&
+        !append
+      ) {
         if (await loadCachedRecoveryFallback()) return;
       }
       const params = new SvelteURLSearchParams({
@@ -1290,7 +1297,13 @@
   });
 
   function tryRestoreRecoveryFromSnapshot(): boolean {
-    if (typeof window === 'undefined') {
+    if (
+      typeof window === 'undefined' ||
+      Boolean(
+        (pageStore.data as { offlineFallback?: boolean } | null | undefined)
+          ?.offlineFallback,
+      )
+    ) {
       return false;
     }
     const urlOrigin = validateStreamOrigin(

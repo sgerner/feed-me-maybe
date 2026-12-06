@@ -1930,6 +1930,17 @@ export async function getCachedArticles(
     : articles.slice(0, Math.max(0, options.limit));
 }
 
+export async function getCachedArticleById(
+  userScope: string,
+  articleId: string,
+): Promise<CachedArticle | null> {
+  const normalizedId = articleId.trim();
+  if (!normalizedId) return null;
+  const scope = normalizeOfflineScope(userScope);
+  const articles = await getScopedArticles(scope);
+  return articles.find((article) => article.id === normalizedId) ?? null;
+}
+
 export async function getCachedSavedArticles(
   userScope: string,
   limit?: number,
