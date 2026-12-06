@@ -8,6 +8,7 @@
   import PaginationControl from '#lib/components/PaginationControl.svelte';
   import StreamHeader from '#lib/components/StreamHeader.svelte';
   import FeedToolbar from '#lib/components/FeedToolbar.svelte';
+  import SpinnerButton from '#lib/components/SpinnerButton.svelte';
   import ToggleButton from '#lib/components/ToggleButton.svelte';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import {
@@ -245,7 +246,11 @@
   let editingSavedSearchId = $state<string | null>(null);
   let editingSavedSearchName = $state('');
   let searchInputEl = $state<HTMLInputElement | null>(null);
+  let searchSubmitButtonEl = $state<HTMLButtonElement | null>(null);
+  let matchingFeedsEl = $state<HTMLDivElement | null>(null);
+  let retrySearchButtonEl = $state<HTMLButtonElement | null>(null);
   let inputFocused = $state(false);
+  let suggestionsDismissed = $state(false);
   let cursorIndex = $state(0);
   let activeSuggestionIndex = $state(-1);
   let saveSearchToggleEl = $state<HTMLButtonElement | null>(null);
@@ -343,7 +348,7 @@
       : [],
   );
   const showOperatorSuggestions = $derived(
-    inputFocused && operatorSuggestions.length > 0,
+    inputFocused && !suggestionsDismissed && operatorSuggestions.length > 0,
   );
 
   onMount(() => {
@@ -709,9 +714,14 @@
     query = applied.query;
     cursorIndex = applied.nextCursor;
     activeSuggestionIndex = -1;
+    suggestionsDismissed = suggestion.complete;
     void tick().then(() => {
       if (searchInputEl) {
-        searchInputEl.focus();
+        if (document.activeElement !== searchInputEl) {
+          const dismissed = suggestionsDismissed;
+          searchInputEl.focus();
+          suggestionsDismissed = dismissed;
+        }
         searchInputEl.setSelectionRange(applied.nextCursor, applied.nextCursor);
       }
     });
@@ -722,15 +732,16 @@
   }
 
   function handleQueryInputKeydown(event: KeyboardEvent) {
-    if (!showOperatorSuggestions) return;
-    if (event.key === 'ArrowDown') {
+    if (event.key === 'ArrowDown' && operatorSuggestions.length > 0) {
       event.preventDefault();
+      suggestionsDismissed = false;
       activeSuggestionIndex =
         (activeSuggestionIndex + 1) % operatorSuggestions.length;
       return;
     }
-    if (event.key === 'ArrowUp') {
+    if (event.key === 'ArrowUp' && operatorSuggestions.length > 0) {
       event.preventDefault();
+      suggestionsDismissed = false;
       activeSuggestionIndex =
         activeSuggestionIndex <= 0
           ? operatorSuggestions.length - 1
@@ -739,6 +750,7 @@
     }
     if (
       event.key === 'Enter' &&
+      showOperatorSuggestions &&
       activeSuggestionIndex >= 0 &&
       operatorSuggestions[activeSuggestionIndex]
     ) {
@@ -746,9 +758,9 @@
       selectOperatorSuggestion(operatorSuggestions[activeSuggestionIndex]);
       return;
     }
-    if (event.key === 'Escape') {
+    if (event.key === 'Escape' && showOperatorSuggestions) {
       event.preventDefault();
-      inputFocused = false;
+      suggestionsDismissed = true;
       activeSuggestionIndex = -1;
     }
   }
@@ -825,11 +837,11 @@
     requestedSort: SearchSort;
     updateUrl: boolean;
     params: SvelteURLSearchParams;
-  }): Promise<void> {
+  }): Promise<boolean> {
     const { sequence, searchQuery, requestedSort, updateUrl, params } = options;
     try {
       const cached = await getCachedArticles(offlineScope()).catch(() => []);
-      if (sequence !== searchSequence) return;
+      if (sequence !== searchSequence) return false;
       const result = searchCachedArticles(cached, {
         query: searchQuery,
         sort: requestedSort,
@@ -849,6 +861,8 @@
       offlineResults = true;
       showFilters = true;
       errorMessage = '';
+      searchController = null;
+      loading = false;
       params.set('sort', result.sort);
       statusAnnouncement = result.articles.length
         ? `Showing ${result.total} ${result.total === 1 ? 'cached match' : 'cached matches'} from your offline reading shelf.`
@@ -856,8 +870,9 @@
       if (updateUrl) {
         await syncSearchUrl(params);
       }
+      return sequence === searchSequence;
     } catch (offlineError) {
-      if (sequence !== searchSequence) return;
+      if (sequence !== searchSequence) return false;
       offlineResults = false;
       articles = [];
       baseTotal = 0;
@@ -871,13 +886,14 @@
         errorMessage = 'Offline search is unavailable right now.';
         statusAnnouncement = errorMessage;
       }
+      return true;
     }
   }
 
   async function runSearch(
     updateUrl = true,
-    options: { allowIncompleteStrip?: boolean } = {},
-  ) {
+    options: { allowIncompleteStrip?: boolean; preserveError?: boolean } = {},
+  ): Promise<boolean> {
     const sequence = ++searchSequence;
     searchController?.abort();
     loadMoreController?.abort();
@@ -886,7 +902,9 @@
     const controller = new AbortController();
     searchController = controller;
     loading = true;
-    errorMessage = '';
+    if (!options.preserveError) {
+      errorMessage = '';
+    }
     statusAnnouncement = 'Searching your library.';
 
     const searchQuery = buildSearchQuery(Boolean(options.allowIncompleteStrip));
@@ -901,14 +919,13 @@
     let httpErrorMessage: string | null = null;
     try {
       if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-        await runOfflineCachedSearch({
+        return await runOfflineCachedSearch({
           sequence,
           searchQuery,
           requestedSort,
           updateUrl,
           params,
         });
-        return;
       }
       const response = await fetch(`/api/search?${params.toString()}`, {
         headers: { Accept: 'application/json' },
@@ -926,7 +943,7 @@
       }
 
       const payload = (await response.json()) as SearchResponse;
-      if (sequence !== searchSequence) return;
+      if (sequence !== searchSequence) return false;
       sort =
         payload.sort === 'recent' || payload.sort === 'relevance'
           ? payload.sort
@@ -945,6 +962,9 @@
       searched = true;
       offlineResults = false;
       showFilters = true;
+      errorMessage = '';
+      searchController = null;
+      loading = false;
       params.set('sort', sort);
       statusAnnouncement = `${incomingTotal} ${incomingTotal === 1 ? 'match' : 'matches'} found.`;
       lastKnownScrollTop = 0;
@@ -954,24 +974,27 @@
       if (updateUrl) {
         await syncSearchUrl(params);
       }
+      return sequence === searchSequence;
     } catch {
-      if (controller.signal.aborted || sequence !== searchSequence) return;
+      if (controller.signal.aborted || sequence !== searchSequence) {
+        return false;
+      }
       if (httpErrorMessage === null) {
-        await runOfflineCachedSearch({
+        return await runOfflineCachedSearch({
           sequence,
           searchQuery,
           requestedSort,
           updateUrl,
           params,
         });
-      } else {
-        offlineResults = false;
-        errorMessage = httpErrorMessage;
-        articles = [];
-        baseTotal = 0;
-        snapshotCountDelta = 0;
-        statusAnnouncement = '';
       }
+      offlineResults = false;
+      errorMessage = httpErrorMessage;
+      articles = [];
+      baseTotal = 0;
+      snapshotCountDelta = 0;
+      statusAnnouncement = '';
+      return true;
     } finally {
       if (sequence === searchSequence) {
         searchController = null;
@@ -1408,6 +1431,7 @@
       return;
     }
     inputFocused = true;
+    suggestionsDismissed = false;
     void tick().then(() => {
       if (searchInputEl) {
         searchInputEl.focus();
@@ -1416,14 +1440,15 @@
     });
   }
 
-  function applyFeedFilter(nextFeed: string) {
+  function applyFeedFilter(nextFeed: string): Promise<boolean> {
     query = setQueryFeedFilter(query, nextFeed);
     cursorIndex = query.length;
     showFilters = true;
     if (buildSearchQuery(true) || searched) {
       resetSearchScrollAndSnapshot();
-      void runSearch(true, { allowIncompleteStrip: true });
+      return runSearch(true, { allowIncompleteStrip: true });
     }
+    return Promise.resolve(false);
   }
 
   function applyCategoryFilter(nextCategory: string) {
@@ -1447,18 +1472,88 @@
     }
   }
 
-  function toggleSourceFeed(feedTitle: string) {
+  async function toggleSourceFeed(
+    feedId: string,
+    feedTitle: string,
+    trigger?: HTMLElement | null,
+  ) {
+    const focusGuard = createFocusGuard(
+      trigger ?? (() => findElementById(`search-source-filter-${feedId}`)),
+    );
     const isSame =
       activeFeed.trim().toLowerCase() === feedTitle.trim().toLowerCase();
-    applyFeedFilter(isSame ? '' : feedTitle);
+    const settled = await applyFeedFilter(isSame ? '' : feedTitle);
+    if (!settled) return;
+    await tick();
+    focusGuard.restore([
+      () => findElementById(`search-source-filter-${feedId}`),
+      () => matchingFeedsEl?.querySelector<HTMLElement>('button') ?? null,
+      () => retrySearchButtonEl ?? findElementById('search-retry-button'),
+      () => (articles[0] ? findArticleCardAnchor(articles[0].id) : null),
+      () => searchInputEl ?? findElementById('search-query'),
+    ]);
   }
 
-  function excludeSourceFeed(feedTitle: string) {
+  async function excludeSourceFeed(
+    feedId: string,
+    feedTitle: string,
+    trigger?: HTMLElement | null,
+  ) {
+    const focusGuard = createFocusGuard(
+      trigger ?? (() => findElementById(`search-source-exclude-${feedId}`)),
+    );
     query = toggleQueryFeedExclusion(query, feedTitle);
     cursorIndex = query.length;
     showFilters = true;
     resetSearchScrollAndSnapshot();
-    void runSearch(true, { allowIncompleteStrip: true });
+    const settled = await runSearch(true, { allowIncompleteStrip: true });
+    if (!settled) return;
+    await tick();
+    focusGuard.restore([
+      () => findElementById(`search-source-exclude-${feedId}`),
+      () => findElementById(`search-source-filter-${feedId}`),
+      () => matchingFeedsEl?.querySelector<HTMLElement>('button') ?? null,
+      () => retrySearchButtonEl ?? findElementById('search-retry-button'),
+      () => (articles[0] ? findArticleCardAnchor(articles[0].id) : null),
+      () => searchInputEl ?? findElementById('search-query'),
+    ]);
+  }
+
+  async function retrySearch(trigger?: HTMLElement | null) {
+    const focusGuard = createFocusGuard(
+      trigger ??
+        (() => retrySearchButtonEl ?? findElementById('search-retry-button')),
+    );
+    resetSearchScrollAndSnapshot();
+    const settled = await runSearch(true, { preserveError: true });
+    if (!settled) return;
+    await tick();
+    focusGuard.restore([
+      () => retrySearchButtonEl ?? findElementById('search-retry-button'),
+      () => (articles[0] ? findArticleCardAnchor(articles[0].id) : null),
+      () => matchingFeedsEl?.querySelector<HTMLElement>('button') ?? null,
+      () => searchInputEl ?? findElementById('search-query'),
+    ]);
+  }
+
+  async function submitSearchForm() {
+    if (loading) return;
+    suggestionsDismissed = true;
+    activeSuggestionIndex = -1;
+    const activeEl =
+      typeof document !== 'undefined' ? document.activeElement : null;
+    const origin =
+      activeEl && activeEl === searchSubmitButtonEl
+        ? searchSubmitButtonEl
+        : activeEl && activeEl === searchInputEl
+          ? searchInputEl
+          : null;
+    const focusGuard = origin ? createFocusGuard(origin) : null;
+    resetSearchScrollAndSnapshot();
+    const settled = await runSearch();
+    if (!settled || !focusGuard) return;
+    await tick();
+    focusGuard.retain([() => searchInputEl ?? findElementById('search-query')]);
   }
 
   function isSourceExcluded(feedTitle: string): boolean {
@@ -1574,6 +1669,8 @@
       loadingMore = false;
       query = '';
       cursorIndex = 0;
+      suggestionsDismissed = false;
+      activeSuggestionIndex = -1;
       preferredSort = urlSort;
       sort = urlSort;
       activeSearchQuery = '';
@@ -1805,9 +1902,7 @@
     class="mb-5"
     onsubmit={(event) => {
       event.preventDefault();
-      inputFocused = false;
-      resetSearchScrollAndSnapshot();
-      void runSearch();
+      void submitSearchForm();
     }}
   >
     <div class="relative block">
@@ -1827,13 +1922,14 @@
       <input
         id="search-query"
         bind:this={searchInputEl}
-        class="input glass-input h-14 w-full pl-12 pr-28 text-base md:text-lg"
+        class="input glass-input h-14 w-full pl-12 pr-36 text-base md:text-lg"
         type="search"
         bind:value={query}
         placeholder="Search stories, title:, -author:, domain:, after:7d…"
         autocomplete="off"
         role="combobox"
         aria-autocomplete="list"
+        aria-haspopup="listbox"
         aria-expanded={showOperatorSuggestions}
         aria-controls="search-operator-suggestions"
         aria-activedescendant={showOperatorSuggestions &&
@@ -1842,14 +1938,23 @@
           : undefined}
         onfocus={() => {
           inputFocused = true;
+          suggestionsDismissed = false;
           syncInputCursor();
         }}
         onblur={() => {
           inputFocused = false;
           activeSuggestionIndex = -1;
         }}
-        oninput={syncInputCursor}
-        onclick={syncInputCursor}
+        oninput={() => {
+          inputFocused = true;
+          suggestionsDismissed = false;
+          syncInputCursor();
+        }}
+        onclick={() => {
+          inputFocused = true;
+          suggestionsDismissed = false;
+          syncInputCursor();
+        }}
         onkeyup={(event) => {
           if (
             event.key !== 'ArrowDown' &&
@@ -1862,48 +1967,62 @@
         }}
         onkeydown={handleQueryInputKeydown}
       />
-      <button
-        class="btn preset-filled-primary-500 absolute right-2 top-2 h-10"
+      <SpinnerButton
+        id="search-submit-button"
+        bind:buttonEl={searchSubmitButtonEl}
+        class="absolute right-1.5 top-1.5"
         type="submit"
-        disabled={loading}
-      >
-        {loading ? 'Searching…' : 'Search'}
-      </button>
+        busy={loading}
+        label="Search"
+        busyLabel="Searching…"
+      />
     </div>
-    {#if showOperatorSuggestions}
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <div
+      class="mt-2 rounded-sm border border-white/10 bg-surface-900/80 p-2 backdrop-blur-md {showOperatorSuggestions
+        ? 'flex flex-wrap items-start gap-1.5'
+        : 'hidden'}"
+      hidden={!showOperatorSuggestions}
+      onmousedown={(event) => event.preventDefault()}
+    >
+      <span
+        class="shrink-0 px-1.5 py-1.5 text-[11px] font-semibold leading-none text-surface-400"
+      >
+        Operators:
+      </span>
       <div
         id="search-operator-suggestions"
         role="listbox"
         aria-label="Search operator suggestions"
-        class="mt-2 flex flex-wrap items-center gap-1.5 rounded-sm border border-white/10 bg-surface-900/80 p-2 backdrop-blur-md"
+        class="flex min-w-0 flex-1 flex-wrap items-center gap-1.5"
       >
-        <span class="px-1.5 text-[11px] font-semibold text-surface-400">
-          Operators:
-        </span>
-        {#each operatorSuggestions as suggestion, idx (suggestion.label)}
-          <button
-            id="search-suggestion-{idx}"
-            type="button"
-            role="option"
-            aria-selected={activeSuggestionIndex === idx}
-            title={suggestion.description}
-            class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs transition {activeSuggestionIndex ===
-            idx
-              ? 'border-primary-400/50 bg-primary-500/20 text-primary-100'
-              : 'border-white/10 bg-white/5 text-surface-200 hover:border-primary-400/40 hover:bg-primary-500/15'}"
-            onmousedown={(event) => event.preventDefault()}
-            onclick={() => selectOperatorSuggestion(suggestion)}
-          >
-            <code class="font-mono text-[11px] text-primary-300">
-              {suggestion.label}
-            </code>
-            <span class="hidden text-[11px] text-surface-400 sm:inline">
-              {suggestion.description}
-            </span>
-          </button>
-        {/each}
+        {#if showOperatorSuggestions}
+          {#each operatorSuggestions as suggestion, idx (suggestion.label)}
+            <button
+              id="search-suggestion-{idx}"
+              type="button"
+              role="option"
+              tabindex="-1"
+              aria-selected={activeSuggestionIndex === idx}
+              title={suggestion.description}
+              class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs transition {activeSuggestionIndex ===
+              idx
+                ? 'border-primary-400/50 bg-primary-500/20 text-primary-100'
+                : 'border-white/10 bg-white/5 text-surface-200 hover:border-primary-400/40 hover:bg-primary-500/15'}"
+              onmousedown={(event) => event.preventDefault()}
+              onclick={() => selectOperatorSuggestion(suggestion)}
+            >
+              <code class="font-mono text-[11px] text-primary-300">
+                {suggestion.label}
+              </code>
+              <span class="hidden text-[11px] text-surface-400 sm:inline">
+                {suggestion.description}
+              </span>
+            </button>
+          {/each}
+        {/if}
       </div>
-    {/if}
+    </div>
   </form>
 
   <FeedToolbar>
@@ -2454,21 +2573,74 @@
     </div>
   {/if}
 
+  {#if searched && !errorMessage && matchedFeeds.length > 0}
+    <div
+      bind:this={matchingFeedsEl}
+      class="mb-4 flex flex-wrap items-center gap-2 text-xs text-surface-300"
+      role="group"
+      aria-label="Matching feeds"
+    >
+      <span class="font-semibold text-surface-200">Sources:</span>
+      {#each matchedFeeds as feed (feed.id)}
+        {@const isFilteredToFeed =
+          activeFeed.trim().toLowerCase() === feed.title.trim().toLowerCase()}
+        {@const isExcludedFeed = isSourceExcluded(feed.title)}
+        <span
+          class="inline-flex items-center overflow-hidden rounded-full border transition {isFilteredToFeed
+            ? 'border-primary-400/50 bg-primary-500/20 text-primary-100'
+            : isExcludedFeed
+              ? 'border-error-400/40 bg-error-500/15 text-error-200'
+              : 'border-white/10 bg-white/5 text-primary-200'}"
+        >
+          <ToggleButton
+            id="search-source-filter-{feed.id}"
+            class="px-3 py-1 text-xs font-medium transition hover:bg-primary-500/15"
+            pressed={isFilteredToFeed}
+            busy={loading}
+            label={feed.title}
+            contextKey={feed.id}
+            title={isFilteredToFeed
+              ? `Remove feed:${feed.title} filter`
+              : `Filter search to ${feed.title}`}
+            onclick={(event) =>
+              void toggleSourceFeed(feed.id, feed.title, event.currentTarget)}
+          />
+          <ToggleButton
+            id="search-source-exclude-{feed.id}"
+            class="border-l border-white/10 px-2 py-1 text-xs text-surface-300 transition hover:bg-error-500/20 hover:text-error-200"
+            pressed={isExcludedFeed}
+            busy={loading}
+            label={`Exclude ${feed.title} from search`}
+            iconOnly
+            contextKey={feed.id}
+            title={`Exclude ${feed.title} (-feed)`}
+            onclick={(event) =>
+              void excludeSourceFeed(feed.id, feed.title, event.currentTarget)}
+          >
+            {#snippet icon()}
+              <span aria-hidden="true">−</span>
+            {/snippet}
+          </ToggleButton>
+        </span>
+      {/each}
+    </div>
+  {/if}
+
   {#if errorMessage}
     <div class="glass-card p-8 text-center">
       <p class="text-lg font-semibold text-error-300" role="alert">
         {errorMessage}
       </p>
-      <button
-        class="btn preset-tonal mt-4"
-        type="button"
-        onclick={() => {
-          resetSearchScrollAndSnapshot();
-          void runSearch();
-        }}
-      >
-        Try again
-      </button>
+      <SpinnerButton
+        id="search-retry-button"
+        bind:buttonEl={retrySearchButtonEl}
+        baseClass="btn preset-tonal inline-flex min-h-11 items-center justify-center gap-2"
+        class="mt-4"
+        busy={loading}
+        label="Try again"
+        busyLabel="Retrying…"
+        onclick={(event) => void retrySearch(event.currentTarget)}
+      />
     </div>
   {:else if loading}
     <div
@@ -2496,51 +2668,6 @@
       </div>
     </div>
   {:else}
-    {#if matchedFeeds.length > 0}
-      <div
-        class="mb-4 flex flex-wrap items-center gap-2 text-xs text-surface-300"
-        role="group"
-        aria-label="Matching feeds"
-      >
-        <span class="font-semibold text-surface-200">Sources:</span>
-        {#each matchedFeeds as feed (feed.id)}
-          {@const isFilteredToFeed =
-            activeFeed.trim().toLowerCase() === feed.title.trim().toLowerCase()}
-          {@const isExcludedFeed = isSourceExcluded(feed.title)}
-          <span
-            class="inline-flex items-center overflow-hidden rounded-full border transition {isFilteredToFeed
-              ? 'border-primary-400/50 bg-primary-500/20 text-primary-100'
-              : isExcludedFeed
-                ? 'border-error-400/40 bg-error-500/15 text-error-200'
-                : 'border-white/10 bg-white/5 text-primary-200'}"
-          >
-            <ToggleButton
-              class="px-3 py-1 text-xs font-medium transition hover:bg-primary-500/15"
-              pressed={isFilteredToFeed}
-              label={feed.title}
-              contextKey={feed.id}
-              title={isFilteredToFeed
-                ? `Remove feed:${feed.title} filter`
-                : `Filter search to ${feed.title}`}
-              onclick={() => toggleSourceFeed(feed.title)}
-            />
-            <ToggleButton
-              class="border-l border-white/10 px-2 py-1 text-xs text-surface-300 transition hover:bg-error-500/20 hover:text-error-200"
-              pressed={isExcludedFeed}
-              label={`Exclude ${feed.title} from search`}
-              iconOnly
-              contextKey={feed.id}
-              title={`Exclude ${feed.title} (-feed)`}
-              onclick={() => excludeSourceFeed(feed.title)}
-            >
-              {#snippet icon()}
-                <span aria-hidden="true">−</span>
-              {/snippet}
-            </ToggleButton>
-          </span>
-        {/each}
-      </div>
-    {/if}
     <ArticleList
       bind:articles
       totalPages={1}
