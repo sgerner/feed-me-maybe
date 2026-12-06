@@ -1682,7 +1682,7 @@ describe('weekly digest', () => {
     }
   });
 
-  it('projects GET /api/digest articles to 12 compact fields with 300-char summaries and finite rank_score, caps theme articles to 3, omits clusters, and shrinks payload bytes by >75%', async () => {
+  it('projects GET /api/digest articles to 16 compact fields with 300-char summaries and finite rank_score, caps theme articles to 3, omits clusters, and shrinks payload bytes by >75%', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { getWeeklyDigestArticles } = await import('./digest');
     const { GET } = await import('../../routes/api/digest/+server');
@@ -1789,6 +1789,8 @@ describe('weekly digest', () => {
     }
 
     const expectedKeys = [
+      'author',
+      'comments_url',
       'external_url',
       'feed_id',
       'feed_open_mode',
@@ -3837,6 +3839,149 @@ describe('weekly digest', () => {
     } finally {
       clientSpy.mockRestore();
     }
+  });
+
+  it('selects and projects external_url, comments_url, feed_open_mode, and author, and clusters cross-feed aggregator items sharing a publisher URL', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const {
+      deduplicateDigestArticles,
+      getWeeklyDigestArticles,
+      projectDigestResponse,
+    } = await import('./digest');
+    const db = getDb();
+    const now = Date.UTC(2026, 11, 4, 15, 0, 0);
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, open_mode, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-hn',
+      'https://hnrss.org/frontpage',
+      'Hacker News',
+      'tab',
+      now,
+      now,
+    );
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, open_mode, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-lobsters',
+      'https://lobste.rs/rss',
+      'Lobsters',
+      'app',
+      now,
+      now,
+    );
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, open_mode, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-pub',
+      'https://systems.example.org/feed.xml',
+      'Systems Lab',
+      'iframe',
+      now,
+      now,
+    );
+
+    const insert = db.prepare(
+      `INSERT INTO articles
+         (id, feed_id, url, external_url, comments_url, title, author, summary,
+          published_at, fetched_at, heuristic_score, combined_score, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+
+    // Deliberately distinct titles (< 3 shared tokens) so clustering relies on canonical publisher URL matching
+    insert.run(
+      'hn-item',
+      'feed-hn',
+      'https://news.ycombinator.com/item?id=9001',
+      'https://systems.example.org/posts/sqlite-wal?utm_source=hn#top',
+      'https://news.ycombinator.com/item?id=9001',
+      'Show HN: Faster WAL Checkpoints',
+      'ada',
+      'Aggregator discussion of the WAL paper.',
+      now - 1_000,
+      now - 1_000,
+      94,
+      94,
+      now,
+      now,
+    );
+    insert.run(
+      'lobsters-item',
+      'feed-lobsters',
+      'https://lobste.rs/s/wal900',
+      'https://systems.example.org/posts/sqlite-wal/',
+      'https://lobste.rs/s/wal900',
+      'Benchmarking Write-Ahead Logging Throughput',
+      'grace',
+      'Lobsters thread with benchmark notes.',
+      now - 2_000,
+      now - 2_000,
+      89,
+      89,
+      now,
+      now,
+    );
+    insert.run(
+      'publisher-item',
+      'feed-pub',
+      'https://systems.example.org/posts/sqlite-wal',
+      null,
+      null,
+      'Inside Our Storage Engine Upgrade',
+      'Systems Team',
+      'Primary engineering write-up.',
+      now - 3_000,
+      now - 3_000,
+      85,
+      85,
+      now,
+      now,
+    );
+
+    const digest = await getWeeklyDigestArticles({
+      now,
+      windowDays: 7,
+      forceRefresh: true,
+    });
+
+    const deduped = deduplicateDigestArticles(digest.allArticles);
+    expect(deduped.representatives).toHaveLength(1);
+    expect(deduped.clusters).toHaveLength(1);
+    expect(deduped.clusters[0]?.representativeId).toBe('hn-item');
+    expect(deduped.clusters[0]?.articleIds).toEqual([
+      'hn-item',
+      'lobsters-item',
+      'publisher-item',
+    ]);
+    expect(deduped.clusters[0]?.feedIds).toEqual([
+      'feed-hn',
+      'feed-lobsters',
+      'feed-pub',
+    ]);
+
+    const projected = projectDigestResponse(digest);
+    const hnProjected = projected.allArticles.find(
+      (item) => item.id === 'hn-item',
+    );
+    expect(hnProjected).toMatchObject({
+      id: 'hn-item',
+      url: 'https://news.ycombinator.com/item?id=9001',
+      external_url:
+        'https://systems.example.org/posts/sqlite-wal?utm_source=hn#top',
+      comments_url: 'https://news.ycombinator.com/item?id=9001',
+      feed_open_mode: 'tab',
+      author: 'ada',
+    });
+    expect(projected.briefing.topSignal[0]?.article).toMatchObject({
+      id: 'hn-item',
+      external_url:
+        'https://systems.example.org/posts/sqlite-wal?utm_source=hn#top',
+      comments_url: 'https://news.ycombinator.com/item?id=9001',
+      feed_open_mode: 'tab',
+      author: 'ada',
+    });
+    expect(projected.briefing.topSignal[0]?.sourceCount).toBe(3);
   });
 
   it('filters snapshot hydration on read for disabled feeds and non-open hides while keeping persisted articleIds for undo/restore and projecting external_url + feed_open_mode', async () => {
