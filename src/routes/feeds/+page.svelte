@@ -26,6 +26,8 @@
     findElementById,
     focusElement,
     focusFirstAvailable,
+    guardAriaDisabledClick,
+    guardAriaDisabledKeydown,
     isFocusWithin,
   } from '#lib/utils/focus.ts';
   import {
@@ -160,8 +162,12 @@
   );
   const openAddFeed = getContext<() => void>('openAddFeed');
 
-  async function handleRetryFeedCrawls(feedId: string) {
+  async function handleRetryFeedCrawls(
+    feedId: string,
+    triggerEl?: HTMLElement | null,
+  ) {
     if (retryingCrawlFeedId) return;
+    const focusGuard = createFocusGuard(triggerEl);
     retryingCrawlFeedId = feedId;
     try {
       const queued = await retryFailedCrawls({ feedId });
@@ -174,6 +180,12 @@
       }
     } finally {
       retryingCrawlFeedId = null;
+      await tick();
+      focusGuard.retain([
+        () => findElementById(`feed-card-link-${feedId}`),
+        () => searchInputEl,
+        () => feedsHeadingEl,
+      ]);
     }
   }
 
@@ -1860,6 +1872,7 @@
             aria-label="Select {feedLabel(feed)}"
           />
           <a
+            id="feed-card-link-{feed.id}"
             href="/feeds/{feed.id}"
             class="flex min-w-0 items-center gap-3 no-underline"
           >
@@ -2023,8 +2036,16 @@
             aria-label={retryingCrawlFeedId === feed.id
               ? `Retrying crawls for ${feedLabel(feed)}`
               : `Retry crawls for ${feedLabel(feed)}`}
-            disabled={retryingCrawlFeedId !== null}
-            onclick={() => void handleRetryFeedCrawls(feed.id)}
+            aria-disabled={retryingCrawlFeedId !== null}
+            aria-busy={retryingCrawlFeedId === feed.id}
+            onclick={(event) => {
+              if (guardAriaDisabledClick(event, retryingCrawlFeedId !== null)) {
+                return;
+              }
+              void handleRetryFeedCrawls(feed.id, event.currentTarget);
+            }}
+            onkeydown={(event) =>
+              guardAriaDisabledKeydown(event, retryingCrawlFeedId !== null)}
           >
             {retryingCrawlFeedId === feed.id
               ? 'Retrying crawls'

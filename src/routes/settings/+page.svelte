@@ -9,7 +9,13 @@
   import { fly } from 'svelte/transition';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import { importOpmlWithToasts, type OpmlImportResult } from '#lib/feeds.ts';
-  import { createFocusGuard } from '#lib/utils/focus.ts';
+  import {
+    createFocusGuard,
+    escapeDismiss,
+    findElementById,
+    guardAriaDisabledClick,
+    guardAriaDisabledKeydown,
+  } from '#lib/utils/focus.ts';
 
   let { data, form } = $props();
   let rankingProvider = $state<'jev' | 'subq'>('jev');
@@ -36,14 +42,19 @@
   }
 
   async function cancelRankingProviderSwitch() {
+    if (savingRankingProvider) return;
     confirmingProviderChange = false;
     await tick();
     document.getElementById('save-ranking-provider-trigger')?.focus();
   }
 
-  async function saveRankingProvider() {
+  async function saveRankingProvider(triggerEl?: HTMLElement | null) {
+    if (savingRankingProvider) return;
+    const targetProvider = rankingProvider;
+    const focusGuard = createFocusGuard(
+      triggerEl ?? (() => findElementById('confirm-ranking-provider-switch')),
+    );
     savingRankingProvider = true;
-    confirmingProviderChange = false;
     rankingProviderMessage = '';
     try {
       const response = await fetchWithCsrf('/api/settings', {
@@ -51,7 +62,7 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           key: 'ranking_provider',
-          value: rankingProvider,
+          value: targetProvider,
         }),
       });
       const result = await response.json();
@@ -60,7 +71,8 @@
           result.message || result.error || 'Could not save ranking provider.';
         return;
       }
-      savedRankingProvider = result.provider || rankingProvider;
+      savedRankingProvider = result.provider || targetProvider;
+      rankingProvider = savedRankingProvider;
       rankingProviderMessage = result.configured
         ? result.message || 'Ranking provider saved.'
         : 'Provider saved, but its server-side API key is missing. Scores remain queued until a key is configured.';
@@ -68,6 +80,11 @@
       rankingProviderMessage = 'Could not save ranking provider.';
     } finally {
       savingRankingProvider = false;
+      confirmingProviderChange = false;
+      await tick();
+      focusGuard.restore(() =>
+        findElementById('save-ranking-provider-trigger'),
+      );
     }
   }
 
@@ -193,18 +210,38 @@
         type="button"
         id="save-ranking-provider-trigger"
         class="btn preset-filled-primary-500 inline-flex min-h-11 items-center justify-center text-sm"
-        onclick={promptRankingProviderSwitch}
-        disabled={savingRankingProvider ||
+        aria-disabled={savingRankingProvider ||
           rankingProvider === savedRankingProvider}
+        aria-busy={savingRankingProvider}
+        onclick={(event) => {
+          if (
+            guardAriaDisabledClick(
+              event,
+              savingRankingProvider || rankingProvider === savedRankingProvider,
+            )
+          ) {
+            return;
+          }
+          void promptRankingProviderSwitch();
+        }}
+        onkeydown={(event) =>
+          guardAriaDisabledKeydown(
+            event,
+            savingRankingProvider || rankingProvider === savedRankingProvider,
+          )}
       >
         {savingRankingProvider ? 'Saving…' : 'Save provider'}
       </button>
     </div>
-    {#if confirmingProviderChange && rankingProvider !== savedRankingProvider}
+    {#if confirmingProviderChange && (savingRankingProvider || rankingProvider !== savedRankingProvider)}
       <div
         class="mt-3 flex flex-wrap items-center justify-between gap-3 rounded border border-warning-500/30 bg-warning-500/10 p-3 text-xs text-surface-200"
         role="group"
         aria-label="Confirm ranking provider switch"
+        use:escapeDismiss={{
+          enabled: !savingRankingProvider,
+          onEscape: () => void cancelRankingProviderSwitch(),
+        }}
       >
         <span>
           Switch to {rankingProvider === 'subq' ? 'SubQ Snap' : 'Jev'}? Existing
@@ -215,16 +252,27 @@
             type="button"
             id="confirm-ranking-provider-switch"
             class="btn preset-filled-primary-500 px-3 py-1.5 text-xs"
-            onclick={saveRankingProvider}
-            disabled={savingRankingProvider}
+            aria-disabled={savingRankingProvider}
+            aria-busy={savingRankingProvider}
+            onclick={(event) => {
+              if (guardAriaDisabledClick(event, savingRankingProvider)) return;
+              void saveRankingProvider(event.currentTarget);
+            }}
+            onkeydown={(event) =>
+              guardAriaDisabledKeydown(event, savingRankingProvider)}
           >
             Confirm switch
           </button>
           <button
             type="button"
             class="btn preset-tonal px-3 py-1.5 text-xs"
-            onclick={cancelRankingProviderSwitch}
-            disabled={savingRankingProvider}
+            aria-disabled={savingRankingProvider}
+            onclick={(event) => {
+              if (guardAriaDisabledClick(event, savingRankingProvider)) return;
+              void cancelRankingProviderSwitch();
+            }}
+            onkeydown={(event) =>
+              guardAriaDisabledKeydown(event, savingRankingProvider)}
           >
             Cancel
           </button>
@@ -628,8 +676,14 @@
             bind:this={importOpmlButtonEl}
             type="button"
             class="action-btn min-h-11 px-3 py-2"
-            onclick={importOpml}
-            disabled={importingOpml}
+            aria-disabled={importingOpml}
+            aria-busy={importingOpml}
+            onclick={(event) => {
+              if (guardAriaDisabledClick(event, importingOpml)) return;
+              importOpml();
+            }}
+            onkeydown={(event) =>
+              guardAriaDisabledKeydown(event, importingOpml)}
           >
             <svg
               xmlns="http://www.w3.org/2000/svg"
