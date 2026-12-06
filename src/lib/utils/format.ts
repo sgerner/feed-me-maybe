@@ -1012,19 +1012,302 @@ function addImageLinkAriaLabels(sanitizedHtml: string): string {
   );
 }
 
+const LAZY_IMG_SRC_ATTRS = [
+  'data-src',
+  'data-lazy-src',
+  'data-original',
+  'data-orig-file',
+  'data-large-file',
+  'data-medium-file',
+  'data-actualsrc',
+  'data-hi-res-src',
+  'data-canonical-src',
+  'data-lazy',
+  'data-url',
+  'data-image',
+] as const;
+
+const LAZY_SRCSET_ATTRS = [
+  'srcset',
+  'data-srcset',
+  'data-lazy-srcset',
+  'data-orig-srcset',
+] as const;
+
+const LAZY_CLASS_TOKEN_RE =
+  /\b(?:lazy|lazyload|lazyloaded|lazyloading|placeholder|blur-up|lqip|js-only)\b/i;
+
+const SPACER_IMAGE_SRC_RE =
+  /(?:^|[/_.-])(?:1x1|spacer|blank|placeholder|transparent)(?:[._?-]|$)/i;
+
+const NOSCRIPT_MEDIA_TAGS = new Set<string>([
+  'a',
+  'figcaption',
+  'figure',
+  'img',
+  'picture',
+  'source',
+]);
+
+const NOSCRIPT_CAPTION_INLINE_TAGS = new Set<string>([
+  'a',
+  'abbr',
+  'b',
+  'br',
+  'cite',
+  'code',
+  'em',
+  'i',
+  'kbd',
+  'mark',
+  'q',
+  's',
+  'samp',
+  'small',
+  'span',
+  'strong',
+  'sub',
+  'sup',
+  'u',
+]);
+
+function hasLazyMediaAttribute(attrs: Record<string, string>): boolean {
+  for (const attr of LAZY_IMG_SRC_ATTRS) {
+    if (attrs[attr]?.trim()) return true;
+  }
+  for (let idx = 1; idx < LAZY_SRCSET_ATTRS.length; idx++) {
+    if (attrs[LAZY_SRCSET_ATTRS[idx]]?.trim()) return true;
+  }
+  return Boolean(
+    attrs['data-sizes']?.trim() ||
+    attrs['data-lqip']?.trim() ||
+    'data-placeholder-background' in attrs,
+  );
+}
+
+function resolveSanitizedImgSrc(
+  attrs: Record<string, string>,
+  resolveUrl: (value: string | undefined) => string | undefined,
+): { src: string | undefined; promotedFromLazyAttr: boolean } {
+  const tryCandidate = (raw: string | undefined): string | undefined => {
+    if (!raw || isPlaceholderSrc(raw)) return undefined;
+    const resolved = resolveUrl(raw);
+    if (
+      resolved &&
+      !isPlaceholderSrc(resolved) &&
+      hasAllowedScheme(resolved, ['http', 'https'])
+    ) {
+      return resolved;
+    }
+    return undefined;
+  };
+
+  const primary = !SPACER_IMAGE_SRC_RE.test(attrs.src || '')
+    ? tryCandidate(attrs.src)
+    : undefined;
+  if (primary) return { src: primary, promotedFromLazyAttr: false };
+
+  for (const attr of LAZY_IMG_SRC_ATTRS) {
+    const promoted = tryCandidate(attrs[attr]);
+    if (promoted) return { src: promoted, promotedFromLazyAttr: true };
+  }
+
+  return { src: tryCandidate(attrs.src), promotedFromLazyAttr: false };
+}
+
 function applySanitizedSrcset(
   attrs: Record<string, string>,
   resolveUrl: (value: string | undefined) => string | undefined,
 ): void {
-  const rawSrcset = attrs.srcset || attrs['data-srcset'];
-  const srcset = rawSrcset
-    ? serializeSrcsetCandidates(rawSrcset, resolveUrl)
-    : undefined;
-  if (srcset) {
-    attrs.srcset = srcset;
+  let resolvedSrcset: string | undefined;
+  for (const attr of LAZY_SRCSET_ATTRS) {
+    const raw = attrs[attr];
+    if (!raw) continue;
+    const candidate = serializeSrcsetCandidates(raw, resolveUrl);
+    if (candidate) {
+      resolvedSrcset = candidate;
+      break;
+    }
+  }
+  if (resolvedSrcset) {
+    attrs.srcset = resolvedSrcset;
   } else {
     delete attrs.srcset;
   }
+
+  if (!attrs.sizes?.trim()) {
+    const dataSizes = attrs['data-sizes']?.trim();
+    if (dataSizes && dataSizes.toLowerCase() !== 'auto') {
+      attrs.sizes = dataSizes;
+    }
+  }
+}
+
+function findClosingNoscriptTag(
+  html: string,
+  fromIndex: number,
+): { start: number; end: number } | null {
+  let searchIndex = fromIndex;
+  while (searchIndex < html.length) {
+    const closeStart = html.indexOf('</', searchIndex);
+    if (closeStart === -1) return null;
+
+    const nameEnd = closeStart + 10; // '</noscript'.length
+    if (nameEnd >= html.length) return null;
+
+    if (toAsciiLowerCase(html.slice(closeStart + 2, nameEnd)) !== 'noscript') {
+      searchIndex = closeStart + 2;
+      continue;
+    }
+
+    let cursor = nameEnd;
+    while (cursor < html.length && isHtmlWhitespace(html[cursor])) {
+      cursor++;
+    }
+    if (cursor >= html.length) return null;
+    if (html[cursor] === '>') {
+      return { start: closeStart, end: cursor + 1 };
+    }
+    searchIndex = cursor;
+  }
+  return null;
+}
+
+function extractSanitizedNoscriptMedia(
+  rawInner: string,
+  baseUrl: string | undefined,
+  alternateSameDocUrl: string | undefined,
+  insideFigure: boolean,
+): { html: string; imageUrls: Set<string> } | null {
+  if (!rawInner.trim()) return null;
+
+  const source =
+    !rawInner.includes('<') && rawInner.includes('&')
+      ? decodeHtmlEntities(rawInner)
+      : rawInner;
+  if (!/<(?:img|source)\b/i.test(source)) {
+    return null;
+  }
+
+  const parts: string[] = [];
+  const nonTextStack: string[] = [];
+  const nonTextCounts = new Map<string, number>();
+  let figcaptionDepth = 0;
+  let pos = 0;
+
+  while (pos < source.length) {
+    const lt = source.indexOf('<', pos);
+    if (lt === -1) {
+      if (nonTextStack.length === 0 && figcaptionDepth > 0) {
+        parts.push(source.slice(pos));
+      }
+      break;
+    }
+
+    if (lt > pos && nonTextStack.length === 0 && figcaptionDepth > 0) {
+      parts.push(source.slice(pos, lt));
+    }
+
+    const headMatch = source
+      .slice(lt)
+      .match(/^<(\/?)([a-zA-Z][a-zA-Z0-9:-]*)(?=[\s/>])/);
+    if (!headMatch) {
+      if (nonTextStack.length === 0 && figcaptionDepth > 0) {
+        parts.push('&lt;');
+      }
+      pos = lt + 1;
+      continue;
+    }
+
+    const isClosing = headMatch[1] === '/';
+    const tagName = headMatch[2].toLowerCase();
+    const attrStart = lt + headMatch[0].length;
+    const tagEnd = findTagEnd(source, attrStart);
+    if (tagEnd === -1) {
+      break;
+    }
+
+    const rawAttrPart = source.slice(attrStart, tagEnd);
+    const selfClosing = /\/\s*$/.test(rawAttrPart);
+    const fullTag = source.slice(lt, tagEnd + 1);
+    pos = tagEnd + 1;
+
+    if (NON_TEXT_TAGS.has(tagName)) {
+      if (isClosing) {
+        if ((nonTextCounts.get(tagName) ?? 0) > 0) {
+          while (nonTextStack.length > 0) {
+            const closed = nonTextStack.pop()!;
+            nonTextCounts.set(closed, (nonTextCounts.get(closed) ?? 1) - 1);
+            if (closed === tagName) break;
+          }
+        }
+      } else if (!selfClosing) {
+        nonTextStack.push(tagName);
+        nonTextCounts.set(tagName, (nonTextCounts.get(tagName) ?? 0) + 1);
+      }
+      continue;
+    }
+
+    if (nonTextStack.length > 0) {
+      continue;
+    }
+
+    if (tagName === 'figure' && insideFigure) {
+      continue;
+    }
+
+    if (tagName === 'figcaption') {
+      if (isClosing) {
+        if (figcaptionDepth > 0) {
+          figcaptionDepth--;
+          parts.push('</figcaption>');
+        }
+      } else if (!selfClosing) {
+        figcaptionDepth++;
+        parts.push(fullTag);
+      }
+      continue;
+    }
+
+    if (figcaptionDepth > 0 && NOSCRIPT_CAPTION_INLINE_TAGS.has(tagName)) {
+      parts.push(fullTag);
+      continue;
+    }
+
+    if (NOSCRIPT_MEDIA_TAGS.has(tagName)) {
+      parts.push(fullTag);
+    }
+  }
+
+  while (figcaptionDepth > 0) {
+    parts.push('</figcaption>');
+    figcaptionDepth--;
+  }
+
+  if (parts.length === 0) return null;
+
+  const sanitized = sanitizeHtmlInternal(
+    parts.join(''),
+    baseUrl,
+    alternateSameDocUrl,
+    false,
+  ).replace(/<a\b(?![^>]*\bid=)[^>]*><\/a>/gi, '');
+
+  if (!/<(?:img|source)\b[^>]*?\b(?:src|srcset)="/i.test(sanitized)) {
+    return null;
+  }
+
+  const imageUrls = new Set<string>();
+  const imgSrcRe = /<img\b[^>]*?\bsrc="([^"]+)"/gi;
+  let match: RegExpExecArray | null;
+  while ((match = imgSrcRe.exec(sanitized)) !== null) {
+    const decoded = decodeHtmlEntities(match[1]).trim();
+    if (decoded) {
+      imageUrls.add(decoded);
+    }
+  }
+
+  return { html: sanitized, imageUrls };
 }
 
 export const MAX_OPEN_TAG_DEPTH = 256;
@@ -1058,6 +1341,12 @@ export function resolveHtmlUrl(
   }
 }
 
+type EmittedMediaCandidate = {
+  outStartIndex: number;
+  isPlaceholderOrLazy: boolean;
+  resolvedSrc?: string;
+};
+
 /**
  * Sanitize content from feeds, AI providers, archives, and Reddit before it
  * reaches a Svelte {@html} sink. Implemented without heavy Node/PostCSS CJS
@@ -1067,6 +1356,15 @@ export function sanitizeHtml(
   html: string | null | undefined,
   baseUrl?: string,
   alternateSameDocUrl?: string,
+): string {
+  return sanitizeHtmlInternal(html, baseUrl, alternateSameDocUrl, true);
+}
+
+function sanitizeHtmlInternal(
+  html: string | null | undefined,
+  baseUrl: string | undefined,
+  alternateSameDocUrl: string | undefined,
+  allowNoscriptUnwrap: boolean,
 ): string {
   if (!html) return '';
 
@@ -1083,6 +1381,12 @@ export function sanitizeHtml(
   const openCounts = new Map<string, number>();
   const nonTextStack: string[] = [];
   const nonTextCounts = new Map<string, number>();
+  let lastMediaCandidate: EmittedMediaCandidate | null = null;
+  let justEmittedNoscriptMedia = false;
+  let justEmittedNoscriptImageUrls: Set<string> | null = null;
+  let activePictureStartOutIndex = -1;
+  let activePictureHasUsableNonLazyMedia = false;
+  let activePictureResolvedSrc: string | undefined;
   let i = 0;
 
   while (i < stripped.length) {
@@ -1095,7 +1399,14 @@ export function sanitizeHtml(
     }
 
     if (lt > i && nonTextStack.length === 0) {
-      out.push(stripped.slice(i, lt));
+      const textChunk = stripped.slice(i, lt);
+      if (textChunk.trim()) {
+        lastMediaCandidate = null;
+        justEmittedNoscriptMedia = false;
+        justEmittedNoscriptImageUrls = null;
+        activePictureStartOutIndex = -1;
+      }
+      out.push(textChunk);
     }
 
     const headMatch = stripped
@@ -1103,6 +1414,10 @@ export function sanitizeHtml(
       .match(/^<(\/?)([a-zA-Z][a-zA-Z0-9:-]*)(?=[\s/>])/);
     if (!headMatch) {
       if (nonTextStack.length === 0) {
+        lastMediaCandidate = null;
+        justEmittedNoscriptMedia = false;
+        justEmittedNoscriptImageUrls = null;
+        activePictureStartOutIndex = -1;
         out.push('&lt;');
       }
       i = lt + 1;
@@ -1129,6 +1444,48 @@ export function sanitizeHtml(
     const rawAttrPart = stripped.slice(attrStart, tagEnd);
     const selfClosing = /\/\s*$/.test(rawAttrPart);
     i = tagEnd + 1;
+
+    if (
+      allowNoscriptUnwrap &&
+      tagName === 'noscript' &&
+      nonTextStack.length === 0
+    ) {
+      if (isClosing || selfClosing) {
+        continue;
+      }
+      const closeNoscript = findClosingNoscriptTag(stripped, i);
+      if (!closeNoscript) {
+        // Unclosed <noscript> swallows remaining markup until end-of-input.
+        break;
+      }
+      const rawInner = stripped.slice(i, closeNoscript.start);
+      i = closeNoscript.end;
+
+      const noscriptMedia = extractSanitizedNoscriptMedia(
+        rawInner,
+        baseUrl,
+        alternateSameDocUrl,
+        (openCounts.get('figure') ?? 0) > 0,
+      );
+      if (noscriptMedia) {
+        if (
+          lastMediaCandidate &&
+          (lastMediaCandidate.isPlaceholderOrLazy ||
+            Boolean(
+              lastMediaCandidate.resolvedSrc &&
+              noscriptMedia.imageUrls.has(lastMediaCandidate.resolvedSrc),
+            ))
+        ) {
+          out.length = lastMediaCandidate.outStartIndex;
+        }
+        out.push(noscriptMedia.html);
+        lastMediaCandidate = null;
+        justEmittedNoscriptMedia = true;
+        justEmittedNoscriptImageUrls = noscriptMedia.imageUrls;
+        activePictureStartOutIndex = -1;
+      }
+      continue;
+    }
 
     if (NON_TEXT_TAGS.has(tagName)) {
       if (isClosing) {
@@ -1161,8 +1518,51 @@ export function sanitizeHtml(
       if ((openCounts.get(tagName) ?? 0) > 0) {
         while (openStack.length > 0) {
           const closed = openStack.pop()!;
-          openCounts.set(closed, (openCounts.get(closed) ?? 1) - 1);
+          const nextCount = (openCounts.get(closed) ?? 1) - 1;
+          openCounts.set(closed, nextCount);
           out.push(`</${closed}>`);
+
+          if (closed === 'picture' && nextCount === 0) {
+            const isReplaceablePicture =
+              !activePictureHasUsableNonLazyMedia ||
+              Boolean(
+                activePictureResolvedSrc &&
+                justEmittedNoscriptImageUrls?.has(activePictureResolvedSrc),
+              );
+            if (
+              justEmittedNoscriptMedia &&
+              activePictureStartOutIndex !== -1 &&
+              isReplaceablePicture
+            ) {
+              out.length = activePictureStartOutIndex;
+              justEmittedNoscriptMedia = false;
+              justEmittedNoscriptImageUrls = null;
+              lastMediaCandidate = null;
+            } else if (activePictureStartOutIndex !== -1) {
+              lastMediaCandidate = {
+                outStartIndex: activePictureStartOutIndex,
+                isPlaceholderOrLazy: !activePictureHasUsableNonLazyMedia,
+                resolvedSrc: activePictureResolvedSrc,
+              };
+              justEmittedNoscriptMedia = false;
+              justEmittedNoscriptImageUrls = null;
+            } else {
+              lastMediaCandidate = null;
+              justEmittedNoscriptMedia = false;
+              justEmittedNoscriptImageUrls = null;
+            }
+            activePictureStartOutIndex = -1;
+            activePictureHasUsableNonLazyMedia = false;
+            activePictureResolvedSrc = undefined;
+          } else {
+            lastMediaCandidate = null;
+            justEmittedNoscriptMedia = false;
+            justEmittedNoscriptImageUrls = null;
+            if ((openCounts.get('picture') ?? 0) === 0) {
+              activePictureStartOutIndex = -1;
+            }
+          }
+
           if (closed === tagName) {
             break;
           }
@@ -1176,6 +1576,13 @@ export function sanitizeHtml(
     }
 
     const attrs = parseOpeningTagAttributes(rawAttrPart);
+    const originalRawSrc = attrs.src;
+    const hadLazyAttrs = hasLazyMediaAttribute(attrs);
+    const hadLazyClassOrHidden =
+      LAZY_CLASS_TOKEN_RE.test(attrs.class || '') ||
+      attrs['aria-hidden']?.trim().toLowerCase() === 'true' ||
+      'hidden' in attrs;
+    let imgPromotedFromLazyAttr = false;
 
     if (tagName === 'a' && !attrs.id && attrs.name) {
       attrs.id = attrs.name;
@@ -1243,26 +1650,41 @@ export function sanitizeHtml(
         }
       }
     } else if (tagName === 'img') {
-      const rawSrc = !isPlaceholderSrc(attrs.src)
-        ? attrs.src
-        : attrs['data-src'] ||
-          attrs['data-lazy-src'] ||
-          attrs['data-original'] ||
-          attrs.src;
-      const resolvedSrc = resolveUrl(rawSrc);
-      if (
-        resolvedSrc &&
-        !isPlaceholderSrc(resolvedSrc) &&
-        hasAllowedScheme(resolvedSrc, ['http', 'https'])
-      ) {
+      const { src: resolvedSrc, promotedFromLazyAttr } = resolveSanitizedImgSrc(
+        attrs,
+        resolveUrl,
+      );
+      imgPromotedFromLazyAttr = promotedFromLazyAttr;
+      if (resolvedSrc) {
         attrs.src = resolvedSrc;
       } else {
         delete attrs.src;
       }
 
+      const hadDirectSrcset = Boolean(
+        attrs.srcset && serializeSrcsetCandidates(attrs.srcset, resolveUrl),
+      );
       applySanitizedSrcset(attrs, resolveUrl);
+      if (!attrs.src && attrs.srcset) {
+        const firstCandidate = parseSrcsetCandidates(attrs.srcset)[0]?.url;
+        if (firstCandidate) {
+          attrs.src = firstCandidate;
+          if (!hadDirectSrcset) {
+            imgPromotedFromLazyAttr = true;
+          }
+        }
+      }
     } else if (tagName === 'source') {
       applySanitizedSrcset(attrs, resolveUrl);
+      if (!attrs.srcset && attrs['data-src']) {
+        const fallbackSrcset = serializeSrcsetCandidates(
+          attrs['data-src'],
+          resolveUrl,
+        );
+        if (fallbackSrcset) {
+          attrs.srcset = fallbackSrcset;
+        }
+      }
     } else if (tagName === 'pre') {
       attrs.tabindex = attrs.tabindex?.trim() || '0';
     }
@@ -1282,9 +1704,81 @@ export function sanitizeHtml(
     const attrSuffix = serializedAttrs.length
       ? ` ${serializedAttrs.join(' ')}`
       : '';
+    const insidePicture = (openCounts.get('picture') ?? 0) > 0;
+
+    if (tagName === 'img') {
+      const isHiddenPlaceholder =
+        attrs['aria-hidden']?.trim().toLowerCase() === 'true' ||
+        'hidden' in attrs;
+      const hadInvalidOrPlaceholderRawSrc =
+        isPlaceholderSrc(originalRawSrc) ||
+        SPACER_IMAGE_SRC_RE.test(originalRawSrc || '') ||
+        !attrs.src;
+      const isPlaceholderOrLazy =
+        isHiddenPlaceholder ||
+        (!imgPromotedFromLazyAttr &&
+          (hadInvalidOrPlaceholderRawSrc || hadLazyClassOrHidden));
+
+      if (!insidePicture) {
+        if (
+          justEmittedNoscriptMedia &&
+          (isPlaceholderOrLazy ||
+            Boolean(attrs.src && justEmittedNoscriptImageUrls?.has(attrs.src)))
+        ) {
+          justEmittedNoscriptMedia = false;
+          justEmittedNoscriptImageUrls = null;
+          lastMediaCandidate = null;
+          continue;
+        }
+        out.push(`<img${attrSuffix} />`);
+        lastMediaCandidate = {
+          outStartIndex: out.length - 1,
+          isPlaceholderOrLazy,
+          resolvedSrc: attrs.src,
+        };
+        justEmittedNoscriptMedia = false;
+        justEmittedNoscriptImageUrls = null;
+        continue;
+      }
+
+      if (!isPlaceholderOrLazy && attrs.src) {
+        activePictureHasUsableNonLazyMedia = true;
+      }
+      activePictureResolvedSrc = attrs.src;
+      out.push(`<img${attrSuffix} />`);
+      continue;
+    }
+
+    if (tagName === 'source' && insidePicture) {
+      if (attrs.srcset && !hadLazyAttrs && !hadLazyClassOrHidden) {
+        activePictureHasUsableNonLazyMedia = true;
+      }
+      out.push(`<source${attrSuffix} />`);
+      continue;
+    }
+
     if (VOID_TAGS.has(tagName)) {
+      if (insidePicture) {
+        activePictureStartOutIndex = -1;
+      }
+      lastMediaCandidate = null;
+      justEmittedNoscriptMedia = false;
+      justEmittedNoscriptImageUrls = null;
       out.push(`<${tagName}${attrSuffix} />`);
     } else if (openStack.length < MAX_OPEN_TAG_DEPTH) {
+      if (tagName === 'picture' && !insidePicture) {
+        activePictureStartOutIndex = out.length;
+        activePictureHasUsableNonLazyMedia = false;
+        activePictureResolvedSrc = undefined;
+        lastMediaCandidate = null;
+      } else {
+        if (insidePicture) {
+          activePictureStartOutIndex = -1;
+        }
+        lastMediaCandidate = null;
+        justEmittedNoscriptMedia = false;
+        justEmittedNoscriptImageUrls = null;
+      }
       out.push(`<${tagName}${attrSuffix}>`);
       openStack.push(tagName);
       openCounts.set(tagName, (openCounts.get(tagName) ?? 0) + 1);

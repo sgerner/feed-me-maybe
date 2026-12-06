@@ -1,4 +1,7 @@
-import { MIN_CSS_SELECTOR_TEXT_LENGTH } from '#lib/constants/article-extraction.ts';
+import {
+  MIN_CSS_SELECTOR_TEXT_LENGTH,
+  MIN_EXTRACTED_ARTICLE_TEXT_LENGTH,
+} from '#lib/constants/article-extraction.ts';
 import {
   hasPreferenceModelAutoHide,
   isArticleEligibleForInteractiveAi,
@@ -173,11 +176,17 @@ export function hasNonEmptyArticleBody(content: unknown): boolean {
   const raw = typeof content === 'string' ? content : '';
   if (!raw.trim()) return false;
   if (stripHtml(raw).length > 0) {
-    return !archiveModule.isGarbageContent(raw);
+    return 'isGarbageContent' in archiveModule &&
+      typeof archiveModule.isGarbageContent === 'function'
+      ? !archiveModule.isGarbageContent(raw)
+      : true;
   }
   return (
     RICH_MEDIA_BODY_TAG_RE.test(raw) &&
-    !archiveModule.isCloudflareChallenge(raw)
+    ('isCloudflareChallenge' in archiveModule &&
+    typeof archiveModule.isCloudflareChallenge === 'function'
+      ? !archiveModule.isCloudflareChallenge(raw)
+      : true)
   );
 }
 
@@ -193,6 +202,77 @@ export function hasArticleBodyOriginColumn(db = getDb()): boolean {
   const supported = columns.some((col) => col.name === 'body_origin');
   bodyOriginColumnCache.set(db, { schemaVersion, supported });
   return supported;
+}
+
+const PAYWALL_OR_SUBSCRIBER_GATE_RE =
+  /\b(?:this (?:article|story|post|content|piece) is (?:only )?(?:available )?(?:for|to) (?:paying |paid )?(?:subscribers|members)|subscribers[- ]only|subscriber[- ]only|subscribe to (?:continue|keep) reading|sign in to (?:continue|keep) reading|log in to (?:continue|keep) reading|create a(?: free)? account to (?:continue|keep) reading|become a (?:paying |paid )?(?:subscriber|member) to (?:read|continue|unlock)|unlock this (?:article|story|post)|to continue reading,? (?:please )?(?:subscribe|sign in|log in)|already a (?:subscriber|member)\?\s*(?:sign|log) in|read the rest of this (?:story|article|post) at|view the full (?:article|story|post) on)\b/i;
+
+const TRAILING_TEASER_TRUNCATION_RE =
+  /(?:(?:\.\.\.|…|\[\.\.\.\]|\(…\))|\b(?:read more|continue reading|keep reading|read full (?:article|story))\s*[»›→…]?)\s*$/iu;
+
+export function isLikelyTruncatedOrPaywalledArticleBody(
+  content: unknown,
+  summary?: unknown,
+): boolean {
+  const rawContent = typeof content === 'string' ? content.trim() : '';
+  if (!rawContent) return true;
+  const contentPlain = stripHtml(rawContent).trim();
+  if (
+    !contentPlain ||
+    contentPlain.length < MIN_EXTRACTED_ARTICLE_TEXT_LENGTH
+  ) {
+    return true;
+  }
+
+  const rawSummary = typeof summary === 'string' ? summary.trim() : '';
+  const summaryPlain = rawSummary ? stripHtml(rawSummary).trim() : '';
+  if (summaryPlain.length > 0 && contentPlain.length <= summaryPlain.length) {
+    return true;
+  }
+
+  if (
+    contentPlain.length < 2500 &&
+    PAYWALL_OR_SUBSCRIBER_GATE_RE.test(contentPlain)
+  ) {
+    return true;
+  }
+
+  if (
+    contentPlain.length < 1600 &&
+    TRAILING_TEASER_TRUNCATION_RE.test(contentPlain)
+  ) {
+    return true;
+  }
+
+  if (contentPlain.length < 1200 && summaryPlain.length >= 40) {
+    const summaryPrefix = summaryPlain.replace(/(?:\.\.\.|…)+$/u, '').trimEnd();
+    if (
+      summaryPrefix.length >= 40 &&
+      contentPlain.startsWith(summaryPrefix) &&
+      contentPlain.length <= summaryPlain.length + 120
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+export function hasNonPaywalledFullArticleText(article: {
+  body_origin?: unknown;
+  summary?: unknown;
+  content?: unknown;
+  feed_css_selector?: unknown;
+  feed_remove_selector?: unknown;
+}): boolean {
+  if (!hasStoredFullArticleText(article)) return false;
+  if (shouldExtractArticleFullText({ ...article, saved: false })) {
+    return false;
+  }
+  return !isLikelyTruncatedOrPaywalledArticleBody(
+    article.content,
+    article.summary,
+  );
 }
 
 /**
@@ -1029,7 +1109,10 @@ export function applyArticleContentUpgrade(
       );
       const extractedPlainText = stripHtml(sanitizedContent);
       const extractedPlainLength = extractedPlainText.length;
-      const freshContentPlainText = stripHtml(fresh.content || '');
+      const freshContentHasValidBody = hasNonEmptyArticleBody(fresh.content);
+      const freshContentPlainText = freshContentHasValidBody
+        ? stripHtml(fresh.content || '')
+        : '';
       const freshSummaryPlainLength = stripHtml(fresh.summary || '').length;
       const previousLength = Math.max(
         freshContentPlainText.length,
@@ -1040,6 +1123,16 @@ export function applyArticleContentUpgrade(
       );
       const htmlChanged = sanitizedContent !== (fresh.content || '');
       const plainTextChanged = extractedPlainText !== freshContentPlainText;
+      const allowArchivePaywallReplacement =
+        options.source === 'archive' &&
+        plainTextChanged &&
+        extractedPlainLength >= MIN_EXTRACTED_ARTICLE_TEXT_LENGTH &&
+        extractedPlainLength > freshSummaryPlainLength &&
+        isLikelyTruncatedOrPaywalledArticleBody(fresh.content, fresh.summary) &&
+        !isLikelyTruncatedOrPaywalledArticleBody(
+          sanitizedContent,
+          fresh.summary,
+        );
       const allowSelectorShorterReplacement =
         htmlChanged &&
         extractedPlainLength > 0 &&
@@ -1060,6 +1153,7 @@ export function applyArticleContentUpgrade(
           : htmlChanged);
       const textUpgraded =
         extractedPlainLength > previousLength ||
+        allowArchivePaywallReplacement ||
         allowSelectorShorterReplacement ||
         allowForcedShorterReplacement;
       const restoresMissingIds =
@@ -1136,6 +1230,9 @@ export function applyArticleContentUpgrade(
               upgraded: true,
               status: 'upgraded',
               source: options.source,
+              ...(options.source === 'archive' && archiveBaseUrl
+                ? { archiveUrl: archiveBaseUrl }
+                : {}),
               ...(selectorMatched ? { selectorMatched: true } : {}),
             },
             now: commitNow,
@@ -1255,6 +1352,9 @@ export function applyArticleContentUpgrade(
             upgraded: true,
             status: 'upgraded',
             source: options.source,
+            ...(options.source === 'archive' && archiveBaseUrl
+              ? { archiveUrl: archiveBaseUrl }
+              : {}),
             ...(selectorMatched ? { selectorMatched: true } : {}),
           },
           now: commitNow,
