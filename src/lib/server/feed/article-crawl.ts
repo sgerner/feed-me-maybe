@@ -24,6 +24,7 @@ import {
   hasStoredSensitiveFeedCredentials,
   inspectStoredFeedSecrets,
   isSameHttpOrigin,
+  resolveFeedPublisherArticleAuth,
 } from '#lib/server/feed-auth.ts';
 import {
   enqueueAiProcess,
@@ -445,71 +446,10 @@ export function readSchemaTolerantFeedPublisherAuth(
     };
   }
 
-  const hasStoredCredentials = hasStoredSensitiveFeedCredentials(row);
-  const inspected = inspectStoredFeedSecrets(row);
-  if (inspected.unreadableError) {
-    return {
-      hasSensitiveHeaders: true,
-      hasStoredCredentials: true,
-      unreadableError: inspected.unreadableError,
-      secrets: [],
-    };
-  }
-
-  const authUsername = row.auth_username?.trim() || '';
-  const authPassword = inspected.authPassword;
-  const cookieHeader = inspected.cookieHeader.trim();
-  const userAgent = row.user_agent?.trim() || '';
-  const secrets = [authPassword, cookieHeader].filter(Boolean);
-
-  const feedUrl = row.url?.trim() || '';
-  let feedOrigin = '';
-  try {
-    const parsed = new URL(feedUrl);
-    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-      feedOrigin = parsed.origin;
-    }
-  } catch {
-    feedOrigin = '';
-  }
-
-  const allowCredentials =
-    Boolean(feedOrigin) &&
-    row.poll_suspended_reason !== 'auth_redirect' &&
-    isSameHttpOrigin(targetUrl, feedOrigin);
-  const sameOriginStoredCredentials =
-    Boolean(feedOrigin) &&
-    isSameHttpOrigin(targetUrl, feedOrigin) &&
-    hasStoredCredentials;
-
-  const authorization =
-    allowCredentials && (authUsername || authPassword)
-      ? `Basic ${Buffer.from(`${authUsername}:${authPassword}`, 'utf8').toString('base64')}`
-      : undefined;
-  const cookie = allowCredentials && cookieHeader ? cookieHeader : undefined;
-  const hasSensitiveHeaders = Boolean(
-    authorization || cookie || sameOriginStoredCredentials,
-  );
-
-  if (!authorization && !cookie && !userAgent) {
-    return {
-      hasSensitiveHeaders,
-      hasStoredCredentials,
-      secrets,
-    };
-  }
-
-  return {
-    options: {
-      ...(feedOrigin ? { feedOrigin } : {}),
-      ...(authorization ? { authorization } : {}),
-      ...(cookie ? { cookie } : {}),
-      ...(userAgent ? { userAgent } : {}),
-    },
-    hasSensitiveHeaders,
-    hasStoredCredentials,
-    secrets,
-  };
+  return resolveFeedPublisherArticleAuth(row, targetUrl, {
+    trimUsername: true,
+    blockAuthRedirect: true,
+  });
 }
 
 async function fetchArticlePublisherWithDiagnostics(

@@ -6,6 +6,8 @@ import {
   buildPublisherArticleRequestOptions,
   buildStoredFeedCrawlAuthFingerprint,
   extractFeedUrlCredentials,
+  getHttpOrigin,
+  isSameHttpOrigin,
   MAX_FEED_AUTH_PASSWORD_LENGTH,
   MAX_FEED_AUTH_USERNAME_LENGTH,
   MAX_FEED_COOKIE_HEADER_LENGTH,
@@ -13,6 +15,7 @@ import {
   protectFeedSecret,
   redactFeedSecrets,
   redactUrlCredentials,
+  resolveFeedPublisherArticleAuth,
   resolveStoredFeedOutboundHeaders,
   revealFeedSecret,
   validateFeedAuthPassword,
@@ -20,6 +23,7 @@ import {
   validateFeedCookieHeader,
   validateFeedUserAgent,
 } from './feed-auth';
+import { isSamePublisherOrigin } from './archive';
 
 describe('feed-auth encryption, URL extraction, validation, and redaction', () => {
   it('keys preview and crawl credential fingerprints with APP_SECRET', () => {
@@ -324,5 +328,205 @@ describe('feed-auth encryption, URL extraction, validation, and redaction', () =
         process.env.APP_SECRET = previousSecret;
       }
     }
+  });
+
+  it('preserves exact validator field tags, error messages, and password whitespace handling', () => {
+    expect(validateFeedAuthUsername(null)).toEqual({ valid: true, value: '' });
+    expect(validateFeedAuthUsername('   ')).toEqual({ valid: true, value: '' });
+    expect(validateFeedAuthUsername('  reader_1  ')).toEqual({
+      valid: true,
+      value: 'reader_1',
+    });
+    expect(validateFeedAuthUsername(42)).toEqual({
+      valid: false,
+      error: 'auth_username must be a string',
+      field: 'auth_username',
+    });
+    expect(validateFeedAuthUsername('bad\nuser')).toEqual({
+      valid: false,
+      error: 'Username must not contain CR, LF, or null characters',
+      field: 'auth_username',
+    });
+    expect(validateFeedAuthUsername('bad:user')).toEqual({
+      valid: false,
+      error: 'Basic Auth username must not contain a colon (:)',
+      field: 'auth_username',
+    });
+    expect(
+      validateFeedAuthUsername('u'.repeat(MAX_FEED_AUTH_USERNAME_LENGTH + 1)),
+    ).toEqual({
+      valid: false,
+      error: `Username must be ${MAX_FEED_AUTH_USERNAME_LENGTH} characters or fewer`,
+      field: 'auth_username',
+    });
+
+    // Passwords preserve surrounding whitespace rather than trimming
+    expect(validateFeedAuthPassword('  spaced pass  ')).toEqual({
+      valid: true,
+      value: '  spaced pass  ',
+    });
+    expect(validateFeedAuthPassword(123)).toEqual({
+      valid: false,
+      error: 'auth_password must be a string',
+      field: 'auth_password',
+    });
+    expect(validateFeedAuthPassword('bad\0pass')).toEqual({
+      valid: false,
+      error: 'Password must not contain CR, LF, or null characters',
+      field: 'auth_password',
+    });
+    expect(
+      validateFeedAuthPassword('p'.repeat(MAX_FEED_AUTH_PASSWORD_LENGTH + 1)),
+    ).toEqual({
+      valid: false,
+      error: `Password must be ${MAX_FEED_AUTH_PASSWORD_LENGTH} characters or fewer`,
+      field: 'auth_password',
+    });
+
+    expect(validateFeedCookieHeader('  sid=abc  ')).toEqual({
+      valid: true,
+      value: 'sid=abc',
+    });
+    expect(validateFeedCookieHeader({})).toEqual({
+      valid: false,
+      error: 'cookie_header must be a string',
+      field: 'cookie_header',
+    });
+    expect(validateFeedCookieHeader('sid=1\r\n')).toEqual({
+      valid: false,
+      error: 'Cookie header must not contain CR, LF, or null characters',
+      field: 'cookie_header',
+    });
+    expect(
+      validateFeedCookieHeader('c'.repeat(MAX_FEED_COOKIE_HEADER_LENGTH + 1)),
+    ).toEqual({
+      valid: false,
+      error: `Cookie header must be ${MAX_FEED_COOKIE_HEADER_LENGTH} characters or fewer`,
+      field: 'cookie_header',
+    });
+
+    expect(validateFeedUserAgent('  FeedBot/1.0  ')).toEqual({
+      valid: true,
+      value: 'FeedBot/1.0',
+    });
+    expect(validateFeedUserAgent(false)).toEqual({
+      valid: false,
+      error: 'user_agent must be a string',
+      field: 'user_agent',
+    });
+    expect(validateFeedUserAgent('Bot\nEvil')).toEqual({
+      valid: false,
+      error: 'User-Agent must not contain CR, LF, or null characters',
+      field: 'user_agent',
+    });
+    expect(
+      validateFeedUserAgent('a'.repeat(MAX_FEED_USER_AGENT_LENGTH + 1)),
+    ).toEqual({
+      valid: false,
+      error: `User-Agent must be ${MAX_FEED_USER_AGENT_LENGTH} characters or fewer`,
+      field: 'user_agent',
+    });
+  });
+
+  it('normalizes HTTP(S) origins and shares isSameHttpOrigin with archive isSamePublisherOrigin', () => {
+    expect(isSamePublisherOrigin).toBe(isSameHttpOrigin);
+
+    expect(getHttpOrigin('  https://Members.Example.com:8443/rss.xml  ')).toBe(
+      'https://members.example.com:8443',
+    );
+    expect(getHttpOrigin('http://example.com/feed')).toBe('http://example.com');
+    expect(getHttpOrigin('ftp://example.com/feed')).toBeNull();
+    expect(getHttpOrigin('javascript:alert(1)')).toBeNull();
+    expect(getHttpOrigin('not-a-url')).toBeNull();
+    expect(getHttpOrigin('')).toBeNull();
+    expect(getHttpOrigin(null)).toBeNull();
+
+    expect(
+      isSamePublisherOrigin(
+        'https://members.example.com/posts/1',
+        '  https://members.example.com/rss.xml  ',
+      ),
+    ).toBe(true);
+    expect(
+      isSamePublisherOrigin(
+        'https://members.example.com:8443/posts/1',
+        'https://members.example.com/rss.xml',
+      ),
+    ).toBe(false);
+    expect(
+      isSamePublisherOrigin(
+        'ftp://members.example.com/a',
+        'ftp://members.example.com/b',
+      ),
+    ).toBe(false);
+  });
+
+  it('supports configurable username trimming and auth_redirect gating in resolveFeedPublisherArticleAuth while preserving buildPublisherArticleRequestOptions outputs', () => {
+    const row = {
+      url: '  https://members.example.com/feed.xml  ',
+      auth_username: '  alice  ',
+      auth_password: protectFeedSecret('s3cr3t'),
+      cookie_header: protectFeedSecret('  sid=xyz  '),
+      user_agent: '  CustomReader/2.0  ',
+      poll_suspended_reason: 'auth_redirect',
+    };
+
+    // buildPublisherArticleRequestOptions preserves untrimmed usernames on active rows and blocks credentials on auth_redirect rows
+    expect(
+      buildPublisherArticleRequestOptions(
+        { ...row, poll_suspended_reason: null },
+        'https://members.example.com/posts/1',
+      ),
+    ).toEqual({
+      authorization: buildBasicAuthorizationHeader('  alice  ', 's3cr3t'),
+      cookie: 'sid=xyz',
+      userAgent: 'CustomReader/2.0',
+      feedOrigin: 'https://members.example.com',
+    });
+
+    expect(
+      buildPublisherArticleRequestOptions(
+        row,
+        'https://members.example.com/posts/1',
+      ),
+    ).toEqual({
+      userAgent: 'CustomReader/2.0',
+      feedOrigin: 'https://members.example.com',
+    });
+
+    // Parameterized helper toggles username trimming and auth_redirect checks independently
+    expect(
+      resolveFeedPublisherArticleAuth(
+        row,
+        'https://members.example.com/posts/1',
+        { trimUsername: true, blockAuthRedirect: false },
+      ),
+    ).toEqual({
+      options: {
+        authorization: buildBasicAuthorizationHeader('alice', 's3cr3t'),
+        cookie: 'sid=xyz',
+        userAgent: 'CustomReader/2.0',
+        feedOrigin: 'https://members.example.com',
+      },
+      hasSensitiveHeaders: true,
+      hasStoredCredentials: true,
+      secrets: ['s3cr3t', 'sid=xyz'],
+    });
+
+    expect(
+      resolveFeedPublisherArticleAuth(
+        row,
+        'https://members.example.com/posts/1',
+        { trimUsername: true, blockAuthRedirect: true },
+      ),
+    ).toEqual({
+      options: {
+        userAgent: 'CustomReader/2.0',
+        feedOrigin: 'https://members.example.com',
+      },
+      hasSensitiveHeaders: true,
+      hasStoredCredentials: true,
+      secrets: ['s3cr3t', 'sid=xyz'],
+    });
   });
 });
