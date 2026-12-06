@@ -174,6 +174,7 @@
     feed_url?: string | null;
     feed_site_url?: string | null;
     feed_category?: string | null;
+    feed_enabled?: boolean | number | null;
     feed_use_proxy?: boolean | number | null;
     feed_open_mode?: string | null;
     feed_css_selector?: string | null;
@@ -195,7 +196,9 @@
     feed_remove_selector?: string | null;
   };
 
-  let { data: pageData } = $props<{
+  let {
+    data: pageData,
+  }: {
     data: {
       article: ArticleData;
       effectiveMode?: 'app' | 'iframe' | 'proxy' | 'archive';
@@ -205,7 +208,7 @@
       markedReadOnOpen?: boolean;
       crawlStatus?: ReaderCrawlStatus;
     };
-  }>();
+  } = $props();
 
   const article = $derived(pageData.article);
   const requestedMode = $derived.by<
@@ -4373,12 +4376,13 @@
                   fill="none"
                   stroke="currentColor"
                   stroke-width="2"
-                  ><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2" /><circle
+                >
+                  <path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2" /><circle
                     cx="12"
                     cy="7"
                     r="4"
-                  /></svg
-                >
+                  />
+                </svg>
                 {#key `${article.id}:${article.author}`}
                   <span bind:this={readerAuthorEl}>{article.author}</span>
                 {/key}
@@ -4393,7 +4397,8 @@
                 fill="none"
                 stroke="currentColor"
                 stroke-width="2"
-                ><rect x="3" y="4" width="18" height="18" rx="2" ry="2" /><line
+              >
+                <rect x="3" y="4" width="18" height="18" rx="2" ry="2" /><line
                   x1="16"
                   y1="2"
                   x2="16"
@@ -4403,8 +4408,8 @@
                   y1="10"
                   x2="21"
                   y2="10"
-                /></svg
-              >
+                />
+              </svg>
               {article.published_at
                 ? new Date(article.published_at).toLocaleDateString(undefined, {
                     weekday: 'short',
@@ -4429,15 +4434,16 @@
                   fill="none"
                   stroke="currentColor"
                   stroke-width="2"
-                  ><path
+                >
+                  <path
                     d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"
                   /><polyline points="15 3 21 3 21 9" /><line
                     x1="10"
                     y1="14"
                     x2="21"
                     y2="3"
-                  /></svg
-                >
+                  />
+                </svg>
                 Visit Source
               </a>
             {/if}
@@ -4458,10 +4464,11 @@
                   stroke="currentColor"
                   stroke-width="2"
                   aria-hidden="true"
-                  ><path
-                    d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"
-                  /></svg
                 >
+                  <path
+                    d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"
+                  />
+                </svg>
                 Discussion
               </a>
             {/if}
@@ -4496,12 +4503,13 @@
                 fill="none"
                 stroke="currentColor"
                 stroke-width="2"
-                ><path
+              >
+                <path
                   d="M12 2a10 10 0 1 0 10 10 4 4 0 0 1-5-5 4 4 0 0 1-5-5"
                 /><path d="M8.5 8.5v.01" /><path d="M16 15.5v.01" /><path
                   d="M12 12v.01"
-                /><path d="M11 17v.01" /><path d="M7 14v.01" /></svg
-              >
+                /><path d="M11 17v.01" /><path d="M7 14v.01" />
+              </svg>
               AI Summary
             </div>
             <div
@@ -4570,8 +4578,10 @@
                 <kbd
                   aria-hidden="true"
                   class="hidden rounded border border-white/10 bg-white/5 px-1.5 py-0.5 font-mono text-[11px] font-normal text-surface-300 sm:inline-block"
-                  title="Press [ to toggle table of contents">[</kbd
+                  title="Press [ to toggle table of contents"
                 >
+                  [
+                </kbd>
                 <svg
                   xmlns="http://www.w3.org/2000/svg"
                   width="14"
@@ -4669,9 +4679,9 @@
         {/if}
       </div>
 
-      <span id={READER_SPEECH_DESCRIPTION_ID} class="sr-only" data-tts-ignore
-        >{activeSpeechDescription}</span
-      >
+      <span id={READER_SPEECH_DESCRIPTION_ID} class="sr-only" data-tts-ignore>
+        {activeSpeechDescription}
+      </span>
       <div
         id="reader-tts-status"
         class="sr-only"
@@ -4972,10 +4982,11 @@
         stroke-linecap="round"
         stroke-linejoin="round"
         aria-hidden="true"
-        ><path d="M11 5 6 9H2v6h4l5 4z" /><path
-          d="M15.54 8.46a5 5 0 0 1 0 7.07"
-        /><path d="M19.07 4.93a10 10 0 0 1 0 14.14" /></svg
       >
+        <path d="M11 5 6 9H2v6h4l5 4z" /><path
+          d="M15.54 8.46a5 5 0 0 1 0 7.07"
+        /><path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
+      </svg>
     {/snippet}
 
     {#snippet ttsTransportIcon(kind: TtsTransportIconKind, size: number)}
@@ -4991,13 +5002,14 @@
           stroke-linecap="round"
           stroke-linejoin="round"
           aria-hidden="true"
-          ><polygon points="19 20 9 12 19 4 19 20" /><line
+        >
+          <polygon points="19 20 9 12 19 4 19 20" /><line
             x1="5"
             y1="19"
             x2="5"
             y2="5"
-          /></svg
-        >
+          />
+        </svg>
       {:else if kind === 'pause'}
         <svg
           xmlns="http://www.w3.org/2000/svg"
@@ -5006,14 +5018,15 @@
           viewBox="0 0 24 24"
           fill="currentColor"
           aria-hidden="true"
-          ><rect x="6" y="5" width="4" height="14" rx="1" /><rect
+        >
+          <rect x="6" y="5" width="4" height="14" rx="1" /><rect
             x="14"
             y="5"
             width="4"
             height="14"
             rx="1"
-          /></svg
-        >
+          />
+        </svg>
       {:else if kind === 'play'}
         <svg
           xmlns="http://www.w3.org/2000/svg"
@@ -5021,8 +5034,10 @@
           height={size}
           viewBox="0 0 24 24"
           fill="currentColor"
-          aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4" /></svg
+          aria-hidden="true"
         >
+          <polygon points="6 4 20 12 6 20 6 4" />
+        </svg>
       {:else if kind === 'next'}
         <svg
           xmlns="http://www.w3.org/2000/svg"
@@ -5035,13 +5050,14 @@
           stroke-linecap="round"
           stroke-linejoin="round"
           aria-hidden="true"
-          ><polygon points="5 4 15 12 5 20 5 4" /><line
+        >
+          <polygon points="5 4 15 12 5 20 5 4" /><line
             x1="19"
             y1="5"
             x2="19"
             y2="19"
-          /></svg
-        >
+          />
+        </svg>
       {:else if kind === 'stop'}
         <svg
           xmlns="http://www.w3.org/2000/svg"
@@ -5050,8 +5066,9 @@
           viewBox="0 0 24 24"
           fill="currentColor"
           aria-hidden="true"
-          ><rect x="6" y="6" width="12" height="12" rx="2" /></svg
         >
+          <rect x="6" y="6" width="12" height="12" rx="2" />
+        </svg>
       {:else}
         <svg
           xmlns="http://www.w3.org/2000/svg"
@@ -5064,7 +5081,8 @@
           stroke-linecap="round"
           stroke-linejoin="round"
           aria-hidden="true"
-          ><circle cx="12" cy="12" r="7" /><circle cx="12" cy="12" r="2" /><line
+        >
+          <circle cx="12" cy="12" r="7" /><circle cx="12" cy="12" r="2" /><line
             x1="12"
             y1="2"
             x2="12"
@@ -5074,8 +5092,8 @@
             y1="12"
             x2="5"
             y2="12"
-          /><line x1="19" y1="12" x2="22" y2="12" /></svg
-        >
+          /><line x1="19" y1="12" x2="22" y2="12" />
+        </svg>
       {/if}
     {/snippet}
 
@@ -5243,8 +5261,10 @@
           stroke-width="2"
           stroke-linecap="round"
           stroke-linejoin="round"
-          aria-hidden="true"><path d="m15 18-6-6 6-6" /></svg
+          aria-hidden="true"
         >
+          <path d="m15 18-6-6 6-6" />
+        </svg>
       </a>
 
       {#if previousId}
@@ -5267,8 +5287,9 @@
             stroke-linecap="round"
             stroke-linejoin="round"
             aria-hidden="true"
-            ><path d="M19 12H5" /><path d="m12 19-7-7 7-7" /></svg
           >
+            <path d="M19 12H5" /><path d="m12 19-7-7 7-7" />
+          </svg>
         </a>
       {/if}
       {#if nextId}
@@ -5291,8 +5312,9 @@
             stroke-linecap="round"
             stroke-linejoin="round"
             aria-hidden="true"
-            ><path d="M5 12h14" /><path d="m12 5 7 7-7 7" /></svg
           >
+            <path d="M5 12h14" /><path d="m12 5 7 7-7 7" />
+          </svg>
         </a>
       {:else if canLoadMoreNext}
         <button
@@ -5324,8 +5346,9 @@
               stroke-linecap="round"
               stroke-linejoin="round"
               aria-hidden="true"
-              ><path d="M5 12h14" /><path d="m12 5 7 7-7 7" /></svg
             >
+              <path d="M5 12h14" /><path d="m12 5 7 7-7 7" />
+            </svg>
           {/if}
         </button>
       {/if}
@@ -5355,10 +5378,9 @@
             stroke-linecap="round"
             stroke-linejoin="round"
             aria-hidden="true"
-            ><path
-              d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"
-            /></svg
           >
+            <path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z" />
+          </svg>
         {/snippet}
       </ToggleButton>
 
@@ -5401,8 +5423,10 @@
               stroke-width="2"
               stroke-linecap="round"
               stroke-linejoin="round"
-              aria-hidden="true"><path d="m5 12 4 4L19 6" /></svg
+              aria-hidden="true"
             >
+              <path d="m5 12 4 4L19 6" />
+            </svg>
           {/if}
         {/snippet}
       </ToggleButton>
@@ -5436,12 +5460,13 @@
           stroke-linecap="round"
           stroke-linejoin="round"
           aria-hidden="true"
-          ><circle cx="18" cy="5" r="3" /><circle cx="6" cy="12" r="3" /><circle
+        >
+          <circle cx="18" cy="5" r="3" /><circle cx="6" cy="12" r="3" /><circle
             cx="18"
             cy="19"
             r="3"
-          /><path d="m8.6 13.5 6.8 4" /><path d="m15.4 6.5-6.8 4" /></svg
-        >
+          /><path d="m8.6 13.5 6.8 4" /><path d="m15.4 6.5-6.8 4" />
+        </svg>
       </button>
 
       <details
@@ -5512,10 +5537,11 @@
                   stroke="currentColor"
                   stroke-width="2"
                   aria-hidden="true"
-                  ><path d="M7 10v12" /><path
-                    d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2h0a3.13 3.13 0 0 1 3 3.88Z"
-                  /></svg
                 >
+                  <path d="M7 10v12" /><path
+                    d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2h0a3.13 3.13 0 0 1 3 3.88Z"
+                  />
+                </svg>
               {/snippet}
             </ToggleButton>
             <button
@@ -5552,10 +5578,11 @@
                 stroke="currentColor"
                 stroke-width="2"
                 aria-hidden="true"
-                ><path d="M17 14V2" /><path
-                  d="M9 18.12 10 14H4.17a2 2 0 0 1-1.92-2.56l2.33-8A2 2 0 0 1 6.5 2H20a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2.76a2 2 0 0 0-1.79 1.11L12 22h0a3.13 3.13 0 0 1-3-3.88Z"
-                /></svg
               >
+                <path d="M17 14V2" /><path
+                  d="M9 18.12 10 14H4.17a2 2 0 0 1-1.92-2.56l2.33-8A2 2 0 0 1 6.5 2H20a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2.76a2 2 0 0 0-1.79 1.11L12 22h0a3.13 3.13 0 0 1-3-3.88Z"
+                />
+              </svg>
               <span class="ml-1.5">Dislike</span>
             </button>
           </div>
@@ -5809,15 +5836,16 @@
               stroke="currentColor"
               stroke-width="2"
               aria-hidden="true"
-              ><path
+            >
+              <path
                 d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"
               /><polyline points="15 3 21 3 21 9" /><line
                 x1="10"
                 y1="14"
                 x2="21"
                 y2="3"
-              /></svg
-            >
+              />
+            </svg>
             <span class="ml-1.5">Source</span>
           </a>
 
@@ -5842,10 +5870,11 @@
                 stroke-linecap="round"
                 stroke-linejoin="round"
                 aria-hidden="true"
-                ><path
-                  d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"
-                /></svg
               >
+                <path
+                  d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"
+                />
+              </svg>
               <span class="ml-1.5">Discussion</span>
             </a>
           {/if}
@@ -5894,10 +5923,11 @@
                 stroke="currentColor"
                 stroke-width="2"
                 aria-hidden="true"
-                ><path d="M3 6h18" /><path
-                  d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"
-                /><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2" /></svg
               >
+                <path d="M3 6h18" /><path
+                  d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"
+                /><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2" />
+              </svg>
             {/if}
             <span class="ml-1.5">{canRestore ? 'Restore' : 'Hide'}</span>
           </button>

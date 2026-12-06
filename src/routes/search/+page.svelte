@@ -1767,35 +1767,35 @@
         <summary class="cursor-pointer text-primary-300">Search tips</summary>
         <p class="mt-2 leading-relaxed">
           Scope fields with
-          <code class="rounded bg-white/10 px-1.5 py-0.5 text-primary-300"
-            >title:</code
-          >,
-          <code class="rounded bg-white/10 px-1.5 py-0.5 text-primary-300"
-            >author:</code
-          >,
-          <code class="rounded bg-white/10 px-1.5 py-0.5 text-primary-300"
-            >content:</code
-          >,
-          <code class="rounded bg-white/10 px-1.5 py-0.5 text-primary-300"
-            >domain:</code
-          >, or
-          <code class="rounded bg-white/10 px-1.5 py-0.5 text-primary-300"
-            >url:</code
-          >. Exclude noisy matches with
-          <code class="rounded bg-white/10 px-1.5 py-0.5 text-primary-300"
-            >-author:Name</code
-          >
+          <code class="rounded bg-white/10 px-1.5 py-0.5 text-primary-300">
+            title:
+          </code>,
+          <code class="rounded bg-white/10 px-1.5 py-0.5 text-primary-300">
+            author:
+          </code>,
+          <code class="rounded bg-white/10 px-1.5 py-0.5 text-primary-300">
+            content:
+          </code>,
+          <code class="rounded bg-white/10 px-1.5 py-0.5 text-primary-300">
+            domain:
+          </code>, or
+          <code class="rounded bg-white/10 px-1.5 py-0.5 text-primary-300">
+            url:
+          </code>. Exclude noisy matches with
+          <code class="rounded bg-white/10 px-1.5 py-0.5 text-primary-300">
+            -author:Name
+          </code>
           or
-          <code class="rounded bg-white/10 px-1.5 py-0.5 text-primary-300"
-            >NOT feed:"Feed"</code
-          >, and use rolling dates like
-          <code class="rounded bg-white/10 px-1.5 py-0.5 text-primary-300"
-            >after:7d</code
-          >
+          <code class="rounded bg-white/10 px-1.5 py-0.5 text-primary-300">
+            NOT feed:"Feed"
+          </code>, and use rolling dates like
+          <code class="rounded bg-white/10 px-1.5 py-0.5 text-primary-300">
+            after:7d
+          </code>
           or
-          <code class="rounded bg-white/10 px-1.5 py-0.5 text-primary-300"
-            >date:P1W/</code
-          >.
+          <code class="rounded bg-white/10 px-1.5 py-0.5 text-primary-300">
+            date:P1W/
+          </code>.
         </p>
       </details>
     {/snippet}
@@ -1821,8 +1821,9 @@
         fill="none"
         stroke="currentColor"
         stroke-width="2"
-        ><circle cx="11" cy="11" r="7" /><path d="m20 20-4-4" /></svg
       >
+        <circle cx="11" cy="11" r="7" /><path d="m20 20-4-4" />
+      </svg>
       <input
         id="search-query"
         bind:this={searchInputEl}
@@ -1864,8 +1865,10 @@
       <button
         class="btn preset-filled-primary-500 absolute right-2 top-2 h-10"
         type="submit"
-        disabled={loading}>{loading ? 'Searching…' : 'Search'}</button
+        disabled={loading}
       >
+        {loading ? 'Searching…' : 'Search'}
+      </button>
     </div>
     {#if showOperatorSuggestions}
       <div
@@ -1874,9 +1877,9 @@
         aria-label="Search operator suggestions"
         class="mt-2 flex flex-wrap items-center gap-1.5 rounded-sm border border-white/10 bg-surface-900/80 p-2 backdrop-blur-md"
       >
-        <span class="px-1.5 text-[11px] font-semibold text-surface-400"
-          >Operators:</span
-        >
+        <span class="px-1.5 text-[11px] font-semibold text-surface-400">
+          Operators:
+        </span>
         {#each operatorSuggestions as suggestion, idx (suggestion.label)}
           <button
             id="search-suggestion-{idx}"
@@ -1891,12 +1894,12 @@
             onmousedown={(event) => event.preventDefault()}
             onclick={() => selectOperatorSuggestion(suggestion)}
           >
-            <code class="font-mono text-[11px] text-primary-300"
-              >{suggestion.label}</code
-            >
-            <span class="hidden text-[11px] text-surface-400 sm:inline"
-              >{suggestion.description}</span
-            >
+            <code class="font-mono text-[11px] text-primary-300">
+              {suggestion.label}
+            </code>
+            <span class="hidden text-[11px] text-surface-400 sm:inline">
+              {suggestion.description}
+            </span>
           </button>
         {/each}
       </div>
@@ -1917,8 +1920,10 @@
           title={isRelevanceDisabled
             ? 'Enter a search term or filter to sort by relevance'
             : undefined}
-          onclick={() => applySort(option.value)}>{option.label}</button
+          onclick={() => applySort(option.value)}
         >
+          {option.label}
+        </button>
       {/each}
     </div>
     <button
@@ -1927,25 +1932,26 @@
       aria-expanded={showFilters}
       aria-controls="search-filter-group"
       onclick={() => (showFilters = !showFilters)}
-      >{showFilters
+    >
+      {showFilters
         ? 'Hide filters'
         : 'Show filters'}{#if derivedToolbar.activeFilterCount > 0}
-        <span class="ml-1 text-primary-300"
-          >· {derivedToolbar.activeFilterCount}</span
-        >{/if}</button
-    >
+        <span class="ml-1 text-primary-300">
+          · {derivedToolbar.activeFilterCount}
+        </span>{/if}
+    </button>
     {#snippet actions()}
       {#if searched}
-        <span class="text-xs text-surface-400"
-          >{total}
+        <span class="text-xs text-surface-400">
+          {total}
           {offlineResults
             ? total === 1
               ? 'cached match'
               : 'cached matches'
             : total === 1
               ? 'match'
-              : 'matches'}</span
-        >
+              : 'matches'}
+        </span>
         {#if buildSearchQuery(true)}
           <button
             id="save-search-toggle"
@@ -1958,8 +1964,10 @@
             use:escapeDismiss={{
               enabled: showSaveSearch,
               onEscape: (node) => void dismissSaveSearchForm(node),
-            }}>Save search</button
+            }}
           >
+            Save search
+          </button>
         {/if}
       {/if}
     {/snippet}
@@ -1986,8 +1994,10 @@
                 ? 'border-primary-400/40 bg-primary-500/15 text-primary-200'
                 : 'border-white/10 bg-white/5 text-surface-300 hover:border-white/20 hover:text-surface-200'}"
               aria-pressed={activeFilter === filter.value}
-              onclick={() => applyFilter(filter.value)}>{filter.label}</button
+              onclick={() => applyFilter(filter.value)}
             >
+              {filter.label}
+            </button>
           {/each}
         </div>
 
@@ -2088,9 +2098,9 @@
     >
       <summary class="cursor-pointer text-sm font-semibold text-surface-100">
         Saved searches{#if savedSearches.length > 0}
-          <span class="ml-1 text-xs font-normal text-surface-300"
-            >({savedSearches.length})</span
-          >{/if}
+          <span class="ml-1 text-xs font-normal text-surface-300">
+            ({savedSearches.length})
+          </span>{/if}
       </summary>
       <div class="mt-3 flex flex-wrap items-center justify-between gap-3">
         <form
@@ -2107,9 +2117,9 @@
             void saveCurrentSearch();
           }}
         >
-          <label class="sr-only" for="saved-search-name"
-            >Saved search name</label
-          >
+          <label class="sr-only" for="saved-search-name">
+            Saved search name
+          </label>
           <input
             id="saved-search-name"
             bind:this={saveSearchNameInputEl}
@@ -2143,14 +2153,17 @@
                 event,
                 savingSearch || !saveSearchName.trim(),
               );
-            }}>Save</button
+            }}
           >
+            Save
+          </button>
           <button
             type="button"
             class="btn preset-tonal h-9"
             onclick={(event) => void dismissSaveSearchForm(event.currentTarget)}
-            >Cancel</button
           >
+            Cancel
+          </button>
         </form>
       </div>
       {#if savedSearchError && savedSearchErrorId === null}
@@ -2278,8 +2291,10 @@
                           <option
                             value={option.value}
                             disabled={option.value === 'relevance' &&
-                              !editingCanSortByRelevance}>{option.label}</option
+                              !editingCanSortByRelevance}
                           >
+                            {option.label}
+                          </option>
                         {/each}
                       </select>
                     </label>
@@ -2299,8 +2314,10 @@
                         type="submit"
                         class="btn preset-filled-secondary-500 h-9 px-3 text-xs"
                         disabled={!editingSavedSearchName.trim() ||
-                          !editingSavedSearchQuery.trim()}>Save changes</button
+                          !editingSavedSearchQuery.trim()}
                       >
+                        Save changes
+                      </button>
                       <button
                         type="button"
                         class="btn preset-tonal h-9 px-3 text-xs"
@@ -2308,8 +2325,10 @@
                           void cancelEditSavedSearch(
                             savedSearch.id,
                             event.currentTarget,
-                          )}>Cancel</button
+                          )}
                       >
+                        Cancel
+                      </button>
                     </div>
                   </div>
                 </form>
@@ -2325,28 +2344,32 @@
                         ? 'border-primary-400/40 bg-primary-500/15 text-primary-200'
                         : 'border-white/10 bg-white/5 text-surface-100 hover:border-secondary-400/40 hover:text-secondary-200'}"
                       onclick={() => loadSavedSearch(savedSearch)}
-                      >{savedSearch.name}</button
                     >
+                      {savedSearch.name}
+                    </button>
                     <code
                       class="rounded bg-white/5 px-2 py-0.5 font-mono text-xs text-primary-200"
-                      >{savedSearch.query}</code
                     >
+                      {savedSearch.query}
+                    </code>
                     <span
                       class="rounded-full border border-white/10 bg-white/5 px-2.5 py-0.5 text-[11px] font-medium text-surface-200"
-                      >{sortLabel(savedSearch.sort)}</span
                     >
+                      {sortLabel(savedSearch.sort)}
+                    </span>
                     {#if !isReadOnlySearchQuery(savedSearch.query)}
                       <span
                         class={savedSearch.unreadCount > 0
                           ? 'rounded-full bg-primary-500/15 px-2.5 py-0.5 text-[11px] font-bold text-primary-300'
                           : 'rounded-full bg-white/5 px-2.5 py-0.5 text-[11px] font-medium text-surface-300'}
-                        >{savedSearch.unreadCount} unread</span
                       >
+                        {savedSearch.unreadCount} unread
+                      </span>
                     {/if}
-                    <span class="text-xs text-surface-300"
-                      >{savedSearch.totalCount}
-                      {savedSearch.totalCount === 1 ? 'match' : 'matches'}</span
-                    >
+                    <span class="text-xs text-surface-300">
+                      {savedSearch.totalCount}
+                      {savedSearch.totalCount === 1 ? 'match' : 'matches'}
+                    </span>
                   </div>
                   <div class="flex flex-wrap items-center gap-2">
                     <ToggleButton
@@ -2383,8 +2406,9 @@
                       data-saved-search-edit={savedSearch.id}
                       aria-label={`Edit saved search ${savedSearch.name}`}
                       onclick={() => beginEditSavedSearch(savedSearch)}
-                      >Edit</button
                     >
+                      Edit
+                    </button>
                     <button
                       type="button"
                       class="btn preset-tonal h-8 px-3 text-xs"
@@ -2393,8 +2417,10 @@
                         void deleteSavedSearch(
                           savedSearch.id,
                           savedSearch.name,
-                        )}>Delete</button
+                        )}
                     >
+                      Delete
+                    </button>
                   </div>
                 </div>
               {/if}
@@ -2439,8 +2465,10 @@
         onclick={() => {
           resetSearchScrollAndSnapshot();
           void runSearch();
-        }}>Try again</button
+        }}
       >
+        Try again
+      </button>
     </div>
   {:else if loading}
     <div

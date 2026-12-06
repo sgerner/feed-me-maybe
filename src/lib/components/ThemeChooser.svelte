@@ -24,9 +24,9 @@
     class="flex flex-wrap items-center justify-between gap-2 text-xs text-surface-300"
   >
     <p>
-      Current theme: <span class="font-semibold text-surface-200"
-        >{currentTheme.label}</span
-      >
+      Current theme: <span class="font-semibold text-surface-200">
+        {currentTheme.label}
+      </span>
     </p>
     <p>Choose a preview to apply it instantly.</p>
   </div>
@@ -64,8 +64,10 @@
                 viewBox="0 0 24 24"
                 fill="none"
                 stroke="currentColor"
-                stroke-width="4"><path d="M20 6 9 17l-5-5" /></svg
+                stroke-width="4"
               >
+                <path d="M20 6 9 17l-5-5" />
+              </svg>
             </span>
           {/if}
         </div>

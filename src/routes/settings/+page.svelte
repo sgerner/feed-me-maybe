@@ -171,16 +171,16 @@
           bind:value={rankingProvider}
           aria-describedby="ranking-provider-status"
         >
-          <option value="jev"
-            >Jev · {rankingProviderAvailability.jev
+          <option value="jev">
+            Jev · {rankingProviderAvailability.jev
               ? 'configured'
-              : 'API key missing'}</option
-          >
-          <option value="subq"
-            >SubQ Snap · {rankingProviderAvailability.subq
+              : 'API key missing'}
+          </option>
+          <option value="subq">
+            SubQ Snap · {rankingProviderAvailability.subq
               ? 'configured'
-              : 'API key missing'}</option
-          >
+              : 'API key missing'}
+          </option>
         </select>
       </label>
       <button
@@ -289,9 +289,9 @@
     >
       <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
         <label class="label">
-          <span class="mb-1 block text-xs text-surface-300"
-            >Default article open mode</span
-          >
+          <span class="mb-1 block text-xs text-surface-300">
+            Default article open mode
+          </span>
           <select
             id="article-open-mode"
             name="openMode"
@@ -320,9 +320,9 @@
             class="checkbox"
             id="hideOnOpen"
           />
-          <span class="text-sm text-surface-200"
-            >Hide article after opening</span
-          >
+          <span class="text-sm text-surface-200">
+            Hide article after opening
+          </span>
         </label>
       </div>
       {#if form?.action === 'updateArticleSettings' && form?.error}
@@ -347,12 +347,13 @@
           stroke="currentColor"
           stroke-width="2"
           aria-hidden="true"
-          ><path
+        >
+          <path
             d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"
           /><polyline points="17 21 17 13 7 13 7 21" /><polyline
             points="7 3 7 8 15 8"
-          /></svg
-        >
+          />
+        </svg>
         Save reading settings
       </button>
     </form>
@@ -363,12 +364,12 @@
       class="flex min-h-11 cursor-pointer list-none items-center justify-between gap-4"
     >
       <span>
-        <span class="block text-sm font-semibold text-surface-100"
-          >Sync and polling</span
-        >
-        <span class="mt-1 block text-xs text-surface-300"
-          >Every {data.pollInterval} minutes · adaptive polling on</span
-        >
+        <span class="block text-sm font-semibold text-surface-100">
+          Sync and polling
+        </span>
+        <span class="mt-1 block text-xs text-surface-300">
+          Every {data.pollInterval} minutes · adaptive polling on
+        </span>
       </span>
       <span class="text-lg text-surface-300" aria-hidden="true">+</span>
     </summary>
@@ -383,9 +384,9 @@
           : undefined}
       >
         <label class="label flex-1">
-          <span class="mb-1 block text-xs text-surface-300"
-            >Global poll interval (minutes)</span
-          >
+          <span class="mb-1 block text-xs text-surface-300">
+            Global poll interval (minutes)
+          </span>
           <input
             id="poll-interval"
             name="interval"
@@ -424,12 +425,13 @@
             stroke="currentColor"
             stroke-width="2"
             aria-hidden="true"
-            ><path
+          >
+            <path
               d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"
             /><polyline points="17 21 7 21 7 13 17 13 17 21" /><polyline
               points="7 3 7 8 15 8"
-            /></svg
-          >
+            />
+          </svg>
           Save
         </button>
         {#if form?.action === 'updatePolling' && form?.error}
@@ -458,12 +460,12 @@
       class="flex min-h-11 cursor-pointer list-none items-center justify-between gap-4"
     >
       <span>
-        <span class="block text-sm font-semibold text-surface-100"
-          >Data and privacy</span
-        >
-        <span class="mt-1 block text-xs text-surface-300"
-          >Import, export, and server privacy details</span
-        >
+        <span class="block text-sm font-semibold text-surface-100">
+          Data and privacy
+        </span>
+        <span class="mt-1 block text-xs text-surface-300">
+          Import, export, and server privacy details
+        </span>
       </span>
       <span class="text-lg text-surface-300" aria-hidden="true">+</span>
     </summary>
@@ -514,10 +516,11 @@
               stroke="currentColor"
               stroke-width="2"
               aria-hidden="true"
-              ><path d="M4 11a9 9 0 0 1 9 9" /><path
-                d="M4 4a16 16 0 0 1 16 16"
-              /><circle cx="5" cy="19" r="1" /></svg
             >
+              <path d="M4 11a9 9 0 0 1 9 9" /><path
+                d="M4 4a16 16 0 0 1 16 16"
+              /><circle cx="5" cy="19" r="1" />
+            </svg>
             Manage feeds
           </a>
           <button
@@ -536,10 +539,11 @@
               stroke="currentColor"
               stroke-width="2"
               aria-hidden="true"
-              ><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline
-                points="17 8 12 3 7 8"
-              /><line x1="12" y1="3" x2="12" y2="15" /></svg
             >
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline
+                points="17 8 12 3 7 8"
+              /><line x1="12" y1="3" x2="12" y2="15" />
+            </svg>
             {importingOpml ? 'Importing…' : 'Import OPML'}
           </button>
           <a
@@ -555,10 +559,11 @@
               stroke="currentColor"
               stroke-width="2"
               aria-hidden="true"
-              ><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline
-                points="7 10 12 15 17 10"
-              /><line x1="12" y1="15" x2="12" y2="3" /></svg
             >
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline
+                points="7 10 12 15 17 10"
+              /><line x1="12" y1="15" x2="12" y2="3" />
+            </svg>
             Export OPML
           </a>
         </div>

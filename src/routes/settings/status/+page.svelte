@@ -51,7 +51,9 @@
     failedAt: number;
   };
 
-  let { data: pageData } = $props<{
+  let {
+    data: pageData,
+  }: {
     data: {
       crawl?: {
         counts: {
@@ -133,7 +135,7 @@
       }>;
       recentErrors?: RecentError[];
     };
-  }>();
+  } = $props();
 
   function suspensionBadgeLabel(reason: string): string {
     if (reason === 'gone_410') return 'Retired (410)';
@@ -274,9 +276,9 @@
         <li class="flex flex-wrap items-center justify-between gap-3 py-2.5">
           <div class="min-w-0 break-words">
             <div class="flex flex-wrap items-center gap-2">
-              <a class="text-sm underline" href="/feeds/{feed.id}"
-                >{feed.title || 'Untitled feed'}</a
-              >
+              <a class="text-sm underline" href="/feeds/{feed.id}">
+                {feed.title || 'Untitled feed'}
+              </a>
               {#if feed.auth_password_unreadable}
                 <span
                   class="inline-flex items-center px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider"
@@ -325,9 +327,9 @@
       {@const displayErrorCount = Math.max(1, Number(feed.error_count || 0))}
       <li class="flex items-center justify-between gap-3 py-3 text-sm">
         <div class="min-w-0 break-words">
-          <a class="underline" href="/feeds/{feed.id}"
-            >{feed.title || 'Untitled feed'}</a
-          >
+          <a class="underline" href="/feeds/{feed.id}">
+            {feed.title || 'Untitled feed'}
+          </a>
           <p class="text-error-300">
             {displayErrorCount} failed {displayErrorCount === 1
               ? 'attempt'
@@ -355,9 +357,9 @@
       <li class="flex items-center justify-between gap-3 py-3 text-sm">
         <div class="min-w-0 break-words">
           <div class="flex flex-wrap items-center gap-2">
-            <a class="underline" href="/feeds/{feed.id}"
-              >{feed.title || 'Untitled feed'}</a
-            >
+            <a class="underline" href="/feeds/{feed.id}">
+              {feed.title || 'Untitled feed'}
+            </a>
             <span
               class="rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider {feed.poll_suspended_reason ===
               'gone_410'
@@ -453,9 +455,9 @@
             </div>
             <p class="mt-1">
               {#if failure.articleId}
-                <a class="underline" href="/articles/{failure.articleId}"
-                  >{failure.articleTitle || 'Untitled article'}</a
-                >
+                <a class="underline" href="/articles/{failure.articleId}">
+                  {failure.articleTitle || 'Untitled article'}
+                </a>
               {:else}
                 {failure.articleTitle || 'Untitled article'}
               {/if}
@@ -464,8 +466,9 @@
                 <a
                   class="underline text-surface-300"
                   href="/feeds/{failure.feedId}"
-                  >{failure.feedTitle || 'Feed'}</a
                 >
+                  {failure.feedTitle || 'Feed'}
+                </a>
               {/if}
             </p>
             {#if failure.errorMessage}
@@ -484,9 +487,9 @@
     <div class="flex flex-wrap items-center justify-between gap-3">
       <p>
         <span class="mr-3">{pageData.webhooks.counts.queued} queued</span>
-        <span class="mr-3"
-          >{pageData.webhooks.counts.processing} processing</span
-        >
+        <span class="mr-3">
+          {pageData.webhooks.counts.processing} processing
+        </span>
         <span class="mr-3">{pageData.webhooks.counts.retrying} retrying</span>
         <span>
           {pageData.webhooks.counts.failed} failed
@@ -546,9 +549,9 @@
               {/if}
             </div>
             <p class="mt-1">
-              <a class="underline" href="/settings/webhooks"
-                >{failure.name || 'Untitled webhook'}</a
-              >
+              <a class="underline" href="/settings/webhooks">
+                {failure.name || 'Untitled webhook'}
+              </a>
               {#if failure.errorMessage}
                 <span class="ml-2 text-error-300">{failure.errorMessage}</span>
               {/if}
@@ -631,9 +634,9 @@
         <p class="font-medium">Recent ranking errors</p>
         {#each pageData.jev.errors as item (item.id)}
           <p class="text-error-300">
-            <a class="underline" href="/articles/{item.id}"
-              >{item.title || 'Untitled article'}</a
-            >
+            <a class="underline" href="/articles/{item.id}">
+              {item.title || 'Untitled article'}
+            </a>
             · {item.jev_error}
           </p>
         {/each}
@@ -655,10 +658,11 @@
       fill="none"
       stroke="currentColor"
       stroke-width="2"
-      ><path
-        d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"
-      /><polyline points="14 2 14 8 20 8" /></svg
     >
+      <path
+        d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"
+      /><polyline points="14 2 14 8 20 8" />
+    </svg>
     Recent Fetches
   </h3>
   <div class="space-y-2">
@@ -683,8 +687,10 @@
               viewBox="0 0 24 24"
               fill="none"
               stroke="currentColor"
-              stroke-width="3"><path d="M20 6 9 17l-5-5" /></svg
+              stroke-width="3"
             >
+              <path d="M20 6 9 17l-5-5" />
+            </svg>
           {:else if job.status === 'canceled'}
             <svg
               xmlns="http://www.w3.org/2000/svg"
@@ -694,13 +700,14 @@
               fill="none"
               stroke="currentColor"
               stroke-width="3"
-              ><circle cx="12" cy="12" r="10" /><line
+            >
+              <circle cx="12" cy="12" r="10" /><line
                 x1="8"
                 y1="12"
                 x2="16"
                 y2="12"
-              /></svg
-            >
+              />
+            </svg>
           {:else}
             <svg
               xmlns="http://www.w3.org/2000/svg"
@@ -710,22 +717,23 @@
               fill="none"
               stroke="currentColor"
               stroke-width="3"
-              ><circle cx="12" cy="12" r="10" /><line
+            >
+              <circle cx="12" cy="12" r="10" /><line
                 x1="12"
                 y1="8"
                 x2="12"
                 y2="12"
-              /><line x1="12" y1="16" x2="12.01" y2="16" /></svg
-            >
+              /><line x1="12" y1="16" x2="12.01" y2="16" />
+            </svg>
           {/if}
           {job.status}
         </span>
-        <span style="color: var(--color-surface-100);"
-          >{new Date(job.created_at).toLocaleString()}</span
-        >
-        <span style="color: var(--color-surface-300);"
-          >{job.articles_found || 0} found, {job.articles_new || 0} new</span
-        >
+        <span style="color: var(--color-surface-100);">
+          {new Date(job.created_at).toLocaleString()}
+        </span>
+        <span style="color: var(--color-surface-300);">
+          {job.articles_found || 0} found, {job.articles_new || 0} new
+        </span>
       </div>
     {/each}
   </div>
@@ -744,10 +752,11 @@
       fill="none"
       stroke="currentColor"
       stroke-width="2"
-      ><path
-        d="M12 9v4M12 17h.01M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z"
-      /></svg
     >
+      <path
+        d="M12 9v4M12 17h.01M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z"
+      />
+    </svg>
     Recent Errors
   </h3>
   <div class="space-y-2">
@@ -763,17 +772,18 @@
           >
             {errorRow.source}
           </span>
-          <span style="color: var(--color-surface-100);"
-            >{new Date(errorRow.created_at).toLocaleString()}</span
-          >
+          <span style="color: var(--color-surface-100);">
+            {new Date(errorRow.created_at).toLocaleString()}
+          </span>
           {#if errorRow.method}
-            <span style="color: var(--color-surface-300);"
-              >{errorRow.method}</span
-            >
+            <span style="color: var(--color-surface-300);">
+              {errorRow.method}
+            </span>
           {/if}
           {#if errorRow.path}
-            <span style="color: var(--color-surface-300);">{errorRow.path}</span
-            >
+            <span style="color: var(--color-surface-300);">
+              {errorRow.path}
+            </span>
           {/if}
         </div>
         <div

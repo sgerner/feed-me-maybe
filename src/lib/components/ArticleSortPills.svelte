@@ -42,7 +42,9 @@
       class="feed-sort-tab"
       class:feed-sort-tab-active={sort === option.value}
       aria-pressed={sort === option.value}
-      onclick={() => setSort(option.value)}>{option.label}</button
+      onclick={() => setSort(option.value)}
     >
+      {option.label}
+    </button>
   {/each}
 </div>

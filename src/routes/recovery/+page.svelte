@@ -1657,8 +1657,10 @@
         onclick={() => {
           resetPaginationAndSelection();
           void loadRecovery();
-        }}>Try again</button
+        }}
       >
+        Try again
+      </button>
     </div>
   {:else if articles.length === 0}
     {@const emptyState = describeRecoveryEmptyState({
@@ -1757,9 +1759,9 @@
                   void clearSelection(event.currentTarget);
                 }}
               >
-                <span class={batchRestoring ? 'opacity-65' : undefined}
-                  >Clear</span
-                >
+                <span class={batchRestoring ? 'opacity-65' : undefined}>
+                  Clear
+                </span>
               </button>
             {/if}
           </div>
@@ -1841,8 +1843,9 @@
                     }
                   }}
                   onclick={(e) => void openRecoveryArticle(e, article)}
-                  >{article.title}</a
                 >
+                  {article.title}
+                </a>
               </div>
             </div>
 
@@ -1857,8 +1860,10 @@
                   }
                 }}
                 onclick={(e) => void openRecoveryArticle(e, article)}
-                aria-label="Review {article.title}">Review</a
+                aria-label="Review {article.title}"
               >
+                Review
+              </a>
               <button
                 type="button"
                 class="btn preset-filled-secondary-500 {isRowPending

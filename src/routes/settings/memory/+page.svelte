@@ -404,8 +404,8 @@
           d="M8.5 8.5v.01"
         /><path d="M16 15.5v.01" /><path d="M12 12v.01" /><path
           d="M11 17v.01"
-        /><path d="M7 14v.01" /></svg
-      >
+        /><path d="M7 14v.01" />
+      </svg>
     </div>
     <p class="font-medium" style="color: var(--color-surface-100);">
       No preferences learned yet
@@ -484,8 +484,10 @@
                   fill="none"
                   stroke="currentColor"
                   stroke-width="2.5"
-                  aria-hidden="true"><path d="m18 15-6-6-6 6" /></svg
+                  aria-hidden="true"
                 >
+                  <path d="m18 15-6-6-6 6" />
+                </svg>
                 Preferred · Boosts score
               </span>
             {:else}
@@ -501,8 +503,10 @@
                   fill="none"
                   stroke="currentColor"
                   stroke-width="2.5"
-                  aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg
+                  aria-hidden="true"
                 >
+                  <path d="m6 9 6 6 6-6" />
+                </svg>
                 Avoided · Lowers score
               </span>
             {/if}
@@ -577,13 +581,14 @@
                 stroke="currentColor"
                 stroke-width="2"
                 aria-hidden="true"
-                ><line x1="18" y1="6" x2="6" y2="18" /><line
+              >
+                <line x1="18" y1="6" x2="6" y2="18" /><line
                   x1="6"
                   y1="6"
                   x2="18"
                   y2="18"
-                /></svg
-              >
+                />
+              </svg>
             </button>
           {/if}
         </div>
@@ -747,10 +752,11 @@
         stroke="currentColor"
         stroke-width="2"
         aria-hidden="true"
-        ><path d="M3 6h18" /><path
-          d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"
-        /><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2" /></svg
       >
+        <path d="M3 6h18" /><path
+          d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"
+        /><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2" />
+      </svg>
       Reset All Training
     </button>
   {/if}

@@ -205,6 +205,7 @@ const overrides: Record<string, unknown> = {
   },
   Node: dom.Node,
   Element: dom.Element,
+  customElements: win.customElements,
   HTMLElement: dom.HTMLElement,
   HTMLInputElement: dom.HTMLInputElement ?? dom.HTMLElement,
   HTMLButtonElement: dom.HTMLButtonElement ?? dom.HTMLElement,

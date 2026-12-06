@@ -137,8 +137,10 @@
           fill="none"
           stroke="currentColor"
           stroke-width="2"
-          aria-hidden="true"><path d="M21 12a9 9 0 1 1-6.219-8.56" /></svg
+          aria-hidden="true"
         >
+          <path d="M21 12a9 9 0 1 1-6.219-8.56" />
+        </svg>
       </span>
     {:else}
       <svg
@@ -150,8 +152,10 @@
         fill="none"
         stroke="currentColor"
         stroke-width="2"
-        aria-hidden="true"><path d="M21 12a9 9 0 1 1-6.219-8.56" /></svg
+        aria-hidden="true"
       >
+        <path d="M21 12a9 9 0 1 1-6.219-8.56" />
+      </svg>
     {/if}
     {#if resolvedLabelClass}
       <span class={resolvedLabelClass}>{busyLabel ?? label}</span>

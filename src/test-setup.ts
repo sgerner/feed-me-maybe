@@ -2,7 +2,15 @@ import dnsCallback from 'node:dns';
 import dns from 'node:dns/promises';
 import net from 'node:net';
 import util from 'node:util';
+import { parseHTML } from 'linkedom';
 import { afterEach, vi } from 'vitest';
+
+if (!('customElements' in globalThis)) {
+  Object.defineProperty(globalThis, 'customElements', {
+    configurable: true,
+    value: parseHTML('<!doctype html><html></html>').window.customElements,
+  });
+}
 
 type SocketConnectOptions = {
   host?: string;

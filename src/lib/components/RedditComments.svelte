@@ -709,9 +709,9 @@
                     ? 'reply'
                     : 'replies'} on Reddit <span aria-hidden="true">→</span>
                 {:else}
-                  Continue this thread on Reddit <span aria-hidden="true"
-                    >→</span
-                  >
+                  Continue this thread on Reddit <span aria-hidden="true">
+                    →
+                  </span>
                 {/if}
               </a>
             </div>

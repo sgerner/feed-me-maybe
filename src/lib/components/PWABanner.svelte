@@ -84,10 +84,11 @@
               stroke-width="2"
               stroke-linecap="round"
               stroke-linejoin="round"
-              ><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline
-                points="7 10 12 15 17 10"
-              /><line x1="12" y1="15" x2="12" y2="3" /></svg
             >
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline
+                points="7 10 12 15 17 10"
+              /><line x1="12" y1="15" x2="12" y2="3" />
+            </svg>
           </div>
           <div>
             <h3 class="text-sm font-bold text-white">Install Feed Me Maybe</h3>
@@ -108,8 +109,10 @@
             viewBox="0 0 24 24"
             fill="none"
             stroke="currentColor"
-            stroke-width="2"><path d="M18 6 6 18M6 6l12 12" /></svg
+            stroke-width="2"
           >
+            <path d="M18 6 6 18M6 6l12 12" />
+          </svg>
         </button>
       </div>
 
@@ -120,7 +123,8 @@
           <p>
             Tap the <span
               class="mx-1 inline-flex items-center rounded bg-white/10 px-1 py-0.5"
-              ><svg
+            >
+              <svg
                 xmlns="http://www.w3.org/2000/svg"
                 width="12"
                 height="12"
@@ -128,20 +132,23 @@
                 fill="none"
                 stroke="currentColor"
                 stroke-width="2"
-                ><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8" /><polyline
+              >
+                <path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8" /><polyline
                   points="16 6 12 2 8 6"
-                /><line x1="12" y1="2" x2="12" y2="15" /></svg
-              > share button</span
-            >
+                /><line x1="12" y1="2" x2="12" y2="15" />
+              </svg> share button
+            </span>
             in your browser's toolbar, then scroll down and select
-            <span class="font-bold text-primary-400">"Add to Home Screen"</span
-            >.
+            <span class="font-bold text-primary-400">
+              "Add to Home Screen"
+            </span>.
           </p>
         {:else if platform === 'android' && !deferredPrompt}
           <p>
             Tap the <span
               class="mx-1 inline-flex items-center rounded bg-white/10 px-1 py-0.5"
-              ><svg
+            >
+              <svg
                 xmlns="http://www.w3.org/2000/svg"
                 width="12"
                 height="12"
@@ -149,18 +156,20 @@
                 fill="none"
                 stroke="currentColor"
                 stroke-width="2"
-                ><circle cx="12" cy="12" r="1" /><circle
+              >
+                <circle cx="12" cy="12" r="1" /><circle
                   cx="12"
                   cy="5"
                   r="1"
-                /><circle cx="12" cy="19" r="1" /></svg
-              > menu icon</span
-            >
+                /><circle cx="12" cy="19" r="1" />
+              </svg> menu icon
+            </span>
             and select
             <span class="font-bold text-primary-400">"Install app"</span>
             or
-            <span class="font-bold text-primary-400">"Add to Home screen"</span
-            >.
+            <span class="font-bold text-primary-400">
+              "Add to Home screen"
+            </span>.
           </p>
         {:else if platform === 'android' && deferredPrompt}
           <p>
@@ -169,11 +178,14 @@
         {:else}
           <p>
             Open your browser menu and select <span
-              class="font-bold text-primary-400">"Install"</span
+              class="font-bold text-primary-400"
             >
+              "Install"
+            </span>
             or
-            <span class="font-bold text-primary-400">"Add to Home screen"</span
-            >.
+            <span class="font-bold text-primary-400">
+              "Add to Home screen"
+            </span>.
           </p>
         {/if}
       </div>

@@ -523,8 +523,10 @@
   Powered by <a
     href="https://models.dev"
     target="_blank"
-    class="text-primary-500 underline underline-offset-2">models.dev</a
-  >. Search for any model to get started.
+    class="text-primary-500 underline underline-offset-2"
+  >
+    models.dev
+  </a>. Search for any model to get started.
 </p>
 
 {#if registryError}
@@ -537,8 +539,10 @@
       type="button"
       class="btn preset-tonal-error btn-sm"
       onclick={() => void loadProviders()}
-      disabled={loading}>Retry</button
+      disabled={loading}
     >
+      Retry
+    </button>
   </div>
 {/if}
 
@@ -631,9 +635,9 @@
             ? 'Queueing retries…'
             : 'Retry failed or skipped analyses'}
         </button>
-        <span class="text-xs opacity-60"
-          >Queues up to 25 articles per request.</span
-        >
+        <span class="text-xs opacity-60">
+          Queues up to 25 articles per request.
+        </span>
       </div>
 
       <div>
@@ -649,9 +653,9 @@
                 <div
                   class="flex flex-wrap items-baseline justify-between gap-2"
                 >
-                  <span class="text-sm font-medium text-white"
-                    >{failure.title}</span
-                  >
+                  <span class="text-sm font-medium text-white">
+                    {failure.title}
+                  </span>
                   <span class="text-xs uppercase tracking-wide opacity-60">
                     {failure.analysis_status} · {failure.feed_title}
                   </span>
@@ -674,8 +678,10 @@
       <label class="label" for="ai-model-search">
         <span
           class="mb-2 block text-sm font-medium"
-          style="color: var(--color-surface-100);">Search Models</span
+          style="color: var(--color-surface-100);"
         >
+          Search Models
+        </span>
         <div class="relative">
           <input
             id="ai-model-search"
@@ -712,8 +718,9 @@
               stroke-width="2"
               stroke-linecap="round"
               stroke-linejoin="round"
-              ><circle cx="11" cy="11" r="8" /><path d="m21 21-4.3-4.3" /></svg
             >
+              <circle cx="11" cy="11" r="8" /><path d="m21 21-4.3-4.3" />
+            </svg>
           </div>
         </div>
       </label>
@@ -844,8 +851,10 @@
           type="button"
           class="btn preset-tonal-error btn-sm"
           onclick={requestClearSelectedModel}
-          disabled={saving}>Clear saved configuration</button
+          disabled={saving}
         >
+          Clear saved configuration
+        </button>
       </div>
     {/if}
 
@@ -892,19 +901,22 @@
 
             {#if selectedModel && !customModelId.trim()}
               <div class="mt-3 flex flex-wrap gap-2">
-                <span class="badge variant-soft-surface text-[10px]"
-                  >{selectedModel.contextWindow.toLocaleString()} tokens</span
-                >
+                <span class="badge variant-soft-surface text-[10px]">
+                  {selectedModel.contextWindow.toLocaleString()} tokens
+                </span>
                 {#if selectedModel.reasoning}<span
                     class="badge variant-soft-primary text-[10px]"
-                    >Reasoning</span
-                  >{/if}
+                  >
+                    Reasoning
+                  </span>{/if}
                 {#if selectedModel.toolCall}<span
-                    class="badge variant-soft-secondary text-[10px]">Tools</span
-                  >{/if}
-                <span class="badge variant-soft-tertiary text-[10px]"
-                  >${selectedModel.inputPrice}/1M in</span
-                >
+                    class="badge variant-soft-secondary text-[10px]"
+                  >
+                    Tools
+                  </span>{/if}
+                <span class="badge variant-soft-tertiary text-[10px]">
+                  ${selectedModel.inputPrice}/1M in
+                </span>
               </div>
             {/if}
           </div>
@@ -924,8 +936,9 @@
               fill="none"
               stroke="currentColor"
               stroke-width="2"
-              ><path d="M18 6 6 18" /><path d="m6 6 12 12" /></svg
             >
+              <path d="M18 6 6 18" /><path d="m6 6 12 12" />
+            </svg>
           </button>
         </div>
 
@@ -937,9 +950,9 @@
 
           {#if selectedProvider?.requiredEnvVars.length === 0}
             <label class="label" for="ai-credential-api-key">
-              <span class="mb-1 block text-xs font-medium opacity-80"
-                >API key</span
-              >
+              <span class="mb-1 block text-xs font-medium opacity-80">
+                API key
+              </span>
               <input
                 id="ai-credential-api-key"
                 class="input glass-input w-full"
@@ -958,9 +971,9 @@
             <div class="grid gap-4 sm:grid-cols-1">
               {#each selectedProvider?.requiredEnvVars || [] as ev, envIndex (ev)}
                 <label class="label" for="ai-credential-env-{envIndex}">
-                  <span class="mb-1 block text-xs font-medium opacity-80"
-                    >{ev}</span
-                  >
+                  <span class="mb-1 block text-xs font-medium opacity-80">
+                    {ev}
+                  </span>
                   <input
                     id="ai-credential-env-{envIndex}"
                     class="input glass-input w-full"
@@ -987,9 +1000,9 @@
 
           <div class="pt-2">
             <label class="label" for="ai-custom-base-url">
-              <span class="mb-1 block text-xs font-medium opacity-80"
-                >Custom Base URL (optional)</span
-              >
+              <span class="mb-1 block text-xs font-medium opacity-80">
+                Custom Base URL (optional)
+              </span>
               <input
                 id="ai-custom-base-url"
                 class="input glass-input w-full"
@@ -1006,9 +1019,9 @@
 
           <div>
             <label class="label" for="ai-custom-model-id">
-              <span class="mb-1 block text-xs font-medium opacity-80"
-                >Custom model ID (optional)</span
-              >
+              <span class="mb-1 block text-xs font-medium opacity-80">
+                Custom model ID (optional)
+              </span>
               <input
                 id="ai-custom-model-id"
                 class="input glass-input w-full"
@@ -1046,12 +1059,13 @@
                 fill="none"
                 stroke="currentColor"
                 stroke-width="2"
-                ><path
+              >
+                <path
                   d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"
                 /><polyline points="17 21 17 13 7 13 7 21" /><polyline
                   points="7 3 7 8 15 8"
-                /></svg
-              >
+                />
+              </svg>
             {/if}
             Save Configuration
           </button>
@@ -1071,15 +1085,16 @@
                 fill="none"
                 stroke="currentColor"
                 stroke-width="2"
-                ><path
+              >
+                <path
                   d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"
                 /><polyline points="15 3 21 3 21 9" /><line
                   x1="10"
                   y1="14"
                   x2="21"
                   y2="3"
-                /></svg
-              >
+                />
+              </svg>
             </a>
           {/if}
         </div>
@@ -1098,7 +1113,8 @@
             fill="none"
             stroke="currentColor"
             stroke-width="1.5"
-            ><path d="M12 8V4H8" /><rect
+          >
+            <path d="M12 8V4H8" /><rect
               width="16"
               height="12"
               x="4"
@@ -1106,8 +1122,8 @@
               rx="2"
             /><path d="M2 14h2" /><path d="M20 14h2" /><path
               d="M15 13v2"
-            /><path d="M9 13v2" /></svg
-          >
+            /><path d="M9 13v2" />
+          </svg>
         </div>
         <p class="max-w-xs text-sm opacity-50">
           Select a model above for article enrichment, including summaries and

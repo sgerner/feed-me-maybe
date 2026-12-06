@@ -1970,10 +1970,11 @@
       stroke-width="2"
       stroke-linecap="round"
       stroke-linejoin="round"
-      ><circle cx="12" cy="12" r="5" /><path
-        d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42"
-      /></svg
     >
+      <circle cx="12" cy="12" r="5" /><path
+        d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42"
+      />
+    </svg>
   {:else if href === '/inbox'}
     <svg
       xmlns="http://www.w3.org/2000/svg"
@@ -1985,10 +1986,11 @@
       stroke-width="2"
       stroke-linecap="round"
       stroke-linejoin="round"
-      ><path d="M4 4h16v14H4z" /><path d="M4 14h4l2 3h4l2-3h4" /><path
-        d="M8 8h8"
-      /></svg
     >
+      <path d="M4 4h16v14H4z" /><path d="M4 14h4l2 3h4l2-3h4" /><path
+        d="M8 8h8"
+      />
+    </svg>
   {:else if href === '/search'}
     <svg
       xmlns="http://www.w3.org/2000/svg"
@@ -2000,8 +2002,9 @@
       stroke-width="2"
       stroke-linecap="round"
       stroke-linejoin="round"
-      ><circle cx="11" cy="11" r="7" /><path d="m20 20-4-4" /></svg
     >
+      <circle cx="11" cy="11" r="7" /><path d="m20 20-4-4" />
+    </svg>
   {:else if href === '/saved'}
     <svg
       xmlns="http://www.w3.org/2000/svg"
@@ -2013,8 +2016,9 @@
       stroke-width="2"
       stroke-linecap="round"
       stroke-linejoin="round"
-      ><path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z" /></svg
     >
+      <path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z" />
+    </svg>
   {:else if href === '/history'}
     <svg
       xmlns="http://www.w3.org/2000/svg"
@@ -2026,8 +2030,9 @@
       stroke-width="2"
       stroke-linecap="round"
       stroke-linejoin="round"
-      ><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 3" /></svg
     >
+      <circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 3" />
+    </svg>
   {:else if href === '/digest'}
     <svg
       xmlns="http://www.w3.org/2000/svg"
@@ -2039,14 +2044,13 @@
       stroke-width="2"
       stroke-linecap="round"
       stroke-linejoin="round"
-      ><rect x="3" y="4" width="18" height="18" rx="2" ry="2" /><path
+    >
+      <rect x="3" y="4" width="18" height="18" rx="2" ry="2" /><path
         d="M8 2v4"
       /><path d="M16 2v4" /><path d="M3 10h18" /><path d="M8 14h.01" /><path
         d="M12 14h.01"
-      /><path d="M16 14h.01" /><path d="M8 18h.01" /><path
-        d="M12 18h.01"
-      /></svg
-    >
+      /><path d="M16 14h.01" /><path d="M8 18h.01" /><path d="M12 18h.01" />
+    </svg>
   {:else if href === '/feeds'}
     <svg
       xmlns="http://www.w3.org/2000/svg"
@@ -2058,10 +2062,11 @@
       stroke-width="2"
       stroke-linecap="round"
       stroke-linejoin="round"
-      ><path
-        d="M4 5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z"
-      /><path d="M8 7h8M8 11h8M8 15h5" /></svg
     >
+      <path
+        d="M4 5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z"
+      /><path d="M8 7h8M8 11h8M8 15h5" />
+    </svg>
   {:else if href === '/settings'}
     <svg
       xmlns="http://www.w3.org/2000/svg"
@@ -2073,10 +2078,11 @@
       stroke-width="2"
       stroke-linecap="round"
       stroke-linejoin="round"
-      ><path
-        d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.1a2 2 0 0 1-1-1.72v-.51a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"
-      /><circle cx="12" cy="12" r="3" /></svg
     >
+      <path
+        d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.1a2 2 0 0 1-1-1.72v-.51a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"
+      /><circle cx="12" cy="12" r="3" />
+    </svg>
   {/if}
 {/snippet}
 
@@ -2150,8 +2156,10 @@
                 viewBox="0 0 24 24"
                 fill="none"
                 stroke="currentColor"
-                stroke-width="2"><path d="M18 6 6 18M6 6l12 12" /></svg
+                stroke-width="2"
               >
+                <path d="M18 6 6 18M6 6l12 12" />
+              </svg>
             </button>
           {/if}
         </div>
@@ -2171,9 +2179,9 @@
                   (isCurrentNavItem(item.href) ? ' nav-item-active' : '')}
                 aria-current={isCurrentNavItem(item.href) ? 'page' : undefined}
               >
-                <span class="flex h-5 w-5 items-center justify-center"
-                  >{@render navIcon(item.href)}</span
-                >
+                <span class="flex h-5 w-5 items-center justify-center">
+                  {@render navIcon(item.href)}
+                </span>
                 <span class="min-w-0 flex-1 truncate">{item.label}</span>
               </a>
             {/each}
@@ -2222,14 +2230,13 @@
                         stroke-linecap="round"
                         stroke-linejoin="round"
                         style="color: var(--color-surface-300);"
-                        ><circle cx="11" cy="11" r="7" /><path
-                          d="m20 20-4-4"
-                        /></svg
                       >
+                        <circle cx="11" cy="11" r="7" /><path d="m20 20-4-4" />
+                      </svg>
                     </span>
-                    <span class="min-w-0 flex-1 truncate"
-                      >{savedSearch.name}</span
-                    >
+                    <span class="min-w-0 flex-1 truncate">
+                      {savedSearch.name}
+                    </span>
                     {#if badgeCount > 0}
                       <span
                         data-pinned-search-unread={isReadOnlySearch
@@ -2239,14 +2246,15 @@
                         class={isReadOnlySearch
                           ? 'rounded-full bg-white/10 px-1.5 py-0.5 text-[10px] font-medium text-surface-200'
                           : 'rounded-full bg-primary-500/15 px-1.5 py-0.5 text-[10px] font-bold text-primary-300'}
-                        >{badgeCount}<span class="sr-only">
+                      >
+                        {badgeCount}<span class="sr-only">
                           {isReadOnlySearch
                             ? badgeCount === 1
                               ? ' match'
                               : ' matches'
-                            : ' unread'}</span
-                        ></span
-                      >
+                            : ' unread'}
+                        </span>
+                      </span>
                     {/if}
                   </a>
                 {/each}
@@ -2292,13 +2300,14 @@
                     fill="none"
                     stroke="currentColor"
                     stroke-width="3"
-                    ><line x1="12" y1="5" x2="12" y2="19" /><line
+                  >
+                    <line x1="12" y1="5" x2="12" y2="19" /><line
                       x1="5"
                       y1="12"
                       x2="19"
                       y2="12"
-                    /></svg
-                  >
+                    />
+                  </svg>
                 </button>
               </div>
             </div>
@@ -2333,9 +2342,9 @@
                   }}
                 >
                   <span>Browse sources</span>
-                  <span class="text-[10px] text-surface-300"
-                    >{sidebarFilteredSources.visibleFeedCount}</span
-                  >
+                  <span class="text-[10px] text-surface-300">
+                    {sidebarFilteredSources.visibleFeedCount}
+                  </span>
                 </summary>
                 <div class="mt-1 flex flex-col gap-1">
                   {#if sidebarFilteredSources.groups.length === 0}
@@ -2396,8 +2405,10 @@
                               page.url.searchParams.get('category'),
                             ) === group.category
                               ? 'page'
-                              : undefined}>All {group.category}</a
+                              : undefined}
                           >
+                            All {group.category}
+                          </a>
                           <a
                             class="nav-item nav-item-subtle"
                             href={buildCategoryStreamHref(
@@ -2410,8 +2421,10 @@
                               page.url.searchParams.get('category'),
                             ) === group.category
                               ? 'page'
-                              : undefined}>Unread {group.category}</a
+                              : undefined}
                           >
+                            Unread {group.category}
+                          </a>
                           <a
                             class={'nav-item nav-item-subtle' +
                               (page.url.pathname === '/digest' &&
@@ -2429,8 +2442,10 @@
                               page.url.searchParams.get('category'),
                             ) === group.category
                               ? 'page'
-                              : undefined}>{group.category} briefing</a
+                              : undefined}
                           >
+                            {group.category} briefing
+                          </a>
                           {#each group.feeds as feed (feed.id)}
                             {@render feedLink(feed)}
                           {/each}
@@ -2459,14 +2474,15 @@
                         : '')}
                   >
                     <FeedIcon src={feed.icon_url} variant="sidebar" />
-                    <span class="min-w-0 flex-1 truncate"
-                      >{feed.title || 'Untitled'}</span
-                    >
+                    <span class="min-w-0 flex-1 truncate">
+                      {feed.title || 'Untitled'}
+                    </span>
                     {#if feed.unread_count}
                       <span
                         class="rounded-full bg-primary-500/15 px-1.5 py-0.5 text-[10px] font-bold text-primary-300"
-                        >{feed.unread_count}</span
                       >
+                        {feed.unread_count}
+                      </span>
                     {/if}
                   </a>
                 {/snippet}
@@ -2506,12 +2522,13 @@
                   stroke-linecap="round"
                   stroke-linejoin="round"
                   aria-hidden="true"
-                  ><path
+                >
+                  <path
                     d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"
                   /><path d="M3 3v5h5" /><path
                     d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"
-                  /><path d="M16 16h5v5" /></svg
-                >
+                  /><path d="M16 16h5v5" />
+                </svg>
               {/snippet}
             </SpinnerButton>
           </nav>
@@ -2541,12 +2558,13 @@
                     stroke-width="2"
                     stroke-linecap="round"
                     stroke-linejoin="round"
-                    ><circle cx="5" cy="12" r="1" /><circle
+                  >
+                    <circle cx="5" cy="12" r="1" /><circle
                       cx="12"
                       cy="12"
                       r="1"
-                    /><circle cx="19" cy="12" r="1" /></svg
-                  >
+                    /><circle cx="19" cy="12" r="1" />
+                  </svg>
                 </span>
                 <span>More</span>
               </span>
@@ -2561,8 +2579,10 @@
                 stroke="currentColor"
                 stroke-width="2"
                 stroke-linecap="round"
-                stroke-linejoin="round"><path d="m6 9 6 6 6-6" /></svg
+                stroke-linejoin="round"
               >
+                <path d="m6 9 6 6 6-6" />
+              </svg>
             </button>
 
             <div
@@ -2592,14 +2612,15 @@
                     stroke-width="2"
                     stroke-linecap="round"
                     stroke-linejoin="round"
-                    ><path d="M3 12a9 9 0 1 0 3-6.7" /><path
-                      d="M3 4v8h8"
-                    /><path d="M12 8v4l3 2" /></svg
                   >
+                    <path d="M3 12a9 9 0 1 0 3-6.7" /><path d="M3 4v8h8" /><path
+                      d="M12 8v4l3 2"
+                    />
+                  </svg>
                 </span>
-                <span class="min-w-0 flex-1 truncate"
-                  >Review hidden &amp; rejected</span
-                >
+                <span class="min-w-0 flex-1 truncate">
+                  Review hidden &amp; rejected
+                </span>
               </a>
               {#each adminItems as item (item.href)}
                 <a
@@ -2613,9 +2634,9 @@
                     ? 'page'
                     : undefined}
                 >
-                  <span class="flex h-5 w-5 items-center justify-center"
-                    >{@render navIcon(item.href)}</span
-                  >
+                  <span class="flex h-5 w-5 items-center justify-center">
+                    {@render navIcon(item.href)}
+                  </span>
                   <span>{item.label}</span>
                 </a>
               {/each}
@@ -2635,7 +2656,8 @@
                     stroke-width="2"
                     stroke-linecap="round"
                     stroke-linejoin="round"
-                    ><rect
+                  >
+                    <rect
                       width="18"
                       height="12"
                       x="3"
@@ -2646,8 +2668,8 @@
                       d="M15 10h.01"
                     /><path d="M17 10h.01" /><path d="M7 14h.01" /><path
                       d="M11 14h.01"
-                    /><path d="M15 14h.01" /><path d="M17 14h.01" /></svg
-                  >
+                    /><path d="M15 14h.01" /><path d="M17 14h.01" />
+                  </svg>
                 </span>
                 <span>Keyboard Shortcuts</span>
               </button>
@@ -2669,10 +2691,11 @@
                     stroke-width="2"
                     stroke-linecap="round"
                     stroke-linejoin="round"
-                    ><path d="M10 17l5-5-5-5" /><path d="M15 12H3" /><path
-                      d="M21 19V5a2 2 0 0 0-2-2h-6"
-                    /></svg
                   >
+                    <path d="M10 17l5-5-5-5" /><path d="M15 12H3" /><path
+                      d="M21 19V5a2 2 0 0 0-2-2h-6"
+                    />
+                  </svg>
                 </span>
                 <span>Log out</span>
               </button>
@@ -2707,8 +2730,10 @@
               {#if offlineState === 'blocked' && syncNeedsSignIn}
                 <a
                   class="ml-2 text-xs underline underline-offset-2"
-                  href={signInHref}>Sign in</a
+                  href={signInHref}
                 >
+                  Sign in
+                </a>
               {:else if offlineState === 'blocked'}
                 <span class="inline-flex items-center gap-2.5 pl-3.5">
                   <button
@@ -2761,8 +2786,10 @@
           {#if syncNeedsSignIn}
             <a
               class="px-1.5 py-1 underline underline-offset-2"
-              href={signInHref}>Sign in</a
+              href={signInHref}
             >
+              Sign in
+            </a>
           {:else}
             <button
               class="px-1.5 py-1 underline underline-offset-2"
@@ -2784,12 +2811,12 @@
         {:else if offlineState === 'syncing'}
           <span>Syncing…</span>
         {:else}
-          <span
-            >{offlineState === 'offline' ? 'Offline' : 'Online'}{queuedActions >
+          <span>
+            {offlineState === 'offline' ? 'Offline' : 'Online'}{queuedActions >
             0
               ? ` · ${queuedActions} queued`
-              : ''}</span
-          >
+              : ''}
+          </span>
         {/if}
       </div>
     {/if}
@@ -2814,9 +2841,9 @@
               ? 'page'
               : undefined}
           >
-            <span class="mobile-core-nav-icon"
-              >{@render navIcon(item.href)}</span
-            >
+            <span class="mobile-core-nav-icon">
+              {@render navIcon(item.href)}
+            </span>
             <span>{item.label}</span>
           </a>
         {/each}
@@ -2840,12 +2867,13 @@
               stroke-width="2"
               stroke-linecap="round"
               stroke-linejoin="round"
-              ><circle cx="5" cy="12" r="1" /><circle
+            >
+              <circle cx="5" cy="12" r="1" /><circle
                 cx="12"
                 cy="12"
                 r="1"
-              /><circle cx="19" cy="12" r="1" /></svg
-            >
+              /><circle cx="19" cy="12" r="1" />
+            </svg>
           </span>
           <span>More</span>
         </button>
@@ -2915,9 +2943,9 @@
               Next
             </button>
           {/if}
-          <button type="submit" class="btn preset-filled-surface-200-800"
-            >Close</button
-          >
+          <button type="submit" class="btn preset-filled-surface-200-800">
+            Close
+          </button>
         </div>
       </form>
       {#if cachedArticle}
@@ -3128,8 +3156,9 @@
         <a
           href="/login"
           class="btn preset-filled-primary-500 text-sm font-medium no-underline"
-          >Continue to sign in</a
         >
+          Continue to sign in
+        </a>
       </div>
     {/if}
   </main>
@@ -3178,8 +3207,10 @@
             focusMainContent();
           }
           removeToast(toast.id);
-        }}>{toast.action.label}</button
+        }}
       >
+        {toast.action.label}
+      </button>
     {/if}
     <button
       type="button"

@@ -315,14 +315,18 @@
           type="button"
           class="feed-sort-tab"
           aria-pressed={false}
-          onclick={() => setCategoryUnreadMode(false)}>All</button
+          onclick={() => setCategoryUnreadMode(false)}
         >
+          All
+        </button>
         <button
           type="button"
           class="feed-sort-tab feed-sort-tab-active"
           aria-pressed={true}
-          onclick={() => setCategoryUnreadMode(true)}>Unread</button
+          onclick={() => setCategoryUnreadMode(true)}
         >
+          Unread
+        </button>
       </div>
     {/if}
     <ArticleSortPills
@@ -331,9 +335,9 @@
       replace
     />
     {#snippet actions()}
-      <a href={searchUnreadHref} class="btn preset-tonal no-underline"
-        >Search unread</a
-      >
+      <a href={searchUnreadHref} class="btn preset-tonal no-underline">
+        Search unread
+      </a>
     {/snippet}
   </FeedToolbar>
 
