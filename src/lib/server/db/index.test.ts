@@ -337,6 +337,7 @@ describe('Database initialization', () => {
         222,
         223,
         224,
+        225,
       ];
       expect(versions).toEqual(expectedVersions);
       expect(db.pragma('table_info(articles)')).toEqual(
@@ -499,7 +500,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 156, 162, 172, 222, 223, 224,
+        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225,
       ]);
       expect(db.pragma('table_info(feeds)')).toEqual(
         expect.arrayContaining([
@@ -604,7 +605,7 @@ describe('Database initialization', () => {
 
       const defaultOut = dockerHarness.run();
       expect(defaultOut).toContain("integrity: 'ok'");
-      expect(defaultOut).toContain('schemaVersion: 224');
+      expect(defaultOut).toContain('schemaVersion: 225');
       expect(defaultOut).toContain('savedArticles: 2');
       expect(dockerHarness.readInvocations().at(-1)).toMatchObject({
         containerName: 'feed-me-maybe',
@@ -614,7 +615,7 @@ describe('Database initialization', () => {
 
       const healthyOut = dockerHarness.run(readonlySnapshot);
       expect(healthyOut).toContain("integrity: 'ok'");
-      expect(healthyOut).toContain('schemaVersion: 224');
+      expect(healthyOut).toContain('schemaVersion: 225');
       expect(healthyOut).toContain('savedArticles: 2');
       expect(healthyOut).toContain(readonlySnapshot);
       expect(dockerHarness.readInvocations().at(-1)).toMatchObject({
@@ -1186,7 +1187,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 156, 162, 172, 222, 223, 224,
+        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225,
       ]);
       expect(upgraded.pragma('integrity_check', { simple: true })).toBe('ok');
 
@@ -1405,7 +1406,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 156, 162, 172, 222, 223, 224,
+        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225,
       ]);
       expect(
         secondStartup
@@ -1764,6 +1765,7 @@ describe('Database initialization', () => {
           222,
           223,
           224,
+          225,
         ]);
 
         const insFeed = rawV16.prepare(
@@ -1885,7 +1887,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 156, 162, 172, 222, 223, 224,
+        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225,
       ]);
       expect(
         db
@@ -2148,6 +2150,7 @@ describe('Database initialization', () => {
           222,
           223,
           224,
+          225,
         ]);
 
         const now = Date.now();
@@ -2464,7 +2467,7 @@ describe('Database initialization', () => {
 
       const expectedVersions = [
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 156, 162, 172, 222, 223, 224,
+        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225,
       ];
       expect(
         firstCombined
@@ -2967,7 +2970,7 @@ describe('Database initialization', () => {
       .all();
     expect(afterUpgradeVersions).toEqual([
       1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
-      22, 23, 24, 156, 162, 172, 222, 223, 224,
+      22, 23, 24, 156, 162, 172, 222, 223, 224, 225,
     ]);
     const upgradedIndexes = db
       .prepare(
@@ -3145,7 +3148,7 @@ describe('Database initialization', () => {
         .all(),
     ).toEqual([
       1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
-      22, 23, 24, 156, 162, 172, 222, 223, 224,
+      22, 23, 24, 156, 162, 172, 222, 223, 224, 225,
     ]);
   });
 
@@ -3512,7 +3515,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 156, 162, 172, 222, 223, 224,
+        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225,
       ]);
 
       expect(
@@ -3664,7 +3667,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 156, 162, 172, 222, 223, 224,
+        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225,
       ]);
     } finally {
       closeDb();
@@ -3821,7 +3824,7 @@ describe('Database initialization', () => {
       const upgradedDb = getDb();
       const expectedUpgradedVersions = [
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 156, 162, 172, 222, 223, 224,
+        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225,
       ];
 
       expect(

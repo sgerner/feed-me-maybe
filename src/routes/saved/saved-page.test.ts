@@ -1,4 +1,12 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import {
+  afterAll,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest';
 import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
 import { GET } from '../api/articles/+server';
 import { load } from './+page.server';
@@ -738,5 +746,104 @@ describe('/saved load and GET /api/articles?saved=1 pagination', () => {
       external_url: 'https://publisher.example/post',
       comments_url: 'https://news.ycombinator.com/item?id=99999',
     });
+  });
+
+  it('returns full savedArticleIds on page 1 across 26+ bookmarks, omits it on page > 1, and verifies X-Offline-State-Anchor', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState } = await import('#lib/server/article-state.ts');
+    const db = getDb();
+    const baseTime = Date.now() - 60_000;
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-ids',
+      'https://example.com/ids.xml',
+      'IDs Feed',
+      baseTime,
+      baseTime,
+    );
+
+    const insertArticle = db.prepare(`
+      INSERT INTO articles (
+        id, feed_id, url, title, summary, content, saved, saved_at,
+        published_at, fetched_at, created_at, updated_at
+      ) VALUES (?, 'feed-ids', ?, ?, 'Summary', '<p>Body</p>', 0, NULL, ?, ?, ?, ?)
+    `);
+
+    const expectedIdsDesc: string[] = [];
+    let currentClock = baseTime;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => currentClock);
+    try {
+      for (let i = 1; i <= 28; i += 1) {
+        const id = `full-bm-${String(i).padStart(2, '0')}`;
+        insertArticle.run(
+          id,
+          `https://example.com/${id}`,
+          `Full ${i}`,
+          baseTime,
+          baseTime,
+          baseTime,
+          baseTime,
+        );
+        currentClock = baseTime + i * 1_000;
+        applyArticleState({
+          articleIds: [id],
+          action: 'save',
+        });
+        expectedIdsDesc.unshift(id);
+      }
+    } finally {
+      nowSpy.mockRestore();
+    }
+
+    const latestOp = (
+      db
+        .prepare(
+          'SELECT operation_id FROM article_state_history ORDER BY rowid DESC LIMIT 1',
+        )
+        .get() as { operation_id: string }
+    ).operation_id;
+
+    const page1WithValidAnchor = (await load({
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/saved'),
+      request: new Request('http://localhost/saved', {
+        headers: { 'X-Offline-State-Anchor': latestOp },
+      }),
+    } as unknown as Parameters<typeof load>[0])) as {
+      articles: Array<{ id: string }>;
+      savedArticleIds?: string[];
+      stateLineageId?: string;
+      stateHistoryAnchor?: string | null;
+      stateAnchorPresent?: boolean;
+    };
+
+    expect(page1WithValidAnchor.articles).toHaveLength(25);
+    expect(page1WithValidAnchor.savedArticleIds).toEqual(expectedIdsDesc);
+    expect(typeof page1WithValidAnchor.stateLineageId).toBe('string');
+    expect(page1WithValidAnchor.stateHistoryAnchor).toBe(latestOp);
+    expect(page1WithValidAnchor.stateAnchorPresent).toBe(true);
+
+    const page1WithMissingAnchor = (await load({
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/saved'),
+      request: new Request('http://localhost/saved', {
+        headers: { 'X-Offline-State-Anchor': 'missing-post-backup-anchor' },
+      }),
+    } as unknown as Parameters<typeof load>[0])) as {
+      stateAnchorPresent?: boolean;
+    };
+    expect(page1WithMissingAnchor.stateAnchorPresent).toBe(false);
+
+    const page2 = (await load({
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/saved?page=2'),
+    } as unknown as Parameters<typeof load>[0])) as {
+      articles: Array<{ id: string }>;
+      savedArticleIds?: string[];
+    };
+    expect(page2.articles).toHaveLength(3);
+    expect(page2.savedArticleIds).toBeUndefined();
   });
 });

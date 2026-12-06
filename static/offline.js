@@ -404,9 +404,14 @@
 
   /**
    * @param {OfflineMutation} mutation
+   * @param {string | null} [stateHistoryAnchor]
    * @returns {Promise<Response>}
    */
-  async function postInteractionWithCsrf(mutation) {
+  async function postInteractionWithCsrf(mutation, stateHistoryAnchor = null) {
+    const trimmedAnchor =
+      typeof stateHistoryAnchor === 'string' && stateHistoryAnchor.trim()
+        ? stateHistoryAnchor.trim()
+        : null;
     const body = JSON.stringify({
       articleId: mutation.articleId,
       type: mutation.type,
@@ -434,6 +439,7 @@
           'X-Offline-Idempotency-Key': mutation.idempotencyKey,
           'X-Offline-Protocol': cacheVersion,
           'X-Offline-Queued-At': String(mutation.queuedAt),
+          ...(trimmedAnchor ? { 'X-Offline-State-Anchor': trimmedAnchor } : {}),
           ...(csrfToken ? { 'x-csrf-token': csrfToken } : {}),
         },
         body,
@@ -449,6 +455,495 @@
       return response;
     }
     return sendAttempt(refreshedToken);
+  }
+
+  /**
+   * @param {unknown} value
+   * @returns {string | null}
+   */
+  function normalizeMetaString(value) {
+    if (typeof value !== 'string') return null;
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  }
+
+  /**
+   * @param {unknown} value
+   * @returns {number | null}
+   */
+  function normalizeMetaRevision(value) {
+    return typeof value === 'number' &&
+      Number.isSafeInteger(value) &&
+      value >= 0
+      ? value
+      : null;
+  }
+
+  /**
+   * @param {IDBDatabase} database
+   * @param {string} scope
+   * @param {Record<string, unknown>} payload
+   * @returns {Promise<boolean>}
+   */
+  function recordDirectMutationWatermark(database, scope, payload) {
+    if (!database.objectStoreNames.contains('meta')) {
+      return Promise.resolve(false);
+    }
+    const prevWatermark =
+      typeof payload.previousServerStateAt === 'number' &&
+      Number.isFinite(payload.previousServerStateAt) &&
+      payload.previousServerStateAt >= 0
+        ? Math.floor(payload.previousServerStateAt)
+        : null;
+    const nextWatermark =
+      typeof payload.serverStateAt === 'number' &&
+      Number.isFinite(payload.serverStateAt) &&
+      payload.serverStateAt >= 0
+        ? Math.floor(payload.serverStateAt)
+        : null;
+    const prevRevision = normalizeMetaRevision(payload.previousServerRevision);
+    const nextRevision = normalizeMetaRevision(payload.serverRevision);
+    const observedPreRevision = prevRevision ?? nextRevision;
+    const incomingLineage = normalizeMetaString(payload.stateLineageId);
+    const hasPrevAnchorField = 'previousStateHistoryAnchor' in payload;
+    const hasNextAnchorField = 'stateHistoryAnchor' in payload;
+    const prevAnchor = normalizeMetaString(payload.previousStateHistoryAnchor);
+    const nextAnchor = normalizeMetaString(payload.stateHistoryAnchor);
+    const anchorPresent =
+      typeof payload.stateAnchorPresent === 'boolean'
+        ? payload.stateAnchorPresent
+        : null;
+    if (
+      prevWatermark === null &&
+      nextWatermark === null &&
+      observedPreRevision === null &&
+      incomingLineage === null &&
+      anchorPresent === null &&
+      !hasPrevAnchorField &&
+      !hasNextAnchorField
+    ) {
+      return Promise.resolve(false);
+    }
+
+    return new Promise((resolve) => {
+      let rollbackDetected = false;
+      const tx = database.transaction('meta', 'readwrite');
+      const metaStore = tx.objectStore('meta');
+      const scopeReq = /** @type {IDBRequest<OfflineMetaEntry | undefined>} */ (
+        metaStore.get('active-scope')
+      );
+      scopeReq.onsuccess = () => {
+        if (!isMetaScopeMatching(scopeReq.result, scope)) {
+          if (activeScope === scope) activeScope = null;
+          return;
+        }
+        const watermarkKey = `server-state-at:${scope}`;
+        const lineageKey = `server-state-lineage:${scope}`;
+        const revisionKey = `server-state-revision:${scope}`;
+        const anchorKey = `server-state-anchor:${scope}`;
+        const save404Key = `save-404-rollback:${scope}`;
+        const restoredAtKey = `rollback-restored-at:${scope}`;
+        const allMetaReq = /** @type {IDBRequest<OfflineMetaEntry[]>} */ (
+          metaStore.getAll()
+        );
+        allMetaReq.onsuccess = () => {
+          /** @type {Map<string, string | number | undefined>} */
+          const byKey = new Map();
+          for (const entry of allMetaReq.result || []) {
+            byKey.set(entry.key, entry.value);
+          }
+          const rawStoredWm = byKey.get(watermarkKey);
+          const storedWatermark =
+            typeof rawStoredWm === 'number' && Number.isFinite(rawStoredWm)
+              ? rawStoredWm
+              : null;
+          const storedLineage = normalizeMetaString(byKey.get(lineageKey));
+          const storedRevision = normalizeMetaRevision(byKey.get(revisionKey));
+          const storedAnchor = normalizeMetaString(byKey.get(anchorKey));
+
+          const observedPreWrite = prevWatermark ?? nextWatermark;
+          const watermarkRegressed =
+            observedPreWrite !== null &&
+            storedWatermark !== null &&
+            observedPreWrite < storedWatermark;
+          const lineageChanged =
+            storedLineage !== null &&
+            incomingLineage !== null &&
+            storedLineage !== incomingLineage &&
+            (storedWatermark !== null ||
+              storedRevision !== null ||
+              storedAnchor !== null);
+          const sameLineageRevisionRegressed =
+            observedPreRevision !== null &&
+            storedRevision !== null &&
+            observedPreRevision < storedRevision &&
+            (!storedLineage ||
+              !incomingLineage ||
+              storedLineage === incomingLineage);
+          const missingHistoryAnchor =
+            anchorPresent === false ||
+            (storedAnchor !== null &&
+              ((hasPrevAnchorField && prevAnchor === null) ||
+                (!hasPrevAnchorField &&
+                  hasNextAnchorField &&
+                  nextAnchor === null)));
+
+          rollbackDetected =
+            watermarkRegressed ||
+            lineageChanged ||
+            sameLineageRevisionRegressed ||
+            missingHistoryAnchor;
+          if (rollbackDetected) {
+            metaStore.put({ key: save404Key, value: 1 });
+            if (watermarkRegressed && observedPreWrite !== null) {
+              const existingRestored = byKey.get(restoredAtKey);
+              const nextRestored =
+                typeof existingRestored === 'number' &&
+                Number.isFinite(existingRestored) &&
+                existingRestored >= 0
+                  ? Math.min(existingRestored, observedPreWrite)
+                  : observedPreWrite;
+              metaStore.put({ key: restoredAtKey, value: nextRestored });
+            }
+          }
+          if (
+            nextWatermark !== null &&
+            (rollbackDetected ||
+              storedWatermark === null ||
+              nextWatermark > storedWatermark)
+          ) {
+            metaStore.put({ key: watermarkKey, value: nextWatermark });
+          }
+          if (incomingLineage !== null) {
+            metaStore.put({ key: lineageKey, value: incomingLineage });
+          }
+          if (
+            nextRevision !== null &&
+            (rollbackDetected ||
+              storedRevision === null ||
+              nextRevision > storedRevision)
+          ) {
+            metaStore.put({ key: revisionKey, value: nextRevision });
+          }
+          const canAdvanceAnchor =
+            rollbackDetected ||
+            storedAnchor === null ||
+            anchorPresent === true ||
+            prevAnchor === storedAnchor ||
+            nextAnchor === storedAnchor;
+          if (canAdvanceAnchor) {
+            if (nextAnchor !== null) {
+              metaStore.put({ key: anchorKey, value: nextAnchor });
+            } else if (
+              rollbackDetected &&
+              hasNextAnchorField &&
+              storedAnchor !== null
+            ) {
+              metaStore.put({ key: anchorKey, value: '' });
+            }
+          }
+        };
+      };
+      tx.oncomplete = () => resolve(rollbackDetected);
+      tx.onerror = () => resolve(false);
+    });
+  }
+
+  /**
+   * @param {IDBDatabase} database
+   * @param {string} scope
+   * @returns {Promise<boolean>}
+   */
+  async function reconcileRollbackSavesDirectly(database, scope) {
+    if (
+      !database.objectStoreNames.contains('meta') ||
+      !database.objectStoreNames.contains('articles') ||
+      !database.objectStoreNames.contains('outbox')
+    ) {
+      return false;
+    }
+    /** @type {string | null} */
+    const storedAnchor = await new Promise((resolve) => {
+      const tx = database.transaction('meta', 'readonly');
+      const req = /** @type {IDBRequest<OfflineMetaEntry | undefined>} */ (
+        tx.objectStore('meta').get(`server-state-anchor:${scope}`)
+      );
+      tx.oncomplete = () =>
+        resolve(normalizeMetaString(req.result && req.result.value));
+      tx.onerror = () => resolve(null);
+    });
+
+    /** @type {Response} */
+    let response;
+    try {
+      response = await fetch('/api/offline/articles', {
+        credentials: 'include',
+        cache: 'no-store',
+        ...(storedAnchor
+          ? { headers: { 'X-Offline-State-Anchor': storedAnchor } }
+          : {}),
+        ...(typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal
+          ? { signal: AbortSignal.timeout(15_000) }
+          : {}),
+      });
+    } catch {
+      return false;
+    }
+    if (!response.ok) return false;
+    /** @type {unknown} */
+    let rawPayload;
+    try {
+      rawPayload = await response.json();
+    } catch {
+      return false;
+    }
+    if (
+      !rawPayload ||
+      typeof rawPayload !== 'object' ||
+      Array.isArray(rawPayload)
+    ) {
+      return false;
+    }
+    const snapshot = /** @type {Record<string, unknown>} */ (rawPayload);
+    if (
+      snapshot.offlineFallback === true ||
+      snapshot.sessionId === 'offline' ||
+      !Array.isArray(snapshot.savedArticles)
+    ) {
+      return false;
+    }
+
+    /** @type {Set<string>} */
+    const serverSavedIds = new Set();
+    for (const item of snapshot.savedArticles) {
+      if (item && typeof item === 'object' && 'id' in item) {
+        const id = /** @type {{ id?: unknown }} */ (item).id;
+        if (typeof id === 'string' && id) serverSavedIds.add(id);
+      }
+    }
+    if (Array.isArray(snapshot.savedArticleIds)) {
+      for (const id of snapshot.savedArticleIds) {
+        if (typeof id === 'string' && id) serverSavedIds.add(id);
+      }
+    }
+    const incomingWatermark =
+      typeof snapshot.serverStateAt === 'number' &&
+      Number.isFinite(snapshot.serverStateAt) &&
+      snapshot.serverStateAt >= 0
+        ? Math.floor(snapshot.serverStateAt)
+        : null;
+    const incomingRevision = normalizeMetaRevision(snapshot.serverRevision);
+    const incomingLineage = normalizeMetaString(snapshot.stateLineageId);
+    const hasIncomingAnchorField = 'stateHistoryAnchor' in snapshot;
+    const incomingAnchor = normalizeMetaString(snapshot.stateHistoryAnchor);
+
+    return new Promise((resolve) => {
+      let queuedAny = false;
+      const tx = database.transaction(
+        ['meta', 'articles', 'outbox'],
+        'readwrite',
+      );
+      const metaStore = tx.objectStore('meta');
+      const articleStore = tx.objectStore('articles');
+      const outboxStore = tx.objectStore('outbox');
+      const scopeReq = /** @type {IDBRequest<OfflineMetaEntry | undefined>} */ (
+        metaStore.get('active-scope')
+      );
+      scopeReq.onsuccess = () => {
+        if (!isMetaScopeMatching(scopeReq.result, scope)) {
+          if (activeScope === scope) activeScope = null;
+          return;
+        }
+        const metaReq = /** @type {IDBRequest<OfflineMetaEntry[]>} */ (
+          metaStore.getAll()
+        );
+        const artReq = /** @type {IDBRequest<CachedArticle[]>} */ (
+          articleStore.getAll()
+        );
+        const outboxReq = /** @type {IDBRequest<OfflineMutation[]>} */ (
+          outboxStore.getAll()
+        );
+        outboxReq.onsuccess = () => {
+          /** @type {Map<string, string | number | undefined>} */
+          const byKey = new Map();
+          for (const entry of metaReq.result || []) {
+            byKey.set(entry.key, entry.value);
+          }
+          const rawPrevWm = byKey.get(`server-state-at:${scope}`);
+          const prevWatermark =
+            typeof rawPrevWm === 'number' && Number.isFinite(rawPrevWm)
+              ? rawPrevWm
+              : null;
+          const rawLatched = byKey.get(`rollback-restored-at:${scope}`);
+          const latchedRestoredAt =
+            typeof rawLatched === 'number' &&
+            Number.isFinite(rawLatched) &&
+            rawLatched >= 0
+              ? Math.floor(rawLatched)
+              : null;
+          const regressed =
+            incomingWatermark !== null &&
+            prevWatermark !== null &&
+            incomingWatermark < prevWatermark;
+          const candidateIncomingRestored =
+            regressed && incomingWatermark !== null ? incomingWatermark : null;
+          const restoredWatermark =
+            latchedRestoredAt !== null
+              ? candidateIncomingRestored !== null
+                ? Math.min(latchedRestoredAt, candidateIncomingRestored)
+                : latchedRestoredAt
+              : candidateIncomingRestored;
+
+          const scopedOutbox = (outboxReq.result || [])
+            .filter((item) => item.scope === scope)
+            .sort(compareMutations);
+          /** @type {Set<string>} */
+          const pendingSaveIds = new Set();
+          /** @type {Set<string>} */
+          const failedSaveIds = new Set();
+          /** @type {Map<string, OfflineMutation[]>} */
+          const activeByArticleId = new Map();
+          for (const item of scopedOutbox) {
+            if (item.type === 'save') {
+              if (item.state === 'pending' || item.state === 'processing') {
+                pendingSaveIds.add(item.articleId);
+              } else if (
+                item.state === 'blocked' &&
+                item.blockedStatus === 401
+              ) {
+                pendingSaveIds.add(item.articleId);
+              } else {
+                failedSaveIds.add(item.articleId);
+              }
+            }
+            if (
+              item.state === 'pending' ||
+              item.state === 'processing' ||
+              (item.state === 'blocked' && item.blockedStatus === 401)
+            ) {
+              const list = activeByArticleId.get(item.articleId) || [];
+              list.push(item);
+              activeByArticleId.set(item.articleId, list);
+            }
+          }
+
+          const scopedArticles = (artReq.result || []).filter(
+            (item) => item.scope === scope,
+          );
+          /** @type {CachedArticle[]} */
+          const candidates = [];
+          for (const article of scopedArticles) {
+            const clone = { ...article };
+            for (const mut of activeByArticleId.get(article.id) || []) {
+              applyActionToRecord(clone, mut.type);
+            }
+            if (clone.saved !== true) continue;
+            if (serverSavedIds.has(article.id)) continue;
+            if (
+              pendingSaveIds.has(article.id) ||
+              failedSaveIds.has(article.id)
+            ) {
+              if (!article.local_only) {
+                articleStore.put({ ...article, local_only: true });
+              }
+              continue;
+            }
+            const isPostBackup =
+              restoredWatermark === null
+                ? true
+                : typeof article.saved_at === 'number' &&
+                    Number.isFinite(article.saved_at)
+                  ? article.saved_at > restoredWatermark
+                  : typeof article.syncedServerStateAt === 'number' &&
+                      Number.isFinite(article.syncedServerStateAt)
+                    ? article.syncedServerStateAt > restoredWatermark
+                    : prevWatermark !== null
+                      ? prevWatermark > restoredWatermark
+                      : true;
+            if (isPostBackup) {
+              candidates.push(article);
+            }
+          }
+
+          candidates.sort(
+            (a, b) =>
+              (b.saved_at || b.published_at || b.fetched_at || 0) -
+                (a.saved_at || a.published_at || a.fetched_at || 0) ||
+              String(b.id).localeCompare(String(a.id)),
+          );
+          const budget = Math.max(0, 100 - pendingSaveIds.size);
+          let nextSeq = Math.max(
+            Number(byKey.get(`outbox-sequence:${scope}`) || 0),
+            0,
+            ...scopedOutbox.map((item) => Number(item.sequence) || 0),
+          );
+          const now = Date.now();
+          for (const article of candidates.slice(0, budget)) {
+            nextSeq += 1;
+            queuedAny = true;
+            /** @type {OfflineMutation} */
+            const saveMut = {
+              id: createId('offline-mutation'),
+              idempotencyKey: createId('offline-idempotency'),
+              scope,
+              articleId: article.id,
+              type: 'save',
+              dedupeKey: `${article.id}:save`,
+              sequence: nextSeq,
+              queuedAt: now,
+              attempts: 0,
+              nextAttemptAt: now,
+              state: 'pending',
+            };
+            outboxStore.put(saveMut);
+            articleStore.put({
+              ...article,
+              saved: true,
+              local_only: true,
+              updatedAt: now,
+            });
+          }
+          if (queuedAny) {
+            metaStore.put({ key: `outbox-sequence:${scope}`, value: nextSeq });
+          }
+          metaStore.put({ key: `save-404-rollback:${scope}`, value: 0 });
+          if (latchedRestoredAt !== null) {
+            metaStore.put({ key: `rollback-restored-at:${scope}`, value: -1 });
+          }
+          if (incomingWatermark !== null) {
+            metaStore.put({
+              key: `server-state-at:${scope}`,
+              value: incomingWatermark,
+            });
+          }
+          if (incomingLineage !== null) {
+            metaStore.put({
+              key: `server-state-lineage:${scope}`,
+              value: incomingLineage,
+            });
+          }
+          if (incomingRevision !== null) {
+            metaStore.put({
+              key: `server-state-revision:${scope}`,
+              value: incomingRevision,
+            });
+          }
+          if (incomingAnchor !== null) {
+            metaStore.put({
+              key: `server-state-anchor:${scope}`,
+              value: incomingAnchor,
+            });
+          } else if (hasIncomingAnchorField) {
+            metaStore.put({
+              key: `server-state-anchor:${scope}`,
+              value: '',
+            });
+          }
+        };
+      };
+      tx.oncomplete = () => resolve(queuedAny);
+      tx.onerror = () => resolve(false);
+    });
   }
 
   /**
@@ -482,6 +977,7 @@
       let blocked = 0;
       let conflicts = 0;
       let newlyRetainedSaves = 0;
+      let watermarkRollbackDetected = false;
       /** @type {Set<string>} */
       const attempted404SaveIds = new Set();
       /** @type {string | null} */
@@ -492,7 +988,7 @@
       while (true) {
         const now = Date.now();
         const batchState =
-          /** @type {{ validScope: boolean, items: OfflineMutation[] }} */ (
+          /** @type {{ validScope: boolean, storedAnchor: string | null, items: OfflineMutation[] }} */ (
             await new Promise((resolve) => {
               const hasMeta = database.objectStoreNames.contains('meta');
               const tx = database.transaction(
@@ -504,17 +1000,31 @@
                     tx.objectStore('meta').get('active-scope')
                   )
                 : null;
+              const anchorReq = hasMeta
+                ? /** @type {IDBRequest<OfflineMetaEntry | undefined>} */ (
+                    tx.objectStore('meta').get(`server-state-anchor:${scope}`)
+                  )
+                : null;
               const req = /** @type {IDBRequest<OfflineMutation[]>} */ (
                 tx.objectStore('outbox').getAll()
               );
               tx.oncomplete = () => {
                 if (scopeReq && !isMetaScopeMatching(scopeReq.result, scope)) {
                   if (activeScope === scope) activeScope = null;
-                  resolve({ validScope: false, items: [] });
+                  resolve({
+                    validScope: false,
+                    storedAnchor: null,
+                    items: [],
+                  });
                   return;
                 }
                 resolve({
                   validScope: true,
+                  storedAnchor: anchorReq
+                    ? normalizeMetaString(
+                        anchorReq.result && anchorReq.result.value,
+                      )
+                    : null,
                   items: (req.result || [])
                     .filter((item) => item.scope === scope)
                     .map((item) =>
@@ -531,7 +1041,8 @@
                     .sort(compareMutations),
                 });
               };
-              tx.onerror = () => resolve({ validScope: false, items: [] });
+              tx.onerror = () =>
+                resolve({ validScope: false, storedAnchor: null, items: [] });
             })
           );
         if (!batchState.validScope) {
@@ -584,6 +1095,7 @@
         let batchSynced = 0;
         let stopped = haltedBeforeReady;
 
+        let currentStoredAnchor = batchState.storedAnchor;
         for (const mutation of ready) {
           /** @type {number} */
           let statusCode;
@@ -591,11 +1103,45 @@
           let ok;
           let errorText = '';
           try {
-            const response = await postInteractionWithCsrf(mutation);
+            const response = await postInteractionWithCsrf(
+              mutation,
+              currentStoredAnchor,
+            );
             ok = response.ok;
             statusCode = response.status;
-            if (!ok) {
-              errorText = await response.text().catch(() => '');
+            const rawBodyText = await response.text().catch(() => '');
+            if (rawBodyText) {
+              try {
+                const parsed = /** @type {Record<string, unknown>} */ (
+                  JSON.parse(rawBodyText)
+                );
+                if (parsed && typeof parsed === 'object') {
+                  const detected = await recordDirectMutationWatermark(
+                    database,
+                    scope,
+                    parsed,
+                  );
+                  if (detected) {
+                    watermarkRollbackDetected = true;
+                  }
+                  const updatedAnchor = normalizeMetaString(
+                    parsed.stateHistoryAnchor,
+                  );
+                  if (updatedAnchor) {
+                    currentStoredAnchor = updatedAnchor;
+                  }
+                  if (!ok && typeof parsed.error === 'string') {
+                    errorText = parsed.error;
+                  }
+                }
+              } catch {
+                if (!ok) {
+                  errorText = rawBodyText;
+                }
+              }
+            }
+            if (!ok && !errorText) {
+              errorText = rawBodyText;
             }
           } catch (err) {
             ok = false;
@@ -787,7 +1333,9 @@
 
       return {
         state,
-        ...(newlyRetainedSaves > 0 ? { rollbackDetected: true } : {}),
+        ...(newlyRetainedSaves > 0 || watermarkRollbackDetected
+          ? { rollbackDetected: true }
+          : {}),
         synced,
         retried,
         blocked,
@@ -802,6 +1350,30 @@
     const next = directReplayQueue.then(runLocked, runLocked);
     directReplayQueue = next;
     return next;
+  }
+
+  /**
+   * @param {IDBDatabase} database
+   * @param {string} scope
+   * @returns {Promise<OfflineReplayResult>}
+   */
+  async function replayOutboxDirectlyWithRollbackRecovery(database, scope) {
+    let result = await replayOutboxDirectly(database, scope);
+    if (result.rollbackDetected && result.state !== 'blocked') {
+      const queuedRecoverySaves = await reconcileRollbackSavesDirectly(
+        database,
+        scope,
+      );
+      if (queuedRecoverySaves) {
+        const followUp = await replayOutboxDirectly(database, scope);
+        result = {
+          ...followUp,
+          rollbackDetected: true,
+          synced: result.synced + followUp.synced,
+        };
+      }
+    }
+    return result;
   }
 
   /**
@@ -898,7 +1470,10 @@
     }
     const delegatedToWorker = await requestOfflineSync(scope);
     if (!delegatedToWorker && pendingCount > 0) {
-      const result = await replayOutboxDirectly(database, scope);
+      const result = await replayOutboxDirectlyWithRollbackRecovery(
+        database,
+        scope,
+      );
       applyReplayResultStatus(result);
     }
   }
@@ -961,9 +1536,10 @@
         activeDatabase &&
         activeScope
       ) {
-        void replayOutboxDirectly(activeDatabase, activeScope).then(
-          applyReplayResultStatus,
-        );
+        void replayOutboxDirectlyWithRollbackRecovery(
+          activeDatabase,
+          activeScope,
+        ).then(applyReplayResultStatus);
       }
     });
   }
@@ -2191,9 +2767,10 @@
         if (queued && !hasAuthBlock) {
           void requestOfflineSync(scope).then((delegated) => {
             if (!delegated && navigator.onLine !== false) {
-              return replayOutboxDirectly(database, scope).then(
-                applyReplayResultStatus,
-              );
+              return replayOutboxDirectlyWithRollbackRecovery(
+                database,
+                scope,
+              ).then(applyReplayResultStatus);
             }
             return undefined;
           });

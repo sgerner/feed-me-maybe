@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { getDb, registerDbFunctions } from './index';
 import { refreshTrackedPromptSnapshotForEquivalentChurn } from '#lib/server/ai/prompt-snapshots.ts';
 import {
@@ -2089,6 +2090,31 @@ const migrations: Migration[] = [
       `);
     },
   },
+  {
+    version: 225,
+    name: 'state_watermark_saved_fallback_without_updated_at',
+    apply: (db) => {
+      // Saved rows must not advance the state watermark when feed polling or
+      // full-text crawling touches updated_at, so the expression index changes.
+      const savedTs =
+        '(CASE WHEN saved_at IS NOT NULL THEN saved_at ELSE 0 END)';
+      const savedFallbackTs =
+        '(CASE WHEN saved = 1 THEN CASE WHEN saved_at IS NOT NULL THEN saved_at WHEN created_at IS NOT NULL THEN created_at WHEN fetched_at IS NOT NULL THEN fetched_at ELSE 0 END ELSE 0 END)';
+      const rejectedTs =
+        '(CASE WHEN rejected_at IS NOT NULL THEN rejected_at ELSE 0 END)';
+      const unclearedReadTs =
+        '(CASE WHEN cleared_at IS NULL AND read_at IS NOT NULL THEN read_at ELSE 0 END)';
+      const maxSavedPair = `(CASE WHEN ${savedTs} >= ${savedFallbackTs} THEN ${savedTs} ELSE ${savedFallbackTs} END)`;
+      const maxReadRejectPair = `(CASE WHEN ${rejectedTs} >= ${unclearedReadTs} THEN ${rejectedTs} ELSE ${unclearedReadTs} END)`;
+      const articleStateWatermarkExpr = `CASE WHEN ${maxSavedPair} >= ${maxReadRejectPair} THEN ${maxSavedPair} ELSE ${maxReadRejectPair} END`;
+      db.exec(`
+        DROP INDEX IF EXISTS idx_articles_state_watermark;
+        CREATE INDEX idx_articles_state_watermark
+          ON articles (${articleStateWatermarkExpr} DESC)
+          WHERE saved = 1 OR saved_at IS NOT NULL OR rejected_at IS NOT NULL OR (cleared_at IS NULL AND read_at IS NOT NULL);
+      `);
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {
@@ -2427,6 +2453,9 @@ export function initializeDatabase(): void {
   db.prepare(
     "INSERT OR IGNORE INTO app_settings (key, value, updated_at) VALUES ('ranking_provider', 'jev', ?)",
   ).run(Date.now());
+  db.prepare(
+    "INSERT OR IGNORE INTO app_settings (key, value, updated_at) VALUES ('state_lineage_id', ?, ?)",
+  ).run(crypto.randomUUID(), Date.now());
 
   initializedConnections.add(db);
   console.log('[db] Database initialized. First run:', !row);

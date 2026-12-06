@@ -185,6 +185,10 @@ export interface CacheSavedArticlesOptions extends OfflineStorageLimits {
   snapshotRevision?: number;
   offlineFallback?: boolean;
   serverStateAt?: number | null;
+  savedArticleIds?: string[];
+  stateLineageId?: string | null;
+  stateHistoryAnchor?: string | null;
+  stateAnchorPresent?: boolean | null;
   partial?: boolean;
   page?: number;
   totalPages?: number;
@@ -195,6 +199,7 @@ export interface CacheSavedArticlesOptions extends OfflineStorageLimits {
 export interface OfflineLibrarySnapshot {
   articles?: OfflineArticle[];
   savedArticles?: OfflineArticle[];
+  savedArticleIds?: string[];
   historyArticles?: OfflineArticle[];
   recoveryArticles?: OfflineArticle[];
   digests?: OfflineDigest[];
@@ -203,6 +208,9 @@ export interface OfflineLibrarySnapshot {
   offlineFallback?: boolean;
   sessionId?: string | null;
   serverStateAt?: number | null;
+  stateLineageId?: string | null;
+  stateHistoryAnchor?: string | null;
+  stateAnchorPresent?: boolean | null;
 }
 
 export interface OfflineSyncStatus {
