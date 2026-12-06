@@ -116,12 +116,16 @@
     shareArticleLink,
     type ReaderHideReason,
   } from '#lib/client/triage.ts';
-  import { applyMutationToArticle } from '#lib/offline/state.ts';
+  import {
+    applyMutationToArticle,
+    hasSyntheticOfflineFallback,
+  } from '#lib/offline/state.ts';
   import { getCachedOfflineGlobalSettings } from '#lib/offline/store.ts';
   import {
     cacheArticles,
     enqueueOfflineMutation,
     getCachedArticles,
+    OFFLINE_ARTICLES_CHANGED_EVENT,
     type OfflineArticle,
   } from '#lib/offline/index.ts';
   import {
@@ -207,10 +211,31 @@
       archiveFailed?: boolean;
       markedReadOnOpen?: boolean;
       crawlStatus?: ReaderCrawlStatus;
+      offlineFallback?: boolean;
     };
   } = $props();
 
-  const article = $derived(pageData.article);
+  let offlineHydratedArticle = $state<ArticleData | null>(null);
+  let lastPageDataArticleRef: ArticleData = untrack(() => pageData.article);
+  let isNavigatorOffline = $state(
+    typeof navigator !== 'undefined' && navigator.onLine === false,
+  );
+  let linkDropDetected = $state(false);
+  const cachedArticleIds = new SvelteSet<string>();
+  let cachedArticleIdsLoaded = $state(false);
+  let recordedOfflineOpenId: string | null = null;
+  let lastOfflineModeToastKey: string | null = null;
+
+  const isSyntheticReaderFallback = $derived(
+    hasSyntheticOfflineFallback(page.data, pageData),
+  );
+  const isOfflineReader = $derived(
+    isNavigatorOffline ||
+      linkDropDetected ||
+      isSyntheticReaderFallback ||
+      offlineHydratedArticle !== null,
+  );
+  const article = $derived(offlineHydratedArticle ?? pageData.article);
   const requestedMode = $derived.by<
     'app' | 'iframe' | 'proxy' | 'archive' | null
   >(() => {
@@ -222,7 +247,7 @@
       ? urlMode
       : null;
   });
-  const mode = $derived.by(() => {
+  const rawResolvedMode = $derived.by(() => {
     if (requestedMode) {
       return requestedMode;
     }
@@ -253,16 +278,15 @@
     }
     return 'app';
   });
+  const mode = $derived(
+    isOfflineReader &&
+      (rawResolvedMode === 'proxy' || rawResolvedMode === 'archive')
+      ? 'app'
+      : rawResolvedMode,
+  );
   const shortcutShell = getContext<ShortcutShellContext | undefined>(
     SHORTCUT_SHELL_CONTEXT_KEY,
   );
-  const openCachedArticle = getContext<
-    | ((
-        article: OfflineArticle,
-        options?: { origin?: string | null },
-      ) => Promise<void>)
-    | undefined
-  >('openCachedArticle');
 
   // Reactive interaction state
   let liked = $state(untrack(() => Boolean(article.thumbs_up)));
@@ -395,15 +419,32 @@
   const validatedFrom = $derived(validateStreamOrigin(rawFrom));
   const readerIndex = $derived(readerQueue?.ids.indexOf(article.id) ?? -1);
 
+  const shouldFilterNeighborsToCache = $derived(
+    isOfflineReader && cachedArticleIdsLoaded,
+  );
+
+  function isNeighborCandidateEligible(
+    candidateId: string | null | undefined,
+  ): candidateId is string {
+    if (!candidateId || dismissedQueueIds.includes(candidateId)) {
+      return false;
+    }
+    if (shouldFilterNeighborsToCache && !cachedArticleIds.has(candidateId)) {
+      return false;
+    }
+    return true;
+  }
+
   const previousId = $derived.by(() => {
     if (readerIndex >= 0 && readerQueue) {
       for (let idx = readerIndex - 1; idx >= 0; idx--) {
         const candidate = readerQueue.ids[idx];
-        if (candidate && !dismissedQueueIds.includes(candidate)) {
+        if (isNeighborCandidateEligible(candidate)) {
           return candidate;
         }
       }
       const hasPriorServerPages =
+        !isOfflineReader &&
         readerQueue.pagination?.kind === 'articles' &&
         (readerQueue.pagination.initialPage ?? 1) > 1;
       if (!hasPriorServerPages) {
@@ -411,9 +452,8 @@
       }
     }
     const fallbackPrev = pageData.neighbors?.previous ?? null;
-    return fallbackPrev &&
-      fallbackPrev !== article.id &&
-      !dismissedQueueIds.includes(fallbackPrev) &&
+    return fallbackPrev !== article.id &&
+      isNeighborCandidateEligible(fallbackPrev) &&
       !(readerIndex >= 0 && (readerQueue?.ids.includes(fallbackPrev) ?? false))
       ? fallbackPrev
       : null;
@@ -423,22 +463,26 @@
     if (readerIndex >= 0 && readerQueue) {
       for (let idx = readerIndex + 1; idx < readerQueue.ids.length; idx++) {
         const candidate = readerQueue.ids[idx];
-        if (candidate && !dismissedQueueIds.includes(candidate)) {
+        if (isNeighborCandidateEligible(candidate)) {
           return candidate;
         }
       }
       return null;
     }
     const fallbackNext = pageData.neighbors?.next ?? null;
-    return fallbackNext &&
-      fallbackNext !== article.id &&
-      !dismissedQueueIds.includes(fallbackNext)
+    return fallbackNext !== article.id &&
+      isNeighborCandidateEligible(fallbackNext)
       ? fallbackNext
       : null;
   });
 
   const canLoadMoreNext = $derived(
-    Boolean(readerIndex >= 0 && readerQueue && queueCanLoadMore(readerQueue)),
+    Boolean(
+      !isOfflineReader &&
+      readerIndex >= 0 &&
+      readerQueue &&
+      queueCanLoadMore(readerQueue),
+    ),
   );
 
   const returnPath = $derived(
@@ -851,6 +895,216 @@
     syncQueueSessionStorage(next);
   }
 
+  function syncCachedArticleIds(entries: readonly OfflineArticle[]): void {
+    const nextIds = new Set(entries.map((entry) => entry.id));
+    for (const existingId of [...cachedArticleIds]) {
+      if (!nextIds.has(existingId)) {
+        cachedArticleIds.delete(existingId);
+      }
+    }
+    for (const nextIdValue of nextIds) {
+      cachedArticleIds.add(nextIdValue);
+    }
+    cachedArticleIdsLoaded = true;
+  }
+
+  async function refreshCachedArticleIds(
+    scope = offlineScope(),
+  ): Promise<OfflineArticle[]> {
+    try {
+      const cached = await getCachedArticles(scope);
+      if (scope === offlineScope()) {
+        syncCachedArticleIds(cached);
+      }
+      return cached;
+    } catch {
+      return [];
+    }
+  }
+
+  function toReaderArticleData(
+    source: OfflineArticle,
+    fallback?: Partial<ArticleData>,
+  ): ArticleData {
+    const explicitHide =
+      source.hide_reason === 'manual_hide' ||
+      (Boolean(source.hidden) &&
+        source.hide_reason !== 'hide_on_open' &&
+        source.hide_reason !== 'preference_model' &&
+        !source.hide_on_open &&
+        !source.rejected &&
+        !source.thumbs_down);
+    return {
+      id: source.id,
+      feed_id: source.feed_id ?? fallback?.feed_id ?? null,
+      url: source.url || fallback?.url || '',
+      external_url: source.external_url ?? fallback?.external_url ?? null,
+      comments_url: source.comments_url ?? fallback?.comments_url ?? null,
+      title: source.title || fallback?.title || '',
+      author: source.author ?? fallback?.author ?? null,
+      categories: source.categories ?? fallback?.categories ?? null,
+      summary: source.summary ?? fallback?.summary ?? null,
+      content: source.content ?? fallback?.content ?? null,
+      body_origin: source.body_origin ?? fallback?.body_origin ?? null,
+      image_url: source.image_url ?? fallback?.image_url ?? null,
+      feed_title: source.feed_title ?? fallback?.feed_title ?? null,
+      feed_url: source.feed_url ?? fallback?.feed_url ?? null,
+      feed_site_url: source.feed_site_url ?? fallback?.feed_site_url ?? null,
+      feed_category: source.feed_category ?? fallback?.feed_category ?? null,
+      feed_enabled: source.feed_enabled ?? fallback?.feed_enabled ?? true,
+      feed_open_mode:
+        source.feed_open_mode ?? fallback?.feed_open_mode ?? 'app',
+      published_at: source.published_at ?? fallback?.published_at ?? null,
+      fetched_at: source.fetched_at ?? fallback?.fetched_at ?? null,
+      read: Boolean(source.read),
+      read_at: source.read_at ?? fallback?.read_at ?? null,
+      ai_summary: fallback?.ai_summary ?? null,
+      thumbs_up: Boolean(source.thumbs_up),
+      boosted: Boolean(source.boosted),
+      thumbs_down: Boolean(source.thumbs_down),
+      saved: Boolean(source.saved),
+      hidden: Boolean(source.hidden),
+      hide_reason: (source.hide_reason as ReaderHideReason | null) ?? null,
+      explicitly_hidden: explicitHide,
+      rejected: Boolean(source.rejected || source.thumbs_down),
+      archive_url: fallback?.archive_url ?? null,
+    };
+  }
+
+  function resolveEffectiveHideOnOpen(scope = offlineScope()): boolean {
+    return page.data.globalSettings?.hideOnOpen !== undefined
+      ? Boolean(page.data.globalSettings.hideOnOpen)
+      : Boolean(getCachedOfflineGlobalSettings(scope)?.hideOnOpen);
+  }
+
+  async function applyOfflineReaderOpen(
+    found: OfflineArticle,
+    scope = offlineScope(),
+  ): Promise<OfflineArticle> {
+    const alreadyRecorded = recordedOfflineOpenId === found.id;
+    recordedOfflineOpenId = found.id;
+    const hideOnOpen = resolveEffectiveHideOnOpen(scope);
+    const shouldRecord = !alreadyRecorded && shouldRecordArticleOpen(found);
+    const nextOpened = shouldRecord
+      ? applyMutationToArticle(found, 'open', { hideOnOpen })
+      : found;
+    if (shouldRecord) {
+      await cacheArticles(scope, [nextOpened]).catch(() => undefined);
+      await enqueueOfflineMutation(scope, {
+        articleId: found.id,
+        type: 'open',
+        hideOnOpen,
+        articleSnapshot: found,
+      }).catch(() => undefined);
+      cachedArticleIds.add(found.id);
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('feed-me-maybe:offline-article-updated', {
+            detail: nextOpened,
+          }),
+        );
+      }
+    }
+    return nextOpened;
+  }
+
+  $effect(() => {
+    const incomingArticle = pageData.article;
+    const incomingSynthetic = hasSyntheticOfflineFallback(pageData);
+    if (incomingArticle !== lastPageDataArticleRef) {
+      lastPageDataArticleRef = incomingArticle;
+      if (!incomingSynthetic) {
+        linkDropDetected = false;
+        offlineHydratedArticle = null;
+        recordedOfflineOpenId = null;
+      } else if (
+        offlineHydratedArticle &&
+        offlineHydratedArticle.id !== incomingArticle.id
+      ) {
+        offlineHydratedArticle = null;
+      }
+    }
+
+    if (
+      typeof window !== 'undefined' &&
+      incomingSynthetic &&
+      recordedOfflineOpenId !== incomingArticle.id
+    ) {
+      const targetId = incomingArticle.id;
+      const scope = offlineScope();
+      void (async () => {
+        const cached = await refreshCachedArticleIds(scope);
+        if (pageData.article.id !== targetId) return;
+        const matched = cached.find((entry) => entry.id === targetId);
+        const baseArticle: OfflineArticle = matched ?? {
+          id: incomingArticle.id,
+          url: incomingArticle.url,
+          external_url: incomingArticle.external_url ?? null,
+          comments_url: incomingArticle.comments_url ?? null,
+          title: incomingArticle.title,
+          author: incomingArticle.author ?? null,
+          categories: incomingArticle.categories ?? null,
+          summary: incomingArticle.summary ?? null,
+          content: incomingArticle.content ?? null,
+          body_origin: incomingArticle.body_origin ?? null,
+          image_url: incomingArticle.image_url ?? null,
+          published_at: incomingArticle.published_at ?? null,
+          fetched_at: incomingArticle.fetched_at ?? null,
+          feed_id: incomingArticle.feed_id ?? null,
+          feed_title: incomingArticle.feed_title ?? null,
+          feed_url: incomingArticle.feed_url ?? null,
+          feed_site_url: incomingArticle.feed_site_url ?? null,
+          feed_category: incomingArticle.feed_category ?? null,
+          feed_open_mode: incomingArticle.feed_open_mode ?? null,
+          feed_enabled: incomingArticle.feed_enabled ?? true,
+          read: Boolean(incomingArticle.read),
+          read_at: incomingArticle.read_at ?? null,
+          saved: Boolean(incomingArticle.saved),
+          hidden: Boolean(incomingArticle.hidden),
+          hide_reason:
+            incomingArticle.hide_reason === 'cleared'
+              ? null
+              : (incomingArticle.hide_reason ?? null),
+          rejected: Boolean(incomingArticle.rejected),
+          thumbs_up: Boolean(incomingArticle.thumbs_up),
+          boosted: Boolean(incomingArticle.boosted),
+          thumbs_down: Boolean(incomingArticle.thumbs_down),
+        };
+        const nextOpened = await applyOfflineReaderOpen(baseArticle, scope);
+        if (pageData.article.id === targetId) {
+          offlineHydratedArticle = toReaderArticleData(
+            nextOpened,
+            incomingArticle,
+          );
+        }
+      })();
+    }
+  });
+
+  $effect(() => {
+    if (typeof window === 'undefined') return;
+    const scope = offlineScope();
+    void isNavigatorOffline;
+    void refreshCachedArticleIds(scope);
+  });
+
+  $effect(() => {
+    if (
+      isSyntheticReaderFallback &&
+      (requestedMode === 'proxy' || requestedMode === 'archive')
+    ) {
+      const toastKey = `${article.id}:${requestedMode}`;
+      if (lastOfflineModeToastKey !== toastKey) {
+        lastOfflineModeToastKey = toastKey;
+        notifyOfflineModeUnavailable(
+          requestedMode === 'archive' ? 'Archive' : 'Proxy',
+        );
+      }
+    } else if (!requestedMode || requestedMode === 'app') {
+      lastOfflineModeToastKey = null;
+    }
+  });
+
   $effect(() => {
     const nextArticleId = article.id;
     const isSwitchingArticle = activeArticleId !== nextArticleId;
@@ -1111,7 +1365,61 @@
         clearTimeout(timeoutId);
       }
     }
-    await goto(destination, { replace: true });
+    await goto(destination, { replace: true }).catch(() => undefined);
+  }
+
+  function handleBackLinkClick(event: MouseEvent): void {
+    if (
+      event.defaultPrevented ||
+      event.button !== 0 ||
+      event.metaKey ||
+      event.ctrlKey ||
+      event.shiftKey ||
+      event.altKey
+    ) {
+      return;
+    }
+    event.preventDefault();
+    void returnToStream();
+  }
+
+  function isModeUnavailableOffline(optionMode: string): boolean {
+    return (
+      isOfflineReader && (optionMode === 'proxy' || optionMode === 'archive')
+    );
+  }
+
+  function notifyOfflineModeUnavailable(label: string): void {
+    addToast(
+      `${label} mode requires an internet connection — showing Reader mode`,
+      'warning',
+    );
+  }
+
+  function handleModeSwitchClick(
+    event: MouseEvent,
+    option: (typeof READER_MODE_SWITCHES)[number],
+    fromMoreMenu = false,
+  ): void {
+    const disabledOffline = isModeUnavailableOffline(option.mode);
+    if (guardAriaDisabledClick(event, disabledOffline)) {
+      notifyOfflineModeUnavailable(option.label);
+      return;
+    }
+    if (fromMoreMenu) {
+      closeReaderMore();
+    }
+  }
+
+  function handleModeSwitchKeydown(
+    event: KeyboardEvent,
+    option: (typeof READER_MODE_SWITCHES)[number],
+  ): void {
+    const disabledOffline = isModeUnavailableOffline(option.mode);
+    if (disabledOffline && (event.key === 'Enter' || event.key === ' ')) {
+      guardAriaDisabledKeydown(event, true);
+      notifyOfflineModeUnavailable(option.label);
+    }
   }
 
   async function cacheReaderState(
@@ -1420,11 +1728,29 @@
     };
 
     const handleOnline = () => {
+      isNavigatorOffline = false;
+      linkDropDetected = false;
       failedPrefetchKey = null;
       if (
         shouldPrefetchReaderQueue(readerQueue, article.id, dismissedQueueIds)
       ) {
         void prefetchNextQueuePage();
+      }
+    };
+
+    const handleOffline = () => {
+      isNavigatorOffline = true;
+      void refreshCachedArticleIds();
+    };
+
+    const onOfflineArticlesChanged = () => {
+      void refreshCachedArticleIds();
+    };
+
+    const onOfflineArticleUpdated = (event: Event) => {
+      const detail = (event as CustomEvent<OfflineArticle | undefined>).detail;
+      if (detail?.id) {
+        cachedArticleIds.add(detail.id);
       }
     };
 
@@ -1451,8 +1777,17 @@
       passive: true,
     });
     window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
     window.addEventListener('pagehide', handlePageHide);
     window.addEventListener('feed-me-maybe:article-updated', onArticleUpdated);
+    window.addEventListener(
+      OFFLINE_ARTICLES_CHANGED_EVENT,
+      onOfflineArticlesChanged,
+    );
+    window.addEventListener(
+      'feed-me-maybe:offline-article-updated',
+      onOfflineArticleUpdated,
+    );
     window.addEventListener('feed-me-maybe:sse-reconnected', onSseReconnected);
     const unregisterShortcuts = shortcutShell?.registerViewHandler({
       onCloseMenu: (menu) => {
@@ -1491,10 +1826,19 @@
       mainScrollEl?.removeEventListener('wheel', handleUserScrollInput);
       mainScrollEl?.removeEventListener('touchmove', handleUserScrollInput);
       window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
       window.removeEventListener('pagehide', handlePageHide);
       window.removeEventListener(
         'feed-me-maybe:article-updated',
         onArticleUpdated,
+      );
+      window.removeEventListener(
+        OFFLINE_ARTICLES_CHANGED_EVENT,
+        onOfflineArticlesChanged,
+      );
+      window.removeEventListener(
+        'feed-me-maybe:offline-article-updated',
+        onOfflineArticleUpdated,
       );
       window.removeEventListener(
         'feed-me-maybe:sse-reconnected',
@@ -3456,6 +3800,9 @@
             }
             await cacheReaderState(state, targetArticleId, optimisticSnapshot);
           } else if (result.mode === 'offline') {
+            if (!isNavigatorOffline) {
+              linkDropDetected = true;
+            }
             await cacheReaderState(
               {
                 read: prevRead,
@@ -3472,6 +3819,7 @@
               targetArticleId,
               optimisticSnapshot,
             );
+            await refreshCachedArticleIds();
           }
 
           if (
@@ -3510,22 +3858,15 @@
               article.id === targetArticleId &&
               readerNavigationSeq === navSeqAtStart
             ) {
-              const destinationHref = destinationId
-                ? readerHref(destinationId, {
-                    queued: canSkipServerNeighbors(
-                      readerQueue,
-                      destinationId,
-                      dismissedQueueIds,
-                    ),
-                  })
-                : returnPath;
               setArticlePendingAction(targetArticleId, null);
               readerNavigationSeq += 1;
-              await goto(destinationHref, { replace: true }).catch(
-                () => undefined,
-              );
               if (destinationId) {
+                await navigateToReaderNeighbor(destinationId);
                 shortcutShell?.focusMainContent();
+              } else {
+                await goto(returnPath, { replace: true }).catch(
+                  () => undefined,
+                );
               }
             }
           }
@@ -3572,48 +3913,57 @@
   }
 
   function readerHref(id: string, options: { queued?: boolean } = {}) {
+    const effectiveLinkMode =
+      isOfflineReader &&
+      (requestedMode === 'proxy' || requestedMode === 'archive')
+        ? 'app'
+        : requestedMode;
     return buildReaderArticleHref(id, {
-      mode: requestedMode,
+      mode: effectiveLinkMode,
       from: preservedFrom,
       queued: options.queued,
     });
   }
 
-  function readerModeHref(mode: string) {
-    return buildReaderArticleHref(article.id, { mode, from: preservedFrom });
+  function readerModeHref(modeOption: string) {
+    return buildReaderArticleHref(article.id, {
+      mode: modeOption,
+      from: preservedFrom,
+    });
   }
 
-  async function openOfflineNeighborFallback(id: string): Promise<boolean> {
-    if (!openCachedArticle) return false;
+  async function hydrateOfflineNeighborInPlace(id: string): Promise<boolean> {
     const scope = offlineScope();
-    const cached = await getCachedArticles(scope).catch(() => []);
-    const found = cached.find((entry) => entry.id === id);
-    if (!found) return false;
-    const recordOpen = shouldRecordArticleOpen(found);
-    const hideOnOpen =
-      page.data.globalSettings?.hideOnOpen !== undefined
-        ? Boolean(page.data.globalSettings.hideOnOpen)
-        : Boolean(getCachedOfflineGlobalSettings(scope)?.hideOnOpen);
-    const nextRead = recordOpen
-      ? applyMutationToArticle(found, 'open', { hideOnOpen })
-      : found;
-    await openCachedArticle(nextRead, {
-      origin: preservedFrom ?? returnPath,
-    });
-    if (recordOpen) {
-      await enqueueOfflineMutation(scope, {
-        articleId: found.id,
-        type: 'open',
-        hideOnOpen,
-        articleSnapshot: found,
-      }).catch(() => undefined);
+    const cached = await refreshCachedArticleIds(scope);
+    let found = cached.find((entry) => entry.id === id);
+    if (!found && readerQueue) {
+      const startIndex = readerQueue.ids.indexOf(id);
+      if (startIndex >= 0) {
+        for (let idx = startIndex + 1; idx < readerQueue.ids.length; idx++) {
+          const candidateId = readerQueue.ids[idx];
+          if (candidateId && !dismissedQueueIds.includes(candidateId)) {
+            const candidate = cached.find((entry) => entry.id === candidateId);
+            if (candidate) {
+              found = candidate;
+              break;
+            }
+          }
+        }
+      }
     }
+    if (!found) return false;
+    const nextOpened = await applyOfflineReaderOpen(found, scope);
+    offlineHydratedArticle = toReaderArticleData(nextOpened);
+    const targetHref = readerHref(found.id, {
+      queued: canSkipServerNeighbors(readerQueue, found.id, dismissedQueueIds),
+    });
+    await goto(targetHref, { replace: true }).catch(() => undefined);
     return true;
   }
 
   async function navigateToReaderNeighbor(id: string): Promise<void> {
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-      if (await openOfflineNeighborFallback(id)) {
+    if (isOfflineReader) {
+      if (await hydrateOfflineNeighborInPlace(id)) {
         return;
       }
       addToast('This neighbor is not cached for offline reading', 'warning');
@@ -3626,11 +3976,12 @@
         }),
         { replace: true },
       );
-    } catch (error) {
-      if (await openOfflineNeighborFallback(id)) {
+    } catch {
+      linkDropDetected = true;
+      if (await hydrateOfflineNeighborInPlace(id)) {
         return;
       }
-      throw error;
+      addToast('This neighbor is not cached for offline reading', 'warning');
     }
   }
 
@@ -4141,11 +4492,19 @@
         <span class="text-surface-300">Blocked?</span>
         <div class="flex flex-wrap items-center gap-1">
           {#each READER_MODE_SWITCHES as option (option.mode)}
+            {@const isModeDisabledOffline = isModeUnavailableOffline(
+              option.mode,
+            )}
             <a
               href={readerModeHref(option.mode)}
               data-sveltekit-replacestate
+              aria-disabled={isModeDisabledOffline ? 'true' : undefined}
+              onclick={(event) => handleModeSwitchClick(event, option, false)}
+              onkeydown={(event) => handleModeSwitchKeydown(event, option)}
               aria-label={`${option.label} mode`}
-              title={`Switch to ${option.label} mode`}
+              title={isModeDisabledOffline
+                ? `${option.label} mode requires an internet connection`
+                : `Switch to ${option.label} mode`}
               class="action-btn min-h-11 rounded-full px-2.5 no-underline"
             >
               {option.label}
@@ -5246,7 +5605,9 @@
     <div class="reader-bar-primary">
       <a
         href={returnPath}
+        data-sveltekit-preload-code="eager"
         data-sveltekit-replacestate
+        onclick={handleBackLinkClick}
         class="reader-bar-btn"
         aria-label="Back to article list"
         title="Back"
@@ -5798,13 +6159,23 @@
           >
             {#each READER_MODE_SWITCHES as option (option.mode)}
               {@const isCurrentMode = mode === option.mode}
+              {@const isModeDisabledOffline = isModeUnavailableOffline(
+                option.mode,
+              )}
               <a
                 href={readerModeHref(option.mode)}
                 data-sveltekit-replacestate
-                onclick={() => closeReaderMore()}
+                aria-disabled={isModeDisabledOffline ? 'true' : undefined}
+                aria-describedby={isModeDisabledOffline
+                  ? 'reader-offline-mode-hint'
+                  : undefined}
+                onclick={(event) => handleModeSwitchClick(event, option, true)}
+                onkeydown={(event) => handleModeSwitchKeydown(event, option)}
                 aria-current={isCurrentMode ? 'page' : undefined}
                 aria-label={`${option.label} mode`}
-                title={`Switch to ${option.label} mode`}
+                title={isModeDisabledOffline
+                  ? `${option.label} mode requires an internet connection`
+                  : `Switch to ${option.label} mode`}
                 class="action-btn min-h-11 rounded-full px-3 no-underline {isCurrentMode
                   ? '!text-primary-300 !bg-primary-500/12 !border-primary-400/40'
                   : ''}"
@@ -5813,6 +6184,15 @@
               </a>
             {/each}
           </div>
+          {#if isOfflineReader}
+            <p
+              id="reader-offline-mode-hint"
+              class="px-2 text-center text-[11px] leading-snug text-surface-300"
+            >
+              Proxy and Archive require a connection — server extraction is
+              unavailable offline.
+            </p>
+          {/if}
 
           <a
             href={sourceHref}

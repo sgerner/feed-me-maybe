@@ -17,13 +17,18 @@ import { CacheFirst } from '@vite-pwa/workbox-swkit/strategies';
 import { getMetaValue } from './lib/offline/db';
 import { replayOfflineMutations } from './lib/offline/outbox';
 import {
+  getCachedArticleById,
   getCachedLayoutFeedSummary,
   pruneImmutableChunkCache,
   refreshOfflineArticleBodies,
   shouldSkipWaitingForUpgradedClients,
 } from './lib/offline/store';
 import { parseStoredHideOnOpen } from './lib/offline/state';
-import type { CachedLayoutFeedSummary } from './lib/offline/types';
+import type {
+  CachedArticle,
+  CachedLayoutFeedSummary,
+  OfflineArticle,
+} from './lib/offline/types';
 
 declare let self: ServiceWorkerGlobalScope &
   typeof globalThis & {
@@ -41,6 +46,128 @@ clientsClaim();
 precacheAndRoute(self.__WB_MANIFEST);
 cleanupOutdatedCaches();
 
+const ALLOWED_RETURN_STREAM_PATHS = new Set([
+  '/',
+  '/inbox',
+  '/saved',
+  '/history',
+  '/search',
+  '/digest',
+  '/recovery',
+  '/today',
+  '/feeds',
+]);
+
+function validateOfflineReturnPath(rawFrom: string | null): string {
+  if (!rawFrom) return '/';
+  const trimmed = rawFrom.trim();
+  if (!trimmed.startsWith('/') || trimmed.startsWith('//')) return '/';
+  try {
+    const parsed = new URL(trimmed, 'http://feed-me-maybe.local');
+    if (parsed.origin !== 'http://feed-me-maybe.local') return '/';
+    const isAllowed =
+      ALLOWED_RETURN_STREAM_PATHS.has(parsed.pathname) ||
+      /^\/feeds\/[^/]+$/.test(parsed.pathname);
+    if (!isAllowed) return '/';
+    return `${parsed.pathname}${parsed.search}`;
+  } catch {
+    return '/';
+  }
+}
+
+function flattenDevalueData(root: Record<string, unknown>): unknown[] {
+  const out: unknown[] = [];
+  const primitiveIndex = new Map<string | number | boolean | null, number>();
+
+  function encode(value: unknown): number {
+    if (
+      value === null ||
+      typeof value === 'string' ||
+      typeof value === 'boolean' ||
+      (typeof value === 'number' &&
+        Number.isFinite(value) &&
+        !Object.is(value, -0))
+    ) {
+      const existing = primitiveIndex.get(value);
+      if (existing !== undefined) return existing;
+      const index = out.length;
+      out.push(value);
+      primitiveIndex.set(value, index);
+      return index;
+    }
+    if (Array.isArray(value)) {
+      const index = out.length;
+      const placeholder: number[] = [];
+      out.push(placeholder);
+      for (const item of value) {
+        placeholder.push(encode(item === undefined ? null : item));
+      }
+      return index;
+    }
+    if (value && typeof value === 'object') {
+      const index = out.length;
+      const record: Record<string, number> = {};
+      out.push(record);
+      for (const [key, entry] of Object.entries(value)) {
+        if (entry === undefined) continue;
+        record[key] = encode(entry);
+      }
+      return index;
+    }
+    return encode(null);
+  }
+
+  encode(root);
+  return out;
+}
+
+function buildOfflineArticlePayload(
+  cached: OfflineArticle | CachedArticle,
+): Record<string, unknown> {
+  const explicitHide =
+    cached.hide_reason === 'manual_hide' ||
+    (Boolean(cached.hidden) &&
+      cached.hide_reason !== 'hide_on_open' &&
+      cached.hide_reason !== 'preference_model' &&
+      !cached.hide_on_open &&
+      !cached.rejected &&
+      !cached.thumbs_down);
+  return {
+    id: cached.id,
+    feed_id: cached.feed_id ?? null,
+    url: cached.url,
+    external_url: cached.external_url ?? null,
+    comments_url: cached.comments_url ?? null,
+    title: cached.title,
+    author: cached.author ?? null,
+    categories: cached.categories ?? null,
+    summary: cached.summary ?? null,
+    content: cached.content ?? null,
+    body_origin: cached.body_origin ?? null,
+    image_url: cached.image_url ?? null,
+    published_at: cached.published_at ?? null,
+    fetched_at: cached.fetched_at ?? null,
+    feed_title: cached.feed_title ?? null,
+    feed_url: cached.feed_url ?? null,
+    feed_site_url: cached.feed_site_url ?? null,
+    feed_category: cached.feed_category ?? null,
+    feed_enabled: cached.feed_enabled ?? true,
+    feed_open_mode: cached.feed_open_mode ?? 'app',
+    read: Boolean(cached.read),
+    read_at: cached.read_at ?? null,
+    ai_summary: null,
+    thumbs_up: Boolean(cached.thumbs_up),
+    boosted: Boolean(cached.boosted),
+    thumbs_down: Boolean(cached.thumbs_down),
+    saved: Boolean(cached.saved),
+    hidden: Boolean(cached.hidden),
+    hide_reason: cached.hide_reason ?? null,
+    explicitly_hidden: explicitHide,
+    rejected: Boolean(cached.rejected || cached.thumbs_down),
+    archive_url: null,
+  };
+}
+
 export function buildOfflineSvelteKitDataResponse(
   url: URL,
   options: {
@@ -49,10 +176,12 @@ export function buildOfflineSvelteKitDataResponse(
     articleOpenMode?: string;
     hideOnOpen?: boolean;
     layoutSummary?: CachedLayoutFeedSummary | null;
+    cachedArticle?: OfflineArticle | CachedArticle | null;
   } = {},
 ): Response | null {
   const routePath = url.pathname.replace(/\/__data\.json$/, '') || '/';
   const feedDetailMatch = /^\/feeds\/([^/]+)$/.exec(routePath);
+  const articleDetailMatch = /^\/articles\/([^/]+)$/.exec(routePath);
   const isStreamRoute =
     routePath === '/' ||
     routePath === '/inbox' ||
@@ -60,11 +189,16 @@ export function buildOfflineSvelteKitDataResponse(
     routePath === '/history';
   const isSearchRoute = routePath === '/search';
   const isFeedsListRoute = routePath === '/feeds';
+  const isDigestRoute = routePath === '/digest';
+  const isRecoveryRoute = routePath === '/recovery';
   if (
     !isStreamRoute &&
     !isSearchRoute &&
     !isFeedsListRoute &&
-    !feedDetailMatch
+    !isDigestRoute &&
+    !isRecoveryRoute &&
+    !feedDetailMatch &&
+    !articleDetailMatch
   ) {
     return null;
   }
@@ -79,11 +213,30 @@ export function buildOfflineSvelteKitDataResponse(
     if (!decodedFeedId) return null;
   }
 
+  let decodedArticleId = '';
+  if (articleDetailMatch) {
+    try {
+      decodedArticleId = decodeURIComponent(articleDetailMatch[1]);
+    } catch {
+      return null;
+    }
+    if (!decodedArticleId) return null;
+  }
+
   const category = url.searchParams.get('category')?.trim() || '';
   const rawSort = url.searchParams.get('sort');
   const sort =
     rawSort === 'newest' || rawSort === 'oldest' ? rawSort : 'ranked';
   const invalidated = url.searchParams.get('x-sveltekit-invalidated') || '';
+  const skipPageNode = invalidated.length >= 2 && invalidated[1] === '0';
+  if (
+    articleDetailMatch &&
+    !skipPageNode &&
+    (!options.cachedArticle || options.cachedArticle.id !== decodedArticleId)
+  ) {
+    return null;
+  }
+
   const resolvedScope = options.scope || options.userId || 'admin';
   const layoutSummary = options.layoutSummary;
   const feedCategories = Array.isArray(layoutSummary?.feedCategories)
@@ -185,6 +338,36 @@ export function buildOfflineSvelteKitDataResponse(
       data: [{ feeds: 1, userId: 2 }, [], resolvedScope],
       uses: {},
     };
+  } else if (isDigestRoute) {
+    const rawDays = (
+      url.searchParams.get('days') ??
+      url.searchParams.get('windowDays') ??
+      '7'
+    ).trim();
+    const parsedDays = /^\d+$/.test(rawDays) ? Number(rawDays) : NaN;
+    const windowDays =
+      Number.isInteger(parsedDays) && parsedDays >= 1 && parsedDays <= 30
+        ? parsedDays
+        : 7;
+    const digestCategory = category || null;
+    const rawFeed = (
+      url.searchParams.get('feedId') ??
+      url.searchParams.get('feed') ??
+      ''
+    ).trim();
+    const digestFeedId = !digestCategory && rawFeed ? rawFeed : null;
+    pageNode = {
+      type: 'data',
+      data: flattenDevalueData({
+        windowDays,
+        category: digestCategory,
+        feedId: digestFeedId,
+        offlineFallback: true,
+      }),
+      uses: { url: 1 },
+    };
+  } else if (isRecoveryRoute) {
+    pageNode = null;
   } else if (feedDetailMatch) {
     const showHiddenContent = url.searchParams.get('showHidden') === '1';
     const unreadOnly = url.searchParams.get('unread') === '1';
@@ -218,10 +401,24 @@ export function buildOfflineSvelteKitDataResponse(
       ],
       uses: { params: ['id'], url: 1 },
     };
+  } else if (articleDetailMatch && options.cachedArticle) {
+    pageNode = {
+      type: 'data',
+      data: flattenDevalueData({
+        article: buildOfflineArticlePayload(options.cachedArticle),
+        effectiveMode: 'app',
+        neighbors: { previous: null, next: null },
+        returnPath: validateOfflineReturnPath(url.searchParams.get('from')),
+        archiveFailed: url.searchParams.get('mode') === 'archive',
+        markedReadOnOpen: false,
+        crawlStatus: 'idle',
+        offlineFallback: true,
+      }),
+      uses: { params: ['id'], url: 1 },
+    };
   }
 
-  if (invalidated.length >= 2 && invalidated[1] === '0')
-    pageNode = { type: 'skip' };
+  if (skipPageNode) pageNode = { type: 'skip' };
   return new Response(
     JSON.stringify({
       type: 'data',
@@ -273,21 +470,42 @@ registerRoute(
       if (typeof activeScope === 'string' && activeScope) {
         const invalidated =
           url.searchParams.get('x-sveltekit-invalidated') || '';
-        const [layoutSummary, storedHideOnOpen, storedOpenMode] =
-          invalidated.startsWith('1')
-            ? await Promise.all([
-                getCachedLayoutFeedSummary(activeScope).catch(() => null),
-                getMetaValue(`hide-on-open:${activeScope}`).catch(
+        const skipPageNode = invalidated.length >= 2 && invalidated[1] === '0';
+        const routePath = url.pathname.replace(/\/__data\.json$/, '') || '/';
+        const articleMatch = /^\/articles\/([^/]+)$/.exec(routePath);
+        let targetArticleId = '';
+        if (articleMatch && !skipPageNode) {
+          try {
+            targetArticleId = decodeURIComponent(articleMatch[1]);
+          } catch {
+            targetArticleId = '';
+          }
+        }
+        const [layoutSummary, storedHideOnOpen, storedOpenMode, cachedArticle] =
+          await Promise.all([
+            invalidated.startsWith('1')
+              ? getCachedLayoutFeedSummary(activeScope).catch(() => null)
+              : Promise.resolve(null),
+            invalidated.startsWith('1')
+              ? getMetaValue(`hide-on-open:${activeScope}`).catch(
                   () => undefined,
-                ),
-                getMetaValue(`article-open-mode:${activeScope}`).catch(
+                )
+              : Promise.resolve(undefined),
+            invalidated.startsWith('1')
+              ? getMetaValue(`article-open-mode:${activeScope}`).catch(
                   () => undefined,
-                ),
-              ])
-            : [null, undefined, undefined];
+                )
+              : Promise.resolve(undefined),
+            targetArticleId
+              ? getCachedArticleById(activeScope, targetArticleId).catch(
+                  () => null,
+                )
+              : Promise.resolve(null),
+          ]);
         const fallback = buildOfflineSvelteKitDataResponse(url, {
           scope: activeScope,
           layoutSummary,
+          cachedArticle,
           articleOpenMode:
             typeof storedOpenMode === 'string' && storedOpenMode
               ? storedOpenMode

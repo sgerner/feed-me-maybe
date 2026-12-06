@@ -576,6 +576,7 @@ describe('Reader speech and toolbar focus retention', () => {
                 contents: `
                   export const beforeNavigate = () => {};
                   export const goto = (...args) => globalThis.__readerFocusTestMocks.goto(...args);
+                  export const preloadCode = async () => {};
                   export const refreshAll = (...args) => globalThis.__readerFocusTestMocks.refreshAll(...args);
                   export const invalidate = (...args) => globalThis.__readerFocusTestMocks.invalidate(...args);
                 `,
@@ -600,6 +601,7 @@ describe('Reader speech and toolbar focus retention', () => {
                   export const applyMutationToCachedArticle = async () => {};
                   export const clearSupersededOfflineMutations = async () => [];
                   export const enqueueOfflineMutation = async () => {};
+                  export const OFFLINE_ARTICLES_CHANGED_EVENT = 'feed-me-maybe:offline-articles-changed';
                 `,
                 loader: 'js',
               }),

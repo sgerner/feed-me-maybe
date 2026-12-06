@@ -13,6 +13,7 @@ export {
   clearOfflinePrivateData,
   clearPrivateCacheStorage,
   clearReaderWebStorage,
+  getCachedArticleById,
   getCachedArticles,
   getCachedDigests,
   getCachedHistoryArticles,
