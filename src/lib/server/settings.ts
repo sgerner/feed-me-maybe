@@ -507,6 +507,82 @@ export function applySettingsMutation(
     };
   }
 
+  if (key.startsWith('delete_archived_pref_') && value === 'true') {
+    const prefId = key.slice('delete_archived_pref_'.length).trim();
+    if (!prefId) {
+      return { success: false, message: 'Archived preference id missing' };
+    }
+    const deleted = db
+      .transaction(() => {
+        const target = db
+          .prepare(
+            `SELECT type, label
+             FROM user_preference_memory_archive
+             WHERE original_id = ?
+               AND ${USER_ARCHIVED_PREFERENCE_WHERE}`,
+          )
+          .get(prefId) as { type: string; label: string } | undefined;
+        if (!target) return 0;
+
+        if (target.type && target.label) {
+          return db
+            .prepare(
+              `DELETE FROM user_preference_memory_archive
+               WHERE type = ? AND label = ?
+                 AND ${USER_ARCHIVED_PREFERENCE_WHERE}`,
+            )
+            .run(target.type, target.label).changes;
+        }
+        return db
+          .prepare(
+            `DELETE FROM user_preference_memory_archive
+             WHERE original_id = ?
+               AND ${USER_ARCHIVED_PREFERENCE_WHERE}`,
+          )
+          .run(prefId).changes;
+      })
+      .immediate();
+    if (deleted === 0) {
+      return {
+        success: false,
+        message: 'Archived preference not found',
+      };
+    }
+    return { success: true, message: 'Archived preference deleted' };
+  }
+
+  if (key === 'clear_archived_training' && value === 'true') {
+    const cleared = db
+      .transaction(() => {
+        const countRow = db
+          .prepare(
+            `SELECT COUNT(DISTINCT type || '|' || label) AS count
+             FROM user_preference_memory_archive
+             WHERE ${USER_ARCHIVED_PREFERENCE_WHERE}`,
+          )
+          .get() as { count?: number } | undefined;
+        db.prepare(
+          `DELETE FROM user_preference_memory_archive
+           WHERE ${USER_ARCHIVED_PREFERENCE_WHERE}`,
+        ).run();
+        return Number(countRow?.count || 0);
+      })
+      .immediate();
+    if (cleared === 0) {
+      return {
+        success: false,
+        message: 'No archived preferences to clear',
+      };
+    }
+    return {
+      success: true,
+      message:
+        cleared === 1
+          ? '1 archived preference cleared'
+          : `${cleared} archived preferences cleared`,
+    };
+  }
+
   db.prepare(
     'INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
   ).run(key, value, Date.now());

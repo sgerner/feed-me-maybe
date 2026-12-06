@@ -1,17 +1,8 @@
 <script lang="ts">
-  import { themeStore } from '#lib/stores/theme.svelte.ts';
-
-  const themes = [
-    { name: 'cerberus', label: 'Cerberus' },
-    { name: 'modern', label: 'Modern' },
-    { name: 'catppuccin', label: 'Catppuccin' },
-    { name: 'rose', label: 'Rose' },
-    { name: 'pine', label: 'Pine' },
-    { name: 'seafoam', label: 'Seafoam' },
-  ];
+  import { THEMES, themeStore } from '#lib/stores/theme.svelte.ts';
 
   let currentTheme = $derived(
-    themes.find((theme) => theme.name === themeStore.current) ?? themes[0],
+    THEMES.find((theme) => theme.name === themeStore.current) ?? THEMES[0],
   );
 
   function selectTheme(name: string) {
@@ -32,7 +23,7 @@
   </div>
 
   <div id="theme-collection" class="grid grid-cols-2 gap-3 sm:grid-cols-3">
-    {#each themes as { name, label } (name)}
+    {#each THEMES as { name, label } (name)}
       <button
         type="button"
         data-theme={name}

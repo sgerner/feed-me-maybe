@@ -10,9 +10,12 @@ import {
   formatContent,
   isHtmlOpenTagDelimiter,
   isHtmlWhitespace,
+  isUsableImageSrc,
   parseOpeningTagAttributes,
+  parseSrcsetCandidates,
   sanitizeHtml as sanitizeContent,
   scanNamedOpeningTags,
+  serializeSrcsetCandidates,
   skipHtmlProlog,
   stripDoctypeDeclarations,
   stripHtmlComments,
@@ -1510,6 +1513,434 @@ function plainTextLength(html: string): number {
   return stripTags(html).replace(/\s+/g, ' ').trim().length;
 }
 
+const DOM_LAZY_IMG_SRC_ATTRS = [
+  'data-src',
+  'data-lazy-src',
+  'data-original',
+  'data-orig-file',
+  'data-large-file',
+  'data-medium-file',
+  'data-actualsrc',
+  'data-hi-res-src',
+  'data-canonical-src',
+  'data-lazy',
+  'data-url',
+  'data-image',
+] as const;
+
+const DOM_LAZY_SRCSET_ATTRS = [
+  'srcset',
+  'data-srcset',
+  'data-lazy-srcset',
+  'data-orig-srcset',
+] as const;
+
+const DOM_LAZY_CLASS_TOKEN_RE =
+  /\b(?:lazy|lazyload|lazyloaded|lazyloading|placeholder|blur-up|lqip|js-only)\b/i;
+
+const DOM_SPACER_SRC_RE =
+  /(?:^|[/_.-])(?:1x1|spacer|blank|placeholder|transparent)(?:[._?-]|$)/i;
+
+const preparedMediaDocuments = new WeakSet<object>();
+
+function getElementTag(element: Element): string {
+  return (element.localName || element.tagName || '').toLowerCase();
+}
+
+function hasDomLazyAttribute(element: Element): boolean {
+  for (const attr of DOM_LAZY_IMG_SRC_ATTRS) {
+    if (element.getAttribute(attr)?.trim()) return true;
+  }
+  for (let idx = 1; idx < DOM_LAZY_SRCSET_ATTRS.length; idx++) {
+    if (element.getAttribute(DOM_LAZY_SRCSET_ATTRS[idx])?.trim()) return true;
+  }
+  return Boolean(
+    element.getAttribute('data-sizes')?.trim() ||
+    element.getAttribute('data-lqip')?.trim() ||
+    element.hasAttribute('data-placeholder-background'),
+  );
+}
+
+function stripLazyClassTokens(element: Element): void {
+  const classAttr = element.getAttribute('class');
+  if (!classAttr || !/lazy/i.test(classAttr)) return;
+  const remaining = classAttr
+    .split(/\s+/)
+    .filter((token) => token && !/lazy/i.test(token));
+  if (remaining.length > 0) {
+    element.setAttribute('class', remaining.join(' '));
+  } else {
+    element.removeAttribute('class');
+  }
+}
+
+function promoteLazyMediaAttributesInSubtree(
+  root: ParentNode & { querySelectorAll: ParsedDocument['querySelectorAll'] },
+  document: ParsedDocument,
+): void {
+  for (const source of Array.from(root.querySelectorAll('source'))) {
+    let bestSrcset: string | undefined;
+    for (const attr of DOM_LAZY_SRCSET_ATTRS) {
+      const raw = source.getAttribute(attr)?.trim();
+      if (!raw) continue;
+      if (parseSrcsetCandidates(raw).length > 0) {
+        bestSrcset = raw;
+        break;
+      }
+    }
+    if (!bestSrcset) {
+      const dataSrc = source.getAttribute('data-src')?.trim();
+      if (dataSrc && serializeSrcsetCandidates(dataSrc)) {
+        bestSrcset = dataSrc;
+      }
+    }
+    if (bestSrcset) {
+      source.setAttribute('srcset', bestSrcset);
+    }
+    if (!source.getAttribute('sizes')?.trim()) {
+      const dataSizes = source.getAttribute('data-sizes')?.trim();
+      if (dataSizes && dataSizes.toLowerCase() !== 'auto') {
+        source.setAttribute('sizes', dataSizes);
+      }
+    }
+  }
+
+  for (const img of Array.from(root.querySelectorAll('img'))) {
+    const currentSrc = img.getAttribute('src')?.trim() || '';
+    const currentSrcUsable =
+      isUsableImageSrc(currentSrc) && !DOM_SPACER_SRC_RE.test(currentSrc);
+    if (!currentSrcUsable) {
+      for (const attr of DOM_LAZY_IMG_SRC_ATTRS) {
+        const candidate = img.getAttribute(attr)?.trim();
+        if (candidate && isUsableImageSrc(candidate)) {
+          img.setAttribute('src', candidate);
+          break;
+        }
+      }
+    }
+
+    let bestSrcset: string | undefined;
+    for (const attr of DOM_LAZY_SRCSET_ATTRS) {
+      const raw = img.getAttribute(attr)?.trim();
+      if (!raw) continue;
+      if (parseSrcsetCandidates(raw).length > 0) {
+        bestSrcset = raw;
+        break;
+      }
+    }
+    if (bestSrcset) {
+      img.setAttribute('srcset', bestSrcset);
+    }
+
+    if (!img.getAttribute('sizes')?.trim()) {
+      const dataSizes = img.getAttribute('data-sizes')?.trim();
+      if (dataSizes && dataSizes.toLowerCase() !== 'auto') {
+        img.setAttribute('sizes', dataSizes);
+      }
+    }
+
+    if (!isUsableImageSrc(img.getAttribute('src') || undefined)) {
+      const ownSrcset = img.getAttribute('srcset');
+      const ownFallback = ownSrcset
+        ? parseSrcsetCandidates(ownSrcset)[0]?.url
+        : undefined;
+      if (ownFallback) {
+        img.setAttribute('src', ownFallback);
+      } else if (
+        img.parentElement &&
+        getElementTag(img.parentElement) === 'picture'
+      ) {
+        for (const source of Array.from(
+          img.parentElement.querySelectorAll('source'),
+        )) {
+          const sourceSrcset = source.getAttribute('srcset');
+          const sourceFallback = sourceSrcset
+            ? parseSrcsetCandidates(sourceSrcset)[0]?.url
+            : undefined;
+          if (sourceFallback) {
+            img.setAttribute('src', sourceFallback);
+            break;
+          }
+        }
+      }
+    }
+
+    if (
+      isUsableImageSrc(img.getAttribute('src') || undefined) ||
+      Boolean(img.getAttribute('srcset')?.trim())
+    ) {
+      stripLazyClassTokens(img);
+    }
+  }
+
+  for (const figure of Array.from(root.querySelectorAll('figure'))) {
+    const hasUsableImg = Array.from(figure.querySelectorAll('img')).some(
+      (img) =>
+        isUsableImageSrc(img.getAttribute('src') || undefined) ||
+        Boolean(
+          img.getAttribute('srcset') &&
+          parseSrcsetCandidates(img.getAttribute('srcset')!).length > 0,
+        ),
+    );
+    if (hasUsableImg) continue;
+
+    const candidates: Element[] = [
+      figure,
+      ...Array.from(
+        figure.querySelectorAll(
+          '[data-src], [data-lazy-src], [data-original], [data-orig-file], [data-large-file], [data-url], [data-image]',
+        ),
+      ),
+    ];
+    let promotedSrc: string | undefined;
+    let promotedAlt = '';
+    for (const candidateEl of candidates) {
+      for (const attr of DOM_LAZY_IMG_SRC_ATTRS) {
+        const val = candidateEl.getAttribute(attr)?.trim();
+        if (val && isUsableImageSrc(val)) {
+          promotedSrc = val;
+          promotedAlt =
+            candidateEl.getAttribute('data-alt')?.trim() ||
+            candidateEl.getAttribute('alt')?.trim() ||
+            '';
+          break;
+        }
+      }
+      if (promotedSrc) break;
+    }
+
+    if (promotedSrc) {
+      const img = document.createElement('img');
+      img.setAttribute('src', promotedSrc);
+      if (promotedAlt) {
+        img.setAttribute('alt', promotedAlt);
+      }
+      const figcaption = figure.querySelector('figcaption');
+      if (figcaption && figcaption.parentNode === figure) {
+        figure.insertBefore(img, figcaption);
+      } else {
+        figure.insertBefore(img, figure.firstChild);
+      }
+    }
+  }
+}
+
+function hasUsableMediaInElement(element: Element): boolean {
+  const tag = getElementTag(element);
+  if (tag === 'img') {
+    const src = element.getAttribute('src')?.trim();
+    const srcset = element.getAttribute('srcset')?.trim();
+    return (
+      isUsableImageSrc(src) ||
+      Boolean(srcset && parseSrcsetCandidates(srcset).length > 0)
+    );
+  }
+  if (tag === 'source') {
+    const srcset = element.getAttribute('srcset')?.trim();
+    return Boolean(srcset && parseSrcsetCandidates(srcset).length > 0);
+  }
+  for (const img of Array.from(element.querySelectorAll('img'))) {
+    if (hasUsableMediaInElement(img)) return true;
+  }
+  for (const source of Array.from(element.querySelectorAll('source'))) {
+    if (hasUsableMediaInElement(source)) return true;
+  }
+  return false;
+}
+
+function collectNoscriptMediaElements(
+  container: Element,
+  insideFigure: boolean,
+): Element[] {
+  const results: Element[] = [];
+  const visit = (parent: Element): void => {
+    for (const child of Array.from(parent.children)) {
+      const tag = getElementTag(child);
+      if (tag === 'figure') {
+        if (!hasUsableMediaInElement(child)) continue;
+        if (insideFigure) {
+          for (const figChild of Array.from(child.children)) {
+            const figChildTag = getElementTag(figChild);
+            if (
+              figChildTag === 'figcaption' ||
+              hasUsableMediaInElement(figChild)
+            ) {
+              results.push(figChild);
+            }
+          }
+        } else {
+          // Drop stray non-media direct text nodes outside <figcaption> inside <figure>
+          for (const node of Array.from(child.childNodes)) {
+            if (node.nodeType === 3 && node.textContent?.trim()) {
+              node.textContent = '';
+            }
+          }
+          results.push(child);
+        }
+      } else if (tag === 'picture' || tag === 'img') {
+        if (hasUsableMediaInElement(child)) {
+          results.push(child);
+        }
+      } else if (tag === 'a') {
+        if (hasUsableMediaInElement(child)) {
+          for (const node of Array.from(child.childNodes)) {
+            if (node.nodeType === 3 && node.textContent?.trim()) {
+              node.textContent = '';
+            }
+          }
+          results.push(child);
+        }
+      } else if (tag === 'figcaption' && insideFigure) {
+        results.push(child);
+      } else {
+        visit(child);
+      }
+    }
+  };
+  visit(container);
+  return results;
+}
+
+function isPlaceholderMediaSibling(
+  element: Element | null,
+  noscriptImgSrcs: Set<string>,
+): boolean {
+  if (!element) return false;
+  const tag = getElementTag(element);
+  if (tag === 'img') {
+    if (
+      element.hasAttribute('hidden') ||
+      element.getAttribute('aria-hidden')?.trim().toLowerCase() === 'true' ||
+      INLINE_HIDDEN_STYLE_RE.test(element.getAttribute('style') || '')
+    ) {
+      return true;
+    }
+    let promotedLazySrc: string | undefined;
+    for (const attr of DOM_LAZY_IMG_SRC_ATTRS) {
+      const candidate = element.getAttribute(attr)?.trim();
+      if (candidate && isUsableImageSrc(candidate)) {
+        promotedLazySrc = candidate;
+        break;
+      }
+    }
+    if (!promotedLazySrc) {
+      for (let idx = 1; idx < DOM_LAZY_SRCSET_ATTRS.length; idx++) {
+        const rawSet = element.getAttribute(DOM_LAZY_SRCSET_ATTRS[idx])?.trim();
+        if (rawSet) {
+          promotedLazySrc = parseSrcsetCandidates(rawSet)[0]?.url;
+          if (promotedLazySrc) break;
+        }
+      }
+    }
+    if (promotedLazySrc) {
+      return noscriptImgSrcs.has(promotedLazySrc);
+    }
+    const src = element.getAttribute('src')?.trim() || '';
+    if (!src || !isUsableImageSrc(src) || DOM_SPACER_SRC_RE.test(src)) {
+      return true;
+    }
+    if (DOM_LAZY_CLASS_TOKEN_RE.test(element.getAttribute('class') || '')) {
+      return true;
+    }
+    return noscriptImgSrcs.has(src);
+  }
+  if (tag === 'picture') {
+    if ((element.textContent || '').trim()) return false;
+    const imgs = Array.from(element.querySelectorAll('img'));
+    const sources = Array.from(element.querySelectorAll('source'));
+    if (imgs.length === 0 && sources.length === 0) return true;
+    const allImgsReplaceable = imgs.every((img) =>
+      isPlaceholderMediaSibling(img, noscriptImgSrcs),
+    );
+    const hasStaticSource = sources.some((source) => {
+      const srcset = source.getAttribute('srcset')?.trim();
+      return (
+        Boolean(srcset && parseSrcsetCandidates(srcset).length > 0) &&
+        !hasDomLazyAttribute(source) &&
+        !DOM_LAZY_CLASS_TOKEN_RE.test(source.getAttribute('class') || '')
+      );
+    });
+    return allImgsReplaceable && !hasStaticSource;
+  }
+  return false;
+}
+
+function hasFigureAncestor(element: Element): boolean {
+  let current = element.parentElement;
+  while (current) {
+    if (getElementTag(current) === 'figure') return true;
+    current = current.parentElement;
+  }
+  return false;
+}
+
+function prepareDocumentMediaForExtraction(document: ParsedDocument): void {
+  if (preparedMediaDocuments.has(document)) return;
+  preparedMediaDocuments.add(document);
+
+  for (const noscript of Array.from(document.querySelectorAll('noscript'))) {
+    const parent = noscript.parentNode;
+    if (!parent) continue;
+
+    const rawHtml = (noscript.innerHTML || noscript.textContent || '').trim();
+    const candidateHtml =
+      !rawHtml.includes('<') && rawHtml.includes('&')
+        ? decodeHtmlEntities(rawHtml)
+        : rawHtml;
+
+    if (!/<(?:img|picture|source|figure)\b/i.test(candidateHtml)) {
+      noscript.remove();
+      continue;
+    }
+
+    const container = document.createElement('div');
+    container.innerHTML = candidateHtml;
+    for (const unsafe of Array.from(
+      container.querySelectorAll(
+        'script, style, iframe, object, embed, form, button, select, label, textarea, template, noscript, svg, math',
+      ),
+    )) {
+      unsafe.remove();
+    }
+
+    promoteLazyMediaAttributesInSubtree(container, document);
+    const insideFigure = hasFigureAncestor(noscript);
+    const mediaElements = collectNoscriptMediaElements(container, insideFigure);
+    if (mediaElements.length === 0) {
+      noscript.remove();
+      continue;
+    }
+
+    const noscriptImgSrcs = new Set<string>();
+    for (const mediaEl of mediaElements) {
+      if (getElementTag(mediaEl) === 'img') {
+        const src = mediaEl.getAttribute('src')?.trim();
+        if (src) noscriptImgSrcs.add(src);
+      }
+      for (const img of Array.from(mediaEl.querySelectorAll('img'))) {
+        const src = img.getAttribute('src')?.trim();
+        if (src) noscriptImgSrcs.add(src);
+      }
+    }
+
+    const prevSibling = noscript.previousElementSibling;
+    if (isPlaceholderMediaSibling(prevSibling, noscriptImgSrcs)) {
+      prevSibling!.remove();
+    }
+    const nextSibling = noscript.nextElementSibling;
+    if (isPlaceholderMediaSibling(nextSibling, noscriptImgSrcs)) {
+      nextSibling!.remove();
+    }
+
+    for (const mediaEl of mediaElements) {
+      parent.insertBefore(mediaEl, noscript);
+    }
+    noscript.remove();
+  }
+
+  promoteLazyMediaAttributesInSubtree(document, document);
+}
+
 function evaluateCssSelectorOnDocument(
   document: ParsedDocument,
   pageUrl: string,
@@ -1517,6 +1948,7 @@ function evaluateCssSelectorOnDocument(
   originalUrl?: string,
 ): { selectorMatches: number; content: string | null } | null {
   try {
+    prepareDocumentMediaForExtraction(document);
     const matches = Array.from(document.querySelectorAll(normalizedCss));
     if (matches.length === 0) {
       return { selectorMatches: 0, content: null };
@@ -1628,6 +2060,7 @@ export function extractWithCssSelector(
     }
     const { document } = parseHTML(domHtml);
     stripRemovedElements(document, removeSelector);
+    prepareDocumentMediaForExtraction(document);
     return extractFromDocumentWithCssSelector(
       document,
       pageUrl,
@@ -1645,6 +2078,7 @@ function extractFromDocumentWithReadability(
   originalUrl?: string,
 ): { title: string; content: string } | null {
   try {
+    prepareDocumentMediaForExtraction(document);
     const reader = new Readability(document);
     const article = reader.parse();
     if (!article || !article.content) return null;
@@ -1705,6 +2139,7 @@ export function previewHtmlWithSelectors(
   const cleanedHtml = stripHtmlComments(domHtml);
   const lowerHtml = toAsciiLowerCase(cleanedHtml);
   const removedMatches = stripRemovedElements(document, trimmedRemove);
+  prepareDocumentMediaForExtraction(document);
   let selectorMatches = 0;
   let selectorContent: string | null = null;
 
@@ -1889,6 +2324,7 @@ export async function fetchPublisherArticle(
   }
 
   const removedMatches = stripRemovedElements(document, removeSelector);
+  prepareDocumentMediaForExtraction(document);
   const cleanedHtml = stripHtmlComments(domHtml);
   const lowerHtml = toAsciiLowerCase(cleanedHtml);
   const imageUrl = extractImageFromLower(cleanedHtml, lowerHtml, page.url);
@@ -2036,9 +2472,11 @@ function extractFromSnapshotPage(
     document = null;
   }
 
-  const removedMatches = document
-    ? stripRemovedElements(document, removeSelector)
-    : 0;
+  let removedCount = 0;
+  if (document) {
+    removedCount = stripRemovedElements(document, removeSelector);
+    prepareDocumentMediaForExtraction(document);
+  }
 
   const trimmedSelector = cssSelector?.trim() || '';
   if (document && trimmedSelector) {
@@ -2059,7 +2497,7 @@ function extractFromSnapshotPage(
     }
   }
 
-  // Try Readability first for clean extraction
+  // Try Readability for clean extraction (including when cssSelector misses mirror markup)
   const readability = document
     ? extractFromDocumentWithReadability(document, pageUrl, originalUrl)
     : null;
@@ -2073,23 +2511,26 @@ function extractFromSnapshotPage(
   }
 
   // Fallback to single-pass scan extraction reusing cleanedHtml and lowerHtml
-  const fallbackHtml =
-    removedMatches > 0 && document
+  const fallbackSourceHtml =
+    removedCount > 0 && document
       ? stripHtmlComments(
-          document.documentElement?.outerHTML ??
-            document.body?.outerHTML ??
+          document.documentElement?.outerHTML ||
+            document.body?.outerHTML ||
             cleanedHtml,
         )
       : cleanedHtml;
-  const fallbackLower =
-    removedMatches > 0 && document ? toAsciiLowerCase(fallbackHtml) : lowerHtml;
+  const fallbackLowerHtml =
+    fallbackSourceHtml === cleanedHtml
+      ? lowerHtml
+      : toAsciiLowerCase(fallbackSourceHtml);
   const fallback = extractWithFallbackFromLower(
-    fallbackHtml,
-    fallbackLower,
+    fallbackSourceHtml,
+    fallbackLowerHtml,
     pageUrl,
     fallbackTitle,
     imageUrl,
     originalUrl,
+    useHtmlTitleFallback ? readabilityFallbackTitle : fallbackTitle,
   );
   if (fallback && !isGarbageContent(fallback.content)) {
     return {
@@ -2115,6 +2556,7 @@ async function tryArchiveMirror(
   fallbackTitle: string,
   deadline: AbortSignal,
   callbacks: MirrorProbeCallbacks,
+  proxyBaseUrl?: string,
   cssSelector?: string | null,
   removeSelector?: string | null,
 ): Promise<ArchivedArticle | null> {
@@ -2122,7 +2564,7 @@ async function tryArchiveMirror(
   const searchPage = await fetchPage(
     searchUrl,
     MIRROR_REQUEST_TIMEOUT_MS,
-    undefined,
+    proxyBaseUrl,
     deadline,
   );
   if (!searchPage.ok || callbacks.cancelSignal.aborted) {
@@ -2189,7 +2631,7 @@ async function tryArchiveMirror(
         const snapshotPage = await fetchPage(
           candidates[index],
           MIRROR_REQUEST_TIMEOUT_MS,
-          undefined,
+          proxyBaseUrl,
           snapshotDeadline,
         );
         if (
@@ -2240,6 +2682,7 @@ async function tryArchiveMirror(
 async function probeArchiveMirrors(
   originalUrl: string,
   fallbackTitle: string,
+  proxyBaseUrl?: string,
   cssSelector?: string | null,
   removeSelector?: string | null,
 ): Promise<ArchivedArticle | null> {
@@ -2281,6 +2724,7 @@ async function probeArchiveMirrors(
         fallbackTitle,
         mirrorDeadline,
         callbacks,
+        proxyBaseUrl,
         cssSelector,
         removeSelector,
       );
@@ -2294,6 +2738,7 @@ async function probeArchiveMirrors(
 async function tryJinaAi(
   originalUrl: string,
   fallbackTitle: string,
+  proxyBaseUrl?: string,
 ): Promise<ArchivedArticle | null> {
   try {
     const normalizedOriginal = /^https?:\/\//i.test(originalUrl)
@@ -2311,6 +2756,7 @@ async function tryJinaAi(
       {
         maxBytes: MAX_HTML_RESPONSE_BYTES,
         allowedContentTypes: ['text/plain', 'text/markdown', 'text/html'],
+        proxyBaseUrl,
       },
     );
     if (!response.ok) {
@@ -2372,7 +2818,7 @@ export async function fetchArchivedArticle(
   fallbackTitle: string,
   proxyBaseUrl?: string,
   cssSelector?: string | null,
-  removeSelector?: string | null,
+  removeSelectorOrOptions?: string | null | PublisherArticleRequestOptions,
 ): Promise<ArchivedArticle | null> {
   try {
     // Validate before sending the URL to an archive mirror or extraction
@@ -2382,10 +2828,20 @@ export async function fetchArchivedArticle(
     return null;
   }
 
-  // 1. Probe archive mirrors concurrently with a bounded mirror deadline
+  const normalizedOptions: PublisherArticleRequestOptions | undefined =
+    typeof removeSelectorOrOptions === 'string'
+      ? { removeSelector: removeSelectorOrOptions }
+      : removeSelectorOrOptions && typeof removeSelectorOrOptions === 'object'
+        ? removeSelectorOrOptions
+        : undefined;
+  const removeSelector = normalizedOptions?.removeSelector ?? null;
+
+  // 1. Probe archive mirrors concurrently with a bounded mirror deadline.
+  // Never send publisher Authorization or Cookie headers to archive mirrors.
   const mirrorResult = await probeArchiveMirrors(
     originalUrl,
     fallbackTitle,
+    proxyBaseUrl,
     cssSelector,
     removeSelector,
   );
@@ -2393,14 +2849,26 @@ export async function fetchArchivedArticle(
     return mirrorResult;
   }
 
-  // 2. Fallback: jina.ai content extraction (often bypasses paywalls)
-  const jinaResult = await tryJinaAi(originalUrl, fallbackTitle);
+  // 2. Fallback: jina.ai content extraction (often bypasses paywalls).
+  // Never send publisher Authorization or Cookie headers to r.jina.ai.
+  const jinaResult = await tryJinaAi(originalUrl, fallbackTitle, proxyBaseUrl);
   if (jinaResult) {
     return jinaResult;
   }
 
-  // 3. Last resort: fetch original directly with CSS selector or Readability
-  const originalPage = await fetchPage(originalUrl, 8_000, proxyBaseUrl);
+  // 3. Last resort: fetch original directly with origin-scoped auth, CSS selector, or Readability.
+  const { effectiveProxyBaseUrl, headerOptions } = resolvePublisherRequestAuth(
+    originalUrl,
+    proxyBaseUrl,
+    normalizedOptions,
+  );
+  const originalPage = await fetchPage(
+    originalUrl,
+    8_000,
+    effectiveProxyBaseUrl,
+    undefined,
+    headerOptions,
+  );
   if (originalPage.ok) {
     return extractFromSnapshotPage(
       originalPage.html,
