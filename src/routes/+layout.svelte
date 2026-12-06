@@ -142,6 +142,7 @@
   let sidebarStateHydrated = $state(false);
   let browseSourcesOpen = $state(false);
   let openCategories = $state<string[]>([]);
+  let sessionOpenedCategories = $state<string[]>([]);
   let sidebarUnreadOnly = $state(false);
   let lastAutoExpandedRouteKey = '';
   let syncing = $state(false);
@@ -298,6 +299,8 @@
       lastLivePausedFeeds = 0;
       pendingShellFeedMutations = [];
       lastServerFeedsRef = undefined;
+      sessionOpenedCategories = [];
+      lastAutoExpandedRouteKey = '';
       return;
     }
     if (!isFallbackLayout) {
@@ -333,6 +336,29 @@
     filterSidebarFeedGroups(shellFeeds, sidebarUnreadOnly),
   );
   const openCategorySet = $derived(new Set(openCategories));
+  const sessionOpenedCategorySet = $derived(new Set(sessionOpenedCategories));
+  const canLoadSidebarIcons = $derived(
+    sidebarStateHydrated &&
+      (!isMobileViewport || sidebarOpen) &&
+      browseSourcesOpen,
+  );
+
+  function rememberSessionOpenedCategories(categories: Iterable<string>) {
+    const additions: string[] = [];
+    for (const entry of categories) {
+      const normalized = normalizeCategory(entry);
+      if (
+        normalized &&
+        !sessionOpenedCategorySet.has(normalized) &&
+        !additions.includes(normalized)
+      ) {
+        additions.push(normalized);
+      }
+    }
+    if (additions.length > 0) {
+      sessionOpenedCategories = [...sessionOpenedCategories, ...additions];
+    }
+  }
   const activeArticleSort = $derived(getActiveArticleSort(page.url));
   const ssrAutoExpand = $derived(
     resolveAutoExpandedSidebarTargets(
@@ -409,6 +435,9 @@
     if (typeof window === 'undefined') return;
     const handlePrivateDataCleared = () => {
       clearReaderSessionState();
+      openCategories = [];
+      sessionOpenedCategories = [];
+      lastAutoExpandedRouteKey = '';
       cachedLayoutSummary = null;
       cachedPinnedSearches = [];
       if (cachedReader?.open) {
@@ -444,6 +473,14 @@
   );
 
   onMount(() => {
+    const media = window.matchMedia('(max-width: 767px)');
+    const updateViewport = () => {
+      isMobileViewport = media.matches;
+      if (!media.matches) sidebarOpen = false;
+    };
+    updateViewport();
+    media.addEventListener('change', updateViewport);
+
     const syncSidebarPreferences = () => {
       browseSourcesOpen = getBrowseSourcesOpen();
       openCategories = getOpenSidebarCategories();
@@ -456,6 +493,25 @@
       const detail = (event as CustomEvent<FeedStateSyncEventDetail>).detail;
       if (!detail) return;
       if (detail.phase === 'apply') {
+        if (detail.mutation.type === 'rename_category') {
+          const fromTrimmed = normalizeCategory(detail.mutation.category);
+          const toTrimmed = normalizeCategory(detail.mutation.nextCategory);
+          if (fromTrimmed && sessionOpenedCategorySet.has(fromTrimmed)) {
+            const remaining = sessionOpenedCategories.filter(
+              (item) => item !== fromTrimmed && item !== toTrimmed,
+            );
+            sessionOpenedCategories = toTrimmed
+              ? [...remaining, toTrimmed]
+              : remaining;
+          }
+        } else if (detail.mutation.type === 'clear_category') {
+          const fromTrimmed = normalizeCategory(detail.mutation.category);
+          if (fromTrimmed && sessionOpenedCategorySet.has(fromTrimmed)) {
+            sessionOpenedCategories = sessionOpenedCategories.filter(
+              (item) => item !== fromTrimmed,
+            );
+          }
+        }
         pendingShellFeedMutations = [
           ...pendingShellFeedMutations,
           {
@@ -500,13 +556,6 @@
     };
     window.addEventListener(FEED_STATE_SYNC_EVENT, handleFeedStateSync);
 
-    const media = window.matchMedia('(max-width: 767px)');
-    const updateViewport = () => {
-      isMobileViewport = media.matches;
-      if (!media.matches) sidebarOpen = false;
-    };
-    updateViewport();
-    media.addEventListener('change', updateViewport);
     return () => {
       window.removeEventListener(
         SIDEBAR_STATE_CHANGE_EVENT,
@@ -515,6 +564,11 @@
       window.removeEventListener(FEED_STATE_SYNC_EVENT, handleFeedStateSync);
       media.removeEventListener('change', updateViewport);
     };
+  });
+
+  $effect(() => {
+    if (!canLoadSidebarIcons || openCategories.length === 0) return;
+    rememberSessionOpenedCategories(openCategories);
   });
 
   $effect(() => {
@@ -1209,6 +1263,8 @@
           showShortcuts = false;
           showQuickJump = false;
           openCategories = [];
+          sessionOpenedCategories = [];
+          lastAutoExpandedRouteKey = '';
           lastLiveFeeds = [];
           lastLiveFeedCategories = undefined;
           lastLivePinnedSearches = [];
@@ -1267,12 +1323,19 @@
     scope: string;
     promise: Promise<string>;
   } | null = null;
+  let lastSidebarScope: string | null = null;
   $effect.pre(() => {
     if (typeof window === 'undefined' || !showAppShell) {
       activeScopeActivation = null;
       return;
     }
     const scope = userId;
+    if (lastSidebarScope !== null && lastSidebarScope !== scope) {
+      openCategories = [];
+      sessionOpenedCategories = [];
+      lastAutoExpandedRouteKey = '';
+    }
+    lastSidebarScope = scope;
     if (activeScopeActivation && activeScopeActivation.scope === scope) {
       return;
     }
@@ -1289,6 +1352,8 @@
       cachedPinnedSearches = [];
       showQuickJump = false;
       openCategories = [];
+      sessionOpenedCategories = [];
+      lastAutoExpandedRouteKey = '';
       lastLiveFeeds = [];
       lastLiveFeedCategories = undefined;
       lastLivePinnedSearches = [];
@@ -2137,7 +2202,12 @@
             data-sveltekit-preload-data
             class="hidden items-center gap-2 no-underline md:inline-flex"
           >
-            <BrandMark size={32} class="shrink-0" />
+            <BrandMark
+              size={32}
+              loading="lazy"
+              decoding="async"
+              class="shrink-0"
+            />
             <span class="gradient-text text-lg font-bold tracking-tight">
               Feed Me <span class="italic">Maybe</span>
             </span>
@@ -2373,6 +2443,15 @@
                                 group.category,
                                 nextOpen,
                               );
+                              if (
+                                nextOpen &&
+                                (!isMobileViewport || sidebarOpen) &&
+                                browseSourcesOpen
+                              ) {
+                                rememberSessionOpenedCategories([
+                                  group.category,
+                                ]);
+                              }
                             }
                           }}
                         >
@@ -2388,6 +2467,15 @@
                                 group.category,
                                 nextOpen,
                               );
+                              if (
+                                nextOpen &&
+                                (!isMobileViewport || sidebarOpen) &&
+                                browseSourcesOpen
+                              ) {
+                                rememberSessionOpenedCategories([
+                                  group.category,
+                                ]);
+                              }
                             }}
                           >
                             <span>{group.category}</span>
@@ -2447,18 +2535,26 @@
                             {group.category} briefing
                           </a>
                           {#each group.feeds as feed (feed.id)}
-                            {@render feedLink(feed)}
+                            {@render feedLink(feed, group.category)}
                           {/each}
                         </details>
                       {:else}
                         {#each group.feeds as feed (feed.id)}
-                          {@render feedLink(feed)}
+                          {@render feedLink(feed, '')}
                         {/each}
                       {/if}
                     {/each}
                   {/if}
                 </div>
-                {#snippet feedLink(feed: (typeof shellFeeds)[number])}
+                {#snippet feedLink(
+                  feed: (typeof shellFeeds)[number],
+                  category: string,
+                )}
+                  {@const showFeedIcon =
+                    canLoadSidebarIcons &&
+                    (!category ||
+                      openCategorySet.has(category) ||
+                      sessionOpenedCategorySet.has(category))}
                   <a
                     href={withPreservedArticleSort(
                       `/feeds/${feed.id}`,
@@ -2473,7 +2569,10 @@
                         ? ' nav-item-active'
                         : '')}
                   >
-                    <FeedIcon src={feed.icon_url} variant="sidebar" />
+                    <FeedIcon
+                      src={showFeedIcon ? feed.icon_url : null}
+                      variant="sidebar"
+                    />
                     <span class="min-w-0 flex-1 truncate">
                       {feed.title || 'Untitled'}
                     </span>
