@@ -737,4 +737,296 @@ describe('/articles/[id]/+page.server load', () => {
       publisherSpy.mockRestore();
     }
   });
+
+  it('recovers archived text for paywalled full or crawled teasers, persists and restores archive_url on revisit, and stays skipped after 30-day job pruning', async () => {
+    const archiveMod = await import('#lib/server/archive.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { load } = await import('./+page.server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?)',
+    ).run(
+      'feed-arch-paywall',
+      'https://journal.example.com/rss.xml',
+      'Journal Feed',
+      now,
+      now,
+    );
+
+    // Article A: crawled subscriber-gate teaser settled by an earlier app_open crawl (even with bloated gate text)
+    const bloatedPaywallTeaser =
+      '<p>Lead paragraph introducing the benchmark results.</p>' +
+      '<p>This article is for paying subscribers only. Sign in to continue reading the full investigative report, annual membership plans, and subscriber archive access right now.</p>' +
+      '<p>Already a subscriber? Sign in with your institutional account to unlock all charts and appendices immediately.</p>';
+
+    // Article B: feed-origin "full" teaser truncated with trailing ellipsis
+    const ellipsisFullTeaser =
+      '<p>First paragraph of the analysis covering distributed storage durability.</p>' +
+      '<p>Second paragraph introducing erasure coding trade-offs across failure domains…</p>';
+
+    db.prepare(
+      `INSERT INTO articles (
+        id, feed_id, url, title, summary, content, body_origin, state_version, fetched_at, created_at, updated_at
+      ) VALUES
+        ('art-crawled-paywall', 'feed-arch-paywall', 'https://journal.example.com/posts/paywalled', 'Paywalled Investigation', 'Short summary.', ?, 'crawled', 0, ?, ?, ?),
+        ('art-full-ellipsis', 'feed-arch-paywall', 'https://journal.example.com/posts/ellipsis', 'Ellipsis Teaser', 'Short summary.', ?, 'full', 0, ?, ?, ?)`,
+    ).run(
+      bloatedPaywallTeaser,
+      now,
+      now,
+      now,
+      ellipsisFullTeaser,
+      now,
+      now,
+      now,
+    );
+
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, completed_at, created_at)
+       VALUES ('job-app-paywall', 'article_crawl', 'completed', ?, ?, 1, 2, ?, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'art-crawled-paywall',
+        feedId: 'feed-arch-paywall',
+      }),
+      JSON.stringify({
+        upgraded: true,
+        status: 'upgraded',
+        source: 'app_open',
+      }),
+      now - 500,
+      now - 1000,
+    );
+
+    const archiveSpy = vi
+      .spyOn(archiveMod, 'fetchArchivedArticle')
+      .mockResolvedValueOnce({
+        archiveUrl: 'https://archive.ph/paywall-snap-1',
+        title: 'Paywalled Investigation',
+        content:
+          '<p>Lead paragraph introducing the benchmark results.</p><p>Recovered full archived prose with complete methodology and latency percentiles <a href="https://archive.ph/paywall-snap-1#fn1">[1]</a>.</p><ol><li id="fn1">Verified hardware testbed notes.</li></ol>',
+      })
+      .mockResolvedValueOnce({
+        archiveUrl: 'https://archive.is/ellipsis-snap-2',
+        title: 'Ellipsis Teaser',
+        content:
+          '<p>First paragraph of the analysis covering distributed storage durability.</p><p>Second paragraph completing erasure coding trade-offs across availability zones with concrete recovery throughput numbers.</p>',
+      });
+
+    // 1. Opening crawled paywalled teaser in ?mode=archive probes archives and records archiveUrl in jobs.result
+    const firstPaywallLoad = (await load({
+      params: { id: 'art-crawled-paywall' },
+      locals: { sessionId: 'sess-1' },
+      url: new URL(
+        'http://localhost/articles/art-crawled-paywall?mode=archive',
+      ),
+    } as never)) as {
+      article: { content: string; archive_url?: string };
+      archiveFailed: boolean;
+    };
+
+    expect(archiveSpy).toHaveBeenCalledTimes(1);
+    expect(firstPaywallLoad.archiveFailed).toBe(false);
+    expect(firstPaywallLoad.article.archive_url).toBe(
+      'https://archive.ph/paywall-snap-1',
+    );
+    expect(firstPaywallLoad.article.content).toContain(
+      'Recovered full archived prose with complete methodology',
+    );
+    expect(firstPaywallLoad.article.content).toContain(
+      'href="#user-content-fn1"',
+    );
+    expect(firstPaywallLoad.article.content).not.toContain(
+      'for paying subscribers only',
+    );
+
+    const settledArchiveJob = db
+      .prepare(
+        `SELECT result FROM jobs
+         WHERE type = 'article_crawl'
+           AND status = 'completed'
+           AND json_extract(payload, '$.articleId') = 'art-crawled-paywall'
+         ORDER BY COALESCE(completed_at, created_at) DESC, rowid DESC
+         LIMIT 1`,
+      )
+      .get() as { result: string } | undefined;
+    expect(JSON.parse(settledArchiveJob?.result || '{}')).toMatchObject({
+      source: 'archive',
+      status: 'upgraded',
+      upgraded: true,
+      archiveUrl: 'https://archive.ph/paywall-snap-1',
+    });
+
+    // 2. Revisit restores article.archive_url from completed archive job and skips external probes
+    const revisitPaywallLoad = (await load({
+      params: { id: 'art-crawled-paywall' },
+      locals: { sessionId: 'sess-1' },
+      url: new URL(
+        'http://localhost/articles/art-crawled-paywall?mode=archive',
+      ),
+    } as never)) as {
+      article: { content: string; archive_url?: string };
+      archiveFailed: boolean;
+    };
+    expect(archiveSpy).toHaveBeenCalledTimes(1);
+    expect(revisitPaywallLoad.archiveFailed).toBe(false);
+    expect(revisitPaywallLoad.article.archive_url).toBe(
+      'https://archive.ph/paywall-snap-1',
+    );
+
+    // 3. Simulate 30-day operational job pruning: non-paywalled upgraded article still skips archive probes
+    db.prepare(
+      `DELETE FROM jobs WHERE type = 'article_crawl' AND status = 'completed'`,
+    ).run();
+    const afterPruneLoad = (await load({
+      params: { id: 'art-crawled-paywall' },
+      locals: { sessionId: 'sess-1' },
+      url: new URL(
+        'http://localhost/articles/art-crawled-paywall?mode=archive',
+      ),
+    } as never)) as {
+      article: { content: string };
+      archiveFailed: boolean;
+    };
+    expect(archiveSpy).toHaveBeenCalledTimes(1);
+    expect(afterPruneLoad.archiveFailed).toBe(false);
+    expect(afterPruneLoad.article.content).toContain(
+      'Recovered full archived prose with complete methodology',
+    );
+
+    // 4. Truncated 'full' ellipsis teaser also recovers via archive mirrors
+    const ellipsisLoad = (await load({
+      params: { id: 'art-full-ellipsis' },
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/articles/art-full-ellipsis?mode=archive'),
+    } as never)) as {
+      article: { content: string; archive_url?: string };
+      archiveFailed: boolean;
+    };
+    expect(archiveSpy).toHaveBeenCalledTimes(2);
+    expect(ellipsisLoad.archiveFailed).toBe(false);
+    expect(ellipsisLoad.article.archive_url).toBe(
+      'https://archive.is/ellipsis-snap-2',
+    );
+    expect(ellipsisLoad.article.content).toContain(
+      'concrete recovery throughput numbers',
+    );
+  });
+
+  it('forwards proxyBaseUrl, feed_css_selector, feed_remove_selector, and origin-scoped feed publisher auth to fetchArchivedArticle', async () => {
+    const originalProxy = process.env.PROXY_BASE_URL;
+    process.env.PROXY_BASE_URL = 'https://proxy.archive.example:8443/fetch';
+
+    const archiveMod = await import('#lib/server/archive.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { buildBasicAuthorizationHeader, protectFeedSecret } =
+      await import('#lib/server/feed-auth.ts');
+    const { load } = await import('./+page.server');
+    const db = getDb();
+    const now = Date.now();
+
+    const archiveSpy = vi.spyOn(archiveMod, 'fetchArchivedArticle');
+
+    try {
+      const encPw = protectFeedSecret('archive-member-pw');
+      const encCookie = protectFeedSecret('member_session=tok-99');
+
+      db.prepare(
+        `INSERT INTO feeds (
+          id, url, title, enabled, use_proxy, fetch_full_text,
+          css_selector, remove_selector, auth_username, auth_password, cookie_header, user_agent,
+          created_at, updated_at
+        ) VALUES (
+          'feed-arch-opts', 'https://members.example.com/feed.xml', 'Members Feed', 1, 1, 1,
+          'article.story-body', '.promo-banner, .share-tools', 'member1', ?, ?, 'ReaderArchiveAgent/1.0',
+          ?, ?
+        )`,
+      ).run(encPw, encCookie, now, now);
+
+      db.prepare(
+        `INSERT INTO articles (
+          id, feed_id, url, external_url, title, summary, content, body_origin, state_version, fetched_at, created_at, updated_at
+        ) VALUES
+          ('art-arch-same-origin', 'feed-arch-opts', 'https://members.example.com/posts/alpha', NULL, 'Alpha Member Post', 'Teaser.', '<p>Teaser.</p>', 'summary', 0, ?, ?, ?),
+          ('art-arch-cross-origin', 'feed-arch-opts', 'https://members.example.com/item/12', 'https://external.example.org/deep-dive', 'Cross Origin Linkpost', 'Teaser.', '<p>Teaser.</p>', 'summary', 0, ?, ?, ?)`,
+      ).run(now, now, now, now, now, now);
+
+      archiveSpy
+        .mockResolvedValueOnce({
+          archiveUrl: 'https://archive.ph/alpha-snap',
+          title: 'Alpha Member Post',
+          content:
+            '<p>Full archived member post content with detailed technical analysis exceeding the summary length.</p>',
+        })
+        .mockResolvedValueOnce({
+          archiveUrl: 'https://archive.ph/cross-snap',
+          title: 'Cross Origin Linkpost',
+          content:
+            '<p>Full archived external linkpost content with detailed technical analysis exceeding the summary length.</p>',
+        });
+
+      const sameOriginLoaded = (await load({
+        params: { id: 'art-arch-same-origin' },
+        locals: { sessionId: 'sess-1' },
+        url: new URL(
+          'http://localhost/articles/art-arch-same-origin?mode=archive',
+        ),
+      } as never)) as {
+        article: Record<string, unknown>;
+        archiveFailed: boolean;
+      };
+
+      expect(sameOriginLoaded.archiveFailed).toBe(false);
+      expect('feed_auth_password' in sameOriginLoaded.article).toBe(false);
+      expect('feed_cookie_header' in sameOriginLoaded.article).toBe(false);
+      expect(archiveSpy).toHaveBeenNthCalledWith(
+        1,
+        'https://members.example.com/posts/alpha',
+        'Alpha Member Post',
+        'https://proxy.archive.example:8443/fetch',
+        'article.story-body',
+        {
+          feedOrigin: 'https://members.example.com',
+          authorization: buildBasicAuthorizationHeader(
+            'member1',
+            'archive-member-pw',
+          ),
+          cookie: 'member_session=tok-99',
+          userAgent: 'ReaderArchiveAgent/1.0',
+          removeSelector: '.promo-banner, .share-tools',
+        },
+      );
+
+      const crossOriginLoaded = (await load({
+        params: { id: 'art-arch-cross-origin' },
+        locals: { sessionId: 'sess-1' },
+        url: new URL(
+          'http://localhost/articles/art-arch-cross-origin?mode=archive',
+        ),
+      } as never)) as {
+        article: Record<string, unknown>;
+        archiveFailed: boolean;
+      };
+
+      expect(crossOriginLoaded.archiveFailed).toBe(false);
+      expect(archiveSpy).toHaveBeenNthCalledWith(
+        2,
+        'https://external.example.org/deep-dive',
+        'Cross Origin Linkpost',
+        'https://proxy.archive.example:8443/fetch',
+        'article.story-body',
+        {
+          feedOrigin: 'https://members.example.com',
+          userAgent: 'ReaderArchiveAgent/1.0',
+          removeSelector: '.promo-banner, .share-tools',
+        },
+      );
+    } finally {
+      archiveSpy.mockRestore();
+      if (originalProxy === undefined) delete process.env.PROXY_BASE_URL;
+      else process.env.PROXY_BASE_URL = originalProxy;
+    }
+  });
 });

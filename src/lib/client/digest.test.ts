@@ -225,6 +225,7 @@ describe('client digest helpers', () => {
 
     tracker.abortAll();
     expect(scopedWork.controller.signal.aborted).toBe(true);
+    expect(tracker.isCurrent(scopedWork.requestId)).toBe(false);
   });
 
   it('normalizes legacy cached activeFeeds entries with fallback feedIds and trimmed titles', () => {

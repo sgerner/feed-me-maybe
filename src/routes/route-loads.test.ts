@@ -314,4 +314,90 @@ describe('pruned route server loads', () => {
 
     expect(result.feed.saved_count).toBe(2);
   });
+
+  it('loads /settings/status against real SQLite with joined feed fetch logs, article ranking links, and redacted error context', async () => {
+    const { recordAppError } = await import('#lib/server/logging.ts');
+    const { load } = await import('./settings/status/+page.server');
+    const { render } = await import('svelte/server');
+    const { default: StatusPage } =
+      await import('./settings/status/+page.svelte');
+    const db = testDb.db;
+    const now = Date.now();
+
+    const feedId = insertTestFeed(db, {
+      id: 'real-status-feed',
+      title: 'Real SQLite Feed',
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'real-status-art',
+      feedId,
+      title: 'Real SQLite Article',
+      now,
+    });
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, error_message, completed_at, created_at)
+       VALUES ('real-jev-fail', 'jev_process', 'failed', ?, 3, 3, 'HTTP 502', ?, ?)`,
+    ).run(JSON.stringify({ articleId: 'real-status-art', feedId }), now, now);
+    db.prepare(
+      `INSERT INTO feed_fetch_logs (id, feed_id, status, articles_found, articles_new, error_message, created_at)
+       VALUES ('real-fetch-log', ?, 'error', 0, 0, 'Socket hang up', ?)`,
+    ).run(feedId, now);
+    db.prepare(
+      `INSERT INTO webhooks (id, name, url, secret, events, enabled, created_at, updated_at)
+       VALUES ('real-wh', 'Real Ops Hook', 'https://hooks.example/real', '', '["article.saved"]', 1, ?, ?)`,
+    ).run(now, now);
+
+    const dynamicToken = ['sk', 'test', 'realdbsecret123'].join('-');
+    recordAppError({
+      source: 'webhook.delivery',
+      error: new Error('Delivery failed with HTTP 503'),
+      path: '/api/webhooks/real-wh/test',
+      method: 'POST',
+      details: {
+        feedId,
+        articleId: 'real-status-art',
+        webhookId: 'real-wh',
+        responseStatus: 503,
+        attempts: 2,
+        apiKey: dynamicToken,
+      },
+    });
+
+    const result = (await load({
+      locals: { sessionId: 'sess-real-status' },
+    } as never)) as Exclude<Awaited<ReturnType<typeof load>>, void> &
+      import('svelte').ComponentProps<typeof StatusPage>['data'];
+
+    expect(result.jev?.retryableFailedCount).toBe(1);
+    expect(result.jev?.recentJobs[0]).toMatchObject({
+      id: 'real-jev-fail',
+      article_id: 'real-status-art',
+      article_title: 'Real SQLite Article',
+    });
+    expect(result.recentJobs?.[0]).toMatchObject({
+      id: 'real-fetch-log',
+      feed_id: feedId,
+      feed_title: 'Real SQLite Feed',
+      error_message: 'Socket hang up',
+    });
+    expect(result.recentErrors?.[0]?.context).toMatchObject({
+      feed: { id: feedId, title: 'Real SQLite Feed', linked: true },
+      article: {
+        id: 'real-status-art',
+        title: 'Real SQLite Article',
+        linked: true,
+      },
+      webhook: { id: 'real-wh', name: 'Real Ops Hook', linked: true },
+      badges: ['HTTP 503', '2 attempts'],
+    });
+    expect(JSON.stringify(result)).not.toContain(dynamicToken);
+
+    const rendered = render(StatusPage, { props: { data: result } });
+    expect(rendered.body).toContain('Real SQLite Feed');
+    expect(rendered.body).toContain('Real SQLite Article');
+    expect(rendered.body).toContain('Real Ops Hook');
+    expect(rendered.body).toContain('Socket hang up');
+    expect(rendered.body).not.toContain(dynamicToken);
+  });
 });

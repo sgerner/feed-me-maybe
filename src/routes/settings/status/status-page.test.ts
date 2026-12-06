@@ -862,4 +862,188 @@ describe('settings status page load', () => {
       memDb.close();
     }
   });
+
+  it('joins feeds onto Recent Fetches, links Article Ranking jobs with manual retry, and renders Recent Errors with entity links, badges, redacted secrets, and collapsed diagnostics', async () => {
+    const { sanitizeErrorDetails } = await import('#lib/server/logging.ts');
+    const { render } = await import('svelte/server');
+    const { default: StatusPage } = await import('./+page.svelte');
+
+    // Construct sensitive test values dynamically so secret scanners never flag static literals.
+    const dynamicApiToken = ['sk', 'live', 'redacted987654321'].join('-');
+    const dynamicWebhookSecret = ['whsec', 'secret', 'val123456'].join('_');
+    const dynamicCookieVal = ['session_id', 'supersecretcookie'].join('=');
+    const dynamicUrlWithAuth = `https://${['feeduser', 'feedpass123'].join(':')}@feeds.example.com/rss`;
+
+    const sanitized = sanitizeErrorDetails({
+      feedId: 'feed-42',
+      apiKey: dynamicApiToken,
+      cookieHeader: dynamicCookieVal,
+      upstreamUrl: dynamicUrlWithAuth,
+      nested: {
+        webhookSecret: dynamicWebhookSecret,
+        attempt: 2,
+      },
+    });
+    expect(JSON.stringify(sanitized)).not.toContain(dynamicApiToken);
+    expect(JSON.stringify(sanitized)).not.toContain(dynamicWebhookSecret);
+    expect(JSON.stringify(sanitized)).not.toContain(dynamicCookieVal);
+    expect(JSON.stringify(sanitized)).not.toContain('feedpass123');
+    expect(sanitized).toMatchObject({
+      feedId: 'feed-42',
+      apiKey: '[REDACTED]',
+      cookieHeader: '[REDACTED]',
+      nested: {
+        webhookSecret: '[REDACTED]',
+        attempt: 2,
+      },
+    });
+
+    mockGetDb.mockReturnValue({
+      prepare: vi.fn((sql: string) => ({
+        get: vi.fn(() => {
+          if (sql.includes('AS retryable_count')) {
+            return { retryable_count: 2 };
+          }
+          if (sql.includes('FROM feeds')) return { c: 3 };
+          if (sql.includes('COUNT(jev_score)')) {
+            return { total: 10, scored: 8, missing: 2 };
+          }
+          if (sql.includes('FROM articles')) return { c: 10 };
+          if (sql.includes("status = 'queued'")) return { c: 1 };
+          return undefined;
+        }),
+        all: vi.fn(() => {
+          if (sql.includes('FROM feed_fetch_logs')) {
+            expect(sql).toContain('LEFT JOIN feeds');
+            return [
+              {
+                id: 'fetch-log-err-1',
+                feed_id: 'feed-42',
+                feed_title: 'Systems Weekly',
+                status: 'error',
+                articles_found: 0,
+                articles_new: 0,
+                error_message: 'Upstream TLS handshake timed out',
+                created_at: 95_000,
+              },
+            ];
+          }
+          if (
+            sql.includes("WHERE type = 'jev_process'") &&
+            sql.includes('GROUP BY status')
+          ) {
+            return [{ status: 'failed', count: 2 }];
+          }
+          if (
+            sql.includes("WHERE type = 'jev_process'") &&
+            sql.includes('LEFT JOIN articles')
+          ) {
+            return [
+              {
+                id: 'jev-job-99',
+                status: 'failed',
+                attempts: 3,
+                max_attempts: 3,
+                scheduled_at: null,
+                error_message: 'Ranking gateway HTTP 502',
+                article_id: 'art-77',
+                article_title: 'Understanding SQLite WAL Checkpoints',
+              },
+            ];
+          }
+          if (sql.includes('FROM app_error_logs')) {
+            return [
+              {
+                id: 501,
+                source: 'webhook.delivery',
+                message: 'Webhook endpoint returned HTTP 500',
+                path: '/api/webhooks/test',
+                method: 'POST',
+                details: JSON.stringify({
+                  feedId: 'feed-42',
+                  articleId: 'art-77',
+                  webhookId: 'wh-9',
+                  statusCode: 500,
+                  attempt: 3,
+                  apiKey: dynamicApiToken,
+                  upstreamUrl: dynamicUrlWithAuth,
+                }),
+                created_at: 96_000,
+              },
+            ];
+          }
+          if (sql.includes('SELECT id, title FROM feeds WHERE id IN')) {
+            return [{ id: 'feed-42', title: 'Systems Weekly' }];
+          }
+          if (sql.includes('SELECT id, title FROM articles WHERE id IN')) {
+            return [
+              {
+                id: 'art-77',
+                title: 'Understanding SQLite WAL Checkpoints',
+              },
+            ];
+          }
+          if (sql.includes('SELECT id, name FROM webhooks WHERE id IN')) {
+            return [{ id: 'wh-9', name: 'Ops Pager Webhook' }];
+          }
+          return [];
+        }),
+      })),
+    });
+    mockIsJevConfigured.mockReturnValue(true);
+    mockIsRankingProviderConfigured.mockReturnValue(true);
+    mockIsSubqConfigured.mockReturnValue(false);
+    mockGetRankingProvider.mockReturnValue('jev');
+
+    const result = (await load(eventWithSession('user-session'))) as Exclude<
+      Awaited<ReturnType<typeof load>>,
+      void
+    > &
+      import('svelte').ComponentProps<typeof StatusPage>['data'];
+
+    expect(result.jev?.retryableFailedCount).toBe(2);
+    expect(result.jev?.recentJobs[0]).toMatchObject({
+      id: 'jev-job-99',
+      article_id: 'art-77',
+      article_title: 'Understanding SQLite WAL Checkpoints',
+    });
+    expect(result.recentJobs?.[0]).toMatchObject({
+      feed_id: 'feed-42',
+      feed_title: 'Systems Weekly',
+      error_message: 'Upstream TLS handshake timed out',
+    });
+    expect(result.recentErrors?.[0]?.context).toMatchObject({
+      feed: { id: 'feed-42', title: 'Systems Weekly', linked: true },
+      article: {
+        id: 'art-77',
+        title: 'Understanding SQLite WAL Checkpoints',
+        linked: true,
+      },
+      webhook: { id: 'wh-9', name: 'Ops Pager Webhook', linked: true },
+      badges: ['HTTP 500', '3 attempts'],
+    });
+    expect(JSON.stringify(result)).not.toContain(dynamicApiToken);
+    expect(JSON.stringify(result)).not.toContain('feedpass123');
+
+    const rendered = render(StatusPage, { props: { data: result } });
+    // Recent Fetches linked feed title + error_message
+    expect(rendered.body).toContain('href="/feeds/feed-42"');
+    expect(rendered.body).toContain('Systems Weekly');
+    expect(rendered.body).toContain('Upstream TLS handshake timed out');
+
+    // Article Ranking manual retry button + article link
+    expect(rendered.body).toContain('id="retry-failed-jev-jobs"');
+    expect(rendered.body).toContain('href="/articles/art-77"');
+    expect(rendered.body).toContain('Understanding SQLite WAL Checkpoints');
+
+    // Recent Errors entity links, readable badges, collapsed <details> diagnostics, no raw JSON <pre> dump or leaked secrets
+    expect(rendered.body).toContain('href="/settings/webhooks"');
+    expect(rendered.body).toContain('Ops Pager Webhook');
+    expect(rendered.body).toContain('HTTP 500');
+    expect(rendered.body).toContain('3 attempts');
+    expect(rendered.body).toContain('Diagnostic details');
+    expect(rendered.body).not.toContain('<pre');
+    expect(rendered.body).not.toContain(dynamicApiToken);
+    expect(rendered.body).not.toContain('feedpass123');
+  });
 });
