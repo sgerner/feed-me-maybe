@@ -59,12 +59,10 @@
     type FeedStateSyncEventDetail,
     filterSidebarFeedGroups,
     getActiveArticleSort,
-    getBrowseSourcesOpen,
     getOpenSidebarCategories,
     getSidebarUnreadOnly,
     getUnreadToggleHref,
     resolveAutoExpandedSidebarTargets,
-    setBrowseSourcesOpen,
     setSidebarUnreadOnly,
     SHELL_FEED_STATE_CONTEXT_KEY,
     type ShellFeedStateContext,
@@ -97,6 +95,10 @@
     safeExternalArticleUrl,
     shouldRecordArticleOpen,
   } from '#lib/client/open-article.ts';
+  import {
+    dispatchOfflineSyncReconciled,
+    invalidateReaderCounts,
+  } from '#lib/client/triage.ts';
   import {
     clearReaderSessionState,
     getQueueDismissalChange,
@@ -144,7 +146,6 @@
   let showShortcuts = $state(false);
   let showQuickJump = $state(false);
   let sidebarStateHydrated = $state(false);
-  let browseSourcesOpen = $state(false);
   let openCategories = $state<string[]>([]);
   let sidebarUnreadOnly = $state(false);
   let lastAutoExpandedRouteKey = '';
@@ -482,7 +483,6 @@
 
   onMount(() => {
     const syncSidebarPreferences = () => {
-      browseSourcesOpen = getBrowseSourcesOpen();
       openCategories = getOpenSidebarCategories();
       sidebarUnreadOnly = getSidebarUnreadOnly();
     };
@@ -565,10 +565,6 @@
     if (routeKey === lastAutoExpandedRouteKey) return;
     lastAutoExpandedRouteKey = routeKey;
 
-    if (targets.expandBrowse && !browseSourcesOpen) {
-      browseSourcesOpen = true;
-      setBrowseSourcesOpen(true);
-    }
     if (
       targets.expandCategory &&
       !openCategories.includes(targets.expandCategory)
@@ -1034,18 +1030,22 @@
           result.conflicts > 0 ||
           (!isOffline() && expired),
       );
+      const isSyntheticFallback = hasSyntheticOfflineFallback(page.data, data);
       const shouldRefreshFallback =
         queueDrained &&
         result.blocked === 0 &&
         result.conflicts === 0 &&
-        hasSyntheticOfflineFallback(page.data, data);
+        isSyntheticFallback;
       if (
-        (result.synced > 0 && queueDrained) ||
         result.conflicts > 0 ||
         result.rollbackDetected ||
-        shouldRefreshFallback
+        shouldRefreshFallback ||
+        (result.synced > 0 && queueDrained && isSyntheticFallback)
       ) {
         void refreshAll();
+      } else if (result.synced > 0 && queueDrained) {
+        invalidateReaderCounts();
+        dispatchOfflineSyncReconciled(scope);
       }
       if (result.synced > 0 && queueDrained) {
         addToast(
@@ -1214,18 +1214,27 @@
         if (queueDrained) {
           const syncedCount = pendingSyncedCount;
           pendingSyncedCount = 0;
+          const isSyntheticFallback = hasSyntheticOfflineFallback(
+            page.data,
+            data,
+          );
           const shouldRefreshFallback =
             navigator.onLine !== false &&
             result.blocked === 0 &&
             result.conflicts === 0 &&
-            hasSyntheticOfflineFallback(page.data, data);
+            isSyntheticFallback;
           if (
-            syncedCount > 0 ||
             result.conflicts > 0 ||
             result.rollbackDetected ||
-            shouldRefreshFallback
+            shouldRefreshFallback ||
+            (syncedCount > 0 &&
+              navigator.onLine !== false &&
+              isSyntheticFallback)
           ) {
             void refreshAll();
+          } else if (syncedCount > 0) {
+            invalidateReaderCounts();
+            dispatchOfflineSyncReconciled(scope);
           }
           if (syncedCount > 0) {
             addToast(
@@ -1677,15 +1686,26 @@
 
   function isCurrentNavItem(
     href: string,
-    options: { ignorePinnedSearch?: boolean } = {},
+    options: {
+      ignorePinnedSearch?: boolean;
+      allowCategoryScope?: boolean;
+    } = {},
   ): boolean {
     const path = page.url.pathname;
     if (
-      (href === '/' || href === '/inbox' || href === '/digest') &&
-      (page.url.searchParams.has('category') ||
-        (href === '/digest' && page.url.searchParams.has('feedId')))
-    )
+      (href === '/' || href === '/inbox') &&
+      !options.allowCategoryScope &&
+      page.url.searchParams.has('category')
+    ) {
       return false;
+    }
+    if (
+      href === '/digest' &&
+      (page.url.searchParams.has('category') ||
+        page.url.searchParams.has('feedId'))
+    ) {
+      return false;
+    }
     if (
       href === '/search' &&
       !options.ignorePinnedSearch &&
@@ -2537,181 +2557,197 @@
               </div>
             </div>
             {#if shellFeeds.length > 0}
-              <details
-                class="nav-feed-group"
-                data-sidebar-browse-sources
-                open={sidebarStateHydrated
-                  ? browseSourcesOpen
-                  : ssrAutoExpand.expandBrowse}
-                ontoggle={(event) => {
-                  if (
-                    !sidebarStateHydrated ||
-                    event.target !== event.currentTarget
-                  )
-                    return;
-                  const nextOpen = event.currentTarget.open;
-                  if (nextOpen !== browseSourcesOpen) {
-                    browseSourcesOpen = nextOpen;
-                    setBrowseSourcesOpen(nextOpen);
-                  }
-                }}
-              >
-                <summary
-                  class="nav-feed-summary"
-                  onclick={(event) => {
-                    if (!sidebarStateHydrated) return;
-                    event.preventDefault();
-                    const nextOpen = !browseSourcesOpen;
-                    browseSourcesOpen = nextOpen;
-                    setBrowseSourcesOpen(nextOpen);
-                  }}
-                >
-                  <span>Browse sources</span>
-                  <span class="text-[10px] text-surface-300">
-                    {sidebarFilteredSources.visibleFeedCount}
-                  </span>
-                </summary>
-                <div class="mt-1 flex flex-col gap-1">
-                  {#if sidebarFilteredSources.groups.length === 0}
-                    <p class="px-3 py-2 text-xs text-surface-300">
-                      No unread sources
-                    </p>
-                  {:else}
-                    {#each sidebarFilteredSources.groups as group (group.category)}
-                      {#if group.category}
-                        <details
-                          data-sidebar-category={group.category}
-                          open={sidebarStateHydrated
-                            ? openCategorySet.has(group.category)
-                            : ssrAutoExpand.expandCategory === group.category}
-                          ontoggle={(event) => {
-                            if (
-                              !sidebarStateHydrated ||
-                              event.target !== event.currentTarget
-                            )
-                              return;
-                            const nextOpen = event.currentTarget.open;
-                            if (
-                              nextOpen !== openCategorySet.has(group.category)
-                            ) {
-                              openCategories = toggleSidebarCategoryOpen(
-                                group.category,
-                                nextOpen,
-                              );
-                            }
-                          }}
-                        >
-                          <summary
-                            class="nav-feed-summary"
-                            onclick={(event) => {
-                              if (!sidebarStateHydrated) return;
-                              event.preventDefault();
-                              const nextOpen = !openCategorySet.has(
-                                group.category,
-                              );
+              {@const activeCategoryParam = normalizeCategory(
+                page.url.searchParams.get('category'),
+              )}
+              <div class="mt-1 flex flex-col gap-1">
+                {#if sidebarFilteredSources.groups.length === 0}
+                  <p class="px-3 py-2 text-xs text-surface-300">
+                    No unread sources
+                  </p>
+                {:else}
+                  {#each sidebarFilteredSources.groups as group, groupIndex (group.category)}
+                    {#if group.category}
+                      {@const isFolderOpen = sidebarStateHydrated
+                        ? openCategorySet.has(group.category)
+                        : ssrAutoExpand.expandCategory === group.category}
+                      {@const folderPanelId = `sidebar-folder-panel-${groupIndex}`}
+                      {@const isCategoryStreamActive =
+                        (page.url.pathname === '/' ||
+                          page.url.pathname === '/inbox' ||
+                          page.url.pathname === '/digest') &&
+                        activeCategoryParam === group.category}
+                      <div
+                        data-sidebar-category={group.category}
+                        class="nav-folder-group"
+                      >
+                        <div class="nav-folder-row">
+                          <button
+                            type="button"
+                            class="nav-folder-toggle"
+                            aria-expanded={isFolderOpen}
+                            aria-controls={folderPanelId}
+                            aria-label="Toggle {group.category} folder"
+                            onclick={() => {
+                              const nextOpen = !isFolderOpen;
                               openCategories = toggleSidebarCategoryOpen(
                                 group.category,
                                 nextOpen,
                               );
                             }}
                           >
-                            <span>{group.category}</span>
-                            <span>{group.unreadCount} unread</span>
-                          </summary>
+                            <svg
+                              class="nav-section-chevron"
+                              class:nav-section-chevron-open={isFolderOpen}
+                              aria-hidden="true"
+                              xmlns="http://www.w3.org/2000/svg"
+                              width="14"
+                              height="14"
+                              viewBox="0 0 24 24"
+                              fill="none"
+                              stroke="currentColor"
+                              stroke-width="2"
+                              stroke-linecap="round"
+                              stroke-linejoin="round"
+                            >
+                              <path d="m6 9 6 6 6-6" />
+                            </svg>
+                          </button>
                           <a
-                            class="nav-item nav-item-subtle"
-                            href={buildCategoryStreamHref(
-                              group.category,
-                              false,
-                              activeArticleSort,
-                            )}
-                            aria-current={page.url.pathname === '/' &&
-                            normalizeCategory(
-                              page.url.searchParams.get('category'),
-                            ) === group.category
-                              ? 'page'
-                              : undefined}
-                          >
-                            All {group.category}
-                          </a>
-                          <a
-                            class="nav-item nav-item-subtle"
-                            href={buildCategoryStreamHref(
-                              group.category,
-                              true,
-                              activeArticleSort,
-                            )}
-                            aria-current={page.url.pathname === '/inbox' &&
-                            normalizeCategory(
-                              page.url.searchParams.get('category'),
-                            ) === group.category
-                              ? 'page'
-                              : undefined}
-                          >
-                            Unread {group.category}
-                          </a>
-                          <a
-                            class={'nav-item nav-item-subtle' +
-                              (page.url.pathname === '/digest' &&
-                              normalizeCategory(
-                                page.url.searchParams.get('category'),
-                              ) === group.category
+                            class={'nav-item nav-item-subtle nav-folder-link' +
+                              (isCategoryStreamActive
                                 ? ' nav-item-active'
                                 : '')}
-                            href="/digest?category={encodeURIComponent(
+                            href={buildCategoryStreamHref(
                               group.category,
-                            )}"
+                              page.url.pathname === '/inbox',
+                              activeArticleSort,
+                            )}
                             data-sveltekit-preload-data
-                            aria-current={page.url.pathname === '/digest' &&
-                            normalizeCategory(
-                              page.url.searchParams.get('category'),
-                            ) === group.category
+                            aria-current={!isFolderOpen &&
+                            isCategoryStreamActive
                               ? 'page'
                               : undefined}
                           >
-                            {group.category} briefing
+                            <span class="min-w-0 flex-1 truncate">
+                              {group.category}
+                            </span>
+                            {#if group.unreadCount > 0}
+                              <span
+                                class="rounded-full bg-primary-500/15 px-1.5 py-0.5 text-[10px] font-bold text-primary-300"
+                              >
+                                {group.unreadCount}
+                                <span class="sr-only">unread</span>
+                              </span>
+                            {/if}
                           </a>
-                          {#each group.feeds as feed (feed.id)}
-                            {@render feedLink(feed)}
-                          {/each}
-                        </details>
-                      {:else}
-                        {#each group.feeds as feed (feed.id)}
-                          {@render feedLink(feed)}
-                        {/each}
-                      {/if}
-                    {/each}
-                  {/if}
-                </div>
-                {#snippet feedLink(feed: (typeof shellFeeds)[number])}
-                  <a
-                    href={withPreservedArticleSort(
-                      `/feeds/${feed.id}`,
-                      page.url,
-                    )}
-                    aria-current={page.url.pathname === `/feeds/${feed.id}`
-                      ? 'page'
-                      : undefined}
-                    data-sveltekit-preload-data
-                    class={'nav-item nav-item-subtle' +
-                      (page.url.pathname === `/feeds/${feed.id}`
-                        ? ' nav-item-active'
-                        : '')}
-                  >
-                    <FeedIcon src={feed.icon_url} variant="sidebar" />
-                    <span class="min-w-0 flex-1 truncate">
-                      {feed.title || 'Untitled'}
-                    </span>
-                    {#if feed.unread_count}
-                      <span
-                        class="rounded-full bg-primary-500/15 px-1.5 py-0.5 text-[10px] font-bold text-primary-300"
-                      >
-                        {feed.unread_count}
-                      </span>
+                        </div>
+                        {#if isFolderOpen}
+                          <div id={folderPanelId} class="nav-folder-children">
+                            <div
+                              class="nav-folder-pills"
+                              role="group"
+                              aria-label="{group.category} views"
+                            >
+                              <a
+                                class={'nav-folder-pill' +
+                                  (page.url.pathname === '/' &&
+                                  activeCategoryParam === group.category
+                                    ? ' nav-folder-pill-active'
+                                    : '')}
+                                href={buildCategoryStreamHref(
+                                  group.category,
+                                  false,
+                                  activeArticleSort,
+                                )}
+                                data-sveltekit-preload-data
+                                aria-current={page.url.pathname === '/' &&
+                                activeCategoryParam === group.category
+                                  ? 'page'
+                                  : undefined}
+                              >
+                                All
+                              </a>
+                              <a
+                                class={'nav-folder-pill' +
+                                  (page.url.pathname === '/inbox' &&
+                                  activeCategoryParam === group.category
+                                    ? ' nav-folder-pill-active'
+                                    : '')}
+                                href={buildCategoryStreamHref(
+                                  group.category,
+                                  true,
+                                  activeArticleSort,
+                                )}
+                                data-sveltekit-preload-data
+                                aria-current={page.url.pathname === '/inbox' &&
+                                activeCategoryParam === group.category
+                                  ? 'page'
+                                  : undefined}
+                              >
+                                Unread
+                              </a>
+                              <a
+                                class={'nav-folder-pill' +
+                                  (page.url.pathname === '/digest' &&
+                                  activeCategoryParam === group.category
+                                    ? ' nav-folder-pill-active'
+                                    : '')}
+                                href="/digest?category={encodeURIComponent(
+                                  group.category,
+                                )}"
+                                data-sveltekit-preload-data
+                                aria-current={page.url.pathname === '/digest' &&
+                                activeCategoryParam === group.category
+                                  ? 'page'
+                                  : undefined}
+                              >
+                                Briefing
+                              </a>
+                            </div>
+                            {#each group.feeds as feed (feed.id)}
+                              {@render feedLink(feed, true)}
+                            {/each}
+                          </div>
+                        {/if}
+                      </div>
+                    {:else}
+                      {#each group.feeds as feed (feed.id)}
+                        {@render feedLink(feed, false)}
+                      {/each}
                     {/if}
-                  </a>
-                {/snippet}
-              </details>
+                  {/each}
+                {/if}
+              </div>
+              {#snippet feedLink(
+                feed: (typeof shellFeeds)[number],
+                indented: boolean,
+              )}
+                <a
+                  href={withPreservedArticleSort(`/feeds/${feed.id}`, page.url)}
+                  aria-current={page.url.pathname === `/feeds/${feed.id}`
+                    ? 'page'
+                    : undefined}
+                  data-sveltekit-preload-data
+                  class={'nav-item nav-item-subtle' +
+                    (indented ? ' nav-item-indented' : '') +
+                    (page.url.pathname === `/feeds/${feed.id}`
+                      ? ' nav-item-active'
+                      : '')}
+                >
+                  <FeedIcon src={feed.icon_url} variant="sidebar" />
+                  <span class="min-w-0 flex-1 truncate">
+                    {feed.title || 'Untitled'}
+                  </span>
+                  {#if feed.unread_count}
+                    <span
+                      class="rounded-full bg-primary-500/15 px-1.5 py-0.5 text-[10px] font-bold text-primary-300"
+                    >
+                      {feed.unread_count}
+                    </span>
+                  {/if}
+                </a>
+              {/snippet}
             {:else if effectivePausedFeeds > 0}
               <a
                 href="/feeds"
@@ -3057,11 +3093,15 @@
             href={withPreservedArticleSort(item.href, page.url)}
             data-sveltekit-preload-data
             class={'mobile-core-nav-link' +
-              (isCurrentNavItem(item.href, { ignorePinnedSearch: true })
+              (isCurrentNavItem(item.href, {
+                ignorePinnedSearch: true,
+                allowCategoryScope: true,
+              })
                 ? ' mobile-core-nav-link-active'
                 : '')}
             aria-current={isCurrentNavItem(item.href, {
               ignorePinnedSearch: true,
+              allowCategoryScope: true,
             })
               ? 'page'
               : undefined}

@@ -33,6 +33,7 @@ import {
   applyFeedStateMutationToFeeds,
   completeFeedStateMutation,
   emitFeedStateMutation,
+  previewClearCategorySavedSearches,
   removeSidebarCategory,
   renameSidebarCategory,
   SHELL_FEED_STATE_CONTEXT_KEY,
@@ -244,6 +245,7 @@ type FeedsPageMocks = {
   applyFeedStateMutationToFeeds: typeof applyFeedStateMutationToFeeds;
   completeFeedStateMutation: typeof completeFeedStateMutation;
   emitFeedStateMutation: typeof emitFeedStateMutation;
+  previewClearCategorySavedSearches: typeof previewClearCategorySavedSearches;
 };
 
 declare global {
@@ -845,6 +847,7 @@ describe('feeds page batch delete alertdialog accessibility', () => {
         'export const applyFeedStateMutationToFeeds = (...args) => globalThis.__feedsPageTestMocks.applyFeedStateMutationToFeeds(...args);',
         'export const completeFeedStateMutation = (...args) => globalThis.__feedsPageTestMocks.completeFeedStateMutation(...args);',
         'export const emitFeedStateMutation = (...args) => globalThis.__feedsPageTestMocks.emitFeedStateMutation(...args);',
+        'export const previewClearCategorySavedSearches = (...args) => globalThis.__feedsPageTestMocks.previewClearCategorySavedSearches(...args);',
       ].join('\n'),
       'utf8',
     );
@@ -1021,6 +1024,7 @@ describe('feeds page batch delete alertdialog accessibility', () => {
       applyFeedStateMutationToFeeds,
       completeFeedStateMutation,
       emitFeedStateMutation,
+      previewClearCategorySavedSearches,
     };
     globalThis.__feedsPageTestMocks = mocks;
   });
@@ -2739,5 +2743,151 @@ describe('feeds page batch delete alertdialog accessibility', () => {
     expect(target.textContent).toContain('Password unreadable');
     expect(target.textContent).toContain('Cookie unreadable');
     expect(target.textContent).not.toContain('Saved ••••••••');
+  });
+
+  it('previews affected saved searches in a confirmation dialog before ungrouping, restores focus on Escape/Cancel, and executes clear_category on Confirm', async () => {
+    mocks.fetchWithCsrf = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        success: true,
+        action: 'clear_category',
+        updated: 2,
+        category: '',
+        feedIds: ['feed-1', 'feed-2'],
+      }),
+    });
+
+    const target = document.getElementById('app') as HTMLElement;
+    mountedInstance = svelteClient.mount(FeedsPageComponent, {
+      target,
+      props: {
+        data: {
+          feeds: sampleFeeds(),
+          savedSearches: [
+            {
+              id: 's-multi',
+              name: 'Tech Rust',
+              query: 'rust category:Tech',
+              sort: 'relevance' as const,
+              pinned: true,
+            },
+            {
+              id: 's-pure',
+              name: 'Pure Tech',
+              query: 'category:Tech',
+              sort: 'recent' as const,
+              pinned: true,
+            },
+          ],
+        },
+      },
+      context: new Map([['openAddFeed', mocks.openAddFeed]]),
+    });
+    svelteClient.flushSync();
+    await flushUi();
+
+    const ungroupBtn = target.querySelector(
+      '[aria-label="Ungroup Tech"]',
+    ) as HTMLButtonElement;
+    expect(ungroupBtn).not.toBeNull();
+    ungroupBtn.focus();
+    ungroupBtn.click();
+    await flushUi();
+
+    // Batch API should not have been called yet
+    expect(mocks.fetchWithCsrf).not.toHaveBeenCalled();
+
+    const dialog = target.querySelector('[role="alertdialog"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog?.textContent).toContain('Confirm ungrouping Tech');
+    expect(dialog?.textContent).toContain('"Tech Rust" → rust');
+    expect(dialog?.textContent).toContain('"Pure Tech"');
+
+    // Escape closes dialog and restores focus to Ungroup Tech button
+    dispatchEscape();
+    await flushUi();
+    expect(target.querySelector('[role="alertdialog"]')).toBeNull();
+    expect(document.activeElement).toBe(ungroupBtn);
+
+    // Reopen and confirm ungroup
+    ungroupBtn.click();
+    await flushUi();
+    const confirmBtn = findButtonByText(target, 'Confirm ungroup');
+    confirmBtn.click();
+    await flushUi();
+
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledWith(
+      '/api/feeds/batch',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({
+          action: 'clear_category',
+          category: 'Tech',
+        }),
+      }),
+    );
+    expect(target.querySelector('[role="alertdialog"]')).toBeNull();
+    expect(document.activeElement?.id).toBe('feeds-heading');
+  });
+
+  it('keeps category Rename and Ungroup controls accessible across Errors, Oldest post, and Last sync sorts', async () => {
+    mocks.fetchWithCsrf = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        success: true,
+        action: 'rename_category',
+        updated: 2,
+        category: 'Systems',
+        feedIds: ['feed-1', 'feed-2'],
+      }),
+    });
+
+    const target = mountFeedsPage(sampleFeeds());
+
+    for (const sortLabel of ['Errors', 'Oldest post', 'Last sync']) {
+      findButtonByText(target, sortLabel).click();
+      await flushUi();
+
+      expect(
+        target.querySelector('section[aria-label="Categories"]'),
+      ).not.toBeNull();
+      expect(target.querySelector('[aria-label="Rename Tech"]')).not.toBeNull();
+      expect(
+        target.querySelector('[aria-label="Ungroup Tech"]'),
+      ).not.toBeNull();
+    }
+
+    // Rename Tech -> Systems directly while in Last sync sort
+    const renameBtn = target.querySelector(
+      '[aria-label="Rename Tech"]',
+    ) as HTMLButtonElement;
+    renameBtn.click();
+    await flushUi();
+
+    const renameInput = target.querySelector(
+      'input[aria-label="Category name for Tech"]',
+    ) as HTMLInputElement;
+    expect(renameInput).not.toBeNull();
+    renameInput.value = 'Systems';
+    renameInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+
+    findButtonByText(target, 'Save').click();
+    await flushUi();
+
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledWith(
+      '/api/feeds/batch',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({
+          action: 'rename_category',
+          category: 'Tech',
+          nextCategory: 'Systems',
+        }),
+      }),
+    );
+    expect(
+      target.querySelector('[aria-label="Rename Systems"]'),
+    ).not.toBeNull();
   });
 });

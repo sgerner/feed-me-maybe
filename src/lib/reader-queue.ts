@@ -38,6 +38,7 @@ export type ArticlesQueuePagination = {
   nextCursor: string | null;
   limit?: number;
   initialPage?: number;
+  page?: number;
   feedId?: string | null;
   params?: Record<string, string>;
   overlapPages?: number;
@@ -365,12 +366,19 @@ function normalizeQueuePagination(
       record.initialPage >= 1
         ? Math.floor(record.initialPage)
         : undefined;
+    const page =
+      typeof record.page === 'number' &&
+      Number.isFinite(record.page) &&
+      record.page >= 1
+        ? Math.floor(record.page)
+        : undefined;
     const overlapPages = normalizeOverlapPages(record.overlapPages);
     return {
       kind: 'articles',
       nextCursor,
       limit,
       ...(initialPage && initialPage > 1 ? { initialPage } : {}),
+      ...(page !== undefined ? { page } : {}),
       feedId:
         typeof record.feedId === 'string' && record.feedId.trim()
           ? record.feedId.trim()
@@ -1186,6 +1194,15 @@ export function applyQueuePageResponse(
       : null;
 
   const { overlapPages: _prevOverlap, ...restPagination } = pagination;
+  const nextArticlesPage =
+    pagination.kind === 'articles'
+      ? appendedIds.length > 0
+        ? Math.max(
+            1,
+            Math.floor(pagination.page ?? pagination.initialPage ?? 1),
+          ) + 1
+        : pagination.page
+      : undefined;
 
   return {
     ...queue,
@@ -1194,6 +1211,9 @@ export function applyQueuePageResponse(
     pagination: {
       ...restPagination,
       nextCursor,
+      ...(pagination.kind === 'articles' && nextArticlesPage !== undefined
+        ? { page: nextArticlesPage }
+        : {}),
       ...(nextCursor && overlapPages > 0 ? { overlapPages } : {}),
     },
   };

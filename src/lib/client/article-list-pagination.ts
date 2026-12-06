@@ -320,7 +320,13 @@ export async function restoreArticlesThroughPage<T extends PaginatableArticle>(
         if (response.status === 401) {
           markSessionExpired();
         }
-        break;
+        return {
+          articles: currentArticles,
+          page: currentPage,
+          nextCursor: currentCursor,
+          hasMore: currentHasMore,
+          error: true,
+        };
       }
       clearSessionExpired();
 

@@ -323,6 +323,7 @@ export function createBriefingRequestTracker(): BriefingRequestTracker {
   const activeControllers = new Set<AbortController>();
 
   function abortAll(): void {
+    latestRequestId += 1;
     for (const controller of activeControllers) {
       controller.abort();
     }

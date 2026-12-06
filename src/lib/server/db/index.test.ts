@@ -330,6 +330,7 @@ describe('Database initialization', () => {
         21,
         22,
         23,
+        24,
         156,
         162,
         172,
@@ -357,7 +358,17 @@ describe('Database initialization', () => {
       expect(articleIndexes).toContain(
         'idx_articles_feed_recovery_uncleared_order',
       );
+      expect(articleIndexes).toContain('idx_articles_state_watermark');
       expect(articleIndexes).not.toContain('idx_articles_feed_url');
+      const stateHistoryIndexes = db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'article_state_history'",
+        )
+        .pluck()
+        .all();
+      expect(stateHistoryIndexes).toContain(
+        'idx_article_state_history_watermark',
+      );
       const aiMetadataIndexes = db
         .prepare(
           "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'article_ai_metadata'",
@@ -378,6 +389,9 @@ describe('Database initialization', () => {
       );
       expect(interactionIndexes).toContain(
         'idx_user_interactions_visibility_manual',
+      );
+      expect(interactionIndexes).toContain(
+        'idx_user_interactions_manual_watermark',
       );
       const jobIndexes = db
         .prepare(
@@ -458,13 +472,40 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 156, 162, 172, 222,
+        21, 22, 23, 24, 156, 162, 172, 222,
       ]);
       expect(db.pragma('table_info(feeds)')).toEqual(
         expect.arrayContaining([
           expect.objectContaining({ name: 'remove_selector' }),
         ]),
       );
+
+      // Verify migration 24 recreates watermark indexes cleanly when upgrading
+      db.exec(`
+        DELETE FROM schema_migrations WHERE version = 24;
+        DROP INDEX IF EXISTS idx_article_state_history_watermark;
+        DROP INDEX IF EXISTS idx_user_interactions_manual_watermark;
+        DROP INDEX IF EXISTS idx_articles_state_watermark;
+      `);
+      initializeDatabase();
+      expect(
+        db
+          .prepare('SELECT version FROM schema_migrations ORDER BY version')
+          .pluck()
+          .all(),
+      ).toEqual(expectedVersions);
+      expect(
+        db
+          .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('idx_article_state_history_watermark', 'idx_user_interactions_manual_watermark', 'idx_articles_state_watermark') ORDER BY name",
+          )
+          .pluck()
+          .all(),
+      ).toEqual([
+        'idx_article_state_history_watermark',
+        'idx_articles_state_watermark',
+        'idx_user_interactions_manual_watermark',
+      ]);
 
       // Live DB stays in WAL mode with header bytes 2, 2.
       expect(db.pragma('journal_mode', { simple: true })).toBe('wal');
@@ -1117,7 +1158,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 156, 162, 172, 222,
+        21, 22, 23, 24, 156, 162, 172, 222,
       ]);
       expect(upgraded.pragma('integrity_check', { simple: true })).toBe('ok');
 
@@ -1336,7 +1377,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 156, 162, 172, 222,
+        21, 22, 23, 24, 156, 162, 172, 222,
       ]);
       expect(
         secondStartup
@@ -1688,6 +1729,7 @@ describe('Database initialization', () => {
             .all(),
         ).toEqual([
           ...Array.from({ length: 21 }, (_, i) => i + 1),
+          24,
           156,
           172,
           222,
@@ -1812,7 +1854,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 156, 162, 172, 222,
+        21, 22, 23, 24, 156, 162, 172, 222,
       ]);
       expect(
         db
@@ -2068,6 +2110,7 @@ describe('Database initialization', () => {
           ...Array.from({ length: 16 }, (_, i) => i + 1),
           20,
           21,
+          24,
           156,
           172,
           222,
@@ -2387,7 +2430,7 @@ describe('Database initialization', () => {
 
       const expectedVersions = [
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 156, 162, 172, 222,
+        21, 22, 23, 24, 156, 162, 172, 222,
       ];
       expect(
         firstCombined
@@ -2890,7 +2933,7 @@ describe('Database initialization', () => {
       .all();
     expect(afterUpgradeVersions).toEqual([
       1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
-      22, 23, 156, 162, 172, 222,
+      22, 23, 24, 156, 162, 172, 222,
     ]);
     const upgradedIndexes = db
       .prepare(
@@ -3068,7 +3111,7 @@ describe('Database initialization', () => {
         .all(),
     ).toEqual([
       1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
-      22, 23, 156, 162, 172, 222,
+      22, 23, 24, 156, 162, 172, 222,
     ]);
   });
 
@@ -3435,7 +3478,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 156, 162, 172, 222,
+        21, 22, 23, 24, 156, 162, 172, 222,
       ]);
 
       expect(
@@ -3587,7 +3630,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 156, 162, 172, 222,
+        21, 22, 23, 24, 156, 162, 172, 222,
       ]);
     } finally {
       closeDb();
@@ -3743,7 +3786,7 @@ describe('Database initialization', () => {
       const upgradedDb = getDb();
       const expectedUpgradedVersions = [
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 156, 162, 172, 222,
+        21, 22, 23, 24, 156, 162, 172, 222,
       ];
 
       expect(
