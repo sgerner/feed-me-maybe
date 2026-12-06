@@ -497,7 +497,52 @@
     ),
   );
 
-  const currentSort = $derived<ArticleSort>(pageData.sort || 'ranked');
+  const defaultArticleSort = $derived<ArticleSort>(
+    pageStore.data?.globalSettings?.defaultArticleSort === 'newest' ||
+      pageStore.data?.globalSettings?.defaultArticleSort === 'oldest'
+      ? pageStore.data.globalSettings.defaultArticleSort
+      : 'ranked',
+  );
+  const serverDefaultFeedFilter = $derived<'all' | 'unread'>(
+    pageStore.data?.globalSettings?.defaultFeedFilter === 'unread'
+      ? 'unread'
+      : 'all',
+  );
+  let savedDefaultFeedFilterOverride = $state<'all' | 'unread' | null>(null);
+
+  $effect(() => {
+    void serverDefaultFeedFilter;
+    savedDefaultFeedFilterOverride = null;
+  });
+
+  $effect(() => {
+    if (typeof window === 'undefined') return;
+    const handleStreamDefaultsSaved = (event: Event) => {
+      const detail = (
+        event as CustomEvent<{ feedFilter?: unknown } | undefined>
+      ).detail;
+      if (detail?.feedFilter === 'all' || detail?.feedFilter === 'unread') {
+        savedDefaultFeedFilterOverride = detail.feedFilter;
+      }
+    };
+    window.addEventListener(
+      'feed-me-maybe:stream-defaults-saved',
+      handleStreamDefaultsSaved,
+    );
+    return () => {
+      window.removeEventListener(
+        'feed-me-maybe:stream-defaults-saved',
+        handleStreamDefaultsSaved,
+      );
+    };
+  });
+
+  const effectiveDefaultFeedFilter = $derived<'all' | 'unread'>(
+    savedDefaultFeedFilterOverride ?? serverDefaultFeedFilter,
+  );
+  const currentSort = $derived<ArticleSort>(
+    pageData.sort || defaultArticleSort,
+  );
   const currentUnreadOnly = $derived(Boolean(pageData.unreadOnly));
   const loadMoreSearchParams = $derived.by(() => {
     const params: Record<string, string> = {};
@@ -511,9 +556,20 @@
   });
 
   function setUnreadFilter(nextUnreadOnly: boolean) {
-    const next = new URL(window.location.href);
+    const baseHref =
+      typeof window !== 'undefined' && window.location?.href
+        ? window.location.href
+        : pageStore.url.href;
+    const next = new URL(baseHref);
+    const defaultIsUnread = effectiveDefaultFeedFilter === 'unread';
     if (nextUnreadOnly) {
-      next.searchParams.set('unread', '1');
+      if (defaultIsUnread) {
+        next.searchParams.delete('unread');
+      } else {
+        next.searchParams.set('unread', '1');
+      }
+    } else if (defaultIsUnread) {
+      next.searchParams.set('unread', '0');
     } else {
       next.searchParams.delete('unread');
     }
@@ -777,6 +833,8 @@
               unreadOnly: pageData.unreadOnly,
               sort: pageData.sort,
               showHiddenContent: pageData.showHiddenContent,
+              defaultSort: defaultArticleSort,
+              defaultFeedFilter: effectiveDefaultFeedFilter,
               currentSearch:
                 pageStore.url?.search ||
                 (typeof window !== 'undefined' ? window.location.search : ''),
@@ -3054,9 +3112,13 @@
       {#snippet actions()}
         <ArticleSortPills
           sort={currentSort}
+          defaultSort={defaultArticleSort}
+          feedFilter={currentUnreadOnly ? 'unread' : 'all'}
+          defaultFeedFilter={effectiveDefaultFeedFilter}
           ariaLabel="Sort feed articles"
           replace
           urlSource="window"
+          enableSaveDefault
         />
       {/snippet}
     </FeedToolbar>

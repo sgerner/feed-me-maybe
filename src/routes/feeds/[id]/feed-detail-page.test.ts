@@ -342,6 +342,7 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
         'export const fetchWithCsrf = (...args) => globalThis.__feedDetailTestMocks.fetchWithCsrf(...args);',
         'export const syncFeed = (...args) => globalThis.__feedDetailTestMocks.syncFeed(...args);',
         'export const cancelFeedSync = (...args) => globalThis.__feedDetailTestMocks.cancelFeedSync(...args);',
+        'export const retryFailedCrawls = (...args) => globalThis.__feedDetailTestMocks.retryFailedCrawls ? globalThis.__feedDetailTestMocks.retryFailedCrawls(...args) : Promise.resolve({ ok: true, retried: 0 });',
         'export const getCachedArticles = (...args) => globalThis.__feedDetailTestMocks.getCachedArticles(...args);',
         'export const syncOfflineFeedAction = (...args) => globalThis.__feedDetailTestMocks.syncOfflineFeedAction(...args);',
         'export const addToast = (...args) => globalThis.__feedDetailTestMocks.addToast(...args);',
@@ -1803,5 +1804,88 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
     await flushUi();
     expect(target.querySelector('[role="dialog"]')).toBeNull();
     expect(listStub().getAttribute('data-live-updates')).toBe('true');
+  });
+
+  it('sets explicit ?sort=ranked and ?unread=0 overrides when Newest and Unread are global defaults and saves toolbar defaults in one action', async () => {
+    mocks.pageStore.url = new URL('http://localhost/feeds/feed-1');
+    mocks.pageStore.data = {
+      feedCategories: ['Engineering', 'Security'],
+      userId: 'reader',
+      globalSettings: {
+        articleOpenMode: 'app',
+        hideOnOpen: true,
+        defaultArticleSort: 'newest',
+        defaultFeedFilter: 'unread',
+      },
+    };
+
+    const target = mountFeedDetail({
+      sort: 'newest',
+      unreadOnly: true,
+    });
+    await flushUi();
+
+    // When active sort/filter match saved defaults, Save as default is hidden
+    expect(target.querySelector('[data-save-stream-default]')).toBeNull();
+
+    // Clicking Ranked when Newest is global default sets ?sort=ranked without mutating settings
+    findButtonByText(target, 'Ranked').click();
+    await flushUi();
+    expect(mocks.goto).toHaveBeenLastCalledWith('/feeds/feed-1?sort=ranked', {
+      replace: true,
+      reset: false,
+    });
+    expect(mocks.fetchWithCsrf).not.toHaveBeenCalled();
+
+    // Clicking All when Unread is global default sets ?unread=0
+    findButtonByText(target, 'All').click();
+    await flushUi();
+    expect(mocks.goto).toHaveBeenLastCalledWith('/feeds/feed-1?unread=0', {
+      replace: true,
+      reset: false,
+    });
+
+    await svelteClient.unmount(mountedInstance!);
+    mountedInstance = null;
+
+    // Mounting with non-default active state (Oldest + All) surfaces Save as default button
+    mocks.pageStore.url = new URL(
+      'http://localhost/feeds/feed-1?unread=0&sort=oldest',
+    );
+    const nonDefaultTarget = mountFeedDetail({
+      sort: 'oldest',
+      unreadOnly: false,
+    });
+    await flushUi();
+
+    const saveDefaultBtn = nonDefaultTarget.querySelector(
+      '[data-save-stream-default]',
+    ) as HTMLButtonElement | null;
+    expect(saveDefaultBtn).not.toBeNull();
+    expect(saveDefaultBtn?.textContent).toContain('Save as default');
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        success: true,
+        defaultArticleSort: 'oldest',
+        defaultFeedFilter: 'all',
+      }),
+    });
+    saveDefaultBtn!.click();
+    await flushUi();
+
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledWith(
+      '/api/settings',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({
+          key: 'stream_defaults',
+          value: JSON.stringify({ sort: 'oldest', feedFilter: 'all' }),
+        }),
+      }),
+    );
+    expect(mocks.refreshAll).toHaveBeenCalled();
+    expect(mocks.addToast).toHaveBeenCalledWith('Saved as default', 'success');
   });
 });

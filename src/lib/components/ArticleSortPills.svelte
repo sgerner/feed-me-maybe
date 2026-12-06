@@ -1,28 +1,96 @@
 <script lang="ts">
-  import { goto } from '$app/navigation';
+  import { goto, refreshAll } from '$app/navigation';
   import { page as pageStore } from '$app/state';
+  import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import {
     ARTICLE_SORT_OPTIONS,
     type ArticleSort,
+    type FeedFilter,
   } from '#lib/constants/article-sort.ts';
+  import { addToast } from '#lib/stores/toast.svelte.ts';
 
   let {
     sort,
     ariaLabel = 'Sort articles',
     replace = false,
     urlSource = 'page',
+    defaultSort,
+    feedFilter,
+    defaultFeedFilter,
+    enableSaveDefault = false,
   }: {
     sort: ArticleSort;
     ariaLabel?: string;
     replace?: boolean;
     urlSource?: 'page' | 'window';
+    defaultSort?: ArticleSort;
+    feedFilter?: FeedFilter;
+    defaultFeedFilter?: FeedFilter;
+    enableSaveDefault?: boolean;
   } = $props();
+
+  function normalizeSort(
+    value: unknown,
+    fallback: ArticleSort = 'ranked',
+  ): ArticleSort {
+    return value === 'ranked' || value === 'newest' || value === 'oldest'
+      ? value
+      : fallback;
+  }
+
+  function normalizeFeedFilter(
+    value: unknown,
+    fallback: FeedFilter = 'all',
+  ): FeedFilter {
+    return value === 'all' || value === 'unread' ? value : fallback;
+  }
+
+  const serverDefaultSort = $derived<ArticleSort>(
+    normalizeSort(
+      defaultSort ?? pageStore.data?.globalSettings?.defaultArticleSort,
+      'ranked',
+    ),
+  );
+  const serverDefaultFeedFilter = $derived<FeedFilter>(
+    normalizeFeedFilter(
+      defaultFeedFilter ?? pageStore.data?.globalSettings?.defaultFeedFilter,
+      'all',
+    ),
+  );
+
+  let optimisticSavedSort = $state<ArticleSort | null>(null);
+  let optimisticSavedFeedFilter = $state<FeedFilter | null>(null);
+  let savingDefault = $state(false);
+
+  $effect(() => {
+    void serverDefaultSort;
+    void serverDefaultFeedFilter;
+    optimisticSavedSort = null;
+    optimisticSavedFeedFilter = null;
+  });
+
+  const effectiveDefaultSort = $derived<ArticleSort>(
+    optimisticSavedSort ?? serverDefaultSort,
+  );
+  const effectiveDefaultFeedFilter = $derived<FeedFilter>(
+    optimisticSavedFeedFilter ?? serverDefaultFeedFilter,
+  );
+  const showSaveDefaultButton = $derived(
+    enableSaveDefault &&
+      (sort !== effectiveDefaultSort ||
+        (feedFilter !== undefined &&
+          feedFilter !== effectiveDefaultFeedFilter)),
+  );
 
   function setSort(nextSort: ArticleSort) {
     const baseHref =
-      urlSource === 'window' ? window.location.href : pageStore.url.href;
+      urlSource === 'window' &&
+      typeof window !== 'undefined' &&
+      window.location?.href
+        ? window.location.href
+        : pageStore.url.href;
     const next = new URL(baseHref);
-    if (nextSort === 'ranked') {
+    if (nextSort === effectiveDefaultSort) {
       next.searchParams.delete('sort');
     } else {
       next.searchParams.set('sort', nextSort);
@@ -32,6 +100,67 @@
       `${next.pathname}${next.search}`,
       replace ? { replace: true, reset: false } : { reset: false },
     );
+  }
+
+  async function saveStreamDefaults() {
+    if (savingDefault) return;
+    savingDefault = true;
+    const nextSort = sort;
+    const nextFeedFilter = feedFilter ?? effectiveDefaultFeedFilter;
+    try {
+      const response = await fetchWithCsrf('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          key: 'stream_defaults',
+          value: JSON.stringify({
+            sort: nextSort,
+            feedFilter: nextFeedFilter,
+          }),
+        }),
+      });
+      const result = (await response.json().catch(() => null)) as {
+        success?: boolean;
+        message?: string;
+        error?: string;
+        defaultArticleSort?: ArticleSort;
+        defaultFeedFilter?: FeedFilter;
+      } | null;
+      if (!response.ok || !result?.success) {
+        addToast(
+          result?.message || result?.error || 'Could not save stream defaults.',
+          'error',
+        );
+        return;
+      }
+      const savedSort = normalizeSort(result.defaultArticleSort, nextSort);
+      const savedFilter = normalizeFeedFilter(
+        result.defaultFeedFilter,
+        nextFeedFilter,
+      );
+      optimisticSavedSort = savedSort;
+      optimisticSavedFeedFilter = savedFilter;
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('feed-me-maybe:stream-defaults-saved', {
+            detail: {
+              sort: savedSort,
+              feedFilter: savedFilter,
+            },
+          }),
+        );
+      }
+      addToast('Saved as default', 'success');
+      try {
+        await refreshAll();
+      } catch {
+        // Keep optimistic saved defaults if background reload fails.
+      }
+    } catch {
+      addToast('Could not save stream defaults.', 'error');
+    } finally {
+      savingDefault = false;
+    }
   }
 </script>
 
@@ -48,3 +177,14 @@
     </button>
   {/each}
 </div>
+{#if showSaveDefaultButton}
+  <button
+    type="button"
+    data-save-stream-default
+    class="btn preset-tonal inline-flex min-h-9 items-center gap-1.5 px-2.5 text-xs"
+    disabled={savingDefault}
+    onclick={() => void saveStreamDefaults()}
+  >
+    {savingDefault ? 'Saving…' : 'Save as default'}
+  </button>
+{/if}

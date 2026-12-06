@@ -5,6 +5,8 @@ import {
 } from '#lib/search-query.ts';
 
 export const READER_QUEUE_STORAGE_KEY = 'feed-me-maybe:reader-queue';
+export const SESSION_ARTICLE_SORT_STORAGE_KEY =
+  'feed-me-maybe:session-article-sort';
 export const DEFAULT_PREFETCH_THRESHOLD = 3;
 export const MAX_OVERLAPPING_QUEUE_PAGES = 3;
 
@@ -96,6 +98,7 @@ export function clearReaderSessionState(
   if (!target) return;
   try {
     target.removeItem(READER_QUEUE_STORAGE_KEY);
+    target.removeItem(SESSION_ARTICLE_SORT_STORAGE_KEY);
     const keysToRemove: string[] = [];
     for (let index = 0; index < target.length; index += 1) {
       const key = target.key(index);

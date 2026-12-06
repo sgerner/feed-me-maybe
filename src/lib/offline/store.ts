@@ -21,6 +21,8 @@ import {
   isValidOfflineHideReason,
   matchesOfflineVisibility,
   mutationDedupeKey,
+  parseStoredArticleSort,
+  parseStoredFeedFilter,
   parseStoredHideOnOpen,
   resolveOfflineHideReason,
   type OfflineVisibilityFilter,
@@ -65,6 +67,14 @@ function hideOnOpenMetaKey(scope: string): string {
 
 function articleOpenModeMetaKey(scope: string): string {
   return `article-open-mode:${scope}`;
+}
+
+function defaultArticleSortMetaKey(scope: string): string {
+  return `default-article-sort:${scope}`;
+}
+
+function defaultFeedFilterMetaKey(scope: string): string {
+  return `default-feed-filter:${scope}`;
 }
 
 export const IMMUTABLE_CHUNKS_CACHE_NAME = 'feed-me-maybe-immutable-chunks-v1';
@@ -334,10 +344,13 @@ async function activateOfflineUserInternal(
 async function getOfflineGlobalSettingsInternal(
   scope: string,
 ): Promise<OfflineGlobalSettings> {
-  const [rawHideOnOpen, rawOpenMode] = await Promise.all([
-    getMetaValue(hideOnOpenMetaKey(scope)),
-    getMetaValue(articleOpenModeMetaKey(scope)),
-  ]);
+  const [rawHideOnOpen, rawOpenMode, rawDefaultSort, rawDefaultFilter] =
+    await Promise.all([
+      getMetaValue(hideOnOpenMetaKey(scope)),
+      getMetaValue(articleOpenModeMetaKey(scope)),
+      getMetaValue(defaultArticleSortMetaKey(scope)),
+      getMetaValue(defaultFeedFilterMetaKey(scope)),
+    ]);
   const cached = cachedGlobalSettingsByScope.get(scope);
   const resolved: OfflineGlobalSettings = {
     articleOpenMode:
@@ -349,6 +362,16 @@ async function getOfflineGlobalSettingsInternal(
       rawHideOnOpen !== undefined
         ? parseStoredHideOnOpen(rawHideOnOpen)
         : (cached?.hideOnOpen ?? DEFAULT_OFFLINE_GLOBAL_SETTINGS.hideOnOpen),
+    defaultArticleSort:
+      rawDefaultSort !== undefined
+        ? parseStoredArticleSort(rawDefaultSort)
+        : (cached?.defaultArticleSort ??
+          DEFAULT_OFFLINE_GLOBAL_SETTINGS.defaultArticleSort),
+    defaultFeedFilter:
+      rawDefaultFilter !== undefined
+        ? parseStoredFeedFilter(rawDefaultFilter)
+        : (cached?.defaultFeedFilter ??
+          DEFAULT_OFFLINE_GLOBAL_SETTINGS.defaultFeedFilter),
   };
   cachedGlobalSettingsByScope.set(scope, resolved);
   return resolved;
@@ -391,6 +414,17 @@ export async function persistOfflineGlobalSettings(
         typeof settings.hideOnOpen === 'boolean'
           ? settings.hideOnOpen
           : current.hideOnOpen,
+      defaultArticleSort:
+        settings.defaultArticleSort === 'ranked' ||
+        settings.defaultArticleSort === 'newest' ||
+        settings.defaultArticleSort === 'oldest'
+          ? settings.defaultArticleSort
+          : current.defaultArticleSort,
+      defaultFeedFilter:
+        settings.defaultFeedFilter === 'all' ||
+        settings.defaultFeedFilter === 'unread'
+          ? settings.defaultFeedFilter
+          : current.defaultFeedFilter,
     };
     cachedGlobalSettingsByScope.set(scope, next);
     await putMetaValue(
@@ -398,6 +432,11 @@ export async function persistOfflineGlobalSettings(
       next.hideOnOpen ? 'true' : 'false',
     );
     await putMetaValue(articleOpenModeMetaKey(scope), next.articleOpenMode);
+    await putMetaValue(
+      defaultArticleSortMetaKey(scope),
+      next.defaultArticleSort,
+    );
+    await putMetaValue(defaultFeedFilterMetaKey(scope), next.defaultFeedFilter);
     return next;
   });
 }
@@ -3280,6 +3319,15 @@ function normalizeLayoutFeedSummary(
               ? summary.globalSettings.articleOpenMode
               : 'app',
           hideOnOpen: Boolean(summary.globalSettings.hideOnOpen),
+          ...(summary.globalSettings.defaultArticleSort === 'ranked' ||
+          summary.globalSettings.defaultArticleSort === 'newest' ||
+          summary.globalSettings.defaultArticleSort === 'oldest'
+            ? { defaultArticleSort: summary.globalSettings.defaultArticleSort }
+            : {}),
+          ...(summary.globalSettings.defaultFeedFilter === 'all' ||
+          summary.globalSettings.defaultFeedFilter === 'unread'
+            ? { defaultFeedFilter: summary.globalSettings.defaultFeedFilter }
+            : {}),
         }
       : undefined;
 

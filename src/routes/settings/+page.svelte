@@ -6,6 +6,10 @@
   import OpmlImportSummary from '#lib/components/OpmlImportSummary.svelte';
   import { ARTICLE_OPEN_MODES } from '#lib/constants/article-open-modes.ts';
   import { THEMES } from '#lib/stores/theme.svelte.ts';
+  import {
+    ARTICLE_SORT_OPTIONS,
+    FEED_FILTER_OPTIONS,
+  } from '#lib/constants/article-sort.ts';
   import { fly } from 'svelte/transition';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import { importOpmlWithToasts, type OpmlImportResult } from '#lib/feeds.ts';
@@ -331,13 +335,16 @@
         Reading
       </h2>
       <p class="mt-1 text-xs text-surface-300">
-        Choose how articles open and leave the list.
+        Choose stream sort and feed filter defaults, plus how articles open and
+        leave the list.
       </p>
     </div>
     <form
       method="POST"
       action="?/updateArticleSettings"
-      use:enhance={() => {
+      use:enhance={({ formData }) => {
+        const submittedSort = formData.get('defaultArticleSort');
+        const submittedFilter = formData.get('defaultFeedFilter');
         savingArticleSettings = true;
         articleSettingsMessage = '';
         return async ({ result, update }) => {
@@ -345,6 +352,22 @@
             await update({ reset: false });
             if (result.type === 'success') {
               articleSettingsMessage = 'Reading settings saved.';
+              if (typeof window !== 'undefined') {
+                window.dispatchEvent(
+                  new CustomEvent('feed-me-maybe:stream-defaults-saved', {
+                    detail: {
+                      sort:
+                        typeof submittedSort === 'string'
+                          ? submittedSort
+                          : undefined,
+                      feedFilter:
+                        typeof submittedFilter === 'string'
+                          ? submittedFilter
+                          : undefined,
+                    },
+                  }),
+                );
+              }
             }
           } finally {
             savingArticleSettings = false;
@@ -357,6 +380,54 @@
         : undefined}
     >
       <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
+        <label class="label">
+          <span class="mb-1 block text-xs text-surface-300">
+            Default article sort
+          </span>
+          <select
+            id="default-article-sort"
+            name="defaultArticleSort"
+            class="select glass-input text-sm"
+            value={data.defaultArticleSort ?? 'ranked'}
+            required
+            aria-invalid={form?.action === 'updateArticleSettings' &&
+            form?.field === 'defaultArticleSort'
+              ? 'true'
+              : undefined}
+            aria-describedby={form?.action === 'updateArticleSettings' &&
+            form?.error
+              ? 'article-settings-error'
+              : undefined}
+          >
+            {#each ARTICLE_SORT_OPTIONS as option (option.value)}
+              <option value={option.value}>{option.label}</option>
+            {/each}
+          </select>
+        </label>
+        <label class="label">
+          <span class="mb-1 block text-xs text-surface-300">
+            Default feed filter
+          </span>
+          <select
+            id="default-feed-filter"
+            name="defaultFeedFilter"
+            class="select glass-input text-sm"
+            value={data.defaultFeedFilter ?? 'all'}
+            required
+            aria-invalid={form?.action === 'updateArticleSettings' &&
+            form?.field === 'defaultFeedFilter'
+              ? 'true'
+              : undefined}
+            aria-describedby={form?.action === 'updateArticleSettings' &&
+            form?.error
+              ? 'article-settings-error'
+              : undefined}
+          >
+            {#each FEED_FILTER_OPTIONS as option (option.value)}
+              <option value={option.value}>{option.label}</option>
+            {/each}
+          </select>
+        </label>
         <label class="label">
           <span class="mb-1 block text-xs text-surface-300">
             Default article open mode

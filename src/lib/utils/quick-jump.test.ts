@@ -50,7 +50,7 @@ describe('quick-jump utilities', () => {
       kind: 'feed',
       label: 'Zero Unread Blog',
       badge: '0 unread',
-      href: '/feeds/f-quiet?sort=newest',
+      href: '/feeds/f-quiet?unread=1&sort=newest',
     });
 
     const saved = items.find((item) => item.id === 'search:s1');
@@ -59,6 +59,62 @@ describe('quick-jump utilities', () => {
       label: 'Rust Releases',
       href: '/search?q=rust+is%3Aunread&sort=recent',
     });
+  });
+
+  it('opens feeds in Unread mode when sidebarUnreadOnly or global Unread default is active', () => {
+    const onAllItems = buildQuickJumpItems({
+      feeds,
+      feedCategories: ['AI', 'Tech'],
+      currentUrl: new URL('http://localhost/?sort=oldest'),
+      sidebarUnreadOnly: false,
+      defaultSort: 'ranked',
+      defaultFeedFilter: 'all',
+    });
+    expect(onAllItems.find((item) => item.id === 'feed:f-ai')?.href).toBe(
+      '/feeds/f-ai?sort=oldest',
+    );
+
+    const sidebarUnreadItems = buildQuickJumpItems({
+      feeds,
+      feedCategories: ['AI', 'Tech'],
+      currentUrl: new URL('http://localhost/?sort=oldest'),
+      sidebarUnreadOnly: true,
+      defaultSort: 'ranked',
+      defaultFeedFilter: 'all',
+    });
+    expect(
+      sidebarUnreadItems.find((item) => item.id === 'feed:f-ai')?.href,
+    ).toBe('/feeds/f-ai?unread=1&sort=oldest');
+    expect(
+      sidebarUnreadItems.find((item) => item.id === 'category:AI')?.href,
+    ).toBe('/inbox?category=AI&sort=oldest');
+
+    const globalDefaultItems = buildQuickJumpItems({
+      feeds,
+      feedCategories: ['AI', 'Tech'],
+      currentUrl: new URL('http://localhost/'),
+      sidebarUnreadOnly: false,
+      defaultSort: 'newest',
+      defaultFeedFilter: 'unread',
+    });
+    expect(
+      globalDefaultItems.find((item) => item.id === 'feed:f-ai')?.href,
+    ).toBe('/feeds/f-ai');
+
+    const rankedOverrideItems = buildQuickJumpItems({
+      feeds,
+      feedCategories: ['AI', 'Tech'],
+      currentUrl: new URL('http://localhost/inbox?sort=ranked'),
+      sidebarUnreadOnly: false,
+      defaultSort: 'newest',
+      defaultFeedFilter: 'unread',
+    });
+    expect(
+      rankedOverrideItems.find((item) => item.id === 'feed:f-ai')?.href,
+    ).toBe('/feeds/f-ai?sort=ranked');
+    expect(
+      rankedOverrideItems.find((item) => item.id === 'view:inbox')?.href,
+    ).toBe('/inbox?sort=ranked');
   });
 
   it('ranks exact and prefix matches ahead of substring matches across zero-unread feeds', () => {

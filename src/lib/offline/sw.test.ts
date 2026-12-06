@@ -285,6 +285,104 @@ describe('service worker synthetic SvelteKit __data.json fallback', () => {
     });
   });
 
+  it('mirrors saved stream defaults in offline __data.json envelopes and honors explicit ?sort=ranked and ?unread=0', async () => {
+    const dataRoute = workerMocks.routes.find((entry) =>
+      entry.match({
+        request: new Request('https://reader.example.com/inbox/__data.json'),
+        url: new URL('https://reader.example.com/inbox/__data.json'),
+      }),
+    );
+    const runDataHandler = dataRoute!.handler as (ctx: {
+      request: Request;
+      url: URL;
+    }) => Promise<Response>;
+
+    workerMocks.meta.set('active-scope', 'admin');
+    workerMocks.meta.set('default-article-sort:admin', 'newest');
+    workerMocks.meta.set('default-feed-filter:admin', 'unread');
+    workerMocks.meta.set(
+      'layout-feed-summary:admin',
+      JSON.stringify({
+        totalFeeds: 3,
+        pausedFeeds: 0,
+        feedCategories: ['AI', 'Systems'],
+        globalSettings: {
+          articleOpenMode: 'app',
+          hideOnOpen: true,
+          defaultArticleSort: 'newest',
+          defaultFeedFilter: 'unread',
+        },
+      }),
+    );
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        throw new TypeError('Failed to fetch');
+      }),
+    );
+
+    const bareInboxRes = await runDataHandler({
+      request: new Request(
+        'https://reader.example.com/inbox/__data.json?x-sveltekit-invalidated=11',
+      ),
+      url: new URL(
+        'https://reader.example.com/inbox/__data.json?x-sveltekit-invalidated=11',
+      ),
+    });
+    const bareInboxJson = (await bareInboxRes.json()) as {
+      nodes: Array<{ data: unknown[] }>;
+    };
+    expect(devalue.unflatten(bareInboxJson.nodes[0].data)).toMatchObject({
+      feedCategories: ['AI', 'Systems'],
+      globalSettings: {
+        articleOpenMode: 'app',
+        hideOnOpen: true,
+        defaultArticleSort: 'newest',
+        defaultFeedFilter: 'unread',
+      },
+      offlineFallback: true,
+    });
+    expect(devalue.unflatten(bareInboxJson.nodes[1].data)).toMatchObject({
+      sort: 'newest',
+      offlineFallback: true,
+    });
+
+    const bareFeedRes = await runDataHandler({
+      request: new Request(
+        'https://reader.example.com/feeds/f-1/__data.json?x-sveltekit-invalidated=01',
+      ),
+      url: new URL(
+        'https://reader.example.com/feeds/f-1/__data.json?x-sveltekit-invalidated=01',
+      ),
+    });
+    const bareFeedJson = (await bareFeedRes.json()) as {
+      nodes: Array<{ data: unknown[] } | null>;
+    };
+    expect(bareFeedJson.nodes[0]).toBeNull();
+    expect(devalue.unflatten(bareFeedJson.nodes[1]!.data)).toMatchObject({
+      feedId: 'f-1',
+      sort: 'newest',
+      unreadOnly: true,
+    });
+
+    const overrideFeedRes = await runDataHandler({
+      request: new Request(
+        'https://reader.example.com/feeds/f-1/__data.json?unread=0&sort=ranked&x-sveltekit-invalidated=01',
+      ),
+      url: new URL(
+        'https://reader.example.com/feeds/f-1/__data.json?unread=0&sort=ranked&x-sveltekit-invalidated=01',
+      ),
+    });
+    const overrideFeedJson = (await overrideFeedRes.json()) as {
+      nodes: Array<{ data: unknown[] } | null>;
+    };
+    expect(devalue.unflatten(overrideFeedJson.nodes[1]!.data)).toMatchObject({
+      feedId: 'f-1',
+      sort: 'ranked',
+      unreadOnly: false,
+    });
+  });
+
   it('registers bounded CacheFirst runtime caching for non-precached immutable chunks and excludes private routes', () => {
     const chunkRoute = workerMocks.routes.find((entry) => {
       const handler = entry.handler as { options?: { cacheName?: string } };

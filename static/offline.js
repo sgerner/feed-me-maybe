@@ -28,7 +28,9 @@
    *   scope: string | null,
    *   articles: CachedArticle[],
    *   digests: CachedDigest[],
-   *   feeds: SearchFeedMetadata[]
+   *   feeds: SearchFeedMetadata[],
+   *   defaultSort: 'ranked' | 'newest' | 'oldest',
+   *   defaultFeedFilter: 'all' | 'unread'
    * }} OfflineLibraryData
    */
 
@@ -1170,6 +1172,8 @@
           articles: [],
           digests: [],
           feeds: [],
+          defaultSort: 'ranked',
+          defaultFeedFilter: 'all',
         });
         return;
       }
@@ -1198,17 +1202,61 @@
           typeof rawScope === 'string' ? rawScope.trim() : '';
         /** @type {SearchFeedMetadata[]} */
         let feeds = [];
+        /** @type {'ranked' | 'newest' | 'oldest'} */
+        let defaultSort = 'ranked';
+        /** @type {'all' | 'unread'} */
+        let defaultFeedFilter = 'all';
         if (
           trimmedScope &&
           allMetaRequest &&
           Array.isArray(allMetaRequest.result)
         ) {
-          const feedMetaEntry = allMetaRequest.result.find(
-            (entry) =>
-              entry && entry.key === 'layout-feed-summary:' + trimmedScope,
+          const metaMap = new Map(
+            allMetaRequest.result
+              .filter((entry) => entry && typeof entry.key === 'string')
+              .map((entry) => [entry.key, entry.value]),
           );
-          if (feedMetaEntry) {
-            feeds = parseStoredFeedMetadata(feedMetaEntry.value);
+          const storedSort = metaMap.get(
+            'default-article-sort:' + trimmedScope,
+          );
+          const storedFilter = metaMap.get(
+            'default-feed-filter:' + trimmedScope,
+          );
+          const rawSummary = metaMap.get('layout-feed-summary:' + trimmedScope);
+          /** @type {{ globalSettings?: { defaultArticleSort?: string, defaultFeedFilter?: string } } | null} */
+          let parsedSummary = null;
+          if (typeof rawSummary === 'string' && rawSummary) {
+            try {
+              parsedSummary = JSON.parse(rawSummary);
+            } catch {
+              parsedSummary = null;
+            }
+          }
+          const candidateSort =
+            storedSort !== undefined
+              ? storedSort
+              : parsedSummary?.globalSettings?.defaultArticleSort;
+          if (
+            candidateSort === 'newest' ||
+            candidateSort === 'oldest' ||
+            candidateSort === 'ranked'
+          ) {
+            defaultSort = candidateSort;
+          } else if (candidateSort === 'latest') {
+            defaultSort = 'newest';
+          }
+          const candidateFilter =
+            storedFilter !== undefined
+              ? storedFilter
+              : parsedSummary?.globalSettings?.defaultFeedFilter;
+          if (candidateFilter === 'unread' || candidateFilter === 'all') {
+            defaultFeedFilter = candidateFilter;
+          }
+          const feedMetaValue = metaMap.get(
+            'layout-feed-summary:' + trimmedScope,
+          );
+          if (feedMetaValue !== undefined) {
+            feeds = parseStoredFeedMetadata(feedMetaValue);
           }
         }
         resolve({
@@ -1217,6 +1265,8 @@
           articles: articleRequest.result || [],
           digests: digestRequest.result || [],
           feeds,
+          defaultSort,
+          defaultFeedFilter,
         });
       };
       transaction.onerror = () => reject(transaction.error);
@@ -5539,460 +5589,499 @@
 
   openDatabase()
     .then(readLibrary)
-    .then(({ database, scope, articles, digests, feeds }) => {
-      activeDatabase = database;
-      activeScope = scope;
-      /**
-       * @template {{ scope: string, cacheVersion: string }} T
-       * @param {T} item
-       * @returns {boolean}
-       */
-      const isOwned = (item) =>
-        Boolean(scope) &&
-        item.scope === scope &&
-        item.cacheVersion === cacheVersion;
+    .then(
+      ({
+        database,
+        scope,
+        articles,
+        digests,
+        feeds,
+        defaultSort,
+        defaultFeedFilter,
+      }) => {
+        activeDatabase = database;
+        activeScope = scope;
+        /**
+         * @template {{ scope: string, cacheVersion: string }} T
+         * @param {T} item
+         * @returns {boolean}
+         */
+        const isOwned = (item) =>
+          Boolean(scope) &&
+          item.scope === scope &&
+          item.cacheVersion === cacheVersion;
 
-      /**
-       * @param {CachedArticle[]} items
-       * @param {string | null} sortMode
-       * @returns {CachedArticle[]}
-       */
-      const sortStreamArticles = (items, sortMode) =>
-        [...items].sort((left, right) => {
-          if (sortMode === 'newest' || sortMode === 'recent') {
-            return (
-              (right.published_at || right.fetched_at || right.updatedAt || 0) -
-                (left.published_at || left.fetched_at || left.updatedAt || 0) ||
-              right.id.localeCompare(left.id)
-            );
-          }
-          if (sortMode === 'oldest') {
-            return (
-              (left.published_at || left.fetched_at || left.updatedAt || 0) -
+        /**
+         * @param {CachedArticle[]} items
+         * @param {string | null} sortMode
+         * @returns {CachedArticle[]}
+         */
+        const sortStreamArticles = (items, sortMode) =>
+          [...items].sort((left, right) => {
+            if (sortMode === 'newest' || sortMode === 'recent') {
+              return (
                 (right.published_at ||
                   right.fetched_at ||
                   right.updatedAt ||
-                  0) || left.id.localeCompare(right.id)
-            );
-          }
-          return (
-            (right.offline_rank_score ?? -Infinity) -
-              (left.offline_rank_score ?? -Infinity) ||
-            (right.published_at || right.fetched_at || 0) -
-              (left.published_at || left.fetched_at || 0)
-          );
-        });
-
-      const initialSearchParams = new URLSearchParams(location.search);
-      const ownArticles = sortStreamArticles(
-        articles.filter(isOwned),
-        initialSearchParams.get('sort'),
-      );
-
-      if (status) {
-        status.textContent =
-          'Showing cached content. Reconnect to refresh your feeds.';
-      }
-
-      const initialRecoveryFilters =
-        parseRecoveryUrlFiltersWithKind(initialSearchParams);
-      /** @type {RecoveryReasonFilter} */
-      let recoveryReason = initialRecoveryFilters.reason;
-      /** @type {'hidden' | null} */
-      let recoveryKind = initialRecoveryFilters.kind;
-      let recoveryFeedId = initialRecoveryFilters.feedId;
-      let recoveryAppliedQuery = initialRecoveryFilters.appliedQuery;
-      /** @type {RecoveryFeedOption[]} */
-      let previousRecoveryFeeds = [];
-
-      const syncRecoveryLocation = () => {
-        const nextSearch = buildRecoveryUrlSearch({
-          reason: recoveryReason,
-          kind: recoveryKind,
-          feedId: recoveryFeedId,
-          appliedQuery: recoveryAppliedQuery,
-        });
-        replaceOfflineUrl(`/recovery${nextSearch}`);
-      };
-
-      const renderRecoveryView = () => {
-        if (recoveryControls) {
-          recoveryControls.hidden = false;
-        }
-        const projected = projectOfflineRecoveryArticles(
-          ownArticles,
-          {
-            reason: recoveryKind === 'hidden' ? 'all' : recoveryReason,
-            feedId: recoveryFeedId,
-            appliedQuery: recoveryAppliedQuery,
-          },
-          previousRecoveryFeeds,
-          feeds,
-        );
-        previousRecoveryFeeds = projected.feeds;
-        const recoveryItems =
-          recoveryKind === 'hidden'
-            ? projected.articles.filter((item) => item.hidden)
-            : projected.articles;
-
-        if (recoveryFeed) {
-          recoveryFeed.replaceChildren();
-          const allOpt = document.createElement('option');
-          allOpt.value = '';
-          allOpt.textContent = 'All feeds';
-          recoveryFeed.append(allOpt);
-          for (const feedOpt of projected.feeds) {
-            const option = document.createElement('option');
-            option.value = feedOpt.id;
-            option.textContent = `${feedOpt.title}${feedOpt.enabled ? '' : ' (Paused)'} (${feedOpt.count})`;
-            recoveryFeed.append(option);
-          }
-          recoveryFeed.value = recoveryFeedId;
-        }
-
-        if (recoveryReasons) {
-          if (
-            recoveryReasons.children.length !== RECOVERY_REASON_OPTIONS.length
-          ) {
-            recoveryReasons.replaceChildren();
-            for (const option of RECOVERY_REASON_OPTIONS) {
-              const btn = document.createElement('button');
-              btn.type = 'button';
-              btn.setAttribute('data-reason', option.value);
-              btn.addEventListener('click', () => {
-                recoveryKind = null;
-                recoveryReason = option.value;
-                syncRecoveryLocation();
-                renderCurrentRoute();
-              });
-              recoveryReasons.append(btn);
+                  0) -
+                  (left.published_at ||
+                    left.fetched_at ||
+                    left.updatedAt ||
+                    0) || right.id.localeCompare(left.id)
+              );
             }
-          }
-          for (const option of RECOVERY_REASON_OPTIONS) {
-            const btn = findByAttribute(
-              recoveryReasons,
-              'button',
-              'data-reason',
-              option.value,
+            if (sortMode === 'oldest') {
+              return (
+                (left.published_at || left.fetched_at || left.updatedAt || 0) -
+                  (right.published_at ||
+                    right.fetched_at ||
+                    right.updatedAt ||
+                    0) || left.id.localeCompare(right.id)
+              );
+            }
+            return (
+              (right.offline_rank_score ?? -Infinity) -
+                (left.offline_rank_score ?? -Infinity) ||
+              (right.published_at || right.fetched_at || 0) -
+                (left.published_at || left.fetched_at || 0)
             );
-            if (!btn) continue;
-            const count = projected.reasonCounts[option.value] ?? 0;
-            btn.textContent = `${option.label} (${count})`;
-            const isPressed =
-              recoveryKind === null && recoveryReason === option.value;
-            btn.setAttribute('aria-pressed', isPressed ? 'true' : 'false');
-          }
-        }
+          });
+
+        const initialSearchParams = new URLSearchParams(location.search);
+        const isStreamPath =
+          path === '/' || path === '/inbox' || path.startsWith('/feeds/');
+        /**
+         * @param {string | null} rawSort
+         * @returns {string | null}
+         */
+        const resolveEffectiveSort = (rawSort) =>
+          rawSort === 'ranked'
+            ? 'ranked'
+            : rawSort === 'newest' || rawSort === 'latest'
+              ? 'newest'
+              : rawSort === 'oldest'
+                ? 'oldest'
+                : rawSort === 'recent' || rawSort === 'relevance'
+                  ? rawSort
+                  : isStreamPath
+                    ? defaultSort
+                    : rawSort;
+        const ownArticles = sortStreamArticles(
+          articles.filter(isOwned),
+          resolveEffectiveSort(initialSearchParams.get('sort')),
+        );
 
         if (status) {
-          if (projected.errorMessage) {
-            status.textContent = projected.errorMessage;
-          } else {
-            const activeOption = RECOVERY_REASON_OPTIONS.find(
-              (opt) => opt.value === recoveryReason,
-            );
-            const reasonDesc =
-              recoveryKind === 'hidden'
-                ? 'hidden'
-                : (activeOption?.label || 'Actionable').toLowerCase();
-            status.textContent = `${recoveryItems.length} cached ${reasonDesc} recovery ${recoveryItems.length === 1 ? 'story' : 'stories'}`;
+          status.textContent =
+            'Showing cached content. Reconnect to refresh your feeds.';
+        }
+
+        const initialRecoveryFilters =
+          parseRecoveryUrlFiltersWithKind(initialSearchParams);
+        /** @type {RecoveryReasonFilter} */
+        let recoveryReason = initialRecoveryFilters.reason;
+        /** @type {'hidden' | null} */
+        let recoveryKind = initialRecoveryFilters.kind;
+        let recoveryFeedId = initialRecoveryFilters.feedId;
+        let recoveryAppliedQuery = initialRecoveryFilters.appliedQuery;
+        /** @type {RecoveryFeedOption[]} */
+        let previousRecoveryFeeds = [];
+
+        const syncRecoveryLocation = () => {
+          const nextSearch = buildRecoveryUrlSearch({
+            reason: recoveryReason,
+            kind: recoveryKind,
+            feedId: recoveryFeedId,
+            appliedQuery: recoveryAppliedQuery,
+          });
+          replaceOfflineUrl(`/recovery${nextSearch}`);
+        };
+
+        const renderRecoveryView = () => {
+          if (recoveryControls) {
+            recoveryControls.hidden = false;
           }
-        }
-
-        if (!results) return;
-        const guard = createFocusGuard(results);
-        const active = guard.hadFocus ? document.activeElement : null;
-        const previousCards = guard.hadFocus
-          ? Array.from(results.querySelectorAll('article'))
-          : [];
-        const previousIndex = active
-          ? previousCards.findIndex((card) => isNodeWithin(card, active))
-          : -1;
-        const focusedCard =
-          previousIndex >= 0 ? previousCards[previousIndex] : null;
-        const focusedArticleId = focusedCard
-          ? focusedCard.getAttribute('data-article-id')
-          : null;
-        const focusedAction = active ? findActionName(active, results) : null;
-
-        results.replaceChildren();
-        if (!recoveryItems.length) {
-          const empty = document.createElement('p');
-          empty.tabIndex = -1;
-          empty.textContent = 'No cached stories in this view.';
-          results.append(empty);
-          guard.restore([empty, heading]);
-          return;
-        }
-
-        /** @type {HTMLElement[]} */
-        const renderedCards = [];
-        for (const item of recoveryItems) {
-          const article = item.cached;
-          const card = document.createElement('article');
-          card.setAttribute('data-article-id', article.id);
-
-          const title = document.createElement('h2');
-          title.append(makeArticleLink(article));
-          card.append(title);
-
-          const reason = effectiveRecoveryHideReason(item);
-          const metaParts = [
-            item.feedTitle || 'Unknown source',
-            recoveryReasonLabel(reason),
-          ];
-          const relTime = formatRelativeRecoveryTime(item.stateChangedAt);
-          if (relTime) metaParts.push(relTime);
-
-          const meta = document.createElement('p');
-          meta.className = 'feed';
-          meta.setAttribute('data-hide-reason', reason);
-          meta.textContent = metaParts.join(' · ');
-          card.append(meta);
-
-          const excerpt = document.createElement('p');
-          excerpt.textContent = readableText(
-            article.summary || article.content,
-          ).slice(0, 280);
-          card.append(excerpt);
-
-          card.append(
-            createActionBar(database, scope, article, renderCurrentRoute),
-          );
-          results.append(card);
-          renderedCards.push(card);
-        }
-
-        if (guard.shouldRestore()) {
-          const keptCard = findByAttribute(
-            results,
-            'article',
-            'data-article-id',
-            focusedArticleId,
-          );
-          if (keptCard) {
-            const matchingButton = findByAttribute(
-              keptCard,
-              'button',
-              'data-action',
-              focusedAction,
-            );
-            guard.restore([
-              matchingButton,
-              keptCard.querySelector('a'),
-              heading,
-            ]);
-          } else {
-            const neighborIndex =
-              previousIndex >= 0
-                ? Math.min(previousIndex, renderedCards.length - 1)
-                : 0;
-            const neighborCard = renderedCards[neighborIndex] || null;
-            guard.restore([
-              neighborCard ? neighborCard.querySelector('a') : null,
-              heading,
-            ]);
-          }
-        }
-      };
-
-      const renderCurrentRoute = () => {
-        const liveParams = new URLSearchParams(location.search);
-        const liveSort = liveParams.get('sort');
-        const orderedStream = sortStreamArticles(ownArticles, liveSort);
-        const visible = orderedStream.filter(isVisibleInFeed);
-
-        if (path.startsWith('/articles/')) {
-          renderReader(ownArticles, database, scope);
-        } else if (path === '/digest') {
-          renderDigest(
-            digests.filter(isOwned),
+          const projected = projectOfflineRecoveryArticles(
             ownArticles,
-            database,
-            scope,
-            renderCurrentRoute,
+            {
+              reason: recoveryKind === 'hidden' ? 'all' : recoveryReason,
+              feedId: recoveryFeedId,
+              appliedQuery: recoveryAppliedQuery,
+            },
+            previousRecoveryFeeds,
+            feeds,
           );
-        } else if (path === '/search') {
-          if (searchLabel) {
-            searchLabel.hidden = false;
+          previousRecoveryFeeds = projected.feeds;
+          const recoveryItems =
+            recoveryKind === 'hidden'
+              ? projected.articles.filter((item) => item.hidden)
+              : projected.articles;
+
+          if (recoveryFeed) {
+            recoveryFeed.replaceChildren();
+            const allOpt = document.createElement('option');
+            allOpt.value = '';
+            allOpt.textContent = 'All feeds';
+            recoveryFeed.append(allOpt);
+            for (const feedOpt of projected.feeds) {
+              const option = document.createElement('option');
+              option.value = feedOpt.id;
+              option.textContent = `${feedOpt.title}${feedOpt.enabled ? '' : ' (Paused)'} (${feedOpt.count})`;
+              recoveryFeed.append(option);
+            }
+            recoveryFeed.value = recoveryFeedId;
           }
-          const rawSearch = query ? query.value.trim() : '';
-          try {
-            const preParsed = parseOfflineSearchQuery(rawSearch);
-            /** @type {SearchSort | undefined} */
-            let requestedSort;
-            if (liveSort === 'recent' || liveSort === 'newest') {
-              requestedSort = 'recent';
-            } else if (liveSort === 'relevance') {
-              requestedSort = 'relevance';
-            } else if (
-              preParsed.filters.read &&
-              !preParsed.filters.unread &&
-              !preParsed.text
+
+          if (recoveryReasons) {
+            if (
+              recoveryReasons.children.length !== RECOVERY_REASON_OPTIONS.length
             ) {
-              requestedSort = 'recent';
+              recoveryReasons.replaceChildren();
+              for (const option of RECOVERY_REASON_OPTIONS) {
+                const btn = document.createElement('button');
+                btn.type = 'button';
+                btn.setAttribute('data-reason', option.value);
+                btn.addEventListener('click', () => {
+                  recoveryKind = null;
+                  recoveryReason = option.value;
+                  syncRecoveryLocation();
+                  renderCurrentRoute();
+                });
+                recoveryReasons.append(btn);
+              }
             }
-            const searchResult = searchOfflineCachedArticles(ownArticles, {
-              query: rawSearch,
-              sort: requestedSort,
-              feeds,
-              constrainToVisibleStream: true,
-              preserveRankTieBreakWhenUnqueried: !liveSort,
-            });
-            if (status) {
-              status.textContent = `${searchResult.total} cached ${searchResult.total === 1 ? 'match' : 'matches'}`;
+            for (const option of RECOVERY_REASON_OPTIONS) {
+              const btn = findByAttribute(
+                recoveryReasons,
+                'button',
+                'data-reason',
+                option.value,
+              );
+              if (!btn) continue;
+              const count = projected.reasonCounts[option.value] ?? 0;
+              btn.textContent = `${option.label} (${count})`;
+              const isPressed =
+                recoveryKind === null && recoveryReason === option.value;
+              btn.setAttribute('aria-pressed', isPressed ? 'true' : 'false');
             }
-            renderArticles(
-              searchResult.articles,
+          }
+
+          if (status) {
+            if (projected.errorMessage) {
+              status.textContent = projected.errorMessage;
+            } else {
+              const activeOption = RECOVERY_REASON_OPTIONS.find(
+                (opt) => opt.value === recoveryReason,
+              );
+              const reasonDesc =
+                recoveryKind === 'hidden'
+                  ? 'hidden'
+                  : (activeOption?.label || 'Actionable').toLowerCase();
+              status.textContent = `${recoveryItems.length} cached ${reasonDesc} recovery ${recoveryItems.length === 1 ? 'story' : 'stories'}`;
+            }
+          }
+
+          if (!results) return;
+          const guard = createFocusGuard(results);
+          const active = guard.hadFocus ? document.activeElement : null;
+          const previousCards = guard.hadFocus
+            ? Array.from(results.querySelectorAll('article'))
+            : [];
+          const previousIndex = active
+            ? previousCards.findIndex((card) => isNodeWithin(card, active))
+            : -1;
+          const focusedCard =
+            previousIndex >= 0 ? previousCards[previousIndex] : null;
+          const focusedArticleId = focusedCard
+            ? focusedCard.getAttribute('data-article-id')
+            : null;
+          const focusedAction = active ? findActionName(active, results) : null;
+
+          results.replaceChildren();
+          if (!recoveryItems.length) {
+            const empty = document.createElement('p');
+            empty.tabIndex = -1;
+            empty.textContent = 'No cached stories in this view.';
+            results.append(empty);
+            guard.restore([empty, heading]);
+            return;
+          }
+
+          /** @type {HTMLElement[]} */
+          const renderedCards = [];
+          for (const item of recoveryItems) {
+            const article = item.cached;
+            const card = document.createElement('article');
+            card.setAttribute('data-article-id', article.id);
+
+            const title = document.createElement('h2');
+            title.append(makeArticleLink(article));
+            card.append(title);
+
+            const reason = effectiveRecoveryHideReason(item);
+            const metaParts = [
+              item.feedTitle || 'Unknown source',
+              recoveryReasonLabel(reason),
+            ];
+            const relTime = formatRelativeRecoveryTime(item.stateChangedAt);
+            if (relTime) metaParts.push(relTime);
+
+            const meta = document.createElement('p');
+            meta.className = 'feed';
+            meta.setAttribute('data-hide-reason', reason);
+            meta.textContent = metaParts.join(' · ');
+            card.append(meta);
+
+            const excerpt = document.createElement('p');
+            excerpt.textContent = readableText(
+              article.summary || article.content,
+            ).slice(0, 280);
+            card.append(excerpt);
+
+            card.append(
+              createActionBar(database, scope, article, renderCurrentRoute),
+            );
+            results.append(card);
+            renderedCards.push(card);
+          }
+
+          if (guard.shouldRestore()) {
+            const keptCard = findByAttribute(
+              results,
+              'article',
+              'data-article-id',
+              focusedArticleId,
+            );
+            if (keptCard) {
+              const matchingButton = findByAttribute(
+                keptCard,
+                'button',
+                'data-action',
+                focusedAction,
+              );
+              guard.restore([
+                matchingButton,
+                keptCard.querySelector('a'),
+                heading,
+              ]);
+            } else {
+              const neighborIndex =
+                previousIndex >= 0
+                  ? Math.min(previousIndex, renderedCards.length - 1)
+                  : 0;
+              const neighborCard = renderedCards[neighborIndex] || null;
+              guard.restore([
+                neighborCard ? neighborCard.querySelector('a') : null,
+                heading,
+              ]);
+            }
+          }
+        };
+
+        const renderCurrentRoute = () => {
+          const liveParams = new URLSearchParams(location.search);
+          const liveSort = resolveEffectiveSort(liveParams.get('sort'));
+          const orderedStream = sortStreamArticles(ownArticles, liveSort);
+          const visible = orderedStream.filter(isVisibleInFeed);
+
+          if (path.startsWith('/articles/')) {
+            renderReader(ownArticles, database, scope);
+          } else if (path === '/digest') {
+            renderDigest(
+              digests.filter(isOwned),
+              ownArticles,
               database,
               scope,
               renderCurrentRoute,
             );
-          } catch (error) {
-            if (status) {
-              status.textContent =
-                error instanceof OfflineSearchQueryError
-                  ? error.message
-                  : 'Offline search is unavailable right now.';
+          } else if (path === '/search') {
+            if (searchLabel) {
+              searchLabel.hidden = false;
             }
-            renderArticles([], database, scope, renderCurrentRoute);
-          }
-        } else if (path === '/saved') {
-          renderArticles(
-            orderedStream.filter((article) => article.saved),
-            database,
-            scope,
-            renderCurrentRoute,
-          );
-        } else if (path === '/history') {
-          const historyItems = orderedStream
-            .filter(
-              (article) =>
-                Boolean(article.read) &&
-                article.cleared_at == null &&
-                !article.thumbs_down &&
-                !article.rejected &&
-                (!article.hidden ||
-                  (Boolean(
-                    article.hide_on_open ||
-                    article.hide_reason === 'hide_on_open',
-                  ) &&
-                    article.hide_reason !== 'manual_hide' &&
-                    article.hide_reason !== 'preference_model')),
-            )
-            .sort(
-              (left, right) =>
-                (right.read_at ||
-                  right.updated_at ||
-                  right.fetched_at ||
-                  right.updatedAt ||
-                  0) -
-                  (left.read_at ||
-                    left.updated_at ||
-                    left.fetched_at ||
-                    left.updatedAt ||
-                    0) ||
-                String(right.id || '').localeCompare(String(left.id || '')),
+            const rawSearch = query ? query.value.trim() : '';
+            try {
+              const preParsed = parseOfflineSearchQuery(rawSearch);
+              /** @type {SearchSort | undefined} */
+              let requestedSort;
+              if (liveSort === 'recent' || liveSort === 'newest') {
+                requestedSort = 'recent';
+              } else if (liveSort === 'relevance') {
+                requestedSort = 'relevance';
+              } else if (
+                preParsed.filters.read &&
+                !preParsed.filters.unread &&
+                !preParsed.text
+              ) {
+                requestedSort = 'recent';
+              }
+              const searchResult = searchOfflineCachedArticles(ownArticles, {
+                query: rawSearch,
+                sort: requestedSort,
+                feeds,
+                constrainToVisibleStream: true,
+                preserveRankTieBreakWhenUnqueried: !liveSort,
+              });
+              if (status) {
+                status.textContent = `${searchResult.total} cached ${searchResult.total === 1 ? 'match' : 'matches'}`;
+              }
+              renderArticles(
+                searchResult.articles,
+                database,
+                scope,
+                renderCurrentRoute,
+              );
+            } catch (error) {
+              if (status) {
+                status.textContent =
+                  error instanceof OfflineSearchQueryError
+                    ? error.message
+                    : 'Offline search is unavailable right now.';
+              }
+              renderArticles([], database, scope, renderCurrentRoute);
+            }
+          } else if (path === '/saved') {
+            renderArticles(
+              orderedStream.filter((article) => article.saved),
+              database,
+              scope,
+              renderCurrentRoute,
             );
-          renderArticles(historyItems, database, scope, renderCurrentRoute);
-        } else if (path === '/recovery') {
-          renderRecoveryView();
-        } else if (path.startsWith('/feeds/')) {
-          const unreadOnly = liveParams.get('unread') === '1';
-          renderArticles(
-            visible.filter(
-              (article) =>
-                typeof article.feed_id === 'string' &&
-                article.feed_id.length > 0 &&
-                '/feeds/' + encodeURIComponent(article.feed_id) === path &&
-                (!unreadOnly || !article.read),
-            ),
-            database,
-            scope,
-            renderCurrentRoute,
-          );
-        } else if (isLoginPath) {
-          renderOfflineLoginNotice();
-        } else {
-          const rawCategory = (liveParams.get('category') || '').trim();
-          const categoryFilter = rawCategory.toLowerCase();
-          if (heading && rawCategory) {
-            heading.textContent =
-              path === '/inbox' ? rawCategory + ' inbox' : rawCategory;
-          }
-          const categoryVisible = categoryFilter
-            ? visible.filter(
+          } else if (path === '/history') {
+            const historyItems = orderedStream
+              .filter(
                 (article) =>
-                  String(article.feed_category || '')
-                    .trim()
-                    .toLowerCase() === categoryFilter,
+                  Boolean(article.read) &&
+                  article.cleared_at == null &&
+                  !article.thumbs_down &&
+                  !article.rejected &&
+                  (!article.hidden ||
+                    (Boolean(
+                      article.hide_on_open ||
+                      article.hide_reason === 'hide_on_open',
+                    ) &&
+                      article.hide_reason !== 'manual_hide' &&
+                      article.hide_reason !== 'preference_model')),
               )
-            : visible;
-          renderArticles(
-            path === '/inbox'
-              ? categoryVisible.filter((article) => !article.read)
-              : categoryVisible,
-            database,
-            scope,
-            renderCurrentRoute,
-          );
-        }
-      };
-
-      if (path === '/search' && query) {
-        query.value = initialSearchParams.get('q') || '';
-        query.addEventListener('input', () => {
-          const params = new URLSearchParams(location.search);
-          const trimmedQ = query.value.trim();
-          if (trimmedQ) {
-            params.set('q', trimmedQ);
+              .sort(
+                (left, right) =>
+                  (right.read_at ||
+                    right.updated_at ||
+                    right.fetched_at ||
+                    right.updatedAt ||
+                    0) -
+                    (left.read_at ||
+                      left.updated_at ||
+                      left.fetched_at ||
+                      left.updatedAt ||
+                      0) ||
+                  String(right.id || '').localeCompare(String(left.id || '')),
+              );
+            renderArticles(historyItems, database, scope, renderCurrentRoute);
+          } else if (path === '/recovery') {
+            renderRecoveryView();
+          } else if (path.startsWith('/feeds/')) {
+            const rawUnread = liveParams.get('unread');
+            const unreadOnly =
+              rawUnread === '1' || rawUnread === 'true'
+                ? true
+                : rawUnread === '0' || rawUnread === 'false'
+                  ? false
+                  : defaultFeedFilter === 'unread';
+            renderArticles(
+              visible.filter(
+                (article) =>
+                  typeof article.feed_id === 'string' &&
+                  article.feed_id.length > 0 &&
+                  '/feeds/' + encodeURIComponent(article.feed_id) === path &&
+                  (!unreadOnly || !article.read),
+              ),
+              database,
+              scope,
+              renderCurrentRoute,
+            );
+          } else if (isLoginPath) {
+            renderOfflineLoginNotice();
           } else {
-            params.delete('q');
+            const rawCategory = (liveParams.get('category') || '').trim();
+            const categoryFilter = rawCategory.toLowerCase();
+            if (heading && rawCategory) {
+              heading.textContent =
+                path === '/inbox' ? rawCategory + ' inbox' : rawCategory;
+            }
+            const categoryVisible = categoryFilter
+              ? visible.filter(
+                  (article) =>
+                    String(article.feed_category || '')
+                      .trim()
+                      .toLowerCase() === categoryFilter,
+                )
+              : visible;
+            renderArticles(
+              path === '/inbox'
+                ? categoryVisible.filter((article) => !article.read)
+                : categoryVisible,
+              database,
+              scope,
+              renderCurrentRoute,
+            );
           }
-          const qs = params.toString();
-          replaceOfflineUrl(qs ? `/search?${qs}` : '/search');
-          renderCurrentRoute();
-        });
-        window.addEventListener('popstate', () => {
-          query.value = new URLSearchParams(location.search).get('q') || '';
-          renderCurrentRoute();
-        });
-      } else if (path === '/recovery') {
-        if (recoveryQuery) {
-          recoveryQuery.value = initialRecoveryFilters.searchInput;
-          recoveryQuery.addEventListener('input', () => {
-            recoveryAppliedQuery = recoveryQuery.value.trim();
-            syncRecoveryLocation();
-            renderCurrentRoute();
-          });
-        }
-        if (recoveryFeed) {
-          recoveryFeed.addEventListener('change', () => {
-            recoveryFeedId = recoveryFeed.value;
-            syncRecoveryLocation();
-            renderCurrentRoute();
-          });
-        }
-        window.addEventListener('popstate', () => {
-          const nextFilters = parseRecoveryUrlFiltersWithKind(
-            new URLSearchParams(location.search),
-          );
-          recoveryReason = nextFilters.reason;
-          recoveryKind = nextFilters.kind;
-          recoveryFeedId = nextFilters.feedId;
-          recoveryAppliedQuery = nextFilters.appliedQuery;
-          if (recoveryQuery) {
-            recoveryQuery.value = nextFilters.searchInput;
-          }
-          renderCurrentRoute();
-        });
-      }
+        };
 
-      renderCurrentRoute();
-      if (!isLoginPath && navigator.onLine !== false && scope) {
-        void syncOnReconnect(true, false);
-      }
-    })
+        if (path === '/search' && query) {
+          query.value = initialSearchParams.get('q') || '';
+          query.addEventListener('input', () => {
+            const params = new URLSearchParams(location.search);
+            const trimmedQ = query.value.trim();
+            if (trimmedQ) {
+              params.set('q', trimmedQ);
+            } else {
+              params.delete('q');
+            }
+            const qs = params.toString();
+            replaceOfflineUrl(qs ? `/search?${qs}` : '/search');
+            renderCurrentRoute();
+          });
+          window.addEventListener('popstate', () => {
+            query.value = new URLSearchParams(location.search).get('q') || '';
+            renderCurrentRoute();
+          });
+        } else if (path === '/recovery') {
+          if (recoveryQuery) {
+            recoveryQuery.value = initialRecoveryFilters.searchInput;
+            recoveryQuery.addEventListener('input', () => {
+              recoveryAppliedQuery = recoveryQuery.value.trim();
+              syncRecoveryLocation();
+              renderCurrentRoute();
+            });
+          }
+          if (recoveryFeed) {
+            recoveryFeed.addEventListener('change', () => {
+              recoveryFeedId = recoveryFeed.value;
+              syncRecoveryLocation();
+              renderCurrentRoute();
+            });
+          }
+          window.addEventListener('popstate', () => {
+            const nextFilters = parseRecoveryUrlFiltersWithKind(
+              new URLSearchParams(location.search),
+            );
+            recoveryReason = nextFilters.reason;
+            recoveryKind = nextFilters.kind;
+            recoveryFeedId = nextFilters.feedId;
+            recoveryAppliedQuery = nextFilters.appliedQuery;
+            if (recoveryQuery) {
+              recoveryQuery.value = nextFilters.searchInput;
+            }
+            renderCurrentRoute();
+          });
+        }
+
+        renderCurrentRoute();
+        if (!isLoginPath && navigator.onLine !== false && scope) {
+          void syncOnReconnect(true, false);
+        }
+      },
+    )
     .catch(() => {
       if (isLoginPath) {
         renderOfflineLoginNotice();

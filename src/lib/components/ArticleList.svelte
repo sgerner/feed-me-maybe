@@ -374,11 +374,23 @@
   );
   const sortOrder = $derived.by((): OfflineArticleSort => {
     if (savedOnly) return 'ranked';
+    const defaultSortRaw =
+      pageStore.data?.globalSettings?.defaultArticleSort ||
+      layoutSummary?.globalSettings?.defaultArticleSort ||
+      'ranked';
+    const defaultSort: OfflineArticleSort =
+      defaultSortRaw === 'newest' || defaultSortRaw === 'oldest'
+        ? defaultSortRaw
+        : 'ranked';
+    const urlSort = pageStore.url.searchParams.get('sort');
+    if (urlSort === 'ranked' || urlSort === 'newest' || urlSort === 'oldest') {
+      return urlSort;
+    }
+    if (urlSort === 'latest') return 'newest';
     const raw =
       loadMoreSearchParams.sort ||
       (typeof pageStore.data.sort === 'string' ? pageStore.data.sort : '') ||
-      pageStore.url.searchParams.get('sort') ||
-      'ranked';
+      defaultSort;
     return raw === 'newest' || raw === 'oldest' ? raw : 'ranked';
   });
   const feedCategoryById = $derived.by(() => {
