@@ -163,6 +163,7 @@ function isFetchLogStillActive(
   columnOptions?: {
     includeFetchFullText?: boolean;
     includeCssSelector?: boolean;
+    includeRemoveSelector?: boolean;
     includeUseProxy?: boolean;
     includeSourceType?: boolean;
   },
@@ -171,6 +172,7 @@ function isFetchLogStillActive(
       active: true;
       fetchFullText: boolean;
       cssSelector: string | null;
+      removeSelector: string | null;
       useProxy: number | null;
       sourceType: string | null;
     }
@@ -182,6 +184,7 @@ function isFetchLogStillActive(
                f.enabled,
                ${columnOptions?.includeFetchFullText ? 'f.fetch_full_text' : '0'} AS fetch_full_text,
                ${columnOptions?.includeCssSelector ? 'f.css_selector' : "''"} AS css_selector,
+               ${columnOptions?.includeRemoveSelector ? 'f.remove_selector' : "''"} AS remove_selector,
                ${columnOptions?.includeUseProxy ? 'f.use_proxy' : '0'} AS use_proxy,
                ${columnOptions?.includeSourceType ? 'f.source_type' : "'rss'"} AS source_type,
                l.status AS log_status,
@@ -203,6 +206,7 @@ function isFetchLogStillActive(
         enabled: number | null;
         fetch_full_text: number | null;
         css_selector: string | null;
+        remove_selector: string | null;
         use_proxy: number | null;
         source_type: string | null;
         log_status: string | null;
@@ -228,6 +232,7 @@ function isFetchLogStillActive(
     active: true,
     fetchFullText: Boolean(row.fetch_full_text),
     cssSelector: row.css_selector ?? null,
+    removeSelector: row.remove_selector ?? null,
     useProxy: row.use_proxy ?? null,
     sourceType: row.source_type ?? null,
   };
@@ -1286,6 +1291,7 @@ export function commitFetchedFeedResult(options: {
   const supportsExternalUrl = hasArticleColumn('external_url');
   const supportsBodyOrigin = hasArticleColumn('body_origin');
   const supportsCssSelector = hasFeedColumn('css_selector');
+  const supportsRemoveSelector = hasFeedColumn('remove_selector');
   const supportsUseProxy = hasFeedColumn('use_proxy');
   const supportsSourceType = hasFeedColumn('source_type');
   const supportsCommentsUrl = hasArticleColumn('comments_url');
@@ -1307,6 +1313,7 @@ export function commitFetchedFeedResult(options: {
         {
           includeFetchFullText: supportsFetchFullText,
           includeCssSelector: supportsCssSelector,
+          includeRemoveSelector: supportsRemoveSelector,
           includeUseProxy: supportsUseProxy,
           includeSourceType: supportsSourceType,
         },
@@ -1328,6 +1335,7 @@ export function commitFetchedFeedResult(options: {
       isRedditFeed = state.sourceType === 'reddit';
       crawlSettings = normalizeCrawlSettings({
         cssSelector: state.cssSelector,
+        removeSelector: state.removeSelector,
         useProxy: state.useProxy,
       });
       queueFullTextCrawl = Boolean(
@@ -1339,6 +1347,7 @@ export function commitFetchedFeedResult(options: {
           `SELECT url, enabled,
                   ${supportsFetchFullText ? 'fetch_full_text' : '0 AS fetch_full_text'},
                   ${supportsCssSelector ? 'css_selector' : "'' AS css_selector"},
+                  ${supportsRemoveSelector ? 'remove_selector' : "'' AS remove_selector"},
                   ${supportsUseProxy ? 'use_proxy' : '0 AS use_proxy'},
                   ${supportsSourceType ? 'source_type' : "'rss' AS source_type"}
            FROM feeds WHERE id = ?`,
@@ -1349,6 +1358,7 @@ export function commitFetchedFeedResult(options: {
             enabled: number | null;
             fetch_full_text: number | null;
             css_selector: string | null;
+            remove_selector: string | null;
             use_proxy: number | null;
             source_type: string | null;
           }
@@ -1368,6 +1378,7 @@ export function commitFetchedFeedResult(options: {
       isRedditFeed = feedCrawlConfig.source_type === 'reddit';
       crawlSettings = normalizeCrawlSettings({
         cssSelector: feedCrawlConfig.css_selector,
+        removeSelector: feedCrawlConfig.remove_selector,
         useProxy: feedCrawlConfig.use_proxy,
       });
       const liveFeed = feedCrawlConfig;
@@ -1757,10 +1768,14 @@ export function commitFetchedFeedResult(options: {
         const maxPossibleLen = rawBodies
           ? candidateRaw.length + tagCount * (rawBodies.contentBase.length + 50)
           : candidateRaw.length;
+        const hasSelectorRule = Boolean(
+          crawlSettings.cssSelector || crawlSettings.removeSelector,
+        );
         if (
-          maxPossibleLen > lowerLength + 50 ||
-          (candidateRaw.length !== lowerLength &&
-            hasArticleAnalysisText(null, candidateRaw))
+          !(existing.body_origin === 'crawled' && hasSelectorRule) &&
+          (maxPossibleLen > lowerLength + 50 ||
+            (candidateRaw.length !== lowerLength &&
+              hasArticleAnalysisText(null, candidateRaw)))
         ) {
           contentPreloadIds.add(existing.id);
         }
@@ -1975,7 +1990,13 @@ export function commitFetchedFeedResult(options: {
               tagCount * (rawBodies.contentBase.length + 50)
             : candidateRaw.length;
 
-          if (maxPossibleLen > lowerLength + 50) {
+          if (
+            maxPossibleLen > lowerLength + 50 &&
+            !(
+              checkIsCrawledBody() &&
+              Boolean(crawlSettings.cssSelector || crawlSettings.removeSelector)
+            )
+          ) {
             const newContent = item.content || '';
             const newLen = newContent.length;
             let exceedsLengthThreshold = false;
@@ -2227,7 +2248,13 @@ export function commitFetchedFeedResult(options: {
                   content: getStoredContent(),
                 });
           }
-          if (shouldCrawlArticleBody(origin, crawlSettings.cssSelector)) {
+          if (
+            shouldCrawlArticleBody(
+              origin,
+              crawlSettings.cssSelector,
+              crawlSettings.removeSelector,
+            )
+          ) {
             crawlCandidateIds.push(existing.id);
           }
         }
@@ -2590,7 +2617,11 @@ export function commitFetchedFeedResult(options: {
         shouldCrawl:
           queueFullTextCrawl &&
           Boolean((item.externalUrl || normalizedUrl).trim()) &&
-          shouldCrawlArticleBody(bodyOrigin, crawlSettings.cssSelector),
+          shouldCrawlArticleBody(
+            bodyOrigin,
+            crawlSettings.cssSelector,
+            crawlSettings.removeSelector,
+          ),
       });
       storedContentById.set(articleId, sanitizedContent);
 

@@ -2895,4 +2895,144 @@ describe('archive fetching safety and challenge detection', () => {
       },
     ]);
   });
+
+  it('strips removeSelector matches on archive mirror snapshots and direct publisher fallbacks, and shares DOM pruning + 20-char gate in previewPublisherArticle in one parseHTML call', async () => {
+    const snapshotHtml = `<!doctype html>
+      <html style="background-color:#EEEEEE">
+        <head><title>Archived Deep Dive</title></head>
+        <body>
+          <div id="HEADER">Archive toolbar</div>
+          <div id="CONTENT">
+            <article class="post-body">
+              <h1>Archived Deep Dive</h1>
+              <p>${'Clean archived investigative paragraph analyzing distributed consensus safety invariants. '.repeat(4)}</p>
+              <div class="paywall-upsell"><p>Subscribe now for unlimited archive access and bonus newsletters!</p></div>
+              <aside data-clutter="related"><p>Sponsored partner links you do not want saved.</p></aside>
+            </article>
+          </div>
+        </body>
+      </html>`;
+
+    const directFallbackHtml = `<!doctype html>
+      <html>
+        <head><title>Direct Fallback Story</title></head>
+        <body>
+          <article class="post-body">
+            <h1>Direct Fallback Story</h1>
+            <p>${'Clean direct fallback paragraph recovered when all archive mirrors return 404. '.repeat(4)}</p>
+            <div class="paywall-upsell"><p>Direct publisher upsell callout that should be stripped.</p></div>
+          </article>
+        </body>
+      </html>`;
+
+    // 1. Archive mirror snapshot strips removeSelector matches before Readability/selector extraction
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === 'https://archive.is/https://93.184.216.34/mirror-story') {
+          return new Response(snapshotHtml, {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          });
+        }
+        return new Response('Not Found', {
+          status: 404,
+          headers: { 'content-type': 'text/html' },
+        });
+      }),
+    );
+
+    const mirrorArchived = await fetchArchivedArticle(
+      'https://93.184.216.34/mirror-story',
+      'Archived Deep Dive',
+      undefined,
+      undefined,
+      '.paywall-upsell, [data-clutter="related"]',
+    );
+    expect(mirrorArchived).not.toBeNull();
+    expect(mirrorArchived?.content).toContain(
+      'Clean archived investigative paragraph',
+    );
+    expect(mirrorArchived?.content).not.toContain('unlimited archive access');
+    expect(mirrorArchived?.content).not.toContain('Sponsored partner links');
+
+    // 2. Direct publisher fallback inside fetchArchivedArticle also strips removeSelector matches when mirrors 404
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === 'https://93.184.216.34/direct-story') {
+          return new Response(directFallbackHtml, {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          });
+        }
+        return new Response('Not Found', {
+          status: 404,
+          headers: { 'content-type': 'text/html' },
+        });
+      }),
+    );
+
+    const directArchived = await fetchArchivedArticle(
+      'https://93.184.216.34/direct-story',
+      'Direct Fallback Story',
+      undefined,
+      'article.post-body',
+      '.paywall-upsell',
+    );
+    expect(directArchived).not.toBeNull();
+    expect(directArchived?.content).toContain(
+      'Clean direct fallback paragraph',
+    );
+    expect(directArchived?.content).not.toContain(
+      'Direct publisher upsell callout',
+    );
+
+    // 3. previewPublisherArticle enforces DOM pruning (<nav>, [hidden], inline display:none) + 20-char gate in a single parseHTML pass
+    const trickyPreviewHtml = `<!doctype html>
+      <html>
+        <head><title>Preview Parity Post</title></head>
+        <body>
+          <nav class="site-nav"><a href="/1">Section One Navigation</a> <a href="/2">Section Two Navigation</a></nav>
+          <div class="hidden-attr" hidden><p>Hidden attribute teaser text well above twenty characters long.</p></div>
+          <div class="hidden-style" style="display: none"><p>Inline display none teaser text well above twenty characters long.</p></div>
+          <p class="short-byline">By Staff</p>
+          <article>
+            <h1>Preview Parity Post</h1>
+            <p>${'Real editorial article body extracted by Readability fallback in the exact same parsed DOM. '.repeat(4)}</p>
+          </article>
+        </body>
+      </html>`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(trickyPreviewHtml, {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          }),
+      ),
+    );
+
+    for (const selector of [
+      'nav.site-nav',
+      '.hidden-attr',
+      '.hidden-style',
+      '.short-byline',
+    ]) {
+      linkedomTracker.parseHtmlCalls = 0;
+      const preview = await previewPublisherArticle(
+        'https://93.184.216.34/preview-parity',
+        { cssSelector: selector },
+      );
+      expect(linkedomTracker.parseHtmlCalls).toBe(1);
+      expect(preview?.mode).toBe('readability');
+      expect(preview?.usedFallback).toBe(true);
+      expect(preview?.selectorMatches).toBe(1);
+      expect(preview?.content).toContain('Real editorial article body');
+    }
+  });
 });

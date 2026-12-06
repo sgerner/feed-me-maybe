@@ -129,6 +129,10 @@ async function resolveAppModeCrawl(
       typeof article.feed_css_selector === 'string'
         ? article.feed_css_selector
         : '',
+    removeSelector:
+      typeof article.feed_remove_selector === 'string'
+        ? article.feed_remove_selector
+        : '',
     useProxy: Boolean(article.feed_use_proxy),
     authUsername:
       typeof article.feed_auth_username === 'string'
@@ -159,7 +163,8 @@ async function resolveAppModeCrawl(
     return cachedOrigin;
   };
   const isForceFullWithSelector = (): boolean =>
-    Boolean(settings.cssSelector) && getOrigin() === 'full';
+    (Boolean(settings.cssSelector) || Boolean(settings.removeSelector)) &&
+    getOrigin() === 'full';
 
   const existingJobs = db
     .prepare(
@@ -185,8 +190,10 @@ async function resolveAppModeCrawl(
 
   const queuedJob = existingJobs.find((job) => job.status === 'queued');
 
-  let forceReextractUnauthenticated = false;
+  let forceReextract = false;
+  let forceOverwriteReextract = false;
   if (queuedJob) {
+    const queuedPayload = parseJobResultRecord(queuedJob.payload);
     const queuedResult = parseJobResultRecord(queuedJob.result);
     const retryAt =
       typeof queuedResult.retryAt === 'number' &&
@@ -214,12 +221,23 @@ async function resolveAppModeCrawl(
       wakePoller();
       return { crawlStatus: 'pending', upgraded: false };
     }
+    if (queuedPayload.force === true || queuedPayload.force === 1) {
+      forceReextract = true;
+    }
     if (
-      Boolean(settings.authFingerprint) &&
-      !settingsMatch &&
-      getOrigin() === 'crawled'
+      (queuedPayload.forceOverwrite === true ||
+        queuedPayload.forceOverwrite === 1) &&
+      !article.saved
     ) {
-      forceReextractUnauthenticated = true;
+      forceOverwriteReextract = true;
+    }
+    if (!settingsMatch && getOrigin() === 'crawled') {
+      if (Boolean(settings.authFingerprint) || Boolean(settings.cssSelector)) {
+        forceReextract = true;
+      }
+      if (!article.saved) {
+        forceOverwriteReextract = true;
+      }
     }
   } else {
     const latestSettled = existingJobs.find(
@@ -247,8 +265,22 @@ async function resolveAppModeCrawl(
       !(latestSettled?.status === 'completed' && latestMatchesSettings) &&
       (getOrigin() === 'crawled' ||
         Boolean(latestSettled && !latestMatchesSettings));
-    if (needsAuthenticatedReextract) {
-      forceReextractUnauthenticated = true;
+    const needsSettledSettingsReextract = Boolean(
+      latestSettled &&
+      !latestMatchesSettings &&
+      getOrigin() === 'crawled' &&
+      !article.saved &&
+      (article.feed_fetch_full_text ||
+        settings.cssSelector ||
+        settings.removeSelector),
+    );
+    if (needsSettledSettingsReextract) {
+      forceOverwriteReextract = true;
+      if (Boolean(settings.cssSelector) || needsAuthenticatedReextract) {
+        forceReextract = true;
+      }
+    } else if (needsAuthenticatedReextract) {
+      forceReextract = true;
     } else if (
       !article.feed_fetch_full_text ||
       !shouldExtractArticleFullText(article)
@@ -260,9 +292,8 @@ async function resolveAppModeCrawl(
   const outcome = await crawlAndSaveArticleFullText(articleId, {
     interactive: true,
     source: 'app_open',
-    ...(isForceFullWithSelector() || forceReextractUnauthenticated
-      ? { force: true }
-      : {}),
+    ...(isForceFullWithSelector() || forceReextract ? { force: true } : {}),
+    ...(forceOverwriteReextract ? { forceOverwrite: true } : {}),
     now,
   });
   const failedRetryable =
@@ -424,7 +455,12 @@ export const load: PageServerLoad = async ({
   }
 
   let archiveFailed = false;
-  if (effectiveMode === 'archive' && !hasStoredFullArticleText(article)) {
+  if (
+    effectiveMode === 'archive' &&
+    (!hasStoredFullArticleText(article) ||
+      (Boolean(article.feed_fetch_full_text) &&
+        shouldExtractArticleFullText(article)))
+  ) {
     const feedSecrets = inspectStoredFeedSecrets({
       auth_password:
         typeof article.feed_auth_password === 'string'
@@ -458,13 +494,21 @@ export const load: PageServerLoad = async ({
         typeof article.feed_css_selector === 'string'
           ? article.feed_css_selector.trim() || undefined
           : undefined;
+      const removeSelector =
+        typeof article.feed_remove_selector === 'string'
+          ? article.feed_remove_selector.trim() || undefined
+          : undefined;
       const archived = await fetchArchivedArticle(
         targetUrl,
         String(article.title || 'Archived Article'),
         article.feed_use_proxy && !hasStoredCredentials
           ? getConfiguredProxyBaseUrl()
           : undefined,
-        ...(cssSelector ? [cssSelector] : []),
+        ...(removeSelector
+          ? [cssSelector, removeSelector]
+          : cssSelector
+            ? [cssSelector]
+            : []),
       );
 
       if (archived && archived.content && !isGarbageContent(archived.content)) {
@@ -473,15 +517,26 @@ export const load: PageServerLoad = async ({
           archived.archiveUrl || targetUrl,
           targetUrl,
         );
+        const summaryLength = stripHtmlText(article.summary).length;
         const existingLength = Math.max(
           stripHtmlText(article.content).length,
-          stripHtmlText(article.summary).length,
+          summaryLength,
         );
         const archivedLength = stripHtmlText(sanitizedArchivedContent).length;
+        const allowSelectorArchiveReplacement = Boolean(
+          !article.saved &&
+          (cssSelector || removeSelector) &&
+          archivedLength > summaryLength &&
+          archivedLength > 0,
+        );
         article.archive_url = archived.archiveUrl;
         article.image_url = archived.imageUrl || article.image_url;
 
-        if (archivedLength >= existingLength || !existingLength) {
+        if (
+          archivedLength >= existingLength ||
+          !existingLength ||
+          allowSelectorArchiveReplacement
+        ) {
           article.title = archived.title || article.title;
           const upgradeOutcome = applyArticleContentUpgrade(params.id, {
             title: String(article.title || ''),
@@ -490,6 +545,7 @@ export const load: PageServerLoad = async ({
             archiveUrl: archived.archiveUrl,
             source: 'archive',
             allowFootnoteIdRepair: true,
+            ...(allowSelectorArchiveReplacement ? { force: true } : {}),
           });
           if (upgradeOutcome.status === 'upgraded') {
             upgradedReaderContent = true;
