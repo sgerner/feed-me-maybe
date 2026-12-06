@@ -20,14 +20,16 @@ const OMITTED_CURSOR_QUERY_KEYS = new Set([
   'cursor',
 ]);
 
-/**
- * Builds a `/api/articles` request URL advancing strictly from an opaque
- * snapshot keyset cursor without legacy offset or exclusion parameters.
- */
-export function buildArticlesStreamUrl(
-  options: BuildArticlesStreamUrlOptions,
+function buildArticlesQueryUrl(
+  options: Omit<BuildArticlesStreamUrlOptions, 'cursor'> & {
+    page?: number;
+    cursor?: string;
+  },
 ): URL {
   const url = new URL('/api/articles', options.origin);
+  if (options.page !== undefined) {
+    url.searchParams.set('page', String(options.page));
+  }
   if (options.limit !== undefined) {
     url.searchParams.set('limit', String(options.limit));
   }
@@ -40,8 +42,88 @@ export function buildArticlesStreamUrl(
       url.searchParams.set(key, String(value));
     }
   }
-  url.searchParams.set('cursor', options.cursor);
+  if (options.cursor !== undefined) {
+    url.searchParams.set('cursor', options.cursor);
+  }
   return url;
+}
+
+async function fetchArticlesBatch<T>(
+  fetcher: typeof fetch,
+  url: URL,
+  signal?: AbortSignal,
+): Promise<
+  | { ok: true; articles: T[]; nextCursor: string | null }
+  | { ok: false; status: number }
+> {
+  const response = await fetcher(
+    url.toString(),
+    signal ? { signal } : undefined,
+  );
+  if (!response.ok) {
+    return { ok: false, status: response.status };
+  }
+
+  const payload = (await response.json()) as {
+    articles?: unknown;
+    nextCursor?: unknown;
+  } | null;
+  const articles = Array.isArray(payload?.articles)
+    ? (payload.articles as T[])
+    : [];
+  const nextCursor =
+    typeof payload?.nextCursor === 'string' && payload.nextCursor.trim()
+      ? payload.nextCursor.trim()
+      : null;
+
+  return { ok: true, articles, nextCursor };
+}
+
+function collectUniqueArticles<T extends PaginatableArticle>(
+  incoming: readonly T[],
+  seen: Set<string>,
+  target: T[] = [],
+): T[] {
+  for (const article of incoming) {
+    if (seen.has(article.id)) continue;
+    seen.add(article.id);
+    target.push(article);
+  }
+  return target;
+}
+
+function resolveAdvancingCursor(
+  rawNextCursor: string | null,
+  requestCursor: string,
+): string | null {
+  return rawNextCursor && rawNextCursor !== requestCursor
+    ? rawNextCursor
+    : null;
+}
+
+function buildUnchangedPageResult<T extends PaginatableArticle>(
+  articles: readonly T[],
+  page: number,
+): FetchNextArticlesPageResult<T> {
+  return {
+    ok: true,
+    articles: [...articles],
+    appendedArticles: [],
+    page,
+    nextCursor: null,
+    hasMore: false,
+    advanced: false,
+  };
+}
+
+/**
+ * Builds a `/api/articles` request URL advancing strictly from an opaque
+ * snapshot keyset cursor without legacy offset or exclusion parameters.
+ */
+export function buildArticlesStreamUrl(
+  options: BuildArticlesStreamUrlOptions,
+): URL {
+  return buildArticlesQueryUrl(options);
 }
 
 export type FetchNextArticlesPageOptions<T extends PaginatableArticle> = {
@@ -81,82 +163,41 @@ export async function fetchNextArticlesPage<T extends PaginatableArticle>(
   let requestCursor = options.nextCursor;
   if (!requestCursor) {
     if (!options.allowPageFallback) {
-      return {
-        ok: true,
-        articles: [...options.articles],
-        appendedArticles: [],
-        page: options.page,
-        nextCursor: null,
-        hasMore: false,
-        advanced: false,
-      };
+      return buildUnchangedPageResult(options.articles, options.page);
     }
 
-    const fallbackUrl = new URL('/api/articles', options.origin);
-    fallbackUrl.searchParams.set('page', String(options.page + 1));
-    if (options.limit !== undefined) {
-      fallbackUrl.searchParams.set('limit', String(options.limit));
-    }
-    if (options.feedId) {
-      fallbackUrl.searchParams.set('feedId', options.feedId);
-    }
-    if (options.searchParams) {
-      for (const [key, value] of Object.entries(options.searchParams)) {
-        if (OMITTED_CURSOR_QUERY_KEYS.has(key)) continue;
-        fallbackUrl.searchParams.set(key, String(value));
-      }
-    }
-
-    const response = await fetcher(
-      fallbackUrl.toString(),
-      options.signal ? { signal: options.signal } : undefined,
+    const fallbackUrl = buildArticlesQueryUrl({
+      origin: options.origin,
+      page: options.page + 1,
+      limit: options.limit,
+      feedId: options.feedId,
+      searchParams: options.searchParams,
+    });
+    const batch = await fetchArticlesBatch<T>(
+      fetcher,
+      fallbackUrl,
+      options.signal,
     );
-    if (!response.ok) {
-      return { ok: false, status: response.status };
+    if (!batch.ok) {
+      return batch;
     }
 
-    const payload = (await response.json()) as {
-      articles?: unknown;
-      nextCursor?: unknown;
-    } | null;
-    const incoming = Array.isArray(payload?.articles)
-      ? (payload.articles as T[])
-      : [];
-    const rawNextCursor =
-      typeof payload?.nextCursor === 'string' && payload.nextCursor.trim()
-        ? payload.nextCursor.trim()
-        : null;
-
-    if (incoming.length === 0) {
-      return {
-        ok: true,
-        articles: [...options.articles],
-        appendedArticles: [],
-        page: options.page,
-        nextCursor: null,
-        hasMore: false,
-        advanced: false,
-      };
+    if (batch.articles.length === 0) {
+      return buildUnchangedPageResult(options.articles, options.page);
     }
 
     const seen = new Set(options.articles.map((article) => article.id));
-    const appendedArticles = incoming.filter((article) => {
-      if (seen.has(article.id)) return false;
-      seen.add(article.id);
-      return true;
-    });
+    const appendedArticles = collectUniqueArticles(batch.articles, seen);
     const pageSize = options.limit ?? 25;
-    const hasMore = rawNextCursor !== null ? true : incoming.length >= pageSize;
+    const hasMore =
+      batch.nextCursor !== null ? true : batch.articles.length >= pageSize;
 
     return {
       ok: true,
-      articles:
-        appendedArticles.length > 0
-          ? [...options.articles, ...appendedArticles]
-          : [...options.articles],
+      articles: [...options.articles, ...appendedArticles],
       appendedArticles,
       page: options.page + 1,
-      nextCursor: rawNextCursor,
+      nextCursor: batch.nextCursor,
       hasMore,
       advanced: true,
     };
@@ -174,40 +215,18 @@ export async function fetchNextArticlesPage<T extends PaginatableArticle>(
       feedId: options.feedId,
       searchParams: options.searchParams,
     });
-
-    const response = await fetcher(
-      url.toString(),
-      options.signal ? { signal: options.signal } : undefined,
-    );
-    if (!response.ok) {
-      return { ok: false, status: response.status };
+    const batch = await fetchArticlesBatch<T>(fetcher, url, options.signal);
+    if (!batch.ok) {
+      return batch;
     }
 
-    const payload = (await response.json()) as {
-      articles?: unknown;
-      nextCursor?: unknown;
-    } | null;
-    const incoming = Array.isArray(payload?.articles)
-      ? (payload.articles as T[])
-      : [];
-    const rawNextCursor =
-      typeof payload?.nextCursor === 'string' && payload.nextCursor.trim()
-        ? payload.nextCursor.trim()
-        : null;
-
-    if (incoming.length === 0) {
+    if (batch.articles.length === 0) {
       nextCursor = null;
       break;
     }
 
-    for (const article of incoming) {
-      if (seen.has(article.id)) continue;
-      seen.add(article.id);
-      appendedArticles.push(article);
-    }
-
-    nextCursor =
-      rawNextCursor && rawNextCursor !== requestCursor ? rawNextCursor : null;
+    collectUniqueArticles(batch.articles, seen, appendedArticles);
+    nextCursor = resolveAdvancingCursor(batch.nextCursor, requestCursor);
 
     if (appendedArticles.length > 0 || !nextCursor) {
       break;
@@ -216,30 +235,16 @@ export async function fetchNextArticlesPage<T extends PaginatableArticle>(
   }
 
   if (appendedArticles.length === 0 && !nextCursor) {
-    return {
-      ok: true,
-      articles: [...options.articles],
-      appendedArticles: [],
-      page: options.page,
-      nextCursor: null,
-      hasMore: false,
-      advanced: false,
-    };
+    return buildUnchangedPageResult(options.articles, options.page);
   }
-
-  const hasMore = Boolean(nextCursor);
-  const mergedArticles =
-    appendedArticles.length > 0
-      ? [...options.articles, ...appendedArticles]
-      : [...options.articles];
 
   return {
     ok: true,
-    articles: mergedArticles,
+    articles: [...options.articles, ...appendedArticles],
     appendedArticles,
     page: options.page + (appendedArticles.length > 0 ? 1 : 0),
     nextCursor,
-    hasMore,
+    hasMore: Boolean(nextCursor),
     advanced: appendedArticles.length > 0,
   };
 }
@@ -298,48 +303,31 @@ export async function restoreArticlesThroughPage<T extends PaginatableArticle>(
     });
 
     try {
-      const signal = options.createSignal?.();
-      const response = await fetcher(
-        url.toString(),
-        signal ? { signal } : undefined,
+      const batch = await fetchArticlesBatch<T>(
+        fetcher,
+        url,
+        options.createSignal?.(),
       );
-      if (!response.ok) {
+      if (!batch.ok) {
         break;
       }
 
-      const payload = (await response.json()) as {
-        articles?: unknown;
-        nextCursor?: unknown;
-      } | null;
-      const incoming = Array.isArray(payload?.articles)
-        ? (payload.articles as T[])
-        : [];
-      const rawNextCursor =
-        typeof payload?.nextCursor === 'string' && payload.nextCursor.trim()
-          ? payload.nextCursor.trim()
-          : null;
-
-      if (incoming.length === 0) {
+      if (batch.articles.length === 0) {
         currentCursor = null;
         currentHasMore = false;
         break;
       }
 
-      const appended = incoming.filter((article) => {
-        if (seen.has(article.id)) return false;
-        seen.add(article.id);
-        return true;
-      });
+      const appended = collectUniqueArticles(batch.articles, seen);
       if (appended.length > 0) {
         currentArticles = [...currentArticles, ...appended];
       }
 
       currentPage = Math.min(
         options.targetPage,
-        currentPage + Math.max(1, Math.ceil(incoming.length / pageSize)),
+        currentPage + Math.max(1, Math.ceil(batch.articles.length / pageSize)),
       );
-      currentCursor =
-        rawNextCursor && rawNextCursor !== requestCursor ? rawNextCursor : null;
+      currentCursor = resolveAdvancingCursor(batch.nextCursor, requestCursor);
       currentHasMore = Boolean(currentCursor);
 
       if (!currentCursor) {
