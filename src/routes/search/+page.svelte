@@ -350,7 +350,12 @@
     const handleFeedStateSync = (event: Event) => {
       const detail = (event as CustomEvent<FeedStateSyncEventDetail>).detail;
       if (!detail || detail.phase !== 'apply') return;
-      if (detail.mutation.type !== 'rename_category') return;
+      if (
+        detail.mutation.type !== 'rename_category' &&
+        detail.mutation.type !== 'clear_category'
+      ) {
+        return;
+      }
       savedSearches = sortSavedSearches(
         applyFeedStateMutationToSearches(savedSearches, detail.mutation),
       );
