@@ -812,10 +812,13 @@ describe('/articles/[id]/+page.server load', () => {
       'https://archive.ph/paywall-snap-1',
     );
 
-    // 3. Simulate 30-day operational job pruning: non-paywalled upgraded article still skips archive probes
+    // 3. 30-day operational job pruning retains the latest verified archive job, so archive probes stay skipped
+    const { pruneOperationalHistory } = await import('#lib/server/logging.ts');
     db.prepare(
-      `DELETE FROM jobs WHERE type = 'article_crawl' AND status = 'completed'`,
-    ).run();
+      `UPDATE jobs SET completed_at = ?, created_at = ?
+       WHERE type = 'article_crawl' AND status = 'completed'`,
+    ).run(now - 40 * 24 * 60 * 60 * 1000, now - 40 * 24 * 60 * 60 * 1000);
+    pruneOperationalHistory(now);
     const afterPruneLoad = (await load({
       params: { id: 'art-crawled-paywall' },
       locals: { sessionId: 'sess-1' },

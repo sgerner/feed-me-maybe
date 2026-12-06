@@ -16,7 +16,6 @@ import {
   findVerifiedArchiveCrawl,
   hasArticleBodyOriginColumn,
   hasNonEmptyArticleBody,
-  hasNonPaywalledFullArticleText,
   isLikelyTruncatedOrPaywalledArticleBody,
   readReaderVisibleAiSummary,
   readSchemaTolerantFeedPublisherAuth,
@@ -316,9 +315,7 @@ async function resolveAppModeCrawl(
   const outcome = await crawlAndSaveArticleFullText(articleId, {
     interactive: true,
     source: 'app_open',
-    ...(inheritForce ||
-    isForceFullWithSelector() ||
-    forceReextract
+    ...(inheritForce || isForceFullWithSelector() || forceReextract
       ? { force: true }
       : {}),
     ...(inheritForceOverwrite || forceOverwriteReextract
@@ -493,8 +490,7 @@ export const load: PageServerLoad = async ({
       article.archive_url = verifiedArchive.archiveUrl;
     }
 
-    const shouldSkipArchiveFetch =
-      Boolean(verifiedArchive) || hasNonPaywalledFullArticleText(article);
+    const shouldSkipArchiveFetch = Boolean(verifiedArchive);
 
     if (!shouldSkipArchiveFetch) {
       const targetUrl =
