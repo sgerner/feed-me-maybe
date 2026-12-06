@@ -288,6 +288,8 @@
   let lightboxOpen = $state(false);
   let lightboxIndex = $state(0);
   let mediaPictureSources = $state<Record<number, string>>({});
+  let inlineImageFallbacks = $state<Record<number, string>>({});
+  let failedLightboxPrimary = $state<Record<number, string>>({});
   let articleTitleEl = $state<HTMLHeadingElement | null>(null);
   let articleContentEl = $state<HTMLDivElement | null>(null);
   let readerAuthorEl = $state<HTMLSpanElement | null>(null);
@@ -906,7 +908,9 @@
       lightboxOpen = false;
       lightboxIndex = 0;
       mediaPictureSources = {};
-      resetLightboxSwipeState();
+      inlineImageFallbacks = {};
+      failedLightboxPrimary = {};
+      resetLightboxSwipeState(true);
       lightboxSuppressClickUntil = 0;
       speechCompletedNaturally = false;
       speechCompletedScrollTop = null;
@@ -966,17 +970,56 @@
       content: activeBodyContent,
     }),
   );
-  const articleImages = $derived(
+  const extractedArticleImages = $derived(
     extractArticleImages({
       articleUrl: primaryExternalHref,
       heroUrl: showHero ? heroImageUrl : null,
       content: activeBodyContent,
     }),
   );
+  const articleImages = $derived(
+    extractedArticleImages.map((item, index) => {
+      const domFallback = inlineImageFallbacks[index];
+      const primarySrc = mediaPictureSources[index] || item.src;
+      if (domFallback && domFallback !== primarySrc) {
+        return item.fallbackSrc === domFallback
+          ? item
+          : { ...item, fallbackSrc: domFallback };
+      }
+      return item;
+    }),
+  );
+
+  function getLightboxPrimarySrc(image: ArticleImage, index: number): string {
+    return mediaPictureSources[index] || image.src;
+  }
+
+  function resolveLightboxImageSrc(image: ArticleImage, index: number): string {
+    const primary = getLightboxPrimarySrc(image, index);
+    const fallback =
+      image.fallbackSrc && image.fallbackSrc !== primary
+        ? image.fallbackSrc
+        : undefined;
+    if (fallback && failedLightboxPrimary[index] === primary) {
+      return fallback;
+    }
+    return primary;
+  }
+
+  function handleLightboxImageError(index: number): void {
+    const image = articleImages[index];
+    if (!image) return;
+    const primary = getLightboxPrimarySrc(image, index);
+    const fallback = image.fallbackSrc;
+    if (!fallback || fallback === primary) return;
+    if (failedLightboxPrimary[index] === primary) return;
+    failedLightboxPrimary = { ...failedLightboxPrimary, [index]: primary };
+  }
+
   const activeLightboxImage = $derived(articleImages[lightboxIndex] ?? null);
   const activeLightboxSrc = $derived(
     activeLightboxImage
-      ? mediaPictureSources[lightboxIndex] || activeLightboxImage.src
+      ? resolveLightboxImageSrc(activeLightboxImage, lightboxIndex)
       : '',
   );
   const activeLightboxCaption = $derived(
@@ -2239,6 +2282,35 @@
     );
   }
 
+  function syncInlineImageFallback(
+    index: number,
+    image: HTMLImageElement | null,
+    fromLoadEvent = false,
+  ): void {
+    if (index < 0 || !image) return;
+    if (
+      !fromLoadEvent &&
+      image.complete === true &&
+      typeof image.naturalWidth === 'number' &&
+      image.naturalWidth === 0
+    ) {
+      return;
+    }
+    const rawCurrent =
+      image.currentSrc ||
+      (fromLoadEvent ? (image.getAttribute('src') ?? '') : '');
+    if (!rawCurrent) return;
+    const normalized = normalizeArticleImageUrl(
+      rawCurrent,
+      primaryExternalHref,
+    );
+    if (!normalized) return;
+    const prev = untrack(() => inlineImageFallbacks);
+    if (prev[index] !== normalized) {
+      inlineImageFallbacks = { ...prev, [index]: normalized };
+    }
+  }
+
   function syncMediaPictureSource(
     index: number,
     image: HTMLImageElement | null,
@@ -2253,7 +2325,7 @@
         anchor.getAttribute('href') ?? '',
         primaryExternalHref,
       );
-      const slide = untrack(() => articleImages[index]);
+      const slide = untrack(() => extractedArticleImages[index]);
       if (href && slide && slide.src === href && !slide.linkHref) {
         const pictureUrls = [
           image.currentSrc,
@@ -2287,14 +2359,18 @@
 
   $effect(() => {
     const content = articleContentEl;
-    const images = articleImages;
+    const images = extractedArticleImages;
     // Rebuild controls when Svelte replaces the rendered article HTML.
     if (!content || !renderedArticleContent) {
       mediaPictureSources = {};
+      inlineImageFallbacks = {};
+      failedLightboxPrimary = {};
       return;
     }
 
     mediaPictureSources = {};
+    inlineImageFallbacks = {};
+    failedLightboxPrimary = {};
     const cleanups: (() => void)[] = [];
     const buttons: HTMLButtonElement[] = [];
 
@@ -2305,6 +2381,13 @@
         image,
         anchor?.getAttribute('href'),
       );
+      if (index >= 0) {
+        syncInlineImageFallback(index, image, false);
+        const onLoadFallback = () =>
+          syncInlineImageFallback(index, image, true);
+        image.addEventListener('load', onLoadFallback);
+        cleanups.push(() => image.removeEventListener('load', onLoadFallback));
+      }
       const picture = image.closest('picture');
       if (index >= 0 && picture?.querySelector('source[media]')) {
         const sync = () => syncMediaPictureSource(index, image, anchor);
@@ -2327,6 +2410,7 @@
           : `Enlarge article image ${index + 1}`,
       );
       button.onclick = () => {
+        syncInlineImageFallback(index, image, false);
         syncMediaPictureSource(index, image, null);
         openLightbox(index, button);
       };
@@ -2336,7 +2420,7 @@
     }
 
     const onResize = () => {
-      for (const image of content.querySelectorAll('picture img')) {
+      for (const image of content.querySelectorAll('img')) {
         if (!(image instanceof HTMLImageElement)) continue;
         const anchor = image.closest<HTMLAnchorElement>('a[href]');
         const index = findArticleImageIndex(
@@ -2344,7 +2428,10 @@
           image,
           anchor?.getAttribute('href'),
         );
-        syncMediaPictureSource(index, image, anchor);
+        syncInlineImageFallback(index, image, false);
+        if (image.closest('picture')) {
+          syncMediaPictureSource(index, image, anchor);
+        }
       }
     };
     window.addEventListener('resize', onResize, { passive: true });
@@ -2864,6 +2951,7 @@
         );
         if (index >= 0) {
           event.preventDefault();
+          syncInlineImageFallback(index, image, false);
           syncMediaPictureSource(index, image, anchor);
           openLightbox(index, anchor);
           return;
@@ -2896,19 +2984,23 @@
   let lightboxSwipeStartY: number | null = null;
   let lightboxSwipePointerId: number | null = null;
   let lightboxSwipeMoved = false;
-  let lightboxTouchActive = false;
+  let lightboxActivePointerIds: number[] = [];
+  let lightboxMultiPointerLocked = false;
   let lightboxSuppressClickUntil = 0;
   const LIGHTBOX_SWIPE_THRESHOLD = 48;
   const LIGHTBOX_SWIPE_MAX_VERTICAL_DRIFT = 96;
   const LIGHTBOX_KEEP_OPEN_SELECTOR =
     'img, button, a, [role="status"], [data-lightbox-keep-open]';
 
-  function resetLightboxSwipeState() {
+  function resetLightboxSwipeState(clearPointers = false) {
     lightboxSwipeStartX = null;
     lightboxSwipeStartY = null;
     lightboxSwipePointerId = null;
     lightboxSwipeMoved = false;
-    lightboxTouchActive = false;
+    if (clearPointers) {
+      lightboxActivePointerIds = [];
+      lightboxMultiPointerLocked = false;
+    }
   }
 
   function finishLightboxSwipeGesture(endX: number, endY: number) {
@@ -2926,6 +3018,13 @@
     }
 
     if (
+      typeof window !== 'undefined' &&
+      (window.visualViewport?.scale ?? 1) > 1.02
+    ) {
+      return;
+    }
+
+    if (
       articleImages.length > 1 &&
       Math.abs(dx) >= LIGHTBOX_SWIPE_THRESHOLD &&
       Math.abs(dy) <= LIGHTBOX_SWIPE_MAX_VERTICAL_DRIFT &&
@@ -2935,9 +3034,35 @@
     }
   }
 
+  function removeLightboxActivePointer(pointerId: number) {
+    lightboxActivePointerIds = lightboxActivePointerIds.filter(
+      (id) => id !== pointerId,
+    );
+    if (lightboxActivePointerIds.length === 0) {
+      lightboxMultiPointerLocked = false;
+    }
+  }
+
   function handleLightboxPointerDown(event: PointerEvent) {
+    if (event.pointerType !== 'mouse') {
+      if (!lightboxActivePointerIds.includes(event.pointerId)) {
+        lightboxActivePointerIds.push(event.pointerId);
+      }
+    }
+    if (!event.isPrimary || lightboxActivePointerIds.length > 1) {
+      if (
+        lightboxSwipeMoved ||
+        lightboxSwipePointerId !== null ||
+        lightboxActivePointerIds.length > 1
+      ) {
+        lightboxSuppressClickUntil = Date.now() + 400;
+      }
+      lightboxMultiPointerLocked = true;
+      resetLightboxSwipeState();
+      return;
+    }
     if (
-      !event.isPrimary ||
+      lightboxMultiPointerLocked ||
       (event.pointerType === 'mouse' && event.button !== 0) ||
       (event.target instanceof Element && Boolean(event.target.closest('a')))
     ) {
@@ -2947,10 +3072,17 @@
     lightboxSwipeStartY = event.clientY;
     lightboxSwipePointerId = event.pointerId;
     lightboxSwipeMoved = false;
-    lightboxTouchActive = false;
   }
 
   function handleLightboxPointerMove(event: PointerEvent) {
+    if (!event.isPrimary || lightboxMultiPointerLocked) {
+      if (!event.isPrimary && lightboxSwipePointerId !== null) {
+        lightboxMultiPointerLocked = true;
+        lightboxSuppressClickUntil = Date.now() + 400;
+        resetLightboxSwipeState();
+      }
+      return;
+    }
     if (
       event.pointerId !== lightboxSwipePointerId ||
       lightboxSwipeStartX === null ||
@@ -2966,64 +3098,19 @@
   }
 
   function handleLightboxPointerUp(event: PointerEvent) {
-    if (event.pointerId !== lightboxSwipePointerId) return;
+    const trackedPointerId = lightboxSwipePointerId;
+    const locked = lightboxMultiPointerLocked;
+    removeLightboxActivePointer(event.pointerId);
+    if (locked || event.pointerId !== trackedPointerId) return;
     finishLightboxSwipeGesture(event.clientX, event.clientY);
   }
 
-  function handleLightboxPointerCancel() {
+  function handleLightboxPointerCancel(event: PointerEvent) {
     if (lightboxSwipeMoved) {
       lightboxSuppressClickUntil = Date.now() + 400;
     }
+    removeLightboxActivePointer(event.pointerId);
     resetLightboxSwipeState();
-  }
-
-  function handleLightboxTouchStart(event: TouchEvent) {
-    if (lightboxSwipePointerId !== null || event.touches.length !== 1) return;
-    if (event.target instanceof Element && Boolean(event.target.closest('a'))) {
-      return;
-    }
-    const touch = event.touches[0];
-    if (!touch) return;
-    lightboxSwipeStartX = touch.clientX;
-    lightboxSwipeStartY = touch.clientY;
-    lightboxSwipeMoved = false;
-    lightboxTouchActive = true;
-  }
-
-  function handleLightboxTouchMove(event: TouchEvent) {
-    if (
-      !lightboxTouchActive ||
-      lightboxSwipeStartX === null ||
-      lightboxSwipeStartY === null
-    ) {
-      return;
-    }
-    if (event.touches.length !== 1) {
-      lightboxSwipeMoved = true;
-      resetLightboxSwipeState();
-      lightboxSuppressClickUntil = Date.now() + 400;
-      return;
-    }
-    const touch = event.touches[0];
-    if (!touch) return;
-    if (
-      Math.hypot(
-        touch.clientX - lightboxSwipeStartX,
-        touch.clientY - lightboxSwipeStartY,
-      ) > 10
-    ) {
-      lightboxSwipeMoved = true;
-    }
-  }
-
-  function handleLightboxTouchEnd(event: TouchEvent) {
-    if (!lightboxTouchActive) return;
-    const touch = event.changedTouches[0];
-    if (!touch) {
-      resetLightboxSwipeState();
-      return;
-    }
-    finishLightboxSwipeGesture(touch.clientX, touch.clientY);
   }
 
   $effect(() => {
@@ -3067,7 +3154,10 @@
 
   function openLightbox(index: number, trigger: HTMLElement) {
     if (!articleImages.length) return;
-    resetLightboxSwipeState();
+    resetLightboxSwipeState(true);
+    if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+      failedLightboxPrimary = {};
+    }
     lightboxSuppressClickUntil = 0;
     lightboxIndex = Math.max(0, Math.min(index, articleImages.length - 1));
     lightboxPreviouslyFocused = trigger;
@@ -3075,7 +3165,7 @@
   }
 
   function closeLightbox() {
-    resetLightboxSwipeState();
+    resetLightboxSwipeState(true);
     lightboxSuppressClickUntil = 0;
     lightboxOpen = false;
   }
@@ -4738,15 +4828,11 @@
           class="relative flex min-h-0 flex-1 select-none items-center justify-center px-3 pb-3 md:px-6 md:pb-6"
           role="group"
           aria-label="Image stage"
-          style:touch-action="pinch-zoom"
+          style:touch-action="pan-x pan-y pinch-zoom"
           onpointerdown={handleLightboxPointerDown}
           onpointermove={handleLightboxPointerMove}
           onpointerup={handleLightboxPointerUp}
           onpointercancel={handleLightboxPointerCancel}
-          ontouchstart={handleLightboxTouchStart}
-          ontouchmove={handleLightboxTouchMove}
-          ontouchend={handleLightboxTouchEnd}
-          ontouchcancel={handleLightboxPointerCancel}
         >
           {#if articleImages.length > 1}
             <button
@@ -4782,6 +4868,7 @@
               class="max-h-full max-w-full select-none object-contain"
               draggable="false"
               decoding="async"
+              onerror={() => handleLightboxImageError(lightboxIndex)}
             />
           </div>
 
@@ -4871,12 +4958,13 @@
                     aria-pressed={index === lightboxIndex}
                   >
                     <img
-                      src={mediaPictureSources[index] || image.src}
+                      src={resolveLightboxImageSrc(image, index)}
                       alt=""
                       class="h-full w-full object-cover"
                       draggable="false"
                       loading="lazy"
                       decoding="async"
+                      onerror={() => handleLightboxImageError(index)}
                     />
                   </button>
                 {/each}
