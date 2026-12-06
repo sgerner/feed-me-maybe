@@ -30,7 +30,8 @@ import {
   truncateSummary,
 } from '#lib/server/normalization.ts';
 import { refreshCombinedScore } from '#lib/server/scoring.ts';
-import { dispatchWebhookEvent } from '#lib/server/webhooks.ts';
+import * as webhooksMod from '#lib/server/webhooks.ts';
+import type { WebhookEvent } from '#lib/server/webhooks.ts';
 import {
   buildArticleWebhookPayloadsBatch,
   type ArticleWebhookPayload,
@@ -2847,19 +2848,50 @@ export function commitFetchedFeedResult(options: {
       .prepare('SELECT enabled FROM feeds WHERE id = ?')
       .get(feedId) as { enabled: number | null } | undefined;
     if (postCommitFeed?.enabled) {
-      for (const { articleId, payload: webhookPayload } of webhookDispatches) {
-        void dispatchWebhookEvent({
-          type: 'article.ingested',
-          timestamp: commitTimestamp,
-          payload: webhookPayload,
-          idempotencyKey: `article.ingested:${articleId}`,
-        }).catch((error) => {
-          recordAppError({
-            source: 'feed.ingester.webhook',
-            error,
-            details: { feedId, articleId },
+      if (webhookDispatches.length > 0) {
+        if (
+          'dispatchWebhookEventsBatch' in webhooksMod &&
+          typeof webhooksMod.dispatchWebhookEventsBatch === 'function'
+        ) {
+          const events: WebhookEvent[] = webhookDispatches.map(
+            ({ articleId, payload: webhookPayload }) => ({
+              type: 'article.ingested',
+              timestamp: commitTimestamp,
+              payload: webhookPayload,
+              idempotencyKey: `article.ingested:${articleId}`,
+            }),
+          );
+          void webhooksMod.dispatchWebhookEventsBatch(events).catch((error) => {
+            recordAppError({
+              source: 'feed.ingester.webhook',
+              error,
+              details: {
+                feedId,
+                articleIds: webhookDispatches.map((d) => d.articleId),
+              },
+            });
           });
-        });
+        } else {
+          for (const {
+            articleId,
+            payload: webhookPayload,
+          } of webhookDispatches) {
+            void webhooksMod
+              .dispatchWebhookEvent({
+                type: 'article.ingested',
+                timestamp: commitTimestamp,
+                payload: webhookPayload,
+                idempotencyKey: `article.ingested:${articleId}`,
+              })
+              .catch((error) => {
+                recordAppError({
+                  source: 'feed.ingester.webhook',
+                  error,
+                  details: { feedId, articleId },
+                });
+              });
+          }
+        }
       }
 
       if (articlesNew > 0) {

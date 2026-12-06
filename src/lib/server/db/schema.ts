@@ -336,6 +336,8 @@ export const jobs = sqliteTable(
   (table) => {
     const jobArticleIdExpr = sql`CASE WHEN json_valid(${table.payload}) = 1 THEN ${table.payload} ->> '$.articleId' END`;
     const jobFeedIdExpr = sql`CASE WHEN json_valid(${table.payload}) = 1 THEN ${table.payload} ->> '$.feedId' END`;
+    const jobDeliveryIdExpr = sql`CASE WHEN json_valid(${table.payload}) = 1 THEN ${table.payload} ->> '$.deliveryId' END`;
+    const jobWebhookIdExpr = sql`CASE WHEN json_valid(${table.payload}) = 1 THEN ${table.payload} ->> '$.webhookId' END`;
     return [
       index('idx_jobs_status').on(table.status, table.scheduledAt),
       index('idx_jobs_jev_article_id')
@@ -354,6 +356,12 @@ export const jobs = sqliteTable(
         .where(sql`${table.status} IN ('queued', 'processing')`),
       index('idx_jobs_active_feed_lookup')
         .on(table.type, jobFeedIdExpr, table.status, table.createdAt)
+        .where(sql`${table.status} IN ('queued', 'processing')`),
+      index('idx_jobs_active_delivery_lookup')
+        .on(table.type, jobDeliveryIdExpr, table.status, table.createdAt)
+        .where(sql`${table.status} IN ('queued', 'processing')`),
+      index('idx_jobs_active_webhook_lookup')
+        .on(table.type, jobWebhookIdExpr, table.status, table.createdAt)
         .where(sql`${table.status} IN ('queued', 'processing')`),
       index('idx_jobs_queue_claim')
         .on(table.status, table.scheduledAt, table.createdAt)
@@ -523,6 +531,16 @@ export const webhookDeliveries = sqliteTable(
       table.webhookId,
       sql`${table.createdAt} DESC`,
     ),
+    index('idx_webhook_deliveries_webhook_activity').on(
+      table.webhookId,
+      sql`${table.updatedAt} DESC`,
+      sql`${table.createdAt} DESC`,
+    ),
+    index('idx_webhook_deliveries_webhook_status_updated').on(
+      table.webhookId,
+      table.status,
+      sql`${table.updatedAt} DESC`,
+    ),
     index('idx_webhook_deliveries_completed').on(table.completedAt),
   ],
 );
@@ -539,5 +557,11 @@ export const appErrorLogs = sqliteTable(
     stack: text('stack').default(''),
     createdAt: integer('created_at', { mode: 'timestamp' }).notNull(),
   },
-  (table) => [index('idx_app_error_logs_created').on(table.createdAt)],
+  (table) => [
+    index('idx_app_error_logs_created').on(table.createdAt),
+    index('idx_app_error_logs_source_created').on(
+      table.source,
+      sql`${table.createdAt} DESC`,
+    ),
+  ],
 );
