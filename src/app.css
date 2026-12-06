@@ -617,6 +617,111 @@ mark {
   transform: rotate(180deg);
 }
 
+.nav-folder-group {
+  display: flex;
+  flex-direction: column;
+  gap: 0.125rem;
+}
+
+.nav-folder-row {
+  display: flex;
+  align-items: center;
+  gap: 0.125rem;
+}
+
+.nav-folder-toggle {
+  display: inline-flex;
+  min-height: 2.25rem;
+  min-width: 1.75rem;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 2px;
+  background: transparent;
+  padding: 0;
+  color: var(--color-surface-300);
+  cursor: pointer;
+  transition:
+    background-color var(--fmm-duration-fast) ease-out,
+    color var(--fmm-duration-fast) ease-out;
+}
+
+.nav-folder-toggle:hover {
+  background: color-mix(in oklch, var(--color-surface-100) 6%, transparent);
+  color: var(--color-surface-50);
+}
+
+.nav-folder-link {
+  min-width: 0;
+  flex: 1 1 auto;
+  min-height: 2.25rem;
+  padding-inline: 0.5rem 0.75rem;
+}
+
+.nav-folder-children {
+  display: flex;
+  flex-direction: column;
+  gap: 0.125rem;
+}
+
+.nav-folder-pills {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.125rem 0.25rem 0.25rem 2rem;
+}
+
+.nav-folder-pill {
+  display: inline-flex;
+  min-height: 1.5rem;
+  align-items: center;
+  border-radius: 999px;
+  padding: 0.125rem 0.45rem;
+  background: color-mix(in oklch, var(--color-surface-100) 5%, transparent);
+  color: var(--color-surface-300);
+  font-size: 0.6875rem;
+  font-weight: 600;
+  white-space: nowrap;
+  text-decoration: none;
+  transition:
+    background-color var(--fmm-duration-fast) ease-out,
+    color var(--fmm-duration-fast) ease-out;
+}
+
+.nav-folder-pill:hover {
+  background: color-mix(in oklch, var(--color-surface-100) 10%, transparent);
+  color: var(--color-surface-100);
+}
+
+.nav-folder-pill-active {
+  background: color-mix(in oklch, var(--color-primary-500) 20%, transparent);
+  color: var(--color-primary-300);
+  box-shadow: inset 0 0 0 1px
+    color-mix(in oklch, var(--color-primary-400) 40%, transparent);
+}
+
+.nav-item-indented {
+  padding-left: 2rem;
+}
+
+@media (max-width: 767px) {
+  .nav-folder-toggle,
+  .nav-folder-link {
+    min-height: 2.75rem;
+  }
+
+  .nav-folder-toggle {
+    min-width: 2.25rem;
+  }
+
+  .nav-folder-pill {
+    min-height: 2rem;
+    padding-inline: 0.75rem;
+  }
+}
+
 .nav-icon-button {
   display: inline-flex;
   min-height: 2.75rem;
