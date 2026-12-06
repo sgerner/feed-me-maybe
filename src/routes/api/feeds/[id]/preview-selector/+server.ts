@@ -2,8 +2,8 @@ import type { RequestHandler } from './$types';
 import { redactSecrets } from '#lib/server/ai/redact.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
+  parseCssSelectorFields,
   previewPublisherArticle,
-  validateCssSelector,
 } from '#lib/server/archive.ts';
 import { readSchemaTolerantFeedPublisherAuth } from '#lib/server/feed/article-crawl.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
@@ -16,6 +16,29 @@ type PreviewArticleRow = {
   url: string;
   external_url: string | null;
 };
+
+const UNOWNED_PREVIEW_URL_RESPONSE = {
+  error: 'Preview URL must belong to a stored article of this feed',
+  field: 'url',
+} as const;
+
+function parseRawPreviewUrl(
+  rawUrl: unknown,
+): { valid: true; url: string | null } | { valid: false; response: Response } {
+  if (rawUrl === undefined || rawUrl === null || rawUrl === '') {
+    return { valid: true, url: null };
+  }
+  if (typeof rawUrl !== 'string') {
+    return {
+      valid: false,
+      response: Response.json(
+        { error: 'url must be a string', field: 'url' },
+        { status: 400 },
+      ),
+    };
+  }
+  return { valid: true, url: rawUrl.trim() };
+}
 
 export const POST: RequestHandler = async ({ params, request, locals }) => {
   if (!locals.sessionId) {
@@ -44,50 +67,17 @@ export const POST: RequestHandler = async ({ params, request, locals }) => {
     return Response.json({ error: 'Feed not found' }, { status: 404 });
   }
 
-  let cssSelector = (feed.css_selector ?? '').trim();
-  if (body.css_selector !== undefined) {
-    if (body.css_selector !== null && typeof body.css_selector !== 'string') {
-      return Response.json(
-        {
-          error: 'css_selector must be a string or null',
-          field: 'css_selector',
-        },
-        { status: 400 },
-      );
-    }
-    const validation = validateCssSelector(body.css_selector ?? '');
-    if (!validation.valid) {
-      return Response.json(
-        { error: validation.error, field: 'css_selector' },
-        { status: 400 },
-      );
-    }
-    cssSelector = validation.normalized;
+  const selectorFields = parseCssSelectorFields(body, {
+    cssSelector: (feed.css_selector ?? '').trim(),
+    removeSelector: (feed.remove_selector ?? '').trim(),
+  });
+  if (!selectorFields.valid) {
+    return Response.json(
+      { error: selectorFields.error, field: selectorFields.field },
+      { status: 400 },
+    );
   }
-
-  let removeSelector = (feed.remove_selector ?? '').trim();
-  if (body.remove_selector !== undefined) {
-    if (
-      body.remove_selector !== null &&
-      typeof body.remove_selector !== 'string'
-    ) {
-      return Response.json(
-        {
-          error: 'remove_selector must be a string or null',
-          field: 'remove_selector',
-        },
-        { status: 400 },
-      );
-    }
-    const validation = validateCssSelector(body.remove_selector ?? '');
-    if (!validation.valid) {
-      return Response.json(
-        { error: validation.error, field: 'remove_selector' },
-        { status: 400 },
-      );
-    }
-    removeSelector = validation.normalized;
-  }
+  const { cssSelector, removeSelector } = selectorFields;
 
   let useProxy = Boolean(feed.use_proxy);
   if (body.use_proxy !== undefined) {
@@ -126,83 +116,67 @@ export const POST: RequestHandler = async ({ params, request, locals }) => {
         { status: 404 },
       );
     }
-    if (rawUrl !== undefined && rawUrl !== null && rawUrl !== '') {
-      if (typeof rawUrl !== 'string') {
-        return Response.json(
-          { error: 'url must be a string', field: 'url' },
-          { status: 400 },
-        );
-      }
-      const trimmedUrl = rawUrl.trim();
-      if (
-        trimmedUrl !== article.url &&
-        trimmedUrl !== (article.external_url || '').trim()
-      ) {
-        return Response.json(
-          {
-            error: 'Preview URL must belong to a stored article of this feed',
-            field: 'url',
-          },
-          { status: 400 },
-        );
-      }
+    const parsedUrl = parseRawPreviewUrl(rawUrl);
+    if (!parsedUrl.valid) {
+      return parsedUrl.response;
     }
-  } else if (rawUrl !== undefined && rawUrl !== null && rawUrl !== '') {
-    if (typeof rawUrl !== 'string') {
-      return Response.json(
-        { error: 'url must be a string', field: 'url' },
-        { status: 400 },
-      );
-    }
-    const trimmedUrl = rawUrl.trim();
-    article = db
-      .prepare(
-        `
-          SELECT id, title, url, external_url
-          FROM articles
-          WHERE feed_id = ?
-            AND (url = ? OR external_url = ?)
-          ORDER BY COALESCE(published_at, fetched_at) DESC, fetched_at DESC
-          LIMIT 1
-        `,
-      )
-      .get(params.id, trimmedUrl, trimmedUrl) as PreviewArticleRow | undefined;
-    if (!article) {
-      return Response.json(
-        {
-          error: 'Preview URL must belong to a stored article of this feed',
-          field: 'url',
-        },
-        { status: 400 },
-      );
+    if (
+      parsedUrl.url !== null &&
+      parsedUrl.url !== article.url &&
+      parsedUrl.url !== (article.external_url || '').trim()
+    ) {
+      return Response.json(UNOWNED_PREVIEW_URL_RESPONSE, { status: 400 });
     }
   } else {
-    article = db
-      .prepare(
-        `
-          SELECT id, title, url, external_url
-          FROM articles
-          WHERE feed_id = ?
-          ORDER BY CASE
-                     WHEN COALESCE(hidden, 0) = 0
-                       AND COALESCE(rejected, 0) = 0
-                       AND COALESCE(thumbs_down, 0) = 0
-                       AND cleared_at IS NULL
-                     THEN 0
-                     ELSE 1
-                   END ASC,
-                   COALESCE(published_at, fetched_at) DESC,
-                   fetched_at DESC,
-                   id DESC
-          LIMIT 1
-        `,
-      )
-      .get(params.id) as PreviewArticleRow | undefined;
-    if (!article) {
-      return Response.json(
-        { error: 'This feed has no stored articles to preview yet.' },
-        { status: 422 },
-      );
+    const parsedUrl = parseRawPreviewUrl(rawUrl);
+    if (!parsedUrl.valid) {
+      return parsedUrl.response;
+    }
+    if (parsedUrl.url !== null) {
+      article = db
+        .prepare(
+          `
+            SELECT id, title, url, external_url
+            FROM articles
+            WHERE feed_id = ?
+              AND (url = ? OR external_url = ?)
+            ORDER BY COALESCE(published_at, fetched_at) DESC, fetched_at DESC
+            LIMIT 1
+          `,
+        )
+        .get(params.id, parsedUrl.url, parsedUrl.url) as
+        PreviewArticleRow | undefined;
+      if (!article) {
+        return Response.json(UNOWNED_PREVIEW_URL_RESPONSE, { status: 400 });
+      }
+    } else {
+      article = db
+        .prepare(
+          `
+            SELECT id, title, url, external_url
+            FROM articles
+            WHERE feed_id = ?
+            ORDER BY CASE
+                       WHEN COALESCE(hidden, 0) = 0
+                         AND COALESCE(rejected, 0) = 0
+                         AND COALESCE(thumbs_down, 0) = 0
+                         AND cleared_at IS NULL
+                       THEN 0
+                       ELSE 1
+                     END ASC,
+                     COALESCE(published_at, fetched_at) DESC,
+                     fetched_at DESC,
+                     id DESC
+            LIMIT 1
+          `,
+        )
+        .get(params.id) as PreviewArticleRow | undefined;
+      if (!article) {
+        return Response.json(
+          { error: 'This feed has no stored articles to preview yet.' },
+          { status: 422 },
+        );
+      }
     }
   }
 

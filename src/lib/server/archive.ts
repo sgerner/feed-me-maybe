@@ -1423,6 +1423,63 @@ export function validateCssSelector(
   return syntaxResult;
 }
 
+export type CssSelectorFieldName = 'css_selector' | 'remove_selector';
+
+export type ParsedCssSelectorFields =
+  | {
+      valid: true;
+      cssSelector: string;
+      cssSelectorProvided: boolean;
+      removeSelector: string;
+      removeSelectorProvided: boolean;
+    }
+  | { valid: false; error: string; field: CssSelectorFieldName };
+
+export function parseCssSelectorFields(
+  body: Record<string, unknown>,
+  defaults: { cssSelector?: string; removeSelector?: string } = {},
+): ParsedCssSelectorFields {
+  let cssSelector = defaults.cssSelector ?? '';
+  let cssSelectorProvided = false;
+  let removeSelector = defaults.removeSelector ?? '';
+  let removeSelectorProvided = false;
+
+  for (const field of ['css_selector', 'remove_selector'] as const) {
+    const raw = body[field];
+    if (raw === undefined) continue;
+    if (raw !== null && typeof raw !== 'string') {
+      return {
+        valid: false,
+        error: `${field} must be a string or null`,
+        field,
+      };
+    }
+    const validation = validateCssSelector(raw ?? '');
+    if (!validation.valid) {
+      return {
+        valid: false,
+        error: validation.error,
+        field,
+      };
+    }
+    if (field === 'css_selector') {
+      cssSelector = validation.normalized;
+      cssSelectorProvided = true;
+    } else {
+      removeSelector = validation.normalized;
+      removeSelectorProvided = true;
+    }
+  }
+
+  return {
+    valid: true,
+    cssSelector,
+    cssSelectorProvided,
+    removeSelector,
+    removeSelectorProvided,
+  };
+}
+
 function normalizeContent(
   html: string,
   baseUrl: string,
