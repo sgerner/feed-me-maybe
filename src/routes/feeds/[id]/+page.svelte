@@ -463,7 +463,7 @@
       next.searchParams.set('showHidden', '1');
     }
     next.searchParams.delete('page');
-    goto(`${next.pathname}${next.search}`, {
+    void goto(`${next.pathname}${next.search}`, {
       replace: true,
       reset: false,
     });

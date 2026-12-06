@@ -4203,4 +4203,74 @@ describe('article state foundation', () => {
         .get('reopen-triage-read-1'),
     ).toEqual({ read: 0, hidden: 0 });
   });
+
+  it('logs rejected dispatchWebhookEvent calls to app_error_logs and tolerates synchronous stubs without unhandled rejections', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { dispatchWebhookEvent } = await import('#lib/server/webhooks.ts');
+    const { applyArticleState } = await import('./article-state');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO webhooks (id, url, name, secret, events, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'wh-reject-state',
+      'https://hooks.example.com/save',
+      'Rejecting Save Hook',
+      null,
+      JSON.stringify(['article.saved', 'article.read']),
+      now,
+      now,
+    );
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+
+    try {
+      vi.mocked(dispatchWebhookEvent).mockRejectedValueOnce(
+        new Error('state webhook dispatch boom'),
+      );
+
+      const saved = applyArticleState({
+        articleIds: ['state-a'],
+        action: 'save',
+        idempotencyKey: 'save-webhook-reject-v1',
+      });
+      expect(saved.changes[0]?.after.saved).toBe(true);
+
+      await new Promise<void>((resolve) => setImmediate(resolve));
+
+      expect(unhandled).toEqual([]);
+      const errorLog = db
+        .prepare(
+          "SELECT source, message, details FROM app_error_logs WHERE source = 'article-state.webhook' ORDER BY created_at DESC LIMIT 1",
+        )
+        .get() as
+        { source: string; message: string; details: string } | undefined;
+      expect(errorLog).toBeDefined();
+      expect(errorLog?.message).toContain('state webhook dispatch boom');
+      expect(JSON.parse(errorLog?.details ?? '{}')).toMatchObject({
+        articleId: 'state-a',
+        eventType: 'article.saved',
+      });
+
+      // Synchronous undefined return from bare vi.fn() stub must also never throw
+      vi.mocked(dispatchWebhookEvent).mockImplementationOnce(
+        (() => undefined) as unknown as typeof dispatchWebhookEvent,
+      );
+      const readRes = applyArticleState({
+        articleIds: ['state-b'],
+        action: 'read',
+        idempotencyKey: 'read-webhook-sync-stub-v1',
+      });
+      expect(readRes.changes[0]?.after.read).toBe(true);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
 });

@@ -714,18 +714,25 @@ describe('Feed Fetcher', () => {
       median(samples20000) / Math.max(median(samples5000), 1);
     expect(scalingRatio).toBeLessThan(6.0);
 
-    const server = http.createServer(async (req, res) => {
-      if (req.method === 'GET' && req.url?.startsWith('/login')) {
-        const data = await loadLogin({
-          cookies: { get: () => undefined },
-          url: new URL(req.url, 'http://127.0.0.1'),
-        } as unknown as Parameters<typeof loadLogin>[0]);
-        res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify(data));
-        return;
-      }
-      res.writeHead(404);
-      res.end();
+    const server = http.createServer((req, res) => {
+      (async () => {
+        if (req.method === 'GET' && req.url?.startsWith('/login')) {
+          const data = await loadLogin({
+            cookies: { get: () => undefined },
+            url: new URL(req.url, 'http://127.0.0.1'),
+          } as unknown as Parameters<typeof loadLogin>[0]);
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify(data));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      })().catch((err) => {
+        if (!res.headersSent) {
+          res.writeHead(500);
+        }
+        res.end(String(err));
+      });
     });
 
     await new Promise<void>((resolve) => {
@@ -1032,18 +1039,25 @@ describe('Feed Fetcher', () => {
       median(samples20000) / Math.max(median(samples5000), 1);
     expect(scalingRatio).toBeLessThan(5.0);
 
-    const server = http.createServer(async (req, res) => {
-      if (req.method === 'GET' && req.url?.startsWith('/login')) {
-        const data = await loadLogin({
-          cookies: { get: () => undefined },
-          url: new URL(req.url, 'http://127.0.0.1'),
-        } as unknown as Parameters<typeof loadLogin>[0]);
-        res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify(data));
-        return;
-      }
-      res.writeHead(404);
-      res.end();
+    const server = http.createServer((req, res) => {
+      (async () => {
+        if (req.method === 'GET' && req.url?.startsWith('/login')) {
+          const data = await loadLogin({
+            cookies: { get: () => undefined },
+            url: new URL(req.url, 'http://127.0.0.1'),
+          } as unknown as Parameters<typeof loadLogin>[0]);
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify(data));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      })().catch((err) => {
+        if (!res.headersSent) {
+          res.writeHead(500);
+        }
+        res.end(String(err));
+      });
     });
 
     await new Promise<void>((resolve) => {

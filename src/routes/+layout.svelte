@@ -1063,7 +1063,7 @@
     // Sync on visibility change (re-opening the tab/app)
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
-        syncFeeds({ silent: true });
+        void syncFeeds({ silent: true });
       }
     };
 

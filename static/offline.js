@@ -202,11 +202,17 @@
       }
       if (!navigator.serviceWorker.controller) return null;
     }
-    return navigator.serviceWorker.ready
-      ? /** @type {Promise<SyncCapableRegistration>} */ (
-          navigator.serviceWorker.ready
-        )
-      : null;
+    if ('ready' in navigator.serviceWorker) {
+      try {
+        const readyRegistration = await navigator.serviceWorker.ready;
+        return readyRegistration
+          ? /** @type {SyncCapableRegistration} */ (readyRegistration)
+          : null;
+      } catch {
+        return null;
+      }
+    }
+    return null;
   }
 
   /**
@@ -2095,14 +2101,16 @@
       };
       tx.oncomplete = () => {
         if (queued && !hasAuthBlock) {
-          void requestOfflineSync(scope).then((delegated) => {
-            if (!delegated && navigator.onLine !== false) {
-              return replayOutboxDirectly(database, scope).then(
-                applyReplayResultStatus,
-              );
-            }
-            return undefined;
-          });
+          void requestOfflineSync(scope)
+            .then((delegated) => {
+              if (!delegated && navigator.onLine !== false) {
+                return replayOutboxDirectly(database, scope).then(
+                  applyReplayResultStatus,
+                );
+              }
+              return undefined;
+            })
+            .catch(() => undefined);
         }
         resolve(queued);
       };
@@ -2132,13 +2140,19 @@
     readBtn.textContent = article.read ? 'Mark unread' : 'Mark read';
     readBtn.addEventListener('click', () => {
       const nextType = article.read ? 'unread' : 'read';
-      queueOfflineAction(database, scope, article, nextType).then((queued) => {
-        if (!queued) return;
-        if (status) {
-          status.textContent = 'Action queued for sync when online.';
-        }
-        onUpdated();
-      });
+      queueOfflineAction(database, scope, article, nextType)
+        .then((queued) => {
+          if (!queued) return;
+          if (status) {
+            status.textContent = 'Action queued for sync when online.';
+          }
+          onUpdated();
+        })
+        .catch(() => {
+          if (status) {
+            status.textContent = 'Could not queue offline action.';
+          }
+        });
     });
 
     const saveBtn = document.createElement('button');
@@ -2147,13 +2161,19 @@
     saveBtn.textContent = article.saved ? 'Unsave' : 'Save';
     saveBtn.addEventListener('click', () => {
       const nextType = article.saved ? 'unsave' : 'save';
-      queueOfflineAction(database, scope, article, nextType).then((queued) => {
-        if (!queued) return;
-        if (status) {
-          status.textContent = 'Action queued for sync when online.';
-        }
-        onUpdated();
-      });
+      queueOfflineAction(database, scope, article, nextType)
+        .then((queued) => {
+          if (!queued) return;
+          if (status) {
+            status.textContent = 'Action queued for sync when online.';
+          }
+          onUpdated();
+        })
+        .catch(() => {
+          if (status) {
+            status.textContent = 'Could not queue offline action.';
+          }
+        });
     });
 
     const hideBtn = document.createElement('button');
@@ -2169,13 +2189,19 @@
     hideBtn.textContent = canRestore ? 'Restore' : 'Hide';
     hideBtn.addEventListener('click', () => {
       const nextType = canRestore ? 'restore' : 'hide';
-      queueOfflineAction(database, scope, article, nextType).then((queued) => {
-        if (!queued) return;
-        if (status) {
-          status.textContent = 'Action queued for sync when online.';
-        }
-        onUpdated();
-      });
+      queueOfflineAction(database, scope, article, nextType)
+        .then((queued) => {
+          if (!queued) return;
+          if (status) {
+            status.textContent = 'Action queued for sync when online.';
+          }
+          onUpdated();
+        })
+        .catch(() => {
+          if (status) {
+            status.textContent = 'Could not queue offline action.';
+          }
+        });
     });
 
     bar.append(readBtn, saveBtn, hideBtn);

@@ -15,6 +15,7 @@ import {
   expect,
   it,
   vi,
+  type Mock,
 } from 'vitest';
 import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
 import {
@@ -224,14 +225,14 @@ type TestFeed = {
 };
 
 type FeedsPageMocks = {
-  refreshAll: ReturnType<typeof vi.fn>;
-  fetchWithCsrf: ReturnType<typeof vi.fn>;
-  importOpmlWithToasts: ReturnType<typeof vi.fn>;
-  cancelFeedSync: ReturnType<typeof vi.fn>;
-  retryFailedCrawls: ReturnType<typeof vi.fn>;
-  syncOfflineFeedAction: ReturnType<typeof vi.fn>;
-  addToast: ReturnType<typeof vi.fn>;
-  openAddFeed: ReturnType<typeof vi.fn>;
+  refreshAll: Mock<(...args: any[]) => any>;
+  fetchWithCsrf: Mock<(...args: any[]) => any>;
+  importOpmlWithToasts: Mock<(...args: any[]) => any>;
+  cancelFeedSync: Mock<(...args: any[]) => any>;
+  retryFailedCrawls: Mock<(...args: any[]) => any>;
+  syncOfflineFeedAction: Mock<(...args: any[]) => any>;
+  addToast: Mock<(...args: any[]) => any>;
+  openAddFeed: Mock<(...args: any[]) => any>;
   hasShortcutModifiers: typeof hasShortcutModifiers;
   isEditableTarget: typeof isEditableTarget;
   isModalTargetOrOpen: typeof isModalTargetOrOpen;

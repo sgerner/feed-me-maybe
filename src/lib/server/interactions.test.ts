@@ -2023,4 +2023,80 @@ describe('interaction side effects', () => {
       spy.mockRestore();
     }
   });
+
+  it('logs rejected dispatchWebhookEvent calls during recordInteraction without crashing', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const webhooksMod = await import('#lib/server/webhooks.ts');
+    const { recordInteraction } = await import('./interactions');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'feed-webhook-reject',
+      'https://example.com/webhook-reject.xml',
+      'Webhook Reject Feed',
+      now,
+      now,
+    );
+    db.prepare(
+      'INSERT OR REPLACE INTO articles (id, feed_id, url, title, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      'art-webhook-reject',
+      'feed-webhook-reject',
+      'https://example.com/articles/webhook-reject',
+      'Webhook Reject Article',
+      now,
+      now,
+      now,
+    );
+    db.prepare(
+      'INSERT OR REPLACE INTO webhooks (id, url, name, secret, events, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'wh-interaction-reject',
+      'https://hooks.example.com/interaction-save',
+      'Interaction Reject Hook',
+      null,
+      JSON.stringify(['article.saved']),
+      now,
+      now,
+    );
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    const dispatchSpy = vi
+      .spyOn(webhooksMod, 'dispatchWebhookEvent')
+      .mockRejectedValueOnce(new Error('interaction webhook rejection'));
+
+    try {
+      const result = recordInteraction('art-webhook-reject', 'save');
+      expect(result).toEqual({ read: false, hidden: false });
+
+      await new Promise<void>((resolve) => setImmediate(resolve));
+
+      expect(dispatchSpy).toHaveBeenCalledTimes(1);
+      expect(unhandled).toEqual([]);
+      const errorLog = db
+        .prepare(
+          "SELECT source, message, details FROM app_error_logs WHERE source = 'article-state.webhook' AND message LIKE '%interaction webhook rejection%' ORDER BY created_at DESC LIMIT 1",
+        )
+        .get() as
+        { source: string; message: string; details: string } | undefined;
+      expect(errorLog).toBeDefined();
+      expect(JSON.parse(errorLog?.details ?? '{}')).toMatchObject({
+        articleId: 'art-webhook-reject',
+        eventType: 'article.saved',
+      });
+    } finally {
+      dispatchSpy.mockRestore();
+      db.prepare(
+        "DELETE FROM webhooks WHERE id = 'wh-interaction-reject'",
+      ).run();
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
 });

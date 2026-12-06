@@ -117,16 +117,18 @@ export function scheduleNextPoll(delayMs?: number): void {
 
   if (pollTimer) clearTimeout(pollTimer);
   pollTimerDueAt = desiredDueAt;
-  pollTimer = setTimeout(async () => {
+  pollTimer = setTimeout(() => {
     pollTimer = null;
     pollTimerDueAt = null;
-    try {
-      await pollFeeds();
-    } catch (error) {
-      recordAppError({ source: 'poller.cycle', error });
-    } finally {
-      if (pollStarted) scheduleNextPoll();
-    }
+    void (async () => {
+      try {
+        await pollFeeds();
+      } catch (error) {
+        recordAppError({ source: 'poller.cycle', error });
+      } finally {
+        if (pollStarted) scheduleNextPoll();
+      }
+    })();
   }, nextDelay);
 }
 

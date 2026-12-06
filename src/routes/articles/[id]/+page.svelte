@@ -203,7 +203,6 @@
       article: ArticleData;
       effectiveMode?: 'app' | 'iframe' | 'proxy' | 'archive';
       neighbors?: { previous: string | null; next: string | null };
-      returnPath?: string;
       archiveFailed?: boolean;
       markedReadOnOpen?: boolean;
       crawlStatus?: ReaderCrawlStatus;

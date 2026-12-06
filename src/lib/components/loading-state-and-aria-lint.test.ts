@@ -53,7 +53,7 @@ describe('ESLint guardrail against unroled aria-label and aria-labelledby', () =
 
   async function lintSvelteSnippet(
     source: string,
-    filePath = 'src/routes/example/+page.svelte',
+    filePath = 'src/routes/login/+page.svelte',
   ) {
     const [result] = await eslint.lintText(source, { filePath });
     return result.messages.filter(
@@ -71,13 +71,17 @@ describe('ESLint guardrail against unroled aria-label and aria-labelledby', () =
     ['div', 'role="presentation" aria-labelledby="heading-id"'],
     ['div', 'role="none" aria-label="Decorative box"'],
     ['div', 'role="" aria-label="Empty role"'],
-  ])('rejects <%s %s>', async (tag, attrs) => {
-    const messages = await lintSvelteSnippet(
-      `<${tag} ${attrs}>Text</${tag}>\n`,
-    );
-    expect(messages).toHaveLength(1);
-    expect(messages[0]?.message).toContain('aria-label or aria-labelledby');
-  });
+  ])(
+    'rejects <%s %s>',
+    async (tag, attrs) => {
+      const messages = await lintSvelteSnippet(
+        `<${tag} ${attrs}>Text</${tag}>\n`,
+      );
+      expect(messages).toHaveLength(1);
+      expect(messages[0]?.message).toContain('aria-label or aria-labelledby');
+    },
+    20_000,
+  );
 
   it('allows roled containers, semantic landmarks, and parent divs wrapping labelled buttons', async () => {
     const validMarkup = `<script lang="ts">
@@ -97,7 +101,7 @@ describe('ESLint guardrail against unroled aria-label and aria-labelledby', () =
 `;
     const messages = await lintSvelteSnippet(validMarkup);
     expect(messages).toHaveLength(0);
-  });
+  }, 20_000);
 
   it('enforces no-restricted-syntax in /search while passing clean src/routes/search/+page.svelte', async () => {
     const messages = await lintSvelteSnippet(
@@ -111,7 +115,7 @@ describe('ESLint guardrail against unroled aria-label and aria-labelledby', () =
       'src/routes/search/+page.svelte',
     ]);
     expect(fileResult.messages).toHaveLength(0);
-  }, 15_000);
+  }, 20_000);
 
   it('ignores nested .wrangler and dist directories under reddit-proxy while linting worker sources', async () => {
     await expect(eslint.isPathIgnored('reddit-proxy/.wrangler/')).resolves.toBe(
@@ -186,7 +190,7 @@ describe('ESLint guardrail against unroled aria-label and aria-labelledby', () =
         ),
       ).toBe(true);
     }
-  });
+  }, 20_000);
 
   it('scopes browser UI utilities (focus-trap, article-card-ui, quick-jump) as browser modules and format/shortcut-targets as shared modules', async () => {
     const cleanFiles = await eslint.lintFiles([
@@ -232,7 +236,7 @@ describe('ESLint guardrail against unroled aria-label and aria-labelledby', () =
         (msg) => msg.ruleId === 'no-restricted-imports',
       ),
     ).toBe(true);
-  }, 15_000);
+  }, 20_000);
 
   it('rejects forbidden cross-runtime imports across all five runtimes while permitting import type, local server db imports, config imports, and worker-safe offline imports', async () => {
     async function getRestrictedImportMessages(
@@ -456,5 +460,61 @@ describe('ESLint guardrail against unroled aria-label and aria-labelledby', () =
         `expected zero no-restricted-imports errors in ${filePath} for:\n${source}`,
       ).toHaveLength(0);
     }
-  }, 15_000);
+  }, 20_000);
+
+  it('enforces type-aware @typescript-eslint/no-floating-promises and @typescript-eslint/no-misused-promises across all four tsconfig projects', async () => {
+    const promiseProbes: ReadonlyArray<[string, string]> = [
+      [
+        'src/lib/search-query.ts',
+        'async function work(): Promise<void> {}\nwork();\nif (work()) { void 0; }\n',
+      ],
+      [
+        'src/routes/login/+page.svelte',
+        '<script lang="ts">\n  async function work(): Promise<void> {}\n  work();\n  if (work()) { void 0; }\n</script>\n',
+      ],
+      [
+        'static/offline.js',
+        'async function work() {}\nwork();\nif (work()) { void 0; }\n',
+      ],
+      [
+        'src/sw.ts',
+        'async function work(): Promise<void> {}\nwork();\nif (work()) { void 0; }\n',
+      ],
+      [
+        'scripts/audit-prod.ts',
+        'async function work(): Promise<void> {}\nwork();\nif (work()) { void 0; }\n',
+      ],
+      [
+        'reddit-proxy/index.js',
+        'async function work() {}\nwork();\nif (work()) { void 0; }\n',
+      ],
+    ];
+
+    const previousCi = process.env.CI;
+    process.env.CI = 'true';
+    try {
+      const ciEslint = new ESLint({ cwd: process.cwd() });
+      for (const [filePath, source] of promiseProbes) {
+        for (let pass = 0; pass < 2; pass += 1) {
+          const [result] = await ciEslint.lintText(source, { filePath });
+          const ruleIds = result.messages.map((msg) => msg.ruleId);
+          expect(
+            ruleIds,
+            `expected floating and misused promise errors in ${filePath} (pass ${pass + 1})`,
+          ).toEqual(
+            expect.arrayContaining([
+              '@typescript-eslint/no-floating-promises',
+              '@typescript-eslint/no-misused-promises',
+            ]),
+          );
+        }
+      }
+    } finally {
+      if (previousCi === undefined) {
+        delete process.env.CI;
+      } else {
+        process.env.CI = previousCi;
+      }
+    }
+  }, 20_000);
 });
