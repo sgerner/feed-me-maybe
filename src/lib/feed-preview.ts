@@ -88,3 +88,5 @@ export function formatDisplaySiteUrl(siteUrl: string): string {
     return siteUrl;
   }
 }
+
+export { extractClientUrlCredentials } from '#lib/redirect-banner.ts';

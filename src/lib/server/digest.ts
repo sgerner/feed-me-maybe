@@ -1,4 +1,5 @@
 import { normalizeCategory } from '#lib/category.ts';
+import { resolveArticlePrimaryExternalUrl } from '#lib/utils/article-links.ts';
 import { stripHtml } from '#lib/server/normalization.ts';
 import crypto from 'node:crypto';
 import { getDb } from '#lib/server/db/index.ts';
@@ -241,7 +242,7 @@ const SNAPSHOT_SQL_CHUNK_SIZE = 500;
 
 function buildFeedArticleSelect(): string {
   return `
-    SELECT a.id, a.feed_id, a.url, a.title, a.author, a.summary,
+    SELECT a.id, a.feed_id, a.url, a.external_url, a.comments_url, a.title, a.author, a.summary,
            am.summary AS ai_summary,
            CASE
              WHEN NULLIF(TRIM(am.summary), '') IS NULL
@@ -493,6 +494,18 @@ function articleTitleTokens(title: string): Set<string> {
   );
 }
 
+function canonicalCoverageUrls(article: FeedArticleRow): string[] {
+  const urls = new Set<string>();
+  const entryUrl = canonicalArticleUrl(article.url);
+  if (entryUrl) urls.add(entryUrl);
+  const primaryExternalUrl = resolveArticlePrimaryExternalUrl(article);
+  if (primaryExternalUrl) {
+    const canonicalExternal = canonicalArticleUrl(primaryExternalUrl);
+    if (canonicalExternal) urls.add(canonicalExternal);
+  }
+  return [...urls];
+}
+
 export function deduplicateDigestArticles(
   articles: FeedArticleRow[],
   options: { preserveOrder?: boolean } = {},
@@ -510,8 +523,14 @@ export function deduplicateDigestArticles(
   const clustersByToken = new Map<string, number[]>();
 
   for (const article of ordered) {
-    const artUrl = canonicalArticleUrl(article.url);
-    const urlMatchIdx = firstClusterByUrl.get(artUrl) ?? Infinity;
+    const artUrls = canonicalCoverageUrls(article);
+    let urlMatchIdx = Infinity;
+    for (const artUrl of artUrls) {
+      const matchedIdx = firstClusterByUrl.get(artUrl);
+      if (matchedIdx !== undefined && matchedIdx < urlMatchIdx) {
+        urlMatchIdx = matchedIdx;
+      }
+    }
     const artTokens = articleTitleTokens(article.title);
 
     let bestMatchIdx = urlMatchIdx;
@@ -554,8 +573,10 @@ export function deduplicateDigestArticles(
       feedIds: [article.feed_id],
     });
     repTokenSizes.push(artTokens.size);
-    if (!firstClusterByUrl.has(artUrl)) {
-      firstClusterByUrl.set(artUrl, nextIdx);
+    for (const artUrl of artUrls) {
+      if (!firstClusterByUrl.has(artUrl)) {
+        firstClusterByUrl.set(artUrl, nextIdx);
+      }
     }
     if (artTokens.size >= 3) {
       for (const token of artTokens) {
@@ -2677,12 +2698,16 @@ function projectDigestArticle(
     id: article.id,
     feed_id: article.feed_id,
     url: article.url,
+    external_url: article.external_url ?? null,
+    comments_url: article.comments_url ?? null,
     title: article.title,
+    author: article.author ?? null,
     summary: clipPlainText(
       resolveArticleSummary(article),
       DIGEST_PROJECTED_SUMMARY_MAX_CHARS,
     ),
     feed_title: article.feed_title ?? null,
+    feed_open_mode: article.feed_open_mode ?? null,
     published_at: article.published_at ?? null,
     fetched_at: article.fetched_at ?? null,
     read: Number(article.read),
