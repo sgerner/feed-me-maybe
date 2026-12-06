@@ -27,7 +27,9 @@
    *   database: IDBDatabase,
    *   scope: string | null,
    *   articles: CachedArticle[],
+   *   hideOnOpen: boolean,
    *   digests: CachedDigest[],
+   *   outbox: OfflineMutation[],
    *   feeds: SearchFeedMetadata[],
    *   defaultSort: 'ranked' | 'newest' | 'oldest',
    *   defaultFeedFilter: 'all' | 'unread'
@@ -1169,18 +1171,20 @@
         resolve({
           database,
           scope: null,
+          hideOnOpen: false,
           articles: [],
           digests: [],
+          outbox: [],
           feeds: [],
           defaultSort: 'ranked',
           defaultFeedFilter: 'all',
         });
         return;
       }
-      const transaction = database.transaction(
-        ['meta', 'articles', 'digests'],
-        'readonly',
-      );
+      const hasOutbox = database.objectStoreNames.contains('outbox');
+      const storeNames = ['meta', 'articles', 'digests'];
+      if (hasOutbox) storeNames.push('outbox');
+      const transaction = database.transaction(storeNames, 'readonly');
       const metaStore = transaction.objectStore('meta');
       const scopeRequest =
         /** @type {IDBRequest<OfflineMetaEntry | undefined>} */ (
@@ -1196,6 +1200,11 @@
       const digestRequest = /** @type {IDBRequest<CachedDigest[]>} */ (
         transaction.objectStore('digests').getAll()
       );
+      const outboxRequest = hasOutbox
+        ? /** @type {IDBRequest<OfflineMutation[]>} */ (
+            transaction.objectStore('outbox').getAll()
+          )
+        : null;
       transaction.oncomplete = () => {
         const rawScope = scopeRequest.result && scopeRequest.result.value;
         const trimmedScope =
@@ -1259,11 +1268,23 @@
             feeds = parseStoredFeedMetadata(feedMetaValue);
           }
         }
+        const hideEntry =
+          trimmedScope && allMetaRequest && Array.isArray(allMetaRequest.result)
+            ? allMetaRequest.result.find(
+                (entry) =>
+                  entry && entry.key === `hide-on-open:${trimmedScope}`,
+              )
+            : undefined;
+        const rawHide = hideEntry && hideEntry.value;
+        const hideOnOpen =
+          rawHide === 1 || rawHide === '1' || rawHide === 'true';
         resolve({
           database,
           scope: trimmedScope || null,
+          hideOnOpen,
           articles: articleRequest.result || [],
           digests: digestRequest.result || [],
+          outbox: outboxRequest ? outboxRequest.result || [] : [],
           feeds,
           defaultSort,
           defaultFeedFilter,
@@ -5587,14 +5608,47 @@
     }
   }
 
+  /**
+   * @param {CachedArticle} article
+   * @param {OfflineMutation[]} mutations
+   * @param {boolean} defaultHideOnOpen
+   */
+  function applyOutboxMutationsToRecord(article, mutations, defaultHideOnOpen) {
+    for (const mutation of mutations) {
+      if (mutation.type === 'open') {
+        const shouldHide =
+          typeof mutation.hideOnOpen === 'boolean'
+            ? mutation.hideOnOpen
+            : defaultHideOnOpen;
+        applyActionToRecord(article, 'open');
+        if (
+          shouldHide &&
+          article.cleared_at == null &&
+          !article.thumbs_down &&
+          !article.rejected &&
+          article.hide_reason !== 'manual_hide' &&
+          article.hide_reason !== 'preference_model'
+        ) {
+          article.hidden = true;
+          article.hide_on_open = true;
+          article.hide_reason = 'hide_on_open';
+        }
+      } else {
+        applyActionToRecord(article, mutation.type);
+      }
+    }
+  }
+
   openDatabase()
     .then(readLibrary)
     .then(
       ({
         database,
         scope,
+        hideOnOpen,
         articles,
         digests,
+        outbox,
         feeds,
         defaultSort,
         defaultFeedFilter,
@@ -5666,8 +5720,38 @@
                   : isStreamPath
                     ? defaultSort
                     : rawSort;
+        const activeOutbox = (outbox || [])
+          .filter(
+            (item) =>
+              Boolean(scope) &&
+              item.scope === scope &&
+              (item.state === undefined ||
+                item.state === 'pending' ||
+                item.state === 'processing' ||
+                item.state === 'blocked'),
+          )
+          .sort(compareMutations);
+        /** @type {Map<string, OfflineMutation[]>} */
+        const outboxByArticleId = new Map();
+        for (const mutation of activeOutbox) {
+          if (!mutation.articleId) continue;
+          const list = outboxByArticleId.get(mutation.articleId);
+          if (list) list.push(mutation);
+          else outboxByArticleId.set(mutation.articleId, [mutation]);
+        }
+        const ownedArticles = articles.filter(isOwned);
+        for (const article of ownedArticles) {
+          const pendingForArticle = outboxByArticleId.get(article.id);
+          if (pendingForArticle && pendingForArticle.length > 0) {
+            applyOutboxMutationsToRecord(
+              article,
+              pendingForArticle,
+              hideOnOpen,
+            );
+          }
+        }
         const ownArticles = sortStreamArticles(
-          articles.filter(isOwned),
+          ownedArticles,
           resolveEffectiveSort(initialSearchParams.get('sort')),
         );
 
@@ -5987,12 +6071,18 @@
                 : rawUnread === '0' || rawUnread === 'false'
                   ? false
                   : defaultFeedFilter === 'unread';
+            const showHidden = liveParams.get('showHidden') === '1';
             renderArticles(
-              visible.filter(
+              orderedStream.filter(
                 (article) =>
+                  (article.cleared_at == null || Boolean(article.saved)) &&
                   typeof article.feed_id === 'string' &&
                   article.feed_id.length > 0 &&
                   '/feeds/' + encodeURIComponent(article.feed_id) === path &&
+                  (showHidden ||
+                    (!article.hidden &&
+                      !article.thumbs_down &&
+                      !article.rejected)) &&
                   (!unreadOnly || !article.read),
               ),
               database,

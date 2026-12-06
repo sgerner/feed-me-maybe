@@ -136,7 +136,9 @@
       return categories.includes(activeCategory) ? 1 : 0;
     }
     return activeFeeds.filter(
-      (feed: { category?: string | null }) =>
+      (feed: { category?: string | null; enabled?: boolean | number }) =>
+        feed.enabled !== false &&
+        feed.enabled !== 0 &&
         normalizeCategory(feed.category) === normalizeCategory(activeCategory),
     ).length;
   });
@@ -320,6 +322,7 @@
     eyebrow="Unread"
     title={activeCategory ? `${activeCategory} inbox` : 'Inbox'}
     subtitle={`${unreadCount} unread ${unreadCount === 1 ? 'story' : 'stories'}.`}
+    showQuickJump={false}
   />
   <FeedToolbar>
     {#if activeCategory}

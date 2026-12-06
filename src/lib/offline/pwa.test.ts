@@ -558,6 +558,7 @@ describe('offline PWA contract', () => {
       fetchImpl?: typeof fetch;
       digests?: Array<Record<string, unknown>>;
       metaEntries?: Array<{ key: string; value: unknown }>;
+      outbox?: Array<Record<string, unknown>>;
     }
 
     async function bootOfflinePage(options: TestOfflineEnvOptions = {}) {
@@ -704,6 +705,10 @@ describe('offline PWA contract', () => {
         digestStore.set(record.key, record);
       }
       const outboxStore = new Map<string, Record<string, unknown>>();
+      for (const raw of options.outbox ?? []) {
+        const id = String(raw.id ?? `mut-${outboxStore.size + 1}`);
+        outboxStore.set(id, { id, scope: options.scope ?? 'admin', ...raw });
+      }
 
       const stores: Record<string, Map<string, Record<string, unknown>>> = {
         meta: metaStore,
@@ -2129,6 +2134,180 @@ describe('offline PWA contract', () => {
           (el) => el.textContent,
         ),
       ).toEqual(['Vec<T>', 'Option<String>']);
+    });
+
+    it('reconciles renamed category digests and outbox hides on /digest and renders paused-feed archives on /feeds/<id> in static/offline.js', async () => {
+      const digestEnv = await bootOfflinePage({
+        pathname: '/digest',
+        search: '?category=Tech',
+        articles: [
+          {
+            id: 'art-visible',
+            feed_id: 'feed-tech',
+            feed_title: 'Tech Feed',
+            feed_category: 'Tech',
+            title: 'Visible Tech Story',
+            url: 'https://tech.example/visible',
+            read: false,
+          },
+          {
+            id: 'art-outbox-hidden',
+            feed_id: 'feed-tech',
+            feed_title: 'Tech Feed',
+            feed_category: 'Tech',
+            title: 'Outbox Hidden Tech Story',
+            url: 'https://tech.example/hidden',
+            read: false,
+          },
+        ],
+        outbox: [
+          {
+            id: 'mut-hide-1',
+            scope: 'admin',
+            articleId: 'art-outbox-hidden',
+            dedupeKey: 'art-outbox-hidden:hide',
+            type: 'hide',
+            createdAt: 1000,
+          },
+        ],
+        digests: [
+          {
+            id: 'briefing-cat-Tech-7',
+            updatedAt: 5000,
+            payload: {
+              aiGenerated: true,
+              synthesisStatus: 'ai',
+              windowDays: 7,
+              category: 'Tech',
+              briefing: {
+                headline: 'Tech Category Briefing',
+                summary: 'Renamed folder briefing',
+                topSignal: [
+                  {
+                    article: {
+                      id: 'art-outbox-hidden',
+                      title: 'Outbox Hidden Tech Story',
+                      url: 'https://tech.example/hidden',
+                      feed_title: 'Tech Feed',
+                    },
+                    reason: 'Should be filtered out by outbox hide',
+                  },
+                  {
+                    article: {
+                      id: 'art-visible',
+                      title: 'Visible Tech Story',
+                      url: 'https://tech.example/visible',
+                      feed_title: 'Tech Feed',
+                    },
+                    reason: 'Stays visible',
+                  },
+                ],
+              },
+              themes: [
+                {
+                  name: 'Systems',
+                  summary: 'Theme summary',
+                  articles: [
+                    {
+                      id: 'art-outbox-hidden',
+                      title: 'Outbox Hidden Tech Story',
+                      url: 'https://tech.example/hidden',
+                    },
+                    {
+                      id: 'art-visible',
+                      title: 'Visible Tech Story',
+                      url: 'https://tech.example/visible',
+                    },
+                  ],
+                },
+              ],
+              allArticles: [
+                {
+                  id: 'art-outbox-hidden',
+                  title: 'Outbox Hidden Tech Story',
+                  url: 'https://tech.example/hidden',
+                },
+                {
+                  id: 'art-visible',
+                  title: 'Visible Tech Story',
+                  url: 'https://tech.example/visible',
+                },
+              ],
+            },
+          },
+        ],
+      });
+
+      expect(digestEnv.heading.textContent).toBe('Tech Category Briefing');
+      expect(digestEnv.results.textContent).toContain('Visible Tech Story');
+      expect(digestEnv.results.textContent).not.toContain(
+        'Outbox Hidden Tech Story',
+      );
+
+      const pausedFeedEnv = await bootOfflinePage({
+        pathname: '/feeds/feed-paused',
+        articles: [
+          {
+            id: 'paused-story-1',
+            feed_id: 'feed-paused',
+            feed_title: 'Paused Feed',
+            feed_enabled: 0,
+            title: 'Cached Paused Story',
+            url: 'https://paused.example/1',
+            read: false,
+            hidden: false,
+          },
+          {
+            id: 'paused-hidden-1',
+            feed_id: 'feed-paused',
+            feed_title: 'Paused Feed',
+            feed_enabled: 0,
+            title: 'Hidden Paused Story',
+            url: 'https://paused.example/2',
+            read: false,
+            hidden: true,
+          },
+        ],
+      });
+
+      expect(
+        Array.from(pausedFeedEnv.results.querySelectorAll('article')).map(
+          (el) => el.getAttribute('data-article-id'),
+        ),
+      ).toEqual(['paused-story-1']);
+
+      const pausedShowHiddenEnv = await bootOfflinePage({
+        pathname: '/feeds/feed-paused',
+        search: '?showHidden=1',
+        articles: [
+          {
+            id: 'paused-story-1',
+            feed_id: 'feed-paused',
+            feed_title: 'Paused Feed',
+            feed_enabled: 0,
+            title: 'Cached Paused Story',
+            url: 'https://paused.example/1',
+            read: false,
+            hidden: false,
+          },
+          {
+            id: 'paused-hidden-1',
+            feed_id: 'feed-paused',
+            feed_title: 'Paused Feed',
+            feed_enabled: 0,
+            title: 'Hidden Paused Story',
+            url: 'https://paused.example/2',
+            read: false,
+            hidden: true,
+          },
+        ],
+      });
+
+      expect(
+        Array.from(pausedShowHiddenEnv.results.querySelectorAll('article'))
+          .map((el) => el.getAttribute('data-article-id'))
+          .sort(),
+      ).toEqual(['paused-hidden-1', 'paused-story-1']);
     });
     it('preserves keyboard focus across connection transitions while draining queued actions in FIFO order', async () => {
       const replayedOrder: string[] = [];
@@ -3911,6 +4090,20 @@ describe('offline PWA contract', () => {
         snapshotAt: 0,
         feedId: 'feed alpha',
         proxyAvailable: false,
+      });
+
+      const digestRes = buildFallback(
+        new URL(
+          'http://localhost/digest/__data.json?category=Tech&x-sveltekit-invalidated=01',
+        ),
+        'user-42',
+      );
+      const digestJson = (await digestRes!.json()) as {
+        nodes: Array<{ data: unknown[] } | null>;
+      };
+      expect(digestJson.nodes[0]).toBeNull();
+      expect(unflatten(digestJson.nodes[1]!.data)).toEqual({
+        offlineFallback: true,
       });
     });
 

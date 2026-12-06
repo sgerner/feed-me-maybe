@@ -195,6 +195,7 @@
     eyebrow={activeCategory ? 'Category' : undefined}
     title={activeCategory || 'All Articles'}
     srOnly={!activeCategory}
+    showQuickJump={false}
   />
   <FeedToolbar>
     {#if activeCategory}

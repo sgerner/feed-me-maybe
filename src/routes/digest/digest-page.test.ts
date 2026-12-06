@@ -38,11 +38,22 @@ interface ClientBundleModule {
   tick: () => Promise<void>;
   Page: unknown;
   SHORTCUT_SHELL_CONTEXT_KEY: unknown;
+  SHELL_FEED_STATE_CONTEXT_KEY: unknown;
+  cacheArticles: (scope: string, articles: unknown[]) => Promise<void>;
   cacheDigest: (
     scope: string,
     digest: { id: string; generatedAt?: number | null; payload: unknown },
   ) => Promise<void>;
   getCachedDigests: (scope: string, limit?: number) => Promise<unknown[]>;
+  getOfflineMutations: (
+    scope: string,
+  ) => Promise<
+    Array<{ articleId: string; type: string; hideOnOpen?: boolean }>
+  >;
+  persistOfflineGlobalSettings: (
+    scope: string,
+    settings: { articleOpenMode?: 'app' | 'tab'; hideOnOpen?: boolean },
+  ) => Promise<void>;
 }
 
 interface MemoryOfflineDb {
@@ -207,6 +218,9 @@ function installLinkedomDom() {
     if (focusState.current === this) {
       focusState.current = document.body;
     }
+  };
+  window.HTMLElement.prototype.getClientRects = function () {
+    return [{ width: 100, height: 40 }] as unknown as DOMRectList;
   };
 
   const optionProto = window.HTMLOptionElement?.prototype as
@@ -790,6 +804,14 @@ describe('Calm Daily Briefing consolidated client controls, snapshots, offline b
     bundlePath = join(tempDir, 'digest-page-bundle.mjs');
     const pagePath = resolve(process.cwd(), 'src/routes/digest/+page.svelte');
     const offlineStorePath = resolve(process.cwd(), 'src/lib/offline/store.ts');
+    const offlineOutboxPath = resolve(
+      process.cwd(),
+      'src/lib/offline/outbox.ts',
+    );
+    const sidebarStatePath = resolve(
+      process.cwd(),
+      'src/lib/utils/sidebar-state.ts',
+    );
     const offlineDbPath = resolve(process.cwd(), 'src/lib/offline/db.ts');
     const keyboardShortcutsPath = resolve(
       process.cwd(),
@@ -799,9 +821,11 @@ describe('Calm Daily Briefing consolidated client controls, snapshots, offline b
     const wrapperSource = `
       import { mount, unmount, flushSync, tick } from 'svelte';
       import Page from ${JSON.stringify(pagePath)};
-      import { cacheDigest, getCachedDigests } from ${JSON.stringify(offlineStorePath)};
+      import { cacheArticles, cacheDigest, getCachedDigests, persistOfflineGlobalSettings } from ${JSON.stringify(offlineStorePath)};
+      import { getOfflineMutations } from ${JSON.stringify(offlineOutboxPath)};
       import { SHORTCUT_SHELL_CONTEXT_KEY } from ${JSON.stringify(keyboardShortcutsPath)};
-      export { mount, unmount, flushSync, tick, Page, SHORTCUT_SHELL_CONTEXT_KEY, cacheDigest, getCachedDigests };
+      import { SHELL_FEED_STATE_CONTEXT_KEY } from ${JSON.stringify(sidebarStatePath)};
+      export { mount, unmount, flushSync, tick, Page, SHORTCUT_SHELL_CONTEXT_KEY, SHELL_FEED_STATE_CONTEXT_KEY, cacheArticles, cacheDigest, getCachedDigests, getOfflineMutations, persistOfflineGlobalSettings };
     `;
 
     const result = await build({
@@ -982,6 +1006,7 @@ describe('Calm Daily Briefing consolidated client controls, snapshots, offline b
       initialUrl?: string;
       pageData?: Record<string, unknown>;
       ssrData?: Record<string, unknown>;
+      buildContext?: (mod: ClientBundleModule) => Map<unknown, unknown>;
     } = {},
   ) {
     const dom = installLinkedomDom();
@@ -1034,7 +1059,7 @@ describe('Calm Daily Briefing consolidated client controls, snapshots, offline b
     const instance = mod.mount(mod.Page, {
       target: dom.target,
       props: options.ssrData ? { data: options.ssrData } : {},
-      context: new Map([
+      context: new Map<unknown, unknown>([
         [
           mod.SHORTCUT_SHELL_CONTEXT_KEY,
           {
@@ -1050,6 +1075,9 @@ describe('Calm Daily Briefing consolidated client controls, snapshots, offline b
             },
           },
         ],
+        ...(options.buildContext
+          ? Array.from(options.buildContext(mod).entries())
+          : []),
       ]),
     });
     let unmounted = false;
@@ -2462,5 +2490,179 @@ describe('Calm Daily Briefing consolidated client controls, snapshots, offline b
 
     ctx.document.body.removeEventListener('click', onBodyClick);
     await ctx.unmountPage();
+  });
+
+  it('populates #briefing-scope from SHELL_FEED_STATE_CONTEXT_KEY offline, queues open mutations in outbox, and keeps hidden stories excluded on reload', async () => {
+    const openCachedArticle = vi.fn(async () => undefined);
+    const offlineFixture = makeBriefingFixture({
+      generatedAt: 1_760_100_000_000,
+      windowDays: 7,
+      headline: 'Offline Reconciled Briefing',
+    });
+
+    const ctx = await mountDigestPage(
+      async () => {
+        throw new TypeError('Failed to fetch');
+      },
+      {
+        pageData: {
+          userId: 'offline-reader',
+          offlineFallback: true,
+          feeds: [],
+          feedCategories: [],
+        },
+        buildContext: (mod) =>
+          new Map<unknown, unknown>([
+            ['openCachedArticle', openCachedArticle],
+            [
+              mod.SHELL_FEED_STATE_CONTEXT_KEY,
+              {
+                getFeeds: () => [
+                  {
+                    id: 'feed-alpha',
+                    title: 'Alpha Systems',
+                    category: 'Work',
+                    unread_count: 2,
+                    enabled: 1,
+                  },
+                  {
+                    id: 'feed-beta',
+                    title: 'Beta Policy',
+                    category: 'Tech',
+                    unread_count: 1,
+                    enabled: 1,
+                  },
+                  {
+                    id: 'feed-paused',
+                    title: 'Paused Archive',
+                    category: 'Archive',
+                    unread_count: 4,
+                    enabled: 0,
+                  },
+                ],
+                getFeedCategories: () => ['Work', 'Tech', 'Archive'],
+                getSavedSearches: () => [],
+                getUserId: () => 'offline-reader',
+                getTotalFeeds: () => 3,
+                getPausedFeeds: () => 1,
+              },
+            ],
+          ]),
+      },
+    );
+
+    vi.stubGlobal('navigator', { onLine: false });
+    await ctx.mod.persistOfflineGlobalSettings('offline-reader', {
+      articleOpenMode: 'app',
+      hideOnOpen: false,
+    });
+    await ctx.mod.cacheArticles(
+      'offline-reader',
+      offlineFixture.allArticles.map((article) => ({
+        ...article,
+        content: `<p>Offline body for ${article.id}</p>`,
+        read: false,
+        saved: false,
+        hidden: false,
+      })),
+    );
+    await ctx.mod.cacheDigest('offline-reader', {
+      id: 'briefing-all-7',
+      generatedAt: offlineFixture.generatedAt,
+      payload: offlineFixture,
+    });
+
+    // Retry while offline to load the cached briefing
+    ctx.activateButton(ctx.findButtonByText('Retry'));
+    await ctx.flushUi();
+
+    expect(ctx.target.querySelector('h1')?.textContent?.trim()).toBe(
+      'Offline Reconciled Briefing',
+    );
+
+    // 1. #briefing-scope lists categories and active feeds from SHELL_FEED_STATE_CONTEXT_KEY while excluding paused feeds from feed options
+    const scopeSelect = ctx.target.querySelector(
+      '#briefing-scope',
+    ) as HTMLSelectElement;
+    const scopeOptionValues = Array.from(
+      scopeSelect.querySelectorAll('option'),
+    ).map((opt) => opt.getAttribute('value'));
+    expect(scopeOptionValues).toContain('category:Work');
+    expect(scopeOptionValues).toContain('category:Tech');
+    expect(scopeOptionValues).toContain('feed:feed-alpha');
+    expect(scopeOptionValues).toContain('feed:feed-beta');
+    expect(scopeOptionValues).not.toContain('feed:feed-paused');
+
+    // 2. Opening a story link offline opens the offline modal AND queues an 'open' mutation in outbox
+    const art1Link = ctx.target.querySelector(
+      'a[href*="/articles/art-1"]',
+    ) as HTMLAnchorElement;
+    expect(art1Link).not.toBeNull();
+    const clickEvt = new ctx.Event('click', {
+      bubbles: true,
+      cancelable: true,
+    });
+    Object.defineProperty(clickEvt, 'button', { value: 0 });
+    art1Link.dispatchEvent(clickEvt);
+    await ctx.flushUi();
+
+    expect(openCachedArticle).toHaveBeenCalledTimes(1);
+    const mutationsAfterOpen =
+      await ctx.mod.getOfflineMutations('offline-reader');
+    expect(mutationsAfterOpen).toContainEqual(
+      expect.objectContaining({
+        articleId: 'art-1',
+        type: 'open',
+        hideOnOpen: false,
+      }),
+    );
+
+    // Close modal if open, then hide art-3 ("Worth your time" story) and save art-1 offline
+    const closeModalBtn = Array.from(
+      ctx.target.querySelectorAll('button'),
+    ).find((btn) => btn.getAttribute('aria-label') === 'Close');
+    if (closeModalBtn) {
+      ctx.activateButton(closeModalBtn as HTMLButtonElement);
+      await ctx.flushUi();
+    }
+
+    const art3HideBtn = Array.from(ctx.target.querySelectorAll('button')).find(
+      (btn) =>
+        btn.getAttribute('aria-label')?.includes('Hide') &&
+        btn
+          .closest('article')
+          ?.textContent?.includes(offlineFixture.allArticles[2]!.title),
+    ) as HTMLButtonElement;
+    expect(art3HideBtn).toBeDefined();
+    ctx.activateButton(art3HideBtn);
+    await ctx.flushUi();
+
+    await ctx.unmountPage();
+
+    // 3. Remount /digest offline -> hidden story art-3 stays excluded across worthYourTime and allArticles, while art-1 read state stays synced
+    const remounted = await mountDigestPage(
+      async () => {
+        throw new TypeError('Failed to fetch');
+      },
+      {
+        pageData: {
+          userId: 'offline-reader',
+          offlineFallback: true,
+          feeds: [],
+          feedCategories: [],
+        },
+      },
+    );
+    vi.stubGlobal('navigator', { onLine: false });
+    await remounted.flushUi();
+
+    expect(remounted.target.textContent).not.toContain(
+      offlineFixture.allArticles[2]!.title,
+    );
+    expect(remounted.target.textContent).toContain(
+      offlineFixture.allArticles[0]!.title,
+    );
+
+    await remounted.unmountPage();
   });
 });

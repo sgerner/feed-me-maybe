@@ -464,4 +464,49 @@ describe('offline article visibility', () => {
       hidden: true,
     });
   });
+
+  it('allows paused feed rows when feedId is set while excluding hidden and rejected items unless showHidden is true', () => {
+    const pausedUnread = {
+      feed_id: 'feed-paused',
+      feed_enabled: 0,
+      hidden: false,
+      thumbs_down: false,
+      saved: false,
+    };
+    const pausedHidden = {
+      ...pausedUnread,
+      hidden: true,
+    };
+    const pausedRejected = {
+      ...pausedUnread,
+      thumbs_down: true,
+      rejected: true,
+    };
+
+    expect(matchesOfflineVisibility(pausedUnread)).toBe(false);
+    expect(
+      matchesOfflineVisibility(pausedUnread, { feedId: 'feed-paused' }),
+    ).toBe(true);
+    expect(
+      matchesOfflineVisibility(pausedUnread, { feedId: 'other-feed' }),
+    ).toBe(false);
+    expect(
+      matchesOfflineVisibility(pausedHidden, { feedId: 'feed-paused' }),
+    ).toBe(false);
+    expect(
+      matchesOfflineVisibility(pausedRejected, { feedId: 'feed-paused' }),
+    ).toBe(false);
+    expect(
+      matchesOfflineVisibility(pausedHidden, {
+        feedId: 'feed-paused',
+        showHidden: true,
+      }),
+    ).toBe(true);
+    expect(
+      matchesOfflineVisibility(pausedRejected, {
+        feedId: 'feed-paused',
+        showHidden: true,
+      }),
+    ).toBe(true);
+  });
 });

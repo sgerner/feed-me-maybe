@@ -4772,4 +4772,302 @@ describe('offline article cache', () => {
       'clear-cache-read-unhidden',
     ]);
   });
+
+  it('preserves paused, suspended, redirect, error, and count fields in CachedLayoutFeedSummary and returns paused-feed archives when feedId is set', async () => {
+    await cacheLayoutFeedSummary('reader', {
+      feeds: [
+        {
+          id: 'feed-retired',
+          url: 'https://retired.example/rss.xml',
+          title: 'Retired Dispatch',
+          icon_url: null,
+          category: 'News',
+          enabled: 0,
+          poll_suspended_reason: 'http_410',
+          last_http_status: 410,
+          redirected_from_url: 'https://legacy.example/rss.xml',
+          error_count: 5,
+          last_fetch_status: 'error',
+          last_fetch_at: 1_760_000_000_000,
+          last_error: 'HTTP 410 Gone',
+          unread_count: 2,
+          saved_count: 1,
+          visible_count: 3,
+        },
+      ],
+      feedCategories: ['News'],
+      totalFeeds: 1,
+      pausedFeeds: 1,
+    });
+
+    const summary = await getCachedLayoutFeedSummary('reader');
+    expect(summary?.feeds?.[0]).toMatchObject({
+      id: 'feed-retired',
+      url: 'https://retired.example/rss.xml',
+      enabled: 0,
+      poll_suspended_reason: 'http_410',
+      last_http_status: 410,
+      redirected_from_url: 'https://legacy.example/rss.xml',
+      error_count: 5,
+      last_fetch_status: 'error',
+      last_fetch_at: 1_760_000_000_000,
+      last_error: 'HTTP 410 Gone',
+      unread_count: 2,
+      saved_count: 1,
+      visible_count: 3,
+    });
+
+    await cacheArticles('reader', [
+      {
+        id: 'paused-unread',
+        feed_id: 'feed-retired',
+        feed_enabled: false,
+        url: 'https://retired.example/1',
+        title: 'Paused Unread',
+        read: false,
+        saved: false,
+        hidden: false,
+      },
+      {
+        id: 'paused-read',
+        feed_id: 'feed-retired',
+        feed_enabled: false,
+        url: 'https://retired.example/2',
+        title: 'Paused Read',
+        read: true,
+        saved: false,
+        hidden: false,
+      },
+      {
+        id: 'paused-saved',
+        feed_id: 'feed-retired',
+        feed_enabled: false,
+        url: 'https://retired.example/3',
+        title: 'Paused Saved',
+        read: true,
+        saved: true,
+        hidden: false,
+      },
+      {
+        id: 'paused-hidden',
+        feed_id: 'feed-retired',
+        feed_enabled: false,
+        url: 'https://retired.example/4',
+        title: 'Paused Hidden',
+        read: false,
+        saved: false,
+        hidden: true,
+      },
+      {
+        id: 'paused-rejected',
+        feed_id: 'feed-retired',
+        feed_enabled: false,
+        url: 'https://retired.example/5',
+        title: 'Paused Rejected',
+        read: false,
+        saved: false,
+        hidden: false,
+        thumbs_down: true,
+      },
+    ]);
+
+    expect(
+      (await getCachedArticles('reader', { visibleOnly: true })).map(
+        (item) => item.id,
+      ),
+    ).toEqual([]);
+
+    expect(
+      (
+        await getCachedArticles('reader', {
+          visibleOnly: true,
+          feedId: 'feed-retired',
+        })
+      )
+        .map((item) => item.id)
+        .sort(),
+    ).toEqual(['paused-read', 'paused-saved', 'paused-unread']);
+
+    expect(
+      (
+        await getCachedArticles('reader', {
+          visibleOnly: true,
+          feedId: 'feed-retired',
+          showHidden: true,
+        })
+      )
+        .map((item) => item.id)
+        .sort(),
+    ).toEqual([
+      'paused-hidden',
+      'paused-read',
+      'paused-rejected',
+      'paused-saved',
+      'paused-unread',
+    ]);
+  });
+
+  it('migrates CachedDigest id, key, and payload.category on category rename and prunes ungrouped category digests', async () => {
+    const { selectCachedBriefing } = await import('#lib/client/digest.ts');
+    const { reconcileCachedFeeds, reconcileCachedDigestsWithOfflineState } =
+      await import('./store');
+    const { enqueueOfflineMutation } = await import('./outbox');
+
+    await cacheDigest('reader', {
+      id: 'briefing-cat-News-7',
+      generatedAt: 1_760_000_000_000,
+      payload: {
+        generatedAt: 1_760_000_000_000,
+        windowDays: 7,
+        category: 'News',
+        feedId: null,
+        aiGenerated: true,
+        synthesisStatus: 'ai',
+        headline: 'News Folder Briefing',
+        summary: 'Category briefing summary',
+        totalArticles: 2,
+        briefing: {
+          headline: 'News Folder Briefing',
+          summary: 'Category briefing summary',
+          topSignal: [
+            {
+              article: {
+                id: 'art-d1',
+                feed_id: 'feed-news-1',
+                feed_title: 'News Feed',
+                feed_category: 'News',
+                url: 'https://news.example/1',
+                title: 'Story One',
+                read: false,
+                saved: false,
+              },
+              reason: 'Top signal',
+              status: 'new',
+              sourceCount: 1,
+              relatedArticleIds: ['art-d1'],
+            },
+          ],
+          worthYourTime: [
+            {
+              article: {
+                id: 'art-d2',
+                feed_id: 'feed-news-1',
+                feed_title: 'News Feed',
+                feed_category: 'News',
+                url: 'https://news.example/2',
+                title: 'Story Two',
+                read: false,
+                saved: false,
+              },
+              reason: 'Worth time',
+              status: 'new',
+              sourceCount: 1,
+              relatedArticleIds: ['art-d2'],
+            },
+          ],
+          whatChanged: [],
+          uncertainty: [],
+        },
+        themes: [
+          {
+            name: 'Policy',
+            summary: 'Theme summary',
+            articles: [
+              {
+                id: 'art-d1',
+                feed_id: 'feed-news-1',
+                feed_category: 'News',
+                url: 'https://news.example/1',
+                title: 'Story One',
+              },
+              {
+                id: 'art-d2',
+                feed_id: 'feed-news-1',
+                feed_category: 'News',
+                url: 'https://news.example/2',
+                title: 'Story Two',
+              },
+            ],
+          },
+        ],
+        allArticles: [
+          {
+            id: 'art-d1',
+            feed_id: 'feed-news-1',
+            feed_category: 'News',
+            url: 'https://news.example/1',
+            title: 'Story One',
+            read: false,
+            saved: false,
+          },
+          {
+            id: 'art-d2',
+            feed_id: 'feed-news-1',
+            feed_category: 'News',
+            url: 'https://news.example/2',
+            title: 'Story Two',
+            read: false,
+            saved: false,
+          },
+        ],
+      },
+    });
+
+    await reconcileCachedFeeds('reader', ['feed-news-1'], {
+      type: 'update',
+      category: 'Tech',
+    });
+
+    const digestsAfterRename = await getCachedDigests('reader');
+    expect(digestsAfterRename).toHaveLength(1);
+    expect(digestsAfterRename[0]?.id).toBe('briefing-cat-Tech-7');
+    expect(digestsAfterRename[0]?.key).toBe('reader\u0000briefing-cat-Tech-7');
+    expect(
+      (digestsAfterRename[0]?.payload as { category?: string }).category,
+    ).toBe('Tech');
+
+    const matched = selectCachedBriefing(digestsAfterRename, {
+      days: 7,
+      category: 'Tech',
+      feedId: null,
+      signature: null,
+    });
+    expect(matched?.id).toBe('briefing-cat-Tech-7');
+
+    // Queue offline hide on art-d1 and save on art-d2 -> reconcileCachedDigestsWithOfflineState removes art-d1 and syncs saved on art-d2
+    await enqueueOfflineMutation('reader', {
+      articleId: 'art-d1',
+      type: 'hide',
+    });
+    await enqueueOfflineMutation('reader', {
+      articleId: 'art-d2',
+      type: 'save',
+    });
+    const reconciled = await reconcileCachedDigestsWithOfflineState(
+      'reader',
+      digestsAfterRename,
+    );
+    const payload = reconciled[0]?.payload as {
+      briefing: {
+        topSignal: Array<{ article: { id: string } }>;
+        worthYourTime: Array<{ article: { id: string; saved?: boolean } }>;
+      };
+      themes: Array<{ articles: Array<{ id: string; saved?: boolean }> }>;
+      allArticles: Array<{ id: string; saved?: boolean }>;
+    };
+    expect(payload.briefing.topSignal).toEqual([]);
+    expect(payload.briefing.worthYourTime[0]?.article).toMatchObject({
+      id: 'art-d2',
+      saved: true,
+    });
+    expect(payload.themes[0]?.articles.map((a) => a.id)).toEqual(['art-d2']);
+    expect(payload.allArticles).toMatchObject([{ id: 'art-d2', saved: true }]);
+
+    // Ungrouping category ('category: null') prunes the category-scoped digest
+    await reconcileCachedFeeds('reader', ['feed-news-1'], {
+      type: 'update',
+      category: null,
+    });
+    expect(await getCachedDigests('reader')).toEqual([]);
+  });
 });

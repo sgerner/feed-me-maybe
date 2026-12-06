@@ -1888,4 +1888,116 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
     expect(mocks.refreshAll).toHaveBeenCalled();
     expect(mocks.addToast).toHaveBeenCalledWith('Saved as default', 'success');
   });
+
+  it('loads cached paused-feed archive offline, passes showHidden when showHiddenContent is true, and triggers mobile Quick jump', async () => {
+    vi.stubGlobal('navigator', { userAgent: 'node', onLine: false });
+    const openQuickJump = vi.fn();
+    mocks.pageStore.url = new URL(
+      'http://localhost/feeds/feed-paused?unread=0&showHidden=1',
+    );
+    mocks.getCachedArticles.mockResolvedValueOnce([
+      {
+        id: 'paused-unread-1',
+        feed_id: 'feed-paused',
+        feed_enabled: 0,
+        title: 'Paused Unread Story',
+        url: 'https://paused.example/1',
+        read: false,
+        saved: false,
+      },
+      {
+        id: 'paused-saved-1',
+        feed_id: 'feed-paused',
+        feed_enabled: 0,
+        title: 'Paused Saved Story',
+        url: 'https://paused.example/2',
+        read: true,
+        saved: true,
+      },
+      {
+        id: 'paused-hidden-1',
+        feed_id: 'feed-paused',
+        feed_enabled: 0,
+        title: 'Paused Hidden Story',
+        url: 'https://paused.example/3',
+        read: false,
+        saved: false,
+        hidden: true,
+      },
+    ]);
+
+    const target = document.getElementById('app') as HTMLElement;
+    mountedInstance = svelteClient.mount(FeedDetailComponent, {
+      target,
+      props: {
+        data: {
+          articles: [],
+          feed: {
+            id: 'feed-paused',
+            error_count: 0,
+            enabled: true,
+            saved_count: 0,
+          },
+          feedId: 'feed-paused',
+          page: 1,
+          totalPages: 1,
+          unreadOnly: false,
+          sort: 'newest',
+          showHiddenContent: true,
+          proxyAvailable: false,
+          snapshotAt: 0,
+        },
+      },
+      context: new Map<unknown, unknown>([
+        ['openQuickJump', openQuickJump],
+        [
+          SHELL_FEED_STATE_CONTEXT_KEY,
+          {
+            getFeeds: () => [
+              {
+                id: 'feed-paused',
+                url: 'https://paused.example/rss.xml',
+                title: 'Paused Archive Feed',
+                category: 'Archive',
+                enabled: 0,
+                unread_count: 1,
+                saved_count: 1,
+                visible_count: 2,
+              },
+            ],
+            getFeedCategories: () => ['Archive'],
+            getSavedSearches: () => [],
+            getUserId: () => 'offline-user',
+            getTotalFeeds: () => 1,
+            getPausedFeeds: () => 1,
+          },
+        ],
+      ]),
+    });
+    svelteClient.flushSync();
+    await flushUi();
+
+    expect(mocks.getCachedArticles).toHaveBeenCalledWith('offline-user', {
+      visibleOnly: true,
+      feedId: 'feed-paused',
+      unreadOnly: false,
+      sort: 'newest',
+      showHidden: true,
+      limit: 150,
+    });
+    expect(target.querySelector('h1')?.textContent?.trim()).toBe(
+      'Paused Archive Feed',
+    );
+    expect(target.textContent).toContain('Disabled');
+    expect(
+      target.querySelector('[data-testid="article-list-stub"]')?.textContent,
+    ).toBe('3');
+
+    const jumpButtons = target.querySelectorAll<HTMLButtonElement>(
+      '[data-quick-jump-trigger]',
+    );
+    expect(jumpButtons).toHaveLength(1);
+    jumpButtons[0]!.click();
+    expect(openQuickJump).toHaveBeenCalledTimes(1);
+  });
 });

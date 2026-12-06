@@ -818,6 +818,9 @@ export type ShellFeedStateContext = {
     category?: string | null;
     unread_count?: number;
     enabled?: boolean | number;
+    poll_suspended_reason?: string | null;
+    last_http_status?: number | null;
+    redirected_from_url?: string | null;
     error_count?: number;
     last_fetch_status?: string | null;
     last_fetch_at?: number | null;
