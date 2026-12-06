@@ -85,12 +85,24 @@ async function fetchModelsDev() {
   return pendingFetch;
 }
 
+export const CUSTOM_AI_PROVIDER_ID = 'custom';
+
+export const CUSTOM_AI_PROVIDER: AiProvider = {
+  id: CUSTOM_AI_PROVIDER_ID,
+  name: 'Custom OpenAI-Compatible',
+  description:
+    'Connect a local Ollama, vLLM, llama.cpp, or custom OpenAI-compatible endpoint.',
+  baseUrl: '',
+  requiredEnvVars: [],
+  models: [],
+};
+
 export async function getProviders(): Promise<AiProvider[]> {
   const data = await fetchModelsDev();
   if (!isRecord(data)) throw new Error('Invalid models.dev catalog');
 
   return Object.entries(data).flatMap(([id, rawProvider]) => {
-    if (!isRecord(rawProvider)) return [];
+    if (id === CUSTOM_AI_PROVIDER_ID || !isRecord(rawProvider)) return [];
     const baseUrl = compatibleBaseUrl(id, rawProvider);
     if (!baseUrl) return [];
 
@@ -136,6 +148,9 @@ function safeNonNegativeNumber(value: unknown): number {
 }
 
 export async function getProvider(id: string): Promise<AiProvider | undefined> {
+  if (id === CUSTOM_AI_PROVIDER_ID) {
+    return CUSTOM_AI_PROVIDER;
+  }
   const providers = await getProviders();
   return providers.find((p) => p.id === id);
 }

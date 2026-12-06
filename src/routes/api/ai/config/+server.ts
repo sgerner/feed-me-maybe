@@ -6,11 +6,13 @@ import type { RequestHandler } from './$types';
 import { encrypt } from '#lib/server/ai/crypto.ts';
 import crypto from 'node:crypto';
 import { getDb } from '#lib/server/db/index.ts';
+import { isLoopbackUrl } from '#lib/server/network.ts';
 import {
-  assertPublicNetworkUrl,
-  isLoopbackUrl,
-  SafeFetchError,
-} from '#lib/server/network.ts';
+  isCustomAiProviderId,
+  isValidCustomModelId,
+  normalizeComparableBaseUrl,
+  validateCustomBaseUrl,
+} from '#lib/server/ai/config-validation.ts';
 import { getProvider } from '#lib/server/ai/models-dev.ts';
 import {
   AI_PROCESS_JOB_TYPE,
@@ -38,17 +40,6 @@ import {
 import { hasArticleAnalysisText } from '#lib/server/ai/prompts.ts';
 import { hasExplicitHide } from '#lib/server/preferences.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
-
-function isValidCustomModelId(value: string): boolean {
-  return (
-    value.length > 0 &&
-    value.length <= 200 &&
-    ![...value].some((character) => {
-      const code = character.charCodeAt(0);
-      return code <= 0x20 || code === 0x7f;
-    })
-  );
-}
 
 export const POST: RequestHandler = async ({ request, locals }) => {
   if (!locals.sessionId)
@@ -102,13 +93,18 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     }
 
     let provider;
-    try {
-      provider = await getProvider(activeConfig.provider_id);
-    } catch {
-      provider = undefined;
+    const activeIsCustom = isCustomAiProviderId(activeConfig.provider_id);
+    if (!activeIsCustom) {
+      try {
+        provider = await getProvider(activeConfig.provider_id);
+      } catch {
+        provider = undefined;
+      }
     }
     const currentModelAvailable = Boolean(
-      (provider || activeConfig.custom_base_url) &&
+      (activeIsCustom
+        ? Boolean(activeConfig.custom_base_url)
+        : Boolean(provider || activeConfig.custom_base_url)) &&
       isValidCustomModelId(activeConfig.model_id.trim()),
     );
     if (!currentModelAvailable) {
@@ -409,19 +405,20 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       hasProviderCredentials(row.api_key_encrypted, row.api_key_nonce),
     ) ?? existingRows[0];
 
+  const isCustomProvider = isCustomAiProviderId(providerIdValue);
   let provider;
   let catalogUnavailable = false;
-  try {
-    provider = await getProvider(providerIdValue);
-  } catch {
-    provider = undefined;
-    catalogUnavailable = true;
+  if (!isCustomProvider) {
+    try {
+      provider = await getProvider(providerIdValue);
+    } catch {
+      provider = undefined;
+      catalogUnavailable = true;
+    }
   }
 
   const rawCustomBaseUrl =
     typeof customBaseUrl === 'string' ? customBaseUrl.trim() : '';
-  const normalizeComparableUrl = (value: string | null | undefined) =>
-    (value ?? '').trim().replace(/\/+$/, '');
   const isCrossProviderSwitch = Boolean(
     previousActive && previousActive.provider_id !== providerIdValue,
   );
@@ -430,24 +427,25 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     allConfigRows.some(
       (row) =>
         row.provider_id !== providerIdValue &&
-        normalizeComparableUrl(row.custom_base_url) ===
-          normalizeComparableUrl(rawCustomBaseUrl),
+        normalizeComparableBaseUrl(row.custom_base_url) ===
+          normalizeComparableBaseUrl(rawCustomBaseUrl),
     );
   const matchesExistingTargetProviderUrl =
     rawCustomBaseUrl.length > 0 &&
     Boolean(existing?.custom_base_url) &&
-    normalizeComparableUrl(existing?.custom_base_url) ===
-      normalizeComparableUrl(rawCustomBaseUrl);
+    normalizeComparableBaseUrl(existing?.custom_base_url) ===
+      normalizeComparableBaseUrl(rawCustomBaseUrl);
   const isCatalogModel = Boolean(
     provider?.models.some((model) => model.id === modelIdValue),
   );
-  const stripUnconfirmedCrossProviderUrl =
-    rawCustomBaseUrl.length > 0 &&
-    confirmCustomBaseUrl !== true &&
-    !matchesExistingTargetProviderUrl &&
-    (confirmCustomBaseUrl === false ||
-      matchesOtherProviderUrl ||
-      (isCrossProviderSwitch && isCatalogModel));
+  const stripUnconfirmedCrossProviderUrl = isCustomProvider
+    ? confirmCustomBaseUrl === false
+    : rawCustomBaseUrl.length > 0 &&
+      confirmCustomBaseUrl !== true &&
+      !matchesExistingTargetProviderUrl &&
+      (confirmCustomBaseUrl === false ||
+        matchesOtherProviderUrl ||
+        (isCrossProviderSwitch && isCatalogModel));
   const effectiveCustomBaseUrl = stripUnconfirmedCrossProviderUrl
     ? ''
     : rawCustomBaseUrl;
@@ -457,55 +455,26 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       ? (existing?.custom_base_url ?? null)
       : null;
   if (effectiveCustomBaseUrl) {
-    let parsedCustomUrl: URL;
-    try {
-      parsedCustomUrl = new URL(effectiveCustomBaseUrl);
-    } catch {
-      return Response.json(
-        { error: 'Custom base URL must be a valid HTTPS or loopback URL' },
-        { status: 400 },
-      );
+    const urlCheck = await validateCustomBaseUrl(effectiveCustomBaseUrl);
+    if (!urlCheck.ok) {
+      return Response.json({ error: urlCheck.error }, { status: 400 });
     }
+    validatedBaseUrl = urlCheck.url;
+  }
 
-    const isLoopback = isLoopbackUrl(parsedCustomUrl);
-    if (
-      parsedCustomUrl.username ||
-      parsedCustomUrl.password ||
-      parsedCustomUrl.search ||
-      parsedCustomUrl.hash ||
-      (parsedCustomUrl.protocol !== 'https:' && !isLoopback)
-    ) {
-      return Response.json(
-        {
-          error:
-            'Custom base URL must use HTTPS or a loopback URL (localhost, 127.0.0.1, or ::1) without credentials, query strings, or fragments',
-        },
-        { status: 400 },
-      );
-    }
-
-    if (isLoopback) {
-      validatedBaseUrl = parsedCustomUrl.href.replace(/\/+$/, '');
-    } else {
-      try {
-        validatedBaseUrl = (
-          await assertPublicNetworkUrl(parsedCustomUrl.href)
-        ).href.replace(/\/+$/, '');
-      } catch (err) {
-        if (err instanceof SafeFetchError) {
-          return Response.json(
-            { error: 'Custom base URL must resolve to a public HTTPS host' },
-            { status: 400 },
-          );
-        }
-        throw err;
-      }
-    }
+  if (isCustomProvider && !validatedBaseUrl) {
+    return Response.json(
+      { error: 'Enter a custom base URL for the custom provider.' },
+      { status: 400 },
+    );
   }
 
   const isCustomModel = Boolean(validatedBaseUrl);
   const canUseProvider = Boolean(
-    provider || isCustomModel || (catalogUnavailable && existing),
+    isCustomProvider ||
+    provider ||
+    isCustomModel ||
+    (catalogUnavailable && existing),
   );
   if (!canUseProvider) {
     return Response.json(
@@ -783,12 +752,18 @@ export const GET: RequestHandler = async ({ locals }) => {
     ),
     model_available: false,
   }));
-  const activeProvider = configs[0]
-    ? await getProvider(configs[0].provider_id).catch(() => undefined)
-    : undefined;
+  const activeIsCustom = Boolean(
+    configs[0] && isCustomAiProviderId(configs[0].provider_id),
+  );
+  const activeProvider =
+    configs[0] && !activeIsCustom
+      ? await getProvider(configs[0].provider_id).catch(() => undefined)
+      : undefined;
   const activeModelAvailable = Boolean(
     configs[0] &&
-    (activeProvider || configs[0].custom_base_url) &&
+    (activeIsCustom
+      ? Boolean(configs[0].custom_base_url)
+      : Boolean(activeProvider || configs[0].custom_base_url)) &&
     isValidCustomModelId(configs[0].model_id.trim()),
   );
   if (configs[0]) configs[0].model_available = activeModelAvailable;
