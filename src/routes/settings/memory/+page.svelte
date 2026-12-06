@@ -1,7 +1,7 @@
 <script lang="ts">
   import { tick } from 'svelte';
   import { fly, fade } from 'svelte/transition';
-  import { invalidateAll } from '$app/navigation';
+  import { refreshAll } from '$app/navigation';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import {
     createFocusGuard,
@@ -114,7 +114,7 @@
 
   async function refreshMemoryData() {
     try {
-      await invalidateAll();
+      await refreshAll();
     } catch {
       // Ignore outside SvelteKit client router context.
     }
