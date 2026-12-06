@@ -25,6 +25,7 @@ export type ArticleCursor = {
   revision?: number;
   ashId?: number;
   uiId?: number;
+  shId?: number;
   score?: number;
   timestamp: number;
   id: string;

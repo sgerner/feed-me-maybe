@@ -40,6 +40,10 @@ import {
   RANKING_REFRESH_RATE_LIMIT_MS,
 } from '#lib/server/ranking-freshness.ts';
 import { getRankingProviderSnapshot } from '#lib/server/ranking-provider.ts';
+import {
+  captureEffectiveScores,
+  recordScoreChangesFromBeforeMap,
+} from '#lib/server/score-history.ts';
 
 const RECENT_RESUME_WINDOW_MS = 60 * 24 * 60 * 60 * 1000;
 const JOB_HISTORY_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
@@ -275,7 +279,9 @@ export function reconcileResumedFeeds(
       staleScoredIds.add(id);
     }
     if (staleScoredIds.size > 0) {
-      const serializedStaleIds = JSON.stringify([...staleScoredIds]);
+      const staleIdList = [...staleScoredIds];
+      const serializedStaleIds = JSON.stringify(staleIdList);
+      const beforeStaleScores = captureEffectiveScores(db, staleIdList);
       db.prepare(
         `
           UPDATE articles AS a
@@ -297,6 +303,10 @@ export function reconcileResumedFeeds(
           WHERE a.id IN (SELECT value FROM json_each(?))
         `,
       ).run(serializedStaleIds);
+      recordScoreChangesFromBeforeMap(db, beforeStaleScores, {
+        now,
+        reason: 'background',
+      });
     }
   }
 

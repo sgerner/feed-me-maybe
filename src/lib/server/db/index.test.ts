@@ -330,6 +330,7 @@ describe('Database initialization', () => {
         21,
         22,
         23,
+        24,
         156,
         162,
         172,
@@ -386,6 +387,31 @@ describe('Database initialization', () => {
         .pluck()
         .all();
       expect(jobIndexes).toContain('idx_jobs_article_lookup');
+      expect(db.pragma('table_info(article_score_history)')).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ name: 'id' }),
+          expect.objectContaining({ name: 'article_id' }),
+          expect.objectContaining({ name: 'before_score' }),
+          expect.objectContaining({ name: 'after_score' }),
+          expect.objectContaining({ name: 'base_watermark' }),
+          expect.objectContaining({ name: 'reason' }),
+          expect.objectContaining({ name: 'trigger_article_id' }),
+          expect.objectContaining({ name: 'created_at' }),
+        ]),
+      );
+      const scoreHistoryIndexes = db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'article_score_history'",
+        )
+        .pluck()
+        .all();
+      expect(scoreHistoryIndexes).toEqual(
+        expect.arrayContaining([
+          'idx_article_score_history_lookup',
+          'idx_article_score_history_trigger_open',
+          'idx_article_score_history_created_at',
+        ]),
+      );
       db.prepare('DELETE FROM schema_migrations WHERE version = 222').run();
 
       // Verify INSERT OR REPLACE and VACUUM keep article_search_map and article_search synchronized
@@ -458,7 +484,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 156, 162, 172, 222,
+        21, 22, 23, 24, 156, 162, 172, 222,
       ]);
       expect(db.pragma('table_info(feeds)')).toEqual(
         expect.arrayContaining([
@@ -906,6 +932,7 @@ describe('Database initialization', () => {
           ALTER TABLE article_ai_metadata DROP COLUMN provider_id;
           ALTER TABLE article_ai_metadata DROP COLUMN model_id;
           ALTER TABLE article_ai_metadata DROP COLUMN custom_base_url;
+          DROP TABLE IF EXISTS article_score_history;
           DELETE FROM schema_migrations WHERE version >= 14;
         `);
         rawV13.pragma('foreign_keys = ON');
@@ -1117,7 +1144,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 156, 162, 172, 222,
+        21, 22, 23, 24, 156, 162, 172, 222,
       ]);
       expect(upgraded.pragma('integrity_check', { simple: true })).toBe('ok');
 
@@ -1336,7 +1363,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 156, 162, 172, 222,
+        21, 22, 23, 24, 156, 162, 172, 222,
       ]);
       expect(
         secondStartup
@@ -1677,7 +1704,8 @@ describe('Database initialization', () => {
           ALTER TABLE article_ai_metadata DROP COLUMN provider_id;
           ALTER TABLE article_ai_metadata DROP COLUMN model_id;
           ALTER TABLE article_ai_metadata DROP COLUMN custom_base_url;
-          DELETE FROM schema_migrations WHERE version IN (22, 23, 162);
+          DROP TABLE IF EXISTS article_score_history;
+          DELETE FROM schema_migrations WHERE version IN (22, 23, 24, 162);
         `);
         rawV16.pragma('foreign_keys = ON');
 
@@ -1797,7 +1825,7 @@ describe('Database initialization', () => {
         rawV16.close();
       }
 
-      // First startup upgrades v19 -> v23
+      // First startup upgrades v19 -> v24
       initializeDatabase();
       // Second startup verifies idempotency on upgraded database
       closeDb();
@@ -1812,7 +1840,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 156, 162, 172, 222,
+        21, 22, 23, 24, 156, 162, 172, 222,
       ]);
       expect(
         db
@@ -2055,7 +2083,8 @@ describe('Database initialization', () => {
           ALTER TABLE article_ai_metadata DROP COLUMN provider_id;
           ALTER TABLE article_ai_metadata DROP COLUMN model_id;
           ALTER TABLE article_ai_metadata DROP COLUMN custom_base_url;
-          DELETE FROM schema_migrations WHERE version IN (17, 18, 19, 22, 23, 162);
+          DROP TABLE IF EXISTS article_score_history;
+          DELETE FROM schema_migrations WHERE version IN (17, 18, 19, 22, 23, 24, 162);
         `);
         rawDb.pragma('foreign_keys = ON');
 
@@ -2387,7 +2416,7 @@ describe('Database initialization', () => {
 
       const expectedVersions = [
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 156, 162, 172, 222,
+        21, 22, 23, 24, 156, 162, 172, 222,
       ];
       expect(
         firstCombined
@@ -2890,7 +2919,7 @@ describe('Database initialization', () => {
       .all();
     expect(afterUpgradeVersions).toEqual([
       1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
-      22, 23, 156, 162, 172, 222,
+      22, 23, 24, 156, 162, 172, 222,
     ]);
     const upgradedIndexes = db
       .prepare(
@@ -3068,7 +3097,7 @@ describe('Database initialization', () => {
         .all(),
     ).toEqual([
       1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
-      22, 23, 156, 162, 172, 222,
+      22, 23, 24, 156, 162, 172, 222,
     ]);
   });
 
@@ -3435,7 +3464,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 156, 162, 172, 222,
+        21, 22, 23, 24, 156, 162, 172, 222,
       ]);
 
       expect(
@@ -3587,7 +3616,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 156, 162, 172, 222,
+        21, 22, 23, 24, 156, 162, 172, 222,
       ]);
     } finally {
       closeDb();
@@ -3647,6 +3676,7 @@ describe('Database initialization', () => {
         ALTER TABLE feeds DROP COLUMN auth_password;
         ALTER TABLE feeds DROP COLUMN cookie_header;
         ALTER TABLE feeds DROP COLUMN user_agent;
+        DROP TABLE IF EXISTS article_score_history;
         DELETE FROM schema_migrations WHERE version >= 14;
       `);
       seedDb.pragma('foreign_keys = ON');
@@ -3743,7 +3773,7 @@ describe('Database initialization', () => {
       const upgradedDb = getDb();
       const expectedUpgradedVersions = [
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 156, 162, 172, 222,
+        21, 22, 23, 24, 156, 162, 172, 222,
       ];
 
       expect(
