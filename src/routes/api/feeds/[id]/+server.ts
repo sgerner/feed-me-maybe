@@ -1215,6 +1215,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
                 params.id,
                 {
                   cssSelector: existing.css_selector,
+                  removeSelector: existing.remove_selector,
                   useProxy: existing.use_proxy,
                   authUsername: existing.auth_username,
                   authPassword: existing.auth_password,

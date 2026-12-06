@@ -129,6 +129,10 @@ async function resolveAppModeCrawl(
       typeof article.feed_css_selector === 'string'
         ? article.feed_css_selector
         : '',
+    removeSelector:
+      typeof article.feed_remove_selector === 'string'
+        ? article.feed_remove_selector
+        : '',
     useProxy: Boolean(article.feed_use_proxy),
     authUsername:
       typeof article.feed_auth_username === 'string'
@@ -159,7 +163,8 @@ async function resolveAppModeCrawl(
     return cachedOrigin;
   };
   const isForceFullWithSelector = (): boolean =>
-    Boolean(settings.cssSelector) && getOrigin() === 'full';
+    Boolean(settings.cssSelector || settings.removeSelector) &&
+    getOrigin() === 'full';
 
   const existingJobs = db
     .prepare(
@@ -185,9 +190,10 @@ async function resolveAppModeCrawl(
 
   const queuedJob = existingJobs.find((job) => job.status === 'queued');
 
-  let forceReextractUnauthenticated = false;
+  let forceReextract = false;
   if (queuedJob) {
     const queuedResult = parseJobResultRecord(queuedJob.result);
+    const queuedPayload = parseJobResultRecord(queuedJob.payload);
     const retryAt =
       typeof queuedResult.retryAt === 'number' &&
       Number.isFinite(queuedResult.retryAt)
@@ -215,11 +221,17 @@ async function resolveAppModeCrawl(
       return { crawlStatus: 'pending', upgraded: false };
     }
     if (
-      Boolean(settings.authFingerprint) &&
-      !settingsMatch &&
-      getOrigin() === 'crawled'
+      queuedPayload.force === true ||
+      (Boolean(
+        settings.authFingerprint ||
+        settings.cssSelector ||
+        settings.removeSelector ||
+        settings.useProxy,
+      ) &&
+        !settingsMatch &&
+        getOrigin() === 'crawled')
     ) {
-      forceReextractUnauthenticated = true;
+      forceReextract = true;
     }
   } else {
     const latestSettled = existingJobs.find(
@@ -247,8 +259,15 @@ async function resolveAppModeCrawl(
       !(latestSettled?.status === 'completed' && latestMatchesSettings) &&
       (getOrigin() === 'crawled' ||
         Boolean(latestSettled && !latestMatchesSettings));
-    if (needsAuthenticatedReextract) {
-      forceReextractUnauthenticated = true;
+    const needsSettingsReextract =
+      Boolean(article.feed_fetch_full_text) &&
+      Boolean(
+        settings.cssSelector || settings.removeSelector || settings.useProxy,
+      ) &&
+      Boolean(latestSettled && !latestMatchesSettings) &&
+      getOrigin() === 'crawled';
+    if (needsAuthenticatedReextract || needsSettingsReextract) {
+      forceReextract = true;
     } else if (
       !article.feed_fetch_full_text ||
       !shouldExtractArticleFullText(article)
@@ -260,9 +279,7 @@ async function resolveAppModeCrawl(
   const outcome = await crawlAndSaveArticleFullText(articleId, {
     interactive: true,
     source: 'app_open',
-    ...(isForceFullWithSelector() || forceReextractUnauthenticated
-      ? { force: true }
-      : {}),
+    ...(isForceFullWithSelector() || forceReextract ? { force: true } : {}),
     now,
   });
   const failedRetryable =

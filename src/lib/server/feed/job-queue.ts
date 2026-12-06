@@ -46,6 +46,7 @@ import {
   shouldCrawlArticleBody,
 } from '#lib/server/feed/body-origin.ts';
 import { stripHtml } from '#lib/server/normalization.ts';
+import * as preferencesMod from '#lib/server/preferences.ts';
 import { hasExplicitHide } from '#lib/server/preferences.ts';
 import {
   getLatestRankingFeedbackTimestamp,
@@ -102,6 +103,7 @@ export type ArticleCrawlJobPayload = {
   articleId: string;
   feedId?: string;
   cssSelector?: string;
+  removeSelector?: string;
   useProxy?: boolean;
   authFingerprint?: string;
   forceOverwrite?: boolean;
@@ -144,12 +146,14 @@ export function getArticleCrawlJobCooldownUntil(
 }
 export type CrawlExtractionSettings = {
   cssSelector: string;
+  removeSelector: string;
   useProxy: boolean;
   authFingerprint: string;
 };
 
 export function normalizeCrawlSettings(input: {
   cssSelector?: string | null;
+  removeSelector?: string | null;
   useProxy?: boolean | number | null;
   authFingerprint?: string | null;
   authUsername?: string | null;
@@ -173,6 +177,10 @@ export function normalizeCrawlSettings(input: {
   return {
     cssSelector:
       typeof input.cssSelector === 'string' ? input.cssSelector.trim() : '',
+    removeSelector:
+      typeof input.removeSelector === 'string'
+        ? input.removeSelector.trim()
+        : '',
     useProxy: Boolean(input.useProxy),
     authFingerprint,
   };
@@ -196,15 +204,21 @@ export function doesCrawlPayloadMatchSettings(
   if (
     (payload.forceOverwrite === true || payload.forceOverwrite === 1) &&
     payload.cssSelector === undefined &&
+    payload.removeSelector === undefined &&
     payload.useProxy === undefined
   ) {
     return recordedAuthFingerprint === expectedAuthFingerprint;
   }
   const recordedSelector =
     typeof payload.cssSelector === 'string' ? payload.cssSelector.trim() : '';
+  const recordedRemoveSelector =
+    typeof payload.removeSelector === 'string'
+      ? payload.removeSelector.trim()
+      : '';
   const recordedUseProxy = Boolean(payload.useProxy);
   return (
     recordedSelector === settings.cssSelector &&
+    recordedRemoveSelector === settings.removeSelector &&
     recordedUseProxy === settings.useProxy &&
     recordedAuthFingerprint === expectedAuthFingerprint
   );
@@ -2306,6 +2320,9 @@ export function queueFallbackScoringAfterTerminalCrawl(
     .prepare(
       `
         SELECT a.id, a.feed_id, a.summary, a.content, a.jev_score,
+               COALESCE(a.read, 0) AS read,
+               COALESCE(a.saved, 0) AS saved,
+               COALESCE(a.thumbs_up, 0) AS thumbs_up,
                a.hidden, a.rejected, a.thumbs_down, a.cleared_at,
                f.enabled AS feed_enabled,
                am.analysis_status
@@ -2322,6 +2339,9 @@ export function queueFallbackScoringAfterTerminalCrawl(
         summary: string | null;
         content: string | null;
         jev_score: number | null;
+        read: number;
+        saved: number;
+        thumbs_up: number;
         hidden: number | null;
         rejected: number | null;
         thumbs_down: number | null;
@@ -2355,6 +2375,43 @@ export function queueFallbackScoringAfterTerminalCrawl(
     )
     .get(ARTICLE_CRAWL_JOB_TYPE, articleId);
   if (activeCrawl) return;
+
+  if (
+    !row.read &&
+    !row.saved &&
+    !row.thumbs_up &&
+    typeof preferencesMod.applyPreferenceModelToArticle === 'function'
+  ) {
+    preferencesMod.applyPreferenceModelToArticle(articleId, { db, now });
+    const refreshed = db
+      .prepare(
+        'SELECT hidden, rejected, thumbs_down, cleared_at FROM articles WHERE id = ?',
+      )
+      .get(articleId) as
+      | {
+          hidden: number | null;
+          rejected: number | null;
+          thumbs_down: number | null;
+          cleared_at: number | null;
+        }
+      | undefined;
+    if (
+      !refreshed ||
+      refreshed.cleared_at != null ||
+      refreshed.hidden ||
+      refreshed.rejected ||
+      refreshed.thumbs_down
+    ) {
+      db.prepare(
+        `DELETE FROM jobs
+         WHERE type IN (?, ?)
+           AND status != 'processing'
+           AND CASE WHEN json_valid(payload) = 1
+                    THEN json_extract(payload, '$.articleId') END = ?`,
+      ).run(AI_PROCESS_JOB_TYPE, JEV_PROCESS_JOB_TYPE, articleId);
+      return;
+    }
+  }
 
   const activeAi = readActiveJob(AI_PROCESS_JOB_TYPE, 'articleId', articleId);
   if (activeAi) {
@@ -2453,7 +2510,8 @@ export function enqueueArticleCrawl(
     .prepare(
       `SELECT a.feed_id, a.read, a.saved, a.content, a.hidden, a.rejected, a.thumbs_down, a.cleared_at,
               f.enabled AS feed_enabled, f.fetch_full_text AS feed_fetch_full_text,
-              f.css_selector AS feed_css_selector, f.use_proxy AS feed_use_proxy,
+              f.css_selector AS feed_css_selector, f.remove_selector AS feed_remove_selector,
+              f.use_proxy AS feed_use_proxy,
               f.auth_username AS feed_auth_username, f.auth_password AS feed_auth_password,
               f.cookie_header AS feed_cookie_header, f.poll_suspended_reason AS feed_poll_suspended_reason
        FROM articles a
@@ -2473,6 +2531,7 @@ export function enqueueArticleCrawl(
         feed_enabled: number | null;
         feed_fetch_full_text: number | null;
         feed_css_selector: string | null;
+        feed_remove_selector: string | null;
         feed_use_proxy: number | null;
         feed_auth_username: string | null;
         feed_auth_password: string | null;
@@ -2508,6 +2567,7 @@ export function enqueueArticleCrawl(
 
   const settings = normalizeCrawlSettings({
     cssSelector: article.feed_css_selector,
+    removeSelector: article.feed_remove_selector,
     useProxy: article.feed_use_proxy,
     authUsername: article.feed_auth_username,
     authPassword: article.feed_auth_password,
@@ -2529,6 +2589,9 @@ export function enqueueArticleCrawl(
         articleId,
         feedId: options.feedId ?? article.feed_id,
         cssSelector: settings.cssSelector,
+        ...(settings.removeSelector
+          ? { removeSelector: settings.removeSelector }
+          : {}),
         useProxy: settings.useProxy,
         ...(settings.authFingerprint
           ? { authFingerprint: settings.authFingerprint }
@@ -2726,6 +2789,7 @@ export function stampLegacyCrawlJobSettingsForFeed(
   feedId: string,
   previousSettings: {
     cssSelector?: string | null;
+    removeSelector?: string | null;
     useProxy?: boolean | number | null;
     authFingerprint?: string | null;
     authUsername?: string | null;
@@ -2751,6 +2815,11 @@ export function stampLegacyCrawlJobSettingsForFeed(
               WHEN json_type(payload, '$.cssSelector') IS NULL THEN ?
               ELSE json_extract(payload, '$.cssSelector')
             END,
+            '$.removeSelector',
+            CASE
+              WHEN json_type(payload, '$.removeSelector') IS NULL THEN ?
+              ELSE json_extract(payload, '$.removeSelector')
+            END,
             '$.useProxy',
             CASE
               WHEN json_type(payload, '$.useProxy') IS NULL
@@ -2767,6 +2836,11 @@ export function stampLegacyCrawlJobSettingsForFeed(
               WHEN json_type(payload, '$.cssSelector') IS NULL THEN ?
               ELSE json_extract(payload, '$.cssSelector')
             END,
+            '$.removeSelector',
+            CASE
+              WHEN json_type(payload, '$.removeSelector') IS NULL THEN ?
+              ELSE json_extract(payload, '$.removeSelector')
+            END,
             '$.useProxy',
             CASE
               WHEN json_type(payload, '$.useProxy') IS NULL
@@ -2779,6 +2853,7 @@ export function stampLegacyCrawlJobSettingsForFeed(
           AND json_valid(payload) = 1
           AND (
             json_type(payload, '$.cssSelector') IS NULL
+            OR json_type(payload, '$.removeSelector') IS NULL
             OR json_type(payload, '$.useProxy') IS NULL
             OR (? = 1 AND json_type(payload, '$.authFingerprint') IS NULL)
           )
@@ -2795,9 +2870,11 @@ export function stampLegacyCrawlJobSettingsForFeed(
     .run(
       stampAuth,
       normalized.cssSelector,
+      normalized.removeSelector,
       normalized.useProxy ? 1 : 0,
       normalized.authFingerprint,
       normalized.cssSelector,
+      normalized.removeSelector,
       normalized.useProxy ? 1 : 0,
       ARTICLE_CRAWL_JOB_TYPE,
       stampAuth,
@@ -2820,10 +2897,13 @@ export function clearFailedArticleCrawlTombstonesForFeed(
   const db = options.db ?? getDb();
   const now = options.now ?? Date.now();
   const feed = db
-    .prepare('SELECT css_selector, use_proxy FROM feeds WHERE id = ?')
+    .prepare(
+      'SELECT css_selector, remove_selector, use_proxy FROM feeds WHERE id = ?',
+    )
     .get(feedId) as
     | {
         css_selector: string | null;
+        remove_selector: string | null;
         use_proxy: number | null;
       }
     | undefined;
@@ -2831,6 +2911,7 @@ export function clearFailedArticleCrawlTombstonesForFeed(
 
   const settings = normalizeCrawlSettings({
     cssSelector: feed.css_selector,
+    removeSelector: feed.remove_selector,
     useProxy: feed.use_proxy,
   });
 
@@ -2960,7 +3041,7 @@ export function enqueueUnreadStubCrawlsForFeed(
   );
   const feed = db
     .prepare(
-      `SELECT id, enabled, fetch_full_text, css_selector, use_proxy,
+      `SELECT id, enabled, fetch_full_text, css_selector, remove_selector, use_proxy,
               auth_username, auth_password, cookie_header, poll_suspended_reason
        FROM feeds
        WHERE id = ?`,
@@ -2971,6 +3052,7 @@ export function enqueueUnreadStubCrawlsForFeed(
         enabled: number | null;
         fetch_full_text: number | null;
         css_selector: string | null;
+        remove_selector: string | null;
         use_proxy: number | null;
         auth_username: string | null;
         auth_password: string | null;
@@ -2987,12 +3069,14 @@ export function enqueueUnreadStubCrawlsForFeed(
 
   const settings = normalizeCrawlSettings({
     cssSelector: feed.css_selector,
+    removeSelector: feed.remove_selector,
     useProxy: feed.use_proxy,
     authUsername: feed.auth_username,
     authPassword: feed.auth_password,
     cookieHeader: feed.cookie_header,
     pollSuspendedReason: feed.poll_suspended_reason,
   });
+  const hasSelector = Boolean(settings.cssSelector || settings.removeSelector);
 
   const txResult = db
     .transaction(() => {
@@ -3035,7 +3119,10 @@ export function enqueueUnreadStubCrawlsForFeed(
                       THEN COALESCE(json_extract(result, '$.upgraded'), 0)
                       ELSE 0
                     END = 1
-                AND TRIM(COALESCE(json_extract(payload, '$.cssSelector'), '')) != ?
+                AND (
+                  TRIM(COALESCE(json_extract(payload, '$.cssSelector'), '')) != ?
+                  OR TRIM(COALESCE(json_extract(payload, '$.removeSelector'), '')) != ?
+                )
               )
               AND NOT (
                 ? = 1
@@ -3051,6 +3138,7 @@ export function enqueueUnreadStubCrawlsForFeed(
           now,
           options.reextractCrawledWithSelector ? 1 : 0,
           settings.cssSelector,
+          settings.removeSelector,
           options.reextractUnauthenticatedCrawls && settings.authFingerprint
             ? 1
             : 0,
@@ -3105,11 +3193,11 @@ export function enqueueUnreadStubCrawlsForFeed(
           content: job.content,
         });
         const forceCandidate = Boolean(
-          options.force || (settings.cssSelector && origin === 'full'),
+          options.force || (hasSelector && origin === 'full'),
         );
         const reextractSelectorCandidate = Boolean(
           options.reextractCrawledWithSelector &&
-          settings.cssSelector &&
+          hasSelector &&
           origin === 'crawled',
         );
         const reextractUnauthenticatedCandidate = Boolean(
@@ -3126,7 +3214,11 @@ export function enqueueUnreadStubCrawlsForFeed(
           (forceCandidate ||
             reextractSelectorCandidate ||
             reextractUnauthenticatedCandidate ||
-            shouldCrawlArticleBody(origin, settings.cssSelector));
+            shouldCrawlArticleBody(
+              origin,
+              settings.cssSelector,
+              settings.removeSelector,
+            ));
         if (!stillEligible) {
           db.prepare("DELETE FROM jobs WHERE id = ? AND status = 'queued'").run(
             job.id,
@@ -3147,6 +3239,9 @@ export function enqueueUnreadStubCrawlsForFeed(
             articleId: job.article_id,
             feedId,
             cssSelector: settings.cssSelector,
+            ...(settings.removeSelector
+              ? { removeSelector: settings.removeSelector }
+              : {}),
             useProxy: settings.useProxy,
             ...(settings.authFingerprint
               ? { authFingerprint: settings.authFingerprint }
@@ -3258,11 +3353,11 @@ export function enqueueUnreadStubCrawlsForFeed(
           result: string | null;
         }>;
         const forceCandidate = Boolean(
-          options.force || (settings.cssSelector && origin === 'full'),
+          options.force || (hasSelector && origin === 'full'),
         );
         const reextractSelectorCandidate = Boolean(
           options.reextractCrawledWithSelector &&
-          settings.cssSelector &&
+          hasSelector &&
           origin === 'crawled',
         );
         const reextractUnauthenticatedCandidate = Boolean(
@@ -3274,7 +3369,11 @@ export function enqueueUnreadStubCrawlsForFeed(
           !forceCandidate &&
           !reextractSelectorCandidate &&
           !reextractUnauthenticatedCandidate &&
-          !shouldCrawlArticleBody(origin, settings.cssSelector)
+          !shouldCrawlArticleBody(
+            origin,
+            settings.cssSelector,
+            settings.removeSelector,
+          )
         ) {
           continue;
         }
@@ -3297,6 +3396,9 @@ export function enqueueUnreadStubCrawlsForFeed(
           articleId: candidate.id,
           feedId,
           cssSelector: settings.cssSelector,
+          ...(settings.removeSelector
+            ? { removeSelector: settings.removeSelector }
+            : {}),
           useProxy: settings.useProxy,
           ...(settings.authFingerprint
             ? { authFingerprint: settings.authFingerprint }
@@ -3410,11 +3512,11 @@ export function enqueueArticleCrawlBackfill(
       const candidates = db
         .prepare(
           `SELECT id, feed_id, summary, content, body_origin, saved,
-                  css_selector, use_proxy, auth_username, auth_password,
+                  css_selector, remove_selector, use_proxy, auth_username, auth_password,
                   cookie_header, poll_suspended_reason
            FROM (
              SELECT a.id, a.feed_id, a.fetched_at, a.summary, a.content,
-                    a.body_origin, a.saved, f.css_selector, f.use_proxy,
+                    a.body_origin, a.saved, f.css_selector, f.remove_selector, f.use_proxy,
                     f.auth_username, f.auth_password, f.cookie_header,
                     f.poll_suspended_reason,
                     ROW_NUMBER() OVER (
@@ -3449,6 +3551,7 @@ export function enqueueArticleCrawlBackfill(
         body_origin: string | null;
         saved: number | null;
         css_selector: string | null;
+        remove_selector: string | null;
         use_proxy: number | null;
         auth_username: string | null;
         auth_password: string | null;
@@ -3494,6 +3597,7 @@ export function enqueueArticleCrawlBackfill(
         }
         const settings = normalizeCrawlSettings({
           cssSelector: candidate.css_selector,
+          removeSelector: candidate.remove_selector,
           useProxy: candidate.use_proxy,
           authUsername: candidate.auth_username,
           authPassword: candidate.auth_password,
@@ -3508,12 +3612,19 @@ export function enqueueArticleCrawlBackfill(
           summary: candidate.summary,
           content: candidate.content,
         });
+        const hasSelector = Boolean(
+          settings.cssSelector || settings.removeSelector,
+        );
         const reextractSelectorCandidate = Boolean(
-          settings.cssSelector && origin === 'crawled',
+          hasSelector && origin === 'crawled',
         );
         if (
           !reextractSelectorCandidate &&
-          !shouldCrawlArticleBody(origin, settings.cssSelector)
+          !shouldCrawlArticleBody(
+            origin,
+            settings.cssSelector,
+            settings.removeSelector,
+          )
         ) {
           continue;
         }
@@ -3521,12 +3632,15 @@ export function enqueueArticleCrawlBackfill(
           articleId: candidate.id,
           feedId: candidate.feed_id,
           cssSelector: settings.cssSelector,
+          ...(settings.removeSelector
+            ? { removeSelector: settings.removeSelector }
+            : {}),
           useProxy: settings.useProxy,
           ...(settings.authFingerprint
             ? { authFingerprint: settings.authFingerprint }
             : {}),
           ...(reextractSelectorCandidate ||
-          Boolean(settings.cssSelector && origin === 'full')
+          Boolean(hasSelector && origin === 'full')
             ? { force: true }
             : {}),
         };
@@ -3614,7 +3728,8 @@ export function retryFailedArticleCrawls(
                    a.id AS article_id, a.feed_id, a.saved, a.summary, a.content,
                    a.body_origin, a.hidden, a.rejected, a.thumbs_down, a.cleared_at,
                    f.enabled AS feed_enabled, f.fetch_full_text AS feed_fetch_full_text,
-                   f.css_selector AS feed_css_selector, f.use_proxy AS feed_use_proxy,
+                   f.css_selector AS feed_css_selector, f.remove_selector AS feed_remove_selector,
+                   f.use_proxy AS feed_use_proxy,
                    f.auth_username AS feed_auth_username, f.auth_password AS feed_auth_password,
                    f.cookie_header AS feed_cookie_header, f.poll_suspended_reason AS feed_poll_suspended_reason
             FROM jobs j
@@ -3659,6 +3774,7 @@ export function retryFailedArticleCrawls(
         feed_enabled: number | null;
         feed_fetch_full_text: number | null;
         feed_css_selector: string | null;
+        feed_remove_selector: string | null;
         feed_use_proxy: number | null;
         feed_auth_username: string | null;
         feed_auth_password: string | null;
@@ -3714,6 +3830,7 @@ export function retryFailedArticleCrawls(
 
         const settings = normalizeCrawlSettings({
           cssSelector: row.feed_css_selector,
+          removeSelector: row.feed_remove_selector,
           useProxy: row.feed_use_proxy,
           authUsername: row.feed_auth_username,
           authPassword: row.feed_auth_password,
@@ -3725,12 +3842,18 @@ export function retryFailedArticleCrawls(
           articleId: row.article_id,
           feedId: row.feed_id,
           cssSelector: settings.cssSelector,
+          ...(settings.removeSelector
+            ? { removeSelector: settings.removeSelector }
+            : {}),
           useProxy: settings.useProxy,
           ...(settings.authFingerprint
             ? { authFingerprint: settings.authFingerprint }
             : {}),
           ...(existingPayload.force === true ||
-          Boolean(settings.cssSelector && origin === 'full')
+          Boolean(
+            (settings.cssSelector || settings.removeSelector) &&
+            origin === 'full',
+          )
             ? { force: true }
             : {}),
           ...(row.saved ? { interactive: true } : {}),
@@ -3973,6 +4096,7 @@ export function enqueueArticleCrawlBatch(
     now?: number;
     db?: Database.Database;
     queuedIds?: Set<string>;
+    activeOrQueuedIds?: Set<string>;
   } = {},
 ): number {
   const uniqueIds = [...new Set(articleIds)].filter(Boolean);
@@ -4002,7 +4126,7 @@ export function enqueueArticleCrawlBatch(
         .prepare(
           `SELECT a.id, a.feed_id, a.body_origin, a.summary, a.content,
                   COALESCE(a.saved, 0) AS saved,
-                  f.css_selector, COALESCE(f.use_proxy, 0) AS use_proxy,
+                  f.css_selector, f.remove_selector, COALESCE(f.use_proxy, 0) AS use_proxy,
                   f.auth_username, f.auth_password, f.cookie_header,
                   f.poll_suspended_reason
            FROM articles a
@@ -4023,6 +4147,7 @@ export function enqueueArticleCrawlBatch(
         content: string | null;
         saved: number;
         css_selector: string | null;
+        remove_selector: string | null;
         use_proxy: number;
         auth_username: string | null;
         auth_password: string | null;
@@ -4038,6 +4163,7 @@ export function enqueueArticleCrawlBatch(
         }
         const settings = normalizeCrawlSettings({
           cssSelector: row.css_selector,
+          removeSelector: row.remove_selector,
           useProxy: row.use_proxy,
           authUsername: row.auth_username,
           authPassword: row.auth_password,
@@ -4049,7 +4175,13 @@ export function enqueueArticleCrawlBatch(
           summary: row.summary,
           content: row.content,
         });
-        if (!shouldCrawlArticleBody(origin, settings.cssSelector)) {
+        if (
+          !shouldCrawlArticleBody(
+            origin,
+            settings.cssSelector,
+            settings.removeSelector,
+          )
+        ) {
           continue;
         }
         eligibleMetaById.set(row.id, {
@@ -4097,6 +4229,7 @@ export function enqueueArticleCrawlBatch(
           doesCrawlPayloadMatchSettings(row.payload, meta.settings)
         ) {
           blockedIds.add(row.article_id);
+          options.activeOrQueuedIds?.add(row.article_id);
         }
         continue;
       }
@@ -4135,15 +4268,20 @@ export function enqueueArticleCrawlBatch(
         articleId,
         feedId: options.feedId ?? meta.feedId,
         cssSelector: meta.settings.cssSelector,
+        ...(meta.settings.removeSelector
+          ? { removeSelector: meta.settings.removeSelector }
+          : {}),
         useProxy: meta.settings.useProxy,
         ...(meta.settings.authFingerprint
           ? { authFingerprint: meta.settings.authFingerprint }
           : {}),
-        ...(meta.settings.cssSelector && meta.origin === 'full'
+        ...((meta.settings.cssSelector || meta.settings.removeSelector) &&
+        meta.origin === 'full'
           ? { force: true }
           : {}),
       });
       options.queuedIds?.add(articleId);
+      options.activeOrQueuedIds?.add(articleId);
     }
 
     return insertQueuedJobsBatch(
@@ -4201,7 +4339,7 @@ export function settleArticleCrawlJob(
   const feedMeta = db
     .prepare(
       `
-        SELECT a.feed_id, f.css_selector, f.use_proxy,
+        SELECT a.feed_id, f.css_selector, f.remove_selector, f.use_proxy,
                f.auth_username, f.auth_password, f.cookie_header,
                f.poll_suspended_reason
         FROM articles a
@@ -4213,6 +4351,7 @@ export function settleArticleCrawlJob(
     | {
         feed_id: string;
         css_selector: string | null;
+        remove_selector: string | null;
         use_proxy: number | null;
         auth_username: string | null;
         auth_password: string | null;
@@ -4222,6 +4361,7 @@ export function settleArticleCrawlJob(
     | undefined;
   const settings = normalizeCrawlSettings({
     cssSelector: feedMeta?.css_selector,
+    removeSelector: feedMeta?.remove_selector,
     useProxy: feedMeta?.use_proxy,
     authUsername: feedMeta?.auth_username,
     authPassword: feedMeta?.auth_password,
@@ -4233,6 +4373,9 @@ export function settleArticleCrawlJob(
     articleId,
     ...(effectiveFeedId ? { feedId: effectiveFeedId } : {}),
     cssSelector: settings.cssSelector,
+    ...(settings.removeSelector
+      ? { removeSelector: settings.removeSelector }
+      : {}),
     useProxy: settings.useProxy,
     ...(settings.authFingerprint
       ? { authFingerprint: settings.authFingerprint }
@@ -4252,11 +4395,16 @@ export function settleArticleCrawlJob(
       const queuedPayloadWithoutAuth = { ...queued.payload };
       delete (queuedPayloadWithoutAuth as Record<string, unknown>)
         .authFingerprint;
+      delete (queuedPayloadWithoutAuth as Record<string, unknown>)
+        .removeSelector;
       const mergedQueuedPayload = JSON.stringify({
         ...queuedPayloadWithoutAuth,
         articleId,
         ...(effectiveFeedId ? { feedId: effectiveFeedId } : {}),
         cssSelector: settings.cssSelector,
+        ...(settings.removeSelector
+          ? { removeSelector: settings.removeSelector }
+          : {}),
         useProxy: settings.useProxy,
         ...(settings.authFingerprint
           ? { authFingerprint: settings.authFingerprint }

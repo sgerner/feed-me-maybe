@@ -1811,6 +1811,7 @@ export function importOpml(xml: string): OpmlImportSummary {
             feedId,
             {
               cssSelector: initial.css_selector ?? '',
+              removeSelector: initial.remove_selector ?? '',
               useProxy: initial.use_proxy ? 1 : 0,
             },
             db,
