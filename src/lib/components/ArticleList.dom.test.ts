@@ -1,6 +1,7 @@
 import { flushSync, mount, tick, unmount } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { READER_QUEUE_STORAGE_KEY } from '#lib/reader-queue.ts';
+import { getToasts, removeToast } from '#lib/stores/toast.svelte.ts';
 import { setupDomTestEnv, type DomTestEnv } from '#lib/test-utils/dom.ts';
 import {
   SHORTCUT_SHELL_CONTEXT_KEY,
@@ -1184,6 +1185,401 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
       expect(navMocks.refreshAll).not.toHaveBeenCalled();
     } finally {
       mainEl.remove();
+    }
+  });
+
+  it('keeps focus on sentinelEl off BODY when removing the 25th card with hasMore=true and focuses the first page-2 .article-card-link on load completion', async () => {
+    pageState.page.url = new URL('http://localhost/saved');
+    Object.defineProperty(env.window, 'location', {
+      value: new URL('http://localhost/saved'),
+      configurable: true,
+    });
+    const mainEl = env.document.createElement('main');
+    mainEl.id = 'main-content';
+    Object.defineProperty(mainEl, 'scrollTop', {
+      value: 0,
+      writable: true,
+      configurable: true,
+    });
+    Object.defineProperty(mainEl, 'clientHeight', {
+      value: 800,
+      configurable: true,
+    });
+    Object.defineProperty(mainEl, 'scrollHeight', {
+      value: 600,
+      configurable: true,
+    });
+    env.container.appendChild(mainEl);
+
+    let resolvePage2Fetch!: (res: Response) => void;
+    const fetchMock = vi.fn(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolvePage2Fetch = resolve;
+        }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    csrfMocks.fetchWithCsrf.mockImplementation(async () =>
+      Response.json({
+        operationId: 'op-unsave-25',
+        changes: [
+          {
+            changed: true,
+            after: {
+              read: false,
+              saved: false,
+              hidden: false,
+              thumbsUp: false,
+              thumbsDown: false,
+            },
+          },
+        ],
+      }),
+    );
+
+    // Simulate the 25th (final loaded page-1) card remaining on screen while hasMore is true
+    mounted = mount(ArticleList, {
+      target: mainEl,
+      props: {
+        articles: [
+          {
+            id: 'card-25',
+            feed_id: 'feed-1',
+            feed_title: 'Systems Weekly',
+            title: '25th Saved Story',
+            url: 'https://publisher.example.com/25',
+            read: false,
+            saved: true,
+            hidden: false,
+          },
+        ],
+        savedOnly: true,
+        initialPage: 1,
+        totalPages: 2,
+        initialHasMore: true,
+        initialNextCursor: 'cursor-page-2',
+        showInfiniteScroll: true,
+        loadMoreSearchParams: { saved: '1', snapshotAt: '1700000000000' },
+      },
+    });
+    flushSync();
+
+    const unsaveBtn = mainEl.querySelector(
+      'button[aria-label="Save 25th Saved Story"][aria-pressed="true"]',
+    ) as HTMLButtonElement;
+    expect(unsaveBtn).toBeTruthy();
+    unsaveBtn.focus();
+    expect(env.document.activeElement).toBe(unsaveBtn);
+
+    unsaveBtn.click();
+    flushSync();
+    await tick();
+
+    // Immediately after card-25 unmounts, focus moves to sentinelEl (never BODY) with polite status text
+    expect(env.document.activeElement).not.toBe(env.document.body);
+    const activeSentinel = env.document.activeElement as HTMLElement;
+    expect(activeSentinel.getAttribute('role')).toBe('status');
+    expect(activeSentinel.getAttribute('aria-live')).toBe('polite');
+    expect(activeSentinel.getAttribute('tabindex')).toBe('-1');
+    expect(activeSentinel.textContent).toContain('Loading more articles...');
+
+    await vi.waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+    expect(env.document.activeElement).toBe(activeSentinel);
+
+    resolvePage2Fetch(
+      Response.json({
+        articles: [
+          {
+            id: 'page2-card-1',
+            feed_id: 'feed-1',
+            feed_title: 'Systems Weekly',
+            title: 'First Page 2 Saved Story',
+            url: 'https://publisher.example.com/26',
+            read: false,
+            saved: true,
+            hidden: false,
+          },
+          {
+            id: 'page2-card-2',
+            feed_id: 'feed-1',
+            feed_title: 'Systems Weekly',
+            title: 'Second Page 2 Saved Story',
+            url: 'https://publisher.example.com/27',
+            read: false,
+            saved: true,
+            hidden: false,
+          },
+        ],
+        page: 2,
+        hasMore: false,
+        nextCursor: null,
+      }),
+    );
+
+    await vi.waitFor(() => {
+      const firstPage2Link = mainEl.querySelector(
+        '#article-page2-card-1 a.article-card-link',
+      );
+      expect(firstPage2Link).toBeTruthy();
+      expect(env.document.activeElement).toBe(firstPage2Link);
+    });
+
+    // Also verify when automatic loadMore fails after removing the final card, focus moves to PaginationControl Retry button
+    await unmount(mounted);
+    mounted = null;
+    mainEl.innerHTML = '';
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response('Server error', { status: 500 })),
+    );
+
+    mounted = mount(ArticleList, {
+      target: mainEl,
+      props: {
+        articles: [
+          {
+            id: 'card-fail-25',
+            feed_id: 'feed-1',
+            feed_title: 'Systems Weekly',
+            title: '25th Story Before Failure',
+            url: 'https://publisher.example.com/fail-25',
+            read: false,
+            saved: true,
+            hidden: false,
+          },
+        ],
+        savedOnly: true,
+        initialPage: 1,
+        totalPages: 2,
+        initialHasMore: true,
+        initialNextCursor: 'cursor-page-2-fail',
+        showInfiniteScroll: true,
+        loadMoreSearchParams: { saved: '1', snapshotAt: '1700000000000' },
+      },
+    });
+    flushSync();
+
+    const failUnsaveBtn = mainEl.querySelector(
+      'button[aria-label="Save 25th Story Before Failure"][aria-pressed="true"]',
+    ) as HTMLButtonElement;
+    failUnsaveBtn.focus();
+    failUnsaveBtn.click();
+    flushSync();
+
+    await vi.waitFor(() => {
+      const retryBtn = Array.from(mainEl.querySelectorAll('button')).find(
+        (btn) => btn.textContent?.includes('Retry'),
+      );
+      expect(retryBtn).toBeTruthy();
+      expect(env.document.activeElement).toBe(retryBtn);
+    });
+  });
+
+  it('exposes a named region on emptyState, focuses its CTA first when rendered, and restores card title focus on HTTP 500 rollback or toast Undo without stealing external focus', async () => {
+    for (const toast of [...getToasts()]) {
+      removeToast(toast.id);
+    }
+    pageState.page.url = new URL('http://localhost/inbox');
+    const headerButton = env.document.createElement('button');
+    headerButton.type = 'button';
+    headerButton.textContent = 'Sidebar Nav Control';
+    env.container.appendChild(headerButton);
+
+    const mainEl = env.document.createElement('main');
+    mainEl.id = 'main-content';
+    env.container.appendChild(mainEl);
+
+    // 1. When emptyCtaHref is rendered, removing sole card focuses CTA inside named emptyState region, and HTTP 500 restores .article-card-link focus
+    let rejectTriage!: (err: Error) => void;
+    csrfMocks.fetchWithCsrf.mockImplementationOnce(
+      () =>
+        new Promise<Response>((_resolve, reject) => {
+          rejectTriage = reject;
+        }),
+    );
+
+    mounted = mount(ArticleList, {
+      target: mainEl,
+      props: {
+        articles: [
+          {
+            id: 'solo-inbox-1',
+            feed_id: 'feed-1',
+            feed_title: 'Systems Weekly',
+            title: 'Sole Inbox Story',
+            url: 'https://publisher.example.com/solo-1',
+            read: false,
+            saved: false,
+            hidden: false,
+          },
+        ],
+        unreadOnly: true,
+        initialHasMore: false,
+        showInfiniteScroll: false,
+        emptyTitle: 'Inbox caught up',
+        emptyMessage: 'Everything unread has been triaged.',
+        emptyCtaHref: '/feeds',
+        emptyCtaLabel: 'Manage feeds',
+      },
+    });
+    flushSync();
+
+    const hideBtn = mainEl.querySelector(
+      'button[aria-label="Hide Sole Inbox Story"]',
+    ) as HTMLButtonElement;
+    hideBtn.focus();
+    hideBtn.click();
+    flushSync();
+    await tick();
+
+    const emptyRegion = mainEl.querySelector(
+      '[role="region"]',
+    ) as HTMLElement | null;
+    expect(emptyRegion).toBeTruthy();
+    const labelId = emptyRegion!.getAttribute('aria-labelledby');
+    expect(labelId).toBeTruthy();
+    expect(env.document.getElementById(labelId!)?.textContent?.trim()).toBe(
+      'Inbox caught up',
+    );
+    const ctaLink = emptyRegion!.querySelector(
+      'a[href="/feeds"]',
+    ) as HTMLAnchorElement;
+    expect(ctaLink).toBeTruthy();
+    expect(env.document.activeElement).toBe(ctaLink);
+
+    // Trigger HTTP 500 / network failure rollback -> focus returns to restored card title link
+    rejectTriage(new Error('HTTP 500'));
+    await vi.waitFor(() => {
+      const restoredLink = mainEl.querySelector(
+        '#article-solo-inbox-1 a.article-card-link',
+      );
+      expect(restoredLink).toBeTruthy();
+      expect(env.document.activeElement).toBe(restoredLink);
+    });
+
+    // Verify rollback NEVER steals focus if user tabbed to sidebar/header control while request was in flight
+    let rejectSecondTriage!: (err: Error) => void;
+    csrfMocks.fetchWithCsrf.mockImplementationOnce(
+      () =>
+        new Promise<Response>((_resolve, reject) => {
+          rejectSecondTriage = reject;
+        }),
+    );
+    const hideBtnAgain = mainEl.querySelector(
+      'button[aria-label="Hide Sole Inbox Story"]',
+    ) as HTMLButtonElement;
+    hideBtnAgain.focus();
+    hideBtnAgain.click();
+    flushSync();
+    await tick();
+    headerButton.focus();
+    expect(env.document.activeElement).toBe(headerButton);
+
+    rejectSecondTriage(new Error('HTTP 500'));
+    await vi.waitFor(() => {
+      expect(mainEl.querySelector('#article-solo-inbox-1')).toBeTruthy();
+    });
+    await tick();
+    expect(env.document.activeElement).toBe(headerButton);
+
+    await unmount(mounted);
+    mounted = null;
+    mainEl.innerHTML = '';
+    for (const toast of [...getToasts()]) {
+      removeToast(toast.id);
+    }
+
+    // 2. When emptyCtaHref={null} (/saved or /history), emptyState itself receives focus, and toast Undo restores .article-card-link focus
+    pageState.page.url = new URL('http://localhost/saved');
+    csrfMocks.fetchWithCsrf
+      .mockResolvedValueOnce(
+        Response.json({
+          operationId: 'op-unsave-solo',
+          changes: [
+            {
+              changed: true,
+              after: {
+                read: false,
+                saved: false,
+                hidden: false,
+                thumbsUp: false,
+                thumbsDown: false,
+              },
+            },
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          restoredArticleIds: ['solo-saved-1'],
+          conflicts: [],
+          serverRevision: 20,
+        }),
+      );
+
+    mounted = mount(ArticleList, {
+      target: mainEl,
+      props: {
+        articles: [
+          {
+            id: 'solo-saved-1',
+            feed_id: 'feed-1',
+            feed_title: 'Systems Weekly',
+            title: 'Sole Saved Story',
+            url: 'https://publisher.example.com/solo-saved',
+            read: false,
+            saved: true,
+            hidden: false,
+          },
+        ],
+        savedOnly: true,
+        initialHasMore: false,
+        showInfiniteScroll: true,
+        emptyTitle: 'No saved articles',
+        emptyMessage: 'Save an article to read it later.',
+        emptyCtaHref: null,
+      },
+    });
+    flushSync();
+
+    const unsaveSoloBtn = mainEl.querySelector(
+      'button[aria-label="Save Sole Saved Story"][aria-pressed="true"]',
+    ) as HTMLButtonElement;
+    unsaveSoloBtn.focus();
+    unsaveSoloBtn.click();
+    flushSync();
+    await tick();
+
+    const savedEmptyRegion = mainEl.querySelector(
+      '[role="region"]',
+    ) as HTMLElement;
+    expect(savedEmptyRegion).toBeTruthy();
+    const savedLabelId = savedEmptyRegion.getAttribute('aria-labelledby')!;
+    expect(env.document.getElementById(savedLabelId)?.textContent?.trim()).toBe(
+      'No saved articles',
+    );
+    expect(env.document.activeElement).toBe(savedEmptyRegion);
+
+    // Wait for toast with Undo action, then invoke Undo while focus is in emptyState
+    await vi.waitFor(() => {
+      expect(getToasts().some((t) => t.action?.label === 'Undo')).toBe(true);
+    });
+    const undoToast = getToasts().find((t) => t.action?.label === 'Undo')!;
+    await undoToast.action!.run();
+    flushSync();
+    await tick();
+
+    const restoredSavedLink = mainEl.querySelector(
+      '#article-solo-saved-1 a.article-card-link',
+    );
+    expect(restoredSavedLink).toBeTruthy();
+    expect(env.document.activeElement).toBe(restoredSavedLink);
+
+    for (const toast of [...getToasts()]) {
+      removeToast(toast.id);
     }
   });
 });
