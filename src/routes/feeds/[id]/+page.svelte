@@ -26,8 +26,9 @@
   import { page as pageStore } from '$app/state';
   import { normalizeCategory } from '#lib/category.ts';
   import {
-    extractRedirectTargetUrlFromError,
+    extractPendingRedirectTargetUrl,
     formatUrlOriginHost,
+    isCrossOriginFeedUrlEdit,
     sanitizeDisplayHttpUrl,
   } from '#lib/redirect-banner.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
@@ -190,18 +191,6 @@
   let clearCookieHeader = $state(false);
   let userAgent = $state('');
 
-  const hasConfiguredSensitiveHeaders = $derived(
-    Boolean(
-      authUsername.trim() ||
-      authPassword.length > 0 ||
-      ((feed.has_auth_password || feed.auth_password_unreadable) &&
-        !clearAuthPassword) ||
-      cookieHeader.trim().length > 0 ||
-      ((feed.has_cookie_header || feed.cookie_header_unreadable) &&
-        !clearCookieHeader),
-    ),
-  );
-
   let removeSelector = $state('');
   let reloadingArticles = $state(false);
 
@@ -230,6 +219,9 @@
   });
 
   const isSelectingCandidate = $derived(urlCandidates.length > 1);
+  const effectiveEditedFeedUrl = $derived(
+    isSelectingCandidate ? selectedCandidateUrl : feedUrl,
+  );
   const selectedCandidate = $derived(
     urlCandidates.find(
       (candidate) =>
@@ -281,8 +273,55 @@
         feed.poll_suspended_reason === 'duplicate_redirect'),
   );
   const redirectBannerTargetUrl = $derived(
-    extractRedirectTargetUrlFromError(feed.last_error),
+    extractPendingRedirectTargetUrl(feed.source_metadata, feed.last_error),
   );
+  const willResetCredentialsForCrossOriginEdit = $derived(
+    !pendingCredentialRedirectConfirm &&
+      isCrossOriginFeedUrlEdit(feed.url, effectiveEditedFeedUrl),
+  );
+  const hasConfiguredSensitiveHeaders = $derived(
+    Boolean(
+      (authUsername.trim() &&
+        (!willResetCredentialsForCrossOriginEdit || authPassword.length > 0)) ||
+      authPassword.length > 0 ||
+      ((feed.has_auth_password || feed.auth_password_unreadable) &&
+        !clearAuthPassword &&
+        !willResetCredentialsForCrossOriginEdit) ||
+      cookieHeader.trim().length > 0 ||
+      ((feed.has_cookie_header || feed.cookie_header_unreadable) &&
+        !clearCookieHeader &&
+        !willResetCredentialsForCrossOriginEdit),
+    ),
+  );
+  const hasSavedSecretsSubjectToCrossOriginReset = $derived(
+    Boolean(
+      feed.auth_username ||
+      feed.has_auth_password ||
+      feed.auth_password_unreadable ||
+      feed.has_cookie_header ||
+      feed.cookie_header_unreadable,
+    ),
+  );
+  const canAdoptRedirectTargetUrl = $derived(
+    Boolean(
+      redirectBannerTargetUrl &&
+      (feed.poll_suspended_reason === 'auth_redirect' ||
+        feed.poll_suspended_reason === 'duplicate_redirect') &&
+      sanitizeDisplayHttpUrl(feedUrl) !== redirectBannerTargetUrl,
+    ),
+  );
+
+  async function adoptRedirectTargetUrl() {
+    if (!redirectBannerTargetUrl || saving) return;
+    feedUrl = redirectBannerTargetUrl;
+    pendingCredentialRedirectConfirm = false;
+    saveError = '';
+    if (saveErrorField === 'url') {
+      saveErrorField = null;
+    }
+    await tick();
+    feedUrlInputEl?.focus();
+  }
   const redirectFromHost = $derived(formatUrlOriginHost(feed.url));
   const redirectToHost = $derived(formatUrlOriginHost(redirectBannerTargetUrl));
   const redirectFromDisplay = $derived(
@@ -594,6 +633,21 @@
       cookieHeader = '';
       clearCookieHeader = false;
       removeSelector = String(incomingFeed.remove_selector ?? '');
+    }
+  });
+
+  let lastAutoOpenedSettingsKey = '';
+  $effect(() => {
+    const feedKey = String(pageData.feedId || '');
+    const settingsParam = pageStore.url?.searchParams?.get('settings');
+    if (settingsParam === '1') {
+      const nextKey = `${feedKey}::settings=1`;
+      if (lastAutoOpenedSettingsKey !== nextKey) {
+        lastAutoOpenedSettingsKey = nextKey;
+        showSettings = true;
+      }
+    } else {
+      lastAutoOpenedSettingsKey = '';
     }
   });
 
@@ -1019,7 +1073,12 @@
       if (removeSelector.trim() !== existingRemoveSelector) {
         payload.remove_selector = removeSelector.trim();
       }
-      if (authUsername.trim() !== existingAuthUsername) {
+      if (
+        authUsername.trim() !== existingAuthUsername ||
+        (willResetCredentialsForCrossOriginEdit &&
+          authPassword.length > 0 &&
+          authUsername.trim().length > 0)
+      ) {
         payload.auth_username = authUsername.trim();
       }
       if (authPassword.length > 0) {
@@ -2088,9 +2147,28 @@
             {/if}
           </div>
         {:else}
-          <label class="label">
-            <span class="mb-1 block text-sm font-medium">Feed URL</span>
+          <div class="label">
+            <div class="mb-1 flex flex-wrap items-center justify-between gap-2">
+              <label for="feed-settings-url" class="text-sm font-medium">
+                Feed URL
+              </label>
+              {#if canAdoptRedirectTargetUrl}
+                <button
+                  type="button"
+                  class="text-xs font-medium text-primary-300 underline underline-offset-2 hover:text-primary-200"
+                  aria-disabled={saving}
+                  onclick={(event) => {
+                    if (guardAriaDisabledClick(event, saving)) return;
+                    void adoptRedirectTargetUrl();
+                  }}
+                  onkeydown={(event) => guardAriaDisabledKeydown(event, saving)}
+                >
+                  Adopt target URL
+                </button>
+              {/if}
+            </div>
             <input
+              id="feed-settings-url"
               bind:this={feedUrlInputEl}
               class="input glass-input"
               type="text"
@@ -2112,7 +2190,12 @@
                 ? 'feed-settings-error'
                 : undefined}
             />
-          </label>
+            {#if canAdoptRedirectTargetUrl && redirectBannerTargetUrl}
+              <p class="mt-1 break-all text-xs text-warning-300">
+                Pending redirect target: {redirectBannerTargetUrl}
+              </p>
+            {/if}
+          </div>
         {/if}
         <label class="label">
           <span class="mb-1 block text-sm font-medium">Category</span>
@@ -2283,10 +2366,26 @@
               Authentication &amp; Request Headers
             </h2>
             <p class="mt-0.5 text-xs text-surface-300">
-              Passwords and cookies are encrypted at rest and omitted from OPML
-              exports. Leave secret fields blank to keep saved values.
+              {#if willResetCredentialsForCrossOriginEdit && hasSavedSecretsSubjectToCrossOriginReset}
+                Changing the feed URL to a new origin resets saved credentials
+                on save. Enter new credentials below if the target origin
+                requires authentication.
+              {:else}
+                Passwords and cookies are encrypted at rest and omitted from
+                OPML exports. Leave secret fields blank to keep saved values.
+              {/if}
             </p>
           </div>
+          {#if willResetCredentialsForCrossOriginEdit && hasSavedSecretsSubjectToCrossOriginReset}
+            <p
+              class="mb-4 rounded-sm border border-warning-500/25 bg-warning-500/10 px-3 py-2 text-xs text-warning-200"
+              role="status"
+            >
+              Cross-origin URL change detected: saved credentials from
+              {redirectFromDisplay} will be cleared unless you enter credentials for
+              the new origin before saving.
+            </p>
+          {/if}
 
           <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
             <label class="label block">
@@ -2337,21 +2436,32 @@
                       >
                         Will clear on save
                       </span>
-                      <button
-                        type="button"
-                        class="text-xs font-medium text-primary-300 underline underline-offset-2 hover:text-primary-200"
-                        aria-disabled={saving}
-                        onclick={(event) => {
-                          if (guardAriaDisabledClick(event, saving)) return;
-                          clearAuthPassword = false;
-                        }}
-                        onkeydown={(event) =>
-                          guardAriaDisabledKeydown(event, saving)}
+                      {#if !willResetCredentialsForCrossOriginEdit}
+                        <button
+                          type="button"
+                          class="text-xs font-medium text-primary-300 underline underline-offset-2 hover:text-primary-200"
+                          aria-disabled={saving}
+                          onclick={(event) => {
+                            if (guardAriaDisabledClick(event, saving)) return;
+                            clearAuthPassword = false;
+                          }}
+                          onkeydown={(event) =>
+                            guardAriaDisabledKeydown(event, saving)}
+                        >
+                          {feed.auth_password_unreadable
+                            ? 'Undo clear'
+                            : 'Keep saved'}
+                        </button>
+                      {/if}
+                    {:else if willResetCredentialsForCrossOriginEdit}
+                      <span
+                        class="rounded-sm px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider"
+                        style="background: color-mix(in oklch, var(--color-warning-500) 15%, transparent); color: var(--color-warning-300);"
                       >
-                        {feed.auth_password_unreadable
-                          ? 'Undo clear'
-                          : 'Keep saved'}
-                      </button>
+                        {authPassword.length > 0
+                          ? 'Replacing on save'
+                          : 'Cross-origin reset'}
+                      </span>
                     {:else if feed.auth_password_unreadable}
                       <span
                         class="rounded-sm px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider"
@@ -2414,11 +2524,14 @@
                 }}
                 placeholder={clearAuthPassword
                   ? 'Password will be removed on save'
-                  : feed.auth_password_unreadable
-                    ? 'Enter a new password to replace unreadable password'
-                    : feed.has_auth_password
-                      ? 'Leave blank to keep saved password'
-                      : 'Optional password'}
+                  : willResetCredentialsForCrossOriginEdit &&
+                      (feed.has_auth_password || feed.auth_password_unreadable)
+                    ? 'Saved password resets on new origin — enter new password'
+                    : feed.auth_password_unreadable
+                      ? 'Enter a new password to replace unreadable password'
+                      : feed.has_auth_password
+                        ? 'Leave blank to keep saved password'
+                        : 'Optional password'}
                 readonly={saving}
                 aria-disabled={saving ? 'true' : undefined}
                 aria-invalid={saveErrorField === 'auth_password'
@@ -2450,21 +2563,32 @@
                       >
                         Will clear on save
                       </span>
-                      <button
-                        type="button"
-                        class="text-xs font-medium text-primary-300 underline underline-offset-2 hover:text-primary-200"
-                        aria-disabled={saving}
-                        onclick={(event) => {
-                          if (guardAriaDisabledClick(event, saving)) return;
-                          clearCookieHeader = false;
-                        }}
-                        onkeydown={(event) =>
-                          guardAriaDisabledKeydown(event, saving)}
+                      {#if !willResetCredentialsForCrossOriginEdit}
+                        <button
+                          type="button"
+                          class="text-xs font-medium text-primary-300 underline underline-offset-2 hover:text-primary-200"
+                          aria-disabled={saving}
+                          onclick={(event) => {
+                            if (guardAriaDisabledClick(event, saving)) return;
+                            clearCookieHeader = false;
+                          }}
+                          onkeydown={(event) =>
+                            guardAriaDisabledKeydown(event, saving)}
+                        >
+                          {feed.cookie_header_unreadable
+                            ? 'Undo clear'
+                            : 'Keep saved'}
+                        </button>
+                      {/if}
+                    {:else if willResetCredentialsForCrossOriginEdit}
+                      <span
+                        class="rounded-sm px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider"
+                        style="background: color-mix(in oklch, var(--color-warning-500) 15%, transparent); color: var(--color-warning-300);"
                       >
-                        {feed.cookie_header_unreadable
-                          ? 'Undo clear'
-                          : 'Keep saved'}
-                      </button>
+                        {cookieHeader.trim().length > 0
+                          ? 'Replacing on save'
+                          : 'Cross-origin reset'}
+                      </span>
                     {:else if feed.cookie_header_unreadable}
                       <span
                         class="rounded-sm px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider"
@@ -2527,11 +2651,14 @@
                 }}
                 placeholder={clearCookieHeader
                   ? 'Cookie will be removed on save'
-                  : feed.cookie_header_unreadable
-                    ? 'Enter a new cookie to replace unreadable cookie'
-                    : feed.has_cookie_header
-                      ? 'Leave blank to keep saved cookie'
-                      : 'e.g., session=...; tier=subscriber'}
+                  : willResetCredentialsForCrossOriginEdit &&
+                      (feed.has_cookie_header || feed.cookie_header_unreadable)
+                    ? 'Saved cookie resets on new origin — enter new cookie'
+                    : feed.cookie_header_unreadable
+                      ? 'Enter a new cookie to replace unreadable cookie'
+                      : feed.has_cookie_header
+                        ? 'Leave blank to keep saved cookie'
+                        : 'e.g., session=...; tier=subscriber'}
                 readonly={saving}
                 aria-disabled={saving ? 'true' : undefined}
                 aria-invalid={saveErrorField === 'cookie_header'

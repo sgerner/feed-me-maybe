@@ -373,15 +373,31 @@
             {suspensionSummary(feed)}
           </p>
         </div>
-        <button
-          type="button"
-          class="btn preset-filled-surface-200-800"
-          aria-label="Retry {feed.title || 'Untitled feed'}"
-          disabled={refreshing !== null}
-          onclick={() => retryFeed(feed.id)}
-        >
-          {refreshing === feed.id ? 'Queuing…' : 'Retry'}
-        </button>
+        {#if feed.poll_suspended_reason === 'auth_redirect'}
+          <a
+            class="btn preset-filled-surface-200-800 shrink-0 no-underline"
+            href="/feeds/{feed.id}?settings=1"
+          >
+            Reauthorize
+          </a>
+        {:else if feed.poll_suspended_reason === 'duplicate_redirect'}
+          <a
+            class="btn preset-filled-surface-200-800 shrink-0 no-underline"
+            href="/feeds/{feed.id}?settings=1"
+          >
+            Review duplicate
+          </a>
+        {:else}
+          <button
+            type="button"
+            class="btn preset-filled-surface-200-800 shrink-0"
+            aria-label="Retry {feed.title || 'Untitled feed'}"
+            disabled={refreshing !== null}
+            onclick={() => retryFeed(feed.id)}
+          >
+            {refreshing === feed.id ? 'Queuing…' : 'Retry'}
+          </button>
+        {/if}
       </li>
     {/each}
   </ul>
