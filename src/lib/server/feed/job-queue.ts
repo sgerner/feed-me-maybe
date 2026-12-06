@@ -79,6 +79,7 @@ export const DEFAULT_ARTICLE_CRAWL_BACKFILL_BATCH_SIZE = 8;
 export const ARTICLE_CRAWL_BATCH_STAGGER_MS = 2_000;
 export const ARTICLE_CRAWL_TRANSIENT_COOLDOWN_MS = 5 * 60 * 1000;
 export const MAX_MANUAL_CRAWL_RETRY_BATCH = 25;
+export const MAX_MANUAL_JEV_RETRY_BATCH = 25;
 export const DEFAULT_AI_PROCESS_MAX_ATTEMPTS = 3;
 export const DEFAULT_AI_QUEUE_CAPACITY = 25;
 export const DEFAULT_AI_BACKFILL_BATCH_SIZE = 25;
@@ -4154,6 +4155,154 @@ export function enqueueArticleCrawlBatch(
   return db.inTransaction ? runBatch() : db.transaction(runBatch).immediate();
 }
 
+function cleanUpgradedCrawlResult(
+  base: Record<string, unknown>,
+): Record<string, unknown> {
+  const cleaned: Record<string, unknown> = { ...base, upgraded: true };
+  if (typeof cleaned.status !== 'string' || cleaned.status === 'failed') {
+    cleaned.status = 'upgraded';
+  }
+  delete cleaned.retryable;
+  delete cleaned.permanent;
+  delete cleaned.retryAt;
+  delete cleaned.cooldownUntil;
+  delete cleaned.httpStatus;
+  delete cleaned.ssrfBlocked;
+  delete cleaned.concurrentFailed;
+  delete cleaned.concurrentErrorMessage;
+  return cleaned;
+}
+
+function mergeSettledCrawlJobState(input: {
+  existingStatus: 'completed' | 'failed';
+  existingResultRaw: string | Record<string, unknown> | null | undefined;
+  existingErrorMessage?: string | null;
+  incomingDisposition: 'completed' | 'failed';
+  incomingResult: Record<string, unknown>;
+  incomingErrorMessage: string;
+  now: number;
+}): {
+  disposition: 'completed' | 'failed';
+  result: Record<string, unknown>;
+  errorMessage: string;
+} {
+  const existingResult =
+    typeof input.existingResultRaw === 'string'
+      ? parseJsonObject(input.existingResultRaw)
+      : input.existingResultRaw && typeof input.existingResultRaw === 'object'
+        ? input.existingResultRaw
+        : {};
+  const existingUpgraded = existingResult.upgraded === true;
+  const incomingUpgraded = input.incomingResult.upgraded === true;
+
+  if (incomingUpgraded) {
+    return {
+      disposition: 'completed',
+      result: cleanUpgradedCrawlResult({
+        ...existingResult,
+        ...input.incomingResult,
+      }),
+      errorMessage: '',
+    };
+  }
+
+  if (existingUpgraded) {
+    return {
+      disposition: 'completed',
+      result: cleanUpgradedCrawlResult({
+        ...input.incomingResult,
+        ...existingResult,
+      }),
+      errorMessage: '',
+    };
+  }
+
+  const mergedRetryAt = mergeRetryAt(
+    existingResult.retryAt,
+    input.incomingResult.retryAt,
+  );
+  const mergedCooldownUntil = mergeRetryAt(
+    existingResult.cooldownUntil,
+    input.incomingResult.cooldownUntil,
+  );
+  const hasActiveBackoff =
+    (mergedRetryAt !== undefined && mergedRetryAt > input.now) ||
+    (mergedCooldownUntil !== undefined && mergedCooldownUntil > input.now);
+
+  if (
+    input.incomingDisposition === 'failed' ||
+    (input.existingStatus === 'failed' && hasActiveBackoff)
+  ) {
+    const ssrfBlocked =
+      input.incomingResult.ssrfBlocked === true ||
+      existingResult.ssrfBlocked === true;
+    const retryable =
+      !ssrfBlocked &&
+      (input.incomingResult.retryable === true ||
+        existingResult.retryable === true ||
+        (mergedRetryAt !== undefined && mergedRetryAt > input.now));
+    const httpStatus =
+      typeof input.incomingResult.httpStatus === 'number'
+        ? input.incomingResult.httpStatus
+        : typeof existingResult.httpStatus === 'number'
+          ? existingResult.httpStatus
+          : undefined;
+    const baseResult: Record<string, unknown> =
+      input.incomingDisposition === 'failed'
+        ? { ...existingResult, ...input.incomingResult }
+        : { ...input.incomingResult, ...existingResult };
+    baseResult.upgraded = false;
+    baseResult.status = 'failed';
+    baseResult.retryable = retryable;
+    baseResult.permanent = !retryable;
+    if (mergedRetryAt !== undefined) {
+      baseResult.retryAt = mergedRetryAt;
+    }
+    const effectiveCooldown =
+      retryable &&
+      (mergedCooldownUntil !== undefined || mergedRetryAt !== undefined)
+        ? Math.max(mergedCooldownUntil ?? 0, mergedRetryAt ?? 0)
+        : mergedCooldownUntil;
+    if (effectiveCooldown !== undefined && effectiveCooldown > 0) {
+      baseResult.cooldownUntil = effectiveCooldown;
+    }
+    if (httpStatus !== undefined) {
+      baseResult.httpStatus = httpStatus;
+    }
+    if (ssrfBlocked) {
+      baseResult.ssrfBlocked = true;
+    }
+    delete baseResult.concurrentFailed;
+    delete baseResult.concurrentErrorMessage;
+    return {
+      disposition: 'failed',
+      result: baseResult,
+      errorMessage:
+        input.incomingErrorMessage ||
+        input.existingErrorMessage ||
+        'Failed to extract full text from publisher',
+    };
+  }
+
+  const completedResult: Record<string, unknown> = {
+    ...existingResult,
+    ...input.incomingResult,
+  };
+  if (mergedRetryAt !== undefined) {
+    completedResult.retryAt = mergedRetryAt;
+  }
+  if (mergedCooldownUntil !== undefined) {
+    completedResult.cooldownUntil = mergedCooldownUntil;
+  }
+  delete completedResult.concurrentFailed;
+  delete completedResult.concurrentErrorMessage;
+  return {
+    disposition: input.incomingDisposition,
+    result: completedResult,
+    errorMessage: input.incomingErrorMessage,
+  };
+}
+
 export function settleArticleCrawlJob(
   articleId: string,
   disposition: 'completed' | 'failed',
@@ -4170,20 +4319,35 @@ export function settleArticleCrawlJob(
 ): void {
   const db = getDb();
   const now = options.now ?? Date.now();
-  const retryAt = parseRetryAt(options.retryAt);
-  const cooldownUntil =
-    disposition === 'failed' && options.retryable === true
+  const rawResult = options.result ?? {};
+  const retryAt = mergeRetryAt(options.retryAt, rawResult.retryAt);
+  const effectiveRetryable =
+    typeof options.retryable === 'boolean'
+      ? options.retryable
+      : typeof rawResult.retryable === 'boolean'
+        ? rawResult.retryable
+        : undefined;
+  const effectiveHttpStatus =
+    typeof options.httpStatus === 'number'
+      ? options.httpStatus
+      : typeof rawResult.httpStatus === 'number'
+        ? rawResult.httpStatus
+        : undefined;
+  const cooldownUntil = mergeRetryAt(
+    rawResult.cooldownUntil,
+    disposition === 'failed' && effectiveRetryable === true
       ? Math.max(now + ARTICLE_CRAWL_TRANSIENT_COOLDOWN_MS, retryAt ?? 0)
-      : undefined;
+      : undefined,
+  );
   const mergedResult: Record<string, unknown> = {
-    ...(options.result ?? {}),
-    ...(disposition === 'failed' && options.retryable !== undefined
-      ? { retryable: options.retryable, permanent: !options.retryable }
+    ...rawResult,
+    ...(disposition === 'failed' && effectiveRetryable !== undefined
+      ? { retryable: effectiveRetryable, permanent: !effectiveRetryable }
       : {}),
     ...(disposition === 'failed' && retryAt !== undefined ? { retryAt } : {}),
     ...(cooldownUntil !== undefined ? { cooldownUntil } : {}),
-    ...(disposition === 'failed' && options.httpStatus !== undefined
-      ? { httpStatus: options.httpStatus }
+    ...(disposition === 'failed' && effectiveHttpStatus !== undefined
+      ? { httpStatus: effectiveHttpStatus }
       : {}),
   };
   const serializedResult = JSON.stringify(mergedResult);
@@ -4191,7 +4355,7 @@ export function settleArticleCrawlJob(
     disposition === 'failed'
       ? options.errorMessage || 'Failed to extract full text from publisher'
       : '';
-  const upgraded = options.result?.upgraded === true;
+  const upgraded = rawResult.upgraded === true;
 
   const feedMeta = db
     .prepare(
@@ -4236,6 +4400,7 @@ export function settleArticleCrawlJob(
   const serializedPayload = JSON.stringify(payloadObj);
 
   let settledQueuedJob = false;
+  let finalUpgraded = upgraded;
   db.transaction(() => {
     const queued = readActiveJobByStatus(
       ARTICLE_CRAWL_JOB_TYPE,
@@ -4244,6 +4409,10 @@ export function settleArticleCrawlJob(
       'queued',
     );
     if (queued) {
+      const queuedMatchesSettings = doesCrawlPayloadMatchSettings(
+        queued.payload,
+        settings,
+      );
       const queuedPayloadWithoutAuth = { ...queued.payload };
       delete (queuedPayloadWithoutAuth as Record<string, unknown>)
         .authFingerprint;
@@ -4257,6 +4426,81 @@ export function settleArticleCrawlJob(
           ? { authFingerprint: settings.authFingerprint }
           : {}),
       } satisfies ArticleCrawlJobPayload);
+
+      const existingQueuedRetryAt = mergeRetryAt(
+        queued.result?.retryAt,
+        Number(queued.attempts || 0) > 0 &&
+          queued.scheduledAt != null &&
+          queued.scheduledAt > now
+          ? queued.scheduledAt
+          : undefined,
+      );
+      const existingQueuedCooldown = parseRetryAt(queued.result?.cooldownUntil);
+
+      if (
+        !upgraded &&
+        queuedMatchesSettings &&
+        Number(queued.attempts || 0) > 0 &&
+        existingQueuedRetryAt !== undefined &&
+        existingQueuedRetryAt > now
+      ) {
+        const nextRetryAt =
+          mergeRetryAt(existingQueuedRetryAt, retryAt) ?? existingQueuedRetryAt;
+        const nextCooldown = mergeRetryAt(
+          existingQueuedCooldown,
+          cooldownUntil,
+        );
+        const nextScheduledAt = Math.max(queued.scheduledAt ?? 0, nextRetryAt);
+        const nextQueuedResult: Record<string, unknown> = {
+          ...queued.result,
+          retryAt: nextRetryAt,
+          ...(nextCooldown !== undefined
+            ? { cooldownUntil: nextCooldown }
+            : {}),
+          ...(effectiveHttpStatus !== undefined
+            ? { httpStatus: effectiveHttpStatus }
+            : {}),
+        };
+        db.prepare(
+          `
+            UPDATE jobs
+            SET payload = ?, result = ?, scheduled_at = ?
+            WHERE id = ? AND status = 'queued'
+          `,
+        ).run(
+          mergedQueuedPayload,
+          JSON.stringify(nextQueuedResult),
+          nextScheduledAt,
+          queued.id,
+        );
+        return;
+      }
+
+      const settledQueuedState = queuedMatchesSettings
+        ? mergeSettledCrawlJobState({
+            existingStatus:
+              existingQueuedRetryAt !== undefined && existingQueuedRetryAt > now
+                ? 'failed'
+                : disposition,
+            existingResultRaw: {
+              ...queued.result,
+              ...(existingQueuedRetryAt !== undefined
+                ? { retryAt: existingQueuedRetryAt, retryable: true }
+                : {}),
+            },
+            existingErrorMessage: queued.errorMessage,
+            incomingDisposition: disposition,
+            incomingResult: mergedResult,
+            incomingErrorMessage: errorMessage,
+            now,
+          })
+        : {
+            disposition,
+            result: mergedResult,
+            errorMessage,
+          };
+      finalUpgraded = settledQueuedState.result.upgraded === true;
+
       db.prepare(
         `
           UPDATE jobs
@@ -4265,10 +4509,10 @@ export function settleArticleCrawlJob(
           WHERE id = ? AND status = 'queued'
         `,
       ).run(
-        disposition,
+        settledQueuedState.disposition,
         mergedQueuedPayload,
-        serializedResult,
-        errorMessage,
+        JSON.stringify(settledQueuedState.result),
+        settledQueuedState.errorMessage,
         now,
         queued.id,
       );
@@ -4286,21 +4530,79 @@ export function settleArticleCrawlJob(
       return;
     }
 
-    if (
-      readActiveJobByStatus(
-        ARTICLE_CRAWL_JOB_TYPE,
-        'articleId',
-        articleId,
-        'processing',
-      )
-    ) {
+    const processing = readActiveJobByStatus(
+      ARTICLE_CRAWL_JOB_TYPE,
+      'articleId',
+      articleId,
+      'processing',
+    );
+    if (processing) {
+      if (doesCrawlPayloadMatchSettings(processing.payload, settings)) {
+        const existingProcessingResult = processing.result ?? {};
+        let nextProcessingResult: Record<string, unknown>;
+        if (upgraded) {
+          nextProcessingResult = cleanUpgradedCrawlResult({
+            ...existingProcessingResult,
+            ...mergedResult,
+          });
+        } else if (existingProcessingResult.upgraded === true) {
+          nextProcessingResult = cleanUpgradedCrawlResult({
+            ...mergedResult,
+            ...existingProcessingResult,
+          });
+          finalUpgraded = true;
+        } else if (disposition === 'failed') {
+          const nextRetryAt = mergeRetryAt(
+            existingProcessingResult.retryAt,
+            retryAt,
+          );
+          const nextCooldown = mergeRetryAt(
+            existingProcessingResult.cooldownUntil,
+            cooldownUntil,
+          );
+          nextProcessingResult = {
+            ...existingProcessingResult,
+            ...mergedResult,
+            concurrentFailed: true,
+            concurrentErrorMessage: errorMessage,
+            ...(nextRetryAt !== undefined ? { retryAt: nextRetryAt } : {}),
+            ...(nextCooldown !== undefined
+              ? { cooldownUntil: nextCooldown }
+              : {}),
+          };
+        } else {
+          const nextRetryAt = mergeRetryAt(
+            existingProcessingResult.retryAt,
+            retryAt,
+          );
+          const nextCooldown = mergeRetryAt(
+            existingProcessingResult.cooldownUntil,
+            cooldownUntil,
+          );
+          nextProcessingResult = {
+            ...mergedResult,
+            ...existingProcessingResult,
+            ...(nextRetryAt !== undefined ? { retryAt: nextRetryAt } : {}),
+            ...(nextCooldown !== undefined
+              ? { cooldownUntil: nextCooldown }
+              : {}),
+          };
+        }
+        db.prepare(
+          `
+            UPDATE jobs
+            SET result = ?
+            WHERE id = ? AND status = 'processing'
+          `,
+        ).run(JSON.stringify(nextProcessingResult), processing.id);
+      }
       return;
     }
 
     const settledRows = db
       .prepare(
         `
-          SELECT id, status, payload, result FROM jobs
+          SELECT id, status, payload, result, error_message FROM jobs
           WHERE type = ?
             AND status IN ('completed', 'failed')
             AND CASE WHEN json_valid(payload) = 1
@@ -4313,6 +4615,7 @@ export function settleArticleCrawlJob(
       status: string;
       payload: string | null;
       result: string | null;
+      error_message: string | null;
     }>;
 
     if (settledRows.length > 0) {
@@ -4323,6 +4626,10 @@ export function settleArticleCrawlJob(
           `DELETE FROM jobs WHERE id IN (SELECT value FROM json_each(?)) AND status IN ('completed', 'failed')`,
         ).run(dupIds);
       }
+      const latestMatchesSettings = doesCrawlPayloadMatchSettings(
+        latestSettled.payload,
+        settings,
+      );
       if (
         !options.recordIfMissing &&
         latestSettled.status !== 'failed' &&
@@ -4330,10 +4637,29 @@ export function settleArticleCrawlJob(
       ) {
         return;
       }
+      const mergedSettled = latestMatchesSettings
+        ? mergeSettledCrawlJobState({
+            existingStatus:
+              latestSettled.status === 'failed' ? 'failed' : 'completed',
+            existingResultRaw: latestSettled.result,
+            existingErrorMessage: latestSettled.error_message,
+            incomingDisposition: disposition,
+            incomingResult: mergedResult,
+            incomingErrorMessage: errorMessage,
+            now,
+          })
+        : {
+            disposition,
+            result: mergedResult,
+            errorMessage,
+          };
+      finalUpgraded = mergedSettled.result.upgraded === true;
+      const mergedSettledResultJson = JSON.stringify(mergedSettled.result);
+
       if (
-        latestSettled.status === disposition &&
-        doesCrawlPayloadMatchSettings(latestSettled.payload, settings) &&
-        !upgraded
+        latestSettled.status === mergedSettled.disposition &&
+        latestMatchesSettings &&
+        !finalUpgraded
       ) {
         db.prepare(
           `
@@ -4343,8 +4669,8 @@ export function settleArticleCrawlJob(
           `,
         ).run(
           serializedPayload,
-          serializedResult,
-          errorMessage,
+          mergedSettledResultJson,
+          mergedSettled.errorMessage,
           now,
           latestSettled.id,
         );
@@ -4358,10 +4684,10 @@ export function settleArticleCrawlJob(
           WHERE id = ? AND status != 'processing'
         `,
       ).run(
-        disposition,
+        mergedSettled.disposition,
         serializedPayload,
-        serializedResult,
-        errorMessage,
+        mergedSettledResultJson,
+        mergedSettled.errorMessage,
         now,
         latestSettled.id,
       );
@@ -4390,7 +4716,7 @@ export function settleArticleCrawlJob(
     );
   }).immediate();
 
-  if ((settledQueuedJob || disposition === 'failed') && !upgraded) {
+  if ((settledQueuedJob || disposition === 'failed') && !finalUpgraded) {
     queueFallbackScoringAfterTerminalCrawl(articleId, { now });
   }
 }
@@ -5053,6 +5379,154 @@ export function enqueueJevBackfill(
   });
 
   return enqueueTx.immediate();
+}
+
+export function retryFailedJevJobs(
+  options: { limit?: number; now?: number } = {},
+): number {
+  const db = getDb();
+  const now = options.now ?? Date.now();
+  const limit = Math.max(
+    1,
+    Math.floor(options.limit ?? MAX_MANUAL_JEV_RETRY_BATCH),
+  );
+
+  const runRetry = (): number => {
+    getProviderCooldown(JEV_PROCESS_JOB_TYPE, db, now);
+
+    const candidates = db
+      .prepare(
+        `
+          SELECT
+            a.id AS article_id,
+            a.feed_id AS feed_id,
+            MAX(COALESCE(j.completed_at, j.created_at, a.jev_processed_at, 0)) AS failed_at
+          FROM articles a
+          JOIN feeds f ON f.id = a.feed_id
+          LEFT JOIN jobs j
+            ON j.type = ?
+           AND j.status = 'failed'
+           AND CASE WHEN json_valid(j.payload) = 1
+                    THEN json_extract(j.payload, '$.articleId') END = +a.id
+          WHERE f.enabled = 1
+            AND a.cleared_at IS NULL
+            AND COALESCE(a.hidden, 0) = 0
+            AND COALESCE(a.rejected, 0) = 0
+            AND COALESCE(a.thumbs_down, 0) = 0
+            AND (
+              j.id IS NOT NULL
+              OR (a.jev_score IS NULL AND COALESCE(a.jev_error, '') != '')
+            )
+            AND (a.jev_score IS NULL OR COALESCE(a.jev_error, '') != '')
+            AND NOT EXISTS (
+              SELECT 1 FROM jobs active
+              WHERE active.type = ?
+                AND active.status IN ('queued', 'processing')
+                AND CASE WHEN json_valid(active.payload) = 1
+                         THEN json_extract(active.payload, '$.articleId') END = +a.id
+            )
+          GROUP BY a.id
+          ORDER BY failed_at DESC, a.id DESC
+          LIMIT ?
+        `,
+      )
+      .all(JEV_PROCESS_JOB_TYPE, JEV_PROCESS_JOB_TYPE, limit) as Array<{
+      article_id: string;
+      feed_id: string;
+      failed_at: number;
+    }>;
+
+    const findLatestFailedJob = db.prepare(
+      `
+        SELECT id FROM jobs
+        WHERE type = ?
+          AND status = 'failed'
+          AND CASE WHEN json_valid(payload) = 1
+                   THEN json_extract(payload, '$.articleId') END = ?
+        ORDER BY COALESCE(completed_at, created_at) DESC, rowid DESC
+        LIMIT 1
+      `,
+    );
+    const requeueFailedJob = db.prepare(
+      `
+        UPDATE jobs
+        SET status = 'queued',
+            payload = ?,
+            result = '{}',
+            error_message = '',
+            attempts = 0,
+            max_attempts = ?,
+            scheduled_at = ?,
+            started_at = NULL,
+            completed_at = NULL,
+            created_at = ?
+        WHERE id = ? AND status = 'failed'
+      `,
+    );
+    const pruneExtraSettledJobs = db.prepare(
+      `
+        DELETE FROM jobs
+        WHERE type = ?
+          AND status IN ('completed', 'failed')
+          AND id != ?
+          AND CASE WHEN json_valid(payload) = 1
+                   THEN json_extract(payload, '$.articleId') END = ?
+      `,
+    );
+    const clearArticleJevError = db.prepare(
+      `
+        UPDATE articles
+        SET jev_error = ''
+        WHERE id = ? AND COALESCE(jev_error, '') != ''
+      `,
+    );
+
+    let retried = 0;
+    for (const candidate of candidates) {
+      if (
+        readActiveJob(JEV_PROCESS_JOB_TYPE, 'articleId', candidate.article_id)
+      ) {
+        continue;
+      }
+      const nextPayload: JevProcessJobPayload = {
+        articleId: candidate.article_id,
+        feedId: candidate.feed_id,
+      };
+      const existingFailed = findLatestFailedJob.get(
+        JEV_PROCESS_JOB_TYPE,
+        candidate.article_id,
+      ) as { id: string } | undefined;
+
+      if (existingFailed) {
+        const updated = requeueFailedJob.run(
+          JSON.stringify(nextPayload),
+          DEFAULT_JEV_PROCESS_MAX_ATTEMPTS,
+          now,
+          now,
+          existingFailed.id,
+        );
+        if (updated.changes === 0) continue;
+        pruneExtraSettledJobs.run(
+          JEV_PROCESS_JOB_TYPE,
+          existingFailed.id,
+          candidate.article_id,
+        );
+      } else {
+        insertQueuedJobRecord(db, {
+          type: JEV_PROCESS_JOB_TYPE,
+          payload: nextPayload,
+          maxAttempts: DEFAULT_JEV_PROCESS_MAX_ATTEMPTS,
+          now,
+        });
+      }
+      clearArticleJevError.run(candidate.article_id);
+      retried += 1;
+    }
+
+    return retried;
+  };
+
+  return db.inTransaction ? runRetry() : db.transaction(runRetry).immediate();
 }
 
 export function enqueueAiBackfill(
@@ -6633,12 +7107,159 @@ function completeJob(
   job: JobRecord,
   result: Record<string, unknown>,
   now = Date.now(),
-): boolean {
+): { settled: boolean; upgraded: boolean } {
   const db = getDb();
   if (!isActiveJobAttempt(job, db)) {
-    return false;
+    return { settled: false, upgraded: false };
   }
   const completedAt = Math.max(now, job.startedAt ?? 0);
+  if (job.type === ARTICLE_CRAWL_JOB_TYPE) {
+    return db
+      .transaction(() => {
+        if (!isActiveJobAttempt(job, db)) {
+          return { settled: false, upgraded: false };
+        }
+        const liveRow = db
+          .prepare(
+            "SELECT result FROM jobs WHERE id = ? AND status = 'processing'",
+          )
+          .get(job.id) as { result: string | null } | undefined;
+        const liveResult = liveRow ? parseJsonObject(liveRow.result) : {};
+        if (result.upgraded === true) {
+          const mergedUpgraded = cleanUpgradedCrawlResult({
+            ...liveResult,
+            ...result,
+          });
+          const completed = markJobCompleted(
+            db,
+            job.id,
+            'processing',
+            mergedUpgraded,
+            completedAt,
+            {
+              guardAttempt: {
+                attempts: job.attempts,
+                startedAt: job.startedAt,
+              },
+            },
+          );
+          if (!completed) return { settled: false, upgraded: false };
+          releaseJobLeaseToken(job);
+          return { settled: true, upgraded: true };
+        }
+        if (liveResult.upgraded === true) {
+          const mergedUpgraded = cleanUpgradedCrawlResult({
+            ...result,
+            ...liveResult,
+          });
+          const completed = markJobCompleted(
+            db,
+            job.id,
+            'processing',
+            mergedUpgraded,
+            completedAt,
+            {
+              guardAttempt: {
+                attempts: job.attempts,
+                startedAt: job.startedAt,
+              },
+            },
+          );
+          if (!completed) return { settled: false, upgraded: false };
+          releaseJobLeaseToken(job);
+          return { settled: true, upgraded: true };
+        }
+
+        const mergedRetryAt = mergeRetryAt(liveResult.retryAt, result.retryAt);
+        const mergedCooldownUntil = mergeRetryAt(
+          liveResult.cooldownUntil,
+          result.cooldownUntil,
+        );
+        const hasConcurrentActiveBackoff =
+          liveResult.concurrentFailed === true &&
+          ((mergedRetryAt !== undefined && mergedRetryAt > completedAt) ||
+            (mergedCooldownUntil !== undefined &&
+              mergedCooldownUntil > completedAt));
+        if (hasConcurrentActiveBackoff) {
+          const concurrentError =
+            typeof liveResult.concurrentErrorMessage === 'string' &&
+            liveResult.concurrentErrorMessage
+              ? liveResult.concurrentErrorMessage
+              : 'Failed to extract full text from publisher';
+          const failedCrawlResult: Record<string, unknown> = {
+            ...result,
+            ...liveResult,
+            upgraded: false,
+            status: 'failed',
+            retryable: true,
+            permanent: false,
+            ...(mergedRetryAt !== undefined ? { retryAt: mergedRetryAt } : {}),
+            ...(mergedCooldownUntil !== undefined
+              ? { cooldownUntil: mergedCooldownUntil }
+              : {}),
+          };
+          delete failedCrawlResult.concurrentFailed;
+          delete failedCrawlResult.concurrentErrorMessage;
+          const updated = db
+            .prepare(
+              `
+                UPDATE jobs
+                SET status = 'failed',
+                    result = ?,
+                    error_message = ?,
+                    completed_at = ?,
+                    started_at = NULL,
+                    scheduled_at = NULL
+                WHERE id = ?
+                  AND status = 'processing'
+                  AND attempts = ?
+                  AND (? IS NULL OR started_at IS ?)
+              `,
+            )
+            .run(
+              JSON.stringify(failedCrawlResult),
+              concurrentError,
+              completedAt,
+              job.id,
+              job.attempts,
+              job.startedAt,
+              job.startedAt,
+            );
+          if (updated.changes !== 1) return { settled: false, upgraded: false };
+          releaseJobLeaseToken(job);
+          return { settled: true, upgraded: false };
+        }
+
+        const mergedNonUpgraded: Record<string, unknown> = {
+          ...liveResult,
+          ...result,
+          ...(mergedRetryAt !== undefined ? { retryAt: mergedRetryAt } : {}),
+          ...(mergedCooldownUntil !== undefined
+            ? { cooldownUntil: mergedCooldownUntil }
+            : {}),
+        };
+        delete mergedNonUpgraded.concurrentFailed;
+        delete mergedNonUpgraded.concurrentErrorMessage;
+        const completed = markJobCompleted(
+          db,
+          job.id,
+          'processing',
+          mergedNonUpgraded,
+          completedAt,
+          {
+            guardAttempt: {
+              attempts: job.attempts,
+              startedAt: job.startedAt,
+            },
+          },
+        );
+        if (!completed) return { settled: false, upgraded: false };
+        releaseJobLeaseToken(job);
+        return { settled: true, upgraded: false };
+      })
+      .immediate();
+  }
+
   const completed = markJobCompleted(
     db,
     job.id,
@@ -6653,10 +7274,10 @@ function completeJob(
     },
   );
   if (!completed) {
-    return false;
+    return { settled: false, upgraded: false };
   }
   releaseJobLeaseToken(job);
-  return true;
+  return { settled: true, upgraded: result.upgraded === true };
 }
 
 export class FeedJobError extends Error {
@@ -6766,7 +7387,7 @@ function failOrRetryJob(
   error: unknown,
   now = Date.now(),
   startedAiRevision: number | null = null,
-): 'retried' | 'failed' | 'superseded' {
+): 'retried' | 'failed' | 'superseded' | 'completed' {
   const db = getDb();
   if (!isActiveJobAttempt(job, db)) {
     return 'superseded';
@@ -6883,55 +7504,117 @@ function failOrRetryJob(
     ...(isCrawl && httpStatus !== undefined ? { httpStatus } : {}),
   };
 
-  const outcomeTx = db.transaction((): 'retried' | 'failed' | 'superseded' => {
-    if (!isActiveJobAttempt(job, db)) {
-      return 'superseded';
-    }
-    if (job.type === WEBHOOK_DELIVER_JOB_TYPE) {
-      const whPayload = job.payload as Record<string, unknown>;
-      const whId =
-        typeof whPayload.webhookId === 'string' ? whPayload.webhookId : '';
-      const whDeliveryId =
-        typeof whPayload.deliveryId === 'string' ? whPayload.deliveryId : '';
-      const isReplay = whPayload.replay === true;
-      if (whId && whDeliveryId && !isReplay) {
-        const hookRow = db
-          .prepare('SELECT enabled FROM webhooks WHERE id = ?')
-          .get(whId) as { enabled: number } | undefined;
-        if (hookRow && !hookRow.enabled) {
-          const pausedResult: Record<string, unknown> = {
-            skipped: true,
-            reason: 'webhook_disabled',
-            ...(effectiveRetryAt !== undefined
-              ? { retryAt: effectiveRetryAt }
-              : {}),
-          };
-          const completedPaused = markJobCompleted(
+  const outcomeTx = db.transaction(
+    (): 'retried' | 'failed' | 'superseded' | 'completed' => {
+      if (!isActiveJobAttempt(job, db)) {
+        return 'superseded';
+      }
+      let effectiveScheduleFloor = scheduledAt;
+      let effectiveCrawlRetryAt = effectiveRetryAt;
+      let effectiveRequeueResult = requeueResult;
+      let effectiveFailureResult = failureResult;
+
+      if (isCrawl) {
+        const liveRow = db
+          .prepare(
+            "SELECT result FROM jobs WHERE id = ? AND status = 'processing'",
+          )
+          .get(job.id) as { result: string | null } | undefined;
+        const liveResult = liveRow ? parseJsonObject(liveRow.result) : {};
+        if (liveResult.upgraded === true) {
+          const completedUpgraded = markJobCompleted(
             db,
             job.id,
             'processing',
-            pausedResult,
+            cleanUpgradedCrawlResult(liveResult),
             failedAt,
             {
-              attempts: job.attempts,
               guardAttempt: {
                 attempts: job.attempts,
                 startedAt: job.startedAt,
-                exactStartedAt: job.startedAt !== undefined,
               },
             },
           );
-          if (!completedPaused) {
+          if (!completedUpgraded) {
             return 'superseded';
           }
-          if (
-            job.leaseToken === undefined ||
-            activeJobLeaseTokens.get(job.id) === job.leaseToken
-          ) {
-            activeJobLeaseTokens.delete(job.id);
-          }
-          db.prepare(
-            `UPDATE webhook_deliveries
+          releaseJobLeaseToken(job);
+          return 'completed';
+        }
+        const mergedCrawlRetryAt = mergeRetryAt(
+          liveResult.retryAt,
+          effectiveRetryAt,
+        );
+        const mergedCrawlCooldown = mergeRetryAt(
+          liveResult.cooldownUntil,
+          crawlCooldownUntil,
+        );
+        effectiveCrawlRetryAt = mergedCrawlRetryAt;
+        effectiveScheduleFloor = Math.max(scheduledAt, mergedCrawlRetryAt ?? 0);
+        effectiveRequeueResult = {
+          ...requeueResult,
+          ...(mergedCrawlRetryAt !== undefined
+            ? { retryAt: mergedCrawlRetryAt }
+            : {}),
+          ...(mergedCrawlCooldown !== undefined
+            ? { cooldownUntil: mergedCrawlCooldown }
+            : {}),
+        };
+        effectiveFailureResult = {
+          ...failureResult,
+          ...(mergedCrawlRetryAt !== undefined
+            ? { retryAt: mergedCrawlRetryAt }
+            : {}),
+          ...(mergedCrawlCooldown !== undefined
+            ? { cooldownUntil: mergedCrawlCooldown }
+            : {}),
+        };
+      }
+      if (job.type === WEBHOOK_DELIVER_JOB_TYPE) {
+        const whPayload = job.payload as Record<string, unknown>;
+        const whId =
+          typeof whPayload.webhookId === 'string' ? whPayload.webhookId : '';
+        const whDeliveryId =
+          typeof whPayload.deliveryId === 'string' ? whPayload.deliveryId : '';
+        const isReplay = whPayload.replay === true;
+        if (whId && whDeliveryId && !isReplay) {
+          const hookRow = db
+            .prepare('SELECT enabled FROM webhooks WHERE id = ?')
+            .get(whId) as { enabled: number } | undefined;
+          if (hookRow && !hookRow.enabled) {
+            const pausedResult: Record<string, unknown> = {
+              skipped: true,
+              reason: 'webhook_disabled',
+              ...(effectiveRetryAt !== undefined
+                ? { retryAt: effectiveRetryAt }
+                : {}),
+            };
+            const completedPaused = markJobCompleted(
+              db,
+              job.id,
+              'processing',
+              pausedResult,
+              failedAt,
+              {
+                attempts: job.attempts,
+                guardAttempt: {
+                  attempts: job.attempts,
+                  startedAt: job.startedAt,
+                  exactStartedAt: job.startedAt !== undefined,
+                },
+              },
+            );
+            if (!completedPaused) {
+              return 'superseded';
+            }
+            if (
+              job.leaseToken === undefined ||
+              activeJobLeaseTokens.get(job.id) === job.leaseToken
+            ) {
+              activeJobLeaseTokens.delete(job.id);
+            }
+            db.prepare(
+              `UPDATE webhook_deliveries
              SET status = 'retrying',
                  attempts = ?,
                  job_id = NULL,
@@ -6947,58 +7630,59 @@ function failOrRetryJob(
                  status IN ('queued', 'retrying')
                  OR (status = 'processing' AND attempts = ?)
                )`,
-          ).run(
-            job.attempts,
-            webhookStatus,
-            webhookDurationMs,
-            message,
-            failedAt,
-            whDeliveryId,
-            job.id,
-            job.attempts,
-          );
-          return 'superseded';
+            ).run(
+              job.attempts,
+              webhookStatus,
+              webhookDurationMs,
+              message,
+              failedAt,
+              whDeliveryId,
+              job.id,
+              job.attempts,
+            );
+            return 'superseded';
+          }
         }
       }
-    }
-    const disposition = settleProcessingJobOutcome(db, {
-      id: job.id,
-      type: job.type,
-      attempts: job.attempts,
-      expectedAttempts: job.attempts,
-      expectedStartedAt: job.startedAt,
-      leaseToken: job.leaseToken,
-      maxAttempts: job.maxAttempts,
-      payload: job.payload,
-      exhausted,
-      message,
-      now: failedAt,
-      scheduleFloor: scheduledAt,
-      retryAt: effectiveRetryAt,
-      requeueResult,
-      failedResult: failureResult,
-      webhookMeta: {
-        hasResponseMeta: true,
-        responseStatus: webhookStatus,
-        durationMs: webhookDurationMs,
-      },
-    });
-    if (disposition === 'stale') {
-      return 'superseded';
-    }
-    if (
-      isAiCooldownJobType(job.type) &&
-      providerRejection &&
-      [400, 401, 402, 403, 404, 429].includes(providerRejection.status)
-    ) {
-      setProviderCooldown(
-        job.type,
-        Math.max(failedAt + 60_000, providerRejection.retryAt ?? 0),
-        failedAt,
-      );
-    }
-    return disposition === 'failed' ? 'failed' : 'retried';
-  });
+      const disposition = settleProcessingJobOutcome(db, {
+        id: job.id,
+        type: job.type,
+        attempts: job.attempts,
+        expectedAttempts: job.attempts,
+        expectedStartedAt: job.startedAt,
+        leaseToken: job.leaseToken,
+        maxAttempts: job.maxAttempts,
+        payload: job.payload,
+        exhausted,
+        message,
+        now: failedAt,
+        scheduleFloor: effectiveScheduleFloor,
+        retryAt: effectiveCrawlRetryAt,
+        requeueResult: effectiveRequeueResult,
+        failedResult: effectiveFailureResult,
+        webhookMeta: {
+          hasResponseMeta: true,
+          responseStatus: webhookStatus,
+          durationMs: webhookDurationMs,
+        },
+      });
+      if (disposition === 'stale') {
+        return 'superseded';
+      }
+      if (
+        isAiCooldownJobType(job.type) &&
+        providerRejection &&
+        [400, 401, 402, 403, 404, 429].includes(providerRejection.status)
+      ) {
+        setProviderCooldown(
+          job.type,
+          Math.max(failedAt + 60_000, providerRejection.retryAt ?? 0),
+          failedAt,
+        );
+      }
+      return disposition === 'failed' ? 'failed' : 'retried';
+    },
+  );
 
   const outcome = outcomeTx.immediate();
   const payloadRecord = job.payload as Record<string, unknown>;
@@ -7436,14 +8120,17 @@ async function settleClaimedJob(
       getAiConfigRevision() !== startedAiRevision
     ) {
       if (output.skipped === true) {
-        return completeJob(job, output, finishNow) ? 'completed' : 'superseded';
+        return completeJob(job, output, finishNow).settled
+          ? 'completed'
+          : 'superseded';
       }
       return requeueStaleAiJob(job, finishNow) ? 'retried' : 'superseded';
     }
-    if (!completeJob(job, output, finishNow)) {
+    const completion = completeJob(job, output, finishNow);
+    if (!completion.settled) {
       return 'superseded';
     }
-    if (crawlArticleId && output.upgraded !== true) {
+    if (crawlArticleId && !completion.upgraded) {
       queueFallbackScoringAfterTerminalCrawl(crawlArticleId, {
         now: finishNow,
       });
@@ -7452,7 +8139,7 @@ async function settleClaimedJob(
   } catch (error) {
     const failNow = getNow();
     const disposition = failOrRetryJob(job, error, failNow, startedAiRevision);
-    if (disposition === 'superseded') {
+    if (disposition === 'superseded' || disposition === 'completed') {
       return disposition;
     }
     if (crawlArticleId && disposition === 'failed') {

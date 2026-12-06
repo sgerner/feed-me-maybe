@@ -1,5 +1,6 @@
 import type { PageServerLoad } from './$types';
 import { getDb } from '#lib/server/db/index.ts';
+import { redactSecrets } from '#lib/server/ai/redact.ts';
 import { inspectStoredFeedSecrets } from '#lib/server/feed-auth.ts';
 import {
   isJevConfigured,
@@ -18,7 +19,41 @@ import {
   sqlCrawlJobArticleIdExpr,
   sqlRetryableFailedCrawlWhereClause,
 } from '#lib/server/feed/crawl-eligibility.ts';
+import { sanitizeErrorDetails } from '#lib/server/logging.ts';
 import { getWebhooks } from '#lib/server/webhooks.ts';
+
+const JOB_TYPE_LABELS: Record<string, string> = {
+  feed_fetch: 'Feed fetch',
+  article_crawl: 'Full-text crawl',
+  ai_process: 'AI enrichment',
+  jev_process: 'Article ranking',
+  webhook_deliver: 'Webhook delivery',
+};
+
+function formatErrorDiagnosticValue(value: unknown): string {
+  if (value === null || value === undefined) return 'none';
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number' || typeof value === 'boolean') {
+    return String(value);
+  }
+  if (Array.isArray(value)) {
+    return value
+      .map((item) =>
+        item === null || item === undefined
+          ? 'none'
+          : typeof item === 'object'
+            ? '[item]'
+            : String(item),
+      )
+      .join(', ');
+  }
+  if (typeof value === 'object') {
+    return Object.entries(value as Record<string, unknown>)
+      .map(([k, v]) => `${k}: ${formatErrorDiagnosticValue(v)}`)
+      .join(', ');
+  }
+  return String(value);
+}
 
 function parseDetails(
   value: string | null | undefined,
@@ -253,6 +288,78 @@ export const load: PageServerLoad = async ({ locals }) => {
     Number.isFinite(jevOldestQueuedRow.oldest)
       ? jevOldestQueuedRow.oldest
       : null;
+  const jevJobGroups = db
+    .prepare(
+      `
+      SELECT status, COUNT(*) AS count FROM jobs
+      WHERE type = 'jev_process' GROUP BY status
+    `,
+    )
+    .all() as Array<{ status: string; count: number }>;
+  const retryableJevRow = db
+    .prepare(
+      `SELECT COUNT(DISTINCT a.id) AS retryable_count
+       FROM articles a
+       JOIN feeds f ON f.id = a.feed_id
+       LEFT JOIN jobs j
+         ON j.type = ?
+        AND j.status = 'failed'
+        AND CASE WHEN json_valid(j.payload) = 1
+                 THEN json_extract(j.payload, '$.articleId') END = +a.id
+       WHERE f.enabled = 1
+         AND a.cleared_at IS NULL
+         AND COALESCE(a.hidden, 0) = 0
+         AND COALESCE(a.rejected, 0) = 0
+         AND COALESCE(a.thumbs_down, 0) = 0
+         AND (
+           j.id IS NOT NULL
+           OR (a.jev_score IS NULL AND COALESCE(a.jev_error, '') != '')
+         )
+         AND (a.jev_score IS NULL OR COALESCE(a.jev_error, '') != '')
+         AND NOT EXISTS (
+           SELECT 1 FROM jobs active
+           WHERE active.type = ?
+             AND active.status IN ('queued', 'processing')
+             AND CASE WHEN json_valid(active.payload) = 1
+                      THEN json_extract(active.payload, '$.articleId') END = +a.id
+         )`,
+    )
+    .get(JEV_PROCESS_JOB_TYPE, JEV_PROCESS_JOB_TYPE) as
+    { retryable_count?: number | null } | undefined;
+  const fallbackFailedJevCount =
+    (jevJobGroups.find((group) => group.status === 'failed')?.count ?? 0) ||
+    jevErrors.length;
+  const retryableJevCount =
+    typeof retryableJevRow?.retryable_count === 'number' &&
+    Number.isFinite(retryableJevRow.retryable_count)
+      ? retryableJevRow.retryable_count
+      : fallbackFailedJevCount;
+  const jevRecentJobRows = db
+    .prepare(
+      `
+      SELECT j.id, j.status, j.attempts, j.max_attempts, j.scheduled_at,
+             j.error_message, a.id AS article_id, a.title AS article_title
+      FROM (
+        SELECT id, status, attempts, max_attempts, scheduled_at, error_message, payload, created_at
+        FROM jobs WHERE type = 'jev_process'
+        ORDER BY created_at DESC, id DESC LIMIT 10
+      ) j
+      LEFT JOIN articles a
+        ON a.id = CASE WHEN json_valid(j.payload) = 1
+                       THEN json_extract(j.payload, '$.articleId') END
+      ORDER BY j.created_at DESC, j.id DESC
+    `,
+    )
+    .all() as Array<{
+    id: string;
+    status: string;
+    attempts: number;
+    max_attempts: number;
+    scheduled_at: number | null;
+    error_message: string | null;
+    article_id?: string | null;
+    article_title?: string | null;
+  }>;
   const jev = {
     configured: isJevConfigured(),
     activeProvider: rankingProvider,
@@ -260,6 +367,7 @@ export const load: PageServerLoad = async ({ locals }) => {
     subqConfigured: isSubqConfigured(),
     cooldownUntil: jevCooldownUntil,
     oldestQueuedJobAt: jevOldestQueuedJobAt,
+    retryableFailedCount: retryableJevCount,
     errors: jevErrors,
     ...(db
       .prepare(
@@ -271,30 +379,21 @@ export const load: PageServerLoad = async ({ locals }) => {
     `,
       )
       .get() as { total: number; scored: number; missing: number | null }),
-    jobs: db
-      .prepare(
-        `
-      SELECT status, COUNT(*) AS count FROM jobs
-      WHERE type = 'jev_process' GROUP BY status
-    `,
-      )
-      .all() as Array<{ status: string; count: number }>,
-    recentJobs: db
-      .prepare(
-        `
-      SELECT id, status, attempts, max_attempts, scheduled_at, error_message
-      FROM jobs WHERE type = 'jev_process'
-      ORDER BY created_at DESC, id DESC LIMIT 10
-    `,
-      )
-      .all() as Array<{
-      id: string;
-      status: string;
-      attempts: number;
-      max_attempts: number;
-      scheduled_at: number | null;
-      error_message: string | null;
-    }>,
+    jobs: jevJobGroups,
+    recentJobs: jevRecentJobRows.map((row) => ({
+      id: row.id,
+      status: row.status,
+      attempts: row.attempts,
+      max_attempts: row.max_attempts,
+      scheduled_at: row.scheduled_at,
+      error_message: row.error_message,
+      ...(row.article_id !== undefined
+        ? {
+            article_id: row.article_id,
+            article_title: row.article_title ?? null,
+          }
+        : {}),
+    })),
   };
   const failingFeeds = db
     .prepare(
@@ -330,26 +429,211 @@ export const load: PageServerLoad = async ({ locals }) => {
     last_http_status: number | null;
     redirected_from_url: string | null;
   }>;
-  const recentJobs = db
-    .prepare(
-      `SELECT id, feed_id, status, articles_found, articles_new,
-              error_message, started_at, completed_at, created_at
-       FROM feed_fetch_logs
-       ORDER BY created_at DESC, rowid DESC LIMIT 10`,
-    )
-    .all();
-  const recentErrors = (
+  const recentJobs = (
+    db
+      .prepare(
+        `SELECT l.id, l.feed_id, f.title AS feed_title,
+                l.status, l.articles_found, l.articles_new,
+                l.error_message, l.started_at, l.completed_at, l.created_at
+         FROM feed_fetch_logs l
+         LEFT JOIN feeds f ON f.id = l.feed_id
+         ORDER BY l.created_at DESC, l.rowid DESC LIMIT 10`,
+      )
+      .all() as Array<{
+      error_message?: string | null;
+      [key: string]: unknown;
+    }>
+  ).map((row) => ({
+    ...row,
+    ...(typeof row.error_message === 'string' && row.error_message
+      ? { error_message: redactSecrets(row.error_message) }
+      : {}),
+  }));
+  const rawRecentErrors = (
     db
       .prepare(
         `SELECT id, source, message, details, path, method, created_at
          FROM app_error_logs
          ORDER BY created_at DESC, rowid DESC LIMIT 10`,
       )
-      .all() as Array<{ details?: string | null; [key: string]: unknown }>
+      .all() as Array<{
+      id?: string | number;
+      source?: string;
+      message?: string;
+      details?: string | null;
+      path?: string | null;
+      method?: string | null;
+      created_at?: number;
+      [key: string]: unknown;
+    }>
   ).map((row) => ({
     ...row,
-    details: parseDetails(row.details),
+    message: typeof row.message === 'string' ? redactSecrets(row.message) : '',
+    ...(typeof row.path === 'string' && row.path
+      ? { path: redactSecrets(row.path) }
+      : {}),
+    details: sanitizeErrorDetails(parseDetails(row.details)),
   }));
+
+  const errorFeedIds = new Set<string>();
+  const errorArticleIds = new Set<string>();
+  const errorWebhookIds = new Set<string>();
+  for (const row of rawRecentErrors) {
+    const d = row.details;
+    if (typeof d.feedId === 'string' && d.feedId.trim()) {
+      errorFeedIds.add(d.feedId.trim());
+    }
+    if (typeof d.articleId === 'string' && d.articleId.trim()) {
+      errorArticleIds.add(d.articleId.trim());
+    } else if (Array.isArray(d.articleIds)) {
+      const firstId = d.articleIds.find(
+        (val): val is string => typeof val === 'string' && val.trim() !== '',
+      );
+      if (firstId) errorArticleIds.add(firstId.trim());
+    }
+    if (typeof d.webhookId === 'string' && d.webhookId.trim()) {
+      errorWebhookIds.add(d.webhookId.trim());
+    }
+  }
+
+  const errorFeedTitleById = new Map<string, string>();
+  if (errorFeedIds.size > 0) {
+    const ids = [...errorFeedIds];
+    const rows = db
+      .prepare(
+        `SELECT id, title FROM feeds WHERE id IN (${ids.map(() => '?').join(', ')})`,
+      )
+      .all(...ids) as Array<{ id: string; title: string | null }>;
+    for (const feed of rows) {
+      errorFeedTitleById.set(feed.id, feed.title || 'Untitled feed');
+    }
+  }
+
+  const errorArticleTitleById = new Map<string, string>();
+  if (errorArticleIds.size > 0) {
+    const ids = [...errorArticleIds];
+    const rows = db
+      .prepare(
+        `SELECT id, title FROM articles WHERE id IN (${ids.map(() => '?').join(', ')})`,
+      )
+      .all(...ids) as Array<{ id: string; title: string | null }>;
+    for (const article of rows) {
+      errorArticleTitleById.set(
+        article.id,
+        article.title || 'Untitled article',
+      );
+    }
+  }
+
+  const errorWebhookNameById = new Map<string, string>();
+  if (errorWebhookIds.size > 0) {
+    const ids = [...errorWebhookIds];
+    const rows = db
+      .prepare(
+        `SELECT id, name FROM webhooks WHERE id IN (${ids.map(() => '?').join(', ')})`,
+      )
+      .all(...ids) as Array<{ id: string; name: string | null }>;
+    for (const hook of rows) {
+      errorWebhookNameById.set(hook.id, hook.name || 'Untitled webhook');
+    }
+  }
+
+  const recentErrors = rawRecentErrors.map((row) => {
+    const d = row.details;
+    const rawFeedId =
+      typeof d.feedId === 'string' && d.feedId.trim() ? d.feedId.trim() : null;
+    const rawArticleId =
+      typeof d.articleId === 'string' && d.articleId.trim()
+        ? d.articleId.trim()
+        : Array.isArray(d.articleIds)
+          ? (d.articleIds
+              .find(
+                (val): val is string =>
+                  typeof val === 'string' && val.trim() !== '',
+              )
+              ?.trim() ?? null)
+          : null;
+    const rawWebhookId =
+      typeof d.webhookId === 'string' && d.webhookId.trim()
+        ? d.webhookId.trim()
+        : null;
+
+    const badges: string[] = [];
+    const rawHttpStatus =
+      typeof d.httpStatus === 'number' && Number.isFinite(d.httpStatus)
+        ? d.httpStatus
+        : typeof d.statusCode === 'number' && Number.isFinite(d.statusCode)
+          ? d.statusCode
+          : typeof d.responseStatus === 'number' &&
+              Number.isFinite(d.responseStatus)
+            ? d.responseStatus
+            : typeof d.status === 'number' && Number.isFinite(d.status)
+              ? d.status
+              : null;
+    if (rawHttpStatus !== null) {
+      badges.push(`HTTP ${rawHttpStatus}`);
+    }
+    if (typeof d.jobType === 'string' && d.jobType.trim()) {
+      badges.push(JOB_TYPE_LABELS[d.jobType] || d.jobType);
+    }
+    const rawAttempts =
+      typeof d.attempts === 'number' && Number.isFinite(d.attempts)
+        ? d.attempts
+        : typeof d.attempt === 'number' && Number.isFinite(d.attempt)
+          ? d.attempt
+          : null;
+    if (rawAttempts !== null) {
+      badges.push(
+        `${rawAttempts} ${rawAttempts === 1 ? 'attempt' : 'attempts'}`,
+      );
+    }
+    if (typeof d.event === 'string' && d.event.trim()) {
+      badges.push(d.event.replace(/[._]+/g, ' '));
+    }
+    if (
+      typeof d.errorName === 'string' &&
+      d.errorName.trim() &&
+      d.errorName !== 'Error'
+    ) {
+      badges.push(d.errorName);
+    }
+
+    const diagnostics = Object.entries(d).map(([key, val]) => ({
+      key,
+      value: formatErrorDiagnosticValue(val),
+    }));
+
+    return {
+      ...row,
+      context: {
+        feed: rawFeedId
+          ? {
+              id: rawFeedId,
+              title: errorFeedTitleById.get(rawFeedId) || 'Untitled feed',
+              linked: errorFeedTitleById.has(rawFeedId),
+            }
+          : null,
+        article: rawArticleId
+          ? {
+              id: rawArticleId,
+              title:
+                errorArticleTitleById.get(rawArticleId) || 'Untitled article',
+              linked: errorArticleTitleById.has(rawArticleId),
+            }
+          : null,
+        webhook: rawWebhookId
+          ? {
+              id: rawWebhookId,
+              name:
+                errorWebhookNameById.get(rawWebhookId) || 'Untitled webhook',
+              linked: errorWebhookNameById.has(rawWebhookId),
+            }
+          : null,
+        badges,
+        diagnostics,
+      },
+    };
+  });
   const webhookCountsRow = db
     .prepare(
       `SELECT

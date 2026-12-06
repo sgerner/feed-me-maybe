@@ -304,7 +304,7 @@ describe('OPML structured summary and full error disclosure across /settings and
             builder.onResolve(
               {
                 filter:
-                  /^(\$app\/(navigation|forms|state)|#lib\/feeds\.ts|#lib\/client\/csrf\.ts|#lib\/stores\/toast\.svelte\.ts|#lib\/components\/ThemeChooser\.svelte)$/,
+                  /^(\$app\/(navigation|forms|state)|#lib\/feeds\.ts|#lib\/client\/csrf\.ts|#lib\/stores\/(toast|theme)\.svelte\.ts|#lib\/components\/ThemeChooser\.svelte)$/,
               },
               (args) => ({
                 path: args.path,
@@ -350,6 +350,22 @@ describe('OPML structured summary and full error disclosure across /settings and
                 if (args.path === '#lib/stores/toast.svelte.ts') {
                   return {
                     contents: `export const addToast = () => {};`,
+                    loader: 'js',
+                  };
+                }
+                if (args.path === '#lib/stores/theme.svelte.ts') {
+                  return {
+                    contents: `
+                      export const THEMES = [
+                        { name: 'cerberus', label: 'Cerberus', themeColor: '#121212' },
+                        { name: 'modern', label: 'Modern', themeColor: '#292e6e' },
+                        { name: 'catppuccin', label: 'Catppuccin', themeColor: '#1e1e2e' },
+                        { name: 'rose', label: 'Rose', themeColor: '#252228' },
+                        { name: 'pine', label: 'Pine', themeColor: '#1d2218' },
+                        { name: 'seafoam', label: 'Seafoam', themeColor: '#1f4052' },
+                      ];
+                      export const themeStore = { current: 'cerberus', set() {} };
+                    `,
                     loader: 'js',
                   };
                 }
