@@ -3316,4 +3316,209 @@ describe('article enrichment', () => {
       processed_at: initialProcessedAt,
     });
   });
+
+  it('skips redundant app_settings writes on self-reused analyses and compacts incremental deltas losslessly across restarts', async () => {
+    const { processArticle } = await import('./processor');
+    const {
+      AI_PROMPT_SNAPSHOTS_SETTING,
+      AI_PROMPT_SNAPSHOT_DELTA_PREFIX,
+      clearPersistedPromptSnapshots,
+      readPersistedPromptSnapshotForRow,
+      resetInMemoryPromptSnapshots,
+    } = await import('./prompt-snapshots');
+    const runtime = await import('./runtime');
+    const db = testDb.db;
+    const now = Date.now();
+
+    vi.mocked(runtime.getConfiguredAiModelScope).mockReturnValue({
+      providerId: 'openai',
+      modelId: 'gpt-4o-mini',
+      customBaseUrl: 'https://api.openai.com/v1',
+    });
+    db.prepare(
+      `INSERT INTO app_settings (key, value, updated_at)
+       VALUES ('ai_config_revision', '4', ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    ).run(now);
+
+    insertTestFeed(db, {
+      id: 'feed-delta-compact',
+      url: 'https://example.com/delta-compact.xml',
+      now,
+    });
+
+    // Process 70 distinct articles so incremental deltas exceed the 64-delta compaction threshold
+    for (let i = 0; i < 70; i += 1) {
+      insertTestArticle(db, {
+        id: `delta-art-${i}`,
+        feedId: 'feed-delta-compact',
+        url: `https://example.com/delta-art-${i}`,
+        title: `Delta Story ${i}`,
+        content: `<p>Unique technical body content for delta compaction story ${i}.</p>`,
+        now: now - (100 - i),
+      });
+      await processArticle(`delta-art-${i}`);
+    }
+
+    const deltaRowsAfter70 = Number(
+      db
+        .prepare('SELECT COUNT(*) FROM app_settings WHERE key LIKE ?')
+        .pluck()
+        .get(`${AI_PROMPT_SNAPSHOT_DELTA_PREFIX}%`) ?? 0,
+    );
+    // 65th write compacted into base 'ai_prompt_snapshots'; writes 66..70 left 5 small deltas
+    expect(deltaRowsAfter70).toBeLessThan(10);
+    expect(
+      db
+        .prepare('SELECT value FROM app_settings WHERE key = ?')
+        .pluck()
+        .get(AI_PROMPT_SNAPSHOTS_SETTING),
+    ).toBeTypeOf('string');
+
+    // Simulate restart and verify all 70 snapshots (both compacted base and trailing deltas) hydrate losslessly
+    resetInMemoryPromptSnapshots();
+    for (const checkIdx of [0, 32, 63, 64, 69]) {
+      const meta = db
+        .prepare(
+          'SELECT id, created_at FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get(`delta-art-${checkIdx}`) as { id: string; created_at: number };
+      expect(
+        readPersistedPromptSnapshotForRow(db, `delta-art-${checkIdx}`, {
+          metadataId: meta.id,
+          createdAt: meta.created_at,
+        }),
+      ).toMatchObject({
+        m: meta.id,
+        c: meta.created_at,
+        r: 4,
+      });
+    }
+
+    // Self-reuse when hashes, scope, and revision match performs 0 app_settings writes
+    db.prepare(
+      "UPDATE article_ai_metadata SET processed_at = NULL WHERE article_id = 'delta-art-69'",
+    ).run();
+
+    let snapshotWrites = 0;
+    const origPrepare = db.prepare.bind(db);
+    const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      const stmt = origPrepare(sql);
+      if (!sql.includes('INSERT INTO app_settings')) return stmt;
+      return new Proxy(stmt, {
+        get(target, prop, receiver) {
+          const orig = Reflect.get(target, prop, receiver);
+          if (prop === 'run' && typeof orig === 'function') {
+            return (...args: unknown[]) => {
+              if (String(args[0] ?? '').startsWith('ai_prompt_snapshots')) {
+                snapshotWrites += 1;
+              }
+              return orig.apply(target, args);
+            };
+          }
+          return typeof orig === 'function' ? orig.bind(target) : orig;
+        },
+      });
+    }) as typeof db.prepare);
+
+    try {
+      await processArticle('delta-art-69');
+      expect(snapshotWrites).toBe(0);
+    } finally {
+      prepareSpy.mockRestore();
+    }
+
+    clearPersistedPromptSnapshots(db);
+    expect(
+      Number(
+        db
+          .prepare(
+            'SELECT COUNT(*) FROM app_settings WHERE key = ? OR key LIKE ?',
+          )
+          .pluck()
+          .get(
+            AI_PROMPT_SNAPSHOTS_SETTING,
+            `${AI_PROMPT_SNAPSHOT_DELTA_PREFIX}%`,
+          ) ?? 0,
+      ),
+    ).toBe(0);
+  });
+
+  it('skips summary and content reads on steady-state backfill waves when updated_at <= processed_at while catching post-restart offline edits', async () => {
+    const { processArticle } = await import('./processor');
+    const { resetInMemoryPromptSnapshots } = await import('./prompt-snapshots');
+    const { enqueueAiBackfill } = await import('#lib/server/feed/job-queue.ts');
+    const db = testDb.db;
+    const now = Date.now();
+
+    insertTestFeed(db, {
+      id: 'feed-two-phase',
+      url: 'https://example.com/two-phase.xml',
+      now,
+    });
+    for (let i = 0; i < 3; i += 1) {
+      insertTestArticle(db, {
+        id: `tp-art-${i}`,
+        feedId: 'feed-two-phase',
+        url: `https://example.com/tp-${i}`,
+        title: `Steady Article ${i}`,
+        content: `<p>Full analyzed body for steady article ${i}.</p>`,
+        now: now - 5_000,
+      });
+      await processArticle(`tp-art-${i}`);
+    }
+
+    // Steady-state wave: all 3 rows are verified in memory and updated_at <= processed_at -> 0 Phase-2 HTML reads
+    let phase2HtmlQueries = 0;
+    const origPrepare = db.prepare.bind(db);
+    const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      if (
+        sql.includes('a.summary') &&
+        sql.includes('a.content') &&
+        sql.includes('json_each') &&
+        !sql.includes('ROW_NUMBER()')
+      ) {
+        phase2HtmlQueries += 1;
+      }
+      return origPrepare(sql);
+    }) as typeof db.prepare);
+
+    try {
+      expect(enqueueAiBackfill({ now: now + 100 })).toBe(0);
+      expect(phase2HtmlQueries).toBe(0);
+
+      // Simulate offline SQL edit while AI is disabled WITHOUT bumping updated_at, followed by process restart
+      origPrepare(
+        "UPDATE articles SET content = '<p>Offline edited body while AI stayed off.</p>' WHERE id = 'tp-art-1'",
+      ).run();
+      resetInMemoryPromptSnapshots();
+
+      // First backfill wave after restart verifies hydrated snapshots once and marks tp-art-1 processed_at = NULL while keeping analysis_status = 'ready'
+      phase2HtmlQueries = 0;
+      expect(enqueueAiBackfill({ now: now + 200 })).toBe(1);
+      expect(phase2HtmlQueries).toBe(1);
+      expect(
+        origPrepare(
+          "SELECT analysis_status, processed_at FROM article_ai_metadata WHERE article_id = 'tp-art-1'",
+        ).get(),
+      ).toEqual({
+        analysis_status: 'ready',
+        processed_at: null,
+      });
+
+      // Clear the queued job on tp-art-1 and settle it, then confirm the next wave skips Phase-2 HTML reads for tp-art-0 and tp-art-2
+      origPrepare("DELETE FROM jobs WHERE type = 'ai_process'").run();
+      await processArticle('tp-art-1');
+
+      phase2HtmlQueries = 0;
+      expect(enqueueAiBackfill({ now: now + 300 })).toBe(0);
+      expect(phase2HtmlQueries).toBe(0);
+    } finally {
+      prepareSpy.mockRestore();
+    }
+  });
 });

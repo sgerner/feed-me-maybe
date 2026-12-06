@@ -8269,4 +8269,218 @@ describe('feed job queue', () => {
       errorMessage: 'Feed not found',
     });
   });
+
+  it('reads 0 snapshot HTML bytes across a 40-feed 304 poll and non-upgraded crawls while triggering AI backfill on crawl upgrades and prompt mutations', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const { normalizeArticlePromptInput, normalizeArticleRankingInput } =
+      await import('#lib/server/ai/prompts.ts');
+    const { recordPromptSnapshot, resetInMemoryPromptSnapshots } =
+      await import('#lib/server/ai/prompt-snapshots.ts');
+    const fetcherMod = await import('./fetcher');
+    const crawlMod = await import('./article-crawl');
+    const { pollFeeds } = await import('#lib/server/poller.ts');
+    const { enqueueArticleCrawl, refillAiBackfillWave, runDueJobs } =
+      await import('./job-queue');
+
+    const db = getDb();
+    const now = Date.now();
+    const creds = encrypt(JSON.stringify({ apiKey: 'sk-test-304-gate' }));
+    db.prepare(
+      `INSERT INTO provider_configs
+       (id, provider_id, model_id, api_key_encrypted, api_key_nonce, custom_base_url, enabled, created_at, updated_at)
+       VALUES ('cfg-304-gate', 'openai', 'gpt-4o-mini', ?, ?, NULL, 1, ?, ?)`,
+    ).run(creds.encrypted, creds.nonce, now, now);
+    db.prepare(
+      `INSERT INTO app_settings (key, value, updated_at)
+       VALUES ('ai_enabled', 'true', ?), ('ai_config_revision', '1', ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    ).run(now, now);
+
+    for (let f = 0; f < 40; f += 1) {
+      db.prepare(
+        `INSERT INTO feeds
+         (id, title, url, enabled, poll_interval_mins, etag, last_fetch_at, last_fetch_status, created_at, updated_at)
+         VALUES (?, ?, ?, 1, 15, '"etag-v1"', ?, 'success', ?, ?)`,
+      ).run(
+        `poll304-feed-${f}`,
+        `Feed ${f}`,
+        `https://poll304.example/feed-${f}.xml`,
+        now - 20 * 60_000,
+        now - 60_000,
+        now - 60_000,
+      );
+      const artId = `poll304-art-${f}`;
+      const ts = now - 50_000;
+      const body = `<p>Tracked ready article body for feed ${f}.</p>`;
+      db.prepare(
+        `INSERT INTO articles
+         (id, feed_id, guid, url, title, summary, content, body_origin, read, saved, hidden, jev_score, fetched_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 'Teaser', ?, 'full', 0, 0, 0, 0.8, ?, ?, ?)`,
+      ).run(
+        artId,
+        `poll304-feed-${f}`,
+        `guid-${f}`,
+        `https://poll304.example/item-${f}`,
+        `Headline ${f}`,
+        body,
+        ts,
+        ts,
+        ts,
+      );
+      db.prepare(
+        `INSERT INTO article_ai_metadata
+         (id, article_id, summary, analysis_status, processed_at, created_at)
+         VALUES (?, ?, ?, 'ready', ?, ?)`,
+      ).run(`meta-304-${f}`, artId, `AI Summary ${f}`, ts + 100, ts);
+      recordPromptSnapshot(
+        db,
+        artId,
+        {
+          metadataId: `meta-304-${f}`,
+          createdAt: ts,
+          revision: 1,
+          promptInput: normalizeArticlePromptInput({
+            title: `Headline ${f}`,
+            author: '',
+            categories: '[]',
+            summary: 'Teaser',
+            content: body,
+          }),
+          rankingInput: normalizeArticleRankingInput({
+            title: `Headline ${f}`,
+            author: '',
+            categories: '[]',
+            summary: 'Teaser',
+            aiSummary: `AI Summary ${f}`,
+            content: body,
+          }),
+          modelScope: {
+            providerId: 'openai',
+            modelId: 'gpt-4o-mini',
+            customBaseUrl: '',
+          },
+          verifiedArticleUpdatedAt: ts,
+        },
+        ts + 100,
+      );
+    }
+
+    // Verify post-restart hydration once before steady-state 40-feed 304 poll
+    resetInMemoryPromptSnapshots();
+    expect(refillAiBackfillWave({ now: now - 1_000 })).toBe(0);
+
+    const fetchFeedSpy = vi.spyOn(fetcherMod, 'fetchFeed').mockResolvedValue({
+      success: true,
+      notModified: true,
+      httpStatus: 304,
+      etag: '"etag-v1"',
+      items: [],
+    });
+    const crawlSpy = vi
+      .spyOn(crawlMod, 'crawlAndSaveArticleFullText')
+      .mockResolvedValueOnce({
+        status: 'completed',
+        upgraded: false,
+      } as never)
+      .mockResolvedValueOnce({
+        status: 'completed',
+        upgraded: true,
+      } as never);
+
+    let snapshotHtmlBytesRead = 0;
+    let settledSnapshotScanCalls = 0;
+    let pollEntryDone = false;
+    const origPrepare = db.prepare.bind(db);
+    const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      const stmt = origPrepare(sql);
+      const isPhase1Scan =
+        sql.includes('JOIN article_ai_metadata am ON am.article_id = a.id') &&
+        !sql.includes('LEFT JOIN article_ai_metadata') &&
+        sql.includes('json_each');
+      const isPhase2Html =
+        sql.includes('a.summary') &&
+        sql.includes('a.content') &&
+        sql.includes('json_each') &&
+        !sql.includes('ROW_NUMBER()');
+      if (!isPhase1Scan && !isPhase2Html) return stmt;
+      return new Proxy(stmt, {
+        get(target, prop, receiver) {
+          const orig = Reflect.get(target, prop, receiver);
+          if (prop === 'all' && typeof orig === 'function') {
+            return (...args: unknown[]) => {
+              if (isPhase1Scan) {
+                if (pollEntryDone) settledSnapshotScanCalls += 1;
+                pollEntryDone = true;
+              }
+              const rows = orig.apply(target, args) as Array<
+                Record<string, unknown>
+              >;
+              if (isPhase2Html) {
+                for (const row of rows) {
+                  snapshotHtmlBytesRead +=
+                    Buffer.byteLength(String(row.summary ?? ''), 'utf8') +
+                    Buffer.byteLength(String(row.content ?? ''), 'utf8');
+                }
+              }
+              return rows;
+            };
+          }
+          return typeof orig === 'function' ? orig.bind(target) : orig;
+        },
+      });
+    }) as typeof db.prepare);
+
+    try {
+      const pollRes = await pollFeeds(now);
+      expect(pollRes.due).toBe(40);
+      expect(pollRes.worker.completed).toBe(40);
+      expect(snapshotHtmlBytesRead).toBe(0);
+      expect(settledSnapshotScanCalls).toBe(0);
+
+      // Non-upgraded crawl job also settles without triggering a snapshot scan
+      settledSnapshotScanCalls = 0;
+      enqueueArticleCrawl('poll304-art-0', {
+        feedId: 'poll304-feed-0',
+        force: true,
+        now: now + 1_000,
+      });
+      await runDueJobs({
+        now: now + 1_000,
+        maxJobs: 4,
+        types: ['article_crawl'],
+      });
+      expect(settledSnapshotScanCalls).toBe(0);
+
+      // Upgraded crawl job mutates article body -> worker triggers AI backfill and runs ai_process
+      settledSnapshotScanCalls = 0;
+      origPrepare(
+        "UPDATE articles SET content = '<p>Newly upgraded full article body from publisher.</p>', updated_at = ? WHERE id = 'poll304-art-1'",
+      ).run(now + 2_000);
+      enqueueArticleCrawl('poll304-art-1', {
+        feedId: 'poll304-feed-1',
+        force: true,
+        now: now + 2_000,
+      });
+      await runDueJobs({
+        now: now + 2_000,
+        maxJobs: 1,
+        types: ['article_crawl', 'ai_process'],
+      });
+      expect(settledSnapshotScanCalls).toBeGreaterThanOrEqual(1);
+      expect(
+        origPrepare(
+          "SELECT status FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = 'poll304-art-1'",
+        )
+          .pluck()
+          .get(),
+      ).toBe('completed');
+    } finally {
+      prepareSpy.mockRestore();
+      crawlSpy.mockRestore();
+      fetchFeedSpy.mockRestore();
+    }
+  });
 });
