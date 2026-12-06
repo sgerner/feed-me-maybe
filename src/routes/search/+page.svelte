@@ -1761,6 +1761,7 @@
     eyebrow="Search your library"
     title="Search"
     subtitle="Find stories by title, source, summary, or full article text."
+    showQuickJump={false}
   >
     {#snippet badges()}
       <details class="mt-3 max-w-2xl text-sm text-surface-300">

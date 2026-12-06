@@ -12,6 +12,8 @@ export type OfflineVisibilityFilter =
 export type OfflineVisibilityOptions = {
   filter?: OfflineVisibilityFilter;
   category?: string | null;
+  feedId?: string | null;
+  showHidden?: boolean;
 };
 
 export const DEFAULT_OFFLINE_GLOBAL_SETTINGS: OfflineGlobalSettings = {
@@ -215,6 +217,7 @@ export function resolveOfflineHideReason(article: {
 
 export function matchesOfflineVisibility(
   article: {
+    feed_id?: string | null;
     hidden?: boolean | number | null;
     rejected?: boolean | number | null;
     thumbs_down?: boolean | number | null;
@@ -237,10 +240,24 @@ export function matchesOfflineVisibility(
     typeof filterOrOptions === 'string'
       ? ''
       : normalizeCategoryKey(filterOrOptions.category);
+  const targetFeedId =
+    typeof filterOrOptions === 'object' &&
+    typeof filterOrOptions.feedId === 'string'
+      ? filterOrOptions.feedId.trim()
+      : '';
+  const showHidden =
+    typeof filterOrOptions === 'object' && Boolean(filterOrOptions.showHidden);
   const isHidden = Boolean(article.hidden);
   const isRejected = Boolean(article.thumbs_down || article.rejected);
   const isRead = Boolean(article.read);
   if (article.cleared_at != null && !article.saved) return false;
+  if (
+    targetFeedId &&
+    article.feed_id !== undefined &&
+    article.feed_id !== targetFeedId
+  ) {
+    return false;
+  }
   if (
     categoryKey &&
     article.feed_category !== undefined &&
@@ -258,8 +275,14 @@ export function matchesOfflineVisibility(
   if (filter === 'history') {
     return isRead && !isRejected && (!isHidden || isPureHideOnOpen);
   }
-  if (article.feed_enabled === false || article.feed_enabled === 0) {
+  if (
+    !targetFeedId &&
+    (article.feed_enabled === false || article.feed_enabled === 0)
+  ) {
     return false;
+  }
+  if (showHidden) {
+    return true;
   }
   if (filter === 'searchable') {
     return !isRejected && (!isHidden || (isRead && isPureHideOnOpen));

@@ -82,4 +82,44 @@ describe('quick-jump utilities', () => {
     const viewMatches = filterQuickJumpItems(items, 'briefing');
     expect(viewMatches[0]?.id).toBe('view:digest');
   });
+
+  it('includes paused feeds with Paused badge while keeping category unread counts active-only', () => {
+    const items = buildQuickJumpItems({
+      feeds: [
+        {
+          id: 'f-active',
+          title: 'Active News',
+          category: 'News',
+          unread_count: 4,
+          enabled: 1,
+        },
+        {
+          id: 'f-paused',
+          title: 'Archived Dispatch',
+          category: 'News',
+          unread_count: 9,
+          enabled: 0,
+        },
+      ],
+      feedCategories: ['News'],
+      savedSearches: [],
+      currentUrl: new URL('http://localhost/'),
+    });
+
+    const newsCategory = items.find((item) => item.id === 'category:News');
+    expect(newsCategory).toMatchObject({
+      kind: 'category',
+      label: 'News',
+      badge: '4 unread',
+    });
+
+    const pausedFeed = items.find((item) => item.id === 'feed:f-paused');
+    expect(pausedFeed).toMatchObject({
+      kind: 'feed',
+      label: 'Archived Dispatch',
+      subtitle: 'Feed · News · Paused',
+      badge: 'Paused',
+      href: '/feeds/f-paused',
+    });
+  });
 });

@@ -87,13 +87,45 @@ describe('+layout.server load feed counts', () => {
       locals: { sessionId: 'sess-1' },
       depends: () => undefined,
     } as unknown as Parameters<typeof load>[0])) as {
-      feeds: Array<{ id: string }>;
+      feeds: Array<{
+        id: string;
+        url: string;
+        enabled: number;
+        poll_suspended_reason: string | null;
+        last_http_status: number | null;
+        redirected_from_url: string | null;
+        error_count: number;
+        last_fetch_status: string | null;
+        last_fetch_at: number | null;
+        last_error: string | null;
+        saved_count: number;
+        visible_count: number;
+      }>;
       totalFeeds: number;
       pausedFeeds: number;
       feedCategories: string[];
     };
 
-    expect(result.feeds.map((f) => f.id)).toEqual(['f-active']);
+    expect(result.feeds.map((f) => ({ id: f.id, enabled: f.enabled }))).toEqual(
+      [
+        { id: 'f-active', enabled: 1 },
+        { id: 'f-paused', enabled: 0 },
+      ],
+    );
+    expect(result.feeds[1]).toMatchObject({
+      id: 'f-paused',
+      url: 'https://example.com/paused.xml',
+      enabled: 0,
+      poll_suspended_reason: null,
+      last_http_status: null,
+      redirected_from_url: null,
+      error_count: 0,
+      last_fetch_status: 'never',
+      last_fetch_at: null,
+      last_error: '',
+      saved_count: 0,
+      visible_count: 0,
+    });
     expect(result.totalFeeds).toBe(2);
     expect(result.pausedFeeds).toBe(1);
     expect(result.feedCategories).toEqual(['Releases', 'Tech']);

@@ -12,8 +12,10 @@
    * @typedef {{
    *   database: IDBDatabase,
    *   scope: string | null,
+   *   hideOnOpen: boolean,
    *   articles: CachedArticle[],
-   *   digests: CachedDigest[]
+   *   digests: CachedDigest[],
+   *   outbox: OfflineMutation[]
    * }} OfflineLibraryData
    */
 
@@ -1016,32 +1018,71 @@
         !database.objectStoreNames.contains('meta') ||
         !database.objectStoreNames.contains('articles')
       ) {
-        resolve({ database, scope: null, articles: [], digests: [] });
+        resolve({
+          database,
+          scope: null,
+          hideOnOpen: false,
+          articles: [],
+          digests: [],
+          outbox: [],
+        });
         return;
       }
-      const transaction = database.transaction(
-        ['meta', 'articles', 'digests'],
-        'readonly',
-      );
+      const hasDigests = database.objectStoreNames.contains('digests');
+      const hasOutbox = database.objectStoreNames.contains('outbox');
+      const storeNames = ['meta', 'articles'];
+      if (hasDigests) storeNames.push('digests');
+      if (hasOutbox) storeNames.push('outbox');
+      const transaction = database.transaction(storeNames, 'readonly');
+      const metaStore = transaction.objectStore('meta');
       const scopeRequest =
         /** @type {IDBRequest<OfflineMetaEntry | undefined>} */ (
-          transaction.objectStore('meta').get('active-scope')
+          metaStore.get('active-scope')
         );
+      const metaAllRequest =
+        typeof metaStore.getAll === 'function'
+          ? /** @type {IDBRequest<OfflineMetaEntry[]>} */ (metaStore.getAll())
+          : null;
       const articleRequest = /** @type {IDBRequest<CachedArticle[]>} */ (
         transaction.objectStore('articles').getAll()
       );
-      const digestRequest = /** @type {IDBRequest<CachedDigest[]>} */ (
-        transaction.objectStore('digests').getAll()
-      );
+      const digestRequest = hasDigests
+        ? /** @type {IDBRequest<CachedDigest[]>} */ (
+            transaction.objectStore('digests').getAll()
+          )
+        : null;
+      const outboxRequest = hasOutbox
+        ? /** @type {IDBRequest<OfflineMutation[]>} */ (
+            transaction.objectStore('outbox').getAll()
+          )
+        : null;
       transaction.oncomplete = () => {
-        const rawScope = scopeRequest.result && scopeRequest.result.value;
+        const metaEntries = metaAllRequest ? metaAllRequest.result || [] : [];
+        const scopeFromGet = scopeRequest.result && scopeRequest.result.value;
+        const scopeEntry = metaEntries.find(
+          (entry) => entry && entry.key === 'active-scope',
+        );
+        const rawScope =
+          scopeFromGet !== undefined
+            ? scopeFromGet
+            : scopeEntry && scopeEntry.value;
         const trimmedScope =
           typeof rawScope === 'string' ? rawScope.trim() : '';
+        const hideEntry = trimmedScope
+          ? metaEntries.find(
+              (entry) => entry && entry.key === `hide-on-open:${trimmedScope}`,
+            )
+          : undefined;
+        const rawHide = hideEntry && hideEntry.value;
+        const hideOnOpen =
+          rawHide === 1 || rawHide === '1' || rawHide === 'true';
         resolve({
           database,
           scope: trimmedScope || null,
+          hideOnOpen,
           articles: articleRequest.result || [],
-          digests: digestRequest.result || [],
+          digests: digestRequest ? digestRequest.result || [] : [],
+          outbox: outboxRequest ? outboxRequest.result || [] : [],
         });
       };
       transaction.onerror = () => reject(transaction.error);
@@ -2573,10 +2614,242 @@
   }
 
   /**
-   * @param {CachedDigest[]} digests
+   * @param {CachedArticle} article
+   * @param {OfflineMutation[]} mutations
+   * @param {boolean} defaultHideOnOpen
    */
-  function renderDigest(digests) {
-    const sorted = [...digests].sort(
+  function applyOutboxMutationsToRecord(article, mutations, defaultHideOnOpen) {
+    for (const mutation of mutations) {
+      if (mutation.type === 'open') {
+        const shouldHide =
+          typeof mutation.hideOnOpen === 'boolean'
+            ? mutation.hideOnOpen
+            : defaultHideOnOpen;
+        applyActionToRecord(article, 'open');
+        if (
+          shouldHide &&
+          article.cleared_at == null &&
+          !article.thumbs_down &&
+          !article.rejected &&
+          article.hide_reason !== 'manual_hide' &&
+          article.hide_reason !== 'preference_model'
+        ) {
+          article.hidden = true;
+          article.hide_on_open = true;
+          article.hide_reason = 'hide_on_open';
+        }
+      } else {
+        applyActionToRecord(article, mutation.type);
+      }
+    }
+  }
+
+  /**
+   * @param {Record<string, unknown>} rawArticle
+   * @param {Map<string, CachedArticle>} articleStateById
+   * @returns {Record<string, unknown> | null}
+   */
+  function reconcileOfflineDigestArticle(rawArticle, articleStateById) {
+    const id = typeof rawArticle.id === 'string' ? rawArticle.id : '';
+    if (!id) return rawArticle;
+    const state = articleStateById.get(id);
+    if (!state) {
+      if (rawArticle.thumbs_down === true || rawArticle.thumbs_down === 1) {
+        return null;
+      }
+      if (rawArticle.rejected === true || rawArticle.rejected === 1) {
+        return null;
+      }
+      const rawHidden = rawArticle.hidden === true || rawArticle.hidden === 1;
+      const rawRead = rawArticle.read === true || rawArticle.read === 1;
+      if (rawHidden && !rawRead) {
+        return null;
+      }
+      return rawArticle;
+    }
+    if (state.cleared_at != null && !state.saved) return null;
+    if (state.thumbs_down || state.rejected) return null;
+    if (state.hidden) {
+      const isOpenHiddenRead =
+        Boolean(state.read) &&
+        Boolean(state.hide_on_open || state.hide_reason === 'hide_on_open') &&
+        state.hide_reason !== 'manual_hide' &&
+        state.hide_reason !== 'preference_model' &&
+        state.hide_reason !== 'rejected';
+      if (!isOpenHiddenRead) return null;
+    }
+    return {
+      ...rawArticle,
+      ...(state.read !== undefined ? { read: state.read ? 1 : 0 } : {}),
+      ...(state.saved !== undefined ? { saved: state.saved ? 1 : 0 } : {}),
+      ...(state.hidden !== undefined ? { hidden: state.hidden ? 1 : 0 } : {}),
+      ...(state.thumbs_up !== undefined
+        ? { thumbs_up: state.thumbs_up ? 1 : 0 }
+        : {}),
+      ...(state.thumbs_down !== undefined
+        ? { thumbs_down: state.thumbs_down ? 1 : 0 }
+        : {}),
+    };
+  }
+
+  /**
+   * @param {unknown} rawStories
+   * @param {Map<string, CachedArticle>} articleStateById
+   * @returns {Array<Record<string, unknown>>}
+   */
+  function reconcileOfflineDigestStories(rawStories, articleStateById) {
+    if (!Array.isArray(rawStories)) return [];
+    /** @type {Array<Record<string, unknown>>} */
+    const next = [];
+    for (const item of rawStories) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const storyRecord = /** @type {Record<string, unknown>} */ (item);
+      const rawArticle = storyRecord.article;
+      if (
+        !rawArticle ||
+        typeof rawArticle !== 'object' ||
+        Array.isArray(rawArticle)
+      ) {
+        continue;
+      }
+      const reconciledArticle = reconcileOfflineDigestArticle(
+        /** @type {Record<string, unknown>} */ (rawArticle),
+        articleStateById,
+      );
+      if (!reconciledArticle) continue;
+      next.push({
+        ...storyRecord,
+        article: reconciledArticle,
+      });
+    }
+    return next;
+  }
+
+  /**
+   * @param {CachedDigest} entry
+   * @param {Map<string, CachedArticle>} articleStateById
+   * @returns {CachedDigest}
+   */
+  function reconcileOfflineDigestEntry(entry, articleStateById) {
+    const rawPayload = entry.payload;
+    if (
+      !rawPayload ||
+      typeof rawPayload !== 'object' ||
+      Array.isArray(rawPayload)
+    ) {
+      return entry;
+    }
+    const payload = /** @type {Record<string, unknown>} */ (rawPayload);
+    /** @type {Record<string, unknown>} */
+    const nextPayload = { ...payload };
+    if (Array.isArray(payload.topStories)) {
+      nextPayload.topStories = reconcileOfflineDigestStories(
+        payload.topStories,
+        articleStateById,
+      );
+    }
+    if (Array.isArray(payload.missedStories)) {
+      nextPayload.missedStories = reconcileOfflineDigestStories(
+        payload.missedStories,
+        articleStateById,
+      );
+    }
+    if (Array.isArray(payload.themes)) {
+      nextPayload.themes = payload.themes
+        .map((rawTheme) => {
+          if (
+            !rawTheme ||
+            typeof rawTheme !== 'object' ||
+            Array.isArray(rawTheme)
+          ) {
+            return null;
+          }
+          const themeRecord = /** @type {Record<string, unknown>} */ (rawTheme);
+          if (!Array.isArray(themeRecord.articles)) return themeRecord;
+          const articles = themeRecord.articles
+            .map((rawArticle) =>
+              rawArticle &&
+              typeof rawArticle === 'object' &&
+              !Array.isArray(rawArticle)
+                ? reconcileOfflineDigestArticle(
+                    /** @type {Record<string, unknown>} */ (rawArticle),
+                    articleStateById,
+                  )
+                : null,
+            )
+            .filter((item) => item !== null);
+          if (articles.length === 0) return null;
+          return {
+            ...themeRecord,
+            articles,
+          };
+        })
+        .filter((item) => item !== null);
+    }
+    if (Array.isArray(payload.allArticles)) {
+      const nextAll = payload.allArticles
+        .map((rawArticle) =>
+          rawArticle &&
+          typeof rawArticle === 'object' &&
+          !Array.isArray(rawArticle)
+            ? reconcileOfflineDigestArticle(
+                /** @type {Record<string, unknown>} */ (rawArticle),
+                articleStateById,
+              )
+            : null,
+        )
+        .filter((item) => item !== null);
+      nextPayload.allArticles = nextAll;
+      nextPayload.totalArticles = nextAll.length;
+    }
+    if (
+      payload.briefing &&
+      typeof payload.briefing === 'object' &&
+      !Array.isArray(payload.briefing)
+    ) {
+      const briefingRecord = /** @type {Record<string, unknown>} */ (
+        payload.briefing
+      );
+      /** @type {Record<string, unknown>} */
+      const nextBriefing = { ...briefingRecord };
+      if (Array.isArray(briefingRecord.topSignal)) {
+        nextBriefing.topSignal = reconcileOfflineDigestStories(
+          briefingRecord.topSignal,
+          articleStateById,
+        );
+      }
+      if (Array.isArray(briefingRecord.worthYourTime)) {
+        nextBriefing.worthYourTime = reconcileOfflineDigestStories(
+          briefingRecord.worthYourTime,
+          articleStateById,
+        );
+      }
+      if (Array.isArray(briefingRecord.whatChanged)) {
+        nextBriefing.whatChanged = reconcileOfflineDigestStories(
+          briefingRecord.whatChanged,
+          articleStateById,
+        );
+      }
+      nextPayload.briefing = nextBriefing;
+    }
+    return {
+      ...entry,
+      payload:
+        /** @type {import('../src/lib/offline/types.ts').OfflineJsonValue} */ (
+          nextPayload
+        ),
+    };
+  }
+
+  /**
+   * @param {CachedDigest[]} digests
+   * @param {Map<string, CachedArticle>} articleStateById
+   */
+  function renderDigest(digests, articleStateById) {
+    const reconciledDigests = digests.map((entry) =>
+      reconcileOfflineDigestEntry(entry, articleStateById),
+    );
+    const sorted = [...reconciledDigests].sort(
       (left, right) =>
         Number(isAuthoritativeDigestEntry(right)) -
           Number(isAuthoritativeDigestEntry(left)) ||
@@ -2687,10 +2960,25 @@
       '';
     results.append(summary);
     const stories = document.createElement('ul');
-    const topStories = Array.isArray(digest.topStories)
-      ? digest.topStories
-      : [];
-    for (const item of topStories) {
+    const primaryStories =
+      Array.isArray(digest.topStories) && digest.topStories.length > 0
+        ? digest.topStories
+        : Array.isArray(briefing?.topSignal) && briefing.topSignal.length > 0
+          ? briefing.topSignal
+          : [
+              ...(Array.isArray(briefing?.worthYourTime)
+                ? briefing.worthYourTime
+                : []),
+              ...(Array.isArray(briefing?.whatChanged)
+                ? briefing.whatChanged
+                : []),
+              ...(Array.isArray(digest.missedStories)
+                ? digest.missedStories
+                : []),
+            ];
+    /** @type {Set<string>} */
+    const renderedIds = new Set();
+    for (const item of primaryStories) {
       if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
       const storyArticle = item.article;
       if (
@@ -2698,10 +2986,12 @@
         typeof storyArticle !== 'object' ||
         Array.isArray(storyArticle) ||
         typeof storyArticle.id !== 'string' ||
-        !storyArticle.id
+        !storyArticle.id ||
+        renderedIds.has(storyArticle.id)
       ) {
         continue;
       }
+      renderedIds.add(storyArticle.id);
       const story = document.createElement('li');
       story.append(
         makeArticleLink({
@@ -2712,12 +3002,70 @@
       );
       stories.append(story);
     }
+    if (renderedIds.size === 0 && Array.isArray(digest.themes)) {
+      for (const rawTheme of digest.themes) {
+        if (
+          !rawTheme ||
+          typeof rawTheme !== 'object' ||
+          Array.isArray(rawTheme) ||
+          !Array.isArray(rawTheme.articles)
+        ) {
+          continue;
+        }
+        for (const rawArticle of rawTheme.articles) {
+          if (
+            !rawArticle ||
+            typeof rawArticle !== 'object' ||
+            Array.isArray(rawArticle) ||
+            typeof rawArticle.id !== 'string' ||
+            !rawArticle.id ||
+            renderedIds.has(rawArticle.id)
+          ) {
+            continue;
+          }
+          renderedIds.add(rawArticle.id);
+          const story = document.createElement('li');
+          story.append(
+            makeArticleLink({
+              id: rawArticle.id,
+              title:
+                typeof rawArticle.title === 'string' ? rawArticle.title : null,
+            }),
+          );
+          stories.append(story);
+        }
+      }
+    }
+    if (renderedIds.size === 0 && Array.isArray(digest.allArticles)) {
+      for (const rawArticle of digest.allArticles) {
+        if (
+          !rawArticle ||
+          typeof rawArticle !== 'object' ||
+          Array.isArray(rawArticle) ||
+          typeof rawArticle.id !== 'string' ||
+          !rawArticle.id ||
+          renderedIds.has(rawArticle.id)
+        ) {
+          continue;
+        }
+        renderedIds.add(rawArticle.id);
+        const story = document.createElement('li');
+        story.append(
+          makeArticleLink({
+            id: rawArticle.id,
+            title:
+              typeof rawArticle.title === 'string' ? rawArticle.title : null,
+          }),
+        );
+        stories.append(story);
+      }
+    }
     results.append(stories);
   }
 
   openDatabase()
     .then(readLibrary)
-    .then(({ database, scope, articles, digests }) => {
+    .then(({ database, scope, hideOnOpen, articles, digests, outbox }) => {
       activeDatabase = database;
       activeScope = scope;
       /**
@@ -2729,9 +3077,35 @@
         Boolean(scope) &&
         item.scope === scope &&
         item.cacheVersion === cacheVersion;
+      const activeOutbox = (outbox || [])
+        .filter(
+          (item) =>
+            Boolean(scope) &&
+            item.scope === scope &&
+            (item.state === undefined ||
+              item.state === 'pending' ||
+              item.state === 'processing' ||
+              item.state === 'blocked'),
+        )
+        .sort(compareMutations);
+      /** @type {Map<string, OfflineMutation[]>} */
+      const outboxByArticleId = new Map();
+      for (const mutation of activeOutbox) {
+        if (!mutation.articleId) continue;
+        const list = outboxByArticleId.get(mutation.articleId);
+        if (list) list.push(mutation);
+        else outboxByArticleId.set(mutation.articleId, [mutation]);
+      }
       const rawSearchParams = new URLSearchParams(location.search);
       const rawSort = rawSearchParams.get('sort');
-      const ownArticles = articles.filter(isOwned).sort((left, right) => {
+      const ownArticles = articles.filter(isOwned);
+      for (const article of ownArticles) {
+        const pendingForArticle = outboxByArticleId.get(article.id);
+        if (pendingForArticle && pendingForArticle.length > 0) {
+          applyOutboxMutationsToRecord(article, pendingForArticle, hideOnOpen);
+        }
+      }
+      ownArticles.sort((left, right) => {
         if (rawSort === 'newest') {
           return (
             (right.published_at || right.fetched_at || right.updatedAt || 0) -
@@ -2765,7 +3139,28 @@
         if (path.startsWith('/articles/')) {
           renderReader(ownArticles, database, scope);
         } else if (path === '/digest') {
-          renderDigest(digests.filter(isOwned));
+          /** @type {Map<string, CachedArticle>} */
+          const articleStateById = new Map();
+          for (const article of ownArticles) {
+            if (article.id) articleStateById.set(article.id, article);
+          }
+          for (const [articleId, mutationsForId] of outboxByArticleId) {
+            if (articleStateById.has(articleId)) continue;
+            /** @type {CachedArticle} */
+            const synthetic = {
+              key: `${scope || ''}\u0000${articleId}`,
+              scope: scope || '',
+              cacheVersion,
+              cachedAt: 0,
+              updatedAt: 0,
+              id: articleId,
+              url: '',
+              title: '',
+            };
+            applyOutboxMutationsToRecord(synthetic, mutationsForId, hideOnOpen);
+            articleStateById.set(articleId, synthetic);
+          }
+          renderDigest(digests.filter(isOwned), articleStateById);
         } else if (path === '/search') {
           if (searchLabel) {
             searchLabel.hidden = false;
@@ -3077,14 +3472,20 @@
             renderCurrentRoute,
           );
         } else if (path.startsWith('/feeds/')) {
-          const unreadOnly =
-            new URLSearchParams(location.search).get('unread') === '1';
+          const feedParams = new URLSearchParams(location.search);
+          const unreadOnly = feedParams.get('unread') === '1';
+          const showHidden = feedParams.get('showHidden') === '1';
           renderArticles(
-            visible.filter(
+            ownArticles.filter(
               (article) =>
+                (article.cleared_at == null || Boolean(article.saved)) &&
                 typeof article.feed_id === 'string' &&
                 article.feed_id.length > 0 &&
                 '/feeds/' + encodeURIComponent(article.feed_id) === path &&
+                (showHidden ||
+                  (!article.hidden &&
+                    !article.thumbs_down &&
+                    !article.rejected)) &&
                 (!unreadOnly || !article.read),
             ),
             database,

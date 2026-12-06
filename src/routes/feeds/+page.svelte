@@ -7,6 +7,7 @@
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import FeedConfirmDialog from '#lib/components/FeedConfirmDialog.svelte';
   import FeedIcon from '#lib/components/FeedIcon.svelte';
+  import StreamHeader from '#lib/components/StreamHeader.svelte';
   import {
     cancelFeedSync,
     formatSavedBookmarkDeleteWarning,
@@ -159,23 +160,37 @@
     if (data.feeds.length > 0 || !isOffline() || !shellFeedState) {
       return data.feeds;
     }
-    return shellFeedState.getFeeds().map((feed) => ({
-      id: feed.id,
-      url: feed.url ?? '',
-      title: feed.title ?? null,
-      category: feed.category ?? null,
-      icon_url: feed.icon_url ?? null,
-      enabled: feed.enabled ?? 1,
-      error_count: Number(feed.error_count ?? 0),
-      last_fetch_status: feed.last_fetch_status ?? null,
-      last_fetch_at: feed.last_fetch_at ?? null,
-      last_error: feed.last_error ?? null,
-      health_status: feed.health_status,
-      health_stale: feed.health_stale,
-      unread_count: Number(feed.unread_count ?? 0),
-      saved_count: Number(feed.saved_count ?? 0),
-      visible_count: Number(feed.visible_count ?? feed.unread_count ?? 0),
-    }));
+    return shellFeedState.getFeeds().map((feed) => {
+      const enabled = feed.enabled ?? 1;
+      const pollSuspendedReason = feed.poll_suspended_reason ?? null;
+      const derivedHealthStatus =
+        feed.health_status ??
+        (!enabled
+          ? 'disabled'
+          : pollSuspendedReason?.trim()
+            ? 'suspended'
+            : undefined);
+      return {
+        id: feed.id,
+        url: feed.url ?? '',
+        title: feed.title ?? null,
+        category: feed.category ?? null,
+        icon_url: feed.icon_url ?? null,
+        enabled,
+        error_count: Number(feed.error_count ?? 0),
+        poll_suspended_reason: pollSuspendedReason,
+        last_http_status: feed.last_http_status ?? null,
+        redirected_from_url: feed.redirected_from_url ?? null,
+        last_fetch_status: feed.last_fetch_status ?? null,
+        last_fetch_at: feed.last_fetch_at ?? null,
+        last_error: feed.last_error ?? null,
+        health_status: derivedHealthStatus,
+        health_stale: feed.health_stale,
+        unread_count: Number(feed.unread_count ?? 0),
+        saved_count: Number(feed.saved_count ?? 0),
+        visible_count: Number(feed.visible_count ?? feed.unread_count ?? 0),
+      };
+    });
   });
 
   const effectiveFeeds = $derived.by(() => {
@@ -1361,11 +1376,8 @@
 </datalist>
 
 <div class="mx-auto max-w-7xl">
-  <div
-    class="mb-6 flex flex-col gap-5 md:flex-row md:items-end md:justify-between"
-  >
-    <div>
-      <p class="eyebrow text-primary-300">Manage your feeds</p>
+  <StreamHeader eyebrow="Manage your feeds">
+    {#snippet heading()}
       <h1
         id="feeds-heading"
         class="section-title"
@@ -1374,6 +1386,8 @@
       >
         Feeds
       </h1>
+    {/snippet}
+    {#snippet subtitle()}
       <p
         class="section-subtitle"
         role="status"
@@ -1387,8 +1401,8 @@
           {effectiveFeeds.length} feeds · {totalUnread} unread stories.
         {/if}
       </p>
-    </div>
-    <div class="flex flex-wrap items-center gap-2">
+    {/snippet}
+    {#snippet actions()}
       <button
         type="button"
         class="btn preset-filled-primary-500"
@@ -1433,8 +1447,8 @@
           placeholder="Search feeds"
         />
       </label>
-    </div>
-  </div>
+    {/snippet}
+  </StreamHeader>
 
   {#if opmlImportError}
     <div

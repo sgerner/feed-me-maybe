@@ -18,12 +18,14 @@
     feedCategories = [],
     savedSearches = [],
     currentUrl,
+    onSelect,
   }: {
     open?: boolean;
     feeds?: readonly QuickJumpFeedInput[];
     feedCategories?: readonly string[];
     savedSearches?: readonly QuickJumpSavedSearchInput[];
     currentUrl: UrlLike;
+    onSelect?: () => void;
   } = $props();
 
   let dialogEl = $state<HTMLDivElement | null>(null);
@@ -89,6 +91,7 @@
     if (!item) return;
     navigatedOnClose = true;
     open = false;
+    onSelect?.();
     const current = `${currentUrl.pathname}${currentUrl.search}`;
     if (item.href !== current) {
       await goto(item.href);
@@ -301,7 +304,10 @@
               </div>
               {#if item.badge}
                 <span
-                  class="shrink-0 rounded-full bg-white/5 px-2 py-0.5 text-[11px] font-medium text-primary-300"
+                  class={'shrink-0 rounded-full bg-white/5 px-2 py-0.5 text-[11px] font-medium ' +
+                    (item.badge === 'Paused'
+                      ? 'text-surface-300'
+                      : 'text-primary-300')}
                 >
                   {item.badge}
                 </span>
