@@ -1,7 +1,9 @@
 <script lang="ts">
-  import { tick } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import { fade, fly } from 'svelte/transition';
   import { goto } from '$app/navigation';
+  import { handoffFocus, isBodyOrMissingFocus } from '#lib/utils/focus.ts';
+  import { handleFocusTrapKeydown } from '#lib/utils/focus-trap.ts';
   import {
     buildQuickJumpItems,
     filterQuickJumpItems,
@@ -18,12 +20,22 @@
     feedCategories = [],
     savedSearches = [],
     currentUrl,
+    previouslyFocused = null,
+    mobileMoreButtonEl = null,
+    mainContentEl = null,
+    suppressRestoreFocus = false,
+    onNavigate,
   }: {
     open?: boolean;
     feeds?: readonly QuickJumpFeedInput[];
     feedCategories?: readonly string[];
     savedSearches?: readonly QuickJumpSavedSearchInput[];
     currentUrl: UrlLike;
+    previouslyFocused?: HTMLElement | null;
+    mobileMoreButtonEl?: HTMLElement | null;
+    mainContentEl?: HTMLElement | null;
+    suppressRestoreFocus?: boolean;
+    onNavigate?: () => void;
   } = $props();
 
   let dialogEl = $state<HTMLDivElement | null>(null);
@@ -31,8 +43,15 @@
   let listEl = $state<HTMLDivElement | null>(null);
   let query = $state('');
   let activeIndex = $state(0);
-  let previouslyFocused: HTMLElement | null = null;
   let navigatedOnClose = false;
+
+  function resolveMainContent(): HTMLElement | null {
+    if (mainContentEl) return mainContentEl;
+    if (typeof document !== 'undefined') {
+      return document.getElementById('main-content') as HTMLElement | null;
+    }
+    return null;
+  }
 
   const allItems = $derived(
     buildQuickJumpItems({
@@ -88,10 +107,22 @@
   async function selectItem(item: QuickJumpItem | null): Promise<void> {
     if (!item) return;
     navigatedOnClose = true;
-    open = false;
     const current = `${currentUrl.pathname}${currentUrl.search}`;
-    if (item.href !== current) {
-      await goto(item.href);
+    if (item.href === current) {
+      open = false;
+      await handoffFocus([resolveMainContent], { flush: tick });
+      return;
+    }
+    onNavigate?.();
+    open = false;
+    await goto(item.href);
+    const active =
+      typeof document !== 'undefined' ? document.activeElement : null;
+    if (
+      isBodyOrMissingFocus(active) ||
+      Boolean(active && dialogEl?.contains(active))
+    ) {
+      await handoffFocus([resolveMainContent], { flush: tick });
     }
   }
 
@@ -101,13 +132,29 @@
     navigatedOnClose = false;
     query = '';
     activeIndex = 0;
-    previouslyFocused = document.activeElement as HTMLElement | null;
-    requestAnimationFrame(() => inputEl?.focus());
+    const opener =
+      untrack(() => previouslyFocused) ??
+      (document.activeElement as HTMLElement | null);
+    void tick().then(() => {
+      if (open) inputEl?.focus();
+    });
+    const rafId = requestAnimationFrame(() => {
+      if (open && document.activeElement !== inputEl) {
+        inputEl?.focus();
+      }
+    });
 
     const handleDialogKeydown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        open = false;
+      if (event.defaultPrevented) return;
+
+      if (
+        handleFocusTrapKeydown(event, {
+          container: () => dialogEl,
+          onEscape: () => {
+            open = false;
+          },
+        })
+      ) {
         return;
       }
 
@@ -131,56 +178,31 @@
       }
 
       if (event.key === 'Enter' && !event.isComposing) {
+        const target = event.target as HTMLElement | null;
+        if (target?.closest?.('button:not([role="option"])')) {
+          return;
+        }
         if (activeItem) {
           event.preventDefault();
           void selectItem(activeItem);
         }
-        return;
-      }
-
-      if (event.key !== 'Tab' || !dialogEl) return;
-
-      const focusableElements = Array.from(
-        dialogEl.querySelectorAll<HTMLElement>(
-          'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
-        ),
-      ).filter((element) => element.getClientRects().length > 0);
-
-      if (focusableElements.length === 0) {
-        event.preventDefault();
-        dialogEl.focus();
-        return;
-      }
-
-      const first = focusableElements[0];
-      const last = focusableElements[focusableElements.length - 1];
-      const activeElement = document.activeElement;
-
-      if (!dialogEl.contains(activeElement)) {
-        event.preventDefault();
-        (event.shiftKey ? last : first).focus();
-      } else if (
-        event.shiftKey &&
-        (activeElement === first || activeElement === dialogEl)
-      ) {
-        event.preventDefault();
-        last.focus();
-      } else if (
-        !event.shiftKey &&
-        (activeElement === last || activeElement === dialogEl)
-      ) {
-        event.preventDefault();
-        first.focus();
       }
     };
 
     document.addEventListener('keydown', handleDialogKeydown);
     return () => {
+      cancelAnimationFrame(rafId);
       document.removeEventListener('keydown', handleDialogKeydown);
-      if (!navigatedOnClose && previouslyFocused?.isConnected) {
-        previouslyFocused.focus();
+      if (!navigatedOnClose && !suppressRestoreFocus) {
+        void handoffFocus(
+          [
+            () => (open ? null : opener),
+            () => (open ? null : mobileMoreButtonEl),
+            () => (open ? null : resolveMainContent()),
+          ],
+          { flush: tick },
+        );
       }
-      previouslyFocused = null;
     };
   });
 </script>
@@ -188,6 +210,7 @@
 {#if open}
   <div
     class="fixed inset-0 z-[100] flex items-start justify-center bg-black/60 p-4 pt-[10dvh] backdrop-blur-md"
+    inert={!open}
     transition:fade={{ duration: 160 }}
     onclick={(event) => {
       if (event.target === event.currentTarget) open = false;
@@ -200,7 +223,7 @@
       class="glass-card flex max-h-[75dvh] w-full max-w-xl flex-col overflow-hidden p-4 shadow-2xl"
       transition:fly={{ y: 14, duration: 220 }}
       role="dialog"
-      aria-modal="true"
+      aria-modal={open ? 'true' : undefined}
       aria-labelledby="quick-jump-title"
       tabindex="-1"
     >
@@ -251,7 +274,8 @@
           placeholder="Jump to category, feed, saved search, or view…"
           role="combobox"
           aria-label="Jump to category, feed, saved search, or view"
-          aria-expanded="true"
+          aria-autocomplete="list"
+          aria-expanded={filteredItems.length > 0}
           aria-controls="quick-jump-listbox"
           aria-activedescendant={activeItem
             ? optionDomId(activeItem)
@@ -261,54 +285,63 @@
       </div>
 
       <div
+        id="quick-jump-status"
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+        class={filteredItems.length === 0
+          ? 'px-3 py-6 text-center text-sm text-surface-300'
+          : 'sr-only'}
+      >
+        {filteredItems.length === 0
+          ? 'No matching categories, feeds, saved searches, or views.'
+          : ''}
+      </div>
+
+      <div
         id="quick-jump-listbox"
         bind:this={listEl}
         role="listbox"
         aria-label="Quick jump destinations"
+        hidden={filteredItems.length === 0}
         class="min-h-0 flex-1 space-y-1 overflow-y-auto pr-1"
       >
-        {#if filteredItems.length === 0}
-          <p class="px-3 py-6 text-center text-sm text-surface-300">
-            No matching categories, feeds, saved searches, or views.
-          </p>
-        {:else}
-          {#each filteredItems as item, index (item.id)}
-            <button
-              id={optionDomId(item)}
-              type="button"
-              role="option"
-              aria-selected={index === activeIndex}
-              tabindex="-1"
-              class={'flex w-full items-center justify-between gap-3 rounded-[2px] px-3 py-2 text-left transition-colors ' +
-                (index === activeIndex
-                  ? 'bg-primary-500/15 text-surface-50 ring-1 ring-primary-400/35'
-                  : 'text-surface-200 hover:bg-white/5')}
-              onmouseenter={() => (activeIndex = index)}
-              onclick={() => void selectItem(item)}
-            >
-              <div class="min-w-0 flex-1">
-                <div class="flex items-center gap-2">
-                  <span class="truncate text-sm font-semibold">
-                    {item.label}
-                  </span>
-                  <span
-                    class="shrink-0 rounded bg-white/10 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-surface-300"
-                  >
-                    {kindLabel(item.kind)}
-                  </span>
-                </div>
-                <p class="truncate text-xs text-surface-300">{item.subtitle}</p>
-              </div>
-              {#if item.badge}
-                <span
-                  class="shrink-0 rounded-full bg-white/5 px-2 py-0.5 text-[11px] font-medium text-primary-300"
-                >
-                  {item.badge}
+        {#each filteredItems as item, index (item.id)}
+          <button
+            id={optionDomId(item)}
+            type="button"
+            role="option"
+            aria-selected={index === activeIndex}
+            tabindex="-1"
+            class={'flex w-full items-center justify-between gap-3 rounded-[2px] px-3 py-2 text-left transition-colors ' +
+              (index === activeIndex
+                ? 'bg-primary-500/15 text-surface-50 ring-1 ring-primary-400/35'
+                : 'text-surface-200 hover:bg-white/5')}
+            onmouseenter={() => (activeIndex = index)}
+            onclick={() => void selectItem(item)}
+          >
+            <div class="min-w-0 flex-1">
+              <div class="flex items-center gap-2">
+                <span class="truncate text-sm font-semibold">
+                  {item.label}
                 </span>
-              {/if}
-            </button>
-          {/each}
-        {/if}
+                <span
+                  class="shrink-0 rounded bg-white/10 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-surface-300"
+                >
+                  {kindLabel(item.kind)}
+                </span>
+              </div>
+              <p class="truncate text-xs text-surface-300">{item.subtitle}</p>
+            </div>
+            {#if item.badge}
+              <span
+                class="shrink-0 rounded-full bg-white/5 px-2 py-0.5 text-[11px] font-medium text-primary-300"
+              >
+                {item.badge}
+              </span>
+            {/if}
+          </button>
+        {/each}
       </div>
 
       <div

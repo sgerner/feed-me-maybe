@@ -152,13 +152,14 @@ function hasBooleanAttribute(
   );
 }
 
-function isElementUnavailable(value: unknown): boolean {
+export function isElementUnavailable(value: unknown): boolean {
   if (!value || typeof value !== 'object') return true;
   const node = value as {
     isConnected?: unknown;
     disabled?: unknown;
     inert?: unknown;
     hidden?: unknown;
+    parentElement?: unknown;
     getAttribute?: (name: string) => string | null;
     closest?: (selector: string) => unknown;
   };
@@ -177,10 +178,56 @@ function isElementUnavailable(value: unknown): boolean {
     return true;
   }
   if (
-    typeof node.closest === 'function' &&
-    Boolean(node.closest('[hidden]') || node.closest('[inert]'))
+    typeof node.getAttribute === 'function' &&
+    node.getAttribute('aria-hidden') === 'true'
   ) {
     return true;
+  }
+  if (
+    typeof node.closest === 'function' &&
+    Boolean(
+      node.closest('[hidden]') ||
+      node.closest('[inert]') ||
+      node.closest('[aria-hidden="true"]'),
+    )
+  ) {
+    return true;
+  }
+  let ancestor = node.parentElement;
+  while (ancestor && typeof ancestor === 'object') {
+    const anc = ancestor as {
+      inert?: unknown;
+      hidden?: unknown;
+      parentElement?: unknown;
+      getAttribute?: (name: string) => string | null;
+    };
+    if (anc.inert === true || hasBooleanAttribute(anc, 'inert')) {
+      return true;
+    }
+    if (
+      anc.hidden === true ||
+      anc.hidden === 'until-found' ||
+      hasBooleanAttribute(anc, 'hidden')
+    ) {
+      return true;
+    }
+    if (
+      typeof anc.getAttribute === 'function' &&
+      anc.getAttribute('aria-hidden') === 'true'
+    ) {
+      return true;
+    }
+    ancestor = anc.parentElement;
+  }
+  if (
+    typeof Element !== 'undefined' &&
+    value instanceof Element &&
+    typeof getComputedStyle === 'function'
+  ) {
+    const style = getComputedStyle(value);
+    if (style?.display === 'none' || style?.visibility === 'hidden') {
+      return true;
+    }
   }
   return false;
 }

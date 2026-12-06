@@ -45,6 +45,7 @@
   } from '#lib/utils/focus.ts';
   import {
     createShortcutDispatcher,
+    isModalTargetOrOpen,
     isQuickJumpShortcut,
     SHORTCUT_SHELL_CONTEXT_KEY,
     type ShortcutShellContext,
@@ -139,6 +140,9 @@
   let sidebarOpener: HTMLElement | null = null;
   let showShortcuts = $state(false);
   let showQuickJump = $state(false);
+  let quickJumpPreviouslyFocused = $state<HTMLElement | null>(null);
+  let pendingQuickJumpFocus = false;
+  let suppressQuickJumpCleanupFocus = $state(false);
   let sidebarStateHydrated = $state(false);
   let browseSourcesOpen = $state(false);
   let openCategories = $state<string[]>([]);
@@ -574,6 +578,11 @@
     if (showAddFeedModal) {
       suppressAddFeedCleanupFocus = true;
     }
+    const shouldFocusFromQuickJump = showQuickJump || pendingQuickJumpFocus;
+    if (showQuickJump) {
+      suppressQuickJumpCleanupFocus = true;
+    }
+    pendingQuickJumpFocus = false;
     addFeedBusy = false;
     showAddFeedModal = false;
     showShortcuts = false;
@@ -583,7 +592,7 @@
     }
     const shouldFocusFromMobileSidebar = sidebarOpen && isMobileViewport;
     sidebarOpen = false;
-    if (shouldFocusFromMobileSidebar) {
+    if (shouldFocusFromMobileSidebar || shouldFocusFromQuickJump) {
       void tick().then(() => focusMainContent());
       return;
     }
@@ -1425,9 +1434,63 @@
     };
   });
 
+  $effect(() => {
+    if (!showQuickJump) {
+      quickJumpPreviouslyFocused = null;
+    }
+  });
+
   function openQuickJumpModal() {
+    suppressQuickJumpCleanupFocus = false;
+    pendingQuickJumpFocus = false;
+    quickJumpPreviouslyFocused =
+      isMobileViewport && sidebarOpen
+        ? mobileMoreButtonEl
+        : (document.activeElement as HTMLElement | null);
     if (isMobileViewport && sidebarOpen) closeSidebar(false);
     showQuickJump = true;
+  }
+
+  function isIgnoredQuickJumpModalNode(value: unknown): boolean {
+    if (!value || typeof value !== 'object') return false;
+    if (
+      sidebarEl &&
+      (value === sidebarEl ||
+        (typeof sidebarEl.contains === 'function' &&
+          sidebarEl.contains(value as Node)))
+    ) {
+      return true;
+    }
+    const el = value as {
+      hasAttribute?: (name: string) => boolean;
+      closest?: (selector: string) => unknown;
+    };
+    return Boolean(
+      el.hasAttribute?.('data-quick-jump-dialog') ||
+      el.closest?.('[data-quick-jump-dialog]'),
+    );
+  }
+
+  function hasBlockingNonSidebarModal(event: KeyboardEvent): boolean {
+    if (showAddFeedModal || showShortcuts || Boolean(cachedReader?.open)) {
+      return true;
+    }
+    return isModalTargetOrOpen(
+      isIgnoredQuickJumpModalNode(event.target) ? null : event.target,
+      {
+        activeElement: isIgnoredQuickJumpModalNode(document.activeElement)
+          ? null
+          : document.activeElement,
+        querySelector: (selector: string) => {
+          for (const el of document.querySelectorAll(selector)) {
+            if (isIgnoredQuickJumpModalNode(el)) continue;
+            if (el.hasAttribute('inert') || el.closest('[inert]')) continue;
+            return el;
+          }
+          return null;
+        },
+      },
+    );
   }
 
   type GChordAction = { type: 'route'; href: string } | { type: 'quick-jump' };
@@ -1516,7 +1579,7 @@
 
     const handleGlobalShortcut = (event: KeyboardEvent) => {
       if (isQuickJumpShortcut(event)) {
-        if (showAddFeedModal || showShortcuts || cachedReader?.open) {
+        if (hasBlockingNonSidebarModal(event)) {
           return;
         }
         event.preventDefault();
@@ -2126,7 +2189,7 @@
           : 'max-md:invisible'}"
         class:translate-x-0={sidebarOpen}
         class:-translate-x-full={!sidebarOpen}
-        inert={isMobileViewport && !sidebarOpen}
+        inert={(isMobileViewport && !sidebarOpen) || showQuickJump}
         role={isMobileViewport && sidebarOpen ? 'dialog' : undefined}
         aria-modal={isMobileViewport && sidebarOpen ? 'true' : undefined}
         aria-label="Application navigation"
@@ -2764,9 +2827,9 @@
         id="main-content"
         bind:this={mainContentEl}
         tabindex="-1"
-        class="relative flex-1 overflow-auto focus:outline-none md:p-8"
+        class="relative flex-1 overflow-auto md:p-8"
         aria-busy={Boolean(navigating.to)}
-        inert={isMobileViewport && sidebarOpen}
+        inert={(isMobileViewport && sidebarOpen) || showQuickJump}
       >
         {@render children()}
       </main>
@@ -2779,7 +2842,7 @@
           ? 'bottom-[calc(var(--fmm-reader-bar-height)+1px+env(safe-area-inset-bottom))]'
           : 'bottom-[calc(var(--fmm-mobile-nav-height)+env(safe-area-inset-bottom))]'}"
         role="status"
-        inert={isMobileViewport && sidebarOpen}
+        inert={(isMobileViewport && sidebarOpen) || showQuickJump}
       >
         {#if offlineState === 'blocked'}
           <span>Sync needs attention</span>
@@ -2825,7 +2888,7 @@
       <nav
         class="mobile-core-nav md:hidden"
         aria-label="Mobile primary navigation"
-        inert={isMobileViewport && sidebarOpen}
+        inert={(isMobileViewport && sidebarOpen) || showQuickJump}
       >
         {#each mobileCoreItems as item (item.href)}
           <a
@@ -3141,6 +3204,13 @@
       feedCategories={modalCategories}
       savedSearches={shellSavedSearches}
       currentUrl={page.url}
+      previouslyFocused={quickJumpPreviouslyFocused}
+      mobileMoreButtonEl={isMobileViewport ? mobileMoreButtonEl : null}
+      {mainContentEl}
+      suppressRestoreFocus={suppressQuickJumpCleanupFocus}
+      onNavigate={() => {
+        pendingQuickJumpFocus = true;
+      }}
     />
     <KeyboardShortcuts bind:open={showShortcuts} reader={isArticleView} />
   </div>
