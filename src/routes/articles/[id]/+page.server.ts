@@ -13,6 +13,7 @@ import { getDb } from '#lib/server/db/index.ts';
 import {
   applyArticleContentUpgrade,
   crawlAndSaveArticleFullText,
+  findVerifiedArchiveCrawl,
   hasArticleBodyOriginColumn,
   hasNonEmptyArticleBody,
   hasNonPaywalledFullArticleText,
@@ -485,39 +486,15 @@ export const load: PageServerLoad = async ({
 
   let archiveFailed = false;
   if (effectiveMode === 'archive') {
-    const completedArchiveRows = db
-      .prepare(
-        `
-          SELECT result FROM jobs
-          WHERE type = ?
-            AND status = 'completed'
-            AND CASE WHEN json_valid(payload) = 1
-                     THEN json_extract(payload, '$.articleId') END = ?
-          ORDER BY COALESCE(completed_at, created_at) DESC, rowid DESC
-        `,
-      )
-      .all(ARTICLE_CRAWL_JOB_TYPE, params.id) as Array<{
-      result: string | null;
-    }>;
-
-    let hasCompletedArchiveJob = false;
-    for (const row of completedArchiveRows) {
-      const parsedResult = parseJobResultRecord(row.result);
-      if (parsedResult.source === 'archive') {
-        hasCompletedArchiveJob = true;
-        if (
-          typeof parsedResult.archiveUrl === 'string' &&
-          parsedResult.archiveUrl.trim()
-        ) {
-          article.archive_url = parsedResult.archiveUrl.trim();
-        }
-        break;
-      }
+    const verifiedArchive = hasNonEmptyArticleBody(article.content)
+      ? findVerifiedArchiveCrawl(params.id, db)
+      : null;
+    if (verifiedArchive?.archiveUrl) {
+      article.archive_url = verifiedArchive.archiveUrl;
     }
 
     const shouldSkipArchiveFetch =
-      (hasCompletedArchiveJob && hasNonEmptyArticleBody(article.content)) ||
-      hasNonPaywalledFullArticleText(article);
+      Boolean(verifiedArchive) || hasNonPaywalledFullArticleText(article);
 
     if (!shouldSkipArchiveFetch) {
       const targetUrl =
@@ -621,14 +598,18 @@ export const load: PageServerLoad = async ({
               sanitizedArchivedContent,
               article.summary,
             );
-
-          article.archive_url = archived.archiveUrl;
-          article.image_url = archived.imageUrl || article.image_url;
+          const allowSelectorArchiveReplacement = Boolean(
+            !article.saved &&
+            (cssSelector || removeSelector) &&
+            archivedLength > summaryLength &&
+            archivedLength > 0,
+          );
 
           if (
             archivedLength >= existingLength ||
             !existingLength ||
-            replacesPaywalledBody
+            replacesPaywalledBody ||
+            allowSelectorArchiveReplacement
           ) {
             article.title = archived.title || article.title;
             const upgradeOutcome = applyArticleContentUpgrade(params.id, {
@@ -638,11 +619,14 @@ export const load: PageServerLoad = async ({
               archiveUrl: archived.archiveUrl,
               source: 'archive',
               allowFootnoteIdRepair: true,
+              ...(allowSelectorArchiveReplacement ? { force: true } : {}),
             });
             if (upgradeOutcome.status === 'upgraded') {
               upgradedReaderContent = true;
               article.content = upgradeOutcome.content;
               article.body_origin = 'crawled';
+              article.archive_url = archived.archiveUrl;
+              article.image_url = archived.imageUrl || article.image_url;
               if (!article.image_url && upgradeOutcome.imageUrl) {
                 article.image_url = upgradeOutcome.imageUrl;
               }
@@ -651,19 +635,7 @@ export const load: PageServerLoad = async ({
                 wakePoller();
               }
             } else {
-              article.content = sanitizedArchivedContent;
-              settleArticleCrawlJob(params.id, 'completed', {
-                feedId: String(article.feed_id || ''),
-                recordIfMissing: true,
-                result: {
-                  upgraded: false,
-                  status: 'unchanged',
-                  source: 'archive',
-                  ...(archived.archiveUrl
-                    ? { archiveUrl: archived.archiveUrl }
-                    : {}),
-                },
-              });
+              archiveFailed = true;
             }
           } else {
             archiveFailed = true;

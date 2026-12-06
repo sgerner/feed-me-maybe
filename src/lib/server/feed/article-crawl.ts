@@ -29,6 +29,7 @@ import {
   isSameHttpOrigin,
 } from '#lib/server/feed-auth.ts';
 import {
+  ARTICLE_CRAWL_JOB_TYPE,
   enqueueAiProcess,
   enqueueJevProcess,
   queueFallbackScoringAfterTerminalCrawl,
@@ -293,6 +294,62 @@ export function hasStoredFullArticleText(article: {
     content: article.content,
   });
   return origin === 'full' || origin === 'crawled';
+}
+
+export function findVerifiedArchiveCrawl(
+  articleId: string,
+  db = getDb(),
+): { archiveUrl: string | null } | null {
+  const row = db
+    .prepare(
+      `
+        SELECT result FROM jobs
+        WHERE type = ?
+          AND status = 'completed'
+          AND CASE WHEN json_valid(payload) = 1
+                   THEN json_extract(payload, '$.articleId') END = ?
+          AND json_valid(result) = 1
+          AND json_extract(result, '$.source') = 'archive'
+          AND NOT EXISTS (
+            SELECT 1 FROM jobs newer
+            WHERE newer.type = jobs.type
+              AND newer.status = 'completed'
+              AND CASE WHEN json_valid(newer.payload) = 1
+                       THEN json_extract(newer.payload, '$.articleId') END = ?
+              AND json_valid(newer.result) = 1
+              AND json_extract(newer.result, '$.upgraded') = 1
+              AND COALESCE(json_extract(newer.result, '$.source'), '') != 'archive'
+              AND (
+                COALESCE(newer.completed_at, newer.created_at) >
+                  COALESCE(jobs.completed_at, jobs.created_at)
+                OR (
+                  COALESCE(newer.completed_at, newer.created_at) =
+                    COALESCE(jobs.completed_at, jobs.created_at)
+                  AND newer.rowid > jobs.rowid
+                )
+              )
+          )
+        ORDER BY COALESCE(completed_at, created_at) DESC, rowid DESC
+        LIMIT 1
+      `,
+    )
+    .get(ARTICLE_CRAWL_JOB_TYPE, articleId, articleId) as
+    { result: string | null } | undefined;
+  if (!row?.result) return null;
+  try {
+    const parsed: unknown = JSON.parse(row.result);
+    const record =
+      parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : {};
+    const archiveUrl =
+      typeof record.archiveUrl === 'string' && record.archiveUrl.trim()
+        ? record.archiveUrl.trim()
+        : null;
+    return { archiveUrl };
+  } catch {
+    return { archiveUrl: null };
+  }
 }
 
 /**
@@ -1133,6 +1190,8 @@ export function applyArticleContentUpgrade(
           sanitizedContent,
           fresh.summary,
         );
+      const isManualOrArchiveSource =
+        options.source === 'manual' || options.source === 'archive';
       const allowSelectorShorterReplacement =
         htmlChanged &&
         extractedPlainLength > 0 &&
@@ -1140,14 +1199,12 @@ export function applyArticleContentUpgrade(
           removedSelectorMatched ||
           (selectorMatched &&
             (Boolean(options.force) ||
-              (options.source === 'manual'
-                ? plainTextChanged
-                : hasCssSelector))));
+              (isManualOrArchiveSource ? plainTextChanged : hasCssSelector))));
       const allowForcedShorterReplacement =
         (Boolean(options.force) ||
-          (options.source === 'manual' && hasCssSelector)) &&
+          (isManualOrArchiveSource && hasCssSelector)) &&
         extractedPlainLength > freshSummaryPlainLength &&
-        (options.source === 'manual'
+        (isManualOrArchiveSource
           ? extractedPlainLength >= MIN_CSS_SELECTOR_TEXT_LENGTH &&
             plainTextChanged
           : htmlChanged);
