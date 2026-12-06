@@ -47,6 +47,7 @@ import {
   restoresUserContentIds,
   sanitizeHtml,
 } from '#lib/utils/format.ts';
+import crypto from 'node:crypto';
 
 export type ContentUpgradeSource =
   'background_crawl' | 'app_open' | 'manual' | 'archive';
@@ -512,11 +513,56 @@ export function readSchemaTolerantFeedPublisherAuth(
   };
 }
 
+type PublisherFetchDiagnosticsOutcome = {
+  extracted: PublisherArticleResult | null;
+  failure: PublisherFetchFailure | null;
+  credentialsUnreadable?: boolean;
+};
+
+const inFlightPublisherFetches = new Map<
+  string,
+  Promise<PublisherFetchDiagnosticsOutcome>
+>();
+
+export function getInFlightPublisherFetchCount(): number {
+  return inFlightPublisherFetches.size;
+}
+
+function buildPublisherSingleflightKey(input: {
+  articleId?: string | null;
+  targetUrl: string;
+  proxyBaseUrl?: string;
+  cssSelector?: string;
+  removeSelector?: string;
+  options?: Omit<PublisherArticleRequestOptions, 'removeSelector'>;
+}): string {
+  const authDigest =
+    input.options?.authorization || input.options?.cookie
+      ? crypto
+          .createHash('sha256')
+          .update(
+            `${input.options.authorization ?? ''}\0${input.options.cookie ?? ''}`,
+          )
+          .digest('hex')
+      : '';
+  return JSON.stringify([
+    input.articleId?.trim() || '',
+    input.targetUrl,
+    input.proxyBaseUrl || '',
+    input.cssSelector || '',
+    input.removeSelector || '',
+    input.options?.feedOrigin || '',
+    input.options?.userAgent || '',
+    authDigest,
+  ]);
+}
+
 async function fetchArticlePublisherWithDiagnostics(
   row: Pick<
     ArticleCrawlRow,
     'url' | 'external_url' | 'feed_use_proxy' | 'feed_css_selector'
   > & {
+    id?: string | null;
     feed_id?: string | null;
     feed_url?: string | null;
     feed_remove_selector?: string | null;
@@ -525,11 +571,7 @@ async function fetchArticlePublisherWithDiagnostics(
     feed_cookie_header?: string | null;
   },
   options: { now?: number | (() => number) } = {},
-): Promise<{
-  extracted: PublisherArticleResult | null;
-  failure: PublisherFetchFailure | null;
-  credentialsUnreadable?: boolean;
-}> {
+): Promise<PublisherFetchDiagnosticsOutcome> {
   const targetUrl = getArticlePublisherTargetUrl(row);
   if (!targetUrl) {
     return {
@@ -589,6 +631,20 @@ async function fetchArticlePublisherWithDiagnostics(
       : undefined;
   const cssSelector = row.feed_css_selector?.trim() || undefined;
   const removeSelector = row.feed_remove_selector?.trim() || undefined;
+
+  const singleflightKey = buildPublisherSingleflightKey({
+    articleId: row.id,
+    targetUrl,
+    proxyBaseUrl,
+    cssSelector,
+    removeSelector,
+    options: auth.options,
+  });
+  const existingFlight = inFlightPublisherFetches.get(singleflightKey);
+  if (existingFlight) {
+    return await existingFlight;
+  }
+
   const invokePublisherFetch = () =>
     auth.options
       ? archiveModule.fetchPublisherArticle(
@@ -613,90 +669,104 @@ async function fetchArticlePublisherWithDiagnostics(
             cssSelector,
           );
 
-  try {
-    const { value, failure: diagFailure } =
-      'withPublisherFetchDiagnostics' in archiveModule &&
-      typeof archiveModule.withPublisherFetchDiagnostics === 'function'
-        ? await archiveModule.withPublisherFetchDiagnostics(
-            invokePublisherFetch,
-            options,
-          )
-        : {
-            value: await invokePublisherFetch(),
-            failure: undefined,
+  const flightPromise =
+    (async (): Promise<PublisherFetchDiagnosticsOutcome> => {
+      try {
+        const { value, failure: diagFailure } =
+          'withPublisherFetchDiagnostics' in archiveModule &&
+          typeof archiveModule.withPublisherFetchDiagnostics === 'function'
+            ? await archiveModule.withPublisherFetchDiagnostics(
+                invokePublisherFetch,
+                options,
+              )
+            : {
+                value: await invokePublisherFetch(),
+                failure: undefined,
+              };
+        if (value && !value.content?.trim()) {
+          const retryable = Boolean(value.retryable ?? diagFailure?.retryable);
+          const httpStatus = value.httpStatus ?? diagFailure?.httpStatus;
+          const retryAt = value.retryAt ?? diagFailure?.retryAt;
+          const ssrfBlocked = value.ssrfBlocked ?? diagFailure?.ssrfBlocked;
+          const reason = diagFailure?.reason;
+          return {
+            extracted: null,
+            failure: {
+              error:
+                value.error ||
+                diagFailure?.error ||
+                'Failed to extract full text from publisher',
+              retryable,
+              permanent: !retryable,
+              ...(httpStatus !== undefined ? { httpStatus } : {}),
+              ...(retryAt !== undefined ? { retryAt } : {}),
+              ...(ssrfBlocked ? { ssrfBlocked: true } : {}),
+              ...(reason ? { reason } : {}),
+            },
           };
-    if (value && !value.content?.trim()) {
-      const retryable = Boolean(value.retryable ?? diagFailure?.retryable);
-      const httpStatus = value.httpStatus ?? diagFailure?.httpStatus;
-      const retryAt = value.retryAt ?? diagFailure?.retryAt;
-      const ssrfBlocked = value.ssrfBlocked ?? diagFailure?.ssrfBlocked;
-      const reason = diagFailure?.reason;
-      return {
-        extracted: null,
-        failure: {
-          error:
-            value.error ||
-            diagFailure?.error ||
-            'Failed to extract full text from publisher',
-          retryable,
-          permanent: !retryable,
-          ...(httpStatus !== undefined ? { httpStatus } : {}),
-          ...(retryAt !== undefined ? { retryAt } : {}),
-          ...(ssrfBlocked ? { ssrfBlocked: true } : {}),
-          ...(reason ? { reason } : {}),
-        },
-      };
-    }
+        }
 
-    if (!value) {
-      return { extracted: null, failure: diagFailure ?? null };
-    }
+        if (!value) {
+          return { extracted: null, failure: diagFailure ?? null };
+        }
 
-    return { extracted: value, failure: null };
-  } catch (err) {
-    const retryableFromObj =
-      typeof (err as { retryable?: unknown })?.retryable === 'boolean'
-        ? Boolean((err as { retryable: boolean }).retryable)
-        : err instanceof SafeFetchError
-          ? err.code === 'dns_failure'
-          : true;
-    const httpStatus =
-      typeof (err as { httpStatus?: unknown })?.httpStatus === 'number'
-        ? (err as { httpStatus: number }).httpStatus
-        : undefined;
-    const retryAt =
-      typeof (err as { retryAt?: unknown })?.retryAt === 'number'
-        ? (err as { retryAt: number }).retryAt
-        : undefined;
-    const ssrfBlocked =
-      Boolean((err as { ssrfBlocked?: unknown })?.ssrfBlocked) ||
-      (err instanceof SafeFetchError &&
-        (err.code === 'private_network' ||
-          err.code === 'invalid_url' ||
-          err.code === 'unsafe_redirect'));
-    return {
-      extracted: null,
-      failure: {
-        error:
-          err instanceof Error && err.message
-            ? err.message
-            : 'Publisher request failed',
-        retryable: retryableFromObj,
-        permanent: !retryableFromObj,
-        ...(httpStatus !== undefined ? { httpStatus } : {}),
-        ...(retryAt !== undefined ? { retryAt } : {}),
-        ...(ssrfBlocked ? { ssrfBlocked: true } : {}),
-        cause: err,
-      },
-    };
-  }
+        return { extracted: value, failure: null };
+      } catch (err) {
+        const retryableFromObj =
+          typeof (err as { retryable?: unknown })?.retryable === 'boolean'
+            ? Boolean((err as { retryable: boolean }).retryable)
+            : err instanceof SafeFetchError
+              ? err.code === 'dns_failure'
+              : true;
+        const httpStatus =
+          typeof (err as { httpStatus?: unknown })?.httpStatus === 'number'
+            ? (err as { httpStatus: number }).httpStatus
+            : undefined;
+        const retryAt =
+          typeof (err as { retryAt?: unknown })?.retryAt === 'number'
+            ? (err as { retryAt: number }).retryAt
+            : undefined;
+        const ssrfBlocked =
+          Boolean((err as { ssrfBlocked?: unknown })?.ssrfBlocked) ||
+          (err instanceof SafeFetchError &&
+            (err.code === 'private_network' ||
+              err.code === 'invalid_url' ||
+              err.code === 'unsafe_redirect'));
+        return {
+          extracted: null,
+          failure: {
+            error:
+              err instanceof Error && err.message
+                ? err.message
+                : 'Publisher request failed',
+            retryable: retryableFromObj,
+            permanent: !retryableFromObj,
+            ...(httpStatus !== undefined ? { httpStatus } : {}),
+            ...(retryAt !== undefined ? { retryAt } : {}),
+            ...(ssrfBlocked ? { ssrfBlocked: true } : {}),
+            cause: err,
+          },
+        };
+      }
+    })().finally(() => {
+      if (inFlightPublisherFetches.get(singleflightKey) === flightPromise) {
+        inFlightPublisherFetches.delete(singleflightKey);
+      }
+    });
+
+  inFlightPublisherFetches.set(singleflightKey, flightPromise);
+  return await flightPromise;
 }
 
 export async function fetchArticlePublisherContent(
   row: Pick<
     ArticleCrawlRow,
     'url' | 'external_url' | 'feed_use_proxy' | 'feed_css_selector'
-  > & { feed_id?: string | null; feed_remove_selector?: string | null },
+  > & {
+    id?: string | null;
+    feed_id?: string | null;
+    feed_remove_selector?: string | null;
+  },
 ): Promise<{
   title: string;
   content: string;
@@ -712,7 +782,11 @@ export async function fetchArticlePublisherOutcome(
   row: Pick<
     ArticleCrawlRow,
     'url' | 'external_url' | 'feed_use_proxy' | 'feed_css_selector'
-  > & { feed_id?: string | null; feed_remove_selector?: string | null },
+  > & {
+    id?: string | null;
+    feed_id?: string | null;
+    feed_remove_selector?: string | null;
+  },
 ): Promise<{
   extracted: PublisherArticleResult | null;
   failure: PublisherFetchFailure | null;
@@ -1426,6 +1500,40 @@ export async function crawlAndSaveArticleFullText(
     };
   }
   if (upgraded.status === 'unchanged') {
+    const freshAfterUnchanged = getArticleCrawlRow(articleId, db);
+    const coalescedConcurrentUpgrade =
+      freshAfterUnchanged?.body_origin === 'crawled' &&
+      (freshAfterUnchanged.content || '') !== (initial.content || '');
+    if (coalescedConcurrentUpgrade && freshAfterUnchanged) {
+      let queuedWork = false;
+      if (
+        options.interactive &&
+        isAiProcessingConfigured() &&
+        isArticleEligibleForInteractiveAi(articleId, db)
+      ) {
+        queuedWork = Boolean(
+          enqueueAiProcess(articleId, {
+            feedId: freshAfterUnchanged.feed_id,
+            now: commitNow,
+            interactive: true,
+          }),
+        );
+      }
+      return {
+        status: 'upgraded',
+        upgraded: true,
+        content: freshAfterUnchanged.content || upgraded.content,
+        imageUrl: freshAfterUnchanged.image_url || upgraded.imageUrl,
+        extractedLength: upgraded.extractedLength,
+        previousLength: getStoredPlainTextLength(
+          initial.content,
+          initial.summary,
+        ),
+        queuedWork,
+        ...(selectorMatched ? { selectorMatched: true } : {}),
+      };
+    }
+
     queueFallbackScoringAfterTerminalCrawl(articleId, { now: commitNow });
     if (options.broadcast !== false) {
       broadcastArticleUpdated({
