@@ -179,14 +179,37 @@ async function resolveAppModeCrawl(
     scheduled_at: number | null;
   }>;
 
-  if (existingJobs.some((job) => job.status === 'processing')) {
-    return { crawlStatus: 'pending', upgraded: false };
-  }
-
+  const processingJob = existingJobs.find((job) => job.status === 'processing');
   const queuedJob = existingJobs.find((job) => job.status === 'queued');
 
   let forceReextractUnauthenticated = false;
-  if (queuedJob) {
+  let inheritForceOverwrite = false;
+  let inheritForce = false;
+  if (processingJob) {
+    const processingPayload = parseJobResultRecord(processingJob.payload);
+    const settingsMatch = doesCrawlPayloadMatchSettings(
+      processingJob.payload,
+      settings,
+    );
+    inheritForce =
+      processingPayload.force === true || processingPayload.force === 1;
+    inheritForceOverwrite =
+      processingPayload.forceOverwrite === true ||
+      processingPayload.forceOverwrite === 1;
+    if (
+      Boolean(settings.authFingerprint) &&
+      !settingsMatch &&
+      getOrigin() === 'crawled'
+    ) {
+      forceReextractUnauthenticated = true;
+    } else if (
+      !inheritForce &&
+      !inheritForceOverwrite &&
+      !shouldExtractArticleFullText(article)
+    ) {
+      return { crawlStatus: 'idle', upgraded: false };
+    }
+  } else if (queuedJob) {
     const queuedResult = parseJobResultRecord(queuedJob.result);
     const retryAt =
       typeof queuedResult.retryAt === 'number' &&
@@ -260,9 +283,12 @@ async function resolveAppModeCrawl(
   const outcome = await crawlAndSaveArticleFullText(articleId, {
     interactive: true,
     source: 'app_open',
-    ...(isForceFullWithSelector() || forceReextractUnauthenticated
+    ...(inheritForce ||
+    isForceFullWithSelector() ||
+    forceReextractUnauthenticated
       ? { force: true }
       : {}),
+    ...(inheritForceOverwrite ? { forceOverwrite: true } : {}),
     now,
   });
   const failedRetryable =
