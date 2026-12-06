@@ -17,6 +17,7 @@ export const load: LayoutServerLoad = async ({ locals, depends, url }) => {
       pausedFeeds: 0,
       feedCategories: [],
       sessionId: undefined,
+      setupComplete: false,
       userId: 'admin',
     };
   }
@@ -132,15 +133,22 @@ export const load: LayoutServerLoad = async ({ locals, depends, url }) => {
   const hideOnOpen = db
     .prepare("SELECT value FROM app_settings WHERE key = 'hide_on_open'")
     .get() as { value: string } | undefined;
+  const setupCompleteSetting = db
+    .prepare("SELECT value FROM app_settings WHERE key = 'setup_complete'")
+    .get() as { value: string } | undefined;
+  const totalFeeds = Number(feedSummary?.total_feeds || 0);
+  const setupComplete =
+    setupCompleteSetting?.value === 'true' || totalFeeds > 0;
 
   return {
     feeds,
-    totalFeeds: Number(feedSummary?.total_feeds || 0),
+    totalFeeds,
     pausedFeeds: Number(feedSummary?.paused_feeds || 0),
     feedCategories: categoryRows.map((row) => row.category),
     pinnedSearches,
     savedSearches,
     sessionId: locals.sessionId,
+    setupComplete,
     // This app currently has one local account by default; honour session-bound
     // user IDs on user switches while keeping the offline scope stable on expiry.
     userId: locals.userId || 'admin',

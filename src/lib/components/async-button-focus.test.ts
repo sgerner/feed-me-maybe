@@ -447,7 +447,7 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
         'export const fetchWithCsrf = (...args) => globalThis.__asyncButtonFocusMocks.fetchWithCsrf(...args);',
         'export const isUnauthorizedError = () => false;',
         'export const redirectToLoginOnUnauthorized = async () => undefined;',
-        'export const isSignedInShellActive = (sessionId, pathname = "/") => Boolean(sessionId && pathname !== "/login" && !pathname.startsWith("/login/"));',
+        'export const isSignedInShellActive = (sessionId, pathname = "/", setupComplete = true) => Boolean(sessionId && setupComplete !== false && pathname !== "/login" && !pathname.startsWith("/login/") && pathname !== "/onboarding" && !pathname.startsWith("/onboarding/"));',
         'export const buildSignInHref = () => "/login";',
         'export const performLogout = async () => undefined;',
         'export const addToast = (...args) => globalThis.__asyncButtonFocusMocks.addToast(...args);',
