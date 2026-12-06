@@ -89,6 +89,8 @@ export type StateMutationResult = {
   idempotencyKey: string;
   idempotent: boolean;
   serverRevision: number;
+  previousServerStateAt: number;
+  serverStateAt: number;
   changes: StateChange[];
   warning?: string;
 };
@@ -830,11 +832,14 @@ function existingMutation(
         409,
       );
     }
+    const serverStateAt = getServerStateWatermark();
     return {
       operationId: exactRows[0].operation_id,
       idempotencyKey,
       idempotent: true,
       serverRevision: getServerStateRevision(db),
+      previousServerStateAt: serverStateAt,
+      serverStateAt,
       changes: exactRows.map(mapHistoryRow),
     };
   }
@@ -848,11 +853,14 @@ function existingMutation(
   const aliasRows = rows.filter(
     (row) => row.idempotency_key === matchingAliasKey && row.action === action,
   );
+  const serverStateAt = getServerStateWatermark();
   return {
     operationId: aliasRows[0].operation_id,
     idempotencyKey,
     idempotent: true,
     serverRevision: getServerStateRevision(db),
+    previousServerStateAt: serverStateAt,
+    serverStateAt,
     changes: aliasRows.map(mapHistoryRow),
   };
 }
@@ -1121,35 +1129,47 @@ function latestServerStateMutationMap(
   return latestById;
 }
 
+const HISTORY_WATERMARK_EXPR =
+  'CASE WHEN (CASE WHEN undone_at IS NOT NULL THEN undone_at ELSE 0 END) > (CASE WHEN created_at IS NOT NULL THEN created_at ELSE 0 END) THEN (CASE WHEN undone_at IS NOT NULL THEN undone_at ELSE 0 END) ELSE (CASE WHEN created_at IS NOT NULL THEN created_at ELSE 0 END) END';
+
+const MANUAL_INTERACTION_WATERMARK_PREDICATE =
+  "CASE WHEN json_valid(metadata) = 1 AND (metadata ->> '$.auto') IS NOT NULL THEN (metadata ->> '$.auto') ELSE 0 END = 0";
+
+const ARTICLE_SAVED_WATERMARK_TS =
+  '(CASE WHEN saved_at IS NOT NULL THEN saved_at ELSE 0 END)';
+const ARTICLE_SAVED_FALLBACK_WATERMARK_TS =
+  '(CASE WHEN saved = 1 THEN CASE WHEN updated_at IS NOT NULL THEN updated_at WHEN created_at IS NOT NULL THEN created_at WHEN fetched_at IS NOT NULL THEN fetched_at ELSE 0 END ELSE 0 END)';
+const ARTICLE_REJECTED_WATERMARK_TS =
+  '(CASE WHEN rejected_at IS NOT NULL THEN rejected_at ELSE 0 END)';
+const ARTICLE_UNCLEARED_READ_WATERMARK_TS =
+  '(CASE WHEN cleared_at IS NULL AND read_at IS NOT NULL THEN read_at ELSE 0 END)';
+const ARTICLE_MAX_SAVED_WATERMARK_PAIR = `(CASE WHEN ${ARTICLE_SAVED_WATERMARK_TS} >= ${ARTICLE_SAVED_FALLBACK_WATERMARK_TS} THEN ${ARTICLE_SAVED_WATERMARK_TS} ELSE ${ARTICLE_SAVED_FALLBACK_WATERMARK_TS} END)`;
+const ARTICLE_MAX_READ_REJECT_WATERMARK_PAIR = `(CASE WHEN ${ARTICLE_REJECTED_WATERMARK_TS} >= ${ARTICLE_UNCLEARED_READ_WATERMARK_TS} THEN ${ARTICLE_REJECTED_WATERMARK_TS} ELSE ${ARTICLE_UNCLEARED_READ_WATERMARK_TS} END)`;
+const ARTICLE_STATE_WATERMARK_EXPR = `CASE WHEN ${ARTICLE_MAX_SAVED_WATERMARK_PAIR} >= ${ARTICLE_MAX_READ_REJECT_WATERMARK_PAIR} THEN ${ARTICLE_MAX_SAVED_WATERMARK_PAIR} ELSE ${ARTICLE_MAX_READ_REJECT_WATERMARK_PAIR} END`;
+const ARTICLE_STATE_WATERMARK_PREDICATE =
+  'saved = 1 OR saved_at IS NOT NULL OR rejected_at IS NOT NULL OR (cleared_at IS NULL AND read_at IS NOT NULL)';
+
+const SERVER_STATE_WATERMARK_SQL = `SELECT MAX(
+  COALESCE((
+    SELECT MAX(${HISTORY_WATERMARK_EXPR})
+    FROM article_state_history
+  ), 0),
+  COALESCE((
+    SELECT MAX(timestamp)
+    FROM user_interactions
+    WHERE ${MANUAL_INTERACTION_WATERMARK_PREDICATE}
+  ), 0),
+  COALESCE((
+    SELECT MAX(${ARTICLE_STATE_WATERMARK_EXPR})
+    FROM articles
+    WHERE ${ARTICLE_STATE_WATERMARK_PREDICATE}
+  ), 0)
+) AS watermark`;
+
 export function getServerStateWatermark(): number {
   const db = getDb();
-  const safeMeta = "CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END";
-  const row = db
-    .prepare(
-      `SELECT MAX(
-        COALESCE((
-          SELECT MAX(MAX(COALESCE(created_at, 0), COALESCE(undone_at, 0)))
-          FROM article_state_history
-        ), 0),
-        COALESCE((
-          SELECT MAX(COALESCE(timestamp, 0))
-          FROM user_interactions
-          WHERE COALESCE(json_extract(${safeMeta}, '$.auto'), 0) = 0
-        ), 0),
-        COALESCE((
-          SELECT MAX(
-            MAX(
-              COALESCE(saved_at, 0),
-              CASE WHEN saved = 1 THEN COALESCE(updated_at, created_at, fetched_at, 0) ELSE 0 END,
-              COALESCE(rejected_at, 0),
-              CASE WHEN cleared_at IS NULL THEN COALESCE(read_at, 0) ELSE 0 END
-            )
-          )
-          FROM articles
-        ), 0)
-      ) AS watermark`,
-    )
-    .get() as { watermark: number | null } | undefined;
+  const row = db.prepare(SERVER_STATE_WATERMARK_SQL).get() as
+    { watermark: number | null } | undefined;
   return Math.max(0, Math.floor(Number(row?.watermark || 0)));
 }
 
@@ -1412,6 +1432,8 @@ export function applyArticleState(
   const firstOpenArticleIds = new Set<string>();
   let shouldWakePoller = false;
   let serverRevision = 0;
+  let previousServerStateAt = 0;
+  let serverStateAt = 0;
   const changes = db
     .transaction(() => {
       const hideOnOpen =
@@ -1456,6 +1478,8 @@ export function applyArticleState(
           }
         }
       }
+
+      previousServerStateAt = getServerStateWatermark();
 
       const explicitlyHiddenIds =
         input.action === 'hide'
@@ -1905,6 +1929,7 @@ export function applyArticleState(
         changedForAi.length > 0 || firstOpenArticleIds.size > 0
           ? bumpServerStateRevision(db, now)
           : getServerStateRevision(db);
+      serverStateAt = getServerStateWatermark();
       return output;
     })
     .immediate();
@@ -1973,6 +1998,8 @@ export function applyArticleState(
       idempotencyKey,
       idempotent: false,
       serverRevision,
+      previousServerStateAt,
+      serverStateAt,
       changes,
       ...(webhookWarning ? { warning: webhookWarning } : {}),
     };
@@ -1982,6 +2009,8 @@ export function applyArticleState(
     idempotencyKey,
     idempotent: false,
     serverRevision,
+    previousServerStateAt,
+    serverStateAt,
     changes,
   };
 }
