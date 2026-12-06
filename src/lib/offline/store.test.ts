@@ -4722,4 +4722,109 @@ describe('offline article cache', () => {
       'clear-cache-read-unhidden',
     ]);
   });
+
+  it('stores and restores preBoostState on CachedArticle and evicts server-hidden crawled items after replay reconciliation', async () => {
+    const {
+      applyMutationsToCachedArticles,
+      cacheOfflineSnapshot,
+      reconcileReplayedOfflineMutations,
+    } = await import('./store');
+
+    await cacheArticles('reader', [
+      {
+        id: 'store-preboost-open-hidden',
+        feed_id: 'feed-1',
+        feed_enabled: true,
+        url: 'https://example.com/store-preboost-open-hidden',
+        title: 'Open Hidden Before Boost',
+        content: '<p>Crawled prose</p>',
+        body_origin: 'crawled',
+        read: true,
+        read_at: 10_000,
+        saved: false,
+        hidden: true,
+        hide_on_open: true,
+        hide_reason: 'hide_on_open',
+        thumbs_up: false,
+        boosted: false,
+        thumbs_down: false,
+        rejected: false,
+      },
+    ]);
+
+    // Repeated boosts preserve the initial pre-boost baseline
+    await applyMutationsToCachedArticles('reader', [
+      { articleId: 'store-preboost-open-hidden', type: 'boost' },
+      { articleId: 'store-preboost-open-hidden', type: 'boost' },
+    ]);
+
+    const whileBoosted = (await getCachedArticles('reader')).find(
+      (item) => item.id === 'store-preboost-open-hidden',
+    );
+    expect(whileBoosted).toMatchObject({
+      hidden: false,
+      hide_on_open: false,
+      hide_reason: null,
+      thumbs_up: true,
+      boosted: true,
+      preBoostState: {
+        hidden: true,
+        hide_on_open: true,
+        hide_reason: 'hide_on_open',
+        rejected: false,
+        thumbs_down: false,
+      },
+    });
+
+    // Restoring pre-boost visibility on superseded unthumbs_up brings back hide_on_open + hidden and clears preBoostState
+    await applyMutationsToCachedArticles('reader', [
+      {
+        articleId: 'store-preboost-open-hidden',
+        type: 'unthumbs_up',
+        restorePreBoost: true,
+      },
+    ]);
+
+    const afterRestore = (await getCachedArticles('reader')).find(
+      (item) => item.id === 'store-preboost-open-hidden',
+    );
+    expect(afterRestore).toMatchObject({
+      hidden: true,
+      hide_on_open: true,
+      hide_reason: 'hide_on_open',
+      thumbs_up: false,
+      boosted: false,
+      thumbs_down: false,
+      rejected: false,
+    });
+    expect(afterRestore?.preBoostState).toBeUndefined();
+
+    // Reconciling server after-state with hidden=true, rejected=true prevents crawled read retention in cacheOfflineSnapshot
+    await reconcileReplayedOfflineMutations('reader', [
+      {
+        articleId: 'store-preboost-open-hidden',
+        type: 'unthumbs_up',
+        after: {
+          read: true,
+          readAt: 10_000,
+          saved: false,
+          savedAt: null,
+          hidden: true,
+          thumbsUp: false,
+          boosted: false,
+          thumbsDown: true,
+          rejected: true,
+        },
+      },
+    ]);
+
+    await cacheOfflineSnapshot('reader', {
+      articles: [],
+      savedArticles: [],
+      historyArticles: [],
+      recoveryArticles: [],
+    });
+
+    expect(await getCachedArticles('reader')).toEqual([]);
+  });
 });
