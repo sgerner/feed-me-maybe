@@ -89,6 +89,8 @@
     applyTriageActionToArticle,
     executeArticleTriage,
     getCardTriageActions,
+    invalidateReaderCounts,
+    OFFLINE_SYNC_RECONCILED_EVENT,
     sendArticleToExternalService,
     shareArticleLink,
     type ReaderHideReason,
@@ -900,7 +902,38 @@
   type ScrollRestoreState = {
     scrollTop: number;
     page: number;
+    targetArticleId?: string | null;
   };
+
+  let pendingRestoreState = $state<ScrollRestoreState | null>(null);
+  let pendingRestoreQueueIds: string[] = [];
+  let resumingScrollRestore = $state(false);
+  let partialRestoreFallbackIds = new SvelteSet<string>();
+
+  const activeSnapshotAt = $derived.by((): number | null => {
+    const fromParams = Number(loadMoreSearchParams.snapshotAt);
+    if (Number.isFinite(fromParams) && fromParams > 0) return fromParams;
+    const fromPage = Number(pageStore.data?.snapshotAt);
+    if (Number.isFinite(fromPage) && fromPage > 0) return fromPage;
+    return null;
+  });
+
+  const activeSnapshotRevision = $derived.by((): number | undefined => {
+    const rawParam = loadMoreSearchParams.snapshotRevision;
+    if (typeof rawParam === 'string' && rawParam.trim() !== '') {
+      const parsed = Number(rawParam);
+      if (Number.isSafeInteger(parsed) && parsed >= 0) return parsed;
+    }
+    const rawPage = pageStore.data?.snapshotRevision;
+    if (
+      typeof rawPage === 'number' &&
+      Number.isSafeInteger(rawPage) &&
+      rawPage >= 0
+    ) {
+      return rawPage;
+    }
+    return undefined;
+  });
 
   function getScrollRestoreKey(): string {
     return `feed-me-maybe:article-list-scroll:${pageStore.url.pathname}${pageStore.url.search}`;
@@ -917,9 +950,15 @@
       ) {
         return null;
       }
+      const targetArticleId =
+        typeof parsed.targetArticleId === 'string' &&
+        parsed.targetArticleId.trim()
+          ? parsed.targetArticleId.trim()
+          : undefined;
       return {
         scrollTop: Math.max(0, parsed.scrollTop),
         page: Math.max(1, Math.floor(parsed.page)),
+        ...(targetArticleId ? { targetArticleId } : {}),
       };
     } catch {
       return null;
@@ -928,6 +967,17 @@
 
   function writeScrollRestoreState(): void {
     if (suppressStorageWrites || !scrollContainerEl || isRestoringScroll) {
+      return;
+    }
+    if (pendingRestoreState && pendingRestoreState.page > page) {
+      try {
+        sessionStorage.setItem(
+          getScrollRestoreKey(),
+          JSON.stringify(pendingRestoreState),
+        );
+      } catch {
+        // Session storage may be unavailable in some privacy modes.
+      }
       return;
     }
     try {
@@ -959,6 +1009,10 @@
   }
 
   function clearScrollRestoreState(): void {
+    if (scrollWriteTimeout) {
+      clearTimeout(scrollWriteTimeout);
+      scrollWriteTimeout = null;
+    }
     try {
       sessionStorage.removeItem(getScrollRestoreKey());
     } catch {
@@ -992,6 +1046,10 @@
     page = initialPage;
     loadMoreError = false;
     retryingLoadMore = false;
+    pendingRestoreState = null;
+    pendingRestoreQueueIds = [];
+    resumingScrollRestore = false;
+    partialRestoreFallbackIds.clear();
     offlineRemovedArticles.clear();
     if (snapshotAt !== lastSnapshotAt) {
       liveOnlyArticleIds.clear();
@@ -1550,6 +1608,7 @@
       nextCursor: hasMore ? nextCursor : null,
       limit: 25,
       ...(initialPage > 1 ? { initialPage } : {}),
+      page: Math.max(1, page, initialPage),
       feedId,
       params: { ...loadMoreSearchParams },
     };
@@ -2047,6 +2106,10 @@
               unreadOnly: isUnreadOnlyView,
               visibleOnly: visibilityFilter === 'visible',
               ...(visibilityFilter ? { visibility: visibilityFilter } : {}),
+              snapshotAt: activeSnapshotAt,
+              ...(activeSnapshotRevision !== undefined
+                ? { snapshotRevision: activeSnapshotRevision }
+                : {}),
             },
           ).catch(() => appendedArticles)) as Article[];
           if (requestPaginationKey !== buildPaginationKey()) return;
@@ -2271,6 +2334,389 @@
     scheduleLiveArticleFetch();
   }
 
+  function resolveStreamVisibilityFilter(): 'visible' | 'history' | undefined {
+    if (savedOnly || feedbackMode === 'boost' || allowHiddenInStream) {
+      return undefined;
+    }
+    return isHistoryView ? 'history' : 'visible';
+  }
+
+  async function reconcileStreamArticles(
+    candidateArticles: Article[],
+  ): Promise<Article[]> {
+    if (candidateArticles.length === 0) return candidateArticles;
+    const visibilityFilter = resolveStreamVisibilityFilter();
+    const originalsById = new Map(
+      candidateArticles.map((item) => [item.id, item]),
+    );
+    try {
+      const reconciled = await reconcileArticlesWithOfflineState(
+        offlineScope(),
+        candidateArticles.map(toOfflineArticle),
+        {
+          savedOnly,
+          unreadOnly: isUnreadOnlyView,
+          visibleOnly: visibilityFilter === 'visible',
+          ...(visibilityFilter ? { visibility: visibilityFilter } : {}),
+          snapshotAt: activeSnapshotAt,
+          ...(activeSnapshotRevision !== undefined
+            ? { snapshotRevision: activeSnapshotRevision }
+            : {}),
+        },
+      );
+      return reconciled.map((updated) => {
+        const base = originalsById.get(updated.id);
+        if (!base) return updated as Article;
+        return {
+          ...base,
+          ...updated,
+          ...(base.rejected !== undefined && updated.rejected === undefined
+            ? { rejected: Boolean(updated.thumbs_down) }
+            : {}),
+        } as Article;
+      });
+    } catch {
+      return candidateArticles;
+    }
+  }
+
+  async function reconcileMountedArticlesInPlace(): Promise<void> {
+    if (
+      liveUpdatesDisposed ||
+      suppressStorageWrites ||
+      articles.length === 0 ||
+      isRestoringScroll
+    ) {
+      return;
+    }
+    const requestPaginationKey = buildPaginationKey();
+    const preservedScrollTop = scrollContainerEl?.scrollTop ?? null;
+    const previousArticles = articles;
+    const reconciled = await reconcileStreamArticles(previousArticles);
+    if (
+      liveUpdatesDisposed ||
+      suppressStorageWrites ||
+      requestPaginationKey !== buildPaginationKey()
+    ) {
+      return;
+    }
+    const keptIds = new Set(reconciled.map((item) => item.id));
+    let snapshotDelta = 0;
+    for (const prev of previousArticles) {
+      if (keptIds.has(prev.id)) continue;
+      if (liveOnlyArticleIds.has(prev.id)) {
+        onLiveArticleVisibilityChanged?.(prev.id, false);
+      } else if (!prev.local_only) {
+        snapshotDelta -= 1;
+      }
+    }
+    articles = reconciled;
+    if (snapshotDelta !== 0) {
+      onSnapshotCountDelta?.(snapshotDelta);
+    }
+    writeReaderQueue();
+    await tick();
+    if (
+      !liveUpdatesDisposed &&
+      scrollContainerEl &&
+      preservedScrollTop !== null &&
+      !isRestoringScroll &&
+      scrollContainerEl.scrollTop !== preservedScrollTop
+    ) {
+      scrollContainerEl.scrollTop = preservedScrollTop;
+    }
+  }
+
+  function readStoredQueueIds(): string[] {
+    try {
+      const rawQueue = sessionStorage.getItem(READER_QUEUE_STORAGE_KEY);
+      if (!rawQueue) return [];
+      const parsed = JSON.parse(rawQueue) as { ids?: unknown } | null;
+      return Array.isArray(parsed?.ids)
+        ? parsed.ids.filter((id): id is string => typeof id === 'string')
+        : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function resolveVisibleTargetArticleId(
+    targetArticleId?: string | null,
+    orderedCandidateIds?: string[],
+  ): string | null {
+    const trimmed = targetArticleId?.trim();
+    if (!trimmed) return null;
+    const mountedSet = new Set(articles.map((item: Article) => item.id));
+    if (mountedSet.has(trimmed)) return trimmed;
+    const queueIds =
+      orderedCandidateIds && orderedCandidateIds.length > 0
+        ? orderedCandidateIds
+        : readStoredQueueIds();
+    const idx = queueIds.indexOf(trimmed);
+    if (idx >= 0) {
+      for (let i = idx + 1; i < queueIds.length; i += 1) {
+        const candidate = queueIds[i];
+        if (candidate && mountedSet.has(candidate)) return candidate;
+      }
+      for (let i = idx - 1; i >= 0; i -= 1) {
+        const candidate = queueIds[i];
+        if (candidate && mountedSet.has(candidate)) return candidate;
+      }
+    }
+    return null;
+  }
+
+  function waitForScrollSettleFrame(): Promise<void> {
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+      const timer = setTimeout(done, 20);
+      if (
+        typeof window !== 'undefined' &&
+        typeof window.requestAnimationFrame === 'function'
+      ) {
+        window.requestAnimationFrame(() => {
+          clearTimeout(timer);
+          done();
+        });
+      }
+    });
+  }
+
+  async function alignScrollToRestoreTarget(
+    restoreState: ScrollRestoreState,
+    orderedCandidateIds?: string[],
+  ): Promise<string | null> {
+    if (!scrollContainerEl) return null;
+    const resolvedId = resolveVisibleTargetArticleId(
+      restoreState.targetArticleId,
+      orderedCandidateIds,
+    );
+    if (resolvedId) {
+      const cardEl = document.getElementById(`article-${resolvedId}`);
+      if (cardEl) {
+        const cardIndex = articles.findIndex(
+          (item: Article) => item.id === resolvedId,
+        );
+        const containerRect = scrollContainerEl.getBoundingClientRect();
+        const cardRect = cardEl.getBoundingClientRect();
+        let prevCardTop = cardRect.top;
+        let prevScrollTop = scrollContainerEl.scrollTop;
+        let prevScrollHeight = scrollContainerEl.scrollHeight;
+        const rectOffset =
+          cardRect.top - containerRect.top + scrollContainerEl.scrollTop;
+        const computedOffset =
+          rectOffset !== 0
+            ? rectOffset
+            : cardEl.offsetTop > 0
+              ? cardEl.offsetTop
+              : 0;
+        if (computedOffset > 0 || cardIndex === 0) {
+          scrollContainerEl.scrollTop = Math.max(0, Math.round(computedOffset));
+          let settledFrames = 0;
+          for (let pass = 0; pass < 12; pass += 1) {
+            await waitForScrollSettleFrame();
+            if (liveUpdatesDisposed || !scrollContainerEl) return resolvedId;
+            const liveCardEl = document.getElementById(`article-${resolvedId}`);
+            if (!liveCardEl) break;
+            const nextContainerRect = scrollContainerEl.getBoundingClientRect();
+            const nextCardTop = liveCardEl.getBoundingClientRect().top;
+            const nextScrollHeight = scrollContainerEl.scrollHeight;
+            if (
+              nextCardTop === prevCardTop &&
+              nextScrollHeight === prevScrollHeight &&
+              scrollContainerEl.scrollTop !== prevScrollTop
+            ) {
+              break;
+            }
+            const delta = nextCardTop - nextContainerRect.top;
+            if (Math.abs(delta) <= 2) {
+              settledFrames += 1;
+              if (settledFrames >= 2) {
+                break;
+              }
+              continue;
+            }
+            settledFrames = 0;
+            prevCardTop = nextCardTop;
+            prevScrollTop = scrollContainerEl.scrollTop;
+            prevScrollHeight = nextScrollHeight;
+            const targetScrollTop = Math.max(
+              0,
+              Math.round(scrollContainerEl.scrollTop + delta),
+            );
+            if (targetScrollTop === scrollContainerEl.scrollTop) {
+              break;
+            }
+            scrollContainerEl.scrollTop = targetScrollTop;
+          }
+          await waitForScrollSettleFrame();
+          return resolvedId;
+        }
+        cardEl.scrollIntoView?.({ block: 'start' });
+        if (scrollContainerEl.scrollTop === 0 && restoreState.scrollTop > 0) {
+          scrollContainerEl.scrollTop = restoreState.scrollTop;
+        }
+        await waitForScrollSettleFrame();
+        return resolvedId;
+      }
+    }
+    scrollContainerEl.scrollTop = restoreState.scrollTop;
+    await waitForScrollSettleFrame();
+    return null;
+  }
+
+  async function resumeScrollPosition(trigger?: HTMLElement | null) {
+    const targetState = pendingRestoreState ?? readScrollRestoreState();
+    if (!targetState || loadingMore || isRestoringScroll) return;
+    const focusGuard = createFocusGuard(trigger ?? retryButtonEl);
+    const requestPaginationKey = buildPaginationKey();
+    loadingMore = true;
+    resumingScrollRestore = true;
+    isRestoringScroll = true;
+    loadMoreError = false;
+
+    try {
+      const storedQueueIds = readStoredQueueIds();
+      const priorQueueIds =
+        pendingRestoreQueueIds.length > storedQueueIds.length
+          ? pendingRestoreQueueIds
+          : storedQueueIds;
+      let candidateOrderIds = [...priorQueueIds];
+      const baseArticles =
+        partialRestoreFallbackIds.size > 0
+          ? articles.filter(
+              (item: Article) => !partialRestoreFallbackIds.has(item.id),
+            )
+          : [...articles];
+      partialRestoreFallbackIds.clear();
+
+      if (targetState.page > page && hasMore && nextCursor) {
+        const baseCount = baseArticles.length;
+        const restored = await restoreArticlesThroughPage({
+          articles: baseArticles,
+          page,
+          targetPage: targetState.page,
+          hasMore,
+          nextCursor,
+          origin: window.location.origin,
+          feedId,
+          searchParams: loadMoreSearchParams,
+          createSignal: () => AbortSignal.timeout(12_000),
+        });
+        if (requestPaginationKey !== buildPaginationKey()) return;
+        const seenCandidateIds = new SvelteSet(candidateOrderIds);
+        for (const item of restored.articles) {
+          if (!seenCandidateIds.has(item.id)) {
+            seenCandidateIds.add(item.id);
+            candidateOrderIds.push(item.id);
+          }
+        }
+
+        const newlyFetched = restored.articles.slice(baseCount);
+        const reconciledNew =
+          newlyFetched.length > 0
+            ? await reconcileStreamArticles(newlyFetched)
+            : [];
+        const seenIds = new SvelteSet(
+          baseArticles.map((item: Article) => item.id),
+        );
+        const dedupedNew = reconciledNew.filter((item) => {
+          if (seenIds.has(item.id)) return false;
+          seenIds.add(item.id);
+          return true;
+        });
+        articles = [...baseArticles, ...dedupedNew];
+        page = restored.page;
+        nextCursor = restored.nextCursor;
+        hasMore = restored.hasMore;
+
+        if (restored.error && restored.page < targetState.page) {
+          loadMoreError = true;
+          pendingRestoreState = targetState;
+          try {
+            sessionStorage.setItem(
+              getScrollRestoreKey(),
+              JSON.stringify(targetState),
+            );
+          } catch {
+            // Ignore storage errors.
+          }
+          if (allowOfflineFallback) {
+            const beforeFallbackIds = new Set(
+              articles.map((item: Article) => item.id),
+            );
+            await appendCachedFallbackArticles();
+            for (const item of articles) {
+              if (!beforeFallbackIds.has(item.id)) {
+                partialRestoreFallbackIds.add(item.id);
+              }
+            }
+          }
+          writeReaderQueue();
+          loadingMore = false;
+          resumingScrollRestore = false;
+          await tick();
+          restorePaginationFocus({
+            guard: focusGuard,
+            failed: true,
+            lastItemId: articles[articles.length - 1]?.id ?? null,
+            resolveItemAnchor: (id) => findArticleCardAnchor(id),
+            paginationButton: () => retryButtonEl,
+            fallbackTarget: () => findElementById('main-content'),
+          });
+          return;
+        }
+      } else {
+        articles = baseArticles;
+      }
+
+      pendingRestoreState = null;
+      pendingRestoreQueueIds = [];
+      loadMoreError = false;
+      writeReaderQueue();
+      loadingMore = false;
+      resumingScrollRestore = false;
+      await tick();
+      if (!liveUpdatesDisposed && scrollContainerEl) {
+        const resolvedTargetId = resolveVisibleTargetArticleId(
+          targetState.targetArticleId,
+          candidateOrderIds,
+        );
+        restorePaginationFocus({
+          guard: focusGuard,
+          firstNewItemId: resolvedTargetId,
+          lastItemId:
+            resolvedTargetId ?? articles[articles.length - 1]?.id ?? null,
+          resolveItemAnchor: (id) => findArticleCardAnchor(id),
+          paginationButton: () => retryButtonEl,
+          fallbackTarget: () => findElementById('main-content'),
+        });
+        const alignedId = await alignScrollToRestoreTarget(
+          targetState,
+          candidateOrderIds,
+        );
+        if (!alignedId && scrollContainerEl) {
+          scrollContainerEl.scrollTop = targetState.scrollTop;
+          await waitForScrollSettleFrame();
+        }
+        clearScrollRestoreState();
+      }
+    } finally {
+      loadingMore = false;
+      resumingScrollRestore = false;
+      isRestoringScroll = false;
+      if (!pendingRestoreState && !loadMoreError) {
+        maybeLoadMore();
+      }
+      scheduleLiveArticleFetch(50);
+    }
+  }
+
   async function refreshLiveStream(): Promise<void> {
     if (
       !liveUpdates ||
@@ -2280,6 +2726,20 @@
       navigator.onLine === false ||
       Object.keys(pendingArticleIds).length > 0
     ) {
+      return;
+    }
+
+    if (
+      effectiveHasLiveSnapshot &&
+      (page > 1 ||
+        (scrollContainerEl?.scrollTop ?? 0) > 0 ||
+        pendingRestoreState !== null ||
+        offlineRemovedArticles.size > 0)
+    ) {
+      invalidateReaderCounts();
+      if (pendingLiveArticleIds.size > 0) {
+        scheduleLiveArticleFetch(50);
+      }
       return;
     }
 
@@ -2455,6 +2915,18 @@
       handleOfflineArticlesChanged,
     );
 
+    const handleOfflineSyncReconciled = (event: Event) => {
+      if (liveUpdatesDisposed || suppressStorageWrites) return;
+      const detailScope = (event as CustomEvent<{ scope?: string } | undefined>)
+        .detail?.scope;
+      if (detailScope && detailScope !== offlineScope()) return;
+      void reconcileMountedArticlesInPlace();
+    };
+    window.addEventListener(
+      OFFLINE_SYNC_RECONCILED_EVENT,
+      handleOfflineSyncReconciled,
+    );
+
     const handlePrivateDataCleared = () => {
       suppressStorageWrites = true;
       fallbackHydrationSeq += 1;
@@ -2611,9 +3083,15 @@
 
       isRestoringScroll = true;
       try {
+        await tick();
+        if (liveUpdatesDisposed || !scrollContainerEl) return;
+        const priorQueueIds = readStoredQueueIds();
+        let candidateOrderIds = priorQueueIds;
+        let partialRestoreFailed = false;
         if (fallbackHydrationPromise) {
           await fallbackHydrationPromise;
         } else if (restoreState.page > page && hasMore && nextCursor) {
+          const baseCount = articles.length;
           const restored = await restoreArticlesThroughPage({
             articles,
             page,
@@ -2625,24 +3103,84 @@
             searchParams: loadMoreSearchParams,
             createSignal: () => AbortSignal.timeout(12_000),
           });
-          articles = restored.articles;
+          if (priorQueueIds.length === 0) {
+            candidateOrderIds = restored.articles.map(
+              (item: Article) => item.id,
+            );
+          }
+          const newlyFetched = restored.articles.slice(baseCount);
+          const reconciledNew =
+            newlyFetched.length > 0
+              ? await reconcileStreamArticles(newlyFetched)
+              : [];
+          const reconciledBase = await reconcileStreamArticles(
+            restored.articles.slice(0, baseCount),
+          );
+          const seenReconciled = new SvelteSet<string>();
+          const mergedReconciled: Article[] = [];
+          for (const item of [...reconciledBase, ...reconciledNew]) {
+            if (seenReconciled.has(item.id)) continue;
+            seenReconciled.add(item.id);
+            mergedReconciled.push(item);
+          }
+          articles = mergedReconciled;
           page = restored.page;
           nextCursor = restored.nextCursor;
           hasMore = restored.hasMore;
-          if (restored.error) {
+          if (restored.error && restored.page < restoreState.page) {
+            partialRestoreFailed = true;
             loadMoreError = true;
-            await appendCachedFallbackArticles();
+            pendingRestoreState = restoreState;
+            pendingRestoreQueueIds = [...candidateOrderIds];
+            try {
+              sessionStorage.setItem(
+                getScrollRestoreKey(),
+                JSON.stringify(restoreState),
+              );
+            } catch {
+              // Ignore storage failures.
+            }
+            if (allowOfflineFallback) {
+              const beforeFallbackIds = new Set(
+                articles.map((item: Article) => item.id),
+              );
+              await appendCachedFallbackArticles();
+              partialRestoreFallbackIds.clear();
+              for (const item of articles) {
+                if (!beforeFallbackIds.has(item.id)) {
+                  partialRestoreFallbackIds.add(item.id);
+                }
+              }
+            }
+          } else if (restored.error) {
+            loadMoreError = true;
+            if (allowOfflineFallback) {
+              await appendCachedFallbackArticles();
+            }
           }
+          writeReaderQueue();
+        } else if (articles.length > 0 && effectiveHasLiveSnapshot) {
+          if (priorQueueIds.length === 0) {
+            candidateOrderIds = articles.map((item: Article) => item.id);
+          }
+          articles = await reconcileStreamArticles(articles);
           writeReaderQueue();
         }
         await tick();
         if (!liveUpdatesDisposed && scrollContainerEl) {
-          scrollContainerEl.scrollTop = restoreState.scrollTop;
-          clearScrollRestoreState();
+          if (!partialRestoreFailed) {
+            pendingRestoreState = null;
+            pendingRestoreQueueIds = [];
+            partialRestoreFallbackIds.clear();
+            await alignScrollToRestoreTarget(restoreState, candidateOrderIds);
+            clearScrollRestoreState();
+          }
         }
       } finally {
         isRestoringScroll = false;
-        maybeLoadMore();
+        if (!pendingRestoreState) {
+          maybeLoadMore();
+        }
         scheduleLiveArticleFetch(50);
       }
     };
@@ -2674,6 +3212,10 @@
       window.removeEventListener(
         'feed-me-maybe:offline-articles-changed',
         handleOfflineArticlesChanged,
+      );
+      window.removeEventListener(
+        OFFLINE_SYNC_RECONCILED_EVENT,
+        handleOfflineSyncReconciled,
       );
       window.removeEventListener(
         OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
@@ -3768,13 +4310,25 @@
 {/if}
 
 <!-- Keep the sentinel mounted when the current batch is triaged away. -->
-{#if showInfiniteScroll}
+{#if showInfiniteScroll || pendingRestoreState}
   <div
     bind:this={sentinelEl}
     class="flex min-h-32 items-center justify-center"
     aria-busy={loadingMore}
   >
-    {#if loadMoreError || retryingLoadMore}
+    {#if pendingRestoreState && (loadMoreError || resumingScrollRestore)}
+      <PaginationControl
+        bind:buttonEl={retryButtonEl}
+        summary={`Stopped at page ${page} of ${pendingRestoreState.page} · ${articles.length} ${articles.length === 1 ? 'story' : 'stories'} loaded.`}
+        label="Resume position"
+        busyLabel="Resuming…"
+        busyAnnouncement="Resuming your reading position."
+        busy={loadingMore}
+        disabled={Object.keys(pendingArticleIds).length > 0}
+        error={loadMoreError ? 'Could not restore your reading position.' : ''}
+        onActivate={(button) => resumeScrollPosition(button)}
+      />
+    {:else if loadMoreError || retryingLoadMore}
       <PaginationControl
         bind:buttonEl={retryButtonEl}
         label="Retry"

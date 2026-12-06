@@ -41,6 +41,7 @@
     cacheArticles,
     enqueueOfflineMutations,
     getCachedArticles,
+    reconcileArticlesWithOfflineState,
     type OfflineArticle,
   } from '#lib/offline/index.ts';
   import type { SearchFeedMetadata } from '#lib/search-query.ts';
@@ -691,7 +692,9 @@
     }
   }
 
-  function resetPaginationAndSelection() {
+  function resetPaginationAndSelection(
+    options: { clearSnapshot?: boolean; previousOrigin?: string } = {},
+  ) {
     nextCursor = null;
     boundedNextCursor = null;
     loadMoreError = '';
@@ -700,8 +703,13 @@
     if (scrollContainerEl) {
       scrollContainerEl.scrollTop = 0;
     }
-    clearRecoverySnapshot(canonicalRecoveryOrigin);
-    clearRecoverySnapshot(recoverySource);
+    if (options.clearSnapshot) {
+      if (options.previousOrigin) {
+        clearRecoverySnapshot(options.previousOrigin);
+      }
+      clearRecoverySnapshot(canonicalRecoveryOrigin);
+      clearRecoverySnapshot(recoverySource);
+    }
   }
 
   function handleReasonChange(
@@ -724,10 +732,11 @@
       clearTimeout(searchDebounceTimer);
       searchDebounceTimer = null;
     }
+    const previousOrigin = canonicalRecoveryOrigin;
     appliedQuery = searchInput.trim();
     selectedKind = null;
     selectedReason = nextReason;
-    resetPaginationAndSelection();
+    resetPaginationAndSelection({ clearSnapshot: true, previousOrigin });
     void syncUrlFilters();
     const reloadPromise = loadRecovery();
     if (focusGuard) {
@@ -754,9 +763,10 @@
       clearTimeout(searchDebounceTimer);
       searchDebounceTimer = null;
     }
+    const previousOrigin = canonicalRecoveryOrigin;
     appliedQuery = searchInput.trim();
     selectedFeedId = nextFeedId;
-    resetPaginationAndSelection();
+    resetPaginationAndSelection({ clearSnapshot: true, previousOrigin });
     void syncUrlFilters();
     void loadRecovery();
   }
@@ -768,8 +778,9 @@
     }
     const trimmed = nextRawQuery.trim();
     if (trimmed === appliedQuery && !errorMessage && !loadMoreError) return;
+    const previousOrigin = canonicalRecoveryOrigin;
     appliedQuery = trimmed;
-    resetPaginationAndSelection();
+    resetPaginationAndSelection({ clearSnapshot: true, previousOrigin });
     void syncUrlFilters();
     void loadRecovery();
   }
@@ -801,12 +812,13 @@
       clearTimeout(searchDebounceTimer);
       searchDebounceTimer = null;
     }
+    const previousOrigin = canonicalRecoveryOrigin;
     selectedKind = null;
     selectedReason = 'actionable';
     selectedFeedId = '';
     searchInput = '';
     appliedQuery = '';
-    resetPaginationAndSelection();
+    resetPaginationAndSelection({ clearSnapshot: true, previousOrigin });
     void syncUrlFilters();
     const reloadPromise = loadRecovery();
     if (focusGuard) {
@@ -1278,7 +1290,7 @@
   });
 
   function tryRestoreRecoveryFromSnapshot(): boolean {
-    if (typeof window === 'undefined' || navigator.onLine === false) {
+    if (typeof window === 'undefined') {
       return false;
     }
     const urlOrigin = validateStreamOrigin(
@@ -1311,10 +1323,19 @@
         kept.push(item);
       }
     }
-    if (kept.length === 0 && pruned.length > 0 && snapshot.nextCursor) {
+    const isOnline =
+      typeof navigator === 'undefined' || navigator.onLine !== false;
+    if (
+      kept.length === 0 &&
+      pruned.length > 0 &&
+      snapshot.nextCursor &&
+      isOnline
+    ) {
       return false;
     }
 
+    const restoreSequence = ++requestSequence;
+    activeController?.abort();
     reasonCounts = { ...snapshot.reasonCounts };
     feeds = [...snapshot.feeds];
     if (pruned.length > 0) {
@@ -1332,6 +1353,85 @@
     writeRecoveryReaderQueue();
     writeRecoverySnapshot(snapshot.scrollTop, false);
     void restoreRecoveryScrollPosition(snapshot.scrollTop);
+    if (kept.length > 0) {
+      const activeKind = selectedKind;
+      const activeReason = selectedReason;
+      const knownFeeds: SearchFeedMetadata[] = [
+        ...layoutFeedMetadata(),
+        ...snapshot.feeds.map((feed) => ({
+          id: feed.id,
+          title: feed.title,
+          enabled: feed.enabled,
+        })),
+      ];
+      const feedMetaById = new Map(
+        knownFeeds.filter((feed) => Boolean(feed?.id)).map((f) => [f.id, f]),
+      );
+      void (async () => {
+        try {
+          const offlineInputs = kept.map((item) =>
+            toOfflineCacheArticle(item, knownFeeds),
+          );
+          const reconciledRaw = await reconcileArticlesWithOfflineState(
+            offlineScope(),
+            offlineInputs,
+          );
+          if (restoreSequence !== requestSequence) return;
+          const reconciledById = new Map(
+            reconciledRaw.map((entry) => [entry.id, entry]),
+          );
+          const nextKept: RecoveryArticle[] = [];
+          for (const original of kept) {
+            const updated = reconciledById.get(original.id);
+            if (!updated) {
+              selectedIds.delete(original.id);
+              adjustLocalCounts([original], -1);
+              continue;
+            }
+            const stillHiddenOrRejected =
+              updated.cleared_at == null &&
+              Boolean(
+                updated.hidden || updated.thumbs_down || updated.rejected,
+              );
+            if (!stillHiddenOrRejected) {
+              selectedIds.delete(original.id);
+              adjustLocalCounts([original], -1);
+              continue;
+            }
+            const candidate: RecoveryArticle = {
+              ...original,
+              ...mapCachedToRecoveryArticle(updated, feedMetaById),
+              stateChangedAt: original.stateChangedAt,
+            };
+            if (
+              effectiveHideReason(original) !== effectiveHideReason(candidate)
+            ) {
+              adjustLocalCounts([original], -1);
+              adjustLocalCounts([candidate], 1);
+            }
+            const matchesFilter =
+              activeKind === 'hidden'
+                ? Boolean(candidate.hidden)
+                : matchesActiveReason(
+                    effectiveHideReason(candidate),
+                    activeReason,
+                  );
+            if (!matchesFilter) {
+              selectedIds.delete(original.id);
+              continue;
+            }
+            nextKept.push(candidate);
+          }
+          articles = nextKept;
+          statusAnnouncement = buildLoadedAnnouncement(nextKept.length, false);
+          writeRecoveryReaderQueue();
+          writeRecoverySnapshot(snapshot.scrollTop, false);
+          await restoreRecoveryScrollPosition(snapshot.scrollTop);
+        } catch {
+          // Keep snapshot articles when IndexedDB is unavailable.
+        }
+      })();
+    }
     return true;
   }
 
