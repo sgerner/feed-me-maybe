@@ -4049,4 +4049,181 @@ describe('synchronous feed resume reconciliation', () => {
         .all(),
     ).toEqual(['opml-rec-1']);
   });
+
+  it('scopes prompt snapshot staleness checks to resumed feedIds without scanning or pruning unrelated feeds', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const { normalizeArticlePromptInput, normalizeArticleRankingInput } =
+      await import('#lib/server/ai/prompts.ts');
+    const {
+      readPersistedPromptSnapshotForRow,
+      recordPromptSnapshot,
+      resetInMemoryPromptSnapshots,
+    } = await import('#lib/server/ai/prompt-snapshots.ts');
+    const { reconcileResumedFeeds } = await import('./resume');
+
+    const db = getDb();
+    const now = Date.now();
+    const creds = encrypt(JSON.stringify({ apiKey: 'sk-resume-scope' }));
+    db.prepare(
+      `INSERT INTO provider_configs
+       (id, provider_id, model_id, api_key_encrypted, api_key_nonce, custom_base_url, enabled, created_at, updated_at)
+       VALUES ('cfg-resume-scope', 'openai', 'gpt-4o-mini', ?, ?, NULL, 1, ?, ?)`,
+    ).run(creds.encrypted, creds.nonce, now, now);
+    db.prepare(
+      `INSERT INTO app_settings (key, value, updated_at)
+       VALUES ('ai_enabled', 'true', ?), ('ai_config_revision', '1', ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    ).run(now, now);
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?), (?, ?, ?, 0, ?, ?)',
+    ).run(
+      'feed-scope-target',
+      'https://scope-target.example/rss.xml',
+      'Target Feed',
+      now,
+      now,
+      'feed-scope-unrelated',
+      'https://scope-unrelated.example/rss.xml',
+      'Unrelated Paused Feed',
+      now,
+      now,
+    );
+
+    const seedTracked = (
+      articleId: string,
+      feedId: string,
+      metaId: string,
+      dbContent: string,
+      snapshotContent: string,
+    ) => {
+      db.prepare(
+        `INSERT INTO articles
+         (id, feed_id, guid, url, title, summary, content, body_origin, read, saved, hidden, fetched_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 'Summary', ?, 'full', 0, 0, 0, ?, ?, ?)`,
+      ).run(
+        articleId,
+        feedId,
+        `guid-${articleId}`,
+        `https://example.com/${articleId}`,
+        `Title ${articleId}`,
+        dbContent,
+        now - 1_000,
+        now - 1_000,
+        now - 100,
+      );
+      db.prepare(
+        `INSERT INTO article_ai_metadata
+         (id, article_id, summary, analysis_status, processed_at, created_at)
+         VALUES (?, ?, 'Ready AI summary', 'ready', ?, ?)`,
+      ).run(metaId, articleId, now - 500, now - 1_000);
+      recordPromptSnapshot(
+        db,
+        articleId,
+        {
+          metadataId: metaId,
+          createdAt: now - 1_000,
+          revision: 1,
+          promptInput: normalizeArticlePromptInput({
+            title: `Title ${articleId}`,
+            author: '',
+            categories: '[]',
+            summary: 'Summary',
+            content: snapshotContent,
+          }),
+          rankingInput: normalizeArticleRankingInput({
+            title: `Title ${articleId}`,
+            author: '',
+            categories: '[]',
+            summary: 'Summary',
+            aiSummary: 'Ready AI summary',
+            content: snapshotContent,
+          }),
+        },
+        now - 500,
+      );
+    };
+
+    seedTracked(
+      'scope-target-art',
+      'feed-scope-target',
+      'meta-scope-target',
+      '<p>Updated target body while paused.</p>',
+      '<p>Old target body.</p>',
+    );
+    for (let i = 0; i < 10; i += 1) {
+      seedTracked(
+        `scope-other-art-${i}`,
+        'feed-scope-unrelated',
+        `meta-scope-other-${i}`,
+        `<p>Updated unrelated body ${i}.</p>`,
+        `<p>Old unrelated body ${i}.</p>`,
+      );
+    }
+
+    resetInMemoryPromptSnapshots();
+
+    let snapshotPhase1Rows = 0;
+    const origPrepare = db.prepare.bind(db);
+    const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      const stmt = origPrepare(sql);
+      const isPhase1 =
+        sql.includes('JOIN article_ai_metadata am ON am.article_id = a.id') &&
+        !sql.includes('LEFT JOIN article_ai_metadata') &&
+        sql.includes('json_each');
+      if (!isPhase1) return stmt;
+      return new Proxy(stmt, {
+        get(target, prop, receiver) {
+          const orig = Reflect.get(target, prop, receiver);
+          if (prop === 'all' && typeof orig === 'function') {
+            return (...args: unknown[]) => {
+              const rows = orig.apply(target, args) as unknown[];
+              snapshotPhase1Rows += rows.length;
+              return rows;
+            };
+          }
+          return typeof orig === 'function' ? orig.bind(target) : orig;
+        },
+      });
+    }) as typeof db.prepare);
+
+    try {
+      reconcileResumedFeeds(['feed-scope-target'], {
+        now,
+        db,
+        enqueueFetch: false,
+      });
+      // Queried ONLY feed-scope-target's 1 row, not the 10 rows on feed-scope-unrelated
+      expect(snapshotPhase1Rows).toBe(1);
+    } finally {
+      prepareSpy.mockRestore();
+    }
+
+    expect(
+      db
+        .prepare(
+          "SELECT processed_at FROM article_ai_metadata WHERE article_id = 'scope-target-art'",
+        )
+        .pluck()
+        .get(),
+    ).toBeNull();
+    // Unrelated feed's metadata and persisted prompt snapshots were neither scanned nor pruned
+    expect(
+      db
+        .prepare(
+          "SELECT processed_at FROM article_ai_metadata WHERE article_id = 'scope-other-art-0'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(now - 500);
+    expect(
+      readPersistedPromptSnapshotForRow(db, 'scope-other-art-0', {
+        metadataId: 'meta-scope-other-0',
+        createdAt: now - 1_000,
+      }),
+    ).not.toBeNull();
+  });
 });

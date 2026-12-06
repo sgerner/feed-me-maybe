@@ -8538,10 +8538,25 @@ export function wakeActiveWorker(
       runControl.feedProcessed + runControl.targetedFeedJobIds.size,
     );
   }
-  runControl.dirtyBackfill = true;
+  if (
+    options.types === undefined ||
+    options.types.some(
+      (type) =>
+        type === ARTICLE_CRAWL_JOB_TYPE ||
+        type === AI_PROCESS_JOB_TYPE ||
+        type === JEV_PROCESS_JOB_TYPE,
+    )
+  ) {
+    runControl.dirtyBackfill = true;
+  }
   runControl.wake?.();
   return true;
 }
+
+type SettledJobOutcome = {
+  disposition: 'completed' | 'retried' | 'failed' | 'superseded';
+  output?: Record<string, unknown>;
+};
 
 type ActiveJobTask = {
   job: JobRecord;
@@ -8550,12 +8565,14 @@ type ActiveJobTask = {
   isWebhook: boolean;
   isJev: boolean;
   released: boolean;
+  disposition?: SettledJobOutcome['disposition'];
+  output?: Record<string, unknown>;
 };
 
-async function settleClaimedJob(
+async function settleClaimedJobWithOutput(
   job: JobRecord,
   getNow: () => number,
-): Promise<'completed' | 'retried' | 'failed' | 'superseded'> {
+): Promise<SettledJobOutcome> {
   const payloadObj = job.payload as Record<string, unknown>;
   const payloadFeedId =
     typeof payloadObj.feedId === 'string' && payloadObj.feedId
@@ -8579,27 +8596,34 @@ async function settleClaimedJob(
       getAiConfigRevision() !== startedAiRevision
     ) {
       if (output.skipped === true) {
-        return completeJob(job, output, finishNow).settled
-          ? 'completed'
-          : 'superseded';
+        return {
+          disposition: completeJob(job, output, finishNow).settled
+            ? 'completed'
+            : 'superseded',
+          output,
+        };
       }
-      return requeueStaleAiJob(job, finishNow) ? 'retried' : 'superseded';
+      return {
+        disposition: requeueStaleAiJob(job, finishNow)
+          ? 'retried'
+          : 'superseded',
+      };
     }
     const completion = completeJob(job, output, finishNow);
     if (!completion.settled) {
-      return 'superseded';
+      return { disposition: 'superseded' };
     }
     if (crawlArticleId && !completion.upgraded) {
       queueFallbackScoringAfterTerminalCrawl(crawlArticleId, {
         now: finishNow,
       });
     }
-    return 'completed';
+    return { disposition: 'completed', output };
   } catch (error) {
     const failNow = getNow();
     const disposition = failOrRetryJob(job, error, failNow, startedAiRevision);
     if (disposition === 'superseded' || disposition === 'completed') {
-      return disposition;
+      return { disposition };
     }
     if (crawlArticleId && disposition === 'failed') {
       queueFallbackScoringAfterTerminalCrawl(crawlArticleId, {
@@ -8625,7 +8649,7 @@ async function settleClaimedJob(
       startedAiRevision !== null &&
       getAiConfigRevision() !== startedAiRevision
     ) {
-      return disposition;
+      return { disposition };
     }
     if (disposition === 'failed') {
       const httpStatus =
@@ -8648,8 +8672,16 @@ async function settleClaimedJob(
         },
       });
     }
-    return disposition;
+    return { disposition };
   }
+}
+
+async function settleClaimedJob(
+  job: JobRecord,
+  getNow: () => number,
+): Promise<'completed' | 'retried' | 'failed' | 'superseded'> {
+  const settled = await settleClaimedJobWithOutput(job, getNow);
+  return settled.disposition;
 }
 
 export async function runWebhookJobAttempt(
@@ -8746,11 +8778,14 @@ async function runDueJobsInternal(
     }
   }
 
-  async function processJob(job: JobRecord) {
+  async function processJob(task: ActiveJobTask) {
+    const { job } = task;
     try {
-      const disposition = await settleClaimedJob(job, getNow);
-      if (disposition !== 'superseded') {
-        result[disposition] += 1;
+      const settled = await settleClaimedJobWithOutput(job, getNow);
+      task.disposition = settled.disposition;
+      task.output = settled.output;
+      if (settled.disposition !== 'superseded') {
+        result[settled.disposition] += 1;
       }
     } finally {
       if (job.type === FEED_FETCH_JOB_TYPE) {
@@ -8780,9 +8815,23 @@ async function runDueJobsInternal(
     task.released = true;
     if (task.isFeed) {
       activeFeeds = Math.max(0, activeFeeds - 1);
-      crawlBackfillDirty = true;
-      aiBackfillDirty = true;
-      jevBackfillDirty = true;
+      const completedOutput =
+        task.disposition === 'completed' ? task.output : undefined;
+      if (
+        completedOutput &&
+        completedOutput.skipped !== true &&
+        completedOutput.notModified !== true
+      ) {
+        crawlBackfillDirty = true;
+        jevBackfillDirty = true;
+      }
+      if (
+        completedOutput &&
+        (completedOutput.aiEligibilityMutated === true ||
+          Number(completedOutput.articlesNew ?? 0) > 0)
+      ) {
+        aiBackfillDirty = true;
+      }
       const feedId =
         typeof (task.job.payload as FeedFetchJobPayload).feedId === 'string'
           ? (task.job.payload as FeedFetchJobPayload).feedId
@@ -8792,8 +8841,15 @@ async function runDueJobsInternal(
     } else if (task.isCrawl) {
       activeCrawls = Math.max(0, activeCrawls - 1);
       crawlBackfillDirty = true;
-      aiBackfillDirty = true;
-      jevBackfillDirty = true;
+      if (task.disposition === 'completed' && task.output?.upgraded === true) {
+        aiBackfillDirty = true;
+        jevBackfillDirty = true;
+      } else if (
+        task.disposition === 'completed' ||
+        task.disposition === 'failed'
+      ) {
+        jevBackfillDirty = true;
+      }
     } else if (task.isWebhook) {
       activeWebhooks = Math.max(0, activeWebhooks - 1);
     } else if (task.isJev) {
@@ -8860,9 +8916,9 @@ async function runDueJobsInternal(
         jevExecutions < DEFAULT_JEV_JOBS_PER_RUN;
       if (control.dirtyBackfill) {
         control.dirtyBackfill = false;
-        crawlBackfillDirty = true;
-        aiBackfillDirty = true;
-        jevBackfillDirty = true;
+        crawlBackfillDirty ||= isTypeAllowed(ARTICLE_CRAWL_JOB_TYPE);
+        aiBackfillDirty ||= isTypeAllowed(AI_PROCESS_JOB_TYPE);
+        jevBackfillDirty ||= isTypeAllowed(JEV_PROCESS_JOB_TYPE);
       }
       if (
         canClaimFeed() ||
@@ -8871,7 +8927,7 @@ async function runDueJobsInternal(
         canClaimAi() ||
         canClaimJev()
       ) {
-        if ((crawlBackfillDirty || activeCrawls === 0) && canClaimCrawl()) {
+        if (crawlBackfillDirty && canClaimCrawl()) {
           crawlBackfillDirty = false;
           enqueueArticleCrawlBackfill({ now: getNow() });
         }
@@ -9004,7 +9060,7 @@ async function runDueJobsInternal(
         isJev,
         released: false,
       };
-      const work = processJob(job)
+      const work = processJob(task)
         .catch((error: unknown) => {
           workerFailure ??= { error };
         })
@@ -9021,22 +9077,26 @@ async function runDueJobsInternal(
   }
   if (workerFailure) throw workerFailure.error;
 
-  if (
-    crawlBackfillDirty ||
-    aiBackfillDirty ||
-    jevBackfillDirty ||
-    control.crawlProcessed >= control.crawlBudget ||
-    control.scoringProcessed >= control.scoringBudget ||
-    jevExecutions >= DEFAULT_JEV_JOBS_PER_RUN
-  ) {
+  const needExitCrawlBackfill =
+    isTypeAllowed(ARTICLE_CRAWL_JOB_TYPE) &&
+    (crawlBackfillDirty || control.crawlProcessed >= control.crawlBudget);
+  const needExitAiBackfill =
+    isTypeAllowed(AI_PROCESS_JOB_TYPE) &&
+    (aiBackfillDirty || control.scoringProcessed >= control.scoringBudget);
+  const needExitJevBackfill =
+    isTypeAllowed(JEV_PROCESS_JOB_TYPE) &&
+    (jevBackfillDirty ||
+      control.scoringProcessed >= control.scoringBudget ||
+      jevExecutions >= DEFAULT_JEV_JOBS_PER_RUN);
+  if (needExitCrawlBackfill || needExitAiBackfill || needExitJevBackfill) {
     const finalNow = getNow();
-    if (isTypeAllowed(ARTICLE_CRAWL_JOB_TYPE)) {
+    if (needExitCrawlBackfill) {
       enqueueArticleCrawlBackfill({ now: finalNow });
     }
-    if (isTypeAllowed(AI_PROCESS_JOB_TYPE)) {
+    if (needExitAiBackfill) {
       refillAiBackfillWave({ now: finalNow });
     }
-    if (isTypeAllowed(JEV_PROCESS_JOB_TYPE)) {
+    if (needExitJevBackfill) {
       await flushRankingRefreshQueue(finalNow, DEFAULT_JEV_QUEUE_CAPACITY);
       enqueueJevBackfill({ now: finalNow });
     }

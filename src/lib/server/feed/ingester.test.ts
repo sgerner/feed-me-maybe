@@ -5702,4 +5702,152 @@ describe('feed ingester identity and duplicate handling', () => {
       db.prepare('SELECT status FROM jobs WHERE id = ?').get('q-forced-keep'),
     ).toEqual({ status: 'queued' });
   });
+
+  it('coalesces multi-article ignored summary churn updates into a single app_settings snapshot delta write and preserves hashes across restart', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { normalizeArticlePromptInput, normalizeArticleRankingInput } =
+      await import('#lib/server/ai/prompts.ts');
+    const {
+      markTrackedReadyRowsWithChangedPromptsStale,
+      recordPromptSnapshot,
+      resetInMemoryPromptSnapshots,
+    } = await import('#lib/server/ai/prompt-snapshots.ts');
+
+    const db = getDb();
+    const now = Date.now();
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-churn-batch',
+      'https://churn-batch.example/rss.xml',
+      'Churn Batch Feed',
+      now,
+      now,
+    );
+
+    const items: Array<{
+      guid: string;
+      url: string;
+      title: string;
+      summary: string;
+      content: string;
+      categories: string[];
+    }> = [];
+
+    for (let i = 0; i < 8; i += 1) {
+      const artId = `churn-batch-art-${i}`;
+      const body = `<p>Substantive full publisher article body for story ${i} with unchanged core prose.</p>`;
+      const initialSummary = `Points: 10 | Comments: 4`;
+      db.prepare(
+        `INSERT INTO articles
+         (id, feed_id, guid, url, title, summary, content, body_origin, read, saved, hidden, fetched_at, created_at, updated_at)
+         VALUES (?, 'feed-churn-batch', ?, ?, ?, ?, ?, 'full', 0, 0, 0, ?, ?, ?)`,
+      ).run(
+        artId,
+        `churn-guid-${i}`,
+        `https://churn-batch.example/posts/${i}`,
+        `Churn Story ${i}`,
+        initialSummary,
+        body,
+        now - 1_000,
+        now - 1_000,
+        now - 1_000,
+      );
+      db.prepare(
+        `INSERT INTO article_ai_metadata
+         (id, article_id, summary, analysis_status, processed_at, created_at)
+         VALUES (?, ?, ?, 'ready', ?, ?)`,
+      ).run(
+        `churn-meta-${i}`,
+        artId,
+        `AI Summary ${i}`,
+        now - 500,
+        now - 1_000,
+      );
+      recordPromptSnapshot(
+        db,
+        artId,
+        {
+          metadataId: `churn-meta-${i}`,
+          createdAt: now - 1_000,
+          revision: 1,
+          promptInput: normalizeArticlePromptInput({
+            title: `Churn Story ${i}`,
+            author: '',
+            categories: '[]',
+            summary: initialSummary,
+            content: body,
+          }),
+          rankingInput: normalizeArticleRankingInput({
+            title: `Churn Story ${i}`,
+            author: '',
+            categories: '[]',
+            summary: initialSummary,
+            aiSummary: `AI Summary ${i}`,
+            content: body,
+          }),
+          verifiedArticleUpdatedAt: now - 1_000,
+        },
+        now - 500,
+      );
+      items.push({
+        guid: `churn-guid-${i}`,
+        url: `https://churn-batch.example/posts/${i}`,
+        title: `Churn Story ${i}`,
+        summary: `Points: ${42 + i} | Comments: ${19 + i}`,
+        content: body,
+        categories: [],
+      });
+    }
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      httpStatus: 200,
+      items,
+    });
+
+    let snapshotAppSettingsWrites = 0;
+    const origPrepare = db.prepare.bind(db);
+    const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      const stmt = origPrepare(sql);
+      if (!sql.includes('INSERT INTO app_settings')) return stmt;
+      return new Proxy(stmt, {
+        get(target, prop, receiver) {
+          const orig = Reflect.get(target, prop, receiver);
+          if (prop === 'run' && typeof orig === 'function') {
+            return (...args: unknown[]) => {
+              if (String(args[0] ?? '').startsWith('ai_prompt_snapshots')) {
+                snapshotAppSettingsWrites += 1;
+              }
+              return orig.apply(target, args);
+            };
+          }
+          return typeof orig === 'function' ? orig.bind(target) : orig;
+        },
+      });
+    }) as typeof db.prepare);
+
+    try {
+      const res = await ingestFeed({
+        feedId: 'feed-churn-batch',
+        now: now + 2_000,
+      });
+      expect(res.success).toBe(true);
+      expect(res.articlesNew).toBe(0);
+      expect(res.aiEligibilityMutated).toBe(false);
+      // All 8 per-article churn refreshes coalesced into a single delta write
+      expect(snapshotAppSettingsWrites).toBe(1);
+    } finally {
+      prepareSpy.mockRestore();
+    }
+
+    resetInMemoryPromptSnapshots();
+    expect(markTrackedReadyRowsWithChangedPromptsStale(db, now + 3_000)).toBe(
+      0,
+    );
+  });
 });
