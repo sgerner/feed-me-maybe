@@ -61,6 +61,8 @@
 
   const isFallbackPageData = $derived(hasSyntheticOfflineFallback(data));
   const isFallbackData = $derived(hasSyntheticOfflineFallback(data, page.data));
+  const sessionId = $derived(page.data.sessionId);
+  const userId = $derived(String(page.data.userId || 'admin'));
   const hasLiveSavedSnapshot = $derived(
     savedSnapshotAt !== null && savedSnapshotAt > 0,
   );
@@ -207,7 +209,7 @@
     if (
       typeof window === 'undefined' ||
       privateDataCleared ||
-      !page.data.sessionId ||
+      !sessionId ||
       isFallbackData ||
       navigator.onLine === false ||
       !hasLiveSavedSnapshot ||
@@ -219,8 +221,7 @@
       activePage === 1 && !activeInitialHasMore && activeTotalPages <= 1;
     if (isFullSinglePage) return;
 
-    const scope =
-      shellFeedState?.getUserId() || String(page.data.userId || 'admin');
+    const scope = shellFeedState?.getUserId() || userId;
     const batch = articles
       .filter((item) => !item.local_only)
       .slice(0, DEFAULT_OFFLINE_LIMITS.savedArticles);
@@ -233,15 +234,14 @@
     if (
       typeof window === 'undefined' ||
       privateDataCleared ||
-      !page.data.sessionId ||
+      !sessionId ||
       isFallbackData ||
       !hasLiveSavedSnapshot ||
       savedSnapshotAt === null
     ) {
       return;
     }
-    const scope =
-      shellFeedState?.getUserId() || String(page.data.userId || 'admin');
+    const scope = shellFeedState?.getUserId() || userId;
     const serverArticles = liveServerSnapshot;
     const snapshotAt = savedSnapshotAt;
     const snapshotRevision = savedSnapshotRevision;
@@ -252,14 +252,14 @@
     const currentTotalArticles = baseSavedCount;
     const isFullSinglePage =
       currentPage === 1 && !currentHasMore && currentTotalPages <= 1;
+    const serverArticleIds = new Set(serverArticles.map((item) => item.id));
     let cancelled = false;
+    let reconcileRunId = 0;
 
     async function reconcileSavedView() {
+      const runId = ++reconcileRunId;
       const current = untrack(() => articles);
-      const currentNonLocal =
-        current.length > 0
-          ? current.filter((item) => !item.local_only)
-          : serverArticles;
+      const currentNonLocal = current.filter((item) => !item.local_only);
       const currentNonLocalIds = new Set(
         currentNonLocal.map((item) => item.id),
       );
@@ -273,7 +273,7 @@
         }
       }
 
-      const reconciled = await reconcileArticlesWithOfflineState(
+      const rawReconciled = await reconcileArticlesWithOfflineState(
         scope,
         candidateServerArticles,
         {
@@ -284,7 +284,13 @@
           snapshotRevision,
         },
       );
-      if (cancelled || privateDataCleared) return;
+      if (cancelled || privateDataCleared || runId !== reconcileRunId) return;
+      if (untrack(() => articles) !== current) {
+        return reconcileSavedView();
+      }
+      const reconciled = rawReconciled.filter(
+        (item) => !(item.local_only && serverArticleIds.has(item.id)),
+      );
 
       const keptNonLocalIds = new Set(
         reconciled.filter((item) => !item.local_only).map((item) => item.id),
@@ -315,7 +321,9 @@
             Boolean(current[index]?.saved) === Boolean(item.saved) &&
             Boolean(current[index]?.hidden) === Boolean(item.hidden) &&
             Boolean(current[index]?.thumbs_up) === Boolean(item.thumbs_up) &&
-            Boolean(current[index]?.thumbs_down) === Boolean(item.thumbs_down),
+            Boolean(current[index]?.thumbs_down) ===
+              Boolean(item.thumbs_down) &&
+            Boolean(current[index]?.boosted) === Boolean(item.boosted),
         );
       if (!unchanged) {
         articles = reconciled;
