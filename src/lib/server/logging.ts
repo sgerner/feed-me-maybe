@@ -85,10 +85,13 @@ export function recordAppError(input: {
   }
 }
 
+const SCORE_HISTORY_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+
 /** Trim operational history without touching reader history or active ranking tombstones. */
 export function pruneOperationalHistory(now: number): void {
   const db = getDb();
   const cutoff = now - 30 * 24 * 60 * 60 * 1000;
+  const scoreHistoryCutoff = now - SCORE_HISTORY_RETENTION_MS;
   db.transaction(() => {
     db.prepare('DELETE FROM app_error_logs WHERE created_at < ?').run(cutoff);
     db.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(now);
@@ -223,6 +226,9 @@ export function pruneOperationalHistory(now: number): void {
        END
        WHERE COALESCE(body_origin, '') NOT IN ('empty', 'summary', 'full', 'crawled')`,
     ).run();
+    db.prepare('DELETE FROM article_score_history WHERE created_at < ?').run(
+      scoreHistoryCutoff,
+    );
     db.prepare(
       `DELETE FROM jobs
        WHERE status IN ('completed', 'failed')
