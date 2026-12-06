@@ -194,6 +194,7 @@ export const GET: RequestHandler = async ({ locals }) => {
           AND a.saved = 0
           AND a.read = 1
           AND f.enabled = 1
+          AND (COALESCE(a.hidden, 0) = 0 OR ${buildPureHideOnOpenWhereClause('a')})
           AND COALESCE(a.rejected, 0) = 0
           AND COALESCE(a.thumbs_down, 0) = 0
           AND a.cleared_at IS NULL`,

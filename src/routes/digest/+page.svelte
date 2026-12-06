@@ -1,13 +1,18 @@
 <script lang="ts">
   import { getContext, onMount, tick, untrack } from 'svelte';
   import { SvelteURLSearchParams } from 'svelte/reactivity';
-  import { goto } from '$app/navigation';
+  import { goto, invalidate } from '$app/navigation';
   import { page as pageStore } from '$app/state';
   import { syncFeeds } from '#lib/feeds.ts';
+  import {
+    shouldRecordArticleOpen,
+    submitArticleOpenIntent,
+  } from '#lib/client/open-article.ts';
   import {
     executeArticleTriage,
     type TriageAction,
   } from '#lib/client/triage.ts';
+  import { resolveArticlePrimaryExternalUrl } from '#lib/utils/article-links.ts';
   import {
     canTriggerSingleKeyShortcut,
     SHORTCUT_SHELL_CONTEXT_KEY,
@@ -15,6 +20,7 @@
     type ShortcutShellContext,
   } from '#lib/utils/keyboard-shortcuts.ts';
   import {
+    applyMutationToCachedArticle,
     cacheArticles,
     cacheDigest,
     getCachedArticles,
@@ -502,33 +508,114 @@
     );
   }
 
+  function effectiveDigestArticleOpenMode(article: {
+    feed_open_mode?: string | null;
+  }): string {
+    return (
+      article.feed_open_mode ||
+      pageStore.data.globalSettings?.articleOpenMode ||
+      'app'
+    );
+  }
+
+  function effectiveDigestHideOnOpen(): boolean {
+    return Boolean(pageStore.data.globalSettings?.hideOnOpen);
+  }
+
+  function digestExternalHref(article: {
+    url: string;
+    external_url?: string | null;
+  }): string {
+    return resolveArticlePrimaryExternalUrl(article) || article.url;
+  }
+
+  function digestPrimaryHref(article: {
+    id: string;
+    url: string;
+    external_url?: string | null;
+    feed_open_mode?: string | null;
+  }): string {
+    return effectiveDigestArticleOpenMode(article) === 'tab'
+      ? digestExternalHref(article)
+      : digestArticleHref(article.id);
+  }
+
+  function recordDigestExternalOpen(article: DigestArticle): void {
+    const currentArticle = findDigestArticle(digest, article.id) ?? article;
+    if (
+      !shouldRecordArticleOpen({
+        thumbs_down: isTrue(currentArticle.thumbs_down),
+      })
+    ) {
+      return;
+    }
+    const hideOnOpen = effectiveDigestHideOnOpen();
+    const offlineSnapshot = toOfflineSnapshot(currentArticle);
+    digest = applyOptimisticDigestOpen(digest, currentArticle.id, hideOnOpen);
+    void submitArticleOpenIntent({
+      article: offlineSnapshot,
+      scope: offlineScope(),
+      hideOnOpen,
+      onSynced: () => {
+        void invalidate('app:reader-counts');
+      },
+    });
+  }
+
+  function handleDigestPrimaryAuxClick(
+    event: MouseEvent,
+    article: DigestArticle,
+    sectionIds: readonly string[],
+  ): void {
+    if (event.defaultPrevented || event.button !== 1 || event.altKey) {
+      return;
+    }
+    writeDigestSectionQueue(sectionIds);
+    if (effectiveDigestArticleOpenMode(article) === 'tab') {
+      recordDigestExternalOpen(article);
+    }
+  }
+
+  function handleDigestExternalLinkClick(
+    event: MouseEvent,
+    article: DigestArticle,
+  ): void {
+    if (event.defaultPrevented || (event.button ?? 0) !== 0 || event.altKey) {
+      return;
+    }
+    recordDigestExternalOpen(article);
+  }
+
+  function handleDigestExternalLinkAuxClick(
+    event: MouseEvent,
+    article: DigestArticle,
+  ): void {
+    if (event.defaultPrevented || event.button !== 1 || event.altKey) {
+      return;
+    }
+    recordDigestExternalOpen(article);
+  }
+
   async function openDigestArticle(
     event: MouseEvent,
-    article: {
-      id: string;
-      feed_id?: string | null;
-      url: string;
-      title: string;
-      author?: string | null;
-      summary?: string | null;
-      feed_title?: string | null;
-      published_at?: number | null;
-      fetched_at?: number | null;
-      read?: boolean | number;
-      saved?: boolean | number;
-      hidden?: boolean | number;
-    },
+    article: DigestArticle,
     sectionIds: readonly string[],
   ) {
     const writtenQueue = writeDigestSectionQueue(sectionIds);
-    if (
-      event.defaultPrevented ||
-      event.button !== 0 ||
-      event.metaKey ||
-      event.ctrlKey ||
-      event.shiftKey ||
-      event.altKey
-    ) {
+    if (event.defaultPrevented || (event.button ?? 0) !== 0 || event.altKey) {
+      return;
+    }
+    const openInTab = effectiveDigestArticleOpenMode(article) === 'tab';
+    if (event.metaKey || event.ctrlKey || event.shiftKey) {
+      if (openInTab) {
+        recordDigestExternalOpen(article);
+      }
+      return;
+    }
+    if (openInTab) {
+      event.preventDefault();
+      window.open(digestExternalHref(article), '_blank', 'noopener,noreferrer');
+      recordDigestExternalOpen(article);
       return;
     }
     if (
@@ -554,10 +641,10 @@
   ): Promise<void> {
     const writtenQueue = writeDigestSectionQueue(sectionIds);
     const openInTab =
-      options.forceTab ||
-      pageStore.data.globalSettings?.articleOpenMode === 'tab';
+      options.forceTab || effectiveDigestArticleOpenMode(article) === 'tab';
     if (openInTab) {
-      window.open(article.url, '_blank', 'noopener,noreferrer');
+      window.open(digestExternalHref(article), '_blank', 'noopener,noreferrer');
+      recordDigestExternalOpen(article);
       return;
     }
     if (
@@ -859,6 +946,7 @@
     return {
       id: article.id,
       url: article.url,
+      external_url: article.external_url ?? null,
       title: article.title,
       author: article.author ?? null,
       summary: article.summary ?? null,
@@ -866,12 +954,96 @@
       fetched_at: article.fetched_at ?? null,
       feed_id: article.feed_id ?? null,
       feed_title: article.feed_title ?? null,
+      feed_open_mode: article.feed_open_mode ?? null,
       read: isTrue(article.read),
       saved: isTrue(article.saved),
       hidden: isTrue(article.hidden),
       thumbs_up: isTrue(article.thumbs_up),
       thumbs_down: isTrue(article.thumbs_down),
       ...overrides,
+    };
+  }
+
+  function patchArticleForOpen(
+    article: DigestArticle,
+    hideOnOpen: boolean,
+  ): DigestArticle {
+    const nextHidden =
+      !isTrue(article.hidden) && hideOnOpen && !isTrue(article.saved)
+        ? 1
+        : article.hidden;
+    if (isTrue(article.read) && nextHidden === article.hidden) {
+      return article;
+    }
+    return {
+      ...article,
+      read: 1,
+      hidden: nextHidden,
+    };
+  }
+
+  function applyOptimisticDigestOpen(
+    current: WeeklyDigest,
+    articleId: string,
+    hideOnOpen: boolean,
+  ): WeeklyDigest {
+    const nextAllArticles = current.allArticles.map((item) =>
+      item.id === articleId ? patchArticleForOpen(item, hideOnOpen) : item,
+    );
+    const updateStories = (stories: DigestStory[] | undefined): DigestStory[] =>
+      (stories || []).map((story) =>
+        story.article.id === articleId
+          ? {
+              ...story,
+              article: patchArticleForOpen(story.article, hideOnOpen),
+            }
+          : story,
+      );
+    const nextThemes = (current.themes || []).map((theme) => ({
+      ...theme,
+      articles: theme.articles.map((item) =>
+        item.id === articleId ? patchArticleForOpen(item, hideOnOpen) : item,
+      ),
+    }));
+
+    let readCount = 0;
+    let unreadCount = 0;
+    let savedCount = 0;
+    let hiddenReadCount = 0;
+    for (const item of nextAllArticles) {
+      if (isTrue(item.read)) {
+        readCount += 1;
+        if (isTrue(item.hidden)) hiddenReadCount += 1;
+      } else {
+        unreadCount += 1;
+      }
+      if (isTrue(item.saved)) savedCount += 1;
+    }
+
+    return {
+      ...current,
+      unreadArticles: unreadCount,
+      savedArticles: savedCount,
+      allArticles: nextAllArticles,
+      topStories: updateStories(current.topStories),
+      missedStories: updateStories(current.missedStories),
+      themes: nextThemes,
+      briefing: current.briefing
+        ? {
+            ...current.briefing,
+            topSignal: updateStories(current.briefing.topSignal),
+            worthYourTime: updateStories(current.briefing.worthYourTime),
+            whatChanged: updateStories(current.briefing.whatChanged),
+          }
+        : current.briefing,
+      inclusionCounts: {
+        ...current.inclusionCounts,
+        read: readCount,
+        unread: unreadCount,
+        visibleUnread: unreadCount,
+        saved: savedCount,
+        hiddenRead: hiddenReadCount,
+      },
     };
   }
 
@@ -1092,19 +1264,42 @@
               })
             : undefined;
 
-      await executeArticleTriage({
+      const scope = offlineScope();
+      const triageResult = await executeArticleTriage({
         articleId,
         action,
-        scope: offlineScope(),
+        scope,
         visibleArticleIds,
         cacheSnapshot,
         onUndo: () => {
-          void cacheArticles(offlineScope(), [previousOfflineSnapshot]).catch(
+          const undoScope = offlineScope();
+          void cacheArticles(undoScope, [previousOfflineSnapshot]).catch(
             () => undefined,
           );
+          if (
+            previousDigest.synthesisStatus !== 'empty' &&
+            previousDigest.totalArticles > 0
+          ) {
+            void cacheDigest(
+              undoScope,
+              buildCacheDigestRecord(
+                previousDigest,
+                previousDigest.windowDays || selectedDays,
+              ),
+              {},
+              { preserveArticleOrder: true },
+            ).catch(() => undefined);
+          }
           digest = previousDigest;
         },
       });
+      if (triageResult.mode === 'online' && cacheSnapshot) {
+        void applyMutationToCachedArticle(
+          scope,
+          articleId,
+          action === 'save' ? 'save' : 'thumbs_up',
+        ).catch(() => undefined);
+      }
     } catch (err) {
       digest = previousDigest;
       console.error('Briefing triage action failed', err);
@@ -1214,7 +1409,9 @@
       return true;
     }
     if (key === 'v') {
-      window.open(context.article.url, '_blank', 'noopener,noreferrer');
+      void openArticleViaKeyboard(context.article, context.sectionIds, {
+        forceTab: true,
+      });
       return true;
     }
     if (key === 's' || key === 'f') {
@@ -2730,12 +2927,22 @@
                       </div>
                       <a
                         data-digest-primary-link
-                        href={digestArticleHref(story.article.id)}
-                        onauxclick={(e) => {
-                          if (e.button === 1) {
-                            writeDigestSectionQueue(rankedStoryIds);
-                          }
-                        }}
+                        href={digestPrimaryHref(story.article)}
+                        target={effectiveDigestArticleOpenMode(
+                          story.article,
+                        ) === 'tab'
+                          ? '_blank'
+                          : undefined}
+                        rel={effectiveDigestArticleOpenMode(story.article) ===
+                        'tab'
+                          ? 'noopener noreferrer'
+                          : undefined}
+                        onauxclick={(e) =>
+                          handleDigestPrimaryAuxClick(
+                            e,
+                            story.article,
+                            rankedStoryIds,
+                          )}
                         onclick={(e) =>
                           void openDigestArticle(
                             e,
@@ -2765,10 +2972,17 @@
                           class="flex flex-wrap items-center gap-x-3 gap-y-1"
                         >
                           <a
-                            href={story.article.url}
+                            href={digestExternalHref(story.article)}
                             target="_blank"
                             rel="noreferrer"
                             aria-label="Open source for {story.article.title}"
+                            onauxclick={(e) =>
+                              handleDigestExternalLinkAuxClick(
+                                e,
+                                story.article,
+                              )}
+                            onclick={(e) =>
+                              handleDigestExternalLinkClick(e, story.article)}
                             class="inline-flex min-h-6 items-center gap-1 py-1 text-primary-300 underline decoration-primary-400/30 underline-offset-2 hover:text-primary-200"
                           >
                             <span>Open source</span><span aria-hidden="true">
@@ -2841,16 +3055,23 @@
                         <div class="flex items-start justify-between gap-2">
                           <a
                             data-digest-primary-link
-                            href={digestArticleHref(article.id)}
-                            onauxclick={(e) => {
-                              if (e.button === 1) {
-                                writeDigestSectionQueue(
-                                  theme.articles
-                                    .slice(0, 3)
-                                    .map((item) => item.id),
-                                );
-                              }
-                            }}
+                            href={digestPrimaryHref(article)}
+                            target={effectiveDigestArticleOpenMode(article) ===
+                            'tab'
+                              ? '_blank'
+                              : undefined}
+                            rel={effectiveDigestArticleOpenMode(article) ===
+                            'tab'
+                              ? 'noopener noreferrer'
+                              : undefined}
+                            onauxclick={(e) =>
+                              handleDigestPrimaryAuxClick(
+                                e,
+                                article,
+                                theme.articles
+                                  .slice(0, 3)
+                                  .map((item) => item.id),
+                              )}
                             onclick={(e) =>
                               void openDigestArticle(
                                 e,
@@ -2864,10 +3085,14 @@
                             {article.title}
                           </a>
                           <a
-                            href={article.url}
+                            href={digestExternalHref(article)}
                             target="_blank"
                             rel="noreferrer"
                             aria-label="Open source for {article.title}"
+                            onauxclick={(e) =>
+                              handleDigestExternalLinkAuxClick(e, article)}
+                            onclick={(e) =>
+                              handleDigestExternalLinkClick(e, article)}
                             class="inline-flex min-h-6 min-w-6 flex-none items-center justify-center text-xs text-surface-400 hover:text-primary-200"
                           >
                             <span aria-hidden="true">↗</span>
@@ -3084,12 +3309,19 @@
                     <a
                       id="digest-included-title-{article.id}"
                       data-digest-primary-link
-                      href={digestArticleHref(article.id)}
-                      onauxclick={(e) => {
-                        if (e.button === 1) {
-                          writeDigestSectionQueue(filteredAllArticleIds);
-                        }
-                      }}
+                      href={digestPrimaryHref(article)}
+                      target={effectiveDigestArticleOpenMode(article) === 'tab'
+                        ? '_blank'
+                        : undefined}
+                      rel={effectiveDigestArticleOpenMode(article) === 'tab'
+                        ? 'noopener noreferrer'
+                        : undefined}
+                      onauxclick={(e) =>
+                        handleDigestPrimaryAuxClick(
+                          e,
+                          article,
+                          filteredAllArticleIds,
+                        )}
                       onclick={(e) =>
                         void openDigestArticle(
                           e,
@@ -3121,10 +3353,13 @@
                     </div>
                   </div>
                   <a
-                    href={article.url}
+                    href={digestExternalHref(article)}
                     target="_blank"
                     rel="noreferrer"
                     aria-label="Open source for {article.title}"
+                    onauxclick={(e) =>
+                      handleDigestExternalLinkAuxClick(e, article)}
+                    onclick={(e) => handleDigestExternalLinkClick(e, article)}
                     class="inline-flex min-h-6 min-w-6 flex-none items-center justify-center text-xs text-primary-300"
                   >
                     <span aria-hidden="true">↗</span>

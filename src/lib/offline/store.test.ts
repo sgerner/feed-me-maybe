@@ -58,6 +58,7 @@ import {
 import {
   activateOfflineUser,
   applyMutationToCachedArticle,
+  applyMutationsToCachedArticles,
   cacheArticles,
   cacheDigest,
   cacheLayoutFeedSummary,
@@ -4721,5 +4722,284 @@ describe('offline article cache', () => {
       'clear-cache-read-open-hidden',
       'clear-cache-read-unhidden',
     ]);
+  });
+
+  it('prunes hide and thumbs_down targets from IndexedDB digests and syncs read, unread, save, unsave, thumbs_up, unthumbs_up, and open flags', async () => {
+    await activateOfflineUser('reader');
+    const now = 1_760_500_000_000;
+
+    const makeBriefingPayload = (signature: string, ids: string[]) => {
+      const articles = ids.map((id, idx) => ({
+        id,
+        feed_id: idx % 2 === 0 ? 'feed-a' : 'feed-b',
+        feed_title: idx % 2 === 0 ? 'Alpha Feed' : 'Beta Feed',
+        url: `https://example.com/${id}`,
+        external_url: `https://publisher.example.com/${id}`,
+        feed_open_mode: 'tab',
+        title: `Briefing Story ${id}`,
+        summary: `Summary for ${id}`,
+        published_at: now - idx * 1_000,
+        fetched_at: now - idx * 1_000,
+        read: 0,
+        saved: 0,
+        hidden: 0,
+        rank_score: 90 - idx,
+      }));
+      return {
+        totalArticles: articles.length,
+        totalFeeds: 2,
+        unreadArticles: articles.length,
+        savedArticles: 0,
+        windowStart: now - 7 * 86_400_000,
+        windowEnd: now,
+        generatedAt: now,
+        cacheHit: false,
+        aiEnabled: true,
+        aiGenerated: true,
+        synthesisStatus: 'ai',
+        windowDays: 7,
+        category: null,
+        feedId: null,
+        signature,
+        isHistorical: false,
+        headline: 'Cached Weekly Briefing',
+        summary: 'Synthesis summary.',
+        takeaways: ['Key takeaway'],
+        themes: [
+          {
+            name: 'Solo Prunable Theme',
+            summary: '1 article',
+            articles: [articles[0]!],
+          },
+          ...(articles[1] && articles[2]
+            ? [
+                {
+                  name: 'Shared Theme',
+                  summary: '2 articles',
+                  articles: [articles[1], articles[2]],
+                },
+              ]
+            : []),
+        ],
+        topStories: [
+          {
+            article: articles[0]!,
+            reason: 'Lead reason',
+            status: 'new',
+            sourceCount: 2,
+            relatedArticleIds: ids.slice(0, 2),
+          },
+        ],
+        missedStories: articles[2]
+          ? [
+              {
+                article: articles[2],
+                reason: 'Missed reason',
+                status: 'ongoing',
+                sourceCount: 1,
+                relatedArticleIds: [articles[2].id],
+              },
+            ]
+          : [],
+        activeFeeds: [
+          { feedId: 'feed-a', title: 'Alpha Feed', count: 2 },
+          { feedId: 'feed-b', title: 'Beta Feed', count: 1 },
+        ],
+        allArticles: articles,
+        totalPages: 1,
+        limit: 60,
+        briefing: {
+          headline: 'Cached Weekly Briefing',
+          summary: 'Synthesis summary.',
+          topSignal: [
+            {
+              article: articles[0]!,
+              reason: 'Lead reason',
+              status: 'new',
+              sourceCount: 2,
+              relatedArticleIds: ids.slice(0, 2),
+            },
+          ],
+          worthYourTime: articles[1]
+            ? [
+                {
+                  article: articles[1],
+                  reason: 'Worth reason',
+                  status: 'ongoing',
+                  sourceCount: 2,
+                  relatedArticleIds: ids.slice(0, 2),
+                },
+              ]
+            : [],
+          whatChanged: articles[2]
+            ? [
+                {
+                  article: articles[2],
+                  reason: 'Changed reason',
+                  status: 'new',
+                  sourceCount: 1,
+                  relatedArticleIds: [articles[2].id],
+                },
+              ]
+            : [],
+          uncertainty: [],
+        },
+        clusters: [
+          {
+            id: 'cluster-1',
+            representativeId: ids[0]!,
+            articleIds: ids.slice(0, 2),
+            feedIds: ['feed-a', 'feed-b'],
+          },
+          ...(ids[2]
+            ? [
+                {
+                  id: 'cluster-2',
+                  representativeId: ids[2],
+                  articleIds: [ids[2]],
+                  feedIds: ['feed-a'],
+                },
+              ]
+            : []),
+        ],
+        inclusionCounts: {
+          windowArticles: articles.length,
+          eligibleArticles: articles.length,
+          excludedArticles: 0,
+          excludedThumbsDown: 0,
+          excludedRejected: 0,
+          excludedHiddenUnread: 0,
+          visibleUnread: articles.length,
+          hiddenRead: 0,
+          read: 0,
+          unread: articles.length,
+          saved: 0,
+          duplicateArticles: 1,
+          deduplicatedArticles: 2,
+        },
+        deduplicatedArticles: 2,
+      };
+    };
+
+    await cacheDigest('reader', {
+      id: 'briefing-7',
+      generatedAt: now,
+      payload: makeBriefingPayload('sig-prune', ['d-1', 'd-2', 'd-3']),
+    });
+    await cacheDigest('reader', {
+      id: 'briefing-1',
+      generatedAt: now,
+      payload: {
+        ...makeBriefingPayload('sig-single', ['d-solo']),
+        windowDays: 1,
+      },
+    });
+
+    // Prune d-1 via hide even when d-1 is not in the articles store
+    await applyMutationToCachedArticle('reader', 'd-1', 'hide');
+
+    let digests = await getCachedDigests('reader');
+    let sevenDay = digests.find((item) => item.id === 'briefing-7')!
+      .payload as Record<string, unknown>;
+    expect(
+      (sevenDay.allArticles as Array<{ id: string }>).map((a) => a.id),
+    ).toEqual(['d-2', 'd-3']);
+    expect(sevenDay.topStories).toEqual([]);
+    expect(
+      (sevenDay.themes as Array<{ name: string }>).map((t) => t.name),
+    ).toEqual(['Shared Theme']);
+    expect(
+      (
+        (sevenDay.briefing as Record<string, unknown>).worthYourTime as Array<{
+          relatedArticleIds: string[];
+          sourceCount: number;
+        }>
+      )[0],
+    ).toMatchObject({
+      relatedArticleIds: ['d-2'],
+      sourceCount: 1,
+    });
+
+    // Prune d-2 via thumbs_down
+    await applyMutationToCachedArticle('reader', 'd-2', 'thumbs_down');
+    digests = await getCachedDigests('reader');
+    sevenDay = digests.find((item) => item.id === 'briefing-7')!
+      .payload as Record<string, unknown>;
+    expect(
+      (sevenDay.allArticles as Array<{ id: string }>).map((a) => a.id),
+    ).toEqual(['d-3']);
+    expect(sevenDay.totalArticles).toBe(1);
+    expect(sevenDay.inclusionCounts).toMatchObject({
+      eligibleArticles: 1,
+      excludedArticles: 2,
+      excludedHiddenUnread: 1,
+      excludedThumbsDown: 1,
+    });
+
+    // Update flags on surviving d-3: open (with hideOnOpen), unread (clears open-hide), read, save, unsave, thumbs_up, unthumbs_up
+    await applyMutationsToCachedArticles('reader', [
+      { articleId: 'd-3', type: 'open', hideOnOpen: true },
+    ]);
+    digests = await getCachedDigests('reader');
+    sevenDay = digests.find((item) => item.id === 'briefing-7')!
+      .payload as Record<string, unknown>;
+    expect(
+      (sevenDay.allArticles as Array<Record<string, unknown>>)[0],
+    ).toMatchObject({
+      id: 'd-3',
+      read: 1,
+      hidden: 1,
+    });
+    expect(sevenDay.unreadArticles).toBe(0);
+    expect(sevenDay.inclusionCounts).toMatchObject({
+      read: 1,
+      unread: 0,
+      hiddenRead: 1,
+    });
+
+    await applyMutationsToCachedArticles('reader', [
+      { articleId: 'd-3', type: 'unread' },
+      { articleId: 'd-3', type: 'save' },
+      { articleId: 'd-3', type: 'thumbs_up' },
+    ]);
+    digests = await getCachedDigests('reader');
+    sevenDay = digests.find((item) => item.id === 'briefing-7')!
+      .payload as Record<string, unknown>;
+    expect(
+      (sevenDay.allArticles as Array<Record<string, unknown>>)[0],
+    ).toMatchObject({
+      id: 'd-3',
+      read: 0,
+      hidden: 0,
+      saved: 1,
+      thumbs_up: 1,
+    });
+    expect(sevenDay.savedArticles).toBe(1);
+    expect(sevenDay.unreadArticles).toBe(1);
+
+    await applyMutationsToCachedArticles('reader', [
+      { articleId: 'd-3', type: 'read' },
+      { articleId: 'd-3', type: 'unsave' },
+      { articleId: 'd-3', type: 'unthumbs_up' },
+    ]);
+    digests = await getCachedDigests('reader');
+    sevenDay = digests.find((item) => item.id === 'briefing-7')!
+      .payload as Record<string, unknown>;
+    const finalD3 = (
+      sevenDay.allArticles as Array<Record<string, unknown>>
+    )[0]!;
+    expect(finalD3).toMatchObject({
+      id: 'd-3',
+      read: 1,
+      saved: 0,
+    });
+    expect('thumbs_up' in finalD3).toBe(false);
+    expect(sevenDay.savedArticles).toBe(0);
+    expect(sevenDay.unreadArticles).toBe(0);
+
+    // Pruning the final story in briefing-1 deletes the empty cached digest
+    await applyMutationToCachedArticle('reader', 'd-solo', 'hide');
+    digests = await getCachedDigests('reader');
+    expect(digests.find((item) => item.id === 'briefing-1')).toBeUndefined();
   });
 });
