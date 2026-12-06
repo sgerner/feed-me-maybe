@@ -3905,23 +3905,29 @@ const BATCH_JOB_INSERT_CHUNK_SIZE = 100;
 
 function readActiveArticleJobIds(
   db: Database.Database,
-  type: string,
+  type: string | readonly string[],
   articleIds: string[],
 ): Set<string> {
   if (!articleIds.length) return new Set();
+  const types = typeof type === 'string' ? [type] : [...type];
+  if (!types.length) return new Set();
+  const typePredicate =
+    types.length === 1
+      ? 'j.type = ?'
+      : `j.type IN (${types.map(() => '?').join(', ')})`;
   const rows = db
     .prepare(
       `SELECT je.value AS article_id
        FROM json_each(?) je
        WHERE EXISTS (
          SELECT 1 FROM jobs j
-         WHERE j.type = ?
+         WHERE ${typePredicate}
            AND j.status IN ('queued', 'processing')
            AND CASE WHEN json_valid(j.payload) = 1
                     THEN json_extract(j.payload, '$.articleId') END = je.value
        )`,
     )
-    .all(JSON.stringify(articleIds), type) as Array<{ article_id: string }>;
+    .all(JSON.stringify(articleIds), ...types) as Array<{ article_id: string }>;
   return new Set(rows.map((row) => row.article_id));
 }
 
@@ -4665,6 +4671,181 @@ export function enqueueAiProcessBatch(
       DEFAULT_AI_PROCESS_MAX_ATTEMPTS,
       now,
     );
+  };
+
+  return db.inTransaction ? runBatch() : db.transaction(runBatch).immediate();
+}
+
+export type AiRetryBatchCandidate = {
+  articleId: string;
+  feedId?: string;
+  interactive?: boolean;
+};
+
+export function enqueueAiRetryBatch(
+  candidates: readonly AiRetryBatchCandidate[],
+  options: {
+    now?: number;
+    limit?: number;
+    db?: Database.Database;
+    trustedHiddenEligibility?: boolean;
+  } = {},
+): string[] {
+  const deduped = new Map<string, AiRetryBatchCandidate>();
+  for (const candidate of candidates) {
+    const articleId = candidate.articleId.trim();
+    if (!articleId) continue;
+    const prev = deduped.get(articleId);
+    if (!prev) {
+      deduped.set(articleId, { ...candidate, articleId });
+    } else if (candidate.interactive && !prev.interactive) {
+      prev.interactive = true;
+    }
+  }
+  const uniqueCandidates = [...deduped.values()];
+  if (!uniqueCandidates.length) return [];
+
+  const maxQueued =
+    options.limit === undefined
+      ? uniqueCandidates.length
+      : Math.max(0, Math.floor(options.limit));
+  if (maxQueued <= 0) return [];
+
+  const db = options.db ?? getDb();
+  const now = options.now ?? Date.now();
+  const runBatch = (): string[] => {
+    const uniqueIds = uniqueCandidates.map((item) => item.articleId);
+    const ineligibleIds = new Set<string>();
+    const articleMetaById = new Map<
+      string,
+      { feedId: string; saved: boolean; hidden: boolean }
+    >();
+
+    for (
+      let offset = 0;
+      offset < uniqueIds.length;
+      offset += BATCH_ARTICLE_SELECT_CHUNK_SIZE
+    ) {
+      const chunk = uniqueIds.slice(
+        offset,
+        offset + BATCH_ARTICLE_SELECT_CHUNK_SIZE,
+      );
+      const rows = db
+        .prepare(
+          `SELECT a.id, a.feed_id, a.saved, a.hidden, a.rejected, a.thumbs_down,
+                  a.cleared_at, f.enabled AS feed_enabled
+           FROM articles a
+           JOIN feeds f ON f.id = a.feed_id
+           WHERE a.id IN (${chunk.map(() => '?').join(', ')})`,
+        )
+        .all(...chunk) as Array<{
+        id: string;
+        feed_id: string;
+        saved: number | null;
+        hidden: number | null;
+        rejected: number | null;
+        thumbs_down: number | null;
+        cleared_at: number | null;
+        feed_enabled: number | null;
+      }>;
+      for (const row of rows) {
+        const saved = Boolean(row.saved);
+        const hidden = Boolean(row.hidden);
+        articleMetaById.set(row.id, {
+          feedId: row.feed_id,
+          saved,
+          hidden,
+        });
+        const candidate = deduped.get(row.id);
+        if (
+          !row.feed_enabled ||
+          row.cleared_at != null ||
+          row.rejected ||
+          row.thumbs_down ||
+          (hidden &&
+            !options.trustedHiddenEligibility &&
+            !canAnalyzeExistingArticle(row.id, {
+              interactive: candidate?.interactive,
+              db,
+            }))
+        ) {
+          ineligibleIds.add(row.id);
+        }
+      }
+    }
+
+    const unseededFeedIds = [
+      ...new Set(
+        uniqueCandidates
+          .filter(
+            (item) =>
+              !articleMetaById.has(item.articleId) && Boolean(item.feedId),
+          )
+          .map((item) => item.feedId as string),
+      ),
+    ];
+    if (unseededFeedIds.length > 0) {
+      const disabledFeedIds = new Set(
+        (
+          db
+            .prepare(
+              `SELECT id FROM feeds
+               WHERE enabled = 0
+                 AND id IN (SELECT value FROM json_each(?))`,
+            )
+            .all(JSON.stringify(unseededFeedIds)) as Array<{ id: string }>
+        ).map((row) => row.id),
+      );
+      for (const item of uniqueCandidates) {
+        if (
+          !articleMetaById.has(item.articleId) &&
+          item.feedId &&
+          disabledFeedIds.has(item.feedId)
+        ) {
+          ineligibleIds.add(item.articleId);
+        }
+      }
+    }
+
+    const eligibleCandidates = uniqueCandidates.filter(
+      (item) => !ineligibleIds.has(item.articleId),
+    );
+    if (!eligibleCandidates.length) return [];
+
+    const activeIds = readActiveArticleJobIds(
+      db,
+      [AI_PROCESS_JOB_TYPE, ARTICLE_CRAWL_JOB_TYPE],
+      eligibleCandidates.map((item) => item.articleId),
+    );
+
+    const payloads: AiProcessJobPayload[] = [];
+    const queuedIds: string[] = [];
+    for (const item of eligibleCandidates) {
+      if (activeIds.has(item.articleId)) continue;
+      const meta = articleMetaById.get(item.articleId);
+      const resolvedFeedId = item.feedId ?? meta?.feedId;
+      const includeInteractive = meta
+        ? Boolean(item.interactive) && meta.hidden && !meta.saved
+        : Boolean(item.interactive);
+      payloads.push({
+        articleId: item.articleId,
+        ...(resolvedFeedId ? { feedId: resolvedFeedId } : {}),
+        ...(includeInteractive ? { interactive: true } : {}),
+      });
+      queuedIds.push(item.articleId);
+      if (queuedIds.length >= maxQueued) break;
+    }
+
+    if (!payloads.length) return [];
+
+    insertQueuedJobsBatch(
+      db,
+      AI_PROCESS_JOB_TYPE,
+      payloads,
+      DEFAULT_AI_PROCESS_MAX_ATTEMPTS,
+      now,
+    );
+    return queuedIds;
   };
 
   return db.inTransaction ? runBatch() : db.transaction(runBatch).immediate();
