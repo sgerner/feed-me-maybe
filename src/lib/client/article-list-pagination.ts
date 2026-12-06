@@ -304,7 +304,13 @@ export async function restoreArticlesThroughPage<T extends PaginatableArticle>(
         signal ? { signal } : undefined,
       );
       if (!response.ok) {
-        break;
+        return {
+          articles: currentArticles,
+          page: currentPage,
+          nextCursor: currentCursor,
+          hasMore: currentHasMore,
+          error: true,
+        };
       }
 
       const payload = (await response.json()) as {

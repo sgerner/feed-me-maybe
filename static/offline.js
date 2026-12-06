@@ -1,10 +1,24 @@
 (function () {
   /** @typedef {import('../src/lib/offline/types.ts').CachedArticle} CachedArticle */
   /** @typedef {import('../src/lib/offline/types.ts').CachedDigest} CachedDigest */
+  /** @typedef {import('../src/lib/offline/types.ts').OfflineHideReason} OfflineHideReason */
   /** @typedef {import('../src/lib/offline/types.ts').OfflineMutation} OfflineMutation */
   /** @typedef {import('../src/lib/offline/types.ts').OfflineMutationType} OfflineMutationType */
   /** @typedef {import('../src/lib/offline/types.ts').OfflineReplayResult} OfflineReplayResult */
   /** @typedef {import('../src/lib/offline/types.ts').OfflineSyncStatus} OfflineSyncStatus */
+  /** @typedef {import('../src/lib/search-query.ts').SearchFilters} SearchFilters */
+  /** @typedef {import('../src/lib/search-query.ts').SearchSort} SearchSort */
+  /** @typedef {import('../src/lib/search-query.ts').ExplicitSearchStateFilter} ExplicitSearchStateFilter */
+  /** @typedef {import('../src/lib/search-query.ts').FtsFieldTarget} FtsFieldTarget */
+  /** @typedef {import('../src/lib/search-query.ts').FtsClauseItem} FtsClauseItem */
+  /** @typedef {import('../src/lib/search-query.ts').FtsTokenEntry} FtsTokenEntry */
+  /** @typedef {import('../src/lib/search-query.ts').ParsedSearchQuery} ParsedSearchQuery */
+  /** @typedef {import('../src/lib/search-query.ts').SearchFeedMetadata} SearchFeedMetadata */
+  /** @typedef {import('../src/lib/search-query.ts').CachedSearchableArticle} CachedSearchableArticle */
+  /** @typedef {import('../src/lib/client/recovery.ts').RecoveryReasonFilter} RecoveryReasonFilter */
+  /** @typedef {import('../src/lib/client/recovery.ts').RecoveryReasonCounts} RecoveryReasonCounts */
+  /** @typedef {import('../src/lib/client/recovery.ts').RecoveryFeedOption} RecoveryFeedOption */
+  /** @typedef {import('../src/lib/client/recovery.ts').RecoveryArticle} RecoveryArticle */
   /** @typedef {ServiceWorkerRegistration & { sync?: { register: (tag: string) => Promise<void> } }} SyncCapableRegistration */
   /** @typedef {[string, string | string[], IDBIndexParameters | undefined]} StoreIndexDefinition */
   /** @typedef {{ key: string, value?: string | number }} OfflineMetaEntry */
@@ -13,7 +27,8 @@
    *   database: IDBDatabase,
    *   scope: string | null,
    *   articles: CachedArticle[],
-   *   digests: CachedDigest[]
+   *   digests: CachedDigest[],
+   *   feeds: SearchFeedMetadata[]
    * }} OfflineLibraryData
    */
 
@@ -1007,6 +1022,58 @@
   }
 
   /**
+   * @param {unknown} raw
+   * @returns {SearchFeedMetadata[]}
+   */
+  function parseStoredFeedMetadata(raw) {
+    /** @type {unknown} */
+    let parsed = raw;
+    if (typeof raw === 'string') {
+      if (!raw.trim()) return [];
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        return [];
+      }
+    }
+    const rawItems = Array.isArray(parsed)
+      ? parsed
+      : parsed &&
+          typeof parsed === 'object' &&
+          Array.isArray(/** @type {{ feeds?: unknown }} */ (parsed).feeds)
+        ? /** @type {unknown[]} */ (
+            /** @type {{ feeds: unknown[] }} */ (parsed).feeds
+          )
+        : [];
+    if (rawItems.length === 0) return [];
+    /** @type {SearchFeedMetadata[]} */
+    const feeds = [];
+    for (const item of rawItems) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const rec = /** @type {Record<string, unknown>} */ (item);
+      const id = typeof rec.id === 'string' ? rec.id.trim() : '';
+      if (!id) continue;
+      feeds.push({
+        id,
+        title: typeof rec.title === 'string' ? rec.title : null,
+        category: typeof rec.category === 'string' ? rec.category : null,
+        url: typeof rec.url === 'string' ? rec.url : null,
+        site_url:
+          typeof rec.site_url === 'string'
+            ? rec.site_url
+            : typeof rec.siteUrl === 'string'
+              ? rec.siteUrl
+              : null,
+        enabled:
+          typeof rec.enabled === 'boolean' || typeof rec.enabled === 'number'
+            ? rec.enabled
+            : null,
+      });
+    }
+    return feeds;
+  }
+
+  /**
    * @param {IDBDatabase} database
    * @returns {Promise<OfflineLibraryData>}
    */
@@ -1016,17 +1083,28 @@
         !database.objectStoreNames.contains('meta') ||
         !database.objectStoreNames.contains('articles')
       ) {
-        resolve({ database, scope: null, articles: [], digests: [] });
+        resolve({
+          database,
+          scope: null,
+          articles: [],
+          digests: [],
+          feeds: [],
+        });
         return;
       }
       const transaction = database.transaction(
         ['meta', 'articles', 'digests'],
         'readonly',
       );
+      const metaStore = transaction.objectStore('meta');
       const scopeRequest =
         /** @type {IDBRequest<OfflineMetaEntry | undefined>} */ (
-          transaction.objectStore('meta').get('active-scope')
+          metaStore.get('active-scope')
         );
+      const allMetaRequest =
+        typeof metaStore.getAll === 'function'
+          ? /** @type {IDBRequest<OfflineMetaEntry[]>} */ (metaStore.getAll())
+          : null;
       const articleRequest = /** @type {IDBRequest<CachedArticle[]>} */ (
         transaction.objectStore('articles').getAll()
       );
@@ -1037,11 +1115,27 @@
         const rawScope = scopeRequest.result && scopeRequest.result.value;
         const trimmedScope =
           typeof rawScope === 'string' ? rawScope.trim() : '';
+        /** @type {SearchFeedMetadata[]} */
+        let feeds = [];
+        if (
+          trimmedScope &&
+          allMetaRequest &&
+          Array.isArray(allMetaRequest.result)
+        ) {
+          const feedMetaEntry = allMetaRequest.result.find(
+            (entry) =>
+              entry && entry.key === 'layout-feed-summary:' + trimmedScope,
+          );
+          if (feedMetaEntry) {
+            feeds = parseStoredFeedMetadata(feedMetaEntry.value);
+          }
+        }
         resolve({
           database,
           scope: trimmedScope || null,
           articles: articleRequest.result || [],
           digests: digestRequest.result || [],
+          feeds,
         });
       };
       transaction.onerror = () => reject(transaction.error);
@@ -2111,6 +2205,62 @@
   }
 
   /**
+   * @param {unknown} value
+   * @returns {value is OfflineHideReason}
+   */
+  function isValidOfflineHideReason(value) {
+    return (
+      value === 'preference_model' ||
+      value === 'manual_hide' ||
+      value === 'rejected' ||
+      value === 'hide_on_open'
+    );
+  }
+
+  /**
+   * @param {{
+   *   hide_reason?: OfflineHideReason | string | null,
+   *   hide_on_open?: boolean | number | null,
+   *   thumbs_down?: boolean | number | null,
+   *   rejected?: boolean | number | null,
+   *   hidden?: boolean | number | null
+   * }} article
+   * @returns {OfflineHideReason | null}
+   */
+  function resolveOfflineHideReason(article) {
+    if (!article.hidden && !article.thumbs_down && !article.rejected) {
+      return null;
+    }
+    if (article.thumbs_down || article.rejected) {
+      return 'rejected';
+    }
+    if (isValidOfflineHideReason(article.hide_reason)) {
+      return article.hide_reason;
+    }
+    if (article.hide_on_open) {
+      return 'hide_on_open';
+    }
+    return 'manual_hide';
+  }
+
+  /**
+   * @param {string} targetPathAndSearch
+   */
+  function replaceOfflineUrl(targetPathAndSearch) {
+    const current = `${location.pathname}${location.search}`;
+    if (targetPathAndSearch === current) return;
+    const activeHistory =
+      window.history || (typeof history !== 'undefined' ? history : null);
+    if (activeHistory && typeof activeHistory.replaceState === 'function') {
+      try {
+        activeHistory.replaceState(null, '', targetPathAndSearch);
+      } catch {
+        // Ignore SecurityError in synthetic or sandboxed environments.
+      }
+    }
+  }
+
+  /**
    * @param {IDBDatabase} database
    * @param {string | null} scope
    * @param {CachedArticle} article
@@ -2159,13 +2309,10 @@
     const hideBtn = document.createElement('button');
     hideBtn.type = 'button';
     hideBtn.setAttribute('data-action', 'hide');
-    const canRestore = Boolean(
-      article.thumbs_down ||
-      article.rejected ||
-      (article.hidden &&
-        (path === '/recovery' ||
-          (!article.hide_on_open && article.hide_reason !== 'hide_on_open'))),
-    );
+    const hideReason = resolveOfflineHideReason(article);
+    const canRestore =
+      hideReason !== null &&
+      (path === '/recovery' || hideReason !== 'hide_on_open');
     hideBtn.textContent = canRestore ? 'Restore' : 'Hide';
     hideBtn.addEventListener('click', () => {
       const nextType = canRestore ? 'restore' : 'hide';
@@ -2187,6 +2334,16 @@
   const searchLabel = document.getElementById('search-label');
   const queryElement = document.getElementById('query');
   const query = queryElement instanceof HTMLInputElement ? queryElement : null;
+  const recoveryControls = document.getElementById('recovery-controls');
+  const recoveryQueryEl = document.getElementById('recovery-query');
+  const recoveryQuery =
+    recoveryQueryEl instanceof HTMLInputElement ? recoveryQueryEl : null;
+  const recoveryFeedEl = document.getElementById('recovery-feed');
+  const recoveryFeed =
+    recoveryFeedEl && recoveryFeedEl.tagName === 'SELECT'
+      ? /** @type {HTMLSelectElement} */ (recoveryFeedEl)
+      : null;
+  const recoveryReasons = document.getElementById('recovery-reasons');
   /** @type {Record<string, string | undefined>} */
   const titles = {
     '/inbox': 'Offline inbox',
@@ -2572,10 +2729,2137 @@
     );
   }
 
+  const MAX_SEARCH_LENGTH = 500;
+  const EMPTY_SEARCH_QUERY_MESSAGE = 'Enter a search word or supported filter.';
+  const STRICT_ISO_DATE_ONLY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+  const STRICT_ISO_DATETIME_RE =
+    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:?\d{2})$/i;
+
+  const KNOWN_SEARCH_OPERATORS = new Set([
+    'feed',
+    'from',
+    'category',
+    'before',
+    'after',
+    'date',
+    'is',
+    'title',
+    'intitle',
+    'author',
+    'content',
+    'intext',
+    'url',
+    'inurl',
+    'domain',
+  ]);
+
+  const VALID_SEARCH_STATES = new Set([
+    'unread',
+    'saved',
+    'read',
+    'hidden',
+    'rejected',
+  ]);
+
+  /**
+   * @typedef {{
+   *   title: string[],
+   *   author: string[],
+   *   summary: string[],
+   *   content: string[],
+   *   feedTitle: string[],
+   *   category: string[]
+   * }} TokenizedArticleFields
+   */
+
+  /** @type {ReadonlyArray<{ key: keyof TokenizedArticleFields, weight: number }>} */
+  const SEARCH_FIELD_WEIGHTS = [
+    { key: 'title', weight: 8 },
+    { key: 'author', weight: 5 },
+    { key: 'summary', weight: 3 },
+    { key: 'feedTitle', weight: 2 },
+    { key: 'category', weight: 1.5 },
+    { key: 'content', weight: 1 },
+  ];
+
+  /** @type {ReadonlyArray<{ value: RecoveryReasonFilter, label: string }>} */
+  const RECOVERY_REASON_OPTIONS = [
+    { value: 'actionable', label: 'Actionable' },
+    { value: 'preference_model', label: 'Auto-hidden' },
+    { value: 'manual_hide', label: 'Manual' },
+    { value: 'rejected', label: 'Rejected' },
+    { value: 'hide_on_open', label: 'Hidden on open' },
+    { value: 'all', label: 'All' },
+  ];
+
+  class OfflineSearchQueryError extends Error {
+    /**
+     * @param {string} message
+     */
+    constructor(message) {
+      super(message);
+      this.name = 'SearchQueryError';
+    }
+  }
+
+  /**
+   * @param {string | null | undefined} value
+   * @returns {string}
+   */
+  function normalizeCategoryValue(value) {
+    return typeof value === 'string' ? value.trim() : '';
+  }
+
+  /**
+   * @param {string | null | undefined} value
+   * @returns {string}
+   */
+  function normalizeCategoryKeyValue(value) {
+    return normalizeCategoryValue(value).toLowerCase();
+  }
+
+  /**
+   * @param {string} value
+   * @returns {value is ExplicitSearchStateFilter}
+   */
+  function isExplicitSearchStateFilter(value) {
+    return VALID_SEARCH_STATES.has(value);
+  }
+
+  /**
+   * @param {string} token
+   * @returns {boolean}
+   */
+  function isQuotedSearchToken(token) {
+    return token.length >= 2 && token.startsWith('"') && token.endsWith('"');
+  }
+
+  /**
+   * @param {string} value
+   * @returns {string}
+   */
+  function unquoteSearchValue(value) {
+    const trimmed = value.trim();
+    if (isQuotedSearchToken(trimmed)) {
+      return trimmed.slice(1, -1).replace(/""/g, '"');
+    }
+    return trimmed;
+  }
+
+  /**
+   * @param {string} value
+   * @returns {string[]}
+   */
+  function tokenizeSearchInput(value) {
+    return value.trim().match(/(?:[^\s"]+|"[^"]*")+/g) || [];
+  }
+
+  /**
+   * @param {string} raw
+   * @returns {string[]}
+   */
+  function extractPhraseWords(raw) {
+    return unquoteSearchValue(raw)
+      .replace(/[^\p{L}\p{N}_-]+/gu, ' ')
+      .trim()
+      .split(/\s+/)
+      .filter((word) => /[\p{L}\p{N}]/u.test(word));
+  }
+
+  /**
+   * @param {FtsFieldTarget} target
+   * @param {string} phrase
+   * @returns {string}
+   */
+  function formatFtsColumnExpr(target, phrase) {
+    if (!phrase) return '';
+    if (target === 'title') return `title : ${phrase}`;
+    if (target === 'author') return `author : ${phrase}`;
+    if (target === 'content') return `{summary content} : ${phrase}`;
+    return phrase;
+  }
+
+  /**
+   * @param {number} year
+   * @param {number} monthZeroBased
+   * @returns {number}
+   */
+  function daysInUtcMonth(year, monthZeroBased) {
+    return new Date(Date.UTC(year, monthZeroBased + 1, 0)).getUTCDate();
+  }
+
+  /**
+   * @param {number} nowMs
+   * @param {{
+   *   years?: number,
+   *   months?: number,
+   *   weeks?: number,
+   *   days?: number,
+   *   hours?: number,
+   *   minutes?: number,
+   *   seconds?: number
+   * }} parts
+   * @returns {number}
+   */
+  function subtractCalendarDuration(nowMs, parts) {
+    const years = parts.years ?? 0;
+    const months = parts.months ?? 0;
+    const weeks = parts.weeks ?? 0;
+    const days = parts.days ?? 0;
+    const hours = parts.hours ?? 0;
+    const minutes = parts.minutes ?? 0;
+    const seconds = parts.seconds ?? 0;
+
+    if (years > 5000 || months > 60000 || weeks > 260000 || days > 2000000) {
+      throw new RangeError('Duration out of range');
+    }
+
+    let ts = nowMs;
+    if (years > 0 || months > 0) {
+      const base = new Date(ts);
+      const totalMonths =
+        base.getUTCFullYear() * 12 + base.getUTCMonth() - (years * 12 + months);
+      const targetYear = Math.floor(totalMonths / 12);
+      const targetMonth = ((totalMonths % 12) + 12) % 12;
+      const clampedDay = Math.min(
+        base.getUTCDate(),
+        daysInUtcMonth(targetYear, targetMonth),
+      );
+      ts = Date.UTC(
+        targetYear,
+        targetMonth,
+        clampedDay,
+        base.getUTCHours(),
+        base.getUTCMinutes(),
+        base.getUTCSeconds(),
+        base.getUTCMilliseconds(),
+      );
+    }
+
+    const fixedOffsetMs =
+      (weeks * 7 + days) * 86_400_000 +
+      hours * 3_600_000 +
+      minutes * 60_000 +
+      seconds * 1_000;
+    const result = ts - fixedOffsetMs;
+    if (!Number.isFinite(result)) {
+      throw new RangeError('Duration out of range');
+    }
+    return result;
+  }
+
+  /**
+   * @param {string} raw
+   * @param {number} nowMs
+   * @returns {number | null}
+   */
+  function tryParseRelativeDuration(raw, nowMs) {
+    const shorthand = raw.match(/^(\d+)([hdwmy])$/i);
+    if (shorthand) {
+      const amount = Number.parseInt(shorthand[1], 10);
+      if (!Number.isFinite(amount) || amount <= 0) {
+        throw new RangeError('Zero duration');
+      }
+      const unit = shorthand[2].toLowerCase();
+      if (unit === 'h')
+        return subtractCalendarDuration(nowMs, { hours: amount });
+      if (unit === 'd')
+        return subtractCalendarDuration(nowMs, { days: amount });
+      if (unit === 'w')
+        return subtractCalendarDuration(nowMs, { weeks: amount });
+      if (unit === 'm')
+        return subtractCalendarDuration(nowMs, { months: amount });
+      if (unit === 'y')
+        return subtractCalendarDuration(nowMs, { years: amount });
+    }
+
+    if (/^P/i.test(raw)) {
+      const hasTimeSeparator = /T/i.test(raw);
+      const isoMatch = raw.match(
+        /^P(?:(\d+)Y)?(?:(\d+)M)?(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$/i,
+      );
+      if (!isoMatch) {
+        throw new RangeError('Invalid ISO duration');
+      }
+      const [
+        ,
+        yearsRaw,
+        monthsRaw,
+        weeksRaw,
+        daysRaw,
+        hoursRaw,
+        minutesRaw,
+        secondsRaw,
+      ] = isoMatch;
+      if (
+        hasTimeSeparator &&
+        hoursRaw === undefined &&
+        minutesRaw === undefined &&
+        secondsRaw === undefined
+      ) {
+        throw new RangeError('Empty time component in ISO duration');
+      }
+      if (
+        yearsRaw === undefined &&
+        monthsRaw === undefined &&
+        weeksRaw === undefined &&
+        daysRaw === undefined &&
+        hoursRaw === undefined &&
+        minutesRaw === undefined &&
+        secondsRaw === undefined
+      ) {
+        throw new RangeError('Empty ISO duration');
+      }
+      const years = yearsRaw ? Number.parseInt(yearsRaw, 10) : 0;
+      const months = monthsRaw ? Number.parseInt(monthsRaw, 10) : 0;
+      const weeks = weeksRaw ? Number.parseInt(weeksRaw, 10) : 0;
+      const days = daysRaw ? Number.parseInt(daysRaw, 10) : 0;
+      const hours = hoursRaw ? Number.parseInt(hoursRaw, 10) : 0;
+      const minutes = minutesRaw ? Number.parseInt(minutesRaw, 10) : 0;
+      const seconds = secondsRaw ? Number.parseInt(secondsRaw, 10) : 0;
+      if (years + months + weeks + days + hours + minutes + seconds <= 0) {
+        throw new RangeError('Zero ISO duration');
+      }
+      return subtractCalendarDuration(nowMs, {
+        years,
+        months,
+        weeks,
+        days,
+        hours,
+        minutes,
+        seconds,
+      });
+    }
+
+    return null;
+  }
+
+  /**
+   * @param {string} value
+   * @param {'before' | 'after' | 'date'} [operator]
+   * @param {number} [now]
+   * @returns {number}
+   */
+  function parseSearchDate(value, operator = 'after', now = Date.now()) {
+    const errorMessage = `${operator} must be an ISO date, YYYY-MM-DD, or relative span (e.g. 24h, 7d, P1W)`;
+    let normalized = unquoteSearchValue(value);
+    if (!normalized) {
+      throw new OfflineSearchQueryError(errorMessage);
+    }
+
+    if (/^date:/i.test(normalized)) {
+      normalized = unquoteSearchValue(normalized.slice(5));
+    }
+    if (operator !== 'before' && normalized.endsWith('/')) {
+      normalized = normalized.slice(0, -1).trim();
+    } else if (operator === 'before' && normalized.startsWith('/')) {
+      normalized = normalized.slice(1).trim();
+    }
+    if (!normalized || normalized.includes('/')) {
+      throw new OfflineSearchQueryError(errorMessage);
+    }
+
+    try {
+      const relative = tryParseRelativeDuration(normalized, now);
+      if (relative !== null) {
+        return relative;
+      }
+    } catch {
+      throw new OfflineSearchQueryError(errorMessage);
+    }
+
+    const dateOnlyMatch = normalized.match(STRICT_ISO_DATE_ONLY_RE);
+    if (dateOnlyMatch) {
+      const year = Number.parseInt(dateOnlyMatch[1], 10);
+      const month = Number.parseInt(dateOnlyMatch[2], 10);
+      const day = Number.parseInt(dateOnlyMatch[3], 10);
+      if (
+        month < 1 ||
+        month > 12 ||
+        day < 1 ||
+        day > daysInUtcMonth(year, month - 1)
+      ) {
+        throw new OfflineSearchQueryError(errorMessage);
+      }
+      return Date.UTC(year, month - 1, day, 0, 0, 0, 0);
+    }
+
+    if (!STRICT_ISO_DATETIME_RE.test(normalized)) {
+      throw new OfflineSearchQueryError(errorMessage);
+    }
+
+    const timestamp = Date.parse(normalized);
+    if (!Number.isFinite(timestamp)) {
+      throw new OfflineSearchQueryError(errorMessage);
+    }
+    return timestamp;
+  }
+
+  /**
+   * @param {string} raw
+   * @returns {string}
+   */
+  function normalizeDomainFilter(raw) {
+    let cleaned = unquoteSearchValue(raw).trim().toLowerCase();
+    if (!cleaned) {
+      throw new OfflineSearchQueryError('domain requires a value');
+    }
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(cleaned)) {
+      try {
+        cleaned = new URL(cleaned).hostname.toLowerCase();
+      } catch {
+        cleaned = cleaned.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '');
+      }
+    }
+    cleaned = (cleaned.split(/[/?#]/)[0] ?? '').trim();
+    const atIndex = cleaned.lastIndexOf('@');
+    if (atIndex !== -1) {
+      cleaned = cleaned.slice(atIndex + 1);
+    }
+    cleaned = cleaned.replace(/:\d+$/, '').replace(/^\.+|\.+$/g, '');
+    if (!cleaned || /\s/.test(cleaned) || !/[\p{L}\p{N}]/u.test(cleaned)) {
+      throw new OfflineSearchQueryError('domain must be a valid hostname');
+    }
+    return cleaned;
+  }
+
+  /**
+   * @param {FtsTokenEntry[]} entries
+   * @returns {{ text: string, standaloneNegation: string | null, positiveTerms: string[] }}
+   */
+  function compileFtsEntries(entries) {
+    /** @type {string[]} */
+    const positiveParts = [];
+    /** @type {string[]} */
+    const negatedExprs = [];
+    /** @type {string[]} */
+    const positiveTerms = [];
+    let pendingOr = false;
+
+    for (const entry of entries) {
+      if (entry.kind === 'or') {
+        if (positiveParts.length > 0) {
+          pendingOr = true;
+        }
+        continue;
+      }
+
+      const expr = formatFtsColumnExpr(entry.target, entry.phrase);
+      if (!expr) continue;
+
+      if (entry.negated) {
+        negatedExprs.push(expr);
+        pendingOr = false;
+        continue;
+      }
+
+      const joinedWords = entry.words.join(' ');
+      if (joinedWords && !positiveTerms.includes(joinedWords)) {
+        positiveTerms.push(joinedWords);
+      }
+      if (pendingOr && positiveParts.length > 0) {
+        positiveParts.push('OR', expr);
+      } else {
+        positiveParts.push(expr);
+      }
+      pendingOr = false;
+    }
+
+    const positiveExpr = positiveParts.join(' ');
+    const negationExpr = negatedExprs.map((expr) => `NOT ${expr}`).join(' ');
+
+    if (!positiveExpr) {
+      return {
+        text: negationExpr,
+        standaloneNegation: negatedExprs.length
+          ? negatedExprs.join(' OR ')
+          : null,
+        positiveTerms,
+      };
+    }
+    if (!negationExpr) {
+      return { text: positiveExpr, standaloneNegation: null, positiveTerms };
+    }
+    const wrappedPositive = positiveParts.includes('OR')
+      ? `(${positiveExpr})`
+      : positiveExpr;
+    return {
+      text: `${wrappedPositive} ${negationExpr}`,
+      standaloneNegation: null,
+      positiveTerms,
+    };
+  }
+
+  /**
+   * @param {SearchFilters} filters
+   * @param {'excludeFeeds' | 'excludeCategories' | 'title' | 'excludeTitle' | 'author' | 'excludeAuthor' | 'content' | 'excludeContent' | 'url' | 'excludeUrl' | 'domain' | 'excludeDomain'} key
+   * @param {string} value
+   */
+  function pushSearchFilterValue(filters, key, value) {
+    const existing = filters[key];
+    if (existing) {
+      existing.push(value);
+    } else {
+      filters[key] = [value];
+    }
+  }
+
+  /**
+   * @param {SearchFilters} filters
+   * @param {string} rawValue
+   * @param {boolean} negated
+   * @param {number} now
+   */
+  function applySearchDateOperator(filters, rawValue, negated, now) {
+    if (negated) {
+      throw new OfflineSearchQueryError('Date filters do not support negation');
+    }
+    const value = unquoteSearchValue(rawValue);
+    if (!value) {
+      throw new OfflineSearchQueryError('date requires a value');
+    }
+    const slashIndex = value.indexOf('/');
+    if (slashIndex !== -1) {
+      const startPart = value.slice(0, slashIndex).trim();
+      const endPart = value.slice(slashIndex + 1).trim();
+      if (!startPart && !endPart) {
+        throw new OfflineSearchQueryError(
+          'date must be an ISO date, YYYY-MM-DD, or relative span (e.g. 24h, 7d, P1W)',
+        );
+      }
+      if (startPart) {
+        filters.after = parseSearchDate(startPart, 'date', now);
+      } else {
+        delete filters.after;
+      }
+      if (endPart) {
+        filters.before = parseSearchDate(endPart, 'date', now);
+      } else {
+        delete filters.before;
+      }
+      return;
+    }
+
+    const exactDayMatch = value.match(STRICT_ISO_DATE_ONLY_RE);
+    if (exactDayMatch) {
+      const startOfDay = parseSearchDate(value, 'date', now);
+      filters.after = startOfDay;
+      filters.before = startOfDay + 86_400_000;
+      return;
+    }
+
+    filters.after = parseSearchDate(value, 'date', now);
+    delete filters.before;
+  }
+
+  /**
+   * @param {string} rawValue
+   * @returns {ExplicitSearchStateFilter[]}
+   */
+  function parseStateTokenValues(rawValue) {
+    const unquoted = unquoteSearchValue(rawValue);
+    if (!unquoted) {
+      throw new OfflineSearchQueryError('is requires a value');
+    }
+    const rawParts = unquoted.toLowerCase().split(',');
+    /** @type {ExplicitSearchStateFilter[]} */
+    const states = [];
+    for (const rawPart of rawParts) {
+      const state = rawPart.trim();
+      if (!state) {
+        throw new OfflineSearchQueryError('is requires a value');
+      }
+      if (!isExplicitSearchStateFilter(state)) {
+        throw new OfflineSearchQueryError(`Unsupported is:${state} filter`);
+      }
+      states.push(state);
+    }
+    return states;
+  }
+
+  /**
+   * @param {SearchFilters} filters
+   */
+  function clearStateFilters(filters) {
+    delete filters.unread;
+    delete filters.read;
+    delete filters.saved;
+    delete filters.hidden;
+    delete filters.excludeHidden;
+    delete filters.rejected;
+  }
+
+  /**
+   * @param {SearchFilters} filters
+   * @param {ExplicitSearchStateFilter} state
+   * @param {boolean} negated
+   */
+  function applyRecognizedStateFilter(filters, state, negated) {
+    if (negated) {
+      if (state === 'unread') {
+        clearStateFilters(filters);
+        filters.read = true;
+        return;
+      }
+      if (state === 'read') {
+        clearStateFilters(filters);
+        filters.unread = true;
+        return;
+      }
+      if (state === 'hidden') {
+        clearStateFilters(filters);
+        filters.excludeHidden = true;
+        return;
+      }
+      throw new OfflineSearchQueryError(`Unsupported -is:${state} filter`);
+    }
+    clearStateFilters(filters);
+    filters[state] = true;
+  }
+
+  /**
+   * @param {SearchFilters} filters
+   * @returns {boolean}
+   */
+  function hasSearchFilters(filters) {
+    return Object.values(filters).some((val) =>
+      Array.isArray(val) ? val.length > 0 : val !== undefined,
+    );
+  }
+
+  /**
+   * @param {string} rawQuery
+   * @param {{ now?: number }} [options]
+   * @returns {ParsedSearchQuery}
+   */
+  function parseOfflineSearchQuery(rawQuery, options = {}) {
+    const queryStr = rawQuery.trim();
+    if (queryStr.length > MAX_SEARCH_LENGTH) {
+      throw new OfflineSearchQueryError(
+        `Search queries are limited to ${MAX_SEARCH_LENGTH} characters`,
+      );
+    }
+
+    const now = options.now ?? Date.now();
+    /** @type {SearchFilters} */
+    const filters = {};
+    /** @type {FtsTokenEntry[]} */
+    const ftsEntries = [];
+    const tokens = tokenizeSearchInput(queryStr);
+
+    for (let i = 0; i < tokens.length; i += 1) {
+      const rawToken = tokens[i];
+
+      if (rawToken === 'OR') {
+        ftsEntries.push({ kind: 'or' });
+        continue;
+      }
+
+      let negated = false;
+      let candidate = rawToken;
+
+      if (rawToken === 'NOT') {
+        if (i + 1 < tokens.length) {
+          const next = tokens[i + 1];
+          if (next !== 'OR' && next !== 'NOT') {
+            negated = true;
+            i += 1;
+            candidate = next;
+            if (candidate.startsWith('-') && candidate.length > 1) {
+              candidate = candidate.slice(1);
+            }
+          } else {
+            continue;
+          }
+        } else {
+          continue;
+        }
+      } else if (rawToken.startsWith('-') && rawToken.length > 1) {
+        negated = true;
+        candidate = rawToken.slice(1);
+      }
+
+      const operator = isQuotedSearchToken(candidate)
+        ? null
+        : candidate.match(/^([a-z][a-z_]*)\s*:(.*)$/i);
+
+      if (!operator || !KNOWN_SEARCH_OPERATORS.has(operator[1].toLowerCase())) {
+        const words = extractPhraseWords(candidate);
+        const phrase = words.length
+          ? `"${words.join(' ').replace(/"/g, '""')}"`
+          : '';
+        if (phrase) {
+          ftsEntries.push({
+            kind: 'term',
+            target: 'all',
+            phrase,
+            words,
+            negated,
+          });
+        }
+        continue;
+      }
+
+      const name = operator[1].toLowerCase();
+      const value = unquoteSearchValue(operator[2]);
+      if (!value) {
+        throw new OfflineSearchQueryError(`${name} requires a value`);
+      }
+
+      switch (name) {
+        case 'feed':
+        case 'from':
+          if (negated) {
+            pushSearchFilterValue(filters, 'excludeFeeds', value);
+          } else {
+            filters.feed = value;
+          }
+          break;
+        case 'category': {
+          const normalizedCat = normalizeCategoryValue(value);
+          if (!normalizedCat) {
+            throw new OfflineSearchQueryError('category requires a value');
+          }
+          if (negated) {
+            pushSearchFilterValue(filters, 'excludeCategories', normalizedCat);
+          } else {
+            filters.category = normalizedCat;
+          }
+          break;
+        }
+        case 'before':
+          if (negated) {
+            throw new OfflineSearchQueryError(
+              'before filter does not support negation',
+            );
+          }
+          filters.before = parseSearchDate(value, 'before', now);
+          break;
+        case 'after':
+          if (negated) {
+            throw new OfflineSearchQueryError(
+              'after filter does not support negation',
+            );
+          }
+          filters.after = parseSearchDate(value, 'after', now);
+          break;
+        case 'date':
+          applySearchDateOperator(filters, value, negated, now);
+          break;
+        case 'is': {
+          const states = parseStateTokenValues(operator[2]);
+          for (const state of states) {
+            applyRecognizedStateFilter(filters, state, negated);
+          }
+          break;
+        }
+        case 'title':
+        case 'intitle': {
+          const words = extractPhraseWords(value);
+          const phrase = words.length
+            ? `"${words.join(' ').replace(/"/g, '""')}"`
+            : '';
+          if (!phrase) {
+            throw new OfflineSearchQueryError(
+              `${name} requires a searchable word`,
+            );
+          }
+          if (negated) pushSearchFilterValue(filters, 'excludeTitle', value);
+          else pushSearchFilterValue(filters, 'title', value);
+          ftsEntries.push({
+            kind: 'term',
+            target: 'title',
+            phrase,
+            words,
+            negated,
+          });
+          break;
+        }
+        case 'author': {
+          const words = extractPhraseWords(value);
+          const phrase = words.length
+            ? `"${words.join(' ').replace(/"/g, '""')}"`
+            : '';
+          if (!phrase) {
+            throw new OfflineSearchQueryError(
+              'author requires a searchable word',
+            );
+          }
+          if (negated) pushSearchFilterValue(filters, 'excludeAuthor', value);
+          else pushSearchFilterValue(filters, 'author', value);
+          ftsEntries.push({
+            kind: 'term',
+            target: 'author',
+            phrase,
+            words,
+            negated,
+          });
+          break;
+        }
+        case 'content':
+        case 'intext': {
+          const words = extractPhraseWords(value);
+          const phrase = words.length
+            ? `"${words.join(' ').replace(/"/g, '""')}"`
+            : '';
+          if (!phrase) {
+            throw new OfflineSearchQueryError(
+              `${name} requires a searchable word`,
+            );
+          }
+          if (negated) pushSearchFilterValue(filters, 'excludeContent', value);
+          else pushSearchFilterValue(filters, 'content', value);
+          ftsEntries.push({
+            kind: 'term',
+            target: 'content',
+            phrase,
+            words,
+            negated,
+          });
+          break;
+        }
+        case 'url':
+        case 'inurl': {
+          const cleaned = value.trim();
+          if (!cleaned) {
+            throw new OfflineSearchQueryError(`${name} requires a value`);
+          }
+          if (negated) pushSearchFilterValue(filters, 'excludeUrl', cleaned);
+          else pushSearchFilterValue(filters, 'url', cleaned);
+          break;
+        }
+        case 'domain': {
+          const domain = normalizeDomainFilter(value);
+          if (negated) pushSearchFilterValue(filters, 'excludeDomain', domain);
+          else filters.domain = [domain];
+          break;
+        }
+      }
+    }
+
+    const compiled = compileFtsEntries(ftsEntries);
+    const hasFilters = hasSearchFilters(filters);
+    if (queryStr && !compiled.text && !hasFilters) {
+      throw new OfflineSearchQueryError(EMPTY_SEARCH_QUERY_MESSAGE);
+    }
+
+    return {
+      text: compiled.text,
+      standaloneNegation: compiled.standaloneNegation,
+      positiveTerms: compiled.positiveTerms,
+      ftsEntries,
+      filters,
+      tokens,
+    };
+  }
+
+  /**
+   * @param {Pick<ParsedSearchQuery, 'text' | 'filters'>} parsed
+   * @param {SearchSort} [requestedSort]
+   * @returns {SearchSort}
+   */
+  function resolveOfflineSearchSort(parsed, requestedSort) {
+    if (
+      requestedSort !== undefined &&
+      requestedSort !== 'recent' &&
+      requestedSort !== 'relevance'
+    ) {
+      throw new OfflineSearchQueryError('sort must be recent or relevance');
+    }
+    if (!parsed.text && !hasSearchFilters(parsed.filters)) {
+      return 'recent';
+    }
+    return requestedSort ?? 'relevance';
+  }
+
+  /**
+   * @param {string} source
+   * @param {number} start
+   * @returns {number}
+   */
+  function findSearchTagEnd(source, start) {
+    let quote = 0;
+    for (let i = start; i < source.length; i += 1) {
+      const code = source.charCodeAt(i);
+      if (quote !== 0) {
+        if (code === quote) quote = 0;
+      } else if (code === 0x22 || code === 0x27) {
+        quote = code;
+      } else if (code === 0x3e) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  /**
+   * @param {string} source
+   * @param {number} attrStart
+   * @param {number} openEnd
+   * @returns {boolean}
+   */
+  function isSearchSelfClosingOpenTag(source, attrStart, openEnd) {
+    let pos = openEnd - 1;
+    while (pos >= attrStart) {
+      const code = source.charCodeAt(pos);
+      if (
+        code !== 0x20 &&
+        code !== 0x09 &&
+        code !== 0x0a &&
+        code !== 0x0c &&
+        code !== 0x0d
+      ) {
+        break;
+      }
+      pos -= 1;
+    }
+    return pos >= attrStart && source.charCodeAt(pos) === 0x2f;
+  }
+
+  /**
+   * @param {string} source
+   * @param {number} start
+   * @param {'script' | 'style'} tagName
+   * @returns {number}
+   */
+  function findSearchRawTextCloseEnd(source, start, tagName) {
+    const lower = source.toLowerCase();
+    const needle = `</${tagName}`;
+    let searchPos = start;
+    while (searchPos < source.length) {
+      const closeIdx = lower.indexOf(needle, searchPos);
+      if (closeIdx === -1) return -1;
+      const afterIdx = closeIdx + needle.length;
+      if (afterIdx >= source.length) return -1;
+      const afterCode = source.charCodeAt(afterIdx);
+      const isCont =
+        (afterCode >= 0x41 && afterCode <= 0x5a) ||
+        (afterCode >= 0x61 && afterCode <= 0x7a) ||
+        (afterCode >= 0x30 && afterCode <= 0x39) ||
+        afterCode === 0x2d ||
+        afterCode === 0x5f ||
+        afterCode === 0x3a;
+      if (!isCont) {
+        const gtIdx = source.indexOf('>', afterIdx);
+        return gtIdx === -1 ? -1 : gtIdx + 1;
+      }
+      searchPos = afterIdx;
+    }
+    return -1;
+  }
+
+  /**
+   * @param {string} value
+   * @returns {string}
+   */
+  function unwrapSearchCdataLinear(value) {
+    let cdataStart = value.indexOf('<![CDATA[');
+    if (cdataStart === -1) return value;
+
+    /** @type {string[]} */
+    const parts = [];
+    let cursor = 0;
+    while (cdataStart !== -1) {
+      if (cdataStart > cursor) parts.push(value.slice(cursor, cdataStart));
+      const contentStart = cdataStart + 9;
+      const cdataEnd = value.indexOf(']]>', contentStart);
+      if (cdataEnd === -1) {
+        parts.push(value.slice(contentStart));
+        cursor = value.length;
+        break;
+      }
+      parts.push(value.slice(contentStart, cdataEnd));
+      cursor = cdataEnd + 3;
+      cdataStart = value.indexOf('<![CDATA[', cursor);
+    }
+    if (cursor < value.length) parts.push(value.slice(cursor));
+    return parts.join('');
+  }
+
+  /**
+   * @param {string} rawValue
+   * @returns {string}
+   */
+  function stripRawSearchHtmlMarkup(rawValue) {
+    const source = unwrapSearchCdataLinear(rawValue);
+    let firstLt = source.indexOf('<');
+    if (firstLt === -1) return source;
+
+    /** @type {string[]} */
+    const chunks = [];
+    let textStart = 0;
+    let scanPos = firstLt;
+
+    while (scanPos < source.length) {
+      const lt = firstLt !== -1 ? firstLt : source.indexOf('<', scanPos);
+      firstLt = -1;
+      if (lt === -1 || lt + 1 >= source.length) break;
+
+      if (source.startsWith('<!--', lt)) {
+        if (lt > textStart) chunks.push(source.slice(textStart, lt));
+        chunks.push(' ');
+        if (source.charCodeAt(lt + 4) === 0x3e) {
+          textStart = lt + 5;
+          scanPos = textStart;
+          continue;
+        }
+        if (
+          source.charCodeAt(lt + 4) === 0x2d &&
+          source.charCodeAt(lt + 5) === 0x3e
+        ) {
+          textStart = lt + 6;
+          scanPos = textStart;
+          continue;
+        }
+        const commentEnd = source.indexOf('-->', lt + 4);
+        if (commentEnd === -1) {
+          textStart = source.length;
+          break;
+        }
+        textStart = commentEnd + 3;
+        scanPos = textStart;
+        continue;
+      }
+
+      if (source.charCodeAt(lt + 1) === 0x3f) {
+        if (lt > textStart) chunks.push(source.slice(textStart, lt));
+        chunks.push(' ');
+        const piEnd = source.indexOf('?>', lt + 2);
+        if (piEnd === -1) {
+          textStart = source.length;
+          break;
+        }
+        textStart = piEnd + 2;
+        scanPos = textStart;
+        continue;
+      }
+
+      const head = source.slice(lt + 1, lt + 8).toLowerCase();
+      if (
+        head.startsWith('script') &&
+        (lt + 7 >= source.length || !/[a-z0-9_:-]/i.test(source.charAt(lt + 7)))
+      ) {
+        if (lt > textStart) chunks.push(source.slice(textStart, lt));
+        chunks.push(' ');
+        const openEnd = findSearchTagEnd(source, lt + 7);
+        if (openEnd === -1) {
+          textStart = source.length;
+          break;
+        }
+        if (isSearchSelfClosingOpenTag(source, lt + 7, openEnd)) {
+          textStart = openEnd + 1;
+          scanPos = textStart;
+          continue;
+        }
+        const closeEnd = findSearchRawTextCloseEnd(
+          source,
+          openEnd + 1,
+          'script',
+        );
+        if (closeEnd === -1) {
+          textStart = source.length;
+          break;
+        }
+        textStart = closeEnd;
+        scanPos = textStart;
+        continue;
+      }
+
+      if (
+        head.startsWith('style') &&
+        (lt + 6 >= source.length || !/[a-z0-9_:-]/i.test(source.charAt(lt + 6)))
+      ) {
+        if (lt > textStart) chunks.push(source.slice(textStart, lt));
+        chunks.push(' ');
+        const openEnd = findSearchTagEnd(source, lt + 6);
+        if (openEnd === -1) {
+          textStart = source.length;
+          break;
+        }
+        if (isSearchSelfClosingOpenTag(source, lt + 6, openEnd)) {
+          textStart = openEnd + 1;
+          scanPos = textStart;
+          continue;
+        }
+        const closeEnd = findSearchRawTextCloseEnd(
+          source,
+          openEnd + 1,
+          'style',
+        );
+        if (closeEnd === -1) {
+          textStart = source.length;
+          break;
+        }
+        textStart = closeEnd;
+        scanPos = textStart;
+        continue;
+      }
+
+      const c1 = source.charCodeAt(lt + 1);
+      const isStartOrDecl =
+        (c1 >= 0x41 && c1 <= 0x5a) || (c1 >= 0x61 && c1 <= 0x7a) || c1 === 0x21;
+      const c2 = source.charCodeAt(lt + 2);
+      const isCloseTag =
+        c1 === 0x2f &&
+        ((c2 >= 0x41 && c2 <= 0x5a) || (c2 >= 0x61 && c2 <= 0x7a));
+      if (isStartOrDecl || isCloseTag) {
+        if (lt > textStart) chunks.push(source.slice(textStart, lt));
+        chunks.push(' ');
+        const tagEnd = findSearchTagEnd(source, isCloseTag ? lt + 3 : lt + 2);
+        if (tagEnd === -1) {
+          textStart = source.length;
+          break;
+        }
+        textStart = tagEnd + 1;
+        scanPos = textStart;
+        continue;
+      }
+
+      scanPos = lt + 1;
+    }
+
+    if (textStart < source.length) {
+      chunks.push(source.slice(textStart));
+    }
+    return chunks.length === 1 ? chunks[0] : chunks.join('');
+  }
+
+  /**
+   * @param {string | null | undefined} value
+   * @returns {string}
+   */
+  function stripSearchHtml(value) {
+    if (!value) return '';
+    return decodeOfflineEntities(stripRawSearchHtmlMarkup(value))
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  /**
+   * @param {string} value
+   * @returns {string}
+   */
+  function foldSearchDiacritics(value) {
+    return value
+      .normalize('NFD')
+      .replace(/\p{M}+/gu, '')
+      .toLowerCase();
+  }
+
+  /**
+   * @param {string} raw
+   * @returns {string[]}
+   */
+  function tokenizeNormalizedWords(raw) {
+    return extractPhraseWords(foldSearchDiacritics(raw));
+  }
+
+  /**
+   * @param {readonly string[]} fieldTokens
+   * @param {readonly string[]} phraseTokens
+   * @returns {number}
+   */
+  function countPhraseOccurrences(fieldTokens, phraseTokens) {
+    const phraseLen = phraseTokens.length;
+    if (phraseLen === 0 || fieldTokens.length < phraseLen) return 0;
+    let matches = 0;
+    const limit = fieldTokens.length - phraseLen;
+    for (let i = 0; i <= limit; i += 1) {
+      let matched = true;
+      for (let j = 0; j < phraseLen; j += 1) {
+        if (fieldTokens[i + j] !== phraseTokens[j]) {
+          matched = false;
+          break;
+        }
+      }
+      if (matched) matches += 1;
+    }
+    return matches;
+  }
+
+  /**
+   * @param {string} rawUrl
+   * @returns {string}
+   */
+  function extractUrlHost(rawUrl) {
+    const trimmed = rawUrl.trim().toLowerCase();
+    if (!trimmed) return '';
+    try {
+      return new URL(trimmed).hostname.toLowerCase();
+    } catch {
+      let rest = trimmed.includes('://')
+        ? trimmed.slice(trimmed.indexOf('://') + 3)
+        : trimmed;
+      rest = rest.split(/[/?#]/)[0] ?? '';
+      const atIdx = rest.lastIndexOf('@');
+      if (atIdx !== -1) rest = rest.slice(atIdx + 1);
+      return rest.replace(/:\d+$/, '');
+    }
+  }
+
+  /**
+   * @param {string} articleUrl
+   * @param {string} domainFilter
+   * @returns {boolean}
+   */
+  function matchesDomainHost(articleUrl, domainFilter) {
+    const host = extractUrlHost(articleUrl);
+    if (!host) return false;
+    const target = domainFilter.trim().toLowerCase();
+    return host === target || host.endsWith(`.${target}`);
+  }
+
+  /**
+   * @param {CachedSearchableArticle} article
+   * @param {string} needleRaw
+   * @param {SearchFeedMetadata} [fallbackFeed]
+   * @returns {boolean}
+   */
+  function matchesFeedPredicate(article, needleRaw, fallbackFeed) {
+    const needle = needleRaw.trim().toLowerCase();
+    if (!needle) return false;
+    const feedId = (article.feed_id ?? '').trim().toLowerCase();
+    /**
+     * @param {string} value
+     * @returns {string}
+     */
+    const trimUrlSlash = (value) =>
+      value.length > 1 ? value.replace(/\/+$/, '') : value;
+    const normalizedNeedleUrl = trimUrlSlash(needle);
+    const feedTitle = (article.feed_title ?? fallbackFeed?.title ?? '')
+      .trim()
+      .toLowerCase();
+    const feedUrl = (article.feed_url ?? fallbackFeed?.url ?? '')
+      .trim()
+      .toLowerCase();
+    const feedSiteUrl = (article.feed_site_url ?? fallbackFeed?.site_url ?? '')
+      .trim()
+      .toLowerCase();
+    return (
+      feedId === needle ||
+      feedTitle === needle ||
+      feedUrl === needle ||
+      (Boolean(feedUrl) && trimUrlSlash(feedUrl) === normalizedNeedleUrl) ||
+      feedSiteUrl === needle ||
+      (Boolean(feedSiteUrl) &&
+        trimUrlSlash(feedSiteUrl) === normalizedNeedleUrl) ||
+      feedTitle.includes(needle)
+    );
+  }
+
+  /**
+   * @param {CachedSearchableArticle} article
+   * @param {string} needleRaw
+   * @param {string} resolvedFeedCategory
+   * @returns {boolean}
+   */
+  function matchesCategoryPredicate(article, needleRaw, resolvedFeedCategory) {
+    const needle = normalizeCategoryKeyValue(needleRaw);
+    if (!needle) return false;
+    const feedCatLower = normalizeCategoryKeyValue(resolvedFeedCategory);
+    const itemCatsLower = (article.categories ?? '').toLowerCase();
+    return feedCatLower === needle || itemCatsLower.includes(needle);
+  }
+
+  /**
+   * @param {FtsClauseItem} item
+   * @param {TokenizedArticleFields} fields
+   * @returns {boolean}
+   */
+  function clauseMatchesFields(item, fields) {
+    const phrase = item.words
+      .map((w) => foldSearchDiacritics(w))
+      .filter(Boolean);
+    if (phrase.length === 0) return true;
+    if (item.target === 'title') {
+      return countPhraseOccurrences(fields.title, phrase) > 0;
+    }
+    if (item.target === 'author') {
+      return countPhraseOccurrences(fields.author, phrase) > 0;
+    }
+    if (item.target === 'content') {
+      return (
+        countPhraseOccurrences(fields.summary, phrase) > 0 ||
+        countPhraseOccurrences(fields.content, phrase) > 0
+      );
+    }
+    for (const { key } of SEARCH_FIELD_WEIGHTS) {
+      if (countPhraseOccurrences(fields[key], phrase) > 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * @param {readonly FtsTokenEntry[]} entries
+   * @param {TokenizedArticleFields} fields
+   * @returns {{ matched: boolean, positiveClauses: FtsClauseItem[] }}
+   */
+  function evaluateOfflineFtsClauses(entries, fields) {
+    if (entries.length === 0) {
+      return { matched: true, positiveClauses: [] };
+    }
+
+    for (const entry of entries) {
+      if (
+        entry.kind === 'term' &&
+        entry.negated &&
+        clauseMatchesFields(entry, fields)
+      ) {
+        return { matched: false, positiveClauses: [] };
+      }
+    }
+
+    /** @type {FtsClauseItem[][]} */
+    const orGroups = [];
+    /** @type {FtsClauseItem[]} */
+    const positiveClauses = [];
+    let pendingOr = false;
+
+    for (const entry of entries) {
+      if (entry.kind === 'or') {
+        if (orGroups.length > 0) pendingOr = true;
+        continue;
+      }
+      if (entry.negated) {
+        pendingOr = false;
+        continue;
+      }
+      positiveClauses.push(entry);
+      if (pendingOr && orGroups.length > 0) {
+        orGroups[orGroups.length - 1].push(entry);
+      } else {
+        orGroups.push([entry]);
+      }
+      pendingOr = false;
+    }
+
+    for (const group of orGroups) {
+      if (!group.some((item) => clauseMatchesFields(item, fields))) {
+        return { matched: false, positiveClauses };
+      }
+    }
+
+    return { matched: true, positiveClauses };
+  }
+
+  /**
+   * @param {Pick<CachedSearchableArticle, 'published_at' | 'fetched_at'>} article
+   * @returns {number | null}
+   */
+  function effectivePublicationTimestamp(article) {
+    if (
+      typeof article.published_at === 'number' &&
+      Number.isFinite(article.published_at)
+    ) {
+      return article.published_at;
+    }
+    if (
+      typeof article.fetched_at === 'number' &&
+      Number.isFinite(article.fetched_at)
+    ) {
+      return article.fetched_at;
+    }
+    return null;
+  }
+
+  /**
+   * @param {CachedSearchableArticle} article
+   * @returns {number | null}
+   */
+  function effectiveReadTimestamp(article) {
+    for (const candidate of [
+      article.read_at,
+      article.updated_at,
+      article.fetched_at,
+      article.updatedAt,
+      article.published_at,
+    ]) {
+      if (typeof candidate === 'number' && Number.isFinite(candidate)) {
+        return candidate;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * @param {CachedSearchableArticle} article
+   * @param {number} nowMs
+   * @returns {number}
+   */
+  function computeOfflinePersonalizedRankScore(article, nowMs) {
+    if (
+      typeof article.offline_rank_score === 'number' &&
+      Number.isFinite(article.offline_rank_score)
+    ) {
+      return article.offline_rank_score;
+    }
+    if (
+      typeof article.rank_score === 'number' &&
+      Number.isFinite(article.rank_score)
+    ) {
+      return article.rank_score;
+    }
+    const baseScore =
+      typeof article.combined_score === 'number' &&
+      Number.isFinite(article.combined_score) &&
+      article.combined_score !== 0
+        ? article.combined_score
+        : typeof article.heuristic_score === 'number' &&
+            Number.isFinite(article.heuristic_score)
+          ? article.heuristic_score
+          : 0;
+    const pubTs = effectivePublicationTimestamp(article);
+    if (pubTs === null) {
+      return baseScore;
+    }
+    const ageMs = nowMs - pubTs;
+    const recentBoost =
+      ageMs <= 86_400_000 ? 8 : ageMs <= 3 * 86_400_000 ? 4 : 0;
+    const ageDays = Math.max(0, ageMs / 86_400_000);
+    const decay = Math.min(18, ageDays / 45);
+    return baseScore + recentBoost - decay;
+  }
+
+  /**
+   * @param {TokenizedArticleFields} fields
+   * @param {readonly FtsClauseItem[]} positiveClauses
+   * @param {number} personalizedRank
+   * @returns {number}
+   */
+  function scorePositiveFtsRelevance(
+    fields,
+    positiveClauses,
+    personalizedRank,
+  ) {
+    /** @type {Set<string>} */
+    const seen = new Set();
+    let lexicalScore = 0;
+
+    for (const clause of positiveClauses) {
+      const phrase = clause.words
+        .map((w) => foldSearchDiacritics(w))
+        .filter(Boolean);
+      if (phrase.length === 0) continue;
+      const signature = `${clause.target}:${phrase.join(' ')}`;
+      if (seen.has(signature)) continue;
+      seen.add(signature);
+
+      const candidateWeights =
+        clause.target === 'title'
+          ? SEARCH_FIELD_WEIGHTS.filter((w) => w.key === 'title')
+          : clause.target === 'author'
+            ? SEARCH_FIELD_WEIGHTS.filter((w) => w.key === 'author')
+            : clause.target === 'content'
+              ? SEARCH_FIELD_WEIGHTS.filter(
+                  (w) => w.key === 'summary' || w.key === 'content',
+                )
+              : SEARCH_FIELD_WEIGHTS;
+
+      let matchedAny = false;
+      for (const { key, weight } of candidateWeights) {
+        const count = countPhraseOccurrences(fields[key], phrase);
+        if (count > 0) {
+          matchedAny = true;
+          lexicalScore += (count / (count + 1.2)) * weight;
+        }
+      }
+      if (matchedAny) {
+        lexicalScore += 10;
+      }
+    }
+
+    const clampedRank = Math.max(-25, Math.min(120, personalizedRank));
+    return lexicalScore + 0.05 * clampedRank;
+  }
+
+  /**
+   * @param {CachedSearchableArticle} article
+   * @param {ParsedSearchQuery} parsed
+   * @param {{
+   *   fallbackFeed?: SearchFeedMetadata,
+   *   sort: SearchSort,
+   *   nowMs: number,
+   *   constrainToVisibleStream: boolean
+   * }} options
+   * @returns {{ matched: boolean, score: number, sortTimestamp: number }}
+   */
+  function evaluateSingleArticleMatch(article, parsed, options) {
+    const { filters } = parsed;
+    const { fallbackFeed, sort, nowMs, constrainToVisibleStream } = options;
+
+    const isRead = Boolean(article.read);
+    const isSaved = Boolean(article.saved);
+    const isHidden = Boolean(article.hidden);
+    const isRejected = Boolean(article.rejected || article.thumbs_down);
+    const isPureHideOnOpenRead =
+      isRead &&
+      article.cleared_at == null &&
+      (Boolean(article.hide_on_open || article.hidden_by_open) ||
+        article.hide_reason === 'hide_on_open') &&
+      article.hide_reason !== 'manual_hide' &&
+      article.hide_reason !== 'preference_model' &&
+      article.hide_reason !== 'rejected' &&
+      !isRejected;
+
+    if (article.cleared_at != null && !isSaved) {
+      return { matched: false, score: 0, sortTimestamp: 0 };
+    }
+
+    const rawEnabled = article.feed_enabled ?? fallbackFeed?.enabled;
+    const isFeedEnabled = rawEnabled !== false && rawEnabled !== 0;
+
+    if (constrainToVisibleStream) {
+      if (
+        !filters.feed &&
+        !filters.saved &&
+        !filters.hidden &&
+        !filters.rejected &&
+        !isFeedEnabled
+      ) {
+        return { matched: false, score: 0, sortTimestamp: 0 };
+      }
+
+      if (filters.excludeHidden) {
+        if (isHidden || (!filters.rejected && !filters.saved && isRejected)) {
+          return { matched: false, score: 0, sortTimestamp: 0 };
+        }
+      } else if (!filters.hidden && !filters.rejected && !filters.saved) {
+        if ((isHidden && !isPureHideOnOpenRead) || isRejected) {
+          return { matched: false, score: 0, sortTimestamp: 0 };
+        }
+      }
+    } else if (filters.excludeHidden && isHidden) {
+      return { matched: false, score: 0, sortTimestamp: 0 };
+    }
+
+    if (filters.unread && isRead) {
+      return { matched: false, score: 0, sortTimestamp: 0 };
+    }
+    if (filters.read && !isRead) {
+      return { matched: false, score: 0, sortTimestamp: 0 };
+    }
+    if (filters.saved && !isSaved) {
+      return { matched: false, score: 0, sortTimestamp: 0 };
+    }
+    if (filters.hidden && !isHidden) {
+      return { matched: false, score: 0, sortTimestamp: 0 };
+    }
+    if (filters.rejected && !isRejected) {
+      return { matched: false, score: 0, sortTimestamp: 0 };
+    }
+
+    if (
+      filters.feed &&
+      !matchesFeedPredicate(article, filters.feed, fallbackFeed)
+    ) {
+      return { matched: false, score: 0, sortTimestamp: 0 };
+    }
+    if (
+      filters.excludeFeeds?.some((f) =>
+        matchesFeedPredicate(article, f, fallbackFeed),
+      )
+    ) {
+      return { matched: false, score: 0, sortTimestamp: 0 };
+    }
+
+    const resolvedFeedTitle = (
+      article.feed_title ??
+      fallbackFeed?.title ??
+      ''
+    ).trim();
+    const resolvedFeedCategory = normalizeCategoryValue(
+      article.feed_category ?? fallbackFeed?.category ?? '',
+    );
+
+    if (
+      filters.category &&
+      !matchesCategoryPredicate(article, filters.category, resolvedFeedCategory)
+    ) {
+      return { matched: false, score: 0, sortTimestamp: 0 };
+    }
+    if (
+      filters.excludeCategories?.some((c) =>
+        matchesCategoryPredicate(article, c, resolvedFeedCategory),
+      )
+    ) {
+      return { matched: false, score: 0, sortTimestamp: 0 };
+    }
+
+    const pubTimestamp = effectivePublicationTimestamp(article);
+    if (filters.before !== undefined) {
+      if (pubTimestamp === null || !(pubTimestamp < filters.before)) {
+        return { matched: false, score: 0, sortTimestamp: 0 };
+      }
+    }
+    if (filters.after !== undefined) {
+      if (pubTimestamp === null || !(pubTimestamp >= filters.after)) {
+        return { matched: false, score: 0, sortTimestamp: 0 };
+      }
+    }
+
+    const lowerUrl = (article.url || '').toLowerCase();
+    if (
+      filters.url?.some((sub) => !lowerUrl.includes(sub.trim().toLowerCase()))
+    ) {
+      return { matched: false, score: 0, sortTimestamp: 0 };
+    }
+    if (
+      filters.excludeUrl?.some((sub) =>
+        lowerUrl.includes(sub.trim().toLowerCase()),
+      )
+    ) {
+      return { matched: false, score: 0, sortTimestamp: 0 };
+    }
+
+    if (
+      filters.domain?.some((dom) => !matchesDomainHost(article.url || '', dom))
+    ) {
+      return { matched: false, score: 0, sortTimestamp: 0 };
+    }
+    if (
+      filters.excludeDomain?.some((dom) =>
+        matchesDomainHost(article.url || '', dom),
+      )
+    ) {
+      return { matched: false, score: 0, sortTimestamp: 0 };
+    }
+
+    const entries = parsed.ftsEntries ?? [];
+    let score = 0;
+
+    if (entries.length > 0) {
+      /** @type {TokenizedArticleFields} */
+      const fields = {
+        title: tokenizeNormalizedWords(stripSearchHtml(article.title)),
+        author: tokenizeNormalizedWords(stripSearchHtml(article.author)),
+        summary: tokenizeNormalizedWords(stripSearchHtml(article.summary)),
+        content: tokenizeNormalizedWords(stripSearchHtml(article.content)),
+        feedTitle: tokenizeNormalizedWords(stripSearchHtml(resolvedFeedTitle)),
+        category: tokenizeNormalizedWords(
+          stripSearchHtml(
+            `${resolvedFeedCategory} ${article.categories ?? ''}`,
+          ),
+        ),
+      };
+      const evaluated = evaluateOfflineFtsClauses(entries, fields);
+      if (!evaluated.matched) {
+        return { matched: false, score: 0, sortTimestamp: 0 };
+      }
+      if (sort === 'relevance') {
+        const personalized = computeOfflinePersonalizedRankScore(
+          article,
+          nowMs,
+        );
+        score =
+          evaluated.positiveClauses.length > 0
+            ? scorePositiveFtsRelevance(
+                fields,
+                evaluated.positiveClauses,
+                personalized,
+              )
+            : personalized;
+      }
+    } else if (sort === 'relevance') {
+      score = computeOfflinePersonalizedRankScore(article, nowMs);
+    }
+
+    const isReadOrder = Boolean(filters.read && !filters.unread);
+    const sortTimestamp = isReadOrder
+      ? (effectiveReadTimestamp(article) ?? 0)
+      : (pubTimestamp ?? 0);
+
+    return { matched: true, score, sortTimestamp };
+  }
+
+  /**
+   * @template {CachedSearchableArticle} T
+   * @param {readonly T[]} articles
+   * @param {{
+   *   query?: string,
+   *   sort?: SearchSort,
+   *   feeds?: readonly SearchFeedMetadata[],
+   *   now?: number,
+   *   constrainToVisibleStream?: boolean,
+   *   preserveRankTieBreakWhenUnqueried?: boolean
+   * }} [options]
+   * @returns {{ parsed: ParsedSearchQuery, sort: SearchSort, total: number, articles: T[] }}
+   */
+  function searchOfflineCachedArticles(articles, options = {}) {
+    const nowMs = options.now ?? Date.now();
+    const rawQuery = options.query ?? '';
+    const constrainToVisibleStream = options.constrainToVisibleStream !== false;
+    const parsed = parseOfflineSearchQuery(rawQuery, { now: nowMs });
+    const hasCriteria = Boolean(
+      parsed.text || hasSearchFilters(parsed.filters),
+    );
+    const sort = resolveOfflineSearchSort(parsed, options.sort);
+
+    /** @type {Map<string, SearchFeedMetadata>} */
+    const feedMap = new Map();
+    for (const feed of options.feeds ?? []) {
+      if (feed?.id) {
+        feedMap.set(feed.id, feed);
+      }
+    }
+
+    /** @type {Array<{ article: T, score: number, timestamp: number }>} */
+    const matched = [];
+    for (const article of articles) {
+      const fallbackFeed = article.feed_id
+        ? feedMap.get(article.feed_id)
+        : undefined;
+      const evaluation = evaluateSingleArticleMatch(article, parsed, {
+        fallbackFeed,
+        sort,
+        nowMs,
+        constrainToVisibleStream,
+      });
+      if (!evaluation.matched) continue;
+      matched.push({
+        article,
+        score: evaluation.score,
+        timestamp: evaluation.sortTimestamp,
+      });
+    }
+
+    const preserveRankTieBreak =
+      Boolean(options.preserveRankTieBreakWhenUnqueried) && !hasCriteria;
+
+    matched.sort((left, right) => {
+      if (sort === 'relevance' && right.score !== left.score) {
+        return right.score - left.score;
+      }
+      if (right.timestamp !== left.timestamp) {
+        return right.timestamp - left.timestamp;
+      }
+      if (
+        preserveRankTieBreak &&
+        left.timestamp === 0 &&
+        right.timestamp === 0
+      ) {
+        const rankDiff =
+          (right.article.offline_rank_score ?? -Infinity) -
+          (left.article.offline_rank_score ?? -Infinity);
+        if (rankDiff !== 0) return rankDiff;
+      }
+      return right.article.id.localeCompare(left.article.id);
+    });
+
+    return {
+      parsed,
+      sort,
+      total: matched.length,
+      articles: matched.map((entry) => entry.article),
+    };
+  }
+
+  /**
+   * @param {OfflineHideReason} reason
+   * @param {RecoveryReasonFilter} filter
+   * @returns {boolean}
+   */
+  function matchesActiveRecoveryReason(reason, filter) {
+    if (filter === 'all') return true;
+    if (filter === 'actionable') return reason !== 'hide_on_open';
+    return reason === filter;
+  }
+
+  /**
+   * @param {RecoveryArticle} article
+   * @returns {OfflineHideReason}
+   */
+  function effectiveRecoveryHideReason(article) {
+    return (
+      resolveOfflineHideReason({
+        hidden: article.hidden || true,
+        rejected: article.rejected,
+        thumbs_down: article.thumbsDown,
+        hide_reason: article.hideReason,
+      }) ?? 'manual_hide'
+    );
+  }
+
+  /**
+   * @param {OfflineHideReason} reason
+   * @returns {string}
+   */
+  function recoveryReasonLabel(reason) {
+    if (reason === 'preference_model') return 'Auto-hidden';
+    if (reason === 'rejected') return 'Rejected';
+    if (reason === 'hide_on_open') return 'Hidden on open';
+    return 'Manual';
+  }
+
+  /**
+   * @param {number | null | undefined} timestamp
+   * @returns {string}
+   */
+  function formatRelativeRecoveryTime(timestamp) {
+    if (typeof timestamp !== 'number' || !Number.isFinite(timestamp)) {
+      return '';
+    }
+    const diffMs = Math.max(0, Date.now() - timestamp);
+    const days = Math.floor(diffMs / 86_400_000);
+    if (days <= 0) return 'Today';
+    if (days === 1) return 'Yesterday';
+    return `${days} days ago`;
+  }
+
+  /**
+   * @param {RecoveryArticle} left
+   * @param {RecoveryArticle} right
+   * @returns {number}
+   */
+  function compareRecoveryOrder(left, right) {
+    const leftTime = left.stateChangedAt ?? 0;
+    const rightTime = right.stateChangedAt ?? 0;
+    if (rightTime !== leftTime) return rightTime - leftTime;
+    return right.id.localeCompare(left.id);
+  }
+
+  /**
+   * @param {URLSearchParams} searchParams
+   * @returns {{
+   *   reason: RecoveryReasonFilter,
+   *   kind: 'hidden' | null,
+   *   feedId: string,
+   *   searchInput: string,
+   *   appliedQuery: string
+   * }}
+   */
+  function parseRecoveryUrlFiltersWithKind(searchParams) {
+    const rawReason = (searchParams.get('reason') || '').trim().toLowerCase();
+    const matchedReason = RECOVERY_REASON_OPTIONS.find(
+      (option) => option.value === rawReason,
+    );
+    /** @type {RecoveryReasonFilter} */
+    let reason = matchedReason ? matchedReason.value : 'actionable';
+    /** @type {'hidden' | null} */
+    let kind = null;
+    if (!matchedReason) {
+      const rawKind = (searchParams.get('kind') || '').trim().toLowerCase();
+      if (rawKind === 'hidden') {
+        kind = 'hidden';
+        reason = 'all';
+      } else if (rawKind === 'rejected') {
+        reason = 'rejected';
+      } else if (rawKind === 'all') {
+        reason = 'all';
+      }
+    }
+    const feedId = (searchParams.get('feedId') || '').trim();
+    const rawQuery = searchParams.get('q');
+    return {
+      reason,
+      kind,
+      feedId,
+      searchInput: rawQuery ?? '',
+      appliedQuery: (rawQuery ?? '').trim(),
+    };
+  }
+
+  /**
+   * @param {{
+   *   reason: RecoveryReasonFilter,
+   *   kind: 'hidden' | null,
+   *   feedId: string,
+   *   appliedQuery: string
+   * }} filters
+   * @returns {string}
+   */
+  function buildRecoveryUrlSearch(filters) {
+    const params = new URLSearchParams();
+    if (filters.kind === 'hidden') {
+      params.set('kind', 'hidden');
+    } else if (filters.reason !== 'actionable') {
+      params.set('reason', filters.reason);
+    }
+    if (filters.feedId) {
+      params.set('feedId', filters.feedId);
+    }
+    if (filters.appliedQuery.trim()) {
+      params.set('q', filters.appliedQuery.trim());
+    }
+    const qs = params.toString();
+    return qs ? `?${qs}` : '';
+  }
+
+  /**
+   * @param {RecoveryArticle} article
+   * @returns {CachedSearchableArticle}
+   */
+  function toRecoverySearchableArticle(article) {
+    const cached = article.cached;
+    const rawFeedTitle =
+      cached?.feed_title !== undefined
+        ? cached.feed_title
+        : article.feedTitle && article.feedTitle !== 'Unknown source'
+          ? article.feedTitle
+          : null;
+    return {
+      id: article.id,
+      url: article.url,
+      title: article.title,
+      author: cached?.author ?? null,
+      summary: cached?.summary ?? null,
+      content: cached?.content ?? null,
+      categories: cached?.categories ?? null,
+      published_at: cached?.published_at ?? null,
+      fetched_at: cached?.fetched_at ?? null,
+      feed_id: article.feedId ?? cached?.feed_id ?? null,
+      feed_title: rawFeedTitle,
+      feed_url: cached?.feed_url ?? null,
+      feed_site_url: cached?.feed_site_url ?? null,
+      feed_category: cached?.feed_category ?? null,
+      feed_enabled: cached?.feed_enabled ?? null,
+      cleared_at: cached?.cleared_at ?? null,
+      read: article.read,
+      saved: article.saved,
+      hidden: article.hidden,
+      thumbs_up: article.thumbsUp ?? cached?.thumbs_up ?? false,
+      thumbs_down: article.thumbsDown,
+      rejected: article.rejected,
+    };
+  }
+
+  /**
+   * @param {CachedArticle[]} cached
+   * @param {{
+   *   reason: RecoveryReasonFilter,
+   *   feedId: string,
+   *   appliedQuery: string
+   * }} filters
+   * @param {RecoveryFeedOption[]} previousFeeds
+   * @param {readonly SearchFeedMetadata[]} feedMetadata
+   * @returns {{
+   *   articles: Array<RecoveryArticle & { cached: CachedArticle }>,
+   *   reasonCounts: RecoveryReasonCounts,
+   *   feeds: RecoveryFeedOption[],
+   *   errorMessage?: string
+   * }}
+   */
+  function projectOfflineRecoveryArticles(
+    cached,
+    filters,
+    previousFeeds,
+    feedMetadata,
+  ) {
+    /** @type {Map<string, SearchFeedMetadata>} */
+    const feedMetaById = new Map();
+    for (const feed of feedMetadata) {
+      if (feed?.id) feedMetaById.set(feed.id, feed);
+    }
+
+    /** @type {Map<string, RecoveryFeedOption>} */
+    const previousFeedById = new Map();
+    for (const feed of previousFeeds) {
+      if (feed?.id) previousFeedById.set(feed.id, feed);
+    }
+
+    /** @type {RecoveryReasonCounts} */
+    const emptyCounts = {
+      actionable: 0,
+      all: 0,
+      preference_model: 0,
+      manual_hide: 0,
+      rejected: 0,
+      hide_on_open: 0,
+    };
+
+    const hiddenOrRejected = cached.filter(
+      (item) =>
+        item.cleared_at == null &&
+        Boolean(item.hidden || item.thumbs_down || item.rejected),
+    );
+
+    /** @type {Array<RecoveryArticle & { cached: CachedArticle }>} */
+    const mapped = hiddenOrRejected
+      .map((item) => {
+        const rejected = Boolean(item.thumbs_down || item.rejected);
+        /** @type {OfflineHideReason} */
+        const hideReason =
+          resolveOfflineHideReason(item) ??
+          (rejected ? 'rejected' : 'manual_hide');
+        const feedMeta = item.feed_id
+          ? feedMetaById.get(item.feed_id)
+          : undefined;
+        return {
+          id: item.id,
+          title: item.title,
+          url: item.url,
+          feedId: item.feed_id ?? undefined,
+          feedTitle: item.feed_title || feedMeta?.title || 'Unknown source',
+          read: Boolean(item.read),
+          saved: Boolean(item.saved),
+          hidden: Boolean(item.hidden),
+          rejected,
+          thumbsDown: Boolean(item.thumbs_down),
+          thumbsUp: Boolean(item.thumbs_up),
+          hideReason,
+          stateChangedAt:
+            item.state_changed_at ??
+            item.updatedAt ??
+            item.fetched_at ??
+            item.published_at ??
+            null,
+          cached: item,
+        };
+      })
+      .sort(compareRecoveryOrder);
+
+    /**
+     * @param {string} feedId
+     * @param {RecoveryArticle} [article]
+     * @param {RecoveryFeedOption} [prior]
+     * @returns {boolean}
+     */
+    const resolveFeedEnabled = (feedId, article, prior) => {
+      if (article?.cached?.feed_enabled != null) {
+        return (
+          article.cached.feed_enabled !== false &&
+          article.cached.feed_enabled !== 0
+        );
+      }
+      if (prior) return prior.enabled;
+      const meta = feedMetaById.get(feedId);
+      if (meta?.enabled != null) {
+        return meta.enabled !== false && meta.enabled !== 0;
+      }
+      return true;
+    };
+
+    /**
+     * @returns {RecoveryFeedOption[]}
+     */
+    const buildSelectedOnlyFeeds = () => {
+      if (!filters.feedId) return [];
+      const anyFromSelected = mapped.find((a) => a.feedId === filters.feedId);
+      const prior = previousFeedById.get(filters.feedId);
+      const meta = feedMetaById.get(filters.feedId);
+      return [
+        {
+          id: filters.feedId,
+          title:
+            anyFromSelected?.feedTitle ||
+            prior?.title ||
+            meta?.title ||
+            'Selected feed',
+          enabled: resolveFeedEnabled(filters.feedId, anyFromSelected, prior),
+          count: 0,
+        },
+      ];
+    };
+
+    let queryMatched = mapped;
+    const trimmedQuery = filters.appliedQuery.trim();
+    if (trimmedQuery) {
+      try {
+        const searchable = mapped.map(toRecoverySearchableArticle);
+        const searchResult = searchOfflineCachedArticles(searchable, {
+          query: trimmedQuery,
+          sort: 'recent',
+          feeds: feedMetadata,
+          constrainToVisibleStream: false,
+        });
+        const matchedIds = new Set(
+          searchResult.articles.map((item) => item.id),
+        );
+        queryMatched = mapped.filter((article) => matchedIds.has(article.id));
+      } catch (error) {
+        if (error instanceof OfflineSearchQueryError) {
+          if (error.message === EMPTY_SEARCH_QUERY_MESSAGE) {
+            return {
+              articles: [],
+              reasonCounts: { ...emptyCounts },
+              feeds: buildSelectedOnlyFeeds(),
+            };
+          }
+          return {
+            articles: [],
+            reasonCounts: { ...emptyCounts },
+            feeds: buildSelectedOnlyFeeds(),
+            errorMessage: error.message,
+          };
+        }
+        throw error;
+      }
+    }
+
+    /** @type {Record<string, RecoveryFeedOption>} */
+    const feedMap = Object.create(null);
+    for (const article of queryMatched) {
+      const id = article.feedId || '';
+      if (!id) continue;
+      const prior = previousFeedById.get(id);
+      const enabled = resolveFeedEnabled(id, article, prior);
+      const entry =
+        feedMap[id] ||
+        (feedMap[id] = {
+          id,
+          title: article.feedTitle || 'Unknown source',
+          enabled,
+          count: 0,
+        });
+      if (
+        matchesActiveRecoveryReason(
+          effectiveRecoveryHideReason(article),
+          filters.reason,
+        )
+      ) {
+        entry.count += 1;
+      }
+    }
+
+    if (filters.feedId && !feedMap[filters.feedId]) {
+      const fallback = buildSelectedOnlyFeeds()[0];
+      if (fallback) {
+        feedMap[filters.feedId] = fallback;
+      }
+    }
+
+    const feeds = Object.values(feedMap).sort(
+      (a, b) =>
+        a.title.toLowerCase().localeCompare(b.title.toLowerCase()) ||
+        a.id.localeCompare(b.id),
+    );
+
+    const feedAndQueryMatched = filters.feedId
+      ? queryMatched.filter((article) => article.feedId === filters.feedId)
+      : queryMatched;
+
+    /** @type {RecoveryReasonCounts} */
+    const reasonCounts = { ...emptyCounts };
+    for (const item of feedAndQueryMatched) {
+      const reason = effectiveRecoveryHideReason(item);
+      reasonCounts[reason] += 1;
+      reasonCounts.all += 1;
+      if (reason !== 'hide_on_open') reasonCounts.actionable += 1;
+    }
+
+    const filteredArticles = feedAndQueryMatched.filter((item) =>
+      matchesActiveRecoveryReason(
+        effectiveRecoveryHideReason(item),
+        filters.reason,
+      ),
+    );
+
+    return {
+      articles: filteredArticles,
+      reasonCounts,
+      feeds,
+    };
+  }
+
   /**
    * @param {CachedDigest[]} digests
+   * @param {CachedArticle[]} ownArticles
+   * @param {IDBDatabase} database
+   * @param {string | null} scope
+   * @param {() => void} rerender
    */
-  function renderDigest(digests) {
+  function renderDigest(digests, ownArticles, database, scope, rerender) {
     const sorted = [...digests].sort(
       (left, right) =>
         Number(isAuthoritativeDigestEntry(right)) -
@@ -2657,7 +4941,7 @@
     const rawPayload = matched?.payload;
     const digest =
       rawPayload && typeof rawPayload === 'object' && !Array.isArray(rawPayload)
-        ? rawPayload
+        ? /** @type {Record<string, unknown>} */ (rawPayload)
         : null;
     if (!digest) {
       if (status) {
@@ -2667,11 +4951,30 @@
       return;
     }
     if (!results) return;
+
+    const guard = createFocusGuard(results);
+    const active = guard.hadFocus ? document.activeElement : null;
+    const previousCards = guard.hadFocus
+      ? Array.from(results.querySelectorAll('article'))
+      : [];
+    const focusedCard = active
+      ? previousCards.find((card) => isNodeWithin(card, active)) || null
+      : null;
+    const focusedArticleId = focusedCard
+      ? focusedCard.getAttribute('data-article-id')
+      : null;
+    const focusedSection = focusedCard
+      ? focusedCard.getAttribute('data-digest-section')
+      : null;
+    const focusedAction = active ? findActionName(active, results) : null;
+
+    results.replaceChildren();
+
     const briefing =
       digest.briefing &&
       typeof digest.briefing === 'object' &&
       !Array.isArray(digest.briefing)
-        ? digest.briefing
+        ? /** @type {Record<string, unknown>} */ (digest.briefing)
         : null;
     const headlineText =
       (typeof briefing?.headline === 'string' && briefing.headline) ||
@@ -2680,44 +4983,422 @@
     if (heading) {
       heading.textContent = headlineText;
     }
+
     const summary = document.createElement('p');
     summary.textContent =
       (typeof briefing?.summary === 'string' && briefing.summary) ||
       (typeof digest.summary === 'string' && digest.summary) ||
       '';
     results.append(summary);
-    const stories = document.createElement('ul');
-    const topStories = Array.isArray(digest.topStories)
-      ? digest.topStories
+
+    /**
+     * @param {Record<string, unknown>} rawArticle
+     * @param {string | null} fallbackTitle
+     * @param {string | null} fallbackSummary
+     * @returns {CachedArticle | null}
+     */
+    const resolveDigestCachedArticle = (
+      rawArticle,
+      fallbackTitle,
+      fallbackSummary,
+    ) => {
+      const id =
+        typeof rawArticle.id === 'string' && rawArticle.id.trim()
+          ? rawArticle.id.trim()
+          : typeof rawArticle.articleId === 'string' &&
+              rawArticle.articleId.trim()
+            ? rawArticle.articleId.trim()
+            : '';
+      if (!id) return null;
+      const existing = ownArticles.find((item) => item.id === id);
+      if (existing) {
+        if (!existing.title && fallbackTitle) existing.title = fallbackTitle;
+        if (!existing.summary && fallbackSummary) {
+          existing.summary = fallbackSummary;
+        }
+        return existing;
+      }
+      const now = Date.now();
+      const resolvedScope = scope || '';
+      /** @type {CachedArticle} */
+      const synthesized = {
+        key: `${resolvedScope}\u0000${id}`,
+        scope: resolvedScope,
+        cacheVersion,
+        cachedAt: now,
+        updatedAt: now,
+        id,
+        url:
+          typeof rawArticle.url === 'string' && rawArticle.url
+            ? rawArticle.url
+            : '/articles/' + encodeURIComponent(id),
+        title:
+          (typeof rawArticle.title === 'string' && rawArticle.title) ||
+          fallbackTitle ||
+          'Untitled story',
+        author:
+          typeof rawArticle.author === 'string' ? rawArticle.author : null,
+        summary:
+          (typeof rawArticle.summary === 'string' && rawArticle.summary) ||
+          fallbackSummary ||
+          null,
+        content:
+          typeof rawArticle.content === 'string' ? rawArticle.content : null,
+        published_at:
+          typeof rawArticle.published_at === 'number'
+            ? rawArticle.published_at
+            : null,
+        fetched_at:
+          typeof rawArticle.fetched_at === 'number'
+            ? rawArticle.fetched_at
+            : null,
+        feed_id:
+          typeof rawArticle.feed_id === 'string' ? rawArticle.feed_id : null,
+        feed_title:
+          typeof rawArticle.feed_title === 'string'
+            ? rawArticle.feed_title
+            : null,
+        read: Boolean(rawArticle.read),
+        saved: Boolean(rawArticle.saved),
+        hidden: Boolean(rawArticle.hidden),
+        thumbs_up: Boolean(rawArticle.thumbs_up),
+        thumbs_down: Boolean(rawArticle.thumbs_down),
+        rejected: Boolean(rawArticle.rejected || rawArticle.thumbs_down),
+      };
+      if (scope) {
+        ownArticles.push(synthesized);
+      }
+      return synthesized;
+    };
+
+    /**
+     * @param {CachedArticle} record
+     * @param {string | null} reasonText
+     * @param {string | null} uncertaintyText
+     * @param {string} sectionKey
+     * @returns {HTMLLIElement}
+     */
+    const createDigestStoryItem = (
+      record,
+      reasonText,
+      uncertaintyText,
+      sectionKey,
+    ) => {
+      const li = document.createElement('li');
+      const card = document.createElement('article');
+      card.setAttribute('data-article-id', record.id);
+      card.setAttribute('data-digest-section', sectionKey);
+
+      const titleEl = document.createElement('h3');
+      titleEl.append(makeArticleLink(record));
+      card.append(titleEl);
+
+      /** @type {string[]} */
+      const metaParts = [];
+      if (record.feed_title) metaParts.push(record.feed_title);
+      if (record.saved) metaParts.push('Saved');
+      if (record.read) metaParts.push('Read');
+      if (record.rejected || record.thumbs_down) metaParts.push('Rejected');
+      else if (
+        record.hidden &&
+        resolveOfflineHideReason(record) !== 'hide_on_open'
+      ) {
+        metaParts.push('Hidden');
+      }
+      if (metaParts.length > 0) {
+        const meta = document.createElement('p');
+        meta.className = 'feed';
+        meta.textContent = metaParts.join(' · ');
+        card.append(meta);
+      }
+
+      if (reasonText) {
+        const reasonEl = document.createElement('p');
+        reasonEl.className = 'story-reason';
+        reasonEl.textContent = reasonText;
+        card.append(reasonEl);
+      } else if (record.summary) {
+        const excerpt = document.createElement('p');
+        excerpt.textContent = readableText(record.summary).slice(0, 240);
+        card.append(excerpt);
+      }
+
+      if (uncertaintyText) {
+        const uncEl = document.createElement('p');
+        uncEl.className = 'feed';
+        uncEl.textContent = uncertaintyText;
+        card.append(uncEl);
+      }
+
+      card.append(createActionBar(database, scope, record, rerender));
+      li.append(card);
+      return li;
+    };
+
+    /**
+     * @param {string} sectionTitle
+     * @param {string} sectionKey
+     * @param {unknown[]} rawItems
+     */
+    const appendStorySection = (sectionTitle, sectionKey, rawItems) => {
+      /** @type {HTMLLIElement[]} */
+      const storyElements = [];
+      for (const rawItem of rawItems) {
+        if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) {
+          continue;
+        }
+        const itemObj = /** @type {Record<string, unknown>} */ (rawItem);
+        const nestedArticle =
+          itemObj.article &&
+          typeof itemObj.article === 'object' &&
+          !Array.isArray(itemObj.article)
+            ? /** @type {Record<string, unknown>} */ (itemObj.article)
+            : itemObj;
+        const fallbackTitle =
+          typeof itemObj.title === 'string' ? itemObj.title : null;
+        const fallbackSummary =
+          typeof itemObj.summary === 'string' ? itemObj.summary : null;
+        const record = resolveDigestCachedArticle(
+          nestedArticle,
+          fallbackTitle,
+          fallbackSummary,
+        );
+        if (!record) continue;
+        const reasonText =
+          typeof itemObj.reason === 'string' && itemObj.reason.trim()
+            ? itemObj.reason.trim()
+            : fallbackSummary;
+        const uncertaintyText =
+          typeof itemObj.uncertainty === 'string' && itemObj.uncertainty.trim()
+            ? itemObj.uncertainty.trim()
+            : null;
+        storyElements.push(
+          createDigestStoryItem(
+            record,
+            reasonText,
+            uncertaintyText,
+            sectionKey,
+          ),
+        );
+      }
+      if (storyElements.length === 0) return;
+
+      const section = document.createElement('section');
+      section.className = 'digest-section';
+      section.setAttribute('data-digest-section', sectionKey);
+      const h2 = document.createElement('h2');
+      h2.textContent = sectionTitle;
+      const list = document.createElement('ul');
+      list.className = 'digest-stories';
+      for (const el of storyElements) {
+        list.append(el);
+      }
+      section.append(h2, list);
+      results.append(section);
+    };
+
+    const rawTakeaways = Array.isArray(briefing?.takeaways)
+      ? briefing.takeaways
+      : Array.isArray(digest.takeaways)
+        ? digest.takeaways
+        : [];
+    const takeaways = rawTakeaways.filter(
+      /** @returns {item is string} */
+      (item) => typeof item === 'string' && item.trim().length > 0,
+    );
+    if (takeaways.length > 0) {
+      const takeawaySection = document.createElement('section');
+      takeawaySection.className = 'digest-section';
+      takeawaySection.setAttribute('data-digest-section', 'takeaways');
+      const h2 = document.createElement('h2');
+      h2.textContent = 'Key takeaways';
+      const ul = document.createElement('ul');
+      for (const point of takeaways) {
+        const li = document.createElement('li');
+        li.textContent = point.trim();
+        ul.append(li);
+      }
+      takeawaySection.append(h2, ul);
+      results.append(takeawaySection);
+    }
+
+    const rawUncertainty = Array.isArray(briefing?.uncertainty)
+      ? briefing.uncertainty
       : [];
-    for (const item of topStories) {
-      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
-      const storyArticle = item.article;
+    const uncertaintyNotes = rawUncertainty.filter(
+      /** @returns {item is string} */
+      (item) => typeof item === 'string' && item.trim().length > 0,
+    );
+    if (uncertaintyNotes.length > 0) {
+      const uncertaintySection = document.createElement('section');
+      uncertaintySection.className = 'digest-section';
+      uncertaintySection.setAttribute('data-digest-section', 'uncertainty');
+      const h2 = document.createElement('h2');
+      h2.textContent = 'Coverage notes';
+      const ul = document.createElement('ul');
+      for (const note of uncertaintyNotes) {
+        const li = document.createElement('li');
+        li.textContent = note.trim();
+        ul.append(li);
+      }
+      uncertaintySection.append(h2, ul);
+      results.append(uncertaintySection);
+    }
+
+    const topSignal = Array.isArray(briefing?.topSignal)
+      ? briefing.topSignal
+      : Array.isArray(digest.topStories)
+        ? digest.topStories
+        : [];
+    appendStorySection('Top signal', 'top-signal', topSignal);
+
+    const worthYourTime = Array.isArray(briefing?.worthYourTime)
+      ? briefing.worthYourTime
+      : Array.isArray(digest.missedStories)
+        ? digest.missedStories
+        : [];
+    appendStorySection('Worth your time', 'worth-your-time', worthYourTime);
+
+    const whatChanged = Array.isArray(briefing?.whatChanged)
+      ? briefing.whatChanged
+      : [];
+    appendStorySection('What changed', 'what-changed', whatChanged);
+
+    const legacySections = Array.isArray(briefing?.sections)
+      ? briefing.sections
+      : [];
+    for (let index = 0; index < legacySections.length; index += 1) {
+      const sec = legacySections[index];
+      if (!sec || typeof sec !== 'object' || Array.isArray(sec)) continue;
+      const secObj = /** @type {Record<string, unknown>} */ (sec);
+      const secTitle =
+        typeof secObj.title === 'string' && secObj.title.trim()
+          ? secObj.title.trim()
+          : `Section ${index + 1}`;
+      const secItems = Array.isArray(secObj.items) ? secObj.items : [];
+      appendStorySection(secTitle, `section-${index}`, secItems);
+    }
+
+    const rawThemes = Array.isArray(digest.themes) ? digest.themes : [];
+    /** @type {HTMLDivElement[]} */
+    const themeCards = [];
+    for (let tIndex = 0; tIndex < rawThemes.length; tIndex += 1) {
+      const rawTheme = rawThemes[tIndex];
       if (
-        !storyArticle ||
-        typeof storyArticle !== 'object' ||
-        Array.isArray(storyArticle) ||
-        typeof storyArticle.id !== 'string' ||
-        !storyArticle.id
+        !rawTheme ||
+        typeof rawTheme !== 'object' ||
+        Array.isArray(rawTheme)
       ) {
         continue;
       }
-      const story = document.createElement('li');
-      story.append(
-        makeArticleLink({
-          id: storyArticle.id,
-          title:
-            typeof storyArticle.title === 'string' ? storyArticle.title : null,
-        }),
-      );
-      stories.append(story);
+      const themeObj = /** @type {Record<string, unknown>} */ (rawTheme);
+      const themeName =
+        typeof themeObj.name === 'string' && themeObj.name.trim()
+          ? themeObj.name.trim()
+          : '';
+      const themeSummary =
+        typeof themeObj.summary === 'string' && themeObj.summary.trim()
+          ? themeObj.summary.trim()
+          : '';
+      const rawThemeArticles = Array.isArray(themeObj.articles)
+        ? themeObj.articles
+        : [];
+      /** @type {HTMLLIElement[]} */
+      const themeStoryItems = [];
+      for (const rawArt of rawThemeArticles) {
+        if (!rawArt || typeof rawArt !== 'object' || Array.isArray(rawArt)) {
+          continue;
+        }
+        const record = resolveDigestCachedArticle(
+          /** @type {Record<string, unknown>} */ (rawArt),
+          null,
+          null,
+        );
+        if (!record) continue;
+        themeStoryItems.push(
+          createDigestStoryItem(record, null, null, `theme-${tIndex}`),
+        );
+      }
+      if (!themeName && !themeSummary && themeStoryItems.length === 0) continue;
+
+      const themeDiv = document.createElement('div');
+      themeDiv.className = 'theme-card';
+      if (themeName) {
+        const h3 = document.createElement('h3');
+        h3.textContent = themeName;
+        themeDiv.append(h3);
+      }
+      if (themeSummary) {
+        const p = document.createElement('p');
+        p.textContent = themeSummary;
+        themeDiv.append(p);
+      }
+      if (themeStoryItems.length > 0) {
+        const ul = document.createElement('ul');
+        ul.className = 'digest-stories';
+        for (const li of themeStoryItems) {
+          ul.append(li);
+        }
+        themeDiv.append(ul);
+      }
+      themeCards.push(themeDiv);
     }
-    results.append(stories);
+    if (themeCards.length > 0) {
+      const themesSection = document.createElement('section');
+      themesSection.className = 'digest-section';
+      themesSection.setAttribute('data-digest-section', 'themes');
+      const h2 = document.createElement('h2');
+      h2.textContent = 'Themes';
+      themesSection.append(h2, ...themeCards);
+      results.append(themesSection);
+    }
+
+    const rawAllArticles = Array.isArray(digest.allArticles)
+      ? digest.allArticles
+      : [];
+    appendStorySection('All included', 'all-articles', rawAllArticles);
+
+    if (guard.shouldRestore()) {
+      /** @type {HTMLElement | null} */
+      let keptCard = null;
+      if (focusedArticleId) {
+        for (const candidate of results.querySelectorAll('article')) {
+          if (
+            candidate instanceof HTMLElement &&
+            candidate.getAttribute('data-article-id') === focusedArticleId &&
+            (!focusedSection ||
+              candidate.getAttribute('data-digest-section') === focusedSection)
+          ) {
+            keptCard = candidate;
+            break;
+          }
+        }
+        if (!keptCard) {
+          keptCard = findByAttribute(
+            results,
+            'article',
+            'data-article-id',
+            focusedArticleId,
+          );
+        }
+      }
+      if (keptCard) {
+        const matchingButton = findByAttribute(
+          keptCard,
+          'button',
+          'data-action',
+          focusedAction,
+        );
+        guard.restore([matchingButton, keptCard.querySelector('a'), heading]);
+      } else {
+        guard.restore([heading]);
+      }
+    }
   }
 
   openDatabase()
     .then(readLibrary)
-    .then(({ database, scope, articles, digests }) => {
+    .then(({ database, scope, articles, digests, feeds }) => {
       activeDatabase = database;
       activeScope = scope;
       /**
@@ -2729,313 +5410,321 @@
         Boolean(scope) &&
         item.scope === scope &&
         item.cacheVersion === cacheVersion;
-      const rawSearchParams = new URLSearchParams(location.search);
-      const rawSort = rawSearchParams.get('sort');
-      const ownArticles = articles.filter(isOwned).sort((left, right) => {
-        if (rawSort === 'newest') {
+
+      /**
+       * @param {CachedArticle[]} items
+       * @param {string | null} sortMode
+       * @returns {CachedArticle[]}
+       */
+      const sortStreamArticles = (items, sortMode) =>
+        [...items].sort((left, right) => {
+          if (sortMode === 'newest' || sortMode === 'recent') {
+            return (
+              (right.published_at || right.fetched_at || right.updatedAt || 0) -
+                (left.published_at || left.fetched_at || left.updatedAt || 0) ||
+              right.id.localeCompare(left.id)
+            );
+          }
+          if (sortMode === 'oldest') {
+            return (
+              (left.published_at || left.fetched_at || left.updatedAt || 0) -
+                (right.published_at ||
+                  right.fetched_at ||
+                  right.updatedAt ||
+                  0) || left.id.localeCompare(right.id)
+            );
+          }
           return (
-            (right.published_at || right.fetched_at || right.updatedAt || 0) -
-              (left.published_at || left.fetched_at || left.updatedAt || 0) ||
-            right.id.localeCompare(left.id)
+            (right.offline_rank_score ?? -Infinity) -
+              (left.offline_rank_score ?? -Infinity) ||
+            (right.published_at || right.fetched_at || 0) -
+              (left.published_at || left.fetched_at || 0)
           );
-        }
-        if (rawSort === 'oldest') {
-          return (
-            (left.published_at || left.fetched_at || left.updatedAt || 0) -
-              (right.published_at ||
-                right.fetched_at ||
-                right.updatedAt ||
-                0) || left.id.localeCompare(right.id)
-          );
-        }
-        return (
-          (right.offline_rank_score ?? -Infinity) -
-            (left.offline_rank_score ?? -Infinity) ||
-          (right.published_at || right.fetched_at || 0) -
-            (left.published_at || left.fetched_at || 0)
-        );
-      });
+        });
+
+      const initialSearchParams = new URLSearchParams(location.search);
+      const ownArticles = sortStreamArticles(
+        articles.filter(isOwned),
+        initialSearchParams.get('sort'),
+      );
+
       if (status) {
         status.textContent =
           'Showing cached content. Reconnect to refresh your feeds.';
       }
 
+      const initialRecoveryFilters =
+        parseRecoveryUrlFiltersWithKind(initialSearchParams);
+      /** @type {RecoveryReasonFilter} */
+      let recoveryReason = initialRecoveryFilters.reason;
+      /** @type {'hidden' | null} */
+      let recoveryKind = initialRecoveryFilters.kind;
+      let recoveryFeedId = initialRecoveryFilters.feedId;
+      let recoveryAppliedQuery = initialRecoveryFilters.appliedQuery;
+      /** @type {RecoveryFeedOption[]} */
+      let previousRecoveryFeeds = [];
+
+      const syncRecoveryLocation = () => {
+        const nextSearch = buildRecoveryUrlSearch({
+          reason: recoveryReason,
+          kind: recoveryKind,
+          feedId: recoveryFeedId,
+          appliedQuery: recoveryAppliedQuery,
+        });
+        replaceOfflineUrl(`/recovery${nextSearch}`);
+      };
+
+      const renderRecoveryView = () => {
+        if (recoveryControls) {
+          recoveryControls.hidden = false;
+        }
+        const projected = projectOfflineRecoveryArticles(
+          ownArticles,
+          {
+            reason: recoveryKind === 'hidden' ? 'all' : recoveryReason,
+            feedId: recoveryFeedId,
+            appliedQuery: recoveryAppliedQuery,
+          },
+          previousRecoveryFeeds,
+          feeds,
+        );
+        previousRecoveryFeeds = projected.feeds;
+        const recoveryItems =
+          recoveryKind === 'hidden'
+            ? projected.articles.filter((item) => item.hidden)
+            : projected.articles;
+
+        if (recoveryFeed) {
+          recoveryFeed.replaceChildren();
+          const allOpt = document.createElement('option');
+          allOpt.value = '';
+          allOpt.textContent = 'All feeds';
+          recoveryFeed.append(allOpt);
+          for (const feedOpt of projected.feeds) {
+            const option = document.createElement('option');
+            option.value = feedOpt.id;
+            option.textContent = `${feedOpt.title}${feedOpt.enabled ? '' : ' (Paused)'} (${feedOpt.count})`;
+            recoveryFeed.append(option);
+          }
+          recoveryFeed.value = recoveryFeedId;
+        }
+
+        if (recoveryReasons) {
+          if (
+            recoveryReasons.children.length !== RECOVERY_REASON_OPTIONS.length
+          ) {
+            recoveryReasons.replaceChildren();
+            for (const option of RECOVERY_REASON_OPTIONS) {
+              const btn = document.createElement('button');
+              btn.type = 'button';
+              btn.setAttribute('data-reason', option.value);
+              btn.addEventListener('click', () => {
+                recoveryKind = null;
+                recoveryReason = option.value;
+                syncRecoveryLocation();
+                renderCurrentRoute();
+              });
+              recoveryReasons.append(btn);
+            }
+          }
+          for (const option of RECOVERY_REASON_OPTIONS) {
+            const btn = findByAttribute(
+              recoveryReasons,
+              'button',
+              'data-reason',
+              option.value,
+            );
+            if (!btn) continue;
+            const count = projected.reasonCounts[option.value] ?? 0;
+            btn.textContent = `${option.label} (${count})`;
+            const isPressed =
+              recoveryKind === null && recoveryReason === option.value;
+            btn.setAttribute('aria-pressed', isPressed ? 'true' : 'false');
+          }
+        }
+
+        if (status) {
+          if (projected.errorMessage) {
+            status.textContent = projected.errorMessage;
+          } else {
+            const activeOption = RECOVERY_REASON_OPTIONS.find(
+              (opt) => opt.value === recoveryReason,
+            );
+            const reasonDesc =
+              recoveryKind === 'hidden'
+                ? 'hidden'
+                : (activeOption?.label || 'Actionable').toLowerCase();
+            status.textContent = `${recoveryItems.length} cached ${reasonDesc} recovery ${recoveryItems.length === 1 ? 'story' : 'stories'}`;
+          }
+        }
+
+        if (!results) return;
+        const guard = createFocusGuard(results);
+        const active = guard.hadFocus ? document.activeElement : null;
+        const previousCards = guard.hadFocus
+          ? Array.from(results.querySelectorAll('article'))
+          : [];
+        const previousIndex = active
+          ? previousCards.findIndex((card) => isNodeWithin(card, active))
+          : -1;
+        const focusedCard =
+          previousIndex >= 0 ? previousCards[previousIndex] : null;
+        const focusedArticleId = focusedCard
+          ? focusedCard.getAttribute('data-article-id')
+          : null;
+        const focusedAction = active ? findActionName(active, results) : null;
+
+        results.replaceChildren();
+        if (!recoveryItems.length) {
+          const empty = document.createElement('p');
+          empty.tabIndex = -1;
+          empty.textContent = 'No cached stories in this view.';
+          results.append(empty);
+          guard.restore([empty, heading]);
+          return;
+        }
+
+        /** @type {HTMLElement[]} */
+        const renderedCards = [];
+        for (const item of recoveryItems) {
+          const article = item.cached;
+          const card = document.createElement('article');
+          card.setAttribute('data-article-id', article.id);
+
+          const title = document.createElement('h2');
+          title.append(makeArticleLink(article));
+          card.append(title);
+
+          const reason = effectiveRecoveryHideReason(item);
+          const metaParts = [
+            item.feedTitle || 'Unknown source',
+            recoveryReasonLabel(reason),
+          ];
+          const relTime = formatRelativeRecoveryTime(item.stateChangedAt);
+          if (relTime) metaParts.push(relTime);
+
+          const meta = document.createElement('p');
+          meta.className = 'feed';
+          meta.setAttribute('data-hide-reason', reason);
+          meta.textContent = metaParts.join(' · ');
+          card.append(meta);
+
+          const excerpt = document.createElement('p');
+          excerpt.textContent = readableText(
+            article.summary || article.content,
+          ).slice(0, 280);
+          card.append(excerpt);
+
+          card.append(
+            createActionBar(database, scope, article, renderCurrentRoute),
+          );
+          results.append(card);
+          renderedCards.push(card);
+        }
+
+        if (guard.shouldRestore()) {
+          const keptCard = findByAttribute(
+            results,
+            'article',
+            'data-article-id',
+            focusedArticleId,
+          );
+          if (keptCard) {
+            const matchingButton = findByAttribute(
+              keptCard,
+              'button',
+              'data-action',
+              focusedAction,
+            );
+            guard.restore([
+              matchingButton,
+              keptCard.querySelector('a'),
+              heading,
+            ]);
+          } else {
+            const neighborIndex =
+              previousIndex >= 0
+                ? Math.min(previousIndex, renderedCards.length - 1)
+                : 0;
+            const neighborCard = renderedCards[neighborIndex] || null;
+            guard.restore([
+              neighborCard ? neighborCard.querySelector('a') : null,
+              heading,
+            ]);
+          }
+        }
+      };
+
       const renderCurrentRoute = () => {
-        const visible = ownArticles.filter(isVisibleInFeed);
+        const liveParams = new URLSearchParams(location.search);
+        const liveSort = liveParams.get('sort');
+        const orderedStream = sortStreamArticles(ownArticles, liveSort);
+        const visible = orderedStream.filter(isVisibleInFeed);
+
         if (path.startsWith('/articles/')) {
           renderReader(ownArticles, database, scope);
         } else if (path === '/digest') {
-          renderDigest(digests.filter(isOwned));
+          renderDigest(
+            digests.filter(isOwned),
+            ownArticles,
+            database,
+            scope,
+            renderCurrentRoute,
+          );
         } else if (path === '/search') {
           if (searchLabel) {
             searchLabel.hidden = false;
           }
           const rawSearch = query ? query.value.trim() : '';
-          /**
-           * @param {string} raw
-           * @returns {string}
-           */
-          const unquoteToken = (raw) => {
-            const trimmed = raw.trim();
-            if (
-              trimmed.length >= 2 &&
-              trimmed.startsWith('"') &&
-              trimmed.endsWith('"')
+          try {
+            const preParsed = parseOfflineSearchQuery(rawSearch);
+            /** @type {SearchSort | undefined} */
+            let requestedSort;
+            if (liveSort === 'recent' || liveSort === 'newest') {
+              requestedSort = 'recent';
+            } else if (liveSort === 'relevance') {
+              requestedSort = 'relevance';
+            } else if (
+              preParsed.filters.read &&
+              !preParsed.filters.unread &&
+              !preParsed.text
             ) {
-              return trimmed.slice(1, -1).replace(/""/g, '"').trim();
+              requestedSort = 'recent';
             }
-            return trimmed;
-          };
-          /** @type {string[]} */
-          const searchTerms = [];
-          /** @type {string[]} */
-          const excludeTerms = [];
-          /** @type {string | null} */
-          let categoryOperator = null;
-          /** @type {string[]} */
-          const excludeCategories = [];
-          /** @type {'unread' | 'saved' | 'read' | 'hidden' | 'rejected' | null} */
-          let stateOperator = null;
-          let excludeHidden = false;
-          /** @type {string | null} */
-          let queryError = null;
-          const rawTokens = Array.from(
-            rawSearch.matchAll(
-              /"(?:""|[^"])*"|\S+:(?:"(?:""|[^"])*"|\S+)|\S+/g,
-            ),
-            (match) => match[0],
-          );
-          for (let i = 0; i < rawTokens.length; i += 1) {
-            const rawToken = rawTokens[i];
-            if (rawToken === 'OR') continue;
-
-            let negated = false;
-            let candidate = rawToken;
-            if (rawToken === 'NOT') {
-              if (i + 1 < rawTokens.length) {
-                const next = rawTokens[i + 1];
-                if (next !== 'OR' && next !== 'NOT') {
-                  negated = true;
-                  i += 1;
-                  candidate = next;
-                  if (candidate.startsWith('-') && candidate.length > 1) {
-                    candidate = candidate.slice(1);
-                  }
-                } else {
-                  continue;
-                }
-              } else {
-                continue;
-              }
-            } else if (rawToken.startsWith('-') && rawToken.length > 1) {
-              negated = true;
-              candidate = rawToken.slice(1);
-            }
-
-            if (!candidate.startsWith('"')) {
-              const opMatch = /^([a-z][a-z_]*)\s*:(.*)$/i.exec(candidate);
-              if (opMatch) {
-                const opName = opMatch[1].toLowerCase();
-                if (opName === 'category') {
-                  const normalizedCat = unquoteToken(opMatch[2])
-                    .replace(/\s+/g, ' ')
-                    .trim()
-                    .toLowerCase();
-                  if (!normalizedCat) {
-                    queryError = 'category requires a value';
-                    break;
-                  }
-                  if (negated) {
-                    excludeCategories.push(normalizedCat);
-                  } else {
-                    categoryOperator = normalizedCat;
-                  }
-                  continue;
-                }
-                if (opName === 'is' || opName === 'status') {
-                  const unquotedState = unquoteToken(opMatch[2]);
-                  if (!unquotedState) {
-                    queryError = `${opName} requires a value`;
-                    break;
-                  }
-                  const stateParts = unquotedState.toLowerCase().split(',');
-                  for (const rawPart of stateParts) {
-                    const state = rawPart.trim();
-                    if (!state) {
-                      queryError = `${opName} requires a value`;
-                      break;
-                    }
-                    if (
-                      state !== 'unread' &&
-                      state !== 'read' &&
-                      state !== 'saved' &&
-                      state !== 'hidden' &&
-                      state !== 'rejected'
-                    ) {
-                      queryError = `Unsupported ${opName}:${state} filter`;
-                      break;
-                    }
-                    if (negated) {
-                      if (state === 'unread') {
-                        stateOperator = 'read';
-                        excludeHidden = false;
-                      } else if (state === 'read') {
-                        stateOperator = 'unread';
-                        excludeHidden = false;
-                      } else if (state === 'hidden') {
-                        stateOperator = null;
-                        excludeHidden = true;
-                      } else {
-                        queryError = `Unsupported -${opName}:${state} filter`;
-                        break;
-                      }
-                    } else {
-                      stateOperator = state;
-                      excludeHidden = false;
-                    }
-                  }
-                  if (queryError) break;
-                  continue;
-                }
-              }
-            }
-
-            const cleanedTerm = unquoteToken(candidate).toLowerCase();
-            if (cleanedTerm) {
-              if (negated) {
-                excludeTerms.push(cleanedTerm);
-              } else {
-                searchTerms.push(cleanedTerm);
-              }
-            }
-          }
-
-          if (queryError) {
+            const searchResult = searchOfflineCachedArticles(ownArticles, {
+              query: rawSearch,
+              sort: requestedSort,
+              feeds,
+              constrainToVisibleStream: true,
+              preserveRankTieBreakWhenUnqueried: !liveSort,
+            });
             if (status) {
-              status.textContent = queryError;
+              status.textContent = `${searchResult.total} cached ${searchResult.total === 1 ? 'match' : 'matches'}`;
+            }
+            renderArticles(
+              searchResult.articles,
+              database,
+              scope,
+              renderCurrentRoute,
+            );
+          } catch (error) {
+            if (status) {
+              status.textContent =
+                error instanceof OfflineSearchQueryError
+                  ? error.message
+                  : 'Offline search is unavailable right now.';
             }
             renderArticles([], database, scope, renderCurrentRoute);
-          } else {
-            const needle = searchTerms.join(' ').trim().toLowerCase();
-            const filtered = ownArticles.filter((article) => {
-              const isRead = Boolean(article.read);
-              const isSaved = Boolean(article.saved);
-              const isHidden = Boolean(article.hidden);
-              const isRejected = Boolean(
-                article.rejected || article.thumbs_down,
-              );
-              const isPureHideOnOpenRead =
-                isRead &&
-                article.cleared_at == null &&
-                Boolean(
-                  article.hide_on_open ||
-                  article.hide_reason === 'hide_on_open',
-                ) &&
-                article.hide_reason !== 'manual_hide' &&
-                article.hide_reason !== 'preference_model' &&
-                article.hide_reason !== 'rejected' &&
-                !isRejected;
-
-              if (article.cleared_at != null && !isSaved) return false;
-              const isFeedEnabled =
-                article.feed_enabled !== false && article.feed_enabled !== 0;
-              if (
-                stateOperator !== 'saved' &&
-                stateOperator !== 'hidden' &&
-                stateOperator !== 'rejected' &&
-                !isFeedEnabled
-              ) {
-                return false;
-              }
-
-              if (excludeHidden) {
-                if (
-                  isHidden ||
-                  (stateOperator !== 'rejected' &&
-                    stateOperator !== 'saved' &&
-                    isRejected)
-                ) {
-                  return false;
-                }
-              } else if (
-                stateOperator !== 'hidden' &&
-                stateOperator !== 'rejected' &&
-                stateOperator !== 'saved'
-              ) {
-                if ((isHidden && !isPureHideOnOpenRead) || isRejected) {
-                  return false;
-                }
-              }
-
-              if (stateOperator === 'unread' && isRead) return false;
-              if (stateOperator === 'read' && !isRead) return false;
-              if (stateOperator === 'saved' && !isSaved) return false;
-              if (stateOperator === 'hidden' && !isHidden) return false;
-              if (stateOperator === 'rejected' && !isRejected) return false;
-
-              const articleCat = String(article.feed_category || '')
-                .replace(/\s+/g, ' ')
-                .trim()
-                .toLowerCase();
-              if (categoryOperator && articleCat !== categoryOperator) {
-                return false;
-              }
-              if (
-                excludeCategories.length > 0 &&
-                excludeCategories.includes(articleCat)
-              ) {
-                return false;
-              }
-
-              const searchableFields = [
-                article.title,
-                article.feed_title,
-                article.feed_category,
-                readableText(article.content || article.summary),
-              ].map((value) => String(value || '').toLowerCase());
-
-              if (
-                excludeTerms.some((term) =>
-                  searchableFields.some((field) => field.includes(term)),
-                )
-              ) {
-                return false;
-              }
-              if (!needle) return true;
-              return searchableFields.some((field) => field.includes(needle));
-            });
-
-            if (stateOperator === 'read' && !needle) {
-              filtered.sort(
-                (left, right) =>
-                  (right.read_at ||
-                    right.updated_at ||
-                    right.fetched_at ||
-                    right.updatedAt ||
-                    0) -
-                    (left.read_at ||
-                      left.updated_at ||
-                      left.fetched_at ||
-                      left.updatedAt ||
-                      0) ||
-                  String(right.id || '').localeCompare(String(left.id || '')),
-              );
-            }
-
-            if (status) {
-              status.textContent = `${filtered.length} cached ${filtered.length === 1 ? 'match' : 'matches'}`;
-            }
-            renderArticles(filtered, database, scope, renderCurrentRoute);
           }
         } else if (path === '/saved') {
           renderArticles(
-            ownArticles.filter((article) => article.saved),
+            orderedStream.filter((article) => article.saved),
             database,
             scope,
             renderCurrentRoute,
           );
         } else if (path === '/history') {
-          const historyItems = ownArticles
+          const historyItems = orderedStream
             .filter(
               (article) =>
                 Boolean(article.read) &&
@@ -3066,19 +5755,9 @@
             );
           renderArticles(historyItems, database, scope, renderCurrentRoute);
         } else if (path === '/recovery') {
-          renderArticles(
-            ownArticles.filter(
-              (article) =>
-                article.cleared_at == null &&
-                (article.hidden || article.thumbs_down || article.rejected),
-            ),
-            database,
-            scope,
-            renderCurrentRoute,
-          );
+          renderRecoveryView();
         } else if (path.startsWith('/feeds/')) {
-          const unreadOnly =
-            new URLSearchParams(location.search).get('unread') === '1';
+          const unreadOnly = liveParams.get('unread') === '1';
           renderArticles(
             visible.filter(
               (article) =>
@@ -3092,9 +5771,7 @@
             renderCurrentRoute,
           );
         } else {
-          const rawCategory = (
-            new URLSearchParams(location.search).get('category') || ''
-          ).trim();
+          const rawCategory = (liveParams.get('category') || '').trim();
           const categoryFilter = rawCategory.toLowerCase();
           if (heading && rawCategory) {
             heading.textContent =
@@ -3120,9 +5797,54 @@
       };
 
       if (path === '/search' && query) {
-        query.value = new URLSearchParams(location.search).get('q') || '';
-        query.addEventListener('input', renderCurrentRoute);
+        query.value = initialSearchParams.get('q') || '';
+        query.addEventListener('input', () => {
+          const params = new URLSearchParams(location.search);
+          const trimmedQ = query.value.trim();
+          if (trimmedQ) {
+            params.set('q', trimmedQ);
+          } else {
+            params.delete('q');
+          }
+          const qs = params.toString();
+          replaceOfflineUrl(qs ? `/search?${qs}` : '/search');
+          renderCurrentRoute();
+        });
+        window.addEventListener('popstate', () => {
+          query.value = new URLSearchParams(location.search).get('q') || '';
+          renderCurrentRoute();
+        });
+      } else if (path === '/recovery') {
+        if (recoveryQuery) {
+          recoveryQuery.value = initialRecoveryFilters.searchInput;
+          recoveryQuery.addEventListener('input', () => {
+            recoveryAppliedQuery = recoveryQuery.value.trim();
+            syncRecoveryLocation();
+            renderCurrentRoute();
+          });
+        }
+        if (recoveryFeed) {
+          recoveryFeed.addEventListener('change', () => {
+            recoveryFeedId = recoveryFeed.value;
+            syncRecoveryLocation();
+            renderCurrentRoute();
+          });
+        }
+        window.addEventListener('popstate', () => {
+          const nextFilters = parseRecoveryUrlFiltersWithKind(
+            new URLSearchParams(location.search),
+          );
+          recoveryReason = nextFilters.reason;
+          recoveryKind = nextFilters.kind;
+          recoveryFeedId = nextFilters.feedId;
+          recoveryAppliedQuery = nextFilters.appliedQuery;
+          if (recoveryQuery) {
+            recoveryQuery.value = nextFilters.searchInput;
+          }
+          renderCurrentRoute();
+        });
       }
+
       renderCurrentRoute();
       if (navigator.onLine !== false && scope) {
         void syncOnReconnect(true, false);
