@@ -23,6 +23,7 @@ import {
   MAX_SEARCH_LENGTH,
   normalizeFtsSearchQuery,
   parseSearchQuery,
+  removeCategoryFromSearchQuery,
   renameCategoryInSearchQuery,
   resolveClientSearchSort,
   resolveEffectiveSearchSort,
@@ -1409,5 +1410,50 @@ describe('offline search evaluator and parser edge cases', () => {
         now: fixedNow,
       }).articles.map((a) => a.id),
     ).toEqual(['exact-host']);
+  });
+
+  it('strips matching category filters in removeCategoryFromSearchQuery while preserving remaining terms and quoted literals', () => {
+    expect(removeCategoryFromSearchQuery('category:Tech', 'Tech')).toBe('');
+    expect(
+      removeCategoryFromSearchQuery(
+        'category:"Systems & Engineering"',
+        'systems & engineering',
+      ),
+    ).toBe('');
+    expect(
+      removeCategoryFromSearchQuery(
+        'category:"Systems & Engineering" is:unread',
+        'Systems & Engineering',
+      ),
+    ).toBe('is:unread');
+    expect(
+      removeCategoryFromSearchQuery(
+        'rust category:"Engineering & Infra" -hype',
+        'Engineering & Infra',
+      ),
+    ).toBe('rust -hype');
+    expect(removeCategoryFromSearchQuery('-category:Tech rust', 'tech')).toBe(
+      'rust',
+    );
+    expect(
+      removeCategoryFromSearchQuery('NOT category:Tech rust', 'Tech'),
+    ).toBe('rust');
+    expect(removeCategoryFromSearchQuery('category:Tech OR rust', 'Tech')).toBe(
+      'rust',
+    );
+    expect(removeCategoryFromSearchQuery('rust OR category:Tech', 'Tech')).toBe(
+      'rust',
+    );
+    expect(
+      removeCategoryFromSearchQuery('"category:Tech" category:Tech', 'Tech'),
+    ).toBe('"category:Tech"');
+    expect(
+      removeCategoryFromSearchQuery('category:Tech is:unread', 'TECH', {
+        caseInsensitive: false,
+      }),
+    ).toBe('category:Tech is:unread');
+    expect(removeCategoryFromSearchQuery('category:AI is:unread', 'Tech')).toBe(
+      'category:AI is:unread',
+    );
   });
 });

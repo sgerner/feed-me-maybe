@@ -2,9 +2,12 @@ export type DigestArticle = {
   id: string;
   feed_id: string;
   url: string;
+  external_url?: string | null;
+  comments_url?: string | null;
   title: string;
   summary: string | null;
   feed_title: string | null;
+  feed_open_mode?: string | null;
   published_at: number | null;
   fetched_at: number | null;
   read: number;

@@ -140,23 +140,49 @@ export const POST: RequestHandler = async ({
       auth_password: article.feed_auth_password,
       cookie_header: article.feed_cookie_header,
     });
-    const hasSensitiveCredentials = Boolean(
-      rowHasStoredCredentials ||
-      authCheck?.hasStoredCredentials ||
+    const proxySuspendedWithCredentials = Boolean(
+      (authCheck?.hasSensitiveHeaders &&
+        !authCheck.options?.authorization &&
+        !authCheck.options?.cookie) ||
       (rowHasStoredCredentials &&
+        !authCheck?.options?.authorization &&
+        !authCheck?.options?.cookie &&
         (!article.feed_url || isSameHttpOrigin(targetUrl, article.feed_url))),
     );
     const proxyBaseUrl =
-      article.feed_use_proxy && !hasSensitiveCredentials
+      article.feed_use_proxy && !proxySuspendedWithCredentials
         ? getConfiguredProxyBaseUrl()
         : undefined;
     const cssSelector = article.feed_css_selector?.trim() || undefined;
-    const archived = await archiveModule.fetchArchivedArticle(
-      targetUrl,
-      article.title || 'Archived Article',
-      proxyBaseUrl,
-      ...(cssSelector ? [cssSelector] : []),
-    );
+    const removeSelector = article.feed_remove_selector?.trim() || undefined;
+    const requestOptions = authCheck?.options
+      ? {
+          ...authCheck.options,
+          ...(removeSelector ? { removeSelector } : {}),
+        }
+      : removeSelector
+        ? { removeSelector }
+        : undefined;
+    const archived = requestOptions
+      ? await archiveModule.fetchArchivedArticle(
+          targetUrl,
+          article.title || 'Archived Article',
+          proxyBaseUrl,
+          cssSelector,
+          requestOptions,
+        )
+      : cssSelector
+        ? await archiveModule.fetchArchivedArticle(
+            targetUrl,
+            article.title || 'Archived Article',
+            proxyBaseUrl,
+            cssSelector,
+          )
+        : await archiveModule.fetchArchivedArticle(
+            targetUrl,
+            article.title || 'Archived Article',
+            proxyBaseUrl,
+          );
 
     if (
       !archived ||
@@ -365,17 +391,25 @@ export const POST: RequestHandler = async ({
     );
   }
   if (outcome.status === 'unchanged') {
+    const freshAfterUnchanged = getArticleCrawlRow(params.id, db);
+    const coalescedConcurrentUpgrade =
+      freshAfterUnchanged?.body_origin === 'crawled' &&
+      (freshAfterUnchanged.content || '') !== (article.content || '');
     if (
-      outcome.content &&
-      stripHtmlToText(outcome.content).length > initialLength
+      coalescedConcurrentUpgrade ||
+      (outcome.content &&
+        stripHtmlToText(outcome.content).length > initialLength)
     ) {
+      const resolvedContent =
+        freshAfterUnchanged?.content || outcome.content || '';
+      const resolvedImageUrl =
+        freshAfterUnchanged?.image_url || outcome.imageUrl;
       return Response.json({
-        content: outcome.content,
-        ...(outcome.imageUrl ? { imageUrl: outcome.imageUrl } : {}),
+        content: resolvedContent,
+        ...(resolvedImageUrl ? { imageUrl: resolvedImageUrl } : {}),
         ai_summary: readReaderVisibleAiSummary(params.id, db),
       });
     }
-    const freshAfterUnchanged = getArticleCrawlRow(params.id, db);
     const origin = resolveArticleBodyOrigin({
       bodyOrigin: freshAfterUnchanged?.body_origin ?? article.body_origin,
       summary: freshAfterUnchanged?.summary ?? article.summary,
