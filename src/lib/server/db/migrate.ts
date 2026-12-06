@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { getDb, registerDbFunctions } from './index';
 import { refreshTrackedPromptSnapshotForEquivalentChurn } from '#lib/server/ai/prompt-snapshots.ts';
 import {
@@ -2307,6 +2308,9 @@ export function initializeDatabase(): void {
   db.prepare(
     "INSERT OR IGNORE INTO app_settings (key, value, updated_at) VALUES ('ranking_provider', 'jev', ?)",
   ).run(Date.now());
+  db.prepare(
+    "INSERT OR IGNORE INTO app_settings (key, value, updated_at) VALUES ('state_lineage_id', ?, ?)",
+  ).run(crypto.randomUUID(), Date.now());
 
   initializedConnections.add(db);
   console.log('[db] Database initialized. First run:', !row);

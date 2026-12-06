@@ -4203,4 +4203,139 @@ describe('article state foundation', () => {
         .get('reopen-triage-read-1'),
     ).toEqual({ read: 0, hidden: 0 });
   });
+
+  it('keeps getServerStateWatermark() unchanged when feed polling or full-text crawling updates saved = 1 rows, persists state_lineage_id, and returns pre/post anchors on undo', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const {
+      applyArticleState,
+      captureStateSnapshot,
+      getServerStateWatermark,
+      undoArticleState,
+      verifyClientStateAnchor,
+    } = await import('./article-state');
+    const { commitFetchedFeedResult } = await import('./feed/ingester');
+    const { updateArticleExtractedContent } =
+      await import('./feed/article-crawl');
+
+    const db = getDb();
+    const t0 = 1_710_000_000_000;
+    let currentClock = t0;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => currentClock);
+
+    try {
+      const lineageRow = db
+        .prepare(
+          "SELECT value FROM app_settings WHERE key = 'state_lineage_id'",
+        )
+        .get() as { value: string } | undefined;
+      expect(typeof lineageRow?.value).toBe('string');
+      expect(lineageRow!.value.length).toBeGreaterThan(0);
+
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, enabled, open_mode, created_at, updated_at)
+         VALUES ('feed-wm', 'https://feeds.invalid/wm.xml', 'Watermark Feed', 1, 'app', ?, ?)`,
+      ).run(t0, t0);
+
+      db.prepare(
+        `INSERT INTO articles (
+           id, feed_id, guid, url, title, summary, content, saved, saved_at,
+           published_at, fetched_at, created_at, updated_at
+         ) VALUES (?, 'feed-wm', 'guid-saved-wm', 'https://example.com/saved-wm', 'Saved Story', 'Short summary', '<p>Initial feed body</p>', 0, NULL, ?, ?, ?, ?)`,
+      ).run('art-saved-wm', t0, t0, t0, t0);
+
+      currentClock = t0 + 1_000;
+      const saveRes = applyArticleState({
+        articleIds: ['art-saved-wm'],
+        action: 'save',
+      });
+      const postSaveSnap = captureStateSnapshot(db, t0 + 1_000);
+      expect(postSaveSnap.stateLineageId).toBe(lineageRow!.value);
+      expect(postSaveSnap.historyAnchor).toBe(saveRes.operationId);
+      expect(verifyClientStateAnchor(saveRes.operationId, db)).toBe(true);
+      expect(verifyClientStateAnchor('missing-post-backup-op', db)).toBe(false);
+      expect(verifyClientStateAnchor(undefined, db)).toBeUndefined();
+
+      const baselineWatermark = getServerStateWatermark();
+      expect(baselineWatermark).toBe(t0 + 1_000);
+
+      // Simulate a background startup feed poll updating categories/author/comments_url and bumping updated_at on saved = 1 row
+      commitFetchedFeedResult({
+        feedId: 'feed-wm',
+        now: t0 + 50_000,
+        fetchResult: {
+          success: true,
+          title: 'Watermark Feed',
+          description: '',
+          items: [
+            {
+              guid: 'guid-saved-wm',
+              url: 'https://example.com/saved-wm',
+              title: 'Saved Story',
+              author: 'Updated Author',
+              summary: 'Short summary',
+              content: '<p>Initial feed body</p>',
+              categories: ['Systems', 'SQLite'],
+              commentsUrl: 'https://example.com/saved-wm#comments',
+              publishedAt: new Date(t0),
+            },
+          ],
+        },
+      });
+
+      const afterPollRow = db
+        .prepare(
+          'SELECT saved, saved_at, updated_at FROM articles WHERE id = ?',
+        )
+        .get('art-saved-wm') as {
+        saved: number;
+        saved_at: number;
+        updated_at: number;
+      };
+      expect(afterPollRow.saved).toBe(1);
+      expect(afterPollRow.saved_at).toBe(t0 + 1_000);
+      expect(afterPollRow.updated_at).toBe(t0 + 50_000);
+      expect(getServerStateWatermark()).toBe(baselineWatermark);
+
+      // Simulate full-text extraction upgrading content and bumping updated_at on saved = 1 row
+      const upgraded = updateArticleExtractedContent(
+        'art-saved-wm',
+        {
+          content:
+            '<article><p>Extracted full-text body from publisher page.</p></article>',
+          now: t0 + 90_000,
+        },
+        db,
+      );
+      expect(upgraded).toBe(true);
+
+      const afterCrawlRow = db
+        .prepare('SELECT updated_at, body_origin FROM articles WHERE id = ?')
+        .get('art-saved-wm') as { updated_at: number; body_origin: string };
+      expect(afterCrawlRow.updated_at).toBe(t0 + 90_000);
+      expect(afterCrawlRow.body_origin).toBe('crawled');
+      expect(getServerStateWatermark()).toBe(baselineWatermark);
+
+      // Undo returns pre-write and post-write watermarks, revisions, lineage, and anchors
+      currentClock = t0 + 120_000;
+      const undone = undoArticleState({
+        operationId: saveRes.operationId,
+        stateHistoryAnchor: saveRes.operationId,
+      });
+      expect(undone).toMatchObject({
+        restoredArticleIds: ['art-saved-wm'],
+        conflicts: [],
+        previousServerStateAt: baselineWatermark,
+        serverStateAt: t0 + 120_000,
+        previousServerRevision: saveRes.serverRevision,
+        stateLineageId: lineageRow!.value,
+        previousStateHistoryAnchor: saveRes.operationId,
+        stateAnchorPresent: true,
+      });
+      expect(undone.serverRevision).toBeGreaterThan(saveRes.serverRevision);
+      expect(undone.stateHistoryAnchor).toBeTruthy();
+      expect(undone.stateHistoryAnchor).not.toBe(saveRes.operationId);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
 });

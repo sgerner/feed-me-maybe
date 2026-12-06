@@ -12,13 +12,21 @@ import {
   savedOrderByClause,
   savedTimestampExpression,
 } from '#lib/server/ranking.ts';
-import { captureStateSnapshot } from '#lib/server/state-revision.ts';
+import {
+  captureStateSnapshot,
+  verifyClientStateAnchor,
+} from '#lib/server/state-revision.ts';
 
 type SavedRowWithCursor = OfflineArticle & {
   _cursor_ts: number;
 };
 
-export const load: PageServerLoad = async ({ locals, url, depends }) => {
+export const load: PageServerLoad = async ({
+  locals,
+  url,
+  depends,
+  request,
+}) => {
   if (!locals.sessionId) throw error(401, 'Unauthorized');
   depends?.('app:reader-counts');
   const db = getDb();
@@ -30,16 +38,34 @@ export const load: PageServerLoad = async ({ locals, url, depends }) => {
   );
   const limit = 25;
   const offset = (page - 1) * limit;
+  const clientAnchor =
+    url?.searchParams?.get('stateAnchor') ??
+    url?.searchParams?.get('anchor') ??
+    request?.headers?.get('x-offline-state-anchor');
   const snapshot = captureStateSnapshot(db, Date.now());
+  const stateAnchorPresent = verifyClientStateAnchor(clientAnchor, db);
   const snapshotAt = snapshot.snapshotAt;
   const snapshotRevision = snapshot.revision;
   const whereClause = 'a.saved = 1';
 
-  const totalResult = db
-    .prepare(
-      `SELECT COUNT(*) AS count FROM articles a JOIN feeds f ON f.id = a.feed_id WHERE ${whereClause}`,
-    )
-    .get() as { count: number };
+  const savedArticleIds =
+    page === 1
+      ? (
+          db
+            .prepare(
+              `SELECT a.id FROM articles a JOIN feeds f ON f.id = a.feed_id WHERE ${whereClause} ORDER BY ${savedOrderByClause('a')}`,
+            )
+            .all() as Array<{ id: string }>
+        ).map((row) => String(row.id))
+      : undefined;
+  const totalResult =
+    savedArticleIds !== undefined
+      ? { count: savedArticleIds.length }
+      : (db
+          .prepare(
+            `SELECT COUNT(*) AS count FROM articles a JOIN feeds f ON f.id = a.feed_id WHERE ${whereClause}`,
+          )
+          .get() as { count: number });
 
   const initialRows = db
     .prepare(
@@ -88,6 +114,7 @@ export const load: PageServerLoad = async ({ locals, url, depends }) => {
 
   return {
     articles,
+    ...(savedArticleIds !== undefined ? { savedArticleIds } : {}),
     page,
     totalPages,
     totalArticles,
@@ -96,5 +123,8 @@ export const load: PageServerLoad = async ({ locals, url, depends }) => {
     snapshotAt,
     snapshotRevision,
     serverStateAt: getServerStateWatermark(),
+    stateLineageId: snapshot.stateLineageId,
+    stateHistoryAnchor: snapshot.historyAnchor,
+    ...(stateAnchorPresent !== undefined ? { stateAnchorPresent } : {}),
   };
 };

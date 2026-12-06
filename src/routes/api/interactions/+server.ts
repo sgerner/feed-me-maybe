@@ -21,6 +21,22 @@ function readServerStateWatermark(): number | undefined {
     : undefined;
 }
 
+function readStateSnapshot() {
+  return 'captureStateSnapshot' in articleState &&
+    typeof articleState.captureStateSnapshot === 'function'
+    ? articleState.captureStateSnapshot()
+    : undefined;
+}
+
+function readStateAnchorPresent(
+  anchor: string | null | undefined,
+): boolean | undefined {
+  return 'verifyClientStateAnchor' in articleState &&
+    typeof articleState.verifyClientStateAnchor === 'function'
+    ? articleState.verifyClientStateAnchor(anchor)
+    : undefined;
+}
+
 const MAX_VISIBLE_ARTICLE_IDS = 30;
 const MAX_ARTICLE_ID_LENGTH = 200;
 const REACTION_TYPES = new Set<InteractionType>([
@@ -167,6 +183,13 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       hasOfflineProtocol && offlineKey
         ? `offline:${offlineKey}`
         : onlineIdempotencyKey;
+    const clientAnchor =
+      request?.headers?.get('x-offline-state-anchor') ??
+      (typeof body.stateHistoryAnchor === 'string'
+        ? body.stateHistoryAnchor
+        : undefined);
+    const stateAnchorPresent = readStateAnchorPresent(clientAnchor);
+    const preSnapshot = readStateSnapshot();
     const previousServerStateAt = readServerStateWatermark();
     try {
       const result = applyArticleState({
@@ -184,6 +207,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
           ? { visibleArticleIds }
           : {}),
       });
+      const postSnapshot = readStateSnapshot();
       const serverStateAt = readServerStateWatermark();
       const after = result.changes?.[0]?.after;
       return Response.json({
@@ -196,15 +220,41 @@ export const POST: RequestHandler = async ({ request, locals }) => {
           ? { previousServerStateAt }
           : {}),
         ...(serverStateAt !== undefined ? { serverStateAt } : {}),
+        ...(preSnapshot
+          ? {
+              previousServerRevision: preSnapshot.revision,
+              previousStateHistoryAnchor: preSnapshot.historyAnchor,
+            }
+          : {}),
+        ...(postSnapshot
+          ? {
+              serverRevision: postSnapshot.revision,
+              stateLineageId: postSnapshot.stateLineageId,
+              stateHistoryAnchor: postSnapshot.historyAnchor,
+            }
+          : {}),
+        ...(stateAnchorPresent !== undefined ? { stateAnchorPresent } : {}),
       });
     } catch (caught) {
       const message =
         caught instanceof Error ? caught.message : 'State update failed';
+      const errSnapshot = readStateSnapshot();
       const serverStateAt = readServerStateWatermark();
+      const errAnchorPresent = readStateAnchorPresent(clientAnchor);
       return Response.json(
         {
           error: message,
           ...(serverStateAt !== undefined ? { serverStateAt } : {}),
+          ...(errSnapshot
+            ? {
+                serverRevision: errSnapshot.revision,
+                stateLineageId: errSnapshot.stateLineageId,
+                stateHistoryAnchor: errSnapshot.historyAnchor,
+              }
+            : {}),
+          ...(errAnchorPresent !== undefined
+            ? { stateAnchorPresent: errAnchorPresent }
+            : {}),
         },
         { status: caught instanceof ArticleStateError ? caught.status : 400 },
       );

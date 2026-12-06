@@ -2,12 +2,14 @@
   import { getContext, untrack } from 'svelte';
   import { page } from '$app/state';
   import { SvelteSet } from 'svelte/reactivity';
+  import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import ArticleList from '#lib/components/ArticleList.svelte';
   import StreamHeader from '#lib/components/StreamHeader.svelte';
   import {
     advanceServerStateWatermark,
     cacheArticles,
     cacheSavedArticles,
+    getServerStateAnchor,
     getServerStateWatermark,
     hasInFlightOnlineSaves,
     hasSyntheticOfflineFallback,
@@ -19,7 +21,10 @@
     type OfflineArticle,
     waitForInFlightOnlineSaves,
   } from '#lib/offline/index.ts';
-  import { DEFAULT_OFFLINE_LIMITS } from '#lib/offline/types.ts';
+  import {
+    DEFAULT_OFFLINE_LIMITS,
+    OFFLINE_CACHE_VERSION,
+  } from '#lib/offline/types.ts';
   import {
     SHELL_FEED_STATE_CONTEXT_KEY,
     type ShellFeedStateContext,
@@ -30,6 +35,7 @@
   }: {
     data: {
       articles: OfflineArticle[];
+      savedArticleIds?: string[];
       page: number;
       totalPages: number;
       totalArticles: number;
@@ -38,6 +44,9 @@
       snapshotAt: number;
       snapshotRevision?: number;
       serverStateAt?: number | null;
+      stateLineageId?: string | null;
+      stateHistoryAnchor?: string | null;
+      stateAnchorPresent?: boolean;
       offlineFallback?: boolean;
     };
   } = $props();
@@ -50,11 +59,15 @@
   let savedSnapshotAt = $state<number | null>(null);
   let savedSnapshotRevision = $state<number | undefined>(undefined);
   let liveServerSnapshot = $state<OfflineArticle[]>([]);
+  let activeSavedArticleIds = $state<string[] | undefined>(undefined);
   let activePage = $state(1);
   let activeTotalPages = $state(1);
   let activeInitialHasMore = $state(false);
   let activeNextCursor = $state<string | null | undefined>(undefined);
   let activeServerStateAt = $state<number | null | undefined>(undefined);
+  let activeStateLineageId = $state<string | null | undefined>(undefined);
+  let activeStateHistoryAnchor = $state<string | null | undefined>(undefined);
+  let activeStateAnchorPresent = $state<boolean | undefined>(undefined);
   let privateDataCleared = $state(false);
   let initialReconcileDone = $state(false);
   const reconciledRemovedIds = new SvelteSet<string>();
@@ -130,15 +143,26 @@
       activeInitialHasMore = data.initialHasMore;
       activeNextCursor = data.nextCursor;
       activeServerStateAt = data.serverStateAt;
+      activeSavedArticleIds = Array.isArray(data.savedArticleIds)
+        ? data.savedArticleIds
+        : undefined;
+      activeStateLineageId = data.stateLineageId;
+      activeStateHistoryAnchor = data.stateHistoryAnchor;
+      activeStateAnchorPresent = data.stateAnchorPresent;
       liveServerSnapshot = loadedArticles;
       baseSavedCount = data.totalArticles ?? loadedArticles.length;
       const serverIds = new Set(
         loadedArticles.map((item: OfflineArticle) => item.id),
       );
+      const allServerSavedIds = Array.isArray(data.savedArticleIds)
+        ? new Set([...serverIds, ...data.savedArticleIds])
+        : serverIds;
       const current = untrack(() => articles);
       const existingLocal =
         data.page === 1
-          ? current.filter((item) => item.local_only && !serverIds.has(item.id))
+          ? current.filter(
+              (item) => item.local_only && !allServerSavedIds.has(item.id),
+            )
           : [];
       articles = [...loadedArticles, ...existingLocal];
       return;
@@ -156,11 +180,15 @@
     savedSnapshotAt = null;
     savedSnapshotRevision = undefined;
     liveServerSnapshot = [];
+    activeSavedArticleIds = undefined;
     activePage = 1;
     activeTotalPages = 1;
     activeInitialHasMore = false;
     activeNextCursor = null;
     activeServerStateAt = undefined;
+    activeStateLineageId = undefined;
+    activeStateHistoryAnchor = undefined;
+    activeStateAnchorPresent = undefined;
     snapshotCountDelta = 0;
     reconciledRemovedIds.clear();
     initialReconcileDone = false;
@@ -175,11 +203,15 @@
       savedSnapshotAt = null;
       savedSnapshotRevision = undefined;
       liveServerSnapshot = [];
+      activeSavedArticleIds = undefined;
       activePage = 1;
       activeTotalPages = 1;
       activeInitialHasMore = false;
       activeNextCursor = null;
       activeServerStateAt = undefined;
+      activeStateLineageId = undefined;
+      activeStateHistoryAnchor = undefined;
+      activeStateAnchorPresent = undefined;
       snapshotCountDelta = 0;
       reconciledRemovedIds.clear();
       initialReconcileDone = false;
@@ -246,12 +278,18 @@
     const snapshotAt = savedSnapshotAt;
     const snapshotRevision = savedSnapshotRevision;
     const serverStateAt = activeServerStateAt;
+    const currentSavedArticleIds = activeSavedArticleIds;
+    const currentStateLineageId = activeStateLineageId;
+    const currentStateHistoryAnchor = activeStateHistoryAnchor;
+    const currentStateAnchorPresent = activeStateAnchorPresent;
     const currentPage = activePage;
     const currentTotalPages = activeTotalPages;
     const currentHasMore = activeInitialHasMore;
     const currentTotalArticles = baseSavedCount;
     const isFullSinglePage =
       currentPage === 1 && !currentHasMore && currentTotalPages <= 1;
+    const hasFullSavedIdList =
+      currentPage === 1 && Array.isArray(currentSavedArticleIds);
     let cancelled = false;
 
     async function reconcileSavedView() {
@@ -279,7 +317,10 @@
         {
           savedOnly: true,
           includeRetainedSaved: currentPage === 1,
-          isFullSavedSnapshot: isFullSinglePage,
+          isFullSavedSnapshot: isFullSinglePage || hasFullSavedIdList,
+          ...(hasFullSavedIdList
+            ? { savedArticleIds: currentSavedArticleIds }
+            : {}),
           snapshotAt,
           snapshotRevision,
         },
@@ -336,6 +377,45 @@
     void (async () => {
       try {
         if (navigator.onLine !== false) {
+          let resolvedAnchorPresent = currentStateAnchorPresent;
+          if (resolvedAnchorPresent === undefined) {
+            const storedAnchor = await getServerStateAnchor(scope);
+            if (cancelled || privateDataCleared) return;
+            if (
+              storedAnchor &&
+              currentStateHistoryAnchor !== undefined &&
+              storedAnchor !== currentStateHistoryAnchor
+            ) {
+              if (currentStateHistoryAnchor === null) {
+                resolvedAnchorPresent = false;
+              } else {
+                const probeRes = await fetchWithCsrf('/api/offline/articles', {
+                  method: 'POST',
+                  cache: 'no-store',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    'X-Offline-Protocol': OFFLINE_CACHE_VERSION,
+                    'X-Offline-State-Anchor': storedAnchor,
+                  },
+                  body: JSON.stringify({
+                    ids: [],
+                    stateHistoryAnchor: storedAnchor,
+                  }),
+                }).catch(() => null);
+                if (probeRes?.ok) {
+                  const probePayload = (await probeRes
+                    .json()
+                    .catch(() => null)) as {
+                    stateAnchorPresent?: unknown;
+                  } | null;
+                  if (typeof probePayload?.stateAnchorPresent === 'boolean') {
+                    resolvedAnchorPresent = probePayload.stateAnchorPresent;
+                  }
+                }
+              }
+            }
+          }
+          if (cancelled || privateDataCleared) return;
           if (currentPage === 1) {
             if (hasInFlightOnlineSaves(scope)) {
               await reconcileSavedView();
@@ -346,6 +426,18 @@
               snapshotAt,
               snapshotRevision,
               serverStateAt,
+              ...(Array.isArray(currentSavedArticleIds)
+                ? { savedArticleIds: currentSavedArticleIds }
+                : {}),
+              ...(currentStateLineageId !== undefined
+                ? { stateLineageId: currentStateLineageId }
+                : {}),
+              ...(currentStateHistoryAnchor !== undefined
+                ? { stateHistoryAnchor: currentStateHistoryAnchor }
+                : {}),
+              ...(resolvedAnchorPresent !== undefined
+                ? { stateAnchorPresent: resolvedAnchorPresent }
+                : {}),
               offlineFallback: isFallbackData,
               page: currentPage,
               totalPages: currentTotalPages,
@@ -358,8 +450,9 @@
           ) {
             const prevWatermark = await getServerStateWatermark(scope);
             if (
-              prevWatermark !== null &&
-              Math.floor(serverStateAt) < prevWatermark
+              resolvedAnchorPresent === false ||
+              (prevWatermark !== null &&
+                Math.floor(serverStateAt) < prevWatermark)
             ) {
               await refreshOfflineArticleBodies(scope);
             } else {
