@@ -70,5 +70,21 @@ export const load: PageServerLoad = async ({ locals }) => {
     }))
     .sort((a, b) => b.archived_at - a.archived_at || a.id.localeCompare(b.id));
 
-  return { preferences, archivedPreferences };
+  const interactionRow = db
+    .prepare(
+      `SELECT 1 AS found
+       FROM user_interactions
+       WHERE COALESCE(
+         json_extract(
+           CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
+           '$.training_reset_at'
+         ),
+         0
+       ) = 0
+       LIMIT 1`,
+    )
+    .get() as { found?: number } | undefined;
+  const hasTrainingHistory = rows.length > 0 || Boolean(interactionRow);
+
+  return { preferences, archivedPreferences, hasTrainingHistory };
 };
