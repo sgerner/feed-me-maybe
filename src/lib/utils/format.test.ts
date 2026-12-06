@@ -1253,4 +1253,81 @@ describe('shared HTML scanner and entity helpers', () => {
       ),
     ).toBe('');
   });
+
+  it('unwraps <noscript> media tags, replaces adjacent placeholder images, promotes lazy .avif attributes, and drops non-media <noscript> text', () => {
+    const baseUrl = 'https://publisher.example.com/stories/deep-dive';
+
+    // 1. Preceding placeholder <img> + <noscript> <picture> with .avif <source>, plus <figure><figcaption>
+    const precedingPlaceholderHtml = [
+      '<p>Intro paragraph.</p>',
+      '<figure>',
+      '<img class="lazyload blur-up" src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" alt="Placeholder" />',
+      '<noscript>',
+      '<picture>',
+      '<source srcset="/media/diagram-800.avif 800w, /media/diagram-1600.avif 1600w" sizes="100vw" type="image/avif" />',
+      '<img src="/media/diagram-fallback.jpg" alt="Architecture diagram" loading="lazy" />',
+      '</picture>',
+      '</noscript>',
+      '<figcaption>Figure 1: Memory layout across NUMA nodes.</figcaption>',
+      '</figure>',
+    ].join('');
+
+    const sanitizedPreceding = sanitizeHtml(precedingPlaceholderHtml, baseUrl);
+    expect(sanitizedPreceding).toBe(
+      '<p>Intro paragraph.</p>' +
+        '<figure>' +
+        '<picture>' +
+        '<source srcset="https://publisher.example.com/media/diagram-800.avif 800w, https://publisher.example.com/media/diagram-1600.avif 1600w" sizes="100vw" type="image/avif" />' +
+        '<img src="https://publisher.example.com/media/diagram-fallback.jpg" alt="Architecture diagram" loading="lazy" />' +
+        '</picture>' +
+        '<figcaption>Figure 1: Memory layout across NUMA nodes.</figcaption>' +
+        '</figure>',
+    );
+    expect(renderContent(sanitizedPreceding, baseUrl)).toBe(sanitizedPreceding);
+
+    // 2. Following placeholder <img> after <noscript>, entity-escaped <noscript>, and full <figure> inside <noscript>
+    const followingAndEscapedHtml = [
+      '<noscript>&lt;img src="/media/lead-hero.avif" alt="Lead AVIF"&gt;</noscript>',
+      ' <img src="/assets/1x1-spacer.gif" class="lazyload" alt="Spacer" />',
+      '<noscript><figure><a href="/media/full-chart.avif"><img src="/media/chart.avif" alt="Throughput chart"></a><figcaption>Throughput in <em>ops/sec</em>.</figcaption></figure></noscript>',
+      '<img data-orig-file="/media/gallery-photo.avif" data-lazy-srcset="/media/gallery-photo-640.avif 640w, /media/gallery-photo-1280.avif 1280w" data-sizes="(max-width: 768px) 100vw, 768px" alt="Gallery" />',
+    ].join('');
+
+    const sanitizedFollowing = sanitizeHtml(followingAndEscapedHtml, baseUrl);
+    expect(sanitizedFollowing).toContain(
+      '<img src="https://publisher.example.com/media/lead-hero.avif" alt="Lead AVIF" />',
+    );
+    expect(sanitizedFollowing).not.toContain('1x1-spacer.gif');
+    expect(sanitizedFollowing).toContain(
+      '<figure><a href="https://publisher.example.com/media/full-chart.avif" target="_blank" rel="noopener noreferrer" aria-label="Throughput chart" data-image-link="true"><img src="https://publisher.example.com/media/chart.avif" alt="Throughput chart" /></a><figcaption>Throughput in <em>ops/sec</em>.</figcaption></figure>',
+    );
+    expect(sanitizedFollowing).toContain(
+      '<img alt="Gallery" src="https://publisher.example.com/media/gallery-photo.avif" srcset="https://publisher.example.com/media/gallery-photo-640.avif 640w, https://publisher.example.com/media/gallery-photo-1280.avif 1280w" sizes="(max-width: 768px) 100vw, 768px" />',
+    );
+
+    // 3. Non-media <noscript> text, links, scripts, and unsafe image URLs are dropped cleanly
+    const nonMediaAndUnsafeNoscript = [
+      '<p>Article body.</p>',
+      '<noscript>Please enable JavaScript to view interactive comments and <a href="https://publisher.example.com/help">settings</a>.</noscript>',
+      '<noscript><div class="fallback-banner"><p>JavaScript is disabled in your browser.</p><script>alert(1)</script><img src="/media/static-map.avif" alt="Static map"></div></noscript>',
+      '<noscript><img src="javascript:alert(1)" onerror="alert(1)"><iframe src="https://evil.example/embed"></iframe></noscript>',
+    ].join('');
+
+    const sanitizedMixed = sanitizeHtml(nonMediaAndUnsafeNoscript, baseUrl);
+    expect(sanitizedMixed).toBe(
+      '<p>Article body.</p><img src="https://publisher.example.com/media/static-map.avif" alt="Static map" />',
+    );
+    expect(sanitizedMixed).not.toMatch(
+      /enable JavaScript|disabled in your browser|alert|iframe|evil\.example/i,
+    );
+
+    // 4. Repeated/unclosed <noscript> payloads stay bounded in linear time
+    const start = performance.now();
+    const unclosedNoscript = sanitizeHtml(
+      '<p>Kept intro</p>' + '<noscript>'.repeat(8000),
+    );
+    const elapsedMs = performance.now() - start;
+    expect(unclosedNoscript).toBe('<p>Kept intro</p>');
+    expect(elapsedMs).toBeLessThan(50);
+  });
 });

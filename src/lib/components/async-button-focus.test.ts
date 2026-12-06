@@ -497,6 +497,7 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
         'export const openOpmlImportPicker = (...args) => globalThis.__asyncButtonFocusMocks.openOpmlImportPicker(...args);',
         'export const reconcileOpmlOfflineCache = (...args) => globalThis.__asyncButtonFocusMocks.reconcileOpmlOfflineCache(...args);',
         'export const importOpmlWithToasts = (...args) => globalThis.__asyncButtonFocusMocks.importOpmlWithToasts(...args);',
+        'export const FEED_DISCOVERY_TIMEOUT_MS = 20000;',
         'export const fetchWithCsrf = (...args) => globalThis.__asyncButtonFocusMocks.fetchWithCsrf(...args);',
         'export const isUnauthorizedError = () => false;',
         'export const redirectToLoginOnUnauthorized = async () => undefined;',
@@ -519,6 +520,9 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
         'export const shouldIgnoreStaleOfflineFallback = () => false;',
         'export const isOfflineQueueDrained = (result) => (result?.remaining ?? 0) === 0;',
         'export const getCachedHistoryArticles = async () => [];',
+        'export const getCachedOfflineGlobalSettings = async () => null;',
+        'export const getClearGeneration = () => 0;',
+        'export const persistOfflineGlobalSettings = async () => undefined;',
         'export const matchesOfflineVisibility = () => true;',
         'export const reconcileArticlesWithOfflineState = async (_scope, articles) => articles;',
         'export const reconcileCachedFeed = async () => undefined;',
@@ -537,6 +541,8 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
         'export const OFFLINE_OUTBOX_CHANGE_EVENT = "feed-me-maybe:offline-outbox-change";',
         'export const OFFLINE_PRIVATE_DATA_CLEARED_EVENT = "feed-me-maybe:private-data-cleared";',
         'export const OFFLINE_ARTICLES_CHANGED_EVENT = "feed-me-maybe:offline-articles-changed";',
+        'export const THEMES = [{ name: "cerberus", label: "Cerberus", themeColor: "#121212" }, { name: "modern", label: "Modern", themeColor: "#292e6e" }, { name: "catppuccin", label: "Catppuccin", themeColor: "#1e1e2e" }, { name: "rose", label: "Rose", themeColor: "#252228" }, { name: "pine", label: "Pine", themeColor: "#1d2218" }, { name: "seafoam", label: "Seafoam", themeColor: "#1f4052" }];',
+        'export const resolveThemeOption = (name) => THEMES.find((t) => t.name === name) ?? THEMES[0];',
         'export const themeStore = { current: "cerberus", set() {}, init() {} };',
       ].join('\n'),
       'utf8',
@@ -2517,6 +2523,17 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
             retryableFailedCount: 2,
             recentFailures: [],
           },
+          jev: {
+            configured: true,
+            activeProvider: 'jev' as const,
+            activeProviderConfigured: true,
+            retryableFailedCount: 2,
+            scored: 10,
+            missing: 2,
+            jobs: [{ status: 'failed', count: 2 }],
+            recentJobs: [],
+            errors: [],
+          },
         },
       });
 
@@ -2663,6 +2680,53 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
       expect(retryCrawlsBtn.hasAttribute('disabled')).toBe(false);
       expect(retryCrawlsBtn.getAttribute('aria-disabled')).toBe('true');
       expect(retryCrawlsBtn.textContent?.trim()).toBe('Retry failed crawls');
+
+      // 4. Article Ranking Retry failed ranking jobs (#retry-failed-jev-jobs): in-flight, HTTP 500, and HTTP 200 when retryableFailedCount drops to 0
+      const retryJevBtn = target.querySelector(
+        '#retry-failed-jev-jobs',
+      ) as HTMLButtonElement;
+      expect(retryJevBtn.hasAttribute('disabled')).toBe(false);
+      retryJevBtn.focus();
+
+      const jev500 = createDeferred<{
+        ok: boolean;
+        status: number;
+        json: () => Promise<unknown>;
+      }>();
+      mocks.fetchWithCsrf.mockReturnValueOnce(jev500.promise);
+
+      pressKey(retryJevBtn, 'Enter');
+      await flushUi();
+
+      expect(document.activeElement).toBe(retryJevBtn);
+      expect(retryJevBtn.getAttribute('aria-busy')).toBe('true');
+      expect(retryJevBtn.getAttribute('aria-disabled')).toBe('true');
+      expect(pressKey(retryJevBtn, 'Enter').defaultPrevented).toBe(true);
+
+      jev500.resolve({
+        ok: false,
+        status: 500,
+        json: async () => ({ error: 'Ranking gateway down' }),
+      });
+      await flushUi();
+      expect(document.activeElement).toBe(retryJevBtn);
+      expect(retryJevBtn.getAttribute('aria-disabled')).toBe('false');
+
+      mocks.fetchWithCsrf.mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ queuedCount: 2 }),
+      });
+      mocks.refreshAll.mockImplementationOnce(async () => {
+        state.data.jev.retryableFailedCount = 0;
+      });
+      retryJevBtn.click();
+      await flushUi();
+
+      expect(document.activeElement).toBe(retryJevBtn);
+      expect(retryJevBtn.hasAttribute('disabled')).toBe(false);
+      expect(retryJevBtn.getAttribute('aria-disabled')).toBe('true');
+      expect(retryJevBtn.textContent?.trim()).toBe('Retry failed ranking jobs');
     });
   });
 
@@ -3805,6 +3869,66 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
       await flushUi();
 
       expect(target.querySelector('#confirm-reset-training')).toBeNull();
+      expect((document.activeElement as HTMLElement | null)?.id).toBe(
+        'memory-preferences-heading',
+      );
+
+      // 7. Clear archive inline confirmation: Escape dismissal when idle, in-flight aria-disabled guard, and HTTP 200 fallback to #memory-preferences-heading
+      const clearArchiveTrigger = target.querySelector(
+        '#clear-archived-prefs-trigger',
+      ) as HTMLButtonElement;
+      expect(clearArchiveTrigger).not.toBeNull();
+      clearArchiveTrigger.focus();
+      pressKey(clearArchiveTrigger, 'Enter');
+      await flushUi();
+
+      const confirmClearArchiveBtn = target.querySelector(
+        '#confirm-clear-archived-prefs',
+      ) as HTMLButtonElement;
+      expect(confirmClearArchiveBtn).not.toBeNull();
+      expect(document.activeElement).toBe(confirmClearArchiveBtn);
+
+      const escClearArchive = pressKey(confirmClearArchiveBtn, 'Escape');
+      await flushUi();
+      expect(escClearArchive.defaultPrevented).toBe(true);
+      expect(target.querySelector('#confirm-clear-archived-prefs')).toBeNull();
+      expect(document.activeElement).toBe(clearArchiveTrigger);
+
+      clearArchiveTrigger.click();
+      await flushUi();
+      const activeConfirmClearArchive = target.querySelector(
+        '#confirm-clear-archived-prefs',
+      ) as HTMLButtonElement;
+      const clearArchiveDeferred = createDeferred<{
+        ok: boolean;
+        status: number;
+        json: () => Promise<unknown>;
+      }>();
+      mocks.fetchWithCsrf.mockReturnValueOnce(clearArchiveDeferred.promise);
+
+      pressKey(activeConfirmClearArchive, 'Enter');
+      await flushUi();
+
+      expect(document.activeElement).toBe(activeConfirmClearArchive);
+      expect(activeConfirmClearArchive.hasAttribute('disabled')).toBe(false);
+      expect(activeConfirmClearArchive.getAttribute('aria-disabled')).toBe(
+        'true',
+      );
+      expect(activeConfirmClearArchive.getAttribute('aria-busy')).toBe('true');
+      pressKey(activeConfirmClearArchive, 'Escape');
+      await flushUi();
+      expect(
+        target.querySelector('#confirm-clear-archived-prefs'),
+      ).not.toBeNull();
+
+      clearArchiveDeferred.resolve({
+        ok: true,
+        status: 200,
+        json: async () => ({ success: true }),
+      });
+      await flushUi();
+
+      expect(target.querySelector('#confirm-clear-archived-prefs')).toBeNull();
       expect((document.activeElement as HTMLElement | null)?.id).toBe(
         'memory-preferences-heading',
       );

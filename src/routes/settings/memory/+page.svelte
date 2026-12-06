@@ -69,10 +69,48 @@
   let showPhrases = $state(false);
   let phraseLimit = $state(12);
   let archivedLimit = $state(12);
+  let archiveSearchQuery = $state('');
   let confirmingDeleteId = $state<string | null>(null);
   let confirmingReset = $state(false);
+  let confirmingClearArchived = $state(false);
+  let trainingResetLocally = $state(false);
   let showMorePhrasesButtonEl = $state<HTMLButtonElement | null>(null);
   let showMoreArchivedButtonEl = $state<HTMLButtonElement | null>(null);
+
+  $effect(() => {
+    if (pageData !== undefined) {
+      trainingResetLocally = false;
+    }
+  });
+
+  const hasTrainingHistory = $derived(
+    preferences.length > 0 ||
+      (!trainingResetLocally && Boolean(pageData?.hasTrainingHistory)),
+  );
+
+  const normalizedArchiveQuery = $derived(
+    archiveSearchQuery.trim().toLowerCase(),
+  );
+
+  const filteredArchivedPreferences = $derived(
+    normalizedArchiveQuery === ''
+      ? archivedPreferences
+      : archivedPreferences.filter((item) => {
+          const displayLabel =
+            item.displayLabel || formatPreferenceLabel(item.label, item.type);
+          const displayType =
+            item.displayType || formatPreferenceType(item.type, item.polarity);
+          return [
+            displayLabel,
+            item.label,
+            displayType,
+            item.type,
+            item.explanation || '',
+          ].some((field) =>
+            field.toLowerCase().includes(normalizedArchiveQuery),
+          );
+        }),
+  );
 
   const filteredPreferences = $derived(
     preferences.filter((p) =>
@@ -96,6 +134,7 @@
   async function promptDeletePreference(id: string) {
     if (pending) return;
     confirmingReset = false;
+    confirmingClearArchived = false;
     confirmingDeleteId = id;
     await tick();
     focusElement(() => findElementById(`confirm-delete-pref-${id}`));
@@ -109,8 +148,9 @@
   }
 
   async function promptResetTraining() {
-    if (pending) return;
+    if (pending || !hasTrainingHistory) return;
     confirmingDeleteId = null;
+    confirmingClearArchived = false;
     confirmingReset = true;
     await tick();
     focusElement(() => findElementById('confirm-reset-training'));
@@ -144,9 +184,10 @@
 
   async function showMoreArchived(trigger?: HTMLElement | null) {
     const focusGuard = createFocusGuard(trigger ?? showMoreArchivedButtonEl);
-    const firstNewItemId = archivedPreferences[archivedLimit]?.id ?? null;
+    const firstNewItemId =
+      filteredArchivedPreferences[archivedLimit]?.id ?? null;
     archivedLimit += 24;
-    const visibleArchived = archivedPreferences.slice(0, archivedLimit);
+    const visibleArchived = filteredArchivedPreferences.slice(0, archivedLimit);
     const lastItemId = visibleArchived[visibleArchived.length - 1]?.id ?? null;
     await tick();
     restorePaginationFocus({
@@ -157,6 +198,22 @@
       paginationButton: () => showMoreArchivedButtonEl,
       fallbackTarget: () => findElementById('memory-preferences-heading'),
     });
+  }
+
+  async function promptClearArchived() {
+    if (pending || archivedPreferences.length === 0) return;
+    confirmingDeleteId = null;
+    confirmingReset = false;
+    confirmingClearArchived = true;
+    await tick();
+    focusElement(() => findElementById('confirm-clear-archived-prefs'));
+  }
+
+  async function cancelClearArchived() {
+    if (pending) return;
+    confirmingClearArchived = false;
+    await tick();
+    focusElement(() => findElementById('clear-archived-prefs-trigger'));
   }
 
   async function refreshMemoryData() {
@@ -243,6 +300,7 @@
           newlyArchived.map((item) => `${item.type}|${item.label}`),
         );
         preferences = [];
+        trainingResetLocally = true;
         archivedPreferences = [
           ...newlyArchived,
           ...archivedPreferences.filter(
@@ -310,7 +368,7 @@
     pendingKey = `restore_pref_${item.id}`;
     msg = '';
     failed = false;
-    const oldIndex = archivedPreferences.findIndex(
+    const oldIndex = filteredArchivedPreferences.findIndex(
       (archived) => archived.id === item.id,
     );
     try {
@@ -343,7 +401,10 @@
       pendingKey = null;
       await refreshMemoryData();
       await tick();
-      const visibleArchived = archivedPreferences.slice(0, archivedLimit);
+      const visibleArchived = filteredArchivedPreferences.slice(
+        0,
+        archivedLimit,
+      );
       const nextArchived =
         visibleArchived[
           Math.min(Math.max(0, oldIndex), visibleArchived.length - 1)
@@ -413,6 +474,8 @@
         ...restorableActive,
       ].sort((a, b) => b.strength - a.strength);
       archivedPreferences = [];
+      confirmingClearArchived = false;
+      archiveSearchQuery = '';
       msg =
         restoreCount === 1
           ? '1 preference restored.'
@@ -425,6 +488,116 @@
     } catch {
       failed = true;
       msg = 'Could not restore archived preferences.';
+      pending = false;
+      pendingKey = null;
+      await tick();
+      focusGuard.retain(() => findElementById('memory-preferences-heading'));
+    } finally {
+      pending = false;
+      pendingKey = null;
+    }
+  }
+
+  async function deleteArchivedPreference(
+    item: ArchivedPreferenceItem,
+    trigger?: HTMLElement | null,
+  ) {
+    if (pending) return;
+    const focusGuard = createFocusGuard(
+      trigger ?? findElementById(`delete-archived-pref-${item.id}`),
+    );
+    pending = true;
+    pendingKey = `delete_archived_pref_${item.id}`;
+    msg = '';
+    failed = false;
+    const oldIndex = filteredArchivedPreferences.findIndex(
+      (archived) => archived.id === item.id,
+    );
+    try {
+      const response = await fetchWithCsrf('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          key: `delete_archived_pref_${item.id}`,
+          value: 'true',
+        }),
+      });
+      if (!response.ok) throw new Error('Archived preference delete failed');
+      archivedPreferences = archivedPreferences.filter(
+        (archived) =>
+          archived.id !== item.id && !samePreferenceGroup(archived, item),
+      );
+      if (archivedPreferences.length === 0) {
+        confirmingClearArchived = false;
+        archiveSearchQuery = '';
+      }
+      msg = 'Archived preference removed.';
+      pending = false;
+      pendingKey = null;
+      await refreshMemoryData();
+      await tick();
+      const nextArchived =
+        filteredArchivedPreferences[
+          Math.min(
+            Math.max(0, oldIndex),
+            filteredArchivedPreferences.length - 1,
+          )
+        ];
+      focusGuard.restore([
+        nextArchived
+          ? () => findElementById(`delete-archived-pref-${nextArchived.id}`)
+          : null,
+        () => findElementById('archived-preferences-search'),
+        () => findElementById('memory-preferences-heading'),
+      ]);
+    } catch {
+      failed = true;
+      msg = 'Could not remove archived preference.';
+      pending = false;
+      pendingKey = null;
+      await tick();
+      focusGuard.retain(() => findElementById('memory-preferences-heading'));
+    } finally {
+      pending = false;
+      pendingKey = null;
+    }
+  }
+
+  async function clearAllArchived(trigger?: HTMLElement | null) {
+    if (pending || archivedPreferences.length === 0) return;
+    const focusGuard = createFocusGuard(
+      trigger ?? findElementById('confirm-clear-archived-prefs'),
+    );
+    pending = true;
+    pendingKey = 'clear_archived_training';
+    msg = '';
+    failed = false;
+    const clearCount = archivedPreferences.length;
+    try {
+      const response = await fetchWithCsrf('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          key: 'clear_archived_training',
+          value: 'true',
+        }),
+      });
+      if (!response.ok) throw new Error('Clear archived preferences failed');
+      archivedPreferences = [];
+      confirmingClearArchived = false;
+      archiveSearchQuery = '';
+      msg =
+        clearCount === 1
+          ? '1 archived preference cleared.'
+          : `${clearCount} archived preferences cleared.`;
+      pending = false;
+      pendingKey = null;
+      await refreshMemoryData();
+      await tick();
+      focusGuard.restore(() => findElementById('memory-preferences-heading'));
+    } catch {
+      failed = true;
+      msg = 'Could not clear archived preferences.';
       pending = false;
       pendingKey = null;
       await tick();
@@ -452,9 +625,13 @@
   <div
     class="mt-5 flex items-center gap-2 px-3 py-2 text-sm"
     role={failed ? 'alert' : 'status'}
-    style="background: color-mix(in oklch, var(--color-success-500) 10%, transparent); color: {failed
+    style="background: color-mix(in oklch, var({failed
+      ? '--color-error-500'
+      : '--color-success-500'}) 10%, transparent); color: {failed
       ? 'var(--color-error-300)'
-      : 'var(--color-success-300)'}; border: 1px solid color-mix(in oklch, var(--color-success-500) 20%, transparent); border-radius: 2px;"
+      : 'var(--color-success-300)'}; border: 1px solid color-mix(in oklch, var({failed
+      ? '--color-error-500'
+      : '--color-success-500'}) 20%, transparent); border-radius: 2px;"
     in:fly={{ y: 6, duration: 220 }}
   >
     {msg}
@@ -730,6 +907,32 @@
     </div>
   {/snippet}
 
+  {#if filteredPreferences.length === 0}
+    <div
+      class="glass-card mt-6 p-6 text-center text-sm"
+      style="color: var(--color-surface-300);"
+      in:fade={{ duration: 220 }}
+    >
+      <p class="font-medium" style="color: var(--color-surface-100);">
+        No {polarityFilter === 'positive' ? 'preferred' : 'avoided'} preferences match
+        this filter.
+      </p>
+      <p class="mt-1 text-xs">
+        Switch back to view all {preferences.length} learned {preferences.length ===
+        1
+          ? 'preference'
+          : 'preferences'}.
+      </p>
+      <button
+        type="button"
+        class="btn preset-tonal mt-4 px-3 py-1.5 text-xs font-semibold"
+        onclick={() => (polarityFilter = 'all')}
+      >
+        Show all preferences
+      </button>
+    </div>
+  {/if}
+
   {#if primaryPreferences.length > 0}
     <section class="mt-6" aria-labelledby="primary-preferences-heading">
       <h3 id="primary-preferences-heading" class="sr-only">
@@ -855,12 +1058,15 @@
       id="reset-training-trigger"
       class="action-btn px-4 py-2 text-error-300"
       style="border-color: color-mix(in oklch, var(--color-error-500) 15%, transparent);"
-      aria-disabled={pending}
+      disabled={!hasTrainingHistory}
+      aria-disabled={!hasTrainingHistory ? undefined : pending}
       onclick={(event) => {
-        if (guardAriaDisabledClick(event, pending)) return;
+        if (guardAriaDisabledClick(event, pending || !hasTrainingHistory))
+          return;
         void promptResetTraining();
       }}
-      onkeydown={(event) => guardAriaDisabledKeydown(event, pending)}
+      onkeydown={(event) =>
+        guardAriaDisabledKeydown(event, pending || !hasTrainingHistory)}
     >
       <svg
         xmlns="http://www.w3.org/2000/svg"
@@ -899,128 +1105,250 @@
           restored into active scoring.
         </p>
       </div>
-      {#if archivedPreferences.length > 1}
+      <div class="flex flex-wrap items-center gap-2">
+        {#if archivedPreferences.length > 1}
+          <button
+            type="button"
+            id="restore-all-archived-prefs"
+            class="btn preset-tonal px-3 py-1.5 text-xs font-semibold"
+            aria-disabled={pending}
+            aria-busy={pendingKey === 'restore_archived_training'}
+            onclick={(event) => {
+              if (guardAriaDisabledClick(event, pending)) return;
+              void restoreAllArchived(event.currentTarget);
+            }}
+            onkeydown={(event) => guardAriaDisabledKeydown(event, pending)}
+          >
+            Restore all ({archivedPreferences.length})
+          </button>
+        {/if}
         <button
           type="button"
-          id="restore-all-archived-prefs"
-          class="btn preset-tonal px-3 py-1.5 text-xs font-semibold"
+          id="clear-archived-prefs-trigger"
+          class="btn preset-tonal-error px-3 py-1.5 text-xs font-semibold"
           aria-disabled={pending}
-          aria-busy={pendingKey === 'restore_archived_training'}
           onclick={(event) => {
             if (guardAriaDisabledClick(event, pending)) return;
-            void restoreAllArchived(event.currentTarget);
+            void promptClearArchived();
           }}
           onkeydown={(event) => guardAriaDisabledKeydown(event, pending)}
         >
-          Restore all ({archivedPreferences.length})
+          Clear archive
         </button>
-      {/if}
+      </div>
     </div>
 
-    <div class="mt-4 space-y-3">
-      {#each archivedPreferences.slice(0, archivedLimit) as item, i (item.id)}
-        {@const label =
-          item.displayLabel || formatPreferenceLabel(item.label, item.type)}
-        {@const typeLabel =
-          item.displayType || formatPreferenceType(item.type, item.polarity)}
-        {@const archivedAgo = formatReinforcedAgo(item.archived_at)}
-        <div
-          class="glass-card p-4"
-          in:fly={{ y: 8, duration: 240, delay: Math.min(i * 25, 240) }}
+    {#if confirmingClearArchived}
+      <div
+        class="mt-4 space-y-2 rounded border border-error-500/30 bg-error-500/10 p-3"
+        role="group"
+        aria-labelledby="confirm-clear-archived-heading"
+        use:escapeDismiss={{
+          enabled: !pending,
+          onEscape: () => void cancelClearArchived(),
+        }}
+      >
+        <p
+          id="confirm-clear-archived-heading"
+          class="text-xs font-semibold text-error-300"
         >
-          <div class="flex flex-wrap items-start justify-between gap-3">
-            <div class="min-w-0 flex-1 space-y-1.5">
-              <div class="flex flex-wrap items-center gap-2">
-                {#if item.polarity === 'positive'}
-                  <span
-                    class="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-bold uppercase tracking-wider text-success-300"
-                    style="background: color-mix(in oklch, var(--color-success-500) 15%, transparent);"
-                  >
-                    Preferred
-                  </span>
-                {:else if item.polarity === 'neutral'}
-                  <span
-                    class="inline-flex items-center gap-1 rounded border border-white/10 bg-surface-200/10 px-2 py-0.5 text-[11px] font-bold uppercase tracking-wider text-surface-200"
-                  >
-                    Balanced
-                  </span>
-                {:else}
-                  <span
-                    class="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-bold uppercase tracking-wider text-warning-300"
-                    style="background: color-mix(in oklch, var(--color-warning-500) 15%, transparent);"
-                  >
-                    Avoided
-                  </span>
-                {/if}
-                <span
-                  class="inline-flex items-center rounded bg-surface-200/10 px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wider text-surface-300"
-                >
-                  {typeLabel}
-                </span>
-                <span
-                  class="inline-flex items-center rounded bg-surface-200/10 px-2 py-0.5 text-[11px] text-surface-300"
-                >
-                  {item.archive_reason === 'reset_training'
-                    ? 'Training reset'
-                    : 'Removed'}{archivedAgo ? ` · ${archivedAgo}` : ''}
-                </span>
-              </div>
-              <div
-                class="text-sm font-semibold"
-                style="color: var(--color-surface-50);"
-              >
-                {label}
-              </div>
-              {#if item.explanation && item.explanation.trim()}
-                <p class="text-xs leading-relaxed text-surface-300">
-                  {item.explanation}
-                </p>
-              {/if}
-              <p class="text-xs text-surface-300">
-                {#if item.polarity === 'neutral' || (item.opposing_evidence_count && item.opposing_evidence_count > 0)}
-                  {(item.strength * 100).toFixed(0)}% net strength · {item.evidence_count}
-                  {item.polarity === 'negative' ? 'negative' : 'positive'} · {item.opposing_evidence_count ??
-                    0}
-                  {item.polarity === 'negative' ? 'positive' : 'negative'}
-                {:else}
-                  {(item.strength * 100).toFixed(0)}% decayed strength · {item.evidence_count}
-                  {item.evidence_count === 1 ? 'interaction' : 'interactions'}
-                {/if}
-              </p>
-            </div>
+          Permanently clear {archivedPreferences.length} archived {archivedPreferences.length ===
+          1
+            ? 'preference'
+            : 'preferences'}?
+        </p>
+        <p class="text-xs text-surface-300">
+          Cleared rules cannot be restored later.
+        </p>
+        <div class="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            id="confirm-clear-archived-prefs"
+            class="btn preset-tonal-error px-3 py-1.5 text-xs font-semibold"
+            aria-disabled={pending}
+            aria-busy={pendingKey === 'clear_archived_training'}
+            onclick={(event) => {
+              if (guardAriaDisabledClick(event, pending)) return;
+              void clearAllArchived(event.currentTarget);
+            }}
+            onkeydown={(event) => guardAriaDisabledKeydown(event, pending)}
+          >
+            Confirm clear archive
+          </button>
+          <button
+            type="button"
+            class="btn preset-tonal px-3 py-1.5 text-xs"
+            aria-disabled={pending}
+            onclick={(event) => {
+              if (guardAriaDisabledClick(event, pending)) return;
+              void cancelClearArchived();
+            }}
+            onkeydown={(event) => guardAriaDisabledKeydown(event, pending)}
+          >
+            Cancel
+          </button>
+        </div>
+      </div>
+    {/if}
 
-            <div class="flex flex-none items-center gap-2">
-              <button
-                type="button"
-                id="restore-pref-{item.id}"
-                class="btn preset-tonal px-3 py-1.5 text-xs font-semibold"
-                aria-label={`Restore preference "${label}"`}
-                aria-disabled={pending}
-                aria-busy={pendingKey === `restore_pref_${item.id}`}
-                onclick={(event) => {
-                  if (guardAriaDisabledClick(event, pending)) return;
-                  void restorePreference(item, event.currentTarget);
-                }}
-                onkeydown={(event) => guardAriaDisabledKeydown(event, pending)}
-              >
-                Restore
-              </button>
+    <div class="mt-4">
+      <input
+        id="archived-preferences-search"
+        type="search"
+        bind:value={archiveSearchQuery}
+        placeholder="Search archived preferences…"
+        aria-label="Search archived preferences"
+        class="input glass-input w-full text-xs"
+      />
+    </div>
+
+    {#if filteredArchivedPreferences.length === 0}
+      <div
+        class="glass-card mt-4 p-5 text-center text-xs text-surface-300"
+        in:fade={{ duration: 180 }}
+      >
+        <p class="font-medium text-surface-100">
+          No archived preferences match "{archiveSearchQuery.trim()}".
+        </p>
+        <button
+          type="button"
+          class="btn preset-tonal mt-3 px-3 py-1.5 text-xs font-semibold"
+          onclick={(event) => {
+            const guard = createFocusGuard(event.currentTarget);
+            archiveSearchQuery = '';
+            void tick().then(() =>
+              guard.restore(() =>
+                findElementById('archived-preferences-search'),
+              ),
+            );
+          }}
+        >
+          Clear search
+        </button>
+      </div>
+    {:else}
+      <div class="mt-4 space-y-3">
+        {#each filteredArchivedPreferences.slice(0, archivedLimit) as item, i (item.id)}
+          {@const label =
+            item.displayLabel || formatPreferenceLabel(item.label, item.type)}
+          {@const typeLabel =
+            item.displayType || formatPreferenceType(item.type, item.polarity)}
+          {@const archivedAgo = formatReinforcedAgo(item.archived_at)}
+          <div
+            class="glass-card p-4"
+            in:fly={{ y: 8, duration: 240, delay: Math.min(i * 25, 240) }}
+          >
+            <div class="flex flex-wrap items-start justify-between gap-3">
+              <div class="min-w-0 flex-1 space-y-1.5">
+                <div class="flex flex-wrap items-center gap-2">
+                  {#if item.polarity === 'positive'}
+                    <span
+                      class="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-bold uppercase tracking-wider text-success-300"
+                      style="background: color-mix(in oklch, var(--color-success-500) 15%, transparent);"
+                    >
+                      Preferred
+                    </span>
+                  {:else if item.polarity === 'neutral'}
+                    <span
+                      class="inline-flex items-center gap-1 rounded border border-white/10 bg-surface-200/10 px-2 py-0.5 text-[11px] font-bold uppercase tracking-wider text-surface-200"
+                    >
+                      Balanced
+                    </span>
+                  {:else}
+                    <span
+                      class="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-bold uppercase tracking-wider text-warning-300"
+                      style="background: color-mix(in oklch, var(--color-warning-500) 15%, transparent);"
+                    >
+                      Avoided
+                    </span>
+                  {/if}
+                  <span
+                    class="inline-flex items-center rounded bg-surface-200/10 px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wider text-surface-300"
+                  >
+                    {typeLabel}
+                  </span>
+                  <span
+                    class="inline-flex items-center rounded bg-surface-200/10 px-2 py-0.5 text-[11px] text-surface-300"
+                  >
+                    {item.archive_reason === 'reset_training'
+                      ? 'Training reset'
+                      : 'Removed'}{archivedAgo ? ` · ${archivedAgo}` : ''}
+                  </span>
+                </div>
+                <div
+                  class="text-sm font-semibold"
+                  style="color: var(--color-surface-50);"
+                >
+                  {label}
+                </div>
+                {#if item.explanation && item.explanation.trim()}
+                  <p class="text-xs leading-relaxed text-surface-300">
+                    {item.explanation}
+                  </p>
+                {/if}
+                <p class="text-xs text-surface-300">
+                  {#if item.polarity === 'neutral' || (item.opposing_evidence_count && item.opposing_evidence_count > 0)}
+                    {(item.strength * 100).toFixed(0)}% net strength · {item.evidence_count}
+                    {item.polarity === 'negative' ? 'negative' : 'positive'} · {item.opposing_evidence_count ??
+                      0}
+                    {item.polarity === 'negative' ? 'positive' : 'negative'}
+                  {:else}
+                    {(item.strength * 100).toFixed(0)}% decayed strength · {item.evidence_count}
+                    {item.evidence_count === 1 ? 'interaction' : 'interactions'}
+                  {/if}
+                </p>
+              </div>
+
+              <div class="flex flex-none items-center gap-2">
+                <button
+                  type="button"
+                  id="restore-pref-{item.id}"
+                  class="btn preset-tonal px-3 py-1.5 text-xs font-semibold"
+                  aria-label={`Restore preference "${label}"`}
+                  aria-disabled={pending}
+                  aria-busy={pendingKey === `restore_pref_${item.id}`}
+                  onclick={(event) => {
+                    if (guardAriaDisabledClick(event, pending)) return;
+                    void restorePreference(item, event.currentTarget);
+                  }}
+                  onkeydown={(event) =>
+                    guardAriaDisabledKeydown(event, pending)}
+                >
+                  Restore
+                </button>
+                <button
+                  type="button"
+                  id="delete-archived-pref-{item.id}"
+                  class="btn preset-tonal-error px-3 py-1.5 text-xs"
+                  aria-label={`Remove archived preference "${label}"`}
+                  aria-disabled={pending}
+                  aria-busy={pendingKey === `delete_archived_pref_${item.id}`}
+                  onclick={(event) => {
+                    if (guardAriaDisabledClick(event, pending)) return;
+                    void deleteArchivedPreference(item, event.currentTarget);
+                  }}
+                  onkeydown={(event) =>
+                    guardAriaDisabledKeydown(event, pending)}
+                >
+                  Remove
+                </button>
+              </div>
             </div>
           </div>
-        </div>
-      {/each}
+        {/each}
 
-      {#if archivedPreferences.length > archivedLimit}
-        <button
-          bind:this={showMoreArchivedButtonEl}
-          type="button"
-          class="btn preset-tonal mt-2 w-full py-2 text-xs"
-          onclick={(event) => void showMoreArchived(event.currentTarget)}
-        >
-          Show more archived preferences ({archivedPreferences.length -
-            archivedLimit} remaining)
-        </button>
-      {/if}
-    </div>
+        {#if filteredArchivedPreferences.length > archivedLimit}
+          <button
+            bind:this={showMoreArchivedButtonEl}
+            type="button"
+            class="btn preset-tonal mt-2 w-full py-2 text-xs"
+            onclick={(event) => void showMoreArchived(event.currentTarget)}
+          >
+            Show more archived preferences ({filteredArchivedPreferences.length -
+              archivedLimit} remaining)
+          </button>
+        {/if}
+      </div>
+    {/if}
   </section>
 {/if}
