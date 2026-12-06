@@ -14,6 +14,7 @@ import {
   getOpenSidebarCategories,
   getSidebarUnreadOnly,
   getUnreadToggleHref,
+  previewClearCategorySavedSearches,
   removeSidebarCategory,
   renameSidebarCategory,
   resetSidebarSessionStateForTests,
@@ -131,9 +132,9 @@ describe('sidebar-state utilities', () => {
     const all = filterSidebarFeedGroups(feeds, false);
     expect(all.visibleFeedCount).toBe(4);
     expect(all.groups.map((g) => [g.category, g.unreadCount])).toEqual([
-      ['', 2],
       ['AI', 4],
       ['News', 0],
+      ['', 2],
     ]);
 
     const unread = filterSidebarFeedGroups(feeds, true);
@@ -145,8 +146,8 @@ describe('sidebar-state utilities', () => {
         unreadCount: g.unreadCount,
       })),
     ).toEqual([
-      { category: '', feedIds: ['f4'], unreadCount: 2 },
       { category: 'AI', feedIds: ['f1'], unreadCount: 4 },
+      { category: '', feedIds: ['f4'], unreadCount: 2 },
     ]);
   });
 
@@ -389,6 +390,59 @@ describe('sidebar-state utilities', () => {
         query: 'category:"Engineering & Infra" is:unread',
       },
       { id: 's2', name: 'Design', query: 'category:Design' },
+    ]);
+
+    const clearCandidates = [
+      {
+        id: 's-multi',
+        name: 'Engineering Unread',
+        query: 'category:"Engineering & Infra" is:unread',
+        sort: 'relevance' as const,
+      },
+      {
+        id: 's-pure',
+        name: 'Pure Engineering',
+        query: 'category:"Engineering & Infra"',
+        sort: 'recent' as const,
+      },
+      {
+        id: 's-other',
+        name: 'Design',
+        query: 'category:Design',
+        sort: 'recent' as const,
+      },
+    ];
+
+    const preview = previewClearCategorySavedSearches(
+      clearCandidates,
+      'Engineering & Infra',
+    );
+    expect(preview.updated).toEqual([
+      {
+        search: clearCandidates[0],
+        nextQuery: 'is:unread',
+      },
+    ]);
+    expect(preview.deleted).toEqual([clearCandidates[1]]);
+
+    expect(
+      applyFeedStateMutationToSearches(clearCandidates, {
+        type: 'clear_category',
+        category: 'Engineering & Infra',
+      }),
+    ).toEqual([
+      {
+        id: 's-multi',
+        name: 'Engineering Unread',
+        query: 'is:unread',
+        sort: 'relevance',
+      },
+      {
+        id: 's-other',
+        name: 'Design',
+        query: 'category:Design',
+        sort: 'recent',
+      },
     ]);
   });
 });

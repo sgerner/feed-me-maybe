@@ -1,6 +1,9 @@
 import { normalizeCategory } from '#lib/category.ts';
 import {
   buildSearchQuery,
+  MAX_SEARCH_LENGTH,
+  parseSearchQuery,
+  removeCategoryFromSearchQuery,
   renameCategoryInSearchQuery,
   resolveEffectiveSearchSort,
   splitSearchStateFilters,
@@ -247,7 +250,11 @@ export function filterSidebarFeedGroups<T extends SidebarFeedItem>(
 
   const groups = Object.entries(grouped)
     .filter(([, list]) => list.length > 0)
-    .sort(([left], [right]) => left.localeCompare(right))
+    .sort(([left], [right]) => {
+      if (!left && right) return 1;
+      if (left && !right) return -1;
+      return left.localeCompare(right);
+    })
     .map(([category, list]) => ({
       category,
       feeds: list,
@@ -559,23 +566,95 @@ export function applyFeedStateMutationToCategories(
   return Array.from(set).sort((a, b) => a.localeCompare(b));
 }
 
+export type ClearCategorySavedSearchPreview<T extends { query: string }> = {
+  updated: Array<{ search: T; nextQuery: string }>;
+  deleted: T[];
+};
+
+export function previewClearCategorySavedSearches<T extends { query: string }>(
+  searches: readonly T[],
+  sourceCategory: string,
+  options: { caseInsensitive?: boolean } = {},
+): ClearCategorySavedSearchPreview<T> {
+  const updated: Array<{ search: T; nextQuery: string }> = [];
+  const deleted: T[] = [];
+
+  for (const search of searches) {
+    const nextQuery = removeCategoryFromSearchQuery(
+      search.query,
+      sourceCategory,
+      options,
+    );
+    if (nextQuery === search.query) {
+      continue;
+    }
+    if (!nextQuery.trim()) {
+      deleted.push(search);
+      continue;
+    }
+    if (nextQuery.length > MAX_SEARCH_LENGTH) {
+      continue;
+    }
+    try {
+      parseSearchQuery(nextQuery);
+      updated.push({ search, nextQuery });
+    } catch {
+      deleted.push(search);
+    }
+  }
+
+  return { updated, deleted };
+}
+
 export function applyFeedStateMutationToSearches<T extends { query: string }>(
   searches: readonly T[],
   mutation: FeedStateMutation,
 ): T[] {
-  if (mutation.type !== 'rename_category') {
-    return [...searches];
+  if (mutation.type === 'rename_category') {
+    return searches.map((search) => {
+      const rewritten = renameCategoryInSearchQuery(
+        search.query,
+        mutation.category,
+        mutation.nextCategory,
+      );
+      return rewritten === search.query
+        ? search
+        : { ...search, query: rewritten };
+    });
   }
-  return searches.map((search) => {
-    const rewritten = renameCategoryInSearchQuery(
-      search.query,
-      mutation.category,
-      mutation.nextCategory,
-    );
-    return rewritten === search.query
-      ? search
-      : { ...search, query: rewritten };
-  });
+
+  if (mutation.type === 'clear_category') {
+    const result: T[] = [];
+    for (const search of searches) {
+      const rewritten = removeCategoryFromSearchQuery(
+        search.query,
+        mutation.category,
+      );
+      if (rewritten === search.query) {
+        result.push(search);
+        continue;
+      }
+      if (!rewritten.trim()) {
+        continue;
+      }
+      if (rewritten.length > MAX_SEARCH_LENGTH) {
+        result.push(search);
+        continue;
+      }
+      try {
+        parseSearchQuery(rewritten);
+        result.push({
+          ...search,
+          query: rewritten,
+        });
+      } catch {
+        // Pure or invalid remaining query after stripping category filter is deleted.
+      }
+    }
+    return result;
+  }
+
+  return [...searches];
 }
 
 export const SHELL_FEED_STATE_CONTEXT_KEY = 'feed-me-maybe:shell-feed-state';
