@@ -18,6 +18,7 @@
     type HandoffFocusOptions,
   } from '#lib/utils/focus.ts';
   import {
+    extractClientUrlCredentials,
     formatDisplaySiteUrl,
     formatPreviewPostDate,
     formatWeeklyPostRate,
@@ -223,55 +224,6 @@
 
   function formDisabledHelper(isBusy: boolean, isDisabled: boolean): boolean {
     return isBusy || isDisabled;
-  }
-
-  function extractClientUrlCredentials(rawUrl: string): {
-    cleanUrl: string;
-    origin: string | null;
-    username: string;
-    password: string;
-  } {
-    const trimmed = rawUrl.trim();
-    if (/^@[a-z0-9_.-]+@[^/\s?#]+\/?$/i.test(trimmed)) {
-      return { cleanUrl: rawUrl, origin: null, username: '', password: '' };
-    }
-    const unwrapped = /^feed:(https?:\/\/.+)$/i.test(trimmed)
-      ? trimmed.replace(/^feed:/i, '')
-      : /^feed:\/\/(.+)$/i.test(trimmed)
-        ? /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed.slice(7))
-          ? trimmed.slice(7)
-          : `https://${trimmed.slice(7)}`
-        : trimmed;
-    try {
-      const parsed = new URL(unwrapped);
-      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-        return { cleanUrl: rawUrl, origin: null, username: '', password: '' };
-      }
-      let username = '';
-      let password = '';
-      if (parsed.username) {
-        try {
-          username = decodeURIComponent(parsed.username);
-        } catch {
-          username = parsed.username;
-        }
-      }
-      if (parsed.password) {
-        try {
-          password = decodeURIComponent(parsed.password);
-        } catch {
-          password = parsed.password;
-        }
-      }
-      return {
-        cleanUrl: `${parsed.protocol}//${parsed.host}${parsed.pathname}${parsed.search}${parsed.hash}`,
-        origin: parsed.origin,
-        username,
-        password,
-      };
-    } catch {
-      return { cleanUrl: rawUrl, origin: null, username: '', password: '' };
-    }
   }
 
   function setBusy(nextBusy: boolean) {

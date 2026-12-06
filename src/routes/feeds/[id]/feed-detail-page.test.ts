@@ -308,6 +308,9 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
     const categoryModuleUrl = pathToFileURL(
       path.join(repoRoot, 'src/lib/category.ts'),
     ).href;
+    const redirectBannerModuleUrl = pathToFileURL(
+      path.join(repoRoot, 'src/lib/redirect-banner.ts'),
+    ).href;
     const focusModuleUrl = pathToFileURL(
       path.join(repoRoot, 'src/lib/utils/focus.ts'),
     ).href;
@@ -406,6 +409,10 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
         .replace(
           /from\s+['"]#lib\/category\.ts['"]/g,
           `from ${JSON.stringify(categoryModuleUrl)}`,
+        )
+        .replace(
+          /from\s+['"]#lib\/redirect-banner\.ts['"]/g,
+          `from ${JSON.stringify(redirectBannerModuleUrl)}`,
         )
         .replace(
           /from\s+['"]#lib\/constants\/article-open-modes\.ts['"]/g,
@@ -1642,6 +1649,7 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
         body: JSON.stringify({
           url: 'https://www.youtube.com/feeds/videos.xml?playlist_id=UUSHAuUUnT6oDeKwE6v1NGQxug',
           discover: false,
+          origin_url: 'https://www.youtube.com/@TED',
           candidateTitle: 'TED — Shorts',
         }),
       }),
