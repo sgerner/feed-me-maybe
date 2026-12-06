@@ -38,6 +38,7 @@ export type PreferenceMemoryDelta = {
   label: string;
   polarity: 'positive' | 'negative';
   delta: number;
+  reversed?: boolean;
 };
 
 type PreferenceUpsertResult = {
@@ -876,6 +877,7 @@ export function resolveArchivedPreferences(
 ): ResolvedArchivedPreference[] {
   const now = options.now ?? Date.now();
   const decayMissingFromEpoch = Boolean(options.decayMissingFromEpoch);
+  const validRows: PreferenceMemoryInputRow[] = [];
   const grouped = new Map<
     string,
     {
@@ -950,6 +952,19 @@ export function resolveArchivedPreferences(
     const decayedMass = storedMass * decayMultiplier;
     const decayedEvidence = evidence * decayMultiplier;
 
+    validRows.push({
+      id: rowId,
+      type: normalized.type,
+      label: normalized.label,
+      polarity,
+      strength: row.strength,
+      raw_mass: row.raw_mass,
+      evidence_count: evidence,
+      last_reinforced: lastReinforced,
+      explanation: row.explanation,
+      created_at: row.created_at,
+    });
+
     const key = `${normalized.type}|${normalized.label}`;
     const existing = grouped.get(key);
     const current = existing || {
@@ -1010,53 +1025,74 @@ export function resolveArchivedPreferences(
     grouped.set(key, current);
   }
 
+  const netByKey = new Map(
+    resolveNetPreferences(validRows, {
+      now,
+      decayMissingFromEpoch,
+    }).map((item) => [`${item.type}|${item.label}`, item]),
+  );
+
   const resolved: ResolvedArchivedPreference[] = [];
-  for (const item of grouped.values()) {
-    const netMass = item.positiveMass - item.negativeMass;
+  for (const [key, item] of grouped.entries()) {
+    const net = netByKey.get(key);
     const hasBothPolarities =
       item.positiveEvidenceCount > 0 && item.negativeEvidenceCount > 0;
 
     let polarity: 'positive' | 'negative' | 'neutral';
     let strength: number;
     let signedStrength: number;
+    let netMass: number;
+    let positiveStrength: number;
+    let negativeStrength: number;
+    let positiveMass: number;
+    let negativeMass: number;
+    let evidenceCount: number;
+    let positiveEvidenceCount: number;
+    let negativeEvidenceCount: number;
+    let opposingEvidenceCount: number;
+    let positiveDecayedEvidence: number;
+    let negativeDecayedEvidence: number;
 
-    if (Math.abs(netMass) <= NET_MASS_EPSILON) {
-      if (hasBothPolarities) {
-        polarity = 'neutral';
-        strength = 0;
-        signedStrength = 0;
-      } else if (item.positiveEvidenceCount > 0) {
-        polarity = 'positive';
-        strength = 0;
-        signedStrength = 0;
-      } else {
-        polarity = 'negative';
-        strength = 0;
-        signedStrength = 0;
-      }
+    if (net) {
+      polarity = net.polarity;
+      strength = net.strength;
+      signedStrength = net.signedStrength;
+      netMass = net.netMass;
+      positiveStrength = net.positiveStrength;
+      negativeStrength = net.negativeStrength;
+      positiveMass = net.positiveMass;
+      negativeMass = net.negativeMass;
+      evidenceCount = net.evidenceCount;
+      positiveEvidenceCount = net.positiveEvidenceCount;
+      negativeEvidenceCount = net.negativeEvidenceCount;
+      opposingEvidenceCount = net.opposingEvidenceCount;
+      positiveDecayedEvidence = net.positiveDecayedEvidence;
+      negativeDecayedEvidence = net.negativeDecayedEvidence;
     } else {
-      const candidatePolarity: 'positive' | 'negative' =
-        netMass > 0 ? 'positive' : 'negative';
-      const winningStrength =
-        candidatePolarity === 'positive'
-          ? item.positiveStrength
-          : item.negativeStrength;
-      const candidateStrength = Math.min(
-        1,
-        Math.min(winningStrength, Math.abs(netMass)),
-      );
-      if (hasBothPolarities && candidateStrength <= NET_MASS_EPSILON) {
-        polarity = 'neutral';
-        strength = 0;
-        signedStrength = 0;
-      } else {
-        polarity = candidatePolarity;
-        strength = candidateStrength;
-        signedStrength =
-          candidatePolarity === 'positive'
-            ? candidateStrength
-            : -candidateStrength;
-      }
+      netMass = item.positiveMass - item.negativeMass;
+      positiveStrength = item.positiveStrength;
+      negativeStrength = item.negativeStrength;
+      positiveMass = item.positiveMass;
+      negativeMass = item.negativeMass;
+      positiveEvidenceCount = item.positiveEvidenceCount;
+      negativeEvidenceCount = item.negativeEvidenceCount;
+      positiveDecayedEvidence = item.positiveDecayedEvidence;
+      negativeDecayedEvidence = item.negativeDecayedEvidence;
+      polarity = hasBothPolarities
+        ? 'neutral'
+        : item.positiveEvidenceCount > 0
+          ? 'positive'
+          : 'negative';
+      strength = 0;
+      signedStrength = 0;
+      evidenceCount =
+        polarity === 'negative'
+          ? item.negativeEvidenceCount
+          : item.positiveEvidenceCount;
+      opposingEvidenceCount =
+        polarity === 'negative'
+          ? item.positiveEvidenceCount
+          : item.negativeEvidenceCount;
     }
 
     let rep: ArchivedPolarityRepresentative | null;
@@ -1085,16 +1121,7 @@ export function resolveArchivedPreferences(
           : '';
     }
 
-    const evidenceCount =
-      polarity === 'negative'
-        ? item.negativeEvidenceCount
-        : item.positiveEvidenceCount;
-    const opposingEvidenceCount =
-      polarity === 'negative'
-        ? item.positiveEvidenceCount
-        : item.negativeEvidenceCount;
-
-    const resolvedId = rep?.id || '';
+    const resolvedId = rep?.id || net?.id || '';
     if (!resolvedId) continue;
 
     resolved.push({
@@ -1106,16 +1133,16 @@ export function resolveArchivedPreferences(
       strength,
       signedStrength,
       netMass,
-      positiveStrength: item.positiveStrength,
-      negativeStrength: item.negativeStrength,
-      positiveMass: item.positiveMass,
-      negativeMass: item.negativeMass,
+      positiveStrength,
+      negativeStrength,
+      positiveMass,
+      negativeMass,
       evidenceCount,
-      positiveEvidenceCount: item.positiveEvidenceCount,
-      negativeEvidenceCount: item.negativeEvidenceCount,
+      positiveEvidenceCount,
+      negativeEvidenceCount,
       opposingEvidenceCount,
-      positiveDecayedEvidence: item.positiveDecayedEvidence,
-      negativeDecayedEvidence: item.negativeDecayedEvidence,
+      positiveDecayedEvidence,
+      negativeDecayedEvidence,
       lastReinforced: rep?.lastReinforced || 0,
       explanation,
       createdAt: rep?.createdAt || 0,
@@ -1590,8 +1617,12 @@ export function reversePreferenceMemoryDeltas(
           last_reinforced: number;
         }
       | undefined;
-    if (!existing) continue;
+    if (!existing) {
+      delta.reversed = false;
+      continue;
+    }
 
+    delta.reversed = true;
     reversedFeatureKeys.push(`${delta.type}|${delta.label}`);
     const remainingEvidence = Math.max(0, existing.evidence_count - 1);
     const decayMultiplier = getDecayMultiplier(existing.last_reinforced, now);
@@ -1618,15 +1649,18 @@ export function reversePreferenceMemoryDeltas(
 export function reversePreferenceMemoryDeltasBatch(
   events: Array<{ deltas: unknown; timestamp: number }>,
 ): string[] {
+  type ParsedReversalDelta = PreferenceMemoryDelta & {
+    source: Partial<PreferenceMemoryDelta>;
+  };
   const parsedEvents: Array<{
-    deltas: PreferenceMemoryDelta[];
+    deltas: ParsedReversalDelta[];
     timestamp: number;
   }> = [];
   const candidateIds = new Set<string>();
 
   for (const event of events) {
     if (!Array.isArray(event.deltas)) continue;
-    const valid: PreferenceMemoryDelta[] = [];
+    const valid: ParsedReversalDelta[] = [];
     for (const item of event.deltas) {
       if (!item || typeof item !== 'object') continue;
       const delta = item as Partial<PreferenceMemoryDelta>;
@@ -1642,6 +1676,7 @@ export function reversePreferenceMemoryDeltasBatch(
         continue;
       }
       valid.push({
+        source: delta,
         preferenceId: delta.preferenceId,
         type: delta.type,
         label: delta.label,
@@ -1712,9 +1747,11 @@ export function reversePreferenceMemoryDeltasBatch(
         existing.label !== delta.label ||
         existing.polarity !== delta.polarity
       ) {
+        delta.source.reversed = false;
         continue;
       }
 
+      delta.source.reversed = true;
       reversedFeatureKeys.add(`${delta.type}|${delta.label}`);
       const remainingEvidence = Math.max(0, existing.evidence_count - 1);
       const decayMultiplier = getDecayMultiplier(existing.last_reinforced, now);
@@ -1828,6 +1865,9 @@ export function restorePreferenceMemoryDeltasBatch(
         label: delta.label,
         polarity: delta.polarity,
         delta: delta.delta,
+        ...(typeof delta.reversed === 'boolean'
+          ? { reversed: delta.reversed }
+          : {}),
       });
       candidateIds.add(delta.preferenceId);
       uniqueFeaturePairs.set(`${delta.type}\0${delta.label}`, [
@@ -1835,7 +1875,15 @@ export function restorePreferenceMemoryDeltasBatch(
         delta.label,
       ]);
     }
-    restoredDeltasByEvent[eventIndex] = valid;
+    restoredDeltasByEvent[eventIndex] = valid.map(
+      ({ preferenceId, type, label, polarity, delta: d }) => ({
+        preferenceId,
+        type,
+        label,
+        polarity,
+        delta: d,
+      }),
+    );
     if (valid.length > 0) {
       parsedEvents.push({
         eventIndex,
@@ -1867,6 +1915,7 @@ export function restorePreferenceMemoryDeltasBatch(
   const now = Date.now();
   const prefById = new Map<string, RestorablePrefRow>();
   const prefByTriple = new Map<string, RestorablePrefRow>();
+  const maxArchivedAtByFeature = new Map<string, number>();
 
   const registerRow = (row: {
     id: string;
@@ -1950,6 +1999,26 @@ export function restorePreferenceMemoryDeltasBatch(
       created_at: number;
     }>;
     for (const row of rows) registerRow(row);
+
+    const archivedRows = db
+      .prepare(
+        `SELECT type, label, MAX(archived_at) AS max_archived_at
+         FROM user_preference_memory_archive
+         WHERE archive_reason IN ('user_deleted', 'reset_training')
+           AND (type, label) IN (${placeholders})
+         GROUP BY type, label`,
+      )
+      .all(...params) as Array<{
+      type: string;
+      label: string;
+      max_archived_at: number | null;
+    }>;
+    for (const row of archivedRows) {
+      const maxArchivedAt = Number(row.max_archived_at);
+      if (Number.isFinite(maxArchivedAt) && maxArchivedAt > 0) {
+        maxArchivedAtByFeature.set(`${row.type}\0${row.label}`, maxArchivedAt);
+      }
+    }
   }
 
   const changedFeatureKeys = new Set<string>();
@@ -1958,16 +2027,41 @@ export function restorePreferenceMemoryDeltasBatch(
     const updatedDeltas: PreferenceMemoryDelta[] = [];
 
     for (const delta of event.deltas) {
-      const scaledDelta = delta.delta * decayMultiplier;
-      const tripleKey = `${delta.type}\0${delta.label}\0${delta.polarity}`;
+      const maxArchivedAt = maxArchivedAtByFeature.get(
+        `${delta.type}\0${delta.label}`,
+      );
+      if (
+        maxArchivedAt !== undefined &&
+        (!Number.isFinite(event.timestamp) || event.timestamp <= maxArchivedAt)
+      ) {
+        continue;
+      }
+
       const byId = prefById.get(delta.preferenceId);
-      const existing =
+      const exactById =
         byId &&
         byId.type === delta.type &&
         byId.label === delta.label &&
         byId.polarity === delta.polarity
           ? byId
-          : prefByTriple.get(tripleKey);
+          : undefined;
+
+      if (delta.reversed === false) {
+        if (exactById) {
+          updatedDeltas.push({
+            preferenceId: exactById.id,
+            type: delta.type,
+            label: delta.label,
+            polarity: delta.polarity,
+            delta: delta.delta,
+          });
+        }
+        continue;
+      }
+
+      const scaledDelta = delta.delta * decayMultiplier;
+      const tripleKey = `${delta.type}\0${delta.label}\0${delta.polarity}`;
+      const existing = exactById ?? prefByTriple.get(tripleKey);
 
       changedFeatureKeys.add(`${delta.type}|${delta.label}`);
       if (existing) {
@@ -1988,8 +2082,11 @@ export function restorePreferenceMemoryDeltasBatch(
         existing.last_reinforced = now;
         existing.isDirty = true;
         updatedDeltas.push({
-          ...delta,
           preferenceId: existing.id,
+          type: delta.type,
+          label: delta.label,
+          polarity: delta.polarity,
+          delta: delta.delta,
         });
       } else {
         const createdAt =
@@ -2017,8 +2114,11 @@ export function restorePreferenceMemoryDeltasBatch(
         prefById.set(created.id, created);
         prefByTriple.set(tripleKey, created);
         updatedDeltas.push({
-          ...delta,
           preferenceId: created.id,
+          type: delta.type,
+          label: delta.label,
+          polarity: delta.polarity,
+          delta: delta.delta,
         });
       }
     }

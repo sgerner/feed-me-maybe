@@ -1307,6 +1307,90 @@ describe('settings API mutations', () => {
           archive_reason: 'user_deleted',
         },
       ]);
+
+      const afterDeleteLoaded = (await load({
+        locals: { sessionId: 's' },
+      } as never)) as {
+        preferences: Array<{ id: string }>;
+        archivedPreferences: Array<{
+          id: string;
+          label: string;
+          polarity: string;
+          strength: number;
+          evidence_count: number;
+          opposing_evidence_count: number;
+        }>;
+      };
+      expect(afterDeleteLoaded.preferences).toEqual([]);
+      expect(afterDeleteLoaded.archivedPreferences).toHaveLength(1);
+      expect(afterDeleteLoaded.archivedPreferences[0]).toMatchObject({
+        id: 'net-ai-pos',
+        label: 'topic:ai',
+        polarity: 'positive',
+        strength: 1,
+        evidence_count: 8,
+        opposing_evidence_count: 3,
+      });
+
+      const dayMs = 24 * 60 * 60 * 1000;
+      vi.setSystemTime(now + 45 * dayMs);
+      const decayedLoaded = (await load({
+        locals: { sessionId: 's' },
+      } as never)) as {
+        archivedPreferences: Array<{
+          id: string;
+          polarity: string;
+          strength: number;
+          evidence_count: number;
+          opposing_evidence_count: number;
+        }>;
+      };
+      expect(decayedLoaded.archivedPreferences).toHaveLength(1);
+      expect(decayedLoaded.archivedPreferences[0]).toMatchObject({
+        id: 'net-ai-pos',
+        polarity: 'positive',
+        evidence_count: 8,
+        opposing_evidence_count: 3,
+      });
+      expect(decayedLoaded.archivedPreferences[0]!.strength).toBeCloseTo(
+        0.5,
+        5,
+      );
+
+      expect(
+        applySettingsMutation('restore_pref_net-ai-pos', 'true'),
+      ).toMatchObject({ success: true });
+      expect(
+        db
+          .prepare(
+            "SELECT original_id FROM user_preference_memory_archive WHERE label = 'topic:ai'",
+          )
+          .all(),
+      ).toEqual([]);
+
+      const afterRestoreLoaded = (await load({
+        locals: { sessionId: 's' },
+      } as never)) as {
+        preferences: Array<{
+          id: string;
+          label: string;
+          polarity: string;
+          strength: number;
+          evidence_count: number;
+          opposing_evidence_count: number;
+        }>;
+        archivedPreferences: Array<{ id: string }>;
+      };
+      expect(afterRestoreLoaded.archivedPreferences).toEqual([]);
+      expect(afterRestoreLoaded.preferences).toHaveLength(1);
+      expect(afterRestoreLoaded.preferences[0]).toMatchObject({
+        id: 'net-ai-pos',
+        label: 'topic:ai',
+        polarity: 'positive',
+        evidence_count: 8,
+        opposing_evidence_count: 3,
+      });
+      expect(afterRestoreLoaded.preferences[0]!.strength).toBeCloseTo(0.5, 5);
     } finally {
       vi.useRealTimers();
     }
