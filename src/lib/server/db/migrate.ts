@@ -2040,6 +2040,38 @@ const migrations: Migration[] = [
       ensureColumn(db, 'feeds', 'redirected_from_url', 'TEXT');
     },
   },
+  {
+    version: 223,
+    name: 'webhook_delivery_and_job_covering_indexes',
+    apply: (db) => {
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_webhook_activity
+          ON webhook_deliveries (webhook_id, updated_at DESC, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_webhook_status_updated
+          ON webhook_deliveries (webhook_id, status, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_jobs_active_delivery_lookup
+          ON jobs (
+            type,
+            CASE WHEN json_valid(payload) = 1
+                 THEN json_extract(payload, '$.deliveryId') END,
+            status,
+            created_at
+          )
+          WHERE status IN ('queued', 'processing');
+        CREATE INDEX IF NOT EXISTS idx_jobs_active_webhook_lookup
+          ON jobs (
+            type,
+            CASE WHEN json_valid(payload) = 1
+                 THEN json_extract(payload, '$.webhookId') END,
+            status,
+            created_at
+          )
+          WHERE status IN ('queued', 'processing');
+        CREATE INDEX IF NOT EXISTS idx_app_error_logs_source_created
+          ON app_error_logs (source, created_at DESC);
+      `);
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {
@@ -2281,10 +2313,44 @@ export function initializeDatabase(): void {
     "CREATE INDEX IF NOT EXISTS idx_jobs_prunable_completed ON jobs (completed_at) WHERE type IN ('feed_fetch', 'article_crawl', 'ai_process', 'webhook_deliver') AND status IN ('completed', 'failed')",
   ).run();
   db.prepare(
+    `CREATE INDEX IF NOT EXISTS idx_jobs_active_delivery_lookup
+     ON jobs(
+       type,
+       CASE WHEN json_valid(payload) = 1
+            THEN json_extract(payload, '$.deliveryId') END,
+       status,
+       created_at
+     )
+     WHERE status IN ('queued', 'processing')`,
+  ).run();
+  db.prepare(
+    `CREATE INDEX IF NOT EXISTS idx_jobs_active_webhook_lookup
+     ON jobs(
+       type,
+       CASE WHEN json_valid(payload) = 1
+            THEN json_extract(payload, '$.webhookId') END,
+       status,
+       created_at
+     )
+     WHERE status IN ('queued', 'processing')`,
+  ).run();
+  db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_webhook_created ON webhook_deliveries (webhook_id, created_at DESC)',
   ).run();
   db.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_webhook_activity ON webhook_deliveries (webhook_id, updated_at DESC, created_at DESC)',
+  ).run();
+  db.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_webhook_status_updated ON webhook_deliveries (webhook_id, status, updated_at DESC)',
+  ).run();
+  db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_completed ON webhook_deliveries (completed_at)',
+  ).run();
+  db.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_app_error_logs_created ON app_error_logs (created_at)',
+  ).run();
+  db.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_app_error_logs_source_created ON app_error_logs (source, created_at DESC)',
   ).run();
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_interactions_article ON user_interactions(article_id)',

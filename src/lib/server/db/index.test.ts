@@ -335,6 +335,7 @@ describe('Database initialization', () => {
         162,
         172,
         222,
+        223,
       ];
       expect(versions).toEqual(expectedVersions);
       expect(db.pragma('table_info(articles)')).toEqual(
@@ -400,6 +401,27 @@ describe('Database initialization', () => {
         .pluck()
         .all();
       expect(jobIndexes).toContain('idx_jobs_article_lookup');
+      expect(jobIndexes).toContain('idx_jobs_active_delivery_lookup');
+      expect(jobIndexes).toContain('idx_jobs_active_webhook_lookup');
+      const webhookDeliveryIndexes = db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'webhook_deliveries'",
+        )
+        .pluck()
+        .all();
+      expect(webhookDeliveryIndexes).toContain(
+        'idx_webhook_deliveries_webhook_activity',
+      );
+      expect(webhookDeliveryIndexes).toContain(
+        'idx_webhook_deliveries_webhook_status_updated',
+      );
+      const errorLogIndexes = db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'app_error_logs'",
+        )
+        .pluck()
+        .all();
+      expect(errorLogIndexes).toContain('idx_app_error_logs_source_created');
       db.prepare('DELETE FROM schema_migrations WHERE version = 222').run();
 
       // Verify INSERT OR REPLACE and VACUUM keep article_search_map and article_search synchronized
@@ -472,7 +494,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 156, 162, 172, 222,
+        21, 22, 23, 24, 156, 162, 172, 222, 223,
       ]);
       expect(db.pragma('table_info(feeds)')).toEqual(
         expect.arrayContaining([
@@ -577,7 +599,7 @@ describe('Database initialization', () => {
 
       const defaultOut = dockerHarness.run();
       expect(defaultOut).toContain("integrity: 'ok'");
-      expect(defaultOut).toContain('schemaVersion: 222');
+      expect(defaultOut).toContain('schemaVersion: 223');
       expect(defaultOut).toContain('savedArticles: 2');
       expect(dockerHarness.readInvocations().at(-1)).toMatchObject({
         containerName: 'feed-me-maybe',
@@ -587,7 +609,7 @@ describe('Database initialization', () => {
 
       const healthyOut = dockerHarness.run(readonlySnapshot);
       expect(healthyOut).toContain("integrity: 'ok'");
-      expect(healthyOut).toContain('schemaVersion: 222');
+      expect(healthyOut).toContain('schemaVersion: 223');
       expect(healthyOut).toContain('savedArticles: 2');
       expect(healthyOut).toContain(readonlySnapshot);
       expect(dockerHarness.readInvocations().at(-1)).toMatchObject({
@@ -1158,7 +1180,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 156, 162, 172, 222,
+        21, 22, 23, 24, 156, 162, 172, 222, 223,
       ]);
       expect(upgraded.pragma('integrity_check', { simple: true })).toBe('ok');
 
@@ -1377,7 +1399,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 156, 162, 172, 222,
+        21, 22, 23, 24, 156, 162, 172, 222, 223,
       ]);
       expect(
         secondStartup
@@ -1733,6 +1755,7 @@ describe('Database initialization', () => {
           156,
           172,
           222,
+          223,
         ]);
 
         const insFeed = rawV16.prepare(
@@ -1854,7 +1877,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 156, 162, 172, 222,
+        21, 22, 23, 24, 156, 162, 172, 222, 223,
       ]);
       expect(
         db
@@ -2114,6 +2137,7 @@ describe('Database initialization', () => {
           156,
           172,
           222,
+          223,
         ]);
 
         const now = Date.now();
@@ -2430,7 +2454,7 @@ describe('Database initialization', () => {
 
       const expectedVersions = [
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 156, 162, 172, 222,
+        21, 22, 23, 24, 156, 162, 172, 222, 223,
       ];
       expect(
         firstCombined
@@ -2933,7 +2957,7 @@ describe('Database initialization', () => {
       .all();
     expect(afterUpgradeVersions).toEqual([
       1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
-      22, 23, 24, 156, 162, 172, 222,
+      22, 23, 24, 156, 162, 172, 222, 223,
     ]);
     const upgradedIndexes = db
       .prepare(
@@ -3111,7 +3135,7 @@ describe('Database initialization', () => {
         .all(),
     ).toEqual([
       1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
-      22, 23, 24, 156, 162, 172, 222,
+      22, 23, 24, 156, 162, 172, 222, 223,
     ]);
   });
 
@@ -3478,7 +3502,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 156, 162, 172, 222,
+        21, 22, 23, 24, 156, 162, 172, 222, 223,
       ]);
 
       expect(
@@ -3630,7 +3654,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 156, 162, 172, 222,
+        21, 22, 23, 24, 156, 162, 172, 222, 223,
       ]);
     } finally {
       closeDb();
@@ -3786,7 +3810,7 @@ describe('Database initialization', () => {
       const upgradedDb = getDb();
       const expectedUpgradedVersions = [
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 156, 162, 172, 222,
+        21, 22, 23, 24, 156, 162, 172, 222, 223,
       ];
 
       expect(
@@ -3919,6 +3943,88 @@ describe('Database initialization', () => {
       expect(revealFeedSecret(reopenedSecretRow.cookie_header)).toBe(
         'sid=upgraded-cookie',
       );
+    } finally {
+      closeDb();
+      if (previousDbUrl === undefined) {
+        delete process.env.DATABASE_URL;
+      } else {
+        process.env.DATABASE_URL = previousDbUrl;
+      }
+      initializeDatabase();
+      rmSync(upgradeDir, { recursive: true, force: true });
+    }
+  });
+
+  it('upgrades a v222 database to v223 with webhook delivery and active job covering indexes idempotently', async () => {
+    const { closeDb } = await import('./index');
+    const upgradeDir = mkdtempSync(
+      join(tmpdir(), 'feed-me-maybe-v223-upgrade-'),
+    );
+    const upgradeDbPath = join(upgradeDir, 'v222.db');
+    const previousDbUrl = process.env.DATABASE_URL;
+
+    const v223Indexes = [
+      'idx_app_error_logs_source_created',
+      'idx_jobs_active_delivery_lookup',
+      'idx_jobs_active_webhook_lookup',
+      'idx_webhook_deliveries_webhook_activity',
+      'idx_webhook_deliveries_webhook_status_updated',
+    ];
+
+    try {
+      closeDb();
+      process.env.DATABASE_URL = upgradeDbPath;
+      initializeDatabase();
+
+      // Simulate a pre-v223 database by dropping the v223 indexes and migration record
+      const seededDb = getDb();
+      for (const indexName of v223Indexes) {
+        seededDb.exec(`DROP INDEX IF EXISTS ${indexName}`);
+      }
+      seededDb
+        .prepare('DELETE FROM schema_migrations WHERE version = 223')
+        .run();
+      expect(
+        seededDb
+          .prepare(
+            `SELECT name FROM sqlite_master WHERE type = 'index' AND name IN (${v223Indexes.map(() => '?').join(', ')})`,
+          )
+          .pluck()
+          .all(...v223Indexes),
+      ).toEqual([]);
+
+      closeDb();
+      initializeDatabase();
+      const upgradedDb = getDb();
+
+      expect(
+        upgradedDb
+          .prepare('SELECT name FROM schema_migrations WHERE version = 223')
+          .pluck()
+          .get(),
+      ).toBe('webhook_delivery_and_job_covering_indexes');
+
+      expect(
+        upgradedDb
+          .prepare(
+            `SELECT name FROM sqlite_master WHERE type = 'index' AND name IN (${v223Indexes.map(() => '?').join(', ')}) ORDER BY name`,
+          )
+          .pluck()
+          .all(...v223Indexes),
+      ).toEqual(v223Indexes);
+
+      // Second startup must be idempotent
+      closeDb();
+      initializeDatabase();
+      const reopenedDb = getDb();
+      expect(
+        reopenedDb
+          .prepare(
+            `SELECT name FROM sqlite_master WHERE type = 'index' AND name IN (${v223Indexes.map(() => '?').join(', ')}) ORDER BY name`,
+          )
+          .pluck()
+          .all(...v223Indexes),
+      ).toEqual(v223Indexes);
     } finally {
       closeDb();
       if (previousDbUrl === undefined) {

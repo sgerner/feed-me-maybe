@@ -272,6 +272,7 @@ type RawJobRow = {
 };
 
 type QueueOptions = {
+  id?: string;
   now?: number;
   maxAttempts?: number;
   scheduledAt?: number | null;
@@ -2445,6 +2446,7 @@ function enqueueJob(
         : Math.max(scheduledAt, insertRetryFloor ?? 0);
 
     return insertQueuedJobRecord(db, {
+      id: options.id,
       type,
       payload,
       maxAttempts,
@@ -2504,22 +2506,24 @@ export function supersedeWebhookDeliveryJobs(
   const supersededBy = options.supersededBy ?? 'superseded';
 
   const runSupersede = (): number => {
-    const clauses = [
-      'type = ?',
-      "status IN ('queued', 'processing')",
-      'json_valid(payload) = 1',
-    ];
+    const clauses = ['type = ?', "status IN ('queued', 'processing')"];
     const params: Array<string | number> = [WEBHOOK_DELIVER_JOB_TYPE];
     if (filter.deliveryId) {
-      clauses.push("json_extract(payload, '$.deliveryId') = ?");
+      clauses.push(
+        "CASE WHEN json_valid(payload) = 1 THEN json_extract(payload, '$.deliveryId') END = ?",
+      );
       params.push(filter.deliveryId);
     }
     if (filter.webhookId) {
-      clauses.push("json_extract(payload, '$.webhookId') = ?");
+      clauses.push(
+        "CASE WHEN json_valid(payload) = 1 THEN json_extract(payload, '$.webhookId') END = ?",
+      );
       params.push(filter.webhookId);
     }
     if (options.excludeReplay) {
-      clauses.push("COALESCE(json_extract(payload, '$.replay'), 0) != 1");
+      clauses.push(
+        "COALESCE(CASE WHEN json_valid(payload) = 1 THEN json_extract(payload, '$.replay') END, 0) != 1",
+      );
     }
 
     const activeRows = db
@@ -2580,6 +2584,7 @@ export function enqueueWebhookReplayJob(
   deliveryId: string,
   webhookId: string,
   options: {
+    id?: string;
     now?: number;
     maxAttempts?: number;
     scheduledAt?: number | null;
@@ -2593,7 +2598,7 @@ export function enqueueWebhookReplayJob(
     options.scheduledAt === undefined ? now : options.scheduledAt;
 
   const runEnqueueReplay = (): JobRecord => {
-    const id = crypto.randomUUID();
+    const id = options.id ?? crypto.randomUUID();
     supersedeWebhookDeliveryJobs({ deliveryId }, { supersededBy: id, now });
     return insertQueuedJobRecord(db, {
       id,
@@ -2618,6 +2623,7 @@ export function enqueueWebhookDelivery(
   deliveryId: string,
   webhookId: string,
   options: {
+    id?: string;
     replay?: boolean;
     now?: number;
     maxAttempts?: number;
@@ -2626,6 +2632,7 @@ export function enqueueWebhookDelivery(
 ): JobRecord {
   if (options.replay) {
     return enqueueWebhookReplayJob(deliveryId, webhookId, {
+      id: options.id,
       now: options.now,
       maxAttempts: options.maxAttempts,
       scheduledAt: options.scheduledAt,
@@ -2640,11 +2647,152 @@ export function enqueueWebhookDelivery(
     'deliveryId',
     deliveryId,
     {
+      id: options.id,
       now: options.now,
       maxAttempts: options.maxAttempts ?? DEFAULT_WEBHOOK_DELIVER_MAX_ATTEMPTS,
       scheduledAt: options.scheduledAt,
     },
   );
+}
+
+export function enqueueWebhookDeliveriesBatch(
+  items: ReadonlyArray<{
+    deliveryId: string;
+    webhookId: string;
+    id?: string;
+  }>,
+  options: {
+    now: number;
+    maxAttempts?: number;
+    scheduledAt?: number | null;
+  },
+  db: DbConnection = getDb(),
+): string[] {
+  if (items.length === 0) return [];
+  const maxAttempts =
+    options.maxAttempts ?? DEFAULT_WEBHOOK_DELIVER_MAX_ATTEMPTS;
+  const scheduledAt =
+    options.scheduledAt === undefined ? options.now : options.scheduledAt;
+
+  const activeJobIdByDeliveryId = new Map<string, string>();
+  const hasAnyActiveWebhookJob = Boolean(
+    db
+      .prepare(
+        `SELECT 1 FROM jobs
+         WHERE type = ?
+           AND status IN ('queued', 'processing')
+         LIMIT 1`,
+      )
+      .get(WEBHOOK_DELIVER_JOB_TYPE),
+  );
+  if (hasAnyActiveWebhookJob) {
+    const uniqueDeliveryIds = [
+      ...new Set(items.map((item) => item.deliveryId)),
+    ];
+    const lookupChunkSize = 400;
+    for (
+      let offset = 0;
+      offset < uniqueDeliveryIds.length;
+      offset += lookupChunkSize
+    ) {
+      const chunk = uniqueDeliveryIds.slice(offset, offset + lookupChunkSize);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const activeRows = db
+        .prepare(
+          `SELECT
+             id,
+             status,
+             CASE WHEN json_valid(payload) = 1
+                  THEN json_extract(payload, '$.deliveryId') END AS delivery_id
+           FROM jobs
+           WHERE type = ?
+             AND status IN ('queued', 'processing')
+             AND CASE WHEN json_valid(payload) = 1
+                      THEN json_extract(payload, '$.deliveryId') END IN (${placeholders})
+           ORDER BY
+             CASE WHEN status = 'queued' THEN 0 ELSE 1 END ASC,
+             created_at ASC,
+             id ASC`,
+        )
+        .all(WEBHOOK_DELIVER_JOB_TYPE, ...chunk) as Array<{
+        id: string;
+        status: string;
+        delivery_id: string | null;
+      }>;
+      for (const row of activeRows) {
+        if (
+          typeof row.delivery_id === 'string' &&
+          !activeJobIdByDeliveryId.has(row.delivery_id)
+        ) {
+          activeJobIdByDeliveryId.set(row.delivery_id, row.id);
+        }
+      }
+    }
+  }
+
+  const resolvedJobIds: string[] = new Array(items.length);
+  const toInsert: Array<{ jobId: string; payloadJson: string }> = [];
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    const existingId = activeJobIdByDeliveryId.get(item.deliveryId);
+    if (existingId) {
+      resolvedJobIds[i] = existingId;
+      continue;
+    }
+    const jobId = item.id ?? crypto.randomUUID();
+    resolvedJobIds[i] = jobId;
+    activeJobIdByDeliveryId.set(item.deliveryId, jobId);
+    toInsert.push({
+      jobId,
+      payloadJson: JSON.stringify({
+        deliveryId: item.deliveryId,
+        webhookId: item.webhookId,
+      }),
+    });
+  }
+
+  const insertChunkSize = 250;
+  const singleRowSql = "(?, ?, 'queued', ?, '{}', '', 0, ?, ?, ?)";
+  let fullChunkStmt: Database.Statement<unknown[]> | null = null;
+  for (let offset = 0; offset < toInsert.length; offset += insertChunkSize) {
+    const chunk = toInsert.slice(offset, offset + insertChunkSize);
+    const params: Array<string | number | null> = [];
+    for (const row of chunk) {
+      params.push(
+        row.jobId,
+        WEBHOOK_DELIVER_JOB_TYPE,
+        row.payloadJson,
+        maxAttempts,
+        scheduledAt,
+        options.now,
+      );
+    }
+    if (chunk.length === insertChunkSize) {
+      if (!fullChunkStmt) {
+        const fullValuesSql = Array.from(
+          { length: insertChunkSize },
+          () => singleRowSql,
+        ).join(', ');
+        fullChunkStmt = db.prepare<unknown[]>(
+          `INSERT INTO jobs (
+            id, type, status, payload, result, error_message, attempts,
+            max_attempts, scheduled_at, created_at
+          ) VALUES ${fullValuesSql}`,
+        );
+      }
+      fullChunkStmt.run(...params);
+    } else {
+      const valuesSql = chunk.map(() => singleRowSql).join(', ');
+      db.prepare(
+        `INSERT INTO jobs (
+          id, type, status, payload, result, error_message, attempts,
+          max_attempts, scheduled_at, created_at
+        ) VALUES ${valuesSql}`,
+      ).run(...params);
+    }
+  }
+
+  return resolvedJobIds;
 }
 
 export function hasBlockingArticleCrawlJob(
