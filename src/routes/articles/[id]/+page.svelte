@@ -763,6 +763,107 @@
     restoringScroll = false;
   }
 
+  const ARTICLE_LIST_SCROLL_KEY_PREFIX = 'feed-me-maybe:article-list-scroll:';
+
+  function resolveSteppedTargetArticleId(
+    queue: ReaderQueue,
+    currentId: string,
+    dismissed: readonly string[],
+  ): string | null {
+    const trimmed = currentId.trim();
+    if (!trimmed) return null;
+    if (!dismissed.includes(trimmed)) return trimmed;
+    const idx = queue.ids.indexOf(trimmed);
+    if (idx >= 0) {
+      for (let i = idx + 1; i < queue.ids.length; i += 1) {
+        const candidate = queue.ids[i];
+        if (candidate && !dismissed.includes(candidate)) return candidate;
+      }
+      for (let i = idx - 1; i >= 0; i -= 1) {
+        const candidate = queue.ids[i];
+        if (candidate && !dismissed.includes(candidate)) return candidate;
+      }
+    }
+    return trimmed;
+  }
+
+  function syncArticleListScrollState(
+    queue: ReaderQueue | null,
+    currentId: string,
+    dismissed: readonly string[],
+    explicitOrigin?: string | null,
+  ): void {
+    if (!queue || queue.pagination?.kind !== 'articles') return;
+    const queueOrigin = validateStreamOrigin(queue.source);
+    const resolvedExplicit = explicitOrigin
+      ? validateStreamOrigin(explicitOrigin)
+      : null;
+    const origins: string[] = [];
+    if (queueOrigin) origins.push(queueOrigin);
+    if (
+      resolvedExplicit &&
+      queueOrigin &&
+      !origins.includes(resolvedExplicit) &&
+      streamOriginsMatch(resolvedExplicit, queueOrigin)
+    ) {
+      origins.push(resolvedExplicit);
+    }
+    if (origins.length === 0) return;
+
+    const limit = Math.max(1, Math.floor(queue.pagination.limit ?? 25));
+    const initialPage = Math.max(
+      1,
+      Math.floor(queue.pagination.initialPage ?? 1),
+    );
+    const trackedPage = Math.max(
+      initialPage,
+      Math.floor(queue.pagination.page ?? initialPage),
+    );
+    const targetArticleId = resolveSteppedTargetArticleId(
+      queue,
+      currentId,
+      dismissed,
+    );
+    const targetIdx = targetArticleId ? queue.ids.indexOf(targetArticleId) : -1;
+    const currentIdx = queue.ids.indexOf(currentId);
+    const effectiveIdx = targetIdx >= 0 ? targetIdx : currentIdx;
+    const positionalPage =
+      effectiveIdx >= 0
+        ? initialPage + Math.floor(effectiveIdx / limit)
+        : trackedPage;
+    const steppedPage = Math.max(1, trackedPage, positionalPage);
+
+    for (const origin of origins) {
+      const storageKey = `${ARTICLE_LIST_SCROLL_KEY_PREFIX}${origin}`;
+      try {
+        let scrollTop = 0;
+        const existingRaw = sessionStorage.getItem(storageKey);
+        if (existingRaw) {
+          const parsed = JSON.parse(existingRaw) as {
+            scrollTop?: unknown;
+          } | null;
+          if (
+            typeof parsed?.scrollTop === 'number' &&
+            Number.isFinite(parsed.scrollTop) &&
+            parsed.scrollTop >= 0
+          ) {
+            scrollTop = parsed.scrollTop;
+          }
+        }
+        sessionStorage.setItem(
+          storageKey,
+          JSON.stringify({
+            scrollTop,
+            page: steppedPage,
+            ...(targetArticleId ? { targetArticleId } : {}),
+          }),
+        );
+      } catch {
+        // Ignore restricted sessionStorage errors
+      }
+    }
+  }
+
   function persistReaderQueue(
     queue: ReaderQueue | null,
     nextDismissed: readonly string[],
@@ -823,6 +924,7 @@
         ) {
           return;
         }
+        const previousIdsLength = readerQueue.ids.length;
         const updatedQueue = applyQueuePageResponse(
           readerQueue,
           payload,
@@ -831,6 +933,13 @@
         failedPrefetchKey = null;
         readerQueue = updatedQueue;
         persistReaderQueue(updatedQueue, dismissedQueueIds);
+        if (updatedQueue.ids.length > previousIdsLength) {
+          syncArticleListScrollState(
+            updatedQueue,
+            article.id,
+            dismissedQueueIds,
+          );
+        }
       } catch {
         failedPrefetchKey = attemptKey;
       } finally {
@@ -1365,6 +1474,12 @@
         clearTimeout(timeoutId);
       }
     }
+    syncArticleListScrollState(
+      readerQueue,
+      article.id,
+      dismissedQueueIds,
+      destination,
+    );
     await goto(destination, { replace: true }).catch(() => undefined);
   }
 
@@ -3864,6 +3979,12 @@
                 await navigateToReaderNeighbor(destinationId);
                 shortcutShell?.focusMainContent();
               } else {
+                syncArticleListScrollState(
+                  readerQueue,
+                  targetArticleId,
+                  dismissedQueueIds,
+                  returnPath,
+                );
                 await goto(returnPath, { replace: true }).catch(
                   () => undefined,
                 );
