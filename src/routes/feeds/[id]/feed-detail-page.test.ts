@@ -1161,9 +1161,21 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
       },
     });
 
-    // Suspended feed stays enabled (Refresh feed active) and displays Reauth needed badge rather than Disabled
+    // Suspended feed stays enabled (Refresh feed active), displays Reauth needed badge rather than Disabled, and mounts inline redirect banner
     expect(target.textContent).toContain('Reauth needed');
     expect(target.textContent).not.toContain('Disabled');
+    const bannerSection = target.querySelector(
+      'section[aria-labelledby="feed-redirect-banner-heading"]',
+    );
+    expect(bannerSection).not.toBeNull();
+    expect(bannerSection?.textContent).toContain(
+      'Cross-origin redirect requires confirmation',
+    );
+    expect(bannerSection?.textContent).toContain('private.example.com');
+    expect(bannerSection?.textContent).toContain('moved.example.com');
+    expect(findButtonByText(target, 'Authorize redirect')).toBeDefined();
+    expect(findButtonByText(target, 'Update credentials')).toBeDefined();
+    expect(findButtonByText(target, 'Pause feed')).toBeDefined();
     const refreshBtn = findButtonByText(target, 'Refresh feed');
     expect(refreshBtn.getAttribute('aria-disabled')).toBe('false');
 
@@ -1178,7 +1190,7 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
     ) as HTMLInputElement;
     expect(urlInput.value).toBe('https://private.example.com/rss.xml');
 
-    // 1. Entering a 301/308 redirect-loop URL surfaces Redirect loop detected and marks the URL field invalid
+    // 1. Entering a 301/308 redirect-loop URL sends only { url } and surfaces Redirect loop detected
     urlInput.value = 'https://loop-a.example.com/rss.xml';
     urlInput.dispatchEvent(new Event('input', { bubbles: true }));
     await flushUi();
@@ -1192,6 +1204,14 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
     findButtonByText(target, 'Save Changes').click();
     await flushUi();
 
+    expect(mocks.fetchWithCsrf).toHaveBeenLastCalledWith(
+      '/api/feeds/feed-1',
+      expect.objectContaining({
+        method: 'PATCH',
+        body: JSON.stringify({ url: 'https://loop-a.example.com/rss.xml' }),
+      }),
+    );
+
     const alertEl = target.querySelector('[role="alert"]');
     expect(alertEl?.textContent?.trim()).toBe('Redirect loop detected');
     expect(urlInput.getAttribute('aria-invalid')).toBe('true');
@@ -1200,9 +1220,14 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
     );
     expect(mocks.syncOfflineFeedAction).not.toHaveBeenCalled();
 
-    // 2. Submitting the interrupted migration URL clears aria-invalid, updates to canonical URL, swaps badge to Migrated from, and sets resumed: false
+    // 2. Saving a routine metadata edit with unchanged URL sends only the modified field without url or enabled
     urlInput.value = 'https://private.example.com/rss.xml';
     urlInput.dispatchEvent(new Event('input', { bubbles: true }));
+    const categoryInput = target.querySelector(
+      'input[list="feed-detail-categories"]',
+    ) as HTMLInputElement;
+    categoryInput.value = 'SecOps';
+    categoryInput.dispatchEvent(new Event('input', { bubbles: true }));
     await flushUi();
     expect(urlInput.getAttribute('aria-invalid')).toBeNull();
 
@@ -1212,14 +1237,130 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
       json: async () => ({
         feed: {
           id: 'feed-1',
+          url: 'https://private.example.com/rss.xml',
+          title: 'Private Feed',
+          category: 'SecOps',
+          enabled: 1,
+          poll_suspended_reason: 'auth_redirect',
+          error_count: 1,
+          last_error:
+            'Cross-origin permanent redirect to https://moved.example.com/rss.xml paused to protect stored credentials.',
+        },
+      }),
+    });
+
+    findButtonByText(target, 'Save Changes').click();
+    await flushUi();
+
+    expect(mocks.fetchWithCsrf).toHaveBeenLastCalledWith(
+      '/api/feeds/feed-1',
+      expect.objectContaining({
+        method: 'PATCH',
+        body: JSON.stringify({ category: 'SecOps' }),
+      }),
+    );
+
+    // 3. Clicking Authorize redirect in the inline banner sends { confirm_redirect: true }, updates to canonical URL, swaps badge to Migrated from, and sets resumed: false
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        feed: {
+          id: 'feed-1',
           url: 'https://moved.example.com/rss.xml',
           redirected_from_url: 'https://private.example.com/rss.xml',
           title: 'Moved Feed',
-          category: 'Security',
+          category: 'SecOps',
           enabled: 1,
           poll_suspended_reason: null,
           error_count: 0,
           last_error: null,
+        },
+      }),
+    });
+
+    findButtonByText(target, 'Authorize redirect').click();
+    await flushUi();
+
+    expect(mocks.fetchWithCsrf).toHaveBeenLastCalledWith(
+      '/api/feeds/feed-1',
+      expect.objectContaining({
+        method: 'PATCH',
+        body: JSON.stringify({ confirm_redirect: true }),
+      }),
+    );
+    expect(urlInput.value).toBe('https://moved.example.com/rss.xml');
+    expect(target.textContent).not.toContain('Reauth needed');
+    expect(
+      target.querySelector(
+        'section[aria-labelledby="feed-redirect-banner-heading"]',
+      ),
+    ).toBeNull();
+    expect(target.textContent).toContain(
+      'Migrated from https://private.example.com/rss.xml',
+    );
+    expect(mocks.syncOfflineFeedAction).toHaveBeenLastCalledWith(
+      'reader',
+      ['feed-1'],
+      expect.objectContaining({
+        type: 'update',
+        enabled: true,
+        title: 'Moved Feed',
+        category: 'SecOps',
+      }),
+      { resumed: false },
+    );
+  });
+
+  it('supports Update credentials one-step redirect confirmation and Pause feed from the inline recovery banner without modals', async () => {
+    const target = mountFeedDetail({
+      feed: {
+        id: 'feed-1',
+        title: 'Subscriber Dispatch',
+        url: 'https://old.publisher.example/feed.xml',
+        category: 'News',
+        enabled: 1,
+        has_auth_password: true,
+        error_count: 1,
+        poll_suspended_reason: 'auth_redirect',
+        last_error:
+          'Cross-origin permanent redirect to https://cdn.publisher-new.example/feed.xml paused to protect stored credentials.',
+      },
+    });
+
+    expect(target.querySelector('[role="alertdialog"]')).toBeNull();
+    expect(target.querySelector('[role="dialog"]')).toBeNull();
+
+    // 1. Update credentials opens settings, focuses password input, and includes confirm_redirect: true on save
+    findButtonByText(target, 'Update credentials').click();
+    await flushUi();
+
+    const passwordInput = target.querySelector(
+      '#feed-settings-auth-password',
+    ) as HTMLInputElement;
+    expect(passwordInput).not.toBeNull();
+    expect(document.activeElement).toBe(passwordInput);
+
+    passwordInput.value = 'rotated-secret-2026';
+    passwordInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        feed: {
+          id: 'feed-1',
+          url: 'https://cdn.publisher-new.example/feed.xml',
+          redirected_from_url: 'https://old.publisher.example/feed.xml',
+          title: 'Subscriber Dispatch',
+          category: 'News',
+          enabled: 1,
+          has_auth_password: true,
+          poll_suspended_reason: 'duplicate_redirect',
+          error_count: 1,
+          last_error:
+            'Permanent redirect target https://merged.publisher.example/feed.xml is already subscribed.',
         },
       }),
     });
@@ -1232,36 +1373,56 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
       expect.objectContaining({
         method: 'PATCH',
         body: JSON.stringify({
-          url: 'https://private.example.com/rss.xml',
-          category: 'Security',
-          enabled: true,
-          open_mode: null,
-          use_proxy: false,
-          fetch_full_text: false,
-          css_selector: '',
-          auth_username: '',
-          user_agent: '',
-          remove_selector: '',
-          poll_interval_mins: null,
+          auth_password: 'rotated-secret-2026',
+          confirm_redirect: true,
         }),
       }),
     );
-    expect(urlInput.value).toBe('https://moved.example.com/rss.xml');
-    expect(target.textContent).not.toContain('Reauth needed');
-    expect(target.textContent).toContain(
-      'Migrated from https://private.example.com/rss.xml',
+
+    // 2. duplicate_redirect banner renders all recovery actions and lets the reader Pause feed inline
+    const dupBanner = target.querySelector(
+      'section[aria-labelledby="feed-redirect-banner-heading"]',
     );
-    expect(mocks.syncOfflineFeedAction).toHaveBeenCalledWith(
-      'reader',
-      ['feed-1'],
-      expect.objectContaining({
-        type: 'update',
-        enabled: true,
-        title: 'Moved Feed',
-        category: 'Security',
+    expect(dupBanner?.textContent).toContain(
+      'Redirect target matches an existing subscription',
+    );
+    expect(
+      Array.from(dupBanner?.querySelectorAll('button') ?? []).map((btn) =>
+        btn.textContent?.trim(),
+      ),
+    ).toEqual(['Authorize redirect', 'Update credentials', 'Pause feed']);
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        feed: {
+          id: 'feed-1',
+          url: 'https://cdn.publisher-new.example/feed.xml',
+          title: 'Subscriber Dispatch',
+          category: 'News',
+          enabled: 0,
+          poll_suspended_reason: 'duplicate_redirect',
+          error_count: 1,
+        },
       }),
-      { resumed: false },
+    });
+
+    findButtonByText(target, 'Pause feed').click();
+    await flushUi();
+
+    expect(mocks.fetchWithCsrf).toHaveBeenLastCalledWith(
+      '/api/feeds/feed-1',
+      expect.objectContaining({
+        method: 'PATCH',
+        body: JSON.stringify({ enabled: false }),
+      }),
     );
+    expect(
+      target.querySelector(
+        'section[aria-labelledby="feed-redirect-banner-heading"]',
+      ),
+    ).toBeNull();
   });
 
   it('replaces Saved badges with Password unreadable and Cookie unreadable badges on /feeds/[id] while keeping Clear controls and non-URL saves functional', async () => {

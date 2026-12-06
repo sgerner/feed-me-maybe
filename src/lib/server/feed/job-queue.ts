@@ -20,7 +20,10 @@ import {
   hasInteractiveCrawlUpgrade,
   settlePendingAiMetadataAsSkipped,
 } from '#lib/server/ai/eligibility.ts';
-import { markTrackedReadyRowsWithChangedPromptsStale } from '#lib/server/ai/prompt-snapshots.ts';
+import {
+  hasMatchingPersistedPromptSnapshot,
+  markTrackedReadyRowsWithChangedPromptsStale,
+} from '#lib/server/ai/prompt-snapshots.ts';
 import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import {
   sqlArticleAiUnsettled,
@@ -2054,10 +2057,50 @@ export function enqueueWebhookDelivery(
 
 export function hasBlockingArticleCrawlJob(
   articleId: string,
-  settings: CrawlExtractionSettings,
+  settings: {
+    cssSelector: string;
+    useProxy: boolean;
+    authFingerprint?: string;
+  },
   db = getDb(),
   now = Date.now(),
 ): boolean {
+  let effectiveSettings: CrawlExtractionSettings;
+  if (settings.authFingerprint !== undefined) {
+    effectiveSettings = {
+      cssSelector: settings.cssSelector,
+      useProxy: settings.useProxy,
+      authFingerprint: settings.authFingerprint,
+    };
+  } else {
+    const feedRow = db
+      .prepare(
+        `
+          SELECT f.auth_username, f.auth_password, f.cookie_header,
+                 f.poll_suspended_reason
+          FROM articles a
+          JOIN feeds f ON f.id = a.feed_id
+          WHERE a.id = ?
+        `,
+      )
+      .get(articleId) as
+      | {
+          auth_username: string | null;
+          auth_password: string | null;
+          cookie_header: string | null;
+          poll_suspended_reason: string | null;
+        }
+      | undefined;
+    effectiveSettings = normalizeCrawlSettings({
+      cssSelector: settings.cssSelector,
+      useProxy: settings.useProxy,
+      authUsername: feedRow?.auth_username,
+      authPassword: feedRow?.auth_password,
+      cookieHeader: feedRow?.cookie_header,
+      pollSuspendedReason: feedRow?.poll_suspended_reason,
+    });
+  }
+
   const activeRows = db
     .prepare(
       `
@@ -2076,7 +2119,7 @@ export function hasBlockingArticleCrawlJob(
     activeRows.some(
       (row) =>
         row.status === 'processing' ||
-        doesCrawlPayloadMatchSettings(row.payload, settings),
+        doesCrawlPayloadMatchSettings(row.payload, effectiveSettings),
     )
   ) {
     return true;
@@ -2104,7 +2147,21 @@ export function hasBlockingArticleCrawlJob(
       }
     | undefined;
   if (!latestSettled) return false;
-  if (!doesCrawlPayloadMatchSettings(latestSettled.payload, settings)) {
+  if (
+    !doesCrawlPayloadMatchSettings(latestSettled.payload, effectiveSettings)
+  ) {
+    if (latestSettled.status === 'failed') {
+      const settledPayload = parseJsonObject(latestSettled.payload);
+      const settledResult = parseJsonObject(latestSettled.result);
+      const retryAt = parseRetryAt(settledResult.retryAt);
+      if (
+        Boolean(settledPayload.useProxy) === effectiveSettings.useProxy &&
+        retryAt !== undefined &&
+        now < retryAt
+      ) {
+        return true;
+      }
+    }
     return false;
   }
   if (latestSettled.status === 'completed') {
@@ -2638,6 +2695,157 @@ export function stampLegacyCrawlJobSettingsForFeed(
   return result.changes;
 }
 
+export function clearFailedArticleCrawlTombstonesForFeed(
+  feedId: string,
+  options: {
+    now?: number;
+    force?: boolean;
+    db?: ReturnType<typeof getDb>;
+  } = {},
+): number {
+  if (!feedId) return 0;
+  const db = options.db ?? getDb();
+  const now = options.now ?? Date.now();
+  const feed = db
+    .prepare(
+      `SELECT css_selector, use_proxy, auth_username, auth_password,
+              cookie_header, poll_suspended_reason
+       FROM feeds
+       WHERE id = ?`,
+    )
+    .get(feedId) as
+    | {
+        css_selector: string | null;
+        use_proxy: number | null;
+        auth_username: string | null;
+        auth_password: string | null;
+        cookie_header: string | null;
+        poll_suspended_reason: string | null;
+      }
+    | undefined;
+  if (!feed) return 0;
+
+  const settings = normalizeCrawlSettings({
+    cssSelector: feed.css_selector,
+    useProxy: feed.use_proxy,
+    authUsername: feed.auth_username,
+    authPassword: feed.auth_password,
+    cookieHeader: feed.cookie_header,
+    pollSuspendedReason: feed.poll_suspended_reason,
+  });
+
+  const runClear = (): number => {
+    const deleted = db
+      .prepare(
+        `
+          DELETE FROM jobs
+          WHERE type = ?
+            AND status IN ('completed', 'failed')
+            AND json_valid(payload) = 1
+            AND (
+              json_extract(payload, '$.feedId') = ?
+              OR EXISTS (
+                SELECT 1 FROM articles a
+                WHERE a.id = json_extract(jobs.payload, '$.articleId')
+                  AND a.feed_id = ?
+              )
+            )
+            AND NOT (
+              status = 'completed'
+              AND (
+                CASE
+                  WHEN json_valid(result) = 1
+                  THEN COALESCE(json_extract(result, '$.upgraded'), 0)
+                  ELSE 0
+                END = 1
+                OR (
+                  ? = 1
+                  AND TRIM(COALESCE(json_extract(payload, '$.authFingerprint'), '')) = ''
+                )
+              )
+            )
+            AND NOT (
+              ? = 0
+              AND status = 'failed'
+              AND CASE
+                    WHEN json_extract(payload, '$.useProxy') IN (1, true)
+                    THEN 1 ELSE 0
+                  END = ?
+              AND CASE
+                    WHEN json_valid(result) = 1
+                    THEN COALESCE(CAST(json_extract(result, '$.retryAt') AS INTEGER), 0)
+                    ELSE 0
+                  END > ?
+            )
+        `,
+      )
+      .run(
+        ARTICLE_CRAWL_JOB_TYPE,
+        feedId,
+        feedId,
+        settings.authFingerprint ? 1 : 0,
+        options.force ? 1 : 0,
+        settings.useProxy ? 1 : 0,
+        now,
+      ).changes;
+
+    const queuedRows = db
+      .prepare(
+        `
+          SELECT j.id, j.payload, j.result, j.attempts, j.scheduled_at
+          FROM jobs j
+          LEFT JOIN articles a
+            ON a.id = CASE WHEN json_valid(j.payload) = 1
+                           THEN json_extract(j.payload, '$.articleId') END
+          WHERE j.type = ?
+            AND j.status = 'queued'
+            AND json_valid(j.payload) = 1
+            AND (
+              json_extract(j.payload, '$.feedId') = ?
+              OR a.feed_id = ?
+            )
+            AND COALESCE(j.attempts, 0) > 0
+        `,
+      )
+      .all(ARTICLE_CRAWL_JOB_TYPE, feedId, feedId) as Array<{
+      id: string;
+      payload: string | null;
+      result: string | null;
+      attempts: number | null;
+      scheduled_at: number | null;
+    }>;
+
+    let resetQueued = 0;
+    for (const row of queuedRows) {
+      const parsedPayload = parseJsonObject(row.payload);
+      const sameProxy = Boolean(parsedPayload.useProxy) === settings.useProxy;
+      const retryFloor =
+        !options.force && sameProxy
+          ? (parseRetryAt(parseJsonObject(row.result).retryAt) ?? 0)
+          : 0;
+      const nextSchedule = Math.max(now, retryFloor);
+      const nextResult =
+        retryFloor > now ? JSON.stringify({ retryAt: retryFloor }) : '{}';
+      resetQueued += db
+        .prepare(
+          `
+            UPDATE jobs
+            SET attempts = 0,
+                scheduled_at = ?,
+                error_message = '',
+                result = ?
+            WHERE id = ? AND status = 'queued'
+          `,
+        )
+        .run(nextSchedule, nextResult, row.id).changes;
+    }
+
+    return deleted + resetQueued;
+  };
+
+  return db.inTransaction ? runClear() : db.transaction(runClear).immediate();
+}
+
 export function enqueueUnreadStubCrawlsForFeed(
   feedId: string,
   options: {
@@ -2962,10 +3170,20 @@ export function enqueueUnreadStubCrawlsForFeed(
           settings.cssSelector &&
           origin === 'crawled',
         );
+        const hasMismatchedSettledAuth =
+          settledRows.length > 0 &&
+          (typeof parseJsonObject(settledRows[0].payload).authFingerprint ===
+          'string'
+            ? String(
+                parseJsonObject(settledRows[0].payload).authFingerprint,
+              ).trim()
+            : '') !== settings.authFingerprint;
         const reextractUnauthenticatedCandidate = Boolean(
           options.reextractUnauthenticatedCrawls &&
           settings.authFingerprint &&
-          (origin === 'crawled' || settledRows.length > 0),
+          (origin === 'crawled'
+            ? settledRows.length === 0 || hasMismatchedSettledAuth
+            : hasMismatchedSettledAuth),
         );
         if (
           !forceCandidate &&
@@ -4158,11 +4376,14 @@ export function enqueueAiForEligibleArticles(
 
   const db = getDb();
   const now = options.now ?? Date.now();
-  markTrackedReadyRowsWithChangedPromptsStale(db, now);
+  markTrackedReadyRowsWithChangedPromptsStale(db, now, uniqueIds);
 
   const candidateRows = db
     .prepare(
-      `SELECT a.id, a.feed_id, a.summary, a.content, am.analysis_status
+      `SELECT a.id, a.feed_id, a.title, a.author, a.categories,
+              a.summary, a.content, a.hidden, a.saved,
+              am.id AS metadata_id, am.created_at AS metadata_created_at,
+              am.analysis_status, am.processed_at
        FROM articles a
        JOIN feeds f ON f.id = a.feed_id
        LEFT JOIN article_ai_metadata am ON am.article_id = a.id
@@ -4174,7 +4395,22 @@ export function enqueueAiForEligibleArticles(
          AND (
            am.article_id IS NULL
            OR am.analysis_status IN ('pending', 'failed', 'skipped')
-           OR (am.analysis_status = 'ready' AND am.processed_at IS NULL)
+           OR (
+             am.analysis_status = 'ready'
+             AND (
+               am.processed_at IS NULL
+               OR EXISTS (
+                 SELECT 1 FROM jobs c
+                 WHERE c.type = 'article_crawl'
+                   AND c.status = 'completed'
+                   AND CASE WHEN json_valid(c.payload) = 1
+                            THEN json_extract(c.payload, '$.articleId') END = +a.id
+                   AND CASE WHEN json_valid(c.result) = 1
+                            THEN json_extract(c.result, '$.upgraded') END = 1
+                   AND COALESCE(c.completed_at, c.created_at) > am.processed_at
+               )
+             )
+           )
          )
          AND NOT EXISTS (
            SELECT 1 FROM jobs crawl
@@ -4187,13 +4423,26 @@ export function enqueueAiForEligibleArticles(
     .all(JSON.stringify(uniqueIds)) as Array<{
     id: string;
     feed_id: string;
+    title: string | null;
+    author: string | null;
+    categories: string | null;
     summary: string | null;
     content: string | null;
+    hidden: number | null;
+    saved: number | null;
+    metadata_id: string | null;
+    metadata_created_at: number | null;
     analysis_status: string | null;
+    processed_at: number | null;
   }>;
 
   if (candidateRows.length === 0) return 0;
 
+  const markReadyStale = db.prepare(
+    `UPDATE article_ai_metadata
+     SET analysis_error = '', processed_at = NULL
+     WHERE article_id = ? AND analysis_status = 'ready'`,
+  );
   const resetMetadata = db.prepare(
     `UPDATE article_ai_metadata
      SET analysis_status = 'pending', analysis_error = '', processed_at = NULL
@@ -4204,6 +4453,29 @@ export function enqueueAiForEligibleArticles(
   for (const row of candidateRows) {
     if (!hasArticleAnalysisText(row.summary, row.content)) continue;
     const interactive = hasInteractiveCrawlUpgrade(row.id, db);
+    if (row.analysis_status === 'ready' && row.processed_at != null) {
+      if (
+        row.metadata_id &&
+        row.metadata_created_at != null &&
+        hasMatchingPersistedPromptSnapshot(db, row.id, {
+          metadataId: row.metadata_id,
+          metadataCreatedAt: row.metadata_created_at,
+          title: row.title,
+          author: row.author,
+          categories: row.categories,
+          summary: row.summary,
+          content: row.content,
+        })
+      ) {
+        continue;
+      }
+      if (
+        !row.hidden ||
+        (!hasExplicitHide(row.id, db) && (Boolean(row.saved) || interactive))
+      ) {
+        markReadyStale.run(row.id);
+      }
+    }
     if (!canAnalyzeExistingArticle(row.id, { interactive, db })) continue;
 
     const job = enqueueAiProcess(row.id, {
@@ -4770,10 +5042,14 @@ export function enqueueAiBackfill(
 
       const candidates = db
         .prepare(
-          `SELECT id, feed_id, summary, content, analysis_status, ai_backfill_recovery
+          `SELECT id, feed_id, title, author, categories, summary, content,
+                  hidden, saved, metadata_id, metadata_created_at,
+                  analysis_status, processed_at, ai_backfill_recovery
            FROM (
-             SELECT a.id, a.feed_id, a.summary, a.content, a.fetched_at,
-                    am.analysis_status,
+             SELECT a.id, a.feed_id, a.title, a.author, a.categories,
+                    a.summary, a.content, a.hidden, a.saved, a.fetched_at,
+                    am.id AS metadata_id, am.created_at AS metadata_created_at,
+                    am.analysis_status, am.processed_at,
                     CASE WHEN (
                       am.analysis_status = 'failed'
                       OR EXISTS (
@@ -4807,6 +5083,7 @@ export function enqueueAiBackfill(
                        AND (
                          am.article_id IS NULL
                          OR am.analysis_status IN ('failed', 'skipped')
+                         OR (am.analysis_status = 'ready' AND am.processed_at IS NULL)
                        )
                      )
                    )
@@ -4827,11 +5104,41 @@ export function enqueueAiBackfill(
                  (? = 1 AND (
                    am.article_id IS NULL
                    OR am.analysis_status IN ('pending', 'failed', 'skipped')
-                   OR (am.analysis_status = 'ready' AND am.processed_at IS NULL)
+                   OR (
+                     am.analysis_status = 'ready'
+                     AND (
+                       am.processed_at IS NULL
+                       OR EXISTS (
+                         SELECT 1 FROM jobs c
+                         WHERE c.type = 'article_crawl'
+                           AND c.status = 'completed'
+                           AND CASE WHEN json_valid(c.payload) = 1
+                                    THEN json_extract(c.payload, '$.articleId') END = +a.id
+                           AND CASE WHEN json_valid(c.result) = 1
+                                    THEN json_extract(c.result, '$.upgraded') END = 1
+                           AND COALESCE(c.completed_at, c.created_at) > am.processed_at
+                       )
+                     )
+                   )
                  ))
                  OR (? = 0 AND (
                    am.analysis_status = 'pending'
-                   OR (am.analysis_status = 'ready' AND am.processed_at IS NULL)
+                   OR (
+                     am.analysis_status = 'ready'
+                     AND (
+                       am.processed_at IS NULL
+                       OR EXISTS (
+                         SELECT 1 FROM jobs c
+                         WHERE c.type = 'article_crawl'
+                           AND c.status = 'completed'
+                           AND CASE WHEN json_valid(c.payload) = 1
+                                    THEN json_extract(c.payload, '$.articleId') END = +a.id
+                           AND CASE WHEN json_valid(c.result) = 1
+                                    THEN json_extract(c.result, '$.upgraded') END = 1
+                           AND COALESCE(c.completed_at, c.created_at) > am.processed_at
+                       )
+                     )
+                   )
                    OR (
                      am.article_id IS NULL
                      AND NOT EXISTS (
@@ -4908,14 +5215,27 @@ export function enqueueAiBackfill(
         ) as Array<{
         id: string;
         feed_id: string;
+        title: string | null;
+        author: string | null;
+        categories: string | null;
         summary: string | null;
         content: string | null;
+        hidden: number | null;
+        saved: number | null;
+        metadata_id: string | null;
+        metadata_created_at: number | null;
         analysis_status: string | null;
+        processed_at: number | null;
         ai_backfill_recovery: number;
       }>;
 
       let queued = 0;
       const insertQueuedJob = prepareQueuedJobInsert(db);
+      const markReadyStale = db.prepare(
+        `UPDATE article_ai_metadata
+         SET analysis_error = '', processed_at = NULL
+         WHERE article_id = ? AND analysis_status = 'ready'`,
+      );
       const resetMetadata = db.prepare(
         `UPDATE article_ai_metadata
          SET analysis_status = 'pending', analysis_error = '', processed_at = NULL
@@ -4929,14 +5249,41 @@ export function enqueueAiBackfill(
       );
 
       for (const article of candidates) {
-        const interactive = hasInteractiveCrawlUpgrade(article.id, db);
-        if (!canAnalyzeExistingArticle(article.id, { interactive, db })) {
+        if (!hasArticleAnalysisText(article.summary, article.content)) {
           if (article.analysis_status === 'pending') {
             settlePendingAiMetadataAsSkipped(article.id, now, db);
           }
           continue;
         }
-        if (!hasArticleAnalysisText(article.summary, article.content)) {
+        const interactive = hasInteractiveCrawlUpgrade(article.id, db);
+        if (
+          article.analysis_status === 'ready' &&
+          article.processed_at != null
+        ) {
+          if (
+            article.metadata_id &&
+            article.metadata_created_at != null &&
+            hasMatchingPersistedPromptSnapshot(db, article.id, {
+              metadataId: article.metadata_id,
+              metadataCreatedAt: article.metadata_created_at,
+              title: article.title,
+              author: article.author,
+              categories: article.categories,
+              summary: article.summary,
+              content: article.content,
+            })
+          ) {
+            continue;
+          }
+          if (
+            !article.hidden ||
+            (!hasExplicitHide(article.id, db) &&
+              (Boolean(article.saved) || interactive))
+          ) {
+            markReadyStale.run(article.id);
+          }
+        }
+        if (!canAnalyzeExistingArticle(article.id, { interactive, db })) {
           if (article.analysis_status === 'pending') {
             settlePendingAiMetadataAsSkipped(article.id, now, db);
           }
@@ -6631,6 +6978,9 @@ async function executeJob(
       crawled: outcome.status !== 'skipped',
       upgraded: outcome.upgraded,
       status: outcome.status,
+      ...(payload.interactive === true || payload.interactive === 1
+        ? { source: 'app_open' }
+        : {}),
       ...('reason' in outcome ? { reason: outcome.reason } : {}),
     };
   }

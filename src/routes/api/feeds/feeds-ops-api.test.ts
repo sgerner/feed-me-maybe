@@ -2579,16 +2579,18 @@ describe('feed settings, refresh, and batch APIs', () => {
     expect(listedFeed.auth_password).toBeUndefined();
     expect(listedFeed.cookie_header).toBeUndefined();
 
-    // OPML export excludes all sensitive credentials while preserving safe User-Agent
+    // OPML export includes non-secret username and suspension reason while excluding all passwords and cookies
     const opmlXml = exportOpml();
     expect(opmlXml).toContain(
       'xmlUrl="https://old-members.example.com/private.xml"',
     );
     expect(opmlXml).toContain('fmmUserAgent="MembersReader/1.0"');
-    expect(opmlXml).not.toContain('member-old');
+    expect(opmlXml).toContain('fmmAuthUsername="member-old"');
+    expect(opmlXml).toContain('fmmSuspendedReason="auth_redirect"');
     expect(opmlXml).not.toContain('old-secret-password');
     expect(opmlXml).not.toContain('old-secret-cookie');
     expect(opmlXml).not.toContain('CURLOPT_COOKIE');
+    expect(opmlXml).not.toContain('v1:');
 
     // Updating URL to the new origin WITHOUT re-entering credentials never forwards old-origin secrets
     const seenPatchOpts: Array<Record<string, unknown>> = [];
@@ -2653,7 +2655,7 @@ describe('feed settings, refresh, and batch APIs', () => {
       has_cookie_header: true,
       poll_suspended_reason: null,
       last_http_status: null,
-      redirected_from_url: null,
+      redirected_from_url: 'https://old-members.example.com/private.xml',
     });
     expect(reauthBody.feed.auth_password).toBeUndefined();
     expect(reauthBody.feed.cookie_header).toBeUndefined();
@@ -3274,7 +3276,7 @@ describe('feed settings, refresh, and batch APIs', () => {
               ('susp-probe', 'https://gone2.example/rss', 'Gone 2', 1, 1, 'gone_410', 410, NULL, 'HTTP 410', 'error', ?, ?)`,
     ).run(now, now, now, now, now, now, now, now);
 
-    // 1. URL edit on suspended feed clears poll_suspended_reason, last_http_status, and redirected_from_url
+    // 1. URL edit on suspended feed clears poll_suspended_reason and last_http_status while retaining original redirected_from_url provenance
     fetcherMocks.fetchFeed.mockResolvedValueOnce({
       success: true,
       httpStatus: 200,
@@ -3301,7 +3303,7 @@ describe('feed settings, refresh, and batch APIs', () => {
       url: 'https://restored.example/feed.xml',
       poll_suspended_reason: null,
       last_http_status: null,
-      redirected_from_url: null,
+      redirected_from_url: 'https://older.example/rss',
       error_count: 0,
     });
 
@@ -3529,7 +3531,41 @@ describe('feed settings, refresh, and batch APIs', () => {
       auth_password: 'enc-secret',
     });
 
-    // 2. Saving an interrupted auth_redirect feed through the normal Feed Settings payload completes the 301 migration, records redirected_from_url, and clears old-origin credentials
+    // 2. Routine metadata edits on auth_redirect and duplicate_redirect feeds succeed with HTTP 200 without live discovery and preserve credentials
+    fetcherMocks.fetchFeed.mockClear();
+    const authMetaRes = await PATCH(
+      requestEvent(
+        'PATCH',
+        { category: 'SecOps', title: 'Organized Auth Feed' },
+        { id: 'interrupted-auth' },
+      ),
+    );
+    expect(authMetaRes.status).toBe(200);
+    expect(fetcherMocks.fetchFeed).not.toHaveBeenCalled();
+    expect((await authMetaRes.json()).feed).toMatchObject({
+      url: 'https://old-auth.example/rss.xml',
+      category: 'SecOps',
+      title: 'Organized Auth Feed',
+      poll_suspended_reason: 'auth_redirect',
+    });
+
+    const dupMetaRes = await PATCH(
+      requestEvent(
+        'PATCH',
+        { category: 'Archive', title: 'Organized Dup Feed' },
+        { id: 'interrupted-dup' },
+      ),
+    );
+    expect(dupMetaRes.status).toBe(200);
+    expect(fetcherMocks.fetchFeed).not.toHaveBeenCalled();
+    expect((await dupMetaRes.json()).feed).toMatchObject({
+      url: 'https://legacy-dup.example/rss.xml',
+      category: 'Archive',
+      title: 'Organized Dup Feed',
+      poll_suspended_reason: 'duplicate_redirect',
+    });
+
+    // Confirming an interrupted auth_redirect feed completes migration, records redirected_from_url, clears suspension, and retains authorized credentials
     fetcherMocks.fetchFeed.mockResolvedValueOnce({
       success: true,
       httpStatus: 200,
@@ -3549,13 +3585,7 @@ describe('feed settings, refresh, and batch APIs', () => {
       requestEvent(
         'PATCH',
         {
-          url: 'https://old-auth.example/rss.xml',
-          category: 'Security',
-          enabled: true,
-          use_proxy: false,
-          fetch_full_text: false,
-          css_selector: '',
-          poll_interval_mins: null,
+          confirm_redirect: true,
         },
         { id: 'interrupted-auth' },
       ),
@@ -3576,12 +3606,12 @@ describe('feed settings, refresh, and batch APIs', () => {
         )
         .get('interrupted-auth'),
     ).toEqual({
-      auth_username: '',
-      auth_password: '',
-      cookie_header: '',
+      auth_username: 'alice',
+      auth_password: 'enc-secret',
+      cookie_header: 'sid=1',
     });
 
-    // 3. Saving an interrupted duplicate_redirect feed returns 409 while collision exists, then completes migration once colliding feed is deleted
+    // 3. Confirming an interrupted duplicate_redirect feed returns 409 while collision exists, then completes migration once colliding feed is deleted
     fetcherMocks.fetchFeed.mockResolvedValueOnce({
       success: true,
       httpStatus: 200,
@@ -3593,7 +3623,7 @@ describe('feed settings, refresh, and batch APIs', () => {
     const stillCollidingRes = await PATCH(
       requestEvent(
         'PATCH',
-        { url: 'https://legacy-dup.example/rss.xml', enabled: true },
+        { confirm_redirect: true },
         { id: 'interrupted-dup' },
       ),
     );
@@ -3622,7 +3652,7 @@ describe('feed settings, refresh, and batch APIs', () => {
     const dupRecoveredRes = await PATCH(
       requestEvent(
         'PATCH',
-        { url: 'https://legacy-dup.example/rss.xml', enabled: true },
+        { confirm_redirect: true },
         { id: 'interrupted-dup' },
       ),
     );
@@ -4105,6 +4135,245 @@ describe('feed settings, refresh, and batch APIs', () => {
       });
     } finally {
       previewSpy.mockRestore();
+      publisherSpy.mockRestore();
+    }
+  });
+
+  it('retains redirected_from_url across direct feeds.url updates and deduplicates pre-redirect OPML outlines', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { importOpml } = await import('#lib/server/opml.ts');
+    const { PATCH } = await import('./[id]/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, category, enabled, created_at, updated_at)
+       VALUES ('direct-migrate-feed', 'https://pre-migration.example/rss.xml', 'Pre Migration', 'Blogs', 1, ?, ?)`,
+    ).run(now, now);
+
+    // 1. First manual URL change records original URL in redirected_from_url
+    fetcherMocks.fetchFeed.mockResolvedValueOnce({
+      success: true,
+      httpStatus: 200,
+      subscriptionUrl: 'https://mid-migration.example/atom.xml',
+      title: 'Mid Migration',
+      items: [],
+    });
+    const firstMoveRes = await PATCH(
+      requestEvent(
+        'PATCH',
+        { url: 'https://mid-migration.example/atom.xml' },
+        { id: 'direct-migrate-feed' },
+      ),
+    );
+    expect(firstMoveRes.status).toBe(200);
+    expect((await firstMoveRes.json()).feed).toMatchObject({
+      url: 'https://mid-migration.example/atom.xml',
+      redirected_from_url: 'https://pre-migration.example/rss.xml',
+    });
+
+    // 2. Second manual URL change retains original pre-migration redirected_from_url
+    fetcherMocks.fetchFeed.mockResolvedValueOnce({
+      success: true,
+      httpStatus: 200,
+      subscriptionUrl: 'https://final-canonical.example/feed.xml',
+      title: 'Final Canonical',
+      items: [],
+    });
+    const secondMoveRes = await PATCH(
+      requestEvent(
+        'PATCH',
+        { url: 'https://final-canonical.example/feed.xml' },
+        { id: 'direct-migrate-feed' },
+      ),
+    );
+    expect(secondMoveRes.status).toBe(200);
+    expect((await secondMoveRes.json()).feed).toMatchObject({
+      url: 'https://final-canonical.example/feed.xml',
+      redirected_from_url: 'https://pre-migration.example/rss.xml',
+    });
+
+    // 3. Importing a pre-redirect OPML outline deduplicates against redirected_from_url (added: 0)
+    const countBefore = Number(
+      db.prepare('SELECT COUNT(*) FROM feeds').pluck().get(),
+    );
+    const opmlResult = importOpml(
+      `<?xml version="1.0" encoding="UTF-8"?>
+      <opml version="2.0">
+        <body>
+          <outline text="Blogs">
+            <outline text="Pre Migration" xmlUrl="https://pre-migration.example/rss.xml" />
+          </outline>
+        </body>
+      </opml>`,
+    );
+    expect(opmlResult.added).toBe(0);
+    expect(opmlResult.errors).toEqual([]);
+    expect(db.prepare('SELECT COUNT(*) FROM feeds').pluck().get()).toBe(
+      countBefore,
+    );
+  });
+
+  it('clears failed article_crawl tombstones on credential and header rotation, preserves active retryAt backoffs, queues unread stubs, and unblocks /articles/[id] load', async () => {
+    const archiveMod = await import('#lib/server/archive.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { protectFeedSecret } = await import('#lib/server/feed-auth.ts');
+    const { hasBlockingArticleCrawlJob, settleArticleCrawlJob } =
+      await import('#lib/server/feed/job-queue.ts');
+    const { load: loadArticlePage } =
+      await import('../../articles/[id]/+page.server');
+    const { PATCH } = await import('./[id]/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    const longFullBody = `<article><p>${'Authenticated full subscriber dispatch paragraph with deep technical analysis. '.repeat(12)}</p></article>`;
+    const publisherSpy = vi
+      .spyOn(archiveMod, 'fetchPublisherArticle')
+      .mockResolvedValue({
+        title: 'Subscriber Story',
+        content: longFullBody,
+      });
+
+    try {
+      db.prepare(
+        `INSERT INTO feeds (
+          id, url, title, category, enabled, use_proxy, fetch_full_text, css_selector,
+          auth_username, auth_password, cookie_header, user_agent, created_at, updated_at
+        ) VALUES (?, ?, ?, 'Members', 1, 0, 1, '', 'reader-1', ?, ?, 'ReaderUA/1.0', ?, ?)`,
+      ).run(
+        'feed-cred-rotate',
+        'https://subscriber.example/rss.xml',
+        'Subscriber Dispatch',
+        protectFeedSecret('expired-password'),
+        protectFeedSecret('sid=expired-cookie'),
+        now,
+        now,
+      );
+
+      db.prepare(
+        `INSERT INTO articles (
+          id, feed_id, guid, url, title, summary, content, read, saved, hidden, fetched_at, created_at, updated_at
+        ) VALUES
+          ('art-unread-401', 'feed-cred-rotate', 'g-1', 'https://subscriber.example/posts/unread', 'Unread Paywalled', 'Teaser only.', '<p>Teaser only.</p>', 0, 0, 0, ?, ?, ?),
+          ('art-read-401', 'feed-cred-rotate', 'g-2', 'https://subscriber.example/posts/read', 'Read Paywalled', 'Teaser only.', '<p>Teaser only.</p>', 1, 0, 0, ?, ?, ?),
+          ('art-rate-limited', 'feed-cred-rotate', 'g-3', 'https://subscriber.example/posts/throttled', 'Rate Limited Stub', 'Teaser only.', '<p>Teaser only.</p>', 0, 0, 0, ?, ?, ?)`,
+      ).run(now, now, now, now, now, now, now, now, now);
+
+      const recordPermanentAuthFailure = (articleId: string) => {
+        settleArticleCrawlJob(articleId, 'failed', {
+          feedId: 'feed-cred-rotate',
+          recordIfMissing: true,
+          now,
+          errorMessage: 'HTTP 401 Unauthorized',
+          result: {
+            upgraded: false,
+            status: 'failed',
+            retryable: false,
+            permanent: true,
+            httpStatus: 401,
+          },
+        });
+      };
+
+      recordPermanentAuthFailure('art-unread-401');
+      recordPermanentAuthFailure('art-read-401');
+
+      const publisherBackoffUntil = now + 3_600_000;
+      settleArticleCrawlJob('art-rate-limited', 'failed', {
+        feedId: 'feed-cred-rotate',
+        recordIfMissing: true,
+        now,
+        errorMessage: 'HTTP 429 Too Many Requests',
+        result: {
+          upgraded: false,
+          status: 'failed',
+          retryable: true,
+          permanent: false,
+          httpStatus: 429,
+          retryAt: publisherBackoffUntil,
+          cooldownUntil: publisherBackoffUntil,
+        },
+      });
+
+      const crawlSettings = { cssSelector: '', useProxy: false };
+      expect(
+        hasBlockingArticleCrawlJob('art-unread-401', crawlSettings, db, now),
+      ).toBe(true);
+      expect(
+        hasBlockingArticleCrawlJob('art-read-401', crawlSettings, db, now),
+      ).toBe(true);
+      expect(
+        hasBlockingArticleCrawlJob('art-rate-limited', crawlSettings, db, now),
+      ).toBe(true);
+
+      // 1. Rotating auth_password clears permanent 401 tombstones, preserves active retryAt > now backoff, and queues only the unblocked unread stub
+      const rotatePwRes = await PATCH(
+        requestEvent(
+          'PATCH',
+          { auth_password: 'fresh-password-2026' },
+          { id: 'feed-cred-rotate' },
+        ),
+      );
+      expect(rotatePwRes.status).toBe(200);
+      expect((await rotatePwRes.json()).queuedCrawls).toBe(1);
+      expect(
+        hasBlockingArticleCrawlJob('art-read-401', crawlSettings, db, now),
+      ).toBe(false);
+      expect(
+        hasBlockingArticleCrawlJob('art-rate-limited', crawlSettings, db, now),
+      ).toBe(true);
+
+      // Opening the already-read article in /articles/[id] now runs full-text extraction instead of stopping on the old tombstone
+      const loadedRead = (await loadArticlePage({
+        params: { id: 'art-read-401' },
+        locals: { sessionId: 'session-1' },
+        url: new URL('http://localhost/articles/art-read-401'),
+        isDataRequest: false,
+      } as never)) as {
+        article: { content: string };
+        crawlStatus: string;
+      };
+      expect(loadedRead.crawlStatus).toBe('idle');
+      expect(loadedRead.article.content).toContain(
+        'Authenticated full subscriber dispatch paragraph',
+      );
+
+      // 2. Also verify cookie_header, auth_username, and user_agent rotations each clear settled failed crawl tombstones
+      for (const rotationPayload of [
+        { cookie_header: 'sid=fresh-cookie-2' },
+        { auth_username: 'reader-2' },
+        { user_agent: 'ReaderUA/2.0' },
+      ]) {
+        db.prepare(
+          "DELETE FROM jobs WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = 'art-unread-401'",
+        ).run();
+        recordPermanentAuthFailure('art-unread-401');
+        expect(
+          hasBlockingArticleCrawlJob('art-unread-401', crawlSettings, db, now),
+        ).toBe(true);
+
+        const rotateRes = await PATCH(
+          requestEvent('PATCH', rotationPayload, { id: 'feed-cred-rotate' }),
+        );
+        expect(rotateRes.status).toBe(200);
+        expect((await rotateRes.json()).queuedCrawls).toBe(1);
+      }
+
+      // Opening the unread article in /articles/[id] also extracts full text cleanly
+      const loadedUnread = (await loadArticlePage({
+        params: { id: 'art-unread-401' },
+        locals: { sessionId: 'session-1' },
+        url: new URL('http://localhost/articles/art-unread-401'),
+        isDataRequest: false,
+      } as never)) as {
+        article: { content: string };
+        crawlStatus: string;
+      };
+      expect(loadedUnread.crawlStatus).toBe('idle');
+      expect(loadedUnread.article.content).toContain(
+        'Authenticated full subscriber dispatch paragraph',
+      );
+    } finally {
       publisherSpy.mockRestore();
     }
   });

@@ -345,7 +345,7 @@
     Math.max(0, totalFeedsCount - pausedFeedsCount),
   );
   const categoryFilter = $derived(
-    feedId || savedOnly
+    feedId || savedOnly || isHistoryView
       ? ''
       : loadMoreSearchParams.category?.trim() ||
           (typeof pageStore.data.category === 'string'
@@ -799,6 +799,9 @@
   let fetchingLiveArticles = false;
   let liveArticleRequestController: AbortController | null = null;
   let liveUpdatesDisposed = false;
+  let lastLiveRefreshAt = 0;
+  let liveRefreshInFlight = false;
+  const LIVE_REFRESH_COOLDOWN_MS = 2_000;
   let liveOnlyArticleIds = new SvelteSet<string>();
   let lastSnapshotAt: number | null = null;
   let lastPaginationKey: string | null = null;
@@ -2029,13 +2032,20 @@
       if (result.ok) {
         let appendedArticles = result.appendedArticles;
         if (appendedArticles.length > 0) {
+          const visibilityFilter =
+            !savedOnly && feedbackMode !== 'boost'
+              ? isHistoryView
+                ? 'history'
+                : 'visible'
+              : undefined;
           const reconciledArticles = (await reconcileArticlesWithOfflineState(
             offlineScope(),
             appendedArticles.map(toOfflineArticle),
             {
               savedOnly,
               unreadOnly: isUnreadOnlyView,
-              visibleOnly: !savedOnly && feedbackMode !== 'boost',
+              visibleOnly: visibilityFilter === 'visible',
+              ...(visibilityFilter ? { visibility: visibilityFilter } : {}),
             },
           ).catch(() => appendedArticles)) as Article[];
           if (requestPaginationKey !== buildPaginationKey()) return;
@@ -2043,7 +2053,7 @@
             0,
             appendedArticles.length - reconciledArticles.length,
           );
-          if (savedOnly && filteredOutCount > 0) {
+          if ((savedOnly || isHistoryView) && filteredOutCount > 0) {
             onSnapshotCountDelta?.(-filteredOutCount);
           }
           appendedArticles = reconciledArticles;
@@ -2260,6 +2270,46 @@
     scheduleLiveArticleFetch();
   }
 
+  async function refreshLiveStream(): Promise<void> {
+    if (
+      !liveUpdates ||
+      liveUpdatesDisposed ||
+      liveRefreshInFlight ||
+      isRestoringScroll ||
+      navigator.onLine === false ||
+      Object.keys(pendingArticleIds).length > 0
+    ) {
+      return;
+    }
+
+    const now = Date.now();
+    if (now - lastLiveRefreshAt < LIVE_REFRESH_COOLDOWN_MS) {
+      return;
+    }
+
+    lastLiveRefreshAt = now;
+    liveRefreshInFlight = true;
+    try {
+      await refreshAll();
+    } catch (error) {
+      console.error('Failed to refresh live article stream', error);
+    } finally {
+      liveRefreshInFlight = false;
+    }
+  }
+
+  function handleLiveVisibilityChange(): void {
+    if (document.visibilityState === 'visible') {
+      void refreshLiveStream();
+    }
+  }
+
+  function handleLiveWake(): void {
+    if (document.visibilityState === 'visible') {
+      void refreshLiveStream();
+    }
+  }
+
   function isNearBottom(): boolean {
     if (!scrollContainerEl) return false;
     return (
@@ -2279,6 +2329,10 @@
     liveUpdatesDisposed = false;
     if (liveUpdates) {
       window.addEventListener('feed-me-maybe:new-articles', handleNewArticles);
+      window.addEventListener('feed-me-maybe:sse-reconnected', handleLiveWake);
+      window.addEventListener('online', handleLiveWake);
+      window.addEventListener('focus', handleLiveWake);
+      document.addEventListener('visibilitychange', handleLiveVisibilityChange);
     }
 
     const handleOfflineArticleUpdated = (event: Event) => {
@@ -2601,6 +2655,16 @@
       window.removeEventListener(
         'feed-me-maybe:new-articles',
         handleNewArticles,
+      );
+      window.removeEventListener(
+        'feed-me-maybe:sse-reconnected',
+        handleLiveWake,
+      );
+      window.removeEventListener('online', handleLiveWake);
+      window.removeEventListener('focus', handleLiveWake);
+      document.removeEventListener(
+        'visibilitychange',
+        handleLiveVisibilityChange,
       );
       window.removeEventListener(
         'feed-me-maybe:offline-article-updated',
