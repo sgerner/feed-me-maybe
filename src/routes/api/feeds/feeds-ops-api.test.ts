@@ -4698,4 +4698,137 @@ describe('feed settings, refresh, and batch APIs', () => {
       else process.env.APP_SECRET = originalSecret;
     }
   });
+
+  it('executes bounded O(1) SQLite queries on PATCH /api/feeds/[id] selector and reload_articles edits without per-article N+1 loops', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { PATCH } = await import('./[id]/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, enabled, use_proxy, fetch_full_text, css_selector, remove_selector, created_at, updated_at
+      ) VALUES ('patch-qcount-feed', 'https://qcount.example/rss', 'Query Count Feed', 1, 0, 1, '', '', ?, ?)`,
+    ).run(now, now);
+
+    const insArticle = db.prepare(
+      `INSERT INTO articles (
+        id, feed_id, url, title, summary, content, body_origin, read, saved, hidden, published_at, fetched_at, created_at, updated_at
+      ) VALUES (?, 'patch-qcount-feed', ?, ?, 'Stub', '<p>Stub</p>', 'summary', 0, 0, 0, ?, ?, ?, ?)`,
+    );
+    const insSettledJob = db.prepare(
+      `INSERT INTO jobs (
+        id, type, status, payload, result, error_message, attempts, max_attempts, scheduled_at, completed_at, created_at
+      ) VALUES (?, 'article_crawl', 'failed', ?, '{"retryable":true}', 'timeout', 2, 2, ?, ?, ?)`,
+    );
+    for (let i = 0; i < 35; i++) {
+      const artId = `patch-qcount-art-${i}`;
+      const ts = now - i * 1000;
+      insArticle.run(
+        artId,
+        `https://qcount.example/p/${i}`,
+        `Item ${i}`,
+        ts,
+        ts,
+        ts,
+        ts,
+      );
+      insSettledJob.run(
+        `patch-qcount-job-${i}`,
+        JSON.stringify({ articleId: artId, feedId: 'patch-qcount-feed' }),
+        ts - 600_000,
+        ts - 600_000,
+        ts - 600_000,
+      );
+    }
+    db.exec('ANALYZE');
+
+    const countQueries = async (run: () => Promise<Response> | Response) => {
+      let statements = 0;
+      const executedSql: string[] = [];
+      const origPrepare = db.prepare.bind(db);
+      const spy = vi.spyOn(db, 'prepare').mockImplementation(((sql: string) => {
+        const stmt = origPrepare(sql);
+        return new Proxy(stmt, {
+          get(target, prop, receiver) {
+            const val = Reflect.get(target, prop, receiver);
+            if (
+              typeof val === 'function' &&
+              (prop === 'run' || prop === 'get' || prop === 'all')
+            ) {
+              return (...args: unknown[]) => {
+                statements += 1;
+                executedSql.push(sql);
+                return (val as (...a: unknown[]) => unknown).apply(
+                  target,
+                  args,
+                );
+              };
+            }
+            return typeof val === 'function' ? val.bind(target) : val;
+          },
+        });
+      }) as typeof db.prepare);
+      try {
+        const res = await run();
+        return { res, statements, executedSql };
+      } finally {
+        spy.mockRestore();
+      }
+    };
+
+    // 1. css_selector edit queues 25 crawls in < 20 SQLite statements (down from 110-204)
+    const cssRun = await countQueries(() =>
+      PATCH(
+        requestEvent(
+          'PATCH',
+          { css_selector: 'article.main-body' },
+          { id: 'patch-qcount-feed' },
+        ),
+      ),
+    );
+    expect(cssRun.res.status).toBe(200);
+    const cssBody = (await cssRun.res.json()) as {
+      queuedCrawls: number;
+      health: { crawlPendingCount: number };
+    };
+    expect(cssBody.queuedCrawls).toBe(25);
+    expect(cssBody.health.crawlPendingCount).toBe(25);
+    expect(cssRun.statements).toBeLessThan(20);
+    expect(
+      cssRun.executedSql.some((s) => s.includes('PRAGMA table_info(feeds)')),
+    ).toBe(false);
+
+    // 2. remove_selector edit queues 25 forceOverwrite crawls in < 20 SQLite statements
+    const removeRun = await countQueries(() =>
+      PATCH(
+        requestEvent(
+          'PATCH',
+          { remove_selector: '.ad-slot, .promo-footer' },
+          { id: 'patch-qcount-feed' },
+        ),
+      ),
+    );
+    expect(removeRun.res.status).toBe(200);
+    expect(
+      ((await removeRun.res.json()) as { queuedCrawls: number }).queuedCrawls,
+    ).toBe(25);
+    expect(removeRun.statements).toBeLessThan(20);
+
+    // 3. reload_articles edit queues 25 forceOverwrite crawls in < 20 SQLite statements
+    const reloadRun = await countQueries(() =>
+      PATCH(
+        requestEvent(
+          'PATCH',
+          { reload_articles: true },
+          { id: 'patch-qcount-feed' },
+        ),
+      ),
+    );
+    expect(reloadRun.res.status).toBe(200);
+    expect(
+      ((await reloadRun.res.json()) as { queuedCrawls: number }).queuedCrawls,
+    ).toBe(25);
+    expect(reloadRun.statements).toBeLessThan(20);
+  });
 });
