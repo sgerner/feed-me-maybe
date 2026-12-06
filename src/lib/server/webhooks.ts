@@ -72,6 +72,19 @@ export class WebhookDeliveryNotFoundError extends Error {
   }
 }
 
+export class WebhookReplayConfirmationRequiredError extends Error {
+  readonly reason: 'already_delivered' | 'webhook_disabled';
+
+  constructor(
+    message: string,
+    reason: 'already_delivered' | 'webhook_disabled',
+  ) {
+    super(message);
+    this.name = 'WebhookReplayConfirmationRequiredError';
+    this.reason = reason;
+  }
+}
+
 export class WebhookValidationError extends Error {
   readonly field: 'name' | 'url' | 'events' | 'secret' | 'preset' | 'headers';
 
@@ -371,6 +384,175 @@ export function normalizeWebhookPreset(input: unknown): WebhookPreset {
     `Unsupported webhook preset: ${input}`,
     'preset',
   );
+}
+
+function presetAuthScheme(preset: WebhookPreset): 'Token' | 'Bearer' | null {
+  if (preset === 'linkding' || preset === 'readwise') return 'Token';
+  if (preset === 'karakeep' || preset === 'wallabag') return 'Bearer';
+  return null;
+}
+
+export function normalizeStoredAuthPrefixForPreset(
+  value: string,
+  preset: WebhookPreset,
+): string {
+  const scheme = presetAuthScheme(preset);
+  if (!scheme) return value;
+  const match = value.trim().match(/^(?:Bearer|Token)\s+(.+)$/i);
+  if (!match) return value;
+  const tokenPart = match[1]?.trim() ?? '';
+  return tokenPart ? `${scheme} ${tokenPart}` : value;
+}
+
+function normalizeAuthHeaderInput(
+  input: unknown,
+  preset: WebhookPreset,
+): string | null {
+  if (input === null) return null;
+  if (typeof input !== 'string') {
+    throw new WebhookValidationError(
+      'Authorization header must have a text value or null.',
+      'headers',
+    );
+  }
+  if (/[\r\n\0]/.test(input)) {
+    throw new WebhookValidationError(
+      'Header "Authorization" contains invalid control characters.',
+      'headers',
+    );
+  }
+  const trimmed = input.trim();
+  if (!trimmed) return null;
+
+  const scheme = presetAuthScheme(preset);
+  if (scheme) {
+    const bearerOrToken = trimmed.match(/^(?:Bearer|Token)\s+(.+)$/i);
+    if (bearerOrToken) {
+      return `${scheme} ${bearerOrToken[1]!.trim()}`;
+    }
+    if (!/^\S+\s+\S/.test(trimmed)) {
+      return `${scheme} ${trimmed}`;
+    }
+    return trimmed;
+  }
+
+  if (/^\S+\s+\S/.test(trimmed)) {
+    const stdScheme = trimmed.match(/^(Bearer|Token|Basic)\s+(.+)$/i);
+    if (stdScheme) {
+      const rawScheme = stdScheme[1]!.toLowerCase();
+      const canonical =
+        rawScheme === 'bearer'
+          ? 'Bearer'
+          : rawScheme === 'token'
+            ? 'Token'
+            : 'Basic';
+      return `${canonical} ${stdScheme[2]!.trim()}`;
+    }
+    return trimmed;
+  }
+  return `Bearer ${trimmed}`;
+}
+
+function normalizeCustomHeadersPatch(
+  input: unknown,
+): Record<string, string | null> | null {
+  if (input === null) return null;
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new WebhookValidationError(
+      'Custom headers must be a JSON object mapping header names to string values or null.',
+      'headers',
+    );
+  }
+  for (const rawName of Object.keys(input as Record<string, unknown>)) {
+    if (rawName.trim().toLowerCase() === 'authorization') {
+      throw new WebhookValidationError(
+        'Use authHeader to update or clear the Authorization header.',
+        'headers',
+      );
+    }
+  }
+  return normalizeWebhookHeaderPatch(input);
+}
+
+function mergeGranularWebhookHeaders(
+  existingStored: string | null | undefined,
+  params: {
+    authHeader?: unknown;
+    customHeaders?: unknown;
+    preset: WebhookPreset;
+    replaceHeaders?: boolean;
+  },
+): string | null {
+  const hasAuthPatch = params.authHeader !== undefined;
+  const hasCustomPatch = params.customHeaders !== undefined;
+  const normalizedAuth = hasAuthPatch
+    ? normalizeAuthHeaderInput(params.authHeader, params.preset)
+    : undefined;
+  const normalizedCustom = hasCustomPatch
+    ? normalizeCustomHeadersPatch(params.customHeaders)
+    : undefined;
+
+  const existingUnreadable = isHeadersUnreadable(existingStored);
+  if (existingUnreadable && params.replaceHeaders !== true) {
+    const customClearsOrReplacesAll =
+      hasCustomPatch &&
+      (normalizedCustom === null ||
+        (Object.keys(normalizedCustom!).length > 0 &&
+          Object.values(normalizedCustom!).every((val) => val !== null)));
+    if (!hasAuthPatch || !customClearsOrReplacesAll) {
+      throw new WebhookValidationError(
+        'Webhook headers are unreadable. Clear or replace both Authorization and custom headers.',
+        'headers',
+      );
+    }
+  }
+
+  const baseHeaders = existingUnreadable
+    ? {}
+    : (revealHeaders(existingStored) ?? {});
+  const merged: Record<string, string> = { ...baseHeaders };
+
+  if (hasAuthPatch) {
+    for (const key of Object.keys(merged)) {
+      if (key.toLowerCase() === 'authorization') {
+        delete merged[key];
+      }
+    }
+    if (normalizedAuth !== null && normalizedAuth !== undefined) {
+      merged.Authorization = normalizedAuth;
+    }
+  }
+
+  if (hasCustomPatch) {
+    if (normalizedCustom === null) {
+      for (const key of Object.keys(merged)) {
+        if (key.toLowerCase() !== 'authorization') {
+          delete merged[key];
+        }
+      }
+    } else if (normalizedCustom !== undefined) {
+      for (const [name, nextValue] of Object.entries(normalizedCustom)) {
+        const lower = name.toLowerCase();
+        for (const existingKey of Object.keys(merged)) {
+          if (existingKey.toLowerCase() === lower) {
+            delete merged[existingKey];
+          }
+        }
+        if (nextValue !== null) {
+          merged[name] = nextValue;
+        }
+      }
+    }
+  }
+
+  if (Object.keys(merged).length > 20) {
+    throw new WebhookValidationError(
+      'At most 20 custom headers are supported per webhook.',
+      'headers',
+    );
+  }
+
+  return protectHeaders(merged);
 }
 
 export function isWebhookEventList(value: unknown): value is string[] {
@@ -1362,9 +1544,15 @@ export async function executeWebhookDeliveryJob(
   }
 }
 
+export type ReplayWebhookDeliveryOptions = {
+  confirm?: boolean;
+  requireConfirmForDelivered?: boolean;
+};
+
 export async function replayWebhookDelivery(
   webhookId: string,
   deliveryId: string,
+  options: ReplayWebhookDeliveryOptions = {},
 ): Promise<WebhookDeliverySummary> {
   const db = getDb();
   const hook = db
@@ -1383,9 +1571,6 @@ export async function replayWebhookDelivery(
   if (!hook) {
     throw new WebhookNotFoundError(webhookId);
   }
-  if (!hook.enabled) {
-    throw new WebhookDisabledError(webhookId);
-  }
 
   const existing = db
     .prepare('SELECT * FROM webhook_deliveries WHERE id = ? AND webhook_id = ?')
@@ -1393,6 +1578,30 @@ export async function replayWebhookDelivery(
   if (!existing) {
     throw new WebhookDeliveryNotFoundError(deliveryId);
   }
+  if (existing.event_type === 'webhook.test') {
+    throw new WebhookValidationError(
+      'Synthetic test deliveries cannot be replayed. Use Test instead.',
+      'events',
+    );
+  }
+  if (!hook.enabled && options.confirm !== true) {
+    throw new WebhookDisabledError(webhookId);
+  }
+  if (
+    options.requireConfirmForDelivered === true &&
+    existing.status === 'delivered' &&
+    options.confirm !== true
+  ) {
+    throw new WebhookReplayConfirmationRequiredError(
+      'Delivery already succeeded. Confirm replay to send a duplicate event.',
+      'already_delivered',
+    );
+  }
+
+  const replayMaxAttempts =
+    Number(existing.max_attempts) > 0
+      ? Number(existing.max_attempts)
+      : DEFAULT_WEBHOOK_DELIVER_MAX_ATTEMPTS;
 
   const now = Date.now();
   const activityAt = nextWebhookActivityTimestamp(db, webhookId, now);
@@ -1436,7 +1645,7 @@ export async function replayWebhookDelivery(
     .transaction(() => {
       const job = enqueueWebhookReplayJob(deliveryId, webhookId, {
         now,
-        maxAttempts: DEFAULT_WEBHOOK_DELIVER_MAX_ATTEMPTS,
+        maxAttempts: replayMaxAttempts,
         scheduledAt: now,
       });
       db.prepare(
@@ -1446,12 +1655,7 @@ export async function replayWebhookDelivery(
              error_message = '', next_retry_at = NULL, completed_at = NULL,
              updated_at = ?
          WHERE id = ?`,
-      ).run(
-        DEFAULT_WEBHOOK_DELIVER_MAX_ATTEMPTS,
-        job.id,
-        activityAt,
-        deliveryId,
-      );
+      ).run(replayMaxAttempts, job.id, activityAt, deliveryId);
       return job.id;
     })
     .immediate();
@@ -2454,6 +2658,8 @@ export async function updateWebhook(
     events?: string[];
     secret?: string | null;
     headers?: unknown;
+    authHeader?: string | null;
+    customHeaders?: unknown;
     replaceHeaders?: boolean;
     enabled?: boolean;
   },
@@ -2491,6 +2697,7 @@ export async function updateWebhook(
   let presetChanged = false;
   let secretChanged = false;
   let headersChanged = false;
+  let shouldWriteHeaders = false;
 
   if (updates.name !== undefined) {
     sets.push('name = ?');
@@ -2534,10 +2741,20 @@ export async function updateWebhook(
     params.push(nextSecret);
     hasConfigUpdate = true;
   }
+
+  const hasGranularHeaders =
+    updates.authHeader !== undefined || updates.customHeaders !== undefined;
+  if (updates.headers !== undefined && hasGranularHeaders) {
+    throw new WebhookValidationError(
+      'Provide either headers or authHeader/customHeaders, not both.',
+      'headers',
+    );
+  }
+
   if (updates.headers === null) {
     headersChanged = existing.headers !== null;
     nextHeaders = null;
-    sets.push('headers = NULL');
+    shouldWriteHeaders = true;
     hasConfigUpdate = true;
   } else if (updates.headers !== undefined) {
     nextHeaders = mergeEncryptedWebhookHeaders(
@@ -2546,14 +2763,62 @@ export async function updateWebhook(
       { replaceHeaders: updates.replaceHeaders === true },
     );
     headersChanged = true;
+    shouldWriteHeaders = true;
+    hasConfigUpdate = true;
+  } else if (hasGranularHeaders) {
+    nextHeaders = mergeGranularWebhookHeaders(existing.headers, {
+      authHeader: updates.authHeader,
+      customHeaders: updates.customHeaders,
+      preset: nextPreset,
+      replaceHeaders: updates.replaceHeaders === true,
+    });
+    headersChanged = true;
+    shouldWriteHeaders = true;
+    hasConfigUpdate = true;
+  }
+
+  if (
+    updates.preset !== undefined &&
+    nextHeaders &&
+    !isHeadersUnreadable(nextHeaders)
+  ) {
+    const revealed = revealHeaders(nextHeaders);
+    if (revealed) {
+      const authKey = Object.keys(revealed).find(
+        (key) => key.toLowerCase() === 'authorization',
+      );
+      if (authKey) {
+        const normalizedAuth = normalizeStoredAuthPrefixForPreset(
+          revealed[authKey]!,
+          nextPreset,
+        );
+        if (normalizedAuth !== revealed[authKey]) {
+          const rewritten: Record<string, string> = {};
+          for (const [key, val] of Object.entries(revealed)) {
+            if (key.toLowerCase() === 'authorization') {
+              rewritten.Authorization = normalizedAuth;
+            } else {
+              rewritten[key] = val;
+            }
+          }
+          nextHeaders = protectHeaders(rewritten);
+          headersChanged = true;
+          shouldWriteHeaders = true;
+          hasConfigUpdate = true;
+        }
+      }
+    }
+  }
+
+  if (shouldWriteHeaders) {
     if (nextHeaders === null) {
       sets.push('headers = NULL');
     } else {
       sets.push('headers = ?');
       params.push(nextHeaders);
     }
-    hasConfigUpdate = true;
   }
+
   if (updates.enabled !== undefined) {
     nextEnabled = updates.enabled ? 1 : 0;
     sets.push('enabled = ?');
