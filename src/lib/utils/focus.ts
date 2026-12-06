@@ -31,6 +31,7 @@ export type FocusContainerLike = {
 
 export type QueryableElement = FocusableElement & {
   querySelector?: (selector: string) => unknown;
+  querySelectorAll?: (selector: string) => Iterable<unknown>;
 };
 
 export type FocusDocumentLike = {
@@ -664,6 +665,352 @@ export function findElementById(
   return focusable;
 }
 
+export type ArticleCardControlKind =
+  'anchor' | 'action-link' | 'summary' | 'menu-item' | 'action-button';
+
+export type ArticleCardControlDescriptor = {
+  articleId: string;
+  kind: ArticleCardControlKind;
+  slot?: string;
+  ariaLabel?: string | null;
+  href?: string | null;
+  index?: number;
+};
+
+function getElementAttribute(el: unknown, name: string): string | null {
+  if (!el || typeof el !== 'object') return null;
+  const candidate = el as { getAttribute?: (attr: string) => string | null };
+  if (typeof candidate.getAttribute === 'function') {
+    return candidate.getAttribute(name);
+  }
+  return null;
+}
+
+function getElementTagUpper(el: unknown): string {
+  if (!el || typeof el !== 'object') return '';
+  const tagName = (el as { tagName?: unknown }).tagName;
+  return typeof tagName === 'string' ? tagName.toUpperCase() : '';
+}
+
+function hasClassToken(el: unknown, token: string): boolean {
+  if (!el || typeof el !== 'object') return false;
+  const classList = (
+    el as { classList?: { contains?: (t: string) => boolean } }
+  ).classList;
+  if (classList && typeof classList.contains === 'function') {
+    return Boolean(classList.contains(token));
+  }
+  const className =
+    (el as { className?: unknown }).className ??
+    getElementAttribute(el, 'class');
+  if (typeof className === 'string') {
+    return className.split(/\s+/).includes(token);
+  }
+  return false;
+}
+
+function findAncestor(
+  node: unknown,
+  predicate: (candidate: Record<string, unknown>) => boolean,
+): Record<string, unknown> | null {
+  let current: unknown = node;
+  while (current && typeof current === 'object') {
+    const obj = current as Record<string, unknown>;
+    if (predicate(obj)) return obj;
+    current = obj.parentElement ?? obj.parentNode ?? null;
+  }
+  return null;
+}
+
+function resolveArticleCardFromElement(
+  node: unknown,
+): { card: QueryableElement; articleId: string } | null {
+  if (!node || typeof node !== 'object') return null;
+  const withClosest = node as { closest?: (selector: string) => unknown };
+  if (typeof withClosest.closest === 'function') {
+    const found = withClosest.closest('[data-article-id]') as
+      (QueryableElement & { dataset?: { articleId?: string } }) | null;
+    const dataId =
+      found?.dataset?.articleId ??
+      getElementAttribute(found, 'data-article-id');
+    if (found && typeof dataId === 'string' && dataId.length > 0) {
+      return { card: found, articleId: dataId };
+    }
+  }
+
+  const ancestor = findAncestor(node, (candidate) => {
+    const dataset = candidate.dataset as { articleId?: unknown } | undefined;
+    if (
+      typeof dataset?.articleId === 'string' &&
+      dataset.articleId.length > 0
+    ) {
+      return true;
+    }
+    const attrId = getElementAttribute(candidate, 'data-article-id');
+    if (typeof attrId === 'string' && attrId.length > 0) return true;
+    const rawId =
+      typeof candidate.id === 'string'
+        ? candidate.id
+        : getElementAttribute(candidate, 'id');
+    return (
+      typeof rawId === 'string' &&
+      rawId.startsWith('article-') &&
+      !rawId.startsWith('article-title-')
+    );
+  });
+  if (!ancestor) return null;
+
+  const dataset = ancestor.dataset as { articleId?: string } | undefined;
+  const attrId = getElementAttribute(ancestor, 'data-article-id');
+  const rawId =
+    typeof ancestor.id === 'string'
+      ? ancestor.id
+      : getElementAttribute(ancestor, 'id');
+  const articleId =
+    dataset?.articleId ||
+    attrId ||
+    (typeof rawId === 'string' && rawId.startsWith('article-')
+      ? rawId.slice('article-'.length)
+      : '');
+  if (!articleId) return null;
+  return { card: ancestor as unknown as QueryableElement, articleId };
+}
+
+function inferCardControlSlot(el: unknown): string | undefined {
+  const ariaLabel = (getElementAttribute(el, 'aria-label') ?? '').toLowerCase();
+  const title = (getElementAttribute(el, 'title') ?? '').toLowerCase();
+  const label = `${ariaLabel} ${title}`;
+
+  if (
+    ariaLabel.startsWith('mark as read') ||
+    ariaLabel.startsWith('mark as unread') ||
+    title.includes('mark as read') ||
+    title.includes('mark as unread')
+  ) {
+    return 'toggle-read';
+  }
+  if (
+    ariaLabel.startsWith('open in reader') ||
+    label.includes('open in reader')
+  ) {
+    return 'reader';
+  }
+  if (
+    ariaLabel.startsWith('send to external service') ||
+    label.includes('send to external service')
+  ) {
+    return 'send-external';
+  }
+  if (ariaLabel.startsWith('share ') || ariaLabel === 'share') {
+    return 'share';
+  }
+  if (
+    ariaLabel.startsWith('open discussion') ||
+    ariaLabel.startsWith('discuss ') ||
+    title.includes('open discussion')
+  ) {
+    return 'discuss';
+  }
+  if (
+    ariaLabel.startsWith('keep & boost') ||
+    title.includes('strongly boost')
+  ) {
+    return 'boost';
+  }
+  if (
+    ariaLabel.startsWith('dislike and hide') ||
+    title.includes('dislike and hide')
+  ) {
+    return 'dislike';
+  }
+  if (ariaLabel.startsWith('like ') || title === 'like article') {
+    return 'like';
+  }
+  if (
+    ariaLabel.startsWith('save ') ||
+    title.startsWith('save') ||
+    title.startsWith('remove from saved')
+  ) {
+    return 'save';
+  }
+  if (
+    ariaLabel.startsWith('hide ') ||
+    ariaLabel.startsWith('restore ') ||
+    title.startsWith('hide article') ||
+    title.startsWith('restore article')
+  ) {
+    return 'hide-restore';
+  }
+  return undefined;
+}
+
+function queryAllInCard(
+  container: QueryableElement,
+  selector: string,
+): FocusableElement[] {
+  if (typeof container.querySelectorAll !== 'function') return [];
+  const list: FocusableElement[] = [];
+  for (const node of container.querySelectorAll(selector)) {
+    const focusable = asFocusableElement(node);
+    if (focusable) list.push(focusable);
+  }
+  return list;
+}
+
+function isInsideOverflowDisclosure(node: unknown): boolean {
+  if (!node || typeof node !== 'object') return false;
+  const withClosest = node as { closest?: (selector: string) => unknown };
+  if (typeof withClosest.closest === 'function') {
+    return Boolean(withClosest.closest('[data-article-overflow]'));
+  }
+  return Boolean(
+    findAncestor(
+      node,
+      (candidate) =>
+        getElementAttribute(candidate, 'data-article-overflow') !== null ||
+        Boolean(
+          (
+            candidate as { hasAttribute?: (n: string) => boolean }
+          ).hasAttribute?.('data-article-overflow'),
+        ),
+    ),
+  );
+}
+
+function isAvailableCardControl(
+  el: FocusableElement | null,
+): el is FocusableElement {
+  if (!el || isElementUnavailable(el)) return false;
+  const upperTag = getElementTagUpper(el);
+  if (isDisabledFormControl(el, upperTag)) return false;
+  if (
+    typeof window !== 'undefined' &&
+    typeof window.getComputedStyle === 'function' &&
+    typeof Element !== 'undefined' &&
+    el instanceof Element
+  ) {
+    try {
+      const style = window.getComputedStyle(el);
+      if (style.display === 'none' || style.visibility === 'hidden') {
+        return false;
+      }
+    } catch {
+      // Ignore computed-style errors in synthetic DOM environments.
+    }
+  }
+  return true;
+}
+
+function pickMatchingControl(
+  candidates: ReadonlyArray<FocusableElement>,
+  descriptor: ArticleCardControlDescriptor,
+): FocusableElement | null {
+  const available = candidates.filter(isAvailableCardControl);
+  if (available.length === 0) return null;
+
+  if (descriptor.ariaLabel) {
+    const exactLabel = available.find(
+      (candidate) =>
+        getElementAttribute(candidate, 'aria-label') === descriptor.ariaLabel,
+    );
+    if (exactLabel) return exactLabel;
+  }
+
+  if (descriptor.slot) {
+    const slotMatch = available.find(
+      (candidate) => inferCardControlSlot(candidate) === descriptor.slot,
+    );
+    if (slotMatch) return slotMatch;
+  }
+
+  if (descriptor.href) {
+    const hrefMatch = available.find(
+      (candidate) => getElementAttribute(candidate, 'href') === descriptor.href,
+    );
+    if (hrefMatch) return hrefMatch;
+  }
+
+  if (
+    typeof descriptor.index === 'number' &&
+    descriptor.index >= 0 &&
+    descriptor.index < candidates.length
+  ) {
+    const indexed = candidates[descriptor.index];
+    if (isAvailableCardControl(indexed)) return indexed;
+  }
+
+  return null;
+}
+
+export function captureArticleCardControl(
+  element?: unknown,
+  doc?: FocusDocumentLike | null,
+): ArticleCardControlDescriptor | null {
+  const resolvedDoc = getDefaultDocument(doc);
+  const target = element !== undefined ? element : resolvedDoc?.activeElement;
+  const focusable = asFocusableElement(target);
+  if (!focusable) return null;
+
+  const resolvedCard = resolveArticleCardFromElement(focusable);
+  if (!resolvedCard) return null;
+
+  const { card, articleId } = resolvedCard;
+  const upperTag = getElementTagUpper(focusable);
+
+  if (hasClassToken(focusable, 'article-card-link')) {
+    return { articleId, kind: 'anchor' };
+  }
+
+  if (isInsideOverflowDisclosure(focusable)) {
+    if (upperTag === 'SUMMARY') {
+      return {
+        articleId,
+        kind: 'summary',
+        ariaLabel: getElementAttribute(focusable, 'aria-label'),
+      };
+    }
+
+    const menuItems = queryAllInCard(
+      card,
+      '[data-article-overflow] .article-menu-item',
+    );
+    const itemIndex = menuItems.indexOf(focusable);
+    return {
+      articleId,
+      kind: 'menu-item',
+      slot: inferCardControlSlot(focusable),
+      ariaLabel: getElementAttribute(focusable, 'aria-label'),
+      href: getElementAttribute(focusable, 'href'),
+      ...(itemIndex >= 0 ? { index: itemIndex } : {}),
+    };
+  }
+
+  if (upperTag === 'A') {
+    const actionLinks = queryAllInCard(card, 'a[data-card-action]');
+    const linkIndex = actionLinks.indexOf(focusable);
+    return {
+      articleId,
+      kind: 'action-link',
+      slot: inferCardControlSlot(focusable),
+      ariaLabel: getElementAttribute(focusable, 'aria-label'),
+      href: getElementAttribute(focusable, 'href'),
+      ...(linkIndex >= 0 ? { index: linkIndex } : {}),
+    };
+  }
+
+  const cardButtons = queryAllInCard(card, 'button').filter(
+    (btn) => !isInsideOverflowDisclosure(btn),
+  );
+  const buttonIndex = cardButtons.indexOf(focusable);
+  return {
+    articleId,
+    kind: 'action-button',
+    slot: inferCardControlSlot(focusable),
+    ariaLabel: getElementAttribute(focusable, 'aria-label'),
+    ...(buttonIndex >= 0 ? { index: buttonIndex } : {}),
+  };
+}
+
 export function findArticleCardAnchor(
   articleId: string,
   doc?: FocusDocumentLike | null,
@@ -679,6 +1026,87 @@ export function findArticleCardAnchor(
   const anchor = asFocusableElement(card.querySelector('.article-card-link'));
   if (!anchor || anchor.isConnected === false) return null;
   return anchor;
+}
+
+export function findArticleCardControl(
+  articleId: string,
+  descriptor?: ArticleCardControlDescriptor | null,
+  doc?: FocusDocumentLike | null,
+): FocusableElement | null {
+  if (!articleId) return null;
+  if (!descriptor || descriptor.kind === 'anchor') {
+    return findArticleCardAnchor(articleId, doc);
+  }
+
+  const resolvedDoc = getDefaultDocument(doc);
+  if (!resolvedDoc || typeof resolvedDoc.getElementById !== 'function') {
+    return null;
+  }
+  const card = resolvedDoc.getElementById(`article-${articleId}`) as
+    QueryableElement | null | undefined;
+  if (!card || typeof card.querySelector !== 'function') return null;
+
+  if (descriptor.kind === 'summary') {
+    const summary = asFocusableElement(
+      card.querySelector('[data-article-overflow] > summary') ??
+        card.querySelector('[data-article-overflow] summary'),
+    );
+    if (isAvailableCardControl(summary)) return summary;
+    return findArticleCardAnchor(articleId, resolvedDoc);
+  }
+
+  if (descriptor.kind === 'menu-item') {
+    const details = card.querySelector('[data-article-overflow]') as
+      (QueryableElement & { open?: boolean }) | null | undefined;
+    const isOpen = Boolean(
+      details &&
+      (details.open === true ||
+        details.hasAttribute?.('open') ||
+        getElementAttribute(details, 'open') !== null),
+    );
+    if (details && isOpen) {
+      let menuItems =
+        typeof details.querySelectorAll === 'function'
+          ? queryAllInCard(details, '.article-menu-item')
+          : [];
+      if (menuItems.length === 0) {
+        menuItems = queryAllInCard(
+          card,
+          '[data-article-overflow] .article-menu-item',
+        );
+      }
+      const matched = pickMatchingControl(menuItems, descriptor);
+      if (matched) return matched;
+    }
+    const summary = asFocusableElement(
+      details?.querySelector?.('summary') ??
+        card.querySelector('[data-article-overflow] summary'),
+    );
+    if (isAvailableCardControl(summary)) return summary;
+    return findArticleCardAnchor(articleId, resolvedDoc);
+  }
+
+  if (descriptor.kind === 'action-link') {
+    const actionLinks = queryAllInCard(card, 'a[data-card-action]');
+    const matched = pickMatchingControl(actionLinks, descriptor);
+    if (matched) return matched;
+    const singleLink = asFocusableElement(
+      card.querySelector('a[data-card-action]'),
+    );
+    if (isAvailableCardControl(singleLink)) return singleLink;
+    return findArticleCardAnchor(articleId, resolvedDoc);
+  }
+
+  if (descriptor.kind === 'action-button') {
+    const cardButtons = queryAllInCard(card, 'button').filter(
+      (btn) => !isInsideOverflowDisclosure(btn),
+    );
+    const matched = pickMatchingControl(cardButtons, descriptor);
+    if (matched) return matched;
+    return findArticleCardAnchor(articleId, resolvedDoc);
+  }
+
+  return findArticleCardAnchor(articleId, resolvedDoc);
 }
 
 export function restorePaginationFocus(params: {

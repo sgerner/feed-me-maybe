@@ -206,6 +206,48 @@
   let removeSelector = $state('');
   let reloadingArticles = $state(false);
 
+  type FeedFormBaseline = {
+    title: string;
+    feedUrl: string;
+    category: string;
+    enabled: boolean;
+    openMode: string;
+    pollInterval: string;
+    useProxy: boolean;
+    fetchFullText: boolean;
+    cssSelector: string;
+    authUsername: string;
+    userAgent: string;
+    removeSelector: string;
+  };
+
+  function toFeedFormBaseline(
+    source: FeedData,
+    options: { normalizeCategoryValue?: boolean } = {},
+  ): FeedFormBaseline {
+    return {
+      title: String(source.title ?? ''),
+      feedUrl: source.url ?? '',
+      category: options.normalizeCategoryValue
+        ? normalizeCategory(source.category)
+        : String(source.category ?? ''),
+      enabled: Boolean(source.enabled),
+      openMode: source.open_mode ?? '',
+      pollInterval:
+        source.poll_interval_mins == null
+          ? ''
+          : String(source.poll_interval_mins),
+      useProxy: Boolean(source.use_proxy),
+      fetchFullText: Boolean(source.fetch_full_text),
+      cssSelector: String(source.css_selector ?? ''),
+      authUsername: String(source.auth_username ?? ''),
+      userAgent: String(source.user_agent ?? ''),
+      removeSelector: String(source.remove_selector ?? ''),
+    };
+  }
+
+  let formBaseline: FeedFormBaseline | null = null;
+
   // Live selector preview drawer state
   let showPreviewDrawer = $state(false);
   let selectedPreviewArticleId = $state('');
@@ -582,26 +624,95 @@
     }
     feed = incomingFeed;
     const selectingNow = untrack(() => urlCandidates.length > 1);
-    if (!selectingNow || feedSwitched) {
-      title = String(incomingFeed.title ?? '');
-      feedUrl = incomingFeed.url ?? '';
-      category = String(incomingFeed.category ?? '');
-      enabled = !!incomingFeed.enabled;
-      openMode = incomingFeed.open_mode ?? '';
-      pollInterval =
-        incomingFeed.poll_interval_mins == null
-          ? ''
-          : String(incomingFeed.poll_interval_mins);
-      useProxy = Boolean(incomingFeed.use_proxy);
-      fetchFullText = Boolean(incomingFeed.fetch_full_text);
-      cssSelector = String(incomingFeed.css_selector ?? '');
-      authUsername = String(incomingFeed.auth_username ?? '');
-      userAgent = String(incomingFeed.user_agent ?? '');
+    const nextBaseline = toFeedFormBaseline(incomingFeed);
+    if (feedSwitched) {
+      formBaseline = nextBaseline;
+      title = nextBaseline.title;
+      feedUrl = nextBaseline.feedUrl;
+      category = nextBaseline.category;
+      enabled = nextBaseline.enabled;
+      openMode = nextBaseline.openMode;
+      pollInterval = nextBaseline.pollInterval;
+      useProxy = nextBaseline.useProxy;
+      fetchFullText = nextBaseline.fetchFullText;
+      cssSelector = nextBaseline.cssSelector;
+      authUsername = nextBaseline.authUsername;
+      userAgent = nextBaseline.userAgent;
       authPassword = '';
       clearAuthPassword = false;
       cookieHeader = '';
       clearCookieHeader = false;
-      removeSelector = String(incomingFeed.remove_selector ?? '');
+      removeSelector = nextBaseline.removeSelector;
+    } else if (!selectingNow) {
+      untrack(() => {
+        const prevBaseline = formBaseline;
+        if (!prevBaseline) {
+          formBaseline = nextBaseline;
+          title = nextBaseline.title;
+          feedUrl = nextBaseline.feedUrl;
+          category = nextBaseline.category;
+          enabled = nextBaseline.enabled;
+          openMode = nextBaseline.openMode;
+          pollInterval = nextBaseline.pollInterval;
+          useProxy = nextBaseline.useProxy;
+          fetchFullText = nextBaseline.fetchFullText;
+          cssSelector = nextBaseline.cssSelector;
+          authUsername = nextBaseline.authUsername;
+          userAgent = nextBaseline.userAgent;
+          authPassword = '';
+          clearAuthPassword = false;
+          cookieHeader = '';
+          clearCookieHeader = false;
+          removeSelector = nextBaseline.removeSelector;
+          return;
+        }
+
+        if (title === prevBaseline.title) title = nextBaseline.title;
+        if (feedUrl === prevBaseline.feedUrl) feedUrl = nextBaseline.feedUrl;
+        if (category === prevBaseline.category) {
+          category = nextBaseline.category;
+        }
+        if (enabled === prevBaseline.enabled) enabled = nextBaseline.enabled;
+        if (openMode === prevBaseline.openMode) {
+          openMode = nextBaseline.openMode;
+        }
+        if (String(pollInterval ?? '') === prevBaseline.pollInterval) {
+          pollInterval = nextBaseline.pollInterval;
+        }
+        if (useProxy === prevBaseline.useProxy) {
+          useProxy = nextBaseline.useProxy;
+        }
+        if (fetchFullText === prevBaseline.fetchFullText) {
+          fetchFullText = nextBaseline.fetchFullText;
+        }
+        if (cssSelector === prevBaseline.cssSelector) {
+          cssSelector = nextBaseline.cssSelector;
+        }
+        if (authUsername === prevBaseline.authUsername) {
+          authUsername = nextBaseline.authUsername;
+        }
+        if (userAgent === prevBaseline.userAgent) {
+          userAgent = nextBaseline.userAgent;
+        }
+        if (removeSelector === prevBaseline.removeSelector) {
+          removeSelector = nextBaseline.removeSelector;
+        }
+        if (
+          clearAuthPassword &&
+          !incomingFeed.has_auth_password &&
+          !incomingFeed.auth_password_unreadable
+        ) {
+          clearAuthPassword = false;
+        }
+        if (
+          clearCookieHeader &&
+          !incomingFeed.has_cookie_header &&
+          !incomingFeed.cookie_header_unreadable
+        ) {
+          clearCookieHeader = false;
+        }
+        formBaseline = nextBaseline;
+      });
     }
   });
 
@@ -679,25 +790,26 @@
     submittedDiscoveryUrl = '';
     candidateFallbackAuth = null;
     feed = savedFeed;
-    title = String(savedFeed.title || '');
-    feedUrl = savedFeed.url || '';
-    category = normalizeCategory(savedFeed.category);
-    enabled = Boolean(savedFeed.enabled);
-    openMode = savedFeed.open_mode ?? '';
-    pollInterval =
-      savedFeed.poll_interval_mins == null
-        ? ''
-        : String(savedFeed.poll_interval_mins);
-    useProxy = Boolean(savedFeed.use_proxy);
-    fetchFullText = Boolean(savedFeed.fetch_full_text);
-    cssSelector = String(savedFeed.css_selector ?? '');
-    authUsername = String(savedFeed.auth_username ?? '');
-    userAgent = String(savedFeed.user_agent ?? '');
+    const savedBaseline = toFeedFormBaseline(savedFeed, {
+      normalizeCategoryValue: true,
+    });
+    formBaseline = savedBaseline;
+    title = savedBaseline.title;
+    feedUrl = savedBaseline.feedUrl;
+    category = savedBaseline.category;
+    enabled = savedBaseline.enabled;
+    openMode = savedBaseline.openMode;
+    pollInterval = savedBaseline.pollInterval;
+    useProxy = savedBaseline.useProxy;
+    fetchFullText = savedBaseline.fetchFullText;
+    cssSelector = savedBaseline.cssSelector;
+    authUsername = savedBaseline.authUsername;
+    userAgent = savedBaseline.userAgent;
     authPassword = '';
     clearAuthPassword = false;
     cookieHeader = '';
     clearCookieHeader = false;
-    removeSelector = String(savedFeed.remove_selector ?? '');
+    removeSelector = savedBaseline.removeSelector;
     if (
       savedFeed.poll_suspended_reason !== 'auth_redirect' &&
       savedFeed.poll_suspended_reason !== 'duplicate_redirect'
@@ -1239,6 +1351,14 @@
         fetchFullText = Boolean(data.feed.fetch_full_text);
         cssSelector = String(data.feed.css_selector ?? '');
         removeSelector = String(data.feed.remove_selector ?? '');
+        if (formBaseline) {
+          formBaseline = {
+            ...formBaseline,
+            fetchFullText,
+            cssSelector,
+            removeSelector,
+          };
+        }
       }
       const queued = Number(data?.queuedCrawls || 0);
       addToast(
@@ -2869,7 +2989,9 @@
       initialNextCursor={pageData.nextCursor}
       feedId={pageData.feedId}
       unreadOnly={currentUnreadOnly}
-      liveUpdates={!pageData.showHiddenContent && Boolean(feed.enabled)}
+      liveUpdates={!pageData.showHiddenContent &&
+        Boolean(feed.enabled) &&
+        !showPreviewDrawer}
       {loadMoreSearchParams}
       showInfiniteScroll={!pageData.showHiddenContent}
       feedbackMode={pageData.showHiddenContent ? 'boost' : 'standard'}

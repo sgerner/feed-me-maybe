@@ -1048,7 +1048,8 @@
       style="border-color: color-mix(in oklch, var(--color-error-500) 15%, transparent);"
       aria-disabled={pending || !hasTrainingHistory}
       onclick={(event) => {
-        if (guardAriaDisabledClick(event, pending || !hasTrainingHistory)) return;
+        if (guardAriaDisabledClick(event, pending || !hasTrainingHistory))
+          return;
         void promptResetTraining();
       }}
       onkeydown={(event) =>
