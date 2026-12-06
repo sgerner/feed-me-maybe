@@ -799,8 +799,13 @@ describe('/api/offline/articles', () => {
         summary: 'Ready AI recovery summary.',
         hide_reason: 'rejected',
       });
+      expect(
+        serverBody.digests.find((d) => d.id === 'briefing-7'),
+      ).toBeUndefined();
       const serverHydrated = serverBody.digests.find(
-        (d) => d.id === 'briefing-7',
+        (d) =>
+          d.id ===
+          `briefing-snap-${encodeURIComponent(generatedIssue.signature)}`,
       )!.payload;
 
       // Verify shared #217 ?signature= snapshot hydration produces the exact same membership and order

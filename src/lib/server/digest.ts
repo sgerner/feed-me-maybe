@@ -33,6 +33,8 @@ import {
   rankingOrderExpression,
   rankingScoreExpression,
 } from '#lib/server/ranking.ts';
+import { getRankingFeedbackRevision } from '#lib/server/ranking-freshness.ts';
+import { getRankingProviderSnapshot } from '#lib/server/ranking-provider.ts';
 import {
   DEFAULT_OFFLINE_LIMITS,
   type OfflineDigest,
@@ -581,6 +583,17 @@ function formatWindowLabel(timestamp: number): string {
   }).format(new Date(timestamp));
 }
 
+const DIGEST_SCORE_BUCKET_SIZE = 10;
+const DIGEST_SCORE_MAX_BUCKET = 90;
+
+function quantizeDigestScoreBucket(score: number): number {
+  if (!Number.isFinite(score)) return 0;
+  const bucket =
+    Math.floor(Math.round(score) / DIGEST_SCORE_BUCKET_SIZE) *
+    DIGEST_SCORE_BUCKET_SIZE;
+  return Math.min(DIGEST_SCORE_MAX_BUCKET, Math.max(0, bucket));
+}
+
 function hashArticles(
   articles: FeedArticleRow[],
   clusters: ReadonlyMap<string, DigestCluster>,
@@ -589,11 +602,26 @@ function hashArticles(
   windowEndLabel: string,
   aiConfigSignature: string,
   scope?: DigestScope,
+  referenceNow?: number,
 ): string {
+  const scoreById = new Map<string, number>();
+  for (const article of articles) {
+    scoreById.set(article.id, scoreArticle(article, referenceNow));
+  }
+  const topCandidateIds = [...articles]
+    .sort(
+      (a, b) =>
+        (scoreById.get(b.id) ?? 0) - (scoreById.get(a.id) ?? 0) ||
+        getArticleTime(b) - getArticleTime(a) ||
+        a.id.localeCompare(b.id),
+    )
+    .map((article) => article.id);
+
   const canonicalArticles = [...articles]
     .sort((a, b) => a.id.localeCompare(b.id))
     .map((article) => {
       const cluster = clusters.get(article.id);
+      const score = scoreById.get(article.id) ?? 0;
       return {
         id: article.id,
         feedId: article.feed_id,
@@ -608,6 +636,9 @@ function hashArticles(
         publishedAt: article.published_at ?? '',
         read: Boolean(article.read),
         saved: Boolean(article.saved),
+        thumbs_up: Boolean(article.thumbs_up),
+        boosted: Boolean(article.boosted),
+        scoreBucket: quantizeDigestScoreBucket(score),
         clusterId: cluster?.id ?? article.id,
         clusterArticleIds: cluster ? [...cluster.articleIds] : [article.id],
         clusterFeedIds: cluster ? [...cluster.feedIds] : [article.feed_id],
@@ -627,6 +658,7 @@ function hashArticles(
         aiConfigSignature,
         ...(cleanCategory ? { category: cleanCategory } : {}),
         ...(cleanFeedId ? { feedId: cleanFeedId } : {}),
+        topCandidateIds,
         articles: canonicalArticles,
       }),
     )
@@ -685,6 +717,8 @@ function getAiCacheState(
   const normalizedBaseUrl = (config?.custom_base_url ?? '')
     .trim()
     .replace(/\/+$/, '');
+  const rankingProvider = getRankingProviderSnapshot(db);
+  const rankingFeedbackRevision = getRankingFeedbackRevision(db);
   const revision = parseAiConfigRevision(settingsRow?.ai_config_revision);
   const configRevision = `r${revision}-${crypto
     .createHash('sha256')
@@ -710,6 +744,9 @@ function getAiCacheState(
       provider_id: config?.provider_id ?? '',
       model_id: config?.model_id ?? '',
       custom_base_url: normalizedBaseUrl,
+      ranking_provider: rankingProvider.provider,
+      ranking_provider_revision: rankingProvider.revision,
+      ranking_feedback_revision: rankingFeedbackRevision,
     }),
     configRevision,
   };
@@ -2811,6 +2848,7 @@ export async function getWeeklyDigestArticles(
     windowEndLabel,
     aiState.signature,
     scope,
+    now,
   );
   const activeCacheKey = cacheKey(windowDays, scope);
   const cacheEntry = forceRefresh ? null : loadCache(db, activeCacheKey);
@@ -3264,10 +3302,12 @@ function parseOfflineCacheKeyMeta(key: string): {
  * order are preserved across visibility changes and later arrivals.
  */
 export function getCachedOfflineDigests(
-  limit = DEFAULT_OFFLINE_LIMITS.digests,
+  limit: number = DEFAULT_OFFLINE_LIMITS.digests,
+  options?: { now?: number },
 ): OfflineDigest[] {
   const maxDigests = Math.max(0, Math.floor(limit));
   if (maxDigests === 0) return [];
+  const now = options?.now ?? Date.now();
   const db = getDb();
   const rows = db
     .prepare(
@@ -3358,6 +3398,49 @@ export function getCachedOfflineDigests(
     { windowDays, category, feedId, cached },
   ] of orderedSlots) {
     if (digests.length >= maxDigests) break;
+    if (!cached.signature) continue;
+    const scope: DigestScope = { category, feedId };
+    const windowStart = now - windowDays * DAY_MS;
+    const windowEnd = now;
+    const windowArticles = queryWindowArticles(
+      db,
+      windowStart,
+      windowEnd,
+      scope,
+    );
+    const explicitlyHiddenIds = getWindowExplicitlyHiddenArticleIds(
+      windowArticles,
+      db,
+    );
+    const eligibleArticles = filterEligibleArticles(
+      windowArticles,
+      explicitlyHiddenIds,
+    );
+    if (eligibleArticles.length === 0) continue;
+    const { representatives, clusters } =
+      deduplicateDigestArticles(eligibleArticles);
+    const windowStartLabel = formatWindowLabel(windowStart);
+    const windowEndLabel = formatWindowLabel(windowEnd);
+    const promptCandidate = buildDigestPromptCandidate(
+      representatives,
+      clusters,
+      windowStartLabel,
+      windowEndLabel,
+      now,
+    );
+    const currentSignature = hashArticles(
+      promptCandidate.includedArticles,
+      clusterLookup(clusters),
+      windowDays,
+      windowStartLabel,
+      windowEndLabel,
+      aiState.signature,
+      scope,
+      now,
+    );
+    if (cached.signature !== currentSignature) {
+      continue;
+    }
     const normalizedRaw = normalizeStoredDigestRaw(cached.raw) ?? cached.raw;
     const hydrated = hydrateSnapshotDigest(
       db,
