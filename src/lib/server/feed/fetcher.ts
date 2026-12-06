@@ -2132,10 +2132,26 @@ export async function fetchFeed(
           explicitFullBody.length > 0 &&
           !duplicatesSummaryTeaser &&
           (explicitFullPlain.length > 0 || explicitFullHasMedia);
+        const contentPlain =
+          content === explicitFullBody
+            ? explicitFullPlain
+            : content === explicitSummary
+              ? explicitSummaryPlain
+              : content
+                ? stripHtml(content)
+                : '';
+        const summaryPlain =
+          summary === explicitSummary
+            ? explicitSummaryPlain
+            : summary === content
+              ? contentPlain
+              : summary
+                ? stripHtml(summary)
+                : '';
         const hasAnyBody =
           hasExplicitFullBody ||
-          stripHtml(content).length > 0 ||
-          stripHtml(summary).length > 0 ||
+          contentPlain.length > 0 ||
+          summaryPlain.length > 0 ||
           richMediaPattern.test(content) ||
           richMediaPattern.test(summary);
 
@@ -2180,12 +2196,29 @@ export async function fetchFeed(
           format === 'atom' &&
           Boolean(resolvedExternalUrl) &&
           isRedditUrl(safeUrl);
-        const resolvedBodyOrigin: ArticleBodyOrigin =
-          hasExplicitFullBody && !isRedditAtomLinkPost
-            ? 'full'
-            : hasAnyBody
-              ? 'summary'
-              : 'empty';
+        const resolvedBodyOrigin: ArticleBodyOrigin = (() => {
+          if (!hasAnyBody) return 'empty';
+          if (isRedditAtomLinkPost) return 'summary';
+          if (explicitFullBody.length > 0) {
+            const inferred = inferBodyOriginFromText(
+              explicitSummary,
+              explicitFullBody,
+              {
+                summaryPlain: explicitSummaryPlain,
+                contentPlain: explicitFullPlain,
+              },
+            );
+            return inferred === 'empty' ? 'summary' : inferred;
+          }
+          if (format === 'rss') {
+            const inferred = inferBodyOriginFromText(explicitSummary, content, {
+              summaryPlain: explicitSummaryPlain,
+              contentPlain,
+            });
+            return inferred === 'empty' ? 'summary' : inferred;
+          }
+          return 'summary';
+        })();
 
         return attachLazySanitizedBodies(
           {
