@@ -309,7 +309,13 @@ export async function restoreArticlesThroughPage<T extends PaginatableArticle>(
         options.createSignal?.(),
       );
       if (!batch.ok) {
-        break;
+        return {
+          articles: currentArticles,
+          page: currentPage,
+          nextCursor: currentCursor,
+          hasMore: currentHasMore,
+          error: true,
+        };
       }
 
       if (batch.articles.length === 0) {
