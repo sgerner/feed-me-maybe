@@ -1,6 +1,7 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   applyMutationToArticle,
+  createOfflineId,
   hasSyntheticOfflineFallback,
   matchesOfflineVisibility,
   mutationDedupeKey,
@@ -9,6 +10,34 @@ import {
 } from './state';
 
 describe('offline article visibility', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('generates prefixed UUIDs when crypto.randomUUID is available and falls back to timestamp-random IDs otherwise', () => {
+    expect(createOfflineId('offline-mutation')).toMatch(
+      /^offline-mutation-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+    );
+
+    vi.stubGlobal('crypto', {
+      getRandomValues: globalThis.crypto.getRandomValues.bind(
+        globalThis.crypto,
+      ),
+    });
+    const lanFirst = createOfflineId('offline-mutation');
+    const lanSecond = createOfflineId('offline-idempotency');
+    expect(lanFirst).toMatch(/^offline-mutation-\d+-[a-z0-9]+$/);
+    expect(lanSecond).toMatch(/^offline-idempotency-\d+-[a-z0-9]+$/);
+    expect(lanFirst.slice('offline-mutation-'.length)).not.toBe(
+      lanSecond.slice('offline-idempotency-'.length),
+    );
+
+    vi.stubGlobal('crypto', undefined);
+    expect(createOfflineId('offline-mutation')).toMatch(
+      /^offline-mutation-\d+-[a-z0-9]+$/,
+    );
+  });
   it('ignores same-view synthetic fallback payloads when a live snapshot or recovered shelf is active', () => {
     expect(
       shouldIgnoreStaleOfflineFallback({
