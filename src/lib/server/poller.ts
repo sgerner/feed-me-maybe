@@ -15,11 +15,13 @@ import {
 import {
   getEffectivePollIntervalMins,
   getGlobalPollIntervalMins,
+  recoverFeedsWithRestoredCredentials,
 } from '#lib/server/feed-management.ts';
 import {
   pruneOperationalHistory,
   recordAppError,
 } from '#lib/server/logging.ts';
+import * as webhooksModule from '#lib/server/webhooks.ts';
 
 const INITIAL_POLL_DELAY_MS = 1_000;
 const DEFAULT_JOB_BATCH_SIZE = 24;
@@ -52,6 +54,12 @@ export function startPolling(): void {
     startupReclaimed = true;
     try {
       reclaimInterruptedProcessingJobs();
+      const maybeReconcile = (
+        webhooksModule as { reconcileWebhookDeliveries?: () => unknown }
+      ).reconcileWebhookDeliveries;
+      if (typeof maybeReconcile === 'function') {
+        maybeReconcile();
+      }
     } catch (error) {
       recordAppError({ source: 'poller.startup-reclaim', error });
     }
@@ -182,9 +190,20 @@ async function runPollCycle(
   }
 
   refillAiBackfillWave({ now });
+  const dueWebhookCount = Number(
+    (getDb()
+      .prepare(
+        `SELECT COUNT(*) FROM jobs
+           WHERE type = 'webhook_deliver'
+             AND status = 'queued'
+             AND COALESCE(scheduled_at, 0) <= ?`,
+      )
+      .pluck()
+      .get(now) as number | undefined) ?? 0,
+  );
   const worker = await runDueJobs({
     ...(explicitNow !== undefined ? { now: explicitNow } : {}),
-    maxJobs: Math.max(DEFAULT_JOB_BATCH_SIZE, dueJobs.length),
+    maxJobs: Math.max(DEFAULT_JOB_BATCH_SIZE, dueJobs.length + dueWebhookCount),
     onPark: () => {
       if (pollStarted) scheduleNextPoll();
     },
@@ -209,6 +228,7 @@ export function pollFeeds(now?: number): Promise<PollCycleResult> {
   // makes a newly restarted process safe even if the first poll interval has
   // not elapsed yet.
   recoverAbandonedJobs(effectiveNow);
+  recoverFeedsWithRestoredCredentials({ now: effectiveNow });
   activePollCycles += 1;
   return runPollCycle(effectiveNow, now).finally(() => {
     activePollCycles = Math.max(0, activePollCycles - 1);

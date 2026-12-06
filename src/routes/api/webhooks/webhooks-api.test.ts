@@ -10,10 +10,11 @@ import {
 } from 'vitest';
 import dns from 'node:dns/promises';
 import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
-import { DELETE, PATCH, POST } from './+server';
+import { DELETE, GET, PATCH, POST } from './+server';
 import { DELETE as DELETE_BY_ID, PATCH as PATCH_BY_ID } from './[id]/+server';
 import { POST as TEST_BY_ID } from './[id]/test/+server';
 import { POST as REPLAY_DELIVERY } from './[id]/deliveries/[deliveryId]/replay/+server';
+import { POST as RETRY_ALL } from './[id]/deliveries/retry/+server';
 import { POST as MANUAL_SAVE_ARTICLE } from '../articles/[id]/save/+server';
 
 type Handler = typeof POST | typeof PATCH | typeof DELETE;
@@ -328,7 +329,7 @@ describe('webhooks API request bodies', () => {
           .get('api-art-1'),
       ).toBe(0);
 
-      // Disable the webhook, then replay the delivery while disabled and verify the same delivery ID is sent
+      // Disabled webhooks reject both replay and batch retry before another request is sent.
       const disableRes = await PATCH_BY_ID({
         params: { id: hookId },
         request: new Request(`http://localhost/api/webhooks/${hookId}`, {
@@ -340,8 +341,38 @@ describe('webhooks API request bodies', () => {
       } as Parameters<typeof PATCH_BY_ID>[0]);
       expect(disableRes.status).toBe(200);
 
-      // Replay the failed delivery once remote recovers (200), even while disabled
       statusToReturn = 200;
+      const retryRes = await RETRY_ALL({
+        params: { id: hookId },
+        locals: { sessionId: 'test-session' },
+      } as Parameters<typeof RETRY_ALL>[0]);
+      expect(retryRes.status).toBe(409);
+      expect(await retryRes.json()).toMatchObject({
+        error:
+          'Webhook is disabled. Enable it before retrying failed deliveries.',
+      });
+
+      const disabledReplayRes = await REPLAY_DELIVERY({
+        params: { id: hookId, deliveryId },
+        locals: { sessionId: 'test-session' },
+      } as Parameters<typeof REPLAY_DELIVERY>[0]);
+      expect(disabledReplayRes.status).toBe(409);
+      expect(await disabledReplayRes.json()).toMatchObject({
+        error: `Webhook is disabled: ${hookId}`,
+      });
+      expect(capturedRequests).toHaveLength(1);
+
+      const enableRes = await PATCH_BY_ID({
+        params: { id: hookId },
+        request: new Request(`http://localhost/api/webhooks/${hookId}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enabled: true }),
+        }),
+        locals: { sessionId: 'test-session' },
+      } as Parameters<typeof PATCH_BY_ID>[0]);
+      expect(enableRes.status).toBe(200);
+
       const replayRes = await REPLAY_DELIVERY({
         params: { id: hookId, deliveryId },
         locals: { sessionId: 'test-session' },
@@ -746,6 +777,184 @@ describe('webhooks API request bodies', () => {
         durationMs: 0,
         error: 'Webhook test failed',
       });
+    });
+
+    it('merges encrypted headers on PATCH, guards unreadable partial merges, retries failed deliveries, and reports settled manual save 401/503 outcomes', async () => {
+      const originalSecret = process.env.APP_SECRET;
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const { getDb } = await import('#lib/server/db/index.ts');
+
+      const fetchMock = vi.fn<typeof fetch>(
+        async () => new Response('ok', { status: 200 }),
+      );
+      vi.stubGlobal('fetch', fetchMock);
+
+      let id = '';
+      try {
+        const db = getDb();
+        const now = Date.now();
+        db.prepare(
+          'INSERT OR REPLACE INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+        ).run(
+          'api-save-feed',
+          'https://example.com/feed.xml',
+          'Feed',
+          now,
+          now,
+        );
+        db.prepare(
+          'INSERT OR REPLACE INTO articles (id, feed_id, url, title, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        ).run(
+          'api-save-art',
+          'api-save-feed',
+          'https://example.com/api-save-art',
+          'API Save Article',
+          now,
+          now,
+          now,
+        );
+
+        const initialAuth = `${'Tok'}${'en'} api-initial`;
+        const created = await send(
+          POST,
+          'POST',
+          JSON.stringify({
+            name: 'API Merge Hook',
+            url: 'https://1.1.1.1/api-merge',
+            preset: 'readwise',
+            events: ['article.manual_save'],
+            headers: {
+              Authorization: initialAuth,
+              'CF-Access-Client-Secret': 'cf-1',
+            },
+          }),
+        );
+        expect(created.status).toBe(200);
+        ({ id } = await created.json());
+
+        // GET /api/webhooks exposes custom_header_names without leaking values
+        const listRes = await GET({
+          locals: { sessionId: 'test-session' },
+        } as Parameters<typeof GET>[0]);
+        const listBody = await listRes.json();
+        const listed = listBody.webhooks.find((h: any) => h.id === id);
+        expect(listed).toMatchObject({
+          has_headers: 1,
+          header_count: 2,
+          has_auth_header: true,
+          custom_header_names: ['CF-Access-Client-Secret'],
+        });
+        expect(JSON.stringify(listed)).not.toContain('api-initial');
+        expect(JSON.stringify(listed)).not.toContain('cf-1');
+
+        // PATCH adding custom header preserves Authorization
+        const addHdrRes = await sendPatchById(
+          id,
+          JSON.stringify({ headers: { 'X-Source': 'reader' } }),
+        );
+        expect(addHdrRes.status).toBe(200);
+
+        // Manual save against HTTP 503 returns settled retrying count + retry warning
+        fetchMock.mockResolvedValueOnce(
+          new Response('Service Unavailable', { status: 503 }),
+        );
+        const save503 = await MANUAL_SAVE_ARTICLE({
+          params: { id: 'api-save-art' },
+          locals: { sessionId: 'test-session' },
+        } as Parameters<typeof MANUAL_SAVE_ARTICLE>[0]);
+        expect(save503.status).toBe(200);
+        expect(await save503.json()).toMatchObject({
+          success: false,
+          queued: 1,
+          delivered: 0,
+          retrying: 1,
+          failed: 0,
+          status: 503,
+          warning: 'External save queued for retry (HTTP 503)',
+        });
+
+        // Disable to pause 503 retry, then test HTTP 401 on a fresh manual save after re-enable
+        await sendPatchById(id, JSON.stringify({ enabled: false }));
+        // Clear pending delivery for clean 401 check
+        db.prepare('DELETE FROM webhook_deliveries WHERE webhook_id = ?').run(
+          id,
+        );
+        await sendPatchById(id, JSON.stringify({ enabled: true }));
+
+        fetchMock.mockResolvedValueOnce(
+          new Response('Bad Token', {
+            status: 401,
+            statusText: 'Unauthorized',
+          }),
+        );
+        const save401 = await MANUAL_SAVE_ARTICLE({
+          params: { id: 'api-save-art' },
+          locals: { sessionId: 'test-session' },
+        } as Parameters<typeof MANUAL_SAVE_ARTICLE>[0]);
+        expect(save401.status).toBe(200);
+        expect(await save401.json()).toMatchObject({
+          success: false,
+          queued: 1,
+          delivered: 0,
+          retrying: 0,
+          failed: 1,
+          status: 401,
+          error: 'HTTP 401: Unauthorized',
+        });
+
+        // Batch retry endpoint retries failed deliveries and verifies merged headers
+        let retrySentHeaders: Headers | null = null;
+        fetchMock.mockImplementationOnce(
+          async (_input: string | URL | Request, init?: RequestInit) => {
+            retrySentHeaders = new Headers(init?.headers);
+            return new Response('OK', { status: 200 });
+          },
+        );
+        const retryRes = await RETRY_ALL({
+          params: { id },
+          locals: { sessionId: 'test-session' },
+        } as Parameters<typeof RETRY_ALL>[0]);
+        expect(retryRes.status).toBe(200);
+        expect(await retryRes.json()).toMatchObject({
+          success: true,
+          ok: true,
+          retried: 1,
+          delivered: 1,
+          retrying: 0,
+          failed: 0,
+        });
+        expect(retrySentHeaders!.get('authorization')).toBe(initialAuth);
+        expect(retrySentHeaders!.get('cf-access-client-secret')).toBe('cf-1');
+        expect(retrySentHeaders!.get('x-source')).toBe('reader');
+
+        // Unreadable headers reject partial merge without replace_headers: true
+        process.env.APP_SECRET = 'e'.repeat(32);
+        const rejectedPartial = await sendPatchById(
+          id,
+          JSON.stringify({ headers: { 'X-New': '1' } }),
+        );
+        expect(rejectedPartial.status).toBe(400);
+        expect(await rejectedPartial.json()).toMatchObject({
+          field: 'headers',
+        });
+
+        // Explicit full replacement succeeds when headers are unreadable
+        const explicitReplace = await sendPatchById(
+          id,
+          JSON.stringify({
+            headers: { 'X-Replaced': 'fresh' },
+            replace_headers: true,
+          }),
+        );
+        expect(explicitReplace.status).toBe(200);
+      } finally {
+        process.env.APP_SECRET = originalSecret;
+        errorSpy.mockRestore();
+        vi.unstubAllGlobals();
+        if (id) {
+          await sendDeleteById(id);
+        }
+      }
     });
   });
 });

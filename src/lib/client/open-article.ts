@@ -117,9 +117,14 @@ export function resolveOpenCardTransition<T extends OpenCardArticle>(options: {
     historyOnly ||
     feedbackMode === 'boost';
   const isSaved = Boolean(article.saved) || savedOnly;
+  const isAlreadyRead = Boolean(article.read);
   const isAlreadyHidden = Boolean(article.hidden);
   const willAutoHide =
-    !isSaved && !allowHidden && hideOnOpen && !isAlreadyHidden;
+    !isSaved &&
+    !allowHidden &&
+    !isAlreadyRead &&
+    hideOnOpen &&
+    !isAlreadyHidden;
   const shouldRemove =
     !savedOnly && !historyOnly && !allowHidden && (unreadOnly || willAutoHide);
 
@@ -211,11 +216,31 @@ export async function submitArticleOpenIntent(options: {
       }),
       keepalive: true,
     });
+    if (res.status === 401) {
+      await enqueueMutation(scope, {
+        articleId: article.id,
+        type: 'open',
+        idempotencyKey,
+        queuedAt: capturedAt,
+        hideOnOpen,
+        articleSnapshot: article,
+        blockedStatus: 401,
+      }).catch(() => undefined);
+      return { mode: 'queued', idempotencyKey };
+    }
     if (!res.ok) {
       throw new Error(`HTTP ${res.status}`);
     }
+    const payload = (await res
+      .clone()
+      .json()
+      .catch(() => null)) as {
+      hidden?: unknown;
+    } | null;
+    const syncedHideOnOpen =
+      typeof payload?.hidden === 'boolean' ? payload.hidden : hideOnOpen;
     await applyCachedMutation(scope, article.id, 'open', {
-      hideOnOpen,
+      hideOnOpen: syncedHideOnOpen,
       fallbackArticle: article,
     }).catch(() => undefined);
     onSynced?.();

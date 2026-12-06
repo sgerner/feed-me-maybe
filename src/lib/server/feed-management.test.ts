@@ -918,4 +918,127 @@ describe('feed management', () => {
       spy.mockRestore();
     }
   });
+
+  it('clears only unread unsaved unhidden stories while keeping already-read stories in history and read search', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { clearFeedArticles } = await import('./feed-management');
+    const { recordInteraction } = await import('./interactions');
+    const { listHistoryArticles } = await import('./history');
+    const { searchArticles } = await import('./search');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-clear-retain-reads',
+      'https://example.com/clear-retain-reads.xml',
+      'Noisy Clear Feed',
+      now,
+      now,
+    );
+
+    const insertArticle = db.prepare(
+      `INSERT OR REPLACE INTO articles
+         (id, feed_id, url, title, summary, content, read, read_at, saved, hidden, state_version, published_at, fetched_at, created_at, updated_at)
+       VALUES (?, 'feed-clear-retain-reads', ?, ?, 'Summary', '<p>Body</p>', ?, ?, ?, 0, 1, ?, ?, ?, ?)`,
+    );
+
+    insertArticle.run(
+      'clear-unread-1',
+      'https://example.com/clear-unread-1',
+      'Unread Backlog One',
+      0,
+      null,
+      0,
+      now - 4_000,
+      now - 4_000,
+      now - 4_000,
+      now - 4_000,
+    );
+    insertArticle.run(
+      'clear-saved-unread',
+      'https://example.com/clear-saved-unread',
+      'Saved Unread Bookmark',
+      0,
+      null,
+      1,
+      now - 3_000,
+      now - 3_000,
+      now - 3_000,
+      now - 3_000,
+    );
+    insertArticle.run(
+      'clear-unhidden-read',
+      'https://example.com/clear-unhidden-read',
+      'Previously Read Unhidden Story',
+      1,
+      now - 2_000,
+      0,
+      now - 2_000,
+      now - 2_000,
+      now - 2_000,
+      now - 2_000,
+    );
+    insertArticle.run(
+      'clear-open-hidden-read',
+      'https://example.com/clear-open-hidden-read',
+      'Previously Opened Auto-Hidden Story',
+      0,
+      null,
+      0,
+      now - 1_000,
+      now - 1_000,
+      now - 1_000,
+      now - 1_000,
+    );
+
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('hide_on_open', 'true', ?)",
+    ).run(now);
+    recordInteraction('clear-open-hidden-read', 'open');
+
+    const unhiddenReadBefore = db
+      .prepare(
+        'SELECT read, hidden, cleared_at, state_version FROM articles WHERE id = ?',
+      )
+      .get('clear-unhidden-read') as {
+      read: number;
+      hidden: number;
+      cleared_at: number | null;
+      state_version: number;
+    };
+
+    const result = clearFeedArticles('feed-clear-retain-reads');
+    expect(result).toEqual({ cleared: 1, preservedSaved: 1 });
+
+    // Unhidden read story is untouched (no cleared_at, hidden stays 0, state_version unchanged)
+    expect(
+      db
+        .prepare(
+          'SELECT read, hidden, cleared_at, state_version FROM articles WHERE id = ?',
+        )
+        .get('clear-unhidden-read'),
+    ).toEqual(unhiddenReadBefore);
+
+    const historyIds = listHistoryArticles({ limit: 50 }).articles.map(
+      (a) => a.id,
+    );
+    expect(historyIds).toContain('clear-unhidden-read');
+    expect(historyIds).toContain('clear-open-hidden-read');
+    expect(historyIds).not.toContain('clear-unread-1');
+
+    const readSearchIds = searchArticles({
+      query: 'feed:feed-clear-retain-reads is:read',
+    }).articles.map((a) => a.id);
+    expect(readSearchIds).toEqual([
+      'clear-open-hidden-read',
+      'clear-unhidden-read',
+    ]);
+
+    const hiddenSearchIds = searchArticles({
+      query: 'feed:feed-clear-retain-reads is:hidden',
+    }).articles.map((a) => a.id);
+    expect(hiddenSearchIds).toEqual(['clear-open-hidden-read']);
+  });
 });

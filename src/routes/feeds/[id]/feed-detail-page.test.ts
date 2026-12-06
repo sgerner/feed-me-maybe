@@ -1424,4 +1424,124 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
       ),
     ).toBeNull();
   });
+
+  it('replaces Saved badges with Password unreadable and Cookie unreadable badges on /feeds/[id] while keeping Clear controls and non-URL saves functional', async () => {
+    const target = mountFeedDetail({
+      feed: {
+        id: 'feed-1',
+        url: 'https://private.example.com/rss.xml',
+        title: 'Private Dispatch',
+        category: 'Security',
+        enabled: 1,
+        poll_suspended_reason: 'credentials_unreadable',
+        error_count: 0,
+        auth_username: 'member',
+        has_auth_password: false,
+        auth_password_unreadable: true,
+        has_cookie_header: false,
+        cookie_header_unreadable: true,
+      },
+    });
+
+    // Header badges show unreadable warnings and never Saved
+    expect(target.textContent).toContain('Credentials unreadable');
+    expect(target.textContent).toContain('Password unreadable');
+    expect(target.textContent).toContain('Cookie unreadable');
+    expect(target.textContent).not.toContain('Saved ••••••••');
+
+    const settingsBtn = target.querySelector(
+      'button[aria-label="Settings"]',
+    ) as HTMLButtonElement;
+    settingsBtn.click();
+    await flushUi();
+
+    expect(target.textContent).not.toContain('Saved ••••••••');
+    const pwInput = target.querySelector(
+      '#feed-settings-auth-password',
+    ) as HTMLInputElement;
+    expect(pwInput.getAttribute('placeholder')).toBe(
+      'Enter a new password to replace unreadable password',
+    );
+    const clearPasswordBtn = findButtonByText(target, 'Clear password');
+    const clearCookieBtn = findButtonByText(target, 'Clear cookie');
+    expect(clearPasswordBtn).not.toBeNull();
+    expect(clearCookieBtn).not.toBeNull();
+
+    // 1. Non-URL metadata save omits auth_password and cookie_header so ciphertext stays untouched
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        feed: {
+          id: 'feed-1',
+          url: 'https://private.example.com/rss.xml',
+          title: 'Private Dispatch',
+          category: 'Engineering',
+          enabled: 1,
+          poll_suspended_reason: 'credentials_unreadable',
+          error_count: 0,
+          auth_username: 'member',
+          has_auth_password: false,
+          auth_password_unreadable: true,
+          has_cookie_header: false,
+          cookie_header_unreadable: true,
+        },
+      }),
+    });
+
+    const categoryInput = target.querySelector(
+      'input[list="feed-detail-categories"]',
+    ) as HTMLInputElement;
+    categoryInput.value = 'Engineering';
+    categoryInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+
+    findButtonByText(target, 'Save Changes').click();
+    await flushUi();
+
+    const firstPatchBody = JSON.parse(
+      (mocks.fetchWithCsrf.mock.calls.at(-1)?.[1] as { body: string }).body,
+    ) as Record<string, unknown>;
+    expect(firstPatchBody.category).toBe('Engineering');
+    expect('auth_password' in firstPatchBody).toBe(false);
+    expect('cookie_header' in firstPatchBody).toBe(false);
+
+    // 2. Settings stays open after save; click Clear password and Clear cookie, and verify Save Changes clears both secrets and removes unreadable badges
+    findButtonByText(target, 'Clear password').click();
+    findButtonByText(target, 'Clear cookie').click();
+    await flushUi();
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        feed: {
+          id: 'feed-1',
+          url: 'https://private.example.com/rss.xml',
+          title: 'Private Dispatch',
+          category: 'Engineering',
+          enabled: 1,
+          poll_suspended_reason: null,
+          error_count: 0,
+          auth_username: 'member',
+          has_auth_password: false,
+          auth_password_unreadable: false,
+          has_cookie_header: false,
+          cookie_header_unreadable: false,
+        },
+      }),
+    });
+
+    findButtonByText(target, 'Save Changes').click();
+    await flushUi();
+
+    const clearPatchBody = JSON.parse(
+      (mocks.fetchWithCsrf.mock.calls.at(-1)?.[1] as { body: string }).body,
+    ) as Record<string, unknown>;
+    expect(clearPatchBody.auth_password).toBeNull();
+    expect(clearPatchBody.cookie_header).toBeNull();
+    expect(target.textContent).not.toContain('Password unreadable');
+    expect(target.textContent).not.toContain('Cookie unreadable');
+    expect(target.textContent).not.toContain('Credentials unreadable');
+  });
 });

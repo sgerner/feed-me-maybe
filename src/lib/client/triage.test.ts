@@ -9,6 +9,7 @@ const mocks = vi.hoisted(() => ({
   clearSupersededOfflineMutations: vi.fn(async () => []),
   applyMutationToCachedArticle: vi.fn(async () => undefined),
   cacheArticles: vi.fn(async () => undefined),
+  advanceServerStateWatermark: vi.fn(async () => undefined),
 }));
 
 vi.mock('$app/navigation', () => ({
@@ -22,6 +23,7 @@ vi.mock('#lib/offline/index.ts', () => ({
   clearSupersededOfflineMutations: mocks.clearSupersededOfflineMutations,
   applyMutationToCachedArticle: mocks.applyMutationToCachedArticle,
   cacheArticles: mocks.cacheArticles,
+  advanceServerStateWatermark: mocks.advanceServerStateWatermark,
 }));
 
 import {
@@ -623,5 +625,85 @@ describe('shared client triage helper', () => {
       hidden: false,
       hide_on_open: false,
     });
+  });
+
+  it('shows error toast on HTTP 401 external save, retry warning toast on HTTP 503 external save, and credential warning when bookmarking with unreadable webhook credentials', async () => {
+    // 1. Manual save against HTTP 401 endpoint -> error toast, no false success
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        success: false,
+        queued: 1,
+        delivered: 0,
+        retrying: 0,
+        failed: 1,
+        status: 401,
+        error: 'HTTP 401: Unauthorized',
+      }),
+    );
+    const failed401 = await sendArticleToExternalService({ id: 'art-401' });
+    expect(failed401).toEqual({ ok: false, queued: 1 });
+    expect(mocks.addToast).toHaveBeenLastCalledWith(
+      'HTTP 401: Unauthorized',
+      'error',
+    );
+
+    // 2. Manual save against HTTP 503 endpoint -> retry warning toast
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        success: false,
+        queued: 1,
+        delivered: 0,
+        retrying: 1,
+        failed: 0,
+        status: 503,
+        warning: 'External save queued for retry (HTTP 503)',
+      }),
+    );
+    const retrying503 = await sendArticleToExternalService({ id: 'art-503' });
+    expect(retrying503).toEqual({ ok: true, queued: 1 });
+    expect(mocks.addToast).toHaveBeenLastCalledWith(
+      'External save queued for retry (HTTP 503)',
+      'warning',
+    );
+
+    // 3. Bookmarking an article when an enabled article.saved webhook has unreadable credentials
+    // saves the article locally and shows a warning for unreadable credentials
+    mocks.addToast.mockClear();
+    const credentialWarning =
+      'Webhook headers are unreadable. Restore APP_SECRET or replace the encrypted headers.';
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        operationId: 'op-warn-save',
+        serverRevision: 12,
+        warning: credentialWarning,
+        changes: [
+          {
+            changed: true,
+            createdAt: 1700000010000,
+            after: { saved: true },
+          },
+        ],
+      }),
+    );
+
+    const triageOutcome = await executeArticleTriage({
+      articleId: 'art-warn-save',
+      action: 'save',
+      scope: 'user-1',
+      cacheSnapshot: {
+        id: 'art-warn-save',
+        url: 'https://example.com/art-warn-save',
+        title: 'Bookmarked With Broken Webhook',
+        saved: true,
+      },
+    });
+
+    expect(triageOutcome).toMatchObject({
+      mode: 'online',
+      changed: true,
+      after: { saved: true },
+    });
+    expect(mocks.addToast).toHaveBeenCalledWith('Saved', 'success');
+    expect(mocks.addToast).toHaveBeenCalledWith(credentialWarning, 'warning');
   });
 });

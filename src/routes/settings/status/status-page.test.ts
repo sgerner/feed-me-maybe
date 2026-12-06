@@ -188,6 +188,7 @@ describe('settings status page load', () => {
     expect(result).toMatchObject({
       jev: {
         cooldownUntil: futureCooldown,
+        oldestQueuedJobAt: 42_000,
         errors: [
           {
             id: 'err-art',
@@ -197,6 +198,192 @@ describe('settings status page load', () => {
         ],
       },
       oldestQueuedJobAt: 42_000,
+    });
+  });
+
+  it('isolates jev.oldestQueuedJobAt from queued webhook jobs and exposes webhook delivery counts and active failures', async () => {
+    mockGetDb.mockReturnValue({
+      prepare: vi.fn((sql: string) => ({
+        get: vi.fn((param?: string) => {
+          if (sql.includes('FROM feeds')) return { c: 3 };
+          if (sql.includes('COUNT(jev_score)')) {
+            return { total: 6, scored: 6, missing: 0 };
+          }
+          if (sql.includes('FROM articles')) return { c: 6 };
+          if (
+            sql.includes('MIN(created_at)') &&
+            sql.includes("type = 'jev_process'")
+          ) {
+            return { oldest: null };
+          }
+          if (
+            sql.includes('MIN(created_at)') &&
+            sql.includes('type = ?') &&
+            param === 'webhook_deliver'
+          ) {
+            return { oldest: 88_000 };
+          }
+          if (sql.includes('MIN(created_at)')) {
+            return { oldest: 88_000 };
+          }
+          if (
+            sql.includes('FROM webhook_deliveries') &&
+            sql.includes('SUM(CASE')
+          ) {
+            return {
+              queued: 1,
+              processing: 0,
+              retrying: 1,
+              delivered: 4,
+              failed: 1,
+            };
+          }
+          if (
+            sql.includes('FROM webhook_deliveries') &&
+            sql.includes("status IN ('delivered', 'retrying', 'failed')")
+          ) {
+            if (param === 'hook-failed') {
+              return {
+                id: 'del-failed',
+                webhook_id: 'hook-failed',
+                event_type: 'article.saved',
+                payload: '{}',
+                status: 'failed',
+                attempts: 4,
+                max_attempts: 4,
+                response_status: null,
+                duration_ms: null,
+                error_message:
+                  'Recovered abandoned webhook_deliver job after its lease expired',
+                next_retry_at: null,
+                completed_at: 95_000,
+                created_at: 80_000,
+                updated_at: 95_000,
+              };
+            }
+            if (param === 'hook-disabled') {
+              return {
+                id: 'del-disabled',
+                webhook_id: 'hook-disabled',
+                event_type: 'article.saved',
+                payload: '{}',
+                status: 'failed',
+                attempts: 1,
+                max_attempts: 4,
+                response_status: 500,
+                duration_ms: 40,
+                error_message: 'HTTP 500: Internal Server Error',
+                next_retry_at: null,
+                completed_at: 70_000,
+                created_at: 70_000,
+                updated_at: 70_000,
+              };
+            }
+            return undefined;
+          }
+          if (
+            sql.includes('FROM webhook_deliveries') &&
+            sql.includes('COUNT(*) AS count')
+          ) {
+            return { count: param === 'hook-failed' ? 1 : 0 };
+          }
+          if (sql.includes("status = 'queued'")) return { c: 2 };
+          return undefined;
+        }),
+        all: vi.fn((param?: string) => {
+          if (sql.includes('FROM webhooks ORDER BY created_at DESC')) {
+            return [
+              {
+                id: 'hook-failed',
+                name: 'Linkding Manual Save',
+                url: 'https://linkding.example/api/bookmarks/',
+                preset: 'linkding',
+                events: JSON.stringify(['article.saved']),
+                secret: null,
+                headers: null,
+                enabled: 1,
+                created_at: 50_000,
+                updated_at: 50_000,
+              },
+              {
+                id: 'hook-disabled',
+                name: 'Paused Hook',
+                url: 'https://paused.example/webhook',
+                preset: 'json',
+                events: JSON.stringify(['article.saved']),
+                secret: null,
+                headers: null,
+                enabled: 0,
+                created_at: 40_000,
+                updated_at: 40_000,
+              },
+            ];
+          }
+          if (
+            sql.includes('FROM webhook_deliveries') &&
+            sql.includes('LIMIT ?') &&
+            param === 'hook-failed'
+          ) {
+            return [
+              {
+                id: 'del-queued-newer',
+                webhook_id: 'hook-failed',
+                event_type: 'article.saved',
+                payload: '{}',
+                status: 'queued',
+                attempts: 0,
+                max_attempts: 4,
+                response_status: null,
+                duration_ms: null,
+                error_message: '',
+                next_retry_at: null,
+                completed_at: null,
+                created_at: 99_000,
+                updated_at: 99_000,
+              },
+            ];
+          }
+          return [];
+        }),
+      })),
+    });
+    mockIsJevConfigured.mockReturnValue(true);
+    mockIsRankingProviderConfigured.mockReturnValue(true);
+    mockIsSubqConfigured.mockReturnValue(false);
+    mockGetRankingProvider.mockReturnValue('jev');
+
+    const result = await load(eventWithSession('user-session'));
+    expect(result).toMatchObject({
+      jobCount: 2,
+      oldestQueuedJobAt: 88_000,
+      jev: {
+        oldestQueuedJobAt: null,
+      },
+      webhooks: {
+        counts: {
+          queued: 1,
+          processing: 0,
+          retrying: 1,
+          delivered: 4,
+          failed: 1,
+        },
+        oldestQueuedJobAt: 88_000,
+        activeFailures: [
+          {
+            id: 'hook-failed',
+            name: 'Linkding Manual Save',
+            status: 'failed',
+            attempts: 4,
+            maxAttempts: 4,
+            responseStatus: null,
+            nextRetryAt: null,
+            event: 'article.saved',
+            errorMessage:
+              'Recovered abandoned webhook_deliver job after its lease expired',
+            failedAt: 95_000,
+          },
+        ],
+      },
     });
   });
 
@@ -412,5 +599,108 @@ describe('settings status page load', () => {
         },
       ],
     });
+  });
+
+  it('reports unreadableCredentialFeeds under mismatched APP_SECRET without leaking secrets and renders warning badges on /settings/status', async () => {
+    const originalSecret = process.env.APP_SECRET;
+    process.env.APP_SECRET =
+      'status-page-secret-alpha-at-least-thirty-two-chars!';
+    const { protectFeedSecret } = await import('#lib/server/feed-auth.ts');
+    const { render } = await import('svelte/server');
+    const { default: StatusPage } = await import('./+page.svelte');
+
+    try {
+      const encPw = protectFeedSecret('status-secret-pw');
+      const encCookie = protectFeedSecret('sid=status-secret-cookie');
+      process.env.APP_SECRET =
+        'status-page-secret-bravo-at-least-thirty-two-chars!';
+
+      mockGetDb.mockReturnValue({
+        prepare: vi.fn((sql: string) => ({
+          get: vi.fn(() => {
+            if (sql.includes('FROM feeds')) return { c: 1 };
+            if (sql.includes('COUNT(jev_score)')) {
+              return { total: 0, scored: 0, missing: 0 };
+            }
+            if (sql.includes('FROM articles')) return { c: 0 };
+            if (sql.includes("status = 'queued'")) return { c: 0 };
+            return undefined;
+          }),
+          all: vi.fn(() => {
+            if (
+              sql.includes('auth_password') &&
+              sql.includes('cookie_header')
+            ) {
+              return [
+                {
+                  id: 'feed-unreadable-status',
+                  title: 'Private Status Feed',
+                  url: 'https://private.example/rss',
+                  enabled: 1,
+                  poll_suspended_reason: 'credentials_unreadable',
+                  auth_password: encPw,
+                  cookie_header: encCookie,
+                },
+              ];
+            }
+            if (
+              sql.includes('FROM feeds') &&
+              sql.includes("COALESCE(poll_suspended_reason, '') != ''")
+            ) {
+              return [
+                {
+                  id: 'feed-unreadable-status',
+                  title: 'Private Status Feed',
+                  url: 'https://private.example/rss',
+                  last_error:
+                    'Stored feed credentials cannot be decrypted with current APP_SECRET',
+                  error_count: 0,
+                  poll_suspended_reason: 'credentials_unreadable',
+                  last_http_status: null,
+                  redirected_from_url: null,
+                },
+              ];
+            }
+            return [];
+          }),
+        })),
+      });
+      mockIsJevConfigured.mockReturnValue(false);
+      mockIsRankingProviderConfigured.mockReturnValue(false);
+      mockIsSubqConfigured.mockReturnValue(false);
+      mockGetRankingProvider.mockReturnValue('none');
+
+      const result = (await load(eventWithSession('user-session'))) as Exclude<
+        Awaited<ReturnType<typeof load>>,
+        void
+      > &
+        import('svelte').ComponentProps<typeof StatusPage>['data'];
+      expect(result.unreadableCredentialFeeds).toEqual([
+        {
+          id: 'feed-unreadable-status',
+          title: 'Private Status Feed',
+          enabled: true,
+          poll_suspended_reason: 'credentials_unreadable',
+          auth_password_unreadable: true,
+          cookie_header_unreadable: true,
+          error:
+            'Feed Basic Auth password is unreadable. Restore APP_SECRET or replace the password.',
+        },
+      ]);
+      expect(JSON.stringify(result)).not.toContain(encPw);
+      expect(JSON.stringify(result)).not.toContain('status-secret-pw');
+
+      const rendered = render(StatusPage, { props: { data: result } });
+      expect(rendered.body).toContain('Unreadable feed credentials');
+      expect(rendered.body).toContain('Private Status Feed');
+      expect(rendered.body).toContain('Password unreadable');
+      expect(rendered.body).toContain('Cookie unreadable');
+      expect(rendered.body).toContain('Credentials unreadable');
+      expect(rendered.body).not.toContain(encPw);
+      expect(rendered.body).not.toContain('status-secret-pw');
+    } finally {
+      if (originalSecret === undefined) delete process.env.APP_SECRET;
+      else process.env.APP_SECRET = originalSecret;
+    }
   });
 });

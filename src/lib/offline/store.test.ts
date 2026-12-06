@@ -4354,12 +4354,17 @@ describe('offline article cache', () => {
       expect(item.feed_enabled).toBe(false);
     }
 
-    // 3. Clearing feed-1 matches clearFeedArticles (COALESCE(hidden, 0) = 0 AND COALESCE(saved, 0) = 0):
-    //    drops non-hidden unsaved items (f1-hist-plain) while keeping saved, hide_on_open history, and hidden/rejected recovery stories
+    // 3. Clearing feed-1 drops unread visible items while keeping saved, history, and recovery stories.
     await reconcileCachedFeed('reader', 'feed-1', { type: 'clear' });
     expect(
       (await getCachedArticles('reader')).map((item) => item.id).sort(),
-    ).toEqual(['f1-hist-open', 'f1-rec-manual', 'f1-rec-rejected', 'f1-saved']);
+    ).toEqual([
+      'f1-hist-open',
+      'f1-hist-plain',
+      'f1-rec-manual',
+      'f1-rec-rejected',
+      'f1-saved',
+    ]);
   });
 
   it('updates cached category briefings across active and paused feeds on rename and deletes cleared category briefings on ungroup', async () => {
@@ -4635,5 +4640,86 @@ describe('offline article cache', () => {
     expect(
       (await getCachedHistoryArticles('reader')).map((item) => item.id),
     ).toContain('saved-read-story');
+  });
+  it('retains read history stories alongside saved bookmarks when clearing a feed in IndexedDB', async () => {
+    const { searchCachedArticles } = await import('#lib/search-query.ts');
+    await cacheArticles('reader', [
+      {
+        id: 'clear-cache-unread',
+        feed_id: 'feed-noisy',
+        feed_title: 'Noisy Feed',
+        feed_enabled: true,
+        url: 'https://example.com/clear-cache-unread',
+        title: 'Unread Clutter',
+        read: false,
+        saved: false,
+        hidden: false,
+      },
+      {
+        id: 'clear-cache-saved',
+        feed_id: 'feed-noisy',
+        feed_title: 'Noisy Feed',
+        feed_enabled: true,
+        url: 'https://example.com/clear-cache-saved',
+        title: 'Saved Bookmark',
+        read: false,
+        saved: true,
+        hidden: false,
+      },
+      {
+        id: 'clear-cache-read-unhidden',
+        feed_id: 'feed-noisy',
+        feed_title: 'Noisy Feed',
+        feed_enabled: true,
+        url: 'https://example.com/clear-cache-read-unhidden',
+        title: 'Unhidden Read Story',
+        read: true,
+        read_at: 20_000,
+        saved: false,
+        hidden: false,
+      },
+      {
+        id: 'clear-cache-read-open-hidden',
+        feed_id: 'feed-noisy',
+        feed_title: 'Noisy Feed',
+        feed_enabled: true,
+        url: 'https://example.com/clear-cache-read-open-hidden',
+        title: 'Auto-Hidden Read Story',
+        read: true,
+        read_at: 30_000,
+        saved: false,
+        hidden: true,
+        hide_on_open: true,
+        hide_reason: 'hide_on_open',
+      },
+    ]);
+
+    await syncOfflineFeedAction('reader', ['feed-noisy'], { type: 'clear' });
+
+    const remainingIds = (await getCachedArticles('reader'))
+      .map((item) => item.id)
+      .sort();
+    expect(remainingIds).toEqual([
+      'clear-cache-read-open-hidden',
+      'clear-cache-read-unhidden',
+      'clear-cache-saved',
+    ]);
+
+    const historyIds = (await getCachedHistoryArticles('reader')).map(
+      (item) => item.id,
+    );
+    expect(historyIds).toEqual([
+      'clear-cache-read-open-hidden',
+      'clear-cache-read-unhidden',
+    ]);
+
+    const offlineReadSearch = searchCachedArticles(
+      await getCachedArticles('reader'),
+      { query: 'is:read', sort: 'recent', now: 50_000 },
+    );
+    expect(offlineReadSearch.articles.map((item) => item.id)).toEqual([
+      'clear-cache-read-open-hidden',
+      'clear-cache-read-unhidden',
+    ]);
   });
 });

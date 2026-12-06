@@ -22,12 +22,16 @@ import { coerceText } from '#lib/server/normalization.ts';
 import { validateCssSelector } from '#lib/server/archive.ts';
 import {
   buildFeedAuthCacheFingerprint,
+  CREDENTIALS_UNREADABLE_SUSPENDED_REASON,
   extractFeedUrlCredentials,
+  inspectStoredFeedSecrets,
   protectFeedSecret,
   redactFeedSecrets,
   redactUrlCredentials,
   resolvePlainFeedOutboundHeaders,
   revealFeedSecret,
+  UNREADABLE_FEED_COOKIE_ERROR,
+  UNREADABLE_FEED_PASSWORD_ERROR,
   validateFeedAuthPassword,
   validateFeedAuthUsername,
   validateFeedCookieHeader,
@@ -46,6 +50,7 @@ import {
   enqueueFeedFetch,
   enqueueUnreadStubCrawlsForFeed,
   FEED_FETCH_JOB_TYPE,
+  retryFailedArticleCrawlsForFeed,
   stampLegacyCrawlJobSettingsForFeed,
 } from '#lib/server/feed/job-queue.ts';
 import { reconcileResumedFeeds } from '#lib/server/feed/resume.ts';
@@ -521,6 +526,38 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     cookieUpdateMode = 'noop';
   }
 
+  const existingSecrets = inspectStoredFeedSecrets(existing);
+  const passwordRemainsUnreadable =
+    !crossOriginUrlChange &&
+    existingSecrets.authPasswordUnreadable &&
+    passwordUpdateMode !== 'set' &&
+    passwordUpdateMode !== 'clear';
+  const cookieRemainsUnreadable =
+    !crossOriginUrlChange &&
+    existingSecrets.cookieHeaderUnreadable &&
+    cookieUpdateMode !== 'set' &&
+    cookieUpdateMode !== 'clear';
+  const unreadableAfterPatchError = passwordRemainsUnreadable
+    ? UNREADABLE_FEED_PASSWORD_ERROR
+    : cookieRemainsUnreadable
+      ? UNREADABLE_FEED_COOKIE_ERROR
+      : null;
+  const unreadableAfterPatchField = passwordRemainsUnreadable
+    ? 'auth_password'
+    : cookieRemainsUnreadable
+      ? 'cookie_header'
+      : null;
+
+  if (
+    unreadableAfterPatchError &&
+    (reloadArticles || reEnabled || resumedSuspended)
+  ) {
+    return Response.json(
+      { error: unreadableAfterPatchError, field: unreadableAfterPatchField },
+      { status: 422 },
+    );
+  }
+
   let nextUserAgent = existing.user_agent ?? '';
   if (body.user_agent !== undefined) {
     nextUserAgent = userAgentValidation.value;
@@ -578,16 +615,27 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         : undefined;
   if (effectiveRequestedUrl !== undefined) {
     let url = effectiveRequestedUrl;
+    const requestedNormalizedUrl = parsedBodyUrl ?? existing.url;
+    if (url !== existing.url && unreadableAfterPatchError) {
+      return Response.json(
+        { error: unreadableAfterPatchError, field: unreadableAfterPatchField },
+        { status: 422 },
+      );
+    }
     if (url !== existing.url || shouldResolveInterruptedRedirect) {
-      const proxyBaseUrl = getConfiguredProxyBaseUrl();
-      resolvedProxyBaseUrl = proxyBaseUrl;
+      let resolvedRedirectedFromUrl: string | null;
+
+      const rawProxyBaseUrl = getConfiguredProxyBaseUrl();
       const requestedUseProxy =
         typeof body.use_proxy === 'boolean'
           ? body.use_proxy
           : Boolean(existing.use_proxy);
       const explicitlyDisabledProxy =
         body.use_proxy === false && Boolean(existing.use_proxy);
-      const allowProxyFallback = !requestedUseProxy && !explicitlyDisabledProxy;
+      const hasTargetStoredCiphertext =
+        !crossOriginUrlChange &&
+        ((Boolean(existing.auth_password) && passwordUpdateMode !== 'clear') ||
+          (Boolean(existing.cookie_header) && cookieUpdateMode !== 'clear'));
       const isReddit = isRedditUrl(url);
       if (
         (existing.source_type === 'reddit' || isReddit) &&
@@ -605,6 +653,18 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         cookieHeader: effectivePlainCookie,
         userAgent: nextUserAgent,
       });
+      const blockProxyForStoredCredentials =
+        outboundHeaders.hasSensitiveAuthHeaders || hasTargetStoredCiphertext;
+      const proxyBaseUrl = blockProxyForStoredCredentials
+        ? undefined
+        : rawProxyBaseUrl;
+      resolvedProxyBaseUrl = proxyBaseUrl;
+      const effectiveRequestedUseProxy =
+        requestedUseProxy && !blockProxyForStoredCredentials;
+      const allowProxyFallback =
+        !effectiveRequestedUseProxy &&
+        !explicitlyDisabledProxy &&
+        !blockProxyForStoredCredentials;
       const authFingerprint = buildFeedAuthCacheFingerprint(outboundHeaders);
       consumedAuthFingerprint = authFingerprint;
 
@@ -616,9 +676,9 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
       );
       const canReuseCachedPreview =
         cached !== null &&
-        (outboundHeaders.hasSensitiveAuthHeaders
+        (blockProxyForStoredCredentials
           ? !cached.useProxy
-          : requestedUseProxy
+          : effectiveRequestedUseProxy
             ? cached.useProxy
             : !cached.useProxy ||
               (allowProxyFallback && cached.autoEnabledProxy));
@@ -649,11 +709,14 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
           url !== validationInputUrl &&
           !isSameFeedAuthScope(url, validationInputUrl);
         validatedUrlResult = cached.fetchResult;
+        resolvedRedirectedFromUrl = cached.redirectedFromUrl ?? null;
         resolvedSourceType = cached.sourceType;
         resolvedSourceMetadata = cached.sourceMetadata;
         resolvedAutoEnabledProxy =
           cached.autoEnabledProxy ||
-          (!requestedUseProxy && cached.useProxy && allowProxyFallback);
+          (!effectiveRequestedUseProxy &&
+            cached.useProxy &&
+            allowProxyFallback);
         resolvedTitle = cached.hasStreamTitle
           ? coerceText(cached.defaultTitle) ||
             coerceText(cached.fetchResult.title)
@@ -664,7 +727,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         const discovered = await discoverAndValidateFeedSource({
           url,
           proxyBaseUrl,
-          requestedUseProxy,
+          requestedUseProxy: effectiveRequestedUseProxy,
           allowProxyFallback,
           discover,
           authorizeCrossOriginRedirect: targetOriginAuthorized,
@@ -762,6 +825,8 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
           url !== validationInputUrl &&
           !isSameFeedAuthScope(url, validationInputUrl);
         validatedUrlResult = discovered.fetchResult;
+        resolvedRedirectedFromUrl =
+          discovered.candidates[0]?.redirectedFromUrl ?? null;
         resolvedSourceType = discovered.sourceType;
         resolvedSourceMetadata = discovered.sourceMetadata;
         resolvedAutoEnabledProxy = discovered.autoEnabledProxy;
@@ -852,9 +917,14 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
             cookieUpdateMode = 'clear';
           }
         }
-        const priorOriginUrl = existing.redirected_from_url
+        const existingOriginUrl = existing.redirected_from_url
           ? normalizeFeedUrl(existing.redirected_from_url)
           : normalizeFeedUrl(existing.url);
+        const priorOriginUrl =
+          requestedNormalizedUrl === existing.url &&
+          existing.redirected_from_url
+            ? existingOriginUrl
+            : (resolvedRedirectedFromUrl ?? existingOriginUrl);
         const nextRedirectedFromUrl =
           priorOriginUrl === url ? null : priorOriginUrl;
         updates.push(
@@ -958,10 +1028,15 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     updates.push('etag = NULL', 'last_modified_header = NULL');
   }
 
+  const recoveredUnreadableSuspension =
+    !unreadableAfterPatchError &&
+    existing.poll_suspended_reason === CREDENTIALS_UNREADABLE_SUSPENDED_REASON;
   const canClearSuspensionWithoutUrlChange =
-    reEnabled ||
-    resumedSuspended ||
-    ((authOrHeadersChanged || useProxyChanged) && !isRedirectSuspended);
+    !unreadableAfterPatchError &&
+    (reEnabled ||
+      resumedSuspended ||
+      recoveredUnreadableSuspension ||
+      ((authOrHeadersChanged || useProxyChanged) && !isRedirectSuspended));
 
   if (!urlChanged && canClearSuspensionWithoutUrlChange) {
     updates.push(
@@ -971,9 +1046,23 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
       'last_http_status = NULL',
       "last_fetch_status = CASE WHEN last_fetch_status = 'error' THEN 'never' ELSE last_fetch_status END",
     );
+    if (authOrHeadersChanged || recoveredUnreadableSuspension) {
+      updates.push('last_fetch_at = NULL');
+    }
   }
 
   if (updates.length === 0) {
+    if (
+      unreadableAfterPatchError &&
+      parsedBodyUrl !== undefined &&
+      nextEnabled &&
+      isRedirectSuspended
+    ) {
+      return Response.json(
+        { error: unreadableAfterPatchError, field: unreadableAfterPatchField },
+        { status: 422 },
+      );
+    }
     if (
       Object.keys(body).length === 0 ||
       body.url !== undefined ||
@@ -1013,6 +1102,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
 
   const shouldClearCrawlTombstonesForAuth =
     authOrHeadersChanged ||
+    recoveredUnreadableSuspension ||
     (targetOriginAuthorized &&
       existing.poll_suspended_reason === 'auth_redirect');
 
@@ -1042,7 +1132,13 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         }
 
         if (!disabledNow && shouldClearCrawlTombstonesForAuth) {
-          clearFailedArticleCrawlTombstonesForFeed(params.id, { now, db });
+          clearFailedArticleCrawlTombstonesForFeed(params.id, {
+            now,
+            preserveCompleted: Boolean(
+              authOrHeadersChanged || recoveredUnreadableSuspension,
+            ),
+            db,
+          });
         }
 
         if (urlChanged || useProxyChanged) {
@@ -1083,7 +1179,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
               now,
             });
           }
-        } else {
+        } else if (!unreadableAfterPatchError) {
           if (reEnabled && nextEnabled) {
             reconcileResumedFeeds([params.id], { now, db });
           } else if (
@@ -1105,29 +1201,50 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
             (fullTextEnabledNow ||
               cssSelectorChanged ||
               useProxyChanged ||
+              authOrHeadersChanged ||
+              recoveredUnreadableSuspension ||
               shouldClearCrawlTombstonesForAuth)
           ) {
-            if (cssSelectorChanged || useProxyChanged) {
+            if (
+              cssSelectorChanged ||
+              useProxyChanged ||
+              authOrHeadersChanged ||
+              recoveredUnreadableSuspension
+            ) {
               stampLegacyCrawlJobSettingsForFeed(
                 params.id,
                 {
                   cssSelector: existing.css_selector,
                   useProxy: existing.use_proxy,
+                  authUsername: existing.auth_username,
+                  authPassword: existing.auth_password,
+                  cookieHeader: existing.cookie_header,
+                  pollSuspendedReason: existing.poll_suspended_reason,
                 },
                 db,
               );
             }
-            queuedCrawls = enqueueUnreadStubCrawlsForFeed(params.id, {
+            const unreadQueued = enqueueUnreadStubCrawlsForFeed(params.id, {
               now,
               clearTombstones: Boolean(
                 fullTextEnabledNow ||
                 cssSelectorChanged ||
+                authOrHeadersChanged ||
+                recoveredUnreadableSuspension ||
                 shouldClearCrawlTombstonesForAuth,
               ),
               reextractCrawledWithSelector: Boolean(
                 cssSelectorChanged && nextCssSelector,
               ),
+              reextractUnauthenticatedCrawls: Boolean(
+                authOrHeadersChanged || recoveredUnreadableSuspension,
+              ),
             });
+            const retriedFailed =
+              authOrHeadersChanged || recoveredUnreadableSuspension
+                ? retryFailedArticleCrawlsForFeed(params.id, { now })
+                : 0;
+            queuedCrawls = unreadQueued + retriedFailed;
           }
         }
         return result.changes;
@@ -1195,10 +1312,12 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   }
 
   if (
+    !unreadableAfterPatchError &&
     (urlChanged ||
       useProxyChanged ||
       reEnabled ||
       authOrHeadersChanged ||
+      recoveredUnreadableSuspension ||
       resumedSuspended ||
       fullTextEnabledNow ||
       fullTextDisabledNow ||

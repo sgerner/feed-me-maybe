@@ -493,4 +493,201 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
       );
     });
   });
+
+  it('renders Hide on hide_on_open read cards in /search?q=is:read, keeps saved or liked cards mounted, and renders Restore on /search?q=is:hidden', async () => {
+    const { matchesSearchStateFilters, parseSearchStateFilters } =
+      await import('#lib/client/triage.ts');
+
+    pageState.page.url = new URL('http://localhost/search?q=is%3Aread');
+    const readFilters = parseSearchStateFilters('is:read');
+
+    mounted = mount(ArticleList, {
+      target: env.container,
+      props: {
+        articles: [
+          {
+            id: 'search-open-hidden-save',
+            feed_id: 'feed-1',
+            feed_title: 'Systems Weekly',
+            title: 'Auto-Hidden Read Story To Save',
+            url: 'https://publisher.example.com/open-hidden-save',
+            read: true,
+            read_at: 1_700_000_002_000,
+            saved: false,
+            hidden: true,
+            hide_on_open: true,
+            thumbs_up: false,
+            thumbs_down: false,
+            rejected: false,
+          },
+          {
+            id: 'search-open-hidden-like',
+            feed_id: 'feed-1',
+            feed_title: 'Systems Weekly',
+            title: 'Auto-Hidden Read Story To Like',
+            url: 'https://publisher.example.com/open-hidden-like',
+            read: true,
+            read_at: 1_700_000_001_000,
+            saved: false,
+            hidden: true,
+            hide_on_open: true,
+            thumbs_up: false,
+            thumbs_down: false,
+            rejected: false,
+          },
+        ],
+        showInfiniteScroll: false,
+        loadMoreSearchParams: { q: 'is:read' },
+        matchesArticleFilter: (article: Record<string, unknown>) =>
+          matchesSearchStateFilters(article as never, readFilters),
+      },
+    });
+    flushSync();
+
+    const saveCard = env.container.querySelector(
+      '#article-search-open-hidden-save',
+    )!;
+    const likeCard = env.container.querySelector(
+      '#article-search-open-hidden-like',
+    )!;
+    expect(saveCard).toBeTruthy();
+    expect(likeCard).toBeTruthy();
+
+    // Pure hide_on_open read cards in /search?q=is:read offer Hide (not Restore)
+    expect(
+      saveCard.querySelector(
+        'button[aria-label="Hide Auto-Hidden Read Story To Save"]',
+      ),
+    ).toBeTruthy();
+    expect(
+      saveCard.querySelector(
+        'button[aria-label="Restore Auto-Hidden Read Story To Save"]',
+      ),
+    ).toBeNull();
+
+    // Saving a hide_on_open read card keeps it mounted in /search?q=is:read
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        operationId: 'op-search-save',
+        changes: [
+          {
+            changed: true,
+            after: {
+              read: true,
+              saved: true,
+              hidden: true,
+              thumbsUp: false,
+              thumbsDown: false,
+            },
+          },
+        ],
+      }),
+    );
+    const saveBtn = saveCard.querySelector(
+      'button[aria-label="Save Auto-Hidden Read Story To Save"]',
+    ) as HTMLButtonElement;
+    expect(saveBtn).toBeTruthy();
+    saveBtn.click();
+    flushSync();
+
+    await vi.waitFor(() => {
+      expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledWith(
+        '/api/article-state',
+        expect.objectContaining({
+          method: 'POST',
+          body: expect.stringContaining('"action":"save"'),
+        }),
+      );
+    });
+    await tick();
+    flushSync();
+    expect(
+      env.container.querySelector('#article-search-open-hidden-save'),
+    ).toBeTruthy();
+
+    // Liking a hide_on_open read card also keeps it mounted in /search?q=is:read
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        operationId: 'op-search-like',
+        changes: [
+          {
+            changed: true,
+            after: {
+              read: true,
+              saved: false,
+              hidden: false,
+              thumbsUp: true,
+              thumbsDown: false,
+            },
+          },
+        ],
+      }),
+    );
+    const likeBtn = likeCard.querySelector(
+      'button[aria-label="Like Auto-Hidden Read Story To Like"]',
+    ) as HTMLButtonElement;
+    expect(likeBtn).toBeTruthy();
+    likeBtn.click();
+    flushSync();
+
+    await vi.waitFor(() => {
+      expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledWith(
+        '/api/article-state',
+        expect.objectContaining({
+          method: 'POST',
+          body: expect.stringContaining('"action":"thumbs_up"'),
+        }),
+      );
+    });
+    await tick();
+    flushSync();
+    expect(
+      env.container.querySelector('#article-search-open-hidden-like'),
+    ).toBeTruthy();
+
+    // Explicit /search?q=is:hidden continues rendering Restore on hidden cards
+    await unmount(mounted);
+    mounted = null;
+    env.container.innerHTML = '';
+    pageState.page.url = new URL('http://localhost/search?q=is%3Ahidden');
+    mounted = mount(ArticleList, {
+      target: env.container,
+      props: {
+        articles: [
+          {
+            id: 'search-explicit-hidden',
+            feed_id: 'feed-1',
+            feed_title: 'Systems Weekly',
+            title: 'Auto-Hidden In Hidden Search',
+            url: 'https://publisher.example.com/explicit-hidden',
+            read: true,
+            saved: false,
+            hidden: true,
+            hide_on_open: true,
+            thumbs_up: false,
+            thumbs_down: false,
+            rejected: false,
+          },
+        ],
+        keepHiddenCards: true,
+        showInfiniteScroll: false,
+        loadMoreSearchParams: { q: 'is:hidden' },
+      },
+    });
+    flushSync();
+
+    const explicitHiddenCard = env.container.querySelector(
+      '#article-search-explicit-hidden',
+    )!;
+    expect(
+      explicitHiddenCard.querySelector(
+        'button[aria-label="Restore Auto-Hidden In Hidden Search"]',
+      ),
+    ).toBeTruthy();
+    expect(
+      explicitHiddenCard.querySelector(
+        'button[aria-label="Hide Auto-Hidden In Hidden Search"]',
+      ),
+    ).toBeNull();
+  });
 });

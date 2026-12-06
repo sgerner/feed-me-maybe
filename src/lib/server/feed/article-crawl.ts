@@ -1,5 +1,4 @@
 import { MIN_CSS_SELECTOR_TEXT_LENGTH } from '#lib/constants/article-extraction.ts';
-import { decrypt } from '#lib/server/ai/crypto.ts';
 import {
   hasPreferenceModelAutoHide,
   isArticleEligibleForInteractiveAi,
@@ -21,7 +20,11 @@ import {
   resolveArticleBodyOrigin,
   shouldCrawlArticleBody,
 } from '#lib/server/feed/body-origin.ts';
-import { isSameHttpOrigin } from '#lib/server/feed-auth.ts';
+import {
+  hasStoredSensitiveFeedCredentials,
+  inspectStoredFeedSecrets,
+  isSameHttpOrigin,
+} from '#lib/server/feed-auth.ts';
 import {
   enqueueAiProcess,
   enqueueJevProcess,
@@ -119,7 +122,8 @@ export type ArticleCrawlOutcome =
       retryAt?: number;
       httpStatus?: number;
       ssrfBlocked?: boolean;
-      failureReason?: PublisherFetchFailure['reason'];
+      failureReason?:
+        PublisherFetchFailure['reason'] | 'credentials_unreadable';
     };
 
 export type ArticleCrawlRow = {
@@ -362,19 +366,6 @@ export function getArticlePublisherTargetUrl(
   return (row.external_url || '').trim() || row.url;
 }
 
-const ENCRYPTED_SECRET_PREFIX = 'v1:';
-
-function revealStoredFeedSecret(stored: string | null | undefined): string {
-  if (!stored) return '';
-  if (!stored.startsWith(ENCRYPTED_SECRET_PREFIX)) return stored;
-  const separator = stored.indexOf(':', ENCRYPTED_SECRET_PREFIX.length);
-  if (separator < 0) return '';
-  return decrypt(
-    stored.slice(separator + 1),
-    stored.slice(ENCRYPTED_SECRET_PREFIX.length, separator),
-  );
-}
-
 export function getTableColumnNames(
   db: ReturnType<typeof getDb>,
   tableName: 'feeds' | 'articles',
@@ -400,10 +391,16 @@ export function readSchemaTolerantFeedPublisherAuth(
 ): {
   options?: Omit<PublisherArticleRequestOptions, 'removeSelector'>;
   hasSensitiveHeaders: boolean;
+  hasStoredCredentials: boolean;
+  unreadableError?: string;
   secrets: string[];
 } {
   if (!feedId) {
-    return { hasSensitiveHeaders: false, secrets: [] };
+    return {
+      hasSensitiveHeaders: false,
+      hasStoredCredentials: false,
+      secrets: [],
+    };
   }
   const cols = getTableColumnNames(db, 'feeds');
   const hasAuthCols =
@@ -412,7 +409,11 @@ export function readSchemaTolerantFeedPublisherAuth(
     cols.has('cookie_header') ||
     cols.has('user_agent');
   if (!hasAuthCols) {
-    return { hasSensitiveHeaders: false, secrets: [] };
+    return {
+      hasSensitiveHeaders: false,
+      hasStoredCredentials: false,
+      secrets: [],
+    };
   }
 
   const selectCols = ['url'];
@@ -437,12 +438,27 @@ export function readSchemaTolerantFeedPublisherAuth(
       }
     | undefined;
   if (!row) {
-    return { hasSensitiveHeaders: false, secrets: [] };
+    return {
+      hasSensitiveHeaders: false,
+      hasStoredCredentials: false,
+      secrets: [],
+    };
+  }
+
+  const hasStoredCredentials = hasStoredSensitiveFeedCredentials(row);
+  const inspected = inspectStoredFeedSecrets(row);
+  if (inspected.unreadableError) {
+    return {
+      hasSensitiveHeaders: true,
+      hasStoredCredentials: true,
+      unreadableError: inspected.unreadableError,
+      secrets: [],
+    };
   }
 
   const authUsername = row.auth_username?.trim() || '';
-  const authPassword = revealStoredFeedSecret(row.auth_password);
-  const cookieHeader = revealStoredFeedSecret(row.cookie_header).trim();
+  const authPassword = inspected.authPassword;
+  const cookieHeader = inspected.cookieHeader.trim();
   const userAgent = row.user_agent?.trim() || '';
   const secrets = [authPassword, cookieHeader].filter(Boolean);
 
@@ -461,16 +477,26 @@ export function readSchemaTolerantFeedPublisherAuth(
     Boolean(feedOrigin) &&
     row.poll_suspended_reason !== 'auth_redirect' &&
     isSameHttpOrigin(targetUrl, feedOrigin);
+  const sameOriginStoredCredentials =
+    Boolean(feedOrigin) &&
+    isSameHttpOrigin(targetUrl, feedOrigin) &&
+    hasStoredCredentials;
 
   const authorization =
     allowCredentials && (authUsername || authPassword)
       ? `Basic ${Buffer.from(`${authUsername}:${authPassword}`, 'utf8').toString('base64')}`
       : undefined;
   const cookie = allowCredentials && cookieHeader ? cookieHeader : undefined;
-  const hasSensitiveHeaders = Boolean(authorization || cookie);
+  const hasSensitiveHeaders = Boolean(
+    authorization || cookie || sameOriginStoredCredentials,
+  );
 
   if (!authorization && !cookie && !userAgent) {
-    return { hasSensitiveHeaders: false, secrets };
+    return {
+      hasSensitiveHeaders,
+      hasStoredCredentials,
+      secrets,
+    };
   }
 
   return {
@@ -481,6 +507,7 @@ export function readSchemaTolerantFeedPublisherAuth(
       ...(userAgent ? { userAgent } : {}),
     },
     hasSensitiveHeaders,
+    hasStoredCredentials,
     secrets,
   };
 }
@@ -489,11 +516,19 @@ async function fetchArticlePublisherWithDiagnostics(
   row: Pick<
     ArticleCrawlRow,
     'url' | 'external_url' | 'feed_use_proxy' | 'feed_css_selector'
-  > & { feed_id?: string | null; feed_remove_selector?: string | null },
+  > & {
+    feed_id?: string | null;
+    feed_url?: string | null;
+    feed_remove_selector?: string | null;
+    feed_auth_username?: string | null;
+    feed_auth_password?: string | null;
+    feed_cookie_header?: string | null;
+  },
   options: { now?: number | (() => number) } = {},
 ): Promise<{
   extracted: PublisherArticleResult | null;
   failure: PublisherFetchFailure | null;
+  credentialsUnreadable?: boolean;
 }> {
   const targetUrl = getArticlePublisherTargetUrl(row);
   if (!targetUrl) {
@@ -506,9 +541,48 @@ async function fetchArticlePublisherWithDiagnostics(
       },
     };
   }
+  const rowStoredSecrets = inspectStoredFeedSecrets({
+    auth_password: row.feed_auth_password,
+    cookie_header: row.feed_cookie_header,
+  });
+  if (rowStoredSecrets.unreadableError) {
+    return {
+      extracted: null,
+      failure: {
+        error: rowStoredSecrets.unreadableError,
+        retryable: true,
+        permanent: false,
+      },
+      credentialsUnreadable: true,
+    };
+  }
+  const rowHasStoredCredentials = hasStoredSensitiveFeedCredentials({
+    auth_username: row.feed_auth_username,
+    auth_password: row.feed_auth_password,
+    cookie_header: row.feed_cookie_header,
+  });
   const auth = row.feed_id
     ? readSchemaTolerantFeedPublisherAuth(getDb(), row.feed_id, targetUrl)
-    : { options: undefined, hasSensitiveHeaders: false };
+    : {
+        options: undefined,
+        hasSensitiveHeaders: Boolean(
+          rowHasStoredCredentials &&
+          (!row.feed_url || isSameHttpOrigin(targetUrl, row.feed_url)),
+        ),
+        hasStoredCredentials: rowHasStoredCredentials,
+        unreadableError: undefined,
+      };
+  if (auth.unreadableError) {
+    return {
+      extracted: null,
+      failure: {
+        error: auth.unreadableError,
+        retryable: true,
+        permanent: false,
+      },
+      credentialsUnreadable: true,
+    };
+  }
   const proxyBaseUrl =
     row.feed_use_proxy && !auth.hasSensitiveHeaders
       ? getConfiguredProxyBaseUrl()
@@ -1270,15 +1344,16 @@ export async function crawlAndSaveArticleFullText(
     };
   }
 
-  const { extracted, failure } = await fetchArticlePublisherWithDiagnostics(
-    initial,
-    { now: options.now },
-  );
+  const { extracted, failure, credentialsUnreadable } =
+    await fetchArticlePublisherWithDiagnostics(initial, { now: options.now });
   if (!extracted || !extracted.content?.trim()) {
     const retryable = Boolean(extracted?.retryable ?? failure?.retryable);
     const retryAt = extracted?.retryAt ?? failure?.retryAt;
     const httpStatus = extracted?.httpStatus ?? failure?.httpStatus;
     const ssrfBlocked = extracted?.ssrfBlocked ?? failure?.ssrfBlocked;
+    const failureReason = credentialsUnreadable
+      ? ('credentials_unreadable' as const)
+      : failure?.reason;
     return {
       status: 'failed',
       upgraded: false,
@@ -1290,7 +1365,7 @@ export async function crawlAndSaveArticleFullText(
       ...(retryAt !== undefined ? { retryAt } : {}),
       ...(httpStatus !== undefined ? { httpStatus } : {}),
       ...(ssrfBlocked ? { ssrfBlocked: true } : {}),
-      ...(failure?.reason ? { failureReason: failure.reason } : {}),
+      ...(failureReason ? { failureReason } : {}),
     };
   }
 

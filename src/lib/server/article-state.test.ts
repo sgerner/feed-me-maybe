@@ -3962,4 +3962,245 @@ describe('article state foundation', () => {
         .get('undo-sib'),
     ).toEqual({ hidden: 0, heuristic_score: 50 });
   });
+
+  it('completes local save and thumbs_up mutations with a credential warning when an enabled webhook has unreadable credentials', async () => {
+    const originalSecret = process.env.APP_SECRET;
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState, getArticleState } =
+      await import('./article-state');
+    const { protectHeaders, UNREADABLE_HEADERS_ERROR } =
+      await import('./webhook-credentials');
+    const db = getDb();
+    const now = Date.now();
+
+    try {
+      process.env.APP_SECRET = 'a'.repeat(32);
+      const encryptedHeaders = protectHeaders({
+        Authorization: `${'Tok'}${'en'} saved-key`,
+      });
+      db.prepare(
+        `INSERT INTO webhooks
+           (id, name, url, preset, secret, headers, events, enabled, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+      ).run(
+        'warn-hook',
+        'Broken Credential Hook',
+        'https://1.1.1.1/hook',
+        'readwise',
+        null,
+        encryptedHeaders,
+        JSON.stringify(['article.saved', 'article.thumbs_up']),
+        now,
+        now,
+      );
+
+      // Mismatch APP_SECRET so stored headers are unreadable
+      process.env.APP_SECRET = 'b'.repeat(32);
+
+      const savedMutation = applyArticleState({
+        articleIds: ['state-a'],
+        action: 'save',
+      });
+      expect(getArticleState('state-a')?.saved).toBe(true);
+      expect(savedMutation.warning).toBe(UNREADABLE_HEADERS_ERROR);
+
+      const likedMutation = applyArticleState({
+        articleIds: ['state-b'],
+        action: 'thumbs_up',
+      });
+      expect(getArticleState('state-b')?.thumbsUp).toBe(true);
+      expect(likedMutation.warning).toBe(UNREADABLE_HEADERS_ERROR);
+
+      // Restoring APP_SECRET clears the warning on subsequent saves
+      process.env.APP_SECRET = 'a'.repeat(32);
+      applyArticleState({ articleIds: ['state-a'], action: 'unsave' });
+      const healthySave = applyArticleState({
+        articleIds: ['state-a'],
+        action: 'save',
+      });
+      expect(healthySave.warning).toBeUndefined();
+    } finally {
+      process.env.APP_SECRET = originalSecret;
+    }
+  });
+  it('keeps hidden, state_version, preference weights, and undoArticleState unchanged when reopening already-read or restored stories in /articles/[id]', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState, undoArticleState } =
+      await import('./article-state');
+    const { recordInteraction } = await import('./interactions');
+    const { load } = await import('../../routes/articles/[id]/+page.server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('hide_on_open', 'true', ?)",
+    ).run(now);
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, enabled, open_mode, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?, ?)',
+    ).run(
+      'feed-reopen-undo',
+      'https://example.com/reopen-undo.xml',
+      'Reopen Undo Feed',
+      'reader',
+      now,
+      now,
+    );
+
+    const insertArticle = db.prepare(
+      `INSERT OR REPLACE INTO articles
+         (id, feed_id, url, title, author, summary, content, body_origin, state_version, fetched_at, created_at, updated_at)
+       VALUES (?, 'feed-reopen-undo', ?, ?, ?, 'Summary', '<p>Full inline body.</p>', 'full', 0, ?, ?, ?)`,
+    );
+    insertArticle.run(
+      'reopen-restored-1',
+      'https://example.com/reopen-restored-1',
+      'Restored Story Reopened',
+      'Reopen Restored Author',
+      now,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'reopen-triage-read-1',
+      'https://example.com/reopen-triage-read-1',
+      'Triage Read Story Reopened',
+      'Reopen Triage Read Author',
+      now,
+      now,
+      now,
+    );
+
+    // 1. Open unread story (auto-hides with hide_on_open=true), then restore it -> active Undo token on restoreOp
+    recordInteraction('reopen-restored-1', 'open');
+    const restoreOp = applyArticleState({
+      articleIds: ['reopen-restored-1'],
+      action: 'restore',
+    });
+    const restoredSnapshot = db
+      .prepare('SELECT read, hidden, state_version FROM articles WHERE id = ?')
+      .get('reopen-restored-1') as {
+      read: number;
+      hidden: number;
+      state_version: number;
+    };
+    expect(restoredSnapshot).toMatchObject({ read: 1, hidden: 0 });
+    const evidenceBeforeReopen = db
+      .prepare(
+        "SELECT polarity, strength, evidence_count FROM user_preference_memory WHERE label = 'author:reopen_restored_author'",
+      )
+      .all();
+
+    // Reopen via /articles/[id] SSR load AND explicit idempotent applyArticleState('open') -> zero changes, Undo remains conflict-free
+    let queryCount = 0;
+    const origPrepare = db.prepare.bind(db);
+    const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      queryCount += 1;
+      return origPrepare(sql);
+    }) as typeof db.prepare);
+    try {
+      const loadedRestored = (await load({
+        params: { id: 'reopen-restored-1' },
+        locals: { sessionId: 'sess' },
+        url: new URL('http://localhost/articles/reopen-restored-1'),
+      } as never)) as {
+        article: { read: number; hidden: number; state_version: number };
+      };
+      expect(loadedRestored.article).toMatchObject(restoredSnapshot);
+      expect(queryCount).toBeLessThan(80);
+    } finally {
+      prepareSpy.mockRestore();
+    }
+
+    const keyedNoOpOpen = applyArticleState({
+      articleIds: ['reopen-restored-1'],
+      action: 'open',
+      idempotencyKey: 'open:reopen-restored-1:key-1',
+      hideOnOpen: true,
+    });
+    expect(keyedNoOpOpen.changes[0]?.changed).toBe(false);
+    expect(recordInteraction('reopen-restored-1', 'open')).toEqual({
+      read: true,
+      hidden: false,
+    });
+
+    expect(
+      db
+        .prepare(
+          'SELECT read, hidden, state_version FROM articles WHERE id = ?',
+        )
+        .get('reopen-restored-1'),
+    ).toEqual(restoredSnapshot);
+    expect(
+      db
+        .prepare(
+          "SELECT polarity, strength, evidence_count FROM user_preference_memory WHERE label = 'author:reopen_restored_author'",
+        )
+        .all(),
+    ).toEqual(evidenceBeforeReopen);
+
+    const undoRestore = undoArticleState({
+      operationId: restoreOp.operationId,
+    });
+    expect(undoRestore).toMatchObject({
+      restoredArticleIds: ['reopen-restored-1'],
+      conflicts: [],
+    });
+    expect(
+      db
+        .prepare('SELECT read, hidden FROM articles WHERE id = ?')
+        .get('reopen-restored-1'),
+    ).toEqual({ read: 1, hidden: 1 });
+
+    // 2. Mark unread story read via triage -> active Undo token on readOp -> visiting /articles/[id] leaves Undo conflict-free and does not double-learn
+    const readOp = applyArticleState({
+      articleIds: ['reopen-triage-read-1'],
+      action: 'read',
+    });
+    const readSnapshot = db
+      .prepare('SELECT read, hidden, state_version FROM articles WHERE id = ?')
+      .get('reopen-triage-read-1') as {
+      read: number;
+      hidden: number;
+      state_version: number;
+    };
+    const triageEvidenceBefore = db
+      .prepare(
+        "SELECT polarity, strength, evidence_count FROM user_preference_memory WHERE label = 'author:reopen_triage_read_author'",
+      )
+      .all();
+
+    await load({
+      params: { id: 'reopen-triage-read-1' },
+      locals: { sessionId: 'sess' },
+      url: new URL('http://localhost/articles/reopen-triage-read-1'),
+    } as never);
+
+    expect(
+      db
+        .prepare(
+          'SELECT read, hidden, state_version FROM articles WHERE id = ?',
+        )
+        .get('reopen-triage-read-1'),
+    ).toEqual(readSnapshot);
+    expect(
+      db
+        .prepare(
+          "SELECT polarity, strength, evidence_count FROM user_preference_memory WHERE label = 'author:reopen_triage_read_author'",
+        )
+        .all(),
+    ).toEqual(triageEvidenceBefore);
+
+    const undoRead = undoArticleState({ operationId: readOp.operationId });
+    expect(undoRead).toMatchObject({
+      restoredArticleIds: ['reopen-triage-read-1'],
+      conflicts: [],
+    });
+    expect(
+      db
+        .prepare('SELECT read, hidden FROM articles WHERE id = ?')
+        .get('reopen-triage-read-1'),
+    ).toEqual({ read: 0, hidden: 0 });
+  });
 });

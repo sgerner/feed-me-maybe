@@ -137,6 +137,16 @@ export async function handleWebhookPatch(
       { status: 400 },
     );
   }
+  const rawReplaceHeaders = updates.replace_headers ?? updates.replaceHeaders;
+  if (
+    rawReplaceHeaders !== undefined &&
+    typeof rawReplaceHeaders !== 'boolean'
+  ) {
+    return Response.json(
+      { error: 'replace_headers must be a boolean', field: 'headers' },
+      { status: 400 },
+    );
+  }
 
   try {
     await updateWebhook(id, {
@@ -151,8 +161,9 @@ export async function handleWebhookPatch(
         ? { secret: updates.secret }
         : {}),
       ...(typeof updates.preset === 'string' ? { preset: updates.preset } : {}),
-      ...(updates.headers !== undefined
-        ? { headers: updates.headers as Record<string, unknown> | null }
+      ...(updates.headers !== undefined ? { headers: updates.headers } : {}),
+      ...(typeof rawReplaceHeaders === 'boolean'
+        ? { replaceHeaders: rawReplaceHeaders }
         : {}),
       ...(typeof updates.enabled === 'boolean'
         ? { enabled: updates.enabled }

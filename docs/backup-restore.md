@@ -180,9 +180,11 @@ docker run --rm \
 docker start feed-me-maybe
 ```
 
-The database backup does not contain `APP_SECRET`. Restore the same `APP_SECRET`
-used when the database was backed up so encrypted AI provider and webhook
-credentials remain readable.
+The database backup does not contain `APP_SECRET`. Back up `APP_SECRET`
+separately in your secret store or password manager and restore the exact
+`APP_SECRET` used when the database was backed up so encrypted feed (`feeds`),
+webhook (`webhooks`), and AI provider (`provider_configs`) credentials remain
+readable.
 
 ### From Local Development
 
@@ -219,10 +221,11 @@ Authenticated browsers cache a bounded private library (`feed-me-maybe-offline`,
 ## Verifying a Backup
 
 After restoring, run the verification command below to check SQLite integrity,
-schema migration version, core and saved-article counts, and `article_search`
-FTS5 parity and query health against `/app/data/feed-me-maybe.db` — never run
-destructive checks against a live production database or rotate `APP_SECRET`
-during verification.
+schema migration version, core and saved-article counts, encrypted credential
+decryption (`feeds`, `webhooks`, and `provider_configs`) against the container's
+`APP_SECRET`, and `article_search` FTS5 parity and query health against
+`/app/data/feed-me-maybe.db` — never run destructive checks against a live
+production database or rotate `APP_SECRET` during verification.
 
 To audit a standalone rollback-mode snapshot without replacing the live
 database, first make the snapshot file visible inside the container — either
@@ -236,10 +239,11 @@ container-visible path on a preceding line (for example
 `docker exec` forwards it into the container:
 
 ```bash
-# Check database integrity, schema version, table/saved counts, and article_search FTS5 parity.
+# Check database integrity, schema version, table/saved counts, APP_SECRET credential decryption, and article_search FTS5 parity.
 # Defaults to /app/data/feed-me-maybe.db; set BACKUP_DB beforehand (for example
 # BACKUP_DB=/tmp/verify.backup.db) or edit -e BACKUP_DB=... to check a snapshot.
 docker exec -e BACKUP_DB="${BACKUP_DB:-/app/data/feed-me-maybe.db}" feed-me-maybe node --input-type=module -e "
+  import crypto from 'node:crypto';
   import Database from 'better-sqlite3';
   const dbPath = process.env.BACKUP_DB;
   if (!dbPath) {
@@ -423,6 +427,52 @@ docker exec -e BACKUP_DB="${BACKUP_DB:-/app/data/feed-me-maybe.db}" feed-me-mayb
     const withoutTags = chunks.length === 1 ? chunks[0] : chunks.join('');
     return decodeHtmlEntities(withoutTags).replace(/\s+/g, ' ').trim();
   };
+  const appSecret = process.env.APP_SECRET ?? '';
+  if (appSecret.length < 32) {
+    throw new Error('APP_SECRET must be set to at least 32 characters in the container environment to verify encrypted credentials');
+  }
+  const secretKey = crypto.createHash('sha256').update(appSecret).digest();
+  const decryptAesGcm = (encryptedHex, nonceHex, label) => {
+    try {
+      if (!encryptedHex || !nonceHex || nonceHex.length !== 24 || encryptedHex.length <= 32 || encryptedHex.length % 2 !== 0) {
+        throw new Error('malformed ciphertext');
+      }
+      const nonce = Buffer.from(nonceHex, 'hex');
+      const authTag = Buffer.from(encryptedHex.slice(-32), 'hex');
+      const ciphertext = encryptedHex.slice(0, -32);
+      const decipher = crypto.createDecipheriv('aes-256-gcm', secretKey, nonce);
+      decipher.setAuthTag(authTag);
+      const plaintext = decipher.update(ciphertext, 'hex', 'utf8') + decipher.final('utf8');
+      if (!plaintext) {
+        throw new Error('empty plaintext');
+      }
+      return plaintext;
+    } catch {
+      throw new Error('Credential decryption failed for ' + label + ' (verify APP_SECRET matches this backup)');
+    }
+  };
+  const verifyPrefixedSecret = (stored, label, expectJsonObject = false) => {
+    const raw = String(stored ?? '');
+    if (!raw) return 0;
+    if (!raw.startsWith('v1:')) return 0;
+    const sep = raw.indexOf(':', 3);
+    if (sep <= 3) {
+      throw new Error('Malformed encrypted credential for ' + label);
+    }
+    const plaintext = decryptAesGcm(raw.slice(sep + 1), raw.slice(3, sep), label);
+    if (expectJsonObject) {
+      let parsed;
+      try {
+        parsed = JSON.parse(plaintext);
+      } catch {
+        throw new Error('Decrypted JSON credential is invalid for ' + label);
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('Decrypted JSON credential is invalid for ' + label);
+      }
+    }
+    return 1;
+  };
   const db = new Database(dbPath, { readonly: true });
   db.function('strip_html', { deterministic: true }, (value) =>
     typeof value === 'string' ? stripHtml(value) : '',
@@ -505,7 +555,56 @@ docker exec -e BACKUP_DB="${BACKUP_DB:-/app/data/feed-me-maybe.db}" feed-me-mayb
     if (sampleToken && matchCount < 1) {
       throw new Error('article_search MATCH returned 0 rows for token: ' + sampleToken);
     }
-    console.log({ dbPath, integrity, schemaVersion, ...counts, activeArticles, savedArticles, matchToken: sampleToken, matchCount });
+    const tableSet = new Set(
+      db.prepare(\"SELECT name FROM sqlite_master WHERE type = 'table'\").pluck().all(),
+    );
+    const verifiedSecrets = { feeds: 0, webhooks: 0, aiProviders: 0 };
+    if (tableSet.has('feeds')) {
+      const feedCols = new Set(db.pragma('table_info(feeds)').map((c) => c.name));
+      if (feedCols.has('auth_password') || feedCols.has('cookie_header')) {
+        const selectFeedCols = ['id'];
+        if (feedCols.has('auth_password')) selectFeedCols.push('auth_password');
+        if (feedCols.has('cookie_header')) selectFeedCols.push('cookie_header');
+        const feedSecretRows = db
+          .prepare('SELECT ' + selectFeedCols.join(', ') + ' FROM feeds')
+          .all();
+        for (const row of feedSecretRows) {
+          verifiedSecrets.feeds += verifyPrefixedSecret(row.auth_password, 'feed:' + row.id + ':auth_password');
+          verifiedSecrets.feeds += verifyPrefixedSecret(row.cookie_header, 'feed:' + row.id + ':cookie_header');
+        }
+      }
+    }
+    if (tableSet.has('webhooks')) {
+      const hookCols = new Set(db.pragma('table_info(webhooks)').map((c) => c.name));
+      if (hookCols.has('secret') || hookCols.has('headers')) {
+        const selectHookCols = ['id'];
+        if (hookCols.has('secret')) selectHookCols.push('secret');
+        if (hookCols.has('headers')) selectHookCols.push('headers');
+        const webhookSecretRows = db
+          .prepare('SELECT ' + selectHookCols.join(', ') + ' FROM webhooks')
+          .all();
+        for (const row of webhookSecretRows) {
+          verifiedSecrets.webhooks += verifyPrefixedSecret(row.secret, 'webhook:' + row.id + ':secret');
+          verifiedSecrets.webhooks += verifyPrefixedSecret(row.headers, 'webhook:' + row.id + ':headers', true);
+        }
+      }
+    }
+    if (tableSet.has('provider_configs')) {
+      const providerRows = db
+        .prepare(
+          \"SELECT id, provider_id, api_key_encrypted, api_key_nonce FROM provider_configs WHERE COALESCE(api_key_encrypted, '') != '' OR COALESCE(api_key_nonce, '') != ''\",
+        )
+        .all();
+      for (const row of providerRows) {
+        decryptAesGcm(
+          String(row.api_key_encrypted ?? ''),
+          String(row.api_key_nonce ?? ''),
+          'provider_config:' + row.id + ':' + (row.provider_id ?? 'ai'),
+        );
+        verifiedSecrets.aiProviders += 1;
+      }
+    }
+    console.log({ dbPath, integrity, schemaVersion, ...counts, activeArticles, savedArticles, verifiedSecrets, matchToken: sampleToken, matchCount });
   } finally {
     db.close();
   }
@@ -539,10 +638,12 @@ After restarting the container, sign in from a browser and allow background sync
 1. **Back up all three files** (`.db`, `.db-wal`, `.db-shm`) or use the SQLite `.backup` command
 2. **Test restores periodically** — a backup you haven't tested is not a backup
 3. **Store backups off-host** — copy to a separate machine or cloud storage
-4. **Encrypt backups** — the database contains your feed URLs and reading history
+4. **Encrypt backups and preserve `APP_SECRET` separately** — the database contains your feed URLs, reading history, and `APP_SECRET`-encrypted feed, webhook, and AI credentials
 5. **Keep multiple generations** — retain at least 7 days of daily backups
 
-The poller retains 30 days of app errors, finished feed fetch logs, and
-finished feed and article-enrichment jobs. Each feed keeps its latest
-fetch log and latest successful fetch for diagnostics. Reader history,
-active jobs, and ranking jobs are excluded from this cleanup.
+The poller retains 30 days of app errors, finished feed fetch logs,
+finished webhook deliveries, and finished feed, article-enrichment, and
+`webhook_deliver` jobs. Each feed keeps its latest fetch log and latest
+successful fetch, and each webhook keeps its latest terminal delivery and
+latest delivered event for diagnostics. Reader history, active jobs, and
+ranking jobs are excluded from this cleanup.

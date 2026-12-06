@@ -117,6 +117,7 @@
     type ReaderHideReason,
   } from '#lib/client/triage.ts';
   import { applyMutationToArticle } from '#lib/offline/state.ts';
+  import { getCachedOfflineGlobalSettings } from '#lib/offline/store.ts';
   import {
     cacheArticles,
     enqueueOfflineMutation,
@@ -3585,8 +3586,11 @@
     const cached = await getCachedArticles(scope).catch(() => []);
     const found = cached.find((entry) => entry.id === id);
     if (!found) return false;
-    const hideOnOpen = Boolean(page.data.globalSettings?.hideOnOpen);
     const recordOpen = shouldRecordArticleOpen(found);
+    const hideOnOpen =
+      page.data.globalSettings?.hideOnOpen !== undefined
+        ? Boolean(page.data.globalSettings.hideOnOpen)
+        : Boolean(getCachedOfflineGlobalSettings(scope)?.hideOnOpen);
     const nextRead = recordOpen
       ? applyMutationToArticle(found, 'open', { hideOnOpen })
       : found;

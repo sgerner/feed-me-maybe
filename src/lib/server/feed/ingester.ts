@@ -39,6 +39,7 @@ import { broadcast } from '#lib/server/realtime.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
 import { recordAppError } from '#lib/server/logging.ts';
 import {
+  cancelQueuedCrawlWorkForFeeds,
   enqueueAiProcessBatch,
   enqueueArticleCrawlBatch,
   enqueueJevProcessBatch,
@@ -57,6 +58,9 @@ import {
   reconcileFeedFetchStatus,
 } from '#lib/server/feed-management.ts';
 import {
+  CREDENTIALS_UNREADABLE_SUSPENDED_REASON,
+  hasStoredSensitiveFeedCredentials,
+  inspectStoredFeedSecrets,
   isSameHttpOrigin,
   redactUrlCredentials,
   resolveStoredFeedOutboundHeaders,
@@ -65,7 +69,11 @@ import crypto from 'node:crypto';
 
 export const MAX_CONSECUTIVE_POLL_ERRORS = 10;
 export type PollSuspendedReason =
-  'gone_410' | 'error_limit' | 'duplicate_redirect' | 'auth_redirect';
+  | 'gone_410'
+  | 'error_limit'
+  | 'duplicate_redirect'
+  | 'auth_redirect'
+  | 'credentials_unreadable';
 
 const SENSITIVE_FEED_CREDENTIAL_COLUMNS = [
   'auth_username',
@@ -426,7 +434,25 @@ export async function ingestFeed(
     };
   }
 
-  if (feedRecord.poll_suspended_reason && !options.force) {
+  const secretState = inspectStoredFeedSecrets(feedRecord);
+  if (
+    feedRecord.poll_suspended_reason ===
+      CREDENTIALS_UNREADABLE_SUSPENDED_REASON &&
+    !secretState.hasUnreadableSecret
+  ) {
+    const recoveredAt = resolveNow(options.now);
+    db.prepare(
+      `UPDATE feeds
+       SET poll_suspended_reason = NULL,
+           error_count = 0,
+           last_error = NULL,
+           last_http_status = NULL,
+           updated_at = ?
+       WHERE id = ? AND poll_suspended_reason = ?`,
+    ).run(recoveredAt, feedId, CREDENTIALS_UNREADABLE_SUSPENDED_REASON);
+    feedRecord.poll_suspended_reason = null;
+    feedRecord.error_count = 0;
+  } else if (feedRecord.poll_suspended_reason && !options.force) {
     return {
       success: true,
       articlesFound: 0,
@@ -529,6 +555,77 @@ export async function ingestFeed(
   const logId = startOutcome.logId;
   let effectiveExpectedUrl = feedRecord.url;
   const sourceType = feedRecord.source_type || 'rss';
+  if (secretState.unreadableError) {
+    const safeError = secretState.unreadableError;
+    const unreadableOutcome = db
+      .transaction(() => {
+        const completedAt = resolveNow(options.now);
+        const state = isFetchLogStillActive(
+          db,
+          feedId,
+          logId,
+          effectiveExpectedUrl,
+        );
+        if (!state.active) {
+          cancelFetchLogIfActive(
+            db,
+            feedId,
+            logId,
+            completedAt,
+            state.feedExists,
+          );
+          return { canceled: true as const, disabled: state.disabled };
+        }
+        const updated = db
+          .prepare(
+            "UPDATE feed_fetch_logs SET status = ?, error_message = ?, completed_at = ? WHERE id = ? AND status IN ('pending', 'fetching')",
+          )
+          .run('error', safeError, completedAt, logId);
+        if (updated.changes === 0) {
+          return { canceled: true as const, disabled: false };
+        }
+        db.prepare(
+          `UPDATE feeds
+           SET last_fetch_status = 'error',
+               last_fetch_at = MAX(COALESCE(last_fetch_at, 0), ?),
+               last_error = ?,
+               last_http_status = NULL,
+               poll_suspended_reason = ?,
+               updated_at = ?
+           WHERE id = ?`,
+        ).run(
+          completedAt,
+          safeError,
+          CREDENTIALS_UNREADABLE_SUSPENDED_REASON,
+          completedAt,
+          feedId,
+        );
+        cancelNonForcedFeedFetchJobs(feedId, completedAt);
+        cancelQueuedCrawlWorkForFeeds([feedId], db);
+        return { canceled: false as const };
+      })
+      .immediate();
+
+    if (unreadableOutcome.canceled) {
+      return makeCanceledIngestResult(unreadableOutcome.disabled);
+    }
+    recordAppError({
+      source: 'feed.ingester.credentials',
+      error: safeError,
+      details: {
+        feedId,
+        sourceType,
+        pollSuspendedReason: CREDENTIALS_UNREADABLE_SUSPENDED_REASON,
+      },
+    });
+    return {
+      success: false,
+      articlesFound: 0,
+      articlesNew: 0,
+      error: safeError,
+      permanentFailure: true,
+    };
+  }
   try {
     const sourceMetadata = parseRedditSourceMetadata(
       feedRecord.source_metadata,
@@ -549,9 +646,11 @@ export async function ingestFeed(
         ? { userAgent: outboundHeaders.userAgent }
         : {}),
     };
-    const proxyBaseUrl = outboundHeaders.hasSensitiveAuthHeaders
-      ? undefined
-      : getConfiguredProxyBaseUrl();
+    const proxyBaseUrl =
+      outboundHeaders.hasSensitiveAuthHeaders ||
+      hasStoredSensitiveFeedCredentials(feedRecord)
+        ? undefined
+        : getConfiguredProxyBaseUrl();
     const proxyEnabled =
       Boolean(feedRecord.use_proxy && proxyBaseUrl) &&
       (sourceType !== 'reddit' ||
