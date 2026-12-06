@@ -1,6 +1,9 @@
 import type { RequestHandler } from './$types';
 import { normalizeCategory, normalizeCategoryKey } from '#lib/category.ts';
-import { renameCategoryInSearchQuery } from '#lib/search-query.ts';
+import {
+  removeCategoryFromSearchQuery,
+  renameCategoryInSearchQuery,
+} from '#lib/search-query.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   CREDENTIALS_UNREADABLE_SUSPENDED_REASON,
@@ -177,6 +180,55 @@ export const POST: RequestHandler = async ({ request, locals }) => {
               now,
               row.id,
             ).changes;
+          }
+        } else if (action === 'clear_category' && feedChanges > 0) {
+          const hasAlternateCaseCategory = Boolean(
+            db
+              .prepare(
+                `SELECT 1 FROM feeds
+                 WHERE category IS NOT NULL
+                   AND normalize_category(category) != ''
+                   AND lower_category(category) = ?
+                 LIMIT 1`,
+              )
+              .get(normalizeCategoryKey(sourceCategory)),
+          );
+          const savedSearchRows = db
+            .prepare('SELECT id, query FROM saved_searches')
+            .all() as Array<{ id: string; query: string }>;
+          const updateSavedSearchStmt = db.prepare(
+            'UPDATE saved_searches SET query = ?, updated_at = ? WHERE id = ?',
+          );
+          const deleteSavedSearchStmt = db.prepare(
+            'DELETE FROM saved_searches WHERE id = ?',
+          );
+
+          for (const row of savedSearchRows) {
+            const nextQuery = removeCategoryFromSearchQuery(
+              row.query,
+              sourceCategory,
+              { caseInsensitive: !hasAlternateCaseCategory },
+            );
+            if (nextQuery === row.query) {
+              continue;
+            }
+            if (!nextQuery.trim()) {
+              savedSearchChanges += deleteSavedSearchStmt.run(row.id).changes;
+              continue;
+            }
+            if (nextQuery.length > MAX_SEARCH_LENGTH) {
+              continue;
+            }
+            try {
+              parseSearchQuery(nextQuery);
+              savedSearchChanges += updateSavedSearchStmt.run(
+                nextQuery,
+                now,
+                row.id,
+              ).changes;
+            } catch {
+              savedSearchChanges += deleteSavedSearchStmt.run(row.id).changes;
+            }
           }
         }
 

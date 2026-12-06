@@ -707,19 +707,49 @@ export function parseRedditSourceMetadata(raw: string | null | undefined): {
 export function findExistingRedditFeedId(
   canonicalNormalizedUrl: string,
   db = getDb(),
+  options: { excludeFeedId?: string } = {},
 ): string | null {
-  const direct = db
-    .prepare('SELECT id FROM feeds WHERE url = ?')
-    .get(canonicalNormalizedUrl) as { id: string } | undefined;
+  const excludeFeedId = options.excludeFeedId?.trim() || null;
+  const direct = (
+    excludeFeedId
+      ? db
+          .prepare('SELECT id FROM feeds WHERE url = ? AND id != ? LIMIT 1')
+          .get(canonicalNormalizedUrl, excludeFeedId)
+      : db
+          .prepare('SELECT id FROM feeds WHERE url = ? LIMIT 1')
+          .get(canonicalNormalizedUrl)
+  ) as { id: string } | undefined;
   if (direct) return direct.id;
 
-  const redditFeeds = db
-    .prepare(
-      "SELECT id, url, source_metadata FROM feeds WHERE source_type = 'reddit'",
-    )
-    .all() as Array<{
+  const redirected = (
+    excludeFeedId
+      ? db
+          .prepare(
+            'SELECT id FROM feeds WHERE redirected_from_url = ? AND id != ? LIMIT 1',
+          )
+          .get(canonicalNormalizedUrl, excludeFeedId)
+      : db
+          .prepare('SELECT id FROM feeds WHERE redirected_from_url = ? LIMIT 1')
+          .get(canonicalNormalizedUrl)
+  ) as { id: string } | undefined;
+  if (redirected) return redirected.id;
+
+  const redditFeeds = (
+    excludeFeedId
+      ? db
+          .prepare(
+            "SELECT id, url, redirected_from_url, source_metadata FROM feeds WHERE source_type = 'reddit' AND id != ?",
+          )
+          .all(excludeFeedId)
+      : db
+          .prepare(
+            "SELECT id, url, redirected_from_url, source_metadata FROM feeds WHERE source_type = 'reddit'",
+          )
+          .all()
+  ) as Array<{
     id: string;
     url: string;
+    redirected_from_url: string | null;
     source_metadata: string | null;
   }>;
 
@@ -727,6 +757,14 @@ export function findExistingRedditFeedId(
     if (
       isRedditUrl(row.url) &&
       normalizeRedditUrl(row.url).normalizedUrl === canonicalNormalizedUrl
+    ) {
+      return row.id;
+    }
+    if (
+      row.redirected_from_url &&
+      isRedditUrl(row.redirected_from_url) &&
+      normalizeRedditUrl(row.redirected_from_url).normalizedUrl ===
+        canonicalNormalizedUrl
     ) {
       return row.id;
     }
