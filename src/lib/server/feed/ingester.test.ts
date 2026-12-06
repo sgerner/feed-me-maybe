@@ -5420,4 +5420,119 @@ describe('feed ingester identity and duplicate handling', () => {
       last_fetch_status: 'error',
     });
   });
+
+  it('reads live error_count inside failure transactions so concurrent manual resets do not falsely trigger error_limit, and settles unforced queued jobs on suspension', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, error_count, created_at, updated_at)
+       VALUES ('feed-live-http-err', 'https://live-http.example/rss', 'Live HTTP', 1, 9, ?, ?),
+              ('feed-live-throw-err', 'https://live-throw.example/rss', 'Live Throw', 1, 9, ?, ?),
+              ('feed-susp-queue-clean', 'https://susp-clean.example/rss', 'Susp Clean', 1, 9, ?, ?)`,
+    ).run(now, now, now, now, now, now);
+
+    // 1. Concurrent reset of error_count = 0 while HTTP failure fetch is mid-flight
+    vi.mocked(fetchFeed).mockImplementationOnce(async () => {
+      db.prepare(
+        'UPDATE feeds SET error_count = 0, poll_suspended_reason = NULL WHERE id = ?',
+      ).run('feed-live-http-err');
+      return {
+        success: false,
+        items: [],
+        httpStatus: 502,
+        error: 'HTTP 502 Bad Gateway',
+      };
+    });
+    const httpErrRes = await ingestFeed({
+      feedId: 'feed-live-http-err',
+      now,
+    });
+    expect(httpErrRes).toMatchObject({
+      success: false,
+      permanentFailure: false,
+    });
+    expect(
+      db
+        .prepare(
+          'SELECT error_count, poll_suspended_reason FROM feeds WHERE id = ?',
+        )
+        .get('feed-live-http-err'),
+    ).toEqual({
+      error_count: 1,
+      poll_suspended_reason: null,
+    });
+
+    // 2. Concurrent reset of error_count = 0 while fetchFeed throws into catch block
+    vi.mocked(fetchFeed).mockImplementationOnce(async () => {
+      db.prepare(
+        'UPDATE feeds SET error_count = 0, poll_suspended_reason = NULL WHERE id = ?',
+      ).run('feed-live-throw-err');
+      throw new Error('Socket hang up');
+    });
+    const throwErrRes = await ingestFeed({
+      feedId: 'feed-live-throw-err',
+      now,
+    });
+    expect(throwErrRes.success).toBe(false);
+    expect(throwErrRes.permanentFailure).toBeUndefined();
+    expect(
+      db
+        .prepare(
+          'SELECT error_count, poll_suspended_reason FROM feeds WHERE id = ?',
+        )
+        .get('feed-live-throw-err'),
+    ).toEqual({
+      error_count: 1,
+      poll_suspended_reason: null,
+    });
+
+    // 3. Suspension deletes plain unforced queued jobs, transitions retryAt > now unforced queued jobs to failed, and keeps forced queued jobs
+    const preservedRetryAt = now + 120_000;
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, scheduled_at, created_at)
+       VALUES ('q-plain-unforced', 'feed_fetch', 'queued', ?, '{}', '', 0, 4, ?, ?),
+              ('q-retry-unforced', 'feed_fetch', 'queued', ?, ?, '', 1, 4, ?, ?),
+              ('q-forced-keep', 'feed_fetch', 'queued', ?, '{}', '', 0, 4, ?, ?)`,
+    ).run(
+      JSON.stringify({ feedId: 'feed-susp-queue-clean' }),
+      now + 1_000,
+      now,
+      JSON.stringify({ feedId: 'feed-susp-queue-clean' }),
+      JSON.stringify({ retryAt: preservedRetryAt }),
+      preservedRetryAt,
+      now,
+      JSON.stringify({ feedId: 'feed-susp-queue-clean', force: true }),
+      now + 500,
+      now,
+    );
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: false,
+      items: [],
+      httpStatus: 500,
+      error: 'HTTP 500 Internal Server Error',
+    });
+    await ingestFeed({ feedId: 'feed-susp-queue-clean', now });
+
+    expect(
+      db
+        .prepare('SELECT status FROM jobs WHERE id = ?')
+        .get('q-plain-unforced'),
+    ).toBeUndefined();
+    expect(
+      db
+        .prepare('SELECT status, result FROM jobs WHERE id = ?')
+        .get('q-retry-unforced'),
+    ).toEqual({
+      status: 'failed',
+      result: JSON.stringify({ retryAt: preservedRetryAt }),
+    });
+    expect(
+      db.prepare('SELECT status FROM jobs WHERE id = ?').get('q-forced-keep'),
+    ).toEqual({ status: 'queued' });
+  });
 });

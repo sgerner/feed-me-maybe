@@ -103,19 +103,35 @@ function feedHasStoredSensitiveCredentials(
 }
 
 function cancelNonForcedFeedFetchJobs(feedId: string, now = Date.now()): void {
-  getDb()
-    .prepare(
-      `DELETE FROM jobs
-       WHERE type = ?
-         AND status = 'queued'
-         AND CASE WHEN json_valid(payload) = 1
-                  THEN json_extract(payload, '$.feedId') END = ?
-         AND COALESCE(CASE WHEN json_valid(payload) = 1
-                           THEN json_extract(payload, '$.force') END, 0) != 1
-         AND COALESCE(CASE WHEN json_valid(result) = 1
-                           THEN CAST(json_extract(result, '$.retryAt') AS INTEGER) END, 0) <= ?`,
-    )
-    .run(FEED_FETCH_JOB_TYPE, feedId, now);
+  const db = getDb();
+  db.prepare(
+    `UPDATE jobs
+     SET status = 'failed',
+         error_message = CASE
+           WHEN COALESCE(error_message, '') != '' THEN error_message
+           ELSE 'Feed polling is suspended'
+         END,
+         completed_at = ?,
+         started_at = NULL,
+         scheduled_at = NULL
+     WHERE type = ?
+       AND status = 'queued'
+       AND CASE WHEN json_valid(payload) = 1
+                THEN json_extract(payload, '$.feedId') END = ?
+       AND COALESCE(CASE WHEN json_valid(payload) = 1
+                         THEN json_extract(payload, '$.force') END, 0) != 1
+       AND COALESCE(CASE WHEN json_valid(result) = 1
+                         THEN CAST(json_extract(result, '$.retryAt') AS INTEGER) END, 0) > ?`,
+  ).run(now, FEED_FETCH_JOB_TYPE, feedId, now);
+  db.prepare(
+    `DELETE FROM jobs
+     WHERE type = ?
+       AND status = 'queued'
+       AND CASE WHEN json_valid(payload) = 1
+                THEN json_extract(payload, '$.feedId') END = ?
+       AND COALESCE(CASE WHEN json_valid(payload) = 1
+                         THEN json_extract(payload, '$.force') END, 0) != 1`,
+  ).run(FEED_FETCH_JOB_TYPE, feedId);
 }
 
 const MAX_AUTHOR_LENGTH = 512;
@@ -786,17 +802,8 @@ export async function ingestFeed(
     }
 
     if (!fetchResult.success) {
-      const priorErrorCount = Math.max(0, Number(feedRecord.error_count || 0));
       const increment = options.countFailure === false ? 0 : 1;
-      const nextErrorCount =
-        priorErrorCount === 0 ? 1 : priorErrorCount + increment;
       const httpStatus = fetchResult.httpStatus ?? null;
-      const nextSuspendedReason: string | null =
-        httpStatus === 410
-          ? 'gone_410'
-          : nextErrorCount >= MAX_CONSECUTIVE_POLL_ERRORS
-            ? 'error_limit'
-            : feedRecord.poll_suspended_reason || null;
       const safeFetchError = redactSecrets(
         fetchResult.error || 'Unknown error',
       );
@@ -827,15 +834,38 @@ export async function ingestFeed(
           if (updated.changes === 0) {
             return { canceled: true as const, disabled: false };
           }
+          const liveFeed = db
+            .prepare(
+              'SELECT error_count, poll_suspended_reason FROM feeds WHERE id = ?',
+            )
+            .get(feedId) as
+            | {
+                error_count: number | null;
+                poll_suspended_reason: string | null;
+              }
+            | undefined;
+          const priorErrorCount = Math.max(
+            0,
+            Number(liveFeed?.error_count ?? feedRecord.error_count ?? 0),
+          );
+          const nextErrorCount =
+            priorErrorCount === 0 ? 1 : priorErrorCount + increment;
+          const liveSuspendedReason =
+            liveFeed !== undefined
+              ? liveFeed.poll_suspended_reason || null
+              : feedRecord.poll_suspended_reason || null;
+          const nextSuspendedReason: string | null =
+            httpStatus === 410
+              ? 'gone_410'
+              : nextErrorCount >= MAX_CONSECUTIVE_POLL_ERRORS
+                ? 'error_limit'
+                : liveSuspendedReason;
           db.prepare(
             `UPDATE feeds
              SET last_fetch_status = 'error',
                  last_fetch_at = MAX(COALESCE(last_fetch_at, 0), ?),
                  last_error = ?,
-                 error_count = CASE
-                   WHEN COALESCE(error_count, 0) = 0 THEN 1
-                   ELSE COALESCE(error_count, 0) + ?
-                 END,
+                 error_count = ?,
                  last_http_status = ?,
                  poll_suspended_reason = ?,
                  updated_at = ?
@@ -843,7 +873,7 @@ export async function ingestFeed(
           ).run(
             completedAt,
             safeFetchError,
-            increment,
+            nextErrorCount,
             httpStatus,
             nextSuspendedReason,
             completedAt,
@@ -852,13 +882,18 @@ export async function ingestFeed(
           if (nextSuspendedReason) {
             cancelNonForcedFeedFetchJobs(feedId, completedAt);
           }
-          return { canceled: false as const, completedAt };
+          return {
+            canceled: false as const,
+            completedAt,
+            nextSuspendedReason,
+          };
         })
         .immediate();
 
       if (failedOutcome.canceled) {
         return makeCanceledIngestResult(failedOutcome.disabled);
       }
+      const { nextSuspendedReason } = failedOutcome;
       const hasActivePublisherRetryDeadline =
         fetchResult.retryAt !== undefined &&
         fetchResult.retryAt > failedOutcome.completedAt &&
@@ -1132,14 +1167,7 @@ export async function ingestFeed(
     const errorMessage = redactSecrets(
       err instanceof Error ? err.message : 'Feed ingestion failed',
     );
-    const priorErrorCount = Math.max(0, Number(feedRecord.error_count || 0));
     const increment = options.countFailure === false ? 0 : 1;
-    const nextErrorCount =
-      priorErrorCount === 0 ? 1 : priorErrorCount + increment;
-    const nextSuspendedReason: string | null =
-      nextErrorCount >= MAX_CONSECUTIVE_POLL_ERRORS
-        ? 'error_limit'
-        : feedRecord.poll_suspended_reason || null;
     const catchOutcome = db
       .transaction(() => {
         const completedAt = resolveNow(options.now);
@@ -1167,22 +1195,43 @@ export async function ingestFeed(
         if (updated.changes === 0) {
           return { canceled: true as const, disabled: false };
         }
+        const liveFeed = db
+          .prepare(
+            'SELECT error_count, poll_suspended_reason FROM feeds WHERE id = ?',
+          )
+          .get(feedId) as
+          | {
+              error_count: number | null;
+              poll_suspended_reason: string | null;
+            }
+          | undefined;
+        const priorErrorCount = Math.max(
+          0,
+          Number(liveFeed?.error_count ?? feedRecord.error_count ?? 0),
+        );
+        const nextErrorCount =
+          priorErrorCount === 0 ? 1 : priorErrorCount + increment;
+        const liveSuspendedReason =
+          liveFeed !== undefined
+            ? liveFeed.poll_suspended_reason || null
+            : feedRecord.poll_suspended_reason || null;
+        const nextSuspendedReason: string | null =
+          nextErrorCount >= MAX_CONSECUTIVE_POLL_ERRORS
+            ? 'error_limit'
+            : liveSuspendedReason;
         db.prepare(
           `UPDATE feeds
            SET last_fetch_status = 'error',
                last_fetch_at = MAX(COALESCE(last_fetch_at, 0), ?),
                last_error = ?,
-               error_count = CASE
-                 WHEN COALESCE(error_count, 0) = 0 THEN 1
-                 ELSE COALESCE(error_count, 0) + ?
-               END,
+               error_count = ?,
                poll_suspended_reason = ?,
                updated_at = ?
            WHERE id = ?`,
         ).run(
           completedAt,
           errorMessage,
-          increment,
+          nextErrorCount,
           nextSuspendedReason,
           completedAt,
           feedId,
@@ -1190,13 +1239,14 @@ export async function ingestFeed(
         if (nextSuspendedReason) {
           cancelNonForcedFeedFetchJobs(feedId, completedAt);
         }
-        return { canceled: false as const };
+        return { canceled: false as const, nextSuspendedReason };
       })
       .immediate();
 
     if (catchOutcome.canceled) {
       return makeCanceledIngestResult(catchOutcome.disabled);
     }
+    const { nextSuspendedReason } = catchOutcome;
     recordAppError({
       source: 'feed.ingester.transaction',
       error: errorMessage,

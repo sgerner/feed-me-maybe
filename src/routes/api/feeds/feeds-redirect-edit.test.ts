@@ -544,11 +544,14 @@ describe('normal feed edit path with real fetchFeed/fetchSafe redirect handling 
     } as never);
     const beforeForceBody = await beforeForceStatus.json();
     expect(beforeForceBody.health.status).toBe('suspended');
-    expect(beforeForceBody.job.id).toBe(pollJob.id);
+    expect(beforeForceBody.job).toMatchObject({
+      id: pollJob.id,
+      status: 'failed',
+    });
     const retryDeadline = beforeForceBody.job.result.retryAt as number;
     expect(retryDeadline).toBeGreaterThan(now + 3_500_000);
 
-    // Manual Retry promotes the existing Retry-After job to force=true while honoring the #196 deadline
+    // Manual Retry enqueues a new force=true job after terminal 10th-error settlement while honoring the #196 deadline
     const manualRetryRes = await refreshPost({
       request: new Request('http://localhost/api/feeds/susp-10th-429/refresh', {
         method: 'POST',
@@ -560,8 +563,8 @@ describe('normal feed edit path with real fetchFeed/fetchSafe redirect handling 
     } as never);
     expect(manualRetryRes.status).toBe(202);
     const manualRetryBody = await manualRetryRes.json();
+    expect(manualRetryBody.job.id).not.toBe(pollJob.id);
     expect(manualRetryBody.job).toMatchObject({
-      id: pollJob.id,
       status: 'queued',
       scheduledAt: retryDeadline,
       payload: { feedId: 'susp-10th-429', force: true },
@@ -571,7 +574,7 @@ describe('normal feed edit path with real fetchFeed/fetchSafe redirect handling 
       pollSuspendedReason: 'error_limit',
       nextDueAt: retryDeadline,
       activeJob: {
-        id: pollJob.id,
+        id: manualRetryBody.job.id,
         status: 'queued',
         scheduledAt: retryDeadline,
       },

@@ -3936,4 +3936,117 @@ describe('synchronous feed resume reconciliation', () => {
       setFeedFetchSettledHandler(null);
     }
   });
+
+  it('applies unexpired retryAt floors from failed feed_fetch jobs during reconcileResumedFeeds unless superseded, and runs importOpml forced follow-ups after unforced exhaustion', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const fetcherModule = await import('#lib/server/feed/fetcher.ts');
+    const { enqueueFeedFetch, getJob, getLatestFeedFetchJob, runDueJobs } =
+      await import('#lib/server/feed/job-queue.ts');
+    const { reconcileResumedFeeds } =
+      await import('#lib/server/feed/resume.ts');
+    const { importOpml } = await import('#lib/server/opml.ts');
+    const db = getDb();
+    const now = Date.now();
+    const futureRetryAt = now + 180_000;
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, error_count, poll_suspended_reason, created_at, updated_at)
+       VALUES ('res-failed-floor', 'https://res-floor.example/rss', 'Floor Feed', 1, 0, NULL, ?, ?),
+              ('res-superseded-floor', 'https://res-sup-floor.example/rss', 'Superseded Floor', 1, 0, NULL, ?, ?),
+              ('res-opml-exhaust', 'https://res-opml.example/rss', 'OPML Exhaust', 1, 9, NULL, ?, ?)`,
+    ).run(now, now, now, now, now, now);
+
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, completed_at, created_at)
+       VALUES ('failed-floor-job', 'feed_fetch', 'failed', ?, ?, 'HTTP 429', 1, 4, ?, ?),
+              ('failed-sup-job', 'feed_fetch', 'failed', ?, ?, 'HTTP 429', 1, 4, ?, ?)`,
+    ).run(
+      JSON.stringify({ feedId: 'res-failed-floor' }),
+      JSON.stringify({ retryAt: futureRetryAt }),
+      now - 1_000,
+      now - 2_000,
+      JSON.stringify({ feedId: 'res-superseded-floor' }),
+      JSON.stringify({ retryAt: futureRetryAt, reason: 'superseded' }),
+      now - 1_000,
+      now - 2_000,
+    );
+
+    reconcileResumedFeeds(['res-failed-floor', 'res-superseded-floor'], {
+      now: now + 500,
+      db,
+    });
+
+    expect(getLatestFeedFetchJob('res-failed-floor')).toMatchObject({
+      status: 'queued',
+      attempts: 0,
+      scheduledAt: futureRetryAt,
+      result: { retryAt: futureRetryAt },
+    });
+    expect(getLatestFeedFetchJob('res-superseded-floor')).toMatchObject({
+      status: 'queued',
+      attempts: 0,
+      scheduledAt: now + 500,
+    });
+
+    // OPML import re-enabling a feed while an unforced poll is exhausting runs the forced follow-up after exhaustion
+    let releaseUnforced!: () => void;
+    const unforcedEntered = new Promise<void>((resolve) => {
+      vi.spyOn(fetcherModule, 'fetchFeed')
+        .mockImplementationOnce(async () => {
+          resolve();
+          await new Promise<void>((r) => {
+            releaseUnforced = r;
+          });
+          return {
+            success: false,
+            items: [],
+            httpStatus: 500,
+            error: 'HTTP 500 Upstream Down',
+          };
+        })
+        .mockResolvedValueOnce({
+          success: true,
+          httpStatus: 200,
+          title: 'OPML Recovered',
+          items: [
+            {
+              guid: 'opml-rec-1',
+              url: 'https://res-opml.example/post-1',
+              title: 'Recovered via OPML',
+              categories: [],
+            },
+          ],
+        });
+    });
+
+    const unforcedPoll = enqueueFeedFetch('res-opml-exhaust', { now });
+    db.prepare('UPDATE jobs SET attempts = 3 WHERE id = ?').run(
+      unforcedPoll.id,
+    );
+    const worker = runDueJobs({ maxJobs: 1, jobId: unforcedPoll.id });
+    await unforcedEntered;
+
+    // Update feed headers via importOpml (exercising opml.ts:1843-1848) while the unforced poll is still in flight
+    const opmlXml = `<?xml version="1.0" encoding="UTF-8"?>
+      <opml version="2.0">
+        <body>
+          <outline text="OPML Exhaust" type="rss" xmlUrl="https://res-opml.example/rss" fmmUserAgent="FeedMeMaybe-Recover/1.0" />
+        </body>
+      </opml>`;
+    const imported = await importOpml(opmlXml);
+    expect(imported.updated).toBe(1);
+
+    releaseUnforced();
+    await worker;
+    await runDueJobs({ maxJobs: 4 });
+
+    expect(getJob(unforcedPoll.id)?.status).toBe('failed');
+    expect(getLatestFeedFetchJob('res-opml-exhaust')?.status).toBe('completed');
+    expect(
+      db
+        .prepare("SELECT guid FROM articles WHERE feed_id = 'res-opml-exhaust'")
+        .pluck()
+        .all(),
+    ).toEqual(['opml-rec-1']);
+  });
 });
