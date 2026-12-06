@@ -4,6 +4,53 @@ import { getDb } from './db';
 
 type AppErrorDetails = Record<string, unknown>;
 
+const SENSITIVE_DETAIL_KEY_PATTERN =
+  /(?:^|[_-])(?:pass(?:word)?|secret|token|key|cookie|credential|signature|authorization)(?:$|[_-])|(?:password|secret|apikey|api_key|accesstoken|access_token|refreshtoken|refresh_token|cookieheader|cookie_header|authheader|auth_header|privatekey|private_key)/i;
+
+function sanitizeDetailValue(
+  value: unknown,
+  seen: WeakSet<object>,
+  depth = 0,
+): unknown {
+  if (value === null || value === undefined) return value;
+  if (typeof value === 'string') return redactSecrets(value);
+  if (typeof value === 'number' || typeof value === 'boolean') return value;
+  if (depth >= 6) return '[Truncated]';
+  if (Array.isArray(value)) {
+    if (seen.has(value)) return '[Circular]';
+    seen.add(value);
+    return value.map((item) => sanitizeDetailValue(item, seen, depth + 1));
+  }
+  if (typeof value === 'object') {
+    if (seen.has(value)) return '[Circular]';
+    seen.add(value);
+    const out: Record<string, unknown> = {};
+    for (const [entryKey, entryVal] of Object.entries(
+      value as Record<string, unknown>,
+    )) {
+      if (SENSITIVE_DETAIL_KEY_PATTERN.test(entryKey)) {
+        out[entryKey] =
+          entryVal === null || entryVal === undefined || entryVal === ''
+            ? entryVal
+            : '[REDACTED]';
+      } else {
+        out[entryKey] = sanitizeDetailValue(entryVal, seen, depth + 1);
+      }
+    }
+    return out;
+  }
+  return redactSecrets(String(value));
+}
+
+export function sanitizeErrorDetails(
+  details: Record<string, unknown> | null | undefined,
+): Record<string, unknown> {
+  if (!details || typeof details !== 'object' || Array.isArray(details)) {
+    return {};
+  }
+  return sanitizeDetailValue(details, new WeakSet()) as Record<string, unknown>;
+}
+
 function serializeError(error: unknown): {
   message: string;
   stack: string;
@@ -51,10 +98,10 @@ export function recordAppError(input: {
   const redactedMessage = redactSecrets(serialized.message);
   const redactedStack = serialized.stack ? redactSecrets(serialized.stack) : '';
   const redactedPath = input.path ? redactSecrets(input.path) : '';
-  const details = {
+  const details = sanitizeErrorDetails({
     ...(input.details || {}),
     errorName: serialized.name,
-  };
+  });
   let serializedDetails: string;
   try {
     serializedDetails = redactSecrets(JSON.stringify(details));
