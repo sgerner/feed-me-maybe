@@ -1,5 +1,9 @@
 import { getDb } from '#lib/server/db/index.ts';
 import crypto from 'node:crypto';
+import {
+  protectSecretEnvelope,
+  revealSecretEnvelope,
+} from '#lib/server/ai/crypto.ts';
 import { recordAppError } from '#lib/server/logging.ts';
 import {
   FORBIDDEN_CUSTOM_HEADERS,
@@ -8,9 +12,7 @@ import {
   isHeadersUnreadable,
   isSecretUnreadable,
   protectHeaders,
-  protectSecret,
   revealHeaders,
-  revealSecret,
   UNREADABLE_HEADERS_ERROR,
   UNREADABLE_SECRET_ERROR,
 } from '#lib/server/webhook-credentials.ts';
@@ -1049,7 +1051,7 @@ async function sendWebhook(
   deliveryId: string,
 ): Promise<{ status: number; durationMs: number }> {
   const startedAt = Date.now();
-  const secret = revealSecret(hook.secret);
+  const secret = revealSecretEnvelope(hook.secret);
   if (hook.secret && !secret) {
     throw new WebhookDeliveryError(UNREADABLE_SECRET_ERROR, {
       permanent: true,
@@ -2263,7 +2265,9 @@ export function getWebhooks(db = getDb()): PublicWebhookRow[] {
   return hooks.map(({ secret: rawSecret, headers: rawHeaders, ...hook }) => {
     const hasStoredSecret =
       typeof rawSecret === 'string' && rawSecret.length > 0;
-    const revealedSecret = hasStoredSecret ? revealSecret(rawSecret) : '';
+    const revealedSecret = hasStoredSecret
+      ? revealSecretEnvelope(rawSecret)
+      : '';
     const secretUnreadable = hasStoredSecret && !revealedSecret;
 
     const hasStoredHeaders =
@@ -2437,7 +2441,7 @@ export async function createWebhook(
     safeUrl,
     preset,
     JSON.stringify(events),
-    protectSecret(secret),
+    protectSecretEnvelope(secret, null),
     protectHeaders(normalizedHeaders),
     now,
     now,
@@ -2528,7 +2532,7 @@ export async function updateWebhook(
     typeof updates.secret === 'string' &&
     updates.secret.trim().length > 0
   ) {
-    nextSecret = protectSecret(updates.secret.trim());
+    nextSecret = protectSecretEnvelope(updates.secret.trim(), null);
     secretChanged = true;
     sets.push('secret = ?');
     params.push(nextSecret);
