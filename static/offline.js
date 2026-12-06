@@ -209,6 +209,9 @@
       : null;
   }
 
+  /** @type {Map<string, Promise<void>>} */
+  const outboxLockQueues = new Map();
+
   /**
    * @template T
    * @param {string | null} scope
@@ -216,10 +219,25 @@
    * @returns {Promise<T>}
    */
   function withOutboxLock(scope, fn) {
-    if (scope && typeof navigator !== 'undefined' && navigator.locks) {
+    if (!scope) {
+      return fn();
+    }
+    if (typeof navigator !== 'undefined' && navigator.locks) {
       return navigator.locks.request(`feed-me-maybe-outbox:${scope}`, fn);
     }
-    return fn();
+    const previous = outboxLockQueues.get(scope) || Promise.resolve();
+    const result = previous.then(fn, fn);
+    const tail = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    outboxLockQueues.set(scope, tail);
+    void tail.finally(() => {
+      if (outboxLockQueues.get(scope) === tail) {
+        outboxLockQueues.delete(scope);
+      }
+    });
+    return result;
   }
 
   /**
@@ -677,9 +695,7 @@
               let validScope = true;
               /** @type {IDBRequest<OfflineMutation[]> | null} */
               let allReq = null;
-              const commitWrites = () => {
-                for (const id of removedIds) outboxStore.delete(id);
-                for (const item of updated) outboxStore.put(item);
+              const finishReadAll = () => {
                 if (metaStore) {
                   if (batchSynced > 0) {
                     metaStore.put({
@@ -697,6 +713,29 @@
                 allReq = /** @type {IDBRequest<OfflineMutation[]>} */ (
                   outboxStore.getAll()
                 );
+              };
+              const commitWrites = () => {
+                for (const id of removedIds) outboxStore.delete(id);
+                if (updated.length === 0) {
+                  finishReadAll();
+                  return;
+                }
+                let pendingGets = updated.length;
+                for (const item of updated) {
+                  const existingReq =
+                    /** @type {IDBRequest<OfflineMutation | undefined>} */ (
+                      outboxStore.get(item.id)
+                    );
+                  existingReq.onsuccess = () => {
+                    if (existingReq.result) {
+                      outboxStore.put(item);
+                    }
+                    pendingGets -= 1;
+                    if (pendingGets === 0) {
+                      finishReadAll();
+                    }
+                  };
+                }
               };
               if (metaStore) {
                 const scopeReq =
@@ -1857,6 +1896,16 @@
     if (incoming === 'open') {
       return prior === 'read' || prior === 'unread';
     }
+    if (prior === 'open') {
+      return (
+        incoming === 'unread' ||
+        incoming === 'read' ||
+        incoming === 'hide' ||
+        incoming === 'unhide' ||
+        incoming === 'restore' ||
+        incoming === 'thumbs_down'
+      );
+    }
     if (incoming === 'boost') {
       return (
         prior === 'hide' ||
@@ -1865,10 +1914,16 @@
         prior === 'thumbs_down'
       );
     }
-    if (incoming === 'thumbs_down') {
+    if (prior === 'boost') {
       return (
-        prior === 'thumbs_up' || prior === 'unthumbs_up' || prior === 'boost'
+        incoming === 'hide' ||
+        incoming === 'unhide' ||
+        incoming === 'restore' ||
+        incoming === 'thumbs_down'
       );
+    }
+    if (incoming === 'thumbs_down') {
+      return prior === 'thumbs_up' || prior === 'unthumbs_up';
     }
     if (incoming === 'thumbs_up') {
       return prior === 'thumbs_down';
@@ -1989,125 +2044,286 @@
   }
 
   /**
+   * @param {OfflineMutation} mutation
+   * @param {OfflineMutationType} nextType
+   * @returns {OfflineMutation}
+   */
+  function rewriteOfflineMutationType(mutation, nextType) {
+    /** @type {OfflineMutation} */
+    const rewritten = {
+      ...mutation,
+      type: nextType,
+      dedupeKey: `${mutation.articleId}:${dedupeGroupForType(nextType)}`,
+    };
+    delete rewritten.hideOnOpen;
+    delete rewritten.visibleArticleIds;
+    return rewritten;
+  }
+
+  /**
    * @param {IDBDatabase | null | undefined} database
    * @param {string | null | undefined} scope
    * @param {CachedArticle | null | undefined} article
    * @param {OfflineMutationType} type
    * @returns {Promise<boolean>}
    */
-  function queueOfflineAction(database, scope, article, type) {
-    return new Promise((resolve, reject) => {
-      if (!database || !scope || !article?.id) {
-        resolve(false);
-        return;
-      }
-      let hasAuthBlock = false;
-      let queued = false;
-      const tx = database.transaction(
-        ['meta', 'articles', 'outbox'],
-        'readwrite',
-      );
-      const metaStore = tx.objectStore('meta');
-      const articleStore = tx.objectStore('articles');
-      const outboxStore = tx.objectStore('outbox');
-      const seqKey = `outbox-sequence:${scope}`;
-      const scopeReq = /** @type {IDBRequest<OfflineMetaEntry | undefined>} */ (
-        metaStore.get('active-scope')
-      );
+  async function queueOfflineAction(database, scope, article, type) {
+    if (!database || !scope || !article?.id) {
+      return false;
+    }
+    const txOutcome =
+      /** @type {{ queued: boolean, hasAuthBlock: boolean }} */ (
+        await withOutboxLock(
+          scope,
+          () =>
+            new Promise((resolve, reject) => {
+              let hasAuthBlock = false;
+              let queued = false;
+              const tx = database.transaction(
+                ['meta', 'articles', 'outbox'],
+                'readwrite',
+              );
+              const metaStore = tx.objectStore('meta');
+              const articleStore = tx.objectStore('articles');
+              const outboxStore = tx.objectStore('outbox');
+              const seqKey = `outbox-sequence:${scope}`;
+              const scopeReq =
+                /** @type {IDBRequest<OfflineMetaEntry | undefined>} */ (
+                  metaStore.get('active-scope')
+                );
 
-      scopeReq.onsuccess = () => {
-        if (!isMetaScopeMatching(scopeReq.result, scope)) {
-          if (activeScope === scope) activeScope = null;
-          return;
-        }
-        const seqReq = /** @type {IDBRequest<OfflineMetaEntry | undefined>} */ (
-          metaStore.get(seqKey)
-        );
-        seqReq.onsuccess = () => {
-          const allOutboxReq = /** @type {IDBRequest<OfflineMutation[]>} */ (
-            outboxStore.getAll()
+              scopeReq.onsuccess = () => {
+                if (!isMetaScopeMatching(scopeReq.result, scope)) {
+                  if (activeScope === scope) activeScope = null;
+                  return;
+                }
+                const seqReq =
+                  /** @type {IDBRequest<OfflineMetaEntry | undefined>} */ (
+                    metaStore.get(seqKey)
+                  );
+                seqReq.onsuccess = () => {
+                  const allOutboxReq =
+                    /** @type {IDBRequest<OfflineMutation[]>} */ (
+                      outboxStore.getAll()
+                    );
+                  allOutboxReq.onsuccess = () => {
+                    queued = true;
+                    const existing = (allOutboxReq.result || [])
+                      .filter((item) => item.scope === scope)
+                      .sort(compareMutations);
+                    const dedupeKey = `${article.id}:${dedupeGroupForType(type)}`;
+                    let absorbedIntoIndex = -1;
+                    for (let index = 0; index < existing.length; index += 1) {
+                      const item = existing[index];
+                      if (item.articleId !== article.id) continue;
+                      if (
+                        (type === 'read' && item.type === 'open') ||
+                        (type === 'thumbs_up' && item.type === 'boost') ||
+                        (type === 'hide' && item.type === 'thumbs_down') ||
+                        ((type === 'restore' || type === 'unhide') &&
+                          item.type === 'boost')
+                      ) {
+                        absorbedIntoIndex = index;
+                        break;
+                      }
+                    }
+
+                    if (absorbedIntoIndex >= 0) {
+                      /** @type {OfflineMutation | undefined} */
+                      let authSource;
+                      for (
+                        let index = existing.length - 1;
+                        index >= 0;
+                        index -= 1
+                      ) {
+                        if (index === absorbedIntoIndex) continue;
+                        const item = existing[index];
+                        if (item.articleId !== article.id) continue;
+                        if (
+                          (type === 'restore' || type === 'unhide') &&
+                          item.type === 'open'
+                        ) {
+                          if (item.hideOnOpen !== false) {
+                            const updatedOpen = { ...item, hideOnOpen: false };
+                            existing[index] = updatedOpen;
+                            outboxStore.put(updatedOpen);
+                          }
+                          continue;
+                        }
+                        if (
+                          item.dedupeKey === dedupeKey ||
+                          supersedesOfflineType(type, item.type)
+                        ) {
+                          if (
+                            !authSource &&
+                            item.state === 'blocked' &&
+                            item.blockedStatus === 401
+                          ) {
+                            authSource = item;
+                          }
+                          outboxStore.delete(item.id);
+                          existing.splice(index, 1);
+                          if (index < absorbedIntoIndex) {
+                            absorbedIntoIndex -= 1;
+                          }
+                        }
+                      }
+                      const absorbed = existing[absorbedIntoIndex];
+                      if (authSource && absorbed.state === 'pending') {
+                        const blockedAbsorbed = {
+                          ...absorbed,
+                          state: /** @type {const} */ ('blocked'),
+                          blockedStatus: 401,
+                          lastError: authSource.lastError || 'Unauthorized',
+                        };
+                        existing[absorbedIntoIndex] = blockedAbsorbed;
+                        outboxStore.put(blockedAbsorbed);
+                      }
+                      hasAuthBlock = existing.some(
+                        (item) =>
+                          item.state === 'blocked' &&
+                          (item.blockedStatus === 401 ||
+                            item.blockedStatus === 403),
+                      );
+                      applyActionToRecord(article, type);
+                      articleStore.put(article);
+                      return;
+                    }
+
+                    /** @type {OfflineMutation | undefined} */
+                    let previousAuthBlocked;
+                    for (
+                      let index = existing.length - 1;
+                      index >= 0;
+                      index -= 1
+                    ) {
+                      const item = existing[index];
+                      if (item.articleId !== article.id) continue;
+                      if (type === 'read' && item.type === 'unread') {
+                        continue;
+                      }
+                      if (type === 'unthumbs_up' && item.type === 'thumbs_up') {
+                        continue;
+                      }
+                      if (type === 'unthumbs_up' && item.type === 'boost') {
+                        const rewritten = rewriteOfflineMutationType(
+                          item,
+                          'restore',
+                        );
+                        existing[index] = rewritten;
+                        outboxStore.put(rewritten);
+                        continue;
+                      }
+                      if (
+                        (type === 'restore' || type === 'unhide') &&
+                        item.type === 'thumbs_down'
+                      ) {
+                        const rewritten = rewriteOfflineMutationType(
+                          item,
+                          'unthumbs_up',
+                        );
+                        existing[index] = rewritten;
+                        outboxStore.put(rewritten);
+                        continue;
+                      }
+                      if (
+                        (type === 'hide' ||
+                          type === 'unhide' ||
+                          type === 'restore') &&
+                        item.type === 'open'
+                      ) {
+                        if (item.hideOnOpen !== false) {
+                          const rewritten = { ...item, hideOnOpen: false };
+                          existing[index] = rewritten;
+                          outboxStore.put(rewritten);
+                        }
+                        continue;
+                      }
+                      if (
+                        type === 'hide' &&
+                        (item.type === 'boost' ||
+                          item.type === 'restore' ||
+                          item.type === 'unhide')
+                      ) {
+                        continue;
+                      }
+                      if (
+                        item.dedupeKey === dedupeKey ||
+                        supersedesOfflineType(type, item.type)
+                      ) {
+                        if (
+                          !previousAuthBlocked &&
+                          item.state === 'blocked' &&
+                          item.blockedStatus === 401
+                        ) {
+                          previousAuthBlocked = item;
+                        }
+                        outboxStore.delete(item.id);
+                        existing.splice(index, 1);
+                      }
+                    }
+                    const nextSeq =
+                      Math.max(
+                        Number((seqReq.result && seqReq.result.value) || 0),
+                        0,
+                        ...existing.map((item) => Number(item.sequence) || 0),
+                      ) + 1;
+                    const now = Date.now();
+                    const inheritAuthBlock =
+                      previousAuthBlocked?.state === 'blocked' &&
+                      previousAuthBlocked.blockedStatus === 401;
+                    /** @type {OfflineMutation} */
+                    const mutation = {
+                      id: createId('offline-mutation'),
+                      idempotencyKey: createId('offline-idempotency'),
+                      scope,
+                      articleId: article.id,
+                      type,
+                      dedupeKey,
+                      sequence: nextSeq,
+                      queuedAt: now,
+                      attempts: 0,
+                      nextAttemptAt: now,
+                      state: inheritAuthBlock ? 'blocked' : 'pending',
+                      ...(inheritAuthBlock
+                        ? {
+                            blockedStatus: 401,
+                            lastError:
+                              previousAuthBlocked?.lastError || 'Unauthorized',
+                          }
+                        : {}),
+                    };
+                    hasAuthBlock =
+                      inheritAuthBlock ||
+                      existing.some(
+                        (item) =>
+                          item.state === 'blocked' &&
+                          (item.blockedStatus === 401 ||
+                            item.blockedStatus === 403),
+                      );
+                    outboxStore.put(mutation);
+                    metaStore.put({ key: seqKey, value: nextSeq });
+                    applyActionToRecord(article, type);
+                    articleStore.put(article);
+                  };
+                };
+              };
+              tx.oncomplete = () => resolve({ queued, hasAuthBlock });
+              tx.onerror = () => reject(tx.error);
+            }),
+        )
+      );
+    if (txOutcome.queued && !txOutcome.hasAuthBlock) {
+      void requestOfflineSync(scope).then((delegated) => {
+        if (!delegated && navigator.onLine !== false) {
+          return replayOutboxDirectly(database, scope).then(
+            applyReplayResultStatus,
           );
-          allOutboxReq.onsuccess = () => {
-            queued = true;
-            const existing = (allOutboxReq.result || [])
-              .filter((item) => item.scope === scope)
-              .sort(compareMutations);
-            const dedupeKey = `${article.id}:${dedupeGroupForType(type)}`;
-            /** @type {OfflineMutation | undefined} */
-            let previousSameGroup;
-            for (let index = existing.length - 1; index >= 0; index -= 1) {
-              const item = existing[index];
-              if (item.articleId !== article.id) continue;
-              if (!previousSameGroup && item.dedupeKey === dedupeKey) {
-                previousSameGroup = item;
-              }
-              if (
-                item.dedupeKey === dedupeKey ||
-                supersedesOfflineType(type, item.type)
-              ) {
-                outboxStore.delete(item.id);
-                existing.splice(index, 1);
-              }
-            }
-            const nextSeq =
-              Math.max(
-                Number((seqReq.result && seqReq.result.value) || 0),
-                0,
-                ...existing.map((item) => Number(item.sequence) || 0),
-              ) + 1;
-            const now = Date.now();
-            const inheritAuthBlock =
-              previousSameGroup?.state === 'blocked' &&
-              previousSameGroup.blockedStatus === 401;
-            /** @type {OfflineMutation} */
-            const mutation = {
-              id: createId('offline-mutation'),
-              idempotencyKey: createId('offline-idempotency'),
-              scope,
-              articleId: article.id,
-              type,
-              dedupeKey,
-              sequence: nextSeq,
-              queuedAt: now,
-              attempts: 0,
-              nextAttemptAt: now,
-              state: inheritAuthBlock ? 'blocked' : 'pending',
-              ...(inheritAuthBlock
-                ? {
-                    blockedStatus: 401,
-                    lastError: previousSameGroup?.lastError || 'Unauthorized',
-                  }
-                : {}),
-            };
-            hasAuthBlock =
-              inheritAuthBlock ||
-              existing.some(
-                (item) =>
-                  item.state === 'blocked' &&
-                  (item.blockedStatus === 401 || item.blockedStatus === 403),
-              );
-            outboxStore.put(mutation);
-            metaStore.put({ key: seqKey, value: nextSeq });
-            applyActionToRecord(article, type);
-            articleStore.put(article);
-          };
-        };
-      };
-      tx.oncomplete = () => {
-        if (queued && !hasAuthBlock) {
-          void requestOfflineSync(scope).then((delegated) => {
-            if (!delegated && navigator.onLine !== false) {
-              return replayOutboxDirectly(database, scope).then(
-                applyReplayResultStatus,
-              );
-            }
-            return undefined;
-          });
         }
-        resolve(queued);
-      };
-      tx.onerror = () => reject(tx.error);
-    });
+        return undefined;
+      });
+    }
+    return txOutcome.queued;
   }
 
   /**

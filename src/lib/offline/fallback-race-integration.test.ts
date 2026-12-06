@@ -1806,4 +1806,553 @@ describe('#142/#149/#249/#146 stale-fallback race, reconnect, and logout integra
     await Promise.all(waitPromises);
     expect([...existingCaches]).toEqual(['feed-me-maybe-immutable-chunks-v1']);
   });
+
+  it('waits on withOutboxLock when clicking Unsave in static/offline.js during a failing HTTP 503 Save replay and never resurrects save', async () => {
+    const offlineHtml = fs.readFileSync(
+      path.join(repoRoot, 'static/offline.html'),
+      'utf8',
+    );
+    const offlineScript = fs.readFileSync(
+      path.join(repoRoot, 'static/offline.js'),
+      'utf8',
+    );
+
+    async function bootStaticOffline(options: {
+      pathname?: string;
+      onLine: boolean;
+      withLocks: boolean;
+      articles: Array<Record<string, unknown>>;
+      initialOutbox?: Array<Record<string, unknown>>;
+      fetchImpl: typeof fetch;
+    }) {
+      const parsed = parseHTML(offlineHtml);
+      const {
+        document: offlineDoc,
+        Event: OfflineEvent,
+        Element: OfflineElement,
+        HTMLElement: OfflineHTMLElement,
+        HTMLAnchorElement: OfflineHTMLAnchorElement,
+        HTMLInputElement: OfflineHTMLInputElement,
+        Node: OfflineNode,
+      } = parsed;
+
+      class DomParserShim {
+        parseFromString(markup: string) {
+          return parseHTML(`<!doctype html><html><body>${markup}</body></html>`)
+            .document;
+        }
+      }
+
+      const metaStore = new Map<string, Record<string, unknown>>([
+        ['active-scope', { key: 'active-scope', value: 'admin' }],
+      ]);
+      const articleStore = new Map<string, Record<string, unknown>>();
+      for (const raw of options.articles) {
+        const id = String(raw.id);
+        const record = {
+          key: `admin\u0000${id}`,
+          scope: 'admin',
+          cacheVersion: 'v1',
+          cachedAt: 1_000,
+          updatedAt: 1_000,
+          url: `https://example.com/${id}`,
+          title: `Title ${id}`,
+          summary: `Summary ${id}`,
+          content: `<p>Content ${id}</p>`,
+          read: false,
+          saved: false,
+          hidden: false,
+          thumbs_down: false,
+          ...raw,
+        };
+        articleStore.set(record.key, record);
+      }
+      const outboxStore = new Map<string, Record<string, unknown>>();
+      for (const raw of options.initialOutbox ?? []) {
+        outboxStore.set(String(raw.id), raw);
+      }
+      const stores: Record<string, Map<string, Record<string, unknown>>> = {
+        meta: metaStore,
+        articles: articleStore,
+        digests: new Map(),
+        outbox: outboxStore,
+      };
+      const keyPaths: Record<string, string> = {
+        meta: 'key',
+        articles: 'key',
+        digests: 'key',
+        outbox: 'id',
+      };
+
+      function makeIdbRequest<T>(
+        computeResult: () => T,
+        trackPending: () => () => void,
+      ) {
+        const done = trackPending();
+        let onsuccessHandler: (() => void) | undefined;
+        const result = computeResult();
+        const req = {
+          result,
+          get onsuccess() {
+            return onsuccessHandler;
+          },
+          set onsuccess(fn: (() => void) | undefined) {
+            onsuccessHandler = fn;
+            if (typeof fn === 'function') {
+              queueMicrotask(() => {
+                fn();
+                done();
+              });
+            } else {
+              done();
+            }
+          },
+        };
+        queueMicrotask(() => {
+          if (!onsuccessHandler) done();
+        });
+        return req;
+      }
+
+      const fakeIndexedDB = {
+        open: () => {
+          const req: Record<string, unknown> = {
+            result: {
+              objectStoreNames: { contains: () => true },
+              transaction: () => {
+                let pending = 0;
+                let finished = false;
+                const tx: Record<string, unknown> = {};
+                const maybeComplete = () => {
+                  if (finished || pending > 0) return;
+                  finished = true;
+                  queueMicrotask(() => {
+                    if (typeof tx.oncomplete === 'function') tx.oncomplete();
+                  });
+                };
+                const trackPending = () => {
+                  pending += 1;
+                  let released = false;
+                  return () => {
+                    if (released) return;
+                    released = true;
+                    pending -= 1;
+                    maybeComplete();
+                  };
+                };
+                tx.objectStore = (name: string) => {
+                  const store = stores[name]!;
+                  const keyPath = keyPaths[name]!;
+                  return {
+                    get: (key: string) =>
+                      makeIdbRequest(() => store.get(key), trackPending),
+                    getAll: () =>
+                      makeIdbRequest(
+                        () => Array.from(store.values()),
+                        trackPending,
+                      ),
+                    put: (value: Record<string, unknown>) => {
+                      store.set(String(value[keyPath]), value);
+                      return makeIdbRequest(() => value[keyPath], trackPending);
+                    },
+                    delete: (key: string) => {
+                      store.delete(key);
+                      return makeIdbRequest(() => undefined, trackPending);
+                    },
+                  };
+                };
+                queueMicrotask(maybeComplete);
+                return tx;
+              },
+            },
+          };
+          queueMicrotask(() => {
+            if (typeof req.onsuccess === 'function') req.onsuccess();
+          });
+          return req;
+        },
+      };
+
+      const lockEvents: string[] = [];
+      const lockTailByName = new Map<string, Promise<void>>();
+      let activeLockDepth = 0;
+      const fakeLocks = {
+        request: async <T>(name: string, fn: () => Promise<T>): Promise<T> => {
+          const prior = lockTailByName.get(name) ?? Promise.resolve();
+          if (activeLockDepth > 0) {
+            lockEvents.push(`wait:${name}`);
+          }
+          let release!: () => void;
+          const gate = new Promise<void>((resolve) => {
+            release = resolve;
+          });
+          const nextTail = prior.then(() => gate);
+          lockTailByName.set(name, nextTail);
+          await prior;
+          activeLockDepth += 1;
+          lockEvents.push(`acquire:${name}`);
+          try {
+            return await fn();
+          } finally {
+            activeLockDepth -= 1;
+            lockEvents.push(`release:${name}`);
+            release();
+            if (lockTailByName.get(name) === nextTail) {
+              lockTailByName.delete(name);
+            }
+          }
+        },
+      };
+
+      const listeners = new Map<string, Array<() => void>>();
+      const fakeNavigator: Record<string, unknown> & { onLine: boolean } = {
+        onLine: options.onLine,
+        ...(options.withLocks ? { locks: fakeLocks } : {}),
+      };
+      const baseOrigin = 'https://reader.example.com';
+      const fakeLocation = {
+        pathname: options.pathname ?? '/',
+        search: '',
+        hash: '',
+        origin: baseOrigin,
+        reload: () => undefined,
+      };
+      const SafeURL = class extends URL {
+        constructor(input: string | URL, base?: string | URL) {
+          super(input, base ?? baseOrigin);
+        }
+      };
+      const fakeWindow = {
+        location: fakeLocation,
+        addEventListener: (type: string, cb: () => void) => {
+          const list = listeners.get(type) ?? [];
+          list.push(cb);
+          listeners.set(type, list);
+        },
+        dispatch(type: string) {
+          for (const cb of listeners.get(type) ?? []) cb();
+        },
+      };
+
+      const runScript = new Function(
+        'window',
+        'document',
+        'location',
+        'navigator',
+        'indexedDB',
+        'Element',
+        'HTMLElement',
+        'HTMLAnchorElement',
+        'HTMLInputElement',
+        'Node',
+        'DOMParser',
+        'URL',
+        'URLSearchParams',
+        'fetch',
+        'AbortSignal',
+        offlineScript,
+      );
+
+      runScript(
+        fakeWindow,
+        offlineDoc,
+        fakeLocation,
+        fakeNavigator,
+        fakeIndexedDB,
+        OfflineElement,
+        OfflineHTMLElement,
+        OfflineHTMLAnchorElement,
+        OfflineHTMLInputElement,
+        OfflineNode,
+        DomParserShim,
+        SafeURL,
+        URLSearchParams,
+        options.fetchImpl,
+        AbortSignal,
+      );
+
+      const flush = () => new Promise((resolve) => setTimeout(resolve, 20));
+      await flush();
+
+      return {
+        document: offlineDoc,
+        OfflineEvent,
+        outboxStore,
+        articleStore,
+        lockEvents,
+        flush,
+        setOnline(online: boolean) {
+          fakeNavigator.onLine = online;
+          fakeWindow.dispatch(online ? 'online' : 'offline');
+        },
+      };
+    }
+
+    // 1. Web Lock serialization: clicking Unsave while Save replay is in-flight failing with HTTP 503
+    const seenTypes: string[] = [];
+    let releaseSave503!: (res: Response) => void;
+    let saveInFlightResolve!: () => void;
+    const saveInFlight = new Promise<void>((resolve) => {
+      saveInFlightResolve = resolve;
+    });
+
+    const env = await bootStaticOffline({
+      onLine: true,
+      withLocks: true,
+      articles: [{ id: 'race-save-1', saved: false }],
+      fetchImpl: async (_input, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          articleId: string;
+          type: string;
+        };
+        seenTypes.push(`${body.articleId}:${body.type}`);
+        if (body.type === 'save') {
+          saveInFlightResolve();
+          return new Promise<Response>((resolve) => {
+            releaseSave503 = resolve;
+          });
+        }
+        return Response.json({ ok: true }, { status: 200 });
+      },
+    });
+
+    // Click Save -> queues save under lock, releases lock, then enters replayOutboxDirectly under lock
+    const saveButton = env.document.querySelector(
+      'article[data-article-id="race-save-1"] button[data-action="save"]',
+    ) as HTMLButtonElement;
+    expect(saveButton?.textContent).toBe('Save');
+    saveButton.dispatchEvent(new env.OfflineEvent('click', { bubbles: true }));
+    await saveInFlight;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    // While Save's HTTP 503 replay holds feed-me-maybe-outbox:admin, re-rendered button now reads "Unsave" -> user clicks Unsave
+    const unsaveButton = env.document.querySelector(
+      'article[data-article-id="race-save-1"] button[data-action="save"]',
+    ) as HTMLButtonElement;
+    expect(unsaveButton?.textContent).toBe('Unsave');
+    unsaveButton.dispatchEvent(
+      new env.OfflineEvent('click', { bubbles: true }),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    // Unsave's queueOfflineAction is waiting on withOutboxLock while Save replay holds the lock
+    expect(env.lockEvents).toContain('wait:feed-me-maybe-outbox:admin');
+    expect([...env.outboxStore.values()].map((item) => item.type)).toEqual([
+      'save',
+    ]);
+
+    // Release the failing HTTP 503 response for Save
+    releaseSave503(new Response('Service Unavailable', { status: 503 }));
+    await env.flush();
+    await env.flush();
+
+    // Save never resurrected: Unsave ran after Save's 503 writeback settled, superseded Save, released lock, and replayed Unsave 200!
+    expect([...env.outboxStore.values()]).toEqual([]);
+    expect(seenTypes).toEqual(['race-save-1:save', 'race-save-1:unsave']);
+    expect(env.articleStore.get('admin\u0000race-save-1')?.saved).toBe(false);
+
+    // 2. Defense-in-depth existence guard: even without navigator.locks, deleting an outbox item mid-503 never resurrects it
+    let releaseGuard503!: (res: Response) => void;
+    let guardInFlightResolve!: () => void;
+    const guardInFlight = new Promise<void>((resolve) => {
+      guardInFlightResolve = resolve;
+    });
+    const noLocksEnv = await bootStaticOffline({
+      onLine: true,
+      withLocks: false,
+      articles: [{ id: 'guard-save-1', saved: false }],
+      fetchImpl: async (_input, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { type: string };
+        if (body.type === 'save') {
+          guardInFlightResolve();
+          return new Promise<Response>((resolve) => {
+            releaseGuard503 = resolve;
+          });
+        }
+        return Response.json({ ok: true }, { status: 200 });
+      },
+    });
+    // Seed a save item and trigger online replay, then simulate cross-tab/SW superseding delete mid-flight
+    noLocksEnv.outboxStore.set('midflight-save-id', {
+      id: 'midflight-save-id',
+      idempotencyKey: 'midflight-save-key',
+      scope: 'admin',
+      articleId: 'guard-save-1',
+      type: 'save',
+      dedupeKey: 'guard-save-1:save',
+      sequence: 1,
+      queuedAt: 1_000,
+      retryCount: 0,
+      nextAttemptAt: 0,
+      state: 'pending',
+    });
+    noLocksEnv.setOnline(true);
+    await guardInFlight;
+    noLocksEnv.outboxStore.delete('midflight-save-id');
+    releaseGuard503(new Response('Service Unavailable', { status: 503 }));
+    await noLocksEnv.flush();
+    expect([...noLocksEnv.outboxStore.values()]).toEqual([]);
+
+    // 3. Offline multi-domain compaction parity in static/offline.js across pre-queued app mutations and fallback actions
+    const recoveryEnv = await bootStaticOffline({
+      pathname: '/recovery',
+      onLine: false,
+      withLocks: true,
+      articles: [
+        {
+          id: 'off-rejected-restore',
+          hidden: true,
+          rejected: true,
+          thumbs_down: true,
+          thumbs_up: false,
+        },
+        {
+          id: 'off-open-restore',
+          read: true,
+          hidden: true,
+          hide_on_open: true,
+          hide_reason: 'hide_on_open',
+        },
+      ],
+      initialOutbox: [
+        {
+          id: 'pre-thumbs-down',
+          idempotencyKey: 'pre-td-key',
+          scope: 'admin',
+          articleId: 'off-rejected-restore',
+          type: 'thumbs_down',
+          dedupeKey: 'off-rejected-restore:hide',
+          sequence: 1,
+          queuedAt: 1_000,
+          retryCount: 0,
+          nextAttemptAt: 0,
+          state: 'pending',
+        },
+        {
+          id: 'pre-open',
+          idempotencyKey: 'pre-open-key',
+          scope: 'admin',
+          articleId: 'off-open-restore',
+          type: 'open',
+          dedupeKey: 'off-open-restore:open',
+          hideOnOpen: true,
+          sequence: 2,
+          queuedAt: 1_010,
+          retryCount: 0,
+          nextAttemptAt: 0,
+          state: 'pending',
+        },
+      ],
+      fetchImpl: async () => new Response(null, { status: 503 }),
+    });
+
+    // Click Restore on [thumbs_down] -> rewrites to [unthumbs_up, restore]
+    const restoreRejectedBtn = recoveryEnv.document.querySelector(
+      'article[data-article-id="off-rejected-restore"] button[data-action="hide"]',
+    ) as HTMLButtonElement;
+    expect(restoreRejectedBtn?.textContent).toBe('Restore');
+    restoreRejectedBtn.dispatchEvent(
+      new recoveryEnv.OfflineEvent('click', { bubbles: true }),
+    );
+    await recoveryEnv.flush();
+
+    // Click Restore on [open(hideOnOpen: true)] -> rewrites open to hideOnOpen=false and keeps [open, restore]
+    const restoreOpenBtn = recoveryEnv.document.querySelector(
+      'article[data-article-id="off-open-restore"] button[data-action="hide"]',
+    ) as HTMLButtonElement;
+    expect(restoreOpenBtn?.textContent).toBe('Restore');
+    restoreOpenBtn.dispatchEvent(
+      new recoveryEnv.OfflineEvent('click', { bubbles: true }),
+    );
+    await recoveryEnv.flush();
+
+    const recoverySummary = [...recoveryEnv.outboxStore.values()]
+      .sort((a, b) => Number(a.sequence) - Number(b.sequence))
+      .map((item) => ({
+        pair: `${item.articleId}:${item.type}`,
+        hideOnOpen: item.hideOnOpen,
+      }));
+    expect(recoverySummary).toEqual([
+      { pair: 'off-rejected-restore:unthumbs_up', hideOnOpen: undefined },
+      { pair: 'off-open-restore:open', hideOnOpen: false },
+      { pair: 'off-rejected-restore:restore', hideOnOpen: undefined },
+      { pair: 'off-open-restore:restore', hideOnOpen: undefined },
+    ]);
+
+    // Verify [unread, read] and [boost, hide] stay in sequence in static/offline.js
+    const libraryEnv = await bootStaticOffline({
+      pathname: '/',
+      onLine: false,
+      withLocks: true,
+      articles: [
+        {
+          id: 'off-unread-read',
+          read: true,
+          hidden: false,
+        },
+        {
+          id: 'off-boost-hide',
+          read: true,
+          hidden: false,
+          thumbs_up: true,
+          boosted: true,
+        },
+      ],
+      initialOutbox: [
+        {
+          id: 'pre-boost',
+          idempotencyKey: 'pre-boost-key',
+          scope: 'admin',
+          articleId: 'off-boost-hide',
+          type: 'boost',
+          dedupeKey: 'off-boost-hide:thumbs_up',
+          sequence: 1,
+          queuedAt: 1_000,
+          retryCount: 0,
+          nextAttemptAt: 0,
+          state: 'pending',
+        },
+      ],
+      fetchImpl: async () => new Response(null, { status: 503 }),
+    });
+
+    // Click Mark unread -> then click Mark read -> keeps [unread, read] in sequence
+    const markUnreadBtn = libraryEnv.document.querySelector(
+      'article[data-article-id="off-unread-read"] button[data-action="read"]',
+    ) as HTMLButtonElement;
+    expect(markUnreadBtn?.textContent).toBe('Mark unread');
+    markUnreadBtn.dispatchEvent(
+      new libraryEnv.OfflineEvent('click', { bubbles: true }),
+    );
+    await libraryEnv.flush();
+
+    const markReadBtn = libraryEnv.document.querySelector(
+      'article[data-article-id="off-unread-read"] button[data-action="read"]',
+    ) as HTMLButtonElement;
+    expect(markReadBtn?.textContent).toBe('Mark read');
+    markReadBtn.dispatchEvent(
+      new libraryEnv.OfflineEvent('click', { bubbles: true }),
+    );
+    await libraryEnv.flush();
+
+    const hideBoostedBtn = libraryEnv.document.querySelector(
+      'article[data-article-id="off-boost-hide"] button[data-action="hide"]',
+    ) as HTMLButtonElement;
+    expect(hideBoostedBtn?.textContent).toBe('Hide');
+    hideBoostedBtn.dispatchEvent(
+      new libraryEnv.OfflineEvent('click', { bubbles: true }),
+    );
+    await libraryEnv.flush();
+
+    expect(
+      [...libraryEnv.outboxStore.values()]
+        .sort((a, b) => Number(a.sequence) - Number(b.sequence))
+        .map((item) => `${item.articleId}:${item.type}`),
+    ).toEqual([
+      'off-boost-hide:boost',
+      'off-unread-read:unread',
+      'off-unread-read:read',
+      'off-boost-hide:hide',
+    ]);
+  });
 });
