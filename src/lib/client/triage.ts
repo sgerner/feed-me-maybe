@@ -1,5 +1,9 @@
 import { invalidate } from '$app/navigation';
-import { redirectToLoginOnUnauthorized } from '#lib/client/auth.ts';
+import {
+  clearSessionExpired,
+  markSessionExpired,
+  redirectToLoginOnUnauthorized,
+} from '#lib/client/auth.ts';
 import { fetchWithCsrf } from '#lib/client/csrf.ts';
 import { addToast } from '#lib/stores/toast.svelte.ts';
 import * as offline from '#lib/offline/index.ts';
@@ -619,6 +623,7 @@ export async function executeArticleTriage(options: {
   }
 
   if (res.status === 401) {
+    markSessionExpired();
     if (finishOnlineSave) {
       finishOnlineSave({ committed: false });
     }
@@ -717,6 +722,7 @@ export async function executeArticleTriage(options: {
   }
 
   const changes = Array.isArray(result?.changes) ? result.changes : [];
+  clearSessionExpired();
   const change = changes[0];
   const after = change?.after;
   const changed = changes.some((item) => item.changed);

@@ -61,7 +61,14 @@
   import { goto, invalidate, refreshAll } from '$app/navigation';
   import { page as pageStore } from '$app/state';
   import { normalizeCategory } from '#lib/category.ts';
-  import { isUnauthorizedError } from '#lib/client/auth.ts';
+  import {
+    buildSignInHref,
+    clearSessionExpired,
+    isSessionExpired,
+    isUnauthorizedError,
+    markSessionExpired,
+    subscribeSessionAuth,
+  } from '#lib/client/auth.ts';
   import {
     createOverflowMenuDismissalGuard,
     getOverflowFallbackMenuHeight,
@@ -803,6 +810,7 @@
   let nextCursor = $state<string | null>(null);
   let loadingMore = $state(false);
   let loadMoreError = $state(false);
+  let loadMoreUnauthorized = $state(false);
   let retryingLoadMore = $state(false);
   let retryButtonEl = $state<HTMLButtonElement | null>(null);
   let hasMore = $state(false);
@@ -1113,6 +1121,7 @@
         : Boolean(initialHasMore ?? totalPages > 1);
     page = initialPage;
     loadMoreError = false;
+    loadMoreUnauthorized = false;
     retryingLoadMore = false;
     pendingRestoreState = null;
     pendingRestoreQueueIds = [];
@@ -2350,6 +2359,7 @@
     }
     loadingMore = true;
     loadMoreError = false;
+    loadMoreUnauthorized = false;
     let advanced = false;
     try {
       const result = await fetchNextArticlesPage<Article>({
@@ -2365,6 +2375,8 @@
       if (requestPaginationKey !== buildPaginationKey()) return;
 
       if (result.ok) {
+        clearSessionExpired();
+        loadMoreUnauthorized = false;
         let appendedArticles = result.appendedArticles;
         if (appendedArticles.length > 0) {
           const visibilityFilter =
@@ -2442,7 +2454,10 @@
       } else {
         console.error('Failed to load more articles', result.status);
         loadMoreError = true;
-        if (allowOfflineFallback) {
+        if (result.status === 401) {
+          markSessionExpired();
+          loadMoreUnauthorized = true;
+        } else if (allowOfflineFallback) {
           await appendCachedFallbackArticles();
         }
         loadingMore = false;
@@ -2626,9 +2641,14 @@
         ) {
           return;
         }
+        if (response.status === 401) {
+          markSessionExpired();
+          return;
+        }
         if (!response.ok) {
           throw new Error(`Live article request failed: ${response.status}`);
         }
+        clearSessionExpired();
 
         const data = (await response.json()) as {
           articles?: Article[];
@@ -3237,6 +3257,11 @@
   onMount(() => {
     liveUpdatesDisposed = false;
     isMounted = true;
+    const unsubscribeSessionAuth = subscribeSessionAuth((expired) => {
+      if (!expired && loadMoreUnauthorized) {
+        loadMoreUnauthorized = false;
+      }
+    });
 
     const handleOfflineArticleUpdated = (event: Event) => {
       const updated = (event as CustomEvent<OfflineArticle | undefined>).detail;
@@ -3602,7 +3627,9 @@
             }
           } else if (restored.error) {
             loadMoreError = true;
-            if (allowOfflineFallback) {
+            if (isSessionExpired()) {
+              loadMoreUnauthorized = true;
+            } else if (allowOfflineFallback) {
               await appendCachedFallbackArticles();
             }
           }
@@ -3637,6 +3664,7 @@
 
     return () => {
       isMounted = false;
+      unsubscribeSessionAuth();
       liveUpdatesDisposed = true;
       if (liveArticleFetchTimer) {
         clearTimeout(liveArticleFetchTimer);
@@ -4788,17 +4816,36 @@
         onActivate={(button) => resumeScrollPosition(button)}
       />
     {:else if loadMoreError || retryingLoadMore}
-      <PaginationControl
-        bind:buttonEl={retryButtonEl}
-        label="Retry"
-        busyLabel="Loading…"
-        busyAnnouncement="Loading more articles."
-        busy={loadingMore}
-        disabled={Object.keys(pendingArticleIds).length > 0}
-        error={loadMoreError ? 'Could not load more articles.' : ''}
-        onActivate={(button) =>
-          loadMore({ manualRetry: true, trigger: button })}
-      />
+      <div class="flex flex-col items-center gap-2 py-2">
+        <PaginationControl
+          bind:buttonEl={retryButtonEl}
+          label="Retry"
+          busyLabel="Loading…"
+          busyAnnouncement="Loading more articles."
+          busy={loadingMore}
+          disabled={Object.keys(pendingArticleIds).length > 0}
+          error={loadMoreError
+            ? loadMoreUnauthorized
+              ? 'Session expired — sign in to load more articles.'
+              : 'Could not load more articles.'
+            : ''}
+          onActivate={(button) =>
+            loadMore({ manualRetry: true, trigger: button })}
+        />
+        {#if loadMoreUnauthorized}
+          <a
+            data-load-more-signin
+            href={buildSignInHref(
+              pageStore.url.pathname,
+              pageStore.url.search,
+              pageStore.url.hash,
+            )}
+            class="btn btn-sm preset-filled-primary-500"
+          >
+            Sign in
+          </a>
+        {/if}
+      </div>
     {:else if loadingMore || (articles.length === 0 && hasMore)}
       <div
         class="flex flex-col items-center gap-3 text-sm"

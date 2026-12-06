@@ -1,4 +1,8 @@
 import {
+  clearSessionExpired,
+  markSessionExpired,
+} from '#lib/client/session-auth.ts';
+import {
   resolveEffectiveSearchSort,
   type SearchSort,
 } from '#lib/search-query.ts';
@@ -85,8 +89,12 @@ export function createSavedSearchesLoader(options: {
         return null;
       }
       if (!response.ok) {
+        if (response.status === 401) {
+          markSessionExpired();
+        }
         return null;
       }
+      clearSessionExpired();
       const payload = (await response.json()) as {
         searches?: Partial<SavedSearchItem>[];
       };

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { getContext, onDestroy, tick, untrack } from 'svelte';
+  import { getContext, onDestroy, onMount, tick, untrack } from 'svelte';
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import PullToRefresh from '#lib/components/PullToRefresh.svelte';
   import ArticleList from '#lib/components/ArticleList.svelte';
@@ -32,6 +32,12 @@
     sanitizeDisplayHttpUrl,
   } from '#lib/redirect-banner.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
+  import {
+    clearSessionExpired,
+    markSessionExpired,
+    subscribeSessionAuth,
+  } from '#lib/client/session-auth.ts';
+  import { buildLoginHref } from '#lib/redirect.ts';
   import {
     getCachedArticles,
     syncOfflineFeedAction,
@@ -272,6 +278,20 @@
   let changeCandidateUrlBtnEl = $state<HTMLButtonElement | null>(null);
   let lastSyncedFeedId = '';
   let unmounted = false;
+  let sessionExpired = $state(false);
+  const signInHref = $derived(
+    buildLoginHref(
+      pageStore.url
+        ? `${pageStore.url.pathname}${pageStore.url.search}${pageStore.url.hash}`
+        : `/feeds/${pageData.feedId}`,
+    ),
+  );
+
+  onMount(() => {
+    return subscribeSessionAuth((expired) => {
+      sessionExpired = expired;
+    });
+  });
 
   onDestroy(() => {
     unmounted = true;
@@ -839,9 +859,16 @@
         feed?: FeedData;
         queuedCrawls?: number;
       } | null;
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        throw new Error('Session expired — sign in to manage feeds.');
+      }
       if (!res.ok || !data?.feed) {
         throw new Error(data?.error || 'Failed to authorize redirect');
       }
+      clearSessionExpired();
+      sessionExpired = false;
       if (!unmounted) {
         applySavedFeedState(data.feed);
       }
@@ -967,9 +994,16 @@
         error?: string;
         feed?: FeedData;
       } | null;
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        throw new Error('Session expired — sign in to manage feeds.');
+      }
       if (!res.ok || !data?.feed) {
         throw new Error(data?.error || 'Failed to pause feed');
       }
+      clearSessionExpired();
+      sessionExpired = false;
       cancelActiveClientSync();
       syncStatusAnnouncement = 'Feed is paused. Enable it to sync.';
       if (!unmounted) {
@@ -1190,6 +1224,11 @@
         body: JSON.stringify(payload),
         timeoutMs: null,
       });
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        throw new Error('Session expired — sign in to manage feeds.');
+      }
       if (!res.ok) {
         const result = (await res.json().catch(() => null)) as {
           error?: string;
@@ -1199,6 +1238,8 @@
         saveErrorField = inferSaveErrorField(result?.field, message);
         throw new Error(message);
       }
+      clearSessionExpired();
+      sessionExpired = false;
 
       const data = await res.json();
       if (Array.isArray(data?.candidates) && data.candidates.length > 1) {
@@ -1343,9 +1384,16 @@
         feed?: FeedData;
         queuedCrawls?: number;
       } | null;
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        throw new Error('Session expired — sign in to manage feeds.');
+      }
       if (!res.ok) {
         throw new Error(data?.error || 'Failed to reload unread articles');
       }
+      clearSessionExpired();
+      sessionExpired = false;
       if (data?.feed) {
         feed = data.feed;
         fetchFullText = Boolean(data.feed.fetch_full_text);
@@ -1410,12 +1458,20 @@
       );
       const data = (await res.json().catch(() => null)) as
         (SelectorPreviewResponse & { error?: string }) | null;
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        previewResult = null;
+        throw new Error('Session expired — sign in to preview selectors.');
+      }
       if (!res.ok || !data?.content) {
         previewResult = null;
         throw new Error(
           data?.error || 'Could not preview selectors for this article.',
         );
       }
+      clearSessionExpired();
+      sessionExpired = false;
       previewResult = data;
     } catch (error) {
       previewError =
@@ -1495,7 +1551,14 @@
       const res = await fetchWithCsrf(`/api/feeds/${pageData.feedId}`, {
         method: 'DELETE',
       });
-      if (res.ok) {
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        deleteFailed = true;
+        addToast('Session expired — sign in to manage feeds.', 'error');
+      } else if (res.ok) {
+        clearSessionExpired();
+        sessionExpired = false;
         cancelActiveClientSync();
         deleteMutationId = emitFeedStateMutation({
           type: 'delete_feeds',
@@ -1555,7 +1618,13 @@
       const res = await fetchWithCsrf(`/api/feeds/${pageData.feedId}/clear`, {
         method: 'POST',
       });
-      if (res.ok) {
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        addToast('Session expired — sign in to manage feeds.', 'error');
+      } else if (res.ok) {
+        clearSessionExpired();
+        sessionExpired = false;
         const result = (await res.json().catch(() => ({}))) as {
           cleared?: unknown;
           preservedSaved?: unknown;
@@ -1893,6 +1962,19 @@
       </button>
     {/snippet}
   </StreamHeader>
+
+  {#if sessionExpired}
+    <div
+      data-feed-signin-notice
+      role="alert"
+      class="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-warning-400/35 bg-warning-500/10 px-4 py-3 text-sm text-warning-100"
+    >
+      <span>Session expired — sign in to manage this feed.</span>
+      <a href={signInHref} class="btn btn-sm preset-filled-primary-500">
+        Sign in
+      </a>
+    </div>
+  {/if}
 
   {#if showRedirectBanner}
     <section

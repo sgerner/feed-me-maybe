@@ -1,10 +1,16 @@
 <script lang="ts">
-  import { getContext, tick } from 'svelte';
+  import { getContext, onMount, tick } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
   import { fade, fly } from 'svelte/transition';
   import { refreshAll } from '$app/navigation';
   import { normalizeCategory, normalizeCategoryKey } from '#lib/category.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
+  import {
+    clearSessionExpired,
+    markSessionExpired,
+    subscribeSessionAuth,
+  } from '#lib/client/session-auth.ts';
+  import { buildLoginHref } from '#lib/redirect.ts';
   import FeedConfirmDialog from '#lib/components/FeedConfirmDialog.svelte';
   import FeedIcon from '#lib/components/FeedIcon.svelte';
   import {
@@ -142,6 +148,21 @@
     null,
   );
   let ungroupConfirmDialogEl = $state<HTMLDivElement | null>(null);
+
+  let sessionExpired = $state(false);
+  const signInHref = $derived(
+    buildLoginHref(
+      typeof window !== 'undefined' && window.location?.pathname
+        ? `${window.location.pathname}${window.location.search || ''}${window.location.hash || ''}`
+        : '/feeds',
+    ),
+  );
+
+  onMount(() => {
+    return subscribeSessionAuth((expired) => {
+      sessionExpired = expired;
+    });
+  });
   type PendingLocalFeedMutation = {
     id: number;
     mutation: FeedStateMutation;
@@ -702,9 +723,16 @@
         }),
       });
       const result = await res.json().catch(() => null);
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        throw new Error('Session expired — sign in to manage feeds.');
+      }
       if (!res.ok) {
         throw new Error(result?.error || 'Failed to rename category');
       }
+      clearSessionExpired();
+      sessionExpired = false;
       const hasExplicitUpdated = typeof result?.updated === 'number';
       const affectedFeedIds = Array.isArray(result?.feedIds)
         ? result.feedIds.filter(
@@ -907,9 +935,16 @@
         }),
       });
       const result = await res.json().catch(() => null);
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        throw new Error('Session expired — sign in to manage feeds.');
+      }
       if (!res.ok) {
         throw new Error(result?.error || 'Failed to ungroup category');
       }
+      clearSessionExpired();
+      sessionExpired = false;
       const hasExplicitUpdated = typeof result?.updated === 'number';
       const affectedFeedIds = Array.isArray(result?.feedIds)
         ? result.feedIds.filter(
@@ -1108,9 +1143,16 @@
         body: JSON.stringify(payload),
       });
       const result = await res.json().catch(() => null);
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        throw new Error('Session expired — sign in to manage feeds.');
+      }
       if (!res.ok) {
         throw new Error(result?.error || 'Batch update failed');
       }
+      clearSessionExpired();
+      sessionExpired = false;
 
       if (action === 'delete') {
         mutationId = beginLocalFeedMutation({
@@ -1268,9 +1310,16 @@
         body: JSON.stringify({ category: nextCategoryValue }),
       });
       const result = await res.json().catch(() => null);
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        throw new Error('Session expired — sign in to manage feeds.');
+      }
       if (!res.ok) {
         throw new Error(result?.error || 'Failed to update category');
       }
+      clearSessionExpired();
+      sessionExpired = false;
       mutationId = beginLocalFeedMutation({
         type: 'update_feed',
         feedId,
@@ -1506,6 +1555,18 @@
 </datalist>
 
 <div class="mx-auto max-w-7xl">
+  {#if sessionExpired}
+    <div
+      data-feed-signin-notice
+      role="alert"
+      class="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-warning-400/35 bg-warning-500/10 px-4 py-3 text-sm text-warning-100"
+    >
+      <span>Session expired — sign in to manage your feeds.</span>
+      <a href={signInHref} class="btn btn-sm preset-filled-primary-500">
+        Sign in
+      </a>
+    </div>
+  {/if}
   <div
     class="mb-6 flex flex-col gap-5 md:flex-row md:items-end md:justify-between"
   >

@@ -1,6 +1,10 @@
 import { tick } from 'svelte';
 import { addToast, type ToastAction } from '#lib/stores/toast.svelte.ts';
-import { redirectToLoginOnUnauthorized } from '#lib/client/auth.ts';
+import {
+  clearSessionExpired,
+  markSessionExpired,
+  redirectToLoginOnUnauthorized,
+} from '#lib/client/auth.ts';
 import { fetchWithCsrf } from '#lib/client/csrf.ts';
 import {
   reconcileCachedFeed,
@@ -369,13 +373,17 @@ export async function syncFeeds(options: { silent?: boolean } = {}) {
         body: JSON.stringify({ force: !silent }),
       });
       if (res.status === 401) {
+        markSessionExpired();
         if (!silent) {
           await redirectToLoginOnUnauthorized();
         }
         return false;
       }
-      if (res.ok && !silent) {
-        addToast('Syncing feeds in background', 'success');
+      if (res.ok) {
+        clearSessionExpired();
+        if (!silent) {
+          addToast('Syncing feeds in background', 'success');
+        }
       }
       return res.ok;
     } catch {
@@ -646,10 +654,14 @@ export async function syncFeed(
     });
     if (signal?.aborted) return 'canceled';
     if (res.status === 401) {
+      markSessionExpired();
       if (!silent) {
         await redirectToLoginOnUnauthorized();
       }
       return false;
+    }
+    if (res.ok) {
+      clearSessionExpired();
     }
     if (!res.ok) {
       const errBody = (await res.json().catch(() => null)) as {
@@ -788,10 +800,14 @@ export async function syncFeed(
         );
         if (signal?.aborted) return 'canceled';
         if (poll.status === 401) {
+          markSessionExpired();
           if (!silent) {
             await redirectToLoginOnUnauthorized();
           }
           return false;
+        }
+        if (poll.ok) {
+          clearSessionExpired();
         }
         if (poll.status === 404) {
           if (!silent) addToast('Feed sync canceled', 'info');

@@ -318,8 +318,11 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
     const focusTrapModuleUrl = pathToFileURL(
       path.join(repoRoot, 'src/lib/utils/focus-trap.ts'),
     ).href;
-    const redirectBannerModuleUrl = pathToFileURL(
-      path.join(repoRoot, 'src/lib/redirect-banner.ts'),
+    const sessionAuthModuleUrl = pathToFileURL(
+      path.join(repoRoot, 'src/lib/client/session-auth.ts'),
+    ).href;
+    const redirectModuleUrl = pathToFileURL(
+      path.join(repoRoot, 'src/lib/redirect.ts'),
     ).href;
 
     svelteClient = (await import(svelteClientUrl)) as typeof import('svelte');
@@ -429,6 +432,14 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
         .replace(
           /from\s+['"]#lib\/client\/csrf\.ts['"]/g,
           `from ${JSON.stringify(stubsUrl)}`,
+        )
+        .replace(
+          /from\s+['"]#lib\/client\/session-auth\.ts['"]/g,
+          `from ${JSON.stringify(sessionAuthModuleUrl)}`,
+        )
+        .replace(
+          /from\s+['"]#lib\/redirect\.ts['"]/g,
+          `from ${JSON.stringify(redirectModuleUrl)}`,
         )
         .replace(
           /from\s+['"]#lib\/feeds\.ts['"]/g,

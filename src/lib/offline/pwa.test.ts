@@ -2304,8 +2304,11 @@ describe('offline PWA contract', () => {
         },
       ]);
       expect(env.document.getElementById('status')?.textContent).toBe(
-        'Some offline actions need attention. Reload online to review.',
+        'Session expired — queued actions need sign-in to sync. Sign in when online to continue.',
       );
+      expect(
+        env.document.querySelector('#status a')?.getAttribute('href'),
+      ).toBe('/login?returnTo=%2F');
 
       // Queuing a third action while 401-blocked does not bypass head-of-line fifo-1
       (

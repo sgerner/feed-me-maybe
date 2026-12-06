@@ -84,7 +84,13 @@
     getReaderHighlightTermsFromOrigin,
   } from '#lib/utils/search-highlights.ts';
   import { addToast } from '#lib/stores/toast.svelte.ts';
-  import { isUnauthorizedError } from '#lib/client/auth.ts';
+  import {
+    buildSignInHref,
+    clearSessionExpired,
+    isUnauthorizedError,
+    markSessionExpired,
+    subscribeSessionAuth,
+  } from '#lib/client/auth.ts';
   import { openUrlInBackgroundTab } from '#lib/client/article-card.ts';
   import { shouldRecordArticleOpen } from '#lib/client/open-article.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
@@ -125,7 +131,9 @@
     cacheArticles,
     enqueueOfflineMutation,
     getCachedArticles,
+    getOfflineMutations,
     OFFLINE_ARTICLES_CHANGED_EVENT,
+    OFFLINE_OUTBOX_CHANGE_EVENT,
     type OfflineArticle,
   } from '#lib/offline/index.ts';
   import {
@@ -339,6 +347,10 @@
   );
   let fetchingContent = $state(false);
   let fetchContentError = $state('');
+  let fetchContentUnauthorized = $state(false);
+  const readerSignInHref = $derived(
+    buildSignInHref(page.url.pathname, page.url.search, page.url.hash),
+  );
   let fullTextConfirmed = $state(
     untrack(() => article.body_origin === 'crawled'),
   );
@@ -914,9 +926,13 @@
           signal: AbortSignal.timeout(12_000),
         });
         if (!response.ok) {
+          if (response.status === 401) {
+            markSessionExpired();
+          }
           failedPrefetchKey = attemptKey;
           return;
         }
+        clearSessionExpired();
         const payload: unknown = await response.json();
         if (
           !readerQueue ||
@@ -1214,6 +1230,82 @@
     }
   });
 
+  function enableCurrentArticleSkipOpen(): void {
+    if (typeof window === 'undefined') return;
+    try {
+      const current = new URL(window.location.href);
+      if (!/^\/articles\/[^/]+$/.test(current.pathname)) return;
+      if (current.searchParams.get('skipOpen') === '1') return;
+      current.searchParams.set('skipOpen', '1');
+      window.history?.replaceState?.(
+        window.history.state,
+        '',
+        `${current.pathname}${current.search}${current.hash}`,
+      );
+    } catch {
+      // Ignore restricted history environments.
+    }
+  }
+
+  async function reconcilePendingOutboxReaderState(
+    targetId: string,
+  ): Promise<void> {
+    if (typeof window === 'undefined') return;
+    const scope = offlineScope();
+    const mutations = await getOfflineMutations(scope).catch(() => []);
+    if (isReaderDestroyed || article.id !== targetId) return;
+    if (pendingActionsByArticle[targetId]) return;
+    const relevant = mutations.filter(
+      (mutation) =>
+        mutation.articleId === targetId &&
+        mutation.type !== 'open' &&
+        (mutation.state === 'pending' ||
+          mutation.state === 'processing' ||
+          mutation.state === 'blocked'),
+    );
+    if (relevant.length === 0) return;
+
+    let projected = captureArticleSnapshot({
+      read: Boolean(article.read),
+      saved: Boolean(article.saved),
+      hidden: Boolean(article.hidden),
+      hideReason: deriveInitialReaderHideReason(article),
+      thumbsUp: Boolean(article.thumbs_up),
+      boosted: Boolean(article.boosted),
+      thumbsDown: Boolean(article.thumbs_down || article.rejected),
+      rejected: Boolean(article.rejected || article.thumbs_down),
+      readAt: article.read_at ?? null,
+      explicitlyHidden: Boolean(article.explicitly_hidden),
+    });
+    for (const mutation of relevant) {
+      projected = applyMutationToArticle(projected, mutation.type, {
+        hideOnOpen: mutation.hideOnOpen,
+      });
+    }
+    if (isReaderDestroyed || article.id !== targetId) return;
+    if (pendingActionsByArticle[targetId]) return;
+    liked = Boolean(projected.thumbs_up);
+    boosted = Boolean(projected.boosted);
+    disliked = Boolean(projected.thumbs_down || projected.rejected);
+    saved = Boolean(projected.saved);
+    hidden = Boolean(projected.hidden);
+    const projectedHideReason = projected.hide_reason ?? null;
+    explicitlyHidden = Boolean(
+      projected.hidden && projectedHideReason === 'manual_hide',
+    );
+    hideReason = deriveInitialReaderHideReason({
+      hidden: projected.hidden,
+      hide_reason: projectedHideReason,
+      explicitly_hidden: explicitlyHidden,
+      rejected: projected.rejected,
+      thumbs_down: projected.thumbs_down,
+    });
+    read = Boolean(projected.read);
+    if (!read || !hidden) {
+      enableCurrentArticleSkipOpen();
+    }
+  }
+
   $effect(() => {
     const nextArticleId = article.id;
     const isSwitchingArticle = activeArticleId !== nextArticleId;
@@ -1229,6 +1321,7 @@
       explicitlyHidden = Boolean(article.explicitly_hidden);
       hideReason = deriveInitialReaderHideReason(article);
       read = !!article.read;
+      void reconcilePendingOutboxReaderState(nextArticleId);
     }
     if (
       pageData.markedReadOnOpen &&
@@ -1255,6 +1348,7 @@
       crawlStatus = pageData.crawlStatus ?? 'idle';
       fetchingContent = false;
       fetchContentError = '';
+      fetchContentUnauthorized = false;
       fullTextConfirmed = article.body_origin === 'crawled';
       showSummaryInstead = false;
       heroImageBroken = false;
@@ -1643,7 +1737,12 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ ids: [article.id] }),
         });
+        if (res.status === 401) {
+          markSessionExpired();
+          return;
+        }
         if (res.ok) {
+          clearSessionExpired();
           const payload = (await res.json()) as {
             articles?: Array<{
               id?: string;
@@ -1754,7 +1853,12 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ids: [currentId] }),
       });
+      if (res.status === 401) {
+        markSessionExpired();
+        return;
+      }
       if (!res.ok || article.id !== currentId) return;
+      clearSessionExpired();
       const payload = (await res.json()) as {
         articles?: Array<{
           id?: string;
@@ -1802,6 +1906,40 @@
 
   onMount(() => {
     isReaderDestroyed = false;
+    const unsubscribeSessionAuth = subscribeSessionAuth((expired) => {
+      if (!expired && fetchContentUnauthorized) {
+        fetchContentUnauthorized = false;
+        fetchContentError = '';
+      }
+    });
+    const handleOutboxChange = () => {
+      void reconcilePendingOutboxReaderState(article.id);
+    };
+    const handleOfflineArticleUpdated = (event: Event) => {
+      const updated = (event as CustomEvent<OfflineArticle | undefined>).detail;
+      if (!updated || updated.id !== article.id) return;
+      if (pendingActionsByArticle[article.id]) return;
+      liked = Boolean(updated.thumbs_up);
+      boosted = Boolean(updated.boosted);
+      disliked = Boolean(updated.thumbs_down || updated.rejected);
+      saved = Boolean(updated.saved);
+      hidden = Boolean(updated.hidden);
+      const updatedHideReason = updated.hide_reason ?? null;
+      explicitlyHidden = Boolean(
+        updated.hidden && updatedHideReason === 'manual_hide',
+      );
+      hideReason = deriveInitialReaderHideReason({
+        hidden: updated.hidden,
+        hide_reason: updatedHideReason,
+        explicitly_hidden: explicitlyHidden,
+        rejected: updated.rejected,
+        thumbs_down: updated.thumbs_down,
+      });
+      read = Boolean(updated.read);
+      if (!read || !hidden) {
+        enableCurrentArticleSkipOpen();
+      }
+    };
     try {
       referrerStream = extractSameOriginReferrer(
         document.referrer,
@@ -1904,6 +2042,11 @@
       onOfflineArticleUpdated,
     );
     window.addEventListener('feed-me-maybe:sse-reconnected', onSseReconnected);
+    window.addEventListener(OFFLINE_OUTBOX_CHANGE_EVENT, handleOutboxChange);
+    window.addEventListener(
+      'feed-me-maybe:offline-article-updated',
+      handleOfflineArticleUpdated,
+    );
     const unregisterShortcuts = shortcutShell?.registerViewHandler({
       onCloseMenu: (menu) => {
         readerMoreOpen = false;
@@ -1935,6 +2078,7 @@
 
     return () => {
       isReaderDestroyed = true;
+      unsubscribeSessionAuth();
       unregisterShortcuts?.();
       clearIframeLoadTimer();
       mainScrollEl?.removeEventListener('scroll', scrollCoalescer.onScroll);
@@ -1958,6 +2102,14 @@
       window.removeEventListener(
         'feed-me-maybe:sse-reconnected',
         onSseReconnected,
+      );
+      window.removeEventListener(
+        OFFLINE_OUTBOX_CHANGE_EVENT,
+        handleOutboxChange,
+      );
+      window.removeEventListener(
+        'feed-me-maybe:offline-article-updated',
+        handleOfflineArticleUpdated,
       );
       scrollCoalescer.cancel();
       readingProgressCache.flush();
@@ -3805,6 +3957,9 @@
     hidden = optimistic.hidden;
     explicitlyHidden = optimistic.explicitlyHidden;
     hideReason = optimistic.hideReason;
+    if (actualType === 'restore' || actualType === 'unhide') {
+      enableCurrentArticleSkipOpen();
+    }
 
     await trackInFlightTriage(
       (async () => {
@@ -4040,10 +4195,11 @@
     });
   }
 
-  function readerModeHref(modeOption: string) {
+  function readerModeHref(mode: string) {
     return buildReaderArticleHref(article.id, {
-      mode: modeOption,
+      mode,
       from: preservedFrom,
+      skipOpen: true,
     });
   }
 
@@ -4158,6 +4314,9 @@
     read = nextRead;
     hidden = nextHidden;
     hideReason = nextHideReason;
+    if (!nextRead) {
+      enableCurrentArticleSkipOpen();
+    }
     const activeStreamOrigin =
       validatedFrom ?? validateStreamOrigin(readerQueue?.source) ?? returnPath;
     const readDismissalChange = getQueueDismissalChange(
@@ -4343,6 +4502,7 @@
     loadFullTextController = controller;
     fetchingContent = true;
     fetchContentError = '';
+    fetchContentUnauthorized = false;
     try {
       const response = await fetchWithCsrf(
         `/api/articles/${encodeURIComponent(requestedId)}/content`,
@@ -4357,6 +4517,13 @@
           signal: controller.signal,
         },
       );
+      if (response.status === 401) {
+        markSessionExpired();
+        if (controller.signal.aborted || article.id !== requestedId) return;
+        fetchContentUnauthorized = true;
+        fetchContentError = 'Session expired — sign in to fetch full text.';
+        return;
+      }
       const result = (await response.json()) as {
         content?: string;
         ai_summary?: string | null;
@@ -4371,6 +4538,7 @@
           (result.alreadyFullText ||
             result.error?.includes('more text than is already available'))
         ) {
+          clearSessionExpired();
           fullTextConfirmed = true;
           crawlStatus = 'idle';
           fetchContentError = '';
@@ -4379,6 +4547,7 @@
           throw new Error(result.error);
         }
       } else if (result.content) {
+        clearSessionExpired();
         fetchedContent = result.content;
         if ('ai_summary' in result) {
           fetchedAiSummary = result.ai_summary ?? null;
@@ -4787,9 +4956,21 @@
           </p>
         {/if}
         {#if fetchContentError}
-          <p role="alert" class="w-full text-sm text-error-300">
-            {fetchContentError}
-          </p>
+          <div
+            role="alert"
+            class="flex w-full flex-wrap items-center justify-between gap-2 text-sm text-error-300"
+          >
+            <span>{fetchContentError}</span>
+            {#if fetchContentUnauthorized}
+              <a
+                href={readerSignInHref}
+                data-reader-signin
+                class="btn preset-filled-primary-500 text-xs no-underline"
+              >
+                Sign in
+              </a>
+            {/if}
+          </div>
         {/if}
         {#if mode === 'archive' && pageData.archiveFailed}
           <p
