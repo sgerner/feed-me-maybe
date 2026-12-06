@@ -8,11 +8,13 @@
 
   let {
     sort,
+    defaultSort = 'ranked',
     ariaLabel = 'Sort articles',
     replace = false,
     urlSource = 'page',
   }: {
     sort: ArticleSort;
+    defaultSort?: ArticleSort;
     ariaLabel?: string;
     replace?: boolean;
     urlSource?: 'page' | 'window';
@@ -22,7 +24,7 @@
     const baseHref =
       urlSource === 'window' ? window.location.href : pageStore.url.href;
     const next = new URL(baseHref);
-    if (nextSort === 'ranked') {
+    if (nextSort === defaultSort) {
       next.searchParams.delete('sort');
     } else {
       next.searchParams.set('sort', nextSort);

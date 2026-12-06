@@ -2453,6 +2453,8 @@ describe('stream-aware reader server neighbors', () => {
       collectPlansFor(visSeed, `/feeds/${feedId}?sort=newest`);
       collectPlansFor(visSeed, `/feeds/${feedId}?unread=1&sort=oldest`);
       collectPlansFor(visSeed, '/saved');
+      collectPlansFor(visSeed, '/saved?unread=1');
+      collectPlansFor(visSeed, '/saved?unread=1&sort=oldest');
       collectPlansFor(histSeed, '/history');
       collectPlansFor(recSeed, '/recovery');
       collectPlansFor(recSeed, '/recovery?kind=hidden');
@@ -2729,5 +2731,88 @@ describe('stream-aware reader server neighbors', () => {
 
     const allIncludedNeighbors = getCachedDigestNeighbors('hidden-read-1', 7);
     expect(allIncludedNeighbors.next).toBe('hidden-read-3');
+  });
+
+  it('resolves /saved stream neighbors across unread=1 and ranked, newest, and oldest sorts with anchor recovery', async () => {
+    const { applyArticleState } = await import('#lib/server/article-state.ts');
+    const { resolveStreamNeighbors } =
+      await import('#lib/server/reader-neighbors.ts');
+    const db = testDb.db;
+    const now = Date.now();
+    const feedId = insertTestFeed(db, { id: 'saved-neighbor-feed', now });
+
+    const items = [
+      { id: 'sv-1', savedAt: now - 4_000, read: 0, score: 40 },
+      { id: 'sv-2', savedAt: now - 3_000, read: 1, score: 95 },
+      { id: 'sv-3', savedAt: now - 2_000, read: 0, score: 80 },
+      { id: 'sv-4', savedAt: now - 1_000, read: 0, score: 60 },
+    ] as const;
+
+    for (const item of items) {
+      insertTestArticle(db, {
+        id: item.id,
+        feedId,
+        saved: 1,
+        read: item.read,
+        heuristicScore: item.score,
+        publishedAt: now - 10_000,
+        fetchedAt: now - 10_000,
+        now,
+      });
+      db.prepare(
+        'UPDATE articles SET saved_at = ?, combined_score = ? WHERE id = ?',
+      ).run(item.savedAt, item.score, item.id);
+    }
+
+    const seedFor = (id: string) => ({
+      id,
+      feed_id: feedId,
+      published_at: now - 10_000,
+      fetched_at: now - 10_000,
+    });
+
+    // Unread-only newest: [sv-4, sv-3, sv-1] (sv-2 is read)
+    expect(
+      resolveStreamNeighbors(db, seedFor('sv-3'), '/saved?unread=1').neighbors,
+    ).toEqual({
+      previous: 'sv-4',
+      next: 'sv-1',
+    });
+
+    // Unread-only oldest: [sv-1, sv-3, sv-4]
+    expect(
+      resolveStreamNeighbors(db, seedFor('sv-3'), '/saved?unread=1&sort=oldest')
+        .neighbors,
+    ).toEqual({
+      previous: 'sv-1',
+      next: 'sv-4',
+    });
+
+    // All ranked: [sv-2 (95), sv-3 (80), sv-4 (60), sv-1 (40)]
+    expect(
+      resolveStreamNeighbors(db, seedFor('sv-3'), '/saved?sort=ranked')
+        .neighbors,
+    ).toEqual({
+      previous: 'sv-2',
+      next: 'sv-4',
+    });
+
+    // Unread ranked: [sv-3 (80), sv-4 (60), sv-1 (40)]
+    expect(
+      resolveStreamNeighbors(db, seedFor('sv-4'), '/saved?unread=1&sort=ranked')
+        .neighbors,
+    ).toEqual({
+      previous: 'sv-3',
+      next: 'sv-1',
+    });
+
+    // Anchor recovery after marking sv-3 read inside /saved?unread=1
+    applyArticleState({ articleIds: ['sv-3'], action: 'read' });
+    expect(
+      resolveStreamNeighbors(db, seedFor('sv-3'), '/saved?unread=1').neighbors,
+    ).toEqual({
+      previous: 'sv-4',
+      next: 'sv-1',
+    });
   });
 });

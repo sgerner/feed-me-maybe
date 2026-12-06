@@ -98,12 +98,16 @@
     filterReaderOutlineHeadings,
     findReaderFragmentTarget,
     getReaderScrollBehavior,
+    hasReachedSavedReadThreshold,
     openClosedDetailsAncestors,
+    READING_CHECKPOINT_DEBOUNCE_MS,
     resolveHeadingElements,
     scrollElementIntoContainer,
     scrollElementTo,
+    shouldShowResumeCheckpointBanner,
     type CachedHeadingEntry,
     type ReaderReturnSpot,
+    type ReadingCheckpointData,
     type ScrollIntoContainerOptions,
   } from '#lib/client/reader-scroll.ts';
   import {
@@ -207,6 +211,7 @@
       archiveFailed?: boolean;
       markedReadOnOpen?: boolean;
       crawlStatus?: ReaderCrawlStatus;
+      readingCheckpoint?: ReadingCheckpointData | null;
     };
   } = $props();
 
@@ -344,6 +349,18 @@
   let programmaticScrollTarget: number | null = null;
   let programmaticScrollTimer: ReturnType<typeof setTimeout> | null = null;
   let anchorReturn = $state<ReaderReturnSpot | null>(null);
+  let resumeCheckpoint = $state<ReadingCheckpointData | null>(null);
+  let checkpointDismissedForId = $state<string | null>(null);
+  let checkpointBannerEl = $state<HTMLDivElement | null>(null);
+  let checkpointSaveTimer: ReturnType<typeof setTimeout> | null = null;
+  let pendingCheckpointPayload: {
+    articleId: string;
+    ratio: number;
+    headingId: string | null;
+    headingText: string | null;
+  } | null = null;
+  let lastSentCheckpointSignature = '';
+  let autoMarkedReadForId = $state<string | null>(null);
 
   function clearProgrammaticScroll(): void {
     programmaticScroll = false;
@@ -616,12 +633,173 @@
     });
   }
 
+  function cancelReadingCheckpoint(): void {
+    pendingCheckpointPayload = null;
+    if (checkpointSaveTimer !== null) {
+      clearTimeout(checkpointSaveTimer);
+      checkpointSaveTimer = null;
+    }
+  }
+
+  function resolveCheckpointHeading(
+    main: HTMLElement | null,
+  ): { id: string; text: string } | null {
+    if (activeHeadingId) {
+      const matched = outlineHeadings.find(
+        (heading) => heading.id === activeHeadingId,
+      );
+      if (matched) {
+        return { id: matched.id, text: matched.text };
+      }
+    }
+    if (cachedHeadingElements.length === 1 && outlineHeadings.length === 1) {
+      const singleEl = cachedHeadingElements[0]?.element;
+      const singleHeading = outlineHeadings[0];
+      if (singleEl && singleHeading) {
+        const mainTop = main?.getBoundingClientRect().top ?? 0;
+        if (singleEl.getBoundingClientRect().top <= mainTop + 96) {
+          return { id: singleHeading.id, text: singleHeading.text };
+        }
+      }
+    }
+    return null;
+  }
+
+  function flushReadingCheckpoint(options: { keepalive?: boolean } = {}): void {
+    const payload = pendingCheckpointPayload;
+    pendingCheckpointPayload = null;
+    if (checkpointSaveTimer !== null) {
+      clearTimeout(checkpointSaveTimer);
+      checkpointSaveTimer = null;
+    }
+    if (!payload) return;
+    if (payload.articleId === article.id && !saved) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return;
+    }
+    const signature = `${payload.articleId}:${payload.ratio.toFixed(3)}:${payload.headingId ?? ''}`;
+    if (signature === lastSentCheckpointSignature) return;
+    lastSentCheckpointSignature = signature;
+    void fetchWithCsrf('/api/interactions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        articleId: payload.articleId,
+        type: 'reading_checkpoint',
+        ratio: payload.ratio,
+        headingId: payload.headingId,
+        headingText: payload.headingText,
+      }),
+      ...(options.keepalive ? { keepalive: true } : {}),
+    }).catch(() => undefined);
+  }
+
+  function scheduleReadingCheckpointSave(
+    targetArticleId: string,
+    ratio: number,
+    main: HTMLElement | null,
+  ): void {
+    const normalizedRatio = Math.max(0, Math.min(1, Number(ratio.toFixed(4))));
+    const heading = resolveCheckpointHeading(main);
+    pendingCheckpointPayload = {
+      articleId: targetArticleId,
+      ratio: normalizedRatio,
+      headingId: heading?.id ?? null,
+      headingText: heading?.text ?? null,
+    };
+    if (checkpointSaveTimer !== null) {
+      clearTimeout(checkpointSaveTimer);
+    }
+    checkpointSaveTimer = setTimeout(() => {
+      checkpointSaveTimer = null;
+      flushReadingCheckpoint();
+    }, READING_CHECKPOINT_DEBOUNCE_MS);
+  }
+
+  function resumeFromCheckpoint(): void {
+    const checkpoint = resumeCheckpoint;
+    if (!checkpoint) return;
+    const focusWasInsideBanner =
+      typeof document !== 'undefined' &&
+      Boolean(
+        document.activeElement &&
+        checkpointBannerEl?.contains(document.activeElement),
+      );
+    const currentArticleId = activeArticleId || article.id;
+    checkpointDismissedForId = currentArticleId;
+    resumeCheckpoint = null;
+
+    const behavior = getReaderScrollBehavior();
+    const scrolledToHeading = Boolean(
+      checkpoint.headingId &&
+      scrollToReaderAnchor(checkpoint.headingId, {
+        behavior,
+        recordReturn: false,
+      }),
+    );
+
+    const main = getMainScrollContainer();
+    if (main) {
+      const max = Math.max(0, main.scrollHeight - main.clientHeight);
+      if (!scrolledToHeading) {
+        const targetTop = Math.max(
+          0,
+          Math.min(max, Math.round(checkpoint.ratio * max)),
+        );
+        beginProgrammaticScroll(behavior, targetTop, main);
+        scrollElementTo(main, targetTop, behavior);
+        if (focusWasInsideBanner) {
+          shortcutShell?.focusMainContent();
+        }
+      }
+      const effectiveTop = scrolledToHeading
+        ? (programmaticScrollTarget ?? main.scrollTop)
+        : Math.max(0, Math.min(max, Math.round(checkpoint.ratio * max)));
+      readingProgressCache.record(currentArticleId, effectiveTop, max);
+      readingProgress =
+        max > 0
+          ? Math.round((effectiveTop / max) * 100)
+          : Math.round(checkpoint.ratio * 100);
+      if (!scrolledToHeading) {
+        syncActiveHeading(main);
+      }
+      if (
+        saved &&
+        !read &&
+        autoMarkedReadForId !== currentArticleId &&
+        !pendingActionsByArticle[currentArticleId] &&
+        hasReachedSavedReadThreshold(effectiveTop, max)
+      ) {
+        autoMarkedReadForId = currentArticleId;
+        void autoMarkSavedArticleRead(currentArticleId);
+      }
+    } else if (focusWasInsideBanner) {
+      shortcutShell?.focusMainContent();
+    }
+  }
+
+  function dismissResumeCheckpoint(): void {
+    if (!resumeCheckpoint) return;
+    const focusWasInsideBanner =
+      typeof document !== 'undefined' &&
+      Boolean(
+        document.activeElement &&
+        checkpointBannerEl?.contains(document.activeElement),
+      );
+    checkpointDismissedForId = activeArticleId || article.id;
+    resumeCheckpoint = null;
+    if (focusWasInsideBanner) {
+      shortcutShell?.focusMainContent();
+    }
+  }
+
   function updateProgress(): void {
     const main = getMainScrollContainer();
     if (!main || restoringScroll) return;
     const currentArticleId = activeArticleId || article.id;
     const max = Math.max(0, main.scrollHeight - main.clientHeight);
     readingProgress = max > 0 ? Math.round((main.scrollTop / max) * 100) : 0;
+    let userScrolled = false;
     if (programmaticScroll) {
       const atTarget =
         programmaticScrollTarget !== null &&
@@ -629,14 +807,39 @@
       if (programmaticScrollMode === 'auto' && !atTarget) {
         clearProgrammaticScroll();
         saveArticleScrollProgress(currentArticleId, main.scrollTop, max);
+        userScrolled = true;
       } else if (atTarget) {
         clearProgrammaticScroll();
       }
     } else {
       saveArticleScrollProgress(currentArticleId, main.scrollTop, max);
+      userScrolled = true;
     }
     bumpOutlineLockSettleTimer();
     syncActiveHeading(main);
+
+    if (userScrolled && anchorReturn === null && isReaderMode && max > 0) {
+      const currentRatio = Math.max(0, Math.min(1, main.scrollTop / max));
+      if (
+        resumeCheckpoint !== null &&
+        currentRatio >= resumeCheckpoint.ratio - 0.02
+      ) {
+        checkpointDismissedForId = currentArticleId;
+        resumeCheckpoint = null;
+      }
+      if (saved) {
+        scheduleReadingCheckpointSave(currentArticleId, currentRatio, main);
+        if (
+          !read &&
+          autoMarkedReadForId !== currentArticleId &&
+          !pendingActionsByArticle[currentArticleId] &&
+          hasReachedSavedReadThreshold(main.scrollTop, max)
+        ) {
+          autoMarkedReadForId = currentArticleId;
+          void autoMarkSavedArticleRead(currentArticleId);
+        }
+      }
+    }
   }
 
   const scrollCoalescer = createScrollFrameCoalescer(updateProgress, {
@@ -646,6 +849,7 @@
   beforeNavigate(() => {
     scrollCoalescer.cancel();
     readingProgressCache.flush();
+    flushReadingCheckpoint({ keepalive: true });
   });
 
   async function restoreArticleScrollProgress(
@@ -697,6 +901,20 @@
     );
     if (!scrolledToHash) {
       const savedProgress = readingProgressCache.get(targetArticleId);
+      const serverCheckpoint =
+        article.id === targetArticleId
+          ? (pageData.readingCheckpoint ?? null)
+          : null;
+      if (
+        saved &&
+        isReaderMode &&
+        checkpointDismissedForId !== targetArticleId &&
+        shouldShowResumeCheckpointBanner(serverCheckpoint, savedProgress)
+      ) {
+        resumeCheckpoint = serverCheckpoint;
+      } else {
+        resumeCheckpoint = null;
+      }
       const max = Math.max(0, main.scrollHeight - main.clientHeight);
       let nextTop = 0;
       if (
@@ -711,6 +929,8 @@
       }
       beginProgrammaticScroll('auto', nextTop, main);
       main.scrollTop = nextTop;
+    } else {
+      resumeCheckpoint = null;
     }
     const updatedMax = Math.max(0, main.scrollHeight - main.clientHeight);
     readingProgress =
@@ -880,8 +1100,15 @@
       scrollCoalescer.cancel();
       if (hadPreviousArticle) {
         readingProgressCache.flush();
+        flushReadingCheckpoint({ keepalive: true });
+      } else {
+        cancelReadingCheckpoint();
       }
       activeArticleId = nextArticleId;
+      resumeCheckpoint = null;
+      checkpointDismissedForId = null;
+      lastSentCheckpointSignature = '';
+      autoMarkedReadForId = null;
       readerNavigationSeq += 1;
       failedPrefetchKey = null;
       loadFullTextController?.abort();
@@ -1439,6 +1666,7 @@
     const handlePageHide = () => {
       scrollCoalescer.cancel();
       readingProgressCache.flush();
+      flushReadingCheckpoint({ keepalive: true });
     };
 
     mainScrollEl?.addEventListener('scroll', scrollCoalescer.onScroll, {
@@ -1502,6 +1730,7 @@
       );
       scrollCoalescer.cancel();
       readingProgressCache.flush();
+      flushReadingCheckpoint({ keepalive: true });
       cachedHeadingElements = [];
       mainScrollEl = null;
       clearProgrammaticScroll();
@@ -3318,6 +3547,10 @@
     hidden = optimistic.hidden;
     explicitlyHidden = optimistic.explicitlyHidden;
     hideReason = optimistic.hideReason;
+    if (!optimistic.saved) {
+      cancelReadingCheckpoint();
+      resumeCheckpoint = null;
+    }
 
     const optimisticSnapshot = captureArticleSnapshot({
       read: prevRead,
@@ -3589,7 +3822,7 @@
     const cached = await getCachedArticles(scope).catch(() => []);
     const found = cached.find((entry) => entry.id === id);
     if (!found) return false;
-    const recordOpen = shouldRecordArticleOpen(found);
+    const recordOpen = !found.saved && shouldRecordArticleOpen(found);
     const hideOnOpen =
       page.data.globalSettings?.hideOnOpen !== undefined
         ? Boolean(page.data.globalSettings.hideOnOpen)
@@ -3835,6 +4068,173 @@
               'error',
             );
           }
+        } finally {
+          setArticlePendingAction(targetArticleId, null);
+        }
+      })(),
+    );
+  }
+
+  async function autoMarkSavedArticleRead(
+    targetArticleId: string,
+  ): Promise<void> {
+    if (
+      article.id !== targetArticleId ||
+      !saved ||
+      read ||
+      pendingActionsByArticle[targetArticleId]
+    ) {
+      return;
+    }
+    const prevRead = read;
+    const snapSaved = saved;
+    const snapHidden = hidden;
+    const snapExplicitlyHidden = explicitlyHidden;
+    const snapHideReason = hideReason;
+    const snapLiked = liked;
+    const snapBoosted = boosted;
+    const snapDisliked = disliked;
+    const { action: nextAction, optimistic: nextState } =
+      resolveReaderToggleRead({
+        liked: snapLiked,
+        disliked: snapDisliked,
+        saved: snapSaved,
+        hidden: snapHidden,
+        explicitlyHidden: snapExplicitlyHidden,
+        hideReason: snapHideReason,
+        read: prevRead,
+      });
+    if (nextAction !== 'read') return;
+    const nextRead = nextState.read;
+    const nextHidden = nextState.hidden;
+    const nextHideReason = nextState.hideReason;
+    const previousSnapshot = captureArticleSnapshot({
+      read: prevRead,
+      saved: snapSaved,
+      hidden: snapHidden,
+      hideReason: snapHideReason,
+      thumbsUp: snapLiked,
+      boosted: snapBoosted,
+      thumbsDown: snapDisliked,
+      rejected: snapDisliked,
+      readAt: null,
+      explicitlyHidden: snapExplicitlyHidden,
+    });
+    const wasDismissedBeforeAutoRead =
+      dismissedQueueIds.includes(targetArticleId);
+    setArticlePendingAction(targetArticleId, 'read');
+    read = nextRead;
+    hidden = nextHidden;
+    hideReason = nextHideReason;
+    const activeStreamOrigin =
+      validatedFrom ?? validateStreamOrigin(readerQueue?.source) ?? returnPath;
+    const readDismissalChange = getQueueDismissalChange(
+      activeStreamOrigin,
+      'read',
+    );
+    if (readDismissalChange !== null) {
+      markQueueArticleDismissed(targetArticleId, readDismissalChange);
+    }
+    const optimisticSnapshot = captureArticleSnapshot({
+      read: nextRead,
+      saved: snapSaved,
+      hidden: nextHidden,
+      hideReason: nextHideReason,
+      thumbsUp: snapLiked,
+      boosted: snapBoosted,
+      thumbsDown: snapDisliked,
+      rejected: snapDisliked,
+      readAt: Date.now(),
+      explicitlyHidden: snapExplicitlyHidden,
+    });
+
+    await trackInFlightTriage(
+      (async () => {
+        try {
+          const result = await executeArticleTriage({
+            articleId: targetArticleId,
+            action: 'read',
+            scope: offlineScope(),
+            cacheSnapshot: optimisticSnapshot,
+            silent: true,
+          });
+          if (result.mode === 'online') {
+            const finalRead = result.after ? result.after.read : nextRead;
+            const finalHidden = result.after ? result.after.hidden : nextHidden;
+            const finalExplicitlyHidden = finalHidden
+              ? snapExplicitlyHidden
+              : false;
+            const finalHideReason = finalHidden ? nextHideReason : null;
+            if (article.id === targetArticleId) {
+              read = finalRead;
+              hidden = finalHidden;
+              explicitlyHidden = finalExplicitlyHidden;
+              hideReason = finalHideReason;
+            }
+            await cacheReaderState(
+              {
+                read: finalRead,
+                saved: result.after ? result.after.saved : snapSaved,
+                hidden: finalHidden,
+                hideReason: finalHideReason,
+                thumbsUp: result.after ? result.after.thumbsUp : snapLiked,
+                boosted: result.after?.boosted ?? snapBoosted,
+                thumbsDown: result.after
+                  ? result.after.thumbsDown
+                  : snapDisliked,
+                rejected: result.after ? result.after.thumbsDown : snapDisliked,
+                readAt: finalRead ? Date.now() : null,
+                explicitlyHidden: finalExplicitlyHidden,
+              },
+              targetArticleId,
+              optimisticSnapshot,
+            );
+          } else if (result.mode === 'offline') {
+            await cacheReaderState(
+              {
+                read: nextRead,
+                saved: snapSaved,
+                hidden: nextHidden,
+                hideReason: nextHideReason,
+                thumbsUp: snapLiked,
+                boosted: snapBoosted,
+                thumbsDown: snapDisliked,
+                rejected: snapDisliked,
+                readAt: Date.now(),
+                explicitlyHidden: snapExplicitlyHidden,
+              },
+              targetArticleId,
+              optimisticSnapshot,
+            );
+          }
+        } catch {
+          autoMarkedReadForId = null;
+          if (article.id === targetArticleId) {
+            read = prevRead;
+            hidden = snapHidden;
+            explicitlyHidden = snapExplicitlyHidden;
+            hideReason = snapHideReason;
+          }
+          markQueueArticleDismissed(
+            targetArticleId,
+            wasDismissedBeforeAutoRead,
+          );
+          void cacheReaderState(
+            {
+              read: prevRead,
+              saved: snapSaved,
+              hidden: snapHidden,
+              hideReason: snapHideReason,
+              thumbsUp: snapLiked,
+              boosted: snapBoosted,
+              thumbsDown: snapDisliked,
+              rejected: snapDisliked,
+              readAt: null,
+              explicitlyHidden: snapExplicitlyHidden,
+            },
+            targetArticleId,
+            previousSnapshot,
+          );
         } finally {
           setArticlePendingAction(targetArticleId, null);
         }
@@ -4485,6 +4885,61 @@
             </h1>
           {/key}
         </div>
+
+        {#if resumeCheckpoint}
+          <div
+            bind:this={checkpointBannerEl}
+            data-reading-checkpoint-banner
+            data-no-reader-swipe
+            data-tts-ignore
+            role="region"
+            aria-label="Reading checkpoint"
+            class="mb-6 flex flex-wrap items-center justify-between gap-3 border px-4 py-3 text-sm"
+            style="background: color-mix(in oklch, var(--color-primary-500) 8%, transparent); border-color: color-mix(in oklch, var(--color-primary-400) 24%, transparent); border-radius: 2px;"
+          >
+            <div class="min-w-0 flex-1">
+              <div
+                class="font-semibold"
+                style="color: var(--color-primary-200);"
+              >
+                Resume reading
+              </div>
+              <p
+                class="mt-0.5 truncate text-xs"
+                style="color: var(--color-surface-200);"
+              >
+                {#if resumeCheckpoint.headingText}
+                  Saved at “{resumeCheckpoint.headingText}” ({Math.round(
+                    resumeCheckpoint.ratio * 100,
+                  )}%)
+                {:else}
+                  Saved at {Math.round(resumeCheckpoint.ratio * 100)}% through
+                  article
+                {/if}
+              </p>
+            </div>
+            <div class="flex shrink-0 items-center gap-2">
+              <button
+                type="button"
+                data-resume-reading
+                class="btn btn-sm preset-filled-primary-500"
+                aria-label="Resume reading"
+                onclick={resumeFromCheckpoint}
+              >
+                Resume
+              </button>
+              <button
+                type="button"
+                data-dismiss-reading-checkpoint
+                class="btn btn-sm preset-tonal"
+                aria-label="Dismiss reading checkpoint"
+                onclick={dismissResumeCheckpoint}
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+        {/if}
 
         {#if visibleAiSummary}
           <div

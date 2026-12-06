@@ -1,9 +1,16 @@
 <script lang="ts">
   import { getContext, untrack } from 'svelte';
+  import { goto } from '$app/navigation';
   import { page } from '$app/state';
   import { SvelteSet } from 'svelte/reactivity';
   import ArticleList from '#lib/components/ArticleList.svelte';
+  import ArticleSortPills from '#lib/components/ArticleSortPills.svelte';
+  import FeedToolbar from '#lib/components/FeedToolbar.svelte';
   import StreamHeader from '#lib/components/StreamHeader.svelte';
+  import {
+    parseSavedArticleSort,
+    type ArticleSort,
+  } from '#lib/constants/article-sort.ts';
   import {
     advanceServerStateWatermark,
     cacheArticles,
@@ -35,6 +42,8 @@
       totalArticles: number;
       initialHasMore: boolean;
       nextCursor?: string | null;
+      unreadOnly?: boolean;
+      sort?: ArticleSort;
       snapshotAt: number;
       snapshotRevision?: number;
       serverStateAt?: number | null;
@@ -59,6 +68,39 @@
   let initialReconcileDone = $state(false);
   const reconciledRemovedIds = new SvelteSet<string>();
 
+  let activeUnreadOnly = $state(
+    untrack(() =>
+      data.unreadOnly !== undefined
+        ? Boolean(data.unreadOnly)
+        : page.url.searchParams.get('unread') === '1',
+    ),
+  );
+  let activeSort = $state<ArticleSort>(
+    untrack(() =>
+      data.sort
+        ? parseSavedArticleSort(data.sort)
+        : parseSavedArticleSort(page.url.searchParams.get('sort')),
+    ),
+  );
+
+  const currentUnreadOnly = $derived(activeUnreadOnly);
+  const currentSort = $derived<ArticleSort>(activeSort);
+
+  function setUnreadFilter(nextUnread: boolean): void {
+    const next = new URL(page.url.href);
+    if (nextUnread) {
+      next.searchParams.set('unread', '1');
+    } else {
+      next.searchParams.delete('unread');
+    }
+    next.searchParams.delete('page');
+    const target = `${next.pathname}${next.search}`;
+    const current = `${page.url.pathname}${page.url.search}`;
+    if (target !== current) {
+      void goto(target, { replace: true, reset: false });
+    }
+  }
+
   const isFallbackPageData = $derived(hasSyntheticOfflineFallback(data));
   const isFallbackData = $derived(hasSyntheticOfflineFallback(data, page.data));
   const hasLiveSavedSnapshot = $derived(
@@ -66,7 +108,9 @@
   );
 
   const localOnlySavedCount = $derived(
-    articles.filter((item) => item.local_only).length,
+    articles.filter(
+      (item) => item.local_only && (!currentUnreadOnly || !item.read),
+    ).length,
   );
 
   const savedCount = $derived(
@@ -97,6 +141,12 @@
     const params: Record<string, string> = {
       saved: '1',
     };
+    if (currentUnreadOnly) {
+      params.unread = '1';
+    }
+    if (currentSort !== 'newest') {
+      params.sort = currentSort;
+    }
     if (effectiveSnapshotAt > 0) {
       params.snapshotAt = String(effectiveSnapshotAt);
       if (effectiveSnapshotRevision !== undefined) {
@@ -109,13 +159,51 @@
   // Count refreshes can replace page data while reusing the loaded articles.
   const loadedArticles = $derived<OfflineArticle[]>(data.articles);
   let lastLoadedArticles: OfflineArticle[] | null = null;
+  let lastViewKey = '';
 
   $effect(() => {
-    if (loadedArticles === lastLoadedArticles) return;
+    const urlUnread = page.url.searchParams.get('unread') === '1';
+    const urlSort = parseSavedArticleSort(page.url.searchParams.get('sort'));
+    const incomingUnread = isFallbackPageData
+      ? urlUnread
+      : data.unreadOnly !== undefined
+        ? Boolean(data.unreadOnly)
+        : urlUnread;
+    const incomingSort = isFallbackPageData
+      ? urlSort
+      : data.sort
+        ? parseSavedArticleSort(data.sort)
+        : urlSort;
+    if (isFallbackPageData && (hasLiveSavedSnapshot || articles.length > 0)) {
+      const fallbackSort = data.sort
+        ? parseSavedArticleSort(data.sort)
+        : urlSort;
+      if (fallbackSort !== urlSort) {
+        return;
+      }
+    }
+    const viewKey = `${incomingUnread}:${incomingSort}`;
+    const viewChanged = lastViewKey !== '' && viewKey !== lastViewKey;
+    if (
+      isFallbackPageData &&
+      shouldIgnoreStaleOfflineFallback({
+        isFallback: true,
+        viewChanged,
+        hasLiveSnapshot: hasLiveSavedSnapshot,
+        recoveredCount: articles.length,
+      })
+    ) {
+      return;
+    }
+    lastViewKey = viewKey;
+    activeUnreadOnly = incomingUnread;
+    activeSort = incomingSort;
+    if (loadedArticles === lastLoadedArticles && !viewChanged) return;
     lastLoadedArticles = loadedArticles;
     if (!isFallbackPageData) {
       privateDataCleared = false;
       if (
+        viewChanged ||
         data.snapshotAt !== savedSnapshotAt ||
         data.snapshotRevision !== savedSnapshotRevision
       ) {
@@ -138,19 +226,14 @@
       const current = untrack(() => articles);
       const existingLocal =
         data.page === 1
-          ? current.filter((item) => item.local_only && !serverIds.has(item.id))
+          ? current.filter(
+              (item) =>
+                item.local_only &&
+                !serverIds.has(item.id) &&
+                (!incomingUnread || !item.read),
+            )
           : [];
       articles = [...loadedArticles, ...existingLocal];
-      return;
-    }
-    if (
-      shouldIgnoreStaleOfflineFallback({
-        isFallback: true,
-        viewChanged: false,
-        hasLiveSnapshot: hasLiveSavedSnapshot,
-        recoveredCount: articles.length,
-      })
-    ) {
       return;
     }
     savedSnapshotAt = null;
@@ -216,7 +299,11 @@
       return;
     }
     const isFullSinglePage =
-      activePage === 1 && !activeInitialHasMore && activeTotalPages <= 1;
+      !currentUnreadOnly &&
+      currentSort === 'newest' &&
+      activePage === 1 &&
+      !activeInitialHasMore &&
+      activeTotalPages <= 1;
     if (isFullSinglePage) return;
 
     const scope =
@@ -250,8 +337,14 @@
     const currentTotalPages = activeTotalPages;
     const currentHasMore = activeInitialHasMore;
     const currentTotalArticles = baseSavedCount;
+    const unreadFiltered = currentUnreadOnly;
+    const sortMode = currentSort;
+    const isCanonicalAllNewest = !unreadFiltered && sortMode === 'newest';
     const isFullSinglePage =
-      currentPage === 1 && !currentHasMore && currentTotalPages <= 1;
+      isCanonicalAllNewest &&
+      currentPage === 1 &&
+      !currentHasMore &&
+      currentTotalPages <= 1;
     let cancelled = false;
 
     async function reconcileSavedView() {
@@ -278,7 +371,8 @@
         candidateServerArticles,
         {
           savedOnly: true,
-          includeRetainedSaved: currentPage === 1,
+          unreadOnly: unreadFiltered,
+          includeRetainedSaved: currentPage === 1 && !unreadFiltered,
           isFullSavedSnapshot: isFullSinglePage,
           snapshotAt,
           snapshotRevision,
@@ -336,7 +430,7 @@
     void (async () => {
       try {
         if (navigator.onLine !== false) {
-          if (currentPage === 1) {
+          if (currentPage === 1 && isCanonicalAllNewest) {
             if (hasInFlightOnlineSaves(scope)) {
               await reconcileSavedView();
               await waitForInFlightOnlineSaves(scope);
@@ -352,18 +446,26 @@
               totalArticles: currentTotalArticles,
               hasMore: currentHasMore,
             });
-          } else if (
-            typeof serverStateAt === 'number' &&
-            Number.isFinite(serverStateAt)
-          ) {
-            const prevWatermark = await getServerStateWatermark(scope);
+          } else {
+            if (serverArticles.length > 0 && !isFallbackData) {
+              await cacheArticles(
+                scope,
+                serverArticles.map((article) => ({ ...article, saved: true })),
+              );
+            }
             if (
-              prevWatermark !== null &&
-              Math.floor(serverStateAt) < prevWatermark
+              typeof serverStateAt === 'number' &&
+              Number.isFinite(serverStateAt)
             ) {
-              await refreshOfflineArticleBodies(scope);
-            } else {
-              await advanceServerStateWatermark(scope, serverStateAt);
+              const prevWatermark = await getServerStateWatermark(scope);
+              if (
+                prevWatermark !== null &&
+                Math.floor(serverStateAt) < prevWatermark
+              ) {
+                await refreshOfflineArticleBodies(scope);
+              } else {
+                await advanceServerStateWatermark(scope, serverStateAt);
+              }
             }
           }
         }
@@ -394,26 +496,74 @@
 <div class="mx-auto max-w-7xl">
   <StreamHeader
     title="Saved"
-    subtitle={`${savedCount} saved ${savedCount === 1 ? 'article' : 'articles'}`}
-  />
-  <ArticleList
-    bind:articles
-    initialPage={hasLiveSavedSnapshot ? activePage : data.page}
-    initialHasMore={hasLiveSavedSnapshot
-      ? activeInitialHasMore
-      : data.initialHasMore}
-    initialNextCursor={hasLiveSavedSnapshot
-      ? activeNextCursor
-      : data.nextCursor}
-    totalPages={hasLiveSavedSnapshot ? activeTotalPages : data.totalPages}
-    hasLiveSnapshot={hasLiveSavedSnapshot}
-    isOfflineFallback={isFallbackPageData && !hasLiveSavedSnapshot}
-    showInfiniteScroll={true}
-    onSnapshotCountDelta={applySnapshotCountDelta}
-    {loadMoreSearchParams}
-    savedOnly
-    emptyTitle="No saved articles"
-    emptyMessage="Save an article to read it later."
-    emptyCtaHref={null}
-  />
+    subtitle={currentUnreadOnly
+      ? `${savedCount} unread saved ${savedCount === 1 ? 'article' : 'articles'}`
+      : `${savedCount} saved ${savedCount === 1 ? 'article' : 'articles'}`}
+  >
+    {#snippet actions()}
+      <a href="/search?q=is%3Asaved" class="btn preset-tonal no-underline">
+        Search saved
+      </a>
+    {/snippet}
+  </StreamHeader>
+  <FeedToolbar>
+    <div class="feed-sort-tabs" role="group" aria-label="Filter saved articles">
+      <button
+        type="button"
+        class="feed-sort-tab"
+        class:feed-sort-tab-active={!currentUnreadOnly}
+        aria-pressed={!currentUnreadOnly}
+        onclick={() => setUnreadFilter(false)}
+      >
+        All
+      </button>
+      <button
+        type="button"
+        class="feed-sort-tab"
+        class:feed-sort-tab-active={currentUnreadOnly}
+        aria-pressed={currentUnreadOnly}
+        onclick={() => setUnreadFilter(true)}
+      >
+        Unread
+      </button>
+    </div>
+    {#snippet actions()}
+      <ArticleSortPills
+        sort={currentSort}
+        defaultSort="newest"
+        ariaLabel="Sort saved articles"
+        replace
+      />
+    {/snippet}
+  </FeedToolbar>
+  {#key `${currentUnreadOnly}:${currentSort}`}
+    <ArticleList
+      bind:articles
+      initialPage={hasLiveSavedSnapshot ? activePage : data.page}
+      initialHasMore={hasLiveSavedSnapshot
+        ? activeInitialHasMore
+        : data.initialHasMore}
+      initialNextCursor={hasLiveSavedSnapshot
+        ? activeNextCursor
+        : data.nextCursor}
+      totalPages={hasLiveSavedSnapshot ? activeTotalPages : data.totalPages}
+      hasLiveSnapshot={hasLiveSavedSnapshot}
+      isOfflineFallback={isFallbackPageData && !hasLiveSavedSnapshot}
+      showInfiniteScroll={true}
+      onSnapshotCountDelta={applySnapshotCountDelta}
+      {loadMoreSearchParams}
+      savedOnly
+      unreadOnly={currentUnreadOnly}
+      matchesArticleFilter={currentUnreadOnly
+        ? (item) => Boolean(item.saved) && !item.read
+        : undefined}
+      emptyTitle={currentUnreadOnly
+        ? 'No unread saved articles'
+        : 'No saved articles'}
+      emptyMessage={currentUnreadOnly
+        ? 'All saved bookmarks have been read.'
+        : 'Save an article to read it later.'}
+      emptyCtaHref={null}
+    />
+  {/key}
 </div>

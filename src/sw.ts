@@ -82,7 +82,13 @@ export function buildOfflineSvelteKitDataResponse(
   const category = url.searchParams.get('category')?.trim() || '';
   const rawSort = url.searchParams.get('sort');
   const sort =
-    rawSort === 'newest' || rawSort === 'oldest' ? rawSort : 'ranked';
+    routePath === '/saved'
+      ? rawSort === 'ranked' || rawSort === 'oldest'
+        ? rawSort
+        : 'newest'
+      : rawSort === 'newest' || rawSort === 'oldest'
+        ? rawSort
+        : 'ranked';
   const invalidated = url.searchParams.get('x-sveltekit-invalidated') || '';
   const resolvedScope = options.scope || options.userId || 'admin';
   const layoutSummary = options.layoutSummary;

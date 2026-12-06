@@ -512,14 +512,22 @@ export async function executeArticleTriage(options: {
   visibleArticleIds?: string[];
   cacheSnapshot?: OfflineArticle;
   onUndo?: () => void | Promise<void>;
+  silent?: boolean;
 }): Promise<{
   mode: 'offline' | 'online';
   operationId?: string;
   changed?: boolean;
   after?: ArticleStatePayload;
 }> {
-  const { articleId, action, scope, visibleArticleIds, cacheSnapshot, onUndo } =
-    options;
+  const {
+    articleId,
+    action,
+    scope,
+    visibleArticleIds,
+    cacheSnapshot,
+    onUndo,
+    silent = false,
+  } = options;
   const offlineType = toOfflineMutationType(action);
   const sendVisibility =
     visibleArticleIds?.length &&
@@ -541,7 +549,9 @@ export async function executeArticleTriage(options: {
         : {}),
       ...(sendVisibility ? { visibleArticleIds } : {}),
     });
-    addToast('Action queued — will sync when you’re online', 'info');
+    if (!silent) {
+      addToast('Action queued — will sync when you’re online', 'info');
+    }
     return { mode: 'offline' };
   }
 
@@ -764,86 +774,88 @@ export async function executeArticleTriage(options: {
   invalidateReaderCounts();
 
   const label = triageActionLabel(action);
-  if (changed && onUndo) {
-    addToast(label, 'success', 3000, {
-      label: 'Undo',
-      run: async () => {
-        try {
-          const undoRes = await fetchWithCsrf('/api/article-state/undo', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ operationId: result.operationId }),
-          });
-          if (undoRes.status === 401) {
-            await redirectToLoginOnUnauthorized();
-            return;
-          }
-          if (!undoRes.ok) throw new Error('Undo failed');
-          const outcome = (await undoRes.json()) as {
-            restoredArticleIds: string[];
-            conflicts?: string[];
-            serverRevision?: number;
-          };
-          if (
-            outcome.conflicts?.length ||
-            !outcome.restoredArticleIds.includes(articleId)
-          ) {
-            addToast('Article changed since this action', 'warning');
-            return;
-          }
-          if (action === 'save') {
-            clearSettledOnlineSave(scope, articleId);
-            await applyMutationToCachedArticle(
-              scope,
-              articleId,
-              'unsave',
-            ).catch(() => undefined);
-          } else if (action === 'unsave') {
-            recordSettledOnlineSave(scope, articleId, outcome.serverRevision);
-            if (cacheSnapshot) {
-              await cacheArticles(scope, [
-                { ...cacheSnapshot, saved: true },
-              ]).catch(() => undefined);
-            } else {
+  if (!silent) {
+    if (changed && onUndo) {
+      addToast(label, 'success', 3000, {
+        label: 'Undo',
+        run: async () => {
+          try {
+            const undoRes = await fetchWithCsrf('/api/article-state/undo', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ operationId: result.operationId }),
+            });
+            if (undoRes.status === 401) {
+              await redirectToLoginOnUnauthorized();
+              return;
+            }
+            if (!undoRes.ok) throw new Error('Undo failed');
+            const outcome = (await undoRes.json()) as {
+              restoredArticleIds: string[];
+              conflicts?: string[];
+              serverRevision?: number;
+            };
+            if (
+              outcome.conflicts?.length ||
+              !outcome.restoredArticleIds.includes(articleId)
+            ) {
+              addToast('Article changed since this action', 'warning');
+              return;
+            }
+            if (action === 'save') {
+              clearSettledOnlineSave(scope, articleId);
               await applyMutationToCachedArticle(
                 scope,
                 articleId,
-                'save',
+                'unsave',
               ).catch(() => undefined);
+            } else if (action === 'unsave') {
+              recordSettledOnlineSave(scope, articleId, outcome.serverRevision);
+              if (cacheSnapshot) {
+                await cacheArticles(scope, [
+                  { ...cacheSnapshot, saved: true },
+                ]).catch(() => undefined);
+              } else {
+                await applyMutationToCachedArticle(
+                  scope,
+                  articleId,
+                  'save',
+                ).catch(() => undefined);
+              }
+            } else {
+              const inverseMutation: OfflineMutationType | null =
+                action === 'read'
+                  ? 'unread'
+                  : action === 'unread'
+                    ? 'read'
+                    : action === 'hide' || action === 'thumbs_down'
+                      ? 'restore'
+                      : action === 'restore' || action === 'unhide'
+                        ? 'hide'
+                        : action === 'thumbs_up' || action === 'boost'
+                          ? 'unthumbs_up'
+                          : action === 'unthumbs_up'
+                            ? 'thumbs_up'
+                            : null;
+              if (inverseMutation) {
+                void applyMutationToCachedArticle(
+                  scope,
+                  articleId,
+                  inverseMutation,
+                ).catch(() => undefined);
+              }
             }
-          } else {
-            const inverseMutation: OfflineMutationType | null =
-              action === 'read'
-                ? 'unread'
-                : action === 'unread'
-                  ? 'read'
-                  : action === 'hide' || action === 'thumbs_down'
-                    ? 'restore'
-                    : action === 'restore' || action === 'unhide'
-                      ? 'hide'
-                      : action === 'thumbs_up' || action === 'boost'
-                        ? 'unthumbs_up'
-                        : action === 'unthumbs_up'
-                          ? 'thumbs_up'
-                          : null;
-            if (inverseMutation) {
-              void applyMutationToCachedArticle(
-                scope,
-                articleId,
-                inverseMutation,
-              ).catch(() => undefined);
-            }
+            await onUndo();
+            invalidateReaderCounts();
+            addToast('Action undone', 'success');
+          } catch {
+            addToast('Could not undo this action', 'error');
           }
-          await onUndo();
-          invalidateReaderCounts();
-          addToast('Action undone', 'success');
-        } catch {
-          addToast('Could not undo this action', 'error');
-        }
-      },
-    });
-  } else {
-    addToast(label, 'success');
+        },
+      });
+    } else {
+      addToast(label, 'success');
+    }
   }
 
   if (

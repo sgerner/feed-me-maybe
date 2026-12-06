@@ -354,13 +354,16 @@
           pageStore.url.searchParams.get('category')?.trim() ||
           '',
   );
+  const effectiveOfflineUnreadOnly = $derived(
+    isUnreadOnlyView ||
+      Boolean(savedOnly && (unreadOnly || loadMoreSearchParams.unread === '1')),
+  );
   const sortOrder = $derived.by((): OfflineArticleSort => {
-    if (savedOnly) return 'ranked';
     const raw =
       loadMoreSearchParams.sort ||
       (typeof pageStore.data.sort === 'string' ? pageStore.data.sort : '') ||
       pageStore.url.searchParams.get('sort') ||
-      'ranked';
+      (savedOnly ? 'newest' : 'ranked');
     return raw === 'newest' || raw === 'oldest' ? raw : 'ranked';
   });
   const feedCategoryById = $derived.by(() => {
@@ -1892,11 +1895,11 @@
             limit: 150,
             savedOnly,
             visibleOnly: !savedOnly && feedbackMode !== 'boost',
-            unreadOnly: isUnreadOnlyView,
+            unreadOnly: effectiveOfflineUnreadOnly,
             feedId,
             category: savedOnly ? '' : categoryFilter,
             feedCategoryById,
-            sort: savedOnly ? 'ranked' : sortOrder,
+            sort: sortOrder,
           });
       if (liveUpdatesDisposed || suppressStorageWrites) return false;
       if (options.replace) {
@@ -1931,7 +1934,7 @@
           return false;
         }
         if (feedId && article.feed_id !== feedId) return false;
-        if (isUnreadOnlyView && article.read === true) return false;
+        if (effectiveOfflineUnreadOnly && article.read === true) return false;
         seen.add(article.id);
         return true;
       });
@@ -2044,7 +2047,7 @@
             appendedArticles.map(toOfflineArticle),
             {
               savedOnly,
-              unreadOnly: isUnreadOnlyView,
+              unreadOnly: effectiveOfflineUnreadOnly,
               visibleOnly: visibilityFilter === 'visible',
               ...(visibilityFilter ? { visibility: visibilityFilter } : {}),
             },

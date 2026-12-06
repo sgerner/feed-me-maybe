@@ -597,7 +597,9 @@ export function isArticleDismissedFromStream(
   const { pathname, searchParams } = parsed;
 
   if (pathname === '/saved') {
-    return !state.saved;
+    if (!state.saved) return true;
+    if (searchParams.get('unread') === '1' && state.read) return true;
+    return false;
   }
 
   if (pathname === '/history') {
@@ -879,6 +881,11 @@ export function getQueueDismissalChange(
 
   if (pathname === '/saved') {
     if (action === 'unsave') return true;
+    if (url.searchParams.get('unread') === '1') {
+      if (action === 'read' || action === 'open') return true;
+      if (action === 'unread') return false;
+      return null;
+    }
     if (action === 'save') return false;
     return null;
   }

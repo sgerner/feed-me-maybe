@@ -40,6 +40,7 @@ import {
   hasExplicitHide,
 } from '#lib/server/preferences.ts';
 import { applyArticleState } from '#lib/server/article-state.ts';
+import { getReadingCheckpoint } from '#lib/server/interactions.ts';
 import { fetchArchivedArticle, isGarbageContent } from '#lib/server/archive.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
@@ -389,6 +390,7 @@ export const load: PageServerLoad = async ({
       );
 
   const wasOpenable =
+    !article.saved &&
     !article.read &&
     !article.hidden &&
     !article.rejected &&
@@ -578,6 +580,10 @@ export const load: PageServerLoad = async ({
     }
   }
 
+  const readingCheckpoint = article.saved
+    ? getReadingCheckpoint(params.id, db)
+    : null;
+
   return {
     article,
     effectiveMode,
@@ -586,5 +592,6 @@ export const load: PageServerLoad = async ({
     archiveFailed,
     markedReadOnOpen,
     crawlStatus,
+    readingCheckpoint,
   };
 };
