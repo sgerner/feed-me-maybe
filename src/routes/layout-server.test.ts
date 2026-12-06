@@ -87,13 +87,16 @@ describe('+layout.server load feed counts', () => {
       locals: { sessionId: 'sess-1' },
       depends: () => undefined,
     } as unknown as Parameters<typeof load>[0])) as {
-      feeds: Array<{ id: string }>;
+      feeds: Array<{ id: string; enabled: number }>;
       totalFeeds: number;
       pausedFeeds: number;
       feedCategories: string[];
     };
 
-    expect(result.feeds.map((f) => f.id)).toEqual(['f-active']);
+    expect(result.feeds.map((f) => [f.id, f.enabled])).toEqual([
+      ['f-active', 1],
+      ['f-paused', 0],
+    ]);
     expect(result.totalFeeds).toBe(2);
     expect(result.pausedFeeds).toBe(1);
     expect(result.feedCategories).toEqual(['Releases', 'Tech']);
@@ -253,5 +256,134 @@ describe('+layout.server load feed counts', () => {
       ['s-pinned', true],
       ['s-unpinned', false],
     ]);
+  });
+
+  it('computes unread and read-only counts for unpinned saved searches across /, /inbox, and /search', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, category, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      'f-arch',
+      'https://example.com/arch.xml',
+      'Systems Weekly',
+      'Systems',
+      1,
+      now,
+      now,
+    );
+
+    const insertArticle = db.prepare(
+      `INSERT INTO articles (
+        id, feed_id, guid, url, title, normalized_title, summary, content,
+        published_at, fetched_at, read, saved, hidden, thumbs_down, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?)`,
+    );
+    insertArticle.run(
+      'a-unread-1',
+      'f-arch',
+      'g-1',
+      'https://example.com/a1',
+      'Distributed architecture patterns',
+      'distributed architecture patterns',
+      'Architecture notes',
+      'Architecture body',
+      now,
+      now,
+      0,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'a-unread-2',
+      'f-arch',
+      'g-2',
+      'https://example.com/a2',
+      'Compiler architecture overview',
+      'compiler architecture overview',
+      'Architecture summary',
+      'Architecture details',
+      now,
+      now,
+      0,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'a-read-1',
+      'f-arch',
+      'g-3',
+      'https://example.com/a3',
+      'Archived architecture retrospective',
+      'archived architecture retrospective',
+      'Read architecture post',
+      'Read architecture body',
+      now,
+      now,
+      1,
+      now,
+      now,
+    );
+
+    db.prepare(
+      'INSERT INTO saved_searches (id, name, query, sort, pinned, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?), (?, ?, ?, ?, ?, ?, ?), (?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      's-pinned',
+      'Pinned Systems',
+      'category:"Systems"',
+      'recent',
+      1,
+      now,
+      now,
+      's-unpinned-unread',
+      'Architecture Unread',
+      'architecture',
+      'relevance',
+      0,
+      now,
+      now,
+      's-unpinned-read',
+      'Architecture Read Archive',
+      'architecture is:read',
+      'recent',
+      0,
+      now,
+      now,
+    );
+
+    for (const path of ['/', '/inbox', '/search']) {
+      const result = (await load({
+        locals: { sessionId: 'sess-1' },
+        depends: () => undefined,
+        url: new URL(`http://localhost${path}`),
+      } as unknown as Parameters<typeof load>[0])) as {
+        savedSearches: Array<{
+          id: string;
+          pinned: boolean;
+          unreadCount?: number;
+          totalCount?: number;
+        }>;
+      };
+
+      const unpinnedUnread = result.savedSearches.find(
+        (s) => s.id === 's-unpinned-unread',
+      );
+      const unpinnedRead = result.savedSearches.find(
+        (s) => s.id === 's-unpinned-read',
+      );
+
+      expect(unpinnedUnread).toMatchObject({
+        id: 's-unpinned-unread',
+        pinned: false,
+        unreadCount: 2,
+      });
+      expect(unpinnedRead).toMatchObject({
+        id: 's-unpinned-read',
+        pinned: false,
+        totalCount: 1,
+      });
+    }
   });
 });

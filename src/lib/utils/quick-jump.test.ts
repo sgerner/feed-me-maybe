@@ -82,4 +82,130 @@ describe('quick-jump utilities', () => {
     const viewMatches = filterQuickJumpItems(items, 'briefing');
     expect(viewMatches[0]?.id).toBe('view:digest');
   });
+
+  it('highlights active unread categories first on open and ranks paused categories and paused feeds last', () => {
+    const mixedFeeds = [
+      {
+        id: 'f-paused-archive',
+        title: 'Alpha Paused Archive',
+        category: 'AlphaPaused',
+        enabled: 0,
+        unread_count: 9,
+      },
+      {
+        id: 'f-quiet-tech',
+        title: 'Beta Quiet Blog',
+        category: 'BetaQuiet',
+        enabled: 1,
+        unread_count: 0,
+      },
+      {
+        id: 'f-active-systems',
+        title: 'Systems Weekly',
+        category: 'Systems',
+        enabled: 1,
+        unread_count: 4,
+      },
+    ];
+
+    const items = buildQuickJumpItems({
+      feeds: mixedFeeds,
+      feedCategories: ['AlphaPaused', 'BetaQuiet', 'Systems'],
+      savedSearches: [
+        {
+          id: 's-unpinned-unread',
+          name: 'Unread Compilers',
+          query: 'compilers',
+          sort: 'relevance',
+          unreadCount: 2,
+        },
+        {
+          id: 's-unpinned-read',
+          name: 'Read Compilers',
+          query: 'compilers is:read',
+          sort: 'recent',
+          totalCount: 7,
+        },
+      ],
+      currentUrl: new URL('http://localhost/'),
+    });
+
+    // First highlighted item on open is the active unread category, not AlphaPaused or BetaQuiet
+    expect(items[0]).toMatchObject({
+      id: 'category:Systems',
+      badge: '4 unread',
+      paused: false,
+      href: '/?category=Systems',
+    });
+
+    // Active unread saved search also precedes zero-unread and paused items
+    const systemsIdx = items.findIndex((i) => i.id === 'category:Systems');
+    const unreadSearchIdx = items.findIndex(
+      (i) => i.id === 'search:s-unpinned-unread',
+    );
+    const quietCategoryIdx = items.findIndex(
+      (i) => i.id === 'category:BetaQuiet',
+    );
+    const readSearchIdx = items.findIndex(
+      (i) => i.id === 'search:s-unpinned-read',
+    );
+    const pausedCategoryIdx = items.findIndex(
+      (i) => i.id === 'category:AlphaPaused',
+    );
+    const pausedFeedIdx = items.findIndex(
+      (i) => i.id === 'feed:f-paused-archive',
+    );
+
+    expect(systemsIdx).toBe(0);
+    expect(unreadSearchIdx).toBeGreaterThan(systemsIdx);
+    expect(quietCategoryIdx).toBeGreaterThan(unreadSearchIdx);
+    expect(pausedCategoryIdx).toBeGreaterThan(quietCategoryIdx);
+    expect(pausedCategoryIdx).toBeGreaterThan(readSearchIdx);
+    expect(pausedFeedIdx).toBeGreaterThan(quietCategoryIdx);
+
+    // Paused feed renders with Paused badge and navigates to /feeds/[id]
+    expect(items[pausedFeedIdx]).toMatchObject({
+      id: 'feed:f-paused-archive',
+      label: 'Alpha Paused Archive',
+      badge: 'Paused',
+      paused: true,
+      href: '/feeds/f-paused-archive',
+    });
+
+    // Unpinned saved searches display accurate unread and read badges
+    expect(items[unreadSearchIdx]?.badge).toBe('2 unread');
+    expect(items[readSearchIdx]?.badge).toBe('7 read');
+
+    // Typing the title of a paused feed matches it with Paused badge
+    const pausedMatches = filterQuickJumpItems(items, 'alpha paused archive');
+    expect(pausedMatches[0]).toMatchObject({
+      id: 'feed:f-paused-archive',
+      badge: 'Paused',
+      href: '/feeds/f-paused-archive',
+    });
+  });
+
+  it('never defaults to a paused category when every category contains only paused feeds', () => {
+    const items = buildQuickJumpItems({
+      feeds: [
+        {
+          id: 'f-only-paused',
+          title: 'Dormant Feed',
+          category: 'Archive',
+          enabled: false,
+          unread_count: 3,
+        },
+      ],
+      feedCategories: ['Archive'],
+      savedSearches: [],
+      currentUrl: new URL('http://localhost/'),
+    });
+
+    expect(items[0]?.paused).toBe(false);
+    expect(items[0]?.id).toBe('view:all');
+    expect(items.find((i) => i.id === 'category:Archive')).toMatchObject({
+      paused: true,
+      badge: '0 unread',
+    });
+  });
 });

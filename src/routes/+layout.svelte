@@ -133,6 +133,7 @@
   let isMobileViewport = $state(false);
   let sidebarEl = $state<HTMLElement | null>(null);
   let mainContentEl = $state<HTMLElement | null>(null);
+  let mobileQuickJumpButtonEl = $state<HTMLButtonElement | null>(null);
   let mobileMoreButtonEl = $state<HTMLButtonElement | null>(null);
   let desktopSyncStatusEl = $state<HTMLDivElement | null>(null);
   let mobileSyncStatusEl = $state<HTMLDivElement | null>(null);
@@ -190,6 +191,7 @@
   let cachedPinnedSearches = $state<NonNullable<typeof data.pinnedSearches>>(
     [],
   );
+  let cachedSavedSearches = $state<NonNullable<typeof data.savedSearches>>([]);
 
   $effect(() => {
     if (signedOut && sessionId && sessionId !== signedOutSessionId) {
@@ -210,7 +212,7 @@
     }
   });
 
-  let lastLiveFeeds = $state<NonNullable<typeof data.feeds>>([]);
+  let lastLiveFeeds = $state<NonNullable<CachedLayoutFeedSummary['feeds']>>([]);
   let lastLiveFeedCategories = $state<string[] | undefined>(undefined);
   let lastLivePinnedSearches = $state<NonNullable<typeof data.pinnedSearches>>(
     [],
@@ -230,17 +232,19 @@
   let pendingShellFeedMutations = $state.raw<PendingShellFeedMutation[]>([]);
   let lastServerFeedsRef: unknown = undefined;
 
-  const baseShellFeeds = $derived.by(() => {
-    if (
-      isFallbackLayout &&
-      (!Array.isArray(data.feeds) || data.feeds.length === 0)
-    ) {
-      return lastLiveFeeds.length > 0
-        ? lastLiveFeeds
-        : (cachedLayoutSummary?.feeds ?? []);
-    }
-    return data.feeds || [];
-  });
+  const baseShellFeeds = $derived.by(
+    (): NonNullable<CachedLayoutFeedSummary['feeds']> => {
+      if (
+        isFallbackLayout &&
+        (!Array.isArray(data.feeds) || data.feeds.length === 0)
+      ) {
+        return lastLiveFeeds.length > 0
+          ? lastLiveFeeds
+          : (cachedLayoutSummary?.feeds ?? []);
+      }
+      return data.feeds || [];
+    },
+  );
   const baseShellFeedCategories = $derived.by(() => {
     if (
       isFallbackLayout &&
@@ -250,15 +254,22 @@
     }
     return data.feedCategories;
   });
-  const shellFeeds = $derived.by(() => {
+  function isFeedEnabled(feed: { enabled?: boolean | number | null }): boolean {
+    return feed.enabled === undefined || feed.enabled === null
+      ? true
+      : Boolean(feed.enabled);
+  }
+
+  const quickJumpFeeds = $derived.by(() => {
     let current = baseShellFeeds;
     for (const entry of pendingShellFeedMutations) {
-      current = applyFeedStateMutationToFeeds(current, entry.mutation, {
-        activeOnly: true,
-      });
+      current = applyFeedStateMutationToFeeds(current, entry.mutation);
     }
     return current;
   });
+  const shellFeeds = $derived.by(() =>
+    quickJumpFeeds.filter((feed) => isFeedEnabled(feed)),
+  );
   const shellFeedCategories = $derived.by(() => {
     let current = baseShellFeedCategories;
     for (const entry of pendingShellFeedMutations) {
@@ -282,9 +293,9 @@
           data.totalFeeds ||
             cachedLayoutSummary?.totalFeeds ||
             lastLiveTotalFeeds ||
-            shellFeeds.length,
+            quickJumpFeeds.length,
         )
-      : Number(data.totalFeeds ?? shellFeeds.length),
+      : Number(data.totalFeeds ?? quickJumpFeeds.length),
   );
 
   $effect(() => {
@@ -316,7 +327,7 @@
           return;
         }
       }
-      lastLiveFeeds = shellFeeds;
+      lastLiveFeeds = quickJumpFeeds;
       lastLiveFeedCategories = Array.isArray(shellFeedCategories)
         ? shellFeedCategories
         : undefined;
@@ -324,9 +335,7 @@
       lastLiveSavedSearches = shellSavedSearches;
       lastLiveUserId = String(data.userId || 'admin');
       lastLivePausedFeeds = Number(data.pausedFeeds ?? 0);
-      lastLiveTotalFeeds = Number(
-        data.totalFeeds ?? shellFeeds.length + lastLivePausedFeeds,
-      );
+      lastLiveTotalFeeds = Number(data.totalFeeds ?? quickJumpFeeds.length);
     }
   });
   const sidebarFilteredSources = $derived(
@@ -357,7 +366,7 @@
       .filter((category) => category.length > 0);
   });
   setContext<ShellFeedStateContext>(SHELL_FEED_STATE_CONTEXT_KEY, {
-    getFeeds: () => shellFeeds,
+    getFeeds: () => quickJumpFeeds,
     getFeedCategories: () => modalCategories,
     getSavedSearches: () => shellSavedSearches,
     getUserId: () =>
@@ -373,7 +382,7 @@
     totalFeeds: effectiveTotalFeeds,
     pausedFeeds: effectivePausedFeeds,
     feedCategories: modalCategories,
-    feeds: shellFeeds,
+    feeds: quickJumpFeeds,
   }));
 
   $effect(() => {
@@ -381,17 +390,20 @@
     const scope = userId;
     if (!isFallbackLayout) {
       const summary: CachedLayoutFeedSummary = {
-        totalFeeds: Number(data.totalFeeds ?? (data.feeds?.length || 0)),
+        totalFeeds: Number(data.totalFeeds ?? quickJumpFeeds.length),
         pausedFeeds: Number(data.pausedFeeds ?? 0),
         feedCategories: Array.isArray(data.feedCategories)
           ? data.feedCategories
           : [],
-        feeds: Array.isArray(data.feeds) ? data.feeds : [],
+        feeds: quickJumpFeeds,
         globalSettings: data.globalSettings,
       };
       cachedLayoutSummary = summary;
       cachedPinnedSearches = Array.isArray(data.pinnedSearches)
         ? data.pinnedSearches
+        : [];
+      cachedSavedSearches = Array.isArray(data.savedSearches)
+        ? data.savedSearches
         : [];
       void cacheLayoutFeedSummary(scope, summary).catch(() => undefined);
       return;
@@ -411,6 +423,7 @@
       clearReaderSessionState();
       cachedLayoutSummary = null;
       cachedPinnedSearches = [];
+      cachedSavedSearches = [];
       if (cachedReader?.open) {
         cachedReader.close();
       }
@@ -468,7 +481,6 @@
         lastLiveFeeds = applyFeedStateMutationToFeeds(
           lastLiveFeeds,
           detail.mutation,
-          { activeOnly: true },
         );
         lastLiveFeedCategories = applyFeedStateMutationToCategories(
           lastLiveFeedCategories,
@@ -1223,6 +1235,7 @@
           cachedAvailableArticles = [];
           cachedLayoutSummary = null;
           cachedPinnedSearches = [];
+          cachedSavedSearches = [];
         },
         onAborted: () => {
           if (showAppShell && !stopOfflineSync) {
@@ -1287,6 +1300,7 @@
       cachedAvailableArticles = [];
       cachedLayoutSummary = null;
       cachedPinnedSearches = [];
+      cachedSavedSearches = [];
       showQuickJump = false;
       openCategories = [];
       lastLiveFeeds = [];
@@ -1426,7 +1440,13 @@
   });
 
   function openQuickJumpModal() {
-    if (isMobileViewport && sidebarOpen) closeSidebar(false);
+    if (isMobileViewport && sidebarOpen) {
+      closeSidebar(false);
+      focusFirstAvailable(
+        [mobileQuickJumpButtonEl, mobileMoreButtonEl, () => mainContentEl],
+        { preventScroll: true },
+      );
+    }
     showQuickJump = true;
   }
 
@@ -1574,7 +1594,9 @@
       (!Array.isArray(data.savedSearches) || data.savedSearches.length === 0)
       ? lastLiveSavedSearches.length > 0
         ? lastLiveSavedSearches
-        : basePinnedSearches
+        : cachedSavedSearches.length > 0
+          ? cachedSavedSearches
+          : basePinnedSearches
       : data.savedSearches || basePinnedSearches,
   );
   const shellSavedSearches = $derived.by(() => {
@@ -2171,6 +2193,37 @@
             class="flex shrink-0 flex-col gap-1"
             aria-label="Primary navigation"
           >
+            <button
+              type="button"
+              data-quick-jump-trigger="sidebar"
+              class="nav-item mb-1 w-full cursor-pointer border border-white/10 bg-white/[0.03] text-left"
+              aria-keyshortcuts="Meta+K Control+K"
+              onclick={openQuickJumpModal}
+            >
+              <span class="flex h-5 w-5 shrink-0 items-center justify-center">
+                <svg
+                  xmlns="http://www.w3.org/2000/svg"
+                  width="18"
+                  height="18"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                >
+                  <circle cx="11" cy="11" r="8" /><path d="m21 21-4.3-4.3" />
+                </svg>
+              </span>
+              <span class="min-w-0 flex-1 truncate">Quick jump</span>
+              <kbd
+                aria-hidden="true"
+                class="rounded-xs border border-white/10 bg-white/5 px-1.5 py-0.5 font-mono text-[10px] leading-none text-surface-300"
+              >
+                ⌘K
+              </kbd>
+            </button>
             {#each navItems as item (item.href)}
               <a
                 href={withPreservedArticleSort(item.href, page.url)}
@@ -2759,17 +2812,61 @@
         </div>
       </aside>
 
-      <!-- Main Content -->
-      <main
-        id="main-content"
-        bind:this={mainContentEl}
-        tabindex="-1"
-        class="relative flex-1 overflow-auto focus:outline-none md:p-8"
-        aria-busy={Boolean(navigating.to)}
-        inert={isMobileViewport && sidebarOpen}
-      >
-        {@render children()}
-      </main>
+      <div class="flex min-w-0 flex-1 flex-col overflow-hidden">
+        <header
+          class="flex shrink-0 items-center justify-between gap-2 border-b border-white/5 bg-surface-950/85 px-3 py-1 pt-[max(0.25rem,env(safe-area-inset-top))] backdrop-blur-md md:hidden"
+          inert={isMobileViewport && sidebarOpen}
+        >
+          <a
+            href="/"
+            data-sveltekit-preload-data
+            class="inline-flex min-h-11 min-w-0 items-center gap-2 no-underline"
+          >
+            <BrandMark size={26} class="shrink-0" />
+            <span
+              class="gradient-text truncate text-sm font-bold tracking-tight"
+            >
+              Feed Me <span class="italic">Maybe</span>
+            </span>
+          </a>
+          <button
+            type="button"
+            bind:this={mobileQuickJumpButtonEl}
+            data-quick-jump-trigger="mobile"
+            class="inline-flex min-h-11 min-w-11 shrink-0 cursor-pointer items-center justify-center gap-2 rounded-xs border border-white/10 bg-white/[0.04] px-3 py-2 text-xs font-medium text-surface-200 transition-colors hover:bg-white/[0.08] hover:text-surface-50"
+            aria-keyshortcuts="Meta+K Control+K"
+            onclick={openQuickJumpModal}
+          >
+            <svg
+              xmlns="http://www.w3.org/2000/svg"
+              width="16"
+              height="16"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <circle cx="11" cy="11" r="8" /><path d="m21 21-4.3-4.3" />
+            </svg>
+            <span>Quick jump</span>
+          </button>
+        </header>
+
+        <!-- Main Content -->
+        <main
+          id="main-content"
+          bind:this={mainContentEl}
+          tabindex="-1"
+          class="relative flex-1 overflow-auto focus:outline-none md:p-8"
+          aria-busy={Boolean(navigating.to)}
+          inert={isMobileViewport && sidebarOpen}
+        >
+          {@render children()}
+        </main>
+      </div>
     </div>
 
     {#if offlineState !== 'online'}
@@ -3137,7 +3234,7 @@
     {/if}
     <QuickJumpModal
       bind:open={showQuickJump}
-      feeds={shellFeeds}
+      feeds={quickJumpFeeds}
       feedCategories={modalCategories}
       savedSearches={shellSavedSearches}
       currentUrl={page.url}

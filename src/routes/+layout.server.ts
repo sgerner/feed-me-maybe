@@ -1,6 +1,5 @@
 import { getDb } from '#lib/server/db/index.ts';
 import {
-  listPinnedSavedSearches,
   listSavedSearches,
   type SavedSearch,
 } from '#lib/server/saved-searches.ts';
@@ -26,10 +25,10 @@ export const load: LayoutServerLoad = async ({ locals, depends, url }) => {
     .prepare(
       `
       SELECT f.id, f.title, f.icon_url, f.category,
+             COALESCE(f.enabled, 1) AS enabled,
              COUNT(CASE WHEN a.read = 0 AND a.hidden = 0 AND a.thumbs_down = 0 THEN 1 END) AS unread_count
       FROM feeds f
       LEFT JOIN articles a ON a.feed_id = f.id
-      WHERE f.enabled = 1
       GROUP BY f.id
       ORDER BY f.title ASC
     `,
@@ -39,24 +38,14 @@ export const load: LayoutServerLoad = async ({ locals, depends, url }) => {
     title: string;
     icon_url: string | null;
     category: string | null;
+    enabled: number;
     unread_count: number;
   }>;
   const isSearchRoute =
     url?.pathname === '/search' ||
     Boolean(url?.pathname?.startsWith('/search/'));
   let pinnedSearches: SavedSearch[];
-  let savedSearches: Array<{
-    id: string;
-    name: string;
-    query: string;
-    description?: string | null;
-    sort: 'relevance' | 'recent';
-    pinned: boolean;
-    unreadCount?: number;
-    totalCount?: number;
-    createdAt?: number;
-    updatedAt?: number;
-  }>;
+  let savedSearches: SavedSearch[];
 
   if (locals.savedSearches || isSearchRoute) {
     const fullSaved = (locals.savedSearches ??= listSavedSearches());
@@ -65,42 +54,14 @@ export const load: LayoutServerLoad = async ({ locals, depends, url }) => {
     );
     savedSearches = fullSaved;
   } else {
-    pinnedSearches = locals.pinnedSearches ??= listPinnedSavedSearches();
-    const pinnedById = new Map(pinnedSearches.map((item) => [item.id, item]));
-    const savedSearchRows = db
-      .prepare(
-        `
-        SELECT id, name, query, description, sort, pinned, created_at, updated_at
-        FROM saved_searches
-        ORDER BY pinned DESC, lower(name) ASC, updated_at DESC
-      `,
-      )
-      .all() as Array<{
-      id: string;
-      name: string;
-      query: string;
-      description: string | null;
-      sort: string | null;
-      pinned: number;
-      created_at: number;
-      updated_at: number;
-    }>;
-    savedSearches = savedSearchRows.map((row) => {
-      const pinnedItem = pinnedById.get(row.id);
-      return {
-        id: row.id,
-        name: row.name,
-        query: row.query,
-        description: row.description,
-        sort: (row.sort === 'recent' ? 'recent' : 'relevance') as
-          'relevance' | 'recent',
-        pinned: Boolean(row.pinned),
-        unreadCount: pinnedItem?.unreadCount,
-        totalCount: pinnedItem?.totalCount,
-        createdAt: row.created_at,
-        updatedAt: row.updated_at,
-      };
+    const shellSaved = listSavedSearches({
+      includeTotal: false,
+      includeReadOnlyTotal: true,
     });
+    pinnedSearches = locals.pinnedSearches ??= shellSaved.filter(
+      (search) => search.pinned,
+    );
+    savedSearches = shellSaved;
   }
 
   const feedSummary = db

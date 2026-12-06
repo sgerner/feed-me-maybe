@@ -1216,4 +1216,189 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
     expect(dialog.scrollTop).toBe(536);
     expect(env.document.activeElement).toBe(namedFigAnchor);
   });
+
+  it('opens QuickJumpModal from desktop sidebar and mobile triggers, highlights active unread categories first, filters paused feeds, and preserves .mobile-core-nav', async () => {
+    const children = createRawSnippet(() => ({
+      render: () => '<div id="stream-body">Stream</div>',
+    }));
+
+    mounted = mount(Layout, {
+      target: env.container,
+      props: {
+        children,
+        data: {
+          sessionId: 'sess-1',
+          userId: 'admin',
+          feeds: [
+            {
+              id: 'f-paused',
+              title: 'Alpha Paused Feed',
+              icon_url: null,
+              category: 'Archive',
+              enabled: 0,
+              unread_count: 0,
+            },
+            {
+              id: 'f-active',
+              title: 'Tech Weekly',
+              icon_url: null,
+              category: 'Tech',
+              enabled: 1,
+              unread_count: 4,
+            },
+          ],
+          pinnedSearches: [
+            {
+              id: 's-pinned',
+              name: 'Pinned AI',
+              query: 'ai',
+              description: '',
+              sort: 'recent',
+              pinned: true,
+              unreadCount: 1,
+              totalCount: 1,
+              createdAt: 1,
+              updatedAt: 1,
+            },
+          ],
+          savedSearches: [
+            {
+              id: 's-pinned',
+              name: 'Pinned AI',
+              query: 'ai',
+              description: '',
+              sort: 'recent',
+              pinned: true,
+              unreadCount: 1,
+              totalCount: 1,
+              createdAt: 1,
+              updatedAt: 1,
+            },
+            {
+              id: 's-unpinned-unread',
+              name: 'Kernel Notes',
+              query: 'kernel',
+              description: '',
+              sort: 'relevance',
+              pinned: false,
+              unreadCount: 3,
+              totalCount: 3,
+              createdAt: 1,
+              updatedAt: 1,
+            },
+            {
+              id: 's-unpinned-read',
+              name: 'Read Postmortems',
+              query: 'postmortem is:read',
+              description: '',
+              sort: 'recent',
+              pinned: false,
+              unreadCount: 0,
+              totalCount: 6,
+              createdAt: 1,
+              updatedAt: 1,
+            },
+          ],
+          totalFeeds: 2,
+          pausedFeeds: 1,
+          feedCategories: ['Archive', 'Tech'],
+          globalSettings: {
+            articleOpenMode: 'app',
+            hideOnOpen: false,
+          },
+        },
+      },
+    });
+    flushSync();
+
+    // Sidebar keeps only active feeds while exposing the top Quick jump trigger
+    const sidebar = env.document.getElementById('app-sidebar') as HTMLElement;
+    const sidebarTrigger = sidebar.querySelector(
+      '[data-quick-jump-trigger="sidebar"]',
+    ) as HTMLButtonElement;
+    expect(sidebarTrigger).toBeTruthy();
+    expect(sidebarTrigger.textContent).toContain('Quick jump');
+    expect(sidebarTrigger.textContent).toContain('⌘K');
+    expect(sidebar.textContent).toContain('Tech Weekly');
+    expect(sidebar.textContent).not.toContain('Alpha Paused Feed');
+
+    // Mobile shell exposes compact Quick jump trigger above #main-content while preserving 5 .mobile-core-nav items
+    const mobileTrigger = env.container.querySelector(
+      '[data-quick-jump-trigger="mobile"]',
+    ) as HTMLButtonElement;
+    expect(mobileTrigger).toBeTruthy();
+    expect(mobileTrigger.textContent).toContain('Quick jump');
+
+    const mobileCoreNav = env.container.querySelector(
+      '.mobile-core-nav',
+    ) as HTMLElement;
+    expect(mobileCoreNav).toBeTruthy();
+    const mobileCoreLabels = Array.from(
+      mobileCoreNav.querySelectorAll('a, button'),
+    ).map((el) => el.textContent?.trim());
+    expect(mobileCoreLabels).toEqual([
+      'All',
+      'Unread',
+      'Search',
+      'Saved',
+      'More',
+    ]);
+
+    // Clicking sidebar Quick jump opens QuickJumpModal, focuses #quick-jump-input, and selects active unread category first
+    sidebarTrigger.click();
+    flushSync();
+    env.flushRaf();
+
+    const quickJumpInput = env.document.getElementById(
+      'quick-jump-input',
+    ) as HTMLInputElement;
+    expect(quickJumpInput).toBeTruthy();
+    expect(env.document.activeElement).toBe(quickJumpInput);
+
+    const searchIcon = quickJumpInput.previousElementSibling as SVGElement;
+    expect(searchIcon?.classList.contains('glass-input-icon')).toBe(true);
+
+    const selectedOption = env.container.querySelector(
+      '#quick-jump-listbox [role="option"][aria-selected="true"]',
+    ) as HTMLButtonElement;
+    expect(selectedOption?.id).toBe('quick-jump-opt-category%3ATech');
+    expect(selectedOption?.textContent).toContain('4 unread');
+
+    // Unpinned saved searches display accurate unread and read badges
+    const unreadSearchOpt = env.document.getElementById(
+      'quick-jump-opt-search%3As-unpinned-unread',
+    ) as HTMLButtonElement;
+    const readSearchOpt = env.document.getElementById(
+      'quick-jump-opt-search%3As-unpinned-read',
+    ) as HTMLButtonElement;
+    expect(unreadSearchOpt?.textContent).toContain('3 unread');
+    expect(readSearchOpt?.textContent).toContain('6 read');
+
+    // Typing paused feed title lists it with Paused badge and navigates to /feeds/[id]
+    setInputValue(quickJumpInput, 'Alpha Paused');
+    flushSync();
+
+    const pausedFeedOpt = env.document.getElementById(
+      'quick-jump-opt-feed%3Af-paused',
+    ) as HTMLButtonElement;
+    expect(pausedFeedOpt).toBeTruthy();
+    expect(pausedFeedOpt.textContent).toContain('Paused');
+    expect(pausedFeedOpt.getAttribute('aria-selected')).toBe('true');
+
+    pausedFeedOpt.click();
+    flushSync();
+    await tick();
+    expect(navMocks.goto).toHaveBeenCalledWith('/feeds/f-paused');
+    expect(env.document.getElementById('quick-jump-input')).toBeNull();
+
+    // Mobile Quick jump button also opens QuickJumpModal and focuses #quick-jump-input
+    mobileTrigger.click();
+    flushSync();
+    env.flushRaf();
+    const reopenedInput = env.document.getElementById(
+      'quick-jump-input',
+    ) as HTMLInputElement;
+    expect(reopenedInput).toBeTruthy();
+    expect(env.document.activeElement).toBe(reopenedInput);
+  });
 });

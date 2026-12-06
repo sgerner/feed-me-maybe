@@ -712,6 +712,57 @@ describe('offline article cache', () => {
     expect(await getCachedLayoutFeedSummary('reader')).toBeNull();
   });
 
+  it('preserves enabled feed flags in cached layout feed summaries', async () => {
+    await cacheLayoutFeedSummary('reader', {
+      totalFeeds: 2,
+      pausedFeeds: 1,
+      feedCategories: ['Archive', 'Tech'],
+      feeds: [
+        {
+          id: 'f-active',
+          title: 'Active Feed',
+          icon_url: null,
+          category: 'Tech',
+          enabled: 1,
+          unread_count: 4,
+        },
+        {
+          id: 'f-paused',
+          title: 'Paused Feed',
+          icon_url: null,
+          category: 'Archive',
+          enabled: 0,
+          unread_count: 0,
+        },
+      ],
+    });
+
+    expect(await getCachedLayoutFeedSummary('reader')).toEqual({
+      totalFeeds: 2,
+      pausedFeeds: 1,
+      feedCategories: ['Archive', 'Tech'],
+      feeds: [
+        {
+          id: 'f-active',
+          title: 'Active Feed',
+          icon_url: null,
+          category: 'Tech',
+          enabled: 1,
+          unread_count: 4,
+        },
+        {
+          id: 'f-paused',
+          title: 'Paused Feed',
+          icon_url: null,
+          category: 'Archive',
+          enabled: 0,
+          unread_count: 0,
+        },
+      ],
+      globalSettings: undefined,
+    });
+  });
+
   it('returns all 150 unread stories plus read saved bookmarks when getCachedArticles is called without a limit', async () => {
     const unread = Array.from({ length: 150 }, (_, idx) => ({
       id: `u-${idx}`,

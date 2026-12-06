@@ -3258,6 +3258,11 @@ function normalizeLayoutFeedSummary(
             feed.unread_count >= 0
               ? Math.floor(feed.unread_count)
               : 0,
+          ...(typeof feed.enabled === 'boolean'
+            ? { enabled: feed.enabled }
+            : typeof feed.enabled === 'number' && Number.isFinite(feed.enabled)
+              ? { enabled: feed.enabled !== 0 ? 1 : 0 }
+              : {}),
         }))
     : undefined;
   const globalSettings =
