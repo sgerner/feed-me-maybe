@@ -5,7 +5,11 @@ import {
 } from '#lib/search-query.ts';
 import {
   buildCategoryStreamHref,
+  buildFeedStreamHref,
   getActiveArticleSort,
+  isUnreadStreamContext,
+  type ArticleStreamSort,
+  type FeedStreamFilter,
   type UrlLike,
   withPreservedArticleSort,
 } from './sidebar-state.ts';
@@ -123,15 +127,23 @@ export function buildQuickJumpItems(options: {
   feedCategories?: readonly string[];
   savedSearches?: readonly QuickJumpSavedSearchInput[];
   currentUrl: Pick<UrlLike, 'pathname' | 'searchParams'>;
+  sidebarUnreadOnly?: boolean;
+  defaultSort?: ArticleStreamSort;
+  defaultFeedFilter?: FeedStreamFilter;
 }): QuickJumpItem[] {
   const {
     feeds,
     feedCategories = [],
     savedSearches = [],
     currentUrl,
+    sidebarUnreadOnly = false,
+    defaultSort = 'ranked',
+    defaultFeedFilter = 'all',
   } = options;
-  const preferUnreadCategory = currentUrl.pathname === '/inbox';
-  const activeSort = getActiveArticleSort(currentUrl);
+  const preferUnreadCategory =
+    Boolean(sidebarUnreadOnly) ||
+    isUnreadStreamContext(currentUrl, defaultFeedFilter);
+  const activeSort = getActiveArticleSort(currentUrl, { defaultSort });
 
   const categoryStats = new Map<
     string,
@@ -166,7 +178,12 @@ export function buildQuickJumpItems(options: {
           ? `Category · ${stats.feedCount} ${stats.feedCount === 1 ? 'feed' : 'feeds'}`
           : 'Category · Paused feeds',
       badge: `${stats.unreadCount} unread`,
-      href: buildCategoryStreamHref(category, preferUnreadCategory, activeSort),
+      href: buildCategoryStreamHref(
+        category,
+        preferUnreadCategory,
+        activeSort,
+        defaultSort,
+      ),
       keywords: ['category', 'folder', category.toLowerCase()],
     }));
 
@@ -195,7 +212,7 @@ export function buildQuickJumpItems(options: {
     kind: 'view',
     label: view.label,
     subtitle: view.subtitle,
-    href: withPreservedArticleSort(view.href, currentUrl),
+    href: withPreservedArticleSort(view.href, currentUrl, { defaultSort }),
     keywords: ['view', 'page', ...view.keywords],
   }));
 
@@ -215,10 +232,11 @@ export function buildQuickJumpItems(options: {
         label: title,
         subtitle: category ? `Feed · ${category}` : 'Feed · Unsorted',
         badge: unread > 0 ? `${unread} unread` : '0 unread',
-        href: withPreservedArticleSort(
-          `/feeds/${encodeURIComponent(feed.id)}`,
-          currentUrl,
-        ),
+        href: buildFeedStreamHref(feed.id, currentUrl, {
+          sidebarUnreadOnly,
+          defaultSort,
+          defaultFeedFilter,
+        }),
         keywords: [
           'feed',
           'source',

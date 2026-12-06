@@ -1,5 +1,6 @@
 import type Database from 'better-sqlite3';
 import { normalizeCategory } from '#lib/category.ts';
+import { resolveFeedUnreadOnly } from '#lib/constants/article-sort.ts';
 import { validateStreamOrigin } from '#lib/reader-queue.ts';
 import {
   buildRecoveryHideReasonExpression,
@@ -44,6 +45,7 @@ import {
   parseSearchQuery,
   type ParsedSearchQuery,
 } from '#lib/server/search.ts';
+import { getGlobalStreamDefaults } from '#lib/server/settings.ts';
 
 export type { ArticleNeighbors };
 
@@ -1228,22 +1230,32 @@ export function resolveStreamNeighbors(
   const pathname = fromUrl.pathname;
 
   if (pathname === '/' || pathname === '/today') {
+    const rawSort = fromUrl.searchParams.get('sort');
+    const fallbackSort =
+      rawSort === null
+        ? getGlobalStreamDefaults(db).defaultArticleSort
+        : 'ranked';
     return {
       returnPath: validFrom,
       neighbors: queryGlobalStreamNeighbors(db, article.id, {
         category: normalizeCategory(fromUrl.searchParams.get('category')),
-        sort: parseArticleSort(fromUrl.searchParams.get('sort')),
+        sort: parseArticleSort(rawSort, fallbackSort),
         unreadOnly: false,
       }),
     };
   }
 
   if (pathname === '/inbox') {
+    const rawSort = fromUrl.searchParams.get('sort');
+    const fallbackSort =
+      rawSort === null
+        ? getGlobalStreamDefaults(db).defaultArticleSort
+        : 'ranked';
     return {
       returnPath: validFrom,
       neighbors: queryGlobalStreamNeighbors(db, article.id, {
         category: normalizeCategory(fromUrl.searchParams.get('category')),
-        sort: parseArticleSort(fromUrl.searchParams.get('sort')),
+        sort: parseArticleSort(rawSort, fallbackSort),
         unreadOnly: true,
       }),
     };
@@ -1257,12 +1269,24 @@ export function resolveStreamNeighbors(
     } catch {
       // Keep raw segment if malformed percent-encoding was passed.
     }
+    const rawSort = fromUrl.searchParams.get('sort');
+    const rawUnread = fromUrl.searchParams.get('unread');
+    const defaults =
+      rawSort === null || rawUnread === null
+        ? getGlobalStreamDefaults(db)
+        : null;
     return {
       returnPath: validFrom,
       neighbors: queryFeedStreamNeighbors(db, article.id, feedId, {
         showHiddenContent: fromUrl.searchParams.get('showHidden') === '1',
-        unreadOnly: fromUrl.searchParams.get('unread') === '1',
-        sort: parseArticleSort(fromUrl.searchParams.get('sort')),
+        unreadOnly: resolveFeedUnreadOnly(
+          rawUnread,
+          defaults?.defaultFeedFilter ?? 'all',
+        ),
+        sort: parseArticleSort(
+          rawSort,
+          defaults?.defaultArticleSort ?? 'ranked',
+        ),
       }),
     };
   }

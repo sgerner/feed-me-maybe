@@ -1216,4 +1216,84 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
     expect(dialog.scrollTop).toBe(536);
     expect(env.document.activeElement).toBe(namedFigAnchor);
   });
+
+  it('opens Browse sources feed links in Unread mode on /inbox and preserves active sort across g a, g u, and brand link', async () => {
+    const Layout = (await import('./+layout.svelte')).default;
+    const children = createRawSnippet(() => ({
+      render: () => '<div data-testid="child">Stream</div>',
+    }));
+
+    pageState.page.url = new URL('http://localhost/inbox?sort=newest');
+    pageState.page.route = { id: '/inbox' };
+    pageState.page.data = {
+      userId: 'admin',
+      feedCategories: ['Tech'],
+    };
+
+    mounted = mount(Layout, {
+      target: env.container,
+      props: {
+        children,
+        data: {
+          sessionId: 'sess-1',
+          userId: 'admin',
+          feeds: [
+            {
+              id: 'feed-tech',
+              title: 'Tech Dispatch',
+              icon_url: null,
+              category: 'Tech',
+              unread_count: 4,
+            },
+          ],
+          pinnedSearches: [],
+          totalFeeds: 1,
+          pausedFeeds: 0,
+          feedCategories: ['Tech'],
+          globalSettings: {
+            articleOpenMode: 'app',
+            hideOnOpen: true,
+            defaultArticleSort: 'ranked',
+            defaultFeedFilter: 'all',
+          },
+        },
+      },
+    });
+    flushSync();
+
+    const feedAnchor = Array.from(
+      env.container.querySelectorAll<HTMLAnchorElement>('a'),
+    ).find((a) => a.textContent?.includes('Tech Dispatch'));
+    expect(feedAnchor).toBeTruthy();
+    expect(feedAnchor?.getAttribute('href')).toBe(
+      '/feeds/feed-tech?unread=1&sort=newest',
+    );
+
+    const brandAnchor = Array.from(
+      env.container.querySelectorAll<HTMLAnchorElement>('aside a'),
+    ).find((a) =>
+      a.textContent?.replace(/\s+/g, ' ').includes('Feed Me Maybe'),
+    );
+    expect(brandAnchor?.getAttribute('href')).toBe('/?sort=newest');
+
+    // Switch to non-stream /saved route and verify g -> a and g -> u preserve active session sort
+    pageState.page.url = new URL('http://localhost/saved');
+    pageState.page.route = { id: '/saved' };
+
+    env.document.body.dispatchEvent(
+      new env.window.KeyboardEvent('keydown', { key: 'g', bubbles: true }),
+    );
+    env.document.body.dispatchEvent(
+      new env.window.KeyboardEvent('keydown', { key: 'a', bubbles: true }),
+    );
+    expect(navMocks.goto).toHaveBeenLastCalledWith('/?sort=newest');
+
+    env.document.body.dispatchEvent(
+      new env.window.KeyboardEvent('keydown', { key: 'g', bubbles: true }),
+    );
+    env.document.body.dispatchEvent(
+      new env.window.KeyboardEvent('keydown', { key: 'u', bubbles: true }),
+    );
+    expect(navMocks.goto).toHaveBeenLastCalledWith('/inbox?sort=newest');
+  });
 });

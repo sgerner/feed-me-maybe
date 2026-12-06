@@ -13,7 +13,9 @@
    *   database: IDBDatabase,
    *   scope: string | null,
    *   articles: CachedArticle[],
-   *   digests: CachedDigest[]
+   *   digests: CachedDigest[],
+   *   defaultSort: 'ranked' | 'newest' | 'oldest',
+   *   defaultFeedFilter: 'all' | 'unread'
    * }} OfflineLibraryData
    */
 
@@ -1016,17 +1018,29 @@
         !database.objectStoreNames.contains('meta') ||
         !database.objectStoreNames.contains('articles')
       ) {
-        resolve({ database, scope: null, articles: [], digests: [] });
+        resolve({
+          database,
+          scope: null,
+          articles: [],
+          digests: [],
+          defaultSort: 'ranked',
+          defaultFeedFilter: 'all',
+        });
         return;
       }
       const transaction = database.transaction(
         ['meta', 'articles', 'digests'],
         'readonly',
       );
+      const metaStore = transaction.objectStore('meta');
       const scopeRequest =
         /** @type {IDBRequest<OfflineMetaEntry | undefined>} */ (
-          transaction.objectStore('meta').get('active-scope')
+          metaStore.get('active-scope')
         );
+      const metaEntriesRequest =
+        typeof metaStore.getAll === 'function'
+          ? /** @type {IDBRequest<OfflineMetaEntry[]>} */ (metaStore.getAll())
+          : null;
       const articleRequest = /** @type {IDBRequest<CachedArticle[]>} */ (
         transaction.objectStore('articles').getAll()
       );
@@ -1037,11 +1051,60 @@
         const rawScope = scopeRequest.result && scopeRequest.result.value;
         const trimmedScope =
           typeof rawScope === 'string' ? rawScope.trim() : '';
+        /** @type {'ranked' | 'newest' | 'oldest'} */
+        let defaultSort = 'ranked';
+        /** @type {'all' | 'unread'} */
+        let defaultFeedFilter = 'all';
+        if (trimmedScope && metaEntriesRequest && metaEntriesRequest.result) {
+          const metaMap = new Map(
+            metaEntriesRequest.result
+              .filter((entry) => entry && typeof entry.key === 'string')
+              .map((entry) => [entry.key, entry.value]),
+          );
+          const storedSort = metaMap.get(
+            'default-article-sort:' + trimmedScope,
+          );
+          const storedFilter = metaMap.get(
+            'default-feed-filter:' + trimmedScope,
+          );
+          const rawSummary = metaMap.get('layout-feed-summary:' + trimmedScope);
+          /** @type {{ globalSettings?: { defaultArticleSort?: string, defaultFeedFilter?: string } } | null} */
+          let parsedSummary = null;
+          if (typeof rawSummary === 'string' && rawSummary) {
+            try {
+              parsedSummary = JSON.parse(rawSummary);
+            } catch {
+              parsedSummary = null;
+            }
+          }
+          const candidateSort =
+            storedSort !== undefined
+              ? storedSort
+              : parsedSummary?.globalSettings?.defaultArticleSort;
+          if (
+            candidateSort === 'newest' ||
+            candidateSort === 'oldest' ||
+            candidateSort === 'ranked'
+          ) {
+            defaultSort = candidateSort;
+          } else if (candidateSort === 'latest') {
+            defaultSort = 'newest';
+          }
+          const candidateFilter =
+            storedFilter !== undefined
+              ? storedFilter
+              : parsedSummary?.globalSettings?.defaultFeedFilter;
+          if (candidateFilter === 'unread' || candidateFilter === 'all') {
+            defaultFeedFilter = candidateFilter;
+          }
+        }
         resolve({
           database,
           scope: trimmedScope || null,
           articles: articleRequest.result || [],
           digests: digestRequest.result || [],
+          defaultSort,
+          defaultFeedFilter,
         });
       };
       transaction.onerror = () => reject(transaction.error);
@@ -2717,296 +2780,360 @@
 
   openDatabase()
     .then(readLibrary)
-    .then(({ database, scope, articles, digests }) => {
-      activeDatabase = database;
-      activeScope = scope;
-      /**
-       * @template {{ scope: string, cacheVersion: string }} T
-       * @param {T} item
-       * @returns {boolean}
-       */
-      const isOwned = (item) =>
-        Boolean(scope) &&
-        item.scope === scope &&
-        item.cacheVersion === cacheVersion;
-      const rawSearchParams = new URLSearchParams(location.search);
-      const rawSort = rawSearchParams.get('sort');
-      const ownArticles = articles.filter(isOwned).sort((left, right) => {
-        if (rawSort === 'newest') {
-          return (
-            (right.published_at || right.fetched_at || right.updatedAt || 0) -
-              (left.published_at || left.fetched_at || left.updatedAt || 0) ||
-            right.id.localeCompare(left.id)
-          );
-        }
-        if (rawSort === 'oldest') {
-          return (
-            (left.published_at || left.fetched_at || left.updatedAt || 0) -
-              (right.published_at ||
-                right.fetched_at ||
-                right.updatedAt ||
-                0) || left.id.localeCompare(right.id)
-          );
-        }
-        return (
-          (right.offline_rank_score ?? -Infinity) -
-            (left.offline_rank_score ?? -Infinity) ||
-          (right.published_at || right.fetched_at || 0) -
-            (left.published_at || left.fetched_at || 0)
-        );
-      });
-      if (status) {
-        status.textContent =
-          'Showing cached content. Reconnect to refresh your feeds.';
-      }
-
-      const renderCurrentRoute = () => {
-        const visible = ownArticles.filter(isVisibleInFeed);
-        if (path.startsWith('/articles/')) {
-          renderReader(ownArticles, database, scope);
-        } else if (path === '/digest') {
-          renderDigest(digests.filter(isOwned));
-        } else if (path === '/search') {
-          if (searchLabel) {
-            searchLabel.hidden = false;
+    .then(
+      ({
+        database,
+        scope,
+        articles,
+        digests,
+        defaultSort,
+        defaultFeedFilter,
+      }) => {
+        activeDatabase = database;
+        activeScope = scope;
+        /**
+         * @template {{ scope: string, cacheVersion: string }} T
+         * @param {T} item
+         * @returns {boolean}
+         */
+        const isOwned = (item) =>
+          Boolean(scope) &&
+          item.scope === scope &&
+          item.cacheVersion === cacheVersion;
+        const rawSearchParams = new URLSearchParams(location.search);
+        const rawSort = rawSearchParams.get('sort');
+        const isStreamPath =
+          path === '/' || path === '/inbox' || path.startsWith('/feeds/');
+        const effectiveSort =
+          rawSort === 'ranked'
+            ? 'ranked'
+            : rawSort === 'newest' || rawSort === 'latest'
+              ? 'newest'
+              : rawSort === 'oldest'
+                ? 'oldest'
+                : isStreamPath
+                  ? defaultSort
+                  : 'ranked';
+        const ownArticles = articles.filter(isOwned).sort((left, right) => {
+          if (effectiveSort === 'newest') {
+            return (
+              (right.published_at || right.fetched_at || right.updatedAt || 0) -
+                (left.published_at || left.fetched_at || left.updatedAt || 0) ||
+              right.id.localeCompare(left.id)
+            );
           }
-          const rawSearch = query ? query.value.trim() : '';
-          /**
-           * @param {string} raw
-           * @returns {string}
-           */
-          const unquoteToken = (raw) => {
-            const trimmed = raw.trim();
-            if (
-              trimmed.length >= 2 &&
-              trimmed.startsWith('"') &&
-              trimmed.endsWith('"')
-            ) {
-              return trimmed.slice(1, -1).replace(/""/g, '"').trim();
-            }
-            return trimmed;
-          };
-          /** @type {string[]} */
-          const searchTerms = [];
-          /** @type {string[]} */
-          const excludeTerms = [];
-          /** @type {string | null} */
-          let categoryOperator = null;
-          /** @type {string[]} */
-          const excludeCategories = [];
-          /** @type {'unread' | 'saved' | 'read' | 'hidden' | 'rejected' | null} */
-          let stateOperator = null;
-          let excludeHidden = false;
-          /** @type {string | null} */
-          let queryError = null;
-          const rawTokens = Array.from(
-            rawSearch.matchAll(
-              /"(?:""|[^"])*"|\S+:(?:"(?:""|[^"])*"|\S+)|\S+/g,
-            ),
-            (match) => match[0],
+          if (effectiveSort === 'oldest') {
+            return (
+              (left.published_at || left.fetched_at || left.updatedAt || 0) -
+                (right.published_at ||
+                  right.fetched_at ||
+                  right.updatedAt ||
+                  0) || left.id.localeCompare(right.id)
+            );
+          }
+          return (
+            (right.offline_rank_score ?? -Infinity) -
+              (left.offline_rank_score ?? -Infinity) ||
+            (right.published_at || right.fetched_at || 0) -
+              (left.published_at || left.fetched_at || 0)
           );
-          for (let i = 0; i < rawTokens.length; i += 1) {
-            const rawToken = rawTokens[i];
-            if (rawToken === 'OR') continue;
+        });
+        if (status) {
+          status.textContent =
+            'Showing cached content. Reconnect to refresh your feeds.';
+        }
 
-            let negated = false;
-            let candidate = rawToken;
-            if (rawToken === 'NOT') {
-              if (i + 1 < rawTokens.length) {
-                const next = rawTokens[i + 1];
-                if (next !== 'OR' && next !== 'NOT') {
-                  negated = true;
-                  i += 1;
-                  candidate = next;
-                  if (candidate.startsWith('-') && candidate.length > 1) {
-                    candidate = candidate.slice(1);
+        const renderCurrentRoute = () => {
+          const visible = ownArticles.filter(isVisibleInFeed);
+          if (path.startsWith('/articles/')) {
+            renderReader(ownArticles, database, scope);
+          } else if (path === '/digest') {
+            renderDigest(digests.filter(isOwned));
+          } else if (path === '/search') {
+            if (searchLabel) {
+              searchLabel.hidden = false;
+            }
+            const rawSearch = query ? query.value.trim() : '';
+            /**
+             * @param {string} raw
+             * @returns {string}
+             */
+            const unquoteToken = (raw) => {
+              const trimmed = raw.trim();
+              if (
+                trimmed.length >= 2 &&
+                trimmed.startsWith('"') &&
+                trimmed.endsWith('"')
+              ) {
+                return trimmed.slice(1, -1).replace(/""/g, '"').trim();
+              }
+              return trimmed;
+            };
+            /** @type {string[]} */
+            const searchTerms = [];
+            /** @type {string[]} */
+            const excludeTerms = [];
+            /** @type {string | null} */
+            let categoryOperator = null;
+            /** @type {string[]} */
+            const excludeCategories = [];
+            /** @type {'unread' | 'saved' | 'read' | 'hidden' | 'rejected' | null} */
+            let stateOperator = null;
+            let excludeHidden = false;
+            /** @type {string | null} */
+            let queryError = null;
+            const rawTokens = Array.from(
+              rawSearch.matchAll(
+                /"(?:""|[^"])*"|\S+:(?:"(?:""|[^"])*"|\S+)|\S+/g,
+              ),
+              (match) => match[0],
+            );
+            for (let i = 0; i < rawTokens.length; i += 1) {
+              const rawToken = rawTokens[i];
+              if (rawToken === 'OR') continue;
+
+              let negated = false;
+              let candidate = rawToken;
+              if (rawToken === 'NOT') {
+                if (i + 1 < rawTokens.length) {
+                  const next = rawTokens[i + 1];
+                  if (next !== 'OR' && next !== 'NOT') {
+                    negated = true;
+                    i += 1;
+                    candidate = next;
+                    if (candidate.startsWith('-') && candidate.length > 1) {
+                      candidate = candidate.slice(1);
+                    }
+                  } else {
+                    continue;
                   }
                 } else {
                   continue;
                 }
-              } else {
-                continue;
+              } else if (rawToken.startsWith('-') && rawToken.length > 1) {
+                negated = true;
+                candidate = rawToken.slice(1);
               }
-            } else if (rawToken.startsWith('-') && rawToken.length > 1) {
-              negated = true;
-              candidate = rawToken.slice(1);
-            }
 
-            if (!candidate.startsWith('"')) {
-              const opMatch = /^([a-z][a-z_]*)\s*:(.*)$/i.exec(candidate);
-              if (opMatch) {
-                const opName = opMatch[1].toLowerCase();
-                if (opName === 'category') {
-                  const normalizedCat = unquoteToken(opMatch[2])
-                    .replace(/\s+/g, ' ')
-                    .trim()
-                    .toLowerCase();
-                  if (!normalizedCat) {
-                    queryError = 'category requires a value';
-                    break;
-                  }
-                  if (negated) {
-                    excludeCategories.push(normalizedCat);
-                  } else {
-                    categoryOperator = normalizedCat;
-                  }
-                  continue;
-                }
-                if (opName === 'is' || opName === 'status') {
-                  const unquotedState = unquoteToken(opMatch[2]);
-                  if (!unquotedState) {
-                    queryError = `${opName} requires a value`;
-                    break;
-                  }
-                  const stateParts = unquotedState.toLowerCase().split(',');
-                  for (const rawPart of stateParts) {
-                    const state = rawPart.trim();
-                    if (!state) {
-                      queryError = `${opName} requires a value`;
-                      break;
-                    }
-                    if (
-                      state !== 'unread' &&
-                      state !== 'read' &&
-                      state !== 'saved' &&
-                      state !== 'hidden' &&
-                      state !== 'rejected'
-                    ) {
-                      queryError = `Unsupported ${opName}:${state} filter`;
+              if (!candidate.startsWith('"')) {
+                const opMatch = /^([a-z][a-z_]*)\s*:(.*)$/i.exec(candidate);
+                if (opMatch) {
+                  const opName = opMatch[1].toLowerCase();
+                  if (opName === 'category') {
+                    const normalizedCat = unquoteToken(opMatch[2])
+                      .replace(/\s+/g, ' ')
+                      .trim()
+                      .toLowerCase();
+                    if (!normalizedCat) {
+                      queryError = 'category requires a value';
                       break;
                     }
                     if (negated) {
-                      if (state === 'unread') {
-                        stateOperator = 'read';
-                        excludeHidden = false;
-                      } else if (state === 'read') {
-                        stateOperator = 'unread';
-                        excludeHidden = false;
-                      } else if (state === 'hidden') {
-                        stateOperator = null;
-                        excludeHidden = true;
-                      } else {
-                        queryError = `Unsupported -${opName}:${state} filter`;
+                      excludeCategories.push(normalizedCat);
+                    } else {
+                      categoryOperator = normalizedCat;
+                    }
+                    continue;
+                  }
+                  if (opName === 'is' || opName === 'status') {
+                    const unquotedState = unquoteToken(opMatch[2]);
+                    if (!unquotedState) {
+                      queryError = `${opName} requires a value`;
+                      break;
+                    }
+                    const stateParts = unquotedState.toLowerCase().split(',');
+                    for (const rawPart of stateParts) {
+                      const state = rawPart.trim();
+                      if (!state) {
+                        queryError = `${opName} requires a value`;
                         break;
                       }
-                    } else {
-                      stateOperator = state;
-                      excludeHidden = false;
+                      if (
+                        state !== 'unread' &&
+                        state !== 'read' &&
+                        state !== 'saved' &&
+                        state !== 'hidden' &&
+                        state !== 'rejected'
+                      ) {
+                        queryError = `Unsupported ${opName}:${state} filter`;
+                        break;
+                      }
+                      if (negated) {
+                        if (state === 'unread') {
+                          stateOperator = 'read';
+                          excludeHidden = false;
+                        } else if (state === 'read') {
+                          stateOperator = 'unread';
+                          excludeHidden = false;
+                        } else if (state === 'hidden') {
+                          stateOperator = null;
+                          excludeHidden = true;
+                        } else {
+                          queryError = `Unsupported -${opName}:${state} filter`;
+                          break;
+                        }
+                      } else {
+                        stateOperator = state;
+                        excludeHidden = false;
+                      }
                     }
+                    if (queryError) break;
+                    continue;
                   }
-                  if (queryError) break;
-                  continue;
+                }
+              }
+
+              const cleanedTerm = unquoteToken(candidate).toLowerCase();
+              if (cleanedTerm) {
+                if (negated) {
+                  excludeTerms.push(cleanedTerm);
+                } else {
+                  searchTerms.push(cleanedTerm);
                 }
               }
             }
 
-            const cleanedTerm = unquoteToken(candidate).toLowerCase();
-            if (cleanedTerm) {
-              if (negated) {
-                excludeTerms.push(cleanedTerm);
-              } else {
-                searchTerms.push(cleanedTerm);
+            if (queryError) {
+              if (status) {
+                status.textContent = queryError;
               }
-            }
-          }
+              renderArticles([], database, scope, renderCurrentRoute);
+            } else {
+              const needle = searchTerms.join(' ').trim().toLowerCase();
+              const filtered = ownArticles.filter((article) => {
+                const isRead = Boolean(article.read);
+                const isSaved = Boolean(article.saved);
+                const isHidden = Boolean(article.hidden);
+                const isRejected = Boolean(
+                  article.rejected || article.thumbs_down,
+                );
+                const isPureHideOnOpenRead =
+                  isRead &&
+                  article.cleared_at == null &&
+                  Boolean(
+                    article.hide_on_open ||
+                    article.hide_reason === 'hide_on_open',
+                  ) &&
+                  article.hide_reason !== 'manual_hide' &&
+                  article.hide_reason !== 'preference_model' &&
+                  article.hide_reason !== 'rejected' &&
+                  !isRejected;
 
-          if (queryError) {
-            if (status) {
-              status.textContent = queryError;
-            }
-            renderArticles([], database, scope, renderCurrentRoute);
-          } else {
-            const needle = searchTerms.join(' ').trim().toLowerCase();
-            const filtered = ownArticles.filter((article) => {
-              const isRead = Boolean(article.read);
-              const isSaved = Boolean(article.saved);
-              const isHidden = Boolean(article.hidden);
-              const isRejected = Boolean(
-                article.rejected || article.thumbs_down,
-              );
-              const isPureHideOnOpenRead =
-                isRead &&
-                article.cleared_at == null &&
-                Boolean(
-                  article.hide_on_open ||
-                  article.hide_reason === 'hide_on_open',
-                ) &&
-                article.hide_reason !== 'manual_hide' &&
-                article.hide_reason !== 'preference_model' &&
-                article.hide_reason !== 'rejected' &&
-                !isRejected;
-
-              if (article.cleared_at != null && !isSaved) return false;
-              const isFeedEnabled =
-                article.feed_enabled !== false && article.feed_enabled !== 0;
-              if (
-                stateOperator !== 'saved' &&
-                stateOperator !== 'hidden' &&
-                stateOperator !== 'rejected' &&
-                !isFeedEnabled
-              ) {
-                return false;
-              }
-
-              if (excludeHidden) {
+                if (article.cleared_at != null && !isSaved) return false;
+                const isFeedEnabled =
+                  article.feed_enabled !== false && article.feed_enabled !== 0;
                 if (
-                  isHidden ||
-                  (stateOperator !== 'rejected' &&
-                    stateOperator !== 'saved' &&
-                    isRejected)
+                  stateOperator !== 'saved' &&
+                  stateOperator !== 'hidden' &&
+                  stateOperator !== 'rejected' &&
+                  !isFeedEnabled
                 ) {
                   return false;
                 }
-              } else if (
-                stateOperator !== 'hidden' &&
-                stateOperator !== 'rejected' &&
-                stateOperator !== 'saved'
-              ) {
-                if ((isHidden && !isPureHideOnOpenRead) || isRejected) {
+
+                if (excludeHidden) {
+                  if (
+                    isHidden ||
+                    (stateOperator !== 'rejected' &&
+                      stateOperator !== 'saved' &&
+                      isRejected)
+                  ) {
+                    return false;
+                  }
+                } else if (
+                  stateOperator !== 'hidden' &&
+                  stateOperator !== 'rejected' &&
+                  stateOperator !== 'saved'
+                ) {
+                  if ((isHidden && !isPureHideOnOpenRead) || isRejected) {
+                    return false;
+                  }
+                }
+
+                if (stateOperator === 'unread' && isRead) return false;
+                if (stateOperator === 'read' && !isRead) return false;
+                if (stateOperator === 'saved' && !isSaved) return false;
+                if (stateOperator === 'hidden' && !isHidden) return false;
+                if (stateOperator === 'rejected' && !isRejected) return false;
+
+                const articleCat = String(article.feed_category || '')
+                  .replace(/\s+/g, ' ')
+                  .trim()
+                  .toLowerCase();
+                if (categoryOperator && articleCat !== categoryOperator) {
                   return false;
                 }
+                if (
+                  excludeCategories.length > 0 &&
+                  excludeCategories.includes(articleCat)
+                ) {
+                  return false;
+                }
+
+                const searchableFields = [
+                  article.title,
+                  article.feed_title,
+                  article.feed_category,
+                  readableText(article.content || article.summary),
+                ].map((value) => String(value || '').toLowerCase());
+
+                if (
+                  excludeTerms.some((term) =>
+                    searchableFields.some((field) => field.includes(term)),
+                  )
+                ) {
+                  return false;
+                }
+                if (!needle) return true;
+                return searchableFields.some((field) => field.includes(needle));
+              });
+
+              if (stateOperator === 'read' && !needle) {
+                filtered.sort(
+                  (left, right) =>
+                    (right.read_at ||
+                      right.updated_at ||
+                      right.fetched_at ||
+                      right.updatedAt ||
+                      0) -
+                      (left.read_at ||
+                        left.updated_at ||
+                        left.fetched_at ||
+                        left.updatedAt ||
+                        0) ||
+                    String(right.id || '').localeCompare(String(left.id || '')),
+                );
               }
 
-              if (stateOperator === 'unread' && isRead) return false;
-              if (stateOperator === 'read' && !isRead) return false;
-              if (stateOperator === 'saved' && !isSaved) return false;
-              if (stateOperator === 'hidden' && !isHidden) return false;
-              if (stateOperator === 'rejected' && !isRejected) return false;
-
-              const articleCat = String(article.feed_category || '')
-                .replace(/\s+/g, ' ')
-                .trim()
-                .toLowerCase();
-              if (categoryOperator && articleCat !== categoryOperator) {
-                return false;
+              if (status) {
+                status.textContent = `${filtered.length} cached ${filtered.length === 1 ? 'match' : 'matches'}`;
               }
-              if (
-                excludeCategories.length > 0 &&
-                excludeCategories.includes(articleCat)
-              ) {
-                return false;
-              }
-
-              const searchableFields = [
-                article.title,
-                article.feed_title,
-                article.feed_category,
-                readableText(article.content || article.summary),
-              ].map((value) => String(value || '').toLowerCase());
-
-              if (
-                excludeTerms.some((term) =>
-                  searchableFields.some((field) => field.includes(term)),
-                )
-              ) {
-                return false;
-              }
-              if (!needle) return true;
-              return searchableFields.some((field) => field.includes(needle));
-            });
-
-            if (stateOperator === 'read' && !needle) {
-              filtered.sort(
+              renderArticles(filtered, database, scope, renderCurrentRoute);
+            }
+          } else if (path === '/saved') {
+            renderArticles(
+              ownArticles.filter((article) => article.saved),
+              database,
+              scope,
+              renderCurrentRoute,
+            );
+          } else if (path === '/history') {
+            const historyItems = ownArticles
+              .filter(
+                (article) =>
+                  Boolean(article.read) &&
+                  article.cleared_at == null &&
+                  !article.thumbs_down &&
+                  !article.rejected &&
+                  (!article.hidden ||
+                    (Boolean(
+                      article.hide_on_open ||
+                      article.hide_reason === 'hide_on_open',
+                    ) &&
+                      article.hide_reason !== 'manual_hide' &&
+                      article.hide_reason !== 'preference_model')),
+              )
+              .sort(
                 (left, right) =>
                   (right.read_at ||
                     right.updated_at ||
@@ -3020,114 +3147,78 @@
                       0) ||
                   String(right.id || '').localeCompare(String(left.id || '')),
               );
-            }
-
-            if (status) {
-              status.textContent = `${filtered.length} cached ${filtered.length === 1 ? 'match' : 'matches'}`;
-            }
-            renderArticles(filtered, database, scope, renderCurrentRoute);
-          }
-        } else if (path === '/saved') {
-          renderArticles(
-            ownArticles.filter((article) => article.saved),
-            database,
-            scope,
-            renderCurrentRoute,
-          );
-        } else if (path === '/history') {
-          const historyItems = ownArticles
-            .filter(
-              (article) =>
-                Boolean(article.read) &&
-                article.cleared_at == null &&
-                !article.thumbs_down &&
-                !article.rejected &&
-                (!article.hidden ||
-                  (Boolean(
-                    article.hide_on_open ||
-                    article.hide_reason === 'hide_on_open',
-                  ) &&
-                    article.hide_reason !== 'manual_hide' &&
-                    article.hide_reason !== 'preference_model')),
-            )
-            .sort(
-              (left, right) =>
-                (right.read_at ||
-                  right.updated_at ||
-                  right.fetched_at ||
-                  right.updatedAt ||
-                  0) -
-                  (left.read_at ||
-                    left.updated_at ||
-                    left.fetched_at ||
-                    left.updatedAt ||
-                    0) ||
-                String(right.id || '').localeCompare(String(left.id || '')),
-            );
-          renderArticles(historyItems, database, scope, renderCurrentRoute);
-        } else if (path === '/recovery') {
-          renderArticles(
-            ownArticles.filter(
-              (article) =>
-                article.cleared_at == null &&
-                (article.hidden || article.thumbs_down || article.rejected),
-            ),
-            database,
-            scope,
-            renderCurrentRoute,
-          );
-        } else if (path.startsWith('/feeds/')) {
-          const unreadOnly =
-            new URLSearchParams(location.search).get('unread') === '1';
-          renderArticles(
-            visible.filter(
-              (article) =>
-                typeof article.feed_id === 'string' &&
-                article.feed_id.length > 0 &&
-                '/feeds/' + encodeURIComponent(article.feed_id) === path &&
-                (!unreadOnly || !article.read),
-            ),
-            database,
-            scope,
-            renderCurrentRoute,
-          );
-        } else {
-          const rawCategory = (
-            new URLSearchParams(location.search).get('category') || ''
-          ).trim();
-          const categoryFilter = rawCategory.toLowerCase();
-          if (heading && rawCategory) {
-            heading.textContent =
-              path === '/inbox' ? rawCategory + ' inbox' : rawCategory;
-          }
-          const categoryVisible = categoryFilter
-            ? visible.filter(
+            renderArticles(historyItems, database, scope, renderCurrentRoute);
+          } else if (path === '/recovery') {
+            renderArticles(
+              ownArticles.filter(
                 (article) =>
-                  String(article.feed_category || '')
-                    .trim()
-                    .toLowerCase() === categoryFilter,
-              )
-            : visible;
-          renderArticles(
-            path === '/inbox'
-              ? categoryVisible.filter((article) => !article.read)
-              : categoryVisible,
-            database,
-            scope,
-            renderCurrentRoute,
-          );
-        }
-      };
+                  article.cleared_at == null &&
+                  (article.hidden || article.thumbs_down || article.rejected),
+              ),
+              database,
+              scope,
+              renderCurrentRoute,
+            );
+          } else if (path.startsWith('/feeds/')) {
+            const rawUnread = new URLSearchParams(location.search).get(
+              'unread',
+            );
+            const unreadOnly =
+              rawUnread === '1' || rawUnread === 'true'
+                ? true
+                : rawUnread === '0' || rawUnread === 'false'
+                  ? false
+                  : defaultFeedFilter === 'unread';
+            renderArticles(
+              visible.filter(
+                (article) =>
+                  typeof article.feed_id === 'string' &&
+                  article.feed_id.length > 0 &&
+                  '/feeds/' + encodeURIComponent(article.feed_id) === path &&
+                  (!unreadOnly || !article.read),
+              ),
+              database,
+              scope,
+              renderCurrentRoute,
+            );
+          } else {
+            const rawCategory = (
+              new URLSearchParams(location.search).get('category') || ''
+            ).trim();
+            const categoryFilter = rawCategory.toLowerCase();
+            if (heading && rawCategory) {
+              heading.textContent =
+                path === '/inbox' ? rawCategory + ' inbox' : rawCategory;
+            }
+            const categoryVisible = categoryFilter
+              ? visible.filter(
+                  (article) =>
+                    String(article.feed_category || '')
+                      .trim()
+                      .toLowerCase() === categoryFilter,
+                )
+              : visible;
+            renderArticles(
+              path === '/inbox'
+                ? categoryVisible.filter((article) => !article.read)
+                : categoryVisible,
+              database,
+              scope,
+              renderCurrentRoute,
+            );
+          }
+        };
 
-      if (path === '/search' && query) {
-        query.value = new URLSearchParams(location.search).get('q') || '';
-        query.addEventListener('input', renderCurrentRoute);
-      }
-      renderCurrentRoute();
-      if (navigator.onLine !== false && scope) {
-        void syncOnReconnect(true, false);
-      }
-    })
+        if (path === '/search' && query) {
+          query.value = new URLSearchParams(location.search).get('q') || '';
+          query.addEventListener('input', renderCurrentRoute);
+        }
+        renderCurrentRoute();
+        if (navigator.onLine !== false && scope) {
+          void syncOnReconnect(true, false);
+        }
+      },
+    )
     .catch(() => {
       if (status) {
         status.textContent =

@@ -1,7 +1,17 @@
 import { normalizeCategory } from '#lib/category.ts';
+import {
+  isArticleSort,
+  isFeedFilter,
+  parseArticleSort,
+  parseFeedFilter,
+  resolveFeedUnreadOnly,
+  type ArticleSort,
+  type FeedFilter,
+} from '#lib/constants/article-sort.ts';
 import { renameCategoryInSearchQuery } from '#lib/search-query.ts';
 
-export type ArticleStreamSort = 'ranked' | 'newest' | 'oldest';
+export type ArticleStreamSort = ArticleSort;
+export type FeedStreamFilter = FeedFilter;
 
 export type SearchParamsLike = {
   get(name: string): string | null;
@@ -31,6 +41,7 @@ export type SidebarFeedGroup<T extends SidebarFeedItem = SidebarFeedItem> = {
 const BROWSE_SOURCES_OPEN_KEY = 'feed-me-maybe:sidebar-browse-open';
 const OPEN_CATEGORIES_KEY = 'feed-me-maybe:sidebar-open-categories';
 const SIDEBAR_UNREAD_ONLY_KEY = 'feed-me-maybe:sidebar-unread-only';
+export const SESSION_ARTICLE_SORT_KEY = 'feed-me-maybe:session-article-sort';
 
 export const SIDEBAR_STATE_CHANGE_EVENT = 'feed-me-maybe:sidebar-state-change';
 export const FEED_STATE_SYNC_EVENT = 'feed-me-maybe:feed-state-sync';
@@ -86,6 +97,7 @@ let nextFeedStateMutationId = 0;
 let sessionBrowseSourcesOpen: boolean | undefined;
 let sessionOpenCategories: string[] | undefined;
 let sessionSidebarUnreadOnly: boolean | undefined;
+let sessionArticleSort: ArticleStreamSort | undefined;
 
 if (
   typeof window !== 'undefined' &&
@@ -93,6 +105,7 @@ if (
 ) {
   window.addEventListener('feed-me-maybe:private-data-cleared', () => {
     sessionOpenCategories = undefined;
+    sessionArticleSort = undefined;
   });
 }
 
@@ -212,10 +225,69 @@ export function setSidebarUnreadOnly(unreadOnly: boolean): void {
   emitSidebarStateChange();
 }
 
+export function getSessionArticleSort(): ArticleStreamSort | null {
+  if (sessionArticleSort !== undefined) return sessionArticleSort;
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      const stored = sessionStorage.getItem(SESSION_ARTICLE_SORT_KEY);
+      if (isArticleSort(stored)) {
+        sessionArticleSort = stored;
+        return stored;
+      }
+    }
+  } catch {
+    // Ignore restricted sessionStorage errors.
+  }
+  return null;
+}
+
+export function setSessionArticleSort(sort: ArticleStreamSort | null): void {
+  if (sort === null) {
+    sessionArticleSort = undefined;
+    try {
+      if (typeof sessionStorage !== 'undefined') {
+        sessionStorage.removeItem(SESSION_ARTICLE_SORT_KEY);
+      }
+    } catch {
+      // Ignore restricted sessionStorage errors.
+    }
+    return;
+  }
+  if (!isArticleSort(sort)) return;
+  sessionArticleSort = sort;
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.setItem(SESSION_ARTICLE_SORT_KEY, sort);
+    }
+  } catch {
+    // Keep in-memory sessionArticleSort fallback.
+  }
+}
+
+export function isFeedStreamPathname(pathname: string): boolean {
+  if (!pathname.startsWith('/feeds/')) return false;
+  const segment = pathname.slice('/feeds/'.length).split('/')[0] || '';
+  return segment.length > 0;
+}
+
+export function isArticleStreamPathname(pathname: string): boolean {
+  return (
+    pathname === '/' || pathname === '/inbox' || isFeedStreamPathname(pathname)
+  );
+}
+
 export function resetSidebarSessionStateForTests(): void {
   sessionBrowseSourcesOpen = undefined;
   sessionOpenCategories = undefined;
   sessionSidebarUnreadOnly = undefined;
+  sessionArticleSort = undefined;
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.removeItem(SESSION_ARTICLE_SORT_KEY);
+    }
+  } catch {
+    // Ignore restricted sessionStorage errors.
+  }
 }
 
 export function filterSidebarFeedGroups<T extends SidebarFeedItem>(
@@ -308,20 +380,38 @@ export function resolveAutoExpandedSidebarTargets(
 
 export function getActiveArticleSort(
   url: Pick<UrlLike, 'pathname' | 'searchParams'>,
+  options: {
+    defaultSort?: ArticleStreamSort;
+    persistSession?: boolean;
+  } = {},
 ): ArticleStreamSort {
-  const rawSort = url.searchParams.get('sort');
-  if (rawSort === 'newest' || rawSort === 'oldest') {
-    return rawSort;
+  const defaultSort = isArticleSort(options.defaultSort)
+    ? options.defaultSort
+    : 'ranked';
+  if (isArticleStreamPathname(url.pathname)) {
+    const resolved = parseArticleSort(
+      url.searchParams.get('sort'),
+      defaultSort,
+    );
+    if (options.persistSession !== false) {
+      setSessionArticleSort(resolved);
+    }
+    return resolved;
   }
-  return 'ranked';
+  return getSessionArticleSort() ?? defaultSort;
 }
 
 export function withPreservedArticleSort(
   baseHref: string,
   currentUrl: Pick<UrlLike, 'pathname' | 'searchParams'>,
+  options: {
+    defaultSort?: ArticleStreamSort;
+  } = {},
 ): string {
-  const sort = getActiveArticleSort(currentUrl);
-  if (sort === 'ranked') return baseHref;
+  const defaultSort = isArticleSort(options.defaultSort)
+    ? options.defaultSort
+    : 'ranked';
+  const sort = getActiveArticleSort(currentUrl, { defaultSort });
 
   const isStreamTarget =
     baseHref === '/' ||
@@ -332,42 +422,131 @@ export function withPreservedArticleSort(
   if (!isStreamTarget) return baseHref;
 
   const parsed = new URL(baseHref, 'http://feed-me-maybe.local');
-  parsed.searchParams.set('sort', sort);
+  if (sort === defaultSort) {
+    if (!parsed.searchParams.has('sort')) {
+      return baseHref;
+    }
+    parsed.searchParams.delete('sort');
+  } else {
+    parsed.searchParams.set('sort', sort);
+  }
   return `${parsed.pathname}${parsed.search}`;
+}
+
+export function isUnreadStreamContext(
+  url: Pick<UrlLike, 'pathname' | 'searchParams'>,
+  defaultFeedFilter: FeedStreamFilter = 'all',
+): boolean {
+  if (url.pathname === '/inbox') return true;
+  if (isFeedStreamPathname(url.pathname)) {
+    return resolveFeedUnreadOnly(
+      url.searchParams.get('unread'),
+      defaultFeedFilter,
+    );
+  }
+  return false;
+}
+
+export function buildFeedStreamHref(
+  feedId: string,
+  currentUrl: Pick<UrlLike, 'pathname' | 'searchParams'>,
+  options: {
+    sidebarUnreadOnly?: boolean;
+    defaultSort?: ArticleStreamSort;
+    defaultFeedFilter?: FeedStreamFilter;
+    encodeId?: boolean;
+  } = {},
+): string {
+  const defaultSort = isArticleSort(options.defaultSort)
+    ? options.defaultSort
+    : 'ranked';
+  const defaultFeedFilter = isFeedFilter(options.defaultFeedFilter)
+    ? options.defaultFeedFilter
+    : 'all';
+  const sort = getActiveArticleSort(currentUrl, { defaultSort });
+  const encodedId =
+    options.encodeId === false ? feedId : encodeURIComponent(feedId);
+  const params = new URLSearchParams();
+
+  if (defaultFeedFilter !== 'unread') {
+    const preferUnread =
+      Boolean(options.sidebarUnreadOnly) ||
+      isUnreadStreamContext(currentUrl, defaultFeedFilter);
+    if (preferUnread) {
+      params.set('unread', '1');
+    }
+  }
+
+  if (sort !== defaultSort) {
+    params.set('sort', sort);
+  }
+
+  const query = params.toString();
+  return query ? `/feeds/${encodedId}?${query}` : `/feeds/${encodedId}`;
 }
 
 export function buildCategoryStreamHref(
   category: string,
   unreadOnly: boolean,
   sort: ArticleStreamSort = 'ranked',
+  defaultSort: ArticleStreamSort = 'ranked',
 ): string {
   const params = new URLSearchParams();
   const trimmed = normalizeCategory(category);
   if (trimmed) {
     params.set('category', trimmed);
   }
-  if (sort === 'newest' || sort === 'oldest') {
-    params.set('sort', sort);
+  const normalizedDefault = isArticleSort(defaultSort) ? defaultSort : 'ranked';
+  const normalizedSort = parseArticleSort(sort, normalizedDefault);
+  if (normalizedSort !== normalizedDefault) {
+    params.set('sort', normalizedSort);
   }
   const pathname = unreadOnly ? '/inbox' : '/';
   const query = params.toString();
   return query ? `${pathname}?${query}` : pathname;
 }
 
-export function getUnreadToggleHref(url: UrlLike): string | null {
+export function getUnreadToggleHref(
+  url: UrlLike,
+  options: {
+    defaultSort?: ArticleStreamSort;
+    defaultFeedFilter?: FeedStreamFilter;
+  } = {},
+): string | null {
+  const defaultSort = isArticleSort(options.defaultSort)
+    ? options.defaultSort
+    : 'ranked';
+  const defaultFeedFilter = parseFeedFilter(options.defaultFeedFilter, 'all');
+
   if (url.pathname === '/' || url.pathname === '/inbox') {
     const category = normalizeCategory(url.searchParams.get('category'));
-    const sort = getActiveArticleSort(url);
-    return buildCategoryStreamHref(category, url.pathname !== '/inbox', sort);
+    const sort = getActiveArticleSort(url, { defaultSort });
+    return buildCategoryStreamHref(
+      category,
+      url.pathname !== '/inbox',
+      sort,
+      defaultSort,
+    );
   }
 
-  if (url.pathname.startsWith('/feeds/')) {
+  if (isFeedStreamPathname(url.pathname)) {
     if (url.searchParams.get('showHidden')) return null;
     const next = new URL(url.href);
-    if (next.searchParams.get('unread') === '1') {
-      next.searchParams.delete('unread');
+    const currentUnread = resolveFeedUnreadOnly(
+      next.searchParams.get('unread'),
+      defaultFeedFilter,
+    );
+    const nextUnread = !currentUnread;
+    if (nextUnread) {
+      if (defaultFeedFilter === 'unread') {
+        next.searchParams.delete('unread');
+      } else {
+        next.searchParams.set('unread', '1');
+      }
+    } else if (defaultFeedFilter === 'unread') {
+      next.searchParams.set('unread', '0');
     } else {
-      next.searchParams.set('unread', '1');
+      next.searchParams.delete('unread');
     }
     next.searchParams.delete('page');
     return `${next.pathname}${next.search}`;

@@ -10,7 +10,11 @@
     type QuickJumpKind,
     type QuickJumpSavedSearchInput,
   } from '#lib/utils/quick-jump.ts';
-  import type { UrlLike } from '#lib/utils/sidebar-state.ts';
+  import type {
+    ArticleStreamSort,
+    FeedStreamFilter,
+    UrlLike,
+  } from '#lib/utils/sidebar-state.ts';
 
   let {
     open = $bindable(false),
@@ -18,12 +22,18 @@
     feedCategories = [],
     savedSearches = [],
     currentUrl,
+    sidebarUnreadOnly = false,
+    defaultSort = 'ranked',
+    defaultFeedFilter = 'all',
   }: {
     open?: boolean;
     feeds?: readonly QuickJumpFeedInput[];
     feedCategories?: readonly string[];
     savedSearches?: readonly QuickJumpSavedSearchInput[];
     currentUrl: UrlLike;
+    sidebarUnreadOnly?: boolean;
+    defaultSort?: ArticleStreamSort;
+    defaultFeedFilter?: FeedStreamFilter;
   } = $props();
 
   let dialogEl = $state<HTMLDivElement | null>(null);
@@ -40,6 +50,9 @@
       feedCategories,
       savedSearches,
       currentUrl,
+      sidebarUnreadOnly,
+      defaultSort,
+      defaultFeedFilter,
     }),
   );
 

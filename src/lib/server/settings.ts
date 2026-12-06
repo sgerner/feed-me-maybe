@@ -1,4 +1,13 @@
 import crypto from 'node:crypto';
+import type Database from 'better-sqlite3';
+import {
+  isArticleSort,
+  isFeedFilter,
+  parseArticleSort,
+  parseFeedFilter,
+  type ArticleSort,
+  type FeedFilter,
+} from '#lib/constants/article-sort.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   advanceRankingProviderRevision,
@@ -238,6 +247,38 @@ function applyRestoredNegativePreferences(): void {
   }
 }
 
+export function getGlobalStreamDefaults(db: Database.Database = getDb()): {
+  defaultArticleSort: ArticleSort;
+  defaultFeedFilter: FeedFilter;
+} {
+  const rows = db
+    .prepare(
+      "SELECT key, value FROM app_settings WHERE key IN ('default_article_sort', 'default_feed_filter')",
+    )
+    .all() as Array<{ key: string; value: string }>;
+  let rawSort: string | undefined;
+  let rawFilter: string | undefined;
+  for (const row of rows) {
+    if (row.key === 'default_article_sort') rawSort = row.value;
+    if (row.key === 'default_feed_filter') rawFilter = row.value;
+  }
+  return {
+    defaultArticleSort: parseArticleSort(rawSort, 'ranked'),
+    defaultFeedFilter: parseFeedFilter(rawFilter, 'all'),
+  };
+}
+
+function upsertAppSetting(
+  db: Database.Database,
+  key: string,
+  value: string,
+  now: number,
+): void {
+  db.prepare(
+    'INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
+  ).run(key, value, now);
+}
+
 export function applySettingsMutation(
   key: string,
   value: string,
@@ -247,10 +288,94 @@ export function applySettingsMutation(
   provider?: string;
   configured?: boolean;
   changed?: boolean;
+  defaultArticleSort?: ArticleSort;
+  defaultFeedFilter?: FeedFilter;
 } {
   const db = getDb();
 
   if (key === 'ranking_provider') return updateRankingProvider(value);
+
+  if (key === 'default_article_sort') {
+    if (!isArticleSort(value)) {
+      return {
+        success: false,
+        message: 'Choose a valid default article sort.',
+      };
+    }
+    upsertAppSetting(db, 'default_article_sort', value, Date.now());
+    return {
+      success: true,
+      defaultArticleSort: value,
+      message: 'Default article sort saved.',
+    };
+  }
+
+  if (key === 'default_feed_filter') {
+    if (!isFeedFilter(value)) {
+      return {
+        success: false,
+        message: 'Choose a valid default feed filter.',
+      };
+    }
+    upsertAppSetting(db, 'default_feed_filter', value, Date.now());
+    return {
+      success: true,
+      defaultFeedFilter: value,
+      message: 'Default feed filter saved.',
+    };
+  }
+
+  if (key === 'stream_defaults') {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(value);
+    } catch {
+      return { success: false, message: 'Invalid stream defaults payload.' };
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { success: false, message: 'Invalid stream defaults payload.' };
+    }
+    const candidate = parsed as {
+      sort?: unknown;
+      feedFilter?: unknown;
+    };
+    const hasSort = candidate.sort !== undefined;
+    const hasFeedFilter = candidate.feedFilter !== undefined;
+    if (!hasSort && !hasFeedFilter) {
+      return {
+        success: false,
+        message: 'Specify at least one stream default to save.',
+      };
+    }
+    if (hasSort && !isArticleSort(candidate.sort)) {
+      return {
+        success: false,
+        message: 'Choose a valid default article sort.',
+      };
+    }
+    if (hasFeedFilter && !isFeedFilter(candidate.feedFilter)) {
+      return {
+        success: false,
+        message: 'Choose a valid default feed filter.',
+      };
+    }
+    const now = Date.now();
+    db.transaction(() => {
+      if (hasSort && isArticleSort(candidate.sort)) {
+        upsertAppSetting(db, 'default_article_sort', candidate.sort, now);
+      }
+      if (hasFeedFilter && isFeedFilter(candidate.feedFilter)) {
+        upsertAppSetting(db, 'default_feed_filter', candidate.feedFilter, now);
+      }
+    }).immediate();
+    const defaults = getGlobalStreamDefaults(db);
+    return {
+      success: true,
+      defaultArticleSort: defaults.defaultArticleSort,
+      defaultFeedFilter: defaults.defaultFeedFilter,
+      message: 'Saved as default.',
+    };
+  }
 
   if (key === 'reset_training' && value === 'true') {
     const now = Date.now();
