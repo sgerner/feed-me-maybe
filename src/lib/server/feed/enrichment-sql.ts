@@ -11,10 +11,10 @@ export function sqlArticleNeedsEligibleCrawl(
   feedAlias = 'f',
 ): string {
   return `(
-    COALESCE(${feedAlias}.fetch_full_text, 0) = 1
-    AND (COALESCE(${articleAlias}.read, 0) = 0 OR COALESCE(${articleAlias}.saved, 0) = 1)
+    ${feedAlias}.fetch_full_text = 1
+    AND (${articleAlias}.read = 0 OR ${articleAlias}.saved = 1)
     AND NOT (
-      COALESCE(${articleAlias}.saved, 0) = 1
+      ${articleAlias}.saved = 1
       AND length(strip_html(COALESCE(${articleAlias}.content, ''))) > 0
     )
     AND TRIM(COALESCE(NULLIF(TRIM(${articleAlias}.external_url), ''), ${articleAlias}.url, '')) != ''
