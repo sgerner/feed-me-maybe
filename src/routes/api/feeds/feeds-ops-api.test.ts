@@ -5133,4 +5133,163 @@ describe('feed settings, refresh, and batch APIs', () => {
     });
     expect(fetcherMocks.fetchFeed).toHaveBeenCalledTimes(1);
   });
+
+  it('runs forced follow-ups from dispatchFeedRefresh, POST /api/feeds/batch, and PATCH /api/feeds/[id] after unforced exhaustion and reports completed status in GET /api/feeds/[id]/refresh', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { enqueueFeedFetch, getJob, runDueJobs } =
+      await import('#lib/server/feed/job-queue.ts');
+    const { PATCH } = await import('./[id]/+server');
+    const { GET: getRefresh, POST: postRefresh } =
+      await import('./[id]/refresh/+server');
+    const { POST: postBatch } = await import('./batch/+server');
+
+    const db = getDb();
+    const now = Date.now();
+    proxyMocks.hasConfiguredProxy.mockReturnValue(true);
+    proxyMocks.getConfiguredProxyBaseUrl.mockReturnValue(
+      'https://proxy.example',
+    );
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, error_count, created_at, updated_at)
+       VALUES ('api-followup-refresh', 'https://followup-refresh.example/rss', 'Refresh Followup', 1, 9, ?, ?),
+              ('api-followup-batch', 'https://followup-batch.example/rss', 'Batch Followup', 1, 9, ?, ?),
+              ('api-followup-patch', 'https://followup-patch.example/rss', 'Patch Followup', 1, 9, ?, ?),
+              ('api-proxy-supersede', 'https://proxy-sup.example/rss', 'Proxy Supersede', 1, 10, ?, ?)`,
+    ).run(now, now, now, now, now, now, now, now);
+
+    const runExhaustThenRecoverScenario = async (
+      feedId: string,
+      triggerFollowUp: () => Promise<Response>,
+    ) => {
+      let releaseUnforced!: () => void;
+      const entered = new Promise<void>((resolve) => {
+        fetcherMocks.fetchFeed
+          .mockImplementationOnce(async () => {
+            resolve();
+            await new Promise<void>((r) => {
+              releaseUnforced = r;
+            });
+            return {
+              success: false,
+              items: [],
+              httpStatus: 500,
+              error: 'HTTP 500 Upstream Error',
+            };
+          })
+          .mockResolvedValueOnce({
+            success: true,
+            httpStatus: 200,
+            subscriptionUrl: `https://${feedId}.example/rss`,
+            title: `${feedId} Recovered`,
+            items: [
+              {
+                guid: `${feedId}-item-1`,
+                url: `https://${feedId}.example/item-1`,
+                title: 'Recovered Item',
+                categories: [],
+              },
+            ],
+          });
+      });
+
+      const unforced = enqueueFeedFetch(feedId, { now });
+      db.prepare('UPDATE jobs SET attempts = 3 WHERE id = ?').run(unforced.id);
+      const worker = runDueJobs({ maxJobs: 1, jobId: unforced.id });
+      await entered;
+
+      const apiRes = await triggerFollowUp();
+      expect(apiRes.status).toBeLessThan(300);
+
+      releaseUnforced();
+      await worker;
+      await runDueJobs({ maxJobs: 4 });
+
+      expect(getJob(unforced.id)?.status).toBe('failed');
+      const refreshStatusRes = await getRefresh(
+        requestEvent('GET', undefined, { id: feedId }),
+      );
+      expect(refreshStatusRes.status).toBe(200);
+      const refreshBody = (await refreshStatusRes.json()) as {
+        job: { id: string; status: string };
+      };
+      expect(refreshBody.job.id).not.toBe(unforced.id);
+      expect(refreshBody.job.status).toBe('completed');
+      expect(
+        db
+          .prepare(
+            'SELECT error_count, poll_suspended_reason, last_fetch_status FROM feeds WHERE id = ?',
+          )
+          .get(feedId),
+      ).toEqual({
+        error_count: 0,
+        poll_suspended_reason: null,
+        last_fetch_status: 'success',
+      });
+    };
+
+    // 1. dispatchFeedRefresh (POST /api/feeds/[id]/refresh)
+    await runExhaustThenRecoverScenario('api-followup-refresh', async () =>
+      postRefresh(
+        requestEvent('POST', undefined, { id: 'api-followup-refresh' }),
+      ),
+    );
+
+    // 2. POST /api/feeds/batch (action: 'retry')
+    await runExhaustThenRecoverScenario('api-followup-batch', async () =>
+      postBatch(
+        requestEvent('POST', {
+          action: 'retry',
+          feedIds: ['api-followup-batch'],
+        }),
+      ),
+    );
+
+    // 3. PATCH /api/feeds/[id] (re-enabling / recovering feed)
+    await runExhaustThenRecoverScenario('api-followup-patch', async () => {
+      db.prepare(
+        "UPDATE feeds SET poll_suspended_reason = 'error_limit' WHERE id = ?",
+      ).run('api-followup-patch');
+      return PATCH(
+        requestEvent(
+          'PATCH',
+          { auth_username: 'updated-user' },
+          { id: 'api-followup-patch' },
+        ),
+      );
+    });
+
+    // 4. PATCH /api/feeds/[id] changing use_proxy supersedes failed retryAt floor so retry schedules immediately
+    const retryDeadline = Date.now() + 300_000;
+    db.prepare(
+      "UPDATE feeds SET poll_suspended_reason = 'error_limit' WHERE id = ?",
+    ).run('api-proxy-supersede');
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, completed_at, created_at)
+       VALUES ('proxy-failed-429', 'feed_fetch', 'failed', ?, ?, 'HTTP 429', 1, 4, ?, ?)`,
+    ).run(
+      JSON.stringify({ feedId: 'api-proxy-supersede' }),
+      JSON.stringify({ retryAt: retryDeadline }),
+      Date.now(),
+      Date.now(),
+    );
+    fetcherMocks.fetchFeed.mockResolvedValueOnce({
+      success: true,
+      httpStatus: 200,
+      subscriptionUrl: 'https://proxy-sup.example/rss',
+      title: 'Proxy Recovered',
+      items: [],
+    });
+    const patchProxyRes = await PATCH(
+      requestEvent('PATCH', { use_proxy: true }, { id: 'api-proxy-supersede' }),
+    );
+    expect(patchProxyRes.status).toBe(200);
+    await runDueJobs({ maxJobs: 4 });
+    const proxyStatusRes = await getRefresh(
+      requestEvent('GET', undefined, { id: 'api-proxy-supersede' }),
+    );
+    expect(
+      ((await proxyStatusRes.json()) as { job: { status: string } }).job.status,
+    ).toBe('completed');
+  });
 });

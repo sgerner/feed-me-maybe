@@ -322,6 +322,7 @@ type QueuedJobInsertOptions = {
   id?: string;
   type: string;
   payload: JobPayload;
+  result?: Record<string, unknown>;
   maxAttempts: number;
   scheduledAt?: number | null;
   now: number;
@@ -752,6 +753,33 @@ function settleProcessingJobOutcome(
     (candidate) => !isSupersedingFeedPayload(candidate.payload),
   );
 
+  if (supersedingSuccessors.length > 0) {
+    const supersededResult = { supersededBy: supersedingSuccessors[0].id };
+    const completedProcessing = markJobCompleted(
+      db,
+      id,
+      'processing',
+      supersededResult,
+      now,
+      {
+        attempts,
+        guardAttempt: {
+          attempts: expectedAttempts,
+          startedAt: expectedStartedAt,
+          exactStartedAt,
+        },
+      },
+    );
+    if (!completedProcessing) {
+      return 'stale';
+    }
+    releaseToken();
+    for (const duplicate of nonSupersedingSuccessors) {
+      markJobCompleted(db, duplicate.id, 'queued', supersededResult, now);
+    }
+    return 'superseded';
+  }
+
   if (exhausted) {
     const failedUpdate =
       failedResult !== undefined
@@ -830,7 +858,14 @@ function settleProcessingJobOutcome(
       }
     }
 
-    for (const duplicate of nonSupersedingSuccessors) {
+    const forcedSuccessors = nonSupersedingSuccessors.filter((candidate) =>
+      isForcedFeedPayload(candidate.payload),
+    );
+    const unforcedSuccessors = nonSupersedingSuccessors.filter(
+      (candidate) => !isForcedFeedPayload(candidate.payload),
+    );
+
+    for (const duplicate of unforcedSuccessors) {
       db.prepare(
         `
           UPDATE jobs
@@ -843,6 +878,57 @@ function settleProcessingJobOutcome(
           WHERE id = ? AND status = 'queued'
         `,
       ).run(attempts, message, now, duplicate.id);
+    }
+
+    if (forcedSuccessors.length > 0) {
+      const [target, ...extraForced] = forcedSuccessors;
+      const targetRetryAt = parseRetryAt(target.result.retryAt);
+      const activeTargetRetryAt =
+        targetRetryAt !== undefined && targetRetryAt > now
+          ? targetRetryAt
+          : undefined;
+      const incomingRetryAt = parseRetryAt(retryAt);
+      const activeIncomingRetryAt =
+        incomingRetryAt !== undefined && incomingRetryAt > now
+          ? incomingRetryAt
+          : undefined;
+      const rawForcedRetryAt = mergeRetryAt(
+        activeTargetRetryAt,
+        activeIncomingRetryAt,
+      );
+      const mergedForcedRetryAt = capAiTimestamp(type, rawForcedRetryAt, now);
+      if (mergedForcedRetryAt !== undefined) {
+        const nextScheduledAt = Math.max(
+          target.scheduledAt ?? now,
+          mergedForcedRetryAt,
+        );
+        const nextResult = {
+          ...target.result,
+          retryAt: mergedForcedRetryAt,
+        };
+        db.prepare(
+          `
+            UPDATE jobs
+            SET scheduled_at = ?,
+                result = ?
+            WHERE id = ? AND status = 'queued'
+          `,
+        ).run(nextScheduledAt, JSON.stringify(nextResult), target.id);
+      }
+      for (const extra of extraForced) {
+        markJobCompleted(
+          db,
+          extra.id,
+          'queued',
+          {
+            coalescedInto: target.id,
+            ...(mergedForcedRetryAt !== undefined
+              ? { retryAt: mergedForcedRetryAt }
+              : {}),
+          },
+          now,
+        );
+      }
     }
 
     if (webhookDeliveryId) {
@@ -905,33 +991,6 @@ function settleProcessingJobOutcome(
       }
     }
     return 'failed';
-  }
-
-  if (supersedingSuccessors.length > 0) {
-    const supersededResult = { supersededBy: supersedingSuccessors[0].id };
-    const completedProcessing = markJobCompleted(
-      db,
-      id,
-      'processing',
-      supersededResult,
-      now,
-      {
-        attempts,
-        guardAttempt: {
-          attempts: expectedAttempts,
-          startedAt: expectedStartedAt,
-          exactStartedAt,
-        },
-      },
-    );
-    if (!completedProcessing) {
-      return 'stale';
-    }
-    releaseToken();
-    for (const duplicate of nonSupersedingSuccessors) {
-      markJobCompleted(db, duplicate.id, 'queued', supersededResult, now);
-    }
-    return 'superseded';
   }
 
   if (nonSupersedingSuccessors.length > 0) {
@@ -1157,7 +1216,7 @@ function prepareQueuedJobInsert(db: DbConnection) {
       INSERT INTO jobs (
         id, type, status, payload, result, error_message, attempts,
         max_attempts, scheduled_at, created_at
-      ) VALUES (?, ?, 'queued', ?, '{}', '', 0, ?, ?, ?)
+      ) VALUES (?, ?, 'queued', ?, ?, '', 0, ?, ?, ?)
     `,
   );
   return (options: QueuedJobInsertOptions): string => {
@@ -1168,6 +1227,7 @@ function prepareQueuedJobInsert(db: DbConnection) {
       id,
       options.type,
       JSON.stringify(options.payload),
+      options.result ? JSON.stringify(options.result) : '{}',
       options.maxAttempts,
       scheduledAt,
       options.now,
@@ -1341,6 +1401,124 @@ const laneFeedTurn = new Map<
   string,
   Map<string, { seq: number; jobId: string }>
 >();
+function isFeedSuspendedForUnforcedPoll(
+  db: DbConnection,
+  feedId: string,
+): boolean {
+  const row = db
+    .prepare('SELECT poll_suspended_reason FROM feeds WHERE id = ?')
+    .get(feedId) as { poll_suspended_reason: string | null } | undefined;
+  const reason = row?.poll_suspended_reason?.trim() || '';
+  if (!reason) return false;
+  if (reason === CREDENTIALS_UNREADABLE_SUSPENDED_REASON) {
+    const secretRow = db
+      .prepare('SELECT auth_password, cookie_header FROM feeds WHERE id = ?')
+      .get(feedId) as
+      | {
+          auth_password: string | null;
+          cookie_header: string | null;
+        }
+      | undefined;
+    if (secretRow && !inspectStoredFeedSecrets(secretRow).hasUnreadableSecret) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function settleSuspendedUnforcedQueuedPolls(
+  db: DbConnection,
+  now: number,
+  options: {
+    jobId?: string | null;
+    feedId?: string | null;
+    includeDisabled?: boolean;
+  } = {},
+): void {
+  const candidates = db
+    .prepare(
+      `
+        SELECT j.id,
+               j.result,
+               f.poll_suspended_reason,
+               f.auth_password,
+               f.cookie_header
+        FROM jobs j
+        JOIN feeds f
+          ON f.id = CASE WHEN json_valid(j.payload) = 1
+                         THEN json_extract(j.payload, '$.feedId') END
+        WHERE j.status = 'queued'
+          AND j.type = ?
+          AND j.attempts < j.max_attempts
+          AND COALESCE(CASE WHEN json_valid(j.payload) = 1
+                            THEN json_extract(j.payload, '$.force') END, 0) != 1
+          AND (? IS NULL OR j.id = ?)
+          AND (? IS NULL OR f.id = ?)
+          AND (? = 1 OR f.enabled = 1)
+          AND COALESCE(f.poll_suspended_reason, '') != ''
+      `,
+    )
+    .all(
+      FEED_FETCH_JOB_TYPE,
+      options.jobId ?? null,
+      options.jobId ?? null,
+      options.feedId ?? null,
+      options.feedId ?? null,
+      options.includeDisabled ? 1 : 0,
+    ) as Array<{
+    id: string;
+    result: string | null;
+    poll_suspended_reason: string | null;
+    auth_password: string | null;
+    cookie_header: string | null;
+  }>;
+  if (candidates.length === 0) return;
+
+  for (const candidate of candidates) {
+    if (
+      candidate.poll_suspended_reason ===
+        CREDENTIALS_UNREADABLE_SUSPENDED_REASON &&
+      !inspectStoredFeedSecrets({
+        auth_password: candidate.auth_password,
+        cookie_header: candidate.cookie_header,
+      }).hasUnreadableSecret
+    ) {
+      continue;
+    }
+    const parsedResult = parseJsonObject(candidate.result);
+    const retryAt = parseRetryAt(parsedResult.retryAt);
+    if (retryAt !== undefined && retryAt > now) {
+      db.prepare(
+        `
+          UPDATE jobs
+          SET status = 'failed',
+              error_message = CASE
+                WHEN COALESCE(error_message, '') != '' THEN error_message
+                ELSE 'Feed polling is suspended'
+              END,
+              completed_at = ?,
+              started_at = NULL,
+              scheduled_at = NULL
+          WHERE id = ? AND status = 'queued'
+        `,
+      ).run(now, candidate.id);
+    } else {
+      db.prepare(
+        `
+          UPDATE jobs
+          SET status = 'completed',
+              result = '{"skipped":true,"reason":"poll_suspended"}',
+              error_message = '',
+              completed_at = ?,
+              started_at = NULL,
+              scheduled_at = NULL
+          WHERE id = ? AND status = 'queued'
+        `,
+      ).run(now, candidate.id);
+    }
+  }
+}
+
 function recoverProcessingJobsInternal(
   now: number,
   options: { ignoreLease: boolean },
@@ -1366,6 +1544,8 @@ function recoverProcessingJobsInternal(
       const feedIds = new Set<string>();
       const staleFeedIds = new Set<string>();
       const supersededFeeds = new Set<string>();
+      const expiredJobFeedIds = new Set<string>();
+      const firstAttemptJobFeedIds = new Set<string>();
       const abandonedFeedStarts = new Map<string, number>();
       const exhaustedFeeds = new Map<string, number>();
       const exhaustedCrawlArticleIds: string[] = [];
@@ -1382,6 +1562,20 @@ function recoverProcessingJobsInternal(
         event?: string;
       }> = [];
 
+      const expiredCandidates: Array<{
+        job: RawJobRow & { lease_started_at: number | null };
+        startedAt: number;
+        rawAttempts: number;
+        attempts: number;
+        maxAttempts: number;
+        baseExhausted: boolean;
+        jobPayload: Record<string, unknown>;
+        jobResult: Record<string, unknown>;
+        jobRetryAt: number | undefined;
+        scheduledAt: number;
+        feedId: string | null;
+      }> = [];
+
       for (const job of candidates) {
         const startedAt = Number(
           job.lease_started_at ?? job.started_at ?? job.created_at ?? 0,
@@ -1395,7 +1589,7 @@ function recoverProcessingJobsInternal(
           ? Math.max(0, rawAttempts - 1)
           : rawAttempts;
         const maxAttempts = Number(job.max_attempts || 0);
-        const exhausted = attempts >= maxAttempts;
+        const baseExhausted = attempts >= maxAttempts;
         const jobPayload = parseJsonObject(job.payload);
         const jobResult = parseJsonObject(job.result);
         const jobRetryAt = capAiTimestamp(
@@ -1409,6 +1603,299 @@ function recoverProcessingJobsInternal(
         );
         const scheduledAt =
           capAiTimestamp(job.type, rawScheduledAt, now) ?? rawScheduledAt;
+        const feedId = getFeedFetchPayloadId(job.type, jobPayload);
+        if (feedId) {
+          feedIds.add(feedId);
+          expiredJobFeedIds.add(feedId);
+          if (rawAttempts <= 1) {
+            firstAttemptJobFeedIds.add(feedId);
+          }
+          const prevStart = abandonedFeedStarts.get(feedId);
+          if (prevStart === undefined || startedAt < prevStart) {
+            abandonedFeedStarts.set(feedId, startedAt);
+          }
+          if (baseExhausted) exhaustedFeeds.set(feedId, startedAt);
+        }
+
+        expiredCandidates.push({
+          job,
+          startedAt,
+          rawAttempts,
+          attempts,
+          maxAttempts,
+          baseExhausted,
+          jobPayload,
+          jobResult,
+          jobRetryAt,
+          scheduledAt,
+          feedId,
+        });
+      }
+
+      const staleFetchLogs = (
+        ignoreLease
+          ? db
+              .prepare(
+                `
+                SELECT id, feed_id FROM feed_fetch_logs
+                WHERE status IN ('pending', 'fetching')
+              `,
+              )
+              .all()
+          : db
+              .prepare(
+                `
+                SELECT id, feed_id FROM feed_fetch_logs
+                WHERE status IN ('pending', 'fetching')
+                  AND COALESCE(started_at, created_at) <= ?
+              `,
+              )
+              .all(now - FEED_FETCH_LEASE_MS)
+      ) as Array<{
+        id: string;
+        feed_id: string;
+      }>;
+
+      const staleFetchLogIds = new Set<string>();
+      for (const log of staleFetchLogs) {
+        feedIds.add(log.feed_id);
+        staleFeedIds.add(log.feed_id);
+        staleFetchLogIds.add(log.id);
+      }
+
+      if (ignoreLease) {
+        const fetchingFeeds = db
+          .prepare(
+            "SELECT id FROM feeds WHERE last_fetch_status IN ('pending', 'fetching')",
+          )
+          .all() as Array<{ id: string }>;
+        for (const row of fetchingFeeds) {
+          feedIds.add(row.id);
+        }
+      }
+
+      const staleLogMessage = ignoreLease
+        ? 'Fetch interrupted by server restart'
+        : 'Fetch abandoned after its lease expired';
+
+      if (staleFetchLogs.length > 0) {
+        if (ignoreLease) {
+          db.prepare(
+            `
+            DELETE FROM feed_fetch_logs
+            WHERE status IN ('pending', 'fetching')
+          `,
+          ).run();
+        } else {
+          db.prepare(
+            `
+            UPDATE feed_fetch_logs
+            SET status = 'error',
+                error_message = ?,
+                completed_at = ?
+            WHERE status IN ('pending', 'fetching')
+              AND COALESCE(started_at, created_at) <= ?
+          `,
+          ).run(staleLogMessage, now, now - FEED_FETCH_LEASE_MS);
+        }
+      }
+
+      const hasQueuedSupersedingStmt = db.prepare(
+        `
+          SELECT 1 FROM jobs
+          WHERE type = ?
+            AND status = 'queued'
+            AND CASE WHEN json_valid(payload) = 1
+                     THEN json_extract(payload, '$.feedId') END = ?
+            AND COALESCE(CASE WHEN json_valid(payload) = 1
+                              THEN json_extract(payload, '$.supersedeProcessing') END, 0) = 1
+          LIMIT 1
+        `,
+      );
+      for (const feedId of feedIds) {
+        if (hasQueuedSupersedingStmt.get(FEED_FETCH_JOB_TYPE, feedId)) {
+          supersededFeeds.add(feedId);
+        }
+      }
+
+      for (const feedId of feedIds) {
+        const activeFetch = db
+          .prepare(
+            `
+            SELECT 1 FROM feed_fetch_logs
+            WHERE feed_id = ? AND status IN ('pending', 'fetching')
+            LIMIT 1
+          `,
+          )
+          .get(feedId);
+        if (activeFetch) continue;
+
+        if (supersededFeeds.has(feedId)) {
+          db.prepare(
+            `
+            UPDATE feeds
+            SET last_fetch_status = CASE
+                  WHEN last_fetch_status IN ('pending', 'fetching') THEN 'never'
+                  ELSE last_fetch_status
+                END,
+                updated_at = ?
+            WHERE id = ?
+          `,
+          ).run(now, feedId);
+          continue;
+        }
+
+        if (ignoreLease) {
+          const restoreFromLog = staleFeedIds.has(feedId) ? 1 : 0;
+          db.prepare(
+            `
+            UPDATE feeds
+            SET last_fetch_status = CASE
+                  WHEN ? = 1 OR last_fetch_status IN ('pending', 'fetching') THEN COALESCE(
+                    (
+                      SELECT status FROM feed_fetch_logs
+                      WHERE feed_id = feeds.id
+                        AND status IN ('success', 'error')
+                      ORDER BY COALESCE(completed_at, created_at) DESC, created_at DESC, rowid DESC
+                      LIMIT 1
+                    ),
+                    'never'
+                  )
+                  ELSE last_fetch_status
+                END,
+                updated_at = ?
+            WHERE id = ?
+          `,
+          ).run(restoreFromLog, now, feedId);
+          continue;
+        }
+
+        const exhausted = exhaustedFeeds.has(feedId);
+        const abandonedStart = abandonedFeedStarts.get(feedId) ?? null;
+        // Only inspect fetch logs created at/after the abandoned job started
+        // so 30-day-old errors superseded by newer successes are never copied.
+        const logAfterStart = db
+          .prepare(
+            `
+            SELECT id, status, created_at, error_message FROM feed_fetch_logs
+            WHERE feed_id = ?
+              AND (? IS NULL OR created_at >= ?)
+            ORDER BY created_at DESC, rowid DESC
+            LIMIT 1
+          `,
+          )
+          .get(feedId, abandonedStart, abandonedStart) as
+          | {
+              id: string;
+              status: string;
+              created_at: number;
+              error_message: string | null;
+            }
+          | undefined;
+
+        if (
+          logAfterStart?.status === 'success' ||
+          logAfterStart?.status === 'canceled'
+        ) {
+          continue;
+        }
+
+        const recoveredLog =
+          Boolean(logAfterStart) && staleFetchLogIds.has(logAfterStart!.id);
+        const missingErrorRow = !logAfterStart;
+        if (!recoveredLog && !missingErrorRow && !exhausted) continue;
+
+        const errorMessage = redactSecrets(
+          (recoveredLog && logAfterStart?.error_message) ||
+            logAfterStart?.error_message ||
+            staleLogMessage,
+        );
+
+        const isOrphanedLog = !expiredJobFeedIds.has(feedId);
+        const isFirstAttempt = firstAttemptJobFeedIds.has(feedId);
+        const shouldIncrementErrorCount =
+          isOrphanedLog || isFirstAttempt ? 1 : 0;
+
+        if (!recoveredLog && !missingErrorRow && exhausted) {
+          db.prepare(
+            `
+            UPDATE feeds
+            SET last_fetch_status = 'error',
+                last_error = ?,
+                error_count = MAX(COALESCE(error_count, 0), 1),
+                poll_suspended_reason = CASE
+                  WHEN COALESCE(poll_suspended_reason, '') != '' THEN poll_suspended_reason
+                  WHEN MAX(COALESCE(error_count, 0), 1) >= 10 THEN 'error_limit'
+                  ELSE poll_suspended_reason
+                END,
+                updated_at = ?
+            WHERE id = ?
+          `,
+          ).run(errorMessage, now, feedId);
+        } else {
+          db.prepare(
+            `
+            UPDATE feeds
+            SET last_fetch_status = 'error',
+                last_error = ?,
+                error_count = CASE
+                  WHEN COALESCE(error_count, 0) = 0 THEN 1
+                  WHEN ? = 1 THEN COALESCE(error_count, 0) + 1
+                  ELSE COALESCE(error_count, 0)
+                END,
+                poll_suspended_reason = CASE
+                  WHEN COALESCE(poll_suspended_reason, '') != '' THEN poll_suspended_reason
+                  WHEN (
+                    CASE
+                      WHEN COALESCE(error_count, 0) = 0 THEN 1
+                      WHEN ? = 1 THEN COALESCE(error_count, 0) + 1
+                      ELSE COALESCE(error_count, 0)
+                    END
+                  ) >= 10 THEN 'error_limit'
+                  ELSE poll_suspended_reason
+                END,
+                updated_at = ?
+            WHERE id = ?
+          `,
+          ).run(
+            errorMessage,
+            shouldIncrementErrorCount,
+            shouldIncrementErrorCount,
+            now,
+            feedId,
+          );
+        }
+
+        if (isFeedSuspendedForUnforcedPoll(db, feedId)) {
+          settleSuspendedUnforcedQueuedPolls(db, now, {
+            feedId,
+            includeDisabled: true,
+          });
+        }
+      }
+
+      for (const candidate of expiredCandidates) {
+        const {
+          job,
+          rawAttempts,
+          attempts,
+          maxAttempts,
+          baseExhausted,
+          jobPayload,
+          jobResult,
+          jobRetryAt,
+          scheduledAt,
+          feedId,
+        } = candidate;
+
+        const suspendedUnforcedPoll = Boolean(
+          !ignoreLease &&
+          feedId &&
+          !supersededFeeds.has(feedId) &&
+          !isForcedFeedPayload(jobPayload) &&
+          isFeedSuspendedForUnforcedPoll(db, feedId),
+        );
+        const exhausted = baseExhausted || suspendedUnforcedPoll;
         const message = ignoreLease
           ? !exhausted && attempts === 0
             ? ''
@@ -1416,15 +1903,6 @@ function recoverProcessingJobsInternal(
               ? job.error_message
               : `Reclaimed interrupted ${job.type} job on startup`
           : `Recovered abandoned ${job.type} job after its lease expired`;
-        const feedId = getFeedFetchPayloadId(job.type, jobPayload);
-        if (feedId) {
-          feedIds.add(feedId);
-          const prevStart = abandonedFeedStarts.get(feedId);
-          if (prevStart === undefined || startedAt < prevStart) {
-            abandonedFeedStarts.set(feedId, startedAt);
-          }
-          if (exhausted) exhaustedFeeds.set(feedId, startedAt);
-        }
 
         const crawlFailureResult =
           exhausted && job.type === ARTICLE_CRAWL_JOB_TYPE
@@ -1438,6 +1916,18 @@ function recoverProcessingJobsInternal(
                 ),
               }
             : undefined;
+        const feedFailureResult =
+          exhausted &&
+          job.type === FEED_FETCH_JOB_TYPE &&
+          jobRetryAt !== undefined &&
+          jobRetryAt > now
+            ? {
+                ...jobResult,
+                retryAt: jobRetryAt,
+              }
+            : undefined;
+        const failureResult = crawlFailureResult ?? feedFailureResult;
+
         const disposition = settleProcessingJobOutcome(db, {
           id: job.id,
           type: job.type,
@@ -1467,7 +1957,7 @@ function recoverProcessingJobsInternal(
           ...(jobRetryAt !== undefined
             ? { requeueResult: { ...jobResult, retryAt: jobRetryAt } }
             : {}),
-          ...(crawlFailureResult ? { failedResult: crawlFailureResult } : {}),
+          ...(failureResult ? { failedResult: failureResult } : {}),
         });
         if (disposition === 'stale') {
           continue;
@@ -1542,197 +2032,6 @@ function recoverProcessingJobsInternal(
             supersededFeeds.add(feedId);
           }
           jobsRequeued += 1;
-        }
-      }
-
-      const staleFetchLogs = (
-        ignoreLease
-          ? db
-              .prepare(
-                `
-                SELECT id, feed_id FROM feed_fetch_logs
-                WHERE status IN ('pending', 'fetching')
-              `,
-              )
-              .all()
-          : db
-              .prepare(
-                `
-                SELECT id, feed_id FROM feed_fetch_logs
-                WHERE status IN ('pending', 'fetching')
-                  AND COALESCE(started_at, created_at) <= ?
-              `,
-              )
-              .all(now - FEED_FETCH_LEASE_MS)
-      ) as Array<{
-        id: string;
-        feed_id: string;
-      }>;
-
-      const staleFetchLogIds = new Set<string>();
-      for (const log of staleFetchLogs) {
-        feedIds.add(log.feed_id);
-        staleFeedIds.add(log.feed_id);
-        staleFetchLogIds.add(log.id);
-      }
-
-      if (ignoreLease) {
-        const fetchingFeeds = db
-          .prepare(
-            "SELECT id FROM feeds WHERE last_fetch_status IN ('pending', 'fetching')",
-          )
-          .all() as Array<{ id: string }>;
-        for (const row of fetchingFeeds) {
-          feedIds.add(row.id);
-        }
-      }
-
-      const staleLogMessage = ignoreLease
-        ? 'Fetch interrupted by server restart'
-        : 'Fetch abandoned after its lease expired';
-
-      if (staleFetchLogs.length > 0) {
-        if (ignoreLease) {
-          db.prepare(
-            `
-            DELETE FROM feed_fetch_logs
-            WHERE status IN ('pending', 'fetching')
-          `,
-          ).run();
-        } else {
-          db.prepare(
-            `
-            UPDATE feed_fetch_logs
-            SET status = 'error',
-                error_message = ?,
-                completed_at = ?
-            WHERE status IN ('pending', 'fetching')
-              AND COALESCE(started_at, created_at) <= ?
-          `,
-          ).run(staleLogMessage, now, now - FEED_FETCH_LEASE_MS);
-        }
-      }
-
-      for (const feedId of feedIds) {
-        const activeFetch = db
-          .prepare(
-            `
-            SELECT 1 FROM feed_fetch_logs
-            WHERE feed_id = ? AND status IN ('pending', 'fetching')
-            LIMIT 1
-          `,
-          )
-          .get(feedId);
-        if (activeFetch) continue;
-
-        if (supersededFeeds.has(feedId)) {
-          db.prepare(
-            `
-            UPDATE feeds
-            SET last_fetch_status = CASE
-                  WHEN last_fetch_status IN ('pending', 'fetching') THEN 'never'
-                  ELSE last_fetch_status
-                END,
-                updated_at = ?
-            WHERE id = ?
-          `,
-          ).run(now, feedId);
-          continue;
-        }
-
-        const exhausted = exhaustedFeeds.has(feedId);
-        if (ignoreLease && !exhausted) {
-          const restoreFromLog = staleFeedIds.has(feedId) ? 1 : 0;
-          db.prepare(
-            `
-            UPDATE feeds
-            SET last_fetch_status = CASE
-                  WHEN ? = 1 OR last_fetch_status IN ('pending', 'fetching') THEN COALESCE(
-                    (
-                      SELECT status FROM feed_fetch_logs
-                      WHERE feed_id = feeds.id
-                        AND status IN ('success', 'error')
-                      ORDER BY COALESCE(completed_at, created_at) DESC, created_at DESC, rowid DESC
-                      LIMIT 1
-                    ),
-                    'never'
-                  )
-                  ELSE last_fetch_status
-                END,
-                updated_at = ?
-            WHERE id = ?
-          `,
-          ).run(restoreFromLog, now, feedId);
-          continue;
-        }
-
-        const abandonedStart = abandonedFeedStarts.get(feedId) ?? null;
-        // Only inspect fetch logs created at/after the abandoned job started
-        // so 30-day-old errors superseded by newer successes are never copied.
-        const logAfterStart = db
-          .prepare(
-            `
-            SELECT id, status, created_at, error_message FROM feed_fetch_logs
-            WHERE feed_id = ?
-              AND (? IS NULL OR created_at >= ?)
-            ORDER BY created_at DESC, rowid DESC
-            LIMIT 1
-          `,
-          )
-          .get(feedId, abandonedStart, abandonedStart) as
-          | {
-              id: string;
-              status: string;
-              created_at: number;
-              error_message: string | null;
-            }
-          | undefined;
-
-        if (
-          logAfterStart?.status === 'success' ||
-          logAfterStart?.status === 'canceled'
-        ) {
-          continue;
-        }
-
-        const recoveredLog =
-          Boolean(logAfterStart) && staleFetchLogIds.has(logAfterStart!.id);
-        const missingErrorRow = !logAfterStart;
-        if (!recoveredLog && !missingErrorRow && !exhausted) continue;
-
-        const errorMessage = redactSecrets(
-          (recoveredLog && logAfterStart?.error_message) ||
-            logAfterStart?.error_message ||
-            staleLogMessage,
-        );
-
-        if (!recoveredLog && !missingErrorRow && exhausted) {
-          db.prepare(
-            `
-            UPDATE feeds
-            SET last_fetch_status = 'error',
-                last_error = ?,
-                error_count = MAX(COALESCE(error_count, 0), 1),
-                updated_at = ?
-            WHERE id = ?
-          `,
-          ).run(errorMessage, now, feedId);
-        } else {
-          db.prepare(
-            `
-            UPDATE feeds
-            SET last_fetch_status = 'error',
-                last_error = ?,
-                error_count = COALESCE(error_count, 0) + 1,
-                poll_suspended_reason = CASE
-                  WHEN COALESCE(poll_suspended_reason, '') != '' THEN poll_suspended_reason
-                  WHEN COALESCE(error_count, 0) + 1 >= 10 THEN 'error_limit'
-                  ELSE poll_suspended_reason
-                END,
-                updated_at = ?
-            WHERE id = ?
-          `,
-          ).run(errorMessage, now, feedId);
         }
       }
 
@@ -1846,6 +2145,84 @@ type JobRunControl = {
 };
 let runControl: JobRunControl | null = null;
 
+export function registerPendingFeedFollowUpJobs(
+  jobIds: Iterable<string>,
+): void {
+  if (!runControl) return;
+  for (const jobId of jobIds) {
+    if (jobId) {
+      runControl.pendingFollowUpJobIds.add(jobId);
+    }
+  }
+}
+
+function readUnexpiredFailedFeedRetryAt(
+  db: DbConnection,
+  feedId: string,
+  now: number,
+): number | undefined {
+  const row = db
+    .prepare(
+      `
+        SELECT MAX(
+          CASE
+            WHEN json_valid(result) = 1
+            THEN CAST(json_extract(result, '$.retryAt') AS INTEGER)
+          END
+        ) AS max_retry_at
+        FROM jobs
+        WHERE type = ?
+          AND status = 'failed'
+          AND CASE WHEN json_valid(payload) = 1
+                   THEN json_extract(payload, '$.feedId') END = ?
+          AND COALESCE(
+                CASE WHEN json_valid(result) = 1
+                     THEN json_extract(result, '$.permanent') END,
+                0
+              ) != 1
+          AND COALESCE(
+                CASE WHEN json_valid(result) = 1
+                     THEN json_extract(result, '$.reason') END,
+                ''
+              ) != 'superseded'
+          AND COALESCE(
+                CASE WHEN json_valid(result) = 1
+                     THEN CAST(json_extract(result, '$.retryAt') AS INTEGER) END,
+                0
+              ) > ?
+      `,
+    )
+    .get(FEED_FETCH_JOB_TYPE, feedId, now) as
+    { max_retry_at: number | null } | undefined;
+  return parseRetryAt(row?.max_retry_at ?? undefined);
+}
+
+function supersedeFailedFeedRetryFloors(
+  db: DbConnection,
+  feedId: string,
+  now: number,
+): void {
+  db.prepare(
+    `
+      UPDATE jobs
+      SET result = CASE
+            WHEN json_valid(result) = 1
+            THEN json_set(result, '$.reason', 'superseded')
+            ELSE '{"reason":"superseded"}'
+          END
+      WHERE type = ?
+        AND status = 'failed'
+        AND CASE WHEN json_valid(payload) = 1
+                 THEN json_extract(payload, '$.feedId') END = ?
+        AND COALESCE(
+              CASE WHEN json_valid(result) = 1
+                   THEN CAST(json_extract(result, '$.retryAt') AS INTEGER) END,
+              0
+            ) > ?
+    `,
+  ).run(FEED_FETCH_JOB_TYPE, feedId, now);
+}
+
 function enqueueJob(
   type: string,
   payload: JobPayload,
@@ -1886,6 +2263,13 @@ function enqueueJob(
     const supersedeProcessing = feedPayload?.supersedeProcessing === true;
     const resetAttempts = options.resetAttempts === true || supersedeProcessing;
     const explicitJevRefresh = type === JEV_PROCESS_JOB_TYPE;
+    if (type === FEED_FETCH_JOB_TYPE && supersedeProcessing) {
+      supersedeFailedFeedRetryFloors(db, value, now);
+    }
+    const failedFeedRetryFloor =
+      type === FEED_FETCH_JOB_TYPE && !supersedeProcessing
+        ? readUnexpiredFailedFeedRetryAt(db, value, now)
+        : undefined;
     const existingProcessing = readActiveJobByStatus(
       type,
       key,
@@ -1908,7 +2292,7 @@ function enqueueJob(
       ) {
         const rawRetryFloor = supersedeProcessing
           ? undefined
-          : parseRetryAt(existingQueued.result.retryAt);
+          : mergeRetryAt(existingQueued.result.retryAt, failedFeedRetryFloor);
         const boundedRetryFloor = capAiTimestamp(type, rawRetryFloor, now);
         const existingSchedule =
           existingQueued.scheduledAt == null
@@ -1954,6 +2338,26 @@ function enqueueJob(
           resetAttempts ? 1 : 0,
           maxAttempts,
           JSON.stringify(nextPayload),
+          JSON.stringify(nextResult),
+          existingQueued.id,
+        );
+      } else if (
+        failedFeedRetryFloor !== undefined &&
+        (existingQueued.scheduledAt ?? 0) < failedFeedRetryFloor
+      ) {
+        const nextResult: Record<string, unknown> = {
+          ...existingQueued.result,
+          retryAt: failedFeedRetryFloor,
+        };
+        db.prepare(
+          `
+            UPDATE jobs
+            SET scheduled_at = MAX(COALESCE(scheduled_at, 0), ?),
+                result = ?
+            WHERE id = ? AND status = 'queued'
+          `,
+        ).run(
+          failedFeedRetryFloor,
           JSON.stringify(nextResult),
           existingQueued.id,
         );
@@ -2022,11 +2426,32 @@ function enqueueJob(
       queuedBehindProcessing = true;
     }
 
+    const processingRetryAt =
+      type === FEED_FETCH_JOB_TYPE && !supersedeProcessing && existingProcessing
+        ? parseRetryAt(existingProcessing.result.retryAt)
+        : undefined;
+    const activeProcessingRetryFloor =
+      processingRetryAt !== undefined && processingRetryAt > now
+        ? processingRetryAt
+        : undefined;
+    const insertRetryFloor = capAiTimestamp(
+      type,
+      mergeRetryAt(failedFeedRetryFloor, activeProcessingRetryFloor),
+      now,
+    );
+    const effectiveInsertScheduledAt =
+      scheduledAt === null
+        ? (insertRetryFloor ?? null)
+        : Math.max(scheduledAt, insertRetryFloor ?? 0);
+
     return insertQueuedJobRecord(db, {
       type,
       payload,
       maxAttempts,
-      scheduledAt,
+      scheduledAt: effectiveInsertScheduledAt,
+      ...(insertRetryFloor !== undefined
+        ? { result: { retryAt: insertRetryFloor } }
+        : {}),
       now,
     });
   });
@@ -5908,7 +6333,8 @@ export function getLatestFeedFetchJob(feedId: string): JobRecord | null {
                    THEN COALESCE(completed_at, started_at, created_at)
                  END DESC,
                  created_at DESC,
-                 id ASC
+                 CASE WHEN status = 'queued' THEN id END ASC,
+                 rowid DESC
         LIMIT 1
       `,
     )
@@ -6655,6 +7081,9 @@ export function claimNextJob(
         options.jobId ?? null,
         options.jobId ?? null,
       );
+      settleSuspendedUnforcedQueuedPolls(db, now, {
+        jobId: options.jobId ?? null,
+      });
     }
 
     let chosenRow: RawJobRow | undefined;
@@ -7454,10 +7883,17 @@ function failOrRetryJob(
     Boolean(providerRejection?.permanent) ||
     isPermanentSafeFetchError(networkError) ||
     ssrfBlocked;
+  const payloadFeedId = getFeedFetchPayloadId(job.type, job.payload);
+  const unforcedSuspendedFeed = Boolean(
+    payloadFeedId &&
+    !isForcedFeedPayload(job.payload) &&
+    isFeedSuspendedForUnforcedPoll(db, payloadFeedId),
+  );
   const exhausted =
     job.attempts >= job.maxAttempts ||
     permanentCause ||
-    Boolean(feedJobError?.settleImmediately);
+    Boolean(feedJobError?.settleImmediately) ||
+    unforcedSuspendedFeed;
   const chainRetryAt = chain
     .map((item) =>
       item && typeof item === 'object'
@@ -7465,8 +7901,16 @@ function failOrRetryJob(
         : undefined,
     )
     .find((value): value is number => value !== undefined);
-  const rawRetryAt =
+  const rawErrorRetryAt =
     providerRejection?.retryAt ?? feedJobError?.retryAt ?? chainRetryAt;
+  const priorJobRetryAt = parseRetryAt(job.result.retryAt);
+  const unexpiredPriorRetryAt =
+    !permanentCause &&
+    priorJobRetryAt !== undefined &&
+    priorJobRetryAt > failedAt
+      ? priorJobRetryAt
+      : undefined;
+  const rawRetryAt = mergeRetryAt(rawErrorRetryAt, unexpiredPriorRetryAt);
   const effectiveRetryAt = capAiTimestamp(job.type, rawRetryAt, failedAt);
   const rawScheduledAt = Math.max(
     failedAt + getRetryDelayMs(job.attempts),
@@ -7484,10 +7928,15 @@ function failOrRetryJob(
           effectiveRetryAt ?? 0,
         )
       : undefined;
+  const hasUnexpiredRetryAt =
+    !permanentCause &&
+    effectiveRetryAt !== undefined &&
+    effectiveRetryAt > failedAt;
 
   const failureResult: Record<string, unknown> = {
     ...(permanentFlag ? { permanent: true } : {}),
     ...(truncationFlag ? { truncation: true } : {}),
+    ...(hasUnexpiredRetryAt ? { retryAt: effectiveRetryAt } : {}),
     ...(isCrawl
       ? {
           retryable: crawlRetryable,
@@ -7662,7 +8111,7 @@ function failOrRetryJob(
         message,
         now: failedAt,
         scheduleFloor: effectiveScheduleFloor,
-        retryAt: effectiveCrawlRetryAt,
+        retryAt: !permanentCause ? effectiveCrawlRetryAt : undefined,
         requeueResult: effectiveRequeueResult,
         failedResult: effectiveFailureResult,
         webhookMeta: {
@@ -7775,11 +8224,16 @@ async function executeJob(
       now: getJobNow,
     });
     if (!result.success && !result.skipped) {
+      const suspendedAfterIngest =
+        !force && isFeedSuspendedForUnforcedPoll(db, feedId);
       throw new FeedJobError(
         result.error || 'Feed ingestion failed',
         Boolean(result.permanentFailure),
         result.retryAt,
-        result.httpStatus,
+        {
+          httpStatus: result.httpStatus,
+          ...(suspendedAfterIngest ? { settleImmediately: true } : {}),
+        },
       );
     }
     return result as unknown as Record<string, unknown>;

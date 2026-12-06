@@ -10,6 +10,7 @@ import {
 import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
 
 const jevMocks = vi.hoisted(() => ({
+  isJevConfigured: vi.fn(() => false),
   isRankingProviderConfigured: vi.fn(() => true),
   processJevArticle: vi.fn(async () => undefined),
 }));
@@ -17,7 +18,10 @@ const aiMocks = vi.hoisted(() => ({
   processArticle: vi.fn(async (): Promise<void> => undefined),
 }));
 
-vi.mock('#lib/server/ai/jev.ts', () => jevMocks);
+vi.mock('#lib/server/ai/jev.ts', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('#lib/server/ai/jev.ts')>()),
+  ...jevMocks,
+}));
 vi.mock('#lib/server/ai/processor.ts', () => aiMocks);
 
 describe('feed job queue', () => {
@@ -3195,7 +3199,7 @@ describe('feed job queue', () => {
         getEffectivePollIntervalMins(15, 0, 15, feed503Row.error_count),
       ).toBe(30);
 
-      // 3. Permanent failure fails non-superseding queued duplicate immediately
+      // 3. Permanent failure fails unforced queued duplicate immediately while keeping forced follow-up queued
       fetchSpy.mockReset();
       db.prepare(
         'INSERT INTO feeds (id, url, enabled, error_count, created_at, updated_at) VALUES (?, ?, 1, 0, ?, ?)',
@@ -3205,16 +3209,24 @@ describe('feed job queue', () => {
       const gate410 = new Promise<void>((resolve) => {
         release410 = resolve;
       });
-      fetchSpy.mockImplementationOnce(async () => {
-        await gate410;
-        return {
-          success: false,
+      fetchSpy
+        .mockImplementationOnce(async () => {
+          await gate410;
+          return {
+            success: false,
+            items: [],
+            httpStatus: 410,
+            permanentFailure: true,
+            error: 'HTTP 410 Gone',
+          };
+        })
+        .mockResolvedValueOnce({
+          success: true,
+          httpStatus: 200,
+          subscriptionUrl: 'https://gone.example/rss',
+          title: 'Restored Feed',
           items: [],
-          httpStatus: 410,
-          permanentFailure: true,
-          error: 'HTTP 410 Gone',
-        };
-      });
+        });
 
       const poll410 = enqueueFeedFetch('feed-410', { now });
       const run410 = runDueJobs({ now, maxJobs: 4 });
@@ -3223,6 +3235,10 @@ describe('feed job queue', () => {
         force: true,
         now: now + 10,
       });
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, scheduled_at, created_at)
+         VALUES ('poll-410-unforced-dup', 'feed_fetch', 'queued', ?, '{}', '', 0, 4, ?, ?)`,
+      ).run(JSON.stringify({ feedId: 'feed-410' }), now + 15, now + 15);
       release410();
       await run410;
 
@@ -3231,11 +3247,16 @@ describe('feed job queue', () => {
         status: 'failed',
         attempts: 1,
       });
+      expect(getJob('poll-410-unforced-dup')).toBeNull();
       expect(getJob(manual410.id)).toMatchObject({
-        status: 'failed',
-        attempts: 1,
-        errorMessage: 'HTTP 410 Gone',
+        status: 'queued',
+        attempts: 0,
+        errorMessage: '',
       });
+
+      await runDueJobs({ now: now + 20, maxJobs: 2 });
+      expect(getJob(manual410.id)?.status).toBe('completed');
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
 
       // 4. supersedeProcessing successor is left untouched when old processing job fails
       const ingester = await import('./ingester');
@@ -4951,7 +4972,7 @@ describe('feed job queue', () => {
       expiredStart + 200,
     );
 
-    // 3. Exhausted processing job fails non-superseding queued duplicate
+    // 3. Exhausted processing job fails unforced queued duplicate while keeping forced follow-up queued
     insertJob.run(
       'rec-exh-proc',
       'processing',
@@ -4965,12 +4986,22 @@ describe('feed job queue', () => {
     insertJob.run(
       'rec-exh-dup',
       'queued',
-      JSON.stringify({ feedId: 'rec-exhausted', force: true }),
+      JSON.stringify({ feedId: 'rec-exhausted' }),
       '{}',
       0,
       now - 100,
       null,
       expiredStart + 100,
+    );
+    insertJob.run(
+      'rec-exh-forced',
+      'queued',
+      JSON.stringify({ feedId: 'rec-exhausted', force: true }),
+      '{}',
+      0,
+      now - 50,
+      null,
+      expiredStart + 150,
     );
 
     // 4. Uncoalesced recovery requeues with exponential backoff and leaves `result` untouched
@@ -5016,6 +5047,11 @@ describe('feed job queue', () => {
     expect(getJob('rec-exh-dup')).toMatchObject({
       status: 'failed',
       attempts: 4,
+    });
+    expect(getJob('rec-exh-forced')).toMatchObject({
+      status: 'queued',
+      attempts: 0,
+      errorMessage: '',
     });
 
     expect(getJob('rec-uncoal-proc')).toMatchObject({
@@ -8449,5 +8485,386 @@ describe('feed job queue', () => {
       { id: 'art-jev-hidden', jev_error: 'Provider HTTP 502' },
       { id: 'art-jev-rejected', jev_error: 'Rejected' },
     ]);
+  });
+
+  it('deduplicates multi-attempt lease recovery errors, settles hung and Retry-After 10th-error polls terminally, and preserves retryAt floors for forced retries', async () => {
+    const {
+      enqueueFeedFetch,
+      FEED_FETCH_LEASE_MS,
+      getJob,
+      getRetryDelayMs,
+      reclaimInterruptedProcessingJobs,
+      recoverAbandonedJobs,
+      runDueJobs,
+    } = await import('./job-queue');
+    const fetcher = await import('./fetcher');
+    const { load: loadStatusPage } =
+      await import('../../../routes/settings/status/+page.server');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    let clock = 200_000_000;
+
+    // 1. Expiring all 4 attempt leases of one feed_fetch job increases feeds.error_count by 1 instead of 4
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, error_count, created_at, updated_at)
+       VALUES ('feed-4-leases', 'https://four-leases.example/rss', 'Four Leases', 1, 0, ?, ?)`,
+    ).run(clock, clock);
+    const fourLeaseJob = enqueueFeedFetch('feed-4-leases', { now: clock });
+
+    for (let attempt = 1; attempt <= 4; attempt++) {
+      db.prepare(
+        `UPDATE jobs
+         SET status = 'processing',
+             attempts = ?,
+             started_at = ?,
+             scheduled_at = ?
+         WHERE id = ?`,
+      ).run(attempt, clock, clock, fourLeaseJob.id);
+      db.prepare(
+        `INSERT INTO feed_fetch_logs (id, feed_id, status, started_at, created_at)
+         VALUES (?, 'feed-4-leases', 'fetching', ?, ?)`,
+      ).run(`lease-log-${attempt}`, clock, clock);
+      clock += FEED_FETCH_LEASE_MS + 1_000;
+      const rec = recoverAbandonedJobs(clock);
+      expect(rec).toEqual({
+        jobsRequeued: attempt < 4 ? 1 : 0,
+        jobsFailed: attempt === 4 ? 1 : 0,
+        fetchLogsRecovered: 1,
+      });
+      clock += getRetryDelayMs(attempt) + 1_000;
+    }
+
+    expect(getJob(fourLeaseJob.id)?.status).toBe('failed');
+    expect(
+      db
+        .prepare(
+          'SELECT error_count, poll_suspended_reason FROM feeds WHERE id = ?',
+        )
+        .get('feed-4-leases'),
+    ).toEqual({
+      error_count: 1,
+      poll_suspended_reason: null,
+    });
+
+    // Zero error_count on attempt > 1 (after concurrent reset), orphaned logs, and startup ignoreLease invariants
+    db.prepare('UPDATE feeds SET error_count = 0 WHERE id = ?').run(
+      'feed-4-leases',
+    );
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, scheduled_at, started_at, created_at)
+       VALUES ('zero-reset-attempt2', 'feed_fetch', 'processing', ?, '{}', '', 2, 4, ?, ?, ?)`,
+    ).run(JSON.stringify({ feedId: 'feed-4-leases' }), clock, clock, clock);
+    db.prepare(
+      `INSERT INTO feed_fetch_logs (id, feed_id, status, started_at, created_at)
+       VALUES ('zero-reset-log', 'feed-4-leases', 'fetching', ?, ?)`,
+    ).run(clock, clock);
+    clock += FEED_FETCH_LEASE_MS + 1_000;
+    recoverAbandonedJobs(clock);
+    expect(
+      db
+        .prepare('SELECT error_count FROM feeds WHERE id = ?')
+        .pluck()
+        .get('feed-4-leases'),
+    ).toBe(1);
+
+    // Orphaned stale log without processing job increments error_count
+    db.prepare("DELETE FROM jobs WHERE id = 'zero-reset-attempt2'").run();
+    db.prepare(
+      `INSERT INTO feed_fetch_logs (id, feed_id, status, started_at, created_at)
+       VALUES ('orphan-log-1', 'feed-4-leases', 'fetching', ?, ?)`,
+    ).run(clock, clock);
+    clock += FEED_FETCH_LEASE_MS + 1_000;
+    recoverAbandonedJobs(clock);
+    expect(
+      db
+        .prepare('SELECT error_count FROM feeds WHERE id = ?')
+        .pluck()
+        .get('feed-4-leases'),
+    ).toBe(2);
+
+    // reclaimInterruptedProcessingJobs (ignoreLease: true) never increments error_count even at max attempts
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, scheduled_at, started_at, created_at)
+       VALUES ('startup-reclaim-max', 'feed_fetch', 'processing', ?, '{}', '', 5, 4, ?, ?, ?)`,
+    ).run(JSON.stringify({ feedId: 'feed-4-leases' }), clock, clock, clock);
+    db.prepare(
+      `INSERT INTO feed_fetch_logs (id, feed_id, status, started_at, created_at)
+       VALUES ('startup-reclaim-log', 'feed-4-leases', 'fetching', ?, ?)`,
+    ).run(clock, clock);
+    reclaimInterruptedProcessingJobs(clock + 100);
+    expect(
+      db
+        .prepare('SELECT error_count FROM feeds WHERE id = ?')
+        .pluck()
+        .get('feed-4-leases'),
+    ).toBe(2);
+
+    // Superseding URL edit during attempt 4/4 at error_count = 9 supersedes cleanly without incrementing error_count or setting error_limit
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, error_count, created_at, updated_at)
+       VALUES ('feed-sup-9', 'https://new-url.example/rss', 'Supersede 9', 1, 9, ?, ?)`,
+    ).run(clock, clock);
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, scheduled_at, started_at, created_at)
+       VALUES ('sup-9-proc', 'feed_fetch', 'processing', ?, '{}', '', 4, 4, ?, ?, ?),
+              ('sup-9-next', 'feed_fetch', 'queued', ?, '{}', '', 0, 4, ?, NULL, ?)`,
+    ).run(
+      JSON.stringify({ feedId: 'feed-sup-9' }),
+      clock,
+      clock,
+      clock,
+      JSON.stringify({
+        feedId: 'feed-sup-9',
+        force: true,
+        supersedeProcessing: true,
+      }),
+      clock + 50,
+      clock + 50,
+    );
+    db.prepare(
+      `INSERT INTO feed_fetch_logs (id, feed_id, status, started_at, created_at)
+       VALUES ('sup-9-log', 'feed-sup-9', 'fetching', ?, ?)`,
+    ).run(clock, clock);
+    clock += FEED_FETCH_LEASE_MS + 1_000;
+    expect(recoverAbandonedJobs(clock)).toMatchObject({
+      jobsRequeued: 1,
+      jobsFailed: 0,
+    });
+    expect(
+      db
+        .prepare(
+          'SELECT error_count, poll_suspended_reason FROM feeds WHERE id = ?',
+        )
+        .get('feed-sup-9'),
+    ).toEqual({
+      error_count: 9,
+      poll_suspended_reason: null,
+    });
+    expect(getJob('sup-9-proc')?.status).toBe('completed');
+    expect(getJob('sup-9-next')?.status).toBe('queued');
+    db.prepare("DELETE FROM jobs WHERE id = 'sup-9-next'").run();
+
+    // 2. Hung unforced polls set poll_suspended_reason = 'error_limit' on the 10th poll and leave zero queued jobs
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, error_count, created_at, updated_at)
+       VALUES ('feed-hung-10', 'https://hung-ten.example/rss', 'Hung Ten', 1, 0, ?, ?)`,
+    ).run(clock, clock);
+    for (let pollNum = 1; pollNum <= 10; pollNum++) {
+      const pollJob = enqueueFeedFetch('feed-hung-10', { now: clock });
+      // On the 10th poll, expire on attempt 1! It must suspend AND fail terminally without requeuing attempts 2..4.
+      const maxAttemptToExpire = pollNum === 10 ? 1 : 4;
+      for (let attempt = 1; attempt <= maxAttemptToExpire; attempt++) {
+        db.prepare(
+          `UPDATE jobs
+           SET status = 'processing',
+               attempts = ?,
+               started_at = ?,
+               scheduled_at = ?
+           WHERE id = ?`,
+        ).run(attempt, clock, clock, pollJob.id);
+        db.prepare(
+          `INSERT INTO feed_fetch_logs (id, feed_id, status, started_at, created_at)
+           VALUES (?, 'feed-hung-10', 'fetching', ?, ?)`,
+        ).run(`hung-${pollNum}-${attempt}`, clock, clock);
+        if (pollNum === 10) {
+          db.prepare(
+            `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, scheduled_at, created_at)
+             VALUES ('hung-10-unforced-dup', 'feed_fetch', 'queued', ?, '{}', '', 0, 4, ?, ?)`,
+          ).run(
+            JSON.stringify({ feedId: 'feed-hung-10' }),
+            clock + 100,
+            clock + 100,
+          );
+        }
+        clock += FEED_FETCH_LEASE_MS + 1_000;
+        recoverAbandonedJobs(clock);
+        clock += getRetryDelayMs(attempt) + 1_000;
+      }
+      expect(getJob(pollJob.id)?.status).toBe('failed');
+    }
+
+    expect(
+      db
+        .prepare(
+          'SELECT error_count, poll_suspended_reason FROM feeds WHERE id = ?',
+        )
+        .get('feed-hung-10'),
+    ).toEqual({
+      error_count: 10,
+      poll_suspended_reason: 'error_limit',
+    });
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE status IN ('queued', 'processing') AND json_extract(payload, '$.feedId') = 'feed-hung-10'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(0);
+
+    // 3. 10th-error HTTP 429 and 503 with Retry-After fail unforced poll terminally, keep /settings/status jobCount at 0, and enforce retryAt floor on forced retry
+    db.prepare(
+      "DELETE FROM jobs WHERE status IN ('queued', 'processing')",
+    ).run();
+    const fetchSpy = vi.spyOn(fetcher, 'fetchFeed');
+    try {
+      const now = Date.now();
+      const retry429At = now + 180_000;
+      const retry503At = now + 240_000;
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, enabled, error_count, created_at, updated_at)
+         VALUES ('feed-10th-429', 'https://ten-429.example/rss', 'Ten 429', 1, 9, ?, ?),
+                ('feed-10th-503', 'https://ten-503.example/rss', 'Ten 503', 1, 9, ?, ?),
+                ('feed-followup-429', 'https://followup-429.example/rss', 'Followup 429', 1, 9, ?, ?)`,
+      ).run(now, now, now, now, now, now);
+
+      fetchSpy
+        .mockResolvedValueOnce({
+          success: false,
+          items: [],
+          httpStatus: 429,
+          retryAt: retry429At,
+          error: 'HTTP 429 Too Many Requests',
+        })
+        .mockResolvedValueOnce({
+          success: false,
+          items: [],
+          httpStatus: 503,
+          retryAt: retry503At,
+          error: 'HTTP 503 Service Unavailable',
+        });
+
+      const poll429 = enqueueFeedFetch('feed-10th-429', { now });
+      const poll503 = enqueueFeedFetch('feed-10th-503', { now });
+      await runDueJobs({ now, maxJobs: 4 });
+
+      expect(getJob(poll429.id)).toMatchObject({
+        status: 'failed',
+        attempts: 1,
+        result: { retryAt: retry429At },
+      });
+      expect(getJob(poll503.id)).toMatchObject({
+        status: 'failed',
+        attempts: 1,
+        result: { retryAt: retry503At },
+      });
+      expect(
+        db
+          .prepare(
+            'SELECT error_count, poll_suspended_reason FROM feeds WHERE id = ?',
+          )
+          .get('feed-10th-429'),
+      ).toEqual({ error_count: 10, poll_suspended_reason: 'error_limit' });
+      expect(
+        db
+          .prepare(
+            'SELECT error_count, poll_suspended_reason FROM feeds WHERE id = ?',
+          )
+          .get('feed-10th-503'),
+      ).toEqual({ error_count: 10, poll_suspended_reason: 'error_limit' });
+
+      const statusData = (await loadStatusPage({
+        locals: { sessionId: 'session-status-check' },
+      } as never)) as { jobCount: number };
+      expect(statusData.jobCount).toBe(0);
+
+      // Forced retry after 10th-error Retry-After schedules at the preserved retryAt deadline
+      const forcedRetry429 = enqueueFeedFetch('feed-10th-429', {
+        force: true,
+        resetAttempts: true,
+        now: now + 5_000,
+      });
+      expect(forcedRetry429).toMatchObject({
+        status: 'queued',
+        attempts: 0,
+        scheduledAt: retry429At,
+        result: { retryAt: retry429At },
+      });
+
+      const forcedRetry503 = enqueueFeedFetch('feed-10th-503', {
+        force: true,
+        resetAttempts: true,
+        now: now + 5_000,
+      });
+      expect(forcedRetry503).toMatchObject({
+        status: 'queued',
+        attempts: 0,
+        scheduledAt: retry503At,
+        result: { retryAt: retry503At },
+      });
+
+      // Superseding URL change clears the failed retryAt floor and schedules immediately
+      const superseded503 = enqueueFeedFetch('feed-10th-503', {
+        force: true,
+        supersedeProcessing: true,
+        now: now + 6_000,
+      });
+      expect(superseded503).toMatchObject({
+        status: 'queued',
+        attempts: 0,
+        scheduledAt: now + 6_000,
+      });
+
+      // Forced follow-up queued behind an in-flight 10th-error 429 poll stays queued at attempts = 0 with merged retryAt floor
+      let releaseFollowUp429!: () => void;
+      const gateFollowUp429 = new Promise<void>((resolve) => {
+        releaseFollowUp429 = resolve;
+      });
+      const followUpDeadline = now + 300_000;
+      fetchSpy.mockImplementationOnce(async () => {
+        await gateFollowUp429;
+        return {
+          success: false,
+          items: [],
+          httpStatus: 429,
+          retryAt: followUpDeadline,
+          error: 'HTTP 429 Too Many Requests',
+        };
+      });
+      const inFlightPoll = enqueueFeedFetch('feed-followup-429', {
+        now: now + 7_000,
+      });
+      const worker = runDueJobs({
+        now: now + 7_000,
+        maxJobs: 1,
+        jobId: inFlightPoll.id,
+      });
+      await vi.waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(3));
+      const queuedFollowUp = enqueueFeedFetch('feed-followup-429', {
+        force: true,
+        now: now + 8_000,
+      });
+      releaseFollowUp429();
+      await worker;
+
+      expect(getJob(inFlightPoll.id)).toMatchObject({
+        status: 'failed',
+        attempts: 1,
+        result: { retryAt: followUpDeadline },
+      });
+      expect(getJob(queuedFollowUp.id)).toMatchObject({
+        status: 'queued',
+        attempts: 0,
+        scheduledAt: followUpDeadline,
+        result: { retryAt: followUpDeadline },
+      });
+
+      // Unforced future-scheduled queued poll on a suspended feed is swept by claimNextJob
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, scheduled_at, created_at)
+         VALUES ('susp-future-unforced', 'feed_fetch', 'queued', ?, '{}', '', 1, 4, ?, ?)`,
+      ).run(
+        JSON.stringify({ feedId: 'feed-10th-429' }),
+        now + 600_000,
+        now + 8_000,
+      );
+      await runDueJobs({ now: now + 9_000, maxJobs: 2 });
+      expect(getJob('susp-future-unforced')).toMatchObject({
+        status: 'completed',
+        result: { skipped: true, reason: 'poll_suspended' },
+      });
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 });
