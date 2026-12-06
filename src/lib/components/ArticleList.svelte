@@ -149,7 +149,10 @@
     createFocusGuard,
     findArticleCardAnchor,
     findElementById,
+    focusContentElement,
+    isFocusWithin,
     restorePaginationFocus,
+    type FocusGuard,
   } from '#lib/utils/focus.ts';
   import {
     isHistoryStream,
@@ -511,25 +514,26 @@
     isLocalOnly = false,
   ): Promise<void> {
     const card = document.getElementById(`article-${articleId}`);
-    const focusedInCard = card?.contains(document.activeElement);
-    articles = articles.filter((a: Article) => a.id !== articleId);
-    if (focusedInCard) {
-      await tick();
-      const next = articles[Math.min(articleIndex, articles.length - 1)];
-      const nextLink = next
-        ? document.getElementById(`article-${next.id}`)?.querySelector('a')
-        : emptyState;
-      if (
-        document.activeElement === document.body ||
-        card?.contains(document.activeElement)
-      ) {
-        nextLink?.focus();
-      }
+    const removalFocusGuard = card ? createFocusGuard(card) : null;
+    if (removalFocusGuard?.hadFocus) {
+      skipEffectFocusCapture = true;
+    }
+    try {
+      articles = articles.filter((a: Article) => a.id !== articleId);
+    } finally {
+      skipEffectFocusCapture = false;
     }
     if (liveOnlyArticleIds.has(articleId)) {
       onLiveArticleVisibilityChanged?.(articleId, false);
     } else if (!isLocalOnly) {
       onSnapshotCountDelta?.(-1);
+    }
+    if (removalFocusGuard?.hadFocus) {
+      await tick();
+      restoreFocusAfterCardRemoval(removalFocusGuard, articleIndex);
+    }
+    if (articles.length === 0 && hasMore) {
+      void tick().then(maybeLoadMore);
     }
   }
 
@@ -892,10 +896,64 @@
     };
   }
 
+  const emptyStateTitleId = $props.id();
   let articleIds = $derived(articles.map((a: Article) => a.id));
   let focusedIndex = $state(-1);
   let emptyState = $state<HTMLDivElement>();
+  let pendingPaginationFocusGuard: FocusGuard | null = null;
+  let skipEffectFocusCapture = false;
   let isBoostReview = $derived(feedbackMode === 'boost');
+
+  function resolveEmptyStateFocusTarget(): HTMLElement | null {
+    if (!emptyState || !emptyState.isConnected) return null;
+    return (
+      emptyState.querySelector<HTMLElement>('button:not(:disabled), a[href]') ??
+      emptyState
+    );
+  }
+
+  function isToastActionFocused(): boolean {
+    if (
+      typeof document === 'undefined' ||
+      !(document.activeElement instanceof HTMLElement)
+    ) {
+      return false;
+    }
+    return Boolean(
+      document.activeElement.closest(
+        '.toast-success, .toast-error, .toast-info, .toast-warning',
+      ),
+    );
+  }
+
+  function restoreFocusAfterCardRemoval(
+    focusGuard: FocusGuard | null,
+    targetIndex: number,
+  ): void {
+    if (!focusGuard || !focusGuard.hadFocus) return;
+    if (articles.length > 0) {
+      const clampedIndex = Math.max(
+        0,
+        Math.min(targetIndex, articles.length - 1),
+      );
+      focusedIndex = clampedIndex;
+      const next = articles[clampedIndex];
+      focusGuard.restore(() => (next ? findArticleCardAnchor(next.id) : null), {
+        preventScroll: true,
+      });
+      return;
+    }
+    focusedIndex = -1;
+    if (showInfiniteScroll && (hasMore || loadingMore) && sentinelEl) {
+      if (focusGuard.focusInterim(() => sentinelEl, { preventScroll: true })) {
+        pendingPaginationFocusGuard = focusGuard;
+      }
+      return;
+    }
+    focusGuard.focusInterim(() => resolveEmptyStateFocusTarget(), {
+      preventScroll: true,
+    });
+  }
 
   type ScrollRestoreState = {
     scrollTop: number;
@@ -1001,25 +1059,33 @@
 
   let previousArticleIds: string[] = [];
   let pendingFocusRestoreIndex: number | null = null;
+  let pendingFocusRestoreArticleId: string | null = null;
 
   $effect.pre(() => {
     const nextIds = articleIds;
-    if (typeof document !== 'undefined' && previousArticleIds.length > 0) {
-      const active =
-        document.activeElement instanceof HTMLElement
-          ? document.activeElement
-          : null;
-      const activeId =
-        active?.closest<HTMLElement>('[data-article-id]')?.dataset.articleId;
-      if (activeId && !nextIds.includes(activeId)) {
-        const prevIdx = previousArticleIds.indexOf(activeId);
-        pendingFocusRestoreIndex =
-          prevIdx >= 0
-            ? prevIdx
-            : Math.max(
-                0,
-                untrack(() => focusedIndex),
-              );
+    if (!skipEffectFocusCapture && typeof document !== 'undefined') {
+      if (previousArticleIds.length > 0) {
+        const active =
+          document.activeElement instanceof HTMLElement
+            ? document.activeElement
+            : null;
+        const activeId =
+          active?.closest<HTMLElement>('[data-article-id]')?.dataset.articleId;
+        if (activeId && !nextIds.includes(activeId)) {
+          const prevIdx = previousArticleIds.indexOf(activeId);
+          pendingFocusRestoreIndex =
+            prevIdx >= 0
+              ? prevIdx
+              : Math.max(
+                  0,
+                  untrack(() => focusedIndex),
+                );
+        }
+      } else if (
+        nextIds.length > 0 &&
+        (isFocusWithin(() => emptyState) || isFocusWithin(() => sentinelEl))
+      ) {
+        pendingFocusRestoreIndex = 0;
       }
     }
     previousArticleIds = nextIds;
@@ -1036,33 +1102,49 @@
       return;
     }
     const targetIndex = pendingFocusRestoreIndex;
+    const targetArticleId = pendingFocusRestoreArticleId;
     pendingFocusRestoreIndex = null;
+    pendingFocusRestoreArticleId = null;
     void tick().then(() => {
-      if (
-        typeof document === 'undefined' ||
-        (document.activeElement &&
-          document.activeElement !== document.body &&
-          document.activeElement !== document.documentElement &&
-          document.activeElement.isConnected)
-      ) {
+      if (typeof document === 'undefined') return;
+      const active = document.activeElement;
+      const canRestore =
+        !active ||
+        active === document.body ||
+        active === document.documentElement ||
+        !active.isConnected ||
+        isFocusWithin(() => emptyState) ||
+        isFocusWithin(() => sentinelEl);
+      if (!canRestore) {
         return;
       }
       if (articles.length === 0) {
-        emptyState?.focus({ preventScroll: true });
+        if (showInfiniteScroll && (hasMore || loadingMore) && sentinelEl) {
+          if (focusContentElement(sentinelEl, { preventScroll: true })) {
+            pendingPaginationFocusGuard = createFocusGuard(() => sentinelEl);
+          }
+          maybeLoadMore();
+          return;
+        }
+        focusContentElement(resolveEmptyStateFocusTarget(), {
+          preventScroll: true,
+        });
         return;
       }
-      const clampedIndex = Math.max(
-        0,
-        Math.min(targetIndex, articles.length - 1),
-      );
+      const matchedIndex = targetArticleId
+        ? articles.findIndex((item: Article) => item.id === targetArticleId)
+        : -1;
+      const clampedIndex =
+        matchedIndex >= 0
+          ? matchedIndex
+          : Math.max(0, Math.min(targetIndex, articles.length - 1));
       focusedIndex = clampedIndex;
       const nextArticle = articles[clampedIndex];
-      const nextLink = nextArticle
-        ? document
-            .getElementById(`article-${nextArticle.id}`)
-            ?.querySelector<HTMLElement>('a.article-card-link')
-        : null;
-      nextLink?.focus({ preventScroll: true });
+      if (nextArticle) {
+        focusContentElement(findArticleCardAnchor(nextArticle.id), {
+          preventScroll: true,
+        });
+      }
     });
   });
 
@@ -1184,28 +1266,27 @@
             (type === 'restore' || type === 'unhide'));
 
     let removedOptimistically = false;
+    let removalFocusGuard: FocusGuard | null = null;
     if (shouldRemove && previousArticle) {
       removedOptimistically = true;
       const card = document.getElementById(`article-${articleId}`);
-      const focusedInCard = card?.contains(document.activeElement);
-      articles = articles.filter((a: Article) => a.id !== articleId);
+      removalFocusGuard = card ? createFocusGuard(card) : null;
+      if (removalFocusGuard?.hadFocus) {
+        skipEffectFocusCapture = true;
+      }
+      try {
+        articles = articles.filter((a: Article) => a.id !== articleId);
+      } finally {
+        skipEffectFocusCapture = false;
+      }
       if (liveOnlyArticleIds.has(articleId)) {
         onLiveArticleVisibilityChanged?.(articleId, false);
       } else if (!previousArticle.local_only) {
         onSnapshotCountDelta?.(-1);
       }
-      if (focusedInCard) {
+      if (removalFocusGuard?.hadFocus) {
         await tick();
-        const next = articles[Math.min(articleIndex, articles.length - 1)];
-        const nextLink = next
-          ? document.getElementById(`article-${next.id}`)?.querySelector('a')
-          : emptyState;
-        if (
-          document.activeElement === document.body ||
-          card?.contains(document.activeElement)
-        ) {
-          nextLink?.focus();
-        }
+        restoreFocusAfterCardRemoval(removalFocusGuard, articleIndex);
       }
     } else if (nextArticle) {
       articles = articles.map((item: Article) =>
@@ -1230,11 +1311,27 @@
         visibleArticleIds,
         cacheSnapshot,
         onUndo: previousArticle
-          ? () => {
+          ? async () => {
               void cacheArticles(offlineScope(), [
                 toOfflineArticle(previousArticle),
               ]).catch(() => undefined);
               if (liveUpdatesDisposed) return;
+              const toastActionFocused = isToastActionFocused();
+              const focusInInterimRegion =
+                isFocusWithin(() => emptyState) ||
+                isFocusWithin(() => sentinelEl);
+              const undoFocusGuard =
+                toastActionFocused &&
+                document.activeElement instanceof HTMLElement
+                  ? createFocusGuard(document.activeElement)
+                  : focusInInterimRegion
+                    ? createFocusGuard([() => emptyState, () => sentinelEl])
+                    : removalFocusGuard?.shouldRestore()
+                      ? removalFocusGuard
+                      : null;
+              if (undoFocusGuard === pendingPaginationFocusGuard) {
+                pendingPaginationFocusGuard = null;
+              }
               const currentIndex = articles.findIndex(
                 (item: Article) => item.id === articleId,
               );
@@ -1246,7 +1343,14 @@
                   0,
                   previousArticle,
                 );
-              articles = next;
+              if (undoFocusGuard) {
+                skipEffectFocusCapture = true;
+              }
+              try {
+                articles = next;
+              } finally {
+                skipEffectFocusCapture = false;
+              }
               if (removedOptimistically) {
                 removedOptimistically = false;
                 if (liveOnlyArticleIds.has(articleId)) {
@@ -1254,6 +1358,18 @@
                 } else if (!previousArticle.local_only) {
                   onSnapshotCountDelta?.(1);
                 }
+              }
+              if (undoFocusGuard) {
+                await tick();
+                const restoredIdx = articles.findIndex(
+                  (item: Article) => item.id === articleId,
+                );
+                if (restoredIdx >= 0) {
+                  focusedIndex = restoredIdx;
+                }
+                undoFocusGuard.restore(() => findArticleCardAnchor(articleId), {
+                  preventScroll: true,
+                });
               }
             }
           : undefined,
@@ -1289,13 +1405,26 @@
             !matchesArticleFilter(reconciledArticle)
           ) {
             removedOptimistically = true;
-            articles = articles.filter(
-              (item: Article) => item.id !== articleId,
-            );
+            const postCard = document.getElementById(`article-${articleId}`);
+            removalFocusGuard = postCard ? createFocusGuard(postCard) : null;
+            if (removalFocusGuard?.hadFocus) {
+              skipEffectFocusCapture = true;
+            }
+            try {
+              articles = articles.filter(
+                (item: Article) => item.id !== articleId,
+              );
+            } finally {
+              skipEffectFocusCapture = false;
+            }
             if (liveOnlyArticleIds.has(articleId)) {
               onLiveArticleVisibilityChanged?.(articleId, false);
             } else if (!previousArticle?.local_only) {
               onSnapshotCountDelta?.(-1);
+            }
+            if (removalFocusGuard?.hadFocus) {
+              await tick();
+              restoreFocusAfterCardRemoval(removalFocusGuard, articleIndex);
             }
           } else {
             articles = articles.map((item: Article) =>
@@ -1335,6 +1464,15 @@
       if (previousArticle) {
         if (removedOptimistically) {
           removedOptimistically = false;
+          if (removalFocusGuard === pendingPaginationFocusGuard) {
+            pendingPaginationFocusGuard = null;
+          }
+          const shouldRestoreRollbackFocus =
+            Boolean(removalFocusGuard?.shouldRestore()) &&
+            (articles.length === 0 ||
+              isFocusWithin(() => emptyState) ||
+              isFocusWithin(() => sentinelEl) ||
+              document.activeElement === document.body);
           if (!articles.some((a: Article) => a.id === articleId)) {
             const next = [...articles];
             next.splice(
@@ -1342,12 +1480,31 @@
               0,
               previousArticle,
             );
-            articles = next;
+            if (shouldRestoreRollbackFocus) {
+              skipEffectFocusCapture = true;
+            }
+            try {
+              articles = next;
+            } finally {
+              skipEffectFocusCapture = false;
+            }
           }
           if (liveOnlyArticleIds.has(articleId)) {
             onLiveArticleVisibilityChanged?.(articleId, true);
           } else if (!previousArticle.local_only) {
             onSnapshotCountDelta?.(1);
+          }
+          if (shouldRestoreRollbackFocus && removalFocusGuard) {
+            await tick();
+            const restoredIdx = articles.findIndex(
+              (item: Article) => item.id === articleId,
+            );
+            if (restoredIdx >= 0) {
+              focusedIndex = restoredIdx;
+            }
+            removalFocusGuard.restore(() => findArticleCardAnchor(articleId), {
+              preventScroll: true,
+            });
           }
         } else {
           articles = articles.map((item: Article) =>
@@ -2008,8 +2165,21 @@
     )
       return;
     const focusGuard = manualRetry
-      ? createFocusGuard(trigger ?? retryButtonEl)
-      : null;
+      ? (() => {
+          pendingPaginationFocusGuard = null;
+          return createFocusGuard(trigger ?? retryButtonEl);
+        })()
+      : (() => {
+          const pendingGuard = pendingPaginationFocusGuard;
+          pendingPaginationFocusGuard = null;
+          if (pendingGuard?.shouldRestore()) {
+            return pendingGuard;
+          }
+          if (isFocusWithin(() => sentinelEl)) {
+            return createFocusGuard(() => sentinelEl);
+          }
+          return null;
+        })();
     const requestPaginationKey = buildPaginationKey();
     if (manualRetry) {
       retryingLoadMore = true;
@@ -2073,14 +2243,33 @@
         retryingLoadMore = false;
         if (focusGuard) {
           await tick();
-          restorePaginationFocus({
-            guard: focusGuard,
-            firstNewItemId,
-            lastItemId: articles[articles.length - 1]?.id ?? null,
-            resolveItemAnchor: (id) => findArticleCardAnchor(id),
-            paginationButton: () => retryButtonEl,
-            fallbackTarget: () => findElementById('main-content'),
-          });
+          if (
+            !manualRetry &&
+            appendedArticles.length === 0 &&
+            result.hasMore &&
+            articles.length === 0 &&
+            sentinelEl
+          ) {
+            if (
+              focusGuard.focusInterim(() => sentinelEl, { preventScroll: true })
+            ) {
+              pendingPaginationFocusGuard = focusGuard;
+            }
+          } else {
+            restorePaginationFocus({
+              guard: focusGuard,
+              firstNewItemId,
+              lastItemId: articles[articles.length - 1]?.id ?? null,
+              resolveItemAnchor: (id) => findArticleCardAnchor(id),
+              paginationButton: () => retryButtonEl,
+              fallbackTarget: () =>
+                manualRetry
+                  ? findElementById('main-content')
+                  : (resolveEmptyStateFocusTarget() ??
+                    findElementById('main-content')),
+            });
+            syncFocusedIndexFromDom();
+          }
         }
       } else {
         console.error('Failed to load more articles', result.status);
@@ -2131,7 +2320,7 @@
         !loadMoreError &&
         !isRestoringScroll &&
         hasMore &&
-        isNearBottom()
+        (articles.length === 0 || isNearBottom())
       ) {
         window.requestAnimationFrame(() => maybeLoadMore());
       }
@@ -2321,7 +2510,7 @@
 
   function maybeLoadMore() {
     if (isRestoringScroll || loadMoreError) return;
-    if (hasMore && !loadingMore && isNearBottom()) {
+    if (hasMore && !loadingMore && (articles.length === 0 || isNearBottom())) {
       void loadMore();
     }
   }
@@ -2410,6 +2599,12 @@
         const restoredEntry = offlineRemovedArticles.get(updated.id);
         if (restoredEntry) {
           offlineRemovedArticles.delete(updated.id);
+          if (
+            articles.length === 0 &&
+            (isFocusWithin(() => emptyState) || isFocusWithin(() => sentinelEl))
+          ) {
+            pendingFocusRestoreArticleId = updated.id;
+          }
           const next = [...articles];
           next.splice(Math.min(restoredEntry.index, next.length), 0, merged);
           articles = next;
@@ -2848,8 +3043,10 @@
 
 {#if articles.length === 0 && !loadingMore && !hasMore}
   <div
-    class="glass-card mt-16 p-8 text-center"
+    class="glass-card stream-focus-region mt-16 p-8 text-center"
     bind:this={emptyState}
+    role="region"
+    aria-labelledby={emptyStateTitleId}
     tabindex="-1"
     in:fade={{ duration: 300 }}
   >
@@ -2872,7 +3069,7 @@
         /><circle cx="5" cy="19" r="1" />
       </svg>
     </div>
-    <p class="text-surface-300 mb-2 text-lg font-medium">
+    <p id={emptyStateTitleId} class="text-surface-300 mb-2 text-lg font-medium">
       {resolvedEmptyTitle}
     </p>
     <p class="section-subtitle mb-6">{resolvedEmptyMessage}</p>
@@ -3771,8 +3968,13 @@
 {#if showInfiniteScroll}
   <div
     bind:this={sentinelEl}
-    class="flex min-h-32 items-center justify-center"
-    aria-busy={loadingMore}
+    class="stream-focus-region flex min-h-32 items-center justify-center"
+    tabindex="-1"
+    role={loadMoreError || retryingLoadMore ? undefined : 'status'}
+    aria-live={loadMoreError || retryingLoadMore ? undefined : 'polite'}
+    aria-atomic={loadMoreError || retryingLoadMore ? undefined : 'true'}
+    aria-busy={loadingMore ||
+      (articles.length === 0 && hasMore && !loadMoreError)}
   >
     {#if loadMoreError || retryingLoadMore}
       <PaginationControl
@@ -3786,7 +3988,7 @@
         onActivate={(button) =>
           loadMore({ manualRetry: true, trigger: button })}
       />
-    {:else if loadingMore}
+    {:else if loadingMore || (articles.length === 0 && hasMore)}
       <div
         class="flex flex-col items-center gap-3 text-sm"
         style="color: var(--color-surface-300);"
@@ -3802,7 +4004,7 @@
             class="h-2.5 w-2.5 animate-bounce rounded-full bg-primary-400"
           ></div>
         </div>
-        <div class="flex items-center gap-3" role="status" aria-live="polite">
+        <div class="flex items-center gap-3">
           <div
             class="h-4 w-4 animate-spin rounded-full border-2 border-primary-500 border-t-transparent"
           ></div>
@@ -3810,7 +4012,7 @@
         </div>
       </div>
     {:else if !hasMore && articles.length > 0}
-      <p class="text-sm" style="color: var(--color-surface-400);" role="status">
+      <p class="text-sm" style="color: var(--color-surface-400);">
         No more articles to show.
       </p>
     {/if}
@@ -3818,6 +4020,10 @@
 {/if}
 
 <style>
+  .stream-focus-region:focus {
+    outline: 2px solid var(--fmm-focus-ring);
+    outline-offset: 3px;
+  }
   .article-card {
     transform: translate3d(var(--swipe-offset), 0, 0);
     transition:
