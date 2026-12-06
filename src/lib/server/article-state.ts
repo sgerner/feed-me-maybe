@@ -3,6 +3,7 @@ import { settlePendingAiMetadataIfIneligibleForArticles } from '#lib/server/ai/e
 import { getDb } from '#lib/server/db/index.ts';
 import { enqueueAiForEligibleArticles } from '#lib/server/feed/job-queue.ts';
 import type { InteractionType } from '#lib/server/interactions.ts';
+import { stripHtml } from '#lib/server/normalization.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import {
   refreshRankingAfterFeedback,
@@ -2693,10 +2694,33 @@ export type RecoveryFeedOption = {
   count: number;
 };
 
+export const MAX_RECOVERY_SUMMARY_CHARS = 280;
+
+function formatRecoverySummary(
+  aiSummary: string | null | undefined,
+  articleSummary: string | null | undefined,
+): string | null {
+  const plain =
+    (aiSummary ? stripHtml(aiSummary) : '') ||
+    (articleSummary ? stripHtml(articleSummary) : '');
+  if (!plain) return null;
+  if (plain.length <= MAX_RECOVERY_SUMMARY_CHARS) return plain;
+  let prefix = plain.slice(0, MAX_RECOVERY_SUMMARY_CHARS - 1);
+  const lastCode = prefix.charCodeAt(prefix.length - 1);
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+    prefix = prefix.slice(0, -1);
+  }
+  return `${prefix.trimEnd()}…`;
+}
+
 export type RecoveryArticle = ArticleState & {
   id: string;
   title: string;
   url: string;
+  externalUrl: string | null;
+  commentsUrl: string | null;
+  author: string | null;
+  summary: string | null;
   feedId: string;
   feedTitle: string;
   hideReason: HideReason;
@@ -3124,32 +3148,49 @@ export function listRecoveryArticles(
   const rows = db
     .prepare(
       `
-      SELECT id, title, url, feed_id, feed_title,
-             read, read_at, saved, saved_at, hidden, hidden_at,
-             thumbs_up, boosted, thumbs_down, rejected, rejected_at, state_version,
-             state_changed_at, hide_reason
-      FROM (
-        SELECT a.id, a.title, a.url, a.feed_id,
-               COALESCE(f.title, '') AS feed_title,
-               a.read, a.read_at, a.saved, a.saved_at, a.hidden, a.hidden_at,
-               a.thumbs_up, a.boosted, a.thumbs_down, a.rejected, a.rejected_at, a.state_version,
-               ${stateChangedExpr} AS state_changed_at,
-               (${buildRecoveryHideReasonExpression('a')}) AS hide_reason
-        FROM articles a
-        JOIN feeds f ON f.id = a.feed_id
-        ${searchClauses.searchJoin}
-        WHERE ${rowWhereParts.join(' AND ')}
-        ORDER BY ${stateChangedExpr} DESC, a.id DESC
-        LIMIT -1 OFFSET 0
+      WITH matched_recovery AS (
+        SELECT id, title, url, external_url, comments_url, author, summary,
+               feed_id, feed_title,
+               read, read_at, saved, saved_at, hidden, hidden_at,
+               thumbs_up, boosted, thumbs_down, rejected, rejected_at, state_version,
+               state_changed_at, hide_reason
+        FROM (
+          SELECT a.id, a.title, a.url, a.external_url, a.comments_url,
+                 a.author, a.summary, a.feed_id,
+                 COALESCE(f.title, '') AS feed_title,
+                 a.read, a.read_at, a.saved, a.saved_at, a.hidden, a.hidden_at,
+                 a.thumbs_up, a.boosted, a.thumbs_down, a.rejected, a.rejected_at, a.state_version,
+                 ${stateChangedExpr} AS state_changed_at,
+                 (${buildRecoveryHideReasonExpression('a')}) AS hide_reason
+          FROM articles a
+          JOIN feeds f ON f.id = a.feed_id
+          ${searchClauses.searchJoin}
+          WHERE ${rowWhereParts.join(' AND ')}
+          ORDER BY ${stateChangedExpr} DESC, a.id DESC
+          LIMIT -1 OFFSET 0
+        )
+        ${outerReasonWhere}
+        LIMIT ?
       )
-      ${outerReasonWhere}
-      LIMIT ?
+      SELECT r.id, r.title, r.url, r.external_url, r.comments_url,
+             r.author, r.summary, am.summary AS ai_summary,
+             r.feed_id, r.feed_title,
+             r.read, r.read_at, r.saved, r.saved_at, r.hidden, r.hidden_at,
+             r.thumbs_up, r.boosted, r.thumbs_down, r.rejected, r.rejected_at, r.state_version,
+             r.state_changed_at, r.hide_reason
+      FROM matched_recovery r
+      LEFT JOIN article_ai_metadata am ON am.article_id = r.id AND am.analysis_status = 'ready'
     `,
     )
     .all(...rowParams, ...outerReasonPredicate.params, limit + 1) as Array<
     RawArticleState & {
       title: string;
       url: string;
+      external_url: string | null;
+      comments_url: string | null;
+      author: string | null;
+      summary: string | null;
+      ai_summary: string | null;
       feed_id: string;
       feed_title: string;
       state_changed_at: number | null;
@@ -3158,16 +3199,23 @@ export function listRecoveryArticles(
   >;
   const hasMore = rows.length > limit;
   const resultRows = hasMore ? rows.slice(0, limit) : rows;
-  const articles: RecoveryArticle[] = resultRows.map((row) => ({
-    id: row.id,
-    title: row.title,
-    url: row.url,
-    feedId: row.feed_id,
-    feedTitle: row.feed_title,
-    ...toState(row),
-    hideReason: row.hide_reason,
-    stateChangedAt: row.state_changed_at,
-  }));
+  const articles: RecoveryArticle[] = resultRows.map((row) => {
+    const plainAuthor = row.author ? stripHtml(row.author) : '';
+    return {
+      id: row.id,
+      title: row.title,
+      url: row.url,
+      externalUrl: row.external_url?.trim() || null,
+      commentsUrl: row.comments_url?.trim() || null,
+      author: plainAuthor || null,
+      summary: formatRecoverySummary(row.ai_summary, row.summary),
+      feedId: row.feed_id,
+      feedTitle: row.feed_title,
+      ...toState(row),
+      hideReason: row.hide_reason,
+      stateChangedAt: row.state_changed_at,
+    };
+  });
   const last = resultRows.at(-1);
   const nextCursor =
     hasMore && last
