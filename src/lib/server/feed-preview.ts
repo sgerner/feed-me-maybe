@@ -24,7 +24,7 @@ import { isRedditUrl, normalizeRedditUrl } from '#lib/server/sources/reddit.ts';
 
 export const PREVIEW_CACHE_TTL_MS = 5 * 60 * 1000;
 export const PREVIEW_CACHE_MAX_ENTRIES = 50;
-export const PREVIEW_SAMPLE_ITEMS_LIMIT = 5;
+const PREVIEW_SAMPLE_ITEMS_LIMIT = 5;
 const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
 const MAX_PREVIEW_DESCRIPTION_LENGTH = 280;
 const MAX_PREVIEW_HEADLINE_LENGTH = 200;
@@ -343,11 +343,6 @@ export function clearFeedPreviewCache(): void {
   aliasToCanonicalKey.clear();
 }
 
-export function getFeedPreviewCacheSize(nowMs = Date.now()): number {
-  pruneExpiredPreviewEntries(nowMs);
-  return previewStreamCache.size;
-}
-
 function sanitizeExternalHttpUrl(rawUrl: unknown): string {
   if (typeof rawUrl !== 'string' || !rawUrl.trim()) return '';
   try {
@@ -468,13 +463,6 @@ export function findExistingSubscribedFeedId(
     .prepare('SELECT id FROM feeds WHERE url = ? LIMIT 1')
     .get(normalized) as { id: string } | undefined;
   return row?.id ?? null;
-}
-
-export function isFeedUrlAlreadySubscribed(
-  candidateUrl: string,
-  db = getDb(),
-): boolean {
-  return findExistingSubscribedFeedId(candidateUrl, db) !== null;
 }
 
 function buildFallbackRedditDescription(sourceMetadataJson: string): string {
