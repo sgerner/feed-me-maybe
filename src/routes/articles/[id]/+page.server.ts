@@ -129,6 +129,10 @@ async function resolveAppModeCrawl(
       typeof article.feed_css_selector === 'string'
         ? article.feed_css_selector
         : '',
+    removeSelector:
+      typeof article.feed_remove_selector === 'string'
+        ? article.feed_remove_selector
+        : '',
     useProxy: Boolean(article.feed_use_proxy),
     authUsername:
       typeof article.feed_auth_username === 'string'
@@ -159,7 +163,8 @@ async function resolveAppModeCrawl(
     return cachedOrigin;
   };
   const isForceFullWithSelector = (): boolean =>
-    Boolean(settings.cssSelector) && getOrigin() === 'full';
+    (Boolean(settings.cssSelector) || Boolean(settings.removeSelector)) &&
+    getOrigin() === 'full';
 
   const existingJobs = db
     .prepare(
@@ -182,7 +187,8 @@ async function resolveAppModeCrawl(
   const processingJob = existingJobs.find((job) => job.status === 'processing');
   const queuedJob = existingJobs.find((job) => job.status === 'queued');
 
-  let forceReextractUnauthenticated = false;
+  let forceReextract = false;
+  let forceOverwriteReextract = false;
   let inheritForceOverwrite = false;
   let inheritForce = false;
   if (processingJob) {
@@ -201,7 +207,7 @@ async function resolveAppModeCrawl(
       !settingsMatch &&
       getOrigin() === 'crawled'
     ) {
-      forceReextractUnauthenticated = true;
+      forceReextract = true;
     } else if (
       !inheritForce &&
       !inheritForceOverwrite &&
@@ -210,6 +216,7 @@ async function resolveAppModeCrawl(
       return { crawlStatus: 'idle', upgraded: false };
     }
   } else if (queuedJob) {
+    const queuedPayload = parseJobResultRecord(queuedJob.payload);
     const queuedResult = parseJobResultRecord(queuedJob.result);
     const retryAt =
       typeof queuedResult.retryAt === 'number' &&
@@ -237,12 +244,23 @@ async function resolveAppModeCrawl(
       wakePoller();
       return { crawlStatus: 'pending', upgraded: false };
     }
+    if (queuedPayload.force === true || queuedPayload.force === 1) {
+      forceReextract = true;
+    }
     if (
-      Boolean(settings.authFingerprint) &&
-      !settingsMatch &&
-      getOrigin() === 'crawled'
+      (queuedPayload.forceOverwrite === true ||
+        queuedPayload.forceOverwrite === 1) &&
+      !article.saved
     ) {
-      forceReextractUnauthenticated = true;
+      forceOverwriteReextract = true;
+    }
+    if (!settingsMatch && getOrigin() === 'crawled') {
+      if (Boolean(settings.authFingerprint) || Boolean(settings.cssSelector)) {
+        forceReextract = true;
+      }
+      if (!article.saved) {
+        forceOverwriteReextract = true;
+      }
     }
   } else {
     const latestSettled = existingJobs.find(
@@ -270,8 +288,22 @@ async function resolveAppModeCrawl(
       !(latestSettled?.status === 'completed' && latestMatchesSettings) &&
       (getOrigin() === 'crawled' ||
         Boolean(latestSettled && !latestMatchesSettings));
-    if (needsAuthenticatedReextract) {
-      forceReextractUnauthenticated = true;
+    const needsSettledSettingsReextract = Boolean(
+      latestSettled &&
+      !latestMatchesSettings &&
+      getOrigin() === 'crawled' &&
+      !article.saved &&
+      (article.feed_fetch_full_text ||
+        settings.cssSelector ||
+        settings.removeSelector),
+    );
+    if (needsSettledSettingsReextract) {
+      forceOverwriteReextract = true;
+      if (Boolean(settings.cssSelector) || needsAuthenticatedReextract) {
+        forceReextract = true;
+      }
+    } else if (needsAuthenticatedReextract) {
+      forceReextract = true;
     } else if (
       !article.feed_fetch_full_text ||
       !shouldExtractArticleFullText(article)
@@ -285,10 +317,12 @@ async function resolveAppModeCrawl(
     source: 'app_open',
     ...(inheritForce ||
     isForceFullWithSelector() ||
-    forceReextractUnauthenticated
+    forceReextract
       ? { force: true }
       : {}),
-    ...(inheritForceOverwrite ? { forceOverwrite: true } : {}),
+    ...(inheritForceOverwrite || forceOverwriteReextract
+      ? { forceOverwrite: true }
+      : {}),
     now,
   });
   const failedRetryable =

@@ -3786,6 +3786,7 @@ describe('synchronous feed resume reconciliation', () => {
       articleId: 'art-resume-settings',
       feedId: 'feed-resume-settings',
       cssSelector: 'article.story-body',
+      removeSelector: '',
       useProxy: true,
     });
 
@@ -3826,6 +3827,7 @@ describe('synchronous feed resume reconciliation', () => {
       articleId: 'art-resume-settings',
       feedId: 'feed-resume-settings',
       cssSelector: 'article.story-body',
+      removeSelector: '',
       useProxy: true,
       interactive: true,
     });
@@ -3935,5 +3937,115 @@ describe('synchronous feed resume reconciliation', () => {
     } finally {
       setFeedFetchSettledHandler(null);
     }
+  });
+
+  it('queues forced crawls stamped with removeSelector on resume under 60 queries and retains unread remove_selector tombstones during pruneOperationalHistory', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { reconcileResumedFeeds } =
+      await import('#lib/server/feed/resume.ts');
+    const { pruneOperationalHistory } = await import('#lib/server/logging.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, enabled, fetch_full_text, css_selector, remove_selector, use_proxy, created_at, updated_at
+      ) VALUES ('feed-resume-rm', 'https://resume-rm.example/rss', 'Resume Remove Selector', 1, 1, '', ' .sponsor-callout ', 0, ?, ?)`,
+    ).run(now, now);
+
+    const fullHtml = `<p>${'Complete RSS article paragraph with embedded sponsor callout block. '.repeat(8)}</p>`;
+    db.prepare(
+      `INSERT INTO articles (
+        id, feed_id, url, title, summary, content, body_origin, read, saved, fetched_at, created_at, updated_at
+      ) VALUES
+        ('art-rm-unread', 'feed-resume-rm', 'https://resume-rm.example/1', 'Unread Full Story', 'Summary 1', ?, 'full', 0, 0, ?, ?, ?),
+        ('art-rm-read', 'feed-resume-rm', 'https://resume-rm.example/2', 'Read Full Story', 'Summary 2', ?, 'full', 1, 0, ?, ?, ?)`,
+    ).run(fullHtml, now, now, now, fullHtml, now, now, now);
+
+    const origPrepare = db.prepare.bind(db);
+    let resumeQueries = 0;
+    const querySpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      const stmt = origPrepare(sql);
+      return new Proxy(stmt, {
+        get(target, prop, receiver) {
+          const val = Reflect.get(target, prop, receiver);
+          if (prop === 'run' || prop === 'get' || prop === 'all') {
+            return (...args: unknown[]) => {
+              resumeQueries += 1;
+              return (val as (...a: unknown[]) => unknown).apply(target, args);
+            };
+          }
+          return typeof val === 'function' ? val.bind(target) : val;
+        },
+      });
+    }) as typeof db.prepare);
+
+    const resumed = reconcileResumedFeeds(['feed-resume-rm'], {
+      now,
+      enqueueFetch: false,
+      db,
+    });
+    querySpy.mockRestore();
+
+    expect(resumeQueries).toBeLessThan(60);
+    expect(resumed.crawlJobsQueued).toBe(1);
+
+    const queuedJob = db
+      .prepare(
+        "SELECT id, payload FROM jobs WHERE type = 'article_crawl' AND status = 'queued'",
+      )
+      .get() as { id: string; payload: string };
+    expect(JSON.parse(queuedJob.payload)).toEqual({
+      articleId: 'art-rm-unread',
+      feedId: 'feed-resume-rm',
+      cssSelector: '',
+      removeSelector: '.sponsor-callout',
+      useProxy: false,
+      force: true,
+    });
+
+    // Settle both unread and read full-article crawl tombstones 35 days ago (older than 30d JOB_HISTORY_RETENTION_MS cutoff)
+    const thirtyFiveDaysAgo = now - 35 * 86_400_000;
+    db.prepare(
+      `UPDATE jobs
+       SET status = 'completed',
+           result = '{"status":"unchanged","upgraded":false}',
+           completed_at = ?,
+           created_at = ?
+       WHERE id = ?`,
+    ).run(thirtyFiveDaysAgo, thirtyFiveDaysAgo, queuedJob.id);
+
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, completed_at, created_at)
+       VALUES ('job-rm-read-old', 'article_crawl', 'completed', ?, '{"status":"unchanged","upgraded":false}', 1, 3, ?, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'art-rm-read',
+        feedId: 'feed-resume-rm',
+        cssSelector: '',
+        removeSelector: '.sponsor-callout',
+        useProxy: false,
+      }),
+      thirtyFiveDaysAgo,
+      thirtyFiveDaysAgo,
+    );
+
+    pruneOperationalHistory(now);
+
+    const remainingJobIds = db
+      .prepare("SELECT id FROM jobs WHERE type = 'article_crawl' ORDER BY id")
+      .pluck()
+      .all() as string[];
+    expect(remainingJobIds).toEqual([queuedJob.id]);
+
+    // Because the unread remove_selector tombstone was retained, a subsequent resume does not re-queue a duplicate crawl
+    const secondResume = reconcileResumedFeeds(['feed-resume-rm'], {
+      now,
+      enqueueFetch: false,
+      db,
+    });
+    expect(secondResume.crawlJobsQueued).toBe(0);
   });
 });

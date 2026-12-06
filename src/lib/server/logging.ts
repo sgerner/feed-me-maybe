@@ -299,7 +299,10 @@ export function pruneOperationalHistory(now: number): void {
                        AND EXISTS (
                          SELECT 1 FROM feeds f
                          WHERE f.id = a.feed_id
-                           AND TRIM(COALESCE(f.css_selector, '')) != ''
+                           AND (
+                             TRIM(COALESCE(f.css_selector, '')) != ''
+                             OR TRIM(COALESCE(f.remove_selector, '')) != ''
+                           )
                        )
                      )
                      OR (

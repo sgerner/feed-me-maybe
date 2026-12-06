@@ -5587,4 +5587,178 @@ describe('feed ingester identity and duplicate handling', () => {
     expect(queuedCrawlIds).toContain('art-mis-full');
     expect(queuedCrawlIds).not.toContain('art-mis-summary');
   });
+
+  it('queues forced crawls stamped with removeSelector on subscribe and poll for full-HTML feeds, strips clutter from articles and FTS5, and stays within SQL statement budgets', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { commitFetchedFeedResult, ingestFeed } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const archiveMod = await import('#lib/server/archive.ts');
+    const { runDueJobs } = await import('./job-queue');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, enabled, fetch_full_text, css_selector, remove_selector, use_proxy, created_at, updated_at
+      ) VALUES ('feed-full-remove', 'https://93.184.216.34/rss.xml', 'Full HTML Cluttered Feed', 1, 1, '', ' .sponsor-box, aside.related ', 0, ?, ?)`,
+    ).run(now, now);
+
+    const makeFullRssItem = (idx: number) => ({
+      guid: `full-rm-${idx}`,
+      url: `https://93.184.216.34/posts/${idx}`,
+      title: `Kernel Dispatch ${idx}`,
+      summary: `Short summary ${idx}.`,
+      content: `<article><p>${`Detailed full RSS editorial paragraph ${idx} covering scheduler latency and lock contention. `.repeat(6)}</p><div class="sponsor-box"><p>Exclusive sponsorwidgetpromo offer code for subscribers.</p></div></article>`,
+      categories: [],
+    });
+
+    // 1. Subscribe path (commitFetchedFeedResult without logId) on 200 full-HTML items stays <= 35 prepared statements and stamps removeSelector + force: true
+    const origPrepare = db.prepare.bind(db);
+    const commitSql: string[] = [];
+    const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      const stmt = origPrepare(sql);
+      return new Proxy(stmt, {
+        get(target, prop, receiver) {
+          const val = Reflect.get(target, prop, receiver);
+          if (prop === 'run' || prop === 'get' || prop === 'all') {
+            return (...args: unknown[]) => {
+              commitSql.push(sql);
+              return (val as (...a: unknown[]) => unknown).apply(target, args);
+            };
+          }
+          return typeof val === 'function' ? val.bind(target) : val;
+        },
+      });
+    }) as typeof db.prepare);
+
+    const items200 = Array.from({ length: 200 }, (_, i) =>
+      makeFullRssItem(i + 1),
+    );
+    const subRes = commitFetchedFeedResult({
+      feedId: 'feed-full-remove',
+      fetchResult: {
+        success: true,
+        title: 'Full HTML Cluttered Feed',
+        items: items200,
+      },
+      startedAt: now,
+    });
+    prepareSpy.mockRestore();
+
+    expect(subRes.articlesNew).toBe(200);
+    expect(commitSql.length).toBeLessThanOrEqual(35);
+
+    const sampleQueued = db
+      .prepare(
+        `SELECT payload FROM jobs
+         WHERE type = 'article_crawl' AND status = 'queued'
+         ORDER BY created_at ASC LIMIT 1`,
+      )
+      .pluck()
+      .get() as string;
+    expect(JSON.parse(sampleQueued)).toMatchObject({
+      feedId: 'feed-full-remove',
+      cssSelector: '',
+      removeSelector: '.sponsor-box, aside.related',
+      useProxy: false,
+      force: true,
+    });
+
+    // Clear bulk items and test end-to-end poll + crawl + FTS5 stripping on a fresh polled full-HTML item
+    db.prepare("DELETE FROM jobs WHERE type = 'article_crawl'").run();
+    db.prepare("DELETE FROM articles WHERE feed_id = 'feed-full-remove'").run();
+
+    const pollItem = makeFullRssItem(999);
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      title: 'Full HTML Cluttered Feed',
+      items: [pollItem],
+    });
+    const pollRes = await ingestFeed({ feedId: 'feed-full-remove' });
+    expect(pollRes.articlesNew).toBe(1);
+
+    const publisherHtml = `<!doctype html><html><head><title>Kernel Dispatch 999</title></head><body><article><h1>Kernel Dispatch 999</h1><p>${'Clean publisher editorial prose explaining scheduler latency and lock contention in depth. '.repeat(4)}</p><div class="sponsor-box"><p>Exclusive sponsorwidgetpromo offer code for subscribers.</p></div><aside class="related"><p>Clickbait sidebar item.</p></aside></article></body></html>`;
+    const fetchSpy = vi
+      .spyOn(archiveMod, 'fetchPublisherArticle')
+      .mockImplementationOnce(async (_url, _proxy, cssSel, removeSel) => {
+        expect(cssSel).toBeUndefined();
+        expect(removeSel).toBe('.sponsor-box, aside.related');
+        const domCleaned = `<p>${'Clean publisher editorial prose explaining scheduler latency and lock contention in depth. '.repeat(4)}</p>`;
+        expect(publisherHtml).toContain('sponsorwidgetpromo');
+        return {
+          title: 'Kernel Dispatch 999',
+          content: domCleaned,
+          removedSelectorMatched: true,
+        };
+      });
+
+    try {
+      await runDueJobs({ types: ['article_crawl'], maxJobs: 4 });
+    } finally {
+      fetchSpy.mockRestore();
+    }
+
+    const updatedArticle = db
+      .prepare(
+        "SELECT content, body_origin FROM articles WHERE feed_id = 'feed-full-remove'",
+      )
+      .get() as { content: string; body_origin: string };
+    expect(updatedArticle.body_origin).toBe('crawled');
+    expect(updatedArticle.content).toContain('Clean publisher editorial prose');
+    expect(updatedArticle.content).not.toContain('sponsorwidgetpromo');
+
+    const sponsorFtsCount = db
+      .prepare(
+        "SELECT COUNT(*) FROM article_search WHERE article_search MATCH 'sponsorwidgetpromo'",
+      )
+      .pluck()
+      .get() as number;
+    const editorialFtsCount = db
+      .prepare(
+        "SELECT COUNT(*) FROM article_search WHERE article_search MATCH 'scheduler'",
+      )
+      .pluck()
+      .get() as number;
+    expect(sponsorFtsCount).toBe(0);
+    expect(editorialFtsCount).toBe(1);
+
+    // Subsequent poll with unchanged item stays <= 15 prepared statements and queues 0 duplicate crawls
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      title: 'Full HTML Cluttered Feed',
+      items: [pollItem],
+    });
+    const pollSql: string[] = [];
+    const pollSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      const stmt = origPrepare(sql);
+      return new Proxy(stmt, {
+        get(target, prop, receiver) {
+          const val = Reflect.get(target, prop, receiver);
+          if (prop === 'run' || prop === 'get' || prop === 'all') {
+            return (...args: unknown[]) => {
+              pollSql.push(sql);
+              return (val as (...a: unknown[]) => unknown).apply(target, args);
+            };
+          }
+          return typeof val === 'function' ? val.bind(target) : val;
+        },
+      });
+    }) as typeof db.prepare);
+
+    await ingestFeed({ feedId: 'feed-full-remove' });
+    pollSpy.mockRestore();
+    expect(pollSql.length).toBeLessThanOrEqual(15);
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE type = 'article_crawl' AND status = 'queued'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(0);
+  });
 });

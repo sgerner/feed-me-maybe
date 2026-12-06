@@ -8450,4 +8450,260 @@ describe('feed job queue', () => {
       { id: 'art-jev-rejected', jev_error: 'Rejected' },
     ]);
   });
+
+  it('normalizes removeSelector, rejects unstamped forceOverwrite wildcards, and stamps removeSelector + force: true across queue helpers', async () => {
+    const {
+      doesCrawlPayloadMatchSettings,
+      enqueueArticleCrawl,
+      enqueueArticleCrawlBatch,
+      enqueueUnreadStubCrawlsForFeed,
+      normalizeCrawlSettings,
+      retryFailedArticleCrawls,
+      settleArticleCrawlJob,
+      stampLegacyCrawlJobSettingsForFeed,
+    } = await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    const settings = normalizeCrawlSettings({
+      cssSelector: ' article.entry ',
+      removeSelector: ' .sponsor, aside.promo ',
+      useProxy: 1,
+    });
+    expect(settings).toEqual({
+      cssSelector: 'article.entry',
+      removeSelector: '.sponsor, aside.promo',
+      useProxy: true,
+      authFingerprint: '',
+    });
+
+    // Unstamped forceOverwrite payloads no longer act as wildcards
+    expect(
+      doesCrawlPayloadMatchSettings(
+        { articleId: 'a1', forceOverwrite: true },
+        settings,
+      ),
+    ).toBe(false);
+    expect(
+      doesCrawlPayloadMatchSettings(
+        {
+          articleId: 'a1',
+          forceOverwrite: true,
+          cssSelector: 'article.entry',
+          removeSelector: '.sponsor, aside.promo',
+          useProxy: true,
+        },
+        settings,
+      ),
+    ).toBe(true);
+    expect(
+      doesCrawlPayloadMatchSettings(
+        {
+          articleId: 'a1',
+          cssSelector: 'article.entry',
+          removeSelector: '.sponsor',
+          useProxy: true,
+        },
+        settings,
+      ),
+    ).toBe(false);
+
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, enabled, fetch_full_text, css_selector, remove_selector, use_proxy, created_at, updated_at
+      ) VALUES ('feed-jq-rm', 'https://jq-rm.example/rss', 'JQ Remove Feed', 1, 1, '', ' .sponsor-unit ', 1, ?, ?)`,
+    ).run(now, now);
+
+    const fullHtml = `<article><p>${'Complete RSS article prose paragraph for queue helper verification. '.repeat(8)}</p></article>`;
+    const insertArticle = db.prepare(
+      `INSERT INTO articles (
+        id, feed_id, url, title, summary, content, body_origin, read, saved, fetched_at, created_at, updated_at
+      ) VALUES (?, 'feed-jq-rm', ?, ?, 'Short summary.', ?, 'full', 0, 0, ?, ?, ?)`,
+    );
+    insertArticle.run(
+      'art-jq-force-ow',
+      'https://jq-rm.example/1',
+      'Force Overwrite Item',
+      fullHtml,
+      now,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'art-jq-stub',
+      'https://jq-rm.example/2',
+      'Unread Stub Helper Item',
+      fullHtml,
+      now - 1_000,
+      now - 1_000,
+      now - 1_000,
+    );
+    insertArticle.run(
+      'art-jq-batch',
+      'https://jq-rm.example/3',
+      'Batch Helper Item',
+      fullHtml,
+      now - 2_000,
+      now - 2_000,
+      now - 2_000,
+    );
+    insertArticle.run(
+      'art-jq-retry',
+      'https://jq-rm.example/4',
+      'Retry Helper Item',
+      fullHtml,
+      now - 3_000,
+      now - 3_000,
+      now - 3_000,
+    );
+
+    // 1. enqueueArticleCrawl with forceOverwrite stamps all three settings
+    const owJob = enqueueArticleCrawl('art-jq-force-ow', {
+      forceOverwrite: true,
+      now,
+    });
+    expect(owJob?.payload).toEqual({
+      articleId: 'art-jq-force-ow',
+      feedId: 'feed-jq-rm',
+      cssSelector: '',
+      removeSelector: '.sponsor-unit',
+      useProxy: true,
+      forceOverwrite: true,
+    });
+
+    // 2. settleArticleCrawlJob stamps cssSelector, removeSelector, and useProxy on queued and newly recorded settled rows
+    settleArticleCrawlJob('art-jq-force-ow', 'completed', {
+      feedId: 'feed-jq-rm',
+      result: { status: 'upgraded', upgraded: true },
+      now: now + 5,
+    });
+    const settled = db
+      .prepare(
+        "SELECT status, payload FROM jobs WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = 'art-jq-force-ow'",
+      )
+      .get() as { status: string; payload: string };
+    expect(settled.status).toBe('completed');
+    expect(JSON.parse(settled.payload)).toEqual({
+      articleId: 'art-jq-force-ow',
+      feedId: 'feed-jq-rm',
+      cssSelector: '',
+      removeSelector: '.sponsor-unit',
+      useProxy: true,
+      forceOverwrite: true,
+    });
+
+    settleArticleCrawlJob('art-jq-stub', 'completed', {
+      feedId: 'feed-jq-rm',
+      recordIfMissing: true,
+      result: { status: 'upgraded', upgraded: true },
+      now: now + 6,
+    });
+    const settledFresh = db
+      .prepare(
+        "SELECT status, payload FROM jobs WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = 'art-jq-stub'",
+      )
+      .get() as { status: string; payload: string };
+    expect(JSON.parse(settledFresh.payload)).toEqual({
+      articleId: 'art-jq-stub',
+      feedId: 'feed-jq-rm',
+      cssSelector: '',
+      removeSelector: '.sponsor-unit',
+      useProxy: true,
+    });
+
+    // 3. enqueueArticleCrawlBatch queues full-HTML items with removeSelector + force: true
+    db.prepare("DELETE FROM jobs WHERE type = 'article_crawl'").run();
+    const batchQueued = enqueueArticleCrawlBatch(['art-jq-batch'], {
+      feedId: 'feed-jq-rm',
+      now,
+    });
+    expect(batchQueued).toBe(1);
+    const batchPayload = db
+      .prepare(
+        "SELECT payload FROM jobs WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = 'art-jq-batch'",
+      )
+      .pluck()
+      .get() as string;
+    expect(JSON.parse(batchPayload)).toEqual({
+      articleId: 'art-jq-batch',
+      feedId: 'feed-jq-rm',
+      cssSelector: '',
+      removeSelector: '.sponsor-unit',
+      useProxy: true,
+      force: true,
+    });
+
+    // 4. retryFailedArticleCrawls stamps removeSelector + force: true on full-HTML items
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, completed_at, created_at)
+       VALUES ('job-jq-failed', 'article_crawl', 'failed', ?, '{"retryable":true,"permanent":false}', 'HTTP 503', 3, 3, ?, ?)`,
+    ).run(
+      JSON.stringify({ articleId: 'art-jq-retry', feedId: 'feed-jq-rm' }),
+      now - 5_000,
+      now - 5_000,
+    );
+    const retried = retryFailedArticleCrawls({ feedId: 'feed-jq-rm', now });
+    expect(retried).toBe(1);
+    const retriedPayload = db
+      .prepare("SELECT payload FROM jobs WHERE id = 'job-jq-failed'")
+      .pluck()
+      .get() as string;
+    expect(JSON.parse(retriedPayload)).toEqual({
+      articleId: 'art-jq-retry',
+      feedId: 'feed-jq-rm',
+      cssSelector: '',
+      removeSelector: '.sponsor-unit',
+      useProxy: true,
+      force: true,
+    });
+
+    // 5. enqueueUnreadStubCrawlsForFeed stamps removeSelector + force: true on full-HTML items, and stampLegacyCrawlJobSettingsForFeed backfills missing $.removeSelector
+    db.prepare("DELETE FROM jobs WHERE type = 'article_crawl'").run();
+    const stubQueued = enqueueUnreadStubCrawlsForFeed('feed-jq-rm', { now });
+    expect(stubQueued).toBe(4);
+    const stubSample = db
+      .prepare(
+        "SELECT payload FROM jobs WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = 'art-jq-stub'",
+      )
+      .pluck()
+      .get() as string;
+    expect(JSON.parse(stubSample)).toEqual({
+      articleId: 'art-jq-stub',
+      feedId: 'feed-jq-rm',
+      cssSelector: '',
+      removeSelector: '.sponsor-unit',
+      useProxy: true,
+      force: true,
+    });
+
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, completed_at, created_at)
+       VALUES ('job-jq-legacy', 'article_crawl', 'completed', '{"articleId":"art-jq-force-ow","feedId":"feed-jq-rm"}', '{"upgraded":true}', 1, 3, ?, ?)`,
+    ).run(now, now);
+    const stampedCount = stampLegacyCrawlJobSettingsForFeed(
+      'feed-jq-rm',
+      {
+        cssSelector: '.legacy-body',
+        removeSelector: '.legacy-ad',
+        useProxy: false,
+      },
+      db,
+    );
+    expect(stampedCount).toBe(1);
+    expect(
+      JSON.parse(
+        db
+          .prepare("SELECT payload FROM jobs WHERE id = 'job-jq-legacy'")
+          .pluck()
+          .get() as string,
+      ),
+    ).toEqual({
+      articleId: 'art-jq-force-ow',
+      feedId: 'feed-jq-rm',
+      cssSelector: '.legacy-body',
+      removeSelector: '.legacy-ad',
+      useProxy: false,
+    });
+  });
 });

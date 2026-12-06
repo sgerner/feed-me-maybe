@@ -1338,6 +1338,7 @@ export function commitFetchedFeedResult(options: {
       isRedditFeed = state.sourceType === 'reddit';
       crawlSettings = normalizeCrawlSettings({
         cssSelector: state.cssSelector,
+        removeSelector: state.removeSelector,
         useProxy: state.useProxy,
       });
       feedRemoveSelector = (state.removeSelector || '').trim();
@@ -1381,6 +1382,7 @@ export function commitFetchedFeedResult(options: {
       isRedditFeed = feedCrawlConfig.source_type === 'reddit';
       crawlSettings = normalizeCrawlSettings({
         cssSelector: feedCrawlConfig.css_selector,
+        removeSelector: feedCrawlConfig.remove_selector,
         useProxy: feedCrawlConfig.use_proxy,
       });
       feedRemoveSelector = (feedCrawlConfig.remove_selector || '').trim();
@@ -1792,10 +1794,14 @@ export function commitFetchedFeedResult(options: {
         const maxPossibleLen = rawBodies
           ? candidateRaw.length + tagCount * (rawBodies.contentBase.length + 50)
           : candidateRaw.length;
+        const hasSelectorRule = Boolean(
+          crawlSettings.cssSelector || crawlSettings.removeSelector,
+        );
         if (
-          maxPossibleLen > lowerLength + 50 ||
-          (candidateRaw.length !== lowerLength &&
-            hasArticleAnalysisText(null, candidateRaw))
+          !(existing.body_origin === 'crawled' && hasSelectorRule) &&
+          (maxPossibleLen > lowerLength + 50 ||
+            (candidateRaw.length !== lowerLength &&
+              hasArticleAnalysisText(null, candidateRaw)))
         ) {
           contentPreloadIds.add(existing.id);
         }
@@ -2010,7 +2016,13 @@ export function commitFetchedFeedResult(options: {
               tagCount * (rawBodies.contentBase.length + 50)
             : candidateRaw.length;
 
-          if (maxPossibleLen > lowerLength + 50) {
+          if (
+            maxPossibleLen > lowerLength + 50 &&
+            !(
+              checkIsCrawledBody() &&
+              Boolean(crawlSettings.cssSelector || crawlSettings.removeSelector)
+            )
+          ) {
             const newContent = item.content || '';
             const newLen = newContent.length;
             let exceedsLengthThreshold = false;

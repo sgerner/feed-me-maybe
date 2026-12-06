@@ -1782,6 +1782,30 @@ export function importOpml(xml: string): OpmlImportSummary {
         cancelQueuedFeedFetchJobsForFeeds([feedId], reconcileNow, db);
       }
 
+      if (
+        isEnabled &&
+        !netDisabledNow &&
+        !netFullTextDisabledNow &&
+        (netCssSelectorChanged ||
+          netRemoveSelectorChanged ||
+          netUseProxyChanged ||
+          netAuthOrHeadersChanged)
+      ) {
+        stampLegacyCrawlJobSettingsForFeed(
+          feedId,
+          {
+            cssSelector: initial.css_selector ?? '',
+            removeSelector: initial.remove_selector ?? '',
+            useProxy: initial.use_proxy ? 1 : 0,
+            authUsername: initial.auth_username,
+            authPassword: initial.auth_password,
+            cookieHeader: initial.cookie_header,
+            pollSuspendedReason: initial.poll_suspended_reason,
+          },
+          db,
+        );
+      }
+
       if (isEnabled && netAuthOrHeadersChanged) {
         clearFailedArticleCrawlTombstonesForFeed(feedId, {
           now: reconcileNow,
@@ -1799,6 +1823,11 @@ export function importOpml(xml: string): OpmlImportSummary {
       } else if (netFullTextDisabledNow) {
         cancelQueuedCrawlWorkForFeeds([feedId], db);
       } else if (netShouldForceOverwriteBackfill) {
+        clearFailedArticleCrawlTombstonesForFeed(feedId, {
+          now: reconcileNow,
+          preserveCompleted: netAuthOrHeadersChanged,
+          db,
+        });
         const queuedCrawls = enqueueFeedCrawlBackfill(feedId, {
           now: reconcileNow,
         });
@@ -1806,19 +1835,10 @@ export function importOpml(xml: string): OpmlImportSummary {
           shouldWakePoller = true;
         }
       } else if (shouldBackfillCrawls) {
-        if (netCssSelectorChanged || netUseProxyChanged) {
-          stampLegacyCrawlJobSettingsForFeed(
-            feedId,
-            {
-              cssSelector: initial.css_selector ?? '',
-              useProxy: initial.use_proxy ? 1 : 0,
-            },
-            db,
-          );
-        }
         const queuedCrawls = enqueueUnreadStubCrawlsForFeed(feedId, {
           now: reconcileNow,
           clearTombstones:
+            netFullTextEnabledNow ||
             netCssSelectorChanged ||
             netUseProxyChanged ||
             netAuthOrHeadersChanged,

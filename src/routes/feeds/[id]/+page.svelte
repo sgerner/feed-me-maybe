@@ -3075,7 +3075,9 @@
               {#if previewResult.mode === 'selector'}
                 CSS Selector Mode
               {:else if previewResult.usedFallback}
-                0 Selector Matches · Readability Fallback
+                {previewResult.selectorMatches > 0
+                  ? 'Selector Ignored · Readability Fallback'
+                  : '0 Selector Matches · Readability Fallback'}
               {:else}
                 Readability Mode
               {/if}

@@ -5133,4 +5133,372 @@ describe('feed settings, refresh, and batch APIs', () => {
     });
     expect(fetcherMocks.fetchFeed).toHaveBeenCalledTimes(1);
   });
+
+  it('stamps prior jobs, clears stub tombstones, strips 30 crawled items across 25 immediate + backfill waves on remove_selector edits, protects saved items, and restores unstripped content on clear', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { PATCH } = await import('./[id]/+server');
+    const archiveMod = await import('#lib/server/archive.ts');
+    const { runDueJobs } = await import('#lib/server/feed/job-queue.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, category, enabled, use_proxy, fetch_full_text, css_selector, remove_selector, created_at, updated_at
+      ) VALUES ('feed-rm-30', 'https://93.184.216.34/feed-30.xml', 'Thirty Item Feed', 'Tech', 1, 0, 1, '', '', ?, ?)`,
+    ).run(now, now);
+
+    const insertArticle = db.prepare(
+      `INSERT INTO articles (
+        id, feed_id, guid, url, title, summary, content, body_origin, read, saved, published_at, fetched_at, created_at, updated_at
+      ) VALUES (?, 'feed-rm-30', ?, ?, ?, 'Short teaser.', ?, ?, 0, ?, ?, ?, ?, ?)`,
+    );
+    const insertLegacyCompleted = db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, completed_at, created_at)
+       VALUES (?, 'article_crawl', 'completed', ?, '{"status":"upgraded","upgraded":true}', 1, 3, ?, ?)`,
+    );
+
+    const clutteredCrawledHtml = (idx: number) =>
+      `<article><p>${`Editorial analysis paragraph ${idx} covering distributed storage replication. `.repeat(4)}</p><div class="sponsor-banner"><p>Sponsored placement block ${idx} that should be removed when remove_selector is active.</p></div></article>`;
+
+    for (let i = 1; i <= 30; i++) {
+      const rankTs = now - i * 1_000;
+      const artId = `art-rm-${String(i).padStart(2, '0')}`;
+      insertArticle.run(
+        artId,
+        `guid-${i}`,
+        `https://93.184.216.34/posts/${i}`,
+        `Story ${i}`,
+        clutteredCrawledHtml(i),
+        'crawled',
+        0,
+        rankTs,
+        rankTs,
+        rankTs,
+        rankTs,
+      );
+      // Seed legacy unstamped completed payloads to verify stampLegacyCrawlJobSettingsForFeed runs on remove_selector edit
+      insertLegacyCompleted.run(
+        `job-legacy-${i}`,
+        JSON.stringify({ articleId: artId, feedId: 'feed-rm-30' }),
+        rankTs,
+        rankTs,
+      );
+    }
+
+    // Seed saved non-empty article (must NOT be overwritten) + saved empty stub with permanent failed tombstone (must be retried)
+    insertArticle.run(
+      'art-saved-protected',
+      'guid-saved-full',
+      'https://93.184.216.34/posts/saved-full',
+      'Saved Bookmark',
+      '<p>Protected user-saved snapshot with sponsor-banner text preserved verbatim.</p>',
+      'crawled',
+      1,
+      now + 5_000,
+      now + 5_000,
+      now + 5_000,
+      now + 5_000,
+    );
+    insertArticle.run(
+      'art-saved-empty-stub',
+      'guid-saved-empty',
+      'https://93.184.216.34/posts/saved-empty',
+      'Saved Empty Stub',
+      '',
+      'empty',
+      1,
+      now - 40_000,
+      now - 40_000,
+      now - 40_000,
+      now - 40_000,
+    );
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, completed_at, created_at)
+       VALUES ('job-saved-stub-fail', 'article_crawl', 'failed', ?, '{"permanent":true,"retryable":false,"httpStatus":404}', 'HTTP 404', 3, 3, ?, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'art-saved-empty-stub',
+        feedId: 'feed-rm-30',
+      }),
+      now - 30_000,
+      now - 30_000,
+    );
+
+    const crawlSpy = vi
+      .spyOn(archiveMod, 'fetchPublisherArticle')
+      .mockImplementation(async (url, _proxy, cssSel, removeSel) => {
+        const match = /(\d+|saved-empty)$/.exec(url);
+        const label = match ? match[1] : 'x';
+        const effectiveRemove =
+          typeof removeSel === 'string'
+            ? removeSel
+            : removeSel && typeof removeSel === 'object'
+              ? removeSel.removeSelector
+              : undefined;
+        const cleanBody = `<p>${`Editorial analysis paragraph ${label} covering distributed storage replication. `.repeat(3)}</p>`;
+        const unstrippedBody = `${cleanBody}<div class="sponsor-banner"><p>Sponsored placement block ${label} restored when remove_selector is cleared.</p></div>`;
+        return {
+          title: `Story ${label}`,
+          content: effectiveRemove ? cleanBody : unstrippedBody,
+          ...(cssSel ? { selectorMatched: true } : {}),
+          ...(effectiveRemove ? { removedSelectorMatched: true } : {}),
+        };
+      });
+
+    try {
+      // 1. Edit remove_selector -> stamps legacy jobs on ranks 26..30, clears failed stub tombstone, queues 25 immediate forceOverwrite jobs with all 3 settings stamped
+      const setRes = await PATCH(
+        requestEvent(
+          'PATCH',
+          { remove_selector: '.sponsor-banner' },
+          { id: 'feed-rm-30' },
+        ),
+      );
+      expect(setRes.status).toBe(200);
+      expect((await setRes.json()).queuedCrawls).toBe(25);
+
+      expect(
+        db
+          .prepare("SELECT status FROM jobs WHERE id = 'job-saved-stub-fail'")
+          .get(),
+      ).toBeUndefined();
+
+      const queuedPayloads = db
+        .prepare(
+          "SELECT payload FROM jobs WHERE type = 'article_crawl' AND status = 'queued'",
+        )
+        .pluck()
+        .all() as string[];
+      expect(queuedPayloads).toHaveLength(25);
+      for (const raw of queuedPayloads) {
+        expect(JSON.parse(raw)).toEqual({
+          articleId: expect.stringMatching(/^art-rm-(0[1-9]|1\d|2[0-5])$/),
+          feedId: 'feed-rm-30',
+          cssSelector: '',
+          removeSelector: '.sponsor-banner',
+          useProxy: false,
+          forceOverwrite: true,
+        });
+      }
+
+      // Ranks 26..30 settled jobs were stamped with previous settings (removeSelector: '') rather than left unstamped
+      const rank30Settled = db
+        .prepare("SELECT status, payload FROM jobs WHERE id = 'job-legacy-30'")
+        .get() as { status: string; payload: string };
+      expect(rank30Settled.status).toBe('completed');
+      expect(JSON.parse(rank30Settled.payload)).toEqual({
+        articleId: 'art-rm-30',
+        feedId: 'feed-rm-30',
+        cssSelector: '',
+        removeSelector: '',
+        useProxy: false,
+      });
+
+      // Drain immediate 25 items, then drain remaining ranks 26..30 + saved empty stub via enqueueArticleCrawlBackfill inside runDueJobs
+      await runDueJobs({ types: ['article_crawl'], maxJobs: 40 });
+      await runDueJobs({ types: ['article_crawl'], maxJobs: 20 });
+
+      const strippedUnread = db
+        .prepare(
+          "SELECT id, content FROM articles WHERE feed_id = 'feed-rm-30' AND saved = 0 ORDER BY id",
+        )
+        .all() as Array<{ id: string; content: string }>;
+      expect(strippedUnread).toHaveLength(30);
+      for (const row of strippedUnread) {
+        expect(row.content).not.toContain('Sponsored placement block');
+        expect(row.content).toContain('Editorial analysis paragraph');
+      }
+
+      // Saved non-empty bookmark remained untouched, while saved empty stub was populated!
+      expect(
+        db
+          .prepare('SELECT content FROM articles WHERE id = ?')
+          .pluck()
+          .get('art-saved-protected'),
+      ).toBe(
+        '<p>Protected user-saved snapshot with sponsor-banner text preserved verbatim.</p>',
+      );
+      expect(
+        db
+          .prepare('SELECT content FROM articles WHERE id = ?')
+          .pluck()
+          .get('art-saved-empty-stub'),
+      ).toContain('Editorial analysis paragraph saved-empty');
+
+      // 2. Combined css_selector + remove_selector + use_proxy edit stamps all three settings with zero wildcards
+      proxyMocks.getConfiguredProxyBaseUrl.mockReturnValue(
+        'https://proxy.example',
+      );
+      const combinedRes = await PATCH(
+        requestEvent(
+          'PATCH',
+          {
+            css_selector: 'article.story',
+            remove_selector: '.sponsor-banner, .newsletter',
+            use_proxy: true,
+          },
+          { id: 'feed-rm-30' },
+        ),
+      );
+      expect(combinedRes.status).toBe(200);
+      const sampleCombinedPayload = db
+        .prepare(
+          "SELECT payload FROM jobs WHERE type = 'article_crawl' AND status = 'queued' LIMIT 1",
+        )
+        .pluck()
+        .get() as string;
+      expect(JSON.parse(sampleCombinedPayload)).toMatchObject({
+        feedId: 'feed-rm-30',
+        cssSelector: 'article.story',
+        removeSelector: '.sponsor-banner, .newsletter',
+        useProxy: true,
+        forceOverwrite: true,
+      });
+      await runDueJobs({ types: ['article_crawl'], maxJobs: 40 });
+      await runDueJobs({ types: ['article_crawl'], maxJobs: 20 });
+
+      // 3. Clearing remove_selector back to '' queues forceOverwrite: true crawls and restores unstripped publisher content across all 30 unread items
+      const clearRmRes = await PATCH(
+        requestEvent(
+          'PATCH',
+          { css_selector: '', remove_selector: '', use_proxy: false },
+          { id: 'feed-rm-30' },
+        ),
+      );
+      expect(clearRmRes.status).toBe(200);
+      expect((await clearRmRes.json()).queuedCrawls).toBe(25);
+
+      await runDueJobs({ types: ['article_crawl'], maxJobs: 40 });
+      await runDueJobs({ types: ['article_crawl'], maxJobs: 20 });
+
+      const restoredUnread = db
+        .prepare(
+          "SELECT id, content FROM articles WHERE feed_id = 'feed-rm-30' AND saved = 0 ORDER BY id",
+        )
+        .all() as Array<{ id: string; content: string }>;
+      expect(restoredUnread).toHaveLength(30);
+      for (const row of restoredUnread) {
+        expect(row.content).toContain(
+          'restored when remove_selector is cleared',
+        );
+      }
+    } finally {
+      crawlSpy.mockRestore();
+      proxyMocks.getConfiguredProxyBaseUrl.mockReturnValue(undefined);
+    }
+  });
+
+  it('falls back to Readability or returns HTTP 422 in POST /api/feeds/[id]/preview-selector on <nav>, [hidden], or <20-char matches with zero SQLite writes', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { POST: previewPost } =
+      await import('./[id]/preview-selector/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, enabled, fetch_full_text, created_at, updated_at
+      ) VALUES ('feed-preview-unify', 'https://93.184.216.34/rss.xml', 'Preview Unify Feed', 1, 1, ?, ?)`,
+    ).run(now, now);
+    db.prepare(
+      `INSERT INTO articles (
+        id, feed_id, guid, url, title, summary, content, fetched_at, created_at, updated_at
+      ) VALUES ('art-preview-1', 'feed-preview-unify', 'g-prev-1', 'https://93.184.216.34/posts/preview-1', 'Preview Target', 'Teaser', '<p>Teaser</p>', ?, ?, ?)`,
+    ).run(now, now, now);
+
+    let htmlPayload = `<!doctype html><html><head><title>Preview Target</title></head><body>
+      <nav class="top-nav"><a href="/a">Alpha navigation link</a> <a href="/b">Bravo navigation link</a> <a href="/c">Charlie navigation link</a></nav>
+      <div class="hidden-banner" hidden><p>This hidden block has plenty of characters over twenty but is hidden in the DOM.</p></div>
+      <span class="tiny-kicker">Too short</span>
+      <article class="real-story">
+        <h1>Preview Target</h1>
+        <p>${'Substantial Readability body prose explaining compiler register allocation in production systems. '.repeat(4)}</p>
+        <aside class="inline-promo"><p>Remove this inline promo block.</p></aside>
+      </article>
+    </body></html>`;
+
+    const fetchMock = vi.fn(
+      async () =>
+        new Response(htmlPayload, {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const origPrepare = db.prepare.bind(db);
+    const writeSql: string[] = [];
+    const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      const stmt = origPrepare(sql);
+      return new Proxy(stmt, {
+        get(target, prop, receiver) {
+          const val = Reflect.get(target, prop, receiver);
+          if (prop === 'run') {
+            return (...args: unknown[]) => {
+              writeSql.push(sql);
+              return (val as (...a: unknown[]) => unknown).apply(target, args);
+            };
+          }
+          return typeof val === 'function' ? val.bind(target) : val;
+        },
+      });
+    }) as typeof db.prepare);
+
+    try {
+      for (const badSelector of [
+        'nav.top-nav',
+        '.hidden-banner',
+        '.tiny-kicker',
+      ]) {
+        const res = await previewPost(
+          requestEvent(
+            'POST',
+            {
+              article_id: 'art-preview-1',
+              css_selector: badSelector,
+              remove_selector: '.inline-promo',
+            },
+            { id: 'feed-preview-unify' },
+          ),
+        );
+        expect(res.status).toBe(200);
+        const body = (await res.json()) as {
+          mode: string;
+          usedFallback: boolean;
+          selectorMatches: number;
+          removedMatches: number;
+          content: string;
+        };
+        expect(body.mode).toBe('readability');
+        expect(body.usedFallback).toBe(true);
+        expect(body.selectorMatches).toBe(1);
+        expect(body.removedMatches).toBe(1);
+        expect(body.content).toContain('Substantial Readability body prose');
+        expect(body.content).not.toContain('Remove this inline promo block');
+      }
+
+      // When selector match is pruned (<nav> / [hidden]) AND Readability also finds no extractable article body -> HTTP 422
+      htmlPayload = `<!doctype html><html><head><title>Empty Shell</title></head><body><nav class="top-nav"><script>window.__nav = 1;</script></nav><div class="hidden-banner" hidden style="display:none"></div></body></html>`;
+      const failRes = await previewPost(
+        requestEvent(
+          'POST',
+          {
+            article_id: 'art-preview-1',
+            css_selector: 'nav.top-nav',
+          },
+          { id: 'feed-preview-unify' },
+        ),
+      );
+      expect(failRes.status).toBe(422);
+
+      // Zero SQLite write statements executed across all preview calls
+      expect(writeSql).toEqual([]);
+    } finally {
+      prepareSpy.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
 });
