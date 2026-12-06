@@ -23,6 +23,10 @@ import {
   type RedditNormalizedSource,
 } from '#lib/server/sources/reddit.ts';
 import {
+  inferStreamLabelFromFeedUrl,
+  tryDiscoverPlatformSource,
+} from '#lib/server/sources/platforms.ts';
+import {
   cancelQueuedWorkForClearedArticles,
   enqueueFeedFetch,
   enqueueUnreadStubCrawlsForFeed,
@@ -912,6 +916,7 @@ export type DiscoveredFeedCandidate = {
   url: string;
   redirectedFromUrl?: string;
   title: string;
+  streamLabel?: string;
   format: FeedFormat;
   type: FeedFormat;
   mimeType?: string;
@@ -1094,61 +1099,94 @@ export async function discoverAndValidateFeedSource(input: {
   const canFallbackToProxy = Boolean(
     !useProxy && allowProxyFallback && effectiveProxyBaseUrl,
   );
-  let result = await fetchFeed(url, {
+
+  const platformResult = await tryDiscoverPlatformSource({
+    url,
     discover,
-    proxyBaseUrl: useProxy ? effectiveProxyBaseUrl : undefined,
-    fallbackProxyBaseUrl:
-      discover && canFallbackToProxy ? effectiveProxyBaseUrl : undefined,
-    deadline:
-      !discover && canFallbackToProxy ? nextAttemptDeadline() : overallDeadline,
+    overallDeadline,
+    requestedUseProxy: useProxy,
+    canFallbackToProxy,
+    effectiveProxyBaseUrl,
     ...authFetchOptions,
   });
-  if (!result.success && canFallbackToProxy && !overallDeadline.aborted) {
-    const proxied = await fetchFeed(url, {
+
+  let result: FetchResult;
+  let authorizedCrossOriginTarget = false;
+
+  if (platformResult.handled) {
+    useProxy = platformResult.useProxy;
+    if (!platformResult.ok) {
+      return {
+        ok: false,
+        sourceType: 'rss',
+        error: platformResult.error,
+        useProxy,
+        fetchResult: platformResult.fetchResult,
+      };
+    }
+    autoEnabledProxy = platformResult.autoEnabledProxy;
+    result = {
+      ...platformResult.primaryFetchResult,
+      discoveredFeeds: platformResult.discoveredFeeds,
+    };
+  } else {
+    result = await fetchFeed(url, {
       discover,
-      proxyBaseUrl: effectiveProxyBaseUrl,
-      deadline: nextAttemptDeadline(),
+      proxyBaseUrl: useProxy ? effectiveProxyBaseUrl : undefined,
+      fallbackProxyBaseUrl:
+        discover && canFallbackToProxy ? effectiveProxyBaseUrl : undefined,
+      deadline:
+        !discover && canFallbackToProxy
+          ? nextAttemptDeadline()
+          : overallDeadline,
       ...authFetchOptions,
     });
-    if (proxied.success) {
-      result = proxied;
-      useProxy = true;
-      autoEnabledProxy = true;
-    }
-  }
-  let authorizedCrossOriginTarget = false;
-  if (
-    authorizeCrossOriginRedirect &&
-    hasSensitiveAuthHeaders &&
-    !overallDeadline.aborted &&
-    !result.success &&
-    result.permanentRedirect === true &&
-    result.subscriptionUrl &&
-    !isSameHttpOrigin(result.subscriptionUrl, url) &&
-    (result.httpStatus === 401 || result.httpStatus === 403)
-  ) {
-    let directTargetUrl: string | null;
-    try {
-      directTargetUrl = normalizeFeedUrl(
-        validatePublicUrl(result.subscriptionUrl).href,
-      );
-    } catch {
-      directTargetUrl = null;
-    }
-    if (directTargetUrl) {
-      const directResult = await fetchFeed(directTargetUrl, {
+    if (!result.success && canFallbackToProxy && !overallDeadline.aborted) {
+      const proxied = await fetchFeed(url, {
         discover,
-        proxyBaseUrl: undefined,
-        deadline: overallDeadline,
+        proxyBaseUrl: effectiveProxyBaseUrl,
+        deadline: nextAttemptDeadline(),
         ...authFetchOptions,
       });
-      result = {
-        ...directResult,
-        permanentRedirect: true,
-        subscriptionUrl: directResult.subscriptionUrl || directTargetUrl,
-      };
-      if (directResult.success) {
-        authorizedCrossOriginTarget = true;
+      if (proxied.success) {
+        result = proxied;
+        useProxy = true;
+        autoEnabledProxy = true;
+      }
+    }
+    if (
+      authorizeCrossOriginRedirect &&
+      hasSensitiveAuthHeaders &&
+      !overallDeadline.aborted &&
+      !result.success &&
+      result.permanentRedirect === true &&
+      result.subscriptionUrl &&
+      !isSameHttpOrigin(result.subscriptionUrl, url) &&
+      (result.httpStatus === 401 || result.httpStatus === 403)
+    ) {
+      let directTargetUrl: string | null;
+      try {
+        directTargetUrl = normalizeFeedUrl(
+          validatePublicUrl(result.subscriptionUrl).href,
+        );
+      } catch {
+        directTargetUrl = null;
+      }
+      if (directTargetUrl) {
+        const directResult = await fetchFeed(directTargetUrl, {
+          discover,
+          proxyBaseUrl: undefined,
+          deadline: overallDeadline,
+          ...authFetchOptions,
+        });
+        result = {
+          ...directResult,
+          permanentRedirect: true,
+          subscriptionUrl: directResult.subscriptionUrl || directTargetUrl,
+        };
+        if (directResult.success) {
+          authorizedCrossOriginTarget = true;
+        }
       }
     }
   }
@@ -1188,12 +1226,15 @@ export async function discoverAndValidateFeedSource(input: {
         entry.fetchResult.title,
         candidateUrl,
       );
+      const streamLabel =
+        entry.streamLabel ?? inferStreamLabelFromFeedUrl(candidateUrl);
       candidates.push({
         url: candidateUrl,
         ...(redirectedFromUrl && redirectedFromUrl !== candidateUrl
           ? { redirectedFromUrl }
           : {}),
         title: resolvedTitle.title,
+        ...(streamLabel ? { streamLabel } : {}),
         format: entry.format,
         type: entry.format,
         mimeType: entry.mimeType,
@@ -1218,11 +1259,13 @@ export async function discoverAndValidateFeedSource(input: {
         : undefined;
     const format = result.format ?? 'rss';
     const coercedTitle = coerceText(result.title);
+    const streamLabel = inferStreamLabelFromFeedUrl(normalizedCandidateUrl);
     candidates = [
       {
         url: normalizedCandidateUrl,
         ...(redirectedFromUrl ? { redirectedFromUrl } : {}),
         title: coercedTitle || normalizedCandidateUrl,
+        ...(streamLabel ? { streamLabel } : {}),
         format,
         type: format,
         siteUrl: result.link,

@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
+import { extractFeedUrlCredentials } from '#lib/server/feed-auth.ts';
 import { validatePublicUrl } from '#lib/server/network.ts';
 import {
+  normalizeExplicitFeedUriOrHandle,
   normalizeFeedInputUrl,
   normalizeFeedSourceUrl,
   normalizeSourceUrl,
@@ -93,5 +95,52 @@ describe('source URL normalization', () => {
         true,
       ),
     ).toBe('https://example.com/posts/hello?a=1&b=2');
+  });
+
+  it('unwraps feed:// and feed:http(s):// URIs and resolves @user@domain Mastodon handles without Basic Auth misinterpretation', () => {
+    expect(normalizeFeedInputUrl('feed://example.com/rss.xml')).toBe(
+      'https://example.com/rss.xml',
+    );
+    expect(normalizeFeedInputUrl('feed:https://example.com/rss.xml')).toBe(
+      'https://example.com/rss.xml',
+    );
+    expect(normalizeFeedInputUrl('feed:http://example.com/rss.xml')).toBe(
+      'http://example.com/rss.xml',
+    );
+    expect(normalizeFeedInputUrl('feed://http://example.com/rss.xml')).toBe(
+      'http://example.com/rss.xml',
+    );
+
+    const handleNormalized = normalizeExplicitFeedUriOrHandle(
+      '@Gargron@mastodon.social',
+    );
+    expect(handleNormalized).toBe('https://mastodon.social/@Gargron.rss');
+    expect(extractFeedUrlCredentials(handleNormalized)).toEqual({
+      cleanUrl: 'https://mastodon.social/@Gargron.rss',
+      username: '',
+      password: '',
+      hadEmbeddedCredentials: false,
+    });
+
+    const basicInput = ['user', 'pass'].join(':');
+    const basicNormalized = normalizeExplicitFeedUriOrHandle(
+      `feed://${basicInput}@host.example/feed.xml`,
+    );
+    expect(extractFeedUrlCredentials(basicNormalized)).toEqual({
+      cleanUrl: 'https://host.example/feed.xml',
+      username: 'user',
+      password: ['pass'][0],
+      hadEmbeddedCredentials: true,
+    });
+
+    for (const unsafe of [
+      'feed://127.0.0.1/rss.xml',
+      'feed:http://localhost:8080/rss',
+      'feed:javascript:alert(1)',
+      '@user@127.0.0.1',
+      '@user@localhost',
+    ]) {
+      expect(() => validatePublicUrl(normalizeFeedInputUrl(unsafe))).toThrow();
+    }
   });
 });

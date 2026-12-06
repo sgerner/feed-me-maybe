@@ -1041,4 +1041,236 @@ describe('feed management', () => {
     }).articles.map((a) => a.id);
     expect(hiddenSearchIds).toEqual(['clear-open-hidden-read']);
   });
+
+  it('discovers GitHub repo/profile streams, YouTube channel/playlist streams, and Mastodon profile/hashtag feeds with streamLabels and scoped credentials', async () => {
+    const dns = await import('node:dns/promises');
+    const { vi } = await import('vitest');
+    const dnsSpy = vi
+      .spyOn(dns.default, 'lookup')
+      .mockImplementation((async () => [
+        { address: '93.184.216.34', family: 4 },
+      ]) as never);
+
+    const seenAuthHeaders = new Map<string, string | null>();
+    const originalFetch = globalThis.fetch;
+
+    const atomDoc = (title: string) =>
+      `<?xml version="1.0" encoding="UTF-8"?><feed xmlns="http://www.w3.org/2005/Atom"><title>${title}</title><entry><id>${title}-1</id><title>${title} Entry</title><link href="https://example.com/1"/></entry></feed>`;
+    const rssDoc = (title: string) =>
+      `<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>${title}</title><item><title>${title} Item</title><link>https://example.com/1</link></item></channel></rss>`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL, init?: RequestInit) => {
+        const target = String(input);
+        seenAuthHeaders.set(
+          target,
+          new Headers(init?.headers).get('authorization'),
+        );
+
+        if (target === 'https://github.com/miniflux/v2/releases.atom') {
+          return new Response(atomDoc('Release notes from v2'), {
+            headers: { 'content-type': 'application/atom+xml' },
+          });
+        }
+        if (target === 'https://github.com/miniflux/v2/commits.atom') {
+          return new Response(atomDoc('Recent Commits to v2:main'), {
+            headers: { 'content-type': 'application/atom+xml' },
+          });
+        }
+        if (target === 'https://github.com/miniflux/v2/tags.atom') {
+          return new Response(atomDoc('Tags from v2'), {
+            headers: { 'content-type': 'application/atom+xml' },
+          });
+        }
+        if (target === 'https://github.com/torvalds.atom') {
+          return new Response(atomDoc('torvalds’s Activity'), {
+            headers: { 'content-type': 'application/atom+xml' },
+          });
+        }
+        if (target === 'https://www.youtube.com/@TED') {
+          return new Response(
+            '<!doctype html><html><head><link rel="canonical" href="https://www.youtube.com/channel/UCAuUUnT6oDeKwE6v1NGQxug"><meta itemprop="channelId" content="UCAuUUnT6oDeKwE6v1NGQxug"></head></html>',
+            { headers: { 'content-type': 'text/html; charset=utf-8' } },
+          );
+        }
+        if (
+          target ===
+          'https://www.youtube.com/feeds/videos.xml?playlist_id=UULFAuUUnT6oDeKwE6v1NGQxug'
+        ) {
+          return new Response(atomDoc('TED'), {
+            headers: { 'content-type': 'application/atom+xml' },
+          });
+        }
+        if (
+          target ===
+          'https://www.youtube.com/feeds/videos.xml?channel_id=UCAuUUnT6oDeKwE6v1NGQxug'
+        ) {
+          return new Response(atomDoc('TED'), {
+            headers: { 'content-type': 'application/atom+xml' },
+          });
+        }
+        if (
+          target ===
+          'https://www.youtube.com/feeds/videos.xml?playlist_id=UUSHAuUUnT6oDeKwE6v1NGQxug'
+        ) {
+          return new Response(atomDoc('TED'), {
+            headers: { 'content-type': 'application/atom+xml' },
+          });
+        }
+        if (
+          target ===
+          'https://www.youtube.com/feeds/videos.xml?playlist_id=UULVAuUUnT6oDeKwE6v1NGQxug'
+        ) {
+          return new Response(atomDoc('TED'), {
+            headers: { 'content-type': 'application/atom+xml' },
+          });
+        }
+        if (
+          target ===
+          'https://www.youtube.com/feeds/videos.xml?playlist_id=PL1234567890ABCDEF'
+        ) {
+          return new Response(atomDoc('Conference Talks Playlist'), {
+            headers: { 'content-type': 'application/atom+xml' },
+          });
+        }
+        if (target === 'https://mastodon.social/@Gargron.rss') {
+          return new Response(
+            rssDoc('Eugen Rochko (@Gargron@mastodon.social)'),
+            {
+              headers: { 'content-type': 'application/rss+xml' },
+            },
+          );
+        }
+        if (target === 'https://mastodon.social/tags/opensource.rss') {
+          return new Response(rssDoc('#opensource | Mastodon'), {
+            headers: { 'content-type': 'application/rss+xml' },
+          });
+        }
+        return new Response('Not Found', { status: 404 });
+      }),
+    );
+
+    try {
+      const { discoverAndValidateFeedSource } =
+        await import('./feed-management');
+
+      // 1. GitHub repository returns Releases, Commits, and Tags streams
+      const ghRepo = await discoverAndValidateFeedSource({
+        url: 'https://github.com/miniflux/v2',
+      });
+      expect(ghRepo.ok).toBe(true);
+      if (ghRepo.ok) {
+        expect(
+          ghRepo.candidates.map((c) => ({
+            url: c.url,
+            streamLabel: c.streamLabel,
+          })),
+        ).toEqual([
+          {
+            url: 'https://github.com/miniflux/v2/releases.atom',
+            streamLabel: 'Releases',
+          },
+          {
+            url: 'https://github.com/miniflux/v2/commits.atom',
+            streamLabel: 'Commits',
+          },
+          {
+            url: 'https://github.com/miniflux/v2/tags.atom',
+            streamLabel: 'Tags',
+          },
+        ]);
+      }
+
+      // 2. GitHub user profile resolves <user>.atom directly without hitting HTML 410
+      const ghProfile = await discoverAndValidateFeedSource({
+        url: 'https://github.com/torvalds',
+      });
+      expect(ghProfile.ok).toBe(true);
+      if (ghProfile.ok) {
+        expect(ghProfile.normalizedUrl).toBe(
+          'https://github.com/torvalds.atom',
+        );
+        expect(ghProfile.candidates[0]?.streamLabel).toBe('User activity');
+      }
+
+      // 3. YouTube @handle extracts channel ID and offers Videos (no Shorts), All uploads, Shorts, and Live streams
+      const ytChannel = await discoverAndValidateFeedSource({
+        url: 'https://www.youtube.com/@TED',
+      });
+      expect(ytChannel.ok).toBe(true);
+      if (ytChannel.ok) {
+        expect(
+          ytChannel.candidates.map((c) => ({
+            url: c.url,
+            title: c.title,
+            streamLabel: c.streamLabel,
+          })),
+        ).toEqual([
+          {
+            url: 'https://www.youtube.com/feeds/videos.xml?playlist_id=UULFAuUUnT6oDeKwE6v1NGQxug',
+            title: 'TED — Videos (no Shorts)',
+            streamLabel: 'Videos (no Shorts)',
+          },
+          {
+            url: 'https://www.youtube.com/feeds/videos.xml?channel_id=UCAuUUnT6oDeKwE6v1NGQxug',
+            title: 'TED — All uploads',
+            streamLabel: 'All uploads',
+          },
+          {
+            url: 'https://www.youtube.com/feeds/videos.xml?playlist_id=UUSHAuUUnT6oDeKwE6v1NGQxug',
+            title: 'TED — Shorts',
+            streamLabel: 'Shorts',
+          },
+          {
+            url: 'https://www.youtube.com/feeds/videos.xml?playlist_id=UULVAuUUnT6oDeKwE6v1NGQxug',
+            title: 'TED — Live streams',
+            streamLabel: 'Live streams',
+          },
+        ]);
+      }
+
+      // 4. YouTube short link playlist resolves www.youtube.com playlist XML without forwarding cross-origin Authorization header
+      const ytPlaylist = await discoverAndValidateFeedSource({
+        url: 'https://youtu.be/dQw4w9WgXcQ?list=PL1234567890ABCDEF',
+        authorization: 'Basic c2VjcmV0OnRva2Vu',
+      });
+      expect(ytPlaylist.ok).toBe(true);
+      if (ytPlaylist.ok) {
+        expect(ytPlaylist.normalizedUrl).toBe(
+          'https://www.youtube.com/feeds/videos.xml?playlist_id=PL1234567890ABCDEF',
+        );
+        expect(ytPlaylist.candidates[0]?.streamLabel).toBe('Playlist');
+      }
+      expect(
+        seenAuthHeaders.get(
+          'https://www.youtube.com/feeds/videos.xml?playlist_id=PL1234567890ABCDEF',
+        ),
+      ).toBeNull();
+
+      // 5. Mastodon profile (/users/Gargron) and hashtag (/tags/opensource) resolve .rss feeds
+      const mastoUser = await discoverAndValidateFeedSource({
+        url: 'https://mastodon.social/users/Gargron',
+      });
+      expect(mastoUser.ok).toBe(true);
+      if (mastoUser.ok) {
+        expect(mastoUser.normalizedUrl).toBe(
+          'https://mastodon.social/@Gargron.rss',
+        );
+      }
+
+      const mastoTag = await discoverAndValidateFeedSource({
+        url: 'https://mastodon.social/tags/opensource',
+      });
+      expect(mastoTag.ok).toBe(true);
+      if (mastoTag.ok) {
+        expect(mastoTag.normalizedUrl).toBe(
+          'https://mastodon.social/tags/opensource.rss',
+        );
+      }
+    } finally {
+      vi.stubGlobal('fetch', originalFetch);
+      dnsSpy.mockRestore();
+    }
+  });
 });

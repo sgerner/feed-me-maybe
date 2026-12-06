@@ -569,6 +569,7 @@ export function buildFeedPreviewCandidates(
     return {
       url: cleanCandidateUrl,
       title: cleanTitle,
+      ...(candidate.streamLabel ? { streamLabel: candidate.streamLabel } : {}),
       ...(candidate.redirectedFromUrl
         ? {
             redirectedFromUrl: redactUrlCredentials(
