@@ -466,10 +466,19 @@ describe('/recovery +page.svelte restores beyond the 100-item cached slice', () 
       'LoadingState.mjs',
     );
 
+    const sessionAuthUrl = pathToFileURL(
+      path.join(repoRoot, 'src/lib/client/session-auth.ts'),
+    ).href;
+    const redirectUrl = pathToFileURL(
+      path.join(repoRoot, 'src/lib/redirect.ts'),
+    ).href;
     const stubsPath = path.join(tempDir, 'stubs.mjs');
     fs.writeFileSync(
       stubsPath,
       [
+        `import { buildLoginHref } from ${JSON.stringify(redirectUrl)};`,
+        `export { clearSessionExpired, isSessionExpired, markSessionExpired, SESSION_AUTH_CHANGE_EVENT, subscribeSessionAuth } from ${JSON.stringify(sessionAuthUrl)};`,
+        'export const buildSignInHref = (pathname, search = "", hash = "") => buildLoginHref(`${pathname}${search}${hash}`);',
         'export const beforeNavigate = () => {};',
         'export const goto = (...args) => globalThis.__recoveryPageTestMocks.goto(...args);',
         'export const invalidate = (...args) => globalThis.__recoveryPageTestMocks.invalidate(...args);',

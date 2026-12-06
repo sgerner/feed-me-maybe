@@ -808,6 +808,12 @@ describe('feeds page batch delete alertdialog accessibility', () => {
     const focusModuleUrl = pathToFileURL(
       path.join(repoRoot, 'src/lib/utils/focus.ts'),
     ).href;
+    const sessionAuthModuleUrl = pathToFileURL(
+      path.join(repoRoot, 'src/lib/client/session-auth.ts'),
+    ).href;
+    const redirectModuleUrl = pathToFileURL(
+      path.join(repoRoot, 'src/lib/redirect.ts'),
+    ).href;
 
     svelteClient = (await import(svelteClientUrl)) as typeof import('svelte');
 
@@ -899,6 +905,14 @@ describe('feeds page batch delete alertdialog accessibility', () => {
         .replace(
           /from\s+['"]#lib\/client\/csrf\.ts['"]/g,
           `from ${JSON.stringify(stubsUrl)}`,
+        )
+        .replace(
+          /from\s+['"]#lib\/client\/session-auth\.ts['"]/g,
+          `from ${JSON.stringify(sessionAuthModuleUrl)}`,
+        )
+        .replace(
+          /from\s+['"]#lib\/redirect\.ts['"]/g,
+          `from ${JSON.stringify(redirectModuleUrl)}`,
         )
         .replace(
           /from\s+['"]#lib\/client\/article-card\.ts['"]/g,

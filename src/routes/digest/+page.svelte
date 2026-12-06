@@ -3,6 +3,12 @@
   import { SvelteURLSearchParams } from 'svelte/reactivity';
   import { goto } from '$app/navigation';
   import { page as pageStore } from '$app/state';
+  import {
+    buildSignInHref,
+    clearSessionExpired,
+    markSessionExpired,
+    subscribeSessionAuth,
+  } from '#lib/client/auth.ts';
   import { syncFeeds } from '#lib/feeds.ts';
   import {
     executeArticleTriage,
@@ -171,6 +177,7 @@
   let hasLoaded = $state(initialState.hydratedFromSsr);
   let refreshing = $state(false);
   let errorMessage = $state('');
+  let sessionExpired = $state(false);
   let snapshotUnavailable = $state(initialState.snapshotUnavailable);
   let statusAnnouncement = $state('');
   let selectedDays = $state(initialState.days);
@@ -220,6 +227,23 @@
   function offlineScope(): string {
     return String(pageStore.data.userId || 'admin');
   }
+
+  const signInHref = $derived.by(() => {
+    const activeUrl = getActivePageUrl();
+    return buildSignInHref(
+      activeUrl.pathname,
+      activeUrl.search,
+      activeUrl.hash,
+    );
+  });
+
+  onMount(() => {
+    return subscribeSessionAuth((expired) => {
+      if (!expired && sessionExpired) {
+        sessionExpired = false;
+      }
+    });
+  });
 
   function formatWindowOptionLabel(days: number): string {
     return days === 1 ? 'Past day' : `Past ${days} days`;
@@ -1462,6 +1486,7 @@
         ? 'Refreshing briefing.'
         : 'Loading briefing.';
     errorMessage = '';
+    sessionExpired = false;
     snapshotUnavailable = false;
 
     const isStillActiveQuery = () =>
@@ -1539,11 +1564,25 @@
         }
       }
 
-      if (!res.ok) {
-        throw new Error(
-          res.status === 401 ? 'Unauthorized' : 'Failed to load the briefing.',
-        );
+      if (res.status === 401) {
+        if (!isStillActiveQuery()) return;
+        markSessionExpired();
+        sessionExpired = true;
+        usingCachedFallback = false;
+        fallbackWindowNotice = null;
+        snapshotUnavailable = false;
+        selectedDays = query.days;
+        errorMessage = 'Session expired — sign in to load your briefing.';
+        statusAnnouncement = errorMessage;
+        return;
       }
+
+      if (!res.ok) {
+        throw new Error('Failed to load the briefing.');
+      }
+
+      clearSessionExpired();
+      sessionExpired = false;
 
       const rawLoaded = briefingFromLegacy((await res.json()) as WeeklyDigest);
       if (!isStillActiveQuery()) return;
@@ -2357,19 +2396,27 @@
       </button>
     </div>
   {:else if errorMessage}
-    <div class="glass-card mt-6 p-8 text-center">
+    <div
+      class="glass-card mt-6 p-8 text-center"
+      data-digest-signin-notice={sessionExpired ? '' : undefined}
+    >
       <p class="mb-2 text-lg font-medium text-surface-100">
-        Briefing unavailable
+        {sessionExpired ? 'Session expired' : 'Briefing unavailable'}
       </p>
       <p class="section-subtitle" role="alert">{errorMessage}</p>
-      <button
-        bind:this={retryButtonEl}
-        type="button"
-        class="btn preset-filled-surface-200-800 mt-6"
-        onclick={(event) => void handleRefresh(event.currentTarget)}
-      >
-        Retry
-      </button>
+      <div class="mt-6 flex flex-wrap items-center justify-center gap-3">
+        {#if sessionExpired}
+          <a href={signInHref} class="btn preset-filled-primary-500">Sign in</a>
+        {/if}
+        <button
+          bind:this={retryButtonEl}
+          type="button"
+          class="btn preset-filled-surface-200-800"
+          onclick={(event) => void handleRefresh(event.currentTarget)}
+        >
+          Retry
+        </button>
+      </div>
     </div>
   {:else}
     {#if usingCachedFallback}

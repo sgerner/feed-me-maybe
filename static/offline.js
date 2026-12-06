@@ -53,6 +53,67 @@
   };
 
   /**
+   * @param {string} value
+   * @returns {boolean}
+   */
+  function hasControlChars(value) {
+    for (let index = 0; index < value.length; index += 1) {
+      const code = value.charCodeAt(index);
+      if (code <= 0x1f || code === 0x7f) return true;
+    }
+    return false;
+  }
+
+  /**
+   * @param {unknown} value
+   * @returns {string}
+   */
+  function safeReturnTo(value) {
+    if (
+      typeof value !== 'string' ||
+      !value.startsWith('/') ||
+      value.startsWith('//') ||
+      value.includes('\\') ||
+      hasControlChars(value)
+    ) {
+      return '/';
+    }
+
+    try {
+      const target = new URL(value, 'http://feed-me-maybe.local');
+      if (
+        target.origin !== 'http://feed-me-maybe.local' ||
+        target.pathname.startsWith('//') ||
+        target.pathname.includes('\\')
+      ) {
+        return '/';
+      }
+      if (
+        target.pathname === '/login' ||
+        target.pathname.startsWith('/login/') ||
+        target.pathname === '/api' ||
+        target.pathname.startsWith('/api/')
+      ) {
+        return '/';
+      }
+      return `${target.pathname}${target.search}${target.hash}`;
+    } catch {
+      return '/';
+    }
+  }
+
+  /**
+   * @param {unknown} [returnTo]
+   * @returns {string}
+   */
+  function buildLoginHref(returnTo) {
+    const sanitized = safeReturnTo(returnTo);
+    const loginUrl = new URL('/login', 'http://feed-me-maybe.local');
+    loginUrl.searchParams.set('returnTo', sanitized);
+    return `${loginUrl.pathname}${loginUrl.search}`;
+  }
+
+  /**
    * @returns {string | null}
    */
   function getCsrfToken() {
@@ -749,6 +810,9 @@
       const activePending = remaining.filter(
         (item) => item.state === 'pending' && item.blockedStatus !== 404,
       );
+      const needsSignIn = remaining.some(
+        (item) => item.state === 'blocked' && item.blockedStatus === 401,
+      );
       const hasAuthBlock = remaining.some(
         (item) =>
           item.state === 'blocked' &&
@@ -772,6 +836,7 @@
 
       return {
         state,
+        needsSignIn,
         ...(newlyRetainedSaves > 0 ? { rollbackDetected: true } : {}),
         synced,
         retried,
@@ -799,6 +864,22 @@
       result.state === 'blocked' || (result.blocked || 0) > 0,
     );
     clearRetryTimer();
+    if (result.needsSignIn) {
+      if (status) {
+        const returnTarget = `${window.location.pathname || '/'}${window.location.search || ''}${window.location.hash || ''}`;
+        const loginLink = document.createElement('a');
+        loginLink.href = buildLoginHref(returnTarget);
+        loginLink.textContent = 'Sign in';
+        status.replaceChildren(
+          document.createTextNode(
+            'Session expired — queued actions need sign-in to sync. ',
+          ),
+          loginLink,
+          document.createTextNode(' when online to continue.'),
+        );
+      }
+      return;
+    }
     if (
       result.state === 'blocked' ||
       (result.blocked || 0) > 0 ||
@@ -2183,6 +2264,7 @@
   }
 
   const path = window.location.pathname;
+  const isLoginPath = path === '/login' || path.startsWith('/login/');
   const results = document.getElementById('results');
   const searchLabel = document.getElementById('search-label');
   const queryElement = document.getElementById('query');
@@ -2197,9 +2279,68 @@
     '/recovery': 'Offline recovery',
   };
   if (heading) {
-    heading.textContent = path.startsWith('/articles/')
-      ? 'Offline article'
-      : titles[path] || 'Offline library';
+    heading.textContent = isLoginPath
+      ? 'Sign in unavailable offline'
+      : path.startsWith('/articles/')
+        ? 'Offline article'
+        : titles[path] || 'Offline library';
+  }
+
+  function renderOfflineLoginNotice() {
+    if (searchLabel) {
+      searchLabel.hidden = true;
+    }
+    const returnHref = safeReturnTo(
+      new URLSearchParams(window.location.search).get('returnTo'),
+    );
+    if (status) {
+      status.textContent =
+        'Sign-in needs network access. Reconnect to sign in, or return to your cached views.';
+    }
+    if (!results) return;
+    results.replaceChildren();
+
+    const card = document.createElement('section');
+    card.setAttribute('data-offline-login-notice', '');
+    card.className = 'card';
+
+    const title = document.createElement('h2');
+    title.textContent = 'Sign-in needs network access';
+
+    const message = document.createElement('p');
+    message.textContent =
+      'You are currently offline, so password verification and session sign-in cannot reach your server. Reconnect and reload to sign in, or browse your cached views below.';
+
+    const actions = document.createElement('p');
+    const backLink = document.createElement('a');
+    backLink.href = returnHref;
+    backLink.textContent =
+      returnHref === '/'
+        ? 'Return to cached stream'
+        : `Return to cached view (${returnHref})`;
+    actions.append(backLink);
+
+    const cachedNav = document.createElement('p');
+    /** @type {Array<[string, string]>} */
+    const cachedViews = [
+      ['/', 'Stream'],
+      ['/inbox', 'Inbox'],
+      ['/saved', 'Saved'],
+      ['/digest', 'Briefing'],
+      ['/history', 'History'],
+    ];
+    cachedViews.forEach(([href, label], index) => {
+      if (index > 0) {
+        cachedNav.append(document.createTextNode(' · '));
+      }
+      const viewLink = document.createElement('a');
+      viewLink.href = href;
+      viewLink.textContent = label;
+      cachedNav.append(viewLink);
+    });
+
+    card.append(title, message, actions, cachedNav);
+    results.append(card);
   }
   for (const link of document.querySelectorAll('nav a')) {
     if (
@@ -3091,6 +3232,8 @@
             scope,
             renderCurrentRoute,
           );
+        } else if (isLoginPath) {
+          renderOfflineLoginNotice();
         } else {
           const rawCategory = (
             new URLSearchParams(location.search).get('category') || ''
@@ -3124,11 +3267,15 @@
         query.addEventListener('input', renderCurrentRoute);
       }
       renderCurrentRoute();
-      if (navigator.onLine !== false && scope) {
+      if (!isLoginPath && navigator.onLine !== false && scope) {
         void syncOnReconnect(true, false);
       }
     })
     .catch(() => {
+      if (isLoginPath) {
+        renderOfflineLoginNotice();
+        return;
+      }
       if (status) {
         status.textContent =
           'The offline library could not be opened on this device.';

@@ -597,6 +597,8 @@ describe('Reader speech and toolbar focus retention', () => {
                 contents: `
                   export const cacheArticles = async () => {};
                   export const getCachedArticles = async () => [];
+                  export const getOfflineMutations = async () => [];
+                  export const OFFLINE_OUTBOX_CHANGE_EVENT = 'feed-me-maybe:outbox-changed';
                   export const applyMutationToCachedArticle = async () => {};
                   export const clearSupersededOfflineMutations = async () => [];
                   export const enqueueOfflineMutation = async () => {};
