@@ -54,7 +54,8 @@
         font-weight: 700;
         text-decoration-thickness: 2px;
       }
-      input {
+      input,
+      select {
         display: block;
         width: 100%;
         max-width: 28rem;
@@ -84,15 +85,66 @@
       button:hover {
         border-color: #93c5fd;
       }
+      button[aria-pressed='true'] {
+        border-color: #7dd3fc;
+        background: #1e3a5f;
+        color: #f8fafc;
+        font-weight: 600;
+      }
       [hidden] {
         display: none !important;
       }
+      select:focus-visible,
       :where(a, button, input, [tabindex]):focus-visible {
         outline: 2px solid #7dd3fc;
         outline-offset: 2px;
       }
       #status {
         color: #cbd5e1;
+      }
+      .recovery-controls {
+        margin: 1rem 0 1.25rem;
+      }
+      .recovery-toolbar {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.75rem 1rem;
+        align-items: flex-end;
+      }
+      .recovery-toolbar label {
+        flex: 1 1 14rem;
+        font-size: 0.875rem;
+        color: #cbd5e1;
+      }
+      .recovery-toolbar input,
+      .recovery-toolbar select {
+        max-width: none;
+        margin-bottom: 0;
+      }
+      .recovery-reasons {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.5rem;
+        margin-top: 0.85rem;
+      }
+      .digest-section {
+        margin-top: 1.5rem;
+      }
+      .digest-stories {
+        list-style: none;
+        padding-left: 0;
+        margin: 0.5rem 0 0;
+      }
+      .digest-stories > li {
+        margin-bottom: 0;
+      }
+      .story-reason {
+        margin: 0.35rem 0 0;
+        color: #cbd5e1;
+      }
+      .theme-card {
+        padding: 0.85rem 0;
+        border-top: 1px solid #334155;
       }
       article {
         padding: 1rem 0;
@@ -232,6 +284,7 @@
         <a href="/saved">Saved</a>
         <a href="/history">History</a>
         <a href="/digest">Briefing</a>
+        <a href="/recovery">Recovery</a>
       </nav>
       <h1 id="heading" tabindex="-1">Offline library</h1>
       <p id="status" role="status">
@@ -242,6 +295,30 @@
         Search cached articles
         <input type="search" id="query" />
       </label>
+      <div id="recovery-controls" class="recovery-controls" hidden>
+        <div class="recovery-toolbar">
+          <label for="recovery-query">
+            Search recovery articles
+            <input
+              type="search"
+              id="recovery-query"
+              placeholder="Search recovery articles"
+            />
+          </label>
+          <label for="recovery-feed">
+            Feed
+            <select id="recovery-feed">
+              <option value="">All feeds</option>
+            </select>
+          </label>
+        </div>
+        <div
+          id="recovery-reasons"
+          class="recovery-reasons"
+          role="group"
+          aria-label="Filter by hide reason"
+        ></div>
+      </div>
       <section id="results" aria-labelledby="heading"></section>
       <div
         id="image-preview"
