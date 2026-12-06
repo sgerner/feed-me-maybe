@@ -2008,6 +2008,28 @@ const migrations: Migration[] = [
       ensureColumn(db, 'feeds', 'redirected_from_url', 'TEXT');
     },
   },
+  {
+    version: 223,
+    name: 'read_tokens_and_outbound_syndication',
+    apply: (db) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS read_tokens (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL DEFAULT 'admin',
+          name TEXT NOT NULL,
+          token_prefix TEXT NOT NULL,
+          token_hash TEXT NOT NULL,
+          scope TEXT NOT NULL DEFAULT 'feeds',
+          last_used_at INTEGER,
+          created_at INTEGER NOT NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_read_tokens_hash
+          ON read_tokens (token_hash);
+        CREATE INDEX IF NOT EXISTS idx_read_tokens_created
+          ON read_tokens (created_at DESC);
+      `);
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {
@@ -2047,6 +2069,15 @@ export function initializeDatabase(): void {
 
   db.prepare(
     "CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, user_id TEXT NOT NULL DEFAULT 'admin', created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL)",
+  ).run();
+  db.prepare(
+    "CREATE TABLE IF NOT EXISTS read_tokens (id TEXT PRIMARY KEY, user_id TEXT NOT NULL DEFAULT 'admin', name TEXT NOT NULL, token_prefix TEXT NOT NULL, token_hash TEXT NOT NULL, scope TEXT NOT NULL DEFAULT 'feeds', last_used_at INTEGER, created_at INTEGER NOT NULL)",
+  ).run();
+  db.prepare(
+    'CREATE UNIQUE INDEX IF NOT EXISTS idx_read_tokens_hash ON read_tokens(token_hash)',
+  ).run();
+  db.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_read_tokens_created ON read_tokens(created_at DESC)',
   ).run();
   db.prepare(
     'CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL)',
