@@ -8,12 +8,48 @@
     renderContent,
     resolveReaderAnchorFocusTarget,
     stripHtmlToText,
+    type ReaderHeading,
   } from '#lib/utils/format.ts';
   import {
+    filterReaderOutlineHeadings,
     findReaderFragmentTarget,
     openClosedDetailsAncestors,
     scrollElementIntoContainer,
   } from '#lib/client/reader-scroll.ts';
+  import {
+    clampSpeechRate,
+    clearActiveSpeechBlockState,
+    clearReaderMediaSession,
+    DEFAULT_SPEECH_AUTO_ADVANCE,
+    DEFAULT_SPEECH_RATE,
+    extractReaderSpeechBlocks,
+    findClickedSpeechBlockIndex,
+    findInitialSpeechBlockIndex,
+    formatSpeechRate,
+    formatSpokenBlockDescription,
+    getAvailableSpeechVoices,
+    groupSpeechVoicesByLanguage,
+    MAX_SPEECH_RATE,
+    MIN_SPEECH_RATE,
+    readStoredSpeechAutoAdvance,
+    readStoredSpeechRate,
+    readStoredSpeechVoice,
+    resolveReaderSpeechShortcut,
+    resolveSpeechVoice,
+    setActiveSpeechBlockState,
+    SPEECH_AUTO_ADVANCE_STORAGE_KEY,
+    SPEECH_PREFERENCES_CHANGED_EVENT,
+    SPEECH_RATE_STEP,
+    SPEECH_RATE_STORAGE_KEY,
+    SPEECH_VOICE_STORAGE_KEY,
+    syncReaderMediaSession,
+    syncSelectElementValue,
+    writeStoredSpeechAutoAdvance,
+    writeStoredSpeechRate,
+    writeStoredSpeechVoice,
+    type ReaderSpeechBlock,
+    type SpeechPlaybackState,
+  } from '#lib/utils/reader-tts.ts';
   import { resolveArticlePrimaryExternalUrl } from '#lib/utils/article-links.ts';
   import { page } from '$app/state';
   import { navigating } from '$app/state';
@@ -36,6 +72,7 @@
   import ModalHeader from '#lib/components/ModalHeader.svelte';
   import QuickJumpModal from '#lib/components/QuickJumpModal.svelte';
   import SpinnerButton from '#lib/components/SpinnerButton.svelte';
+  import ToggleButton from '#lib/components/ToggleButton.svelte';
   import { attachFocusTrap } from '#lib/utils/focus-trap.ts';
   import {
     focusFirstAvailable,
@@ -414,6 +451,7 @@
       if (cachedReader?.open) {
         cachedReader.close();
       }
+      stopCachedSpeech();
       cachedArticle = null;
       cachedReaderOrigin = null;
       cachedAvailableArticles = [];
@@ -430,11 +468,61 @@
     };
   });
 
+  const CACHED_READER_SPEECH_DESCRIPTION_ID =
+    'cached-reader-tts-active-block-state';
+
   let cachedReader = $state<HTMLDialogElement>();
   let cachedArticle = $state<OfflineArticle | null>(null);
   let cachedReaderOrigin = $state<string | null>(null);
   let cachedAvailableArticles = $state<OfflineArticle[]>([]);
   let cachedQueueVersion = $state(0);
+  let cachedArticleTitleEl = $state<HTMLHeadingElement | null>(null);
+  let cachedArticleBodyEl = $state<HTMLDivElement | null>(null);
+  let cachedOutlineHeadings = $state<ReaderHeading[]>([]);
+  let cachedOutlineOpen = $state(false);
+  let cachedSpeechState = $state<SpeechPlaybackState>('idle');
+  let cachedSpeechBlocks = $state<ReaderSpeechBlock[]>([]);
+  let cachedSpeechBlockIndex = $state(0);
+  let cachedSpeechRate = $state(DEFAULT_SPEECH_RATE);
+  let cachedSpeechVoices = $state<SpeechSynthesisVoice[]>([]);
+  let cachedPreferredVoiceURI = $state('');
+  let cachedSpeechAutoAdvance = $state(DEFAULT_SPEECH_AUTO_ADVANCE);
+  let cachedSpeechSessionToken = 0;
+  let cachedSpeechResumeTimer: ReturnType<typeof setTimeout> | null = null;
+  let cachedActiveSpeechEl: HTMLElement | null = null;
+
+  const hasCachedOutline = $derived(cachedOutlineHeadings.length >= 2);
+  const minCachedOutlineLevel = $derived(
+    cachedOutlineHeadings.length > 0
+      ? Math.min(...cachedOutlineHeadings.map((heading) => heading.level))
+      : 2,
+  );
+  const cachedGroupedSpeechVoices = $derived(
+    groupSpeechVoicesByLanguage(
+      cachedSpeechVoices,
+      typeof document !== 'undefined' ? document.documentElement.lang : null,
+    ),
+  );
+  const cachedSelectedVoiceValue = $derived.by(() => {
+    if (!cachedPreferredVoiceURI) return '';
+    if (cachedSpeechVoices.length === 0) return cachedPreferredVoiceURI;
+    const matched = cachedSpeechVoices.find(
+      (voice) =>
+        voice.voiceURI === cachedPreferredVoiceURI ||
+        voice.name === cachedPreferredVoiceURI,
+    );
+    return matched ? matched.voiceURI || matched.name : '';
+  });
+  const cachedSpeechDescription = $derived(
+    formatSpokenBlockDescription(
+      cachedSpeechState,
+      cachedSpeechBlockIndex,
+      cachedSpeechBlocks.length,
+    ),
+  );
+  const cachedFormattedSpeechRate = $derived(
+    formatSpeechRate(cachedSpeechRate),
+  );
   const cachedArticleSourceHref = $derived(
     safeExternalArticleUrl(
       cachedArticle
@@ -442,6 +530,470 @@
         : null,
     ),
   );
+
+  function clearCachedSpeechResumeTimer(): void {
+    if (cachedSpeechResumeTimer !== null) {
+      clearTimeout(cachedSpeechResumeTimer);
+      cachedSpeechResumeTimer = null;
+    }
+  }
+
+  function clearCachedSpeechHighlight(): void {
+    if (cachedActiveSpeechEl) {
+      clearActiveSpeechBlockState(
+        cachedActiveSpeechEl,
+        CACHED_READER_SPEECH_DESCRIPTION_ID,
+      );
+      cachedActiveSpeechEl = null;
+    }
+    if (cachedReader) {
+      for (const el of cachedReader.querySelectorAll(
+        '[data-tts-active], [aria-current="step"]',
+      )) {
+        clearActiveSpeechBlockState(el, CACHED_READER_SPEECH_DESCRIPTION_ID);
+      }
+    }
+  }
+
+  function stopCachedSpeech(): void {
+    cachedSpeechSessionToken += 1;
+    clearCachedSpeechResumeTimer();
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        // Ignore synthesis teardown errors.
+      }
+    }
+    const wasActive = cachedSpeechState !== 'idle';
+    cachedSpeechState = 'idle';
+    cachedSpeechBlocks = [];
+    cachedSpeechBlockIndex = 0;
+    clearCachedSpeechHighlight();
+    if (wasActive) {
+      clearReaderMediaSession();
+    }
+  }
+
+  function highlightCachedSpeechBlock(
+    index: number,
+    scrollIntoDialog = true,
+  ): void {
+    const candidate = cachedSpeechBlocks[index]?.element ?? null;
+    const nextEl =
+      candidate && candidate.isConnected !== false ? candidate : null;
+    if (cachedActiveSpeechEl && cachedActiveSpeechEl !== nextEl) {
+      clearActiveSpeechBlockState(
+        cachedActiveSpeechEl,
+        CACHED_READER_SPEECH_DESCRIPTION_ID,
+      );
+    }
+    cachedActiveSpeechEl = nextEl;
+    if (nextEl) {
+      setActiveSpeechBlockState(nextEl, CACHED_READER_SPEECH_DESCRIPTION_ID);
+      if (scrollIntoDialog && cachedReader) {
+        openClosedDetailsAncestors(nextEl, cachedReader);
+        const dialogEl = cachedReader;
+        scrollElementIntoContainer(dialogEl, nextEl, {
+          getTopOffset: () =>
+            (dialogEl.querySelector<HTMLElement>('form')?.offsetHeight ?? 48) +
+            16,
+        });
+      }
+    }
+  }
+
+  function speakCachedBlockAt(
+    index: number,
+    options: { scroll?: boolean } = {},
+  ): void {
+    if (
+      typeof window === 'undefined' ||
+      !('speechSynthesis' in window) ||
+      typeof SpeechSynthesisUtterance === 'undefined' ||
+      !cachedArticle ||
+      index < 0 ||
+      index >= cachedSpeechBlocks.length
+    ) {
+      stopCachedSpeech();
+      return;
+    }
+
+    clearCachedSpeechResumeTimer();
+    const token = ++cachedSpeechSessionToken;
+    const block = cachedSpeechBlocks[index];
+    const prevEl = cachedActiveSpeechEl;
+    cachedSpeechBlockIndex = index;
+    cachedSpeechState = 'speaking';
+
+    highlightCachedSpeechBlock(
+      index,
+      options.scroll ?? block.element !== prevEl,
+    );
+
+    const utterance = new SpeechSynthesisUtterance(block.text);
+    utterance.rate = cachedSpeechRate;
+    const voices =
+      cachedSpeechVoices.length > 0
+        ? cachedSpeechVoices
+        : getAvailableSpeechVoices();
+    if (voices.length > 0 && cachedSpeechVoices.length === 0) {
+      cachedSpeechVoices = voices;
+    }
+    const langAttr = block.element?.closest('[lang]')?.getAttribute('lang');
+    const chosenVoice = resolveSpeechVoice(voices, {
+      preferredVoiceURI: cachedPreferredVoiceURI,
+      blockLang: langAttr,
+      articleLang: cachedArticleBodyEl?.getAttribute('lang') ?? null,
+      documentLang:
+        typeof document !== 'undefined' ? document.documentElement.lang : null,
+    });
+    if (chosenVoice) {
+      utterance.voice = chosenVoice;
+    }
+    const effectiveLang =
+      langAttr ||
+      chosenVoice?.lang ||
+      (typeof document !== 'undefined' ? document.documentElement.lang : '');
+    if (effectiveLang) {
+      utterance.lang = effectiveLang;
+    }
+
+    utterance.onstart = () => {
+      if (token !== cachedSpeechSessionToken) return;
+      cachedSpeechState = 'speaking';
+    };
+    utterance.onpause = () => {
+      if (token !== cachedSpeechSessionToken) return;
+      if (cachedSpeechState === 'speaking') {
+        cachedSpeechState = 'paused';
+      }
+    };
+    utterance.onresume = () => {
+      if (token !== cachedSpeechSessionToken) return;
+      if (cachedSpeechState === 'paused') {
+        cachedSpeechState = 'speaking';
+      }
+    };
+    utterance.onend = () => {
+      if (token !== cachedSpeechSessionToken) return;
+      const nextIndex = index + 1;
+      if (nextIndex < cachedSpeechBlocks.length) {
+        speakCachedBlockAt(nextIndex);
+      } else if (cachedSpeechAutoAdvance && cachedQueueNeighbors.next) {
+        void openCachedQueueNeighbor(cachedQueueNeighbors.next, {
+          autoStartSpeech: true,
+        });
+      } else {
+        stopCachedSpeech();
+      }
+    };
+    utterance.onerror = (event) => {
+      if (token !== cachedSpeechSessionToken) return;
+      const code = (event as SpeechSynthesisErrorEvent | undefined)?.error;
+      if (code === 'canceled' || code === 'interrupted') {
+        return;
+      }
+      stopCachedSpeech();
+      addToast('Text-to-speech playback stopped unexpectedly', 'info');
+    };
+
+    window.speechSynthesis.cancel();
+    window.speechSynthesis.speak(utterance);
+  }
+
+  function startCachedSpeech(options: { fromTop?: boolean } = {}): void {
+    if (
+      typeof window === 'undefined' ||
+      !('speechSynthesis' in window) ||
+      typeof SpeechSynthesisUtterance === 'undefined'
+    ) {
+      addToast('Text-to-speech is not available in this browser', 'info');
+      return;
+    }
+    if (!cachedArticle || !cachedArticleBodyEl) return;
+
+    cachedSpeechVoices = getAvailableSpeechVoices();
+    const blocks = extractReaderSpeechBlocks(cachedArticleBodyEl, {
+      title: cachedArticle.title,
+      titleElement: cachedArticleTitleEl,
+    });
+    const hasProse = blocks.some((block) => !block.isTitle);
+    if (!hasProse || blocks.length === 0) {
+      addToast('There is no readable text for this article', 'info');
+      return;
+    }
+
+    if (options.fromTop && cachedReader) {
+      cachedReader.scrollTop = 0;
+    }
+    cachedSpeechBlocks = blocks;
+    const initialIndex = options.fromTop
+      ? 0
+      : findInitialSpeechBlockIndex(blocks, cachedReader);
+    speakCachedBlockAt(initialIndex);
+  }
+
+  function pauseCachedSpeech(): void {
+    if (cachedSpeechState !== 'speaking') return;
+    clearCachedSpeechResumeTimer();
+    cachedSpeechState = 'paused';
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      try {
+        window.speechSynthesis.pause();
+      } catch {
+        // Keep paused state so resume restarts current block.
+      }
+    }
+  }
+
+  function resumeCachedSpeech(): void {
+    if (cachedSpeechState !== 'paused') return;
+    if (
+      typeof window === 'undefined' ||
+      !('speechSynthesis' in window) ||
+      cachedSpeechBlocks.length === 0
+    ) {
+      stopCachedSpeech();
+      return;
+    }
+    const synth = window.speechSynthesis;
+    if (!synth.paused && !synth.speaking && !synth.pending) {
+      speakCachedBlockAt(cachedSpeechBlockIndex);
+      return;
+    }
+    try {
+      synth.resume();
+      cachedSpeechState = 'speaking';
+    } catch {
+      speakCachedBlockAt(cachedSpeechBlockIndex);
+      return;
+    }
+    clearCachedSpeechResumeTimer();
+    const expectedToken = cachedSpeechSessionToken;
+    cachedSpeechResumeTimer = setTimeout(() => {
+      cachedSpeechResumeTimer = null;
+      if (
+        expectedToken !== cachedSpeechSessionToken ||
+        cachedSpeechState !== 'speaking'
+      ) {
+        return;
+      }
+      if (synth.paused || (!synth.speaking && !synth.pending)) {
+        speakCachedBlockAt(cachedSpeechBlockIndex);
+      }
+    }, 150);
+  }
+
+  function toggleCachedSpeech(): void {
+    if (cachedSpeechState === 'idle') {
+      startCachedSpeech();
+    } else if (cachedSpeechState === 'speaking') {
+      pauseCachedSpeech();
+    } else {
+      resumeCachedSpeech();
+    }
+  }
+
+  function skipCachedSpeechBlock(delta: number): void {
+    if (cachedSpeechState === 'idle' || cachedSpeechBlocks.length === 0) return;
+    const targetIndex = Math.max(
+      0,
+      Math.min(cachedSpeechBlocks.length - 1, cachedSpeechBlockIndex + delta),
+    );
+    if (cachedSpeechState === 'speaking') {
+      speakCachedBlockAt(targetIndex);
+    } else {
+      clearCachedSpeechResumeTimer();
+      cachedSpeechSessionToken += 1;
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+      }
+      cachedSpeechBlockIndex = targetIndex;
+      highlightCachedSpeechBlock(targetIndex, true);
+    }
+  }
+
+  function adjustCachedSpeechRate(delta: number): void {
+    const nextRate = clampSpeechRate(cachedSpeechRate + delta);
+    const changed = nextRate !== cachedSpeechRate;
+    cachedSpeechRate = writeStoredSpeechRate(nextRate);
+    if (
+      !changed ||
+      cachedSpeechState === 'idle' ||
+      !cachedSpeechBlocks.length
+    ) {
+      return;
+    }
+    if (cachedSpeechState === 'speaking') {
+      speakCachedBlockAt(cachedSpeechBlockIndex, { scroll: false });
+    } else {
+      clearCachedSpeechResumeTimer();
+      cachedSpeechSessionToken += 1;
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+      }
+    }
+  }
+
+  function handleCachedVoiceChange(event: Event): void {
+    const selectEl = event.currentTarget as HTMLSelectElement | null;
+    if (!selectEl) return;
+    const normalized = writeStoredSpeechVoice(selectEl.value);
+    const changed = normalized !== cachedPreferredVoiceURI;
+    cachedPreferredVoiceURI = normalized;
+    if (
+      !changed ||
+      cachedSpeechState === 'idle' ||
+      !cachedSpeechBlocks.length
+    ) {
+      return;
+    }
+    if (cachedSpeechState === 'speaking') {
+      speakCachedBlockAt(cachedSpeechBlockIndex, { scroll: false });
+    } else {
+      clearCachedSpeechResumeTimer();
+      cachedSpeechSessionToken += 1;
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+      }
+    }
+  }
+
+  function toggleCachedSpeechAutoAdvance(): void {
+    cachedSpeechAutoAdvance = writeStoredSpeechAutoAdvance(
+      !cachedSpeechAutoAdvance,
+    );
+  }
+
+  function handleCachedOutlineLinkClick(
+    event: MouseEvent,
+    headingId: string,
+  ): void {
+    if (
+      event.defaultPrevented ||
+      event.button !== 0 ||
+      event.metaKey ||
+      event.ctrlKey ||
+      event.shiftKey ||
+      event.altKey ||
+      !cachedReader
+    ) {
+      return;
+    }
+    event.preventDefault();
+    const targetEl = findReaderFragmentTarget(cachedReader, headingId);
+    if (!targetEl) return;
+    openClosedDetailsAncestors(targetEl, cachedReader);
+    const focusEl = resolveReaderAnchorFocusTarget(targetEl, cachedReader);
+    if (focusEl !== targetEl) {
+      openClosedDetailsAncestors(focusEl, cachedReader);
+    }
+    const readerDialog = cachedReader;
+    scrollElementIntoContainer(readerDialog, focusEl, {
+      getTopOffset: () =>
+        (readerDialog.querySelector<HTMLElement>('form')?.offsetHeight ?? 48) +
+        12,
+    });
+    focusEl.focus({ preventScroll: true });
+  }
+
+  function handleCachedReaderKeydown(event: KeyboardEvent): void {
+    if (event.defaultPrevented || !cachedReader?.open || !cachedArticle) return;
+    const speechAction = resolveReaderSpeechShortcut(event, {
+      isReaderMode: true,
+      lightboxOpen: false,
+      speechState: cachedSpeechState,
+    });
+    if (speechAction) {
+      event.preventDefault();
+      if (speechAction === 'toggle') toggleCachedSpeech();
+      else if (speechAction === 'stop') stopCachedSpeech();
+      else if (speechAction === 'rate-down')
+        adjustCachedSpeechRate(-SPEECH_RATE_STEP);
+      else if (speechAction === 'rate-up')
+        adjustCachedSpeechRate(SPEECH_RATE_STEP);
+      else if (speechAction === 'skip-prev') skipCachedSpeechBlock(-1);
+      else if (speechAction === 'skip-next') skipCachedSpeechBlock(1);
+      return;
+    }
+    if (
+      event.key === '[' &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.altKey &&
+      !event.shiftKey &&
+      hasCachedOutline
+    ) {
+      const target = event.target as HTMLElement | null;
+      const tag = target?.tagName?.toLowerCase();
+      if (tag === 'input' || tag === 'select' || tag === 'textarea') return;
+      event.preventDefault();
+      cachedOutlineOpen = !cachedOutlineOpen;
+    }
+  }
+
+  $effect(() => {
+    const article = cachedArticle;
+    const bodyEl = cachedArticleBodyEl;
+    const offlineBody =
+      article?.content?.trim() || article?.summary?.trim() || '';
+    void offlineBody;
+    if (!article || !bodyEl || !offlineBody) {
+      cachedOutlineHeadings = [];
+      return;
+    }
+    const extracted = extractArticleHeadings(bodyEl);
+    cachedOutlineHeadings = filterReaderOutlineHeadings(
+      bodyEl,
+      extracted,
+      article.title,
+    );
+  });
+
+  $effect(() => {
+    if (typeof window === 'undefined') return;
+    const state = cachedSpeechState;
+    const article = cachedArticle;
+    if (state === 'idle' || !article) {
+      return;
+    }
+    const prevTarget = cachedQueueNeighbors.previous;
+    const nextTarget = cachedQueueNeighbors.next;
+    syncReaderMediaSession(
+      {
+        title: article.title,
+        author: article.author,
+        feedTitle: article.feed_title,
+        artworkUrl: article.image_url,
+      },
+      state,
+      {
+        onPlay: () => {
+          if (cachedSpeechState === 'paused') resumeCachedSpeech();
+          else if (cachedSpeechState === 'idle') startCachedSpeech();
+        },
+        onPause: () => pauseCachedSpeech(),
+        onStop: () => stopCachedSpeech(),
+        onSeekBackward: () => skipCachedSpeechBlock(-1),
+        onSeekForward: () => skipCachedSpeechBlock(1),
+        onPreviousTrack: prevTarget
+          ? () => {
+              void openCachedQueueNeighbor(prevTarget, {
+                autoStartSpeech: cachedSpeechState !== 'idle',
+              });
+            }
+          : null,
+        onNextTrack: nextTarget
+          ? () => {
+              void openCachedQueueNeighbor(nextTarget, {
+                autoStartSpeech: cachedSpeechState !== 'idle',
+              });
+            }
+          : null,
+      },
+    );
+  });
 
   onMount(() => {
     const syncSidebarPreferences = () => {
@@ -451,6 +1003,51 @@
     };
     syncSidebarPreferences();
     sidebarStateHydrated = true;
+    cachedSpeechRate = readStoredSpeechRate();
+    cachedPreferredVoiceURI = readStoredSpeechVoice();
+    cachedSpeechAutoAdvance = readStoredSpeechAutoAdvance();
+    cachedSpeechVoices = getAvailableSpeechVoices();
+
+    const refreshCachedSpeechVoices = () => {
+      cachedSpeechVoices = getAvailableSpeechVoices();
+    };
+    const syncCachedSpeechPreferences = (event?: Event) => {
+      if (
+        event &&
+        'key' in event &&
+        (event as StorageEvent).key !== null &&
+        (event as StorageEvent).key !== SPEECH_RATE_STORAGE_KEY &&
+        (event as StorageEvent).key !== SPEECH_VOICE_STORAGE_KEY &&
+        (event as StorageEvent).key !== SPEECH_AUTO_ADVANCE_STORAGE_KEY
+      ) {
+        return;
+      }
+      const nextRate = readStoredSpeechRate();
+      const nextVoice = readStoredSpeechVoice();
+      const nextAuto = readStoredSpeechAutoAdvance();
+      const rateOrVoiceChanged =
+        nextRate !== cachedSpeechRate || nextVoice !== cachedPreferredVoiceURI;
+      cachedSpeechRate = nextRate;
+      cachedPreferredVoiceURI = nextVoice;
+      cachedSpeechAutoAdvance = nextAuto;
+      if (
+        rateOrVoiceChanged &&
+        cachedSpeechState === 'speaking' &&
+        cachedSpeechBlocks.length > 0
+      ) {
+        speakCachedBlockAt(cachedSpeechBlockIndex, { scroll: false });
+      }
+    };
+    const synthTarget =
+      'speechSynthesis' in window ? window.speechSynthesis : null;
+    if (synthTarget && typeof synthTarget.addEventListener === 'function') {
+      synthTarget.addEventListener('voiceschanged', refreshCachedSpeechVoices);
+    }
+    window.addEventListener('storage', syncCachedSpeechPreferences);
+    window.addEventListener(
+      SPEECH_PREFERENCES_CHANGED_EVENT,
+      syncCachedSpeechPreferences,
+    );
     window.addEventListener(SIDEBAR_STATE_CHANGE_EVENT, syncSidebarPreferences);
     const handleFeedStateSync = (event: Event) => {
       const detail = (event as CustomEvent<FeedStateSyncEventDetail>).detail;
@@ -513,6 +1110,21 @@
         syncSidebarPreferences,
       );
       window.removeEventListener(FEED_STATE_SYNC_EVENT, handleFeedStateSync);
+      window.removeEventListener('storage', syncCachedSpeechPreferences);
+      window.removeEventListener(
+        SPEECH_PREFERENCES_CHANGED_EVENT,
+        syncCachedSpeechPreferences,
+      );
+      if (
+        synthTarget &&
+        typeof synthTarget.removeEventListener === 'function'
+      ) {
+        synthTarget.removeEventListener(
+          'voiceschanged',
+          refreshCachedSpeechVoices,
+        );
+      }
+      stopCachedSpeech();
       media.removeEventListener('change', updateViewport);
     };
   });
@@ -581,6 +1193,7 @@
     if (cachedReader?.open) {
       cachedReader.close();
     }
+    stopCachedSpeech();
     const shouldFocusFromMobileSidebar = sidebarOpen && isMobileViewport;
     sidebarOpen = false;
     if (shouldFocusFromMobileSidebar) {
@@ -605,8 +1218,14 @@
 
   setContext(
     'openCachedArticle',
-    async (article: OfflineArticle, options?: { origin?: string | null }) => {
+    async (
+      article: OfflineArticle,
+      options?: { origin?: string | null; autoStartSpeech?: boolean },
+    ) => {
       if (!showAppShell || !cachedReader) return;
+      stopCachedSpeech();
+      cachedOutlineOpen = false;
+      cachedSpeechVoices = getAvailableSpeechVoices();
       cachedReaderOrigin = validateStreamOrigin(
         options?.origin ?? `${page.url.pathname}${page.url.search}`,
       );
@@ -639,6 +1258,10 @@
               ),
             };
           }
+        }
+        if (options?.autoStartSpeech && cachedArticle?.id === article.id) {
+          await tick();
+          startCachedSpeech({ fromTop: true });
         }
       }
     },
@@ -707,7 +1330,10 @@
     }
   }
 
-  async function openCachedQueueNeighbor(targetId: string | null) {
+  async function openCachedQueueNeighbor(
+    targetId: string | null,
+    options?: { autoStartSpeech?: boolean },
+  ) {
     if (!targetId || cachedActionPending || !showAppShell) return;
     const scope = userId;
     const latestCached = await getCachedArticles(scope).catch(
@@ -716,7 +1342,14 @@
     if (scope !== userId) return;
     cachedAvailableArticles = latestCached;
     const target = latestCached.find((entry) => entry.id === targetId);
-    if (!target) return;
+    if (!target) {
+      if (options?.autoStartSpeech) {
+        stopCachedSpeech();
+      }
+      return;
+    }
+    stopCachedSpeech();
+    cachedOutlineOpen = false;
     const normalizedUrl = safeExternalArticleUrl(target.url) ?? '';
     const hideOnOpen = Boolean(data.globalSettings?.hideOnOpen);
     const shouldRecordOpen = shouldRecordArticleOpen(target);
@@ -726,6 +1359,15 @@
         })
       : { ...target, url: normalizedUrl };
     cachedArticle = nextRead;
+    if (cachedReader) {
+      cachedReader.scrollTop = 0;
+    }
+    if (options?.autoStartSpeech) {
+      await tick();
+      if (cachedReader?.open && cachedArticle?.id === target.id) {
+        startCachedSpeech({ fromTop: true });
+      }
+    }
     if (shouldRecordOpen) {
       try {
         await enqueueOfflineMutation(scope, {
@@ -791,43 +1433,77 @@
     ) {
       return;
     }
-    const target = event.target instanceof Element ? event.target : null;
-    const anchor = target?.closest<HTMLAnchorElement>('a[href]');
-    if (!anchor || !cachedReader) return;
+    const target =
+      event.target instanceof Element
+        ? event.target
+        : event.target instanceof Node
+          ? event.target.parentElement
+          : null;
+    if (!target || !cachedReader) return;
+    const anchor = target.closest<HTMLAnchorElement>('a[href]');
+    if (anchor) {
+      if (anchor.closest('[aria-label="Table of contents"]')) return;
 
-    const rawHref = anchor.getAttribute('href')?.trim();
-    const cachedBaseUrl = cachedArticle
-      ? resolveArticlePrimaryExternalUrl(cachedArticle) || cachedArticle.url
-      : undefined;
-    const fragment = extractSameDocumentFragment(rawHref, cachedBaseUrl);
-    if (fragment === null) {
+      const rawHref = anchor.getAttribute('href')?.trim();
+      const cachedBaseUrl = cachedArticle
+        ? resolveArticlePrimaryExternalUrl(cachedArticle) || cachedArticle.url
+        : undefined;
+      const fragment = extractSameDocumentFragment(rawHref, cachedBaseUrl);
+      if (fragment === null) {
+        return;
+      }
+
+      event.preventDefault();
+      if (!fragment) return;
+
+      let targetEl = findReaderFragmentTarget(cachedReader, fragment);
+      if (!targetEl) {
+        extractArticleHeadings(cachedReader);
+        targetEl = findReaderFragmentTarget(cachedReader, fragment);
+      }
+      if (!targetEl) return;
+
+      openClosedDetailsAncestors(targetEl, cachedReader);
+
+      const focusEl = resolveReaderAnchorFocusTarget(targetEl, cachedReader);
+      if (focusEl !== targetEl) {
+        openClosedDetailsAncestors(focusEl, cachedReader);
+      }
+
+      const readerDialog = cachedReader;
+      scrollElementIntoContainer(readerDialog, focusEl, {
+        getTopOffset: () =>
+          (readerDialog.querySelector<HTMLElement>('form')?.offsetHeight ??
+            48) + 12,
+      });
+      focusEl.focus({ preventScroll: true });
       return;
     }
 
-    event.preventDefault();
-    if (!fragment) return;
-
-    let targetEl = findReaderFragmentTarget(cachedReader, fragment);
-    if (!targetEl) {
-      extractArticleHeadings(cachedReader);
-      targetEl = findReaderFragmentTarget(cachedReader, fragment);
+    if (cachedSpeechState === 'idle' || cachedSpeechBlocks.length === 0) {
+      return;
     }
-    if (!targetEl) return;
-
-    openClosedDetailsAncestors(targetEl, cachedReader);
-
-    const focusEl = resolveReaderAnchorFocusTarget(targetEl, cachedReader);
-    if (focusEl !== targetEl) {
-      openClosedDetailsAncestors(focusEl, cachedReader);
+    if (
+      typeof window !== 'undefined' &&
+      typeof window.getSelection === 'function'
+    ) {
+      const selection = window.getSelection();
+      if (
+        selection &&
+        !selection.isCollapsed &&
+        selection.toString().trim() !== ''
+      ) {
+        return;
+      }
     }
-
-    const readerDialog = cachedReader;
-    scrollElementIntoContainer(readerDialog, focusEl, {
-      getTopOffset: () =>
-        (readerDialog.querySelector<HTMLElement>('form')?.offsetHeight ?? 48) +
-        12,
-    });
-    focusEl.focus({ preventScroll: true });
+    const clickedIndex = findClickedSpeechBlockIndex(
+      cachedSpeechBlocks,
+      target,
+      { root: cachedReader },
+    );
+    if (clickedIndex >= 0) {
+      speakCachedBlockAt(clickedIndex, { scroll: false });
+    }
   }
 
   function openAddFeedModal() {
@@ -1218,6 +1894,7 @@
           if (cachedReader?.open) {
             cachedReader.close();
           }
+          stopCachedSpeech();
           cachedArticle = null;
           cachedReaderOrigin = null;
           cachedAvailableArticles = [];
@@ -1298,6 +1975,7 @@
       if (cachedReader?.open) {
         cachedReader.close();
       }
+      stopCachedSpeech();
     }
     const promise = activateOfflineUser(scope);
     promise.catch((error) =>
@@ -2913,21 +3591,25 @@
       aria-labelledby="offline-article-title"
       class="fixed inset-0 m-auto max-h-[90dvh] w-[min(45rem,calc(100%-2rem))] overflow-auto rounded-md bg-surface-900 p-5 text-surface-100 backdrop:bg-black/70 md:p-8"
       onclick={handleCachedReaderClick}
+      onkeydown={handleCachedReaderKeydown}
       onclose={() => {
+        stopCachedSpeech();
+        cachedOutlineOpen = false;
+        cachedOutlineHeadings = [];
         cachedArticle = null;
         cachedReaderOrigin = null;
       }}
     >
       <form
         method="dialog"
-        class="sticky top-0 mb-4 flex items-center justify-between gap-3 bg-surface-900 py-2"
+        class="sticky top-0 z-10 mb-4 flex items-center justify-between gap-3 bg-surface-900 py-2"
       >
         <span class="text-sm text-surface-300">Offline article</span>
         <div class="flex items-center gap-2">
           {#if cachedQueueNeighbors.previous || cachedQueueNeighbors.next}
             <button
               type="button"
-              class="btn preset-tonal"
+              class="btn preset-tonal min-h-11"
               disabled={!cachedQueueNeighbors.previous || cachedActionPending}
               onclick={() =>
                 openCachedQueueNeighbor(cachedQueueNeighbors.previous)}
@@ -2936,14 +3618,17 @@
             </button>
             <button
               type="button"
-              class="btn preset-tonal"
+              class="btn preset-tonal min-h-11"
               disabled={!cachedQueueNeighbors.next || cachedActionPending}
               onclick={() => openCachedQueueNeighbor(cachedQueueNeighbors.next)}
             >
               Next
             </button>
           {/if}
-          <button type="submit" class="btn preset-filled-surface-200-800">
+          <button
+            type="submit"
+            class="btn preset-filled-surface-200-800 min-h-11"
+          >
             Close
           </button>
         </div>
@@ -2957,6 +3642,7 @@
           .join(' · ')}
         <h1
           id="offline-article-title"
+          bind:this={cachedArticleTitleEl}
           class="{offlineByline ? 'mb-2' : 'mb-4'} text-2xl font-semibold"
         >
           {cachedArticle.title}
@@ -2965,7 +3651,247 @@
           <p class="mb-4 text-sm text-surface-300">{offlineByline}</p>
         {/if}
         {#if offlineBody}
-          <div class="prose-glass overflow-x-auto">
+          <div
+            class="mb-4 flex flex-col gap-2 rounded-sm border border-white/10 bg-surface-950/60 p-3"
+            role="group"
+            aria-label="Read aloud controls"
+          >
+            <div class="flex flex-wrap items-center gap-1.5">
+              {#if cachedSpeechState === 'idle'}
+                <button
+                  type="button"
+                  class="btn preset-tonal min-h-11 px-3 text-xs"
+                  aria-label="Listen to offline article"
+                  title="Listen to article (p)"
+                  onclick={() => startCachedSpeech()}
+                >
+                  Listen
+                </button>
+              {:else}
+                <button
+                  type="button"
+                  class="btn preset-tonal min-h-11 px-3 text-xs"
+                  aria-label={cachedSpeechState === 'speaking'
+                    ? 'Pause reading aloud'
+                    : 'Resume reading aloud'}
+                  title={cachedSpeechState === 'speaking'
+                    ? 'Pause reading aloud (p)'
+                    : 'Resume reading aloud (p)'}
+                  onclick={toggleCachedSpeech}
+                >
+                  {cachedSpeechState === 'speaking' ? 'Pause' : 'Resume'}
+                </button>
+                <button
+                  type="button"
+                  class="btn preset-tonal min-h-11 px-3 text-xs"
+                  aria-label="Stop reading aloud"
+                  title="Stop reading aloud (Shift+P)"
+                  onclick={stopCachedSpeech}
+                >
+                  Stop
+                </button>
+                <button
+                  type="button"
+                  class="btn preset-tonal min-h-11 px-3 text-xs"
+                  disabled={cachedSpeechBlockIndex <= 0}
+                  aria-label="Previous spoken block"
+                  title="Previous spoken block (←)"
+                  onclick={() => skipCachedSpeechBlock(-1)}
+                >
+                  Previous
+                </button>
+                <button
+                  type="button"
+                  class="btn preset-tonal min-h-11 px-3 text-xs"
+                  disabled={cachedSpeechBlockIndex >=
+                    cachedSpeechBlocks.length - 1}
+                  aria-label="Next spoken block"
+                  title="Next spoken block (→)"
+                  onclick={() => skipCachedSpeechBlock(1)}
+                >
+                  Next
+                </button>
+              {/if}
+              <button
+                type="button"
+                class="btn preset-tonal min-h-11 px-3 text-xs"
+                disabled={cachedSpeechRate <= MIN_SPEECH_RATE}
+                aria-label="Slower speech speed"
+                title="Decrease speech speed (,)"
+                onclick={() => adjustCachedSpeechRate(-SPEECH_RATE_STEP)}
+              >
+                Slower
+              </button>
+              <span
+                class="inline-flex min-h-11 min-w-14 items-center justify-center rounded border border-white/10 bg-white/5 px-2.5 text-xs font-semibold tabular-nums text-primary-300"
+                role="status"
+                aria-live="polite"
+              >
+                {cachedFormattedSpeechRate}
+              </span>
+              <button
+                type="button"
+                class="btn preset-tonal min-h-11 px-3 text-xs"
+                disabled={cachedSpeechRate >= MAX_SPEECH_RATE}
+                aria-label="Faster speech speed"
+                title="Increase speech speed (.)"
+                onclick={() => adjustCachedSpeechRate(SPEECH_RATE_STEP)}
+              >
+                Faster
+              </button>
+            </div>
+            <div class="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_auto]">
+              <label class="flex items-center gap-2 text-xs text-surface-300">
+                <span class="shrink-0 font-medium">Voice</span>
+                <select
+                  data-cached-reader-speech-voice
+                  class="select glass-input min-h-11 flex-1 text-xs"
+                  use:syncSelectElementValue={{
+                    value: cachedSelectedVoiceValue,
+                    count: cachedSpeechVoices.length,
+                  }}
+                  onchange={handleCachedVoiceChange}
+                >
+                  <option value="" selected={cachedSelectedVoiceValue === ''}>
+                    Automatic (article language)
+                  </option>
+                  {#if cachedPreferredVoiceURI && cachedSpeechVoices.length === 0}
+                    <option
+                      value={cachedPreferredVoiceURI}
+                      selected={cachedSelectedVoiceValue ===
+                        cachedPreferredVoiceURI}
+                    >
+                      Saved voice ({cachedPreferredVoiceURI})
+                    </option>
+                  {/if}
+                  {#each cachedGroupedSpeechVoices as group (group.lang)}
+                    <optgroup label={group.label}>
+                      {#each group.voices as voice (voice.voiceURI || `${voice.name}-${voice.lang}`)}
+                        {@const voiceOptionValue = voice.voiceURI || voice.name}
+                        <option
+                          value={voiceOptionValue}
+                          selected={cachedSelectedVoiceValue ===
+                            voiceOptionValue}
+                        >
+                          {voice.name}{voice.default ? ' · Default' : ''}
+                        </option>
+                      {/each}
+                    </optgroup>
+                  {/each}
+                </select>
+              </label>
+              <ToggleButton
+                data-cached-reader-speech-auto-advance
+                pressed={cachedSpeechAutoAdvance}
+                label="Auto-advance"
+                accessibleLabel="Auto-advance to next article"
+                title="Automatically continue reading the next cached article"
+                class="btn preset-tonal min-h-11 px-3 text-xs"
+                pressedClass="!border-primary-400/40 !bg-primary-500/15 !text-primary-300"
+                onclick={toggleCachedSpeechAutoAdvance}
+              />
+            </div>
+          </div>
+
+          {#if hasCachedOutline}
+            <nav
+              aria-label="Table of contents"
+              class="mb-4 border"
+              style="overflow-anchor: none; background: color-mix(in oklch, var(--color-surface-900) 65%, transparent); border-color: color-mix(in oklch, var(--color-surface-100) 12%, transparent); border-radius: 2px;"
+            >
+              <button
+                type="button"
+                class="flex min-h-11 w-full items-center justify-between gap-3 px-4 py-2.5 text-left text-xs font-semibold tracking-wide text-surface-200 transition-colors hover:bg-white/[0.03]"
+                aria-expanded={cachedOutlineOpen}
+                aria-controls="cached-reader-outline-list"
+                onclick={() => {
+                  cachedOutlineOpen = !cachedOutlineOpen;
+                }}
+              >
+                <span class="flex items-center gap-2">
+                  <svg
+                    xmlns="http://www.w3.org/2000/svg"
+                    width="14"
+                    height="14"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    aria-hidden="true"
+                    style="color: var(--color-primary-400);"
+                  >
+                    <line x1="8" y1="6" x2="21" y2="6" />
+                    <line x1="8" y1="12" x2="21" y2="12" />
+                    <line x1="8" y1="18" x2="21" y2="18" />
+                    <line x1="3" y1="6" x2="3.01" y2="6" />
+                    <line x1="3" y1="12" x2="3.01" y2="12" />
+                    <line x1="3" y1="18" x2="3.01" y2="18" />
+                  </svg>
+                  <span>Table of contents</span>
+                  <span
+                    class="rounded bg-white/10 px-1.5 py-0.5 text-[11px] font-medium text-surface-300"
+                  >
+                    {cachedOutlineHeadings.length}
+                  </span>
+                </span>
+                <svg
+                  xmlns="http://www.w3.org/2000/svg"
+                  width="14"
+                  height="14"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                  class="transition-transform duration-150 {cachedOutlineOpen
+                    ? 'rotate-180'
+                    : ''}"
+                >
+                  <path d="m6 9 6 6 6-6" />
+                </svg>
+              </button>
+              {#if cachedOutlineOpen}
+                <ol
+                  id="cached-reader-outline-list"
+                  class="max-h-60 overflow-y-auto border-t border-white/10 px-2 py-2 text-sm"
+                >
+                  {#each cachedOutlineHeadings as heading (heading.id)}
+                    {@const depth = Math.max(
+                      0,
+                      heading.level - minCachedOutlineLevel,
+                    )}
+                    <li>
+                      <a
+                        href={`#${heading.id}`}
+                        onclick={(event) =>
+                          handleCachedOutlineLinkClick(event, heading.id)}
+                        class="block truncate rounded-sm border-l-2 border-transparent py-1.5 pr-2.5 text-[13px] leading-snug text-surface-200 no-underline transition-colors hover:bg-white/[0.04]"
+                        style="padding-left: {(0.625 + depth * 0.875).toFixed(
+                          3,
+                        )}rem;"
+                      >
+                        {heading.text}
+                      </a>
+                    </li>
+                  {/each}
+                </ol>
+              {/if}
+            </nav>
+          {/if}
+
+          {#if cachedSpeechState !== 'idle' && cachedSpeechDescription}
+            <span id={CACHED_READER_SPEECH_DESCRIPTION_ID} class="sr-only">
+              {cachedSpeechDescription}
+            </span>
+          {/if}
+          <div
+            bind:this={cachedArticleBodyEl}
+            class="prose-glass overflow-x-auto"
+          >
             <!-- eslint-disable-next-line svelte/no-at-html-tags -->
             {@html renderContent(
               offlineBody,
@@ -2982,7 +3908,7 @@
         >
           <button
             type="button"
-            class="btn preset-tonal"
+            class="btn preset-tonal min-h-11"
             disabled={cachedActionPending}
             onclick={() =>
               updateCachedArticle(cachedArticle?.read ? 'unread' : 'read')}
@@ -2991,7 +3917,7 @@
           </button>
           <button
             type="button"
-            class="btn preset-tonal"
+            class="btn preset-tonal min-h-11"
             disabled={cachedActionPending}
             onclick={() =>
               updateCachedArticle(cachedArticle?.saved ? 'unsave' : 'save')}
@@ -3000,7 +3926,7 @@
           </button>
           <button
             type="button"
-            class="btn preset-tonal"
+            class="btn preset-tonal min-h-11"
             disabled={cachedActionPending}
             onclick={() =>
               updateCachedArticle(
@@ -3026,7 +3952,7 @@
               href={cachedArticleSourceHref}
               target="_blank"
               rel="noopener noreferrer"
-              class="btn preset-tonal inline-flex items-center gap-1.5 no-underline"
+              class="btn preset-tonal inline-flex min-h-11 items-center gap-1.5 no-underline"
             >
               <span>Open source</span>
               <svg
