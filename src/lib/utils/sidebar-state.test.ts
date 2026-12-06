@@ -1,17 +1,24 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { parseSearchQuery } from '#lib/server/search.ts';
 import {
+  parseArticleSort,
+  resolveFeedUnreadOnly,
+} from '#lib/constants/article-sort.ts';
+import {
   applyFeedStateMutationToCategories,
   applyFeedStateMutationToFeeds,
   applyFeedStateMutationToSearches,
   buildCategorySearchUnreadHref,
   buildCategoryStreamHref,
+  buildFeedStreamHref,
   completeFeedStateMutation,
   emitFeedStateMutation,
   FEED_STATE_SYNC_EVENT,
   filterSidebarFeedGroups,
+  getActiveArticleSort,
   getBrowseSourcesOpen,
   getOpenSidebarCategories,
+  getSessionArticleSort,
   getSidebarUnreadOnly,
   getUnreadToggleHref,
   removeSidebarCategory,
@@ -329,5 +336,81 @@ describe('sidebar-state utilities', () => {
       },
       { id: 's2', name: 'Design', query: 'category:Design' },
     ]);
+  });
+
+  it('preserves active session sort across g a, g u, brand link, and all seven non-stream route round-trips', () => {
+    expect(parseArticleSort(null, 'newest')).toBe('newest');
+    expect(parseArticleSort('ranked', 'newest')).toBe('ranked');
+    expect(resolveFeedUnreadOnly(null, 'unread')).toBe(true);
+    expect(resolveFeedUnreadOnly('0', 'unread')).toBe(false);
+
+    // Visit /inbox?sort=newest and verify session sort is captured
+    const streamUrl = new URL('http://localhost/inbox?sort=newest');
+    expect(getActiveArticleSort(streamUrl, { defaultSort: 'ranked' })).toBe(
+      'newest',
+    );
+    expect(getSessionArticleSort()).toBe('newest');
+
+    const nonStreamRoutes = [
+      'http://localhost/saved',
+      'http://localhost/search?q=rust&sort=recent',
+      'http://localhost/history',
+      'http://localhost/digest',
+      'http://localhost/feeds',
+      'http://localhost/settings',
+      'http://localhost/articles/art-42?from=%2Finbox%3Fsort%3Dnewest',
+    ];
+
+    for (const rawRoute of nonStreamRoutes) {
+      const routeUrl = new URL(rawRoute);
+      // Brand link & g a -> /?sort=newest
+      expect(
+        withPreservedArticleSort('/', routeUrl, { defaultSort: 'ranked' }),
+      ).toBe('/?sort=newest');
+      // g u & Unread nav -> /inbox?sort=newest
+      expect(
+        withPreservedArticleSort('/inbox', routeUrl, { defaultSort: 'ranked' }),
+      ).toBe('/inbox?sort=newest');
+      // Feed link preserves sort
+      expect(
+        buildFeedStreamHref('f1', routeUrl, {
+          defaultSort: 'ranked',
+          defaultFeedFilter: 'all',
+        }),
+      ).toBe('/feeds/f1?sort=newest');
+    }
+
+    // Explicit ?sort=ranked when global default is newest is also preserved across non-stream round-trips
+    const rankedOverrideUrl = new URL('http://localhost/?sort=ranked');
+    expect(
+      getActiveArticleSort(rankedOverrideUrl, { defaultSort: 'newest' }),
+    ).toBe('ranked');
+    expect(
+      withPreservedArticleSort('/inbox', new URL('http://localhost/settings'), {
+        defaultSort: 'newest',
+      }),
+    ).toBe('/inbox?sort=ranked');
+
+    // Feed links open in Unread mode when sidebarUnreadOnly, /inbox context, or global unread default is active
+    expect(
+      buildFeedStreamHref('f1', new URL('http://localhost/'), {
+        sidebarUnreadOnly: true,
+        defaultSort: 'newest',
+        defaultFeedFilter: 'all',
+      }),
+    ).toBe('/feeds/f1?unread=1');
+    expect(
+      buildFeedStreamHref('f1', new URL('http://localhost/?sort=ranked'), {
+        sidebarUnreadOnly: true,
+        defaultSort: 'newest',
+        defaultFeedFilter: 'all',
+      }),
+    ).toBe('/feeds/f1?unread=1&sort=ranked');
+    expect(
+      getUnreadToggleHref(new URL('http://localhost/feeds/f1'), {
+        defaultSort: 'newest',
+        defaultFeedFilter: 'unread',
+      }),
+    ).toBe('/feeds/f1?unread=0');
   });
 });

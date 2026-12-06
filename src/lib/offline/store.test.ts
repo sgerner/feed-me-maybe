@@ -70,7 +70,9 @@ import {
   getCachedLayoutFeedSummary,
   getCachedHistoryArticles,
   getCachedSavedArticles,
+  getOfflineGlobalSettings,
   getProtectedSavedState,
+  persistOfflineGlobalSettings,
   reconcileCachedFeed,
   reconcileCachedFeeds,
   reconcileCachedFeedUpdates,
@@ -710,6 +712,54 @@ describe('offline article cache', () => {
 
     await clearOfflinePrivateData();
     expect(await getCachedLayoutFeedSummary('reader')).toBeNull();
+  });
+
+  it('persists defaultArticleSort and defaultFeedFilter in offline global settings and layout summary', async () => {
+    await activateOfflineUser('reader');
+    expect(await getOfflineGlobalSettings('reader')).toEqual({
+      articleOpenMode: 'app',
+      hideOnOpen: true,
+      defaultArticleSort: 'ranked',
+      defaultFeedFilter: 'all',
+    });
+
+    await persistOfflineGlobalSettings('reader', {
+      articleOpenMode: 'tab',
+      hideOnOpen: false,
+      defaultArticleSort: 'newest',
+      defaultFeedFilter: 'unread',
+    });
+
+    expect(await getOfflineGlobalSettings('reader')).toEqual({
+      articleOpenMode: 'tab',
+      hideOnOpen: false,
+      defaultArticleSort: 'newest',
+      defaultFeedFilter: 'unread',
+    });
+
+    await cacheLayoutFeedSummary('reader', {
+      totalFeeds: 2,
+      pausedFeeds: 0,
+      feedCategories: ['Tech'],
+      globalSettings: {
+        articleOpenMode: 'tab',
+        hideOnOpen: false,
+        defaultArticleSort: 'newest',
+        defaultFeedFilter: 'unread',
+      },
+    });
+
+    expect(await getCachedLayoutFeedSummary('reader')).toEqual({
+      totalFeeds: 2,
+      pausedFeeds: 0,
+      feedCategories: ['Tech'],
+      globalSettings: {
+        articleOpenMode: 'tab',
+        hideOnOpen: false,
+        defaultArticleSort: 'newest',
+        defaultFeedFilter: 'unread',
+      },
+    });
   });
 
   it('returns all 150 unread stories plus read saved bookmarks when getCachedArticles is called without a limit', async () => {

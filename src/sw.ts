@@ -22,8 +22,16 @@ import {
   refreshOfflineArticleBodies,
   shouldSkipWaitingForUpgradedClients,
 } from './lib/offline/store';
-import { parseStoredHideOnOpen } from './lib/offline/state';
-import type { CachedLayoutFeedSummary } from './lib/offline/types';
+import {
+  parseStoredArticleSort,
+  parseStoredFeedFilter,
+  parseStoredHideOnOpen,
+} from './lib/offline/state';
+import type {
+  CachedLayoutFeedSummary,
+  OfflineArticleSort,
+  OfflineFeedFilter,
+} from './lib/offline/types';
 
 declare let self: ServiceWorkerGlobalScope &
   typeof globalThis & {
@@ -48,6 +56,8 @@ export function buildOfflineSvelteKitDataResponse(
     userId?: string;
     articleOpenMode?: string;
     hideOnOpen?: boolean;
+    defaultArticleSort?: OfflineArticleSort;
+    defaultFeedFilter?: OfflineFeedFilter;
     layoutSummary?: CachedLayoutFeedSummary | null;
   } = {},
 ): Response | null {
@@ -79,13 +89,37 @@ export function buildOfflineSvelteKitDataResponse(
     if (!decodedFeedId) return null;
   }
 
+  const layoutSummary = options.layoutSummary;
+  const rawDefaultSort =
+    options.defaultArticleSort ??
+    layoutSummary?.globalSettings?.defaultArticleSort;
+  const rawDefaultFilter =
+    options.defaultFeedFilter ??
+    layoutSummary?.globalSettings?.defaultFeedFilter;
+  const defaultArticleSort =
+    rawDefaultSort === 'newest' || rawDefaultSort === 'oldest'
+      ? rawDefaultSort
+      : 'ranked';
+  const defaultFeedFilter = rawDefaultFilter === 'unread' ? 'unread' : 'all';
+  const hasStreamDefaults =
+    rawDefaultSort !== undefined || rawDefaultFilter !== undefined;
+  const isGlobalStreamRoute =
+    routePath === '/' || routePath === '/inbox' || Boolean(feedDetailMatch);
+
   const category = url.searchParams.get('category')?.trim() || '';
   const rawSort = url.searchParams.get('sort');
   const sort =
-    rawSort === 'newest' || rawSort === 'oldest' ? rawSort : 'ranked';
+    rawSort === 'ranked'
+      ? 'ranked'
+      : rawSort === 'newest' || rawSort === 'latest'
+        ? 'newest'
+        : rawSort === 'oldest'
+          ? 'oldest'
+          : isGlobalStreamRoute
+            ? defaultArticleSort
+            : 'ranked';
   const invalidated = url.searchParams.get('x-sveltekit-invalidated') || '';
   const resolvedScope = options.scope || options.userId || 'admin';
-  const layoutSummary = options.layoutSummary;
   const feedCategories = Array.isArray(layoutSummary?.feedCategories)
     ? layoutSummary.feedCategories.filter(
         (item): item is string => typeof item === 'string' && item.length > 0,
@@ -111,38 +145,71 @@ export function buildOfflineSvelteKitDataResponse(
     layoutSummary?.globalSettings?.hideOnOpen !== undefined
       ? Boolean(layoutSummary.globalSettings.hideOnOpen)
       : Boolean(options.hideOnOpen);
-  const categoryStartIndex = 11;
+  const categoryStartIndex = hasStreamDefaults ? 13 : 11;
   const categoryIndices = feedCategories.map(
     (_, index) => categoryStartIndex + index,
   );
   const layoutNode = invalidated.startsWith('1')
     ? {
         type: 'data',
-        data: [
-          {
-            feeds: 1,
-            totalFeeds: 2,
-            pausedFeeds: 3,
-            feedCategories: 4,
-            pinnedSearches: 1,
-            savedSearches: 1,
-            sessionId: 5,
-            userId: 6,
-            globalSettings: 7,
-            offlineFallback: 10,
-          },
-          [],
-          totalFeeds,
-          pausedFeeds,
-          categoryIndices,
-          'offline',
-          resolvedScope,
-          { articleOpenMode: 8, hideOnOpen: 9 },
-          articleOpenMode,
-          hideOnOpen,
-          true,
-          ...feedCategories,
-        ],
+        data: hasStreamDefaults
+          ? [
+              {
+                feeds: 1,
+                totalFeeds: 2,
+                pausedFeeds: 3,
+                feedCategories: 4,
+                pinnedSearches: 1,
+                savedSearches: 1,
+                sessionId: 5,
+                userId: 6,
+                globalSettings: 7,
+                offlineFallback: 12,
+              },
+              [],
+              totalFeeds,
+              pausedFeeds,
+              categoryIndices,
+              'offline',
+              resolvedScope,
+              {
+                articleOpenMode: 8,
+                hideOnOpen: 9,
+                defaultArticleSort: 10,
+                defaultFeedFilter: 11,
+              },
+              articleOpenMode,
+              hideOnOpen,
+              defaultArticleSort,
+              defaultFeedFilter,
+              true,
+              ...feedCategories,
+            ]
+          : [
+              {
+                feeds: 1,
+                totalFeeds: 2,
+                pausedFeeds: 3,
+                feedCategories: 4,
+                pinnedSearches: 1,
+                savedSearches: 1,
+                sessionId: 5,
+                userId: 6,
+                globalSettings: 7,
+                offlineFallback: 10,
+              },
+              [],
+              totalFeeds,
+              pausedFeeds,
+              categoryIndices,
+              'offline',
+              resolvedScope,
+              { articleOpenMode: 8, hideOnOpen: 9 },
+              articleOpenMode,
+              hideOnOpen,
+              true,
+              ...feedCategories,
+            ],
         uses: { dependencies: ['app:reader-counts'] },
       }
     : null;
@@ -187,7 +254,13 @@ export function buildOfflineSvelteKitDataResponse(
     };
   } else if (feedDetailMatch) {
     const showHiddenContent = url.searchParams.get('showHidden') === '1';
-    const unreadOnly = url.searchParams.get('unread') === '1';
+    const rawUnread = url.searchParams.get('unread');
+    const unreadOnly =
+      rawUnread === '1' || rawUnread === 'true'
+        ? true
+        : rawUnread === '0' || rawUnread === 'false'
+          ? false
+          : defaultFeedFilter === 'unread';
     pageNode = {
       type: 'data',
       data: [
@@ -273,18 +346,29 @@ registerRoute(
       if (typeof activeScope === 'string' && activeScope) {
         const invalidated =
           url.searchParams.get('x-sveltekit-invalidated') || '';
-        const [layoutSummary, storedHideOnOpen, storedOpenMode] =
+        const [
+          layoutSummary,
+          storedHideOnOpen,
+          storedOpenMode,
+          storedDefaultSort,
+          storedDefaultFilter,
+        ] = await Promise.all([
+          getCachedLayoutFeedSummary(activeScope).catch(() => null),
           invalidated.startsWith('1')
-            ? await Promise.all([
-                getCachedLayoutFeedSummary(activeScope).catch(() => null),
-                getMetaValue(`hide-on-open:${activeScope}`).catch(
-                  () => undefined,
-                ),
-                getMetaValue(`article-open-mode:${activeScope}`).catch(
-                  () => undefined,
-                ),
-              ])
-            : [null, undefined, undefined];
+            ? getMetaValue(`hide-on-open:${activeScope}`).catch(() => undefined)
+            : Promise.resolve(undefined),
+          invalidated.startsWith('1')
+            ? getMetaValue(`article-open-mode:${activeScope}`).catch(
+                () => undefined,
+              )
+            : Promise.resolve(undefined),
+          getMetaValue(`default-article-sort:${activeScope}`).catch(
+            () => undefined,
+          ),
+          getMetaValue(`default-feed-filter:${activeScope}`).catch(
+            () => undefined,
+          ),
+        ]);
         const fallback = buildOfflineSvelteKitDataResponse(url, {
           scope: activeScope,
           layoutSummary,
@@ -298,6 +382,18 @@ registerRoute(
                   storedHideOnOpen as string | number | boolean | null,
                 )
               : undefined,
+          defaultArticleSort:
+            storedDefaultSort !== undefined
+              ? parseStoredArticleSort(
+                  storedDefaultSort as string | number | boolean | null,
+                )
+              : (layoutSummary?.globalSettings?.defaultArticleSort ?? 'ranked'),
+          defaultFeedFilter:
+            storedDefaultFilter !== undefined
+              ? parseStoredFeedFilter(
+                  storedDefaultFilter as string | number | boolean | null,
+                )
+              : (layoutSummary?.globalSettings?.defaultFeedFilter ?? 'all'),
         });
         if (fallback) return fallback;
       }

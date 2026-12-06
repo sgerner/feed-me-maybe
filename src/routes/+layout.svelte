@@ -54,6 +54,7 @@
     applyFeedStateMutationToFeeds,
     applyFeedStateMutationToSearches,
     buildCategoryStreamHref,
+    buildFeedStreamHref,
     FEED_STATE_SYNC_EVENT,
     type FeedStateMutation,
     type FeedStateSyncEventDetail,
@@ -63,8 +64,10 @@
     getOpenSidebarCategories,
     getSidebarUnreadOnly,
     getUnreadToggleHref,
+    isArticleStreamPathname,
     resolveAutoExpandedSidebarTargets,
     setBrowseSourcesOpen,
+    setSessionArticleSort,
     setSidebarUnreadOnly,
     SHELL_FEED_STATE_CONTEXT_KEY,
     type ShellFeedStateContext,
@@ -166,8 +169,19 @@
     data,
   }: {
     children: LayoutProps['children'];
-    data: Omit<LayoutProps['data'], 'savedSearches'> & {
+    data: Omit<LayoutProps['data'], 'savedSearches' | 'globalSettings'> & {
       savedSearches?: LayoutProps['data']['savedSearches'];
+      globalSettings?: Omit<
+        NonNullable<LayoutProps['data']['globalSettings']>,
+        'defaultArticleSort' | 'defaultFeedFilter'
+      > & {
+        defaultArticleSort?: NonNullable<
+          LayoutProps['data']['globalSettings']
+        >['defaultArticleSort'];
+        defaultFeedFilter?: NonNullable<
+          LayoutProps['data']['globalSettings']
+        >['defaultFeedFilter'];
+      };
     };
   } = $props();
   const toasts = getToasts();
@@ -333,7 +347,56 @@
     filterSidebarFeedGroups(shellFeeds, sidebarUnreadOnly),
   );
   const openCategorySet = $derived(new Set(openCategories));
-  const activeArticleSort = $derived(getActiveArticleSort(page.url));
+  let sessionSortRevision = $state(0);
+  let optimisticDefaultSort = $state<'ranked' | 'newest' | 'oldest' | null>(
+    null,
+  );
+  let optimisticDefaultFeedFilter = $state<'all' | 'unread' | null>(null);
+  const effectiveGlobalSettings = $derived(
+    isFallbackLayout && !data.globalSettings
+      ? cachedLayoutSummary?.globalSettings
+      : (data.globalSettings ?? cachedLayoutSummary?.globalSettings),
+  );
+  const serverDefaultArticleSort = $derived<'ranked' | 'newest' | 'oldest'>(
+    effectiveGlobalSettings?.defaultArticleSort === 'newest' ||
+      effectiveGlobalSettings?.defaultArticleSort === 'oldest'
+      ? effectiveGlobalSettings.defaultArticleSort
+      : 'ranked',
+  );
+  const serverDefaultFeedFilter = $derived<'all' | 'unread'>(
+    effectiveGlobalSettings?.defaultFeedFilter === 'unread' ? 'unread' : 'all',
+  );
+  $effect(() => {
+    void serverDefaultArticleSort;
+    void serverDefaultFeedFilter;
+    optimisticDefaultSort = null;
+    optimisticDefaultFeedFilter = null;
+  });
+  const defaultArticleSort = $derived<'ranked' | 'newest' | 'oldest'>(
+    optimisticDefaultSort ?? serverDefaultArticleSort,
+  );
+  const defaultFeedFilter = $derived<'all' | 'unread'>(
+    optimisticDefaultFeedFilter ?? serverDefaultFeedFilter,
+  );
+  let lastObservedDefaultSort: 'ranked' | 'newest' | 'oldest' | null = null;
+  $effect(() => {
+    const nextDefault = defaultArticleSort;
+    if (
+      lastObservedDefaultSort !== null &&
+      nextDefault !== lastObservedDefaultSort &&
+      !isArticleStreamPathname(page.url.pathname)
+    ) {
+      setSessionArticleSort(nextDefault);
+      sessionSortRevision += 1;
+    }
+    lastObservedDefaultSort = nextDefault;
+  });
+  const activeArticleSort = $derived.by(() => {
+    void sessionSortRevision;
+    return getActiveArticleSort(page.url, {
+      defaultSort: defaultArticleSort,
+    });
+  });
   const ssrAutoExpand = $derived(
     resolveAutoExpandedSidebarTargets(
       page.url.pathname,
@@ -374,6 +437,7 @@
     pausedFeeds: effectivePausedFeeds,
     feedCategories: modalCategories,
     feeds: shellFeeds,
+    globalSettings: effectiveGlobalSettings,
   }));
 
   $effect(() => {
@@ -409,6 +473,8 @@
     if (typeof window === 'undefined') return;
     const handlePrivateDataCleared = () => {
       clearReaderSessionState();
+      setSessionArticleSort(null);
+      sessionSortRevision += 1;
       cachedLayoutSummary = null;
       cachedPinnedSearches = [];
       if (cachedReader?.open) {
@@ -498,6 +564,41 @@
         );
       }
     };
+    const handleStreamDefaultsSaved = (event: Event) => {
+      const detail = (
+        event as CustomEvent<
+          | {
+              sort?: 'ranked' | 'newest' | 'oldest';
+              feedFilter?: 'all' | 'unread';
+            }
+          | undefined
+        >
+      ).detail;
+      if (
+        detail?.sort === 'ranked' ||
+        detail?.sort === 'newest' ||
+        detail?.sort === 'oldest'
+      ) {
+        optimisticDefaultSort = detail.sort;
+        setSessionArticleSort(detail.sort);
+        sessionSortRevision += 1;
+      }
+      if (detail?.feedFilter === 'all' || detail?.feedFilter === 'unread') {
+        optimisticDefaultFeedFilter = detail.feedFilter;
+      }
+      if (detail?.sort || detail?.feedFilter) {
+        void persistOfflineGlobalSettings(userId, {
+          ...(detail.sort ? { defaultArticleSort: detail.sort } : {}),
+          ...(detail.feedFilter
+            ? { defaultFeedFilter: detail.feedFilter }
+            : {}),
+        }).catch(() => undefined);
+      }
+    };
+    window.addEventListener(
+      'feed-me-maybe:stream-defaults-saved',
+      handleStreamDefaultsSaved,
+    );
     window.addEventListener(FEED_STATE_SYNC_EVENT, handleFeedStateSync);
 
     const media = window.matchMedia('(max-width: 767px)');
@@ -511,6 +612,10 @@
       window.removeEventListener(
         SIDEBAR_STATE_CHANGE_EVENT,
         syncSidebarPreferences,
+      );
+      window.removeEventListener(
+        'feed-me-maybe:stream-defaults-saved',
+        handleStreamDefaultsSaved,
       );
       window.removeEventListener(FEED_STATE_SYNC_EVENT, handleFeedStateSync);
       media.removeEventListener('change', updateViewport);
@@ -1202,6 +1307,8 @@
         },
         onServerLoggedOut: () => {
           clearReaderSessionState();
+          setSessionArticleSort(null);
+          sessionSortRevision += 1;
           signedOut = true;
           signedOutSessionId = sessionId ?? '__signed_out__';
           sidebarOpen = false;
@@ -1250,6 +1357,8 @@
     void persistOfflineGlobalSettings(userId, {
       articleOpenMode: data.globalSettings.articleOpenMode || 'app',
       hideOnOpen: Boolean(data.globalSettings.hideOnOpen),
+      defaultArticleSort,
+      defaultFeedFilter,
     }).catch(() => undefined);
   });
 
@@ -1278,6 +1387,8 @@
     }
     if (activeScopeActivation && activeScopeActivation.scope !== scope) {
       clearReaderSessionState();
+      setSessionArticleSort(null);
+      sessionSortRevision += 1;
       queuedActions = 0;
       syncNeedsAttention = false;
       syncNeedsSignIn = false;
@@ -1467,14 +1578,20 @@
         openQuickJumpModal();
         return;
       }
+      const targetHref = withPreservedArticleSort(chordAction.href, page.url, {
+        defaultSort: defaultArticleSort,
+      });
       const current = `${page.url.pathname}${page.url.search}`;
-      if (current !== chordAction.href) {
-        void goto(chordAction.href);
+      if (current !== targetHref) {
+        void goto(targetHref);
       }
     },
     onGlobalShortcut: (action) => {
       if (action === 'toggle-unread') {
-        const toggleHref = getUnreadToggleHref(page.url);
+        const toggleHref = getUnreadToggleHref(page.url, {
+          defaultSort: defaultArticleSort,
+          defaultFeedFilter,
+        });
         if (!toggleHref) {
           return false;
         }
@@ -2133,7 +2250,9 @@
       >
         <div class="flex items-center justify-between p-2">
           <a
-            href="/"
+            href={withPreservedArticleSort('/', page.url, {
+              defaultSort: defaultArticleSort,
+            })}
             data-sveltekit-preload-data
             class="hidden items-center gap-2 no-underline md:inline-flex"
           >
@@ -2173,7 +2292,9 @@
           >
             {#each navItems as item (item.href)}
               <a
-                href={withPreservedArticleSort(item.href, page.url)}
+                href={withPreservedArticleSort(item.href, page.url, {
+                  defaultSort: defaultArticleSort,
+                })}
                 data-sveltekit-preload-data
                 class={'nav-item' +
                   (isCurrentNavItem(item.href) ? ' nav-item-active' : '')}
@@ -2399,6 +2520,7 @@
                               group.category,
                               false,
                               activeArticleSort,
+                              defaultArticleSort,
                             )}
                             aria-current={page.url.pathname === '/' &&
                             normalizeCategory(
@@ -2415,6 +2537,7 @@
                               group.category,
                               true,
                               activeArticleSort,
+                              defaultArticleSort,
                             )}
                             aria-current={page.url.pathname === '/inbox' &&
                             normalizeCategory(
@@ -2460,10 +2583,12 @@
                 </div>
                 {#snippet feedLink(feed: (typeof shellFeeds)[number])}
                   <a
-                    href={withPreservedArticleSort(
-                      `/feeds/${feed.id}`,
-                      page.url,
-                    )}
+                    href={buildFeedStreamHref(feed.id, page.url, {
+                      sidebarUnreadOnly,
+                      defaultSort: defaultArticleSort,
+                      defaultFeedFilter,
+                      encodeId: false,
+                    })}
                     aria-current={page.url.pathname === `/feeds/${feed.id}`
                       ? 'page'
                       : undefined}
@@ -2829,7 +2954,9 @@
       >
         {#each mobileCoreItems as item (item.href)}
           <a
-            href={withPreservedArticleSort(item.href, page.url)}
+            href={withPreservedArticleSort(item.href, page.url, {
+              defaultSort: defaultArticleSort,
+            })}
             data-sveltekit-preload-data
             class={'mobile-core-nav-link' +
               (isCurrentNavItem(item.href, { ignorePinnedSearch: true })
@@ -3141,6 +3268,9 @@
       feedCategories={modalCategories}
       savedSearches={shellSavedSearches}
       currentUrl={page.url}
+      {sidebarUnreadOnly}
+      defaultSort={defaultArticleSort}
+      {defaultFeedFilter}
     />
     <KeyboardShortcuts bind:open={showShortcuts} reader={isArticleView} />
   </div>

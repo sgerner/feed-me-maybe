@@ -3125,5 +3125,191 @@ describe('offline PWA contract', () => {
         proxyAvailable: false,
       });
     });
+
+    it('applies saved global sort and unread defaults in static/offline.js when stream URL parameters are omitted and honors explicit overrides', async () => {
+      const offlineHtml = readFileSync(
+        resolve(root, 'static/offline.html'),
+        'utf8',
+      );
+      const offlineScript = readFileSync(
+        resolve(root, 'static/offline.js'),
+        'utf8',
+      );
+      const runOfflineView = async (
+        pathname: string,
+        search: string,
+        metaEntries: Array<{ key: string; value: string }>,
+      ) => {
+        const {
+          document,
+          Element,
+          HTMLElement,
+          HTMLAnchorElement,
+          HTMLInputElement,
+          Node,
+          DOMParser,
+        } = parseHTML(offlineHtml);
+        const results = document.getElementById('results')!;
+        const articles = [
+          {
+            key: 'admin\u0000older-ranked',
+            id: 'older-ranked',
+            scope: 'admin',
+            cacheVersion: 'v1',
+            title: 'Older High Ranked Story',
+            url: 'https://example.com/older',
+            feed_id: 'feed-1',
+            feed_title: 'Alpha',
+            feed_enabled: true,
+            published_at: 1000,
+            fetched_at: 1000,
+            updatedAt: 1000,
+            offline_rank_score: 99,
+            read: false,
+            hidden: false,
+          },
+          {
+            key: 'admin\u0000newer-unread',
+            id: 'newer-unread',
+            scope: 'admin',
+            cacheVersion: 'v1',
+            title: 'Newer Chronological Story',
+            url: 'https://example.com/newer',
+            feed_id: 'feed-1',
+            feed_title: 'Alpha',
+            feed_enabled: true,
+            published_at: 5000,
+            fetched_at: 5000,
+            updatedAt: 5000,
+            offline_rank_score: 10,
+            read: false,
+            hidden: false,
+          },
+          {
+            key: 'admin\u0000read-newest',
+            id: 'read-newest',
+            scope: 'admin',
+            cacheVersion: 'v1',
+            title: 'Read Latest Story',
+            url: 'https://example.com/read',
+            feed_id: 'feed-1',
+            feed_title: 'Alpha',
+            feed_enabled: true,
+            published_at: 9000,
+            fetched_at: 9000,
+            updatedAt: 9000,
+            offline_rank_score: 50,
+            read: true,
+            hidden: false,
+          },
+        ];
+
+        const fakeIndexedDB = {
+          open: () => {
+            const req: Record<string, unknown> = {
+              result: {
+                objectStoreNames: { contains: () => true },
+                transaction: () => {
+                  const tx: Record<string, unknown> = {
+                    objectStore: (name: string) => ({
+                      get: () => ({ result: { value: 'admin' } }),
+                      getAll: () => ({
+                        result:
+                          name === 'meta'
+                            ? metaEntries
+                            : name === 'articles'
+                              ? articles
+                              : [],
+                      }),
+                    }),
+                  };
+                  queueMicrotask(() => {
+                    if (typeof tx.oncomplete === 'function') tx.oncomplete();
+                  });
+                  return tx;
+                },
+              },
+            };
+            queueMicrotask(() => {
+              if (typeof req.onsuccess === 'function') req.onsuccess();
+            });
+            return req;
+          },
+        };
+
+        const fakeLocation = {
+          pathname,
+          search,
+          origin: 'http://localhost:4173',
+          reload: () => undefined,
+        };
+        const SafeURL = class extends URL {
+          constructor(input: string | URL, base?: string | URL) {
+            super(input, base ?? 'http://localhost:4173');
+          }
+        };
+        const runScript = new Function(
+          'window',
+          'document',
+          'location',
+          'navigator',
+          'indexedDB',
+          'Element',
+          'HTMLElement',
+          'HTMLAnchorElement',
+          'HTMLInputElement',
+          'Node',
+          'DOMParser',
+          'URL',
+          'URLSearchParams',
+          offlineScript,
+        );
+        runScript(
+          { location: fakeLocation, addEventListener: () => undefined },
+          document,
+          fakeLocation,
+          { onLine: false },
+          fakeIndexedDB,
+          Element,
+          HTMLElement,
+          HTMLAnchorElement,
+          HTMLInputElement,
+          Node,
+          DOMParser,
+          SafeURL,
+          URLSearchParams,
+        );
+        await new Promise((r) => setTimeout(r, 20));
+        return Array.from(
+          results.querySelectorAll('a[href^="/articles/"]'),
+        ).map((link) => link.textContent?.trim());
+      };
+
+      const savedMeta = [
+        { key: 'active-scope', value: 'admin' },
+        { key: 'default-article-sort:admin', value: 'newest' },
+        { key: 'default-feed-filter:admin', value: 'unread' },
+      ];
+
+      expect(await runOfflineView('/inbox', '', savedMeta)).toEqual([
+        'Newer Chronological Story',
+        'Older High Ranked Story',
+      ]);
+      expect(await runOfflineView('/feeds/feed-1', '', savedMeta)).toEqual([
+        'Newer Chronological Story',
+        'Older High Ranked Story',
+      ]);
+      expect(
+        await runOfflineView(
+          '/feeds/feed-1',
+          '?unread=0&sort=ranked',
+          savedMeta,
+        ),
+      ).toEqual([
+        'Older High Ranked Story',
+        'Read Latest Story',
+        'Newer Chronological Story',
+      ]);
+    });
   });
 });

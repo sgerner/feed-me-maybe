@@ -33,6 +33,8 @@ export type OfflineMutationType =
 export interface OfflineGlobalSettings {
   articleOpenMode: string;
   hideOnOpen: boolean;
+  defaultArticleSort: OfflineArticleSort;
+  defaultFeedFilter: OfflineFeedFilter;
 }
 
 export type OfflineMutationState =
@@ -48,6 +50,7 @@ export type OfflineHideReason =
   'preference_model' | 'manual_hide' | 'rejected' | 'hide_on_open';
 
 export type OfflineArticleSort = 'ranked' | 'newest' | 'oldest';
+export type OfflineFeedFilter = 'all' | 'unread';
 
 export interface OfflineArticle {
   id: string;
@@ -128,6 +131,8 @@ export interface CachedLayoutFeedSummary {
   globalSettings?: {
     articleOpenMode: string;
     hideOnOpen: boolean;
+    defaultArticleSort?: OfflineArticleSort;
+    defaultFeedFilter?: OfflineFeedFilter;
   };
 }
 

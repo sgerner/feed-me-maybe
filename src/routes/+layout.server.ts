@@ -4,6 +4,7 @@ import {
   listSavedSearches,
   type SavedSearch,
 } from '#lib/server/saved-searches.ts';
+import { getGlobalStreamDefaults } from '#lib/server/settings.ts';
 import type { LayoutServerLoad } from './$types';
 
 export const load: LayoutServerLoad = async ({ locals, depends, url }) => {
@@ -132,6 +133,7 @@ export const load: LayoutServerLoad = async ({ locals, depends, url }) => {
   const hideOnOpen = db
     .prepare("SELECT value FROM app_settings WHERE key = 'hide_on_open'")
     .get() as { value: string } | undefined;
+  const streamDefaults = getGlobalStreamDefaults(db);
 
   return {
     feeds,
@@ -147,6 +149,8 @@ export const load: LayoutServerLoad = async ({ locals, depends, url }) => {
     globalSettings: {
       articleOpenMode: openMode?.value || 'app',
       hideOnOpen: hideOnOpen?.value === 'true',
+      defaultArticleSort: streamDefaults.defaultArticleSort,
+      defaultFeedFilter: streamDefaults.defaultFeedFilter,
     },
   };
 };

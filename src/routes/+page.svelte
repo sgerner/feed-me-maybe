@@ -46,9 +46,15 @@
   let activeInitialHasMore = $state(false);
   let activeNextCursor = $state<string | null | undefined>(undefined);
   let activePage = $state(1);
+  const defaultArticleSort = $derived<ArticleSort>(
+    pageStore.data?.globalSettings?.defaultArticleSort === 'newest' ||
+      pageStore.data?.globalSettings?.defaultArticleSort === 'oldest'
+      ? pageStore.data.globalSettings.defaultArticleSort
+      : 'ranked',
+  );
   let activeCategory = $state(untrack(() => pageData.category || ''));
   let activeSort = $state<ArticleSort>(
-    untrack(() => pageData.sort || 'ranked'),
+    untrack(() => pageData.sort || defaultArticleSort),
   );
   let syncing = $state(false);
   const isPageFallback = $derived(hasSyntheticOfflineFallback(pageData));
@@ -78,16 +84,20 @@
 
   $effect(() => {
     const incomingCategory = pageData.category || '';
-    const incomingSort: ArticleSort = pageData.sort || 'ranked';
+    const incomingSort: ArticleSort = pageData.sort || defaultArticleSort;
     const viewKey = `${incomingCategory}:${incomingSort}`;
     if (isPageFallback && (hasLiveSnapshot || articles.length > 0)) {
       const urlCategory =
         pageStore.url.searchParams.get('category')?.trim() || '';
       const rawUrlSort = pageStore.url.searchParams.get('sort');
       const urlSort: ArticleSort =
-        rawUrlSort === 'newest' || rawUrlSort === 'oldest'
+        rawUrlSort === 'ranked' ||
+        rawUrlSort === 'newest' ||
+        rawUrlSort === 'oldest'
           ? rawUrlSort
-          : 'ranked';
+          : rawUrlSort === 'latest'
+            ? 'newest'
+            : defaultArticleSort;
       if (incomingCategory !== urlCategory || incomingSort !== urlSort) {
         return;
       }
@@ -150,7 +160,12 @@
 
   function setCategoryUnreadMode(unreadOnly: boolean) {
     if (!activeCategory || !unreadOnly) return;
-    const target = buildCategoryStreamHref(activeCategory, true, currentSort);
+    const target = buildCategoryStreamHref(
+      activeCategory,
+      true,
+      currentSort,
+      defaultArticleSort,
+    );
     void goto(target, {
       replace: true,
       reset: false,
@@ -206,7 +221,14 @@
         </button>
       </div>
     {/if}
-    <ArticleSortPills sort={currentSort} ariaLabel="Sort articles" replace />
+    <ArticleSortPills
+      sort={currentSort}
+      defaultSort={defaultArticleSort}
+      feedFilter={activeCategory ? 'all' : undefined}
+      ariaLabel="Sort articles"
+      replace
+      enableSaveDefault
+    />
   </FeedToolbar>
   {#key `${activeCategory}:${currentSort}`}
     <ArticleList
