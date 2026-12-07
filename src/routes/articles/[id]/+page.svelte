@@ -212,6 +212,9 @@
     categories?: string | null;
     summary?: string | null;
     content?: string | null;
+    feed_content?: string | null;
+    archive_content?: string | null;
+    archive_title?: string | null;
     body_origin?: string | null;
     image_url?: string | null;
     feed_title?: string | null;
@@ -416,8 +419,11 @@
     untrack(() => article.body_origin === 'crawled'),
   );
   let archiveSnapshotConfirmed = $state(false);
+  let fetchedArchiveContent = $state<string | null>(null);
+  let fetchedArchiveTitle = $state<string | null>(null);
   let fetchedArchiveUrl = $state<string | null>(null);
-  let showSummaryInstead = $state(false);
+  type ReaderContentSource = 'feed' | 'full' | 'archive';
+  let selectedContentSource = $state<ReaderContentSource | null>(null);
   let heroImageBroken = $state(false);
   let outlineHeadings = $state<ReaderHeading[]>([]);
   let outlineOpen = $state(false);
@@ -626,10 +632,30 @@
   const isSavedQueue = $derived(
     isSavedStreamOrigin(readerQueue?.source ?? preservedFrom),
   );
-  const articleContent = $derived(fetchedContent ?? article.content);
+  const fullTextContent = $derived(
+    fetchedContent ??
+      (article.body_origin === 'crawled' ? (article.content ?? null) : null),
+  );
+  const feedHtmlContent = $derived.by(() => {
+    if (article.feed_content?.trim()) return article.feed_content;
+    if (article.body_origin !== 'crawled' && article.content?.trim()) {
+      return article.content;
+    }
+    return null;
+  });
+  const archiveHtmlContent = $derived(
+    fetchedArchiveContent ??
+      (article.archive_content?.trim() ? article.archive_content : null),
+  );
+  const effectiveArchiveTitle = $derived(
+    (fetchedArchiveTitle ?? article.archive_title ?? '').trim() || null,
+  );
+  const articleContent = $derived(
+    fullTextContent ?? feedHtmlContent ?? article.content,
+  );
   const heroImageUrl = $derived(crawledImageUrl ?? article.image_url ?? null);
   const effectiveArchiveUrl = $derived(
-    fetchedArchiveUrl ?? article.archive_url ?? undefined,
+    fetchedArchiveUrl ?? (article.archive_url?.trim() || null) ?? undefined,
   );
   const hasLoadedFullText = $derived(
     Boolean(fetchedContent) ||
@@ -637,28 +663,62 @@
       article.body_origin === 'crawled',
   );
   const hasLoadedArchiveSnapshot = $derived(
-    archiveSnapshotConfirmed ||
-      (!pageData.archiveFailed &&
-        (Boolean(article.archive_url) ||
-          pageData.effectiveMode === 'archive' ||
-          (pageData.effectiveMode === undefined &&
-            pageData.archiveFailed === false))),
+    archiveSnapshotConfirmed || Boolean(archiveHtmlContent),
   );
-  const hasLoadedCurrentModeText = $derived(
-    mode === 'archive' ? hasLoadedArchiveSnapshot : hasLoadedFullText,
+  const hasFeedHtmlSource = $derived(
+    Boolean(feedHtmlContent || article.summary?.trim()),
   );
-
-  const canToggleSummaryAndFullText = $derived.by(() => {
-    const bodyText = stripHtmlToText(articleContent);
-    const summaryText = stripHtmlToText(article.summary);
+  const defaultContentSource = $derived<ReaderContentSource>(
+    mode === 'archive' && hasLoadedArchiveSnapshot
+      ? 'archive'
+      : hasLoadedFullText
+        ? 'full'
+        : 'feed',
+  );
+  const activeContentSource = $derived<ReaderContentSource>(
+    selectedContentSource ?? defaultContentSource,
+  );
+  const showSourceSwitcher = $derived.by(() => {
+    const availableSources =
+      (hasFeedHtmlSource ? 1 : 0) +
+      (hasLoadedFullText ? 1 : 0) +
+      (hasLoadedArchiveSnapshot ? 1 : 0);
     return (
-      Boolean(bodyText && summaryText && bodyText !== summaryText) &&
-      (hasLoadedCurrentModeText || bodyText.length > summaryText.length)
+      availableSources >= 2 ||
+      mode === 'archive' ||
+      Boolean(fetchContentError) ||
+      crawlStatus === 'failed'
     );
   });
+  const isArchiveActionMode = $derived(
+    activeContentSource === 'archive' ||
+      (mode === 'archive' && selectedContentSource === null),
+  );
+  const hasLoadedCurrentModeText = $derived(
+    isArchiveActionMode ? hasLoadedArchiveSnapshot : hasLoadedFullText,
+  );
 
-  const activeBodyContent = $derived(
-    showSummaryInstead && article.summary ? null : articleContent,
+  const activeBodyContent = $derived.by(() => {
+    if (activeContentSource === 'archive') {
+      return archiveHtmlContent ?? fullTextContent ?? feedHtmlContent ?? null;
+    }
+    if (activeContentSource === 'full') {
+      return fullTextContent ?? feedHtmlContent ?? null;
+    }
+    return feedHtmlContent ?? null;
+  });
+  const displayArticleTitle = $derived(
+    activeContentSource === 'archive' && effectiveArchiveTitle
+      ? effectiveArchiveTitle
+      : article.title,
+  );
+  const parentFeedHref = $derived(
+    article.feed_id ? `/feeds/${encodeURIComponent(article.feed_id)}` : null,
+  );
+  const parentFeedSelectorSettingsHref = $derived(
+    article.feed_id
+      ? `/feeds/${encodeURIComponent(article.feed_id)}?settings=1#feed-css-selector-help`
+      : null,
   );
   const bodyUpgradedClientSide = $derived(
     fetchedContent !== null &&
@@ -1477,6 +1537,9 @@
       categories: source.categories ?? fallback?.categories ?? null,
       summary: source.summary ?? fallback?.summary ?? null,
       content: source.content ?? fallback?.content ?? null,
+      feed_content: fallback?.feed_content ?? null,
+      archive_content: fallback?.archive_content ?? null,
+      archive_title: fallback?.archive_title ?? null,
       body_origin: source.body_origin ?? fallback?.body_origin ?? null,
       image_url: source.image_url ?? fallback?.image_url ?? null,
       feed_title: source.feed_title ?? fallback?.feed_title ?? null,
@@ -1791,8 +1854,10 @@
       lastSummarizeForce = false;
       fullTextConfirmed = article.body_origin === 'crawled';
       archiveSnapshotConfirmed = false;
+      fetchedArchiveContent = null;
+      fetchedArchiveTitle = null;
       fetchedArchiveUrl = null;
-      showSummaryInstead = false;
+      selectedContentSource = null;
       heroImageBroken = false;
       cachedHeadingElements = [];
       outlineHeadings = [];
@@ -1851,11 +1916,6 @@
       hideReason,
     }),
   );
-  const hasFeedSelectors = $derived(
-    Boolean(
-      article.feed_css_selector?.trim() || article.feed_remove_selector?.trim(),
-    ),
-  );
   const primaryExternalHref = $derived(
     resolveArticlePrimaryExternalUrl(article) || article.url,
   );
@@ -1867,7 +1927,7 @@
       ? renderContent(
           activeBodyContent,
           primaryExternalHref,
-          effectiveArchiveUrl,
+          activeContentSource === 'archive' ? effectiveArchiveUrl : undefined,
         )
       : '',
   );
@@ -1934,7 +1994,7 @@
     (activeLightboxImage?.caption || activeLightboxImage?.alt || '').trim(),
   );
   const sourceHref = $derived(
-    mode === 'archive'
+    mode === 'archive' || activeContentSource === 'archive'
       ? effectiveArchiveUrl ||
           `https://archive.is/${encodeURIComponent(primaryExternalHref)}`
       : primaryExternalHref,
@@ -4625,6 +4685,13 @@
       return true;
     }
 
+    if (event.key === 'F') {
+      if (!parentFeedHref) return false;
+      event.preventDefault();
+      void goto(parentFeedHref);
+      return true;
+    }
+
     if (event.shiftKey) return false;
 
     const key = event.key;
@@ -4680,14 +4747,8 @@
       event.preventDefault();
       if (!isEmbeddedMode) {
         void loadFullText({
-          force:
-            mode === 'archive'
-              ? hasLoadedArchiveSnapshot ||
-                Boolean(article.feed_css_selector?.trim())
-              : hasLoadedFullText ||
-                crawlStatus === 'failed' ||
-                Boolean(fetchContentError) ||
-                Boolean(article.feed_css_selector?.trim()),
+          force: true,
+          targetMode: isArchiveActionMode ? 'archive' : 'app',
         });
       }
       return true;
@@ -5475,14 +5536,17 @@
     action();
   }
 
-  async function loadFullText(options: { force?: boolean } = {}) {
+  async function loadFullText(
+    options: { force?: boolean; targetMode?: 'app' | 'archive' } = {},
+  ) {
     if (fetchingContent) return;
-    const requestMode = mode === 'archive' ? 'archive' : 'app';
+    const requestMode =
+      options.targetMode ?? (isArchiveActionMode ? 'archive' : 'app');
     const alreadyLoaded =
       requestMode === 'archive' ? hasLoadedArchiveSnapshot : hasLoadedFullText;
     const force = options.force === true;
     if (!force && alreadyLoaded) {
-      showSummaryInstead = false;
+      selectedContentSource = requestMode === 'archive' ? 'archive' : 'full';
       addToast(
         requestMode === 'archive'
           ? 'Archived snapshot is already loaded'
@@ -5539,6 +5603,8 @@
       }
       const result = (await response.json()) as {
         content?: string;
+        archiveContent?: string;
+        archiveTitle?: string;
         ai_summary?: string | null;
         imageUrl?: string;
         archiveUrl?: string;
@@ -5555,10 +5621,12 @@
           clearSessionExpired();
           if (requestMode === 'archive') {
             archiveSnapshotConfirmed = true;
+            selectedContentSource = 'archive';
             fetchContentError = '';
             addToast('Archived snapshot is already loaded', 'info');
           } else {
             fullTextConfirmed = true;
+            selectedContentSource = 'full';
             crawlStatus = 'idle';
             fetchContentError = '';
             addToast('Full article text is already loaded', 'info');
@@ -5566,40 +5634,47 @@
         } else {
           throw new Error(result.error);
         }
-      } else if (result.content) {
+      } else if (result.content || result.archiveContent) {
         clearSessionExpired();
-        fetchedContent = result.content;
-        if ('ai_summary' in result) {
-          fetchedAiSummary = result.ai_summary ?? null;
-        }
         if (result.imageUrl && !article.image_url) {
           crawledImageUrl = result.imageUrl;
           heroImageBroken = false;
         }
         if (requestMode === 'archive') {
-          archiveSnapshotConfirmed = true;
+          fetchedArchiveContent =
+            result.archiveContent ?? result.content ?? null;
+          if (result.archiveTitle) {
+            fetchedArchiveTitle = result.archiveTitle;
+          }
           if (result.archiveUrl) {
             fetchedArchiveUrl = result.archiveUrl;
           }
+          archiveSnapshotConfirmed = true;
+          selectedContentSource = 'archive';
+        } else {
+          fetchedContent = result.content ?? null;
+          if ('ai_summary' in result) {
+            fetchedAiSummary = result.ai_summary ?? null;
+          }
+          fullTextConfirmed = true;
+          crawlStatus = 'idle';
+          selectedContentSource = 'full';
+          void cacheReaderState(
+            {
+              read,
+              saved,
+              hidden,
+              hideReason,
+              thumbsUp: liked,
+              boosted,
+              thumbsDown: disliked,
+              rejected: disliked,
+              readAt: read ? (article.read_at ?? null) : null,
+              explicitlyHidden,
+            },
+            requestedId,
+          );
         }
-        fullTextConfirmed = true;
-        crawlStatus = 'idle';
-        showSummaryInstead = false;
-        void cacheReaderState(
-          {
-            read,
-            saved,
-            hidden,
-            hideReason,
-            thumbsUp: liked,
-            boosted,
-            thumbsDown: disliked,
-            rejected: disliked,
-            readAt: read ? (article.read_at ?? null) : null,
-            explicitlyHidden,
-          },
-          requestedId,
-        );
       }
     } catch (error) {
       if (controller.signal.aborted || article.id !== requestedId) return;
@@ -6015,119 +6090,185 @@
         </div>
       {/if}
 
-      <div class="flex flex-wrap items-center gap-2 px-4 pt-4 md:px-8 md:pt-6">
-        <button
-          bind:this={fetchFullTextButtonEl}
-          type="button"
-          class="btn preset-tonal {fetchFullTextInactive
-            ? 'cursor-not-allowed opacity-65'
-            : ''}"
-          aria-disabled={fetchFullTextInactive}
-          aria-busy={fetchingContent}
-          onclick={(event) =>
-            runGuardedButtonClick(event, fetchFullTextInactive, () => {
-              void loadFullText({
-                force:
-                  mode === 'archive'
-                    ? hasFeedSelectors
-                    : crawlStatus === 'failed' ||
-                      Boolean(fetchContentError) ||
-                      hasFeedSelectors,
-              });
-            })}
-          onkeydown={(event) => {
-            guardAriaDisabledKeydown(event, fetchFullTextInactive);
-          }}
-        >
-          {mode === 'archive'
-            ? fetchingContent
-              ? hasLoadedArchiveSnapshot
-                ? 'Refreshing archived snapshot…'
-                : 'Fetching archived text…'
-              : hasLoadedArchiveSnapshot
-                ? 'Archived text loaded'
-                : 'Fetch archived text'
-            : fetchingContent
-              ? hasLoadedFullText
-                ? 'Refreshing full text…'
-                : 'Fetching full text…'
-              : hasLoadedFullText
-                ? 'Full text loaded'
-                : crawlStatus === 'failed' || fetchContentError
-                  ? 'Retry full text'
-                  : 'Fetch full text'}
-        </button>
-        {#if hasLoadedCurrentModeText}
-          <button
-            type="button"
-            class="btn preset-outlined-surface-300-700 {fetchingContent
-              ? 'cursor-not-allowed opacity-65'
-              : ''}"
-            aria-disabled={fetchingContent}
-            aria-busy={fetchingContent}
-            onclick={(event) =>
-              runGuardedButtonClick(event, fetchingContent, () => {
-                void loadFullText({ force: true });
-              })}
-          >
-            {mode === 'archive'
-              ? fetchingContent
-                ? 'Refreshing archived snapshot…'
-                : 'Refresh archived snapshot'
-              : fetchingContent
-                ? 'Refreshing full text…'
-                : 'Refresh full text'}
-          </button>
-        {/if}
-        {#if canToggleSummaryAndFullText}
-          <button
-            type="button"
-            class="btn preset-outlined-surface-300-700"
-            onclick={() => (showSummaryInstead = !showSummaryInstead)}
-          >
-            {showSummaryInstead ? 'Show full text' : 'Show feed summary'}
-          </button>
-        {/if}
-        {#if canManualSummarize}
-          <button
-            type="button"
-            data-summarize-article
-            class="btn preset-outlined-surface-300-700 inline-flex items-center gap-2 {summarizing
-              ? 'cursor-not-allowed opacity-65'
-              : ''}"
-            aria-disabled={summarizing}
-            aria-busy={summarizing}
-            onclick={(event) =>
-              runGuardedButtonClick(event, summarizing, () => {
-                void summarizeArticle({
-                  force: Boolean(visibleAiSummary) || bodyUpgradedClientSide,
-                });
-              })}
-            onkeydown={(event) => {
-              guardAriaDisabledKeydown(event, summarizing);
-            }}
-          >
-            {#if summarizing}
-              <span
-                class="inline-block h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-current border-t-transparent"
-                aria-hidden="true"
-              ></span>
-              <span>{visibleAiSummary ? 'Regenerating…' : 'Summarizing…'}</span>
-            {:else}
-              <span>Summarize</span>
-              <kbd
-                class="rounded border border-white/15 bg-white/5 px-1.5 py-0.5 font-mono text-[11px] opacity-75"
+      <div class="flex flex-col gap-3 px-4 pt-4 md:px-8 md:pt-6">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          {#if showSourceSwitcher}
+            <div
+              role="tablist"
+              aria-label="Article content source"
+              class="inline-flex items-center rounded-lg border p-0.5"
+              style="background: color-mix(in oklch, var(--color-surface-950) 72%, transparent); border-color: color-mix(in oklch, var(--color-surface-100) 10%, transparent);"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeContentSource === 'feed'}
+                class="rounded-md px-3 py-1.5 text-xs font-medium transition-colors"
+                style={activeContentSource === 'feed'
+                  ? 'background: color-mix(in oklch, var(--color-primary-500) 18%, transparent); color: var(--color-primary-200); border: 1px solid color-mix(in oklch, var(--color-primary-400) 32%, transparent);'
+                  : 'color: var(--color-surface-300); border: 1px solid transparent;'}
+                onclick={() => {
+                  selectedContentSource = 'feed';
+                }}
               >
-                Shift+G
-              </kbd>
+                Feed HTML
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeContentSource === 'full'}
+                class="rounded-md px-3 py-1.5 text-xs font-medium transition-colors"
+                style={activeContentSource === 'full'
+                  ? 'background: color-mix(in oklch, var(--color-primary-500) 18%, transparent); color: var(--color-primary-200); border: 1px solid color-mix(in oklch, var(--color-primary-400) 32%, transparent);'
+                  : 'color: var(--color-surface-300); border: 1px solid transparent;'}
+                onclick={() => {
+                  if (hasLoadedFullText) {
+                    selectedContentSource = 'full';
+                  } else {
+                    void loadFullText({ force: true, targetMode: 'app' });
+                  }
+                }}
+              >
+                Full text
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeContentSource === 'archive'}
+                class="rounded-md px-3 py-1.5 text-xs font-medium transition-colors"
+                style={activeContentSource === 'archive'
+                  ? 'background: color-mix(in oklch, var(--color-primary-500) 18%, transparent); color: var(--color-primary-200); border: 1px solid color-mix(in oklch, var(--color-primary-400) 32%, transparent);'
+                  : 'color: var(--color-surface-300); border: 1px solid transparent;'}
+                onclick={() => {
+                  if (hasLoadedArchiveSnapshot) {
+                    selectedContentSource = 'archive';
+                  } else {
+                    void loadFullText({ force: true, targetMode: 'archive' });
+                  }
+                }}
+              >
+                Archive
+              </button>
+            </div>
+          {/if}
+          <div class="flex flex-wrap items-center gap-2">
+            <button
+              bind:this={fetchFullTextButtonEl}
+              type="button"
+              title={isArchiveActionMode
+                ? 'Fetch archived text (d)'
+                : 'Fetch full text (d)'}
+              class="btn preset-tonal text-xs font-medium {fetchFullTextInactive
+                ? 'cursor-not-allowed opacity-65'
+                : ''}"
+              aria-disabled={fetchFullTextInactive}
+              aria-busy={fetchingContent}
+              onclick={(event) =>
+                runGuardedButtonClick(event, fetchFullTextInactive, () => {
+                  void loadFullText({
+                    force: true,
+                    targetMode: isArchiveActionMode ? 'archive' : 'app',
+                  });
+                })}
+              onkeydown={(event) => {
+                guardAriaDisabledKeydown(event, fetchFullTextInactive);
+              }}
+            >
+              {isArchiveActionMode
+                ? fetchingContent
+                  ? hasLoadedArchiveSnapshot
+                    ? 'Refreshing archived snapshot…'
+                    : 'Fetching archived text…'
+                  : hasLoadedArchiveSnapshot
+                    ? 'Archived text loaded'
+                    : 'Fetch archived text'
+                : fetchingContent
+                  ? hasLoadedFullText
+                    ? 'Refreshing full text…'
+                    : 'Fetching full text…'
+                  : hasLoadedFullText
+                    ? 'Full text loaded'
+                    : crawlStatus === 'failed' || fetchContentError
+                      ? 'Retry full text'
+                      : 'Fetch full text'}
+            </button>
+            {#if hasLoadedCurrentModeText}
+              <button
+                type="button"
+                title={isArchiveActionMode
+                  ? 'Refresh archived snapshot (d)'
+                  : 'Refresh full text (d)'}
+                class="btn preset-outlined-surface-300-700 text-xs font-medium {fetchingContent
+                  ? 'cursor-not-allowed opacity-65'
+                  : ''}"
+                aria-disabled={fetchingContent}
+                aria-busy={fetchingContent}
+                onclick={(event) =>
+                  runGuardedButtonClick(event, fetchingContent, () => {
+                    void loadFullText({
+                      force: true,
+                      targetMode: isArchiveActionMode ? 'archive' : 'app',
+                    });
+                  })}
+              >
+                {isArchiveActionMode
+                  ? fetchingContent
+                    ? 'Refreshing archived snapshot…'
+                    : 'Refresh archived snapshot'
+                  : fetchingContent
+                    ? 'Refreshing full text…'
+                    : 'Refresh full text'}
+              </button>
             {/if}
-          </button>
-        {/if}
+            {#if canManualSummarize}
+              <button
+                type="button"
+                data-summarize-article
+                class="btn preset-outlined-surface-300-700 inline-flex items-center gap-2 {summarizing
+                  ? 'cursor-not-allowed opacity-65'
+                  : ''}"
+                aria-disabled={summarizing}
+                aria-busy={summarizing}
+                onclick={(event) =>
+                  runGuardedButtonClick(event, summarizing, () => {
+                    void summarizeArticle({
+                      force: Boolean(visibleAiSummary) || bodyUpgradedClientSide,
+                    });
+                  })}
+                onkeydown={(event) => {
+                  guardAriaDisabledKeydown(event, summarizing);
+                }}
+              >
+                {#if summarizing}
+                  <span
+                    class="inline-block h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-current border-t-transparent"
+                    aria-hidden="true"
+                  ></span>
+                  <span>{visibleAiSummary ? 'Regenerating…' : 'Summarizing…'}</span>
+                {:else}
+                  <span>Summarize</span>
+                  <kbd
+                    class="rounded border border-white/15 bg-white/5 px-1.5 py-0.5 font-mono text-[11px] opacity-75"
+                  >
+                    Shift+G
+                  </kbd>
+                {/if}
+              </button>
+            {/if}
+            <kbd
+              aria-hidden="true"
+              title="Shortcut: d"
+              class="hidden rounded border border-white/10 bg-white/5 px-1.5 py-0.5 font-mono text-[10.5px] leading-none text-surface-300 sm:inline-block"
+            >
+              d
+            </kbd>
+          </div>
+        </div>
         {#if mode === 'app' && crawlStatus === 'pending' && !hasLoadedFullText && !fetchingContent}
           <p
             role="status"
             aria-live="polite"
-            class="flex w-full items-center gap-2 rounded-sm border px-3 py-2 text-xs"
+            class="flex w-full items-center gap-2 rounded-lg border px-3.5 py-2 text-xs"
             style="color: var(--color-primary-200); border-color: color-mix(in oklch, var(--color-primary-400) 24%, transparent); background: color-mix(in oklch, var(--color-primary-500) 10%, transparent);"
           >
             <span
@@ -6137,21 +6278,81 @@
             Loading full article text from publisher in the background…
           </p>
         {:else if mode === 'app' && crawlStatus === 'failed' && !hasLoadedFullText && !fetchContentError}
-          <p
+          <div
             role="status"
-            class="w-full rounded-sm border px-3 py-2 text-xs"
-            style="color: var(--color-warning-300, var(--color-surface-200)); border-color: color-mix(in oklch, var(--color-surface-100) 18%, transparent); background: color-mix(in oklch, var(--color-surface-800) 40%, transparent);"
+            class="flex w-full flex-wrap items-center justify-between gap-2 rounded-lg border px-3.5 py-2 text-xs"
+            style="color: var(--color-warning-200, var(--color-surface-200)); border-color: color-mix(in oklch, var(--color-warning-500, #f59e0b) 35%, transparent); background: color-mix(in oklch, var(--color-warning-900, #78350f) 24%, transparent);"
           >
-            Automatic full-text extraction was unavailable; showing feed
-            summary.
-          </p>
+            <span class="flex items-center gap-2">
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                width="14"
+                height="14"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+                class="shrink-0"
+              >
+                <path
+                  d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"
+                /><line x1="12" y1="9" x2="12" y2="13" /><line
+                  x1="12"
+                  y1="17"
+                  x2="12.01"
+                  y2="17"
+                />
+              </svg>
+              <span>
+                Automatic full-text extraction was unavailable. Showing
+                preserved feed HTML.
+              </span>
+            </span>
+            {#if parentFeedSelectorSettingsHref}
+              <a
+                href={parentFeedSelectorSettingsHref}
+                class="shrink-0 font-medium underline underline-offset-2 transition-colors hover:opacity-85"
+                style="color: var(--color-warning-300, var(--color-primary-300));"
+              >
+                Edit CSS selectors
+              </a>
+            {/if}
+          </div>
         {/if}
         {#if fetchContentError}
           <div
             role="alert"
-            class="flex w-full flex-wrap items-center justify-between gap-2 text-sm text-error-300"
+            class="flex w-full flex-wrap items-center justify-between gap-2 rounded-lg border px-3.5 py-2 text-xs"
+            style="color: var(--color-warning-200, var(--color-error-200)); border-color: color-mix(in oklch, var(--color-warning-500, #f59e0b) 35%, transparent); background: color-mix(in oklch, var(--color-warning-900, #78350f) 24%, transparent);"
           >
-            <span>{fetchContentError}</span>
+            <span class="flex items-center gap-2">
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                width="14"
+                height="14"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+                class="shrink-0"
+              >
+                <path
+                  d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"
+                /><line x1="12" y1="9" x2="12" y2="13" /><line
+                  x1="12"
+                  y1="17"
+                  x2="12.01"
+                  y2="17"
+                />
+              </svg>
+              <span>{fetchContentError}</span>
+            </span>
             {#if fetchContentUnauthorized}
               <a
                 href={readerSignInHref}
@@ -6160,18 +6361,37 @@
               >
                 Sign in
               </a>
+            {:else if parentFeedSelectorSettingsHref}
+              <a
+                href={parentFeedSelectorSettingsHref}
+                class="shrink-0 font-medium underline underline-offset-2 transition-colors hover:opacity-85"
+                style="color: var(--color-warning-300, var(--color-primary-300));"
+              >
+                Edit CSS selectors
+              </a>
             {/if}
           </div>
         {/if}
         {#if mode === 'archive' && pageData.archiveFailed && !archiveSnapshotConfirmed}
-          <p
+          <div
             role="status"
-            class="w-full rounded-sm border px-3 py-2 text-xs"
-            style="color: var(--color-warning-300, var(--color-surface-200)); border-color: color-mix(in oklch, var(--color-surface-100) 18%, transparent); background: color-mix(in oklch, var(--color-surface-800) 40%, transparent);"
+            class="flex w-full flex-wrap items-center justify-between gap-2 rounded-lg border px-3.5 py-2 text-xs"
+            style="color: var(--color-warning-200, var(--color-surface-200)); border-color: color-mix(in oklch, var(--color-warning-500, #f59e0b) 35%, transparent); background: color-mix(in oklch, var(--color-warning-900, #78350f) 24%, transparent);"
           >
-            Archived snapshot was unavailable or shorter than stored text;
-            showing saved feed content instead.
-          </p>
+            <span>
+              Archived snapshot was unavailable or shorter than stored text;
+              showing saved feed content instead.
+            </span>
+            {#if parentFeedSelectorSettingsHref}
+              <a
+                href={parentFeedSelectorSettingsHref}
+                class="shrink-0 font-medium underline underline-offset-2 transition-colors hover:opacity-85"
+                style="color: var(--color-warning-300, var(--color-primary-300));"
+              >
+                Edit CSS selectors
+              </a>
+            {/if}
+          </div>
         {/if}
       </div>
 
@@ -6206,12 +6426,45 @@
             class="flex flex-wrap items-center gap-2 text-xs"
             style="color: var(--color-surface-300);"
           >
-            <span
-              class="inline-flex items-center gap-1.5 px-2 py-0.5 font-medium"
-              style="background: color-mix(in oklch, var(--color-primary-500) 10%, transparent); color: var(--color-primary-300); border-radius: 2px;"
-            >
-              {article.feed_title || 'Unknown Feed'}
-            </span>
+            {#if parentFeedHref}
+              <a
+                href={parentFeedHref}
+                title={`Open ${article.feed_title || 'feed'} (F)`}
+                class="inline-flex items-center gap-1.5 rounded-md border px-2.5 py-0.5 font-medium no-underline transition-colors hover:brightness-110"
+                style="background: color-mix(in oklch, var(--color-primary-500) 15%, transparent); border-color: color-mix(in oklch, var(--color-primary-400) 28%, transparent); color: var(--color-primary-300);"
+              >
+                <span>{article.feed_title || 'Unknown Feed'}</span>
+                <svg
+                  xmlns="http://www.w3.org/2000/svg"
+                  width="12"
+                  height="12"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2.2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                  class="opacity-80"
+                >
+                  <path d="m9 18 6-6-6-6" />
+                </svg>
+                <kbd
+                  aria-hidden="true"
+                  class="hidden rounded border px-1 py-0.5 font-mono text-[10px] leading-none sm:inline-block"
+                  style="background: color-mix(in oklch, var(--color-primary-400) 15%, transparent); border-color: color-mix(in oklch, var(--color-primary-300) 25%, transparent); color: var(--color-primary-200);"
+                >
+                  F
+                </kbd>
+              </a>
+            {:else}
+              <span
+                class="inline-flex items-center gap-1.5 px-2 py-0.5 font-medium"
+                style="background: color-mix(in oklch, var(--color-primary-500) 10%, transparent); color: var(--color-primary-300); border-radius: 2px;"
+              >
+                {article.feed_title || 'Unknown Feed'}
+              </span>
+            {/if}
             {#if article.author}
               <span class="flex items-center gap-1">
                 <svg
@@ -6319,7 +6572,7 @@
               </a>
             {/if}
           </div>
-          {#key `${article.id}:${article.title}`}
+          {#key `${article.id}:${displayArticleTitle}`}
             <h1
               bind:this={articleTitleEl}
               class="mt-3 font-bold leading-tight"
@@ -6327,7 +6580,7 @@
                 1.5 * fontScale
               ).toFixed(3)}rem, 2.5vw, {(1.875 * fontScale).toFixed(3)}rem);"
             >
-              {article.title}
+              {displayArticleTitle}
             </h1>
           {/key}
         </div>

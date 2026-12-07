@@ -7282,4 +7282,57 @@ describe('feed ingester identity and duplicate handling', () => {
       clientSpy.mockRestore();
     }
   });
+
+  it('persists full sanitized HTML into feed_content while keeping summary capped at 500 plain-text chars', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, source_type, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+    ).run(
+      'feed-preserve-html',
+      'https://example.com/preserve.xml',
+      'Preserve Feed',
+      'rss',
+      now,
+      now,
+    );
+
+    const richLongHtml = `<p>Opening <strong>formatted</strong> paragraph.</p><p>${'Detailed engineering notes from the original RSS feed payload. '.repeat(14)}</p>`;
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: [
+        {
+          guid: 'preserve-1',
+          url: 'https://example.com/preserve-1',
+          title: 'Preserved HTML Story',
+          content: richLongHtml,
+          categories: [],
+        },
+      ],
+    });
+
+    const result = await ingestFeed({ feedId: 'feed-preserve-html' });
+    expect(result.success).toBe(true);
+
+    const row = db
+      .prepare(
+        'SELECT summary, content, feed_content, body_origin FROM articles WHERE feed_id = ?',
+      )
+      .get('feed-preserve-html') as {
+      summary: string;
+      content: string;
+      feed_content: string;
+      body_origin: string;
+    };
+    expect(row.summary.length).toBeLessThanOrEqual(500);
+    expect(row.summary).not.toContain('<strong>');
+    expect(row.feed_content).toContain('<strong>formatted</strong>');
+    expect(row.feed_content.length).toBeGreaterThan(500);
+    expect(row.feed_content).toBe(row.content);
+  });
 });

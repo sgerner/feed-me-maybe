@@ -2161,6 +2161,23 @@ const migrations: Migration[] = [
       `);
     },
   },
+  {
+    version: 228,
+    name: 'preserve_feed_and_archive_html',
+    apply: (db) => {
+      ensureColumn(db, 'articles', 'feed_content', "TEXT DEFAULT ''");
+      ensureColumn(db, 'articles', 'archive_content', "TEXT DEFAULT ''");
+      ensureColumn(db, 'articles', 'archive_title', "TEXT DEFAULT ''");
+      ensureColumn(db, 'articles', 'archive_url', "TEXT DEFAULT ''");
+      db.exec(`
+        UPDATE articles
+        SET feed_content = content
+        WHERE body_origin IN ('summary', 'full')
+          AND COALESCE(feed_content, '') = ''
+          AND COALESCE(content, '') != '';
+      `);
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {

@@ -2486,7 +2486,7 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
     expect(contentRequests).toEqual([
       {
         url: '/api/articles/art-1/content',
-        body: { mode: 'archive' },
+        body: { mode: 'archive', force: true },
       },
     ]);
     expect(archiveMount.target.textContent).toContain(
@@ -2518,7 +2518,7 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
     expect(contentRequests).toEqual([
       {
         url: '/api/articles/art-1/content',
-        body: { mode: 'archive' },
+        body: { mode: 'archive', force: true },
       },
       {
         url: '/api/articles/art-1/content',
@@ -3293,5 +3293,97 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
     expect(target.querySelector('#reader-outline-list')).toBeNull();
     expect(target.querySelector('[data-reader-return-pill]')).toBeNull();
     expect(mainEl!.scrollTop).toBe(1500);
+  });
+
+  it('switches between Feed HTML, Full text, and Archive tabs with sanitized HTML and archive_title, navigates to /feeds/[id] on F, and shows Edit CSS selectors on extraction error', async () => {
+    const longFeedHtml = `<p>Original <strong>sanitized feed HTML</strong> ${'with extra feed paragraphs exceeding five hundred plain text characters '.repeat(10)}</p>`;
+    const { target, flushUi, triggerShortcut } = await mountReaderPage({
+      pageUrl: 'http://localhost/articles/art-1?mode=app',
+      title: 'Original Feed Headline',
+      summary: 'Short 500-char plain text summary only.',
+      content: '<p>Extracted publisher full-text body.</p>',
+      pageDataOverrides: {
+        effectiveMode: 'app',
+        archiveFailed: false,
+      },
+      articleOverrides: {
+        feed_id: 'feed-77',
+        feed_title: 'Deep Tech Weekly',
+        feed_content: longFeedHtml,
+        archive_content: '<p>Archived mirror snapshot HTML body.</p>',
+        archive_title: 'Archived Snapshot Headline',
+        archive_url: 'https://archive.ph/snap-77',
+        body_origin: 'crawled',
+      },
+      fetchImpl: async (input) => {
+        if (String(input) === '/api/articles/art-1/content') {
+          return Response.json(
+            {
+              error: 'CSS selector did not match any content on page',
+              alreadyFullText: false,
+            },
+            { status: 422 },
+          );
+        }
+        return Response.json({ ok: true });
+      },
+    });
+
+    const getTab = (label: string) =>
+      Array.from(
+        target.querySelectorAll<HTMLButtonElement>(
+          '[role="tablist"][aria-label="Article content source"] [role="tab"]',
+        ),
+      ).find((b) => b.textContent?.trim() === label)!;
+
+    // Initial state: Full text active
+    expect(getTab('Full text').getAttribute('aria-selected')).toBe('true');
+    expect(target.querySelector('h1')?.textContent?.trim()).toBe(
+      'Original Feed Headline',
+    );
+    expect(target.textContent).toContain('Extracted publisher full-text body.');
+
+    // Switch to Feed HTML -> renders full sanitized HTML (not 500-char plain summary)
+    getTab('Feed HTML').click();
+    await flushUi();
+    expect(getTab('Feed HTML').getAttribute('aria-selected')).toBe('true');
+    expect(target.querySelector('article strong')?.textContent).toBe(
+      'sanitized feed HTML',
+    );
+    expect(target.textContent).not.toContain(
+      'Short 500-char plain text summary only.',
+    );
+
+    // Switch to Archive -> renders archive_content and archive_title in h1
+    getTab('Archive').click();
+    await flushUi();
+    expect(getTab('Archive').getAttribute('aria-selected')).toBe('true');
+    expect(target.querySelector('h1')?.textContent?.trim()).toBe(
+      'Archived Snapshot Headline',
+    );
+    expect(target.textContent).toContain('Archived mirror snapshot HTML body.');
+
+    // Trigger Refresh full text -> 422 error alert renders Edit CSS selectors link
+    getTab('Full text').click();
+    await flushUi();
+    const refreshBtn = Array.from(
+      target.querySelectorAll<HTMLButtonElement>('article button'),
+    ).find((b) => b.textContent?.trim() === 'Refresh full text')!;
+    refreshBtn.click();
+    await flushUi();
+
+    const editSelectorLink = target.querySelector<HTMLAnchorElement>(
+      'a[href="/feeds/feed-77?settings=1#feed-css-selector-help"]',
+    );
+    expect(editSelectorLink).not.toBeNull();
+    expect(editSelectorLink?.textContent?.trim()).toBe('Edit CSS selectors');
+
+    // Shift+F navigates directly to parent feed
+    const gotoMock = globalThis.__readerPageTestMocks!.goto;
+    gotoMock.mockClear();
+    const { handled } = triggerShortcut('F', { shiftKey: true });
+    expect(handled).toBe(true);
+    await flushUi();
+    expect(gotoMock).toHaveBeenCalledWith('/feeds/feed-77');
   });
 });

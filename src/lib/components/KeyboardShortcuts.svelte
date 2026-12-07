@@ -108,6 +108,7 @@
       { key: 'v', description: 'Open original link in new tab' },
       { key: 'b', description: 'Open original link in background tab' },
       { key: 'c', description: 'Open discussion in new tab' },
+      { key: 'F', description: 'Open parent feed' },
       ...(!isEmbeddedReaderMode
         ? [
             {

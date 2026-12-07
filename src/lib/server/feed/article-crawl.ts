@@ -145,6 +145,10 @@ export type ArticleCrawlRow = {
   categories: string | null;
   summary: string | null;
   content: string | null;
+  feed_content?: string | null;
+  archive_content?: string | null;
+  archive_title?: string | null;
+  archive_url?: string | null;
   body_origin?: string | null;
   image_url: string | null;
   read: number | null;
@@ -176,6 +180,14 @@ const bodyOriginColumnCache = new WeakMap<
   object,
   { schemaVersion: number; supported: boolean }
 >();
+const feedContentColumnCache = new WeakMap<
+  object,
+  { schemaVersion: number; supported: boolean }
+>();
+const archiveColumnsCache = new WeakMap<
+  object,
+  { schemaVersion: number; supported: boolean }
+>();
 
 export function hasNonEmptyArticleBody(content: unknown): boolean {
   const raw = typeof content === 'string' ? content : '';
@@ -200,6 +212,38 @@ export function hasArticleBodyOriginColumn(db = getDb()): boolean {
   const columns = db.pragma('table_info(articles)') as Array<{ name?: string }>;
   const supported = columns.some((col) => col.name === 'body_origin');
   bodyOriginColumnCache.set(db, { schemaVersion, supported });
+  return supported;
+}
+
+export function hasArticleFeedContentColumn(db = getDb()): boolean {
+  const schemaVersion = Number(
+    db.pragma('schema_version', { simple: true }) ?? 0,
+  );
+  const cached = feedContentColumnCache.get(db);
+  if (cached && cached.schemaVersion === schemaVersion) {
+    return cached.supported;
+  }
+  const columns = db.pragma('table_info(articles)') as Array<{ name?: string }>;
+  const supported = columns.some((col) => col.name === 'feed_content');
+  feedContentColumnCache.set(db, { schemaVersion, supported });
+  return supported;
+}
+
+export function hasArticleArchiveColumns(db = getDb()): boolean {
+  const schemaVersion = Number(
+    db.pragma('schema_version', { simple: true }) ?? 0,
+  );
+  const cached = archiveColumnsCache.get(db);
+  if (cached && cached.schemaVersion === schemaVersion) {
+    return cached.supported;
+  }
+  const columns = db.pragma('table_info(articles)') as Array<{ name?: string }>;
+  const names = new Set(columns.map((col) => col.name));
+  const supported =
+    names.has('archive_content') &&
+    names.has('archive_title') &&
+    names.has('archive_url');
+  archiveColumnsCache.set(db, { schemaVersion, supported });
   return supported;
 }
 
@@ -393,11 +437,19 @@ export function getArticleCrawlRow(
   const bodyOriginExpr = hasArticleBodyOriginColumn(db)
     ? 'a.body_origin'
     : "'' AS body_origin";
+  const feedContentExpr = hasArticleFeedContentColumn(db)
+    ? 'a.feed_content'
+    : "'' AS feed_content";
+  const archiveExpr = hasArticleArchiveColumns(db)
+    ? 'a.archive_content, a.archive_title, a.archive_url'
+    : "'' AS archive_content, '' AS archive_title, '' AS archive_url";
   return db
     .prepare(
       `
         SELECT a.id, a.feed_id, a.url, a.external_url, a.title, a.author,
                a.categories, a.summary, a.content,
+               ${feedContentExpr},
+               ${archiveExpr},
                ${bodyOriginExpr},
                a.image_url, a.read, a.saved, a.hidden, a.rejected, a.thumbs_down,
                a.thumbs_up, a.cleared_at, a.jev_score,
@@ -876,7 +928,13 @@ export function updateArticleExtractedContent(
       : null;
   const titleSetClause =
     nextTitle !== null ? 'title = ?,\n                ' : '';
-  const bodyOriginSetClause = hasArticleBodyOriginColumn(db)
+  const hasBodyOrigin = hasArticleBodyOriginColumn(db);
+  const hasFeedContent = hasArticleFeedContentColumn(db);
+  const feedContentPreserveClause =
+    hasFeedContent && hasBodyOrigin
+      ? "feed_content = CASE WHEN COALESCE(feed_content, '') = '' AND COALESCE(body_origin, '') IN ('summary', 'full') THEN content ELSE feed_content END,\n                "
+      : '';
+  const bodyOriginSetClause = hasBodyOrigin
     ? "body_origin = 'crawled',\n                "
     : '';
   const whereClause = hasExpectedContent
@@ -896,7 +954,7 @@ export function updateArticleExtractedContent(
       options.clearJev
         ? `
             UPDATE articles
-            SET ${titleSetClause}content = ?,
+            SET ${titleSetClause}${feedContentPreserveClause}content = ?,
                 ${bodyOriginSetClause}image_url = COALESCE(NULLIF(image_url, ''), ?),
                 jev_score = NULL,
                 jev_processed_at = NULL,
@@ -906,7 +964,7 @@ export function updateArticleExtractedContent(
           `
         : `
             UPDATE articles
-            SET ${titleSetClause}content = ?,
+            SET ${titleSetClause}${feedContentPreserveClause}content = ?,
                 ${bodyOriginSetClause}image_url = COALESCE(NULLIF(image_url, ''), ?),
                 updated_at = ?
             ${whereClause}
@@ -963,6 +1021,52 @@ export function updateArticleExtractedContent(
   }
 
   return true;
+}
+
+export function updateArticleArchiveSnapshot(
+  articleId: string,
+  options: {
+    content: string;
+    title?: string | null;
+    archiveUrl?: string | null;
+    imageUrl?: string | null;
+    now?: number;
+  },
+  db = getDb(),
+): boolean {
+  if (!hasArticleArchiveColumns(db)) return false;
+  const commitNow = options.now ?? Date.now();
+  const nextArchiveTitle =
+    typeof options.title === 'string' && options.title.trim()
+      ? options.title.trim()
+      : '';
+  const nextArchiveUrl =
+    typeof options.archiveUrl === 'string' && options.archiveUrl.trim()
+      ? options.archiveUrl.trim()
+      : '';
+
+  const update = db
+    .prepare(
+      `
+        UPDATE articles
+        SET archive_content = ?,
+            archive_title = ?,
+            archive_url = ?,
+            image_url = COALESCE(NULLIF(image_url, ''), ?),
+            updated_at = ?
+        WHERE id = ?
+      `,
+    )
+    .run(
+      options.content,
+      nextArchiveTitle,
+      nextArchiveUrl,
+      options.imageUrl || null,
+      commitNow,
+      articleId,
+    );
+
+  return update.changes > 0;
 }
 
 function getStoredPlainTextLength(
@@ -1102,14 +1206,20 @@ export function applyArticleContentUpgrade(
           (selectorMatched &&
             (Boolean(options.force) ||
               (isManualOrArchiveSource ? plainTextChanged : hasCssSelector))));
+      const allowForcedManualShorterReplacement =
+        options.source === 'manual' &&
+        Boolean(options.force) &&
+        extractedPlainLength >= MIN_CSS_SELECTOR_TEXT_LENGTH &&
+        (plainTextChanged || htmlChanged || fresh.body_origin !== 'crawled');
       const allowForcedShorterReplacement =
-        (Boolean(options.force) ||
+        allowForcedManualShorterReplacement ||
+        ((Boolean(options.force) ||
           (isManualOrArchiveSource && hasCssSelector)) &&
-        extractedPlainLength > freshSummaryPlainLength &&
-        (isManualOrArchiveSource
-          ? extractedPlainLength >= MIN_CSS_SELECTOR_TEXT_LENGTH &&
-            plainTextChanged
-          : htmlChanged);
+          extractedPlainLength > freshSummaryPlainLength &&
+          (isManualOrArchiveSource
+            ? extractedPlainLength >= MIN_CSS_SELECTOR_TEXT_LENGTH &&
+              plainTextChanged
+            : htmlChanged));
       const textUpgraded =
         extractedPlainLength > previousLength ||
         allowArchivePaywallReplacement ||
