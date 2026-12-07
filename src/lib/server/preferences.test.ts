@@ -1,6 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
-import type { PreferenceMemoryDelta } from './preferences';
 
 describe('preference learning model', () => {
   let testDb: TestDbHandle;
@@ -16,7 +15,7 @@ describe('preference learning model', () => {
   it('learns negative obituary preference and can auto-hide future similar article', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const {
-      updatePreferenceMemoryFromInteraction,
+      updatePreferenceMemoryFromInteractions,
       applyPreferenceModelToArticle,
     } = await import('./preferences');
     const db = getDb();
@@ -56,9 +55,11 @@ describe('preference learning model', () => {
       now,
     );
 
-    updatePreferenceMemoryFromInteraction('a-train', 'hide');
-    updatePreferenceMemoryFromInteraction('a-train', 'thumbs_down');
-    updatePreferenceMemoryFromInteraction('a-train', 'hide');
+    updatePreferenceMemoryFromInteractions([
+      { articleId: 'a-train', type: 'hide' },
+      { articleId: 'a-train', type: 'thumbs_down' },
+      { articleId: 'a-train', type: 'hide' },
+    ]);
 
     applyPreferenceModelToArticle('a-future');
 
@@ -136,7 +137,7 @@ describe('preference learning model', () => {
   it('matches phrases in different orders', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const {
-      updatePreferenceMemoryFromInteraction,
+      updatePreferenceMemoryFromInteractions,
       getPreferenceStateForArticle,
     } = await import('./preferences');
     const db = getDb();
@@ -172,7 +173,9 @@ describe('preference learning model', () => {
       now,
     );
 
-    updatePreferenceMemoryFromInteraction('a-phrase-1', 'thumbs_up');
+    updatePreferenceMemoryFromInteractions([
+      { articleId: 'a-phrase-1', type: 'thumbs_up' },
+    ]);
 
     const state = getPreferenceStateForArticle('a-phrase-2');
     expect(state.adjustment).toBeGreaterThan(0);
@@ -181,7 +184,7 @@ describe('preference learning model', () => {
   it('learns neutral signal and author preferences from article feedback', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const {
-      updatePreferenceMemoryFromInteraction,
+      updatePreferenceMemoryFromInteractions,
       getPreferenceStateForArticle,
       applyPreferenceModelToArticle,
     } = await import('./preferences');
@@ -236,7 +239,9 @@ describe('preference learning model', () => {
     insertMetadata('a-signal-1');
     insertMetadata('a-signal-2');
 
-    updatePreferenceMemoryFromInteraction('a-signal-1', 'thumbs_down');
+    updatePreferenceMemoryFromInteractions([
+      { articleId: 'a-signal-1', type: 'thumbs_down' },
+    ]);
 
     const rows = db
       .prepare(
@@ -372,7 +377,7 @@ describe('preference learning model', () => {
   it('uses peak decayed negative evidence, gates broad/quality features, normalizes symbols/authors, and reconciles auto-hides', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const {
-      updatePreferenceMemoryFromInteraction,
+      updatePreferenceMemoryFromInteractions,
       getPreferenceStateForArticle,
       applyPreferenceModelToArticle,
       reconcileAutoHiddenArticles,
@@ -445,7 +450,9 @@ describe('preference learning model', () => {
       signals: ['primary_source', 'concrete_update'],
     });
 
-    updatePreferenceMemoryFromInteraction('norm-1', 'thumbs_down');
+    updatePreferenceMemoryFromInteractions([
+      { articleId: 'norm-1', type: 'thumbs_down' },
+    ]);
 
     const memRows = db
       .prepare('SELECT type, label, polarity FROM user_preference_memory')
@@ -473,8 +480,10 @@ describe('preference learning model', () => {
     expect(negLabels).not.toContain('signal:primary_source');
 
     // Positive vote must not reward negative quality signals or store news/other
-    updatePreferenceMemoryFromInteraction('norm-1', 'thumbs_up');
-    updatePreferenceMemoryFromInteraction('norm-2', 'thumbs_up');
+    updatePreferenceMemoryFromInteractions([
+      { articleId: 'norm-1', type: 'thumbs_up' },
+      { articleId: 'norm-2', type: 'thumbs_up' },
+    ]);
     const allLabels = new Set(
       (
         db.prepare('SELECT label FROM user_preference_memory').all() as Array<{
@@ -673,9 +682,9 @@ describe('preference learning model', () => {
   it('retains active preference rows on partial reversals after multiple boosts', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const {
-      updatePreferenceMemoryFromInteraction,
-      reversePreferenceMemoryDeltas,
-      getDecayedStrength,
+      updatePreferenceMemoryFromInteractions,
+      reversePreferenceMemoryDeltasBatch,
+      getDecayMultiplier,
     } = await import('./preferences');
     const db = getDb();
     db.prepare('DELETE FROM user_preference_memory').run();
@@ -701,15 +710,16 @@ describe('preference learning model', () => {
       );
     }
 
-    const deltas1: PreferenceMemoryDelta[] = [];
-    const deltas2: PreferenceMemoryDelta[] = [];
-    const deltas3: PreferenceMemoryDelta[] = [];
-    updatePreferenceMemoryFromInteraction('clamp-1', 'boost', deltas1);
-    updatePreferenceMemoryFromInteraction('clamp-2', 'boost', deltas2);
-    updatePreferenceMemoryFromInteraction('clamp-3', 'boost', deltas3);
+    const { deltasByItem } = updatePreferenceMemoryFromInteractions([
+      { articleId: 'clamp-1', type: 'boost' },
+      { articleId: 'clamp-2', type: 'boost' },
+      { articleId: 'clamp-3', type: 'boost' },
+    ]);
 
-    reversePreferenceMemoryDeltas(deltas1, now);
-    reversePreferenceMemoryDeltas(deltas2, now);
+    reversePreferenceMemoryDeltasBatch([
+      { deltas: deltasByItem[0], timestamp: now },
+      { deltas: deltasByItem[1], timestamp: now },
+    ]);
 
     const remaining = db
       .prepare(
@@ -722,7 +732,7 @@ describe('preference learning model', () => {
     expect(remaining).toBeDefined();
     expect(remaining!.evidence_count).toBe(1);
     expect(
-      getDecayedStrength(remaining!.strength, remaining!.last_reinforced),
+      remaining!.strength * getDecayMultiplier(remaining!.last_reinforced),
     ).toBeCloseTo(0.45 * 1.1, 3);
   });
 
@@ -758,7 +768,7 @@ describe('preference learning model', () => {
       getPreferenceFeatureKeysForArticles,
       parseAuthors,
       updateHeuristicScores,
-      updatePreferenceMemoryFromInteraction,
+      updatePreferenceMemoryFromInteractions,
     } = await import('./preferences');
     const { POST } = await import('../../routes/api/feeds/+server');
 
@@ -782,7 +792,9 @@ describe('preference learning model', () => {
       now,
       now,
     );
-    updatePreferenceMemoryFromInteraction('redos-seed', 'boost');
+    updatePreferenceMemoryFromInteractions([
+      { articleId: 'redos-seed', type: 'boost' },
+    ]);
 
     const buildParenAuthor = (pairs: number) =>
       `Alice Example, ${'(@'.repeat(pairs)}`;
@@ -935,7 +947,7 @@ describe('preference learning model', () => {
       isArticleExemptFromAutoHide,
       reconcileAutoHiddenArticles,
       reconcileAutoHiddenArticlesWithDetails,
-      updatePreferenceMemoryFromInteraction,
+      updatePreferenceMemoryFromInteractions,
     } = await import('./preferences');
     const db = getDb();
     db.prepare('DELETE FROM user_preference_memory').run();
@@ -978,9 +990,11 @@ describe('preference learning model', () => {
     seed('train-1');
     seed('train-2');
     seed('train-3');
-    updatePreferenceMemoryFromInteraction('train-1', 'thumbs_down');
-    updatePreferenceMemoryFromInteraction('train-2', 'thumbs_down');
-    updatePreferenceMemoryFromInteraction('train-3', 'thumbs_down');
+    updatePreferenceMemoryFromInteractions([
+      { articleId: 'train-1', type: 'thumbs_down' },
+      { articleId: 'train-2', type: 'thumbs_down' },
+      { articleId: 'train-3', type: 'thumbs_down' },
+    ]);
 
     seed('unread-target');
     seed('read-exempt', { read: 1 });
@@ -1100,8 +1114,8 @@ describe('preference learning model', () => {
   it('decays eight boosts to 50% at 45 days and 25% at 90 days, and increments gently on a subsequent read', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const {
-      updatePreferenceMemoryFromInteraction,
-      getDecayedStrength,
+      updatePreferenceMemoryFromInteractions,
+      getDecayMultiplier,
       resolveNetPreferences,
     } = await import('./preferences');
     const db = getDb();
@@ -1141,9 +1155,12 @@ describe('preference learning model', () => {
         ).run(`meta-${id}`, id, JSON.stringify(['AI']), baseNow, baseNow);
       }
 
-      for (let i = 1; i <= 8; i++) {
-        updatePreferenceMemoryFromInteraction(`ai-decay-${i}`, 'boost');
-      }
+      updatePreferenceMemoryFromInteractions(
+        Array.from({ length: 8 }, (_, idx) => ({
+          articleId: `ai-decay-${idx + 1}`,
+          type: 'boost' as const,
+        })),
+      );
 
       const afterBoosts = db
         .prepare(
@@ -1164,19 +1181,21 @@ describe('preference learning model', () => {
 
       vi.setSystemTime(baseNow + 45 * dayMs);
       expect(
-        getDecayedStrength(afterBoosts.strength, afterBoosts.last_reinforced),
+        afterBoosts.strength * getDecayMultiplier(afterBoosts.last_reinforced),
       ).toBeCloseTo(0.5, 5);
 
       vi.setSystemTime(baseNow + 90 * dayMs);
       expect(
-        getDecayedStrength(afterBoosts.strength, afterBoosts.last_reinforced),
+        afterBoosts.strength * getDecayMultiplier(afterBoosts.last_reinforced),
       ).toBeCloseTo(0.25, 5);
       expect(resolveNetPreferences([afterBoosts])[0]?.strength).toBeCloseTo(
         0.25,
         5,
       );
 
-      updatePreferenceMemoryFromInteraction('ai-decay-9', 'read');
+      updatePreferenceMemoryFromInteractions([
+        { articleId: 'ai-decay-9', type: 'read' },
+      ]);
       const afterRead = db
         .prepare(
           "SELECT id, type, label, polarity, strength, raw_mass, evidence_count, last_reinforced FROM user_preference_memory WHERE label = 'topic:ai' AND polarity = 'positive'",
@@ -1195,7 +1214,7 @@ describe('preference learning model', () => {
       expect(afterRead.strength).toBeCloseTo(0.25 + 0.01 * 1.5, 5);
       expect(afterRead.strength).toBeLessThan(0.3);
       expect(
-        getDecayedStrength(afterRead.strength, afterRead.last_reinforced),
+        afterRead.strength * getDecayMultiplier(afterRead.last_reinforced),
       ).toBeCloseTo(0.265, 5);
       expect(resolveNetPreferences([afterRead])[0]?.strength).toBeCloseTo(
         0.265,
@@ -1209,10 +1228,10 @@ describe('preference learning model', () => {
   it('retains positive AI score adjustment after eight boosts and three rejects, and preserves decayed strength on partial undo', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const {
-      updatePreferenceMemoryFromInteraction,
-      reversePreferenceMemoryDeltas,
+      updatePreferenceMemoryFromInteractions,
+      reversePreferenceMemoryDeltasBatch,
       getPreferenceStateForArticle,
-      getDecayedStrength,
+      getDecayMultiplier,
     } = await import('./preferences');
     const db = getDb();
     db.prepare('DELETE FROM user_preference_memory').run();
@@ -1242,12 +1261,16 @@ describe('preference learning model', () => {
       ).run(`meta-${id}`, id, JSON.stringify(['AI']), now, now);
     }
 
-    for (let i = 1; i <= 8; i++) {
-      updatePreferenceMemoryFromInteraction(`asym-ai-${i}`, 'boost');
-    }
-    for (let i = 9; i <= 11; i++) {
-      updatePreferenceMemoryFromInteraction(`asym-ai-${i}`, 'thumbs_down');
-    }
+    updatePreferenceMemoryFromInteractions([
+      ...Array.from({ length: 8 }, (_, idx) => ({
+        articleId: `asym-ai-${idx + 1}`,
+        type: 'boost' as const,
+      })),
+      ...Array.from({ length: 3 }, (_, idx) => ({
+        articleId: `asym-ai-${idx + 9}`,
+        type: 'thumbs_down' as const,
+      })),
+    ]);
 
     const prefState = getPreferenceStateForArticle('asym-ai-12');
     expect(prefState.adjustment).toBeGreaterThan(0);
@@ -1258,16 +1281,17 @@ describe('preference learning model', () => {
     vi.useFakeTimers();
     try {
       vi.setSystemTime(now);
-      const d1: PreferenceMemoryDelta[] = [];
-      const d2: PreferenceMemoryDelta[] = [];
-      const d3: PreferenceMemoryDelta[] = [];
-      updatePreferenceMemoryFromInteraction('asym-ai-1', 'boost', d1);
-      updatePreferenceMemoryFromInteraction('asym-ai-2', 'boost', d2);
-      updatePreferenceMemoryFromInteraction('asym-ai-3', 'boost', d3);
+      const { deltasByItem } = updatePreferenceMemoryFromInteractions([
+        { articleId: 'asym-ai-1', type: 'boost' },
+        { articleId: 'asym-ai-2', type: 'boost' },
+        { articleId: 'asym-ai-3', type: 'boost' },
+      ]);
 
       vi.setSystemTime(now + 45 * dayMs);
-      reversePreferenceMemoryDeltas(d1, now);
-      reversePreferenceMemoryDeltas(d2, now);
+      reversePreferenceMemoryDeltasBatch([
+        { deltas: deltasByItem[0], timestamp: now },
+        { deltas: deltasByItem[1], timestamp: now },
+      ]);
 
       const remaining = db
         .prepare(
@@ -1281,7 +1305,7 @@ describe('preference learning model', () => {
       };
       expect(remaining.evidence_count).toBe(1);
       expect(
-        getDecayedStrength(remaining.strength, remaining.last_reinforced),
+        remaining.strength * getDecayMultiplier(remaining.last_reinforced),
       ).toBeCloseTo(0.45 * 1.5 * 0.5, 4);
     } finally {
       vi.useRealTimers();
@@ -1294,7 +1318,7 @@ describe('preference learning model', () => {
       updatePreferenceMemoryFromInteractions,
       reversePreferenceMemoryDeltasBatch,
       updateHeuristicScores,
-      getDecayedStrength,
+      getDecayMultiplier,
     } = await import('./preferences');
     const db = getDb();
     db.prepare('DELETE FROM user_preference_memory').run();
@@ -1383,7 +1407,7 @@ describe('preference learning model', () => {
       };
       expect(afterUndo.evidence_count).toBe(1);
       expect(
-        getDecayedStrength(afterUndo.strength, afterUndo.last_reinforced),
+        afterUndo.strength * getDecayMultiplier(afterUndo.last_reinforced),
       ).toBeCloseTo(0.45 * 1.5 * 0.5, 4);
 
       vi.setSystemTime(baseNow + 90 * dayMs);
@@ -1410,7 +1434,7 @@ describe('preference learning model', () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const {
       applyPreferenceModelToArticles,
-      updatePreferenceMemoryFromInteraction,
+      updatePreferenceMemoryFromInteractions,
     } = await import('./preferences');
     const db = getDb();
     const now = Date.now();
@@ -1443,9 +1467,12 @@ describe('preference learning model', () => {
       now,
       now,
     );
-    for (let i = 0; i < 4; i += 1) {
-      updatePreferenceMemoryFromInteraction('bp-train', 'thumbs_down');
-    }
+    updatePreferenceMemoryFromInteractions(
+      Array.from({ length: 4 }, () => ({
+        articleId: 'bp-train',
+        type: 'thumbs_down' as const,
+      })),
+    );
 
     insArt.run(
       'bp-unread',

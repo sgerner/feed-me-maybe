@@ -1800,12 +1800,13 @@ describe('cross-entrypoint reversal and idempotent replay', () => {
     }
   });
 
-  it('scopes hide_on_open to operation_id, clears open-hide markers on Undo (leaving hasActiveHide false), and reconciles unread open-hidden stories across all streams', async () => {
+  it('scopes hide_on_open to operation_id, clears open-hide markers on Undo (leaving active hides empty), and reconciles unread open-hidden stories across all streams', async () => {
     const { vi } = await import('vitest');
     const { applyArticleState, listRecoveryArticles, undoArticleState } =
       await import('#lib/server/article-state.ts');
     const { applySettingsMutation } = await import('#lib/server/settings.ts');
-    const { hasActiveHide } = await import('#lib/server/preferences.ts');
+    const { getActivelyHiddenArticleIds } =
+      await import('#lib/server/preferences.ts');
     const { getFeedArticles } = await import('#lib/server/feed/articles.ts');
     const { load: loadHome } = await import('../../routes/+page.server');
     const { load: loadInbox } = await import('../../routes/inbox/+page.server');
@@ -1878,9 +1879,11 @@ describe('cross-entrypoint reversal and idempotent replay', () => {
         auto: true,
         reason: 'hide_on_open',
       });
-      expect(hasActiveHide('ou-target')).toBe(true);
+      expect(getActivelyHiddenArticleIds(['ou-target']).has('ou-target')).toBe(
+        true,
+      );
 
-      // Undoing open clears read=0, hidden=0, marks hide_on_open undone, and leaves hasActiveHide false
+      // Undoing open clears read=0, hidden=0, marks hide_on_open undone, and clears active hide state
       vi.setSystemTime(now + 1000);
       undoArticleState(openOp.operationId);
       expect(
@@ -1888,7 +1891,9 @@ describe('cross-entrypoint reversal and idempotent replay', () => {
           .prepare('SELECT read, hidden FROM articles WHERE id = ?')
           .get('ou-target'),
       ).toEqual({ read: 0, hidden: 0 });
-      expect(hasActiveHide('ou-target')).toBe(false);
+      expect(getActivelyHiddenArticleIds(['ou-target']).has('ou-target')).toBe(
+        false,
+      );
 
       // 2. Also verify legacy unscoped hide_on_open row is marked undone when undo restores read=0
       vi.setSystemTime(now + 1500);
@@ -1903,7 +1908,11 @@ describe('cross-entrypoint reversal and idempotent replay', () => {
       ).run();
       vi.setSystemTime(now + 2000);
       undoArticleState(legacyOpenOp.operationId);
-      expect(hasActiveHide('ou-legacy-target')).toBe(false);
+      expect(
+        getActivelyHiddenArticleIds(['ou-legacy-target']).has(
+          'ou-legacy-target',
+        ),
+      ).toBe(false);
 
       // Seed a pre-existing stranded hide_on_open row on unread ou-stranded-unread
       db.prepare(
@@ -1957,15 +1966,17 @@ describe('cross-entrypoint reversal and idempotent replay', () => {
         applySettingsMutation(`delete_pref_${spamPref.id}`, 'true').success,
       ).toBe(true);
 
-      for (const id of [
+      const restoredIds = [
         'ou-target',
         'ou-legacy-target',
         'ou-stranded-unread',
-      ]) {
+      ];
+      const activeHiddenAfterDelete = getActivelyHiddenArticleIds(restoredIds);
+      for (const id of restoredIds) {
         expect(
           db.prepare('SELECT read, hidden FROM articles WHERE id = ?').get(id),
         ).toEqual({ read: 0, hidden: 0 });
-        expect(hasActiveHide(id)).toBe(false);
+        expect(activeHiddenAfterDelete.has(id)).toBe(false);
       }
 
       const homeAfterDelete = (await loadHome({
