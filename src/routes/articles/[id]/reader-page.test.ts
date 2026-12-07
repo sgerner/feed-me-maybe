@@ -14,6 +14,7 @@ import {
   expect,
   it,
   vi,
+  type Mock,
 } from 'vitest';
 import {
   READER_SPEECH_DESCRIPTION_ID,
@@ -22,10 +23,10 @@ import {
 import { hasExactVisibleLabelPrefix } from '#lib/utils/toggle-button.ts';
 
 type ReaderPageTestMocks = {
-  beforeNavigate: ReturnType<typeof vi.fn>;
-  goto: ReturnType<typeof vi.fn>;
-  invalidate: ReturnType<typeof vi.fn>;
-  refreshAll: ReturnType<typeof vi.fn>;
+  beforeNavigate: Mock<(...args: any[]) => any>;
+  goto: Mock<(...args: any[]) => any>;
+  invalidate: Mock<(...args: any[]) => any>;
+  refreshAll: Mock<(...args: any[]) => any>;
   page: {
     url: URL;
     data: Record<string, unknown>;
@@ -464,7 +465,7 @@ function installReaderDom(options?: {
   > & {
     scrollHeight: number;
     clientHeight: number;
-    scrollTo: ReturnType<typeof vi.fn>;
+    scrollTo: Mock<(...args: any[]) => any>;
   };
 
   const mainEl = document.getElementById(
@@ -747,6 +748,8 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
     content?: string;
     summary?: string | null;
     title?: string;
+    pageUrl?: string;
+    pageDataOverrides?: Record<string, unknown>;
     articleOverrides?: Record<string, unknown>;
     withMain?: boolean;
     prefersReducedMotion?: boolean;
@@ -785,7 +788,7 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
       invalidate: vi.fn().mockResolvedValue(undefined),
       refreshAll: vi.fn().mockResolvedValue(undefined),
       page: {
-        url: new URL('http://localhost/articles/art-1'),
+        url: new URL(options?.pageUrl ?? 'http://localhost/articles/art-1'),
         data: {
           userId: 'admin',
           sessionId: 'test-session',
@@ -844,6 +847,7 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
         previous: 'art-0',
         next: 'art-2',
       },
+      ...(options?.pageDataOverrides ?? {}),
     });
 
     const context = new Map<unknown, unknown>([
@@ -2425,6 +2429,267 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
     statusStrip.remove();
   });
 
+  it('posts mode: "archive" on Fetch archived text / Refresh archived snapshot and dismisses Blocked frame recovery in proxy mode', async () => {
+    const contentRequests: Array<{ url: string; body: unknown }> = [];
+    let callIndex = 0;
+
+    const archiveMount = await mountReaderPage({
+      pageUrl: 'http://localhost/articles/art-1?mode=archive',
+      pageDataOverrides: {
+        effectiveMode: 'archive',
+        archiveFailed: true,
+      },
+      summary: 'Multi-block teaser summary.',
+      content:
+        '<p>Multi-block teaser summary.</p><p>Subscribe to read the complete story on our site.</p>',
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        if (url.endsWith('/api/articles/art-1/content')) {
+          callIndex += 1;
+          contentRequests.push({
+            url,
+            body: init?.body ? JSON.parse(String(init.body)) : null,
+          });
+          if (callIndex === 1) {
+            return Response.json({
+              content:
+                '<p>Complete archived snapshot text retrieved on demand from archive mirror.</p>',
+              archiveUrl:
+                'https://archive.is/20260801/https://example.com/posts/art-1',
+            });
+          }
+          return Response.json({
+            content:
+              '<p>Refreshed archived snapshot text retrieved on force refresh.</p>',
+            archiveUrl:
+              'https://web.archive.org/web/20260802/https://example.com/posts/art-1',
+          });
+        }
+        return Response.json({ ok: true });
+      },
+    });
+
+    expect(
+      (archiveMount.target.textContent ?? '').replace(/\s+/g, ' '),
+    ).toContain(
+      'Archived snapshot was unavailable or shorter than stored text; showing saved feed content instead.',
+    );
+
+    const fetchArchiveBtn = Array.from(
+      archiveMount.target.querySelectorAll<HTMLButtonElement>('article button'),
+    ).find((b) => b.textContent?.trim() === 'Fetch archived text')!;
+    expect(fetchArchiveBtn).toBeDefined();
+
+    fetchArchiveBtn.click();
+    await archiveMount.flushUi();
+
+    expect(contentRequests).toEqual([
+      {
+        url: '/api/articles/art-1/content',
+        body: { mode: 'archive' },
+      },
+    ]);
+    expect(archiveMount.target.textContent).toContain(
+      'Complete archived snapshot text retrieved on demand from archive mirror.',
+    );
+    expect(
+      (archiveMount.target.textContent ?? '').replace(/\s+/g, ' '),
+    ).not.toContain(
+      'Archived snapshot was unavailable or shorter than stored text',
+    );
+    expect(fetchArchiveBtn.textContent?.trim()).toBe('Archived text loaded');
+    expect(fetchArchiveBtn.getAttribute('aria-disabled')).toBe('true');
+
+    const originalLink = archiveMount.target.querySelector(
+      '#reader-more-actions a[aria-label="Source (archived)"]',
+    );
+    expect(originalLink?.getAttribute('href')).toBe(
+      'https://archive.is/20260801/https://example.com/posts/art-1',
+    );
+
+    const refreshArchiveBtn = Array.from(
+      archiveMount.target.querySelectorAll<HTMLButtonElement>('article button'),
+    ).find((b) => b.textContent?.trim() === 'Refresh archived snapshot')!;
+    expect(refreshArchiveBtn).toBeDefined();
+
+    refreshArchiveBtn.click();
+    await archiveMount.flushUi();
+
+    expect(contentRequests).toEqual([
+      {
+        url: '/api/articles/art-1/content',
+        body: { mode: 'archive' },
+      },
+      {
+        url: '/api/articles/art-1/content',
+        body: { force: true, mode: 'archive' },
+      },
+    ]);
+    expect(archiveMount.target.textContent).toContain(
+      'Refreshed archived snapshot text retrieved on force refresh.',
+    );
+    expect(originalLink?.getAttribute('href')).toBe(
+      'https://web.archive.org/web/20260802/https://example.com/posts/art-1',
+    );
+
+    // Shortcut 'd' also triggers forced archive snapshot refresh
+    const { handled } = archiveMount.triggerShortcut('d');
+    expect(handled).toBe(true);
+    await archiveMount.flushUi();
+    expect(contentRequests).toHaveLength(3);
+    expect(contentRequests[2]).toEqual({
+      url: '/api/articles/art-1/content',
+      body: { force: true, mode: 'archive' },
+    });
+  });
+
+  it('renders and dismisses Blocked frame recovery in proxy mode', async () => {
+    const proxyMount = await mountReaderPage({
+      pageUrl: 'http://localhost/articles/art-1?mode=proxy',
+      pageDataOverrides: {
+        effectiveMode: 'proxy',
+      },
+    });
+
+    const proxyRecovery = proxyMount.target.querySelector(
+      '[role="region"][aria-label="Blocked frame recovery"]',
+    );
+    expect(proxyRecovery).not.toBeNull();
+    const dismissBtn = proxyRecovery?.querySelector(
+      'button[aria-label="Dismiss frame notice"]',
+    ) as HTMLButtonElement;
+    expect(dismissBtn).not.toBeNull();
+    dismissBtn.click();
+    await proxyMount.flushUi();
+    expect(
+      proxyMount.target.querySelector(
+        '[role="region"][aria-label="Blocked frame recovery"]',
+      ),
+    ).toBeNull();
+  });
+
+  it('renders dismissible Resume reading banner when server checkpoint exceeds local progress, scrolls without preference mutations, persists checkpoints, and auto-marks saved bookmarks read at 95% scroll', async () => {
+    const fetchCalls: Array<{ url: string; body: unknown }> = [];
+    const mounted = await mountReaderPage({
+      prefersReducedMotion: true,
+      articleOverrides: {
+        id: 'art-saved-cp',
+        saved: true,
+        read: false,
+      },
+      storedReadingProgress: {
+        'art-saved-cp': {
+          ratio: 0.1,
+          scrollTop: 80,
+          updatedAt: 1_700_000_000_000,
+        },
+      },
+      pageDataOverrides: {
+        markedReadOnOpen: false,
+        readingCheckpoint: {
+          ratio: 0.55,
+          headingId: 'deep-dive',
+          headingText: 'Deep Dive',
+          updatedAt: 1_700_000_050_000,
+        },
+      },
+      fetchImpl: async (input, init) => {
+        const url = typeof input === 'string' ? input : String(input);
+        const body =
+          typeof init?.body === 'string' ? JSON.parse(init.body) : null;
+        fetchCalls.push({ url, body });
+        if (url === '/api/article-state') {
+          return Response.json({
+            updatedCount: 1,
+            after: {
+              read: true,
+              saved: true,
+              hidden: false,
+              thumbsUp: false,
+              boosted: false,
+              thumbsDown: false,
+            },
+          });
+        }
+        return Response.json({ success: true });
+      },
+    });
+
+    const { target, mainEl, Event, flushUi, getToasts } = mounted;
+    expect(mainEl).not.toBeNull();
+    mainEl!.scrollHeight = 1400;
+    mainEl!.clientHeight = 400; // maxScroll = 1000
+    await flushUi();
+    await new Promise((r) => setTimeout(r, 15));
+    await flushUi();
+
+    assertAllVisibleLabelsMatchAccessibleNames(target);
+
+    // 1. Saved bookmark starts unread and renders inline Resume reading banner
+    const readToggleBtn = target.querySelector(
+      'button[aria-label="Read article"]',
+    ) as HTMLButtonElement;
+    expect(readToggleBtn?.getAttribute('aria-pressed')).toBe('false');
+
+    const banner = target.querySelector('[data-reading-checkpoint-banner]');
+    expect(banner).not.toBeNull();
+    expect(banner?.textContent).toContain('Resume reading');
+    expect(banner?.textContent).toContain('Deep Dive');
+    expect(banner?.textContent).toContain('55%');
+
+    const deepDiveHeading = target.querySelector(
+      '#user-content-deep-dive',
+    ) as HTMLElement;
+    expect(deepDiveHeading).not.toBeNull();
+    attachRect(mainEl!, { top: 0, height: 400 });
+    attachRect(deepDiveHeading, {
+      top: 590 - mainEl!.scrollTop,
+      height: 32,
+    });
+
+    // 2. Clicking Resume scrolls to #user-content-deep-dive, updates local progress, clears banner, and issues zero preference mutations
+    const resumeBtn = target.querySelector(
+      'button[data-resume-reading]',
+    ) as HTMLButtonElement;
+    expect(resumeBtn).not.toBeNull();
+    resumeBtn.click();
+    await flushUi();
+
+    expect(target.querySelector('[data-reading-checkpoint-banner]')).toBeNull();
+    expect(mainEl!.scrollTop).toBeGreaterThan(400);
+    expect(fetchCalls).toHaveLength(0);
+
+    // 3. Scrolling past 95% debounces reading_checkpoint persistence and silently marks saved bookmark as read
+    await new Promise((r) => setTimeout(r, 90)); // let auto programmatic scroll flag expire
+    mainEl!.scrollTop = 960; // 96% of maxScroll (1000)
+    mainEl!.dispatchEvent(new Event('scroll'));
+    await new Promise((r) => setTimeout(r, 30));
+    await flushUi();
+
+    const stateCall = fetchCalls.find((c) => c.url === '/api/article-state');
+    expect(stateCall).toBeDefined();
+    expect(stateCall?.body).toMatchObject({
+      articleId: 'art-saved-cp',
+      action: 'read',
+    });
+    expect(readToggleBtn?.getAttribute('aria-pressed')).toBe('true');
+    expect(getToasts()).toHaveLength(0);
+
+    // Wait for 1s checkpoint debounce to flush POST /api/interactions
+    await new Promise((r) => setTimeout(r, 1_050));
+    const checkpointCall = fetchCalls.find(
+      (c) =>
+        c.url === '/api/interactions' &&
+        (c.body as { type?: string } | null)?.type === 'reading_checkpoint',
+    );
+    expect(checkpointCall).toBeDefined();
+    expect(checkpointCall?.body).toMatchObject({
+      articleId: 'art-saved-cp',
+      type: 'reading_checkpoint',
+      ratio: 0.96,
+    });
+  });
+
   it('syncs loaded DOM image.currentSrc to fallbackSrc and falls back on lightbox stage and thumbnail onerror without retry loops', async () => {
     const { target, Event, dispatchPrimaryClick, flushUi } =
       await mountReaderPage({
@@ -2677,5 +2942,356 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
     await flushUi();
     expect(viewer.textContent).toContain('1 / 2');
     expect(stageImg().getAttribute('alt')).toBe('Slide One');
+  });
+
+  it('preserves saved progress on pure programmatic jumps, resumes saving on manual detour scrolls, and persists restored positions on return', async () => {
+    const {
+      target,
+      Event,
+      mainEl,
+      localStorage,
+      dispatchPrimaryClick,
+      flushUi,
+    } = await mountReaderPage({
+      content: [
+        '<h2 id="intro">Introduction</h2>',
+        '<p>Lead copy with <a id="jump-deep" href="#deep-dive">Jump to Deep Dive</a>.</p>',
+        '<h2 id="deep-dive">Deep Dive</h2>',
+        '<p>Extended section body below the jump target.</p>',
+      ].join(''),
+    });
+
+    const beforeNavCallbacks = globalThis.__readerPageTestMocks!.beforeNavigate
+      .mock.calls as Array<[() => void]>;
+    const flushViaBeforeNavigate = () => {
+      for (const [cb] of beforeNavCallbacks) {
+        cb();
+      }
+    };
+    const readPersistedScrollTop = () => {
+      const raw = localStorage.getItem('feed-me-maybe:reading-progress');
+      if (!raw) return undefined;
+      const parsed = JSON.parse(raw) as Record<
+        string,
+        { scrollTop: number; ratio: number }
+      >;
+      return parsed['art-1']?.scrollTop;
+    };
+
+    const dispatchScrollFrame = async (nextScrollTop: number) => {
+      mainEl!.scrollTop = nextScrollTop;
+      mainEl!.dispatchEvent(new Event('scroll'));
+      await new Promise((r) => setTimeout(r, 5));
+      await flushUi();
+    };
+
+    mainEl!.scrollHeight = 3200;
+    mainEl!.clientHeight = 800; // maxScroll = 2400
+    attachRect(mainEl!, { top: 0, height: 800, bottom: 800 });
+
+    const proseEl = target.querySelector('.prose') as HTMLElement;
+    proseEl.getBoundingClientRect = () =>
+      ({
+        top: 160 - mainEl!.scrollTop,
+        bottom: 2960 - mainEl!.scrollTop,
+        left: 0,
+        right: 680,
+        width: 680,
+        height: 2800,
+        x: 0,
+        y: 160 - mainEl!.scrollTop,
+        toJSON: () => ({}),
+      }) as DOMRect;
+
+    // 1. Reader manually scrolls to 650px -> saved progress records 650
+    await dispatchScrollFrame(650);
+    flushViaBeforeNavigate();
+    expect(readPersistedScrollTop()).toBe(650);
+
+    // 2. Reader clicks #deep-dive -> jumps programmatically to 1800px (650 + 1190 - 40 = 1800).
+    //    Settling at the 1800px landing spot without manual follow-up scrolling preserves 650px!
+    const deepHeading = target.querySelector(
+      '#user-content-deep-dive',
+    ) as HTMLElement;
+    attachRect(deepHeading, { top: 1190, height: 40, bottom: 1230 });
+    const jumpLink = target.querySelector(
+      '#user-content-jump-deep',
+    ) as HTMLAnchorElement;
+
+    dispatchPrimaryClick(jumpLink);
+    await flushUi();
+    expect(mainEl!.scrollTop).toBe(1800);
+    expect(target.querySelector('[data-reader-return-pill]')).not.toBeNull();
+
+    await dispatchScrollFrame(1800);
+    flushViaBeforeNavigate();
+    expect(readPersistedScrollTop()).toBe(650);
+
+    // 3. Reader manually scrolls further down to 2050px while return pill stays available ->
+    //    saved progress resumes updating to 2050px (and stays resumed even if scrolling back through 1800px).
+    await dispatchScrollFrame(2050);
+    flushViaBeforeNavigate();
+    expect(target.querySelector('[data-reader-return-pill]')).not.toBeNull();
+    expect(readPersistedScrollTop()).toBe(2050);
+
+    await dispatchScrollFrame(1800);
+    flushViaBeforeNavigate();
+    expect(readPersistedScrollTop()).toBe(1800);
+
+    // 4. Clicking Back to reading restores 650px and persists the restored 650px position
+    const backBtn = target.querySelector(
+      '[data-reader-return-pill] .reader-return-pill-action',
+    ) as HTMLButtonElement;
+    backBtn.click();
+    await flushUi();
+    flushViaBeforeNavigate();
+
+    expect(mainEl!.scrollTop).toBe(650);
+    expect(target.querySelector('[data-reader-return-pill]')).toBeNull();
+    expect(readPersistedScrollTop()).toBe(650);
+  });
+
+  it('makes [ outline shortcut symmetric for focus and detour return, collapses detour-opened outline on return, and clears [data-reader-return-pill] during TTS', async () => {
+    const {
+      target,
+      document,
+      Event,
+      mainEl,
+      focusCalls,
+      focusMainContent,
+      dispatchPrimaryClick,
+      triggerShortcut,
+      flushUi,
+    } = await mountReaderPage({
+      content: [
+        '<h2 id="intro">Introduction</h2>',
+        '<p>Opening paragraph with <a id="inline-ref" href="#architecture">inline link</a>.</p>',
+        '<h2 id="architecture">Architecture</h2>',
+        '<p id="spoken-near-pill">Paragraph spoken near the floating return pill.</p>',
+        '<h2 id="benchmarks">Benchmarks</h2>',
+        '<p>Closing benchmark paragraph.</p>',
+      ].join(''),
+    });
+
+    mainEl!.scrollHeight = 3600;
+    mainEl!.clientHeight = 800;
+    attachRect(mainEl!, { top: 0, height: 800, bottom: 800 });
+
+    const outlineNav = target.querySelector(
+      'nav[aria-label="Table of contents"]',
+    ) as HTMLElement;
+    const outlineToggleBtn = outlineNav.querySelector(
+      'button[aria-controls="reader-outline-list"]',
+    ) as HTMLButtonElement;
+    const proseEl = target.querySelector('.prose') as HTMLElement;
+    const introHeading = target.querySelector(
+      '#user-content-intro',
+    ) as HTMLElement;
+    const archHeading = target.querySelector(
+      '#user-content-architecture',
+    ) as HTMLElement;
+    const benchHeading = target.querySelector(
+      '#user-content-benchmarks',
+    ) as HTMLElement;
+    const inlineRef = target.querySelector(
+      '#user-content-inline-ref',
+    ) as HTMLAnchorElement;
+
+    const getOutlineHeight = () =>
+      target.querySelector('#reader-outline-list') ? 240 : 42;
+
+    outlineNav.getBoundingClientRect = () => {
+      const top = 374 - mainEl!.scrollTop;
+      const height = getOutlineHeight();
+      return {
+        top,
+        bottom: top + height,
+        left: 0,
+        right: 680,
+        width: 680,
+        height,
+        x: 0,
+        y: top,
+        toJSON: () => ({}),
+      } as DOMRect;
+    };
+    proseEl.getBoundingClientRect = () => {
+      const proseDocTop = 374 + getOutlineHeight() + 24;
+      const top = proseDocTop - mainEl!.scrollTop;
+      return {
+        top,
+        bottom: top + 2800,
+        left: 0,
+        right: 680,
+        width: 680,
+        height: 2800,
+        x: 0,
+        y: top,
+        toJSON: () => ({}),
+      } as DOMRect;
+    };
+    introHeading.getBoundingClientRect = () => {
+      const top = 460 + (getOutlineHeight() - 42) - mainEl!.scrollTop;
+      return {
+        top,
+        bottom: top + 36,
+        left: 0,
+        right: 680,
+        width: 680,
+        height: 36,
+        x: 0,
+        y: top,
+        toJSON: () => ({}),
+      } as DOMRect;
+    };
+    archHeading.getBoundingClientRect = () => {
+      const top = 1480 + (getOutlineHeight() - 42) - mainEl!.scrollTop;
+      return {
+        top,
+        bottom: top + 36,
+        left: 0,
+        right: 680,
+        width: 680,
+        height: 36,
+        x: 0,
+        y: top,
+        toJSON: () => ({}),
+      } as DOMRect;
+    };
+    benchHeading.getBoundingClientRect = () => {
+      const top = 2500 + (getOutlineHeight() - 42) - mainEl!.scrollTop;
+      return {
+        top,
+        bottom: top + 36,
+        left: 0,
+        right: 680,
+        width: 680,
+        height: 36,
+        x: 0,
+        y: top,
+        toJSON: () => ({}),
+      } as DOMRect;
+    };
+
+    // 1. On-screen '[' near top: opens outline and focuses first/active anchor; second '[' collapses and focuses toggle button
+    mainEl!.scrollTop = 0;
+    mainEl!.dispatchEvent(new Event('scroll'));
+    await new Promise((r) => setTimeout(r, 5));
+    await flushUi();
+    expect(triggerShortcut('[').handled).toBe(true);
+    await flushUi();
+
+    const firstTocLink = target.querySelector(
+      '#reader-outline-list a[href="#user-content-intro"]',
+    ) as HTMLAnchorElement;
+    expect(firstTocLink).not.toBeNull();
+    expect(document.activeElement).toBe(firstTocLink);
+    expect(target.querySelector('[data-reader-return-pill]')).toBeNull();
+
+    expect(triggerShortcut('[').handled).toBe(true);
+    await flushUi();
+    expect(target.querySelector('#reader-outline-list')).toBeNull();
+    expect(document.activeElement).toBe(outlineToggleBtn);
+
+    // 2. Scrolled deep at 1500px (outline off-screen above, #architecture active):
+    //    '[' opens outline, scrolls to 350px (374 - 24), shows return pill, and focuses active #architecture link!
+    mainEl!.scrollTop = 1500;
+    mainEl!.dispatchEvent(new Event('scroll'));
+    await new Promise((r) => setTimeout(r, 5));
+    await flushUi();
+
+    inlineRef.focus();
+    focusCalls.length = 0;
+    expect(triggerShortcut('[').handled).toBe(true);
+    await flushUi();
+
+    expect(mainEl!.scrollTop).toBe(350);
+    expect(target.querySelector('[data-reader-return-pill]')).not.toBeNull();
+    const activeArchLink = target.querySelector(
+      '#reader-outline-list a[href="#user-content-architecture"]',
+    ) as HTMLAnchorElement;
+    expect(activeArchLink?.getAttribute('aria-current')).toBe('location');
+    expect(document.activeElement).toBe(activeArchLink);
+
+    // Pressing '[' again closes the outline detour symmetrically: collapses outlineOpen, clears return pill,
+    // restores exact 1500px scrollTop (not shifted by +198px!), and restores focus to inlineRef!
+    expect(triggerShortcut('[').handled).toBe(true);
+    await flushUi();
+
+    expect(target.querySelector('#reader-outline-list')).toBeNull();
+    expect(outlineToggleBtn.getAttribute('aria-expanded')).toBe('false');
+    expect(target.querySelector('[data-reader-return-pill]')).toBeNull();
+    expect(mainEl!.scrollTop).toBe(1500);
+    expect(document.activeElement).toBe(inlineRef);
+
+    // 3. When '[' opens an outline detour without a prior focused element (document.body),
+    //    closing via '[' restores 1500px and routes focus to main content via shortcutShell.focusMainContent()
+    inlineRef.blur();
+    expect(document.activeElement).toBe(document.body);
+    focusMainContent.mockClear();
+
+    expect(triggerShortcut('[').handled).toBe(true);
+    await flushUi();
+    expect(target.querySelector('#reader-outline-list')).not.toBeNull();
+
+    expect(triggerShortcut('[').handled).toBe(true);
+    await flushUi();
+    expect(target.querySelector('#reader-outline-list')).toBeNull();
+    expect(mainEl!.scrollTop).toBe(1500);
+    expect(focusMainContent).toHaveBeenCalledTimes(1);
+
+    // 4. Opening outline via '[', jumping to #benchmarks, and clicking Back to reading ALSO collapses outlineOpen
+    //    and while return pill is visible during active TTS, spoken comfort band clears [data-reader-return-pill]
+    expect(triggerShortcut('[').handled).toBe(true);
+    await flushUi();
+    const benchTocLink = target.querySelector(
+      '#reader-outline-list a[href="#user-content-benchmarks"]',
+    ) as HTMLAnchorElement;
+    dispatchPrimaryClick(benchTocLink);
+    await flushUi();
+
+    const returnPill = target.querySelector(
+      '[data-reader-return-pill]',
+    ) as HTMLElement;
+    expect(returnPill).not.toBeNull();
+    expect(target.querySelector('#reader-outline-list')).not.toBeNull();
+
+    // Verify active TTS comfort band clears visible [data-reader-return-pill] (top=600 -> limit=584)
+    const actionBar = target.querySelector('.reader-action-bar') as HTMLElement;
+    attachRect(actionBar, { top: 680, height: 104, bottom: 784 });
+    attachRect(returnPill, { top: 600, height: 40, bottom: 640 });
+    const spokenNearPill = target.querySelector(
+      '#user-content-spoken-near-pill',
+    ) as HTMLElement;
+    // Bottom 595 is above actionBar-16 (664) but overlaps returnPill comfort margin (600-16 = 584) -> must scroll!
+    attachRect(spokenNearPill, { top: 545, height: 50, bottom: 595 });
+
+    mainEl!.scrollTo.mockClear();
+    const readAloudBtn = target.querySelector(
+      '.reader-bar-primary button[aria-label="Read article aloud"]',
+    ) as HTMLButtonElement;
+    readAloudBtn.click();
+    await flushUi();
+
+    const nextSpeechBtn = target.querySelector(
+      '.reader-tts-controls button[aria-label="Next spoken block"]',
+    ) as HTMLButtonElement;
+    while (spokenNearPill.getAttribute('data-tts-active') !== 'true') {
+      mainEl!.scrollTo.mockClear();
+      nextSpeechBtn.click();
+      await flushUi();
+    }
+    expect(mainEl!.scrollTo).toHaveBeenCalled();
+
+    // Clicking Back to reading collapses outlineOpen and restores 1500px
+    const backBtn = returnPill.querySelector(
+      '.reader-return-pill-action',
+    ) as HTMLButtonElement;
+    backBtn.click();
+    await flushUi();
+
+    expect(target.querySelector('#reader-outline-list')).toBeNull();
+    expect(target.querySelector('[data-reader-return-pill]')).toBeNull();
+    expect(mainEl!.scrollTop).toBe(1500);
   });
 });

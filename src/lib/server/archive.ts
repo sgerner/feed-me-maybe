@@ -22,6 +22,7 @@ import {
   toAsciiLowerCase,
 } from '#lib/utils/format.ts';
 import * as fetcherModule from './feed/fetcher';
+import { isSameHttpOrigin } from '#lib/server/feed-auth.ts';
 import {
   BROWSER_USER_AGENT,
   MAX_HTML_RESPONSE_BYTES,
@@ -81,28 +82,7 @@ type OutboundHeaderOptions = {
   cookie?: string;
 };
 
-function getHttpOrigin(value: string | null | undefined): string | null {
-  if (!value) return null;
-  try {
-    const parsed = new URL(value.trim());
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      return null;
-    }
-    return parsed.origin;
-  } catch {
-    return null;
-  }
-}
-
-export function isSamePublisherOrigin(
-  candidateUrl: string | null | undefined,
-  referenceUrl: string | null | undefined,
-): boolean {
-  const candidateOrigin = getHttpOrigin(candidateUrl);
-  const referenceOrigin = getHttpOrigin(referenceUrl);
-  if (!candidateOrigin || !referenceOrigin) return false;
-  return candidateOrigin === referenceOrigin;
-}
+export { isSameHttpOrigin as isSamePublisherOrigin };
 
 function resolvePublisherRequestAuth(
   targetUrl: string,
@@ -119,7 +99,7 @@ function resolvePublisherRequestAuth(
     };
   }
   const allowCredentials =
-    !options.feedOrigin || isSamePublisherOrigin(targetUrl, options.feedOrigin);
+    !options.feedOrigin || isSameHttpOrigin(targetUrl, options.feedOrigin);
   const authorization = allowCredentials
     ? options.authorization?.trim() || undefined
     : undefined;
@@ -1426,6 +1406,63 @@ export function validateCssSelector(
   return syntaxResult;
 }
 
+export type CssSelectorFieldName = 'css_selector' | 'remove_selector';
+
+export type ParsedCssSelectorFields =
+  | {
+      valid: true;
+      cssSelector: string;
+      cssSelectorProvided: boolean;
+      removeSelector: string;
+      removeSelectorProvided: boolean;
+    }
+  | { valid: false; error: string; field: CssSelectorFieldName };
+
+export function parseCssSelectorFields(
+  body: Record<string, unknown>,
+  defaults: { cssSelector?: string; removeSelector?: string } = {},
+): ParsedCssSelectorFields {
+  let cssSelector = defaults.cssSelector ?? '';
+  let cssSelectorProvided = false;
+  let removeSelector = defaults.removeSelector ?? '';
+  let removeSelectorProvided = false;
+
+  for (const field of ['css_selector', 'remove_selector'] as const) {
+    const raw = body[field];
+    if (raw === undefined) continue;
+    if (raw !== null && typeof raw !== 'string') {
+      return {
+        valid: false,
+        error: `${field} must be a string or null`,
+        field,
+      };
+    }
+    const validation = validateCssSelector(raw ?? '');
+    if (!validation.valid) {
+      return {
+        valid: false,
+        error: validation.error,
+        field,
+      };
+    }
+    if (field === 'css_selector') {
+      cssSelector = validation.normalized;
+      cssSelectorProvided = true;
+    } else {
+      removeSelector = validation.normalized;
+      removeSelectorProvided = true;
+    }
+  }
+
+  return {
+    valid: true,
+    cssSelector,
+    cssSelectorProvided,
+    removeSelector,
+    removeSelectorProvided,
+  };
+}
+
 function normalizeContent(
   html: string,
   baseUrl: string,
@@ -1941,6 +1978,51 @@ function prepareDocumentMediaForExtraction(document: ParsedDocument): void {
   promoteLazyMediaAttributesInSubtree(document, document);
 }
 
+function evaluateCssSelectorOnDocument(
+  document: ParsedDocument,
+  pageUrl: string,
+  normalizedCss: string,
+  originalUrl?: string,
+): { selectorMatches: number; content: string | null } | null {
+  try {
+    const matches = Array.from(document.querySelectorAll(normalizedCss));
+    if (matches.length === 0) {
+      return { selectorMatches: 0, content: null };
+    }
+
+    const topLevelMatches = filterTopLevelMatches(matches);
+    const matchCount = topLevelMatches.length;
+    const prunedFragments = topLevelMatches
+      .map((element) => serializePrunedSelectorMatch(element))
+      .filter(Boolean);
+    if (prunedFragments.length === 0) {
+      return { selectorMatches: matchCount, content: null };
+    }
+
+    const combinedHtml = prunedFragments.join('\n');
+    if (!combinedHtml.trim()) {
+      return { selectorMatches: matchCount, content: null };
+    }
+
+    const content = normalizeContent(combinedHtml, pageUrl, originalUrl);
+    if (
+      !content.trim() ||
+      plainTextLength(content) < MIN_CSS_SELECTOR_TEXT_LENGTH ||
+      isCloudflareChallenge(content) ||
+      isGarbageContent(content)
+    ) {
+      return { selectorMatches: matchCount, content: null };
+    }
+
+    return {
+      selectorMatches: matchCount,
+      content,
+    };
+  } catch {
+    return null;
+  }
+}
+
 function extractFromDocumentWithCssSelector(
   document: ParsedDocument,
   pageUrl: string,
@@ -1953,42 +2035,22 @@ function extractFromDocumentWithCssSelector(
     return null;
   }
 
-  try {
-    prepareDocumentMediaForExtraction(document);
-    const matches = Array.from(
-      document.querySelectorAll(validation.normalized),
-    );
-    if (matches.length === 0) {
-      return null;
-    }
-
-    const topLevelMatches = filterTopLevelMatches(matches);
-    const combinedHtml = topLevelMatches
-      .map((element) => serializePrunedSelectorMatch(element))
-      .filter(Boolean)
-      .join('\n');
-    if (!combinedHtml.trim()) {
-      return null;
-    }
-
-    const content = normalizeContent(combinedHtml, pageUrl, originalUrl);
-    if (
-      !content.trim() ||
-      plainTextLength(content) < MIN_CSS_SELECTOR_TEXT_LENGTH ||
-      isCloudflareChallenge(content) ||
-      isGarbageContent(content)
-    ) {
-      return null;
-    }
-
-    return {
-      title: resolveTitle(),
-      content,
-      selectorMatched: true,
-    };
-  } catch {
+  prepareDocumentMediaForExtraction(document);
+  const evaluated = evaluateCssSelectorOnDocument(
+    document,
+    pageUrl,
+    validation.normalized,
+    originalUrl,
+  );
+  if (!evaluated || !evaluated.content) {
     return null;
   }
+
+  return {
+    title: resolveTitle(),
+    content: evaluated.content,
+    selectorMatched: true,
+  };
 }
 
 function stripRemovedElements(
@@ -2119,26 +2181,16 @@ export function previewHtmlWithSelectors(
   let selectorContent: string | null = null;
 
   if (normalizedCss) {
-    try {
-      const matches = Array.from(document.querySelectorAll(normalizedCss));
-      const topLevelMatches = filterTopLevelMatches(matches);
-      selectorMatches = topLevelMatches.length;
-
-      if (topLevelMatches.length > 0) {
-        const combinedHtml = topLevelMatches
-          .map((element) => element.outerHTML || element.innerHTML || '')
-          .filter(Boolean)
-          .join('\n');
-        if (combinedHtml.trim()) {
-          const normalized = normalizeContent(combinedHtml, pageUrl);
-          if (normalized.trim() && !isGarbageContent(normalized)) {
-            selectorContent = normalized;
-          }
-        }
-      }
-    } catch {
+    const evaluated = evaluateCssSelectorOnDocument(
+      document,
+      pageUrl,
+      normalizedCss,
+    );
+    if (!evaluated) {
       return null;
     }
+    selectorMatches = evaluated.selectorMatches;
+    selectorContent = evaluated.content;
   }
 
   if (selectorContent !== null) {
@@ -2161,6 +2213,7 @@ export function previewHtmlWithSelectors(
   if (
     !readability ||
     !readability.content.trim() ||
+    isCloudflareChallenge(readability.content) ||
     isGarbageContent(readability.content)
   ) {
     return null;

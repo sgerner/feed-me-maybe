@@ -1,6 +1,6 @@
 <script lang="ts">
   import '../app.css';
-  import { onMount, setContext, tick } from 'svelte';
+  import { onMount, setContext, tick, untrack } from 'svelte';
   import { SvelteURLSearchParams } from 'svelte/reactivity';
   import {
     extractArticleHeadings,
@@ -9,6 +9,7 @@
     renderContent,
     resolveReaderAnchorFocusTarget,
     stripHtmlToText,
+    type ReaderHeading,
   } from '#lib/utils/format.ts';
   import {
     isImageTargetUrl,
@@ -16,10 +17,45 @@
     shouldShowArticleHero,
   } from '#lib/utils/article-images.ts';
   import {
+    filterReaderOutlineHeadings,
     findReaderFragmentTarget,
     openClosedDetailsAncestors,
     scrollElementIntoContainer,
   } from '#lib/client/reader-scroll.ts';
+  import {
+    clampSpeechRate,
+    clearActiveSpeechBlockState,
+    clearReaderMediaSession,
+    DEFAULT_SPEECH_AUTO_ADVANCE,
+    DEFAULT_SPEECH_RATE,
+    extractReaderSpeechBlocks,
+    findClickedSpeechBlockIndex,
+    findInitialSpeechBlockIndex,
+    formatSpeechRate,
+    formatSpokenBlockDescription,
+    getAvailableSpeechVoices,
+    groupSpeechVoicesByLanguage,
+    MAX_SPEECH_RATE,
+    MIN_SPEECH_RATE,
+    readStoredSpeechAutoAdvance,
+    readStoredSpeechRate,
+    readStoredSpeechVoice,
+    resolveReaderSpeechShortcut,
+    resolveSpeechVoice,
+    setActiveSpeechBlockState,
+    SPEECH_AUTO_ADVANCE_STORAGE_KEY,
+    SPEECH_PREFERENCES_CHANGED_EVENT,
+    SPEECH_RATE_STEP,
+    SPEECH_RATE_STORAGE_KEY,
+    SPEECH_VOICE_STORAGE_KEY,
+    syncReaderMediaSession,
+    syncSelectElementValue,
+    writeStoredSpeechAutoAdvance,
+    writeStoredSpeechRate,
+    writeStoredSpeechVoice,
+    type ReaderSpeechBlock,
+    type SpeechPlaybackState,
+  } from '#lib/utils/reader-tts.ts';
   import { resolveArticlePrimaryExternalUrl } from '#lib/utils/article-links.ts';
   import { page } from '$app/state';
   import { navigating } from '$app/state';
@@ -42,6 +78,7 @@
   import ModalHeader from '#lib/components/ModalHeader.svelte';
   import QuickJumpModal from '#lib/components/QuickJumpModal.svelte';
   import SpinnerButton from '#lib/components/SpinnerButton.svelte';
+  import ToggleButton from '#lib/components/ToggleButton.svelte';
   import { attachFocusTrap } from '#lib/utils/focus-trap.ts';
   import {
     focusFirstAvailable,
@@ -51,6 +88,7 @@
   } from '#lib/utils/focus.ts';
   import {
     createShortcutDispatcher,
+    isModalTargetOrOpen,
     isQuickJumpShortcut,
     SHORTCUT_SHELL_CONTEXT_KEY,
     type ShortcutShellContext,
@@ -60,6 +98,7 @@
     applyFeedStateMutationToFeeds,
     applyFeedStateMutationToSearches,
     buildCategoryStreamHref,
+    buildFeedStreamHref,
     FEED_STATE_SYNC_EVENT,
     type FeedStateMutation,
     type FeedStateSyncEventDetail,
@@ -68,7 +107,9 @@
     getOpenSidebarCategories,
     getSidebarUnreadOnly,
     getUnreadToggleHref,
+    isArticleStreamPathname,
     resolveAutoExpandedSidebarTargets,
+    setSessionArticleSort,
     setSidebarUnreadOnly,
     SHELL_FEED_STATE_CONTEXT_KEY,
     type ShellFeedStateContext,
@@ -86,8 +127,12 @@
 
   import {
     buildSignInHref,
+    clearSessionExpired,
+    isSessionExpired,
     isSignedInShellActive,
+    markSessionExpired,
     performLogout,
+    subscribeSessionAuth,
   } from '#lib/client/auth.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import { registerAuthenticatedServiceWorker } from '#lib/client/pwa.ts';
@@ -125,6 +170,7 @@
     getCachedLayoutFeedSummary,
     hasSyntheticOfflineFallback,
     isOfflineQueueDrained,
+    type CachedLayoutFeedItem,
     type CachedLayoutFeedSummary,
     type OfflineArticle,
     type OfflineMutationType,
@@ -147,8 +193,12 @@
   let sidebarOpener: HTMLElement | null = null;
   let showShortcuts = $state(false);
   let showQuickJump = $state(false);
+  let quickJumpPreviouslyFocused = $state<HTMLElement | null>(null);
+  let pendingQuickJumpFocus = false;
+  let suppressQuickJumpCleanupFocus = $state(false);
   let sidebarStateHydrated = $state(false);
   let openCategories = $state<string[]>([]);
+  let sessionOpenedCategories = $state<string[]>([]);
   let sidebarUnreadOnly = $state(false);
   let lastAutoExpandedRouteKey = '';
   let syncing = $state(false);
@@ -157,7 +207,8 @@
   >('online');
   let queuedActions = $state(0);
   let syncNeedsAttention = $state(false);
-  let syncNeedsSignIn = $state(false);
+  let syncNeedsSignIn = $state(isSessionExpired());
+  let coordinatorNeedsSignIn = $state(isSessionExpired());
   let liveStreamNeedsSignIn = $state(false);
   let showAddFeedModal = $state(false);
   let addFeedBusy = $state(false);
@@ -173,8 +224,23 @@
     data,
   }: {
     children: LayoutProps['children'];
-    data: Omit<LayoutProps['data'], 'savedSearches'> & {
+    data: Omit<
+      LayoutProps['data'],
+      'savedSearches' | 'globalSettings' | 'setupComplete'
+    > & {
       savedSearches?: LayoutProps['data']['savedSearches'];
+      setupComplete?: LayoutProps['data']['setupComplete'];
+      globalSettings?: Omit<
+        NonNullable<LayoutProps['data']['globalSettings']>,
+        'defaultArticleSort' | 'defaultFeedFilter'
+      > & {
+        defaultArticleSort?: NonNullable<
+          LayoutProps['data']['globalSettings']
+        >['defaultArticleSort'];
+        defaultFeedFilter?: NonNullable<
+          LayoutProps['data']['globalSettings']
+        >['defaultFeedFilter'];
+      };
     };
   } = $props();
   const toasts = getToasts();
@@ -189,7 +255,11 @@
     page.url.pathname === '/login' || page.url.pathname.startsWith('/login/'),
   );
   const showAppShell = $derived(
-    isSignedInShellActive(effectiveSessionId, page.url.pathname),
+    isSignedInShellActive(
+      effectiveSessionId,
+      page.url.pathname,
+      data.setupComplete,
+    ),
   );
   const userId = $derived(String(data.userId || 'admin'));
   const isFallbackLayout = $derived(hasSyntheticOfflineFallback(data));
@@ -205,6 +275,38 @@
     }
   });
 
+  let lastObservedSessionId: string | undefined = undefined;
+  $effect(() => {
+    const currentSessionId = effectiveSessionId;
+    if (
+      currentSessionId &&
+      lastObservedSessionId !== undefined &&
+      currentSessionId !== lastObservedSessionId
+    ) {
+      liveStreamNeedsSignIn = false;
+      clearSessionExpired();
+      void refreshOfflineStatus(userId);
+    }
+    lastObservedSessionId = currentSessionId;
+  });
+
+  $effect(() => {
+    if (typeof window === 'undefined') return;
+    coordinatorNeedsSignIn = isSessionExpired();
+    return subscribeSessionAuth((expired) => {
+      coordinatorNeedsSignIn = expired;
+      if (expired) {
+        syncNeedsSignIn = true;
+        if (!isOffline()) {
+          applyOfflineStatus(queuedActions, true);
+        }
+      } else {
+        liveStreamNeedsSignIn = false;
+      }
+      void refreshOfflineStatus(userId);
+    });
+  });
+
   let invalidatedLoginSessionId: string | null = null;
   $effect(() => {
     if (!isLoginRoute) {
@@ -217,7 +319,7 @@
     }
   });
 
-  let lastLiveFeeds = $state<NonNullable<typeof data.feeds>>([]);
+  let lastLiveFeeds = $state<CachedLayoutFeedItem[]>([]);
   let lastLiveFeedCategories = $state<string[] | undefined>(undefined);
   let lastLivePinnedSearches = $state<NonNullable<typeof data.pinnedSearches>>(
     [],
@@ -261,11 +363,18 @@
     let current = baseShellFeeds;
     for (const entry of pendingShellFeedMutations) {
       current = applyFeedStateMutationToFeeds(current, entry.mutation, {
-        activeOnly: true,
+        activeOnly: false,
       });
     }
     return current;
   });
+  const activeShellFeeds = $derived(
+    shellFeeds.filter((feed) => feed.enabled !== false && feed.enabled !== 0),
+  );
+  const shellPausedFeedCount = $derived(
+    shellFeeds.filter((feed) => feed.enabled === false || feed.enabled === 0)
+      .length,
+  );
   const shellFeedCategories = $derived.by(() => {
     let current = baseShellFeedCategories;
     for (const entry of pendingShellFeedMutations) {
@@ -274,24 +383,40 @@
     return current;
   });
   const effectivePausedFeeds = $derived(
-    isFallbackLayout
-      ? Number(
-          data.pausedFeeds ||
-            cachedLayoutSummary?.pausedFeeds ||
-            lastLivePausedFeeds ||
-            0,
+    shellFeeds.length > 0
+      ? Math.max(
+          shellPausedFeedCount,
+          pendingShellFeedMutations.length === 0
+            ? isFallbackLayout
+              ? Number(
+                  data.pausedFeeds ||
+                    cachedLayoutSummary?.pausedFeeds ||
+                    lastLivePausedFeeds ||
+                    0,
+                )
+              : Number(data.pausedFeeds ?? 0)
+            : 0,
         )
-      : Number(data.pausedFeeds ?? 0),
+      : isFallbackLayout
+        ? Number(
+            data.pausedFeeds ||
+              cachedLayoutSummary?.pausedFeeds ||
+              lastLivePausedFeeds ||
+              0,
+          )
+        : Number(data.pausedFeeds ?? 0),
   );
   const effectiveTotalFeeds = $derived(
-    isFallbackLayout
-      ? Number(
-          data.totalFeeds ||
-            cachedLayoutSummary?.totalFeeds ||
-            lastLiveTotalFeeds ||
-            shellFeeds.length,
-        )
-      : Number(data.totalFeeds ?? shellFeeds.length),
+    shellFeeds.length > 0 && pendingShellFeedMutations.length > 0
+      ? shellFeeds.length
+      : isFallbackLayout
+        ? Number(
+            data.totalFeeds ||
+              cachedLayoutSummary?.totalFeeds ||
+              lastLiveTotalFeeds ||
+              shellFeeds.length,
+          )
+        : Number(data.totalFeeds ?? shellFeeds.length),
   );
 
   $effect(() => {
@@ -305,6 +430,8 @@
       lastLivePausedFeeds = 0;
       pendingShellFeedMutations = [];
       lastServerFeedsRef = undefined;
+      sessionOpenedCategories = [];
+      lastAutoExpandedRouteKey = '';
       return;
     }
     if (!isFallbackLayout) {
@@ -330,22 +457,90 @@
       lastLivePinnedSearches = pinnedSearches;
       lastLiveSavedSearches = shellSavedSearches;
       lastLiveUserId = String(data.userId || 'admin');
-      lastLivePausedFeeds = Number(data.pausedFeeds ?? 0);
-      lastLiveTotalFeeds = Number(
-        data.totalFeeds ?? shellFeeds.length + lastLivePausedFeeds,
-      );
+      lastLivePausedFeeds = effectivePausedFeeds;
+      lastLiveTotalFeeds = Number(data.totalFeeds ?? shellFeeds.length);
     }
   });
   const sidebarFilteredSources = $derived(
-    filterSidebarFeedGroups(shellFeeds, sidebarUnreadOnly),
+    filterSidebarFeedGroups(activeShellFeeds, sidebarUnreadOnly),
   );
   const openCategorySet = $derived(new Set(openCategories));
-  const activeArticleSort = $derived(getActiveArticleSort(page.url));
+  let sessionSortRevision = $state(0);
+  let optimisticDefaultSort = $state<'ranked' | 'newest' | 'oldest' | null>(
+    null,
+  );
+  let optimisticDefaultFeedFilter = $state<'all' | 'unread' | null>(null);
+  const effectiveGlobalSettings = $derived(
+    isFallbackLayout && !data.globalSettings
+      ? cachedLayoutSummary?.globalSettings
+      : (data.globalSettings ?? cachedLayoutSummary?.globalSettings),
+  );
+  const serverDefaultArticleSort = $derived<'ranked' | 'newest' | 'oldest'>(
+    effectiveGlobalSettings?.defaultArticleSort === 'newest' ||
+      effectiveGlobalSettings?.defaultArticleSort === 'oldest'
+      ? effectiveGlobalSettings.defaultArticleSort
+      : 'ranked',
+  );
+  const serverDefaultFeedFilter = $derived<'all' | 'unread'>(
+    effectiveGlobalSettings?.defaultFeedFilter === 'unread' ? 'unread' : 'all',
+  );
+  $effect(() => {
+    void serverDefaultArticleSort;
+    void serverDefaultFeedFilter;
+    optimisticDefaultSort = null;
+    optimisticDefaultFeedFilter = null;
+  });
+  const defaultArticleSort = $derived<'ranked' | 'newest' | 'oldest'>(
+    optimisticDefaultSort ?? serverDefaultArticleSort,
+  );
+  const defaultFeedFilter = $derived<'all' | 'unread'>(
+    optimisticDefaultFeedFilter ?? serverDefaultFeedFilter,
+  );
+  let lastObservedDefaultSort: 'ranked' | 'newest' | 'oldest' | null = null;
+  $effect(() => {
+    const nextDefault = defaultArticleSort;
+    if (
+      lastObservedDefaultSort !== null &&
+      nextDefault !== lastObservedDefaultSort &&
+      !isArticleStreamPathname(page.url.pathname)
+    ) {
+      setSessionArticleSort(nextDefault);
+      sessionSortRevision += 1;
+    }
+    lastObservedDefaultSort = nextDefault;
+  });
+  const activeArticleSort = $derived.by(() => {
+    void sessionSortRevision;
+    return getActiveArticleSort(page.url, {
+      defaultSort: defaultArticleSort,
+    });
+  });
+  const sessionOpenedCategorySet = $derived(new Set(sessionOpenedCategories));
+  const canLoadSidebarIcons = $derived(
+    sidebarStateHydrated && (!isMobileViewport || sidebarOpen),
+  );
+
+  function rememberSessionOpenedCategories(categories: Iterable<string>) {
+    const additions: string[] = [];
+    for (const entry of categories) {
+      const normalized = normalizeCategory(entry);
+      if (
+        normalized &&
+        !sessionOpenedCategorySet.has(normalized) &&
+        !additions.includes(normalized)
+      ) {
+        additions.push(normalized);
+      }
+    }
+    if (additions.length > 0) {
+      sessionOpenedCategories = [...sessionOpenedCategories, ...additions];
+    }
+  }
   const ssrAutoExpand = $derived(
     resolveAutoExpandedSidebarTargets(
       page.url.pathname,
       page.url.searchParams,
-      shellFeeds,
+      activeShellFeeds,
     ),
   );
   const modalCategories = $derived.by(() => {
@@ -381,6 +576,7 @@
     pausedFeeds: effectivePausedFeeds,
     feedCategories: modalCategories,
     feeds: shellFeeds,
+    globalSettings: effectiveGlobalSettings,
   }));
 
   $effect(() => {
@@ -416,11 +612,17 @@
     if (typeof window === 'undefined') return;
     const handlePrivateDataCleared = () => {
       clearReaderSessionState();
+      setSessionArticleSort(null);
+      sessionSortRevision += 1;
+      openCategories = [];
+      sessionOpenedCategories = [];
+      lastAutoExpandedRouteKey = '';
       cachedLayoutSummary = null;
       cachedPinnedSearches = [];
       if (cachedReader?.open) {
         cachedReader.close();
       }
+      stopCachedSpeech();
       cachedArticle = null;
       cachedReaderOrigin = null;
       cachedAvailableArticles = [];
@@ -437,6 +639,8 @@
     };
   });
 
+  const CACHED_READER_SPEECH_DESCRIPTION_ID =
+    'cached-reader-tts-active-block-state';
   type CachedImagePreview = {
     src: string;
     fallbackSrc?: string;
@@ -450,6 +654,53 @@
   let cachedReaderOrigin = $state<string | null>(null);
   let cachedAvailableArticles = $state<OfflineArticle[]>([]);
   let cachedQueueVersion = $state(0);
+  let cachedArticleTitleEl = $state<HTMLHeadingElement | null>(null);
+  let cachedArticleBodyEl = $state<HTMLDivElement | null>(null);
+  let cachedOutlineHeadings = $state<ReaderHeading[]>([]);
+  let cachedOutlineOpen = $state(false);
+  let cachedSpeechState = $state<SpeechPlaybackState>('idle');
+  let cachedSpeechBlocks = $state<ReaderSpeechBlock[]>([]);
+  let cachedSpeechBlockIndex = $state(0);
+  let cachedSpeechRate = $state(DEFAULT_SPEECH_RATE);
+  let cachedSpeechVoices = $state<SpeechSynthesisVoice[]>([]);
+  let cachedPreferredVoiceURI = $state('');
+  let cachedSpeechAutoAdvance = $state(DEFAULT_SPEECH_AUTO_ADVANCE);
+  let cachedSpeechSessionToken = 0;
+  let cachedSpeechResumeTimer: ReturnType<typeof setTimeout> | null = null;
+  let cachedActiveSpeechEl: HTMLElement | null = null;
+
+  const hasCachedOutline = $derived(cachedOutlineHeadings.length >= 2);
+  const minCachedOutlineLevel = $derived(
+    cachedOutlineHeadings.length > 0
+      ? Math.min(...cachedOutlineHeadings.map((heading) => heading.level))
+      : 2,
+  );
+  const cachedGroupedSpeechVoices = $derived(
+    groupSpeechVoicesByLanguage(
+      cachedSpeechVoices,
+      typeof document !== 'undefined' ? document.documentElement.lang : null,
+    ),
+  );
+  const cachedSelectedVoiceValue = $derived.by(() => {
+    if (!cachedPreferredVoiceURI) return '';
+    if (cachedSpeechVoices.length === 0) return cachedPreferredVoiceURI;
+    const matched = cachedSpeechVoices.find(
+      (voice) =>
+        voice.voiceURI === cachedPreferredVoiceURI ||
+        voice.name === cachedPreferredVoiceURI,
+    );
+    return matched ? matched.voiceURI || matched.name : '';
+  });
+  const cachedSpeechDescription = $derived(
+    formatSpokenBlockDescription(
+      cachedSpeechState,
+      cachedSpeechBlockIndex,
+      cachedSpeechBlocks.length,
+    ),
+  );
+  const cachedFormattedSpeechRate = $derived(
+    formatSpeechRate(cachedSpeechRate),
+  );
   let cachedHeroBroken = $state(false);
   let cachedPreviewImage = $state<CachedImagePreview | null>(null);
   let cachedPreviewUseFallback = $state(false);
@@ -526,18 +777,554 @@
     ),
   );
 
+  function clearCachedSpeechResumeTimer(): void {
+    if (cachedSpeechResumeTimer !== null) {
+      clearTimeout(cachedSpeechResumeTimer);
+      cachedSpeechResumeTimer = null;
+    }
+  }
+
+  function clearCachedSpeechHighlight(): void {
+    if (cachedActiveSpeechEl) {
+      clearActiveSpeechBlockState(
+        cachedActiveSpeechEl,
+        CACHED_READER_SPEECH_DESCRIPTION_ID,
+      );
+      cachedActiveSpeechEl = null;
+    }
+    if (cachedReader) {
+      for (const el of cachedReader.querySelectorAll(
+        '[data-tts-active], [aria-current="step"]',
+      )) {
+        clearActiveSpeechBlockState(el, CACHED_READER_SPEECH_DESCRIPTION_ID);
+      }
+    }
+  }
+
+  function stopCachedSpeech(): void {
+    cachedSpeechSessionToken += 1;
+    clearCachedSpeechResumeTimer();
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        // Ignore synthesis teardown errors.
+      }
+    }
+    const wasActive = cachedSpeechState !== 'idle';
+    cachedSpeechState = 'idle';
+    cachedSpeechBlocks = [];
+    cachedSpeechBlockIndex = 0;
+    clearCachedSpeechHighlight();
+    if (wasActive) {
+      clearReaderMediaSession();
+    }
+  }
+
+  function highlightCachedSpeechBlock(
+    index: number,
+    scrollIntoDialog = true,
+  ): void {
+    const candidate = cachedSpeechBlocks[index]?.element ?? null;
+    const nextEl =
+      candidate && candidate.isConnected !== false ? candidate : null;
+    if (cachedActiveSpeechEl && cachedActiveSpeechEl !== nextEl) {
+      clearActiveSpeechBlockState(
+        cachedActiveSpeechEl,
+        CACHED_READER_SPEECH_DESCRIPTION_ID,
+      );
+    }
+    cachedActiveSpeechEl = nextEl;
+    if (nextEl) {
+      setActiveSpeechBlockState(nextEl, CACHED_READER_SPEECH_DESCRIPTION_ID);
+      if (scrollIntoDialog && cachedReader) {
+        openClosedDetailsAncestors(nextEl, cachedReader);
+        const dialogEl = cachedReader;
+        scrollElementIntoContainer(dialogEl, nextEl, {
+          getTopOffset: () =>
+            (dialogEl.querySelector<HTMLElement>('form')?.offsetHeight ?? 48) +
+            16,
+        });
+      }
+    }
+  }
+
+  function speakCachedBlockAt(
+    index: number,
+    options: { scroll?: boolean } = {},
+  ): void {
+    if (
+      typeof window === 'undefined' ||
+      !('speechSynthesis' in window) ||
+      typeof SpeechSynthesisUtterance === 'undefined' ||
+      !cachedArticle ||
+      index < 0 ||
+      index >= cachedSpeechBlocks.length
+    ) {
+      stopCachedSpeech();
+      return;
+    }
+
+    clearCachedSpeechResumeTimer();
+    const token = ++cachedSpeechSessionToken;
+    const block = cachedSpeechBlocks[index];
+    const prevEl = cachedActiveSpeechEl;
+    cachedSpeechBlockIndex = index;
+    cachedSpeechState = 'speaking';
+
+    highlightCachedSpeechBlock(
+      index,
+      options.scroll ?? block.element !== prevEl,
+    );
+
+    const utterance = new SpeechSynthesisUtterance(block.text);
+    utterance.rate = cachedSpeechRate;
+    const voices =
+      cachedSpeechVoices.length > 0
+        ? cachedSpeechVoices
+        : getAvailableSpeechVoices();
+    if (voices.length > 0 && cachedSpeechVoices.length === 0) {
+      cachedSpeechVoices = voices;
+    }
+    const langAttr = block.element?.closest('[lang]')?.getAttribute('lang');
+    const chosenVoice = resolveSpeechVoice(voices, {
+      preferredVoiceURI: cachedPreferredVoiceURI,
+      blockLang: langAttr,
+      articleLang: cachedArticleBodyEl?.getAttribute('lang') ?? null,
+      documentLang:
+        typeof document !== 'undefined' ? document.documentElement.lang : null,
+    });
+    if (chosenVoice) {
+      utterance.voice = chosenVoice;
+    }
+    const effectiveLang =
+      langAttr ||
+      chosenVoice?.lang ||
+      (typeof document !== 'undefined' ? document.documentElement.lang : '');
+    if (effectiveLang) {
+      utterance.lang = effectiveLang;
+    }
+
+    utterance.onstart = () => {
+      if (token !== cachedSpeechSessionToken) return;
+      cachedSpeechState = 'speaking';
+    };
+    utterance.onpause = () => {
+      if (token !== cachedSpeechSessionToken) return;
+      if (cachedSpeechState === 'speaking') {
+        cachedSpeechState = 'paused';
+      }
+    };
+    utterance.onresume = () => {
+      if (token !== cachedSpeechSessionToken) return;
+      if (cachedSpeechState === 'paused') {
+        cachedSpeechState = 'speaking';
+      }
+    };
+    utterance.onend = () => {
+      if (token !== cachedSpeechSessionToken) return;
+      const nextIndex = index + 1;
+      if (nextIndex < cachedSpeechBlocks.length) {
+        speakCachedBlockAt(nextIndex);
+      } else if (cachedSpeechAutoAdvance && cachedQueueNeighbors.next) {
+        void openCachedQueueNeighbor(cachedQueueNeighbors.next, {
+          autoStartSpeech: true,
+        });
+      } else {
+        stopCachedSpeech();
+      }
+    };
+    utterance.onerror = (event) => {
+      if (token !== cachedSpeechSessionToken) return;
+      const code = (event as SpeechSynthesisErrorEvent | undefined)?.error;
+      if (code === 'canceled' || code === 'interrupted') {
+        return;
+      }
+      stopCachedSpeech();
+      addToast('Text-to-speech playback stopped unexpectedly', 'info');
+    };
+
+    window.speechSynthesis.cancel();
+    window.speechSynthesis.speak(utterance);
+  }
+
+  function startCachedSpeech(options: { fromTop?: boolean } = {}): void {
+    if (
+      typeof window === 'undefined' ||
+      !('speechSynthesis' in window) ||
+      typeof SpeechSynthesisUtterance === 'undefined'
+    ) {
+      addToast('Text-to-speech is not available in this browser', 'info');
+      return;
+    }
+    if (!cachedArticle || !cachedArticleBodyEl) return;
+
+    cachedSpeechVoices = getAvailableSpeechVoices();
+    const blocks = extractReaderSpeechBlocks(cachedArticleBodyEl, {
+      title: cachedArticle.title,
+      titleElement: cachedArticleTitleEl,
+    });
+    const hasProse = blocks.some((block) => !block.isTitle);
+    if (!hasProse || blocks.length === 0) {
+      addToast('There is no readable text for this article', 'info');
+      return;
+    }
+
+    if (options.fromTop && cachedReader) {
+      cachedReader.scrollTop = 0;
+    }
+    cachedSpeechBlocks = blocks;
+    const initialIndex = options.fromTop
+      ? 0
+      : findInitialSpeechBlockIndex(blocks, cachedReader);
+    speakCachedBlockAt(initialIndex);
+  }
+
+  function pauseCachedSpeech(): void {
+    if (cachedSpeechState !== 'speaking') return;
+    clearCachedSpeechResumeTimer();
+    cachedSpeechState = 'paused';
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      try {
+        window.speechSynthesis.pause();
+      } catch {
+        // Keep paused state so resume restarts current block.
+      }
+    }
+  }
+
+  function resumeCachedSpeech(): void {
+    if (cachedSpeechState !== 'paused') return;
+    if (
+      typeof window === 'undefined' ||
+      !('speechSynthesis' in window) ||
+      cachedSpeechBlocks.length === 0
+    ) {
+      stopCachedSpeech();
+      return;
+    }
+    const synth = window.speechSynthesis;
+    if (!synth.paused && !synth.speaking && !synth.pending) {
+      speakCachedBlockAt(cachedSpeechBlockIndex);
+      return;
+    }
+    try {
+      synth.resume();
+      cachedSpeechState = 'speaking';
+    } catch {
+      speakCachedBlockAt(cachedSpeechBlockIndex);
+      return;
+    }
+    clearCachedSpeechResumeTimer();
+    const expectedToken = cachedSpeechSessionToken;
+    cachedSpeechResumeTimer = setTimeout(() => {
+      cachedSpeechResumeTimer = null;
+      if (
+        expectedToken !== cachedSpeechSessionToken ||
+        cachedSpeechState !== 'speaking'
+      ) {
+        return;
+      }
+      if (synth.paused || (!synth.speaking && !synth.pending)) {
+        speakCachedBlockAt(cachedSpeechBlockIndex);
+      }
+    }, 150);
+  }
+
+  function toggleCachedSpeech(): void {
+    if (cachedSpeechState === 'idle') {
+      startCachedSpeech();
+    } else if (cachedSpeechState === 'speaking') {
+      pauseCachedSpeech();
+    } else {
+      resumeCachedSpeech();
+    }
+  }
+
+  function skipCachedSpeechBlock(delta: number): void {
+    if (cachedSpeechState === 'idle' || cachedSpeechBlocks.length === 0) return;
+    const targetIndex = Math.max(
+      0,
+      Math.min(cachedSpeechBlocks.length - 1, cachedSpeechBlockIndex + delta),
+    );
+    if (cachedSpeechState === 'speaking') {
+      speakCachedBlockAt(targetIndex);
+    } else {
+      clearCachedSpeechResumeTimer();
+      cachedSpeechSessionToken += 1;
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+      }
+      cachedSpeechBlockIndex = targetIndex;
+      highlightCachedSpeechBlock(targetIndex, true);
+    }
+  }
+
+  function adjustCachedSpeechRate(delta: number): void {
+    const nextRate = clampSpeechRate(cachedSpeechRate + delta);
+    const changed = nextRate !== cachedSpeechRate;
+    cachedSpeechRate = writeStoredSpeechRate(nextRate);
+    if (
+      !changed ||
+      cachedSpeechState === 'idle' ||
+      !cachedSpeechBlocks.length
+    ) {
+      return;
+    }
+    if (cachedSpeechState === 'speaking') {
+      speakCachedBlockAt(cachedSpeechBlockIndex, { scroll: false });
+    } else {
+      clearCachedSpeechResumeTimer();
+      cachedSpeechSessionToken += 1;
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+      }
+    }
+  }
+
+  function handleCachedVoiceChange(event: Event): void {
+    const selectEl = event.currentTarget as HTMLSelectElement | null;
+    if (!selectEl) return;
+    const normalized = writeStoredSpeechVoice(selectEl.value);
+    const changed = normalized !== cachedPreferredVoiceURI;
+    cachedPreferredVoiceURI = normalized;
+    if (
+      !changed ||
+      cachedSpeechState === 'idle' ||
+      !cachedSpeechBlocks.length
+    ) {
+      return;
+    }
+    if (cachedSpeechState === 'speaking') {
+      speakCachedBlockAt(cachedSpeechBlockIndex, { scroll: false });
+    } else {
+      clearCachedSpeechResumeTimer();
+      cachedSpeechSessionToken += 1;
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+      }
+    }
+  }
+
+  function toggleCachedSpeechAutoAdvance(): void {
+    cachedSpeechAutoAdvance = writeStoredSpeechAutoAdvance(
+      !cachedSpeechAutoAdvance,
+    );
+  }
+
+  function handleCachedOutlineLinkClick(
+    event: MouseEvent,
+    headingId: string,
+  ): void {
+    if (
+      event.defaultPrevented ||
+      event.button !== 0 ||
+      event.metaKey ||
+      event.ctrlKey ||
+      event.shiftKey ||
+      event.altKey ||
+      !cachedReader
+    ) {
+      return;
+    }
+    event.preventDefault();
+    const targetEl = findReaderFragmentTarget(cachedReader, headingId);
+    if (!targetEl) return;
+    openClosedDetailsAncestors(targetEl, cachedReader);
+    const focusEl = resolveReaderAnchorFocusTarget(targetEl, cachedReader);
+    if (focusEl !== targetEl) {
+      openClosedDetailsAncestors(focusEl, cachedReader);
+    }
+    const readerDialog = cachedReader;
+    scrollElementIntoContainer(readerDialog, focusEl, {
+      getTopOffset: () =>
+        (readerDialog.querySelector<HTMLElement>('form')?.offsetHeight ?? 48) +
+        12,
+    });
+    focusEl.focus({ preventScroll: true });
+  }
+
+  function handleCachedReaderKeydown(event: KeyboardEvent): void {
+    if (event.defaultPrevented || !cachedReader?.open || !cachedArticle) return;
+    const speechAction = resolveReaderSpeechShortcut(event, {
+      isReaderMode: true,
+      lightboxOpen: false,
+      speechState: cachedSpeechState,
+    });
+    if (speechAction) {
+      event.preventDefault();
+      if (speechAction === 'toggle') toggleCachedSpeech();
+      else if (speechAction === 'stop') stopCachedSpeech();
+      else if (speechAction === 'rate-down')
+        adjustCachedSpeechRate(-SPEECH_RATE_STEP);
+      else if (speechAction === 'rate-up')
+        adjustCachedSpeechRate(SPEECH_RATE_STEP);
+      else if (speechAction === 'skip-prev') skipCachedSpeechBlock(-1);
+      else if (speechAction === 'skip-next') skipCachedSpeechBlock(1);
+      return;
+    }
+    if (
+      event.key === '[' &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.altKey &&
+      !event.shiftKey &&
+      hasCachedOutline
+    ) {
+      const target = event.target as HTMLElement | null;
+      const tag = target?.tagName?.toLowerCase();
+      if (tag === 'input' || tag === 'select' || tag === 'textarea') return;
+      event.preventDefault();
+      cachedOutlineOpen = !cachedOutlineOpen;
+    }
+  }
+
+  $effect(() => {
+    const article = cachedArticle;
+    const bodyEl = cachedArticleBodyEl;
+    const offlineBody =
+      article?.content?.trim() || article?.summary?.trim() || '';
+    void offlineBody;
+    if (!article || !bodyEl || !offlineBody) {
+      cachedOutlineHeadings = [];
+      return;
+    }
+    const extracted = extractArticleHeadings(bodyEl);
+    cachedOutlineHeadings = filterReaderOutlineHeadings(
+      bodyEl,
+      extracted,
+      article.title,
+    );
+  });
+
+  $effect(() => {
+    if (typeof window === 'undefined') return;
+    const state = cachedSpeechState;
+    const article = cachedArticle;
+    if (state === 'idle' || !article) {
+      return;
+    }
+    const prevTarget = cachedQueueNeighbors.previous;
+    const nextTarget = cachedQueueNeighbors.next;
+    syncReaderMediaSession(
+      {
+        title: article.title,
+        author: article.author,
+        feedTitle: article.feed_title,
+        artworkUrl: article.image_url,
+      },
+      state,
+      {
+        onPlay: () => {
+          if (cachedSpeechState === 'paused') resumeCachedSpeech();
+          else if (cachedSpeechState === 'idle') startCachedSpeech();
+        },
+        onPause: () => pauseCachedSpeech(),
+        onStop: () => stopCachedSpeech(),
+        onSeekBackward: () => skipCachedSpeechBlock(-1),
+        onSeekForward: () => skipCachedSpeechBlock(1),
+        onPreviousTrack: prevTarget
+          ? () => {
+              void openCachedQueueNeighbor(prevTarget, {
+                autoStartSpeech: cachedSpeechState !== 'idle',
+              });
+            }
+          : null,
+        onNextTrack: nextTarget
+          ? () => {
+              void openCachedQueueNeighbor(nextTarget, {
+                autoStartSpeech: cachedSpeechState !== 'idle',
+              });
+            }
+          : null,
+      },
+    );
+  });
+
   onMount(() => {
+    const media = window.matchMedia('(max-width: 767px)');
+    const updateViewport = () => {
+      isMobileViewport = media.matches;
+      if (!media.matches) sidebarOpen = false;
+    };
+    updateViewport();
+    media.addEventListener('change', updateViewport);
+
     const syncSidebarPreferences = () => {
       openCategories = getOpenSidebarCategories();
       sidebarUnreadOnly = getSidebarUnreadOnly();
     };
     syncSidebarPreferences();
     sidebarStateHydrated = true;
+    cachedSpeechRate = readStoredSpeechRate();
+    cachedPreferredVoiceURI = readStoredSpeechVoice();
+    cachedSpeechAutoAdvance = readStoredSpeechAutoAdvance();
+    cachedSpeechVoices = getAvailableSpeechVoices();
+
+    const refreshCachedSpeechVoices = () => {
+      cachedSpeechVoices = getAvailableSpeechVoices();
+    };
+    const syncCachedSpeechPreferences = (event?: Event) => {
+      if (
+        event &&
+        'key' in event &&
+        (event as StorageEvent).key !== null &&
+        (event as StorageEvent).key !== SPEECH_RATE_STORAGE_KEY &&
+        (event as StorageEvent).key !== SPEECH_VOICE_STORAGE_KEY &&
+        (event as StorageEvent).key !== SPEECH_AUTO_ADVANCE_STORAGE_KEY
+      ) {
+        return;
+      }
+      const nextRate = readStoredSpeechRate();
+      const nextVoice = readStoredSpeechVoice();
+      const nextAuto = readStoredSpeechAutoAdvance();
+      const rateOrVoiceChanged =
+        nextRate !== cachedSpeechRate || nextVoice !== cachedPreferredVoiceURI;
+      cachedSpeechRate = nextRate;
+      cachedPreferredVoiceURI = nextVoice;
+      cachedSpeechAutoAdvance = nextAuto;
+      if (
+        rateOrVoiceChanged &&
+        cachedSpeechState === 'speaking' &&
+        cachedSpeechBlocks.length > 0
+      ) {
+        speakCachedBlockAt(cachedSpeechBlockIndex, { scroll: false });
+      }
+    };
+    const synthTarget =
+      'speechSynthesis' in window ? window.speechSynthesis : null;
+    if (synthTarget && typeof synthTarget.addEventListener === 'function') {
+      synthTarget.addEventListener('voiceschanged', refreshCachedSpeechVoices);
+    }
+    window.addEventListener('storage', syncCachedSpeechPreferences);
+    window.addEventListener(
+      SPEECH_PREFERENCES_CHANGED_EVENT,
+      syncCachedSpeechPreferences,
+    );
     window.addEventListener(SIDEBAR_STATE_CHANGE_EVENT, syncSidebarPreferences);
     const handleFeedStateSync = (event: Event) => {
       const detail = (event as CustomEvent<FeedStateSyncEventDetail>).detail;
       if (!detail) return;
       if (detail.phase === 'apply') {
+        if (detail.mutation.type === 'rename_category') {
+          const fromTrimmed = normalizeCategory(detail.mutation.category);
+          const toTrimmed = normalizeCategory(detail.mutation.nextCategory);
+          if (fromTrimmed && sessionOpenedCategorySet.has(fromTrimmed)) {
+            const remaining = sessionOpenedCategories.filter(
+              (item) => item !== fromTrimmed && item !== toTrimmed,
+            );
+            sessionOpenedCategories = toTrimmed
+              ? [...remaining, toTrimmed]
+              : remaining;
+          }
+        } else if (detail.mutation.type === 'clear_category') {
+          const fromTrimmed = normalizeCategory(detail.mutation.category);
+          if (fromTrimmed && sessionOpenedCategorySet.has(fromTrimmed)) {
+            sessionOpenedCategories = sessionOpenedCategories.filter(
+              (item) => item !== fromTrimmed,
+            );
+          }
+        }
         pendingShellFeedMutations = [
           ...pendingShellFeedMutations,
           {
@@ -580,23 +1367,75 @@
         );
       }
     };
+    const handleStreamDefaultsSaved = (event: Event) => {
+      const detail = (
+        event as CustomEvent<
+          | {
+              sort?: 'ranked' | 'newest' | 'oldest';
+              feedFilter?: 'all' | 'unread';
+            }
+          | undefined
+        >
+      ).detail;
+      if (
+        detail?.sort === 'ranked' ||
+        detail?.sort === 'newest' ||
+        detail?.sort === 'oldest'
+      ) {
+        optimisticDefaultSort = detail.sort;
+        setSessionArticleSort(detail.sort);
+        sessionSortRevision += 1;
+      }
+      if (detail?.feedFilter === 'all' || detail?.feedFilter === 'unread') {
+        optimisticDefaultFeedFilter = detail.feedFilter;
+      }
+      if (detail?.sort || detail?.feedFilter) {
+        void persistOfflineGlobalSettings(userId, {
+          ...(detail.sort ? { defaultArticleSort: detail.sort } : {}),
+          ...(detail.feedFilter
+            ? { defaultFeedFilter: detail.feedFilter }
+            : {}),
+        }).catch(() => undefined);
+      }
+    };
+    window.addEventListener(
+      'feed-me-maybe:stream-defaults-saved',
+      handleStreamDefaultsSaved,
+    );
     window.addEventListener(FEED_STATE_SYNC_EVENT, handleFeedStateSync);
 
-    const media = window.matchMedia('(max-width: 767px)');
-    const updateViewport = () => {
-      isMobileViewport = media.matches;
-      if (!media.matches) sidebarOpen = false;
-    };
-    updateViewport();
-    media.addEventListener('change', updateViewport);
     return () => {
       window.removeEventListener(
         SIDEBAR_STATE_CHANGE_EVENT,
         syncSidebarPreferences,
       );
+      window.removeEventListener(
+        'feed-me-maybe:stream-defaults-saved',
+        handleStreamDefaultsSaved,
+      );
       window.removeEventListener(FEED_STATE_SYNC_EVENT, handleFeedStateSync);
+      window.removeEventListener('storage', syncCachedSpeechPreferences);
+      window.removeEventListener(
+        SPEECH_PREFERENCES_CHANGED_EVENT,
+        syncCachedSpeechPreferences,
+      );
+      if (
+        synthTarget &&
+        typeof synthTarget.removeEventListener === 'function'
+      ) {
+        synthTarget.removeEventListener(
+          'voiceschanged',
+          refreshCachedSpeechVoices,
+        );
+      }
+      stopCachedSpeech();
       media.removeEventListener('change', updateViewport);
     };
+  });
+
+  $effect(() => {
+    if (!canLoadSidebarIcons || openCategories.length === 0) return;
+    rememberSessionOpenedCategories(openCategories);
   });
 
   $effect(() => {
@@ -604,7 +1443,7 @@
     const targets = resolveAutoExpandedSidebarTargets(
       page.url.pathname,
       page.url.searchParams,
-      shellFeeds,
+      activeShellFeeds,
     );
     const routeKey = `${page.url.pathname}?category=${normalizeCategory(page.url.searchParams.get('category'))}&feedId=${(page.url.searchParams.get('feedId') ?? '').trim()}:${targets.expandCategory || ''}`;
     if (routeKey === lastAutoExpandedRouteKey) return;
@@ -634,7 +1473,7 @@
     return attachFocusTrap({
       container: sidebar,
       includeSummary: true,
-      initialFocus: 'first',
+      initialFocus: sidebar.contains(document.activeElement) ? false : 'first',
       initialFocusTiming: 'tick',
       wrapContainerBackward: false,
       wrapContainerForward: false,
@@ -652,6 +1491,11 @@
     if (showAddFeedModal) {
       suppressAddFeedCleanupFocus = true;
     }
+    const shouldFocusFromQuickJump = showQuickJump || pendingQuickJumpFocus;
+    if (showQuickJump) {
+      suppressQuickJumpCleanupFocus = true;
+    }
+    pendingQuickJumpFocus = false;
     addFeedBusy = false;
     showAddFeedModal = false;
     showShortcuts = false;
@@ -659,9 +1503,10 @@
     if (cachedReader?.open) {
       cachedReader.close();
     }
+    stopCachedSpeech();
     const shouldFocusFromMobileSidebar = sidebarOpen && isMobileViewport;
     sidebarOpen = false;
-    if (shouldFocusFromMobileSidebar) {
+    if (shouldFocusFromMobileSidebar || shouldFocusFromQuickJump) {
       void tick().then(() => focusMainContent());
       return;
     }
@@ -683,8 +1528,14 @@
 
   setContext(
     'openCachedArticle',
-    async (article: OfflineArticle, options?: { origin?: string | null }) => {
+    async (
+      article: OfflineArticle,
+      options?: { origin?: string | null; autoStartSpeech?: boolean },
+    ) => {
       if (!showAppShell || !cachedReader) return;
+      stopCachedSpeech();
+      cachedOutlineOpen = false;
+      cachedSpeechVoices = getAvailableSpeechVoices();
       cachedReaderOrigin = validateStreamOrigin(
         options?.origin ?? `${page.url.pathname}${page.url.search}`,
       );
@@ -693,9 +1544,16 @@
         ...article,
         url: normalizedUrl,
       };
+      const wasAlreadyOpen = cachedReader.open;
+      if (wasAlreadyOpen) {
+        cachedReader.scrollTop = 0;
+      }
       await tick();
       if (!cachedReader.open) {
         cachedReader.showModal();
+      }
+      if (wasAlreadyOpen) {
+        cachedReader.scrollTop = 0;
       }
       const scope = userId;
       const cached = await getCachedArticles(scope).catch(() => []);
@@ -718,6 +1576,10 @@
               ),
             };
           }
+        }
+        if (options?.autoStartSpeech && cachedArticle?.id === article.id) {
+          await tick();
+          startCachedSpeech({ fromTop: true });
         }
       }
     },
@@ -786,8 +1648,17 @@
     }
   }
 
-  async function openCachedQueueNeighbor(targetId: string | null) {
-    if (!targetId || cachedActionPending || !showAppShell) return;
+  async function openCachedQueueNeighbor(
+    targetId: string | null,
+    options: { bypassPending?: boolean; autoStartSpeech?: boolean } = {},
+  ) {
+    if (
+      !targetId ||
+      (cachedActionPending && !options.bypassPending) ||
+      !showAppShell
+    ) {
+      return;
+    }
     const scope = userId;
     const latestCached = await getCachedArticles(scope).catch(
       () => cachedAvailableArticles,
@@ -795,9 +1666,19 @@
     if (scope !== userId) return;
     cachedAvailableArticles = latestCached;
     const target = latestCached.find((entry) => entry.id === targetId);
-    if (!target) return;
+    if (!target) {
+      if (options?.autoStartSpeech) {
+        stopCachedSpeech();
+      }
+      return;
+    }
+    stopCachedSpeech();
+    cachedOutlineOpen = false;
     const normalizedUrl = safeExternalArticleUrl(target.url) ?? '';
-    const hideOnOpen = Boolean(data.globalSettings?.hideOnOpen);
+    const hideOnOpen =
+      data.globalSettings?.hideOnOpen !== undefined
+        ? Boolean(data.globalSettings.hideOnOpen)
+        : Boolean(cachedLayoutSummary?.globalSettings?.hideOnOpen);
     const shouldRecordOpen = shouldRecordArticleOpen(target);
     const nextRead = shouldRecordOpen
       ? applyMutationToArticle({ ...target, url: normalizedUrl }, 'open', {
@@ -805,6 +1686,18 @@
         })
       : { ...target, url: normalizedUrl };
     cachedArticle = nextRead;
+    if (cachedReader) {
+      cachedReader.scrollTop = 0;
+    }
+    await tick();
+    if (cachedReader) {
+      cachedReader.scrollTop = 0;
+    }
+    if (options?.autoStartSpeech) {
+      if (cachedReader?.open && cachedArticle?.id === target.id) {
+        startCachedSpeech({ fromTop: true });
+      }
+    }
     if (shouldRecordOpen) {
       try {
         await enqueueOfflineMutation(scope, {
@@ -831,11 +1724,18 @@
   async function updateCachedArticle(type: OfflineMutationType) {
     const article = cachedArticle;
     if (!article || cachedActionPending) return;
+    const shouldAdvanceOnDismiss =
+      type === 'hide' ||
+      type === 'thumbs_down' ||
+      (cachedReaderOrigin !== null &&
+        getQueueDismissalChange(cachedReaderOrigin, type) === true);
+    const nextNeighborBeforeDismiss = cachedQueueNeighbors.next;
     cachedActionPending = true;
     try {
       await enqueueOfflineMutation(userId, {
         articleId: article.id,
         type,
+        articleSnapshot: article,
       });
       if (cachedArticle?.id === article.id) {
         const updated = applyMutationToArticle(cachedArticle, type);
@@ -849,6 +1749,19 @@
             detail: updated,
           }),
         );
+        if (shouldAdvanceOnDismiss) {
+          const candidateNext =
+            cachedQueueNeighbors.next ?? nextNeighborBeforeDismiss;
+          const nextTarget =
+            candidateNext && candidateNext !== article.id
+              ? candidateNext
+              : null;
+          if (nextTarget) {
+            await openCachedQueueNeighbor(nextTarget, { bypassPending: true });
+          } else {
+            cachedReader?.close();
+          }
+        }
       }
       addToast('Action queued for sync', 'info');
       void refreshOfflineStatus(userId);
@@ -870,102 +1783,135 @@
     ) {
       return;
     }
-    const target = event.target instanceof Element ? event.target : null;
-    const anchor = target?.closest<HTMLAnchorElement>('a[href]');
-    if (!anchor || !cachedReader) return;
+    const target =
+      event.target instanceof Element
+        ? event.target
+        : event.target instanceof Node
+          ? event.target.parentElement
+          : null;
+    if (!target || !cachedReader) return;
+    const anchor = target.closest<HTMLAnchorElement>('a[href]');
+    if (anchor) {
+      if (anchor.closest('[aria-label="Table of contents"]')) return;
 
-    const rawHref = anchor.getAttribute('href')?.trim();
-    const cachedBaseUrl = cachedArticle
-      ? resolveArticlePrimaryExternalUrl(cachedArticle) || cachedArticle.url
-      : undefined;
-
-    if (anchor.getAttribute('data-image-link') === 'true') {
-      const img = anchor.querySelector('img');
-      const base = cachedBaseUrl ?? '';
-      const loadedSrc =
-        img &&
-        !(
-          img.complete === true &&
-          typeof img.naturalWidth === 'number' &&
-          img.naturalWidth === 0
-        )
-          ? img.currentSrc
-          : '';
-      const inlineSrc =
-        (loadedSrc ? normalizeArticleImageUrl(loadedSrc, base) : null) ??
-        normalizeArticleImageUrl(img?.getAttribute('src') ?? '', base) ??
-        parseSrcsetCandidates(img?.getAttribute('srcset') ?? '')
-          .map((entry) => normalizeArticleImageUrl(entry.url, base))
-          .find((url): url is string => Boolean(url)) ??
-        null;
-      const normalizedHref = rawHref
-        ? normalizeArticleImageUrl(rawHref, base)
-        : null;
-      const upgradesToHref = Boolean(
-        normalizedHref && isImageTargetUrl(normalizedHref),
-      );
-      const primarySrc = upgradesToHref ? normalizedHref : inlineSrc;
-      if (primarySrc) {
-        event.preventDefault();
-        const fallbackSrc =
-          upgradesToHref && inlineSrc && inlineSrc !== primarySrc
-            ? inlineSrc
-            : undefined;
-        const alt = img?.getAttribute('alt')?.trim() ?? '';
-        const figCaption =
-          anchor
-            .closest('figure')
-            ?.querySelector('figcaption')
-            ?.textContent?.replace(/\s+/g, ' ')
-            .trim() ?? '';
-        openCachedImagePreview(
-          {
-            src: primarySrc,
-            ...(fallbackSrc ? { fallbackSrc } : {}),
-            alt:
-              alt ||
-              figCaption ||
-              `Illustration for ${cachedArticle?.title || 'article'}`,
-            caption: figCaption || alt,
-            ...(!upgradesToHref && normalizedHref
-              ? { linkHref: normalizedHref }
-              : {}),
-          },
-          anchor,
+      const rawHref = anchor.getAttribute('href')?.trim();
+      const cachedBaseUrl = cachedArticle
+        ? resolveArticlePrimaryExternalUrl(cachedArticle) || cachedArticle.url
+        : undefined;
+      if (anchor.getAttribute('data-image-link') === 'true') {
+        const img = anchor.querySelector('img');
+        const base = cachedBaseUrl ?? '';
+        const loadedSrc =
+          img &&
+          !(
+            img.complete === true &&
+            typeof img.naturalWidth === 'number' &&
+            img.naturalWidth === 0
+          )
+            ? img.currentSrc
+            : '';
+        const inlineSrc =
+          (loadedSrc ? normalizeArticleImageUrl(loadedSrc, base) : null) ??
+          normalizeArticleImageUrl(img?.getAttribute('src') ?? '', base) ??
+          parseSrcsetCandidates(img?.getAttribute('srcset') ?? '')
+            .map((entry) => normalizeArticleImageUrl(entry.url, base))
+            .find((url): url is string => Boolean(url)) ??
+          null;
+        const normalizedHref = rawHref
+          ? normalizeArticleImageUrl(rawHref, base)
+          : null;
+        const upgradesToHref = Boolean(
+          normalizedHref && isImageTargetUrl(normalizedHref),
         );
+        const primarySrc = upgradesToHref ? normalizedHref : inlineSrc;
+        if (primarySrc) {
+          event.preventDefault();
+          const fallbackSrc =
+            upgradesToHref && inlineSrc && inlineSrc !== primarySrc
+              ? inlineSrc
+              : undefined;
+          const alt = img?.getAttribute('alt')?.trim() ?? '';
+          const figCaption =
+            anchor
+              .closest('figure')
+              ?.querySelector('figcaption')
+              ?.textContent?.replace(/\s+/g, ' ')
+              .trim() ?? '';
+          openCachedImagePreview(
+            {
+              src: primarySrc,
+              ...(fallbackSrc ? { fallbackSrc } : {}),
+              alt:
+                alt ||
+                figCaption ||
+                `Illustration for ${cachedArticle?.title || 'article'}`,
+              caption: figCaption || alt,
+              ...(!upgradesToHref && normalizedHref
+                ? { linkHref: normalizedHref }
+                : {}),
+            },
+            anchor,
+          );
+          return;
+        }
+      }
+
+      const fragment = extractSameDocumentFragment(rawHref, cachedBaseUrl);
+      if (fragment === null) {
         return;
       }
-    }
 
-    const fragment = extractSameDocumentFragment(rawHref, cachedBaseUrl);
-    if (fragment === null) {
+      event.preventDefault();
+      if (!fragment) return;
+
+      let targetEl = findReaderFragmentTarget(cachedReader, fragment);
+      if (!targetEl) {
+        extractArticleHeadings(cachedReader);
+        targetEl = findReaderFragmentTarget(cachedReader, fragment);
+      }
+      if (!targetEl) return;
+
+      openClosedDetailsAncestors(targetEl, cachedReader);
+
+      const focusEl = resolveReaderAnchorFocusTarget(targetEl, cachedReader);
+      if (focusEl !== targetEl) {
+        openClosedDetailsAncestors(focusEl, cachedReader);
+      }
+
+      const readerDialog = cachedReader;
+      scrollElementIntoContainer(readerDialog, focusEl, {
+        getTopOffset: () =>
+          (readerDialog.querySelector<HTMLElement>('form')?.offsetHeight ??
+            48) + 12,
+      });
+      focusEl.focus({ preventScroll: true });
       return;
     }
 
-    event.preventDefault();
-    if (!fragment) return;
-
-    let targetEl = findReaderFragmentTarget(cachedReader, fragment);
-    if (!targetEl) {
-      extractArticleHeadings(cachedReader);
-      targetEl = findReaderFragmentTarget(cachedReader, fragment);
+    if (cachedSpeechState === 'idle' || cachedSpeechBlocks.length === 0) {
+      return;
     }
-    if (!targetEl) return;
-
-    openClosedDetailsAncestors(targetEl, cachedReader);
-
-    const focusEl = resolveReaderAnchorFocusTarget(targetEl, cachedReader);
-    if (focusEl !== targetEl) {
-      openClosedDetailsAncestors(focusEl, cachedReader);
+    if (
+      typeof window !== 'undefined' &&
+      typeof window.getSelection === 'function'
+    ) {
+      const selection = window.getSelection();
+      if (
+        selection &&
+        !selection.isCollapsed &&
+        selection.toString().trim() !== ''
+      ) {
+        return;
+      }
     }
-
-    const readerDialog = cachedReader;
-    scrollElementIntoContainer(readerDialog, focusEl, {
-      getTopOffset: () =>
-        (readerDialog.querySelector<HTMLElement>('form')?.offsetHeight ?? 48) +
-        12,
-    });
-    focusEl.focus({ preventScroll: true });
+    const clickedIndex = findClickedSpeechBlockIndex(
+      cachedSpeechBlocks,
+      target,
+      { root: cachedReader },
+    );
+    if (clickedIndex >= 0) {
+      speakCachedBlockAt(clickedIndex, { scroll: false });
+    }
   }
 
   function openAddFeedModal() {
@@ -1032,21 +1978,30 @@
     return typeof navigator !== 'undefined' && navigator.onLine === false;
   }
 
+  function hasExpiredSessionAttention(): boolean {
+    return coordinatorNeedsSignIn || liveStreamNeedsSignIn;
+  }
+
   async function refreshOfflineStatus(scope: string) {
     if (typeof window === 'undefined') return;
 
     try {
       const status = await getOfflineSyncStatus(scope);
-      syncNeedsSignIn = status.needsSignIn || liveStreamNeedsSignIn;
+      if (status.needsSignIn) {
+        markSessionExpired();
+      }
+      const expired = status.needsSignIn || hasExpiredSessionAttention();
+      syncNeedsSignIn = expired;
       applyOfflineStatus(
         status.pendingCount,
-        status.state === 'blocked' || liveStreamNeedsSignIn,
+        status.state === 'blocked' || (!isOffline() && expired),
       );
     } catch {
-      syncNeedsSignIn = syncNeedsSignIn || liveStreamNeedsSignIn;
+      const expired = syncNeedsSignIn || hasExpiredSessionAttention();
+      syncNeedsSignIn = expired;
       applyOfflineStatus(
         queuedActions,
-        syncNeedsAttention || liveStreamNeedsSignIn,
+        syncNeedsAttention || (!isOffline() && expired),
       );
     }
   }
@@ -1109,13 +2064,22 @@
       const result = await retryBlockedOfflineMutations(scope, {
         fetchImpl: offlineBrowserFetch,
       });
-      const queueDrained = isOfflineQueueDrained(result) && !result.needsSignIn;
+      if (result.needsSignIn) {
+        markSessionExpired();
+      } else if (result.synced > 0) {
+        liveStreamNeedsSignIn = false;
+        clearSessionExpired();
+      }
+      const expired = result.needsSignIn || hasExpiredSessionAttention();
+      syncNeedsSignIn = expired;
+      const queueDrained = isOfflineQueueDrained(result) && !expired;
       syncing = false;
       applyOfflineStatus(
         result.remaining,
         result.state === 'blocked' ||
           result.blocked > 0 ||
-          result.conflicts > 0,
+          result.conflicts > 0 ||
+          (!isOffline() && expired),
       );
       const isSyntheticFallback = hasSyntheticOfflineFallback(page.data, data);
       const shouldRefreshFallback =
@@ -1205,7 +2169,7 @@
     // Sync on visibility change (re-opening the tab/app)
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
-        syncFeeds({ silent: true });
+        void syncFeeds({ silent: true });
       }
     };
 
@@ -1279,13 +2243,21 @@
     let notifiedBlocked = false;
     return installOfflineSync(scope, {
       onReplay: (result) => {
+        if (result.needsSignIn) {
+          markSessionExpired();
+        } else if (result.synced > 0) {
+          liveStreamNeedsSignIn = false;
+          clearSessionExpired();
+        }
+        const expired = result.needsSignIn || hasExpiredSessionAttention();
+        syncNeedsSignIn = expired;
         const hasAttentionItems =
           result.state === 'blocked' ||
           result.blocked > 0 ||
-          result.conflicts > 0;
+          result.conflicts > 0 ||
+          (!isOffline() && expired);
         pendingSyncedCount += result.synced;
-        const queueDrained =
-          isOfflineQueueDrained(result) && !result.needsSignIn;
+        const queueDrained = isOfflineQueueDrained(result) && !expired;
         applyOfflineStatus(result.remaining, hasAttentionItems);
         if (result.synced > 0) {
           void refreshOfflineStatus(scope);
@@ -1353,6 +2325,8 @@
         },
         onServerLoggedOut: () => {
           clearReaderSessionState();
+          setSessionArticleSort(null);
+          sessionSortRevision += 1;
           signedOut = true;
           signedOutSessionId = sessionId ?? '__signed_out__';
           sidebarOpen = false;
@@ -1360,6 +2334,8 @@
           showShortcuts = false;
           showQuickJump = false;
           openCategories = [];
+          sessionOpenedCategories = [];
+          lastAutoExpandedRouteKey = '';
           lastLiveFeeds = [];
           lastLiveFeedCategories = undefined;
           lastLivePinnedSearches = [];
@@ -1369,6 +2345,7 @@
           if (cachedReader?.open) {
             cachedReader.close();
           }
+          stopCachedSpeech();
           cachedArticle = null;
           cachedReaderOrigin = null;
           cachedAvailableArticles = [];
@@ -1401,6 +2378,8 @@
     void persistOfflineGlobalSettings(userId, {
       articleOpenMode: data.globalSettings.articleOpenMode || 'app',
       hideOnOpen: Boolean(data.globalSettings.hideOnOpen),
+      defaultArticleSort,
+      defaultFeedFilter,
     }).catch(() => undefined);
   });
 
@@ -1409,6 +2388,7 @@
       enabled: !import.meta.env.DEV,
       sessionId: effectiveSessionId,
       pathname: page.url.pathname,
+      setupComplete: data.setupComplete,
     }),
   );
 
@@ -1418,17 +2398,26 @@
     scope: string;
     promise: Promise<string>;
   } | null = null;
+  let lastSidebarScope: string | null = null;
   $effect.pre(() => {
     if (typeof window === 'undefined' || !showAppShell) {
       activeScopeActivation = null;
       return;
     }
     const scope = userId;
+    if (lastSidebarScope !== null && lastSidebarScope !== scope) {
+      openCategories = [];
+      sessionOpenedCategories = [];
+      lastAutoExpandedRouteKey = '';
+    }
+    lastSidebarScope = scope;
     if (activeScopeActivation && activeScopeActivation.scope === scope) {
       return;
     }
     if (activeScopeActivation && activeScopeActivation.scope !== scope) {
       clearReaderSessionState();
+      setSessionArticleSort(null);
+      sessionSortRevision += 1;
       queuedActions = 0;
       syncNeedsAttention = false;
       syncNeedsSignIn = false;
@@ -1440,6 +2429,8 @@
       cachedPinnedSearches = [];
       showQuickJump = false;
       openCategories = [];
+      sessionOpenedCategories = [];
+      lastAutoExpandedRouteKey = '';
       lastLiveFeeds = [];
       lastLiveFeedCategories = undefined;
       lastLivePinnedSearches = [];
@@ -1449,6 +2440,7 @@
       if (cachedReader?.open) {
         cachedReader.close();
       }
+      stopCachedSpeech();
     }
     const promise = activateOfflineUser(scope);
     promise.catch((error) =>
@@ -1503,10 +2495,15 @@
       ).detail;
       if (detail?.scope && detail.scope !== normalizedScope) return;
       if (typeof detail?.pendingCount === 'number') {
-        syncNeedsSignIn = Boolean(detail.needsSignIn) || liveStreamNeedsSignIn;
+        if (detail.needsSignIn) {
+          markSessionExpired();
+        }
+        const expired =
+          Boolean(detail.needsSignIn) || hasExpiredSessionAttention();
+        syncNeedsSignIn = expired;
         applyOfflineStatus(
           detail.pendingCount,
-          Boolean(detail.blocked) || liveStreamNeedsSignIn,
+          Boolean(detail.blocked) || (!isOffline() && expired),
         );
         return;
       }
@@ -1576,9 +2573,64 @@
     };
   });
 
+  $effect(() => {
+    if (!showQuickJump) {
+      quickJumpPreviouslyFocused = null;
+    }
+  });
+
   function openQuickJumpModal() {
+    suppressQuickJumpCleanupFocus = false;
+    pendingQuickJumpFocus = false;
+    quickJumpPreviouslyFocused =
+      isMobileViewport && sidebarOpen
+        ? mobileMoreButtonEl
+        : (document.activeElement as HTMLElement | null);
     if (isMobileViewport && sidebarOpen) closeSidebar(false);
     showQuickJump = true;
+  }
+  setContext('openQuickJump', openQuickJumpModal);
+
+  function isIgnoredQuickJumpModalNode(value: unknown): boolean {
+    if (!value || typeof value !== 'object') return false;
+    if (
+      sidebarEl &&
+      (value === sidebarEl ||
+        (typeof sidebarEl.contains === 'function' &&
+          sidebarEl.contains(value as Node)))
+    ) {
+      return true;
+    }
+    const el = value as {
+      hasAttribute?: (name: string) => boolean;
+      closest?: (selector: string) => unknown;
+    };
+    return Boolean(
+      el.hasAttribute?.('data-quick-jump-dialog') ||
+      el.closest?.('[data-quick-jump-dialog]'),
+    );
+  }
+
+  function hasBlockingNonSidebarModal(event: KeyboardEvent): boolean {
+    if (showAddFeedModal || showShortcuts || Boolean(cachedReader?.open)) {
+      return true;
+    }
+    return isModalTargetOrOpen(
+      isIgnoredQuickJumpModalNode(event.target) ? null : event.target,
+      {
+        activeElement: isIgnoredQuickJumpModalNode(document.activeElement)
+          ? null
+          : document.activeElement,
+        querySelector: (selector: string) => {
+          for (const el of document.querySelectorAll(selector)) {
+            if (isIgnoredQuickJumpModalNode(el)) continue;
+            if (el.hasAttribute('inert') || el.closest('[inert]')) continue;
+            return el;
+          }
+          return null;
+        },
+      },
+    );
   }
 
   type GChordAction = { type: 'route'; href: string } | { type: 'quick-jump' };
@@ -1618,14 +2670,20 @@
         openQuickJumpModal();
         return;
       }
+      const targetHref = withPreservedArticleSort(chordAction.href, page.url, {
+        defaultSort: defaultArticleSort,
+      });
       const current = `${page.url.pathname}${page.url.search}`;
-      if (current !== chordAction.href) {
-        void goto(chordAction.href);
+      if (current !== targetHref) {
+        void goto(targetHref);
       }
     },
     onGlobalShortcut: (action) => {
       if (action === 'toggle-unread') {
-        const toggleHref = getUnreadToggleHref(page.url);
+        const toggleHref = getUnreadToggleHref(page.url, {
+          defaultSort: defaultArticleSort,
+          defaultFeedFilter,
+        });
         if (!toggleHref) {
           return false;
         }
@@ -1662,12 +2720,22 @@
   $effect(() => {
     if (!showAppShell) {
       shortcutDispatcher.reset();
+      showAddFeedModal = false;
+      addFeedBusy = false;
+      showQuickJump = false;
+      showShortcuts = false;
+      sidebarOpen = false;
+      cachedArticle = null;
+      cachedReaderOrigin = null;
+      if (cachedReader?.open) {
+        cachedReader.close();
+      }
       return;
     }
 
     const handleGlobalShortcut = (event: KeyboardEvent) => {
       if (isQuickJumpShortcut(event)) {
-        if (showAddFeedModal || showShortcuts || cachedReader?.open) {
+        if (hasBlockingNonSidebarModal(event)) {
           return;
         }
         event.preventDefault();
@@ -1704,6 +2772,50 @@
     ['/', '/inbox', '/search', '/saved'].includes(item.href),
   );
   const isArticleView = $derived(isActiveArticleReaderPage(page));
+  const activeReaderMode = $derived.by<
+    'app' | 'iframe' | 'proxy' | 'archive' | null
+  >(() => {
+    if (!isArticleView) return null;
+    const urlMode = page.url.searchParams.get('mode');
+    if (
+      urlMode === 'app' ||
+      urlMode === 'iframe' ||
+      urlMode === 'proxy' ||
+      urlMode === 'archive'
+    ) {
+      return urlMode;
+    }
+    const effective = page.data.effectiveMode;
+    if (
+      effective === 'app' ||
+      effective === 'iframe' ||
+      effective === 'proxy' ||
+      effective === 'archive'
+    ) {
+      return effective;
+    }
+    const feedMode = (
+      page.data.article as { feed_open_mode?: unknown } | undefined
+    )?.feed_open_mode;
+    if (
+      feedMode === 'app' ||
+      feedMode === 'iframe' ||
+      feedMode === 'proxy' ||
+      feedMode === 'archive'
+    ) {
+      return feedMode;
+    }
+    const globalMode = page.data.globalSettings?.articleOpenMode;
+    if (
+      globalMode === 'app' ||
+      globalMode === 'iframe' ||
+      globalMode === 'proxy' ||
+      globalMode === 'archive'
+    ) {
+      return globalMode;
+    }
+    return 'app';
+  });
 
   const basePinnedSearches = $derived(
     isFallbackLayout &&
@@ -1817,9 +2929,10 @@
     }
   });
 
-  // Real-time updates via SSE
+  // Real-time updates via SSE (with lightweight auth probe on Data Saver resume)
   $effect(() => {
-    if (!showAppShell || syncNeedsSignIn) return;
+    const setupReady = data.setupComplete !== false;
+    if (!showAppShell || !setupReady) return;
 
     type NetworkInformation = { saveData?: boolean };
     type NavigatorWithConnection = Navigator & {
@@ -1829,20 +2942,40 @@
     let eventSource: EventSource | null = null;
     let reconnectTimeout: ReturnType<typeof setTimeout> | null = null;
     let probeController: AbortController | null = null;
+    let inFlightAuthProbe: Promise<void> | null = null;
+    let lastAuthProbeCompletedAt = 0;
     let reconnectAttempt = 0;
-    let authBlocked = false;
+    let authBlocked = untrack(
+      () => syncNeedsSignIn || coordinatorNeedsSignIn || liveStreamNeedsSignIn,
+    );
+    let setupBlocked = false;
     let disposed = false;
     const reconnectBaseMs = 5000;
     const reconnectMaxMs = 60_000;
-    liveStreamNeedsSignIn = false;
+    const authProbeCoalesceMs = 250;
+
+    function isSaveDataEnabled(): boolean {
+      const connection = (navigator as NavigatorWithConnection).connection;
+      return connection?.saveData === true;
+    }
+
+    function isSessionBlockedByAuth(): boolean {
+      return (
+        authBlocked ||
+        untrack(
+          () =>
+            syncNeedsSignIn || coordinatorNeedsSignIn || liveStreamNeedsSignIn,
+        )
+      );
+    }
 
     function canUseLiveUpdates() {
-      const connection = (navigator as NavigatorWithConnection).connection;
       return (
-        !authBlocked &&
+        !isSessionBlockedByAuth() &&
+        !setupBlocked &&
         document.visibilityState === 'visible' &&
         navigator.onLine !== false &&
-        connection?.saveData !== true
+        !isSaveDataEnabled()
       );
     }
 
@@ -1858,6 +2991,7 @@
         probeController.abort();
         probeController = null;
       }
+      inFlightAuthProbe = null;
     }
 
     function closeConnection() {
@@ -1882,47 +3016,129 @@
       }, exponentialDelay + jitter);
     }
 
-    async function probeAuthOrReconnect() {
-      if (disposed || !canUseLiveUpdates()) return;
-      abortProbe();
-      const controller = new AbortController();
-      probeController = controller;
-      try {
-        const res = await fetch('/api/events', {
-          method: 'GET',
-          headers: { Accept: 'text/event-stream' },
-          cache: 'no-store',
-          credentials: 'same-origin',
-          signal: controller.signal,
-        });
-        if (probeController === controller) {
-          probeController = null;
-        }
-        controller.abort();
-        if (disposed) return;
-
-        if (res.status === 401) {
-          authBlocked = true;
-          closeConnection();
-          if (!liveStreamNeedsSignIn) {
-            liveStreamNeedsSignIn = true;
-            syncNeedsSignIn = true;
-            applyOfflineStatus(queuedActions, true);
-            addToast(
-              'Session expired — sign in to resume live updates',
-              'warning',
-            );
-          }
-          return;
-        }
-      } catch {
-        if (probeController === controller) {
-          probeController = null;
-        }
-        if (disposed) return;
+    function checkSessionAuthLightweight(
+      options: { reconnectOnSuccess?: boolean; coalesce?: boolean } = {},
+    ): Promise<void> {
+      const { reconnectOnSuccess = false, coalesce = true } = options;
+      if (
+        disposed ||
+        document.visibilityState !== 'visible' ||
+        navigator.onLine === false
+      ) {
+        return Promise.resolve();
+      }
+      if (inFlightAuthProbe) {
+        return inFlightAuthProbe;
+      }
+      if (
+        coalesce &&
+        lastAuthProbeCompletedAt > 0 &&
+        Date.now() - lastAuthProbeCompletedAt < authProbeCoalesceMs
+      ) {
+        return Promise.resolve();
       }
 
-      scheduleReconnect();
+      const controller = new AbortController();
+      probeController = controller;
+      let run: Promise<void> | null = null;
+      run = (async () => {
+        let shouldScheduleReconnect = reconnectOnSuccess;
+        try {
+          const res = await fetch('/api/events', {
+            method: 'HEAD',
+            cache: 'no-store',
+            credentials: 'same-origin',
+            signal: controller.signal,
+          });
+          if (probeController === controller) {
+            probeController = null;
+          }
+          controller.abort();
+          if (disposed) return;
+
+          if (res.status === 401) {
+            authBlocked = true;
+            shouldScheduleReconnect = false;
+            closeConnection();
+            const alreadyExpired = untrack(
+              () =>
+                syncNeedsSignIn ||
+                coordinatorNeedsSignIn ||
+                liveStreamNeedsSignIn,
+            );
+            liveStreamNeedsSignIn = true;
+            markSessionExpired();
+            syncNeedsSignIn = true;
+            applyOfflineStatus(
+              untrack(() => queuedActions),
+              true,
+            );
+            if (!alreadyExpired) {
+              addToast(
+                isSaveDataEnabled()
+                  ? 'Session expired — sign in to sync'
+                  : 'Session expired — sign in to resume live updates',
+                'warning',
+              );
+            }
+            return;
+          }
+
+          if (res.status === 409) {
+            setupBlocked = true;
+            shouldScheduleReconnect = false;
+            closeConnection();
+            return;
+          }
+
+          if (
+            res.status === 204 ||
+            res.headers.get('x-session-authenticated') === '1'
+          ) {
+            const wasBlocked = isSessionBlockedByAuth();
+            authBlocked = false;
+            if (wasBlocked) {
+              liveStreamNeedsSignIn = false;
+              clearSessionExpired();
+              void retryBlockedOfflineMutations(userId, {
+                fetchImpl: offlineBrowserFetch,
+              })
+                .then(() => refreshOfflineStatus(userId))
+                .catch(() => refreshOfflineStatus(userId));
+            }
+            if (!isSaveDataEnabled()) {
+              shouldScheduleReconnect = false;
+              connect();
+            }
+            return;
+          }
+        } catch {
+          if (probeController === controller) {
+            probeController = null;
+          }
+          if (disposed) return;
+        } finally {
+          if (inFlightAuthProbe === run) {
+            inFlightAuthProbe = null;
+            lastAuthProbeCompletedAt = Date.now();
+          }
+        }
+
+        if (shouldScheduleReconnect) {
+          scheduleReconnect();
+        }
+      })();
+
+      inFlightAuthProbe = run;
+      return run;
+    }
+
+    async function probeAuthOrReconnect() {
+      if (disposed || isSaveDataEnabled()) return;
+      await checkSessionAuthLightweight({
+        reconnectOnSuccess: true,
+        coalesce: false,
+      });
     }
 
     let hasConnectedOnce = false;
@@ -1937,8 +3153,12 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ids: [targetId] }),
       })
-        .then((res) =>
-          res.ok
+        .then((res) => {
+          if (res.status === 401) {
+            markSessionExpired();
+            return null;
+          }
+          return res.ok
             ? (res.json() as Promise<{
                 articles?: Array<
                   OfflineArticle & {
@@ -1946,8 +3166,8 @@
                   }
                 >;
               }>)
-            : null,
-        )
+            : null;
+        })
         .then((payload) => {
           if (
             disposed ||
@@ -1999,8 +3219,13 @@
         hasConnectedOnce = true;
         sawDisconnect = false;
         reconnectAttempt = 0;
-        if (liveStreamNeedsSignIn) {
+        authBlocked = false;
+        if (
+          liveStreamNeedsSignIn ||
+          untrack(() => coordinatorNeedsSignIn || syncNeedsSignIn)
+        ) {
           liveStreamNeedsSignIn = false;
+          clearSessionExpired();
           void refreshOfflineStatus(userId);
         }
         if (isReconnect) {
@@ -2089,30 +3314,84 @@
       };
     }
 
+    const handleShellResume = () => {
+      if (disposed || document.visibilityState !== 'visible') return;
+      if (navigator.onLine === false) return;
+      if (isSaveDataEnabled()) {
+        if (eventSource) {
+          closeConnection();
+        }
+        void checkSessionAuthLightweight({
+          reconnectOnSuccess: false,
+          coalesce: true,
+        });
+        return;
+      }
+      if (isSessionBlockedByAuth()) {
+        void checkSessionAuthLightweight({
+          reconnectOnSuccess: true,
+          coalesce: true,
+        });
+        return;
+      }
+      reconnectAttempt = 0;
+      connect();
+    };
+
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
-        reconnectAttempt = 0;
-        connect();
+        handleShellResume();
       } else {
         closeConnection();
       }
     };
-    const handleOnline = () => connect();
+    const handleFocus = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (isSaveDataEnabled() || isSessionBlockedByAuth()) {
+        handleShellResume();
+      }
+    };
+    const handleOnline = () => handleShellResume();
     const handleOffline = () => {
       sawDisconnect = true;
       cancelScheduledOfflineArticleBodyRefresh();
       closeConnection();
     };
 
+    const unsubscribeAuth = subscribeSessionAuth((expired) => {
+      if (expired) {
+        authBlocked = true;
+        closeConnection();
+      } else {
+        authBlocked = false;
+      }
+    });
     document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('focus', handleFocus);
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
-    connect();
+    if (document.visibilityState === 'visible' && navigator.onLine !== false) {
+      if (isSaveDataEnabled()) {
+        void checkSessionAuthLightweight({
+          reconnectOnSuccess: false,
+          coalesce: true,
+        });
+      } else if (isSessionBlockedByAuth()) {
+        void checkSessionAuthLightweight({
+          reconnectOnSuccess: true,
+          coalesce: true,
+        });
+      } else {
+        connect();
+      }
+    }
 
     return () => {
       disposed = true;
+      unsubscribeAuth();
       cancelScheduledOfflineArticleBodyRefresh();
       document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('focus', handleFocus);
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
       closeConnection();
@@ -2288,22 +3567,52 @@
           : 'max-md:invisible'}"
         class:translate-x-0={sidebarOpen}
         class:-translate-x-full={!sidebarOpen}
-        inert={isMobileViewport && !sidebarOpen}
+        inert={(isMobileViewport && !sidebarOpen) || showQuickJump}
         role={isMobileViewport && sidebarOpen ? 'dialog' : undefined}
         aria-modal={isMobileViewport && sidebarOpen ? 'true' : undefined}
         aria-label="Application navigation"
       >
-        <div class="flex items-center justify-between p-2">
+        <div class="flex items-center justify-between gap-2 p-2">
           <a
-            href="/"
+            href={withPreservedArticleSort('/', page.url, {
+              defaultSort: defaultArticleSort,
+            })}
             data-sveltekit-preload-data
             class="hidden items-center gap-2 no-underline md:inline-flex"
           >
-            <BrandMark size={32} class="shrink-0" />
+            <BrandMark
+              size={32}
+              loading="lazy"
+              decoding="async"
+              class="shrink-0"
+            />
             <span class="gradient-text text-lg font-bold tracking-tight">
               Feed Me <span class="italic">Maybe</span>
             </span>
           </a>
+          <button
+            type="button"
+            data-quick-jump-trigger
+            aria-haspopup="dialog"
+            title="Quick jump (⌘K)"
+            class="btn preset-tonal inline-flex h-9 items-center gap-1.5 rounded-full px-3 text-xs font-medium md:hidden"
+            onclick={openQuickJumpModal}
+          >
+            <svg
+              xmlns="http://www.w3.org/2000/svg"
+              width="15"
+              height="15"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              aria-hidden="true"
+            >
+              <circle cx="11" cy="11" r="7" />
+              <path d="m20 20-4-4" />
+            </svg>
+            <span>Jump</span>
+          </button>
           {#if isMobileViewport && sidebarOpen}
             <button
               type="button"
@@ -2335,7 +3644,9 @@
           >
             {#each navItems as item (item.href)}
               <a
-                href={withPreservedArticleSort(item.href, page.url)}
+                href={withPreservedArticleSort(item.href, page.url, {
+                  defaultSort: defaultArticleSort,
+                })}
                 data-sveltekit-preload-data
                 class={'nav-item' +
                   (isCurrentNavItem(item.href) ? ' nav-item-active' : '')}
@@ -2431,7 +3742,7 @@
                 Sources
               </div>
               <div class="flex items-center gap-1.5">
-                {#if shellFeeds.length > 0}
+                {#if activeShellFeeds.length > 0}
                   <button
                     type="button"
                     data-sidebar-unread-toggle
@@ -2473,11 +3784,11 @@
                 </button>
               </div>
             </div>
-            {#if shellFeeds.length > 0}
+            {#if activeShellFeeds.length > 0}
               {@const activeCategoryParam = normalizeCategory(
                 page.url.searchParams.get('category'),
               )}
-              <div class="mt-1 flex flex-col gap-1">
+              <div class="mt-1 flex flex-col gap-1" data-sidebar-sources>
                 {#if sidebarFilteredSources.groups.length === 0}
                   <p class="px-3 py-2 text-xs text-surface-300">
                     No unread sources
@@ -2488,6 +3799,9 @@
                       {@const isFolderOpen = sidebarStateHydrated
                         ? openCategorySet.has(group.category)
                         : ssrAutoExpand.expandCategory === group.category}
+                      {@const keepFolderMounted =
+                        canLoadSidebarIcons &&
+                        sessionOpenedCategorySet.has(group.category)}
                       {@const folderPanelId = `sidebar-folder-panel-${groupIndex}`}
                       {@const isCategoryStreamActive =
                         (page.url.pathname === '/' ||
@@ -2511,6 +3825,11 @@
                                 group.category,
                                 nextOpen,
                               );
+                              if (nextOpen && canLoadSidebarIcons) {
+                                rememberSessionOpenedCategories([
+                                  group.category,
+                                ]);
+                              }
                             }}
                           >
                             <svg
@@ -2539,6 +3858,7 @@
                               group.category,
                               page.url.pathname === '/inbox',
                               activeArticleSort,
+                              defaultArticleSort,
                             )}
                             data-sveltekit-preload-data
                             aria-current={!isFolderOpen &&
@@ -2559,8 +3879,14 @@
                             {/if}
                           </a>
                         </div>
-                        {#if isFolderOpen}
-                          <div id={folderPanelId} class="nav-folder-children">
+                        {#if isFolderOpen || keepFolderMounted}
+                          <div
+                            id={folderPanelId}
+                            class="nav-folder-children"
+                            style:display={isFolderOpen ? undefined : 'none'}
+                            hidden={!isFolderOpen ? true : undefined}
+                            inert={!isFolderOpen}
+                          >
                             <div
                               class="nav-folder-pills"
                               role="group"
@@ -2568,7 +3894,8 @@
                             >
                               <a
                                 class={'nav-folder-pill' +
-                                  (page.url.pathname === '/' &&
+                                  (isFolderOpen &&
+                                  page.url.pathname === '/' &&
                                   activeCategoryParam === group.category
                                     ? ' nav-folder-pill-active'
                                     : '')}
@@ -2576,9 +3903,11 @@
                                   group.category,
                                   false,
                                   activeArticleSort,
+                                  defaultArticleSort,
                                 )}
                                 data-sveltekit-preload-data
-                                aria-current={page.url.pathname === '/' &&
+                                aria-current={isFolderOpen &&
+                                page.url.pathname === '/' &&
                                 activeCategoryParam === group.category
                                   ? 'page'
                                   : undefined}
@@ -2587,7 +3916,8 @@
                               </a>
                               <a
                                 class={'nav-folder-pill' +
-                                  (page.url.pathname === '/inbox' &&
+                                  (isFolderOpen &&
+                                  page.url.pathname === '/inbox' &&
                                   activeCategoryParam === group.category
                                     ? ' nav-folder-pill-active'
                                     : '')}
@@ -2595,9 +3925,11 @@
                                   group.category,
                                   true,
                                   activeArticleSort,
+                                  defaultArticleSort,
                                 )}
                                 data-sveltekit-preload-data
-                                aria-current={page.url.pathname === '/inbox' &&
+                                aria-current={isFolderOpen &&
+                                page.url.pathname === '/inbox' &&
                                 activeCategoryParam === group.category
                                   ? 'page'
                                   : undefined}
@@ -2606,7 +3938,8 @@
                               </a>
                               <a
                                 class={'nav-folder-pill' +
-                                  (page.url.pathname === '/digest' &&
+                                  (isFolderOpen &&
+                                  page.url.pathname === '/digest' &&
                                   activeCategoryParam === group.category
                                     ? ' nav-folder-pill-active'
                                     : '')}
@@ -2614,7 +3947,8 @@
                                   group.category,
                                 )}"
                                 data-sveltekit-preload-data
-                                aria-current={page.url.pathname === '/digest' &&
+                                aria-current={isFolderOpen &&
+                                page.url.pathname === '/digest' &&
                                 activeCategoryParam === group.category
                                   ? 'page'
                                   : undefined}
@@ -2623,14 +3957,19 @@
                               </a>
                             </div>
                             {#each group.feeds as feed (feed.id)}
-                              {@render feedLink(feed, true)}
+                              {@render feedLink(
+                                feed,
+                                group.category,
+                                true,
+                                isFolderOpen,
+                              )}
                             {/each}
                           </div>
                         {/if}
                       </div>
                     {:else}
                       {#each group.feeds as feed (feed.id)}
-                        {@render feedLink(feed, false)}
+                        {@render feedLink(feed, '', false, true)}
                       {/each}
                     {/if}
                   {/each}
@@ -2638,21 +3977,34 @@
               </div>
               {#snippet feedLink(
                 feed: (typeof shellFeeds)[number],
+                category: string,
                 indented: boolean,
+                isVisible: boolean,
               )}
+                {@const showFeedIcon =
+                  canLoadSidebarIcons &&
+                  (!category ||
+                    openCategorySet.has(category) ||
+                    sessionOpenedCategorySet.has(category))}
+                {@const isActiveFeedRoute =
+                  isVisible && page.url.pathname === `/feeds/${feed.id}`}
                 <a
-                  href={withPreservedArticleSort(`/feeds/${feed.id}`, page.url)}
-                  aria-current={page.url.pathname === `/feeds/${feed.id}`
-                    ? 'page'
-                    : undefined}
+                  href={buildFeedStreamHref(feed.id, page.url, {
+                    sidebarUnreadOnly,
+                    defaultSort: defaultArticleSort,
+                    defaultFeedFilter,
+                    encodeId: false,
+                  })}
+                  aria-current={isActiveFeedRoute ? 'page' : undefined}
                   data-sveltekit-preload-data
                   class={'nav-item nav-item-subtle' +
                     (indented ? ' nav-item-indented' : '') +
-                    (page.url.pathname === `/feeds/${feed.id}`
-                      ? ' nav-item-active'
-                      : '')}
+                    (isActiveFeedRoute ? ' nav-item-active' : '')}
                 >
-                  <FeedIcon src={feed.icon_url} variant="sidebar" />
+                  <FeedIcon
+                    src={showFeedIcon ? feed.icon_url : null}
+                    variant="sidebar"
+                  />
                   <span class="min-w-0 flex-1 truncate">
                     {feed.title || 'Untitled'}
                   </span>
@@ -2942,9 +4294,9 @@
         id="main-content"
         bind:this={mainContentEl}
         tabindex="-1"
-        class="relative flex-1 overflow-auto focus:outline-none md:p-8"
+        class="relative flex-1 overflow-auto md:p-8"
         aria-busy={Boolean(navigating.to)}
-        inert={isMobileViewport && sidebarOpen}
+        inert={(isMobileViewport && sidebarOpen) || showQuickJump}
       >
         {@render children()}
       </main>
@@ -2957,7 +4309,7 @@
           ? 'bottom-[calc(var(--fmm-reader-bar-height)+1px+env(safe-area-inset-bottom))]'
           : 'bottom-[calc(var(--fmm-mobile-nav-height)+env(safe-area-inset-bottom))]'}"
         role="status"
-        inert={isMobileViewport && sidebarOpen}
+        inert={(isMobileViewport && sidebarOpen) || showQuickJump}
       >
         {#if offlineState === 'blocked'}
           <span>Sync needs attention</span>
@@ -3003,11 +4355,13 @@
       <nav
         class="mobile-core-nav md:hidden"
         aria-label="Mobile primary navigation"
-        inert={isMobileViewport && sidebarOpen}
+        inert={(isMobileViewport && sidebarOpen) || showQuickJump}
       >
         {#each mobileCoreItems as item (item.href)}
           <a
-            href={withPreservedArticleSort(item.href, page.url)}
+            href={withPreservedArticleSort(item.href, page.url, {
+              defaultSort: defaultArticleSort,
+            })}
             data-sveltekit-preload-data
             class={'mobile-core-nav-link' +
               (isCurrentNavItem(item.href, {
@@ -3093,7 +4447,7 @@
     <dialog
       bind:this={cachedReader}
       aria-labelledby="offline-article-title"
-      class="fixed inset-0 m-auto max-h-[90dvh] w-[min(45rem,calc(100%-2rem))] overflow-auto rounded-md bg-surface-900 p-5 text-surface-100 backdrop:bg-black/70 md:p-8"
+      class="fixed inset-0 m-auto max-h-[90dvh] w-[min(45rem,calc(100%-2rem))] overflow-auto rounded-md bg-surface-900 px-5 py-0 text-surface-100 backdrop:bg-black/70 md:px-8"
       onclick={handleCachedReaderClick}
       oncancel={(event) => {
         if (cachedPreviewImage) {
@@ -3101,23 +4455,34 @@
           closeCachedImagePreview(true);
         }
       }}
+      onkeydown={handleCachedReaderKeydown}
       onclose={() => {
+        const originToRestore = cachedReaderOrigin;
+        stopCachedSpeech();
         closeCachedImagePreview(false);
         cachedHeroBroken = false;
+        cachedOutlineOpen = false;
+        cachedOutlineHeadings = [];
+        if (cachedReader) {
+          cachedReader.scrollTop = 0;
+        }
         cachedArticle = null;
         cachedReaderOrigin = null;
+        if (originToRestore && isActiveArticleReaderPage(page)) {
+          void goto(originToRestore, { replace: true }).catch(() => undefined);
+        }
       }}
     >
       <form
         method="dialog"
-        class="sticky top-0 z-10 mb-4 flex items-center justify-between gap-3 bg-surface-900 py-2"
+        class="sticky top-0 z-20 mb-4 flex items-center justify-between gap-3 bg-surface-900 pt-4 pb-2 md:pt-6"
       >
         <span class="text-sm text-surface-300">Offline article</span>
         <div class="flex items-center gap-2">
           {#if cachedQueueNeighbors.previous || cachedQueueNeighbors.next}
             <button
               type="button"
-              class="btn preset-tonal"
+              class="btn preset-tonal min-h-11 px-3"
               disabled={!cachedQueueNeighbors.previous || cachedActionPending}
               onclick={() =>
                 openCachedQueueNeighbor(cachedQueueNeighbors.previous)}
@@ -3126,14 +4491,17 @@
             </button>
             <button
               type="button"
-              class="btn preset-tonal"
+              class="btn preset-tonal min-h-11 px-3"
               disabled={!cachedQueueNeighbors.next || cachedActionPending}
               onclick={() => openCachedQueueNeighbor(cachedQueueNeighbors.next)}
             >
               Next
             </button>
           {/if}
-          <button type="submit" class="btn preset-filled-surface-200-800">
+          <button
+            type="submit"
+            class="btn preset-filled-surface-200-800 min-h-11 px-3"
+          >
             Close
           </button>
         </div>
@@ -3174,6 +4542,7 @@
         {/if}
         <h1
           id="offline-article-title"
+          bind:this={cachedArticleTitleEl}
           class="{offlineByline ? 'mb-2' : 'mb-4'} text-2xl font-semibold"
         >
           {cachedArticle.title}
@@ -3182,7 +4551,247 @@
           <p class="mb-4 text-sm text-surface-300">{offlineByline}</p>
         {/if}
         {#if offlineBody}
-          <div class="prose-glass overflow-x-auto">
+          <div
+            class="mb-4 flex flex-col gap-2 rounded-sm border border-white/10 bg-surface-950/60 p-3"
+            role="group"
+            aria-label="Read aloud controls"
+          >
+            <div class="flex flex-wrap items-center gap-1.5">
+              {#if cachedSpeechState === 'idle'}
+                <button
+                  type="button"
+                  class="btn preset-tonal min-h-11 px-3 text-xs"
+                  aria-label="Listen to offline article"
+                  title="Listen to article (p)"
+                  onclick={() => startCachedSpeech()}
+                >
+                  Listen
+                </button>
+              {:else}
+                <button
+                  type="button"
+                  class="btn preset-tonal min-h-11 px-3 text-xs"
+                  aria-label={cachedSpeechState === 'speaking'
+                    ? 'Pause reading aloud'
+                    : 'Resume reading aloud'}
+                  title={cachedSpeechState === 'speaking'
+                    ? 'Pause reading aloud (p)'
+                    : 'Resume reading aloud (p)'}
+                  onclick={toggleCachedSpeech}
+                >
+                  {cachedSpeechState === 'speaking' ? 'Pause' : 'Resume'}
+                </button>
+                <button
+                  type="button"
+                  class="btn preset-tonal min-h-11 px-3 text-xs"
+                  aria-label="Stop reading aloud"
+                  title="Stop reading aloud (Shift+P)"
+                  onclick={stopCachedSpeech}
+                >
+                  Stop
+                </button>
+                <button
+                  type="button"
+                  class="btn preset-tonal min-h-11 px-3 text-xs"
+                  disabled={cachedSpeechBlockIndex <= 0}
+                  aria-label="Previous spoken block"
+                  title="Previous spoken block (←)"
+                  onclick={() => skipCachedSpeechBlock(-1)}
+                >
+                  Previous
+                </button>
+                <button
+                  type="button"
+                  class="btn preset-tonal min-h-11 px-3 text-xs"
+                  disabled={cachedSpeechBlockIndex >=
+                    cachedSpeechBlocks.length - 1}
+                  aria-label="Next spoken block"
+                  title="Next spoken block (→)"
+                  onclick={() => skipCachedSpeechBlock(1)}
+                >
+                  Next
+                </button>
+              {/if}
+              <button
+                type="button"
+                class="btn preset-tonal min-h-11 px-3 text-xs"
+                disabled={cachedSpeechRate <= MIN_SPEECH_RATE}
+                aria-label="Slower speech speed"
+                title="Decrease speech speed (,)"
+                onclick={() => adjustCachedSpeechRate(-SPEECH_RATE_STEP)}
+              >
+                Slower
+              </button>
+              <span
+                class="inline-flex min-h-11 min-w-14 items-center justify-center rounded border border-white/10 bg-white/5 px-2.5 text-xs font-semibold tabular-nums text-primary-300"
+                role="status"
+                aria-live="polite"
+              >
+                {cachedFormattedSpeechRate}
+              </span>
+              <button
+                type="button"
+                class="btn preset-tonal min-h-11 px-3 text-xs"
+                disabled={cachedSpeechRate >= MAX_SPEECH_RATE}
+                aria-label="Faster speech speed"
+                title="Increase speech speed (.)"
+                onclick={() => adjustCachedSpeechRate(SPEECH_RATE_STEP)}
+              >
+                Faster
+              </button>
+            </div>
+            <div class="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_auto]">
+              <label class="flex items-center gap-2 text-xs text-surface-300">
+                <span class="shrink-0 font-medium">Voice</span>
+                <select
+                  data-cached-reader-speech-voice
+                  class="select glass-input min-h-11 flex-1 text-xs"
+                  use:syncSelectElementValue={{
+                    value: cachedSelectedVoiceValue,
+                    count: cachedSpeechVoices.length,
+                  }}
+                  onchange={handleCachedVoiceChange}
+                >
+                  <option value="" selected={cachedSelectedVoiceValue === ''}>
+                    Automatic (article language)
+                  </option>
+                  {#if cachedPreferredVoiceURI && cachedSpeechVoices.length === 0}
+                    <option
+                      value={cachedPreferredVoiceURI}
+                      selected={cachedSelectedVoiceValue ===
+                        cachedPreferredVoiceURI}
+                    >
+                      Saved voice ({cachedPreferredVoiceURI})
+                    </option>
+                  {/if}
+                  {#each cachedGroupedSpeechVoices as group (group.lang)}
+                    <optgroup label={group.label}>
+                      {#each group.voices as voice (voice.voiceURI || `${voice.name}-${voice.lang}`)}
+                        {@const voiceOptionValue = voice.voiceURI || voice.name}
+                        <option
+                          value={voiceOptionValue}
+                          selected={cachedSelectedVoiceValue ===
+                            voiceOptionValue}
+                        >
+                          {voice.name}{voice.default ? ' · Default' : ''}
+                        </option>
+                      {/each}
+                    </optgroup>
+                  {/each}
+                </select>
+              </label>
+              <ToggleButton
+                data-cached-reader-speech-auto-advance
+                pressed={cachedSpeechAutoAdvance}
+                label="Auto-advance"
+                accessibleLabel="Auto-advance to next article"
+                title="Automatically continue reading the next cached article"
+                class="btn preset-tonal min-h-11 px-3 text-xs"
+                pressedClass="!border-primary-400/40 !bg-primary-500/15 !text-primary-300"
+                onclick={toggleCachedSpeechAutoAdvance}
+              />
+            </div>
+          </div>
+
+          {#if hasCachedOutline}
+            <nav
+              aria-label="Table of contents"
+              class="mb-4 border"
+              style="overflow-anchor: none; background: color-mix(in oklch, var(--color-surface-900) 65%, transparent); border-color: color-mix(in oklch, var(--color-surface-100) 12%, transparent); border-radius: 2px;"
+            >
+              <button
+                type="button"
+                class="flex min-h-11 w-full items-center justify-between gap-3 px-4 py-2.5 text-left text-xs font-semibold tracking-wide text-surface-200 transition-colors hover:bg-white/[0.03]"
+                aria-expanded={cachedOutlineOpen}
+                aria-controls="cached-reader-outline-list"
+                onclick={() => {
+                  cachedOutlineOpen = !cachedOutlineOpen;
+                }}
+              >
+                <span class="flex items-center gap-2">
+                  <svg
+                    xmlns="http://www.w3.org/2000/svg"
+                    width="14"
+                    height="14"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    aria-hidden="true"
+                    style="color: var(--color-primary-400);"
+                  >
+                    <line x1="8" y1="6" x2="21" y2="6" />
+                    <line x1="8" y1="12" x2="21" y2="12" />
+                    <line x1="8" y1="18" x2="21" y2="18" />
+                    <line x1="3" y1="6" x2="3.01" y2="6" />
+                    <line x1="3" y1="12" x2="3.01" y2="12" />
+                    <line x1="3" y1="18" x2="3.01" y2="18" />
+                  </svg>
+                  <span>Table of contents</span>
+                  <span
+                    class="rounded bg-white/10 px-1.5 py-0.5 text-[11px] font-medium text-surface-300"
+                  >
+                    {cachedOutlineHeadings.length}
+                  </span>
+                </span>
+                <svg
+                  xmlns="http://www.w3.org/2000/svg"
+                  width="14"
+                  height="14"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                  class="transition-transform duration-150 {cachedOutlineOpen
+                    ? 'rotate-180'
+                    : ''}"
+                >
+                  <path d="m6 9 6 6 6-6" />
+                </svg>
+              </button>
+              {#if cachedOutlineOpen}
+                <ol
+                  id="cached-reader-outline-list"
+                  class="max-h-60 overflow-y-auto border-t border-white/10 px-2 py-2 text-sm"
+                >
+                  {#each cachedOutlineHeadings as heading (heading.id)}
+                    {@const depth = Math.max(
+                      0,
+                      heading.level - minCachedOutlineLevel,
+                    )}
+                    <li>
+                      <a
+                        href={`#${heading.id}`}
+                        onclick={(event) =>
+                          handleCachedOutlineLinkClick(event, heading.id)}
+                        class="block truncate rounded-sm border-l-2 border-transparent py-1.5 pr-2.5 text-[13px] leading-snug text-surface-200 no-underline transition-colors hover:bg-white/[0.04]"
+                        style="padding-left: {(0.625 + depth * 0.875).toFixed(
+                          3,
+                        )}rem;"
+                      >
+                        {heading.text}
+                      </a>
+                    </li>
+                  {/each}
+                </ol>
+              {/if}
+            </nav>
+          {/if}
+
+          {#if cachedSpeechState !== 'idle' && cachedSpeechDescription}
+            <span id={CACHED_READER_SPEECH_DESCRIPTION_ID} class="sr-only">
+              {cachedSpeechDescription}
+            </span>
+          {/if}
+          <div
+            bind:this={cachedArticleBodyEl}
+            class="prose-glass overflow-x-auto"
+          >
             <!-- eslint-disable-next-line svelte/no-at-html-tags -->
             {@html renderContent(
               offlineBody,
@@ -3193,183 +4802,188 @@
           <p>This article’s text is unavailable offline.</p>
         {/if}
         <div
-          class="mt-4 flex flex-wrap gap-2"
-          role="group"
-          aria-label="Offline article actions"
+          class="sticky bottom-0 z-20 mt-4 flex flex-col gap-2.5 border-t border-white/10 bg-surface-900 pt-3 pb-5 md:pb-6"
         >
-          <button
-            type="button"
-            class="btn preset-tonal"
-            disabled={cachedActionPending}
-            onclick={() =>
-              updateCachedArticle(cachedArticle?.read ? 'unread' : 'read')}
-          >
-            {cachedArticle.read ? 'Mark unread' : 'Mark read'}
-          </button>
-          <button
-            type="button"
-            class="btn preset-tonal"
-            disabled={cachedActionPending}
-            onclick={() =>
-              updateCachedArticle(cachedArticle?.saved ? 'unsave' : 'save')}
-          >
-            {cachedArticle.saved ? 'Unsave' : 'Save'}
-          </button>
-          <button
-            type="button"
-            class="btn preset-tonal"
-            disabled={cachedActionPending}
-            onclick={() =>
-              updateCachedArticle(
-                (cachedArticle?.hidden &&
-                  cachedArticle?.hide_reason !== 'hide_on_open' &&
-                  !cachedArticle?.hide_on_open) ||
-                  cachedArticle?.rejected ||
-                  cachedArticle?.thumbs_down
-                  ? 'restore'
-                  : 'hide',
-              )}
-          >
-            {(cachedArticle.hidden &&
-              cachedArticle.hide_reason !== 'hide_on_open' &&
-              !cachedArticle.hide_on_open) ||
-            cachedArticle.rejected ||
-            cachedArticle.thumbs_down
-              ? 'Restore'
-              : 'Hide'}
-          </button>
-          {#if cachedArticleSourceHref}
-            <a
-              href={cachedArticleSourceHref}
-              target="_blank"
-              rel="noopener noreferrer"
-              class="btn preset-tonal inline-flex items-center gap-1.5 no-underline"
+          {#if toasts.length > 0}
+            <div
+              class="app-toasts flex max-h-[30dvh] w-full flex-col gap-2 overflow-y-auto"
+              aria-live="polite"
+              aria-atomic="false"
             >
-              <span>Open source</span>
-              <svg
-                xmlns="http://www.w3.org/2000/svg"
-                width="14"
-                height="14"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                aria-hidden="true"
-              >
-                <path d="M15 3h6v6" />
-                <path d="M10 14 21 3" />
-                <path
-                  d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"
-                />
-              </svg>
-            </a>
+              {#each toasts as toast (toast.id)}
+                {@render toastCard(toast)}
+              {/each}
+            </div>
           {/if}
-        </div>
-        {#if cachedPreviewImage}
           <div
-            role="dialog"
-            tabindex="-1"
-            aria-modal="true"
-            aria-label="Article image viewer"
-            class="fixed inset-0 z-50 flex flex-col justify-between bg-black/95"
-            onkeydown={(event) => {
-              if (event.key === 'Escape') {
-                event.preventDefault();
-                event.stopPropagation();
-                closeCachedImagePreview(true);
-              }
-            }}
-            onclick={(event) => {
-              event.stopPropagation();
-              const target =
-                event.target instanceof Element ? event.target : null;
-              if (
-                target &&
-                !target.closest('img, button, a, [data-cached-preview-footer]')
-              ) {
-                closeCachedImagePreview(true);
-              }
-            }}
+            class="flex flex-wrap gap-2"
+            role="group"
+            aria-label="Offline article actions"
           >
-            <div class="flex items-center justify-end px-4 pt-4 pb-2">
-              <button
-                type="button"
-                bind:this={cachedPreviewCloseBtn}
-                class="action-btn h-10 w-10 rounded-full !bg-white/10 !p-0 !text-white hover:!bg-white/15"
-                aria-label="Close image viewer"
-                onclick={() => closeCachedImagePreview(true)}
+            <button
+              type="button"
+              class="btn preset-tonal min-h-11 px-3"
+              disabled={cachedActionPending}
+              onclick={() =>
+                updateCachedArticle(cachedArticle?.read ? 'unread' : 'read')}
+            >
+              {cachedArticle.read ? 'Mark unread' : 'Mark read'}
+            </button>
+            <button
+              type="button"
+              class="btn preset-tonal min-h-11 px-3"
+              disabled={cachedActionPending}
+              onclick={() =>
+                updateCachedArticle(cachedArticle?.saved ? 'unsave' : 'save')}
+            >
+              {cachedArticle.saved ? 'Unsave' : 'Save'}
+            </button>
+            <button
+              type="button"
+              class="btn preset-tonal min-h-11 px-3"
+              disabled={cachedActionPending}
+              onclick={() =>
+                updateCachedArticle(
+                  (cachedArticle?.hidden &&
+                    cachedArticle?.hide_reason !== 'hide_on_open' &&
+                    !cachedArticle?.hide_on_open) ||
+                    cachedArticle?.rejected ||
+                    cachedArticle?.thumbs_down
+                    ? 'restore'
+                    : 'hide',
+                )}
+            >
+              {(cachedArticle.hidden &&
+                cachedArticle.hide_reason !== 'hide_on_open' &&
+                !cachedArticle.hide_on_open) ||
+              cachedArticle.rejected ||
+              cachedArticle.thumbs_down
+                ? 'Restore'
+                : 'Hide'}
+            </button>
+            {#if cachedArticleSourceHref}
+              <a
+                href={cachedArticleSourceHref}
+                target="_blank"
+                rel="noopener noreferrer"
+                class="btn preset-tonal inline-flex min-h-11 items-center gap-1.5 px-3 no-underline"
               >
+                <span>Open source</span>
                 <svg
                   xmlns="http://www.w3.org/2000/svg"
-                  width="18"
-                  height="18"
+                  width="14"
+                  height="14"
                   viewBox="0 0 24 24"
                   fill="none"
                   stroke="currentColor"
-                  stroke-width="2.25"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
                   aria-hidden="true"
                 >
-                  <path d="M18 6 6 18" />
-                  <path d="m6 6 12 12" />
+                  <path d="M15 3h6v6" />
+                  <path d="M10 14 21 3" />
+                  <path
+                    d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"
+                  />
                 </svg>
-              </button>
-            </div>
-            <div
-              class="flex min-h-0 flex-1 items-center justify-center px-4 pb-4"
-            >
-              <img
-                src={cachedPreviewUseFallback && cachedPreviewImage.fallbackSrc
-                  ? cachedPreviewImage.fallbackSrc
-                  : cachedPreviewImage.src}
-                alt={cachedPreviewImage.alt}
-                class="max-h-full max-w-full select-none object-contain"
-                draggable="false"
-                decoding="async"
-                onerror={handleCachedPreviewImageError}
-              />
-            </div>
-            {#if cachedPreviewImage.caption || cachedPreviewImage.linkHref}
-              <div
-                data-cached-preview-footer
-                class="border-t border-white/10 bg-black/65 px-4 py-3 backdrop-blur-md"
-              >
-                <div
-                  class="mx-auto flex max-w-4xl flex-wrap items-center justify-between gap-3"
-                >
-                  {#if cachedPreviewImage.caption}
-                    <p
-                      class="max-h-24 min-w-0 flex-1 overflow-y-auto text-sm leading-relaxed text-white/85"
-                    >
-                      {cachedPreviewImage.caption}
-                    </p>
-                  {/if}
-                  {#if cachedPreviewImage.linkHref}
-                    <a
-                      href={cachedPreviewImage.linkHref}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      class="action-btn ml-auto shrink-0 rounded-full !bg-white/10 px-3.5 !text-white no-underline hover:!bg-white/15"
-                    >
-                      <span>Open link</span>
-                    </a>
-                  {/if}
-                </div>
-              </div>
+              </a>
             {/if}
           </div>
-        {/if}
+        </div>
       {/if}
-      {#if cachedArticle && toasts.length > 0}
+
+      {#if cachedPreviewImage}
         <div
-          class="app-toasts fixed right-5 bottom-5 z-50 flex max-h-[40dvh] max-w-[min(24rem,calc(100vw-2rem))] flex-col gap-2.5 overflow-y-auto"
-          aria-live="polite"
-          aria-atomic="false"
+          role="dialog"
+          tabindex="-1"
+          aria-modal="true"
+          aria-label="Article image viewer"
+          class="fixed inset-0 z-50 flex flex-col justify-between bg-black/95"
+          onkeydown={(event) => {
+            if (event.key === 'Escape') {
+              event.preventDefault();
+              event.stopPropagation();
+              closeCachedImagePreview(true);
+            }
+          }}
+          onclick={(event) => {
+            event.stopPropagation();
+            const target =
+              event.target instanceof Element ? event.target : null;
+            if (
+              target &&
+              !target.closest('img, button, a, [data-cached-preview-footer]')
+            ) {
+              closeCachedImagePreview(true);
+            }
+          }}
         >
-          {#each toasts as toast (toast.id)}
-            {@render toastCard(toast)}
-          {/each}
+          <div class="flex items-center justify-end px-4 pt-4 pb-2">
+            <button
+              type="button"
+              bind:this={cachedPreviewCloseBtn}
+              class="action-btn h-10 w-10 rounded-full !bg-white/10 !p-0 !text-white hover:!bg-white/15"
+              aria-label="Close image viewer"
+              onclick={() => closeCachedImagePreview(true)}
+            >
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                width="18"
+                height="18"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2.25"
+                aria-hidden="true"
+              >
+                <path d="M18 6 6 18" />
+                <path d="m6 6 12 12" />
+              </svg>
+            </button>
+          </div>
+          <div
+            class="flex min-h-0 flex-1 items-center justify-center px-4 pb-4"
+          >
+            <img
+              src={cachedPreviewUseFallback && cachedPreviewImage.fallbackSrc
+                ? cachedPreviewImage.fallbackSrc
+                : cachedPreviewImage.src}
+              alt={cachedPreviewImage.alt}
+              class="max-h-full max-w-full select-none object-contain"
+              draggable="false"
+              decoding="async"
+              onerror={handleCachedPreviewImageError}
+            />
+          </div>
+          {#if cachedPreviewImage.caption || cachedPreviewImage.linkHref}
+            <div
+              data-cached-preview-footer
+              class="border-t border-white/10 bg-black/65 px-4 py-3 backdrop-blur-md"
+            >
+              <div
+                class="mx-auto flex max-w-4xl flex-wrap items-center justify-between gap-3"
+              >
+                {#if cachedPreviewImage.caption}
+                  <p
+                    class="max-h-24 min-w-0 flex-1 overflow-y-auto text-sm leading-relaxed text-white/85"
+                  >
+                    {cachedPreviewImage.caption}
+                  </p>
+                {/if}
+                {#if cachedPreviewImage.linkHref}
+                  <a
+                    href={cachedPreviewImage.linkHref}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="action-btn ml-auto shrink-0 rounded-full !bg-white/10 px-3.5 !text-white no-underline hover:!bg-white/15"
+                  >
+                    <span>Open link</span>
+                  </a>
+                {/if}
+              </div>
+            </div>
+          {/if}
         </div>
       {/if}
     </dialog>
@@ -3451,8 +5065,25 @@
       feedCategories={modalCategories}
       savedSearches={shellSavedSearches}
       currentUrl={page.url}
+      {sidebarUnreadOnly}
+      defaultSort={defaultArticleSort}
+      {defaultFeedFilter}
+      onSelect={() => {
+        if (isMobileViewport && sidebarOpen) closeSidebar(false);
+      }}
+      previouslyFocused={quickJumpPreviouslyFocused}
+      mobileMoreButtonEl={isMobileViewport ? mobileMoreButtonEl : null}
+      {mainContentEl}
+      suppressRestoreFocus={suppressQuickJumpCleanupFocus}
+      onNavigate={() => {
+        pendingQuickJumpFocus = true;
+      }}
     />
-    <KeyboardShortcuts bind:open={showShortcuts} reader={isArticleView} />
+    <KeyboardShortcuts
+      bind:open={showShortcuts}
+      reader={isArticleView}
+      readerMode={activeReaderMode}
+    />
   </div>
 {:else}
   <main id="main-content" tabindex="-1" class="relative z-10 min-h-dvh">

@@ -6,6 +6,7 @@ import {
   resolveProviderApiKey,
 } from './credentials';
 import { createAiClient } from './client';
+import { isCustomAiProviderId } from './config-validation';
 import { getProvider } from './models-dev';
 
 export {
@@ -76,9 +77,9 @@ export async function getConfiguredAiClient() {
     return null;
   }
 
-  const providerInfo = await getProvider(config.provider_id).catch(
-    () => undefined,
-  );
+  const providerInfo = isCustomAiProviderId(config.provider_id)
+    ? undefined
+    : await getProvider(config.provider_id).catch(() => undefined);
   const baseUrl = customBaseUrl || providerInfo?.baseUrl || '';
   if (!baseUrl) return null;
 

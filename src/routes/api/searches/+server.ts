@@ -1,4 +1,5 @@
 import type { RequestHandler } from './$types';
+import { hasReadApiAuth } from '#lib/server/auth/tokens.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
 import type { SearchSort } from '#lib/server/search.ts';
 import {
@@ -46,12 +47,26 @@ function inputFromBody(body: Record<string, unknown>): SavedSearchInput {
 }
 
 export const GET: RequestHandler = async ({ locals }) => {
-  if (!locals.sessionId)
+  if (!hasReadApiAuth(locals))
     return Response.json({ error: 'Unauthorized' }, { status: 401 });
   return Response.json({ searches: listSavedSearches() });
 };
 
+export const HEAD: RequestHandler = async (event) => {
+  const response = await GET(event);
+  return new Response(null, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers,
+  });
+};
+
 export const POST: RequestHandler = async ({ request, locals }) => {
+  if (locals.readToken)
+    return Response.json(
+      { error: 'Read tokens only permit GET and HEAD requests' },
+      { status: 403 },
+    );
   if (!locals.sessionId)
     return Response.json({ error: 'Unauthorized' }, { status: 401 });
   const body = await readJsonObject(request);
@@ -74,6 +89,11 @@ export const POST: RequestHandler = async ({ request, locals }) => {
 };
 
 export const PATCH: RequestHandler = async ({ request, locals }) => {
+  if (locals.readToken)
+    return Response.json(
+      { error: 'Read tokens only permit GET and HEAD requests' },
+      { status: 403 },
+    );
   if (!locals.sessionId)
     return Response.json({ error: 'Unauthorized' }, { status: 401 });
   const body = await readJsonObject(request);
@@ -107,6 +127,11 @@ export const PATCH: RequestHandler = async ({ request, locals }) => {
 };
 
 export const DELETE: RequestHandler = async ({ request, locals }) => {
+  if (locals.readToken)
+    return Response.json(
+      { error: 'Read tokens only permit GET and HEAD requests' },
+      { status: 403 },
+    );
   if (!locals.sessionId)
     return Response.json({ error: 'Unauthorized' }, { status: 401 });
   const body = await readJsonObject(request);

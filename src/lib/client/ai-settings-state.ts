@@ -1,7 +1,26 @@
 import type { AiProvider } from '#lib/server/ai/types.ts';
 
+export const CUSTOM_AI_PROVIDER_ID = 'custom';
+
+export const CUSTOM_AI_PROVIDER: AiProvider = {
+  id: CUSTOM_AI_PROVIDER_ID,
+  name: 'Custom OpenAI-Compatible',
+  description:
+    'Connect a local Ollama, vLLM, llama.cpp, or custom OpenAI-compatible endpoint.',
+  baseUrl: '',
+  requiredEnvVars: [],
+  models: [],
+};
+
+export function isCustomAiProviderId(
+  providerId: string | null | undefined,
+): boolean {
+  return providerId?.trim() === CUSTOM_AI_PROVIDER_ID;
+}
+
 export type SavedProviderSummary = {
   provider_id: string;
+  model_id?: string;
   custom_base_url: string | null;
   has_api_key: boolean;
 };
@@ -88,6 +107,7 @@ export function buildSaveAiConfigPayload(input: {
   customBaseUrl: string;
   confirmCustomBaseUrl?: true;
 } {
+  const isCustomProvider = isCustomAiProviderId(input.selectedProviderId);
   const isDifferingFromSaved =
     input.selectedProviderId !== input.savedProviderId;
   const isCrossProviderFromSaved =
@@ -97,8 +117,14 @@ export function buildSaveAiConfigPayload(input: {
   );
   const effectiveCustomBaseUrl =
     isDifferingFromSaved && !input.customBaseUrlEdited
-      ? (matchedSaved?.custom_base_url ?? '')
+      ? (matchedSaved?.custom_base_url ??
+        (isCustomProvider ? input.customBaseUrl : ''))
       : input.customBaseUrl;
+  const shouldConfirmCustomBaseUrl =
+    effectiveCustomBaseUrl.trim().length > 0 &&
+    ((isCrossProviderFromSaved && input.customBaseUrlEdited) ||
+      (isCustomProvider &&
+        (input.customBaseUrlEdited || isCrossProviderFromSaved)));
 
   return {
     providerId: input.selectedProviderId,
@@ -109,11 +135,7 @@ export function buildSaveAiConfigPayload(input: {
       ),
     ),
     customBaseUrl: effectiveCustomBaseUrl,
-    ...(isCrossProviderFromSaved &&
-    input.customBaseUrlEdited &&
-    effectiveCustomBaseUrl.trim().length > 0
-      ? { confirmCustomBaseUrl: true }
-      : {}),
+    ...(shouldConfirmCustomBaseUrl ? { confirmCustomBaseUrl: true } : {}),
   };
 }
 

@@ -1,6 +1,8 @@
-import { decrypt, encrypt } from '#lib/server/ai/crypto.ts';
+import {
+  protectSecretEnvelope,
+  revealSecretEnvelope,
+} from '#lib/server/ai/crypto.ts';
 
-export const ENCRYPTED_SECRET_PREFIX = 'v1:';
 export const UNREADABLE_SECRET_ERROR =
   'Webhook signing secret is unreadable. Restore APP_SECRET or replace the signing secret.';
 export const UNREADABLE_HEADERS_ERROR =
@@ -19,41 +21,22 @@ export const FORBIDDEN_CUSTOM_HEADERS = new Set([
   'proxy-authorization',
 ]);
 
-export function protectSecret(
-  secret: string | undefined | null,
-): string | null {
-  if (!secret) return null;
-  const { encrypted, nonce } = encrypt(secret);
-  return `${ENCRYPTED_SECRET_PREFIX}${nonce}:${encrypted}`;
-}
-
-export function revealSecret(stored: string | null | undefined): string {
-  if (!stored) return '';
-  if (!stored.startsWith(ENCRYPTED_SECRET_PREFIX)) return stored;
-  const separator = stored.indexOf(':', ENCRYPTED_SECRET_PREFIX.length);
-  if (separator < 0) return '';
-  return decrypt(
-    stored.slice(separator + 1),
-    stored.slice(ENCRYPTED_SECRET_PREFIX.length, separator),
-  );
-}
-
 export function isSecretUnreadable(stored: string | null | undefined): boolean {
-  return Boolean(stored && !revealSecret(stored));
+  return Boolean(stored && !revealSecretEnvelope(stored));
 }
 
 export function protectHeaders(
   headers: Record<string, string> | undefined | null,
 ): string | null {
   if (!headers || Object.keys(headers).length === 0) return null;
-  return protectSecret(JSON.stringify(headers));
+  return protectSecretEnvelope(JSON.stringify(headers), null);
 }
 
 export function revealHeaders(
   stored: string | null | undefined,
 ): Record<string, string> | null {
   if (!stored) return {};
-  const raw = revealSecret(stored);
+  const raw = revealSecretEnvelope(stored);
   if (!raw) return null;
   try {
     const parsed: unknown = JSON.parse(raw);

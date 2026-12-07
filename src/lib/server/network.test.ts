@@ -407,12 +407,56 @@ describe('safe server-side networking', () => {
     expect(await runChain([301, 302])).toMatchObject({
       finalUrl: 'https://publisher.example/hop-2',
       permanentRedirect: false,
+      permanentRedirectUrl: 'https://publisher.example/hop-1',
+    });
+    expect(await runChain([301, 308, 302])).toMatchObject({
+      finalUrl: 'https://publisher.example/hop-3',
+      permanentRedirect: false,
+      permanentRedirectUrl: 'https://publisher.example/hop-2',
     });
     expect(await runChain([308, 307])).toMatchObject({
       permanentRedirect: false,
+      permanentRedirectUrl: 'https://publisher.example/hop-1',
     });
-    expect(await runChain([302, 301])).toMatchObject({
+    const temporaryFirst = await runChain([302, 301]);
+    expect(temporaryFirst).toMatchObject({
       permanentRedirect: false,
+    });
+    expect(temporaryFirst.permanentRedirectUrl).toBeUndefined();
+
+    // Leading 301/308 target URL is also preserved when a 302 login bounce fails content-type checks
+    const loginBounceMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 301,
+          headers: { location: 'https://migrated.example/rss.xml' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 302,
+          headers: { location: 'https://migrated.example/login' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response('<html><body>Sign in</body></html>', {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        }),
+      );
+    vi.stubGlobal('fetch', loginBounceMock);
+    await expect(
+      fetchSafe(
+        'https://legacy.example/rss.xml',
+        {},
+        { allowedContentTypes: ['application/rss+xml', 'application/xml'] },
+      ),
+    ).rejects.toMatchObject({
+      code: 'unsupported_content_type',
+      finalUrl: 'https://migrated.example/login',
+      permanentRedirect: false,
+      permanentRedirectUrl: 'https://migrated.example/rss.xml',
     });
   });
 

@@ -48,12 +48,20 @@ describe('client auth, shell gating, returnTo, and logout helpers', () => {
     vi.stubGlobal('navigator', { onLine: true });
   });
 
-  it('gates signed-in shell off when sessionId is missing or pathname is /login', () => {
+  it('gates signed-in shell off on /login, /onboarding, missing sessionId, or unconfigured sessions', () => {
     expect(isSignedInShellActive('sess-1', '/')).toBe(true);
-    expect(isSignedInShellActive('sess-1', '/saved')).toBe(true);
+    expect(isSignedInShellActive('sess-1', '/saved', true)).toBe(true);
+    expect(isSignedInShellActive('sess-1', '/saved', undefined)).toBe(true);
+    expect(isSignedInShellActive('sess-1', '/', false)).toBe(false);
+    expect(isSignedInShellActive('sess-1', '/saved', false)).toBe(false);
+    expect(isSignedInShellActive('sess-1', '/onboarding', false)).toBe(false);
+    expect(isSignedInShellActive('sess-1', '/onboarding', true)).toBe(false);
+    expect(isSignedInShellActive('sess-1', '/onboarding/step-2', true)).toBe(
+      false,
+    );
     expect(isSignedInShellActive('sess-1', '/login')).toBe(false);
     expect(isSignedInShellActive('sess-1', '/login/')).toBe(false);
-    expect(isSignedInShellActive(undefined, '/')).toBe(false);
+    expect(isSignedInShellActive(undefined, '/', true)).toBe(false);
   });
 
   it('preserves reading routes in buildSignInHref and matches server safeReturnTo sanitization', () => {

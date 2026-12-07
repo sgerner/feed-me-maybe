@@ -1,15 +1,18 @@
 import fs from 'node:fs';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  clearOfflineSearchTokenCache as clearOfflineSearchTokenCacheFromIndex,
+  clearReaderWebStorage,
+  OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
+} from '#lib/offline/index.ts';
 import {
   applyMatchCountDelta,
   buildPinnedSearchHref,
   buildPinnedSearchQuery,
   buildSearchQuery,
-  buildUnreadSearchQuery,
   canonicalizeSearchQuery,
+  clearOfflineSearchTokenCache,
   deriveToolbarStateFromQuery,
-  extractCategorySearchFilter,
-  extractSearchStateFilters,
   extractStandaloneNegation,
   findActiveSavedSearchId,
   findActiveTokenBounds,
@@ -30,14 +33,12 @@ import {
   resolveSearchSort,
   searchCachedArticles,
   SearchQueryError,
+  setQueryCategoryFilter,
   setQueryStateFilter,
   shouldRemoveArticleFromStream,
   shouldRemoveOfflineUpdatedArticle,
-  splitPrimaryStateFilter,
-  splitSearchStateFilters,
   streamIncludesHiddenOrRejectedSearch,
   stripSearchStateFilters,
-  stripUnquotedStateOperators,
   type CachedSearchableArticle,
   type SavedSearchQueryTarget,
 } from './search-query';
@@ -249,9 +250,18 @@ describe('shared runtime-neutral search-query parser and contract', () => {
       excludeHidden: true,
     });
 
-    expect(extractSearchStateFilters('IS:SAVED,UNREAD')).toEqual(['unread']);
-    expect(extractSearchStateFilters('is:unread,saved')).toEqual(['saved']);
-    expect(extractSearchStateFilters('is:hidden -is:hidden')).toEqual([]);
+    expect(parseSearchQuery('IS:SAVED,UNREAD').filters).toEqual({
+      unread: true,
+    });
+    expect(deriveToolbarStateFromQuery('IS:SAVED,UNREAD').stateFilter).toBe(
+      'unread',
+    );
+    expect(deriveToolbarStateFromQuery('is:unread,saved').stateFilter).toBe(
+      'saved',
+    );
+    expect(
+      deriveToolbarStateFromQuery('is:hidden -is:hidden').stateFilter,
+    ).toBe('all');
   });
 
   it('keeps extractStandaloneNegation quote-safe so quoted NOT inside negated phrases never corrupts FTS5 syntax', () => {
@@ -381,46 +391,29 @@ describe('shared runtime-neutral search-query parser and contract', () => {
     expect(isReadOnlySearchQuery('"is:read"')).toBe(false);
   });
 
-  it('splits state filters and canonicalizes repeated or comma-separated is: tokens to their effective last state', () => {
-    expect(splitSearchStateFilters('quantum')).toEqual({
-      textQuery: 'quantum',
-      activeFilter: 'all',
-      stateFilters: [],
-      valid: true,
-    });
-    expect(splitSearchStateFilters('quantum is:saved')).toEqual({
-      textQuery: 'quantum',
-      activeFilter: 'saved',
-      stateFilters: ['saved'],
-      valid: true,
-    });
-    expect(splitSearchStateFilters('quantum is:unread,saved')).toEqual({
-      textQuery: 'quantum',
-      activeFilter: 'saved',
-      stateFilters: ['saved'],
-      valid: true,
-    });
-    expect(splitSearchStateFilters('quantum is:saved is:unread')).toEqual({
-      textQuery: 'quantum',
-      activeFilter: 'unread',
-      stateFilters: ['unread'],
-      valid: true,
-    });
-    expect(splitSearchStateFilters('quantum is:unread,starred')).toEqual({
-      textQuery: 'quantum is:unread,starred',
-      activeFilter: null,
-      stateFilters: [],
-      valid: false,
-    });
+  it('derives toolbar state filters and canonicalizes repeated or comma-separated is: tokens to their effective last state', () => {
+    expect(deriveToolbarStateFromQuery('quantum').stateFilter).toBe('all');
+    expect(deriveToolbarStateFromQuery('quantum is:saved').stateFilter).toBe(
+      'saved',
+    );
+    expect(
+      deriveToolbarStateFromQuery('quantum is:unread,saved').stateFilter,
+    ).toBe('saved');
+    expect(
+      deriveToolbarStateFromQuery('quantum is:saved is:unread').stateFilter,
+    ).toBe('unread');
+    expect(stripSearchStateFilters('quantum is:unread,starred')).toBe(
+      'quantum is:unread,starred',
+    );
 
     expect(
       stripSearchStateFilters(
         'quantum is:unread,saved category:science is:hidden "is:read"',
       ),
     ).toBe('quantum category:science "is:read"');
-    expect(
-      stripUnquotedStateOperators('quantum is:unread,saved "is:read"'),
-    ).toBe('quantum "is:read"');
+    expect(stripSearchStateFilters('quantum is:unread,saved "is:read"')).toBe(
+      'quantum "is:read"',
+    );
 
     expect(canonicalizeSearchQuery('quantum is:unread,saved')).toBe(
       'quantum is:saved',
@@ -470,7 +463,10 @@ describe('offline searchCachedArticles parity with server scopes, DSL, and ranki
 
     expect(
       searchCachedArticles(SAMPLE_ARTICLES, {
-        query: buildUnreadSearchQuery('Deep "Tech" Briefs'),
+        query: setQueryStateFilter(
+          setQueryCategoryFilter('', 'Deep "Tech" Briefs'),
+          'unread',
+        ),
         feeds: [
           {
             id: 'feed-sec',
@@ -820,32 +816,42 @@ describe('unread, history, and triage removal rules across streams', () => {
   });
 });
 
-describe('is: state token composition and primary filter extraction', () => {
-  it('extracts the last recognized state filter and replaces prior unquoted is: tokens while preserving quoted phrases and invalid tokens', () => {
-    expect(splitPrimaryStateFilter('quantum is:unread is:read')).toEqual({
-      textQuery: 'quantum',
-      primaryFilter: 'read',
-    });
-    expect(splitPrimaryStateFilter('is:SAVED quantum is:unread')).toEqual({
-      textQuery: 'quantum',
-      primaryFilter: 'unread',
-    });
-    expect(splitPrimaryStateFilter('quantum is:unread,saved')).toEqual({
-      textQuery: 'quantum',
-      primaryFilter: 'saved',
-    });
-    expect(splitPrimaryStateFilter('quantum -is:hidden')).toEqual({
-      textQuery: 'quantum -is:hidden',
-      primaryFilter: 'all',
-    });
-    expect(splitPrimaryStateFilter('quantum is:starred')).toEqual({
-      textQuery: 'quantum is:starred',
-      primaryFilter: null,
-    });
-    expect(splitPrimaryStateFilter('quantum "is:unread"')).toEqual({
-      textQuery: 'quantum "is:unread"',
-      primaryFilter: 'all',
-    });
+describe('is: state token composition and toolbar state derivation', () => {
+  it('derives the last recognized state filter and replaces prior unquoted is: tokens while preserving quoted phrases and invalid tokens', () => {
+    expect(
+      deriveToolbarStateFromQuery('quantum is:unread is:read').stateFilter,
+    ).toBe('read');
+    expect(stripSearchStateFilters('quantum is:unread is:read')).toBe(
+      'quantum',
+    );
+    expect(
+      deriveToolbarStateFromQuery('is:SAVED quantum is:unread').stateFilter,
+    ).toBe('unread');
+    expect(stripSearchStateFilters('is:SAVED quantum is:unread')).toBe(
+      'quantum',
+    );
+    expect(
+      deriveToolbarStateFromQuery('quantum is:unread,saved').stateFilter,
+    ).toBe('saved');
+    expect(stripSearchStateFilters('quantum is:unread,saved')).toBe('quantum');
+    expect(deriveToolbarStateFromQuery('quantum -is:hidden').stateFilter).toBe(
+      'all',
+    );
+    expect(canonicalizeSearchQuery('quantum -is:hidden')).toBe(
+      'quantum -is:hidden',
+    );
+    expect(stripSearchStateFilters('quantum is:starred')).toBe(
+      'quantum is:starred',
+    );
+    expect(canonicalizeSearchQuery('quantum is:starred')).toBe(
+      'quantum is:starred',
+    );
+    expect(deriveToolbarStateFromQuery('quantum "is:unread"').stateFilter).toBe(
+      'all',
+    );
+    expect(stripSearchStateFilters('quantum "is:unread"')).toBe(
+      'quantum "is:unread"',
+    );
 
     expect(canonicalizeSearchQuery('is:UNREAD quantum is:saved')).toBe(
       'quantum is:saved',
@@ -1049,13 +1055,15 @@ describe('category unread search scoping and match count deltas', () => {
       'category:"Sci ""Fi"" Lab"',
     );
 
-    expect(buildUnreadSearchQuery('')).toBe('is:unread');
-    expect(buildUnreadSearchQuery('science')).toBe(
-      'category:science is:unread',
+    expect(setQueryStateFilter(setQueryCategoryFilter('', ''), 'unread')).toBe(
+      'is:unread',
     );
-    expect(buildUnreadSearchQuery('Sci "Fi" Lab')).toBe(
-      'category:"Sci ""Fi"" Lab" is:unread',
-    );
+    expect(
+      setQueryStateFilter(setQueryCategoryFilter('', 'science'), 'unread'),
+    ).toBe('category:science is:unread');
+    expect(
+      setQueryStateFilter(setQueryCategoryFilter('', 'Sci "Fi" Lab'), 'unread'),
+    ).toBe('category:"Sci ""Fi"" Lab" is:unread');
   });
 
   it('applies triage and undo count deltas without dropping below zero', () => {
@@ -1089,15 +1097,21 @@ describe('category unread search scoping and match count deltas', () => {
     ).toBe('"category:Tech" category:Platform');
 
     expect(
-      extractCategorySearchFilter('rust category:"Engineering & Infra"'),
-    ).toEqual({
-      category: 'Engineering & Infra',
-      remainingQuery: 'rust',
-    });
-    expect(extractCategorySearchFilter('"category:Tech" wasm')).toEqual({
-      category: null,
-      remainingQuery: '"category:Tech" wasm',
-    });
+      deriveToolbarStateFromQuery('rust category:"Engineering & Infra"')
+        .categoryValue,
+    ).toBe('Engineering & Infra');
+    expect(
+      parseSearchQuery('rust category:"Engineering & Infra"').filters.category,
+    ).toBe('Engineering & Infra');
+    expect(
+      setQueryCategoryFilter('rust category:"Engineering & Infra"', ''),
+    ).toBe('rust');
+    expect(
+      deriveToolbarStateFromQuery('"category:Tech" wasm').categoryValue,
+    ).toBe('');
+    expect(
+      parseSearchQuery('"category:Tech" wasm').filters.category,
+    ).toBeUndefined();
   });
 });
 
@@ -1349,12 +1363,12 @@ describe('offline search evaluator and parser edge cases', () => {
         SearchQueryError,
       );
     }
-    expect(splitSearchStateFilters('quantum is:starred')).toEqual({
-      textQuery: 'quantum is:starred',
-      activeFilter: null,
-      stateFilters: [],
-      valid: false,
-    });
+    expect(canonicalizeSearchQuery('quantum is:starred')).toBe(
+      'quantum is:starred',
+    );
+    expect(stripSearchStateFilters('quantum is:starred')).toBe(
+      'quantum is:starred',
+    );
 
     // Autocomplete active token bounds and suggestions
     const activeBounds = findActiveTokenBounds('quantum cat', 11);
@@ -1455,5 +1469,484 @@ describe('offline search evaluator and parser edge cases', () => {
     expect(removeCategoryFromSearchQuery('category:AI is:unread', 'Tech')).toBe(
       'category:AI is:unread',
     );
+  });
+});
+
+describe('lazy offline field tokenization and revision/hash token cache', () => {
+  it('skips summary and content HTML bodies on title: and author: queries and pre-folds query words once', () => {
+    clearOfflineSearchTokenCache();
+
+    let summaryReads = 0;
+    let contentReads = 0;
+    let titleReads = 0;
+    let authorReads = 0;
+
+    const corpus: CachedSearchableArticle[] = Array.from(
+      { length: 24 },
+      (_, idx) => {
+        const article: CachedSearchableArticle = {
+          id: `lazy-${idx}`,
+          scope: 'scope-lazy',
+          url: `https://example.com/lazy-${idx}`,
+          title: idx % 3 === 0 ? 'Café compiler architecture' : 'Weekly notes',
+          author: idx % 4 === 0 ? 'Renée Hopper' : 'Bob Builder',
+          published_at: 1_700_000_000_000 + idx * 1_000,
+          read: false,
+          saved: false,
+          hidden: false,
+        };
+        Object.defineProperties(article, {
+          title: {
+            enumerable: true,
+            get() {
+              titleReads += 1;
+              return idx % 3 === 0
+                ? 'Café compiler architecture'
+                : 'Weekly notes';
+            },
+          },
+          author: {
+            enumerable: true,
+            get() {
+              authorReads += 1;
+              return idx % 4 === 0 ? 'Renée Hopper' : 'Bob Builder';
+            },
+          },
+          summary: {
+            enumerable: true,
+            get() {
+              summaryReads += 1;
+              return `<p>${'summary markup '.repeat(120)}</p>`;
+            },
+          },
+          content: {
+            enumerable: true,
+            get() {
+              contentReads += 1;
+              return `<article><p>${'deep html body '.repeat(600)}</p></article>`;
+            },
+          },
+        });
+        return article;
+      },
+    );
+
+    const normalizeSpy = vi.spyOn(String.prototype, 'normalize');
+    try {
+      const titleHit = searchCachedArticles(corpus, {
+        query: 'title:"Café compiler" -title:obsolete',
+        sort: 'relevance',
+      });
+      expect(titleHit.articles.map((a) => a.id)).toEqual([
+        'lazy-21',
+        'lazy-18',
+        'lazy-15',
+        'lazy-12',
+        'lazy-9',
+        'lazy-6',
+        'lazy-3',
+        'lazy-0',
+      ]);
+      expect(summaryReads).toBe(0);
+      expect(contentReads).toBe(0);
+      expect(authorReads).toBe(0);
+      expect(titleReads).toBe(24);
+      // 3 query words ('Café', 'compiler', 'obsolete') folded once + 24 title strings folded once = 27 NFD calls
+      expect(normalizeSpy).toHaveBeenCalledTimes(27);
+
+      normalizeSpy.mockClear();
+      const authorHit = searchCachedArticles(corpus, {
+        query: 'author:Renée -author:Bot',
+        sort: 'relevance',
+      });
+      expect(authorHit.articles.map((a) => a.id)).toEqual([
+        'lazy-20',
+        'lazy-16',
+        'lazy-12',
+        'lazy-8',
+        'lazy-4',
+        'lazy-0',
+      ]);
+      expect(summaryReads).toBe(0);
+      expect(contentReads).toBe(0);
+      expect(titleReads).toBe(24);
+      expect(authorReads).toBe(24);
+      // 2 query words ('Renée', 'Bot') folded once + 24 author strings folded once = 26 NFD calls
+      expect(normalizeSpy).toHaveBeenCalledTimes(26);
+
+      // Re-running title query over fresh clones with same (scope, id) only folds the query word once and reuses all 24 title token slots
+      normalizeSpy.mockClear();
+      const clonedForTitle: CachedSearchableArticle[] = corpus.map(
+        (_, idx) => ({
+          id: `lazy-${idx}`,
+          scope: 'scope-lazy',
+          url: `https://example.com/lazy-${idx}`,
+          title: idx % 3 === 0 ? 'Café compiler architecture' : 'Weekly notes',
+          author: idx % 4 === 0 ? 'Renée Hopper' : 'Bob Builder',
+          summary: `<p>${'summary markup '.repeat(120)}</p>`,
+          content: `<article><p>${'deep html body '.repeat(600)}</p></article>`,
+          published_at: 1_700_000_000_000 + idx * 1_000,
+        }),
+      );
+      const cachedTitleHit = searchCachedArticles(clonedForTitle, {
+        query: 'title:architecture',
+        sort: 'recent',
+      });
+      expect(cachedTitleHit.articles.map((a) => a.id)).toEqual(
+        titleHit.articles.map((a) => a.id),
+      );
+      expect(normalizeSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      normalizeSpy.mockRestore();
+      clearOfflineSearchTokenCache();
+    }
+  });
+
+  it('reuses cached tokens across cloned snapshots and sort toggles while invalidating updated bodies and feed/category metadata', () => {
+    clearOfflineSearchTokenCache();
+
+    const makeSnapshot = (overrides?: {
+      content?: string;
+      updatedAt?: number;
+      scope?: string;
+    }): CachedSearchableArticle[] => [
+      {
+        id: 'doc-1',
+        scope: overrides?.scope ?? 'user-alpha',
+        url: 'https://systems.example/doc-1',
+        title: 'Kernel scheduling overview',
+        author: 'Ada Lovelace',
+        summary: '<p>Short <em>digest</em> preview.</p>',
+        content:
+          overrides?.content ??
+          '<div><p>Initial RSS teaser with <strong>ebpf</strong> instrumentation &amp; tracing.</p></div>',
+        categories: '["kernel"]',
+        feed_id: 'feed-sys',
+        published_at: 1_710_000_000_000,
+        updatedAt: overrides?.updatedAt ?? 100,
+      },
+    ];
+
+    const feedsV1 = [
+      {
+        id: 'feed-sys',
+        title: 'Systems Journal',
+        category: 'Infrastructure',
+        enabled: true,
+      },
+    ];
+    const feedsV2 = [
+      {
+        id: 'feed-sys',
+        title: 'Observability Weekly',
+        category: 'Telemetry',
+        enabled: true,
+      },
+    ];
+
+    const normalizeSpy = vi.spyOn(String.prototype, 'normalize');
+    try {
+      // Cold unscoped search populates all 6 field token slots
+      const coldRelevance = searchCachedArticles(makeSnapshot(), {
+        query: 'ebpf',
+        sort: 'relevance',
+        feeds: feedsV1,
+      });
+      expect(coldRelevance.articles.map((a) => a.id)).toEqual(['doc-1']);
+      const coldCalls = normalizeSpy.mock.calls.length;
+      expect(coldCalls).toBe(7); // 1 query word + 6 non-empty fields
+
+      // Toggling sort to recent and running a new unscoped query on fresh clones reuses all 6 cached field token arrays
+      normalizeSpy.mockClear();
+      const warmRecent = searchCachedArticles(
+        makeSnapshot({ updatedAt: 200 }),
+        {
+          query: 'ebpf',
+          sort: 'recent',
+          feeds: feedsV1,
+        },
+      );
+      expect(warmRecent.articles.map((a) => a.id)).toEqual(['doc-1']);
+      expect(normalizeSpy).toHaveBeenCalledTimes(1); // Only query word 'ebpf'
+
+      // Updated feed metadata recomputes feedTitle and category while reusing cached content/title/author/summary tokens
+      normalizeSpy.mockClear();
+      const feedRenamed = searchCachedArticles(makeSnapshot(), {
+        query: 'observability telemetry ebpf',
+        sort: 'relevance',
+        feeds: feedsV2,
+      });
+      expect(feedRenamed.articles.map((a) => a.id)).toEqual(['doc-1']);
+      // 3 query words + 2 changed metadata fields (feedTitle + category) = 5 calls; content HTML was NOT re-tokenized
+      expect(normalizeSpy).toHaveBeenCalledTimes(5);
+
+      // Crawled body hydration (different length) invalidates content slot automatically
+      normalizeSpy.mockClear();
+      const hydrated = makeSnapshot({
+        content:
+          '<article><script>window.hidden="trap"</script><p>Full crawled article discussing <strong>quorum</strong> consensus &mdash; zero-copy IO.</p></article>',
+        updatedAt: 300,
+      });
+      expect(
+        searchCachedArticles(hydrated, {
+          query: 'quorum -trap',
+          feeds: feedsV2,
+        }).articles.map((a) => a.id),
+      ).toEqual(['doc-1']);
+      expect(
+        searchCachedArticles(hydrated, {
+          query: 'ebpf',
+          feeds: feedsV2,
+        }).articles,
+      ).toHaveLength(0);
+      // Verify content slot was recomputed once and reused on the second query over hydrated body
+      normalizeSpy.mockClear();
+      expect(
+        searchCachedArticles(
+          makeSnapshot({
+            content: hydrated[0]!.content ?? '',
+            updatedAt: 300,
+          }),
+          {
+            query: 'quorum',
+            feeds: feedsV2,
+          },
+        ).articles.map((a) => a.id),
+      ).toEqual(['doc-1']);
+      expect(normalizeSpy).toHaveBeenCalledTimes(1);
+
+      // Same-length body edit also invalidates via 53-bit text hash
+      const sameLenA = '<p>alpha token</p>';
+      const sameLenB = '<p>bravo token</p>';
+      expect(sameLenA.length).toBe(sameLenB.length);
+      expect(
+        searchCachedArticles(makeSnapshot({ content: sameLenA }), {
+          query: 'alpha',
+          feeds: feedsV2,
+        }).articles.map((a) => a.id),
+      ).toEqual(['doc-1']);
+      expect(
+        searchCachedArticles(makeSnapshot({ content: sameLenB }), {
+          query: 'bravo -alpha',
+          feeds: feedsV2,
+        }).articles.map((a) => a.id),
+      ).toEqual(['doc-1']);
+    } finally {
+      normalizeSpy.mockRestore();
+      clearOfflineSearchTokenCache();
+    }
+  });
+
+  it('uses only WeakMap for articles without an id, bounds the keyed LRU Map at 512 entries, isolates scopes, and clears on private-data-cleared', () => {
+    clearOfflineSearchTokenCache();
+    expect(clearOfflineSearchTokenCacheFromIndex).toBe(
+      clearOfflineSearchTokenCache,
+    );
+
+    const normalizeSpy = vi.spyOn(String.prototype, 'normalize');
+    try {
+      // 1. Articles without an id use WeakMap only (same reference hits cache; fresh clone misses Map and never collides)
+      const idlessObj = {
+        id: '',
+        scope: 'user-alpha',
+        url: 'https://example.com/no-id',
+        title: 'Ephemeral draft',
+        content: '<p>Unindexed <b>scratchpad</b> paragraph.</p>',
+      } satisfies CachedSearchableArticle;
+
+      expect(
+        searchCachedArticles([idlessObj], { query: 'scratchpad' }).articles,
+      ).toHaveLength(1);
+      normalizeSpy.mockClear();
+      // Same object reference hits WeakMap
+      expect(
+        searchCachedArticles([idlessObj], { query: 'scratchpad' }).articles,
+      ).toHaveLength(1);
+      expect(normalizeSpy).toHaveBeenCalledTimes(1); // Only query word
+
+      // Fresh clone without an id does NOT hit Map
+      normalizeSpy.mockClear();
+      const idlessClone = { ...idlessObj };
+      expect(
+        searchCachedArticles([idlessClone], { query: 'scratchpad' }).articles,
+      ).toHaveLength(1);
+      expect(normalizeSpy.mock.calls.length).toBeGreaterThan(1);
+
+      // 2. Scope isolation: user-b with same article id does not reuse user-a entry
+      clearOfflineSearchTokenCache();
+      const makeScoped = (scope: string): CachedSearchableArticle => ({
+        id: 'shared-id',
+        scope,
+        url: 'https://example.com/shared',
+        title: 'Scoped title',
+        content: '<p>Scoped body needle</p>',
+      });
+      searchCachedArticles([makeScoped('user-a')], { query: 'needle' });
+      normalizeSpy.mockClear();
+      searchCachedArticles([makeScoped('user-b')], { query: 'needle' });
+      expect(normalizeSpy).toHaveBeenCalledTimes(3); // query + title + content
+
+      // 3. Bounded 512-entry LRU Map eviction
+      clearOfflineSearchTokenCache();
+      const makeEntry = (idx: number): CachedSearchableArticle => ({
+        id: `lru-${idx}`,
+        scope: 'user-lru',
+        url: `https://example.com/lru-${idx}`,
+        title: `Heading ${idx}`,
+        content: `<p>Payload item ${idx} marker</p>`,
+      });
+      const initial512 = Array.from({ length: 512 }, (_, idx) =>
+        makeEntry(idx),
+      );
+      searchCachedArticles(initial512, { query: 'nomatch' });
+
+      // Touch lru-0 so it moves to MRU, leaving lru-1 as the oldest LRU entry
+      normalizeSpy.mockClear();
+      searchCachedArticles([makeEntry(0)], { query: 'nomatch' });
+      expect(normalizeSpy).toHaveBeenCalledTimes(1); // Cache hit on lru-0
+
+      // Insert lru-512 -> evicts oldest entry (lru-1), keeping lru-0 cached
+      searchCachedArticles([makeEntry(512)], { query: 'nomatch' });
+
+      normalizeSpy.mockClear();
+      searchCachedArticles([makeEntry(0)], { query: 'nomatch' });
+      expect(normalizeSpy).toHaveBeenCalledTimes(1); // lru-0 still cached!
+
+      normalizeSpy.mockClear();
+      searchCachedArticles([makeEntry(1)], { query: 'nomatch' });
+      expect(normalizeSpy).toHaveBeenCalledTimes(3); // lru-1 was evicted and re-tokenized!
+
+      // 4. Clearing via feed-me-maybe:private-data-cleared (and clearReaderWebStorage) clears the Map
+      const eventBus = new EventTarget();
+      vi.stubGlobal(
+        'addEventListener',
+        eventBus.addEventListener.bind(eventBus),
+      );
+      vi.stubGlobal('dispatchEvent', eventBus.dispatchEvent.bind(eventBus));
+
+      clearOfflineSearchTokenCache();
+      searchCachedArticles([makeEntry(42)], { query: 'marker' });
+      normalizeSpy.mockClear();
+      searchCachedArticles([makeEntry(42)], { query: 'marker' });
+      expect(normalizeSpy).toHaveBeenCalledTimes(1); // Warm hit before clear
+
+      clearReaderWebStorage();
+      normalizeSpy.mockClear();
+      searchCachedArticles([makeEntry(42)], { query: 'marker' });
+      expect(normalizeSpy).toHaveBeenCalledTimes(3); // Re-tokenized after OFFLINE_PRIVATE_DATA_CLEARED_EVENT
+
+      // Direct CustomEvent dispatch also clears cached entries
+      normalizeSpy.mockClear();
+      searchCachedArticles([makeEntry(42)], { query: 'marker' });
+      expect(normalizeSpy).toHaveBeenCalledTimes(1);
+
+      eventBus.dispatchEvent(
+        new CustomEvent(OFFLINE_PRIVATE_DATA_CLEARED_EVENT),
+      );
+      normalizeSpy.mockClear();
+      searchCachedArticles([makeEntry(42)], { query: 'marker' });
+      expect(normalizeSpy).toHaveBeenCalledTimes(3);
+    } finally {
+      normalizeSpy.mockRestore();
+      vi.unstubAllGlobals();
+      clearOfflineSearchTokenCache();
+    }
+  });
+
+  it('maintains 100% result, relevance-score, and tie-break parity between cold and warm cached evaluations', () => {
+    const feeds = [
+      {
+        id: 'f-rust',
+        title: 'Rust &amp; Wasm Weekly',
+        category: 'Systems',
+        enabled: true,
+      },
+      {
+        id: 'f-ml',
+        title: 'Café AI Digest',
+        category: 'Research',
+        enabled: true,
+      },
+    ];
+    const buildCorpus = (): CachedSearchableArticle[] => [
+      {
+        id: 'p-1',
+        scope: 'parity',
+        feed_id: 'f-rust',
+        url: 'https://rust.example/1',
+        title: 'Naïve async traits &amp; compilers',
+        author: '<b>Renée</b> Adams',
+        summary: '<p> Résumé of <code>async traits</code> stabilization. </p>',
+        content:
+          '<script>const hidden = "async traits";</script><p>Async traits unlock ergonomic services.</p>',
+        categories: '["compilers","rust"]',
+        published_at: 1_710_000_005_000,
+        offline_rank_score: 18,
+      },
+      {
+        id: 'p-2',
+        scope: 'parity',
+        feed_id: 'f-ml',
+        url: 'https://ml.example/2',
+        title: 'Distributed inference engines',
+        author: 'Carlos',
+        summary:
+          '<style>.secret{content:"naive"}</style><p>Throughput guide</p>',
+        content:
+          '<![CDATA[<p> Café latency &mdash; async traits comparison. </p>]]>',
+        categories: '["inference"]',
+        published_at: 1_710_000_010_000,
+        offline_rank_score: 42,
+      },
+      {
+        id: 'p-3',
+        scope: 'parity',
+        feed_id: 'f-ml',
+        url: 'https://ml.example/3',
+        title: 'Hidden inference draft',
+        author: 'Renée Adams',
+        content: '<p>Async traits in hidden items.</p>',
+        published_at: 1_710_000_010_000,
+        hidden: true,
+        offline_rank_score: 90,
+      },
+    ];
+
+    const queries = [
+      '"async traits"',
+      'naive OR cafe',
+      'title:naive author:renee',
+      'content:"ergonomic services" -secret',
+      'wasm systems',
+      'cafe -title:naive',
+      'NOT compilers',
+      'author:renee is:hidden',
+    ];
+
+    for (const query of queries) {
+      for (const sort of ['relevance', 'recent'] as const) {
+        clearOfflineSearchTokenCache();
+        const cold = searchCachedArticles(buildCorpus(), {
+          query,
+          sort,
+          feeds,
+          now: 1_710_050_000_000,
+        });
+        // Warm run over fresh clones after priming with a different query
+        const warm = searchCachedArticles(buildCorpus(), {
+          query,
+          sort,
+          feeds,
+          now: 1_710_050_000_000,
+        });
+        expect(
+          warm.articles.map((a) => a.id),
+          `warm vs cold parity for "${query}" (${sort})`,
+        ).toEqual(cold.articles.map((a) => a.id));
+        expect(warm.total).toBe(cold.total);
+        expect(warm.sort).toBe(cold.sort);
+      }
+    }
+    clearOfflineSearchTokenCache();
   });
 });

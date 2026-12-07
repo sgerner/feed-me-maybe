@@ -29,6 +29,7 @@ vi.mock('$app/navigation', () => ({
   refreshAll: vi.fn(),
 }));
 
+import KeyboardShortcuts from '#lib/components/KeyboardShortcuts.svelte';
 import ReaderPage from './+page.svelte';
 
 describe('Reader mode switches WCAG 2.5.3 label-in-name across open modes', () => {
@@ -89,13 +90,24 @@ describe('Reader mode switches WCAG 2.5.3 label-in-name across open modes', () =
       const expectedActiveLabel =
         openMode === 'proxy'
           ? 'Proxy mode'
-          : openMode === 'archive'
-            ? 'Archive mode'
-            : openMode === 'app'
-              ? 'Reader mode'
-              : null;
+          : openMode === 'iframe'
+            ? 'Iframe mode'
+            : openMode === 'archive'
+              ? 'Archive mode'
+              : 'Reader mode';
 
-      for (const label of ['Reader mode', 'Proxy mode', 'Archive mode']) {
+      const openModeGroup = document.querySelector(
+        '#reader-more-actions [role="group"][aria-label="Open mode"]',
+      );
+      expect(openModeGroup).not.toBeNull();
+      expect(openModeGroup?.getAttribute('class')).toContain('grid-cols-2');
+
+      for (const label of [
+        'Reader mode',
+        'Iframe mode',
+        'Proxy mode',
+        'Archive mode',
+      ]) {
         const link = document.querySelector(
           `#reader-more-actions a[aria-label="${label}"]`,
         );
@@ -108,14 +120,19 @@ describe('Reader mode switches WCAG 2.5.3 label-in-name across open modes', () =
         }
       }
 
-      if (openMode === 'iframe') {
+      if (openMode === 'iframe' || openMode === 'proxy') {
         const recoveryRegion = document.querySelector(
           '[role="region"][aria-label="Blocked frame recovery"]',
         );
         expect(recoveryRegion).not.toBeNull();
         expect(
           recoveryRegion?.querySelectorAll('a[aria-label$=" mode"]').length,
-        ).toBe(3);
+        ).toBe(4);
+        expect(
+          recoveryRegion
+            ?.querySelector(`a[aria-label="${expectedActiveLabel}"]`)
+            ?.getAttribute('aria-current'),
+        ).toBe('page');
       }
     },
   );
@@ -176,11 +193,20 @@ describe('Reader mode switches WCAG 2.5.3 label-in-name across open modes', () =
     const proxyDoc = parseHTML(
       `<!doctype html><html><body>${proxyRender.body}</body></html>`,
     ).document;
+    const proxyRecoveryBar = proxyDoc.querySelector(
+      '[role="region"][aria-label="Blocked frame recovery"]',
+    );
+    expect(proxyRecoveryBar).not.toBeNull();
     expect(
-      proxyDoc.querySelector(
-        '[role="region"][aria-label="Blocked frame recovery"]',
+      proxyRecoveryBar?.querySelector(
+        'button[aria-label="Dismiss frame notice"]',
       ),
-    ).toBeNull();
+    ).not.toBeNull();
+    expect(
+      proxyRecoveryBar
+        ?.querySelector('a[aria-label="Proxy mode"]')
+        ?.getAttribute('aria-current'),
+    ).toBe('page');
     expect(proxyDoc.querySelector('iframe')?.getAttribute('src')).toContain(
       '/api/proxy?url=https%3A%2F%2Fexample.com%2Fblocked-story',
     );
@@ -340,5 +366,126 @@ describe('Reader mode switches WCAG 2.5.3 label-in-name across open modes', () =
         .querySelector('#reader-more-actions a[aria-label="Archive mode"]')
         ?.getAttribute('aria-current'),
     ).toBe('page');
+  });
+
+  it('matches mode-specific o and d shortcut descriptions and omits reader-prose-only keys in embedded views', () => {
+    const appHelp = render(KeyboardShortcuts, {
+      props: { open: true, reader: true, readerMode: 'app' },
+    }).body;
+    expect(appHelp).toContain('Open original source in new tab');
+    expect(appHelp).toContain('Fetch or refresh full article text');
+    expect(appHelp).toContain('Toggle table of contents');
+    expect(appHelp).toContain('Listen, pause, or resume speech');
+
+    const archiveHelp = render(KeyboardShortcuts, {
+      props: {
+        open: true,
+        reader: true,
+        readerMode: 'archive',
+      },
+    }).body;
+    expect(archiveHelp).toContain('Open archived source in new tab');
+    expect(archiveHelp).toContain('Fetch or refresh archived snapshot');
+    expect(archiveHelp).toContain('Toggle table of contents');
+    expect(archiveHelp).toContain('Listen, pause, or resume speech');
+
+    for (const embeddedMode of ['iframe', 'proxy'] as const) {
+      const embeddedHelp = render(KeyboardShortcuts, {
+        props: {
+          open: true,
+          reader: true,
+          readerMode: embeddedMode,
+        },
+      }).body;
+      expect(embeddedHelp).toContain('Open original source in new tab');
+      expect(embeddedHelp).not.toContain('Fetch or refresh');
+      expect(embeddedHelp).not.toContain('Toggle table of contents');
+      expect(embeddedHelp).not.toContain('Listen, pause, or resume speech');
+    }
+  });
+
+  it('disables Proxy and Archive mode links with offline hint while keeping Reader active on synthetic offline fallback', () => {
+    for (const openMode of ['archive', 'iframe'] as const) {
+      mockPage.url = new URL(
+        `http://localhost/articles/art-off?mode=${openMode}&from=%2Finbox`,
+      );
+      const { body } = render(ReaderPage, {
+        props: {
+          data: {
+            offlineFallback: true,
+            effectiveMode: 'app',
+            article: {
+              id: 'art-off',
+              url: 'https://example.com/off-story',
+              title: 'Offline Reader Mode Guard Test',
+              content: '<p>Stored offline body</p>',
+            },
+          },
+        },
+      });
+
+      const { document } = parseHTML(
+        `<!doctype html><html><body>${body}</body></html>`,
+      );
+
+      for (const el of document.querySelectorAll('button, a, summary')) {
+        const ariaLabel = el.getAttribute('aria-label');
+        if (!ariaLabel) continue;
+        const clone = el.cloneNode(true) as HTMLElement;
+        for (const hidden of clone.querySelectorAll('[aria-hidden="true"]')) {
+          hidden.remove();
+        }
+        const visibleText = (clone.textContent ?? '')
+          .replace(/\s+/g, ' ')
+          .trim();
+        if (!visibleText) continue;
+        expect(hasExactVisibleLabelPrefix(ariaLabel, visibleText)).toBe(true);
+      }
+
+      const hint = document.querySelector('#reader-offline-mode-hint');
+      expect((hint?.textContent ?? '').replace(/\s+/g, ' ').trim()).toContain(
+        'Proxy and Archive require a connection — server extraction is unavailable offline.',
+      );
+
+      const readerLink = document.querySelector(
+        '#reader-more-actions a[aria-label="Reader mode"]',
+      );
+      const proxyLink = document.querySelector(
+        '#reader-more-actions a[aria-label="Proxy mode"]',
+      );
+      const archiveLink = document.querySelector(
+        '#reader-more-actions a[aria-label="Archive mode"]',
+      );
+
+      expect(readerLink?.hasAttribute('aria-disabled')).toBe(false);
+      if (openMode === 'archive') {
+        expect(readerLink?.getAttribute('aria-current')).toBe('page');
+      }
+      expect(proxyLink?.getAttribute('aria-disabled')).toBe('true');
+      expect(proxyLink?.getAttribute('aria-describedby')).toBe(
+        'reader-offline-mode-hint',
+      );
+      expect(archiveLink?.getAttribute('aria-disabled')).toBe('true');
+      expect(archiveLink?.getAttribute('aria-describedby')).toBe(
+        'reader-offline-mode-hint',
+      );
+
+      if (openMode === 'iframe') {
+        const recoveryBar = document.querySelector(
+          '[role="region"][aria-label="Blocked frame recovery"]',
+        );
+        expect(recoveryBar).not.toBeNull();
+        expect(
+          recoveryBar
+            ?.querySelector('a[aria-label="Proxy mode"]')
+            ?.getAttribute('aria-disabled'),
+        ).toBe('true');
+        expect(
+          recoveryBar
+            ?.querySelector('a[aria-label="Archive mode"]')
+            ?.getAttribute('aria-disabled'),
+        ).toBe('true');
+      }
+    }
   });
 });

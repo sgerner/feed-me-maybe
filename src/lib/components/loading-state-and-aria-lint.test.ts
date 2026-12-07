@@ -53,7 +53,7 @@ describe('ESLint guardrail against unroled aria-label and aria-labelledby', () =
 
   async function lintSvelteSnippet(
     source: string,
-    filePath = 'src/routes/example/+page.svelte',
+    filePath = 'src/routes/login/+page.svelte',
   ) {
     const [result] = await eslint.lintText(source, { filePath });
     return result.messages.filter(

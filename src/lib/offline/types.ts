@@ -33,6 +33,8 @@ export type OfflineMutationType =
 export interface OfflineGlobalSettings {
   articleOpenMode: string;
   hideOnOpen: boolean;
+  defaultArticleSort: OfflineArticleSort;
+  defaultFeedFilter: OfflineFeedFilter;
 }
 
 export type OfflineMutationState =
@@ -48,6 +50,7 @@ export type OfflineHideReason =
   'preference_model' | 'manual_hide' | 'rejected' | 'hide_on_open';
 
 export type OfflineArticleSort = 'ranked' | 'newest' | 'oldest';
+export type OfflineFeedFilter = 'all' | 'unread';
 
 export interface OfflineArticle {
   id: string;
@@ -96,11 +99,32 @@ export interface GetCachedArticlesOptions {
   savedOnly?: boolean;
   unreadOnly?: boolean;
   visibleOnly?: boolean;
+  showHidden?: boolean;
   feedId?: string | null;
   category?: string | null;
   feedCategoryById?: Readonly<Record<string, string | null | undefined>>;
   sort?: OfflineArticleSort;
   limit?: number;
+}
+
+export interface OfflinePreBoostState {
+  hidden: boolean;
+  hide_on_open?: boolean | null;
+  hide_reason?: OfflineHideReason | null;
+  rejected?: boolean | null;
+  thumbs_down: boolean;
+}
+
+export interface OfflineReplayedAfterState {
+  read: boolean;
+  readAt?: number | null;
+  saved: boolean;
+  savedAt?: number | null;
+  hidden: boolean;
+  thumbsUp: boolean;
+  boosted?: boolean;
+  thumbsDown: boolean;
+  rejected?: boolean;
 }
 
 export interface CachedArticle extends OfflineArticle {
@@ -110,14 +134,26 @@ export interface CachedArticle extends OfflineArticle {
   cachedAt: number;
   updatedAt: number;
   syncedServerStateAt?: number | null;
+  preBoostState?: OfflinePreBoostState | null;
 }
 
 export interface CachedLayoutFeedItem {
   id: string;
+  url?: string;
   title: string;
   icon_url: string | null;
   category: string | null;
+  enabled?: boolean | number;
+  poll_suspended_reason?: string | null;
+  last_http_status?: number | null;
+  redirected_from_url?: string | null;
+  error_count?: number;
+  last_fetch_status?: string | null;
+  last_fetch_at?: number | null;
+  last_error?: string | null;
   unread_count: number;
+  saved_count?: number;
+  visible_count?: number;
 }
 
 export interface CachedLayoutFeedSummary {
@@ -128,6 +164,8 @@ export interface CachedLayoutFeedSummary {
   globalSettings?: {
     articleOpenMode: string;
     hideOnOpen: boolean;
+    defaultArticleSort?: OfflineArticleSort;
+    defaultFeedFilter?: OfflineFeedFilter;
   };
 }
 
@@ -185,6 +223,10 @@ export interface CacheSavedArticlesOptions extends OfflineStorageLimits {
   snapshotRevision?: number;
   offlineFallback?: boolean;
   serverStateAt?: number | null;
+  savedArticleIds?: string[];
+  stateLineageId?: string | null;
+  stateHistoryAnchor?: string | null;
+  stateAnchorPresent?: boolean | null;
   partial?: boolean;
   page?: number;
   totalPages?: number;
@@ -195,6 +237,7 @@ export interface CacheSavedArticlesOptions extends OfflineStorageLimits {
 export interface OfflineLibrarySnapshot {
   articles?: OfflineArticle[];
   savedArticles?: OfflineArticle[];
+  savedArticleIds?: string[];
   historyArticles?: OfflineArticle[];
   recoveryArticles?: OfflineArticle[];
   digests?: OfflineDigest[];
@@ -203,6 +246,9 @@ export interface OfflineLibrarySnapshot {
   offlineFallback?: boolean;
   sessionId?: string | null;
   serverStateAt?: number | null;
+  stateLineageId?: string | null;
+  stateHistoryAnchor?: string | null;
+  stateAnchorPresent?: boolean | null;
 }
 
 export interface OfflineSyncStatus {

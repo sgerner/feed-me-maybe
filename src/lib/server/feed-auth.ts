@@ -1,8 +1,9 @@
 import crypto from 'node:crypto';
-import { decrypt, encrypt } from '#lib/server/ai/crypto.ts';
+import {
+  protectSecretEnvelope,
+  revealSecretEnvelope,
+} from '#lib/server/ai/crypto.ts';
 import { readPrivateEnv } from '#lib/server/env.ts';
-
-const ENCRYPTED_SECRET_PREFIX = 'v1:';
 
 function hasHeaderControlChars(value: string): boolean {
   return (
@@ -64,6 +65,14 @@ export type PublisherArticleAuthOptions = {
   userAgent?: string;
 };
 
+export type ResolvedFeedPublisherArticleAuth = {
+  options?: PublisherArticleAuthOptions;
+  hasSensitiveHeaders: boolean;
+  hasStoredCredentials: boolean;
+  unreadableError?: string;
+  secrets: string[];
+};
+
 function buildFeedAuthFingerprint(value: string): string {
   const appSecret = readPrivateEnv('APP_SECRET');
   if (!appSecret || appSecret.length < 32) {
@@ -87,20 +96,11 @@ function safeDecodeUrlComponent(value: string): string {
 }
 
 export function protectFeedSecret(secret: string | undefined | null): string {
-  if (!secret) return '';
-  const { encrypted, nonce } = encrypt(secret);
-  return `${ENCRYPTED_SECRET_PREFIX}${nonce}:${encrypted}`;
+  return protectSecretEnvelope(secret, '');
 }
 
 export function revealFeedSecret(stored: string | undefined | null): string {
-  if (!stored) return '';
-  if (!stored.startsWith(ENCRYPTED_SECRET_PREFIX)) return stored;
-  const separator = stored.indexOf(':', ENCRYPTED_SECRET_PREFIX.length);
-  if (separator < 0) return '';
-  return decrypt(
-    stored.slice(separator + 1),
-    stored.slice(ENCRYPTED_SECRET_PREFIX.length, separator),
-  );
+  return revealSecretEnvelope(stored, '');
 }
 
 export function isFeedSecretUnreadable(stored: unknown): boolean {
@@ -220,9 +220,21 @@ export function extractFeedUrlCredentials(rawUrl: string): {
 }
 
 export function redactUrlCredentials(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  const nestedFeedMatch = /^(feed:)(https?:\/\/[\s\S]*)$/i.exec(trimmed);
+  if (nestedFeedMatch) {
+    const redactedInner = redactUrlCredentials(nestedFeedMatch[2]);
+    return redactedInner === nestedFeedMatch[2]
+      ? rawUrl
+      : `${nestedFeedMatch[1]}${redactedInner}`;
+  }
   try {
-    const parsed = new URL(rawUrl.trim());
-    if (!parsed.username && !parsed.password) return rawUrl;
+    const parsed = new URL(trimmed);
+    if (!parsed.username && !parsed.password) {
+      return /\/\/[^/\s?#]+@/.test(rawUrl)
+        ? rawUrl.replace(/\/\/[^/\s?#]+@/g, '//')
+        : rawUrl;
+    }
     parsed.username = '';
     parsed.password = '';
     return parsed.href;
@@ -231,8 +243,15 @@ export function redactUrlCredentials(rawUrl: string): string {
   }
 }
 
-export function validateFeedAuthUsername(
+function validateFeedHeaderField(
   input: unknown,
+  options: {
+    field: FeedAuthField;
+    label: string;
+    maxLength: number;
+    trim?: boolean;
+    disallowColon?: boolean;
+  },
 ): FeedAuthValidationResult<string> {
   if (input === undefined || input === null) {
     return { valid: true, value: '' };
@@ -240,128 +259,78 @@ export function validateFeedAuthUsername(
   if (typeof input !== 'string') {
     return {
       valid: false,
-      error: 'auth_username must be a string',
-      field: 'auth_username',
+      error: `${options.field} must be a string`,
+      field: options.field,
     };
   }
   if (hasHeaderControlChars(input)) {
     return {
       valid: false,
-      error: 'Username must not contain CR, LF, or null characters',
-      field: 'auth_username',
+      error: `${options.label} must not contain CR, LF, or null characters`,
+      field: options.field,
     };
   }
-  const normalized = input.trim();
-  if (!normalized) {
-    return { valid: true, value: '' };
-  }
-  if (normalized.includes(':')) {
+  const normalized = options.trim === false ? input : input.trim();
+  if (options.disallowColon && normalized.includes(':')) {
     return {
       valid: false,
       error: 'Basic Auth username must not contain a colon (:)',
-      field: 'auth_username',
+      field: options.field,
     };
   }
-  if (normalized.length > MAX_FEED_AUTH_USERNAME_LENGTH) {
+  if (normalized.length > options.maxLength) {
     return {
       valid: false,
-      error: `Username must be ${MAX_FEED_AUTH_USERNAME_LENGTH} characters or fewer`,
-      field: 'auth_username',
+      error: `${options.label} must be ${options.maxLength} characters or fewer`,
+      field: options.field,
     };
   }
   return { valid: true, value: normalized };
+}
+
+export function validateFeedAuthUsername(
+  input: unknown,
+): FeedAuthValidationResult<string> {
+  return validateFeedHeaderField(input, {
+    field: 'auth_username',
+    label: 'Username',
+    maxLength: MAX_FEED_AUTH_USERNAME_LENGTH,
+    trim: true,
+    disallowColon: true,
+  });
 }
 
 export function validateFeedAuthPassword(
   input: unknown,
 ): FeedAuthValidationResult<string> {
-  if (input === undefined || input === null) {
-    return { valid: true, value: '' };
-  }
-  if (typeof input !== 'string') {
-    return {
-      valid: false,
-      error: 'auth_password must be a string',
-      field: 'auth_password',
-    };
-  }
-  if (hasHeaderControlChars(input)) {
-    return {
-      valid: false,
-      error: 'Password must not contain CR, LF, or null characters',
-      field: 'auth_password',
-    };
-  }
-  if (input.length > MAX_FEED_AUTH_PASSWORD_LENGTH) {
-    return {
-      valid: false,
-      error: `Password must be ${MAX_FEED_AUTH_PASSWORD_LENGTH} characters or fewer`,
-      field: 'auth_password',
-    };
-  }
-  return { valid: true, value: input };
+  return validateFeedHeaderField(input, {
+    field: 'auth_password',
+    label: 'Password',
+    maxLength: MAX_FEED_AUTH_PASSWORD_LENGTH,
+    trim: false,
+  });
 }
 
 export function validateFeedCookieHeader(
   input: unknown,
 ): FeedAuthValidationResult<string> {
-  if (input === undefined || input === null) {
-    return { valid: true, value: '' };
-  }
-  if (typeof input !== 'string') {
-    return {
-      valid: false,
-      error: 'cookie_header must be a string',
-      field: 'cookie_header',
-    };
-  }
-  if (hasHeaderControlChars(input)) {
-    return {
-      valid: false,
-      error: 'Cookie header must not contain CR, LF, or null characters',
-      field: 'cookie_header',
-    };
-  }
-  const normalized = input.trim();
-  if (normalized.length > MAX_FEED_COOKIE_HEADER_LENGTH) {
-    return {
-      valid: false,
-      error: `Cookie header must be ${MAX_FEED_COOKIE_HEADER_LENGTH} characters or fewer`,
-      field: 'cookie_header',
-    };
-  }
-  return { valid: true, value: normalized };
+  return validateFeedHeaderField(input, {
+    field: 'cookie_header',
+    label: 'Cookie header',
+    maxLength: MAX_FEED_COOKIE_HEADER_LENGTH,
+    trim: true,
+  });
 }
 
 export function validateFeedUserAgent(
   input: unknown,
 ): FeedAuthValidationResult<string> {
-  if (input === undefined || input === null) {
-    return { valid: true, value: '' };
-  }
-  if (typeof input !== 'string') {
-    return {
-      valid: false,
-      error: 'user_agent must be a string',
-      field: 'user_agent',
-    };
-  }
-  if (hasHeaderControlChars(input)) {
-    return {
-      valid: false,
-      error: 'User-Agent must not contain CR, LF, or null characters',
-      field: 'user_agent',
-    };
-  }
-  const normalized = input.trim();
-  if (normalized.length > MAX_FEED_USER_AGENT_LENGTH) {
-    return {
-      valid: false,
-      error: `User-Agent must be ${MAX_FEED_USER_AGENT_LENGTH} characters or fewer`,
-      field: 'user_agent',
-    };
-  }
-  return { valid: true, value: normalized };
+  return validateFeedHeaderField(input, {
+    field: 'user_agent',
+    label: 'User-Agent',
+    maxLength: MAX_FEED_USER_AGENT_LENGTH,
+    trim: true,
+  });
 }
 
 export function buildBasicAuthorizationHeader(
@@ -436,32 +405,265 @@ export function isSameHttpOrigin(
   return candidateOrigin === referenceOrigin;
 }
 
+export function resolveFeedPublisherArticleAuth(
+  feedRow: FeedStoredAuthRow,
+  targetUrl: string,
+  options: {
+    trimUsername?: boolean;
+    blockAuthRedirect?: boolean;
+    strictSecretRead?: boolean;
+  } = {},
+): ResolvedFeedPublisherArticleAuth {
+  const hasStoredCredentials = hasStoredSensitiveFeedCredentials(feedRow);
+  const inspected = inspectStoredFeedSecrets(feedRow);
+  if (inspected.unreadableError) {
+    if (options.strictSecretRead) {
+      throw new Error(inspected.unreadableError);
+    }
+    return {
+      hasSensitiveHeaders: true,
+      hasStoredCredentials: true,
+      unreadableError: inspected.unreadableError,
+      secrets: [],
+    };
+  }
+
+  const authUsername = options.trimUsername
+    ? feedRow.auth_username?.trim() || ''
+    : (feedRow.auth_username ?? '');
+  const resolved = resolvePlainFeedOutboundHeaders({
+    authUsername,
+    authPassword: inspected.authPassword,
+    cookieHeader: inspected.cookieHeader,
+    userAgent: feedRow.user_agent,
+  });
+  const secrets = [
+    inspected.authPassword,
+    inspected.cookieHeader.trim(),
+  ].filter(Boolean);
+
+  const feedOrigin = getHttpOrigin(feedRow.url);
+  const sameOrigin = Boolean(
+    feedOrigin && isSameHttpOrigin(targetUrl, feedOrigin),
+  );
+  const allowCredentials =
+    sameOrigin &&
+    (!options.blockAuthRedirect ||
+      feedRow.poll_suspended_reason !== 'auth_redirect');
+  const sameOriginStoredCredentials = sameOrigin && hasStoredCredentials;
+
+  const authorization = allowCredentials ? resolved.authorization : undefined;
+  const cookie = allowCredentials ? resolved.cookie : undefined;
+  const userAgent = resolved.userAgent;
+  const hasSensitiveHeaders = Boolean(
+    authorization || cookie || sameOriginStoredCredentials,
+  );
+
+  if (!authorization && !cookie && !userAgent) {
+    return {
+      hasSensitiveHeaders,
+      hasStoredCredentials,
+      secrets,
+    };
+  }
+
+  return {
+    options: {
+      ...(feedOrigin ? { feedOrigin } : {}),
+      ...(authorization ? { authorization } : {}),
+      ...(cookie ? { cookie } : {}),
+      ...(userAgent ? { userAgent } : {}),
+    },
+    hasSensitiveHeaders,
+    hasStoredCredentials,
+    secrets,
+  };
+}
+
 export function buildPublisherArticleRequestOptions(
   feedRow: FeedStoredAuthRow,
   targetUrl: string,
 ): PublisherArticleAuthOptions | undefined {
-  const resolved = resolveStoredFeedOutboundHeaders(feedRow, {
+  return resolveFeedPublisherArticleAuth(feedRow, targetUrl, {
+    trimUsername: false,
+    blockAuthRedirect: true,
     strictSecretRead: true,
-  });
-  const feedOrigin = getHttpOrigin(feedRow.url);
-  const sameOrigin = Boolean(
-    feedOrigin &&
-    feedRow.poll_suspended_reason !== 'auth_redirect' &&
-    getHttpOrigin(targetUrl) === feedOrigin,
+  }).options;
+}
+
+export type DraftFeedPublisherAuthInput = {
+  feedUrl?: string;
+  embeddedUsername?: string;
+  embeddedPassword?: string;
+  hadEmbeddedUrlCredentials?: boolean;
+  authUsername?: string | null;
+  hasAuthUsername?: boolean;
+  authPassword?: string | null;
+  clearAuthPassword?: boolean;
+  cookieHeader?: string | null;
+  clearCookieHeader?: boolean;
+  userAgent?: string | null;
+  hasUserAgent?: boolean;
+};
+
+export type ResolvedDraftOrStoredPublisherAuth = {
+  options?: PublisherArticleAuthOptions;
+  hasSensitiveHeaders: boolean;
+  hasStoredCredentials: boolean;
+  unreadableError?: string;
+  secrets: string[];
+};
+
+export function resolveDraftOrStoredFeedPublisherAuth(
+  storedRow: FeedStoredAuthRow | null | undefined,
+  targetUrl: string,
+  draft?: DraftFeedPublisherAuthInput,
+): ResolvedDraftOrStoredPublisherAuth {
+  const hasStoredCredentials = hasStoredSensitiveFeedCredentials(storedRow);
+  const inspected = inspectStoredFeedSecrets(storedRow);
+
+  const storedFeedUrl = storedRow?.url?.trim() || '';
+  const draftFeedUrl = draft?.feedUrl?.trim() || '';
+  const effectiveFeedUrl = draftFeedUrl || storedFeedUrl;
+  const draftUrlCrossedOrigin = Boolean(
+    draftFeedUrl &&
+    storedFeedUrl &&
+    !isSameHttpOrigin(draftFeedUrl, storedFeedUrl),
   );
-  const authorization = sameOrigin ? resolved.authorization : undefined;
-  const cookie = sameOrigin ? resolved.cookie : undefined;
-  const userAgent = resolved.userAgent;
+
+  const explicitDraftPassword =
+    typeof draft?.authPassword === 'string' && draft.authPassword.length > 0
+      ? draft.authPassword
+      : '';
+  const embeddedDraftPassword = draft?.embeddedPassword ?? '';
+  const clearPassword = Boolean(
+    draft?.clearAuthPassword || draft?.authPassword === null,
+  );
+
+  const explicitDraftCookie =
+    typeof draft?.cookieHeader === 'string' &&
+    draft.cookieHeader.trim().length > 0
+      ? draft.cookieHeader.trim()
+      : '';
+  const clearCookie = Boolean(
+    draft?.clearCookieHeader || draft?.cookieHeader === null,
+  );
+
+  const secrets = Array.from(
+    new Set(
+      [
+        inspected.authPassword,
+        inspected.cookieHeader.trim(),
+        explicitDraftPassword,
+        embeddedDraftPassword,
+        explicitDraftCookie,
+      ].filter(Boolean),
+    ),
+  );
+
+  const usesStoredPassword =
+    !explicitDraftPassword &&
+    !embeddedDraftPassword &&
+    !clearPassword &&
+    !draftUrlCrossedOrigin;
+  const usesStoredCookie =
+    !explicitDraftCookie && !clearCookie && !draftUrlCrossedOrigin;
+
+  if (usesStoredPassword && inspected.authPasswordUnreadable) {
+    return {
+      hasSensitiveHeaders: true,
+      hasStoredCredentials: true,
+      unreadableError: UNREADABLE_FEED_PASSWORD_ERROR,
+      secrets,
+    };
+  }
+  if (usesStoredCookie && inspected.cookieHeaderUnreadable) {
+    return {
+      hasSensitiveHeaders: true,
+      hasStoredCredentials: true,
+      unreadableError: UNREADABLE_FEED_COOKIE_ERROR,
+      secrets,
+    };
+  }
+
+  let authUsername = '';
+  if (draft?.hasAuthUsername) {
+    const draftUsername = draft.authUsername?.trim() || '';
+    authUsername =
+      !draftUsername && draft.hadEmbeddedUrlCredentials
+        ? (draft.embeddedUsername?.trim() ?? '')
+        : draftUsername;
+  } else if (draft?.hadEmbeddedUrlCredentials) {
+    authUsername = draft.embeddedUsername?.trim() ?? '';
+  } else if (!draftUrlCrossedOrigin) {
+    authUsername = storedRow?.auth_username?.trim() || '';
+  }
+
+  const authPassword = explicitDraftPassword
+    ? explicitDraftPassword
+    : embeddedDraftPassword
+      ? embeddedDraftPassword
+      : usesStoredPassword
+        ? inspected.authPassword
+        : '';
+
+  const cookieHeader = explicitDraftCookie
+    ? explicitDraftCookie
+    : usesStoredCookie
+      ? inspected.cookieHeader.trim()
+      : '';
+
+  const userAgent = draft?.hasUserAgent
+    ? draft.userAgent?.trim() || ''
+    : storedRow?.user_agent?.trim() || '';
+
+  const feedOrigin = getHttpOrigin(effectiveFeedUrl) ?? '';
+  const draftAuthorizesOrigin = Boolean(
+    explicitDraftPassword ||
+    explicitDraftCookie ||
+    draft?.hadEmbeddedUrlCredentials ||
+    draftUrlCrossedOrigin,
+  );
+  const allowCredentials =
+    Boolean(feedOrigin) &&
+    (storedRow?.poll_suspended_reason !== 'auth_redirect' ||
+      draftAuthorizesOrigin) &&
+    isSameHttpOrigin(targetUrl, feedOrigin);
+
+  const hasEffectiveCredentials = Boolean(
+    authUsername || authPassword || cookieHeader,
+  );
+  const sameOriginCredentialsConfigured =
+    Boolean(feedOrigin) &&
+    isSameHttpOrigin(targetUrl, feedOrigin) &&
+    hasEffectiveCredentials;
+
+  const authorization = allowCredentials
+    ? buildBasicAuthorizationHeader(authUsername, authPassword)
+    : undefined;
+  const cookie = allowCredentials && cookieHeader ? cookieHeader : undefined;
+  const hasSensitiveHeaders = Boolean(
+    authorization || cookie || sameOriginCredentialsConfigured,
+  );
 
   if (!authorization && !cookie && !userAgent) {
-    return undefined;
+    return {
+      hasSensitiveHeaders,
+      hasStoredCredentials,
+      secrets,
+    };
   }
 
   return {
-    ...(feedOrigin ? { feedOrigin } : {}),
-    ...(authorization ? { authorization } : {}),
-    ...(cookie ? { cookie } : {}),
-    ...(userAgent ? { userAgent } : {}),
+    options: {
+      ...(feedOrigin ? { feedOrigin } : {}),
+      ...(authorization ? { authorization } : {}),
+      ...(cookie ? { cookie } : {}),
+      ...(userAgent ? { userAgent } : {}),
+    },
+    hasSensitiveHeaders,
+    hasStoredCredentials,
+    secrets,
   };
 }
 

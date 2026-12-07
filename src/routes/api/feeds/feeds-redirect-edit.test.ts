@@ -484,7 +484,8 @@ describe('normal feed edit path with real fetchFeed/fetchSafe redirect handling 
     });
     expect(getFeedHealth('susp-err-batch')).toMatchObject({
       status: 'queued',
-      pollSuspendedReason: null,
+      pollSuspendedReason: 'error_limit',
+      lastHttpStatus: 429,
       nextDueAt: publisherDeadline,
       activeJob: {
         id: 'susp-batch-retry-job',
@@ -544,11 +545,14 @@ describe('normal feed edit path with real fetchFeed/fetchSafe redirect handling 
     } as never);
     const beforeForceBody = await beforeForceStatus.json();
     expect(beforeForceBody.health.status).toBe('suspended');
-    expect(beforeForceBody.job.id).toBe(pollJob.id);
+    expect(beforeForceBody.job).toMatchObject({
+      id: pollJob.id,
+      status: 'failed',
+    });
     const retryDeadline = beforeForceBody.job.result.retryAt as number;
     expect(retryDeadline).toBeGreaterThan(now + 3_500_000);
 
-    // Manual Retry promotes the existing Retry-After job to force=true while honoring the #196 deadline
+    // Manual Retry enqueues a new force=true job after terminal 10th-error settlement while honoring the #196 deadline
     const manualRetryRes = await refreshPost({
       request: new Request('http://localhost/api/feeds/susp-10th-429/refresh', {
         method: 'POST',
@@ -560,8 +564,8 @@ describe('normal feed edit path with real fetchFeed/fetchSafe redirect handling 
     } as never);
     expect(manualRetryRes.status).toBe(202);
     const manualRetryBody = await manualRetryRes.json();
+    expect(manualRetryBody.job.id).not.toBe(pollJob.id);
     expect(manualRetryBody.job).toMatchObject({
-      id: pollJob.id,
       status: 'queued',
       scheduledAt: retryDeadline,
       payload: { feedId: 'susp-10th-429', force: true },
@@ -571,7 +575,7 @@ describe('normal feed edit path with real fetchFeed/fetchSafe redirect handling 
       pollSuspendedReason: 'error_limit',
       nextDueAt: retryDeadline,
       activeJob: {
-        id: pollJob.id,
+        id: manualRetryBody.job.id,
         status: 'queued',
         scheduledAt: retryDeadline,
       },
@@ -601,6 +605,124 @@ describe('normal feed edit path with real fetchFeed/fetchSafe redirect handling 
       poll_suspended_reason: 'auth_redirect',
     });
     expect(disableBody.health.status).toBe('disabled');
+  });
+
+  it('adopts pendingRedirectUrl from source_metadata with new credentials while keeping original redirected_from_url history', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { protectFeedSecret, revealFeedSecret } =
+      await import('#lib/server/feed-auth.ts');
+    const { PATCH } = await import('./[id]/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (
+         id, url, redirected_from_url, title, category, enabled, error_count,
+         auth_username, auth_password, cookie_header,
+         poll_suspended_reason, last_http_status, last_error, last_fetch_status,
+         source_metadata, created_at, updated_at
+       ) VALUES
+         ('adopt-meta-feed', 'https://mid-origin.example/rss.xml', 'https://first-origin.example/rss.xml', 'Migrated Member Feed', 'Tech', 1, 1,
+          'legacy-user', ?, ?,
+          'auth_redirect', 401, 'Cross-origin redirect requires reauthorization', 'error',
+          ?, ?, ?)`,
+    ).run(
+      protectFeedSecret('legacy-password'),
+      protectFeedSecret('legacy_sid=old-origin-cookie'),
+      JSON.stringify({
+        pendingRedirectUrl: 'https://target-origin.example/alias.xml',
+      }),
+      now,
+      now,
+    );
+
+    const observedOutbound: Array<{
+      url: string;
+      authorization: string | null;
+      cookie: string | null;
+    }> = [];
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const reqUrl =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        const headers = new Headers(init?.headers);
+        observedOutbound.push({
+          url: reqUrl,
+          authorization: headers.get('authorization'),
+          cookie: headers.get('cookie'),
+        });
+        if (reqUrl === 'https://target-origin.example/alias.xml') {
+          return new Response(null, {
+            status: 301,
+            headers: { location: 'https://target-origin.example/private.xml' },
+          });
+        }
+        if (reqUrl === 'https://target-origin.example/private.xml') {
+          return new Response(
+            '<?xml version="1.0"?><rss version="2.0"><channel><title>Adopted Member Stream</title><item><guid>a-1</guid><title>Adopted Item</title><link>https://target-origin.example/posts/1</link></item></channel></rss>',
+            { status: 200, headers: { 'content-type': 'application/rss+xml' } },
+          );
+        }
+        if (reqUrl === 'https://retired-origin.example/feed.xml') {
+          return new Response('Service Unavailable', { status: 503 });
+        }
+        return new Response('Not Found', { status: 404 });
+      },
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    // 1. Adopting target URL + submitting a new cookie stores encrypted cookie, clears unsubmitted old Basic Auth without forwarding it, clears pendingRedirectUrl, and preserves original redirected_from_url
+    const adoptRes = await PATCH(
+      patchEvent('adopt-meta-feed', {
+        url: 'https://target-origin.example/alias.xml',
+        cookie_header: 'target_sid=fresh-member-cookie',
+      }),
+    );
+    expect(adoptRes.status).toBe(200);
+    expect(observedOutbound).toEqual([
+      {
+        url: 'https://target-origin.example/alias.xml',
+        authorization: null,
+        cookie: 'target_sid=fresh-member-cookie',
+      },
+      {
+        url: 'https://target-origin.example/private.xml',
+        authorization: null,
+        cookie: 'target_sid=fresh-member-cookie',
+      },
+    ]);
+
+    const storedAdopted = db
+      .prepare(
+        'SELECT url, redirected_from_url, auth_username, auth_password, cookie_header, poll_suspended_reason, source_metadata FROM feeds WHERE id = ?',
+      )
+      .get('adopt-meta-feed') as {
+      url: string;
+      redirected_from_url: string | null;
+      auth_username: string;
+      auth_password: string;
+      cookie_header: string;
+      poll_suspended_reason: string | null;
+      source_metadata: string;
+    };
+    expect(storedAdopted).toMatchObject({
+      url: 'https://target-origin.example/private.xml',
+      redirected_from_url: 'https://first-origin.example/rss.xml',
+      auth_username: '',
+      auth_password: '',
+      poll_suspended_reason: null,
+      source_metadata: '{}',
+    });
+    expect(storedAdopted.cookie_header).not.toBe(
+      'target_sid=fresh-member-cookie',
+    );
+    expect(revealFeedSecret(storedAdopted.cookie_header)).toBe(
+      'target_sid=fresh-member-cookie',
+    );
   });
 
   it('returns HTTP 409 on legacy redirected_from_url collisions across 301->302 chains and PROXY_BASE_URL in POST /api/feeds and PATCH /api/feeds/[id], while allowing editing a feed back to its own redirected_from_url', async () => {
