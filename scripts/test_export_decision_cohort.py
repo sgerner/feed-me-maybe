@@ -340,6 +340,138 @@ class TemporalExportTests(unittest.TestCase):
             next(row["label"] for row in before["rows"] if row["id"] == "undone-down"), 0
         )
 
+    def test_sanitizes_untitled_feed_fallback_urls_while_preserving_titled_feeds(self) -> None:
+        creds = ":".join(("cohortuser", "cohortpass99"))
+        untitled_pref_url = (
+            f"https://{creds}@pref.example.test/private.xml?auth=pref_tok_1&sig=s1#top"
+        )
+        untitled_avoid_url = (
+            f"feed:https://{creds}@avoid.example.test/rss.xml?access_token=avoid_tok_2#sec"
+        )
+        untitled_cand_url = f"https://{creds}@cand.example.test/atom.xml?token=cand_tok_3#item"
+        titled_priv_url = f"https://{creds}@titled.example.test/rss.xml?auth=titled_tok_4"
+
+        self.connection.executemany(
+            "INSERT INTO feeds VALUES (?, ?, ?, ?)",
+            [
+                ("untitled-pref", "   ", untitled_pref_url, "security"),
+                ("untitled-avoid", None, untitled_avoid_url, "noise"),
+                ("untitled-cand", "", untitled_cand_url, "engineering"),
+                ("titled-priv", "  Human Private Wire  ", titled_priv_url, "research"),
+            ],
+        )
+        self.connection.executemany(
+            """INSERT INTO articles
+               (id, feed_id, url, image_url, title, author, summary, content,
+                categories, published_at, fetched_at, heuristic_score,
+                combined_score, jev_score)
+               VALUES (?, ?, 'https://example.test/item', NULL, ?, 'Author',
+                       'summary', 'content', '["tech"]', ?, ?, 50, 50, NULL)""",
+            [
+                (
+                    "up-hist",
+                    "untitled-pref",
+                    "Untitled pref story",
+                    self.cutoff - 9_000,
+                    self.cutoff - 8_500,
+                ),
+                (
+                    "ua-hist",
+                    "untitled-avoid",
+                    "Untitled avoid story",
+                    self.cutoff - 9_000,
+                    self.cutoff - 8_400,
+                ),
+                (
+                    "tp-hist",
+                    "titled-priv",
+                    "Titled priv story",
+                    self.cutoff - 9_000,
+                    self.cutoff - 8_300,
+                ),
+                (
+                    "uc-holdout",
+                    "untitled-cand",
+                    "Untitled candidate",
+                    self.cutoff + 12_000,
+                    self.cutoff + 15_000,
+                ),
+                (
+                    "uc-current",
+                    "untitled-cand",
+                    "Untitled unlabeled",
+                    self.as_of - 5_000,
+                    self.as_of - 4_000,
+                ),
+            ],
+        )
+        self._interaction("up-hist", "thumbs_up", self.cutoff - 5_000)
+        self._interaction("ua-hist", "thumbs_down", self.cutoff - 4_900)
+        self._interaction("tp-hist", "boost", self.cutoff - 4_800)
+        self._interaction("uc-holdout", "open", self.cutoff + 50_000)
+        self.connection.commit()
+
+        temporal_export = self._export()
+        current_export = exporter.export_cohort(
+            Namespace(
+                input=str(self.db_path),
+                profile="current",
+                cutoff="2026-09-22T00:00:00Z",
+                as_of="2026-10-13T03:05:00Z",
+                max_per_label=40,
+                current_limit=80,
+            )
+        )
+
+        for exported in (temporal_export, current_export):
+            blob = json.dumps(exported)
+            for secret in (
+                "cohortuser",
+                "cohortpass99",
+                "pref_tok_1",
+                "avoid_tok_2",
+                "cand_tok_3",
+                "titled_tok_4",
+            ):
+                self.assertNotIn(secret, blob)
+
+        holdout_row = next(r for r in temporal_export["rows"] if r["id"] == "uc-holdout")
+        self.assertEqual(
+            holdout_row["state"]["candidate"]["source"], "https://cand.example.test/atom.xml"
+        )
+        self.assertEqual(holdout_row["labelContext"]["feed"], "https://cand.example.test/atom.xml")
+        t_profile = holdout_row["state"]["reader_profile"]
+        self.assertIn(
+            {"source": "https://pref.example.test/private.xml", "interactions": 1},
+            t_profile["preferred_sources"],
+        )
+        self.assertIn(
+            {"source": "Human Private Wire", "interactions": 1},
+            t_profile["preferred_sources"],
+        )
+        self.assertEqual(
+            t_profile["avoided_sources"],
+            [{"source": "feed:https://avoid.example.test/rss.xml", "interactions": 1}],
+        )
+
+        current_row = next(r for r in current_export["rows"] if r["id"] == "uc-current")
+        self.assertEqual(
+            current_row["state"]["candidate"]["source"], "https://cand.example.test/atom.xml"
+        )
+        c_profile = current_row["state"]["reader_profile"]
+        self.assertIn(
+            {"source": "https://pref.example.test/private.xml", "interactions": 1},
+            c_profile["preferred_sources"],
+        )
+        self.assertIn(
+            {"source": "Human Private Wire", "interactions": 1},
+            c_profile["preferred_sources"],
+        )
+        self.assertIn(
+            {"source": "feed:https://avoid.example.test/rss.xml", "interactions": 1},
+            c_profile["avoided_sources"],
+        )
+
     def test_export_does_not_modify_database(self) -> None:
         wal_file = Path(f"{self.db_path}-wal")
         before = self.db_path.read_bytes()

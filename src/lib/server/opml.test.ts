@@ -8,6 +8,7 @@ import {
   OpmlValidationError,
   parseMinifluxRemoveSelector,
   redactUrlCredentials,
+  sanitizeOpmlTitle,
 } from './opml';
 import { getDb } from './db';
 import { createTestDb, type TestDbHandle } from './db/test-db';
@@ -4552,5 +4553,238 @@ describe('parseOpml', () => {
     expect(selectedXml).not.toContain('https://tech-retired.example/rss');
     expect(selectedXml).not.toContain('https://news-active.example/rss');
     expect(selectedXml).not.toContain('v1:');
+  });
+
+  it('strips standalone and inline URL userinfo in linear O(n) time across OPML import and export while preserving non-URL @ signs', async () => {
+    const db = getDb();
+    db.prepare('DELETE FROM feeds').run();
+    const { POST: importOpmlPost } =
+      await import('../../routes/api/opml/import/+server');
+    const { GET: exportOpmlGet } =
+      await import('../../routes/api/opml/export/+server');
+
+    // 1. Standalone URLs (http, https, feed://, feed:https://, percent-encoded & colon userinfo)
+    expect(sanitizeOpmlTitle(undefined)).toBe('');
+    expect(sanitizeOpmlTitle('')).toBe('');
+    expect(sanitizeOpmlTitle('  Plain Reader Title  ')).toBe(
+      '  Plain Reader Title  ',
+    );
+    expect(
+      sanitizeOpmlTitle(
+        '  https://standalone-user:standalone-secret@fixture.example/feed.xml  ',
+      ),
+    ).toBe('https://fixture.example/feed.xml');
+    expect(
+      sanitizeOpmlTitle(
+        'feed://scheme-user:scheme-secret@fixture.example/atom.xml',
+      ),
+    ).toBe('feed://fixture.example/atom.xml');
+    expect(
+      sanitizeOpmlTitle(
+        'feed:https://nested-user:nested-secret@fixture.example/rss.xml',
+      ),
+    ).toBe('feed:https://fixture.example/rss.xml');
+    expect(
+      sanitizeOpmlTitle(
+        'https://acct%40org.example:p%3Ass%23word:extra@fixture.example:8443/private.xml',
+      ),
+    ).toBe('https://fixture.example:8443/private.xml');
+
+    // 2. Inline credentialed URLs (multiple URLs, colons, percent-encoded & embedded-@ userinfo, nested schemes)
+    expect(
+      sanitizeOpmlTitle(
+        'Mirror https://demo-user:demo-marker@fixture.example/control.xml feed',
+      ),
+    ).toBe('Mirror https://fixture.example/control.xml feed');
+    expect(
+      sanitizeOpmlTitle(
+        'https://u1:s1@one.example/a.xml + feed:https://u2:s2@two.example/b.xml + custom+rss-v2.1://u3:s3@three.example?k=1#top',
+      ),
+    ).toBe(
+      'https://one.example/a.xml + feed:https://two.example/b.xml + custom+rss-v2.1://three.example?k=1#top',
+    );
+    expect(
+      sanitizeOpmlTitle(
+        'Vault (https://user%40team:part1:part2%3Atok@raw@vault.example:9443/feed.xml) & proxy https://proxy.example/fetch?url=https://inner:inner-secret@target.example/rss.xml',
+      ),
+    ).toBe(
+      'Vault (https://vault.example:9443/feed.xml) & proxy https://proxy.example/fetch?url=https://target.example/rss.xml',
+    );
+    expect(
+      sanitizeOpmlTitle(
+        'Nested feed://https://chained-user:chained-secret@fixture.example/rss.xml',
+      ),
+    ).toBe('Nested feed://https://fixture.example/rss.xml');
+
+    // 3. Non-URL @ signs and invalid scheme boundaries preserved
+    expect(
+      sanitizeOpmlTitle(
+        'Notes by editor@fixture.example and @newsdesk (mailto:tips@fixture.example)',
+      ),
+    ).toBe(
+      'Notes by editor@fixture.example and @newsdesk (mailto:tips@fixture.example)',
+    );
+    expect(
+      sanitizeOpmlTitle(
+        'Follow @newsdesk or editor@fixture.example — https://fixture.example/@newsdesk?by=@alice#sec@2',
+      ),
+    ).toBe(
+      'Follow @newsdesk or editor@fixture.example — https://fixture.example/@newsdesk?by=@alice#sec@2',
+    );
+    expect(
+      sanitizeOpmlTitle(
+        'Pathless https://fixture.example contact@fixture.example',
+      ),
+    ).toBe('Pathless https://fixture.example contact@fixture.example');
+    expect(
+      sanitizeOpmlTitle(
+        'Contact editor@fixture.example — Mirror https://inline-user:inline-secret@fixture.example/rss.xml (@mirror)',
+      ),
+    ).toBe(
+      'Contact editor@fixture.example — Mirror https://fixture.example/rss.xml (@mirror)',
+    );
+    expect(
+      sanitizeOpmlTitle('foo_https://not-boundary@fixture.example/rss.xml'),
+    ).toBe('foo_https://not-boundary@fixture.example/rss.xml');
+    expect(sanitizeOpmlTitle('123://digits-only@fixture.example/rss.xml')).toBe(
+      '123://digits-only@fixture.example/rss.xml',
+    );
+
+    // 4. End-to-end control redaction across POST /api/opml/import and GET /api/opml/export
+    const escapeAttr = (val: string) =>
+      val
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    const buildOpml = (title: string, xmlUrl: string) =>
+      `<?xml version="1.0" encoding="UTF-8"?>\n<opml version="2.0"><body><outline text="${escapeAttr(title)}" type="rss" xmlUrl="${escapeAttr(xmlUrl)}" /></body></opml>`;
+
+    const controlOpml = buildOpml(
+      'Mirror https://demo-user:demo-marker@fixture.example/control.xml feed',
+      'https://fixture.example/control.xml',
+    );
+    const controlImportRes = await importOpmlPost({
+      locals: { sessionId: 'sess-opml-linear' },
+      request: new Request('http://localhost/api/opml/import', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ opml: controlOpml }),
+      }),
+    } as Parameters<typeof importOpmlPost>[0]);
+    expect(controlImportRes.status).toBe(200);
+    expect(await controlImportRes.json()).toMatchObject({
+      imported: 1,
+      added: 1,
+      errors: [],
+    });
+
+    // Also insert a legacy DB row with unredacted inline credentials + non-URL @ signs to exercise renderOutlineAttributes directly on export
+    const now = Date.now();
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, category, source_type, source_metadata, created_at, updated_at
+      ) VALUES (?, ?, ?, '', 'rss', '{}', ?, ?)`,
+    ).run(
+      'legacy-inline-export',
+      'https://fixture.example/legacy-inline.xml',
+      'Curated by editor@fixture.example (@curator): feed:https://leg-u1:leg-marker-1@fixture.example/a.xml & https://leg-u2%40org:leg-marker-2@fixture.example/b.xml',
+      now,
+      now,
+    );
+
+    const controlExportRes = await exportOpmlGet({
+      locals: { sessionId: 'sess-opml-linear' },
+      url: new URL('http://localhost/api/opml/export'),
+    } as Parameters<typeof exportOpmlGet>[0]);
+    expect(controlExportRes.status).toBe(200);
+    const controlExportXml = await controlExportRes.text();
+    expect(controlExportXml).toContain(
+      'text="Mirror https://fixture.example/control.xml feed"',
+    );
+    expect(controlExportXml).toContain(
+      'text="Curated by editor@fixture.example (@curator): feed:https://fixture.example/a.xml &amp; https://fixture.example/b.xml"',
+    );
+    expect(controlExportXml).not.toContain('demo-user');
+    expect(controlExportXml).not.toContain('demo-marker');
+    expect(controlExportXml).not.toContain('leg-marker-1');
+    expect(controlExportXml).not.toContain('leg-marker-2');
+
+    // 5. Linear O(n) scaling across 10,000 vs 40,000 'a.' pairs on import and export
+    const elapsedMsSince = (startNs: bigint): number =>
+      Number(process.hrtime.bigint() - startNs) / 1_000_000;
+
+    const measureOpmlImport = async (
+      pairs: number,
+      slug: string,
+    ): Promise<{ elapsedMs: number }> => {
+      const title = 'a.'.repeat(pairs);
+      const xmlUrl = `https://fixture.example/${slug}.xml`;
+      const payload = JSON.stringify({ opml: buildOpml(title, xmlUrl) });
+      db.prepare('DELETE FROM feeds WHERE url = ?').run(xmlUrl);
+
+      const startNs = process.hrtime.bigint();
+      const res = await importOpmlPost({
+        locals: { sessionId: 'sess-opml-linear' },
+        request: new Request('http://localhost/api/opml/import', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: payload,
+        }),
+      } as Parameters<typeof importOpmlPost>[0]);
+      const elapsedMs = elapsedMsSince(startNs);
+      expect(res.status).toBe(200);
+      return { elapsedMs };
+    };
+
+    const measureOpmlExport = async (): Promise<{
+      elapsedMs: number;
+      xml: string;
+    }> => {
+      const startNs = process.hrtime.bigint();
+      const res = await exportOpmlGet({
+        locals: { sessionId: 'sess-opml-linear' },
+        url: new URL('http://localhost/api/opml/export'),
+      } as Parameters<typeof exportOpmlGet>[0]);
+      const xml = await res.text();
+      const elapsedMs = elapsedMsSince(startNs);
+      expect(res.status).toBe(200);
+      return { elapsedMs, xml };
+    };
+
+    // Warm up route & XML parser once
+    await measureOpmlImport(1_000, 'import-warmup');
+    db.prepare('DELETE FROM feeds WHERE url = ?').run(
+      'https://fixture.example/import-warmup.xml',
+    );
+
+    const import10k = await measureOpmlImport(10_000, 'import-10k');
+    const exp10k = await measureOpmlExport();
+    db.prepare('DELETE FROM feeds WHERE url = ?').run(
+      'https://fixture.example/import-10k.xml',
+    );
+
+    const import40k = await measureOpmlImport(40_000, 'import-40k');
+    // Also verify a 40k 'a.' title followed by an inline credentialed URL redacts in linear time
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, category, source_type, source_metadata, created_at, updated_at
+      ) VALUES (?, ?, ?, '', 'rss', '{}', ?, ?)`,
+    ).run(
+      'tail-40k-inline',
+      'https://fixture.example/tail-40k.xml',
+      `${'a.'.repeat(40_000)} https://tail-user:tail-marker@fixture.example/tail-40k.xml`,
+      now,
+      now,
+    );
+    const exp40k = await measureOpmlExport();
+
+    const importRatio = import40k.elapsedMs / Math.max(import10k.elapsedMs, 1);
+    const exportRatio = exp40k.elapsedMs / Math.max(exp10k.elapsedMs, 1);
+
+    expect(import40k.elapsedMs < 350 || importRatio < 8).toBe(true);
+    expect(exp40k.elapsedMs < 350 || exportRatio < 8).toBe(true);
+    expect(exp40k.xml).toContain('https://fixture.example/tail-40k.xml');
+    expect(exp40k.xml).not.toContain('tail-marker');
   });
 });

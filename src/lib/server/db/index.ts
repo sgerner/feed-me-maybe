@@ -2,6 +2,7 @@ import Database from 'better-sqlite3';
 import fs from 'node:fs';
 import path from 'node:path';
 import { normalizeCategory, normalizeCategoryKey } from '#lib/category.ts';
+import { hashPromptEquivalenceInput } from '#lib/server/ai/prompts.ts';
 import { readPrivateEnv } from '#lib/server/env.ts';
 import { stripHtml } from '#lib/server/normalization.ts';
 
@@ -23,6 +24,24 @@ export function registerDbFunctions(database: Database.Database): void {
     { deterministic: true },
     (value: unknown) =>
       typeof value === 'string' ? normalizeCategoryKey(value) : '',
+  );
+  database.function(
+    'article_prompt_hash',
+    { deterministic: true },
+    (
+      title: unknown,
+      author: unknown,
+      categories: unknown,
+      summary: unknown,
+      content: unknown,
+    ) =>
+      hashPromptEquivalenceInput({
+        title: typeof title === 'string' ? title : '',
+        author: typeof author === 'string' ? author : '',
+        categories: typeof categories === 'string' ? categories : '',
+        summary: typeof summary === 'string' ? summary : '',
+        content: typeof content === 'string' ? content : '',
+      }),
   );
 }
 

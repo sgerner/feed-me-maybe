@@ -1218,9 +1218,9 @@ describe('cross-entrypoint reversal and idempotent replay', () => {
       ).toEqual({ hidden: 0 });
 
       // 2. While topic:gossipcolumn is archived (with evidence_count = 2 from fence-neg-2 & fence-neg-3),
-      // restore fence-neg-2 -> reversal finds no active row (records reversed: false on topic:gossipcolumn delta).
-      // Then restore_pref_* brings topic:gossipcolumn back (evidence_count = 2), and undoing fence-neg-2's
-      // restore must NOT double-count fence-neg-2's delta to evidence_count = 3.
+      // restore fence-neg-2 -> marks fence-neg-2 undone with archived_preference_deltas intact.
+      // Then restore_pref_* discounts the reversed fence-neg-2 interaction (evidence_count = 1),
+      // and undoing fence-neg-2's restore restores its delta once (evidence_count = 2, not 3).
       vi.setSystemTime(now + 4000);
       const restoreWhileArchived = applyArticleState({
         articleIds: ['fence-neg-2'],
@@ -1242,7 +1242,7 @@ describe('cross-entrypoint reversal and idempotent replay', () => {
           'SELECT raw_mass, evidence_count FROM user_preference_memory WHERE id = ?',
         )
         .get(gossipPref.id) as { raw_mass: number; evidence_count: number };
-      expect(beforeUndoSkipped.evidence_count).toBe(2);
+      expect(beforeUndoSkipped.evidence_count).toBe(1);
 
       vi.setSystemTime(now + 6000);
       undoArticleState(restoreWhileArchived.operationId);
@@ -1258,9 +1258,8 @@ describe('cross-entrypoint reversal and idempotent replay', () => {
         )
         .get(gossipPref.id) as { raw_mass: number; evidence_count: number };
       expect(afterUndoSkipped.evidence_count).toBe(2);
-      expect(afterUndoSkipped.raw_mass).toBeCloseTo(
+      expect(afterUndoSkipped.raw_mass).toBeGreaterThan(
         beforeUndoSkipped.raw_mass,
-        6,
       );
 
       // Restoring fence-neg-2 now that the rule is active decrements evidence_count cleanly from 2 -> 1
@@ -1330,6 +1329,664 @@ describe('cross-entrypoint reversal and idempotent replay', () => {
           evidence_count: 1,
         },
       ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('fences learnable interactions across reset_training, reverses pre-reset rejections and manual hides after restore_archived_training, and discounts reversals made during reset', async () => {
+    const { vi } = await import('vitest');
+    const { applyArticleState, undoArticleState } =
+      await import('#lib/server/article-state.ts');
+    const { applySettingsMutation } = await import('#lib/server/settings.ts');
+    const { getFeedArticles } = await import('#lib/server/feed/articles.ts');
+    const { load: loadHome } = await import('../../routes/+page.server');
+    const { load: loadInbox } = await import('../../routes/inbox/+page.server');
+    const { load: loadMemory } =
+      await import('../../routes/settings/memory/+page.server');
+    const now = Date.now();
+
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(now);
+      const manualHideIds = Array.from(
+        { length: 15 },
+        (_, idx) => `rf-hide-${idx + 1}`,
+      );
+      const db = await seedFeedAndArticles('reset-fence-feed', [
+        {
+          id: 'rf-rej-1',
+          title: 'Slop 1',
+          topics: ['blockchainslop'],
+          categories: ['slopcat'],
+          fetchedAt: now,
+        },
+        {
+          id: 'rf-rej-2',
+          title: 'Slop 2',
+          topics: ['blockchainslop'],
+          categories: ['slopcat'],
+          fetchedAt: now,
+        },
+        {
+          id: 'rf-rej-3',
+          title: 'Slop 3',
+          topics: ['blockchainslop'],
+          categories: ['slopcat'],
+          fetchedAt: now,
+        },
+        {
+          id: 'rf-sibling',
+          title: 'Slop Unread Sibling',
+          topics: ['blockchainslop'],
+          categories: ['slopcat'],
+          fetchedAt: now,
+        },
+        ...manualHideIds.map((id, idx) => ({
+          id,
+          title: `Clickbait ${idx + 1}`,
+          topics: ['clickbaitslop'],
+          categories: ['baitcat'],
+          fetchedAt: now,
+        })),
+        {
+          id: 'rf-hide-sibling',
+          title: 'Clickbait Unread Sibling',
+          topics: ['clickbaitslop'],
+          categories: ['baitcat'],
+          fetchedAt: now,
+        },
+      ]);
+      db.prepare(
+        "UPDATE articles SET author = 'Clickbait Author' WHERE id LIKE 'rf-hide-%'",
+      ).run();
+      db.prepare(
+        `UPDATE article_ai_metadata SET entities = '["ClickbaitCorp"]' WHERE article_id LIKE 'rf-hide-%'`,
+      ).run();
+
+      // 1A. Reject 3 stories & manually hide 15 stories -> auto-hides both unread siblings
+      applyArticleState({ articleIds: ['rf-rej-1'], action: 'reject' });
+      applyArticleState({ articleIds: ['rf-rej-2'], action: 'reject' });
+      const rej3Op = applyArticleState({
+        articleIds: ['rf-rej-3'],
+        action: 'reject',
+      });
+      applyArticleState({
+        articleIds: manualHideIds.slice(0, 14),
+        action: 'hide',
+      });
+      const lastHideOp = applyArticleState({
+        articleIds: [manualHideIds[14]!],
+        action: 'hide',
+      });
+
+      expect(
+        db
+          .prepare(
+            'SELECT id, hidden FROM articles WHERE id IN (?, ?) ORDER BY id',
+          )
+          .all('rf-sibling', 'rf-hide-sibling'),
+      ).toEqual([
+        { id: 'rf-hide-sibling', hidden: 1 },
+        { id: 'rf-sibling', hidden: 1 },
+      ]);
+
+      // Reset training: retains active learnable rows, stamps $.training_reset_at, moves $.preference_deltas -> $.archived_preference_deltas
+      vi.setSystemTime(now + 1000);
+      expect(applySettingsMutation('reset_training', 'true').success).toBe(
+        true,
+      );
+
+      const expectedRetainedIds = [
+        'rf-rej-1',
+        'rf-rej-2',
+        'rf-rej-3',
+        ...manualHideIds,
+      ];
+      const retainedRows = db
+        .prepare(
+          `SELECT article_id, interaction_type, metadata
+           FROM user_interactions
+           WHERE article_id IN (${expectedRetainedIds.map(() => '?').join(', ')})
+           ORDER BY article_id`,
+        )
+        .all(...expectedRetainedIds) as Array<{
+        article_id: string;
+        interaction_type: string;
+        metadata: string;
+      }>;
+      expect(retainedRows).toHaveLength(18);
+      for (const row of retainedRows) {
+        const meta = JSON.parse(row.metadata) as Record<string, unknown>;
+        expect(meta.training_reset_at).toBe(now + 1000);
+        expect(meta.preference_deltas).toBeUndefined();
+        expect(Array.isArray(meta.archived_preference_deltas)).toBe(true);
+        expect(
+          (meta.archived_preference_deltas as unknown[]).length,
+        ).toBeGreaterThan(0);
+      }
+
+      // Jev reader profile filter & hasTrainingHistory ignore reset interactions
+      const unresetInteractions = db
+        .prepare(
+          `SELECT COUNT(*) AS c FROM user_interactions
+           WHERE COALESCE(json_extract(metadata, '$.training_reset_at'), 0) = 0`,
+        )
+        .get() as { c: number };
+      expect(unresetInteractions.c).toBe(0);
+      const memAfterReset = (await loadMemory({
+        locals: authLocals,
+      } as never)) as { hasTrainingHistory: boolean };
+      expect(memAfterReset.hasTrainingHistory).toBe(false);
+
+      // Restore archived training -> unfences $.archived_preference_deltas back into $.preference_deltas and re-auto-hides siblings
+      vi.setSystemTime(now + 2000);
+      expect(
+        applySettingsMutation('restore_archived_training', 'true').success,
+      ).toBe(true);
+      expect(
+        db
+          .prepare(
+            'SELECT id, hidden FROM articles WHERE id IN (?, ?) ORDER BY id',
+          )
+          .all('rf-sibling', 'rf-hide-sibling'),
+      ).toEqual([
+        { id: 'rf-hide-sibling', hidden: 1 },
+        { id: 'rf-sibling', hidden: 1 },
+      ]);
+
+      // Reverse all pre-reset rejections (via restore, unreject, and undoArticleState) -> removes negative rule & unhides rf-sibling
+      vi.setSystemTime(now + 3000);
+      applyArticleState({ articleIds: ['rf-rej-1'], action: 'restore' });
+      applyArticleState({ articleIds: ['rf-rej-2'], action: 'unreject' });
+      undoArticleState(rej3Op.operationId);
+
+      expect(
+        db
+          .prepare(
+            "SELECT COUNT(*) AS count FROM user_preference_memory WHERE label = 'topic:blockchainslop'",
+          )
+          .get(),
+      ).toEqual({ count: 0 });
+      expect(
+        db
+          .prepare('SELECT hidden FROM articles WHERE id = ?')
+          .get('rf-sibling'),
+      ).toEqual({ hidden: 0 });
+
+      // Reverse all pre-reset manual hides (via unhide, restore, and undoArticleState) -> removes negative rule & unhides rf-hide-sibling
+      vi.setSystemTime(now + 4000);
+      applyArticleState({
+        articleIds: manualHideIds.slice(0, 7),
+        action: 'unhide',
+      });
+      applyArticleState({
+        articleIds: manualHideIds.slice(7, 14),
+        action: 'restore',
+      });
+      undoArticleState(lastHideOp.operationId);
+
+      expect(
+        db
+          .prepare(
+            "SELECT COUNT(*) AS count FROM user_preference_memory WHERE label = 'topic:clickbaitslop'",
+          )
+          .get(),
+      ).toEqual({ count: 0 });
+      expect(
+        db
+          .prepare('SELECT hidden FROM articles WHERE id = ?')
+          .get('rf-hide-sibling'),
+      ).toEqual({ hidden: 0 });
+
+      // Both siblings surface in /, /inbox, and /feeds/[id]
+      const homeData = (await loadHome({
+        locals: authLocals,
+        url: new URL('http://localhost/'),
+      } as never)) as { articles: Array<{ id: string }> };
+      const inboxData = (await loadInbox({
+        locals: authLocals,
+        url: new URL('http://localhost/inbox'),
+      } as never)) as { articles: Array<{ id: string }> };
+      const feedData = getFeedArticles({ feedId: 'reset-fence-feed' });
+      for (const streamIds of [
+        homeData.articles.map((a) => a.id),
+        inboxData.articles.map((a) => a.id),
+        feedData.articles.map((a) => a.id),
+      ]) {
+        expect(streamIds).toContain('rf-sibling');
+        expect(streamIds).toContain('rf-hide-sibling');
+      }
+
+      // 1B. Reversing pre-reset rejections DURING reset discounts restored weights (partial & full)
+      vi.setSystemTime(now + 5000);
+      applyArticleState({ articleIds: ['rf-rej-1'], action: 'reject' });
+      applyArticleState({ articleIds: ['rf-rej-2'], action: 'reject' });
+      const secondResetRej3 = applyArticleState({
+        articleIds: ['rf-rej-3'],
+        action: 'reject',
+      });
+      const fullMassBeforeReset = (
+        db
+          .prepare(
+            "SELECT raw_mass, evidence_count FROM user_preference_memory WHERE label = 'topic:blockchainslop' AND polarity = 'negative'",
+          )
+          .get() as { raw_mass: number; evidence_count: number }
+      ).raw_mass;
+
+      vi.setSystemTime(now + 6000);
+      expect(applySettingsMutation('reset_training', 'true').success).toBe(
+        true,
+      );
+
+      // Reverse 1 of 3 during reset (stamps $.undone_at on reset-fenced row)
+      vi.setSystemTime(now + 7000);
+      undoArticleState(secondResetRej3.operationId);
+      const undoneResetRow = db
+        .prepare(
+          "SELECT metadata FROM user_interactions WHERE article_id = 'rf-rej-3' AND interaction_type = 'thumbs_down' ORDER BY rowid DESC LIMIT 1",
+        )
+        .get() as { metadata: string };
+      expect(JSON.parse(undoneResetRow.metadata)).toMatchObject({
+        training_reset_at: now + 6000,
+        undone_at: now + 7000,
+      });
+
+      vi.setSystemTime(now + 8000);
+      expect(
+        applySettingsMutation('restore_archived_training', 'true').success,
+      ).toBe(true);
+      const discountedRule = db
+        .prepare(
+          "SELECT raw_mass, evidence_count FROM user_preference_memory WHERE label = 'topic:blockchainslop' AND polarity = 'negative'",
+        )
+        .get() as { raw_mass: number; evidence_count: number };
+      expect(discountedRule.evidence_count).toBe(2);
+      expect(discountedRule.raw_mass).toBeLessThan(fullMassBeforeReset);
+
+      // Now reset again, reverse remaining 2 rejections during reset, and restore_archived_training -> 0 rows & sibling visible
+      vi.setSystemTime(now + 9000);
+      expect(applySettingsMutation('reset_training', 'true').success).toBe(
+        true,
+      );
+      vi.setSystemTime(now + 10_000);
+      applyArticleState({
+        articleIds: ['rf-rej-1', 'rf-rej-2'],
+        action: 'restore',
+      });
+      vi.setSystemTime(now + 11_000);
+      expect(
+        applySettingsMutation('restore_archived_training', 'true').success,
+      ).toBe(true);
+      expect(
+        db
+          .prepare(
+            "SELECT COUNT(*) AS count FROM user_preference_memory WHERE label = 'topic:blockchainslop'",
+          )
+          .get(),
+      ).toEqual({ count: 0 });
+      expect(
+        db
+          .prepare('SELECT hidden FROM articles WHERE id = ?')
+          .get('rf-sibling'),
+      ).toEqual({ hidden: 0 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps user_deleted rules absent on Undo, preserves original mixed-polarity mass and evidence on restore_pref_*, and merges into existing (type, label, polarity) rows', async () => {
+    const { vi } = await import('vitest');
+    const { applyArticleState, undoArticleState } =
+      await import('#lib/server/article-state.ts');
+    const { applySettingsMutation } = await import('#lib/server/settings.ts');
+    const now = Date.now();
+
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(now);
+      const db = await seedFeedAndArticles('delete-merge-feed', [
+        {
+          id: 'dm-neg-1',
+          title: 'Vapor 1',
+          topics: ['vaporware'],
+          fetchedAt: now,
+        },
+        {
+          id: 'dm-neg-2',
+          title: 'Vapor 2',
+          topics: ['vaporware'],
+          fetchedAt: now,
+        },
+        {
+          id: 'dm-pos-1',
+          title: 'Vapor Pos',
+          topics: ['vaporware'],
+          fetchedAt: now,
+        },
+        {
+          id: 'dm-post-neg',
+          title: 'Vapor Post',
+          topics: ['vaporware'],
+          fetchedAt: now,
+        },
+      ]);
+
+      applyArticleState({
+        articleIds: ['dm-neg-1', 'dm-neg-2'],
+        action: 'reject',
+      });
+      applyArticleState({ articleIds: ['dm-pos-1'], action: 'thumbs_up' });
+
+      const originalRows = db
+        .prepare(
+          "SELECT id, polarity, raw_mass, evidence_count FROM user_preference_memory WHERE label = 'topic:vaporware' ORDER BY polarity ASC",
+        )
+        .all() as Array<{
+        id: string;
+        polarity: 'negative' | 'positive';
+        raw_mass: number;
+        evidence_count: number;
+      }>;
+      expect(originalRows).toHaveLength(2);
+      const origNeg = originalRows.find((r) => r.polarity === 'negative')!;
+      const origPos = originalRows.find((r) => r.polarity === 'positive')!;
+
+      // Delete rule via delete_pref_<id> -> fences deltas into archived_preference_deltas
+      vi.setSystemTime(now + 1000);
+      expect(
+        applySettingsMutation(`delete_pref_${origNeg.id}`, 'true').success,
+      ).toBe(true);
+      const fencedInteractions = db
+        .prepare(
+          "SELECT metadata FROM user_interactions WHERE article_id IN ('dm-neg-1', 'dm-neg-2', 'dm-pos-1')",
+        )
+        .all() as Array<{ metadata: string }>;
+      for (const row of fencedInteractions) {
+        const meta = JSON.parse(row.metadata) as Record<string, unknown>;
+        expect(Array.isArray(meta.archived_preference_deltas)).toBe(true);
+        const activeTopics = (
+          (meta.preference_deltas as Array<{ label?: string }> | undefined) ??
+          []
+        ).filter((d) => d.label === 'topic:vaporware');
+        expect(activeTopics).toHaveLength(0);
+      }
+
+      // Restore dm-neg-1, then click Undo -> deleted rule stays absent from user_preference_memory
+      vi.setSystemTime(now + 2000);
+      const restoreOp = applyArticleState({
+        articleIds: ['dm-neg-1'],
+        action: 'restore',
+      });
+      vi.setSystemTime(now + 3000);
+      undoArticleState(restoreOp.operationId);
+      expect(
+        db
+          .prepare(
+            "SELECT COUNT(*) AS count FROM user_preference_memory WHERE label = 'topic:vaporware'",
+          )
+          .get(),
+      ).toEqual({ count: 0 });
+
+      // Restoring via restore_pref_<id> yields one row per polarity with original raw_mass and evidence_count
+      vi.setSystemTime(now + 4000);
+      expect(
+        applySettingsMutation(`restore_pref_${origNeg.id}`, 'true').success,
+      ).toBe(true);
+      const restoredRows = db
+        .prepare(
+          "SELECT id, polarity, raw_mass, evidence_count FROM user_preference_memory WHERE label = 'topic:vaporware' ORDER BY polarity ASC",
+        )
+        .all() as typeof originalRows;
+      expect(restoredRows).toEqual([
+        {
+          id: origNeg.id,
+          polarity: 'negative',
+          raw_mass: origNeg.raw_mass,
+          evidence_count: origNeg.evidence_count,
+        },
+        {
+          id: origPos.id,
+          polarity: 'positive',
+          raw_mass: origPos.raw_mass,
+          evidence_count: origPos.evidence_count,
+        },
+      ]);
+
+      // Delete again, create a new active negative row via post-delete feedback, then restore_pref_*:
+      // merges into existing (type, label, polarity) row without minting duplicate UUIDs
+      vi.setSystemTime(now + 5000);
+      expect(
+        applySettingsMutation(`delete_pref_${origNeg.id}`, 'true').success,
+      ).toBe(true);
+      vi.setSystemTime(now + 6000);
+      applyArticleState({ articleIds: ['dm-post-neg'], action: 'reject' });
+      const postNegRow = db
+        .prepare(
+          "SELECT id, raw_mass, evidence_count FROM user_preference_memory WHERE label = 'topic:vaporware' AND polarity = 'negative'",
+        )
+        .get() as { id: string; raw_mass: number; evidence_count: number };
+
+      vi.setSystemTime(now + 7000);
+      expect(
+        applySettingsMutation(`restore_pref_${origNeg.id}`, 'true').success,
+      ).toBe(true);
+      const mergedRows = db
+        .prepare(
+          "SELECT id, polarity, raw_mass, evidence_count FROM user_preference_memory WHERE label = 'topic:vaporware' ORDER BY polarity ASC",
+        )
+        .all() as typeof originalRows;
+      expect(mergedRows).toHaveLength(2);
+      const mergedNeg = mergedRows.find((r) => r.polarity === 'negative')!;
+      expect(mergedNeg.id).toBe(postNegRow.id);
+      expect(mergedNeg.evidence_count).toBe(origNeg.evidence_count + 1);
+      expect(mergedNeg.raw_mass).toBeGreaterThan(postNegRow.raw_mass);
+
+      // Reversing all 3 negative interactions reduces merged negative evidence_count cleanly to 0
+      vi.setSystemTime(now + 8000);
+      applyArticleState({
+        articleIds: ['dm-neg-1', 'dm-neg-2', 'dm-post-neg'],
+        action: 'restore',
+      });
+      expect(
+        db
+          .prepare(
+            "SELECT COUNT(*) AS count FROM user_preference_memory WHERE label = 'topic:vaporware' AND polarity = 'negative'",
+          )
+          .get(),
+      ).toEqual({ count: 0 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('scopes hide_on_open to operation_id, clears open-hide markers on Undo (leaving hasActiveHide false), and reconciles unread open-hidden stories across all streams', async () => {
+    const { vi } = await import('vitest');
+    const { applyArticleState, listRecoveryArticles, undoArticleState } =
+      await import('#lib/server/article-state.ts');
+    const { applySettingsMutation } = await import('#lib/server/settings.ts');
+    const { hasActiveHide } = await import('#lib/server/preferences.ts');
+    const { getFeedArticles } = await import('#lib/server/feed/articles.ts');
+    const { load: loadHome } = await import('../../routes/+page.server');
+    const { load: loadInbox } = await import('../../routes/inbox/+page.server');
+    const now = Date.now();
+
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(now);
+      const db = await seedFeedAndArticles('open-undo-feed', [
+        {
+          id: 'ou-target',
+          title: 'Accidental Open Target',
+          topics: ['spambait'],
+          categories: ['spamcat'],
+          fetchedAt: now,
+        },
+        {
+          id: 'ou-legacy-target',
+          title: 'Legacy Unscoped Open Target',
+          topics: ['spambait'],
+          categories: ['spamcat'],
+          fetchedAt: now,
+        },
+        {
+          id: 'ou-stranded-unread',
+          title: 'Pre-Stranded Unread Target',
+          topics: ['spambait'],
+          categories: ['spamcat'],
+          fetchedAt: now,
+        },
+        {
+          id: 'ou-neg-1',
+          title: 'Spam 1',
+          topics: ['spambait'],
+          categories: ['spamcat'],
+          fetchedAt: now,
+        },
+        {
+          id: 'ou-neg-2',
+          title: 'Spam 2',
+          topics: ['spambait'],
+          categories: ['spamcat'],
+          fetchedAt: now,
+        },
+        {
+          id: 'ou-neg-3',
+          title: 'Spam 3',
+          topics: ['spambait'],
+          categories: ['spamcat'],
+          fetchedAt: now,
+        },
+      ]);
+
+      applySettingsMutation('hide_on_open', 'true');
+
+      // 1. Open unread story -> stamps operation_id and idempotency_key on hide_on_open row
+      const openOp = applyArticleState({
+        articleIds: ['ou-target'],
+        action: 'open',
+        idempotencyKey: 'idem-open-ou-target',
+      });
+      const openHideRow = db
+        .prepare(
+          "SELECT metadata FROM user_interactions WHERE article_id = 'ou-target' AND interaction_type = 'hide'",
+        )
+        .get() as { metadata: string };
+      expect(JSON.parse(openHideRow.metadata)).toMatchObject({
+        operation_id: openOp.operationId,
+        idempotency_key: 'idem-open-ou-target',
+        auto: true,
+        reason: 'hide_on_open',
+      });
+      expect(hasActiveHide('ou-target')).toBe(true);
+
+      // Undoing open clears read=0, hidden=0, marks hide_on_open undone, and leaves hasActiveHide false
+      vi.setSystemTime(now + 1000);
+      undoArticleState(openOp.operationId);
+      expect(
+        db
+          .prepare('SELECT read, hidden FROM articles WHERE id = ?')
+          .get('ou-target'),
+      ).toEqual({ read: 0, hidden: 0 });
+      expect(hasActiveHide('ou-target')).toBe(false);
+
+      // 2. Also verify legacy unscoped hide_on_open row is marked undone when undo restores read=0
+      vi.setSystemTime(now + 1500);
+      const legacyOpenOp = applyArticleState({
+        articleIds: ['ou-legacy-target'],
+        action: 'open',
+      });
+      db.prepare(
+        `UPDATE user_interactions
+         SET metadata = '{"auto":true,"reason":"hide_on_open"}'
+         WHERE article_id = 'ou-legacy-target' AND interaction_type = 'hide'`,
+      ).run();
+      vi.setSystemTime(now + 2000);
+      undoArticleState(legacyOpenOp.operationId);
+      expect(hasActiveHide('ou-legacy-target')).toBe(false);
+
+      // Seed a pre-existing stranded hide_on_open row on unread ou-stranded-unread
+      db.prepare(
+        `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+         VALUES ('stranded-ho-1', 'ou-stranded-unread', 'hide', ?, '{"auto":true,"reason":"hide_on_open"}')`,
+      ).run(now + 2100);
+
+      // 3. Auto-hide all three unread stories via negative preference rule
+      vi.setSystemTime(now + 3000);
+      applyArticleState({
+        articleIds: ['ou-neg-1', 'ou-neg-2', 'ou-neg-3'],
+        action: 'reject',
+      });
+      expect(
+        db
+          .prepare(
+            'SELECT id, read, hidden FROM articles WHERE id IN (?, ?, ?) ORDER BY id',
+          )
+          .all('ou-target', 'ou-legacy-target', 'ou-stranded-unread'),
+      ).toEqual([
+        { id: 'ou-legacy-target', read: 0, hidden: 1 },
+        { id: 'ou-stranded-unread', read: 0, hidden: 1 },
+        { id: 'ou-target', read: 0, hidden: 1 },
+      ]);
+
+      // While auto-hidden, all three unread stories surface in /feeds/[id]?showHidden=1 and default /recovery ('actionable')
+      const feedWithHidden = getFeedArticles({
+        feedId: 'open-undo-feed',
+        showHiddenContent: true,
+      });
+      const showHiddenIds = feedWithHidden.articles.map((a) => a.id);
+      expect(showHiddenIds).toContain('ou-target');
+      expect(showHiddenIds).toContain('ou-legacy-target');
+      expect(showHiddenIds).toContain('ou-stranded-unread');
+
+      const actionableRecoveryIds = listRecoveryArticles({
+        reason: 'actionable',
+      }).articles.map((a) => a.id);
+      expect(actionableRecoveryIds).toContain('ou-target');
+      expect(actionableRecoveryIds).toContain('ou-legacy-target');
+      expect(actionableRecoveryIds).toContain('ou-stranded-unread');
+
+      // 4. Deleting the negative rule restores hidden=0 and surfaces all three in /, /inbox, and /feeds/[id]
+      const spamPref = db
+        .prepare(
+          "SELECT id FROM user_preference_memory WHERE label = 'topic:spambait' AND polarity = 'negative'",
+        )
+        .get() as { id: string };
+      vi.setSystemTime(now + 4000);
+      expect(
+        applySettingsMutation(`delete_pref_${spamPref.id}`, 'true').success,
+      ).toBe(true);
+
+      for (const id of [
+        'ou-target',
+        'ou-legacy-target',
+        'ou-stranded-unread',
+      ]) {
+        expect(
+          db.prepare('SELECT read, hidden FROM articles WHERE id = ?').get(id),
+        ).toEqual({ read: 0, hidden: 0 });
+        expect(hasActiveHide(id)).toBe(false);
+      }
+
+      const homeAfterDelete = (await loadHome({
+        locals: authLocals,
+        url: new URL('http://localhost/'),
+      } as never)) as { articles: Array<{ id: string }> };
+      const inboxAfterDelete = (await loadInbox({
+        locals: authLocals,
+        url: new URL('http://localhost/inbox'),
+      } as never)) as { articles: Array<{ id: string }> };
+      const feedAfterDelete = getFeedArticles({ feedId: 'open-undo-feed' });
+
+      for (const streamIds of [
+        homeAfterDelete.articles.map((a) => a.id),
+        inboxAfterDelete.articles.map((a) => a.id),
+        feedAfterDelete.articles.map((a) => a.id),
+      ]) {
+        expect(streamIds).toContain('ou-target');
+        expect(streamIds).toContain('ou-legacy-target');
+        expect(streamIds).toContain('ou-stranded-unread');
+      }
     } finally {
       vi.useRealTimers();
     }

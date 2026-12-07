@@ -1,7 +1,7 @@
 import type Database from 'better-sqlite3';
 import { getDb } from '#lib/server/db/index.ts';
+import { RECENT_AI_STALE_UPGRADE_WINDOW_MS } from '#lib/server/feed/enrichment-sql.ts';
 import { hasExplicitHide } from '#lib/server/preferences.ts';
-import { buildPureHideOnOpenWhereClause } from '#lib/server/history.ts';
 
 type ExistingArticleAiRow = {
   read: number | null;
@@ -10,27 +10,17 @@ type ExistingArticleAiRow = {
   rejected: number | null;
   thumbs_down: number | null;
   cleared_at: number | null;
+  fetched_at: number | null;
+  updated_at: number | null;
   feed_enabled: number | null;
   analysis_status: string | null;
   processed_at: number | null;
+  metadata_created_at: number | null;
 };
 
 const INTERACTIVE_CRAWL_SOURCES = new Set(['app_open', 'manual', 'archive']);
 const SAFE_INTERACTION_METADATA_SQL =
   "CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END";
-
-function hasHideOnOpenAutoHide(
-  articleId: string,
-  db: Database.Database = getDb(),
-): boolean {
-  return Boolean(
-    db
-      .prepare(
-        `SELECT 1 FROM articles a WHERE a.id = ? AND ${buildPureHideOnOpenWhereClause('a')}`,
-      )
-      .get(articleId),
-  );
-}
 
 export function hasPreferenceModelAutoHide(
   articleId: string,
@@ -97,6 +87,130 @@ export function hasInteractiveCrawlUpgrade(
   return false;
 }
 
+function hasActiveInteractiveAiJob(
+  articleId: string,
+  db: Database.Database,
+): boolean {
+  if (!articleId) return false;
+  return Boolean(
+    db
+      .prepare(
+        `SELECT 1 FROM jobs
+         WHERE type = 'ai_process'
+           AND status IN ('queued', 'processing')
+           AND CASE WHEN json_valid(payload) = 1
+                    THEN json_extract(payload, '$.articleId') END = ?
+           AND CASE WHEN json_valid(payload) = 1
+                    THEN json_extract(payload, '$.interactive') END IN (1, true)
+         LIMIT 1`,
+      )
+      .get(articleId),
+  );
+}
+
+function hasRecentUpgradedCrawl(
+  articleId: string,
+  options: {
+    recentCutoff: number;
+    afterProcessedAt: number | null;
+    requireInteractiveSource: boolean;
+    db: Database.Database;
+  },
+): boolean {
+  const rows = options.db
+    .prepare(
+      `SELECT result, COALESCE(completed_at, created_at, 0) AS completed_ts
+       FROM jobs
+       WHERE type = 'article_crawl'
+         AND status = 'completed'
+         AND CASE WHEN json_valid(payload) = 1
+                  THEN json_extract(payload, '$.articleId') END = ?`,
+    )
+    .all(articleId) as Array<{
+    result: string | null;
+    completed_ts: number;
+  }>;
+
+  for (const row of rows) {
+    if (row.completed_ts < options.recentCutoff) continue;
+    if (
+      options.afterProcessedAt != null &&
+      row.completed_ts <= options.afterProcessedAt
+    ) {
+      continue;
+    }
+    if (!row.result) continue;
+    try {
+      const parsed = JSON.parse(row.result) as {
+        upgraded?: unknown;
+        source?: unknown;
+      };
+      if (parsed.upgraded !== true && parsed.upgraded !== 1) continue;
+      if (
+        options.requireInteractiveSource &&
+        (typeof parsed.source !== 'string' ||
+          !INTERACTIVE_CRAWL_SOURCES.has(parsed.source))
+      ) {
+        continue;
+      }
+      return true;
+    } catch {
+      // Ignore malformed job result JSON.
+    }
+  }
+  return false;
+}
+
+function hasRecentStaleReadyUpgrade(
+  articleId: string,
+  row: ExistingArticleAiRow,
+  options: { now?: number; db: Database.Database },
+): boolean {
+  if (!row.read || Boolean(row.saved) || row.analysis_status !== 'ready') {
+    return false;
+  }
+
+  const now = options.now ?? Date.now();
+  const recentCutoff = now - RECENT_AI_STALE_UPGRADE_WINDOW_MS;
+  const isHidden = Boolean(row.hidden);
+
+  if (isHidden) {
+    if (hasPreferenceModelAutoHide(articleId, options.db)) {
+      return false;
+    }
+    return hasRecentUpgradedCrawl(articleId, {
+      recentCutoff,
+      afterProcessedAt: row.processed_at,
+      requireInteractiveSource: true,
+      db: options.db,
+    });
+  }
+
+  if (row.processed_at == null) {
+    const latestArticleChange = Math.max(
+      row.updated_at ?? 0,
+      row.fetched_at ?? 0,
+      row.metadata_created_at ?? 0,
+    );
+    if (latestArticleChange >= recentCutoff) {
+      return true;
+    }
+    return hasRecentUpgradedCrawl(articleId, {
+      recentCutoff,
+      afterProcessedAt: null,
+      requireInteractiveSource: false,
+      db: options.db,
+    });
+  }
+
+  return hasRecentUpgradedCrawl(articleId, {
+    recentCutoff,
+    afterProcessedAt: row.processed_at,
+    requireInteractiveSource: true,
+    db: options.db,
+  });
+}
+
 function readExistingArticleAiRow(
   articleId: string,
   db: Database.Database,
@@ -109,9 +223,12 @@ function readExistingArticleAiRow(
               a.rejected,
               a.thumbs_down,
               a.cleared_at,
+              a.fetched_at,
+              a.updated_at,
               f.enabled AS feed_enabled,
               am.analysis_status,
-              am.processed_at
+              am.processed_at,
+              am.created_at AS metadata_created_at
        FROM articles a
        JOIN feeds f ON f.id = a.feed_id
        LEFT JOIN article_ai_metadata am ON am.article_id = a.id
@@ -123,7 +240,7 @@ function readExistingArticleAiRow(
 function evaluateRowAiEligibility(
   articleId: string,
   row: ExistingArticleAiRow,
-  options: { interactive?: boolean; db: Database.Database },
+  options: { interactive?: boolean; now?: number; db: Database.Database },
 ): boolean {
   if (
     !row.feed_enabled ||
@@ -134,11 +251,8 @@ function evaluateRowAiEligibility(
     return false;
   }
 
-  if (!row.hidden) {
-    return true;
-  }
-
-  if (hasExplicitHide(articleId, options.db)) {
+  const isHidden = Boolean(row.hidden);
+  if (isHidden && hasExplicitHide(articleId, options.db)) {
     return false;
   }
 
@@ -146,18 +260,29 @@ function evaluateRowAiEligibility(
     return true;
   }
 
-  if (row.analysis_status === 'ready' && row.processed_at != null) {
-    return false;
-  }
-
-  if (
-    Boolean(options.interactive) ||
-    hasInteractiveCrawlUpgrade(articleId, options.db)
-  ) {
+  if (!isHidden && !row.read) {
     return true;
   }
 
-  return Boolean(row.read) && hasHideOnOpenAutoHide(articleId, options.db);
+  const isInteractive =
+    Boolean(options.interactive) ||
+    (options.interactive === undefined &&
+      hasActiveInteractiveAiJob(articleId, options.db));
+
+  if (isInteractive) {
+    if (!isHidden) {
+      return true;
+    }
+    if (row.analysis_status === 'ready' && row.processed_at != null) {
+      return false;
+    }
+    return true;
+  }
+
+  return hasRecentStaleReadyUpgrade(articleId, row, {
+    now: options.now,
+    db: options.db,
+  });
 }
 
 /**
@@ -167,13 +292,14 @@ function evaluateRowAiEligibility(
  */
 export function canAnalyzeExistingArticle(
   articleId: string,
-  options: { interactive?: boolean; db?: Database.Database } = {},
+  options: { interactive?: boolean; now?: number; db?: Database.Database } = {},
 ): boolean {
   const db = options.db ?? getDb();
   const row = readExistingArticleAiRow(articleId, db);
   if (!row) return true;
   return evaluateRowAiEligibility(articleId, row, {
     interactive: options.interactive,
+    now: options.now,
     db,
   });
 }
@@ -251,7 +377,13 @@ export function settlePendingAiMetadataIfIneligibleForArticles(
 
   const ineligibleIds: string[] = [];
   for (const row of pendingRows) {
-    if (!canAnalyzeExistingArticle(row.article_id, { db })) {
+    if (
+      !canAnalyzeExistingArticle(row.article_id, {
+        interactive: false,
+        now,
+        db,
+      })
+    ) {
       ineligibleIds.push(row.article_id);
     }
   }
@@ -277,5 +409,24 @@ export function settlePendingAiMetadataIfIneligible(
 ): boolean {
   return (
     settlePendingAiMetadataIfIneligibleForArticles([articleId], now, db) > 0
+  );
+}
+
+export function settleAllIneligiblePendingAiMetadata(
+  now = Date.now(),
+  db: Database.Database = getDb(),
+): number {
+  const rows = db
+    .prepare(
+      `SELECT article_id
+       FROM article_ai_metadata
+       WHERE analysis_status = 'pending'`,
+    )
+    .all() as Array<{ article_id: string }>;
+  if (rows.length === 0) return 0;
+  return settlePendingAiMetadataIfIneligibleForArticles(
+    rows.map((row) => row.article_id),
+    now,
+    db,
   );
 }

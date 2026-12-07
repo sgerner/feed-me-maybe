@@ -1,4 +1,9 @@
-import { parseJsonTextArray, stripHtml } from '#lib/server/normalization.ts';
+import crypto from 'node:crypto';
+import {
+  parseJsonTextArray,
+  stripHtml,
+  stripHtmlPrefix,
+} from '#lib/server/normalization.ts';
 import type { ArticleAnalysisInput } from './types';
 
 export const ARTICLE_ANALYSIS_SIGNAL_TAGS = [
@@ -53,7 +58,7 @@ function truncatePlainText(text: string, limit: number): string {
 }
 
 function clipText(value: string, limit: number): string {
-  return truncatePlainText(stripHtml(value), limit);
+  return truncatePlainText(stripHtmlPrefix(value, limit + 1), limit);
 }
 
 function joinList(
@@ -137,7 +142,9 @@ export function hasArticleAnalysisText(
   summary: string | null | undefined,
   content: string | null | undefined,
 ): boolean {
-  return Boolean(stripHtml(summary || '') || stripHtml(content || ''));
+  return Boolean(
+    stripHtmlPrefix(summary || '', 1) || stripHtmlPrefix(content || '', 1),
+  );
 }
 
 export function normalizeArticleAnalysisText(article: {
@@ -145,39 +152,68 @@ export function normalizeArticleAnalysisText(article: {
   summary?: string | null;
   content?: string | null;
 }): NormalizedArticleAnalysisText {
-  const title = stripHtml(article.title || '').toLowerCase();
-  const summary = stripHtml(article.summary || '');
-  const content = stripHtml(article.content || '');
-  const summaryIsIncluded = Boolean(summary && summary === content);
+  const title = stripHtmlPrefix(
+    article.title || '',
+    MAX_TITLE_CHARS + 1,
+  ).toLowerCase();
+  const rawSummary = article.summary || '';
+  const rawContent = article.content || '';
+  const contentPrefix = rawContent
+    ? stripHtmlPrefix(rawContent, MAX_CONTENT_CHARS + 1)
+    : '';
+  let summaryPrefix = '';
+  let summaryIsIncluded = false;
+  if (rawSummary) {
+    if (rawSummary === rawContent) {
+      summaryPrefix = contentPrefix;
+      summaryIsIncluded = Boolean(contentPrefix);
+    } else {
+      summaryPrefix = stripHtmlPrefix(rawSummary, MAX_CONTENT_CHARS + 1);
+      summaryIsIncluded = Boolean(
+        summaryPrefix &&
+        summaryPrefix === contentPrefix &&
+        (summaryPrefix.length <= MAX_CONTENT_CHARS ||
+          stripHtml(rawSummary) === stripHtml(rawContent)),
+      );
+    }
+  }
   return {
     title: truncatePlainText(title, MAX_TITLE_CHARS),
     summary:
-      summaryIsIncluded || !summary
+      summaryIsIncluded || !summaryPrefix
         ? ''
-        : truncatePlainText(summary, MAX_SUMMARY_CHARS),
-    content: content ? truncatePlainText(content, MAX_CONTENT_CHARS) : '',
+        : truncatePlainText(summaryPrefix, MAX_SUMMARY_CHARS),
+    content: contentPrefix
+      ? truncatePlainText(contentPrefix, MAX_CONTENT_CHARS)
+      : '',
   };
 }
 
 export function normalizeArticlePromptInput(
   article: PromptEquivalenceInput,
 ): NormalizedArticlePromptInput {
-  const title = stripHtml(article.title || '').toLowerCase();
-  const summary = stripHtml(article.summary || '');
-  const content = stripHtml(article.content || '');
-  const summaryIsIncluded = Boolean(
-    summary &&
-    (summary === content ||
-      (summary.length >= MAX_CONTENT_CHARS &&
-        content.slice(0, MAX_CONTENT_CHARS) ===
-          summary.slice(0, MAX_CONTENT_CHARS))),
-  );
+  const title = stripHtmlPrefix(
+    article.title || '',
+    MAX_TITLE_CHARS,
+  ).toLowerCase();
+  const rawSummary = article.summary || '';
+  const rawContent = article.content || '';
+  const content = rawContent
+    ? stripHtmlPrefix(rawContent, MAX_CONTENT_CHARS)
+    : '';
+  const summary =
+    rawSummary === rawContent
+      ? content
+      : rawSummary
+        ? stripHtmlPrefix(rawSummary, MAX_CONTENT_CHARS)
+        : '';
+  const summaryIsIncluded = Boolean(summary && summary === content);
   return {
     title: title.slice(0, MAX_TITLE_CHARS).trimEnd(),
-    author: stripHtml(article.author || '')
+    author: stripHtmlPrefix(article.author || '', MAX_META_CHARS)
       .slice(0, MAX_META_CHARS)
       .trimEnd(),
-    age: stripHtml(article.publishedAge || '')
+    age: stripHtmlPrefix(article.publishedAge || '', MAX_AGE_CHARS)
       .slice(0, MAX_AGE_CHARS)
       .trimEnd(),
     categories: joinList(coerceCategoriesList(article.categories), 6),
@@ -213,12 +249,46 @@ export function areArticlePromptInputsEquivalent(
   );
 }
 
+export function hashNormalizedPromptInput(
+  input: NormalizedArticlePromptInput,
+): string {
+  // Hash canonical content/metadata prompt fields excluding wall-clock `age`
+  // bucket drift so a valid analysis remains reusable across day boundaries.
+  const canonical = JSON.stringify([
+    input.title,
+    input.author,
+    input.categories,
+    input.summary,
+    input.content,
+  ]);
+  return crypto
+    .createHash('sha256')
+    .update(canonical)
+    .digest('hex')
+    .slice(0, 32);
+}
+
+export function hashPromptEquivalenceInput(
+  input: PromptEquivalenceInput,
+): string {
+  return hashNormalizedPromptInput(
+    normalizeArticlePromptInput({
+      title: input.title,
+      author: input.author,
+      categories: input.categories,
+      summary: input.summary,
+      content: input.content,
+    }),
+  );
+}
+
 export function normalizeRankingExcerpt(
   content: string | null | undefined,
 ): string {
-  return stripHtml(String(content || ''))
-    .slice(0, MAX_RANKING_EXCERPT_CHARS)
-    .trim();
+  return stripHtmlPrefix(
+    String(content || ''),
+    MAX_RANKING_EXCERPT_CHARS,
+  ).trim();
 }
 
 export function areRankingExcerptsEquivalent(
@@ -232,24 +302,34 @@ export function normalizeArticleRankingInput(
   article: RankingEquivalenceInput,
 ): NormalizedArticleRankingInput {
   const effectiveSummary =
-    article.aiSummary && stripHtml(article.aiSummary)
+    article.aiSummary && stripHtmlPrefix(article.aiSummary, 1)
       ? article.aiSummary
       : article.summary || '';
   const categories = coerceCategoriesList(article.categories)
     .slice(0, 8)
-    .map((item) => stripHtml(item).slice(0, MAX_RANKING_AUTHOR_CHARS).trim())
+    .map((item) =>
+      stripHtmlPrefix(item, MAX_RANKING_AUTHOR_CHARS)
+        .slice(0, MAX_RANKING_AUTHOR_CHARS)
+        .trim(),
+    )
     .filter(Boolean)
     .join('\u0000');
   return {
-    title: stripHtml(String(article.title || ''))
+    title: stripHtmlPrefix(String(article.title || ''), MAX_TITLE_CHARS)
       .toLowerCase()
       .slice(0, MAX_TITLE_CHARS)
       .trim(),
-    author: stripHtml(String(article.author || ''))
+    author: stripHtmlPrefix(
+      String(article.author || ''),
+      MAX_RANKING_AUTHOR_CHARS,
+    )
       .slice(0, MAX_RANKING_AUTHOR_CHARS)
       .trim(),
     categories,
-    summary: stripHtml(String(effectiveSummary))
+    summary: stripHtmlPrefix(
+      String(effectiveSummary),
+      MAX_RANKING_SUMMARY_CHARS,
+    )
       .slice(0, MAX_RANKING_SUMMARY_CHARS)
       .trim(),
     contentExcerpt: normalizeRankingExcerpt(article.content),

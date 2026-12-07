@@ -743,6 +743,7 @@
   Powered by <a
     href="https://models.dev"
     target="_blank"
+    rel="noopener noreferrer"
     class="text-primary-500 underline underline-offset-2"
   >
     models.dev
@@ -1537,6 +1538,7 @@
             <a
               href={selectedProvider.docsUrl}
               target="_blank"
+              rel="noopener noreferrer"
               class="flex items-center gap-1 text-xs underline underline-offset-2"
             >
               View Documentation

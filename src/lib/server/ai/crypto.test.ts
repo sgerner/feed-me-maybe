@@ -1,11 +1,19 @@
+import crypto from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import {
   decrypt,
+  decryptStrict,
   encrypt,
+  getAiSecretKeyFingerprint,
   protectSecretEnvelope,
   revealSecretEnvelope,
 } from './crypto';
-import { hasProviderCredentials, hasUsableProviderAuth } from './credentials';
+import {
+  hasProviderCredentials,
+  hasUsableProviderAuth,
+  inspectProviderCredentials,
+  isProviderCredentialsUnreadable,
+} from './credentials';
 
 describe('AI credential encryption', () => {
   it('round-trips with an explicit application secret', () => {
@@ -93,5 +101,102 @@ describe('AI credential encryption', () => {
     expect(
       hasUsableProviderAuth(configured.encrypted, configured.nonce, null),
     ).toBe(true);
+  });
+
+  it('distinguishes unreadable ciphertexts from empty configurations and computes an HMAC-SHA256 secret fingerprint without exposing APP_SECRET', () => {
+    const previousSecret = process.env.APP_SECRET;
+    const secretA = 'x'.repeat(32);
+    const secretB = 'y'.repeat(32);
+
+    try {
+      process.env.APP_SECRET = secretA;
+      const fpA = getAiSecretKeyFingerprint();
+      expect(fpA).toMatch(/^[0-9a-f]{64}$/);
+      expect(fpA).not.toContain(secretA);
+      expect(fpA).toBe(
+        crypto
+          .createHmac('sha256', secretA)
+          .update('feed-me-maybe:ai-secret-key-fingerprint:v1', 'utf8')
+          .digest('hex'),
+      );
+
+      // Empty ciphertext and nonce represent a keyless config, not an unreadable error
+      expect(inspectProviderCredentials('', '')).toEqual({
+        credentials: {},
+        hasStoredCiphertext: false,
+        isUnreadable: false,
+        hasCredentials: false,
+      });
+      expect(inspectProviderCredentials(null, undefined)).toEqual({
+        credentials: {},
+        hasStoredCiphertext: false,
+        isUnreadable: false,
+        hasCredentials: false,
+      });
+      expect(hasUsableProviderAuth('', '', 'http://127.0.0.1:11434/v1')).toBe(
+        true,
+      );
+
+      // Half-populated or malformed ciphertext/nonce fails closed even for loopback URLs
+      const encryptedUnderA = encrypt(
+        JSON.stringify({ CLOUDFLARE_ACCOUNT_ID: 'cf-acc', apiKey: 'cf-tok' }),
+      );
+      expect(
+        isProviderCredentialsUnreadable(encryptedUnderA.encrypted, ''),
+      ).toBe(true);
+      expect(isProviderCredentialsUnreadable('', encryptedUnderA.nonce)).toBe(
+        true,
+      );
+      expect(decryptStrict('not-hex', encryptedUnderA.nonce)).toBeNull();
+      expect(
+        hasUsableProviderAuth(
+          encryptedUnderA.encrypted,
+          '',
+          'http://127.0.0.1:11434/v1',
+        ),
+      ).toBe(false);
+
+      // Mismatched APP_SECRET marks stored ciphertexts unreadable and blocks loopback auth
+      process.env.APP_SECRET = secretB;
+      const fpB = getAiSecretKeyFingerprint();
+      expect(fpB).toMatch(/^[0-9a-f]{64}$/);
+      expect(fpB).not.toBe(fpA);
+      expect(fpB).not.toContain(secretB);
+
+      expect(
+        decryptStrict(encryptedUnderA.encrypted, encryptedUnderA.nonce),
+      ).toBeNull();
+      expect(
+        inspectProviderCredentials(
+          encryptedUnderA.encrypted,
+          encryptedUnderA.nonce,
+        ),
+      ).toEqual({
+        credentials: {},
+        hasStoredCiphertext: true,
+        isUnreadable: true,
+        hasCredentials: false,
+      });
+      for (const loopbackUrl of [
+        'http://127.0.0.1:11434/v1',
+        'https://localhost:8443/v1',
+        'http://[::1]:11434/v1',
+      ]) {
+        expect(
+          hasUsableProviderAuth(
+            encryptedUnderA.encrypted,
+            encryptedUnderA.nonce,
+            loopbackUrl,
+          ),
+        ).toBe(false);
+      }
+
+      // Short/invalid APP_SECRET returns empty fingerprint without throwing
+      process.env.APP_SECRET = 'short-secret';
+      expect(getAiSecretKeyFingerprint()).toBe('');
+    } finally {
+      if (previousSecret === undefined) delete process.env.APP_SECRET;
+      else process.env.APP_SECRET = previousSecret;
+    }
   });
 });

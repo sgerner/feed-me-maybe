@@ -2803,6 +2803,967 @@ describe('AI configuration API', () => {
     expect(JSON.stringify(getPublic)).not.toContain('sk-custom-secret-1234');
   });
 
+  it('redacts legacy unredacted secrets in recentFailures analysis_error on GET /api/ai/config', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+    const groqKey = ['gsk', 'legacyAnalysisKey98765'].join('_');
+    const urlCreds = ['aiuser', 'aipass55'].join(':');
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'legacy-ai-feed',
+      'https://example.com/rss',
+      'AI Status Feed',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'legacy-ai-art',
+      'legacy-ai-feed',
+      'https://example.com/a1',
+      'Legacy Failed Analysis',
+      now,
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO article_ai_metadata
+         (id, article_id, analysis_status, analysis_error, processed_at, created_at)
+       VALUES (?, ?, 'failed', ?, ?, ?)`,
+    ).run(
+      'legacy-ai-meta',
+      'legacy-ai-art',
+      `Gateway HTTP 401 on https://${urlCreds}@gw.example/v1?auth=ai_q_tok with ${groqKey} and {"client_secret":"ai_json_cs"}`,
+      now,
+      now,
+    );
+
+    const res = await GET({
+      locals: { sessionId: 'test-session' },
+    } as Parameters<typeof GET>[0]);
+    const payload = await res.json();
+
+    expect(payload.recentFailures).toHaveLength(1);
+    expect(payload.recentFailures[0].analysis_error).toContain(
+      'Gateway HTTP 401',
+    );
+    expect(payload.recentFailures[0].analysis_error).toContain('[REDACTED]');
+    for (const secret of [
+      'aiuser',
+      'aipass55',
+      'ai_q_tok',
+      groqKey,
+      'ai_json_cs',
+    ]) {
+      expect(payload.recentFailures[0].analysis_error).not.toContain(secret);
+    }
+  });
+
+  it('rejects partial, cross-provider, and retryFailed requests with HTTP 409 when any stored provider_configs row fails decryption, preserves CLOUDFLARE_ACCOUNT_ID and single-secret verification, and resets cleanly on clear', async () => {
+    const cryptoNode = await import('node:crypto');
+    const { getProvider } = await import('#lib/server/ai/models-dev.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const {
+      AI_SECRET_KEY_FINGERPRINT_SETTING,
+      decryptProviderCredentials,
+      getAiSecretKeyFingerprint,
+    } = await import('#lib/server/ai/credentials.ts');
+    const db = getDb();
+
+    const post = (payload: Record<string, unknown>) =>
+      POST({
+        request: new Request('http://localhost/api/ai/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        }),
+        locals: { sessionId: 'test-session' },
+      } as Parameters<typeof POST>[0]);
+
+    vi.mocked(getProvider).mockImplementation(async (id: string) => {
+      if (id === 'cloudflare-workers-ai') {
+        return {
+          id,
+          name: 'Cloudflare Workers AI',
+          baseUrl: 'https://api.cloudflare.com/client/v4',
+          requiredEnvVars: ['CLOUDFLARE_ACCOUNT_ID', 'CLOUDFLARE_API_TOKEN'],
+          models: [
+            {
+              id: '@cf/meta/llama-3.1-8b-instruct',
+              name: 'Llama 3.1 8B',
+              contextWindow: 32_000,
+              inputPrice: 0,
+              outputPrice: 0,
+            },
+            {
+              id: '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
+              name: 'Llama 3.3 70B',
+              contextWindow: 64_000,
+              inputPrice: 0,
+              outputPrice: 0,
+            },
+          ],
+        };
+      }
+      return defaultGetProvider(id);
+    });
+
+    const verifySingleSecretProviderRows = (secret: string): number => {
+      const key = cryptoNode.default
+        .createHash('sha256')
+        .update(secret)
+        .digest();
+      const rows = db
+        .prepare(
+          `SELECT id, provider_id, api_key_encrypted, api_key_nonce
+           FROM provider_configs
+           WHERE COALESCE(api_key_encrypted, '') != ''
+              OR COALESCE(api_key_nonce, '') != ''`,
+        )
+        .all() as Array<{
+        id: string;
+        provider_id: string;
+        api_key_encrypted: string | null;
+        api_key_nonce: string | null;
+      }>;
+      for (const row of rows) {
+        const encrypted = String(row.api_key_encrypted ?? '');
+        const nonceHex = String(row.api_key_nonce ?? '');
+        const nonce = Buffer.from(nonceHex, 'hex');
+        const authTag = Buffer.from(encrypted.slice(-32), 'hex');
+        const ciphertext = encrypted.slice(0, -32);
+        const decipher = cryptoNode.default.createDecipheriv(
+          'aes-256-gcm',
+          key,
+          nonce,
+        );
+        decipher.setAuthTag(authTag);
+        decipher.update(ciphertext, 'hex', 'utf8');
+        decipher.final('utf8');
+      }
+      return rows.length;
+    };
+
+    const previousSecret = process.env.APP_SECRET;
+    const secretA = 's'.repeat(32);
+    const secretB = 't'.repeat(32);
+
+    try {
+      process.env.APP_SECRET = secretA;
+      const expectedFpA = getAiSecretKeyFingerprint();
+
+      // 1. Save Cloudflare multi-field credentials and also save OpenRouter so Cloudflare becomes disabled (enabled = 0)
+      const saveCloudflare = await post({
+        providerId: 'cloudflare-workers-ai',
+        modelId: '@cf/meta/llama-3.1-8b-instruct',
+        config: {
+          CLOUDFLARE_ACCOUNT_ID: 'cf-account-preserved-123',
+          CLOUDFLARE_API_TOKEN: 'cf-initial-token',
+        },
+      });
+      expect(saveCloudflare.status).toBe(200);
+
+      const saveOpenRouter = await post({
+        providerId: 'openrouter',
+        modelId: 'openrouter/auto',
+        config: { OPENROUTER_API_KEY: 'or-initial-token' },
+      });
+      expect(saveOpenRouter.status).toBe(200);
+
+      const storedFpA = db
+        .prepare('SELECT value FROM app_settings WHERE key = ?')
+        .pluck()
+        .get(AI_SECRET_KEY_FINGERPRINT_SETTING) as string | undefined;
+      expect(storedFpA).toBe(expectedFpA);
+      expect(storedFpA).not.toContain(secretA);
+      expect(verifySingleSecretProviderRows(secretA)).toBe(2);
+
+      const snapshotBeforeMismatch = db
+        .prepare(
+          'SELECT id, provider_id, model_id, api_key_encrypted, api_key_nonce, enabled, updated_at FROM provider_configs ORDER BY provider_id ASC',
+        )
+        .all();
+
+      // 2. Simulate restored backup with mismatched APP_SECRET
+      process.env.APP_SECRET = secretB;
+
+      // Partial save rotating CLOUDFLARE_API_TOKEN must NOT drop CLOUDFLARE_ACCOUNT_ID or split keys
+      const partialCloudflare = await post({
+        providerId: 'cloudflare-workers-ai',
+        modelId: '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
+        config: { CLOUDFLARE_API_TOKEN: 'cf-replacement-token' },
+      });
+      expect(partialCloudflare.status).toBe(409);
+      const partialErr = (await partialCloudflare.json()).error as string;
+      expect(partialErr).toContain('Restore APP_SECRET or clear');
+
+      // Model-only save on active provider must also fail with 409
+      const modelOnly = await post({
+        providerId: 'openrouter',
+        modelId: 'openrouter/auto',
+        config: {},
+      });
+      expect(modelOnly.status).toBe(409);
+
+      // Saving a brand-new provider while disabled rows remain unreadable must also fail with 409 (no split-key rows)
+      const splitProvider = await post({
+        providerId: 'deepseek',
+        modelId: 'deepseek-chat',
+        config: { DEEPSEEK_API_KEY: 'ds-new-secret-key' },
+      });
+      expect(splitProvider.status).toBe(409);
+
+      // Even if active row is keyless, a disabled unreadable row still blocks saves with 409
+      db.prepare(
+        "UPDATE provider_configs SET api_key_encrypted = '', api_key_nonce = '', custom_base_url = 'http://127.0.0.1:11434/v1' WHERE provider_id = 'openrouter'",
+      ).run();
+      const disabledRowConflict = await post({
+        providerId: 'openrouter',
+        modelId: 'openrouter/auto',
+        customBaseUrl: 'http://127.0.0.1:11434/v1',
+        config: {},
+      });
+      expect(disabledRowConflict.status).toBe(409);
+
+      // Restore exact pre-test OpenRouter ciphertext and verify retryFailed also returns actionable 409
+      const origOpenRouter = snapshotBeforeMismatch.find(
+        (r: unknown) =>
+          (r as { provider_id: string }).provider_id === 'openrouter',
+      ) as { api_key_encrypted: string; api_key_nonce: string };
+      db.prepare(
+        "UPDATE provider_configs SET api_key_encrypted = ?, api_key_nonce = ?, custom_base_url = NULL WHERE provider_id = 'openrouter'",
+      ).run(origOpenRouter.api_key_encrypted, origOpenRouter.api_key_nonce);
+
+      const retryDuringMismatch = await post({ retryFailed: true });
+      expect(retryDuringMismatch.status).toBe(409);
+      expect((await retryDuringMismatch.json()).error).toContain(
+        'Restore APP_SECRET or clear',
+      );
+
+      // Neither CLOUDFLARE_ACCOUNT_ID nor disabled/active rows were mutated
+      expect(
+        db
+          .prepare(
+            'SELECT id, provider_id, model_id, api_key_encrypted, api_key_nonce, enabled, updated_at FROM provider_configs ORDER BY provider_id ASC',
+          )
+          .all(),
+      ).toEqual(snapshotBeforeMismatch);
+
+      // Restoring secretA proves all rows still pass docs/backup-restore.md single-secret verification and preserve CLOUDFLARE_ACCOUNT_ID
+      process.env.APP_SECRET = secretA;
+      expect(verifySingleSecretProviderRows(secretA)).toBe(2);
+      const cfRow = db
+        .prepare(
+          "SELECT api_key_encrypted, api_key_nonce FROM provider_configs WHERE provider_id = 'cloudflare-workers-ai'",
+        )
+        .get() as { api_key_encrypted: string; api_key_nonce: string };
+      expect(
+        decryptProviderCredentials(
+          cfRow.api_key_encrypted,
+          cfRow.api_key_nonce,
+        ),
+      ).toEqual({
+        CLOUDFLARE_ACCOUNT_ID: 'cf-account-preserved-123',
+        CLOUDFLARE_API_TOKEN: 'cf-initial-token',
+      });
+
+      // 3. Operator without original secretA clears saved settings under secretB and saves cleanly
+      process.env.APP_SECRET = secretB;
+      const expectedFpB = getAiSecretKeyFingerprint();
+      const clearRes = await post({ clear: true });
+      expect(clearRes.status).toBe(200);
+      expect(await clearRes.json()).toEqual({ success: true, cleared: true });
+      expect(
+        db.prepare('SELECT COUNT(*) AS count FROM provider_configs').get(),
+      ).toEqual({ count: 0 });
+      expect(
+        db
+          .prepare('SELECT value FROM app_settings WHERE key = ?')
+          .get(AI_SECRET_KEY_FINGERPRINT_SETTING),
+      ).toBeUndefined();
+
+      const freshSaveUnderB = await post({
+        providerId: 'deepseek',
+        modelId: 'deepseek-chat',
+        config: { DEEPSEEK_API_KEY: 'ds-fresh-after-clear' },
+      });
+      expect(freshSaveUnderB.status).toBe(200);
+      expect(
+        db
+          .prepare('SELECT value FROM app_settings WHERE key = ?')
+          .pluck()
+          .get(AI_SECRET_KEY_FINGERPRINT_SETTING),
+      ).toBe(expectedFpB);
+      expect(verifySingleSecretProviderRows(secretB)).toBe(1);
+    } finally {
+      if (previousSecret === undefined) delete process.env.APP_SECRET;
+      else process.env.APP_SECRET = previousSecret;
+    }
+  });
+
+  it('preserves ai_prompt_snapshots across { clear: true } and queues zero duplicate ai_process jobs when re-saving the same model or retrying unchanged post-crawl ready rows', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { recordPromptSnapshot, readPersistedPromptSnapshotForRow } =
+      await import('#lib/server/ai/prompt-snapshots.ts');
+    const { getAiConfigRevision } =
+      await import('#lib/server/ai/config-revision.ts');
+    const { normalizeArticlePromptInput, normalizeArticleRankingInput } =
+      await import('#lib/server/ai/prompts.ts');
+    const { refillAiBackfillWave } =
+      await import('#lib/server/feed/job-queue.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    const save1 = await post({
+      providerId: 'test-provider',
+      modelId: 'test-model',
+      config: { TEST_API_KEY: 'sk-first-key' },
+    });
+    expect(save1.status).toBe(200);
+    const rev1 = getAiConfigRevision(db);
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-clear-keep',
+      'https://example.com/clear-keep.xml',
+      'Clear Keep',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, read, saved, hidden, fetched_at, created_at, updated_at)
+       VALUES ('art-clear-1', 'feed-clear-keep', 'https://example.com/ck1', 'Ready Story 1', '', '<p>Analyzed body one.</p>', 0, 1, 0, ?, ?, ?),
+              ('art-clear-evicted', 'feed-clear-keep', 'https://example.com/ck2', 'Post-Crawl Unchanged Story', '', '<p>Analyzed body two.</p>', 0, 1, 0, ?, ?, ?)`,
+    ).run(now, now, now, now, now, now);
+    db.prepare(
+      `INSERT INTO article_ai_metadata
+         (id, article_id, summary, analysis_status, provider_id, model_id, custom_base_url, processed_at, created_at)
+       VALUES ('meta-ck-1', 'art-clear-1', 'Summary 1', 'ready', 'test-provider', 'test-model', '', ?, ?),
+              ('meta-ck-2', 'art-clear-evicted', 'Summary 2', 'ready', 'test-provider', 'test-model', '', ?, ?)`,
+    ).run(now, now, now, now);
+
+    // Record snapshot for art-clear-1; simulate art-clear-evicted having an evicted snapshot + post-analysis unchanged crawl + historic failed ai_process job
+    recordPromptSnapshot(
+      db,
+      'art-clear-1',
+      {
+        metadataId: 'meta-ck-1',
+        createdAt: now,
+        revision: rev1,
+        promptInput: normalizeArticlePromptInput({
+          title: 'Ready Story 1',
+          summary: '',
+          content: '<p>Analyzed body one.</p>',
+        }),
+        rankingInput: normalizeArticleRankingInput({
+          title: 'Ready Story 1',
+          summary: '',
+          aiSummary: 'Summary 1',
+          content: '<p>Analyzed body one.</p>',
+        }),
+        modelScope: {
+          providerId: 'test-provider',
+          modelId: 'test-model',
+          customBaseUrl: '',
+        },
+        verifiedArticleUpdatedAt: now,
+      },
+      now,
+    );
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, completed_at, created_at)
+       VALUES ('crawl-ck-1', 'article_crawl', 'completed', ?, ?, ?, ?),
+              ('crawl-ck-2', 'article_crawl', 'completed', ?, ?, ?, ?),
+              ('old-fail-ck-2', 'ai_process', 'failed', ?, '{}', ?, ?)`,
+    ).run(
+      JSON.stringify({ articleId: 'art-clear-1', feedId: 'feed-clear-keep' }),
+      JSON.stringify({ upgraded: true }),
+      now + 100,
+      now + 100,
+      JSON.stringify({
+        articleId: 'art-clear-evicted',
+        feedId: 'feed-clear-keep',
+      }),
+      JSON.stringify({ upgraded: true, promptUnchanged: true }),
+      now + 100,
+      now + 100,
+      JSON.stringify({
+        articleId: 'art-clear-evicted',
+        feedId: 'feed-clear-keep',
+      }),
+      now - 500,
+      now - 500,
+    );
+    db.prepare("DELETE FROM jobs WHERE status = 'queued'").run();
+
+    // POST { clear: true } preserves persisted prompt snapshots in app_settings and across hydration
+    const { resetInMemoryPromptSnapshots } =
+      await import('#lib/server/ai/prompt-snapshots.ts');
+    const cleared = await post({ clear: true });
+    expect(cleared.status).toBe(200);
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM app_settings WHERE key = 'ai_prompt_snapshots' OR key LIKE 'ai_prompt_snapshots:delta:%'",
+        )
+        .pluck()
+        .get(),
+    ).toBeGreaterThan(0);
+    resetInMemoryPromptSnapshots();
+    expect(
+      readPersistedPromptSnapshotForRow(db, 'art-clear-1', {
+        metadataId: 'meta-ck-1',
+        createdAt: now,
+      }),
+    ).not.toBeNull();
+
+    // Re-saving the same model queues zero duplicate ai_process jobs
+    const resaved = await post({
+      providerId: 'test-provider',
+      modelId: 'test-model',
+      config: { TEST_API_KEY: 'sk-rotated-key' },
+    });
+    expect(resaved.status).toBe(200);
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE type = 'ai_process' AND status IN ('queued', 'processing')",
+        )
+        .pluck()
+        .get(),
+    ).toBe(0);
+    expect(refillAiBackfillWave({ now: now + 500 })).toBe(0);
+
+    // Explicit retryFailed and GET status also report 0 failed/stale jobs for unchanged post-crawl ready rows
+    const retryRes = await post({ retryFailed: true });
+    expect(retryRes.status).toBe(200);
+    expect(await retryRes.json()).toMatchObject({ queued: 0 });
+    const statusJson = await (
+      await GET({ locals: { sessionId: 'test-session' } } as Parameters<
+        typeof GET
+      >[0])
+    ).json();
+    expect(statusJson.aiJobCounts.failed).toBe(0);
+  });
+
+  it('resets failed and skipped metadata only for eligible readable articles on model or key updates and leaves zero paused, cleared, disliked, hidden, or read rows in analysisCounts.pending', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { runDueJobs } = await import('#lib/server/feed/job-queue.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    const initial = await post({
+      providerId: 'test-provider',
+      modelId: 'test-model',
+      config: { TEST_API_KEY: 'sk-initial-cfg' },
+    });
+    expect(initial.status).toBe(200);
+
+    db.transaction(() => {
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+         VALUES ('cfg-feed-enabled', 'https://example.com/cfg-on.xml', 'Enabled Feed', 1, ?, ?),
+                ('cfg-feed-paused', 'https://example.com/cfg-off.xml', 'Paused Feed', 0, ?, ?)`,
+      ).run(now, now, now, now);
+
+      const insArt = db.prepare(
+        `INSERT INTO articles (
+           id, feed_id, url, title, summary, content,
+           read, saved, hidden, rejected, thumbs_down, cleared_at,
+           fetched_at, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      const insMeta = db.prepare(
+        `INSERT INTO article_ai_metadata (
+           id, article_id, summary, analysis_status, analysis_error, processed_at, created_at
+         ) VALUES (?, ?, '', ?, ?, ?, ?)`,
+      );
+
+      // Ineligible rows across paused, cleared, disliked, rejected, hidden, historical read, and textless stubs
+      const ineligibleSeeds: Array<{
+        id: string;
+        feedId: string;
+        summary: string;
+        content: string;
+        read: number;
+        saved: number;
+        hidden: number;
+        rejected: number;
+        thumbsDown: number;
+        clearedAt: number | null;
+        status: 'failed' | 'skipped' | 'pending';
+        interaction?: { type: string; metadata: string };
+      }> = [
+        {
+          id: 'inelig-paused-failed',
+          feedId: 'cfg-feed-paused',
+          summary: 'Readable',
+          content: '<p>Readable paused failed</p>',
+          read: 0,
+          saved: 0,
+          hidden: 0,
+          rejected: 0,
+          thumbsDown: 0,
+          clearedAt: null,
+          status: 'failed',
+        },
+        {
+          id: 'inelig-paused-pending',
+          feedId: 'cfg-feed-paused',
+          summary: 'Readable',
+          content: '<p>Readable paused pending</p>',
+          read: 0,
+          saved: 0,
+          hidden: 0,
+          rejected: 0,
+          thumbsDown: 0,
+          clearedAt: null,
+          status: 'pending',
+        },
+        {
+          id: 'inelig-cleared-failed',
+          feedId: 'cfg-feed-enabled',
+          summary: 'Readable',
+          content: '<p>Cleared failed</p>',
+          read: 0,
+          saved: 0,
+          hidden: 0,
+          rejected: 0,
+          thumbsDown: 0,
+          clearedAt: now - 1_000,
+          status: 'failed',
+        },
+        {
+          id: 'inelig-cleared-pending',
+          feedId: 'cfg-feed-enabled',
+          summary: 'Readable',
+          content: '<p>Cleared pending</p>',
+          read: 0,
+          saved: 0,
+          hidden: 0,
+          rejected: 0,
+          thumbsDown: 0,
+          clearedAt: now - 1_000,
+          status: 'pending',
+        },
+        {
+          id: 'inelig-disliked-skipped',
+          feedId: 'cfg-feed-enabled',
+          summary: 'Readable',
+          content: '<p>Disliked skipped</p>',
+          read: 0,
+          saved: 0,
+          hidden: 0,
+          rejected: 0,
+          thumbsDown: 1,
+          clearedAt: null,
+          status: 'skipped',
+        },
+        {
+          id: 'inelig-disliked-pending',
+          feedId: 'cfg-feed-enabled',
+          summary: 'Readable',
+          content: '<p>Disliked pending</p>',
+          read: 0,
+          saved: 0,
+          hidden: 0,
+          rejected: 0,
+          thumbsDown: 1,
+          clearedAt: null,
+          status: 'pending',
+        },
+        {
+          id: 'inelig-rejected-failed',
+          feedId: 'cfg-feed-enabled',
+          summary: 'Readable',
+          content: '<p>Rejected failed</p>',
+          read: 0,
+          saved: 0,
+          hidden: 0,
+          rejected: 1,
+          thumbsDown: 0,
+          clearedAt: null,
+          status: 'failed',
+        },
+        {
+          id: 'inelig-hidden-manual-saved',
+          feedId: 'cfg-feed-enabled',
+          summary: 'Readable',
+          content: '<p>Saved manually hidden</p>',
+          read: 0,
+          saved: 1,
+          hidden: 1,
+          rejected: 0,
+          thumbsDown: 0,
+          clearedAt: null,
+          status: 'failed',
+          interaction: { type: 'hide', metadata: '{}' },
+        },
+        {
+          id: 'inelig-hidden-hoo-read',
+          feedId: 'cfg-feed-enabled',
+          summary: 'Readable',
+          content: '<p>Hide-on-open unsaved read</p>',
+          read: 1,
+          saved: 0,
+          hidden: 1,
+          rejected: 0,
+          thumbsDown: 0,
+          clearedAt: null,
+          status: 'failed',
+          interaction: {
+            type: 'hide',
+            metadata: '{"auto":true,"reason":"hide_on_open"}',
+          },
+        },
+        {
+          id: 'inelig-hidden-pref-pending',
+          feedId: 'cfg-feed-enabled',
+          summary: 'Readable',
+          content: '<p>Preference model hidden</p>',
+          read: 0,
+          saved: 0,
+          hidden: 1,
+          rejected: 0,
+          thumbsDown: 0,
+          clearedAt: null,
+          status: 'pending',
+          interaction: {
+            type: 'hide',
+            metadata: '{"auto":true,"reason":"preference_model"}',
+          },
+        },
+        {
+          id: 'inelig-read-failed',
+          feedId: 'cfg-feed-enabled',
+          summary: 'Readable',
+          content: '<p>Historical read failed</p>',
+          read: 1,
+          saved: 0,
+          hidden: 0,
+          rejected: 0,
+          thumbsDown: 0,
+          clearedAt: null,
+          status: 'failed',
+        },
+        {
+          id: 'inelig-read-skipped',
+          feedId: 'cfg-feed-enabled',
+          summary: 'Readable',
+          content: '<p>Historical read skipped</p>',
+          read: 1,
+          saved: 0,
+          hidden: 0,
+          rejected: 0,
+          thumbsDown: 0,
+          clearedAt: null,
+          status: 'skipped',
+        },
+        {
+          id: 'inelig-read-pending',
+          feedId: 'cfg-feed-enabled',
+          summary: 'Readable',
+          content: '<p>Historical read pending</p>',
+          read: 1,
+          saved: 0,
+          hidden: 0,
+          rejected: 0,
+          thumbsDown: 0,
+          clearedAt: null,
+          status: 'pending',
+        },
+        {
+          id: 'inelig-textless-skipped',
+          feedId: 'cfg-feed-enabled',
+          summary: '',
+          content: '<img src="https://example.com/only-image.jpg" />',
+          read: 0,
+          saved: 0,
+          hidden: 0,
+          rejected: 0,
+          thumbsDown: 0,
+          clearedAt: null,
+          status: 'skipped',
+        },
+        {
+          id: 'inelig-textless-pending',
+          feedId: 'cfg-feed-enabled',
+          summary: '',
+          content: '<img src="https://example.com/only-image-2.jpg" />',
+          read: 0,
+          saved: 0,
+          hidden: 0,
+          rejected: 0,
+          thumbsDown: 0,
+          clearedAt: null,
+          status: 'pending',
+        },
+      ];
+
+      for (const [idx, row] of ineligibleSeeds.entries()) {
+        const ts = now - idx * 100;
+        insArt.run(
+          row.id,
+          row.feedId,
+          `https://example.com/${row.id}`,
+          row.id,
+          row.summary,
+          row.content,
+          row.read,
+          row.saved,
+          row.hidden,
+          row.rejected,
+          row.thumbsDown,
+          row.clearedAt,
+          ts,
+          ts,
+          ts,
+        );
+        insMeta.run(
+          `meta-${row.id}`,
+          row.id,
+          row.status,
+          row.status === 'failed' ? 'HTTP 503' : '',
+          row.status === 'pending' ? null : ts,
+          ts,
+        );
+        if (row.interaction) {
+          db.prepare(
+            `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+             VALUES (?, ?, ?, ?, ?)`,
+          ).run(
+            `ui-${row.id}`,
+            row.id,
+            row.interaction.type,
+            ts,
+            row.interaction.metadata,
+          );
+        }
+      }
+
+      // Eligible readable unread, saved, and permanent-truncation rows
+      insArt.run(
+        'elig-unread-failed',
+        'cfg-feed-enabled',
+        'https://example.com/euf',
+        'Eligible Unread Failed',
+        'Readable summary',
+        '<p>Readable unread failed body</p>',
+        0,
+        0,
+        0,
+        0,
+        0,
+        null,
+        now,
+        now,
+        now,
+      );
+      insMeta.run(
+        'meta-euf',
+        'elig-unread-failed',
+        'failed',
+        'HTTP 502',
+        now,
+        now,
+      );
+
+      insArt.run(
+        'elig-unread-skipped',
+        'cfg-feed-enabled',
+        'https://example.com/eus',
+        'Eligible Unread Skipped',
+        'Readable summary',
+        '<p>Readable unread skipped body</p>',
+        0,
+        0,
+        0,
+        0,
+        0,
+        null,
+        now - 10,
+        now - 10,
+        now - 10,
+      );
+      insMeta.run(
+        'meta-eus',
+        'elig-unread-skipped',
+        'skipped',
+        '',
+        now - 10,
+        now - 10,
+      );
+
+      insArt.run(
+        'elig-saved-read-failed',
+        'cfg-feed-enabled',
+        'https://example.com/esrf',
+        'Eligible Saved Read Failed',
+        'Readable summary',
+        '<p>Readable saved bookmark body</p>',
+        1,
+        1,
+        0,
+        0,
+        0,
+        null,
+        now - 20,
+        now - 20,
+        now - 20,
+      );
+      insMeta.run(
+        'meta-esrf',
+        'elig-saved-read-failed',
+        'failed',
+        'HTTP 500',
+        now - 20,
+        now - 20,
+      );
+
+      insArt.run(
+        'elig-unread-trunc',
+        'cfg-feed-enabled',
+        'https://example.com/eut',
+        'Eligible Unread Truncated',
+        'Readable summary',
+        '<p>Readable truncated body</p>',
+        0,
+        0,
+        0,
+        0,
+        0,
+        null,
+        now - 30,
+        now - 30,
+        now - 30,
+      );
+      insMeta.run(
+        'meta-eut',
+        'elig-unread-trunc',
+        'failed',
+        'Truncated output token limit',
+        now - 30,
+        now - 30,
+      );
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, completed_at, created_at)
+         VALUES ('job-eut-trunc', 'ai_process', 'failed', ?, '{"truncation":true}', 1, 3, ?, ?)`,
+      ).run(
+        JSON.stringify({
+          articleId: 'elig-unread-trunc',
+          feedId: 'cfg-feed-enabled',
+        }),
+        now - 30,
+        now - 30,
+      );
+    })();
+
+    // 1. Same-model credential rotation preserves truncation tombstones and leaves ZERO ineligible pending rows
+    const keyRotateRes = await post({
+      providerId: 'test-provider',
+      modelId: 'test-model',
+      config: { TEST_API_KEY: 'sk-rotated-cfg' },
+    });
+    expect(keyRotateRes.status).toBe(200);
+
+    const pendingAfterKeyRotate = db
+      .prepare(
+        "SELECT article_id FROM article_ai_metadata WHERE analysis_status = 'pending' ORDER BY article_id",
+      )
+      .pluck()
+      .all() as string[];
+    expect(pendingAfterKeyRotate).toEqual([
+      'elig-saved-read-failed',
+      'elig-unread-failed',
+      'elig-unread-skipped',
+    ]);
+
+    const statusAfterKeyRotate = await (
+      await GET({ locals: { sessionId: 'test-session' } } as Parameters<
+        typeof GET
+      >[0])
+    ).json();
+    expect(statusAfterKeyRotate.analysisCounts.pending).toBe(3);
+
+    // 2. Model switch also resets permanent truncation on eligible readable items, still leaving ZERO ineligible pending rows
+    const modelSwitchRes = await post({
+      providerId: 'test-provider',
+      modelId: 'test-model-v2',
+      config: { TEST_API_KEY: 'sk-rotated-cfg' },
+    });
+    expect(modelSwitchRes.status).toBe(200);
+
+    const pendingAfterModelSwitch = db
+      .prepare(
+        "SELECT article_id FROM article_ai_metadata WHERE analysis_status = 'pending' ORDER BY article_id",
+      )
+      .pluck()
+      .all() as string[];
+    expect(pendingAfterModelSwitch).toEqual([
+      'elig-saved-read-failed',
+      'elig-unread-failed',
+      'elig-unread-skipped',
+      'elig-unread-trunc',
+    ]);
+
+    const statusAfterModelSwitch = await (
+      await GET({ locals: { sessionId: 'test-session' } } as Parameters<
+        typeof GET
+      >[0])
+    ).json();
+    expect(statusAfterModelSwitch.analysisCounts.pending).toBe(4);
+
+    // 3. Once active AI jobs complete, analysisCounts.pending drops to 0
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        Response.json({
+          id: 'chatcmpl-cfg',
+          model: 'test-model-v2',
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: {
+                content: JSON.stringify({
+                  summary: 'Enriched summary after config update.',
+                  topics: ['ai'],
+                  entities: [],
+                  contentType: 'news',
+                  relevanceScore: 0.85,
+                  noveltyScore: 0.7,
+                  qualityScore: 0.8,
+                  signals: ['primary_source'],
+                  explanation: 'Completed cleanly.',
+                }),
+              },
+            },
+          ],
+          usage: {
+            prompt_tokens: 90,
+            completion_tokens: 35,
+            total_tokens: 125,
+          },
+        }),
+      ),
+    );
+
+    await runDueJobs({ maxJobs: 10 });
+
+    const finalStatus = await (
+      await GET({ locals: { sessionId: 'test-session' } } as Parameters<
+        typeof GET
+      >[0])
+    ).json();
+    expect(finalStatus.analysisCounts.pending).toBe(0);
+    expect(finalStatus.analysisCounts.ready).toBe(4);
+  });
+
   it('reports failed ready refreshes in analysisCounts.failed and recentFailures with redacted <=500-char errors and clears diagnostics after retry succeeds', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { resetInMemoryPromptSnapshots } =
@@ -2812,6 +3773,16 @@ describe('AI configuration API', () => {
     resetInMemoryPromptSnapshots();
     const db = getDb();
     const now = Date.now();
+
+    const post = (payload: Record<string, unknown>) =>
+      POST({
+        request: new Request('http://localhost/api/ai/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        }),
+        locals: { sessionId: 'test-session' },
+      } as Parameters<typeof POST>[0]);
 
     await post({
       providerId: 'test-provider',
@@ -2918,6 +3889,16 @@ describe('AI configuration API', () => {
     resetInMemoryPromptSnapshots();
     const db = getDb();
     const now = Date.now();
+
+    const post = (payload: Record<string, unknown>) =>
+      POST({
+        request: new Request('http://localhost/api/ai/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        }),
+        locals: { sessionId: 'test-session' },
+      } as Parameters<typeof POST>[0]);
 
     await post({
       providerId: 'test-provider',

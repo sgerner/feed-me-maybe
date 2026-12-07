@@ -72,6 +72,22 @@ export function advanceAiConfigRevision(
          )`,
     ).run();
 
+    db.prepare(
+      `UPDATE article_ai_metadata
+       SET analysis_error = ''
+       WHERE analysis_status = 'ready'
+         AND COALESCE(analysis_error, '') != ''
+         AND EXISTS (
+           SELECT 1 FROM jobs j
+           WHERE j.type = 'ai_process'
+             AND j.status = 'queued'
+             AND CASE
+               WHEN json_valid(j.payload) = 1
+               THEN json_extract(j.payload, '$.articleId')
+             END = +article_ai_metadata.article_id
+         )`,
+    ).run();
+
     return getAiConfigRevision(db);
   });
 
