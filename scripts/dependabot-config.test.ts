@@ -571,6 +571,35 @@ updates:
       },
     ]);
   });
+
+  it('pins all Dockerfile stages to one identical literal node semver tag and sha256 digest for Dependabot docker updates', () => {
+    const dockerfile = readFileSync(path.join(repoRoot, 'Dockerfile'), 'utf8');
+    const fromLines = dockerfile
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => /^FROM\s+/i.test(line));
+
+    expect(fromLines).toHaveLength(3);
+
+    const pinnedRe =
+      /^FROM\s+(node:\d+\.\d+\.\d+-slim@(sha256:[0-9a-f]{64}))(?:\s+AS\s+[a-z0-9._-]+)?$/i;
+    const refs = new Set<string>();
+    const digests = new Set<string>();
+
+    for (const line of fromLines) {
+      expect(line).not.toContain('$');
+      const match = pinnedRe.exec(line);
+      expect(
+        match,
+        `Expected literal node:<major>.<minor>.<patch>-slim@sha256:<64-hex> FROM line, got '${line}'`,
+      ).not.toBeNull();
+      refs.add(match![1]);
+      digests.add(match![2]);
+    }
+
+    expect(refs.size).toBe(1);
+    expect(digests.size).toBe(1);
+  });
 });
 
 describe('Dependabot npm minor and patch group partitioning', () => {
