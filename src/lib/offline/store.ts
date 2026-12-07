@@ -51,6 +51,8 @@ import {
   type OfflineLibrarySnapshot,
   type OfflineMutation,
   type OfflineMutationType,
+  type OfflinePreBoostState,
+  type OfflineReplayedAfterState,
   type OfflineStorageLimits,
   type ProtectedSavedState,
 } from './types';
@@ -719,9 +721,94 @@ function resolveSavedWatermarkStamp(
   return previous?.syncedServerStateAt;
 }
 
+function arePreBoostStatesEqual(
+  leftInput: OfflinePreBoostState | null | undefined,
+  rightInput: OfflinePreBoostState | null | undefined,
+): boolean {
+  const left = leftInput ?? null;
+  const right = rightInput ?? null;
+  if (left === right) return true;
+  if (!left || !right) return false;
+  return (
+    Boolean(left.hidden) === Boolean(right.hidden) &&
+    (left.hide_on_open ?? null) === (right.hide_on_open ?? null) &&
+    (left.hide_reason ?? null) === (right.hide_reason ?? null) &&
+    (left.rejected ?? null) === (right.rejected ?? null) &&
+    Boolean(left.thumbs_down) === Boolean(right.thumbs_down)
+  );
+}
+
+function capturePreBoostState(article: OfflineArticle): OfflinePreBoostState {
+  const hidden = Boolean(article.hidden);
+  const thumbsDown = Boolean(article.thumbs_down);
+  const rejected =
+    article.rejected !== undefined && article.rejected !== null
+      ? Boolean(article.rejected || thumbsDown)
+      : thumbsDown
+        ? true
+        : null;
+  const hideOnOpen =
+    article.hide_on_open !== undefined && article.hide_on_open !== null
+      ? Boolean(article.hide_on_open)
+      : null;
+  const hideReason: OfflineHideReason | null =
+    !hidden && !thumbsDown && !rejected
+      ? null
+      : thumbsDown || rejected
+        ? 'rejected'
+        : isValidOfflineHideReason(article.hide_reason)
+          ? article.hide_reason
+          : hideOnOpen
+            ? 'hide_on_open'
+            : null;
+  return {
+    hidden,
+    hide_on_open: hideOnOpen,
+    hide_reason: hideReason,
+    rejected,
+    thumbs_down: thumbsDown,
+  };
+}
+
+function restorePreBoostVisibility(
+  article: OfflineArticle,
+  preBoost: OfflinePreBoostState,
+): OfflineArticle {
+  const next: OfflineArticle = {
+    ...article,
+    hidden: preBoost.hidden,
+    thumbs_down: preBoost.thumbs_down,
+    ...(preBoost.hide_on_open !== null && preBoost.hide_on_open !== undefined
+      ? { hide_on_open: preBoost.hide_on_open }
+      : article.hide_on_open !== undefined
+        ? { hide_on_open: false }
+        : {}),
+    ...(preBoost.rejected !== null && preBoost.rejected !== undefined
+      ? { rejected: preBoost.rejected }
+      : article.rejected !== undefined
+        ? { rejected: preBoost.thumbs_down }
+        : {}),
+    ...(preBoost.hide_reason !== null && preBoost.hide_reason !== undefined
+      ? { hide_reason: preBoost.hide_reason }
+      : article.hide_reason !== undefined
+        ? { hide_reason: null }
+        : {}),
+  };
+  if (next.history_cached !== undefined) {
+    next.history_cached =
+      !next.saved && matchesOfflineVisibility(next, 'history')
+        ? Boolean(next.history_cached)
+        : false;
+  }
+  return next;
+}
+
 function makeCachedArticle(
   scope: string,
-  article: OfflineArticle & { syncedServerStateAt?: number | null },
+  article: OfflineArticle & {
+    syncedServerStateAt?: number | null;
+    preBoostState?: OfflinePreBoostState | null;
+  },
   previous?: CachedArticle,
   timestamp: number = now(),
 ): CachedArticle {
@@ -786,7 +873,8 @@ function hasCachedArticleChanged(
       (next.offline_rank_score ?? null) ||
     Boolean(previous.local_only) !== Boolean(next.local_only) ||
     (previous.syncedServerStateAt ?? null) !==
-      (next.syncedServerStateAt ?? null)
+      (next.syncedServerStateAt ?? null) ||
+    !arePreBoostStatesEqual(previous.preBoostState, next.preBoostState)
   );
 }
 
@@ -798,6 +886,7 @@ function normalizeArticleFlags<T extends OfflineArticle>(article: T): T {
     feed_title_highlight: _feedTitleHighlight,
     author_highlight: _authorHighlight,
     category_highlight: _categoryHighlight,
+    preBoostState: rawPreBoostState,
     ...rest
   } = article as T & {
     title_highlight?: unknown;
@@ -806,6 +895,7 @@ function normalizeArticleFlags<T extends OfflineArticle>(article: T): T {
     feed_title_highlight?: unknown;
     author_highlight?: unknown;
     category_highlight?: unknown;
+    preBoostState?: OfflinePreBoostState | null;
   };
   void _titleHighlight;
   void _summaryHighlight;
@@ -826,9 +916,31 @@ function normalizeArticleFlags<T extends OfflineArticle>(article: T): T {
         : isValidOfflineHideReason(article.hide_reason)
           ? article.hide_reason
           : null;
+  const normalizedPreBoost: OfflinePreBoostState | undefined = rawPreBoostState
+    ? {
+        hidden: Boolean(rawPreBoostState.hidden),
+        hide_on_open:
+          rawPreBoostState.hide_on_open !== undefined &&
+          rawPreBoostState.hide_on_open !== null
+            ? Boolean(rawPreBoostState.hide_on_open)
+            : null,
+        hide_reason: isValidOfflineHideReason(rawPreBoostState.hide_reason)
+          ? rawPreBoostState.hide_reason
+          : null,
+        rejected:
+          rawPreBoostState.rejected !== undefined &&
+          rawPreBoostState.rejected !== null
+            ? Boolean(rawPreBoostState.rejected)
+            : null,
+        thumbs_down: Boolean(rawPreBoostState.thumbs_down),
+      }
+    : undefined;
 
   return {
     ...(rest as T),
+    ...(normalizedPreBoost !== undefined
+      ? { preBoostState: normalizedPreBoost }
+      : {}),
     ...(article.feed_enabled !== undefined && article.feed_enabled !== null
       ? { feed_enabled: Boolean(article.feed_enabled) }
       : {}),
@@ -955,6 +1067,14 @@ function buildActiveMutationsByArticleId(
     }
   }
   return byArticleId;
+}
+
+function hasActiveBoostMutation(
+  articleId: string,
+  activeByArticleId: ReadonlyMap<string, readonly OfflineMutation[]>,
+): boolean {
+  const bucket = activeByArticleId.get(articleId);
+  return Boolean(bucket?.some((mutation) => mutation.type === 'boost'));
 }
 
 function applyPendingIntentFromIndex<T extends OfflineArticle>(
@@ -1914,19 +2034,34 @@ export async function cacheArticles(
         const incomingRecord = article as OfflineArticle & {
           syncedServerStateAt?: number | null;
         };
+        const mergedBase = mergeArticleWithPrevious(article, previous, {
+          local_only: article.local_only ?? false,
+          ...(incomingRecord.syncedServerStateAt !== undefined
+            ? { syncedServerStateAt: incomingRecord.syncedServerStateAt }
+            : {}),
+        });
+        const hasPendingBoost = hasActiveBoostMutation(
+          article.id,
+          activeByArticleId,
+        );
         const withLocalIntent = applyPendingIntentFromIndex(
-          mergeArticleWithPrevious(article, previous, {
-            local_only: article.local_only ?? false,
-            ...(incomingRecord.syncedServerStateAt !== undefined
-              ? { syncedServerStateAt: incomingRecord.syncedServerStateAt }
-              : {}),
-          }),
+          mergedBase,
           activeByArticleId,
           defaultHideOnOpen,
         );
         merged.set(
           key,
-          makeCachedArticle(scope, withLocalIntent, previous, timestamp),
+          makeCachedArticle(
+            scope,
+            {
+              ...withLocalIntent,
+              preBoostState: hasPendingBoost
+                ? (previous?.preBoostState ?? capturePreBoostState(mergedBase))
+                : null,
+            },
+            previous,
+            timestamp,
+          ),
         );
       }
     }
@@ -4002,18 +4137,23 @@ export async function cacheOfflineSnapshot(
         existingByKey.get(key),
         watermarkEval.incomingWatermark,
       );
+      const mergedBase = mergeArticleWithPrevious(article, previous, {
+        local_only: false,
+        ...(article.saved === undefined &&
+        !hasAuthoritativeSavedList &&
+        previous?.saved !== undefined
+          ? { saved: previous.saved }
+          : {}),
+        ...(syncedStamp !== undefined
+          ? { syncedServerStateAt: syncedStamp }
+          : {}),
+      });
+      const hasPendingBoost = hasActiveBoostMutation(
+        article.id,
+        activeByArticleId,
+      );
       const withLocalIntent = applyPendingIntentFromIndex(
-        mergeArticleWithPrevious(article, previous, {
-          local_only: false,
-          ...(article.saved === undefined &&
-          !hasAuthoritativeSavedList &&
-          previous?.saved !== undefined
-            ? { saved: previous.saved }
-            : {}),
-          ...(syncedStamp !== undefined
-            ? { syncedServerStateAt: syncedStamp }
-            : {}),
-        }),
+        mergedBase,
         activeByArticleId,
         defaultHideOnOpen,
       );
@@ -4027,7 +4167,12 @@ export async function cacheOfflineSnapshot(
         key,
         makeCachedArticle(
           scope,
-          withLocalIntent,
+          {
+            ...withLocalIntent,
+            preBoostState: hasPendingBoost
+              ? (previous?.preBoostState ?? capturePreBoostState(mergedBase))
+              : null,
+          },
           existingByKey.get(key),
           timestamp,
         ),
@@ -4070,6 +4215,12 @@ export async function cacheOfflineSnapshot(
             scope,
             {
               ...withLocalIntent,
+              preBoostState: hasActiveBoostMutation(
+                previous.id,
+                activeByArticleId,
+              )
+                ? (previous.preBoostState ?? capturePreBoostState(previous))
+                : null,
               local_only: hasAuthoritativeSavedList
                 ? withLocalIntent.saved === true &&
                   !isServerSaved &&
@@ -4098,7 +4249,12 @@ export async function cacheOfflineSnapshot(
       ) {
         reconciled.set(
           previous.key,
-          makeCachedArticle(scope, resolvedPrevious, previous, timestamp),
+          makeCachedArticle(
+            scope,
+            { ...resolvedPrevious, preBoostState: null },
+            previous,
+            timestamp,
+          ),
         );
       }
     }
@@ -5852,6 +6008,189 @@ export function scheduleOfflineArticleBodyRefresh(
   }, delayMs);
 }
 
+export async function reconcileReplayedOfflineMutations(
+  userScope: string,
+  replayed: ReadonlyArray<{
+    articleId: string;
+    type: OfflineMutationType;
+    after?: OfflineReplayedAfterState;
+  }>,
+  expectedGeneration = clearGeneration,
+): Promise<void> {
+  if (
+    replayed.length === 0 ||
+    expectedGeneration !== clearGeneration ||
+    inFlightClears > 0
+  ) {
+    return;
+  }
+  const generation = expectedGeneration;
+  return serialize(async () => {
+    const scope = await resolveWritableScopeInternal(userScope, generation);
+    if (!scope || generation !== clearGeneration) return;
+    const articles = await getScopedArticles(scope);
+    if (articles.length === 0 || generation !== clearGeneration) return;
+    const pending = await getAllRecords<OfflineMutation>('outbox');
+    if (generation !== clearGeneration) return;
+    const { hideOnOpen: defaultHideOnOpen } =
+      await getOfflineGlobalSettingsInternal(scope);
+    if (generation !== clearGeneration) return;
+    const activeByArticleId = buildActiveMutationsByArticleId(scope, pending);
+    const byId = new Map(articles.map((item) => [item.id, item]));
+    const changed = new Map<string, CachedArticle>();
+
+    for (const { articleId, type, after } of replayed) {
+      const original = byId.get(articleId);
+      const current = changed.get(articleId) ?? original;
+      if (!current || !original) continue;
+      const hasPendingBoost = hasActiveBoostMutation(
+        articleId,
+        activeByArticleId,
+      );
+
+      if (!after) {
+        if (!hasPendingBoost && current.preBoostState) {
+          const updated = makeCachedArticle(
+            scope,
+            { ...current, preBoostState: null },
+            original,
+          );
+          if (updated === original) {
+            changed.delete(articleId);
+          } else {
+            changed.set(articleId, updated);
+          }
+        }
+        continue;
+      }
+
+      const isThumbsDown = Boolean(after.thumbsDown);
+      const isRejected =
+        typeof after.rejected === 'boolean' ? after.rejected : isThumbsDown;
+      const isHidden = Boolean(after.hidden);
+      const isUnhidden = !isHidden && !isThumbsDown && !isRejected;
+
+      let resolvedHideOnOpen: boolean | undefined;
+      let resolvedHideReason: OfflineHideReason | null | undefined;
+      if (isUnhidden) {
+        resolvedHideOnOpen =
+          current.hide_on_open !== undefined ? false : undefined;
+        resolvedHideReason =
+          current.hide_reason !== undefined ? null : undefined;
+      } else if (isThumbsDown || isRejected) {
+        resolvedHideOnOpen = false;
+        resolvedHideReason = 'rejected';
+      } else if (type === 'open') {
+        resolvedHideOnOpen = true;
+        resolvedHideReason = 'hide_on_open';
+      } else if (type === 'hide') {
+        resolvedHideOnOpen = false;
+        resolvedHideReason = 'manual_hide';
+      } else if (
+        isValidOfflineHideReason(current.hide_reason) &&
+        current.hide_reason !== 'rejected'
+      ) {
+        resolvedHideOnOpen = current.hide_on_open ?? undefined;
+        resolvedHideReason = current.hide_reason;
+      } else if (
+        isValidOfflineHideReason(current.preBoostState?.hide_reason) &&
+        current.preBoostState.hide_reason !== 'rejected'
+      ) {
+        resolvedHideOnOpen = Boolean(current.preBoostState.hide_on_open);
+        resolvedHideReason = current.preBoostState.hide_reason;
+      } else if (current.hide_on_open === true) {
+        resolvedHideOnOpen = true;
+        resolvedHideReason = 'hide_on_open';
+      } else {
+        resolvedHideOnOpen = false;
+        resolvedHideReason = 'manual_hide';
+      }
+
+      const serverReconciled: OfflineArticle = {
+        ...current,
+        read: Boolean(after.read),
+        ...(after.read
+          ? {
+              read_at:
+                typeof after.readAt === 'number'
+                  ? after.readAt
+                  : (current.read_at ?? null),
+            }
+          : current.read_at !== undefined || after.readAt !== undefined
+            ? { read_at: null }
+            : {}),
+        saved: Boolean(after.saved),
+        ...(after.saved
+          ? typeof after.savedAt === 'number'
+            ? { saved_at: after.savedAt }
+            : {}
+          : current.saved_at !== undefined || after.savedAt !== undefined
+            ? { saved_at: null }
+            : {}),
+        hidden: isHidden,
+        thumbs_up: Boolean(after.thumbsUp),
+        ...(typeof after.boosted === 'boolean'
+          ? { boosted: after.boosted }
+          : {}),
+        thumbs_down: isThumbsDown,
+        ...(current.rejected !== undefined ||
+        after.rejected !== undefined ||
+        isThumbsDown
+          ? { rejected: isRejected }
+          : {}),
+        ...(resolvedHideOnOpen !== undefined
+          ? { hide_on_open: resolvedHideOnOpen }
+          : {}),
+        ...(resolvedHideReason !== undefined
+          ? { hide_reason: resolvedHideReason }
+          : {}),
+      };
+
+      const withLocalIntent = applyPendingIntentFromIndex(
+        serverReconciled,
+        activeByArticleId,
+        defaultHideOnOpen,
+      );
+      const shouldSetHistoryCached =
+        withLocalIntent.history_cached !== undefined ||
+        Boolean(withLocalIntent.read);
+      const updated = makeCachedArticle(
+        scope,
+        {
+          ...withLocalIntent,
+          ...(shouldSetHistoryCached
+            ? {
+                history_cached:
+                  !withLocalIntent.saved &&
+                  matchesOfflineVisibility(withLocalIntent, 'history'),
+              }
+            : {}),
+          ...(!withLocalIntent.saved || (type === 'save' && after.saved)
+            ? { local_only: false }
+            : {}),
+          ...(!withLocalIntent.saved &&
+          current.syncedServerStateAt !== undefined
+            ? { syncedServerStateAt: null }
+            : {}),
+          preBoostState: hasPendingBoost
+            ? (current.preBoostState ?? capturePreBoostState(serverReconciled))
+            : null,
+        },
+        original,
+      );
+      if (updated === original) {
+        changed.delete(articleId);
+      } else {
+        changed.set(articleId, updated);
+      }
+    }
+
+    if (changed.size === 0 || generation !== clearGeneration) return;
+    await putRecords('articles', [...changed.values()]);
+    notifyOfflineArticlesChanged();
+  });
+}
+
 export async function applyMutationsToCachedArticles(
   userScope: string,
   mutations: ReadonlyArray<{
@@ -5859,6 +6198,7 @@ export async function applyMutationsToCachedArticles(
     type: OfflineMutationType;
     hideOnOpen?: boolean;
     fallbackArticle?: OfflineArticle;
+    restorePreBoost?: boolean;
   }>,
   expectedGeneration = clearGeneration,
 ): Promise<void> {
@@ -5903,30 +6243,53 @@ export async function applyMutationsToCachedArticles(
     if (generation !== clearGeneration) return;
     const byId = new Map(articles.map((item) => [item.id, item]));
     const changed = new Map<string, CachedArticle>();
-    for (const { articleId, type, hideOnOpen, fallbackArticle } of mutations) {
+    for (const {
+      articleId,
+      type,
+      hideOnOpen,
+      fallbackArticle,
+      restorePreBoost,
+    } of mutations) {
       if (type === 'unsave') {
         clearSettledOnlineSave(scope, articleId);
       }
       const original = byId.get(articleId);
       const current = changed.get(articleId) ?? original;
       const base = current
-        ? fallbackArticle?.hide_reason !== undefined
+        ? fallbackArticle?.hide_reason !== undefined &&
+          (fallbackArticle.hide_reason !== null || !current.hidden)
           ? { ...current, hide_reason: fallbackArticle.hide_reason }
           : current
         : fallbackArticle;
       if (!base) continue;
       const effectiveHideOnOpen = hideOnOpen ?? defaultHideOnOpen;
-      const applied = applyMutationToArticle(
+      const nextPreBoostState =
+        type === 'boost'
+          ? (current?.preBoostState ?? capturePreBoostState(base))
+          : type === 'unthumbs_up' ||
+              type === 'thumbs_up' ||
+              type === 'thumbs_down' ||
+              type === 'hide' ||
+              type === 'unhide' ||
+              type === 'restore'
+            ? null
+            : (current?.preBoostState ?? null);
+      const rawApplied = applyMutationToArticle(
         base,
         type,
         effectiveHideOnOpen !== undefined
           ? { hideOnOpen: effectiveHideOnOpen }
           : undefined,
       );
+      const applied =
+        type === 'unthumbs_up' && restorePreBoost && current?.preBoostState
+          ? restorePreBoostVisibility(rawApplied, current.preBoostState)
+          : rawApplied;
       const updated = makeCachedArticle(
         scope,
         {
           ...applied,
+          preBoostState: nextPreBoostState,
           ...(type === 'unsave'
             ? {
                 local_only: false,
@@ -5956,7 +6319,11 @@ export async function applyMutationToCachedArticle(
   type: OfflineMutationType,
   optionsOrFallbackOrGeneration?:
     | number
-    | { hideOnOpen?: boolean; fallbackArticle?: OfflineArticle }
+    | {
+        hideOnOpen?: boolean;
+        fallbackArticle?: OfflineArticle;
+        restorePreBoost?: boolean;
+      }
     | OfflineArticle,
   expectedGeneration = clearGeneration,
 ): Promise<void> {
@@ -5971,9 +6338,13 @@ export async function applyMutationToCachedArticle(
   const isOptionsBag =
     optionsOrFallback !== undefined &&
     ('hideOnOpen' in optionsOrFallback ||
-      'fallbackArticle' in optionsOrFallback) &&
+      'fallbackArticle' in optionsOrFallback ||
+      'restorePreBoost' in optionsOrFallback) &&
     !('id' in optionsOrFallback && 'url' in optionsOrFallback);
   const hideOnOpen = isOptionsBag ? optionsOrFallback.hideOnOpen : undefined;
+  const restorePreBoost = isOptionsBag
+    ? optionsOrFallback.restorePreBoost
+    : undefined;
   const fallbackArticle = isOptionsBag
     ? optionsOrFallback.fallbackArticle
     : (optionsOrFallback as OfflineArticle | undefined);
@@ -5985,6 +6356,7 @@ export async function applyMutationToCachedArticle(
         type,
         hideOnOpen,
         fallbackArticle,
+        restorePreBoost,
       },
     ],
     expectedGeneration,

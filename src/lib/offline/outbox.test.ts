@@ -2761,4 +2761,304 @@ describe('offline mutation outbox', () => {
       testDb.cleanup();
     }
   });
+
+  it('restores pre-boost visibility across repeated offline boosts on unthumbs_up cancellation and clears baseline after boost syncs', async () => {
+    await cacheArticles('test-user', [
+      {
+        id: 'cached-rejected',
+        feed_id: 'feed-1',
+        url: 'https://example.com/cached-rejected',
+        title: 'Cached Rejected Story',
+        hidden: true,
+        hide_on_open: false,
+        hide_reason: 'rejected',
+        thumbs_up: false,
+        boosted: false,
+        thumbs_down: true,
+        rejected: true,
+      },
+      {
+        id: 'cached-liked-hidden',
+        feed_id: 'feed-1',
+        url: 'https://example.com/cached-liked-hidden',
+        title: 'Previously Liked Auto-Hidden Story',
+        hidden: true,
+        hide_on_open: false,
+        hide_reason: 'preference_model',
+        thumbs_up: true,
+        boosted: false,
+        thumbs_down: false,
+        rejected: false,
+      },
+    ]);
+
+    // 1. Repeated offline boost calls preserve initial pre-boost baseline before unthumbs_up cancellation
+    await enqueueOfflineMutation('test-user', {
+      articleId: 'cached-rejected',
+      type: 'boost',
+      queuedAt: 1_000,
+    });
+    await enqueueOfflineMutation('test-user', {
+      articleId: 'cached-rejected',
+      type: 'boost',
+      queuedAt: 1_050,
+    });
+
+    // Uncached model-hidden item boosted offline via articleSnapshot
+    await enqueueOfflineMutation('test-user', {
+      articleId: 'uncached-model-hidden',
+      type: 'boost',
+      queuedAt: 1_100,
+      articleSnapshot: {
+        id: 'uncached-model-hidden',
+        feed_id: 'feed-1',
+        url: 'https://example.com/uncached-model-hidden',
+        title: 'Uncached Model Hidden Story',
+        hidden: true,
+        hide_on_open: false,
+        hide_reason: 'preference_model',
+        thumbs_up: false,
+        boosted: false,
+        thumbs_down: false,
+        rejected: false,
+      },
+    });
+
+    expect(
+      (await getCachedArticles('test-user', { visibleOnly: true }))
+        .map((item) => item.id)
+        .sort(),
+    ).toEqual(['cached-rejected', 'uncached-model-hidden']);
+
+    // Cancel both queued boosts offline via unthumbs_up
+    await enqueueOfflineMutation('test-user', {
+      articleId: 'cached-rejected',
+      type: 'unthumbs_up',
+      queuedAt: 1_200,
+    });
+    await enqueueOfflineMutation('test-user', {
+      articleId: 'uncached-model-hidden',
+      type: 'unthumbs_up',
+      queuedAt: 1_250,
+    });
+
+    // Unliking a previously liked auto-hidden item without a queued boost clears thumbs_up while keeping hidden=true
+    await enqueueOfflineMutation('test-user', {
+      articleId: 'cached-liked-hidden',
+      type: 'unthumbs_up',
+      queuedAt: 1_300,
+    });
+
+    expect(await getCachedArticles('test-user', { visibleOnly: true })).toEqual(
+      [],
+    );
+
+    const afterCancel = await getCachedArticles('test-user');
+    const cancelledRejected = afterCancel.find(
+      (item) => item.id === 'cached-rejected',
+    );
+    const cancelledModelHidden = afterCancel.find(
+      (item) => item.id === 'uncached-model-hidden',
+    );
+    const unlikedAutoHidden = afterCancel.find(
+      (item) => item.id === 'cached-liked-hidden',
+    );
+
+    expect(cancelledRejected).toMatchObject({
+      hidden: true,
+      hide_on_open: false,
+      hide_reason: 'rejected',
+      thumbs_up: false,
+      boosted: false,
+      thumbs_down: true,
+      rejected: true,
+    });
+    expect(cancelledRejected?.preBoostState).toBeUndefined();
+
+    expect(cancelledModelHidden).toMatchObject({
+      hidden: true,
+      hide_on_open: false,
+      hide_reason: 'preference_model',
+      thumbs_up: false,
+      boosted: false,
+      thumbs_down: false,
+      rejected: false,
+    });
+    expect(cancelledModelHidden?.preBoostState).toBeUndefined();
+
+    expect(unlikedAutoHidden).toMatchObject({
+      hidden: true,
+      hide_reason: 'preference_model',
+      thumbs_up: false,
+      boosted: false,
+    });
+
+    // 2. Once an offline boost syncs, preBoostState is cleared so a subsequent offline unthumbs_up keeps hidden=false
+    await enqueueOfflineMutation('test-user', {
+      articleId: 'uncached-model-hidden',
+      type: 'boost',
+      queuedAt: 2_000,
+    });
+
+    await replayOfflineMutations('test-user', {
+      now: 2_500,
+      fetchImpl: async (_input, init) => {
+        const body = JSON.parse(String(init?.body)) as {
+          articleId: string;
+          type: string;
+        };
+        if (
+          body.articleId === 'uncached-model-hidden' &&
+          body.type === 'boost'
+        ) {
+          return Response.json({
+            success: true,
+            changes: [
+              {
+                articleId: body.articleId,
+                changed: true,
+                after: {
+                  read: false,
+                  saved: false,
+                  hidden: false,
+                  thumbsUp: true,
+                  boosted: true,
+                  thumbsDown: false,
+                  rejected: false,
+                },
+              },
+            ],
+          });
+        }
+        return Response.json({
+          success: true,
+          changes: [
+            {
+              articleId: body.articleId,
+              changed: true,
+              after: {
+                read: false,
+                saved: false,
+                hidden: true,
+                thumbsUp: false,
+                boosted: false,
+                thumbsDown: body.articleId === 'cached-rejected',
+                rejected: body.articleId === 'cached-rejected',
+              },
+            },
+          ],
+        });
+      },
+    });
+
+    const syncedBoostItem = (await getCachedArticles('test-user')).find(
+      (item) => item.id === 'uncached-model-hidden',
+    );
+    expect(syncedBoostItem).toMatchObject({
+      hidden: false,
+      thumbs_up: true,
+      boosted: true,
+    });
+    expect(syncedBoostItem?.preBoostState).toBeUndefined();
+
+    // Subsequent offline unthumbs_up on the synced item keeps hidden=false
+    await enqueueOfflineMutation('test-user', {
+      articleId: 'uncached-model-hidden',
+      type: 'unthumbs_up',
+      queuedAt: 3_000,
+    });
+    expect(
+      (await getCachedArticles('test-user')).find(
+        (item) => item.id === 'uncached-model-hidden',
+      ),
+    ).toMatchObject({
+      hidden: false,
+      thumbs_up: false,
+      boosted: false,
+    });
+  });
+
+  it('reconciles changes[0].after during replayScopedMutations so server-hidden crawled items are not retained as visible read articles', async () => {
+    const { refreshOfflineArticleBodies } = await import('./store');
+
+    await cacheArticles('test-user', [
+      {
+        id: 'crawled-server-hidden',
+        feed_id: 'feed-1',
+        feed_enabled: true,
+        url: 'https://example.com/crawled-server-hidden',
+        title: 'Crawled Story Hidden On Server',
+        content: '<p>Full crawled article body.</p>',
+        body_origin: 'crawled',
+        read: true,
+        read_at: 1_500,
+        saved: false,
+        hidden: false,
+        thumbs_up: true,
+        boosted: false,
+        thumbs_down: false,
+        rejected: false,
+      },
+    ]);
+
+    await enqueueOfflineMutation('test-user', {
+      articleId: 'crawled-server-hidden',
+      type: 'unthumbs_up',
+      queuedAt: 2_000,
+    });
+
+    const replayResult = await replayOfflineMutations('test-user', {
+      now: 2_100,
+      fetchImpl: async () =>
+        Response.json({
+          success: true,
+          changes: [
+            {
+              articleId: 'crawled-server-hidden',
+              changed: true,
+              after: {
+                read: true,
+                readAt: 1_500,
+                saved: false,
+                savedAt: null,
+                hidden: true,
+                thumbsUp: false,
+                boosted: false,
+                thumbsDown: true,
+                rejected: true,
+              },
+            },
+          ],
+        }),
+    });
+
+    expect(replayResult).toMatchObject({
+      state: 'idle',
+      synced: 1,
+      remaining: 0,
+    });
+
+    const reconciledCached = (await getCachedArticles('test-user')).find(
+      (item) => item.id === 'crawled-server-hidden',
+    );
+    expect(reconciledCached).toMatchObject({
+      hidden: true,
+      hide_reason: 'rejected',
+      thumbs_up: false,
+      thumbs_down: true,
+      rejected: true,
+    });
+
+    // Snapshot refresh omits the hidden/rejected crawled article and must evict it rather than retaining it as a visible read crawled item
+    await refreshOfflineArticleBodies('test-user', async () =>
+      Response.json({
+        articles: [],
+        savedArticles: [],
+        historyArticles: [],
+        recoveryArticles: [],
+      }),
+    );
+
+    expect(await getCachedArticles('test-user')).toEqual([]);
+  });
 });

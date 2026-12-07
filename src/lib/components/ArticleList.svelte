@@ -1386,6 +1386,7 @@
       savedOnly ||
       isHistoryView ||
       keepHiddenCards ||
+      isBoostReview ||
       isSyntheticFallback ||
       articles.length === 0
     )
@@ -1440,7 +1441,9 @@
     const type: InteractionType =
       requestedType === 'save' && (savedOnly || previousArticle?.saved)
         ? 'unsave'
-        : requestedType === 'thumbs_up' && previousArticle?.thumbs_up
+        : (requestedType === 'thumbs_up' && previousArticle?.thumbs_up) ||
+            (requestedType === 'boost' &&
+              (previousArticle?.thumbs_up || previousArticle?.boosted))
           ? 'unthumbs_up'
           : requestedType === 'hide' && available?.canRestore
             ? isCardRejected
@@ -1533,12 +1536,16 @@
           type === 'unhide')
           ? toOfflineArticle(nextArticle)
           : undefined;
+      const previousSnapshot = previousArticle
+        ? toOfflineArticle(previousArticle)
+        : undefined;
       const result = await executeArticleTriage({
         articleId,
         action: type,
         scope: offlineScope(),
         visibleArticleIds,
         cacheSnapshot,
+        previousSnapshot,
         onUndo: previousArticle
           ? async () => {
               void cacheArticles(offlineScope(), [
@@ -4298,7 +4305,8 @@
               >
                 <button
                   type="button"
-                  class="inline-flex items-center gap-2 rounded-sm border px-4 py-2 text-sm font-semibold text-white transition hover:border-primary-400/60 hover:bg-primary-500/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400/60 {article.thumbs_up
+                  class="inline-flex items-center gap-2 rounded-sm border px-4 py-2 text-sm font-semibold text-white transition hover:border-primary-400/60 hover:bg-primary-500/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400/60 {article.thumbs_up ||
+                  article.boosted
                     ? 'border-primary-500/40 bg-primary-500/20 shadow-[0_0_0_1px_rgba(59,130,246,0.2)]'
                     : 'border-primary-500/20 bg-primary-500/10'}"
                   disabled={isPending}
@@ -4316,7 +4324,9 @@
                     width="13"
                     height="13"
                     viewBox="0 0 24 24"
-                    fill={article.thumbs_up ? 'currentColor' : 'none'}
+                    fill={article.thumbs_up || article.boosted
+                      ? 'currentColor'
+                      : 'none'}
                     stroke="currentColor"
                     stroke-width="2"
                     aria-hidden="true"

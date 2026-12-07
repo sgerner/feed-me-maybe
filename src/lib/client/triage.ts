@@ -513,6 +513,7 @@ export async function executeArticleTriage(options: {
   scope: string;
   visibleArticleIds?: string[];
   cacheSnapshot?: OfflineArticle;
+  previousSnapshot?: OfflineArticle;
   onUndo?: () => void | Promise<void>;
   silent?: boolean;
 }): Promise<{
@@ -527,6 +528,7 @@ export async function executeArticleTriage(options: {
     scope,
     visibleArticleIds,
     cacheSnapshot,
+    previousSnapshot,
     onUndo,
     silent = false,
   } = options;
@@ -536,8 +538,15 @@ export async function executeArticleTriage(options: {
     (action === 'thumbs_down' || action === 'thumbs_up' || action === 'boost');
 
   const snapshotPersistedViaCacheArticles =
-    Boolean(cacheSnapshot) &&
-    (action === 'save' || action === 'thumbs_up' || action === 'boost');
+    Boolean(cacheSnapshot) && (action === 'save' || action === 'thumbs_up');
+  const offlineFallbackSnapshot =
+    action === 'boost'
+      ? previousSnapshot
+      : action === 'unthumbs_up'
+        ? (previousSnapshot ?? cacheSnapshot)
+        : cacheSnapshot && !snapshotPersistedViaCacheArticles
+          ? cacheSnapshot
+          : undefined;
 
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     if (cacheSnapshot && snapshotPersistedViaCacheArticles) {
@@ -546,8 +555,8 @@ export async function executeArticleTriage(options: {
     await enqueueOfflineMutation(scope, {
       articleId,
       type: offlineType,
-      ...(cacheSnapshot && !snapshotPersistedViaCacheArticles
-        ? { articleSnapshot: cacheSnapshot }
+      ...(offlineFallbackSnapshot
+        ? { articleSnapshot: offlineFallbackSnapshot }
         : {}),
       ...(sendVisibility ? { visibleArticleIds } : {}),
     });
@@ -634,8 +643,8 @@ export async function executeArticleTriage(options: {
       articleId,
       type: offlineType,
       blockedStatus: 401,
-      ...(cacheSnapshot && !snapshotPersistedViaCacheArticles
-        ? { articleSnapshot: cacheSnapshot }
+      ...(offlineFallbackSnapshot
+        ? { articleSnapshot: offlineFallbackSnapshot }
         : {}),
       ...(sendVisibility ? { visibleArticleIds } : {}),
     });

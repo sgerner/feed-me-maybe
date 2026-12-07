@@ -4592,6 +4592,7 @@
             scope: offlineScope(),
             visibleArticleIds,
             cacheSnapshot: optimisticSnapshot,
+            previousSnapshot,
             onUndo: async () => {
               if (article.id === targetArticleId) {
                 liked = prevLiked;
