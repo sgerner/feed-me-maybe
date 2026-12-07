@@ -94,6 +94,7 @@ import {
   cacheHistoryArticles,
   cacheOfflineSnapshot,
   clearOfflinePrivateData,
+  clearOnlineSaves,
   enqueueOfflineMutation,
   getCachedHistoryArticles,
 } from '#lib/offline/index.ts';
@@ -206,6 +207,8 @@ describe('/history +page.svelte pagination, offline shelf fallback, sign-out cle
       await unmount(mounted);
       mounted = null;
     }
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    clearOnlineSaves();
     for (const toast of [...getToasts()]) {
       removeToast(toast.id);
     }

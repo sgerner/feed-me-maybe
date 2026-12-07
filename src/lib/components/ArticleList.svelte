@@ -1514,12 +1514,13 @@
       if (
         !inPlaceFocusGuard?.hadFocus ||
         removedOptimistically ||
+        liveUpdatesDisposed ||
         typeof document === 'undefined'
       ) {
         return;
       }
       await tick();
-      if (typeof document === 'undefined') return;
+      if (liveUpdatesDisposed || typeof document === 'undefined') return;
       if (
         onlyIfLost &&
         !isBodyOrMissingFocus(document.activeElement, document)
@@ -1579,7 +1580,7 @@
         skipEffectFocusCapture = false;
       }
       if (inPlaceFocusGuard?.hadFocus) {
-        await restoreInPlaceFocus();
+        void restoreInPlaceFocus();
       }
     }
 
@@ -1723,7 +1724,6 @@
             articles = articles.map((item: Article) =>
               item.id === articleId ? reconciledArticle : item,
             );
-            await restoreInPlaceFocus(true);
           }
         }
         if (
@@ -1752,6 +1752,9 @@
                 : {}),
             },
           ]).catch(() => undefined);
+        }
+        if (!removedOptimistically && reconciledArticle) {
+          void restoreInPlaceFocus(true);
         }
       }
     } catch (err) {
