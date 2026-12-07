@@ -10,7 +10,6 @@ import {
   isObjectRecord,
   readNonOkProviderHttpError,
 } from './provider-error';
-import { redactSecrets } from './redact';
 import fs from 'node:fs';
 import { buildRankingPreferenceInput } from '#lib/server/ai/preference-input.ts';
 import { getDb } from '#lib/server/db/index.ts';
