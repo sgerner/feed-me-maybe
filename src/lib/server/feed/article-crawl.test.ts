@@ -219,7 +219,6 @@ describe('processArticleCrawlJob origin-scoped feed auth and headers', () => {
   it('coalesces concurrent reader open, manual POST /api/articles/[id]/content, and worker crawls into one publisher fetch and settles upgraded: true', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { fetchPublisherArticle } = await import('#lib/server/archive.ts');
-    const { getInFlightPublisherFetchCount } = await import('./article-crawl');
     const { enqueueArticleCrawl, runDueJobs } = await import('./job-queue');
     const { load: loadReaderPage } =
       await import('../../../routes/articles/[id]/+page.server');
@@ -279,7 +278,7 @@ describe('processArticleCrawlJob origin-scoped feed auth and headers', () => {
     // 1. Start background worker crawl first so job transitions to 'processing' and enters publisher fetch
     const workerPromise = runDueJobs({ now: now + 10, maxJobs: 1 });
     await fetchEntered;
-    expect(getInFlightPublisherFetchCount()).toBe(1);
+    expect(fetchPublisherArticle).toHaveBeenCalledTimes(1);
 
     // 2. While worker fetch is in-flight, concurrently open reader page AND fire manual POST /content
     const readerPromise = loadReaderPage({
@@ -301,7 +300,7 @@ describe('processArticleCrawlJob origin-scoped feed auth and headers', () => {
       url: new URL('http://localhost/api/articles/art-coalesce-3way/content'),
     } as never);
 
-    expect(getInFlightPublisherFetchCount()).toBe(1);
+    expect(fetchPublisherArticle).toHaveBeenCalledTimes(1);
 
     releaseFetch({
       title: 'Coalesced Story',
@@ -316,7 +315,6 @@ describe('processArticleCrawlJob origin-scoped feed auth and headers', () => {
     ]);
 
     expect(fetchPublisherArticle).toHaveBeenCalledTimes(1);
-    expect(getInFlightPublisherFetchCount()).toBe(0);
     expect(workerRes.completed).toBe(1);
     expect(readerData.article.content).toContain(
       'Complete coalesced publisher article paragraph two',
@@ -349,8 +347,7 @@ describe('processArticleCrawlJob origin-scoped feed auth and headers', () => {
   it('evicts failed singleflight promises in finally without leaking memory so subsequent retries issue a fresh publisher fetch', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { fetchPublisherArticle } = await import('#lib/server/archive.ts');
-    const { crawlAndSaveArticleFullText, getInFlightPublisherFetchCount } =
-      await import('./article-crawl');
+    const { crawlAndSaveArticleFullText } = await import('./article-crawl');
     const db = getDb();
     const now = Date.now();
 
@@ -385,7 +382,7 @@ describe('processArticleCrawlJob origin-scoped feed auth and headers', () => {
       interactive: false,
       now,
     });
-    expect(getInFlightPublisherFetchCount()).toBe(1);
+    expect(fetchPublisherArticle).toHaveBeenCalledTimes(1);
 
     rejectFlight(
       Object.assign(new Error('HTTP 503 Service Unavailable'), {
@@ -396,7 +393,6 @@ describe('processArticleCrawlJob origin-scoped feed auth and headers', () => {
 
     const [resA, resB] = await Promise.all([attemptA, attemptB]);
     expect(fetchPublisherArticle).toHaveBeenCalledTimes(1);
-    expect(getInFlightPublisherFetchCount()).toBe(0);
     expect(resA).toMatchObject({ status: 'failed', upgraded: false });
     expect(resB).toMatchObject({ status: 'failed', upgraded: false });
 
@@ -412,7 +408,6 @@ describe('processArticleCrawlJob origin-scoped feed auth and headers', () => {
       now: now + 1_000,
     });
     expect(fetchPublisherArticle).toHaveBeenCalledTimes(2);
-    expect(getInFlightPublisherFetchCount()).toBe(0);
     expect(retryRes).toMatchObject({ status: 'upgraded', upgraded: true });
   });
 

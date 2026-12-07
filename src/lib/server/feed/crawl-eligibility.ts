@@ -37,7 +37,7 @@ function parseJsonRecord(
   }
 }
 
-export function hasCrawlPayloadFlag(value: unknown): boolean {
+function hasCrawlPayloadFlag(value: unknown): boolean {
   return value === true || value === 1;
 }
 
@@ -188,7 +188,7 @@ export function sqlIsLatestArticleCrawlJob(
  * on enabled `fetch_full_text = 0` feeds only when the job payload sets
  * `forceOverwrite`, `force`, or `interactive`.
  */
-export function sqlFeedAllowsCrawlJob(feedAlias = 'f', jobAlias = 'j'): string {
+function sqlFeedAllowsCrawlJob(feedAlias = 'f', jobAlias = 'j'): string {
   return `(
     COALESCE(${feedAlias}.enabled, 0) = 1
     AND (
@@ -212,7 +212,7 @@ export function sqlFeedAllowsCrawlJob(feedAlias = 'f', jobAlias = 'j'): string {
  * while excluding cleared, rejected, thumbs-down, manually hidden, bare
  * `hidden = 1`, and `preference_model` auto-hidden articles.
  */
-export function sqlArticleCrawlVisibilityEligible(articleAlias = 'a'): string {
+function sqlArticleCrawlVisibilityEligible(articleAlias = 'a'): string {
   return `(
     ${articleAlias}.cleared_at IS NULL
     AND COALESCE(${articleAlias}.rejected, 0) = 0
@@ -250,7 +250,7 @@ function sqlHasRichMediaArticleTag(contentExpr: string): string {
  * articles that already hold non-empty `full` or `crawled` content unless the
  * crawl payload explicitly sets `force`.
  */
-export function sqlSavedArticleAllowsCrawlJob(
+function sqlSavedArticleAllowsCrawlJob(
   articleAlias = 'a',
   jobAlias = 'j',
 ): string {
@@ -300,7 +300,7 @@ export function sqlSavedArticleAllowsCrawlJob(
  * Excludes `ssrfBlocked` crawl results unconditionally and optionally excludes
  * permanent HTTP failures (`permanent = true` or `retryable = false`).
  */
-export function sqlCrawlResultAllowsRetry(
+function sqlCrawlResultAllowsRetry(
   jobAlias = 'j',
   options: { includePermanent?: boolean } = {},
 ): string {
