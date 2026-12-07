@@ -5,6 +5,8 @@ import { describe, expect, it } from 'vitest';
 const REPO_ROOT = path.resolve(import.meta.dirname, '../../..');
 const CI_WORKFLOW_PATH = path.join(REPO_ROOT, '.github/workflows/ci.yml');
 
+type WorkflowPermissions = string | Record<string, string>;
+
 type WorkflowStep = {
   uses?: string;
   run?: string;
@@ -16,15 +18,20 @@ type WorkflowStep = {
 
 type WorkflowJob = {
   runsOn?: string;
+  uses?: string;
+  permissions?: WorkflowPermissions;
   env: Record<string, string>;
   steps: WorkflowStep[];
 };
 
 type ParsedWorkflow = {
-  permissions: Record<string, string>;
+  permissions?: WorkflowPermissions;
   concurrency: Record<string, string>;
   jobs: Record<string, WorkflowJob>;
 };
+
+const PINNED_ACTION_SHA_RE = /^[^@\s]+@[0-9a-f]{40}$/;
+const CHECKOUT_ACTION_RE = /^actions\/checkout(?:@|$)/i;
 
 function stripYamlComment(line: string): string {
   let inSingle = false;
@@ -40,19 +47,21 @@ function stripYamlComment(line: string): string {
       inSingle = !inSingle;
       continue;
     }
-    if (ch === '"' && !inSingle) {
-      if (inDouble && line[i - 1] === '\\') {
+    if (inDouble) {
+      if (ch === '\\') {
+        i += 1;
         continue;
       }
-      inDouble = !inDouble;
+      if (ch === '"') {
+        inDouble = false;
+      }
       continue;
     }
-    if (
-      ch === '#' &&
-      !inSingle &&
-      !inDouble &&
-      (i === 0 || /\s/.test(line[i - 1]))
-    ) {
+    if (ch === '"') {
+      inDouble = true;
+      continue;
+    }
+    if (ch === '#' && !inSingle && (i === 0 || /\s/.test(line[i - 1]))) {
       return line.slice(0, i).trimEnd();
     }
   }
@@ -84,19 +93,195 @@ function splitKeyValue(text: string): { key: string; rawValue: string } | null {
   return { key, rawValue };
 }
 
+function splitFlowEntries(inner: string): string[] {
+  const trimmed = inner.trim();
+  if (!trimmed) {
+    return [];
+  }
+
+  const entries: string[] = [];
+  let current = '';
+  let inSingle = false;
+  let inDouble = false;
+  let depth = 0;
+
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i];
+    if (ch === "'" && !inDouble) {
+      current += ch;
+      if (inSingle && trimmed[i + 1] === "'") {
+        current += trimmed[i + 1];
+        i += 1;
+        continue;
+      }
+      inSingle = !inSingle;
+      continue;
+    }
+    if (inDouble) {
+      current += ch;
+      if (ch === '\\' && i + 1 < trimmed.length) {
+        current += trimmed[i + 1];
+        i += 1;
+        continue;
+      }
+      if (ch === '"') {
+        inDouble = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      current += ch;
+      continue;
+    }
+    if (!inSingle) {
+      if (ch === '{' || ch === '[') {
+        depth += 1;
+      } else if (ch === '}' || ch === ']') {
+        depth = Math.max(0, depth - 1);
+      } else if (ch === ',' && depth === 0) {
+        if (current.trim()) {
+          entries.push(current.trim());
+        }
+        current = '';
+        continue;
+      }
+    }
+    current += ch;
+  }
+
+  if (current.trim()) {
+    entries.push(current.trim());
+  }
+  return entries;
+}
+
+function parseInlineFlowMap(
+  rawValue: string,
+): Record<string, { raw: string; value: string }> | null {
+  const trimmed = rawValue.trim();
+  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) {
+    return null;
+  }
+
+  const result: Record<string, { raw: string; value: string }> = {};
+  for (const entry of splitFlowEntries(trimmed.slice(1, -1))) {
+    const kv = splitKeyValue(entry);
+    if (!kv) {
+      throw new Error(`Invalid YAML flow-map entry: ${entry}`);
+    }
+    const key = unquoteYamlScalar(kv.key);
+    result[key] = {
+      raw: kv.rawValue,
+      value: unquoteYamlScalar(kv.rawValue),
+    };
+  }
+  return result;
+}
+
+function parseInlinePermissions(rawValue: string): WorkflowPermissions {
+  const flowMap = parseInlineFlowMap(rawValue);
+  if (flowMap !== null) {
+    const mapped: Record<string, string> = {};
+    for (const [key, entry] of Object.entries(flowMap)) {
+      mapped[key] = entry.value;
+    }
+    return mapped;
+  }
+  return unquoteYamlScalar(rawValue);
+}
+
+function applyPermissionsBlockLine(
+  current: WorkflowPermissions | undefined,
+  state: { entryIndent: number | null; parentKey: string | null },
+  indent: number,
+  kv: { key: string; rawValue: string },
+): Record<string, string> {
+  const map: Record<string, string> =
+    typeof current === 'object' && current !== null ? current : {};
+  const key = unquoteYamlScalar(kv.key);
+  const value = unquoteYamlScalar(kv.rawValue);
+
+  if (state.entryIndent === null || indent <= state.entryIndent) {
+    state.entryIndent = indent;
+    state.parentKey = key;
+    map[key] = value;
+  } else {
+    const prefix = state.parentKey ? `${state.parentKey}.` : '';
+    map[`${prefix}${key}`] = value;
+  }
+  return map;
+}
+
+function applyStepProperty(
+  step: WorkflowStep,
+  kv: { key: string; rawValue: string },
+): 'env' | 'with' | null {
+  const key = unquoteYamlScalar(kv.key);
+  if (key === 'uses') {
+    step.uses = unquoteYamlScalar(kv.rawValue);
+    return null;
+  }
+  if (key === 'run') {
+    step.run = unquoteYamlScalar(kv.rawValue);
+    return null;
+  }
+  if (key === 'env') {
+    if (kv.rawValue === '') {
+      return 'env';
+    }
+    const flowMap = parseInlineFlowMap(kv.rawValue);
+    if (flowMap !== null) {
+      for (const [entryKey, entry] of Object.entries(flowMap)) {
+        step.rawEnv[entryKey] = entry.raw;
+        step.env[entryKey] = entry.value;
+      }
+    }
+    return null;
+  }
+  if (key === 'with') {
+    if (kv.rawValue === '') {
+      return 'with';
+    }
+    const flowMap = parseInlineFlowMap(kv.rawValue);
+    if (flowMap !== null) {
+      for (const [entryKey, entry] of Object.entries(flowMap)) {
+        step.rawWith[entryKey] = entry.raw;
+        step.with[entryKey] = entry.value;
+      }
+    }
+    return null;
+  }
+  return null;
+}
+
 function parseCiWorkflow(contents: string): ParsedWorkflow {
   const workflow: ParsedWorkflow = {
-    permissions: {},
     concurrency: {},
     jobs: {},
   };
 
   let topSection: string | null = null;
+  const topPermissionsState: {
+    entryIndent: number | null;
+    parentKey: string | null;
+  } = {
+    entryIndent: null,
+    parentKey: null,
+  };
   let currentJobName: string | null = null;
   let jobIndent: number | null = null;
-  let jobSection: 'env' | 'steps' | 'other' | null = null;
+  let jobSection: 'permissions' | 'env' | 'steps' | 'other' | null = null;
   let jobSectionIndent: number | null = null;
+  const jobPermissionsState: {
+    entryIndent: number | null;
+    parentKey: string | null;
+  } = {
+    entryIndent: null,
+    parentKey: null,
+  };
   let currentStep: WorkflowStep | null = null;
+  let stepItemIndent: number | null = null;
   let stepPropIndent: number | null = null;
   let stepSubMap: 'env' | 'with' | null = null;
 
@@ -111,12 +296,25 @@ function parseCiWorkflow(contents: string): ParsedWorkflow {
 
     if (indent === 0) {
       const kv = splitKeyValue(trimmed);
-      topSection = kv ? kv.key : null;
+      topSection = kv ? unquoteYamlScalar(kv.key) : null;
+      topPermissionsState.entryIndent = null;
+      topPermissionsState.parentKey = null;
+      if (kv && topSection === 'permissions') {
+        if (kv.rawValue === '') {
+          workflow.permissions = '';
+        } else {
+          workflow.permissions = parseInlinePermissions(kv.rawValue);
+          topSection = null;
+        }
+      }
       currentJobName = null;
       jobIndent = null;
       jobSection = null;
       jobSectionIndent = null;
+      jobPermissionsState.entryIndent = null;
+      jobPermissionsState.parentKey = null;
       currentStep = null;
+      stepItemIndent = null;
       stepPropIndent = null;
       stepSubMap = null;
       continue;
@@ -125,7 +323,12 @@ function parseCiWorkflow(contents: string): ParsedWorkflow {
     if (topSection === 'permissions') {
       const kv = splitKeyValue(trimmed);
       if (kv) {
-        workflow.permissions[kv.key] = unquoteYamlScalar(kv.rawValue);
+        workflow.permissions = applyPermissionsBlockLine(
+          workflow.permissions,
+          topPermissionsState,
+          indent,
+          kv,
+        );
       }
       continue;
     }
@@ -133,7 +336,9 @@ function parseCiWorkflow(contents: string): ParsedWorkflow {
     if (topSection === 'concurrency') {
       const kv = splitKeyValue(trimmed);
       if (kv) {
-        workflow.concurrency[kv.key] = unquoteYamlScalar(kv.rawValue);
+        workflow.concurrency[unquoteYamlScalar(kv.key)] = unquoteYamlScalar(
+          kv.rawValue,
+        );
       }
       continue;
     }
@@ -146,11 +351,14 @@ function parseCiWorkflow(contents: string): ParsedWorkflow {
       const kv = splitKeyValue(trimmed);
       if (kv && kv.rawValue === '') {
         jobIndent = indent;
-        currentJobName = kv.key;
+        currentJobName = unquoteYamlScalar(kv.key);
         workflow.jobs[currentJobName] = { env: {}, steps: [] };
         jobSection = null;
         jobSectionIndent = null;
+        jobPermissionsState.entryIndent = null;
+        jobPermissionsState.parentKey = null;
         currentStep = null;
+        stepItemIndent = null;
         stepPropIndent = null;
         stepSubMap = null;
       }
@@ -161,23 +369,49 @@ function parseCiWorkflow(contents: string): ParsedWorkflow {
       continue;
     }
     const job = workflow.jobs[currentJobName];
+    const isSequenceItem = trimmed === '-' || trimmed.startsWith('- ');
 
     if (
-      !trimmed.startsWith('- ') &&
+      !isSequenceItem &&
       (jobSectionIndent === null || indent <= jobSectionIndent)
     ) {
       const kv = splitKeyValue(trimmed);
       if (kv) {
+        const key = unquoteYamlScalar(kv.key);
         jobSectionIndent = indent;
+        jobPermissionsState.entryIndent = null;
+        jobPermissionsState.parentKey = null;
         currentStep = null;
+        stepItemIndent = null;
         stepPropIndent = null;
         stepSubMap = null;
-        if (kv.key === 'runs-on') {
+        if (key === 'runs-on') {
           job.runsOn = unquoteYamlScalar(kv.rawValue);
           jobSection = 'other';
-        } else if (kv.key === 'env' && kv.rawValue === '') {
-          jobSection = 'env';
-        } else if (kv.key === 'steps' && kv.rawValue === '') {
+        } else if (key === 'uses') {
+          job.uses = unquoteYamlScalar(kv.rawValue);
+          jobSection = 'other';
+        } else if (key === 'permissions') {
+          if (kv.rawValue === '') {
+            job.permissions = '';
+            jobSection = 'permissions';
+          } else {
+            job.permissions = parseInlinePermissions(kv.rawValue);
+            jobSection = 'other';
+          }
+        } else if (key === 'env') {
+          if (kv.rawValue === '') {
+            jobSection = 'env';
+          } else {
+            const flowMap = parseInlineFlowMap(kv.rawValue);
+            if (flowMap !== null) {
+              for (const [entryKey, entry] of Object.entries(flowMap)) {
+                job.env[entryKey] = entry.value;
+              }
+            }
+            jobSection = 'other';
+          }
+        } else if (key === 'steps' && kv.rawValue === '') {
           jobSection = 'steps';
         } else {
           jobSection = 'other';
@@ -186,16 +420,29 @@ function parseCiWorkflow(contents: string): ParsedWorkflow {
       continue;
     }
 
+    if (jobSection === 'permissions') {
+      const kv = splitKeyValue(trimmed);
+      if (kv) {
+        job.permissions = applyPermissionsBlockLine(
+          job.permissions,
+          jobPermissionsState,
+          indent,
+          kv,
+        );
+      }
+      continue;
+    }
+
     if (jobSection === 'env') {
       const kv = splitKeyValue(trimmed);
       if (kv) {
-        job.env[kv.key] = unquoteYamlScalar(kv.rawValue);
+        job.env[unquoteYamlScalar(kv.key)] = unquoteYamlScalar(kv.rawValue);
       }
       continue;
     }
 
     if (jobSection === 'steps') {
-      if (trimmed.startsWith('- ')) {
+      if (isSequenceItem) {
         const step: WorkflowStep = {
           env: {},
           rawEnv: {},
@@ -204,21 +451,35 @@ function parseCiWorkflow(contents: string): ParsedWorkflow {
         };
         job.steps.push(step);
         currentStep = step;
-        stepPropIndent = indent + 2;
+        stepItemIndent = indent;
         stepSubMap = null;
 
+        if (trimmed === '-') {
+          stepPropIndent = null;
+          continue;
+        }
+
+        stepPropIndent = indent + 2;
         const inlineKv = splitKeyValue(trimmed.slice(2));
         if (inlineKv) {
-          if (inlineKv.key === 'uses') {
-            step.uses = unquoteYamlScalar(inlineKv.rawValue);
-          } else if (inlineKv.key === 'run') {
-            step.run = unquoteYamlScalar(inlineKv.rawValue);
-          }
+          stepSubMap = applyStepProperty(step, inlineKv);
         }
         continue;
       }
 
-      if (!currentStep || stepPropIndent === null) {
+      if (!currentStep) {
+        continue;
+      }
+
+      if (
+        stepPropIndent === null &&
+        stepItemIndent !== null &&
+        indent > stepItemIndent
+      ) {
+        stepPropIndent = indent;
+      }
+
+      if (stepPropIndent === null) {
         continue;
       }
 
@@ -228,15 +489,7 @@ function parseCiWorkflow(contents: string): ParsedWorkflow {
         if (!kv) {
           continue;
         }
-        if (kv.key === 'uses') {
-          currentStep.uses = unquoteYamlScalar(kv.rawValue);
-        } else if (kv.key === 'run') {
-          currentStep.run = unquoteYamlScalar(kv.rawValue);
-        } else if (kv.key === 'env' && kv.rawValue === '') {
-          stepSubMap = 'env';
-        } else if (kv.key === 'with' && kv.rawValue === '') {
-          stepSubMap = 'with';
-        }
+        stepSubMap = applyStepProperty(currentStep, kv);
         continue;
       }
 
@@ -245,18 +498,66 @@ function parseCiWorkflow(contents: string): ParsedWorkflow {
         if (!kv) {
           continue;
         }
+        const entryKey = unquoteYamlScalar(kv.key);
         if (stepSubMap === 'env') {
-          currentStep.rawEnv[kv.key] = kv.rawValue;
-          currentStep.env[kv.key] = unquoteYamlScalar(kv.rawValue);
+          currentStep.rawEnv[entryKey] = kv.rawValue;
+          currentStep.env[entryKey] = unquoteYamlScalar(kv.rawValue);
         } else if (stepSubMap === 'with') {
-          currentStep.rawWith[kv.key] = kv.rawValue;
-          currentStep.with[kv.key] = unquoteYamlScalar(kv.rawValue);
+          currentStep.rawWith[entryKey] = kv.rawValue;
+          currentStep.with[entryKey] = unquoteYamlScalar(kv.rawValue);
         }
       }
     }
   }
 
   return workflow;
+}
+
+function isReadOnlyPermissions(permissions: WorkflowPermissions): boolean {
+  if (typeof permissions === 'string') {
+    return permissions === 'read-all';
+  }
+  return Object.entries(permissions).every(
+    ([scope, level]) =>
+      scope.length > 0 &&
+      !scope.includes('.') &&
+      (level === 'read' || level === 'none'),
+  );
+}
+
+function assertCiWorkflowGuardrails(workflow: ParsedWorkflow): void {
+  expect(Object.keys(workflow.jobs)).toEqual(['verify', 'docker']);
+  expect(workflow.permissions).toEqual({ contents: 'read' });
+
+  for (const jobName of ['verify', 'docker'] as const) {
+    const job = workflow.jobs[jobName];
+    expect(job).toBeDefined();
+
+    if (job.permissions !== undefined) {
+      expect(
+        isReadOnlyPermissions(job.permissions),
+        `Expected read-only permissions on jobs.${jobName}, got ${JSON.stringify(job.permissions)}`,
+      ).toBe(true);
+    }
+
+    if (job.uses !== undefined) {
+      expect(job.uses).toMatch(PINNED_ACTION_SHA_RE);
+    }
+
+    const usesSteps = job.steps.filter((step) => step.uses !== undefined);
+    expect(usesSteps.length).toBeGreaterThan(0);
+    for (const step of usesSteps) {
+      expect(step.uses).toMatch(PINNED_ACTION_SHA_RE);
+    }
+
+    const checkoutSteps = usesSteps.filter((step) =>
+      CHECKOUT_ACTION_RE.test(step.uses ?? ''),
+    );
+    expect(checkoutSteps.length).toBeGreaterThan(0);
+    for (const checkoutStep of checkoutSteps) {
+      expect(checkoutStep.with['persist-credentials']).toBe('false');
+    }
+  }
 }
 
 function evaluatePushGatedExpression(
@@ -278,9 +579,8 @@ describe('.github/workflows/ci.yml regression guardrails', () => {
   const workflowContents = readFileSync(CI_WORKFLOW_PATH, 'utf8');
   const workflow = parseCiWorkflow(workflowContents);
 
-  it('preserves required verify and docker jobs and read-only contents permission', () => {
-    expect(workflow.permissions).toEqual({ contents: 'read' });
-    expect(Object.keys(workflow.jobs)).toEqual(['verify', 'docker']);
+  it('preserves required verify and docker jobs, read-only permissions, 40-char SHA pins, and disabled checkout token persistence', () => {
+    assertCiWorkflowGuardrails(workflow);
   });
 
   it('keeps cache-from enabled on all runs while gating BuildKit cache-to exports to push events', () => {
@@ -325,5 +625,185 @@ describe('.github/workflows/ci.yml regression guardrails', () => {
     expect(buildPushStep?.env.DOCKER_BUILD_RECORD_UPLOAD).toBe('false');
     expect(buildPushStep?.env.DOCKER_BUILD_SUMMARY).toBeUndefined();
     expect(dockerJob.env.DOCKER_BUILD_SUMMARY).toBeUndefined();
+  });
+
+  it('parses scalar, flow-map, and block-map permissions at top level and inside jobs, plus inline and indented uses steps', () => {
+    const scalarTopAndFlowJob = parseCiWorkflow(`
+permissions: write-all
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    permissions: { contents: write, 'pull-requests': read }
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with: { persist-credentials: true }
+  docker:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      -
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+`);
+
+    expect(scalarTopAndFlowJob.permissions).toBe('write-all');
+    expect(scalarTopAndFlowJob.jobs.verify.permissions).toEqual({
+      contents: 'write',
+      'pull-requests': 'read',
+    });
+    expect(scalarTopAndFlowJob.jobs.verify.steps[0]?.uses).toBe(
+      'actions/checkout@v7',
+    );
+    expect(
+      scalarTopAndFlowJob.jobs.verify.steps[0]?.with['persist-credentials'],
+    ).toBe('true');
+
+    expect(scalarTopAndFlowJob.jobs.docker.permissions).toEqual({
+      contents: 'read',
+      packages: 'write',
+    });
+    expect(scalarTopAndFlowJob.jobs.docker.steps[0]?.uses).toBe(
+      'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1',
+    );
+    expect(
+      scalarTopAndFlowJob.jobs.docker.steps[0]?.with['persist-credentials'],
+    ).toBe('false');
+
+    const flowTopAndScalarJob = parseCiWorkflow(`
+permissions: { contents: write }
+jobs:
+  verify:
+    permissions: write-all
+    steps:
+      - uses: actions/checkout@v7
+`);
+    expect(flowTopAndScalarJob.permissions).toEqual({ contents: 'write' });
+    expect(flowTopAndScalarJob.jobs.verify.permissions).toBe('write-all');
+  });
+
+  it('rejects permissions: write-all and contents: write mutations at top level and on jobs', () => {
+    const topWriteAll = workflowContents.replace(
+      'permissions:\n  contents: read',
+      'permissions: write-all',
+    );
+    expect(() =>
+      assertCiWorkflowGuardrails(parseCiWorkflow(topWriteAll)),
+    ).toThrow();
+
+    const topFlowContentsWrite = workflowContents.replace(
+      'permissions:\n  contents: read',
+      'permissions: { contents: write }',
+    );
+    expect(() =>
+      assertCiWorkflowGuardrails(parseCiWorkflow(topFlowContentsWrite)),
+    ).toThrow();
+
+    const topBlockContentsWrite = workflowContents.replace(
+      'permissions:\n  contents: read',
+      'permissions:\n  contents: write',
+    );
+    expect(() =>
+      assertCiWorkflowGuardrails(parseCiWorkflow(topBlockContentsWrite)),
+    ).toThrow();
+
+    const verifyJobWriteAll = workflowContents.replace(
+      '  verify:\n    runs-on: ubuntu-latest',
+      '  verify:\n    runs-on: ubuntu-latest\n    permissions: write-all',
+    );
+    expect(() =>
+      assertCiWorkflowGuardrails(parseCiWorkflow(verifyJobWriteAll)),
+    ).toThrow();
+
+    const verifyJobFlowWrite = workflowContents.replace(
+      '  verify:\n    runs-on: ubuntu-latest',
+      '  verify:\n    runs-on: ubuntu-latest\n    permissions: { contents: write }',
+    );
+    expect(() =>
+      assertCiWorkflowGuardrails(parseCiWorkflow(verifyJobFlowWrite)),
+    ).toThrow();
+
+    const dockerJobBlockWrite = workflowContents.replace(
+      '  docker:\n    runs-on: ubuntu-latest',
+      '  docker:\n    runs-on: ubuntu-latest\n    permissions:\n      contents: write',
+    );
+    expect(() =>
+      assertCiWorkflowGuardrails(parseCiWorkflow(dockerJobBlockWrite)),
+    ).toThrow();
+
+    const nestedMalformedPermissions = workflowContents.replace(
+      '  docker:\n    runs-on: ubuntu-latest',
+      '  docker:\n    runs-on: ubuntu-latest\n    permissions:\n      contents:\n        access: write',
+    );
+    expect(() =>
+      assertCiWorkflowGuardrails(parseCiWorkflow(nestedMalformedPermissions)),
+    ).toThrow();
+
+    const readOnlyJobOverride = workflowContents.replace(
+      '  verify:\n    runs-on: ubuntu-latest',
+      '  verify:\n    runs-on: ubuntu-latest\n    permissions:\n      contents: read',
+    );
+    expect(() =>
+      assertCiWorkflowGuardrails(parseCiWorkflow(readOnlyJobOverride)),
+    ).not.toThrow();
+  });
+
+  it('rejects mutable action tags on both inline and indented uses steps', () => {
+    const inlineMutableTag = workflowContents.replace(
+      'actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1',
+      'actions/setup-node@v7',
+    );
+    expect(() =>
+      assertCiWorkflowGuardrails(parseCiWorkflow(inlineMutableTag)),
+    ).toThrow();
+
+    const indentedMutableTag = workflowContents.replace(
+      '      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0',
+      '      - name: Set up Python\n        uses: actions/setup-python@v7',
+    );
+    expect(() =>
+      assertCiWorkflowGuardrails(parseCiWorkflow(indentedMutableTag)),
+    ).toThrow();
+  });
+
+  it('rejects persist-credentials: true, omitted persist-credentials, and missing checkout steps', () => {
+    const persistTrue = workflowContents.replace(
+      'persist-credentials: false',
+      'persist-credentials: true',
+    );
+    expect(() =>
+      assertCiWorkflowGuardrails(parseCiWorkflow(persistTrue)),
+    ).toThrow();
+
+    const omittedPersistOnDocker = workflowContents.replace(
+      `  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false`,
+      `  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1`,
+    );
+    expect(() =>
+      assertCiWorkflowGuardrails(parseCiWorkflow(omittedPersistOnDocker)),
+    ).toThrow();
+
+    const missingVerifyCheckout = workflowContents.replace(
+      `      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false\n`,
+      '',
+    );
+    expect(() =>
+      assertCiWorkflowGuardrails(parseCiWorkflow(missingVerifyCheckout)),
+    ).toThrow();
   });
 });
