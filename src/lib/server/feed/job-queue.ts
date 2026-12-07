@@ -54,8 +54,6 @@ import {
 } from '#lib/server/ranking-freshness.ts';
 import { broadcast } from '#lib/server/realtime.ts';
 
-export { hasInteractiveCrawlUpgrade } from '#lib/server/ai/eligibility.ts';
-
 export const FEED_FETCH_JOB_TYPE = 'feed_fetch';
 export const ARTICLE_CRAWL_JOB_TYPE = 'article_crawl';
 export const AI_PROCESS_JOB_TYPE = 'ai_process';
@@ -65,34 +63,34 @@ export const WEBHOOK_DELIVER_JOB_TYPE = 'webhook_deliver';
 export const DEFAULT_FEED_FETCH_MAX_ATTEMPTS = 4;
 const MAX_CONCURRENT_FEED_FETCHES = 3;
 export const DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS = 3;
-export const DEFAULT_FEED_CRAWL_BACKFILL_LIMIT = 25;
+const DEFAULT_FEED_CRAWL_BACKFILL_LIMIT = 25;
 export const MAX_CONCURRENT_ARTICLE_CRAWLS = 3;
-export const DEFAULT_ARTICLE_CRAWL_QUEUE_CAPACITY = 8;
-export const DEFAULT_ARTICLE_CRAWL_BACKFILL_BATCH_SIZE = 8;
-export const ARTICLE_CRAWL_BATCH_STAGGER_MS = 2_000;
+const DEFAULT_ARTICLE_CRAWL_QUEUE_CAPACITY = 8;
+const DEFAULT_ARTICLE_CRAWL_BACKFILL_BATCH_SIZE = 8;
+const ARTICLE_CRAWL_BATCH_STAGGER_MS = 2_000;
 export const ARTICLE_CRAWL_TRANSIENT_COOLDOWN_MS = 5 * 60 * 1000;
 export const MAX_MANUAL_CRAWL_RETRY_BATCH = 25;
 export const MAX_MANUAL_JEV_RETRY_BATCH = 25;
 export const DEFAULT_AI_PROCESS_MAX_ATTEMPTS = 3;
 export const DEFAULT_AI_QUEUE_CAPACITY = 25;
 export const DEFAULT_AI_BACKFILL_BATCH_SIZE = 25;
-export const DEFAULT_JEV_PROCESS_MAX_ATTEMPTS = 4;
+const DEFAULT_JEV_PROCESS_MAX_ATTEMPTS = 4;
 export const DEFAULT_WEBHOOK_DELIVER_MAX_ATTEMPTS = 4;
 const MAX_CONCURRENT_WEBHOOK_DELIVERIES = 4;
 export const DEFAULT_JEV_QUEUE_CAPACITY = 4;
-export const DEFAULT_JEV_BACKFILL_BATCH_SIZE = 4;
+const DEFAULT_JEV_BACKFILL_BATCH_SIZE = 4;
 export const DEFAULT_JEV_JOBS_PER_RUN = 4;
 export const FEED_FETCH_LEASE_MS = 10 * 60 * 1000;
 export const ARTICLE_CRAWL_LEASE_MS = 2 * 60 * 1000;
 export const AI_PROCESS_LEASE_MS = 5 * 60 * 1000;
 export const JEV_PROCESS_LEASE_MS = 5 * 60 * 1000;
 export const WEBHOOK_DELIVER_LEASE_MS = 2 * 60 * 1000;
-export const DEFAULT_RETRY_BASE_MS = 30 * 1000;
+const DEFAULT_RETRY_BASE_MS = 30 * 1000;
 export const MAX_RETRY_DELAY_MS = DEFAULT_MAX_RETRY_DELAY_MS;
 const FAILED_JEV_BACKFILL_COOLDOWN_MS = MAX_RETRY_DELAY_MS;
 export const FAILED_AI_BACKFILL_COOLDOWN_MS = MAX_RETRY_DELAY_MS;
 
-export type JobStatus = 'queued' | 'processing' | 'completed' | 'failed';
+type JobStatus = 'queued' | 'processing' | 'completed' | 'failed';
 
 export type FeedFetchJobPayload = {
   feedId: string;
@@ -120,7 +118,7 @@ export function getArticleCrawlBatchDelayMs(batchIndex: number): number {
   );
 }
 
-export function getArticleCrawlJobCooldownUntil(
+function getArticleCrawlJobCooldownUntil(
   resultRaw: string | Record<string, unknown> | null | undefined,
   completedAt: number | null | undefined,
 ): number | null {
@@ -224,7 +222,7 @@ export type AiProcessJobPayload = {
   interactive?: boolean;
 };
 
-export type JevProcessJobPayload = {
+type JevProcessJobPayload = {
   articleId: string;
   feedId?: string;
   backfill?: boolean;
@@ -232,14 +230,14 @@ export type JevProcessJobPayload = {
   feedback?: boolean;
 };
 
-export type WebhookDeliverJobPayload = {
+type WebhookDeliverJobPayload = {
   deliveryId: string;
   webhookId: string;
   replay?: boolean;
   feedId?: undefined;
 };
 
-export type JobPayload =
+type JobPayload =
   | FeedFetchJobPayload
   | ArticleCrawlJobPayload
   | AiProcessJobPayload
@@ -319,9 +317,6 @@ export type CrawlBatchClaimState = {
   processedByFeed: Map<string, number>;
   crawlBudget: number;
 };
-
-export type AppModeArticleCrawlDecision =
-  'extract_queued' | 'extract_missing' | 'skip';
 
 type DbConnection = ReturnType<typeof getDb>;
 
@@ -5745,67 +5740,6 @@ export function retryFailedArticleCrawlsForFeed(
   });
 }
 
-export function shouldExtractArticleCrawlInAppMode(
-  articleId: string,
-  now = Date.now(),
-  db: DbConnection = getDb(),
-): AppModeArticleCrawlDecision {
-  const row = db
-    .prepare(
-      `
-        SELECT status, result, completed_at
-        FROM jobs
-        WHERE type = 'article_crawl'
-          AND CASE WHEN json_valid(payload) = 1
-                   THEN json_extract(payload, '$.articleId') END = ?
-        ORDER BY CASE status
-                   WHEN 'processing' THEN 0
-                   WHEN 'queued' THEN 1
-                   ELSE 2
-                 END ASC,
-                 COALESCE(completed_at, started_at, created_at) DESC,
-                 created_at DESC,
-                 rowid DESC
-        LIMIT 1
-      `,
-    )
-    .get(articleId) as
-    | {
-        status: string;
-        result: string | null;
-        completed_at: number | null;
-      }
-    | undefined;
-
-  if (!row) return 'extract_missing';
-
-  const result = parseJsonObject(row.result);
-  if (row.status === 'processing') {
-    return 'skip';
-  }
-  if (row.status === 'queued') {
-    const retryAt = parseRetryAt(result.retryAt);
-    return retryAt !== undefined && retryAt > now ? 'skip' : 'extract_queued';
-  }
-  if (row.status === 'completed') {
-    return result.status === 'skipped' ? 'extract_missing' : 'skip';
-  }
-  if (row.status === 'failed') {
-    if (result.permanent === true || result.retryable === false) {
-      return 'skip';
-    }
-    if (result.retryable === true) {
-      const retryFloor = Math.max(
-        parseRetryAt(result.retryAt) ?? 0,
-        parseRetryAt(result.cooldownUntil) ?? 0,
-      );
-      return retryFloor > now ? 'skip' : 'extract_missing';
-    }
-    return 'skip';
-  }
-  return 'extract_missing';
-}
-
 export function enqueueFeedCrawlBackfill(
   feedId: string,
   options: { limit?: number; now?: number; db?: Database.Database } = {},
@@ -6052,23 +5986,29 @@ const BATCH_JOB_INSERT_CHUNK_SIZE = 100;
 
 function readActiveArticleJobIds(
   db: Database.Database,
-  type: string,
+  type: string | readonly string[],
   articleIds: string[],
 ): Set<string> {
   if (!articleIds.length) return new Set();
+  const types = typeof type === 'string' ? [type] : [...type];
+  if (!types.length) return new Set();
+  const typePredicate =
+    types.length === 1
+      ? 'j.type = ?'
+      : `j.type IN (${types.map(() => '?').join(', ')})`;
   const rows = db
     .prepare(
       `SELECT je.value AS article_id
        FROM json_each(?) je
        WHERE EXISTS (
          SELECT 1 FROM jobs j
-         WHERE j.type = ?
+         WHERE ${typePredicate}
            AND j.status IN ('queued', 'processing')
            AND CASE WHEN json_valid(j.payload) = 1
                     THEN json_extract(j.payload, '$.articleId') END = +je.value
        )`,
     )
-    .all(JSON.stringify(articleIds), type) as Array<{ article_id: string }>;
+    .all(JSON.stringify(articleIds), ...types) as Array<{ article_id: string }>;
   return new Set(rows.map((row) => row.article_id));
 }
 
@@ -7474,6 +7414,181 @@ export function enqueueAiProcessBatch(
       DEFAULT_AI_PROCESS_MAX_ATTEMPTS,
       now,
     );
+  };
+
+  return db.inTransaction ? runBatch() : db.transaction(runBatch).immediate();
+}
+
+export type AiRetryBatchCandidate = {
+  articleId: string;
+  feedId?: string;
+  interactive?: boolean;
+};
+
+export function enqueueAiRetryBatch(
+  candidates: readonly AiRetryBatchCandidate[],
+  options: {
+    now?: number;
+    limit?: number;
+    db?: Database.Database;
+    trustedHiddenEligibility?: boolean;
+  } = {},
+): string[] {
+  const deduped = new Map<string, AiRetryBatchCandidate>();
+  for (const candidate of candidates) {
+    const articleId = candidate.articleId.trim();
+    if (!articleId) continue;
+    const prev = deduped.get(articleId);
+    if (!prev) {
+      deduped.set(articleId, { ...candidate, articleId });
+    } else if (candidate.interactive && !prev.interactive) {
+      prev.interactive = true;
+    }
+  }
+  const uniqueCandidates = [...deduped.values()];
+  if (!uniqueCandidates.length) return [];
+
+  const maxQueued =
+    options.limit === undefined
+      ? uniqueCandidates.length
+      : Math.max(0, Math.floor(options.limit));
+  if (maxQueued <= 0) return [];
+
+  const db = options.db ?? getDb();
+  const now = options.now ?? Date.now();
+  const runBatch = (): string[] => {
+    const uniqueIds = uniqueCandidates.map((item) => item.articleId);
+    const ineligibleIds = new Set<string>();
+    const articleMetaById = new Map<
+      string,
+      { feedId: string; saved: boolean; hidden: boolean }
+    >();
+
+    for (
+      let offset = 0;
+      offset < uniqueIds.length;
+      offset += BATCH_ARTICLE_SELECT_CHUNK_SIZE
+    ) {
+      const chunk = uniqueIds.slice(
+        offset,
+        offset + BATCH_ARTICLE_SELECT_CHUNK_SIZE,
+      );
+      const rows = db
+        .prepare(
+          `SELECT a.id, a.feed_id, a.saved, a.hidden, a.rejected, a.thumbs_down,
+                  a.cleared_at, f.enabled AS feed_enabled
+           FROM articles a
+           JOIN feeds f ON f.id = a.feed_id
+           WHERE a.id IN (${chunk.map(() => '?').join(', ')})`,
+        )
+        .all(...chunk) as Array<{
+        id: string;
+        feed_id: string;
+        saved: number | null;
+        hidden: number | null;
+        rejected: number | null;
+        thumbs_down: number | null;
+        cleared_at: number | null;
+        feed_enabled: number | null;
+      }>;
+      for (const row of rows) {
+        const saved = Boolean(row.saved);
+        const hidden = Boolean(row.hidden);
+        articleMetaById.set(row.id, {
+          feedId: row.feed_id,
+          saved,
+          hidden,
+        });
+        const candidate = deduped.get(row.id);
+        if (
+          !row.feed_enabled ||
+          row.cleared_at != null ||
+          row.rejected ||
+          row.thumbs_down ||
+          (hidden &&
+            !options.trustedHiddenEligibility &&
+            !canAnalyzeExistingArticle(row.id, {
+              interactive: candidate?.interactive,
+              db,
+            }))
+        ) {
+          ineligibleIds.add(row.id);
+        }
+      }
+    }
+
+    const unseededFeedIds = [
+      ...new Set(
+        uniqueCandidates
+          .filter(
+            (item) =>
+              !articleMetaById.has(item.articleId) && Boolean(item.feedId),
+          )
+          .map((item) => item.feedId as string),
+      ),
+    ];
+    if (unseededFeedIds.length > 0) {
+      const disabledFeedIds = new Set(
+        (
+          db
+            .prepare(
+              `SELECT id FROM feeds
+               WHERE enabled = 0
+                 AND id IN (SELECT value FROM json_each(?))`,
+            )
+            .all(JSON.stringify(unseededFeedIds)) as Array<{ id: string }>
+        ).map((row) => row.id),
+      );
+      for (const item of uniqueCandidates) {
+        if (
+          !articleMetaById.has(item.articleId) &&
+          item.feedId &&
+          disabledFeedIds.has(item.feedId)
+        ) {
+          ineligibleIds.add(item.articleId);
+        }
+      }
+    }
+
+    const eligibleCandidates = uniqueCandidates.filter(
+      (item) => !ineligibleIds.has(item.articleId),
+    );
+    if (!eligibleCandidates.length) return [];
+
+    const activeIds = readActiveArticleJobIds(
+      db,
+      [AI_PROCESS_JOB_TYPE, ARTICLE_CRAWL_JOB_TYPE],
+      eligibleCandidates.map((item) => item.articleId),
+    );
+
+    const payloads: AiProcessJobPayload[] = [];
+    const queuedIds: string[] = [];
+    for (const item of eligibleCandidates) {
+      if (activeIds.has(item.articleId)) continue;
+      const meta = articleMetaById.get(item.articleId);
+      const resolvedFeedId = item.feedId ?? meta?.feedId;
+      const includeInteractive = meta
+        ? Boolean(item.interactive) && meta.hidden && !meta.saved
+        : Boolean(item.interactive);
+      payloads.push({
+        articleId: item.articleId,
+        ...(resolvedFeedId ? { feedId: resolvedFeedId } : {}),
+        ...(includeInteractive ? { interactive: true } : {}),
+      });
+      queuedIds.push(item.articleId);
+      if (queuedIds.length >= maxQueued) break;
+    }
+
+    if (!payloads.length) return [];
+
+    insertQueuedJobsBatch(
+      db,
+      AI_PROCESS_JOB_TYPE,
+      payloads,
+      DEFAULT_AI_PROCESS_MAX_ATTEMPTS,
+      now,
+    );
+    return queuedIds;
   };
 
   return db.inTransaction ? runBatch() : db.transaction(runBatch).immediate();
@@ -9823,7 +9938,7 @@ function completeJob(
   return { settled: true, upgraded: result.upgraded === true };
 }
 
-export class FeedJobError extends Error {
+class FeedJobError extends Error {
   readonly permanent: boolean;
   readonly retryAt?: number;
   readonly httpStatus?: number;

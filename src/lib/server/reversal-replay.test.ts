@@ -1097,4 +1097,241 @@ describe('cross-entrypoint reversal and idempotent replay', () => {
     ).toEqual({ boosted: 0, thumbs_up: 0, rejected: 1, hidden: 1 });
     expect(rejectOp.operationId).toBeTruthy();
   });
+
+  it('fences undo deltas at or before MAX(archived_at), avoids double-counting skipped reversals on restored rules, and supports fresh post-removal feedback', async () => {
+    const { vi } = await import('vitest');
+    const { applyArticleState, undoArticleState } =
+      await import('#lib/server/article-state.ts');
+    const { getArticleHideReason } = await import('#lib/server/preferences.ts');
+    const now = Date.now();
+
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(now);
+      const db = await seedFeedAndArticles('fence-feed', [
+        {
+          id: 'fence-neg-1',
+          title: 'Alpha',
+          topics: ['gossipcolumn'],
+          categories: ['tabloid'],
+          fetchedAt: now,
+        },
+        {
+          id: 'fence-neg-2',
+          title: 'Bravo',
+          topics: ['gossipcolumn'],
+          categories: ['tabloid'],
+          fetchedAt: now,
+        },
+        {
+          id: 'fence-neg-3',
+          title: 'Charlie',
+          topics: ['gossipcolumn'],
+          categories: ['tabloid'],
+          fetchedAt: now,
+        },
+        {
+          id: 'fence-sibling',
+          title: 'Echo',
+          topics: ['gossipcolumn'],
+          categories: ['tabloid'],
+          fetchedAt: now,
+        },
+        {
+          id: 'fence-fresh-1',
+          title: 'Delta',
+          topics: ['gossipcolumn'],
+          categories: ['tabloid'],
+          fetchedAt: now,
+        },
+      ]);
+
+      // 1. Reject 3 articles -> creates negative topic:gossipcolumn rule and auto-hides fence-sibling
+      applyArticleState({ articleIds: ['fence-neg-1'], action: 'reject' });
+      applyArticleState({ articleIds: ['fence-neg-2'], action: 'reject' });
+      applyArticleState({ articleIds: ['fence-neg-3'], action: 'reject' });
+
+      expect(
+        db
+          .prepare('SELECT hidden FROM articles WHERE id = ?')
+          .get('fence-sibling'),
+      ).toEqual({ hidden: 1 });
+      expect(getArticleHideReason('fence-sibling')).toBe('preference_model');
+
+      // Restore fence-neg-1 before deleting the preference (reverses 1 of 3 negative deltas)
+      vi.setSystemTime(now + 1000);
+      const restoreBeforeDelete = applyArticleState({
+        articleIds: ['fence-neg-1'],
+        action: 'restore',
+      });
+
+      const gossipPref = db
+        .prepare(
+          "SELECT id, evidence_count FROM user_preference_memory WHERE type = 'topic' AND label = 'topic:gossipcolumn' AND polarity = 'negative'",
+        )
+        .get() as { id: string; evidence_count: number };
+      expect(gossipPref.evidence_count).toBe(2);
+
+      // Delete the topic:gossipcolumn rule in Memory settings
+      vi.setSystemTime(now + 2000);
+      const deleteRes = await postSettings({
+        request: jsonPost('http://localhost/api/settings', {
+          key: `delete_pref_${gossipPref.id}`,
+          value: 'true',
+        }),
+        locals: authLocals,
+      } as never);
+      expect(deleteRes.status).toBe(200);
+      expect(
+        db
+          .prepare(
+            "SELECT COUNT(*) AS count FROM user_preference_memory WHERE label = 'topic:gossipcolumn'",
+          )
+          .get(),
+      ).toEqual({ count: 0 });
+      expect(
+        db
+          .prepare('SELECT hidden FROM articles WHERE id = ?')
+          .get('fence-sibling'),
+      ).toEqual({ hidden: 0 });
+
+      // Undo restoreBeforeDelete -> fence-neg-1 returns to rejected, but deleted topic rule stays removed
+      vi.setSystemTime(now + 3000);
+      const undoPreDelete = undoArticleState(restoreBeforeDelete.operationId);
+      expect(undoPreDelete.restoredArticleIds).toEqual(['fence-neg-1']);
+      expect(
+        db
+          .prepare('SELECT rejected, hidden FROM articles WHERE id = ?')
+          .get('fence-neg-1'),
+      ).toEqual({ rejected: 1, hidden: 1 });
+      expect(
+        db
+          .prepare(
+            "SELECT COUNT(*) AS count FROM user_preference_memory WHERE label = 'topic:gossipcolumn'",
+          )
+          .get(),
+      ).toEqual({ count: 0 });
+      expect(
+        db
+          .prepare('SELECT hidden FROM articles WHERE id = ?')
+          .get('fence-sibling'),
+      ).toEqual({ hidden: 0 });
+
+      // 2. While topic:gossipcolumn is archived (with evidence_count = 2 from fence-neg-2 & fence-neg-3),
+      // restore fence-neg-2 -> reversal finds no active row (records reversed: false on topic:gossipcolumn delta).
+      // Then restore_pref_* brings topic:gossipcolumn back (evidence_count = 2), and undoing fence-neg-2's
+      // restore must NOT double-count fence-neg-2's delta to evidence_count = 3.
+      vi.setSystemTime(now + 4000);
+      const restoreWhileArchived = applyArticleState({
+        articleIds: ['fence-neg-2'],
+        action: 'restore',
+      });
+
+      vi.setSystemTime(now + 5000);
+      const restorePrefRes = await postSettings({
+        request: jsonPost('http://localhost/api/settings', {
+          key: `restore_pref_${gossipPref.id}`,
+          value: 'true',
+        }),
+        locals: authLocals,
+      } as never);
+      expect(restorePrefRes.status).toBe(200);
+
+      const beforeUndoSkipped = db
+        .prepare(
+          'SELECT raw_mass, evidence_count FROM user_preference_memory WHERE id = ?',
+        )
+        .get(gossipPref.id) as { raw_mass: number; evidence_count: number };
+      expect(beforeUndoSkipped.evidence_count).toBe(2);
+
+      vi.setSystemTime(now + 6000);
+      undoArticleState(restoreWhileArchived.operationId);
+      expect(
+        db
+          .prepare('SELECT rejected, hidden FROM articles WHERE id = ?')
+          .get('fence-neg-2'),
+      ).toEqual({ rejected: 1, hidden: 1 });
+
+      const afterUndoSkipped = db
+        .prepare(
+          'SELECT raw_mass, evidence_count FROM user_preference_memory WHERE id = ?',
+        )
+        .get(gossipPref.id) as { raw_mass: number; evidence_count: number };
+      expect(afterUndoSkipped.evidence_count).toBe(2);
+      expect(afterUndoSkipped.raw_mass).toBeCloseTo(
+        beforeUndoSkipped.raw_mass,
+        6,
+      );
+
+      // Restoring fence-neg-2 now that the rule is active decrements evidence_count cleanly from 2 -> 1
+      vi.setSystemTime(now + 7000);
+      applyArticleState({ articleIds: ['fence-neg-2'], action: 'restore' });
+      expect(
+        db
+          .prepare(
+            'SELECT evidence_count FROM user_preference_memory WHERE id = ?',
+          )
+          .get(gossipPref.id),
+      ).toEqual({ evidence_count: 1 });
+
+      // 3. Delete the preference again, then record fresh feedback after archived_at:
+      // fresh feedback updates active learning normally and supports full reversal + undo.
+      vi.setSystemTime(now + 8000);
+      const secondDeleteRes = await postSettings({
+        request: jsonPost('http://localhost/api/settings', {
+          key: `delete_pref_${gossipPref.id}`,
+          value: 'true',
+        }),
+        locals: authLocals,
+      } as never);
+      expect(secondDeleteRes.status).toBe(200);
+
+      vi.setSystemTime(now + 9000);
+      applyArticleState({ articleIds: ['fence-fresh-1'], action: 'boost' });
+      const freshActive = db
+        .prepare(
+          "SELECT id, polarity, evidence_count, raw_mass FROM user_preference_memory WHERE label = 'topic:gossipcolumn'",
+        )
+        .all() as Array<{
+        id: string;
+        polarity: string;
+        evidence_count: number;
+        raw_mass: number;
+      }>;
+      expect(freshActive).toHaveLength(1);
+      expect(freshActive[0]).toMatchObject({
+        polarity: 'positive',
+        evidence_count: 1,
+      });
+
+      vi.setSystemTime(now + 10_000);
+      const unboostFresh = applyArticleState({
+        articleIds: ['fence-fresh-1'],
+        action: 'unthumbs_up',
+      });
+      expect(
+        db
+          .prepare(
+            "SELECT COUNT(*) AS count FROM user_preference_memory WHERE label = 'topic:gossipcolumn'",
+          )
+          .get(),
+      ).toEqual({ count: 0 });
+
+      vi.setSystemTime(now + 11_000);
+      undoArticleState(unboostFresh.operationId);
+      const restoredFresh = db
+        .prepare(
+          "SELECT polarity, evidence_count FROM user_preference_memory WHERE label = 'topic:gossipcolumn'",
+        )
+        .all();
+      expect(restoredFresh).toEqual([
+        {
+          polarity: 'positive',
+          evidence_count: 1,
+        },
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

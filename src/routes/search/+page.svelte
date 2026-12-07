@@ -1,7 +1,7 @@
 <script lang="ts">
   import { getContext, onDestroy, onMount, tick, untrack } from 'svelte';
   import { SvelteSet, SvelteURLSearchParams } from 'svelte/reactivity';
-  import { beforeNavigate, goto, replaceState } from '$app/navigation';
+  import { beforeNavigate, goto } from '$app/navigation';
   import { page as pageStore } from '$app/state';
   import type { PageProps } from './$types';
   import ArticleList from '#lib/components/ArticleList.svelte';
@@ -822,7 +822,11 @@
     lastAppliedUrlSearch = nextSearch;
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
       try {
-        replaceState(target, pageStore.state);
+        await goto(target, {
+          state: pageStore.state,
+          shallow: true,
+          replace: true,
+        });
       } catch {
         // Non-navigation test contexts may not have a router state.
       }
