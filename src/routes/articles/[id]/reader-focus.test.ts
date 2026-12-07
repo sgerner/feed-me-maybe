@@ -15,6 +15,7 @@ import {
   vi,
   type Mock,
 } from 'vitest';
+import { READER_QUEUE_STORAGE_KEY } from '#lib/reader-queue.ts';
 import { SHORTCUT_SHELL_CONTEXT_KEY } from '#lib/utils/keyboard-shortcuts.ts';
 
 interface ReaderBundleModule {
@@ -265,6 +266,24 @@ function installReaderDom() {
     },
   });
 
+  // Simulate pending iframe document in LinkeDOM so loading overlay stays
+  // mounted until dismissed or load event fires.
+  const iframeProto = (
+    (window as unknown as { HTMLIFrameElement?: { prototype: object } })
+      .HTMLIFrameElement ?? window.HTMLElement
+  ).prototype as { contentDocument?: { URL: string; readyState: string } };
+  if (!Object.getOwnPropertyDescriptor(iframeProto, 'contentDocument')) {
+    Object.defineProperty(iframeProto, 'contentDocument', {
+      configurable: true,
+      get(this: Element) {
+        if (this.tagName?.toUpperCase() === 'IFRAME') {
+          return { URL: 'about:blank', readyState: 'loading' };
+        }
+        return null;
+      },
+    });
+  }
+
   // Polyfill <details open> property reflection in LinkeDOM
   const detailsProto = (
     (window as unknown as { HTMLDetailsElement?: { prototype: object } })
@@ -435,6 +454,7 @@ function installReaderDom() {
     utterances,
     speechSynthesis,
     localStorage,
+    sessionStorage,
     applyGlobals,
     prepareMount(
       options: { onSpeak?: (utterance: MockUtterance) => void } = {},
@@ -682,9 +702,10 @@ describe('Reader speech and toolbar focus retention', () => {
 
   async function mountReader(
     options: {
-      mode?: 'app' | 'archive';
+      mode?: 'app' | 'archive' | 'iframe' | 'proxy';
       article?: Record<string, unknown>;
       speechRate?: string;
+      queue?: Record<string, unknown>;
       onSpeak?: (utterance: MockUtterance) => void;
     } = {},
   ) {
@@ -699,6 +720,12 @@ describe('Reader speech and toolbar focus retention', () => {
         options.speechRate,
       );
     }
+    if (options.queue) {
+      suiteDom.sessionStorage.setItem(
+        READER_QUEUE_STORAGE_KEY,
+        JSON.stringify(options.queue),
+      );
+    }
 
     const mocks: ReaderTestMocks = {
       fetchWithCsrf: vi.fn(),
@@ -709,8 +736,17 @@ describe('Reader speech and toolbar focus retention', () => {
     };
     globalThis.__readerFocusTestMocks = mocks;
 
-    const modeQuery = options.mode === 'archive' ? '?mode=archive' : '';
-    mod.setMockUrl(`http://localhost/articles/art-1${modeQuery}`);
+    const params = new URLSearchParams();
+    if (options.mode && options.mode !== 'app') {
+      params.set('mode', options.mode);
+    }
+    if (options.queue && typeof options.queue.source === 'string') {
+      params.set('from', options.queue.source);
+    }
+    const queryString = params.toString();
+    mod.setMockUrl(
+      `http://localhost/articles/art-1${queryString ? `?${queryString}` : ''}`,
+    );
 
     let shortcutViewHandler: {
       onShortcut?: (event: Record<string, unknown>) => boolean;
@@ -1795,5 +1831,342 @@ describe('Reader speech and toolbar focus retention', () => {
       dialog?.querySelector('a[href="https://example.com/interactive"]')
         ?.textContent,
     ).toContain('Open link');
+  });
+
+  it('hands off focus on embedded Dismiss frame notice and manual/automatic loading overlay dismissal without stealing focus', async () => {
+    // 1. Dismiss frame notice while loading overlay is visible -> moves focus to overlay Dismiss button
+    const ctx1 = await mountReader({ mode: 'iframe' });
+    await ctx1.flushUi();
+
+    const dismissNoticeBtn1 = ctx1.target.querySelector(
+      'button[aria-label="Dismiss frame notice"]',
+    ) as HTMLButtonElement | null;
+    const overlayDismissBtn1 = Array.from(
+      ctx1.target.querySelectorAll('button'),
+    ).find(
+      (btn) => btn.textContent?.trim() === 'Dismiss',
+    ) as HTMLButtonElement | null;
+    const iframeEl1 = ctx1.target.querySelector(
+      'iframe',
+    ) as HTMLIFrameElement | null;
+    expect(dismissNoticeBtn1).not.toBeNull();
+    expect(overlayDismissBtn1).toBeDefined();
+    expect(iframeEl1).not.toBeNull();
+
+    ctx1.clickAndFocus(dismissNoticeBtn1!);
+    await ctx1.flushUi();
+    expect(
+      ctx1.target.querySelector('button[aria-label="Dismiss frame notice"]'),
+    ).toBeNull();
+    expect(ctx1.document.activeElement).toBe(overlayDismissBtn1);
+
+    // 2. Manual click on loading overlay Dismiss -> moves focus to iframeEl
+    ctx1.clickAndFocus(overlayDismissBtn1!);
+    await ctx1.flushUi();
+    expect(
+      Array.from(ctx1.target.querySelectorAll('button')).find(
+        (btn) => btn.textContent?.trim() === 'Dismiss',
+      ),
+    ).toBeUndefined();
+    expect(ctx1.document.activeElement).toBe(iframeEl1);
+
+    // 3. Dismiss frame notice after loading overlay is already dismissed -> moves focus to iframeEl
+    const ctx2 = await mountReader({ mode: 'iframe' });
+    await ctx2.flushUi();
+
+    const iframeEl2 = ctx2.target.querySelector(
+      'iframe',
+    ) as HTMLIFrameElement | null;
+    const dismissNoticeBtn2 = ctx2.target.querySelector(
+      'button[aria-label="Dismiss frame notice"]',
+    ) as HTMLButtonElement | null;
+    expect(iframeEl2).not.toBeNull();
+    expect(dismissNoticeBtn2).not.toBeNull();
+
+    // Automatic onload dismissal while focus is on Dismiss frame notice -> must NOT steal focus
+    dismissNoticeBtn2!.focus();
+    expect(ctx2.document.activeElement).toBe(dismissNoticeBtn2);
+    iframeEl2!.dispatchEvent(new ctx2.Event('load'));
+    await ctx2.flushUi();
+    expect(ctx2.document.activeElement).toBe(dismissNoticeBtn2);
+
+    // Now dismiss frame notice while focused -> moves focus to iframeEl2
+    ctx2.clickAndFocus(dismissNoticeBtn2!);
+    await ctx2.flushUi();
+    expect(ctx2.document.activeElement).toBe(iframeEl2);
+
+    // 4. Automatic onload dismissal while focus is inside loading overlay -> moves focus to iframeEl
+    const ctx3 = await mountReader({ mode: 'iframe' });
+    await ctx3.flushUi();
+
+    const overlayDismissBtn3 = Array.from(
+      ctx3.target.querySelectorAll('button'),
+    ).find(
+      (btn) => btn.textContent?.trim() === 'Dismiss',
+    ) as HTMLButtonElement | null;
+    const iframeEl3 = ctx3.target.querySelector(
+      'iframe',
+    ) as HTMLIFrameElement | null;
+    expect(overlayDismissBtn3).toBeDefined();
+    expect(iframeEl3).not.toBeNull();
+
+    overlayDismissBtn3!.focus();
+    expect(ctx3.document.activeElement).toBe(overlayDismissBtn3);
+    iframeEl3!.dispatchEvent(new ctx3.Event('load'));
+    await ctx3.flushUi();
+    expect(ctx3.document.activeElement).toBe(iframeEl3);
+
+    // 5. Fallback to #main-content when browser declines iframe focus
+    const ctx4 = await mountReader({ mode: 'iframe' });
+    await ctx4.flushUi();
+
+    const overlayDismissBtn4 = Array.from(
+      ctx4.target.querySelectorAll('button'),
+    ).find(
+      (btn) => btn.textContent?.trim() === 'Dismiss',
+    ) as HTMLButtonElement | null;
+    const iframeEl4 = ctx4.target.querySelector(
+      'iframe',
+    ) as HTMLIFrameElement | null;
+    expect(overlayDismissBtn4).toBeDefined();
+    expect(iframeEl4).not.toBeNull();
+    iframeEl4!.focus = () => {
+      // Simulate a browser declining cross-origin iframe focus
+    };
+
+    ctx4.clickAndFocus(overlayDismissBtn4!);
+    await ctx4.flushUi();
+    expect(ctx4.document.activeElement).toBe(ctx4.mainEl);
+  });
+
+  it('restores focus when load-more Next article exhausts the queue and keeps focus on retryable failure without stealing focus', async () => {
+    const createDeferred = () => {
+      let resolve!: (value: Response) => void;
+      const promise = new Promise<Response>((res) => {
+        resolve = res;
+      });
+      return { promise, resolve };
+    };
+
+    const origFetch = globalThis.fetch;
+    try {
+      // 1. Queue with Previous article: initial prefetch fails (retryable) -> Next button stays focused;
+      //    next click exhausts queue -> button unmounts and focus moves to Previous article link
+      let prefetchCall = 0;
+      const exhaustReq = createDeferred();
+      globalThis.fetch = vi.fn(async () => {
+        prefetchCall += 1;
+        if (prefetchCall === 1) {
+          return new Response(JSON.stringify({ error: 'Network hiccup' }), {
+            status: 503,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return exhaustReq.promise;
+      }) as typeof fetch;
+
+      const ctx1 = await mountReader({
+        queue: {
+          ids: ['art-0', 'art-1'],
+          source: '/',
+          scope: 'admin',
+          pagination: {
+            kind: 'articles',
+            nextCursor: 'cursor-2',
+            limit: 20,
+          },
+        },
+      });
+      await ctx1.flushUi();
+
+      const nextBtn1 = ctx1.target.querySelector(
+        'button[aria-label="Next article"]',
+      ) as HTMLButtonElement | null;
+      const prevLink1 = ctx1.target.querySelector(
+        'a[aria-label="Previous article"]',
+      ) as HTMLAnchorElement | null;
+      expect(nextBtn1).not.toBeNull();
+      expect(prevLink1).not.toBeNull();
+
+      // Retryable failure on click keeps focus on Next article button
+      prefetchCall = 0;
+      ctx1.clickAndFocus(nextBtn1!);
+      await ctx1.flushUi();
+      expect(
+        ctx1.target.querySelector('button[aria-label="Next article"]'),
+      ).toBe(nextBtn1);
+      expect(ctx1.document.activeElement).toBe(nextBtn1);
+
+      // Second click exhausts queue -> button unmounts, focus moves to Previous article link
+      ctx1.clickAndFocus(nextBtn1!);
+      exhaustReq.resolve(
+        new Response(JSON.stringify({ articles: [], nextCursor: null }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+      await ctx1.flushUi();
+
+      expect(
+        ctx1.target.querySelector('button[aria-label="Next article"]'),
+      ).toBeNull();
+      expect(ctx1.document.activeElement).toBe(prevLink1);
+
+      // 2. Queue without Previous article: exhausting queue moves focus to Back to article list link
+      let callCount2 = 0;
+      const exhaustReq2 = createDeferred();
+      globalThis.fetch = vi.fn(async () => {
+        callCount2 += 1;
+        if (callCount2 === 1) {
+          return new Response(JSON.stringify({ error: 'Initial hiccup' }), {
+            status: 503,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return exhaustReq2.promise;
+      }) as typeof fetch;
+
+      const ctx2 = await mountReader({
+        queue: {
+          ids: ['art-1'],
+          source: '/',
+          scope: 'admin',
+          pagination: {
+            kind: 'articles',
+            nextCursor: 'cursor-2',
+            limit: 20,
+          },
+        },
+      });
+      await ctx2.flushUi();
+
+      const nextBtn2 = ctx2.target.querySelector(
+        'button[aria-label="Next article"]',
+      ) as HTMLButtonElement | null;
+      const backLink2 = ctx2.target.querySelector(
+        'a[aria-label="Back to article list"]',
+      ) as HTMLAnchorElement | null;
+      expect(nextBtn2).not.toBeNull();
+      expect(backLink2).not.toBeNull();
+      expect(
+        ctx2.target.querySelector('a[aria-label="Previous article"]'),
+      ).toBeNull();
+
+      ctx2.clickAndFocus(nextBtn2!);
+      exhaustReq2.resolve(
+        new Response(JSON.stringify({ articles: [], nextCursor: null }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+      await ctx2.flushUi();
+
+      expect(
+        ctx2.target.querySelector('button[aria-label="Next article"]'),
+      ).toBeNull();
+      expect(ctx2.document.activeElement).toBe(backLink2);
+
+      // 3. Activating Next article via keyboard shortcut 'j' keeps its #main-content focus without moving focus to Previous article
+      let callCount3 = 0;
+      const exhaustReq3 = createDeferred();
+      globalThis.fetch = vi.fn(async () => {
+        callCount3 += 1;
+        if (callCount3 === 1) {
+          return new Response(JSON.stringify({ error: 'Initial hiccup' }), {
+            status: 503,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return exhaustReq3.promise;
+      }) as typeof fetch;
+
+      const ctx3 = await mountReader({
+        queue: {
+          ids: ['art-0', 'art-1'],
+          source: '/',
+          scope: 'admin',
+          pagination: {
+            kind: 'articles',
+            nextCursor: 'cursor-2',
+            limit: 20,
+          },
+        },
+      });
+      await ctx3.flushUi();
+
+      const saveBtn3 = ctx3.target.querySelector(
+        'button[aria-label="Save article"]',
+      ) as HTMLButtonElement;
+      saveBtn3.focus();
+      expect(ctx3.document.activeElement).toBe(saveBtn3);
+
+      ctx3.pressShortcut('j');
+      expect(ctx3.document.activeElement).toBe(ctx3.mainEl);
+      exhaustReq3.resolve(
+        new Response(JSON.stringify({ articles: [], nextCursor: null }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+      await ctx3.flushUi();
+
+      expect(
+        ctx3.target.querySelector('button[aria-label="Next article"]'),
+      ).toBeNull();
+      expect(ctx3.document.activeElement).toBe(ctx3.mainEl);
+
+      // 4. User moves focus away to Save article while Next article prefetch is in flight -> does NOT steal focus
+      let callCount4 = 0;
+      const exhaustReq4 = createDeferred();
+      globalThis.fetch = vi.fn(async () => {
+        callCount4 += 1;
+        if (callCount4 === 1) {
+          return new Response(JSON.stringify({ error: 'Initial hiccup' }), {
+            status: 503,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return exhaustReq4.promise;
+      }) as typeof fetch;
+
+      const ctx4 = await mountReader({
+        queue: {
+          ids: ['art-0', 'art-1'],
+          source: '/',
+          scope: 'admin',
+          pagination: {
+            kind: 'articles',
+            nextCursor: 'cursor-2',
+            limit: 20,
+          },
+        },
+      });
+      await ctx4.flushUi();
+
+      const nextBtn4 = ctx4.target.querySelector(
+        'button[aria-label="Next article"]',
+      ) as HTMLButtonElement;
+      const saveBtn4 = ctx4.target.querySelector(
+        'button[aria-label="Save article"]',
+      ) as HTMLButtonElement;
+      ctx4.clickAndFocus(nextBtn4);
+      saveBtn4.focus();
+      expect(ctx4.document.activeElement).toBe(saveBtn4);
+
+      exhaustReq4.resolve(
+        new Response(JSON.stringify({ articles: [], nextCursor: null }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+      await ctx4.flushUi();
+
+      expect(
+        ctx4.target.querySelector('button[aria-label="Next article"]'),
+      ).toBeNull();
+      expect(ctx4.document.activeElement).toBe(saveBtn4);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 });

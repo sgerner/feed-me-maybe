@@ -567,6 +567,112 @@ describe('shared OPML import client helpers', () => {
     );
   });
 
+  it('prefers connected non-body document.activeElement over options.trigger and restores [capturedOrigin, trigger, ...fallbackFocus]', async () => {
+    const body = { tagName: 'BODY' };
+    let activeEl: unknown = body;
+    const makeControl = (tagName: string) => {
+      const control = {
+        tagName,
+        isConnected: true,
+        disabled: false,
+        focus: vi.fn(() => {
+          if (control.isConnected && !control.disabled) {
+            activeEl = control;
+          }
+        }),
+      };
+      return control;
+    };
+
+    const urlInput = makeControl('INPUT');
+    const submitBtn = makeControl('BUTTON');
+    const fallbackBtn = makeControl('BUTTON');
+
+    vi.stubGlobal('document', {
+      body,
+      get activeElement() {
+        return activeEl;
+      },
+    });
+
+    // 1. Enter from focused URL input while options.trigger points to submitBtn:
+    //    captures urlInput as origin and restores focus to urlInput after completion
+    activeEl = urlInput;
+    mocks.fetchWithCsrf.mockImplementationOnce(async () => {
+      // Simulate focus dropping to body mid-request
+      activeEl = body;
+      return Response.json({
+        imported: 1,
+        added: 1,
+        updated: 0,
+        unchanged: 0,
+        errors: [],
+      });
+    });
+
+    await importOpmlUrl('https://example.com/feeds.opml', {
+      trigger: () => submitBtn,
+      fallbackFocus: [() => fallbackBtn],
+    });
+
+    expect(urlInput.focus).toHaveBeenCalledTimes(1);
+    expect(submitBtn.focus).not.toHaveBeenCalled();
+    expect(activeEl).toBe(urlInput);
+
+    // 2. When capturedOrigin becomes disconnected, falls back to options.trigger
+    urlInput.focus.mockClear();
+    submitBtn.focus.mockClear();
+    fallbackBtn.focus.mockClear();
+    activeEl = urlInput;
+    mocks.fetchWithCsrf.mockImplementationOnce(async () => {
+      urlInput.isConnected = false;
+      activeEl = body;
+      return Response.json({
+        imported: 1,
+        added: 1,
+        updated: 0,
+        unchanged: 0,
+        errors: [],
+      });
+    });
+
+    await importOpmlUrl('https://example.com/feeds.opml', {
+      trigger: () => submitBtn,
+      fallbackFocus: [() => fallbackBtn],
+    });
+
+    expect(urlInput.focus).not.toHaveBeenCalled();
+    expect(submitBtn.focus).toHaveBeenCalledTimes(1);
+    expect(activeEl).toBe(submitBtn);
+
+    // 3. When both capturedOrigin and options.trigger are unavailable, falls back to fallbackFocus
+    urlInput.isConnected = true;
+    urlInput.focus.mockClear();
+    submitBtn.focus.mockClear();
+    fallbackBtn.focus.mockClear();
+    activeEl = submitBtn;
+    mocks.fetchWithCsrf.mockImplementationOnce(async () => {
+      submitBtn.isConnected = false;
+      activeEl = body;
+      return Response.json({
+        imported: 1,
+        added: 1,
+        updated: 0,
+        unchanged: 0,
+        errors: [],
+      });
+    });
+
+    await importOpmlUrl('https://example.com/feeds.opml', {
+      trigger: () => submitBtn,
+      fallbackFocus: [() => urlInput, () => fallbackBtn],
+    });
+
+    expect(submitBtn.focus).not.toHaveBeenCalled();
+    expect(urlInput.focus).toHaveBeenCalledTimes(1);
+    expect(activeEl).toBe(urlInput);
+  });
+
   it('invokes inline callbacks for onboarding status, HTTP errors, non-JSON errors, and network failures', async () => {
     const { inputs } = setupMockDocument();
     const onStart = vi.fn();

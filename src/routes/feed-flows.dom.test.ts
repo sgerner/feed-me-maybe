@@ -540,6 +540,18 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
     expect(env.container.textContent).toContain('First Feed');
     expect(env.container.textContent).toContain('Second Feed');
     expect(env.container.textContent).toContain('Continue (2)');
+    const addedSection = env.container.querySelector(
+      'section[aria-labelledby="onboarding-added-feeds-heading"]',
+    );
+    const addedHeading = addedSection?.querySelector(
+      'h2#onboarding-added-feeds-heading',
+    );
+    const addedList = addedSection?.querySelector('ul');
+    expect(addedHeading?.textContent?.trim()).toBe('Added feeds (2)');
+    expect(addedList?.getAttribute('tabindex')).toBe('0');
+    expect(addedList?.getAttribute('aria-labelledby')).toBe(
+      'onboarding-added-feeds-heading',
+    );
   });
 
   it('renders candidate selection in feeds/[id]/+page.svelte when PATCH returns multiple feeds and resubmits the confirmed stream', async () => {
@@ -1946,6 +1958,288 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
     });
     expect(dialog.scrollTop).toBe(0);
     expect(navMocks.goto).toHaveBeenCalledWith('/inbox', { replace: true });
+  });
+
+  it('keeps keyboard focus on cachedReader queue aria-disabled boundaries, SpinnerButton footer actions during cachedActionPending, and valid fallback controls when Hide advances or closes', async () => {
+    let openCachedArticle:
+      | ((
+          article: Record<string, unknown>,
+          options?: { origin?: string | null },
+        ) => Promise<void>)
+      | undefined;
+
+    const children = createRawSnippet(() => ({
+      render: () =>
+        '<div id="cached-list-probe"><button id="cached-opener-btn" type="button">Open story</button></div>',
+      setup: () => {
+        openCachedArticle = getContext('openCachedArticle');
+      },
+    }));
+
+    const cachedOne = {
+      id: 'q-1',
+      title: 'Queue First Story',
+      url: 'https://example.com/q-1',
+      content: '<p>First queue body</p>',
+      summary: 'First summary',
+      read: false,
+      saved: false,
+      hidden: false,
+      thumbs_down: false,
+    };
+    const cachedTwo = {
+      id: 'q-2',
+      title: 'Queue Second Story',
+      url: 'https://example.com/q-2',
+      content: '<p>Second queue body</p>',
+      summary: 'Second summary',
+      read: false,
+      saved: false,
+      hidden: false,
+      thumbs_down: false,
+    };
+
+    offlineMocks.getCachedArticles.mockImplementation(async () => [
+      { ...cachedOne },
+      { ...cachedTwo },
+    ]);
+    offlineMocks.applyMutationToArticle.mockImplementation(
+      (article: Record<string, unknown>, type?: string) => {
+        if (type === 'open' || type === 'read') {
+          return { ...article, read: true };
+        }
+        if (type === 'save') {
+          return { ...article, saved: true };
+        }
+        if (type === 'hide') {
+          return { ...article, hidden: true, hide_reason: 'manual_hide' };
+        }
+        return { ...article };
+      },
+    );
+
+    const storageMap = new Map<string, string>();
+    const sessionStorageMock = {
+      getItem: (key: string) => storageMap.get(key) ?? null,
+      setItem: (key: string, val: string) => {
+        storageMap.set(key, String(val));
+      },
+      removeItem: (key: string) => {
+        storageMap.delete(key);
+      },
+      clear: () => storageMap.clear(),
+    };
+    Object.defineProperty(globalThis, 'sessionStorage', {
+      configurable: true,
+      writable: true,
+      value: sessionStorageMock,
+    });
+    Object.defineProperty(env.window, 'sessionStorage', {
+      configurable: true,
+      writable: true,
+      value: sessionStorageMock,
+    });
+    sessionStorageMock.setItem(
+      'feed-me-maybe:reader-queue',
+      JSON.stringify({
+        ids: ['q-1', 'q-2'],
+        source: '/saved',
+        scope: 'admin',
+        updatedAt: Date.now(),
+      }),
+    );
+
+    pageState.page.url = new URL('http://localhost/saved');
+    pageState.page.route = { id: '/saved' };
+    const layoutData = {
+      sessionId: 'sess-1',
+      userId: 'admin',
+      feeds: [],
+      pinnedSearches: [],
+      totalFeeds: 1,
+      pausedFeeds: 0,
+      feedCategories: ['Tech'],
+      globalSettings: { articleOpenMode: 'app' as const, hideOnOpen: false },
+    };
+    pageState.page.data = layoutData;
+
+    mounted = mount(Layout, {
+      target: env.container,
+      props: {
+        children,
+        data: layoutData,
+      },
+    });
+    flushSync();
+
+    const openerBtn =
+      env.container.querySelector<HTMLButtonElement>('#cached-opener-btn')!;
+    openerBtn.focus();
+
+    const dialog = env.container.querySelector('dialog') as HTMLDialogElement;
+    Object.defineProperty(dialog, 'open', {
+      configurable: true,
+      get: () => dialog.hasAttribute('open'),
+    });
+    dialog.showModal = vi.fn(() => {
+      dialog.setAttribute('open', '');
+    });
+    dialog.close = vi.fn(() => {
+      dialog.removeAttribute('open');
+      dialog.dispatchEvent(new Event('close'));
+    });
+
+    await openCachedArticle!(cachedOne, { origin: '/saved' });
+    await tick();
+    flushSync();
+
+    // 1. Queue Previous is aria-disabled="true" at first item, blocks click/Enter/Space, retains focus
+    const getHeaderButton = (label: string) =>
+      Array.from(
+        dialog.querySelectorAll<HTMLButtonElement>('form button'),
+      ).find((btn) => btn.textContent?.trim() === label);
+
+    const prevBtn = getHeaderButton('Previous')!;
+    const nextBtn = getHeaderButton('Next')!;
+    const closeBtn = getHeaderButton('Close')!;
+
+    expect(prevBtn.disabled).toBe(false);
+    expect(prevBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(nextBtn.disabled).toBe(false);
+    expect(nextBtn.getAttribute('aria-disabled')).toBe('false');
+
+    prevBtn.focus();
+    const prevClickEv = new MouseEvent('click', {
+      bubbles: true,
+      cancelable: true,
+    });
+    prevBtn.dispatchEvent(prevClickEv);
+    expect(prevClickEv.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(prevBtn);
+
+    const prevEnterEv = new KeyboardEvent('keydown', {
+      key: 'Enter',
+      bubbles: true,
+      cancelable: true,
+    });
+    prevBtn.dispatchEvent(prevEnterEv);
+    expect(prevEnterEv.defaultPrevented).toBe(true);
+
+    // 2. Step Next to final item -> Next becomes aria-disabled="true" and retains focus
+    nextBtn.focus();
+    nextBtn.click();
+    await vi.waitFor(() => {
+      flushSync();
+      expect(dialog.querySelector('#offline-article-title')?.textContent).toBe(
+        'Queue Second Story',
+      );
+    });
+    await tick();
+    flushSync();
+
+    expect(nextBtn.disabled).toBe(false);
+    expect(nextBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(document.activeElement).toBe(nextBtn);
+
+    // 3. Activate Save SpinnerButton while mutation is pending -> stays focused with aria-busy="true" & aria-disabled="true"
+    let resolveMutation!: () => void;
+    offlineMocks.enqueueOfflineMutation.mockImplementationOnce(
+      () =>
+        new Promise<undefined>((resolve) => {
+          resolveMutation = () => resolve(undefined);
+        }),
+    );
+
+    const saveBtn = Array.from(
+      dialog.querySelectorAll<HTMLButtonElement>(
+        '[aria-label="Offline article actions"] button',
+      ),
+    ).find((btn) => btn.textContent?.trim() === 'Save')!;
+
+    saveBtn.focus();
+    saveBtn.click();
+    flushSync();
+
+    expect(saveBtn.disabled).toBe(false);
+    expect(saveBtn.getAttribute('aria-busy')).toBe('true');
+    expect(saveBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(document.activeElement).toBe(saveBtn);
+
+    resolveMutation();
+    await vi.waitFor(() => {
+      flushSync();
+      expect(saveBtn.getAttribute('aria-busy')).toBe('false');
+    });
+    await tick();
+    expect(document.activeElement).toBe(saveBtn);
+
+    // 4. Step back to first item, then Hide -> advances to second item and keeps focus inside dialog
+    prevBtn.focus();
+    prevBtn.click();
+    await vi.waitFor(() => {
+      flushSync();
+      expect(dialog.querySelector('#offline-article-title')?.textContent).toBe(
+        'Queue First Story',
+      );
+    });
+    await tick();
+
+    const hideBtn = Array.from(
+      dialog.querySelectorAll<HTMLButtonElement>(
+        '[aria-label="Offline article actions"] button',
+      ),
+    ).find((btn) => btn.textContent?.trim() === 'Hide')!;
+    hideBtn.focus();
+    hideBtn.click();
+    await vi.waitFor(() => {
+      flushSync();
+      expect(dialog.querySelector('#offline-article-title')?.textContent).toBe(
+        'Queue Second Story',
+      );
+    });
+    await tick();
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement).not.toBe(document.body);
+
+    // 5. Hide the final item -> dialog closes and restores focus to opener (never BODY)
+    hideBtn.focus();
+    hideBtn.click();
+    await vi.waitFor(() => {
+      flushSync();
+      expect(dialog.open).toBe(false);
+    });
+    await tick();
+    expect(document.activeElement).toBe(openerBtn);
+    expect(document.activeElement).not.toBe(document.body);
+
+    // 6. Queue navigation that empties the queue bar restores focus to Close
+    sessionStorageMock.setItem(
+      'feed-me-maybe:reader-queue',
+      JSON.stringify({
+        ids: ['q-1', 'q-2'],
+        source: '/saved',
+        scope: 'admin',
+        updatedAt: Date.now(),
+      }),
+    );
+    await openCachedArticle!(cachedOne, { origin: '/saved' });
+    await tick();
+    flushSync();
+
+    const freshNextBtn = getHeaderButton('Next')!;
+    freshNextBtn.focus();
+    // Simulate queue clearing while navigating to q-2 so the queue bar unmounts on arrival
+    sessionStorageMock.removeItem('feed-me-maybe:reader-queue');
+    freshNextBtn.click();
+    await vi.waitFor(() => {
+      flushSync();
+      expect(dialog.querySelector('#offline-article-title')?.textContent).toBe(
+        'Queue Second Story',
+      );
+    });
+    await tick();
+    expect(getHeaderButton('Next')).toBeUndefined();
+    expect(document.activeElement).toBe(closeBtn);
   });
 
   it('opens Browse sources feed links in Unread mode on /inbox and preserves active sort across g a, g u, and brand link', async () => {

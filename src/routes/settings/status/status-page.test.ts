@@ -914,6 +914,7 @@ describe('settings status page load', () => {
           last_http_status INTEGER,
           poll_suspended_reason TEXT,
           redirected_from_url TEXT,
+          source_metadata TEXT,
           auth_password TEXT,
           cookie_header TEXT,
           updated_at INTEGER DEFAULT 0
@@ -1326,5 +1327,139 @@ describe('settings status page load', () => {
     ]) {
       expect(fullOutput).not.toContain(secret);
     }
+  });
+
+  it('prefers source_metadata.pendingRedirectUrl over truncated last_error, matches migrated duplicates, falls back on null metadata, and omits source_metadata from suspendedFeeds', async () => {
+    const longTargetUrl = `https://canonical.example/feeds/${'segment-'.repeat(130)}atom.xml`;
+    const truncatedLastError = `Permanent redirect target ${longTargetUrl.slice(0, 950)}...`;
+    let suspendedQuerySql = '';
+    const collidingLookupArgs: unknown[][] = [];
+
+    mockGetDb.mockReturnValue({
+      prepare: vi.fn((sql: string) => ({
+        get: vi.fn(() => {
+          if (sql.includes('FROM feeds')) return { c: 4 };
+          if (sql.includes('COUNT(jev_score)')) {
+            return { total: 0, scored: 0, missing: 0 };
+          }
+          if (sql.includes('FROM articles')) return { c: 0 };
+          if (sql.includes("status = 'queued'")) return { c: 0 };
+          return undefined;
+        }),
+        all: vi.fn((...args: unknown[]) => {
+          if (
+            sql.includes('FROM feeds') &&
+            sql.includes("COALESCE(poll_suspended_reason, '') != ''")
+          ) {
+            suspendedQuerySql = sql;
+            return [
+              {
+                id: 'susp-truncated',
+                title: 'Truncated Redirect Feed',
+                url: 'https://legacy-long.example/rss',
+                last_error: truncatedLastError,
+                error_count: 1,
+                poll_suspended_reason: 'duplicate_redirect',
+                last_http_status: 301,
+                redirected_from_url: null,
+                source_metadata: JSON.stringify({
+                  pendingRedirectUrl: longTargetUrl,
+                  internalNote: 'must-not-leak',
+                }),
+              },
+              {
+                id: 'susp-null-meta',
+                title: 'Legacy Fallback Feed',
+                url: 'https://legacy-fallback.example/rss',
+                last_error:
+                  'Permanent redirect target https://fallback-target.example/feed.xml is already subscribed.',
+                error_count: 1,
+                poll_suspended_reason: 'duplicate_redirect',
+                last_http_status: 301,
+                redirected_from_url: null,
+                source_metadata: null,
+              },
+              {
+                id: 'susp-bad-meta',
+                title: 'Malformed Metadata Feed',
+                url: 'https://legacy-bad-meta.example/rss',
+                last_error:
+                  'Cross-origin permanent redirect to https://malformed-fallback.example/rss.xml paused.',
+                error_count: 1,
+                poll_suspended_reason: 'auth_redirect',
+                last_http_status: 308,
+                redirected_from_url: null,
+                source_metadata: '{not valid json',
+              },
+            ];
+          }
+          if (sql.includes('redirected_from_url IN')) {
+            collidingLookupArgs.push(args);
+            return [
+              {
+                id: 'migrated-duplicate',
+                title: 'Migrated Canonical Feed',
+                url: 'https://newest.example/feed.xml',
+                redirected_from_url: longTargetUrl,
+              },
+            ];
+          }
+          return [];
+        }),
+      })),
+    });
+    mockIsJevConfigured.mockReturnValue(false);
+    mockIsRankingProviderConfigured.mockReturnValue(false);
+    mockIsSubqConfigured.mockReturnValue(false);
+    mockGetRankingProvider.mockReturnValue('none');
+
+    const result = (await load(eventWithSession('user-session'))) as Exclude<
+      Awaited<ReturnType<typeof load>>,
+      void
+    >;
+
+    expect(suspendedQuerySql).toContain('source_metadata');
+    expect(collidingLookupArgs).toHaveLength(1);
+    expect(collidingLookupArgs[0]).toContain(longTargetUrl);
+    expect(collidingLookupArgs[0]).toContain(
+      'https://fallback-target.example/feed.xml',
+    );
+    expect(collidingLookupArgs[0]).toContain(
+      'https://malformed-fallback.example/rss.xml',
+    );
+
+    expect(result.suspendedFeeds).toHaveLength(3);
+    expect(result.suspendedFeeds?.[0]).toEqual(
+      expect.objectContaining({
+        id: 'susp-truncated',
+        redirect_target_url: longTargetUrl,
+        colliding_feed: {
+          id: 'migrated-duplicate',
+          title: 'Migrated Canonical Feed',
+          url: 'https://newest.example/feed.xml',
+        },
+      }),
+    );
+    expect(result.suspendedFeeds?.[1]).toEqual(
+      expect.objectContaining({
+        id: 'susp-null-meta',
+        redirect_target_url: 'https://fallback-target.example/feed.xml',
+        colliding_feed: null,
+      }),
+    );
+    expect(result.suspendedFeeds?.[2]).toEqual(
+      expect.objectContaining({
+        id: 'susp-bad-meta',
+        redirect_target_url: 'https://malformed-fallback.example/rss.xml',
+        colliding_feed: null,
+      }),
+    );
+
+    for (const feed of result.suspendedFeeds ?? []) {
+      expect('source_metadata' in feed).toBe(false);
+    }
+    expect(JSON.stringify(result.suspendedFeeds)).not.toContain(
+      'must-not-leak',
+    );
   });
 });

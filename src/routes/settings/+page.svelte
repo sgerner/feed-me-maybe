@@ -1,9 +1,9 @@
 <script lang="ts">
-  import { refreshAll } from '$app/navigation';
   import { onMount, tick } from 'svelte';
   import { enhance } from '$app/forms';
   import ThemeChooser from '#lib/components/ThemeChooser.svelte';
   import OpmlImportSummary from '#lib/components/OpmlImportSummary.svelte';
+  import SpinnerButton from '#lib/components/SpinnerButton.svelte';
   import { ARTICLE_OPEN_MODES } from '#lib/constants/article-open-modes.ts';
   import { THEMES } from '#lib/stores/theme.svelte.ts';
   import {
@@ -12,11 +12,8 @@
   } from '#lib/constants/article-sort.ts';
   import { fly } from 'svelte/transition';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
-  import {
-    importOpmlUrlWithToasts,
-    importOpmlWithToasts,
-    type OpmlImportResult,
-  } from '#lib/feeds.ts';
+  import { createOpmlImportController } from '#lib/client/opml-import.ts';
+  import type { OpmlImportResult } from '#lib/feeds.ts';
   import {
     createFocusGuard,
     escapeDismiss,
@@ -114,8 +111,10 @@
   let dataPrivacyOpen = $state(false);
   let savingArticleSettings = $state(false);
   let articleSettingsMessage = $state('');
+  let articleSettingsSubmitEl = $state<HTMLButtonElement | null>(null);
   let savingPolling = $state(false);
   let pollingMessage = $state('');
+  let pollingSubmitEl = $state<HTMLButtonElement | null>(null);
   let opmlImportResult = $state<OpmlImportResult | null>(null);
   let opmlImportError = $state('');
   let opmlErrorsOpen = $state(false);
@@ -201,94 +200,36 @@
   let remoteOpmlUrl = $state('');
   let remoteOpmlInputEl = $state<HTMLInputElement | null>(null);
   let remoteOpmlSubmitEl = $state<HTMLButtonElement | null>(null);
-  let opmlDismissRestoreTarget = $state<'file' | 'url'>('file');
+  let dataPrivacySummaryEl = $state<HTMLElement | null>(null);
 
-  async function dismissOpmlSummary(trigger?: HTMLElement | null) {
-    const focusGuard = createFocusGuard(trigger);
-    opmlImportResult = null;
-    opmlImportError = '';
-    opmlErrorsOpen = false;
-    await tick();
-    focusGuard.restore([
-      () =>
-        opmlDismissRestoreTarget === 'url'
-          ? (remoteOpmlInputEl ?? importOpmlButtonEl)
-          : importOpmlButtonEl,
-      () => importOpmlButtonEl,
-    ]);
-  }
-
-  function buildSettingsOpmlImportOptions(
-    triggerTarget: () => HTMLElement | null,
-    clearUrlOnCleanSuccess = false,
-  ) {
-    return {
-      userScope: String(data.userId || 'admin'),
-      isBusy: () => importingOpml,
-      setBusy: (busy: boolean) => {
-        importingOpml = busy;
-      },
-      onStart: () => {
-        opmlImportResult = null;
-        opmlImportError = '';
-        opmlErrorsOpen = false;
-      },
-      onError: (message: string) => {
-        dataPrivacyOpen = true;
-        opmlImportError = message;
-      },
-      onResult: (result: OpmlImportResult) => {
-        dataPrivacyOpen = true;
-        opmlImportResult = result;
-        opmlErrorsOpen =
-          result.added + result.updated === 0 && result.errors.length > 0;
-        if (clearUrlOnCleanSuccess && result.errors.length === 0) {
-          remoteOpmlUrl = '';
-        }
-      },
-      onInspectErrors: async () => {
-        dataPrivacyOpen = true;
-        opmlErrorsOpen = true;
-        await tick();
-        opmlErrorsDetailsEl?.scrollIntoView?.({
-          behavior: 'smooth',
-          block: 'nearest',
-        });
-        (
-          opmlErrorsDetailsEl?.querySelector('summary') as HTMLElement | null
-        )?.focus();
-      },
-      onImported: async () => {
-        try {
-          await refreshAll();
-        } catch {
-          // Keep post-import summary and error disclosure if background refresh fails.
-        }
-      },
-      trigger: triggerTarget,
-    };
-  }
-
-  function importOpml() {
-    opmlDismissRestoreTarget = 'file';
-    importOpmlWithToasts(
-      buildSettingsOpmlImportOptions(() => importOpmlButtonEl),
-    );
-  }
-
-  async function importRemoteOpml(event: SubmitEvent) {
-    event.preventDefault();
-    const trimmed = remoteOpmlUrl.trim();
-    if (importingOpml || !trimmed) return;
-    opmlDismissRestoreTarget = 'url';
-    await importOpmlUrlWithToasts(
-      trimmed,
-      buildSettingsOpmlImportOptions(
-        () => remoteOpmlSubmitEl ?? remoteOpmlInputEl ?? importOpmlButtonEl,
-        true,
-      ),
-    );
-  }
+  const opmlImport = createOpmlImportController({
+    getUserScope: () => String(data.userId || 'admin'),
+    isBusy: () => importingOpml,
+    setBusy: (busy) => {
+      importingOpml = busy;
+    },
+    setResult: (result) => {
+      opmlImportResult = result;
+    },
+    setError: (message) => {
+      opmlImportError = message;
+    },
+    setErrorsOpen: (open) => {
+      opmlErrorsOpen = open;
+    },
+    getErrorsDetailsEl: () => opmlErrorsDetailsEl,
+    getRemoteUrl: () => remoteOpmlUrl,
+    setRemoteUrl: (value) => {
+      remoteOpmlUrl = value;
+    },
+    getFileTriggerEl: () => importOpmlButtonEl,
+    getRemoteInputEl: () => remoteOpmlInputEl,
+    getRemoteSubmitEl: () => remoteOpmlSubmitEl,
+    fallbackFocus: [() => importOpmlButtonEl, () => dataPrivacySummaryEl],
+    onRevealSummary: () => {
+      dataPrivacyOpen = true;
+    },
+  });
 </script>
 
 <svelte:head>
@@ -473,7 +414,12 @@
     <form
       method="POST"
       action="?/updateArticleSettings"
-      use:enhance={({ formData }) => {
+      use:enhance={({ formData, cancel }) => {
+        if (savingArticleSettings) {
+          cancel();
+          return;
+        }
+        const focusGuard = createFocusGuard(() => articleSettingsSubmitEl);
         const submittedSort = formData.get('defaultArticleSort');
         const submittedFilter = formData.get('defaultFeedFilter');
         savingArticleSettings = true;
@@ -502,6 +448,8 @@
             }
           } finally {
             savingArticleSettings = false;
+            await tick();
+            focusGuard.retain();
           }
         };
       }}
@@ -612,30 +560,33 @@
         </p>
       {/if}
       <div class="flex flex-wrap items-center gap-3">
-        <button
+        <SpinnerButton
+          bind:buttonEl={articleSettingsSubmitEl}
           type="submit"
-          class="btn preset-filled-primary-500 inline-flex min-h-11 items-center gap-2 text-sm"
-          disabled={savingArticleSettings}
-          aria-busy={savingArticleSettings}
+          busy={savingArticleSettings}
+          label="Save reading settings"
+          busyLabel="Saving…"
+          baseClass="btn preset-filled-primary-500 inline-flex min-h-11 items-center gap-2 text-sm"
         >
-          <svg
-            xmlns="http://www.w3.org/2000/svg"
-            width="14"
-            height="14"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2"
-            aria-hidden="true"
-          >
-            <path
-              d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"
-            /><polyline points="17 21 17 13 7 13 7 21" /><polyline
-              points="7 3 7 8 15 8"
-            />
-          </svg>
-          {savingArticleSettings ? 'Saving…' : 'Save reading settings'}
-        </button>
+          {#snippet icon()}
+            <svg
+              xmlns="http://www.w3.org/2000/svg"
+              width="14"
+              height="14"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              aria-hidden="true"
+            >
+              <path
+                d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"
+              /><polyline points="17 21 17 13 7 13 7 21" /><polyline
+                points="7 3 7 8 15 8"
+              />
+            </svg>
+          {/snippet}
+        </SpinnerButton>
         {#if !savingArticleSettings && !(form?.action === 'updateArticleSettings' && form?.error) && (articleSettingsMessage || (form?.action === 'updateArticleSettings' && form?.success))}
           <p
             id="article-settings-status"
@@ -753,7 +704,12 @@
       <form
         method="POST"
         action="?/updatePolling"
-        use:enhance={() => {
+        use:enhance={({ cancel }) => {
+          if (savingPolling) {
+            cancel();
+            return;
+          }
+          const focusGuard = createFocusGuard(() => pollingSubmitEl);
           savingPolling = true;
           pollingMessage = '';
           return async ({ result, update }) => {
@@ -764,6 +720,8 @@
               }
             } finally {
               savingPolling = false;
+              await tick();
+              focusGuard.retain();
             }
           };
         }}
@@ -804,30 +762,33 @@
             Enter a whole number from 1 to 1440 minutes.
           </span>
         </label>
-        <button
+        <SpinnerButton
+          bind:buttonEl={pollingSubmitEl}
           type="submit"
-          class="btn preset-filled-primary-500 inline-flex min-h-11 items-center justify-center gap-2 text-sm"
-          disabled={savingPolling}
-          aria-busy={savingPolling}
+          busy={savingPolling}
+          label="Save"
+          busyLabel="Saving…"
+          baseClass="btn preset-filled-primary-500 inline-flex min-h-11 items-center justify-center gap-2 text-sm"
         >
-          <svg
-            xmlns="http://www.w3.org/2000/svg"
-            width="14"
-            height="14"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2"
-            aria-hidden="true"
-          >
-            <path
-              d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"
-            /><polyline points="17 21 7 21 7 13 17 13 17 21" /><polyline
-              points="7 3 7 8 15 8"
-            />
-          </svg>
-          {savingPolling ? 'Saving…' : 'Save'}
-        </button>
+          {#snippet icon()}
+            <svg
+              xmlns="http://www.w3.org/2000/svg"
+              width="14"
+              height="14"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              aria-hidden="true"
+            >
+              <path
+                d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"
+              /><polyline points="17 21 7 21 7 13 17 13 17 21" /><polyline
+                points="7 3 7 8 15 8"
+              />
+            </svg>
+          {/snippet}
+        </SpinnerButton>
         {#if form?.action === 'updatePolling' && form?.error}
           <p
             id="poll-interval-error"
@@ -861,6 +822,7 @@
     in:fly={{ y: 12, duration: 300, delay: 140 }}
   >
     <summary
+      bind:this={dataPrivacySummaryEl}
       class="flex min-h-11 cursor-pointer list-none items-center justify-between gap-4"
     >
       <span>
@@ -948,8 +910,7 @@
             aria-disabled={importingOpml}
             aria-busy={importingOpml}
             onclick={(event) => {
-              if (guardAriaDisabledClick(event, importingOpml)) return;
-              importOpml();
+              opmlImport.importFile(event);
             }}
             onkeydown={(event) =>
               guardAriaDisabledKeydown(event, importingOpml)}
@@ -972,7 +933,7 @@
           </button>
           <form
             class="flex flex-1 items-center gap-2 sm:min-w-64"
-            onsubmit={(event) => void importRemoteOpml(event)}
+            onsubmit={(event) => void opmlImport.importRemoteUrl(event)}
           >
             <label class="sr-only" for="settings-remote-opml-url">
               Remote OPML URL
@@ -984,13 +945,29 @@
               class="input glass-input min-h-11 min-w-0 flex-1 text-xs"
               bind:value={remoteOpmlUrl}
               placeholder="https://…/feeds.opml"
-              disabled={importingOpml}
+              readonly={importingOpml}
+              aria-disabled={importingOpml ? 'true' : undefined}
+              onkeydown={(event) =>
+                guardAriaDisabledKeydown(event, importingOpml, {
+                  keys: ['Enter'],
+                })}
             />
             <button
               bind:this={remoteOpmlSubmitEl}
               type="submit"
               class="action-btn min-h-11 shrink-0 px-3 py-2 text-xs"
-              disabled={importingOpml || !remoteOpmlUrl.trim()}
+              aria-disabled={importingOpml || !remoteOpmlUrl.trim()}
+              aria-busy={importingOpml}
+              onclick={(event) =>
+                guardAriaDisabledClick(
+                  event,
+                  importingOpml || !remoteOpmlUrl.trim(),
+                )}
+              onkeydown={(event) =>
+                guardAriaDisabledKeydown(
+                  event,
+                  importingOpml || !remoteOpmlUrl.trim(),
+                )}
             >
               Import URL
             </button>
@@ -1021,7 +998,7 @@
           errorMessage={opmlImportError}
           bind:errorsOpen={opmlErrorsOpen}
           bind:detailsEl={opmlErrorsDetailsEl}
-          onDismiss={dismissOpmlSummary}
+          onDismiss={(trigger) => void opmlImport.dismissSummary(trigger)}
         />
       </section>
     </div>

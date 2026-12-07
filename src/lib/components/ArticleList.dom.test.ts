@@ -796,7 +796,7 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
         }),
       );
       flushSync();
-      expect(boostButton.disabled).toBe(false);
+      expect(boostButton.getAttribute('aria-disabled')).not.toBe('true');
     });
     expect(boostButton.hasAttribute('aria-pressed')).toBe(false);
 
@@ -831,7 +831,7 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
         }),
       );
       flushSync();
-      expect(boostButton.disabled).toBe(false);
+      expect(boostButton.getAttribute('aria-disabled')).not.toBe('true');
     });
     expect(boostButton.hasAttribute('aria-pressed')).toBe(false);
 
@@ -885,7 +885,7 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
         }),
       );
       flushSync();
-      expect(boostButton.disabled).toBe(false);
+      expect(boostButton.getAttribute('aria-disabled')).not.toBe('true');
     });
 
     csrfMocks.fetchWithCsrf.mockClear();
@@ -930,7 +930,7 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
         }),
       );
       flushSync();
-      expect(boostButton.disabled).toBe(false);
+      expect(boostButton.getAttribute('aria-disabled')).not.toBe('true');
     });
 
     // 3. Unliking a previously liked auto-hidden card clears thumbs_up while keeping hidden=true (even when keepHiddenCards=false)

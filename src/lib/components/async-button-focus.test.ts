@@ -45,7 +45,9 @@ type TestMocks = {
   syncFeeds: Mock<(...args: any[]) => any>;
   retryFailedCrawls: Mock<(...args: any[]) => any>;
   importOpmlWithToasts: Mock<(...args: any[]) => any>;
+  importOpmlUrlWithToasts: Mock<(...args: any[]) => any>;
   openOpmlImportPicker: Mock<(...args: any[]) => any>;
+  importOpmlUrl: Mock<(...args: any[]) => any>;
   reconcileOpmlOfflineCache: Mock<(...args: any[]) => any>;
   fetchWithCsrf: Mock<(...args: any[]) => any>;
   addToast: Mock<(...args: any[]) => any>;
@@ -489,6 +491,30 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
       'utf8',
     );
     const focusBridgeUrl = pathToFileURL(focusBridgePath).href;
+    const realTriageUrl = pathToFileURL(
+      path.join(repoRoot, 'src/lib/client/triage.ts'),
+    ).href;
+    const triageBridgePath = path.join(tempDir, 'triage-bridge.mjs');
+    fs.writeFileSync(
+      triageBridgePath,
+      [
+        `export * from ${JSON.stringify(realTriageUrl)};`,
+        'export async function executeArticleTriage(params) {',
+        '  const res = await fetch(`/api/articles/${params.articleId}/interact`, {',
+        '    method: "POST",',
+        '    headers: { "Content-Type": "application/json" },',
+        '    body: JSON.stringify({ type: params.action }),',
+        '  });',
+        '  if (!res.ok) {',
+        '    throw new Error(`HTTP ${res.status}`);',
+        '  }',
+        '  const payload = await res.json();',
+        '  return { mode: "online", after: payload?.after };',
+        '}',
+      ].join('\n'),
+      'utf8',
+    );
+    const triageBridgeUrl = pathToFileURL(triageBridgePath).href;
     const stubsPath = path.join(tempDir, 'stubs.mjs');
     fs.writeFileSync(
       stubsPath,
@@ -514,10 +540,10 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
         'export const isErroredFeed = () => false;',
         'export const resolveFeedDisplayStatus = () => "healthy";',
         'export const openOpmlImportPicker = (...args) => globalThis.__asyncButtonFocusMocks.openOpmlImportPicker(...args);',
-        'export const importOpmlUrl = async () => undefined;',
+        'export const importOpmlUrl = (...args) => globalThis.__asyncButtonFocusMocks.importOpmlUrl(...args);',
         'export const reconcileOpmlOfflineCache = (...args) => globalThis.__asyncButtonFocusMocks.reconcileOpmlOfflineCache(...args);',
         'export const importOpmlWithToasts = (...args) => globalThis.__asyncButtonFocusMocks.importOpmlWithToasts(...args);',
-        'export const importOpmlUrlWithToasts = async () => undefined;',
+        'export const importOpmlUrlWithToasts = (...args) => globalThis.__asyncButtonFocusMocks.importOpmlUrlWithToasts(...args);',
         'export const buildOpmlExportHref = () => "/api/opml/export";',
         'export const fetchWithCsrf = (...args) => globalThis.__asyncButtonFocusMocks.fetchWithCsrf(...args);',
         'export const isUnauthorizedError = () => false;',
@@ -585,6 +611,34 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
       '#lib/stores/toast.svelte.ts',
       '#lib/offline/index.ts',
     ]);
+
+    const opmlImportBridgePath = path.join(tempDir, 'opml-import-bridge.ts');
+    fs.writeFileSync(
+      opmlImportBridgePath,
+      fs
+        .readFileSync(
+          path.join(repoRoot, 'src/lib/client/opml-import.ts'),
+          'utf8',
+        )
+        .replace(
+          /from\s+['"]svelte['"]/g,
+          `from ${JSON.stringify(svelteClientUrl)}`,
+        )
+        .replace(
+          /from\s+['"]\$app\/navigation['"]/g,
+          `from ${JSON.stringify(stubsUrl)}`,
+        )
+        .replace(
+          /from\s+['"]#lib\/feeds\.ts['"]/g,
+          `from ${JSON.stringify(stubsUrl)}`,
+        )
+        .replace(
+          /from\s+['"]#lib\/utils\/focus\.ts['"]/g,
+          `from ${JSON.stringify(focusBridgeUrl)}`,
+        ),
+      'utf8',
+    );
+    const opmlImportBridgeUrl = pathToFileURL(opmlImportBridgePath).href;
 
     const compiledSvelteCache = new Map<string, string>();
     let fileCounter = 0;
@@ -665,6 +719,30 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
           code = code.replaceAll(
             `from "${spec}"`,
             `from ${JSON.stringify(focusBridgeUrl)}`,
+          );
+          continue;
+        }
+
+        if (spec === '#lib/client/opml-import.ts') {
+          code = code.replaceAll(
+            `from '${spec}'`,
+            `from ${JSON.stringify(opmlImportBridgeUrl)}`,
+          );
+          code = code.replaceAll(
+            `from "${spec}"`,
+            `from ${JSON.stringify(opmlImportBridgeUrl)}`,
+          );
+          continue;
+        }
+
+        if (spec === '#lib/client/triage.ts') {
+          code = code.replaceAll(
+            `from '${spec}'`,
+            `from ${JSON.stringify(triageBridgeUrl)}`,
+          );
+          code = code.replaceAll(
+            `from "${spec}"`,
+            `from ${JSON.stringify(triageBridgeUrl)}`,
           );
           continue;
         }
@@ -780,7 +858,9 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
       syncFeeds: vi.fn().mockResolvedValue(true),
       retryFailedCrawls: vi.fn().mockResolvedValue({ queuedCount: 1 }),
       importOpmlWithToasts: vi.fn(),
+      importOpmlUrlWithToasts: vi.fn().mockResolvedValue(undefined),
       openOpmlImportPicker: vi.fn(),
+      importOpmlUrl: vi.fn().mockResolvedValue(undefined),
       reconcileOpmlOfflineCache: vi.fn().mockResolvedValue(undefined),
       fetchWithCsrf: vi.fn().mockResolvedValue({
         ok: true,
@@ -4113,6 +4193,744 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
       expect((document.activeElement as HTMLElement | null)?.id).toBe(
         'memory-preferences-heading',
       );
+    });
+  });
+  describe('ArticleList in-place triage aria-disabled focus retention', () => {
+    function makeArticle(id: string, overrides: Record<string, unknown> = {}) {
+      return {
+        id,
+        url: `https://example.com/${id}`,
+        title: `Story ${id}`,
+        feed_title: 'Systems Daily',
+        read: true,
+        saved: false,
+        hidden: false,
+        thumbs_up: false,
+        thumbs_down: false,
+        boosted: false,
+        ...overrides,
+      };
+    }
+
+    it('keeps Keep & boost focusable with aria-disabled/aria-busy in flight, blocks duplicate activations, and retains focus after finally', async () => {
+      const target = mountComponent(ArticleListClient, {
+        articles: [makeArticle('b1', { title: 'Boostable Story' })],
+        feedbackMode: 'boost',
+        keepHiddenCards: true,
+        showInfiniteScroll: false,
+      });
+      await flushUi();
+
+      const boostBtn = target.querySelector(
+        'button[aria-label="Keep & boost Boostable Story"]',
+      ) as HTMLButtonElement | null;
+      expect(boostBtn).not.toBeNull();
+      boostBtn!.focus();
+      expect(document.activeElement).toBe(boostBtn);
+
+      const deferred = createDeferred<{
+        ok: boolean;
+        status: number;
+        json: () => Promise<unknown>;
+      }>();
+      fetchMock.mockReturnValueOnce(deferred.promise);
+
+      boostBtn!.click();
+      await flushUi();
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(boostBtn!.hasAttribute('disabled')).toBe(false);
+      expect(boostBtn!.getAttribute('aria-disabled')).toBe('true');
+      expect(boostBtn!.getAttribute('aria-busy')).toBe('true');
+      expect(document.activeElement).toBe(boostBtn);
+
+      // Duplicate pointer, Enter, and Space activations are blocked while pending
+      boostBtn!.click();
+      const enterEvent = pressKey(boostBtn!, 'Enter');
+      const spaceEvent = pressKey(boostBtn!, ' ');
+      await flushUi();
+      expect(enterEvent.defaultPrevented).toBe(true);
+      expect(spaceEvent.defaultPrevented).toBe(true);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      deferred.resolve(
+        new Response(
+          JSON.stringify({
+            after: {
+              read: true,
+              saved: false,
+              hidden: false,
+              thumbsUp: true,
+              thumbsDown: false,
+              boosted: true,
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      await flushUi();
+
+      expect(boostBtn!.getAttribute('aria-disabled')).toBe('false');
+      expect(boostBtn!.getAttribute('aria-busy')).toBe('false');
+      expect(document.activeElement).toBe(boostBtn);
+    });
+
+    it('moves focus across Hide <-> Restore in-place swaps on History cards, blocks duplicates, and restores on rollback', async () => {
+      const target = mountComponent(ArticleListClient, {
+        articles: [
+          makeArticle('h1', { title: 'History Story', hidden: false }),
+        ],
+        historyOnly: true,
+        keepHiddenCards: true,
+        matchesArticleFilter: () => true,
+        showInfiniteScroll: false,
+      });
+      await flushUi();
+
+      const hideBtn = target.querySelector(
+        'button[aria-label="Hide History Story"]',
+      ) as HTMLButtonElement | null;
+      expect(hideBtn).not.toBeNull();
+      hideBtn!.focus();
+      expect(document.activeElement).toBe(hideBtn);
+
+      const hideDeferred = createDeferred<Response>();
+      fetchMock.mockReturnValueOnce(hideDeferred.promise);
+
+      hideBtn!.click();
+      await flushUi();
+
+      // Hide swapped in place to Restore; focus moved to Restore (never document.body)
+      const restoreBtn = target.querySelector(
+        'button[aria-label="Restore History Story"]',
+      ) as HTMLButtonElement | null;
+      expect(restoreBtn).not.toBeNull();
+      expect(document.activeElement).toBe(restoreBtn);
+      expect(restoreBtn!.hasAttribute('disabled')).toBe(false);
+      expect(restoreBtn!.getAttribute('aria-disabled')).toBe('true');
+      expect(restoreBtn!.getAttribute('aria-busy')).toBe('true');
+
+      // Duplicate click/Enter/Space blocked while pending
+      restoreBtn!.click();
+      expect(pressKey(restoreBtn!, 'Enter').defaultPrevented).toBe(true);
+      expect(pressKey(restoreBtn!, ' ').defaultPrevented).toBe(true);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      hideDeferred.resolve(
+        new Response(
+          JSON.stringify({
+            after: {
+              read: true,
+              saved: false,
+              hidden: true,
+              thumbsUp: false,
+              thumbsDown: false,
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      await flushUi();
+
+      expect(document.activeElement).toBe(restoreBtn);
+      expect(restoreBtn!.getAttribute('aria-disabled')).toBe('false');
+      expect(restoreBtn!.getAttribute('aria-busy')).toBe('false');
+
+      // Now activate Restore and fail with HTTP 500 -> rolls back to Restore with focus preserved
+      const restoreDeferred = createDeferred<Response>();
+      fetchMock.mockReturnValueOnce(restoreDeferred.promise);
+
+      restoreBtn!.click();
+      await flushUi();
+
+      const swappedHideBtn = target.querySelector(
+        'button[aria-label="Hide History Story"]',
+      ) as HTMLButtonElement | null;
+      expect(swappedHideBtn).not.toBeNull();
+      expect(document.activeElement).toBe(swappedHideBtn);
+      expect(swappedHideBtn!.getAttribute('aria-disabled')).toBe('true');
+
+      restoreDeferred.resolve(
+        new Response(JSON.stringify({ error: 'Server error' }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      await flushUi();
+
+      const rolledBackRestoreBtn = target.querySelector(
+        'button[aria-label="Restore History Story"]',
+      ) as HTMLButtonElement | null;
+      expect(rolledBackRestoreBtn).not.toBeNull();
+      expect(document.activeElement).toBe(rolledBackRestoreBtn);
+      expect(rolledBackRestoreBtn!.getAttribute('aria-disabled')).toBe('false');
+    });
+
+    it('keeps Dislike and hide focusable with aria-disabled in flight and retains focus on card when card stays mounted', async () => {
+      const target = mountComponent(ArticleListClient, {
+        articles: [
+          makeArticle('d1', { title: 'Dislikeable Story', hidden: false }),
+        ],
+        historyOnly: true,
+        keepHiddenCards: true,
+        matchesArticleFilter: () => true,
+        showInfiniteScroll: false,
+      });
+      await flushUi();
+
+      const dislikeBtn = target.querySelector(
+        'button[aria-label="Dislike and hide Dislikeable Story"]',
+      ) as HTMLButtonElement | null;
+      expect(dislikeBtn).not.toBeNull();
+      dislikeBtn!.focus();
+      expect(document.activeElement).toBe(dislikeBtn);
+
+      const dislikeDeferred = createDeferred<Response>();
+      fetchMock.mockReturnValueOnce(dislikeDeferred.promise);
+
+      dislikeBtn!.click();
+      await flushUi();
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(document.activeElement).not.toBe(document.body);
+      expect(
+        target.querySelector('#article-d1')?.contains(document.activeElement),
+      ).toBe(true);
+      if (dislikeBtn!.isConnected) {
+        expect(dislikeBtn!.hasAttribute('disabled')).toBe(false);
+        expect(dislikeBtn!.getAttribute('aria-disabled')).toBe('true');
+        expect(dislikeBtn!.getAttribute('aria-busy')).toBe('true');
+        dislikeBtn!.click();
+        expect(pressKey(dislikeBtn!, 'Enter').defaultPrevented).toBe(true);
+        expect(pressKey(dislikeBtn!, ' ').defaultPrevented).toBe(true);
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+      }
+
+      dislikeDeferred.resolve(
+        new Response(
+          JSON.stringify({
+            after: {
+              read: true,
+              saved: false,
+              hidden: true,
+              thumbsUp: false,
+              thumbsDown: true,
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+      await flushUi();
+      await flushUi();
+
+      expect(document.activeElement).not.toBe(document.body);
+      expect(
+        target.querySelector('#article-d1')?.contains(document.activeElement),
+      ).toBe(true);
+    });
+  });
+
+  describe('Targeted focus-safe states and origin fixes across /feeds, /feeds/[id], /onboarding, and /settings', () => {
+    it('restores focus to #feeds-export-opml-trigger when activating export links in #feeds-export-opml-menu', async () => {
+      const state = svelteInternalClient.proxy({
+        data: {
+          userId: 'admin',
+          feeds: [
+            {
+              id: 'feed-1',
+              title: 'Alpha Feed',
+              url: 'https://alpha.example/rss',
+              category: 'Tech',
+              enabled: true,
+              error_count: 0,
+              unread_count: 3,
+              visible_count: 5,
+            },
+            {
+              id: 'feed-2',
+              title: 'Beta Feed',
+              url: 'https://beta.example/rss',
+              category: '',
+              enabled: true,
+              error_count: 0,
+              unread_count: 1,
+              visible_count: 2,
+            },
+          ],
+          categories: ['Tech'],
+          proxyAvailable: false,
+        },
+      });
+
+      const target = mountComponent(
+        FeedsPageClient,
+        state,
+        document.getElementById('app') as HTMLElement,
+        new Map([['openAddFeed', () => undefined]]),
+      );
+      await flushUi();
+
+      const trigger = target.querySelector(
+        '#feeds-export-opml-trigger',
+      ) as HTMLButtonElement;
+      expect(trigger).not.toBeNull();
+
+      // Open menu and activate "Active only"
+      trigger.focus();
+      trigger.click();
+      await flushUi();
+
+      const menu = target.querySelector(
+        '#feeds-export-opml-menu',
+      ) as HTMLElement;
+      expect(menu).not.toBeNull();
+      const activeLink = Array.from(menu.querySelectorAll('a')).find((a) =>
+        a.textContent?.includes('Active only'),
+      ) as HTMLAnchorElement;
+      expect(activeLink).not.toBeNull();
+      activeLink.focus();
+      expect(document.activeElement).toBe(activeLink);
+
+      activeLink.click();
+      await flushUi();
+
+      expect(target.querySelector('#feeds-export-opml-menu')).toBeNull();
+      expect(document.activeElement).toBe(trigger);
+
+      // Re-open menu and activate a category folder link ("Tech")
+      trigger.click();
+      await flushUi();
+      const catLink = Array.from(
+        target.querySelectorAll('#feeds-export-opml-menu a'),
+      ).find((a) => a.textContent?.includes('Tech')) as HTMLAnchorElement;
+      expect(catLink).not.toBeNull();
+      catLink.focus();
+      catLink.click();
+      await flushUi();
+
+      expect(target.querySelector('#feeds-export-opml-menu')).toBeNull();
+      expect(document.activeElement).toBe(trigger);
+    });
+
+    it('keeps focus visible on /feeds bulk, inline category, group rename/ungroup, and remote OPML controls during async requests', async () => {
+      const state = svelteInternalClient.proxy({
+        data: {
+          userId: 'admin',
+          feeds: [
+            {
+              id: 'feed-1',
+              title: 'Alpha Feed',
+              url: 'https://alpha.example/rss',
+              category: 'Tech',
+              enabled: true,
+              error_count: 0,
+              unread_count: 3,
+              visible_count: 5,
+            },
+          ],
+          categories: ['Tech'],
+          proxyAvailable: false,
+        },
+      });
+
+      const target = mountComponent(
+        FeedsPageClient,
+        state,
+        document.getElementById('app') as HTMLElement,
+        new Map([['openAddFeed', () => undefined]]),
+      );
+      await flushUi();
+
+      // 1. Bulk actions bar: Retry stays focused during batchPending; Export OPML stays focusable without tabindex=-1; bulk category input uses readonly + aria-disabled
+      const selectCheckbox = target.querySelector(
+        'input[type="checkbox"][aria-label="Select Alpha Feed"]',
+      ) as HTMLInputElement;
+      selectCheckbox.checked = true;
+      selectCheckbox.dispatchEvent(new Event('change', { bubbles: true }));
+      await flushUi();
+
+      const bulkRegion = target.querySelector(
+        '[role="region"][aria-label="Bulk feed actions"]',
+      ) as HTMLElement;
+      expect(bulkRegion).not.toBeNull();
+
+      const retryBtn = findButtonByText(bulkRegion, 'Retry');
+      const exportBulkLink = Array.from(bulkRegion.querySelectorAll('a')).find(
+        (a) => a.textContent?.trim() === 'Export OPML',
+      ) as HTMLAnchorElement;
+      const bulkCategoryInput = bulkRegion.querySelector(
+        'input[aria-label="Category for selected feeds"]',
+      ) as HTMLInputElement;
+
+      const batchDeferred = createDeferred<{
+        ok: boolean;
+        status: number;
+        json: () => Promise<unknown>;
+      }>();
+      mocks.fetchWithCsrf.mockReturnValueOnce(batchDeferred.promise);
+
+      retryBtn.focus();
+      retryBtn.click();
+      await flushUi();
+
+      expect(document.activeElement).toBe(retryBtn);
+      expect(retryBtn.hasAttribute('disabled')).toBe(false);
+      expect(retryBtn.getAttribute('aria-disabled')).toBe('true');
+      expect(retryBtn.getAttribute('aria-busy')).toBe('true');
+
+      expect(exportBulkLink.getAttribute('aria-disabled')).toBe('true');
+      expect(exportBulkLink.getAttribute('tabindex')).toBeNull();
+      const blockedExportClick = new Event('click', {
+        bubbles: true,
+        cancelable: true,
+      });
+      exportBulkLink.dispatchEvent(blockedExportClick);
+      expect(blockedExportClick.defaultPrevented).toBe(true);
+      const blockedExportEnter = pressKey(exportBulkLink, 'Enter');
+      expect(blockedExportEnter.defaultPrevented).toBe(true);
+
+      expect(bulkCategoryInput.hasAttribute('disabled')).toBe(false);
+      expect(bulkCategoryInput.readOnly).toBe(true);
+      expect(bulkCategoryInput.getAttribute('aria-disabled')).toBe('true');
+      const blockedBulkInputEnter = pressKey(bulkCategoryInput, 'Enter');
+      expect(blockedBulkInputEnter.defaultPrevented).toBe(true);
+
+      batchDeferred.resolve({
+        ok: false,
+        status: 500,
+        json: async () => ({ error: 'Retry failed' }),
+      });
+      await flushUi();
+      expect(document.activeElement).toBe(retryBtn);
+
+      // Clear selection to avoid cluttering subsequent checks
+      findButtonByText(bulkRegion, 'Clear').click();
+      await flushUi();
+
+      // 2. Inline category edit keeps input focused with readonly + aria-disabled during save
+      const editCatBtn = target.querySelector(
+        '#feed-edit-category-feed-1',
+      ) as HTMLButtonElement;
+      editCatBtn.click();
+      await flushUi();
+
+      const catInput = target.querySelector(
+        '#feed-category-input-feed-1',
+      ) as HTMLInputElement;
+      catInput.value = 'Systems';
+      catInput.dispatchEvent(new Event('input', { bubbles: true }));
+      catInput.focus();
+
+      const catDeferred = createDeferred<{
+        ok: boolean;
+        status: number;
+        json: () => Promise<unknown>;
+      }>();
+      mocks.fetchWithCsrf.mockReturnValueOnce(catDeferred.promise);
+
+      catInput
+        .closest('form')!
+        .dispatchEvent(
+          new Event('submit', { bubbles: true, cancelable: true }),
+        );
+      await flushUi();
+
+      expect(document.activeElement).toBe(catInput);
+      expect(catInput.hasAttribute('disabled')).toBe(false);
+      expect(catInput.readOnly).toBe(true);
+      expect(catInput.getAttribute('aria-disabled')).toBe('true');
+      expect(pressKey(catInput, 'Enter').defaultPrevented).toBe(true);
+
+      catDeferred.resolve({
+        ok: false,
+        status: 400,
+        json: async () => ({ error: 'Invalid category' }),
+      });
+      await flushUi();
+      expect(document.activeElement).toBe(catInput);
+      findButtonByText(catInput.closest('form')!, 'Cancel').click();
+      await flushUi();
+
+      // 3. Group rename keeps input focused with readonly + aria-disabled during save
+      const renameGroupBtn = target.querySelector(
+        '#feed-group-rename-btn-Tech',
+      ) as HTMLButtonElement;
+      renameGroupBtn.click();
+      await flushUi();
+
+      const renameInput = target.querySelector(
+        '#feed-group-rename-input-Tech',
+      ) as HTMLInputElement;
+      renameInput.value = 'Engineering';
+      renameInput.dispatchEvent(new Event('input', { bubbles: true }));
+      renameInput.focus();
+
+      const renameDeferred = createDeferred<{
+        ok: boolean;
+        status: number;
+        json: () => Promise<unknown>;
+      }>();
+      mocks.fetchWithCsrf.mockReturnValueOnce(renameDeferred.promise);
+
+      renameInput
+        .closest('form')!
+        .dispatchEvent(
+          new Event('submit', { bubbles: true, cancelable: true }),
+        );
+      await flushUi();
+
+      expect(document.activeElement).toBe(renameInput);
+      expect(renameInput.hasAttribute('disabled')).toBe(false);
+      expect(renameInput.readOnly).toBe(true);
+      expect(renameInput.getAttribute('aria-disabled')).toBe('true');
+      expect(pressKey(renameInput, 'Enter').defaultPrevented).toBe(true);
+
+      renameDeferred.resolve({
+        ok: false,
+        status: 500,
+        json: async () => ({ error: 'Rename failed' }),
+      });
+      await flushUi();
+      expect(document.activeElement).toBe(renameInput);
+
+      // 4. Remote OPML URL input stays focused with readonly + aria-disabled during import
+      const remoteInput = target.querySelector(
+        '#feeds-remote-opml-url',
+      ) as HTMLInputElement;
+      remoteInput.value = 'https://example.com/feeds.opml';
+      remoteInput.dispatchEvent(new Event('input', { bubbles: true }));
+      remoteInput.focus();
+
+      const opmlDeferred = createDeferred<void>();
+      mocks.importOpmlUrlWithToasts.mockImplementationOnce(
+        async (
+          _url: string,
+          options?: { setBusy?: (busy: boolean) => void },
+        ) => {
+          options?.setBusy?.(true);
+          await opmlDeferred.promise;
+          options?.setBusy?.(false);
+        },
+      );
+
+      remoteInput
+        .closest('form')!
+        .dispatchEvent(
+          new Event('submit', { bubbles: true, cancelable: true }),
+        );
+      await flushUi();
+
+      expect(document.activeElement).toBe(remoteInput);
+      expect(remoteInput.hasAttribute('disabled')).toBe(false);
+      expect(remoteInput.readOnly).toBe(true);
+      expect(remoteInput.getAttribute('aria-disabled')).toBe('true');
+      expect(pressKey(remoteInput, 'Enter').defaultPrevented).toBe(true);
+
+      opmlDeferred.resolve();
+      await flushUi();
+      expect(document.activeElement).toBe(remoteInput);
+      expect(remoteInput.readOnly).toBe(false);
+    });
+
+    it('keeps Retry now focused during /feeds/[id] suspension sync and moves focus to Refresh feed when recovery unmounts the banner', async () => {
+      mocks.page.url = new URL('http://localhost/feeds/f-susp');
+      const state = svelteInternalClient.proxy({
+        data: {
+          articles: [],
+          feed: {
+            id: 'f-susp',
+            title: 'Suspended Feed',
+            url: 'https://example.com/rss',
+            enabled: true,
+            error_count: 5,
+            poll_suspended_reason: 'error_limit',
+            poll_suspended_at: Date.now() - 60_000,
+            last_error: 'HTTP 503',
+          },
+          feedId: 'f-susp',
+          page: 1,
+          totalPages: 1,
+          proxyAvailable: false,
+        },
+      });
+
+      const target = mountComponent(FeedDetailPageClient, state);
+      await flushUi();
+
+      const retryNowBtn = findButtonByText(target, 'Retry now');
+      const refreshBtn = findButtonByText(target, 'Refresh feed');
+      expect(retryNowBtn).not.toBeNull();
+      expect(refreshBtn).not.toBeNull();
+
+      retryNowBtn.focus();
+      expect(document.activeElement).toBe(retryNowBtn);
+
+      const syncDeferred = createDeferred<'completed'>();
+      mocks.syncFeed.mockReturnValueOnce(syncDeferred.promise);
+      mocks.refreshAll.mockImplementationOnce(async () => {
+        state.data.feed = {
+          ...state.data.feed,
+          error_count: 0,
+          poll_suspended_reason: null as unknown as string,
+          poll_suspended_at: null as unknown as number,
+          last_error: null as unknown as string,
+        };
+      });
+
+      retryNowBtn.click();
+      await flushUi();
+
+      // Focus stays on Retry now while syncing
+      expect(document.activeElement).toBe(retryNowBtn);
+      expect(retryNowBtn.hasAttribute('disabled')).toBe(false);
+      expect(retryNowBtn.getAttribute('aria-disabled')).toBe('true');
+      expect(retryNowBtn.getAttribute('aria-busy')).toBe('true');
+
+      syncDeferred.resolve('completed');
+      await flushUi();
+
+      // Recovery unmounts the suspension banner and moves focus to Refresh feed
+      expect(retryNowBtn.isConnected).toBe(false);
+      expect(document.activeElement).toBe(refreshBtn);
+    });
+
+    it('keeps remote OPML URL input focus-safe on /onboarding during import', async () => {
+      const onboardingTarget = mountComponent(OnboardingPageClient, {});
+      await flushUi();
+
+      const onboardingInput = onboardingTarget.querySelector(
+        '#onboarding-remote-opml-url',
+      ) as HTMLInputElement;
+      onboardingInput.value = 'https://example.com/onboarding.opml';
+      onboardingInput.dispatchEvent(new Event('input', { bubbles: true }));
+      onboardingInput.focus();
+
+      const onboardingDeferred = createDeferred<void>();
+      mocks.importOpmlUrl.mockImplementationOnce(
+        async (
+          _url: string,
+          options?: { setBusy?: (busy: boolean) => void },
+        ) => {
+          options?.setBusy?.(true);
+          await onboardingDeferred.promise;
+          options?.setBusy?.(false);
+        },
+      );
+
+      onboardingInput
+        .closest('form')!
+        .dispatchEvent(
+          new Event('submit', { bubbles: true, cancelable: true }),
+        );
+      await flushUi();
+
+      expect(document.activeElement).toBe(onboardingInput);
+      expect(onboardingInput.hasAttribute('disabled')).toBe(false);
+      expect(onboardingInput.readOnly).toBe(true);
+      expect(onboardingInput.getAttribute('aria-disabled')).toBe('true');
+      expect(pressKey(onboardingInput, 'Enter').defaultPrevented).toBe(true);
+
+      onboardingDeferred.resolve();
+      await flushUi();
+      expect(document.activeElement).toBe(onboardingInput);
+    });
+
+    it('keeps remote OPML URL input and Import URL submit button focus-safe on /settings (including clean URL clearing)', async () => {
+      const settingsTarget = mountComponent(SettingsPageClient, {
+        data: {
+          userId: 'admin',
+          rankingProvider: 'jev',
+          rankingProviderConfigured: { jev: true, subq: false },
+          globalSettings: {
+            articleOpenMode: 'app',
+            hideOnOpen: false,
+            defaultArticleSort: 'newest',
+            defaultFeedFilter: 'all',
+          },
+        },
+      });
+      await flushUi();
+
+      const settingsImportOpmlBtn = findButtonByText(
+        settingsTarget,
+        'Import OPML',
+      );
+      const settingsInput = settingsTarget.querySelector(
+        '#settings-remote-opml-url',
+      ) as HTMLInputElement;
+      const settingsForm = settingsInput.closest('form') as HTMLFormElement;
+      const settingsSubmit = findButtonByText(settingsForm, 'Import URL');
+
+      // Initially empty URL -> submit button uses aria-disabled (not native disabled)
+      expect(settingsSubmit.hasAttribute('disabled')).toBe(false);
+      expect(settingsSubmit.getAttribute('aria-disabled')).toBe('true');
+
+      settingsInput.value = 'https://example.com/settings.opml';
+      settingsInput.dispatchEvent(new Event('input', { bubbles: true }));
+      await flushUi();
+      expect(settingsSubmit.getAttribute('aria-disabled')).toBe('false');
+
+      let capturedFallbackFocus: unknown;
+      const settingsDeferred = createDeferred<void>();
+      mocks.importOpmlUrlWithToasts.mockImplementationOnce(
+        async (
+          _url: string,
+          options?: {
+            setBusy?: (busy: boolean) => void;
+            onResult?: (result: {
+              imported: number;
+              added: number;
+              updated: number;
+              unchanged: number;
+              errors: string[];
+            }) => void;
+            fallbackFocus?: unknown;
+          },
+        ) => {
+          capturedFallbackFocus = options?.fallbackFocus;
+          options?.setBusy?.(true);
+          await settingsDeferred.promise;
+          options?.onResult?.({
+            imported: 1,
+            added: 1,
+            updated: 0,
+            unchanged: 0,
+            errors: [],
+          });
+          options?.setBusy?.(false);
+        },
+      );
+
+      settingsSubmit.focus();
+      settingsSubmit.click();
+      await flushUi();
+
+      expect(document.activeElement).toBe(settingsSubmit);
+      expect(settingsSubmit.hasAttribute('disabled')).toBe(false);
+      expect(settingsSubmit.getAttribute('aria-disabled')).toBe('true');
+      expect(settingsSubmit.getAttribute('aria-busy')).toBe('true');
+      expect(settingsInput.hasAttribute('disabled')).toBe(false);
+      expect(settingsInput.readOnly).toBe(true);
+      expect(settingsInput.getAttribute('aria-disabled')).toBe('true');
+
+      // Verify fallbackFocus resolves to the settings import button
+      expect(Array.isArray(capturedFallbackFocus)).toBe(true);
+      const fallbackResolvers = capturedFallbackFocus as Array<
+        () => HTMLElement | null
+      >;
+      expect(fallbackResolvers[0]?.()).toBe(settingsImportOpmlBtn);
+
+      // Clean success clears remoteOpmlUrl without dropping focus to BODY
+      settingsDeferred.resolve();
+      await flushUi();
+      expect(settingsInput.value).toBe('');
+      expect(settingsSubmit.hasAttribute('disabled')).toBe(false);
+      expect(settingsSubmit.getAttribute('aria-disabled')).toBe('true');
+      expect(document.activeElement).toBe(settingsSubmit);
+      expect(document.activeElement).not.toBe(document.body);
     });
   });
 });

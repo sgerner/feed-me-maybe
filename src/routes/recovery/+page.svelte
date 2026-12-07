@@ -21,6 +21,7 @@
     recordMutationWatermarkAndRefreshIfRolledBack,
   } from '#lib/client/watermark-sync.ts';
   import LoadingState from '#lib/components/LoadingState.svelte';
+  import SpinnerButton from '#lib/components/SpinnerButton.svelte';
   import {
     applyCompensatingUndoToRecoveryArticle,
     buildCompensatingRecoveryUndoMutations,
@@ -50,12 +51,15 @@
     findElementById,
     focusElement,
     guardAriaDisabledClick,
+    guardAriaDisabledKeydown,
     isAriaDisabled,
     restorePaginationFocus,
     type FocusGuard,
   } from '#lib/utils/focus.ts';
   import {
     canTriggerSingleKeyShortcut,
+    getSingleKeyShortcutsEnabled,
+    isModalTargetOrOpen,
     SHORTCUT_SHELL_CONTEXT_KEY,
     type ShortcutKeyEvent,
     type ShortcutShellContext,
@@ -122,6 +126,7 @@
   let batchRestoreButtonEl = $state<HTMLButtonElement | null>(null);
   let batchBoostButtonEl = $state<HTMLButtonElement | null>(null);
   let loadMoreButtonEl = $state<HTMLButtonElement | null>(null);
+  let retryRecoveryButtonEl = $state<HTMLButtonElement | null>(null);
   let nextCursor = $state<string | null>(null);
   let boundedNextCursor = $state<string | null>(null);
   let offlineFallback = $state(false);
@@ -566,11 +571,17 @@
     options: {
       append?: boolean;
       silent?: boolean;
+      preserveError?: boolean;
       trigger?: HTMLElement | null;
     } = {},
-  ) {
-    const { append = false, silent = false, trigger } = options;
-    if (append && (!nextCursor || loadingMore || batchRestoring)) return;
+  ): Promise<boolean> {
+    const {
+      append = false,
+      silent = false,
+      preserveError = false,
+      trigger,
+    } = options;
+    if (append && (!nextCursor || loadingMore || batchRestoring)) return false;
     const paginationGuard =
       append && !silent ? createFocusGuard(trigger ?? loadMoreButtonEl) : null;
     const sequence = ++requestSequence;
@@ -584,7 +595,9 @@
     } else {
       loadingMore = false;
       loadMoreError = '';
-      errorMessage = '';
+      if (!preserveError) {
+        errorMessage = '';
+      }
       if (!silent) {
         loading = true;
         statusAnnouncement = `Loading ${activeFilterLabel().toLowerCase()} recovery articles.`;
@@ -600,7 +613,9 @@
           )) &&
         !append
       ) {
-        if (await loadCachedRecoveryFallback()) return;
+        if (await loadCachedRecoveryFallback()) {
+          return sequence === requestSequence;
+        }
       }
       const params = new SvelteURLSearchParams({
         limit: String(PAGE_LIMIT),
@@ -634,12 +649,12 @@
           loadingMore = false;
         }
         await redirectToLoginOnUnauthorized();
-        return;
+        return sequence === requestSequence;
       }
       if (!response.ok) {
         if (isTransientHttpStatus(response.status)) {
           if (!append && (await loadCachedRecoveryFallback())) {
-            return;
+            return sequence === requestSequence;
           }
         }
         const message = await responseErrorMessage(
@@ -661,9 +676,12 @@
         reasonCounts?: Partial<RecoveryReasonCounts>;
         feeds?: RecoveryFeedOption[];
       };
-      if (sequence !== requestSequence) return;
+      if (sequence !== requestSequence) return false;
 
       offlineFallback = false;
+      if (!append) {
+        errorMessage = '';
+      }
       const incoming = payload.articles || [];
       const incomingCursor = payload.nextCursor ?? null;
       if (incoming.length > 0) {
@@ -723,8 +741,11 @@
           fallbackTarget: () => searchInputEl ?? heading,
         });
       }
+      return sequence === requestSequence;
     } catch (error) {
-      if (controller.signal.aborted || sequence !== requestSequence) return;
+      if (controller.signal.aborted || sequence !== requestSequence) {
+        return false;
+      }
       const isHttpError = Boolean(
         error &&
         typeof error === 'object' &&
@@ -736,7 +757,7 @@
         (!isHttpError || isTransientNetworkError(error)) &&
         (await loadCachedRecoveryFallback())
       ) {
-        return;
+        return sequence === requestSequence;
       }
       if (!append) {
         articles = [];
@@ -764,12 +785,34 @@
         errorMessage = message;
         statusAnnouncement = errorMessage;
       }
+      return sequence === requestSequence;
     } finally {
       if (sequence === requestSequence) {
         loading = false;
         loadingMore = false;
       }
     }
+  }
+
+  async function retryRecovery(trigger?: HTMLElement | null) {
+    const focusGuard = createFocusGuard(
+      trigger ??
+        (() =>
+          retryRecoveryButtonEl ?? findElementById('recovery-retry-button')),
+    );
+    resetPaginationAndSelection();
+    const settled = await loadRecovery({ preserveError: true });
+    if (!settled) return;
+    await tick();
+    focusGuard.restore([
+      () => retryRecoveryButtonEl ?? findElementById('recovery-retry-button'),
+      () =>
+        articles[0]
+          ? findElementById(`recovery-title-${articles[0].id}`)
+          : null,
+      () => searchInputEl ?? findElementById('recovery-search'),
+      () => heading,
+    ]);
   }
 
   function resetPaginationAndSelection(
@@ -826,7 +869,14 @@
         focusGuard.focusInterim(() => searchInputEl ?? heading);
         await reloadPromise;
         await tick();
-        focusGuard.restore([() => searchInputEl, () => heading]);
+        focusGuard.restore([
+          () =>
+            document.querySelector<HTMLElement>(
+              `[data-reason-filter="${nextReason}"]`,
+            ),
+          () => searchInputEl,
+          () => heading,
+        ]);
       })();
     }
   }
@@ -912,6 +962,9 @@
   }
 
   function toggleRowSelection(articleId: string) {
+    if (batchRestoring || restoring[articleId]) {
+      return;
+    }
     if (selectedIds.has(articleId)) {
       selectedIds.delete(articleId);
       return;
@@ -2273,7 +2326,8 @@
           data-kind-filter="hidden"
           class="inline-flex items-center gap-1.5 rounded-full border border-secondary-400/45 bg-secondary-500/20 px-3 py-1.5 text-xs font-semibold text-secondary-100 transition"
           aria-pressed={true}
-          onclick={() => handleReasonChange('actionable')}
+          onclick={(event) =>
+            handleReasonChange('actionable', event.currentTarget)}
         >
           <span>Hidden only</span>
         </button>
@@ -2304,17 +2358,7 @@
     </div>
   </section>
 
-  {#if loading || (loadingMore && articles.length === 0)}
-    <LoadingState
-      label="Loading recovery list"
-      announce={false}
-      class="glass-card flex min-h-48 items-center justify-center p-8"
-    >
-      <div
-        class="h-8 w-8 animate-spin rounded-full border-2 border-secondary-400 border-t-transparent"
-      ></div>
-    </LoadingState>
-  {:else if errorMessage && !nextCursor && articles.length === 0}
+  {#if errorMessage && !nextCursor && articles.length === 0}
     <div class="glass-card p-8 text-center">
       <p class="text-error-300" role="alert">{errorMessage}</p>
       <div class="mt-4 flex flex-wrap items-center justify-center gap-2">
@@ -2327,18 +2371,27 @@
             Sign in
           </a>
         {/if}
-        <button
-          type="button"
-          class="btn preset-tonal"
-          onclick={() => {
-            resetPaginationAndSelection();
-            void loadRecovery();
-          }}
-        >
-          Try again
-        </button>
+        <SpinnerButton
+          id="recovery-retry-button"
+          bind:buttonEl={retryRecoveryButtonEl}
+          baseClass="btn preset-tonal inline-flex min-h-11 items-center justify-center gap-2"
+          busy={loading}
+          label="Try again"
+          busyLabel="Retrying…"
+          onclick={(event) => void retryRecovery(event.currentTarget)}
+        />
       </div>
     </div>
+  {:else if loading || (loadingMore && articles.length === 0)}
+    <LoadingState
+      label="Loading recovery list"
+      announce={false}
+      class="glass-card flex min-h-48 items-center justify-center p-8"
+    >
+      <div
+        class="h-8 w-8 animate-spin rounded-full border-2 border-secondary-400 border-t-transparent"
+      ></div>
+    </LoadingState>
   {:else if articles.length === 0}
     {@const emptyState = describeRecoveryEmptyState({
       nextCursor,
@@ -2524,6 +2577,8 @@
           {@const isFocused = focusedArticleId === article.id}
           {@const isRowPending =
             Boolean(restoring[article.id]) || batchRestoring}
+          {@const isCheckboxInactive =
+            isRowPending || (!isSelected && selectedCount >= MAX_BATCH_RESTORE)}
           {@const isRowBoosting =
             Boolean(restoring[article.id]) &&
             restoringActionById[article.id] === 'boost'}
@@ -2550,10 +2605,49 @@
                   type="checkbox"
                   class="checkbox h-4 w-4 scroll-mt-28"
                   checked={isSelected}
-                  disabled={isRowPending ||
-                    (!isSelected && selectedCount >= MAX_BATCH_RESTORE)}
+                  aria-disabled={isCheckboxInactive}
                   aria-label="Select {article.title}"
-                  onchange={() => toggleRowSelection(article.id)}
+                  onclick={(event) => {
+                    guardAriaDisabledClick(event, isCheckboxInactive);
+                  }}
+                  onkeydown={(event) => {
+                    if (
+                      guardAriaDisabledKeydown(event, isCheckboxInactive, {
+                        keys: [' ', 'Spacebar'],
+                      })
+                    ) {
+                      return;
+                    }
+                    if (
+                      (event.key === 'r' || event.key === 'l') &&
+                      !event.defaultPrevented &&
+                      !event.repeat &&
+                      !event.altKey &&
+                      !event.ctrlKey &&
+                      !event.metaKey &&
+                      !event.shiftKey &&
+                      !event.isComposing &&
+                      getSingleKeyShortcutsEnabled() &&
+                      !isModalTargetOrOpen(event.target)
+                    ) {
+                      if (batchRestoring || restoring[article.id]) return;
+                      event.preventDefault();
+                      void performRecoveryAction(
+                        [article],
+                        event.currentTarget,
+                        false,
+                        event.key === 'r' ? 'restore' : 'boost',
+                        { preferTitleFocus: true },
+                      );
+                    }
+                  }}
+                  onchange={(event) => {
+                    if (isCheckboxInactive) {
+                      event.currentTarget.checked = isSelected;
+                      return;
+                    }
+                    toggleRowSelection(article.id);
+                  }}
                 />
               </div>
               <div class="min-w-0 flex-1">
@@ -2708,7 +2802,9 @@
       busy={loadingMore}
       disabled={batchRestoring}
       error={loadMoreError}
-      onActivate={(button) => loadRecovery({ append: true, trigger: button })}
+      onActivate={async (button) => {
+        await loadRecovery({ append: true, trigger: button });
+      }}
     />
     {#if recoveryUnauthorized && loadMoreError}
       <div class="mt-2 flex justify-center">

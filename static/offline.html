@@ -85,6 +85,21 @@
       button:hover {
         border-color: #93c5fd;
       }
+      button[aria-disabled='true'] {
+        cursor: not-allowed;
+        border-color: #475569;
+      }
+      button[aria-disabled='true']:hover {
+        border-color: #475569;
+      }
+      button[aria-disabled='true']:not(:focus-visible) {
+        opacity: 0.65;
+      }
+      button[aria-disabled='true']:focus-visible {
+        opacity: 1;
+        outline: 2px solid #7dd3fc;
+        outline-offset: 2px;
+      }
       button[aria-pressed='true'] {
         border-color: #7dd3fc;
         background: #1e3a5f;

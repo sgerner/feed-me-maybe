@@ -179,10 +179,6 @@ export async function reconcileOpmlOfflineCache(
 function resolveOpmlFocusOrigin(
   trigger?: FocusTargetResolver,
 ): FocusableElement | undefined {
-  const candidate = typeof trigger === 'function' ? trigger() : trigger;
-  if (candidate && typeof candidate === 'object') {
-    return candidate;
-  }
   const active: unknown = document.activeElement;
   if (
     !isBodyOrMissingFocus(active, document) &&
@@ -191,6 +187,10 @@ function resolveOpmlFocusOrigin(
     typeof (active as FocusableElement).focus === 'function'
   ) {
     return active as FocusableElement;
+  }
+  const candidate = typeof trigger === 'function' ? trigger() : trigger;
+  if (candidate && typeof candidate === 'object') {
+    return candidate;
   }
   return undefined;
 }
@@ -291,11 +291,10 @@ async function submitOpmlImportPayload(
       await tick();
       const fallbackTargets = Array.isArray(options.fallbackFocus)
         ? options.fallbackFocus
-        : [options.fallbackFocus];
-      focusGuard.restore([
-        options.trigger ?? capturedOrigin,
-        ...fallbackTargets,
-      ]);
+        : options.fallbackFocus
+          ? [options.fallbackFocus]
+          : [];
+      focusGuard.restore([capturedOrigin, options.trigger, ...fallbackTargets]);
     }
   }
 }
