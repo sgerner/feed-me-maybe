@@ -7,10 +7,10 @@
     markSessionExpired,
   } from '#lib/client/session-auth.ts';
   import { buildLoginHref } from '#lib/redirect.ts';
-  import {
-    type RedditComment,
-    type RedditCommentSort,
-    type RedditCommentsPayload,
+  import type {
+    RedditComment,
+    RedditCommentSort,
+    RedditCommentsPayload,
   } from '#lib/reddit-comments.ts';
   import {
     createFocusGuard,

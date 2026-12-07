@@ -137,10 +137,11 @@ describe('ESLint guardrail against unroled aria-label and aria-labelledby', () =
     );
   });
 
-  it('allows Node, DOM, and worker globals and test imports in src/test-setup.ts and src/lib/test-utils/dom.ts while banning them in shared src/lib/search-query.ts', async () => {
+  it('allows Node, DOM, and worker globals, test imports, and computed import() in src/test-setup.ts and src/lib/test-utils/** while banning them and global-object lookups across runtimes', async () => {
     const harnessResults = await eslint.lintFiles([
       'src/test-setup.ts',
       'src/lib/test-utils/dom.ts',
+      'src/lib/test-utils/reactive-props.svelte.ts',
     ]);
     for (const fileResult of harnessResults) {
       expect(fileResult.messages).toHaveLength(0);
@@ -149,13 +150,16 @@ describe('ESLint guardrail against unroled aria-label and aria-labelledby', () =
     const probeSource = [
       "import { parseHTML } from 'linkedom';",
       "import { getDb } from '#lib/server/db/index.ts';",
-      'export const probe = [typeof process, typeof window, typeof document, typeof caches, typeof indexedDB, parseHTML, getDb];',
+      'const dynamicTarget = "./dom.ts";',
+      'export const loadHelper = () => import(dynamicTarget);',
+      'export const probe = [typeof process, typeof window, typeof document, typeof caches, typeof indexedDB, globalThis.process, parseHTML, getDb];',
       '',
     ].join('\n');
 
     for (const harnessPath of [
       'src/test-setup.ts',
       'src/lib/test-utils/dom.ts',
+      'src/lib/test-utils/reactive-props.svelte.ts',
     ]) {
       const [harnessProbe] = await eslint.lintText(probeSource, {
         filePath: harnessPath,
@@ -164,7 +168,8 @@ describe('ESLint guardrail against unroled aria-label and aria-labelledby', () =
         harnessProbe.messages.filter(
           (msg) =>
             msg.ruleId === 'no-restricted-globals' ||
-            msg.ruleId === 'no-restricted-imports',
+            msg.ruleId === 'no-restricted-imports' ||
+            msg.ruleId === 'no-restricted-syntax',
         ),
       ).toHaveLength(0);
     }
@@ -186,7 +191,71 @@ describe('ESLint guardrail against unroled aria-label and aria-labelledby', () =
         ),
       ).toBe(true);
     }
-  });
+
+    const globalObjectCases: ReadonlyArray<[string, string, string]> = [
+      [
+        'src/lib/search-query.ts',
+        'export const p = globalThis.process;\n',
+        'process',
+      ],
+      [
+        'src/lib/search-query.ts',
+        'export const w = globalThis.window;\n',
+        'window',
+      ],
+      [
+        'src/lib/search-query.ts',
+        'export const c = globalThis.caches;\n',
+        'caches',
+      ],
+      [
+        'src/lib/client/csrf.ts',
+        'export const p = globalThis.process;\n',
+        'process',
+      ],
+      ['src/lib/client/csrf.ts', 'export const b = window.Buffer;\n', 'Buffer'],
+      ['src/lib/client/csrf.ts', 'export const r = self.require;\n', 'require'],
+      [
+        'src/lib/server/archive.ts',
+        'export const w = globalThis.window;\n',
+        'window',
+      ],
+      [
+        'src/lib/server/archive.ts',
+        'export const d = global.document;\n',
+        'document',
+      ],
+      [
+        'src/lib/server/archive.ts',
+        'export const c = globalThis.caches;\n',
+        'caches',
+      ],
+      [
+        'reddit-proxy/index.js',
+        'export const p = globalThis.process;\n',
+        'process',
+      ],
+      [
+        'reddit-proxy/index.js',
+        'export const d = self.document;\n',
+        'document',
+      ],
+      ['src/sw.ts', 'export const b = globalThis["Buffer"];\n', 'Buffer'],
+      ['src/sw.ts', 'export const w = self.window;\n', 'window'],
+    ];
+
+    for (const [filePath, source, expectedGlobal] of globalObjectCases) {
+      const [result] = await eslint.lintText(source, { filePath });
+      expect(
+        result.messages.some(
+          (msg) =>
+            msg.ruleId === 'no-restricted-globals' &&
+            msg.message.includes(`'${expectedGlobal}'`),
+        ),
+        `expected no-restricted-globals on '${expectedGlobal}' in ${filePath} for:\n${source}`,
+      ).toBe(true);
+    }
+  }, 15_000);
 
   it('scopes browser UI utilities (focus-trap, article-card-ui, quick-jump) as browser modules and format/shortcut-targets as shared modules', async () => {
     const cleanFiles = await eslint.lintFiles([
@@ -456,5 +525,237 @@ describe('ESLint guardrail against unroled aria-label and aria-labelledby', () =
         `expected zero no-restricted-imports errors in ${filePath} for:\n${source}`,
       ).toHaveLength(0);
     }
+  }, 15_000);
+
+  it('rejects cross-runtime and non-literal dynamic import() expressions while preserving intra-runtime import(), typeof import(), and Svelte ARIA checks', async () => {
+    const forbiddenDynamicCases: ReadonlyArray<[string, string]> = [
+      // Cross-runtime literal import()
+      [
+        'src/lib/search-query.ts',
+        "export const load = () => import('node:fs');\n",
+      ],
+      [
+        'src/lib/search-query.ts',
+        "export const load = () => import('#lib/client/csrf.ts');\n",
+      ],
+      [
+        'src/lib/offline/online-saves.ts',
+        "export const load = () => import('./db');\n",
+      ],
+      ['src/lib/client/csrf.ts', "export const load = () => import('fs');\n"],
+      [
+        'src/lib/client/csrf.ts',
+        "export const load = () => import('svelte/server');\n",
+      ],
+      [
+        'src/lib/client/csrf.ts',
+        "export const load = () => import('#lib/server/db/index.ts');\n",
+      ],
+      [
+        'src/routes/login/+page.svelte',
+        '<script lang="ts">\n  export const load = () => import(\'#lib/server/db/index.ts\');\n</script>\n',
+      ],
+      [
+        'src/lib/server/archive.ts',
+        "export const load = () => import('svelte');\n",
+      ],
+      [
+        'src/lib/server/archive.ts',
+        "export const load = () => import('#lib/client/csrf.ts');\n",
+      ],
+      [
+        'src/lib/server/archive.ts',
+        "export const load = () => import('#lib/offline/types.ts');\n",
+      ],
+      [
+        'src/lib/offline/store.ts',
+        "export const load = () => import('./sync');\n",
+      ],
+      [
+        'reddit-proxy/index.js',
+        "export const load = () => import('node:crypto');\n",
+      ],
+      [
+        'src/sw.ts',
+        "export const load = () => import('#lib/server/db/index.ts');\n",
+      ],
+      // Non-literal import() expressions (template literal, identifier, expression)
+      [
+        'src/lib/client/csrf.ts',
+        'export const load = () => import(`node:fs`);\n',
+      ],
+      [
+        'src/lib/server/archive.ts',
+        'export const load = (mod: string) => import(mod);\n',
+      ],
+      [
+        'reddit-proxy/index.js',
+        "export const load = () => import('node:' + 'fs');\n",
+      ],
+    ];
+
+    for (const [filePath, source] of forbiddenDynamicCases) {
+      const [result] = await eslint.lintText(source, { filePath });
+      const syntaxMessages = result.messages.filter(
+        (msg) => msg.ruleId === 'no-restricted-syntax',
+      );
+      expect(
+        syntaxMessages.length,
+        `expected no-restricted-syntax error in ${filePath} for:\n${source}`,
+      ).toBeGreaterThan(0);
+    }
+
+    // Svelte component triggers BOTH dynamic import() and unroled aria-label errors
+    const [combinedSvelte] = await eslint.lintText(
+      `<script lang="ts">\n  export const load = () => import('node:fs');\n</script>\n<div aria-label="Unroled container">Body</div>\n`,
+      { filePath: 'src/routes/login/+page.svelte' },
+    );
+    const combinedSyntax = combinedSvelte.messages.filter(
+      (msg) => msg.ruleId === 'no-restricted-syntax',
+    );
+    expect(combinedSyntax).toHaveLength(2);
+
+    const allowedDynamicCases: ReadonlyArray<[string, string]> = [
+      [
+        'src/lib/client/auth.ts',
+        "export type OfflineMod = typeof import('#lib/offline/index.ts');\nexport const load = () => import('#lib/offline/index.ts');\n",
+      ],
+      [
+        'src/lib/server/env.ts',
+        "export const load = () => import('$app/env/private');\n",
+      ],
+      [
+        'src/lib/client/ai-settings-state.ts',
+        "export type ServerAi = typeof import('#lib/server/ai/types.ts').AiProvider;\n",
+      ],
+      [
+        'vitest.config.ts',
+        "export const loadCompiler = () => import('svelte/compiler');\n",
+      ],
+    ];
+
+    for (const [filePath, source] of allowedDynamicCases) {
+      const [result] = await eslint.lintText(source, { filePath });
+      const syntaxOrImportErrors = result.messages.filter(
+        (msg) =>
+          msg.ruleId === 'no-restricted-syntax' ||
+          msg.ruleId === 'no-restricted-imports',
+      );
+      expect(
+        syntaxOrImportErrors,
+        `expected zero import restriction errors in ${filePath} for:\n${source}`,
+      ).toHaveLength(0);
+    }
+  }, 15_000);
+
+  it('enforces @typescript-eslint/no-import-type-side-effects across TypeScript and Svelte modules', async () => {
+    const cleanFiles = await eslint.lintFiles([
+      'src/lib/components/RedditComments.svelte',
+      'src/lib/server/ai/models-dev.ts',
+    ]);
+    for (const fileResult of cleanFiles) {
+      expect(fileResult.messages).toHaveLength(0);
+    }
+
+    const [inlineTsViolation] = await eslint.lintText(
+      "import { type AiProvider, type AiModel } from './types';\nexport type Pair = [AiProvider, AiModel];\n",
+      { filePath: 'src/lib/server/ai/models-dev.ts' },
+    );
+    expect(
+      inlineTsViolation.messages.some(
+        (msg) =>
+          msg.ruleId === '@typescript-eslint/no-import-type-side-effects',
+      ),
+    ).toBe(true);
+
+    const [inlineSvelteViolation] = await eslint.lintText(
+      '<script lang="ts">\n  import { type RedditComment } from \'#lib/reddit-comments.ts\';\n  export type C = RedditComment;\n</script>\n',
+      { filePath: 'src/lib/components/RedditComments.svelte' },
+    );
+    expect(
+      inlineSvelteViolation.messages.some(
+        (msg) =>
+          msg.ruleId === '@typescript-eslint/no-import-type-side-effects',
+      ),
+    ).toBe(true);
+
+    const [topLevelAndMixedOk] = await eslint.lintText(
+      "import type { AiProvider } from './types';\nimport { defineConfig, type Plugin } from 'vitest/config';\nexport type Out = [AiProvider, Plugin];\nexport const cfg = defineConfig;\n",
+      { filePath: 'vitest.config.ts' },
+    );
+    expect(
+      topLevelAndMixedOk.messages.filter(
+        (msg) =>
+          msg.ruleId === '@typescript-eslint/no-import-type-side-effects',
+      ),
+    ).toHaveLength(0);
+  }, 15_000);
+
+  it('blocks production and script value imports of src/lib/test-utils/**, src/test-setup.ts, and root *.config.* while allowing test suites', async () => {
+    const blockedHarnessAndConfigCases: ReadonlyArray<[string, string]> = [
+      [
+        'src/lib/search-query.ts',
+        "import { createReactiveBox } from './test-utils/reactive-props.svelte.ts';\nexport { createReactiveBox };\n",
+      ],
+      [
+        'src/lib/client/csrf.ts',
+        "import { createReactiveBox } from '#lib/test-utils/reactive-props.svelte.ts';\nexport { createReactiveBox };\n",
+      ],
+      ['src/lib/client/csrf.ts', "import '../test-setup.ts';\n"],
+      [
+        'src/lib/client/csrf.ts',
+        "export const loadCfg = () => import('../../../vitest.config.ts');\n",
+      ],
+      [
+        'src/lib/server/archive.ts',
+        "import { parseHTML } from '#lib/test-utils/dom.ts';\nexport { parseHTML };\n",
+      ],
+      [
+        'src/lib/server/archive.ts',
+        "import vitestConfig from '../../../vitest.config.ts';\nexport { vitestConfig };\n",
+      ],
+      [
+        'scripts/audit-prod.ts',
+        "import viteConfig from '../vite.config.ts';\nexport { viteConfig };\n",
+      ],
+      [
+        'scripts/audit-prod.ts',
+        "export const loadHarness = () => import('../src/test-setup.ts');\n",
+      ],
+      ['vite.config.ts', "import './src/test-setup.ts';\n"],
+      [
+        'reddit-proxy/index.js',
+        "import eslintConfig from '../eslint.config.js';\nexport { eslintConfig };\n",
+      ],
+      [
+        'src/sw.ts',
+        "import drizzleConfig from '../drizzle.config.ts';\nexport { drizzleConfig };\n",
+      ],
+    ];
+
+    for (const [filePath, source] of blockedHarnessAndConfigCases) {
+      const [result] = await eslint.lintText(source, { filePath });
+      const violations = result.messages.filter(
+        (msg) =>
+          msg.ruleId === 'no-restricted-imports' ||
+          msg.ruleId === 'no-restricted-syntax',
+      );
+      expect(
+        violations.length,
+        `expected import restriction error in ${filePath} for:\n${source}`,
+      ).toBeGreaterThan(0);
+    }
+
+    const [testSuiteConfigImport] = await eslint.lintText(
+      "import vitestConfig from '../vitest.config.ts';\nimport { createReactiveBox } from '#lib/test-utils/reactive-props.svelte.ts';\nexport const ok = [vitestConfig, createReactiveBox];\n",
+      { filePath: 'scripts/vitest-config.test.ts' },
+    );
+    expect(
+      testSuiteConfigImport.messages.filter(
+        (msg) =>
+          msg.ruleId === 'no-restricted-imports' ||
+          msg.ruleId === 'no-restricted-syntax',
+      ),
+    ).toHaveLength(0);
   }, 15_000);
 });
