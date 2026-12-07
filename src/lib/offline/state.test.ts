@@ -84,15 +84,54 @@ describe('offline article visibility', () => {
     expect(shouldIgnoreStaleOfflineFallback(false, true)).toBe(false);
   });
 
-  it('supersedes conflicting cross-group reaction and visibility mutations', () => {
+  it('supersedes conflicting cross-group reaction, open, and visibility mutations symmetrically', () => {
     expect(supersedesMutationType('thumbs_down', 'thumbs_up')).toBe(true);
     expect(supersedesMutationType('thumbs_down', 'boost')).toBe(true);
     expect(supersedesMutationType('thumbs_up', 'thumbs_down')).toBe(true);
     expect(supersedesMutationType('boost', 'hide')).toBe(true);
+    expect(supersedesMutationType('boost', 'unhide')).toBe(true);
     expect(supersedesMutationType('boost', 'thumbs_down')).toBe(true);
     expect(supersedesMutationType('boost', 'restore')).toBe(true);
     expect(supersedesMutationType('save', 'hide')).toBe(false);
     expect(supersedesMutationType('read', 'thumbs_up')).toBe(false);
+
+    for (const postOpen of [
+      'unread',
+      'read',
+      'hide',
+      'unhide',
+      'restore',
+      'thumbs_down',
+    ] as const) {
+      expect(supersedesMutationType(postOpen, 'open')).toBe(true);
+    }
+    for (const nonOverlappingOpen of [
+      'save',
+      'unsave',
+      'thumbs_up',
+      'unthumbs_up',
+      'boost',
+    ] as const) {
+      expect(supersedesMutationType(nonOverlappingOpen, 'open')).toBe(false);
+    }
+
+    for (const postBoost of [
+      'hide',
+      'unhide',
+      'restore',
+      'thumbs_down',
+    ] as const) {
+      expect(supersedesMutationType(postBoost, 'boost')).toBe(true);
+    }
+    for (const nonOverlappingBoost of [
+      'read',
+      'unread',
+      'save',
+      'unsave',
+      'open',
+    ] as const) {
+      expect(supersedesMutationType(nonOverlappingBoost, 'boost')).toBe(false);
+    }
   });
 
   it('distinguishes synthetic fallback payloads from real server responses', () => {
@@ -537,5 +576,257 @@ describe('offline article visibility', () => {
         showHidden: true,
       }),
     ).toBe(true);
+  });
+
+  it('produces identical local article flags between raw and compacted multi-domain sequences', () => {
+    const flagsOf = (article: ReturnType<typeof applyMutationToArticle>) => ({
+      read: Boolean(article.read),
+      hidden: Boolean(article.hidden),
+      rejected: Boolean(article.rejected ?? article.thumbs_down),
+      thumbsUp: Boolean(article.thumbs_up),
+      boosted: Boolean(article.boosted),
+      thumbsDown: Boolean(article.thumbs_down),
+    });
+    const runSequence = (
+      initial: Parameters<typeof applyMutationToArticle>[0],
+      steps: Array<{
+        type: Parameters<typeof applyMutationToArticle>[1];
+        hideOnOpen?: boolean;
+      }>,
+    ) =>
+      steps.reduce(
+        (acc, step, index) =>
+          applyMutationToArticle(acc, step.type, {
+            hideOnOpen: step.hideOnOpen,
+            timestamp: 10_000 + index,
+          }),
+        initial,
+      );
+
+    const rejectedBase = {
+      id: 'seq-rejected',
+      url: 'https://example.com/rejected',
+      title: 'Rejected Base',
+      read: false,
+      hidden: true,
+      rejected: true,
+      thumbs_up: false,
+      boosted: false,
+      thumbs_down: true,
+      hide_reason: 'rejected' as const,
+    };
+    const manualHiddenBase = {
+      id: 'seq-manual-hidden',
+      url: 'https://example.com/manual-hidden',
+      title: 'Manual Hidden Base',
+      read: false,
+      hidden: true,
+      rejected: false,
+      thumbs_up: false,
+      boosted: false,
+      thumbs_down: false,
+      hide_reason: 'manual_hide' as const,
+    };
+    const boostedBase = {
+      id: 'seq-boosted',
+      url: 'https://example.com/boosted',
+      title: 'Boosted Base',
+      read: false,
+      hidden: false,
+      rejected: false,
+      thumbs_up: true,
+      boosted: true,
+      thumbs_down: false,
+    };
+    const openHiddenBase = {
+      id: 'seq-open-hidden',
+      url: 'https://example.com/open-hidden',
+      title: 'Open Hidden Base',
+      read: true,
+      hidden: true,
+      hide_on_open: true,
+      hide_reason: 'hide_on_open' as const,
+      rejected: false,
+      thumbs_up: false,
+      boosted: false,
+      thumbs_down: false,
+      cleared_at: null,
+    };
+    const unreadFreshBase = {
+      id: 'seq-fresh',
+      url: 'https://example.com/fresh',
+      title: 'Fresh Base',
+      read: false,
+      hidden: false,
+      rejected: false,
+      thumbs_up: false,
+      boosted: false,
+      thumbs_down: false,
+    };
+
+    // 1. [boost, unthumbs_up] -> [restore, unthumbs_up]
+    expect(
+      flagsOf(
+        runSequence(rejectedBase, [{ type: 'boost' }, { type: 'unthumbs_up' }]),
+      ),
+    ).toEqual(
+      flagsOf(
+        runSequence(rejectedBase, [
+          { type: 'restore' },
+          { type: 'unthumbs_up' },
+        ]),
+      ),
+    );
+
+    // 2. [thumbs_up, unthumbs_up] on rejected (unrejects + unhides) vs manually hidden (preserves hide)
+    expect(
+      flagsOf(
+        runSequence(rejectedBase, [
+          { type: 'thumbs_up' },
+          { type: 'unthumbs_up' },
+        ]),
+      ),
+    ).toEqual({
+      read: false,
+      hidden: false,
+      rejected: false,
+      thumbsUp: false,
+      boosted: false,
+      thumbsDown: false,
+    });
+    expect(
+      flagsOf(
+        runSequence(manualHiddenBase, [
+          { type: 'thumbs_up' },
+          { type: 'unthumbs_up' },
+        ]),
+      ),
+    ).toEqual({
+      read: false,
+      hidden: true,
+      rejected: false,
+      thumbsUp: false,
+      boosted: false,
+      thumbsDown: false,
+    });
+
+    // 3. [boost, thumbs_up] -> [boost]
+    expect(
+      flagsOf(
+        runSequence(manualHiddenBase, [
+          { type: 'boost' },
+          { type: 'thumbs_up' },
+        ]),
+      ),
+    ).toEqual(flagsOf(runSequence(manualHiddenBase, [{ type: 'boost' }])));
+
+    // 4. [thumbs_down, hide] -> [thumbs_down]
+    expect(
+      flagsOf(
+        runSequence(boostedBase, [{ type: 'thumbs_down' }, { type: 'hide' }]),
+      ),
+    ).toEqual(flagsOf(runSequence(boostedBase, [{ type: 'thumbs_down' }])));
+
+    // 5. [unread, read] clears hide_on_open before marking read
+    expect(
+      flagsOf(
+        runSequence(openHiddenBase, [{ type: 'unread' }, { type: 'read' }]),
+      ),
+    ).toEqual({
+      read: true,
+      hidden: false,
+      rejected: false,
+      thumbsUp: false,
+      boosted: false,
+      thumbsDown: false,
+    });
+
+    // 6. [thumbs_down, restore] -> [unthumbs_up, restore] and [thumbs_down, unhide] -> [unthumbs_up, unhide]
+    expect(
+      flagsOf(
+        runSequence(boostedBase, [
+          { type: 'thumbs_down' },
+          { type: 'restore' },
+        ]),
+      ),
+    ).toEqual(
+      flagsOf(
+        runSequence(boostedBase, [
+          { type: 'unthumbs_up' },
+          { type: 'restore' },
+        ]),
+      ),
+    );
+    expect(
+      flagsOf(
+        runSequence(boostedBase, [{ type: 'thumbs_down' }, { type: 'unhide' }]),
+      ),
+    ).toEqual(
+      flagsOf(
+        runSequence(boostedBase, [{ type: 'unthumbs_up' }, { type: 'unhide' }]),
+      ),
+    );
+
+    // Open and boost visibility combinations
+    expect(
+      flagsOf(
+        runSequence(unreadFreshBase, [
+          { type: 'open', hideOnOpen: true },
+          { type: 'unread' },
+        ]),
+      ),
+    ).toEqual(flagsOf(runSequence(unreadFreshBase, [{ type: 'unread' }])));
+    expect(
+      flagsOf(
+        runSequence(unreadFreshBase, [
+          { type: 'open', hideOnOpen: true },
+          { type: 'thumbs_down' },
+        ]),
+      ),
+    ).toEqual({
+      read: true,
+      hidden: true,
+      rejected: true,
+      thumbsUp: false,
+      boosted: false,
+      thumbsDown: true,
+    });
+    expect(
+      flagsOf(
+        runSequence(unreadFreshBase, [
+          { type: 'open', hideOnOpen: true },
+          { type: 'read' },
+        ]),
+      ),
+    ).toEqual(
+      flagsOf(
+        runSequence(unreadFreshBase, [{ type: 'open', hideOnOpen: true }]),
+      ),
+    );
+    expect(
+      flagsOf(
+        runSequence(unreadFreshBase, [
+          { type: 'open', hideOnOpen: true },
+          { type: 'restore' },
+        ]),
+      ),
+    ).toEqual(
+      flagsOf(
+        runSequence(unreadFreshBase, [
+          { type: 'open', hideOnOpen: false },
+          { type: 'restore' },
+        ]),
+      ),
+    );
+    expect(
+      flagsOf(runSequence(rejectedBase, [{ type: 'boost' }, { type: 'hide' }])),
+    ).toEqual({
+      read: false,
+      hidden: true,
+      rejected: false,
+      thumbsUp: true,
+      boosted: true,
+      thumbsDown: false,
+    });
   });
 });

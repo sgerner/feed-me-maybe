@@ -103,13 +103,117 @@ export function isAuthBlockedMutation(mutation: OfflineMutation): boolean {
   );
 }
 
+function rewriteMutationType(
+  mutation: OfflineMutation,
+  nextType: OfflineMutationType,
+): OfflineMutation {
+  const rewritten: OfflineMutation = {
+    ...mutation,
+    type: nextType,
+    dedupeKey: mutationDedupeKey(mutation.articleId, nextType),
+  };
+  delete rewritten.hideOnOpen;
+  delete rewritten.visibleArticleIds;
+  return rewritten;
+}
+
+function withInheritedAuthBlock(
+  target: OfflineMutation,
+  source: OfflineMutation | undefined,
+): OfflineMutation {
+  if (
+    source?.state === 'blocked' &&
+    source.blockedStatus === 401 &&
+    target.state === 'pending'
+  ) {
+    return {
+      ...target,
+      state: 'blocked',
+      blockedStatus: 401,
+      lastError: source.lastError ?? 'Unauthorized',
+    };
+  }
+  return target;
+}
+
 export function coalesceMutations(
   mutations: OfflineMutation[],
 ): OfflineMutation[] {
   const ordered = orderMutations(mutations);
   const kept: OfflineMutation[] = [];
   for (const mutation of ordered) {
-    let previousSameGroup: OfflineMutation | undefined;
+    let absorbedIntoIndex = -1;
+    for (let index = 0; index < kept.length; index += 1) {
+      const candidate = kept[index];
+      if (
+        candidate.scope !== mutation.scope ||
+        candidate.articleId !== mutation.articleId
+      ) {
+        continue;
+      }
+      if (
+        (mutation.type === 'read' && candidate.type === 'open') ||
+        (mutation.type === 'thumbs_up' && candidate.type === 'boost') ||
+        (mutation.type === 'hide' && candidate.type === 'thumbs_down') ||
+        ((mutation.type === 'restore' || mutation.type === 'unhide') &&
+          candidate.type === 'boost')
+      ) {
+        absorbedIntoIndex = index;
+        break;
+      }
+    }
+
+    if (absorbedIntoIndex >= 0) {
+      let inheritedAuthSource: OfflineMutation | undefined =
+        mutation.state === 'blocked' && mutation.blockedStatus === 401
+          ? mutation
+          : undefined;
+      for (let index = kept.length - 1; index >= 0; index -= 1) {
+        if (index === absorbedIntoIndex) continue;
+        const candidate = kept[index];
+        if (
+          candidate.scope !== mutation.scope ||
+          candidate.articleId !== mutation.articleId
+        ) {
+          continue;
+        }
+        if (
+          (mutation.type === 'restore' || mutation.type === 'unhide') &&
+          candidate.type === 'open'
+        ) {
+          if (candidate.hideOnOpen !== false) {
+            kept[index] = {
+              ...candidate,
+              hideOnOpen: false,
+            };
+          }
+          continue;
+        }
+        if (
+          candidate.dedupeKey === mutation.dedupeKey ||
+          supersedesMutationType(mutation.type, candidate.type)
+        ) {
+          if (
+            !inheritedAuthSource &&
+            candidate.state === 'blocked' &&
+            candidate.blockedStatus === 401
+          ) {
+            inheritedAuthSource = candidate;
+          }
+          kept.splice(index, 1);
+          if (index < absorbedIntoIndex) {
+            absorbedIntoIndex -= 1;
+          }
+        }
+      }
+      kept[absorbedIntoIndex] = withInheritedAuthBlock(
+        kept[absorbedIntoIndex],
+        inheritedAuthSource,
+      );
+      continue;
+    }
+
+    let previousAuthBlocked: OfflineMutation | undefined;
     for (let index = kept.length - 1; index >= 0; index -= 1) {
       const candidate = kept[index];
       if (
@@ -118,28 +222,60 @@ export function coalesceMutations(
       ) {
         continue;
       }
-      if (!previousSameGroup && candidate.dedupeKey === mutation.dedupeKey) {
-        previousSameGroup = candidate;
+      if (mutation.type === 'read' && candidate.type === 'unread') {
+        continue;
+      }
+      if (mutation.type === 'unthumbs_up' && candidate.type === 'thumbs_up') {
+        continue;
+      }
+      if (mutation.type === 'unthumbs_up' && candidate.type === 'boost') {
+        kept[index] = rewriteMutationType(candidate, 'restore');
+        continue;
+      }
+      if (
+        (mutation.type === 'restore' || mutation.type === 'unhide') &&
+        candidate.type === 'thumbs_down'
+      ) {
+        kept[index] = rewriteMutationType(candidate, 'unthumbs_up');
+        continue;
+      }
+      if (
+        (mutation.type === 'hide' ||
+          mutation.type === 'unhide' ||
+          mutation.type === 'restore') &&
+        candidate.type === 'open'
+      ) {
+        if (candidate.hideOnOpen !== false) {
+          kept[index] = {
+            ...candidate,
+            hideOnOpen: false,
+          };
+        }
+        continue;
+      }
+      if (
+        mutation.type === 'hide' &&
+        (candidate.type === 'boost' ||
+          candidate.type === 'restore' ||
+          candidate.type === 'unhide')
+      ) {
+        continue;
       }
       if (
         candidate.dedupeKey === mutation.dedupeKey ||
         supersedesMutationType(mutation.type, candidate.type)
       ) {
+        if (
+          !previousAuthBlocked &&
+          candidate.state === 'blocked' &&
+          candidate.blockedStatus === 401
+        ) {
+          previousAuthBlocked = candidate;
+        }
         kept.splice(index, 1);
       }
     }
-    const merged =
-      previousSameGroup?.state === 'blocked' &&
-      previousSameGroup.blockedStatus === 401 &&
-      mutation.state === 'pending'
-        ? {
-            ...mutation,
-            state: 'blocked' as const,
-            blockedStatus: 401,
-            lastError: previousSameGroup.lastError ?? 'Unauthorized',
-          }
-        : mutation;
-    kept.push(merged);
+    kept.push(withInheritedAuthBlock(mutation, previousAuthBlocked));
   }
   return orderMutations(kept);
 }

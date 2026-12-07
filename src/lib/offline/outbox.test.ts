@@ -77,6 +77,12 @@ vi.mock('./db', async (importOriginal) => {
   };
 });
 
+vi.mock('$app/navigation', () => ({
+  invalidate: vi.fn(async () => undefined),
+  goto: vi.fn(async () => undefined),
+  refreshAll: vi.fn(async () => undefined),
+}));
+
 import {
   OFFLINE_OUTBOX_CHANGE_EVENT,
   buildInteractionRequest,
@@ -548,7 +554,7 @@ describe('offline mutation outbox', () => {
     });
   });
 
-  it('coalesces hide/restore/thumbs_down and thumbs_up/unthumbs_up/boost sequences cleanly', () => {
+  it('coalesces hide/restore/thumbs_down and thumbs_up/unthumbs_up/boost sequences while preserving cross-domain transitions', () => {
     const coalesced = coalesceMutations([
       mutation(1, 'article-1', 'hide'),
       mutation(2, 'article-1', 'restore'),
@@ -558,13 +564,37 @@ describe('offline mutation outbox', () => {
       mutation(6, 'article-3', 'unthumbs_up'),
       mutation(7, 'article-4', 'thumbs_up'),
       mutation(8, 'article-4', 'boost'),
+      mutation(9, 'article-5', 'boost'),
+      mutation(10, 'article-5', 'unthumbs_up'),
+      mutation(11, 'article-6', 'boost'),
+      mutation(12, 'article-6', 'thumbs_up'),
+      mutation(13, 'article-7', 'thumbs_down'),
+      mutation(14, 'article-7', 'hide'),
+      mutation(15, 'article-8', 'unread'),
+      mutation(16, 'article-8', 'read'),
+      mutation(17, 'article-9', 'thumbs_down'),
+      mutation(18, 'article-9', 'unhide'),
+      mutation(19, 'article-10', 'boost'),
+      mutation(20, 'article-10', 'hide'),
     ]);
 
     expect(coalesced.map((item) => `${item.articleId}:${item.type}`)).toEqual([
       'article-1:restore',
+      'article-2:unthumbs_up',
       'article-2:restore',
+      'article-3:thumbs_up',
       'article-3:unthumbs_up',
       'article-4:boost',
+      'article-5:restore',
+      'article-5:unthumbs_up',
+      'article-6:boost',
+      'article-7:thumbs_down',
+      'article-8:unread',
+      'article-8:read',
+      'article-9:unthumbs_up',
+      'article-9:unhide',
+      'article-10:boost',
+      'article-10:hide',
     ]);
   });
 
@@ -625,21 +655,46 @@ describe('offline mutation outbox', () => {
     expect(result.updated).toEqual([]);
   });
 
-  it('coalesces repeated open mutations while keeping later unread and restore overrides in sequence', () => {
+  it('coalesces open sequences by collapsing open+unread/thumbs_down, keeping open+read as open, and rewriting open before hide/unhide/restore to hideOnOpen=false', () => {
     const coalesced = coalesceMutations([
       mutation(1, 'article-1', 'open', { hideOnOpen: true }),
       mutation(2, 'article-1', 'open', { hideOnOpen: true }),
       mutation(3, 'article-1', 'restore'),
       mutation(4, 'article-2', 'open', { hideOnOpen: false }),
       mutation(5, 'article-2', 'unread'),
+      mutation(6, 'article-3', 'open', { hideOnOpen: true }),
+      mutation(7, 'article-3', 'thumbs_down'),
+      mutation(8, 'article-4', 'open', { hideOnOpen: true }),
+      mutation(9, 'article-4', 'read'),
+      mutation(10, 'article-5', 'open', { hideOnOpen: true }),
+      mutation(11, 'article-5', 'hide'),
+      mutation(12, 'article-6', 'open', { hideOnOpen: true }),
+      mutation(13, 'article-6', 'unhide'),
     ]);
 
     expect(coalesced.map((item) => `${item.articleId}:${item.type}`)).toEqual([
       'article-1:open',
       'article-1:restore',
-      'article-2:open',
       'article-2:unread',
+      'article-3:thumbs_down',
+      'article-4:open',
+      'article-5:open',
+      'article-5:hide',
+      'article-6:open',
+      'article-6:unhide',
     ]);
+    expect(
+      coalesced.find((item) => item.articleId === 'article-1')?.hideOnOpen,
+    ).toBe(false);
+    expect(
+      coalesced.find((item) => item.articleId === 'article-4')?.hideOnOpen,
+    ).toBe(true);
+    expect(
+      coalesced.find((item) => item.articleId === 'article-5')?.hideOnOpen,
+    ).toBe(false);
+    expect(
+      coalesced.find((item) => item.articleId === 'article-6')?.hideOnOpen,
+    ).toBe(false);
   });
 
   it('replays offline and failed-tab open mutations with versioned protocol headers', () => {
@@ -707,30 +762,85 @@ describe('offline mutation outbox', () => {
     ]);
   });
 
-  it('clears superseded queued mutations when live triage succeeds without dropping active open intent', async () => {
+  it('clears superseded queued open and boost mutations symmetrically when live triage succeeds while preserving unrelated intents', async () => {
     const queuedOpen = mutation(1, 'article-1', 'open', { hideOnOpen: true });
     const queuedRead = mutation(2, 'article-1', 'read');
     const queuedHide = mutation(3, 'article-1', 'hide');
-    await memory.putRecords('outbox', [queuedOpen, queuedRead, queuedHide]);
+    const queuedSave = mutation(4, 'article-1', 'save');
+    await memory.putRecords('outbox', [
+      queuedOpen,
+      queuedRead,
+      queuedHide,
+      queuedSave,
+    ]);
 
+    // Non-overlapping thumbs_up leaves open, read, hide, and save intact
+    expect(
+      await clearSupersededOfflineMutations(
+        'test-user',
+        'article-1',
+        'thumbs_up',
+      ),
+    ).toEqual([]);
+
+    // Live unread supersedes both open and read while leaving hide and save intact
     const removedByUnread = await clearSupersededOfflineMutations(
       'test-user',
       'article-1',
       'unread',
     );
-    expect(removedByUnread).toEqual([queuedRead.id]);
+    expect(removedByUnread).toEqual([queuedOpen.id, queuedRead.id]);
     expect([...memory.stores.get('outbox')!.keys()]).toEqual([
-      queuedOpen.id,
       queuedHide.id,
+      queuedSave.id,
     ]);
 
+    // Live boost supersedes hide while leaving save intact
     const removedByBoost = await clearSupersededOfflineMutations(
       'test-user',
       'article-1',
       'boost',
     );
     expect(removedByBoost).toEqual([queuedHide.id]);
-    expect([...memory.stores.get('outbox')!.keys()]).toEqual([queuedOpen.id]);
+    expect([...memory.stores.get('outbox')!.keys()]).toEqual([queuedSave.id]);
+
+    // Verify all 6 post-open actions clear queued open and all 4 post-boost visibility actions clear queued boost
+    for (const postOpen of [
+      'unread',
+      'read',
+      'hide',
+      'unhide',
+      'restore',
+      'thumbs_down',
+    ] as const) {
+      const entry = mutation(10, `open-${postOpen}`, 'open', {
+        hideOnOpen: true,
+      });
+      await memory.putRecords('outbox', [entry]);
+      expect(
+        await clearSupersededOfflineMutations(
+          'test-user',
+          `open-${postOpen}`,
+          postOpen,
+        ),
+      ).toEqual([entry.id]);
+    }
+    for (const postBoost of [
+      'hide',
+      'unhide',
+      'restore',
+      'thumbs_down',
+    ] as const) {
+      const entry = mutation(20, `boost-${postBoost}`, 'boost');
+      await memory.putRecords('outbox', [entry]);
+      expect(
+        await clearSupersededOfflineMutations(
+          'test-user',
+          `boost-${postBoost}`,
+          postBoost,
+        ),
+      ).toEqual([entry.id]);
+    }
   });
 
   it('preserves captured hideOnOpen intent and idempotencyKey when hideOnOpen changes while offline across 503 backoff, 401 auth recovery, and 409 conflict retries', async () => {
@@ -2101,6 +2211,554 @@ describe('offline mutation outbox', () => {
       cleanup();
     } finally {
       vi.unstubAllGlobals();
+    }
+  });
+
+  it('replays all 6 multi-domain offline sequences plus open and boost transitions to identical IndexedDB and SQLite flags', async () => {
+    const { createTestDb } = await import('#lib/server/db/test-db.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState, getArticleState } =
+      await import('#lib/server/article-state.ts');
+    const { POST: postInteractions } =
+      await import('../../routes/api/interactions/+server');
+
+    const testDb = createTestDb('feed-me-maybe-outbox-multidomain-');
+    try {
+      const db = getDb();
+      const baseTime = Date.now();
+      db.prepare(
+        'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+      ).run(
+        'feed-multidomain',
+        'https://example.com/multidomain.xml',
+        'Multi-Domain Feed',
+        baseTime - 60_000,
+        baseTime - 60_000,
+      );
+
+      type Scenario = {
+        id: string;
+        seedActions: Array<{
+          action: import('#lib/server/article-state.ts').ArticleStateAction;
+          hideOnOpen?: boolean;
+        }>;
+        offlineSteps: Array<{
+          type: OfflineMutationType;
+          hideOnOpen?: boolean;
+        }>;
+        expectedCompacted: OfflineMutationType[];
+      };
+
+      const scenarios: Scenario[] = [
+        // 1. [boost, unthumbs_up] -> [restore, unthumbs_up] on rejected article
+        {
+          id: 'seq-1-boost-unthumbs-up',
+          seedActions: [{ action: 'reject' }],
+          offlineSteps: [{ type: 'boost' }, { type: 'unthumbs_up' }],
+          expectedCompacted: ['restore', 'unthumbs_up'],
+        },
+        // 2a. [thumbs_up, unthumbs_up] on rejected article (unrejects + unhides)
+        {
+          id: 'seq-2a-thumbs-up-unthumbs-up-rejected',
+          seedActions: [{ action: 'reject' }],
+          offlineSteps: [{ type: 'thumbs_up' }, { type: 'unthumbs_up' }],
+          expectedCompacted: ['thumbs_up', 'unthumbs_up'],
+        },
+        // 2b. [thumbs_up, unthumbs_up] on manually hidden article (preserves manual hide)
+        {
+          id: 'seq-2b-thumbs-up-unthumbs-up-hidden',
+          seedActions: [{ action: 'hide' }],
+          offlineSteps: [{ type: 'thumbs_up' }, { type: 'unthumbs_up' }],
+          expectedCompacted: ['thumbs_up', 'unthumbs_up'],
+        },
+        // 3. [boost, thumbs_up] -> [boost] on manually hidden article
+        {
+          id: 'seq-3-boost-thumbs-up',
+          seedActions: [{ action: 'hide' }],
+          offlineSteps: [{ type: 'boost' }, { type: 'thumbs_up' }],
+          expectedCompacted: ['boost'],
+        },
+        // 4. [thumbs_down, hide] -> [thumbs_down] on boosted article
+        {
+          id: 'seq-4-thumbs-down-hide',
+          seedActions: [{ action: 'boost' }],
+          offlineSteps: [{ type: 'thumbs_down' }, { type: 'hide' }],
+          expectedCompacted: ['thumbs_down'],
+        },
+        // 5. [unread, read] on open-hidden article
+        {
+          id: 'seq-5-unread-read',
+          seedActions: [{ action: 'open', hideOnOpen: true }],
+          offlineSteps: [{ type: 'unread' }, { type: 'read' }],
+          expectedCompacted: ['unread', 'read'],
+        },
+        // 6a. [thumbs_down, restore] -> [unthumbs_up, restore] on liked article
+        {
+          id: 'seq-6a-thumbs-down-restore',
+          seedActions: [{ action: 'thumbs_up' }],
+          offlineSteps: [{ type: 'thumbs_down' }, { type: 'restore' }],
+          expectedCompacted: ['unthumbs_up', 'restore'],
+        },
+        // 6b. [thumbs_down, unhide] -> [unthumbs_up, unhide] on boosted article
+        {
+          id: 'seq-6b-thumbs-down-unhide',
+          seedActions: [{ action: 'boost' }],
+          offlineSteps: [{ type: 'thumbs_down' }, { type: 'unhide' }],
+          expectedCompacted: ['unthumbs_up', 'unhide'],
+        },
+        // Additional open & boost sequences from Requirement 1
+        {
+          id: 'seq-open-unread',
+          seedActions: [],
+          offlineSteps: [
+            { type: 'open', hideOnOpen: true },
+            { type: 'unread' },
+          ],
+          expectedCompacted: ['unread'],
+        },
+        {
+          id: 'seq-open-thumbs-down',
+          seedActions: [],
+          offlineSteps: [
+            { type: 'open', hideOnOpen: true },
+            { type: 'thumbs_down' },
+          ],
+          expectedCompacted: ['thumbs_down'],
+        },
+        {
+          id: 'seq-open-read',
+          seedActions: [],
+          offlineSteps: [{ type: 'open', hideOnOpen: true }, { type: 'read' }],
+          expectedCompacted: ['open'],
+        },
+        {
+          id: 'seq-open-restore',
+          seedActions: [],
+          offlineSteps: [
+            { type: 'open', hideOnOpen: true },
+            { type: 'restore' },
+          ],
+          expectedCompacted: ['open', 'restore'],
+        },
+        {
+          id: 'seq-boost-hide',
+          seedActions: [{ action: 'reject' }],
+          offlineSteps: [{ type: 'boost' }, { type: 'hide' }],
+          expectedCompacted: ['boost', 'hide'],
+        },
+      ];
+
+      const insertArticle = db.prepare(
+        `INSERT INTO articles
+          (id, feed_id, url, title, author, categories, fetched_at, created_at, updated_at)
+         VALUES (?, 'feed-multidomain', ?, ?, ?, '["tech"]', ?, ?, ?)`,
+      );
+
+      const initialCached = [];
+      let tick = baseTime - 40_000;
+      for (const scenario of scenarios) {
+        insertArticle.run(
+          scenario.id,
+          `https://example.com/${scenario.id}`,
+          `Title ${scenario.id}`,
+          `Author ${scenario.id}`,
+          tick,
+          tick,
+          tick,
+        );
+        for (const seed of scenario.seedActions) {
+          tick += 10;
+          applyArticleState({
+            articleIds: [scenario.id],
+            action: seed.action,
+            queuedAt: tick,
+            hideOnOpen: seed.hideOnOpen,
+          });
+        }
+        const seeded = getArticleState(scenario.id)!;
+        const isHideOnOpen =
+          scenario.seedActions.some(
+            (seed) => seed.action === 'open' && seed.hideOnOpen === true,
+          ) &&
+          seeded.hidden &&
+          !seeded.rejected;
+        initialCached.push({
+          id: scenario.id,
+          url: `https://example.com/${scenario.id}`,
+          title: `Title ${scenario.id}`,
+          read: seeded.read,
+          saved: seeded.saved,
+          hidden: seeded.hidden,
+          hide_on_open: isHideOnOpen,
+          hide_reason: isHideOnOpen
+            ? ('hide_on_open' as const)
+            : seeded.rejected
+              ? ('rejected' as const)
+              : seeded.hidden
+                ? ('manual_hide' as const)
+                : null,
+          rejected: seeded.rejected,
+          thumbs_up: seeded.thumbsUp,
+          boosted: seeded.boosted,
+          thumbs_down: seeded.thumbsDown,
+        });
+      }
+
+      // Clear seed user_interactions for clean webhook/preference verification on rewritten sequences
+      db.prepare(
+        `DELETE FROM user_interactions WHERE article_id IN ('seq-1-boost-unthumbs-up', 'seq-6a-thumbs-down-restore', 'seq-6b-thumbs-down-unhide')`,
+      ).run();
+
+      await cacheArticles('test-user', initialCached);
+      await persistOfflineGlobalSettings('test-user', { hideOnOpen: true });
+
+      let queueTick = Date.now() + 10;
+      for (const scenario of scenarios) {
+        for (const step of scenario.offlineSteps) {
+          queueTick += 10;
+          await enqueueOfflineMutation('test-user', {
+            articleId: scenario.id,
+            type: step.type,
+            hideOnOpen: step.hideOnOpen,
+            queuedAt: queueTick,
+          });
+        }
+      }
+
+      const compacted = await getOfflineMutations('test-user');
+      for (const scenario of scenarios) {
+        const typesForArticle = compacted
+          .filter((item) => item.articleId === scenario.id)
+          .map((item) => item.type);
+        expect(typesForArticle, `compacted outbox for ${scenario.id}`).toEqual(
+          scenario.expectedCompacted,
+        );
+      }
+
+      const fetchImpl: typeof fetch = async (input, init) => {
+        if (String(input) !== '/api/interactions') {
+          return Response.json({ articles: [], savedArticles: [] });
+        }
+        const request = new Request('http://localhost/api/interactions', init);
+        return postInteractions({
+          request,
+          locals: { sessionId: 'sess-multidomain' },
+          url: new URL(request.url),
+        } as never);
+      };
+
+      const replayStatus = await replayOfflineMutations('test-user', {
+        fetchImpl,
+        now: queueTick + 1_000,
+      });
+      expect(replayStatus).toMatchObject({
+        state: 'idle',
+        remaining: 0,
+        conflicts: 0,
+        blocked: 0,
+      });
+
+      const cachedAfter = new Map(
+        (await getCachedArticles('test-user')).map((item) => [item.id, item]),
+      );
+
+      for (const scenario of scenarios) {
+        const local = cachedAfter.get(scenario.id)!;
+        const sql = getArticleState(scenario.id)!;
+        if (scenario.id === 'seq-open-thumbs-down') {
+          // [open, thumbs_down] -> [thumbs_down] intentionally drops the implicit open on the server
+          expect(
+            {
+              hidden: Boolean(local.hidden),
+              rejected: Boolean(local.rejected ?? local.thumbs_down),
+              thumbsUp: Boolean(local.thumbs_up),
+              boosted: Boolean(local.boosted),
+              thumbsDown: Boolean(local.thumbs_down),
+            },
+            `IndexedDB vs SQLite visibility/reaction parity for ${scenario.id}`,
+          ).toEqual({
+            hidden: sql.hidden,
+            rejected: sql.rejected,
+            thumbsUp: sql.thumbsUp,
+            boosted: sql.boosted,
+            thumbsDown: sql.thumbsDown,
+          });
+          expect(sql.read).toBe(false);
+          const openInteractions = db
+            .prepare(
+              `SELECT interaction_type FROM user_interactions WHERE article_id = 'seq-open-thumbs-down' AND interaction_type = 'open'`,
+            )
+            .all();
+          expect(openInteractions).toEqual([]);
+          continue;
+        }
+        expect(
+          {
+            read: Boolean(local.read),
+            hidden: Boolean(local.hidden),
+            rejected: Boolean(local.rejected ?? local.thumbs_down),
+            thumbsUp: Boolean(local.thumbs_up),
+            boosted: Boolean(local.boosted),
+            thumbsDown: Boolean(local.thumbs_down),
+          },
+          `IndexedDB vs SQLite parity for ${scenario.id}`,
+        ).toEqual({
+          read: sql.read,
+          hidden: sql.hidden,
+          rejected: sql.rejected,
+          thumbsUp: sql.thumbsUp,
+          boosted: sql.boosted,
+          thumbsDown: sql.thumbsDown,
+        });
+      }
+
+      // Verify [boost, unthumbs_up] -> [restore, unthumbs_up] emitted zero positive vote interactions
+      const boostUnthumbsInteractions = db
+        .prepare(
+          `SELECT interaction_type FROM user_interactions WHERE article_id = 'seq-1-boost-unthumbs-up'`,
+        )
+        .all() as Array<{ interaction_type: string }>;
+      expect(
+        boostUnthumbsInteractions.filter(
+          (row) =>
+            row.interaction_type === 'boost' ||
+            row.interaction_type === 'thumbs_up',
+        ),
+      ).toEqual([]);
+
+      // Verify [thumbs_down, restore|unhide] -> [unthumbs_up, restore|unhide] emitted zero negative vote interactions
+      const thumbsDownRestoreInteractions = db
+        .prepare(
+          `SELECT interaction_type FROM user_interactions WHERE article_id IN ('seq-6a-thumbs-down-restore', 'seq-6b-thumbs-down-unhide')`,
+        )
+        .all() as Array<{ interaction_type: string }>;
+      expect(
+        thumbsDownRestoreInteractions.filter(
+          (row) =>
+            row.interaction_type === 'thumbs_down' ||
+            row.interaction_type === 'reject',
+        ),
+      ).toEqual([]);
+    } finally {
+      testDb.cleanup();
+    }
+  });
+
+  it('clears superseded open and boost entries during live triage with zero local reversion and zero HTTP 409 conflicts', async () => {
+    const { createTestDb } = await import('#lib/server/db/test-db.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { getArticleState } = await import('#lib/server/article-state.ts');
+    const { executeArticleTriage } = await import('#lib/client/triage.ts');
+    const { POST: postArticleState } =
+      await import('../../routes/api/article-state/+server');
+    const { POST: postInteractions } =
+      await import('../../routes/api/interactions/+server');
+
+    const testDb = createTestDb('feed-me-maybe-live-supersede-');
+    try {
+      const db = getDb();
+      const baseTime = Date.now();
+      db.prepare(
+        'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+      ).run(
+        'feed-supersede',
+        'https://example.com/supersede.xml',
+        'Supersede Feed',
+        baseTime - 60_000,
+        baseTime - 60_000,
+      );
+
+      const postOpenActions = [
+        'unread',
+        'read',
+        'hide',
+        'unhide',
+        'restore',
+        'thumbs_down',
+      ] as const;
+      const postBoostActions = [
+        'hide',
+        'unhide',
+        'restore',
+        'thumbs_down',
+      ] as const;
+
+      const insertArticle = db.prepare(
+        `INSERT INTO articles
+          (id, feed_id, url, title, author, categories, fetched_at, created_at, updated_at)
+         VALUES (?, 'feed-supersede', ?, ?, 'Author', '["tech"]', ?, ?, ?)`,
+      );
+
+      const articlesToCache = [];
+      for (const action of postOpenActions) {
+        const id = `live-after-open-${action}`;
+        insertArticle.run(
+          id,
+          `https://example.com/${id}`,
+          `Open -> ${action}`,
+          baseTime - 30_000,
+          baseTime - 30_000,
+          baseTime - 30_000,
+        );
+        articlesToCache.push({
+          id,
+          url: `https://example.com/${id}`,
+          title: `Open -> ${action}`,
+          read: false,
+          saved: false,
+          hidden: false,
+        });
+      }
+      for (const action of postBoostActions) {
+        const id = `live-after-boost-${action}`;
+        insertArticle.run(
+          id,
+          `https://example.com/${id}`,
+          `Boost -> ${action}`,
+          baseTime - 30_000,
+          baseTime - 30_000,
+          baseTime - 30_000,
+        );
+        articlesToCache.push({
+          id,
+          url: `https://example.com/${id}`,
+          title: `Boost -> ${action}`,
+          read: false,
+          saved: false,
+          hidden: false,
+        });
+      }
+
+      await cacheArticles('test-user', articlesToCache);
+
+      // Queue offline open / boost mutations before connectivity returns
+      for (const action of postOpenActions) {
+        await enqueueOfflineMutation('test-user', {
+          articleId: `live-after-open-${action}`,
+          type: 'open',
+          hideOnOpen: true,
+          queuedAt: baseTime - 10_000,
+        });
+      }
+      for (const action of postBoostActions) {
+        await enqueueOfflineMutation('test-user', {
+          articleId: `live-after-boost-${action}`,
+          type: 'boost',
+          queuedAt: baseTime - 9_000,
+        });
+      }
+      expect(await getOfflineMutations('test-user')).toHaveLength(10);
+
+      let seen409Count = 0;
+      const fetchImpl: typeof fetch = async (input, init) => {
+        const pathUrl = String(input);
+        if (pathUrl.endsWith('/api/article-state')) {
+          const request = new Request(
+            'http://localhost/api/article-state',
+            init,
+          );
+          return postArticleState({
+            request,
+            locals: { sessionId: 'sess-supersede' },
+            url: new URL(request.url),
+          } as never);
+        }
+        if (pathUrl.endsWith('/api/interactions')) {
+          const request = new Request(
+            'http://localhost/api/interactions',
+            init,
+          );
+          const res = await postInteractions({
+            request,
+            locals: { sessionId: 'sess-supersede' },
+            url: new URL(request.url),
+          } as never);
+          if (res.status === 409) seen409Count += 1;
+          return res;
+        }
+        return Response.json({ articles: [], savedArticles: [] });
+      };
+      vi.stubGlobal('fetch', fetchImpl);
+      vi.stubGlobal('navigator', { onLine: true });
+
+      // Reconnect and perform live triage updates before outbox drains
+      for (const action of postOpenActions) {
+        const id = `live-after-open-${action}`;
+        const outcome = await executeArticleTriage({
+          scope: 'test-user',
+          articleId: id,
+          action,
+        });
+        expect(outcome.mode).toBe('online');
+      }
+      for (const action of postBoostActions) {
+        const id = `live-after-boost-${action}`;
+        const outcome = await executeArticleTriage({
+          scope: 'test-user',
+          articleId: id,
+          action,
+        });
+        expect(outcome.mode).toBe('online');
+      }
+
+      // All 10 stale open and boost entries were cleared immediately
+      expect(await getOfflineMutations('test-user')).toEqual([]);
+
+      // Subsequent outbox replay encounters zero conflicts
+      const replayStatus = await replayOfflineMutations('test-user', {
+        fetchImpl,
+        now: baseTime + 5_000,
+      });
+      expect(replayStatus).toMatchObject({
+        state: 'idle',
+        remaining: 0,
+        conflicts: 0,
+      });
+      expect(seen409Count).toBe(0);
+
+      // Live snapshot hydration / cacheArticles never reverts any article via applyPendingIntentFromIndex
+      const liveServerSnapshot = [
+        ...postOpenActions.map((a) => `live-after-open-${a}`),
+        ...postBoostActions.map((a) => `live-after-boost-${a}`),
+      ].map((id) => {
+        const sql = getArticleState(id)!;
+        return {
+          id,
+          url: `https://example.com/${id}`,
+          title: id,
+          read: sql.read,
+          saved: sql.saved,
+          hidden: sql.hidden,
+          rejected: sql.rejected,
+          thumbs_up: sql.thumbsUp,
+          boosted: sql.boosted,
+          thumbs_down: sql.thumbsDown,
+        };
+      });
+      await cacheArticles('test-user', liveServerSnapshot);
+      const cachedMap = new Map(
+        (await getCachedArticles('test-user')).map((item) => [item.id, item]),
+      );
+      for (const action of postOpenActions) {
+        const id = `live-after-open-${action}`;
+        const local = cachedMap.get(id)!;
+        const sql = getArticleState(id)!;
+        expect(Boolean(local.read)).toBe(sql.read);
+        expect(Boolean(local.hidden)).toBe(sql.hidden);
+        expect(Boolean(local.thumbs_down)).toBe(sql.thumbsDown);
+      }
+      for (const action of postBoostActions) {
+        const id = `live-after-boost-${action}`;
+        const local = cachedMap.get(id)!;
+        const sql = getArticleState(id)!;
+        expect(Boolean(local.hidden)).toBe(sql.hidden);
+        expect(Boolean(local.thumbs_up)).toBe(sql.thumbsUp);
+        expect(Boolean(local.boosted)).toBe(sql.boosted);
+        expect(Boolean(local.thumbs_down)).toBe(sql.thumbsDown);
+      }
+    } finally {
+      vi.unstubAllGlobals();
+      testDb.cleanup();
     }
   });
 });

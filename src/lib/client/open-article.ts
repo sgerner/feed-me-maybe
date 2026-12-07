@@ -1,7 +1,6 @@
 import { fetchWithCsrf } from '#lib/client/csrf.ts';
 import {
   extractMutationWatermarkMetadata,
-  hasMutationWatermarkPayload,
   peekStoredStateAnchorHeader,
   recordMutationWatermarkAndRefreshIfRolledBack,
 } from '#lib/client/watermark-sync.ts';
@@ -11,10 +10,37 @@ import {
 } from '#lib/client/session-auth.ts';
 import {
   applyMutationToCachedArticle,
+  clearSupersededOfflineMutations,
   enqueueOfflineMutation,
   type OfflineArticle,
+  type ServerMutationWatermarkMetadata,
 } from '#lib/offline/index.ts';
 import { streamIncludesHiddenOrRejectedSearch } from '#lib/search-query.ts';
+import { addToast } from '#lib/stores/toast.svelte.ts';
+
+async function recordOpenMutationWatermark(
+  scope: string,
+  previousServerStateAt?: number | null,
+  nextServerStateAt?: number | null,
+  meta?: ServerMutationWatermarkMetadata,
+): Promise<void> {
+  await recordMutationWatermarkAndRefreshIfRolledBack(
+    scope,
+    previousServerStateAt,
+    nextServerStateAt,
+    meta,
+  );
+}
+
+function isTransientOpenStatus(status: number): boolean {
+  return (
+    status === 0 ||
+    status === 408 ||
+    status === 425 ||
+    status === 429 ||
+    status >= 500
+  );
+}
 
 export type OpenCardArticle = {
   id: string;
@@ -177,10 +203,18 @@ export async function submitArticleOpenIntent(options: {
     init?: RequestInit,
   ) => Promise<Response>;
   applyCachedMutation?: typeof applyMutationToCachedArticle;
+  clearSupersededMutations?: typeof clearSupersededOfflineMutations;
   enqueueMutation?: typeof enqueueOfflineMutation;
+  recordWatermark?: (
+    scope: string,
+    previousServerStateAt?: number | null,
+    nextServerStateAt?: number | null,
+    meta?: ServerMutationWatermarkMetadata,
+  ) => Promise<void>;
+  notifyToast?: typeof addToast;
   onSynced?: () => void;
 }): Promise<{
-  mode: 'online' | 'queued';
+  mode: 'online' | 'queued' | 'not_found';
   idempotencyKey: string;
 }> {
   const {
@@ -189,7 +223,10 @@ export async function submitArticleOpenIntent(options: {
     hideOnOpen,
     fetchImpl = fetchWithCsrf,
     applyCachedMutation = applyMutationToCachedArticle,
+    clearSupersededMutations = clearSupersededOfflineMutations,
     enqueueMutation = enqueueOfflineMutation,
+    recordWatermark = recordOpenMutationWatermark,
+    notifyToast = addToast,
     onSynced,
   } = options;
   const idempotencyKey =
@@ -211,9 +248,10 @@ export async function submitArticleOpenIntent(options: {
     return { mode: 'queued', idempotencyKey };
   }
 
+  let res: Response;
   try {
     const anchorHeaders = peekStoredStateAnchorHeader(scope);
-    const res = await fetchImpl('/api/interactions', {
+    res = await fetchImpl('/api/interactions', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -228,63 +266,6 @@ export async function submitArticleOpenIntent(options: {
       }),
       keepalive: true,
     });
-    if (res.status === 401) {
-      markSessionExpired();
-      await enqueueMutation(scope, {
-        articleId: article.id,
-        type: 'open',
-        idempotencyKey,
-        queuedAt: capturedAt,
-        hideOnOpen,
-        articleSnapshot: article,
-        blockedStatus: 401,
-      }).catch(() => undefined);
-      return { mode: 'queued', idempotencyKey };
-    }
-    if (!res.ok) {
-      const errPayload = (await res
-        .clone()
-        .json()
-        .catch(() => null)) as Record<string, unknown> | null;
-      if (hasMutationWatermarkPayload(errPayload)) {
-        await recordMutationWatermarkAndRefreshIfRolledBack(
-          scope,
-          typeof errPayload?.previousServerStateAt === 'number'
-            ? errPayload.previousServerStateAt
-            : undefined,
-          typeof errPayload?.serverStateAt === 'number'
-            ? errPayload.serverStateAt
-            : undefined,
-          extractMutationWatermarkMetadata(errPayload),
-        );
-      }
-      throw new Error(`HTTP ${res.status}`);
-    }
-    clearSessionExpired();
-    const payload = (await res
-      .clone()
-      .json()
-      .catch(() => null)) as Record<string, unknown> | null;
-    const syncedHideOnOpen =
-      typeof payload?.hidden === 'boolean' ? payload.hidden : hideOnOpen;
-    await applyCachedMutation(scope, article.id, 'open', {
-      hideOnOpen: syncedHideOnOpen,
-      fallbackArticle: article,
-    }).catch(() => undefined);
-    if (hasMutationWatermarkPayload(payload)) {
-      await recordMutationWatermarkAndRefreshIfRolledBack(
-        scope,
-        typeof payload?.previousServerStateAt === 'number'
-          ? payload.previousServerStateAt
-          : undefined,
-        typeof payload?.serverStateAt === 'number'
-          ? payload.serverStateAt
-          : undefined,
-        extractMutationWatermarkMetadata(payload),
-      );
-    }
-    onSynced?.();
-    return { mode: 'online', idempotencyKey };
   } catch {
     await enqueueMutation(scope, {
       articleId: article.id,
@@ -296,6 +277,145 @@ export async function submitArticleOpenIntent(options: {
     }).catch(() => undefined);
     return { mode: 'queued', idempotencyKey };
   }
+
+  if (res.status === 401) {
+    markSessionExpired();
+    await enqueueMutation(scope, {
+      articleId: article.id,
+      type: 'open',
+      idempotencyKey,
+      queuedAt: capturedAt,
+      hideOnOpen,
+      articleSnapshot: article,
+      blockedStatus: 401,
+      lastError: 'Unauthorized',
+    }).catch(() => undefined);
+    if (
+      typeof window !== 'undefined' &&
+      typeof window.dispatchEvent === 'function'
+    ) {
+      window.dispatchEvent(
+        new CustomEvent('feed-me-maybe:outbox-changed', {
+          detail: { scope },
+        }),
+      );
+    }
+    notifyToast('Session expired — action saved. Sign in to sync.', 'warning');
+    return { mode: 'queued', idempotencyKey };
+  }
+
+  if (res.status === 404) {
+    const errPayload = (await res
+      .clone()
+      .json()
+      .catch(() => null)) as {
+      previousServerStateAt?: unknown;
+      serverStateAt?: unknown;
+    } | null;
+    const prevWatermark =
+      typeof errPayload?.previousServerStateAt === 'number'
+        ? errPayload.previousServerStateAt
+        : undefined;
+    const nextWatermark =
+      typeof errPayload?.serverStateAt === 'number'
+        ? errPayload.serverStateAt
+        : undefined;
+    if (prevWatermark !== undefined || nextWatermark !== undefined) {
+      await recordWatermark(
+        scope,
+        prevWatermark,
+        nextWatermark,
+        extractMutationWatermarkMetadata(
+          errPayload as Record<string, unknown> | null,
+        ),
+      ).catch(() => undefined);
+    }
+    await Promise.resolve(
+      clearSupersededMutations(scope, article.id, 'open'),
+    ).catch(() => []);
+    return { mode: 'not_found', idempotencyKey };
+  }
+
+  if (!res.ok) {
+    if (isTransientOpenStatus(res.status)) {
+      await enqueueMutation(scope, {
+        articleId: article.id,
+        type: 'open',
+        idempotencyKey,
+        queuedAt: capturedAt,
+        hideOnOpen,
+        articleSnapshot: article,
+      }).catch(() => undefined);
+      return { mode: 'queued', idempotencyKey };
+    }
+    const errPayload = (await res
+      .clone()
+      .json()
+      .catch(() => null)) as {
+      error?: unknown;
+      previousServerStateAt?: unknown;
+      serverStateAt?: unknown;
+    } | null;
+    const prevWatermark =
+      typeof errPayload?.previousServerStateAt === 'number'
+        ? errPayload.previousServerStateAt
+        : undefined;
+    const nextWatermark =
+      typeof errPayload?.serverStateAt === 'number'
+        ? errPayload.serverStateAt
+        : undefined;
+    if (prevWatermark !== undefined || nextWatermark !== undefined) {
+      await recordWatermark(
+        scope,
+        prevWatermark,
+        nextWatermark,
+        extractMutationWatermarkMetadata(
+          errPayload as Record<string, unknown> | null,
+        ),
+      ).catch(() => undefined);
+    }
+    const errMessage =
+      typeof errPayload?.error === 'string' && errPayload.error
+        ? errPayload.error
+        : `HTTP ${res.status}`;
+    throw new Error(errMessage);
+  }
+
+  clearSessionExpired();
+  const payload = (await res
+    .clone()
+    .json()
+    .catch(() => null)) as {
+    hidden?: unknown;
+    previousServerStateAt?: unknown;
+    serverStateAt?: unknown;
+  } | null;
+  const prevWatermark =
+    typeof payload?.previousServerStateAt === 'number'
+      ? payload.previousServerStateAt
+      : undefined;
+  const nextWatermark =
+    typeof payload?.serverStateAt === 'number'
+      ? payload.serverStateAt
+      : undefined;
+  if (prevWatermark !== undefined || nextWatermark !== undefined) {
+    await recordWatermark(
+      scope,
+      prevWatermark,
+      nextWatermark,
+      extractMutationWatermarkMetadata(
+        payload as Record<string, unknown> | null,
+      ),
+    ).catch(() => undefined);
+  }
+  const syncedHideOnOpen =
+    typeof payload?.hidden === 'boolean' ? payload.hidden : hideOnOpen;
+  await applyCachedMutation(scope, article.id, 'open', {
+    hideOnOpen: syncedHideOnOpen,
+    fallbackArticle: article,
+  }).catch(() => undefined);
+  onSynced?.();
+  return { mode: 'online', idempotencyKey };
 }
 
 /**

@@ -696,15 +696,54 @@
       return;
     }
 
-    const outcome = await submitArticleOpenIntent({
-      scope: offlineScope(),
-      article: toOfflineArticle(previousArticle),
-      hideOnOpen,
-      isOnline: !isOffline,
-      onSynced: () => {
-        void invalidate('app:reader-counts');
-      },
-    });
+    let outcome: Awaited<ReturnType<typeof submitArticleOpenIntent>>;
+    try {
+      outcome = await submitArticleOpenIntent({
+        scope: offlineScope(),
+        article: toOfflineArticle(previousArticle),
+        hideOnOpen,
+        isOnline: !isOffline,
+        onSynced: () => {
+          void invalidate('app:reader-counts');
+        },
+      });
+    } catch {
+      offlineRemovedArticles.delete(previousArticle.id);
+      if (shouldRemove && articleIndex >= 0) {
+        const next = [...articles];
+        next.splice(Math.min(articleIndex, next.length), 0, previousArticle);
+        articles = next;
+        if (liveOnlyArticleIds.has(previousArticle.id)) {
+          onLiveArticleVisibilityChanged?.(previousArticle.id, true);
+        } else if (!previousArticle.local_only) {
+          onSnapshotCountDelta?.(1);
+        }
+      } else if (articleIndex >= 0) {
+        articles = articles.map((a: Article) =>
+          a.id === previousArticle.id ? previousArticle : a,
+        );
+      }
+      addToast('Could not mark article as opened', 'error');
+      return;
+    }
+    if (outcome.mode === 'not_found') {
+      offlineRemovedArticles.delete(previousArticle.id);
+      const currentIndex = articles.findIndex(
+        (a: Article) => a.id === previousArticle.id,
+      );
+      if (currentIndex >= 0) {
+        await removeOpenedCardFromList(
+          previousArticle.id,
+          currentIndex,
+          Boolean(previousArticle.local_only),
+        );
+      }
+      void invalidate('app:reader-counts');
+      if (!isOffline) {
+        void tick().then(maybeLoadMore);
+      }
+      return;
+    }
     if (outcome.mode === 'queued' && !isOffline) {
       if (shouldRemove && articleIndex >= 0) {
         offlineRemovedArticles.set(previousArticle.id, {
