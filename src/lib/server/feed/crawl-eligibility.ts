@@ -361,20 +361,45 @@ export function sqlEligibleCrawlJobPredicate(
 }
 
 /**
- * Excludes failed crawls that a retry could not change: already `crawled`
- * bodies, and non-empty bodies on feeds without a CSS or remove selector.
+ * Excludes failed crawls that a retry could not change: non-forced crawls on
+ * already `crawled` (or legacy `extracted`) bodies, and non-forced crawls on
+ * non-empty `full` (or legacy `feed`/`feed_full`) bodies when the feed has no
+ * CSS or remove selector.
  */
 export function sqlFailedCrawlNeedsRetryBody(
   articleAlias = 'a',
   feedAlias = 'f',
+  jobAlias = 'j',
 ): string {
-  const origin = `COALESCE(${articleAlias}.body_origin, 'empty')`;
+  const origin = `COALESCE(${articleAlias}.body_origin, '')`;
+  const contentExpr = `COALESCE(${articleAlias}.content, '')`;
+  const hasNonEmptyContent = `(
+    length(strip_html(${contentExpr})) > 0
+    OR ${sqlHasRichMediaArticleTag(contentExpr)}
+  )`;
+  const hasForcedPayload = `CASE
+    WHEN json_valid(${jobAlias}.payload) = 1
+      AND (
+        json_extract(${jobAlias}.payload, '$.forceOverwrite') IN (1, true)
+        OR json_extract(${jobAlias}.payload, '$.force') IN (1, true)
+      )
+    THEN 1
+    ELSE 0
+  END = 1`;
+
   return `(
-    ${origin} != 'crawled'
-    AND (
-      ${origin} IN ('empty', 'summary')
-      OR COALESCE(TRIM(${feedAlias}.css_selector), '') != ''
-      OR COALESCE(TRIM(${feedAlias}.remove_selector), '') != ''
+    ${hasForcedPayload}
+    OR (
+      ${origin} NOT IN ('crawled', 'extracted')
+      AND (
+        ${origin} IN ('', 'empty', 'summary', 'feed_summary', 'feed_excerpt')
+        OR (
+          ${origin} IN ('full', 'feed', 'feed_full')
+          AND NOT ${hasNonEmptyContent}
+        )
+        OR COALESCE(TRIM(${feedAlias}.css_selector), '') != ''
+        OR COALESCE(TRIM(${feedAlias}.remove_selector), '') != ''
+      )
     )
   )`;
 }
@@ -416,6 +441,6 @@ export function sqlRetryableFailedCrawlWhereClause(
       feedAlias,
       includePermanent,
     })}
-    AND ${sqlFailedCrawlNeedsRetryBody(articleAlias, feedAlias)}
+    AND ${sqlFailedCrawlNeedsRetryBody(articleAlias, feedAlias, jobAlias)}
     AND ${sqlIsLatestArticleCrawlJob(jobAlias, articleAlias)}`;
 }
