@@ -66,8 +66,16 @@
   let activeTotalPages = $state(1);
   let activeInitialHasMore = $state<boolean | undefined>(undefined);
   let activeNextCursor = $state<string | null | undefined>(undefined);
+  const defaultArticleSort = $derived<ArticleSort>(
+    pageStore.data?.globalSettings?.defaultArticleSort === 'newest' ||
+      pageStore.data?.globalSettings?.defaultArticleSort === 'oldest'
+      ? pageStore.data.globalSettings.defaultArticleSort
+      : 'ranked',
+  );
   let activeCategory = $state(untrack(() => data.category || ''));
-  let activeSort = $state<ArticleSort>(untrack(() => data.sort || 'ranked'));
+  let activeSort = $state<ArticleSort>(
+    untrack(() => data.sort || defaultArticleSort),
+  );
   let syncing = $state(false);
   const isPageFallback = $derived(hasSyntheticOfflineFallback(data));
   const isFallbackLayout = $derived(
@@ -128,7 +136,9 @@
       return categories.includes(activeCategory) ? 1 : 0;
     }
     return activeFeeds.filter(
-      (feed: { category?: string | null }) =>
+      (feed: { category?: string | null; enabled?: boolean | number }) =>
+        feed.enabled !== false &&
+        feed.enabled !== 0 &&
         normalizeCategory(feed.category) === normalizeCategory(activeCategory),
     ).length;
   });
@@ -164,7 +174,12 @@
 
   function setCategoryUnreadMode(unreadOnly: boolean) {
     if (!activeCategory || unreadOnly) return;
-    const target = buildCategoryStreamHref(activeCategory, false, currentSort);
+    const target = buildCategoryStreamHref(
+      activeCategory,
+      false,
+      currentSort,
+      defaultArticleSort,
+    );
     void goto(target, {
       replace: true,
       reset: false,
@@ -175,16 +190,20 @@
 
   $effect(() => {
     const incomingCategory = data.category || '';
-    const incomingSort: ArticleSort = data.sort || 'ranked';
+    const incomingSort: ArticleSort = data.sort || defaultArticleSort;
     const viewKey = `${incomingCategory}:${incomingSort}`;
     if (isPageFallback && (hasLiveUnreadSnapshot || articles.length > 0)) {
       const urlCategory =
         pageStore.url.searchParams.get('category')?.trim() || '';
       const rawUrlSort = pageStore.url.searchParams.get('sort');
       const urlSort: ArticleSort =
-        rawUrlSort === 'newest' || rawUrlSort === 'oldest'
+        rawUrlSort === 'ranked' ||
+        rawUrlSort === 'newest' ||
+        rawUrlSort === 'oldest'
           ? rawUrlSort
-          : 'ranked';
+          : rawUrlSort === 'latest'
+            ? 'newest'
+            : defaultArticleSort;
       if (incomingCategory !== urlCategory || incomingSort !== urlSort) {
         return;
       }
@@ -303,6 +322,7 @@
     eyebrow="Unread"
     title={activeCategory ? `${activeCategory} inbox` : 'Inbox'}
     subtitle={`${unreadCount} unread ${unreadCount === 1 ? 'story' : 'stories'}.`}
+    showQuickJump={false}
   />
   <FeedToolbar>
     {#if activeCategory}
@@ -331,10 +351,18 @@
     {/if}
     <ArticleSortPills
       sort={currentSort}
+      defaultSort={defaultArticleSort}
+      feedFilter={activeCategory ? 'unread' : undefined}
       ariaLabel="Sort unread stories"
       replace
+      enableSaveDefault
     />
     {#snippet actions()}
+      {#if activeCategory}
+        <a href="/feeds" class="btn preset-tonal no-underline">
+          Manage feeds
+        </a>
+      {/if}
       <a href={searchUnreadHref} class="btn preset-tonal no-underline">
         Search unread
       </a>

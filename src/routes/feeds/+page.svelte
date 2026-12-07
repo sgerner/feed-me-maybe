@@ -1,12 +1,21 @@
 <script lang="ts">
-  import { getContext, tick } from 'svelte';
+  import { getContext, onMount, tick } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
   import { fade, fly } from 'svelte/transition';
   import { refreshAll } from '$app/navigation';
-  import { normalizeCategory } from '#lib/category.ts';
+  import { normalizeCategory, normalizeCategoryKey } from '#lib/category.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
+  import {
+    clearSessionExpired,
+    markSessionExpired,
+    subscribeSessionAuth,
+  } from '#lib/client/session-auth.ts';
+  import { buildLoginHref } from '#lib/redirect.ts';
   import FeedConfirmDialog from '#lib/components/FeedConfirmDialog.svelte';
   import FeedIcon from '#lib/components/FeedIcon.svelte';
+  import OpmlImportSummary from '#lib/components/OpmlImportSummary.svelte';
+  import { isConfigSuspendedReason } from '#lib/redirect-banner.ts';
+  import StreamHeader from '#lib/components/StreamHeader.svelte';
   import {
     cancelFeedSync,
     formatSavedBookmarkDeleteWarning,
@@ -26,6 +35,8 @@
     findElementById,
     focusElement,
     focusFirstAvailable,
+    guardAriaDisabledClick,
+    guardAriaDisabledKeydown,
     isFocusWithin,
   } from '#lib/utils/focus.ts';
   import {
@@ -38,6 +49,7 @@
     completeFeedStateMutation,
     emitFeedStateMutation,
     type FeedStateMutation,
+    previewClearCategorySavedSearches,
     removeSidebarCategory,
     renameSidebarCategory,
     SHELL_FEED_STATE_CONTEXT_KEY,
@@ -86,7 +98,29 @@
     { value: 'last_sync', label: 'Last sync' },
   ];
 
-  let { data }: { data: { feeds: Feed[]; userId?: string | null } } = $props();
+  type SavedSearchSummary = {
+    id: string;
+    name: string;
+    query: string;
+    sort?: 'relevance' | 'recent';
+    pinned?: boolean;
+  };
+
+  type UngroupCategoryConfirmation = {
+    category: string;
+    updated: Array<{ search: SavedSearchSummary; nextQuery: string }>;
+    deleted: SavedSearchSummary[];
+  };
+
+  let {
+    data,
+  }: {
+    data: {
+      feeds: Feed[];
+      userId?: string | null;
+      savedSearches?: SavedSearchSummary[];
+    };
+  } = $props();
   let query = $state('');
   let statusFilter = $state<StatusFilter>('all');
   let sortBy = $state<FeedSort>('category');
@@ -113,6 +147,25 @@
   let renamingGroupCategory = $state<string | null>(null);
   let renamingGroupValue = $state('');
   let groupActionPending = $state<string | null>(null);
+  let confirmingUngroupCategory = $state<UngroupCategoryConfirmation | null>(
+    null,
+  );
+  let ungroupConfirmDialogEl = $state<HTMLDivElement | null>(null);
+
+  let sessionExpired = $state(false);
+  const signInHref = $derived(
+    buildLoginHref(
+      typeof window !== 'undefined' && window.location?.pathname
+        ? `${window.location.pathname}${window.location.search || ''}${window.location.hash || ''}`
+        : '/feeds',
+    ),
+  );
+
+  onMount(() => {
+    return subscribeSessionAuth((expired) => {
+      sessionExpired = expired;
+    });
+  });
   type PendingLocalFeedMutation = {
     id: number;
     mutation: FeedStateMutation;
@@ -125,13 +178,20 @@
   const shellFeedState = getContext<ShellFeedStateContext | undefined>(
     SHELL_FEED_STATE_CONTEXT_KEY,
   );
+  const availableSavedSearches = $derived<readonly SavedSearchSummary[]>(
+    shellFeedState?.getSavedSearches() ?? data.savedSearches ?? [],
+  );
   const offlineScope = $derived(
     shellFeedState?.getUserId() || String(data.userId || 'admin'),
   );
   const openAddFeed = getContext<() => void>('openAddFeed');
 
-  async function handleRetryFeedCrawls(feedId: string) {
+  async function handleRetryFeedCrawls(
+    feedId: string,
+    triggerEl?: HTMLElement | null,
+  ) {
     if (retryingCrawlFeedId) return;
+    const focusGuard = createFocusGuard(triggerEl);
     retryingCrawlFeedId = feedId;
     try {
       const queued = await retryFailedCrawls({ feedId });
@@ -144,6 +204,12 @@
       }
     } finally {
       retryingCrawlFeedId = null;
+      await tick();
+      focusGuard.retain([
+        () => findElementById(`feed-card-link-${feedId}`),
+        () => searchInputEl,
+        () => feedsHeadingEl,
+      ]);
     }
   }
 
@@ -159,23 +225,37 @@
     if (data.feeds.length > 0 || !isOffline() || !shellFeedState) {
       return data.feeds;
     }
-    return shellFeedState.getFeeds().map((feed) => ({
-      id: feed.id,
-      url: feed.url ?? '',
-      title: feed.title ?? null,
-      category: feed.category ?? null,
-      icon_url: feed.icon_url ?? null,
-      enabled: feed.enabled ?? 1,
-      error_count: Number(feed.error_count ?? 0),
-      last_fetch_status: feed.last_fetch_status ?? null,
-      last_fetch_at: feed.last_fetch_at ?? null,
-      last_error: feed.last_error ?? null,
-      health_status: feed.health_status,
-      health_stale: feed.health_stale,
-      unread_count: Number(feed.unread_count ?? 0),
-      saved_count: Number(feed.saved_count ?? 0),
-      visible_count: Number(feed.visible_count ?? feed.unread_count ?? 0),
-    }));
+    return shellFeedState.getFeeds().map((feed) => {
+      const enabled = feed.enabled ?? 1;
+      const pollSuspendedReason = feed.poll_suspended_reason ?? null;
+      const derivedHealthStatus =
+        feed.health_status ??
+        (!enabled
+          ? 'disabled'
+          : pollSuspendedReason?.trim()
+            ? 'suspended'
+            : undefined);
+      return {
+        id: feed.id,
+        url: feed.url ?? '',
+        title: feed.title ?? null,
+        category: feed.category ?? null,
+        icon_url: feed.icon_url ?? null,
+        enabled,
+        error_count: Number(feed.error_count ?? 0),
+        poll_suspended_reason: pollSuspendedReason,
+        last_http_status: feed.last_http_status ?? null,
+        redirected_from_url: feed.redirected_from_url ?? null,
+        last_fetch_status: feed.last_fetch_status ?? null,
+        last_fetch_at: feed.last_fetch_at ?? null,
+        last_error: feed.last_error ?? null,
+        health_status: derivedHealthStatus,
+        health_stale: feed.health_stale,
+        unread_count: Number(feed.unread_count ?? 0),
+        saved_count: Number(feed.saved_count ?? 0),
+        visible_count: Number(feed.visible_count ?? feed.unread_count ?? 0),
+      };
+    });
   });
 
   const effectiveFeeds = $derived.by(() => {
@@ -296,6 +376,17 @@
         });
       }
     }
+    if (
+      confirmingUngroupCategory &&
+      groupActionPending !== confirmingUngroupCategory.category &&
+      !effectiveFeeds.some(
+        (feed) =>
+          normalizeCategory(feed.category) ===
+          confirmingUngroupCategory?.category,
+      )
+    ) {
+      confirmingUngroupCategory = null;
+    }
   });
 
   $effect(() => {
@@ -345,6 +436,7 @@
 
       if (
         confirmingBatchDelete ||
+        confirmingUngroupCategory !== null ||
         isEditableTarget(event.target) ||
         (activeEl && isEditableTarget(activeEl))
       ) {
@@ -373,6 +465,23 @@
 
   function isSuspendedFeed(feed: Feed): boolean {
     return Boolean(feed.enabled) && Boolean(feed.poll_suspended_reason?.trim());
+  }
+
+  function isConfigSuspendedFeed(feed: Feed): boolean {
+    return (
+      Boolean(feed.enabled) &&
+      (isConfigSuspendedReason(feed.poll_suspended_reason) ||
+        Boolean(feed.auth_password_unreadable) ||
+        Boolean(feed.cookie_header_unreadable))
+    );
+  }
+
+  function isRetryableSuspendedFeed(feed: Feed): boolean {
+    return (
+      Boolean(feed.enabled) &&
+      isSuspendedFeed(feed) &&
+      !isConfigSuspendedFeed(feed)
+    );
   }
 
   function matchesStatusFilter(feed: Feed, filter: StatusFilter): boolean {
@@ -463,6 +572,19 @@
     return Object.entries(groups);
   });
 
+  const visibleNamedCategories = $derived.by(() => {
+    const groups: Record<string, Feed[]> = Object.create(null);
+    for (const feed of sortedFeeds) {
+      const name = normalizeCategory(feed.category);
+      if (!name) continue;
+      const group = groups[name] || (groups[name] = []);
+      group.push(feed);
+    }
+    return Object.entries(groups).sort(([left], [right]) =>
+      left.localeCompare(right),
+    );
+  });
+
   const totalCategoryCounts = $derived.by(() => {
     const counts: Record<string, number> = Object.create(null);
     for (const feed of effectiveFeeds) {
@@ -491,12 +613,28 @@
   const selectedFeeds = $derived(
     effectiveFeeds.filter((feed) => selectedSet.has(feed.id)),
   );
+  const selectedConfigSuspendedFeeds = $derived(
+    selectedFeeds.filter((feed) => isConfigSuspendedFeed(feed)),
+  );
+  const selectedConfigSuspendedCount = $derived(
+    selectedConfigSuspendedFeeds.length,
+  );
+  const selectedRetryableSuspendedCount = $derived(
+    selectedFeeds.filter((feed) => isRetryableSuspendedFeed(feed)).length,
+  );
   const selectedActiveCount = $derived(
-    selectedFeeds.filter((feed) => Boolean(feed.enabled)).length,
+    selectedFeeds.filter(
+      (feed) =>
+        Boolean(feed.enabled) &&
+        !isSuspendedFeed(feed) &&
+        !isConfigSuspendedFeed(feed),
+    ).length,
   );
   const selectedPausedCount = $derived(
-    selectedFeeds.filter((feed) => !feed.enabled || isSuspendedFeed(feed))
-      .length,
+    selectedFeeds.filter((feed) => !feed.enabled).length,
+  );
+  const selectedPausableCount = $derived(
+    selectedFeeds.filter((feed) => Boolean(feed.enabled)).length,
   );
   const selectedSavedCount = $derived(
     selectedFeeds.reduce((sum, feed) => sum + Number(feed.saved_count || 0), 0),
@@ -635,9 +773,16 @@
         }),
       });
       const result = await res.json().catch(() => null);
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        throw new Error('Session expired — sign in to manage feeds.');
+      }
       if (!res.ok) {
         throw new Error(result?.error || 'Failed to rename category');
       }
+      clearSessionExpired();
+      sessionExpired = false;
       const hasExplicitUpdated = typeof result?.updated === 'number';
       const affectedFeedIds = Array.isArray(result?.feedIds)
         ? result.feedIds.filter(
@@ -726,15 +871,87 @@
     }
   }
 
+  function formatUngroupSavedSearchDescription(
+    confirmation: UngroupCategoryConfirmation,
+  ): string {
+    const { category, updated, deleted } = confirmation;
+    if (updated.length > 0) {
+      const previews = updated
+        .map(({ search, nextQuery }) => `"${search.name}" → ${nextQuery}`)
+        .join(', ');
+      return `Ungrouping ${category} will strip category: filters from ${updated.length === 1 ? '1 saved search' : `${updated.length} saved searches`} (${previews}).`;
+    }
+    return `Ungrouping ${category} affects ${deleted.length === 1 ? '1 saved search' : `${deleted.length} saved searches`} scoped only to this category.`;
+  }
+
+  function formatUngroupSavedSearchWarning(
+    confirmation: UngroupCategoryConfirmation,
+  ): string {
+    const { deleted } = confirmation;
+    if (deleted.length === 0) return '';
+    const names = deleted.map((search) => `"${search.name}"`).join(', ');
+    return `${deleted.length === 1 ? '1 category-only saved search' : `${deleted.length} category-only saved searches`} will be deleted because no other search terms remain: ${names}.`;
+  }
+
+  function requestUngroupCategory(
+    category: string,
+    triggerEl?: HTMLElement | null,
+  ) {
+    if (groupActionPending || savingCategory || batchPending) return;
+    const sourceCategory = normalizeCategory(category);
+    const sourceKey = normalizeCategoryKey(sourceCategory);
+    const hasAlternateCaseCategory = effectiveFeeds.some((feed) => {
+      const normalized = normalizeCategory(feed.category);
+      return (
+        Boolean(normalized) &&
+        normalized !== sourceCategory &&
+        normalizeCategoryKey(normalized) === sourceKey
+      );
+    });
+    const preview = previewClearCategorySavedSearches(
+      availableSavedSearches,
+      sourceCategory,
+      { caseInsensitive: !hasAlternateCaseCategory },
+    );
+    if (preview.updated.length === 0 && preview.deleted.length === 0) {
+      confirmingUngroupCategory = null;
+      void ungroupCategory(category, triggerEl);
+      return;
+    }
+    confirmingUngroupCategory = {
+      category,
+      updated: preview.updated,
+      deleted: preview.deleted,
+    };
+  }
+
+  async function cancelUngroupCategory() {
+    if (groupActionPending) return;
+    const pending = confirmingUngroupCategory;
+    confirmingUngroupCategory = null;
+    if (!pending) return;
+    await tick();
+    if (
+      !focusElement(() =>
+        findElementById(
+          `feed-group-ungroup-btn-${groupDomKey(pending.category)}`,
+        ),
+      )
+    ) {
+      focusFirstAvailable([() => searchInputEl, () => feedsHeadingEl]);
+    }
+  }
+
   async function ungroupCategory(
     category: string,
     triggerEl?: HTMLElement | null,
   ) {
     if (groupActionPending || savingCategory || batchPending) return;
-    const focusGuard = createFocusGuard(
-      triggerEl ??
-        findElementById(`feed-group-ungroup-btn-${groupDomKey(category)}`),
-    );
+    const focusGuard = createFocusGuard([
+      ungroupConfirmDialogEl,
+      triggerEl,
+      findElementById(`feed-group-ungroup-btn-${groupDomKey(category)}`),
+    ]);
     if (isOffline()) {
       addToast(
         'Cannot ungroup category while offline. Reconnect and try again.',
@@ -768,9 +985,16 @@
         }),
       });
       const result = await res.json().catch(() => null);
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        throw new Error('Session expired — sign in to manage feeds.');
+      }
       if (!res.ok) {
         throw new Error(result?.error || 'Failed to ungroup category');
       }
+      clearSessionExpired();
+      sessionExpired = false;
       const hasExplicitUpdated = typeof result?.updated === 'number';
       const affectedFeedIds = Array.isArray(result?.feedIds)
         ? result.feedIds.filter(
@@ -786,6 +1010,9 @@
         if (renamingGroupCategory === category) {
           renamingGroupCategory = null;
           renamingGroupValue = '';
+        }
+        if (confirmingUngroupCategory?.category === category) {
+          confirmingUngroupCategory = null;
         }
         closedNoop = true;
         addToast(`No feeds found in ${sourceCategory} to ungroup.`, 'info');
@@ -808,6 +1035,9 @@
         if (renamingGroupCategory === category) {
           renamingGroupCategory = null;
           renamingGroupValue = '';
+        }
+        if (confirmingUngroupCategory?.category === category) {
+          confirmingUngroupCategory = null;
         }
         addToast(
           `Ungrouped ${count} ${count === 1 ? 'feed' : 'feeds'} from ${sourceCategory}`,
@@ -963,9 +1193,16 @@
         body: JSON.stringify(payload),
       });
       const result = await res.json().catch(() => null);
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        throw new Error('Session expired — sign in to manage feeds.');
+      }
       if (!res.ok) {
         throw new Error(result?.error || 'Batch update failed');
       }
+      clearSessionExpired();
+      sessionExpired = false;
 
       if (action === 'delete') {
         mutationId = beginLocalFeedMutation({
@@ -1123,9 +1360,16 @@
         body: JSON.stringify({ category: nextCategoryValue }),
       });
       const result = await res.json().catch(() => null);
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        throw new Error('Session expired — sign in to manage feeds.');
+      }
       if (!res.ok) {
         throw new Error(result?.error || 'Failed to update category');
       }
+      clearSessionExpired();
+      sessionExpired = false;
       mutationId = beginLocalFeedMutation({
         type: 'update_feed',
         feedId,
@@ -1361,11 +1605,20 @@
 </datalist>
 
 <div class="mx-auto max-w-7xl">
-  <div
-    class="mb-6 flex flex-col gap-5 md:flex-row md:items-end md:justify-between"
-  >
-    <div>
-      <p class="eyebrow text-primary-300">Manage your feeds</p>
+  {#if sessionExpired}
+    <div
+      data-feed-signin-notice
+      role="alert"
+      class="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-warning-400/35 bg-warning-500/10 px-4 py-3 text-sm text-warning-100"
+    >
+      <span>Session expired — sign in to manage your feeds.</span>
+      <a href={signInHref} class="btn btn-sm preset-filled-primary-500">
+        Sign in
+      </a>
+    </div>
+  {/if}
+  <StreamHeader eyebrow="Manage your feeds">
+    {#snippet heading()}
       <h1
         id="feeds-heading"
         class="section-title"
@@ -1374,6 +1627,8 @@
       >
         Feeds
       </h1>
+    {/snippet}
+    {#snippet subtitle()}
       <p
         class="section-subtitle"
         role="status"
@@ -1387,8 +1642,8 @@
           {effectiveFeeds.length} feeds · {totalUnread} unread stories.
         {/if}
       </p>
-    </div>
-    <div class="flex flex-wrap items-center gap-2">
+    {/snippet}
+    {#snippet actions()}
       <button
         type="button"
         class="btn preset-filled-primary-500"
@@ -1433,95 +1688,17 @@
           placeholder="Search feeds"
         />
       </label>
-    </div>
-  </div>
+    {/snippet}
+  </StreamHeader>
 
-  {#if opmlImportError}
-    <div
-      class="glass-card mb-6 border border-error-500/30 bg-error-500/10 p-4 text-xs text-error-200"
-      role="alert"
-    >
-      <div class="flex items-start justify-between gap-3">
-        <p class="leading-5">{opmlImportError}</p>
-        <button
-          type="button"
-          class="btn preset-tonal min-h-6 min-w-6 shrink-0 px-2.5 py-1 text-xs"
-          onclick={(event) => void dismissOpmlSummary(event.currentTarget)}
-        >
-          Dismiss
-        </button>
-      </div>
-    </div>
-  {:else if opmlImportResult}
-    <div
-      class="glass-card mb-6 border p-4 text-xs {opmlImportResult.errors
-        .length > 0 && opmlImportResult.added + opmlImportResult.updated === 0
-        ? 'border-error-500/30 bg-error-500/10 text-surface-100'
-        : opmlImportResult.errors.length > 0
-          ? 'border-warning-500/30 bg-warning-500/10 text-surface-100'
-          : 'border-white/10 text-surface-100'}"
-      role={opmlImportResult.errors.length > 0 ? 'alert' : 'status'}
-    >
-      <div class="flex flex-wrap items-center justify-between gap-2">
-        <p class="font-semibold text-surface-50">
-          {#if opmlImportResult.errors.length > 0 && opmlImportResult.added + opmlImportResult.updated > 0}
-            OPML import partially completed
-          {:else if opmlImportResult.errors.length > 0}
-            OPML import could not add subscriptions
-          {:else if opmlImportResult.added + opmlImportResult.updated > 0}
-            OPML import summary
-          {:else}
-            All OPML subscriptions already up to date
-          {/if}
-        </p>
-        <button
-          type="button"
-          class="btn preset-tonal min-h-6 min-w-6 shrink-0 px-2.5 py-1 text-xs"
-          onclick={(event) => void dismissOpmlSummary(event.currentTarget)}
-        >
-          Dismiss
-        </button>
-      </div>
-      <p class="mt-1.5 text-surface-200">
-        <span>{opmlImportResult.added} added</span>
-        <span aria-hidden="true"> · </span>
-        <span>{opmlImportResult.updated} updated</span>
-        <span aria-hidden="true"> · </span>
-        <span>{opmlImportResult.unchanged} unchanged</span>
-        <span aria-hidden="true"> · </span>
-        <span
-          class={opmlImportResult.errors.length > 0
-            ? 'font-semibold text-error-300'
-            : ''}
-        >
-          {opmlImportResult.errors.length} failed
-        </span>
-      </p>
-      {#if opmlImportResult.errors.length > 0}
-        <details
-          bind:this={opmlErrorsDetailsEl}
-          bind:open={opmlErrorsOpen}
-          class="mt-3 rounded border border-white/10 bg-black/20 p-2.5"
-        >
-          <summary
-            class="flex min-h-6 cursor-pointer items-center justify-between gap-2 font-medium text-surface-100"
-          >
-            <span>
-              {opmlImportResult.errors.length} failed {opmlImportResult.errors
-                .length === 1
-                ? 'subscription'
-                : 'subscriptions'} — view error details
-            </span>
-          </summary>
-          <ul class="mt-2 list-disc space-y-1.5 pl-5 text-surface-200">
-            {#each opmlImportResult.errors as err, idx (`${idx}:${err}`)}
-              <li class="break-words leading-5">{err}</li>
-            {/each}
-          </ul>
-        </details>
-      {/if}
-    </div>
-  {/if}
+  <OpmlImportSummary
+    result={opmlImportResult}
+    errorMessage={opmlImportError}
+    bind:errorsOpen={opmlErrorsOpen}
+    bind:detailsEl={opmlErrorsDetailsEl}
+    onDismiss={(trigger) => void dismissOpmlSummary(trigger)}
+    class="glass-card mb-6"
+  />
 
   {#if effectiveFeeds.length > 0}
     <div class="mb-6 flex flex-wrap items-center justify-between gap-3">
@@ -1587,7 +1764,7 @@
       aria-label="Bulk feed actions"
       in:fly={{ y: -8, duration: 180 }}
     >
-      <div class="flex items-center gap-3">
+      <div class="flex flex-wrap items-center gap-3">
         <span class="text-sm font-semibold text-surface-100">
           {selectedIds.length}
           {selectedIds.length === 1 ? 'feed' : 'feeds'} selected
@@ -1600,13 +1777,29 @@
         >
           Clear
         </button>
+        {#if selectedConfigSuspendedCount > 0}
+          <span class="text-xs text-warning-300">
+            {#if selectedConfigSuspendedFeeds.length === 1}
+              1 feed needs settings recovery ·
+              <a
+                class="font-medium underline underline-offset-2 hover:text-warning-200"
+                href="/feeds/{selectedConfigSuspendedFeeds[0].id}?settings=1"
+              >
+                Open settings
+              </a>
+            {:else}
+              {selectedConfigSuspendedCount} feeds need settings recovery before retrying
+            {/if}
+          </span>
+        {/if}
       </div>
       <div class="flex flex-wrap items-center gap-2">
         <button
           type="button"
           class="btn preset-filled-primary-500 px-3 py-1.5 text-xs"
           onclick={(event) => void runBatchAction('retry', event.currentTarget)}
-          disabled={batchPending || selectedActiveCount === 0}
+          disabled={batchPending ||
+            selectedActiveCount + selectedRetryableSuspendedCount === 0}
         >
           Retry
         </button>
@@ -1624,7 +1817,7 @@
           class="btn preset-tonal px-3 py-1.5 text-xs"
           onclick={(event) =>
             void runBatchAction('disable', event.currentTarget)}
-          disabled={batchPending || selectedActiveCount === 0}
+          disabled={batchPending || selectedPausableCount === 0}
         >
           Pause
         </button>
@@ -1687,6 +1880,27 @@
     {/if}
   {/if}
 
+  {#if confirmingUngroupCategory}
+    <FeedConfirmDialog
+      bind:element={ungroupConfirmDialogEl}
+      idPrefix="confirm-ungroup-category"
+      tone="warning"
+      heading={`Confirm ungrouping ${confirmingUngroupCategory.category}`}
+      description={formatUngroupSavedSearchDescription(
+        confirmingUngroupCategory,
+      )}
+      warning={formatUngroupSavedSearchWarning(confirmingUngroupCategory)}
+      confirmLabel="Confirm ungroup"
+      busyLabel="Ungrouping…"
+      busy={groupActionPending === confirmingUngroupCategory.category}
+      onConfirm={(triggerEl) => {
+        if (!confirmingUngroupCategory) return;
+        void ungroupCategory(confirmingUngroupCategory.category, triggerEl);
+      }}
+      onCancel={cancelUngroupCategory}
+    />
+  {/if}
+
   {#snippet feedCard(feed: Feed, index: number)}
     <div
       class="glass-card glass-card-hover group flex min-h-44 min-w-0 flex-col p-4"
@@ -1706,6 +1920,7 @@
             aria-label="Select {feedLabel(feed)}"
           />
           <a
+            id="feed-card-link-{feed.id}"
             href="/feeds/{feed.id}"
             class="flex min-w-0 items-center gap-3 no-underline"
           >
@@ -1869,8 +2084,16 @@
             aria-label={retryingCrawlFeedId === feed.id
               ? `Retrying crawls for ${feedLabel(feed)}`
               : `Retry crawls for ${feedLabel(feed)}`}
-            disabled={retryingCrawlFeedId !== null}
-            onclick={() => void handleRetryFeedCrawls(feed.id)}
+            aria-disabled={retryingCrawlFeedId !== null}
+            aria-busy={retryingCrawlFeedId === feed.id}
+            onclick={(event) => {
+              if (guardAriaDisabledClick(event, retryingCrawlFeedId !== null)) {
+                return;
+              }
+              void handleRetryFeedCrawls(feed.id, event.currentTarget);
+            }}
+            onkeydown={(event) =>
+              guardAriaDisabledKeydown(event, retryingCrawlFeedId !== null)}
           >
             {retryingCrawlFeedId === feed.id
               ? 'Retrying crawls'
@@ -1999,7 +2222,7 @@
                   type="button"
                   class="btn preset-tonal px-2.5 py-1 text-xs"
                   onclick={(event) =>
-                    void ungroupCategory(category, event.currentTarget)}
+                    requestUngroupCategory(category, event.currentTarget)}
                   disabled={groupActionPending === category}
                   aria-label="Ungroup {category}"
                 >
@@ -2018,6 +2241,110 @@
       {/each}
     </div>
   {:else}
+    {#if visibleNamedCategories.length > 0}
+      <section aria-label="Categories" class="glass-card mb-6 p-4">
+        <p class="eyebrow mb-3 text-surface-300">Categories</p>
+        <div class="flex flex-col gap-3">
+          {#each visibleNamedCategories as [category, feeds] (category)}
+            {@const allInGroupSelected = areAllGroupFeedsSelected(feeds)}
+            {@const totalInCategory =
+              totalCategoryCounts[category] ?? feeds.length}
+            <div
+              data-feed-category-section={category}
+              class="flex flex-col gap-2 border-b border-white/5 pb-3 last:border-b-0 last:pb-0 sm:flex-row sm:items-center sm:justify-between"
+            >
+              <div class="min-w-0 flex-1">
+                {#if renamingGroupCategory === category}
+                  <form
+                    class="flex flex-wrap items-center gap-2"
+                    onsubmit={(event) => void saveGroupRename(category, event)}
+                  >
+                    <input
+                      id="feed-group-rename-input-{groupDomKey(category)}"
+                      type="text"
+                      class="input glass-input w-56 max-w-full py-1.5 text-sm"
+                      list="feed-categories"
+                      bind:value={renamingGroupValue}
+                      placeholder="Category name"
+                      aria-label="Category name for {category}"
+                      disabled={groupActionPending === category}
+                    />
+                    <button
+                      type="submit"
+                      class="btn preset-filled-primary-500 px-3 py-1.5 text-xs"
+                      disabled={groupActionPending === category}
+                    >
+                      Save
+                    </button>
+                    <button
+                      type="button"
+                      class="btn preset-tonal px-3 py-1.5 text-xs"
+                      onclick={() => void cancelGroupRename()}
+                      disabled={groupActionPending === category}
+                    >
+                      Cancel
+                    </button>
+                  </form>
+                {:else}
+                  <div class="flex flex-wrap items-baseline gap-2">
+                    <a
+                      href="/?category={encodeURIComponent(category)}"
+                      class="text-sm font-semibold text-surface-100 hover:text-primary-300"
+                    >
+                      {category}
+                    </a>
+                    <span
+                      class="text-xs uppercase tracking-[0.18em] text-surface-300"
+                    >
+                      {#if totalInCategory > feeds.length}
+                        {feeds.length} of {totalInCategory} feeds
+                      {:else}
+                        {feeds.length} {feeds.length === 1 ? 'feed' : 'feeds'}
+                      {/if}
+                    </span>
+                  </div>
+                {/if}
+              </div>
+              <div class="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  class="btn preset-tonal px-2.5 py-1 text-xs"
+                  onclick={() => toggleSelectCategoryFeeds(feeds)}
+                  aria-label="{allInGroupSelected
+                    ? 'Deselect all'
+                    : 'Select all'} in {category}"
+                >
+                  {allInGroupSelected ? 'Deselect all' : 'Select all'}
+                </button>
+                {#if renamingGroupCategory !== category}
+                  <button
+                    id="feed-group-rename-btn-{groupDomKey(category)}"
+                    type="button"
+                    class="btn preset-tonal px-2.5 py-1 text-xs"
+                    onclick={() => void startGroupRename(category)}
+                    disabled={groupActionPending === category}
+                    aria-label="Rename {category}"
+                  >
+                    Rename
+                  </button>
+                  <button
+                    id="feed-group-ungroup-btn-{groupDomKey(category)}"
+                    type="button"
+                    class="btn preset-tonal px-2.5 py-1 text-xs"
+                    onclick={(event) =>
+                      requestUngroupCategory(category, event.currentTarget)}
+                    disabled={groupActionPending === category}
+                    aria-label="Ungroup {category}"
+                  >
+                    Ungroup
+                  </button>
+                {/if}
+              </div>
+            </div>
+          {/each}
+        </div>
+      </section>
+    {/if}
     <div class="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
       {#each sortedFeeds as feed, index (feed.id)}
         {@render feedCard(feed, index)}

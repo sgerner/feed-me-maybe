@@ -1584,6 +1584,78 @@ export function renameCategoryInSearchQuery(
   return changed ? rewritten.join(' ').trim() : rawQuery;
 }
 
+export function removeCategoryFromSearchQuery(
+  rawQuery: string,
+  sourceCategory: string,
+  options: { caseInsensitive?: boolean } = {},
+): string {
+  const fromTrimmed = normalizeCategory(sourceCategory);
+  if (!fromTrimmed || !rawQuery.trim()) {
+    return rawQuery;
+  }
+  const caseInsensitive = options.caseInsensitive !== false;
+  const fromNormalized = caseInsensitive
+    ? normalizeCategoryKey(fromTrimmed)
+    : fromTrimmed;
+
+  const isMatchingCategoryToken = (token: string): boolean => {
+    if (isQuotedToken(token)) return false;
+    const match = token.match(/^(-?)category\s*:(.*)$/i);
+    if (!match) return false;
+    const value = normalizeCategory(unquoteSearchValue(match[2]));
+    if (!value) return false;
+    return caseInsensitive
+      ? normalizeCategoryKey(value) === fromNormalized
+      : value === fromTrimmed;
+  };
+
+  const tokens = tokenizeSearchInput(rawQuery);
+  let changed = false;
+  const kept: string[] = [];
+
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (
+      token === 'NOT' &&
+      i + 1 < tokens.length &&
+      isMatchingCategoryToken(tokens[i + 1])
+    ) {
+      changed = true;
+      i += 1;
+      continue;
+    }
+    if (isMatchingCategoryToken(token)) {
+      changed = true;
+      continue;
+    }
+    kept.push(token);
+  }
+
+  if (!changed) {
+    return rawQuery;
+  }
+
+  const cleaned: string[] = [];
+  for (const token of kept) {
+    if (token === 'OR') {
+      const prev = cleaned.at(-1);
+      if (!prev || prev === 'OR' || prev === 'NOT') {
+        continue;
+      }
+    }
+    cleaned.push(token);
+  }
+  while (
+    cleaned.length > 0 &&
+    (cleaned[cleaned.length - 1] === 'OR' ||
+      cleaned[cleaned.length - 1] === 'NOT')
+  ) {
+    cleaned.pop();
+  }
+
+  return cleaned.join(' ').trim();
+}
+
 export function extractCategorySearchFilter(rawQuery: string): {
   category: string | null;
   remainingQuery: string;
@@ -2428,6 +2500,7 @@ export function applyOperatorSuggestionToQuery(
 
 export type CachedSearchableArticle = {
   id: string;
+  scope?: string | null;
   url: string;
   title: string;
   author?: string | null;
@@ -2823,18 +2896,22 @@ function matchesCategoryPredicate(
 }
 
 type TokenizedArticleFields = {
-  title: string[];
-  author: string[];
-  summary: string[];
-  content: string[];
-  feedTitle: string[];
-  category: string[];
+  readonly title: readonly string[];
+  readonly author: readonly string[];
+  readonly summary: readonly string[];
+  readonly content: readonly string[];
+  readonly feedTitle: readonly string[];
+  readonly category: readonly string[];
 };
 
-const FIELD_WEIGHTS: ReadonlyArray<{
-  key: keyof TokenizedArticleFields;
-  weight: number;
-}> = [
+type TokenizedArticleFieldKey = keyof TokenizedArticleFields;
+
+type FieldWeightEntry = {
+  readonly key: TokenizedArticleFieldKey;
+  readonly weight: number;
+};
+
+const FIELD_WEIGHTS: readonly FieldWeightEntry[] = [
   { key: 'title', weight: 8 },
   { key: 'author', weight: 5 },
   { key: 'summary', weight: 3 },
@@ -2843,19 +2920,382 @@ const FIELD_WEIGHTS: ReadonlyArray<{
   { key: 'content', weight: 1 },
 ];
 
+const TITLE_FIELD_WEIGHTS: readonly FieldWeightEntry[] = FIELD_WEIGHTS.filter(
+  (w) => w.key === 'title',
+);
+const AUTHOR_FIELD_WEIGHTS: readonly FieldWeightEntry[] = FIELD_WEIGHTS.filter(
+  (w) => w.key === 'author',
+);
+const CONTENT_FIELD_WEIGHTS: readonly FieldWeightEntry[] = FIELD_WEIGHTS.filter(
+  (w) => w.key === 'summary' || w.key === 'content',
+);
+
+const OFFLINE_SEARCH_TOKEN_CACHE_LIMIT = 512;
+const OFFLINE_PRIVATE_DATA_CLEARED_EVENT_NAME =
+  'feed-me-maybe:private-data-cleared';
+const EMPTY_SEARCH_TOKENS: readonly string[] = Object.freeze([]);
+
+type FieldTokenCacheSlot = {
+  length: number;
+  hash: number;
+  tokens: readonly string[];
+};
+
+type ArticleTokenCacheRecord = {
+  title?: FieldTokenCacheSlot;
+  author?: FieldTokenCacheSlot;
+  summary?: FieldTokenCacheSlot;
+  content?: FieldTokenCacheSlot;
+  feedTitle?: FieldTokenCacheSlot;
+  category?: FieldTokenCacheSlot;
+};
+
+type ClearEventRegistrar = (type: string, listener: () => void) => void;
+
+type OfflineClearEventHost = {
+  addEventListener?: ClearEventRegistrar;
+};
+
+let articleTokenCacheByObject = new WeakMap<object, ArticleTokenCacheRecord>();
+const articleTokenCacheByKey = new Map<string, ArticleTokenCacheRecord>();
+const registeredClearRegistrars = new WeakSet<ClearEventRegistrar>();
+
+export function clearOfflineSearchTokenCache(): void {
+  articleTokenCacheByKey.clear();
+  articleTokenCacheByObject = new WeakMap<object, ArticleTokenCacheRecord>();
+}
+
+function ensureOfflineSearchTokenClearListener(): void {
+  const host = globalThis as unknown as OfflineClearEventHost;
+  const addListener = host.addEventListener;
+  if (
+    typeof addListener === 'function' &&
+    !registeredClearRegistrars.has(addListener)
+  ) {
+    registeredClearRegistrars.add(addListener);
+    host.addEventListener?.(
+      OFFLINE_PRIVATE_DATA_CLEARED_EVENT_NAME,
+      clearOfflineSearchTokenCache,
+    );
+  }
+}
+
+ensureOfflineSearchTokenClearListener();
+
+function hashSearchText53(value: string): number {
+  const len = value.length;
+  let h1 = 0xdeadbeef ^ len;
+  let h2 = 0x41c6ce57 ^ len;
+  let i = 0;
+  const limit = len - 3;
+  for (; i < limit; i += 4) {
+    const w1 = (value.charCodeAt(i) << 16) | value.charCodeAt(i + 1);
+    const w2 = (value.charCodeAt(i + 2) << 16) | value.charCodeAt(i + 3);
+    h1 = Math.imul(h1 ^ w1, 2654435761);
+    h2 = Math.imul(h2 ^ w2, 1597334677);
+  }
+  for (; i < len; i += 1) {
+    const ch = value.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  h1 =
+    Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^
+    Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 =
+    Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^
+    Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return 4294967296 * (2097151 & h2) + (h1 >>> 0);
+}
+
+function getArticleTokenCacheKey(
+  article: CachedSearchableArticle,
+): string | null {
+  if (typeof article.id !== 'string' || article.id.trim().length === 0) {
+    return null;
+  }
+  const scope = typeof article.scope === 'string' ? article.scope : '';
+  return `${scope.length}:${scope}\0${article.id}`;
+}
+
+function getLruTokenCacheRecord(
+  key: string,
+): ArticleTokenCacheRecord | undefined {
+  const existing = articleTokenCacheByKey.get(key);
+  if (existing === undefined) return undefined;
+  articleTokenCacheByKey.delete(key);
+  articleTokenCacheByKey.set(key, existing);
+  return existing;
+}
+
+function setLruTokenCacheRecord(
+  key: string,
+  record: ArticleTokenCacheRecord,
+): void {
+  ensureOfflineSearchTokenClearListener();
+  if (articleTokenCacheByKey.has(key)) {
+    articleTokenCacheByKey.delete(key);
+  } else if (articleTokenCacheByKey.size >= OFFLINE_SEARCH_TOKEN_CACHE_LIMIT) {
+    const oldestKey = articleTokenCacheByKey.keys().next().value;
+    if (oldestKey !== undefined) {
+      articleTokenCacheByKey.delete(oldestKey);
+    }
+  }
+  articleTokenCacheByKey.set(key, record);
+}
+
+function getOrCreateArticleTokenCacheRecord(
+  article: CachedSearchableArticle,
+): ArticleTokenCacheRecord {
+  const cacheKey = getArticleTokenCacheKey(article);
+  let record = articleTokenCacheByObject.get(article);
+
+  if (cacheKey !== null) {
+    const keyedRecord = getLruTokenCacheRecord(cacheKey);
+    if (keyedRecord !== undefined) {
+      if (record !== keyedRecord) {
+        record = keyedRecord;
+        articleTokenCacheByObject.set(article, record);
+      }
+      return record;
+    }
+    if (record === undefined) {
+      record = {};
+      articleTokenCacheByObject.set(article, record);
+    }
+    setLruTokenCacheRecord(cacheKey, record);
+    return record;
+  }
+
+  if (record === undefined) {
+    record = {};
+    articleTokenCacheByObject.set(article, record);
+  }
+  return record;
+}
+
+function resolveCachedFieldTokens(
+  record: ArticleTokenCacheRecord,
+  field: TokenizedArticleFieldKey,
+  rawValue: string | null | undefined,
+): readonly string[] {
+  if (typeof rawValue !== 'string' || rawValue.length === 0) {
+    return EMPTY_SEARCH_TOKENS;
+  }
+  const length = rawValue.length;
+  const hash = hashSearchText53(rawValue);
+  const slot = record[field];
+  if (slot !== undefined && slot.length === length && slot.hash === hash) {
+    return slot.tokens;
+  }
+  const stripped = stripSearchHtml(rawValue);
+  const tokens =
+    stripped.length === 0
+      ? EMPTY_SEARCH_TOKENS
+      : tokenizeNormalizedWords(stripped);
+  record[field] = { length, hash, tokens };
+  return tokens;
+}
+
+function createLazyTokenizedArticleFields(
+  article: CachedSearchableArticle,
+  fallbackFeed: SearchFeedMetadata | undefined,
+  getResolvedFeedCategory: () => string,
+): TokenizedArticleFields {
+  let record: ArticleTokenCacheRecord | undefined;
+  let titleTokens: readonly string[] | undefined;
+  let authorTokens: readonly string[] | undefined;
+  let summaryTokens: readonly string[] | undefined;
+  let contentTokens: readonly string[] | undefined;
+  let feedTitleTokens: readonly string[] | undefined;
+  let categoryTokens: readonly string[] | undefined;
+
+  const ensureRecord = (): ArticleTokenCacheRecord => {
+    if (record === undefined) {
+      record = getOrCreateArticleTokenCacheRecord(article);
+    }
+    return record;
+  };
+
+  return {
+    get title(): readonly string[] {
+      if (titleTokens === undefined) {
+        titleTokens = resolveCachedFieldTokens(
+          ensureRecord(),
+          'title',
+          article.title,
+        );
+      }
+      return titleTokens;
+    },
+    get author(): readonly string[] {
+      if (authorTokens === undefined) {
+        authorTokens = resolveCachedFieldTokens(
+          ensureRecord(),
+          'author',
+          article.author,
+        );
+      }
+      return authorTokens;
+    },
+    get summary(): readonly string[] {
+      if (summaryTokens === undefined) {
+        summaryTokens = resolveCachedFieldTokens(
+          ensureRecord(),
+          'summary',
+          article.summary,
+        );
+      }
+      return summaryTokens;
+    },
+    get content(): readonly string[] {
+      if (contentTokens === undefined) {
+        contentTokens = resolveCachedFieldTokens(
+          ensureRecord(),
+          'content',
+          article.content,
+        );
+      }
+      return contentTokens;
+    },
+    get feedTitle(): readonly string[] {
+      if (feedTitleTokens === undefined) {
+        const resolvedFeedTitle = (
+          article.feed_title ??
+          fallbackFeed?.title ??
+          ''
+        ).trim();
+        feedTitleTokens = resolveCachedFieldTokens(
+          ensureRecord(),
+          'feedTitle',
+          resolvedFeedTitle,
+        );
+      }
+      return feedTitleTokens;
+    },
+    get category(): readonly string[] {
+      if (categoryTokens === undefined) {
+        const resolvedFeedCategory = getResolvedFeedCategory();
+        const itemCategories = article.categories ?? '';
+        const rawCategory =
+          resolvedFeedCategory.length > 0 || itemCategories.length > 0
+            ? `${resolvedFeedCategory} ${itemCategories}`
+            : '';
+        categoryTokens = resolveCachedFieldTokens(
+          ensureRecord(),
+          'category',
+          rawCategory,
+        );
+      }
+      return categoryTokens;
+    },
+  };
+}
+
+type CompiledFtsClause = {
+  readonly target: FtsFieldTarget;
+  readonly foldedPhrase: readonly string[];
+  readonly negated: boolean;
+  readonly candidateWeights: readonly FieldWeightEntry[];
+};
+
+type CompiledOfflineFtsPlan = {
+  readonly negatedClauses: readonly CompiledFtsClause[];
+  readonly orGroups: ReadonlyArray<readonly CompiledFtsClause[]>;
+  readonly hasPositiveClauses: boolean;
+  readonly uniquePositiveClauses: readonly CompiledFtsClause[];
+};
+
+const compiledFtsPlanCache = new WeakMap<
+  readonly FtsTokenEntry[],
+  CompiledOfflineFtsPlan
+>();
+
+function candidateWeightsForTarget(
+  target: FtsFieldTarget,
+): readonly FieldWeightEntry[] {
+  if (target === 'title') return TITLE_FIELD_WEIGHTS;
+  if (target === 'author') return AUTHOR_FIELD_WEIGHTS;
+  if (target === 'content') return CONTENT_FIELD_WEIGHTS;
+  return FIELD_WEIGHTS;
+}
+
+function compileFtsClause(item: FtsClauseItem): CompiledFtsClause {
+  const foldedPhrase = item.words
+    .map((word) => foldSearchDiacritics(word))
+    .filter(Boolean);
+  return {
+    target: item.target,
+    foldedPhrase,
+    negated: item.negated,
+    candidateWeights: candidateWeightsForTarget(item.target),
+  };
+}
+
+function getCompiledOfflineFtsPlan(
+  entries: readonly FtsTokenEntry[],
+): CompiledOfflineFtsPlan {
+  const cached = compiledFtsPlanCache.get(entries);
+  if (cached !== undefined) return cached;
+
+  const negatedClauses: CompiledFtsClause[] = [];
+  const orGroups: CompiledFtsClause[][] = [];
+  const positiveClauses: CompiledFtsClause[] = [];
+  let pendingOr = false;
+
+  for (const entry of entries) {
+    if (entry.kind === 'or') {
+      if (orGroups.length > 0) pendingOr = true;
+      continue;
+    }
+    const compiled = compileFtsClause(entry);
+    if (entry.negated) {
+      negatedClauses.push(compiled);
+      pendingOr = false;
+      continue;
+    }
+    positiveClauses.push(compiled);
+    if (pendingOr && orGroups.length > 0) {
+      orGroups[orGroups.length - 1].push(compiled);
+    } else {
+      orGroups.push([compiled]);
+    }
+    pendingOr = false;
+  }
+
+  const seen = new Set<string>();
+  const uniquePositiveClauses: CompiledFtsClause[] = [];
+  for (const clause of positiveClauses) {
+    if (clause.foldedPhrase.length === 0) continue;
+    const signature = `${clause.target}:${clause.foldedPhrase.join(' ')}`;
+    if (seen.has(signature)) continue;
+    seen.add(signature);
+    uniquePositiveClauses.push(clause);
+  }
+
+  const plan: CompiledOfflineFtsPlan = {
+    negatedClauses,
+    orGroups,
+    hasPositiveClauses: positiveClauses.length > 0,
+    uniquePositiveClauses,
+  };
+  compiledFtsPlanCache.set(entries, plan);
+  return plan;
+}
+
 function clauseMatchesFields(
-  item: FtsClauseItem,
+  clause: CompiledFtsClause,
   fields: TokenizedArticleFields,
 ): boolean {
-  const phrase = item.words.map((w) => foldSearchDiacritics(w)).filter(Boolean);
+  const phrase = clause.foldedPhrase;
   if (phrase.length === 0) return true;
-  if (item.target === 'title') {
+  if (clause.target === 'title') {
     return countPhraseOccurrences(fields.title, phrase) > 0;
   }
-  if (item.target === 'author') {
+  if (clause.target === 'author') {
     return countPhraseOccurrences(fields.author, phrase) > 0;
   }
-  if (item.target === 'content') {
+  if (clause.target === 'content') {
     return (
       countPhraseOccurrences(fields.summary, phrase) > 0 ||
       countPhraseOccurrences(fields.content, phrase) > 0
@@ -2870,52 +3310,22 @@ function clauseMatchesFields(
 }
 
 function evaluateOfflineFtsClauses(
-  entries: readonly FtsTokenEntry[],
+  plan: CompiledOfflineFtsPlan,
   fields: TokenizedArticleFields,
-): { matched: boolean; positiveClauses: FtsClauseItem[] } {
-  if (entries.length === 0) {
-    return { matched: true, positiveClauses: [] };
-  }
-
-  for (const entry of entries) {
-    if (
-      entry.kind === 'term' &&
-      entry.negated &&
-      clauseMatchesFields(entry, fields)
-    ) {
-      return { matched: false, positiveClauses: [] };
+): boolean {
+  for (const negated of plan.negatedClauses) {
+    if (clauseMatchesFields(negated, fields)) {
+      return false;
     }
   }
 
-  const orGroups: FtsClauseItem[][] = [];
-  const positiveClauses: FtsClauseItem[] = [];
-  let pendingOr = false;
-
-  for (const entry of entries) {
-    if (entry.kind === 'or') {
-      if (orGroups.length > 0) pendingOr = true;
-      continue;
-    }
-    if (entry.negated) {
-      pendingOr = false;
-      continue;
-    }
-    positiveClauses.push(entry);
-    if (pendingOr && orGroups.length > 0) {
-      orGroups[orGroups.length - 1].push(entry);
-    } else {
-      orGroups.push([entry]);
-    }
-    pendingOr = false;
-  }
-
-  for (const group of orGroups) {
-    if (!group.some((item) => clauseMatchesFields(item, fields))) {
-      return { matched: false, positiveClauses };
+  for (const group of plan.orGroups) {
+    if (!group.some((clause) => clauseMatchesFields(clause, fields))) {
+      return false;
     }
   }
 
-  return { matched: true, positiveClauses };
+  return true;
 }
 
 function computeOfflinePersonalizedRankScore(
@@ -2956,34 +3366,15 @@ function computeOfflinePersonalizedRankScore(
 
 function scorePositiveFtsRelevance(
   fields: TokenizedArticleFields,
-  positiveClauses: readonly FtsClauseItem[],
+  uniquePositiveClauses: readonly CompiledFtsClause[],
   personalizedRank: number,
 ): number {
-  const seen = new Set<string>();
   let lexicalScore = 0;
 
-  for (const clause of positiveClauses) {
-    const phrase = clause.words
-      .map((w) => foldSearchDiacritics(w))
-      .filter(Boolean);
-    if (phrase.length === 0) continue;
-    const signature = `${clause.target}:${phrase.join(' ')}`;
-    if (seen.has(signature)) continue;
-    seen.add(signature);
-
-    const candidateWeights =
-      clause.target === 'title'
-        ? FIELD_WEIGHTS.filter((w) => w.key === 'title')
-        : clause.target === 'author'
-          ? FIELD_WEIGHTS.filter((w) => w.key === 'author')
-          : clause.target === 'content'
-            ? FIELD_WEIGHTS.filter(
-                (w) => w.key === 'summary' || w.key === 'content',
-              )
-            : FIELD_WEIGHTS;
-
+  for (const clause of uniquePositiveClauses) {
+    const phrase = clause.foldedPhrase;
     let matchedAny = false;
-    for (const { key, weight } of candidateWeights) {
+    for (const { key, weight } of clause.candidateWeights) {
       const count = countPhraseOccurrences(fields[key], phrase);
       if (count > 0) {
         matchedAny = true;
@@ -3043,6 +3434,7 @@ function evaluateSingleArticleMatch(
     sort: SearchSort;
     nowMs: number;
     constrainToVisibleStream: boolean;
+    ftsPlan?: CompiledOfflineFtsPlan;
   },
 ): { matched: boolean; score: number; sortTimestamp: number } {
   const { filters } = parsed;
@@ -3129,27 +3521,32 @@ function evaluateSingleArticleMatch(
     return { matched: false, score: 0, sortTimestamp: 0 };
   }
 
-  const resolvedFeedTitle = (
-    article.feed_title ??
-    fallbackFeed?.title ??
-    ''
-  ).trim();
-  const resolvedFeedCategory = normalizeCategory(
-    article.feed_category ??
-      fallbackFeed?.category ??
-      (article.feed_id ? feedCategoryById?.[article.feed_id] : '') ??
-      '',
-  );
+  let cachedResolvedFeedCategory: string | undefined;
+  const getResolvedFeedCategory = (): string => {
+    if (cachedResolvedFeedCategory === undefined) {
+      cachedResolvedFeedCategory = normalizeCategory(
+        article.feed_category ??
+          fallbackFeed?.category ??
+          (article.feed_id ? feedCategoryById?.[article.feed_id] : '') ??
+          '',
+      );
+    }
+    return cachedResolvedFeedCategory;
+  };
 
   if (
     filters.category &&
-    !matchesCategoryPredicate(article, filters.category, resolvedFeedCategory)
+    !matchesCategoryPredicate(
+      article,
+      filters.category,
+      getResolvedFeedCategory(),
+    )
   ) {
     return { matched: false, score: 0, sortTimestamp: 0 };
   }
   if (
     filters.excludeCategories?.some((c) =>
-      matchesCategoryPredicate(article, c, resolvedFeedCategory),
+      matchesCategoryPredicate(article, c, getResolvedFeedCategory()),
     )
   ) {
     return { matched: false, score: 0, sortTimestamp: 0 };
@@ -3167,18 +3564,20 @@ function evaluateSingleArticleMatch(
     }
   }
 
-  const lowerUrl = (article.url || '').toLowerCase();
-  if (
-    filters.url?.some((sub) => !lowerUrl.includes(sub.trim().toLowerCase()))
-  ) {
-    return { matched: false, score: 0, sortTimestamp: 0 };
-  }
-  if (
-    filters.excludeUrl?.some((sub) =>
-      lowerUrl.includes(sub.trim().toLowerCase()),
-    )
-  ) {
-    return { matched: false, score: 0, sortTimestamp: 0 };
+  if (filters.url?.length || filters.excludeUrl?.length) {
+    const lowerUrl = (article.url || '').toLowerCase();
+    if (
+      filters.url?.some((sub) => !lowerUrl.includes(sub.trim().toLowerCase()))
+    ) {
+      return { matched: false, score: 0, sortTimestamp: 0 };
+    }
+    if (
+      filters.excludeUrl?.some((sub) =>
+        lowerUrl.includes(sub.trim().toLowerCase()),
+      )
+    ) {
+      return { matched: false, score: 0, sortTimestamp: 0 };
+    }
   }
 
   if (
@@ -3195,33 +3594,29 @@ function evaluateSingleArticleMatch(
   }
 
   const entries = parsed.ftsEntries ?? [];
+  const ftsPlan =
+    options.ftsPlan ??
+    (entries.length > 0 ? getCompiledOfflineFtsPlan(entries) : undefined);
   let score = 0;
 
-  if (entries.length > 0) {
-    const fields: TokenizedArticleFields = {
-      title: tokenizeNormalizedWords(stripSearchHtml(article.title)),
-      author: tokenizeNormalizedWords(stripSearchHtml(article.author)),
-      summary: tokenizeNormalizedWords(stripSearchHtml(article.summary)),
-      content: tokenizeNormalizedWords(stripSearchHtml(article.content)),
-      feedTitle: tokenizeNormalizedWords(stripSearchHtml(resolvedFeedTitle)),
-      category: tokenizeNormalizedWords(
-        stripSearchHtml(`${resolvedFeedCategory} ${article.categories ?? ''}`),
-      ),
-    };
-    const evaluated = evaluateOfflineFtsClauses(entries, fields);
-    if (!evaluated.matched) {
+  if (ftsPlan !== undefined) {
+    const fields = createLazyTokenizedArticleFields(
+      article,
+      fallbackFeed,
+      getResolvedFeedCategory,
+    );
+    if (!evaluateOfflineFtsClauses(ftsPlan, fields)) {
       return { matched: false, score: 0, sortTimestamp: 0 };
     }
     if (sort === 'relevance') {
       const personalized = computeOfflinePersonalizedRankScore(article, nowMs);
-      score =
-        evaluated.positiveClauses.length > 0
-          ? scorePositiveFtsRelevance(
-              fields,
-              evaluated.positiveClauses,
-              personalized,
-            )
-          : personalized;
+      score = ftsPlan.hasPositiveClauses
+        ? scorePositiveFtsRelevance(
+            fields,
+            ftsPlan.uniquePositiveClauses,
+            personalized,
+          )
+        : personalized;
     }
   } else if (sort === 'relevance') {
     score = computeOfflinePersonalizedRankScore(article, nowMs);
@@ -3272,6 +3667,9 @@ export function searchCachedArticles<T extends CachedSearchableArticle>(
   const constrainToVisibleStream = options.constrainToVisibleStream !== false;
   const parsed = parseSearchQuery(rawQuery, { now: nowMs });
   const sort = resolveSearchSort(parsed, options.sort);
+  const entries = parsed.ftsEntries ?? [];
+  const ftsPlan =
+    entries.length > 0 ? getCompiledOfflineFtsPlan(entries) : undefined;
 
   const feedMap = new Map<string, SearchFeedMetadata>();
   for (const feed of options.feeds ?? []) {
@@ -3291,6 +3689,7 @@ export function searchCachedArticles<T extends CachedSearchableArticle>(
       sort,
       nowMs,
       constrainToVisibleStream,
+      ftsPlan,
     });
     if (!evaluation.matched) continue;
     matched.push({
@@ -3307,7 +3706,7 @@ export function searchCachedArticles<T extends CachedSearchableArticle>(
     if (right.timestamp !== left.timestamp) {
       return right.timestamp - left.timestamp;
     }
-    return right.article.id.localeCompare(left.article.id);
+    return (right.article.id ?? '').localeCompare(left.article.id ?? '');
   });
 
   return {

@@ -35,23 +35,39 @@
   import {
     clampSpeechRate,
     clearActiveSpeechBlockState,
+    clearReaderMediaSession,
+    DEFAULT_SPEECH_AUTO_ADVANCE,
     DEFAULT_SPEECH_RATE,
     extractReaderSpeechBlocks,
+    findClickedSpeechBlockIndex,
     findInitialSpeechBlockIndex,
     formatPausedSpeechStatus,
     formatSpeechJumpMenuLabels,
     formatSpeechJumpToolbarLabel,
     formatSpeechRate,
     formatSpokenBlockDescription,
+    getAvailableSpeechVoices,
+    groupSpeechVoicesByLanguage,
     isScrollViewportAtCompletion,
     MAX_SPEECH_RATE,
     MIN_SPEECH_RATE,
-    parseStoredSpeechRate,
     READER_SPEECH_DESCRIPTION_ID,
+    readStoredSpeechAutoAdvance,
+    readStoredSpeechRate,
+    readStoredSpeechVoice,
     resolveReaderSpeechShortcut,
+    resolveSpeechVoice,
     setActiveSpeechBlockState,
+    SPEECH_AUTO_ADVANCE_STORAGE_KEY,
+    SPEECH_PREFERENCES_CHANGED_EVENT,
     SPEECH_RATE_STEP,
     SPEECH_RATE_STORAGE_KEY,
+    SPEECH_VOICE_STORAGE_KEY,
+    syncReaderMediaSession,
+    syncSelectElementValue,
+    writeStoredSpeechAutoAdvance,
+    writeStoredSpeechRate,
+    writeStoredSpeechVoice,
     type ReaderSpeechBlock,
     type SpeechPlaybackState,
   } from '#lib/utils/reader-tts.ts';
@@ -84,7 +100,13 @@
     getReaderHighlightTermsFromOrigin,
   } from '#lib/utils/search-highlights.ts';
   import { addToast } from '#lib/stores/toast.svelte.ts';
-  import { isUnauthorizedError } from '#lib/client/auth.ts';
+  import {
+    buildSignInHref,
+    clearSessionExpired,
+    isUnauthorizedError,
+    markSessionExpired,
+    subscribeSessionAuth,
+  } from '#lib/client/auth.ts';
   import { openUrlInBackgroundTab } from '#lib/client/article-card.ts';
   import { shouldRecordArticleOpen } from '#lib/client/open-article.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
@@ -98,14 +120,23 @@
     filterReaderOutlineHeadings,
     findReaderFragmentTarget,
     getReaderScrollBehavior,
+    hasReachedSavedReadThreshold,
     openClosedDetailsAncestors,
+    READING_CHECKPOINT_DEBOUNCE_MS,
     resolveHeadingElements,
     scrollElementIntoContainer,
     scrollElementTo,
+    shouldShowResumeCheckpointBanner,
     type CachedHeadingEntry,
     type ReaderReturnSpot,
+    type ReadingCheckpointData,
     type ScrollIntoContainerOptions,
   } from '#lib/client/reader-scroll.ts';
+  import {
+    extractMutationWatermarkMetadata,
+    hasMutationWatermarkPayload,
+    recordMutationWatermarkAndRefreshIfRolledBack,
+  } from '#lib/client/watermark-sync.ts';
   import {
     canRestoreReaderArticle,
     deriveInitialReaderHideReason,
@@ -116,12 +147,18 @@
     shareArticleLink,
     type ReaderHideReason,
   } from '#lib/client/triage.ts';
-  import { applyMutationToArticle } from '#lib/offline/state.ts';
+  import {
+    applyMutationToArticle,
+    hasSyntheticOfflineFallback,
+  } from '#lib/offline/state.ts';
   import { getCachedOfflineGlobalSettings } from '#lib/offline/store.ts';
   import {
     cacheArticles,
     enqueueOfflineMutation,
     getCachedArticles,
+    getOfflineMutations,
+    OFFLINE_ARTICLES_CHANGED_EVENT,
+    OFFLINE_OUTBOX_CHANGE_EVENT,
     type OfflineArticle,
   } from '#lib/offline/index.ts';
   import {
@@ -207,10 +244,40 @@
       archiveFailed?: boolean;
       markedReadOnOpen?: boolean;
       crawlStatus?: ReaderCrawlStatus;
+      previousServerStateAt?: number | null;
+      serverStateAt?: number | null;
+      previousServerRevision?: number;
+      serverRevision?: number;
+      stateLineageId?: string | null;
+      previousStateHistoryAnchor?: string | null;
+      stateHistoryAnchor?: string | null;
+      stateAnchorPresent?: boolean;
+      readingCheckpoint?: ReadingCheckpointData | null;
+      offlineFallback?: boolean;
     };
   } = $props();
 
-  const article = $derived(pageData.article);
+  let offlineHydratedArticle = $state<ArticleData | null>(null);
+  let lastPageDataArticleRef: ArticleData = untrack(() => pageData.article);
+  let isNavigatorOffline = $state(
+    typeof navigator !== 'undefined' && navigator.onLine === false,
+  );
+  let linkDropDetected = $state(false);
+  const cachedArticleIds = new SvelteSet<string>();
+  let cachedArticleIdsLoaded = $state(false);
+  let recordedOfflineOpenId: string | null = null;
+  let lastOfflineModeToastKey: string | null = null;
+
+  const isSyntheticReaderFallback = $derived(
+    hasSyntheticOfflineFallback(page.data, pageData),
+  );
+  const isOfflineReader = $derived(
+    isNavigatorOffline ||
+      linkDropDetected ||
+      isSyntheticReaderFallback ||
+      offlineHydratedArticle !== null,
+  );
+  const article = $derived(offlineHydratedArticle ?? pageData.article);
   const requestedMode = $derived.by<
     'app' | 'iframe' | 'proxy' | 'archive' | null
   >(() => {
@@ -222,7 +289,7 @@
       ? urlMode
       : null;
   });
-  const mode = $derived.by(() => {
+  const rawResolvedMode = $derived.by(() => {
     if (requestedMode) {
       return requestedMode;
     }
@@ -253,16 +320,15 @@
     }
     return 'app';
   });
+  const mode = $derived(
+    isOfflineReader &&
+      (rawResolvedMode === 'proxy' || rawResolvedMode === 'archive')
+      ? 'app'
+      : rawResolvedMode,
+  );
   const shortcutShell = getContext<ShortcutShellContext | undefined>(
     SHORTCUT_SHELL_CONTEXT_KEY,
   );
-  const openCachedArticle = getContext<
-    | ((
-        article: OfflineArticle,
-        options?: { origin?: string | null },
-      ) => Promise<void>)
-    | undefined
-  >('openCachedArticle');
 
   // Reactive interaction state
   let liked = $state(untrack(() => Boolean(article.thumbs_up)));
@@ -315,9 +381,15 @@
   );
   let fetchingContent = $state(false);
   let fetchContentError = $state('');
+  let fetchContentUnauthorized = $state(false);
+  const readerSignInHref = $derived(
+    buildSignInHref(page.url.pathname, page.url.search, page.url.hash),
+  );
   let fullTextConfirmed = $state(
     untrack(() => article.body_origin === 'crawled'),
   );
+  let archiveSnapshotConfirmed = $state(false);
+  let fetchedArchiveUrl = $state<string | null>(null);
   let showSummaryInstead = $state(false);
   let heroImageBroken = $state(false);
   let outlineHeadings = $state<ReaderHeading[]>([]);
@@ -344,6 +416,18 @@
   let programmaticScrollTarget: number | null = null;
   let programmaticScrollTimer: ReturnType<typeof setTimeout> | null = null;
   let anchorReturn = $state<ReaderReturnSpot | null>(null);
+  let resumeCheckpoint = $state<ReadingCheckpointData | null>(null);
+  let checkpointDismissedForId = $state<string | null>(null);
+  let checkpointBannerEl = $state<HTMLDivElement | null>(null);
+  let checkpointSaveTimer: ReturnType<typeof setTimeout> | null = null;
+  let pendingCheckpointPayload: {
+    articleId: string;
+    ratio: number;
+    headingId: string | null;
+    headingText: string | null;
+  } | null = null;
+  let lastSentCheckpointSignature = '';
+  let autoMarkedReadForId = $state<string | null>(null);
 
   function clearProgrammaticScroll(): void {
     programmaticScroll = false;
@@ -380,6 +464,7 @@
   const EMBEDDED_FRAME_LOAD_TIMEOUT_MS = 4000;
   const READER_MODE_SWITCHES = [
     { mode: 'app', label: 'Reader' },
+    { mode: 'iframe', label: 'Iframe' },
     { mode: 'proxy', label: 'Proxy' },
     { mode: 'archive', label: 'Archive' },
   ] as const;
@@ -395,15 +480,32 @@
   const validatedFrom = $derived(validateStreamOrigin(rawFrom));
   const readerIndex = $derived(readerQueue?.ids.indexOf(article.id) ?? -1);
 
+  const shouldFilterNeighborsToCache = $derived(
+    isOfflineReader && cachedArticleIdsLoaded,
+  );
+
+  function isNeighborCandidateEligible(
+    candidateId: string | null | undefined,
+  ): candidateId is string {
+    if (!candidateId || dismissedQueueIds.includes(candidateId)) {
+      return false;
+    }
+    if (shouldFilterNeighborsToCache && !cachedArticleIds.has(candidateId)) {
+      return false;
+    }
+    return true;
+  }
+
   const previousId = $derived.by(() => {
     if (readerIndex >= 0 && readerQueue) {
       for (let idx = readerIndex - 1; idx >= 0; idx--) {
         const candidate = readerQueue.ids[idx];
-        if (candidate && !dismissedQueueIds.includes(candidate)) {
+        if (isNeighborCandidateEligible(candidate)) {
           return candidate;
         }
       }
       const hasPriorServerPages =
+        !isOfflineReader &&
         readerQueue.pagination?.kind === 'articles' &&
         (readerQueue.pagination.initialPage ?? 1) > 1;
       if (!hasPriorServerPages) {
@@ -411,9 +513,8 @@
       }
     }
     const fallbackPrev = pageData.neighbors?.previous ?? null;
-    return fallbackPrev &&
-      fallbackPrev !== article.id &&
-      !dismissedQueueIds.includes(fallbackPrev) &&
+    return fallbackPrev !== article.id &&
+      isNeighborCandidateEligible(fallbackPrev) &&
       !(readerIndex >= 0 && (readerQueue?.ids.includes(fallbackPrev) ?? false))
       ? fallbackPrev
       : null;
@@ -423,22 +524,26 @@
     if (readerIndex >= 0 && readerQueue) {
       for (let idx = readerIndex + 1; idx < readerQueue.ids.length; idx++) {
         const candidate = readerQueue.ids[idx];
-        if (candidate && !dismissedQueueIds.includes(candidate)) {
+        if (isNeighborCandidateEligible(candidate)) {
           return candidate;
         }
       }
       return null;
     }
     const fallbackNext = pageData.neighbors?.next ?? null;
-    return fallbackNext &&
-      fallbackNext !== article.id &&
-      !dismissedQueueIds.includes(fallbackNext)
+    return fallbackNext !== article.id &&
+      isNeighborCandidateEligible(fallbackNext)
       ? fallbackNext
       : null;
   });
 
   const canLoadMoreNext = $derived(
-    Boolean(readerIndex >= 0 && readerQueue && queueCanLoadMore(readerQueue)),
+    Boolean(
+      !isOfflineReader &&
+      readerIndex >= 0 &&
+      readerQueue &&
+      queueCanLoadMore(readerQueue),
+    ),
   );
 
   const returnPath = $derived(
@@ -466,10 +571,24 @@
   );
   const articleContent = $derived(fetchedContent ?? article.content);
   const heroImageUrl = $derived(crawledImageUrl ?? article.image_url ?? null);
+  const effectiveArchiveUrl = $derived(
+    fetchedArchiveUrl ?? article.archive_url ?? undefined,
+  );
   const hasLoadedFullText = $derived(
     Boolean(fetchedContent) ||
       fullTextConfirmed ||
       article.body_origin === 'crawled',
+  );
+  const hasLoadedArchiveSnapshot = $derived(
+    archiveSnapshotConfirmed ||
+      (!pageData.archiveFailed &&
+        (Boolean(article.archive_url) ||
+          pageData.effectiveMode === 'archive' ||
+          (pageData.effectiveMode === undefined &&
+            pageData.archiveFailed === false))),
+  );
+  const hasLoadedCurrentModeText = $derived(
+    mode === 'archive' ? hasLoadedArchiveSnapshot : hasLoadedFullText,
   );
 
   const canToggleSummaryAndFullText = $derived.by(() => {
@@ -477,7 +596,7 @@
     const summaryText = stripHtmlToText(article.summary);
     return (
       Boolean(bodyText && summaryText && bodyText !== summaryText) &&
-      (hasLoadedFullText || bodyText.length > summaryText.length)
+      (hasLoadedCurrentModeText || bodyText.length > summaryText.length)
     );
   });
 
@@ -501,6 +620,9 @@
   let speechBlocks = $state<ReaderSpeechBlock[]>([]);
   let currentSpeechBlockIndex = $state(0);
   let speechRate = $state(DEFAULT_SPEECH_RATE);
+  let availableVoices = $state<SpeechSynthesisVoice[]>([]);
+  let preferredVoiceURI = $state('');
+  let speechAutoAdvance = $state(DEFAULT_SPEECH_AUTO_ADVANCE);
   let pausedSpeechStatus = $state('');
   let speechSessionToken = 0;
   let speechResumeCheckTimer: ReturnType<typeof setTimeout> | null = null;
@@ -508,8 +630,35 @@
   let lastSpeechContentSignature = '';
   let speechCompletedNaturally = false;
   let speechCompletedScrollTop: number | null = null;
+  let pendingSpeechAutoStart = false;
   let pendingSpeechStartGuard: FocusGuard | null = null;
   let isReaderDestroyed = false;
+
+  const articleLangHint = $derived.by(() => {
+    if (typeof document === 'undefined') return null;
+    return (
+      articleContentEl?.getAttribute('lang') ||
+      readerArticleEl?.getAttribute('lang') ||
+      document.documentElement.lang ||
+      null
+    );
+  });
+  const groupedSpeechVoices = $derived(
+    groupSpeechVoicesByLanguage(availableVoices, articleLangHint),
+  );
+  const selectedSpeechVoiceValue = $derived.by(() => {
+    if (!preferredVoiceURI) return '';
+    if (availableVoices.length === 0) return preferredVoiceURI;
+    const matched = availableVoices.find(
+      (voice) =>
+        voice.voiceURI === preferredVoiceURI ||
+        voice.name === preferredVoiceURI,
+    );
+    return matched ? matched.voiceURI || matched.name : '';
+  });
+  const hasPendingPreferredVoiceOption = $derived(
+    Boolean(preferredVoiceURI && availableVoices.length === 0),
+  );
 
   const activeSpeechDescription = $derived(
     formatSpokenBlockDescription(
@@ -539,7 +688,9 @@
   const speechToggleTitle = $derived(
     isSpeaking ? 'Pause reading aloud (p)' : 'Resume reading aloud (p)',
   );
-  const fetchFullTextInactive = $derived(fetchingContent || hasLoadedFullText);
+  const fetchFullTextInactive = $derived(
+    fetchingContent || hasLoadedCurrentModeText,
+  );
 
   type TtsButtonRefSlot =
     'ttsToggle' | 'readAloud' | 'moreListen' | 'moreSpeechToggle' | 'moreStop';
@@ -616,12 +767,173 @@
     });
   }
 
+  function cancelReadingCheckpoint(): void {
+    pendingCheckpointPayload = null;
+    if (checkpointSaveTimer !== null) {
+      clearTimeout(checkpointSaveTimer);
+      checkpointSaveTimer = null;
+    }
+  }
+
+  function resolveCheckpointHeading(
+    main: HTMLElement | null,
+  ): { id: string; text: string } | null {
+    if (activeHeadingId) {
+      const matched = outlineHeadings.find(
+        (heading) => heading.id === activeHeadingId,
+      );
+      if (matched) {
+        return { id: matched.id, text: matched.text };
+      }
+    }
+    if (cachedHeadingElements.length === 1 && outlineHeadings.length === 1) {
+      const singleEl = cachedHeadingElements[0]?.element;
+      const singleHeading = outlineHeadings[0];
+      if (singleEl && singleHeading) {
+        const mainTop = main?.getBoundingClientRect().top ?? 0;
+        if (singleEl.getBoundingClientRect().top <= mainTop + 96) {
+          return { id: singleHeading.id, text: singleHeading.text };
+        }
+      }
+    }
+    return null;
+  }
+
+  function flushReadingCheckpoint(options: { keepalive?: boolean } = {}): void {
+    const payload = pendingCheckpointPayload;
+    pendingCheckpointPayload = null;
+    if (checkpointSaveTimer !== null) {
+      clearTimeout(checkpointSaveTimer);
+      checkpointSaveTimer = null;
+    }
+    if (!payload) return;
+    if (payload.articleId === article.id && !saved) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return;
+    }
+    const signature = `${payload.articleId}:${payload.ratio.toFixed(3)}:${payload.headingId ?? ''}`;
+    if (signature === lastSentCheckpointSignature) return;
+    lastSentCheckpointSignature = signature;
+    void fetchWithCsrf('/api/interactions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        articleId: payload.articleId,
+        type: 'reading_checkpoint',
+        ratio: payload.ratio,
+        headingId: payload.headingId,
+        headingText: payload.headingText,
+      }),
+      ...(options.keepalive ? { keepalive: true } : {}),
+    }).catch(() => undefined);
+  }
+
+  function scheduleReadingCheckpointSave(
+    targetArticleId: string,
+    ratio: number,
+    main: HTMLElement | null,
+  ): void {
+    const normalizedRatio = Math.max(0, Math.min(1, Number(ratio.toFixed(4))));
+    const heading = resolveCheckpointHeading(main);
+    pendingCheckpointPayload = {
+      articleId: targetArticleId,
+      ratio: normalizedRatio,
+      headingId: heading?.id ?? null,
+      headingText: heading?.text ?? null,
+    };
+    if (checkpointSaveTimer !== null) {
+      clearTimeout(checkpointSaveTimer);
+    }
+    checkpointSaveTimer = setTimeout(() => {
+      checkpointSaveTimer = null;
+      flushReadingCheckpoint();
+    }, READING_CHECKPOINT_DEBOUNCE_MS);
+  }
+
+  function resumeFromCheckpoint(): void {
+    const checkpoint = resumeCheckpoint;
+    if (!checkpoint) return;
+    const focusWasInsideBanner =
+      typeof document !== 'undefined' &&
+      Boolean(
+        document.activeElement &&
+        checkpointBannerEl?.contains(document.activeElement),
+      );
+    const currentArticleId = activeArticleId || article.id;
+    checkpointDismissedForId = currentArticleId;
+    resumeCheckpoint = null;
+
+    const behavior = getReaderScrollBehavior();
+    const scrolledToHeading = Boolean(
+      checkpoint.headingId &&
+      scrollToReaderAnchor(checkpoint.headingId, {
+        behavior,
+        recordReturn: false,
+      }),
+    );
+
+    const main = getMainScrollContainer();
+    if (main) {
+      const max = Math.max(0, main.scrollHeight - main.clientHeight);
+      if (!scrolledToHeading) {
+        const targetTop = Math.max(
+          0,
+          Math.min(max, Math.round(checkpoint.ratio * max)),
+        );
+        beginProgrammaticScroll(behavior, targetTop, main);
+        scrollElementTo(main, targetTop, behavior);
+        if (focusWasInsideBanner) {
+          shortcutShell?.focusMainContent();
+        }
+      }
+      const effectiveTop = scrolledToHeading
+        ? (programmaticScrollTarget ?? main.scrollTop)
+        : Math.max(0, Math.min(max, Math.round(checkpoint.ratio * max)));
+      readingProgressCache.record(currentArticleId, effectiveTop, max);
+      readingProgress =
+        max > 0
+          ? Math.round((effectiveTop / max) * 100)
+          : Math.round(checkpoint.ratio * 100);
+      if (!scrolledToHeading) {
+        syncActiveHeading(main);
+      }
+      if (
+        saved &&
+        !read &&
+        autoMarkedReadForId !== currentArticleId &&
+        !pendingActionsByArticle[currentArticleId] &&
+        hasReachedSavedReadThreshold(effectiveTop, max)
+      ) {
+        autoMarkedReadForId = currentArticleId;
+        void autoMarkSavedArticleRead(currentArticleId);
+      }
+    } else if (focusWasInsideBanner) {
+      shortcutShell?.focusMainContent();
+    }
+  }
+
+  function dismissResumeCheckpoint(): void {
+    if (!resumeCheckpoint) return;
+    const focusWasInsideBanner =
+      typeof document !== 'undefined' &&
+      Boolean(
+        document.activeElement &&
+        checkpointBannerEl?.contains(document.activeElement),
+      );
+    checkpointDismissedForId = activeArticleId || article.id;
+    resumeCheckpoint = null;
+    if (focusWasInsideBanner) {
+      shortcutShell?.focusMainContent();
+    }
+  }
+
   function updateProgress(): void {
     const main = getMainScrollContainer();
     if (!main || restoringScroll) return;
     const currentArticleId = activeArticleId || article.id;
     const max = Math.max(0, main.scrollHeight - main.clientHeight);
     readingProgress = max > 0 ? Math.round((main.scrollTop / max) * 100) : 0;
+    let userScrolled = false;
     if (programmaticScroll) {
       const atTarget =
         programmaticScrollTarget !== null &&
@@ -629,14 +941,39 @@
       if (programmaticScrollMode === 'auto' && !atTarget) {
         clearProgrammaticScroll();
         saveArticleScrollProgress(currentArticleId, main.scrollTop, max);
+        userScrolled = true;
       } else if (atTarget) {
         clearProgrammaticScroll();
       }
     } else {
       saveArticleScrollProgress(currentArticleId, main.scrollTop, max);
+      userScrolled = true;
     }
     bumpOutlineLockSettleTimer();
     syncActiveHeading(main);
+
+    if (userScrolled && anchorReturn === null && isReaderMode && max > 0) {
+      const currentRatio = Math.max(0, Math.min(1, main.scrollTop / max));
+      if (
+        resumeCheckpoint !== null &&
+        currentRatio >= resumeCheckpoint.ratio - 0.02
+      ) {
+        checkpointDismissedForId = currentArticleId;
+        resumeCheckpoint = null;
+      }
+      if (saved) {
+        scheduleReadingCheckpointSave(currentArticleId, currentRatio, main);
+        if (
+          !read &&
+          autoMarkedReadForId !== currentArticleId &&
+          !pendingActionsByArticle[currentArticleId] &&
+          hasReachedSavedReadThreshold(main.scrollTop, max)
+        ) {
+          autoMarkedReadForId = currentArticleId;
+          void autoMarkSavedArticleRead(currentArticleId);
+        }
+      }
+    }
   }
 
   const scrollCoalescer = createScrollFrameCoalescer(updateProgress, {
@@ -646,6 +983,7 @@
   beforeNavigate(() => {
     scrollCoalescer.cancel();
     readingProgressCache.flush();
+    flushReadingCheckpoint({ keepalive: true });
   });
 
   async function restoreArticleScrollProgress(
@@ -680,13 +1018,10 @@
       return;
     }
     main.scrollLeft = 0;
-    const rawHash = typeof window !== 'undefined' ? window.location.hash : '';
+    const rawHash =
+      typeof window !== 'undefined' ? (window.location?.hash ?? '') : '';
     const fragmentFromHash = rawHash
-      ? extractSameDocumentFragment(
-          rawHash,
-          article.url,
-          article.archive_url ?? undefined,
-        )
+      ? extractSameDocumentFragment(rawHash, article.url, effectiveArchiveUrl)
       : null;
     const scrolledToHash = Boolean(
       fragmentFromHash &&
@@ -697,6 +1032,20 @@
     );
     if (!scrolledToHash) {
       const savedProgress = readingProgressCache.get(targetArticleId);
+      const serverCheckpoint =
+        article.id === targetArticleId
+          ? (pageData.readingCheckpoint ?? null)
+          : null;
+      if (
+        saved &&
+        isReaderMode &&
+        checkpointDismissedForId !== targetArticleId &&
+        shouldShowResumeCheckpointBanner(serverCheckpoint, savedProgress)
+      ) {
+        resumeCheckpoint = serverCheckpoint;
+      } else {
+        resumeCheckpoint = null;
+      }
       const max = Math.max(0, main.scrollHeight - main.clientHeight);
       let nextTop = 0;
       if (
@@ -711,12 +1060,115 @@
       }
       beginProgrammaticScroll('auto', nextTop, main);
       main.scrollTop = nextTop;
+    } else {
+      resumeCheckpoint = null;
     }
     const updatedMax = Math.max(0, main.scrollHeight - main.clientHeight);
     readingProgress =
       updatedMax > 0 ? Math.round((main.scrollTop / updatedMax) * 100) : 0;
     syncActiveHeading(main);
     restoringScroll = false;
+  }
+
+  const ARTICLE_LIST_SCROLL_KEY_PREFIX = 'feed-me-maybe:article-list-scroll:';
+
+  function resolveSteppedTargetArticleId(
+    queue: ReaderQueue,
+    currentId: string,
+    dismissed: readonly string[],
+  ): string | null {
+    const trimmed = currentId.trim();
+    if (!trimmed) return null;
+    if (!dismissed.includes(trimmed)) return trimmed;
+    const idx = queue.ids.indexOf(trimmed);
+    if (idx >= 0) {
+      for (let i = idx + 1; i < queue.ids.length; i += 1) {
+        const candidate = queue.ids[i];
+        if (candidate && !dismissed.includes(candidate)) return candidate;
+      }
+      for (let i = idx - 1; i >= 0; i -= 1) {
+        const candidate = queue.ids[i];
+        if (candidate && !dismissed.includes(candidate)) return candidate;
+      }
+    }
+    return trimmed;
+  }
+
+  function syncArticleListScrollState(
+    queue: ReaderQueue | null,
+    currentId: string,
+    dismissed: readonly string[],
+    explicitOrigin?: string | null,
+  ): void {
+    if (!queue || queue.pagination?.kind !== 'articles') return;
+    const queueOrigin = validateStreamOrigin(queue.source);
+    const resolvedExplicit = explicitOrigin
+      ? validateStreamOrigin(explicitOrigin)
+      : null;
+    const origins: string[] = [];
+    if (queueOrigin) origins.push(queueOrigin);
+    if (
+      resolvedExplicit &&
+      queueOrigin &&
+      !origins.includes(resolvedExplicit) &&
+      streamOriginsMatch(resolvedExplicit, queueOrigin)
+    ) {
+      origins.push(resolvedExplicit);
+    }
+    if (origins.length === 0) return;
+
+    const limit = Math.max(1, Math.floor(queue.pagination.limit ?? 25));
+    const initialPage = Math.max(
+      1,
+      Math.floor(queue.pagination.initialPage ?? 1),
+    );
+    const trackedPage = Math.max(
+      initialPage,
+      Math.floor(queue.pagination.page ?? initialPage),
+    );
+    const targetArticleId = resolveSteppedTargetArticleId(
+      queue,
+      currentId,
+      dismissed,
+    );
+    const targetIdx = targetArticleId ? queue.ids.indexOf(targetArticleId) : -1;
+    const currentIdx = queue.ids.indexOf(currentId);
+    const effectiveIdx = targetIdx >= 0 ? targetIdx : currentIdx;
+    const positionalPage =
+      effectiveIdx >= 0
+        ? initialPage + Math.floor(effectiveIdx / limit)
+        : trackedPage;
+    const steppedPage = Math.max(1, trackedPage, positionalPage);
+
+    for (const origin of origins) {
+      const storageKey = `${ARTICLE_LIST_SCROLL_KEY_PREFIX}${origin}`;
+      try {
+        let scrollTop = 0;
+        const existingRaw = sessionStorage.getItem(storageKey);
+        if (existingRaw) {
+          const parsed = JSON.parse(existingRaw) as {
+            scrollTop?: unknown;
+          } | null;
+          if (
+            typeof parsed?.scrollTop === 'number' &&
+            Number.isFinite(parsed.scrollTop) &&
+            parsed.scrollTop >= 0
+          ) {
+            scrollTop = parsed.scrollTop;
+          }
+        }
+        sessionStorage.setItem(
+          storageKey,
+          JSON.stringify({
+            scrollTop,
+            page: steppedPage,
+            ...(targetArticleId ? { targetArticleId } : {}),
+          }),
+        );
+      } catch {
+        // Ignore restricted sessionStorage errors
+      }
+    }
   }
 
   function persistReaderQueue(
@@ -769,9 +1221,13 @@
           signal: AbortSignal.timeout(12_000),
         });
         if (!response.ok) {
+          if (response.status === 401) {
+            markSessionExpired();
+          }
           failedPrefetchKey = attemptKey;
           return;
         }
+        clearSessionExpired();
         const payload: unknown = await response.json();
         if (
           !readerQueue ||
@@ -779,6 +1235,7 @@
         ) {
           return;
         }
+        const previousIdsLength = readerQueue.ids.length;
         const updatedQueue = applyQueuePageResponse(
           readerQueue,
           payload,
@@ -787,6 +1244,13 @@
         failedPrefetchKey = null;
         readerQueue = updatedQueue;
         persistReaderQueue(updatedQueue, dismissedQueueIds);
+        if (updatedQueue.ids.length > previousIdsLength) {
+          syncArticleListScrollState(
+            updatedQueue,
+            article.id,
+            dismissedQueueIds,
+          );
+        }
       } catch {
         failedPrefetchKey = attemptKey;
       } finally {
@@ -801,12 +1265,16 @@
     return task;
   }
 
-  async function handleLoadMoreNext(): Promise<void> {
+  async function handleLoadMoreNext(options?: {
+    autoStartSpeech?: boolean;
+  }): Promise<boolean> {
     if (nextId) {
       readerNavigationSeq += 1;
-      await navigateToReaderNeighbor(nextId);
-      shortcutShell?.focusMainContent();
-      return;
+      const navigated = await navigateToReaderNeighbor(nextId, options);
+      if (navigated && !options?.autoStartSpeech) {
+        shortcutShell?.focusMainContent();
+      }
+      return navigated;
     }
     const requestedArticleId = article.id;
     for (
@@ -825,9 +1293,16 @@
     }
     if (nextId && article.id === requestedArticleId) {
       readerNavigationSeq += 1;
-      await navigateToReaderNeighbor(nextId);
-      shortcutShell?.focusMainContent();
+      const navigated = await navigateToReaderNeighbor(nextId, options);
+      if (navigated && !options?.autoStartSpeech) {
+        shortcutShell?.focusMainContent();
+      }
+      return navigated;
     }
+    if (options?.autoStartSpeech) {
+      pendingSpeechAutoStart = false;
+    }
+    return false;
   }
 
   function markQueueArticleDismissed(id: string, dismissed: boolean): void {
@@ -851,6 +1326,295 @@
     syncQueueSessionStorage(next);
   }
 
+  let lastRecordedOpenWatermarkKey = '';
+
+  function syncCachedArticleIds(entries: readonly OfflineArticle[]): void {
+    const nextIds = new Set(entries.map((entry) => entry.id));
+    for (const existingId of [...cachedArticleIds]) {
+      if (!nextIds.has(existingId)) {
+        cachedArticleIds.delete(existingId);
+      }
+    }
+    for (const nextIdValue of nextIds) {
+      cachedArticleIds.add(nextIdValue);
+    }
+    cachedArticleIdsLoaded = true;
+  }
+
+  async function refreshCachedArticleIds(
+    scope = offlineScope(),
+  ): Promise<OfflineArticle[]> {
+    try {
+      const cached = await getCachedArticles(scope);
+      if (scope === offlineScope()) {
+        syncCachedArticleIds(cached);
+      }
+      return cached;
+    } catch {
+      return [];
+    }
+  }
+
+  function toReaderArticleData(
+    source: OfflineArticle,
+    fallback?: Partial<ArticleData>,
+  ): ArticleData {
+    const explicitHide =
+      source.hide_reason === 'manual_hide' ||
+      (Boolean(source.hidden) &&
+        source.hide_reason !== 'hide_on_open' &&
+        source.hide_reason !== 'preference_model' &&
+        !source.hide_on_open &&
+        !source.rejected &&
+        !source.thumbs_down);
+    return {
+      id: source.id,
+      feed_id: source.feed_id ?? fallback?.feed_id ?? null,
+      url: source.url || fallback?.url || '',
+      external_url: source.external_url ?? fallback?.external_url ?? null,
+      comments_url: source.comments_url ?? fallback?.comments_url ?? null,
+      title: source.title || fallback?.title || '',
+      author: source.author ?? fallback?.author ?? null,
+      categories: source.categories ?? fallback?.categories ?? null,
+      summary: source.summary ?? fallback?.summary ?? null,
+      content: source.content ?? fallback?.content ?? null,
+      body_origin: source.body_origin ?? fallback?.body_origin ?? null,
+      image_url: source.image_url ?? fallback?.image_url ?? null,
+      feed_title: source.feed_title ?? fallback?.feed_title ?? null,
+      feed_url: source.feed_url ?? fallback?.feed_url ?? null,
+      feed_site_url: source.feed_site_url ?? fallback?.feed_site_url ?? null,
+      feed_category: source.feed_category ?? fallback?.feed_category ?? null,
+      feed_enabled: source.feed_enabled ?? fallback?.feed_enabled ?? true,
+      feed_open_mode:
+        source.feed_open_mode ?? fallback?.feed_open_mode ?? 'app',
+      published_at: source.published_at ?? fallback?.published_at ?? null,
+      fetched_at: source.fetched_at ?? fallback?.fetched_at ?? null,
+      read: Boolean(source.read),
+      read_at: source.read_at ?? fallback?.read_at ?? null,
+      ai_summary: fallback?.ai_summary ?? null,
+      thumbs_up: Boolean(source.thumbs_up),
+      boosted: Boolean(source.boosted),
+      thumbs_down: Boolean(source.thumbs_down),
+      saved: Boolean(source.saved),
+      hidden: Boolean(source.hidden),
+      hide_reason: (source.hide_reason as ReaderHideReason | null) ?? null,
+      explicitly_hidden: explicitHide,
+      rejected: Boolean(source.rejected || source.thumbs_down),
+      archive_url: fallback?.archive_url ?? null,
+    };
+  }
+
+  function resolveEffectiveHideOnOpen(scope = offlineScope()): boolean {
+    return page.data.globalSettings?.hideOnOpen !== undefined
+      ? Boolean(page.data.globalSettings.hideOnOpen)
+      : Boolean(getCachedOfflineGlobalSettings(scope)?.hideOnOpen);
+  }
+
+  async function applyOfflineReaderOpen(
+    found: OfflineArticle,
+    scope = offlineScope(),
+  ): Promise<OfflineArticle> {
+    const alreadyRecorded = recordedOfflineOpenId === found.id;
+    recordedOfflineOpenId = found.id;
+    const hideOnOpen = resolveEffectiveHideOnOpen(scope);
+    const shouldRecord =
+      !alreadyRecorded && !found.saved && shouldRecordArticleOpen(found);
+    const nextOpened = shouldRecord
+      ? applyMutationToArticle(found, 'open', { hideOnOpen })
+      : found;
+    if (shouldRecord) {
+      await cacheArticles(scope, [nextOpened]).catch(() => undefined);
+      await enqueueOfflineMutation(scope, {
+        articleId: found.id,
+        type: 'open',
+        hideOnOpen,
+        articleSnapshot: found,
+      }).catch(() => undefined);
+      cachedArticleIds.add(found.id);
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('feed-me-maybe:offline-article-updated', {
+            detail: nextOpened,
+          }),
+        );
+      }
+    }
+    return nextOpened;
+  }
+
+  $effect(() => {
+    const incomingArticle = pageData.article;
+    const incomingSynthetic = hasSyntheticOfflineFallback(pageData);
+    if (incomingArticle !== lastPageDataArticleRef) {
+      lastPageDataArticleRef = incomingArticle;
+      if (!incomingSynthetic) {
+        linkDropDetected = false;
+        offlineHydratedArticle = null;
+        recordedOfflineOpenId = null;
+      } else if (
+        offlineHydratedArticle &&
+        offlineHydratedArticle.id !== incomingArticle.id
+      ) {
+        offlineHydratedArticle = null;
+      }
+    }
+
+    if (
+      typeof window !== 'undefined' &&
+      incomingSynthetic &&
+      recordedOfflineOpenId !== incomingArticle.id
+    ) {
+      const targetId = incomingArticle.id;
+      const scope = offlineScope();
+      void (async () => {
+        const cached = await refreshCachedArticleIds(scope);
+        if (pageData.article.id !== targetId) return;
+        const matched = cached.find((entry) => entry.id === targetId);
+        const baseArticle: OfflineArticle = matched ?? {
+          id: incomingArticle.id,
+          url: incomingArticle.url,
+          external_url: incomingArticle.external_url ?? null,
+          comments_url: incomingArticle.comments_url ?? null,
+          title: incomingArticle.title,
+          author: incomingArticle.author ?? null,
+          categories: incomingArticle.categories ?? null,
+          summary: incomingArticle.summary ?? null,
+          content: incomingArticle.content ?? null,
+          body_origin: incomingArticle.body_origin ?? null,
+          image_url: incomingArticle.image_url ?? null,
+          published_at: incomingArticle.published_at ?? null,
+          fetched_at: incomingArticle.fetched_at ?? null,
+          feed_id: incomingArticle.feed_id ?? null,
+          feed_title: incomingArticle.feed_title ?? null,
+          feed_url: incomingArticle.feed_url ?? null,
+          feed_site_url: incomingArticle.feed_site_url ?? null,
+          feed_category: incomingArticle.feed_category ?? null,
+          feed_open_mode: incomingArticle.feed_open_mode ?? null,
+          feed_enabled: incomingArticle.feed_enabled ?? true,
+          read: Boolean(incomingArticle.read),
+          read_at: incomingArticle.read_at ?? null,
+          saved: Boolean(incomingArticle.saved),
+          hidden: Boolean(incomingArticle.hidden),
+          hide_reason:
+            incomingArticle.hide_reason === 'cleared'
+              ? null
+              : (incomingArticle.hide_reason ?? null),
+          rejected: Boolean(incomingArticle.rejected),
+          thumbs_up: Boolean(incomingArticle.thumbs_up),
+          boosted: Boolean(incomingArticle.boosted),
+          thumbs_down: Boolean(incomingArticle.thumbs_down),
+        };
+        const nextOpened = await applyOfflineReaderOpen(baseArticle, scope);
+        if (pageData.article.id === targetId) {
+          offlineHydratedArticle = toReaderArticleData(
+            nextOpened,
+            incomingArticle,
+          );
+        }
+      })();
+    }
+  });
+
+  $effect(() => {
+    if (typeof window === 'undefined') return;
+    const scope = offlineScope();
+    void isNavigatorOffline;
+    void refreshCachedArticleIds(scope);
+  });
+
+  $effect(() => {
+    if (
+      isSyntheticReaderFallback &&
+      (requestedMode === 'proxy' || requestedMode === 'archive')
+    ) {
+      const toastKey = `${article.id}:${requestedMode}`;
+      if (lastOfflineModeToastKey !== toastKey) {
+        lastOfflineModeToastKey = toastKey;
+        notifyOfflineModeUnavailable(
+          requestedMode === 'archive' ? 'Archive' : 'Proxy',
+        );
+      }
+    } else if (!requestedMode || requestedMode === 'app') {
+      lastOfflineModeToastKey = null;
+    }
+  });
+
+  function enableCurrentArticleSkipOpen(): void {
+    if (typeof window === 'undefined') return;
+    try {
+      const current = new URL(window.location.href);
+      if (!/^\/articles\/[^/]+$/.test(current.pathname)) return;
+      if (current.searchParams.get('skipOpen') === '1') return;
+      current.searchParams.set('skipOpen', '1');
+      window.history?.replaceState?.(
+        window.history.state,
+        '',
+        `${current.pathname}${current.search}${current.hash}`,
+      );
+    } catch {
+      // Ignore restricted history environments.
+    }
+  }
+
+  async function reconcilePendingOutboxReaderState(
+    targetId: string,
+  ): Promise<void> {
+    if (typeof window === 'undefined') return;
+    const scope = offlineScope();
+    const mutations = await getOfflineMutations(scope).catch(() => []);
+    if (isReaderDestroyed || article.id !== targetId) return;
+    if (pendingActionsByArticle[targetId]) return;
+    const relevant = mutations.filter(
+      (mutation) =>
+        mutation.articleId === targetId &&
+        mutation.type !== 'open' &&
+        (mutation.state === 'pending' ||
+          mutation.state === 'processing' ||
+          mutation.state === 'blocked'),
+    );
+    if (relevant.length === 0) return;
+
+    let projected = captureArticleSnapshot({
+      read: Boolean(article.read),
+      saved: Boolean(article.saved),
+      hidden: Boolean(article.hidden),
+      hideReason: deriveInitialReaderHideReason(article),
+      thumbsUp: Boolean(article.thumbs_up),
+      boosted: Boolean(article.boosted),
+      thumbsDown: Boolean(article.thumbs_down || article.rejected),
+      rejected: Boolean(article.rejected || article.thumbs_down),
+      readAt: article.read_at ?? null,
+      explicitlyHidden: Boolean(article.explicitly_hidden),
+    });
+    for (const mutation of relevant) {
+      projected = applyMutationToArticle(projected, mutation.type, {
+        hideOnOpen: mutation.hideOnOpen,
+      });
+    }
+    if (isReaderDestroyed || article.id !== targetId) return;
+    if (pendingActionsByArticle[targetId]) return;
+    liked = Boolean(projected.thumbs_up);
+    boosted = Boolean(projected.boosted);
+    disliked = Boolean(projected.thumbs_down || projected.rejected);
+    saved = Boolean(projected.saved);
+    hidden = Boolean(projected.hidden);
+    const projectedHideReason = projected.hide_reason ?? null;
+    explicitlyHidden = Boolean(
+      projected.hidden && projectedHideReason === 'manual_hide',
+    );
+    hideReason = deriveInitialReaderHideReason({
+      hidden: projected.hidden,
+      hide_reason: projectedHideReason,
+      explicitly_hidden: explicitlyHidden,
+      rejected: projected.rejected,
+      thumbs_down: projected.thumbs_down,
+    });
+    read = Boolean(projected.read);
+    if (!read || !hidden) {
+      enableCurrentArticleSkipOpen();
+    }
+  }
+
   $effect(() => {
     const nextArticleId = article.id;
     const isSwitchingArticle = activeArticleId !== nextArticleId;
@@ -866,6 +1630,7 @@
       explicitlyHidden = Boolean(article.explicitly_hidden);
       hideReason = deriveInitialReaderHideReason(article);
       read = !!article.read;
+      void reconcilePendingOutboxReaderState(nextArticleId);
     }
     if (
       pageData.markedReadOnOpen &&
@@ -874,14 +1639,40 @@
       lastInvalidatedReadOpenId = nextArticleId;
       invalidateReaderCounts();
     }
+    if (
+      typeof window !== 'undefined' &&
+      hasMutationWatermarkPayload(
+        pageData as unknown as Record<string, unknown>,
+      )
+    ) {
+      const watermarkKey = `${nextArticleId}:${pageData.previousServerStateAt ?? ''}:${pageData.serverStateAt ?? ''}:${pageData.serverRevision ?? ''}:${pageData.stateHistoryAnchor ?? ''}`;
+      if (lastRecordedOpenWatermarkKey !== watermarkKey) {
+        lastRecordedOpenWatermarkKey = watermarkKey;
+        void recordMutationWatermarkAndRefreshIfRolledBack(
+          offlineScope(),
+          pageData.previousServerStateAt,
+          pageData.serverStateAt,
+          extractMutationWatermarkMetadata(
+            pageData as unknown as Record<string, unknown>,
+          ),
+        );
+      }
+    }
 
     if (isSwitchingArticle) {
       const hadPreviousArticle = activeArticleId !== '';
       scrollCoalescer.cancel();
       if (hadPreviousArticle) {
         readingProgressCache.flush();
+        flushReadingCheckpoint({ keepalive: true });
+      } else {
+        cancelReadingCheckpoint();
       }
       activeArticleId = nextArticleId;
+      resumeCheckpoint = null;
+      checkpointDismissedForId = null;
+      lastSentCheckpointSignature = '';
+      autoMarkedReadForId = null;
       readerNavigationSeq += 1;
       failedPrefetchKey = null;
       loadFullTextController?.abort();
@@ -892,7 +1683,10 @@
       crawlStatus = pageData.crawlStatus ?? 'idle';
       fetchingContent = false;
       fetchContentError = '';
+      fetchContentUnauthorized = false;
       fullTextConfirmed = article.body_origin === 'crawled';
+      archiveSnapshotConfirmed = false;
+      fetchedArchiveUrl = null;
       showSummaryInstead = false;
       heroImageBroken = false;
       cachedHeadingElements = [];
@@ -910,9 +1704,20 @@
       lightboxSuppressClickUntil = 0;
       speechCompletedNaturally = false;
       speechCompletedScrollTop = null;
+      const autoStartSpeechOnSwitch =
+        hadPreviousArticle && pendingSpeechAutoStart;
+      pendingSpeechAutoStart = false;
       stopSpeech({ restoreFocus: false });
       if (hadPreviousArticle) {
-        void restoreArticleScrollProgress(nextArticleId);
+        void restoreArticleScrollProgress(nextArticleId).then(() => {
+          if (
+            autoStartSpeechOnSwitch &&
+            !isReaderDestroyed &&
+            article.id === nextArticleId
+          ) {
+            startSpeechFromStart();
+          }
+        });
       }
     } else if (!fetchedContent && !fetchingContent) {
       crawlStatus = pageData.crawlStatus ?? 'idle';
@@ -955,7 +1760,7 @@
       ? renderContent(
           activeBodyContent,
           primaryExternalHref,
-          article.archive_url ?? undefined,
+          effectiveArchiveUrl,
         )
       : '',
   );
@@ -984,7 +1789,7 @@
   );
   const sourceHref = $derived(
     mode === 'archive'
-      ? article.archive_url ||
+      ? effectiveArchiveUrl ||
           `https://archive.is/${encodeURIComponent(primaryExternalHref)}`
       : primaryExternalHref,
   );
@@ -1111,7 +1916,67 @@
         clearTimeout(timeoutId);
       }
     }
-    await goto(destination, { replace: true });
+    syncArticleListScrollState(
+      readerQueue,
+      article.id,
+      dismissedQueueIds,
+      destination,
+    );
+    await goto(destination, { replace: true }).catch(() => undefined);
+  }
+
+  function handleBackLinkClick(event: MouseEvent): void {
+    if (
+      event.defaultPrevented ||
+      event.button !== 0 ||
+      event.metaKey ||
+      event.ctrlKey ||
+      event.shiftKey ||
+      event.altKey
+    ) {
+      return;
+    }
+    event.preventDefault();
+    void returnToStream();
+  }
+
+  function isModeUnavailableOffline(optionMode: string): boolean {
+    return (
+      isOfflineReader && (optionMode === 'proxy' || optionMode === 'archive')
+    );
+  }
+
+  function notifyOfflineModeUnavailable(label: string): void {
+    addToast(
+      `${label} mode requires an internet connection — showing Reader mode`,
+      'warning',
+    );
+  }
+
+  function handleModeSwitchClick(
+    event: MouseEvent,
+    option: (typeof READER_MODE_SWITCHES)[number],
+    fromMoreMenu = false,
+  ): void {
+    const disabledOffline = isModeUnavailableOffline(option.mode);
+    if (guardAriaDisabledClick(event, disabledOffline)) {
+      notifyOfflineModeUnavailable(option.label);
+      return;
+    }
+    if (fromMoreMenu) {
+      closeReaderMore();
+    }
+  }
+
+  function handleModeSwitchKeydown(
+    event: KeyboardEvent,
+    option: (typeof READER_MODE_SWITCHES)[number],
+  ): void {
+    const disabledOffline = isModeUnavailableOffline(option.mode);
+    if (disabledOffline && (event.key === 'Enter' || event.key === ' ')) {
+      guardAriaDisabledKeydown(event, true);
+      notifyOfflineModeUnavailable(option.label);
+    }
   }
 
   async function cacheReaderState(
@@ -1220,7 +2085,12 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ ids: [article.id] }),
         });
+        if (res.status === 401) {
+          markSessionExpired();
+          return;
+        }
         if (res.ok) {
+          clearSessionExpired();
           const payload = (await res.json()) as {
             articles?: Array<{
               id?: string;
@@ -1331,7 +2201,12 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ids: [currentId] }),
       });
+      if (res.status === 401) {
+        markSessionExpired();
+        return;
+      }
       if (!res.ok || article.id !== currentId) return;
+      clearSessionExpired();
       const payload = (await res.json()) as {
         articles?: Array<{
           id?: string;
@@ -1379,6 +2254,40 @@
 
   onMount(() => {
     isReaderDestroyed = false;
+    const unsubscribeSessionAuth = subscribeSessionAuth((expired) => {
+      if (!expired && fetchContentUnauthorized) {
+        fetchContentUnauthorized = false;
+        fetchContentError = '';
+      }
+    });
+    const handleOutboxChange = () => {
+      void reconcilePendingOutboxReaderState(article.id);
+    };
+    const handleOfflineArticleUpdated = (event: Event) => {
+      const updated = (event as CustomEvent<OfflineArticle | undefined>).detail;
+      if (!updated || updated.id !== article.id) return;
+      if (pendingActionsByArticle[article.id]) return;
+      liked = Boolean(updated.thumbs_up);
+      boosted = Boolean(updated.boosted);
+      disliked = Boolean(updated.thumbs_down || updated.rejected);
+      saved = Boolean(updated.saved);
+      hidden = Boolean(updated.hidden);
+      const updatedHideReason = updated.hide_reason ?? null;
+      explicitlyHidden = Boolean(
+        updated.hidden && updatedHideReason === 'manual_hide',
+      );
+      hideReason = deriveInitialReaderHideReason({
+        hidden: updated.hidden,
+        hide_reason: updatedHideReason,
+        explicitly_hidden: explicitlyHidden,
+        rejected: updated.rejected,
+        thumbs_down: updated.thumbs_down,
+      });
+      read = Boolean(updated.read);
+      if (!read || !hidden) {
+        enableCurrentArticleSkipOpen();
+      }
+    };
     try {
       referrerStream = extractSameOriginReferrer(
         document.referrer,
@@ -1400,11 +2309,60 @@
       // Reader controls remain useful when storage is unavailable.
     }
 
-    try {
-      const rawSpeechRate = localStorage.getItem(SPEECH_RATE_STORAGE_KEY);
-      speechRate = parseStoredSpeechRate(rawSpeechRate);
-    } catch {
-      // Reader controls remain useful when storage is unavailable.
+    speechRate = readStoredSpeechRate();
+    preferredVoiceURI = readStoredSpeechVoice();
+    speechAutoAdvance = readStoredSpeechAutoAdvance();
+    availableVoices = getAvailableSpeechVoices();
+
+    const refreshSpeechVoices = () => {
+      availableVoices = getAvailableSpeechVoices();
+    };
+
+    const syncSpeechPreferencesFromStorage = (event?: Event) => {
+      if (
+        event &&
+        'key' in event &&
+        (event as StorageEvent).key !== null &&
+        (event as StorageEvent).key !== SPEECH_RATE_STORAGE_KEY &&
+        (event as StorageEvent).key !== SPEECH_VOICE_STORAGE_KEY &&
+        (event as StorageEvent).key !== SPEECH_AUTO_ADVANCE_STORAGE_KEY
+      ) {
+        return;
+      }
+      const nextRate = readStoredSpeechRate();
+      const nextVoice = readStoredSpeechVoice();
+      const nextAutoAdvance = readStoredSpeechAutoAdvance();
+      const rateOrVoiceChanged =
+        nextRate !== speechRate || nextVoice !== preferredVoiceURI;
+      speechRate = nextRate;
+      preferredVoiceURI = nextVoice;
+      speechAutoAdvance = nextAutoAdvance;
+      if (
+        !rateOrVoiceChanged ||
+        speechState === 'idle' ||
+        !speechBlocks.length
+      ) {
+        return;
+      }
+      if (speechState === 'speaking') {
+        speakBlockAt(currentSpeechBlockIndex, { forceScroll: false });
+      } else if (speechState === 'paused') {
+        clearSpeechResumeTimer();
+        speechSessionToken += 1;
+        if ('speechSynthesis' in window) {
+          try {
+            window.speechSynthesis.cancel();
+          } catch {
+            // Ignore synthesis cancel errors.
+          }
+        }
+      }
+    };
+
+    const synthTarget =
+      'speechSynthesis' in window ? window.speechSynthesis : null;
+    if (synthTarget && typeof synthTarget.addEventListener === 'function') {
+      synthTarget.addEventListener('voiceschanged', refreshSpeechVoices);
     }
 
     mainScrollEl = document.querySelector<HTMLElement>('#main-content, main');
@@ -1420,11 +2378,29 @@
     };
 
     const handleOnline = () => {
+      isNavigatorOffline = false;
+      linkDropDetected = false;
       failedPrefetchKey = null;
       if (
         shouldPrefetchReaderQueue(readerQueue, article.id, dismissedQueueIds)
       ) {
         void prefetchNextQueuePage();
+      }
+    };
+
+    const handleOffline = () => {
+      isNavigatorOffline = true;
+      void refreshCachedArticleIds();
+    };
+
+    const onOfflineArticlesChanged = () => {
+      void refreshCachedArticleIds();
+    };
+
+    const onOfflineArticleUpdated = (event: Event) => {
+      const detail = (event as CustomEvent<OfflineArticle | undefined>).detail;
+      if (detail?.id) {
+        cachedArticleIds.add(detail.id);
       }
     };
 
@@ -1439,6 +2415,7 @@
     const handlePageHide = () => {
       scrollCoalescer.cancel();
       readingProgressCache.flush();
+      flushReadingCheckpoint({ keepalive: true });
     };
 
     mainScrollEl?.addEventListener('scroll', scrollCoalescer.onScroll, {
@@ -1451,9 +2428,28 @@
       passive: true,
     });
     window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
     window.addEventListener('pagehide', handlePageHide);
+    window.addEventListener('storage', syncSpeechPreferencesFromStorage);
+    window.addEventListener(
+      SPEECH_PREFERENCES_CHANGED_EVENT,
+      syncSpeechPreferencesFromStorage,
+    );
     window.addEventListener('feed-me-maybe:article-updated', onArticleUpdated);
+    window.addEventListener(
+      OFFLINE_ARTICLES_CHANGED_EVENT,
+      onOfflineArticlesChanged,
+    );
+    window.addEventListener(
+      'feed-me-maybe:offline-article-updated',
+      onOfflineArticleUpdated,
+    );
     window.addEventListener('feed-me-maybe:sse-reconnected', onSseReconnected);
+    window.addEventListener(OFFLINE_OUTBOX_CHANGE_EVENT, handleOutboxChange);
+    window.addEventListener(
+      'feed-me-maybe:offline-article-updated',
+      handleOfflineArticleUpdated,
+    );
     const unregisterShortcuts = shortcutShell?.registerViewHandler({
       onCloseMenu: (menu) => {
         readerMoreOpen = false;
@@ -1485,23 +2481,53 @@
 
     return () => {
       isReaderDestroyed = true;
+      unsubscribeSessionAuth();
       unregisterShortcuts?.();
       clearIframeLoadTimer();
       mainScrollEl?.removeEventListener('scroll', scrollCoalescer.onScroll);
       mainScrollEl?.removeEventListener('wheel', handleUserScrollInput);
       mainScrollEl?.removeEventListener('touchmove', handleUserScrollInput);
       window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
       window.removeEventListener('pagehide', handlePageHide);
+      window.removeEventListener('storage', syncSpeechPreferencesFromStorage);
+      window.removeEventListener(
+        SPEECH_PREFERENCES_CHANGED_EVENT,
+        syncSpeechPreferencesFromStorage,
+      );
+      if (
+        synthTarget &&
+        typeof synthTarget.removeEventListener === 'function'
+      ) {
+        synthTarget.removeEventListener('voiceschanged', refreshSpeechVoices);
+      }
       window.removeEventListener(
         'feed-me-maybe:article-updated',
         onArticleUpdated,
       );
       window.removeEventListener(
+        OFFLINE_ARTICLES_CHANGED_EVENT,
+        onOfflineArticlesChanged,
+      );
+      window.removeEventListener(
+        'feed-me-maybe:offline-article-updated',
+        onOfflineArticleUpdated,
+      );
+      window.removeEventListener(
         'feed-me-maybe:sse-reconnected',
         onSseReconnected,
       );
+      window.removeEventListener(
+        OFFLINE_OUTBOX_CHANGE_EVENT,
+        handleOutboxChange,
+      );
+      window.removeEventListener(
+        'feed-me-maybe:offline-article-updated',
+        handleOfflineArticleUpdated,
+      );
       scrollCoalescer.cancel();
       readingProgressCache.flush();
+      flushReadingCheckpoint({ keepalive: true });
       cachedHeadingElements = [];
       mainScrollEl = null;
       clearProgrammaticScroll();
@@ -1516,6 +2542,9 @@
   $effect(() => {
     if (typeof document === 'undefined') return;
     const menuOpen = readerMoreOpen;
+    if (menuOpen) {
+      availableVoices = getAvailableSpeechVoices();
+    }
     const menuEl = readerMoreActionsEl;
     if (!menuOpen || !menuEl) {
       document.documentElement.style.removeProperty('--fmm-reader-more-offset');
@@ -1806,6 +2835,7 @@
     currentSpeechBlockIndex = 0;
     pausedSpeechStatus = '';
     clearActiveSpeechHighlight();
+    clearReaderMediaSession();
 
     if (shouldRestoreFocus && hadSpeechControlFocus) {
       void tick().then(() => {
@@ -1878,9 +2908,31 @@
 
     const utterance = new SpeechSynthesisUtterance(block.text);
     utterance.rate = speechRate;
+    const voices =
+      availableVoices.length > 0 ? availableVoices : getAvailableSpeechVoices();
+    if (voices.length > 0 && availableVoices.length === 0) {
+      availableVoices = voices;
+    }
     const langAttr = block.element?.closest('[lang]')?.getAttribute('lang');
-    if (langAttr) {
-      utterance.lang = langAttr;
+    const chosenVoice = resolveSpeechVoice(voices, {
+      preferredVoiceURI,
+      blockLang: langAttr,
+      articleLang:
+        articleContentEl?.getAttribute('lang') ??
+        readerArticleEl?.getAttribute('lang') ??
+        null,
+      documentLang:
+        typeof document !== 'undefined' ? document.documentElement.lang : null,
+    });
+    if (chosenVoice) {
+      utterance.voice = chosenVoice;
+    }
+    const effectiveLang =
+      langAttr ||
+      chosenVoice?.lang ||
+      (typeof document !== 'undefined' ? document.documentElement.lang : '');
+    if (effectiveLang) {
+      utterance.lang = effectiveLang;
     }
 
     utterance.onstart = () => {
@@ -1912,6 +2964,8 @@
       const nextIndex = index + 1;
       if (nextIndex < speechBlocks.length) {
         speakBlockAt(nextIndex);
+      } else if (speechAutoAdvance && (nextId || canLoadMoreNext)) {
+        void advanceSpeechToNeighbor('next');
       } else {
         const main = getMainScrollContainer();
         speechCompletedNaturally = true;
@@ -2127,15 +3181,100 @@
     return focusContentElement(activeEl, { preventScroll: true });
   }
 
+  function startSpeechFromStart(): void {
+    if (
+      typeof window === 'undefined' ||
+      !('speechSynthesis' in window) ||
+      typeof SpeechSynthesisUtterance === 'undefined' ||
+      !isReaderMode
+    ) {
+      return;
+    }
+
+    const blocks = extractReaderSpeechBlocks(articleContentEl, {
+      title: article.title,
+      titleElement: articleTitleEl,
+    });
+    const hasReadableProse = blocks.some((block) => !block.isTitle);
+    if (!hasReadableProse || blocks.length === 0) {
+      stopSpeech({ restoreFocus: false });
+      return;
+    }
+
+    const main = getMainScrollContainer();
+    if (main) {
+      beginProgrammaticScroll('auto', 0, main);
+      scrollElementTo(main, 0, 'auto');
+      readingProgress = 0;
+    }
+    speechCompletedNaturally = false;
+    speechCompletedScrollTop = null;
+    lastSpeechContentSignature = currentSpeechSignature();
+    speechBlocks = blocks;
+    speakBlockAt(0, { forceScroll: true });
+  }
+
+  async function advanceSpeechToNeighbor(
+    direction: 'next' | 'previous',
+  ): Promise<void> {
+    const targetId = direction === 'next' ? nextId : previousId;
+    const canFetchNext = direction === 'next' && !targetId && canLoadMoreNext;
+    if (!targetId && !canFetchNext) {
+      stopSpeech();
+      return;
+    }
+    pendingSpeechAutoStart = true;
+    stopSpeech({ restoreFocus: false });
+    readerNavigationSeq += 1;
+    try {
+      if (targetId) {
+        await navigateToReaderNeighbor(targetId, { autoStartSpeech: true });
+      } else if (canFetchNext) {
+        await handleLoadMoreNext({ autoStartSpeech: true });
+      }
+    } catch {
+      pendingSpeechAutoStart = false;
+    }
+  }
+
+  function selectSpeechVoice(nextVoiceURI: string): void {
+    const normalized = writeStoredSpeechVoice(nextVoiceURI);
+    const changed = normalized !== preferredVoiceURI;
+    preferredVoiceURI = normalized;
+
+    if (!changed || speechState === 'idle' || speechBlocks.length === 0) {
+      return;
+    }
+
+    if (speechState === 'speaking') {
+      speakBlockAt(currentSpeechBlockIndex, { forceScroll: false });
+    } else if (speechState === 'paused') {
+      clearSpeechResumeTimer();
+      speechSessionToken += 1;
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        try {
+          window.speechSynthesis.cancel();
+        } catch {
+          // Ignore synthesis cancel errors.
+        }
+      }
+    }
+  }
+
+  function handleSpeechVoiceSelectChange(event: Event): void {
+    const selectEl = event.currentTarget as HTMLSelectElement | null;
+    if (!selectEl) return;
+    selectSpeechVoice(selectEl.value);
+  }
+
+  function toggleSpeechAutoAdvance(): void {
+    speechAutoAdvance = writeStoredSpeechAutoAdvance(!speechAutoAdvance);
+  }
+
   function adjustSpeechRate(delta: number): void {
     const nextRate = clampSpeechRate(speechRate + delta);
     const changed = nextRate !== speechRate;
-    speechRate = nextRate;
-    try {
-      localStorage.setItem(SPEECH_RATE_STORAGE_KEY, String(nextRate));
-    } catch {
-      // Reader controls remain useful when storage is unavailable.
-    }
+    speechRate = writeStoredSpeechRate(nextRate);
 
     if (!changed || speechState === 'idle' || speechBlocks.length === 0) {
       return;
@@ -2151,6 +3290,57 @@
       }
     }
   }
+
+  $effect(() => {
+    if (typeof window === 'undefined') return;
+    const state = speechState;
+    if (state === 'idle') {
+      clearReaderMediaSession();
+      return;
+    }
+    const hasPrevNeighbor = Boolean(previousId);
+    const hasNextNeighbor = Boolean(nextId || canLoadMoreNext);
+    syncReaderMediaSession(
+      {
+        title: article.title,
+        author: article.author,
+        feedTitle: article.feed_title,
+        artworkUrl: heroImageUrl,
+      },
+      state,
+      {
+        onPlay: () => {
+          if (speechState === 'paused') {
+            resumeSpeech();
+          } else if (speechState === 'idle') {
+            startSpeech();
+          }
+        },
+        onPause: () => {
+          pauseSpeech();
+        },
+        onStop: () => {
+          stopSpeech();
+        },
+        onSeekBackward: () => {
+          skipSpeechBlock(-1);
+        },
+        onSeekForward: () => {
+          skipSpeechBlock(1);
+        },
+        onPreviousTrack: hasPrevNeighbor
+          ? () => {
+              void advanceSpeechToNeighbor('previous');
+            }
+          : null,
+        onNextTrack: hasNextNeighbor
+          ? () => {
+              void advanceSpeechToNeighbor('next');
+            }
+          : null,
+      },
+    );
+  });
 
   $effect(() => {
     const signature = currentSpeechSignature();
@@ -2549,7 +3739,7 @@
     const fragment = extractSameDocumentFragment(
       window.location.hash,
       article.url,
-      article.archive_url ?? undefined,
+      effectiveArchiveUrl,
     );
     if (fragment) {
       scrollToReaderAnchor(fragment, { behavior: 'auto', recordReturn: false });
@@ -2851,39 +4041,75 @@
       ) {
         return;
       }
-      const target = event.target instanceof Element ? event.target : null;
+      const target =
+        event.target instanceof Element
+          ? event.target
+          : event.target instanceof Node
+            ? event.target.parentElement
+            : null;
       const anchor = target?.closest<HTMLAnchorElement>('a[href]');
-      if (!anchor || anchor.closest('[aria-label="Table of contents"]')) return;
+      if (anchor) {
+        if (anchor.closest('[aria-label="Table of contents"]')) return;
 
-      if (anchor.getAttribute('data-image-link') === 'true') {
-        const image = anchor.querySelector('img');
-        const index = findArticleImageIndex(
-          articleImages,
-          image,
-          anchor.getAttribute('href'),
+        if (anchor.getAttribute('data-image-link') === 'true') {
+          const image = anchor.querySelector('img');
+          const index = findArticleImageIndex(
+            articleImages,
+            image,
+            anchor.getAttribute('href'),
+          );
+          if (index >= 0) {
+            event.preventDefault();
+            syncMediaPictureSource(index, image, anchor);
+            openLightbox(index, anchor);
+            return;
+          }
+        }
+
+        const rawHref = anchor.getAttribute('href')?.trim();
+        const fragment = extractSameDocumentFragment(
+          rawHref,
+          article.url,
+          article.archive_url ?? undefined,
         );
-        if (index >= 0) {
-          event.preventDefault();
-          syncMediaPictureSource(index, image, anchor);
-          openLightbox(index, anchor);
+        if (fragment === null) return;
+
+        event.preventDefault();
+        if (!fragment) return;
+        scrollToReaderAnchor(fragment, {
+          recordReturn: true,
+          triggerEl: anchor,
+        });
+        return;
+      }
+
+      if (
+        !isReaderMode ||
+        speechState === 'idle' ||
+        speechBlocks.length === 0 ||
+        !target
+      ) {
+        return;
+      }
+      if (
+        typeof window !== 'undefined' &&
+        typeof window.getSelection === 'function'
+      ) {
+        const selection = window.getSelection();
+        if (
+          selection &&
+          !selection.isCollapsed &&
+          selection.toString().trim() !== ''
+        ) {
           return;
         }
       }
-
-      const rawHref = anchor.getAttribute('href')?.trim();
-      const fragment = extractSameDocumentFragment(
-        rawHref,
-        article.url,
-        article.archive_url ?? undefined,
-      );
-      if (fragment === null) return;
-
-      event.preventDefault();
-      if (!fragment) return;
-      scrollToReaderAnchor(fragment, {
-        recordReturn: true,
-        triggerEl: anchor,
+      const clickedIndex = findClickedSpeechBlockIndex(speechBlocks, target, {
+        root: container,
       });
+      if (clickedIndex >= 0) {
+        speakBlockAt(clickedIndex, { forceScroll: false });
+      }
     };
 
     container.addEventListener('click', onReaderClick);
@@ -3204,10 +4430,13 @@
       if (!isEmbeddedMode) {
         void loadFullText({
           force:
-            hasLoadedFullText ||
-            crawlStatus === 'failed' ||
-            Boolean(fetchContentError) ||
-            Boolean(article.feed_css_selector?.trim()),
+            mode === 'archive'
+              ? hasLoadedArchiveSnapshot ||
+                Boolean(article.feed_css_selector?.trim())
+              : hasLoadedFullText ||
+                crawlStatus === 'failed' ||
+                Boolean(fetchContentError) ||
+                Boolean(article.feed_css_selector?.trim()),
         });
       }
       return true;
@@ -3318,6 +4547,10 @@
     hidden = optimistic.hidden;
     explicitlyHidden = optimistic.explicitlyHidden;
     hideReason = optimistic.hideReason;
+    if (!optimistic.saved) {
+      cancelReadingCheckpoint();
+      resumeCheckpoint = null;
+    }
 
     const optimisticSnapshot = captureArticleSnapshot({
       read: prevRead,
@@ -3346,6 +4579,9 @@
     hidden = optimistic.hidden;
     explicitlyHidden = optimistic.explicitlyHidden;
     hideReason = optimistic.hideReason;
+    if (actualType === 'restore' || actualType === 'unhide') {
+      enableCurrentArticleSkipOpen();
+    }
 
     await trackInFlightTriage(
       (async () => {
@@ -3456,6 +4692,9 @@
             }
             await cacheReaderState(state, targetArticleId, optimisticSnapshot);
           } else if (result.mode === 'offline') {
+            if (!isNavigatorOffline) {
+              linkDropDetected = true;
+            }
             await cacheReaderState(
               {
                 read: prevRead,
@@ -3472,6 +4711,7 @@
               targetArticleId,
               optimisticSnapshot,
             );
+            await refreshCachedArticleIds();
           }
 
           if (
@@ -3510,22 +4750,15 @@
               article.id === targetArticleId &&
               readerNavigationSeq === navSeqAtStart
             ) {
-              const destinationHref = destinationId
-                ? readerHref(destinationId, {
-                    queued: canSkipServerNeighbors(
-                      readerQueue,
-                      destinationId,
-                      dismissedQueueIds,
-                    ),
-                  })
-                : returnPath;
               setArticlePendingAction(targetArticleId, null);
               readerNavigationSeq += 1;
-              await goto(destinationHref, { replace: true }).catch(
-                () => undefined,
-              );
               if (destinationId) {
+                await navigateToReaderNeighbor(destinationId);
                 shortcutShell?.focusMainContent();
+              } else {
+                await goto(returnPath, { replace: true }).catch(
+                  () => undefined,
+                );
               }
             }
           }
@@ -3572,52 +4805,68 @@
   }
 
   function readerHref(id: string, options: { queued?: boolean } = {}) {
+    const effectiveLinkMode =
+      isOfflineReader &&
+      (requestedMode === 'proxy' || requestedMode === 'archive')
+        ? 'app'
+        : requestedMode;
     return buildReaderArticleHref(id, {
-      mode: requestedMode,
+      mode: effectiveLinkMode,
       from: preservedFrom,
       queued: options.queued,
     });
   }
 
   function readerModeHref(mode: string) {
-    return buildReaderArticleHref(article.id, { mode, from: preservedFrom });
+    return buildReaderArticleHref(article.id, {
+      mode,
+      from: preservedFrom,
+      skipOpen: true,
+    });
   }
 
-  async function openOfflineNeighborFallback(id: string): Promise<boolean> {
-    if (!openCachedArticle) return false;
+  async function hydrateOfflineNeighborInPlace(id: string): Promise<boolean> {
     const scope = offlineScope();
-    const cached = await getCachedArticles(scope).catch(() => []);
-    const found = cached.find((entry) => entry.id === id);
-    if (!found) return false;
-    const recordOpen = shouldRecordArticleOpen(found);
-    const hideOnOpen =
-      page.data.globalSettings?.hideOnOpen !== undefined
-        ? Boolean(page.data.globalSettings.hideOnOpen)
-        : Boolean(getCachedOfflineGlobalSettings(scope)?.hideOnOpen);
-    const nextRead = recordOpen
-      ? applyMutationToArticle(found, 'open', { hideOnOpen })
-      : found;
-    await openCachedArticle(nextRead, {
-      origin: preservedFrom ?? returnPath,
-    });
-    if (recordOpen) {
-      await enqueueOfflineMutation(scope, {
-        articleId: found.id,
-        type: 'open',
-        hideOnOpen,
-        articleSnapshot: found,
-      }).catch(() => undefined);
+    const cached = await refreshCachedArticleIds(scope);
+    let found = cached.find((entry) => entry.id === id);
+    if (!found && readerQueue) {
+      const startIndex = readerQueue.ids.indexOf(id);
+      if (startIndex >= 0) {
+        for (let idx = startIndex + 1; idx < readerQueue.ids.length; idx++) {
+          const candidateId = readerQueue.ids[idx];
+          if (candidateId && !dismissedQueueIds.includes(candidateId)) {
+            const candidate = cached.find((entry) => entry.id === candidateId);
+            if (candidate) {
+              found = candidate;
+              break;
+            }
+          }
+        }
+      }
     }
+    if (!found) return false;
+    const nextOpened = await applyOfflineReaderOpen(found, scope);
+    offlineHydratedArticle = toReaderArticleData(nextOpened);
+    const targetHref = readerHref(found.id, {
+      queued: canSkipServerNeighbors(readerQueue, found.id, dismissedQueueIds),
+    });
+    await goto(targetHref, { replace: true }).catch(() => undefined);
     return true;
   }
 
-  async function navigateToReaderNeighbor(id: string): Promise<void> {
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-      if (await openOfflineNeighborFallback(id)) {
-        return;
+  async function navigateToReaderNeighbor(
+    id: string,
+    options?: { autoStartSpeech?: boolean },
+  ): Promise<boolean> {
+    if (isOfflineReader) {
+      if (await hydrateOfflineNeighborInPlace(id)) {
+        return true;
+      }
+      if (options?.autoStartSpeech) {
+        pendingSpeechAutoStart = false;
       }
       addToast('This neighbor is not cached for offline reading', 'warning');
-      return;
+      return false;
     }
     try {
       await goto(
@@ -3626,11 +4875,17 @@
         }),
         { replace: true },
       );
-    } catch (error) {
-      if (await openOfflineNeighborFallback(id)) {
-        return;
+      return true;
+    } catch {
+      linkDropDetected = true;
+      if (await hydrateOfflineNeighborInPlace(id)) {
+        return true;
       }
-      throw error;
+      if (options?.autoStartSpeech) {
+        pendingSpeechAutoStart = false;
+      }
+      addToast('This neighbor is not cached for offline reading', 'warning');
+      return false;
     }
   }
 
@@ -3692,6 +4947,9 @@
     read = nextRead;
     hidden = nextHidden;
     hideReason = nextHideReason;
+    if (!nextRead) {
+      enableCurrentArticleSkipOpen();
+    }
     const activeStreamOrigin =
       validatedFrom ?? validateStreamOrigin(readerQueue?.source) ?? returnPath;
     const readDismissalChange = getQueueDismissalChange(
@@ -3842,6 +5100,173 @@
     );
   }
 
+  async function autoMarkSavedArticleRead(
+    targetArticleId: string,
+  ): Promise<void> {
+    if (
+      article.id !== targetArticleId ||
+      !saved ||
+      read ||
+      pendingActionsByArticle[targetArticleId]
+    ) {
+      return;
+    }
+    const prevRead = read;
+    const snapSaved = saved;
+    const snapHidden = hidden;
+    const snapExplicitlyHidden = explicitlyHidden;
+    const snapHideReason = hideReason;
+    const snapLiked = liked;
+    const snapBoosted = boosted;
+    const snapDisliked = disliked;
+    const { action: nextAction, optimistic: nextState } =
+      resolveReaderToggleRead({
+        liked: snapLiked,
+        disliked: snapDisliked,
+        saved: snapSaved,
+        hidden: snapHidden,
+        explicitlyHidden: snapExplicitlyHidden,
+        hideReason: snapHideReason,
+        read: prevRead,
+      });
+    if (nextAction !== 'read') return;
+    const nextRead = nextState.read;
+    const nextHidden = nextState.hidden;
+    const nextHideReason = nextState.hideReason;
+    const previousSnapshot = captureArticleSnapshot({
+      read: prevRead,
+      saved: snapSaved,
+      hidden: snapHidden,
+      hideReason: snapHideReason,
+      thumbsUp: snapLiked,
+      boosted: snapBoosted,
+      thumbsDown: snapDisliked,
+      rejected: snapDisliked,
+      readAt: null,
+      explicitlyHidden: snapExplicitlyHidden,
+    });
+    const wasDismissedBeforeAutoRead =
+      dismissedQueueIds.includes(targetArticleId);
+    setArticlePendingAction(targetArticleId, 'read');
+    read = nextRead;
+    hidden = nextHidden;
+    hideReason = nextHideReason;
+    const activeStreamOrigin =
+      validatedFrom ?? validateStreamOrigin(readerQueue?.source) ?? returnPath;
+    const readDismissalChange = getQueueDismissalChange(
+      activeStreamOrigin,
+      'read',
+    );
+    if (readDismissalChange !== null) {
+      markQueueArticleDismissed(targetArticleId, readDismissalChange);
+    }
+    const optimisticSnapshot = captureArticleSnapshot({
+      read: nextRead,
+      saved: snapSaved,
+      hidden: nextHidden,
+      hideReason: nextHideReason,
+      thumbsUp: snapLiked,
+      boosted: snapBoosted,
+      thumbsDown: snapDisliked,
+      rejected: snapDisliked,
+      readAt: Date.now(),
+      explicitlyHidden: snapExplicitlyHidden,
+    });
+
+    await trackInFlightTriage(
+      (async () => {
+        try {
+          const result = await executeArticleTriage({
+            articleId: targetArticleId,
+            action: 'read',
+            scope: offlineScope(),
+            cacheSnapshot: optimisticSnapshot,
+            silent: true,
+          });
+          if (result.mode === 'online') {
+            const finalRead = result.after ? result.after.read : nextRead;
+            const finalHidden = result.after ? result.after.hidden : nextHidden;
+            const finalExplicitlyHidden = finalHidden
+              ? snapExplicitlyHidden
+              : false;
+            const finalHideReason = finalHidden ? nextHideReason : null;
+            if (article.id === targetArticleId) {
+              read = finalRead;
+              hidden = finalHidden;
+              explicitlyHidden = finalExplicitlyHidden;
+              hideReason = finalHideReason;
+            }
+            await cacheReaderState(
+              {
+                read: finalRead,
+                saved: result.after ? result.after.saved : snapSaved,
+                hidden: finalHidden,
+                hideReason: finalHideReason,
+                thumbsUp: result.after ? result.after.thumbsUp : snapLiked,
+                boosted: result.after?.boosted ?? snapBoosted,
+                thumbsDown: result.after
+                  ? result.after.thumbsDown
+                  : snapDisliked,
+                rejected: result.after ? result.after.thumbsDown : snapDisliked,
+                readAt: finalRead ? Date.now() : null,
+                explicitlyHidden: finalExplicitlyHidden,
+              },
+              targetArticleId,
+              optimisticSnapshot,
+            );
+          } else if (result.mode === 'offline') {
+            await cacheReaderState(
+              {
+                read: nextRead,
+                saved: snapSaved,
+                hidden: nextHidden,
+                hideReason: nextHideReason,
+                thumbsUp: snapLiked,
+                boosted: snapBoosted,
+                thumbsDown: snapDisliked,
+                rejected: snapDisliked,
+                readAt: Date.now(),
+                explicitlyHidden: snapExplicitlyHidden,
+              },
+              targetArticleId,
+              optimisticSnapshot,
+            );
+          }
+        } catch {
+          autoMarkedReadForId = null;
+          if (article.id === targetArticleId) {
+            read = prevRead;
+            hidden = snapHidden;
+            explicitlyHidden = snapExplicitlyHidden;
+            hideReason = snapHideReason;
+          }
+          markQueueArticleDismissed(
+            targetArticleId,
+            wasDismissedBeforeAutoRead,
+          );
+          void cacheReaderState(
+            {
+              read: prevRead,
+              saved: snapSaved,
+              hidden: snapHidden,
+              hideReason: snapHideReason,
+              thumbsUp: snapLiked,
+              boosted: snapBoosted,
+              thumbsDown: snapDisliked,
+              rejected: snapDisliked,
+              readAt: null,
+              explicitlyHidden: snapExplicitlyHidden,
+            },
+            targetArticleId,
+            previousSnapshot,
+          );
+        } finally {
+          setArticlePendingAction(targetArticleId, null);
+        }
+      })(),
+    );
+  }
+
   function runGuardedButtonClick(
     event: MouseEvent & { currentTarget: EventTarget & HTMLButtonElement },
     inactive: boolean,
@@ -3855,10 +5280,18 @@
 
   async function loadFullText(options: { force?: boolean } = {}) {
     if (fetchingContent) return;
+    const requestMode = mode === 'archive' ? 'archive' : 'app';
+    const alreadyLoaded =
+      requestMode === 'archive' ? hasLoadedArchiveSnapshot : hasLoadedFullText;
     const force = options.force === true;
-    if (!force && hasLoadedFullText) {
+    if (!force && alreadyLoaded) {
       showSummaryInstead = false;
-      addToast('Full article text is already loaded', 'info');
+      addToast(
+        requestMode === 'archive'
+          ? 'Archived snapshot is already loaded'
+          : 'Full article text is already loaded',
+        'info',
+      );
       return;
     }
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
@@ -3877,24 +5310,41 @@
     loadFullTextController = controller;
     fetchingContent = true;
     fetchContentError = '';
+    const requestPayload: Record<string, unknown> = {};
+    if (requestMode === 'archive') {
+      requestPayload.mode = 'archive';
+    }
+    if (force) {
+      requestPayload.force = true;
+    }
+    const hasRequestBody = Object.keys(requestPayload).length > 0;
+    fetchContentUnauthorized = false;
     try {
       const response = await fetchWithCsrf(
         `/api/articles/${encodeURIComponent(requestedId)}/content`,
         {
           method: 'POST',
-          ...(force
+          ...(hasRequestBody
             ? {
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ force: true }),
+                body: JSON.stringify(requestPayload),
               }
             : {}),
           signal: controller.signal,
         },
       );
+      if (response.status === 401) {
+        markSessionExpired();
+        if (controller.signal.aborted || article.id !== requestedId) return;
+        fetchContentUnauthorized = true;
+        fetchContentError = 'Session expired — sign in to fetch full text.';
+        return;
+      }
       const result = (await response.json()) as {
         content?: string;
         ai_summary?: string | null;
         imageUrl?: string;
+        archiveUrl?: string;
         error?: string;
         alreadyFullText?: boolean;
       };
@@ -3905,14 +5355,22 @@
           (result.alreadyFullText ||
             result.error?.includes('more text than is already available'))
         ) {
-          fullTextConfirmed = true;
-          crawlStatus = 'idle';
-          fetchContentError = '';
-          addToast('Full article text is already loaded', 'info');
+          clearSessionExpired();
+          if (requestMode === 'archive') {
+            archiveSnapshotConfirmed = true;
+            fetchContentError = '';
+            addToast('Archived snapshot is already loaded', 'info');
+          } else {
+            fullTextConfirmed = true;
+            crawlStatus = 'idle';
+            fetchContentError = '';
+            addToast('Full article text is already loaded', 'info');
+          }
         } else {
           throw new Error(result.error);
         }
       } else if (result.content) {
+        clearSessionExpired();
         fetchedContent = result.content;
         if ('ai_summary' in result) {
           fetchedAiSummary = result.ai_summary ?? null;
@@ -3920,6 +5378,12 @@
         if (result.imageUrl && !article.image_url) {
           crawledImageUrl = result.imageUrl;
           heroImageBroken = false;
+        }
+        if (requestMode === 'archive') {
+          archiveSnapshotConfirmed = true;
+          if (result.archiveUrl) {
+            fetchedArchiveUrl = result.archiveUrl;
+          }
         }
         fullTextConfirmed = true;
         crawlStatus = 'idle';
@@ -4132,82 +5596,98 @@
     : 'mx-auto max-w-4xl'}
 >
   {#if isEmbeddedMode}
-    {#if mode === 'iframe' && !iframeNoticeDismissed}
-      <div
-        class="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 bg-surface-950/95 px-2 py-1 text-xs text-surface-200"
-        role="region"
-        aria-label="Blocked frame recovery"
-      >
-        <span class="text-surface-300">Blocked?</span>
-        <div class="flex flex-wrap items-center gap-1">
-          {#each READER_MODE_SWITCHES as option (option.mode)}
-            <a
-              href={readerModeHref(option.mode)}
-              data-sveltekit-replacestate
-              aria-label={`${option.label} mode`}
-              title={`Switch to ${option.label} mode`}
-              class="action-btn min-h-11 rounded-full px-2.5 no-underline"
-            >
-              {option.label}
-            </a>
-          {/each}
-          <button
-            type="button"
-            class="action-btn min-h-11 min-w-11 rounded-full !p-0"
-            onclick={() => (iframeNoticeDismissed = true)}
-            aria-label="Dismiss frame notice"
-            title="Dismiss notice"
-          >
-            <svg
-              xmlns="http://www.w3.org/2000/svg"
-              width="14"
-              height="14"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2"
-              aria-hidden="true"
-            >
-              <path d="M18 6 6 18" />
-              <path d="m6 6 12 12" />
-            </svg>
-          </button>
-        </div>
-      </div>
-    {/if}
-    <div class="relative min-h-0 flex-1 w-full overflow-hidden" in:fade>
-      {#if iframeLoading}
+    <div class="flex min-h-0 flex-1 flex-col">
+      {#if !iframeNoticeDismissed}
         <div
-          class="absolute inset-0 z-10 flex flex-col items-center justify-center gap-4 bg-surface-950/50 p-4 backdrop-blur-sm"
-          role="status"
-          aria-live="polite"
+          class="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 bg-surface-950/95 px-2 py-1 text-xs text-surface-200"
+          role="region"
+          aria-label="Blocked frame recovery"
         >
-          <div
-            class="h-8 w-8 animate-spin rounded-full border-4 border-primary-500 border-t-transparent"
-          ></div>
-          <p class="text-sm font-medium text-surface-200">
-            {mode === 'proxy' ? 'Fetching via Proxy...' : 'Loading Article...'}
-          </p>
-          <button
-            type="button"
-            class="action-btn min-h-11 rounded-full px-4"
-            onclick={dismissIframeLoading}
-          >
-            Dismiss
-          </button>
+          <span class="text-surface-300">Blocked?</span>
+          <div class="flex flex-wrap items-center gap-1">
+            {#each READER_MODE_SWITCHES as option (option.mode)}
+              {@const isCurrentMode = mode === option.mode}
+              {@const isModeDisabledOffline = isModeUnavailableOffline(
+                option.mode,
+              )}
+              <a
+                href={readerModeHref(option.mode)}
+                data-sveltekit-replacestate
+                aria-disabled={isModeDisabledOffline ? 'true' : undefined}
+                onclick={(event) => handleModeSwitchClick(event, option, false)}
+                onkeydown={(event) => handleModeSwitchKeydown(event, option)}
+                aria-current={isCurrentMode ? 'page' : undefined}
+                aria-label={`${option.label} mode`}
+                title={isModeDisabledOffline
+                  ? `${option.label} mode requires an internet connection`
+                  : `Switch to ${option.label} mode`}
+                class="action-btn min-h-11 rounded-full px-2.5 no-underline {isCurrentMode
+                  ? '!text-primary-300 !bg-primary-500/12 !border-primary-400/40'
+                  : ''}"
+              >
+                {option.label}
+              </a>
+            {/each}
+            <button
+              type="button"
+              class="action-btn min-h-11 min-w-11 rounded-full !p-0"
+              onclick={() => (iframeNoticeDismissed = true)}
+              aria-label="Dismiss frame notice"
+              title="Dismiss notice"
+            >
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                width="14"
+                height="14"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                aria-hidden="true"
+              >
+                <path d="M18 6 6 18" />
+                <path d="m6 6 12 12" />
+              </svg>
+            </button>
+          </div>
         </div>
       {/if}
-      {#key iframeUrl}
-        <iframe
-          bind:this={iframeEl}
-          src={iframeUrl}
-          title={article.title}
-          class="h-full w-full border-none"
-          sandbox="allow-same-origin allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads"
-          referrerpolicy="no-referrer"
-          onload={dismissIframeLoading}
-        ></iframe>
-      {/key}
+      <div class="relative min-h-0 flex-1 w-full overflow-hidden" in:fade>
+        {#if iframeLoading}
+          <div
+            class="absolute inset-0 z-10 flex flex-col items-center justify-center gap-4 bg-surface-950/50 p-4 backdrop-blur-sm"
+            role="status"
+            aria-live="polite"
+          >
+            <div
+              class="h-8 w-8 animate-spin rounded-full border-4 border-primary-500 border-t-transparent"
+            ></div>
+            <p class="text-sm font-medium text-surface-200">
+              {mode === 'proxy'
+                ? 'Fetching via Proxy...'
+                : 'Loading Article...'}
+            </p>
+            <button
+              type="button"
+              class="action-btn min-h-11 rounded-full px-4"
+              onclick={dismissIframeLoading}
+            >
+              Dismiss
+            </button>
+          </div>
+        {/if}
+        {#key iframeUrl}
+          <iframe
+            bind:this={iframeEl}
+            src={iframeUrl}
+            title={article.title}
+            class="h-full w-full border-none"
+            sandbox="allow-same-origin allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads"
+            referrerpolicy="no-referrer"
+            onload={dismissIframeLoading}
+          ></iframe>
+        {/key}
+      </div>
     </div>
   {:else}
     <article
@@ -4245,26 +5725,36 @@
             runGuardedButtonClick(event, fetchFullTextInactive, () => {
               void loadFullText({
                 force:
-                  crawlStatus === 'failed' ||
-                  Boolean(fetchContentError) ||
-                  hasFeedSelectors,
+                  mode === 'archive'
+                    ? hasFeedSelectors
+                    : crawlStatus === 'failed' ||
+                      Boolean(fetchContentError) ||
+                      hasFeedSelectors,
               });
             })}
           onkeydown={(event) => {
             guardAriaDisabledKeydown(event, fetchFullTextInactive);
           }}
         >
-          {fetchingContent
-            ? hasLoadedFullText
-              ? 'Refreshing full text…'
-              : 'Fetching full text…'
-            : hasLoadedFullText
-              ? 'Full text loaded'
-              : crawlStatus === 'failed' || fetchContentError
-                ? 'Retry full text'
-                : 'Fetch full text'}
+          {mode === 'archive'
+            ? fetchingContent
+              ? hasLoadedArchiveSnapshot
+                ? 'Refreshing archived snapshot…'
+                : 'Fetching archived text…'
+              : hasLoadedArchiveSnapshot
+                ? 'Archived text loaded'
+                : 'Fetch archived text'
+            : fetchingContent
+              ? hasLoadedFullText
+                ? 'Refreshing full text…'
+                : 'Fetching full text…'
+              : hasLoadedFullText
+                ? 'Full text loaded'
+                : crawlStatus === 'failed' || fetchContentError
+                  ? 'Retry full text'
+                  : 'Fetch full text'}
         </button>
-        {#if hasLoadedFullText}
+        {#if hasLoadedCurrentModeText}
           <button
             type="button"
             class="btn preset-outlined-surface-300-700 {fetchingContent
@@ -4277,7 +5767,13 @@
                 void loadFullText({ force: true });
               })}
           >
-            {fetchingContent ? 'Refreshing full text…' : 'Refresh full text'}
+            {mode === 'archive'
+              ? fetchingContent
+                ? 'Refreshing archived snapshot…'
+                : 'Refresh archived snapshot'
+              : fetchingContent
+                ? 'Refreshing full text…'
+                : 'Refresh full text'}
           </button>
         {/if}
         {#if canToggleSummaryAndFullText}
@@ -4313,11 +5809,23 @@
           </p>
         {/if}
         {#if fetchContentError}
-          <p role="alert" class="w-full text-sm text-error-300">
-            {fetchContentError}
-          </p>
+          <div
+            role="alert"
+            class="flex w-full flex-wrap items-center justify-between gap-2 text-sm text-error-300"
+          >
+            <span>{fetchContentError}</span>
+            {#if fetchContentUnauthorized}
+              <a
+                href={readerSignInHref}
+                data-reader-signin
+                class="btn preset-filled-primary-500 text-xs no-underline"
+              >
+                Sign in
+              </a>
+            {/if}
+          </div>
         {/if}
-        {#if mode === 'archive' && pageData.archiveFailed}
+        {#if mode === 'archive' && pageData.archiveFailed && !archiveSnapshotConfirmed}
           <p
             role="status"
             class="w-full rounded-sm border px-3 py-2 text-xs"
@@ -4485,6 +5993,61 @@
             </h1>
           {/key}
         </div>
+
+        {#if resumeCheckpoint}
+          <div
+            bind:this={checkpointBannerEl}
+            data-reading-checkpoint-banner
+            data-no-reader-swipe
+            data-tts-ignore
+            role="region"
+            aria-label="Reading checkpoint"
+            class="mb-6 flex flex-wrap items-center justify-between gap-3 border px-4 py-3 text-sm"
+            style="background: color-mix(in oklch, var(--color-primary-500) 8%, transparent); border-color: color-mix(in oklch, var(--color-primary-400) 24%, transparent); border-radius: 2px;"
+          >
+            <div class="min-w-0 flex-1">
+              <div
+                class="font-semibold"
+                style="color: var(--color-primary-200);"
+              >
+                Resume reading
+              </div>
+              <p
+                class="mt-0.5 truncate text-xs"
+                style="color: var(--color-surface-200);"
+              >
+                {#if resumeCheckpoint.headingText}
+                  Saved at “{resumeCheckpoint.headingText}” ({Math.round(
+                    resumeCheckpoint.ratio * 100,
+                  )}%)
+                {:else}
+                  Saved at {Math.round(resumeCheckpoint.ratio * 100)}% through
+                  article
+                {/if}
+              </p>
+            </div>
+            <div class="flex shrink-0 items-center gap-2">
+              <button
+                type="button"
+                data-resume-reading
+                class="btn btn-sm preset-filled-primary-500"
+                aria-label="Resume reading"
+                onclick={resumeFromCheckpoint}
+              >
+                Resume
+              </button>
+              <button
+                type="button"
+                data-dismiss-reading-checkpoint
+                class="btn btn-sm preset-tonal"
+                aria-label="Dismiss reading checkpoint"
+                onclick={dismissResumeCheckpoint}
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+        {/if}
 
         {#if visibleAiSummary}
           <div
@@ -5246,7 +6809,9 @@
     <div class="reader-bar-primary">
       <a
         href={returnPath}
+        data-sveltekit-preload-code="eager"
         data-sveltekit-replacestate
+        onclick={handleBackLinkClick}
         class="reader-bar-btn"
         aria-label="Back to article list"
         title="Back"
@@ -5788,23 +7353,85 @@
                   labelClass: 'ml-1',
                 })}
               </div>
+
+              <label class="flex w-full flex-col gap-1 px-1 pt-0.5">
+                <span class="text-[0.6875rem] font-medium text-surface-300">
+                  Voice
+                </span>
+                <select
+                  data-reader-speech-voice
+                  class="select glass-input min-h-11 w-full rounded-xl px-3 text-xs"
+                  use:syncSelectElementValue={{
+                    value: selectedSpeechVoiceValue,
+                    count: groupedSpeechVoices.length,
+                  }}
+                  onchange={handleSpeechVoiceSelectChange}
+                >
+                  <option value="" selected={selectedSpeechVoiceValue === ''}>
+                    Automatic (article language)
+                  </option>
+                  {#if hasPendingPreferredVoiceOption}
+                    <option
+                      value={preferredVoiceURI}
+                      selected={selectedSpeechVoiceValue === preferredVoiceURI}
+                    >
+                      Saved voice ({preferredVoiceURI})
+                    </option>
+                  {/if}
+                  {#each groupedSpeechVoices as group (group.lang)}
+                    <optgroup label={group.label}>
+                      {#each group.voices as voice (voice.voiceURI || `${voice.name}-${voice.lang}`)}
+                        {@const voiceOptionValue = voice.voiceURI || voice.name}
+                        <option
+                          value={voiceOptionValue}
+                          selected={selectedSpeechVoiceValue ===
+                            voiceOptionValue}
+                        >
+                          {voice.name}{voice.default ? ' · Default' : ''}
+                        </option>
+                      {/each}
+                    </optgroup>
+                  {/each}
+                </select>
+              </label>
+
+              <ToggleButton
+                data-reader-speech-auto-advance
+                pressed={speechAutoAdvance}
+                label="Auto-advance"
+                accessibleLabel="Auto-advance to next article"
+                title="Automatically continue reading the next queued article"
+                class="action-btn min-h-11 w-full rounded-full px-3"
+                pressedClass="!border-primary-400/40 !bg-primary-500/12 !text-primary-300"
+                onclick={toggleSpeechAutoAdvance}
+              />
             </div>
           {/if}
 
           <div
-            class="grid w-full grid-cols-3 gap-1"
+            class="grid w-full grid-cols-2 gap-1"
             role="group"
             aria-label="Open mode"
           >
             {#each READER_MODE_SWITCHES as option (option.mode)}
               {@const isCurrentMode = mode === option.mode}
+              {@const isModeDisabledOffline = isModeUnavailableOffline(
+                option.mode,
+              )}
               <a
                 href={readerModeHref(option.mode)}
                 data-sveltekit-replacestate
-                onclick={() => closeReaderMore()}
+                aria-disabled={isModeDisabledOffline ? 'true' : undefined}
+                aria-describedby={isModeDisabledOffline
+                  ? 'reader-offline-mode-hint'
+                  : undefined}
+                onclick={(event) => handleModeSwitchClick(event, option, true)}
+                onkeydown={(event) => handleModeSwitchKeydown(event, option)}
                 aria-current={isCurrentMode ? 'page' : undefined}
                 aria-label={`${option.label} mode`}
-                title={`Switch to ${option.label} mode`}
+                title={isModeDisabledOffline
+                  ? `${option.label} mode requires an internet connection`
+                  : `Switch to ${option.label} mode`}
                 class="action-btn min-h-11 rounded-full px-3 no-underline {isCurrentMode
                   ? '!text-primary-300 !bg-primary-500/12 !border-primary-400/40'
                   : ''}"
@@ -5813,6 +7440,15 @@
               </a>
             {/each}
           </div>
+          {#if isOfflineReader}
+            <p
+              id="reader-offline-mode-hint"
+              class="px-2 text-center text-[11px] leading-snug text-surface-300"
+            >
+              Proxy and Archive require a connection — server extraction is
+              unavailable offline.
+            </p>
+          {/if}
 
           <a
             href={sourceHref}

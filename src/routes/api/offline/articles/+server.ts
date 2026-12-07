@@ -28,7 +28,10 @@ import {
   savedOrderByClause,
 } from '#lib/server/ranking.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
-import { getServerStateRevision } from '#lib/server/state-revision.ts';
+import {
+  captureStateSnapshot,
+  verifyClientStateAnchor,
+} from '#lib/server/state-revision.ts';
 import { safeFeedSiteUrl } from '#lib/utils/article-links.ts';
 
 const SAVED_ARTICLE_LIMIT = DEFAULT_OFFLINE_LIMITS.savedArticles;
@@ -128,11 +131,14 @@ function collectBriefingCandidateArticleIds(
   return orderedIds;
 }
 
-export const GET: RequestHandler = async ({ locals }) => {
+export const GET: RequestHandler = async ({ locals, request, url }) => {
   if (!locals.sessionId) throw error(401, 'Unauthorized');
 
   const db = getDb();
-  const serverRevision = getServerStateRevision(db);
+  const clientAnchor =
+    request?.headers?.get('x-offline-state-anchor') ??
+    url?.searchParams?.get('stateAnchor') ??
+    url?.searchParams?.get('anchor');
   const optionalHideReasonExpr = buildOptionalHideReasonExpression('a');
   const recoveryHideReasonExpr = buildRecoveryHideReasonExpression('a');
   const stateChangedExpr = 'COALESCE(a.hidden_at, a.rejected_at, a.fetched_at)';
@@ -168,6 +174,20 @@ export const GET: RequestHandler = async ({ locals }) => {
        LIMIT ?`,
     )
     .all(MAX_BODY_CHARS, SAVED_ARTICLE_LIMIT) as OfflineArticle[];
+  const savedArticleIds =
+    savedArticles.length < SAVED_ARTICLE_LIMIT
+      ? savedArticles.map((row) => String(row.id))
+      : (
+          db
+            .prepare(
+              `SELECT a.id
+               FROM articles a
+               JOIN feeds f ON f.id = a.feed_id
+               WHERE a.saved = 1
+               ORDER BY ${savedOrderByClause('a')}`,
+            )
+            .all() as Array<{ id: string }>
+        ).map((row) => String(row.id));
 
   const digests = getCachedOfflineDigests(DEFAULT_OFFLINE_LIMITS.digests);
   const candidateBriefingIds = collectBriefingCandidateArticleIds(digests);
@@ -327,19 +347,26 @@ export const GET: RequestHandler = async ({ locals }) => {
       MAX_BODY_CHARS,
     ) as OfflineArticle[];
 
-  const snapshotAt = Date.now();
+  const stateSnapshot = captureStateSnapshot(db, Date.now());
+  const snapshotAt = stateSnapshot.snapshotAt;
+  const serverRevision = stateSnapshot.revision;
   const serverStateAt = getServerStateWatermark();
+  const stateAnchorPresent = verifyClientStateAnchor(clientAnchor, db);
 
   return Response.json(
     {
       articles: articles.map(normalizeOfflineArticleRow),
       savedArticles: savedArticles.map(normalizeOfflineArticleRow),
+      savedArticleIds,
       historyArticles: historyArticles.map(normalizeOfflineArticleRow),
       digests,
       recoveryArticles: recoveryArticles.map(normalizeOfflineArticleRow),
       snapshotAt,
       serverStateAt,
       serverRevision,
+      stateLineageId: stateSnapshot.stateLineageId,
+      stateHistoryAnchor: stateSnapshot.historyAnchor,
+      ...(stateAnchorPresent !== undefined ? { stateAnchorPresent } : {}),
     },
     {
       headers: NO_STORE_HEADERS,
@@ -351,6 +378,10 @@ export const POST: RequestHandler = async ({ locals, request }) => {
   if (!locals.sessionId) throw error(401, 'Unauthorized');
 
   const body = await readJsonObject(request);
+  const clientAnchor =
+    typeof body?.stateHistoryAnchor === 'string'
+      ? body.stateHistoryAnchor
+      : request?.headers?.get('x-offline-state-anchor');
   const rawIds = Array.isArray(body?.ids) ? body.ids : [];
   const ids: string[] = [];
   const seen = new Set<string>();
@@ -368,11 +399,25 @@ export const POST: RequestHandler = async ({ locals, request }) => {
     if (ids.length >= MAX_TARGETED_IDS) break;
   }
 
+  const db = getDb();
+  const stateSnapshot = captureStateSnapshot(db);
+  const serverStateAt = getServerStateWatermark();
+  const stateAnchorPresent = verifyClientStateAnchor(clientAnchor, db);
+  const stateMeta = {
+    serverStateAt,
+    serverRevision: stateSnapshot.revision,
+    stateLineageId: stateSnapshot.stateLineageId,
+    stateHistoryAnchor: stateSnapshot.historyAnchor,
+    ...(stateAnchorPresent !== undefined ? { stateAnchorPresent } : {}),
+  };
+
   if (ids.length === 0) {
-    return Response.json({ articles: [] }, { headers: NO_STORE_HEADERS });
+    return Response.json(
+      { articles: [], ...stateMeta },
+      { headers: NO_STORE_HEADERS },
+    );
   }
 
-  const db = getDb();
   const hideReasonExpr = buildOptionalHideReasonExpression('a');
   const rows = db
     .prepare(
@@ -420,5 +465,8 @@ export const POST: RequestHandler = async ({ locals, request }) => {
     crawl_status: row.crawl_status ?? 'idle',
   }));
 
-  return Response.json({ articles }, { headers: NO_STORE_HEADERS });
+  return Response.json(
+    { articles, ...stateMeta },
+    { headers: NO_STORE_HEADERS },
+  );
 };

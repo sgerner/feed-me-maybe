@@ -67,3 +67,71 @@ export function formatUrlOriginHost(
     return null;
   }
 }
+
+export function extractClientUrlCredentials(rawUrl: string): {
+  cleanUrl: string;
+  origin: string | null;
+  username: string;
+  password: string;
+} {
+  const trimmed = rawUrl.trim();
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return { cleanUrl: trimmed, origin: null, username: '', password: '' };
+    }
+    let username = '';
+    let password = '';
+    if (parsed.username) {
+      try {
+        username = decodeURIComponent(parsed.username);
+      } catch {
+        username = parsed.username;
+      }
+    }
+    if (parsed.password) {
+      try {
+        password = decodeURIComponent(parsed.password);
+      } catch {
+        password = parsed.password;
+      }
+    }
+    return {
+      cleanUrl: `${parsed.protocol}//${parsed.host}${parsed.pathname}${parsed.search}${parsed.hash}`,
+      origin: parsed.origin,
+      username,
+      password,
+    };
+  } catch {
+    return { cleanUrl: trimmed, origin: null, username: '', password: '' };
+  }
+}
+
+export const PERMANENT_CONFIG_SUSPENDED_REASONS = [
+  'gone_410',
+  'auth_redirect',
+  'duplicate_redirect',
+] as const;
+
+export const CONFIG_SUSPENDED_REASONS = [
+  ...PERMANENT_CONFIG_SUSPENDED_REASONS,
+  'credentials_unreadable',
+] as const;
+
+export function isPermanentConfigSuspendedReason(
+  reason: string | null | undefined,
+): boolean {
+  if (!reason) return false;
+  return (PERMANENT_CONFIG_SUSPENDED_REASONS as readonly string[]).includes(
+    reason.trim(),
+  );
+}
+
+export function isConfigSuspendedReason(
+  reason: string | null | undefined,
+): boolean {
+  if (!reason) return false;
+  return (CONFIG_SUSPENDED_REASONS as readonly string[]).includes(
+    reason.trim(),
+  );
+}

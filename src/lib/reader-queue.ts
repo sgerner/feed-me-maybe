@@ -5,6 +5,8 @@ import {
 } from '#lib/search-query.ts';
 
 export const READER_QUEUE_STORAGE_KEY = 'feed-me-maybe:reader-queue';
+export const SESSION_ARTICLE_SORT_STORAGE_KEY =
+  'feed-me-maybe:session-article-sort';
 export const DEFAULT_PREFETCH_THRESHOLD = 3;
 export const MAX_OVERLAPPING_QUEUE_PAGES = 3;
 
@@ -38,6 +40,7 @@ export type ArticlesQueuePagination = {
   nextCursor: string | null;
   limit?: number;
   initialPage?: number;
+  page?: number;
   feedId?: string | null;
   params?: Record<string, string>;
   overlapPages?: number;
@@ -95,6 +98,7 @@ export function clearReaderSessionState(
   if (!target) return;
   try {
     target.removeItem(READER_QUEUE_STORAGE_KEY);
+    target.removeItem(SESSION_ARTICLE_SORT_STORAGE_KEY);
     const keysToRemove: string[] = [];
     for (let index = 0; index < target.length; index += 1) {
       const key = target.key(index);
@@ -286,6 +290,7 @@ export function buildReaderArticleHref(
     mode?: string | null;
     from?: string | null;
     queued?: boolean;
+    skipOpen?: boolean;
   } = {},
 ): string {
   const params = new URLSearchParams();
@@ -298,6 +303,9 @@ export function buildReaderArticleHref(
   }
   if (options.queued) {
     params.set('queued', '1');
+  }
+  if (options.skipOpen) {
+    params.set('skipOpen', '1');
   }
   const query = params.toString();
   return `/articles/${encodeURIComponent(articleId)}${query ? `?${query}` : ''}`;
@@ -361,12 +369,19 @@ function normalizeQueuePagination(
       record.initialPage >= 1
         ? Math.floor(record.initialPage)
         : undefined;
+    const page =
+      typeof record.page === 'number' &&
+      Number.isFinite(record.page) &&
+      record.page >= 1
+        ? Math.floor(record.page)
+        : undefined;
     const overlapPages = normalizeOverlapPages(record.overlapPages);
     return {
       kind: 'articles',
       nextCursor,
       limit,
       ...(initialPage && initialPage > 1 ? { initialPage } : {}),
+      ...(page !== undefined ? { page } : {}),
       feedId:
         typeof record.feedId === 'string' && record.feedId.trim()
           ? record.feedId.trim()
@@ -597,7 +612,9 @@ export function isArticleDismissedFromStream(
   const { pathname, searchParams } = parsed;
 
   if (pathname === '/saved') {
-    return !state.saved;
+    if (!state.saved) return true;
+    if (searchParams.get('unread') === '1' && state.read) return true;
+    return false;
   }
 
   if (pathname === '/history') {
@@ -879,6 +896,11 @@ export function getQueueDismissalChange(
 
   if (pathname === '/saved') {
     if (action === 'unsave') return true;
+    if (url.searchParams.get('unread') === '1') {
+      if (action === 'read' || action === 'open') return true;
+      if (action === 'unread') return false;
+      return null;
+    }
     if (action === 'save') return false;
     return null;
   }
@@ -1182,6 +1204,15 @@ export function applyQueuePageResponse(
       : null;
 
   const { overlapPages: _prevOverlap, ...restPagination } = pagination;
+  const nextArticlesPage =
+    pagination.kind === 'articles'
+      ? appendedIds.length > 0
+        ? Math.max(
+            1,
+            Math.floor(pagination.page ?? pagination.initialPage ?? 1),
+          ) + 1
+        : pagination.page
+      : undefined;
 
   return {
     ...queue,
@@ -1190,6 +1221,9 @@ export function applyQueuePageResponse(
     pagination: {
       ...restPagination,
       nextCursor,
+      ...(pagination.kind === 'articles' && nextArticlesPage !== undefined
+        ? { page: nextArticlesPage }
+        : {}),
       ...(nextCursor && overlapPages > 0 ? { overlapPages } : {}),
     },
   };

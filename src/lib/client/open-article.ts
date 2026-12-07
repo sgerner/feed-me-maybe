@@ -1,5 +1,15 @@
 import { fetchWithCsrf } from '#lib/client/csrf.ts';
 import {
+  extractMutationWatermarkMetadata,
+  hasMutationWatermarkPayload,
+  peekStoredStateAnchorHeader,
+  recordMutationWatermarkAndRefreshIfRolledBack,
+} from '#lib/client/watermark-sync.ts';
+import {
+  clearSessionExpired,
+  markSessionExpired,
+} from '#lib/client/session-auth.ts';
+import {
   applyMutationToCachedArticle,
   enqueueOfflineMutation,
   type OfflineArticle,
@@ -202,11 +212,13 @@ export async function submitArticleOpenIntent(options: {
   }
 
   try {
+    const anchorHeaders = peekStoredStateAnchorHeader(scope);
     const res = await fetchImpl('/api/interactions', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'Idempotency-Key': idempotencyKey,
+        ...anchorHeaders,
       },
       body: JSON.stringify({
         articleId: article.id,
@@ -217,6 +229,7 @@ export async function submitArticleOpenIntent(options: {
       keepalive: true,
     });
     if (res.status === 401) {
+      markSessionExpired();
       await enqueueMutation(scope, {
         articleId: article.id,
         type: 'open',
@@ -229,20 +242,47 @@ export async function submitArticleOpenIntent(options: {
       return { mode: 'queued', idempotencyKey };
     }
     if (!res.ok) {
+      const errPayload = (await res
+        .clone()
+        .json()
+        .catch(() => null)) as Record<string, unknown> | null;
+      if (hasMutationWatermarkPayload(errPayload)) {
+        await recordMutationWatermarkAndRefreshIfRolledBack(
+          scope,
+          typeof errPayload?.previousServerStateAt === 'number'
+            ? errPayload.previousServerStateAt
+            : undefined,
+          typeof errPayload?.serverStateAt === 'number'
+            ? errPayload.serverStateAt
+            : undefined,
+          extractMutationWatermarkMetadata(errPayload),
+        );
+      }
       throw new Error(`HTTP ${res.status}`);
     }
+    clearSessionExpired();
     const payload = (await res
       .clone()
       .json()
-      .catch(() => null)) as {
-      hidden?: unknown;
-    } | null;
+      .catch(() => null)) as Record<string, unknown> | null;
     const syncedHideOnOpen =
       typeof payload?.hidden === 'boolean' ? payload.hidden : hideOnOpen;
     await applyCachedMutation(scope, article.id, 'open', {
       hideOnOpen: syncedHideOnOpen,
       fallbackArticle: article,
     }).catch(() => undefined);
+    if (hasMutationWatermarkPayload(payload)) {
+      await recordMutationWatermarkAndRefreshIfRolledBack(
+        scope,
+        typeof payload?.previousServerStateAt === 'number'
+          ? payload.previousServerStateAt
+          : undefined,
+        typeof payload?.serverStateAt === 'number'
+          ? payload.serverStateAt
+          : undefined,
+        extractMutationWatermarkMetadata(payload),
+      );
+    }
     onSynced?.();
     return { mode: 'online', idempotencyKey };
   } catch {

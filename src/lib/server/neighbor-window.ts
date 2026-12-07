@@ -70,6 +70,13 @@ export function queryRankedFeedKeysetNeighbors(
     targetScoreExpr: string;
     timestampExpr: string;
     targetTimestampExpr: string;
+    resolveScoreExpressions?: (target: {
+      read: number;
+      hidden: number;
+      rejected: number;
+      thumbs_down: number;
+      cleared_at: number | null;
+    }) => { scoreExpr: string; targetScoreExpr: string };
     canAnchorRemovedTarget?: (target: {
       read: number;
       hidden: number;
@@ -80,36 +87,97 @@ export function queryRankedFeedKeysetNeighbors(
   },
 ): ArticleNeighbors {
   const unreadClause = options.unreadOnly ? 'AND +a.read = 0' : '';
+  let scoreExpr = options.scoreExpr;
+  let targetScoreExpr = options.targetScoreExpr;
+
+  if (options.resolveScoreExpressions) {
+    const targetState = db
+      .prepare(
+        `
+        SELECT
+          target.read,
+          target.hidden,
+          COALESCE(target.rejected, 0) AS rejected,
+          target.thumbs_down,
+          target.cleared_at
+        FROM articles target
+        JOIN feeds f ON f.id = target.feed_id
+        WHERE target.id = ? AND target.feed_id = ?
+      `,
+      )
+      .get(options.articleId, options.feedId) as
+      | {
+          read: number;
+          hidden: number;
+          rejected: number;
+          thumbs_down: number;
+          cleared_at: number | null;
+        }
+      | undefined;
+    if (!targetState) {
+      return { previous: null, next: null };
+    }
+    const isRemovedFromScope =
+      targetState.hidden !== 0 ||
+      targetState.rejected !== 0 ||
+      targetState.thumbs_down !== 0 ||
+      targetState.cleared_at !== null ||
+      (options.unreadOnly && targetState.read !== 0);
+    if (
+      isRemovedFromScope &&
+      options.canAnchorRemovedTarget &&
+      !options.canAnchorRemovedTarget(targetState)
+    ) {
+      return { previous: null, next: null };
+    }
+    const resolved = options.resolveScoreExpressions(targetState);
+    scoreExpr = resolved.scoreExpr;
+    targetScoreExpr = resolved.targetScoreExpr;
+  }
+
   const row = db
     .prepare(
       `
+      WITH target_row AS (
+        SELECT
+          target.id,
+          target.feed_id,
+          target.read,
+          target.hidden,
+          COALESCE(target.rejected, 0) AS rejected,
+          target.thumbs_down,
+          target.cleared_at,
+          ${targetScoreExpr} AS target_score,
+          ${options.targetTimestampExpr} AS target_ts
+        FROM articles target
+        JOIN feeds f ON f.id = target.feed_id
+        WHERE target.id = ? AND target.feed_id = ?
+      )
       SELECT
-        target.read,
-        target.hidden,
-        COALESCE(target.rejected, 0) AS rejected,
-        target.thumbs_down,
-        target.cleared_at,
+        target_row.read,
+        target_row.hidden,
+        target_row.rejected,
+        target_row.thumbs_down,
+        target_row.cleared_at,
         (
           SELECT a.id
           FROM articles a
-          WHERE a.hidden = 0 AND a.thumbs_down = 0 AND COALESCE(a.rejected, 0) = 0 AND a.cleared_at IS NULL AND a.feed_id = target.feed_id ${unreadClause}
-            AND (${options.scoreExpr}, ${options.timestampExpr}, a.id)
-              > (${options.targetScoreExpr}, ${options.targetTimestampExpr}, target.id)
-          ORDER BY ${options.scoreExpr} ASC, ${options.timestampExpr} ASC, a.id ASC
+          WHERE a.hidden = 0 AND a.thumbs_down = 0 AND COALESCE(a.rejected, 0) = 0 AND a.cleared_at IS NULL AND a.feed_id = target_row.feed_id AND a.id != target_row.id ${unreadClause}
+            AND (${scoreExpr}, ${options.timestampExpr}, a.id)
+              > (target_row.target_score, target_row.target_ts, target_row.id)
+          ORDER BY ${scoreExpr} ASC, ${options.timestampExpr} ASC, a.id ASC
           LIMIT 1
         ) AS previous_id,
         (
           SELECT a.id
           FROM articles a
-          WHERE a.hidden = 0 AND a.thumbs_down = 0 AND COALESCE(a.rejected, 0) = 0 AND a.cleared_at IS NULL AND a.feed_id = target.feed_id ${unreadClause}
-            AND (${options.scoreExpr}, ${options.timestampExpr}, a.id)
-              < (${options.targetScoreExpr}, ${options.targetTimestampExpr}, target.id)
-          ORDER BY ${options.scoreExpr} DESC, ${options.timestampExpr} DESC, a.id DESC
+          WHERE a.hidden = 0 AND a.thumbs_down = 0 AND COALESCE(a.rejected, 0) = 0 AND a.cleared_at IS NULL AND a.feed_id = target_row.feed_id AND a.id != target_row.id ${unreadClause}
+            AND (${scoreExpr}, ${options.timestampExpr}, a.id)
+              < (target_row.target_score, target_row.target_ts, target_row.id)
+          ORDER BY ${scoreExpr} DESC, ${options.timestampExpr} DESC, a.id DESC
           LIMIT 1
         ) AS next_id
-      FROM articles target
-      JOIN feeds f ON f.id = target.feed_id
-      WHERE target.id = ? AND target.feed_id = ?
+      FROM target_row
     `,
     )
     .get(options.articleId, options.feedId) as
@@ -127,18 +195,20 @@ export function queryRankedFeedKeysetNeighbors(
     return { previous: null, next: null };
   }
 
-  const isRemovedFromScope =
-    row.hidden !== 0 ||
-    row.rejected !== 0 ||
-    row.thumbs_down !== 0 ||
-    row.cleared_at !== null ||
-    (options.unreadOnly && row.read !== 0);
-  if (
-    isRemovedFromScope &&
-    options.canAnchorRemovedTarget &&
-    !options.canAnchorRemovedTarget(row)
-  ) {
-    return { previous: null, next: null };
+  if (!options.resolveScoreExpressions) {
+    const isRemovedFromScope =
+      row.hidden !== 0 ||
+      row.rejected !== 0 ||
+      row.thumbs_down !== 0 ||
+      row.cleared_at !== null ||
+      (options.unreadOnly && row.read !== 0);
+    if (
+      isRemovedFromScope &&
+      options.canAnchorRemovedTarget &&
+      !options.canAnchorRemovedTarget(row)
+    ) {
+      return { previous: null, next: null };
+    }
   }
 
   return {

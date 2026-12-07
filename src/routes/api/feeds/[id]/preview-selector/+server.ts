@@ -5,9 +5,22 @@ import {
   parseCssSelectorFields,
   previewPublisherArticle,
 } from '#lib/server/archive.ts';
+import {
+  type DraftFeedPublisherAuthInput,
+  extractFeedUrlCredentials,
+  redactUrlCredentials,
+  validateFeedAuthPassword,
+  validateFeedAuthUsername,
+  validateFeedCookieHeader,
+  validateFeedUserAgent,
+} from '#lib/server/feed-auth.ts';
+import {
+  normalizeFeedInputUrl,
+  normalizeFeedUrl,
+} from '#lib/server/feed-management.ts';
 import { readSchemaTolerantFeedPublisherAuth } from '#lib/server/feed/article-crawl.ts';
+import { validatePublicUrl } from '#lib/server/network.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
-import { redactUrlCredentials } from '#lib/server/opml.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
 
 type PreviewArticleRow = {
@@ -89,6 +102,146 @@ export const POST: RequestHandler = async ({ params, request, locals }) => {
     }
     useProxy = body.use_proxy;
   }
+
+  let draftFeedUrl: string | undefined;
+  let embeddedUsername = '';
+  let embeddedPassword = '';
+  let hadEmbeddedUrlCredentials = false;
+  if (body.feed_url !== undefined && body.feed_url !== null) {
+    if (typeof body.feed_url !== 'string') {
+      return Response.json(
+        { error: 'Enter a public HTTP or HTTPS feed URL', field: 'url' },
+        { status: 400 },
+      );
+    }
+    const trimmedFeedUrl = body.feed_url.trim();
+    if (trimmedFeedUrl) {
+      const extracted = extractFeedUrlCredentials(
+        normalizeFeedInputUrl(trimmedFeedUrl),
+      );
+      hadEmbeddedUrlCredentials = extracted.hadEmbeddedCredentials;
+      const urlUserValidation = validateFeedAuthUsername(extracted.username);
+      if (!urlUserValidation.valid) {
+        return Response.json(
+          { error: urlUserValidation.error, field: 'auth_username' },
+          { status: 400 },
+        );
+      }
+      const urlPassValidation = validateFeedAuthPassword(extracted.password);
+      if (!urlPassValidation.valid) {
+        return Response.json(
+          { error: urlPassValidation.error, field: 'auth_password' },
+          { status: 400 },
+        );
+      }
+      embeddedUsername = urlUserValidation.value;
+      embeddedPassword = urlPassValidation.value;
+      try {
+        draftFeedUrl = normalizeFeedUrl(
+          validatePublicUrl(extracted.cleanUrl).href,
+        );
+      } catch {
+        return Response.json(
+          { error: 'Enter a public HTTP or HTTPS feed URL', field: 'url' },
+          { status: 400 },
+        );
+      }
+    }
+  }
+
+  if (
+    body.clear_auth_password !== undefined &&
+    typeof body.clear_auth_password !== 'boolean'
+  ) {
+    return Response.json(
+      {
+        error: 'clear_auth_password must be a boolean',
+        field: 'auth_password',
+      },
+      { status: 400 },
+    );
+  }
+  if (
+    body.clear_cookie_header !== undefined &&
+    typeof body.clear_cookie_header !== 'boolean'
+  ) {
+    return Response.json(
+      {
+        error: 'clear_cookie_header must be a boolean',
+        field: 'cookie_header',
+      },
+      { status: 400 },
+    );
+  }
+
+  const usernameValidation = validateFeedAuthUsername(body.auth_username);
+  if (!usernameValidation.valid) {
+    return Response.json(
+      { error: usernameValidation.error, field: usernameValidation.field },
+      { status: 400 },
+    );
+  }
+  const passwordValidation = validateFeedAuthPassword(body.auth_password);
+  if (!passwordValidation.valid) {
+    return Response.json(
+      { error: passwordValidation.error, field: passwordValidation.field },
+      { status: 400 },
+    );
+  }
+  const cookieValidation = validateFeedCookieHeader(body.cookie_header);
+  if (!cookieValidation.valid) {
+    return Response.json(
+      { error: cookieValidation.error, field: cookieValidation.field },
+      { status: 400 },
+    );
+  }
+  const userAgentValidation = validateFeedUserAgent(body.user_agent);
+  if (!userAgentValidation.valid) {
+    return Response.json(
+      { error: userAgentValidation.error, field: userAgentValidation.field },
+      { status: 400 },
+    );
+  }
+
+  const hasDraftAuthOverrides =
+    draftFeedUrl !== undefined ||
+    body.auth_username !== undefined ||
+    body.auth_password !== undefined ||
+    body.clear_auth_password !== undefined ||
+    body.cookie_header !== undefined ||
+    body.clear_cookie_header !== undefined ||
+    body.user_agent !== undefined;
+
+  const draftAuth: DraftFeedPublisherAuthInput | undefined =
+    hasDraftAuthOverrides
+      ? {
+          ...(draftFeedUrl ? { feedUrl: draftFeedUrl } : {}),
+          embeddedUsername,
+          embeddedPassword,
+          hadEmbeddedUrlCredentials,
+          hasAuthUsername: body.auth_username !== undefined,
+          authUsername:
+            body.auth_username === null ? '' : usernameValidation.value,
+          authPassword:
+            body.auth_password === null
+              ? null
+              : body.auth_password !== undefined
+                ? passwordValidation.value
+                : undefined,
+          clearAuthPassword:
+            body.clear_auth_password === true || body.auth_password === null,
+          cookieHeader:
+            body.cookie_header === null
+              ? null
+              : body.cookie_header !== undefined
+                ? cookieValidation.value
+                : undefined,
+          clearCookieHeader:
+            body.clear_cookie_header === true || body.cookie_header === null,
+          hasUserAgent: body.user_agent !== undefined,
+          userAgent: body.user_agent === null ? '' : userAgentValidation.value,
+        }
+      : undefined;
 
   const rawArticleId = body.article_id ?? body.articleId;
   const rawUrl = body.url;
@@ -188,7 +341,12 @@ export const POST: RequestHandler = async ({ params, request, locals }) => {
     );
   }
 
-  const auth = readSchemaTolerantFeedPublisherAuth(db, params.id, targetUrl);
+  const auth = readSchemaTolerantFeedPublisherAuth(
+    db,
+    params.id,
+    targetUrl,
+    draftAuth,
+  );
   if (auth.unreadableError) {
     return Response.json({ error: auth.unreadableError }, { status: 422 });
   }

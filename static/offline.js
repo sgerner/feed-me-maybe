@@ -1,10 +1,24 @@
 (function () {
   /** @typedef {import('../src/lib/offline/types.ts').CachedArticle} CachedArticle */
   /** @typedef {import('../src/lib/offline/types.ts').CachedDigest} CachedDigest */
+  /** @typedef {import('../src/lib/offline/types.ts').OfflineHideReason} OfflineHideReason */
   /** @typedef {import('../src/lib/offline/types.ts').OfflineMutation} OfflineMutation */
   /** @typedef {import('../src/lib/offline/types.ts').OfflineMutationType} OfflineMutationType */
   /** @typedef {import('../src/lib/offline/types.ts').OfflineReplayResult} OfflineReplayResult */
   /** @typedef {import('../src/lib/offline/types.ts').OfflineSyncStatus} OfflineSyncStatus */
+  /** @typedef {import('../src/lib/search-query.ts').SearchFilters} SearchFilters */
+  /** @typedef {import('../src/lib/search-query.ts').SearchSort} SearchSort */
+  /** @typedef {import('../src/lib/search-query.ts').ExplicitSearchStateFilter} ExplicitSearchStateFilter */
+  /** @typedef {import('../src/lib/search-query.ts').FtsFieldTarget} FtsFieldTarget */
+  /** @typedef {import('../src/lib/search-query.ts').FtsClauseItem} FtsClauseItem */
+  /** @typedef {import('../src/lib/search-query.ts').FtsTokenEntry} FtsTokenEntry */
+  /** @typedef {import('../src/lib/search-query.ts').ParsedSearchQuery} ParsedSearchQuery */
+  /** @typedef {import('../src/lib/search-query.ts').SearchFeedMetadata} SearchFeedMetadata */
+  /** @typedef {import('../src/lib/search-query.ts').CachedSearchableArticle} CachedSearchableArticle */
+  /** @typedef {import('../src/lib/client/recovery.ts').RecoveryReasonFilter} RecoveryReasonFilter */
+  /** @typedef {import('../src/lib/client/recovery.ts').RecoveryReasonCounts} RecoveryReasonCounts */
+  /** @typedef {import('../src/lib/client/recovery.ts').RecoveryFeedOption} RecoveryFeedOption */
+  /** @typedef {import('../src/lib/client/recovery.ts').RecoveryArticle} RecoveryArticle */
   /** @typedef {ServiceWorkerRegistration & { sync?: { register: (tag: string) => Promise<void> } }} SyncCapableRegistration */
   /** @typedef {[string, string | string[], IDBIndexParameters | undefined]} StoreIndexDefinition */
   /** @typedef {{ key: string, value?: string | number }} OfflineMetaEntry */
@@ -13,7 +27,12 @@
    *   database: IDBDatabase,
    *   scope: string | null,
    *   articles: CachedArticle[],
-   *   digests: CachedDigest[]
+   *   hideOnOpen: boolean,
+   *   digests: CachedDigest[],
+   *   outbox: OfflineMutation[],
+   *   feeds: SearchFeedMetadata[],
+   *   defaultSort: 'ranked' | 'newest' | 'oldest',
+   *   defaultFeedFilter: 'all' | 'unread'
    * }} OfflineLibraryData
    */
 
@@ -51,6 +70,67 @@
     if (retryTimer !== undefined) clearTimeout(retryTimer);
     retryTimer = undefined;
   };
+
+  /**
+   * @param {string} value
+   * @returns {boolean}
+   */
+  function hasControlChars(value) {
+    for (let index = 0; index < value.length; index += 1) {
+      const code = value.charCodeAt(index);
+      if (code <= 0x1f || code === 0x7f) return true;
+    }
+    return false;
+  }
+
+  /**
+   * @param {unknown} value
+   * @returns {string}
+   */
+  function safeReturnTo(value) {
+    if (
+      typeof value !== 'string' ||
+      !value.startsWith('/') ||
+      value.startsWith('//') ||
+      value.includes('\\') ||
+      hasControlChars(value)
+    ) {
+      return '/';
+    }
+
+    try {
+      const target = new URL(value, 'http://feed-me-maybe.local');
+      if (
+        target.origin !== 'http://feed-me-maybe.local' ||
+        target.pathname.startsWith('//') ||
+        target.pathname.includes('\\')
+      ) {
+        return '/';
+      }
+      if (
+        target.pathname === '/login' ||
+        target.pathname.startsWith('/login/') ||
+        target.pathname === '/api' ||
+        target.pathname.startsWith('/api/')
+      ) {
+        return '/';
+      }
+      return `${target.pathname}${target.search}${target.hash}`;
+    } catch {
+      return '/';
+    }
+  }
+
+  /**
+   * @param {unknown} [returnTo]
+   * @returns {string}
+   */
+  function buildLoginHref(returnTo) {
+    const sanitized = safeReturnTo(returnTo);
+    const loginUrl = new URL('/login', 'http://feed-me-maybe.local');
+    loginUrl.searchParams.set('returnTo', sanitized);
+    return `${loginUrl.pathname}${loginUrl.search}`;
+  }
 
   /**
    * @returns {string | null}
@@ -389,9 +469,14 @@
 
   /**
    * @param {OfflineMutation} mutation
+   * @param {string | null} [stateHistoryAnchor]
    * @returns {Promise<Response>}
    */
-  async function postInteractionWithCsrf(mutation) {
+  async function postInteractionWithCsrf(mutation, stateHistoryAnchor = null) {
+    const trimmedAnchor =
+      typeof stateHistoryAnchor === 'string' && stateHistoryAnchor.trim()
+        ? stateHistoryAnchor.trim()
+        : null;
     const body = JSON.stringify({
       articleId: mutation.articleId,
       type: mutation.type,
@@ -419,6 +504,7 @@
           'X-Offline-Idempotency-Key': mutation.idempotencyKey,
           'X-Offline-Protocol': cacheVersion,
           'X-Offline-Queued-At': String(mutation.queuedAt),
+          ...(trimmedAnchor ? { 'X-Offline-State-Anchor': trimmedAnchor } : {}),
           ...(csrfToken ? { 'x-csrf-token': csrfToken } : {}),
         },
         body,
@@ -434,6 +520,495 @@
       return response;
     }
     return sendAttempt(refreshedToken);
+  }
+
+  /**
+   * @param {unknown} value
+   * @returns {string | null}
+   */
+  function normalizeMetaString(value) {
+    if (typeof value !== 'string') return null;
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  }
+
+  /**
+   * @param {unknown} value
+   * @returns {number | null}
+   */
+  function normalizeMetaRevision(value) {
+    return typeof value === 'number' &&
+      Number.isSafeInteger(value) &&
+      value >= 0
+      ? value
+      : null;
+  }
+
+  /**
+   * @param {IDBDatabase} database
+   * @param {string} scope
+   * @param {Record<string, unknown>} payload
+   * @returns {Promise<boolean>}
+   */
+  function recordDirectMutationWatermark(database, scope, payload) {
+    if (!database.objectStoreNames.contains('meta')) {
+      return Promise.resolve(false);
+    }
+    const prevWatermark =
+      typeof payload.previousServerStateAt === 'number' &&
+      Number.isFinite(payload.previousServerStateAt) &&
+      payload.previousServerStateAt >= 0
+        ? Math.floor(payload.previousServerStateAt)
+        : null;
+    const nextWatermark =
+      typeof payload.serverStateAt === 'number' &&
+      Number.isFinite(payload.serverStateAt) &&
+      payload.serverStateAt >= 0
+        ? Math.floor(payload.serverStateAt)
+        : null;
+    const prevRevision = normalizeMetaRevision(payload.previousServerRevision);
+    const nextRevision = normalizeMetaRevision(payload.serverRevision);
+    const observedPreRevision = prevRevision ?? nextRevision;
+    const incomingLineage = normalizeMetaString(payload.stateLineageId);
+    const hasPrevAnchorField = 'previousStateHistoryAnchor' in payload;
+    const hasNextAnchorField = 'stateHistoryAnchor' in payload;
+    const prevAnchor = normalizeMetaString(payload.previousStateHistoryAnchor);
+    const nextAnchor = normalizeMetaString(payload.stateHistoryAnchor);
+    const anchorPresent =
+      typeof payload.stateAnchorPresent === 'boolean'
+        ? payload.stateAnchorPresent
+        : null;
+    if (
+      prevWatermark === null &&
+      nextWatermark === null &&
+      observedPreRevision === null &&
+      incomingLineage === null &&
+      anchorPresent === null &&
+      !hasPrevAnchorField &&
+      !hasNextAnchorField
+    ) {
+      return Promise.resolve(false);
+    }
+
+    return new Promise((resolve) => {
+      let rollbackDetected = false;
+      const tx = database.transaction('meta', 'readwrite');
+      const metaStore = tx.objectStore('meta');
+      const scopeReq = /** @type {IDBRequest<OfflineMetaEntry | undefined>} */ (
+        metaStore.get('active-scope')
+      );
+      scopeReq.onsuccess = () => {
+        if (!isMetaScopeMatching(scopeReq.result, scope)) {
+          if (activeScope === scope) activeScope = null;
+          return;
+        }
+        const watermarkKey = `server-state-at:${scope}`;
+        const lineageKey = `server-state-lineage:${scope}`;
+        const revisionKey = `server-state-revision:${scope}`;
+        const anchorKey = `server-state-anchor:${scope}`;
+        const save404Key = `save-404-rollback:${scope}`;
+        const restoredAtKey = `rollback-restored-at:${scope}`;
+        const allMetaReq = /** @type {IDBRequest<OfflineMetaEntry[]>} */ (
+          metaStore.getAll()
+        );
+        allMetaReq.onsuccess = () => {
+          /** @type {Map<string, string | number | undefined>} */
+          const byKey = new Map();
+          for (const entry of allMetaReq.result || []) {
+            byKey.set(entry.key, entry.value);
+          }
+          const rawStoredWm = byKey.get(watermarkKey);
+          const storedWatermark =
+            typeof rawStoredWm === 'number' && Number.isFinite(rawStoredWm)
+              ? rawStoredWm
+              : null;
+          const storedLineage = normalizeMetaString(byKey.get(lineageKey));
+          const storedRevision = normalizeMetaRevision(byKey.get(revisionKey));
+          const storedAnchor = normalizeMetaString(byKey.get(anchorKey));
+
+          const observedPreWrite = prevWatermark ?? nextWatermark;
+          const watermarkRegressed =
+            observedPreWrite !== null &&
+            storedWatermark !== null &&
+            observedPreWrite < storedWatermark;
+          const lineageChanged =
+            storedLineage !== null &&
+            incomingLineage !== null &&
+            storedLineage !== incomingLineage &&
+            (storedWatermark !== null ||
+              storedRevision !== null ||
+              storedAnchor !== null);
+          const sameLineageRevisionRegressed =
+            observedPreRevision !== null &&
+            storedRevision !== null &&
+            observedPreRevision < storedRevision &&
+            (!storedLineage ||
+              !incomingLineage ||
+              storedLineage === incomingLineage);
+          const missingHistoryAnchor =
+            anchorPresent === false ||
+            (storedAnchor !== null &&
+              ((hasPrevAnchorField && prevAnchor === null) ||
+                (!hasPrevAnchorField &&
+                  hasNextAnchorField &&
+                  nextAnchor === null)));
+
+          rollbackDetected =
+            watermarkRegressed ||
+            lineageChanged ||
+            sameLineageRevisionRegressed ||
+            missingHistoryAnchor;
+          if (rollbackDetected) {
+            metaStore.put({ key: save404Key, value: 1 });
+            if (watermarkRegressed && observedPreWrite !== null) {
+              const existingRestored = byKey.get(restoredAtKey);
+              const nextRestored =
+                typeof existingRestored === 'number' &&
+                Number.isFinite(existingRestored) &&
+                existingRestored >= 0
+                  ? Math.min(existingRestored, observedPreWrite)
+                  : observedPreWrite;
+              metaStore.put({ key: restoredAtKey, value: nextRestored });
+            }
+          }
+          if (
+            nextWatermark !== null &&
+            (rollbackDetected ||
+              storedWatermark === null ||
+              nextWatermark > storedWatermark)
+          ) {
+            metaStore.put({ key: watermarkKey, value: nextWatermark });
+          }
+          if (incomingLineage !== null) {
+            metaStore.put({ key: lineageKey, value: incomingLineage });
+          }
+          if (
+            nextRevision !== null &&
+            (rollbackDetected ||
+              storedRevision === null ||
+              nextRevision > storedRevision)
+          ) {
+            metaStore.put({ key: revisionKey, value: nextRevision });
+          }
+          const canAdvanceAnchor =
+            rollbackDetected ||
+            storedAnchor === null ||
+            anchorPresent === true ||
+            prevAnchor === storedAnchor ||
+            nextAnchor === storedAnchor;
+          if (canAdvanceAnchor) {
+            if (nextAnchor !== null) {
+              metaStore.put({ key: anchorKey, value: nextAnchor });
+            } else if (
+              rollbackDetected &&
+              hasNextAnchorField &&
+              storedAnchor !== null
+            ) {
+              metaStore.put({ key: anchorKey, value: '' });
+            }
+          }
+        };
+      };
+      tx.oncomplete = () => resolve(rollbackDetected);
+      tx.onerror = () => resolve(false);
+    });
+  }
+
+  /**
+   * @param {IDBDatabase} database
+   * @param {string} scope
+   * @returns {Promise<boolean>}
+   */
+  async function reconcileRollbackSavesDirectly(database, scope) {
+    if (
+      !database.objectStoreNames.contains('meta') ||
+      !database.objectStoreNames.contains('articles') ||
+      !database.objectStoreNames.contains('outbox')
+    ) {
+      return false;
+    }
+    /** @type {string | null} */
+    const storedAnchor = await new Promise((resolve) => {
+      const tx = database.transaction('meta', 'readonly');
+      const req = /** @type {IDBRequest<OfflineMetaEntry | undefined>} */ (
+        tx.objectStore('meta').get(`server-state-anchor:${scope}`)
+      );
+      tx.oncomplete = () =>
+        resolve(normalizeMetaString(req.result && req.result.value));
+      tx.onerror = () => resolve(null);
+    });
+
+    /** @type {Response} */
+    let response;
+    try {
+      response = await fetch('/api/offline/articles', {
+        credentials: 'include',
+        cache: 'no-store',
+        ...(storedAnchor
+          ? { headers: { 'X-Offline-State-Anchor': storedAnchor } }
+          : {}),
+        ...(typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal
+          ? { signal: AbortSignal.timeout(15_000) }
+          : {}),
+      });
+    } catch {
+      return false;
+    }
+    if (!response.ok) return false;
+    /** @type {unknown} */
+    let rawPayload;
+    try {
+      rawPayload = await response.json();
+    } catch {
+      return false;
+    }
+    if (
+      !rawPayload ||
+      typeof rawPayload !== 'object' ||
+      Array.isArray(rawPayload)
+    ) {
+      return false;
+    }
+    const snapshot = /** @type {Record<string, unknown>} */ (rawPayload);
+    if (
+      snapshot.offlineFallback === true ||
+      snapshot.sessionId === 'offline' ||
+      !Array.isArray(snapshot.savedArticles)
+    ) {
+      return false;
+    }
+
+    /** @type {Set<string>} */
+    const serverSavedIds = new Set();
+    for (const item of snapshot.savedArticles) {
+      if (item && typeof item === 'object' && 'id' in item) {
+        const id = /** @type {{ id?: unknown }} */ (item).id;
+        if (typeof id === 'string' && id) serverSavedIds.add(id);
+      }
+    }
+    if (Array.isArray(snapshot.savedArticleIds)) {
+      for (const id of snapshot.savedArticleIds) {
+        if (typeof id === 'string' && id) serverSavedIds.add(id);
+      }
+    }
+    const incomingWatermark =
+      typeof snapshot.serverStateAt === 'number' &&
+      Number.isFinite(snapshot.serverStateAt) &&
+      snapshot.serverStateAt >= 0
+        ? Math.floor(snapshot.serverStateAt)
+        : null;
+    const incomingRevision = normalizeMetaRevision(snapshot.serverRevision);
+    const incomingLineage = normalizeMetaString(snapshot.stateLineageId);
+    const hasIncomingAnchorField = 'stateHistoryAnchor' in snapshot;
+    const incomingAnchor = normalizeMetaString(snapshot.stateHistoryAnchor);
+
+    return new Promise((resolve) => {
+      let queuedAny = false;
+      const tx = database.transaction(
+        ['meta', 'articles', 'outbox'],
+        'readwrite',
+      );
+      const metaStore = tx.objectStore('meta');
+      const articleStore = tx.objectStore('articles');
+      const outboxStore = tx.objectStore('outbox');
+      const scopeReq = /** @type {IDBRequest<OfflineMetaEntry | undefined>} */ (
+        metaStore.get('active-scope')
+      );
+      scopeReq.onsuccess = () => {
+        if (!isMetaScopeMatching(scopeReq.result, scope)) {
+          if (activeScope === scope) activeScope = null;
+          return;
+        }
+        const metaReq = /** @type {IDBRequest<OfflineMetaEntry[]>} */ (
+          metaStore.getAll()
+        );
+        const artReq = /** @type {IDBRequest<CachedArticle[]>} */ (
+          articleStore.getAll()
+        );
+        const outboxReq = /** @type {IDBRequest<OfflineMutation[]>} */ (
+          outboxStore.getAll()
+        );
+        outboxReq.onsuccess = () => {
+          /** @type {Map<string, string | number | undefined>} */
+          const byKey = new Map();
+          for (const entry of metaReq.result || []) {
+            byKey.set(entry.key, entry.value);
+          }
+          const rawPrevWm = byKey.get(`server-state-at:${scope}`);
+          const prevWatermark =
+            typeof rawPrevWm === 'number' && Number.isFinite(rawPrevWm)
+              ? rawPrevWm
+              : null;
+          const rawLatched = byKey.get(`rollback-restored-at:${scope}`);
+          const latchedRestoredAt =
+            typeof rawLatched === 'number' &&
+            Number.isFinite(rawLatched) &&
+            rawLatched >= 0
+              ? Math.floor(rawLatched)
+              : null;
+          const regressed =
+            incomingWatermark !== null &&
+            prevWatermark !== null &&
+            incomingWatermark < prevWatermark;
+          const candidateIncomingRestored =
+            regressed && incomingWatermark !== null ? incomingWatermark : null;
+          const restoredWatermark =
+            latchedRestoredAt !== null
+              ? candidateIncomingRestored !== null
+                ? Math.min(latchedRestoredAt, candidateIncomingRestored)
+                : latchedRestoredAt
+              : candidateIncomingRestored;
+
+          const scopedOutbox = (outboxReq.result || [])
+            .filter((item) => item.scope === scope)
+            .sort(compareMutations);
+          /** @type {Set<string>} */
+          const pendingSaveIds = new Set();
+          /** @type {Set<string>} */
+          const failedSaveIds = new Set();
+          /** @type {Map<string, OfflineMutation[]>} */
+          const activeByArticleId = new Map();
+          for (const item of scopedOutbox) {
+            if (item.type === 'save') {
+              if (item.state === 'pending' || item.state === 'processing') {
+                pendingSaveIds.add(item.articleId);
+              } else if (
+                item.state === 'blocked' &&
+                item.blockedStatus === 401
+              ) {
+                pendingSaveIds.add(item.articleId);
+              } else {
+                failedSaveIds.add(item.articleId);
+              }
+            }
+            if (
+              item.state === 'pending' ||
+              item.state === 'processing' ||
+              (item.state === 'blocked' && item.blockedStatus === 401)
+            ) {
+              const list = activeByArticleId.get(item.articleId) || [];
+              list.push(item);
+              activeByArticleId.set(item.articleId, list);
+            }
+          }
+
+          const scopedArticles = (artReq.result || []).filter(
+            (item) => item.scope === scope,
+          );
+          /** @type {CachedArticle[]} */
+          const candidates = [];
+          for (const article of scopedArticles) {
+            const clone = { ...article };
+            for (const mut of activeByArticleId.get(article.id) || []) {
+              applyActionToRecord(clone, mut.type);
+            }
+            if (clone.saved !== true) continue;
+            if (serverSavedIds.has(article.id)) continue;
+            if (
+              pendingSaveIds.has(article.id) ||
+              failedSaveIds.has(article.id)
+            ) {
+              if (!article.local_only) {
+                articleStore.put({ ...article, local_only: true });
+              }
+              continue;
+            }
+            const isPostBackup =
+              restoredWatermark === null
+                ? true
+                : typeof article.saved_at === 'number' &&
+                    Number.isFinite(article.saved_at)
+                  ? article.saved_at > restoredWatermark
+                  : typeof article.syncedServerStateAt === 'number' &&
+                      Number.isFinite(article.syncedServerStateAt)
+                    ? article.syncedServerStateAt > restoredWatermark
+                    : prevWatermark !== null
+                      ? prevWatermark > restoredWatermark
+                      : true;
+            if (isPostBackup) {
+              candidates.push(article);
+            }
+          }
+
+          candidates.sort(
+            (a, b) =>
+              (b.saved_at || b.published_at || b.fetched_at || 0) -
+                (a.saved_at || a.published_at || a.fetched_at || 0) ||
+              String(b.id).localeCompare(String(a.id)),
+          );
+          const budget = Math.max(0, 100 - pendingSaveIds.size);
+          let nextSeq = Math.max(
+            Number(byKey.get(`outbox-sequence:${scope}`) || 0),
+            0,
+            ...scopedOutbox.map((item) => Number(item.sequence) || 0),
+          );
+          const now = Date.now();
+          for (const article of candidates.slice(0, budget)) {
+            nextSeq += 1;
+            queuedAny = true;
+            /** @type {OfflineMutation} */
+            const saveMut = {
+              id: createId('offline-mutation'),
+              idempotencyKey: createId('offline-idempotency'),
+              scope,
+              articleId: article.id,
+              type: 'save',
+              dedupeKey: `${article.id}:save`,
+              sequence: nextSeq,
+              queuedAt: now,
+              attempts: 0,
+              nextAttemptAt: now,
+              state: 'pending',
+            };
+            outboxStore.put(saveMut);
+            articleStore.put({
+              ...article,
+              saved: true,
+              local_only: true,
+              updatedAt: now,
+            });
+          }
+          if (queuedAny) {
+            metaStore.put({ key: `outbox-sequence:${scope}`, value: nextSeq });
+          }
+          metaStore.put({ key: `save-404-rollback:${scope}`, value: 0 });
+          if (latchedRestoredAt !== null) {
+            metaStore.put({ key: `rollback-restored-at:${scope}`, value: -1 });
+          }
+          if (incomingWatermark !== null) {
+            metaStore.put({
+              key: `server-state-at:${scope}`,
+              value: incomingWatermark,
+            });
+          }
+          if (incomingLineage !== null) {
+            metaStore.put({
+              key: `server-state-lineage:${scope}`,
+              value: incomingLineage,
+            });
+          }
+          if (incomingRevision !== null) {
+            metaStore.put({
+              key: `server-state-revision:${scope}`,
+              value: incomingRevision,
+            });
+          }
+          if (incomingAnchor !== null) {
+            metaStore.put({
+              key: `server-state-anchor:${scope}`,
+              value: incomingAnchor,
+            });
+          } else if (hasIncomingAnchorField) {
+            metaStore.put({
+              key: `server-state-anchor:${scope}`,
+              value: '',
+            });
+          }
+        };
+      };
+      tx.oncomplete = () => resolve(queuedAny);
+      tx.onerror = () => resolve(false);
+    });
   }
 
   /**
@@ -467,6 +1042,7 @@
       let blocked = 0;
       let conflicts = 0;
       let newlyRetainedSaves = 0;
+      let watermarkRollbackDetected = false;
       /** @type {Set<string>} */
       const attempted404SaveIds = new Set();
       /** @type {string | null} */
@@ -477,7 +1053,7 @@
       while (true) {
         const now = Date.now();
         const batchState =
-          /** @type {{ validScope: boolean, items: OfflineMutation[] }} */ (
+          /** @type {{ validScope: boolean, storedAnchor: string | null, items: OfflineMutation[] }} */ (
             await new Promise((resolve) => {
               const hasMeta = database.objectStoreNames.contains('meta');
               const tx = database.transaction(
@@ -489,17 +1065,31 @@
                     tx.objectStore('meta').get('active-scope')
                   )
                 : null;
+              const anchorReq = hasMeta
+                ? /** @type {IDBRequest<OfflineMetaEntry | undefined>} */ (
+                    tx.objectStore('meta').get(`server-state-anchor:${scope}`)
+                  )
+                : null;
               const req = /** @type {IDBRequest<OfflineMutation[]>} */ (
                 tx.objectStore('outbox').getAll()
               );
               tx.oncomplete = () => {
                 if (scopeReq && !isMetaScopeMatching(scopeReq.result, scope)) {
                   if (activeScope === scope) activeScope = null;
-                  resolve({ validScope: false, items: [] });
+                  resolve({
+                    validScope: false,
+                    storedAnchor: null,
+                    items: [],
+                  });
                   return;
                 }
                 resolve({
                   validScope: true,
+                  storedAnchor: anchorReq
+                    ? normalizeMetaString(
+                        anchorReq.result && anchorReq.result.value,
+                      )
+                    : null,
                   items: (req.result || [])
                     .filter((item) => item.scope === scope)
                     .map((item) =>
@@ -516,7 +1106,8 @@
                     .sort(compareMutations),
                 });
               };
-              tx.onerror = () => resolve({ validScope: false, items: [] });
+              tx.onerror = () =>
+                resolve({ validScope: false, storedAnchor: null, items: [] });
             })
           );
         if (!batchState.validScope) {
@@ -569,6 +1160,7 @@
         let batchSynced = 0;
         let stopped = haltedBeforeReady;
 
+        let currentStoredAnchor = batchState.storedAnchor;
         for (const mutation of ready) {
           /** @type {number} */
           let statusCode;
@@ -576,11 +1168,45 @@
           let ok;
           let errorText = '';
           try {
-            const response = await postInteractionWithCsrf(mutation);
+            const response = await postInteractionWithCsrf(
+              mutation,
+              currentStoredAnchor,
+            );
             ok = response.ok;
             statusCode = response.status;
-            if (!ok) {
-              errorText = await response.text().catch(() => '');
+            const rawBodyText = await response.text().catch(() => '');
+            if (rawBodyText) {
+              try {
+                const parsed = /** @type {Record<string, unknown>} */ (
+                  JSON.parse(rawBodyText)
+                );
+                if (parsed && typeof parsed === 'object') {
+                  const detected = await recordDirectMutationWatermark(
+                    database,
+                    scope,
+                    parsed,
+                  );
+                  if (detected) {
+                    watermarkRollbackDetected = true;
+                  }
+                  const updatedAnchor = normalizeMetaString(
+                    parsed.stateHistoryAnchor,
+                  );
+                  if (updatedAnchor) {
+                    currentStoredAnchor = updatedAnchor;
+                  }
+                  if (!ok && typeof parsed.error === 'string') {
+                    errorText = parsed.error;
+                  }
+                }
+              } catch {
+                if (!ok) {
+                  errorText = rawBodyText;
+                }
+              }
+            }
+            if (!ok && !errorText) {
+              errorText = rawBodyText;
             }
           } catch (err) {
             ok = false;
@@ -749,6 +1375,9 @@
       const activePending = remaining.filter(
         (item) => item.state === 'pending' && item.blockedStatus !== 404,
       );
+      const needsSignIn = remaining.some(
+        (item) => item.state === 'blocked' && item.blockedStatus === 401,
+      );
       const hasAuthBlock = remaining.some(
         (item) =>
           item.state === 'blocked' &&
@@ -772,7 +1401,10 @@
 
       return {
         state,
-        ...(newlyRetainedSaves > 0 ? { rollbackDetected: true } : {}),
+        needsSignIn,
+        ...(newlyRetainedSaves > 0 || watermarkRollbackDetected
+          ? { rollbackDetected: true }
+          : {}),
         synced,
         retried,
         blocked,
@@ -790,6 +1422,30 @@
   }
 
   /**
+   * @param {IDBDatabase} database
+   * @param {string} scope
+   * @returns {Promise<OfflineReplayResult>}
+   */
+  async function replayOutboxDirectlyWithRollbackRecovery(database, scope) {
+    let result = await replayOutboxDirectly(database, scope);
+    if (result.rollbackDetected && result.state !== 'blocked') {
+      const queuedRecoverySaves = await reconcileRollbackSavesDirectly(
+        database,
+        scope,
+      );
+      if (queuedRecoverySaves) {
+        const followUp = await replayOutboxDirectly(database, scope);
+        result = {
+          ...followUp,
+          rollbackDetected: true,
+          synced: result.synced + followUp.synced,
+        };
+      }
+    }
+    return result;
+  }
+
+  /**
    * @param {Partial<OfflineReplayResult> | null | undefined} result
    */
   function applyReplayResultStatus(result) {
@@ -799,6 +1455,22 @@
       result.state === 'blocked' || (result.blocked || 0) > 0,
     );
     clearRetryTimer();
+    if (result.needsSignIn) {
+      if (status) {
+        const returnTarget = `${window.location.pathname || '/'}${window.location.search || ''}${window.location.hash || ''}`;
+        const loginLink = document.createElement('a');
+        loginLink.href = buildLoginHref(returnTarget);
+        loginLink.textContent = 'Sign in';
+        status.replaceChildren(
+          document.createTextNode(
+            'Session expired — queued actions need sign-in to sync. ',
+          ),
+          loginLink,
+          document.createTextNode(' when online to continue.'),
+        );
+      }
+      return;
+    }
     if (
       result.state === 'blocked' ||
       (result.blocked || 0) > 0 ||
@@ -883,7 +1555,10 @@
     }
     const delegatedToWorker = await requestOfflineSync(scope);
     if (!delegatedToWorker && pendingCount > 0) {
-      const result = await replayOutboxDirectly(database, scope);
+      const result = await replayOutboxDirectlyWithRollbackRecovery(
+        database,
+        scope,
+      );
       applyReplayResultStatus(result);
     }
   }
@@ -946,9 +1621,10 @@
         activeDatabase &&
         activeScope
       ) {
-        void replayOutboxDirectly(activeDatabase, activeScope).then(
-          applyReplayResultStatus,
-        );
+        void replayOutboxDirectlyWithRollbackRecovery(
+          activeDatabase,
+          activeScope,
+        ).then(applyReplayResultStatus);
       }
     });
   }
@@ -1007,6 +1683,58 @@
   }
 
   /**
+   * @param {unknown} raw
+   * @returns {SearchFeedMetadata[]}
+   */
+  function parseStoredFeedMetadata(raw) {
+    /** @type {unknown} */
+    let parsed = raw;
+    if (typeof raw === 'string') {
+      if (!raw.trim()) return [];
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        return [];
+      }
+    }
+    const rawItems = Array.isArray(parsed)
+      ? parsed
+      : parsed &&
+          typeof parsed === 'object' &&
+          Array.isArray(/** @type {{ feeds?: unknown }} */ (parsed).feeds)
+        ? /** @type {unknown[]} */ (
+            /** @type {{ feeds: unknown[] }} */ (parsed).feeds
+          )
+        : [];
+    if (rawItems.length === 0) return [];
+    /** @type {SearchFeedMetadata[]} */
+    const feeds = [];
+    for (const item of rawItems) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const rec = /** @type {Record<string, unknown>} */ (item);
+      const id = typeof rec.id === 'string' ? rec.id.trim() : '';
+      if (!id) continue;
+      feeds.push({
+        id,
+        title: typeof rec.title === 'string' ? rec.title : null,
+        category: typeof rec.category === 'string' ? rec.category : null,
+        url: typeof rec.url === 'string' ? rec.url : null,
+        site_url:
+          typeof rec.site_url === 'string'
+            ? rec.site_url
+            : typeof rec.siteUrl === 'string'
+              ? rec.siteUrl
+              : null,
+        enabled:
+          typeof rec.enabled === 'boolean' || typeof rec.enabled === 'number'
+            ? rec.enabled
+            : null,
+      });
+    }
+    return feeds;
+  }
+
+  /**
    * @param {IDBDatabase} database
    * @returns {Promise<OfflineLibraryData>}
    */
@@ -1016,32 +1744,126 @@
         !database.objectStoreNames.contains('meta') ||
         !database.objectStoreNames.contains('articles')
       ) {
-        resolve({ database, scope: null, articles: [], digests: [] });
+        resolve({
+          database,
+          scope: null,
+          hideOnOpen: false,
+          articles: [],
+          digests: [],
+          outbox: [],
+          feeds: [],
+          defaultSort: 'ranked',
+          defaultFeedFilter: 'all',
+        });
         return;
       }
-      const transaction = database.transaction(
-        ['meta', 'articles', 'digests'],
-        'readonly',
-      );
+      const hasOutbox = database.objectStoreNames.contains('outbox');
+      const storeNames = ['meta', 'articles', 'digests'];
+      if (hasOutbox) storeNames.push('outbox');
+      const transaction = database.transaction(storeNames, 'readonly');
+      const metaStore = transaction.objectStore('meta');
       const scopeRequest =
         /** @type {IDBRequest<OfflineMetaEntry | undefined>} */ (
-          transaction.objectStore('meta').get('active-scope')
+          metaStore.get('active-scope')
         );
+      const allMetaRequest =
+        typeof metaStore.getAll === 'function'
+          ? /** @type {IDBRequest<OfflineMetaEntry[]>} */ (metaStore.getAll())
+          : null;
       const articleRequest = /** @type {IDBRequest<CachedArticle[]>} */ (
         transaction.objectStore('articles').getAll()
       );
       const digestRequest = /** @type {IDBRequest<CachedDigest[]>} */ (
         transaction.objectStore('digests').getAll()
       );
+      const outboxRequest = hasOutbox
+        ? /** @type {IDBRequest<OfflineMutation[]>} */ (
+            transaction.objectStore('outbox').getAll()
+          )
+        : null;
       transaction.oncomplete = () => {
         const rawScope = scopeRequest.result && scopeRequest.result.value;
         const trimmedScope =
           typeof rawScope === 'string' ? rawScope.trim() : '';
+        /** @type {SearchFeedMetadata[]} */
+        let feeds = [];
+        /** @type {'ranked' | 'newest' | 'oldest'} */
+        let defaultSort = 'ranked';
+        /** @type {'all' | 'unread'} */
+        let defaultFeedFilter = 'all';
+        if (
+          trimmedScope &&
+          allMetaRequest &&
+          Array.isArray(allMetaRequest.result)
+        ) {
+          const metaMap = new Map(
+            allMetaRequest.result
+              .filter((entry) => entry && typeof entry.key === 'string')
+              .map((entry) => [entry.key, entry.value]),
+          );
+          const storedSort = metaMap.get(
+            'default-article-sort:' + trimmedScope,
+          );
+          const storedFilter = metaMap.get(
+            'default-feed-filter:' + trimmedScope,
+          );
+          const rawSummary = metaMap.get('layout-feed-summary:' + trimmedScope);
+          /** @type {{ globalSettings?: { defaultArticleSort?: string, defaultFeedFilter?: string } } | null} */
+          let parsedSummary = null;
+          if (typeof rawSummary === 'string' && rawSummary) {
+            try {
+              parsedSummary = JSON.parse(rawSummary);
+            } catch {
+              parsedSummary = null;
+            }
+          }
+          const candidateSort =
+            storedSort !== undefined
+              ? storedSort
+              : parsedSummary?.globalSettings?.defaultArticleSort;
+          if (
+            candidateSort === 'newest' ||
+            candidateSort === 'oldest' ||
+            candidateSort === 'ranked'
+          ) {
+            defaultSort = candidateSort;
+          } else if (candidateSort === 'latest') {
+            defaultSort = 'newest';
+          }
+          const candidateFilter =
+            storedFilter !== undefined
+              ? storedFilter
+              : parsedSummary?.globalSettings?.defaultFeedFilter;
+          if (candidateFilter === 'unread' || candidateFilter === 'all') {
+            defaultFeedFilter = candidateFilter;
+          }
+          const feedMetaValue = metaMap.get(
+            'layout-feed-summary:' + trimmedScope,
+          );
+          if (feedMetaValue !== undefined) {
+            feeds = parseStoredFeedMetadata(feedMetaValue);
+          }
+        }
+        const hideEntry =
+          trimmedScope && allMetaRequest && Array.isArray(allMetaRequest.result)
+            ? allMetaRequest.result.find(
+                (entry) =>
+                  entry && entry.key === `hide-on-open:${trimmedScope}`,
+              )
+            : undefined;
+        const rawHide = hideEntry && hideEntry.value;
+        const hideOnOpen =
+          rawHide === 1 || rawHide === '1' || rawHide === 'true';
         resolve({
           database,
           scope: trimmedScope || null,
+          hideOnOpen,
           articles: articleRequest.result || [],
           digests: digestRequest.result || [],
+          outbox: outboxRequest ? outboxRequest.result || [] : [],
+          feeds,
+          defaultSort,
+          defaultFeedFilter,
         });
       };
       transaction.onerror = () => reject(transaction.error);
@@ -2097,9 +2919,10 @@
         if (queued && !hasAuthBlock) {
           void requestOfflineSync(scope).then((delegated) => {
             if (!delegated && navigator.onLine !== false) {
-              return replayOutboxDirectly(database, scope).then(
-                applyReplayResultStatus,
-              );
+              return replayOutboxDirectlyWithRollbackRecovery(
+                database,
+                scope,
+              ).then(applyReplayResultStatus);
             }
             return undefined;
           });
@@ -2108,6 +2931,62 @@
       };
       tx.onerror = () => reject(tx.error);
     });
+  }
+
+  /**
+   * @param {unknown} value
+   * @returns {value is OfflineHideReason}
+   */
+  function isValidOfflineHideReason(value) {
+    return (
+      value === 'preference_model' ||
+      value === 'manual_hide' ||
+      value === 'rejected' ||
+      value === 'hide_on_open'
+    );
+  }
+
+  /**
+   * @param {{
+   *   hide_reason?: OfflineHideReason | string | null,
+   *   hide_on_open?: boolean | number | null,
+   *   thumbs_down?: boolean | number | null,
+   *   rejected?: boolean | number | null,
+   *   hidden?: boolean | number | null
+   * }} article
+   * @returns {OfflineHideReason | null}
+   */
+  function resolveOfflineHideReason(article) {
+    if (!article.hidden && !article.thumbs_down && !article.rejected) {
+      return null;
+    }
+    if (article.thumbs_down || article.rejected) {
+      return 'rejected';
+    }
+    if (isValidOfflineHideReason(article.hide_reason)) {
+      return article.hide_reason;
+    }
+    if (article.hide_on_open) {
+      return 'hide_on_open';
+    }
+    return 'manual_hide';
+  }
+
+  /**
+   * @param {string} targetPathAndSearch
+   */
+  function replaceOfflineUrl(targetPathAndSearch) {
+    const current = `${location.pathname}${location.search}`;
+    if (targetPathAndSearch === current) return;
+    const activeHistory =
+      window.history || (typeof history !== 'undefined' ? history : null);
+    if (activeHistory && typeof activeHistory.replaceState === 'function') {
+      try {
+        activeHistory.replaceState(null, '', targetPathAndSearch);
+      } catch {
+        // Ignore SecurityError in synthetic or sandboxed environments.
+      }
+    }
   }
 
   /**
@@ -2159,13 +3038,10 @@
     const hideBtn = document.createElement('button');
     hideBtn.type = 'button';
     hideBtn.setAttribute('data-action', 'hide');
-    const canRestore = Boolean(
-      article.thumbs_down ||
-      article.rejected ||
-      (article.hidden &&
-        (path === '/recovery' ||
-          (!article.hide_on_open && article.hide_reason !== 'hide_on_open'))),
-    );
+    const hideReason = resolveOfflineHideReason(article);
+    const canRestore =
+      hideReason !== null &&
+      (path === '/recovery' || hideReason !== 'hide_on_open');
     hideBtn.textContent = canRestore ? 'Restore' : 'Hide';
     hideBtn.addEventListener('click', () => {
       const nextType = canRestore ? 'restore' : 'hide';
@@ -2182,11 +3058,22 @@
     return bar;
   }
 
-  const path = window.location.pathname;
+  let path = window.location.pathname;
+  const isLoginPath = path === '/login' || path.startsWith('/login/');
   const results = document.getElementById('results');
   const searchLabel = document.getElementById('search-label');
   const queryElement = document.getElementById('query');
   const query = queryElement instanceof HTMLInputElement ? queryElement : null;
+  const recoveryControls = document.getElementById('recovery-controls');
+  const recoveryQueryEl = document.getElementById('recovery-query');
+  const recoveryQuery =
+    recoveryQueryEl instanceof HTMLInputElement ? recoveryQueryEl : null;
+  const recoveryFeedEl = document.getElementById('recovery-feed');
+  const recoveryFeed =
+    recoveryFeedEl && recoveryFeedEl.tagName === 'SELECT'
+      ? /** @type {HTMLSelectElement} */ (recoveryFeedEl)
+      : null;
+  const recoveryReasons = document.getElementById('recovery-reasons');
   /** @type {Record<string, string | undefined>} */
   const titles = {
     '/inbox': 'Offline inbox',
@@ -2197,9 +3084,68 @@
     '/recovery': 'Offline recovery',
   };
   if (heading) {
-    heading.textContent = path.startsWith('/articles/')
-      ? 'Offline article'
-      : titles[path] || 'Offline library';
+    heading.textContent = isLoginPath
+      ? 'Sign in unavailable offline'
+      : path.startsWith('/articles/')
+        ? 'Offline article'
+        : titles[path] || 'Offline library';
+  }
+
+  function renderOfflineLoginNotice() {
+    if (searchLabel) {
+      searchLabel.hidden = true;
+    }
+    const returnHref = safeReturnTo(
+      new URLSearchParams(window.location.search).get('returnTo'),
+    );
+    if (status) {
+      status.textContent =
+        'Sign-in needs network access. Reconnect to sign in, or return to your cached views.';
+    }
+    if (!results) return;
+    results.replaceChildren();
+
+    const card = document.createElement('section');
+    card.setAttribute('data-offline-login-notice', '');
+    card.className = 'card';
+
+    const title = document.createElement('h2');
+    title.textContent = 'Sign-in needs network access';
+
+    const message = document.createElement('p');
+    message.textContent =
+      'You are currently offline, so password verification and session sign-in cannot reach your server. Reconnect and reload to sign in, or browse your cached views below.';
+
+    const actions = document.createElement('p');
+    const backLink = document.createElement('a');
+    backLink.href = returnHref;
+    backLink.textContent =
+      returnHref === '/'
+        ? 'Return to cached stream'
+        : `Return to cached view (${returnHref})`;
+    actions.append(backLink);
+
+    const cachedNav = document.createElement('p');
+    /** @type {Array<[string, string]>} */
+    const cachedViews = [
+      ['/', 'Stream'],
+      ['/inbox', 'Inbox'],
+      ['/saved', 'Saved'],
+      ['/digest', 'Briefing'],
+      ['/history', 'History'],
+    ];
+    cachedViews.forEach(([href, label], index) => {
+      if (index > 0) {
+        cachedNav.append(document.createTextNode(' · '));
+      }
+      const viewLink = document.createElement('a');
+      viewLink.href = href;
+      viewLink.textContent = label;
+      cachedNav.append(viewLink);
+    });
+
+    card.append(title, message, actions, cachedNav);
+    results.append(card);
   }
   for (const link of document.querySelectorAll('nav a')) {
     if (
@@ -2439,13 +3385,1093 @@
     return true;
   }
 
+  const OFFLINE_SPEECH_RATE_KEY = 'feed-me-maybe:speech-rate';
+  const OFFLINE_SPEECH_VOICE_KEY = 'feed-me-maybe:speech-voice';
+  const OFFLINE_SPEECH_AUTO_ADVANCE_KEY = 'feed-me-maybe:speech-auto-advance';
+  const OFFLINE_READER_QUEUE_KEY = 'feed-me-maybe:reader-queue';
+  const OFFLINE_MIN_SPEECH_RATE = 0.75;
+  const OFFLINE_MAX_SPEECH_RATE = 2;
+  const OFFLINE_SPEECH_RATE_STEP = 0.25;
+  const OFFLINE_DEFAULT_SPEECH_RATE = 1;
+  const OFFLINE_MAX_SPEECH_CHUNK_LENGTH = 1800;
+
+  const OFFLINE_SPEECH_SKIPPED_TAGS = new Set([
+    'audio',
+    'button',
+    'canvas',
+    'embed',
+    'hr',
+    'iframe',
+    'img',
+    'input',
+    'math',
+    'noscript',
+    'object',
+    'picture',
+    'pre',
+    'script',
+    'select',
+    'source',
+    'style',
+    'svg',
+    'table',
+    'template',
+    'textarea',
+    'video',
+  ]);
+
+  const OFFLINE_SPEECH_BLOCK_TAGS = new Set([
+    'article',
+    'aside',
+    'blockquote',
+    'dd',
+    'details',
+    'div',
+    'dl',
+    'dt',
+    'figcaption',
+    'figure',
+    'footer',
+    'h1',
+    'h2',
+    'h3',
+    'h4',
+    'h5',
+    'h6',
+    'header',
+    'li',
+    'main',
+    'nav',
+    'ol',
+    'p',
+    'section',
+    'summary',
+    'ul',
+  ]);
+
+  /**
+   * @typedef {{
+   *   index: number,
+   *   text: string,
+   *   element: HTMLElement | null,
+   *   isTitle: boolean
+   * }} OfflineSpeechBlock
+   */
+
+  /**
+   * @typedef {{
+   *   id: string,
+   *   level: number,
+   *   text: string
+   * }} OfflineOutlineHeading
+   */
+
+  /** @type {(() => void) | null} */
+  let activeOfflineReaderCleanup = null;
+
+  function cleanupOfflineReaderController() {
+    if (activeOfflineReaderCleanup) {
+      const fn = activeOfflineReaderCleanup;
+      activeOfflineReaderCleanup = null;
+      fn();
+    }
+  }
+
+  window.addEventListener('pagehide', () => {
+    cleanupOfflineReaderController();
+  });
+
+  /**
+   * @returns {Storage | null}
+   */
+  function getOfflineLocalStorage() {
+    try {
+      if (
+        typeof window !== 'undefined' &&
+        'localStorage' in window &&
+        window.localStorage
+      ) {
+        return window.localStorage;
+      }
+      return 'localStorage' in globalThis && globalThis.localStorage
+        ? globalThis.localStorage
+        : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * @returns {Storage | null}
+   */
+  function getOfflineSessionStorage() {
+    try {
+      if (
+        typeof window !== 'undefined' &&
+        'sessionStorage' in window &&
+        window.sessionStorage
+      ) {
+        return window.sessionStorage;
+      }
+      return 'sessionStorage' in globalThis && globalThis.sessionStorage
+        ? globalThis.sessionStorage
+        : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * @param {number} value
+   * @returns {number}
+   */
+  function clampOfflineSpeechRate(value) {
+    if (!Number.isFinite(value) || value <= 0) {
+      return OFFLINE_DEFAULT_SPEECH_RATE;
+    }
+    const clamped = Math.max(
+      OFFLINE_MIN_SPEECH_RATE,
+      Math.min(OFFLINE_MAX_SPEECH_RATE, value),
+    );
+    return Number(clamped.toFixed(2));
+  }
+
+  /**
+   * @param {number} rate
+   * @returns {string}
+   */
+  function formatOfflineSpeechRate(rate) {
+    const normalized = clampOfflineSpeechRate(rate);
+    return `${Number(normalized.toFixed(2))}x`;
+  }
+
+  /**
+   * @returns {number}
+   */
+  function readOfflineSpeechRate() {
+    const store = getOfflineLocalStorage();
+    if (!store) return OFFLINE_DEFAULT_SPEECH_RATE;
+    try {
+      const raw = store.getItem(OFFLINE_SPEECH_RATE_KEY);
+      if (!raw || !raw.trim()) return OFFLINE_DEFAULT_SPEECH_RATE;
+      const parsed = Number(raw);
+      return clampOfflineSpeechRate(parsed);
+    } catch {
+      return OFFLINE_DEFAULT_SPEECH_RATE;
+    }
+  }
+
+  /**
+   * @param {number} rate
+   */
+  function writeOfflineSpeechRate(rate) {
+    const store = getOfflineLocalStorage();
+    if (!store) return;
+    try {
+      store.setItem(
+        OFFLINE_SPEECH_RATE_KEY,
+        String(clampOfflineSpeechRate(rate)),
+      );
+    } catch {
+      // Ignore storage quota or privacy errors.
+    }
+  }
+
+  /**
+   * @returns {string}
+   */
+  function readOfflineSpeechVoice() {
+    const store = getOfflineLocalStorage();
+    if (!store) return '';
+    try {
+      const raw = store.getItem(OFFLINE_SPEECH_VOICE_KEY);
+      if (!raw) return '';
+      const trimmed = raw.trim();
+      return trimmed.length <= 512 ? trimmed : '';
+    } catch {
+      return '';
+    }
+  }
+
+  /**
+   * @param {string} voiceURI
+   */
+  function writeOfflineSpeechVoice(voiceURI) {
+    const store = getOfflineLocalStorage();
+    if (!store) return;
+    try {
+      const trimmed = voiceURI.trim();
+      if (!trimmed) {
+        store.removeItem(OFFLINE_SPEECH_VOICE_KEY);
+      } else if (trimmed.length <= 512) {
+        store.setItem(OFFLINE_SPEECH_VOICE_KEY, trimmed);
+      }
+    } catch {
+      // Ignore storage quota or privacy errors.
+    }
+  }
+
+  /**
+   * @returns {boolean}
+   */
+  function readOfflineSpeechAutoAdvance() {
+    const store = getOfflineLocalStorage();
+    if (!store) return false;
+    try {
+      const raw = store.getItem(OFFLINE_SPEECH_AUTO_ADVANCE_KEY);
+      if (!raw) return false;
+      const normalized = raw.trim().toLowerCase();
+      return normalized === 'true' || normalized === '1';
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * @param {boolean} enabled
+   */
+  function writeOfflineSpeechAutoAdvance(enabled) {
+    const store = getOfflineLocalStorage();
+    if (!store) return;
+    try {
+      store.setItem(
+        OFFLINE_SPEECH_AUTO_ADVANCE_KEY,
+        enabled ? 'true' : 'false',
+      );
+    } catch {
+      // Ignore storage quota or privacy errors.
+    }
+  }
+
+  /**
+   * @returns {string[]}
+   */
+  function readOfflineQueueIds() {
+    const store = getOfflineSessionStorage();
+    if (!store) return [];
+    try {
+      const raw = store.getItem(OFFLINE_READER_QUEUE_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.ids)) {
+        return [];
+      }
+      return parsed.ids.filter(
+        /** @param {unknown} item @returns {item is string} */ (item) =>
+          typeof item === 'string' && item.length > 0,
+      );
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * @returns {(new (text?: string) => SpeechSynthesisUtterance) | null}
+   */
+  function getOfflineUtteranceConstructor() {
+    if (
+      typeof window !== 'undefined' &&
+      'SpeechSynthesisUtterance' in window &&
+      typeof window.SpeechSynthesisUtterance === 'function'
+    ) {
+      return /** @type {new (text?: string) => SpeechSynthesisUtterance} */ (
+        window.SpeechSynthesisUtterance
+      );
+    }
+    if (
+      'SpeechSynthesisUtterance' in globalThis &&
+      typeof globalThis.SpeechSynthesisUtterance === 'function'
+    ) {
+      return globalThis.SpeechSynthesisUtterance;
+    }
+    return null;
+  }
+
+  /**
+   * @returns {SpeechSynthesis | null}
+   */
+  function getOfflineSpeechSynthesis() {
+    if (
+      typeof window === 'undefined' ||
+      !('speechSynthesis' in window) ||
+      !getOfflineUtteranceConstructor() ||
+      !window.speechSynthesis
+    ) {
+      return null;
+    }
+    return window.speechSynthesis;
+  }
+
+  /**
+   * @param {SpeechSynthesis | null} synth
+   * @returns {SpeechSynthesisVoice[]}
+   */
+  function getOfflineSpeechVoices(synth) {
+    if (!synth || typeof synth.getVoices !== 'function') return [];
+    try {
+      const rawVoices = synth.getVoices();
+      if (!Array.isArray(rawVoices)) return [];
+      /** @type {Set<string>} */
+      const seen = new Set();
+      /** @type {SpeechSynthesisVoice[]} */
+      const result = [];
+      for (const voice of rawVoices) {
+        if (!voice || typeof voice.name !== 'string') continue;
+        const key = (
+          voice.voiceURI || `${voice.name}:${voice.lang || ''}`
+        ).trim();
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        result.push(voice);
+      }
+      return result;
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * @param {string | null | undefined} lang
+   * @returns {string}
+   */
+  function normalizeOfflineLangTag(lang) {
+    if (!lang) return '';
+    const cleaned = String(lang).trim().replace(/_/g, '-');
+    if (!cleaned) return '';
+    const parts = cleaned.split('-').filter(Boolean);
+    if (parts.length === 0) return '';
+    return parts
+      .map((part, idx) => {
+        if (idx === 0) return part.toLowerCase();
+        if (part.length === 2 || /^\d{3}$/.test(part)) {
+          return part.toUpperCase();
+        }
+        if (part.length === 4) {
+          return part[0].toUpperCase() + part.slice(1).toLowerCase();
+        }
+        return part.toLowerCase();
+      })
+      .join('-');
+  }
+
+  /**
+   * @param {string | null | undefined} lang
+   * @returns {string}
+   */
+  function getOfflinePrimaryLang(lang) {
+    const normalized = normalizeOfflineLangTag(lang);
+    if (!normalized) return '';
+    return normalized.split('-')[0]?.toLowerCase() || '';
+  }
+
+  /**
+   * @param {string} langTag
+   * @returns {string}
+   */
+  function formatOfflineLanguageLabel(langTag) {
+    const normalized = normalizeOfflineLangTag(langTag);
+    if (!normalized) return 'System default';
+    try {
+      if (
+        typeof Intl !== 'undefined' &&
+        typeof Intl.DisplayNames === 'function'
+      ) {
+        const uiLang =
+          normalizeOfflineLangTag(
+            (typeof document !== 'undefined' &&
+              document.documentElement?.lang) ||
+              (typeof navigator !== 'undefined' ? navigator.language : 'en'),
+          ) || 'en';
+        const display = new Intl.DisplayNames([uiLang], { type: 'language' });
+        const label = display.of(normalized);
+        if (label && label.trim()) {
+          return `${label} (${normalized})`;
+        }
+      }
+    } catch {
+      // Fall back to normalized BCP-47 tag.
+    }
+    return normalized;
+  }
+
+  /**
+   * @param {SpeechSynthesisVoice[]} voices
+   * @returns {{ lang: string, label: string, voices: SpeechSynthesisVoice[] }[]}
+   */
+  function groupOfflineVoicesByLanguage(voices) {
+    /** @type {Map<string, SpeechSynthesisVoice[]>} */
+    const map = new Map();
+    for (const voice of voices) {
+      const tag = normalizeOfflineLangTag(voice.lang) || 'und';
+      const bucket = map.get(tag);
+      if (bucket) {
+        bucket.push(voice);
+      } else {
+        map.set(tag, [voice]);
+      }
+    }
+    const uiPrimary = getOfflinePrimaryLang(
+      (typeof document !== 'undefined' && document.documentElement?.lang) ||
+        (typeof navigator !== 'undefined' ? navigator.language : ''),
+    );
+    const groups = Array.from(map.entries()).map(([lang, list]) => ({
+      lang,
+      label:
+        lang === 'und' ? 'System default' : formatOfflineLanguageLabel(lang),
+      voices: [...list].sort(
+        (a, b) =>
+          Number(Boolean(b.default)) - Number(Boolean(a.default)) ||
+          a.name.localeCompare(b.name),
+      ),
+    }));
+    groups.sort((a, b) => {
+      const aPrimary = getOfflinePrimaryLang(a.lang);
+      const bPrimary = getOfflinePrimaryLang(b.lang);
+      const aMatchesUi = Boolean(uiPrimary && aPrimary === uiPrimary);
+      const bMatchesUi = Boolean(uiPrimary && bPrimary === uiPrimary);
+      if (aMatchesUi !== bMatchesUi) return aMatchesUi ? -1 : 1;
+      return a.label.localeCompare(b.label);
+    });
+    return groups;
+  }
+
+  /**
+   * @param {SpeechSynthesisVoice[]} voices
+   * @param {string} preferredVoiceURI
+   * @param {string | null | undefined} blockLang
+   * @param {string | null | undefined} articleLang
+   * @returns {{ voice: SpeechSynthesisVoice | null, lang: string }}
+   */
+  function resolveOfflineSpeechVoice(
+    voices,
+    preferredVoiceURI,
+    blockLang,
+    articleLang,
+  ) {
+    const docLang =
+      typeof document !== 'undefined' ? document.documentElement?.lang : '';
+    const navLang = typeof navigator !== 'undefined' ? navigator.language : '';
+    const candidateLangs = [blockLang, articleLang, docLang, navLang]
+      .map((item) => normalizeOfflineLangTag(item))
+      .filter(Boolean);
+    const fallbackLang = candidateLangs[0] || '';
+
+    if (voices.length === 0) {
+      return { voice: null, lang: fallbackLang };
+    }
+
+    const trimmedUri = preferredVoiceURI.trim();
+    if (trimmedUri) {
+      const direct = voices.find(
+        (v) => v.voiceURI === trimmedUri || v.name === trimmedUri,
+      );
+      if (direct) {
+        return {
+          voice: direct,
+          lang: normalizeOfflineLangTag(direct.lang) || fallbackLang,
+        };
+      }
+    }
+
+    for (const candidate of candidateLangs) {
+      const lower = candidate.toLowerCase();
+      const exactMatches = voices.filter(
+        (v) => normalizeOfflineLangTag(v.lang).toLowerCase() === lower,
+      );
+      if (exactMatches.length > 0) {
+        const picked =
+          exactMatches.find((v) => v.default) ||
+          exactMatches.find((v) => v.localService) ||
+          exactMatches[0];
+        return {
+          voice: picked,
+          lang: normalizeOfflineLangTag(picked.lang) || candidate,
+        };
+      }
+      const primary = getOfflinePrimaryLang(candidate);
+      if (primary) {
+        const primaryMatches = voices.filter(
+          (v) => getOfflinePrimaryLang(v.lang) === primary,
+        );
+        if (primaryMatches.length > 0) {
+          const picked =
+            primaryMatches.find((v) => v.default) ||
+            primaryMatches.find((v) => v.localService) ||
+            primaryMatches[0];
+          return {
+            voice: picked,
+            lang: normalizeOfflineLangTag(picked.lang) || candidate,
+          };
+        }
+      }
+    }
+
+    const defaultVoice = voices.find((v) => v.default) || voices[0] || null;
+    return {
+      voice: defaultVoice,
+      lang:
+        (defaultVoice ? normalizeOfflineLangTag(defaultVoice.lang) : '') ||
+        fallbackLang,
+    };
+  }
+
+  /**
+   * @param {HTMLElement | null} element
+   * @param {HTMLElement | null} boundary
+   * @returns {string}
+   */
+  function findNearestElementLang(element, boundary) {
+    /** @type {HTMLElement | null} */
+    let current = element;
+    while (current) {
+      const lang = (current.getAttribute('lang') || '').trim();
+      if (lang) return lang;
+      if (current === boundary) break;
+      current = current.parentElement;
+    }
+    return '';
+  }
+
+  /**
+   * @param {Element} el
+   * @returns {boolean}
+   */
+  function isSkippedOfflineSpeechElement(el) {
+    const tag = el.tagName.toLowerCase();
+    if (OFFLINE_SPEECH_SKIPPED_TAGS.has(tag)) return true;
+    if (el.hasAttribute('hidden')) return true;
+    if (
+      (el.getAttribute('aria-hidden') || '').trim().toLowerCase() === 'true'
+    ) {
+      return true;
+    }
+    if (tag === 'a') {
+      const href = (el.getAttribute('href') || '').trim();
+      const text = (el.textContent || '').trim();
+      if (/^#(?:user-content-)?fnref/i.test(href)) return true;
+      if (/^(?:\u21a9[\ufe0e\ufe0f]?)+$/u.test(text)) return true;
+    }
+    return false;
+  }
+
+  /**
+   * @param {string} raw
+   * @returns {string}
+   */
+  function normalizeOfflineSpeechText(raw) {
+    return raw
+      .replace(/\u21a9[\ufe0e\ufe0f]?/gu, '')
+      .replace(/\s+/gu, ' ')
+      .trim();
+  }
+
+  /**
+   * @param {string} rawText
+   * @returns {string[]}
+   */
+  function splitOfflineSpeechChunks(rawText) {
+    const normalized = normalizeOfflineSpeechText(rawText);
+    if (!normalized) return [];
+    const hardLimit = OFFLINE_MAX_SPEECH_CHUNK_LENGTH - 1;
+    if (normalized.length <= hardLimit) return [normalized];
+
+    const sentenceMatches = normalized.match(
+      /[^.!?。！？]+(?:[.!?。！？]+['"”’)\]]*)?\s*/gu,
+    );
+    const sentences = sentenceMatches
+      ? sentenceMatches.map((part) => part.trim()).filter(Boolean)
+      : [normalized];
+    /** @type {string[]} */
+    const chunks = [];
+    let current = '';
+    for (const sentence of sentences) {
+      if (sentence.length > hardLimit) {
+        if (current) {
+          chunks.push(current);
+          current = '';
+        }
+        const words = sentence.split(/\s+/u).filter(Boolean);
+        let wordChunk = '';
+        for (const word of words) {
+          if (word.length > hardLimit) {
+            if (wordChunk) {
+              chunks.push(wordChunk);
+              wordChunk = '';
+            }
+            for (let i = 0; i < word.length; i += hardLimit) {
+              chunks.push(word.slice(i, i + hardLimit));
+            }
+            continue;
+          }
+          const nextCandidate = wordChunk ? `${wordChunk} ${word}` : word;
+          if (nextCandidate.length <= hardLimit) {
+            wordChunk = nextCandidate;
+          } else {
+            if (wordChunk) chunks.push(wordChunk);
+            wordChunk = word;
+          }
+        }
+        if (wordChunk) chunks.push(wordChunk);
+        continue;
+      }
+      const candidate = current ? `${current} ${sentence}` : sentence;
+      if (candidate.length <= hardLimit) {
+        current = candidate;
+      } else {
+        if (current) chunks.push(current);
+        current = sentence;
+      }
+    }
+    if (current) chunks.push(current);
+    return chunks;
+  }
+
+  /**
+   * @param {Node} node
+   * @returns {string}
+   */
+  function collectOfflineSpeechInlineText(node) {
+    if (node.nodeType === 3) {
+      return node.nodeValue || '';
+    }
+    if (!isElementNode(node)) return '';
+    if (isSkippedOfflineSpeechElement(node)) return '';
+    if (node.tagName.toLowerCase() === 'br') return ' ';
+    let out = '';
+    for (const child of Array.from(node.childNodes)) {
+      out += collectOfflineSpeechInlineText(child);
+    }
+    return out;
+  }
+
+  /**
+   * @param {HTMLElement} contentRoot
+   * @param {string | null | undefined} title
+   * @param {HTMLElement | null} titleElement
+   * @returns {OfflineSpeechBlock[]}
+   */
+  function extractOfflineSpeechBlocks(contentRoot, title, titleElement) {
+    /** @type {OfflineSpeechBlock[]} */
+    const blocks = [];
+    /**
+     * @param {string} rawText
+     * @param {HTMLElement | null} element
+     * @param {boolean} isTitle
+     */
+    const pushChunks = (rawText, element, isTitle) => {
+      for (const chunk of splitOfflineSpeechChunks(rawText)) {
+        blocks.push({
+          index: blocks.length,
+          text: chunk,
+          element,
+          isTitle,
+        });
+      }
+    };
+
+    if (title) {
+      const cleanTitle = normalizeOfflineSpeechText(title);
+      if (cleanTitle) {
+        pushChunks(cleanTitle, titleElement, true);
+      }
+    }
+
+    /**
+     * @param {ParentNode} parent
+     * @param {HTMLElement | null} fallbackEl
+     */
+    const walk = (parent, fallbackEl) => {
+      /** @type {ChildNode[]} */
+      let inlineRun = [];
+      const flush = () => {
+        if (inlineRun.length === 0) return;
+        const run = inlineRun;
+        inlineRun = [];
+        let raw = '';
+        for (const item of run) {
+          raw += collectOfflineSpeechInlineText(item);
+        }
+        const clean = normalizeOfflineSpeechText(raw);
+        if (!clean) return;
+        let targetEl = fallbackEl;
+        if (!targetEl || targetEl === contentRoot) {
+          const firstEl = run.find(
+            /** @param {ChildNode} n @returns {n is HTMLElement} */ (n) =>
+              n instanceof HTMLElement,
+          );
+          if (firstEl) targetEl = firstEl;
+        }
+        pushChunks(clean, targetEl, false);
+      };
+
+      for (const child of Array.from(parent.childNodes)) {
+        if (isElementNode(child)) {
+          if (isSkippedOfflineSpeechElement(child)) {
+            const skippedTag = child.tagName.toLowerCase();
+            if (
+              skippedTag === 'pre' ||
+              skippedTag === 'table' ||
+              skippedTag === 'hr' ||
+              OFFLINE_SPEECH_BLOCK_TAGS.has(skippedTag)
+            ) {
+              flush();
+            }
+            continue;
+          }
+          const tag = child.tagName.toLowerCase();
+          if (OFFLINE_SPEECH_BLOCK_TAGS.has(tag)) {
+            flush();
+            if (child instanceof HTMLElement) {
+              walk(child, child);
+            }
+            continue;
+          }
+        }
+        inlineRun.push(child);
+      }
+      flush();
+    };
+
+    walk(contentRoot, contentRoot);
+    return blocks;
+  }
+
+  /**
+   * @param {OfflineSpeechBlock[]} blocks
+   * @param {Element | null} target
+   * @param {HTMLElement} contentRoot
+   * @returns {number}
+   */
+  function findOfflineClickedSpeechBlockIndex(blocks, target, contentRoot) {
+    if (!target || blocks.length === 0) return -1;
+    try {
+      if (typeof window.getSelection === 'function') {
+        const sel = window.getSelection();
+        if (sel && !sel.isCollapsed && String(sel).trim().length > 0) {
+          return -1;
+        }
+      }
+    } catch {
+      // Ignore selection inspection errors.
+    }
+
+    if (!isNodeWithin(contentRoot, target)) return -1;
+    if (
+      target.closest(
+        'a[href], button, summary, input, select, textarea, label, audio, video, iframe, pre, table, nav, [role="button"], [role="link"], [data-offline-outline]',
+      )
+    ) {
+      return -1;
+    }
+
+    /** @type {Element | null} */
+    let current = target;
+    while (current && isNodeWithin(contentRoot, current)) {
+      const idx = blocks.findIndex(
+        (block) => !block.isTitle && block.element === current,
+      );
+      if (idx >= 0) return idx;
+      if (current === contentRoot) break;
+      current = current.parentElement;
+    }
+    return -1;
+  }
+
+  /**
+   * @param {CachedArticle} article
+   * @param {'playing' | 'paused' | 'none'} playbackState
+   * @param {{
+   *   onPlay: () => void,
+   *   onPause: () => void,
+   *   onStop: () => void,
+   *   onSeekBackward: () => void,
+   *   onSeekForward: () => void,
+   *   onPreviousTrack: (() => void) | null,
+   *   onNextTrack: (() => void) | null
+   * }} handlers
+   */
+  function syncOfflineMediaSession(article, playbackState, handlers) {
+    if (
+      typeof navigator === 'undefined' ||
+      !('mediaSession' in navigator) ||
+      !navigator.mediaSession
+    ) {
+      return;
+    }
+    const session = navigator.mediaSession;
+    try {
+      const MetadataCtor =
+        typeof window !== 'undefined' &&
+        'MediaMetadata' in window &&
+        typeof window.MediaMetadata === 'function'
+          ? window.MediaMetadata
+          : 'MediaMetadata' in globalThis && typeof MediaMetadata === 'function'
+            ? MediaMetadata
+            : null;
+      if (MetadataCtor) {
+        /** @type {MediaImage[]} */
+        const artwork = [];
+        const safeImage = resolveSafeHttpHref(article.image_url);
+        if (safeImage) {
+          artwork.push({ src: safeImage });
+        }
+        const origin =
+          typeof window !== 'undefined' && window.location?.origin
+            ? window.location.origin
+            : '';
+        if (origin) {
+          artwork.push(
+            {
+              src: `${origin}/android-chrome-192x192.png`,
+              sizes: '192x192',
+              type: 'image/png',
+            },
+            {
+              src: `${origin}/android-chrome-512x512.png`,
+              sizes: '512x512',
+              type: 'image/png',
+            },
+          );
+        }
+        session.metadata = new MetadataCtor({
+          title: article.title || 'Untitled story',
+          artist:
+            (article.author && article.author.trim()) ||
+            (article.feed_title && article.feed_title.trim()) ||
+            'Feed Me Maybe',
+          album:
+            (article.feed_title && article.feed_title.trim()) ||
+            'Feed Me Maybe',
+          artwork,
+        });
+      }
+    } catch {
+      // Ignore MediaMetadata constructor failures on partial implementations.
+    }
+    try {
+      session.playbackState = playbackState;
+    } catch {
+      // Ignore read-only playbackState errors.
+    }
+    /** @type {[MediaSessionAction, MediaSessionActionHandler | null][]} */
+    const bindings = [
+      ['play', handlers.onPlay],
+      ['pause', handlers.onPause],
+      ['stop', handlers.onStop],
+      ['seekbackward', handlers.onSeekBackward],
+      ['seekforward', handlers.onSeekForward],
+      ['previoustrack', handlers.onPreviousTrack],
+      ['nexttrack', handlers.onNextTrack],
+    ];
+    for (const [action, handler] of bindings) {
+      try {
+        session.setActionHandler(action, handler);
+      } catch {
+        // Ignore unsupported MediaSession actions.
+      }
+    }
+  }
+
+  function clearOfflineMediaSession() {
+    if (
+      typeof navigator === 'undefined' ||
+      !('mediaSession' in navigator) ||
+      !navigator.mediaSession
+    ) {
+      return;
+    }
+    const session = navigator.mediaSession;
+    try {
+      session.playbackState = 'none';
+    } catch {
+      // Ignore playbackState errors.
+    }
+    try {
+      session.metadata = null;
+    } catch {
+      // Ignore metadata reset errors.
+    }
+    /** @type {MediaSessionAction[]} */
+    const actions = [
+      'play',
+      'pause',
+      'stop',
+      'seekbackward',
+      'seekforward',
+      'previoustrack',
+      'nexttrack',
+    ];
+    for (const action of actions) {
+      try {
+        session.setActionHandler(action, null);
+      } catch {
+        // Ignore unsupported MediaSession actions.
+      }
+    }
+  }
+
+  /**
+   * @param {HTMLElement} container
+   * @param {string | null | undefined} articleTitle
+   * @returns {OfflineOutlineHeading[]}
+   */
+  function extractOfflineOutlineHeadings(container, articleTitle) {
+    const normalizedTitle = String(articleTitle || '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toLowerCase();
+    /** @type {OfflineOutlineHeading[]} */
+    const headings = [];
+    let seenLeadingHeading = false;
+
+    for (const el of Array.from(
+      container.querySelectorAll('h1[id], h2[id], h3[id], h4[id]'),
+    )) {
+      if (!(el instanceof HTMLElement)) continue;
+      let insideBlockquote = false;
+      /** @type {HTMLElement | null} */
+      let parent = el.parentElement;
+      while (parent && parent !== container) {
+        if (parent.tagName.toUpperCase() === 'BLOCKQUOTE') {
+          insideBlockquote = true;
+          break;
+        }
+        parent = parent.parentElement;
+      }
+      if (insideBlockquote) continue;
+
+      const id = (el.getAttribute('id') || '').trim();
+      const text = (el.textContent || '').replace(/\s+/g, ' ').trim();
+      if (!id || !text) continue;
+      const level = Number(el.tagName.slice(1)) || 2;
+
+      if (!seenLeadingHeading) {
+        if (
+          level === 1 &&
+          normalizedTitle.length > 0 &&
+          text.toLowerCase() === normalizedTitle
+        ) {
+          continue;
+        }
+        seenLeadingHeading = true;
+      }
+      headings.push({ id, level, text });
+    }
+    return headings;
+  }
+
+  /**
+   * @param {OfflineOutlineHeading[]} headings
+   * @param {HTMLElement} body
+   * @param {string | null | undefined} readerBaseUrl
+   * @returns {{ nav: HTMLElement, toggle: () => void } | null}
+   */
+  function createOfflineOutlineNav(headings, body, readerBaseUrl) {
+    if (headings.length < 2) return null;
+    const minLevel = headings.reduce(
+      (min, item) => Math.min(min, item.level),
+      6,
+    );
+    const nav = document.createElement('nav');
+    nav.className = 'offline-outline';
+    nav.setAttribute('aria-label', 'Table of contents');
+    nav.setAttribute('data-offline-outline', 'true');
+
+    const toggleBtn = document.createElement('button');
+    toggleBtn.type = 'button';
+    toggleBtn.className = 'offline-outline-toggle';
+    toggleBtn.setAttribute('aria-expanded', 'false');
+    toggleBtn.setAttribute('aria-controls', 'offline-reader-outline-list');
+    toggleBtn.setAttribute('data-offline-outline-toggle', 'true');
+    toggleBtn.textContent = `Table of contents (${headings.length})`;
+
+    const list = document.createElement('ol');
+    list.id = 'offline-reader-outline-list';
+    list.className = 'offline-outline-list';
+    list.hidden = true;
+
+    for (const item of headings) {
+      const li = document.createElement('li');
+      const indentRem = Math.max(0, item.level - minLevel) * 0.75;
+      if (indentRem > 0) {
+        li.style.paddingLeft = `${indentRem}rem`;
+      }
+      const link = document.createElement('a');
+      link.href = `#${item.id}`;
+      link.textContent = item.text;
+      link.addEventListener('click', (event) => {
+        event.preventDefault();
+        scrollOfflineAnchor(body, `#${item.id}`, readerBaseUrl, true);
+      });
+      li.append(link);
+      list.append(li);
+    }
+
+    const toggleOutline = () => {
+      const nextExpanded = list.hidden;
+      list.hidden = !nextExpanded;
+      toggleBtn.setAttribute('aria-expanded', nextExpanded ? 'true' : 'false');
+    };
+    toggleBtn.addEventListener('click', toggleOutline);
+
+    nav.append(toggleBtn, list);
+    return { nav, toggle: toggleOutline };
+  }
+
+  /**
+   * @param {CachedArticle[]} articles
+   * @param {CachedArticle} currentArticle
+   * @returns {{ prev: CachedArticle | null, next: CachedArticle | null }}
+   */
+  function resolveOfflineNeighborArticles(articles, currentArticle) {
+    /** @type {Map<string, CachedArticle>} */
+    const byId = new Map();
+    for (const item of articles) {
+      byId.set(item.id, item);
+    }
+    const queueIds = readOfflineQueueIds();
+    if (queueIds.length > 1) {
+      const queuePool = queueIds
+        .map((id) => byId.get(id))
+        .filter(
+          /** @param {CachedArticle | undefined} item @returns {item is CachedArticle} */ (
+            item,
+          ) => Boolean(item),
+        );
+      const qIdx = queuePool.findIndex((item) => item.id === currentArticle.id);
+      if (qIdx >= 0) {
+        return {
+          prev: qIdx > 0 ? queuePool[qIdx - 1] : null,
+          next: qIdx + 1 < queuePool.length ? queuePool[qIdx + 1] : null,
+        };
+      }
+    }
+    const visiblePool = articles.filter(
+      (item) => item.id === currentArticle.id || isVisibleInFeed(item),
+    );
+    const idx = visiblePool.findIndex((item) => item.id === currentArticle.id);
+    if (idx < 0) return { prev: null, next: null };
+    return {
+      prev: idx > 0 ? visiblePool[idx - 1] : null,
+      next: idx + 1 < visiblePool.length ? visiblePool[idx + 1] : null,
+    };
+  }
+
   /**
    * @param {CachedArticle[]} articles
    * @param {IDBDatabase} database
    * @param {string | null} scope
    * @param {boolean} [autoRead]
+   * @param {{ autoStartSpeech?: boolean }} [readerOptions]
    */
-  function renderReader(articles, database, scope, autoRead = true) {
+  function renderReader(
+    articles,
+    database,
+    scope,
+    autoRead = true,
+    readerOptions = {},
+  ) {
+    cleanupOfflineReaderController();
     if (!results) return;
     const guard = createFocusGuard(results);
     const active = guard.hadFocus ? document.activeElement : null;
@@ -2487,6 +4513,573 @@
     const body = document.createElement('div');
     body.className = 'article-body';
     renderRichBody(body, article.content || article.summary, readerBaseUrl);
+
+    const outlineHeadings = extractOfflineOutlineHeadings(body, article.title);
+    const outlineControl = createOfflineOutlineNav(
+      outlineHeadings,
+      body,
+      readerBaseUrl,
+    );
+
+    const neighbors = resolveOfflineNeighborArticles(articles, article);
+    /**
+     * @param {CachedArticle} targetArticle
+     * @param {boolean} autoStart
+     */
+    const navigateToOfflineNeighbor = (targetArticle, autoStart) => {
+      path = '/articles/' + encodeURIComponent(targetArticle.id);
+      if (window.location) {
+        try {
+          window.location.pathname = path;
+        } catch {
+          // Ignore read-only location.pathname in real browsers.
+        }
+      }
+      try {
+        const hist =
+          typeof window !== 'undefined' && 'history' in window && window.history
+            ? window.history
+            : 'history' in globalThis && globalThis.history
+              ? globalThis.history
+              : null;
+        if (hist && typeof hist.replaceState === 'function') {
+          hist.replaceState(null, '', path);
+        }
+      } catch {
+        // Ignore history update errors in sandboxed/test contexts.
+      }
+      renderReader(articles, database, scope, true, {
+        autoStartSpeech: autoStart,
+      });
+    };
+
+    const synth = getOfflineSpeechSynthesis();
+    const speechBlocks = synth
+      ? extractOfflineSpeechBlocks(body, article.title, heading)
+      : [];
+    /** @type {'idle' | 'speaking' | 'paused'} */
+    let speechState = 'idle';
+    let speechBlockIndex = -1;
+    let speechRate = readOfflineSpeechRate();
+    let preferredVoiceURI = readOfflineSpeechVoice();
+    let speechAutoAdvance = readOfflineSpeechAutoAdvance();
+    let utteranceSession = 0;
+    /** @type {HTMLElement | null} */
+    let highlightedEl = null;
+    /** @type {SpeechSynthesisVoice[]} */
+    let availableVoices = synth ? getOfflineSpeechVoices(synth) : [];
+
+    const clearHighlight = () => {
+      if (!highlightedEl) return;
+      highlightedEl.removeAttribute('data-tts-active');
+      if (highlightedEl.getAttribute('aria-current') === 'step') {
+        highlightedEl.removeAttribute('aria-current');
+      }
+      highlightedEl = null;
+    };
+
+    /**
+     * @param {HTMLElement | null} targetEl
+     */
+    const applyHighlight = (targetEl) => {
+      if (highlightedEl === targetEl) return;
+      clearHighlight();
+      if (!targetEl) return;
+      targetEl.setAttribute('data-tts-active', 'true');
+      if (!targetEl.hasAttribute('aria-current')) {
+        targetEl.setAttribute('aria-current', 'step');
+      }
+      highlightedEl = targetEl;
+      if (typeof targetEl.scrollIntoView === 'function') {
+        const prefersReduced = Boolean(
+          typeof window.matchMedia === 'function' &&
+          window.matchMedia('(prefers-reduced-motion: reduce)').matches,
+        );
+        targetEl.scrollIntoView({
+          behavior: prefersReduced ? 'auto' : 'smooth',
+          block: 'nearest',
+        });
+      }
+    };
+
+    /** @type {HTMLDivElement | null} */
+    let ttsBar = null;
+    /** @type {HTMLButtonElement | null} */
+    let toggleSpeechBtn = null;
+    /** @type {HTMLButtonElement | null} */
+    let stopSpeechBtn = null;
+    /** @type {HTMLButtonElement | null} */
+    let prevBlockBtn = null;
+    /** @type {HTMLButtonElement | null} */
+    let nextBlockBtn = null;
+    /** @type {HTMLButtonElement | null} */
+    let slowerBtn = null;
+    /** @type {HTMLSpanElement | null} */
+    let rateBadge = null;
+    /** @type {HTMLButtonElement | null} */
+    let fasterBtn = null;
+    /** @type {HTMLSelectElement | null} */
+    let voiceSelect = null;
+    /** @type {HTMLButtonElement | null} */
+    let autoAdvanceBtn = null;
+
+    const populateVoiceOptions = () => {
+      if (!voiceSelect || !synth) return;
+      availableVoices = getOfflineSpeechVoices(synth);
+      const hasSavedVoice =
+        preferredVoiceURI.length > 0 &&
+        availableVoices.some((v) => v.voiceURI === preferredVoiceURI);
+      const selectedValue = hasSavedVoice ? preferredVoiceURI : '';
+
+      voiceSelect.replaceChildren();
+      const autoOption = document.createElement('option');
+      autoOption.value = '';
+      autoOption.textContent = 'Automatic (match article language)';
+      autoOption.selected = selectedValue === '';
+      voiceSelect.append(autoOption);
+
+      const groups = groupOfflineVoicesByLanguage(availableVoices);
+      for (const group of groups) {
+        const optgroup = document.createElement('optgroup');
+        optgroup.label = group.label;
+        for (const voice of group.voices) {
+          const option = document.createElement('option');
+          option.value = voice.voiceURI;
+          option.textContent = voice.name;
+          option.selected = voice.voiceURI === selectedValue;
+          optgroup.append(option);
+        }
+        voiceSelect.append(optgroup);
+      }
+      if (voiceSelect.value !== selectedValue) {
+        try {
+          voiceSelect.value = selectedValue;
+        } catch {
+          // LinkeDOM HTMLSelectElement.value is getter-only; option.selected updates it.
+        }
+      }
+    };
+
+    const updateTtsControlsUi = () => {
+      const isActive = speechState === 'speaking' || speechState === 'paused';
+      if (toggleSpeechBtn) {
+        if (speechState === 'speaking') {
+          toggleSpeechBtn.textContent = 'Pause';
+          toggleSpeechBtn.setAttribute('aria-pressed', 'true');
+        } else if (speechState === 'paused') {
+          toggleSpeechBtn.textContent = 'Resume';
+          toggleSpeechBtn.setAttribute('aria-pressed', 'false');
+        } else {
+          toggleSpeechBtn.textContent = 'Listen';
+          toggleSpeechBtn.removeAttribute('aria-pressed');
+        }
+      }
+      if (stopSpeechBtn) {
+        stopSpeechBtn.hidden = !isActive;
+      }
+      if (prevBlockBtn) {
+        prevBlockBtn.hidden = !isActive;
+        prevBlockBtn.disabled = !isActive || speechBlockIndex <= 0;
+      }
+      if (nextBlockBtn) {
+        nextBlockBtn.hidden = !isActive;
+        nextBlockBtn.disabled =
+          !isActive || speechBlockIndex >= speechBlocks.length - 1;
+      }
+      if (slowerBtn) {
+        slowerBtn.disabled = speechRate <= OFFLINE_MIN_SPEECH_RATE;
+      }
+      if (fasterBtn) {
+        fasterBtn.disabled = speechRate >= OFFLINE_MAX_SPEECH_RATE;
+      }
+      if (rateBadge) {
+        rateBadge.textContent = formatOfflineSpeechRate(speechRate);
+      }
+      if (autoAdvanceBtn) {
+        autoAdvanceBtn.setAttribute(
+          'aria-pressed',
+          speechAutoAdvance ? 'true' : 'false',
+        );
+      }
+    };
+
+    const refreshOfflineMediaSession = () => {
+      if (speechState === 'idle') {
+        clearOfflineMediaSession();
+        return;
+      }
+      syncOfflineMediaSession(
+        article,
+        speechState === 'speaking' ? 'playing' : 'paused',
+        {
+          onPlay: () => {
+            if (speechState === 'paused') {
+              resumeOfflineSpeech();
+            } else if (speechState === 'idle') {
+              speakOfflineBlockAt(0);
+            }
+          },
+          onPause: () => {
+            if (speechState === 'speaking') {
+              pauseOfflineSpeech();
+            }
+          },
+          onStop: () => {
+            stopOfflineSpeech();
+          },
+          onSeekBackward: () => {
+            if (speechBlockIndex > 0) {
+              speakOfflineBlockAt(speechBlockIndex - 1);
+            }
+          },
+          onSeekForward: () => {
+            if (speechBlockIndex + 1 < speechBlocks.length) {
+              speakOfflineBlockAt(speechBlockIndex + 1);
+            }
+          },
+          onPreviousTrack: neighbors.prev
+            ? () => {
+                const prevTarget = neighbors.prev;
+                if (!prevTarget) return;
+                const shouldSpeak = speechState !== 'idle';
+                stopOfflineSpeech();
+                navigateToOfflineNeighbor(prevTarget, shouldSpeak);
+              }
+            : null,
+          onNextTrack: neighbors.next
+            ? () => {
+                const nextTarget = neighbors.next;
+                if (!nextTarget) return;
+                const shouldSpeak = speechState !== 'idle';
+                stopOfflineSpeech();
+                navigateToOfflineNeighbor(nextTarget, shouldSpeak);
+              }
+            : null,
+        },
+      );
+    };
+
+    const stopOfflineSpeech = () => {
+      utteranceSession += 1;
+      if (synth) {
+        try {
+          synth.cancel();
+        } catch {
+          // Ignore SpeechSynthesis cancel errors.
+        }
+      }
+      speechState = 'idle';
+      speechBlockIndex = -1;
+      clearHighlight();
+      clearOfflineMediaSession();
+      updateTtsControlsUi();
+    };
+
+    const pauseOfflineSpeech = () => {
+      if (!synth || speechState !== 'speaking') return;
+      try {
+        synth.pause();
+      } catch {
+        // Fall through to state update when pause is unsupported.
+      }
+      speechState = 'paused';
+      updateTtsControlsUi();
+      refreshOfflineMediaSession();
+    };
+
+    const resumeOfflineSpeech = () => {
+      if (!synth || speechState !== 'paused') return;
+      if (synth.paused) {
+        try {
+          synth.resume();
+          speechState = 'speaking';
+          updateTtsControlsUi();
+          refreshOfflineMediaSession();
+          return;
+        } catch {
+          // Re-speak current block if native resume fails.
+        }
+      }
+      speakOfflineBlockAt(speechBlockIndex >= 0 ? speechBlockIndex : 0);
+    };
+
+    /**
+     * @param {number} index
+     */
+    const speakOfflineBlockAt = (index) => {
+      if (!synth || index < 0 || index >= speechBlocks.length) {
+        stopOfflineSpeech();
+        return;
+      }
+      const block = speechBlocks[index];
+      const session = ++utteranceSession;
+      try {
+        synth.cancel();
+      } catch {
+        // Ignore cancel errors.
+      }
+
+      speechBlockIndex = index;
+      speechState = 'speaking';
+      applyHighlight(block.element);
+      updateTtsControlsUi();
+      refreshOfflineMediaSession();
+
+      const UtteranceCtor = getOfflineUtteranceConstructor();
+      if (!UtteranceCtor) {
+        stopOfflineSpeech();
+        return;
+      }
+      const utterance = new UtteranceCtor(block.text);
+      utterance.rate = clampOfflineSpeechRate(speechRate);
+      availableVoices = getOfflineSpeechVoices(synth);
+      const blockLang = findNearestElementLang(block.element, body);
+      const articleLang = findNearestElementLang(body, body);
+      const resolved = resolveOfflineSpeechVoice(
+        availableVoices,
+        preferredVoiceURI,
+        blockLang,
+        articleLang,
+      );
+      if (resolved.voice) {
+        utterance.voice = resolved.voice;
+      }
+      if (resolved.lang) {
+        utterance.lang = resolved.lang;
+      }
+
+      utterance.onend = () => {
+        if (session !== utteranceSession) return;
+        const nextIdx = index + 1;
+        if (nextIdx < speechBlocks.length) {
+          speakOfflineBlockAt(nextIdx);
+          return;
+        }
+        if (speechAutoAdvance && neighbors.next) {
+          const nextArticle = neighbors.next;
+          stopOfflineSpeech();
+          navigateToOfflineNeighbor(nextArticle, true);
+          return;
+        }
+        stopOfflineSpeech();
+      };
+
+      utterance.onerror = () => {
+        if (session !== utteranceSession) return;
+        stopOfflineSpeech();
+      };
+
+      try {
+        synth.speak(utterance);
+      } catch {
+        stopOfflineSpeech();
+      }
+    };
+
+    const toggleOfflineSpeech = () => {
+      if (speechState === 'speaking') {
+        pauseOfflineSpeech();
+      } else if (speechState === 'paused') {
+        resumeOfflineSpeech();
+      } else {
+        speakOfflineBlockAt(0);
+      }
+    };
+
+    /**
+     * @param {number} delta
+     */
+    const adjustOfflineSpeechRate = (delta) => {
+      const nextRate = clampOfflineSpeechRate(speechRate + delta);
+      if (nextRate === speechRate) return;
+      speechRate = nextRate;
+      writeOfflineSpeechRate(nextRate);
+      updateTtsControlsUi();
+      if (speechState === 'speaking' && speechBlockIndex >= 0) {
+        speakOfflineBlockAt(speechBlockIndex);
+      }
+    };
+
+    if (synth && speechBlocks.length > 0) {
+      ttsBar = document.createElement('div');
+      ttsBar.className = 'offline-tts-controls';
+      ttsBar.setAttribute('role', 'group');
+      ttsBar.setAttribute('aria-label', 'Read aloud controls');
+      ttsBar.setAttribute('data-offline-tts-controls', 'true');
+
+      toggleSpeechBtn = document.createElement('button');
+      toggleSpeechBtn.type = 'button';
+      toggleSpeechBtn.setAttribute('data-offline-speech-toggle', 'true');
+      toggleSpeechBtn.textContent = 'Listen';
+      toggleSpeechBtn.addEventListener('click', toggleOfflineSpeech);
+
+      stopSpeechBtn = document.createElement('button');
+      stopSpeechBtn.type = 'button';
+      stopSpeechBtn.setAttribute('data-offline-speech-stop', 'true');
+      stopSpeechBtn.textContent = 'Stop';
+      stopSpeechBtn.hidden = true;
+      stopSpeechBtn.addEventListener('click', stopOfflineSpeech);
+
+      prevBlockBtn = document.createElement('button');
+      prevBlockBtn.type = 'button';
+      prevBlockBtn.setAttribute('data-offline-speech-prev', 'true');
+      prevBlockBtn.textContent = 'Previous';
+      prevBlockBtn.hidden = true;
+      prevBlockBtn.addEventListener('click', () => {
+        if (speechBlockIndex > 0) {
+          speakOfflineBlockAt(speechBlockIndex - 1);
+        }
+      });
+
+      nextBlockBtn = document.createElement('button');
+      nextBlockBtn.type = 'button';
+      nextBlockBtn.setAttribute('data-offline-speech-next', 'true');
+      nextBlockBtn.textContent = 'Next';
+      nextBlockBtn.hidden = true;
+      nextBlockBtn.addEventListener('click', () => {
+        if (speechBlockIndex + 1 < speechBlocks.length) {
+          speakOfflineBlockAt(speechBlockIndex + 1);
+        }
+      });
+
+      slowerBtn = document.createElement('button');
+      slowerBtn.type = 'button';
+      slowerBtn.setAttribute('data-offline-speech-slower', 'true');
+      slowerBtn.textContent = 'Slower';
+      slowerBtn.addEventListener('click', () => {
+        adjustOfflineSpeechRate(-OFFLINE_SPEECH_RATE_STEP);
+      });
+
+      rateBadge = document.createElement('span');
+      rateBadge.className = 'offline-tts-rate';
+      rateBadge.setAttribute('role', 'status');
+      rateBadge.setAttribute('aria-live', 'polite');
+      rateBadge.setAttribute('data-offline-speech-rate', 'true');
+
+      fasterBtn = document.createElement('button');
+      fasterBtn.type = 'button';
+      fasterBtn.setAttribute('data-offline-speech-faster', 'true');
+      fasterBtn.textContent = 'Faster';
+      fasterBtn.addEventListener('click', () => {
+        adjustOfflineSpeechRate(OFFLINE_SPEECH_RATE_STEP);
+      });
+
+      const voiceLabel = document.createElement('label');
+      voiceLabel.className = 'offline-tts-voice-label';
+      voiceLabel.textContent = 'Voice ';
+      voiceSelect = document.createElement('select');
+      voiceSelect.setAttribute('data-offline-speech-voice', 'true');
+      populateVoiceOptions();
+      voiceSelect.addEventListener('change', () => {
+        if (!voiceSelect) return;
+        preferredVoiceURI = voiceSelect.value;
+        writeOfflineSpeechVoice(preferredVoiceURI);
+        if (
+          (speechState === 'speaking' || speechState === 'paused') &&
+          speechBlockIndex >= 0
+        ) {
+          speakOfflineBlockAt(speechBlockIndex);
+        }
+      });
+      voiceLabel.append(voiceSelect);
+
+      autoAdvanceBtn = document.createElement('button');
+      autoAdvanceBtn.type = 'button';
+      autoAdvanceBtn.setAttribute('data-offline-speech-auto-advance', 'true');
+      autoAdvanceBtn.textContent = 'Auto-advance';
+      autoAdvanceBtn.addEventListener('click', () => {
+        speechAutoAdvance = !speechAutoAdvance;
+        writeOfflineSpeechAutoAdvance(speechAutoAdvance);
+        updateTtsControlsUi();
+      });
+
+      ttsBar.append(
+        toggleSpeechBtn,
+        stopSpeechBtn,
+        prevBlockBtn,
+        nextBlockBtn,
+        slowerBtn,
+        rateBadge,
+        fasterBtn,
+        voiceLabel,
+        autoAdvanceBtn,
+      );
+      updateTtsControlsUi();
+    }
+
+    const onVoicesChanged = () => {
+      populateVoiceOptions();
+    };
+    if (synth && typeof synth.addEventListener === 'function') {
+      synth.addEventListener('voiceschanged', onVoicesChanged);
+    }
+
+    /**
+     * @param {KeyboardEvent} event
+     */
+    const onReaderKeydown = (event) => {
+      if (
+        event.defaultPrevented ||
+        event.ctrlKey ||
+        event.metaKey ||
+        event.altKey
+      ) {
+        return;
+      }
+      const activeEl = document.activeElement;
+      if (
+        activeEl &&
+        (activeEl.tagName === 'INPUT' ||
+          activeEl.tagName === 'SELECT' ||
+          activeEl.tagName === 'TEXTAREA' ||
+          (activeEl instanceof HTMLElement && activeEl.isContentEditable))
+      ) {
+        return;
+      }
+      if (event.key === '[' && !event.shiftKey && outlineControl) {
+        event.preventDefault();
+        outlineControl.toggle();
+        return;
+      }
+      if (!synth || speechBlocks.length === 0) return;
+      if (event.key === 'p' && !event.shiftKey) {
+        event.preventDefault();
+        toggleOfflineSpeech();
+      } else if (
+        event.key === 'P' &&
+        event.shiftKey &&
+        speechState !== 'idle'
+      ) {
+        event.preventDefault();
+        stopOfflineSpeech();
+      } else if (event.key === ',' && !event.shiftKey) {
+        event.preventDefault();
+        adjustOfflineSpeechRate(-OFFLINE_SPEECH_RATE_STEP);
+      } else if (event.key === '.' && !event.shiftKey) {
+        event.preventDefault();
+        adjustOfflineSpeechRate(OFFLINE_SPEECH_RATE_STEP);
+      } else if (event.key === 'ArrowLeft' && speechState !== 'idle') {
+        if (speechBlockIndex > 0) {
+          event.preventDefault();
+          speakOfflineBlockAt(speechBlockIndex - 1);
+        }
+      } else if (event.key === 'ArrowRight' && speechState !== 'idle') {
+        if (speechBlockIndex + 1 < speechBlocks.length) {
+          event.preventDefault();
+          speakOfflineBlockAt(speechBlockIndex + 1);
+        }
+      }
+    };
+    document.addEventListener('keydown', onReaderKeydown);
+
+    activeOfflineReaderCleanup = () => {
+      stopOfflineSpeech();
+      if (synth && typeof synth.removeEventListener === 'function') {
+        synth.removeEventListener('voiceschanged', onVoicesChanged);
+      }
+      document.removeEventListener('keydown', onReaderKeydown);
+    };
+
     body.addEventListener('click', (event) => {
       if (
         event.defaultPrevented ||
@@ -2506,15 +5099,33 @@
           ? event.target
           : null;
       const anchor = target ? target.closest('a[href]') : null;
-      if (!anchor) return;
-      const href = anchor.getAttribute('href') || '';
-      if (extractSameDocumentFragment(href, readerBaseUrl) !== null) {
-        event.preventDefault();
-        scrollOfflineAnchor(body, href, readerBaseUrl, true);
+      if (anchor) {
+        const href = anchor.getAttribute('href') || '';
+        if (extractSameDocumentFragment(href, readerBaseUrl) !== null) {
+          event.preventDefault();
+          scrollOfflineAnchor(body, href, readerBaseUrl, true);
+        }
+        return;
+      }
+      if (speechState !== 'idle' && target) {
+        const clickedIndex = findOfflineClickedSpeechBlockIndex(
+          speechBlocks,
+          target,
+          body,
+        );
+        if (clickedIndex >= 0) {
+          speakOfflineBlockAt(clickedIndex);
+        }
       }
     });
     const rerenderReader = () => renderReader(articles, database, scope, false);
     const actionBar = createActionBar(database, scope, article, rerenderReader);
+    if (ttsBar) {
+      results.append(ttsBar);
+    }
+    if (outlineControl) {
+      results.append(outlineControl.nav);
+    }
     results.append(body, actionBar);
     const matchingButton = findByAttribute(
       actionBar,
@@ -2525,6 +5136,9 @@
     guard.restore([matchingButton, heading]);
     if (autoRead && window.location.hash) {
       scrollOfflineAnchor(body, window.location.hash, readerBaseUrl, false);
+    }
+    if (readerOptions.autoStartSpeech && synth && speechBlocks.length > 0) {
+      speakOfflineBlockAt(0);
     }
   }
 
@@ -2572,10 +5186,2137 @@
     );
   }
 
+  const MAX_SEARCH_LENGTH = 500;
+  const EMPTY_SEARCH_QUERY_MESSAGE = 'Enter a search word or supported filter.';
+  const STRICT_ISO_DATE_ONLY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+  const STRICT_ISO_DATETIME_RE =
+    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:?\d{2})$/i;
+
+  const KNOWN_SEARCH_OPERATORS = new Set([
+    'feed',
+    'from',
+    'category',
+    'before',
+    'after',
+    'date',
+    'is',
+    'title',
+    'intitle',
+    'author',
+    'content',
+    'intext',
+    'url',
+    'inurl',
+    'domain',
+  ]);
+
+  const VALID_SEARCH_STATES = new Set([
+    'unread',
+    'saved',
+    'read',
+    'hidden',
+    'rejected',
+  ]);
+
+  /**
+   * @typedef {{
+   *   title: string[],
+   *   author: string[],
+   *   summary: string[],
+   *   content: string[],
+   *   feedTitle: string[],
+   *   category: string[]
+   * }} TokenizedArticleFields
+   */
+
+  /** @type {ReadonlyArray<{ key: keyof TokenizedArticleFields, weight: number }>} */
+  const SEARCH_FIELD_WEIGHTS = [
+    { key: 'title', weight: 8 },
+    { key: 'author', weight: 5 },
+    { key: 'summary', weight: 3 },
+    { key: 'feedTitle', weight: 2 },
+    { key: 'category', weight: 1.5 },
+    { key: 'content', weight: 1 },
+  ];
+
+  /** @type {ReadonlyArray<{ value: RecoveryReasonFilter, label: string }>} */
+  const RECOVERY_REASON_OPTIONS = [
+    { value: 'actionable', label: 'Actionable' },
+    { value: 'preference_model', label: 'Auto-hidden' },
+    { value: 'manual_hide', label: 'Manual' },
+    { value: 'rejected', label: 'Rejected' },
+    { value: 'hide_on_open', label: 'Hidden on open' },
+    { value: 'all', label: 'All' },
+  ];
+
+  class OfflineSearchQueryError extends Error {
+    /**
+     * @param {string} message
+     */
+    constructor(message) {
+      super(message);
+      this.name = 'SearchQueryError';
+    }
+  }
+
+  /**
+   * @param {string | null | undefined} value
+   * @returns {string}
+   */
+  function normalizeCategoryValue(value) {
+    return typeof value === 'string' ? value.trim() : '';
+  }
+
+  /**
+   * @param {string | null | undefined} value
+   * @returns {string}
+   */
+  function normalizeCategoryKeyValue(value) {
+    return normalizeCategoryValue(value).toLowerCase();
+  }
+
+  /**
+   * @param {string} value
+   * @returns {value is ExplicitSearchStateFilter}
+   */
+  function isExplicitSearchStateFilter(value) {
+    return VALID_SEARCH_STATES.has(value);
+  }
+
+  /**
+   * @param {string} token
+   * @returns {boolean}
+   */
+  function isQuotedSearchToken(token) {
+    return token.length >= 2 && token.startsWith('"') && token.endsWith('"');
+  }
+
+  /**
+   * @param {string} value
+   * @returns {string}
+   */
+  function unquoteSearchValue(value) {
+    const trimmed = value.trim();
+    if (isQuotedSearchToken(trimmed)) {
+      return trimmed.slice(1, -1).replace(/""/g, '"');
+    }
+    return trimmed;
+  }
+
+  /**
+   * @param {string} value
+   * @returns {string[]}
+   */
+  function tokenizeSearchInput(value) {
+    return value.trim().match(/(?:[^\s"]+|"[^"]*")+/g) || [];
+  }
+
+  /**
+   * @param {string} raw
+   * @returns {string[]}
+   */
+  function extractPhraseWords(raw) {
+    return unquoteSearchValue(raw)
+      .replace(/[^\p{L}\p{N}_-]+/gu, ' ')
+      .trim()
+      .split(/\s+/)
+      .filter((word) => /[\p{L}\p{N}]/u.test(word));
+  }
+
+  /**
+   * @param {FtsFieldTarget} target
+   * @param {string} phrase
+   * @returns {string}
+   */
+  function formatFtsColumnExpr(target, phrase) {
+    if (!phrase) return '';
+    if (target === 'title') return `title : ${phrase}`;
+    if (target === 'author') return `author : ${phrase}`;
+    if (target === 'content') return `{summary content} : ${phrase}`;
+    return phrase;
+  }
+
+  /**
+   * @param {number} year
+   * @param {number} monthZeroBased
+   * @returns {number}
+   */
+  function daysInUtcMonth(year, monthZeroBased) {
+    return new Date(Date.UTC(year, monthZeroBased + 1, 0)).getUTCDate();
+  }
+
+  /**
+   * @param {number} nowMs
+   * @param {{
+   *   years?: number,
+   *   months?: number,
+   *   weeks?: number,
+   *   days?: number,
+   *   hours?: number,
+   *   minutes?: number,
+   *   seconds?: number
+   * }} parts
+   * @returns {number}
+   */
+  function subtractCalendarDuration(nowMs, parts) {
+    const years = parts.years ?? 0;
+    const months = parts.months ?? 0;
+    const weeks = parts.weeks ?? 0;
+    const days = parts.days ?? 0;
+    const hours = parts.hours ?? 0;
+    const minutes = parts.minutes ?? 0;
+    const seconds = parts.seconds ?? 0;
+
+    if (years > 5000 || months > 60000 || weeks > 260000 || days > 2000000) {
+      throw new RangeError('Duration out of range');
+    }
+
+    let ts = nowMs;
+    if (years > 0 || months > 0) {
+      const base = new Date(ts);
+      const totalMonths =
+        base.getUTCFullYear() * 12 + base.getUTCMonth() - (years * 12 + months);
+      const targetYear = Math.floor(totalMonths / 12);
+      const targetMonth = ((totalMonths % 12) + 12) % 12;
+      const clampedDay = Math.min(
+        base.getUTCDate(),
+        daysInUtcMonth(targetYear, targetMonth),
+      );
+      ts = Date.UTC(
+        targetYear,
+        targetMonth,
+        clampedDay,
+        base.getUTCHours(),
+        base.getUTCMinutes(),
+        base.getUTCSeconds(),
+        base.getUTCMilliseconds(),
+      );
+    }
+
+    const fixedOffsetMs =
+      (weeks * 7 + days) * 86_400_000 +
+      hours * 3_600_000 +
+      minutes * 60_000 +
+      seconds * 1_000;
+    const result = ts - fixedOffsetMs;
+    if (!Number.isFinite(result)) {
+      throw new RangeError('Duration out of range');
+    }
+    return result;
+  }
+
+  /**
+   * @param {string} raw
+   * @param {number} nowMs
+   * @returns {number | null}
+   */
+  function tryParseRelativeDuration(raw, nowMs) {
+    const shorthand = raw.match(/^(\d+)([hdwmy])$/i);
+    if (shorthand) {
+      const amount = Number.parseInt(shorthand[1], 10);
+      if (!Number.isFinite(amount) || amount <= 0) {
+        throw new RangeError('Zero duration');
+      }
+      const unit = shorthand[2].toLowerCase();
+      if (unit === 'h')
+        return subtractCalendarDuration(nowMs, { hours: amount });
+      if (unit === 'd')
+        return subtractCalendarDuration(nowMs, { days: amount });
+      if (unit === 'w')
+        return subtractCalendarDuration(nowMs, { weeks: amount });
+      if (unit === 'm')
+        return subtractCalendarDuration(nowMs, { months: amount });
+      if (unit === 'y')
+        return subtractCalendarDuration(nowMs, { years: amount });
+    }
+
+    if (/^P/i.test(raw)) {
+      const hasTimeSeparator = /T/i.test(raw);
+      const isoMatch = raw.match(
+        /^P(?:(\d+)Y)?(?:(\d+)M)?(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$/i,
+      );
+      if (!isoMatch) {
+        throw new RangeError('Invalid ISO duration');
+      }
+      const [
+        ,
+        yearsRaw,
+        monthsRaw,
+        weeksRaw,
+        daysRaw,
+        hoursRaw,
+        minutesRaw,
+        secondsRaw,
+      ] = isoMatch;
+      if (
+        hasTimeSeparator &&
+        hoursRaw === undefined &&
+        minutesRaw === undefined &&
+        secondsRaw === undefined
+      ) {
+        throw new RangeError('Empty time component in ISO duration');
+      }
+      if (
+        yearsRaw === undefined &&
+        monthsRaw === undefined &&
+        weeksRaw === undefined &&
+        daysRaw === undefined &&
+        hoursRaw === undefined &&
+        minutesRaw === undefined &&
+        secondsRaw === undefined
+      ) {
+        throw new RangeError('Empty ISO duration');
+      }
+      const years = yearsRaw ? Number.parseInt(yearsRaw, 10) : 0;
+      const months = monthsRaw ? Number.parseInt(monthsRaw, 10) : 0;
+      const weeks = weeksRaw ? Number.parseInt(weeksRaw, 10) : 0;
+      const days = daysRaw ? Number.parseInt(daysRaw, 10) : 0;
+      const hours = hoursRaw ? Number.parseInt(hoursRaw, 10) : 0;
+      const minutes = minutesRaw ? Number.parseInt(minutesRaw, 10) : 0;
+      const seconds = secondsRaw ? Number.parseInt(secondsRaw, 10) : 0;
+      if (years + months + weeks + days + hours + minutes + seconds <= 0) {
+        throw new RangeError('Zero ISO duration');
+      }
+      return subtractCalendarDuration(nowMs, {
+        years,
+        months,
+        weeks,
+        days,
+        hours,
+        minutes,
+        seconds,
+      });
+    }
+
+    return null;
+  }
+
+  /**
+   * @param {string} value
+   * @param {'before' | 'after' | 'date'} [operator]
+   * @param {number} [now]
+   * @returns {number}
+   */
+  function parseSearchDate(value, operator = 'after', now = Date.now()) {
+    const errorMessage = `${operator} must be an ISO date, YYYY-MM-DD, or relative span (e.g. 24h, 7d, P1W)`;
+    let normalized = unquoteSearchValue(value);
+    if (!normalized) {
+      throw new OfflineSearchQueryError(errorMessage);
+    }
+
+    if (/^date:/i.test(normalized)) {
+      normalized = unquoteSearchValue(normalized.slice(5));
+    }
+    if (operator !== 'before' && normalized.endsWith('/')) {
+      normalized = normalized.slice(0, -1).trim();
+    } else if (operator === 'before' && normalized.startsWith('/')) {
+      normalized = normalized.slice(1).trim();
+    }
+    if (!normalized || normalized.includes('/')) {
+      throw new OfflineSearchQueryError(errorMessage);
+    }
+
+    try {
+      const relative = tryParseRelativeDuration(normalized, now);
+      if (relative !== null) {
+        return relative;
+      }
+    } catch {
+      throw new OfflineSearchQueryError(errorMessage);
+    }
+
+    const dateOnlyMatch = normalized.match(STRICT_ISO_DATE_ONLY_RE);
+    if (dateOnlyMatch) {
+      const year = Number.parseInt(dateOnlyMatch[1], 10);
+      const month = Number.parseInt(dateOnlyMatch[2], 10);
+      const day = Number.parseInt(dateOnlyMatch[3], 10);
+      if (
+        month < 1 ||
+        month > 12 ||
+        day < 1 ||
+        day > daysInUtcMonth(year, month - 1)
+      ) {
+        throw new OfflineSearchQueryError(errorMessage);
+      }
+      return Date.UTC(year, month - 1, day, 0, 0, 0, 0);
+    }
+
+    if (!STRICT_ISO_DATETIME_RE.test(normalized)) {
+      throw new OfflineSearchQueryError(errorMessage);
+    }
+
+    const timestamp = Date.parse(normalized);
+    if (!Number.isFinite(timestamp)) {
+      throw new OfflineSearchQueryError(errorMessage);
+    }
+    return timestamp;
+  }
+
+  /**
+   * @param {string} raw
+   * @returns {string}
+   */
+  function normalizeDomainFilter(raw) {
+    let cleaned = unquoteSearchValue(raw).trim().toLowerCase();
+    if (!cleaned) {
+      throw new OfflineSearchQueryError('domain requires a value');
+    }
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(cleaned)) {
+      try {
+        cleaned = new URL(cleaned).hostname.toLowerCase();
+      } catch {
+        cleaned = cleaned.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '');
+      }
+    }
+    cleaned = (cleaned.split(/[/?#]/)[0] ?? '').trim();
+    const atIndex = cleaned.lastIndexOf('@');
+    if (atIndex !== -1) {
+      cleaned = cleaned.slice(atIndex + 1);
+    }
+    cleaned = cleaned.replace(/:\d+$/, '').replace(/^\.+|\.+$/g, '');
+    if (!cleaned || /\s/.test(cleaned) || !/[\p{L}\p{N}]/u.test(cleaned)) {
+      throw new OfflineSearchQueryError('domain must be a valid hostname');
+    }
+    return cleaned;
+  }
+
+  /**
+   * @param {FtsTokenEntry[]} entries
+   * @returns {{ text: string, standaloneNegation: string | null, positiveTerms: string[] }}
+   */
+  function compileFtsEntries(entries) {
+    /** @type {string[]} */
+    const positiveParts = [];
+    /** @type {string[]} */
+    const negatedExprs = [];
+    /** @type {string[]} */
+    const positiveTerms = [];
+    let pendingOr = false;
+
+    for (const entry of entries) {
+      if (entry.kind === 'or') {
+        if (positiveParts.length > 0) {
+          pendingOr = true;
+        }
+        continue;
+      }
+
+      const expr = formatFtsColumnExpr(entry.target, entry.phrase);
+      if (!expr) continue;
+
+      if (entry.negated) {
+        negatedExprs.push(expr);
+        pendingOr = false;
+        continue;
+      }
+
+      const joinedWords = entry.words.join(' ');
+      if (joinedWords && !positiveTerms.includes(joinedWords)) {
+        positiveTerms.push(joinedWords);
+      }
+      if (pendingOr && positiveParts.length > 0) {
+        positiveParts.push('OR', expr);
+      } else {
+        positiveParts.push(expr);
+      }
+      pendingOr = false;
+    }
+
+    const positiveExpr = positiveParts.join(' ');
+    const negationExpr = negatedExprs.map((expr) => `NOT ${expr}`).join(' ');
+
+    if (!positiveExpr) {
+      return {
+        text: negationExpr,
+        standaloneNegation: negatedExprs.length
+          ? negatedExprs.join(' OR ')
+          : null,
+        positiveTerms,
+      };
+    }
+    if (!negationExpr) {
+      return { text: positiveExpr, standaloneNegation: null, positiveTerms };
+    }
+    const wrappedPositive = positiveParts.includes('OR')
+      ? `(${positiveExpr})`
+      : positiveExpr;
+    return {
+      text: `${wrappedPositive} ${negationExpr}`,
+      standaloneNegation: null,
+      positiveTerms,
+    };
+  }
+
+  /**
+   * @param {SearchFilters} filters
+   * @param {'excludeFeeds' | 'excludeCategories' | 'title' | 'excludeTitle' | 'author' | 'excludeAuthor' | 'content' | 'excludeContent' | 'url' | 'excludeUrl' | 'domain' | 'excludeDomain'} key
+   * @param {string} value
+   */
+  function pushSearchFilterValue(filters, key, value) {
+    const existing = filters[key];
+    if (existing) {
+      existing.push(value);
+    } else {
+      filters[key] = [value];
+    }
+  }
+
+  /**
+   * @param {SearchFilters} filters
+   * @param {string} rawValue
+   * @param {boolean} negated
+   * @param {number} now
+   */
+  function applySearchDateOperator(filters, rawValue, negated, now) {
+    if (negated) {
+      throw new OfflineSearchQueryError('Date filters do not support negation');
+    }
+    const value = unquoteSearchValue(rawValue);
+    if (!value) {
+      throw new OfflineSearchQueryError('date requires a value');
+    }
+    const slashIndex = value.indexOf('/');
+    if (slashIndex !== -1) {
+      const startPart = value.slice(0, slashIndex).trim();
+      const endPart = value.slice(slashIndex + 1).trim();
+      if (!startPart && !endPart) {
+        throw new OfflineSearchQueryError(
+          'date must be an ISO date, YYYY-MM-DD, or relative span (e.g. 24h, 7d, P1W)',
+        );
+      }
+      if (startPart) {
+        filters.after = parseSearchDate(startPart, 'date', now);
+      } else {
+        delete filters.after;
+      }
+      if (endPart) {
+        filters.before = parseSearchDate(endPart, 'date', now);
+      } else {
+        delete filters.before;
+      }
+      return;
+    }
+
+    const exactDayMatch = value.match(STRICT_ISO_DATE_ONLY_RE);
+    if (exactDayMatch) {
+      const startOfDay = parseSearchDate(value, 'date', now);
+      filters.after = startOfDay;
+      filters.before = startOfDay + 86_400_000;
+      return;
+    }
+
+    filters.after = parseSearchDate(value, 'date', now);
+    delete filters.before;
+  }
+
+  /**
+   * @param {string} rawValue
+   * @returns {ExplicitSearchStateFilter[]}
+   */
+  function parseStateTokenValues(rawValue) {
+    const unquoted = unquoteSearchValue(rawValue);
+    if (!unquoted) {
+      throw new OfflineSearchQueryError('is requires a value');
+    }
+    const rawParts = unquoted.toLowerCase().split(',');
+    /** @type {ExplicitSearchStateFilter[]} */
+    const states = [];
+    for (const rawPart of rawParts) {
+      const state = rawPart.trim();
+      if (!state) {
+        throw new OfflineSearchQueryError('is requires a value');
+      }
+      if (!isExplicitSearchStateFilter(state)) {
+        throw new OfflineSearchQueryError(`Unsupported is:${state} filter`);
+      }
+      states.push(state);
+    }
+    return states;
+  }
+
+  /**
+   * @param {SearchFilters} filters
+   */
+  function clearStateFilters(filters) {
+    delete filters.unread;
+    delete filters.read;
+    delete filters.saved;
+    delete filters.hidden;
+    delete filters.excludeHidden;
+    delete filters.rejected;
+  }
+
+  /**
+   * @param {SearchFilters} filters
+   * @param {ExplicitSearchStateFilter} state
+   * @param {boolean} negated
+   */
+  function applyRecognizedStateFilter(filters, state, negated) {
+    if (negated) {
+      if (state === 'unread') {
+        clearStateFilters(filters);
+        filters.read = true;
+        return;
+      }
+      if (state === 'read') {
+        clearStateFilters(filters);
+        filters.unread = true;
+        return;
+      }
+      if (state === 'hidden') {
+        clearStateFilters(filters);
+        filters.excludeHidden = true;
+        return;
+      }
+      throw new OfflineSearchQueryError(`Unsupported -is:${state} filter`);
+    }
+    clearStateFilters(filters);
+    filters[state] = true;
+  }
+
+  /**
+   * @param {SearchFilters} filters
+   * @returns {boolean}
+   */
+  function hasSearchFilters(filters) {
+    return Object.values(filters).some((val) =>
+      Array.isArray(val) ? val.length > 0 : val !== undefined,
+    );
+  }
+
+  /**
+   * @param {string} rawQuery
+   * @param {{ now?: number }} [options]
+   * @returns {ParsedSearchQuery}
+   */
+  function parseOfflineSearchQuery(rawQuery, options = {}) {
+    const queryStr = rawQuery.trim();
+    if (queryStr.length > MAX_SEARCH_LENGTH) {
+      throw new OfflineSearchQueryError(
+        `Search queries are limited to ${MAX_SEARCH_LENGTH} characters`,
+      );
+    }
+
+    const now = options.now ?? Date.now();
+    /** @type {SearchFilters} */
+    const filters = {};
+    /** @type {FtsTokenEntry[]} */
+    const ftsEntries = [];
+    const tokens = tokenizeSearchInput(queryStr);
+
+    for (let i = 0; i < tokens.length; i += 1) {
+      const rawToken = tokens[i];
+
+      if (rawToken === 'OR') {
+        ftsEntries.push({ kind: 'or' });
+        continue;
+      }
+
+      let negated = false;
+      let candidate = rawToken;
+
+      if (rawToken === 'NOT') {
+        if (i + 1 < tokens.length) {
+          const next = tokens[i + 1];
+          if (next !== 'OR' && next !== 'NOT') {
+            negated = true;
+            i += 1;
+            candidate = next;
+            if (candidate.startsWith('-') && candidate.length > 1) {
+              candidate = candidate.slice(1);
+            }
+          } else {
+            continue;
+          }
+        } else {
+          continue;
+        }
+      } else if (rawToken.startsWith('-') && rawToken.length > 1) {
+        negated = true;
+        candidate = rawToken.slice(1);
+      }
+
+      const operator = isQuotedSearchToken(candidate)
+        ? null
+        : candidate.match(/^([a-z][a-z_]*)\s*:(.*)$/i);
+
+      if (!operator || !KNOWN_SEARCH_OPERATORS.has(operator[1].toLowerCase())) {
+        const words = extractPhraseWords(candidate);
+        const phrase = words.length
+          ? `"${words.join(' ').replace(/"/g, '""')}"`
+          : '';
+        if (phrase) {
+          ftsEntries.push({
+            kind: 'term',
+            target: 'all',
+            phrase,
+            words,
+            negated,
+          });
+        }
+        continue;
+      }
+
+      const name = operator[1].toLowerCase();
+      const value = unquoteSearchValue(operator[2]);
+      if (!value) {
+        throw new OfflineSearchQueryError(`${name} requires a value`);
+      }
+
+      switch (name) {
+        case 'feed':
+        case 'from':
+          if (negated) {
+            pushSearchFilterValue(filters, 'excludeFeeds', value);
+          } else {
+            filters.feed = value;
+          }
+          break;
+        case 'category': {
+          const normalizedCat = normalizeCategoryValue(value);
+          if (!normalizedCat) {
+            throw new OfflineSearchQueryError('category requires a value');
+          }
+          if (negated) {
+            pushSearchFilterValue(filters, 'excludeCategories', normalizedCat);
+          } else {
+            filters.category = normalizedCat;
+          }
+          break;
+        }
+        case 'before':
+          if (negated) {
+            throw new OfflineSearchQueryError(
+              'before filter does not support negation',
+            );
+          }
+          filters.before = parseSearchDate(value, 'before', now);
+          break;
+        case 'after':
+          if (negated) {
+            throw new OfflineSearchQueryError(
+              'after filter does not support negation',
+            );
+          }
+          filters.after = parseSearchDate(value, 'after', now);
+          break;
+        case 'date':
+          applySearchDateOperator(filters, value, negated, now);
+          break;
+        case 'is': {
+          const states = parseStateTokenValues(operator[2]);
+          for (const state of states) {
+            applyRecognizedStateFilter(filters, state, negated);
+          }
+          break;
+        }
+        case 'title':
+        case 'intitle': {
+          const words = extractPhraseWords(value);
+          const phrase = words.length
+            ? `"${words.join(' ').replace(/"/g, '""')}"`
+            : '';
+          if (!phrase) {
+            throw new OfflineSearchQueryError(
+              `${name} requires a searchable word`,
+            );
+          }
+          if (negated) pushSearchFilterValue(filters, 'excludeTitle', value);
+          else pushSearchFilterValue(filters, 'title', value);
+          ftsEntries.push({
+            kind: 'term',
+            target: 'title',
+            phrase,
+            words,
+            negated,
+          });
+          break;
+        }
+        case 'author': {
+          const words = extractPhraseWords(value);
+          const phrase = words.length
+            ? `"${words.join(' ').replace(/"/g, '""')}"`
+            : '';
+          if (!phrase) {
+            throw new OfflineSearchQueryError(
+              'author requires a searchable word',
+            );
+          }
+          if (negated) pushSearchFilterValue(filters, 'excludeAuthor', value);
+          else pushSearchFilterValue(filters, 'author', value);
+          ftsEntries.push({
+            kind: 'term',
+            target: 'author',
+            phrase,
+            words,
+            negated,
+          });
+          break;
+        }
+        case 'content':
+        case 'intext': {
+          const words = extractPhraseWords(value);
+          const phrase = words.length
+            ? `"${words.join(' ').replace(/"/g, '""')}"`
+            : '';
+          if (!phrase) {
+            throw new OfflineSearchQueryError(
+              `${name} requires a searchable word`,
+            );
+          }
+          if (negated) pushSearchFilterValue(filters, 'excludeContent', value);
+          else pushSearchFilterValue(filters, 'content', value);
+          ftsEntries.push({
+            kind: 'term',
+            target: 'content',
+            phrase,
+            words,
+            negated,
+          });
+          break;
+        }
+        case 'url':
+        case 'inurl': {
+          const cleaned = value.trim();
+          if (!cleaned) {
+            throw new OfflineSearchQueryError(`${name} requires a value`);
+          }
+          if (negated) pushSearchFilterValue(filters, 'excludeUrl', cleaned);
+          else pushSearchFilterValue(filters, 'url', cleaned);
+          break;
+        }
+        case 'domain': {
+          const domain = normalizeDomainFilter(value);
+          if (negated) pushSearchFilterValue(filters, 'excludeDomain', domain);
+          else filters.domain = [domain];
+          break;
+        }
+      }
+    }
+
+    const compiled = compileFtsEntries(ftsEntries);
+    const hasFilters = hasSearchFilters(filters);
+    if (queryStr && !compiled.text && !hasFilters) {
+      throw new OfflineSearchQueryError(EMPTY_SEARCH_QUERY_MESSAGE);
+    }
+
+    return {
+      text: compiled.text,
+      standaloneNegation: compiled.standaloneNegation,
+      positiveTerms: compiled.positiveTerms,
+      ftsEntries,
+      filters,
+      tokens,
+    };
+  }
+
+  /**
+   * @param {Pick<ParsedSearchQuery, 'text' | 'filters'>} parsed
+   * @param {SearchSort} [requestedSort]
+   * @returns {SearchSort}
+   */
+  function resolveOfflineSearchSort(parsed, requestedSort) {
+    if (
+      requestedSort !== undefined &&
+      requestedSort !== 'recent' &&
+      requestedSort !== 'relevance'
+    ) {
+      throw new OfflineSearchQueryError('sort must be recent or relevance');
+    }
+    if (!parsed.text && !hasSearchFilters(parsed.filters)) {
+      return 'recent';
+    }
+    return requestedSort ?? 'relevance';
+  }
+
+  /**
+   * @param {string} source
+   * @param {number} start
+   * @returns {number}
+   */
+  function findSearchTagEnd(source, start) {
+    let quote = 0;
+    for (let i = start; i < source.length; i += 1) {
+      const code = source.charCodeAt(i);
+      if (quote !== 0) {
+        if (code === quote) quote = 0;
+      } else if (code === 0x22 || code === 0x27) {
+        quote = code;
+      } else if (code === 0x3e) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  /**
+   * @param {string} source
+   * @param {number} attrStart
+   * @param {number} openEnd
+   * @returns {boolean}
+   */
+  function isSearchSelfClosingOpenTag(source, attrStart, openEnd) {
+    let pos = openEnd - 1;
+    while (pos >= attrStart) {
+      const code = source.charCodeAt(pos);
+      if (
+        code !== 0x20 &&
+        code !== 0x09 &&
+        code !== 0x0a &&
+        code !== 0x0c &&
+        code !== 0x0d
+      ) {
+        break;
+      }
+      pos -= 1;
+    }
+    return pos >= attrStart && source.charCodeAt(pos) === 0x2f;
+  }
+
+  /**
+   * @param {string} source
+   * @param {number} start
+   * @param {'script' | 'style'} tagName
+   * @returns {number}
+   */
+  function findSearchRawTextCloseEnd(source, start, tagName) {
+    const lower = source.toLowerCase();
+    const needle = `</${tagName}`;
+    let searchPos = start;
+    while (searchPos < source.length) {
+      const closeIdx = lower.indexOf(needle, searchPos);
+      if (closeIdx === -1) return -1;
+      const afterIdx = closeIdx + needle.length;
+      if (afterIdx >= source.length) return -1;
+      const afterCode = source.charCodeAt(afterIdx);
+      const isCont =
+        (afterCode >= 0x41 && afterCode <= 0x5a) ||
+        (afterCode >= 0x61 && afterCode <= 0x7a) ||
+        (afterCode >= 0x30 && afterCode <= 0x39) ||
+        afterCode === 0x2d ||
+        afterCode === 0x5f ||
+        afterCode === 0x3a;
+      if (!isCont) {
+        const gtIdx = source.indexOf('>', afterIdx);
+        return gtIdx === -1 ? -1 : gtIdx + 1;
+      }
+      searchPos = afterIdx;
+    }
+    return -1;
+  }
+
+  /**
+   * @param {string} value
+   * @returns {string}
+   */
+  function unwrapSearchCdataLinear(value) {
+    let cdataStart = value.indexOf('<![CDATA[');
+    if (cdataStart === -1) return value;
+
+    /** @type {string[]} */
+    const parts = [];
+    let cursor = 0;
+    while (cdataStart !== -1) {
+      if (cdataStart > cursor) parts.push(value.slice(cursor, cdataStart));
+      const contentStart = cdataStart + 9;
+      const cdataEnd = value.indexOf(']]>', contentStart);
+      if (cdataEnd === -1) {
+        parts.push(value.slice(contentStart));
+        cursor = value.length;
+        break;
+      }
+      parts.push(value.slice(contentStart, cdataEnd));
+      cursor = cdataEnd + 3;
+      cdataStart = value.indexOf('<![CDATA[', cursor);
+    }
+    if (cursor < value.length) parts.push(value.slice(cursor));
+    return parts.join('');
+  }
+
+  /**
+   * @param {string} rawValue
+   * @returns {string}
+   */
+  function stripRawSearchHtmlMarkup(rawValue) {
+    const source = unwrapSearchCdataLinear(rawValue);
+    let firstLt = source.indexOf('<');
+    if (firstLt === -1) return source;
+
+    /** @type {string[]} */
+    const chunks = [];
+    let textStart = 0;
+    let scanPos = firstLt;
+
+    while (scanPos < source.length) {
+      const lt = firstLt !== -1 ? firstLt : source.indexOf('<', scanPos);
+      firstLt = -1;
+      if (lt === -1 || lt + 1 >= source.length) break;
+
+      if (source.startsWith('<!--', lt)) {
+        if (lt > textStart) chunks.push(source.slice(textStart, lt));
+        chunks.push(' ');
+        if (source.charCodeAt(lt + 4) === 0x3e) {
+          textStart = lt + 5;
+          scanPos = textStart;
+          continue;
+        }
+        if (
+          source.charCodeAt(lt + 4) === 0x2d &&
+          source.charCodeAt(lt + 5) === 0x3e
+        ) {
+          textStart = lt + 6;
+          scanPos = textStart;
+          continue;
+        }
+        const commentEnd = source.indexOf('-->', lt + 4);
+        if (commentEnd === -1) {
+          textStart = source.length;
+          break;
+        }
+        textStart = commentEnd + 3;
+        scanPos = textStart;
+        continue;
+      }
+
+      if (source.charCodeAt(lt + 1) === 0x3f) {
+        if (lt > textStart) chunks.push(source.slice(textStart, lt));
+        chunks.push(' ');
+        const piEnd = source.indexOf('?>', lt + 2);
+        if (piEnd === -1) {
+          textStart = source.length;
+          break;
+        }
+        textStart = piEnd + 2;
+        scanPos = textStart;
+        continue;
+      }
+
+      const head = source.slice(lt + 1, lt + 8).toLowerCase();
+      if (
+        head.startsWith('script') &&
+        (lt + 7 >= source.length || !/[a-z0-9_:-]/i.test(source.charAt(lt + 7)))
+      ) {
+        if (lt > textStart) chunks.push(source.slice(textStart, lt));
+        chunks.push(' ');
+        const openEnd = findSearchTagEnd(source, lt + 7);
+        if (openEnd === -1) {
+          textStart = source.length;
+          break;
+        }
+        if (isSearchSelfClosingOpenTag(source, lt + 7, openEnd)) {
+          textStart = openEnd + 1;
+          scanPos = textStart;
+          continue;
+        }
+        const closeEnd = findSearchRawTextCloseEnd(
+          source,
+          openEnd + 1,
+          'script',
+        );
+        if (closeEnd === -1) {
+          textStart = source.length;
+          break;
+        }
+        textStart = closeEnd;
+        scanPos = textStart;
+        continue;
+      }
+
+      if (
+        head.startsWith('style') &&
+        (lt + 6 >= source.length || !/[a-z0-9_:-]/i.test(source.charAt(lt + 6)))
+      ) {
+        if (lt > textStart) chunks.push(source.slice(textStart, lt));
+        chunks.push(' ');
+        const openEnd = findSearchTagEnd(source, lt + 6);
+        if (openEnd === -1) {
+          textStart = source.length;
+          break;
+        }
+        if (isSearchSelfClosingOpenTag(source, lt + 6, openEnd)) {
+          textStart = openEnd + 1;
+          scanPos = textStart;
+          continue;
+        }
+        const closeEnd = findSearchRawTextCloseEnd(
+          source,
+          openEnd + 1,
+          'style',
+        );
+        if (closeEnd === -1) {
+          textStart = source.length;
+          break;
+        }
+        textStart = closeEnd;
+        scanPos = textStart;
+        continue;
+      }
+
+      const c1 = source.charCodeAt(lt + 1);
+      const isStartOrDecl =
+        (c1 >= 0x41 && c1 <= 0x5a) || (c1 >= 0x61 && c1 <= 0x7a) || c1 === 0x21;
+      const c2 = source.charCodeAt(lt + 2);
+      const isCloseTag =
+        c1 === 0x2f &&
+        ((c2 >= 0x41 && c2 <= 0x5a) || (c2 >= 0x61 && c2 <= 0x7a));
+      if (isStartOrDecl || isCloseTag) {
+        if (lt > textStart) chunks.push(source.slice(textStart, lt));
+        chunks.push(' ');
+        const tagEnd = findSearchTagEnd(source, isCloseTag ? lt + 3 : lt + 2);
+        if (tagEnd === -1) {
+          textStart = source.length;
+          break;
+        }
+        textStart = tagEnd + 1;
+        scanPos = textStart;
+        continue;
+      }
+
+      scanPos = lt + 1;
+    }
+
+    if (textStart < source.length) {
+      chunks.push(source.slice(textStart));
+    }
+    return chunks.length === 1 ? chunks[0] : chunks.join('');
+  }
+
+  /**
+   * @param {string | null | undefined} value
+   * @returns {string}
+   */
+  function stripSearchHtml(value) {
+    if (!value) return '';
+    return decodeOfflineEntities(stripRawSearchHtmlMarkup(value))
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  /**
+   * @param {string} value
+   * @returns {string}
+   */
+  function foldSearchDiacritics(value) {
+    return value
+      .normalize('NFD')
+      .replace(/\p{M}+/gu, '')
+      .toLowerCase();
+  }
+
+  /**
+   * @param {string} raw
+   * @returns {string[]}
+   */
+  function tokenizeNormalizedWords(raw) {
+    return extractPhraseWords(foldSearchDiacritics(raw));
+  }
+
+  /**
+   * @param {readonly string[]} fieldTokens
+   * @param {readonly string[]} phraseTokens
+   * @returns {number}
+   */
+  function countPhraseOccurrences(fieldTokens, phraseTokens) {
+    const phraseLen = phraseTokens.length;
+    if (phraseLen === 0 || fieldTokens.length < phraseLen) return 0;
+    let matches = 0;
+    const limit = fieldTokens.length - phraseLen;
+    for (let i = 0; i <= limit; i += 1) {
+      let matched = true;
+      for (let j = 0; j < phraseLen; j += 1) {
+        if (fieldTokens[i + j] !== phraseTokens[j]) {
+          matched = false;
+          break;
+        }
+      }
+      if (matched) matches += 1;
+    }
+    return matches;
+  }
+
+  /**
+   * @param {string} rawUrl
+   * @returns {string}
+   */
+  function extractUrlHost(rawUrl) {
+    const trimmed = rawUrl.trim().toLowerCase();
+    if (!trimmed) return '';
+    try {
+      return new URL(trimmed).hostname.toLowerCase();
+    } catch {
+      let rest = trimmed.includes('://')
+        ? trimmed.slice(trimmed.indexOf('://') + 3)
+        : trimmed;
+      rest = rest.split(/[/?#]/)[0] ?? '';
+      const atIdx = rest.lastIndexOf('@');
+      if (atIdx !== -1) rest = rest.slice(atIdx + 1);
+      return rest.replace(/:\d+$/, '');
+    }
+  }
+
+  /**
+   * @param {string} articleUrl
+   * @param {string} domainFilter
+   * @returns {boolean}
+   */
+  function matchesDomainHost(articleUrl, domainFilter) {
+    const host = extractUrlHost(articleUrl);
+    if (!host) return false;
+    const target = domainFilter.trim().toLowerCase();
+    return host === target || host.endsWith(`.${target}`);
+  }
+
+  /**
+   * @param {CachedSearchableArticle} article
+   * @param {string} needleRaw
+   * @param {SearchFeedMetadata} [fallbackFeed]
+   * @returns {boolean}
+   */
+  function matchesFeedPredicate(article, needleRaw, fallbackFeed) {
+    const needle = needleRaw.trim().toLowerCase();
+    if (!needle) return false;
+    const feedId = (article.feed_id ?? '').trim().toLowerCase();
+    /**
+     * @param {string} value
+     * @returns {string}
+     */
+    const trimUrlSlash = (value) =>
+      value.length > 1 ? value.replace(/\/+$/, '') : value;
+    const normalizedNeedleUrl = trimUrlSlash(needle);
+    const feedTitle = (article.feed_title ?? fallbackFeed?.title ?? '')
+      .trim()
+      .toLowerCase();
+    const feedUrl = (article.feed_url ?? fallbackFeed?.url ?? '')
+      .trim()
+      .toLowerCase();
+    const feedSiteUrl = (article.feed_site_url ?? fallbackFeed?.site_url ?? '')
+      .trim()
+      .toLowerCase();
+    return (
+      feedId === needle ||
+      feedTitle === needle ||
+      feedUrl === needle ||
+      (Boolean(feedUrl) && trimUrlSlash(feedUrl) === normalizedNeedleUrl) ||
+      feedSiteUrl === needle ||
+      (Boolean(feedSiteUrl) &&
+        trimUrlSlash(feedSiteUrl) === normalizedNeedleUrl) ||
+      feedTitle.includes(needle)
+    );
+  }
+
+  /**
+   * @param {CachedSearchableArticle} article
+   * @param {string} needleRaw
+   * @param {string} resolvedFeedCategory
+   * @returns {boolean}
+   */
+  function matchesCategoryPredicate(article, needleRaw, resolvedFeedCategory) {
+    const needle = normalizeCategoryKeyValue(needleRaw);
+    if (!needle) return false;
+    const feedCatLower = normalizeCategoryKeyValue(resolvedFeedCategory);
+    const itemCatsLower = (article.categories ?? '').toLowerCase();
+    return feedCatLower === needle || itemCatsLower.includes(needle);
+  }
+
+  /**
+   * @param {FtsClauseItem} item
+   * @param {TokenizedArticleFields} fields
+   * @returns {boolean}
+   */
+  function clauseMatchesFields(item, fields) {
+    const phrase = item.words
+      .map((w) => foldSearchDiacritics(w))
+      .filter(Boolean);
+    if (phrase.length === 0) return true;
+    if (item.target === 'title') {
+      return countPhraseOccurrences(fields.title, phrase) > 0;
+    }
+    if (item.target === 'author') {
+      return countPhraseOccurrences(fields.author, phrase) > 0;
+    }
+    if (item.target === 'content') {
+      return (
+        countPhraseOccurrences(fields.summary, phrase) > 0 ||
+        countPhraseOccurrences(fields.content, phrase) > 0
+      );
+    }
+    for (const { key } of SEARCH_FIELD_WEIGHTS) {
+      if (countPhraseOccurrences(fields[key], phrase) > 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * @param {readonly FtsTokenEntry[]} entries
+   * @param {TokenizedArticleFields} fields
+   * @returns {{ matched: boolean, positiveClauses: FtsClauseItem[] }}
+   */
+  function evaluateOfflineFtsClauses(entries, fields) {
+    if (entries.length === 0) {
+      return { matched: true, positiveClauses: [] };
+    }
+
+    for (const entry of entries) {
+      if (
+        entry.kind === 'term' &&
+        entry.negated &&
+        clauseMatchesFields(entry, fields)
+      ) {
+        return { matched: false, positiveClauses: [] };
+      }
+    }
+
+    /** @type {FtsClauseItem[][]} */
+    const orGroups = [];
+    /** @type {FtsClauseItem[]} */
+    const positiveClauses = [];
+    let pendingOr = false;
+
+    for (const entry of entries) {
+      if (entry.kind === 'or') {
+        if (orGroups.length > 0) pendingOr = true;
+        continue;
+      }
+      if (entry.negated) {
+        pendingOr = false;
+        continue;
+      }
+      positiveClauses.push(entry);
+      if (pendingOr && orGroups.length > 0) {
+        orGroups[orGroups.length - 1].push(entry);
+      } else {
+        orGroups.push([entry]);
+      }
+      pendingOr = false;
+    }
+
+    for (const group of orGroups) {
+      if (!group.some((item) => clauseMatchesFields(item, fields))) {
+        return { matched: false, positiveClauses };
+      }
+    }
+
+    return { matched: true, positiveClauses };
+  }
+
+  /**
+   * @param {Pick<CachedSearchableArticle, 'published_at' | 'fetched_at'>} article
+   * @returns {number | null}
+   */
+  function effectivePublicationTimestamp(article) {
+    if (
+      typeof article.published_at === 'number' &&
+      Number.isFinite(article.published_at)
+    ) {
+      return article.published_at;
+    }
+    if (
+      typeof article.fetched_at === 'number' &&
+      Number.isFinite(article.fetched_at)
+    ) {
+      return article.fetched_at;
+    }
+    return null;
+  }
+
+  /**
+   * @param {CachedSearchableArticle} article
+   * @returns {number | null}
+   */
+  function effectiveReadTimestamp(article) {
+    for (const candidate of [
+      article.read_at,
+      article.updated_at,
+      article.fetched_at,
+      article.updatedAt,
+      article.published_at,
+    ]) {
+      if (typeof candidate === 'number' && Number.isFinite(candidate)) {
+        return candidate;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * @param {CachedSearchableArticle} article
+   * @param {number} nowMs
+   * @returns {number}
+   */
+  function computeOfflinePersonalizedRankScore(article, nowMs) {
+    if (
+      typeof article.offline_rank_score === 'number' &&
+      Number.isFinite(article.offline_rank_score)
+    ) {
+      return article.offline_rank_score;
+    }
+    if (
+      typeof article.rank_score === 'number' &&
+      Number.isFinite(article.rank_score)
+    ) {
+      return article.rank_score;
+    }
+    const baseScore =
+      typeof article.combined_score === 'number' &&
+      Number.isFinite(article.combined_score) &&
+      article.combined_score !== 0
+        ? article.combined_score
+        : typeof article.heuristic_score === 'number' &&
+            Number.isFinite(article.heuristic_score)
+          ? article.heuristic_score
+          : 0;
+    const pubTs = effectivePublicationTimestamp(article);
+    if (pubTs === null) {
+      return baseScore;
+    }
+    const ageMs = nowMs - pubTs;
+    const recentBoost =
+      ageMs <= 86_400_000 ? 8 : ageMs <= 3 * 86_400_000 ? 4 : 0;
+    const ageDays = Math.max(0, ageMs / 86_400_000);
+    const decay = Math.min(18, ageDays / 45);
+    return baseScore + recentBoost - decay;
+  }
+
+  /**
+   * @param {TokenizedArticleFields} fields
+   * @param {readonly FtsClauseItem[]} positiveClauses
+   * @param {number} personalizedRank
+   * @returns {number}
+   */
+  function scorePositiveFtsRelevance(
+    fields,
+    positiveClauses,
+    personalizedRank,
+  ) {
+    /** @type {Set<string>} */
+    const seen = new Set();
+    let lexicalScore = 0;
+
+    for (const clause of positiveClauses) {
+      const phrase = clause.words
+        .map((w) => foldSearchDiacritics(w))
+        .filter(Boolean);
+      if (phrase.length === 0) continue;
+      const signature = `${clause.target}:${phrase.join(' ')}`;
+      if (seen.has(signature)) continue;
+      seen.add(signature);
+
+      const candidateWeights =
+        clause.target === 'title'
+          ? SEARCH_FIELD_WEIGHTS.filter((w) => w.key === 'title')
+          : clause.target === 'author'
+            ? SEARCH_FIELD_WEIGHTS.filter((w) => w.key === 'author')
+            : clause.target === 'content'
+              ? SEARCH_FIELD_WEIGHTS.filter(
+                  (w) => w.key === 'summary' || w.key === 'content',
+                )
+              : SEARCH_FIELD_WEIGHTS;
+
+      let matchedAny = false;
+      for (const { key, weight } of candidateWeights) {
+        const count = countPhraseOccurrences(fields[key], phrase);
+        if (count > 0) {
+          matchedAny = true;
+          lexicalScore += (count / (count + 1.2)) * weight;
+        }
+      }
+      if (matchedAny) {
+        lexicalScore += 10;
+      }
+    }
+
+    const clampedRank = Math.max(-25, Math.min(120, personalizedRank));
+    return lexicalScore + 0.05 * clampedRank;
+  }
+
+  /**
+   * @param {CachedSearchableArticle} article
+   * @param {ParsedSearchQuery} parsed
+   * @param {{
+   *   fallbackFeed?: SearchFeedMetadata,
+   *   sort: SearchSort,
+   *   nowMs: number,
+   *   constrainToVisibleStream: boolean
+   * }} options
+   * @returns {{ matched: boolean, score: number, sortTimestamp: number }}
+   */
+  function evaluateSingleArticleMatch(article, parsed, options) {
+    const { filters } = parsed;
+    const { fallbackFeed, sort, nowMs, constrainToVisibleStream } = options;
+
+    const isRead = Boolean(article.read);
+    const isSaved = Boolean(article.saved);
+    const isHidden = Boolean(article.hidden);
+    const isRejected = Boolean(article.rejected || article.thumbs_down);
+    const isPureHideOnOpenRead =
+      isRead &&
+      article.cleared_at == null &&
+      (Boolean(article.hide_on_open || article.hidden_by_open) ||
+        article.hide_reason === 'hide_on_open') &&
+      article.hide_reason !== 'manual_hide' &&
+      article.hide_reason !== 'preference_model' &&
+      article.hide_reason !== 'rejected' &&
+      !isRejected;
+
+    if (article.cleared_at != null && !isSaved) {
+      return { matched: false, score: 0, sortTimestamp: 0 };
+    }
+
+    const rawEnabled = article.feed_enabled ?? fallbackFeed?.enabled;
+    const isFeedEnabled = rawEnabled !== false && rawEnabled !== 0;
+
+    if (constrainToVisibleStream) {
+      if (
+        !filters.feed &&
+        !filters.saved &&
+        !filters.hidden &&
+        !filters.rejected &&
+        !isFeedEnabled
+      ) {
+        return { matched: false, score: 0, sortTimestamp: 0 };
+      }
+
+      if (filters.excludeHidden) {
+        if (isHidden || (!filters.rejected && !filters.saved && isRejected)) {
+          return { matched: false, score: 0, sortTimestamp: 0 };
+        }
+      } else if (!filters.hidden && !filters.rejected && !filters.saved) {
+        if ((isHidden && !isPureHideOnOpenRead) || isRejected) {
+          return { matched: false, score: 0, sortTimestamp: 0 };
+        }
+      }
+    } else if (filters.excludeHidden && isHidden) {
+      return { matched: false, score: 0, sortTimestamp: 0 };
+    }
+
+    if (filters.unread && isRead) {
+      return { matched: false, score: 0, sortTimestamp: 0 };
+    }
+    if (filters.read && !isRead) {
+      return { matched: false, score: 0, sortTimestamp: 0 };
+    }
+    if (filters.saved && !isSaved) {
+      return { matched: false, score: 0, sortTimestamp: 0 };
+    }
+    if (filters.hidden && !isHidden) {
+      return { matched: false, score: 0, sortTimestamp: 0 };
+    }
+    if (filters.rejected && !isRejected) {
+      return { matched: false, score: 0, sortTimestamp: 0 };
+    }
+
+    if (
+      filters.feed &&
+      !matchesFeedPredicate(article, filters.feed, fallbackFeed)
+    ) {
+      return { matched: false, score: 0, sortTimestamp: 0 };
+    }
+    if (
+      filters.excludeFeeds?.some((f) =>
+        matchesFeedPredicate(article, f, fallbackFeed),
+      )
+    ) {
+      return { matched: false, score: 0, sortTimestamp: 0 };
+    }
+
+    const resolvedFeedTitle = (
+      article.feed_title ??
+      fallbackFeed?.title ??
+      ''
+    ).trim();
+    const resolvedFeedCategory = normalizeCategoryValue(
+      article.feed_category ?? fallbackFeed?.category ?? '',
+    );
+
+    if (
+      filters.category &&
+      !matchesCategoryPredicate(article, filters.category, resolvedFeedCategory)
+    ) {
+      return { matched: false, score: 0, sortTimestamp: 0 };
+    }
+    if (
+      filters.excludeCategories?.some((c) =>
+        matchesCategoryPredicate(article, c, resolvedFeedCategory),
+      )
+    ) {
+      return { matched: false, score: 0, sortTimestamp: 0 };
+    }
+
+    const pubTimestamp = effectivePublicationTimestamp(article);
+    if (filters.before !== undefined) {
+      if (pubTimestamp === null || !(pubTimestamp < filters.before)) {
+        return { matched: false, score: 0, sortTimestamp: 0 };
+      }
+    }
+    if (filters.after !== undefined) {
+      if (pubTimestamp === null || !(pubTimestamp >= filters.after)) {
+        return { matched: false, score: 0, sortTimestamp: 0 };
+      }
+    }
+
+    const lowerUrl = (article.url || '').toLowerCase();
+    if (
+      filters.url?.some((sub) => !lowerUrl.includes(sub.trim().toLowerCase()))
+    ) {
+      return { matched: false, score: 0, sortTimestamp: 0 };
+    }
+    if (
+      filters.excludeUrl?.some((sub) =>
+        lowerUrl.includes(sub.trim().toLowerCase()),
+      )
+    ) {
+      return { matched: false, score: 0, sortTimestamp: 0 };
+    }
+
+    if (
+      filters.domain?.some((dom) => !matchesDomainHost(article.url || '', dom))
+    ) {
+      return { matched: false, score: 0, sortTimestamp: 0 };
+    }
+    if (
+      filters.excludeDomain?.some((dom) =>
+        matchesDomainHost(article.url || '', dom),
+      )
+    ) {
+      return { matched: false, score: 0, sortTimestamp: 0 };
+    }
+
+    const entries = parsed.ftsEntries ?? [];
+    let score = 0;
+
+    if (entries.length > 0) {
+      /** @type {TokenizedArticleFields} */
+      const fields = {
+        title: tokenizeNormalizedWords(stripSearchHtml(article.title)),
+        author: tokenizeNormalizedWords(stripSearchHtml(article.author)),
+        summary: tokenizeNormalizedWords(stripSearchHtml(article.summary)),
+        content: tokenizeNormalizedWords(stripSearchHtml(article.content)),
+        feedTitle: tokenizeNormalizedWords(stripSearchHtml(resolvedFeedTitle)),
+        category: tokenizeNormalizedWords(
+          stripSearchHtml(
+            `${resolvedFeedCategory} ${article.categories ?? ''}`,
+          ),
+        ),
+      };
+      const evaluated = evaluateOfflineFtsClauses(entries, fields);
+      if (!evaluated.matched) {
+        return { matched: false, score: 0, sortTimestamp: 0 };
+      }
+      if (sort === 'relevance') {
+        const personalized = computeOfflinePersonalizedRankScore(
+          article,
+          nowMs,
+        );
+        score =
+          evaluated.positiveClauses.length > 0
+            ? scorePositiveFtsRelevance(
+                fields,
+                evaluated.positiveClauses,
+                personalized,
+              )
+            : personalized;
+      }
+    } else if (sort === 'relevance') {
+      score = computeOfflinePersonalizedRankScore(article, nowMs);
+    }
+
+    const isReadOrder = Boolean(filters.read && !filters.unread);
+    const sortTimestamp = isReadOrder
+      ? (effectiveReadTimestamp(article) ?? 0)
+      : (pubTimestamp ?? 0);
+
+    return { matched: true, score, sortTimestamp };
+  }
+
+  /**
+   * @template {CachedSearchableArticle} T
+   * @param {readonly T[]} articles
+   * @param {{
+   *   query?: string,
+   *   sort?: SearchSort,
+   *   feeds?: readonly SearchFeedMetadata[],
+   *   now?: number,
+   *   constrainToVisibleStream?: boolean,
+   *   preserveRankTieBreakWhenUnqueried?: boolean
+   * }} [options]
+   * @returns {{ parsed: ParsedSearchQuery, sort: SearchSort, total: number, articles: T[] }}
+   */
+  function searchOfflineCachedArticles(articles, options = {}) {
+    const nowMs = options.now ?? Date.now();
+    const rawQuery = options.query ?? '';
+    const constrainToVisibleStream = options.constrainToVisibleStream !== false;
+    const parsed = parseOfflineSearchQuery(rawQuery, { now: nowMs });
+    const hasCriteria = Boolean(
+      parsed.text || hasSearchFilters(parsed.filters),
+    );
+    const sort = resolveOfflineSearchSort(parsed, options.sort);
+
+    /** @type {Map<string, SearchFeedMetadata>} */
+    const feedMap = new Map();
+    for (const feed of options.feeds ?? []) {
+      if (feed?.id) {
+        feedMap.set(feed.id, feed);
+      }
+    }
+
+    /** @type {Array<{ article: T, score: number, timestamp: number }>} */
+    const matched = [];
+    for (const article of articles) {
+      const fallbackFeed = article.feed_id
+        ? feedMap.get(article.feed_id)
+        : undefined;
+      const evaluation = evaluateSingleArticleMatch(article, parsed, {
+        fallbackFeed,
+        sort,
+        nowMs,
+        constrainToVisibleStream,
+      });
+      if (!evaluation.matched) continue;
+      matched.push({
+        article,
+        score: evaluation.score,
+        timestamp: evaluation.sortTimestamp,
+      });
+    }
+
+    const preserveRankTieBreak =
+      Boolean(options.preserveRankTieBreakWhenUnqueried) && !hasCriteria;
+
+    matched.sort((left, right) => {
+      if (sort === 'relevance' && right.score !== left.score) {
+        return right.score - left.score;
+      }
+      if (right.timestamp !== left.timestamp) {
+        return right.timestamp - left.timestamp;
+      }
+      if (
+        preserveRankTieBreak &&
+        left.timestamp === 0 &&
+        right.timestamp === 0
+      ) {
+        const rankDiff =
+          (right.article.offline_rank_score ?? -Infinity) -
+          (left.article.offline_rank_score ?? -Infinity);
+        if (rankDiff !== 0) return rankDiff;
+      }
+      return right.article.id.localeCompare(left.article.id);
+    });
+
+    return {
+      parsed,
+      sort,
+      total: matched.length,
+      articles: matched.map((entry) => entry.article),
+    };
+  }
+
+  /**
+   * @param {OfflineHideReason} reason
+   * @param {RecoveryReasonFilter} filter
+   * @returns {boolean}
+   */
+  function matchesActiveRecoveryReason(reason, filter) {
+    if (filter === 'all') return true;
+    if (filter === 'actionable') return reason !== 'hide_on_open';
+    return reason === filter;
+  }
+
+  /**
+   * @param {RecoveryArticle} article
+   * @returns {OfflineHideReason}
+   */
+  function effectiveRecoveryHideReason(article) {
+    return (
+      resolveOfflineHideReason({
+        hidden: article.hidden || true,
+        rejected: article.rejected,
+        thumbs_down: article.thumbsDown,
+        hide_reason: article.hideReason,
+      }) ?? 'manual_hide'
+    );
+  }
+
+  /**
+   * @param {OfflineHideReason} reason
+   * @returns {string}
+   */
+  function recoveryReasonLabel(reason) {
+    if (reason === 'preference_model') return 'Auto-hidden';
+    if (reason === 'rejected') return 'Rejected';
+    if (reason === 'hide_on_open') return 'Hidden on open';
+    return 'Manual';
+  }
+
+  /**
+   * @param {number | null | undefined} timestamp
+   * @returns {string}
+   */
+  function formatRelativeRecoveryTime(timestamp) {
+    if (typeof timestamp !== 'number' || !Number.isFinite(timestamp)) {
+      return '';
+    }
+    const diffMs = Math.max(0, Date.now() - timestamp);
+    const days = Math.floor(diffMs / 86_400_000);
+    if (days <= 0) return 'Today';
+    if (days === 1) return 'Yesterday';
+    return `${days} days ago`;
+  }
+
+  /**
+   * @param {RecoveryArticle} left
+   * @param {RecoveryArticle} right
+   * @returns {number}
+   */
+  function compareRecoveryOrder(left, right) {
+    const leftTime = left.stateChangedAt ?? 0;
+    const rightTime = right.stateChangedAt ?? 0;
+    if (rightTime !== leftTime) return rightTime - leftTime;
+    return right.id.localeCompare(left.id);
+  }
+
+  /**
+   * @param {URLSearchParams} searchParams
+   * @returns {{
+   *   reason: RecoveryReasonFilter,
+   *   kind: 'hidden' | null,
+   *   feedId: string,
+   *   searchInput: string,
+   *   appliedQuery: string
+   * }}
+   */
+  function parseRecoveryUrlFiltersWithKind(searchParams) {
+    const rawReason = (searchParams.get('reason') || '').trim().toLowerCase();
+    const matchedReason = RECOVERY_REASON_OPTIONS.find(
+      (option) => option.value === rawReason,
+    );
+    /** @type {RecoveryReasonFilter} */
+    let reason = matchedReason ? matchedReason.value : 'actionable';
+    /** @type {'hidden' | null} */
+    let kind = null;
+    if (!matchedReason) {
+      const rawKind = (searchParams.get('kind') || '').trim().toLowerCase();
+      if (rawKind === 'hidden') {
+        kind = 'hidden';
+        reason = 'all';
+      } else if (rawKind === 'rejected') {
+        reason = 'rejected';
+      } else if (rawKind === 'all') {
+        reason = 'all';
+      }
+    }
+    const feedId = (searchParams.get('feedId') || '').trim();
+    const rawQuery = searchParams.get('q');
+    return {
+      reason,
+      kind,
+      feedId,
+      searchInput: rawQuery ?? '',
+      appliedQuery: (rawQuery ?? '').trim(),
+    };
+  }
+
+  /**
+   * @param {{
+   *   reason: RecoveryReasonFilter,
+   *   kind: 'hidden' | null,
+   *   feedId: string,
+   *   appliedQuery: string
+   * }} filters
+   * @returns {string}
+   */
+  function buildRecoveryUrlSearch(filters) {
+    const params = new URLSearchParams();
+    if (filters.kind === 'hidden') {
+      params.set('kind', 'hidden');
+    } else if (filters.reason !== 'actionable') {
+      params.set('reason', filters.reason);
+    }
+    if (filters.feedId) {
+      params.set('feedId', filters.feedId);
+    }
+    if (filters.appliedQuery.trim()) {
+      params.set('q', filters.appliedQuery.trim());
+    }
+    const qs = params.toString();
+    return qs ? `?${qs}` : '';
+  }
+
+  /**
+   * @param {RecoveryArticle} article
+   * @returns {CachedSearchableArticle}
+   */
+  function toRecoverySearchableArticle(article) {
+    const cached = article.cached;
+    const rawFeedTitle =
+      cached?.feed_title !== undefined
+        ? cached.feed_title
+        : article.feedTitle && article.feedTitle !== 'Unknown source'
+          ? article.feedTitle
+          : null;
+    return {
+      id: article.id,
+      url: article.url,
+      title: article.title,
+      author: cached?.author ?? null,
+      summary: cached?.summary ?? null,
+      content: cached?.content ?? null,
+      categories: cached?.categories ?? null,
+      published_at: cached?.published_at ?? null,
+      fetched_at: cached?.fetched_at ?? null,
+      feed_id: article.feedId ?? cached?.feed_id ?? null,
+      feed_title: rawFeedTitle,
+      feed_url: cached?.feed_url ?? null,
+      feed_site_url: cached?.feed_site_url ?? null,
+      feed_category: cached?.feed_category ?? null,
+      feed_enabled: cached?.feed_enabled ?? null,
+      cleared_at: cached?.cleared_at ?? null,
+      read: article.read,
+      saved: article.saved,
+      hidden: article.hidden,
+      thumbs_up: article.thumbsUp ?? cached?.thumbs_up ?? false,
+      thumbs_down: article.thumbsDown,
+      rejected: article.rejected,
+    };
+  }
+
+  /**
+   * @param {CachedArticle[]} cached
+   * @param {{
+   *   reason: RecoveryReasonFilter,
+   *   feedId: string,
+   *   appliedQuery: string
+   * }} filters
+   * @param {RecoveryFeedOption[]} previousFeeds
+   * @param {readonly SearchFeedMetadata[]} feedMetadata
+   * @returns {{
+   *   articles: Array<RecoveryArticle & { cached: CachedArticle }>,
+   *   reasonCounts: RecoveryReasonCounts,
+   *   feeds: RecoveryFeedOption[],
+   *   errorMessage?: string
+   * }}
+   */
+  function projectOfflineRecoveryArticles(
+    cached,
+    filters,
+    previousFeeds,
+    feedMetadata,
+  ) {
+    /** @type {Map<string, SearchFeedMetadata>} */
+    const feedMetaById = new Map();
+    for (const feed of feedMetadata) {
+      if (feed?.id) feedMetaById.set(feed.id, feed);
+    }
+
+    /** @type {Map<string, RecoveryFeedOption>} */
+    const previousFeedById = new Map();
+    for (const feed of previousFeeds) {
+      if (feed?.id) previousFeedById.set(feed.id, feed);
+    }
+
+    /** @type {RecoveryReasonCounts} */
+    const emptyCounts = {
+      actionable: 0,
+      all: 0,
+      preference_model: 0,
+      manual_hide: 0,
+      rejected: 0,
+      hide_on_open: 0,
+    };
+
+    const hiddenOrRejected = cached.filter(
+      (item) =>
+        item.cleared_at == null &&
+        Boolean(item.hidden || item.thumbs_down || item.rejected),
+    );
+
+    /** @type {Array<RecoveryArticle & { cached: CachedArticle }>} */
+    const mapped = hiddenOrRejected
+      .map((item) => {
+        const rejected = Boolean(item.thumbs_down || item.rejected);
+        /** @type {OfflineHideReason} */
+        const hideReason =
+          resolveOfflineHideReason(item) ??
+          (rejected ? 'rejected' : 'manual_hide');
+        const feedMeta = item.feed_id
+          ? feedMetaById.get(item.feed_id)
+          : undefined;
+        return {
+          id: item.id,
+          title: item.title,
+          url: item.url,
+          feedId: item.feed_id ?? undefined,
+          feedTitle: item.feed_title || feedMeta?.title || 'Unknown source',
+          read: Boolean(item.read),
+          saved: Boolean(item.saved),
+          hidden: Boolean(item.hidden),
+          rejected,
+          thumbsDown: Boolean(item.thumbs_down),
+          thumbsUp: Boolean(item.thumbs_up),
+          hideReason,
+          stateChangedAt:
+            item.state_changed_at ??
+            item.updatedAt ??
+            item.fetched_at ??
+            item.published_at ??
+            null,
+          cached: item,
+        };
+      })
+      .sort(compareRecoveryOrder);
+
+    /**
+     * @param {string} feedId
+     * @param {RecoveryArticle} [article]
+     * @param {RecoveryFeedOption} [prior]
+     * @returns {boolean}
+     */
+    const resolveFeedEnabled = (feedId, article, prior) => {
+      if (article?.cached?.feed_enabled != null) {
+        return (
+          article.cached.feed_enabled !== false &&
+          article.cached.feed_enabled !== 0
+        );
+      }
+      if (prior) return prior.enabled;
+      const meta = feedMetaById.get(feedId);
+      if (meta?.enabled != null) {
+        return meta.enabled !== false && meta.enabled !== 0;
+      }
+      return true;
+    };
+
+    /**
+     * @returns {RecoveryFeedOption[]}
+     */
+    const buildSelectedOnlyFeeds = () => {
+      if (!filters.feedId) return [];
+      const anyFromSelected = mapped.find((a) => a.feedId === filters.feedId);
+      const prior = previousFeedById.get(filters.feedId);
+      const meta = feedMetaById.get(filters.feedId);
+      return [
+        {
+          id: filters.feedId,
+          title:
+            anyFromSelected?.feedTitle ||
+            prior?.title ||
+            meta?.title ||
+            'Selected feed',
+          enabled: resolveFeedEnabled(filters.feedId, anyFromSelected, prior),
+          count: 0,
+        },
+      ];
+    };
+
+    let queryMatched = mapped;
+    const trimmedQuery = filters.appliedQuery.trim();
+    if (trimmedQuery) {
+      try {
+        const searchable = mapped.map(toRecoverySearchableArticle);
+        const searchResult = searchOfflineCachedArticles(searchable, {
+          query: trimmedQuery,
+          sort: 'recent',
+          feeds: feedMetadata,
+          constrainToVisibleStream: false,
+        });
+        const matchedIds = new Set(
+          searchResult.articles.map((item) => item.id),
+        );
+        queryMatched = mapped.filter((article) => matchedIds.has(article.id));
+      } catch (error) {
+        if (error instanceof OfflineSearchQueryError) {
+          if (error.message === EMPTY_SEARCH_QUERY_MESSAGE) {
+            return {
+              articles: [],
+              reasonCounts: { ...emptyCounts },
+              feeds: buildSelectedOnlyFeeds(),
+            };
+          }
+          return {
+            articles: [],
+            reasonCounts: { ...emptyCounts },
+            feeds: buildSelectedOnlyFeeds(),
+            errorMessage: error.message,
+          };
+        }
+        throw error;
+      }
+    }
+
+    /** @type {Record<string, RecoveryFeedOption>} */
+    const feedMap = Object.create(null);
+    for (const article of queryMatched) {
+      const id = article.feedId || '';
+      if (!id) continue;
+      const prior = previousFeedById.get(id);
+      const enabled = resolveFeedEnabled(id, article, prior);
+      const entry =
+        feedMap[id] ||
+        (feedMap[id] = {
+          id,
+          title: article.feedTitle || 'Unknown source',
+          enabled,
+          count: 0,
+        });
+      if (
+        matchesActiveRecoveryReason(
+          effectiveRecoveryHideReason(article),
+          filters.reason,
+        )
+      ) {
+        entry.count += 1;
+      }
+    }
+
+    if (filters.feedId && !feedMap[filters.feedId]) {
+      const fallback = buildSelectedOnlyFeeds()[0];
+      if (fallback) {
+        feedMap[filters.feedId] = fallback;
+      }
+    }
+
+    const feeds = Object.values(feedMap).sort(
+      (a, b) =>
+        a.title.toLowerCase().localeCompare(b.title.toLowerCase()) ||
+        a.id.localeCompare(b.id),
+    );
+
+    const feedAndQueryMatched = filters.feedId
+      ? queryMatched.filter((article) => article.feedId === filters.feedId)
+      : queryMatched;
+
+    /** @type {RecoveryReasonCounts} */
+    const reasonCounts = { ...emptyCounts };
+    for (const item of feedAndQueryMatched) {
+      const reason = effectiveRecoveryHideReason(item);
+      reasonCounts[reason] += 1;
+      reasonCounts.all += 1;
+      if (reason !== 'hide_on_open') reasonCounts.actionable += 1;
+    }
+
+    const filteredArticles = feedAndQueryMatched.filter((item) =>
+      matchesActiveRecoveryReason(
+        effectiveRecoveryHideReason(item),
+        filters.reason,
+      ),
+    );
+
+    return {
+      articles: filteredArticles,
+      reasonCounts,
+      feeds,
+    };
+  }
+
   /**
    * @param {CachedDigest[]} digests
+   * @param {CachedArticle[]} ownArticles
+   * @param {IDBDatabase} database
+   * @param {string | null} scope
+   * @param {() => void} rerender
    */
-  function renderDigest(digests) {
+  function renderDigest(digests, ownArticles, database, scope, rerender) {
     const sorted = [...digests].sort(
       (left, right) =>
         Number(isAuthoritativeDigestEntry(right)) -
@@ -2657,7 +7398,7 @@
     const rawPayload = matched?.payload;
     const digest =
       rawPayload && typeof rawPayload === 'object' && !Array.isArray(rawPayload)
-        ? rawPayload
+        ? /** @type {Record<string, unknown>} */ (rawPayload)
         : null;
     if (!digest) {
       if (status) {
@@ -2667,11 +7408,30 @@
       return;
     }
     if (!results) return;
+
+    const guard = createFocusGuard(results);
+    const active = guard.hadFocus ? document.activeElement : null;
+    const previousCards = guard.hadFocus
+      ? Array.from(results.querySelectorAll('article'))
+      : [];
+    const focusedCard = active
+      ? previousCards.find((card) => isNodeWithin(card, active)) || null
+      : null;
+    const focusedArticleId = focusedCard
+      ? focusedCard.getAttribute('data-article-id')
+      : null;
+    const focusedSection = focusedCard
+      ? focusedCard.getAttribute('data-digest-section')
+      : null;
+    const focusedAction = active ? findActionName(active, results) : null;
+
+    results.replaceChildren();
+
     const briefing =
       digest.briefing &&
       typeof digest.briefing === 'object' &&
       !Array.isArray(digest.briefing)
-        ? digest.briefing
+        ? /** @type {Record<string, unknown>} */ (digest.briefing)
         : null;
     const headlineText =
       (typeof briefing?.headline === 'string' && briefing.headline) ||
@@ -2680,333 +7440,861 @@
     if (heading) {
       heading.textContent = headlineText;
     }
+
     const summary = document.createElement('p');
     summary.textContent =
       (typeof briefing?.summary === 'string' && briefing.summary) ||
       (typeof digest.summary === 'string' && digest.summary) ||
       '';
     results.append(summary);
-    const stories = document.createElement('ul');
-    const topStories = Array.isArray(digest.topStories)
-      ? digest.topStories
+
+    /**
+     * @param {Record<string, unknown>} rawArticle
+     * @param {string | null} fallbackTitle
+     * @param {string | null} fallbackSummary
+     * @returns {CachedArticle | null}
+     */
+    const resolveDigestCachedArticle = (
+      rawArticle,
+      fallbackTitle,
+      fallbackSummary,
+    ) => {
+      const id =
+        typeof rawArticle.id === 'string' && rawArticle.id.trim()
+          ? rawArticle.id.trim()
+          : typeof rawArticle.articleId === 'string' &&
+              rawArticle.articleId.trim()
+            ? rawArticle.articleId.trim()
+            : '';
+      if (!id) return null;
+      const existing = ownArticles.find((item) => item.id === id);
+      if (existing) {
+        if (!existing.title && fallbackTitle) existing.title = fallbackTitle;
+        if (!existing.summary && fallbackSummary) {
+          existing.summary = fallbackSummary;
+        }
+        return existing;
+      }
+      const now = Date.now();
+      const resolvedScope = scope || '';
+      /** @type {CachedArticle} */
+      const synthesized = {
+        key: `${resolvedScope}\u0000${id}`,
+        scope: resolvedScope,
+        cacheVersion,
+        cachedAt: now,
+        updatedAt: now,
+        id,
+        url:
+          typeof rawArticle.url === 'string' && rawArticle.url
+            ? rawArticle.url
+            : '/articles/' + encodeURIComponent(id),
+        title:
+          (typeof rawArticle.title === 'string' && rawArticle.title) ||
+          fallbackTitle ||
+          'Untitled story',
+        author:
+          typeof rawArticle.author === 'string' ? rawArticle.author : null,
+        summary:
+          (typeof rawArticle.summary === 'string' && rawArticle.summary) ||
+          fallbackSummary ||
+          null,
+        content:
+          typeof rawArticle.content === 'string' ? rawArticle.content : null,
+        published_at:
+          typeof rawArticle.published_at === 'number'
+            ? rawArticle.published_at
+            : null,
+        fetched_at:
+          typeof rawArticle.fetched_at === 'number'
+            ? rawArticle.fetched_at
+            : null,
+        feed_id:
+          typeof rawArticle.feed_id === 'string' ? rawArticle.feed_id : null,
+        feed_title:
+          typeof rawArticle.feed_title === 'string'
+            ? rawArticle.feed_title
+            : null,
+        read: Boolean(rawArticle.read),
+        saved: Boolean(rawArticle.saved),
+        hidden: Boolean(rawArticle.hidden),
+        thumbs_up: Boolean(rawArticle.thumbs_up),
+        thumbs_down: Boolean(rawArticle.thumbs_down),
+        rejected: Boolean(rawArticle.rejected || rawArticle.thumbs_down),
+      };
+      if (scope) {
+        ownArticles.push(synthesized);
+      }
+      return synthesized;
+    };
+
+    /**
+     * @param {CachedArticle} record
+     * @param {string | null} reasonText
+     * @param {string | null} uncertaintyText
+     * @param {string} sectionKey
+     * @returns {HTMLLIElement}
+     */
+    const createDigestStoryItem = (
+      record,
+      reasonText,
+      uncertaintyText,
+      sectionKey,
+    ) => {
+      const li = document.createElement('li');
+      const card = document.createElement('article');
+      card.setAttribute('data-article-id', record.id);
+      card.setAttribute('data-digest-section', sectionKey);
+
+      const titleEl = document.createElement('h3');
+      titleEl.append(makeArticleLink(record));
+      card.append(titleEl);
+
+      /** @type {string[]} */
+      const metaParts = [];
+      if (record.feed_title) metaParts.push(record.feed_title);
+      if (record.saved) metaParts.push('Saved');
+      if (record.read) metaParts.push('Read');
+      if (record.rejected || record.thumbs_down) metaParts.push('Rejected');
+      else if (
+        record.hidden &&
+        resolveOfflineHideReason(record) !== 'hide_on_open'
+      ) {
+        metaParts.push('Hidden');
+      }
+      if (metaParts.length > 0) {
+        const meta = document.createElement('p');
+        meta.className = 'feed';
+        meta.textContent = metaParts.join(' · ');
+        card.append(meta);
+      }
+
+      if (reasonText) {
+        const reasonEl = document.createElement('p');
+        reasonEl.className = 'story-reason';
+        reasonEl.textContent = reasonText;
+        card.append(reasonEl);
+      } else if (record.summary) {
+        const excerpt = document.createElement('p');
+        excerpt.textContent = readableText(record.summary).slice(0, 240);
+        card.append(excerpt);
+      }
+
+      if (uncertaintyText) {
+        const uncEl = document.createElement('p');
+        uncEl.className = 'feed';
+        uncEl.textContent = uncertaintyText;
+        card.append(uncEl);
+      }
+
+      card.append(createActionBar(database, scope, record, rerender));
+      li.append(card);
+      return li;
+    };
+
+    /**
+     * @param {string} sectionTitle
+     * @param {string} sectionKey
+     * @param {unknown[]} rawItems
+     */
+    const appendStorySection = (sectionTitle, sectionKey, rawItems) => {
+      /** @type {HTMLLIElement[]} */
+      const storyElements = [];
+      for (const rawItem of rawItems) {
+        if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) {
+          continue;
+        }
+        const itemObj = /** @type {Record<string, unknown>} */ (rawItem);
+        const nestedArticle =
+          itemObj.article &&
+          typeof itemObj.article === 'object' &&
+          !Array.isArray(itemObj.article)
+            ? /** @type {Record<string, unknown>} */ (itemObj.article)
+            : itemObj;
+        const fallbackTitle =
+          typeof itemObj.title === 'string' ? itemObj.title : null;
+        const fallbackSummary =
+          typeof itemObj.summary === 'string' ? itemObj.summary : null;
+        const record = resolveDigestCachedArticle(
+          nestedArticle,
+          fallbackTitle,
+          fallbackSummary,
+        );
+        if (!record) continue;
+        const reasonText =
+          typeof itemObj.reason === 'string' && itemObj.reason.trim()
+            ? itemObj.reason.trim()
+            : fallbackSummary;
+        const uncertaintyText =
+          typeof itemObj.uncertainty === 'string' && itemObj.uncertainty.trim()
+            ? itemObj.uncertainty.trim()
+            : null;
+        storyElements.push(
+          createDigestStoryItem(
+            record,
+            reasonText,
+            uncertaintyText,
+            sectionKey,
+          ),
+        );
+      }
+      if (storyElements.length === 0) return;
+
+      const section = document.createElement('section');
+      section.className = 'digest-section';
+      section.setAttribute('data-digest-section', sectionKey);
+      const h2 = document.createElement('h2');
+      h2.textContent = sectionTitle;
+      const list = document.createElement('ul');
+      list.className = 'digest-stories';
+      for (const el of storyElements) {
+        list.append(el);
+      }
+      section.append(h2, list);
+      results.append(section);
+    };
+
+    const rawTakeaways = Array.isArray(briefing?.takeaways)
+      ? briefing.takeaways
+      : Array.isArray(digest.takeaways)
+        ? digest.takeaways
+        : [];
+    const takeaways = rawTakeaways.filter(
+      /** @returns {item is string} */
+      (item) => typeof item === 'string' && item.trim().length > 0,
+    );
+    if (takeaways.length > 0) {
+      const takeawaySection = document.createElement('section');
+      takeawaySection.className = 'digest-section';
+      takeawaySection.setAttribute('data-digest-section', 'takeaways');
+      const h2 = document.createElement('h2');
+      h2.textContent = 'Key takeaways';
+      const ul = document.createElement('ul');
+      for (const point of takeaways) {
+        const li = document.createElement('li');
+        li.textContent = point.trim();
+        ul.append(li);
+      }
+      takeawaySection.append(h2, ul);
+      results.append(takeawaySection);
+    }
+
+    const rawUncertainty = Array.isArray(briefing?.uncertainty)
+      ? briefing.uncertainty
       : [];
-    for (const item of topStories) {
-      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
-      const storyArticle = item.article;
+    const uncertaintyNotes = rawUncertainty.filter(
+      /** @returns {item is string} */
+      (item) => typeof item === 'string' && item.trim().length > 0,
+    );
+    if (uncertaintyNotes.length > 0) {
+      const uncertaintySection = document.createElement('section');
+      uncertaintySection.className = 'digest-section';
+      uncertaintySection.setAttribute('data-digest-section', 'uncertainty');
+      const h2 = document.createElement('h2');
+      h2.textContent = 'Coverage notes';
+      const ul = document.createElement('ul');
+      for (const note of uncertaintyNotes) {
+        const li = document.createElement('li');
+        li.textContent = note.trim();
+        ul.append(li);
+      }
+      uncertaintySection.append(h2, ul);
+      results.append(uncertaintySection);
+    }
+
+    const topSignal = Array.isArray(briefing?.topSignal)
+      ? briefing.topSignal
+      : Array.isArray(digest.topStories)
+        ? digest.topStories
+        : [];
+    appendStorySection('Top signal', 'top-signal', topSignal);
+
+    const worthYourTime = Array.isArray(briefing?.worthYourTime)
+      ? briefing.worthYourTime
+      : Array.isArray(digest.missedStories)
+        ? digest.missedStories
+        : [];
+    appendStorySection('Worth your time', 'worth-your-time', worthYourTime);
+
+    const whatChanged = Array.isArray(briefing?.whatChanged)
+      ? briefing.whatChanged
+      : [];
+    appendStorySection('What changed', 'what-changed', whatChanged);
+
+    const legacySections = Array.isArray(briefing?.sections)
+      ? briefing.sections
+      : [];
+    for (let index = 0; index < legacySections.length; index += 1) {
+      const sec = legacySections[index];
+      if (!sec || typeof sec !== 'object' || Array.isArray(sec)) continue;
+      const secObj = /** @type {Record<string, unknown>} */ (sec);
+      const secTitle =
+        typeof secObj.title === 'string' && secObj.title.trim()
+          ? secObj.title.trim()
+          : `Section ${index + 1}`;
+      const secItems = Array.isArray(secObj.items) ? secObj.items : [];
+      appendStorySection(secTitle, `section-${index}`, secItems);
+    }
+
+    const rawThemes = Array.isArray(digest.themes) ? digest.themes : [];
+    /** @type {HTMLDivElement[]} */
+    const themeCards = [];
+    for (let tIndex = 0; tIndex < rawThemes.length; tIndex += 1) {
+      const rawTheme = rawThemes[tIndex];
       if (
-        !storyArticle ||
-        typeof storyArticle !== 'object' ||
-        Array.isArray(storyArticle) ||
-        typeof storyArticle.id !== 'string' ||
-        !storyArticle.id
+        !rawTheme ||
+        typeof rawTheme !== 'object' ||
+        Array.isArray(rawTheme)
       ) {
         continue;
       }
-      const story = document.createElement('li');
-      story.append(
-        makeArticleLink({
-          id: storyArticle.id,
-          title:
-            typeof storyArticle.title === 'string' ? storyArticle.title : null,
-        }),
-      );
-      stories.append(story);
+      const themeObj = /** @type {Record<string, unknown>} */ (rawTheme);
+      const themeName =
+        typeof themeObj.name === 'string' && themeObj.name.trim()
+          ? themeObj.name.trim()
+          : '';
+      const themeSummary =
+        typeof themeObj.summary === 'string' && themeObj.summary.trim()
+          ? themeObj.summary.trim()
+          : '';
+      const rawThemeArticles = Array.isArray(themeObj.articles)
+        ? themeObj.articles
+        : [];
+      /** @type {HTMLLIElement[]} */
+      const themeStoryItems = [];
+      for (const rawArt of rawThemeArticles) {
+        if (!rawArt || typeof rawArt !== 'object' || Array.isArray(rawArt)) {
+          continue;
+        }
+        const record = resolveDigestCachedArticle(
+          /** @type {Record<string, unknown>} */ (rawArt),
+          null,
+          null,
+        );
+        if (!record) continue;
+        themeStoryItems.push(
+          createDigestStoryItem(record, null, null, `theme-${tIndex}`),
+        );
+      }
+      if (!themeName && !themeSummary && themeStoryItems.length === 0) continue;
+
+      const themeDiv = document.createElement('div');
+      themeDiv.className = 'theme-card';
+      if (themeName) {
+        const h3 = document.createElement('h3');
+        h3.textContent = themeName;
+        themeDiv.append(h3);
+      }
+      if (themeSummary) {
+        const p = document.createElement('p');
+        p.textContent = themeSummary;
+        themeDiv.append(p);
+      }
+      if (themeStoryItems.length > 0) {
+        const ul = document.createElement('ul');
+        ul.className = 'digest-stories';
+        for (const li of themeStoryItems) {
+          ul.append(li);
+        }
+        themeDiv.append(ul);
+      }
+      themeCards.push(themeDiv);
     }
-    results.append(stories);
+    if (themeCards.length > 0) {
+      const themesSection = document.createElement('section');
+      themesSection.className = 'digest-section';
+      themesSection.setAttribute('data-digest-section', 'themes');
+      const h2 = document.createElement('h2');
+      h2.textContent = 'Themes';
+      themesSection.append(h2, ...themeCards);
+      results.append(themesSection);
+    }
+
+    const rawAllArticles = Array.isArray(digest.allArticles)
+      ? digest.allArticles
+      : [];
+    appendStorySection('All included', 'all-articles', rawAllArticles);
+
+    if (guard.shouldRestore()) {
+      /** @type {HTMLElement | null} */
+      let keptCard = null;
+      if (focusedArticleId) {
+        for (const candidate of results.querySelectorAll('article')) {
+          if (
+            candidate instanceof HTMLElement &&
+            candidate.getAttribute('data-article-id') === focusedArticleId &&
+            (!focusedSection ||
+              candidate.getAttribute('data-digest-section') === focusedSection)
+          ) {
+            keptCard = candidate;
+            break;
+          }
+        }
+        if (!keptCard) {
+          keptCard = findByAttribute(
+            results,
+            'article',
+            'data-article-id',
+            focusedArticleId,
+          );
+        }
+      }
+      if (keptCard) {
+        const matchingButton = findByAttribute(
+          keptCard,
+          'button',
+          'data-action',
+          focusedAction,
+        );
+        guard.restore([matchingButton, keptCard.querySelector('a'), heading]);
+      } else {
+        guard.restore([heading]);
+      }
+    }
+  }
+
+  /**
+   * @param {CachedArticle} article
+   * @param {OfflineMutation[]} mutations
+   * @param {boolean} defaultHideOnOpen
+   */
+  function applyOutboxMutationsToRecord(article, mutations, defaultHideOnOpen) {
+    for (const mutation of mutations) {
+      if (mutation.type === 'open') {
+        const shouldHide =
+          typeof mutation.hideOnOpen === 'boolean'
+            ? mutation.hideOnOpen
+            : defaultHideOnOpen;
+        applyActionToRecord(article, 'open');
+        if (
+          shouldHide &&
+          article.cleared_at == null &&
+          !article.thumbs_down &&
+          !article.rejected &&
+          article.hide_reason !== 'manual_hide' &&
+          article.hide_reason !== 'preference_model'
+        ) {
+          article.hidden = true;
+          article.hide_on_open = true;
+          article.hide_reason = 'hide_on_open';
+        }
+      } else {
+        applyActionToRecord(article, mutation.type);
+      }
+    }
   }
 
   openDatabase()
     .then(readLibrary)
-    .then(({ database, scope, articles, digests }) => {
-      activeDatabase = database;
-      activeScope = scope;
-      /**
-       * @template {{ scope: string, cacheVersion: string }} T
-       * @param {T} item
-       * @returns {boolean}
-       */
-      const isOwned = (item) =>
-        Boolean(scope) &&
-        item.scope === scope &&
-        item.cacheVersion === cacheVersion;
-      const rawSearchParams = new URLSearchParams(location.search);
-      const rawSort = rawSearchParams.get('sort');
-      const ownArticles = articles.filter(isOwned).sort((left, right) => {
-        if (rawSort === 'newest') {
-          return (
-            (right.published_at || right.fetched_at || right.updatedAt || 0) -
-              (left.published_at || left.fetched_at || left.updatedAt || 0) ||
-            right.id.localeCompare(left.id)
-          );
-        }
-        if (rawSort === 'oldest') {
-          return (
-            (left.published_at || left.fetched_at || left.updatedAt || 0) -
-              (right.published_at ||
-                right.fetched_at ||
-                right.updatedAt ||
-                0) || left.id.localeCompare(right.id)
-          );
-        }
-        return (
-          (right.offline_rank_score ?? -Infinity) -
-            (left.offline_rank_score ?? -Infinity) ||
-          (right.published_at || right.fetched_at || 0) -
-            (left.published_at || left.fetched_at || 0)
-        );
-      });
-      if (status) {
-        status.textContent =
-          'Showing cached content. Reconnect to refresh your feeds.';
-      }
+    .then(
+      ({
+        database,
+        scope,
+        hideOnOpen,
+        articles,
+        digests,
+        outbox,
+        feeds,
+        defaultSort,
+        defaultFeedFilter,
+      }) => {
+        activeDatabase = database;
+        activeScope = scope;
+        /**
+         * @template {{ scope: string, cacheVersion: string }} T
+         * @param {T} item
+         * @returns {boolean}
+         */
+        const isOwned = (item) =>
+          Boolean(scope) &&
+          item.scope === scope &&
+          item.cacheVersion === cacheVersion;
 
-      const renderCurrentRoute = () => {
-        const visible = ownArticles.filter(isVisibleInFeed);
-        if (path.startsWith('/articles/')) {
-          renderReader(ownArticles, database, scope);
-        } else if (path === '/digest') {
-          renderDigest(digests.filter(isOwned));
-        } else if (path === '/search') {
-          if (searchLabel) {
-            searchLabel.hidden = false;
-          }
-          const rawSearch = query ? query.value.trim() : '';
-          /**
-           * @param {string} raw
-           * @returns {string}
-           */
-          const unquoteToken = (raw) => {
-            const trimmed = raw.trim();
-            if (
-              trimmed.length >= 2 &&
-              trimmed.startsWith('"') &&
-              trimmed.endsWith('"')
-            ) {
-              return trimmed.slice(1, -1).replace(/""/g, '"').trim();
-            }
-            return trimmed;
-          };
-          /** @type {string[]} */
-          const searchTerms = [];
-          /** @type {string[]} */
-          const excludeTerms = [];
-          /** @type {string | null} */
-          let categoryOperator = null;
-          /** @type {string[]} */
-          const excludeCategories = [];
-          /** @type {'unread' | 'saved' | 'read' | 'hidden' | 'rejected' | null} */
-          let stateOperator = null;
-          let excludeHidden = false;
-          /** @type {string | null} */
-          let queryError = null;
-          const rawTokens = Array.from(
-            rawSearch.matchAll(
-              /"(?:""|[^"])*"|\S+:(?:"(?:""|[^"])*"|\S+)|\S+/g,
-            ),
-            (match) => match[0],
-          );
-          for (let i = 0; i < rawTokens.length; i += 1) {
-            const rawToken = rawTokens[i];
-            if (rawToken === 'OR') continue;
-
-            let negated = false;
-            let candidate = rawToken;
-            if (rawToken === 'NOT') {
-              if (i + 1 < rawTokens.length) {
-                const next = rawTokens[i + 1];
-                if (next !== 'OR' && next !== 'NOT') {
-                  negated = true;
-                  i += 1;
-                  candidate = next;
-                  if (candidate.startsWith('-') && candidate.length > 1) {
-                    candidate = candidate.slice(1);
-                  }
-                } else {
-                  continue;
-                }
-              } else {
-                continue;
-              }
-            } else if (rawToken.startsWith('-') && rawToken.length > 1) {
-              negated = true;
-              candidate = rawToken.slice(1);
-            }
-
-            if (!candidate.startsWith('"')) {
-              const opMatch = /^([a-z][a-z_]*)\s*:(.*)$/i.exec(candidate);
-              if (opMatch) {
-                const opName = opMatch[1].toLowerCase();
-                if (opName === 'category') {
-                  const normalizedCat = unquoteToken(opMatch[2])
-                    .replace(/\s+/g, ' ')
-                    .trim()
-                    .toLowerCase();
-                  if (!normalizedCat) {
-                    queryError = 'category requires a value';
-                    break;
-                  }
-                  if (negated) {
-                    excludeCategories.push(normalizedCat);
-                  } else {
-                    categoryOperator = normalizedCat;
-                  }
-                  continue;
-                }
-                if (opName === 'is' || opName === 'status') {
-                  const unquotedState = unquoteToken(opMatch[2]);
-                  if (!unquotedState) {
-                    queryError = `${opName} requires a value`;
-                    break;
-                  }
-                  const stateParts = unquotedState.toLowerCase().split(',');
-                  for (const rawPart of stateParts) {
-                    const state = rawPart.trim();
-                    if (!state) {
-                      queryError = `${opName} requires a value`;
-                      break;
-                    }
-                    if (
-                      state !== 'unread' &&
-                      state !== 'read' &&
-                      state !== 'saved' &&
-                      state !== 'hidden' &&
-                      state !== 'rejected'
-                    ) {
-                      queryError = `Unsupported ${opName}:${state} filter`;
-                      break;
-                    }
-                    if (negated) {
-                      if (state === 'unread') {
-                        stateOperator = 'read';
-                        excludeHidden = false;
-                      } else if (state === 'read') {
-                        stateOperator = 'unread';
-                        excludeHidden = false;
-                      } else if (state === 'hidden') {
-                        stateOperator = null;
-                        excludeHidden = true;
-                      } else {
-                        queryError = `Unsupported -${opName}:${state} filter`;
-                        break;
-                      }
-                    } else {
-                      stateOperator = state;
-                      excludeHidden = false;
-                    }
-                  }
-                  if (queryError) break;
-                  continue;
-                }
-              }
-            }
-
-            const cleanedTerm = unquoteToken(candidate).toLowerCase();
-            if (cleanedTerm) {
-              if (negated) {
-                excludeTerms.push(cleanedTerm);
-              } else {
-                searchTerms.push(cleanedTerm);
-              }
-            }
-          }
-
-          if (queryError) {
-            if (status) {
-              status.textContent = queryError;
-            }
-            renderArticles([], database, scope, renderCurrentRoute);
-          } else {
-            const needle = searchTerms.join(' ').trim().toLowerCase();
-            const filtered = ownArticles.filter((article) => {
-              const isRead = Boolean(article.read);
-              const isSaved = Boolean(article.saved);
-              const isHidden = Boolean(article.hidden);
-              const isRejected = Boolean(
-                article.rejected || article.thumbs_down,
+        /**
+         * @param {CachedArticle[]} items
+         * @param {string | null} sortMode
+         * @returns {CachedArticle[]}
+         */
+        const sortStreamArticles = (items, sortMode) =>
+          [...items].sort((left, right) => {
+            if (sortMode === 'newest' || sortMode === 'recent') {
+              return (
+                (right.published_at ||
+                  right.fetched_at ||
+                  right.updatedAt ||
+                  0) -
+                  (left.published_at ||
+                    left.fetched_at ||
+                    left.updatedAt ||
+                    0) || right.id.localeCompare(left.id)
               );
-              const isPureHideOnOpenRead =
-                isRead &&
-                article.cleared_at == null &&
-                Boolean(
-                  article.hide_on_open ||
-                  article.hide_reason === 'hide_on_open',
-                ) &&
-                article.hide_reason !== 'manual_hide' &&
-                article.hide_reason !== 'preference_model' &&
-                article.hide_reason !== 'rejected' &&
-                !isRejected;
+            }
+            if (sortMode === 'oldest') {
+              return (
+                (left.published_at || left.fetched_at || left.updatedAt || 0) -
+                  (right.published_at ||
+                    right.fetched_at ||
+                    right.updatedAt ||
+                    0) || left.id.localeCompare(right.id)
+              );
+            }
+            return (
+              (right.offline_rank_score ?? -Infinity) -
+                (left.offline_rank_score ?? -Infinity) ||
+              (right.published_at || right.fetched_at || 0) -
+                (left.published_at || left.fetched_at || 0)
+            );
+          });
 
-              if (article.cleared_at != null && !isSaved) return false;
-              const isFeedEnabled =
-                article.feed_enabled !== false && article.feed_enabled !== 0;
-              if (
-                stateOperator !== 'saved' &&
-                stateOperator !== 'hidden' &&
-                stateOperator !== 'rejected' &&
-                !isFeedEnabled
-              ) {
-                return false;
+        const initialSearchParams = new URLSearchParams(location.search);
+        const isStreamPath =
+          path === '/' || path === '/inbox' || path.startsWith('/feeds/');
+        /**
+         * @param {string | null} rawSort
+         * @returns {string | null}
+         */
+        const resolveEffectiveSort = (rawSort) =>
+          rawSort === 'ranked'
+            ? 'ranked'
+            : rawSort === 'newest' || rawSort === 'latest'
+              ? 'newest'
+              : rawSort === 'oldest'
+                ? 'oldest'
+                : rawSort === 'recent' || rawSort === 'relevance'
+                  ? rawSort
+                  : isStreamPath
+                    ? defaultSort
+                    : rawSort;
+        const activeOutbox = (outbox || [])
+          .filter(
+            (item) =>
+              Boolean(scope) &&
+              item.scope === scope &&
+              (item.state === undefined ||
+                item.state === 'pending' ||
+                item.state === 'processing' ||
+                item.state === 'blocked'),
+          )
+          .sort(compareMutations);
+        /** @type {Map<string, OfflineMutation[]>} */
+        const outboxByArticleId = new Map();
+        for (const mutation of activeOutbox) {
+          if (!mutation.articleId) continue;
+          const list = outboxByArticleId.get(mutation.articleId);
+          if (list) list.push(mutation);
+          else outboxByArticleId.set(mutation.articleId, [mutation]);
+        }
+        const ownedArticles = articles.filter(isOwned);
+        for (const article of ownedArticles) {
+          const pendingForArticle = outboxByArticleId.get(article.id);
+          if (pendingForArticle && pendingForArticle.length > 0) {
+            applyOutboxMutationsToRecord(
+              article,
+              pendingForArticle,
+              hideOnOpen,
+            );
+          }
+        }
+        const ownArticles = sortStreamArticles(
+          ownedArticles,
+          resolveEffectiveSort(initialSearchParams.get('sort')),
+        );
+
+        if (status) {
+          status.textContent =
+            'Showing cached content. Reconnect to refresh your feeds.';
+        }
+
+        const initialRecoveryFilters =
+          parseRecoveryUrlFiltersWithKind(initialSearchParams);
+        /** @type {RecoveryReasonFilter} */
+        let recoveryReason = initialRecoveryFilters.reason;
+        /** @type {'hidden' | null} */
+        let recoveryKind = initialRecoveryFilters.kind;
+        let recoveryFeedId = initialRecoveryFilters.feedId;
+        let recoveryAppliedQuery = initialRecoveryFilters.appliedQuery;
+        /** @type {RecoveryFeedOption[]} */
+        let previousRecoveryFeeds = [];
+
+        const syncRecoveryLocation = () => {
+          const nextSearch = buildRecoveryUrlSearch({
+            reason: recoveryReason,
+            kind: recoveryKind,
+            feedId: recoveryFeedId,
+            appliedQuery: recoveryAppliedQuery,
+          });
+          replaceOfflineUrl(`/recovery${nextSearch}`);
+        };
+
+        const renderRecoveryView = () => {
+          if (recoveryControls) {
+            recoveryControls.hidden = false;
+          }
+          const projected = projectOfflineRecoveryArticles(
+            ownArticles,
+            {
+              reason: recoveryKind === 'hidden' ? 'all' : recoveryReason,
+              feedId: recoveryFeedId,
+              appliedQuery: recoveryAppliedQuery,
+            },
+            previousRecoveryFeeds,
+            feeds,
+          );
+          previousRecoveryFeeds = projected.feeds;
+          const recoveryItems =
+            recoveryKind === 'hidden'
+              ? projected.articles.filter((item) => item.hidden)
+              : projected.articles;
+
+          if (recoveryFeed) {
+            recoveryFeed.replaceChildren();
+            const allOpt = document.createElement('option');
+            allOpt.value = '';
+            allOpt.textContent = 'All feeds';
+            recoveryFeed.append(allOpt);
+            for (const feedOpt of projected.feeds) {
+              const option = document.createElement('option');
+              option.value = feedOpt.id;
+              option.textContent = `${feedOpt.title}${feedOpt.enabled ? '' : ' (Paused)'} (${feedOpt.count})`;
+              recoveryFeed.append(option);
+            }
+            recoveryFeed.value = recoveryFeedId;
+          }
+
+          if (recoveryReasons) {
+            if (
+              recoveryReasons.children.length !== RECOVERY_REASON_OPTIONS.length
+            ) {
+              recoveryReasons.replaceChildren();
+              for (const option of RECOVERY_REASON_OPTIONS) {
+                const btn = document.createElement('button');
+                btn.type = 'button';
+                btn.setAttribute('data-reason', option.value);
+                btn.addEventListener('click', () => {
+                  recoveryKind = null;
+                  recoveryReason = option.value;
+                  syncRecoveryLocation();
+                  renderCurrentRoute();
+                });
+                recoveryReasons.append(btn);
               }
+            }
+            for (const option of RECOVERY_REASON_OPTIONS) {
+              const btn = findByAttribute(
+                recoveryReasons,
+                'button',
+                'data-reason',
+                option.value,
+              );
+              if (!btn) continue;
+              const count = projected.reasonCounts[option.value] ?? 0;
+              btn.textContent = `${option.label} (${count})`;
+              const isPressed =
+                recoveryKind === null && recoveryReason === option.value;
+              btn.setAttribute('aria-pressed', isPressed ? 'true' : 'false');
+            }
+          }
 
-              if (excludeHidden) {
-                if (
-                  isHidden ||
-                  (stateOperator !== 'rejected' &&
-                    stateOperator !== 'saved' &&
-                    isRejected)
-                ) {
-                  return false;
-                }
+          if (status) {
+            if (projected.errorMessage) {
+              status.textContent = projected.errorMessage;
+            } else {
+              const activeOption = RECOVERY_REASON_OPTIONS.find(
+                (opt) => opt.value === recoveryReason,
+              );
+              const reasonDesc =
+                recoveryKind === 'hidden'
+                  ? 'hidden'
+                  : (activeOption?.label || 'Actionable').toLowerCase();
+              status.textContent = `${recoveryItems.length} cached ${reasonDesc} recovery ${recoveryItems.length === 1 ? 'story' : 'stories'}`;
+            }
+          }
+
+          if (!results) return;
+          const guard = createFocusGuard(results);
+          const active = guard.hadFocus ? document.activeElement : null;
+          const previousCards = guard.hadFocus
+            ? Array.from(results.querySelectorAll('article'))
+            : [];
+          const previousIndex = active
+            ? previousCards.findIndex((card) => isNodeWithin(card, active))
+            : -1;
+          const focusedCard =
+            previousIndex >= 0 ? previousCards[previousIndex] : null;
+          const focusedArticleId = focusedCard
+            ? focusedCard.getAttribute('data-article-id')
+            : null;
+          const focusedAction = active ? findActionName(active, results) : null;
+
+          results.replaceChildren();
+          if (!recoveryItems.length) {
+            const empty = document.createElement('p');
+            empty.tabIndex = -1;
+            empty.textContent = 'No cached stories in this view.';
+            results.append(empty);
+            guard.restore([empty, heading]);
+            return;
+          }
+
+          /** @type {HTMLElement[]} */
+          const renderedCards = [];
+          for (const item of recoveryItems) {
+            const article = item.cached;
+            const card = document.createElement('article');
+            card.setAttribute('data-article-id', article.id);
+
+            const title = document.createElement('h2');
+            title.append(makeArticleLink(article));
+            card.append(title);
+
+            const reason = effectiveRecoveryHideReason(item);
+            const metaParts = [
+              item.feedTitle || 'Unknown source',
+              recoveryReasonLabel(reason),
+            ];
+            const relTime = formatRelativeRecoveryTime(item.stateChangedAt);
+            if (relTime) metaParts.push(relTime);
+
+            const meta = document.createElement('p');
+            meta.className = 'feed';
+            meta.setAttribute('data-hide-reason', reason);
+            meta.textContent = metaParts.join(' · ');
+            card.append(meta);
+
+            const excerpt = document.createElement('p');
+            excerpt.textContent = readableText(
+              article.summary || article.content,
+            ).slice(0, 280);
+            card.append(excerpt);
+
+            card.append(
+              createActionBar(database, scope, article, renderCurrentRoute),
+            );
+            results.append(card);
+            renderedCards.push(card);
+          }
+
+          if (guard.shouldRestore()) {
+            const keptCard = findByAttribute(
+              results,
+              'article',
+              'data-article-id',
+              focusedArticleId,
+            );
+            if (keptCard) {
+              const matchingButton = findByAttribute(
+                keptCard,
+                'button',
+                'data-action',
+                focusedAction,
+              );
+              guard.restore([
+                matchingButton,
+                keptCard.querySelector('a'),
+                heading,
+              ]);
+            } else {
+              const neighborIndex =
+                previousIndex >= 0
+                  ? Math.min(previousIndex, renderedCards.length - 1)
+                  : 0;
+              const neighborCard = renderedCards[neighborIndex] || null;
+              guard.restore([
+                neighborCard ? neighborCard.querySelector('a') : null,
+                heading,
+              ]);
+            }
+          }
+        };
+
+        const renderCurrentRoute = () => {
+          const liveParams = new URLSearchParams(location.search);
+          const liveSort = resolveEffectiveSort(liveParams.get('sort'));
+          const orderedStream = sortStreamArticles(ownArticles, liveSort);
+          const visible = orderedStream.filter(isVisibleInFeed);
+          if (!path.startsWith('/articles/')) {
+            cleanupOfflineReaderController();
+          }
+
+          if (path.startsWith('/articles/')) {
+            renderReader(ownArticles, database, scope);
+          } else if (path === '/digest') {
+            renderDigest(
+              digests.filter(isOwned),
+              ownArticles,
+              database,
+              scope,
+              renderCurrentRoute,
+            );
+          } else if (path === '/search') {
+            if (searchLabel) {
+              searchLabel.hidden = false;
+            }
+            const rawSearch = query ? query.value.trim() : '';
+            try {
+              const preParsed = parseOfflineSearchQuery(rawSearch);
+              /** @type {SearchSort | undefined} */
+              let requestedSort;
+              if (liveSort === 'recent' || liveSort === 'newest') {
+                requestedSort = 'recent';
+              } else if (liveSort === 'relevance') {
+                requestedSort = 'relevance';
               } else if (
-                stateOperator !== 'hidden' &&
-                stateOperator !== 'rejected' &&
-                stateOperator !== 'saved'
+                preParsed.filters.read &&
+                !preParsed.filters.unread &&
+                !preParsed.text
               ) {
-                if ((isHidden && !isPureHideOnOpenRead) || isRejected) {
-                  return false;
-                }
+                requestedSort = 'recent';
               }
-
-              if (stateOperator === 'unread' && isRead) return false;
-              if (stateOperator === 'read' && !isRead) return false;
-              if (stateOperator === 'saved' && !isSaved) return false;
-              if (stateOperator === 'hidden' && !isHidden) return false;
-              if (stateOperator === 'rejected' && !isRejected) return false;
-
-              const articleCat = String(article.feed_category || '')
-                .replace(/\s+/g, ' ')
-                .trim()
-                .toLowerCase();
-              if (categoryOperator && articleCat !== categoryOperator) {
-                return false;
+              const searchResult = searchOfflineCachedArticles(ownArticles, {
+                query: rawSearch,
+                sort: requestedSort,
+                feeds,
+                constrainToVisibleStream: true,
+                preserveRankTieBreakWhenUnqueried: !liveSort,
+              });
+              if (status) {
+                status.textContent = `${searchResult.total} cached ${searchResult.total === 1 ? 'match' : 'matches'}`;
               }
-              if (
-                excludeCategories.length > 0 &&
-                excludeCategories.includes(articleCat)
-              ) {
-                return false;
+              renderArticles(
+                searchResult.articles,
+                database,
+                scope,
+                renderCurrentRoute,
+              );
+            } catch (error) {
+              if (status) {
+                status.textContent =
+                  error instanceof OfflineSearchQueryError
+                    ? error.message
+                    : 'Offline search is unavailable right now.';
               }
-
-              const searchableFields = [
-                article.title,
-                article.feed_title,
-                article.feed_category,
-                readableText(article.content || article.summary),
-              ].map((value) => String(value || '').toLowerCase());
-
-              if (
-                excludeTerms.some((term) =>
-                  searchableFields.some((field) => field.includes(term)),
-                )
-              ) {
-                return false;
-              }
-              if (!needle) return true;
-              return searchableFields.some((field) => field.includes(needle));
-            });
-
-            if (stateOperator === 'read' && !needle) {
-              filtered.sort(
+              renderArticles([], database, scope, renderCurrentRoute);
+            }
+          } else if (path === '/saved') {
+            renderArticles(
+              orderedStream.filter((article) => article.saved),
+              database,
+              scope,
+              renderCurrentRoute,
+            );
+          } else if (path === '/history') {
+            const historyItems = orderedStream
+              .filter(
+                (article) =>
+                  Boolean(article.read) &&
+                  article.cleared_at == null &&
+                  !article.thumbs_down &&
+                  !article.rejected &&
+                  (!article.hidden ||
+                    (Boolean(
+                      article.hide_on_open ||
+                      article.hide_reason === 'hide_on_open',
+                    ) &&
+                      article.hide_reason !== 'manual_hide' &&
+                      article.hide_reason !== 'preference_model')),
+              )
+              .sort(
                 (left, right) =>
                   (right.read_at ||
                     right.updated_at ||
@@ -3020,115 +8308,123 @@
                       0) ||
                   String(right.id || '').localeCompare(String(left.id || '')),
               );
-            }
-
-            if (status) {
-              status.textContent = `${filtered.length} cached ${filtered.length === 1 ? 'match' : 'matches'}`;
-            }
-            renderArticles(filtered, database, scope, renderCurrentRoute);
-          }
-        } else if (path === '/saved') {
-          renderArticles(
-            ownArticles.filter((article) => article.saved),
-            database,
-            scope,
-            renderCurrentRoute,
-          );
-        } else if (path === '/history') {
-          const historyItems = ownArticles
-            .filter(
-              (article) =>
-                Boolean(article.read) &&
-                article.cleared_at == null &&
-                !article.thumbs_down &&
-                !article.rejected &&
-                (!article.hidden ||
-                  (Boolean(
-                    article.hide_on_open ||
-                    article.hide_reason === 'hide_on_open',
-                  ) &&
-                    article.hide_reason !== 'manual_hide' &&
-                    article.hide_reason !== 'preference_model')),
-            )
-            .sort(
-              (left, right) =>
-                (right.read_at ||
-                  right.updated_at ||
-                  right.fetched_at ||
-                  right.updatedAt ||
-                  0) -
-                  (left.read_at ||
-                    left.updated_at ||
-                    left.fetched_at ||
-                    left.updatedAt ||
-                    0) ||
-                String(right.id || '').localeCompare(String(left.id || '')),
-            );
-          renderArticles(historyItems, database, scope, renderCurrentRoute);
-        } else if (path === '/recovery') {
-          renderArticles(
-            ownArticles.filter(
-              (article) =>
-                article.cleared_at == null &&
-                (article.hidden || article.thumbs_down || article.rejected),
-            ),
-            database,
-            scope,
-            renderCurrentRoute,
-          );
-        } else if (path.startsWith('/feeds/')) {
-          const unreadOnly =
-            new URLSearchParams(location.search).get('unread') === '1';
-          renderArticles(
-            visible.filter(
-              (article) =>
-                typeof article.feed_id === 'string' &&
-                article.feed_id.length > 0 &&
-                '/feeds/' + encodeURIComponent(article.feed_id) === path &&
-                (!unreadOnly || !article.read),
-            ),
-            database,
-            scope,
-            renderCurrentRoute,
-          );
-        } else {
-          const rawCategory = (
-            new URLSearchParams(location.search).get('category') || ''
-          ).trim();
-          const categoryFilter = rawCategory.toLowerCase();
-          if (heading && rawCategory) {
-            heading.textContent =
-              path === '/inbox' ? rawCategory + ' inbox' : rawCategory;
-          }
-          const categoryVisible = categoryFilter
-            ? visible.filter(
+            renderArticles(historyItems, database, scope, renderCurrentRoute);
+          } else if (path === '/recovery') {
+            renderRecoveryView();
+          } else if (path.startsWith('/feeds/')) {
+            const rawUnread = liveParams.get('unread');
+            const unreadOnly =
+              rawUnread === '1' || rawUnread === 'true'
+                ? true
+                : rawUnread === '0' || rawUnread === 'false'
+                  ? false
+                  : defaultFeedFilter === 'unread';
+            const showHidden = liveParams.get('showHidden') === '1';
+            renderArticles(
+              orderedStream.filter(
                 (article) =>
-                  String(article.feed_category || '')
-                    .trim()
-                    .toLowerCase() === categoryFilter,
-              )
-            : visible;
-          renderArticles(
-            path === '/inbox'
-              ? categoryVisible.filter((article) => !article.read)
-              : categoryVisible,
-            database,
-            scope,
-            renderCurrentRoute,
-          );
-        }
-      };
+                  (article.cleared_at == null || Boolean(article.saved)) &&
+                  typeof article.feed_id === 'string' &&
+                  article.feed_id.length > 0 &&
+                  '/feeds/' + encodeURIComponent(article.feed_id) === path &&
+                  (showHidden ||
+                    (!article.hidden &&
+                      !article.thumbs_down &&
+                      !article.rejected)) &&
+                  (!unreadOnly || !article.read),
+              ),
+              database,
+              scope,
+              renderCurrentRoute,
+            );
+          } else if (isLoginPath) {
+            renderOfflineLoginNotice();
+          } else {
+            const rawCategory = (liveParams.get('category') || '').trim();
+            const categoryFilter = rawCategory.toLowerCase();
+            if (heading && rawCategory) {
+              heading.textContent =
+                path === '/inbox' ? rawCategory + ' inbox' : rawCategory;
+            }
+            const categoryVisible = categoryFilter
+              ? visible.filter(
+                  (article) =>
+                    String(article.feed_category || '')
+                      .trim()
+                      .toLowerCase() === categoryFilter,
+                )
+              : visible;
+            renderArticles(
+              path === '/inbox'
+                ? categoryVisible.filter((article) => !article.read)
+                : categoryVisible,
+              database,
+              scope,
+              renderCurrentRoute,
+            );
+          }
+        };
 
-      if (path === '/search' && query) {
-        query.value = new URLSearchParams(location.search).get('q') || '';
-        query.addEventListener('input', renderCurrentRoute);
-      }
-      renderCurrentRoute();
-      if (navigator.onLine !== false && scope) {
-        void syncOnReconnect(true, false);
-      }
-    })
+        if (path === '/search' && query) {
+          query.value = initialSearchParams.get('q') || '';
+          query.addEventListener('input', () => {
+            const params = new URLSearchParams(location.search);
+            const trimmedQ = query.value.trim();
+            if (trimmedQ) {
+              params.set('q', trimmedQ);
+            } else {
+              params.delete('q');
+            }
+            const qs = params.toString();
+            replaceOfflineUrl(qs ? `/search?${qs}` : '/search');
+            renderCurrentRoute();
+          });
+          window.addEventListener('popstate', () => {
+            query.value = new URLSearchParams(location.search).get('q') || '';
+            renderCurrentRoute();
+          });
+        } else if (path === '/recovery') {
+          if (recoveryQuery) {
+            recoveryQuery.value = initialRecoveryFilters.searchInput;
+            recoveryQuery.addEventListener('input', () => {
+              recoveryAppliedQuery = recoveryQuery.value.trim();
+              syncRecoveryLocation();
+              renderCurrentRoute();
+            });
+          }
+          if (recoveryFeed) {
+            recoveryFeed.addEventListener('change', () => {
+              recoveryFeedId = recoveryFeed.value;
+              syncRecoveryLocation();
+              renderCurrentRoute();
+            });
+          }
+          window.addEventListener('popstate', () => {
+            const nextFilters = parseRecoveryUrlFiltersWithKind(
+              new URLSearchParams(location.search),
+            );
+            recoveryReason = nextFilters.reason;
+            recoveryKind = nextFilters.kind;
+            recoveryFeedId = nextFilters.feedId;
+            recoveryAppliedQuery = nextFilters.appliedQuery;
+            if (recoveryQuery) {
+              recoveryQuery.value = nextFilters.searchInput;
+            }
+            renderCurrentRoute();
+          });
+        }
+
+        renderCurrentRoute();
+        if (!isLoginPath && navigator.onLine !== false && scope) {
+          void syncOnReconnect(true, false);
+        }
+      },
+    )
     .catch(() => {
+      if (isLoginPath) {
+        renderOfflineLoginNotice();
+        return;
+      }
       if (status) {
         status.textContent =
           'The offline library could not be opened on this device.';

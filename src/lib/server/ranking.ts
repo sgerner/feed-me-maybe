@@ -3,20 +3,25 @@ import { normalizeCategory } from '#lib/category.ts';
 import {
   ArticleCursorError,
   parseArticleSort,
+  parseSavedArticleSort,
   parseStrictArticleSort,
+  parseStrictSavedArticleSort,
   type ArticleCursor,
   type ArticleCursorScope,
   type ArticleSort,
 } from '#lib/constants/article-sort.ts';
 import {
   captureStateSnapshot,
+  getScoreHistoryWatermark,
   getServerStateRevision,
 } from '#lib/server/state-revision.ts';
 
 export {
   ArticleCursorError,
   parseArticleSort,
+  parseSavedArticleSort,
   parseStrictArticleSort,
+  parseStrictSavedArticleSort,
   type ArticleCursor,
   type ArticleCursorScope,
   type ArticleSort,
@@ -31,8 +36,15 @@ export {
  * per-feed penalty keep the list useful without allowing one prolific feed to
  * occupy the entire first page.
  */
-export function effectiveScoreExpression(alias = 'a'): string {
-  return `COALESCE(NULLIF(${alias}.combined_score, 0), ${alias}.heuristic_score, 0)`;
+export function effectiveScoreExpression(
+  alias = 'a',
+  scoreWatermark?: number,
+): string {
+  const liveExpr = `COALESCE(NULLIF(${alias}.combined_score, 0), ${alias}.heuristic_score, 0)`;
+  if (!isNonNegativeSafeInt(scoreWatermark)) {
+    return liveExpr;
+  }
+  return `COALESCE((SELECT sh.before_score FROM article_score_history sh WHERE sh.article_id = ${alias}.id AND sh.id > ${scoreWatermark} ORDER BY sh.id ASC LIMIT 1), ${liveExpr})`;
 }
 
 export function effectiveTimestampExpression(alias = 'a'): string {
@@ -45,9 +57,17 @@ export function savedTimestampExpression(alias = 'a'): string {
   return `COALESCE(${prefix}saved_at, ${prefix}updated_at, ${prefix}fetched_at)`;
 }
 
-export function savedOrderByClause(alias = 'a'): string {
+export function savedOrderByClause(
+  alias = 'a',
+  sort: ArticleSort = 'newest',
+  referenceTimeMs?: number,
+): string {
   const prefix = alias ? `${alias}.` : '';
-  return `${savedTimestampExpression(alias)} DESC, ${prefix}id DESC`;
+  if (sort === 'ranked') {
+    return `${rankingScoreExpression(alias, referenceTimeMs)} DESC, ${savedTimestampExpression(alias)} DESC, ${prefix}id DESC`;
+  }
+  const dir = sort === 'oldest' ? 'ASC' : 'DESC';
+  return `${savedTimestampExpression(alias)} ${dir}, ${prefix}id ${dir}`;
 }
 
 function resolveReferenceTimeExpression(referenceTimeMs?: number): string {
@@ -72,8 +92,9 @@ function articleAgeDaysExpression(
 export function rankingScoreExpression(
   alias = 'a',
   referenceTimeMs?: number,
+  scoreWatermark?: number,
 ): string {
-  const effective = effectiveScoreExpression(alias);
+  const effective = effectiveScoreExpression(alias, scoreWatermark);
   const nowExpr = resolveReferenceTimeExpression(referenceTimeMs);
   const ageDays = articleAgeDaysExpression(alias, referenceTimeMs);
   const recentBoost = `CASE
@@ -134,6 +155,7 @@ export function encodeArticleCursor(cursor: ArticleCursor): string {
       : {}),
     ...(isNonNegativeSafeInt(cursor.ashId) ? { ashId: cursor.ashId } : {}),
     ...(isNonNegativeSafeInt(cursor.uiId) ? { uiId: cursor.uiId } : {}),
+    ...(isNonNegativeSafeInt(cursor.shId) ? { shId: cursor.shId } : {}),
     ...(cursor.sort === 'ranked' ? { score: Number(cursor.score ?? 0) } : {}),
     timestamp: Number(cursor.timestamp),
     id: cursor.id,
@@ -214,6 +236,9 @@ export function decodeArticleCursor(
   if (record.uiId !== undefined && !isNonNegativeSafeInt(record.uiId)) {
     throw new ArticleCursorError('Invalid article cursor');
   }
+  if (record.shId !== undefined && !isNonNegativeSafeInt(record.shId)) {
+    throw new ArticleCursorError('Invalid article cursor');
+  }
   if (
     typeof record.timestamp !== 'number' ||
     !Number.isFinite(record.timestamp)
@@ -242,6 +267,7 @@ export function decodeArticleCursor(
       : {}),
     ...(isNonNegativeSafeInt(record.ashId) ? { ashId: record.ashId } : {}),
     ...(isNonNegativeSafeInt(record.uiId) ? { uiId: record.uiId } : {}),
+    ...(isNonNegativeSafeInt(record.shId) ? { shId: record.shId } : {}),
     ...(expectedSort === 'ranked' ? { score: record.score as number } : {}),
     timestamp: record.timestamp,
     id: record.id,
@@ -672,12 +698,17 @@ export function buildFeedDiversityCte(
     cteName?: string;
     partitionBy?: string;
     referenceTimeMs?: number;
+    scoreWatermark?: number;
     windowOrderPrefix?: string;
   } = {},
 ): string {
   const cteName = options.cteName ?? 'ranked_article_ids';
   const partitionBy = options.partitionBy ?? 'a.feed_id, a.read';
-  const score = rankingScoreExpression('a', options.referenceTimeMs);
+  const score = rankingScoreExpression(
+    'a',
+    options.referenceTimeMs,
+    options.scoreWatermark,
+  );
   const windowOrderPrefix = options.windowOrderPrefix ?? '';
   return `${cteName} AS (
       SELECT a.id, a.feed_id, a.read, a.hidden, COALESCE(a.rejected, 0) AS rejected, a.thumbs_down, a.published_at, a.fetched_at,
@@ -703,6 +734,7 @@ export type GlobalStreamFilterOptions = {
   anchorVisibility?: boolean;
   feedId?: string | null;
   snapshotAt?: number;
+  afterSnapshotAt?: number;
   excludeIds?: readonly string[];
 };
 
@@ -773,6 +805,13 @@ export function buildGlobalStreamFilter(
   }
 
   if (
+    options.afterSnapshotAt !== undefined &&
+    Number.isSafeInteger(options.afterSnapshotAt) &&
+    options.afterSnapshotAt >= 0
+  ) {
+    parts.push('a.fetched_at > ?');
+    params.push(options.afterSnapshotAt);
+  } else if (
     options.snapshotAt !== undefined &&
     Number.isSafeInteger(options.snapshotAt)
   ) {
@@ -804,6 +843,7 @@ export type GlobalArticlePageOptions = {
   unreadOnly?: boolean;
   sort?: ArticleSort | string | null;
   snapshotAt?: number;
+  afterSnapshotAt?: number;
   snapshotRevision?: number;
   cursor?: string | ArticleCursor;
   limit?: number;
@@ -845,6 +885,7 @@ function executeGlobalArticleQuery(
     retainSnapshotRanks?: boolean;
     sort: ArticleSort;
     referenceTimeMs?: number;
+    scoreWatermark?: number;
     decodedCursor?: ArticleCursor;
     excludeIds?: readonly string[];
     limit: number;
@@ -860,6 +901,7 @@ function executeGlobalArticleQuery(
     retainSnapshotRanks = false,
     sort,
     referenceTimeMs,
+    scoreWatermark,
     decodedCursor,
     excludeIds = [],
     limit,
@@ -949,13 +991,17 @@ function executeGlobalArticleQuery(
   // recompute synthetic heuristic scores, without promoting lower-ranked hidden
   // or rejected items ahead of visible siblings.
   const windowOrderPrefix =
-    referenceTimeMs !== undefined && retainSnapshotRanks && postWindowUnreadOnly
+    referenceTimeMs !== undefined &&
+    retainSnapshotRanks &&
+    postWindowUnreadOnly &&
+    scoreWatermark === undefined
       ? 'CASE WHEN a.read = 1 AND a.hidden = 0 AND a.thumbs_down = 0 AND COALESCE(a.rejected, 0) = 0 THEN 0 ELSE 1 END ASC, '
       : '';
 
   const diversityCte = buildFeedDiversityCte(preWindowWhere, {
     partitionBy: `a.feed_id, ${partitionReadExpr}`,
     referenceTimeMs,
+    scoreWatermark,
     windowOrderPrefix,
   });
 
@@ -1046,6 +1092,13 @@ export function queryGlobalArticlePage<
     );
   }
 
+  const afterSnapshotAt = isNonNegativeSafeInt(options.afterSnapshotAt)
+    ? options.afterSnapshotAt
+    : undefined;
+  if (decodedCursor && afterSnapshotAt !== undefined) {
+    throw new ArticleCursorError('Cannot combine cursor with afterSnapshotAt');
+  }
+
   const currentServerRevision = getServerStateRevision(db);
   const initialSnapshot = decodedCursor
     ? null
@@ -1060,6 +1113,7 @@ export function queryGlobalArticlePage<
     decodedCursor?.ashId ?? initialSnapshot?.historyWatermark;
   const snapshotUiId =
     decodedCursor?.uiId ?? initialSnapshot?.interactionWatermark;
+  const snapshotShId = decodedCursor?.shId ?? initialSnapshot?.scoreWatermark;
   const watermarks: SnapshotWatermarks | undefined =
     isNonNegativeSafeInt(snapshotAshId) && isNonNegativeSafeInt(snapshotUiId)
       ? {
@@ -1073,11 +1127,20 @@ export function queryGlobalArticlePage<
       : undefined;
 
   const unreadOnly = Boolean(options.unreadOnly);
-  const useSnapshotRetention = Boolean(
-    decodedCursor ||
-    (options.offset ?? 0) > 0 ||
-    (options.excludeIds?.length ?? 0) > 0,
-  );
+  const useSnapshotRetention =
+    afterSnapshotAt === undefined &&
+    Boolean(
+      decodedCursor ||
+      (options.offset ?? 0) > 0 ||
+      (options.excludeIds?.length ?? 0) > 0,
+    );
+  const reconstructScoreWatermark =
+    sort === 'ranked' &&
+    useSnapshotRetention &&
+    isNonNegativeSafeInt(snapshotShId) &&
+    getScoreHistoryWatermark(db) > snapshotShId
+      ? snapshotShId
+      : undefined;
   const { whereClause: preWindowWhere, params: preWindowParams } =
     buildGlobalStreamFilter({
       category: options.category,
@@ -1091,7 +1154,7 @@ export function queryGlobalArticlePage<
         sort === 'ranked' && useSnapshotRetention ? snapshotAt : undefined,
       watermarks:
         sort === 'ranked' && useSnapshotRetention ? watermarks : undefined,
-      snapshotAt,
+      ...(afterSnapshotAt !== undefined ? { afterSnapshotAt } : { snapshotAt }),
     });
 
   let partitionReadExpr = 'a.read';
@@ -1119,7 +1182,8 @@ export function queryGlobalArticlePage<
     postWindowUnreadOnly: unreadOnly,
     retainSnapshotRanks: useSnapshotRetention,
     sort,
-    referenceTimeMs: snapshotAt,
+    referenceTimeMs: afterSnapshotAt !== undefined ? Date.now() : snapshotAt,
+    scoreWatermark: reconstructScoreWatermark,
     decodedCursor,
     excludeIds: options.excludeIds,
     limit: limit + 1,
@@ -1140,6 +1204,9 @@ export function queryGlobalArticlePage<
             ? { ashId: snapshotAshId }
             : {}),
           ...(isNonNegativeSafeInt(snapshotUiId) ? { uiId: snapshotUiId } : {}),
+          ...(sort === 'ranked' && isNonNegativeSafeInt(snapshotShId)
+            ? { shId: snapshotShId }
+            : {}),
           ...(sort === 'ranked'
             ? { score: Number(last._cursor_score ?? 0) }
             : {}),
@@ -1202,6 +1269,13 @@ export function queryGlobalArticleRanking(
     }
   }
 
+  const reconstructScoreWatermark =
+    sort === 'ranked' &&
+    isNonNegativeSafeInt(decodedCursor?.shId) &&
+    getScoreHistoryWatermark(db) > decodedCursor.shId
+      ? decodedCursor.shId
+      : undefined;
+
   const rows = executeGlobalArticleQuery(db, {
     preWindowWhere,
     preWindowParams,
@@ -1210,6 +1284,7 @@ export function queryGlobalArticleRanking(
     postWindowUnreadOnly: unreadOnly,
     sort,
     referenceTimeMs,
+    scoreWatermark: reconstructScoreWatermark,
     decodedCursor,
     excludeIds: options?.excludeIds,
     limit,

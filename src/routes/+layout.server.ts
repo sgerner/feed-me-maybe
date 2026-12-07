@@ -4,6 +4,7 @@ import {
   listSavedSearches,
   type SavedSearch,
 } from '#lib/server/saved-searches.ts';
+import { getGlobalStreamDefaults } from '#lib/server/settings.ts';
 import type { LayoutServerLoad } from './$types';
 
 export const load: LayoutServerLoad = async ({ locals, depends, url }) => {
@@ -25,21 +26,35 @@ export const load: LayoutServerLoad = async ({ locals, depends, url }) => {
   const feeds = db
     .prepare(
       `
-      SELECT f.id, f.title, f.icon_url, f.category,
-             COUNT(CASE WHEN a.read = 0 AND a.hidden = 0 AND a.thumbs_down = 0 THEN 1 END) AS unread_count
+      SELECT f.id, f.url, f.title, f.icon_url, f.category, f.enabled,
+             f.poll_suspended_reason, f.last_http_status, f.redirected_from_url,
+             f.error_count, f.last_fetch_status, f.last_fetch_at, f.last_error,
+             COALESCE(SUM(CASE WHEN a.cleared_at IS NULL AND a.read = 0 AND a.hidden = 0 AND COALESCE(a.rejected, 0) = 0 AND a.thumbs_down = 0 THEN 1 ELSE 0 END), 0) AS unread_count,
+             COALESCE(SUM(CASE WHEN a.saved = 1 THEN 1 ELSE 0 END), 0) AS saved_count,
+             COALESCE(SUM(CASE WHEN (a.cleared_at IS NULL OR a.saved = 1) AND a.hidden = 0 AND COALESCE(a.rejected, 0) = 0 AND a.thumbs_down = 0 THEN 1 ELSE 0 END), 0) AS visible_count
       FROM feeds f
-      LEFT JOIN articles a ON a.feed_id = f.id
-      WHERE f.enabled = 1
+      LEFT JOIN articles a ON a.feed_id = f.id AND (a.cleared_at IS NULL OR a.saved = 1)
       GROUP BY f.id
-      ORDER BY f.title ASC
+      ORDER BY COALESCE(NULLIF(TRIM(f.title), ''), f.url) COLLATE NOCASE ASC
     `,
     )
     .all() as Array<{
     id: string;
+    url: string;
     title: string;
     icon_url: string | null;
     category: string | null;
+    enabled: number;
+    poll_suspended_reason: string | null;
+    last_http_status: number | null;
+    redirected_from_url: string | null;
+    error_count: number;
+    last_fetch_status: string | null;
+    last_fetch_at: number | null;
+    last_error: string | null;
     unread_count: number;
+    saved_count: number;
+    visible_count: number;
   }>;
   const isSearchRoute =
     url?.pathname === '/search' ||
@@ -132,6 +147,7 @@ export const load: LayoutServerLoad = async ({ locals, depends, url }) => {
   const hideOnOpen = db
     .prepare("SELECT value FROM app_settings WHERE key = 'hide_on_open'")
     .get() as { value: string } | undefined;
+  const streamDefaults = getGlobalStreamDefaults(db);
 
   return {
     feeds,
@@ -147,6 +163,8 @@ export const load: LayoutServerLoad = async ({ locals, depends, url }) => {
     globalSettings: {
       articleOpenMode: openMode?.value || 'app',
       hideOnOpen: hideOnOpen?.value === 'true',
+      defaultArticleSort: streamDefaults.defaultArticleSort,
+      defaultFeedFilter: streamDefaults.defaultFeedFilter,
     },
   };
 };

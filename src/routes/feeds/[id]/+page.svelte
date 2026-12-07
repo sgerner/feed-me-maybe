@@ -1,5 +1,12 @@
 <script lang="ts">
-  import { getContext, onDestroy, tick, untrack, type Snippet } from 'svelte';
+  import {
+    getContext,
+    onDestroy,
+    onMount,
+    tick,
+    untrack,
+    type Snippet,
+  } from 'svelte';
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import PullToRefresh from '#lib/components/PullToRefresh.svelte';
   import ArticleList from '#lib/components/ArticleList.svelte';
@@ -26,11 +33,18 @@
   import { page as pageStore } from '$app/state';
   import { normalizeCategory } from '#lib/category.ts';
   import {
+    extractClientUrlCredentials,
     extractRedirectTargetUrlFromError,
     formatUrlOriginHost,
     sanitizeDisplayHttpUrl,
   } from '#lib/redirect-banner.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
+  import {
+    clearSessionExpired,
+    markSessionExpired,
+    subscribeSessionAuth,
+  } from '#lib/client/session-auth.ts';
+  import { buildLoginHref } from '#lib/redirect.ts';
   import {
     getCachedArticles,
     syncOfflineFeedAction,
@@ -145,13 +159,67 @@
       proxyAvailable?: boolean;
       feedCategories?: string[];
       userId?: string | null;
+      previewArticles?: Array<{
+        id: string;
+        url: string;
+        title: string;
+      }>;
+      redirectTargetUrl?: string | null;
+      collidingFeed?: {
+        id: string;
+        title: string;
+        url: string;
+      } | null;
     };
   } = $props();
 
-  let articles = $state<FeedArticle[]>([]);
-  let feed = $state<FeedData>({ error_count: 0 });
-  let showSettings = $state(false);
+  type SettingsBaseline = {
+    title: string;
+    feedUrl: string;
+    category: string;
+    enabled: boolean;
+    openMode: string;
+    pollInterval: string;
+    useProxy: boolean;
+    fetchFullText: boolean;
+    cssSelector: string;
+    removeSelector: string;
+    authUsername: string;
+    userAgent: string;
+  };
+
+  function createSettingsBaseline(
+    sourceFeed: FeedData | undefined,
+  ): SettingsBaseline {
+    return {
+      title: String(sourceFeed?.title ?? ''),
+      feedUrl: sourceFeed?.url ?? '',
+      category: String(sourceFeed?.category ?? ''),
+      enabled: Boolean(sourceFeed?.enabled),
+      openMode: sourceFeed?.open_mode ?? '',
+      pollInterval:
+        sourceFeed?.poll_interval_mins == null
+          ? ''
+          : String(sourceFeed.poll_interval_mins),
+      useProxy: Boolean(sourceFeed?.use_proxy),
+      fetchFullText: Boolean(sourceFeed?.fetch_full_text),
+      cssSelector: String(sourceFeed?.css_selector ?? ''),
+      removeSelector: String(sourceFeed?.remove_selector ?? ''),
+      authUsername: String(sourceFeed?.auth_username ?? ''),
+      userAgent: String(sourceFeed?.user_agent ?? ''),
+    };
+  }
+
+  const initialBaseline = untrack(() => createSettingsBaseline(pageData.feed));
+  let articles = $state<FeedArticle[]>(untrack(() => pageData.articles ?? []));
+  let feed = $state<FeedData>(
+    untrack(() => pageData.feed ?? { error_count: 0 }),
+  );
+  let showSettings = $state(
+    untrack(() => pageStore.url?.searchParams?.get('settings') === '1'),
+  );
   let saving = $state(false);
+  let savingSelectorRules = $state(false);
   let deleting = $state(false);
   let clearing = $state(false);
   let saveSuccess = $state(false);
@@ -171,24 +239,27 @@
     | 'user_agent'
     | 'remove_selector';
 
-  // Settings form state
-  let title = $state('');
-  let feedUrl = $state('');
+  // Settings form state + baseline snapshot for dirty tracking
+  let baseline = $state<SettingsBaseline>(initialBaseline);
+  let title = $state(initialBaseline.title);
+  let feedUrl = $state(initialBaseline.feedUrl);
   let saveError = $state('');
   let saveErrorField = $state<SaveSettingsField | null>(null);
-  let category = $state('');
-  let enabled = $state(true);
-  let openMode = $state('');
-  let pollInterval = $state<string | number | null>('');
-  let useProxy = $state(false);
-  let fetchFullText = $state(false);
-  let cssSelector = $state('');
-  let authUsername = $state('');
+  let category = $state(initialBaseline.category);
+  let enabled = $state(initialBaseline.enabled);
+  let openMode = $state(initialBaseline.openMode);
+  let pollInterval = $state<string | number | null>(
+    initialBaseline.pollInterval,
+  );
+  let useProxy = $state(initialBaseline.useProxy);
+  let fetchFullText = $state(initialBaseline.fetchFullText);
+  let cssSelector = $state(initialBaseline.cssSelector);
+  let authUsername = $state(initialBaseline.authUsername);
   let authPassword = $state('');
   let clearAuthPassword = $state(false);
   let cookieHeader = $state('');
   let clearCookieHeader = $state(false);
-  let userAgent = $state('');
+  let userAgent = $state(initialBaseline.userAgent);
 
   const hasConfiguredSensitiveHeaders = $derived(
     Boolean(
@@ -202,7 +273,7 @@
     ),
   );
 
-  let removeSelector = $state('');
+  let removeSelector = $state(initialBaseline.removeSelector);
   let reloadingArticles = $state(false);
 
   // Live selector preview drawer state
@@ -219,17 +290,97 @@
   let urlCandidates = $state<DiscoveredCandidateOption[]>([]);
   let selectedCandidateUrl = $state('');
   let submittedDiscoveryUrl = $state('');
+  let candidateFallbackAuth = $state<{
+    origin: string | null;
+    username: string;
+    password: string;
+  } | null>(null);
   let feedUrlInputEl = $state<HTMLInputElement | null>(null);
   let candidateFieldsetEl = $state<HTMLFieldSetElement | null>(null);
   let changeCandidateUrlBtnEl = $state<HTMLButtonElement | null>(null);
-  let lastSyncedFeedId = '';
+  let lastSyncedFeedId = untrack(() => pageData.feedId ?? '');
+  let lastSettingsQuerySearch = untrack(() => pageStore.url?.search ?? '');
   let unmounted = false;
+  let sessionExpired = $state(false);
+  const signInHref = $derived(
+    buildLoginHref(
+      pageStore.url
+        ? `${pageStore.url.pathname}${pageStore.url.search}${pageStore.url.hash}`
+        : `/feeds/${pageData.feedId}`,
+    ),
+  );
+
+  onMount(() => {
+    return subscribeSessionAuth((expired) => {
+      sessionExpired = expired;
+    });
+  });
 
   onDestroy(() => {
     unmounted = true;
   });
 
   const isSelectingCandidate = $derived(urlCandidates.length > 1);
+  const titleDirty = $derived(title.trim() !== baseline.title.trim());
+  const feedUrlDirty = $derived(
+    isSelectingCandidate || feedUrl.trim() !== baseline.feedUrl.trim(),
+  );
+  const categoryDirty = $derived(
+    normalizeCategory(category) !== normalizeCategory(baseline.category),
+  );
+  const openModeDirty = $derived(
+    (openMode || '') !== (baseline.openMode || ''),
+  );
+  const pollIntervalDirty = $derived(
+    String(pollInterval ?? '').trim() !== baseline.pollInterval.trim(),
+  );
+  const enabledDirty = $derived(enabled !== baseline.enabled);
+  const useProxyDirty = $derived(useProxy !== baseline.useProxy);
+  const fetchFullTextDirty = $derived(fetchFullText !== baseline.fetchFullText);
+  const cssSelectorDirty = $derived(
+    cssSelector.trim() !== baseline.cssSelector.trim(),
+  );
+  const removeSelectorDirty = $derived(
+    removeSelector.trim() !== baseline.removeSelector.trim(),
+  );
+  const authUsernameDirty = $derived(
+    authUsername.trim() !== baseline.authUsername.trim(),
+  );
+  const authPasswordDirty = $derived(
+    authPassword.length > 0 || clearAuthPassword,
+  );
+  const cookieHeaderDirty = $derived(
+    cookieHeader.trim().length > 0 || clearCookieHeader,
+  );
+  const userAgentDirty = $derived(
+    userAgent.trim() !== baseline.userAgent.trim(),
+  );
+  const dirtyFieldCount = $derived(
+    [
+      titleDirty,
+      feedUrlDirty,
+      categoryDirty,
+      openModeDirty,
+      pollIntervalDirty,
+      enabledDirty,
+      useProxyDirty,
+      fetchFullTextDirty,
+      cssSelectorDirty,
+      removeSelectorDirty,
+      authUsernameDirty,
+      authPasswordDirty,
+      cookieHeaderDirty,
+      userAgentDirty,
+    ].filter(Boolean).length,
+  );
+  const previewSampleArticles = $derived(
+    Array.isArray(pageData.previewArticles) &&
+      pageData.previewArticles.length > 0
+      ? pageData.previewArticles
+      : articles,
+  );
+  const hasPreviewSamples = $derived(previewSampleArticles.length > 0);
+  const previewTriggerDisabled = $derived(previewLoading || !hasPreviewSamples);
   const selectedCandidate = $derived(
     urlCandidates.find(
       (candidate) =>
@@ -255,6 +406,7 @@
     urlCandidates = [];
     selectedCandidateUrl = '';
     submittedDiscoveryUrl = '';
+    candidateFallbackAuth = null;
     saveError = '';
     saveErrorField = null;
     await tick();
@@ -280,8 +432,18 @@
       (feed.poll_suspended_reason === 'auth_redirect' ||
         feed.poll_suspended_reason === 'duplicate_redirect'),
   );
+  const showSuspensionBanner = $derived(
+    Boolean(feed.enabled) &&
+      !showRedirectBanner &&
+      (feed.poll_suspended_reason === 'gone_410' ||
+        feed.poll_suspended_reason === 'error_limit' ||
+        feed.poll_suspended_reason === 'credentials_unreadable' ||
+        Boolean(feed.auth_password_unreadable) ||
+        Boolean(feed.cookie_header_unreadable)),
+  );
   const redirectBannerTargetUrl = $derived(
-    extractRedirectTargetUrlFromError(feed.last_error),
+    pageData.redirectTargetUrl ||
+      extractRedirectTargetUrlFromError(feed.last_error),
   );
   const redirectFromHost = $derived(formatUrlOriginHost(feed.url));
   const redirectToHost = $derived(formatUrlOriginHost(redirectBannerTargetUrl));
@@ -428,7 +590,52 @@
     ),
   );
 
-  const currentSort = $derived<ArticleSort>(pageData.sort || 'ranked');
+  const defaultArticleSort = $derived<ArticleSort>(
+    pageStore.data?.globalSettings?.defaultArticleSort === 'newest' ||
+      pageStore.data?.globalSettings?.defaultArticleSort === 'oldest'
+      ? pageStore.data.globalSettings.defaultArticleSort
+      : 'ranked',
+  );
+  const serverDefaultFeedFilter = $derived<'all' | 'unread'>(
+    pageStore.data?.globalSettings?.defaultFeedFilter === 'unread'
+      ? 'unread'
+      : 'all',
+  );
+  let savedDefaultFeedFilterOverride = $state<'all' | 'unread' | null>(null);
+
+  $effect(() => {
+    void serverDefaultFeedFilter;
+    savedDefaultFeedFilterOverride = null;
+  });
+
+  $effect(() => {
+    if (typeof window === 'undefined') return;
+    const handleStreamDefaultsSaved = (event: Event) => {
+      const detail = (
+        event as CustomEvent<{ feedFilter?: unknown } | undefined>
+      ).detail;
+      if (detail?.feedFilter === 'all' || detail?.feedFilter === 'unread') {
+        savedDefaultFeedFilterOverride = detail.feedFilter;
+      }
+    };
+    window.addEventListener(
+      'feed-me-maybe:stream-defaults-saved',
+      handleStreamDefaultsSaved,
+    );
+    return () => {
+      window.removeEventListener(
+        'feed-me-maybe:stream-defaults-saved',
+        handleStreamDefaultsSaved,
+      );
+    };
+  });
+
+  const effectiveDefaultFeedFilter = $derived<'all' | 'unread'>(
+    savedDefaultFeedFilterOverride ?? serverDefaultFeedFilter,
+  );
+  const currentSort = $derived<ArticleSort>(
+    pageData.sort || defaultArticleSort,
+  );
   const currentUnreadOnly = $derived(Boolean(pageData.unreadOnly));
   const loadMoreSearchParams = $derived.by(() => {
     const params: Record<string, string> = {};
@@ -442,9 +649,20 @@
   });
 
   function setUnreadFilter(nextUnreadOnly: boolean) {
-    const next = new URL(window.location.href);
+    const baseHref =
+      typeof window !== 'undefined' && window.location?.href
+        ? window.location.href
+        : pageStore.url.href;
+    const next = new URL(baseHref);
+    const defaultIsUnread = effectiveDefaultFeedFilter === 'unread';
     if (nextUnreadOnly) {
-      next.searchParams.set('unread', '1');
+      if (defaultIsUnread) {
+        next.searchParams.delete('unread');
+      } else {
+        next.searchParams.set('unread', '1');
+      }
+    } else if (defaultIsUnread) {
+      next.searchParams.set('unread', '0');
     } else {
       next.searchParams.delete('unread');
     }
@@ -497,14 +715,16 @@
 
   $effect(() => {
     if (typeof navigator === 'undefined' || navigator.onLine !== false) return;
-    if (loadedArticles.length > 0 || pageData.showHiddenContent) return;
+    if (loadedArticles.length > 0) return;
     const targetFeedId = pageData.feedId;
     const unreadOnly = currentUnreadOnly;
     const sort = currentSort;
+    const showHidden = Boolean(pageData.showHiddenContent);
     const scope = offlineScope;
     let cancelled = false;
     void getCachedArticles(scope, {
       visibleOnly: true,
+      ...(showHidden ? { showHidden: true } : {}),
       feedId: targetFeedId,
       unreadOnly,
       sort,
@@ -549,6 +769,24 @@
           url: offlineFallbackFeed.url ?? rawIncomingFeed.url,
           category: offlineFallbackFeed.category ?? rawIncomingFeed.category,
           enabled: offlineFallbackFeed.enabled ?? rawIncomingFeed.enabled,
+          poll_suspended_reason:
+            offlineFallbackFeed.poll_suspended_reason ??
+            rawIncomingFeed.poll_suspended_reason,
+          last_http_status:
+            offlineFallbackFeed.last_http_status ??
+            rawIncomingFeed.last_http_status,
+          redirected_from_url:
+            offlineFallbackFeed.redirected_from_url ??
+            rawIncomingFeed.redirected_from_url,
+          error_count:
+            offlineFallbackFeed.error_count ?? rawIncomingFeed.error_count,
+          last_fetch_status:
+            offlineFallbackFeed.last_fetch_status ??
+            rawIncomingFeed.last_fetch_status,
+          last_error:
+            offlineFallbackFeed.last_error ?? rawIncomingFeed.last_error,
+          saved_count:
+            offlineFallbackFeed.saved_count ?? rawIncomingFeed.saved_count,
         }
       : rawIncomingFeed;
     const previousFeedId = lastSyncedFeedId;
@@ -562,6 +800,7 @@
       urlCandidates = [];
       selectedCandidateUrl = '';
       submittedDiscoveryUrl = '';
+      candidateFallbackAuth = null;
       bannerError = '';
       pendingCredentialRedirectConfirm = false;
     }
@@ -573,37 +812,84 @@
       pendingCredentialRedirectConfirm = false;
     }
     feed = incomingFeed;
-    const selectingNow = untrack(() => urlCandidates.length > 1);
-    if (!selectingNow || feedSwitched) {
-      title = String(incomingFeed.title ?? '');
-      feedUrl = incomingFeed.url ?? '';
-      category = String(incomingFeed.category ?? '');
-      enabled = !!incomingFeed.enabled;
-      openMode = incomingFeed.open_mode ?? '';
-      pollInterval =
-        incomingFeed.poll_interval_mins == null
-          ? ''
-          : String(incomingFeed.poll_interval_mins);
-      useProxy = Boolean(incomingFeed.use_proxy);
-      fetchFullText = Boolean(incomingFeed.fetch_full_text);
-      cssSelector = String(incomingFeed.css_selector ?? '');
-      authUsername = String(incomingFeed.auth_username ?? '');
-      userAgent = String(incomingFeed.user_agent ?? '');
+    const nextBaseline = createSettingsBaseline(incomingFeed);
+    if (feedSwitched) {
+      baseline = nextBaseline;
+      title = nextBaseline.title;
+      feedUrl = nextBaseline.feedUrl;
+      category = nextBaseline.category;
+      enabled = nextBaseline.enabled;
+      openMode = nextBaseline.openMode;
+      pollInterval = nextBaseline.pollInterval;
+      useProxy = nextBaseline.useProxy;
+      fetchFullText = nextBaseline.fetchFullText;
+      cssSelector = nextBaseline.cssSelector;
+      removeSelector = nextBaseline.removeSelector;
+      authUsername = nextBaseline.authUsername;
+      userAgent = nextBaseline.userAgent;
       authPassword = '';
       clearAuthPassword = false;
       cookieHeader = '';
       clearCookieHeader = false;
-      removeSelector = String(incomingFeed.remove_selector ?? '');
+      showPreviewDrawer = false;
+      previewResult = null;
+      previewError = '';
+      showSettings = pageStore.url?.searchParams?.get('settings') === '1';
+    } else {
+      untrack(() => {
+        if (!titleDirty) title = nextBaseline.title;
+        if (!feedUrlDirty && urlCandidates.length <= 1) {
+          feedUrl = nextBaseline.feedUrl;
+        }
+        if (!categoryDirty) category = nextBaseline.category;
+        if (!enabledDirty) enabled = nextBaseline.enabled;
+        if (!openModeDirty) openMode = nextBaseline.openMode;
+        if (!pollIntervalDirty) pollInterval = nextBaseline.pollInterval;
+        if (!useProxyDirty) useProxy = nextBaseline.useProxy;
+        if (!fetchFullTextDirty) fetchFullText = nextBaseline.fetchFullText;
+        if (!cssSelectorDirty) cssSelector = nextBaseline.cssSelector;
+        if (!removeSelectorDirty) removeSelector = nextBaseline.removeSelector;
+        if (!authUsernameDirty) authUsername = nextBaseline.authUsername;
+        if (!userAgentDirty) userAgent = nextBaseline.userAgent;
+        if (
+          clearAuthPassword &&
+          !incomingFeed.has_auth_password &&
+          !incomingFeed.auth_password_unreadable
+        ) {
+          clearAuthPassword = false;
+        }
+        if (
+          clearCookieHeader &&
+          !incomingFeed.has_cookie_header &&
+          !incomingFeed.cookie_header_unreadable
+        ) {
+          clearCookieHeader = false;
+        }
+        baseline = nextBaseline;
+      });
+    }
+  });
+
+  $effect(() => {
+    const currentSearch = pageStore.url?.search ?? '';
+    if (currentSearch === lastSettingsQuerySearch) return;
+    lastSettingsQuerySearch = currentSearch;
+    if (pageStore.url?.searchParams?.get('settings') === '1') {
+      showSettings = true;
     }
   });
 
   $effect(() => {
     if (
-      articles.length > 0 &&
+      previewSampleArticles.length > 0 &&
       (!selectedPreviewArticleId ||
-        !articles.some((item) => item.id === selectedPreviewArticleId))
+        !previewSampleArticles.some(
+          (item) => item.id === selectedPreviewArticleId,
+        ))
     ) {
-      selectedPreviewArticleId = articles[0].id;
+      selectedPreviewArticleId = previewSampleArticles[0].id;
+    } else if (previewSampleArticles.length === 0 && selectedPreviewArticleId) {
+      selectedPreviewArticleId = '';
     }
   });
 
@@ -638,6 +924,8 @@
               unreadOnly: pageData.unreadOnly,
               sort: pageData.sort,
               showHiddenContent: pageData.showHiddenContent,
+              defaultSort: defaultArticleSort,
+              defaultFeedFilter: effectiveDefaultFeedFilter,
               currentSearch:
                 pageStore.url?.search ||
                 (typeof window !== 'undefined' ? window.location.search : ''),
@@ -669,26 +957,30 @@
     urlCandidates = [];
     selectedCandidateUrl = '';
     submittedDiscoveryUrl = '';
+    candidateFallbackAuth = null;
     feed = savedFeed;
-    title = String(savedFeed.title || '');
-    feedUrl = savedFeed.url || '';
-    category = normalizeCategory(savedFeed.category);
-    enabled = Boolean(savedFeed.enabled);
-    openMode = savedFeed.open_mode ?? '';
-    pollInterval =
-      savedFeed.poll_interval_mins == null
-        ? ''
-        : String(savedFeed.poll_interval_mins);
-    useProxy = Boolean(savedFeed.use_proxy);
-    fetchFullText = Boolean(savedFeed.fetch_full_text);
-    cssSelector = String(savedFeed.css_selector ?? '');
-    authUsername = String(savedFeed.auth_username ?? '');
-    userAgent = String(savedFeed.user_agent ?? '');
+    const normalizedSavedFeed: FeedData = {
+      ...savedFeed,
+      category: normalizeCategory(savedFeed.category),
+    };
+    const nextBaseline = createSettingsBaseline(normalizedSavedFeed);
+    baseline = nextBaseline;
+    title = nextBaseline.title;
+    feedUrl = nextBaseline.feedUrl;
+    category = nextBaseline.category;
+    enabled = nextBaseline.enabled;
+    openMode = nextBaseline.openMode;
+    pollInterval = nextBaseline.pollInterval;
+    useProxy = nextBaseline.useProxy;
+    fetchFullText = nextBaseline.fetchFullText;
+    cssSelector = nextBaseline.cssSelector;
+    authUsername = nextBaseline.authUsername;
+    userAgent = nextBaseline.userAgent;
     authPassword = '';
     clearAuthPassword = false;
     cookieHeader = '';
     clearCookieHeader = false;
-    removeSelector = String(savedFeed.remove_selector ?? '');
+    removeSelector = nextBaseline.removeSelector;
     if (
       savedFeed.poll_suspended_reason !== 'auth_redirect' &&
       savedFeed.poll_suspended_reason !== 'duplicate_redirect'
@@ -696,6 +988,22 @@
       bannerError = '';
       pendingCredentialRedirectConfirm = false;
     }
+  }
+
+  async function openSettingsUrlFromBanner(prefillUrl?: string | null) {
+    if (bannerBusy || saving) return;
+    bannerError = '';
+    saveError = '';
+    saveErrorField = null;
+    showSettings = true;
+    if (prefillUrl && prefillUrl.trim().length > 0) {
+      urlCandidates = [];
+      selectedCandidateUrl = '';
+      submittedDiscoveryUrl = '';
+      feedUrl = prefillUrl.trim();
+    }
+    await tick();
+    feedUrlInputEl?.focus();
   }
 
   async function authorizeRedirectFromBanner() {
@@ -718,9 +1026,16 @@
         feed?: FeedData;
         queuedCrawls?: number;
       } | null;
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        throw new Error('Session expired — sign in to manage feeds.');
+      }
       if (!res.ok || !data?.feed) {
         throw new Error(data?.error || 'Failed to authorize redirect');
       }
+      clearSessionExpired();
+      sessionExpired = false;
       if (!unmounted) {
         applySavedFeedState(data.feed);
       }
@@ -846,9 +1161,16 @@
         error?: string;
         feed?: FeedData;
       } | null;
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        throw new Error('Session expired — sign in to manage feeds.');
+      }
       if (!res.ok || !data?.feed) {
         throw new Error(data?.error || 'Failed to pause feed');
       }
+      clearSessionExpired();
+      sessionExpired = false;
       cancelActiveClientSync();
       syncStatusAnnouncement = 'Feed is paused. Enable it to sync.';
       if (!unmounted) {
@@ -1021,11 +1343,15 @@
       }
       if (authUsername.trim() !== existingAuthUsername) {
         payload.auth_username = authUsername.trim();
+      } else if (submittingCandidate && candidateFallbackAuth) {
+        payload.auth_username = candidateFallbackAuth.username;
       }
       if (authPassword.length > 0) {
         payload.auth_password = authPassword;
       } else if (clearAuthPassword) {
         payload.auth_password = null;
+      } else if (submittingCandidate && candidateFallbackAuth?.password) {
+        payload.auth_password = candidateFallbackAuth.password;
       }
       if (cookieHeader.trim().length > 0) {
         payload.cookie_header = cookieHeader.trim();
@@ -1037,6 +1363,11 @@
       }
       if (submittingCandidate) {
         payload.discover = false;
+        const effectiveOriginUrl =
+          candidateFallbackAuth?.origin || submittedDiscoveryUrl;
+        if (effectiveOriginUrl) {
+          payload.origin_url = effectiveOriginUrl;
+        }
         if (
           title.trim() === existingTitle &&
           !feed.custom_title &&
@@ -1060,6 +1391,11 @@
         body: JSON.stringify(payload),
         timeoutMs: null,
       });
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        throw new Error('Session expired — sign in to manage feeds.');
+      }
       if (!res.ok) {
         const result = (await res.json().catch(() => null)) as {
           error?: string;
@@ -1069,17 +1405,28 @@
         saveErrorField = inferSaveErrorField(result?.field, message);
         throw new Error(message);
       }
+      clearSessionExpired();
+      sessionExpired = false;
 
       const data = await res.json();
       if (Array.isArray(data?.candidates) && data.candidates.length > 1) {
         if (unmounted) return;
+        const extractedUrl = extractClientUrlCredentials(targetUrl);
         const discoveredCandidates =
           data.candidates as DiscoveredCandidateOption[];
         const firstUnsubscribed = discoveredCandidates.find(
           (candidate) => !candidate.alreadySubscribed,
         );
         urlCandidates = discoveredCandidates;
-        submittedDiscoveryUrl = targetUrl;
+        submittedDiscoveryUrl = extractedUrl.cleanUrl;
+        candidateFallbackAuth =
+          extractedUrl.username || extractedUrl.password
+            ? {
+                origin: extractedUrl.origin,
+                username: extractedUrl.username,
+                password: extractedUrl.password,
+              }
+            : null;
         selectedCandidateUrl = firstUnsubscribed?.url ?? '';
         saving = false;
         await tick();
@@ -1204,14 +1551,30 @@
         feed?: FeedData;
         queuedCrawls?: number;
       } | null;
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        throw new Error('Session expired — sign in to manage feeds.');
+      }
       if (!res.ok) {
         throw new Error(data?.error || 'Failed to reload unread articles');
       }
+      clearSessionExpired();
+      sessionExpired = false;
       if (data?.feed) {
+        const nextFetchFullText = Boolean(data.feed.fetch_full_text);
+        const nextCssSelector = String(data.feed.css_selector ?? '');
+        const nextRemoveSelector = String(data.feed.remove_selector ?? '');
         feed = data.feed;
-        fetchFullText = Boolean(data.feed.fetch_full_text);
-        cssSelector = String(data.feed.css_selector ?? '');
-        removeSelector = String(data.feed.remove_selector ?? '');
+        fetchFullText = nextFetchFullText;
+        cssSelector = nextCssSelector;
+        removeSelector = nextRemoveSelector;
+        baseline = {
+          ...baseline,
+          fetchFullText: nextFetchFullText,
+          cssSelector: nextCssSelector,
+          removeSelector: nextRemoveSelector,
+        };
       }
       const queued = Number(data?.queuedCrawls || 0);
       addToast(
@@ -1241,11 +1604,92 @@
     }
   }
 
+  async function saveSelectorRules() {
+    if (saving || savingSelectorRules || previewLoading) return;
+    savingSelectorRules = true;
+    previewError = '';
+    if (
+      saveErrorField === 'css_selector' ||
+      saveErrorField === 'remove_selector'
+    ) {
+      saveError = '';
+      saveErrorField = null;
+    }
+    try {
+      const res = await fetchWithCsrf(`/api/feeds/${pageData.feedId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          css_selector: cssSelector.trim(),
+          remove_selector: removeSelector.trim(),
+        }),
+      });
+      const data = (await res.json().catch(() => null)) as {
+        error?: string;
+        field?: string;
+        feed?: FeedData;
+        queuedCrawls?: number;
+      } | null;
+      if (!res.ok || !data?.feed) {
+        const message = data?.error || 'Failed to save selector rules';
+        saveErrorField = inferSaveErrorField(data?.field, message);
+        previewError = message;
+        return;
+      }
+      const nextCssSelector = String(data.feed.css_selector ?? '');
+      const nextRemoveSelector = String(data.feed.remove_selector ?? '');
+      if (!unmounted) {
+        feed = data.feed;
+        cssSelector = nextCssSelector;
+        removeSelector = nextRemoveSelector;
+        baseline = {
+          ...baseline,
+          cssSelector: nextCssSelector,
+          removeSelector: nextRemoveSelector,
+        };
+      }
+      const queued = Number(data.queuedCrawls || 0);
+      if (queued > 0) {
+        addToast(
+          `Queued full-text extraction for ${queued} unread ${queued === 1 ? 'article' : 'articles'}`,
+          'info',
+        );
+      } else {
+        addToast('Selector rules saved', 'success');
+      }
+      try {
+        await refreshAll();
+      } catch {
+        addToast(
+          'Selector rules saved, but failed to refresh the view.',
+          'warning',
+        );
+      }
+      if (!unmounted) {
+        closePreviewDrawer();
+      }
+    } catch (error) {
+      if (!unmounted) {
+        previewError =
+          error instanceof Error
+            ? error.message
+            : 'Failed to save selector rules';
+      }
+    } finally {
+      if (!unmounted) {
+        savingSelectorRules = false;
+      }
+    }
+  }
+
   async function runSelectorPreview() {
     if (previewLoading) return;
     previewLoading = true;
     previewError = '';
     try {
+      const draftFeedUrl = isSelectingCandidate
+        ? selectedCandidateUrl.trim()
+        : feedUrl.trim();
       const res = await fetchWithCsrf(
         `/api/feeds/${pageData.feedId}/preview-selector`,
         {
@@ -1258,17 +1702,34 @@
             css_selector: cssSelector.trim(),
             remove_selector: removeSelector.trim(),
             use_proxy: useProxy,
+            ...(draftFeedUrl ? { feed_url: draftFeedUrl } : {}),
+            auth_username: authUsername.trim(),
+            user_agent: userAgent.trim(),
+            ...(authPassword.length > 0 ? { auth_password: authPassword } : {}),
+            ...(clearAuthPassword ? { clear_auth_password: true } : {}),
+            ...(cookieHeader.trim().length > 0
+              ? { cookie_header: cookieHeader.trim() }
+              : {}),
+            ...(clearCookieHeader ? { clear_cookie_header: true } : {}),
           }),
         },
       );
       const data = (await res.json().catch(() => null)) as
         (SelectorPreviewResponse & { error?: string }) | null;
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        previewResult = null;
+        throw new Error('Session expired — sign in to preview selectors.');
+      }
       if (!res.ok || !data?.content) {
         previewResult = null;
         throw new Error(
           data?.error || 'Could not preview selectors for this article.',
         );
       }
+      clearSessionExpired();
+      sessionExpired = false;
       previewResult = data;
     } catch (error) {
       previewError =
@@ -1281,6 +1742,7 @@
   }
 
   function openPreviewDrawer() {
+    if (!hasPreviewSamples) return;
     previewPreviouslyFocused =
       (typeof document !== 'undefined'
         ? (document.activeElement as HTMLElement | null)
@@ -1348,7 +1810,14 @@
       const res = await fetchWithCsrf(`/api/feeds/${pageData.feedId}`, {
         method: 'DELETE',
       });
-      if (res.ok) {
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        deleteFailed = true;
+        addToast('Session expired — sign in to manage feeds.', 'error');
+      } else if (res.ok) {
+        clearSessionExpired();
+        sessionExpired = false;
         cancelActiveClientSync();
         deleteMutationId = emitFeedStateMutation({
           type: 'delete_feeds',
@@ -1408,7 +1877,13 @@
       const res = await fetchWithCsrf(`/api/feeds/${pageData.feedId}/clear`, {
         method: 'POST',
       });
-      if (res.ok) {
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        addToast('Session expired — sign in to manage feeds.', 'error');
+      } else if (res.ok) {
+        clearSessionExpired();
+        sessionExpired = false;
         const result = (await res.json().catch(() => ({}))) as {
           cleared?: unknown;
           preservedSaved?: unknown;
@@ -1452,6 +1927,18 @@
   <title>{feed.title || 'Feed'} · Feed Me Maybe</title>
 </svelte:head>
 
+{#snippet dirtyBadge(isDirty: boolean)}
+  {#if isDirty}
+    <span
+      data-dirty-badge
+      class="ml-1.5 inline-flex items-center rounded-sm px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-amber-300"
+      style="background: color-mix(in oklch, var(--color-warning-500) 16%, transparent);"
+    >
+      Modified
+    </span>
+  {/if}
+{/snippet}
+
 {#snippet guardedSelect(
   className: string,
   inactive: boolean,
@@ -1484,7 +1971,7 @@
 {/snippet}
 
 {#snippet sampleArticleOptions()}
-  {#each articles as sample (sample.id)}
+  {#each previewSampleArticles as sample (sample.id)}
     <option value={sample.id}>
       {sample.title || sample.url}
     </option>
@@ -1508,6 +1995,7 @@
 
 {#snippet guardedCheckbox(
   label: string,
+  isDirty: boolean,
   getChecked: () => boolean,
   setChecked: (next: boolean) => void,
   wrapperClass = 'flex items-center gap-3',
@@ -1527,7 +2015,9 @@
         if (!disabled) guardAriaDisabledKeydown(event, saving);
       }}
     />
-    <span class="text-sm">{label}</span>
+    <span class="text-sm">
+      {label}{@render dirtyBadge(isDirty)}
+    </span>
   </label>
 {/snippet}
 
@@ -1535,6 +2025,7 @@
   field: 'auth_password' | 'cookie_header',
   inputId: string,
   label: string,
+  isDirty: boolean,
   noun: 'password' | 'cookie',
   nounTitle: 'Password' | 'Cookie',
   maxlength: number,
@@ -1550,7 +2041,7 @@
   <div class="label block">
     <div class="mb-1 flex flex-wrap items-center justify-between gap-2">
       <label for={inputId} class="text-sm font-medium">
-        {label}
+        {label}{@render dirtyBadge(isDirty)}
       </label>
       {#if hasSaved || unreadable}
         <div class="flex items-center gap-2">
@@ -1636,7 +2127,10 @@
   disabled={!feed.enabled}
   statusMessage={syncStatusAnnouncement}
 >
-  <StreamHeader title={feed.title || 'Untitled Feed'}>
+  <StreamHeader
+    title={feed.title || 'Untitled Feed'}
+    showQuickJump={Boolean(pageData.showHiddenContent)}
+  >
     {#snippet badges()}
       {#if feed.source_type === 'reddit'}
         {@const meta = parseRedditMeta(feed.source_metadata)}
@@ -1780,7 +2274,7 @@
           {/if}
         </div>
       {/if}
-      {#if !showRedirectBanner && (feed.error_count > 0 || feed.last_fetch_status === 'error')}
+      {#if !showRedirectBanner && !showSuspensionBanner && (feed.error_count > 0 || feed.last_fetch_status === 'error')}
         {@const displayErrorCount = Math.max(1, Number(feed.error_count || 0))}
         <p class="mt-3 break-words text-sm text-error-300">
           {displayErrorCount} failed {displayErrorCount === 1
@@ -1829,7 +2323,11 @@
       {/if}
       <SpinnerButton
         bind:buttonEl={refreshButtonEl}
-        baseClass="btn preset-filled-surface-200-800 inline-flex h-10 items-center justify-center gap-2 px-3"
+        baseClass="btn preset-filled-surface-200-800 inline-flex h-10 items-center justify-center gap-2 px-3 {Boolean(
+          feed.enabled,
+        ) && Boolean(feed.poll_suspended_reason)
+          ? 'opacity-70'
+          : ''}"
         busy={syncing}
         disabled={!feed.enabled}
         label="Refresh feed"
@@ -1837,7 +2335,9 @@
         onclick={handleSync}
         title={!feed.enabled
           ? 'Feed is paused. Enable it in Settings to refresh.'
-          : undefined}
+          : feed.poll_suspended_reason
+            ? 'Automatic polling is suspended. Review the recovery banner or refresh manually.'
+            : undefined}
       />
       <ToggleButton
         class="btn flex h-10 w-10 items-center justify-center p-0 lg:w-auto lg:gap-2 lg:px-3.5"
@@ -1925,6 +2425,19 @@
     {/snippet}
   </StreamHeader>
 
+  {#if sessionExpired}
+    <div
+      data-feed-signin-notice
+      role="alert"
+      class="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-warning-400/35 bg-warning-500/10 px-4 py-3 text-sm text-warning-100"
+    >
+      <span>Session expired — sign in to manage this feed.</span>
+      <a href={signInHref} class="btn btn-sm preset-filled-primary-500">
+        Sign in
+      </a>
+    </div>
+  {/if}
+
   {#if showRedirectBanner}
     <section
       aria-labelledby="feed-redirect-banner-heading"
@@ -1990,9 +2503,15 @@
               to
               <span class="font-mono text-amber-200">
                 {redirectBannerTargetUrl || redirectToDisplay}
-              </span>, which already exists in your subscriptions. Remove the
-              duplicate feed before authorizing migration, or edit metadata and
-              settings safely without migrating.
+              </span>, which already exists in your{#if pageData.collidingFeed}
+                subscriptions (<a
+                  class="font-semibold text-amber-200 underline underline-offset-2 hover:text-amber-100"
+                  href="/feeds/{pageData.collidingFeed.id}"
+                >
+                  {pageData.collidingFeed.title}
+                </a>).{:else}
+                subscriptions.{/if} Remove the duplicate feed before authorizing migration,
+              or edit metadata and settings safely without migrating.
             </p>
           {/if}
 
@@ -2004,6 +2523,14 @@
         </div>
 
         <div class="flex shrink-0 flex-wrap items-center gap-2">
+          {#if pageData.collidingFeed && feed.poll_suspended_reason === 'duplicate_redirect'}
+            <a
+              class="rounded-lg border border-amber-500/30 bg-amber-950/60 px-3.5 py-2 text-xs font-medium text-amber-200 no-underline transition-colors hover:bg-amber-900/60"
+              href="/feeds/{pageData.collidingFeed.id}"
+            >
+              Open duplicate feed
+            </a>
+          {/if}
           <button
             bind:this={authorizeRedirectBtnEl}
             type="button"
@@ -2038,6 +2565,180 @@
             bind:this={pauseRedirectBtnEl}
             type="button"
             class="rounded-lg px-3 py-2 text-xs font-medium text-amber-300/80 transition-colors hover:bg-amber-950/40 hover:text-amber-200 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
+            aria-disabled={bannerBusy || saving}
+            aria-busy={bannerAction === 'pause' || undefined}
+            onclick={(event) => {
+              if (guardAriaDisabledClick(event, bannerBusy || saving)) return;
+              void pauseFeedFromBanner();
+            }}
+            onkeydown={(event) =>
+              guardAriaDisabledKeydown(event, bannerBusy || saving)}
+          >
+            {bannerAction === 'pause' ? 'Pausing…' : 'Pause feed'}
+          </button>
+        </div>
+      </div>
+    </section>
+  {/if}
+
+  {#if showSuspensionBanner}
+    {@const isGone410 = feed.poll_suspended_reason === 'gone_410'}
+    {@const isCredentialsUnreadable =
+      feed.poll_suspended_reason === 'credentials_unreadable' ||
+      Boolean(feed.auth_password_unreadable) ||
+      Boolean(feed.cookie_header_unreadable)}
+    <section
+      aria-labelledby="feed-suspension-banner-heading"
+      class="mb-6 rounded-xl border px-5 py-4 shadow-sm {isGone410
+        ? 'border-rose-500/30 bg-rose-950/25'
+        : 'border-amber-500/30 bg-amber-950/25'}"
+    >
+      <div
+        class="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between"
+      >
+        <div class="max-w-3xl space-y-1.5">
+          <div class="flex items-center gap-2">
+            <svg
+              class="h-4 w-4 shrink-0 {isGone410
+                ? 'text-rose-400'
+                : 'text-amber-400'}"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              viewBox="0 0 24 24"
+              aria-hidden="true"
+            >
+              <path
+                d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+            <h2
+              id="feed-suspension-banner-heading"
+              class="text-sm font-semibold {isGone410
+                ? 'text-rose-200'
+                : 'text-amber-200'}"
+            >
+              {#if isGone410}
+                Publisher retired this feed URL (HTTP 410 Gone)
+              {:else if isCredentialsUnreadable}
+                Stored credentials cannot be decrypted
+              {:else}
+                Polling auto-paused after repeated errors
+              {/if}
+            </h2>
+          </div>
+
+          {#if isGone410}
+            <p class="text-xs leading-relaxed text-rose-100/85">
+              Automatic polling stopped because the publisher returned HTTP 410
+              Gone{#if redirectBannerTargetUrl}
+                and pointed to
+                <span class="font-mono text-rose-200">
+                  {redirectBannerTargetUrl}
+                </span>{/if}. Update the feed URL in Settings to resume
+              fetching, or pause this feed to keep archived stories read-only.
+            </p>
+          {:else if isCredentialsUnreadable}
+            <p class="text-xs leading-relaxed text-amber-100/85">
+              Outbound feed polls and publisher extractions are paused because
+              saved secrets could not be decrypted with the current
+              <code>APP_SECRET</code>. Replace or clear the affected credentials
+              in Settings, or restore the matching <code>APP_SECRET</code>.
+            </p>
+          {:else}
+            {@const attempts = Math.max(1, Number(feed.error_count || 0))}
+            <p class="text-xs leading-relaxed text-amber-100/85">
+              Automatic background polling paused after {attempts} failed {attempts ===
+              1
+                ? 'attempt'
+                : 'attempts'}{feed.last_error ? ` (${feed.last_error})` : ''}.
+              Retry now if the publisher has recovered, or review the feed URL
+              and request settings.
+            </p>
+          {/if}
+
+          {#if bannerError}
+            <p class="pt-1 text-xs text-error-300" role="alert">
+              {bannerError}
+            </p>
+          {/if}
+        </div>
+
+        <div class="flex shrink-0 flex-wrap items-center gap-2">
+          {#if isGone410}
+            <button
+              type="button"
+              class="rounded-lg bg-rose-500 px-3.5 py-2 text-xs font-semibold text-slate-950 shadow-sm transition-colors hover:bg-rose-400 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
+              aria-disabled={bannerBusy || saving}
+              onclick={(event) => {
+                if (guardAriaDisabledClick(event, bannerBusy || saving)) return;
+                void openSettingsUrlFromBanner(redirectBannerTargetUrl);
+              }}
+              onkeydown={(event) =>
+                guardAriaDisabledKeydown(event, bannerBusy || saving)}
+            >
+              {redirectBannerTargetUrl
+                ? 'Use redirected URL'
+                : 'Update feed URL'}
+            </button>
+          {:else if isCredentialsUnreadable}
+            <button
+              type="button"
+              class="rounded-lg bg-amber-500 px-3.5 py-2 text-xs font-semibold text-slate-950 shadow-sm transition-colors hover:bg-amber-400 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
+              aria-disabled={bannerBusy || saving}
+              onclick={(event) => {
+                if (guardAriaDisabledClick(event, bannerBusy || saving)) return;
+                void openUpdateCredentialsFromBanner();
+              }}
+              onkeydown={(event) =>
+                guardAriaDisabledKeydown(event, bannerBusy || saving)}
+            >
+              Replace credentials
+            </button>
+          {:else}
+            <button
+              type="button"
+              class="rounded-lg bg-amber-500 px-3.5 py-2 text-xs font-semibold text-slate-950 shadow-sm transition-colors hover:bg-amber-400 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
+              aria-disabled={bannerBusy || saving || syncing}
+              aria-busy={syncing || undefined}
+              onclick={(event) => {
+                if (
+                  guardAriaDisabledClick(event, bannerBusy || saving || syncing)
+                ) {
+                  return;
+                }
+                void handleSync();
+              }}
+              onkeydown={(event) =>
+                guardAriaDisabledKeydown(
+                  event,
+                  bannerBusy || saving || syncing,
+                )}
+            >
+              {syncing ? 'Retrying…' : 'Retry now'}
+            </button>
+            <button
+              type="button"
+              class="rounded-lg border border-amber-500/30 bg-amber-950/60 px-3.5 py-2 text-xs font-medium text-amber-200 transition-colors hover:bg-amber-900/60 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
+              aria-disabled={bannerBusy || saving}
+              onclick={(event) => {
+                if (guardAriaDisabledClick(event, bannerBusy || saving)) return;
+                void openSettingsUrlFromBanner();
+              }}
+              onkeydown={(event) =>
+                guardAriaDisabledKeydown(event, bannerBusy || saving)}
+            >
+              Review settings
+            </button>
+          {/if}
+          <button
+            bind:this={pauseRedirectBtnEl}
+            type="button"
+            class="rounded-lg px-3 py-2 text-xs font-medium transition-colors aria-disabled:cursor-not-allowed aria-disabled:opacity-60 {isGone410
+              ? 'text-rose-200/80 hover:bg-rose-950/40 hover:text-rose-100'
+              : 'text-amber-300/80 hover:bg-amber-950/40 hover:text-amber-200'}"
             aria-disabled={bannerBusy || saving}
             aria-busy={bannerAction === 'pause' || undefined}
             onclick={(event) => {
@@ -2130,9 +2831,18 @@
           {saveError}
         </p>
       {/if}
+      {#if dirtyFieldCount > 0}
+        <p class="mb-4 text-xs font-medium text-amber-300">
+          {dirtyFieldCount} unsaved {dirtyFieldCount === 1
+            ? 'change'
+            : 'changes'} — background refreshes preserve edited fields
+        </p>
+      {/if}
       <div class="grid grid-cols-1 gap-6 md:grid-cols-2">
         <label class="label">
-          <span class="mb-1 block text-sm font-medium">Title</span>
+          <span class="mb-1 block text-sm font-medium">
+            Title{@render dirtyBadge(titleDirty)}
+          </span>
           <input
             class="input glass-input"
             type="text"
@@ -2267,7 +2977,9 @@
           </div>
         {:else}
           <label class="label">
-            <span class="mb-1 block text-sm font-medium">Feed URL</span>
+            <span class="mb-1 block text-sm font-medium">
+              Feed URL{@render dirtyBadge(feedUrlDirty)}
+            </span>
             <input
               bind:this={feedUrlInputEl}
               class="input glass-input"
@@ -2293,7 +3005,9 @@
           </label>
         {/if}
         <label class="label">
-          <span class="mb-1 block text-sm font-medium">Category</span>
+          <span class="mb-1 block text-sm font-medium">
+            Category{@render dirtyBadge(categoryDirty)}
+          </span>
           <input
             class="input glass-input"
             type="text"
@@ -2311,7 +3025,9 @@
           {/each}
         </datalist>
         <label class="label">
-          <span class="mb-1 block text-sm font-medium">Open Mode Override</span>
+          <span class="mb-1 block text-sm font-medium">
+            Open Mode Override{@render dirtyBadge(openModeDirty)}
+          </span>
           {@render guardedSelect(
             'select glass-input',
             saving,
@@ -2322,7 +3038,7 @@
         </label>
         <label class="label">
           <span class="mb-1 block text-sm font-medium">
-            Poll Interval (minutes)
+            Poll Interval (minutes){@render dirtyBadge(pollIntervalDirty)}
           </span>
           <input
             class="input glass-input"
@@ -2350,6 +3066,7 @@
         </label>
         {@render guardedCheckbox(
           'Feed enabled',
+          enabledDirty,
           () => enabled,
           (next) => (enabled = next),
           'flex items-center gap-3 pt-5',
@@ -2357,6 +3074,7 @@
         <div class="flex flex-col gap-2 pt-5">
           {@render guardedCheckbox(
             'Fetch through proxy',
+            useProxyDirty,
             () => useProxy,
             (next) => (useProxy = next),
             'flex items-center gap-3',
@@ -2377,6 +3095,7 @@
         <div class="flex flex-col gap-2 pt-5">
           {@render guardedCheckbox(
             'Fetch full text automatically',
+            fetchFullTextDirty,
             () => fetchFullText,
             (next) => (fetchFullText = next),
           )}
@@ -2386,7 +3105,7 @@
         </div>
         <label class="label">
           <span class="mb-1 block text-sm font-medium">
-            CSS Selector Rules (optional)
+            CSS Selector Rules (optional){@render dirtyBadge(cssSelectorDirty)}
           </span>
           <input
             class="input glass-input font-mono text-sm"
@@ -2434,7 +3153,7 @@
           <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
             <label class="label block">
               <span class="mb-1 block text-sm font-medium">
-                HTTP Basic Auth Username
+                HTTP Basic Auth Username{@render dirtyBadge(authUsernameDirty)}
               </span>
               <input
                 class="input glass-input"
@@ -2465,6 +3184,7 @@
               'auth_password',
               'feed-settings-auth-password',
               'HTTP Basic Auth Password',
+              authPasswordDirty,
               'password',
               'Password',
               512,
@@ -2482,6 +3202,7 @@
               'cookie_header',
               'feed-settings-cookie-header',
               'Cookie Header',
+              cookieHeaderDirty,
               'cookie',
               'Cookie',
               4096,
@@ -2497,7 +3218,7 @@
 
             <label class="label block">
               <span class="mb-1 block text-sm font-medium">
-                Custom User-Agent
+                Custom User-Agent{@render dirtyBadge(userAgentDirty)}
               </span>
               <input
                 class="input glass-input"
@@ -2526,7 +3247,9 @@
         </div>
         <label class="label">
           <span class="mb-1 block text-sm font-medium">
-            Remove Elements Selector (optional)
+            Remove Elements Selector (optional){@render dirtyBadge(
+              removeSelectorDirty,
+            )}
           </span>
           <input
             class="input glass-input font-mono text-sm"
@@ -2566,15 +3289,15 @@
               <span class="mb-1 block text-xs font-medium text-surface-200">
                 Sample article for selector preview
               </span>
-              {#if articles.length > 0}
+              {#if previewSampleArticles.length > 0}
                 {@render sampleArticlePicker(
                   'select glass-input text-sm',
                   saving,
                 )}
               {:else}
-                <p class="text-xs text-surface-300">
-                  Uses the latest stored article in this feed without saving
-                  changes.
+                <p class="text-xs text-warning-300">
+                  No stored articles available yet. Refresh this feed to fetch
+                  at least one article before previewing selectors.
                 </p>
               {/if}
             </label>
@@ -2583,17 +3306,22 @@
             <button
               bind:this={previewTriggerEl}
               type="button"
-              class="btn preset-filled-surface-200-800"
-              aria-disabled={previewLoading}
+              class="btn preset-filled-surface-200-800 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
+              aria-disabled={previewTriggerDisabled}
               aria-busy={previewLoading && !showPreviewDrawer}
               aria-haspopup="dialog"
               aria-expanded={showPreviewDrawer}
+              title={!hasPreviewSamples
+                ? 'Refresh this feed to fetch at least one stored article before previewing selectors.'
+                : undefined}
               onclick={(event) => {
-                if (guardAriaDisabledClick(event, previewLoading)) return;
+                if (guardAriaDisabledClick(event, previewTriggerDisabled)) {
+                  return;
+                }
                 openPreviewDrawer();
               }}
               onkeydown={(event) =>
-                guardAriaDisabledKeydown(event, previewLoading)}
+                guardAriaDisabledKeydown(event, previewTriggerDisabled)}
             >
               {previewLoading && !showPreviewDrawer
                 ? 'Previewing…'
@@ -2763,9 +3491,13 @@
       {#snippet actions()}
         <ArticleSortPills
           sort={currentSort}
+          defaultSort={defaultArticleSort}
+          feedFilter={currentUnreadOnly ? 'unread' : 'all'}
+          defaultFeedFilter={effectiveDefaultFeedFilter}
           ariaLabel="Sort feed articles"
           replace
           urlSource="window"
+          enableSaveDefault
         />
       {/snippet}
     </FeedToolbar>
@@ -2780,7 +3512,9 @@
       initialNextCursor={pageData.nextCursor}
       feedId={pageData.feedId}
       unreadOnly={currentUnreadOnly}
-      liveUpdates={!pageData.showHiddenContent && Boolean(feed.enabled)}
+      liveUpdates={!pageData.showHiddenContent &&
+        Boolean(feed.enabled) &&
+        !showPreviewDrawer}
       {loadMoreSearchParams}
       showInfiniteScroll={!pageData.showHiddenContent}
       feedbackMode={pageData.showHiddenContent ? 'boost' : 'standard'}
@@ -2850,7 +3584,7 @@
         class="space-y-3 border-b px-5 py-4"
         style="border-color: color-mix(in oklch, var(--color-surface-100) 10%, transparent); background: color-mix(in oklch, var(--color-surface-900) 60%, transparent);"
       >
-        {#if articles.length > 0}
+        {#if previewSampleArticles.length > 0}
           <label class="label block">
             <span class="mb-1 block text-xs font-medium text-surface-200">
               Stored article
@@ -2921,27 +3655,26 @@
           <button
             type="button"
             class="btn preset-filled-surface-200-800 px-3 py-1.5 text-xs"
-            aria-disabled={saving || previewLoading || saveInactive}
-            aria-busy={saving}
+            aria-disabled={saving || savingSelectorRules || previewLoading}
+            aria-busy={savingSelectorRules || saving}
             onclick={async (event) => {
               if (
                 guardAriaDisabledClick(
                   event,
-                  saving || previewLoading || saveInactive,
+                  saving || savingSelectorRules || previewLoading,
                 )
               ) {
                 return;
               }
-              await saveSettings();
-              if (!saveError) closePreviewDrawer();
+              await saveSelectorRules();
             }}
             onkeydown={(event) =>
               guardAriaDisabledKeydown(
                 event,
-                saving || previewLoading || saveInactive,
+                saving || savingSelectorRules || previewLoading,
               )}
           >
-            {saving ? 'Saving…' : 'Save Rules'}
+            {savingSelectorRules || saving ? 'Saving…' : 'Save Rules'}
           </button>
         </div>
       </div>
@@ -2972,7 +3705,9 @@
               {#if previewResult.mode === 'selector'}
                 CSS Selector Mode
               {:else if previewResult.usedFallback}
-                0 Selector Matches · Readability Fallback
+                {previewResult.selectorMatches > 0
+                  ? 'Selector Ignored · Readability Fallback'
+                  : '0 Selector Matches · Readability Fallback'}
               {:else}
                 Readability Mode
               {/if}

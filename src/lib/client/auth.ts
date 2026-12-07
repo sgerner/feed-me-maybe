@@ -1,8 +1,25 @@
 import { goto } from '$app/navigation';
 import { fetchWithCsrf } from '#lib/client/csrf.ts';
+import {
+  clearSessionExpired,
+  isSessionExpired,
+  markSessionExpired,
+  SESSION_AUTH_CHANGE_EVENT,
+  type SessionAuthChangeDetail,
+  subscribeSessionAuth,
+} from '#lib/client/session-auth.ts';
 import type { OfflineMutation } from '#lib/offline/index.ts';
 import { buildLoginHref, safeReturnTo } from '#lib/redirect.ts';
 import { addToast } from '#lib/stores/toast.svelte.ts';
+
+export {
+  clearSessionExpired,
+  isSessionExpired,
+  markSessionExpired,
+  SESSION_AUTH_CHANGE_EVENT,
+  type SessionAuthChangeDetail,
+  subscribeSessionAuth,
+};
 
 /** Sanitize a client route into a safe same-origin post-login return path. */
 export function sanitizeClientReturnTo(value: unknown): string {
@@ -61,6 +78,7 @@ let activeUnauthorizedRedirect: Promise<void> | null = null;
 export function redirectToLoginOnUnauthorized(
   returnTo?: unknown,
 ): Promise<void> {
+  markSessionExpired();
   if (activeUnauthorizedRedirect) {
     return activeUnauthorizedRedirect;
   }
@@ -282,6 +300,8 @@ export async function performLogout(
     options.onAborted?.();
     return false;
   }
+
+  clearSessionExpired();
 
   try {
     options.onServerLoggedOut?.();

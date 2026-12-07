@@ -1616,7 +1616,7 @@ describe('weekly digest', () => {
     }
   });
 
-  it('projects GET /api/digest articles to 12 compact fields with 300-char summaries and finite rank_score, caps theme articles to 3, omits clusters, and shrinks payload bytes by >75%', async () => {
+  it('projects GET /api/digest articles to 16 compact fields with 300-char summaries and finite rank_score, caps theme articles to 3, omits clusters, and shrinks payload bytes by >75%', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { getWeeklyDigestArticles } = await import('./digest');
     const { GET } = await import('../../routes/api/digest/+server');
@@ -1723,7 +1723,11 @@ describe('weekly digest', () => {
     }
 
     const expectedKeys = [
+      'author',
+      'comments_url',
+      'external_url',
       'feed_id',
+      'feed_open_mode',
       'feed_title',
       'fetched_at',
       'hidden',
@@ -3760,5 +3764,524 @@ describe('weekly digest', () => {
     } finally {
       clientSpy.mockRestore();
     }
+  });
+
+  it('selects and projects external_url, comments_url, feed_open_mode, and author, and clusters cross-feed aggregator items sharing a publisher URL', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const {
+      deduplicateDigestArticles,
+      getWeeklyDigestArticles,
+      projectDigestResponse,
+    } = await import('./digest');
+    const db = getDb();
+    const now = Date.UTC(2026, 11, 4, 15, 0, 0);
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, open_mode, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-hn',
+      'https://hnrss.org/frontpage',
+      'Hacker News',
+      'tab',
+      now,
+      now,
+    );
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, open_mode, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-lobsters',
+      'https://lobste.rs/rss',
+      'Lobsters',
+      'app',
+      now,
+      now,
+    );
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, open_mode, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-pub',
+      'https://systems.example.org/feed.xml',
+      'Systems Lab',
+      'iframe',
+      now,
+      now,
+    );
+
+    const insert = db.prepare(
+      `INSERT INTO articles
+         (id, feed_id, url, external_url, comments_url, title, author, summary,
+          published_at, fetched_at, heuristic_score, combined_score, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+
+    // Deliberately distinct titles (< 3 shared tokens) so clustering relies on canonical publisher URL matching
+    insert.run(
+      'hn-item',
+      'feed-hn',
+      'https://news.ycombinator.com/item?id=9001',
+      'https://systems.example.org/posts/sqlite-wal?utm_source=hn#top',
+      'https://news.ycombinator.com/item?id=9001',
+      'Show HN: Faster WAL Checkpoints',
+      'ada',
+      'Aggregator discussion of the WAL paper.',
+      now - 1_000,
+      now - 1_000,
+      94,
+      94,
+      now,
+      now,
+    );
+    insert.run(
+      'lobsters-item',
+      'feed-lobsters',
+      'https://lobste.rs/s/wal900',
+      'https://systems.example.org/posts/sqlite-wal/',
+      'https://lobste.rs/s/wal900',
+      'Benchmarking Write-Ahead Logging Throughput',
+      'grace',
+      'Lobsters thread with benchmark notes.',
+      now - 2_000,
+      now - 2_000,
+      89,
+      89,
+      now,
+      now,
+    );
+    insert.run(
+      'publisher-item',
+      'feed-pub',
+      'https://systems.example.org/posts/sqlite-wal',
+      null,
+      null,
+      'Inside Our Storage Engine Upgrade',
+      'Systems Team',
+      'Primary engineering write-up.',
+      now - 3_000,
+      now - 3_000,
+      85,
+      85,
+      now,
+      now,
+    );
+
+    const digest = await getWeeklyDigestArticles({
+      now,
+      windowDays: 7,
+      forceRefresh: true,
+    });
+
+    const deduped = deduplicateDigestArticles(digest.allArticles);
+    expect(deduped.representatives).toHaveLength(1);
+    expect(deduped.clusters).toHaveLength(1);
+    expect(deduped.clusters[0]?.representativeId).toBe('hn-item');
+    expect(deduped.clusters[0]?.articleIds).toEqual([
+      'hn-item',
+      'lobsters-item',
+      'publisher-item',
+    ]);
+    expect(deduped.clusters[0]?.feedIds).toEqual([
+      'feed-hn',
+      'feed-lobsters',
+      'feed-pub',
+    ]);
+
+    const projected = projectDigestResponse(digest);
+    const hnProjected = projected.allArticles.find(
+      (item) => item.id === 'hn-item',
+    );
+    expect(hnProjected).toMatchObject({
+      id: 'hn-item',
+      url: 'https://news.ycombinator.com/item?id=9001',
+      external_url:
+        'https://systems.example.org/posts/sqlite-wal?utm_source=hn#top',
+      comments_url: 'https://news.ycombinator.com/item?id=9001',
+      feed_open_mode: 'tab',
+      author: 'ada',
+    });
+    expect(projected.briefing.topSignal[0]?.article).toMatchObject({
+      id: 'hn-item',
+      external_url:
+        'https://systems.example.org/posts/sqlite-wal?utm_source=hn#top',
+      comments_url: 'https://news.ycombinator.com/item?id=9001',
+      feed_open_mode: 'tab',
+      author: 'ada',
+    });
+    expect(projected.briefing.topSignal[0]?.sourceCount).toBe(3);
+  });
+
+  it('persists cluster metadata, reuses stored clusters on snapshot loads, falls back on legacy snapshots, skips overflow content_excerpt reads when summaries exist, strips HTML once, and bounds offline allArticles while preserving full-window stats', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const normalizationMod = await import('#lib/server/normalization.ts');
+    const {
+      WEEKLY_DIGEST_LIMIT,
+      getCachedOfflineDigests,
+      getInitialDigestPageData,
+      getWeeklyDigestArticles,
+      projectDigestResponse,
+    } = await import('./digest');
+
+    const db = getDb();
+    const now = Date.UTC(2026, 11, 3, 12, 0, 0);
+
+    for (let f = 1; f <= 4; f += 1) {
+      db.prepare(
+        'INSERT INTO feeds (id, url, title, category, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)',
+      ).run(
+        `feed-opt-${f}`,
+        `https://opt-${f}.example.com/rss`,
+        `Optimization Feed ${f}`,
+        f <= 2 ? 'Systems' : 'Research',
+        now,
+        now,
+      );
+    }
+
+    const largeBody = `<article><p>${'Overflow page body prose. '.repeat(260)}</p></article>`;
+    const insertArticle = db.prepare(
+      `INSERT INTO articles
+         (id, feed_id, url, title, summary, content, read, saved, hidden, thumbs_up, thumbs_down,
+          published_at, fetched_at, heuristic_score, combined_score, categories, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '["systems"]', ?, ?)`,
+    );
+
+    const wordsA = [
+      'aurora',
+      'beacon',
+      'cipher',
+      'dynamo',
+      'ember',
+      'falcon',
+      'granite',
+      'harbor',
+      'ion',
+    ];
+    const wordsB = [
+      'journal',
+      'kernel',
+      'lattice',
+      'matrix',
+      'nexus',
+      'orbit',
+      'prism',
+      'quartz',
+      'relay',
+      'strata',
+    ];
+
+    db.transaction(() => {
+      for (let i = 1; i <= 85; i += 1) {
+        const id = `opt-${String(i).padStart(3, '0')}`;
+        const feedId = `feed-opt-${((i - 1) % 4) + 1}`;
+        const publishedAt = now - i * 60_000;
+        const score = 100 - i * 0.5;
+        // opt-005 has blank summary + blank AI summary so it must read content_excerpt;
+        // opt-006 has blank RSS summary + ready AI summary so it must NOT read content_excerpt;
+        // all other items have RSS summaries so they must NOT read content_excerpt.
+        const summary =
+          i === 5 || i === 6
+            ? '   '
+            : `<p>Feed <b>summary</b> for item ${i}.</p>`;
+        // Make opt-072 a syndicated URL sibling of opt-001 so opt-001's cluster spans into the >60 tail!
+        const url =
+          i === 72
+            ? 'https://feed-opt-1.example.com/story-001?utm_source=syndicated'
+            : `https://${feedId}.example.com/story-${String(i).padStart(3, '0')}`;
+        const title =
+          i === 72
+            ? 'Syndicated follow-up on story 1'
+            : `${wordsA[(i - 1) % wordsA.length]} ${wordsB[Math.floor((i - 1) / wordsA.length) % wordsB.length]} dispatch ${i}`;
+        insertArticle.run(
+          id,
+          feedId,
+          url,
+          title,
+          summary,
+          i === 5
+            ? '<article><p>Fallback <em>excerpt</em> from body five.</p></article>'
+            : largeBody,
+          i % 4 === 0 ? 1 : 0,
+          i % 10 === 0 ? 1 : 0,
+          0,
+          i === 1 ? 1 : 0,
+          0,
+          publishedAt,
+          publishedAt,
+          score,
+          score,
+          now,
+          now,
+        );
+      }
+      db.prepare(
+        `INSERT INTO article_ai_metadata
+           (id, article_id, summary, analysis_status, processed_at, created_at)
+         VALUES ('ai-opt-006', 'opt-006', '<p>Ready AI summary six.</p>', 'ready', ?, ?)`,
+      ).run(now, now);
+    })();
+
+    // Track SQLite substr() invocations to verify conditional content_excerpt reads!
+    const substrReadPayloads: string[] = [];
+    const nativeSubstr = (
+      input: unknown,
+      start: unknown,
+      len?: unknown,
+    ): string | null => {
+      if (input === null || input === undefined) return null;
+      const str = String(input);
+      substrReadPayloads.push(str.slice(0, 40));
+      const startIdx = Math.max(0, Number(start) - 1);
+      return len === undefined
+        ? str.slice(startIdx)
+        : str.slice(startIdx, startIdx + Number(len));
+    };
+    db.function('substr', { deterministic: false }, nativeSubstr);
+
+    const generated = await getWeeklyDigestArticles({
+      now,
+      windowDays: 7,
+      forceRefresh: true,
+    });
+    // Only opt-005 lacked both ready AI summary and RSS summary!
+    expect(substrReadPayloads).toHaveLength(1);
+    expect(substrReadPayloads[0]).toContain('Fallback <em>excerpt</em>');
+    expect(generated.allArticles.find((a) => a.id === 'opt-005')?.summary).toBe(
+      'Fallback excerpt from body five.',
+    );
+    expect(generated.allArticles.find((a) => a.id === 'opt-006')?.summary).toBe(
+      'Ready AI summary six.',
+    );
+
+    // Verify clusters and deduplicatedArticles were saved in both cache and history JSON
+    const cacheRow = db
+      .prepare(
+        "SELECT value FROM app_settings WHERE key = 'weekly_digest_cache'",
+      )
+      .get() as { value: string };
+    const parsedCache = JSON.parse(cacheRow.value) as {
+      articleIds: string[];
+      clusters: Array<{
+        id: string;
+        representativeId: string;
+        articleIds: string[];
+        feedIds: string[];
+      }>;
+      deduplicatedArticles: number;
+    };
+    expect(parsedCache.articleIds).toHaveLength(85);
+    expect(parsedCache.clusters).toEqual([
+      {
+        id: 'opt-001',
+        representativeId: 'opt-001',
+        articleIds: ['opt-001', 'opt-072'],
+        feedIds: ['feed-opt-1', 'feed-opt-4'],
+      },
+    ]);
+    expect(parsedCache.deduplicatedArticles).toBe(84);
+
+    const historyRow = db
+      .prepare(
+        "SELECT value FROM app_settings WHERE key = 'calm_daily_briefing_history'",
+      )
+      .get() as { value: string };
+    const parsedHistory = JSON.parse(historyRow.value) as Array<{
+      signature: string;
+      deduplicatedArticles: number;
+      clusters?: Array<{ representativeId: string; articleIds: string[] }>;
+      raw: {
+        themes: Array<{ name: string; summary: string; articleIds: string[] }>;
+      };
+    }>;
+    expect(parsedHistory).toHaveLength(1);
+    expect(parsedHistory[0]?.deduplicatedArticles).toBe(84);
+    expect(parsedHistory[0]?.clusters).toHaveLength(1);
+
+    // Projected history entries must NOT leak raw, articleIds, or clusters over the wire
+    const projectStripSpy = vi.spyOn(normalizationMod, 'stripHtml');
+    let onlineProjected: ReturnType<typeof projectDigestResponse>;
+    try {
+      onlineProjected = projectDigestResponse(generated);
+      // Verify projectDigestArticle performs ZERO second-pass stripHtml calls!
+      expect(projectStripSpy).not.toHaveBeenCalled();
+    } finally {
+      projectStripSpy.mockRestore();
+    }
+    expect(onlineProjected.history[0]).not.toHaveProperty('clusters');
+    expect(onlineProjected.history[0]).not.toHaveProperty('articleIds');
+    expect(onlineProjected.history[0]).not.toHaveProperty('raw');
+
+    // Inject a synthetic stored cluster pairing opt-002 with tail opt-080 (completely unrelated URLs/titles)
+    // and a 4-article theme referencing tail items opt-075..opt-078 so we can prove stored clusters are reused
+    // without live similarity recalculation AND theme bounding keeps only projected top-3 theme articles!
+    const customClusters = [
+      ...parsedCache.clusters,
+      {
+        id: 'opt-002',
+        representativeId: 'opt-002',
+        articleIds: ['opt-002', 'opt-080'],
+        feedIds: ['feed-opt-2', 'feed-opt-4'],
+      },
+    ];
+    const customThemes = [
+      {
+        name: 'Deep Tail',
+        summary: '4 articles in the tail.',
+        articleIds: ['opt-075', 'opt-076', 'opt-077', 'opt-078'],
+      },
+    ];
+    parsedHistory[0]!.clusters = customClusters;
+    parsedHistory[0]!.deduplicatedArticles = 83;
+    parsedHistory[0]!.raw.themes = customThemes;
+    db.prepare(
+      "UPDATE app_settings SET value = ? WHERE key = 'calm_daily_briefing_history'",
+    ).run(JSON.stringify(parsedHistory));
+
+    const updatedCache = {
+      ...JSON.parse(cacheRow.value),
+      clusters: customClusters,
+      deduplicatedArticles: 83,
+      raw: {
+        ...JSON.parse(cacheRow.value).raw,
+        themes: customThemes,
+      },
+    };
+    db.prepare(
+      "UPDATE app_settings SET value = ? WHERE key = 'weekly_digest_cache'",
+    ).run(JSON.stringify(updatedCache));
+
+    // Mutate live flags (pause feed-opt-4, mark opt-001 saved & read, mark opt-080 thumbs_down, upgrade AI summary on opt-002)
+    db.prepare("UPDATE feeds SET enabled = 0 WHERE id = 'feed-opt-4'").run();
+    db.prepare(
+      "UPDATE articles SET read = 1, saved = 1 WHERE id = 'opt-001'",
+    ).run();
+    db.prepare(
+      "UPDATE articles SET thumbs_down = 1 WHERE id = 'opt-080'",
+    ).run();
+    db.prepare(
+      `INSERT INTO article_ai_metadata
+         (id, article_id, summary, analysis_status, processed_at, created_at)
+       VALUES ('ai-opt-002', 'opt-002', 'Live upgraded AI summary two.', 'ready', ?, ?)`,
+    ).run(now + 1_000, now + 1_000);
+
+    // Spy on stripHtml during online historical snapshot SSR load (`getInitialDigestPageData`)
+    const stripSpy = vi.spyOn(normalizationMod, 'stripHtml');
+    substrReadPayloads.length = 0;
+
+    let ssrData: ReturnType<typeof getInitialDigestPageData>;
+    try {
+      ssrData = getInitialDigestPageData({
+        windowDays: 7,
+        forceRefresh: false,
+        signature: generated.signature,
+      });
+    } finally {
+      // Verify raw HTML summaries from SQLite were stripped ONCE per article (82 HTML RSS summaries + 1 HTML fallback excerpt = 83)
+      // and NEVER stripped a second time in projectDigestArticle!
+      const htmlArticleStripCalls = stripSpy.mock.calls.filter(([arg]) => {
+        const text = String(arg);
+        return (
+          text.startsWith('<p>Feed <b>summary</b> for item ') ||
+          text.startsWith('<article><p>Fallback <em>excerpt</em>')
+        );
+      });
+      expect(htmlArticleStripCalls).toHaveLength(83);
+      stripSpy.mockRestore();
+    }
+
+    // Online snapshot view keeps ALL 85 articles, reuses stored customClusters (83 clusters -> 2 duplicates),
+    // skips substr(a.content) for all 84 articles that have summaries, and reflects live flags + AI summary!
+    expect(substrReadPayloads).toHaveLength(1);
+    const onlineSnap = ssrData as ReturnType<typeof projectDigestResponse>;
+    expect(onlineSnap.isHistorical).toBe(true);
+    expect(onlineSnap.allArticles).toHaveLength(85);
+    expect(onlineSnap.deduplicatedArticles).toBe(83);
+    expect(onlineSnap.inclusionCounts.duplicateArticles).toBe(2);
+    const worthTwo = onlineSnap.briefing.worthYourTime.find(
+      (s) => s.article.id === 'opt-002',
+    );
+    expect(worthTwo?.relatedArticleIds).toEqual(['opt-002', 'opt-080']);
+    expect(worthTwo?.sourceCount).toBe(2);
+    expect(worthTwo?.article.summary).toBe('Live upgraded AI summary two.');
+    expect(
+      onlineSnap.allArticles.find((a) => a.id === 'opt-001'),
+    ).toMatchObject({
+      read: 1,
+      saved: 1,
+      thumbs_up: 1,
+    });
+    expect(
+      onlineSnap.allArticles.find((a) => a.id === 'opt-080'),
+    ).toMatchObject({
+      thumbs_down: 1,
+    });
+
+    // Offline hydration (`getCachedOfflineDigests`) bounds allArticles to top 60 + referenced story/cluster/theme(<=3) IDs
+    // while preserving full-window totalArticles (85), totalFeeds (4), unreadArticles, savedArticles, activeFeeds,
+    // deduplicatedArticles (83), and inclusionCounts!
+    substrReadPayloads.length = 0;
+    const offlineDigests = getCachedOfflineDigests(8);
+    expect(offlineDigests).toHaveLength(1);
+    expect(substrReadPayloads).toHaveLength(1);
+
+    const offlinePayload = offlineDigests[0]!.payload as ReturnType<
+      typeof projectDigestResponse
+    >;
+    expect(offlinePayload.totalArticles).toBe(85);
+    expect(offlinePayload.totalFeeds).toBe(4);
+    expect(offlinePayload.unreadArticles).toBe(onlineSnap.unreadArticles);
+    expect(offlinePayload.savedArticles).toBe(onlineSnap.savedArticles);
+    expect(offlinePayload.activeFeeds).toEqual(onlineSnap.activeFeeds);
+    expect(offlinePayload.deduplicatedArticles).toBe(83);
+    expect(offlinePayload.inclusionCounts).toEqual(onlineSnap.inclusionCounts);
+
+    const offlineAllIds = offlinePayload.allArticles.map((a) => a.id);
+    // Top 60 + opt-072 (cluster sibling of opt-001) + opt-080 (stored cluster sibling of opt-002) + opt-075..077 (top 3 of theme; NOT opt-078!)
+    expect(offlineAllIds).toHaveLength(WEEKLY_DIGEST_LIMIT + 5);
+    expect(offlineAllIds.slice(0, WEEKLY_DIGEST_LIMIT)).toEqual(
+      onlineSnap.allArticles.slice(0, WEEKLY_DIGEST_LIMIT).map((a) => a.id),
+    );
+    expect(offlineAllIds).toContain('opt-072');
+    expect(offlineAllIds).toContain('opt-080');
+    expect(offlineAllIds).toContain('opt-075');
+    expect(offlineAllIds).toContain('opt-076');
+    expect(offlineAllIds).toContain('opt-077');
+    expect(offlineAllIds).not.toContain('opt-078');
+
+    // Legacy fallback: remove `clusters` from both history and cache -> falls back to live cluster calculation (84 clusters: opt-001+opt-072, opt-002 unclustered)!
+    const legacyHistory = parsedHistory.map(({ clusters: _c, ...rest }) => ({
+      ...rest,
+      signature: 'sig-legacy-no-clusters',
+    }));
+    db.prepare(
+      "UPDATE app_settings SET value = ? WHERE key = 'calm_daily_briefing_history'",
+    ).run(JSON.stringify(legacyHistory));
+
+    const legacySnap = getInitialDigestPageData({
+      windowDays: 7,
+      forceRefresh: false,
+      signature: 'sig-legacy-no-clusters',
+    }) as ReturnType<typeof projectDigestResponse>;
+    expect(legacySnap.allArticles).toHaveLength(85);
+    expect(legacySnap.deduplicatedArticles).toBe(84);
+    expect(
+      legacySnap.briefing.topSignal.find((s) => s.article.id === 'opt-001')
+        ?.relatedArticleIds,
+    ).toEqual(['opt-001', 'opt-072']);
+    expect(
+      legacySnap.briefing.worthYourTime.find((s) => s.article.id === 'opt-002')
+        ?.relatedArticleIds,
+    ).toEqual(['opt-002']);
+
+    const legacyOffline = getCachedOfflineDigests(8).find(
+      (d) => d.id === 'briefing-snap-sig-legacy-no-clusters',
+    );
+    expect(legacyOffline).toBeDefined();
+    const legacyOfflinePayload = legacyOffline!.payload as ReturnType<
+      typeof projectDigestResponse
+    >;
+    expect(legacyOfflinePayload.totalArticles).toBe(85);
+    expect(legacyOfflinePayload.deduplicatedArticles).toBe(84);
+    expect(legacyOfflinePayload.allArticles.length).toBeLessThanOrEqual(
+      WEEKLY_DIGEST_LIMIT + 4,
+    );
   });
 });

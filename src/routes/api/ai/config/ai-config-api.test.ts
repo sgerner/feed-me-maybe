@@ -333,6 +333,171 @@ describe('AI configuration API', () => {
     );
   });
 
+  it('uses lookup indexes on jobs and status recency index on retryFailed before and after ANALYZE', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    await post({
+      providerId: 'test-provider',
+      modelId: 'test-model',
+      config: { TEST_API_KEY: 'secret-key' },
+    });
+
+    db.transaction(() => {
+      for (let f = 0; f < 4; f += 1) {
+        db.prepare(
+          'INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?)',
+        ).run(
+          `eqp-feed-${f}`,
+          `https://example.com/eqp-${f}.xml`,
+          `EQP Feed ${f}`,
+          now,
+          now,
+        );
+      }
+
+      const insertArticle = db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, content, hidden, saved, fetched_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'Readable summary', '<p>Readable body</p>', 0, 0, ?, ?, ?)`,
+      );
+      const insertMeta = db.prepare(
+        `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, analysis_error, processed_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      );
+      const insertJob = db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, completed_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, 1, 3, ?, ?)`,
+      );
+
+      for (let i = 0; i < 200; i += 1) {
+        const aid = `eqp-art-${i}`;
+        const fid = `eqp-feed-${i % 4}`;
+        const ts = now - i * 1_000;
+        insertArticle.run(
+          aid,
+          fid,
+          `https://example.com/${aid}`,
+          `EQP Story ${i}`,
+          ts,
+          ts,
+          ts,
+        );
+        const isFailed = i < 2;
+        insertMeta.run(
+          `eqp-meta-${i}`,
+          aid,
+          isFailed ? '' : 'Ready summary',
+          isFailed ? 'failed' : 'ready',
+          isFailed ? 'HTTP 503' : '',
+          ts,
+          ts,
+        );
+        insertJob.run(
+          `eqp-ai-${i}`,
+          'ai_process',
+          isFailed ? 'failed' : 'completed',
+          JSON.stringify({ articleId: aid, feedId: fid }),
+          '{}',
+          isFailed ? 'HTTP 503' : '',
+          ts,
+          ts,
+        );
+        insertJob.run(
+          `eqp-crawl-${i}`,
+          'article_crawl',
+          i === 2 ? 'queued' : 'completed',
+          JSON.stringify({ articleId: aid, feedId: fid }),
+          i === 3
+            ? '{"upgraded":true,"source":"manual"}'
+            : '{"upgraded":false}',
+          '',
+          i === 2 ? null : i === 3 ? ts + 500 : ts - 500,
+          ts - 600,
+        );
+      }
+    })();
+
+    const captureCandidateEqp = async (): Promise<string[]> => {
+      const origPrepare = db.prepare.bind(db);
+      const eqpDetails: string[] = [];
+      const eqpSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+        sql: string,
+      ) => {
+        const stmt = origPrepare(sql);
+        if (sql.includes('WITH retry_evidence')) {
+          const eqpStmt = origPrepare(`EXPLAIN QUERY PLAN ${sql}`);
+          return new Proxy(stmt, {
+            get(target, prop, receiver) {
+              const val = Reflect.get(target, prop, receiver);
+              if (prop === 'all') {
+                return (...args: unknown[]) => {
+                  const plan = eqpStmt.all(...args) as Array<{
+                    detail: string;
+                  }>;
+                  eqpDetails.push(...plan.map((p) => p.detail));
+                  return (val as (...a: unknown[]) => unknown).apply(
+                    target,
+                    args,
+                  );
+                };
+              }
+              return typeof val === 'function' ? val.bind(target) : val;
+            },
+          });
+        }
+        return stmt;
+      }) as typeof db.prepare);
+
+      try {
+        const res = await post({ retryFailed: true });
+        expect(res.status).toBe(200);
+      } finally {
+        eqpSpy.mockRestore();
+      }
+      return eqpDetails;
+    };
+
+    try {
+      const beforeAnalyzeDetails = await captureCandidateEqp();
+      const beforePlan = beforeAnalyzeDetails.join('\n');
+      expect(beforePlan).toContain('MATERIALIZE retry_evidence');
+      expect(beforePlan).toContain('idx_article_ai_metadata_status_recency');
+      expect(beforePlan).toContain('idx_jobs_article_lookup');
+      for (const detail of beforeAnalyzeDetails) {
+        if (detail.includes(' c ') || detail.includes(' active ')) {
+          expect(detail).toMatch(/idx_jobs_(active_)?article_lookup/);
+        }
+      }
+
+      db.prepare(
+        "DELETE FROM jobs WHERE type = 'ai_process' AND status = 'queued'",
+      ).run();
+      db.prepare(
+        "UPDATE article_ai_metadata SET analysis_status = 'failed', analysis_error = 'HTTP 503' WHERE article_id = 'eqp-art-0'",
+      ).run();
+      db.exec('ANALYZE');
+
+      const afterAnalyzeDetails = await captureCandidateEqp();
+      const afterPlan = afterAnalyzeDetails.join('\n');
+      expect(afterPlan).toContain('MATERIALIZE retry_evidence');
+      expect(afterPlan).toContain('idx_article_ai_metadata_status_recency');
+      expect(afterPlan).toContain('idx_jobs_article_lookup');
+      expect(afterPlan).toContain('idx_jobs_active_article_lookup');
+      expect(afterPlan).toContain('SCAN e');
+      expect(afterPlan).toContain(
+        'SEARCH a USING INDEX sqlite_autoindex_articles_1 (id=?)',
+      );
+      for (const detail of afterAnalyzeDetails) {
+        if (detail.includes(' c ') || detail.includes(' active ')) {
+          expect(detail).toMatch(/idx_jobs_(active_)?article_lookup/);
+        }
+      }
+    } finally {
+      db.exec('DROP TABLE IF EXISTS sqlite_stat1; ANALYZE sqlite_master;');
+    }
+  });
+
   it('keeps only one active provider row after saving a duplicate', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const db = getDb();
@@ -1124,6 +1289,516 @@ describe('AI configuration API', () => {
       summary: 'Pre-upgrade summary',
       analysis_status: 'ready',
       processed_at: null,
+    });
+  });
+
+  it('queues up to 25 retries in a single transaction, resets metadata and truncation tombstones, and skips explicit hides on saved rows', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    const saveCfg = await post({
+      providerId: 'test-provider',
+      modelId: 'test-model',
+      config: { TEST_API_KEY: 'sk-batch-tx-test' },
+    });
+    expect(saveCfg.status).toBe(200);
+
+    db.transaction(() => {
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+         VALUES ('feed-batch-tx', 'https://example.com/btx.xml', 'Batch TX', 1, ?, ?),
+                ('feed-batch-paused', 'https://example.com/bpaused.xml', 'Paused', 0, ?, ?)`,
+      ).run(now, now, now, now);
+
+      const insArt = db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, content, read, saved, hidden, fetched_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'Summary', '<p>Readable body</p>', ?, ?, ?, ?, ?, ?)`,
+      );
+      const insMeta = db.prepare(
+        `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, analysis_error, processed_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      );
+      const insJob = db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, completed_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, 3, 3, ?, ?)`,
+      );
+
+      // 20 failed rows (first 3 are truncation tombstones)
+      for (let i = 0; i < 20; i += 1) {
+        const id = `btx-failed-${String(i).padStart(2, '0')}`;
+        const ts = now - i * 10;
+        const isTrunc = i < 3;
+        insArt.run(
+          id,
+          'feed-batch-tx',
+          `https://example.com/${id}`,
+          `Failed ${i}`,
+          0,
+          0,
+          0,
+          ts,
+          ts,
+          ts,
+        );
+        insMeta.run(
+          `m-${id}`,
+          id,
+          '',
+          'failed',
+          isTrunc ? 'Truncated output token limit' : 'HTTP 503',
+          ts,
+          ts,
+        );
+        insJob.run(
+          `j-${id}`,
+          'ai_process',
+          'failed',
+          JSON.stringify({ articleId: id, feedId: 'feed-batch-tx' }),
+          isTrunc ? JSON.stringify({ truncation: true }) : '{}',
+          isTrunc ? 'Truncated output token limit' : 'HTTP 503',
+          ts,
+          ts,
+        );
+      }
+
+      // 1 skipped row + 1 stranded pending row + 1 upgrade-stale ready row
+      insArt.run(
+        'btx-skipped',
+        'feed-batch-tx',
+        'https://example.com/btx-skipped',
+        'Skipped',
+        0,
+        0,
+        0,
+        now - 300,
+        now - 300,
+        now - 300,
+      );
+      insMeta.run(
+        'm-btx-skipped',
+        'btx-skipped',
+        '',
+        'skipped',
+        'Prior transient skip',
+        now - 300,
+        now - 300,
+      );
+
+      insArt.run(
+        'btx-pending',
+        'feed-batch-tx',
+        'https://example.com/btx-pending',
+        'Pending',
+        0,
+        0,
+        0,
+        now - 310,
+        now - 310,
+        now - 310,
+      );
+      insMeta.run(
+        'm-btx-pending',
+        'btx-pending',
+        '',
+        'pending',
+        'Old error',
+        now - 310,
+        now - 310,
+      );
+
+      insArt.run(
+        'btx-stale-ready',
+        'feed-batch-tx',
+        'https://example.com/btx-stale-ready',
+        'Stale Ready',
+        0,
+        0,
+        0,
+        now - 320,
+        now - 320,
+        now - 320,
+      );
+      insMeta.run(
+        'm-btx-stale-ready',
+        'btx-stale-ready',
+        'Kept ready summary',
+        'ready',
+        'Prior error note',
+        null,
+        now - 320,
+      );
+
+      // 1 hidden unsaved hide_on_open failed row (should get interactive: true)
+      insArt.run(
+        'btx-hoo-unsaved',
+        'feed-batch-tx',
+        'https://example.com/btx-hoo-unsaved',
+        'HOO Unsaved',
+        1,
+        0,
+        1,
+        now - 330,
+        now - 330,
+        now - 330,
+      );
+      insMeta.run(
+        'm-btx-hoo-unsaved',
+        'btx-hoo-unsaved',
+        '',
+        'failed',
+        'HTTP 502',
+        now - 330,
+        now - 330,
+      );
+      db.prepare(
+        `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+         VALUES ('ui-btx-hoo-u-open', 'btx-hoo-unsaved', 'open', ?, '{}'),
+                ('ui-btx-hoo-u-hide', 'btx-hoo-unsaved', 'hide', ?, '{"auto":true,"reason":"hide_on_open"}')`,
+      ).run(now - 330, now - 330);
+
+      // 1 hidden saved hide_on_open failed row (eligible, interactive omitted)
+      insArt.run(
+        'btx-hoo-saved',
+        'feed-batch-tx',
+        'https://example.com/btx-hoo-saved',
+        'HOO Saved',
+        1,
+        1,
+        1,
+        now - 340,
+        now - 340,
+        now - 340,
+      );
+      insMeta.run(
+        'm-btx-hoo-saved',
+        'btx-hoo-saved',
+        '',
+        'failed',
+        'HTTP 502',
+        now - 340,
+        now - 340,
+      );
+      db.prepare(
+        `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+         VALUES ('ui-btx-hoo-s-open', 'btx-hoo-saved', 'open', ?, '{}'),
+                ('ui-btx-hoo-s-hide', 'btx-hoo-saved', 'hide', ?, '{"auto":true,"reason":"hide_on_open"}')`,
+      ).run(now - 340, now - 340);
+
+      // Explicit hides on saved=1 rows (both failed and crawl-upgraded ready) -> MUST be skipped
+      insArt.run(
+        'btx-saved-exphide-failed',
+        'feed-batch-tx',
+        'https://example.com/btx-sef',
+        'Saved Explicit Hide Failed',
+        1,
+        1,
+        1,
+        now + 50,
+        now + 50,
+        now + 50,
+      );
+      insMeta.run(
+        'm-btx-sef',
+        'btx-saved-exphide-failed',
+        '',
+        'failed',
+        'Keep failed error',
+        now + 50,
+        now + 50,
+      );
+      insJob.run(
+        'j-btx-sef',
+        'ai_process',
+        'failed',
+        JSON.stringify({
+          articleId: 'btx-saved-exphide-failed',
+          feedId: 'feed-batch-tx',
+        }),
+        '{}',
+        'Keep failed error',
+        now + 50,
+        now + 50,
+      );
+      db.prepare(
+        `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+         VALUES ('ui-btx-sef-hide', 'btx-saved-exphide-failed', 'hide', ?, '{}')`,
+      ).run(now + 50);
+
+      insArt.run(
+        'btx-saved-exphide-ready',
+        'feed-batch-tx',
+        'https://example.com/btx-ser',
+        'Saved Explicit Hide Ready',
+        1,
+        1,
+        1,
+        now + 40,
+        now + 40,
+        now + 40,
+      );
+      insMeta.run(
+        'm-btx-ser',
+        'btx-saved-exphide-ready',
+        'Keep ready summary',
+        'ready',
+        '',
+        now - 500,
+        now - 500,
+      );
+      insJob.run(
+        'crawl-btx-ser',
+        'article_crawl',
+        'completed',
+        JSON.stringify({
+          articleId: 'btx-saved-exphide-ready',
+          feedId: 'feed-batch-tx',
+        }),
+        '{"upgraded":true,"source":"manual"}',
+        '',
+        now + 40,
+        now + 40,
+      );
+      db.prepare(
+        `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+         VALUES ('ui-btx-ser-hide', 'btx-saved-exphide-ready', 'hide', ?, '{}')`,
+      ).run(now + 40);
+
+      // Paused feed candidate -> skipped
+      insArt.run(
+        'btx-paused-feed',
+        'feed-batch-paused',
+        'https://example.com/btx-paused',
+        'Paused Feed',
+        0,
+        0,
+        0,
+        now + 60,
+        now + 60,
+        now + 60,
+      );
+      insMeta.run(
+        'm-btx-paused',
+        'btx-paused-feed',
+        '',
+        'failed',
+        'Paused error',
+        now + 60,
+        now + 60,
+      );
+
+      // Overflow candidates #26-#28 with ONLY failed-job evidence (no metadata row yet)
+      for (let i = 0; i < 3; i += 1) {
+        const id = `btx-overflow-${i}`;
+        const ts = now - 1_000 - i * 10;
+        insArt.run(
+          id,
+          'feed-batch-tx',
+          `https://example.com/${id}`,
+          `Overflow ${i}`,
+          0,
+          0,
+          0,
+          ts,
+          ts,
+          ts,
+        );
+        insJob.run(
+          `j-${id}`,
+          'ai_process',
+          'failed',
+          JSON.stringify({ articleId: id, feedId: 'feed-batch-tx' }),
+          '{}',
+          'HTTP 503',
+          ts,
+          ts,
+        );
+      }
+    })();
+
+    let explicitTxCount = 0;
+    let autoCommitWriteCount = 0;
+    let sqlExecutions = 0;
+    const origTransaction = db.transaction.bind(db);
+    const origPrepare = db.prepare.bind(db);
+
+    const txSpy = vi.spyOn(db, 'transaction').mockImplementation(((
+      fn: (...args: unknown[]) => unknown,
+    ) => {
+      const wrapped = origTransaction(fn);
+      const countCall =
+        (method: (...args: unknown[]) => unknown) =>
+        (...args: unknown[]) => {
+          if (!db.inTransaction) explicitTxCount += 1;
+          return method(...args);
+        };
+      const proxy = countCall(wrapped) as ReturnType<typeof origTransaction>;
+      proxy.deferred = countCall(wrapped.deferred.bind(wrapped));
+      proxy.immediate = countCall(wrapped.immediate.bind(wrapped));
+      proxy.exclusive = countCall(wrapped.exclusive.bind(wrapped));
+      return proxy;
+    }) as typeof db.transaction);
+
+    const prepSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      const stmt = origPrepare(sql);
+      const isWrite = /^\s*(INSERT|UPDATE|DELETE|REPLACE)\b/i.test(sql);
+      return new Proxy(stmt, {
+        get(target, prop, receiver) {
+          const val = Reflect.get(target, prop, receiver);
+          if (prop === 'run' || prop === 'get' || prop === 'all') {
+            return (...args: unknown[]) => {
+              sqlExecutions += 1;
+              if (prop === 'run' && isWrite && !db.inTransaction) {
+                autoCommitWriteCount += 1;
+              }
+              return (val as (...a: unknown[]) => unknown).apply(target, args);
+            };
+          }
+          return typeof val === 'function' ? val.bind(target) : val;
+        },
+      });
+    }) as typeof db.prepare);
+
+    let retryRes: Response;
+    try {
+      retryRes = await post({ retryFailed: true });
+    } finally {
+      prepSpy.mockRestore();
+      txSpy.mockRestore();
+    }
+
+    expect(retryRes.status).toBe(200);
+    expect(await retryRes.json()).toEqual({
+      success: true,
+      queued: 25,
+      limit: 25,
+    });
+    expect(explicitTxCount).toBe(1);
+    expect(autoCommitWriteCount).toBe(0);
+    expect(sqlExecutions).toBeLessThanOrEqual(25);
+
+    // Truncation tombstones and failed jobs for the 25 queued candidates were cleared
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE id IN ('j-btx-failed-00', 'j-btx-failed-01', 'j-btx-failed-02')",
+        )
+        .pluck()
+        .get(),
+    ).toBe(0);
+
+    // Metadata resets: failed, skipped, and pending -> 'pending' with empty error and null processed_at
+    for (const id of [
+      'btx-failed-00',
+      'btx-skipped',
+      'btx-pending',
+      'btx-hoo-unsaved',
+      'btx-hoo-saved',
+    ]) {
+      expect(
+        db
+          .prepare(
+            'SELECT analysis_status, analysis_error, processed_at FROM article_ai_metadata WHERE article_id = ?',
+          )
+          .get(id),
+      ).toEqual({
+        analysis_status: 'pending',
+        analysis_error: '',
+        processed_at: null,
+      });
+    }
+
+    // Stale ready keeps analysis_status = 'ready' and summary with null processed_at
+    expect(
+      db
+        .prepare(
+          'SELECT summary, analysis_status, analysis_error, processed_at FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('btx-stale-ready'),
+    ).toEqual({
+      summary: 'Kept ready summary',
+      analysis_status: 'ready',
+      analysis_error: '',
+      processed_at: null,
+    });
+
+    // Interactive payload flag set ONLY on hidden unsaved row, not on hidden saved row
+    expect(
+      db
+        .prepare(
+          `SELECT json_extract(payload, '$.articleId') AS article_id,
+                  json_extract(payload, '$.interactive') AS interactive
+           FROM jobs
+           WHERE type = 'ai_process'
+             AND status = 'queued'
+             AND json_extract(payload, '$.articleId') IN ('btx-hoo-unsaved', 'btx-hoo-saved')
+           ORDER BY article_id`,
+        )
+        .all(),
+    ).toEqual([
+      { article_id: 'btx-hoo-saved', interactive: null },
+      { article_id: 'btx-hoo-unsaved', interactive: 1 },
+    ]);
+
+    // Explicitly hidden saved rows were skipped without mutating metadata or deleting failed jobs
+    expect(
+      db
+        .prepare(
+          `SELECT COUNT(*) FROM jobs
+           WHERE type = 'ai_process'
+             AND status = 'queued'
+             AND json_extract(payload, '$.articleId') IN ('btx-saved-exphide-failed', 'btx-saved-exphide-ready', 'btx-paused-feed')`,
+        )
+        .pluck()
+        .get(),
+    ).toBe(0);
+    expect(
+      db
+        .prepare("SELECT COUNT(*) FROM jobs WHERE id = 'j-btx-sef'")
+        .pluck()
+        .get(),
+    ).toBe(1);
+    expect(
+      db
+        .prepare(
+          'SELECT analysis_status, analysis_error, processed_at FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('btx-saved-exphide-failed'),
+    ).toEqual({
+      analysis_status: 'failed',
+      analysis_error: 'Keep failed error',
+      processed_at: now + 50,
+    });
+    expect(
+      db
+        .prepare(
+          'SELECT summary, analysis_status, processed_at FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('btx-saved-exphide-ready'),
+    ).toEqual({
+      summary: 'Keep ready summary',
+      analysis_status: 'ready',
+      processed_at: now - 500,
+    });
+
+    // Overflow candidates #26-#28 kept their failed jobs so a second retryFailed queues them
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE id IN ('j-btx-overflow-0', 'j-btx-overflow-1', 'j-btx-overflow-2')",
+        )
+        .pluck()
+        .get(),
+    ).toBe(3);
+
+    const wave2Res = await post({ retryFailed: true });
+    expect(wave2Res.status).toBe(200);
+    expect(await wave2Res.json()).toEqual({
+      success: true,
+      queued: 3,
+      limit: 25,
     });
   });
 

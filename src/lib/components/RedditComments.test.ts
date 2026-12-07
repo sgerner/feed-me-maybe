@@ -436,6 +436,13 @@ describe('RedditComments deferred loading, bounded pagination, sorting, continua
     );
     const paginationUrl = pathToFileURL(paginationOutPath).href;
 
+    const sessionAuthUrl = pathToFileURL(
+      path.join(repoRoot, 'src/lib/client/session-auth.ts'),
+    ).href;
+    const redirectUrl = pathToFileURL(
+      path.join(repoRoot, 'src/lib/redirect.ts'),
+    ).href;
+
     const componentPath = path.join(
       repoRoot,
       'src/lib/components/RedditComments.svelte',
@@ -461,6 +468,14 @@ describe('RedditComments deferred loading, bounded pagination, sorting, continua
       .replace(
         /from\s+['"]#lib\/client\/csrf\.ts['"]/g,
         `from ${JSON.stringify(stubsUrl)}`,
+      )
+      .replace(
+        /from\s+['"]#lib\/client\/session-auth\.ts['"]/g,
+        `from ${JSON.stringify(sessionAuthUrl)}`,
+      )
+      .replace(
+        /from\s+['"]#lib\/redirect\.ts['"]/g,
+        `from ${JSON.stringify(redirectUrl)}`,
       )
       .replace(
         /from\s+['"]#lib\/utils\/format\.ts['"]/g,

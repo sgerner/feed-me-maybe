@@ -10,6 +10,15 @@ const workerMocks = vi.hoisted(() => {
 
   const routes: RouteEntry[] = [];
   const meta = new Map<string, string | number>();
+  const stores = new Map<string, Map<string, Record<string, unknown>>>([
+    ['articles', new Map()],
+    ['digests', new Map()],
+    ['outbox', new Map()],
+  ]);
+  const keyFor = (record: unknown): string => {
+    const entry = record as { key?: string; id?: string };
+    return entry.key ?? entry.id ?? '';
+  };
   const listeners = new Map<string, Array<(event: unknown) => void>>();
   const cacheFirstConfigs: Array<Record<string, unknown>> = [];
   const getCacheKeyForURL = vi.fn<(url: string) => string | null>(() => null);
@@ -44,12 +53,15 @@ const workerMocks = vi.hoisted(() => {
   return {
     routes,
     meta,
+    stores,
+    keyFor,
     listeners,
     cacheFirstConfigs,
     getCacheKeyForURL,
     navigatorState,
     reset() {
       meta.clear();
+      for (const store of stores.values()) store.clear();
       getCacheKeyForURL.mockReset();
       getCacheKeyForURL.mockReturnValue(null);
       navigatorState.onLine = true;
@@ -110,20 +122,59 @@ vi.mock('./db', () => ({
   putMetaValue: vi.fn(async (key: string, value: string | number) => {
     workerMocks.meta.set(key, value);
   }),
-  clearOfflineStores: vi.fn(async () => workerMocks.meta.clear()),
-  getAllRecords: vi.fn(async () => []),
-  putRecords: vi.fn(async () => undefined),
-  replaceRecords: vi.fn(async () => undefined),
-  settleOutboxReplay: vi.fn(async () => undefined),
+  clearOfflineStores: vi.fn(async () => {
+    workerMocks.meta.clear();
+    for (const store of workerMocks.stores.values()) store.clear();
+  }),
+  getAllRecords: vi.fn(async (name: string) => [
+    ...(workerMocks.stores.get(name)?.values() ?? []),
+  ]),
+  putRecords: vi.fn(async (name: string, records: unknown[]) => {
+    const store = workerMocks.stores.get(name);
+    if (!store) return;
+    for (const record of records) {
+      store.set(workerMocks.keyFor(record), record as Record<string, unknown>);
+    }
+  }),
+  replaceRecords: vi.fn(
+    async (name: string, records: unknown[], removed: string[]) => {
+      const store = workerMocks.stores.get(name);
+      if (!store) return;
+      for (const key of removed) store.delete(key);
+      for (const record of records) {
+        store.set(
+          workerMocks.keyFor(record),
+          record as Record<string, unknown>,
+        );
+      }
+    },
+  ),
+  settleOutboxReplay: vi.fn(
+    async (updated: unknown[], removedIds: string[]) => {
+      const store = workerMocks.stores.get('outbox')!;
+      for (const id of removedIds) store.delete(id);
+      for (const record of updated) {
+        store.set(
+          workerMocks.keyFor(record),
+          record as Record<string, unknown>,
+        );
+      }
+    },
+  ),
 }));
 
-import type { CachedLayoutFeedSummary } from './types';
+import {
+  OFFLINE_CACHE_VERSION,
+  type CachedLayoutFeedSummary,
+  type OfflineArticle,
+} from './types';
 
 type BuildOfflineSvelteKitDataResponse = (
   url: URL,
   options?: {
     scope?: string;
     layoutSummary?: CachedLayoutFeedSummary | null;
+    cachedArticle?: OfflineArticle | null;
   },
 ) => Response | null;
 
@@ -272,6 +323,104 @@ describe('service worker synthetic SvelteKit __data.json fallback', () => {
     });
   });
 
+  it('mirrors saved stream defaults in offline __data.json envelopes and honors explicit ?sort=ranked and ?unread=0', async () => {
+    const dataRoute = workerMocks.routes.find((entry) =>
+      entry.match({
+        request: new Request('https://reader.example.com/inbox/__data.json'),
+        url: new URL('https://reader.example.com/inbox/__data.json'),
+      }),
+    );
+    const runDataHandler = dataRoute!.handler as (ctx: {
+      request: Request;
+      url: URL;
+    }) => Promise<Response>;
+
+    workerMocks.meta.set('active-scope', 'admin');
+    workerMocks.meta.set('default-article-sort:admin', 'newest');
+    workerMocks.meta.set('default-feed-filter:admin', 'unread');
+    workerMocks.meta.set(
+      'layout-feed-summary:admin',
+      JSON.stringify({
+        totalFeeds: 3,
+        pausedFeeds: 0,
+        feedCategories: ['AI', 'Systems'],
+        globalSettings: {
+          articleOpenMode: 'app',
+          hideOnOpen: true,
+          defaultArticleSort: 'newest',
+          defaultFeedFilter: 'unread',
+        },
+      }),
+    );
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        throw new TypeError('Failed to fetch');
+      }),
+    );
+
+    const bareInboxRes = await runDataHandler({
+      request: new Request(
+        'https://reader.example.com/inbox/__data.json?x-sveltekit-invalidated=11',
+      ),
+      url: new URL(
+        'https://reader.example.com/inbox/__data.json?x-sveltekit-invalidated=11',
+      ),
+    });
+    const bareInboxJson = (await bareInboxRes.json()) as {
+      nodes: Array<{ data: unknown[] }>;
+    };
+    expect(devalue.unflatten(bareInboxJson.nodes[0].data)).toMatchObject({
+      feedCategories: ['AI', 'Systems'],
+      globalSettings: {
+        articleOpenMode: 'app',
+        hideOnOpen: true,
+        defaultArticleSort: 'newest',
+        defaultFeedFilter: 'unread',
+      },
+      offlineFallback: true,
+    });
+    expect(devalue.unflatten(bareInboxJson.nodes[1].data)).toMatchObject({
+      sort: 'newest',
+      offlineFallback: true,
+    });
+
+    const bareFeedRes = await runDataHandler({
+      request: new Request(
+        'https://reader.example.com/feeds/f-1/__data.json?x-sveltekit-invalidated=01',
+      ),
+      url: new URL(
+        'https://reader.example.com/feeds/f-1/__data.json?x-sveltekit-invalidated=01',
+      ),
+    });
+    const bareFeedJson = (await bareFeedRes.json()) as {
+      nodes: Array<{ data: unknown[] } | null>;
+    };
+    expect(bareFeedJson.nodes[0]).toBeNull();
+    expect(devalue.unflatten(bareFeedJson.nodes[1]!.data)).toMatchObject({
+      feedId: 'f-1',
+      sort: 'newest',
+      unreadOnly: true,
+    });
+
+    const overrideFeedRes = await runDataHandler({
+      request: new Request(
+        'https://reader.example.com/feeds/f-1/__data.json?unread=0&sort=ranked&x-sveltekit-invalidated=01',
+      ),
+      url: new URL(
+        'https://reader.example.com/feeds/f-1/__data.json?unread=0&sort=ranked&x-sveltekit-invalidated=01',
+      ),
+    });
+    const overrideFeedJson = (await overrideFeedRes.json()) as {
+      nodes: Array<{ data: unknown[] } | null>;
+    };
+    expect(devalue.unflatten(overrideFeedJson.nodes[1]!.data)).toMatchObject({
+      feedId: 'f-1',
+      sort: 'ranked',
+      unreadOnly: false,
+    });
+  });
+
   it('registers bounded CacheFirst runtime caching for non-precached immutable chunks and excludes private routes', () => {
     const chunkRoute = workerMocks.routes.find((entry) => {
       const handler = entry.handler as { options?: { cacheName?: string } };
@@ -363,5 +512,371 @@ describe('service worker synthetic SvelteKit __data.json fallback', () => {
     }
     await replayPromise;
     expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('calls refreshOfflineArticleBodies and replays re-queued saves when Background Sync save replay hits HTTP 404 rollback', async () => {
+    const t0 = 1_710_500_000_000;
+    workerMocks.meta.set('active-scope', 'admin');
+    workerMocks.meta.set('cache-version', 'v1');
+    workerMocks.meta.set('server-state-at:admin', t0 + 5_000);
+    workerMocks.meta.set('server-state-lineage:admin', 'lineage-1');
+    workerMocks.meta.set('server-state-revision:admin', 5);
+    workerMocks.meta.set('server-state-anchor:admin', 'op-post-5');
+
+    workerMocks.stores.get('articles')!.set('admin\u0000bm-pre-saved-post', {
+      key: 'admin\u0000bm-pre-saved-post',
+      id: 'bm-pre-saved-post',
+      scope: 'admin',
+      cacheVersion: 'v1',
+      url: 'https://example.com/bm-pre-saved-post',
+      title: 'Pre-backup Story Saved Post-Backup',
+      content: '<p>Cached pre-backup story body</p>',
+      saved: true,
+      saved_at: t0 + 4_000,
+      syncedServerStateAt: t0 + 5_000,
+      updatedAt: t0 + 5_000,
+    });
+    workerMocks.stores.get('articles')!.set('admin\u0000art-post-404', {
+      key: 'admin\u0000art-post-404',
+      id: 'art-post-404',
+      scope: 'admin',
+      cacheVersion: 'v1',
+      url: 'https://example.com/art-post-404',
+      title: 'Post-backup Story Queued Offline',
+      content: '<article><p>Protected offline HTML body</p></article>',
+      saved: true,
+      saved_at: t0 + 6_000,
+      local_only: true,
+      updatedAt: t0 + 6_000,
+    });
+    workerMocks.stores.get('outbox')!.set('mut-404', {
+      id: 'mut-404',
+      idempotencyKey: 'idem-404',
+      scope: 'admin',
+      articleId: 'art-post-404',
+      type: 'save',
+      dedupeKey: 'art-post-404:save',
+      sequence: 1,
+      queuedAt: t0 + 6_000,
+      attempts: 0,
+      nextAttemptAt: t0 + 6_000,
+      state: 'pending',
+    });
+
+    const calls: Array<{
+      url: string;
+      method: string;
+      anchor: string | null;
+      articleId?: string;
+    }> = [];
+    const fetchSpy = vi.fn<typeof fetch>(async (input, init) => {
+      const url =
+        typeof input === 'string'
+          ? input
+          : input instanceof URL
+            ? input.href
+            : input.url;
+      const headers = new Headers(init?.headers);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      const anchor = headers.get('X-Offline-State-Anchor');
+      if (url.endsWith('/api/interactions')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          articleId?: string;
+        };
+        calls.push({ url, method, anchor, articleId: body.articleId });
+        if (body.articleId === 'art-post-404') {
+          return Response.json(
+            {
+              error: 'Article not found',
+              serverStateAt: t0 + 1_000,
+              serverRevision: 2,
+              stateLineageId: 'lineage-1',
+              stateHistoryAnchor: 'op-pre-2',
+              stateAnchorPresent: false,
+            },
+            { status: 404 },
+          );
+        }
+        if (body.articleId === 'bm-pre-saved-post') {
+          return Response.json({
+            success: true,
+            operationId: 'op-resaved-3',
+            previousServerStateAt: t0 + 1_000,
+            serverStateAt: t0 + 7_000,
+            previousServerRevision: 2,
+            serverRevision: 3,
+            stateLineageId: 'lineage-1',
+            previousStateHistoryAnchor: 'op-pre-2',
+            stateHistoryAnchor: 'op-resaved-3',
+            stateAnchorPresent: true,
+          });
+        }
+      }
+      if (url.endsWith('/api/offline/articles') && method === 'GET') {
+        calls.push({ url, method, anchor });
+        return Response.json({
+          articles: [
+            {
+              id: 'bm-pre-saved-post',
+              url: 'https://example.com/bm-pre-saved-post',
+              title: 'Pre-backup Story Saved Post-Backup',
+              content: '<p>Cached pre-backup story body</p>',
+              saved: false,
+            },
+          ],
+          savedArticles: [],
+          savedArticleIds: [],
+          historyArticles: [],
+          recoveryArticles: [],
+          digests: [],
+          snapshotAt: t0 + 6_500,
+          serverStateAt: t0 + 1_000,
+          serverRevision: 2,
+          stateLineageId: 'lineage-1',
+          stateHistoryAnchor: 'op-pre-2',
+          stateAnchorPresent: false,
+        });
+      }
+      throw new Error(`Unexpected SW fetch: ${method} ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const syncListeners = workerMocks.listeners.get('sync') ?? [];
+    expect(syncListeners.length).toBeGreaterThan(0);
+
+    let syncPromise: Promise<unknown> | undefined;
+    for (const listener of syncListeners) {
+      listener({
+        tag: 'feed-me-maybe-outbox-v1',
+        waitUntil: (promise: Promise<unknown>) => {
+          syncPromise = promise;
+        },
+      });
+    }
+    await syncPromise;
+
+    // 1) Initial 404 save replay -> 2) GET /api/offline/articles snapshot refresh -> 3) Immediate replay of re-queued bm-pre-saved-post:save
+    expect(
+      calls.map(
+        (c) => `${c.method} ${c.url}${c.articleId ? ` (${c.articleId})` : ''}`,
+      ),
+    ).toEqual([
+      'POST /api/interactions (art-post-404)',
+      'GET /api/offline/articles',
+      'POST /api/interactions (bm-pre-saved-post)',
+    ]);
+
+    // Retained 404 post-backup bookmark and its full HTML body remain protected in IndexedDB
+    const retainedPost = workerMocks.stores
+      .get('articles')!
+      .get('admin\u0000art-post-404') as
+      { saved?: boolean; local_only?: boolean; content?: string } | undefined;
+    expect(retainedPost?.saved).toBe(true);
+    expect(retainedPost?.local_only).toBe(true);
+    expect(retainedPost?.content).toContain('Protected offline HTML body');
+
+    // Outbox retains only the 404-deferred post-backup save; bm-pre-saved-post was re-queued and synced
+    const remainingOutbox = [
+      ...workerMocks.stores.get('outbox')!.values(),
+    ] as Array<{ articleId: string; blockedStatus?: number }>;
+    expect(remainingOutbox).toHaveLength(1);
+    expect(remainingOutbox[0]).toMatchObject({
+      articleId: 'art-post-404',
+      blockedStatus: 404,
+    });
+  });
+
+  it('serves synthetic __data.json envelopes for cached /articles/[id] on silent link drops and returns network error when uncached unless x-sveltekit-invalidated=10', async () => {
+    const sampleArticle: OfflineArticle = {
+      id: 'art-1',
+      url: 'https://example.com/art-1',
+      title: 'Cached Commuter Story',
+      author: 'Ada',
+      summary: 'Short teaser',
+      content: '<p>Full cached body</p>',
+      body_origin: 'crawled',
+      feed_id: 'feed-1',
+      feed_title: 'Systems Weekly',
+      feed_category: 'Tech',
+      read: false,
+      saved: true,
+      hidden: false,
+      hide_reason: null,
+      thumbs_up: false,
+      thumbs_down: false,
+    };
+
+    const directResponse = buildOfflineSvelteKitDataResponse(
+      new URL(
+        'https://reader.example.com/articles/art-1/__data.json?from=%2Fdigest%3Fwindow%3D24h&mode=archive&x-sveltekit-invalidated=01',
+      ),
+      {
+        scope: 'admin',
+        cachedArticle: sampleArticle,
+      },
+    );
+    expect(directResponse).not.toBeNull();
+    const directPayload = (await directResponse!.json()) as {
+      type: string;
+      nodes: Array<{ type: string; data?: unknown[] } | null>;
+    };
+    expect(directPayload.nodes[0]).toBeNull();
+    expect(devalue.unflatten(directPayload.nodes[1]!.data!)).toEqual({
+      article: expect.objectContaining({
+        id: 'art-1',
+        title: 'Cached Commuter Story',
+        content: '<p>Full cached body</p>',
+        saved: true,
+        read: false,
+        explicitly_hidden: false,
+      }),
+      effectiveMode: 'app',
+      neighbors: { previous: null, next: null },
+      returnPath: '/digest?window=24h',
+      archiveFailed: true,
+      markedReadOnOpen: false,
+      crawlStatus: 'idle',
+      offlineFallback: true,
+    });
+
+    //Unsafe external from= query falls back to '/'
+    const sanitizedResponse = buildOfflineSvelteKitDataResponse(
+      new URL(
+        'https://reader.example.com/articles/art-1/__data.json?from=%2F%2Fevil.example%2Fphish&x-sveltekit-invalidated=01',
+      ),
+      {
+        scope: 'admin',
+        cachedArticle: sampleArticle,
+      },
+    );
+    const sanitizedPayload = (await sanitizedResponse!.json()) as {
+      nodes: Array<{ type: string; data?: unknown[] } | null>;
+    };
+    expect(devalue.unflatten(sanitizedPayload.nodes[1]!.data!)).toMatchObject({
+      returnPath: '/',
+      archiveFailed: false,
+      offlineFallback: true,
+    });
+
+    // Silent link drop via registered __data.json route handler (navigator.onLine === true)
+    workerMocks.navigatorState.onLine = true;
+    workerMocks.meta.set('active-scope', 'admin');
+    workerMocks.stores.get('articles')!.set('admin\u0000art-1', {
+      ...sampleArticle,
+      key: 'admin\u0000art-1',
+      scope: 'admin',
+      cacheVersion: OFFLINE_CACHE_VERSION,
+      cachedAt: 1700000000000,
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        throw new TypeError('Failed to fetch');
+      }),
+    );
+
+    const dataRoute = workerMocks.routes.find((entry) =>
+      entry.match({
+        request: new Request(
+          'https://reader.example.com/articles/art-1/__data.json',
+        ),
+        url: new URL('https://reader.example.com/articles/art-1/__data.json'),
+      }),
+    );
+    expect(dataRoute).toBeDefined();
+    const runDataHandler = dataRoute!.handler as (ctx: {
+      request: Request;
+      url: URL;
+    }) => Promise<Response>;
+
+    const cachedRes = await runDataHandler({
+      request: new Request(
+        'https://reader.example.com/articles/art-1/__data.json?from=%2Finbox&x-sveltekit-invalidated=11',
+      ),
+      url: new URL(
+        'https://reader.example.com/articles/art-1/__data.json?from=%2Finbox&x-sveltekit-invalidated=11',
+      ),
+    });
+    expect(cachedRes.status).toBe(200);
+    const cachedJson = (await cachedRes.json()) as {
+      nodes: Array<{ type: string; data?: unknown[] }>;
+    };
+    expect(devalue.unflatten(cachedJson.nodes[1].data!)).toMatchObject({
+      effectiveMode: 'app',
+      returnPath: '/inbox',
+      offlineFallback: true,
+    });
+
+    // Uncached article returns Response.error() unless only layout was invalidated (x-sveltekit-invalidated=10)
+    const uncachedRes = await runDataHandler({
+      request: new Request(
+        'https://reader.example.com/articles/art-missing/__data.json?x-sveltekit-invalidated=01',
+      ),
+      url: new URL(
+        'https://reader.example.com/articles/art-missing/__data.json?x-sveltekit-invalidated=01',
+      ),
+    });
+    expect(uncachedRes.status).toBe(0);
+
+    const layoutOnlyRes = await runDataHandler({
+      request: new Request(
+        'https://reader.example.com/articles/art-missing/__data.json?x-sveltekit-invalidated=10',
+      ),
+      url: new URL(
+        'https://reader.example.com/articles/art-missing/__data.json?x-sveltekit-invalidated=10',
+      ),
+    });
+    expect(layoutOnlyRes.status).toBe(200);
+    const layoutOnlyJson = (await layoutOnlyRes.json()) as {
+      nodes: Array<{ type: string; data?: unknown[] } | null>;
+    };
+    expect(layoutOnlyJson.nodes[0]?.type).toBe('data');
+    expect(layoutOnlyJson.nodes[1]).toEqual({ type: 'skip' });
+  });
+
+  it('serves synthetic __data.json envelopes for /digest and /recovery streams offline', async () => {
+    const digestResponse = buildOfflineSvelteKitDataResponse(
+      new URL(
+        'https://reader.example.com/digest/__data.json?days=1&category=Tech&x-sveltekit-invalidated=11',
+      ),
+      { scope: 'admin' },
+    );
+    expect(digestResponse).not.toBeNull();
+    const digestJson = (await digestResponse!.json()) as {
+      nodes: Array<{ type: string; data?: unknown[] } | null>;
+    };
+    expect(devalue.unflatten(digestJson.nodes[1]!.data!)).toEqual({
+      windowDays: 1,
+      category: 'Tech',
+      feedId: null,
+      offlineFallback: true,
+    });
+
+    const recoveryResponse = buildOfflineSvelteKitDataResponse(
+      new URL(
+        'https://reader.example.com/recovery/__data.json?reason=manual_hide&x-sveltekit-invalidated=11',
+      ),
+      { scope: 'admin' },
+    );
+    expect(recoveryResponse).not.toBeNull();
+    const recoveryJson = (await recoveryResponse!.json()) as {
+      nodes: Array<{ type: string; data?: unknown[] } | null>;
+    };
+    expect(devalue.unflatten(recoveryJson.nodes[0]!.data!)).toMatchObject({
+      userId: 'admin',
+      offlineFallback: true,
+    });
+    expect(recoveryJson.nodes[1]).toBeNull();
+
+    const recoveryLayoutSkip = buildOfflineSvelteKitDataResponse(
+      new URL(
+        'https://reader.example.com/recovery/__data.json?x-sveltekit-invalidated=10',
+      ),
+      { scope: 'admin' },
+    );
+    const recoverySkipJson = (await recoveryLayoutSkip!.json()) as {
+      nodes: Array<{ type: string; data?: unknown[] } | null>;
+    };
+    expect(recoverySkipJson.nodes[1]).toEqual({ type: 'skip' });
   });
 });

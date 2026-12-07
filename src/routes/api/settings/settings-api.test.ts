@@ -1307,6 +1307,90 @@ describe('settings API mutations', () => {
           archive_reason: 'user_deleted',
         },
       ]);
+
+      const afterDeleteLoaded = (await load({
+        locals: { sessionId: 's' },
+      } as never)) as {
+        preferences: Array<{ id: string }>;
+        archivedPreferences: Array<{
+          id: string;
+          label: string;
+          polarity: string;
+          strength: number;
+          evidence_count: number;
+          opposing_evidence_count: number;
+        }>;
+      };
+      expect(afterDeleteLoaded.preferences).toEqual([]);
+      expect(afterDeleteLoaded.archivedPreferences).toHaveLength(1);
+      expect(afterDeleteLoaded.archivedPreferences[0]).toMatchObject({
+        id: 'net-ai-pos',
+        label: 'topic:ai',
+        polarity: 'positive',
+        strength: 1,
+        evidence_count: 8,
+        opposing_evidence_count: 3,
+      });
+
+      const dayMs = 24 * 60 * 60 * 1000;
+      vi.setSystemTime(now + 45 * dayMs);
+      const decayedLoaded = (await load({
+        locals: { sessionId: 's' },
+      } as never)) as {
+        archivedPreferences: Array<{
+          id: string;
+          polarity: string;
+          strength: number;
+          evidence_count: number;
+          opposing_evidence_count: number;
+        }>;
+      };
+      expect(decayedLoaded.archivedPreferences).toHaveLength(1);
+      expect(decayedLoaded.archivedPreferences[0]).toMatchObject({
+        id: 'net-ai-pos',
+        polarity: 'positive',
+        evidence_count: 8,
+        opposing_evidence_count: 3,
+      });
+      expect(decayedLoaded.archivedPreferences[0]!.strength).toBeCloseTo(
+        0.5,
+        5,
+      );
+
+      expect(
+        applySettingsMutation('restore_pref_net-ai-pos', 'true'),
+      ).toMatchObject({ success: true });
+      expect(
+        db
+          .prepare(
+            "SELECT original_id FROM user_preference_memory_archive WHERE label = 'topic:ai'",
+          )
+          .all(),
+      ).toEqual([]);
+
+      const afterRestoreLoaded = (await load({
+        locals: { sessionId: 's' },
+      } as never)) as {
+        preferences: Array<{
+          id: string;
+          label: string;
+          polarity: string;
+          strength: number;
+          evidence_count: number;
+          opposing_evidence_count: number;
+        }>;
+        archivedPreferences: Array<{ id: string }>;
+      };
+      expect(afterRestoreLoaded.archivedPreferences).toEqual([]);
+      expect(afterRestoreLoaded.preferences).toHaveLength(1);
+      expect(afterRestoreLoaded.preferences[0]).toMatchObject({
+        id: 'net-ai-pos',
+        label: 'topic:ai',
+        polarity: 'positive',
+        evidence_count: 8,
+        opposing_evidence_count: 3,
+      });
+      expect(afterRestoreLoaded.preferences[0]!.strength).toBeCloseTo(0.5, 5);
     } finally {
       vi.useRealTimers();
     }
@@ -2884,5 +2968,169 @@ describe('settings API mutations', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('computes hasTrainingHistory accurately across interactions and resets, and permanently deletes single or bulk user-archived preferences while preserving audit rows', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applySettingsMutation } = await import('#lib/server/settings.ts');
+    const { load } = await import('../../settings/memory/+page.server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare('DELETE FROM user_preference_memory').run();
+    db.prepare('DELETE FROM user_preference_memory_archive').run();
+    db.prepare('DELETE FROM user_interactions').run();
+    db.prepare('DELETE FROM articles').run();
+    db.prepare('DELETE FROM feeds').run();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run('mem-hist-feed', 'https://example.com/mem.xml', 'Mem Feed', now, now);
+    db.prepare(
+      `INSERT INTO articles
+         (id, feed_id, url, title, hidden, heuristic_score, fetched_at, created_at, updated_at)
+       VALUES ('mem-hist-art', 'mem-hist-feed', 'https://example.com/mem-1', 'Memory Story', 1, 50, ?, ?, ?)`,
+    ).run(now, now, now);
+
+    // 1. Empty state -> hasTrainingHistory is false
+    let loaded = (await load({ locals: { sessionId: 's' } } as never)) as {
+      hasTrainingHistory: boolean;
+      preferences: Array<{ id: string }>;
+      archivedPreferences: Array<{ id: string }>;
+    };
+    expect(loaded.hasTrainingHistory).toBe(false);
+
+    // 2. Un-reset manual hide interaction -> hasTrainingHistory becomes true even with 0 learned rules
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, metadata, timestamp)
+       VALUES ('int-hide-1', 'mem-hist-art', 'hide', '{}', ?)`,
+    ).run(now);
+    loaded = (await load({
+      locals: { sessionId: 's' },
+    } as never)) as typeof loaded;
+    expect(loaded.hasTrainingHistory).toBe(true);
+
+    // 3. After reset_training stamps $.training_reset_at on manual hides and clears rules -> hasTrainingHistory becomes false
+    expect(applySettingsMutation('reset_training', 'true').success).toBe(true);
+    loaded = (await load({
+      locals: { sessionId: 's' },
+    } as never)) as typeof loaded;
+    expect(loaded.hasTrainingHistory).toBe(false);
+
+    // 4. Seed grouped mixed-polarity archived rows + single archived row + Migration 3 audit rows
+    const insertArchive = db.prepare(
+      `INSERT INTO user_preference_memory_archive
+         (original_id, label, type, polarity, strength, evidence_count, last_reinforced, explanation, created_at, archive_reason, archived_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    insertArchive.run(
+      'arch-group-pos',
+      'topic:compilers',
+      'topic',
+      'positive',
+      0.8,
+      3,
+      now,
+      'Liked compiler posts',
+      now,
+      'user_deleted',
+      now,
+    );
+    insertArchive.run(
+      'arch-group-neg',
+      'topic:compilers',
+      'topic',
+      'negative',
+      0.3,
+      1,
+      now,
+      'Downvoted one compiler post',
+      now,
+      'reset_training',
+      now,
+    );
+    insertArchive.run(
+      'arch-single-author',
+      'author:alice',
+      'author',
+      'positive',
+      0.9,
+      4,
+      now,
+      '',
+      now,
+      'user_deleted',
+      now,
+    );
+    insertArchive.run(
+      'arch-second-signal',
+      'signal:deep_dive',
+      'signal',
+      'positive',
+      0.7,
+      2,
+      now,
+      '',
+      now,
+      'reset_training',
+      now,
+    );
+    insertArchive.run(
+      'audit-mig3-row',
+      'phrase:legacy:bad',
+      'phrase',
+      'positive',
+      0.5,
+      1,
+      now,
+      '',
+      now,
+      "type = 'phrase' OR label contains a malformed object/string value",
+      now,
+    );
+
+    // Deleting a non-existent or Migration 3 audit row fails cleanly
+    expect(
+      applySettingsMutation('delete_archived_pref_missing-id', 'true'),
+    ).toEqual({
+      success: false,
+      message: 'Archived preference not found',
+    });
+    expect(
+      applySettingsMutation('delete_archived_pref_audit-mig3-row', 'true'),
+    ).toEqual({
+      success: false,
+      message: 'Archived preference not found',
+    });
+
+    // Deleting one member of a grouped feature removes both polarities of that archived feature
+    expect(
+      applySettingsMutation('delete_archived_pref_arch-group-pos', 'true'),
+    ).toEqual({
+      success: true,
+      message: 'Archived preference deleted',
+    });
+    loaded = (await load({
+      locals: { sessionId: 's' },
+    } as never)) as typeof loaded;
+    expect(loaded.archivedPreferences.map((item) => item.id).sort()).toEqual([
+      'arch-second-signal',
+      'arch-single-author',
+    ]);
+
+    // Bulk clear removes remaining user-archived rows while preserving Migration 3 audit rows
+    expect(applySettingsMutation('clear_archived_training', 'true')).toEqual({
+      success: true,
+      message: '2 archived preferences cleared',
+    });
+    expect(applySettingsMutation('clear_archived_training', 'true')).toEqual({
+      success: false,
+      message: 'No archived preferences to clear',
+    });
+
+    const remainingRawArchive = db
+      .prepare('SELECT original_id FROM user_preference_memory_archive')
+      .all() as Array<{ original_id: string }>;
+    expect(remainingRawArchive).toEqual([{ original_id: 'audit-mig3-row' }]);
   });
 });

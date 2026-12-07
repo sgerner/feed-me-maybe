@@ -14,6 +14,12 @@ import {
   pruneImmutableChunkCache,
   shouldSkipWaitingForUpgradedClients,
 } from './store.ts';
+import type { CachedArticle } from './types.ts';
+import { projectOfflineRecovery } from '../client/recovery.ts';
+import {
+  searchCachedArticles,
+  type SearchFeedMetadata,
+} from '../search-query.ts';
 
 const root = process.cwd();
 
@@ -551,6 +557,10 @@ describe('offline PWA contract', () => {
       articles?: Array<Record<string, unknown>>;
       fetchImpl?: typeof fetch;
       digests?: Array<Record<string, unknown>>;
+      metaEntries?: Array<{ key: string; value: unknown }>;
+      outbox?: Array<Record<string, unknown>>;
+      windowExtras?: Record<string, unknown>;
+      navigatorExtras?: Record<string, unknown>;
     }
 
     async function bootOfflinePage(options: TestOfflineEnvOptions = {}) {
@@ -652,6 +662,12 @@ describe('offline PWA contract', () => {
           value: options.scope ?? 'admin',
         });
       }
+      for (const metaEntry of options.metaEntries ?? []) {
+        metaStore.set(metaEntry.key, {
+          key: metaEntry.key,
+          value: metaEntry.value,
+        });
+      }
       const articleStore = new Map<string, Record<string, unknown>>();
       for (const raw of options.articles ?? []) {
         const scope = String(raw.scope ?? options.scope ?? 'admin');
@@ -691,6 +707,10 @@ describe('offline PWA contract', () => {
         digestStore.set(record.key, record);
       }
       const outboxStore = new Map<string, Record<string, unknown>>();
+      for (const raw of options.outbox ?? []) {
+        const id = String(raw.id ?? `mut-${outboxStore.size + 1}`);
+        outboxStore.set(id, { id, scope: options.scope ?? 'admin', ...raw });
+      }
 
       const stores: Record<string, Map<string, Record<string, unknown>>> = {
         meta: metaStore,
@@ -817,6 +837,7 @@ describe('offline PWA contract', () => {
       };
       const fakeNavigator: Record<string, unknown> & { onLine: boolean } = {
         onLine: options.onLine ?? false,
+        ...(options.navigatorExtras ?? {}),
         ...(options.withServiceWorker
           ? {
               serviceWorker: {
@@ -846,8 +867,26 @@ describe('offline PWA contract', () => {
           super(input, base ?? baseOrigin);
         }
       };
+      const historyCalls: string[] = [];
+      const fakeHistory = {
+        replaceState: (
+          _state: unknown,
+          _unused: string,
+          url?: string | URL | null,
+        ) => {
+          if (!url) return;
+          const next = String(url);
+          historyCalls.push(next);
+          const parsedUrl = new URL(next, baseOrigin);
+          fakeLocation.pathname = parsedUrl.pathname;
+          fakeLocation.search = parsedUrl.search;
+          fakeLocation.hash = parsedUrl.hash;
+        },
+      };
       const fakeWindow = {
         location: fakeLocation,
+        history: fakeHistory,
+        ...(options.windowExtras ?? {}),
         addEventListener: (type: string, cb: () => void) => {
           const list = listeners.get(type) ?? [];
           list.push(cb);
@@ -913,6 +952,8 @@ describe('offline PWA contract', () => {
         results: document.getElementById('results') as HTMLElement,
         fakeNavigator,
         fakeWindow,
+        fakeLocation,
+        historyCalls,
         scrolledIds,
         metaStore,
         articleStore,
@@ -1174,12 +1215,14 @@ describe('offline PWA contract', () => {
             id: 'rec-1',
             title: 'Hidden Alpha',
             hidden: true,
+            state_changed_at: 2000,
             offline_rank_score: 20,
           },
           {
             id: 'rec-2',
             title: 'Disliked Beta',
             thumbs_down: true,
+            state_changed_at: 1000,
             offline_rank_score: 10,
           },
         ],
@@ -2096,6 +2139,184 @@ describe('offline PWA contract', () => {
         ),
       ).toEqual(['Vec<T>', 'Option<String>']);
     });
+
+    it('reconciles renamed category digests and outbox hides on /digest and renders paused-feed archives on /feeds/<id> in static/offline.js', async () => {
+      const digestEnv = await bootOfflinePage({
+        pathname: '/digest',
+        search: '?category=Tech',
+        articles: [
+          {
+            id: 'art-visible',
+            feed_id: 'feed-tech',
+            feed_title: 'Tech Feed',
+            feed_category: 'Tech',
+            title: 'Visible Tech Story',
+            url: 'https://tech.example/visible',
+            read: false,
+          },
+          {
+            id: 'art-outbox-hidden',
+            feed_id: 'feed-tech',
+            feed_title: 'Tech Feed',
+            feed_category: 'Tech',
+            title: 'Outbox Hidden Tech Story',
+            url: 'https://tech.example/hidden',
+            read: false,
+          },
+        ],
+        outbox: [
+          {
+            id: 'mut-hide-1',
+            scope: 'admin',
+            articleId: 'art-outbox-hidden',
+            dedupeKey: 'art-outbox-hidden:hide',
+            type: 'hide',
+            createdAt: 1000,
+          },
+        ],
+        digests: [
+          {
+            id: 'briefing-cat-Tech-7',
+            updatedAt: 5000,
+            payload: {
+              aiGenerated: true,
+              synthesisStatus: 'ai',
+              windowDays: 7,
+              category: 'Tech',
+              briefing: {
+                headline: 'Tech Category Briefing',
+                summary: 'Renamed folder briefing',
+                topSignal: [
+                  {
+                    article: {
+                      id: 'art-outbox-hidden',
+                      title: 'Outbox Hidden Tech Story',
+                      url: 'https://tech.example/hidden',
+                      feed_title: 'Tech Feed',
+                    },
+                    reason: 'Should be filtered out by outbox hide',
+                  },
+                  {
+                    article: {
+                      id: 'art-visible',
+                      title: 'Visible Tech Story',
+                      url: 'https://tech.example/visible',
+                      feed_title: 'Tech Feed',
+                    },
+                    reason: 'Stays visible',
+                  },
+                ],
+              },
+              themes: [
+                {
+                  name: 'Systems',
+                  summary: 'Theme summary',
+                  articles: [
+                    {
+                      id: 'art-outbox-hidden',
+                      title: 'Outbox Hidden Tech Story',
+                      url: 'https://tech.example/hidden',
+                    },
+                    {
+                      id: 'art-visible',
+                      title: 'Visible Tech Story',
+                      url: 'https://tech.example/visible',
+                    },
+                  ],
+                },
+              ],
+              allArticles: [
+                {
+                  id: 'art-outbox-hidden',
+                  title: 'Outbox Hidden Tech Story',
+                  url: 'https://tech.example/hidden',
+                },
+                {
+                  id: 'art-visible',
+                  title: 'Visible Tech Story',
+                  url: 'https://tech.example/visible',
+                },
+              ],
+            },
+          },
+        ],
+      });
+
+      expect(digestEnv.heading.textContent).toBe('Tech Category Briefing');
+      expect(digestEnv.results.textContent).toContain('Visible Tech Story');
+      // The offline briefing keeps hidden stories visible with a Hidden badge
+      // and a Restore control instead of dropping them.
+      expect(digestEnv.results.textContent).toContain(
+        'Outbox Hidden Tech Story',
+      );
+      expect(digestEnv.results.textContent).toContain('Hidden');
+      expect(digestEnv.results.textContent).toContain('Restore');
+
+      const pausedFeedEnv = await bootOfflinePage({
+        pathname: '/feeds/feed-paused',
+        articles: [
+          {
+            id: 'paused-story-1',
+            feed_id: 'feed-paused',
+            feed_title: 'Paused Feed',
+            feed_enabled: 0,
+            title: 'Cached Paused Story',
+            url: 'https://paused.example/1',
+            read: false,
+            hidden: false,
+          },
+          {
+            id: 'paused-hidden-1',
+            feed_id: 'feed-paused',
+            feed_title: 'Paused Feed',
+            feed_enabled: 0,
+            title: 'Hidden Paused Story',
+            url: 'https://paused.example/2',
+            read: false,
+            hidden: true,
+          },
+        ],
+      });
+
+      expect(
+        Array.from(pausedFeedEnv.results.querySelectorAll('article')).map(
+          (el) => el.getAttribute('data-article-id'),
+        ),
+      ).toEqual(['paused-story-1']);
+
+      const pausedShowHiddenEnv = await bootOfflinePage({
+        pathname: '/feeds/feed-paused',
+        search: '?showHidden=1',
+        articles: [
+          {
+            id: 'paused-story-1',
+            feed_id: 'feed-paused',
+            feed_title: 'Paused Feed',
+            feed_enabled: 0,
+            title: 'Cached Paused Story',
+            url: 'https://paused.example/1',
+            read: false,
+            hidden: false,
+          },
+          {
+            id: 'paused-hidden-1',
+            feed_id: 'feed-paused',
+            feed_title: 'Paused Feed',
+            feed_enabled: 0,
+            title: 'Hidden Paused Story',
+            url: 'https://paused.example/2',
+            read: false,
+            hidden: true,
+          },
+        ],
+      });
+
+      expect(
+        Array.from(pausedShowHiddenEnv.results.querySelectorAll('article'))
+          .map((el) => el.getAttribute('data-article-id'))
+          .sort(),
+      ).toEqual(['paused-hidden-1', 'paused-story-1']);
+    });
     it('preserves keyboard focus across connection transitions while draining queued actions in FIFO order', async () => {
       const replayedOrder: string[] = [];
       const replayedPayloads: Array<Record<string, unknown>> = [];
@@ -2270,8 +2491,11 @@ describe('offline PWA contract', () => {
         },
       ]);
       expect(env.document.getElementById('status')?.textContent).toBe(
-        'Some offline actions need attention. Reload online to review.',
+        'Session expired — queued actions need sign-in to sync. Sign in when online to continue.',
       );
+      expect(
+        env.document.querySelector('#status a')?.getAttribute('href'),
+      ).toBe('/login?returnTo=%2F');
 
       // Queuing a third action while 401-blocked does not bypass head-of-line fifo-1
       (
@@ -2852,6 +3076,1015 @@ describe('offline PWA contract', () => {
         'Engineering Lead Story',
       );
     });
+
+    it('preserves minimal offline precache footprint with zero runtime ES imports in static/offline.js', () => {
+      const swSource = readFileSync(resolve(root, 'src/sw.ts'), 'utf8');
+      const viteConfig = readFileSync(resolve(root, 'vite.config.ts'), 'utf8');
+      const offlineScript = readFileSync(
+        resolve(root, 'static/offline.js'),
+        'utf8',
+      );
+
+      expect(swSource).toContain("matchPrecache('/offline')");
+      expect(viteConfig).toMatch(
+        /const OFFLINE_SHELL_ROUTES = \['\/', '\/inbox', '\/saved'\] as const;/,
+      );
+      expect(viteConfig).toMatch(
+        /const OFFLINE_STATIC_URLS = \[\s*'offline',\s*'offline\.js',\s*'brand-mark\.svg',\s*'favicon-32x32\.png',\s*'favicon-16x16\.png',\s*'favicon\.ico',\s*\] as const;/,
+      );
+      expect(offlineScript).not.toMatch(/^\s*import\s+/m);
+      expect(offlineScript).not.toMatch(/^\s*export\s+/m);
+    });
+
+    it('matches searchCachedArticles across all 15 operators, OR/NOT, diacritics, HTML stripping, visibility, and URL sync', async () => {
+      const dayMs = 86_400_000;
+      const now = Date.now();
+      const feedMeta: SearchFeedMetadata[] = [
+        {
+          id: 'feed-systems',
+          title: 'Systems Weekly',
+          url: 'https://systems.example.org/rss.xml',
+          site_url: 'https://blog.systems.example.org',
+          category: 'Infrastructure',
+          enabled: true,
+        },
+        {
+          id: 'feed-security',
+          title: 'Security Dispatch',
+          url: 'https://sec.io/feed.xml',
+          site_url: 'https://sec.io',
+          category: 'Security',
+          enabled: true,
+        },
+        {
+          id: 'feed-paused',
+          title: 'Paused Research',
+          url: 'https://paused.example.net/atom.xml',
+          site_url: 'https://paused.example.net',
+          category: 'Research',
+          enabled: false,
+        },
+      ];
+
+      const rawCorpus: Array<Record<string, unknown>> = [
+        {
+          id: 'art-sys-unread',
+          title: 'Café Consensus & Raft Reconfiguration',
+          author: 'Grace Hopper',
+          url: 'https://blog.systems.example.org/2026/raft-reconfig?ref=rss',
+          summary: 'Deep dive into quorum leases and naïve leader election.',
+          content:
+            '<article><style>.secret-css { content: "cssghosttoken"; }</style><script>const leak = "jsghosttoken";</script><!-- commentghosttoken --><p>Linearizable reads &amp; quorum leases in distributed storage.</p></article>',
+          categories: JSON.stringify(['Consensus', 'Storage']),
+          published_at: Date.parse('2026-03-10T12:00:00Z'),
+          fetched_at: Date.parse('2026-03-10T12:30:00Z'),
+          feed_id: 'feed-systems',
+          feed_title: 'Systems Weekly',
+          feed_url: 'https://systems.example.org/rss.xml',
+          feed_site_url: 'https://blog.systems.example.org',
+          feed_category: 'Infrastructure',
+          feed_enabled: true,
+          read: false,
+          saved: false,
+          hidden: false,
+          thumbs_down: false,
+          rejected: false,
+          offline_rank_score: 0.92,
+          preference_score: 0.85,
+        },
+        {
+          id: 'art-sec-saved',
+          title: 'Kernel Sandbox Escape Postmortem',
+          author: 'Ada Lovelace',
+          url: 'https://sub.sec.io/advisories/cve-2026-1001',
+          summary: 'Analyzing eBPF verifier bounds tracking.',
+          content:
+            '<p>Mitigating container breakout vectors with seccomp profiles.</p>',
+          categories: JSON.stringify(['Kernel', 'Advisories']),
+          published_at: now - 2 * dayMs,
+          fetched_at: now - 2 * dayMs + 600_000,
+          read_at: now - dayMs,
+          feed_id: 'feed-security',
+          feed_title: 'Security Dispatch',
+          feed_url: 'https://sec.io/feed.xml',
+          feed_site_url: 'https://sec.io',
+          feed_category: 'Security',
+          feed_enabled: true,
+          read: true,
+          saved: true,
+          hidden: false,
+          thumbs_down: false,
+          rejected: false,
+          offline_rank_score: 0.78,
+          preference_score: 0.7,
+        },
+        {
+          id: 'art-read-open-hidden',
+          title: 'Zero-Copy Telemetry Pipelines',
+          author: 'Barbara Liskov',
+          url: 'https://evilsec.io/telemetry/zero-copy',
+          summary: 'Ring buffers for high-throughput tracing.',
+          content: '<p>Shared memory ring buffers reduce tail latency.</p>',
+          categories: JSON.stringify(['Observability']),
+          published_at: Date.parse('2026-02-15T08:00:00Z'),
+          fetched_at: Date.parse('2026-02-15T09:00:00Z'),
+          read_at: Date.parse('2026-02-16T10:00:00Z'),
+          feed_id: 'feed-systems',
+          feed_title: 'Systems Weekly',
+          feed_url: 'https://systems.example.org/rss.xml',
+          feed_site_url: 'https://blog.systems.example.org',
+          feed_category: 'Infrastructure',
+          feed_enabled: true,
+          read: true,
+          saved: false,
+          hidden: true,
+          hide_on_open: true,
+          hide_reason: 'hide_on_open',
+          history_cached: true,
+          thumbs_down: false,
+          rejected: false,
+          offline_rank_score: 0.65,
+        },
+        {
+          id: 'art-manual-hidden',
+          title: 'consensus noise thread',
+          author: 'Grace Hopper',
+          url: 'https://systems.example.org/noise/consensus-thread',
+          summary: 'Manually hidden off-topic consensus chatter.',
+          content: '<p>Off-topic consensus discussion.</p>',
+          published_at: Date.parse('2026-03-12T10:00:00Z'),
+          fetched_at: Date.parse('2026-03-12T10:05:00Z'),
+          feed_id: 'feed-systems',
+          feed_title: 'Systems Weekly',
+          feed_category: 'Infrastructure',
+          feed_enabled: true,
+          read: false,
+          saved: false,
+          hidden: true,
+          hide_reason: 'manual_hide',
+          thumbs_down: false,
+          rejected: false,
+          offline_rank_score: 0.99,
+        },
+        {
+          id: 'art-rejected',
+          title: 'Sponsored Cloud Vendor Pitch',
+          author: 'Vendor Bot',
+          url: 'https://promo.example.com/cloud-pitch',
+          summary: 'Rejected promotional article about consensus.',
+          content: '<p>Buy enterprise consensus appliances today.</p>',
+          published_at: Date.parse('2026-03-11T10:00:00Z'),
+          fetched_at: Date.parse('2026-03-11T10:05:00Z'),
+          feed_id: 'feed-security',
+          feed_title: 'Security Dispatch',
+          feed_category: 'Security',
+          feed_enabled: true,
+          read: false,
+          saved: false,
+          hidden: true,
+          hide_reason: 'rejected',
+          thumbs_down: true,
+          rejected: true,
+          offline_rank_score: 0.1,
+        },
+        {
+          id: 'art-paused-feed',
+          title: 'Paused Feed Formal Verification Paper',
+          author: 'Leslie Lamport',
+          url: 'https://paused.example.net/tla-plus',
+          summary: 'Model checking distributed consensus protocols.',
+          content: '<p>TLA+ specifications catch subtle liveness bugs.</p>',
+          published_at: Date.parse('2026-03-14T15:00:00Z'),
+          fetched_at: Date.parse('2026-03-14T15:10:00Z'),
+          feed_id: 'feed-paused',
+          // Omit feed_enabled on article to verify layout-feed-summary fallback!
+          feed_enabled: null,
+          read: false,
+          saved: false,
+          hidden: false,
+          thumbs_down: false,
+          rejected: false,
+          offline_rank_score: 0.95,
+        },
+      ];
+
+      const serializedLayoutSummary = JSON.stringify({
+        totalFeeds: 3,
+        pausedFeeds: 1,
+        feedCategories: ['Infrastructure', 'Research', 'Security'],
+        feeds: feedMeta,
+      });
+
+      const env = await bootOfflinePage({
+        pathname: '/search',
+        search: '?q=consensus',
+        articles: rawCorpus,
+        metaEntries: [
+          {
+            key: 'layout-feed-summary:admin',
+            value: serializedLayoutSummary,
+          },
+        ],
+      });
+
+      const canonicalArticles = Array.from(
+        env.articleStore.values(),
+      ) as unknown as CachedArticle[];
+
+      const queriesToCompare: Array<{
+        query: string;
+        sort?: 'relevance' | 'recent' | 'newest';
+      }> = [
+        { query: 'consensus' },
+        { query: 'cafe naive' },
+        { query: '"quorum leases"' },
+        { query: 'jsghosttoken OR cssghosttoken OR commentghosttoken' },
+        { query: 'feed:"Systems Weekly"' },
+        { query: '-feed:"Systems Weekly"' },
+        { query: 'from:sec.io' },
+        { query: 'category:Infrastructure' },
+        { query: 'category:Advisories' },
+        { query: '-category:Security' },
+        { query: 'before:2026-03-01' },
+        { query: 'after:2026-03-01' },
+        { query: 'date:2026-03-10' },
+        { query: 'date:2026-02-01/2026-03-11' },
+        { query: 'date:7d' },
+        { query: 'is:unread' },
+        { query: 'is:read' },
+        { query: 'is:saved' },
+        { query: 'is:hidden' },
+        { query: 'is:rejected' },
+        { query: '-is:read' },
+        { query: 'is:unread,saved' },
+        { query: 'title:Sandbox' },
+        { query: 'intitle:Consensus' },
+        { query: 'author:"Grace Hopper"' },
+        { query: '-author:Lovelace' },
+        { query: 'content:seccomp' },
+        { query: 'intext:"ring buffers" is:hidden' },
+        { query: 'url:cve-2026-1001' },
+        { query: 'inurl:raft-reconfig' },
+        { query: 'domain:sec.io' },
+        { query: '-domain:sec.io' },
+        { query: 'author:Hopper OR author:Lovelace' },
+        { query: 'NOT seccomp' },
+        { query: 'consensus OR seccomp', sort: 'recent' },
+        { query: 'consensus OR seccomp', sort: 'newest' },
+      ];
+
+      for (const testCase of queriesToCompare) {
+        const searchSuffix = testCase.sort
+          ? `?q=${encodeURIComponent(testCase.query)}&sort=${testCase.sort}`
+          : `?q=${encodeURIComponent(testCase.query)}`;
+        const caseEnv =
+          testCase.sort != null
+            ? await bootOfflinePage({
+                pathname: '/search',
+                search: searchSuffix,
+                articles: rawCorpus,
+                metaEntries: [
+                  {
+                    key: 'layout-feed-summary:admin',
+                    value: serializedLayoutSummary,
+                  },
+                ],
+              })
+            : env;
+
+        if (caseEnv === env) {
+          env.query.value = testCase.query;
+          env.query.dispatchEvent(new env.LinkedomEvent('input'));
+          await env.flush();
+        }
+
+        const renderedIds = Array.from(
+          caseEnv.results.querySelectorAll('article[data-article-id]'),
+        ).map((el) => el.getAttribute('data-article-id'));
+
+        const canonical = searchCachedArticles(canonicalArticles, {
+          query: testCase.query,
+          sort: testCase.sort === 'newest' ? 'recent' : testCase.sort,
+          feeds: feedMeta,
+        }).articles.map((item) => item.id);
+
+        expect(
+          renderedIds,
+          `Search mismatch for query="${testCase.query}" sort="${testCase.sort ?? 'default'}"`,
+        ).toEqual(canonical);
+      }
+
+      // Verify URL replaceState preserves sort=recent and popstate restores #query
+      const urlSyncEnv = await bootOfflinePage({
+        pathname: '/search',
+        search: '?q=consensus&sort=recent',
+        articles: rawCorpus,
+        metaEntries: [
+          { key: 'layout-feed-summary:admin', value: serializedLayoutSummary },
+        ],
+      });
+      urlSyncEnv.query.focus();
+      urlSyncEnv.query.value = 'author:Lovelace';
+      urlSyncEnv.query.dispatchEvent(new urlSyncEnv.LinkedomEvent('input'));
+      await urlSyncEnv.flush();
+
+      expect(urlSyncEnv.fakeLocation.search).toBe(
+        '?q=author%3ALovelace&sort=recent',
+      );
+      expect(urlSyncEnv.document.activeElement).toBe(urlSyncEnv.query);
+
+      // Simulate browser Back via popstate
+      urlSyncEnv.fakeLocation.search = '?q=cafe&sort=recent';
+      urlSyncEnv.fakeWindow.dispatch('popstate');
+      await urlSyncEnv.flush();
+
+      expect(urlSyncEnv.query.value).toBe('cafe');
+      expect(
+        Array.from(
+          urlSyncEnv.results.querySelectorAll('article[data-article-id]'),
+        ).map((el) => el.getAttribute('data-article-id')),
+      ).toEqual(['art-sys-unread']);
+    });
+
+    it('matches projectOfflineRecovery on /recovery, syncs filter controls to URL, and avoids Restore label on hide_on_open outside /recovery', async () => {
+      const feedMeta: SearchFeedMetadata[] = [
+        {
+          id: 'f-alpha',
+          title: 'Alpha Journal',
+          enabled: true,
+        },
+        {
+          id: 'f-paused',
+          title: 'Paused Gazette',
+          enabled: false,
+        },
+      ];
+      const recoveryCorpus: Array<Record<string, unknown>> = [
+        {
+          id: 'r-manual',
+          title: 'Manual Hidden Architecture Note',
+          author: 'Grace Hopper',
+          feed_id: 'f-alpha',
+          feed_title: 'Alpha Journal',
+          hidden: true,
+          hide_reason: 'manual_hide',
+          state_changed_at: 3_000,
+          offline_rank_score: 1,
+        },
+        {
+          id: 'r-pref',
+          title: 'Preference Muted Digest Item',
+          author: 'Ada Lovelace',
+          feed_id: 'f-paused',
+          // Omit feed_title & feed_enabled on article to test feedMeta fallback
+          feed_title: null,
+          feed_enabled: null,
+          hidden: true,
+          hide_reason: 'preference_model',
+          state_changed_at: 5_000,
+          offline_rank_score: 0.1,
+        },
+        {
+          id: 'r-rejected',
+          title: 'Disliked Vendor Release',
+          author: 'Vendor Team',
+          feed_id: 'f-alpha',
+          feed_title: 'Alpha Journal',
+          hidden: false,
+          thumbs_down: true,
+          rejected: true,
+          hide_reason: 'rejected',
+          state_changed_at: 4_000,
+          offline_rank_score: 50,
+        },
+        {
+          id: 'r-open-read',
+          title: 'Normal Read Story With Hide On Open',
+          author: 'Barbara Liskov',
+          feed_id: 'f-alpha',
+          feed_title: 'Alpha Journal',
+          read: true,
+          read_at: 6_000,
+          history_cached: true,
+          hidden: true,
+          hide_on_open: true,
+          hide_reason: 'hide_on_open',
+          state_changed_at: 9_000,
+          offline_rank_score: 100,
+        },
+      ];
+
+      const env = await bootOfflinePage({
+        pathname: '/recovery',
+        articles: recoveryCorpus,
+        metaEntries: [
+          {
+            key: 'layout-feed-summary:admin',
+            value: JSON.stringify({
+              totalFeeds: 2,
+              pausedFeeds: 1,
+              feedCategories: [],
+              feeds: feedMeta,
+            }),
+          },
+        ],
+      });
+
+      // Primary navigation includes Recovery with aria-current="page"
+      const recoveryNavLink = env.document.querySelector(
+        'nav[aria-label="Primary navigation"] a[href="/recovery"]',
+      );
+      expect(recoveryNavLink?.textContent).toBe('Recovery');
+      expect(recoveryNavLink?.getAttribute('aria-current')).toBe('page');
+
+      const canonicalCached = Array.from(
+        env.articleStore.values(),
+      ) as unknown as CachedArticle[];
+      const expectedDefault = projectOfflineRecovery(
+        canonicalCached,
+        { reason: 'actionable', feedId: '', appliedQuery: '' },
+        [],
+        feedMeta,
+      );
+
+      const getRenderedRecoveryIds = (targetEnv = env) =>
+        Array.from(
+          targetEnv.results.querySelectorAll('article[data-article-id]'),
+        ).map((el) => el.getAttribute('data-article-id'));
+
+      // Default /recovery excludes hide_on_open and sorts by state_changed_at DESC
+      expect(getRenderedRecoveryIds()).toEqual(
+        expectedDefault.articles.map((a) => a.id),
+      );
+      expect(getRenderedRecoveryIds()).toEqual([
+        'r-pref',
+        'r-rejected',
+        'r-manual',
+      ]);
+
+      // Verify feed select options include (Paused) from layout-feed-summary metadata
+      const feedSelect = env.document.getElementById(
+        'recovery-feed',
+      ) as HTMLSelectElement;
+      const optionLabels = Array.from(
+        feedSelect.querySelectorAll('option'),
+      ).map((opt) => opt.textContent);
+      expect(optionLabels).toEqual([
+        'All feeds',
+        'Alpha Journal (2)',
+        'Paused Gazette (Paused) (1)',
+      ]);
+
+      // Verify reason buttons and counts match projectOfflineRecovery
+      const reasonButtons = Array.from(
+        env.document.querySelectorAll('#recovery-reasons button[data-reason]'),
+      ) as HTMLButtonElement[];
+      expect(
+        reasonButtons.map((btn) => ({
+          reason: btn.getAttribute('data-reason'),
+          pressed: btn.getAttribute('aria-pressed'),
+          text: btn.textContent,
+        })),
+      ).toEqual([
+        { reason: 'actionable', pressed: 'true', text: 'Actionable (3)' },
+        {
+          reason: 'preference_model',
+          pressed: 'false',
+          text: 'Auto-hidden (1)',
+        },
+        { reason: 'manual_hide', pressed: 'false', text: 'Manual (1)' },
+        { reason: 'rejected', pressed: 'false', text: 'Rejected (1)' },
+        {
+          reason: 'hide_on_open',
+          pressed: 'false',
+          text: 'Hidden on open (1)',
+        },
+        { reason: 'all', pressed: 'false', text: 'All (4)' },
+      ]);
+
+      // Clicking "Hidden on open" button filters to r-open-read and updates URL via replaceState
+      const hideOnOpenBtn = reasonButtons.find(
+        (btn) => btn.getAttribute('data-reason') === 'hide_on_open',
+      )!;
+      hideOnOpenBtn.click();
+      await env.flush();
+
+      expect(env.fakeLocation.search).toBe('?reason=hide_on_open');
+      expect(getRenderedRecoveryIds()).toEqual(['r-open-read']);
+      // On /recovery, r-open-read shows Restore
+      const recoveryOpenHideBtn = env.results.querySelector(
+        'article[data-article-id="r-open-read"] button[data-action="hide"]',
+      );
+      expect(recoveryOpenHideBtn?.textContent).toBe('Restore');
+
+      // Typing a DSL query in #recovery-query syncs URL without losing focus
+      const allBtn = env.document.querySelector(
+        '#recovery-reasons button[data-reason="all"]',
+      ) as HTMLButtonElement;
+      allBtn.click();
+      await env.flush();
+
+      const recoveryQuery = env.document.getElementById(
+        'recovery-query',
+      ) as HTMLInputElement;
+      recoveryQuery.focus();
+      recoveryQuery.value = 'author:Hopper OR author:Lovelace';
+      recoveryQuery.dispatchEvent(new env.LinkedomEvent('input'));
+      await env.flush();
+
+      expect(env.document.activeElement).toBe(recoveryQuery);
+      expect(env.fakeLocation.search).toBe(
+        '?reason=all&q=author%3AHopper+OR+author%3ALovelace',
+      );
+      const expectedDsl = projectOfflineRecovery(
+        canonicalCached,
+        {
+          reason: 'all',
+          feedId: '',
+          appliedQuery: 'author:Hopper OR author:Lovelace',
+        },
+        [],
+        feedMeta,
+      );
+      expect(getRenderedRecoveryIds()).toEqual(
+        expectedDsl.articles.map((a) => a.id),
+      );
+
+      // Verify ?kind=hidden and ?kind=rejected URL support + popstate
+      env.fakeLocation.search = '?kind=hidden';
+      env.fakeWindow.dispatch('popstate');
+      await env.flush();
+      expect(getRenderedRecoveryIds()).toEqual([
+        'r-open-read',
+        'r-pref',
+        'r-manual',
+      ]);
+
+      env.fakeLocation.search = '?kind=rejected&feedId=f-alpha';
+      env.fakeWindow.dispatch('popstate');
+      await env.flush();
+      expect(getRenderedRecoveryIds()).toEqual(['r-rejected']);
+
+      // Verify outside /recovery (/history and /articles/:id), hide_on_open read stories say "Hide" instead of "Restore"
+      const historyEnv = await bootOfflinePage({
+        pathname: '/history',
+        articles: recoveryCorpus,
+      });
+      const historyHideBtn = historyEnv.results.querySelector(
+        'article[data-article-id="r-open-read"] button[data-action="hide"]',
+      );
+      expect(historyHideBtn?.textContent).toBe('Hide');
+
+      const searchReadEnv = await bootOfflinePage({
+        pathname: '/search',
+        search: '?q=is%3Aread',
+        articles: recoveryCorpus,
+      });
+      const searchHideBtn = searchReadEnv.results.querySelector(
+        'article[data-article-id="r-open-read"] button[data-action="hide"]',
+      );
+      expect(searchHideBtn?.textContent).toBe('Hide');
+
+      const detailEnv = await bootOfflinePage({
+        pathname: '/articles/r-open-read',
+        articles: recoveryCorpus,
+      });
+      const detailHideBtn = detailEnv.results.querySelector(
+        'button[data-action="hide"]',
+      );
+      expect(detailHideBtn?.textContent).toBe('Hide');
+    });
+
+    it('renders full digest briefing sections, themes, story reasons, uncertainty, and interactive triage actions on /digest', async () => {
+      const env = await bootOfflinePage({
+        pathname: '/digest',
+        articles: [
+          {
+            id: 'dig-cached-1',
+            title: 'Cached Distributed Consensus Breakthrough',
+            url: 'https://systems.example.org/consensus',
+            summary: 'Original cached summary.',
+            feed_title: 'Systems Weekly',
+            read: false,
+            saved: false,
+            hidden: false,
+          },
+        ],
+        digests: [
+          {
+            id: 'briefing-7',
+            updatedAt: 20_000,
+            payload: {
+              windowDays: 7,
+              category: '',
+              feedId: null,
+              aiGenerated: true,
+              synthesisStatus: 'ai',
+              briefing: {
+                headline: 'Weekly Systems & Security Briefing',
+                summary:
+                  'Consensus protocols hardened while kernel sandboxing saw new advisories.',
+                takeaways: [
+                  'Quorum leases cut read tail latency by 40%.',
+                  'Seccomp profiles require updated eBPF bounds checks.',
+                ],
+                uncertainty: [
+                  'Benchmark numbers from vendor whitepapers await independent reproduction.',
+                ],
+                topSignal: [
+                  {
+                    article: {
+                      id: 'dig-cached-1',
+                      title: 'Cached Distributed Consensus Breakthrough',
+                    },
+                    reason: 'Highest-impact architectural shift this week.',
+                  },
+                ],
+                worthYourTime: [
+                  {
+                    article: {
+                      id: 'dig-synth-2',
+                      title: 'Synthesized Deep-Dive on Memory Safety',
+                      url: 'https://sec.example.org/memory-safety',
+                      summary: 'Formal capabilities in systems languages.',
+                      feed_title: 'Security Dispatch',
+                    },
+                    reason: 'Essential background for upcoming kernel changes.',
+                  },
+                ],
+                whatChanged: [
+                  {
+                    article: {
+                      id: 'dig-synth-3',
+                      title: 'Updated Advisory CVE-2026-2048',
+                      url: 'https://sec.example.org/cve-2026-2048',
+                    },
+                    reason: 'Upstream patch landed in stable tree.',
+                  },
+                ],
+              },
+              themes: [
+                {
+                  name: 'Fault-Tolerant Storage',
+                  summary:
+                    'Replication protocols are converging on lease-based reads.',
+                  articles: [
+                    {
+                      id: 'dig-cached-1',
+                      title: 'Cached Distributed Consensus Breakthrough',
+                    },
+                  ],
+                },
+              ],
+              allArticles: [
+                {
+                  id: 'dig-cached-1',
+                  title: 'Cached Distributed Consensus Breakthrough',
+                },
+                {
+                  id: 'dig-synth-2',
+                  title: 'Synthesized Deep-Dive on Memory Safety',
+                },
+              ],
+            },
+          },
+        ],
+      });
+
+      expect(env.heading.textContent).toBe(
+        'Weekly Systems & Security Briefing',
+      );
+      expect(env.results.textContent).toContain(
+        'Consensus protocols hardened while kernel sandboxing saw new advisories.',
+      );
+      expect(env.results.textContent).toContain(
+        'Quorum leases cut read tail latency by 40%.',
+      );
+      expect(env.results.textContent).toContain(
+        'Benchmark numbers from vendor whitepapers await independent reproduction.',
+      );
+      expect(env.results.textContent).toContain(
+        'Highest-impact architectural shift this week.',
+      );
+      expect(env.results.textContent).toContain(
+        'Essential background for upcoming kernel changes.',
+      );
+      expect(env.results.textContent).toContain(
+        'Upstream patch landed in stable tree.',
+      );
+      expect(env.results.textContent).toContain('Fault-Tolerant Storage');
+      expect(env.results.textContent).toContain(
+        'Replication protocols are converging on lease-based reads.',
+      );
+
+      const sectionKeys = Array.from(
+        env.results.querySelectorAll('section[data-digest-section]'),
+      ).map((sec) => sec.getAttribute('data-digest-section'));
+      expect(sectionKeys).toEqual([
+        'takeaways',
+        'uncertainty',
+        'top-signal',
+        'worth-your-time',
+        'what-changed',
+        'themes',
+        'all-articles',
+      ]);
+
+      // Triage action on pre-cached story updates all occurrences, preserves focus, and writes outbox
+      const topSignalSaveBtn = env.results.querySelector(
+        'section[data-digest-section="top-signal"] article[data-article-id="dig-cached-1"] button[data-action="save"]',
+      ) as HTMLButtonElement;
+      expect(topSignalSaveBtn.textContent).toBe('Save');
+      topSignalSaveBtn.focus();
+      topSignalSaveBtn.click();
+      await env.flush();
+
+      const updatedTopSignalSaveBtn = env.results.querySelector(
+        'section[data-digest-section="top-signal"] article[data-article-id="dig-cached-1"] button[data-action="save"]',
+      ) as HTMLButtonElement;
+      const updatedThemeSaveBtn = env.results.querySelector(
+        'section[data-digest-section="themes"] article[data-article-id="dig-cached-1"] button[data-action="save"]',
+      ) as HTMLButtonElement;
+      expect(updatedTopSignalSaveBtn.textContent).toBe('Unsave');
+      expect(updatedThemeSaveBtn.textContent).toBe('Unsave');
+      expect(env.document.activeElement).toBe(updatedTopSignalSaveBtn);
+      expect(env.articleStore.get('admin\u0000dig-cached-1')).toMatchObject({
+        saved: true,
+      });
+
+      // Triage action on digest-only story (dig-synth-2) synthesizes cached record and queues outbox mutation
+      const synthReadBtn = env.results.querySelector(
+        'section[data-digest-section="worth-your-time"] article[data-article-id="dig-synth-2"] button[data-action="read"]',
+      ) as HTMLButtonElement;
+      expect(synthReadBtn.textContent).toBe('Mark read');
+      synthReadBtn.click();
+      await env.flush();
+
+      expect(env.articleStore.get('admin\u0000dig-synth-2')).toMatchObject({
+        id: 'dig-synth-2',
+        read: true,
+        history_cached: true,
+      });
+      expect(env.outboxStore.size).toBe(2);
+    });
+
+    it('renders collapsible Table of contents outline and full local TTS + MediaSession + paragraph tap + auto-advance in static/offline.js without network calls', async () => {
+      const fetchSpy = vi.fn(async () => {
+        throw new Error('Unexpected network request while offline');
+      });
+      const localMap = new Map<string, string>();
+      const sessionMap = new Map<string, string>();
+      const makeStore = (map: Map<string, string>) => ({
+        get length() {
+          return map.size;
+        },
+        clear: () => map.clear(),
+        getItem: (k: string) => map.get(k) ?? null,
+        key: (i: number) => Array.from(map.keys())[i] ?? null,
+        removeItem: (k: string) => {
+          map.delete(k);
+        },
+        setItem: (k: string, v: string) => {
+          map.set(k, String(v));
+        },
+      });
+
+      const voices = [
+        {
+          voiceURI: 'voice.en.samantha',
+          name: 'Samantha',
+          lang: 'en-US',
+          localService: true,
+          default: true,
+        },
+        {
+          voiceURI: 'voice.fr.thomas',
+          name: 'Thomas',
+          lang: 'fr-FR',
+          localService: true,
+          default: false,
+        },
+      ];
+      const utterances: Array<{
+        text: string;
+        rate: number;
+        lang: string;
+        voice: unknown;
+        onend: (() => void) | null;
+        onerror: (() => void) | null;
+      }> = [];
+      let synthPaused = false;
+      const synth = {
+        get paused() {
+          return synthPaused;
+        },
+        getVoices: () => voices,
+        cancel: vi.fn(() => {
+          synthPaused = false;
+        }),
+        pause: vi.fn(() => {
+          synthPaused = true;
+        }),
+        resume: vi.fn(() => {
+          synthPaused = false;
+        }),
+        speak: vi.fn((u) => {
+          synthPaused = false;
+          utterances.push(u);
+        }),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      };
+      class MockUtterance {
+        text: string;
+        rate = 1;
+        lang = '';
+        voice: unknown = null;
+        onend: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        constructor(text = '') {
+          this.text = text;
+        }
+      }
+      const mediaActions = new Map<string, (() => void) | null>();
+      const mediaSession = {
+        metadata: null as unknown,
+        playbackState: 'none',
+        setActionHandler: (action: string, handler: (() => void) | null) => {
+          mediaActions.set(action, handler);
+        },
+      };
+      class MockMediaMetadata {
+        title: string;
+        artist: string;
+        album: string;
+        artwork: unknown[];
+        constructor(init: Record<string, unknown>) {
+          this.title = String(init.title ?? '');
+          this.artist = String(init.artist ?? '');
+          this.album = String(init.album ?? '');
+          this.artwork = Array.isArray(init.artwork) ? init.artwork : [];
+        }
+      }
+
+      sessionMap.set(
+        'feed-me-maybe:reader-queue',
+        JSON.stringify({ ids: ['off-1', 'off-2'] }),
+      );
+
+      const env = await bootOfflinePage({
+        pathname: '/articles/off-1',
+        onLine: false,
+        fetchImpl: fetchSpy as unknown as typeof fetch,
+        navigatorExtras: {
+          language: 'en-US',
+          mediaSession,
+        },
+        windowExtras: {
+          localStorage: makeStore(localMap),
+          sessionStorage: makeStore(sessionMap),
+          speechSynthesis: synth,
+          SpeechSynthesisUtterance: MockUtterance,
+          MediaMetadata: MockMediaMetadata,
+          history: { replaceState: vi.fn() },
+        },
+        articles: [
+          {
+            id: 'off-1',
+            title: 'Offline Architecture Guide',
+            author: 'Grace Hopper',
+            feed_title: 'Systems Weekly',
+            image_url: 'https://cdn.example.com/arch.png',
+            url: 'https://example.com/off-1',
+            offline_rank_score: 20,
+            content:
+              '<h1>Offline Architecture Guide</h1><h2>Storage Layer</h2><p id="p-first">IndexedDB stores cached articles locally.</p><h3>Outbox Queue</h3><p id="p-second">Mutations replay when connectivity returns.</p>',
+          },
+          {
+            id: 'off-2',
+            title: 'Second Offline Essay',
+            feed_title: 'Systems Weekly',
+            url: 'https://example.com/off-2',
+            offline_rank_score: 10,
+            content: '<p>Single paragraph without multiple headings.</p>',
+          },
+        ],
+      });
+
+      // 1. Table of contents outline (>= 2 non-duplicate headings)
+      const outlineNav = env.results.querySelector(
+        'nav[aria-label="Table of contents"]',
+      );
+      expect(outlineNav).not.toBeNull();
+      const outlineToggle = outlineNav!.querySelector(
+        '[data-offline-outline-toggle]',
+      ) as HTMLButtonElement;
+      const outlineList = outlineNav!.querySelector(
+        '#offline-reader-outline-list',
+      ) as HTMLElement;
+      expect(outlineToggle.textContent).toBe('Table of contents (2)');
+      expect(outlineList.hidden).toBe(true);
+      outlineToggle.click();
+      expect(outlineList.hidden).toBe(false);
+      expect(outlineToggle.getAttribute('aria-expanded')).toBe('true');
+
+      const secondHeadingLink = outlineList.querySelectorAll('a')[1]!;
+      expect(secondHeadingLink.textContent).toBe('Outbox Queue');
+      secondHeadingLink.dispatchEvent(
+        new env.LinkedomEvent('click', { bubbles: true, cancelable: true }),
+      );
+      expect(env.scrolledIds).toContain('user-content-outbox-queue');
+
+      // 2. Grouped Voice selector & local TTS controls
+      const voiceSelect = env.results.querySelector(
+        '[data-offline-speech-voice]',
+      ) as HTMLSelectElement;
+      expect(voiceSelect.querySelectorAll('optgroup').length).toBe(2);
+
+      const listenBtn = env.results.querySelector(
+        '[data-offline-speech-toggle]',
+      ) as HTMLButtonElement;
+      expect(listenBtn.textContent).toBe('Listen');
+      listenBtn.click();
+
+      expect(utterances.length).toBe(1);
+      expect(utterances[0]?.text).toBe('Offline Architecture Guide');
+      expect(env.heading.getAttribute('data-tts-active')).toBe('true');
+
+      // MediaSession metadata & handlers populated
+      expect(mediaSession.playbackState).toBe('playing');
+      expect(mediaSession.metadata).toMatchObject({
+        title: 'Offline Architecture Guide',
+        artist: 'Grace Hopper',
+        album: 'Systems Weekly',
+      });
+
+      // Increase speed & change voice while speaking -> immediately re-speaks current block
+      (
+        env.results.querySelector(
+          '[data-offline-speech-faster]',
+        ) as HTMLButtonElement
+      ).click();
+      expect(localMap.get('feed-me-maybe:speech-rate')).toBe('1.25');
+
+      for (const opt of Array.from(voiceSelect.querySelectorAll('option'))) {
+        opt.selected = opt.value === 'voice.fr.thomas';
+      }
+      voiceSelect.dispatchEvent(new env.LinkedomEvent('change'));
+      expect(localMap.get('feed-me-maybe:speech-voice')).toBe(
+        'voice.fr.thomas',
+      );
+      expect(utterances.at(-1)?.voice).toEqual(voices[1]);
+      expect(utterances.at(-1)?.rate).toBe(1.25);
+
+      // 3. Tap paragraph to jump speech immediately while keeping rate & voice
+      const pSecond = env.results.querySelectorAll(
+        '.article-body p',
+      )[1] as HTMLElement;
+      expect(pSecond).toBeDefined();
+      const clickEv = new env.LinkedomEvent('click', {
+        bubbles: true,
+        cancelable: true,
+      }) as Event & { button?: number };
+      clickEv.button = 0;
+      pSecond.dispatchEvent(clickEv);
+
+      expect(utterances.at(-1)?.text).toBe(
+        'Mutations replay when connectivity returns.',
+      );
+      expect(utterances.at(-1)?.rate).toBe(1.25);
+      expect(utterances.at(-1)?.voice).toEqual(voices[1]);
+      expect(pSecond.getAttribute('data-tts-active')).toBe('true');
+
+      // 4. Enable Auto-advance and finish final block -> transitions to off-2 at block 0 with zero network calls
+      (
+        env.results.querySelector(
+          '[data-offline-speech-auto-advance]',
+        ) as HTMLButtonElement
+      ).click();
+      expect(localMap.get('feed-me-maybe:speech-auto-advance')).toBe('true');
+
+      utterances.at(-1)?.onend?.();
+      await env.flush();
+
+      expect(env.heading.textContent).toBe('Second Offline Essay');
+      expect(utterances.at(-1)?.text).toBe('Second Offline Essay');
+      // Single-heading/no-heading article omits Table of contents
+      expect(
+        env.results.querySelector('nav[aria-label="Table of contents"]'),
+      ).toBeNull();
+
+      // 5. Stop cancels active utterance and clears MediaSession; zero fetch calls occurred
+      (
+        env.results.querySelector(
+          '[data-offline-speech-stop]',
+        ) as HTMLButtonElement
+      ).click();
+      expect(synth.cancel).toHaveBeenCalled();
+      expect(mediaSession.playbackState).toBe('none');
+      expect(mediaSession.metadata).toBeNull();
+      expect(fetchSpy).not.toHaveBeenCalled();
+    });
   });
 
   describe('post-login service worker registration and immutable chunk pruning', () => {
@@ -3030,7 +4263,17 @@ describe('offline PWA contract', () => {
       );
       expect(fnStart).toBeGreaterThan(-1);
       expect(fnEnd).toBeGreaterThan(fnStart);
-      const fnJs = stripTypeScriptTypes(swSource.slice(fnStart, fnEnd));
+      const flattenStart = swSource.indexOf('function flattenDevalueData(');
+      const flattenEnd = swSource.indexOf(
+        'function buildOfflineArticlePayload(',
+        flattenStart,
+      );
+      expect(flattenStart).toBeGreaterThan(-1);
+      expect(flattenEnd).toBeGreaterThan(flattenStart);
+      const fnJs = stripTypeScriptTypes(
+        swSource.slice(flattenStart, flattenEnd) +
+          swSource.slice(fnStart, fnEnd),
+      );
       const buildResponse = vm.runInNewContext(
         fnJs + '\nbuildOfflineSvelteKitDataResponse;',
         { URL, Response },
@@ -3124,6 +4367,209 @@ describe('offline PWA contract', () => {
         feedId: 'feed alpha',
         proxyAvailable: false,
       });
+
+      const digestRes = buildFallback(
+        new URL(
+          'http://localhost/digest/__data.json?category=Tech&x-sveltekit-invalidated=01',
+        ),
+        'user-42',
+      );
+      const digestJson = (await digestRes!.json()) as {
+        nodes: Array<{ data: unknown[] } | null>;
+      };
+      expect(digestJson.nodes[0]).toBeNull();
+      expect(unflatten(digestJson.nodes[1]!.data)).toEqual({
+        windowDays: 7,
+        category: 'Tech',
+        feedId: null,
+        offlineFallback: true,
+      });
+    });
+
+    it('applies saved global sort and unread defaults in static/offline.js when stream URL parameters are omitted and honors explicit overrides', async () => {
+      const offlineHtml = readFileSync(
+        resolve(root, 'static/offline.html'),
+        'utf8',
+      );
+      const offlineScript = readFileSync(
+        resolve(root, 'static/offline.js'),
+        'utf8',
+      );
+      const runOfflineView = async (
+        pathname: string,
+        search: string,
+        metaEntries: Array<{ key: string; value: string }>,
+      ) => {
+        const {
+          document,
+          Element,
+          HTMLElement,
+          HTMLAnchorElement,
+          HTMLInputElement,
+          Node,
+          DOMParser,
+        } = parseHTML(offlineHtml);
+        const results = document.getElementById('results')!;
+        const articles = [
+          {
+            key: 'admin\u0000older-ranked',
+            id: 'older-ranked',
+            scope: 'admin',
+            cacheVersion: 'v1',
+            title: 'Older High Ranked Story',
+            url: 'https://example.com/older',
+            feed_id: 'feed-1',
+            feed_title: 'Alpha',
+            feed_enabled: true,
+            published_at: 1000,
+            fetched_at: 1000,
+            updatedAt: 1000,
+            offline_rank_score: 99,
+            read: false,
+            hidden: false,
+          },
+          {
+            key: 'admin\u0000newer-unread',
+            id: 'newer-unread',
+            scope: 'admin',
+            cacheVersion: 'v1',
+            title: 'Newer Chronological Story',
+            url: 'https://example.com/newer',
+            feed_id: 'feed-1',
+            feed_title: 'Alpha',
+            feed_enabled: true,
+            published_at: 5000,
+            fetched_at: 5000,
+            updatedAt: 5000,
+            offline_rank_score: 10,
+            read: false,
+            hidden: false,
+          },
+          {
+            key: 'admin\u0000read-newest',
+            id: 'read-newest',
+            scope: 'admin',
+            cacheVersion: 'v1',
+            title: 'Read Latest Story',
+            url: 'https://example.com/read',
+            feed_id: 'feed-1',
+            feed_title: 'Alpha',
+            feed_enabled: true,
+            published_at: 9000,
+            fetched_at: 9000,
+            updatedAt: 9000,
+            offline_rank_score: 50,
+            read: true,
+            hidden: false,
+          },
+        ];
+
+        const fakeIndexedDB = {
+          open: () => {
+            const req: Record<string, unknown> = {
+              result: {
+                objectStoreNames: { contains: () => true },
+                transaction: () => {
+                  const tx: Record<string, unknown> = {
+                    objectStore: (name: string) => ({
+                      get: () => ({ result: { value: 'admin' } }),
+                      getAll: () => ({
+                        result:
+                          name === 'meta'
+                            ? metaEntries
+                            : name === 'articles'
+                              ? articles
+                              : [],
+                      }),
+                    }),
+                  };
+                  queueMicrotask(() => {
+                    if (typeof tx.oncomplete === 'function') tx.oncomplete();
+                  });
+                  return tx;
+                },
+              },
+            };
+            queueMicrotask(() => {
+              if (typeof req.onsuccess === 'function') req.onsuccess();
+            });
+            return req;
+          },
+        };
+
+        const fakeLocation = {
+          pathname,
+          search,
+          origin: 'http://localhost:4173',
+          reload: () => undefined,
+        };
+        const SafeURL = class extends URL {
+          constructor(input: string | URL, base?: string | URL) {
+            super(input, base ?? 'http://localhost:4173');
+          }
+        };
+        const runScript = new Function(
+          'window',
+          'document',
+          'location',
+          'navigator',
+          'indexedDB',
+          'Element',
+          'HTMLElement',
+          'HTMLAnchorElement',
+          'HTMLInputElement',
+          'Node',
+          'DOMParser',
+          'URL',
+          'URLSearchParams',
+          offlineScript,
+        );
+        runScript(
+          { location: fakeLocation, addEventListener: () => undefined },
+          document,
+          fakeLocation,
+          { onLine: false },
+          fakeIndexedDB,
+          Element,
+          HTMLElement,
+          HTMLAnchorElement,
+          HTMLInputElement,
+          Node,
+          DOMParser,
+          SafeURL,
+          URLSearchParams,
+        );
+        await new Promise((r) => setTimeout(r, 20));
+        return Array.from(
+          results.querySelectorAll('a[href^="/articles/"]'),
+        ).map((link) => link.textContent?.trim());
+      };
+
+      const savedMeta = [
+        { key: 'active-scope', value: 'admin' },
+        { key: 'default-article-sort:admin', value: 'newest' },
+        { key: 'default-feed-filter:admin', value: 'unread' },
+      ];
+
+      expect(await runOfflineView('/inbox', '', savedMeta)).toEqual([
+        'Newer Chronological Story',
+        'Older High Ranked Story',
+      ]);
+      expect(await runOfflineView('/feeds/feed-1', '', savedMeta)).toEqual([
+        'Newer Chronological Story',
+        'Older High Ranked Story',
+      ]);
+      expect(
+        await runOfflineView(
+          '/feeds/feed-1',
+          '?unread=0&sort=ranked',
+          savedMeta,
+        ),
+      ).toEqual([
+        'Older High Ranked Story',
+        'Read Latest Story',
+        'Newer Chronological Story',
+      ]);
     });
   });
 });

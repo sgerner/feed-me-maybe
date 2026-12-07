@@ -1,13 +1,29 @@
 <script lang="ts">
+  import { tick } from 'svelte';
   import { refreshAll } from '$app/navigation';
   import { fly } from 'svelte/transition';
+  import { fetchWithCsrf } from '#lib/client/csrf.ts';
+  import SpinnerButton from '#lib/components/SpinnerButton.svelte';
   import { retryFailedCrawls, syncFeed } from '#lib/feeds.ts';
+  import { isConfigSuspendedReason } from '#lib/redirect-banner.ts';
+  import { createFocusGuard, findElementById } from '#lib/utils/focus.ts';
   type RecentJob = {
     id?: string;
+    feed_id?: string | null;
+    feed_title?: string | null;
     status: string;
     created_at: number;
     articles_found?: number | null;
     articles_new?: number | null;
+    error_message?: string | null;
+  };
+
+  type RecentErrorContext = {
+    feed?: { id: string; title: string; linked?: boolean } | null;
+    article?: { id: string; title: string; linked?: boolean } | null;
+    webhook?: { id: string; name: string; linked?: boolean } | null;
+    badges?: string[];
+    diagnostics?: Array<{ key: string; value: string }>;
   };
 
   type RecentError = {
@@ -17,6 +33,7 @@
     path?: string | null;
     method?: string | null;
     details?: Record<string, unknown>;
+    context?: RecentErrorContext;
     created_at: number;
   };
 
@@ -83,6 +100,7 @@
         subqConfigured?: boolean;
         cooldownUntil?: number | null;
         oldestQueuedJobAt?: number | null;
+        retryableFailedCount?: number;
         errors?: Array<{
           id: string;
           title: string;
@@ -99,6 +117,8 @@
           max_attempts: number;
           scheduled_at: number | null;
           error_message: string | null;
+          article_id?: string | null;
+          article_title?: string | null;
         }>;
       };
       feedCount?: number;
@@ -123,6 +143,12 @@
         poll_suspended_reason: string;
         last_http_status?: number | null;
         redirected_from_url?: string | null;
+        redirect_target_url?: string | null;
+        colliding_feed?: {
+          id: string;
+          title: string;
+          url: string;
+        } | null;
       }>;
       unreadableCredentialFeeds?: Array<{
         id: string;
@@ -140,8 +166,19 @@
   function suspensionBadgeLabel(reason: string): string {
     if (reason === 'gone_410') return 'Retired (410)';
     if (reason === 'auth_redirect') return 'Reauth needed';
+    if (reason === 'duplicate_redirect') return 'Duplicate redirect';
     if (reason === 'credentials_unreadable') return 'Credentials unreadable';
     return 'Auto-paused';
+  }
+
+  function suspendedSettingsActionLabel(reason: string): string {
+    if (reason === 'auth_redirect' || reason === 'duplicate_redirect') {
+      return 'Review redirect';
+    }
+    if (reason === 'credentials_unreadable') {
+      return 'Update credentials';
+    }
+    return 'Open settings';
   }
 
   function formatQueuedAgo(timestamp: number): string {
@@ -177,8 +214,82 @@
 
   let refreshing = $state<string | null>(null);
   let retryingCrawls = $state(false);
-  async function retryFeed(id: string) {
+  let retryingJev = $state(false);
+  let jevRetryMessage = $state('');
+  let jevRetryFailed = $state(false);
+
+  const retryableJevCount = $derived(
+    pageData.jev?.retryableFailedCount ??
+      ((pageData.jev?.jobs ?? []).find((group) => group.status === 'failed')
+        ?.count ?? 0) + (pageData.jev?.errors?.length ?? 0),
+  );
+
+  function formatDiagnosticScalar(value: unknown): string {
+    if (value === null || value === undefined) return 'none';
+    if (typeof value === 'string') return value;
+    if (typeof value === 'number' || typeof value === 'boolean') {
+      return String(value);
+    }
+    if (Array.isArray(value)) {
+      return value.map((item) => formatDiagnosticScalar(item)).join(', ');
+    }
+    if (typeof value === 'object') {
+      return Object.entries(value as Record<string, unknown>)
+        .map(([k, v]) => `${k}: ${formatDiagnosticScalar(v)}`)
+        .join(', ');
+    }
+    return String(value);
+  }
+
+  function resolveErrorDiagnostics(
+    errorRow: RecentError,
+  ): Array<{ key: string; value: string }> {
+    if (errorRow.context?.diagnostics) {
+      return errorRow.context.diagnostics;
+    }
+    const details = errorRow.details ?? {};
+    return Object.entries(details).map(([key, value]) => ({
+      key,
+      value: formatDiagnosticScalar(value),
+    }));
+  }
+
+  function resolveErrorBadges(errorRow: RecentError): string[] {
+    if (errorRow.context?.badges) {
+      return errorRow.context.badges;
+    }
+    const d = errorRow.details ?? {};
+    const badges: string[] = [];
+    const status =
+      typeof d.httpStatus === 'number'
+        ? d.httpStatus
+        : typeof d.status === 'number'
+          ? d.status
+          : null;
+    if (status !== null) badges.push(`HTTP ${status}`);
+    if (typeof d.jobType === 'string' && d.jobType) badges.push(d.jobType);
+    const attempts =
+      typeof d.attempts === 'number'
+        ? d.attempts
+        : typeof d.attempt === 'number'
+          ? d.attempt
+          : null;
+    if (attempts !== null) {
+      badges.push(`${attempts} ${attempts === 1 ? 'attempt' : 'attempts'}`);
+    }
+    if (
+      typeof d.errorName === 'string' &&
+      d.errorName &&
+      d.errorName !== 'Error'
+    ) {
+      badges.push(d.errorName);
+    }
+    return badges;
+  }
+
+  async function retryFeed(id: string, trigger?: HTMLElement | null) {
     if (refreshing) return;
+    const focusGuard = createFocusGuard(trigger);
     refreshing = id;
     try {
       const result = await syncFeed(id);
@@ -189,13 +300,21 @@
           // Preserve feed sync toast even if background reload fails.
         }
       }
+    } catch {
+      // Ensure unexpected sync rejections do not prevent focus restoration.
     } finally {
       refreshing = null;
+      await tick();
+      focusGuard.retain([
+        () => findElementById(`status-feed-link-${id}`),
+        () => findElementById('main-content'),
+      ]);
     }
   }
 
-  async function handleRetryFailedCrawls() {
-    if (retryingCrawls) return;
+  async function handleRetryFailedCrawls(trigger?: HTMLElement | null) {
+    if (retryingCrawls || !pageData.crawl?.retryableFailedCount) return;
+    const focusGuard = createFocusGuard(trigger);
     retryingCrawls = true;
     try {
       const queued = await retryFailedCrawls();
@@ -206,8 +325,59 @@
           // Preserve retry toast even if background reload fails.
         }
       }
+    } catch {
+      // Ensure unexpected crawl retry rejections do not prevent focus restoration.
     } finally {
       retryingCrawls = false;
+      await tick();
+      focusGuard.retain(() => findElementById('main-content'));
+    }
+  }
+
+  async function handleRetryFailedJevJobs(trigger?: HTMLElement | null) {
+    if (retryingJev) return;
+    const focusGuard = createFocusGuard(trigger);
+    retryingJev = true;
+    jevRetryMessage = '';
+    jevRetryFailed = false;
+    try {
+      const response = await fetchWithCsrf('/api/feeds/jev-retry', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      const payload = (await response.json().catch(() => null)) as {
+        queuedCount?: number;
+        retried?: number;
+        error?: string;
+      } | null;
+      if (!response.ok) {
+        throw new Error(
+          typeof payload?.error === 'string' && payload.error
+            ? payload.error
+            : 'Could not retry failed ranking jobs.',
+        );
+      }
+      const queuedCount = Number(payload?.queuedCount ?? payload?.retried ?? 0);
+      jevRetryMessage =
+        queuedCount > 0
+          ? `Queued ${queuedCount} ranking ${queuedCount === 1 ? 'job' : 'jobs'} for retry.`
+          : 'No eligible failed ranking jobs to retry.';
+      try {
+        await refreshAll();
+      } catch {
+        // Keep inline retry confirmation if background reload fails.
+      }
+    } catch (error) {
+      jevRetryFailed = true;
+      jevRetryMessage =
+        error instanceof Error && error.message
+          ? error.message
+          : 'Could not retry failed ranking jobs.';
+    } finally {
+      retryingJev = false;
+      await tick();
+      focusGuard.retain(() => findElementById('main-content'));
     }
   }
 </script>
@@ -310,7 +480,7 @@
           </div>
           <a
             class="btn preset-tonal px-3 py-1.5 text-xs no-underline"
-            href="/feeds/{feed.id}"
+            href="/feeds/{feed.id}?settings=1"
           >
             Open settings
           </a>
@@ -327,7 +497,11 @@
       {@const displayErrorCount = Math.max(1, Number(feed.error_count || 0))}
       <li class="flex items-center justify-between gap-3 py-3 text-sm">
         <div class="min-w-0 break-words">
-          <a class="underline" href="/feeds/{feed.id}">
+          <a
+            id="status-feed-link-{feed.id}"
+            class="underline"
+            href="/feeds/{feed.id}"
+          >
             {feed.title || 'Untitled feed'}
           </a>
           <p class="text-error-300">
@@ -336,15 +510,15 @@
               : 'attempts'}{feed.last_error ? ` · ${feed.last_error}` : ''}
           </p>
         </div>
-        <button
-          type="button"
-          class="btn preset-filled-surface-200-800"
+        <SpinnerButton
+          baseClass="btn preset-filled-surface-200-800"
           aria-label="Retry {feed.title || 'Untitled feed'}"
-          disabled={refreshing !== null}
-          onclick={() => retryFeed(feed.id)}
-        >
-          {refreshing === feed.id ? 'Queuing…' : 'Retry'}
-        </button>
+          busy={refreshing === feed.id}
+          ariaDisabled={refreshing !== null}
+          label="Retry"
+          busyLabel="Queuing…"
+          onclick={(event) => void retryFeed(feed.id, event.currentTarget)}
+        />
       </li>
     {/each}
   </ul>
@@ -354,10 +528,16 @@
   <h3 class="mb-3 mt-8 text-sm font-semibold">Suspended feeds</h3>
   <ul class="glass-card divide-y divide-white/10 px-3">
     {#each pageData.suspendedFeeds as feed (feed.id)}
-      <li class="flex items-center justify-between gap-3 py-3 text-sm">
+      <li
+        class="flex flex-wrap items-center justify-between gap-3 py-3 text-sm"
+      >
         <div class="min-w-0 break-words">
           <div class="flex flex-wrap items-center gap-2">
-            <a class="underline" href="/feeds/{feed.id}">
+            <a
+              id="status-feed-link-{feed.id}"
+              class="underline"
+              href="/feeds/{feed.id}"
+            >
               {feed.title || 'Untitled feed'}
             </a>
             <span
@@ -372,16 +552,52 @@
           <p class="mt-0.5 text-xs text-surface-300">
             {suspensionSummary(feed)}
           </p>
+          {#if feed.colliding_feed}
+            <p class="mt-1 text-xs text-warning-200">
+              Matches existing subscription:
+              <a
+                class="font-medium underline"
+                href="/feeds/{feed.colliding_feed.id}"
+              >
+                {feed.colliding_feed.title}
+              </a>
+            </p>
+          {/if}
         </div>
-        <button
-          type="button"
-          class="btn preset-filled-surface-200-800"
-          aria-label="Retry {feed.title || 'Untitled feed'}"
-          disabled={refreshing !== null}
-          onclick={() => retryFeed(feed.id)}
-        >
-          {refreshing === feed.id ? 'Queuing…' : 'Retry'}
-        </button>
+        <div class="flex shrink-0 flex-wrap items-center gap-2">
+          {#if feed.colliding_feed}
+            <a
+              class="btn preset-tonal px-3 py-1.5 text-xs no-underline"
+              href="/feeds/{feed.colliding_feed.id}"
+            >
+              Open duplicate feed
+            </a>
+          {/if}
+          {#if isConfigSuspendedReason(feed.poll_suspended_reason)}
+            <a
+              class="btn preset-tonal px-3 py-1.5 text-xs no-underline"
+              href="/feeds/{feed.id}?settings=1"
+            >
+              {suspendedSettingsActionLabel(feed.poll_suspended_reason)}
+            </a>
+          {:else}
+            <a
+              class="btn preset-tonal px-3 py-1.5 text-xs no-underline"
+              href="/feeds/{feed.id}?settings=1"
+            >
+              Open settings
+            </a>
+            <SpinnerButton
+              baseClass="btn preset-filled-surface-200-800"
+              aria-label="Retry {feed.title || 'Untitled feed'}"
+              busy={refreshing === feed.id}
+              ariaDisabled={refreshing !== null}
+              label="Retry"
+              busyLabel="Queuing…"
+              onclick={(event) => void retryFeed(feed.id, event.currentTarget)}
+            />
+          {/if}
+        </div>
       </li>
     {/each}
   </ul>
@@ -397,19 +613,16 @@
         <span class="mr-3">{pageData.crawl.counts.completed} completed</span>
         <span>{pageData.crawl.counts.failed} failed</span>
       </p>
-      <button
-        type="button"
-        class="btn preset-filled-surface-200-800 px-3 py-1.5 text-xs"
-        disabled={retryingCrawls || pageData.crawl.retryableFailedCount === 0}
-        aria-busy={retryingCrawls}
-        onclick={handleRetryFailedCrawls}
-      >
-        {retryingCrawls
-          ? 'Queuing crawl retries…'
-          : pageData.crawl.retryableFailedCount > 0
-            ? `Retry failed crawls (${pageData.crawl.retryableFailedCount})`
-            : 'Retry failed crawls'}
-      </button>
+      <SpinnerButton
+        baseClass="btn preset-filled-surface-200-800 px-3 py-1.5 text-xs"
+        busy={retryingCrawls}
+        ariaDisabled={pageData.crawl.retryableFailedCount === 0}
+        label={pageData.crawl.retryableFailedCount > 0
+          ? `Retry failed crawls (${pageData.crawl.retryableFailedCount})`
+          : 'Retry failed crawls'}
+        busyLabel="Queuing crawl retries…"
+        onclick={(event) => void handleRetryFailedCrawls(event.currentTarget)}
+      />
     </div>
     <p style="color: var(--color-surface-300);">
       Publisher full-text crawls run separately from feed polling so extraction
@@ -611,11 +824,37 @@
         {/if}
       </p>
     {/if}
-    <p>
-      {#each pageData.jev.jobs as group (group.status)}
-        <span class="mr-3">{group.count} {group.status}</span>
-      {/each}
-    </p>
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      <p>
+        {#if pageData.jev.jobs.length > 0}
+          {#each pageData.jev.jobs as group (group.status)}
+            <span class="mr-3">{group.count} {group.status}</span>
+          {/each}
+        {:else}
+          <span class="text-surface-300">No queued ranking jobs</span>
+        {/if}
+      </p>
+      <SpinnerButton
+        id="retry-failed-jev-jobs"
+        baseClass="btn preset-filled-surface-200-800 px-3 py-1.5 text-xs"
+        busy={retryingJev}
+        ariaDisabled={retryableJevCount === 0}
+        label={retryableJevCount > 0
+          ? `Retry failed ranking jobs (${retryableJevCount})`
+          : 'Retry failed ranking jobs'}
+        busyLabel="Queuing ranking retries…"
+        onclick={(event) => void handleRetryFailedJevJobs(event.currentTarget)}
+      />
+    </div>
+    {#if jevRetryMessage}
+      <p
+        class={jevRetryFailed ? 'text-error-300' : 'text-success-300'}
+        role={jevRetryFailed ? 'alert' : 'status'}
+        aria-live="polite"
+      >
+        {jevRetryMessage}
+      </p>
+    {/if}
     <p>
       Missing scores are backfilled gradually. Failed jobs stop after their
       retry budget is exhausted.
@@ -623,10 +862,18 @@
     {#each pageData.jev.recentJobs as job (job.id)}
       <div class="border-t border-white/10 pt-2">
         <p>
+          {#if job.article_id}
+            <a class="underline" href="/articles/{job.article_id}">
+              {job.article_title || 'Untitled article'}
+            </a>
+            ·
+          {/if}
           {job.status} · attempt {job.attempts}/{job.max_attempts}{#if job.status === 'queued' && job.scheduled_at}
             · scheduled {new Date(job.scheduled_at).toLocaleString()}{/if}
         </p>
-        {#if job.error_message}<p>{job.error_message}</p>{/if}
+        {#if job.error_message}<p class="text-error-300">
+            {job.error_message}
+          </p>{/if}
       </div>
     {/each}
     {#if pageData.jev.errors?.length}
@@ -668,72 +915,87 @@
   <div class="space-y-2">
     {#each pageData.recentJobs ?? [] as job, i (job.id)}
       <div
-        class="glass-card flex items-center gap-3 p-3 text-xs"
+        class="glass-card flex flex-col gap-1.5 p-3 text-xs"
         in:fly={{ y: 8, duration: 250, delay: Math.min(i * 40, 300) }}
       >
-        <span
-          class="inline-flex items-center gap-1 px-2 py-0.5 font-medium"
-          style={job.status === 'success'
-            ? 'background: color-mix(in oklch, var(--color-success-500) 12%, transparent); color: var(--color-success-300); border-radius: 2px;'
-            : job.status === 'canceled'
-              ? 'background: color-mix(in oklch, var(--color-surface-200) 12%, transparent); color: var(--color-surface-300); border-radius: 2px;'
-              : 'background: color-mix(in oklch, var(--color-warning-500) 12%, transparent); color: var(--color-warning-300); border-radius: 2px;'}
-        >
-          {#if job.status === 'success'}
-            <svg
-              xmlns="http://www.w3.org/2000/svg"
-              width="10"
-              height="10"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="3"
+        <div class="flex flex-wrap items-center gap-3">
+          <span
+            class="inline-flex items-center gap-1 px-2 py-0.5 font-medium"
+            style={job.status === 'success'
+              ? 'background: color-mix(in oklch, var(--color-success-500) 12%, transparent); color: var(--color-success-300); border-radius: 2px;'
+              : job.status === 'canceled'
+                ? 'background: color-mix(in oklch, var(--color-surface-200) 12%, transparent); color: var(--color-surface-300); border-radius: 2px;'
+                : 'background: color-mix(in oklch, var(--color-warning-500) 12%, transparent); color: var(--color-warning-300); border-radius: 2px;'}
+          >
+            {#if job.status === 'success'}
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                width="10"
+                height="10"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="3"
+              >
+                <path d="M20 6 9 17l-5-5" />
+              </svg>
+            {:else if job.status === 'canceled'}
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                width="10"
+                height="10"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="3"
+              >
+                <circle cx="12" cy="12" r="10" /><line
+                  x1="8"
+                  y1="12"
+                  x2="16"
+                  y2="12"
+                />
+              </svg>
+            {:else}
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                width="10"
+                height="10"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="3"
+              >
+                <circle cx="12" cy="12" r="10" /><line
+                  x1="12"
+                  y1="8"
+                  x2="12"
+                  y2="12"
+                /><line x1="12" y1="16" x2="12.01" y2="16" />
+              </svg>
+            {/if}
+            {job.status}
+          </span>
+          {#if job.feed_id}
+            <a
+              class="font-medium underline text-surface-100"
+              href="/feeds/{job.feed_id}"
             >
-              <path d="M20 6 9 17l-5-5" />
-            </svg>
-          {:else if job.status === 'canceled'}
-            <svg
-              xmlns="http://www.w3.org/2000/svg"
-              width="10"
-              height="10"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="3"
-            >
-              <circle cx="12" cy="12" r="10" /><line
-                x1="8"
-                y1="12"
-                x2="16"
-                y2="12"
-              />
-            </svg>
-          {:else}
-            <svg
-              xmlns="http://www.w3.org/2000/svg"
-              width="10"
-              height="10"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="3"
-            >
-              <circle cx="12" cy="12" r="10" /><line
-                x1="12"
-                y1="8"
-                x2="12"
-                y2="12"
-              /><line x1="12" y1="16" x2="12.01" y2="16" />
-            </svg>
+              {job.feed_title || 'Untitled feed'}
+            </a>
+          {:else if job.feed_title}
+            <span class="font-medium text-surface-100">{job.feed_title}</span>
           {/if}
-          {job.status}
-        </span>
-        <span style="color: var(--color-surface-100);">
-          {new Date(job.created_at).toLocaleString()}
-        </span>
-        <span style="color: var(--color-surface-300);">
-          {job.articles_found || 0} found, {job.articles_new || 0} new
-        </span>
+          <span style="color: var(--color-surface-100);">
+            {new Date(job.created_at).toLocaleString()}
+          </span>
+          <span style="color: var(--color-surface-300);">
+            {job.articles_found || 0} found, {job.articles_new || 0} new
+          </span>
+        </div>
+        {#if job.error_message}
+          <p class="text-error-300">{job.error_message}</p>
+        {/if}
       </div>
     {/each}
   </div>
@@ -760,7 +1022,38 @@
     Recent Errors
   </h3>
   <div class="space-y-2">
-    {#each pageData.recentErrors ?? [] as errorRow, i (errorRow.id)}
+    {#each pageData.recentErrors ?? [] as errorRow, i (errorRow.id ?? `${errorRow.created_at}-${errorRow.source}-${i}`)}
+      {@const badges = resolveErrorBadges(errorRow)}
+      {@const diagnostics = resolveErrorDiagnostics(errorRow)}
+      {@const feedRef =
+        errorRow.context?.feed ??
+        (typeof errorRow.details?.feedId === 'string' && errorRow.details.feedId
+          ? {
+              id: errorRow.details.feedId,
+              title: errorRow.details.feedId,
+              linked: true,
+            }
+          : null)}
+      {@const articleRef =
+        errorRow.context?.article ??
+        (typeof errorRow.details?.articleId === 'string' &&
+        errorRow.details.articleId
+          ? {
+              id: errorRow.details.articleId,
+              title: errorRow.details.articleId,
+              linked: true,
+            }
+          : null)}
+      {@const webhookRef =
+        errorRow.context?.webhook ??
+        (typeof errorRow.details?.webhookId === 'string' &&
+        errorRow.details.webhookId
+          ? {
+              id: errorRow.details.webhookId,
+              name: errorRow.details.webhookId,
+              linked: true,
+            }
+          : null)}
       <div
         class="glass-card flex flex-col gap-2 p-3 text-xs"
         in:fly={{ y: 8, duration: 250, delay: Math.min(i * 40, 300) }}
@@ -772,6 +1065,13 @@
           >
             {errorRow.source}
           </span>
+          {#each badges as badge, badgeIndex (`${badge}-${badgeIndex}`)}
+            <span
+              class="inline-flex items-center rounded bg-surface-200/10 px-2 py-0.5 text-[11px] font-medium text-surface-200"
+            >
+              {badge}
+            </span>
+          {/each}
           <span style="color: var(--color-surface-100);">
             {new Date(errorRow.created_at).toLocaleString()}
           </span>
@@ -791,14 +1091,80 @@
         >
           {errorRow.message}
         </div>
-        {#if errorRow.details && Object.keys(errorRow.details).length > 0}
-          <pre
-            class="overflow-x-auto rounded-sm p-2 text-[11px]"
-            style="background: color-mix(in oklch, var(--color-surface-800) 30%, transparent); color: var(--color-surface-300);">{JSON.stringify(
-              errorRow.details,
-              null,
-              2,
-            )}</pre>
+        {#if feedRef || articleRef || webhookRef}
+          <div
+            class="flex flex-wrap items-center gap-3 text-[11px] text-surface-300"
+          >
+            {#if feedRef}
+              <span>
+                Feed:
+                {#if feedRef.linked !== false}
+                  <a
+                    class="underline text-surface-100"
+                    href="/feeds/{feedRef.id}"
+                  >
+                    {feedRef.title}
+                  </a>
+                {:else}
+                  <span class="text-surface-200">{feedRef.title}</span>
+                {/if}
+              </span>
+            {/if}
+            {#if articleRef}
+              <span>
+                Article:
+                {#if articleRef.linked !== false}
+                  <a
+                    class="underline text-surface-100"
+                    href="/articles/{articleRef.id}"
+                  >
+                    {articleRef.title}
+                  </a>
+                {:else}
+                  <span class="text-surface-200">{articleRef.title}</span>
+                {/if}
+              </span>
+            {/if}
+            {#if webhookRef}
+              <span>
+                Webhook:
+                <a class="underline text-surface-100" href="/settings/webhooks">
+                  {webhookRef.name}
+                </a>
+              </span>
+            {/if}
+          </div>
+        {/if}
+        {#if diagnostics.length > 0}
+          <details class="group mt-0.5">
+            <summary
+              class="inline-flex cursor-pointer list-none items-center gap-1 text-[11px] text-surface-300 hover:text-surface-100"
+            >
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                width="12"
+                height="12"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                class="shrink-0 transition-transform duration-200 group-open:rotate-90"
+                aria-hidden="true"
+              >
+                <path d="m9 18 6-6-6-6" />
+              </svg>
+              Diagnostic details
+            </summary>
+            <dl
+              class="mt-1.5 grid grid-cols-1 gap-1 rounded-sm p-2 text-[11px] sm:grid-cols-[auto_1fr] sm:gap-x-3"
+              style="background: color-mix(in oklch, var(--color-surface-800) 30%, transparent);"
+            >
+              {#each diagnostics as entry (entry.key)}
+                <dt class="font-medium text-surface-300">{entry.key}</dt>
+                <dd class="break-all text-surface-200">{entry.value}</dd>
+              {/each}
+            </dl>
+          </details>
         {/if}
       </div>
     {/each}

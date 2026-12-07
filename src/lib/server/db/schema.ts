@@ -16,6 +16,24 @@ export const sessions = sqliteTable('sessions', {
   expiresAt: integer('expires_at', { mode: 'timestamp' }).notNull(),
 });
 
+export const readTokens = sqliteTable(
+  'read_tokens',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id').notNull().default('admin'),
+    name: text('name').notNull(),
+    tokenPrefix: text('token_prefix').notNull(),
+    tokenHash: text('token_hash').notNull(),
+    scope: text('scope').notNull().default('feeds'),
+    lastUsedAt: integer('last_used_at', { mode: 'timestamp' }),
+    createdAt: integer('created_at', { mode: 'timestamp' }).notNull(),
+  },
+  (table) => [
+    uniqueIndex('idx_read_tokens_hash').on(table.tokenHash),
+    index('idx_read_tokens_created').on(sql`${table.createdAt} DESC`),
+  ],
+);
+
 export const schemaMigrations = sqliteTable('schema_migrations', {
   version: integer('version').primaryKey(),
   name: text('name').notNull(),
@@ -125,6 +143,13 @@ export const articles = sqliteTable(
     const readOrderExpr = sql`CASE WHEN ${table.readAt} IS NOT NULL THEN ${table.readAt} WHEN ${table.updatedAt} IS NOT NULL THEN ${table.updatedAt} ELSE ${table.fetchedAt} END DESC`;
     const recoveryOrderExpr = sql`CASE WHEN ${table.hiddenAt} IS NOT NULL THEN ${table.hiddenAt} WHEN ${table.rejectedAt} IS NOT NULL THEN ${table.rejectedAt} ELSE ${table.fetchedAt} END DESC`;
     const effectivePublicationExpr = sql`CASE WHEN ${table.publishedAt} IS NOT NULL THEN ${table.publishedAt} ELSE ${table.fetchedAt} END`;
+    const savedWatermarkTs = sql`(CASE WHEN ${table.savedAt} IS NOT NULL THEN ${table.savedAt} ELSE 0 END)`;
+    const savedFallbackWatermarkTs = sql`(CASE WHEN ${table.saved} = 1 THEN CASE WHEN ${table.updatedAt} IS NOT NULL THEN ${table.updatedAt} WHEN ${table.createdAt} IS NOT NULL THEN ${table.createdAt} WHEN ${table.fetchedAt} IS NOT NULL THEN ${table.fetchedAt} ELSE 0 END ELSE 0 END)`;
+    const rejectedWatermarkTs = sql`(CASE WHEN ${table.rejectedAt} IS NOT NULL THEN ${table.rejectedAt} ELSE 0 END)`;
+    const unclearedReadWatermarkTs = sql`(CASE WHEN ${table.clearedAt} IS NULL AND ${table.readAt} IS NOT NULL THEN ${table.readAt} ELSE 0 END)`;
+    const maxSavedWatermarkPair = sql`(CASE WHEN ${savedWatermarkTs} >= ${savedFallbackWatermarkTs} THEN ${savedWatermarkTs} ELSE ${savedFallbackWatermarkTs} END)`;
+    const maxReadRejectWatermarkPair = sql`(CASE WHEN ${rejectedWatermarkTs} >= ${unclearedReadWatermarkTs} THEN ${rejectedWatermarkTs} ELSE ${unclearedReadWatermarkTs} END)`;
+    const stateWatermarkExpr = sql`CASE WHEN ${maxSavedWatermarkPair} >= ${maxReadRejectWatermarkPair} THEN ${maxSavedWatermarkPair} ELSE ${maxReadRejectWatermarkPair} END DESC`;
     return [
       index('idx_articles_feed_id').on(table.feedId),
       index('idx_articles_published_at').on(sql`${table.publishedAt} DESC`),
@@ -195,8 +220,41 @@ export const articles = sqliteTable(
         .where(
           sql`${table.clearedAt} IS NULL AND (${table.hidden} = 1 OR ${table.rejected} = 1 OR ${table.thumbsDown} = 1)`,
         ),
+      index('idx_articles_state_watermark')
+        .on(stateWatermarkExpr)
+        .where(
+          sql`${table.saved} = 1 OR ${table.savedAt} IS NOT NULL OR ${table.rejectedAt} IS NOT NULL OR (${table.clearedAt} IS NULL AND ${table.readAt} IS NOT NULL)`,
+        ),
     ];
   },
+);
+
+// ── Article Score History ──
+export const articleScoreHistory = sqliteTable(
+  'article_score_history',
+  {
+    id: integer('id').primaryKey({ autoIncrement: true }),
+    articleId: text('article_id')
+      .notNull()
+      .references(() => articles.id, { onDelete: 'cascade' }),
+    beforeScore: real('before_score').notNull(),
+    afterScore: real('after_score').notNull(),
+    baseWatermark: integer('base_watermark').notNull().default(0),
+    reason: text('reason').notNull().default(''),
+    triggerArticleId: text('trigger_article_id'),
+    createdAt: integer('created_at', { mode: 'timestamp' }).notNull(),
+  },
+  (table) => [
+    index('idx_article_score_history_lookup').on(
+      table.articleId,
+      table.id,
+      table.beforeScore,
+    ),
+    index('idx_article_score_history_trigger_open')
+      .on(table.triggerArticleId, table.id)
+      .where(sql`${table.triggerArticleId} IS NOT NULL`),
+    index('idx_article_score_history_created_at').on(table.createdAt),
+  ],
 );
 
 // ── Article AI Metadata ──
@@ -258,6 +316,9 @@ export const articleStateHistory = sqliteTable(
     uniqueIndex('idx_article_state_history_idempotency').on(
       table.idempotencyKey,
       table.articleId,
+    ),
+    index('idx_article_state_history_watermark').on(
+      sql`CASE WHEN (CASE WHEN ${table.undoneAt} IS NOT NULL THEN ${table.undoneAt} ELSE 0 END) > (CASE WHEN ${table.createdAt} IS NOT NULL THEN ${table.createdAt} ELSE 0 END) THEN (CASE WHEN ${table.undoneAt} IS NOT NULL THEN ${table.undoneAt} ELSE 0 END) ELSE (CASE WHEN ${table.createdAt} IS NOT NULL THEN ${table.createdAt} ELSE 0 END) END DESC`,
     ),
   ],
 );
@@ -336,6 +397,8 @@ export const jobs = sqliteTable(
   (table) => {
     const jobArticleIdExpr = sql`CASE WHEN json_valid(${table.payload}) = 1 THEN ${table.payload} ->> '$.articleId' END`;
     const jobFeedIdExpr = sql`CASE WHEN json_valid(${table.payload}) = 1 THEN ${table.payload} ->> '$.feedId' END`;
+    const jobDeliveryIdExpr = sql`CASE WHEN json_valid(${table.payload}) = 1 THEN ${table.payload} ->> '$.deliveryId' END`;
+    const jobWebhookIdExpr = sql`CASE WHEN json_valid(${table.payload}) = 1 THEN ${table.payload} ->> '$.webhookId' END`;
     return [
       index('idx_jobs_status').on(table.status, table.scheduledAt),
       index('idx_jobs_jev_article_id')
@@ -354,6 +417,12 @@ export const jobs = sqliteTable(
         .where(sql`${table.status} IN ('queued', 'processing')`),
       index('idx_jobs_active_feed_lookup')
         .on(table.type, jobFeedIdExpr, table.status, table.createdAt)
+        .where(sql`${table.status} IN ('queued', 'processing')`),
+      index('idx_jobs_active_delivery_lookup')
+        .on(table.type, jobDeliveryIdExpr, table.status, table.createdAt)
+        .where(sql`${table.status} IN ('queued', 'processing')`),
+      index('idx_jobs_active_webhook_lookup')
+        .on(table.type, jobWebhookIdExpr, table.status, table.createdAt)
         .where(sql`${table.status} IN ('queued', 'processing')`),
       index('idx_jobs_queue_claim')
         .on(table.status, table.scheduledAt, table.createdAt)
@@ -397,7 +466,8 @@ export const userInteractions = sqliteTable(
   (table) => {
     const visibilityTypePredicate = sql`(${table.interactionType} = 'hide' OR ${table.interactionType} = 'unhide' OR ${table.interactionType} = 'restore' OR ${table.interactionType} = 'unreject' OR ${table.interactionType} = 'boost')`;
     const activeUndonePredicate = sql`CASE WHEN json_valid(${table.metadata}) = 1 AND (${table.metadata} ->> '$.undone_at') IS NOT NULL THEN (${table.metadata} ->> '$.undone_at') ELSE 0 END = 0`;
-    const manualHidePredicate = sql`(${table.interactionType} != 'hide' OR CASE WHEN json_valid(${table.metadata}) = 1 AND (${table.metadata} ->> '$.auto') IS NOT NULL THEN (${table.metadata} ->> '$.auto') ELSE 0 END = 0)`;
+    const manualInteractionPredicate = sql`CASE WHEN json_valid(${table.metadata}) = 1 AND (${table.metadata} ->> '$.auto') IS NOT NULL THEN (${table.metadata} ->> '$.auto') ELSE 0 END = 0`;
+    const manualHidePredicate = sql`(${table.interactionType} != 'hide' OR ${manualInteractionPredicate})`;
     return [
       index('idx_interactions_article').on(table.articleId),
       index('idx_user_interactions_type_article').on(
@@ -412,6 +482,9 @@ export const userInteractions = sqliteTable(
         .where(
           sql`${visibilityTypePredicate} AND ${manualHidePredicate} AND ${activeUndonePredicate}`,
         ),
+      index('idx_user_interactions_manual_watermark')
+        .on(sql`${table.timestamp} DESC`)
+        .where(manualInteractionPredicate),
     ];
   },
 );
@@ -523,6 +596,16 @@ export const webhookDeliveries = sqliteTable(
       table.webhookId,
       sql`${table.createdAt} DESC`,
     ),
+    index('idx_webhook_deliveries_webhook_activity').on(
+      table.webhookId,
+      sql`${table.updatedAt} DESC`,
+      sql`${table.createdAt} DESC`,
+    ),
+    index('idx_webhook_deliveries_webhook_status_updated').on(
+      table.webhookId,
+      table.status,
+      sql`${table.updatedAt} DESC`,
+    ),
     index('idx_webhook_deliveries_completed').on(table.completedAt),
   ],
 );
@@ -539,5 +622,11 @@ export const appErrorLogs = sqliteTable(
     stack: text('stack').default(''),
     createdAt: integer('created_at', { mode: 'timestamp' }).notNull(),
   },
-  (table) => [index('idx_app_error_logs_created').on(table.createdAt)],
+  (table) => [
+    index('idx_app_error_logs_created').on(table.createdAt),
+    index('idx_app_error_logs_source_created').on(
+      table.source,
+      sql`${table.createdAt} DESC`,
+    ),
+  ],
 );

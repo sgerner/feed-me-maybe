@@ -8,7 +8,7 @@ This repository runs two required GitHub Actions jobs in [`.github/workflows/ci.
 
 ## Runtime Isolation Boundaries
 
-TypeScript type checking (`npm run check`) and ESLint (`npm run lint`) isolate globals (`no-restricted-globals`) and module imports (`no-restricted-imports`) across five execution environments. Keep imports and global usage within each runtime's boundary:
+TypeScript type checking (`npm run check`, including scoped repository `.d.ts` declaration checks and two-way Cloudflare Worker export parity in `scripts/check-declarations.ts`) and ESLint (`npm run lint`) isolate globals (`no-restricted-globals`) and module imports (`no-restricted-imports`) across five execution environments. Keep imports and global usage within each runtime's boundary:
 
 - **SvelteKit App & Server (`tsconfig.json`)**: Covers `src/**` (excluding `src/sw.ts`) and `static/**/*.js` with `"erasableSyntaxOnly": true`.
   - **Browser modules** (`**/*.svelte`, `**/*.svelte.{ts,js}`, `static/**/*.js`, `src/lib/client/**`, `src/lib/components/**`, `src/lib/stores/**`, `src/lib/feeds.ts`, `src/lib/offline/sync.ts`, `src/lib/offline/index.ts`, `src/lib/utils/{article-card-ui,disclosure-menu,focus,focus-trap,keyboard-shortcuts,quick-jump,reader-tts,sidebar-state}.ts`, `+page.{ts,js}`, `+layout.{ts,js}`) may use DOM globals (`window`, `document`, `localStorage`) and must not reference Node globals (`Buffer`, `process`) or value-import Node built-ins, server packages, server modules, `src/sw.ts`, or `reddit-proxy/**` (`import type` is permitted for DTOs).
@@ -16,7 +16,7 @@ TypeScript type checking (`npm run check`) and ESLint (`npm run lint`) isolate g
   - **Shared modules** (`src/lib/**` outside `client/`, `server/`, `components/`, `stores/`, `offline/`, `src/lib/feeds.ts`, `src/lib/test-utils/dom.ts`, and the browser-scoped `src/lib/utils/*` modules above — including `src/lib/utils/format.ts` and `src/lib/utils/shortcut-targets.ts`) must remain runtime-neutral with no DOM, worker, or Node globals and no cross-runtime imports.
 - **Service Worker (`tsconfig.sw.json`)**: Extends `$app/tsconfig/service-worker` with `"types": []` and `"erasableSyntaxOnly": true` for `src/sw.ts` and its worker-safe `src/lib/offline/{db,outbox,state,store,types}.ts` (and `src/lib/offline/online-saves.ts`) dependencies. Keep `window`/`document` listeners in `src/lib/offline/sync.ts`, and do not reference DOM or Node globals or import Node, server, Svelte/`$app/*`, browser-only (`src/lib/offline/{sync,index}.ts`), or `reddit-proxy/**` modules in worker-imported code.
 - **CLI Scripts, Node Tests & Configs (`tsconfig.scripts.json`)**: Covers `scripts/**`, `reddit-proxy/**/*.ts` (excluding `reddit-proxy/**/*.d.ts`, resolving `./index.js` via `reddit-proxy/index.d.ts`), and root config files (`vite.config.ts`, `vitest.config.ts`, `drizzle.config.ts`, `eslint.config.js`) with `"types": ["node"]` and `"erasableSyntaxOnly": true` so scripts and imported server helpers run directly under `node --experimental-strip-types` (avoid `enum`, `namespace`, and constructor parameter properties). `scripts/**` enforce server import boundaries, while root `*.config.*` files allow build/test/ORM config imports.
-- **Cloudflare Worker (`tsconfig.worker.json`)**: Covers `reddit-proxy/index.js` (and validates `reddit-proxy/index.d.ts` via JSDoc `@satisfies`) with `"lib": ["ES2023", "WebWorker"]` and `"types": []` (no DOM or Node globals, and no imports from Node, server, browser, Svelte/`$app/*`, offline, or service worker modules).
+- **Cloudflare Worker (`tsconfig.worker.json`)**: Covers `reddit-proxy/index.js` with `"skipLibCheck": false` (validating `reddit-proxy/index.d.ts` and `{ default: worker, isSafeTargetUrl }` via JSDoc `@satisfies {typeof import('./index.d.ts')}`, alongside two-way export parity in `scripts/check-declarations.ts`), `"lib": ["ES2023", "WebWorker"]`, and `"types": []` (no DOM or Node globals, and no imports from Node, server, browser, Svelte/`$app/*`, offline, or service worker modules).
 - **Tests (`src/test-setup.ts`, `src/lib/test-utils/dom.ts`, `**/*.{test,spec}.{ts,js}` in `src/**`, `reddit-proxy/**`, and `scripts/**`)**: Vitest runs in Node and allows both `globals.node` and `globals.browser` (with `no-restricted-globals` and `no-restricted-imports` disabled) so the shared setup harnesses and test suites can read `process.env`, stub DOM/worker globals, and import modules under test across runtimes.
 
 ## Environment Setup
@@ -46,27 +46,27 @@ export APP_SECRET=ci-only-test-key-not-for-production
 
 ## Development Commands
 
-| Command                  | Description                                                                                      |
-| ------------------------ | ------------------------------------------------------------------------------------------------ |
-| `npm run dev`            | Start development server with hot reload                                                         |
-| `npm run build`          | Build SvelteKit app for production                                                               |
-| `npm run audit:prod`     | Audit externalized and Vite-bundled production packages                                          |
-| `npm run build:worker`   | Dry-run bundle the Cloudflare Worker proxy                                                       |
-| `npm run preview`        | Preview the production build locally                                                             |
-| `npm run check`          | Type-check SvelteKit app, Service Worker, CLI scripts, and Cloudflare Worker (fails on warnings) |
-| `npm run check:python`   | Run mypy checks for Python scripts                                                               |
-| `npm run check:watch`    | Type-check SvelteKit app, Service Worker, CLI scripts, and Cloudflare Worker in watch mode       |
-| `npm run lint`           | Run Prettier and runtime-scoped ESLint (fails on warnings)                                       |
-| `npm run lint:python`    | Run Ruff format and lint checks for Python scripts                                               |
-| `npm run format`         | Auto-format code with Prettier and Ruff                                                          |
-| `npm run format:python`  | Auto-format Python scripts with Ruff                                                             |
-| `npm run test`           | Run Vitest (including `reddit-proxy` in `workerd`) and unittest                                  |
-| `npm run test:container` | Build (if needed) and smoke-check the Docker container image                                     |
-| `npm run test:unit`      | Run JavaScript and TypeScript tests with Vitest                                                  |
-| `npm run test:python`    | Run Python unit tests                                                                            |
-| `npm run test:watch`     | Run tests in watch mode                                                                          |
-| `npm run db:generate`    | Generate Drizzle migration files                                                                 |
-| `npm run db:migrate`     | Apply generated migrations to the Drizzle scratch database                                       |
+| Command                  | Description                                                                                                                                        |
+| ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `npm run dev`            | Start development server with hot reload                                                                                                           |
+| `npm run build`          | Build SvelteKit app for production                                                                                                                 |
+| `npm run audit:prod`     | Audit externalized and Vite-bundled production packages                                                                                            |
+| `npm run build:worker`   | Dry-run bundle the Cloudflare Worker proxy                                                                                                         |
+| `npm run preview`        | Preview the production build locally                                                                                                               |
+| `npm run check`          | Check repository `.d.ts` declarations, worker export parity, SvelteKit app, Service Worker, CLI scripts, and Cloudflare Worker (fails on warnings) |
+| `npm run check:python`   | Run mypy checks for Python scripts                                                                                                                 |
+| `npm run check:watch`    | Check repository `.d.ts` declarations, worker export parity, SvelteKit app, Service Worker, CLI scripts, and Cloudflare Worker in watch mode       |
+| `npm run lint`           | Run Prettier and runtime-scoped ESLint (fails on warnings)                                                                                         |
+| `npm run lint:python`    | Run Ruff format and lint checks for Python scripts                                                                                                 |
+| `npm run format`         | Auto-format code with Prettier and Ruff                                                                                                            |
+| `npm run format:python`  | Auto-format Python scripts with Ruff                                                                                                               |
+| `npm run test`           | Run Vitest (including `reddit-proxy` in `workerd`) and unittest                                                                                    |
+| `npm run test:container` | Build (if needed) and smoke-check the Docker container image                                                                                       |
+| `npm run test:unit`      | Run JavaScript and TypeScript tests with Vitest                                                                                                    |
+| `npm run test:python`    | Run Python unit tests                                                                                                                              |
+| `npm run test:watch`     | Run tests in watch mode                                                                                                                            |
+| `npm run db:generate`    | Generate Drizzle migration files                                                                                                                   |
+| `npm run db:migrate`     | Apply generated migrations to the Drizzle scratch database                                                                                         |
 
 ## Local Verification (Matches CI)
 
@@ -88,7 +88,7 @@ npm run lint
 # Run Ruff formatter and lint checks (including E501) on scripts/
 npm run lint:python
 
-# Run SvelteKit/TypeScript (app, SW, scripts, worker; fails on warnings) and Python static checks
+# Run declaration/worker-parity checks, SvelteKit/TypeScript (app, SW, scripts, worker; fails on warnings), and Python static checks
 npm run check
 npm run check:python
 
@@ -144,6 +144,7 @@ Tip: If `feed-me-maybe:ci` has not been built yet, `npm run test:container` buil
 ## Production Build & Dependency Auditing
 
 - **Why framework packages stay in `devDependencies`**: Following SvelteKit's `@sveltejs/adapter-node` conventions, Vite bundles SvelteKit, Svelte, service worker (`@vite-pwa/workbox-swkit`), and stylesheet (`tailwindcss`, `@skeletonlabs/skeleton`) packages into `build/`, while externalizing runtime `dependencies` (`@mozilla/readability`, `better-sqlite3`, `linkedom`, `marked`, `rss-parser`, `undici`). Keeping bundled framework packages and CLI-only packages in `devDependencies` allows `npm ci --omit=dev` in `Dockerfile`'s `prod-deps` stage to keep the runtime `node_modules` directory small. Do not move bundled framework packages into `dependencies`.
+- **Dependabot `npm` group boundaries (`.github/dependabot.yml`)**: Minor and patch updates are partitioned into disjoint `npm-production` (`dependencies`), `npm-framework` (Vite-bundled framework and build `devDependencies`: `@skeletonlabs/skeleton`, `@sveltejs/*`, `@tailwindcss/*`, `@vite-pwa/*`, `svelte`, `tailwindcss*`, `vite`), and `npm-development` (remaining `devDependencies` via `exclude-patterns`), while leaving `prettier`, `prettier-plugin-svelte`, `eslint-plugin-svelte`, and `svelte-check` ungrouped so formatter or static-check breakages stay isolated and ignorable. Peer-coupled `devDependencies` major upgrades are grouped under `sveltekit-major`, `eslint-major`, `tailwind-major`, and `drizzle-major`. Keep group rules in sync with `package.json` and verified by `scripts/dependabot-config.test.ts`.
 - **Automatic bundle manifest**: Running `npm run build` writes `.svelte-kit/bundled-packages.json` with every `node_modules` package bundled into the server, client, service worker (`src/sw.ts`), and CSS (`src/app.css`) outputs without modifying `build/` or emitting public `.map` files.
 - **Production vulnerability audit (`npm run audit:prod`)**: Always run `npm run build` before `npm run audit:prod`. `scripts/audit-prod.ts` reads `.svelte-kit/bundled-packages.json`, verifies every recorded package resolves in `package-lock.json`, combines those bundled packages with all non-development `package-lock.json` entries, and runs `npm audit --package-lock-only --omit=dev --audit-level=moderate` over the combined shipped set. It fails immediately if `.svelte-kit/bundled-packages.json` is missing or contains unresolved packages, fails on `moderate`, `high`, or `critical` advisories in any shipped or bundled package, and ignores advisories that affect only unbundled CLI tools (such as linters, test runners, `wrangler`, or `drizzle-kit`).
 

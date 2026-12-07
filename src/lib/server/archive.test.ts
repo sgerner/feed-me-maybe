@@ -2895,4 +2895,507 @@ describe('archive fetching safety and challenge detection', () => {
       },
     ]);
   });
+
+  it('forwards proxyBaseUrl, removeSelector, and cssSelector in fetchArchivedArticle without leaking credentials to mirrors or r.jina.ai and scopes fallback auth to feedOrigin', async () => {
+    const proxyBaseUrl = 'https://93.184.216.34:8443/proxy';
+    const memberAuth = `Basic ${Buffer.from(['sub', 'archive-pass'].join(':'), 'utf8').toString('base64')}`;
+    const memberCookie = ['sid', 'archive-secret-cookie'].join('=');
+    const seenRequests: Array<{
+      url: string;
+      authorization: string | null;
+      cookie: string | null;
+      userAgent: string | null;
+    }> = [];
+
+    // 1. Archive mirror snapshot: uses proxyBaseUrl, withholds Authorization/Cookie, applies removeSelector, and falls back to Readability when cssSelector misses mirror markup
+    const mirrorSnapshotHtml = `<!doctype html>
+      <html style="background-color:#EEEEEE">
+        <head><title>Mirror Snapshot Story</title></head>
+        <body>
+          <article>
+            <h1>Mirror Snapshot Story</h1>
+            <p>${'Archived mirror investigative paragraph with concrete benchmark data and architectural details. '.repeat(4)}</p>
+            <aside class="newsletter-upsell"><p>Sign up for our daily promotional newsletter right now!</p></aside>
+            <p>${'Second archived paragraph explaining replication quorum trade-offs and tail latency bounds. '.repeat(3)}</p>
+          </article>
+        </body>
+      </html>`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const reqUrl =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        const headers = new Headers(init?.headers);
+        seenRequests.push({
+          url: reqUrl,
+          authorization: headers.get('authorization'),
+          cookie: headers.get('cookie'),
+          userAgent: headers.get('user-agent'),
+        });
+        const decodedTarget = new URL(reqUrl).searchParams.get('url') || reqUrl;
+        if (decodedTarget.startsWith('https://archive.is/')) {
+          return new Response(mirrorSnapshotHtml, {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          });
+        }
+        return new Response('Not found', {
+          status: 404,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        });
+      }),
+    );
+
+    linkedomTracker.parseHtmlCalls = 0;
+    const mirrorRecovered = await fetchArchivedArticle(
+      'https://members.example.com/posts/mirror-hit',
+      'Fallback Title',
+      proxyBaseUrl,
+      '.publisher-only-selector-missing-on-mirror',
+      {
+        removeSelector: '.newsletter-upsell',
+        feedOrigin: 'https://members.example.com',
+        authorization: memberAuth,
+        cookie: memberCookie,
+        userAgent: 'SubscriberBot/1.0',
+      },
+    );
+
+    expect(linkedomTracker.parseHtmlCalls).toBe(1);
+    expect(mirrorRecovered?.archiveUrl).toBe(
+      'https://archive.is/https://members.example.com/posts/mirror-hit',
+    );
+    expect(mirrorRecovered?.content).toContain(
+      'Archived mirror investigative paragraph',
+    );
+    expect(mirrorRecovered?.content).not.toContain('promotional newsletter');
+    expect(seenRequests.length).toBeGreaterThan(0);
+    for (const req of seenRequests) {
+      expect(req.url.startsWith(`${proxyBaseUrl}?url=`)).toBe(true);
+      expect(req.authorization).toBeNull();
+      expect(req.cookie).toBeNull();
+    }
+
+    // 2. Jina AI fallback: uses proxyBaseUrl and never sends publisher Authorization or Cookie
+    seenRequests.length = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const reqUrl =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        const headers = new Headers(init?.headers);
+        seenRequests.push({
+          url: reqUrl,
+          authorization: headers.get('authorization'),
+          cookie: headers.get('cookie'),
+          userAgent: headers.get('user-agent'),
+        });
+        const decodedTarget = new URL(reqUrl).searchParams.get('url') || reqUrl;
+        if (decodedTarget.startsWith('https://r.jina.ai/')) {
+          return new Response(
+            [
+              'Title: Jina Recovered Story',
+              'URL Source: https://members.example.com/posts/jina-hit',
+              'Markdown Content:',
+              'Recovered full markdown narrative from Jina AI with complete technical paragraphs exceeding extraction thresholds.',
+            ].join('\n'),
+            {
+              status: 200,
+              headers: { 'content-type': 'text/markdown; charset=utf-8' },
+            },
+          );
+        }
+        return new Response('Mirror miss', {
+          status: 404,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        });
+      }),
+    );
+
+    const jinaRecovered = await fetchArchivedArticle(
+      'https://members.example.com/posts/jina-hit',
+      'Fallback Title',
+      proxyBaseUrl,
+      '.custom-body',
+      {
+        removeSelector: '.ad-slot',
+        feedOrigin: 'https://members.example.com',
+        authorization: memberAuth,
+        cookie: memberCookie,
+        userAgent: 'SubscriberBot/1.0',
+      },
+    );
+
+    expect(jinaRecovered?.archiveUrl).toBe(
+      'https://r.jina.ai/https://members.example.com/posts/jina-hit',
+    );
+    expect(jinaRecovered?.content).toContain(
+      'Recovered full markdown narrative from Jina AI',
+    );
+    const jinaCall = seenRequests.find((req) =>
+      req.url.includes(encodeURIComponent('https://r.jina.ai/')),
+    );
+    expect(jinaCall).toBeDefined();
+    expect(jinaCall?.url.startsWith(`${proxyBaseUrl}?url=`)).toBe(true);
+    expect(jinaCall?.authorization).toBeNull();
+    expect(jinaCall?.cookie).toBeNull();
+
+    // 3. Direct publisher fallback: attaches credentials ONLY on matching feedOrigin (bypassing external proxy) and withholds them cross-origin (preserving proxy)
+    const directPublisherHtml = `<!doctype html>
+      <html>
+        <head><title>Direct Publisher Fallback</title></head>
+        <body>
+          <div class="paywall-body">
+            <p>${'Authenticated direct publisher fallback paragraph with full subscriber reporting and benchmarks. '.repeat(3)}</p>
+            <div class="sponsor-callout"><p>Remove this sponsor block on fallback</p></div>
+          </div>
+        </body>
+      </html>`;
+
+    seenRequests.length = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const reqUrl =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        const headers = new Headers(init?.headers);
+        seenRequests.push({
+          url: reqUrl,
+          authorization: headers.get('authorization'),
+          cookie: headers.get('cookie'),
+          userAgent: headers.get('user-agent'),
+        });
+        if (reqUrl === 'https://members.example.com/posts/direct-hit') {
+          return new Response(directPublisherHtml, {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          });
+        }
+        const decodedTarget = new URL(reqUrl).searchParams.get('url') || '';
+        if (decodedTarget === 'https://external.example.org/posts/cross-hit') {
+          return new Response(directPublisherHtml, {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          });
+        }
+        return new Response('Miss', {
+          status: 404,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        });
+      }),
+    );
+
+    const sameOriginFallback = await fetchArchivedArticle(
+      'https://members.example.com/posts/direct-hit',
+      'Fallback Title',
+      proxyBaseUrl,
+      '.paywall-body',
+      {
+        removeSelector: '.sponsor-callout',
+        feedOrigin: 'https://members.example.com',
+        authorization: memberAuth,
+        cookie: memberCookie,
+        userAgent: 'SubscriberBot/1.0',
+      },
+    );
+
+    expect(sameOriginFallback?.content).toContain(
+      'Authenticated direct publisher fallback paragraph',
+    );
+    expect(sameOriginFallback?.content).not.toContain('sponsor block');
+    const directSameOriginReq = seenRequests.find(
+      (req) => req.url === 'https://members.example.com/posts/direct-hit',
+    );
+    expect(directSameOriginReq).toEqual({
+      url: 'https://members.example.com/posts/direct-hit',
+      authorization: memberAuth,
+      cookie: memberCookie,
+      userAgent: 'SubscriberBot/1.0',
+    });
+
+    seenRequests.length = 0;
+    const crossOriginFallback = await fetchArchivedArticle(
+      'https://external.example.org/posts/cross-hit',
+      'Fallback Title',
+      proxyBaseUrl,
+      '.paywall-body',
+      {
+        removeSelector: '.sponsor-callout',
+        feedOrigin: 'https://members.example.com',
+        authorization: memberAuth,
+        cookie: memberCookie,
+        userAgent: 'SubscriberBot/1.0',
+      },
+    );
+
+    expect(crossOriginFallback?.content).toContain(
+      'Authenticated direct publisher fallback paragraph',
+    );
+    const directCrossOriginReq = seenRequests.find(
+      (req) =>
+        new URL(req.url).searchParams.get('url') ===
+        'https://external.example.org/posts/cross-hit',
+    );
+    expect(directCrossOriginReq).toBeDefined();
+    expect(directCrossOriginReq?.url.startsWith(`${proxyBaseUrl}?url=`)).toBe(
+      true,
+    );
+    expect(directCrossOriginReq?.authorization).toBeNull();
+    expect(directCrossOriginReq?.cookie).toBeNull();
+    expect(directCrossOriginReq?.userAgent).toBe('SubscriberBot/1.0');
+  });
+
+  it('unwraps <noscript> figures and promotes lazy .avif images before CSS selector and Readability extraction while keeping parseHTML at 1', async () => {
+    const bodyText =
+      'Detailed investigative analysis of modern image codecs, color spaces, and progressive rendering pipelines. '.repeat(
+        4,
+      );
+    const mediaRichHtml = `<!doctype html>
+      <html>
+        <head><title>AVIF and Noscript Figures</title></head>
+        <body>
+          <article class="post-content">
+            <h1>AVIF and Noscript Figures</h1>
+            <p>${bodyText}</p>
+            <figure class="lead-figure">
+              <img class="lazyload" src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" data-thumb="https://93.184.216.34/media/tiny-thumb.jpg" alt="Placeholder" aria-hidden="true" />
+              <noscript>
+                <picture>
+                  <source srcset="/media/hero-800.avif 800w, /media/hero-1600.avif 1600w" type="image/avif" />
+                  <img src="/media/hero-fallback.avif" alt="Codec comparison chart" />
+                </picture>
+              </noscript>
+              <figcaption>Comparison of AVIF vs WebP RD curves.</figcaption>
+            </figure>
+            <noscript>
+              <figure>
+                <img src="/media/standalone-figure.avif" alt="Standalone noscript figure" />
+                <figcaption>Standalone figure preserved from noscript.</figcaption>
+              </figure>
+            </noscript>
+            <figure data-orig-file="/media/figure-attr.avif" data-alt="Promoted from figure attribute">
+              <figcaption>Figure with lazy attribute on wrapper.</figcaption>
+            </figure>
+            <p><img class="lazyload" data-src="/media/inline-lazy.avif" data-thumb="/media/wrong-thumb.jpg" alt="Inline lazy AVIF" /></p>
+            <noscript><p>Please enable JavaScript to load comments.</p></noscript>
+            <p>${bodyText}</p>
+          </article>
+        </body>
+      </html>`;
+
+    // 1. CSS selector extraction preserves unwrapped <noscript> pictures/figures and lazy .avif images with 1 parseHTML call
+    linkedomTracker.parseHtmlCalls = 0;
+    const selectorResult = extractWithCssSelector(
+      mediaRichHtml,
+      'https://93.184.216.34/posts/avif-story',
+      'article.post-content',
+    );
+    expect(linkedomTracker.parseHtmlCalls).toBe(1);
+    expect(selectorResult?.content).toContain(
+      'https://93.184.216.34/media/hero-800.avif 800w',
+    );
+    expect(selectorResult?.content).toContain(
+      'src="https://93.184.216.34/media/hero-fallback.avif"',
+    );
+    expect(selectorResult?.content).toContain(
+      'Comparison of AVIF vs WebP RD curves.',
+    );
+    expect(selectorResult?.content).toContain(
+      'src="https://93.184.216.34/media/standalone-figure.avif"',
+    );
+    expect(selectorResult?.content).toContain(
+      'src="https://93.184.216.34/media/figure-attr.avif"',
+    );
+    expect(selectorResult?.content).toContain(
+      'src="https://93.184.216.34/media/inline-lazy.avif"',
+    );
+    expect(selectorResult?.content).not.toContain('wrong-thumb.jpg');
+    expect(selectorResult?.content).not.toContain('tiny-thumb.jpg');
+    expect(selectorResult?.content).not.toContain('enable JavaScript');
+
+    // 2. Readability extraction (via fetchPublisherArticle without cssSelector) preserves .avif and <noscript> figures with 1 parseHTML call
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(mediaRichHtml, {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          }),
+      ),
+    );
+
+    linkedomTracker.parseHtmlCalls = 0;
+    const readabilityResult = await fetchPublisherArticle(
+      'https://93.184.216.34/posts/avif-story',
+    );
+    expect(linkedomTracker.parseHtmlCalls).toBe(1);
+    expect(readabilityResult?.content).toContain(
+      'https://93.184.216.34/media/hero-800.avif 800w',
+    );
+    expect(readabilityResult?.content).toContain(
+      'src="https://93.184.216.34/media/hero-fallback.avif"',
+    );
+    expect(readabilityResult?.content).toContain(
+      'src="https://93.184.216.34/media/standalone-figure.avif"',
+    );
+    expect(readabilityResult?.content).toContain(
+      'src="https://93.184.216.34/media/inline-lazy.avif"',
+    );
+    expect(readabilityResult?.content).not.toContain('wrong-thumb.jpg');
+    expect(readabilityResult?.content).not.toContain('enable JavaScript');
+  });
+
+  it('strips removeSelector matches on archive mirror snapshots and direct publisher fallbacks, and shares DOM pruning + 20-char gate in previewPublisherArticle in one parseHTML call', async () => {
+    const snapshotHtml = `<!doctype html>
+      <html style="background-color:#EEEEEE">
+        <head><title>Archived Deep Dive</title></head>
+        <body>
+          <div id="HEADER">Archive toolbar</div>
+          <div id="CONTENT">
+            <article class="post-body">
+              <h1>Archived Deep Dive</h1>
+              <p>${'Clean archived investigative paragraph analyzing distributed consensus safety invariants. '.repeat(4)}</p>
+              <div class="paywall-upsell"><p>Subscribe now for unlimited archive access and bonus newsletters!</p></div>
+              <aside data-clutter="related"><p>Sponsored partner links you do not want saved.</p></aside>
+            </article>
+          </div>
+        </body>
+      </html>`;
+
+    const directFallbackHtml = `<!doctype html>
+      <html>
+        <head><title>Direct Fallback Story</title></head>
+        <body>
+          <article class="post-body">
+            <h1>Direct Fallback Story</h1>
+            <p>${'Clean direct fallback paragraph recovered when all archive mirrors return 404. '.repeat(4)}</p>
+            <div class="paywall-upsell"><p>Direct publisher upsell callout that should be stripped.</p></div>
+          </article>
+        </body>
+      </html>`;
+
+    // 1. Archive mirror snapshot strips removeSelector matches before Readability/selector extraction
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === 'https://archive.is/https://93.184.216.34/mirror-story') {
+          return new Response(snapshotHtml, {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          });
+        }
+        return new Response('Not Found', {
+          status: 404,
+          headers: { 'content-type': 'text/html' },
+        });
+      }),
+    );
+
+    const mirrorArchived = await fetchArchivedArticle(
+      'https://93.184.216.34/mirror-story',
+      'Archived Deep Dive',
+      undefined,
+      undefined,
+      '.paywall-upsell, [data-clutter="related"]',
+    );
+    expect(mirrorArchived).not.toBeNull();
+    expect(mirrorArchived?.content).toContain(
+      'Clean archived investigative paragraph',
+    );
+    expect(mirrorArchived?.content).not.toContain('unlimited archive access');
+    expect(mirrorArchived?.content).not.toContain('Sponsored partner links');
+
+    // 2. Direct publisher fallback inside fetchArchivedArticle also strips removeSelector matches when mirrors 404
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === 'https://93.184.216.34/direct-story') {
+          return new Response(directFallbackHtml, {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          });
+        }
+        return new Response('Not Found', {
+          status: 404,
+          headers: { 'content-type': 'text/html' },
+        });
+      }),
+    );
+
+    const directArchived = await fetchArchivedArticle(
+      'https://93.184.216.34/direct-story',
+      'Direct Fallback Story',
+      undefined,
+      'article.post-body',
+      '.paywall-upsell',
+    );
+    expect(directArchived).not.toBeNull();
+    expect(directArchived?.content).toContain(
+      'Clean direct fallback paragraph',
+    );
+    expect(directArchived?.content).not.toContain(
+      'Direct publisher upsell callout',
+    );
+
+    // 3. previewPublisherArticle enforces DOM pruning (<nav>, [hidden], inline display:none) + 20-char gate in a single parseHTML pass
+    const trickyPreviewHtml = `<!doctype html>
+      <html>
+        <head><title>Preview Parity Post</title></head>
+        <body>
+          <nav class="site-nav"><a href="/1">Section One Navigation</a> <a href="/2">Section Two Navigation</a></nav>
+          <div class="hidden-attr" hidden><p>Hidden attribute teaser text well above twenty characters long.</p></div>
+          <div class="hidden-style" style="display: none"><p>Inline display none teaser text well above twenty characters long.</p></div>
+          <p class="short-byline">By Staff</p>
+          <article>
+            <h1>Preview Parity Post</h1>
+            <p>${'Real editorial article body extracted by Readability fallback in the exact same parsed DOM. '.repeat(4)}</p>
+          </article>
+        </body>
+      </html>`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(trickyPreviewHtml, {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          }),
+      ),
+    );
+
+    for (const selector of [
+      'nav.site-nav',
+      '.hidden-attr',
+      '.hidden-style',
+      '.short-byline',
+    ]) {
+      linkedomTracker.parseHtmlCalls = 0;
+      const preview = await previewPublisherArticle(
+        'https://93.184.216.34/preview-parity',
+        { cssSelector: selector },
+      );
+      expect(linkedomTracker.parseHtmlCalls).toBe(1);
+      expect(preview?.mode).toBe('readability');
+      expect(preview?.usedFallback).toBe(true);
+      expect(preview?.selectorMatches).toBe(1);
+      expect(preview?.content).toContain('Real editorial article body');
+    }
+  });
 });

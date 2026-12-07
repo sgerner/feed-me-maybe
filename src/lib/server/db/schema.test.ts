@@ -80,8 +80,16 @@ describe('Drizzle schema parity with runtime migrations', () => {
           'idx_article_ai_metadata_status_recency',
           'idx_articles_recovery_uncleared_order',
           'idx_articles_feed_recovery_uncleared_order',
+          'idx_articles_state_watermark',
+          'idx_article_state_history_watermark',
           'idx_user_interactions_visibility_active',
           'idx_user_interactions_visibility_manual',
+          'idx_user_interactions_manual_watermark',
+          'idx_webhook_deliveries_webhook_activity',
+          'idx_webhook_deliveries_webhook_status_updated',
+          'idx_jobs_active_delivery_lookup',
+          'idx_jobs_active_webhook_lookup',
+          'idx_app_error_logs_source_created',
         ]),
       );
     } finally {
