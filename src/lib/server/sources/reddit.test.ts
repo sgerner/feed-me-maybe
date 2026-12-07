@@ -1059,6 +1059,36 @@ describe('fetchRedditSource', () => {
     expect(result.error).toContain('Network error');
   });
 
+  it('caps oversized JSON error details and redacts secrets near the truncation boundary', async () => {
+    const boundaryUrl = [
+      'https://',
+      'redditUser',
+      ':',
+      'redditSecret99',
+      '@oauth.reddit.com/r/private',
+    ].join('');
+    const oversizedMessage = `${'a'.repeat(990)} ${boundaryUrl} ${'b'.repeat(25_000)}`;
+    const mockFetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-type': 'application/json' }),
+      text: async () =>
+        JSON.stringify({ error: 403, message: oversizedMessage }),
+    });
+    vi.stubGlobal('fetch', mockFetch);
+
+    const source = normalizeRedditUrl('https://reddit.com/r/test');
+    const result = await fetchRedditSource(source);
+
+    expect(result.success).toBe(false);
+    expect(result.error?.startsWith('Reddit API error: ')).toBe(true);
+    expect(result.error!.length).toBeLessThanOrEqual(
+      'Reddit API error: '.length + 1000,
+    );
+    expect(result.error).not.toContain('redditUser');
+    expect(result.error).not.toContain('redditSecret99');
+  });
+
   it('skips JSON fallback when shared deadline aborts during RSS fetch', async () => {
     const controller = new AbortController();
     vi.mocked(fetchFeed).mockImplementationOnce(async () => {

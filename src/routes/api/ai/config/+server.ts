@@ -38,6 +38,7 @@ import {
   markTrackedReadyRowsWithChangedPromptsStale,
 } from '#lib/server/ai/prompt-snapshots.ts';
 import { hasArticleAnalysisText } from '#lib/server/ai/prompts.ts';
+import { redactSecrets } from '#lib/server/ai/redact.ts';
 import { hasExplicitHide } from '#lib/server/preferences.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
 
@@ -1011,7 +1012,10 @@ export const GET: RequestHandler = async ({ locals }) => {
       ...item,
       title: String(item.title || 'Untitled article').slice(0, 180),
       feed_title: String(item.feed_title || 'Unknown feed').slice(0, 100),
-      analysis_error: String(item.analysis_error || '').slice(0, 500),
+      analysis_error: redactSecrets(String(item.analysis_error || '')).slice(
+        0,
+        500,
+      ),
     })),
   });
 };

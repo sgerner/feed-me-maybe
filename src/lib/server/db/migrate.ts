@@ -2147,6 +2147,18 @@ const migrations: Migration[] = [
       `);
     },
   },
+  {
+    version: 227,
+    name: 'jobs_prunable_completed_include_jev_process',
+    apply: (db) => {
+      db.exec(`
+        DROP INDEX IF EXISTS idx_jobs_prunable_completed;
+        CREATE INDEX IF NOT EXISTS idx_jobs_prunable_completed
+          ON jobs (completed_at)
+          WHERE type IN ('feed_fetch', 'article_crawl', 'ai_process', 'webhook_deliver', 'jev_process') AND status IN ('completed', 'failed');
+      `);
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {
@@ -2394,7 +2406,7 @@ export function initializeDatabase(): void {
      )`,
   ).run();
   db.prepare(
-    "CREATE INDEX IF NOT EXISTS idx_jobs_prunable_completed ON jobs (completed_at) WHERE type IN ('feed_fetch', 'article_crawl', 'ai_process', 'webhook_deliver') AND status IN ('completed', 'failed')",
+    "CREATE INDEX IF NOT EXISTS idx_jobs_prunable_completed ON jobs (completed_at) WHERE type IN ('feed_fetch', 'article_crawl', 'ai_process', 'webhook_deliver', 'jev_process') AND status IN ('completed', 'failed')",
   ).run();
   db.prepare(
     `CREATE INDEX IF NOT EXISTS idx_jobs_active_delivery_lookup

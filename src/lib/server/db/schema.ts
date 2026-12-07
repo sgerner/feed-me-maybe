@@ -445,7 +445,7 @@ export const jobs = sqliteTable(
       index('idx_jobs_prunable_completed')
         .on(table.completedAt)
         .where(
-          sql`${table.type} IN ('feed_fetch', 'article_crawl', 'ai_process', 'webhook_deliver') AND ${table.status} IN ('completed', 'failed')`,
+          sql`${table.type} IN ('feed_fetch', 'article_crawl', 'ai_process', 'webhook_deliver', 'jev_process') AND ${table.status} IN ('completed', 'failed')`,
         ),
     ];
   },

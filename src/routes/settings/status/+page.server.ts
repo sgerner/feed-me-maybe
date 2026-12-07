@@ -251,7 +251,7 @@ export const load: PageServerLoad = async ({ locals }) => {
         scheduledAt: row.scheduled_at,
         completedAt: row.completed_at,
         createdAt: row.created_at,
-        errorMessage: row.error_message || '',
+        errorMessage: row.error_message ? redactSecrets(row.error_message) : '',
         httpStatus,
         retryable,
         cooldownUntil,
@@ -266,20 +266,28 @@ export const load: PageServerLoad = async ({ locals }) => {
       };
     }),
   };
-  const jevErrors = db
-    .prepare(
-      `SELECT id, title, jev_error, jev_processed_at
+  const jevErrors = (
+    db
+      .prepare(
+        `SELECT id, title, jev_error, jev_processed_at
        FROM articles
        WHERE COALESCE(jev_error, '') != ''
        ORDER BY jev_processed_at DESC, id DESC
        LIMIT 10`,
-    )
-    .all() as Array<{
-    id: string;
-    title: string;
-    jev_error: string;
-    jev_processed_at: number | null;
-  }>;
+      )
+      .all() as Array<{
+      id: string;
+      title: string;
+      jev_error: string;
+      jev_processed_at: number | null;
+    }>
+  ).map((row) => ({
+    ...row,
+    jev_error:
+      typeof row.jev_error === 'string' && row.jev_error
+        ? redactSecrets(row.jev_error)
+        : '',
+  }));
   const jevOldestQueuedRow = db
     .prepare(
       "SELECT MIN(created_at) AS oldest FROM jobs WHERE type = 'jev_process' AND status IN ('queued')",
@@ -388,7 +396,10 @@ export const load: PageServerLoad = async ({ locals }) => {
       attempts: row.attempts,
       max_attempts: row.max_attempts,
       scheduled_at: row.scheduled_at,
-      error_message: row.error_message,
+      error_message:
+        typeof row.error_message === 'string' && row.error_message
+          ? redactSecrets(row.error_message)
+          : row.error_message,
       ...(row.article_id !== undefined
         ? {
             article_id: row.article_id,
@@ -397,22 +408,30 @@ export const load: PageServerLoad = async ({ locals }) => {
         : {}),
     })),
   };
-  const failingFeeds = db
-    .prepare(
-      `SELECT id, title, last_error, error_count, last_http_status
+  const failingFeeds = (
+    db
+      .prepare(
+        `SELECT id, title, last_error, error_count, last_http_status
      FROM feeds
      WHERE enabled = 1
        AND COALESCE(poll_suspended_reason, '') = ''
        AND (error_count > 0 OR last_fetch_status = 'error')
      ORDER BY error_count DESC, id LIMIT 25`,
-    )
-    .all() as Array<{
-    id: string;
-    title: string;
-    last_error: string;
-    error_count: number;
-    last_http_status: number | null;
-  }>;
+      )
+      .all() as Array<{
+      id: string;
+      title: string;
+      last_error: string;
+      error_count: number;
+      last_http_status: number | null;
+    }>
+  ).map((row) => ({
+    ...row,
+    last_error:
+      typeof row.last_error === 'string' && row.last_error
+        ? redactSecrets(row.last_error)
+        : row.last_error,
+  }));
   const rawSuspendedFeeds = db
     .prepare(
       `SELECT id, title, url, last_error, error_count, poll_suspended_reason, last_http_status, redirected_from_url
@@ -488,7 +507,21 @@ export const load: PageServerLoad = async ({ locals }) => {
       : null;
     return {
       ...row,
-      redirect_target_url: redirectTargetUrl,
+      url:
+        typeof row.url === 'string' && row.url
+          ? redactUrlCredentials(row.url)
+          : row.url,
+      last_error:
+        typeof row.last_error === 'string' && row.last_error
+          ? redactSecrets(row.last_error)
+          : row.last_error,
+      redirected_from_url:
+        typeof row.redirected_from_url === 'string' && row.redirected_from_url
+          ? redactUrlCredentials(row.redirected_from_url)
+          : row.redirected_from_url,
+      redirect_target_url: redirectTargetUrl
+        ? redactUrlCredentials(redirectTargetUrl)
+        : null,
       colliding_feed: collidingFeed,
     };
   });
@@ -745,7 +778,10 @@ export const load: PageServerLoad = async ({ locals }) => {
         nextRetryAt:
           typeof failure.nextRetryAt === 'number' ? failure.nextRetryAt : null,
         event: failure.event ?? null,
-        errorMessage: failure.message,
+        errorMessage:
+          typeof failure.message === 'string' && failure.message
+            ? redactSecrets(failure.message)
+            : failure.message,
         failedAt: failure.failedAt,
       };
     });

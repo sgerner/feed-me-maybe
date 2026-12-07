@@ -202,6 +202,9 @@
   let sidebarUnreadOnly = $state(false);
   let lastAutoExpandedRouteKey = '';
   let syncing = $state(false);
+  let browserOffline = $state(
+    typeof navigator !== 'undefined' && navigator.onLine === false,
+  );
   let offlineState = $state<
     'online' | 'offline' | 'queued' | 'blocked' | 'syncing'
   >('online');
@@ -1975,6 +1978,7 @@
   }
 
   function isOffline(): boolean {
+    void browserOffline;
     return typeof navigator !== 'undefined' && navigator.onLine === false;
   }
 
@@ -2119,7 +2123,7 @@
   }
 
   async function dismissOfflineActions() {
-    if (syncing) return;
+    if (syncing || isOffline()) return;
 
     const hadStatusFocus = Boolean(
       document.activeElement?.closest('.sync-status, .mobile-status-strip'),
@@ -2482,7 +2486,11 @@
 
     const scope = userId;
     const normalizedScope = scope.trim();
-    const refresh = () => void refreshOfflineStatus(scope);
+    const refresh = () => {
+      browserOffline =
+        typeof navigator !== 'undefined' && navigator.onLine === false;
+      void refreshOfflineStatus(scope);
+    };
     const handleOffline = () => {
       guardSyncStatusFocus(() => {
         offlineState = 'offline';
@@ -4069,6 +4077,7 @@
             aria-label="More"
           >
             <button
+              type="button"
               class="nav-section-toggle"
               onclick={() => (secondaryOpen = !secondaryOpen)}
               aria-expanded={secondaryOpen}
@@ -4172,6 +4181,7 @@
               {/each}
 
               <button
+                type="button"
                 class="nav-item bg-transparent text-left"
                 onclick={() => (showShortcuts = true)}
               >
@@ -4277,7 +4287,7 @@
                   <button
                     class="text-xs underline underline-offset-2"
                     type="button"
-                    disabled={syncing}
+                    disabled={syncing || isOffline()}
                     onclick={dismissOfflineActions}
                   >
                     Dismiss
@@ -4332,7 +4342,7 @@
             <button
               class="px-1.5 py-1 underline underline-offset-2"
               type="button"
-              disabled={syncing}
+              disabled={syncing || isOffline()}
               onclick={dismissOfflineActions}
             >
               Dismiss

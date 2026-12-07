@@ -450,12 +450,16 @@ export function isArticleBlockedForBackgroundCrawl(
   row: Pick<
     ArticleCrawlRow,
     'id' | 'read' | 'hidden' | 'rejected' | 'thumbs_down' | 'cleared_at'
-  >,
+  > &
+    Partial<Pick<ArticleCrawlRow, 'saved' | 'content'>>,
 ): boolean {
   if (row.cleared_at != null || row.rejected || row.thumbs_down) {
     return true;
   }
   if (!row.hidden) {
+    return false;
+  }
+  if (Boolean(row.saved) && !hasNonEmptyArticleBody(row.content)) {
     return false;
   }
   // `hide_on_open = 'true'` marks read=1 and hidden=1 when opening an article

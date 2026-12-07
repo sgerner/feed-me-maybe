@@ -642,8 +642,14 @@ After restarting the container, sign in from a browser and allow background sync
 5. **Keep multiple generations** — retain at least 7 days of daily backups
 
 The poller retains 30 days of app errors, finished feed fetch logs,
-finished webhook deliveries, and finished feed, article-enrichment, and
-`webhook_deliver` jobs. Each feed keeps its latest fetch log and latest
-successful fetch, and each webhook keeps its latest terminal delivery and
-latest delivered event for diagnostics. Reader history, active jobs, and
-ranking jobs are excluded from this cleanup.
+finished webhook deliveries, and finished `feed_fetch`, `article_crawl`,
+`ai_process`, `webhook_deliver`, and `jev_process` jobs. Each feed keeps its
+latest fetch log and latest successful fetch, and each webhook keeps its
+latest terminal delivery and latest delivered event for diagnostics. Across
+the 30-day job cleanup window, `jobs` preserves at most one newest non-skipped
+`article_crawl` tombstone (plus any verified archive snapshot) and one newest
+`ai_process` tombstone (for truncation or `aiBackfillRecovery` failures, or
+articles without `article_ai_metadata`) per active unread or saved article,
+along with `jev_process` backfill and backfill-recovery tombstones while an
+article remains unscored. Reader history and active (`queued` or `processing`)
+jobs are excluded from this cleanup.

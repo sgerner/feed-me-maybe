@@ -38,7 +38,7 @@ import {
 import { withScoreMutationContext } from '#lib/server/score-history.ts';
 import { markArticleForRankingRefresh } from '#lib/server/ranking-freshness.ts';
 import { isRankingProviderConfigured } from './jev';
-import { redactSecrets } from './redact';
+import { redactBoundedSecrets } from './redact';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -132,7 +132,7 @@ function clampScore(value: unknown): number {
 
 function truncateError(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
-  const redacted = redactSecrets(message);
+  const redacted = redactBoundedSecrets(message.trimStart(), 2000);
   return (
     redacted.replace(/\s+/g, ' ').trim().slice(0, 500) || 'Unknown AI error'
   );

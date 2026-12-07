@@ -2803,6 +2803,67 @@ describe('AI configuration API', () => {
     expect(JSON.stringify(getPublic)).not.toContain('sk-custom-secret-1234');
   });
 
+  it('redacts legacy unredacted secrets in recentFailures analysis_error on GET /api/ai/config', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+    const groqKey = ['gsk', 'legacyAnalysisKey98765'].join('_');
+    const urlCreds = ['aiuser', 'aipass55'].join(':');
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'legacy-ai-feed',
+      'https://example.com/rss',
+      'AI Status Feed',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'legacy-ai-art',
+      'legacy-ai-feed',
+      'https://example.com/a1',
+      'Legacy Failed Analysis',
+      now,
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO article_ai_metadata
+         (id, article_id, analysis_status, analysis_error, processed_at, created_at)
+       VALUES (?, ?, 'failed', ?, ?, ?)`,
+    ).run(
+      'legacy-ai-meta',
+      'legacy-ai-art',
+      `Gateway HTTP 401 on https://${urlCreds}@gw.example/v1?auth=ai_q_tok with ${groqKey} and {"client_secret":"ai_json_cs"}`,
+      now,
+      now,
+    );
+
+    const res = await GET({
+      locals: { sessionId: 'test-session' },
+    } as Parameters<typeof GET>[0]);
+    const payload = await res.json();
+
+    expect(payload.recentFailures).toHaveLength(1);
+    expect(payload.recentFailures[0].analysis_error).toContain(
+      'Gateway HTTP 401',
+    );
+    expect(payload.recentFailures[0].analysis_error).toContain('[REDACTED]');
+    for (const secret of [
+      'aiuser',
+      'aipass55',
+      'ai_q_tok',
+      groqKey,
+      'ai_json_cs',
+    ]) {
+      expect(payload.recentFailures[0].analysis_error).not.toContain(secret);
+    }
+  });
+
   it('preserves ai_prompt_snapshots across { clear: true } and queues zero duplicate ai_process jobs when re-saving the same model or retrying unchanged post-crawl ready rows', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { recordPromptSnapshot, readPersistedPromptSnapshotForRow } =

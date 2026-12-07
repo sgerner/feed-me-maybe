@@ -875,4 +875,364 @@ describe('shared client triage helper', () => {
       optimisticBoostSnapshot,
     ]);
   });
+
+  it('enqueues mutations for all 9 triage actions on TypeError, TimeoutError, and HTTP 408/425/429/5xx while rejecting HTTP 400', async () => {
+    const actions = [
+      'save',
+      'unsave',
+      'read',
+      'unread',
+      'hide',
+      'restore',
+      'thumbs_up',
+      'thumbs_down',
+      'boost',
+    ] as const;
+
+    const timeoutDomError =
+      typeof DOMException !== 'undefined'
+        ? new DOMException('Request timed out', 'TimeoutError')
+        : Object.assign(new Error('Request timed out'), {
+            name: 'TimeoutError',
+          });
+    const timeoutNamedError = Object.assign(new Error('Fetch timed out'), {
+      name: 'TimeoutError',
+    });
+
+    const transientFailures: Array<{
+      label: string;
+      mockFetch: () => Promise<Response>;
+    }> = [
+      {
+        label: 'TypeError',
+        mockFetch: async () => {
+          throw new TypeError('Failed to fetch');
+        },
+      },
+      {
+        label: 'DOMException TimeoutError',
+        mockFetch: async () => {
+          throw timeoutDomError;
+        },
+      },
+      {
+        label: 'Error TimeoutError',
+        mockFetch: async () => {
+          throw timeoutNamedError;
+        },
+      },
+      ...([408, 425, 429, 500, 502, 503, 504] as const).map((status) => ({
+        label: `HTTP ${status}`,
+        mockFetch: async () =>
+          new Response(JSON.stringify({ error: `Transient ${status}` }), {
+            status,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+      })),
+    ];
+
+    for (const failure of transientFailures) {
+      for (const action of actions) {
+        vi.clearAllMocks();
+        clearOnlineSaves();
+        mocks.fetchWithCsrf.mockImplementationOnce(failure.mockFetch);
+
+        const articleId = `art-${action}-${failure.label.replace(/\s+/g, '-')}`;
+        const previousSnapshot = {
+          id: articleId,
+          url: `https://example.com/${articleId}`,
+          title: `Story ${articleId}`,
+          read: action === 'unread',
+          saved: action === 'unsave',
+          hidden: action === 'restore' || action === 'boost',
+          hide_reason:
+            action === 'restore' || action === 'boost'
+              ? ('preference_model' as const)
+              : null,
+          thumbs_up: false,
+          boosted: false,
+          thumbs_down: false,
+        };
+        const cacheSnapshot = {
+          ...previousSnapshot,
+          ...(action === 'save' ? { saved: true } : {}),
+          ...(action === 'unsave' ? { saved: false } : {}),
+          ...(action === 'read' ? { read: true } : {}),
+          ...(action === 'unread' ? { read: false } : {}),
+          ...(action === 'hide'
+            ? { hidden: true, hide_reason: 'manual_hide' as const }
+            : {}),
+          ...(action === 'restore' ? { hidden: false, hide_reason: null } : {}),
+          ...(action === 'thumbs_up' ? { thumbs_up: true } : {}),
+          ...(action === 'thumbs_down'
+            ? { hidden: true, thumbs_down: true, rejected: true }
+            : {}),
+          ...(action === 'boost'
+            ? {
+                hidden: false,
+                hide_reason: null,
+                thumbs_up: true,
+                boosted: true,
+              }
+            : {}),
+        };
+
+        const res = await executeArticleTriage({
+          articleId,
+          action,
+          scope: 'user-1',
+          cacheSnapshot,
+          previousSnapshot,
+          visibleArticleIds: ['v-1', 'v-2'],
+        });
+
+        expect(res, `${action} via ${failure.label}`).toEqual({
+          mode: 'offline',
+        });
+        expect(
+          mocks.enqueueOfflineMutation,
+          `${action} via ${failure.label}`,
+        ).toHaveBeenCalledTimes(1);
+        expect(mocks.enqueueOfflineMutation).toHaveBeenCalledWith(
+          'user-1',
+          expect.objectContaining({
+            articleId,
+            type: action,
+            ...(action === 'boost'
+              ? { articleSnapshot: previousSnapshot }
+              : {}),
+          }),
+        );
+        expect(mocks.addToast).toHaveBeenCalledWith(
+          'Action queued — will sync when you’re online',
+          'info',
+        );
+        expect(hasInFlightOnlineSaves('user-1')).toBe(false);
+        if (action === 'save') {
+          expect(mocks.applyMutationToCachedArticle).not.toHaveBeenCalled();
+        }
+      }
+    }
+
+    // Deterministic HTTP 400 must reject without queuing in outbox and roll back optimistic save safely
+    vi.clearAllMocks();
+    clearOnlineSaves();
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      new Response(JSON.stringify({ message: 'Invalid articleId' }), {
+        status: 400,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+
+    await expect(
+      executeArticleTriage({
+        articleId: 'art-bad-400',
+        action: 'save',
+        scope: 'user-1',
+        cacheSnapshot: {
+          id: 'art-bad-400',
+          url: 'https://example.com/bad-400',
+          title: 'Bad Save',
+          saved: true,
+        },
+        previousSnapshot: {
+          id: 'art-bad-400',
+          url: 'https://example.com/bad-400',
+          title: 'Bad Save',
+          saved: false,
+        },
+      }),
+    ).rejects.toThrow('Request failed');
+
+    expect(mocks.enqueueOfflineMutation).not.toHaveBeenCalled();
+    expect(mocks.applyMutationToCachedArticle).toHaveBeenCalledWith(
+      'user-1',
+      'art-bad-400',
+      'unsave',
+      { rollbackFailedSave: true, previousSaved: false },
+    );
+  });
+
+  it('queues compensating inverse mutations when toast Undo fails with HTTP 401, HTTP 503, TypeError, TimeoutError, or offline state', async () => {
+    const runSuccessfulTriageWithUndo = async (options: {
+      articleId: string;
+      action:
+        | 'save'
+        | 'unsave'
+        | 'read'
+        | 'hide'
+        | 'restore'
+        | 'boost'
+        | 'thumbs_down';
+      previousSnapshot: {
+        id: string;
+        url: string;
+        title: string;
+        read?: boolean;
+        saved?: boolean;
+        hidden?: boolean;
+        thumbs_up?: boolean;
+        boosted?: boolean;
+        thumbs_down?: boolean;
+        rejected?: boolean;
+      };
+      onUndo: () => Promise<void> | void;
+    }) => {
+      mocks.fetchWithCsrf.mockResolvedValueOnce(
+        Response.json({
+          operationId: `op-${options.articleId}`,
+          changes: [
+            {
+              changed: true,
+              after: {
+                read: options.action === 'read',
+                saved: options.action === 'save',
+                hidden:
+                  options.action === 'hide' || options.action === 'thumbs_down',
+                thumbsUp: options.action === 'boost',
+                boosted: options.action === 'boost',
+                thumbsDown: options.action === 'thumbs_down',
+              },
+            },
+          ],
+        }),
+      );
+      await executeArticleTriage({
+        articleId: options.articleId,
+        action: options.action,
+        scope: 'user-1',
+        previousSnapshot: options.previousSnapshot,
+        cacheSnapshot: options.previousSnapshot,
+        onUndo: options.onUndo,
+      });
+      const toastCall = mocks.addToast.mock.calls.at(-1);
+      expect(toastCall?.[3]?.label).toBe('Undo');
+      return toastCall![3].run as () => Promise<void>;
+    };
+
+    // 1. HTTP 401 during Undo -> queues blockedStatus: 401 compensating mutation and redirects to /login
+    const onUndo401 = vi.fn();
+    const undoSave401 = await runSuccessfulTriageWithUndo({
+      articleId: 'art-undo-401',
+      action: 'save',
+      previousSnapshot: {
+        id: 'art-undo-401',
+        url: 'https://example.com/undo-401',
+        title: 'Undo 401',
+        saved: false,
+      },
+      onUndo: onUndo401,
+    });
+    vi.clearAllMocks();
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401 }),
+    );
+    await undoSave401();
+
+    expect(mocks.enqueueOfflineMutation).toHaveBeenCalledWith(
+      'user-1',
+      expect.objectContaining({
+        articleId: 'art-undo-401',
+        type: 'unsave',
+        blockedStatus: 401,
+      }),
+    );
+    expect(getProtectedOnlineSaveIds('user-1').has('art-undo-401')).toBe(false);
+    expect(mocks.goto).toHaveBeenCalledTimes(1);
+    expect(onUndo401).not.toHaveBeenCalled();
+
+    // 2. HTTP 503 during Undo of boost on previously hidden non-liked article -> queues ['unthumbs_up', 'hide'] and runs onUndo
+    const onUndo503 = vi.fn();
+    const undoBoost503 = await runSuccessfulTriageWithUndo({
+      articleId: 'art-undo-503',
+      action: 'boost',
+      previousSnapshot: {
+        id: 'art-undo-503',
+        url: 'https://example.com/undo-503',
+        title: 'Undo Boost 503',
+        hidden: true,
+        thumbs_up: false,
+        boosted: false,
+      },
+      onUndo: onUndo503,
+    });
+    vi.clearAllMocks();
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      new Response('Service Unavailable', { status: 503 }),
+    );
+    await undoBoost503();
+
+    expect(
+      mocks.enqueueOfflineMutation.mock.calls.map(
+        (call) => (call[1] as { type: string }).type,
+      ),
+    ).toEqual(['unthumbs_up', 'hide']);
+    expect(onUndo503).toHaveBeenCalledTimes(1);
+    expect(mocks.invalidate).toHaveBeenCalledWith('app:reader-counts');
+    expect(mocks.addToast).toHaveBeenCalledWith(
+      'Action queued — will sync when you’re online',
+      'info',
+    );
+
+    // 3. Offline (navigator.onLine === false) during Undo of restore on previously rejected article -> queues 'thumbs_down' without network call
+    const onUndoOffline = vi.fn();
+    const undoRestoreOffline = await runSuccessfulTriageWithUndo({
+      articleId: 'art-undo-offline',
+      action: 'restore',
+      previousSnapshot: {
+        id: 'art-undo-offline',
+        url: 'https://example.com/undo-offline',
+        title: 'Undo Restore Offline',
+        hidden: true,
+        rejected: true,
+        thumbs_down: true,
+      },
+      onUndo: onUndoOffline,
+    });
+    vi.clearAllMocks();
+    vi.stubGlobal('navigator', { onLine: false });
+    await undoRestoreOffline();
+
+    expect(mocks.fetchWithCsrf).not.toHaveBeenCalled();
+    expect(mocks.enqueueOfflineMutation).toHaveBeenCalledWith(
+      'user-1',
+      expect.objectContaining({
+        articleId: 'art-undo-offline',
+        type: 'thumbs_down',
+      }),
+    );
+    expect(onUndoOffline).toHaveBeenCalledTimes(1);
+
+    // 4. TimeoutError during Undo of unsave -> caches saved snapshot and queues 'save'
+    vi.stubGlobal('navigator', { onLine: true });
+    const onUndoTimeout = vi.fn();
+    const undoUnsaveTimeout = await runSuccessfulTriageWithUndo({
+      articleId: 'art-undo-timeout',
+      action: 'unsave',
+      previousSnapshot: {
+        id: 'art-undo-timeout',
+        url: 'https://example.com/undo-timeout',
+        title: 'Undo Unsave Timeout',
+        saved: true,
+      },
+      onUndo: onUndoTimeout,
+    });
+    vi.clearAllMocks();
+    mocks.fetchWithCsrf.mockRejectedValueOnce(
+      Object.assign(new Error('Timed out'), { name: 'TimeoutError' }),
+    );
+    await undoUnsaveTimeout();
+
+    expect(mocks.cacheArticles).toHaveBeenCalledWith('user-1', [
+      expect.objectContaining({ id: 'art-undo-timeout', saved: true }),
+    ]);
+    expect(mocks.enqueueOfflineMutation).toHaveBeenCalledWith(
+      'user-1',
+      expect.objectContaining({
+        articleId: 'art-undo-timeout',
+        type: 'save',
+      }),
+    );
+    expect(onUndoTimeout).toHaveBeenCalledTimes(1);
+  });
 });

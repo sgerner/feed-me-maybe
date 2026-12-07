@@ -1,4 +1,5 @@
 import { getDb } from '#lib/server/db/index.ts';
+import { redactSecrets } from '#lib/server/ai/redact.ts';
 import {
   listSavedSearches,
   type SavedSearch,
@@ -23,9 +24,10 @@ export const load: LayoutServerLoad = async ({ locals, depends, url }) => {
   }
 
   const db = getDb();
-  const feeds = db
-    .prepare(
-      `
+  const feeds = (
+    db
+      .prepare(
+        `
       SELECT f.id, f.url, f.title, f.icon_url, f.category, f.enabled,
              f.poll_suspended_reason, f.last_http_status, f.redirected_from_url,
              f.error_count, f.last_fetch_status, f.last_fetch_at, f.last_error,
@@ -37,25 +39,32 @@ export const load: LayoutServerLoad = async ({ locals, depends, url }) => {
       GROUP BY f.id
       ORDER BY COALESCE(NULLIF(TRIM(f.title), ''), f.url) COLLATE NOCASE ASC
     `,
-    )
-    .all() as Array<{
-    id: string;
-    url: string;
-    title: string;
-    icon_url: string | null;
-    category: string | null;
-    enabled: number;
-    poll_suspended_reason: string | null;
-    last_http_status: number | null;
-    redirected_from_url: string | null;
-    error_count: number;
-    last_fetch_status: string | null;
-    last_fetch_at: number | null;
-    last_error: string | null;
-    unread_count: number;
-    saved_count: number;
-    visible_count: number;
-  }>;
+      )
+      .all() as Array<{
+      id: string;
+      url: string;
+      title: string;
+      icon_url: string | null;
+      category: string | null;
+      enabled: number;
+      poll_suspended_reason: string | null;
+      last_http_status: number | null;
+      redirected_from_url: string | null;
+      error_count: number;
+      last_fetch_status: string | null;
+      last_fetch_at: number | null;
+      last_error: string | null;
+      unread_count: number;
+      saved_count: number;
+      visible_count: number;
+    }>
+  ).map((row) => ({
+    ...row,
+    last_error:
+      typeof row.last_error === 'string' && row.last_error
+        ? redactSecrets(row.last_error)
+        : row.last_error,
+  }));
   const isSearchRoute =
     url?.pathname === '/search' ||
     Boolean(url?.pathname?.startsWith('/search/'));

@@ -25,6 +25,7 @@ import {
   WEEKLY_DIGEST_PROMPT_MAX_ARTICLES,
   type WeeklyDigestArticleContext,
 } from '#lib/server/ai/digest-prompts.ts';
+import { sanitizeOutboundUrl } from '#lib/server/ai/redact.ts';
 import type { FeedArticleRow } from '#lib/server/feed/articles.ts';
 import { getPureHideOnOpenArticleIds } from '#lib/server/history.ts';
 import {
@@ -216,6 +217,25 @@ type ArticleSummaryCandidate = {
   content?: string | null;
 };
 
+type DigestFallbackRetrySlot = {
+  signature: string;
+  generatedAt: number;
+  raw: WeeklyDigestRaw;
+  articleIds?: string[];
+  revision?: number;
+  aiConfigRevision?: string;
+};
+
+type DigestHeuristicCacheSlot = {
+  signature: string;
+  generatedAt: number;
+  raw: WeeklyDigestRaw;
+  articleIds?: string[];
+  clusters?: DigestCluster[];
+  deduplicatedArticles?: number;
+  revision?: number;
+};
+
 type DigestCachePayload = {
   signature: string;
   generatedAt: number;
@@ -230,6 +250,8 @@ type DigestCachePayload = {
   revision?: number;
   aiAttempted?: boolean;
   aiConfigRevision?: string;
+  fallbackRetry?: DigestFallbackRetrySlot;
+  heuristicCache?: DigestHeuristicCacheSlot;
 };
 
 const DIGEST_CONTENT_EXCERPT_SQL_CHARS = 8000;
@@ -861,6 +883,185 @@ function isPreservedAiCachePayload(cache: DigestCachePayload | null): boolean {
   );
 }
 
+function isValidFallbackRetrySlot(
+  value: unknown,
+): value is DigestFallbackRetrySlot {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const slot = value as Record<string, unknown>;
+  return (
+    typeof slot.signature === 'string' &&
+    slot.signature.length > 0 &&
+    typeof slot.generatedAt === 'number' &&
+    Number.isFinite(slot.generatedAt) &&
+    Boolean(slot.raw) &&
+    typeof slot.raw === 'object' &&
+    !Array.isArray(slot.raw)
+  );
+}
+
+function isValidHeuristicCacheSlot(
+  value: unknown,
+): value is DigestHeuristicCacheSlot {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const slot = value as Record<string, unknown>;
+  return (
+    typeof slot.signature === 'string' &&
+    slot.signature.length > 0 &&
+    typeof slot.generatedAt === 'number' &&
+    Number.isFinite(slot.generatedAt) &&
+    Boolean(slot.raw) &&
+    typeof slot.raw === 'object' &&
+    !Array.isArray(slot.raw)
+  );
+}
+
+function resolveFallbackRetrySlot(
+  cache: DigestCachePayload | null,
+): DigestFallbackRetrySlot | null {
+  if (!cache) return null;
+  if (isValidFallbackRetrySlot(cache.fallbackRetry)) {
+    return cache.fallbackRetry;
+  }
+  if (
+    !isPreservedAiCachePayload(cache) &&
+    cache.source === 'fallback' &&
+    cache.aiAttempted !== false &&
+    typeof cache.signature === 'string' &&
+    cache.signature.length > 0 &&
+    typeof cache.generatedAt === 'number' &&
+    Number.isFinite(cache.generatedAt) &&
+    cache.raw &&
+    typeof cache.raw === 'object' &&
+    !Array.isArray(cache.raw)
+  ) {
+    return {
+      signature: cache.signature,
+      generatedAt: cache.generatedAt,
+      raw: cache.raw,
+      articleIds: cache.articleIds,
+      revision: cache.revision,
+      aiConfigRevision: cache.aiConfigRevision,
+    };
+  }
+  return null;
+}
+
+function resolveHeuristicCacheSlot(
+  cache: DigestCachePayload | null,
+): DigestHeuristicCacheSlot | null {
+  if (!cache) return null;
+  const nested = isValidHeuristicCacheSlot(cache.heuristicCache)
+    ? cache.heuristicCache
+    : null;
+  if (isPreservedAiCachePayload(cache)) {
+    return nested;
+  }
+  const hasTopLevelHeuristic = Boolean(
+    cache.source === 'fallback' &&
+    cache.aiAttempted !== true &&
+    typeof cache.signature === 'string' &&
+    cache.signature.length > 0 &&
+    typeof cache.generatedAt === 'number' &&
+    Number.isFinite(cache.generatedAt) &&
+    cache.raw &&
+    typeof cache.raw === 'object' &&
+    !Array.isArray(cache.raw),
+  );
+  if (
+    nested &&
+    (!hasTopLevelHeuristic || nested.generatedAt > cache.generatedAt)
+  ) {
+    return nested;
+  }
+  if (hasTopLevelHeuristic) {
+    return {
+      signature: cache.signature,
+      generatedAt: cache.generatedAt,
+      raw: cache.raw,
+      articleIds: cache.articleIds ?? nested?.articleIds,
+      clusters:
+        cache.clusters ??
+        (nested?.signature === cache.signature ? nested.clusters : undefined),
+      deduplicatedArticles:
+        typeof cache.deduplicatedArticles === 'number'
+          ? cache.deduplicatedArticles
+          : nested?.signature === cache.signature
+            ? nested.deduplicatedArticles
+            : undefined,
+      revision: cache.revision ?? nested?.revision,
+    };
+  }
+  return nested;
+}
+
+type ResolvedAuthoritativeCacheSlot = {
+  signature: string;
+  generatedAt: number;
+  windowDays: number;
+  category: string | null;
+  feedId: string | null;
+  articleIds?: string[];
+  clusters?: DigestCluster[];
+  deduplicatedArticles?: number;
+  raw: WeeklyDigestRaw;
+  source: 'ai' | 'fallback';
+  isAi: boolean;
+};
+
+function resolveAuthoritativeCacheSlot(
+  cache: DigestCachePayload | null,
+): ResolvedAuthoritativeCacheSlot | null {
+  if (!cache) return null;
+  if (
+    isPreservedAiCachePayload(cache) &&
+    typeof cache.signature === 'string' &&
+    cache.signature.length > 0 &&
+    typeof cache.generatedAt === 'number' &&
+    Number.isFinite(cache.generatedAt)
+  ) {
+    return {
+      signature: cache.signature,
+      generatedAt: cache.generatedAt,
+      windowDays: cache.windowDays,
+      category: cache.category ?? null,
+      feedId: cache.feedId ?? null,
+      articleIds: cache.articleIds,
+      clusters: cache.clusters,
+      deduplicatedArticles:
+        typeof cache.deduplicatedArticles === 'number'
+          ? cache.deduplicatedArticles
+          : undefined,
+      raw: cache.raw,
+      source: 'ai',
+      isAi: true,
+    };
+  }
+  if (cache.source === 'empty') return null;
+  const heuristic = resolveHeuristicCacheSlot(cache);
+  if (!heuristic) return null;
+  return {
+    signature: heuristic.signature,
+    generatedAt: heuristic.generatedAt,
+    windowDays: cache.windowDays,
+    category: cache.category ?? null,
+    feedId: cache.feedId ?? null,
+    articleIds: heuristic.articleIds,
+    clusters:
+      heuristic.clusters ??
+      (cache.signature === heuristic.signature ? cache.clusters : undefined),
+    deduplicatedArticles:
+      typeof heuristic.deduplicatedArticles === 'number'
+        ? heuristic.deduplicatedArticles
+        : cache.signature === heuristic.signature &&
+            typeof cache.deduplicatedArticles === 'number'
+          ? cache.deduplicatedArticles
+          : undefined,
+    raw: heuristic.raw,
+    source: 'fallback',
+    isAi: false,
+  };
+}
+
 function isPreservedAiHistoryEntry(entry: DigestHistoryEntry): boolean {
   if (entry.source === 'ai') return true;
   if (entry.source === 'fallback' || entry.source === 'empty') return false;
@@ -1191,22 +1392,117 @@ function saveCache(
   db: ReturnType<typeof getDb>,
   key: string,
   cache: DigestCachePayload,
-  options?: { preserveExistingAi?: boolean },
 ): void {
-  if (cache.source === 'fallback') {
-    const existing = loadCache(db, key);
-    if (
-      existing &&
-      isPreservedAiCachePayload(existing) &&
-      (existing.signature === cache.signature || options?.preserveExistingAi)
-    ) {
-      return;
+  const existing = loadCache(db, key);
+  const existingIsAi = isPreservedAiCachePayload(existing);
+  let nextPayload: DigestCachePayload;
+
+  if (cache.source === 'empty') {
+    const {
+      fallbackRetry: _dropRetry,
+      heuristicCache: _dropHeuristic,
+      ...cleanEmpty
+    } = cache;
+    nextPayload = cleanEmpty;
+  } else if (cache.source === 'ai') {
+    const {
+      fallbackRetry: _dropRetry,
+      heuristicCache: _dropHeuristic,
+      ...cleanAi
+    } = cache;
+    nextPayload = {
+      ...cleanAi,
+      ...(isValidHeuristicCacheSlot(existing?.heuristicCache)
+        ? { heuristicCache: existing.heuristicCache }
+        : {}),
+    };
+  } else if (cache.aiAttempted !== false) {
+    const fallbackRetry: DigestFallbackRetrySlot = {
+      signature: cache.signature,
+      generatedAt: cache.generatedAt,
+      raw: cache.raw,
+      ...(cache.articleIds !== undefined
+        ? { articleIds: cache.articleIds }
+        : {}),
+      ...(cache.revision !== undefined ? { revision: cache.revision } : {}),
+      ...(cache.aiConfigRevision !== undefined
+        ? { aiConfigRevision: cache.aiConfigRevision }
+        : {}),
+    };
+    if (existing && existingIsAi) {
+      const {
+        fallbackRetry: _prevRetry,
+        heuristicCache: _prevHeuristic,
+        ...preservedAiFields
+      } = existing;
+      nextPayload = {
+        ...preservedAiFields,
+        ...(isValidHeuristicCacheSlot(existing.heuristicCache)
+          ? { heuristicCache: existing.heuristicCache }
+          : {}),
+        fallbackRetry,
+      };
+    } else {
+      const {
+        fallbackRetry: _dropRetry,
+        heuristicCache: _dropHeuristic,
+        ...baseFallback
+      } = cache;
+      nextPayload = {
+        ...baseFallback,
+        ...(isValidHeuristicCacheSlot(existing?.heuristicCache)
+          ? { heuristicCache: existing.heuristicCache }
+          : {}),
+        fallbackRetry,
+      };
+    }
+  } else {
+    const heuristicCache: DigestHeuristicCacheSlot = {
+      signature: cache.signature,
+      generatedAt: cache.generatedAt,
+      raw: cache.raw,
+      ...(cache.articleIds !== undefined
+        ? { articleIds: cache.articleIds }
+        : {}),
+      ...(cache.clusters !== undefined ? { clusters: cache.clusters } : {}),
+      ...(cache.deduplicatedArticles !== undefined
+        ? { deduplicatedArticles: cache.deduplicatedArticles }
+        : {}),
+      ...(cache.revision !== undefined ? { revision: cache.revision } : {}),
+    };
+    if (existing && existingIsAi) {
+      const {
+        fallbackRetry: _prevRetry,
+        heuristicCache: _prevHeuristic,
+        ...preservedAiFields
+      } = existing;
+      nextPayload = {
+        ...preservedAiFields,
+        ...(isValidFallbackRetrySlot(existing.fallbackRetry)
+          ? { fallbackRetry: existing.fallbackRetry }
+          : {}),
+        heuristicCache,
+      };
+    } else {
+      const {
+        fallbackRetry: _dropRetry,
+        heuristicCache: _dropHeuristic,
+        ...baseHeuristic
+      } = cache;
+      nextPayload = {
+        ...baseHeuristic,
+        ...(isValidFallbackRetrySlot(existing?.fallbackRetry)
+          ? { fallbackRetry: existing.fallbackRetry }
+          : {}),
+        heuristicCache,
+      };
     }
   }
+
   const now = Date.now();
   db.prepare(
     'INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
-  ).run(key, JSON.stringify(cache), now);
+  ).run(key, JSON.stringify(nextPayload), now);
   if (key.startsWith(`${WEEKLY_DIGEST_CACHE_KEY}:`)) {
     db.prepare(
       `DELETE FROM app_settings
@@ -1678,7 +1974,7 @@ function buildArticleContext(
     id: article.id,
     title: clipText(article.title, 180),
     feedTitle: clipText(article.feed_title?.trim() || 'Unknown Feed', 80),
-    sourceUrl: clipText(article.url, 240),
+    sourceUrl: clipText(sanitizeOutboundUrl(article.url), 240),
     summary: clipPlainText(summary, 240),
     categories: parseJsonArray(article.categories),
     read: Boolean(article.read),
@@ -3024,7 +3320,7 @@ function findSnapshotBySignature(
   const fromHistory = history.find(
     (entry) => entry.signature === signature && Boolean(entry.raw),
   );
-  if (fromHistory?.raw) {
+  if (fromHistory?.raw && isPreservedAiHistoryEntry(fromHistory)) {
     return {
       signature: fromHistory.signature,
       generatedAt: fromHistory.generatedAt,
@@ -3044,33 +3340,54 @@ function findSnapshotBySignature(
       "SELECT value FROM app_settings WHERE key = 'weekly_digest_cache' OR key LIKE 'weekly_digest_cache:%' ORDER BY updated_at DESC",
     )
     .all() as Array<{ value: string }>;
+  let fallbackHeuristicSnapshot: StoredDigestSnapshot | null = null;
+
   for (const row of cacheRows) {
     try {
       const parsed = JSON.parse(row.value) as DigestCachePayload;
-      const normalizedRaw = normalizeStoredDigestRaw(parsed?.raw);
-      if (parsed?.signature === signature && normalizedRaw) {
-        return {
-          signature: parsed.signature,
-          generatedAt: parsed.generatedAt,
-          windowDays: parsed.windowDays,
-          category: parsed.category ?? null,
-          feedId: parsed.feedId ?? null,
-          articleIds: parsed.articleIds,
-          clusters: normalizeStoredDigestClusters(parsed.clusters),
-          deduplicatedArticles:
-            typeof parsed.deduplicatedArticles === 'number'
-              ? parsed.deduplicatedArticles
-              : undefined,
-          source: parsed.source,
-          raw: normalizedRaw,
-        };
+      const slot = resolveAuthoritativeCacheSlot(parsed);
+      if (!slot || slot.signature !== signature) continue;
+      const normalizedRaw = normalizeStoredDigestRaw(slot.raw);
+      if (!normalizedRaw) continue;
+      const snapshot: StoredDigestSnapshot = {
+        signature: slot.signature,
+        generatedAt: slot.generatedAt,
+        windowDays: slot.windowDays,
+        category: slot.category,
+        feedId: slot.feedId,
+        articleIds: normalizeStoredArticleIds(slot.articleIds),
+        clusters: normalizeStoredDigestClusters(slot.clusters),
+        deduplicatedArticles: slot.deduplicatedArticles,
+        source: slot.source,
+        raw: normalizedRaw,
+      };
+      if (slot.isAi) {
+        return snapshot;
+      }
+      if (!fallbackHeuristicSnapshot) {
+        fallbackHeuristicSnapshot = snapshot;
       }
     } catch {
       // Ignore malformed cache entries.
     }
   }
 
-  return null;
+  if (fromHistory?.raw) {
+    return {
+      signature: fromHistory.signature,
+      generatedAt: fromHistory.generatedAt,
+      windowDays: fromHistory.windowDays,
+      category: fromHistory.category ?? null,
+      feedId: fromHistory.feedId ?? null,
+      articleIds: fromHistory.articleIds,
+      clusters: fromHistory.clusters,
+      deduplicatedArticles: fromHistory.deduplicatedArticles,
+      source: fromHistory.source,
+      raw: fromHistory.raw,
+    };
+  }
+
+  return fallbackHeuristicSnapshot;
 }
 
 export type InitialDigestPageData =
@@ -3186,30 +3503,65 @@ export async function getWeeklyDigestArticles(
   );
   const activeCacheKey = cacheKey(windowDays, scope);
   const cacheEntry = forceRefresh ? null : loadCache(db, activeCacheKey);
-  const matchingCache = cacheEntry?.signature === signature ? cacheEntry : null;
-  const cachedFallbackIsFresh = Boolean(
-    matchingCache?.source === 'fallback' &&
-    matchingCache.aiAttempted !== false &&
-    (matchingCache.revision ?? 0) === aiState.revision &&
-    (!matchingCache.aiConfigRevision ||
-      matchingCache.aiConfigRevision === aiState.configRevision) &&
-    now - matchingCache.generatedAt < FALLBACK_CACHE_RETRY_MS,
-  );
-  const cached = matchingCache
-    ? isEmptyWindow || matchingCache.source === 'empty'
-      ? matchingCache
-      : aiState.enabled
-        ? isPreservedAiCachePayload(matchingCache) || cachedFallbackIsFresh
-          ? matchingCache
-          : null
-        : matchingCache.source === 'fallback'
-          ? matchingCache
-          : null
-    : null;
+  let cachedHitSlot: {
+    raw: WeeklyDigestRaw;
+    generatedAt: number;
+    aiGenerated: boolean;
+  } | null = null;
 
-  if (cached?.signature === signature) {
+  if (cacheEntry) {
+    if (
+      isEmptyWindow &&
+      cacheEntry.source === 'empty' &&
+      cacheEntry.signature === signature
+    ) {
+      cachedHitSlot = {
+        raw: cacheEntry.raw,
+        generatedAt: cacheEntry.generatedAt,
+        aiGenerated: false,
+      };
+    } else if (!isEmptyWindow && aiState.enabled) {
+      if (
+        isPreservedAiCachePayload(cacheEntry) &&
+        cacheEntry.signature === signature
+      ) {
+        cachedHitSlot = {
+          raw: cacheEntry.raw,
+          generatedAt: cacheEntry.generatedAt,
+          aiGenerated: true,
+        };
+      } else {
+        const retrySlot = resolveFallbackRetrySlot(cacheEntry);
+        if (
+          retrySlot &&
+          retrySlot.signature === signature &&
+          (retrySlot.revision ?? 0) === aiState.revision &&
+          (!retrySlot.aiConfigRevision ||
+            retrySlot.aiConfigRevision === aiState.configRevision) &&
+          now - retrySlot.generatedAt < FALLBACK_CACHE_RETRY_MS
+        ) {
+          cachedHitSlot = {
+            raw: retrySlot.raw,
+            generatedAt: retrySlot.generatedAt,
+            aiGenerated: false,
+          };
+        }
+      }
+    } else if (!isEmptyWindow) {
+      const heuristicSlot = resolveHeuristicCacheSlot(cacheEntry);
+      if (heuristicSlot && heuristicSlot.signature === signature) {
+        cachedHitSlot = {
+          raw: heuristicSlot.raw,
+          generatedAt: heuristicSlot.generatedAt,
+          aiGenerated: false,
+        };
+      }
+    }
+  }
+
+  if (cachedHitSlot) {
     const normalizedCachedRaw =
-      normalizeStoredDigestRaw(cached.raw) ?? cached.raw;
+      normalizeStoredDigestRaw(cachedHitSlot.raw) ?? cachedHitSlot.raw;
     return buildDigestResult(
       normalizedCachedRaw,
       allArticles,
@@ -3218,9 +3570,9 @@ export async function getWeeklyDigestArticles(
       now,
       windowDays,
       true,
-      cached.generatedAt,
+      cachedHitSlot.generatedAt,
       aiState.enabled,
-      !isEmptyWindow && isPreservedAiCachePayload(cached),
+      cachedHitSlot.aiGenerated,
       inclusionCounts,
       clusters,
       history,
@@ -3358,33 +3710,30 @@ export async function getWeeklyDigestArticles(
           source === 'fallback' &&
           existingCache &&
           isPreservedAiCachePayload(existingCache) &&
-          (existingCache.signature === signature || forceRefresh),
+          (aiState.enabled ||
+            existingCache.signature === signature ||
+            forceRefresh),
         );
 
         const persistedClusters = compactDigestClusters(clusters);
 
-        saveCache(
-          db,
-          activeCacheKey,
-          {
-            signature,
-            generatedAt: now,
-            windowDays,
-            ...(category ? { category } : {}),
-            ...(feedId ? { feedId } : {}),
-            articleIds,
-            clusters: persistedClusters,
-            deduplicatedArticles: representatives.length,
-            raw: persistedRaw,
-            source,
-            revision: startedRevision,
-            aiAttempted: aiState.enabled,
-            ...(aiState.enabled && source === 'fallback'
-              ? { aiConfigRevision: startedConfigRevision }
-              : {}),
-          },
-          { preserveExistingAi: forceRefresh },
-        );
+        saveCache(db, activeCacheKey, {
+          signature,
+          generatedAt: now,
+          windowDays,
+          ...(category ? { category } : {}),
+          ...(feedId ? { feedId } : {}),
+          articleIds,
+          clusters: persistedClusters,
+          deduplicatedArticles: representatives.length,
+          raw: persistedRaw,
+          source,
+          revision: startedRevision,
+          aiAttempted: aiState.enabled,
+          ...(aiState.enabled && source === 'fallback'
+            ? { aiConfigRevision: startedConfigRevision }
+            : {}),
+        });
 
         const shouldSkipFallbackHistory =
           preservesExistingAiBriefing ||
@@ -3756,6 +4105,7 @@ type LazyOfflineHistoryCandidate = {
 type ParsedCacheMemoEntry = {
   rawValue: string;
   parsed: DigestCachePayload | null;
+  resolvedSlot: ResolvedAuthoritativeCacheSlot | null;
   normalizedRaw?: WeeklyDigestRaw;
   normalizedClusters?: DigestCluster[];
   clustersNormalized?: boolean;
@@ -3777,15 +4127,24 @@ function parseCachedSlotMemoized(
     return hit;
   }
   let parsed: DigestCachePayload | null = null;
+  let resolvedSlot: ResolvedAuthoritativeCacheSlot | null = null;
   try {
     const candidate = JSON.parse(rawValue) as DigestCachePayload;
-    if (candidate?.raw && typeof candidate.raw === 'object') {
+    if (
+      candidate &&
+      typeof candidate === 'object' &&
+      ((candidate.raw && typeof candidate.raw === 'object') ||
+        (candidate.heuristicCache?.raw &&
+          typeof candidate.heuristicCache.raw === 'object'))
+    ) {
       parsed = candidate;
+      resolvedSlot = resolveAuthoritativeCacheSlot(candidate);
     }
   } catch {
     parsed = null;
+    resolvedSlot = null;
   }
-  const entry: ParsedCacheMemoEntry = { rawValue, parsed };
+  const entry: ParsedCacheMemoEntry = { rawValue, parsed, resolvedSlot };
   if (offlineParsedCacheMemo.size >= MAX_OFFLINE_CACHE_MEMO_SIZE) {
     const oldestKey = offlineParsedCacheMemo.keys().next().value;
     if (oldestKey !== undefined) {
@@ -3935,7 +4294,7 @@ export function getCachedOfflineDigests(
       windowDays: number;
       category: string | null;
       feedId: string | null;
-      cached: DigestCachePayload;
+      cached: ResolvedAuthoritativeCacheSlot;
       memoEntry: ParsedCacheMemoEntry;
       updatedAt: number;
     }
@@ -3945,34 +4304,22 @@ export function getCachedOfflineDigests(
     const meta = parseOfflineCacheKeyMeta(row.key);
     if (!meta) continue;
     const memoEntry = parseCachedSlotMemoized(row.key, row.value);
-    const parsed = memoEntry.parsed;
-    if (!parsed || parsed.source === 'empty') continue;
-    const category = normalizeScopeValue(parsed.category) ?? meta.category;
-    const feedId = normalizeScopeValue(parsed.feedId) ?? meta.feedId;
+    const slot = memoEntry.resolvedSlot;
+    if (!slot) continue;
+    const category = normalizeScopeValue(slot.category) ?? meta.category;
+    const feedId = normalizeScopeValue(slot.feedId) ?? meta.feedId;
     const slotId = buildOfflineDigestRecordId(
       meta.windowDays,
       category,
       feedId,
     );
     const existing = bySlot.get(slotId);
-    if (!existing) {
+    if (!existing || (!existing.cached.isAi && slot.isAi)) {
       bySlot.set(slotId, {
         windowDays: meta.windowDays,
         category,
         feedId,
-        cached: parsed,
-        memoEntry,
-        updatedAt: row.updated_at,
-      });
-    } else if (
-      !isPreservedAiCachePayload(existing.cached) &&
-      isPreservedAiCachePayload(parsed)
-    ) {
-      bySlot.set(slotId, {
-        windowDays: meta.windowDays,
-        category,
-        feedId,
-        cached: parsed,
+        cached: slot,
         memoEntry,
         updatedAt: row.updated_at,
       });
@@ -3981,9 +4328,7 @@ export function getCachedOfflineDigests(
 
   if (bySlot.size === 0 && historyCandidates.length === 0) return [];
   const orderedSlots = [...bySlot.entries()].sort(([, left], [, right]) => {
-    const aiDiff =
-      Number(isPreservedAiCachePayload(right.cached)) -
-      Number(isPreservedAiCachePayload(left.cached));
+    const aiDiff = Number(right.cached.isAi) - Number(left.cached.isAi);
     if (aiDiff !== 0) return aiDiff;
     const unscopedDiff =
       Number(!right.category && !right.feedId) -
@@ -4938,6 +5283,56 @@ export function getCachedDigestNeighbors(
   };
   const isScoped = Boolean(requestedCategory || requestedFeedId);
   const caches: DigestCachePayload[] = [];
+  const neighborAiState = getAiCacheState(db, {
+    skipCredentialDecryption: true,
+  });
+  const pushCacheSlots = (entry: DigestCachePayload | null) => {
+    if (!entry) return;
+    const pushIfNew = (candidate: DigestCachePayload) => {
+      if (
+        candidate.raw &&
+        !caches.some(
+          (item) =>
+            item.signature === candidate.signature &&
+            item.generatedAt === candidate.generatedAt,
+        )
+      ) {
+        caches.push(candidate);
+      }
+    };
+    if (!neighborAiState.enabled) {
+      const heuristic = resolveHeuristicCacheSlot(entry);
+      if (heuristic) {
+        pushIfNew({
+          ...entry,
+          signature: heuristic.signature,
+          generatedAt: heuristic.generatedAt,
+          raw: heuristic.raw,
+          articleIds: heuristic.articleIds ?? entry.articleIds,
+          clusters: heuristic.clusters ?? entry.clusters,
+          deduplicatedArticles:
+            heuristic.deduplicatedArticles ?? entry.deduplicatedArticles,
+          source: 'fallback',
+          aiAttempted: false,
+        });
+      }
+    }
+    pushIfNew(entry);
+    if (neighborAiState.enabled) {
+      const retry = resolveFallbackRetrySlot(entry);
+      if (retry) {
+        pushIfNew({
+          ...entry,
+          signature: retry.signature,
+          generatedAt: retry.generatedAt,
+          raw: retry.raw,
+          articleIds: retry.articleIds ?? entry.articleIds,
+          source: 'fallback',
+          aiAttempted: true,
+        });
+      }
+    }
+  };
   const hasExplicitWindow =
     typeof requestedWindowDays === 'number' &&
     Number.isInteger(requestedWindowDays) &&
@@ -4946,17 +5341,17 @@ export function getCachedDigestNeighbors(
 
   if (hasExplicitWindow) {
     const exact = loadCache(db, cacheKey(requestedWindowDays, scope));
-    if (exact?.raw) caches.push(exact);
+    pushCacheSlots(exact);
     if (caches.length === 0 && isScoped && !requestedCategory) {
       const unscopedFallback = loadCache(db, cacheKey(requestedWindowDays));
-      if (unscopedFallback?.raw) caches.push(unscopedFallback);
+      pushCacheSlots(unscopedFallback);
     }
   } else if (isScoped) {
     const defaultScoped = loadCache(
       db,
       cacheKey(WEEKLY_DIGEST_WINDOW_DAYS, scope),
     );
-    if (defaultScoped?.raw) caches.push(defaultScoped);
+    pushCacheSlots(defaultScoped);
     const otherRows = db
       .prepare(
         "SELECT value FROM app_settings WHERE key LIKE 'weekly_digest_cache:%' ORDER BY updated_at DESC LIMIT 12",
@@ -4966,12 +5361,10 @@ export function getCachedDigestNeighbors(
       try {
         const parsed = JSON.parse(row.value) as DigestCachePayload;
         if (
-          parsed?.raw &&
-          (parsed.category ?? null) === requestedCategory &&
-          (parsed.feedId ?? null) === requestedFeedId &&
-          !caches.some((item) => item.signature === parsed.signature)
+          (parsed?.category ?? null) === requestedCategory &&
+          (parsed?.feedId ?? null) === requestedFeedId
         ) {
-          caches.push(parsed);
+          pushCacheSlots(parsed);
         }
       } catch {
         // Ignore malformed cache entries.
@@ -4979,11 +5372,11 @@ export function getCachedDigestNeighbors(
     }
     if (caches.length === 0 && !requestedCategory) {
       const unscopedPrimary = loadCache(db, WEEKLY_DIGEST_CACHE_KEY);
-      if (unscopedPrimary?.raw) caches.push(unscopedPrimary);
+      pushCacheSlots(unscopedPrimary);
     }
   } else {
     const primary = loadCache(db, WEEKLY_DIGEST_CACHE_KEY);
-    if (primary?.raw) caches.push(primary);
+    pushCacheSlots(primary);
     const otherRows = db
       .prepare(
         "SELECT value FROM app_settings WHERE key LIKE 'weekly_digest_cache:%' ORDER BY updated_at DESC LIMIT 8",
@@ -4992,13 +5385,8 @@ export function getCachedDigestNeighbors(
     for (const row of otherRows) {
       try {
         const parsed = JSON.parse(row.value) as DigestCachePayload;
-        if (
-          parsed?.raw &&
-          !parsed.category &&
-          !parsed.feedId &&
-          !caches.some((item) => item.signature === parsed.signature)
-        ) {
-          caches.push(parsed);
+        if (!parsed?.category && !parsed?.feedId) {
+          pushCacheSlots(parsed);
         }
       } catch {
         // Ignore malformed cache entries.

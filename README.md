@@ -306,7 +306,7 @@ Install the Python check tools in a virtual environment (so `ruff` and `mypy` re
 ```bash
 python3 -m venv .venv
 . .venv/bin/activate
-python -m pip install -r requirements-dev.txt
+python -m pip install --require-hashes --only-binary :all: -r requirements-dev.txt
 ```
 
 Run the full local verification suite matching `.github/workflows/ci.yml`:

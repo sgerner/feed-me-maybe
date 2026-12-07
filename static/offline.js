@@ -21,7 +21,7 @@
   /** @typedef {import('../src/lib/client/recovery.ts').RecoveryArticle} RecoveryArticle */
   /** @typedef {ServiceWorkerRegistration & { sync?: { register: (tag: string) => Promise<void> } }} SyncCapableRegistration */
   /** @typedef {[string, string | string[], IDBIndexParameters | undefined]} StoreIndexDefinition */
-  /** @typedef {{ key: string, value?: string | number }} OfflineMetaEntry */
+  /** @typedef {{ key: string, value?: string | number | boolean | null }} OfflineMetaEntry */
   /**
    * @typedef {{
    *   database: IDBDatabase,
@@ -53,6 +53,7 @@
   let activeDatabase = null;
   /** @type {string | null} */
   let activeScope = null;
+  let activeHideOnOpen = true;
   let syncedSinceOnline = 0;
   let retryExpiredSession = true;
   let sawBlockedReplay = false;
@@ -306,22 +307,28 @@
     if (!scope) {
       return fn();
     }
+    const runSerialized = () => {
+      const previous = outboxLockQueues.get(scope) || Promise.resolve();
+      const result = previous.then(fn, fn);
+      const tail = result.then(
+        () => undefined,
+        () => undefined,
+      );
+      outboxLockQueues.set(scope, tail);
+      void tail.finally(() => {
+        if (outboxLockQueues.get(scope) === tail) {
+          outboxLockQueues.delete(scope);
+        }
+      });
+      return result;
+    };
     if (typeof navigator !== 'undefined' && navigator.locks) {
-      return navigator.locks.request(`feed-me-maybe-outbox:${scope}`, fn);
+      return navigator.locks.request(
+        `feed-me-maybe-outbox:${scope}`,
+        runSerialized,
+      );
     }
-    const previous = outboxLockQueues.get(scope) || Promise.resolve();
-    const result = previous.then(fn, fn);
-    const tail = result.then(
-      () => undefined,
-      () => undefined,
-    );
-    outboxLockQueues.set(scope, tail);
-    void tail.finally(() => {
-      if (outboxLockQueues.get(scope) === tail) {
-        outboxLockQueues.delete(scope);
-      }
-    });
-    return result;
+    return runSerialized();
   }
 
   /**
@@ -409,7 +416,7 @@
               if (
                 retryUnauthorized &&
                 item.state === 'blocked' &&
-                item.blockedStatus === 401
+                (item.blockedStatus === 401 || item.blockedStatus === 403)
               ) {
                 pendingCount += 1;
                 store.put({
@@ -537,7 +544,18 @@
     if (response.status !== 403) {
       return response;
     }
-    const refreshedToken = getCsrfToken();
+    let refreshedToken = getCsrfToken();
+    if (!refreshedToken) {
+      await fetch('/login', {
+        method: 'GET',
+        credentials: 'include',
+        cache: 'no-store',
+        ...(typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal
+          ? { signal: AbortSignal.timeout(15_000) }
+          : {}),
+      }).catch(() => null);
+      refreshedToken = getCsrfToken();
+    }
     if (!refreshedToken || refreshedToken === initialToken) {
       return response;
     }
@@ -634,7 +652,7 @@
           metaStore.getAll()
         );
         allMetaReq.onsuccess = () => {
-          /** @type {Map<string, string | number | undefined>} */
+          /** @type {Map<string, OfflineMetaEntry['value']>} */
           const byKey = new Map();
           for (const entry of allMetaReq.result || []) {
             byKey.set(entry.key, entry.value);
@@ -851,7 +869,7 @@
           outboxStore.getAll()
         );
         outboxReq.onsuccess = () => {
-          /** @type {Map<string, string | number | undefined>} */
+          /** @type {Map<string, OfflineMetaEntry['value']>} */
           const byKey = new Map();
           for (const entry of metaReq.result || []) {
             byKey.set(entry.key, entry.value);
@@ -922,7 +940,18 @@
           for (const article of scopedArticles) {
             const clone = { ...article };
             for (const mut of activeByArticleId.get(article.id) || []) {
-              applyActionToRecord(clone, mut.type);
+              applyActionToRecord(
+                clone,
+                mut.type,
+                mut.type === 'open'
+                  ? {
+                      hideOnOpen:
+                        typeof mut.hideOnOpen === 'boolean'
+                          ? mut.hideOnOpen
+                          : activeHideOnOpen,
+                    }
+                  : undefined,
+              );
             }
             if (clone.saved !== true) continue;
             if (serverSavedIds.has(article.id)) continue;
@@ -1345,27 +1374,25 @@
                 );
               };
               const commitWrites = () => {
-                for (const id of removedIds) outboxStore.delete(id);
-                if (updated.length === 0) {
-                  finishReadAll();
-                  return;
-                }
-                let pendingGets = updated.length;
-                for (const item of updated) {
-                  const existingReq =
-                    /** @type {IDBRequest<OfflineMutation | undefined>} */ (
-                      outboxStore.get(item.id)
-                    );
-                  existingReq.onsuccess = () => {
-                    if (existingReq.result) {
+                const existingReq =
+                  /** @type {IDBRequest<OfflineMutation[]>} */ (
+                    outboxStore.getAll()
+                  );
+                existingReq.onsuccess = () => {
+                  const currentIds = new Set(
+                    (existingReq.result || []).map((entry) => entry.id),
+                  );
+                  for (const id of removedIds) {
+                    outboxStore.delete(id);
+                    currentIds.delete(id);
+                  }
+                  for (const item of updated) {
+                    if (currentIds.has(item.id)) {
                       outboxStore.put(item);
                     }
-                    pendingGets -= 1;
-                    if (pendingGets === 0) {
-                      finishReadAll();
-                    }
-                  };
-                }
+                  }
+                  finishReadAll();
+                };
               };
               if (metaStore) {
                 const scopeReq =
@@ -1597,7 +1624,7 @@
       status.textContent = 'Back online. Reload online to refresh your feeds.';
     }
     const delegatedToWorker = await requestOfflineSync(scope);
-    if (!delegatedToWorker && pendingCount > 0) {
+    if (!delegatedToWorker && (pendingCount > 0 || sawBlockedReplay)) {
       const result = await replayOutboxDirectlyWithRollbackRecovery(
         database,
         scope,
@@ -1778,6 +1805,19 @@
   }
 
   /**
+   * @param {unknown} value
+   * @returns {boolean}
+   */
+  function parseStoredHideOnOpen(value) {
+    if (value === undefined || value === null) {
+      return true;
+    }
+    if (typeof value === 'boolean') return value;
+    if (typeof value === 'number') return value !== 0;
+    return value === 'true' || value === '1';
+  }
+
+  /**
    * @param {IDBDatabase} database
    * @returns {Promise<OfflineLibraryData>}
    */
@@ -1790,7 +1830,7 @@
         resolve({
           database,
           scope: null,
-          hideOnOpen: false,
+          hideOnOpen: true,
           articles: [],
           digests: [],
           outbox: [],
@@ -1834,6 +1874,7 @@
         let defaultSort = 'ranked';
         /** @type {'all' | 'unread'} */
         let defaultFeedFilter = 'all';
+        let hideOnOpen = true;
         if (
           trimmedScope &&
           allMetaRequest &&
@@ -1844,6 +1885,7 @@
               .filter((entry) => entry && typeof entry.key === 'string')
               .map((entry) => [entry.key, entry.value]),
           );
+          const storedHide = metaMap.get('hide-on-open:' + trimmedScope);
           const storedSort = metaMap.get(
             'default-article-sort:' + trimmedScope,
           );
@@ -1851,7 +1893,7 @@
             'default-feed-filter:' + trimmedScope,
           );
           const rawSummary = metaMap.get('layout-feed-summary:' + trimmedScope);
-          /** @type {{ globalSettings?: { defaultArticleSort?: string, defaultFeedFilter?: string } } | null} */
+          /** @type {{ globalSettings?: { hideOnOpen?: boolean | number | string | null, defaultArticleSort?: string, defaultFeedFilter?: string } } | null} */
           let parsedSummary = null;
           if (typeof rawSummary === 'string' && rawSummary) {
             try {
@@ -1860,6 +1902,11 @@
               parsedSummary = null;
             }
           }
+          const candidateHide =
+            storedHide !== undefined
+              ? storedHide
+              : parsedSummary?.globalSettings?.hideOnOpen;
+          hideOnOpen = parseStoredHideOnOpen(candidateHide);
           const candidateSort =
             storedSort !== undefined
               ? storedSort
@@ -1887,16 +1934,6 @@
             feeds = parseStoredFeedMetadata(feedMetaValue);
           }
         }
-        const hideEntry =
-          trimmedScope && allMetaRequest && Array.isArray(allMetaRequest.result)
-            ? allMetaRequest.result.find(
-                (entry) =>
-                  entry && entry.key === `hide-on-open:${trimmedScope}`,
-              )
-            : undefined;
-        const rawHide = hideEntry && hideEntry.value;
-        const hideOnOpen =
-          rawHide === 1 || rawHide === '1' || rawHide === 'true';
         resolve({
           database,
           scope: trimmedScope || null,
@@ -2760,8 +2797,9 @@
   /**
    * @param {CachedArticle} article
    * @param {OfflineMutationType} type
+   * @param {{ hideOnOpen?: boolean }} [options]
    */
-  function applyActionToRecord(article, type) {
+  function applyActionToRecord(article, type, options) {
     const isHistoryEligible = () => {
       if (
         !article.read ||
@@ -2782,7 +2820,24 @@
       );
     };
 
-    if (type === 'open' || type === 'read') {
+    if (type === 'open') {
+      const canAutoHide =
+        Boolean(options && options.hideOnOpen) &&
+        !article.saved &&
+        article.cleared_at == null &&
+        !article.thumbs_down &&
+        !article.rejected &&
+        article.hide_reason !== 'manual_hide' &&
+        article.hide_reason !== 'preference_model';
+      article.read = true;
+      article.read_at = article.read_at || Date.now();
+      article.history_cached = true;
+      if (canAutoHide) {
+        article.hidden = true;
+        article.hide_on_open = true;
+        article.hide_reason = 'hide_on_open';
+      }
+    } else if (type === 'read') {
       article.read = true;
       article.read_at = article.read_at || Date.now();
       article.history_cached = true;
@@ -2824,6 +2879,9 @@
       }
     } else if (type === 'thumbs_up') {
       const wasRejected = Boolean(article.thumbs_down || article.rejected);
+      if (wasRejected) {
+        article.boosted = false;
+      }
       article.thumbs_up = true;
       article.thumbs_down = false;
       article.rejected = false;
@@ -2838,8 +2896,10 @@
       }
     } else if (type === 'unthumbs_up') {
       article.thumbs_up = false;
+      article.boosted = false;
     } else if (type === 'boost') {
       article.thumbs_up = true;
+      article.boosted = true;
       article.thumbs_down = false;
       article.rejected = false;
       article.hidden = false;
@@ -2852,6 +2912,7 @@
       article.thumbs_down = true;
       article.rejected = true;
       article.thumbs_up = false;
+      article.boosted = false;
       article.hidden = true;
       article.hide_on_open = false;
       article.history_cached = false;
@@ -2883,7 +2944,30 @@
     };
     delete rewritten.hideOnOpen;
     delete rewritten.visibleArticleIds;
+    delete rewritten.clearedRejection;
+    delete rewritten.cancelledOpen;
     return rewritten;
+  }
+
+  /**
+   * @param {OfflineMutation} target
+   * @param {OfflineMutation | undefined} source
+   * @returns {OfflineMutation}
+   */
+  function withInheritedOfflineAuthBlock(target, source) {
+    if (
+      source?.state === 'blocked' &&
+      source.blockedStatus === 401 &&
+      target.state === 'pending'
+    ) {
+      return {
+        ...target,
+        state: 'blocked',
+        blockedStatus: 401,
+        lastError: source.lastError || 'Unauthorized',
+      };
+    }
+    return target;
   }
 
   /**
@@ -2891,9 +2975,10 @@
    * @param {string | null | undefined} scope
    * @param {CachedArticle | null | undefined} article
    * @param {OfflineMutationType} type
+   * @param {{ hideOnOpen?: boolean, preActionRejected?: boolean }} [options]
    * @returns {Promise<boolean>}
    */
-  async function queueOfflineAction(database, scope, article, type) {
+  async function queueOfflineAction(database, scope, article, type, options) {
     if (!database || !scope || !article?.id) {
       return false;
     }
@@ -2934,6 +3019,10 @@
                     );
                   allOutboxReq.onsuccess = () => {
                     queued = true;
+                    const wasArticleRejected =
+                      options?.preActionRejected !== undefined
+                        ? Boolean(options.preActionRejected)
+                        : Boolean(article.thumbs_down || article.rejected);
                     const existing = (allOutboxReq.result || [])
                       .filter((item) => item.scope === scope)
                       .sort(compareMutations);
@@ -2969,6 +3058,13 @@
                           (type === 'restore' || type === 'unhide') &&
                           item.type === 'open'
                         ) {
+                          if (
+                            !authSource &&
+                            item.state === 'blocked' &&
+                            item.blockedStatus === 401
+                          ) {
+                            authSource = item;
+                          }
                           if (item.hideOnOpen !== false) {
                             const updatedOpen = { ...item, hideOnOpen: false };
                             existing[index] = updatedOpen;
@@ -2995,15 +3091,13 @@
                         }
                       }
                       const absorbed = existing[absorbedIntoIndex];
-                      if (authSource && absorbed.state === 'pending') {
-                        const blockedAbsorbed = {
-                          ...absorbed,
-                          state: /** @type {const} */ ('blocked'),
-                          blockedStatus: 401,
-                          lastError: authSource.lastError || 'Unauthorized',
-                        };
-                        existing[absorbedIntoIndex] = blockedAbsorbed;
-                        outboxStore.put(blockedAbsorbed);
+                      const nextAbsorbed = withInheritedOfflineAuthBlock(
+                        absorbed,
+                        authSource,
+                      );
+                      if (nextAbsorbed !== absorbed) {
+                        existing[absorbedIntoIndex] = nextAbsorbed;
+                        outboxStore.put(nextAbsorbed);
                       }
                       hasAuthBlock = existing.some(
                         (item) =>
@@ -3011,13 +3105,37 @@
                           (item.blockedStatus === 401 ||
                             item.blockedStatus === 403),
                       );
-                      applyActionToRecord(article, type);
+                      applyActionToRecord(article, type, options);
                       articleStore.put(article);
                       return;
                     }
 
+                    const hideGroupKey = `${article.id}:hide`;
+                    const thumbsUpGroupKey = `${article.id}:thumbs_up`;
                     /** @type {OfflineMutation | undefined} */
                     let previousAuthBlocked;
+                    let hasNewerHideGroup = false;
+                    let hasNewerThumbsUpGroup = false;
+                    let clearedRejection =
+                      type === 'thumbs_up' && wasArticleRejected;
+                    let cancelledOpen = false;
+                    /** @type {number[]} */
+                    const rewrittenIndices = [];
+
+                    /** @param {number} removeIndex */
+                    const spliceExistingAt = (removeIndex) => {
+                      existing.splice(removeIndex, 1);
+                      for (
+                        let idx = 0;
+                        idx < rewrittenIndices.length;
+                        idx += 1
+                      ) {
+                        if (rewrittenIndices[idx] > removeIndex) {
+                          rewrittenIndices[idx] -= 1;
+                        }
+                      }
+                    };
+
                     for (
                       let index = existing.length - 1;
                       index >= 0;
@@ -3025,31 +3143,83 @@
                     ) {
                       const item = existing[index];
                       if (item.articleId !== article.id) continue;
-                      if (type === 'read' && item.type === 'unread') {
+                      const itemIsHideGroup = item.dedupeKey === hideGroupKey;
+                      const itemIsThumbsUpGroup =
+                        item.dedupeKey === thumbsUpGroupKey;
+
+                      if (
+                        type === 'read' &&
+                        item.type === 'unread' &&
+                        !item.cancelledOpen
+                      ) {
                         continue;
                       }
-                      if (type === 'unthumbs_up' && item.type === 'thumbs_up') {
+                      if (
+                        type === 'unthumbs_up' &&
+                        item.type === 'thumbs_up' &&
+                        !item.clearedRejection
+                      ) {
+                        if (
+                          !previousAuthBlocked &&
+                          item.state === 'blocked' &&
+                          item.blockedStatus === 401
+                        ) {
+                          previousAuthBlocked = item;
+                        }
+                        hasNewerThumbsUpGroup = true;
                         continue;
                       }
-                      if (type === 'unthumbs_up' && item.type === 'boost') {
-                        const rewritten = rewriteOfflineMutationType(
-                          item,
-                          'restore',
-                        );
-                        existing[index] = rewritten;
-                        outboxStore.put(rewritten);
+                      if (
+                        type === 'unthumbs_up' &&
+                        (item.type === 'boost' ||
+                          (item.type === 'thumbs_up' && item.clearedRejection))
+                      ) {
+                        if (
+                          !previousAuthBlocked &&
+                          item.state === 'blocked' &&
+                          item.blockedStatus === 401
+                        ) {
+                          previousAuthBlocked = item;
+                        }
+                        if (!hasNewerHideGroup) {
+                          const rewritten = rewriteOfflineMutationType(
+                            item,
+                            'restore',
+                          );
+                          existing[index] = rewritten;
+                          outboxStore.put(rewritten);
+                          rewrittenIndices.push(index);
+                          hasNewerHideGroup = true;
+                        } else {
+                          outboxStore.delete(item.id);
+                          spliceExistingAt(index);
+                        }
                         continue;
                       }
                       if (
                         (type === 'restore' || type === 'unhide') &&
                         item.type === 'thumbs_down'
                       ) {
-                        const rewritten = rewriteOfflineMutationType(
-                          item,
-                          'unthumbs_up',
-                        );
-                        existing[index] = rewritten;
-                        outboxStore.put(rewritten);
+                        if (
+                          !previousAuthBlocked &&
+                          item.state === 'blocked' &&
+                          item.blockedStatus === 401
+                        ) {
+                          previousAuthBlocked = item;
+                        }
+                        if (!hasNewerThumbsUpGroup) {
+                          const rewritten = rewriteOfflineMutationType(
+                            item,
+                            'unthumbs_up',
+                          );
+                          existing[index] = rewritten;
+                          outboxStore.put(rewritten);
+                          rewrittenIndices.push(index);
+                          hasNewerThumbsUpGroup = true;
+                        } else {
+                          outboxStore.delete(item.id);
+                          spliceExistingAt(index);
+                        }
                         continue;
                       }
                       if (
@@ -3058,6 +3228,13 @@
                           type === 'restore') &&
                         item.type === 'open'
                       ) {
+                        if (
+                          !previousAuthBlocked &&
+                          item.state === 'blocked' &&
+                          item.blockedStatus === 401
+                        ) {
+                          previousAuthBlocked = item;
+                        }
                         if (item.hideOnOpen !== false) {
                           const rewritten = { ...item, hideOnOpen: false };
                           existing[index] = rewritten;
@@ -3071,6 +3248,8 @@
                           item.type === 'restore' ||
                           item.type === 'unhide')
                       ) {
+                        if (itemIsHideGroup) hasNewerHideGroup = true;
+                        if (itemIsThumbsUpGroup) hasNewerThumbsUpGroup = true;
                         continue;
                       }
                       if (
@@ -3084,10 +3263,35 @@
                         ) {
                           previousAuthBlocked = item;
                         }
+                        if (
+                          type === 'thumbs_up' &&
+                          item.type === 'thumbs_down'
+                        ) {
+                          clearedRejection = true;
+                        }
+                        if (type === 'unread' && item.type === 'open') {
+                          cancelledOpen = true;
+                        }
                         outboxStore.delete(item.id);
-                        existing.splice(index, 1);
+                        spliceExistingAt(index);
+                        continue;
+                      }
+                      if (itemIsHideGroup) hasNewerHideGroup = true;
+                      if (itemIsThumbsUpGroup) hasNewerThumbsUpGroup = true;
+                    }
+
+                    for (const rwIndex of rewrittenIndices) {
+                      const currentRw = existing[rwIndex];
+                      const nextRw = withInheritedOfflineAuthBlock(
+                        currentRw,
+                        previousAuthBlocked,
+                      );
+                      if (nextRw !== currentRw) {
+                        existing[rwIndex] = nextRw;
+                        outboxStore.put(nextRw);
                       }
                     }
+
                     const nextSeq =
                       Math.max(
                         Number((seqReq.result && seqReq.result.value) || 0),
@@ -3105,6 +3309,16 @@
                       scope,
                       articleId: article.id,
                       type,
+                      ...(type === 'open' &&
+                      typeof options?.hideOnOpen === 'boolean'
+                        ? { hideOnOpen: options.hideOnOpen }
+                        : {}),
+                      ...(type === 'thumbs_up' && clearedRejection
+                        ? { clearedRejection: true }
+                        : {}),
+                      ...(type === 'unread' && cancelledOpen
+                        ? { cancelledOpen: true }
+                        : {}),
                       dedupeKey,
                       sequence: nextSeq,
                       queuedAt: now,
@@ -3129,7 +3343,7 @@
                       );
                     outboxStore.put(mutation);
                     metaStore.put({ key: seqKey, value: nextSeq });
-                    applyActionToRecord(article, type);
+                    applyActionToRecord(article, type, options);
                     articleStore.put(article);
                   };
                 };
@@ -3148,6 +3362,15 @@
         }
         return undefined;
       });
+    } else if (
+      txOutcome.queued &&
+      txOutcome.hasAuthBlock &&
+      navigator.onLine !== false &&
+      !navigator.serviceWorker?.controller
+    ) {
+      void Promise.resolve()
+        .then(() => replayOutboxDirectly(database, scope))
+        .then(applyReplayResultStatus);
     }
     return txOutcome.queued;
   }
@@ -5134,7 +5357,7 @@
    * @param {IDBDatabase} database
    * @param {string | null} scope
    * @param {boolean} [autoRead]
-   * @param {{ autoStartSpeech?: boolean }} [readerOptions]
+   * @param {{ autoStartSpeech?: boolean, hideOnOpen?: boolean }} [readerOptions]
    */
   function renderReader(
     articles,
@@ -5165,6 +5388,10 @@
     if (heading) {
       heading.textContent = article.title || 'Untitled story';
     }
+    const effectiveHideOnOpen =
+      typeof readerOptions.hideOnOpen === 'boolean'
+        ? readerOptions.hideOnOpen
+        : activeHideOnOpen;
     if (
       autoRead &&
       !article.read &&
@@ -5172,13 +5399,34 @@
       !article.rejected &&
       !article.thumbs_down
     ) {
+      const prevState = {
+        read: article.read,
+        read_at: article.read_at,
+        history_cached: article.history_cached,
+        hidden: article.hidden,
+        hide_on_open: article.hide_on_open,
+        hide_reason: article.hide_reason,
+      };
+      const preActionRejected = Boolean(
+        article.thumbs_down || article.rejected,
+      );
       if (scope) {
-        article.read = true;
+        applyActionToRecord(article, 'open', {
+          hideOnOpen: effectiveHideOnOpen,
+        });
       }
-      queueOfflineAction(database, scope, article, 'read')
+      queueOfflineAction(database, scope, article, 'open', {
+        hideOnOpen: effectiveHideOnOpen,
+        preActionRejected,
+      })
         .then((queued) => {
           if (!queued && scope) {
-            article.read = false;
+            article.read = prevState.read;
+            article.read_at = prevState.read_at;
+            article.history_cached = prevState.history_cached;
+            article.hidden = prevState.hidden;
+            article.hide_on_open = prevState.hide_on_open;
+            article.hide_reason = prevState.hide_reason;
           }
         })
         .catch(() => undefined);
@@ -8586,19 +8834,7 @@
           typeof mutation.hideOnOpen === 'boolean'
             ? mutation.hideOnOpen
             : defaultHideOnOpen;
-        applyActionToRecord(article, 'open');
-        if (
-          shouldHide &&
-          article.cleared_at == null &&
-          !article.thumbs_down &&
-          !article.rejected &&
-          article.hide_reason !== 'manual_hide' &&
-          article.hide_reason !== 'preference_model'
-        ) {
-          article.hidden = true;
-          article.hide_on_open = true;
-          article.hide_reason = 'hide_on_open';
-        }
+        applyActionToRecord(article, 'open', { hideOnOpen: shouldHide });
       } else {
         applyActionToRecord(article, mutation.type);
       }
@@ -8621,6 +8857,7 @@
       }) => {
         activeDatabase = database;
         activeScope = scope;
+        activeHideOnOpen = hideOnOpen;
         /**
          * @template {{ scope: string, cacheVersion: string }} T
          * @param {T} item
@@ -8697,6 +8934,9 @@
                 item.state === 'blocked'),
           )
           .sort(compareMutations);
+        if (activeOutbox.some((item) => item.state === 'blocked')) {
+          sawBlockedReplay = true;
+        }
         /** @type {Map<string, OfflineMutation[]>} */
         const outboxByArticleId = new Map();
         for (const mutation of activeOutbox) {
@@ -8938,7 +9178,7 @@
           }
 
           if (path.startsWith('/articles/')) {
-            renderReader(ownArticles, database, scope);
+            renderReader(ownArticles, database, scope, true, { hideOnOpen });
           } else if (path === '/digest') {
             renderDigest(
               digests.filter(isOwned),
