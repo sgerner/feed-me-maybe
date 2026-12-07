@@ -911,6 +911,35 @@ describe('selected ranking provider', () => {
         'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
       ).run(`reset-hide-${i}`, artId, 'hide', now, '{}');
     }
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'preferred-feed',
+      'https://example.com/preferred.xml',
+      'Preferred Feed',
+      now,
+      now,
+    );
+    for (let i = 1; i <= 3; i++) {
+      const prefArtId = `reset-pref-${i}`;
+      db.prepare(
+        `INSERT INTO articles
+           (id, feed_id, url, title, read, saved, thumbs_up, fetched_at, created_at, updated_at)
+         VALUES (?, 'preferred-feed', ?, ?, 1, 1, 1, ?, ?, ?)`,
+      ).run(
+        prefArtId,
+        `https://example.com/${prefArtId}`,
+        `Preferred ${i}`,
+        now,
+        now,
+        now,
+      );
+      for (const type of ['open', 'save', 'thumbs_up'] as const) {
+        db.prepare(
+          'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+        ).run(`reset-${type}-${i}`, prefArtId, type, now, '{}');
+      }
+    }
 
     expect(applySettingsMutation('reset_training', 'true').success).toBe(true);
 
@@ -932,6 +961,7 @@ describe('selected ranking provider', () => {
         .get('jev-target'),
     ).toEqual({ jev_score: 0.64 });
     expect(capturedBody).not.toContain('Avoided Feed');
+    expect(capturedBody).not.toContain('Preferred Feed');
     const parsedPayload = JSON.parse(capturedBody) as {
       state: { reader_profile: Record<string, unknown> };
     };
