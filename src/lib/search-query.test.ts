@@ -23,7 +23,6 @@ import {
   isReadOnlySearchQuery,
   isSavedSearchLoaded,
   isUnreadOnlyStream,
-  matchesOfflineSearchArticle,
   MAX_SEARCH_LENGTH,
   normalizeFtsSearchQuery,
   parseSearchQuery,
@@ -1680,18 +1679,6 @@ describe('lazy offline field tokenization and revision/hash token cache', () => 
       expect(feedRenamed.articles.map((a) => a.id)).toEqual(['doc-1']);
       // 3 query words + 2 changed metadata fields (feedTitle + category) = 5 calls; content HTML was NOT re-tokenized
       expect(normalizeSpy).toHaveBeenCalledTimes(5);
-
-      // Updated feedCategoryById in matchesOfflineSearchArticle also recomputes category while reusing content tokens
-      const singleClone = makeSnapshot()[0]!;
-      const parsedCat = parseSearchQuery('benchmarks ebpf');
-      normalizeSpy.mockClear();
-      expect(
-        matchesOfflineSearchArticle(singleClone, parsedCat, {
-          'feed-sys': 'Benchmarks',
-        }),
-      ).toBe(true);
-      // 2 query words + 2 feed/category differences (no fallbackFeed title -> empty feedTitle skips normalize, category changed -> 1 call) = 3 calls
-      expect(normalizeSpy).toHaveBeenCalledTimes(3);
 
       // Crawled body hydration (different length) invalidates content slot automatically
       normalizeSpy.mockClear();

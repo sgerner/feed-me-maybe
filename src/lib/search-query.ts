@@ -3272,10 +3272,7 @@ function evaluateSingleArticleMatch(
   const getResolvedFeedCategory = (): string => {
     if (cachedResolvedFeedCategory === undefined) {
       cachedResolvedFeedCategory = normalizeCategory(
-        article.feed_category ??
-          fallbackFeed?.category ??
-          (article.feed_id ? feedCategoryById?.[article.feed_id] : '') ??
-          '',
+        article.feed_category ?? fallbackFeed?.category ?? '',
       );
     }
     return cachedResolvedFeedCategory;
