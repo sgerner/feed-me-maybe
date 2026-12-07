@@ -357,7 +357,17 @@ export function pruneOperationalHistory(now: number): void {
              type = 'jev_process'
              AND NOT (
                (
-                 (status = 'completed' AND json_valid(payload) = 1 AND COALESCE(json_extract(payload, '$.backfill'), 0) = 1)
+                 (
+                   status = 'completed'
+                   AND json_valid(payload) = 1
+                   AND COALESCE(json_extract(payload, '$.backfill'), 0) = 1
+                   AND CASE WHEN json_valid(result) = 1
+                            THEN COALESCE(json_extract(result, '$.skipped'), 0)
+                            ELSE 0 END != 1
+                   AND CASE WHEN json_valid(result) = 1
+                            THEN COALESCE(json_extract(result, '$.processed'), 1)
+                            ELSE 1 END != 0
+                 )
                  OR (status = 'failed' AND json_valid(payload) = 1 AND COALESCE(json_extract(payload, '$.backfillRecovery'), 0) = 1)
                )
                AND EXISTS (

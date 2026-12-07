@@ -1,14 +1,16 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import {
   fetchSafe,
   MAX_JSON_RESPONSE_BYTES,
   readResponseText,
 } from '#lib/server/network.ts';
 import {
-  DEFAULT_MAX_RETRY_DELAY_MS,
-  parseRetryValue,
-  ProviderHttpError,
-  retryAtFromHeader,
+  buildInlineProviderHttpError,
+  hasInlineError,
+  isObjectRecord,
+  readNonOkProviderHttpError,
 } from './provider-error';
+import { redactSecrets } from './redact';
 import fs from 'node:fs';
 import { buildRankingPreferenceInput } from '#lib/server/ai/preference-input.ts';
 import { getDb } from '#lib/server/db/index.ts';
@@ -68,6 +70,25 @@ type ScoredFeedbackSnapshot = {
 const MAX_SCORED_SNAPSHOTS = 1000;
 const scoredFeedbackSnapshots = new Map<string, ScoredFeedbackSnapshot>();
 
+type JevRunObserver = {
+  entered: boolean;
+  stored: boolean;
+};
+
+const jevRunObserverStorage = new AsyncLocalStorage<JevRunObserver>();
+
+export async function observeJevArticleRun<T>(
+  fn: () => Promise<T>,
+): Promise<{ value: T; entered: boolean; stored: boolean }> {
+  const observer: JevRunObserver = { entered: false, stored: false };
+  const value = await jevRunObserverStorage.run(observer, fn);
+  return {
+    value,
+    entered: observer.entered,
+    stored: observer.stored,
+  };
+}
+
 export function clearReaderProfileCache(): void {
   readerProfileCache = null;
   scoredFeedbackSnapshots.clear();
@@ -111,6 +132,9 @@ type ArticleJevRow = {
   categories: string | null;
   published_at: number | null;
   fetched_at: number;
+  hidden: number;
+  rejected: number;
+  thumbs_down: number;
   feed_title: string | null;
   feed_category: string | null;
   ai_summary: string | null;
@@ -396,6 +420,9 @@ function getArticle(articleId: string): ArticleJevRow | undefined {
         SELECT a.title, a.summary, a.content, length(a.content) AS content_length,
                a.author, a.categories,
                a.published_at, a.fetched_at,
+               COALESCE(a.hidden, 0) AS hidden,
+               COALESCE(a.rejected, 0) AS rejected,
+               COALESCE(a.thumbs_down, 0) AS thumbs_down,
                COALESCE(NULLIF(TRIM(f.title), ''), f.url) AS feed_title, f.category AS feed_category,
                am.summary AS ai_summary, am.analysis_status AS ai_analysis_status,
                am.processed_at AS ai_processed_at, am.topics AS ai_topics,
@@ -455,10 +482,15 @@ function buildState(article: ArticleJevRow): Record<string, unknown> {
   );
 }
 
-function truncateError(error: unknown): string {
-  const message = error instanceof Error ? error.message : String(error);
+function truncateError(
+  error: unknown,
+  extraSecrets: Array<string | null | undefined> = [],
+): string {
+  const rawMessage = error instanceof Error ? error.message : String(error);
+  const redacted = redactSecrets(rawMessage, extraSecrets);
   return (
-    message.replace(/\s+/g, ' ').trim().slice(0, 500) || 'Unknown ranking error'
+    redacted.replace(/\s+/g, ' ').trim().slice(0, 500) ||
+    'Unknown ranking error'
   );
 }
 
@@ -478,6 +510,7 @@ async function requestRankingScore(
   const endpoint = provider === 'jev' ? getJevEndpoint() : SUBQ_ENDPOINT;
   const model = provider === 'jev' ? JEV_MODEL : SUBQ_MODEL;
   const providerName = provider === 'jev' ? 'TypeSafe' : 'SubQ';
+  const providerLabel = `${providerName} API`;
   const { response } = await fetchSafe(
     endpoint,
     {
@@ -497,37 +530,64 @@ async function requestRankingScore(
   );
 
   if (!response.ok) {
-    const now = Date.now();
-    await response.body?.cancel();
-    throw new ProviderHttpError(
-      `${providerName} API returned HTTP ${response.status}`,
-      response.status,
-      retryAtFromHeader(
-        response.headers.get('retry-after'),
-        now,
-        DEFAULT_MAX_RETRY_DELAY_MS,
-      ) ??
-        parseRetryValue(
-          response.headers.get('x-ratelimit-reset'),
-          now,
-          DEFAULT_MAX_RETRY_DELAY_MS,
-        ) ??
-        parseRetryValue(
-          response.headers.get('ratelimit-reset'),
-          now,
-          DEFAULT_MAX_RETRY_DELAY_MS,
-        ),
-    );
+    throw await readNonOkProviderHttpError(response, {
+      providerLabel,
+      extraSecrets: [apiKey],
+    });
   }
 
-  const data = JSON.parse(
-    await readResponseText(response, MAX_JSON_RESPONSE_BYTES),
-  ) as {
+  const rawBody = await readResponseText(response, MAX_JSON_RESPONSE_BYTES);
+  let parsedBody: unknown;
+  try {
+    parsedBody = JSON.parse(rawBody);
+  } catch {
+    const detail = redactSecrets(rawBody.replace(/\s+/g, ' ').trim(), [
+      apiKey,
+    ]).slice(0, 300);
+    throw new Error(
+      `${providerLabel} returned invalid JSON response${detail ? `: ${detail}` : ''}`,
+    );
+  }
+  if (!isObjectRecord(parsedBody)) {
+    throw new Error(`${providerLabel} returned invalid response envelope`);
+  }
+
+  const data = parsedBody as {
     model?: unknown;
     usage?: unknown;
-    answers?: { would_open?: { noul?: unknown } };
+    error?: unknown;
+    errors?: unknown[];
+    answers?: unknown;
   };
-  const rawScore = data.answers?.would_open?.noul;
+  const topLevelError = hasInlineError(data.error)
+    ? data.error
+    : Array.isArray(data.errors) &&
+        data.errors.length > 0 &&
+        hasInlineError(data.errors[0])
+      ? data.errors[0]
+      : undefined;
+  if (topLevelError !== undefined) {
+    throw buildInlineProviderHttpError(topLevelError, response.headers, {
+      providerLabel,
+      extraSecrets: [apiKey],
+      fallbackStatus: 502,
+    });
+  }
+
+  const answers = isObjectRecord(data.answers) ? data.answers : undefined;
+  const wouldOpen =
+    answers && isObjectRecord(answers.would_open)
+      ? answers.would_open
+      : undefined;
+  if (hasInlineError(wouldOpen?.error)) {
+    throw buildInlineProviderHttpError(wouldOpen?.error, response.headers, {
+      providerLabel,
+      extraSecrets: [apiKey],
+      fallbackStatus: 422,
+    });
+  }
+
+  const rawScore = wouldOpen?.noul;
   if (
     typeof rawScore !== 'number' ||
     !Number.isFinite(rawScore) ||
@@ -554,6 +614,9 @@ async function requestRankingScore(
 async function scoreArticleWithJevInternal(
   articleId: string,
 ): Promise<RankingScoreResult | null> {
+  const observer = jevRunObserverStorage.getStore();
+  if (observer) observer.entered = true;
+
   const providerSnapshot = getRankingProviderSnapshot();
   const apiKey = readApiKey(providerSnapshot.provider);
   if (!apiKey) return null;
@@ -571,7 +634,11 @@ async function scoreArticleWithJevInternal(
     .pluck();
   const readArticleSnapshot = db.prepare(
     `SELECT a.title, a.summary, a.content, a.author, a.categories,
-            length(a.content) AS content_length, a.cleared_at, f.enabled AS feed_enabled
+            length(a.content) AS content_length, a.cleared_at,
+            COALESCE(a.hidden, 0) AS hidden,
+            COALESCE(a.rejected, 0) AS rejected,
+            COALESCE(a.thumbs_down, 0) AS thumbs_down,
+            f.enabled AS feed_enabled
      FROM articles a
      JOIN feeds f ON f.id = a.feed_id
      WHERE a.id = ?`,
@@ -588,12 +655,18 @@ async function scoreArticleWithJevInternal(
           categories: string | null;
           content_length: number | null;
           cleared_at: number | null;
+          hidden: number | null;
+          rejected: number | null;
+          thumbs_down: number | null;
           feed_enabled: number | null;
         }
       | undefined;
     if (!current || !current.feed_enabled || current.cleared_at != null)
       return true;
     return (
+      Boolean(current.hidden) !== Boolean(article.hidden) ||
+      Boolean(current.rejected) !== Boolean(article.rejected) ||
+      Boolean(current.thumbs_down) !== Boolean(article.thumbs_down) ||
       (current.title ?? null) !== (article.title ?? null) ||
       (current.summary ?? null) !== (article.summary ?? null) ||
       (current.content ?? null) !== (article.content ?? null) ||
@@ -660,6 +733,7 @@ async function scoreArticleWithJevInternal(
         return true;
       })
       .immediate();
+    if (stored && observer) observer.stored = true;
     return stored
       ? {
           ...outcome,
@@ -668,7 +742,7 @@ async function scoreArticleWithJevInternal(
         }
       : null;
   } catch (error) {
-    const message = truncateError(error);
+    const message = truncateError(error, [apiKey]);
     const recordError = db
       .transaction(() => {
         const currentRevision = getRankingFeedbackRevision();

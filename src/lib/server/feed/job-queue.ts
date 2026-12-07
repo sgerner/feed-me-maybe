@@ -8009,6 +8009,12 @@ export function enqueueJevBackfill(
                    OR (j.status = 'completed'
                        AND CASE WHEN json_valid(j.payload) = 1
                                 THEN json_extract(j.payload, '$.backfill') END = 1
+                       AND CASE WHEN json_valid(j.result) = 1
+                                THEN COALESCE(json_extract(j.result, '$.skipped'), 0)
+                                ELSE 0 END != 1
+                       AND CASE WHEN json_valid(j.result) = 1
+                                THEN COALESCE(json_extract(j.result, '$.processed'), 1)
+                                ELSE 1 END != 0
                        AND (
                          ? IS NULL
                          OR COALESCE(j.completed_at, j.created_at, 0) > ?
@@ -10677,7 +10683,21 @@ async function executeJob(
       throw new Error('Selected ranking provider is not configured');
     }
     const jevModule = await import('#lib/server/ai/jev.ts');
-    const telemetry = await jevModule.processJevArticle(articleId);
+    const observed =
+      'observeJevArticleRun' in jevModule &&
+      typeof jevModule.observeJevArticleRun === 'function'
+        ? await jevModule.observeJevArticleRun(() =>
+            jevModule.processJevArticle(articleId),
+          )
+        : {
+            value: await jevModule.processJevArticle(articleId),
+            entered: false,
+            stored: false,
+          };
+    if (observed.entered && !observed.stored) {
+      return { articleId, processed: false, skipped: true };
+    }
+    const telemetry = observed.value;
     const feedbackState =
       telemetry &&
       'getArticleScoredFeedbackState' in jevModule &&
@@ -10961,12 +10981,17 @@ async function settleClaimedJobWithOutput(
       return { disposition };
     }
     if (disposition === 'failed') {
+      const chain = collectErrorChain(error);
+      const feedJobErr = chain.find(
+        (item): item is FeedJobError => item instanceof FeedJobError,
+      );
+      const providerErr = chain.find(
+        (item): item is ProviderHttpError => item instanceof ProviderHttpError,
+      );
       const httpStatus =
-        error instanceof FeedJobError && typeof error.httpStatus === 'number'
-          ? error.httpStatus
-          : error instanceof ProviderHttpError
-            ? error.status
-            : undefined;
+        typeof feedJobErr?.httpStatus === 'number'
+          ? feedJobErr.httpStatus
+          : providerErr?.status;
       recordAppError({
         source: 'jobs.worker',
         error,
