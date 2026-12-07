@@ -421,6 +421,7 @@
   function formatBadgeLabel(format: string | undefined): string {
     if (format === 'atom') return 'Atom';
     if (format === 'json') return 'JSON';
+    if (format === 'reddit') return 'Reddit';
     return 'RSS';
   }
 
@@ -3048,6 +3049,13 @@
                       >
                         {formatBadgeLabel(candidate.format ?? candidate.type)}
                       </span>
+                      {#if candidate.streamLabel}
+                        <span
+                          class="rounded-sm bg-primary-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-primary-200"
+                        >
+                          {candidate.streamLabel}
+                        </span>
+                      {/if}
                       {#if isSubscribed}
                         <span
                           class="rounded-sm bg-warning-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-warning-300"
@@ -3090,35 +3098,42 @@
             {/if}
           </div>
         {:else}
-          <label class="label">
-            <span class="mb-1 block text-sm font-medium">
-              Feed URL{@render dirtyBadge(feedUrlDirty)}
-            </span>
-            <input
-              bind:this={feedUrlInputEl}
-              class="input glass-input"
-              type="text"
-              inputmode="url"
-              autocapitalize="none"
-              spellcheck="false"
-              bind:value={feedUrl}
-              oninput={() => {
-                saveError = '';
-                if (saveErrorField === 'url') {
-                  saveErrorField = null;
-                }
-              }}
-              required
-              readonly={saving}
-              aria-disabled={saving ? 'true' : undefined}
-              aria-invalid={saveErrorField === 'url' ? 'true' : undefined}
-              aria-describedby={saveErrorField === 'url' &&
-              saveError &&
-              !showPreviewDrawer
-                ? 'feed-settings-error'
-                : undefined}
-            />
-          </label>
+          <div>
+            <label class="label">
+              <span class="mb-1 block text-sm font-medium">
+                Feed URL{@render dirtyBadge(feedUrlDirty)}
+              </span>
+              <input
+                bind:this={feedUrlInputEl}
+                class="input glass-input"
+                type="text"
+                inputmode="url"
+                autocapitalize="none"
+                spellcheck="false"
+                bind:value={feedUrl}
+                oninput={() => {
+                  saveError = '';
+                  if (saveErrorField === 'url') {
+                    saveErrorField = null;
+                  }
+                }}
+                required
+                readonly={saving}
+                aria-disabled={saving ? 'true' : undefined}
+                aria-invalid={saveErrorField === 'url' ? 'true' : undefined}
+                aria-describedby={saveErrorField === 'url' &&
+                saveError &&
+                !showPreviewDrawer
+                  ? 'feed-settings-error'
+                  : undefined}
+              />
+            </label>
+            <p class="mt-1 text-xs text-surface-300">
+              Supports websites, GitHub, YouTube, Mastodon (<code>
+                @user@domain
+              </code>), or <code>feed://</code> URLs.
+            </p>
+          </div>
         {/if}
         <label class="label">
           <span class="mb-1 block text-sm font-medium">

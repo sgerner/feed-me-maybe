@@ -60,6 +60,7 @@ export type CachedPreviewDiscoveryCandidate = {
   url: string;
   redirectedFromUrl?: string;
   title: string;
+  streamLabel?: string;
   type: FeedPreviewFormat;
   format: FeedPreviewFormat;
   mimeType?: string;
@@ -448,6 +449,9 @@ export function cacheDiscoveredFeedPreview(input: {
               candidate.title === candidate.url
                 ? cleanCandidateUrl
                 : candidate.title,
+            ...(candidate.streamLabel
+              ? { streamLabel: candidate.streamLabel }
+              : {}),
             type: candidate.type,
             format: candidate.format,
             ...(candidate.mimeType ? { mimeType: candidate.mimeType } : {}),
@@ -859,6 +863,7 @@ export function buildDiscoveredCandidateOptions(
     url: string;
     redirectedFromUrl?: string;
     title: string;
+    streamLabel?: string;
     type: FeedPreviewFormat;
     format: FeedPreviewFormat;
     mimeType?: string;
@@ -911,6 +916,7 @@ export function buildDiscoveredCandidateOptions(
         : {}),
       title:
         candidate.title === candidate.url ? cleanCandidateUrl : candidate.title,
+      ...(candidate.streamLabel ? { streamLabel: candidate.streamLabel } : {}),
       type: candidate.type,
       format: candidate.format,
       ...(candidate.mimeType ? { mimeType: candidate.mimeType } : {}),
@@ -1028,6 +1034,7 @@ export function buildFeedPreviewCandidates(
     return {
       url: cleanCandidateUrl,
       title: cleanTitle,
+      ...(candidate.streamLabel ? { streamLabel: candidate.streamLabel } : {}),
       ...(cleanRedirectedFromUrl
         ? { redirectedFromUrl: cleanRedirectedFromUrl }
         : {}),

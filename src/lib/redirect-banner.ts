@@ -204,8 +204,20 @@ export function extractClientUrlCredentials(rawUrl: string): {
   password: string;
 } {
   const trimmed = rawUrl.trim();
+  if (/^@[a-z0-9_.-]+@[^/\s?#]+\/?$/i.test(trimmed)) {
+    return { cleanUrl: trimmed, origin: null, username: '', password: '' };
+  }
+  const unwrapped = /^feed:(https?:\/\/.+)$/i.test(trimmed)
+    ? trimmed.replace(/^feed:/i, '')
+    : /^feed:\/\/(.+)$/i.test(trimmed)
+      ? /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed.slice(7))
+        ? trimmed.slice(7)
+        : /^[a-z][a-z0-9+.-]*:(?!\d+(?:[/?#]|$))/i.test(trimmed.slice(7))
+          ? trimmed.slice(7)
+          : `https://${trimmed.slice(7)}`
+      : trimmed;
   try {
-    const parsed = new URL(trimmed);
+    const parsed = new URL(unwrapped);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       return { cleanUrl: trimmed, origin: null, username: '', password: '' };
     }

@@ -2766,4 +2766,107 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
     expect(target.textContent).toContain('Plain text summary');
     expect(target.textContent).toContain('No sync attempts recorded yet.');
   });
+  it('renders supported input shorthands and streamLabel badges in the Feed Settings candidate radio picker', async () => {
+    const target = mountFeedDetail({
+      feed: {
+        id: 'feed-1',
+        url: 'https://example.com/old.xml',
+        title: 'Old Feed',
+        category: 'Videos',
+        enabled: 1,
+      },
+    });
+
+    const settingsBtn = target.querySelector(
+      'button[aria-label="Settings"]',
+    ) as HTMLButtonElement;
+    settingsBtn.click();
+    await flushUi();
+
+    expect(target.textContent).toContain('GitHub');
+    expect(target.textContent).toContain('YouTube');
+    expect(target.textContent).toContain('@user@domain');
+    expect(target.textContent).toContain('feed://');
+
+    const urlInput = target.querySelector(
+      'input[inputmode="url"]',
+    ) as HTMLInputElement;
+    expect(urlInput.getAttribute('aria-describedby')).toBeNull();
+
+    urlInput.value = 'https://www.youtube.com/@TED';
+    urlInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        candidates: [
+          {
+            url: 'https://www.youtube.com/feeds/videos.xml?playlist_id=UULFAuUUnT6oDeKwE6v1NGQxug',
+            title: 'TED — Videos (no Shorts)',
+            type: 'atom',
+            format: 'atom',
+            streamLabel: 'Videos (no Shorts)',
+          },
+          {
+            url: 'https://www.youtube.com/feeds/videos.xml?playlist_id=UUSHAuUUnT6oDeKwE6v1NGQxug',
+            title: 'TED — Shorts',
+            type: 'atom',
+            format: 'atom',
+            streamLabel: 'Shorts',
+          },
+        ],
+      }),
+    });
+
+    findButtonByText(target, 'Save Changes').click();
+    await flushUi();
+
+    expect(target.textContent).toContain('Select a feed stream');
+    expect(target.textContent).toContain('Videos (no Shorts)');
+    expect(target.textContent).toContain('Shorts');
+
+    const radios = Array.from(
+      target.querySelectorAll(
+        'input[type="radio"][name="feed-settings-candidate"]',
+      ),
+    ) as HTMLInputElement[];
+    expect(radios).toHaveLength(2);
+
+    // Select the second radio option (Shorts) and save
+    radios[1]!.checked = true;
+    radios[1]!.dispatchEvent(new Event('change', { bubbles: true }));
+    await flushUi();
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        feed: {
+          id: 'feed-1',
+          url: 'https://www.youtube.com/feeds/videos.xml?playlist_id=UUSHAuUUnT6oDeKwE6v1NGQxug',
+          title: 'TED — Shorts',
+          category: 'Videos',
+          enabled: 1,
+        },
+      }),
+    });
+
+    findButtonByText(target, 'Confirm & Save Changes').click();
+    await flushUi();
+
+    expect(mocks.fetchWithCsrf).toHaveBeenLastCalledWith(
+      '/api/feeds/feed-1',
+      expect.objectContaining({
+        method: 'PATCH',
+        body: JSON.stringify({
+          url: 'https://www.youtube.com/feeds/videos.xml?playlist_id=UUSHAuUUnT6oDeKwE6v1NGQxug',
+          discover: false,
+          origin_url: 'https://www.youtube.com/@TED',
+          candidateTitle: 'TED — Shorts',
+        }),
+      }),
+    );
+  });
 });

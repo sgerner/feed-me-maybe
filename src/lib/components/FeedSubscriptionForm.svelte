@@ -32,6 +32,7 @@
     url: string;
     redirectedFromUrl?: string;
     title: string;
+    streamLabel?: string;
     type?: FeedPreviewFormat;
     format?: FeedPreviewFormat;
     mimeType?: string;
@@ -370,6 +371,7 @@
     return {
       url: candidate.url,
       title: candidate.title || candidate.url,
+      ...(candidate.streamLabel ? { streamLabel: candidate.streamLabel } : {}),
       description: candidate.description ?? '',
       siteUrl: candidate.siteUrl ?? '',
       format,
@@ -1149,7 +1151,7 @@
 
       {#if isMultiStream}
         <fieldset
-          class="space-y-2"
+          class="min-w-0 space-y-2"
           aria-busy={loading || undefined}
           aria-disabled={formDisabled ? 'true' : undefined}
         >
@@ -1205,6 +1207,13 @@
                       >
                         {formatBadgeLabel(candidate.format ?? candidate.type)}
                       </span>
+                      {#if candidate.streamLabel}
+                        <span
+                          class="rounded-sm bg-primary-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-primary-200"
+                        >
+                          {candidate.streamLabel}
+                        </span>
+                      {/if}
                       {#if candidate.alreadySubscribed}
                         <span
                           class="rounded-sm bg-warning-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-warning-300"
@@ -1252,6 +1261,13 @@
             >
               {formatBadgeLabel(singleCandidate.format ?? singleCandidate.type)}
             </span>
+            {#if singleCandidate.streamLabel}
+              <span
+                class="rounded-sm bg-primary-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-primary-200"
+              >
+                {singleCandidate.streamLabel}
+              </span>
+            {/if}
             {#if singleCandidate.alreadySubscribed}
               <span
                 class="rounded-sm bg-warning-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-warning-300"
@@ -1312,7 +1328,9 @@
         id="{idPrefix}-url-help"
         class="mt-1 block text-xs text-surface-300"
       >
-        RSS, Atom, JSON Feed, website, Reddit, or
+        RSS, Atom, JSON Feed, website, GitHub, YouTube, Reddit (<code>
+          r/topic
+        </code>), Mastodon (<code>@user@domain</code>), <code>feed://</code>, or
         <code>https://user:pass@host/feed.xml</code> URLs work too.
       </span>
     </label>

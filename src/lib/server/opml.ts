@@ -37,6 +37,7 @@ import {
   serializeRedditSourceMetadata,
 } from './feed-management';
 import { isSameFeedAuthScope } from './feed-preview';
+import { normalizeExplicitFeedUriOrHandle } from './source-url';
 import { isArticleOpenMode } from '#lib/constants/article-open-modes.ts';
 import { validatePublicUrl } from './network';
 import { wakePoller } from './poller';
@@ -919,9 +920,7 @@ function isFallbackUrlTitle(
   ) {
     return true;
   }
-  const httpCandidate = /^feed:\/\//i.test(redactedTrimmed)
-    ? redactedTrimmed.replace(/^feed:\/\//i, 'https://')
-    : redactedTrimmed;
+  const httpCandidate = normalizeExplicitFeedUriOrHandle(redactedTrimmed);
   const safe = safeHttpUrl(httpCandidate);
   if (!safe) return false;
   try {
@@ -1120,7 +1119,11 @@ export function importOpml(xml: string): OpmlImportSummary {
           : '(missing URL)';
       try {
         const outcome = ((): OutlineOutcome => {
-          const extractedCredentials = extractFeedUrlCredentials(rawXmlUrl);
+          const normalizedXmlUrlInput =
+            normalizeExplicitFeedUriOrHandle(rawXmlUrl);
+          const extractedCredentials = extractFeedUrlCredentials(
+            normalizedXmlUrlInput,
+          );
           const parsedXmlUrl = parseHttpXmlUrl(extractedCredentials.cleanUrl);
           if (!parsedXmlUrl) throw new Error('Feed URL must use http or https');
           const feedUrl = normalizeFeedUrl(

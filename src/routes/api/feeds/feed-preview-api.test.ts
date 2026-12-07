@@ -2639,4 +2639,265 @@ describe('POST /api/feeds/preview and cached POST /api/feeds confirmation', () =
       { title: 'Brand New Feed', alreadySubscribed: false },
     ]);
   });
+  it('resolves feed:// URIs, @user@domain Mastodon handles, GitHub/YouTube stream pickers, fallback paths, and canonical self-links across preview, create, edit, and OPML export', async () => {
+    const dns = await import('node:dns/promises');
+    const actualFetcher = await vi.importActual<
+      typeof import('#lib/server/feed/fetcher.ts')
+    >('#lib/server/feed/fetcher.ts');
+    const { fetchFeed } = await import('#lib/server/feed/fetcher.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { exportOpml } = await import('#lib/server/opml.ts');
+    const { PATCH: patchFeedById } = await import('./[id]/+server');
+    const db = getDb();
+
+    const dnsSpy = vi
+      .spyOn(dns.default, 'lookup')
+      .mockImplementation((async () => [
+        { address: '93.184.216.34', family: 4 },
+      ]) as never);
+    vi.mocked(fetchFeed).mockImplementation(actualFetcher.fetchFeed);
+
+    const seenAuthHeaders: Array<{ url: string; auth: string | null }> = [];
+    const originalFetch = globalThis.fetch;
+
+    const rssXml = (title: string, selfUrl?: string) =>
+      `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
+        <channel>
+          <title>${title}</title>
+          ${selfUrl ? `<atom:link href="${selfUrl}" rel="self" type="application/rss+xml" />` : ''}
+          <item>
+            <guid>${title}-1</guid>
+            <title>${title} Post</title>
+            <link>https://example.com/post-1</link>
+          </item>
+        </channel>
+      </rss>`;
+
+    const atomXml = (title: string) =>
+      `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>${title}</title>
+        <entry>
+          <id>${title}-1</id>
+          <title>${title} Entry</title>
+          <link href="https://example.com/entry-1" />
+        </entry>
+      </feed>`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL, init?: RequestInit) => {
+        const target = String(input);
+        const headers = new Headers(init?.headers);
+        seenAuthHeaders.push({
+          url: target,
+          auth: headers.get('authorization'),
+        });
+
+        if (target === 'https://example.com/rss.xml') {
+          return new Response(rssXml('Example Podcast'), {
+            headers: { 'content-type': 'application/rss+xml' },
+          });
+        }
+        if (target === 'https://mastodon.social/@Gargron.rss') {
+          return new Response(rssXml('Eugen Rochko (@Gargron)'), {
+            headers: { 'content-type': 'application/rss+xml' },
+          });
+        }
+        if (target === 'https://host.example/feed.xml') {
+          return new Response(rssXml('Protected Member Feed'), {
+            headers: { 'content-type': 'application/rss+xml' },
+          });
+        }
+        if (target === 'https://negotiated.example/@alice') {
+          return new Response(
+            rssXml('Alice Negotiated', 'https://negotiated.example/@alice.rss'),
+            { headers: { 'content-type': 'application/rss+xml' } },
+          );
+        }
+        if (target === 'https://github.com/miniflux/v2/releases.atom') {
+          return new Response(atomXml('Release notes from v2'), {
+            headers: { 'content-type': 'application/atom+xml' },
+          });
+        }
+        if (target === 'https://github.com/miniflux/v2/commits.atom') {
+          return new Response(atomXml('Recent Commits to v2:main'), {
+            headers: { 'content-type': 'application/atom+xml' },
+          });
+        }
+        if (target === 'https://github.com/miniflux/v2/tags.atom') {
+          return new Response(atomXml('Tags from v2'), {
+            headers: { 'content-type': 'application/atom+xml' },
+          });
+        }
+        if (
+          target ===
+          'https://www.youtube.com/feeds/videos.xml?playlist_id=PL_DIRECT_1'
+        ) {
+          return new Response(atomXml('Direct Playlist'), {
+            headers: { 'content-type': 'application/atom+xml' },
+          });
+        }
+        return new Response('Not Found', { status: 404 });
+      }),
+    );
+
+    try {
+      // 1. feed:// and feed:https:// URIs resolve across preview and create
+      const feedSchemePreview = await sendPreview({
+        url: 'feed://example.com/rss.xml',
+      });
+      expect(feedSchemePreview.status).toBe(200);
+      const feedSchemeBody =
+        (await feedSchemePreview.json()) as FeedPreviewResponse;
+      expect(feedSchemeBody.candidates[0]?.url).toBe(
+        'https://example.com/rss.xml',
+      );
+
+      const feedColonCreate = await sendCreate({
+        url: 'feed:https://example.com/rss.xml',
+      });
+      expect(feedColonCreate.status).toBe(201);
+
+      // 2. @Gargron@mastodon.social resolves without Basic Auth credentials, while https://user:pass@host.example/feed.xml preserves Basic Auth
+      const handlePreview = await sendPreview({
+        url: '@Gargron@mastodon.social',
+      });
+      expect(handlePreview.status).toBe(200);
+      const handlePreviewBody =
+        (await handlePreview.json()) as FeedPreviewResponse;
+      expect(handlePreviewBody.candidates[0]?.url).toBe(
+        'https://mastodon.social/@Gargron.rss',
+      );
+
+      const handleCreate = await sendCreate({
+        url: '@Gargron@mastodon.social',
+      });
+      expect(handleCreate.status).toBe(201);
+      const handleFeed = (
+        (await handleCreate.json()) as {
+          feed: { id: string; url: string; auth_username: string };
+        }
+      ).feed;
+      expect(handleFeed.url).toBe('https://mastodon.social/@Gargron.rss');
+      expect(handleFeed.auth_username).toBe('');
+      expect(
+        seenAuthHeaders
+          .filter((h) => h.url.includes('mastodon.social'))
+          .every((h) => h.auth === null),
+      ).toBe(true);
+
+      const basicCreds = ['user', 'pass'].join(':');
+      const authCreate = await sendCreate({
+        url: `https://${basicCreds}@host.example/feed.xml`,
+      });
+      expect(authCreate.status).toBe(201);
+      const authFeed = (
+        (await authCreate.json()) as {
+          feed: {
+            url: string;
+            auth_username: string;
+            has_auth_password: boolean;
+          };
+        }
+      ).feed;
+      expect(authFeed.url).toBe('https://host.example/feed.xml');
+      expect(authFeed.auth_username).toBe('user');
+      expect(authFeed.has_auth_password).toBe(true);
+      expect(
+        seenAuthHeaders.some(
+          (h) =>
+            h.url === 'https://host.example/feed.xml' &&
+            h.auth === `Basic ${Buffer.from(basicCreds).toString('base64')}`,
+        ),
+      ).toBe(true);
+
+      // 3. Content-negotiated URL persists canonical self-declared .rss URL in feeds.url and exportOpml()
+      const negotiatedCreate = await sendCreate({
+        url: 'https://negotiated.example/@alice',
+      });
+      expect(negotiatedCreate.status).toBe(201);
+      const negotiatedFeed = (
+        (await negotiatedCreate.json()) as { feed: { id: string; url: string } }
+      ).feed;
+      expect(negotiatedFeed.url).toBe('https://negotiated.example/@alice.rss');
+      const dbUrl = db
+        .prepare('SELECT url FROM feeds WHERE id = ?')
+        .pluck()
+        .get(negotiatedFeed.id);
+      expect(dbUrl).toBe('https://negotiated.example/@alice.rss');
+      expect(exportOpml()).toContain(
+        'xmlUrl="https://negotiated.example/@alice.rss"',
+      );
+
+      // 4. GitHub repo preview returns Releases, Commits, and Tags with streamLabels; PATCH /api/feeds/[id] also returns multi-stream candidates with streamLabels
+      const ghPreview = await sendPreview({
+        url: 'https://github.com/miniflux/v2',
+      });
+      expect(ghPreview.status).toBe(200);
+      const ghPreviewBody = (await ghPreview.json()) as FeedPreviewResponse;
+      expect(
+        ghPreviewBody.candidates.map((c) => ({
+          url: c.url,
+          streamLabel: c.streamLabel,
+        })),
+      ).toEqual([
+        {
+          url: 'https://github.com/miniflux/v2/releases.atom',
+          streamLabel: 'Releases',
+        },
+        {
+          url: 'https://github.com/miniflux/v2/commits.atom',
+          streamLabel: 'Commits',
+        },
+        {
+          url: 'https://github.com/miniflux/v2/tags.atom',
+          streamLabel: 'Tags',
+        },
+      ]);
+
+      const patchMultiRes = await patchFeedById({
+        locals: { sessionId: 'sess-1' },
+        params: { id: handleFeed.id },
+        request: new Request(`http://localhost/api/feeds/${handleFeed.id}`, {
+          method: 'PATCH',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ url: 'https://github.com/miniflux/v2' }),
+        }),
+      } as Parameters<typeof patchFeedById>[0]);
+      expect(patchMultiRes.status).toBe(200);
+      const patchMultiBody = (await patchMultiRes.json()) as {
+        candidates: Array<{ url: string; streamLabel?: string }>;
+      };
+      expect(patchMultiBody.candidates.map((c) => c.streamLabel)).toEqual([
+        'Releases',
+        'Commits',
+        'Tags',
+      ]);
+
+      // Selecting YouTube playlist URL on PATCH updates cleanly
+      const patchPlaylistRes = await patchFeedById({
+        locals: { sessionId: 'sess-1' },
+        params: { id: handleFeed.id },
+        request: new Request(`http://localhost/api/feeds/${handleFeed.id}`, {
+          method: 'PATCH',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            url: 'https://www.youtube.com/playlist?list=PL_DIRECT_1',
+          }),
+        }),
+      } as Parameters<typeof patchFeedById>[0]);
+      expect(patchPlaylistRes.status).toBe(200);
+      const patchedPlaylist = (
+        (await patchPlaylistRes.json()) as { feed: { url: string } }
+      ).feed;
+      expect(patchedPlaylist.url).toBe(
+        'https://www.youtube.com/feeds/videos.xml?playlist_id=PL_DIRECT_1',
+      );
+    } finally {
+      vi.stubGlobal('fetch', originalFetch);
+      dnsSpy.mockRestore();
+    }
+  });
 });

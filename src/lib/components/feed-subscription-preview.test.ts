@@ -72,6 +72,10 @@ describe('FeedSubscriptionForm SSR preview states and ESLint accessibility', () 
 
     expect(body).toContain('Feed URL');
     expect(body).toContain('Preview feed');
+    expect(body).toContain('GitHub');
+    expect(body).toContain('YouTube');
+    expect(body).toContain('@user@domain');
+    expect(body).toContain('feed://');
     expect(body).toContain('Fetch full text automatically');
     expect(body).toContain('CSS selector');
     expect(body).toContain('Remove elements selector');
@@ -88,6 +92,7 @@ describe('FeedSubscriptionForm SSR preview states and ESLint accessibility', () 
       siteUrl: 'https://dormant.example.com',
       format: 'rss',
       type: 'rss',
+      streamLabel: 'User activity',
       alreadySubscribed: false,
       totalItems: 2,
       latestPostAt: new Date('2025-01-10T00:00:00Z').getTime(),
@@ -113,6 +118,7 @@ describe('FeedSubscriptionForm SSR preview states and ESLint accessibility', () 
     });
 
     expect(body).toContain('Quiet Systems Blog');
+    expect(body).toContain('User activity');
     expect(body).toContain('Not subscribed');
     expect(body).toContain('0 posts/wk (30d)');
     expect(body).toContain('Dormant source');
@@ -132,6 +138,7 @@ describe('FeedSubscriptionForm SSR preview states and ESLint accessibility', () 
         siteUrl: 'https://pub.example.com/essays',
         format: 'rss',
         type: 'rss',
+        streamLabel: 'Videos (no Shorts)',
         alreadySubscribed: false,
         totalItems: 5,
         latestPostAt: Date.now() - 86_400_000,
@@ -154,6 +161,7 @@ describe('FeedSubscriptionForm SSR preview states and ESLint accessibility', () 
         siteUrl: 'https://pub.example.com/links',
         format: 'atom',
         type: 'atom',
+        streamLabel: 'Shorts',
         alreadySubscribed: true,
         totalItems: 30,
         latestPostAt: Date.now() - 3_600_000,
@@ -183,9 +191,11 @@ describe('FeedSubscriptionForm SSR preview states and ESLint accessibility', () 
     expect(body).toContain('Select streams to follow');
     expect(body).toContain('type="checkbox"');
     expect(body).toContain('Essays');
+    expect(body).toContain('Videos (no Shorts)');
     expect(body).toContain('Weekly essays');
     // Already-subscribed stream still displays its metadata and Subscribed status while checkbox is disabled
     expect(body).toContain('Firehose Links');
+    expect(body).toContain('Shorts');
     expect(body).toContain('Hourly link stream');
     expect(body).toContain('7 posts/wk (30d)');
     expect(body).toContain('Subscribed');
@@ -197,6 +207,10 @@ describe('FeedSubscriptionForm SSR preview states and ESLint accessibility', () 
     const results = await eslint.lintFiles([
       'src/lib/feed-preview.ts',
       'src/lib/server/feed-preview.ts',
+      'src/lib/server/source-url.ts',
+      'src/lib/server/feed/fetcher.ts',
+      'src/lib/server/feed-management.ts',
+      'src/lib/server/sources/platforms.ts',
       'src/lib/server/opml.ts',
       'src/routes/api/feeds/preview/+server.ts',
       'src/routes/api/feeds/+server.ts',

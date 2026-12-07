@@ -24,6 +24,10 @@ import {
   type RedditNormalizedSource,
 } from '#lib/server/sources/reddit.ts';
 import {
+  inferStreamLabelFromFeedUrl,
+  tryDiscoverPlatformSource,
+} from '#lib/server/sources/platforms.ts';
+import {
   cancelQueuedWorkForClearedArticles,
   enqueueFeedFetch,
   enqueueUnreadStubCrawlsForFeed,
@@ -1219,6 +1223,7 @@ export type DiscoveredFeedCandidate = {
   url: string;
   redirectedFromUrl?: string;
   title: string;
+  streamLabel?: string;
   format: FeedFormat;
   type: FeedFormat;
   mimeType?: string;
@@ -1450,55 +1455,88 @@ export async function discoverAndValidateFeedSource(input: {
   );
   const discoveryCandidateFallbackProxyUrl =
     discover && !useProxy && allowProxyFallback ? proxyBaseUrl : undefined;
-  let result = await fetchFeed(url, {
+
+  const platformResult = await tryDiscoverPlatformSource({
+    url,
     discover,
-    proxyBaseUrl: useProxy ? effectiveProxyBaseUrl : undefined,
-    fallbackProxyBaseUrl: discoveryCandidateFallbackProxyUrl,
-    deadline:
-      !discover && canFallbackToProxy ? nextAttemptDeadline() : overallDeadline,
+    overallDeadline,
+    requestedUseProxy: useProxy,
+    canFallbackToProxy,
+    effectiveProxyBaseUrl,
     ...authFetchOptions,
   });
-  if (!result.success && canFallbackToProxy && !overallDeadline.aborted) {
-    const proxied = await fetchFeed(url, {
-      discover,
-      proxyBaseUrl: effectiveProxyBaseUrl,
-      deadline: nextAttemptDeadline(),
-      ...authFetchOptions,
-    });
-    if (proxied.success) {
-      result = proxied;
-      useProxy = true;
-      autoEnabledProxy = true;
-    }
-  }
+
+  let result: FetchResult;
   let authorizedCrossOriginTarget = false;
-  const detectedCrossOriginAuthTarget =
-    hasSensitiveAuthHeaders && !result.success
-      ? resolveCrossOriginAuthTarget(result, url)
-      : null;
-  if (
-    authorizeCrossOriginRedirect &&
-    hasSensitiveAuthHeaders &&
-    !overallDeadline.aborted &&
-    !result.success &&
-    detectedCrossOriginAuthTarget
-  ) {
-    const directTargetUrl = detectedCrossOriginAuthTarget.targetUrl;
-    const directResult = await fetchFeed(directTargetUrl, {
+
+  if (platformResult.handled) {
+    useProxy = platformResult.useProxy;
+    if (!platformResult.ok) {
+      return {
+        ok: false,
+        sourceType: 'rss',
+        error: platformResult.error,
+        useProxy,
+        fetchResult: platformResult.fetchResult,
+      };
+    }
+    autoEnabledProxy = platformResult.autoEnabledProxy;
+    result = {
+      ...platformResult.primaryFetchResult,
+      discoveredFeeds: platformResult.discoveredFeeds,
+    };
+  } else {
+    result = await fetchFeed(url, {
       discover,
-      proxyBaseUrl: undefined,
+      proxyBaseUrl: useProxy ? effectiveProxyBaseUrl : undefined,
       fallbackProxyBaseUrl: discoveryCandidateFallbackProxyUrl,
-      deadline: overallDeadline,
+      deadline:
+        !discover && canFallbackToProxy
+          ? nextAttemptDeadline()
+          : overallDeadline,
       ...authFetchOptions,
     });
-    result = {
-      ...directResult,
-      permanentRedirect: true,
-      permanentRedirectUrl: directTargetUrl,
-      subscriptionUrl: directResult.subscriptionUrl || directTargetUrl,
-    };
-    if (directResult.success) {
-      authorizedCrossOriginTarget = true;
+    if (!result.success && canFallbackToProxy && !overallDeadline.aborted) {
+      const proxied = await fetchFeed(url, {
+        discover,
+        proxyBaseUrl: effectiveProxyBaseUrl,
+        deadline: nextAttemptDeadline(),
+        ...authFetchOptions,
+      });
+      if (proxied.success) {
+        result = proxied;
+        useProxy = true;
+        autoEnabledProxy = true;
+      }
+    }
+    const detectedCrossOriginAuthTarget =
+      hasSensitiveAuthHeaders && !result.success
+        ? resolveCrossOriginAuthTarget(result, url)
+        : null;
+    if (
+      authorizeCrossOriginRedirect &&
+      hasSensitiveAuthHeaders &&
+      !overallDeadline.aborted &&
+      !result.success &&
+      detectedCrossOriginAuthTarget
+    ) {
+      const directTargetUrl = detectedCrossOriginAuthTarget.targetUrl;
+      const directResult = await fetchFeed(directTargetUrl, {
+        discover,
+        proxyBaseUrl: undefined,
+        fallbackProxyBaseUrl: discoveryCandidateFallbackProxyUrl,
+        deadline: overallDeadline,
+        ...authFetchOptions,
+      });
+      result = {
+        ...directResult,
+        permanentRedirect: true,
+        permanentRedirectUrl: directTargetUrl,
+        subscriptionUrl: directResult.subscriptionUrl || directTargetUrl,
+      };
+      if (directResult.success) {
+        authorizedCrossOriginTarget = true;
+      }
     }
   }
   if (!result.success || !result.subscriptionUrl) {
@@ -1534,12 +1572,15 @@ export async function discoverAndValidateFeedSource(input: {
         entry.fetchResult.title,
         candidateUrl,
       );
+      const streamLabel =
+        entry.streamLabel ?? inferStreamLabelFromFeedUrl(candidateUrl);
       candidates.push({
         url: candidateUrl,
         ...(redirectedFromUrl && redirectedFromUrl !== candidateUrl
           ? { redirectedFromUrl }
           : {}),
         title: resolvedTitle.title,
+        ...(streamLabel ? { streamLabel } : {}),
         format: entry.format,
         type: entry.format,
         mimeType: entry.mimeType,
@@ -1564,11 +1605,13 @@ export async function discoverAndValidateFeedSource(input: {
         : undefined;
     const format = result.format ?? 'rss';
     const coercedTitle = coerceText(result.title);
+    const streamLabel = inferStreamLabelFromFeedUrl(normalizedCandidateUrl);
     candidates = [
       {
         url: normalizedCandidateUrl,
         ...(redirectedFromUrl ? { redirectedFromUrl } : {}),
         title: coercedTitle || normalizedCandidateUrl,
+        ...(streamLabel ? { streamLabel } : {}),
         format,
         type: format,
         siteUrl: result.link,
