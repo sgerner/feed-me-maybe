@@ -1,6 +1,25 @@
 import { registerClient } from '#lib/server/realtime.ts';
 import type { RequestHandler } from './$types';
 
+export const HEAD: RequestHandler = ({ locals }) => {
+  if (!locals.sessionId) {
+    return new Response(null, {
+      status: 401,
+      headers: {
+        'Cache-Control': 'no-store',
+      },
+    });
+  }
+
+  return new Response(null, {
+    status: 204,
+    headers: {
+      'Cache-Control': 'no-store',
+      'X-Session-Authenticated': '1',
+    },
+  });
+};
+
 export const GET: RequestHandler = ({ locals }) => {
   if (!locals.sessionId) {
     return new Response('Unauthorized', { status: 401 });

@@ -5,6 +5,68 @@ import crypto from 'node:crypto';
 const SESSION_COOKIE_NAME = 'feed-me-maybe-session';
 export const SESSION_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 export const SESSION_RENEWAL_INTERVAL_MS = 24 * 60 * 60 * 1000;
+const POST_LOGIN_READER_RETURN_TTL_MS = 60 * 1000;
+const MAX_POST_LOGIN_READER_RETURNS = 1_000;
+const postLoginReaderReturns = new Map<
+  string,
+  { articleId: string; expiresAt: number }
+>();
+
+function prunePostLoginReaderReturns(nowMs: number): void {
+  for (const [key, entry] of postLoginReaderReturns) {
+    if (entry.expiresAt <= nowMs) {
+      postLoginReaderReturns.delete(key);
+    }
+  }
+  while (postLoginReaderReturns.size > MAX_POST_LOGIN_READER_RETURNS) {
+    const oldestKey = postLoginReaderReturns.keys().next().value;
+    if (oldestKey === undefined) break;
+    postLoginReaderReturns.delete(oldestKey);
+  }
+}
+
+function extractReaderArticleId(returnTo: string): string | null {
+  try {
+    const parsed = new URL(returnTo, 'http://feed-me-maybe.local');
+    const match = /^\/articles\/([^/]+)$/.exec(parsed.pathname);
+    if (!match) return null;
+    return decodeURIComponent(match[1]);
+  } catch {
+    return null;
+  }
+}
+
+export function markPostLoginReaderReturn(
+  sessionId: string,
+  returnTo: string,
+  nowMs = Date.now(),
+): void {
+  if (!sessionId) return;
+  prunePostLoginReaderReturns(nowMs);
+  const articleId = extractReaderArticleId(returnTo);
+  if (!articleId) {
+    postLoginReaderReturns.delete(sessionId);
+    return;
+  }
+  postLoginReaderReturns.set(sessionId, {
+    articleId,
+    expiresAt: nowMs + POST_LOGIN_READER_RETURN_TTL_MS,
+  });
+}
+
+export function consumePostLoginReaderReturn(
+  sessionId: string | undefined,
+  articleId: string,
+  nowMs = Date.now(),
+): boolean {
+  if (!sessionId || !articleId) return false;
+  prunePostLoginReaderReturns(nowMs);
+  const entry = postLoginReaderReturns.get(sessionId);
+  if (!entry) return false;
+  if (entry.articleId !== articleId) return false;
+  postLoginReaderReturns.delete(sessionId);
+  return entry.expiresAt > nowMs;
+}
 
 export interface CookieSecurityContext {
   url?: URL | string;
@@ -157,6 +219,7 @@ export function validateSession(
 }
 
 export function destroySession(sessionId: string): void {
+  postLoginReaderReturns.delete(sessionId);
   const db = getDb();
   db.prepare('DELETE FROM sessions WHERE id = ?').run(sessionId);
 }

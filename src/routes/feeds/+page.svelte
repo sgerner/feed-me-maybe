@@ -1,12 +1,21 @@
 <script lang="ts">
-  import { getContext, tick } from 'svelte';
+  import { getContext, onMount, tick } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
   import { fade, fly } from 'svelte/transition';
   import { refreshAll } from '$app/navigation';
   import { normalizeCategory, normalizeCategoryKey } from '#lib/category.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
+  import {
+    clearSessionExpired,
+    markSessionExpired,
+    subscribeSessionAuth,
+  } from '#lib/client/session-auth.ts';
+  import { buildLoginHref } from '#lib/redirect.ts';
   import FeedConfirmDialog from '#lib/components/FeedConfirmDialog.svelte';
   import FeedIcon from '#lib/components/FeedIcon.svelte';
+  import OpmlImportSummary from '#lib/components/OpmlImportSummary.svelte';
+  import { isConfigSuspendedReason } from '#lib/redirect-banner.ts';
+  import StreamHeader from '#lib/components/StreamHeader.svelte';
   import {
     cancelFeedSync,
     formatSavedBookmarkDeleteWarning,
@@ -26,6 +35,8 @@
     findElementById,
     focusElement,
     focusFirstAvailable,
+    guardAriaDisabledClick,
+    guardAriaDisabledKeydown,
     isFocusWithin,
   } from '#lib/utils/focus.ts';
   import {
@@ -140,6 +151,21 @@
     null,
   );
   let ungroupConfirmDialogEl = $state<HTMLDivElement | null>(null);
+
+  let sessionExpired = $state(false);
+  const signInHref = $derived(
+    buildLoginHref(
+      typeof window !== 'undefined' && window.location?.pathname
+        ? `${window.location.pathname}${window.location.search || ''}${window.location.hash || ''}`
+        : '/feeds',
+    ),
+  );
+
+  onMount(() => {
+    return subscribeSessionAuth((expired) => {
+      sessionExpired = expired;
+    });
+  });
   type PendingLocalFeedMutation = {
     id: number;
     mutation: FeedStateMutation;
@@ -160,8 +186,12 @@
   );
   const openAddFeed = getContext<() => void>('openAddFeed');
 
-  async function handleRetryFeedCrawls(feedId: string) {
+  async function handleRetryFeedCrawls(
+    feedId: string,
+    triggerEl?: HTMLElement | null,
+  ) {
     if (retryingCrawlFeedId) return;
+    const focusGuard = createFocusGuard(triggerEl);
     retryingCrawlFeedId = feedId;
     try {
       const queued = await retryFailedCrawls({ feedId });
@@ -174,6 +204,12 @@
       }
     } finally {
       retryingCrawlFeedId = null;
+      await tick();
+      focusGuard.retain([
+        () => findElementById(`feed-card-link-${feedId}`),
+        () => searchInputEl,
+        () => feedsHeadingEl,
+      ]);
     }
   }
 
@@ -189,23 +225,37 @@
     if (data.feeds.length > 0 || !isOffline() || !shellFeedState) {
       return data.feeds;
     }
-    return shellFeedState.getFeeds().map((feed) => ({
-      id: feed.id,
-      url: feed.url ?? '',
-      title: feed.title ?? null,
-      category: feed.category ?? null,
-      icon_url: feed.icon_url ?? null,
-      enabled: feed.enabled ?? 1,
-      error_count: Number(feed.error_count ?? 0),
-      last_fetch_status: feed.last_fetch_status ?? null,
-      last_fetch_at: feed.last_fetch_at ?? null,
-      last_error: feed.last_error ?? null,
-      health_status: feed.health_status,
-      health_stale: feed.health_stale,
-      unread_count: Number(feed.unread_count ?? 0),
-      saved_count: Number(feed.saved_count ?? 0),
-      visible_count: Number(feed.visible_count ?? feed.unread_count ?? 0),
-    }));
+    return shellFeedState.getFeeds().map((feed) => {
+      const enabled = feed.enabled ?? 1;
+      const pollSuspendedReason = feed.poll_suspended_reason ?? null;
+      const derivedHealthStatus =
+        feed.health_status ??
+        (!enabled
+          ? 'disabled'
+          : pollSuspendedReason?.trim()
+            ? 'suspended'
+            : undefined);
+      return {
+        id: feed.id,
+        url: feed.url ?? '',
+        title: feed.title ?? null,
+        category: feed.category ?? null,
+        icon_url: feed.icon_url ?? null,
+        enabled,
+        error_count: Number(feed.error_count ?? 0),
+        poll_suspended_reason: pollSuspendedReason,
+        last_http_status: feed.last_http_status ?? null,
+        redirected_from_url: feed.redirected_from_url ?? null,
+        last_fetch_status: feed.last_fetch_status ?? null,
+        last_fetch_at: feed.last_fetch_at ?? null,
+        last_error: feed.last_error ?? null,
+        health_status: derivedHealthStatus,
+        health_stale: feed.health_stale,
+        unread_count: Number(feed.unread_count ?? 0),
+        saved_count: Number(feed.saved_count ?? 0),
+        visible_count: Number(feed.visible_count ?? feed.unread_count ?? 0),
+      };
+    });
   });
 
   const effectiveFeeds = $derived.by(() => {
@@ -417,6 +467,23 @@
     return Boolean(feed.enabled) && Boolean(feed.poll_suspended_reason?.trim());
   }
 
+  function isConfigSuspendedFeed(feed: Feed): boolean {
+    return (
+      Boolean(feed.enabled) &&
+      (isConfigSuspendedReason(feed.poll_suspended_reason) ||
+        Boolean(feed.auth_password_unreadable) ||
+        Boolean(feed.cookie_header_unreadable))
+    );
+  }
+
+  function isRetryableSuspendedFeed(feed: Feed): boolean {
+    return (
+      Boolean(feed.enabled) &&
+      isSuspendedFeed(feed) &&
+      !isConfigSuspendedFeed(feed)
+    );
+  }
+
   function matchesStatusFilter(feed: Feed, filter: StatusFilter): boolean {
     if (filter === 'active')
       return Boolean(feed.enabled) && !isSuspendedFeed(feed);
@@ -546,12 +613,28 @@
   const selectedFeeds = $derived(
     effectiveFeeds.filter((feed) => selectedSet.has(feed.id)),
   );
+  const selectedConfigSuspendedFeeds = $derived(
+    selectedFeeds.filter((feed) => isConfigSuspendedFeed(feed)),
+  );
+  const selectedConfigSuspendedCount = $derived(
+    selectedConfigSuspendedFeeds.length,
+  );
+  const selectedRetryableSuspendedCount = $derived(
+    selectedFeeds.filter((feed) => isRetryableSuspendedFeed(feed)).length,
+  );
   const selectedActiveCount = $derived(
-    selectedFeeds.filter((feed) => Boolean(feed.enabled)).length,
+    selectedFeeds.filter(
+      (feed) =>
+        Boolean(feed.enabled) &&
+        !isSuspendedFeed(feed) &&
+        !isConfigSuspendedFeed(feed),
+    ).length,
   );
   const selectedPausedCount = $derived(
-    selectedFeeds.filter((feed) => !feed.enabled || isSuspendedFeed(feed))
-      .length,
+    selectedFeeds.filter((feed) => !feed.enabled).length,
+  );
+  const selectedPausableCount = $derived(
+    selectedFeeds.filter((feed) => Boolean(feed.enabled)).length,
   );
   const selectedSavedCount = $derived(
     selectedFeeds.reduce((sum, feed) => sum + Number(feed.saved_count || 0), 0),
@@ -690,9 +773,16 @@
         }),
       });
       const result = await res.json().catch(() => null);
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        throw new Error('Session expired — sign in to manage feeds.');
+      }
       if (!res.ok) {
         throw new Error(result?.error || 'Failed to rename category');
       }
+      clearSessionExpired();
+      sessionExpired = false;
       const hasExplicitUpdated = typeof result?.updated === 'number';
       const affectedFeedIds = Array.isArray(result?.feedIds)
         ? result.feedIds.filter(
@@ -895,9 +985,16 @@
         }),
       });
       const result = await res.json().catch(() => null);
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        throw new Error('Session expired — sign in to manage feeds.');
+      }
       if (!res.ok) {
         throw new Error(result?.error || 'Failed to ungroup category');
       }
+      clearSessionExpired();
+      sessionExpired = false;
       const hasExplicitUpdated = typeof result?.updated === 'number';
       const affectedFeedIds = Array.isArray(result?.feedIds)
         ? result.feedIds.filter(
@@ -1096,9 +1193,16 @@
         body: JSON.stringify(payload),
       });
       const result = await res.json().catch(() => null);
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        throw new Error('Session expired — sign in to manage feeds.');
+      }
       if (!res.ok) {
         throw new Error(result?.error || 'Batch update failed');
       }
+      clearSessionExpired();
+      sessionExpired = false;
 
       if (action === 'delete') {
         mutationId = beginLocalFeedMutation({
@@ -1256,9 +1360,16 @@
         body: JSON.stringify({ category: nextCategoryValue }),
       });
       const result = await res.json().catch(() => null);
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        throw new Error('Session expired — sign in to manage feeds.');
+      }
       if (!res.ok) {
         throw new Error(result?.error || 'Failed to update category');
       }
+      clearSessionExpired();
+      sessionExpired = false;
       mutationId = beginLocalFeedMutation({
         type: 'update_feed',
         feedId,
@@ -1494,11 +1605,20 @@
 </datalist>
 
 <div class="mx-auto max-w-7xl">
-  <div
-    class="mb-6 flex flex-col gap-5 md:flex-row md:items-end md:justify-between"
-  >
-    <div>
-      <p class="eyebrow text-primary-300">Manage your feeds</p>
+  {#if sessionExpired}
+    <div
+      data-feed-signin-notice
+      role="alert"
+      class="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-warning-400/35 bg-warning-500/10 px-4 py-3 text-sm text-warning-100"
+    >
+      <span>Session expired — sign in to manage your feeds.</span>
+      <a href={signInHref} class="btn btn-sm preset-filled-primary-500">
+        Sign in
+      </a>
+    </div>
+  {/if}
+  <StreamHeader eyebrow="Manage your feeds">
+    {#snippet heading()}
       <h1
         id="feeds-heading"
         class="section-title"
@@ -1507,6 +1627,8 @@
       >
         Feeds
       </h1>
+    {/snippet}
+    {#snippet subtitle()}
       <p
         class="section-subtitle"
         role="status"
@@ -1520,8 +1642,8 @@
           {effectiveFeeds.length} feeds · {totalUnread} unread stories.
         {/if}
       </p>
-    </div>
-    <div class="flex flex-wrap items-center gap-2">
+    {/snippet}
+    {#snippet actions()}
       <button
         type="button"
         class="btn preset-filled-primary-500"
@@ -1566,95 +1688,17 @@
           placeholder="Search feeds"
         />
       </label>
-    </div>
-  </div>
+    {/snippet}
+  </StreamHeader>
 
-  {#if opmlImportError}
-    <div
-      class="glass-card mb-6 border border-error-500/30 bg-error-500/10 p-4 text-xs text-error-200"
-      role="alert"
-    >
-      <div class="flex items-start justify-between gap-3">
-        <p class="leading-5">{opmlImportError}</p>
-        <button
-          type="button"
-          class="btn preset-tonal min-h-6 min-w-6 shrink-0 px-2.5 py-1 text-xs"
-          onclick={(event) => void dismissOpmlSummary(event.currentTarget)}
-        >
-          Dismiss
-        </button>
-      </div>
-    </div>
-  {:else if opmlImportResult}
-    <div
-      class="glass-card mb-6 border p-4 text-xs {opmlImportResult.errors
-        .length > 0 && opmlImportResult.added + opmlImportResult.updated === 0
-        ? 'border-error-500/30 bg-error-500/10 text-surface-100'
-        : opmlImportResult.errors.length > 0
-          ? 'border-warning-500/30 bg-warning-500/10 text-surface-100'
-          : 'border-white/10 text-surface-100'}"
-      role={opmlImportResult.errors.length > 0 ? 'alert' : 'status'}
-    >
-      <div class="flex flex-wrap items-center justify-between gap-2">
-        <p class="font-semibold text-surface-50">
-          {#if opmlImportResult.errors.length > 0 && opmlImportResult.added + opmlImportResult.updated > 0}
-            OPML import partially completed
-          {:else if opmlImportResult.errors.length > 0}
-            OPML import could not add subscriptions
-          {:else if opmlImportResult.added + opmlImportResult.updated > 0}
-            OPML import summary
-          {:else}
-            All OPML subscriptions already up to date
-          {/if}
-        </p>
-        <button
-          type="button"
-          class="btn preset-tonal min-h-6 min-w-6 shrink-0 px-2.5 py-1 text-xs"
-          onclick={(event) => void dismissOpmlSummary(event.currentTarget)}
-        >
-          Dismiss
-        </button>
-      </div>
-      <p class="mt-1.5 text-surface-200">
-        <span>{opmlImportResult.added} added</span>
-        <span aria-hidden="true"> · </span>
-        <span>{opmlImportResult.updated} updated</span>
-        <span aria-hidden="true"> · </span>
-        <span>{opmlImportResult.unchanged} unchanged</span>
-        <span aria-hidden="true"> · </span>
-        <span
-          class={opmlImportResult.errors.length > 0
-            ? 'font-semibold text-error-300'
-            : ''}
-        >
-          {opmlImportResult.errors.length} failed
-        </span>
-      </p>
-      {#if opmlImportResult.errors.length > 0}
-        <details
-          bind:this={opmlErrorsDetailsEl}
-          bind:open={opmlErrorsOpen}
-          class="mt-3 rounded border border-white/10 bg-black/20 p-2.5"
-        >
-          <summary
-            class="flex min-h-6 cursor-pointer items-center justify-between gap-2 font-medium text-surface-100"
-          >
-            <span>
-              {opmlImportResult.errors.length} failed {opmlImportResult.errors
-                .length === 1
-                ? 'subscription'
-                : 'subscriptions'} — view error details
-            </span>
-          </summary>
-          <ul class="mt-2 list-disc space-y-1.5 pl-5 text-surface-200">
-            {#each opmlImportResult.errors as err, idx (`${idx}:${err}`)}
-              <li class="break-words leading-5">{err}</li>
-            {/each}
-          </ul>
-        </details>
-      {/if}
-    </div>
-  {/if}
+  <OpmlImportSummary
+    result={opmlImportResult}
+    errorMessage={opmlImportError}
+    bind:errorsOpen={opmlErrorsOpen}
+    bind:detailsEl={opmlErrorsDetailsEl}
+    onDismiss={(trigger) => void dismissOpmlSummary(trigger)}
+    class="glass-card mb-6"
+  />
 
   {#if effectiveFeeds.length > 0}
     <div class="mb-6 flex flex-wrap items-center justify-between gap-3">
@@ -1720,7 +1764,7 @@
       aria-label="Bulk feed actions"
       in:fly={{ y: -8, duration: 180 }}
     >
-      <div class="flex items-center gap-3">
+      <div class="flex flex-wrap items-center gap-3">
         <span class="text-sm font-semibold text-surface-100">
           {selectedIds.length}
           {selectedIds.length === 1 ? 'feed' : 'feeds'} selected
@@ -1733,13 +1777,29 @@
         >
           Clear
         </button>
+        {#if selectedConfigSuspendedCount > 0}
+          <span class="text-xs text-warning-300">
+            {#if selectedConfigSuspendedFeeds.length === 1}
+              1 feed needs settings recovery ·
+              <a
+                class="font-medium underline underline-offset-2 hover:text-warning-200"
+                href="/feeds/{selectedConfigSuspendedFeeds[0].id}?settings=1"
+              >
+                Open settings
+              </a>
+            {:else}
+              {selectedConfigSuspendedCount} feeds need settings recovery before retrying
+            {/if}
+          </span>
+        {/if}
       </div>
       <div class="flex flex-wrap items-center gap-2">
         <button
           type="button"
           class="btn preset-filled-primary-500 px-3 py-1.5 text-xs"
           onclick={(event) => void runBatchAction('retry', event.currentTarget)}
-          disabled={batchPending || selectedActiveCount === 0}
+          disabled={batchPending ||
+            selectedActiveCount + selectedRetryableSuspendedCount === 0}
         >
           Retry
         </button>
@@ -1757,7 +1817,7 @@
           class="btn preset-tonal px-3 py-1.5 text-xs"
           onclick={(event) =>
             void runBatchAction('disable', event.currentTarget)}
-          disabled={batchPending || selectedActiveCount === 0}
+          disabled={batchPending || selectedPausableCount === 0}
         >
           Pause
         </button>
@@ -1860,6 +1920,7 @@
             aria-label="Select {feedLabel(feed)}"
           />
           <a
+            id="feed-card-link-{feed.id}"
             href="/feeds/{feed.id}"
             class="flex min-w-0 items-center gap-3 no-underline"
           >
@@ -2023,8 +2084,16 @@
             aria-label={retryingCrawlFeedId === feed.id
               ? `Retrying crawls for ${feedLabel(feed)}`
               : `Retry crawls for ${feedLabel(feed)}`}
-            disabled={retryingCrawlFeedId !== null}
-            onclick={() => void handleRetryFeedCrawls(feed.id)}
+            aria-disabled={retryingCrawlFeedId !== null}
+            aria-busy={retryingCrawlFeedId === feed.id}
+            onclick={(event) => {
+              if (guardAriaDisabledClick(event, retryingCrawlFeedId !== null)) {
+                return;
+              }
+              void handleRetryFeedCrawls(feed.id, event.currentTarget);
+            }}
+            onkeydown={(event) =>
+              guardAriaDisabledKeydown(event, retryingCrawlFeedId !== null)}
           >
             {retryingCrawlFeedId === feed.id
               ? 'Retrying crawls'

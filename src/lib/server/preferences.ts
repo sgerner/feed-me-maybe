@@ -7,6 +7,13 @@ import {
   calculateCombinedScore,
   refreshCombinedScore,
 } from '#lib/server/scoring.ts';
+import { sqlArticleCrawlUnsettled } from '#lib/server/feed/enrichment-sql.ts';
+import {
+  captureEffectiveScores,
+  computeEffectiveArticleScore,
+  recordScoreChangesFromBeforeMap,
+  withScoreHistorySuppressed,
+} from '#lib/server/score-history.ts';
 
 type ArticleContext = {
   id: string;
@@ -2220,6 +2227,7 @@ export function getPreferenceStateForArticle(
   options: {
     now?: number;
     db?: Database.Database;
+    ignoreBodyContent?: boolean;
   } = {},
 ): PreferenceState {
   const db = options.db ?? getDb();
@@ -2227,7 +2235,9 @@ export function getPreferenceStateForArticle(
   if (!ctx) return { adjustment: 0, totalNegativeEvidence: 0 };
 
   const now = options.now ?? Date.now();
-  const features = extractFeatures(ctx);
+  const features = extractFeatures(
+    options.ignoreBodyContent ? { ...ctx, summary: '', content: '' } : ctx,
+  );
   if (!features.length) return { adjustment: 0, totalNegativeEvidence: 0 };
 
   const placeholders = features.map(() => '(?, ?)').join(', ');
@@ -2325,13 +2335,22 @@ export function isArticleExemptFromAutoHide(
 
 export function applyPreferenceModelToArticle(
   articleId: string,
-  options: { now?: number; db?: Database.Database } = {},
+  options: {
+    now?: number;
+    db?: Database.Database;
+    ignoreBodyContent?: boolean;
+  } = {},
 ): void {
   const db = options.db ?? getDb();
   const now = options.now ?? Date.now();
-  updateHeuristicScore(articleId, { now, db });
+  const ignoreBodyContent = Boolean(options.ignoreBodyContent);
+  updateHeuristicScore(articleId, { now, db, ignoreBodyContent });
   if (isArticleExemptFromAutoHide(articleId, db)) return;
-  const prefState = getPreferenceStateForArticle(articleId, { now, db });
+  const prefState = getPreferenceStateForArticle(articleId, {
+    now,
+    db,
+    ignoreBodyContent,
+  });
 
   if (shouldAutoHideFromPreferenceState(prefState)) {
     const updated = db
@@ -2361,6 +2380,7 @@ export type ApplyPreferenceModelBatchOptions = {
   db?: Database.Database;
   now?: number;
   skipHeuristicUpdate?: boolean;
+  ignoreBodyContentIds?: ReadonlySet<string>;
 };
 
 /**
@@ -2381,11 +2401,21 @@ export function applyPreferenceModelToArticles(
   if (options.skipHeuristicUpdate) {
     const rows = loadBatchScoringRows(uniqueIds, db);
     if (!rows.length) return new Set();
-    const preferenceStates = computePreferenceStatesBatch(rows, db, now);
+    const preferenceStates = computePreferenceStatesBatch(
+      rows,
+      db,
+      now,
+      options.ignoreBodyContentIds,
+    );
     return autoHideScoredArticlesBatch(rows, preferenceStates, db, now);
   }
 
-  const { rows, preferenceStates } = scoreArticlesBatch(uniqueIds, db, now);
+  const { rows, preferenceStates } = scoreArticlesBatch(
+    uniqueIds,
+    db,
+    now,
+    options.ignoreBodyContentIds,
+  );
   if (!rows.length) return new Set();
 
   return autoHideScoredArticlesBatch(
@@ -2437,7 +2467,13 @@ export function reconcileFeedArticlesPreferences(
                COALESCE(am.topics, '[]') AS ai_topics,
                COALESCE(am.entities, '[]') AS ai_entities,
                COALESCE(am.content_type, '') AS ai_content_type,
-               COALESCE(am.signals, '[]') AS ai_signals
+               COALESCE(am.signals, '[]') AS ai_signals,
+               CASE
+                 WHEN COALESCE(a.read, 0) = 0
+                  AND COALESCE(a.saved, 0) = 0
+                  AND ${sqlArticleCrawlUnsettled('a', 'f')}
+                 THEN 1 ELSE 0
+               END AS crawl_unsettled
         FROM articles a
         JOIN feeds f ON f.id = a.feed_id
         LEFT JOIN article_ai_metadata am ON am.article_id = a.id AND am.analysis_status = 'ready'
@@ -2455,7 +2491,18 @@ export function reconcileFeedArticlesPreferences(
     return { reconciledCount: 0, hiddenIds: new Set() };
   }
 
-  const preferenceStates = scoreLoadedArticlesBatch(rows, db, now);
+  const unsettledCrawlIds = new Set<string>();
+  for (const row of rows) {
+    if (row.crawl_unsettled === 1) {
+      unsettledCrawlIds.add(row.id);
+    }
+  }
+  const preferenceStates = scoreLoadedArticlesBatch(
+    rows,
+    db,
+    now,
+    unsettledCrawlIds.size > 0 ? unsettledCrawlIds : undefined,
+  );
   const hiddenIds = autoHideScoredArticlesBatch(
     rows,
     preferenceStates,
@@ -2718,6 +2765,11 @@ export function reconcileAutoHiddenArticlesWithDetails(options?: {
         ).run(now, ...chunk);
       }
     } else {
+      const beforeUnhiddenScores = captureEffectiveScores(
+        db,
+        unhiddenRows.map((row) => row.id),
+      );
+      const afterUnhiddenScores = new Map<string, number>();
       for (let offset = 0; offset < unhiddenRows.length; offset += 200) {
         const chunk = unhiddenRows.slice(offset, offset + 200);
         const valuesSql = chunk.map(() => '(?, ?, ?)').join(', ');
@@ -2726,6 +2778,10 @@ export function reconcileAutoHiddenArticlesWithDetails(options?: {
             row,
             prefStates.get(row.id),
             false,
+          );
+          afterUnhiddenScores.set(
+            row.id,
+            computeEffectiveArticleScore(heuristicScore, combinedScore),
           );
           return [row.id, heuristicScore, combinedScore];
         });
@@ -2744,10 +2800,20 @@ export function reconcileAutoHiddenArticlesWithDetails(options?: {
            WHERE articles.id = recovered.id`,
         ).run(...params, now);
       }
+      recordScoreChangesFromBeforeMap(db, beforeUnhiddenScores, {
+        now,
+        reason: 'preference',
+        afterScores: afterUnhiddenScores,
+      });
     }
   }
 
   if (!skipScoreUpdate && remainingAutoHiddenRows.length > 0) {
+    const beforeRemainingScores = captureEffectiveScores(
+      db,
+      remainingAutoHiddenRows.map((row) => row.id),
+    );
+    const afterRemainingScores = new Map<string, number>();
     for (
       let offset = 0;
       offset < remainingAutoHiddenRows.length;
@@ -2760,6 +2826,10 @@ export function reconcileAutoHiddenArticlesWithDetails(options?: {
           row,
           prefStates.get(row.id),
           false,
+        );
+        afterRemainingScores.set(
+          row.id,
+          computeEffectiveArticleScore(heuristicScore, combinedScore),
         );
         return [row.id, heuristicScore, combinedScore];
       });
@@ -2774,6 +2844,11 @@ export function reconcileAutoHiddenArticlesWithDetails(options?: {
          WHERE articles.id = scores.id`,
       ).run(...params);
     }
+    recordScoreChangesFromBeforeMap(db, beforeRemainingScores, {
+      now,
+      reason: 'preference',
+      afterScores: afterRemainingScores,
+    });
   }
 
   for (
@@ -3368,7 +3443,11 @@ export function calculateHeuristicScoresForArticles(
 
 export function calculateHeuristicScore(
   articleId: string,
-  options: { now?: number; db?: Database.Database } = {},
+  options: {
+    now?: number;
+    db?: Database.Database;
+    ignoreBodyContent?: boolean;
+  } = {},
 ): number {
   const db = options.db ?? getDb();
   const article = db
@@ -3401,15 +3480,28 @@ export function calculateHeuristicScore(
 
 export function updateHeuristicScore(
   articleId: string,
-  options: { now?: number; db?: Database.Database } = {},
+  options: {
+    now?: number;
+    db?: Database.Database;
+    ignoreBodyContent?: boolean;
+  } = {},
 ): void {
   const db = options.db ?? getDb();
+  const beforeScores = captureEffectiveScores(db, [articleId]);
   const score = calculateHeuristicScore(articleId, options);
   db.prepare('UPDATE articles SET heuristic_score = ? WHERE id = ?').run(
     score,
     articleId,
   );
-  refreshCombinedScore(articleId, db);
+  const combined = withScoreHistorySuppressed(() =>
+    refreshCombinedScore(articleId, db),
+  );
+  recordScoreChangesFromBeforeMap(db, beforeScores, {
+    now: options.now,
+    afterScores: new Map([
+      [articleId, computeEffectiveArticleScore(score, combined)],
+    ]),
+  });
 }
 
 type BatchScoringRow = ArticleContext & {
@@ -3426,12 +3518,14 @@ type BatchScoringRow = ArticleContext & {
   ai_relevance_score: number;
   quality_score: number;
   novelty_score: number;
+  crawl_unsettled?: number;
 };
 
 function computePreferenceStatesBatch(
   contexts: ArticleContext[],
   db: Database.Database,
   now: number,
+  ignoreBodyContentIds?: ReadonlySet<string>,
 ): Map<string, PreferenceState> {
   const preferenceStates = new Map<string, PreferenceState>();
   if (!contexts.length) return preferenceStates;
@@ -3439,7 +3533,11 @@ function computePreferenceStatesBatch(
   const featuresByArticle = new Map<string, Feature[]>();
   const uniqueFeaturePairs = new Map<string, [string, string]>();
   for (const ctx of contexts) {
-    const features = extractFeatures(ctx);
+    const features = extractFeatures(
+      ignoreBodyContentIds?.has(ctx.id)
+        ? { ...ctx, summary: '', content: '' }
+        : ctx,
+    );
     featuresByArticle.set(ctx.id, features);
     for (const feature of features) {
       uniqueFeaturePairs.set(`${feature.type}|${feature.label}`, [
@@ -3523,6 +3621,7 @@ function scoreLoadedArticlesBatch(
   rows: BatchScoringRow[],
   db: Database.Database,
   now: number,
+  ignoreBodyContentIds?: ReadonlySet<string>,
 ): Map<string, PreferenceState> {
   if (!rows.length) return new Map();
 
@@ -3531,8 +3630,18 @@ function scoreLoadedArticlesBatch(
     db,
     { excludeTrainingReset: true },
   );
-  const preferenceStates = computePreferenceStatesBatch(rows, db, now);
+  const preferenceStates = computePreferenceStatesBatch(
+    rows,
+    db,
+    now,
+    ignoreBodyContentIds,
+  );
 
+  const beforeScores = captureEffectiveScores(
+    db,
+    rows.map((row) => row.id),
+  );
+  const afterScores = new Map<string, number>();
   const updates: Array<{
     id: string;
     heuristicScore: number;
@@ -3543,6 +3652,10 @@ function scoreLoadedArticlesBatch(
       row,
       preferenceStates.get(row.id),
       explicitlyHidden.has(row.id),
+    );
+    afterScores.set(
+      row.id,
+      computeEffectiveArticleScore(heuristicScore, combinedScore),
     );
     updates.push({ id: row.id, heuristicScore, combinedScore });
   }
@@ -3566,6 +3679,7 @@ function scoreLoadedArticlesBatch(
        WHERE articles.id = scores.id`,
     ).run(...params);
   }
+  recordScoreChangesFromBeforeMap(db, beforeScores, { now, afterScores });
 
   return preferenceStates;
 }
@@ -3743,6 +3857,7 @@ function scoreArticlesBatch(
   uniqueIds: string[],
   db: Database.Database,
   now: number,
+  ignoreBodyContentIds?: ReadonlySet<string>,
 ): {
   rows: BatchScoringRow[];
   preferenceStates: Map<string, PreferenceState>;
@@ -3750,7 +3865,12 @@ function scoreArticlesBatch(
   const rows = loadBatchScoringRows(uniqueIds, db);
   if (!rows.length) return { rows, preferenceStates: new Map() };
 
-  const preferenceStates = scoreLoadedArticlesBatch(rows, db, now);
+  const preferenceStates = scoreLoadedArticlesBatch(
+    rows,
+    db,
+    now,
+    ignoreBodyContentIds,
+  );
   return { rows, preferenceStates };
 }
 

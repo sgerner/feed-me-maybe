@@ -1,6 +1,10 @@
 import { tick } from 'svelte';
 import { addToast, type ToastAction } from '#lib/stores/toast.svelte.ts';
-import { redirectToLoginOnUnauthorized } from '#lib/client/auth.ts';
+import {
+  clearSessionExpired,
+  markSessionExpired,
+  redirectToLoginOnUnauthorized,
+} from '#lib/client/auth.ts';
 import { fetchWithCsrf } from '#lib/client/csrf.ts';
 import {
   reconcileCachedFeed,
@@ -369,13 +373,17 @@ export async function syncFeeds(options: { silent?: boolean } = {}) {
         body: JSON.stringify({ force: !silent }),
       });
       if (res.status === 401) {
+        markSessionExpired();
         if (!silent) {
           await redirectToLoginOnUnauthorized();
         }
         return false;
       }
-      if (res.ok && !silent) {
-        addToast('Syncing feeds in background', 'success');
+      if (res.ok) {
+        clearSessionExpired();
+        if (!silent) {
+          addToast('Syncing feeds in background', 'success');
+        }
       }
       return res.ok;
     } catch {
@@ -452,17 +460,34 @@ export function buildFeedFirstPageHref(
     sort?: string | null;
     showHiddenContent?: boolean;
     currentSearch?: string;
+    defaultSort?: string | null;
+    defaultFeedFilter?: 'all' | 'unread';
   } = {},
 ): string {
   const source = new URLSearchParams(options.currentSearch ?? '');
   const params = new URLSearchParams();
-  const unread = options.unreadOnly ?? source.get('unread') === '1';
+  const defaultUnread = options.defaultFeedFilter === 'unread';
+  const defaultSort = options.defaultSort || 'ranked';
+  const rawUnread = source.get('unread');
+  const unread =
+    options.unreadOnly ??
+    (rawUnread === '1' || rawUnread === 'true'
+      ? true
+      : rawUnread === '0' || rawUnread === 'false'
+        ? false
+        : defaultUnread);
   const sort = options.sort ?? source.get('sort');
   const showHidden =
     options.showHiddenContent ?? source.get('showHidden') === '1';
 
-  if (unread) params.set('unread', '1');
-  if (sort && sort !== 'ranked') params.set('sort', sort);
+  if (unread && !defaultUnread) {
+    params.set('unread', '1');
+  } else if (!unread && defaultUnread) {
+    params.set('unread', '0');
+  }
+  if (sort && sort !== defaultSort) {
+    params.set('sort', sort);
+  }
   if (showHidden) params.set('showHidden', '1');
 
   const query = params.toString();
@@ -646,10 +671,14 @@ export async function syncFeed(
     });
     if (signal?.aborted) return 'canceled';
     if (res.status === 401) {
+      markSessionExpired();
       if (!silent) {
         await redirectToLoginOnUnauthorized();
       }
       return false;
+    }
+    if (res.ok) {
+      clearSessionExpired();
     }
     if (!res.ok) {
       const errBody = (await res.json().catch(() => null)) as {
@@ -788,10 +817,14 @@ export async function syncFeed(
         );
         if (signal?.aborted) return 'canceled';
         if (poll.status === 401) {
+          markSessionExpired();
           if (!silent) {
             await redirectToLoginOnUnauthorized();
           }
           return false;
+        }
+        if (poll.ok) {
+          clearSessionExpired();
         }
         if (poll.status === 404) {
           if (!silent) addToast('Feed sync canceled', 'info');

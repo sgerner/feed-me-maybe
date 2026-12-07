@@ -41,6 +41,10 @@ import {
   RANKING_REFRESH_RATE_LIMIT_MS,
 } from '#lib/server/ranking-freshness.ts';
 import { getRankingProviderSnapshot } from '#lib/server/ranking-provider.ts';
+import {
+  captureEffectiveScores,
+  recordScoreChangesFromBeforeMap,
+} from '#lib/server/score-history.ts';
 
 const RECENT_RESUME_WINDOW_MS = 60 * 24 * 60 * 60 * 1000;
 const JOB_HISTORY_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
@@ -94,6 +98,7 @@ type ResumeArticleCandidateRow = {
   fetched_at: number;
   fetch_full_text: number;
   css_selector: string | null;
+  remove_selector: string | null;
   use_proxy: number;
   auth_username: string | null;
   auth_password: string | null;
@@ -278,7 +283,9 @@ export function reconcileResumedFeeds(
       staleScoredIds.add(id);
     }
     if (staleScoredIds.size > 0) {
-      const serializedStaleIds = JSON.stringify([...staleScoredIds]);
+      const staleIdList = [...staleScoredIds];
+      const serializedStaleIds = JSON.stringify(staleIdList);
+      const beforeStaleScores = captureEffectiveScores(db, staleIdList);
       db.prepare(
         `
           UPDATE articles AS a
@@ -300,6 +307,10 @@ export function reconcileResumedFeeds(
           WHERE a.id IN (SELECT value FROM json_each(?))
         `,
       ).run(serializedStaleIds);
+      recordScoreChangesFromBeforeMap(db, beforeStaleScores, {
+        now,
+        reason: 'background',
+      });
     }
   }
 
@@ -373,6 +384,7 @@ export function reconcileResumedFeeds(
                a.fetched_at,
                COALESCE(f.fetch_full_text, 0) AS fetch_full_text,
                f.css_selector,
+               f.remove_selector,
                COALESCE(f.use_proxy, 0) AS use_proxy,
                f.auth_username,
                f.auth_password,
@@ -490,6 +502,7 @@ export function reconcileResumedFeeds(
       ) {
         const crawlSettings = normalizeCrawlSettings({
           cssSelector: row.css_selector,
+          removeSelector: row.remove_selector,
           useProxy: row.use_proxy,
           authUsername: row.auth_username,
           authPassword: row.auth_password,
@@ -499,13 +512,20 @@ export function reconcileResumedFeeds(
         const olderThanJobRetention =
           row.fetched_at < now - JOB_HISTORY_RETENTION_MS;
         const shouldCrawl = isArticleBodyOrigin(row.body_origin)
-          ? shouldCrawlArticleBody(row.body_origin, crawlSettings.cssSelector)
+          ? shouldCrawlArticleBody(
+              row.body_origin,
+              crawlSettings.cssSelector,
+              crawlSettings.removeSelector,
+            )
           : !olderThanJobRetention
             ? true
             : (() => {
                 const contentLen = stripHtml(row.content || '').length;
                 const summaryLen = stripHtml(row.summary || '').length;
                 return (
+                  Boolean(
+                    crawlSettings.cssSelector || crawlSettings.removeSelector,
+                  ) ||
                   contentLen <= summaryLen ||
                   contentLen < MIN_CRAWLED_PLAIN_TEXT_CHARS
                 );
@@ -520,11 +540,13 @@ export function reconcileResumedFeeds(
               articleId: row.id,
               feedId: row.feed_id,
               cssSelector: crawlSettings.cssSelector,
+              removeSelector: crawlSettings.removeSelector,
               useProxy: crawlSettings.useProxy,
               ...(crawlSettings.authFingerprint
                 ? { authFingerprint: crawlSettings.authFingerprint }
                 : {}),
-              ...(crawlSettings.cssSelector && row.body_origin === 'full'
+              ...((crawlSettings.cssSelector || crawlSettings.removeSelector) &&
+              row.body_origin === 'full'
                 ? { force: true }
                 : {}),
             } satisfies ArticleCrawlJobPayload),

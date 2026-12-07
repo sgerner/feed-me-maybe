@@ -49,6 +49,8 @@ export function createTestDb(prefix = 'feed-me-maybe-test-'): TestDbHandle {
   const resetTables = db.transaction(() => {
     db.exec(`
       DELETE FROM ranking_refresh_queue;
+      DELETE FROM article_score_history;
+      DELETE FROM sqlite_sequence WHERE name = 'article_score_history';
       DELETE FROM article_state_history;
       DELETE FROM article_ai_metadata;
       DELETE FROM user_interactions;
@@ -63,6 +65,7 @@ export function createTestDb(prefix = 'feed-me-maybe-test-'): TestDbHandle {
       DELETE FROM webhook_deliveries;
       DELETE FROM webhooks;
       DELETE FROM app_error_logs;
+      DELETE FROM read_tokens;
       DELETE FROM sessions;
     `);
   });
