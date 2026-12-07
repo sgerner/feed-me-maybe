@@ -25,6 +25,7 @@ import {
   WEEKLY_DIGEST_PROMPT_MAX_ARTICLES,
   type WeeklyDigestArticleContext,
 } from '#lib/server/ai/digest-prompts.ts';
+import { sanitizeOutboundUrl } from '#lib/server/ai/redact.ts';
 import type { FeedArticleRow } from '#lib/server/feed/articles.ts';
 import { getPureHideOnOpenArticleIds } from '#lib/server/history.ts';
 import {
@@ -1678,7 +1679,7 @@ function buildArticleContext(
     id: article.id,
     title: clipText(article.title, 180),
     feedTitle: clipText(article.feed_title?.trim() || 'Unknown Feed', 80),
-    sourceUrl: clipText(article.url, 240),
+    sourceUrl: clipText(sanitizeOutboundUrl(article.url), 240),
     summary: clipPlainText(summary, 240),
     categories: parseJsonArray(article.categories),
     read: Boolean(article.read),

@@ -1290,4 +1290,245 @@ describe('selected ranking provider', () => {
       nowSpy.mockRestore();
     }
   });
+
+  it('sends sanitized host+path labels for untitled private feeds and preserves trimmed titles for titled private feeds across TypeSafe and SubQ', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applySettingsMutation } = await import('#lib/server/settings.ts');
+    const { clearReaderProfileCache, processJevArticle } =
+      await import('./jev');
+    const db = getDb();
+    const now = Date.now();
+
+    const feedCreds = ['vipreader', 'feedSecret777'].join(':');
+    const untitledPrefUrl = `https://${feedCreds}@pref-vault.example.com/private/rss.xml?auth=pref_q_tok&sig=pref_sig#top`;
+    const untitledAvoidUrl = `https://${feedCreds}@avoid-vault.example.com/noisy/atom.xml?access_token=avoid_q_tok#sec`;
+    const untitledCandUrl = `https://${feedCreds}@cand-vault.example.com/insider/feed.xml?token=cand_q_tok#item`;
+    const titledPrefUrl = `https://${feedCreds}@titled-pref.example.com/rss.xml?auth=titled_pref_tok`;
+    const titledCandUrl = `https://${feedCreds}@titled-cand.example.com/rss.xml?auth=titled_cand_tok`;
+
+    const insertFeed = db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    );
+    insertFeed.run('untitled-pref', untitledPrefUrl, '   ', now, now);
+    insertFeed.run('untitled-avoid', untitledAvoidUrl, null, now, now);
+    insertFeed.run('untitled-cand', untitledCandUrl, '', now, now);
+    insertFeed.run(
+      'titled-pref',
+      titledPrefUrl,
+      '  Private Engineering Dispatch  ',
+      now,
+      now,
+    );
+    insertFeed.run(
+      'titled-cand',
+      titledCandUrl,
+      '  Curated Security Notes  ',
+      now,
+      now,
+    );
+
+    const insertArt = db.prepare(
+      `INSERT INTO articles
+         (id, feed_id, url, title, summary, content, heuristic_score, combined_score, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 'Summary.', 'Detailed body.', 50, 50, ?, ?, ?)`,
+    );
+    insertArt.run(
+      'art-untitled-pref',
+      'untitled-pref',
+      'https://pref-vault.example.com/p1?auth=art_tok',
+      'Preferred private item',
+      now,
+      now,
+      now,
+    );
+    insertArt.run(
+      'art-untitled-avoid',
+      'untitled-avoid',
+      'https://avoid-vault.example.com/a1?auth=art_tok',
+      'Avoided private item',
+      now,
+      now,
+      now,
+    );
+    insertArt.run(
+      'art-titled-pref',
+      'titled-pref',
+      'https://titled-pref.example.com/tp1?auth=art_tok',
+      'Titled preferred item',
+      now,
+      now,
+      now,
+    );
+    insertArt.run(
+      'art-untitled-cand-jev',
+      'untitled-cand',
+      'https://cand-vault.example.com/c1?auth=art_tok',
+      'Untitled candidate for Jev',
+      now,
+      now,
+      now,
+    );
+    insertArt.run(
+      'art-Untitled-cand-subq',
+      'untitled-cand',
+      'https://cand-vault.example.com/c2?auth=art_tok',
+      'Untitled candidate for SubQ',
+      now,
+      now,
+      now,
+    );
+    insertArt.run(
+      'art-titled-cand',
+      'titled-cand',
+      'https://titled-cand.example.com/tc1?auth=art_tok',
+      'Titled candidate item',
+      now,
+      now,
+      now,
+    );
+
+    const insertUi = db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    );
+    insertUi.run('ui-up-1', 'art-untitled-pref', 'open', now, '{}');
+    insertUi.run('ui-tp-1', 'art-titled-pref', 'thumbs_up', now + 1, '{}');
+    insertUi.run('ui-ua-1', 'art-untitled-avoid', 'thumbs_down', now + 2, '{}');
+    clearReaderProfileCache();
+
+    const outboundCalls: Array<{ url: string; body: string }> = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      outboundCalls.push({
+        url: String(input),
+        body: String(init?.body ?? ''),
+      });
+      return new Response(
+        JSON.stringify({ answers: { would_open: { noul: 0.77 } } }),
+        { status: 200 },
+      );
+    });
+
+    await processJevArticle('art-untitled-cand-jev');
+    await processJevArticle('art-titled-cand');
+    applySettingsMutation('ranking_provider', 'subq');
+    await processJevArticle('art-Untitled-cand-subq');
+
+    expect(outboundCalls).toHaveLength(3);
+    expect(outboundCalls[0]?.url).toBe('https://api.typesafe.ai/v1/systemone');
+    expect(outboundCalls[2]?.url).toBe('https://api.subq.ai/v1/systemone');
+
+    for (const call of outboundCalls) {
+      for (const secret of [
+        'vipreader',
+        'feedSecret777',
+        'pref_q_tok',
+        'pref_sig',
+        'avoid_q_tok',
+        'cand_q_tok',
+        'titled_pref_tok',
+        'titled_cand_tok',
+      ]) {
+        expect(call.body).not.toContain(secret);
+      }
+    }
+
+    const jevPayload = JSON.parse(outboundCalls[0]!.body);
+    expect(jevPayload.state.candidate.source).toBe(
+      'https://cand-vault.example.com/insider/feed.xml',
+    );
+    expect(jevPayload.state.reader_profile.preferred_sources).toEqual(
+      expect.arrayContaining([
+        {
+          source: 'https://pref-vault.example.com/private/rss.xml',
+          interactions: 1,
+        },
+        { source: 'Private Engineering Dispatch', interactions: 1 },
+      ]),
+    );
+    expect(jevPayload.state.reader_profile.avoided_sources).toContainEqual({
+      source: 'https://avoid-vault.example.com/noisy/atom.xml',
+      interactions: 1,
+    });
+
+    const titledPayload = JSON.parse(outboundCalls[1]!.body);
+    expect(titledPayload.state.candidate.source).toBe('Curated Security Notes');
+
+    const subqPayload = JSON.parse(outboundCalls[2]!.body);
+    expect(subqPayload.state.candidate.source).toBe(
+      'https://cand-vault.example.com/insider/feed.xml',
+    );
+  });
+
+  it('redacts proxy, gateway, and active provider secrets in both jobs.error_message and articles.jev_error during jev_process jobs', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { enqueueJevProcess, JEV_PROCESS_JOB_TYPE, runDueJobs } =
+      await import('#lib/server/feed/job-queue.ts');
+    const db = getDb();
+
+    const activeJevKey = ['typesafe', 'customKey', '99887766'].join('_');
+    process.env.JEV_API_KEY = activeJevKey;
+    const proxyCreds = ['proxyuser', 'proxypass44'].join(':');
+    const proxyBasicB64 = Buffer.from(proxyCreds).toString('base64');
+    const proxyBasicHeader = ['Basic', proxyBasicB64].join(' ');
+    const groqToken = ['gsk', 'gatewayToken12345678'].join('_');
+
+    await insertArticle('jev-err-proxy');
+    await insertArticle('jev-err-gateway');
+    await insertArticle('jev-err-auth');
+
+    const failures: Record<string, Error> = {
+      'jev-err-proxy': new Error(
+        `Proxy CONNECT failed via http://${proxyCreds}@proxy.example.internal:8080 with Proxy-Authorization: ${proxyBasicHeader}`,
+      ),
+      'jev-err-gateway': new Error(
+        `Gateway upstream failure at https://gw.example.com/v1/systemone?auth=gw_secret_tok&access_token=gw_access_tok (${groqToken})`,
+      ),
+      'jev-err-auth': new Error(
+        `Authentication rejected key ${activeJevKey} and JSON {"client_secret":"cs_leak_999","api_key":"ak_leak_888"}`,
+      ),
+    };
+
+    let callIndex = 0;
+    const order = ['jev-err-proxy', 'jev-err-gateway', 'jev-err-auth'];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+      const id = order[callIndex] ?? 'jev-err-auth';
+      callIndex += 1;
+      throw failures[id]!;
+    });
+
+    const jobIds = order.map((articleId) => {
+      const job = enqueueJevProcess(articleId);
+      expect(job).not.toBeNull();
+      db.prepare('UPDATE jobs SET max_attempts = 1 WHERE id = ?').run(job!.id);
+      return job!.id;
+    });
+    await runDueJobs({ maxJobs: 10, types: [JEV_PROCESS_JOB_TYPE] });
+
+    for (let i = 0; i < order.length; i += 1) {
+      const articleRow = db
+        .prepare('SELECT jev_error FROM articles WHERE id = ?')
+        .get(order[i]!) as { jev_error: string };
+      const jobRow = db
+        .prepare('SELECT status, error_message FROM jobs WHERE id = ?')
+        .get(jobIds[i]!) as { status: string; error_message: string };
+
+      expect(jobRow.status).toBe('failed');
+      expect(articleRow.jev_error).toContain('[REDACTED]');
+      expect(jobRow.error_message).toContain('[REDACTED]');
+
+      const combined = `${articleRow.jev_error} || ${jobRow.error_message}`;
+      for (const secret of [
+        activeJevKey,
+        'proxyuser',
+        'proxypass44',
+        proxyBasicB64,
+        'gw_secret_tok',
+        'gw_access_tok',
+        groqToken,
+        'cs_leak_999',
+        'ak_leak_888',
+      ]) {
+        expect(combined).not.toContain(secret);
+      }
+    }
+  });
 });

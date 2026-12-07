@@ -5,7 +5,7 @@ import { getDb } from './db';
 type AppErrorDetails = Record<string, unknown>;
 
 const SENSITIVE_DETAIL_KEY_PATTERN =
-  /(?:^|[_-])(?:pass(?:word)?|secret|token|key|cookie|credential|signature|authorization)(?:$|[_-])|(?:password|secret|apikey|api_key|accesstoken|access_token|refreshtoken|refresh_token|cookieheader|cookie_header|authheader|auth_header|privatekey|private_key)/i;
+  /(?:^|[_-])(?:pass(?:word|wd)?|secret|token|key|cookie|credentials?|signature|sig|authorization|auth)(?:$|[_-])|(?:password|passwd|secret|apikey|api_key|accesstoken|access_token|refreshtoken|refresh_token|authtoken|auth_token|apitoken|api_token|clientsecret|client_secret|cookieheader|cookie_header|authheader|auth_header|authpassword|auth_password|privatekey|private_key|secretkey|secret_key|credentials?|signature)/i;
 
 function sanitizeDetailValue(
   value: unknown,
