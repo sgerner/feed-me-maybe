@@ -41,6 +41,7 @@
   import { buildLoginHref } from '#lib/redirect.ts';
   import {
     getCachedArticles,
+    hasSyntheticOfflineFallback,
     syncOfflineFeedAction,
   } from '#lib/offline/index.ts';
   import {
@@ -190,6 +191,7 @@
         title: string;
         url: string;
       } | null;
+      offlineFallback?: boolean;
     };
   } = $props();
 
@@ -838,24 +840,48 @@
 
   // Count refreshes can replace page data while reusing the loaded articles.
   const loadedArticles = $derived(pageData.articles);
+  const isFallbackData = $derived(
+    hasSyntheticOfflineFallback(pageData, pageStore.data),
+  );
+  const shouldHydrateOfflineFeed = $derived(
+    isFallbackData ||
+      (typeof navigator !== 'undefined' && navigator.onLine === false),
+  );
+  const currentArticlesViewKey = $derived(
+    `${pageData.feedId}:${currentUnreadOnly}:${currentSort}:${Boolean(pageData.showHiddenContent)}`,
+  );
   let lastLoadedArticles: FeedArticle[] | null = null;
+  let lastLoadedViewKey = '';
 
   $effect(() => {
-    if (loadedArticles !== lastLoadedArticles) {
-      lastLoadedArticles = loadedArticles;
-      articles = loadedArticles;
+    const viewChanged = currentArticlesViewKey !== lastLoadedViewKey;
+    if (loadedArticles === lastLoadedArticles && !viewChanged) return;
+    lastLoadedArticles = loadedArticles;
+    lastLoadedViewKey = currentArticlesViewKey;
+    if (
+      !viewChanged &&
+      isFallbackData &&
+      loadedArticles.length === 0 &&
+      untrack(() => articles.length > 0)
+    ) {
+      return;
     }
+    articles = loadedArticles;
   });
 
   $effect(() => {
-    if (typeof navigator === 'undefined' || navigator.onLine !== false) return;
+    if (!shouldHydrateOfflineFeed) return;
     if (loadedArticles.length > 0) return;
     const targetFeedId = pageData.feedId;
+    const showHidden = Boolean(pageData.showHiddenContent);
     const unreadOnly = currentUnreadOnly;
     const sort = currentSort;
-    const showHidden = Boolean(pageData.showHiddenContent);
     const scope = offlineScope;
+    const shellFeed = shellFeedState
+      ?.getFeeds()
+      .find((item) => item.id === targetFeedId);
     let cancelled = false;
+
     void getCachedArticles(scope, {
       visibleOnly: true,
       ...(showHidden ? { showHidden: true } : {}),
@@ -865,20 +891,40 @@
       limit: 150,
     })
       .then((cached) => {
+        const raw = cached;
+        const filtered = cached;
         if (cancelled || loadedArticles.length > 0) return;
-        articles = cached.map((item) => ({
+        articles = filtered.map((item) => ({
           ...item,
           read: item.read ?? undefined,
           saved: item.saved ?? undefined,
           hidden: item.hidden ?? undefined,
         }));
-        if (!feed.title && cached[0]?.feed_title) {
-          feed = {
-            ...feed,
-            title: cached[0].feed_title,
-            url: feed.url || cached[0].feed_url || '',
-            category: feed.category ?? cached[0].feed_category ?? null,
-          };
+        const metaSource = filtered[0] ?? raw[0];
+        if (metaSource) {
+          const nextTitle = feed.title || metaSource.feed_title || null;
+          const nextUrl = feed.url || metaSource.feed_url || '';
+          const nextCategory =
+            feed.category ?? metaSource.feed_category ?? null;
+          const nextEnabled =
+            !shellFeed &&
+            (metaSource.feed_enabled === false || metaSource.feed_enabled === 0)
+              ? metaSource.feed_enabled
+              : feed.enabled;
+          if (
+            nextTitle !== feed.title ||
+            nextUrl !== feed.url ||
+            nextCategory !== feed.category ||
+            nextEnabled !== feed.enabled
+          ) {
+            feed = {
+              ...feed,
+              title: nextTitle,
+              url: nextUrl,
+              category: nextCategory,
+              enabled: nextEnabled,
+            };
+          }
         }
       })
       .catch(() => undefined);
@@ -891,9 +937,7 @@
     const rawIncomingFeed = pageData.feed;
     const incomingFeedId = pageData.feedId;
     const offlineFallbackFeed =
-      !rawIncomingFeed.title &&
-      typeof navigator !== 'undefined' &&
-      navigator.onLine === false
+      !rawIncomingFeed.title && shouldHydrateOfflineFeed
         ? shellFeedState?.getFeeds().find((item) => item.id === incomingFeedId)
         : undefined;
     const incomingFeed: FeedData = offlineFallbackFeed
@@ -3827,6 +3871,8 @@
       initialNextCursor={pageData.nextCursor}
       feedId={pageData.feedId}
       unreadOnly={currentUnreadOnly}
+      allowOfflineFallback={!pageData.showHiddenContent &&
+        Boolean(feed.enabled)}
       liveUpdates={!pageData.showHiddenContent &&
         Boolean(feed.enabled) &&
         !showPreviewDrawer}

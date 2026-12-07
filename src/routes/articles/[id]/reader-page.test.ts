@@ -2689,6 +2689,260 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
     });
   });
 
+  it('syncs loaded DOM image.currentSrc to fallbackSrc and falls back on lightbox stage and thumbnail onerror without retry loops', async () => {
+    const { target, Event, dispatchPrimaryClick, flushUi } =
+      await mountReaderPage({
+        content: [
+          '<figure>',
+          '<picture>',
+          '<source srcset="https://cdn.example.com/arch-2400.webp 2400w" type="image/webp">',
+          '<img src="https://cdn.example.com/arch-640.jpg" srcset="https://cdn.example.com/arch-800.jpg 800w, https://cdn.example.com/arch-1600.jpg 1600w" alt="Architecture diagram">',
+          '</picture>',
+          '<figcaption>Offline architecture diagram</figcaption>',
+          '</figure>',
+          '<figure>',
+          '<a href="https://cdn.example.com/flow-full.png"><img src="https://cdn.example.com/flow-inline.png" alt="Request flow"></a>',
+          '<figcaption>Request flow caption</figcaption>',
+          '</figure>',
+        ].join(''),
+      });
+
+    const zoomBtn = target.querySelector(
+      'button[aria-label="Enlarge image: Architecture diagram"]',
+    ) as HTMLButtonElement;
+    const inlineArchImg = zoomBtn.querySelector('img') as HTMLImageElement;
+    expect(zoomBtn).not.toBeNull();
+    expect(inlineArchImg).not.toBeNull();
+
+    // Simulate browser selecting and caching the 800w responsive candidate in inline DOM
+    Object.defineProperty(inlineArchImg, 'currentSrc', {
+      configurable: true,
+      get: () => 'https://cdn.example.com/arch-800.jpg',
+    });
+    inlineArchImg.dispatchEvent(new Event('load'));
+    await flushUi();
+
+    zoomBtn.click();
+    await flushUi();
+
+    const viewer = target.querySelector(
+      '[aria-label="Article image viewer"]',
+    ) as HTMLElement;
+    expect(viewer).not.toBeNull();
+
+    const stageImg = viewer.querySelector(
+      'img[alt="Architecture diagram"]',
+    ) as HTMLImageElement;
+    const thumbButtons = Array.from(
+      viewer.querySelectorAll<HTMLButtonElement>(
+        'button[aria-label^="Show image "]',
+      ),
+    );
+    expect(thumbButtons).toHaveLength(2);
+    const thumb0Img = thumbButtons[0].querySelector('img') as HTMLImageElement;
+    const thumb1Img = thumbButtons[1].querySelector('img') as HTMLImageElement;
+
+    // Online-first: lightbox initially attempts upgraded high-res URLs
+    expect(stageImg.getAttribute('src')).toBe(
+      'https://cdn.example.com/arch-2400.webp',
+    );
+    expect(thumb0Img.getAttribute('src')).toBe(
+      'https://cdn.example.com/arch-2400.webp',
+    );
+    expect(thumb1Img.getAttribute('src')).toBe(
+      'https://cdn.example.com/flow-full.png',
+    );
+
+    // Offline failure on stage high-res URL switches both stage and thumbnail 0 to synced currentSrc
+    stageImg.dispatchEvent(new Event('error'));
+    await flushUi();
+
+    expect(stageImg.getAttribute('src')).toBe(
+      'https://cdn.example.com/arch-800.jpg',
+    );
+    expect(thumb0Img.getAttribute('src')).toBe(
+      'https://cdn.example.com/arch-800.jpg',
+    );
+
+    // Guard against retry loop if fallbackSrc also fails offline
+    const setAttrSpy = vi.spyOn(stageImg, 'setAttribute');
+    stageImg.dispatchEvent(new Event('error'));
+    await flushUi();
+    expect(stageImg.getAttribute('src')).toBe(
+      'https://cdn.example.com/arch-800.jpg',
+    );
+    expect(setAttrSpy).not.toHaveBeenCalledWith(
+      'src',
+      'https://cdn.example.com/arch-2400.webp',
+    );
+    setAttrSpy.mockRestore();
+
+    // Thumbnail onerror independently falls back to inline src and carries over when selected
+    thumb1Img.dispatchEvent(new Event('error'));
+    await flushUi();
+    expect(thumb1Img.getAttribute('src')).toBe(
+      'https://cdn.example.com/flow-inline.png',
+    );
+
+    dispatchPrimaryClick(thumbButtons[1]);
+    await flushUi();
+
+    const secondStageImg = viewer.querySelector(
+      'img[alt="Request flow"]',
+    ) as HTMLImageElement;
+    expect(secondStageImg.getAttribute('src')).toBe(
+      'https://cdn.example.com/flow-inline.png',
+    );
+
+    // Subsequent error on already-fallen-back stage image does not loop
+    secondStageImg.dispatchEvent(new Event('error'));
+    await flushUi();
+    expect(secondStageImg.getAttribute('src')).toBe(
+      'https://cdn.example.com/flow-inline.png',
+    );
+  });
+
+  it('allows pan-x pan-y pinch-zoom on the lightbox stage, suppresses swipe slide changes when visualViewport.scale > 1.02, and cancels swipe tracking on secondary pointers', async () => {
+    const { target, window, Event, flushUi } = await mountReaderPage({
+      content: [
+        '<p><img src="https://cdn.example.com/slide-1.png" alt="Slide One"></p>',
+        '<p><img src="https://cdn.example.com/slide-2.png" alt="Slide Two"></p>',
+      ].join(''),
+    });
+
+    let viewportScale = 1;
+    Object.defineProperty(window, 'visualViewport', {
+      configurable: true,
+      get: () => ({ scale: viewportScale }),
+    });
+
+    const firstZoomBtn = target.querySelector(
+      'button[aria-label="Enlarge image: Slide One"]',
+    ) as HTMLButtonElement;
+    firstZoomBtn.click();
+    await flushUi();
+
+    const viewer = target.querySelector(
+      '[aria-label="Article image viewer"]',
+    ) as HTMLElement;
+    const stageImg = () =>
+      viewer.querySelector(
+        '[aria-label="Image stage"] img',
+      ) as HTMLImageElement;
+    const stageEl = viewer.querySelector(
+      '[aria-label="Image stage"]',
+    ) as HTMLElement;
+
+    expect(
+      stageEl.style?.touchAction || stageEl.getAttribute('style') || '',
+    ).toContain('pan-x pan-y pinch-zoom');
+    expect(viewer.textContent).toContain('1 / 2');
+
+    const dispatchPointer = (
+      type: 'pointerdown' | 'pointerup' | 'pointercancel',
+      props: {
+        pointerId: number;
+        isPrimary: boolean;
+        clientX: number;
+        clientY: number;
+        pointerType?: string;
+        button?: number;
+      },
+    ) => {
+      const ev = Object.assign(
+        new Event(type, { bubbles: true, cancelable: true }),
+        {
+          pointerType: 'touch',
+          button: 0,
+          ...props,
+        },
+      );
+      stageEl.dispatchEvent(ev);
+    };
+
+    // 1. Unzoomed (scale = 1): single-finger swipe left advances from 1 / 2 to 2 / 2
+    dispatchPointer('pointerdown', {
+      pointerId: 1,
+      isPrimary: true,
+      clientX: 280,
+      clientY: 220,
+    });
+    dispatchPointer('pointerup', {
+      pointerId: 1,
+      isPrimary: true,
+      clientX: 140,
+      clientY: 224,
+    });
+    await flushUi();
+    expect(viewer.textContent).toContain('2 / 2');
+    expect(stageImg().getAttribute('alt')).toBe('Slide Two');
+
+    // 2. Pinch-zoomed in (scale = 1.85 > 1.02): horizontal pan must NOT trigger slide change
+    viewportScale = 1.85;
+    dispatchPointer('pointerdown', {
+      pointerId: 2,
+      isPrimary: true,
+      clientX: 120,
+      clientY: 220,
+    });
+    dispatchPointer('pointerup', {
+      pointerId: 2,
+      isPrimary: true,
+      clientX: 290,
+      clientY: 222,
+    });
+    await flushUi();
+    expect(viewer.textContent).toContain('2 / 2');
+    expect(stageImg().getAttribute('alt')).toBe('Slide Two');
+
+    // 3. Multi-touch pinch (!event.isPrimary): secondary finger cancels swipe tracking until all pointers lift
+    viewportScale = 1;
+    dispatchPointer('pointerdown', {
+      pointerId: 10,
+      isPrimary: true,
+      clientX: 120,
+      clientY: 220,
+    });
+    dispatchPointer('pointerdown', {
+      pointerId: 11,
+      isPrimary: false,
+      clientX: 240,
+      clientY: 230,
+    });
+    dispatchPointer('pointerup', {
+      pointerId: 11,
+      isPrimary: false,
+      clientX: 260,
+      clientY: 232,
+    });
+    dispatchPointer('pointerup', {
+      pointerId: 10,
+      isPrimary: true,
+      clientX: 280,
+      clientY: 222,
+    });
+    await flushUi();
+    expect(viewer.textContent).toContain('2 / 2');
+    expect(stageImg().getAttribute('alt')).toBe('Slide Two');
+
+    // 4. Clean single-finger swipe right after lifting all fingers navigates back to 1 / 2
+    dispatchPointer('pointerdown', {
+      pointerId: 12,
+      isPrimary: true,
+      clientX: 120,
+      clientY: 220,
+    });
+    dispatchPointer('pointerup', {
+      pointerId: 12,
+      isPrimary: true,
+      clientX: 270,
+      clientY: 224,
+    });
+    await flushUi();
+    expect(viewer.textContent).toContain('1 / 2');
+    expect(stageImg().getAttribute('alt')).toBe('Slide One');
+  });
+
   it('preserves saved progress on pure programmatic jumps, resumes saving on manual detour scrolls, and persists restored positions on return', async () => {
     const {
       target,

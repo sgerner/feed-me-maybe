@@ -45,6 +45,10 @@
   const heading = document.getElementById('heading');
   const status = document.getElementById('status');
   const reconnect = document.getElementById('reconnect');
+  /** @type {HTMLElement | null} */
+  let imagePreviewEl = document.getElementById('image-preview');
+  /** @type {HTMLElement | null} */
+  let imagePreviewOpener = null;
   /** @type {IDBDatabase | null} */
   let activeDatabase = null;
   /** @type {string | null} */
@@ -289,6 +293,9 @@
       : null;
   }
 
+  /** @type {Map<string, Promise<void>>} */
+  const outboxLockQueues = new Map();
+
   /**
    * @template T
    * @param {string | null} scope
@@ -296,10 +303,25 @@
    * @returns {Promise<T>}
    */
   function withOutboxLock(scope, fn) {
-    if (scope && typeof navigator !== 'undefined' && navigator.locks) {
+    if (!scope) {
+      return fn();
+    }
+    if (typeof navigator !== 'undefined' && navigator.locks) {
       return navigator.locks.request(`feed-me-maybe-outbox:${scope}`, fn);
     }
-    return fn();
+    const previous = outboxLockQueues.get(scope) || Promise.resolve();
+    const result = previous.then(fn, fn);
+    const tail = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    outboxLockQueues.set(scope, tail);
+    void tail.finally(() => {
+      if (outboxLockQueues.get(scope) === tail) {
+        outboxLockQueues.delete(scope);
+      }
+    });
+    return result;
   }
 
   /**
@@ -1303,9 +1325,7 @@
               let validScope = true;
               /** @type {IDBRequest<OfflineMutation[]> | null} */
               let allReq = null;
-              const commitWrites = () => {
-                for (const id of removedIds) outboxStore.delete(id);
-                for (const item of updated) outboxStore.put(item);
+              const finishReadAll = () => {
                 if (metaStore) {
                   if (batchSynced > 0) {
                     metaStore.put({
@@ -1323,6 +1343,29 @@
                 allReq = /** @type {IDBRequest<OfflineMutation[]>} */ (
                   outboxStore.getAll()
                 );
+              };
+              const commitWrites = () => {
+                for (const id of removedIds) outboxStore.delete(id);
+                if (updated.length === 0) {
+                  finishReadAll();
+                  return;
+                }
+                let pendingGets = updated.length;
+                for (const item of updated) {
+                  const existingReq =
+                    /** @type {IDBRequest<OfflineMutation | undefined>} */ (
+                      outboxStore.get(item.id)
+                    );
+                  existingReq.onsuccess = () => {
+                    if (existingReq.result) {
+                      outboxStore.put(item);
+                    }
+                    pendingGets -= 1;
+                    if (pendingGets === 0) {
+                      finishReadAll();
+                    }
+                  };
+                }
               };
               if (metaStore) {
                 const scopeReq =
@@ -2679,6 +2722,16 @@
     if (incoming === 'open') {
       return prior === 'read' || prior === 'unread';
     }
+    if (prior === 'open') {
+      return (
+        incoming === 'unread' ||
+        incoming === 'read' ||
+        incoming === 'hide' ||
+        incoming === 'unhide' ||
+        incoming === 'restore' ||
+        incoming === 'thumbs_down'
+      );
+    }
     if (incoming === 'boost') {
       return (
         prior === 'hide' ||
@@ -2687,10 +2740,16 @@
         prior === 'thumbs_down'
       );
     }
-    if (incoming === 'thumbs_down') {
+    if (prior === 'boost') {
       return (
-        prior === 'thumbs_up' || prior === 'unthumbs_up' || prior === 'boost'
+        incoming === 'hide' ||
+        incoming === 'unhide' ||
+        incoming === 'restore' ||
+        incoming === 'thumbs_down'
       );
+    }
+    if (incoming === 'thumbs_down') {
+      return prior === 'thumbs_up' || prior === 'unthumbs_up';
     }
     if (incoming === 'thumbs_up') {
       return prior === 'thumbs_down';
@@ -2811,126 +2870,286 @@
   }
 
   /**
+   * @param {OfflineMutation} mutation
+   * @param {OfflineMutationType} nextType
+   * @returns {OfflineMutation}
+   */
+  function rewriteOfflineMutationType(mutation, nextType) {
+    /** @type {OfflineMutation} */
+    const rewritten = {
+      ...mutation,
+      type: nextType,
+      dedupeKey: `${mutation.articleId}:${dedupeGroupForType(nextType)}`,
+    };
+    delete rewritten.hideOnOpen;
+    delete rewritten.visibleArticleIds;
+    return rewritten;
+  }
+
+  /**
    * @param {IDBDatabase | null | undefined} database
    * @param {string | null | undefined} scope
    * @param {CachedArticle | null | undefined} article
    * @param {OfflineMutationType} type
    * @returns {Promise<boolean>}
    */
-  function queueOfflineAction(database, scope, article, type) {
-    return new Promise((resolve, reject) => {
-      if (!database || !scope || !article?.id) {
-        resolve(false);
-        return;
-      }
-      let hasAuthBlock = false;
-      let queued = false;
-      const tx = database.transaction(
-        ['meta', 'articles', 'outbox'],
-        'readwrite',
-      );
-      const metaStore = tx.objectStore('meta');
-      const articleStore = tx.objectStore('articles');
-      const outboxStore = tx.objectStore('outbox');
-      const seqKey = `outbox-sequence:${scope}`;
-      const scopeReq = /** @type {IDBRequest<OfflineMetaEntry | undefined>} */ (
-        metaStore.get('active-scope')
-      );
-
-      scopeReq.onsuccess = () => {
-        if (!isMetaScopeMatching(scopeReq.result, scope)) {
-          if (activeScope === scope) activeScope = null;
-          return;
-        }
-        const seqReq = /** @type {IDBRequest<OfflineMetaEntry | undefined>} */ (
-          metaStore.get(seqKey)
-        );
-        seqReq.onsuccess = () => {
-          const allOutboxReq = /** @type {IDBRequest<OfflineMutation[]>} */ (
-            outboxStore.getAll()
-          );
-          allOutboxReq.onsuccess = () => {
-            queued = true;
-            const existing = (allOutboxReq.result || [])
-              .filter((item) => item.scope === scope)
-              .sort(compareMutations);
-            const dedupeKey = `${article.id}:${dedupeGroupForType(type)}`;
-            /** @type {OfflineMutation | undefined} */
-            let previousSameGroup;
-            for (let index = existing.length - 1; index >= 0; index -= 1) {
-              const item = existing[index];
-              if (item.articleId !== article.id) continue;
-              if (!previousSameGroup && item.dedupeKey === dedupeKey) {
-                previousSameGroup = item;
-              }
-              if (
-                item.dedupeKey === dedupeKey ||
-                supersedesOfflineType(type, item.type)
-              ) {
-                outboxStore.delete(item.id);
-                existing.splice(index, 1);
-              }
-            }
-            const nextSeq =
-              Math.max(
-                Number((seqReq.result && seqReq.result.value) || 0),
-                0,
-                ...existing.map((item) => Number(item.sequence) || 0),
-              ) + 1;
-            const now = Date.now();
-            const inheritAuthBlock =
-              previousSameGroup?.state === 'blocked' &&
-              previousSameGroup.blockedStatus === 401;
-            /** @type {OfflineMutation} */
-            const mutation = {
-              id: createId('offline-mutation'),
-              idempotencyKey: createId('offline-idempotency'),
-              scope,
-              articleId: article.id,
-              type,
-              dedupeKey,
-              sequence: nextSeq,
-              queuedAt: now,
-              attempts: 0,
-              nextAttemptAt: now,
-              state: inheritAuthBlock ? 'blocked' : 'pending',
-              ...(inheritAuthBlock
-                ? {
-                    blockedStatus: 401,
-                    lastError: previousSameGroup?.lastError || 'Unauthorized',
-                  }
-                : {}),
-            };
-            hasAuthBlock =
-              inheritAuthBlock ||
-              existing.some(
-                (item) =>
-                  item.state === 'blocked' &&
-                  (item.blockedStatus === 401 || item.blockedStatus === 403),
+  async function queueOfflineAction(database, scope, article, type) {
+    if (!database || !scope || !article?.id) {
+      return false;
+    }
+    const txOutcome =
+      /** @type {{ queued: boolean, hasAuthBlock: boolean }} */ (
+        await withOutboxLock(
+          scope,
+          () =>
+            new Promise((resolve, reject) => {
+              let hasAuthBlock = false;
+              let queued = false;
+              const tx = database.transaction(
+                ['meta', 'articles', 'outbox'],
+                'readwrite',
               );
-            outboxStore.put(mutation);
-            metaStore.put({ key: seqKey, value: nextSeq });
-            applyActionToRecord(article, type);
-            articleStore.put(article);
-          };
-        };
-      };
-      tx.oncomplete = () => {
-        if (queued && !hasAuthBlock) {
-          void requestOfflineSync(scope).then((delegated) => {
-            if (!delegated && navigator.onLine !== false) {
-              return replayOutboxDirectlyWithRollbackRecovery(
-                database,
-                scope,
-              ).then(applyReplayResultStatus);
-            }
-            return undefined;
-          });
+              const metaStore = tx.objectStore('meta');
+              const articleStore = tx.objectStore('articles');
+              const outboxStore = tx.objectStore('outbox');
+              const seqKey = `outbox-sequence:${scope}`;
+              const scopeReq =
+                /** @type {IDBRequest<OfflineMetaEntry | undefined>} */ (
+                  metaStore.get('active-scope')
+                );
+
+              scopeReq.onsuccess = () => {
+                if (!isMetaScopeMatching(scopeReq.result, scope)) {
+                  if (activeScope === scope) activeScope = null;
+                  return;
+                }
+                const seqReq =
+                  /** @type {IDBRequest<OfflineMetaEntry | undefined>} */ (
+                    metaStore.get(seqKey)
+                  );
+                seqReq.onsuccess = () => {
+                  const allOutboxReq =
+                    /** @type {IDBRequest<OfflineMutation[]>} */ (
+                      outboxStore.getAll()
+                    );
+                  allOutboxReq.onsuccess = () => {
+                    queued = true;
+                    const existing = (allOutboxReq.result || [])
+                      .filter((item) => item.scope === scope)
+                      .sort(compareMutations);
+                    const dedupeKey = `${article.id}:${dedupeGroupForType(type)}`;
+                    let absorbedIntoIndex = -1;
+                    for (let index = 0; index < existing.length; index += 1) {
+                      const item = existing[index];
+                      if (item.articleId !== article.id) continue;
+                      if (
+                        (type === 'read' && item.type === 'open') ||
+                        (type === 'thumbs_up' && item.type === 'boost') ||
+                        (type === 'hide' && item.type === 'thumbs_down') ||
+                        ((type === 'restore' || type === 'unhide') &&
+                          item.type === 'boost')
+                      ) {
+                        absorbedIntoIndex = index;
+                        break;
+                      }
+                    }
+
+                    if (absorbedIntoIndex >= 0) {
+                      /** @type {OfflineMutation | undefined} */
+                      let authSource;
+                      for (
+                        let index = existing.length - 1;
+                        index >= 0;
+                        index -= 1
+                      ) {
+                        if (index === absorbedIntoIndex) continue;
+                        const item = existing[index];
+                        if (item.articleId !== article.id) continue;
+                        if (
+                          (type === 'restore' || type === 'unhide') &&
+                          item.type === 'open'
+                        ) {
+                          if (item.hideOnOpen !== false) {
+                            const updatedOpen = { ...item, hideOnOpen: false };
+                            existing[index] = updatedOpen;
+                            outboxStore.put(updatedOpen);
+                          }
+                          continue;
+                        }
+                        if (
+                          item.dedupeKey === dedupeKey ||
+                          supersedesOfflineType(type, item.type)
+                        ) {
+                          if (
+                            !authSource &&
+                            item.state === 'blocked' &&
+                            item.blockedStatus === 401
+                          ) {
+                            authSource = item;
+                          }
+                          outboxStore.delete(item.id);
+                          existing.splice(index, 1);
+                          if (index < absorbedIntoIndex) {
+                            absorbedIntoIndex -= 1;
+                          }
+                        }
+                      }
+                      const absorbed = existing[absorbedIntoIndex];
+                      if (authSource && absorbed.state === 'pending') {
+                        const blockedAbsorbed = {
+                          ...absorbed,
+                          state: /** @type {const} */ ('blocked'),
+                          blockedStatus: 401,
+                          lastError: authSource.lastError || 'Unauthorized',
+                        };
+                        existing[absorbedIntoIndex] = blockedAbsorbed;
+                        outboxStore.put(blockedAbsorbed);
+                      }
+                      hasAuthBlock = existing.some(
+                        (item) =>
+                          item.state === 'blocked' &&
+                          (item.blockedStatus === 401 ||
+                            item.blockedStatus === 403),
+                      );
+                      applyActionToRecord(article, type);
+                      articleStore.put(article);
+                      return;
+                    }
+
+                    /** @type {OfflineMutation | undefined} */
+                    let previousAuthBlocked;
+                    for (
+                      let index = existing.length - 1;
+                      index >= 0;
+                      index -= 1
+                    ) {
+                      const item = existing[index];
+                      if (item.articleId !== article.id) continue;
+                      if (type === 'read' && item.type === 'unread') {
+                        continue;
+                      }
+                      if (type === 'unthumbs_up' && item.type === 'thumbs_up') {
+                        continue;
+                      }
+                      if (type === 'unthumbs_up' && item.type === 'boost') {
+                        const rewritten = rewriteOfflineMutationType(
+                          item,
+                          'restore',
+                        );
+                        existing[index] = rewritten;
+                        outboxStore.put(rewritten);
+                        continue;
+                      }
+                      if (
+                        (type === 'restore' || type === 'unhide') &&
+                        item.type === 'thumbs_down'
+                      ) {
+                        const rewritten = rewriteOfflineMutationType(
+                          item,
+                          'unthumbs_up',
+                        );
+                        existing[index] = rewritten;
+                        outboxStore.put(rewritten);
+                        continue;
+                      }
+                      if (
+                        (type === 'hide' ||
+                          type === 'unhide' ||
+                          type === 'restore') &&
+                        item.type === 'open'
+                      ) {
+                        if (item.hideOnOpen !== false) {
+                          const rewritten = { ...item, hideOnOpen: false };
+                          existing[index] = rewritten;
+                          outboxStore.put(rewritten);
+                        }
+                        continue;
+                      }
+                      if (
+                        type === 'hide' &&
+                        (item.type === 'boost' ||
+                          item.type === 'restore' ||
+                          item.type === 'unhide')
+                      ) {
+                        continue;
+                      }
+                      if (
+                        item.dedupeKey === dedupeKey ||
+                        supersedesOfflineType(type, item.type)
+                      ) {
+                        if (
+                          !previousAuthBlocked &&
+                          item.state === 'blocked' &&
+                          item.blockedStatus === 401
+                        ) {
+                          previousAuthBlocked = item;
+                        }
+                        outboxStore.delete(item.id);
+                        existing.splice(index, 1);
+                      }
+                    }
+                    const nextSeq =
+                      Math.max(
+                        Number((seqReq.result && seqReq.result.value) || 0),
+                        0,
+                        ...existing.map((item) => Number(item.sequence) || 0),
+                      ) + 1;
+                    const now = Date.now();
+                    const inheritAuthBlock =
+                      previousAuthBlocked?.state === 'blocked' &&
+                      previousAuthBlocked.blockedStatus === 401;
+                    /** @type {OfflineMutation} */
+                    const mutation = {
+                      id: createId('offline-mutation'),
+                      idempotencyKey: createId('offline-idempotency'),
+                      scope,
+                      articleId: article.id,
+                      type,
+                      dedupeKey,
+                      sequence: nextSeq,
+                      queuedAt: now,
+                      attempts: 0,
+                      nextAttemptAt: now,
+                      state: inheritAuthBlock ? 'blocked' : 'pending',
+                      ...(inheritAuthBlock
+                        ? {
+                            blockedStatus: 401,
+                            lastError:
+                              previousAuthBlocked?.lastError || 'Unauthorized',
+                          }
+                        : {}),
+                    };
+                    hasAuthBlock =
+                      inheritAuthBlock ||
+                      existing.some(
+                        (item) =>
+                          item.state === 'blocked' &&
+                          (item.blockedStatus === 401 ||
+                            item.blockedStatus === 403),
+                      );
+                    outboxStore.put(mutation);
+                    metaStore.put({ key: seqKey, value: nextSeq });
+                    applyActionToRecord(article, type);
+                    articleStore.put(article);
+                  };
+                };
+              };
+              tx.oncomplete = () => resolve({ queued, hasAuthBlock });
+              tx.onerror = () => reject(tx.error);
+            }),
+        )
+      );
+    if (txOutcome.queued && !txOutcome.hasAuthBlock) {
+      void requestOfflineSync(scope).then((delegated) => {
+        if (!delegated && navigator.onLine !== false) {
+          return replayOutboxDirectlyWithRollbackRecovery(database, scope).then(
+            applyReplayResultStatus,
+          );
         }
-        resolve(queued);
-      };
-      tx.onerror = () => reject(tx.error);
-    });
+        return undefined;
+      });
+    }
+    return txOutcome.queued;
   }
 
   /**
@@ -3640,6 +3859,107 @@
       );
     } catch {
       // Ignore storage quota or privacy errors.
+    }
+  }
+
+  const OFFLINE_IMAGE_EXTENSION_RE =
+    /\.(?:apng|avif|bmp|gif|heic|heif|ico|jfif|jpe?g|png|svg|tiff?|webp)$/i;
+  const OFFLINE_IMAGE_FORMAT_PARAM_RE =
+    /^(?:apng|avif|bmp|gif|heic|heif|jfif|jpe?g|png|svg|tiff?|webp)$/i;
+  const OFFLINE_CDN_SIZING_QUERY_PARAMS = new Set([
+    'ar',
+    'aspect',
+    'auto',
+    'bg',
+    'blur',
+    'ch',
+    'crop',
+    'cs',
+    'cw',
+    'dpr',
+    'fit',
+    'fm',
+    'format',
+    'gravity',
+    'h',
+    'height',
+    'ixlib',
+    'lossless',
+    'max-h',
+    'max-height',
+    'max-w',
+    'max-width',
+    'max_h',
+    'max_height',
+    'max_w',
+    'max_width',
+    'maxh',
+    'maxheight',
+    'maxw',
+    'maxwidth',
+    'mh',
+    'min-h',
+    'min-height',
+    'min-w',
+    'min-width',
+    'min_h',
+    'min_height',
+    'min_w',
+    'min_width',
+    'minh',
+    'minheight',
+    'minw',
+    'minwidth',
+    'mw',
+    'orient',
+    'pad',
+    'progressive',
+    'q',
+    'ql',
+    'quality',
+    'resize',
+    'scale',
+    'sharp',
+    'sh',
+    'size',
+    'strip',
+    'sw',
+    'sz',
+    'trim',
+    'upscale',
+    'w',
+    'width',
+    'zoom',
+  ]);
+
+  /**
+   * @param {string} url
+   * @returns {boolean}
+   */
+  function isOfflineImageTargetUrl(url) {
+    try {
+      const parsed = new URL(url, 'https://example.invalid');
+      let pathname = parsed.pathname;
+      try {
+        pathname = decodeURIComponent(pathname);
+      } catch {
+        // Keep raw pathname when percent-encoding is malformed.
+      }
+      if (OFFLINE_IMAGE_EXTENSION_RE.test(pathname)) {
+        return true;
+      }
+      const formatParam =
+        parsed.searchParams.get('format') || parsed.searchParams.get('fm');
+      if (
+        formatParam &&
+        OFFLINE_IMAGE_FORMAT_PARAM_RE.test(formatParam.trim())
+      ) {
+        return true;
+      }
+      return false;
+    } catch {
+      const withoutQuery = url.split(/[?#]/, 1)[0] || '';
+      return OFFLINE_IMAGE_EXTENSION_RE.test(withoutQuery);
     }
   }
 
@@ -4458,6 +4778,346 @@
   }
 
   /**
+   * @param {string} url
+   * @returns {string}
+   */
+  function getOfflineCanonicalImageKey(url) {
+    try {
+      const parsed = new URL(url);
+      parsed.hash = '';
+      const host = parsed.hostname.toLowerCase();
+      /** @type {Array<[string, string]>} */
+      const keptParams = [];
+      for (const [key, value] of parsed.searchParams.entries()) {
+        const lowerKey = key.toLowerCase();
+        if (OFFLINE_CDN_SIZING_QUERY_PARAMS.has(lowerKey)) continue;
+        if (
+          lowerKey === 's' &&
+          (/^\d+(?:x\d+)?$/i.test(value) ||
+            ((host === 'redd.it' || host.endsWith('.redd.it')) &&
+              /^[0-9a-f]{32,64}$/i.test(value)))
+        ) {
+          continue;
+        }
+        if (
+          lowerKey === 'name' &&
+          /^(?:thumb|small|medium|large|orig|\d+x\d+)$/i.test(value)
+        ) {
+          continue;
+        }
+        keptParams.push([key, value]);
+      }
+      keptParams.sort((a, b) =>
+        a[0] === b[0] ? a[1].localeCompare(b[1]) : a[0].localeCompare(b[0]),
+      );
+      parsed.search = '';
+      for (const [key, value] of keptParams) {
+        parsed.searchParams.append(key, value);
+      }
+      return parsed.href;
+    } catch {
+      return url.split('#', 1)[0] || url;
+    }
+  }
+
+  /**
+   * @param {string | null | undefined} rawSrcset
+   * @param {string | null | undefined} baseUrl
+   * @returns {string[]}
+   */
+  function extractOfflineSrcsetUrls(rawSrcset, baseUrl) {
+    if (!rawSrcset) return [];
+    /** @type {string[]} */
+    const urls = [];
+    for (const part of String(rawSrcset).split(',')) {
+      const token = part.trim().split(/\s+/, 1)[0] || '';
+      if (!token || isPlaceholderImageSrc(token)) continue;
+      const resolved = resolveSafeUrl(token, baseUrl);
+      if (resolved && !urls.includes(resolved)) {
+        urls.push(resolved);
+      }
+    }
+    return urls;
+  }
+
+  /**
+   * @param {string} heroSrc
+   * @param {HTMLElement} bodyEl
+   * @param {string | null | undefined} baseUrl
+   * @returns {boolean}
+   */
+  function shouldShowOfflineHero(heroSrc, bodyEl, baseUrl) {
+    /** @type {Element | null} */
+    let firstContentImg = null;
+    for (const img of bodyEl.querySelectorAll('img')) {
+      const enclosingAnchor = img.closest('a[href]');
+      if (enclosingAnchor && (enclosingAnchor.textContent || '').trim()) {
+        continue;
+      }
+      firstContentImg = img;
+      break;
+    }
+    if (!firstContentImg) return true;
+
+    /** @type {string[]} */
+    const candidateUrls = [];
+    /** @param {string | null | undefined} raw */
+    const pushUrl = (raw) => {
+      if (!raw || isPlaceholderImageSrc(raw)) return;
+      const resolved = resolveSafeUrl(raw, baseUrl);
+      if (resolved && !candidateUrls.includes(resolved)) {
+        candidateUrls.push(resolved);
+      }
+    };
+
+    pushUrl(firstContentImg.getAttribute('src'));
+    for (const url of extractOfflineSrcsetUrls(
+      firstContentImg.getAttribute('srcset'),
+      baseUrl,
+    )) {
+      if (!candidateUrls.includes(url)) candidateUrls.push(url);
+    }
+    const picture = firstContentImg.closest('picture');
+    if (picture) {
+      for (const sourceEl of picture.querySelectorAll('source')) {
+        const mime = (sourceEl.getAttribute('type') || '').trim();
+        if (mime && !/^image\//i.test(mime)) continue;
+        for (const url of extractOfflineSrcsetUrls(
+          sourceEl.getAttribute('srcset'),
+          baseUrl,
+        )) {
+          if (!candidateUrls.includes(url)) candidateUrls.push(url);
+        }
+      }
+    }
+    const imageLinkAnchor = firstContentImg.closest(
+      'a[data-image-link="true"]',
+    );
+    if (imageLinkAnchor) {
+      const linkHref = resolveSafeLinkUrl(
+        imageLinkAnchor.getAttribute('href'),
+        baseUrl,
+      );
+      if (linkHref && isOfflineImageTargetUrl(linkHref)) {
+        if (!candidateUrls.includes(linkHref)) candidateUrls.push(linkHref);
+      }
+    }
+
+    const heroKey = getOfflineCanonicalImageKey(heroSrc);
+    for (const url of candidateUrls) {
+      if (getOfflineCanonicalImageKey(url) === heroKey) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * @typedef {{
+   *   src: string,
+   *   fallbackSrc: string | null,
+   *   alt: string,
+   *   caption: string,
+   *   linkHref: string | null
+   * }} OfflineImagePreviewData
+   */
+
+  /**
+   * @param {boolean} restoreFocus
+   */
+  function closeOfflineImagePreview(restoreFocus) {
+    const opener = imagePreviewOpener;
+    imagePreviewOpener = null;
+    if (imagePreviewEl) {
+      imagePreviewEl.hidden = true;
+      imagePreviewEl.replaceChildren();
+    }
+    if (restoreFocus && opener) {
+      focusElement(opener);
+    }
+  }
+
+  /**
+   * @returns {HTMLElement}
+   */
+  function ensureImagePreviewElement() {
+    if (imagePreviewEl && imagePreviewEl.isConnected !== false) {
+      return imagePreviewEl;
+    }
+    const existing = document.getElementById('image-preview');
+    if (existing instanceof HTMLElement) {
+      imagePreviewEl = existing;
+      return existing;
+    }
+    const created = document.createElement('div');
+    created.id = 'image-preview';
+    created.className = 'image-preview';
+    created.tabIndex = -1;
+    created.setAttribute('role', 'dialog');
+    created.setAttribute('aria-modal', 'true');
+    created.setAttribute('aria-label', 'Article image viewer');
+    created.hidden = true;
+    const host = document.querySelector('main') || document.body;
+    if (host) host.append(created);
+    imagePreviewEl = created;
+    return created;
+  }
+
+  /**
+   * @param {Element} anchor
+   * @param {string | null | undefined} baseUrl
+   * @param {string | null | undefined} articleTitle
+   * @returns {OfflineImagePreviewData | null}
+   */
+  function resolveOfflineImageLinkPreview(anchor, baseUrl, articleTitle) {
+    const img = anchor.querySelector('img');
+    const rawCurrentSrc =
+      img &&
+      'currentSrc' in img &&
+      typeof img.currentSrc === 'string' &&
+      !(
+        'complete' in img &&
+        img.complete === true &&
+        'naturalWidth' in img &&
+        typeof img.naturalWidth === 'number' &&
+        img.naturalWidth === 0
+      )
+        ? img.currentSrc
+        : '';
+    const srcsetUrls = img
+      ? extractOfflineSrcsetUrls(img.getAttribute('srcset'), baseUrl)
+      : [];
+    const inlineSrc =
+      (rawCurrentSrc && !isPlaceholderImageSrc(rawCurrentSrc)
+        ? resolveSafeUrl(rawCurrentSrc, baseUrl)
+        : null) ||
+      (img && !isPlaceholderImageSrc(img.getAttribute('src'))
+        ? resolveSafeUrl(img.getAttribute('src'), baseUrl)
+        : null) ||
+      srcsetUrls[0] ||
+      null;
+    const href = resolveSafeLinkUrl(anchor.getAttribute('href'), baseUrl);
+    const upgradesToHref = Boolean(href && isOfflineImageTargetUrl(href));
+    const primarySrc = upgradesToHref ? href : inlineSrc;
+    if (!primarySrc) return null;
+
+    const fallbackSrc =
+      upgradesToHref && inlineSrc && inlineSrc !== primarySrc
+        ? inlineSrc
+        : null;
+    const alt = img ? (img.getAttribute('alt') || '').trim() : '';
+    const figure = anchor.closest('figure');
+    const figCaptionEl = figure ? figure.querySelector('figcaption') : null;
+    const figCaption = figCaptionEl
+      ? (figCaptionEl.textContent || '').replace(/\s+/g, ' ').trim()
+      : '';
+    const caption = figCaption || alt;
+    return {
+      src: primarySrc,
+      fallbackSrc,
+      alt:
+        alt ||
+        caption ||
+        'Illustration for ' + (articleTitle || 'Untitled story'),
+      caption,
+      linkHref: !upgradesToHref && href ? href : null,
+    };
+  }
+
+  /**
+   * @param {OfflineImagePreviewData} preview
+   * @param {HTMLElement} opener
+   */
+  function openOfflineImagePreview(preview, opener) {
+    const modal = ensureImagePreviewElement();
+    imagePreviewOpener = opener;
+    modal.replaceChildren();
+
+    const header = document.createElement('div');
+    header.className = 'image-preview-header';
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'image-preview-close';
+    closeBtn.setAttribute('aria-label', 'Close image viewer');
+    closeBtn.textContent = '×';
+    closeBtn.addEventListener('click', () => {
+      closeOfflineImagePreview(true);
+    });
+    header.append(closeBtn);
+
+    const stage = document.createElement('div');
+    stage.className = 'image-preview-stage';
+    const previewImg = document.createElement('img');
+    previewImg.setAttribute('src', preview.src);
+    previewImg.setAttribute('alt', preview.alt);
+    previewImg.setAttribute('decoding', 'async');
+    let triedFallback = false;
+    previewImg.addEventListener('error', () => {
+      if (
+        !triedFallback &&
+        preview.fallbackSrc &&
+        preview.fallbackSrc !== preview.src
+      ) {
+        triedFallback = true;
+        previewImg.setAttribute('src', preview.fallbackSrc);
+      }
+    });
+    stage.append(previewImg);
+
+    modal.append(header, stage);
+
+    if (preview.caption || preview.linkHref) {
+      const footer = document.createElement('div');
+      footer.className = 'image-preview-footer';
+      if (preview.caption) {
+        const captionEl = document.createElement('p');
+        captionEl.className = 'image-preview-caption';
+        captionEl.textContent = preview.caption;
+        footer.append(captionEl);
+      }
+      if (preview.linkHref) {
+        const externalLink = document.createElement('a');
+        externalLink.className = 'image-preview-link';
+        externalLink.setAttribute('href', preview.linkHref);
+        externalLink.setAttribute('target', '_blank');
+        externalLink.setAttribute('rel', 'noopener noreferrer');
+        externalLink.textContent = 'Open link';
+        footer.append(externalLink);
+      }
+      modal.append(footer);
+    }
+
+    modal.onclick = (event) => {
+      const target =
+        event.target &&
+        typeof event.target === 'object' &&
+        'nodeType' in event.target &&
+        isElementNode(/** @type {Node} */ (event.target))
+          ? event.target
+          : null;
+      if (target && !target.closest('img, button, a, .image-preview-footer')) {
+        closeOfflineImagePreview(true);
+      }
+    };
+
+    modal.hidden = false;
+    focusElement(closeBtn);
+  }
+
+  if (
+    typeof document !== 'undefined' &&
+    typeof document.addEventListener === 'function'
+  ) {
+    document.addEventListener('keydown', (event) => {
+      if (!imagePreviewEl || imagePreviewEl.hidden) return;
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        closeOfflineImagePreview(true);
+      }
+    });
+  }
+
+  /**
    * @param {CachedArticle[]} articles
    * @param {IDBDatabase} database
    * @param {string | null} scope
@@ -4473,6 +5133,9 @@
   ) {
     cleanupOfflineReaderController();
     if (!results) return;
+    if (autoRead) {
+      closeOfflineImagePreview(false);
+    }
     const guard = createFocusGuard(results);
     const active = guard.hadFocus ? document.activeElement : null;
     const focusedAction = active ? findActionName(active, results) : null;
@@ -5080,6 +5743,33 @@
       document.removeEventListener('keydown', onReaderKeydown);
     };
 
+    const heroSrc = !isPlaceholderImageSrc(article.image_url)
+      ? resolveSafeUrl(article.image_url, readerBaseUrl)
+      : null;
+    /** @type {HTMLElement | null} */
+    let heroContainer = null;
+    if (heroSrc && shouldShowOfflineHero(heroSrc, body, readerBaseUrl)) {
+      heroContainer = document.createElement('div');
+      heroContainer.className = 'article-hero';
+      const heroImg = document.createElement('img');
+      heroImg.setAttribute('src', heroSrc);
+      heroImg.setAttribute(
+        'alt',
+        'Illustration for ' + (article.title || 'Untitled story'),
+      );
+      heroImg.setAttribute('decoding', 'async');
+      let heroFailed = false;
+      heroImg.addEventListener('error', () => {
+        if (heroFailed) return;
+        heroFailed = true;
+        if (heroContainer) {
+          heroContainer.hidden = true;
+          heroContainer.remove();
+        }
+      });
+      heroContainer.append(heroImg);
+    }
+
     body.addEventListener('click', (event) => {
       if (
         event.defaultPrevented ||
@@ -5100,6 +5790,21 @@
           : null;
       const anchor = target ? target.closest('a[href]') : null;
       if (anchor) {
+        if (
+          anchor.getAttribute('data-image-link') === 'true' &&
+          anchor instanceof HTMLElement
+        ) {
+          const preview = resolveOfflineImageLinkPreview(
+            anchor,
+            readerBaseUrl,
+            article.title,
+          );
+          if (preview) {
+            event.preventDefault();
+            openOfflineImagePreview(preview, anchor);
+            return;
+          }
+        }
         const href = anchor.getAttribute('href') || '';
         if (extractSameDocumentFragment(href, readerBaseUrl) !== null) {
           event.preventDefault();
@@ -5126,7 +5831,11 @@
     if (outlineControl) {
       results.append(outlineControl.nav);
     }
-    results.append(body, actionBar);
+    if (heroContainer) {
+      results.append(heroContainer, body, actionBar);
+    } else {
+      results.append(body, actionBar);
+    }
     const matchingButton = findByAttribute(
       actionBar,
       'button',

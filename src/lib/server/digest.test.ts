@@ -44,7 +44,7 @@ describe('weekly digest', () => {
     testDb.reset();
     testDb.db
       .prepare(
-        "DELETE FROM app_settings WHERE key LIKE 'weekly_digest_cache%' OR key LIKE 'provider_cooldown_%' OR key IN ('calm_daily_briefing_history', 'ai_enabled', 'ai_config_revision')",
+        "DELETE FROM app_settings WHERE key LIKE 'weekly_digest_cache%' OR key LIKE 'provider_cooldown_%' OR key IN ('calm_daily_briefing_history', 'ai_enabled', 'ai_config_revision', 'ranking_provider', 'ranking_provider_revision', 'ranking_feedback_revision')",
       )
       .run();
   });
@@ -637,6 +637,15 @@ describe('weekly digest', () => {
     };
 
     seedArticle('hidden-read', 'Read article hidden on open', 1, 1, 95);
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'ui-hidden-read-open',
+      'hidden-read',
+      'hide',
+      now - 1_000,
+      '{"auto":1,"reason":"hide_on_open"}',
+    );
     seedArticle('visible-unread', 'Unread article still visible', 0, 0, 90);
     seedArticle(
       'thumbs-down-visible',
@@ -984,6 +993,15 @@ describe('weekly digest', () => {
         );
 
     insert('read-hidden', 'A read story remains useful', 1, 1);
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'ui-read-hidden-open',
+      'read-hidden',
+      'hide',
+      now - 1_000,
+      '{"auto":1,"reason":"hide_on_open"}',
+    );
     insert('unread-visible', 'A new story needs a look', 0, 0);
 
     const result = await getWeeklyDigestArticles({
@@ -1361,13 +1379,20 @@ describe('weekly digest', () => {
     expect(first.allArticles.map((a) => a.id)).not.toContain('cleared-story');
     expect(first.activeFeeds).toHaveLength(4);
 
-    // Score-only updates keep the digest cache warm, while read/saved triage on a prompted story invalidates it
+    // Within-bucket score updates preserving top order keep the digest cache warm, while crossing a 10-point score bucket or read/saved triage invalidates it
+    db.prepare(
+      'UPDATE articles SET heuristic_score = 81, combined_score = 81 WHERE id = ?',
+    ).run('eligible-1');
+
+    const afterMinorScore = await getWeeklyDigestArticles({ now: now + 500 });
+    expect(afterMinorScore.cacheHit).toBe(true);
+
     db.prepare(
       'UPDATE articles SET heuristic_score = 99, combined_score = 99 WHERE id = ?',
     ).run('eligible-1');
 
-    const afterScoreOnly = await getWeeklyDigestArticles({ now: now + 500 });
-    expect(afterScoreOnly.cacheHit).toBe(true);
+    const afterBucketCross = await getWeeklyDigestArticles({ now: now + 750 });
+    expect(afterBucketCross.cacheHit).toBe(false);
 
     db.prepare('UPDATE articles SET read = 1, saved = 1 WHERE id = ?').run(
       'eligible-1',
@@ -1494,6 +1519,38 @@ describe('weekly digest', () => {
           },
         ],
       },
+      {
+        id: 'preference-model-hide-read',
+        read: 1,
+        hidden: 1,
+        interactions: [
+          {
+            id: 'i-pref-model',
+            type: 'hide',
+            ts: now - 450,
+            meta: '{"auto":1,"reason":"preference_model"}',
+          },
+        ],
+      },
+      {
+        id: 'open-hide-then-manual-hide-undone',
+        read: 1,
+        hidden: 1,
+        interactions: [
+          {
+            id: 'i-open-prev',
+            type: 'hide',
+            ts: now - 700,
+            meta: '{"auto":true,"reason":"hide_on_open"}',
+          },
+          {
+            id: 'i-manual-after-open-undone',
+            type: 'hide',
+            ts: now - 200,
+            meta: JSON.stringify({ undone_at: now - 100 }),
+          },
+        ],
+      },
     ];
 
     for (let idx = 0; idx < 25; idx += 1) {
@@ -1538,18 +1595,24 @@ describe('weekly digest', () => {
       }
     }
 
+    const history = await import('#lib/server/history.ts');
     const expectedEligibleIds = cases
       .filter(
         (item) =>
           !item.thumbsDown &&
           !item.rejected &&
           (!item.hidden ||
-            (Boolean(item.read) && !preferences.hasExplicitHide(item.id))),
+            (Boolean(item.read) && history.hasPureHideOnOpen(item.id))),
       )
       .map((item) => item.id)
       .sort();
+    expect(expectedEligibleIds).toContain('auto-hide-open');
+    expect(expectedEligibleIds).toContain('open-hide-then-manual-hide-undone');
+    expect(expectedEligibleIds).not.toContain('preference-model-hide-read');
+    expect(expectedEligibleIds).not.toContain('manual-hide-active');
 
     const explicitHideSpy = vi.spyOn(preferences, 'hasExplicitHide');
+    const singlePureSpy = vi.spyOn(history, 'hasPureHideOnOpen');
     try {
       const cold = await getWeeklyDigestArticles({
         now,
@@ -1557,6 +1620,7 @@ describe('weekly digest', () => {
         forceRefresh: true,
       });
       expect(explicitHideSpy).not.toHaveBeenCalled();
+      expect(singlePureSpy).not.toHaveBeenCalled();
       expect(cold.allArticles.map((a) => a.id).sort()).toEqual(
         expectedEligibleIds,
       );
@@ -1566,7 +1630,8 @@ describe('weekly digest', () => {
           eligibleArticles: expectedEligibleIds.length,
           excludedThumbsDown: 1,
           excludedRejected: 1,
-          excludedHiddenUnread: 3,
+          excludedHiddenUnread:
+            cases.length - expectedEligibleIds.length - 1 - 1,
         }),
       );
 
@@ -1592,26 +1657,34 @@ describe('weekly digest', () => {
         const body = await response.json();
         expect(body.cacheHit).toBe(true);
         expect(explicitHideSpy).not.toHaveBeenCalled();
+        expect(singlePureSpy).not.toHaveBeenCalled();
         expect(interactionQueries).toBeLessThanOrEqual(1);
         expect(
           body.allArticles.map((a: { id: string }) => a.id).sort(),
         ).toEqual(expectedEligibleIds);
 
-        // Verify getCachedDigestNeighbors also batches explicit-hide checks without calling hasExplicitHide
+        // Verify getCachedDigestNeighbors also batches pure hide_on_open checks and excludes preference_model read hides
         interactionQueries = 0;
         const { getCachedDigestNeighbors } = await import('./digest');
         const neighbors = getCachedDigestNeighbors('auto-hide-open', 30);
         expect(explicitHideSpy).not.toHaveBeenCalled();
+        expect(singlePureSpy).not.toHaveBeenCalled();
         expect(interactionQueries).toBeLessThanOrEqual(1);
         expect(neighbors.previous !== null || neighbors.next !== null).toBe(
           true,
         );
         expect(neighbors.previous).not.toBe('manual-hide-active');
         expect(neighbors.next).not.toBe('manual-hide-active');
+        expect(neighbors.previous).not.toBe('preference-model-hide-read');
+        expect(neighbors.next).not.toBe('preference-model-hide-read');
+        expect(
+          getCachedDigestNeighbors('preference-model-hide-read', 30),
+        ).toEqual({ previous: null, next: null });
       } finally {
         prepareSpy.mockRestore();
       }
     } finally {
+      singlePureSpy.mockRestore();
       explicitHideSpy.mockRestore();
     }
   });
@@ -3412,6 +3485,15 @@ describe('weekly digest', () => {
         'UPDATE articles SET read = 1, saved = 1, hidden = 1 WHERE id = ?',
       ).run(originalWorkIds[0]);
       db.prepare(
+        'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+      ).run(
+        'ui-work-open-hide',
+        originalWorkIds[0],
+        'hide',
+        now + 500,
+        '{"auto":1,"reason":"hide_on_open"}',
+      );
+      db.prepare(
         `INSERT INTO articles
            (id, feed_id, url, title, summary, published_at, fetched_at,
             heuristic_score, combined_score, categories, created_at, updated_at)
@@ -4148,14 +4230,11 @@ describe('weekly digest', () => {
       "UPDATE app_settings SET value = ? WHERE key = 'weekly_digest_cache'",
     ).run(JSON.stringify(updatedCache));
 
-    // Mutate live flags (pause feed-opt-4, mark opt-001 saved & read, mark opt-080 thumbs_down, upgrade AI summary on opt-002)
-    db.prepare("UPDATE feeds SET enabled = 0 WHERE id = 'feed-opt-4'").run();
+    // Mutate live flags that keep stories eligible (mark opt-001 saved & read, mark opt-080 thumbs_up, upgrade AI summary on opt-002)
     db.prepare(
       "UPDATE articles SET read = 1, saved = 1 WHERE id = 'opt-001'",
     ).run();
-    db.prepare(
-      "UPDATE articles SET thumbs_down = 1 WHERE id = 'opt-080'",
-    ).run();
+    db.prepare("UPDATE articles SET thumbs_up = 1 WHERE id = 'opt-080'").run();
     db.prepare(
       `INSERT INTO article_ai_metadata
          (id, article_id, summary, analysis_status, processed_at, created_at)
@@ -4211,7 +4290,7 @@ describe('weekly digest', () => {
     expect(
       onlineSnap.allArticles.find((a) => a.id === 'opt-080'),
     ).toMatchObject({
-      thumbs_down: 1,
+      thumbs_up: 1,
     });
 
     // Offline hydration (`getCachedOfflineDigests`) bounds allArticles to top 60 + referenced story/cluster/theme(<=3) IDs
@@ -4283,5 +4362,738 @@ describe('weekly digest', () => {
     expect(legacyOfflinePayload.allArticles.length).toBeLessThanOrEqual(
       WEEKLY_DIGEST_LIMIT + 4,
     );
+  });
+
+  it('reuses cached AI briefings across passive within-bucket age decay and tail changes, while invalidating on bucket crossings or top-candidate rank swaps', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const aiRuntime = await import('#lib/server/ai/runtime.ts');
+    const { advanceAiConfigRevision } =
+      await import('#lib/server/ai/config-revision.ts');
+    const { getWeeklyDigestArticles } = await import('./digest');
+    const db = getDb();
+    // Anchor mid-day UTC so +6 hours stays on the same calendar window labels
+    const now = Date.UTC(2026, 5, 15, 12, 0, 0);
+
+    const cryptoMod = await import('#lib/server/ai/crypto.ts');
+    const emptyCreds = cryptoMod.encrypt(JSON.stringify({}));
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'true', ?)",
+    ).run(now);
+    db.prepare(
+      'INSERT INTO provider_configs (id, provider_id, model_id, custom_base_url, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'cfg-quant',
+      'openai',
+      'llama3.2',
+      'http://127.0.0.1:11434/v1',
+      emptyCreds.encrypted,
+      emptyCreds.nonce,
+      now,
+      now,
+    );
+    advanceAiConfigRevision(now, db);
+
+    for (let f = 1; f <= 25; f += 1) {
+      db.prepare(
+        'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+      ).run(
+        `qfeed-${f}`,
+        `https://example.com/q-${f}.xml`,
+        `Feed ${f}`,
+        now,
+        now,
+      );
+    }
+
+    const nouns = [
+      'quantum',
+      'maritime',
+      'compiler',
+      'biotech',
+      'orbital',
+      'ceramic',
+      'hydrology',
+      'acoustics',
+      'robotics',
+      'photonics',
+    ];
+    const verbs = [
+      'launches',
+      'audits',
+      'revises',
+      'benchmarks',
+      'expands',
+      'stabilizes',
+      'migrates',
+    ];
+    const domains = [
+      'atlas',
+      'zephyr',
+      'cobalt',
+      'quartz',
+      'vertex',
+      'prism',
+      'canopy',
+      'harbor',
+      'ledger',
+    ];
+
+    // Seed 65 distinct articles so #1..#60 enter the prompt and #61..#65 sit beyond WEEKLY_DIGEST_PROMPT_MAX_ARTICLES
+    for (let i = 1; i <= 65; i += 1) {
+      const id = `q-story-${String(i).padStart(2, '0')}`;
+      const feedId = `qfeed-${((i - 1) % 25) + 1}`;
+      // Top two stories sit comfortably inside bucket 80 (combined 76 -> rank ~84, combined 74 -> rank ~82)
+      // Remaining top 60 sit inside bucket 60 (combined 56 -> rank ~64), tail 61..65 sit inside bucket 20 (combined 15 -> rank ~23)
+      const combined = i === 1 ? 76 : i === 2 ? 74 : i <= 60 ? 56 : 15;
+      const publishedAt = now - 2 * 3_600_000 - i * 1_000;
+      const noun = nouns[(i - 1) % nouns.length];
+      const verb = verbs[Math.floor((i - 1) / nouns.length) % verbs.length];
+      const domain = domains[(i * 3) % domains.length];
+      db.prepare(
+        `INSERT INTO articles (
+           id, feed_id, url, title, summary, published_at, fetched_at,
+           heuristic_score, combined_score, categories, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '["tech"]', ?, ?)`,
+      ).run(
+        id,
+        feedId,
+        `https://example.com/${id}`,
+        `${noun} ${verb} ${domain} ${i}`,
+        `${noun} ${domain} summary ${i}.`,
+        publishedAt,
+        publishedAt,
+        combined,
+        combined,
+        now,
+        now,
+      );
+    }
+
+    let aiCallCount = 0;
+    const clientSpy = vi
+      .spyOn(aiRuntime, 'getConfiguredAiClient')
+      .mockImplementation(
+        async () =>
+          ({
+            completeChat: vi.fn(async () => {
+              aiCallCount += 1;
+              return JSON.stringify({
+                headline: `AI Synthesis #${aiCallCount}`,
+                summary: 'Grounded synthesis of the top candidates.',
+                takeaways: ['Key engineering takeaway.'],
+                topSignal: [
+                  {
+                    articleId: 'q-story-01',
+                    reason: 'Leads the ranked window.',
+                  },
+                ],
+                worthYourTime: [
+                  {
+                    articleId: 'q-story-02',
+                    reason: 'Strong secondary signal.',
+                  },
+                ],
+                whatChanged: [],
+                uncertainty: [],
+                themes: [
+                  {
+                    name: 'Systems',
+                    summary: 'Core engineering updates.',
+                    articleIds: ['q-story-01', 'q-story-02'],
+                  },
+                ],
+              });
+            }),
+          }) as never,
+      );
+
+    try {
+      const first = await getWeeklyDigestArticles({ now, windowDays: 7 });
+      expect(first.cacheHit).toBe(false);
+      expect(first.aiGenerated).toBe(true);
+      expect(aiCallCount).toBe(1);
+
+      // 1. Passive age decay over 6 hours stays inside the same 10-point quantized buckets and preserves order
+      const decayed = await getWeeklyDigestArticles({
+        now: now + 6 * 3_600_000,
+        windowDays: 7,
+      });
+      expect(decayed.cacheHit).toBe(true);
+      expect(decayed.signature).toBe(first.signature);
+      expect(aiCallCount).toBe(1);
+
+      // 2. Score jumps and swaps on tail articles (#61..#65) that stay below #60 do not bust the prompt-bounded cache
+      db.prepare(
+        'UPDATE articles SET heuristic_score = 45, combined_score = 45 WHERE id = ?',
+      ).run('q-story-65');
+      const afterTailChange = await getWeeklyDigestArticles({
+        now: now + 6 * 3_600_000 + 1_000,
+        windowDays: 7,
+      });
+      expect(afterTailChange.cacheHit).toBe(true);
+      expect(afterTailChange.signature).toBe(first.signature);
+      expect(aiCallCount).toBe(1);
+
+      // 3. Swapping rank order between two top candidates WITHIN the same 10-point bucket (bucket 80: 74 -> 77 vs 76) invalidates cache
+      db.prepare(
+        'UPDATE articles SET heuristic_score = 77, combined_score = 77 WHERE id = ?',
+      ).run('q-story-02');
+      const afterSameBucketOrderSwap = await getWeeklyDigestArticles({
+        now: now + 6 * 3_600_000 + 2_000,
+        windowDays: 7,
+      });
+      expect(afterSameBucketOrderSwap.cacheHit).toBe(false);
+      expect(afterSameBucketOrderSwap.signature).not.toBe(first.signature);
+      expect(aiCallCount).toBe(2);
+
+      // 4. Crossing a 10-point bucket boundary on the lead story (77 + 8 = 85 bucket 80 -> 84 + 8 = 92 bucket 90) invalidates cache
+      db.prepare(
+        'UPDATE articles SET heuristic_score = 84, combined_score = 84 WHERE id = ?',
+      ).run('q-story-02');
+      const afterBucketBoundary = await getWeeklyDigestArticles({
+        now: now + 6 * 3_600_000 + 3_000,
+        windowDays: 7,
+      });
+      expect(afterBucketBoundary.cacheHit).toBe(false);
+      expect(afterBucketBoundary.signature).not.toBe(
+        afterSameBucketOrderSwap.signature,
+      );
+      expect(aiCallCount).toBe(3);
+    } finally {
+      clientSpy.mockRestore();
+    }
+  });
+
+  it('refreshes topSignal in GET /api/digest after positive votes (thumbs_up, boost, unthumbs_up) and background Jev score commits', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState } = await import('#lib/server/article-state.ts');
+    const { scoreArticleWithJev } = await import('#lib/server/ai/jev.ts');
+    const { GET } = await import('../../routes/api/digest/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'false', ?)",
+    ).run(now);
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run('feed-live', 'https://example.com/live.xml', 'Live Feed', now, now);
+
+    const seed = (
+      id: string,
+      title: string,
+      heuristic: number,
+      offsetMinutes: number,
+    ) => {
+      const publishedAt = now - offsetMinutes * 60_000;
+      db.prepare(
+        `INSERT INTO articles (
+           id, feed_id, url, title, summary, content, published_at, fetched_at,
+           heuristic_score, combined_score, categories, created_at, updated_at
+         ) VALUES (?, 'feed-live', ?, ?, ?, ?, ?, ?, ?, ?, '["science"]', ?, ?)`,
+      ).run(
+        id,
+        `https://example.com/${id}`,
+        title,
+        `${title} analytical summary with concrete findings.`,
+        `${title} full body. `.repeat(90),
+        publishedAt,
+        publishedAt,
+        heuristic,
+        heuristic,
+        now,
+        now,
+      );
+    };
+
+    seed('cold-placeholder', 'Routine Maintenance Bulletin', 58, 5);
+    seed('breakthrough-story', 'Major Fusion Confinement Milestone', 48, 10);
+
+    const fetchDigest = async () => {
+      const url = new URL('http://localhost/api/digest?days=7');
+      const res = await GET({
+        locals: { sessionId: 'sess' },
+        url,
+        request: new Request(url),
+      } as never);
+      expect(res.status).toBe(200);
+      return (await res.json()) as {
+        signature: string;
+        cacheHit: boolean;
+        briefing: {
+          topSignal: Array<{
+            reason: string;
+            article: {
+              id: string;
+              thumbs_up?: number;
+              rank_score: number;
+            };
+          }>;
+        };
+      };
+    };
+
+    const initial = await fetchDigest();
+    expect(initial.cacheHit).toBe(false);
+    expect(initial.briefing.topSignal[0]?.article.id).toBe('cold-placeholder');
+
+    // Warm read hits cache
+    const warm = await fetchDigest();
+    expect(warm.cacheHit).toBe(true);
+    expect(warm.signature).toBe(initial.signature);
+
+    // Positive vote: thumbs_up invalidates digest signature
+    applyArticleState({
+      articleIds: ['breakthrough-story'],
+      action: 'thumbs_up',
+      idempotencyKey: 'idem-digest-thumbs-up',
+    });
+    const afterThumbsUp = await fetchDigest();
+    expect(afterThumbsUp.cacheHit).toBe(false);
+    expect(afterThumbsUp.signature).not.toBe(initial.signature);
+
+    // Positive vote: boost elevates breakthrough-story to topSignal[0]
+    applyArticleState({
+      articleIds: ['breakthrough-story'],
+      action: 'boost',
+      idempotencyKey: 'idem-digest-boost',
+    });
+    const afterBoost = await fetchDigest();
+    expect(afterBoost.cacheHit).toBe(false);
+    expect(afterBoost.signature).not.toBe(afterThumbsUp.signature);
+    expect(afterBoost.briefing.topSignal[0]?.article.id).toBe(
+      'breakthrough-story',
+    );
+    expect(afterBoost.briefing.topSignal[0]?.article.thumbs_up).toBe(1);
+    expect(
+      afterBoost.briefing.topSignal[0]?.article.rank_score,
+    ).toBeGreaterThan(70);
+
+    // unthumbs_up clears the positive vote and invalidates again
+    applyArticleState({
+      articleIds: ['breakthrough-story'],
+      action: 'unthumbs_up',
+      idempotencyKey: 'idem-digest-unthumbs-up',
+    });
+    // Reset scores back to cold-start baseline before simulating background Jev scoring
+    db.prepare(
+      'UPDATE articles SET heuristic_score = 58, combined_score = 58, jev_score = NULL WHERE id = ?',
+    ).run('cold-placeholder');
+    db.prepare(
+      'UPDATE articles SET heuristic_score = 48, combined_score = 48, jev_score = NULL WHERE id = ?',
+    ).run('breakthrough-story');
+
+    const coldAgain = await fetchDigest();
+    expect(coldAgain.cacheHit).toBe(false);
+    expect(coldAgain.signature).not.toBe(afterBoost.signature);
+    expect(coldAgain.briefing.topSignal[0]?.article.id).toBe(
+      'cold-placeholder',
+    );
+
+    // Simulate background Jev score commit without any direct digest write hook in jev.ts
+    const networkMod = await import('#lib/server/network.ts');
+    const prevJevKey = process.env.JEV_API_KEY;
+    process.env.JEV_API_KEY = 'test-jev-fixture';
+    const fetchSafeSpy = vi
+      .spyOn(networkMod, 'fetchSafe')
+      .mockImplementation(async (input: string, init?: RequestInit) => {
+        const isBreakthrough = String(init?.body ?? '').includes(
+          'Major Fusion Confinement Milestone',
+        );
+        return {
+          finalUrl: input,
+          permanentRedirect: false,
+          response: new Response(
+            JSON.stringify({
+              model: 'jev-test',
+              answers: {
+                would_open: { noul: isBreakthrough ? 0.96 : 0.12 },
+              },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          ),
+        };
+      });
+
+    try {
+      expect(await scoreArticleWithJev('cold-placeholder')).toBeCloseTo(0.12);
+      expect(await scoreArticleWithJev('breakthrough-story')).toBeCloseTo(0.96);
+
+      const afterJevCommit = await fetchDigest();
+      expect(afterJevCommit.cacheHit).toBe(false);
+      expect(afterJevCommit.signature).not.toBe(coldAgain.signature);
+      expect(afterJevCommit.briefing.topSignal[0]?.article.id).toBe(
+        'breakthrough-story',
+      );
+      expect(
+        afterJevCommit.briefing.topSignal[0]?.article.rank_score,
+      ).toBeGreaterThan(80);
+      expect(afterJevCommit.briefing.topSignal[0]?.reason).toBeTruthy();
+    } finally {
+      fetchSafeSpy.mockRestore();
+      if (prevJevKey === undefined) {
+        delete process.env.JEV_API_KEY;
+      } else {
+        process.env.JEV_API_KEY = prevJevKey;
+      }
+    }
+  });
+
+  it('incorporates ranking provider and feedback revisions into digest signatures without decrypting credentials on empty or offline checks while keeping historical snapshots', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const cryptoMod = await import('#lib/server/ai/crypto.ts');
+    const { applySettingsMutation } = await import('#lib/server/settings.ts');
+    const { refreshRankingAfterGlobalProfileMutation } =
+      await import('#lib/server/ranking-freshness.ts');
+    const { getCachedOfflineDigests, getWeeklyDigestArticles } =
+      await import('./digest');
+    const db = getDb();
+    const now = Date.UTC(2026, 5, 15, 14, 0, 0);
+
+    const encrypted = cryptoMod.encrypt(
+      JSON.stringify({ OPENAI_API_KEY: 'fixture-provider-secret' }),
+    );
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'true', ?)",
+    ).run(now);
+    db.prepare(
+      'INSERT INTO provider_configs (id, provider_id, model_id, custom_base_url, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'cfg-enc',
+      'openai',
+      'gpt-4o-mini',
+      null,
+      encrypted.encrypted,
+      encrypted.nonce,
+      now,
+      now,
+    );
+
+    // 1. Empty-window signature reads ranking provider & feedback revisions WITHOUT decrypting credentials
+    const decryptSpy = vi.spyOn(cryptoMod, 'decrypt');
+    try {
+      const emptyJev = await getWeeklyDigestArticles({ now, windowDays: 7 });
+      expect(decryptSpy).not.toHaveBeenCalled();
+
+      applySettingsMutation('ranking_provider', 'subq');
+      const emptySubq = await getWeeklyDigestArticles({
+        now: now + 100,
+        windowDays: 7,
+      });
+      expect(decryptSpy).not.toHaveBeenCalled();
+      expect(emptySubq.signature).not.toBe(emptyJev.signature);
+
+      db.prepare(
+        `INSERT INTO user_preference_memory (
+           id, label, type, polarity, strength, raw_mass, evidence_count, last_reinforced, created_at
+         ) VALUES ('pref-rust', 'rust', 'topic', 'positive', 0.8, 0.8, 3, ?, ?)`,
+      ).run(now, now);
+      applySettingsMutation('delete_pref_pref-rust', 'true');
+
+      const emptyAfterPrefDelete = await getWeeklyDigestArticles({
+        now: now + 200,
+        windowDays: 7,
+      });
+      expect(decryptSpy).not.toHaveBeenCalled();
+      expect(emptyAfterPrefDelete.signature).not.toBe(emptySubq.signature);
+
+      refreshRankingAfterGlobalProfileMutation();
+      const emptyAfterGlobalMutation = await getWeeklyDigestArticles({
+        now: now + 300,
+        windowDays: 7,
+      });
+      expect(decryptSpy).not.toHaveBeenCalled();
+      expect(emptyAfterGlobalMutation.signature).not.toBe(
+        emptyAfterPrefDelete.signature,
+      );
+
+      // 2. Seed non-empty window, generate an issue (populating both weekly_digest_cache and calm_daily_briefing_history),
+      // verify active offline slot is hydrated when fresh, and skipped when provider/preferences/scores invalidate it
+      db.prepare(
+        "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'false', ?)",
+      ).run(now + 400);
+      db.prepare(
+        'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+      ).run(
+        'feed-off',
+        'https://example.com/off.xml',
+        'Offline Feed',
+        now,
+        now,
+      );
+      db.prepare(
+        `INSERT INTO articles (
+           id, feed_id, url, title, summary, published_at, fetched_at,
+           heuristic_score, combined_score, categories, created_at, updated_at
+         ) VALUES ('off-story-1', 'feed-off', 'https://example.com/off-1', 'Offline Lead Story', 'Offline summary.', ?, ?, 82, 82, '["news"]', ?, ?)`,
+      ).run(now - 3_600_000, now - 3_600_000, now, now);
+
+      const generated = await getWeeklyDigestArticles({
+        now: now + 500,
+        windowDays: 7,
+      });
+      expect(generated.cacheHit).toBe(false);
+
+      // Re-enable AI with encrypted credentials so we can verify offline check also skips decryption
+      db.prepare(
+        "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'true', ?)",
+      ).run(now + 600);
+      decryptSpy.mockClear();
+
+      const freshOffline = getCachedOfflineDigests(10, { now: now + 600 });
+      expect(decryptSpy).not.toHaveBeenCalled();
+      expect(freshOffline.find((d) => d.id === 'briefing-7')).toBeDefined();
+      expect(
+        (
+          freshOffline.find((d) => d.id === 'briefing-7')?.payload as {
+            isHistorical?: boolean;
+            signature?: string;
+          }
+        )?.isHistorical,
+      ).toBe(false);
+
+      // Switching ranking provider changes the digest signature.
+      applySettingsMutation('ranking_provider', 'jev');
+      decryptSpy.mockClear();
+
+      getCachedOfflineDigests(10, { now: now + 700 });
+      expect(decryptSpy).not.toHaveBeenCalled();
+      // Resetting training preferences also changes digest signature on read
+      db.prepare(
+        "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'false', ?)",
+      ).run(now + 800);
+      const regeneratedJev = await getWeeklyDigestArticles({
+        now: now + 800,
+        windowDays: 7,
+      });
+      expect(regeneratedJev.cacheHit).toBe(false);
+      expect(regeneratedJev.signature).not.toBe(generated.signature);
+
+      applySettingsMutation('reset_training', 'true');
+      const afterResetTraining = await getWeeklyDigestArticles({
+        now: now + 900,
+        windowDays: 7,
+      });
+      expect(afterResetTraining.cacheHit).toBe(false);
+      expect(afterResetTraining.signature).not.toBe(regeneratedJev.signature);
+    } finally {
+      decryptSpy.mockRestore();
+    }
+  });
+
+  it('filters snapshot hydration on read for disabled feeds and non-open hides while keeping persisted articleIds for undo/restore and projecting external_url + feed_open_mode', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const {
+      getCachedDigestNeighbors,
+      getWeeklyDigestArticles,
+      projectDigestResponse,
+    } = await import('./digest');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, open_mode, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'snap-feed-tab',
+      'https://hn.example.com/rss',
+      'Aggregator Feed',
+      'tab',
+      now,
+      now,
+    );
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, open_mode, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'snap-feed-pausable',
+      'https://paused.example.com/rss',
+      'Pausable Feed',
+      'app',
+      now,
+      now,
+    );
+
+    const seed = (
+      id: string,
+      feedId: string,
+      score: number,
+      externalUrl: string | null = null,
+    ) => {
+      db.prepare(
+        `INSERT INTO articles
+           (id, feed_id, url, external_url, title, summary, read, saved, hidden,
+            published_at, fetched_at, heuristic_score, combined_score, categories,
+            created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, '["tech"]', ?, ?)`,
+      ).run(
+        id,
+        feedId,
+        `https://aggregator.example.com/item/${id}`,
+        externalUrl ?? '',
+        `Distinct Snapshot Story ${id}`,
+        `Summary for ${id}`,
+        now - score * 1_000,
+        now - score * 1_000,
+        score,
+        score,
+        now,
+        now,
+      );
+    };
+
+    seed(
+      'snap-open-hidden',
+      'snap-feed-tab',
+      98,
+      'https://publisher.example.com/open-hidden',
+    );
+    seed('snap-paused-feed', 'snap-feed-pausable', 95);
+    seed('snap-manual-hide', 'snap-feed-tab', 92);
+    seed('snap-pref-model-hide', 'snap-feed-tab', 89);
+    seed('snap-disliked', 'snap-feed-tab', 86);
+    seed('snap-cleared', 'snap-feed-tab', 83);
+    seed(
+      'snap-visible-tail',
+      'snap-feed-tab',
+      80,
+      'https://publisher.example.com/tail',
+    );
+
+    const generated = await getWeeklyDigestArticles({
+      now,
+      windowDays: 7,
+      forceRefresh: true,
+    });
+    const originalOrder = generated.allArticles.map((item) => item.id);
+    expect(originalOrder).toEqual([
+      'snap-open-hidden',
+      'snap-paused-feed',
+      'snap-manual-hide',
+      'snap-pref-model-hide',
+      'snap-disliked',
+      'snap-cleared',
+      'snap-visible-tail',
+    ]);
+
+    // Mutate states after snapshot generation
+    db.prepare(
+      'UPDATE articles SET read = 1, hidden = 1, heuristic_score = 1, combined_score = 1 WHERE id = ?',
+    ).run('snap-open-hidden');
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'ui-snap-open',
+      'snap-open-hidden',
+      'hide',
+      now + 100,
+      '{"auto":1,"reason":"hide_on_open"}',
+    );
+
+    db.prepare('UPDATE feeds SET enabled = 0 WHERE id = ?').run(
+      'snap-feed-pausable',
+    );
+
+    db.prepare('UPDATE articles SET read = 1, hidden = 1 WHERE id = ?').run(
+      'snap-manual-hide',
+    );
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run('ui-snap-manual', 'snap-manual-hide', 'hide', now + 200, '{}');
+
+    db.prepare('UPDATE articles SET read = 1, hidden = 1 WHERE id = ?').run(
+      'snap-pref-model-hide',
+    );
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'ui-snap-pref',
+      'snap-pref-model-hide',
+      'hide',
+      now + 300,
+      '{"auto":1,"reason":"preference_model"}',
+    );
+
+    db.prepare('UPDATE articles SET thumbs_down = 1 WHERE id = ?').run(
+      'snap-disliked',
+    );
+    db.prepare(
+      'UPDATE articles SET rejected = 1, cleared_at = ? WHERE id = ?',
+    ).run(now + 400, 'snap-cleared');
+
+    // Hydrate historical snapshot: filters paused/manual-hide/preference_model/disliked/cleared while keeping snapshot order
+    const hydrated = projectDigestResponse(
+      await getWeeklyDigestArticles({
+        now: now + 1_000,
+        signature: generated.signature,
+      }),
+    );
+    expect(hydrated.allArticles.map((item) => item.id)).toEqual([
+      'snap-open-hidden',
+      'snap-visible-tail',
+    ]);
+    expect(hydrated.allArticles[0]).toMatchObject({
+      id: 'snap-open-hidden',
+      external_url: 'https://publisher.example.com/open-hidden',
+      feed_open_mode: 'tab',
+      read: 1,
+      hidden: 1,
+    });
+    expect(hydrated.allArticles[1]).toMatchObject({
+      id: 'snap-visible-tail',
+      external_url: 'https://publisher.example.com/tail',
+      feed_open_mode: 'tab',
+    });
+
+    // Snapshot neighbor lookup skips filtered rows too
+    expect(
+      getCachedDigestNeighbors('snap-open-hidden', {
+        windowDays: 7,
+        signature: generated.signature,
+      }),
+    ).toEqual({
+      previous: null,
+      next: 'snap-visible-tail',
+    });
+
+    // Persisted articleIds in weekly_digest_cache & calm_daily_briefing_history remain intact so undo/restore recovers stories in original order
+    const cacheRow = db
+      .prepare(
+        "SELECT value FROM app_settings WHERE key = 'weekly_digest_cache'",
+      )
+      .get() as { value: string };
+    expect(JSON.parse(cacheRow.value).articleIds).toEqual(originalOrder);
+    const historyRow = db
+      .prepare(
+        "SELECT value FROM app_settings WHERE key = 'calm_daily_briefing_history'",
+      )
+      .get() as { value: string };
+    const savedHistoryEntry = (
+      JSON.parse(historyRow.value) as Array<{
+        signature: string;
+        articleIds?: string[];
+      }>
+    ).find((entry) => entry.signature === generated.signature);
+    expect(savedHistoryEntry?.articleIds).toEqual(originalOrder);
+
+    db.prepare('UPDATE feeds SET enabled = 1 WHERE id = ?').run(
+      'snap-feed-pausable',
+    );
+    db.prepare('UPDATE articles SET hidden = 0 WHERE id = ?').run(
+      'snap-manual-hide',
+    );
+    db.prepare('UPDATE articles SET thumbs_down = 0 WHERE id = ?').run(
+      'snap-disliked',
+    );
+
+    const recovered = await getWeeklyDigestArticles({
+      now: now + 2_000,
+      signature: generated.signature,
+    });
+    expect(recovered.allArticles.map((item) => item.id)).toEqual([
+      'snap-open-hidden',
+      'snap-paused-feed',
+      'snap-manual-hide',
+      'snap-disliked',
+      'snap-visible-tail',
+    ]);
   });
 });

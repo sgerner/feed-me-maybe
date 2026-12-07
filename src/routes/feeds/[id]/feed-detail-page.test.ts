@@ -22,6 +22,7 @@ import {
   formatSavedBookmarkDeleteWarning,
   getFeedSyncAnnouncement,
 } from '#lib/feeds.ts';
+import { hasSyntheticOfflineFallback } from '#lib/offline/state.ts';
 import {
   hasShortcutModifiers,
   isEditableTarget,
@@ -44,6 +45,7 @@ type FeedDetailMocks = {
   syncFeed: ReturnType<typeof vi.fn>;
   cancelFeedSync: ReturnType<typeof vi.fn>;
   getCachedArticles: ReturnType<typeof vi.fn>;
+  hasSyntheticOfflineFallback: typeof hasSyntheticOfflineFallback;
   syncOfflineFeedAction: ReturnType<typeof vi.fn>;
   addToast: ReturnType<typeof vi.fn>;
   pageStore: {
@@ -347,6 +349,7 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
         'export const cancelFeedSync = (...args) => globalThis.__feedDetailTestMocks.cancelFeedSync(...args);',
         'export const retryFailedCrawls = (...args) => globalThis.__feedDetailTestMocks.retryFailedCrawls ? globalThis.__feedDetailTestMocks.retryFailedCrawls(...args) : Promise.resolve({ ok: true, retried: 0 });',
         'export const getCachedArticles = (...args) => globalThis.__feedDetailTestMocks.getCachedArticles(...args);',
+        'export const hasSyntheticOfflineFallback = (...args) => globalThis.__feedDetailTestMocks.hasSyntheticOfflineFallback(...args);',
         'export const syncOfflineFeedAction = (...args) => globalThis.__feedDetailTestMocks.syncOfflineFeedAction(...args);',
         'export const addToast = (...args) => globalThis.__feedDetailTestMocks.addToast(...args);',
         'export const buildFeedFirstPageHref = (...args) => globalThis.__feedDetailTestMocks.buildFeedFirstPageHref(...args);',
@@ -600,6 +603,7 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
       syncFeed: vi.fn().mockResolvedValue('completed'),
       cancelFeedSync: vi.fn(),
       getCachedArticles: vi.fn().mockResolvedValue([]),
+      hasSyntheticOfflineFallback,
       syncOfflineFeedAction: vi.fn().mockResolvedValue(undefined),
       addToast: vi.fn(),
       pageStore: {

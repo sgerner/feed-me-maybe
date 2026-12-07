@@ -173,6 +173,16 @@
         overflow-wrap: anywhere;
         word-break: break-word;
       }
+      .article-hero {
+        margin: 0 0 1rem;
+      }
+      .article-hero img {
+        display: block;
+        width: 100%;
+        max-height: 18rem;
+        object-fit: cover;
+        border-radius: 2px;
+      }
       .article-body p,
       .article-body ul,
       .article-body ol,
@@ -269,6 +279,72 @@
         color: #bae6fd;
         background: rgba(30, 41, 59, 0.8);
       }
+      .image-preview {
+        position: fixed;
+        inset: 0;
+        z-index: 50;
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+        background: rgba(2, 6, 23, 0.95);
+      }
+      .image-preview-header {
+        display: flex;
+        justify-content: flex-end;
+        padding: 0.75rem 1rem;
+      }
+      .image-preview-close {
+        width: 2.5rem;
+        height: 2.5rem;
+        padding: 0;
+        border-radius: 9999px;
+        background: rgba(255, 255, 255, 0.1);
+        border: 1px solid rgba(255, 255, 255, 0.15);
+        color: #f8fafc;
+        font-size: 1.1rem;
+      }
+      .image-preview-stage {
+        flex: 1;
+        min-height: 0;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 0 1rem 1rem;
+      }
+      .image-preview-stage img {
+        max-width: 100%;
+        max-height: 100%;
+        object-fit: contain;
+        margin: 0;
+      }
+      .image-preview-footer {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.75rem;
+        padding: 0.75rem 1rem;
+        background: rgba(15, 23, 42, 0.85);
+        border-top: 1px solid rgba(255, 255, 255, 0.12);
+      }
+      .image-preview-caption {
+        margin: 0;
+        flex: 1;
+        min-width: 0;
+        color: #e2e8f0;
+        font-size: 0.875rem;
+      }
+      .image-preview-link {
+        display: inline-flex;
+        align-items: center;
+        padding: 0.35rem 0.85rem;
+        border-radius: 9999px;
+        background: rgba(255, 255, 255, 0.1);
+        border: 1px solid rgba(255, 255, 255, 0.15);
+        color: #f8fafc;
+        font-size: 0.8125rem;
+        text-decoration: none;
+      }
       .feed {
         margin: 0 0 0.5rem;
         color: #94a3b8;
@@ -333,6 +409,15 @@
         ></div>
       </div>
       <section id="results" aria-labelledby="heading"></section>
+      <div
+        id="image-preview"
+        class="image-preview"
+        role="dialog"
+        tabindex="-1"
+        aria-modal="true"
+        aria-label="Article image viewer"
+        hidden
+      ></div>
     </main>
     <script src="/offline.js"></script>
   </body>

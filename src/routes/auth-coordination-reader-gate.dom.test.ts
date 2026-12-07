@@ -1043,7 +1043,9 @@ describe('auth coordination, offline login fallback, and reader open gating', ()
                       makeIdbReq(
                         key === 'active-scope'
                           ? { key: 'active-scope', value: 'admin' }
-                          : undefined,
+                          : name === 'outbox'
+                            ? outboxRecords.find((item) => item.id === key)
+                            : undefined,
                       ),
                     getAll: () =>
                       makeIdbReq(

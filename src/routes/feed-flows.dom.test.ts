@@ -1262,6 +1262,232 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
     expect(env.document.activeElement).toBe(namedFigAnchor);
   });
 
+  it('renders deduplicated hero images in cachedReader, hides broken heroes, and previews linked images in place with fallbackSrc and Escape isolation', async () => {
+    let openCachedArticle:
+      ((article: Record<string, unknown>) => Promise<void>) | undefined;
+    const children = createRawSnippet(() => ({
+      render: () => '<div id="feed-slot">Feed list</div>',
+      setup: () => {
+        openCachedArticle = getContext('openCachedArticle');
+      },
+    }));
+
+    mounted = mount(Layout, {
+      target: env.container,
+      props: {
+        children,
+        data: {
+          sessionId: 'sess-1',
+          userId: 'admin',
+          feeds: [],
+          pinnedSearches: [],
+          totalFeeds: 0,
+          pausedFeeds: 0,
+          feedCategories: ['Tech'],
+          globalSettings: {
+            articleOpenMode: 'app',
+            hideOnOpen: false,
+          },
+        },
+      },
+    });
+    flushSync();
+
+    const dialog = env.container.querySelector('dialog') as HTMLDialogElement;
+    dialog.showModal = vi.fn(() => {
+      dialog.setAttribute('open', '');
+    });
+    dialog.close = vi.fn(() => {
+      dialog.removeAttribute('open');
+    });
+
+    await openCachedArticle!({
+      id: 'cached-img-1',
+      title: 'Offline Systems Architecture',
+      url: 'https://example.com/posts/offline-systems',
+      image_url: 'https://cdn.example.com/hero-banner.jpg?w=1200',
+      content: [
+        '<figure><a id="diagram-link" href="https://cdn.example.com/diagram-full.png"><img src="https://cdn.example.com/diagram-cached.png" alt="Cluster diagram"></a><figcaption>Cluster topology caption</figcaption></figure>',
+        '<p><a id="dashboard-link" href="https://example.com/interactive-metrics"><img src="https://cdn.example.com/metrics-thumb.png" alt="Interactive metrics"></a></p>',
+        '<p><a id="docs-link" href="https://example.com/docs">Read documentation</a></p>',
+      ].join(''),
+      summary: '',
+      read: true,
+      saved: true,
+      hidden: false,
+      thumbs_down: false,
+    });
+    flushSync();
+
+    // 1. Hero image renders when distinct from body images and hides cleanly on onerror
+    const heroImg = dialog.querySelector(
+      'img[alt="Illustration for Offline Systems Architecture"]',
+    ) as HTMLImageElement;
+    expect(heroImg).not.toBeNull();
+    expect(heroImg.getAttribute('src')).toBe(
+      'https://cdn.example.com/hero-banner.jpg?w=1200',
+    );
+    heroImg.dispatchEvent(new Event('error'));
+    flushSync();
+    expect(
+      dialog.querySelector(
+        'img[alt="Illustration for Offline Systems Architecture"]',
+      ),
+    ).toBeNull();
+
+    const diagramLink = dialog.querySelector(
+      '#user-content-diagram-link',
+    ) as HTMLAnchorElement;
+    const dashboardLink = dialog.querySelector(
+      '#user-content-dashboard-link',
+    ) as HTMLAnchorElement;
+    const docsLink = dialog.querySelector(
+      '#user-content-docs-link',
+    ) as HTMLAnchorElement;
+    expect(diagramLink.getAttribute('data-image-link')).toBe('true');
+    expect(dashboardLink.getAttribute('data-image-link')).toBe('true');
+    expect(docsLink.getAttribute('data-image-link')).toBeNull();
+
+    // 2. Modified clicks on data-image-link and primary clicks on standard links are preserved
+    const ctrlClick = Object.assign(
+      new MouseEvent('click', {
+        bubbles: true,
+        cancelable: true,
+      }),
+      {
+        button: 0,
+        ctrlKey: true,
+        metaKey: false,
+        shiftKey: false,
+        altKey: false,
+      },
+    );
+    diagramLink.dispatchEvent(ctrlClick);
+    flushSync();
+    expect(ctrlClick.defaultPrevented).toBe(false);
+    expect(
+      dialog.querySelector('[aria-label="Article image viewer"]'),
+    ).toBeNull();
+
+    const normalLinkClick = Object.assign(
+      new MouseEvent('click', { bubbles: true, cancelable: true }),
+      { button: 0 },
+    );
+    docsLink.dispatchEvent(normalLinkClick);
+    flushSync();
+    expect(normalLinkClick.defaultPrevented).toBe(false);
+    expect(
+      dialog.querySelector('[aria-label="Article image viewer"]'),
+    ).toBeNull();
+
+    // 3. Unmodified primary click on a[data-image-link="true"] opens in-place preview with fallbackSrc and retry guard
+    diagramLink.focus();
+    const previewClick = Object.assign(
+      new MouseEvent('click', { bubbles: true, cancelable: true }),
+      { button: 0 },
+    );
+    diagramLink.dispatchEvent(previewClick);
+    flushSync();
+
+    expect(previewClick.defaultPrevented).toBe(true);
+    const previewModal = dialog.querySelector(
+      '[aria-label="Article image viewer"]',
+    ) as HTMLElement;
+    expect(previewModal).not.toBeNull();
+    expect(previewModal.textContent).toContain('Cluster topology caption');
+
+    const previewImg = previewModal.querySelector('img') as HTMLImageElement;
+    expect(previewImg.getAttribute('src')).toBe(
+      'https://cdn.example.com/diagram-full.png',
+    );
+
+    // First error falls back to inline cached image; second error does not retry-loop
+    previewImg.dispatchEvent(new Event('error'));
+    flushSync();
+    expect(previewImg.getAttribute('src')).toBe(
+      'https://cdn.example.com/diagram-cached.png',
+    );
+    previewImg.dispatchEvent(new Event('error'));
+    flushSync();
+    expect(previewImg.getAttribute('src')).toBe(
+      'https://cdn.example.com/diagram-cached.png',
+    );
+
+    // 4. Escape dismisses only the image preview, keeps cachedReader open, and restores focus to opener anchor
+    const cancelEv = new Event('cancel', { cancelable: true });
+    dialog.dispatchEvent(cancelEv);
+    flushSync();
+
+    expect(cancelEv.defaultPrevented).toBe(true);
+    expect(
+      dialog.querySelector('[aria-label="Article image viewer"]'),
+    ).toBeNull();
+    expect(dialog.close).not.toHaveBeenCalled();
+    expect(dialog.hasAttribute('open')).toBe(true);
+    expect(env.document.activeElement).toBe(diagramLink);
+
+    // 5. Standalone image linking to a non-image page previews inline image and offers Open link action
+    dashboardLink.focus();
+    dashboardLink.dispatchEvent(
+      Object.assign(
+        new MouseEvent('click', { bubbles: true, cancelable: true }),
+        { button: 0 },
+      ),
+    );
+    flushSync();
+    const nonImageModal = dialog.querySelector(
+      '[aria-label="Article image viewer"]',
+    ) as HTMLElement;
+    expect(nonImageModal).not.toBeNull();
+    expect(nonImageModal.querySelector('img')?.getAttribute('src')).toBe(
+      'https://cdn.example.com/metrics-thumb.png',
+    );
+    const openExternalAnchor = Array.from(
+      nonImageModal.querySelectorAll('a'),
+    ).find((a) => a.textContent?.includes('Open link'));
+    expect(openExternalAnchor?.getAttribute('href')).toBe(
+      'https://example.com/interactive-metrics',
+    );
+
+    // Dismiss via Escape keydown inside preview dialog
+    nonImageModal.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        key: 'Escape',
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    flushSync();
+    expect(
+      dialog.querySelector('[aria-label="Article image viewer"]'),
+    ).toBeNull();
+    expect(dialog.hasAttribute('open')).toBe(true);
+    expect(env.document.activeElement).toBe(dashboardLink);
+
+    // 6. Canonical hero deduplication suppresses duplicate hero banner when image_url matches first body image
+    await openCachedArticle!({
+      id: 'cached-img-dup',
+      title: 'Deduplicated Cached Hero',
+      url: 'https://example.com/posts/deduped',
+      image_url: 'https://cdn.example.com/lead.jpg?w=600&fit=crop',
+      content:
+        '<p><img src="https://cdn.example.com/lead.jpg?w=1600" alt="Lead inline"></p>',
+      summary: '',
+      read: true,
+      saved: true,
+      hidden: false,
+      thumbs_down: false,
+    });
+    flushSync();
+
+    expect(
+      dialog.querySelector(
+        'img[alt="Illustration for Deduplicated Cached Hero"]',
+      ),
+    ).toBeNull();
+    expect(dialog.querySelector('img[alt="Lead inline"]')).not.toBeNull();
+  });
+
   it('extracts embedded URL credentials during /feeds/[id] multi-stream discovery, forwards origin_url and fallback credentials on confirmation, and clears them on Change URL', async () => {
     pageState.page.url = new URL('http://localhost/feeds/feed-embed');
     const embeddedUser = 'editor-user';

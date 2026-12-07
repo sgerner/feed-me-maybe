@@ -5,11 +5,17 @@
   import {
     extractArticleHeadings,
     extractSameDocumentFragment,
+    parseSrcsetCandidates,
     renderContent,
     resolveReaderAnchorFocusTarget,
     stripHtmlToText,
     type ReaderHeading,
   } from '#lib/utils/format.ts';
+  import {
+    isImageTargetUrl,
+    normalizeArticleImageUrl,
+    shouldShowArticleHero,
+  } from '#lib/utils/article-images.ts';
   import {
     filterReaderOutlineHeadings,
     findReaderFragmentTarget,
@@ -635,6 +641,13 @@
 
   const CACHED_READER_SPEECH_DESCRIPTION_ID =
     'cached-reader-tts-active-block-state';
+  type CachedImagePreview = {
+    src: string;
+    fallbackSrc?: string;
+    alt: string;
+    caption: string;
+    linkHref?: string;
+  };
 
   let cachedReader = $state<HTMLDialogElement>();
   let cachedArticle = $state<OfflineArticle | null>(null);
@@ -688,6 +701,74 @@
   const cachedFormattedSpeechRate = $derived(
     formatSpeechRate(cachedSpeechRate),
   );
+  let cachedHeroBroken = $state(false);
+  let cachedPreviewImage = $state<CachedImagePreview | null>(null);
+  let cachedPreviewUseFallback = $state(false);
+  let cachedPreviewCloseBtn = $state<HTMLButtonElement | null>(null);
+  let cachedPreviewOpener: HTMLElement | null = null;
+  let lastCachedHeroKey = '';
+
+  $effect(() => {
+    const nextKey = cachedArticle
+      ? `${cachedArticle.id}\u0000${cachedArticle.image_url ?? ''}`
+      : '';
+    if (nextKey !== lastCachedHeroKey) {
+      const articleChanged =
+        nextKey.split('\u0000', 1)[0] !==
+        lastCachedHeroKey.split('\u0000', 1)[0];
+      lastCachedHeroKey = nextKey;
+      cachedHeroBroken = false;
+      if (articleChanged) {
+        cachedPreviewImage = null;
+        cachedPreviewUseFallback = false;
+        cachedPreviewOpener = null;
+      }
+    }
+  });
+
+  function openCachedImagePreview(
+    preview: CachedImagePreview,
+    opener: HTMLElement,
+  ): void {
+    cachedPreviewOpener = opener;
+    cachedPreviewUseFallback = false;
+    cachedPreviewImage = preview;
+    void tick().then(() => {
+      cachedPreviewCloseBtn?.focus({ preventScroll: true });
+    });
+  }
+
+  function closeCachedImagePreview(restoreFocus = true): void {
+    const opener = cachedPreviewOpener;
+    cachedPreviewImage = null;
+    cachedPreviewUseFallback = false;
+    cachedPreviewOpener = null;
+    if (restoreFocus && opener && opener.isConnected) {
+      opener.focus({ preventScroll: true });
+    }
+  }
+
+  function handleCachedPreviewImageError(): void {
+    if (!cachedPreviewImage || cachedPreviewUseFallback) return;
+    const fallback = cachedPreviewImage.fallbackSrc;
+    if (!fallback || fallback === cachedPreviewImage.src) return;
+    cachedPreviewUseFallback = true;
+  }
+
+  $effect(() => {
+    if (!cachedPreviewImage) return;
+    const onPreviewKeydown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        closeCachedImagePreview(true);
+      }
+    };
+    document.addEventListener('keydown', onPreviewKeydown, true);
+    return () => {
+      document.removeEventListener('keydown', onPreviewKeydown, true);
+    };
+  });
   const cachedArticleSourceHref = $derived(
     safeExternalArticleUrl(
       cachedArticle
@@ -1486,6 +1567,7 @@
               url: safeExternalArticleUrl(matched.url) ?? normalizedUrl,
               author: matched.author || article.author || null,
               summary: matched.summary || article.summary || null,
+              image_url: matched.image_url || article.image_url || null,
               feed_id: matched.feed_id || article.feed_id || null,
               feed_title: matched.feed_title || article.feed_title || null,
               read: Boolean(cachedArticle.read || article.read || matched.read),
@@ -1716,6 +1798,64 @@
       const cachedBaseUrl = cachedArticle
         ? resolveArticlePrimaryExternalUrl(cachedArticle) || cachedArticle.url
         : undefined;
+      if (anchor.getAttribute('data-image-link') === 'true') {
+        const img = anchor.querySelector('img');
+        const base = cachedBaseUrl ?? '';
+        const loadedSrc =
+          img &&
+          !(
+            img.complete === true &&
+            typeof img.naturalWidth === 'number' &&
+            img.naturalWidth === 0
+          )
+            ? img.currentSrc
+            : '';
+        const inlineSrc =
+          (loadedSrc ? normalizeArticleImageUrl(loadedSrc, base) : null) ??
+          normalizeArticleImageUrl(img?.getAttribute('src') ?? '', base) ??
+          parseSrcsetCandidates(img?.getAttribute('srcset') ?? '')
+            .map((entry) => normalizeArticleImageUrl(entry.url, base))
+            .find((url): url is string => Boolean(url)) ??
+          null;
+        const normalizedHref = rawHref
+          ? normalizeArticleImageUrl(rawHref, base)
+          : null;
+        const upgradesToHref = Boolean(
+          normalizedHref && isImageTargetUrl(normalizedHref),
+        );
+        const primarySrc = upgradesToHref ? normalizedHref : inlineSrc;
+        if (primarySrc) {
+          event.preventDefault();
+          const fallbackSrc =
+            upgradesToHref && inlineSrc && inlineSrc !== primarySrc
+              ? inlineSrc
+              : undefined;
+          const alt = img?.getAttribute('alt')?.trim() ?? '';
+          const figCaption =
+            anchor
+              .closest('figure')
+              ?.querySelector('figcaption')
+              ?.textContent?.replace(/\s+/g, ' ')
+              .trim() ?? '';
+          openCachedImagePreview(
+            {
+              src: primarySrc,
+              ...(fallbackSrc ? { fallbackSrc } : {}),
+              alt:
+                alt ||
+                figCaption ||
+                `Illustration for ${cachedArticle?.title || 'article'}`,
+              caption: figCaption || alt,
+              ...(!upgradesToHref && normalizedHref
+                ? { linkHref: normalizedHref }
+                : {}),
+            },
+            anchor,
+          );
+          return;
+        }
+      }
+
       const fragment = extractSameDocumentFragment(rawHref, cachedBaseUrl);
       if (fragment === null) {
         return;
@@ -4309,10 +4449,18 @@
       aria-labelledby="offline-article-title"
       class="fixed inset-0 m-auto max-h-[90dvh] w-[min(45rem,calc(100%-2rem))] overflow-auto rounded-md bg-surface-900 px-5 py-0 text-surface-100 backdrop:bg-black/70 md:px-8"
       onclick={handleCachedReaderClick}
+      oncancel={(event) => {
+        if (cachedPreviewImage) {
+          event.preventDefault();
+          closeCachedImagePreview(true);
+        }
+      }}
       onkeydown={handleCachedReaderKeydown}
       onclose={() => {
         const originToRestore = cachedReaderOrigin;
         stopCachedSpeech();
+        closeCachedImagePreview(false);
+        cachedHeroBroken = false;
         cachedOutlineOpen = false;
         cachedOutlineHeadings = [];
         if (cachedReader) {
@@ -4361,10 +4509,37 @@
       {#if cachedArticle}
         {@const offlineBody =
           cachedArticle.content?.trim() || cachedArticle.summary?.trim() || ''}
+        {@const cachedHeroBaseUrl =
+          cachedArticleSourceHref || cachedArticle.url || ''}
+        {@const cachedHeroSrc =
+          !cachedHeroBroken && cachedArticle.image_url
+            ? normalizeArticleImageUrl(
+                cachedArticle.image_url,
+                cachedHeroBaseUrl,
+              )
+            : null}
+        {@const showCachedHero = shouldShowArticleHero({
+          articleUrl: cachedHeroBaseUrl,
+          heroUrl: cachedHeroSrc,
+          content: offlineBody || null,
+        })}
         {@const offlineByline = [cachedArticle.feed_title, cachedArticle.author]
           .map((part) => part?.trim())
           .filter(Boolean)
           .join(' · ')}
+        {#if showCachedHero && cachedHeroSrc}
+          <div class="mb-4 overflow-hidden rounded-sm">
+            <img
+              src={cachedHeroSrc}
+              alt={`Illustration for ${cachedArticle.title}`}
+              class="max-h-72 w-full object-cover"
+              decoding="async"
+              onerror={() => {
+                cachedHeroBroken = true;
+              }}
+            />
+          </div>
+        {/if}
         <h1
           id="offline-article-title"
           bind:this={cachedArticleTitleEl}
@@ -4715,6 +4890,100 @@
               </a>
             {/if}
           </div>
+        </div>
+      {/if}
+
+      {#if cachedPreviewImage}
+        <div
+          role="dialog"
+          tabindex="-1"
+          aria-modal="true"
+          aria-label="Article image viewer"
+          class="fixed inset-0 z-50 flex flex-col justify-between bg-black/95"
+          onkeydown={(event) => {
+            if (event.key === 'Escape') {
+              event.preventDefault();
+              event.stopPropagation();
+              closeCachedImagePreview(true);
+            }
+          }}
+          onclick={(event) => {
+            event.stopPropagation();
+            const target =
+              event.target instanceof Element ? event.target : null;
+            if (
+              target &&
+              !target.closest('img, button, a, [data-cached-preview-footer]')
+            ) {
+              closeCachedImagePreview(true);
+            }
+          }}
+        >
+          <div class="flex items-center justify-end px-4 pt-4 pb-2">
+            <button
+              type="button"
+              bind:this={cachedPreviewCloseBtn}
+              class="action-btn h-10 w-10 rounded-full !bg-white/10 !p-0 !text-white hover:!bg-white/15"
+              aria-label="Close image viewer"
+              onclick={() => closeCachedImagePreview(true)}
+            >
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                width="18"
+                height="18"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2.25"
+                aria-hidden="true"
+              >
+                <path d="M18 6 6 18" />
+                <path d="m6 6 12 12" />
+              </svg>
+            </button>
+          </div>
+          <div
+            class="flex min-h-0 flex-1 items-center justify-center px-4 pb-4"
+          >
+            <img
+              src={cachedPreviewUseFallback && cachedPreviewImage.fallbackSrc
+                ? cachedPreviewImage.fallbackSrc
+                : cachedPreviewImage.src}
+              alt={cachedPreviewImage.alt}
+              class="max-h-full max-w-full select-none object-contain"
+              draggable="false"
+              decoding="async"
+              onerror={handleCachedPreviewImageError}
+            />
+          </div>
+          {#if cachedPreviewImage.caption || cachedPreviewImage.linkHref}
+            <div
+              data-cached-preview-footer
+              class="border-t border-white/10 bg-black/65 px-4 py-3 backdrop-blur-md"
+            >
+              <div
+                class="mx-auto flex max-w-4xl flex-wrap items-center justify-between gap-3"
+              >
+                {#if cachedPreviewImage.caption}
+                  <p
+                    class="max-h-24 min-w-0 flex-1 overflow-y-auto text-sm leading-relaxed text-white/85"
+                  >
+                    {cachedPreviewImage.caption}
+                  </p>
+                {/if}
+                {#if cachedPreviewImage.linkHref}
+                  <a
+                    href={cachedPreviewImage.linkHref}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="action-btn ml-auto shrink-0 rounded-full !bg-white/10 px-3.5 !text-white no-underline hover:!bg-white/15"
+                  >
+                    <span>Open link</span>
+                  </a>
+                {/if}
+              </div>
+            </div>
+          {/if}
         </div>
       {/if}
     </dialog>

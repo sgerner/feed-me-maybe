@@ -693,6 +693,371 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
     ).toBeNull();
   });
 
+  it('toggles boost cards to unthumbs_up on repeat clicks and l shortcuts without aria-pressed, keeps previously liked auto-hidden cards hidden on unlike, and forwards pre-boost snapshots offline', async () => {
+    let registeredShortcut:
+      ((event: ShortcutKeyEvent) => boolean | void) | undefined;
+    const shortcutShell: ShortcutShellContext = {
+      registerViewHandler: (handler) => {
+        registeredShortcut = handler.onShortcut;
+        return () => {
+          registeredShortcut = undefined;
+        };
+      },
+      focusMainContent: () => undefined,
+    };
+
+    mounted = mount(ArticleList, {
+      target: env.container,
+      context: new Map<unknown, unknown>([
+        [SHORTCUT_SHELL_CONTEXT_KEY, shortcutShell],
+      ]),
+      props: {
+        articles: [
+          {
+            id: 'boost-toggle-card',
+            feed_id: 'feed-1',
+            feed_title: 'Systems Weekly',
+            title: 'Model Hidden Candidate',
+            url: 'https://publisher.example.com/model-hidden',
+            read: false,
+            saved: false,
+            hidden: true,
+            hide_reason: 'preference_model',
+            thumbs_up: false,
+            boosted: false,
+            thumbs_down: false,
+            rejected: false,
+          },
+          {
+            id: 'boost-liked-hidden',
+            feed_id: 'feed-1',
+            feed_title: 'Systems Weekly',
+            title: 'Previously Liked Auto Hidden',
+            url: 'https://publisher.example.com/liked-hidden',
+            read: false,
+            saved: false,
+            hidden: true,
+            hide_reason: 'preference_model',
+            thumbs_up: true,
+            boosted: false,
+            thumbs_down: false,
+            rejected: false,
+          },
+        ],
+        feedbackMode: 'boost',
+        keepHiddenCards: true,
+        showInfiniteScroll: false,
+      },
+    });
+    flushSync();
+
+    const boostButton = env.container.querySelector(
+      '#article-boost-toggle-card button[aria-label="Keep & boost Model Hidden Candidate"]',
+    ) as HTMLButtonElement;
+    expect(boostButton).toBeTruthy();
+    expect(boostButton.hasAttribute('aria-pressed')).toBe(false);
+
+    // 1. First click sends boost; second click toggles active boost card to unthumbs_up without aria-pressed
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        operationId: 'op-boost-1',
+        changes: [
+          {
+            changed: true,
+            after: {
+              read: false,
+              saved: false,
+              hidden: false,
+              thumbsUp: true,
+              boosted: true,
+              thumbsDown: false,
+            },
+          },
+        ],
+      }),
+    );
+    boostButton.click();
+    flushSync();
+
+    await vi.waitFor(() => {
+      expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledWith(
+        '/api/article-state',
+        expect.objectContaining({
+          method: 'POST',
+          body: expect.stringContaining('"action":"boost"'),
+        }),
+      );
+      flushSync();
+      expect(boostButton.disabled).toBe(false);
+    });
+    expect(boostButton.hasAttribute('aria-pressed')).toBe(false);
+
+    csrfMocks.fetchWithCsrf.mockClear();
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        operationId: 'op-unboost-1',
+        changes: [
+          {
+            changed: true,
+            after: {
+              read: false,
+              saved: false,
+              hidden: false,
+              thumbsUp: false,
+              boosted: false,
+              thumbsDown: false,
+            },
+          },
+        ],
+      }),
+    );
+    boostButton.click();
+    flushSync();
+
+    await vi.waitFor(() => {
+      expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledWith(
+        '/api/article-state',
+        expect.objectContaining({
+          method: 'POST',
+          body: expect.stringContaining('"action":"unthumbs_up"'),
+        }),
+      );
+      flushSync();
+      expect(boostButton.disabled).toBe(false);
+    });
+    expect(boostButton.hasAttribute('aria-pressed')).toBe(false);
+
+    // 2. Keyboard shortcut `l` boosts when unliked and toggles to `unthumbs_up` when repeated
+    const firstLink = env.container.querySelector(
+      '#article-boost-toggle-card a.article-card-link',
+    ) as HTMLAnchorElement;
+    firstLink.focus();
+    firstLink.dispatchEvent(new env.window.Event('focusin', { bubbles: true }));
+    flushSync();
+
+    csrfMocks.fetchWithCsrf.mockClear();
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        operationId: 'op-boost-key',
+        changes: [
+          {
+            changed: true,
+            after: {
+              read: false,
+              saved: false,
+              hidden: false,
+              thumbsUp: false,
+              boosted: true,
+              thumbsDown: false,
+            },
+          },
+        ],
+      }),
+    );
+    expect(
+      registeredShortcut?.({
+        key: 'l',
+        shiftKey: false,
+        ctrlKey: false,
+        metaKey: false,
+        altKey: false,
+        repeat: false,
+        isComposing: false,
+        defaultPrevented: false,
+        target: firstLink,
+        preventDefault: vi.fn(),
+      }),
+    ).toBe(true);
+
+    await vi.waitFor(() => {
+      expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledWith(
+        '/api/article-state',
+        expect.objectContaining({
+          body: expect.stringContaining('"action":"boost"'),
+        }),
+      );
+      flushSync();
+      expect(boostButton.disabled).toBe(false);
+    });
+
+    csrfMocks.fetchWithCsrf.mockClear();
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        operationId: 'op-unboost-key',
+        changes: [
+          {
+            changed: true,
+            after: {
+              read: false,
+              saved: false,
+              hidden: false,
+              thumbsUp: false,
+              boosted: false,
+              thumbsDown: false,
+            },
+          },
+        ],
+      }),
+    );
+    expect(
+      registeredShortcut?.({
+        key: 'l',
+        shiftKey: false,
+        ctrlKey: false,
+        metaKey: false,
+        altKey: false,
+        repeat: false,
+        isComposing: false,
+        defaultPrevented: false,
+        target: firstLink,
+        preventDefault: vi.fn(),
+      }),
+    ).toBe(true);
+
+    await vi.waitFor(() => {
+      expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledWith(
+        '/api/article-state',
+        expect.objectContaining({
+          body: expect.stringContaining('"action":"unthumbs_up"'),
+        }),
+      );
+      flushSync();
+      expect(boostButton.disabled).toBe(false);
+    });
+
+    // 3. Unliking a previously liked auto-hidden card clears thumbs_up while keeping hidden=true (even when keepHiddenCards=false)
+    await unmount(mounted);
+    mounted = null;
+    env.container.innerHTML = '';
+
+    const reactiveArticles = [
+      {
+        id: 'boost-liked-hidden',
+        feed_id: 'feed-1',
+        feed_title: 'Systems Weekly',
+        title: 'Previously Liked Auto Hidden',
+        url: 'https://publisher.example.com/liked-hidden',
+        read: false,
+        saved: false,
+        hidden: true,
+        hide_reason: 'preference_model' as const,
+        thumbs_up: true,
+        boosted: false,
+        thumbs_down: false,
+        rejected: false,
+      },
+      {
+        id: 'offline-boost-uncached',
+        feed_id: 'feed-1',
+        feed_title: 'Systems Weekly',
+        title: 'Offline Uncached Hidden Story',
+        url: 'https://publisher.example.com/offline-boost',
+        read: false,
+        saved: false,
+        hidden: true,
+        hide_reason: 'preference_model' as const,
+        thumbs_up: false,
+        boosted: false,
+        thumbs_down: true,
+        rejected: true,
+      },
+    ];
+
+    mounted = mount(ArticleList, {
+      target: env.container,
+      props: {
+        articles: reactiveArticles,
+        feedbackMode: 'boost',
+        showInfiniteScroll: false,
+      },
+    });
+    flushSync();
+
+    csrfMocks.fetchWithCsrf.mockClear();
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        operationId: 'op-unlike-hidden',
+        changes: [
+          {
+            changed: true,
+            after: {
+              read: false,
+              saved: false,
+              hidden: true,
+              thumbsUp: false,
+              boosted: false,
+              thumbsDown: false,
+            },
+          },
+        ],
+      }),
+    );
+
+    const likedHiddenBtn = env.container.querySelector(
+      '#article-boost-liked-hidden button[aria-label="Keep & boost Previously Liked Auto Hidden"]',
+    ) as HTMLButtonElement;
+    likedHiddenBtn.click();
+    flushSync();
+
+    await vi.waitFor(() => {
+      expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledWith(
+        '/api/article-state',
+        expect.objectContaining({
+          body: expect.stringContaining('"action":"unthumbs_up"'),
+        }),
+      );
+      flushSync();
+      expect(likedHiddenBtn.disabled).toBe(false);
+    });
+    await tick();
+    flushSync();
+    expect(
+      env.container.querySelector('#article-boost-liked-hidden'),
+    ).toBeTruthy();
+    expect(likedHiddenBtn.querySelector('svg')?.getAttribute('fill')).toBe(
+      'none',
+    );
+
+    // 4. Offline boost forwards pre-mutation baseline snapshot to enqueueOfflineMutation without persisting optimistic boost flags via cacheArticles
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      writable: true,
+      value: {
+        userAgent: 'Linkedom',
+        platform: 'Linux x86_64',
+        onLine: false,
+      },
+    });
+    offlineMocks.cacheArticles.mockClear();
+    offlineMocks.enqueueOfflineMutation.mockClear();
+
+    const offlineBoostBtn = env.container.querySelector(
+      '#article-offline-boost-uncached button[aria-label="Keep & boost Offline Uncached Hidden Story"]',
+    ) as HTMLButtonElement;
+    offlineBoostBtn.click();
+    flushSync();
+
+    await vi.waitFor(() => {
+      expect(offlineMocks.enqueueOfflineMutation).toHaveBeenCalledWith(
+        'admin',
+        expect.objectContaining({
+          articleId: 'offline-boost-uncached',
+          type: 'boost',
+          articleSnapshot: expect.objectContaining({
+            id: 'offline-boost-uncached',
+            hidden: true,
+            hide_reason: 'preference_model',
+            thumbs_down: true,
+            rejected: true,
+            thumbs_up: false,
+            boosted: false,
+          }),
+        }),
+      );
+    });
+    expect(offlineMocks.cacheArticles).not.toHaveBeenCalled();
+  });
+
   it('keeps focus on sentinelEl off BODY when removing the 25th card with hasMore=true and focuses the first page-2 .article-card-link on load completion', async () => {
     pageState.page.url = new URL('http://localhost/saved');
     Object.defineProperty(env.window, 'location', {

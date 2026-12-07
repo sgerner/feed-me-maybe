@@ -7,8 +7,10 @@ import {
   insertTestFeed,
 } from '#lib/server/db/test-db.ts';
 import {
+  type ArticleImageItem,
   extractArticleImages,
   extractFirstContentImageSrc,
+  isImageTargetUrl,
   normalizeArticleImageUrl,
   shouldShowArticleHero,
 } from './article-images';
@@ -143,6 +145,7 @@ describe('extractArticleImages', () => {
       },
       {
         src: 'https://example.com/photos/escaped-full.png',
+        fallbackSrc: 'https://example.com/photos/escaped-thumb.png',
         alt: 'Escaped linked',
         matchUrls: [
           'https://example.com/photos/escaped-full.png',
@@ -152,6 +155,7 @@ describe('extractArticleImages', () => {
       },
       {
         src: 'https://example.com/img/escaped-hi.webp',
+        fallbackSrc: 'https://example.com/img/escaped-lo.jpg',
         alt: 'Escaped pic',
         caption: 'Escaped & caption',
         matchUrls: [
@@ -281,6 +285,7 @@ describe('extractArticleImages', () => {
       },
       {
         src: 'https://cdn.example.com/valid-1200.webp',
+        fallbackSrc: 'https://example.com/fallback.jpg',
         alt: 'Recovered pic',
         caption: 'Recovered caption',
         matchUrls: [
@@ -303,6 +308,7 @@ describe('extractArticleImages', () => {
       },
       {
         src: 'https://example.com/linked-full.png',
+        fallbackSrc: 'https://example.com/linked-thumb.png',
         alt: 'LinkedTitle',
         matchUrls: [
           'https://example.com/linked-full.png',
@@ -482,6 +488,7 @@ describe('extractArticleImages', () => {
     expect(images).toHaveLength(1);
     expect(images[0]).toEqual({
       src: 'https://cdn.example.com/chart-1200.webp',
+      fallbackSrc: 'https://example.com/img/chart-160.jpg',
       alt: 'Quarterly chart',
       caption: 'Figure 1: Quarterly revenue & margin',
       matchUrls: [
@@ -523,6 +530,7 @@ describe('extractArticleImages', () => {
     expect(images).toEqual([
       {
         src: 'https://example.com/photos/full-res.jpg',
+        fallbackSrc: 'https://example.com/photos/thumb.jpg',
         alt: 'Mountain ridge',
         caption: 'Tap to inspect full resolution',
         matchUrls: [
@@ -540,6 +548,7 @@ describe('extractArticleImages', () => {
       },
       {
         src: 'https://example.com/img/md-full.png',
+        fallbackSrc: 'https://example.com/img/md-thumb.png',
         alt: 'Markdown zoom',
         matchUrls: [
           'https://example.com/img/md-full.png',
@@ -901,5 +910,97 @@ describe('extractArticleImages', () => {
     } finally {
       testDb.cleanup();
     }
+  });
+
+  it('preserves inline fallbackSrc across srcset, <picture>, standalone image links, and canonical deduplication upgrades', () => {
+    expect(isImageTargetUrl('https://cdn.example.com/diagram.webp')).toBe(true);
+    expect(
+      isImageTargetUrl('https://cdn.example.com/media/render?id=9&fm=png'),
+    ).toBe(true);
+    expect(isImageTargetUrl('https://example.com/articles/overview')).toBe(
+      false,
+    );
+
+    const upgradedItems: ArticleImageItem[] = extractArticleImages({
+      articleUrl: 'https://example.com/posts/offline-diagrams',
+      heroUrl: 'https://cdn.example.com/lead.png?w=600',
+      content: [
+        '<picture><source srcset="https://cdn.example.com/lead.png?w=2400 2400w" type="image/png"><img src="https://cdn.example.com/lead.png?w=800" alt="Lead architecture"></picture>',
+        '<img src="https://cdn.example.com/responsive-400.jpg" srcset="https://cdn.example.com/responsive-400.jpg 400w, https://cdn.example.com/responsive-1600.jpg 1600w" alt="Responsive chart">',
+        '<a href="/assets/topology-full.png"><img src="/assets/topology-inline.png" alt="Topology"></a>',
+        '[![Latency heatmap](/assets/heatmap-inline.png)](/assets/heatmap-full.png)',
+        '<img src="https://cdn.example.com/plain-inline.png" alt="Plain inline">',
+      ].join('\n'),
+    });
+
+    expect(upgradedItems).toEqual([
+      {
+        src: 'https://cdn.example.com/lead.png?w=2400',
+        fallbackSrc: 'https://cdn.example.com/lead.png?w=800',
+        alt: 'Lead architecture',
+        matchUrls: [
+          'https://cdn.example.com/lead.png?w=600',
+          'https://cdn.example.com/lead.png?w=2400',
+          'https://cdn.example.com/lead.png?w=800',
+        ],
+        source: 'hero',
+      },
+      {
+        src: 'https://cdn.example.com/responsive-1600.jpg',
+        fallbackSrc: 'https://cdn.example.com/responsive-400.jpg',
+        alt: 'Responsive chart',
+        matchUrls: [
+          'https://cdn.example.com/responsive-1600.jpg',
+          'https://cdn.example.com/responsive-400.jpg',
+        ],
+        source: 'content',
+      },
+      {
+        src: 'https://example.com/assets/topology-full.png',
+        fallbackSrc: 'https://example.com/assets/topology-inline.png',
+        alt: 'Topology',
+        matchUrls: [
+          'https://example.com/assets/topology-full.png',
+          'https://example.com/assets/topology-inline.png',
+        ],
+        source: 'content',
+      },
+      {
+        src: 'https://cdn.example.com/plain-inline.png',
+        alt: 'Plain inline',
+        matchUrls: ['https://cdn.example.com/plain-inline.png'],
+        source: 'content',
+      },
+      {
+        src: 'https://example.com/assets/heatmap-full.png',
+        fallbackSrc: 'https://example.com/assets/heatmap-inline.png',
+        alt: 'Latency heatmap',
+        matchUrls: [
+          'https://example.com/assets/heatmap-full.png',
+          'https://example.com/assets/heatmap-inline.png',
+        ],
+        source: 'content',
+      },
+    ]);
+
+    // Reverse canonical deduplication: high-res heroUrl paired with smaller inline content <img> records inline fallbackSrc
+    const heroHigherRes = extractArticleImages({
+      articleUrl: 'https://example.com/posts/reverse-dedupe',
+      heroUrl: 'https://cdn.example.com/cover.jpg?w=2400',
+      content:
+        '<p><img src="https://cdn.example.com/cover.jpg?w=640" alt="Cover diagram"></p>',
+    });
+    expect(heroHigherRes).toEqual([
+      {
+        src: 'https://cdn.example.com/cover.jpg?w=2400',
+        fallbackSrc: 'https://cdn.example.com/cover.jpg?w=640',
+        alt: 'Cover diagram',
+        matchUrls: [
+          'https://cdn.example.com/cover.jpg?w=2400',
+          'https://cdn.example.com/cover.jpg?w=640',
+        ],
+        source: 'hero',
+      },
+    ]);
   });
 });

@@ -696,15 +696,54 @@
       return;
     }
 
-    const outcome = await submitArticleOpenIntent({
-      scope: offlineScope(),
-      article: toOfflineArticle(previousArticle),
-      hideOnOpen,
-      isOnline: !isOffline,
-      onSynced: () => {
-        void invalidate('app:reader-counts');
-      },
-    });
+    let outcome: Awaited<ReturnType<typeof submitArticleOpenIntent>>;
+    try {
+      outcome = await submitArticleOpenIntent({
+        scope: offlineScope(),
+        article: toOfflineArticle(previousArticle),
+        hideOnOpen,
+        isOnline: !isOffline,
+        onSynced: () => {
+          void invalidate('app:reader-counts');
+        },
+      });
+    } catch {
+      offlineRemovedArticles.delete(previousArticle.id);
+      if (shouldRemove && articleIndex >= 0) {
+        const next = [...articles];
+        next.splice(Math.min(articleIndex, next.length), 0, previousArticle);
+        articles = next;
+        if (liveOnlyArticleIds.has(previousArticle.id)) {
+          onLiveArticleVisibilityChanged?.(previousArticle.id, true);
+        } else if (!previousArticle.local_only) {
+          onSnapshotCountDelta?.(1);
+        }
+      } else if (articleIndex >= 0) {
+        articles = articles.map((a: Article) =>
+          a.id === previousArticle.id ? previousArticle : a,
+        );
+      }
+      addToast('Could not mark article as opened', 'error');
+      return;
+    }
+    if (outcome.mode === 'not_found') {
+      offlineRemovedArticles.delete(previousArticle.id);
+      const currentIndex = articles.findIndex(
+        (a: Article) => a.id === previousArticle.id,
+      );
+      if (currentIndex >= 0) {
+        await removeOpenedCardFromList(
+          previousArticle.id,
+          currentIndex,
+          Boolean(previousArticle.local_only),
+        );
+      }
+      void invalidate('app:reader-counts');
+      if (!isOffline) {
+        void tick().then(maybeLoadMore);
+      }
+      return;
+    }
     if (outcome.mode === 'queued' && !isOffline) {
       if (shouldRemove && articleIndex >= 0) {
         offlineRemovedArticles.set(previousArticle.id, {
@@ -1347,6 +1386,7 @@
       savedOnly ||
       isHistoryView ||
       keepHiddenCards ||
+      isBoostReview ||
       isSyntheticFallback ||
       articles.length === 0
     )
@@ -1401,7 +1441,9 @@
     const type: InteractionType =
       requestedType === 'save' && (savedOnly || previousArticle?.saved)
         ? 'unsave'
-        : requestedType === 'thumbs_up' && previousArticle?.thumbs_up
+        : (requestedType === 'thumbs_up' && previousArticle?.thumbs_up) ||
+            (requestedType === 'boost' &&
+              (previousArticle?.thumbs_up || previousArticle?.boosted))
           ? 'unthumbs_up'
           : requestedType === 'hide' && available?.canRestore
             ? isCardRejected
@@ -1494,12 +1536,16 @@
           type === 'unhide')
           ? toOfflineArticle(nextArticle)
           : undefined;
+      const previousSnapshot = previousArticle
+        ? toOfflineArticle(previousArticle)
+        : undefined;
       const result = await executeArticleTriage({
         articleId,
         action: type,
         scope: offlineScope(),
         visibleArticleIds,
         cacheSnapshot,
+        previousSnapshot,
         onUndo: previousArticle
           ? async () => {
               void cacheArticles(offlineScope(), [
@@ -4276,7 +4322,8 @@
               >
                 <button
                   type="button"
-                  class="inline-flex items-center gap-2 rounded-sm border px-4 py-2 text-sm font-semibold text-white transition hover:border-primary-400/60 hover:bg-primary-500/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400/60 {article.thumbs_up
+                  class="inline-flex items-center gap-2 rounded-sm border px-4 py-2 text-sm font-semibold text-white transition hover:border-primary-400/60 hover:bg-primary-500/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400/60 {article.thumbs_up ||
+                  article.boosted
                     ? 'border-primary-500/40 bg-primary-500/20 shadow-[0_0_0_1px_rgba(59,130,246,0.2)]'
                     : 'border-primary-500/20 bg-primary-500/10'}"
                   disabled={isPending}
@@ -4294,7 +4341,9 @@
                     width="13"
                     height="13"
                     viewBox="0 0 24 24"
-                    fill={article.thumbs_up ? 'currentColor' : 'none'}
+                    fill={article.thumbs_up || article.boosted
+                      ? 'currentColor'
+                      : 'none'}
                     stroke="currentColor"
                     stroke-width="2"
                     aria-hidden="true"

@@ -9,7 +9,17 @@ import { createBundledPackagesPlugins } from './scripts/bundled-packages.ts';
 
 const bundledPackages = createBundledPackagesPlugins();
 
-const OFFLINE_SHELL_ROUTES = ['/', '/inbox', '/saved'] as const;
+export const OFFLINE_SHELL_ROUTES = [
+  '/',
+  '/inbox',
+  '/saved',
+  '/search',
+  '/history',
+  '/digest',
+  '/recovery',
+  '/feeds',
+  '/feeds/[id]',
+] as const;
 const OFFLINE_STATIC_URLS = [
   'offline',
   'offline.js',
