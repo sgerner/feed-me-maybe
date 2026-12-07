@@ -13,9 +13,9 @@ import { getDb } from '#lib/server/db/index.ts';
 import {
   applyArticleContentUpgrade,
   crawlAndSaveArticleFullText,
+  findVerifiedArchiveCrawl,
   hasArticleBodyOriginColumn,
   hasNonEmptyArticleBody,
-  hasNonPaywalledFullArticleText,
   isLikelyTruncatedOrPaywalledArticleBody,
   readReaderVisibleAiSummary,
   readSchemaTolerantFeedPublisherAuth,
@@ -129,6 +129,10 @@ async function resolveAppModeCrawl(
       typeof article.feed_css_selector === 'string'
         ? article.feed_css_selector
         : '',
+    removeSelector:
+      typeof article.feed_remove_selector === 'string'
+        ? article.feed_remove_selector
+        : '',
     useProxy: Boolean(article.feed_use_proxy),
     authUsername:
       typeof article.feed_auth_username === 'string'
@@ -159,7 +163,8 @@ async function resolveAppModeCrawl(
     return cachedOrigin;
   };
   const isForceFullWithSelector = (): boolean =>
-    Boolean(settings.cssSelector) && getOrigin() === 'full';
+    (Boolean(settings.cssSelector) || Boolean(settings.removeSelector)) &&
+    getOrigin() === 'full';
 
   const existingJobs = db
     .prepare(
@@ -182,7 +187,8 @@ async function resolveAppModeCrawl(
   const processingJob = existingJobs.find((job) => job.status === 'processing');
   const queuedJob = existingJobs.find((job) => job.status === 'queued');
 
-  let forceReextractUnauthenticated = false;
+  let forceReextract = false;
+  let forceOverwriteReextract = false;
   let inheritForceOverwrite = false;
   let inheritForce = false;
   if (processingJob) {
@@ -201,7 +207,7 @@ async function resolveAppModeCrawl(
       !settingsMatch &&
       getOrigin() === 'crawled'
     ) {
-      forceReextractUnauthenticated = true;
+      forceReextract = true;
     } else if (
       !inheritForce &&
       !inheritForceOverwrite &&
@@ -210,6 +216,7 @@ async function resolveAppModeCrawl(
       return { crawlStatus: 'idle', upgraded: false };
     }
   } else if (queuedJob) {
+    const queuedPayload = parseJobResultRecord(queuedJob.payload);
     const queuedResult = parseJobResultRecord(queuedJob.result);
     const retryAt =
       typeof queuedResult.retryAt === 'number' &&
@@ -237,12 +244,23 @@ async function resolveAppModeCrawl(
       wakePoller();
       return { crawlStatus: 'pending', upgraded: false };
     }
+    if (queuedPayload.force === true || queuedPayload.force === 1) {
+      forceReextract = true;
+    }
     if (
-      Boolean(settings.authFingerprint) &&
-      !settingsMatch &&
-      getOrigin() === 'crawled'
+      (queuedPayload.forceOverwrite === true ||
+        queuedPayload.forceOverwrite === 1) &&
+      !article.saved
     ) {
-      forceReextractUnauthenticated = true;
+      forceOverwriteReextract = true;
+    }
+    if (!settingsMatch && getOrigin() === 'crawled') {
+      if (Boolean(settings.authFingerprint) || Boolean(settings.cssSelector)) {
+        forceReextract = true;
+      }
+      if (!article.saved) {
+        forceOverwriteReextract = true;
+      }
     }
   } else {
     const latestSettled = existingJobs.find(
@@ -270,8 +288,22 @@ async function resolveAppModeCrawl(
       !(latestSettled?.status === 'completed' && latestMatchesSettings) &&
       (getOrigin() === 'crawled' ||
         Boolean(latestSettled && !latestMatchesSettings));
-    if (needsAuthenticatedReextract) {
-      forceReextractUnauthenticated = true;
+    const needsSettledSettingsReextract = Boolean(
+      latestSettled &&
+      !latestMatchesSettings &&
+      getOrigin() === 'crawled' &&
+      !article.saved &&
+      (article.feed_fetch_full_text ||
+        settings.cssSelector ||
+        settings.removeSelector),
+    );
+    if (needsSettledSettingsReextract) {
+      forceOverwriteReextract = true;
+      if (Boolean(settings.cssSelector) || needsAuthenticatedReextract) {
+        forceReextract = true;
+      }
+    } else if (needsAuthenticatedReextract) {
+      forceReextract = true;
     } else if (
       !article.feed_fetch_full_text ||
       !shouldExtractArticleFullText(article)
@@ -283,12 +315,12 @@ async function resolveAppModeCrawl(
   const outcome = await crawlAndSaveArticleFullText(articleId, {
     interactive: true,
     source: 'app_open',
-    ...(inheritForce ||
-    isForceFullWithSelector() ||
-    forceReextractUnauthenticated
+    ...(inheritForce || isForceFullWithSelector() || forceReextract
       ? { force: true }
       : {}),
-    ...(inheritForceOverwrite ? { forceOverwrite: true } : {}),
+    ...(inheritForceOverwrite || forceOverwriteReextract
+      ? { forceOverwrite: true }
+      : {}),
     now,
   });
   const failedRetryable =
@@ -451,39 +483,14 @@ export const load: PageServerLoad = async ({
 
   let archiveFailed = false;
   if (effectiveMode === 'archive') {
-    const completedArchiveRows = db
-      .prepare(
-        `
-          SELECT result FROM jobs
-          WHERE type = ?
-            AND status = 'completed'
-            AND CASE WHEN json_valid(payload) = 1
-                     THEN json_extract(payload, '$.articleId') END = ?
-          ORDER BY COALESCE(completed_at, created_at) DESC, rowid DESC
-        `,
-      )
-      .all(ARTICLE_CRAWL_JOB_TYPE, params.id) as Array<{
-      result: string | null;
-    }>;
-
-    let hasCompletedArchiveJob = false;
-    for (const row of completedArchiveRows) {
-      const parsedResult = parseJobResultRecord(row.result);
-      if (parsedResult.source === 'archive') {
-        hasCompletedArchiveJob = true;
-        if (
-          typeof parsedResult.archiveUrl === 'string' &&
-          parsedResult.archiveUrl.trim()
-        ) {
-          article.archive_url = parsedResult.archiveUrl.trim();
-        }
-        break;
-      }
+    const verifiedArchive = hasNonEmptyArticleBody(article.content)
+      ? findVerifiedArchiveCrawl(params.id, db)
+      : null;
+    if (verifiedArchive?.archiveUrl) {
+      article.archive_url = verifiedArchive.archiveUrl;
     }
 
-    const shouldSkipArchiveFetch =
-      (hasCompletedArchiveJob && hasNonEmptyArticleBody(article.content)) ||
-      hasNonPaywalledFullArticleText(article);
+    const shouldSkipArchiveFetch = Boolean(verifiedArchive);
 
     if (!shouldSkipArchiveFetch) {
       const targetUrl =
@@ -587,14 +594,18 @@ export const load: PageServerLoad = async ({
               sanitizedArchivedContent,
               article.summary,
             );
-
-          article.archive_url = archived.archiveUrl;
-          article.image_url = archived.imageUrl || article.image_url;
+          const allowSelectorArchiveReplacement = Boolean(
+            !article.saved &&
+            (cssSelector || removeSelector) &&
+            archivedLength > summaryLength &&
+            archivedLength > 0,
+          );
 
           if (
             archivedLength >= existingLength ||
             !existingLength ||
-            replacesPaywalledBody
+            replacesPaywalledBody ||
+            allowSelectorArchiveReplacement
           ) {
             article.title = archived.title || article.title;
             const upgradeOutcome = applyArticleContentUpgrade(params.id, {
@@ -604,11 +615,14 @@ export const load: PageServerLoad = async ({
               archiveUrl: archived.archiveUrl,
               source: 'archive',
               allowFootnoteIdRepair: true,
+              ...(allowSelectorArchiveReplacement ? { force: true } : {}),
             });
             if (upgradeOutcome.status === 'upgraded') {
               upgradedReaderContent = true;
               article.content = upgradeOutcome.content;
               article.body_origin = 'crawled';
+              article.archive_url = archived.archiveUrl;
+              article.image_url = archived.imageUrl || article.image_url;
               if (!article.image_url && upgradeOutcome.imageUrl) {
                 article.image_url = upgradeOutcome.imageUrl;
               }
@@ -617,19 +631,7 @@ export const load: PageServerLoad = async ({
                 wakePoller();
               }
             } else {
-              article.content = sanitizedArchivedContent;
-              settleArticleCrawlJob(params.id, 'completed', {
-                feedId: String(article.feed_id || ''),
-                recordIfMissing: true,
-                result: {
-                  upgraded: false,
-                  status: 'unchanged',
-                  source: 'archive',
-                  ...(archived.archiveUrl
-                    ? { archiveUrl: archived.archiveUrl }
-                    : {}),
-                },
-              });
+              archiveFailed = true;
             }
           } else {
             archiveFailed = true;

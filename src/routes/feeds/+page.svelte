@@ -7,6 +7,8 @@
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import FeedConfirmDialog from '#lib/components/FeedConfirmDialog.svelte';
   import FeedIcon from '#lib/components/FeedIcon.svelte';
+  import OpmlImportSummary from '#lib/components/OpmlImportSummary.svelte';
+  import { isConfigSuspendedReason } from '#lib/redirect-banner.ts';
   import {
     cancelFeedSync,
     formatSavedBookmarkDeleteWarning,
@@ -417,6 +419,23 @@
     return Boolean(feed.enabled) && Boolean(feed.poll_suspended_reason?.trim());
   }
 
+  function isConfigSuspendedFeed(feed: Feed): boolean {
+    return (
+      Boolean(feed.enabled) &&
+      (isConfigSuspendedReason(feed.poll_suspended_reason) ||
+        Boolean(feed.auth_password_unreadable) ||
+        Boolean(feed.cookie_header_unreadable))
+    );
+  }
+
+  function isRetryableSuspendedFeed(feed: Feed): boolean {
+    return (
+      Boolean(feed.enabled) &&
+      isSuspendedFeed(feed) &&
+      !isConfigSuspendedFeed(feed)
+    );
+  }
+
   function matchesStatusFilter(feed: Feed, filter: StatusFilter): boolean {
     if (filter === 'active')
       return Boolean(feed.enabled) && !isSuspendedFeed(feed);
@@ -546,12 +565,28 @@
   const selectedFeeds = $derived(
     effectiveFeeds.filter((feed) => selectedSet.has(feed.id)),
   );
+  const selectedConfigSuspendedFeeds = $derived(
+    selectedFeeds.filter((feed) => isConfigSuspendedFeed(feed)),
+  );
+  const selectedConfigSuspendedCount = $derived(
+    selectedConfigSuspendedFeeds.length,
+  );
+  const selectedRetryableSuspendedCount = $derived(
+    selectedFeeds.filter((feed) => isRetryableSuspendedFeed(feed)).length,
+  );
   const selectedActiveCount = $derived(
-    selectedFeeds.filter((feed) => Boolean(feed.enabled)).length,
+    selectedFeeds.filter(
+      (feed) =>
+        Boolean(feed.enabled) &&
+        !isSuspendedFeed(feed) &&
+        !isConfigSuspendedFeed(feed),
+    ).length,
   );
   const selectedPausedCount = $derived(
-    selectedFeeds.filter((feed) => !feed.enabled || isSuspendedFeed(feed))
-      .length,
+    selectedFeeds.filter((feed) => !feed.enabled).length,
+  );
+  const selectedPausableCount = $derived(
+    selectedFeeds.filter((feed) => Boolean(feed.enabled)).length,
   );
   const selectedSavedCount = $derived(
     selectedFeeds.reduce((sum, feed) => sum + Number(feed.saved_count || 0), 0),
@@ -1569,92 +1604,14 @@
     </div>
   </div>
 
-  {#if opmlImportError}
-    <div
-      class="glass-card mb-6 border border-error-500/30 bg-error-500/10 p-4 text-xs text-error-200"
-      role="alert"
-    >
-      <div class="flex items-start justify-between gap-3">
-        <p class="leading-5">{opmlImportError}</p>
-        <button
-          type="button"
-          class="btn preset-tonal min-h-6 min-w-6 shrink-0 px-2.5 py-1 text-xs"
-          onclick={(event) => void dismissOpmlSummary(event.currentTarget)}
-        >
-          Dismiss
-        </button>
-      </div>
-    </div>
-  {:else if opmlImportResult}
-    <div
-      class="glass-card mb-6 border p-4 text-xs {opmlImportResult.errors
-        .length > 0 && opmlImportResult.added + opmlImportResult.updated === 0
-        ? 'border-error-500/30 bg-error-500/10 text-surface-100'
-        : opmlImportResult.errors.length > 0
-          ? 'border-warning-500/30 bg-warning-500/10 text-surface-100'
-          : 'border-white/10 text-surface-100'}"
-      role={opmlImportResult.errors.length > 0 ? 'alert' : 'status'}
-    >
-      <div class="flex flex-wrap items-center justify-between gap-2">
-        <p class="font-semibold text-surface-50">
-          {#if opmlImportResult.errors.length > 0 && opmlImportResult.added + opmlImportResult.updated > 0}
-            OPML import partially completed
-          {:else if opmlImportResult.errors.length > 0}
-            OPML import could not add subscriptions
-          {:else if opmlImportResult.added + opmlImportResult.updated > 0}
-            OPML import summary
-          {:else}
-            All OPML subscriptions already up to date
-          {/if}
-        </p>
-        <button
-          type="button"
-          class="btn preset-tonal min-h-6 min-w-6 shrink-0 px-2.5 py-1 text-xs"
-          onclick={(event) => void dismissOpmlSummary(event.currentTarget)}
-        >
-          Dismiss
-        </button>
-      </div>
-      <p class="mt-1.5 text-surface-200">
-        <span>{opmlImportResult.added} added</span>
-        <span aria-hidden="true"> · </span>
-        <span>{opmlImportResult.updated} updated</span>
-        <span aria-hidden="true"> · </span>
-        <span>{opmlImportResult.unchanged} unchanged</span>
-        <span aria-hidden="true"> · </span>
-        <span
-          class={opmlImportResult.errors.length > 0
-            ? 'font-semibold text-error-300'
-            : ''}
-        >
-          {opmlImportResult.errors.length} failed
-        </span>
-      </p>
-      {#if opmlImportResult.errors.length > 0}
-        <details
-          bind:this={opmlErrorsDetailsEl}
-          bind:open={opmlErrorsOpen}
-          class="mt-3 rounded border border-white/10 bg-black/20 p-2.5"
-        >
-          <summary
-            class="flex min-h-6 cursor-pointer items-center justify-between gap-2 font-medium text-surface-100"
-          >
-            <span>
-              {opmlImportResult.errors.length} failed {opmlImportResult.errors
-                .length === 1
-                ? 'subscription'
-                : 'subscriptions'} — view error details
-            </span>
-          </summary>
-          <ul class="mt-2 list-disc space-y-1.5 pl-5 text-surface-200">
-            {#each opmlImportResult.errors as err, idx (`${idx}:${err}`)}
-              <li class="break-words leading-5">{err}</li>
-            {/each}
-          </ul>
-        </details>
-      {/if}
-    </div>
-  {/if}
+  <OpmlImportSummary
+    result={opmlImportResult}
+    errorMessage={opmlImportError}
+    bind:errorsOpen={opmlErrorsOpen}
+    bind:detailsEl={opmlErrorsDetailsEl}
+    onDismiss={(trigger) => void dismissOpmlSummary(trigger)}
+    class="glass-card mb-6"
+  />
 
   {#if effectiveFeeds.length > 0}
     <div class="mb-6 flex flex-wrap items-center justify-between gap-3">
@@ -1720,7 +1677,7 @@
       aria-label="Bulk feed actions"
       in:fly={{ y: -8, duration: 180 }}
     >
-      <div class="flex items-center gap-3">
+      <div class="flex flex-wrap items-center gap-3">
         <span class="text-sm font-semibold text-surface-100">
           {selectedIds.length}
           {selectedIds.length === 1 ? 'feed' : 'feeds'} selected
@@ -1733,13 +1690,29 @@
         >
           Clear
         </button>
+        {#if selectedConfigSuspendedCount > 0}
+          <span class="text-xs text-warning-300">
+            {#if selectedConfigSuspendedFeeds.length === 1}
+              1 feed needs settings recovery ·
+              <a
+                class="font-medium underline underline-offset-2 hover:text-warning-200"
+                href="/feeds/{selectedConfigSuspendedFeeds[0].id}?settings=1"
+              >
+                Open settings
+              </a>
+            {:else}
+              {selectedConfigSuspendedCount} feeds need settings recovery before retrying
+            {/if}
+          </span>
+        {/if}
       </div>
       <div class="flex flex-wrap items-center gap-2">
         <button
           type="button"
           class="btn preset-filled-primary-500 px-3 py-1.5 text-xs"
           onclick={(event) => void runBatchAction('retry', event.currentTarget)}
-          disabled={batchPending || selectedActiveCount === 0}
+          disabled={batchPending ||
+            selectedActiveCount + selectedRetryableSuspendedCount === 0}
         >
           Retry
         </button>
@@ -1757,7 +1730,7 @@
           class="btn preset-tonal px-3 py-1.5 text-xs"
           onclick={(event) =>
             void runBatchAction('disable', event.currentTarget)}
-          disabled={batchPending || selectedActiveCount === 0}
+          disabled={batchPending || selectedPausableCount === 0}
         >
           Pause
         </button>

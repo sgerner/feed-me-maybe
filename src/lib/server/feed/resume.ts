@@ -94,6 +94,7 @@ type ResumeArticleCandidateRow = {
   fetched_at: number;
   fetch_full_text: number;
   css_selector: string | null;
+  remove_selector: string | null;
   use_proxy: number;
   auth_username: string | null;
   auth_password: string | null;
@@ -373,6 +374,7 @@ export function reconcileResumedFeeds(
                a.fetched_at,
                COALESCE(f.fetch_full_text, 0) AS fetch_full_text,
                f.css_selector,
+               f.remove_selector,
                COALESCE(f.use_proxy, 0) AS use_proxy,
                f.auth_username,
                f.auth_password,
@@ -490,6 +492,7 @@ export function reconcileResumedFeeds(
       ) {
         const crawlSettings = normalizeCrawlSettings({
           cssSelector: row.css_selector,
+          removeSelector: row.remove_selector,
           useProxy: row.use_proxy,
           authUsername: row.auth_username,
           authPassword: row.auth_password,
@@ -499,13 +502,20 @@ export function reconcileResumedFeeds(
         const olderThanJobRetention =
           row.fetched_at < now - JOB_HISTORY_RETENTION_MS;
         const shouldCrawl = isArticleBodyOrigin(row.body_origin)
-          ? shouldCrawlArticleBody(row.body_origin, crawlSettings.cssSelector)
+          ? shouldCrawlArticleBody(
+              row.body_origin,
+              crawlSettings.cssSelector,
+              crawlSettings.removeSelector,
+            )
           : !olderThanJobRetention
             ? true
             : (() => {
                 const contentLen = stripHtml(row.content || '').length;
                 const summaryLen = stripHtml(row.summary || '').length;
                 return (
+                  Boolean(
+                    crawlSettings.cssSelector || crawlSettings.removeSelector,
+                  ) ||
                   contentLen <= summaryLen ||
                   contentLen < MIN_CRAWLED_PLAIN_TEXT_CHARS
                 );
@@ -520,11 +530,13 @@ export function reconcileResumedFeeds(
               articleId: row.id,
               feedId: row.feed_id,
               cssSelector: crawlSettings.cssSelector,
+              removeSelector: crawlSettings.removeSelector,
               useProxy: crawlSettings.useProxy,
               ...(crawlSettings.authFingerprint
                 ? { authFingerprint: crawlSettings.authFingerprint }
                 : {}),
-              ...(crawlSettings.cssSelector && row.body_origin === 'full'
+              ...((crawlSettings.cssSelector || crawlSettings.removeSelector) &&
+              row.body_origin === 'full'
                 ? { force: true }
                 : {}),
             } satisfies ArticleCrawlJobPayload),

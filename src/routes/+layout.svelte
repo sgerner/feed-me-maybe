@@ -1562,6 +1562,50 @@
     ['/', '/inbox', '/search', '/saved'].includes(item.href),
   );
   const isArticleView = $derived(isActiveArticleReaderPage(page));
+  const activeReaderMode = $derived.by<
+    'app' | 'iframe' | 'proxy' | 'archive' | null
+  >(() => {
+    if (!isArticleView) return null;
+    const urlMode = page.url.searchParams.get('mode');
+    if (
+      urlMode === 'app' ||
+      urlMode === 'iframe' ||
+      urlMode === 'proxy' ||
+      urlMode === 'archive'
+    ) {
+      return urlMode;
+    }
+    const effective = page.data.effectiveMode;
+    if (
+      effective === 'app' ||
+      effective === 'iframe' ||
+      effective === 'proxy' ||
+      effective === 'archive'
+    ) {
+      return effective;
+    }
+    const feedMode = (
+      page.data.article as { feed_open_mode?: unknown } | undefined
+    )?.feed_open_mode;
+    if (
+      feedMode === 'app' ||
+      feedMode === 'iframe' ||
+      feedMode === 'proxy' ||
+      feedMode === 'archive'
+    ) {
+      return feedMode;
+    }
+    const globalMode = page.data.globalSettings?.articleOpenMode;
+    if (
+      globalMode === 'app' ||
+      globalMode === 'iframe' ||
+      globalMode === 'proxy' ||
+      globalMode === 'archive'
+    ) {
+      return globalMode;
+    }
+    return 'app';
+  });
 
   const basePinnedSearches = $derived(
     isFallbackLayout &&
@@ -3182,7 +3226,11 @@
       savedSearches={shellSavedSearches}
       currentUrl={page.url}
     />
-    <KeyboardShortcuts bind:open={showShortcuts} reader={isArticleView} />
+    <KeyboardShortcuts
+      bind:open={showShortcuts}
+      reader={isArticleView}
+      readerMode={activeReaderMode}
+    />
   </div>
 {:else}
   <main id="main-content" tabindex="-1" class="relative z-10 min-h-dvh">

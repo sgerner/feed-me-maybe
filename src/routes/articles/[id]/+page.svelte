@@ -318,6 +318,8 @@
   let fullTextConfirmed = $state(
     untrack(() => article.body_origin === 'crawled'),
   );
+  let archiveSnapshotConfirmed = $state(false);
+  let fetchedArchiveUrl = $state<string | null>(null);
   let showSummaryInstead = $state(false);
   let heroImageBroken = $state(false);
   let outlineHeadings = $state<ReaderHeading[]>([]);
@@ -380,6 +382,7 @@
   const EMBEDDED_FRAME_LOAD_TIMEOUT_MS = 4000;
   const READER_MODE_SWITCHES = [
     { mode: 'app', label: 'Reader' },
+    { mode: 'iframe', label: 'Iframe' },
     { mode: 'proxy', label: 'Proxy' },
     { mode: 'archive', label: 'Archive' },
   ] as const;
@@ -466,10 +469,24 @@
   );
   const articleContent = $derived(fetchedContent ?? article.content);
   const heroImageUrl = $derived(crawledImageUrl ?? article.image_url ?? null);
+  const effectiveArchiveUrl = $derived(
+    fetchedArchiveUrl ?? article.archive_url ?? undefined,
+  );
   const hasLoadedFullText = $derived(
     Boolean(fetchedContent) ||
       fullTextConfirmed ||
       article.body_origin === 'crawled',
+  );
+  const hasLoadedArchiveSnapshot = $derived(
+    archiveSnapshotConfirmed ||
+      (!pageData.archiveFailed &&
+        (Boolean(article.archive_url) ||
+          pageData.effectiveMode === 'archive' ||
+          (pageData.effectiveMode === undefined &&
+            pageData.archiveFailed === false))),
+  );
+  const hasLoadedCurrentModeText = $derived(
+    mode === 'archive' ? hasLoadedArchiveSnapshot : hasLoadedFullText,
   );
 
   const canToggleSummaryAndFullText = $derived.by(() => {
@@ -477,7 +494,7 @@
     const summaryText = stripHtmlToText(article.summary);
     return (
       Boolean(bodyText && summaryText && bodyText !== summaryText) &&
-      (hasLoadedFullText || bodyText.length > summaryText.length)
+      (hasLoadedCurrentModeText || bodyText.length > summaryText.length)
     );
   });
 
@@ -539,7 +556,9 @@
   const speechToggleTitle = $derived(
     isSpeaking ? 'Pause reading aloud (p)' : 'Resume reading aloud (p)',
   );
-  const fetchFullTextInactive = $derived(fetchingContent || hasLoadedFullText);
+  const fetchFullTextInactive = $derived(
+    fetchingContent || hasLoadedCurrentModeText,
+  );
 
   type TtsButtonRefSlot =
     'ttsToggle' | 'readAloud' | 'moreListen' | 'moreSpeechToggle' | 'moreStop';
@@ -682,11 +701,7 @@
     main.scrollLeft = 0;
     const rawHash = typeof window !== 'undefined' ? window.location.hash : '';
     const fragmentFromHash = rawHash
-      ? extractSameDocumentFragment(
-          rawHash,
-          article.url,
-          article.archive_url ?? undefined,
-        )
+      ? extractSameDocumentFragment(rawHash, article.url, effectiveArchiveUrl)
       : null;
     const scrolledToHash = Boolean(
       fragmentFromHash &&
@@ -1002,6 +1017,8 @@
       fetchingContent = false;
       fetchContentError = '';
       fullTextConfirmed = article.body_origin === 'crawled';
+      archiveSnapshotConfirmed = false;
+      fetchedArchiveUrl = null;
       showSummaryInstead = false;
       heroImageBroken = false;
       cachedHeadingElements = [];
@@ -1064,7 +1081,7 @@
       ? renderContent(
           activeBodyContent,
           primaryExternalHref,
-          article.archive_url ?? undefined,
+          effectiveArchiveUrl,
         )
       : '',
   );
@@ -1093,7 +1110,7 @@
   );
   const sourceHref = $derived(
     mode === 'archive'
-      ? article.archive_url ||
+      ? effectiveArchiveUrl ||
           `https://archive.is/${encodeURIComponent(primaryExternalHref)}`
       : primaryExternalHref,
   );
@@ -2664,7 +2681,7 @@
     const fragment = extractSameDocumentFragment(
       window.location.hash,
       article.url,
-      article.archive_url ?? undefined,
+      effectiveArchiveUrl,
     );
     if (fragment) {
       scrollToReaderAnchor(fragment, { behavior: 'auto', recordReturn: false });
@@ -2989,7 +3006,7 @@
       const fragment = extractSameDocumentFragment(
         rawHref,
         article.url,
-        article.archive_url ?? undefined,
+        effectiveArchiveUrl,
       );
       if (fragment === null) return;
 
@@ -3319,10 +3336,13 @@
       if (!isEmbeddedMode) {
         void loadFullText({
           force:
-            hasLoadedFullText ||
-            crawlStatus === 'failed' ||
-            Boolean(fetchContentError) ||
-            Boolean(article.feed_css_selector?.trim()),
+            mode === 'archive'
+              ? hasLoadedArchiveSnapshot ||
+                Boolean(article.feed_css_selector?.trim())
+              : hasLoadedFullText ||
+                crawlStatus === 'failed' ||
+                Boolean(fetchContentError) ||
+                Boolean(article.feed_css_selector?.trim()),
         });
       }
       return true;
@@ -3970,10 +3990,18 @@
 
   async function loadFullText(options: { force?: boolean } = {}) {
     if (fetchingContent) return;
+    const requestMode = mode === 'archive' ? 'archive' : 'app';
+    const alreadyLoaded =
+      requestMode === 'archive' ? hasLoadedArchiveSnapshot : hasLoadedFullText;
     const force = options.force === true;
-    if (!force && hasLoadedFullText) {
+    if (!force && alreadyLoaded) {
       showSummaryInstead = false;
-      addToast('Full article text is already loaded', 'info');
+      addToast(
+        requestMode === 'archive'
+          ? 'Archived snapshot is already loaded'
+          : 'Full article text is already loaded',
+        'info',
+      );
       return;
     }
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
@@ -3992,15 +4020,23 @@
     loadFullTextController = controller;
     fetchingContent = true;
     fetchContentError = '';
+    const requestPayload: Record<string, unknown> = {};
+    if (requestMode === 'archive') {
+      requestPayload.mode = 'archive';
+    }
+    if (force) {
+      requestPayload.force = true;
+    }
+    const hasRequestBody = Object.keys(requestPayload).length > 0;
     try {
       const response = await fetchWithCsrf(
         `/api/articles/${encodeURIComponent(requestedId)}/content`,
         {
           method: 'POST',
-          ...(force
+          ...(hasRequestBody
             ? {
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ force: true }),
+                body: JSON.stringify(requestPayload),
               }
             : {}),
           signal: controller.signal,
@@ -4010,6 +4046,7 @@
         content?: string;
         ai_summary?: string | null;
         imageUrl?: string;
+        archiveUrl?: string;
         error?: string;
         alreadyFullText?: boolean;
       };
@@ -4020,10 +4057,16 @@
           (result.alreadyFullText ||
             result.error?.includes('more text than is already available'))
         ) {
-          fullTextConfirmed = true;
-          crawlStatus = 'idle';
-          fetchContentError = '';
-          addToast('Full article text is already loaded', 'info');
+          if (requestMode === 'archive') {
+            archiveSnapshotConfirmed = true;
+            fetchContentError = '';
+            addToast('Archived snapshot is already loaded', 'info');
+          } else {
+            fullTextConfirmed = true;
+            crawlStatus = 'idle';
+            fetchContentError = '';
+            addToast('Full article text is already loaded', 'info');
+          }
         } else {
           throw new Error(result.error);
         }
@@ -4035,6 +4078,12 @@
         if (result.imageUrl && !article.image_url) {
           crawledImageUrl = result.imageUrl;
           heroImageBroken = false;
+        }
+        if (requestMode === 'archive') {
+          archiveSnapshotConfirmed = true;
+          if (result.archiveUrl) {
+            fetchedArchiveUrl = result.archiveUrl;
+          }
         }
         fullTextConfirmed = true;
         crawlStatus = 'idle';
@@ -4247,82 +4296,90 @@
     : 'mx-auto max-w-4xl'}
 >
   {#if isEmbeddedMode}
-    {#if mode === 'iframe' && !iframeNoticeDismissed}
-      <div
-        class="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 bg-surface-950/95 px-2 py-1 text-xs text-surface-200"
-        role="region"
-        aria-label="Blocked frame recovery"
-      >
-        <span class="text-surface-300">Blocked?</span>
-        <div class="flex flex-wrap items-center gap-1">
-          {#each READER_MODE_SWITCHES as option (option.mode)}
-            <a
-              href={readerModeHref(option.mode)}
-              data-sveltekit-replacestate
-              aria-label={`${option.label} mode`}
-              title={`Switch to ${option.label} mode`}
-              class="action-btn min-h-11 rounded-full px-2.5 no-underline"
-            >
-              {option.label}
-            </a>
-          {/each}
-          <button
-            type="button"
-            class="action-btn min-h-11 min-w-11 rounded-full !p-0"
-            onclick={() => (iframeNoticeDismissed = true)}
-            aria-label="Dismiss frame notice"
-            title="Dismiss notice"
-          >
-            <svg
-              xmlns="http://www.w3.org/2000/svg"
-              width="14"
-              height="14"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2"
-              aria-hidden="true"
-            >
-              <path d="M18 6 6 18" />
-              <path d="m6 6 12 12" />
-            </svg>
-          </button>
-        </div>
-      </div>
-    {/if}
-    <div class="relative min-h-0 flex-1 w-full overflow-hidden" in:fade>
-      {#if iframeLoading}
+    <div class="flex min-h-0 flex-1 flex-col">
+      {#if !iframeNoticeDismissed}
         <div
-          class="absolute inset-0 z-10 flex flex-col items-center justify-center gap-4 bg-surface-950/50 p-4 backdrop-blur-sm"
-          role="status"
-          aria-live="polite"
+          class="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 bg-surface-950/95 px-2 py-1 text-xs text-surface-200"
+          role="region"
+          aria-label="Blocked frame recovery"
         >
-          <div
-            class="h-8 w-8 animate-spin rounded-full border-4 border-primary-500 border-t-transparent"
-          ></div>
-          <p class="text-sm font-medium text-surface-200">
-            {mode === 'proxy' ? 'Fetching via Proxy...' : 'Loading Article...'}
-          </p>
-          <button
-            type="button"
-            class="action-btn min-h-11 rounded-full px-4"
-            onclick={dismissIframeLoading}
-          >
-            Dismiss
-          </button>
+          <span class="text-surface-300">Blocked?</span>
+          <div class="flex flex-wrap items-center gap-1">
+            {#each READER_MODE_SWITCHES as option (option.mode)}
+              {@const isCurrentMode = mode === option.mode}
+              <a
+                href={readerModeHref(option.mode)}
+                data-sveltekit-replacestate
+                aria-current={isCurrentMode ? 'page' : undefined}
+                aria-label={`${option.label} mode`}
+                title={`Switch to ${option.label} mode`}
+                class="action-btn min-h-11 rounded-full px-2.5 no-underline {isCurrentMode
+                  ? '!text-primary-300 !bg-primary-500/12 !border-primary-400/40'
+                  : ''}"
+              >
+                {option.label}
+              </a>
+            {/each}
+            <button
+              type="button"
+              class="action-btn min-h-11 min-w-11 rounded-full !p-0"
+              onclick={() => (iframeNoticeDismissed = true)}
+              aria-label="Dismiss frame notice"
+              title="Dismiss notice"
+            >
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                width="14"
+                height="14"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                aria-hidden="true"
+              >
+                <path d="M18 6 6 18" />
+                <path d="m6 6 12 12" />
+              </svg>
+            </button>
+          </div>
         </div>
       {/if}
-      {#key iframeUrl}
-        <iframe
-          bind:this={iframeEl}
-          src={iframeUrl}
-          title={article.title}
-          class="h-full w-full border-none"
-          sandbox="allow-same-origin allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads"
-          referrerpolicy="no-referrer"
-          onload={dismissIframeLoading}
-        ></iframe>
-      {/key}
+      <div class="relative min-h-0 flex-1 w-full overflow-hidden" in:fade>
+        {#if iframeLoading}
+          <div
+            class="absolute inset-0 z-10 flex flex-col items-center justify-center gap-4 bg-surface-950/50 p-4 backdrop-blur-sm"
+            role="status"
+            aria-live="polite"
+          >
+            <div
+              class="h-8 w-8 animate-spin rounded-full border-4 border-primary-500 border-t-transparent"
+            ></div>
+            <p class="text-sm font-medium text-surface-200">
+              {mode === 'proxy'
+                ? 'Fetching via Proxy...'
+                : 'Loading Article...'}
+            </p>
+            <button
+              type="button"
+              class="action-btn min-h-11 rounded-full px-4"
+              onclick={dismissIframeLoading}
+            >
+              Dismiss
+            </button>
+          </div>
+        {/if}
+        {#key iframeUrl}
+          <iframe
+            bind:this={iframeEl}
+            src={iframeUrl}
+            title={article.title}
+            class="h-full w-full border-none"
+            sandbox="allow-same-origin allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads"
+            referrerpolicy="no-referrer"
+            onload={dismissIframeLoading}
+          ></iframe>
+        {/key}
+      </div>
     </div>
   {:else}
     <article
@@ -4360,26 +4417,36 @@
             runGuardedButtonClick(event, fetchFullTextInactive, () => {
               void loadFullText({
                 force:
-                  crawlStatus === 'failed' ||
-                  Boolean(fetchContentError) ||
-                  hasFeedSelectors,
+                  mode === 'archive'
+                    ? hasFeedSelectors
+                    : crawlStatus === 'failed' ||
+                      Boolean(fetchContentError) ||
+                      hasFeedSelectors,
               });
             })}
           onkeydown={(event) => {
             guardAriaDisabledKeydown(event, fetchFullTextInactive);
           }}
         >
-          {fetchingContent
-            ? hasLoadedFullText
-              ? 'Refreshing full text…'
-              : 'Fetching full text…'
-            : hasLoadedFullText
-              ? 'Full text loaded'
-              : crawlStatus === 'failed' || fetchContentError
-                ? 'Retry full text'
-                : 'Fetch full text'}
+          {mode === 'archive'
+            ? fetchingContent
+              ? hasLoadedArchiveSnapshot
+                ? 'Refreshing archived snapshot…'
+                : 'Fetching archived text…'
+              : hasLoadedArchiveSnapshot
+                ? 'Archived text loaded'
+                : 'Fetch archived text'
+            : fetchingContent
+              ? hasLoadedFullText
+                ? 'Refreshing full text…'
+                : 'Fetching full text…'
+              : hasLoadedFullText
+                ? 'Full text loaded'
+                : crawlStatus === 'failed' || fetchContentError
+                  ? 'Retry full text'
+                  : 'Fetch full text'}
         </button>
-        {#if hasLoadedFullText}
+        {#if hasLoadedCurrentModeText}
           <button
             type="button"
             class="btn preset-outlined-surface-300-700 {fetchingContent
@@ -4392,7 +4459,13 @@
                 void loadFullText({ force: true });
               })}
           >
-            {fetchingContent ? 'Refreshing full text…' : 'Refresh full text'}
+            {mode === 'archive'
+              ? fetchingContent
+                ? 'Refreshing archived snapshot…'
+                : 'Refresh archived snapshot'
+              : fetchingContent
+                ? 'Refreshing full text…'
+                : 'Refresh full text'}
           </button>
         {/if}
         {#if canToggleSummaryAndFullText}
@@ -4432,7 +4505,7 @@
             {fetchContentError}
           </p>
         {/if}
-        {#if mode === 'archive' && pageData.archiveFailed}
+        {#if mode === 'archive' && pageData.archiveFailed && !archiveSnapshotConfirmed}
           <p
             role="status"
             class="w-full rounded-sm border px-3 py-2 text-xs"
@@ -5907,7 +5980,7 @@
           {/if}
 
           <div
-            class="grid w-full grid-cols-3 gap-1"
+            class="grid w-full grid-cols-2 gap-1"
             role="group"
             aria-label="Open mode"
           >
