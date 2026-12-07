@@ -4553,4 +4553,758 @@ describe('parseOpml', () => {
     expect(selectedXml).not.toContain('https://news-active.example/rss');
     expect(selectedXml).not.toContain('v1:');
   });
+
+  it('advances pre-redirect and chained-redirect feed URLs on forward OPML migrations, scopes credentials by target origin, prevents duplicate URL collisions, and protects migrated URLs against retired-URL outlines', async () => {
+    const db = getDb();
+    testDb.reset();
+    const { protectFeedSecret, revealFeedSecret } = await import('./feed-auth');
+    const now = Date.now();
+
+    const oldPw = ['retired', 'origin', 'pw'].join('-');
+    const oldCookie = ['old_sid', 'retired'].join('=');
+    const targetPw = ['target', 'origin', 'pw'].join('-');
+    const targetCookie = ['new_sid', 'active'].join('=');
+    const retiredAttemptPw = ['stale', 'retired', 'pw'].join('-');
+    const retiredAttemptCookie = ['stale_sid', 'ignored'].join('=');
+
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, category, enabled, etag, last_modified_header,
+        auth_username, auth_password, cookie_header,
+        poll_suspended_reason, redirected_from_url, source_metadata,
+        error_count, last_error, last_http_status, last_fetch_status,
+        created_at, updated_at
+      ) VALUES
+        ('mig-cross', 'https://old-origin.example/rss.xml', 'Cross Origin Feed', 'News', 1, '"etag-old"', 'Wed, 01 Jan 2026 00:00:00 GMT',
+         'olduser', ?, ?, 'auth_redirect', NULL, '{"pendingRedirectUrl":"https://new-origin.example/feed.xml"}',
+         2, 'Cross-origin redirect paused', 301, 'error', ?, ?),
+        ('mig-clear-creds', 'https://private-old.example/rss.xml', 'Moved To Public', 'News', 1, '"etag-priv"', 'Wed, 01 Jan 2026 00:00:00 GMT',
+         'privuser', ?, ?, NULL, NULL, '{}',
+         0, NULL, 200, 'success', ?, ?),
+        ('mig-chain', 'https://mid-hop.example/rss.xml', 'Chained Feed', 'Tech', 1, '"etag-mid"', 'Thu, 02 Jan 2026 00:00:00 GMT',
+         '', '', '', NULL, 'https://earliest-hop.example/rss.xml', '{}',
+         0, NULL, 200, 'success', ?, ?),
+        ('mig-collide-a', 'https://collide-a.example/rss.xml', 'Collide A', 'Tech', 1, '"etag-a"', 'Fri, 03 Jan 2026 00:00:00 GMT',
+         '', '', '', NULL, NULL, '{}',
+         0, NULL, 200, 'success', ?, ?),
+        ('mig-collide-b', 'https://collide-b.example/rss.xml', 'Collide B', 'Tech', 1, '"etag-b"', 'Fri, 03 Jan 2026 00:00:00 GMT',
+         '', '', '', NULL, NULL, '{}',
+         0, NULL, 200, 'success', ?, ?)`,
+    ).run(
+      protectFeedSecret(oldPw),
+      protectFeedSecret(oldCookie),
+      now,
+      now,
+      protectFeedSecret(oldPw),
+      protectFeedSecret(oldCookie),
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+    );
+
+    const targetEmbeddedCreds = ['newuser', targetPw].join(':');
+    const forwardOpml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0" xmlns:frss="https://freshrss.org/opml">
+  <body>
+    <outline text="Cross Origin Feed" type="rss" xmlUrl="https://${targetEmbeddedCreds}@new-origin.example/feed.xml" frss:CURLOPT_COOKIE="${targetCookie}" fmmRedirectedFromUrl="https://old-origin.example/rss.xml" fmmEnabled="true" fmmUseProxy="false" fmmFetchFullText="false" fmmCustomTitle="false" />
+    <outline text="Moved To Public" type="rss" xmlUrl="https://public-new.example/feed.xml" fmmRedirectedFromUrl="https://private-old.example/rss.xml" fmmEnabled="true" fmmUseProxy="false" fmmFetchFullText="false" fmmCustomTitle="false" />
+    <outline text="Chained Feed" type="rss" xmlUrl="https://final-hop.example/rss.xml" fmmRedirectedFromUrl="https://mid-hop.example/rss.xml" fmmEnabled="true" fmmUseProxy="false" fmmFetchFullText="false" fmmCustomTitle="false" />
+    <outline text="Collide A Migrated" type="rss" xmlUrl="https://shared-dest.example/rss.xml" fmmRedirectedFromUrl="https://collide-a.example/rss.xml" fmmEnabled="true" fmmUseProxy="false" fmmFetchFullText="false" fmmCustomTitle="false" />
+    <outline text="Collide B Duplicate Target" type="rss" xmlUrl="https://shared-dest.example/rss.xml" fmmRedirectedFromUrl="https://collide-b.example/rss.xml" fmmEnabled="true" fmmUseProxy="false" fmmFetchFullText="false" fmmCustomTitle="false" />
+  </body>
+</opml>`;
+
+    const forwardSummary = importOpml(forwardOpml);
+    expect(forwardSummary.errors).toEqual([]);
+    expect(forwardSummary.added).toBe(0);
+    expect(forwardSummary.updated).toBe(4);
+
+    const crossRow = db
+      .prepare(
+        `SELECT url, redirected_from_url, etag, last_modified_header,
+                auth_username, auth_password, cookie_header,
+                poll_suspended_reason, source_metadata, error_count, last_error
+         FROM feeds WHERE id = 'mig-cross'`,
+      )
+      .get() as {
+      url: string;
+      redirected_from_url: string | null;
+      etag: string | null;
+      last_modified_header: string | null;
+      auth_username: string;
+      auth_password: string;
+      cookie_header: string;
+      poll_suspended_reason: string | null;
+      source_metadata: string;
+      error_count: number;
+      last_error: string | null;
+    };
+    expect(crossRow.url).toBe('https://new-origin.example/feed.xml');
+    expect(crossRow.redirected_from_url).toBe(
+      'https://old-origin.example/rss.xml',
+    );
+    expect(crossRow.etag).toBeNull();
+    expect(crossRow.last_modified_header).toBeNull();
+    expect(crossRow.auth_username).toBe('newuser');
+    expect(revealFeedSecret(crossRow.auth_password)).toBe(targetPw);
+    expect(revealFeedSecret(crossRow.cookie_header)).toBe(targetCookie);
+    expect(crossRow.poll_suspended_reason).toBeNull();
+    expect(crossRow.source_metadata).toBe('{}');
+    expect(crossRow.error_count).toBe(0);
+    expect(crossRow.last_error).toBeNull();
+
+    // Cross-origin forward migration without incoming credentials clears retired old-origin credentials
+    const clearedCredsRow = db
+      .prepare(
+        `SELECT url, redirected_from_url, etag, last_modified_header,
+                auth_username, auth_password, cookie_header
+         FROM feeds WHERE id = 'mig-clear-creds'`,
+      )
+      .get() as {
+      url: string;
+      redirected_from_url: string | null;
+      etag: string | null;
+      last_modified_header: string | null;
+      auth_username: string;
+      auth_password: string;
+      cookie_header: string;
+    };
+    expect(clearedCredsRow).toEqual({
+      url: 'https://public-new.example/feed.xml',
+      redirected_from_url: 'https://private-old.example/rss.xml',
+      etag: null,
+      last_modified_header: null,
+      auth_username: '',
+      auth_password: '',
+      cookie_header: '',
+    });
+
+    // Chained migration preserves earliest redirected_from_url
+    const chainRow = db
+      .prepare(
+        `SELECT url, redirected_from_url, etag, last_modified_header
+         FROM feeds WHERE id = 'mig-chain'`,
+      )
+      .get() as {
+      url: string;
+      redirected_from_url: string | null;
+      etag: string | null;
+      last_modified_header: string | null;
+    };
+    expect(chainRow).toEqual({
+      url: 'https://final-hop.example/rss.xml',
+      redirected_from_url: 'https://earliest-hop.example/rss.xml',
+      etag: null,
+      last_modified_header: null,
+    });
+
+    // Duplicate target URL in same transaction updated collide-a instead of throwing UNIQUE constraint error on collide-b
+    const collideARow = db
+      .prepare("SELECT url, title FROM feeds WHERE id = 'mig-collide-a'")
+      .get() as { url: string; title: string };
+    const collideBRow = db
+      .prepare("SELECT url FROM feeds WHERE id = 'mig-collide-b'")
+      .get() as { url: string };
+    expect(collideARow.url).toBe('https://shared-dest.example/rss.xml');
+    expect(collideARow.title).toBe('Collide B Duplicate Target');
+    expect(collideBRow.url).toBe('https://collide-b.example/rss.xml');
+
+    // Forced feed_fetch jobs were queued for all migrated feeds
+    const queuedFetchFeedIds = (
+      db
+        .prepare(
+          `SELECT json_extract(payload, '$.feedId') AS feed_id,
+                  json_extract(payload, '$.force') AS force
+           FROM jobs
+           WHERE type = 'feed_fetch' AND status = 'queued'`,
+        )
+        .all() as Array<{ feed_id: string; force: number | boolean }>
+    )
+      .filter((row) => Boolean(row.force))
+      .map((row) => row.feed_id);
+    expect(queuedFetchFeedIds).toEqual(
+      expect.arrayContaining([
+        'mig-cross',
+        'mig-clear-creds',
+        'mig-chain',
+        'mig-collide-a',
+      ]),
+    );
+
+    // Legacy outline carrying retired URL (both cross-origin and same-origin) must NOT downgrade feeds.url or overwrite target-origin credentials
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, category, enabled, auth_username, auth_password, cookie_header,
+        redirected_from_url, created_at, updated_at
+      ) VALUES (
+        'mig-same-origin', 'https://same-host.example/v2/feed.xml', 'Same Host Feed', 'News', 1,
+        'v2user', ?, ?, 'https://same-host.example/v1/rss.xml', ?, ?
+      )`,
+    ).run(
+      protectFeedSecret(targetPw),
+      protectFeedSecret(targetCookie),
+      now,
+      now,
+    );
+    const retiredEmbeddedCreds = ['staleuser', retiredAttemptPw].join(':');
+    const legacyRetiredOpml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0" xmlns:frss="https://freshrss.org/opml">
+  <body>
+    <outline text="Legacy Export Name" type="rss" xmlUrl="https://${retiredEmbeddedCreds}@old-origin.example/rss.xml" frss:CURLOPT_COOKIE="${retiredAttemptCookie}" fmmAuthUsername="staleuser" />
+    <outline text="Same Host Legacy" type="rss" xmlUrl="https://${retiredEmbeddedCreds}@same-host.example/v1/rss.xml" frss:CURLOPT_COOKIE="${retiredAttemptCookie}" fmmAuthUsername="staleuser" />
+  </body>
+</opml>`;
+    const legacySummary = importOpml(legacyRetiredOpml);
+    expect(legacySummary.errors).toEqual([]);
+    expect(legacySummary.added).toBe(0);
+
+    const afterSameHostRow = db
+      .prepare(
+        `SELECT url, redirected_from_url, auth_username, auth_password, cookie_header
+         FROM feeds WHERE id = 'mig-same-origin'`,
+      )
+      .get() as {
+      url: string;
+      redirected_from_url: string | null;
+      auth_username: string;
+      auth_password: string;
+      cookie_header: string;
+    };
+    expect(afterSameHostRow.url).toBe('https://same-host.example/v2/feed.xml');
+    expect(afterSameHostRow.redirected_from_url).toBe(
+      'https://same-host.example/v1/rss.xml',
+    );
+    expect(afterSameHostRow.auth_username).toBe('v2user');
+    expect(revealFeedSecret(afterSameHostRow.auth_password)).toBe(targetPw);
+    expect(revealFeedSecret(afterSameHostRow.cookie_header)).toBe(targetCookie);
+
+    const afterLegacyRow = db
+      .prepare(
+        `SELECT url, redirected_from_url, auth_username, auth_password, cookie_header
+         FROM feeds WHERE id = 'mig-cross'`,
+      )
+      .get() as {
+      url: string;
+      redirected_from_url: string | null;
+      auth_username: string;
+      auth_password: string;
+      cookie_header: string;
+    };
+    expect(afterLegacyRow.url).toBe('https://new-origin.example/feed.xml');
+    expect(afterLegacyRow.redirected_from_url).toBe(
+      'https://old-origin.example/rss.xml',
+    );
+    expect(afterLegacyRow.auth_username).toBe('newuser');
+    expect(revealFeedSecret(afterLegacyRow.auth_password)).toBe(targetPw);
+    expect(revealFeedSecret(afterLegacyRow.cookie_header)).toBe(targetCookie);
+  });
+
+  it('clears error_limit, gone_410, auth_redirect, and duplicate_redirect on healthy full native OPML outlines and resumes pollFeeds polling while keeping third-party outlines non-destructive', async () => {
+    const db = getDb();
+    testDb.reset();
+    const now = Date.now();
+
+    const suspendedReasons = [
+      'error_limit',
+      'gone_410',
+      'auth_redirect',
+      'duplicate_redirect',
+    ] as const;
+
+    const insertFeed = db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, category, enabled, use_proxy, fetch_full_text, custom_title,
+        poll_suspended_reason, error_count, last_error, last_http_status, last_fetch_status,
+        created_at, updated_at
+      ) VALUES (?, ?, ?, 'Tech', ?, 0, 0, 0, ?, 3, 'Auto-suspended error', 503, 'error', ?, ?)`,
+    );
+    for (const reason of suspendedReasons) {
+      insertFeed.run(
+        `susp-${reason}`,
+        `https://susp-${reason}.example/rss.xml`,
+        `Feed ${reason}`,
+        1,
+        reason,
+        now,
+        now,
+      );
+    }
+    insertFeed.run(
+      'susp-disabled',
+      'https://susp-disabled.example/rss.xml',
+      'Feed disabled',
+      0,
+      'gone_410',
+      now,
+      now,
+    );
+
+    // 1. Third-party OPML without fmm* attributes leaves poll_suspended_reason unchanged on enabled=1 feeds
+    const thirdPartyOpml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline text="Tech">
+      ${suspendedReasons
+        .map(
+          (reason) =>
+            `<outline text="Feed ${reason}" type="rss" xmlUrl="https://susp-${reason}.example/rss.xml" />`,
+        )
+        .join('\n      ')}
+    </outline>
+  </body>
+</opml>`;
+    const thirdPartySummary = importOpml(thirdPartyOpml);
+    expect(thirdPartySummary).toEqual({
+      imported: 0,
+      added: 0,
+      updated: 0,
+      unchanged: 4,
+      errors: [],
+      updatedFeeds: [],
+    });
+    for (const reason of suspendedReasons) {
+      expect(
+        db
+          .prepare('SELECT poll_suspended_reason FROM feeds WHERE id = ?')
+          .pluck()
+          .get(`susp-${reason}`),
+      ).toBe(reason);
+    }
+
+    // Transitioning enabled 0 -> 1 clears suspension even without fmmSuspendedReason
+    const reEnableSummary = importOpml(`<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline text="Feed disabled" type="rss" xmlUrl="https://susp-disabled.example/rss.xml" category="Tech" fmmEnabled="true" />
+  </body>
+</opml>`);
+    expect(reEnableSummary.updated).toBe(1);
+    expect(
+      db
+        .prepare(
+          "SELECT poll_suspended_reason FROM feeds WHERE id = 'susp-disabled'",
+        )
+        .pluck()
+        .get(),
+    ).toBeNull();
+
+    db.prepare('DELETE FROM jobs').run();
+    db.prepare("DELETE FROM feeds WHERE id = 'susp-disabled'").run();
+
+    // 2. Healthy full native FMM outlines omitting fmmSuspendedReason clear all 4 exportable auto-suspensions
+    const healthyNativeOpml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline text="Tech">
+      ${suspendedReasons
+        .map(
+          (reason) =>
+            `<outline text="Feed ${reason}" type="rss" xmlUrl="https://susp-${reason}.example/rss.xml" category="Tech" fmmEnabled="true" fmmUseProxy="false" fmmFetchFullText="false" fmmCustomTitle="false" />`,
+        )
+        .join('\n      ')}
+    </outline>
+  </body>
+</opml>`;
+    const nativeSummary = importOpml(healthyNativeOpml);
+    expect(nativeSummary.errors).toEqual([]);
+    expect(nativeSummary.added).toBe(0);
+    expect(nativeSummary.updated).toBe(4);
+    expect(nativeSummary.unchanged).toBe(0);
+
+    for (const reason of suspendedReasons) {
+      const row = db
+        .prepare(
+          `SELECT poll_suspended_reason, error_count, last_error, last_http_status, last_fetch_status
+           FROM feeds WHERE id = ?`,
+        )
+        .get(`susp-${reason}`) as {
+        poll_suspended_reason: string | null;
+        error_count: number;
+        last_error: string | null;
+        last_http_status: number | null;
+        last_fetch_status: string;
+      };
+      expect(row).toEqual({
+        poll_suspended_reason: null,
+        error_count: 0,
+        last_error: null,
+        last_http_status: null,
+        last_fetch_status: 'never',
+      });
+    }
+
+    const forcedJobs = db
+      .prepare(
+        `SELECT json_extract(payload, '$.feedId') AS feed_id,
+                json_extract(payload, '$.force') AS force
+         FROM jobs WHERE type = 'feed_fetch' AND status = 'queued'`,
+      )
+      .all() as Array<{ feed_id: string; force: number | boolean }>;
+    expect(forcedJobs).toHaveLength(4);
+    expect(forcedJobs.every((j) => Boolean(j.force))).toBe(true);
+
+    // 3. Real pollFeeds selects and polls all 4 recovered feeds
+    const ingesterMod = await import('./feed/ingester');
+    const ingestSpy = vi.spyOn(ingesterMod, 'ingestFeed').mockResolvedValue({
+      success: true,
+      notModified: true,
+      articlesFound: 0,
+      articlesNew: 0,
+      aiEligibilityMutated: false,
+      status: 'completed',
+    });
+    try {
+      const actualPoller =
+        await vi.importActual<typeof import('./poller')>('./poller');
+      const cycle = await actualPoller.pollFeeds(now + 60 * 60 * 1000);
+      expect(cycle.checked).toBe(4);
+      expect(ingestSpy).toHaveBeenCalledTimes(4);
+    } finally {
+      ingestSpy.mockRestore();
+    }
+  });
+
+  it('clamps credentials_unreadable, saves non-secret edits without aborting sibling feeds, cancels queued jobs, and retains crawl tombstones during APP_SECRET mismatch so recoverFeedsWithRestoredCredentials recovers crawls', async () => {
+    const db = getDb();
+    testDb.reset();
+    const originalAppSecret = process.env.APP_SECRET;
+    const secretA = 'a'.repeat(40);
+    const secretB = 'b'.repeat(40);
+    const now = Date.now();
+
+    const {
+      CREDENTIALS_UNREADABLE_SUSPENDED_REASON,
+      UNREADABLE_FEED_COOKIE_ERROR,
+      UNREADABLE_FEED_PASSWORD_ERROR,
+      protectFeedSecret,
+    } = await import('./feed-auth');
+    const { recoverFeedsWithRestoredCredentials } =
+      await import('./feed-management');
+
+    try {
+      process.env.APP_SECRET = secretA;
+      const encPw = protectFeedSecret(['alpha', 'secret', 'pw'].join('-'));
+      const encCookie = protectFeedSecret(['sid', 'alpha', 'cookie'].join('='));
+
+      db.prepare(
+        `INSERT INTO feeds (
+          id, url, title, category, enabled, fetch_full_text, css_selector, remove_selector,
+          auth_username, auth_password, cookie_header, user_agent,
+          poll_suspended_reason, error_count, last_error, last_http_status, last_fetch_status,
+          created_at, updated_at
+        ) VALUES
+          ('priv-pw', 'https://priv-pw.example/rss.xml', 'Private Basic Feed', 'OldCat', 0, 1, 'article', '',
+           'reader', ?, '', 'OldAgent/1.0', NULL, 2, 'HTTP 401', 401, 'error', ?, ?),
+          ('priv-cookie', 'https://priv-cookie.example/rss.xml', 'Private Cookie Feed', 'OldCat', 1, 1, 'article', '',
+           '', '', ?, 'OldCookieAgent/1.0', 'credentials_unreadable', 1, ?, NULL, 'error', ?, ?),
+          ('pub-sibling', 'https://pub-sibling.example/rss.xml', 'Public Sibling', 'OldCat', 1, 0, '', '',
+           '', '', '', '', NULL, 0, NULL, 200, 'success', ?, ?)`,
+      ).run(
+        encPw,
+        now,
+        now,
+        encCookie,
+        UNREADABLE_FEED_COOKIE_ERROR,
+        now,
+        now,
+        now,
+        now,
+      );
+
+      // Seed articles: 1 failed crawl tombstone + 1 unauthenticated completed crawl per private feed
+      const insertArticle = db.prepare(
+        `INSERT INTO articles (
+          id, feed_id, url, title, summary, content, body_origin, read, saved, hidden,
+          published_at, fetched_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, 'Stub summary', ?, ?, 0, 0, 0, ?, ?, ?, ?)`,
+      );
+      const crawledProse = `<article><p>${'Authenticated full article body text for recovery testing. '.repeat(10)}</p></article>`;
+      insertArticle.run(
+        'art-pw-failed',
+        'priv-pw',
+        'https://priv-pw.example/1',
+        'PW Failed Crawl',
+        '<p>Stub summary</p>',
+        'summary',
+        now,
+        now,
+        now,
+        now,
+      );
+      insertArticle.run(
+        'art-pw-unauth',
+        'priv-pw',
+        'https://priv-pw.example/2',
+        'PW Unauth Crawl',
+        crawledProse,
+        'crawled',
+        now - 1000,
+        now - 1000,
+        now - 1000,
+        now - 1000,
+      );
+      insertArticle.run(
+        'art-cookie-failed',
+        'priv-cookie',
+        'https://priv-cookie.example/1',
+        'Cookie Failed Crawl',
+        '<p>Stub summary</p>',
+        'summary',
+        now,
+        now,
+        now,
+        now,
+      );
+      insertArticle.run(
+        'art-cookie-unauth',
+        'priv-cookie',
+        'https://priv-cookie.example/2',
+        'Cookie Unauth Crawl',
+        crawledProse,
+        'crawled',
+        now - 1000,
+        now - 1000,
+        now - 1000,
+        now - 1000,
+      );
+
+      const insertJob = db.prepare(
+        `INSERT INTO jobs (
+          id, type, status, payload, result, error_message, attempts, max_attempts, scheduled_at, completed_at, created_at
+        ) VALUES (?, ?, ?, ?, ?, '', 1, 2, ?, ?, ?)`,
+      );
+      // Queued feed_fetch and article_crawl jobs that must be cancelled on mismatched APP_SECRET import
+      insertJob.run(
+        'q-fetch-pw',
+        'feed_fetch',
+        'queued',
+        JSON.stringify({ feedId: 'priv-pw' }),
+        '{}',
+        now,
+        null,
+        now,
+      );
+      insertJob.run(
+        'q-fetch-cookie',
+        'feed_fetch',
+        'queued',
+        JSON.stringify({ feedId: 'priv-cookie' }),
+        '{}',
+        now,
+        null,
+        now,
+      );
+      insertJob.run(
+        'q-crawl-cookie',
+        'article_crawl',
+        'queued',
+        JSON.stringify({
+          articleId: 'art-cookie-unauth',
+          feedId: 'priv-cookie',
+        }),
+        '{}',
+        now,
+        null,
+        now,
+      );
+      // Failed article_crawl tombstones that MUST be retained
+      insertJob.run(
+        'tomb-pw-failed',
+        'article_crawl',
+        'failed',
+        JSON.stringify({
+          articleId: 'art-pw-failed',
+          feedId: 'priv-pw',
+          cssSelector: 'article',
+          removeSelector: '',
+          useProxy: false,
+        }),
+        JSON.stringify({ retryable: true }),
+        now - 5000,
+        now - 5000,
+        now - 5000,
+      );
+      insertJob.run(
+        'tomb-cookie-failed',
+        'article_crawl',
+        'failed',
+        JSON.stringify({
+          articleId: 'art-cookie-failed',
+          feedId: 'priv-cookie',
+          cssSelector: 'article',
+          removeSelector: '',
+          useProxy: false,
+        }),
+        JSON.stringify({ retryable: true }),
+        now - 5000,
+        now - 5000,
+        now - 5000,
+      );
+      // Completed unauthenticated crawls (no authFingerprint)
+      insertJob.run(
+        'done-pw-unauth',
+        'article_crawl',
+        'completed',
+        JSON.stringify({
+          articleId: 'art-pw-unauth',
+          feedId: 'priv-pw',
+          cssSelector: 'main.story',
+          removeSelector: '',
+          useProxy: false,
+        }),
+        JSON.stringify({ status: 'upgraded', upgraded: true }),
+        now - 5000,
+        now - 5000,
+        now - 5000,
+      );
+      insertJob.run(
+        'done-cookie-unauth',
+        'article_crawl',
+        'completed',
+        JSON.stringify({
+          articleId: 'art-cookie-unauth',
+          feedId: 'priv-cookie',
+          cssSelector: 'article',
+          removeSelector: '.paywall-banner',
+          useProxy: false,
+        }),
+        JSON.stringify({ status: 'upgraded', upgraded: true }),
+        now - 5000,
+        now - 5000,
+        now - 5000,
+      );
+
+      // Switch to mismatched APP_SECRET and import OPML re-enabling, clearing suspension, and editing headers/selectors
+      process.env.APP_SECRET = secretB;
+      const mismatchOpml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline text="Private Basic Feed" type="rss" xmlUrl="https://priv-pw.example/rss.xml" category="VIP" fmmEnabled="true" fmmSuspendedReason="" fmmUserAgent="NewAgent/2.0" fmmFetchFullText="true" fmmCssSelector="main.story" fmmUseProxy="false" fmmCustomTitle="false" />
+    <outline text="Private Cookie Feed" type="rss" xmlUrl="https://priv-cookie.example/rss.xml" category="VIP" fmmEnabled="true" fmmSuspendedReason="" fmmUserAgent="NewCookieAgent/2.0" fmmFetchFullText="true" fmmCssSelector="article" fmmRemoveSelector=".paywall-banner" fmmUseProxy="false" fmmCustomTitle="false" />
+    <outline text="Public Sibling" type="rss" xmlUrl="https://pub-sibling.example/rss.xml" category="VIP" fmmEnabled="true" fmmUseProxy="false" fmmFetchFullText="false" fmmCustomTitle="false" />
+  </body>
+</opml>`;
+
+      const mismatchSummary = importOpml(mismatchOpml);
+      expect(mismatchSummary.errors).toEqual([]);
+      expect(mismatchSummary.updated).toBe(3);
+
+      // Non-secret edits saved while credentials_unreadable is clamped
+      const pwRow = db
+        .prepare(
+          `SELECT enabled, category, user_agent, css_selector, poll_suspended_reason,
+                  error_count, last_error, last_http_status, last_fetch_status
+           FROM feeds WHERE id = 'priv-pw'`,
+        )
+        .get() as Record<string, unknown>;
+      expect(pwRow).toEqual({
+        enabled: 1,
+        category: 'VIP',
+        user_agent: 'NewAgent/2.0',
+        css_selector: 'main.story',
+        poll_suspended_reason: CREDENTIALS_UNREADABLE_SUSPENDED_REASON,
+        error_count: 0,
+        last_error: UNREADABLE_FEED_PASSWORD_ERROR,
+        last_http_status: null,
+        last_fetch_status: 'error',
+      });
+
+      const cookieRow = db
+        .prepare(
+          `SELECT enabled, category, user_agent, remove_selector, poll_suspended_reason,
+                  last_error, last_http_status, last_fetch_status
+           FROM feeds WHERE id = 'priv-cookie'`,
+        )
+        .get() as Record<string, unknown>;
+      expect(cookieRow).toEqual({
+        enabled: 1,
+        category: 'VIP',
+        user_agent: 'NewCookieAgent/2.0',
+        remove_selector: '.paywall-banner',
+        poll_suspended_reason: CREDENTIALS_UNREADABLE_SUSPENDED_REASON,
+        last_error: UNREADABLE_FEED_COOKIE_ERROR,
+        last_http_status: null,
+        last_fetch_status: 'error',
+      });
+
+      // Sibling public feed updated without aborting
+      expect(
+        db
+          .prepare("SELECT category FROM feeds WHERE id = 'pub-sibling'")
+          .pluck()
+          .get(),
+      ).toBe('VIP');
+
+      // Queued feed_fetch and article_crawl jobs for unreadable feeds were cancelled, and no new jobs were queued
+      const activePrivateJobs = db
+        .prepare(
+          `SELECT id, type, status FROM jobs
+           WHERE status IN ('queued', 'processing')
+             AND json_extract(payload, '$.feedId') IN ('priv-pw', 'priv-cookie')`,
+        )
+        .all();
+      expect(activePrivateJobs).toEqual([]);
+
+      // Failed article_crawl tombstones are retained
+      const retainedTombstones = db
+        .prepare(
+          `SELECT id, status FROM jobs
+           WHERE id IN ('tomb-pw-failed', 'tomb-cookie-failed')
+           ORDER BY id ASC`,
+        )
+        .all();
+      expect(retainedTombstones).toEqual([
+        { id: 'tomb-cookie-failed', status: 'failed' },
+        { id: 'tomb-pw-failed', status: 'failed' },
+      ]);
+
+      // Restore original APP_SECRET and verify recoverFeedsWithRestoredCredentials clears suspension and re-queues failed + unauthenticated crawls
+      process.env.APP_SECRET = secretA;
+      const recoveredIds = recoverFeedsWithRestoredCredentials({
+        now: now + 60_000,
+      });
+      expect(recoveredIds.sort()).toEqual(['priv-cookie', 'priv-pw']);
+
+      for (const feedId of ['priv-pw', 'priv-cookie']) {
+        const recoveredRow = db
+          .prepare(
+            `SELECT poll_suspended_reason, error_count, last_error, last_http_status
+             FROM feeds WHERE id = ?`,
+          )
+          .get(feedId);
+        expect(recoveredRow).toEqual({
+          poll_suspended_reason: null,
+          error_count: 0,
+          last_error: null,
+          last_http_status: null,
+        });
+      }
+
+      const queuedCrawlsAfterRestore = (
+        db
+          .prepare(
+            `SELECT json_extract(payload, '$.articleId') AS article_id
+             FROM jobs
+             WHERE type = 'article_crawl' AND status = 'queued'`,
+          )
+          .all() as Array<{ article_id: string }>
+      )
+        .map((row) => row.article_id)
+        .sort();
+      expect(queuedCrawlsAfterRestore).toEqual([
+        'art-cookie-failed',
+        'art-cookie-unauth',
+        'art-pw-failed',
+        'art-pw-unauth',
+      ]);
+    } finally {
+      if (originalAppSecret === undefined) delete process.env.APP_SECRET;
+      else process.env.APP_SECRET = originalAppSecret;
+    }
+  });
 });
