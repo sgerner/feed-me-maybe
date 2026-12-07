@@ -166,7 +166,7 @@ export type PublisherArticleResult = {
 };
 
 type FetchPageResult =
-  | { ok: true; url: string; html: string }
+  | { ok: true; url: string; html: string; challengeDetected?: boolean }
   | {
       ok: false;
       error: string;
@@ -175,8 +175,17 @@ type FetchPageResult =
       retryAt?: number;
       ssrfBlocked?: boolean;
       reason?: PublisherFetchFailureReason;
+      challengeDetected?: boolean;
       cause?: unknown;
     };
+
+function hasChallengeResponseHeader(headers: Headers): boolean {
+  const cfMitigated = headers.get('cf-mitigated');
+  if (!cfMitigated) return false;
+  return cfMitigated
+    .split(',')
+    .some((token) => token.trim().toLowerCase() === 'challenge');
+}
 
 function getErrorCode(value: unknown): string {
   if (!value || typeof value !== 'object') return '';
@@ -378,7 +387,27 @@ async function fetchPage(
         allowedContentTypes: ['text/html', 'application/xhtml+xml'],
       },
     );
+    const challengeDetected = hasChallengeResponseHeader(response.headers);
     if (!response.ok) {
+      if (challengeDetected) {
+        const error = 'Publisher returned a bot challenge page';
+        recordPublisherFailure({
+          error,
+          retryable: false,
+          permanent: true,
+          reason: 'challenge',
+          httpStatus: response.status,
+        });
+        await response.body?.cancel();
+        return {
+          ok: false,
+          error,
+          httpStatus: response.status,
+          retryable: false,
+          reason: 'challenge',
+          challengeDetected: true,
+        };
+      }
       const retryable = isRetryableHttpStatus(response.status);
       const retryAt = retryable
         ? parseRetryAfterHeader(response.headers.get('retry-after'))
@@ -403,7 +432,12 @@ async function fetchPage(
       };
     }
     const html = await readResponseText(response, MAX_HTML_RESPONSE_BYTES);
-    return { ok: true, url: finalUrl, html };
+    return {
+      ok: true,
+      url: finalUrl,
+      html,
+      ...(challengeDetected ? { challengeDetected: true } : {}),
+    };
   } catch (err: unknown) {
     const classified = classifyPublisherFetchException(err);
     recordPublisherFailure(classified);
@@ -520,6 +554,205 @@ export function hasRootHtmlBackgroundColor(
     : false;
 }
 
+const MAX_CHALLENGE_VISIBLE_TEXT_LENGTH = 1500;
+const MAX_GARBAGE_TEXT_LENGTH = 600;
+
+const STRUCTURAL_CHALLENGE_MARKERS = [
+  'cf-browser-verification',
+  'cf-challenge-running',
+  'cf-im-under-attack',
+  '__cf_chl_jschl_tk__',
+  'cdn-cgi/challenge-platform',
+  'challenge-form',
+] as const;
+
+const HIGH_CONFIDENCE_CHALLENGE_TITLE_PREFIXES = [
+  'just a moment',
+  'attention required',
+  'one more step',
+  'checking your browser',
+  'ddos-guard',
+] as const;
+
+const SECONDARY_CHALLENGE_TITLE_PREFIXES = [
+  'security check',
+  'access denied',
+  'please wait',
+] as const;
+
+const CHALLENGE_PROSE_INDICATORS = [
+  'checking your browser',
+  'enable javascript and cookies to continue',
+  'verify you are a human',
+  'please complete the security check',
+  'checking if the site connection is secure',
+  'ddos protection by cloudflare',
+  'why do i have to complete a captcha',
+  'performing security verification',
+] as const;
+
+const CHALLENGE_TITLE_BODY_CUES = [
+  'just a moment',
+  'security check',
+  'verify',
+  'captcha',
+  'robot',
+  'javascript',
+  'cookies',
+  'cloudflare',
+  'browser',
+  'human',
+  'challenge',
+  'ray id',
+  'please wait',
+] as const;
+
+const CHALLENGE_STUB_EXACT_TEXTS = [
+  'just a moment',
+  'just a moment...',
+  'attention required',
+] as const;
+
+const HIDDEN_ELEMENT_TAG_NAMES = ['script', 'style', 'noscript'] as const;
+
+function stripHiddenHtmlElements(html: string, lowerHtml: string): string {
+  let cursor = 0;
+  let searchFrom = 0;
+  let parts: string[] | null = null;
+
+  while (searchFrom < lowerHtml.length) {
+    const openIndex = lowerHtml.indexOf('<', searchFrom);
+    if (openIndex === -1) break;
+
+    let matchedTag: (typeof HIDDEN_ELEMENT_TAG_NAMES)[number] | null = null;
+    for (const tagName of HIDDEN_ELEMENT_TAG_NAMES) {
+      const afterName = openIndex + 1 + tagName.length;
+      if (
+        lowerHtml.startsWith(tagName, openIndex + 1) &&
+        isHtmlOpenTagDelimiter(lowerHtml[afterName])
+      ) {
+        matchedTag = tagName;
+        break;
+      }
+    }
+
+    if (!matchedTag) {
+      searchFrom = openIndex + 1;
+      continue;
+    }
+
+    parts ??= [];
+    if (openIndex > cursor) {
+      parts.push(html.slice(cursor, openIndex));
+    }
+
+    const openTagEnd = findTagEnd(
+      lowerHtml,
+      openIndex + 1 + matchedTag.length,
+      {
+        recoverUnclosedQuotes: true,
+      },
+    );
+    if (openTagEnd === -1) {
+      cursor = html.length;
+      break;
+    }
+
+    const closeTag = findNextCloseTag(lowerHtml, matchedTag, openTagEnd + 1);
+    if (!closeTag) {
+      cursor = html.length;
+      break;
+    }
+
+    cursor = closeTag.end;
+    searchFrom = closeTag.end;
+  }
+
+  if (!parts) return html;
+  if (cursor < html.length) {
+    parts.push(html.slice(cursor));
+  }
+  return parts.join(' ');
+}
+
+function matchesChallengeTitlePrefix(
+  normalizedTitle: string,
+  prefixes: readonly string[],
+): boolean {
+  if (!normalizedTitle) return false;
+  for (const prefix of prefixes) {
+    if (normalizedTitle === prefix || normalizedTitle.startsWith(prefix)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasShortChallengeProse(normalizedText: string): boolean {
+  for (const stub of CHALLENGE_STUB_EXACT_TEXTS) {
+    if (normalizedText === stub) {
+      return true;
+    }
+  }
+
+  for (const indicator of CHALLENGE_PROSE_INDICATORS) {
+    if (normalizedText.includes(indicator)) {
+      return true;
+    }
+  }
+
+  if (
+    normalizedText.includes('one more step') &&
+    (normalizedText.includes('security check') ||
+      normalizedText.includes('captcha') ||
+      normalizedText.includes('human'))
+  ) {
+    return true;
+  }
+
+  if (
+    normalizedText.includes('attention required') &&
+    (normalizedText.includes('cloudflare') ||
+      normalizedText.includes('security check') ||
+      normalizedText.includes('captcha'))
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+function normalizeShortText(text: string, maxLength: number): string | null {
+  let result = '';
+  let inWhitespace = true;
+
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    const isSpace =
+      code === 0x20 ||
+      code === 0x09 ||
+      code === 0x0a ||
+      code === 0x0d ||
+      code === 0x0c;
+    if (isSpace) {
+      if (!inWhitespace) {
+        inWhitespace = true;
+      }
+      continue;
+    }
+    if (inWhitespace && result.length > 0) {
+      result += ' ';
+      if (result.length >= maxLength) return null;
+    }
+    inWhitespace = false;
+    result +=
+      code >= 0x41 && code <= 0x5a ? String.fromCharCode(code | 0x20) : text[i];
+    if (result.length >= maxLength) return null;
+  }
+
+  return result;
+}
+
 export function isCloudflareChallenge(html: string): boolean {
   // Actual archive snapshots have <html style="background-color:#EEEEEE">
   // Challenge pages have plain <html> with challenge text
@@ -527,34 +760,68 @@ export function isCloudflareChallenge(html: string): boolean {
     return false;
   }
 
-  const lower = html.toLowerCase();
-  const challengeIndicators = [
-    'one more step',
-    'security check',
-    'please complete',
-    'cf-browser-verification',
-    'challenge-form',
-    'turnstile',
-    'checking your browser',
-    'cf-challenge-running',
-    'cf-im-under-attack',
-    '__cf_chl_jschl_tk__',
-    'cdn-cgi/challenge-platform',
-    'cf-turnstile',
-    'just a moment',
-    'attention required',
-    'enable javascript and cookies to continue',
-    'ddos protection',
-    'ray id',
-    'cloudflare',
-    'verify you are a human',
-    "i'm not a robot",
-    'recaptcha',
-  ];
+  const withoutComments = stripHtmlComments(html);
+  const lowerWithoutComments = toAsciiLowerCase(withoutComments);
 
-  for (const indicator of challengeIndicators) {
-    if (lower.includes(indicator)) {
+  const titleRange = findFirstClosedTagInnerRange(
+    lowerWithoutComments,
+    'title',
+  );
+  const normalizedTitle =
+    titleRange && titleRange.end > titleRange.start
+      ? decodeHtmlEntities(
+          stripTags(withoutComments.slice(titleRange.start, titleRange.end)),
+        )
+          .replace(/\s+/g, ' ')
+          .trim()
+          .toLowerCase()
+      : '';
+
+  const hasHighConfidenceTitle = matchesChallengeTitlePrefix(
+    normalizedTitle,
+    HIGH_CONFIDENCE_CHALLENGE_TITLE_PREFIXES,
+  );
+  const hasSecondaryChallengeTitle = matchesChallengeTitlePrefix(
+    normalizedTitle,
+    SECONDARY_CHALLENGE_TITLE_PREFIXES,
+  );
+  const hasChallengeTitle =
+    hasHighConfidenceTitle || hasSecondaryChallengeTitle;
+
+  const visibleHtml = stripHiddenHtmlElements(
+    withoutComments,
+    lowerWithoutComments,
+  );
+  const visibleText = decodeHtmlEntities(stripTags(visibleHtml))
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+  const isShortPage = visibleText.length <= MAX_CHALLENGE_VISIBLE_TEXT_LENGTH;
+
+  if (isShortPage || hasChallengeTitle) {
+    for (const marker of STRUCTURAL_CHALLENGE_MARKERS) {
+      if (lowerWithoutComments.includes(marker)) {
+        return true;
+      }
+    }
+  }
+
+  if (!isShortPage) {
+    return false;
+  }
+
+  if (hasShortChallengeProse(visibleText)) {
+    return true;
+  }
+
+  if (hasChallengeTitle) {
+    if (hasHighConfidenceTitle && visibleText.length === 0) {
       return true;
+    }
+    for (const cue of CHALLENGE_TITLE_BODY_CUES) {
+      if (visibleText.includes(cue)) {
+        return true;
+      }
     }
   }
 
@@ -562,14 +829,27 @@ export function isCloudflareChallenge(html: string): boolean {
 }
 
 const JINA_WARNING_PREFIX = 'warning:';
+const JINA_TITLE_PREFIX = 'title:';
+const JINA_MARKDOWN_CONTENT_PREFIX = 'markdown content:';
 const JINA_WARNING_ERROR_PHRASE_RE = /^target url returned error\b/i;
 const JINA_WARNING_ERROR_TOKEN_RE =
   /\b(?:401|403|404|429|5\d\d|captcha|cloudflare|challenge|blocked|access denied|forbidden)\b/i;
+const JINA_ERROR_TITLE_PREFIXES = [
+  'just a moment',
+  'attention required',
+  'access denied',
+  'security check',
+  'one more step',
+  'checking your browser',
+  '403 forbidden',
+  '404 not found',
+] as const;
 
 export function isJinaErrorPayload(text: string): boolean {
-  if (isCloudflareChallenge(text)) return true;
-
   let lineStart = 0;
+  let seenTitle = false;
+  let markdownBodyStart = -1;
+
   while (lineStart < text.length) {
     const newlineIndex = text.indexOf('\n', lineStart);
     let lineEnd = newlineIndex === -1 ? text.length : newlineIndex;
@@ -577,27 +857,66 @@ export function isJinaErrorPayload(text: string): boolean {
       lineEnd -= 1;
     }
 
-    if (
-      lineEnd - lineStart >= JINA_WARNING_PREFIX.length &&
-      (text.charCodeAt(lineStart) | 0x20) === 0x77 &&
-      text
-        .slice(lineStart, lineStart + JINA_WARNING_PREFIX.length)
-        .toLowerCase() === JINA_WARNING_PREFIX
-    ) {
-      const warningBody = text
-        .slice(lineStart + JINA_WARNING_PREFIX.length, lineEnd)
-        .trimStart();
+    const lineLength = lineEnd - lineStart;
+    if (lineLength > 0) {
+      const firstCharLower = text.charCodeAt(lineStart) | 0x20;
+
       if (
-        warningBody.length > 0 &&
-        (JINA_WARNING_ERROR_PHRASE_RE.test(warningBody) ||
-          JINA_WARNING_ERROR_TOKEN_RE.test(warningBody))
+        lineLength >= JINA_WARNING_PREFIX.length &&
+        firstCharLower === 0x77 &&
+        text
+          .slice(lineStart, lineStart + JINA_WARNING_PREFIX.length)
+          .toLowerCase() === JINA_WARNING_PREFIX
       ) {
-        return true;
+        const warningBody = text
+          .slice(lineStart + JINA_WARNING_PREFIX.length, lineEnd)
+          .trimStart();
+        if (
+          warningBody.length > 0 &&
+          (JINA_WARNING_ERROR_PHRASE_RE.test(warningBody) ||
+            JINA_WARNING_ERROR_TOKEN_RE.test(warningBody))
+        ) {
+          return true;
+        }
+      } else if (
+        markdownBodyStart === -1 &&
+        !seenTitle &&
+        lineLength >= JINA_TITLE_PREFIX.length &&
+        firstCharLower === 0x74 &&
+        text
+          .slice(lineStart, lineStart + JINA_TITLE_PREFIX.length)
+          .toLowerCase() === JINA_TITLE_PREFIX
+      ) {
+        seenTitle = true;
+        const titleBody = text
+          .slice(lineStart + JINA_TITLE_PREFIX.length, lineEnd)
+          .trim()
+          .toLowerCase();
+        if (matchesChallengeTitlePrefix(titleBody, JINA_ERROR_TITLE_PREFIXES)) {
+          return true;
+        }
+      } else if (
+        markdownBodyStart === -1 &&
+        lineLength >= JINA_MARKDOWN_CONTENT_PREFIX.length &&
+        firstCharLower === 0x6d &&
+        text
+          .slice(lineStart, lineStart + JINA_MARKDOWN_CONTENT_PREFIX.length)
+          .toLowerCase() === JINA_MARKDOWN_CONTENT_PREFIX
+      ) {
+        markdownBodyStart =
+          newlineIndex === -1 ? text.length : newlineIndex + 1;
       }
     }
 
     if (newlineIndex === -1) break;
     lineStart = newlineIndex + 1;
+  }
+
+  const bodySource =
+    markdownBodyStart !== -1 ? text.slice(markdownBodyStart) : text;
+  const shortBody = normalizeShortText(bodySource, MAX_GARBAGE_TEXT_LENGTH);
+  if (shortBody !== null && shortBody.length > 0) {
+    return hasShortChallengeProse(shortBody);
   }
 
   return false;
@@ -2008,7 +2327,6 @@ function evaluateCssSelectorOnDocument(
     if (
       !content.trim() ||
       plainTextLength(content) < MIN_CSS_SELECTOR_TEXT_LENGTH ||
-      isCloudflareChallenge(content) ||
       isGarbageContent(content)
     ) {
       return { selectorMatches: matchCount, content: null };
@@ -2213,7 +2531,6 @@ export function previewHtmlWithSelectors(
   if (
     !readability ||
     !readability.content.trim() ||
-    isCloudflareChallenge(readability.content) ||
     isGarbageContent(readability.content)
   ) {
     return null;
@@ -2259,7 +2576,9 @@ export async function previewPublisherArticle(
     undefined,
     headerOptions,
   );
-  if (!page.ok || isCloudflareChallenge(page.html)) return null;
+  if (!page.ok || page.challengeDetected || isCloudflareChallenge(page.html)) {
+    return null;
+  }
   const preview = previewHtmlWithSelectors(page.html, page.url, {
     cssSelector: options.cssSelector,
     removeSelector: options.removeSelector,
@@ -2303,7 +2622,10 @@ export async function fetchPublisherArticle(
       permanent: !page.retryable,
       ...(page.reason ? { reason: page.reason } : {}),
       ...(page.httpStatus !== undefined
-        ? { reason: 'http_error' as const, httpStatus: page.httpStatus }
+        ? {
+            reason: page.reason ?? ('http_error' as const),
+            httpStatus: page.httpStatus,
+          }
         : {}),
       ...(page.retryAt !== undefined ? { retryAt: page.retryAt } : {}),
       ...(page.ssrfBlocked
@@ -2325,7 +2647,7 @@ export async function fetchPublisherArticle(
     }
     return null;
   }
-  if (isCloudflareChallenge(page.html)) {
+  if (page.challengeDetected || isCloudflareChallenge(page.html)) {
     recordPublisherFailure({
       error: 'Publisher returned a bot challenge page',
       retryable: false,
@@ -2396,15 +2718,6 @@ export async function fetchPublisherArticle(
     });
     return null;
   }
-  if (isCloudflareChallenge(readabilityParsed.content)) {
-    recordPublisherFailure({
-      error: 'Publisher returned a bot challenge page',
-      retryable: false,
-      permanent: true,
-      reason: 'challenge',
-    });
-    return null;
-  }
   if (isGarbageContent(readabilityParsed.content)) {
     recordPublisherFailure({
       error: 'Failed to extract full text from publisher',
@@ -2455,9 +2768,19 @@ function extractWithFallbackFromLower(
 }
 
 export function isGarbageContent(content: string): boolean {
-  if (isCloudflareChallenge(content)) return true;
-  const text = stripTags(content).replace(/\s+/g, ' ').trim().toLowerCase();
+  const withoutComments = stripHtmlComments(content);
+  const visibleHtml = stripHiddenHtmlElements(
+    withoutComments,
+    toAsciiLowerCase(withoutComments),
+  );
+  const text = decodeHtmlEntities(stripTags(visibleHtml))
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
   if (!text) return true;
+  if (text.length >= MAX_GARBAGE_TEXT_LENGTH) return false;
+  if (hasShortChallengeProse(text)) return true;
+
   const garbageIndicators = [
     'google search',
     'google webcache',
@@ -2475,8 +2798,8 @@ export function isGarbageContent(content: string): boolean {
   for (const indicator of garbageIndicators) {
     if (
       text === indicator ||
-      (text.length < 600 &&
-        (text.startsWith(indicator + ' ') || text.includes(indicator)))
+      text.startsWith(indicator + ' ') ||
+      text.includes(indicator)
     ) {
       return true;
     }
@@ -2605,6 +2928,14 @@ async function tryArchiveMirror(
     deadline,
   );
   if (!searchPage.ok || callbacks.cancelSignal.aborted) {
+    if (!searchPage.ok && searchPage.challengeDetected) {
+      callbacks.onChallenge();
+    }
+    return null;
+  }
+
+  if (searchPage.challengeDetected) {
+    callbacks.onChallenge();
     return null;
   }
 
@@ -2676,7 +3007,24 @@ async function tryArchiveMirror(
           snapshotController.signal.aborted ||
           callbacks.cancelSignal.aborted
         ) {
+          if (!snapshotPage.ok && snapshotPage.challengeDetected) {
+            if (!reportedChallenge) {
+              reportedChallenge = true;
+              callbacks.onChallenge();
+            }
+            snapshotController.abort();
+            return;
+          }
           continue;
+        }
+
+        if (snapshotPage.challengeDetected) {
+          if (!reportedChallenge) {
+            reportedChallenge = true;
+            callbacks.onChallenge();
+          }
+          snapshotController.abort();
+          return;
         }
 
         if (isArchiveSnapshotPage(snapshotPage.html)) {

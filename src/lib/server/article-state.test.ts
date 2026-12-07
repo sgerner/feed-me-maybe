@@ -3544,7 +3544,7 @@ describe('article state foundation', () => {
     const {
       applyPreferenceModelToArticle,
       hasExplicitHide,
-      updatePreferenceMemoryFromInteraction,
+      updatePreferenceMemoryFromInteractions,
     } = await import('./preferences');
     const { recordInteraction } = await import('./interactions');
     const { POST: postInteraction } =
@@ -3599,9 +3599,12 @@ describe('article state foundation', () => {
       seedNow,
       seedNow,
     );
-    for (let i = 0; i < 4; i += 1) {
-      updatePreferenceMemoryFromInteraction('auto-hide-train', 'thumbs_down');
-    }
+    updatePreferenceMemoryFromInteractions(
+      Array.from({ length: 4 }, () => ({
+        articleId: 'auto-hide-train',
+        type: 'thumbs_down' as const,
+      })),
+    );
 
     // 1. Offline replays succeed (HTTP 200) after applyPreferenceModelToArticle auto-hide
     const autoQueuedAt = Date.now() - 10_000;

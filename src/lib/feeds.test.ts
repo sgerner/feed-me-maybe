@@ -34,7 +34,6 @@ import {
   importOpmlUrl,
   importOpmlUrlWithToasts,
   importOpmlWithToasts,
-  isDormantFeed,
   isErroredFeed,
   openOpmlImportPicker,
   reconcileOpmlOfflineCache,
@@ -1602,24 +1601,19 @@ describe('unified feed sync, URL, dialog, and health helpers', () => {
       }),
     ).toBe('dormant');
     expect(
-      isDormantFeed({
-        enabled: 1,
-        health_status: 'dormant',
-      }),
-    ).toBe(true);
-    expect(
-      isDormantFeed({
+      resolveFeedDisplayStatus({
         enabled: 0,
         health_status: 'dormant',
       }),
-    ).toBe(false);
+    ).toBe('paused');
     expect(
-      isDormantFeed({
+      resolveFeedDisplayStatus({
         enabled: 1,
         poll_suspended_reason: 'gone_410',
-        health_status: 'dormant',
+        is_dormant: true,
+        last_fetch_status: 'success',
       }),
-    ).toBe(false);
+    ).toBe('healthy');
 
     expect(
       sanitizeExternalHttpUrl('https://alice:hunter2@publisher.example/blog'),

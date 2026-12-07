@@ -1,9 +1,15 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
+import {
+  MAX_MANUAL_CRAWL_RETRY_BATCH,
+  MAX_MANUAL_JEV_RETRY_BATCH,
+} from '#lib/server/feed/job-queue.ts';
 import { POST as aiConfigPost } from './ai/config/+server';
 import { POST as aiTestPost } from './ai/test/+server';
 import { POST as articleStatePost } from './article-state/+server';
 import { POST as feedsPost } from './feeds/+server';
+import { POST as crawlRetryPost } from './feeds/crawl-retry/+server';
+import { POST as jevRetryPost } from './feeds/jev-retry/+server';
 import { POST as feedsPreviewPost } from './feeds/preview/+server';
 import { POST as opmlImportPost } from './opml/import/+server';
 import { POST as redditCommentsPost } from './reddit/comments/+server';
@@ -83,6 +89,91 @@ describe('API routes with JSON object bodies', () => {
       expect(response.status).toBe(401);
     });
   });
+
+  describe.each([
+    [
+      'POST /api/feeds/crawl-retry',
+      crawlRetryPost as Handler,
+      MAX_MANUAL_CRAWL_RETRY_BATCH,
+      true,
+    ],
+    [
+      'POST /api/feeds/jev-retry',
+      jevRetryPost as Handler,
+      MAX_MANUAL_JEV_RETRY_BATCH,
+      false,
+    ],
+  ] as const)(
+    '%s (optional JSON object body)',
+    (_name, handler, defaultLimit, validatesFeedId) => {
+      it.each([
+        ['JSON null', 'null'],
+        ['a JSON array', '[]'],
+        ['a JSON string', '"text"'],
+        ['a JSON number', '123'],
+        ['malformed JSON', 'not json'],
+      ])('answers 400 for %s', async (_label, body) => {
+        const response = await send(handler, 'POST', body);
+
+        expect(response.status).toBe(400);
+        expect(await response.json()).toEqual({
+          error: 'Invalid request body',
+        });
+      });
+
+      it.each([
+        ['zero', { limit: 0 }],
+        ['negative', { limit: -1 }],
+        ['non-integer', { limit: 1.5 }],
+        ['a string', { limit: '5' }],
+      ])('answers 400 when limit is %s', async (_label, payload) => {
+        const response = await send(handler, 'POST', JSON.stringify(payload));
+
+        expect(response.status).toBe(400);
+        expect(await response.json()).toEqual({
+          error: 'limit must be a positive integer',
+        });
+      });
+
+      if (validatesFeedId) {
+        it.each([
+          ['empty', { feedId: '' }],
+          ['whitespace', { feedId: '   ' }],
+          ['non-string', { feedId: 123 }],
+        ])('answers 400 when feedId is %s', async (_label, payload) => {
+          const response = await send(handler, 'POST', JSON.stringify(payload));
+
+          expect(response.status).toBe(400);
+          expect(await response.json()).toEqual({
+            error: 'feedId must be a non-empty string',
+          });
+        });
+      }
+
+      it('checks the session before reading the body', async () => {
+        const response = await send(handler, 'POST', 'null', { sessionId: '' });
+
+        expect(response.status).toBe(401);
+        expect(await response.json()).toEqual({ error: 'Unauthorized' });
+      });
+
+      it.each([
+        ['an empty body', ''],
+        ['a whitespace body', '   '],
+      ])('answers 200 with default limit for %s', async (_label, body) => {
+        const response = await send(handler, 'POST', body);
+
+        expect(response.status).toBe(200);
+        expect(await response.json()).toEqual({
+          success: true,
+          retried: 0,
+          queued: 0,
+          queuedCount: 0,
+          limit: defaultLimit,
+        });
+      });
+    },
+  );
 
   describe('POST /api/opml/import', () => {
     it.each([

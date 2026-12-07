@@ -3396,4 +3396,159 @@ describe('Feed Fetcher', () => {
       ['json-full-essay', 'full'],
     ]);
   });
+
+  it('migrates proxied permanent redirects, resolves relative links and rel=self against finalUrl, and classifies typed proxy errors as permanent', async () => {
+    const proxyBaseUrl = 'https://proxy.example.workers.dev';
+    const atomFeed = `<?xml version="1.0" encoding="utf-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Migrated Feed</title>
+        <link href="canonical.xml" rel="self" type="application/atom+xml" />
+        <link href="/" rel="alternate" type="text/html" />
+        <entry>
+          <id>entry-1</id>
+          <title>Relative Entry</title>
+          <link href="posts/hello-world" rel="alternate" />
+          <summary type="html">&lt;p&gt;Read more &lt;img src="images/hero.png" /&gt;&lt;/p&gt;</summary>
+        </entry>
+      </feed>`;
+
+    const proxyHandler = vi.fn(async (input: string | URL) => {
+      const parsed = new URL(String(input));
+      expect(parsed.origin).toBe(proxyBaseUrl);
+      const target = parsed.searchParams.get('url');
+
+      if (target === 'https://old.example/rss.xml') {
+        return new Response(null, {
+          status: 301,
+          headers: {
+            location: 'https://mid.example/feeds/atom.xml',
+            'access-control-allow-origin': '*',
+          },
+        });
+      }
+      if (target === 'https://mid.example/feeds/atom.xml') {
+        return new Response(null, {
+          status: 308,
+          headers: {
+            location: 'https://new.example/blog/atom.xml',
+            'access-control-allow-origin': '*',
+          },
+        });
+      }
+      if (target === 'https://new.example/blog/atom.xml') {
+        return new Response(atomFeed, {
+          status: 200,
+          headers: { 'content-type': 'application/atom+xml; charset=utf-8' },
+        });
+      }
+      if (target === 'https://temp.example/rss.xml') {
+        return new Response(null, {
+          status: 302,
+          headers: { location: 'https://new.example/blog/atom.xml' },
+        });
+      }
+      if (target === 'https://oversized.example/feed.xml') {
+        return new Response('Proxy Error: Response too large', {
+          status: 413,
+          headers: { 'X-Proxy-Error-Code': 'response_too_large' },
+        });
+      }
+      if (target === 'https://badtype.example/feed.xml') {
+        return new Response('Proxy Error: Unsupported content type', {
+          status: 415,
+          headers: { 'X-Proxy-Error-Code': 'unsupported_content_type' },
+        });
+      }
+      if (target === 'https://unsafe-hop.example/feed.xml') {
+        return new Response('Proxy Error: Unsafe redirect target', {
+          status: 403,
+          headers: { 'X-Proxy-Error-Code': 'unsafe_redirect' },
+        });
+      }
+      if (target === 'https://transient.example/feed.xml') {
+        return new Response('Proxy Error: Upstream unreachable', {
+          status: 502,
+        });
+      }
+      return new Response('Not Found', { status: 404 });
+    });
+    vi.stubGlobal('fetch', proxyHandler);
+
+    const { fetchFeed } = await import('./fetcher');
+
+    // 1. Proxied 301 -> 308 permanent redirect migrates subscriptionUrl and resolves
+    // relative item links, images, and channel link against finalUrl
+    const migrated = await fetchFeed('https://old.example/rss.xml', {
+      proxyBaseUrl,
+    });
+    expect(migrated).toMatchObject({
+      success: true,
+      permanentRedirect: true,
+      permanentRedirectUrl: 'https://new.example/blog/atom.xml',
+      subscriptionUrl: 'https://new.example/blog/atom.xml',
+      link: 'https://new.example/',
+    });
+    expect(migrated.items).toHaveLength(1);
+    expect(migrated.items[0]).toMatchObject({
+      url: 'https://new.example/blog/posts/hello-world',
+      imageUrl: 'https://new.example/blog/posts/images/hero.png',
+    });
+
+    // 1b. During discovery, rel="self" resolves against post-redirect finalUrl
+    const discovered = await fetchFeed('https://old.example/rss.xml', {
+      proxyBaseUrl,
+      discover: true,
+    });
+    expect(discovered).toMatchObject({
+      success: true,
+      permanentRedirect: true,
+      subscriptionUrl: 'https://new.example/blog/canonical.xml',
+    });
+
+    // 2. Proxied temporary 302 redirect resolves relative links against finalUrl while keeping permanentRedirect false
+    const temporary = await fetchFeed('https://temp.example/rss.xml', {
+      proxyBaseUrl,
+    });
+    expect(temporary).toMatchObject({
+      success: true,
+      permanentRedirect: false,
+      link: 'https://new.example/',
+    });
+    expect(temporary.items[0]?.url).toBe(
+      'https://new.example/blog/posts/hello-world',
+    );
+
+    // 3. Proxied permanent validation errors map to permanentFailure: true with matching errorCode
+    expect(
+      await fetchFeed('https://oversized.example/feed.xml', { proxyBaseUrl }),
+    ).toMatchObject({
+      success: false,
+      errorCode: 'response_too_large',
+      permanentFailure: true,
+    });
+    expect(
+      await fetchFeed('https://badtype.example/feed.xml', { proxyBaseUrl }),
+    ).toMatchObject({
+      success: false,
+      errorCode: 'unsupported_content_type',
+      permanentFailure: true,
+    });
+    expect(
+      await fetchFeed('https://unsafe-hop.example/feed.xml', { proxyBaseUrl }),
+    ).toMatchObject({
+      success: false,
+      errorCode: 'unsafe_redirect',
+      permanentFailure: true,
+    });
+
+    // 4. Transient proxy 502 without X-Proxy-Error-Code remains retryable (not permanentFailure)
+    const transient = await fetchFeed('https://transient.example/feed.xml', {
+      proxyBaseUrl,
+    });
+    expect(transient).toMatchObject({
+      success: false,
+      httpStatus: 502,
+    });
+    expect(transient.permanentFailure).toBeUndefined();
+  });
 });

@@ -186,13 +186,7 @@ export function hasNonEmptyArticleBody(content: unknown): boolean {
       ? !archiveModule.isGarbageContent(raw)
       : true;
   }
-  return (
-    RICH_MEDIA_BODY_TAG_RE.test(raw) &&
-    ('isCloudflareChallenge' in archiveModule &&
-    typeof archiveModule.isCloudflareChallenge === 'function'
-      ? !archiveModule.isCloudflareChallenge(raw)
-      : true)
-  );
+  return RICH_MEDIA_BODY_TAG_RE.test(raw);
 }
 
 export function hasArticleBodyOriginColumn(db = getDb()): boolean {
@@ -261,23 +255,6 @@ export function isLikelyTruncatedOrPaywalledArticleBody(
   }
 
   return false;
-}
-
-export function hasNonPaywalledFullArticleText(article: {
-  body_origin?: unknown;
-  summary?: unknown;
-  content?: unknown;
-  feed_css_selector?: unknown;
-  feed_remove_selector?: unknown;
-}): boolean {
-  if (!hasStoredFullArticleText(article)) return false;
-  if (shouldExtractArticleFullText({ ...article, saved: false })) {
-    return false;
-  }
-  return !isLikelyTruncatedOrPaywalledArticleBody(
-    article.content,
-    article.summary,
-  );
 }
 
 /**
@@ -515,7 +492,7 @@ export function getArticlePublisherTargetUrl(
   return (row.external_url || '').trim() || row.url;
 }
 
-export function getTableColumnNames(
+function getTableColumnNames(
   db: ReturnType<typeof getDb>,
   tableName: 'feeds' | 'articles',
 ): Set<string> {
@@ -608,10 +585,6 @@ const inFlightPublisherFetches = new Map<
   string,
   Promise<PublisherFetchDiagnosticsOutcome>
 >();
-
-export function getInFlightPublisherFetchCount(): number {
-  return inFlightPublisherFetches.size;
-}
 
 function buildPublisherSingleflightKey(input: {
   articleId?: string | null;
@@ -841,26 +814,6 @@ async function fetchArticlePublisherWithDiagnostics(
 
   inFlightPublisherFetches.set(singleflightKey, flightPromise);
   return await flightPromise;
-}
-
-export async function fetchArticlePublisherContent(
-  row: Pick<
-    ArticleCrawlRow,
-    'url' | 'external_url' | 'feed_use_proxy' | 'feed_css_selector'
-  > & {
-    id?: string | null;
-    feed_id?: string | null;
-    feed_remove_selector?: string | null;
-  },
-): Promise<{
-  title: string;
-  content: string;
-  imageUrl?: string;
-  selectorMatched?: boolean;
-  removedSelectorMatched?: boolean;
-} | null> {
-  const { extracted } = await fetchArticlePublisherWithDiagnostics(row);
-  return extracted?.content?.trim() ? extracted : null;
 }
 
 export async function fetchArticlePublisherOutcome(

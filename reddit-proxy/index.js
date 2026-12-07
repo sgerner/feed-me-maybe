@@ -1,7 +1,6 @@
 const BROWSER_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 const MAX_RESPONSE_BYTES = 10 * 1024 * 1024;
-const MAX_REDIRECTS = 4;
 const ALLOWED_CONTENT_TYPES = [
   'application/atom+xml',
   'application/feed+json',
@@ -197,41 +196,72 @@ function contentTypeIsAllowed(response) {
   return !contentType || ALLOWED_CONTENT_TYPES.includes(contentType);
 }
 
+class ProxyError extends Error {
+  /**
+   * @param {string} message
+   * @param {number} status
+   * @param {string} code
+   * @param {ErrorOptions} [options]
+   */
+  constructor(message, status, code, options) {
+    super(message, options);
+    this.name = 'ProxyError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
 /** @param {string} targetUrl @param {Request} request */
 async function fetchTarget(targetUrl, request) {
-  let currentUrl = targetUrl;
-  const signal = AbortSignal.timeout(15000);
-  for (let redirects = 0; ; redirects += 1) {
-    if (!isSafeTargetUrl(currentUrl)) throw new Error('Unsafe target URL');
-    const response = await fetch(currentUrl, {
-      method: request.method,
-      headers: buildForwardHeaders(request),
-      redirect: 'manual',
-      signal,
-    });
-
-    if ([301, 302, 303, 307, 308].includes(response.status)) {
-      await response.body?.cancel();
-      if (redirects >= MAX_REDIRECTS) throw new Error('Too many redirects');
-      const location = response.headers.get('location');
-      if (!location) throw new Error('Redirect did not include a location');
-      const nextUrl = new URL(location, currentUrl).href;
-      if (!isSafeTargetUrl(nextUrl)) throw new Error('Unsafe redirect target');
-      currentUrl = nextUrl;
-      continue;
-    }
-
-    const contentLength = Number(response.headers.get('content-length'));
-    if (Number.isFinite(contentLength) && contentLength > MAX_RESPONSE_BYTES) {
-      await response.body?.cancel();
-      throw new Error('Response too large');
-    }
-    if (!contentTypeIsAllowed(response)) {
-      await response.body?.cancel();
-      throw new Error('Unsupported content type');
-    }
-    return response;
+  if (!isSafeTargetUrl(targetUrl)) {
+    throw new ProxyError('Unsafe target URL', 403, 'private_network');
   }
+
+  const response = await fetch(targetUrl, {
+    method: request.method,
+    headers: buildForwardHeaders(request),
+    redirect: 'manual',
+    signal: AbortSignal.timeout(15000),
+  });
+
+  if ([301, 302, 303, 307, 308].includes(response.status)) {
+    await response.body?.cancel();
+    const location = response.headers.get('location')?.trim();
+    if (!location) {
+      throw new ProxyError(
+        'Redirect did not include a location',
+        403,
+        'unsafe_redirect',
+      );
+    }
+    let nextUrl;
+    try {
+      nextUrl = new URL(location, targetUrl).href;
+    } catch (err) {
+      throw new ProxyError('Unsafe redirect target', 403, 'unsafe_redirect', {
+        cause: err,
+      });
+    }
+    if (!isSafeTargetUrl(nextUrl)) {
+      throw new ProxyError('Unsafe redirect target', 403, 'unsafe_redirect');
+    }
+    return { response, redirectLocation: nextUrl };
+  }
+
+  const contentLength = Number(response.headers.get('content-length'));
+  if (Number.isFinite(contentLength) && contentLength > MAX_RESPONSE_BYTES) {
+    await response.body?.cancel();
+    throw new ProxyError('Response too large', 413, 'response_too_large');
+  }
+  if (!contentTypeIsAllowed(response)) {
+    await response.body?.cancel();
+    throw new ProxyError(
+      'Unsupported content type',
+      415,
+      'unsupported_content_type',
+    );
+  }
+  return { response, redirectLocation: null };
 }
 
 /** @param {ReadableStream<Uint8Array> | null} body */
@@ -348,8 +378,21 @@ const worker = /** @satisfies {typeof import('./index.d.ts').default} */ ({
     }
 
     try {
-      const response = await fetchTarget(targetUrl, request);
+      const { response, redirectLocation } = await fetchTarget(
+        targetUrl,
+        request,
+      );
       const responseHeaders = buildResponseHeaders(response.headers);
+
+      if (redirectLocation) {
+        responseHeaders.delete('content-length');
+        responseHeaders.set('location', redirectLocation);
+        return new Response(null, {
+          status: response.status,
+          statusText: response.statusText,
+          headers: responseHeaders,
+        });
+      }
 
       return new Response(limitResponseBody(response.body), {
         status: response.status,
@@ -357,9 +400,21 @@ const worker = /** @satisfies {typeof import('./index.d.ts').default} */ ({
         headers: responseHeaders,
       });
     } catch (err) {
+      if (err instanceof ProxyError) {
+        return new Response(`Proxy Error: ${err.message}`, {
+          status: err.status,
+          headers: {
+            ...buildCorsHeaders(),
+            'X-Proxy-Error-Code': err.code,
+          },
+        });
+      }
+      const isTimeout =
+        (err instanceof DOMException || err instanceof Error) &&
+        (err.name === 'TimeoutError' || err.name === 'AbortError');
       const message = err instanceof Error ? err.message : String(err);
       return new Response(`Proxy Error: ${message}`, {
-        status: 500,
+        status: isTimeout ? 504 : 502,
         headers: buildCorsHeaders(),
       });
     }

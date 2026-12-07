@@ -258,6 +258,141 @@ EOF
     fail "captain-definition validation failed"
   fi
 
+  if ! node --input-type=module - "${REPO_ROOT}/${RESOLVED_DOCKERFILE}" <<'EOF'
+import fs from 'node:fs';
+
+const [dockerfilePath] = process.argv.slice(2);
+const die = (msg) => {
+  process.stderr.write(`${msg}\n`);
+  process.exit(1);
+};
+
+const PINNED_NODE_IMAGE_RE =
+  /^node:(\d+\.\d+\.\d+-slim)@(sha256:[0-9a-f]{64})$/;
+const SEMVER_TAG_RE = /^node:\d+\.\d+\.\d+-slim$/;
+const SHA256_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
+
+const rawLines = fs.readFileSync(dockerfilePath, 'utf8').split(/\r?\n/);
+const logicalLines = [];
+let buffer = '';
+let startLine = 0;
+
+for (let i = 0; i < rawLines.length; i += 1) {
+  const line = rawLines[i];
+  const trimmed = line.trim();
+  if (!buffer) {
+    if (trimmed === '' || trimmed.startsWith('#')) {
+      continue;
+    }
+    startLine = i + 1;
+  } else if (trimmed.startsWith('#')) {
+    continue;
+  }
+
+  if (trimmed.endsWith('\\')) {
+    buffer += `${trimmed.slice(0, -1)} `;
+  } else {
+    buffer += trimmed;
+    logicalLines.push({ lineNumber: startLine, text: buffer.trim() });
+    buffer = '';
+  }
+}
+if (buffer.trim()) {
+  logicalLines.push({ lineNumber: startLine, text: buffer.trim() });
+}
+
+const definedStages = new Set();
+const externalRefs = [];
+
+for (const { lineNumber, text } of logicalLines) {
+  if (!/^FROM\s+/i.test(text)) {
+    continue;
+  }
+
+  const tokens = text.split(/\s+/).slice(1);
+  let idx = 0;
+  while (idx < tokens.length && tokens[idx].startsWith('--')) {
+    if (tokens[idx].includes('$')) {
+      die(
+        `Dockerfile:${lineNumber} FROM must not use ARG interpolation: '${text}'`,
+      );
+    }
+    idx += 1;
+  }
+
+  const imageRef = tokens[idx];
+  if (!imageRef) {
+    die(`Dockerfile:${lineNumber} FROM is missing a base image reference`);
+  }
+
+  let stageName = null;
+  if (
+    idx + 2 < tokens.length &&
+    tokens[idx + 1].toLowerCase() === 'as'
+  ) {
+    stageName = tokens[idx + 2];
+  }
+
+  if (definedStages.has(imageRef.toLowerCase())) {
+    if (stageName) {
+      definedStages.add(stageName.toLowerCase());
+    }
+    continue;
+  }
+
+  if (imageRef.includes('$')) {
+    die(
+      `Dockerfile:${lineNumber} FROM must use a literal image reference without ARG interpolation, got '${imageRef}'`,
+    );
+  }
+
+  if (!PINNED_NODE_IMAGE_RE.test(imageRef)) {
+    const atIndex = imageRef.indexOf('@');
+    if (atIndex === -1) {
+      die(
+        `Dockerfile:${lineNumber} FROM must pin a 64-character @sha256: digest, got '${imageRef}'`,
+      );
+    }
+    const tagPart = imageRef.slice(0, atIndex);
+    const digestPart = imageRef.slice(atIndex + 1);
+    if (!SHA256_DIGEST_RE.test(digestPart)) {
+      die(
+        `Dockerfile:${lineNumber} FROM must pin a 64-character @sha256: digest, got '${imageRef}'`,
+      );
+    }
+    if (!SEMVER_TAG_RE.test(tagPart)) {
+      die(
+        `Dockerfile:${lineNumber} FROM must pin an exact node:<major>.<minor>.<patch>-slim tag, got '${imageRef}'`,
+      );
+    }
+    die(
+      `Dockerfile:${lineNumber} FROM must match node:<major>.<minor>.<patch>-slim@sha256:<64-hex>, got '${imageRef}'`,
+    );
+  }
+
+  externalRefs.push({ lineNumber, imageRef, stageName });
+  if (stageName) {
+    definedStages.add(stageName.toLowerCase());
+  }
+}
+
+if (externalRefs.length === 0) {
+  die('Dockerfile must declare at least one external FROM base image');
+}
+
+const expectedRef = externalRefs[0].imageRef;
+for (const entry of externalRefs.slice(1)) {
+  if (entry.imageRef !== expectedRef) {
+    die(
+      `Dockerfile:${entry.lineNumber} FROM base image '${entry.imageRef}' does not match stage 1 base image '${expectedRef}'`,
+    );
+  }
+}
+EOF
+  then
+    fail "Dockerfile base-image pin validation failed"
+  fi
+
   if env -u APP_PASSWORD docker compose -f "$compose_file" --env-file /dev/null config >/dev/null 2>"$TMP_DIR/compose_unset_pw.err"; then
     fail "Expected docker-compose.yml to fail when APP_PASSWORD is unset"
   fi

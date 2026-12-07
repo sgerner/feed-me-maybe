@@ -28,6 +28,26 @@ type SafeFetchErrorCode =
   | 'response_too_large'
   | 'unsupported_content_type';
 
+const PROXY_ERROR_MESSAGES = {
+  private_network: 'Private network URLs are not allowed',
+  unsafe_redirect: 'Unsafe redirect target',
+  response_too_large: 'Remote response is too large',
+  unsupported_content_type: 'Remote response has an unsupported content type',
+  too_many_redirects: 'Too many redirects',
+} as const satisfies Partial<Record<SafeFetchErrorCode, string>>;
+
+type ProxySafeFetchErrorCode = keyof typeof PROXY_ERROR_MESSAGES;
+
+function parseProxyErrorCode(
+  value: string | null,
+): ProxySafeFetchErrorCode | null {
+  if (!value) return null;
+  const normalized = value.trim().toLowerCase();
+  return Object.hasOwn(PROXY_ERROR_MESSAGES, normalized)
+    ? (normalized as ProxySafeFetchErrorCode)
+    : null;
+}
+
 export class SafeFetchError extends Error {
   readonly code: SafeFetchErrorCode;
   readonly finalUrl?: string;
@@ -649,6 +669,19 @@ export async function fetchSafe(
       permanentRedirect: redirectCount > 0 && allPermanentRedirects,
       ...(permanentRedirectUrl ? { permanentRedirectUrl } : {}),
     };
+    if (proxyUrl && !response.ok) {
+      const proxyErrorCode = parseProxyErrorCode(
+        response.headers.get('x-proxy-error-code'),
+      );
+      if (proxyErrorCode) {
+        await response.body?.cancel();
+        throw new SafeFetchError(
+          PROXY_ERROR_MESSAGES[proxyErrorCode],
+          proxyErrorCode,
+          redirectDetails,
+        );
+      }
+    }
     if (
       response.ok &&
       options.allowedContentTypes &&

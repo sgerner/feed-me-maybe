@@ -58,19 +58,11 @@ export type ResolvedFeedOutboundHeaders = {
   hasSensitiveAuthHeaders: boolean;
 };
 
-export type PublisherArticleAuthOptions = {
+type PublisherArticleAuthOptions = {
   feedOrigin?: string;
   authorization?: string;
   cookie?: string;
   userAgent?: string;
-};
-
-export type ResolvedFeedPublisherArticleAuth = {
-  options?: PublisherArticleAuthOptions;
-  hasSensitiveHeaders: boolean;
-  hasStoredCredentials: boolean;
-  unreadableError?: string;
-  secrets: string[];
 };
 
 function buildFeedAuthFingerprint(value: string): string {
@@ -101,11 +93,6 @@ export function protectFeedSecret(secret: string | undefined | null): string {
 
 export function revealFeedSecret(stored: string | undefined | null): string {
   return revealSecretEnvelope(stored, '');
-}
-
-export function isFeedSecretUnreadable(stored: unknown): boolean {
-  if (typeof stored !== 'string' || !stored) return false;
-  return revealFeedSecret(stored).length === 0;
 }
 
 export function inspectStoredFeedSecrets(
@@ -403,92 +390,6 @@ export function isSameHttpOrigin(
   const referenceOrigin = getHttpOrigin(referenceUrl);
   if (!candidateOrigin || !referenceOrigin) return false;
   return candidateOrigin === referenceOrigin;
-}
-
-export function resolveFeedPublisherArticleAuth(
-  feedRow: FeedStoredAuthRow,
-  targetUrl: string,
-  options: {
-    trimUsername?: boolean;
-    blockAuthRedirect?: boolean;
-    strictSecretRead?: boolean;
-  } = {},
-): ResolvedFeedPublisherArticleAuth {
-  const hasStoredCredentials = hasStoredSensitiveFeedCredentials(feedRow);
-  const inspected = inspectStoredFeedSecrets(feedRow);
-  if (inspected.unreadableError) {
-    if (options.strictSecretRead) {
-      throw new Error(inspected.unreadableError);
-    }
-    return {
-      hasSensitiveHeaders: true,
-      hasStoredCredentials: true,
-      unreadableError: inspected.unreadableError,
-      secrets: [],
-    };
-  }
-
-  const authUsername = options.trimUsername
-    ? feedRow.auth_username?.trim() || ''
-    : (feedRow.auth_username ?? '');
-  const resolved = resolvePlainFeedOutboundHeaders({
-    authUsername,
-    authPassword: inspected.authPassword,
-    cookieHeader: inspected.cookieHeader,
-    userAgent: feedRow.user_agent,
-  });
-  const secrets = [
-    inspected.authPassword,
-    inspected.cookieHeader.trim(),
-  ].filter(Boolean);
-
-  const feedOrigin = getHttpOrigin(feedRow.url);
-  const sameOrigin = Boolean(
-    feedOrigin && isSameHttpOrigin(targetUrl, feedOrigin),
-  );
-  const allowCredentials =
-    sameOrigin &&
-    (!options.blockAuthRedirect ||
-      feedRow.poll_suspended_reason !== 'auth_redirect');
-  const sameOriginStoredCredentials = sameOrigin && hasStoredCredentials;
-
-  const authorization = allowCredentials ? resolved.authorization : undefined;
-  const cookie = allowCredentials ? resolved.cookie : undefined;
-  const userAgent = resolved.userAgent;
-  const hasSensitiveHeaders = Boolean(
-    authorization || cookie || sameOriginStoredCredentials,
-  );
-
-  if (!authorization && !cookie && !userAgent) {
-    return {
-      hasSensitiveHeaders,
-      hasStoredCredentials,
-      secrets,
-    };
-  }
-
-  return {
-    options: {
-      ...(feedOrigin ? { feedOrigin } : {}),
-      ...(authorization ? { authorization } : {}),
-      ...(cookie ? { cookie } : {}),
-      ...(userAgent ? { userAgent } : {}),
-    },
-    hasSensitiveHeaders,
-    hasStoredCredentials,
-    secrets,
-  };
-}
-
-export function buildPublisherArticleRequestOptions(
-  feedRow: FeedStoredAuthRow,
-  targetUrl: string,
-): PublisherArticleAuthOptions | undefined {
-  return resolveFeedPublisherArticleAuth(feedRow, targetUrl, {
-    trimUsername: false,
-    blockAuthRedirect: true,
-    strictSecretRead: true,
-  }).options;
 }
 
 export type DraftFeedPublisherAuthInput = {

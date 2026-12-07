@@ -38,7 +38,7 @@ function prefersReducedNetworkActivity() {
   return connection?.saveData === true;
 }
 
-export type UpdatedOpmlFeed = {
+type UpdatedOpmlFeed = {
   id: string;
   enabled: boolean;
   title: string | null;
@@ -113,7 +113,7 @@ function parseUpdatedFeeds(raw: unknown): UpdatedOpmlFeed[] {
   return parsed;
 }
 
-export function formatOpmlImportSummary(result: OpmlImportResult): {
+function formatOpmlImportSummary(result: OpmlImportResult): {
   message: string;
   tone: 'success' | 'warning' | 'error' | 'info';
 } {
@@ -735,28 +735,6 @@ export function resolveFeedDisplayStatus(feed: {
       if (feed.last_fetch_status === 'success') return 'healthy';
       return 'never';
   }
-}
-
-export function isDormantFeed(feed: {
-  enabled?: boolean | number | null;
-  poll_suspended_reason?: string | null;
-  health_status?: string | null;
-  health_stale?: boolean | null;
-  is_dormant?: boolean | null;
-  error_count?: number | null;
-  last_fetch_status?: string | null;
-}): boolean {
-  if (!feed.enabled || feed.poll_suspended_reason?.trim()) return false;
-  return resolveFeedDisplayStatus(feed) === 'dormant';
-}
-
-export function formatFeedSuspensionLabel(
-  reason: string | null | undefined,
-): string {
-  if (reason === 'gone_410') return 'Retired (410)';
-  if (reason === 'auth_redirect') return 'Reauth needed';
-  if (reason === 'credentials_unreadable') return 'Credentials unreadable';
-  return 'Auto-paused';
 }
 
 export function isErroredFeed(feed: {

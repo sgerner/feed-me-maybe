@@ -6909,7 +6909,8 @@ describe('feed job queue', () => {
         now: tBExpired + 500,
       });
       expect(wokenSame.id).toBe(sameFeedJob.id);
-      void runDueJobs({ now: tBExpired + 500, maxJobs: 2 });
+      const sameFeedRun2 = runDueJobs({ now: tBExpired + 500, maxJobs: 2 });
+      activeRunsToDrain.push(sameFeedRun2);
       await same2Entered;
       expect(getJob(sameFeedJob.id)).toMatchObject({
         status: 'processing',
@@ -6934,6 +6935,7 @@ describe('feed job queue', () => {
 
       releaseSame2();
       await sameFeedRun;
+      await sameFeedRun2;
       expect(getJob(sameFeedJob.id)).toMatchObject({
         status: 'completed',
         attempts: 2,
@@ -7044,7 +7046,8 @@ describe('feed job queue', () => {
         });
 
         const tAiAttempt2 = tAiExpired + 60_000;
-        void runDueJobs({ now: tAiAttempt2, maxJobs: 2 });
+        const aiRun2Promise = runDueJobs({ now: tAiAttempt2, maxJobs: 2 });
+        activeRunsToDrain.push(aiRun2Promise);
         await ai2Entered;
         expect(getJob(sameAiJob.id)).toMatchObject({
           status: 'processing',
@@ -7065,8 +7068,11 @@ describe('feed job queue', () => {
         );
 
         releaseAi2();
-        const aiRun = await aiRunPromise;
-        expect(aiRun).toMatchObject({ processed: 2, completed: 1, failed: 0 });
+        const aiRun1 = await aiRunPromise;
+        const aiRun2 = await aiRun2Promise;
+        expect(aiRun1.processed + aiRun2.processed).toBe(2);
+        expect(aiRun1.completed + aiRun2.completed).toBe(1);
+        expect(aiRun1.failed + aiRun2.failed).toBe(0);
         expect(getJob(sameAiJob.id)).toMatchObject({
           status: 'completed',
           attempts: 2,
@@ -7399,7 +7405,8 @@ describe('feed job queue', () => {
         scheduledAt: tEResume,
       });
 
-      void runDueJobs({ now: tEResume, maxJobs: 2 });
+      const pauseWorker2 = runDueJobs({ now: tEResume, maxJobs: 2 });
+      activeRunsToDrain.push(pauseWorker2);
       await pause2Entered;
       expect(getJob(pauseLeaseJob.id)).toMatchObject({
         status: 'processing',
@@ -7424,6 +7431,7 @@ describe('feed job queue', () => {
 
       releasePause2();
       await pauseWorker;
+      await pauseWorker2;
       expect(getJob(pauseLeaseJob.id)).toMatchObject({
         status: 'completed',
         attempts: 1,
@@ -9089,9 +9097,9 @@ describe('feed job queue', () => {
           ).get(),
         ).toEqual({ body_origin: 'crawled' });
 
-        releaseHungAi();
         await vi.advanceTimersByTimeAsync(0);
         await leaseRun;
+        releaseHungAi();
       } finally {
         vi.useRealTimers();
       }
@@ -12197,6 +12205,719 @@ describe('feed job queue', () => {
       db.function('strip_html', { deterministic: true }, (html: unknown) =>
         typeof html === 'string' ? stripHtml(html) : '',
       );
+    }
+  });
+
+  it('enforces failed and processing Retry-After floors and floor invalidation in enqueueFeedFetchBatch with indexed query plans', async () => {
+    const { enqueueFeedFetchBatch } = await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+    const prefix = 'batch-retry-floor-';
+
+    const insFeed = db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+       VALUES (?, ?, ?, 1, ?, ?)`,
+    );
+    const insJob = db.prepare(
+      `INSERT INTO jobs (
+         id, type, status, payload, result, error_message, attempts, max_attempts, scheduled_at, completed_at, created_at
+       ) VALUES (?, 'feed_fetch', ?, ?, ?, ?, ?, 3, ?, ?, ?)`,
+    );
+
+    const feedIds = [
+      `${prefix}fresh-failed`,
+      `${prefix}fresh-ignored`,
+      `${prefix}fresh-clean`,
+      `${prefix}queued-forced`,
+      `${prefix}queued-unforced`,
+      `${prefix}processing-followup`,
+      `${prefix}processing-expired`,
+      `${prefix}supersede`,
+    ];
+    for (const id of feedIds) {
+      insFeed.run(id, `https://${id}.example/rss`, id, now, now);
+    }
+
+    const failedFloorFresh = now + 180_000;
+    const failedFloorQueuedForced = now + 240_000;
+    const queuedExistingFloor = now + 120_000;
+    const failedFloorQueuedUnforced = now + 300_000;
+    const failedFloorProc = now + 200_000;
+    const processingFloor = now + 360_000;
+    const failedFloorSupersede = now + 420_000;
+
+    // 1. Fresh insert with unexpired failed retryAt (plus lower failed retryAt)
+    insJob.run(
+      `${prefix}job-failed-fresh-lo`,
+      'failed',
+      JSON.stringify({ feedId: `${prefix}fresh-failed` }),
+      JSON.stringify({ retryAt: now + 60_000 }),
+      'HTTP 429',
+      1,
+      now - 20_000,
+      now - 10_000,
+      now - 30_000,
+    );
+    insJob.run(
+      `${prefix}job-failed-fresh-hi`,
+      'failed',
+      JSON.stringify({ feedId: `${prefix}fresh-failed` }),
+      JSON.stringify({ retryAt: failedFloorFresh }),
+      'HTTP 429',
+      1,
+      now - 10_000,
+      now - 5_000,
+      now - 20_000,
+    );
+
+    // 2. Fresh insert with failed rows that MUST be ignored (permanent, superseded, expired)
+    insJob.run(
+      `${prefix}job-failed-permanent`,
+      'failed',
+      JSON.stringify({ feedId: `${prefix}fresh-ignored` }),
+      JSON.stringify({ permanent: 1, retryAt: now + 900_000 }),
+      'HTTP 410',
+      1,
+      now - 10_000,
+      now - 5_000,
+      now - 20_000,
+    );
+    insJob.run(
+      `${prefix}job-failed-superseded`,
+      'failed',
+      JSON.stringify({ feedId: `${prefix}fresh-ignored` }),
+      JSON.stringify({ reason: 'superseded', retryAt: now + 900_000 }),
+      'HTTP 429',
+      1,
+      now - 10_000,
+      now - 5_000,
+      now - 20_000,
+    );
+    insJob.run(
+      `${prefix}job-failed-expired`,
+      'failed',
+      JSON.stringify({ feedId: `${prefix}fresh-ignored` }),
+      JSON.stringify({ retryAt: now }),
+      'HTTP 429',
+      1,
+      now - 10_000,
+      now - 5_000,
+      now - 20_000,
+    );
+
+    // 3. Existing queued job updated by forced batch enqueue (merges queued retryAt & failed floor)
+    insJob.run(
+      `${prefix}job-failed-qf`,
+      'failed',
+      JSON.stringify({ feedId: `${prefix}queued-forced` }),
+      JSON.stringify({ retryAt: failedFloorQueuedForced }),
+      'HTTP 429',
+      1,
+      now - 10_000,
+      now - 5_000,
+      now - 20_000,
+    );
+    insJob.run(
+      `${prefix}job-queued-qf`,
+      'queued',
+      JSON.stringify({ feedId: `${prefix}queued-forced` }),
+      JSON.stringify({ retryAt: queuedExistingFloor }),
+      'prior error',
+      2,
+      queuedExistingFloor,
+      null,
+      now - 10_000,
+    );
+
+    // 4. Existing queued job touched by unforced batch enqueue (raises schedule to failed floor, preserves attempts/error)
+    insJob.run(
+      `${prefix}job-failed-qu`,
+      'failed',
+      JSON.stringify({ feedId: `${prefix}queued-unforced` }),
+      JSON.stringify({ retryAt: failedFloorQueuedUnforced }),
+      'HTTP 429',
+      1,
+      now - 10_000,
+      now - 5_000,
+      now - 20_000,
+    );
+    insJob.run(
+      `${prefix}job-queued-qu`,
+      'queued',
+      JSON.stringify({ feedId: `${prefix}queued-unforced` }),
+      '{}',
+      'keep-this-error',
+      2,
+      now + 10_000,
+      null,
+      now - 10_000,
+    );
+
+    // 5. Follow-up insert behind unforced processing job with unexpired retryAt > failed floor
+    insJob.run(
+      `${prefix}job-failed-proc`,
+      'failed',
+      JSON.stringify({ feedId: `${prefix}processing-followup` }),
+      JSON.stringify({ retryAt: failedFloorProc }),
+      'HTTP 429',
+      1,
+      now - 10_000,
+      now - 5_000,
+      now - 20_000,
+    );
+    insJob.run(
+      `${prefix}job-proc-active`,
+      'processing',
+      JSON.stringify({ feedId: `${prefix}processing-followup` }),
+      JSON.stringify({ retryAt: processingFloor }),
+      '',
+      1,
+      now - 5_000,
+      null,
+      now - 10_000,
+    );
+
+    // 6. Follow-up insert behind processing job with EXPIRED retryAt (should schedule at now with {})
+    insJob.run(
+      `${prefix}job-proc-expired`,
+      'processing',
+      JSON.stringify({ feedId: `${prefix}processing-expired` }),
+      JSON.stringify({ retryAt: now - 1_000 }),
+      '',
+      1,
+      now - 5_000,
+      null,
+      now - 10_000,
+    );
+
+    // 7. Supersede target with failed floor + queued floor + processing floor
+    insJob.run(
+      `${prefix}job-failed-sup`,
+      'failed',
+      JSON.stringify({ feedId: `${prefix}supersede` }),
+      JSON.stringify({ retryAt: failedFloorSupersede }),
+      'HTTP 429',
+      1,
+      now - 10_000,
+      now - 5_000,
+      now - 20_000,
+    );
+    insJob.run(
+      `${prefix}job-queued-sup`,
+      'queued',
+      JSON.stringify({ feedId: `${prefix}supersede` }),
+      JSON.stringify({ retryAt: failedFloorSupersede }),
+      'HTTP 429',
+      2,
+      failedFloorSupersede,
+      null,
+      now - 5_000,
+    );
+
+    // Run unforced batch on queued-unforced + fresh-failed + fresh-ignored + fresh-clean
+    enqueueFeedFetchBatch(
+      [
+        `${prefix}fresh-failed`,
+        `${prefix}fresh-ignored`,
+        `${prefix}fresh-clean`,
+        `${prefix}queued-unforced`,
+      ],
+      { now, db },
+    );
+
+    // Run forced batch on queued-forced + processing-followup + processing-expired
+    enqueueFeedFetchBatch(
+      [
+        `${prefix}queued-forced`,
+        `${prefix}processing-followup`,
+        `${prefix}processing-expired`,
+      ],
+      { force: true, resetAttempts: true, now, db },
+    );
+
+    const readQueuedForFeed = (feedId: string) =>
+      db
+        .prepare(
+          `SELECT id, attempts, error_message, scheduled_at, payload, result
+           FROM jobs
+           WHERE type = 'feed_fetch'
+             AND status = 'queued'
+             AND json_extract(payload, '$.feedId') = ?`,
+        )
+        .get(feedId) as
+        | {
+            id: string;
+            attempts: number;
+            error_message: string;
+            scheduled_at: number | null;
+            payload: string;
+            result: string;
+          }
+        | undefined;
+
+    // Assert fresh-failed preserved failedFloorFresh
+    const freshFailed = readQueuedForFeed(`${prefix}fresh-failed`);
+    expect(freshFailed?.scheduled_at).toBe(failedFloorFresh);
+    expect(JSON.parse(freshFailed?.result ?? '{}')).toEqual({
+      retryAt: failedFloorFresh,
+    });
+
+    // Assert fresh-ignored & fresh-clean scheduled at now with '{}'
+    const freshIgnored = readQueuedForFeed(`${prefix}fresh-ignored`);
+    expect(freshIgnored?.scheduled_at).toBe(now);
+    expect(freshIgnored?.result).toBe('{}');
+
+    const freshClean = readQueuedForFeed(`${prefix}fresh-clean`);
+    expect(freshClean?.scheduled_at).toBe(now);
+    expect(freshClean?.result).toBe('{}');
+
+    // Assert queued-unforced raised scheduled_at & set result.retryAt while preserving attempts & error_message
+    const queuedUnforced = readQueuedForFeed(`${prefix}queued-unforced`);
+    expect(queuedUnforced?.id).toBe(`${prefix}job-queued-qu`);
+    expect(queuedUnforced?.scheduled_at).toBe(failedFloorQueuedUnforced);
+    expect(JSON.parse(queuedUnforced?.result ?? '{}')).toEqual({
+      retryAt: failedFloorQueuedUnforced,
+    });
+    expect(queuedUnforced?.attempts).toBe(2);
+    expect(queuedUnforced?.error_message).toBe('keep-this-error');
+
+    // Assert queued-forced merged queued retryAt and higher failed floor, reset attempts & cleared error
+    const queuedForced = readQueuedForFeed(`${prefix}queued-forced`);
+    expect(queuedForced?.id).toBe(`${prefix}job-queued-qf`);
+    expect(queuedForced?.scheduled_at).toBe(failedFloorQueuedForced);
+    expect(JSON.parse(queuedForced?.result ?? '{}')).toEqual({
+      retryAt: failedFloorQueuedForced,
+    });
+    expect(queuedForced?.attempts).toBe(0);
+    expect(queuedForced?.error_message).toBe('');
+    expect(JSON.parse(queuedForced?.payload ?? '{}')).toMatchObject({
+      feedId: `${prefix}queued-forced`,
+      force: true,
+    });
+
+    // Assert processing-followup merged failed and processing retryAt floors
+    const procFollowUp = readQueuedForFeed(`${prefix}processing-followup`);
+    expect(procFollowUp?.scheduled_at).toBe(processingFloor);
+    expect(JSON.parse(procFollowUp?.result ?? '{}')).toEqual({
+      retryAt: processingFloor,
+    });
+    expect(JSON.parse(procFollowUp?.payload ?? '{}')).toMatchObject({
+      feedId: `${prefix}processing-followup`,
+      force: true,
+    });
+
+    // Assert processing-expired ignored expired processing retryAt
+    const procExpired = readQueuedForFeed(`${prefix}processing-expired`);
+    expect(procExpired?.scheduled_at).toBe(now);
+    expect(procExpired?.result).toBe('{}');
+
+    // Now test supersedeProcessing: true invalidates failed floor and clears queued floor
+    enqueueFeedFetchBatch([`${prefix}supersede`], {
+      force: true,
+      supersedeProcessing: true,
+      now,
+      db,
+    });
+
+    const supersededFailed = db
+      .prepare('SELECT result FROM jobs WHERE id = ?')
+      .get(`${prefix}job-failed-sup`) as { result: string };
+    expect(JSON.parse(supersededFailed.result)).toMatchObject({
+      reason: 'superseded',
+      retryAt: failedFloorSupersede,
+    });
+
+    const supersededQueued = readQueuedForFeed(`${prefix}supersede`);
+    expect(supersededQueued?.scheduled_at).toBe(now);
+    expect(JSON.parse(supersededQueued?.result ?? '{}')).toEqual({});
+    expect(supersededQueued?.attempts).toBe(0);
+    expect(JSON.parse(supersededQueued?.payload ?? '{}')).toMatchObject({
+      feedId: `${prefix}supersede`,
+      force: true,
+      supersedeProcessing: true,
+    });
+
+    // Verify EXPLAIN QUERY PLAN after ANALYZE on a populated jobs table for both non-superseding and superseding paths
+    db.transaction(() => {
+      for (let i = 0; i < 200; i++) {
+        insJob.run(
+          `${prefix}filler-${i}`,
+          i % 2 === 0 ? 'completed' : 'failed',
+          JSON.stringify({ feedId: `${prefix}filler-feed-${i % 40}` }),
+          '{}',
+          '',
+          1,
+          now - 60_000,
+          now - 30_000,
+          now - 90_000,
+        );
+      }
+    })();
+    db.exec('ANALYZE');
+    const capturedPlans: Array<{ sql: string; details: string[] }> = [];
+    const origPrepare = db.prepare.bind(db);
+    const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      const stmt = origPrepare(sql);
+      const trimmed = sql.trim();
+      const canExplain = /^(SELECT|UPDATE|DELETE)\b/i.test(trimmed);
+      const recordPlan = (args: unknown[]) => {
+        if (!canExplain) return;
+        const planRows = origPrepare(`EXPLAIN QUERY PLAN ${trimmed}`).all(
+          ...args,
+        ) as Array<{ detail: string }>;
+        capturedPlans.push({
+          sql: trimmed,
+          details: planRows.map((r) => r.detail),
+        });
+      };
+      return new Proxy(stmt, {
+        get(target, prop, receiver) {
+          const val = Reflect.get(target, prop, receiver);
+          if (
+            typeof val === 'function' &&
+            (prop === 'run' || prop === 'get' || prop === 'all')
+          ) {
+            return (...args: unknown[]) => {
+              recordPlan(args);
+              return (val as (...a: unknown[]) => unknown).apply(target, args);
+            };
+          }
+          return typeof val === 'function' ? val.bind(target) : val;
+        },
+      });
+    }) as typeof db.prepare);
+
+    try {
+      enqueueFeedFetchBatch([`${prefix}fresh-failed`, `${prefix}fresh-clean`], {
+        force: true,
+        now,
+        db,
+      });
+      enqueueFeedFetchBatch([`${prefix}supersede`], {
+        force: true,
+        supersedeProcessing: true,
+        now,
+        db,
+      });
+    } finally {
+      prepareSpy.mockRestore();
+    }
+
+    expect(capturedPlans.length).toBeGreaterThanOrEqual(4);
+    for (const plan of capturedPlans) {
+      for (const detail of plan.details) {
+        expect(detail, `Unexpected SCAN jobs in:\n${plan.sql}`).not.toMatch(
+          /\bSCAN (?:jobs|j)\b/,
+        );
+      }
+    }
+    expect(
+      capturedPlans.some(
+        (p) =>
+          p.sql.includes("j.status = 'failed'") &&
+          p.details.some((d) => d.includes('idx_jobs_feed_latest')),
+      ),
+    ).toBe(true);
+    expect(
+      capturedPlans.some(
+        (p) =>
+          p.sql.includes('UPDATE jobs') &&
+          p.sql.includes("'superseded'") &&
+          p.details.some((d) => d.includes('idx_jobs_feed_latest')),
+      ),
+    ).toBe(true);
+  });
+
+  it('detaches a hung ai_process job past its lease so runDueJobs, pollFeeds, webhook runDueJobs, poller rescheduling, and late rejections stay healthy', async () => {
+    const {
+      AI_PROCESS_LEASE_MS,
+      WEBHOOK_DELIVER_JOB_TYPE,
+      enqueueAiProcess,
+      getJob,
+      runDueJobs,
+      setFeedFetchSettledHandler,
+    } = await import('./job-queue');
+    const { pollFeeds, startPolling, stopPolling } =
+      await import('#lib/server/poller.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+
+    vi.useFakeTimers();
+    const baseNow = Date.UTC(2026, 5, 1, 12, 0, 0);
+    vi.setSystemTime(baseNow);
+
+    const unhandledRejections: unknown[] = [];
+    const onUnhandledRejection = (reason: unknown) => {
+      unhandledRejections.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandledRejection);
+
+    let rejectHungAi!: (reason?: unknown) => void;
+    const hungAiPromise = new Promise<void>((_resolve, reject) => {
+      rejectHungAi = reject;
+    });
+
+    const settledCalls: number[] = [];
+
+    try {
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, enabled, last_fetch_at, created_at, updated_at)
+         VALUES ('feed-hung-recovery', 'https://hung-recovery.example/rss', 'Hung Recovery Feed', 1, ?, ?, ?)`,
+      ).run(baseNow, baseNow, baseNow);
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, published_at, fetched_at, created_at, updated_at)
+         VALUES ('art-hung-ai', 'feed-hung-recovery', 'https://hung-recovery.example/a1', 'Hung AI Article', 'Long enough body text for AI processing.', '<p>Long enough body text for AI processing.</p>', 'feed', ?, ?, ?, ?)`,
+      ).run(baseNow, baseNow, baseNow, baseNow);
+
+      const hungJob = enqueueAiProcess('art-hung-ai', {
+        feedId: 'feed-hung-recovery',
+        now: baseNow,
+      })!;
+      expect(hungJob).toBeTruthy();
+
+      aiMocks.processArticle
+        .mockImplementationOnce(async () => {
+          await hungAiPromise;
+        })
+        .mockResolvedValue(undefined);
+
+      // Start polling before launching the hung job so startup reclaim does not
+      // prematurely reclaim the in-flight attempt before AI_PROCESS_LEASE_MS.
+      startPolling();
+
+      const initialRun = runDueJobs({ maxJobs: 4 });
+      await vi.advanceTimersByTimeAsync(0);
+
+      // Trigger multiple overlapping pollFeeds calls plus a webhook runDueJobs call
+      // while the hung AI job is still wedged.
+      const poll1 = pollFeeds();
+      const poll2 = pollFeeds();
+      const webhookRun = runDueJobs({
+        maxJobs: 4,
+        types: [WEBHOOK_DELIVER_JOB_TYPE],
+      });
+
+      // Advance past AI_PROCESS_LEASE_MS without resolving hungAiPromise.
+      await vi.advanceTimersByTimeAsync(AI_PROCESS_LEASE_MS + 1_000);
+
+      const [initialResult, poll1Result, poll2Result, webhookResult] =
+        await Promise.all([initialRun, poll1, poll2, webhookRun]);
+
+      expect(initialResult).toBeDefined();
+      expect(poll1Result.worker).toBeDefined();
+      expect(poll2Result.worker).toBeDefined();
+      expect(webhookResult).toBeDefined();
+      expect(getJob(hungJob.id)?.status).toBe('queued');
+
+      // Verify activePollCycles returned to zero and setFeedFetchSettledHandler resumes rescheduling:
+      // calling pollFeeds again should settle cleanly and trigger the settled handler.
+      setFeedFetchSettledHandler(() => {
+        settledCalls.push(Date.now());
+      });
+      await runDueJobs({ maxJobs: 2 });
+      expect(settledCalls.length).toBeGreaterThanOrEqual(1);
+
+      // Also verify poller's own setFeedFetchSettledHandler reschedules after recovery.
+      stopPolling();
+      startPolling();
+      expect(vi.getTimerCount()).toBeGreaterThan(0);
+
+      // Reject the detached hung promise AFTER runDueJobs has already resolved.
+      rejectHungAi(new Error('late detached timeout'));
+      await vi.advanceTimersByTimeAsync(0);
+      await Promise.resolve();
+
+      expect(unhandledRejections).toEqual([]);
+
+      // Subsequent runDueJobs calls succeed and can process the requeued AI job once due.
+      const recoveredRow = getJob(hungJob.id);
+      expect(recoveredRow?.status).toBe('queued');
+      const retryDueAt = (recoveredRow?.scheduledAt ?? Date.now()) + 1_000;
+      vi.setSystemTime(retryDueAt);
+      const followUpRun = await runDueJobs({ maxJobs: 4 });
+      expect(followUpRun.completed).toBeGreaterThanOrEqual(1);
+      expect(getJob(hungJob.id)?.status).toBe('completed');
+    } finally {
+      stopPolling();
+      setFeedFetchSettledHandler(null);
+      process.off('unhandledRejection', onUnhandledRejection);
+      vi.useRealTimers();
+    }
+  });
+
+  it('wakes a parked worker via the lease timer for a single hung job without an external wakeActiveWorker call', async () => {
+    const { AI_PROCESS_LEASE_MS, enqueueAiProcess, getJob, runDueJobs } =
+      await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+
+    vi.useFakeTimers();
+    const baseNow = Date.UTC(2026, 5, 2, 12, 0, 0);
+    vi.setSystemTime(baseNow);
+
+    const unhandledRejections: unknown[] = [];
+    const onUnhandledRejection = (reason: unknown) => {
+      unhandledRejections.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandledRejection);
+
+    let rejectHung!: (reason?: unknown) => void;
+    const hungPromise = new Promise<void>((_resolve, reject) => {
+      rejectHung = reject;
+    });
+
+    try {
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+         VALUES ('feed-single-hung', 'https://single-hung.example/rss', 'Single Hung Feed', 1, ?, ?)`,
+      ).run(baseNow, baseNow);
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, published_at, fetched_at, created_at, updated_at)
+         VALUES ('art-single-hung', 'feed-single-hung', 'https://single-hung.example/a1', 'Single Hung Article', 'Body text for single hung AI job.', '<p>Body text for single hung AI job.</p>', 'feed', ?, ?, ?, ?)`,
+      ).run(baseNow, baseNow, baseNow, baseNow);
+
+      const job = enqueueAiProcess('art-single-hung', {
+        feedId: 'feed-single-hung',
+        now: baseNow,
+      })!;
+
+      aiMocks.processArticle.mockImplementationOnce(async () => {
+        await hungPromise;
+      });
+
+      const runPromise = runDueJobs({ maxJobs: 4 });
+      await vi.advanceTimersByTimeAsync(0);
+
+      // No other active tasks and no external wakeActiveWorker call; advancing past
+      // AI_PROCESS_LEASE_MS must trigger the parked lease timer, recover the job, detach
+      // the promise, and exit runDueJobs cleanly.
+      await vi.advanceTimersByTimeAsync(AI_PROCESS_LEASE_MS + 100);
+      const result = await runPromise;
+
+      expect(result.recovered.jobsRequeued).toBe(1);
+      expect(getJob(job.id)?.status).toBe('queued');
+
+      rejectHung(new Error('late rejection after single-job lease recovery'));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(unhandledRejections).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandledRejection);
+      vi.useRealTimers();
+    }
+  });
+
+  it('extends jevBudget on wakeActiveWorker so a 5th queued jev_process job completes after DEFAULT_JEV_JOBS_PER_RUN', async () => {
+    const {
+      DEFAULT_JEV_JOBS_PER_RUN,
+      enqueueAiProcess,
+      enqueueJevProcess,
+      getJob,
+      runDueJobs,
+      wakeActiveWorker,
+    } = await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+
+    const now = Date.now();
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+       VALUES ('feed-jev-budget', 'https://jev-budget.example/rss', 'Jev Budget Feed', 1, ?, ?)`,
+    ).run(now, now);
+
+    // Insert 1 AI article (already Jev-scored) to keep the worker active while 5 Jev jobs run.
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, jev_score, published_at, fetched_at, created_at, updated_at)
+       VALUES ('art-jev-holder', 'feed-jev-budget', 'https://jev-budget.example/holder', 'Holder', 'Holder body text', '<p>Holder body text</p>', 'feed', 0.5, ?, ?, ?, ?)`,
+    ).run(now, now, now, now);
+
+    const jevJobIds: string[] = [];
+    for (let i = 1; i <= DEFAULT_JEV_JOBS_PER_RUN + 1; i++) {
+      const articleId = `art-jev-budget-${i}`;
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, jev_score, published_at, fetched_at, created_at, updated_at)
+         VALUES (?, 'feed-jev-budget', ?, ?, 'Jev article body', '<p>Jev article body</p>', 'feed', NULL, ?, ?, ?, ?)`,
+      ).run(
+        articleId,
+        `https://jev-budget.example/a${i}`,
+        `Jev Article ${i}`,
+        now - i * 1_000,
+        now,
+        now,
+        now,
+      );
+      db.prepare(
+        `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, processed_at, created_at)
+         VALUES (?, ?, 'Ready for Jev', 'ready', ?, ?)`,
+      ).run(`meta-jev-budget-${i}`, articleId, now, now);
+      if (i <= DEFAULT_JEV_JOBS_PER_RUN) {
+        const jevJob = enqueueJevProcess(articleId, {
+          feedId: 'feed-jev-budget',
+          now,
+        })!;
+        jevJobIds.push(jevJob.id);
+      }
+    }
+
+    enqueueAiProcess('art-jev-holder', {
+      feedId: 'feed-jev-budget',
+      now,
+    });
+
+    let releaseHolder!: () => void;
+    const holderGate = new Promise<void>((resolve) => {
+      releaseHolder = resolve;
+    });
+    aiMocks.processArticle.mockImplementationOnce(async () => {
+      await holderGate;
+    });
+
+    const processedJevArticles: string[] = [];
+    let wokeOnce = false;
+    let fifthJobId = '';
+    jevMocks.processJevArticle.mockImplementation(
+      async (...args: unknown[]) => {
+        const articleId = String(args[0] ?? '');
+        processedJevArticles.push(articleId);
+        db.prepare('UPDATE articles SET jev_score = 0.75 WHERE id = ?').run(
+          articleId,
+        );
+        if (processedJevArticles.length === DEFAULT_JEV_JOBS_PER_RUN) {
+          setTimeout(() => {
+            if (wokeOnce) return;
+            wokeOnce = true;
+            const fifthJob = enqueueJevProcess(
+              `art-jev-budget-${DEFAULT_JEV_JOBS_PER_RUN + 1}`,
+              { feedId: 'feed-jev-budget', now },
+            )!;
+            fifthJobId = fifthJob.id;
+            // Before waking, the 5th job must remain queued because jevBudget (4) is exhausted.
+            expect(getJob(fifthJobId)?.status).toBe('queued');
+            expect(wakeActiveWorker({ maxJobs: 16 })).toBe(true);
+          }, 10);
+        } else if (
+          processedJevArticles.length ===
+          DEFAULT_JEV_JOBS_PER_RUN + 1
+        ) {
+          releaseHolder();
+        }
+      },
+    );
+
+    const runPromise = runDueJobs({
+      now,
+      maxJobs: 16,
+    });
+
+    await runPromise;
+
+    expect(wokeOnce).toBe(true);
+    expect(fifthJobId).toBeTruthy();
+    expect(processedJevArticles).toHaveLength(DEFAULT_JEV_JOBS_PER_RUN + 1);
+    for (const jobId of [...jevJobIds, fifthJobId]) {
+      expect(getJob(jobId)?.status).toBe('completed');
     }
   });
 });

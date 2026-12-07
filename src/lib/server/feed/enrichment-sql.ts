@@ -509,7 +509,7 @@ export function sqlArticleReadyRefreshTerminallyFailed(
   )`;
 }
 
-export function sqlArticleHasRecentStaleAiUpgrade(
+function sqlArticleHasRecentStaleAiUpgrade(
   articleAlias = 'a',
   metaAlias = 'am',
   recentCutoffExpr?: string,
