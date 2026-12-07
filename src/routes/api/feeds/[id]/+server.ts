@@ -25,7 +25,7 @@ import {
 import type { FetchResult } from '#lib/server/feed/fetcher.ts';
 import { commitFetchedFeedResult } from '#lib/server/feed/ingester.ts';
 import { coerceText } from '#lib/server/normalization.ts';
-import { validateCssSelector } from '#lib/server/archive.ts';
+import { parseCssSelectorFields } from '#lib/server/archive.ts';
 import {
   buildFeedAuthCacheFingerprint,
   CREDENTIALS_UNREADABLE_SUSPENDED_REASON,
@@ -231,53 +231,27 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     values.push(body.fetch_full_text ? 1 : 0);
   }
 
-  if (body.css_selector !== undefined) {
-    if (body.css_selector !== null && typeof body.css_selector !== 'string') {
-      return Response.json(
-        {
-          error: 'css_selector must be a string or null',
-          field: 'css_selector',
-        },
-        { status: 400 },
-      );
-    }
-    const validation = validateCssSelector(body.css_selector ?? '');
-    if (!validation.valid) {
-      return Response.json(
-        { error: validation.error, field: 'css_selector' },
-        { status: 400 },
-      );
-    }
-    nextCssSelector = validation.normalized;
+  const parsedSelectors = parseCssSelectorFields(body, {
+    cssSelector: existingCssSelector,
+    removeSelector: existingRemoveSelector,
+  });
+  if (!parsedSelectors.valid) {
+    return Response.json(
+      { error: parsedSelectors.error, field: parsedSelectors.field },
+      { status: 400 },
+    );
+  }
+  if (parsedSelectors.cssSelectorProvided) {
+    nextCssSelector = parsedSelectors.cssSelector;
     cssSelectorChanged = nextCssSelector !== existingCssSelector;
     updates.push('css_selector = ?');
-    values.push(validation.normalized);
+    values.push(nextCssSelector);
   }
-
-  if (body.remove_selector !== undefined) {
-    if (
-      body.remove_selector !== null &&
-      typeof body.remove_selector !== 'string'
-    ) {
-      return Response.json(
-        {
-          error: 'remove_selector must be a string or null',
-          field: 'remove_selector',
-        },
-        { status: 400 },
-      );
-    }
-    const validation = validateCssSelector(body.remove_selector ?? '');
-    if (!validation.valid) {
-      return Response.json(
-        { error: validation.error, field: 'remove_selector' },
-        { status: 400 },
-      );
-    }
-    nextRemoveSelector = validation.normalized;
+  if (parsedSelectors.removeSelectorProvided) {
+    nextRemoveSelector = parsedSelectors.removeSelector;
     removeSelectorChanged = nextRemoveSelector !== existingRemoveSelector;
     updates.push('remove_selector = ?');
-    values.push(validation.normalized);
+    values.push(nextRemoveSelector);
   }
 
   if (body.reload_articles !== undefined) {
