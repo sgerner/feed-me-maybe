@@ -9,7 +9,10 @@ import {
   areArticleRankingInputsEquivalent,
   hasArticleAnalysisText,
 } from '#lib/server/ai/prompts.ts';
-import { redactSecrets } from '#lib/server/ai/redact.ts';
+import {
+  MAX_DIAGNOSTIC_ERROR_LENGTH,
+  redactBoundedSecrets,
+} from '#lib/server/ai/redact.ts';
 import { normalizeSourceUrl } from '#lib/server/source-url.ts';
 import {
   clearPendingRedirectMetadata,
@@ -743,7 +746,11 @@ export async function ingestFeed(
       rawMessage: string,
       targetUrl: string,
     ): IngestResult => {
-      const safeError = redactSecrets(rawMessage, feedExtraSecrets);
+      const safeError = redactBoundedSecrets(
+        rawMessage,
+        MAX_DIAGNOSTIC_ERROR_LENGTH,
+        feedExtraSecrets,
+      );
       const safeTargetUrl = redactUrlCredentials(targetUrl);
       const supportsSourceMetadata = hasFeedColumn('source_metadata');
       const nextSourceMetadata = supportsSourceMetadata
@@ -844,8 +851,9 @@ export async function ingestFeed(
     if (!fetchResult.success) {
       const increment = options.countFailure === false ? 0 : 1;
       const httpStatus = fetchResult.httpStatus ?? null;
-      const safeFetchError = redactSecrets(
+      const safeFetchError = redactBoundedSecrets(
         fetchResult.error || 'Unknown error',
+        MAX_DIAGNOSTIC_ERROR_LENGTH,
         feedExtraSecrets,
       );
       const failedOutcome = settleActiveFetchLogError(db, {
@@ -924,7 +932,11 @@ export async function ingestFeed(
           sourceType,
           proxyEnabled,
           proxyConfigured: Boolean(proxyBaseUrl),
-          canonicalUrl: redactSecrets(canonicalUrl),
+          canonicalUrl: redactBoundedSecrets(
+            canonicalUrl,
+            MAX_DIAGNOSTIC_ERROR_LENGTH,
+            feedExtraSecrets,
+          ),
           httpStatus,
           pollSuspendedReason: nextSuspendedReason,
         },
@@ -1198,8 +1210,9 @@ export async function ingestFeed(
       throw err;
     }
   } catch (err) {
-    const errorMessage = redactSecrets(
+    const errorMessage = redactBoundedSecrets(
       err instanceof Error ? err.message : 'Feed ingestion failed',
+      MAX_DIAGNOSTIC_ERROR_LENGTH,
       [secretState.authPassword, secretState.cookieHeader],
     );
     const increment = options.countFailure === false ? 0 : 1;
