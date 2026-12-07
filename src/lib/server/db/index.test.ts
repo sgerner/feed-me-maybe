@@ -3267,21 +3267,43 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
         '## Post-Restore Client Reconciliation (IndexedDB)',
       );
       expect(doc).toContain('serverStateAt');
-      expect(doc).toContain('docker service scale srv-captain--feed=0');
-      expect(doc).toContain('docker service scale srv-captain--feed=1');
+      expect(doc).toContain('single-node CapRover Swarm only');
+      expect(doc).toContain('docker service scale "${service}=0"');
+      expect(doc).toContain('docker service scale "${service}=1"');
+      expect(doc).toContain('docker node ls -q | wc -l');
+      expect(doc).toContain('com.docker.swarm.node.id');
+      expect(doc).toContain('test "$helper_data_mount" = "$task_data_mount"');
+      expect(doc).not.toContain('-v "$data_mount:/app/data"');
       expect(doc).toContain('com.docker.swarm.service.name=srv-captain--feed');
       expect(doc).toContain('[Deployment Guide](deployment.md)');
+
+      const backupWorkflow = doc
+        .split('### CapRover / Docker Swarm (Offline File Copy)')[1]
+        .split('### Method 3: SQLite Online Backup')[0];
+      const backupMountCheck = backupWorkflow.indexOf(
+        'test "$helper_data_mount" = "$task_data_mount"',
+      );
+      const backupCopy = backupWorkflow.indexOf(
+        'docker exec "$helper_id" sh -ec',
+      );
+      expect(backupMountCheck).toBeGreaterThanOrEqual(0);
+      expect(backupMountCheck).toBeLessThan(backupCopy);
+      const restoreWorkflow = doc.split('### CapRover / Docker Swarm')[2];
+      const restoreMountCheck = restoreWorkflow.indexOf(
+        'test "$helper_data_mount" = "$task_data_mount"',
+      );
+      const restoreCopy = restoreWorkflow.indexOf(
+        'docker exec "$helper_id" sh -ec',
+      );
+      expect(restoreMountCheck).toBeGreaterThanOrEqual(0);
+      expect(restoreMountCheck).toBeLessThan(restoreCopy);
 
       const deploymentDoc = readFileSync(
         resolve(process.cwd(), 'docs/deployment.md'),
         'utf8',
       );
-      expect(deploymentDoc).toContain(
-        'docker service scale srv-captain--feed=0',
-      );
-      expect(deploymentDoc).toContain(
-        'docker service scale srv-captain--feed=1',
-      );
+      expect(deploymentDoc).toContain('single-node CapRover Swarm only');
+      expect(deploymentDoc).toContain('manager-local `docker ps`');
       expect(deploymentDoc).toContain('[Backup & Restore](backup-restore.md)');
       expect(deploymentDoc).toMatch(/APP_SECRET[\s\S]*?feeds/);
 
@@ -3289,8 +3311,8 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
         resolve(process.cwd(), 'README.md'),
         'utf8',
       );
-      expect(readmeDoc).toContain('docker service scale srv-captain--feed=0');
-      expect(readmeDoc).toContain('docker service scale srv-captain--feed=1');
+      expect(readmeDoc).toContain('single-node Swarm only');
+      expect(readmeDoc).toContain('manager-local `docker ps`');
       expect(readmeDoc).toContain('(docs/backup-restore.md)');
       expect(readmeDoc).toContain('(docs/deployment.md)');
       expect(readmeDoc).toMatch(/APP_SECRET[\s\S]*?feeds/);

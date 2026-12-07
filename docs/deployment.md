@@ -6,13 +6,14 @@ Swarm service `srv-captain--feed` with persistent SQLite storage mounted at
 `/app/data`. Ordinary in-place CapRover updates preserve its Swarm secret
 attachments and persistent data volume. Keep Jev and SubQ credentials as
 separate secrets; attaching a SubQ secret does not change the selected ranking
-provider. For offline file-copy backups or SQLite restores on CapRover Swarm,
-never use `docker stop` (which causes Swarm to respawn tasks mid-restore);
-instead run `docker service scale srv-captain--feed=0`, confirm zero running
-`srv-captain--feed` containers before modifying `/app/data` or deleting `-wal`
-and `-shm` sidecars, and return to service with
-`docker service scale srv-captain--feed=1` (see
-[Backup & Restore](backup-restore.md)).
+provider. The offline file-copy backup and restore workflow in
+[Backup & Restore](backup-restore.md) supports single-node CapRover Swarm only.
+It verifies that the local manager is the cluster's only ready, active node,
+captures the running task's node ID and `/app/data` mount, scales the service
+to `0`, and verifies that a helper container uses the captured mount before
+copying or replacing files. Do not use this workflow on a multi-node cluster:
+a manager-local `docker ps` cannot prove cluster-wide quiescence, and a local
+volume with the same name may be a different volume on another node.
 
 ## Docker
 

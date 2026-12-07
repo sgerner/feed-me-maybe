@@ -191,15 +191,14 @@ do not need to set these manually unless you want a different database location
 or want to pin a canonical `ORIGIN` (e.g. `https://feed.example.com`).
 
 CapRover runs each app as a Docker Swarm service (`srv-captain--feed` for an app
-named `feed`). During offline file-copy backups or SQLite restores, do **not**
-run `docker stop` on a task container because Swarm immediately respawns a
-replacement task. Instead, scale the service down with
-`docker service scale srv-captain--feed=0`, confirm zero running
-`srv-captain--feed` containers before copying `/app/data` or deleting `-wal` and
-`-shm` sidecars, and scale back up with
-`docker service scale srv-captain--feed=1` — see
-[Backup & Restore](docs/backup-restore.md) and the
-[Deployment Guide](docs/deployment.md) for complete workflows.
+named `feed`). The offline file-copy backup and restore workflow in
+[Backup & Restore](docs/backup-restore.md) supports a single-node Swarm only:
+the workflow verifies that the one manager node is local, captures the running
+task's `/app/data` mount, scales the service to zero, and verifies the helper
+container uses that same mount before copying files. Do not use that workflow
+on a multi-node cluster, where a manager-local `docker ps` cannot establish
+cluster-wide quiescence. See the [Deployment Guide](docs/deployment.md) for
+the same prerequisite.
 
 ## Environment Variables
 
