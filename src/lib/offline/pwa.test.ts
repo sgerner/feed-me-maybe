@@ -3077,7 +3077,7 @@ describe('offline PWA contract', () => {
       );
     });
 
-    it('preserves minimal offline precache footprint with zero runtime ES imports in static/offline.js', () => {
+    it('preserves selective offline precache footprint with zero runtime ES imports in static/offline.js', () => {
       const swSource = readFileSync(resolve(root, 'src/sw.ts'), 'utf8');
       const viteConfig = readFileSync(resolve(root, 'vite.config.ts'), 'utf8');
       const offlineScript = readFileSync(
@@ -3087,7 +3087,7 @@ describe('offline PWA contract', () => {
 
       expect(swSource).toContain("matchPrecache('/offline')");
       expect(viteConfig).toMatch(
-        /const OFFLINE_SHELL_ROUTES = \['\/', '\/inbox', '\/saved'\] as const;/,
+        /export const OFFLINE_SHELL_ROUTES = \[\s*'\/',\s*'\/inbox',\s*'\/saved',\s*'\/search',\s*'\/history',\s*'\/digest',\s*'\/recovery',\s*'\/feeds',\s*'\/feeds\/\[id\]',\s*\] as const;/,
       );
       expect(viteConfig).toMatch(
         /const OFFLINE_STATIC_URLS = \[\s*'offline',\s*'offline\.js',\s*'brand-mark\.svg',\s*'favicon-32x32\.png',\s*'favicon-16x16\.png',\s*'favicon\.ico',\s*\] as const;/,
@@ -4320,9 +4320,9 @@ describe('offline PWA contract', () => {
       expect(unflatten(searchJson.nodes[0]!.data)).toMatchObject({
         userId: 'user-42',
       });
-      expect(searchJson.nodes[1]).toMatchObject({
-        type: 'data',
-        data: [{ savedSearches: 1 }, []],
+      expect(unflatten(searchJson.nodes[1]!.data)).toEqual({
+        savedSearches: [],
+        offlineFallback: true,
       });
 
       const feedsRes = buildFallback(
@@ -4338,6 +4338,7 @@ describe('offline PWA contract', () => {
       expect(unflatten(feedsJson.nodes[1]!.data)).toEqual({
         feeds: [],
         userId: 'user-42',
+        offlineFallback: true,
       });
 
       const detailRes = buildFallback(
@@ -4366,6 +4367,7 @@ describe('offline PWA contract', () => {
         snapshotAt: 0,
         feedId: 'feed alpha',
         proxyAvailable: false,
+        offlineFallback: true,
       });
 
       const digestRes = buildFallback(

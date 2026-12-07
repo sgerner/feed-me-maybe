@@ -28,6 +28,7 @@ import {
   isErroredFeed,
   resolveFeedDisplayStatus,
 } from '#lib/feeds.ts';
+import { hasSyntheticOfflineFallback } from '#lib/offline/state.ts';
 import { load } from './+page.server';
 import {
   applyFeedStateMutationToFeeds,
@@ -230,6 +231,9 @@ type FeedsPageMocks = {
   importOpmlWithToasts: ReturnType<typeof vi.fn>;
   cancelFeedSync: ReturnType<typeof vi.fn>;
   retryFailedCrawls: ReturnType<typeof vi.fn>;
+  getCachedArticles: ReturnType<typeof vi.fn>;
+  getCachedLayoutFeedSummary: ReturnType<typeof vi.fn>;
+  hasSyntheticOfflineFallback: typeof hasSyntheticOfflineFallback;
   syncOfflineFeedAction: ReturnType<typeof vi.fn>;
   addToast: ReturnType<typeof vi.fn>;
   openAddFeed: ReturnType<typeof vi.fn>;
@@ -835,6 +839,9 @@ describe('feeds page batch delete alertdialog accessibility', () => {
         'export const importOpmlWithToasts = (...args) => globalThis.__feedsPageTestMocks.importOpmlWithToasts(...args);',
         'export const cancelFeedSync = (...args) => globalThis.__feedsPageTestMocks.cancelFeedSync(...args);',
         'export const retryFailedCrawls = (...args) => globalThis.__feedsPageTestMocks.retryFailedCrawls(...args);',
+        'export const getCachedArticles = (...args) => globalThis.__feedsPageTestMocks.getCachedArticles(...args);',
+        'export const getCachedLayoutFeedSummary = (...args) => globalThis.__feedsPageTestMocks.getCachedLayoutFeedSummary(...args);',
+        'export const hasSyntheticOfflineFallback = (...args) => globalThis.__feedsPageTestMocks.hasSyntheticOfflineFallback(...args);',
         'export const syncOfflineFeedAction = (...args) => globalThis.__feedsPageTestMocks.syncOfflineFeedAction(...args);',
         'export const addToast = (...args) => globalThis.__feedsPageTestMocks.addToast(...args);',
         'export const hasShortcutModifiers = (...args) => globalThis.__feedsPageTestMocks.hasShortcutModifiers(...args);',
@@ -1026,6 +1033,9 @@ describe('feeds page batch delete alertdialog accessibility', () => {
       importOpmlWithToasts: vi.fn(),
       cancelFeedSync: vi.fn(),
       retryFailedCrawls: vi.fn().mockResolvedValue(true),
+      getCachedArticles: vi.fn().mockResolvedValue([]),
+      getCachedLayoutFeedSummary: vi.fn().mockResolvedValue(null),
+      hasSyntheticOfflineFallback,
       syncOfflineFeedAction: vi.fn().mockResolvedValue(undefined),
       addToast: vi.fn(),
       openAddFeed: vi.fn(),
@@ -2760,6 +2770,63 @@ describe('feeds page batch delete alertdialog accessibility', () => {
     expect(target.textContent).toContain('Password unreadable');
     expect(target.textContent).toContain('Cookie unreadable');
     expect(target.textContent).not.toContain('Saved ••••••••');
+  });
+
+  it('hydrates cached active and paused feeds when /feeds/__data.json returns offlineFallback: true while navigator.onLine is true', async () => {
+    vi.stubGlobal('navigator', { userAgent: 'node', onLine: true });
+    const target = document.getElementById('app') as HTMLElement;
+    mountedInstance = svelteClient.mount(FeedsPageComponent, {
+      target,
+      props: {
+        data: {
+          feeds: [],
+          userId: 'reader',
+          offlineFallback: true,
+        },
+      },
+      context: new Map<string, unknown>([
+        ['openAddFeed', mocks.openAddFeed],
+        [
+          SHELL_FEED_STATE_CONTEXT_KEY,
+          {
+            getFeeds: () => [
+              {
+                id: 'feed-active-1',
+                url: 'https://active.example/rss.xml',
+                title: 'Active Engineering Blog',
+                category: 'Engineering',
+                enabled: 1,
+                unread_count: 3,
+              },
+              {
+                id: 'feed-paused-1',
+                url: 'https://paused.example/rss.xml',
+                title: 'Paused Archive Feed',
+                category: 'Archive',
+                enabled: 0,
+                unread_count: 2,
+              },
+            ],
+            getFeedCategories: () => ['Archive', 'Engineering'],
+            getSavedSearches: () => [],
+            getUserId: () => 'reader',
+            getTotalFeeds: () => 2,
+            getPausedFeeds: () => 1,
+          },
+        ],
+      ]),
+    });
+    svelteClient.flushSync();
+    await flushUi();
+
+    expect(target.textContent).toContain('Active Engineering Blog');
+    expect(target.textContent).toContain('Paused Archive Feed');
+
+    // Filter to Paused status pill -> preserves paused feed
+    findButtonByText(target, 'Paused (1)').click();
+    await flushUi();
+    expect(target.textContent).toContain('Paused Archive Feed');
+    expect(target.textContent).not.toContain('Active Engineering Blog');
   });
 
   it('previews affected saved searches in a confirmation dialog before ungrouping, restores focus on Escape/Cancel, and executes clear_category on Confirm', async () => {

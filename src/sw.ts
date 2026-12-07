@@ -399,13 +399,18 @@ export function buildOfflineSvelteKitDataResponse(
   } else if (isSearchRoute) {
     pageNode = {
       type: 'data',
-      data: [{ savedSearches: 1 }, []],
+      data: [{ savedSearches: 1, offlineFallback: 2 }, [], true],
       uses: { dependencies: ['app:reader-counts'] },
     };
   } else if (isFeedsListRoute) {
     pageNode = {
       type: 'data',
-      data: [{ feeds: 1, userId: 2 }, [], resolvedScope],
+      data: [
+        { feeds: 1, userId: 2, offlineFallback: 3 },
+        [],
+        resolvedScope,
+        true,
+      ],
       uses: {},
     };
   } else if (isDigestRoute) {
@@ -462,6 +467,7 @@ export function buildOfflineSvelteKitDataResponse(
           snapshotAt: 3,
           feedId: 2,
           proxyAvailable: 11,
+          offlineFallback: 4,
         },
         { id: 2, error_count: 3, enabled: 4, saved_count: 3 },
         decodedFeedId,

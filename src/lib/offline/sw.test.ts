@@ -261,6 +261,124 @@ describe('service worker synthetic SvelteKit __data.json fallback', () => {
     expect(payload.nodes[1]).toEqual({ type: 'skip' });
   });
 
+  it('returns uncached HTTP 200 offlineFallback envelopes for /digest, /recovery, /search, /feeds, and /feeds/[id] while excluding online-only routes', async () => {
+    const digestRes = buildOfflineSvelteKitDataResponse(
+      new URL(
+        'https://reader.example.com/digest/__data.json?days=14&category=Engineering&x-sveltekit-invalidated=01',
+      ),
+      { scope: 'reader' },
+    );
+    expect(digestRes?.status).toBe(200);
+    expect(digestRes?.headers.get('Cache-Control')).toBe(
+      'private, no-store, max-age=0',
+    );
+    const digestJson = (await digestRes!.json()) as {
+      nodes: [null, { type: string; data: unknown[] }];
+    };
+    expect(digestJson.nodes[0]).toBeNull();
+    expect(devalue.unflatten(digestJson.nodes[1].data)).toEqual({
+      windowDays: 14,
+      category: 'Engineering',
+      feedId: null,
+      offlineFallback: true,
+    });
+
+    const recoveryRes = buildOfflineSvelteKitDataResponse(
+      new URL(
+        'https://reader.example.com/recovery/__data.json?x-sveltekit-invalidated=01',
+      ),
+      { scope: 'reader' },
+    );
+    expect(recoveryRes?.status).toBe(200);
+    expect(recoveryRes?.headers.get('Cache-Control')).toBe(
+      'private, no-store, max-age=0',
+    );
+    const recoveryJson = (await recoveryRes!.json()) as {
+      nodes: [null, null];
+    };
+    expect(recoveryJson.nodes[1]).toBeNull();
+
+    const recoveryLayoutOnlyRes = buildOfflineSvelteKitDataResponse(
+      new URL(
+        'https://reader.example.com/recovery/__data.json?x-sveltekit-invalidated=10',
+      ),
+      { scope: 'reader' },
+    );
+    const recoveryLayoutOnlyJson = (await recoveryLayoutOnlyRes!.json()) as {
+      nodes: [{ type: string; data: unknown[] }, { type: string }];
+    };
+    expect(
+      devalue.unflatten(recoveryLayoutOnlyJson.nodes[0].data),
+    ).toMatchObject({
+      sessionId: 'offline',
+      userId: 'reader',
+      offlineFallback: true,
+    });
+
+    const searchRes = buildOfflineSvelteKitDataResponse(
+      new URL('https://reader.example.com/search/__data.json'),
+      { scope: 'reader' },
+    );
+    const searchJson = (await searchRes!.json()) as {
+      nodes: [null, { type: string; data: unknown[] }];
+    };
+    expect(devalue.unflatten(searchJson.nodes[1].data)).toEqual({
+      savedSearches: [],
+      offlineFallback: true,
+    });
+
+    const feedsRes = buildOfflineSvelteKitDataResponse(
+      new URL('https://reader.example.com/feeds/__data.json'),
+      { scope: 'reader' },
+    );
+    const feedsJson = (await feedsRes!.json()) as {
+      nodes: [null, { type: string; data: unknown[] }];
+    };
+    expect(devalue.unflatten(feedsJson.nodes[1].data)).toEqual({
+      feeds: [],
+      userId: 'reader',
+      offlineFallback: true,
+    });
+
+    const feedDetailRes = buildOfflineSvelteKitDataResponse(
+      new URL(
+        'https://reader.example.com/feeds/feed%20alpha/__data.json?showHidden=1&unread=1&sort=oldest',
+      ),
+      { scope: 'reader' },
+    );
+    const feedDetailJson = (await feedDetailRes!.json()) as {
+      nodes: [null, { type: string; data: unknown[] }];
+    };
+    expect(devalue.unflatten(feedDetailJson.nodes[1].data)).toEqual({
+      feed: {
+        id: 'feed alpha',
+        error_count: 0,
+        enabled: true,
+        saved_count: 0,
+      },
+      articles: [],
+      page: 1,
+      totalPages: 1,
+      hiddenContentLimit: null,
+      showHiddenContent: true,
+      unreadOnly: true,
+      sort: 'oldest',
+      snapshotAt: 0,
+      feedId: 'feed alpha',
+      proxyAvailable: false,
+      offlineFallback: true,
+    });
+
+    for (const excluded of [
+      'https://reader.example.com/articles/art-1/__data.json',
+      'https://reader.example.com/settings/__data.json',
+      'https://reader.example.com/login/__data.json',
+      'https://reader.example.com/onboarding/__data.json',
+    ]) {
+      expect(buildOfflineSvelteKitDataResponse(new URL(excluded))).toBeNull();
+    }
+  });
+
   it('leaves HTTP 401 responses untouched and reads layout summary from meta on network failure', async () => {
     const dataRoute = workerMocks.routes.find((entry) =>
       entry.match({

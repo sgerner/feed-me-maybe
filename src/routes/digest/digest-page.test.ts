@@ -1980,6 +1980,230 @@ describe('Calm Daily Briefing consolidated client controls, snapshots, offline b
     await ctx.unmountPage();
   });
 
+  it('filters stories from the cached global briefing when selecting a category or feed offline and resets via All feeds', async () => {
+    memoryOfflineDb.reset();
+    const now = 1_760_000_000_000;
+    const engStory1 = {
+      ...makeDigestArticle(
+        'eng-1',
+        'feed-eng-1',
+        'Systems Journal',
+        'Zero-copy SQLite WAL snapshots under load',
+        96,
+        now,
+      ),
+      feed_category: 'Engineering',
+    };
+    const engStory2 = {
+      ...makeDigestArticle(
+        'eng-2',
+        'feed-eng-2',
+        'Compiler Weekly',
+        'Incremental Cranelift codegen pass',
+        91,
+        now - 3_600_000,
+      ),
+      feed_category: 'Engineering',
+    };
+    const policyStory = {
+      ...makeDigestArticle(
+        'pol-1',
+        'feed-policy',
+        'Grid Policy Dispatch',
+        'Interconnection queue reform finalized',
+        89,
+        now - 7_200_000,
+      ),
+      feed_category: 'Policy',
+    };
+
+    const globalSevenDay = makeBriefingFixture({
+      generatedAt: now,
+      windowDays: 7,
+      headline: 'Global Weekly Synthesis',
+      allArticles: [engStory1, engStory2, policyStory],
+      totalArticles: 3,
+      totalFeeds: 3,
+      activeFeeds: [
+        { feedId: 'feed-eng-1', title: 'Systems Journal', count: 1 },
+        { feedId: 'feed-eng-2', title: 'Compiler Weekly', count: 1 },
+        { feedId: 'feed-policy', title: 'Grid Policy Dispatch', count: 1 },
+      ],
+      topStories: [
+        {
+          article: engStory1,
+          reason: 'Top systems throughput analysis.',
+          status: 'new',
+          sourceCount: 2,
+          relatedArticleIds: ['eng-1', 'pol-1'],
+        },
+      ],
+      missedStories: [
+        {
+          article: policyStory,
+          reason: 'Key regulatory update.',
+          status: 'ongoing',
+          sourceCount: 1,
+          relatedArticleIds: ['pol-1'],
+        },
+      ],
+      briefing: {
+        headline: 'Global Weekly Synthesis',
+        summary: 'Engineering and policy highlights across three feeds.',
+        topSignal: [
+          {
+            article: engStory1,
+            reason: 'Top systems throughput analysis.',
+            status: 'new',
+            sourceCount: 2,
+            relatedArticleIds: ['eng-1', 'pol-1'],
+          },
+          {
+            article: policyStory,
+            reason: 'Key regulatory update.',
+            status: 'ongoing',
+            sourceCount: 1,
+            relatedArticleIds: ['pol-1'],
+          },
+        ],
+        worthYourTime: [
+          {
+            article: engStory2,
+            reason: 'Compiler architecture deep dive.',
+            status: 'new',
+            sourceCount: 1,
+            relatedArticleIds: ['eng-2'],
+          },
+        ],
+        whatChanged: [],
+        uncertainty: [],
+      },
+    });
+
+    let isOffline = false;
+    const ctx = await mountDigestPage(
+      async () => {
+        if (isOffline) {
+          throw new TypeError('Failed to fetch');
+        }
+        return Response.json(globalSevenDay);
+      },
+      {
+        pageData: {
+          userId: 'reader',
+          feedCategories: ['Engineering', 'Policy'],
+          feeds: [
+            {
+              id: 'feed-eng-1',
+              title: 'Systems Journal',
+              category: 'Engineering',
+            },
+            {
+              id: 'feed-eng-2',
+              title: 'Compiler Weekly',
+              category: 'Engineering',
+            },
+            {
+              id: 'feed-policy',
+              title: 'Grid Policy Dispatch',
+              category: 'Policy',
+            },
+          ],
+        },
+      },
+    );
+    await ctx.flushUi();
+
+    expect(ctx.target.querySelector('[data-offline-banner]')).toBeNull();
+    expect(ctx.target.textContent).toContain(
+      'Zero-copy SQLite WAL snapshots under load',
+    );
+    expect(ctx.target.textContent).toContain(
+      'Interconnection queue reform finalized',
+    );
+
+    // Go offline and select Category: Engineering in #briefing-scope (no dedicated category cache exists)
+    isOffline = true;
+    const scopeSelect = ctx.target.querySelector(
+      '#briefing-scope',
+    ) as HTMLSelectElement;
+    scopeSelect.value = 'category:Engineering';
+    scopeSelect.dispatchEvent(
+      new ctx.target.ownerDocument.defaultView!.Event('change', {
+        bubbles: true,
+      }),
+    );
+    await ctx.flushUi();
+
+    const offlineBanner = ctx.target.querySelector(
+      '[data-offline-banner]',
+    ) as HTMLElement;
+    expect(offlineBanner).not.toBeNull();
+    const bannerText =
+      offlineBanner.textContent?.replace(/\s+/g, ' ').trim() ?? '';
+    expect(bannerText).toContain('Scoped offline cache');
+    expect(bannerText).toContain(
+      'Offline mode: showing 2 Engineering stories filtered from your cached Past 7 days briefing.',
+    );
+    const pageText = ctx.target.textContent?.replace(/\s+/g, ' ').trim() ?? '';
+    expect(pageText).toContain('Category: Engineering');
+    expect(pageText).toContain('2 stories cached offline');
+    expect(ctx.target.textContent).toContain(
+      'Zero-copy SQLite WAL snapshots under load',
+    );
+    expect(ctx.target.textContent).toContain(
+      'Incremental Cranelift codegen pass',
+    );
+    expect(ctx.target.textContent).not.toContain(
+      'Interconnection queue reform finalized',
+    );
+
+    // Verify every visible button, link, and summary label matches accessible name (WCAG 2.5.3)
+    assertAllVisibleLabelsMatchAccessibleNames(ctx.target);
+
+    // Select Feed: Grid Policy Dispatch while offline -> filters to that feed's story
+    scopeSelect.value = 'feed:feed-policy';
+    scopeSelect.dispatchEvent(
+      new ctx.target.ownerDocument.defaultView!.Event('change', {
+        bubbles: true,
+      }),
+    );
+    await ctx.flushUi();
+
+    expect(
+      ctx.target.querySelector('[data-offline-banner]')?.textContent,
+    ).toContain('Scoped offline cache');
+    expect(ctx.target.textContent).toContain(
+      'Interconnection queue reform finalized',
+    );
+    expect(ctx.target.textContent).not.toContain(
+      'Zero-copy SQLite WAL snapshots under load',
+    );
+
+    // Click inline All feeds reset button inside Scoped offline cache banner -> restores global cached briefing
+    const bannerResetBtn = ctx.target.querySelector(
+      '[data-offline-banner] button',
+    ) as HTMLButtonElement;
+    expect(bannerResetBtn?.textContent?.trim()).toBe('All feeds');
+    ctx.activateButton(bannerResetBtn);
+    await ctx.flushUi();
+
+    expect(
+      ctx.target.querySelector('[data-offline-banner]')?.textContent,
+    ).toContain('Offline cache');
+    expect(
+      ctx.target.querySelector('[data-offline-banner]')?.textContent,
+    ).not.toContain('Scoped offline cache');
+    expect(ctx.target.textContent).toContain(
+      'Zero-copy SQLite WAL snapshots under load',
+    );
+    expect(ctx.target.textContent).toContain(
+      'Interconnection queue reform finalized',
+    );
+
+    await ctx.unmountPage();
+  });
+
   it('renders LoadingState and active Cancel button during Retry after initial error and Return to live briefing from snapshotUnavailable without flashing Quiet window or zero stories', async () => {
     memoryOfflineDb.reset();
 

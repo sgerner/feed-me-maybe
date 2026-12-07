@@ -26,7 +26,12 @@
     type OpmlImportResult,
   } from '#lib/feeds.ts';
   import {
+    getCachedArticles,
+    getCachedLayoutFeedSummary,
+    hasSyntheticOfflineFallback,
     syncOfflineFeedAction,
+    type CachedLayoutFeedSummary,
+    type OfflineArticle,
     type ReconcileCachedFeedAction,
   } from '#lib/offline/index.ts';
   import { addToast } from '#lib/stores/toast.svelte.ts';
@@ -118,6 +123,7 @@
     data: {
       feeds: Feed[];
       userId?: string | null;
+      offlineFallback?: boolean;
       savedSearches?: SavedSearchSummary[];
     };
   } = $props();
@@ -217,25 +223,71 @@
     return typeof navigator !== 'undefined' && navigator.onLine === false;
   }
 
+  type HydratableFeedInput = Partial<Feed> & { id: string };
+
+  let cachedLayoutSummary = $state<CachedLayoutFeedSummary | null>(null);
+  let cachedOfflineArticles = $state.raw<OfflineArticle[]>([]);
+  const isFallbackData = $derived(hasSyntheticOfflineFallback(data));
+  const shouldUseOfflineFeedShelf = $derived(isFallbackData || isOffline());
+
+  $effect(() => {
+    if (
+      typeof window === 'undefined' ||
+      data.feeds.length > 0 ||
+      !shouldUseOfflineFeedShelf
+    ) {
+      return;
+    }
+    const scope = String(data.userId || shellFeedState?.getUserId() || 'admin');
+    let cancelled = false;
+    if ((shellFeedState?.getFeeds().length ?? 0) === 0) {
+      void getCachedLayoutFeedSummary(scope)
+        .then((summary) => {
+          if (!cancelled && summary) {
+            cachedLayoutSummary = summary;
+          }
+        })
+        .catch(() => undefined);
+    }
+    void getCachedArticles(scope, { limit: 500 })
+      .then((articles) => {
+        if (!cancelled && Array.isArray(articles)) {
+          cachedOfflineArticles = articles;
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  });
+
   function groupDomKey(category: string): string {
     return encodeURIComponent(category);
   }
 
   const baseFeeds = $derived.by((): Feed[] => {
-    if (data.feeds.length > 0 || !isOffline() || !shellFeedState) {
+    if (data.feeds.length > 0 || !shouldUseOfflineFeedShelf) {
       return data.feeds;
     }
-    return shellFeedState.getFeeds().map((feed) => {
+    const shellFeeds = shellFeedState?.getFeeds() ?? [];
+    const sourceFeeds: readonly HydratableFeedInput[] =
+      shellFeeds.length > 0 ? shellFeeds : (cachedLayoutSummary?.feeds ?? []);
+
+    const byId: Record<string, Feed> = Object.create(null);
+    const orderedIds: string[] = [];
+
+    for (const feed of sourceFeeds) {
       const enabled = feed.enabled ?? 1;
+      const isPaused = enabled === false || enabled === 0;
       const pollSuspendedReason = feed.poll_suspended_reason ?? null;
       const derivedHealthStatus =
         feed.health_status ??
-        (!enabled
+        (isPaused
           ? 'disabled'
           : pollSuspendedReason?.trim()
             ? 'suspended'
             : undefined);
-      return {
+      byId[feed.id] = {
         id: feed.id,
         url: feed.url ?? '',
         title: feed.title ?? null,
@@ -255,7 +307,54 @@
         saved_count: Number(feed.saved_count ?? 0),
         visible_count: Number(feed.visible_count ?? feed.unread_count ?? 0),
       };
-    });
+      orderedIds.push(feed.id);
+    }
+
+    for (const article of cachedOfflineArticles) {
+      const feedId = article.feed_id?.trim();
+      if (!feedId) continue;
+      const existing = byId[feedId];
+      const isSaved = Boolean(article.saved);
+      const isUnreadVisible =
+        !article.read &&
+        !article.hidden &&
+        !article.rejected &&
+        !article.thumbs_down &&
+        !article.cleared_at;
+      if (existing) {
+        if (!existing.url && article.feed_url) {
+          existing.url = article.feed_url;
+        }
+        if (isSaved) {
+          existing.saved_count = Number(existing.saved_count ?? 0) + 1;
+        }
+        continue;
+      }
+      const enabled =
+        article.feed_enabled === false || article.feed_enabled === 0 ? 0 : 1;
+      byId[feedId] = {
+        id: feedId,
+        url: article.feed_url ?? '',
+        title: article.feed_title ?? null,
+        category: article.feed_category ?? null,
+        icon_url: null,
+        enabled,
+        error_count: 0,
+        last_fetch_status: null,
+        last_fetch_at: null,
+        last_error: null,
+        health_status: enabled === 0 ? 'disabled' : undefined,
+        unread_count: isUnreadVisible ? 1 : 0,
+        saved_count: isSaved ? 1 : 0,
+        visible_count: isUnreadVisible ? 1 : 0,
+      };
+      orderedIds.push(feedId);
+    }
+
+    if (orderedIds.length === 0) {
+      return data.feeds;
+    }
+    return orderedIds.map((id) => byId[id]);
   });
 
   const effectiveFeeds = $derived.by(() => {
