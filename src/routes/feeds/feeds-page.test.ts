@@ -593,10 +593,10 @@ describe('/feeds +page.svelte category button target sizing and spacing', () => 
       'utf8',
     );
     const saveMatch = template.match(
-      /<button\s+type="submit"\s+class="([^"]+)"\s+disabled=\{savingCategory\}\s*>\s*Save\s*<\/button>/,
+      /<button\s+type="submit"\s+class="([^"]+)"\s+aria-disabled=\{savingCategory\}[\s\S]*?>\s*Save\s*<\/button>/,
     );
     const cancelMatch = template.match(
-      /<button\s+type="button"\s+class="([^"]+)"\s+onclick=\{cancelCategoryEdit\}\s+disabled=\{savingCategory\}\s*>\s*Cancel\s*<\/button>/,
+      /<button\s+type="button"\s+class="([^"]+)"\s+aria-disabled=\{savingCategory\}[\s\S]*?cancelCategoryEdit\(\)[\s\S]*?>\s*Cancel\s*<\/button>/,
     );
 
     expect(saveMatch).not.toBeNull();
@@ -2113,13 +2113,13 @@ describe('feeds page batch delete alertdialog accessibility', () => {
     dispatchEnterSubmit(categoryInput);
     await flushUi();
 
-    // While savingCategory is true, Escape does not cancel the edit
-    expect(categoryInput.disabled).toBe(true);
+    // While savingCategory is true, Escape does not cancel the edit and input stays focus-safe (readonly + aria-disabled)
+    expect(categoryInput.disabled).toBe(false);
+    expect(categoryInput.readOnly).toBe(true);
+    expect(categoryInput.getAttribute('aria-disabled')).toBe('true');
     const savingEscape = dispatchEscape(categoryInput);
     expect(savingEscape.defaultPrevented).toBe(false);
-    // Simulate browser dropping focus to BODY when focused input becomes disabled
-    categoryInput.blur();
-    expect(document.activeElement).toBe(document.body);
+    expect(document.activeElement).toBe(categoryInput);
 
     resolveEnter400({
       ok: false,
@@ -2130,6 +2130,8 @@ describe('feeds page batch delete alertdialog accessibility', () => {
 
     expect(mocks.addToast).toHaveBeenCalledWith('Category too long', 'error');
     expect(categoryInput.disabled).toBe(false);
+    expect(categoryInput.readOnly).toBe(false);
+    expect(categoryInput.getAttribute('aria-disabled')).toBeNull();
     expect(document.activeElement).toBe(categoryInput);
 
     // 3. 400 error via Save button restores focus to Save button
@@ -2219,9 +2221,11 @@ describe('feeds page batch delete alertdialog accessibility', () => {
     // 2a. Retry 500 error restores Retry (while Enable is disabled for active-only selection); Retry success focuses Feeds heading
     toggleCheckbox(alphaCheckbox, true);
     await flushUi();
-    expect(findButtonByText(target, 'Enable').disabled).toBe(true);
+    expect(
+      findButtonByText(target, 'Enable').getAttribute('aria-disabled'),
+    ).toBe('true');
     const retryButton = findButtonByText(target, 'Retry');
-    expect(retryButton.disabled).toBe(false);
+    expect(retryButton.getAttribute('aria-disabled')).toBe('false');
     retryButton.focus();
     mocks.fetchWithCsrf.mockResolvedValueOnce({
       ok: false,
@@ -2249,8 +2253,12 @@ describe('feeds page batch delete alertdialog accessibility', () => {
     // 2b. Enable 500 error restores Enable on paused selection (while Retry/Pause are disabled); Enable success focuses Feeds heading
     toggleCheckbox(betaCheckbox, true);
     await flushUi();
-    expect(findButtonByText(target, 'Retry').disabled).toBe(true);
-    expect(findButtonByText(target, 'Pause').disabled).toBe(true);
+    expect(
+      findButtonByText(target, 'Retry').getAttribute('aria-disabled'),
+    ).toBe('true');
+    expect(
+      findButtonByText(target, 'Pause').getAttribute('aria-disabled'),
+    ).toBe('true');
     const enableButton = findButtonByText(target, 'Enable');
     enableButton.focus();
     mocks.fetchWithCsrf.mockResolvedValueOnce({
@@ -3457,17 +3465,29 @@ describe('feeds page batch delete alertdialog accessibility', () => {
       target.querySelector(
         '[role="region"][aria-label="Bulk feed actions"]',
       ) as HTMLElement;
-    expect(findButtonByText(bulkRegion(), 'Retry').disabled).toBe(false);
-    expect(findButtonByText(bulkRegion(), 'Enable').disabled).toBe(true);
-    expect(findButtonByText(bulkRegion(), 'Pause').disabled).toBe(false);
+    expect(
+      findButtonByText(bulkRegion(), 'Retry').getAttribute('aria-disabled'),
+    ).toBe('false');
+    expect(
+      findButtonByText(bulkRegion(), 'Enable').getAttribute('aria-disabled'),
+    ).toBe('true');
+    expect(
+      findButtonByText(bulkRegion(), 'Pause').getAttribute('aria-disabled'),
+    ).toBe('false');
 
     // 2. Config-suspended (gone_410): Retry disabled, Enable disabled, Pause enabled, settings recovery link shown
     toggleCheckbox(checkboxFor('Retryable Suspended Dispatch'), false);
     toggleCheckbox(checkboxFor('Retired Dispatch'), true);
     await flushUi();
-    expect(findButtonByText(bulkRegion(), 'Retry').disabled).toBe(true);
-    expect(findButtonByText(bulkRegion(), 'Enable').disabled).toBe(true);
-    expect(findButtonByText(bulkRegion(), 'Pause').disabled).toBe(false);
+    expect(
+      findButtonByText(bulkRegion(), 'Retry').getAttribute('aria-disabled'),
+    ).toBe('true');
+    expect(
+      findButtonByText(bulkRegion(), 'Enable').getAttribute('aria-disabled'),
+    ).toBe('true');
+    expect(
+      findButtonByText(bulkRegion(), 'Pause').getAttribute('aria-disabled'),
+    ).toBe('false');
     expect(
       bulkRegion().querySelector('a[href="/feeds/feed-gone-410?settings=1"]'),
     ).not.toBeNull();
@@ -3476,9 +3496,15 @@ describe('feeds page batch delete alertdialog accessibility', () => {
     toggleCheckbox(checkboxFor('Retired Dispatch'), false);
     toggleCheckbox(checkboxFor('Paused Dispatch'), true);
     await flushUi();
-    expect(findButtonByText(bulkRegion(), 'Retry').disabled).toBe(true);
-    expect(findButtonByText(bulkRegion(), 'Enable').disabled).toBe(false);
-    expect(findButtonByText(bulkRegion(), 'Pause').disabled).toBe(true);
+    expect(
+      findButtonByText(bulkRegion(), 'Retry').getAttribute('aria-disabled'),
+    ).toBe('true');
+    expect(
+      findButtonByText(bulkRegion(), 'Enable').getAttribute('aria-disabled'),
+    ).toBe('false');
+    expect(
+      findButtonByText(bulkRegion(), 'Pause').getAttribute('aria-disabled'),
+    ).toBe('true');
 
     // 4. OPML import renders stripped-selector warnings via shared OpmlImportSummary
     findButtonByText(target, 'Import OPML').click();

@@ -826,6 +826,13 @@
     }
   }
 
+  async function closeExportMenuAndRestoreFocus() {
+    const focusGuard = createFocusGuard(exportMenuContainerEl);
+    exportMenuOpen = false;
+    await tick();
+    focusGuard.restore(() => exportMenuTriggerEl);
+  }
+
   const totalUnread = $derived(
     effectiveFeeds.reduce(
       (sum, feed) =>
@@ -1976,7 +1983,12 @@
           class="input glass-input min-h-10 w-44 text-xs sm:w-52"
           bind:value={remoteOpmlUrl}
           placeholder="https://…/feeds.opml"
-          disabled={importingOpml}
+          readonly={importingOpml}
+          aria-disabled={importingOpml ? 'true' : undefined}
+          onkeydown={(event) =>
+            guardAriaDisabledKeydown(event, importingOpml, {
+              keys: ['Enter'],
+            })}
         />
         <button
           bind:this={remoteOpmlSubmitEl}
@@ -1988,11 +2000,20 @@
           aria-disabled={importingOpml || !remoteOpmlUrl.trim()}
           aria-busy={importingOpml}
           onclick={(event) => {
-            if (importingOpml || !remoteOpmlUrl.trim()) {
-              event.preventDefault();
-              event.stopPropagation();
+            if (
+              guardAriaDisabledClick(
+                event,
+                importingOpml || !remoteOpmlUrl.trim(),
+              )
+            ) {
+              return;
             }
           }}
+          onkeydown={(event) =>
+            guardAriaDisabledKeydown(
+              event,
+              importingOpml || !remoteOpmlUrl.trim(),
+            )}
         >
           Import URL
         </button>
@@ -2043,7 +2064,7 @@
               <a
                 href={buildOpmlExportHref({ status: 'active' })}
                 class="flex min-h-9 items-center justify-between rounded px-2.5 py-1.5 text-xs text-surface-100 no-underline hover:bg-white/10"
-                onclick={() => (exportMenuOpen = false)}
+                onclick={() => void closeExportMenuAndRestoreFocus()}
               >
                 <span>Active only</span>
                 <span class="text-surface-300">{statusCounts.active}</span>
@@ -2051,7 +2072,7 @@
               <a
                 href={buildOpmlExportHref({ status: 'all' })}
                 class="flex min-h-9 items-center justify-between rounded px-2.5 py-1.5 text-xs text-surface-100 no-underline hover:bg-white/10"
-                onclick={() => (exportMenuOpen = false)}
+                onclick={() => void closeExportMenuAndRestoreFocus()}
               >
                 <span>All subscriptions</span>
                 <span class="text-surface-300">{statusCounts.all}</span>
@@ -2102,7 +2123,7 @@
                         category: cat,
                       })}
                       class="flex min-h-8 items-center justify-between rounded px-2.5 py-1 text-xs text-surface-100 no-underline hover:bg-white/10"
-                      onclick={() => (exportMenuOpen = false)}
+                      onclick={() => void closeExportMenuAndRestoreFocus()}
                     >
                       <span class="truncate">{cat}</span>
                       <span class="ml-2 shrink-0 text-surface-300">
@@ -2117,7 +2138,7 @@
                         uncategorized: true,
                       })}
                       class="flex min-h-8 items-center justify-between rounded px-2.5 py-1 text-xs text-surface-100 no-underline hover:bg-white/10"
-                      onclick={() => (exportMenuOpen = false)}
+                      onclick={() => void closeExportMenuAndRestoreFocus()}
                     >
                       <span class="truncate">Unsorted</span>
                       <span class="ml-2 shrink-0 text-surface-300">
@@ -2237,8 +2258,12 @@
         <button
           type="button"
           class="text-xs text-surface-300 underline underline-offset-2 hover:text-surface-100"
-          onclick={(event) => void clearSelection(event.currentTarget)}
-          disabled={batchPending}
+          aria-disabled={batchPending}
+          onclick={(event) => {
+            if (guardAriaDisabledClick(event, batchPending)) return;
+            void clearSelection(event.currentTarget);
+          }}
+          onkeydown={(event) => guardAriaDisabledKeydown(event, batchPending)}
         >
           Clear
         </button>
@@ -2262,43 +2287,88 @@
         <button
           type="button"
           class="btn preset-filled-primary-500 px-3 py-1.5 text-xs"
-          onclick={(event) => void runBatchAction('retry', event.currentTarget)}
-          disabled={batchPending ||
+          aria-disabled={batchPending ||
             selectedActiveCount + selectedRetryableSuspendedCount === 0}
+          aria-busy={batchPending}
+          onclick={(event) => {
+            if (
+              guardAriaDisabledClick(
+                event,
+                batchPending ||
+                  selectedActiveCount + selectedRetryableSuspendedCount === 0,
+              )
+            ) {
+              return;
+            }
+            void runBatchAction('retry', event.currentTarget);
+          }}
+          onkeydown={(event) =>
+            guardAriaDisabledKeydown(
+              event,
+              batchPending ||
+                selectedActiveCount + selectedRetryableSuspendedCount === 0,
+            )}
         >
           Retry
         </button>
         <button
           type="button"
           class="btn preset-tonal px-3 py-1.5 text-xs"
-          onclick={(event) =>
-            void runBatchAction('enable', event.currentTarget)}
-          disabled={batchPending || selectedPausedCount === 0}
+          aria-disabled={batchPending || selectedPausedCount === 0}
+          aria-busy={batchPending}
+          onclick={(event) => {
+            if (
+              guardAriaDisabledClick(
+                event,
+                batchPending || selectedPausedCount === 0,
+              )
+            ) {
+              return;
+            }
+            void runBatchAction('enable', event.currentTarget);
+          }}
+          onkeydown={(event) =>
+            guardAriaDisabledKeydown(
+              event,
+              batchPending || selectedPausedCount === 0,
+            )}
         >
           Enable
         </button>
         <button
           type="button"
           class="btn preset-tonal px-3 py-1.5 text-xs"
-          onclick={(event) =>
-            void runBatchAction('disable', event.currentTarget)}
-          disabled={batchPending || selectedPausableCount === 0}
+          aria-disabled={batchPending || selectedPausableCount === 0}
+          aria-busy={batchPending}
+          onclick={(event) => {
+            if (
+              guardAriaDisabledClick(
+                event,
+                batchPending || selectedPausableCount === 0,
+              )
+            ) {
+              return;
+            }
+            void runBatchAction('disable', event.currentTarget);
+          }}
+          onkeydown={(event) =>
+            guardAriaDisabledKeydown(
+              event,
+              batchPending || selectedPausableCount === 0,
+            )}
         >
           Pause
         </button>
         <a
-          href={batchPending ? undefined : bulkExportHref}
+          href={bulkExportHref}
           aria-disabled={batchPending ? 'true' : undefined}
-          tabindex={batchPending ? -1 : undefined}
           class="btn preset-tonal px-3 py-1.5 text-xs no-underline {batchPending
             ? 'cursor-not-allowed opacity-60'
             : ''}"
           onclick={(event) => {
-            if (batchPending) {
-              event.preventDefault();
-              event.stopPropagation();
-            }
+            if (guardAriaDisabledClick(event, batchPending)) return;
           }}
+          onkeydown={(event) => guardAriaDisabledKeydown(event, batchPending)}
         >
           Export OPML
         </a>
@@ -2320,12 +2390,22 @@
             bind:value={batchCategory}
             placeholder="Category (empty clears)"
             aria-label="Category for selected feeds"
-            disabled={batchPending}
+            readonly={batchPending}
+            aria-disabled={batchPending ? 'true' : undefined}
+            onkeydown={(event) =>
+              guardAriaDisabledKeydown(event, batchPending, {
+                keys: ['Enter'],
+              })}
           />
           <button
             type="submit"
             class="btn preset-tonal px-3 py-1.5 text-xs"
-            disabled={batchPending}
+            aria-disabled={batchPending}
+            aria-busy={batchPending}
+            onclick={(event) => {
+              if (guardAriaDisabledClick(event, batchPending)) return;
+            }}
+            onkeydown={(event) => guardAriaDisabledKeydown(event, batchPending)}
           >
             Set category
           </button>
@@ -2334,8 +2414,13 @@
           type="button"
           class="btn preset-tonal-error px-3 py-1.5 text-xs"
           bind:this={batchDeleteButtonEl}
-          onclick={requestBatchDelete}
-          disabled={batchPending}
+          aria-disabled={batchPending}
+          aria-busy={batchPending}
+          onclick={(event) => {
+            if (guardAriaDisabledClick(event, batchPending)) return;
+            requestBatchDelete();
+          }}
+          onkeydown={(event) => guardAriaDisabledKeydown(event, batchPending)}
         >
           Delete
         </button>
@@ -2472,20 +2557,36 @@
               bind:value={editingCategoryValue}
               placeholder="Category (empty for Unsorted)"
               aria-label="Category for {feedLabel(feed)}"
-              disabled={savingCategory}
+              readonly={savingCategory}
+              aria-disabled={savingCategory ? 'true' : undefined}
+              onkeydown={(event) =>
+                guardAriaDisabledKeydown(event, savingCategory, {
+                  keys: ['Enter'],
+                })}
             />
             <button
               type="submit"
               class="btn preset-filled-primary-500 min-h-6 min-w-6 px-2.5 py-1 text-xs"
-              disabled={savingCategory}
+              aria-disabled={savingCategory}
+              aria-busy={savingCategory}
+              onclick={(event) => {
+                if (guardAriaDisabledClick(event, savingCategory)) return;
+              }}
+              onkeydown={(event) =>
+                guardAriaDisabledKeydown(event, savingCategory)}
             >
               Save
             </button>
             <button
               type="button"
               class="btn preset-tonal min-h-6 min-w-6 px-2.5 py-1 text-xs"
-              onclick={cancelCategoryEdit}
-              disabled={savingCategory}
+              aria-disabled={savingCategory}
+              onclick={(event) => {
+                if (guardAriaDisabledClick(event, savingCategory)) return;
+                void cancelCategoryEdit();
+              }}
+              onkeydown={(event) =>
+                guardAriaDisabledKeydown(event, savingCategory)}
             >
               Cancel
             </button>
@@ -2657,20 +2758,60 @@
                     bind:value={renamingGroupValue}
                     placeholder="Category name"
                     aria-label="Category name for {category}"
-                    disabled={groupActionPending === category}
+                    readonly={groupActionPending === category}
+                    aria-disabled={groupActionPending === category
+                      ? 'true'
+                      : undefined}
+                    onkeydown={(event) =>
+                      guardAriaDisabledKeydown(
+                        event,
+                        groupActionPending === category,
+                        { keys: ['Enter'] },
+                      )}
                   />
                   <button
                     type="submit"
                     class="btn preset-filled-primary-500 px-3 py-1.5 text-xs"
-                    disabled={groupActionPending === category}
+                    aria-disabled={groupActionPending === category}
+                    aria-busy={groupActionPending === category}
+                    onclick={(event) => {
+                      if (
+                        guardAriaDisabledClick(
+                          event,
+                          groupActionPending === category,
+                        )
+                      ) {
+                        return;
+                      }
+                    }}
+                    onkeydown={(event) =>
+                      guardAriaDisabledKeydown(
+                        event,
+                        groupActionPending === category,
+                      )}
                   >
                     Save
                   </button>
                   <button
                     type="button"
                     class="btn preset-tonal px-3 py-1.5 text-xs"
-                    onclick={() => void cancelGroupRename()}
-                    disabled={groupActionPending === category}
+                    aria-disabled={groupActionPending === category}
+                    onclick={(event) => {
+                      if (
+                        guardAriaDisabledClick(
+                          event,
+                          groupActionPending === category,
+                        )
+                      ) {
+                        return;
+                      }
+                      void cancelGroupRename();
+                    }}
+                    onkeydown={(event) =>
+                      guardAriaDisabledKeydown(
+                        event,
+                        groupActionPending === category,
+                      )}
                   >
                     Cancel
                   </button>
@@ -2712,8 +2853,23 @@
                   id="feed-group-rename-btn-{groupDomKey(category)}"
                   type="button"
                   class="btn preset-tonal px-2.5 py-1 text-xs"
-                  onclick={() => void startGroupRename(category)}
-                  disabled={groupActionPending === category}
+                  aria-disabled={groupActionPending === category}
+                  onclick={(event) => {
+                    if (
+                      guardAriaDisabledClick(
+                        event,
+                        groupActionPending === category,
+                      )
+                    ) {
+                      return;
+                    }
+                    void startGroupRename(category);
+                  }}
+                  onkeydown={(event) =>
+                    guardAriaDisabledKeydown(
+                      event,
+                      groupActionPending === category,
+                    )}
                   aria-label="Rename {category}"
                 >
                   Rename
@@ -2722,9 +2878,24 @@
                   id="feed-group-ungroup-btn-{groupDomKey(category)}"
                   type="button"
                   class="btn preset-tonal px-2.5 py-1 text-xs"
-                  onclick={(event) =>
-                    requestUngroupCategory(category, event.currentTarget)}
-                  disabled={groupActionPending === category}
+                  aria-disabled={groupActionPending === category}
+                  aria-busy={groupActionPending === category}
+                  onclick={(event) => {
+                    if (
+                      guardAriaDisabledClick(
+                        event,
+                        groupActionPending === category,
+                      )
+                    ) {
+                      return;
+                    }
+                    requestUngroupCategory(category, event.currentTarget);
+                  }}
+                  onkeydown={(event) =>
+                    guardAriaDisabledKeydown(
+                      event,
+                      groupActionPending === category,
+                    )}
                   aria-label="Ungroup {category}"
                 >
                   Ungroup
@@ -2768,20 +2939,60 @@
                       bind:value={renamingGroupValue}
                       placeholder="Category name"
                       aria-label="Category name for {category}"
-                      disabled={groupActionPending === category}
+                      readonly={groupActionPending === category}
+                      aria-disabled={groupActionPending === category
+                        ? 'true'
+                        : undefined}
+                      onkeydown={(event) =>
+                        guardAriaDisabledKeydown(
+                          event,
+                          groupActionPending === category,
+                          { keys: ['Enter'] },
+                        )}
                     />
                     <button
                       type="submit"
                       class="btn preset-filled-primary-500 px-3 py-1.5 text-xs"
-                      disabled={groupActionPending === category}
+                      aria-disabled={groupActionPending === category}
+                      aria-busy={groupActionPending === category}
+                      onclick={(event) => {
+                        if (
+                          guardAriaDisabledClick(
+                            event,
+                            groupActionPending === category,
+                          )
+                        ) {
+                          return;
+                        }
+                      }}
+                      onkeydown={(event) =>
+                        guardAriaDisabledKeydown(
+                          event,
+                          groupActionPending === category,
+                        )}
                     >
                       Save
                     </button>
                     <button
                       type="button"
                       class="btn preset-tonal px-3 py-1.5 text-xs"
-                      onclick={() => void cancelGroupRename()}
-                      disabled={groupActionPending === category}
+                      aria-disabled={groupActionPending === category}
+                      onclick={(event) => {
+                        if (
+                          guardAriaDisabledClick(
+                            event,
+                            groupActionPending === category,
+                          )
+                        ) {
+                          return;
+                        }
+                        void cancelGroupRename();
+                      }}
+                      onkeydown={(event) =>
+                        guardAriaDisabledKeydown(
+                          event,
+                          groupActionPending === category,
+                        )}
                     >
                       Cancel
                     </button>
@@ -2822,8 +3033,23 @@
                     id="feed-group-rename-btn-{groupDomKey(category)}"
                     type="button"
                     class="btn preset-tonal px-2.5 py-1 text-xs"
-                    onclick={() => void startGroupRename(category)}
-                    disabled={groupActionPending === category}
+                    aria-disabled={groupActionPending === category}
+                    onclick={(event) => {
+                      if (
+                        guardAriaDisabledClick(
+                          event,
+                          groupActionPending === category,
+                        )
+                      ) {
+                        return;
+                      }
+                      void startGroupRename(category);
+                    }}
+                    onkeydown={(event) =>
+                      guardAriaDisabledKeydown(
+                        event,
+                        groupActionPending === category,
+                      )}
                     aria-label="Rename {category}"
                   >
                     Rename
@@ -2832,9 +3058,24 @@
                     id="feed-group-ungroup-btn-{groupDomKey(category)}"
                     type="button"
                     class="btn preset-tonal px-2.5 py-1 text-xs"
-                    onclick={(event) =>
-                      requestUngroupCategory(category, event.currentTarget)}
-                    disabled={groupActionPending === category}
+                    aria-disabled={groupActionPending === category}
+                    aria-busy={groupActionPending === category}
+                    onclick={(event) => {
+                      if (
+                        guardAriaDisabledClick(
+                          event,
+                          groupActionPending === category,
+                        )
+                      ) {
+                        return;
+                      }
+                      requestUngroupCategory(category, event.currentTarget);
+                    }}
+                    onkeydown={(event) =>
+                      guardAriaDisabledKeydown(
+                        event,
+                        groupActionPending === category,
+                      )}
                     aria-label="Ungroup {category}"
                   >
                     Ungroup
