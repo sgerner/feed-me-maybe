@@ -482,14 +482,17 @@ function getCrawlSkipOutcome(
     !options.allowSavedUpgrade &&
     !options.force &&
     row.saved &&
-    (Boolean(options.forceOverwrite) || hasNonEmptyArticleBody(row.content))
+    (Boolean(options.forceOverwrite) ||
+      (options.interactive
+        ? hasStoredFullArticleText(row)
+        : hasNonEmptyArticleBody(row.content)))
   ) {
     return { status: 'skipped', upgraded: false, reason: 'article_saved' };
   }
   if (!options.interactive) {
     if (
       !row.feed_enabled ||
-      (!row.feed_fetch_full_text && !options.forceOverwrite)
+      (!row.feed_fetch_full_text && !options.forceOverwrite && !options.force)
     ) {
       return { status: 'skipped', upgraded: false, reason: 'feed_inactive' };
     }

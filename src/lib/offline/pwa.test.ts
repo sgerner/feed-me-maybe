@@ -4761,5 +4761,27 @@ describe('offline PWA contract', () => {
         'Newer Chronological Story',
       ]);
     });
+
+    it('blocks service worker registration on /login, /onboarding, and unconfigured sessions', () => {
+      expect(isServiceWorkerRegistrationAllowed('sess-1', '/', true)).toBe(
+        true,
+      );
+      expect(isServiceWorkerRegistrationAllowed('sess-1', '/saved')).toBe(true);
+      expect(isServiceWorkerRegistrationAllowed('sess-1', '/', false)).toBe(
+        false,
+      );
+      expect(
+        isServiceWorkerRegistrationAllowed('sess-1', '/onboarding', true),
+      ).toBe(false);
+      expect(
+        isServiceWorkerRegistrationAllowed('sess-1', '/onboarding/step-2'),
+      ).toBe(false);
+      expect(isServiceWorkerRegistrationAllowed('sess-1', '/login', true)).toBe(
+        false,
+      );
+      expect(isServiceWorkerRegistrationAllowed('offline', '/', true)).toBe(
+        false,
+      );
+    });
   });
 });

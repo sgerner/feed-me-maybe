@@ -239,8 +239,7 @@ describe('/api/offline/articles', () => {
 
   it('projects feed_category in /api/offline/articles, ranking queries, and /saved load with positive snapshotAt', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
-    const { queryGlobalArticleRanking } =
-      await import('#lib/server/ranking.ts');
+    const { queryGlobalArticlePage } = await import('#lib/server/ranking.ts');
     const { GET: getArticles } = await import('../../articles/+server');
     const { GET } = await import('./+server');
     const { load: loadSaved } = await import('../../../saved/+page.server');
@@ -310,13 +309,13 @@ describe('/api/offline/articles', () => {
       { id: 'saved-science', feed_category: 'Science' },
     ]);
 
-    const ranked = queryGlobalArticleRanking(
-      db,
-      'a.hidden = 0',
-      [],
-      10,
-      0,
-    ) as OfflineArticle[];
+    const { articles: ranked } = queryGlobalArticlePage<{
+      id: string;
+      feed_category?: string | null;
+    }>(db, {
+      snapshotAt: now,
+      limit: 10,
+    });
     expect(
       ranked.map((row) => ({ id: row.id, feed_category: row.feed_category })),
     ).toEqual([

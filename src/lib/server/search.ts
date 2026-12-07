@@ -19,12 +19,9 @@ import {
   extractStandaloneNegation,
   hasPositiveSearchTerms,
   MAX_SEARCH_LENGTH,
-  normalizeFtsSearchQuery,
-  parseDate,
   parseSearchQuery,
   resolveSearchSort,
   SearchQueryError,
-  type NormalizedFtsSearchQuery,
   type ParsedSearchQuery,
   type SearchFilters,
   type SearchSort,
@@ -32,21 +29,16 @@ import {
 
 export {
   EMPTY_SEARCH_QUERY_MESSAGE,
-  extractStandaloneNegation,
   MAX_SEARCH_LENGTH,
-  normalizeFtsSearchQuery,
-  parseDate,
   parseSearchQuery,
   resolveSearchSort,
   SearchQueryError,
-  type NormalizedFtsSearchQuery,
   type ParsedSearchQuery,
-  type SearchFilters,
   type SearchSort,
 };
 
-export const DEFAULT_SEARCH_LIMIT = 25;
-export const MAX_SEARCH_LIMIT = 100;
+const DEFAULT_SEARCH_LIMIT = 25;
+const MAX_SEARCH_LIMIT = 100;
 
 export type SearchArticle = {
   id: string;
@@ -830,16 +822,6 @@ export function countSearchMatchesBatch(
   }
 
   return results;
-}
-
-export function countSearchMatches(rawQuery: string): SearchMatchCounts {
-  const parsed = parseSearchQuery(rawQuery);
-  return (
-    countSearchMatchesBatch([parsed], { includeTotal: true })[0] ?? {
-      unreadCount: 0,
-      totalCount: 0,
-    }
-  );
 }
 
 export function searchArticles(

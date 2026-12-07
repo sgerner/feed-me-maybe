@@ -32,6 +32,7 @@ const csrfMocks = vi.hoisted(() => ({
 }));
 
 const feedsMocks = vi.hoisted(() => ({
+  importOpmlUrlWithToasts: vi.fn(async () => undefined),
   importOpmlWithToasts: vi.fn(),
   retryFailedCrawls: vi.fn(async () => undefined),
   syncFeed: vi.fn(async () => undefined),

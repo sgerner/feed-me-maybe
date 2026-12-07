@@ -604,4 +604,116 @@ describe('hooks.server handle auth and CSRF cookies', () => {
       else process.env.APP_PASSWORD = previousPassword;
     }
   });
+
+  it('returns JSON 409 with Cache-Control: no-store for unconfigured API calls while preserving bypass routes and page redirects', async () => {
+    const { handle } = await import('./hooks.server');
+    const { createSession, getSessionCookieName } =
+      await import('#lib/server/auth/session.ts');
+
+    testDb.db
+      .prepare("DELETE FROM app_settings WHERE key = 'setup_complete'")
+      .run();
+
+    const session = createSession();
+    const csrfToken = 'steady-state-onboarding-csrf';
+    const cookies = createMockCookies({
+      [getSessionCookieName()]: session.id,
+      'feed-me-maybe-csrf': csrfToken,
+    });
+
+    // 1. Pre-setup /api/events returns JSON 409 with Cache-Control: no-store and zero Set-Cookie headers
+    const eventsUrl = new URL('http://localhost/api/events');
+    const eventsResolve = vi.fn();
+    const eventsRes = await handle({
+      event: {
+        cookies,
+        locals: {},
+        request: new Request(eventsUrl, {
+          headers: { accept: 'text/event-stream' },
+        }),
+        url: eventsUrl,
+      } as unknown as Parameters<typeof handle>[0]['event'],
+      resolve: eventsResolve,
+    });
+    expect(eventsRes.status).toBe(409);
+    expect(eventsRes.headers.get('Content-Type')).toContain('application/json');
+    expect(eventsRes.headers.get('Cache-Control')).toBe('no-store');
+    expect(eventsRes.headers.getSetCookie()).toHaveLength(0);
+    expect(await eventsRes.json()).toEqual({
+      error: 'Onboarding setup required',
+    });
+    expect(eventsResolve).not.toHaveBeenCalled();
+
+    // 2. Pre-setup /api/offline/articles returns JSON 409 with Cache-Control: no-store
+    const offlineUrl = new URL('http://localhost/api/offline/articles');
+    const offlineResolve = vi.fn();
+    const offlineRes = await handle({
+      event: {
+        cookies,
+        locals: {},
+        request: new Request(offlineUrl, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'x-csrf-token': csrfToken,
+          },
+          body: JSON.stringify({ ids: ['a-1'] }),
+        }),
+        url: offlineUrl,
+      } as unknown as Parameters<typeof handle>[0]['event'],
+      resolve: offlineResolve,
+    });
+    expect(offlineRes.status).toBe(409);
+    expect(offlineRes.headers.get('Content-Type')).toContain(
+      'application/json',
+    );
+    expect(offlineRes.headers.get('Cache-Control')).toBe('no-store');
+    expect(offlineRes.headers.getSetCookie()).toHaveLength(0);
+    expect(await offlineRes.json()).toEqual({
+      error: 'Onboarding setup required',
+    });
+    expect(offlineResolve).not.toHaveBeenCalled();
+
+    // 3. Reader page navigation still redirects 302 -> /onboarding
+    const homeUrl = new URL('http://localhost/');
+    await expect(
+      handle({
+        event: {
+          cookies,
+          locals: {},
+          request: new Request(homeUrl),
+          url: homeUrl,
+        } as unknown as Parameters<typeof handle>[0]['event'],
+        resolve: vi.fn(),
+      }),
+    ).rejects.toMatchObject({
+      status: 302,
+      location: '/onboarding',
+    });
+
+    // 4. Onboarding bypass API paths pass through cleanly
+    for (const bypassPath of [
+      '/api/feeds',
+      '/api/feeds/preview',
+      '/api/opml',
+      '/api/settings',
+      '/api/ai/config',
+    ]) {
+      const bypassUrl = new URL(`http://localhost${bypassPath}`);
+      const bypassResolve = vi.fn(
+        async () => new Response(JSON.stringify({ ok: true }), { status: 200 }),
+      );
+      const bypassRes = await handle({
+        event: {
+          cookies,
+          locals: {},
+          request: new Request(bypassUrl),
+          url: bypassUrl,
+        } as unknown as Parameters<typeof handle>[0]['event'],
+        resolve: bypassResolve,
+      });
+      expect(bypassRes.status).toBe(200);
+      expect(bypassResolve).toHaveBeenCalledTimes(1);
+    }
+  });
 });

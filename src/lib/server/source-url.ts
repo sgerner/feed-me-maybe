@@ -39,8 +39,39 @@ export function normalizeSourceUrl(
   }
 }
 
-export function normalizeFeedInputUrl(value: string): string {
+const MASTODON_HANDLE_RE =
+  /^@([a-z0-9_.-]+)@((?:localhost|[a-z0-9-]+(?:\.[a-z0-9-]+)+)(?::\d+)?)\/?$/i;
+
+export function normalizeExplicitFeedUriOrHandle(value: string): string {
   const trimmed = value.trim();
+  if (!trimmed) return '';
+
+  const feedHttpMatch = /^feed:(https?:\/\/.+)$/i.exec(trimmed);
+  if (feedHttpMatch) {
+    return feedHttpMatch[1].trim();
+  }
+
+  const feedSlashesMatch = /^feed:\/\/(.*)$/i.exec(trimmed);
+  if (feedSlashesMatch) {
+    const inner = feedSlashesMatch[1].trim();
+    if (!inner) return trimmed;
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(inner)) {
+      return inner;
+    }
+    return `https://${inner}`;
+  }
+
+  const mastodonMatch = MASTODON_HANDLE_RE.exec(trimmed);
+  if (mastodonMatch) {
+    const [, username, domain] = mastodonMatch;
+    return `https://${domain.toLowerCase()}/@${username}.rss`;
+  }
+
+  return trimmed;
+}
+
+export function normalizeFeedInputUrl(value: string): string {
+  const trimmed = normalizeExplicitFeedUriOrHandle(value);
   if (!trimmed) return '';
 
   if (/^\/?(?:r|u)\//i.test(trimmed)) {

@@ -1,5 +1,5 @@
 import type { RequestHandler } from './$types';
-import { getProviders } from '#lib/server/ai/models-dev.ts';
+import { CUSTOM_AI_PROVIDER, getProviders } from '#lib/server/ai/models-dev.ts';
 
 export const GET: RequestHandler = async ({ locals }) => {
   if (!locals.sessionId) {
@@ -7,9 +7,20 @@ export const GET: RequestHandler = async ({ locals }) => {
   }
 
   try {
-    const providers = await getProviders();
+    const catalogProviders = await getProviders();
+    const providers = [
+      ...catalogProviders.filter((p) => p.id !== CUSTOM_AI_PROVIDER.id),
+      CUSTOM_AI_PROVIDER,
+    ];
     return Response.json({ providers });
-  } catch (error: any) {
-    return Response.json({ error: error.message }, { status: 500 });
+  } catch (error: unknown) {
+    return Response.json({
+      providers: [CUSTOM_AI_PROVIDER],
+      degraded: true,
+      error:
+        error instanceof Error && error.message
+          ? error.message
+          : 'Failed to load model registry',
+    });
   }
 };

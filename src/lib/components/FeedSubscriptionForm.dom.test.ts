@@ -384,11 +384,15 @@ describe('FeedSubscriptionForm DOM behavior', () => {
     expect(
       env.container.querySelectorAll('input[type="checkbox"]'),
     ).toHaveLength(0);
-    const resetFullTextSwitch = env.document.getElementById(
-      'modal-feed-fetch-full-text',
+    const extractionToggle = env.document.getElementById(
+      'modal-feed-extraction-toggle',
     ) as HTMLButtonElement;
-    expect(resetFullTextSwitch).toBeTruthy();
-    expect(resetFullTextSwitch.getAttribute('aria-checked')).toBe('false');
+    expect(extractionToggle).toBeTruthy();
+    expect(extractionToggle.getAttribute('aria-expanded')).toBe('false');
+    expect(extractionToggle.textContent).not.toContain('Configured');
+    expect(
+      env.document.getElementById('modal-feed-fetch-full-text'),
+    ).toBeNull();
     expect(env.document.getElementById('modal-feed-error')).toBeNull();
     expect(env.container.querySelector('[role="alert"]')).toBeNull();
     expect(env.container.textContent).not.toContain('Failed to add feed');
@@ -926,6 +930,19 @@ describe('FeedSubscriptionForm DOM behavior', () => {
     const urlInput = env.document.getElementById(
       'modal-feed-url',
     ) as HTMLInputElement;
+    const extractionToggle = env.document.getElementById(
+      'modal-feed-extraction-toggle',
+    ) as HTMLButtonElement;
+    expect(extractionToggle.getAttribute('aria-expanded')).toBe('false');
+    expect(extractionToggle.textContent).not.toContain('Configured');
+    expect(
+      env.document.getElementById('modal-feed-extraction-options'),
+    ).toBeNull();
+
+    extractionToggle.click();
+    flushSync();
+    expect(extractionToggle.getAttribute('aria-expanded')).toBe('true');
+
     const fullTextSwitch = env.document.getElementById(
       'modal-feed-fetch-full-text',
     ) as HTMLButtonElement;
@@ -940,8 +957,20 @@ describe('FeedSubscriptionForm DOM behavior', () => {
     setInputValue(cssInput, 'article [broken');
     flushSync();
     expect(fullTextSwitch.getAttribute('aria-checked')).toBe('true');
+    expect(extractionToggle.textContent).toContain('Configured');
+
+    // Collapse disclosure before previewing so validation error must reopen and focus it
+    extractionToggle.click();
+    flushSync();
+    expect(extractionToggle.getAttribute('aria-expanded')).toBe('false');
+    expect(extractionToggle.textContent).toContain('Configured');
+    expect(env.document.getElementById('modal-feed-css-selector')).toBeNull();
 
     const form = env.container.querySelector('form') as HTMLFormElement;
+    const submitBtn = env.document.getElementById(
+      'modal-feed-submit',
+    ) as HTMLButtonElement;
+    submitBtn.focus();
     form.dispatchEvent(
       new Event('submit', { bubbles: true, cancelable: true }),
     );
@@ -952,13 +981,19 @@ describe('FeedSubscriptionForm DOM behavior', () => {
     await tick();
     flushSync();
 
-    // First confirm triggers 400 css_selector field error
+    // First confirm triggers 400 css_selector field error, reopens disclosure, and focuses input
+    submitBtn.focus();
     form.dispatchEvent(
       new Event('submit', { bubbles: true, cancelable: true }),
     );
     await vi.waitFor(() => {
       flushSync();
-      expect(cssInput.getAttribute('aria-invalid')).toBe('true');
+      expect(extractionToggle.getAttribute('aria-expanded')).toBe('true');
+      const reopenedCssInput = env.document.getElementById(
+        'modal-feed-css-selector',
+      ) as HTMLInputElement | null;
+      expect(reopenedCssInput?.getAttribute('aria-invalid')).toBe('true');
+      expect(env.document.activeElement).toBe(reopenedCssInput);
     });
     expect(submittedBodies[0]).toEqual({
       url: 'https://publisher.example.com/rss.xml',
@@ -970,9 +1005,12 @@ describe('FeedSubscriptionForm DOM behavior', () => {
     });
 
     // Editing css_selector clears aria-invalid and second confirm succeeds
-    setInputValue(cssInput, '  article .entry-content  ');
+    const reopenedCssInput = env.document.getElementById(
+      'modal-feed-css-selector',
+    ) as HTMLInputElement;
+    setInputValue(reopenedCssInput, '  article .entry-content  ');
     flushSync();
-    expect(cssInput.getAttribute('aria-invalid')).toBeNull();
+    expect(reopenedCssInput.getAttribute('aria-invalid')).toBeNull();
 
     form.dispatchEvent(
       new Event('submit', { bubbles: true, cancelable: true }),
@@ -980,7 +1018,8 @@ describe('FeedSubscriptionForm DOM behavior', () => {
     await vi.waitFor(() => {
       flushSync();
       expect(submittedBodies).toHaveLength(2);
-      expect(fullTextSwitch.getAttribute('aria-checked')).toBe('false');
+      expect(extractionToggle.getAttribute('aria-expanded')).toBe('false');
+      expect(extractionToggle.textContent).not.toContain('Configured');
     });
     expect(submittedBodies[1]).toEqual({
       url: 'https://publisher.example.com/rss.xml',
@@ -990,6 +1029,110 @@ describe('FeedSubscriptionForm DOM behavior', () => {
       css_selector: 'article .entry-content',
       discover: false,
     });
-    expect(cssInput.value).toBe('');
+
+    extractionToggle.click();
+    flushSync();
+    const resetFullTextSwitch = env.document.getElementById(
+      'modal-feed-fetch-full-text',
+    ) as HTMLButtonElement;
+    const resetCssInput = env.document.getElementById(
+      'modal-feed-css-selector',
+    ) as HTMLInputElement;
+    expect(resetFullTextSwitch.getAttribute('aria-checked')).toBe('false');
+    expect(resetCssInput.value).toBe('');
+  });
+
+  it('reopens collapsed extraction disclosure and focuses remove_selector on validation error and resets on cancel', async () => {
+    csrfMocks.fetchWithCsrf.mockImplementation(
+      async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === '/api/feeds/preview') {
+          return Response.json({
+            inputUrl: 'https://publisher.example.com/rss.xml',
+            normalizedUrl: 'https://publisher.example.com/rss.xml',
+            candidates: [
+              makePreviewCandidate({
+                url: 'https://publisher.example.com/rss.xml',
+                title: 'Publisher Feed',
+              }),
+            ],
+          });
+        }
+        return Response.json(
+          {
+            error: 'Invalid remove elements selector',
+            field: 'remove_selector',
+          },
+          { status: 400 },
+        );
+      },
+    );
+
+    mounted = mount(FeedSubscriptionForm, {
+      target: env.container,
+      props: { idPrefix: 'onboarding-feed' },
+    });
+    flushSync();
+
+    const urlInput = env.document.getElementById(
+      'onboarding-feed-url',
+    ) as HTMLInputElement;
+    const extractionToggle = env.document.getElementById(
+      'onboarding-feed-extraction-toggle',
+    ) as HTMLButtonElement;
+    expect(extractionToggle.getAttribute('aria-expanded')).toBe('false');
+
+    extractionToggle.click();
+    flushSync();
+    const removeInput = env.document.getElementById(
+      'onboarding-feed-remove-selector',
+    ) as HTMLInputElement;
+    setInputValue(urlInput, 'https://publisher.example.com/rss.xml');
+    setInputValue(removeInput, '.ads, [unclosed');
+    flushSync();
+    expect(extractionToggle.textContent).toContain('Configured');
+
+    extractionToggle.click();
+    flushSync();
+    expect(extractionToggle.getAttribute('aria-expanded')).toBe('false');
+    expect(extractionToggle.textContent).toContain('Configured');
+
+    const form = env.container.querySelector('form') as HTMLFormElement;
+    const submitBtn = env.document.getElementById(
+      'onboarding-feed-submit',
+    ) as HTMLButtonElement;
+    submitBtn.focus();
+    form.dispatchEvent(
+      new Event('submit', { bubbles: true, cancelable: true }),
+    );
+    await vi.waitFor(() => {
+      flushSync();
+      expect(env.container.textContent).toContain('Feed preview');
+    });
+    await tick();
+    flushSync();
+
+    submitBtn.focus();
+    form.dispatchEvent(
+      new Event('submit', { bubbles: true, cancelable: true }),
+    );
+    await vi.waitFor(() => {
+      flushSync();
+      expect(extractionToggle.getAttribute('aria-expanded')).toBe('true');
+      const reopenedRemoveInput = env.document.getElementById(
+        'onboarding-feed-remove-selector',
+      ) as HTMLInputElement | null;
+      expect(reopenedRemoveInput?.getAttribute('aria-invalid')).toBe('true');
+      expect(env.document.activeElement).toBe(reopenedRemoveInput);
+    });
+
+    const cancelBtn = Array.from(env.container.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.trim() === 'Cancel',
+    ) as HTMLButtonElement;
+    cancelBtn.click();
+    await tick();
+    flushSync();
+    expect(extractionToggle.getAttribute('aria-expanded')).toBe('false');
+    expect(extractionToggle.textContent).not.toContain('Configured');
   });
 });
