@@ -94,6 +94,7 @@ export {
   type OfflineVisibilityOptions,
 } from './state';
 export {
+  clearOfflineSearchTokenCache,
   searchCachedArticles,
   type CachedSearchResult,
   type SearchCachedArticlesOptions,
