@@ -5421,6 +5421,162 @@ describe('feed ingester identity and duplicate handling', () => {
     });
   });
 
+  it('suspends a cookie-authenticated feed redirecting 301 cross-origin then 302 to /login on the first poll, tracks pendingRedirectUrl in source_metadata, omits it from OPML, and clears it on recovery', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const db = getDb();
+    const now = Date.now();
+    const { protectFeedSecret } = await import('../feed-auth');
+    const { exportOpml, importOpml } = await import('../opml');
+    const actualFetcher =
+      await vi.importActual<typeof import('./fetcher')>('./fetcher');
+    const dnsMod = await import('node:dns/promises');
+
+    db.prepare(
+      `INSERT INTO feeds (
+         id, url, title, enabled, cookie_header, source_type, source_metadata, created_at, updated_at
+       ) VALUES (?, ?, ?, 1, ?, 'rss', '{}', ?, ?)`,
+    ).run(
+      'feed-cookie-301-302-login',
+      'https://old-pub.example/private.xml',
+      'Subscriber Dispatch',
+      protectFeedSecret('sub_sid=secret-cookie-value'),
+      now,
+      now,
+    );
+
+    const dnsSpy = vi
+      .spyOn(dnsMod.default, 'lookup')
+      .mockImplementation(
+        async () => [{ address: '93.184.216.34', family: 4 }] as never,
+      );
+    const seenHeaders: Array<{ url: string; cookie: string | null }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const reqUrl =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        seenHeaders.push({
+          url: reqUrl,
+          cookie: new Headers(init?.headers).get('cookie'),
+        });
+        if (reqUrl === 'https://old-pub.example/private.xml') {
+          return new Response(null, {
+            status: 301,
+            headers: { location: 'https://new-pub.example/private.xml' },
+          });
+        }
+        if (reqUrl === 'https://new-pub.example/private.xml') {
+          return new Response(null, {
+            status: 302,
+            headers: { location: 'https://new-pub.example/login' },
+          });
+        }
+        return new Response('<!doctype html><html><body>Login</body></html>', {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        });
+      }),
+    );
+    vi.mocked(fetchFeed).mockImplementation(actualFetcher.fetchFeed);
+
+    try {
+      const firstPoll = await ingestFeed({
+        feedId: 'feed-cookie-301-302-login',
+      });
+      expect(firstPoll).toMatchObject({
+        success: false,
+        permanentFailure: true,
+        error:
+          'Feed permanently redirects to a new origin (https://new-pub.example/private.xml); update the URL and re-enter credentials in Feed Settings to authorize forwarding.',
+      });
+      expect(seenHeaders).toEqual([
+        {
+          url: 'https://old-pub.example/private.xml',
+          cookie: 'sub_sid=secret-cookie-value',
+        },
+        { url: 'https://new-pub.example/private.xml', cookie: null },
+        { url: 'https://new-pub.example/login', cookie: null },
+      ]);
+
+      const suspendedRow = db
+        .prepare(
+          'SELECT url, error_count, poll_suspended_reason, source_metadata, last_error FROM feeds WHERE id = ?',
+        )
+        .get('feed-cookie-301-302-login') as {
+        url: string;
+        error_count: number;
+        poll_suspended_reason: string | null;
+        source_metadata: string;
+        last_error: string;
+      };
+      expect(suspendedRow).toMatchObject({
+        url: 'https://old-pub.example/private.xml',
+        error_count: 1,
+        poll_suspended_reason: 'auth_redirect',
+      });
+      expect(JSON.parse(suspendedRow.source_metadata)).toEqual({
+        pendingRedirectUrl: 'https://new-pub.example/private.xml',
+      });
+
+      // OPML export omits pending redirect metadata and encrypted secrets
+      const exportedXml = exportOpml();
+      expect(exportedXml).toContain('https://old-pub.example/private.xml');
+      expect(exportedXml).not.toContain('https://new-pub.example/private.xml');
+      expect(exportedXml).not.toContain('pendingRedirectUrl');
+      expect(exportedXml).not.toContain('secret-cookie-value');
+
+      // Automatic unforced poll skips the suspended feed; forced retry after publisher rollback clears pendingRedirectUrl
+      const skippedPoll = await ingestFeed({
+        feedId: 'feed-cookie-301-302-login',
+      });
+      expect(skippedPoll.skipped).toBe(true);
+
+      vi.mocked(fetchFeed).mockResolvedValueOnce({
+        success: true,
+        httpStatus: 200,
+        subscriptionUrl: 'https://old-pub.example/private.xml',
+        items: [],
+      });
+      const recovered = await ingestFeed({
+        feedId: 'feed-cookie-301-302-login',
+        force: true,
+      });
+      expect(recovered.success).toBe(true);
+      const recoveredRow = db
+        .prepare(
+          'SELECT poll_suspended_reason, source_metadata FROM feeds WHERE id = ?',
+        )
+        .get('feed-cookie-301-302-login') as {
+        poll_suspended_reason: string | null;
+        source_metadata: string;
+      };
+      expect(recoveredRow).toEqual({
+        poll_suspended_reason: null,
+        source_metadata: '{}',
+      });
+
+      // OPML re-import matching via redirected_from_url stays intact
+      db.prepare(
+        'UPDATE feeds SET url = ?, redirected_from_url = ? WHERE id = ?',
+      ).run(
+        'https://new-pub.example/private.xml',
+        'https://old-pub.example/private.xml',
+        'feed-cookie-301-302-login',
+      );
+      const reimported = importOpml(exportedXml);
+      expect(reimported.added).toBe(0);
+    } finally {
+      dnsSpy.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('heals misclassified full and summary provenance on unread active-poll entries while preserving saved, crawled, read, and rotated-out rows', async () => {
     const { fetchFeed } = await import('./fetcher');
     const { ingestFeed } = await import('./ingester');
@@ -5586,5 +5742,868 @@ describe('feed ingester identity and duplicate handling', () => {
     // Healed 'full' -> 'summary' enqueued crawl, while healed 'summary' -> 'full' cancelled its redundant queued crawl
     expect(queuedCrawlIds).toContain('art-mis-full');
     expect(queuedCrawlIds).not.toContain('art-mis-summary');
+  });
+
+  it('reads live error_count inside failure transactions so concurrent manual resets do not falsely trigger error_limit, and settles unforced queued jobs on suspension', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, error_count, created_at, updated_at)
+       VALUES ('feed-live-http-err', 'https://live-http.example/rss', 'Live HTTP', 1, 9, ?, ?),
+              ('feed-live-throw-err', 'https://live-throw.example/rss', 'Live Throw', 1, 9, ?, ?),
+              ('feed-susp-queue-clean', 'https://susp-clean.example/rss', 'Susp Clean', 1, 9, ?, ?)`,
+    ).run(now, now, now, now, now, now);
+
+    // 1. Concurrent reset of error_count = 0 while HTTP failure fetch is mid-flight
+    vi.mocked(fetchFeed).mockImplementationOnce(async () => {
+      db.prepare(
+        'UPDATE feeds SET error_count = 0, poll_suspended_reason = NULL WHERE id = ?',
+      ).run('feed-live-http-err');
+      return {
+        success: false,
+        items: [],
+        httpStatus: 502,
+        error: 'HTTP 502 Bad Gateway',
+      };
+    });
+    const httpErrRes = await ingestFeed({
+      feedId: 'feed-live-http-err',
+      now,
+    });
+    expect(httpErrRes).toMatchObject({
+      success: false,
+      permanentFailure: false,
+    });
+    expect(
+      db
+        .prepare(
+          'SELECT error_count, poll_suspended_reason FROM feeds WHERE id = ?',
+        )
+        .get('feed-live-http-err'),
+    ).toEqual({
+      error_count: 1,
+      poll_suspended_reason: null,
+    });
+
+    // 2. Concurrent reset of error_count = 0 while fetchFeed throws into catch block
+    vi.mocked(fetchFeed).mockImplementationOnce(async () => {
+      db.prepare(
+        'UPDATE feeds SET error_count = 0, poll_suspended_reason = NULL WHERE id = ?',
+      ).run('feed-live-throw-err');
+      throw new Error('Socket hang up');
+    });
+    const throwErrRes = await ingestFeed({
+      feedId: 'feed-live-throw-err',
+      now,
+    });
+    expect(throwErrRes.success).toBe(false);
+    expect(throwErrRes.permanentFailure).toBeUndefined();
+    expect(
+      db
+        .prepare(
+          'SELECT error_count, poll_suspended_reason FROM feeds WHERE id = ?',
+        )
+        .get('feed-live-throw-err'),
+    ).toEqual({
+      error_count: 1,
+      poll_suspended_reason: null,
+    });
+
+    // 3. Suspension deletes plain unforced queued jobs, transitions retryAt > now unforced queued jobs to failed, and keeps forced queued jobs
+    const preservedRetryAt = now + 120_000;
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, scheduled_at, created_at)
+       VALUES ('q-plain-unforced', 'feed_fetch', 'queued', ?, '{}', '', 0, 4, ?, ?),
+              ('q-retry-unforced', 'feed_fetch', 'queued', ?, ?, '', 1, 4, ?, ?),
+              ('q-forced-keep', 'feed_fetch', 'queued', ?, '{}', '', 0, 4, ?, ?)`,
+    ).run(
+      JSON.stringify({ feedId: 'feed-susp-queue-clean' }),
+      now + 1_000,
+      now,
+      JSON.stringify({ feedId: 'feed-susp-queue-clean' }),
+      JSON.stringify({ retryAt: preservedRetryAt }),
+      preservedRetryAt,
+      now,
+      JSON.stringify({ feedId: 'feed-susp-queue-clean', force: true }),
+      now + 500,
+      now,
+    );
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: false,
+      items: [],
+      httpStatus: 500,
+      error: 'HTTP 500 Internal Server Error',
+    });
+    await ingestFeed({ feedId: 'feed-susp-queue-clean', now });
+
+    expect(
+      db
+        .prepare('SELECT status FROM jobs WHERE id = ?')
+        .get('q-plain-unforced'),
+    ).toBeUndefined();
+    expect(
+      db
+        .prepare('SELECT status, result FROM jobs WHERE id = ?')
+        .get('q-retry-unforced'),
+    ).toEqual({
+      status: 'failed',
+      result: JSON.stringify({ retryAt: preservedRetryAt }),
+    });
+    expect(
+      db.prepare('SELECT status FROM jobs WHERE id = ?').get('q-forced-keep'),
+    ).toEqual({ status: 'queued' });
+  });
+
+  it('coalesces multi-article ignored summary churn updates into a single app_settings snapshot delta write and preserves hashes across restart', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { normalizeArticlePromptInput, normalizeArticleRankingInput } =
+      await import('#lib/server/ai/prompts.ts');
+    const {
+      markTrackedReadyRowsWithChangedPromptsStale,
+      recordPromptSnapshot,
+      resetInMemoryPromptSnapshots,
+    } = await import('#lib/server/ai/prompt-snapshots.ts');
+
+    const db = getDb();
+    const now = Date.now();
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-churn-batch',
+      'https://churn-batch.example/rss.xml',
+      'Churn Batch Feed',
+      now,
+      now,
+    );
+
+    const items: Array<{
+      guid: string;
+      url: string;
+      title: string;
+      summary: string;
+      content: string;
+      categories: string[];
+    }> = [];
+
+    for (let i = 0; i < 8; i += 1) {
+      const artId = `churn-batch-art-${i}`;
+      const body = `<p>Substantive full publisher article body for story ${i} with unchanged core prose.</p>`;
+      const initialSummary = `Points: 10 | Comments: 4`;
+      db.prepare(
+        `INSERT INTO articles
+         (id, feed_id, guid, url, title, summary, content, body_origin, read, saved, hidden, fetched_at, created_at, updated_at)
+         VALUES (?, 'feed-churn-batch', ?, ?, ?, ?, ?, 'full', 0, 0, 0, ?, ?, ?)`,
+      ).run(
+        artId,
+        `churn-guid-${i}`,
+        `https://churn-batch.example/posts/${i}`,
+        `Churn Story ${i}`,
+        initialSummary,
+        body,
+        now - 1_000,
+        now - 1_000,
+        now - 1_000,
+      );
+      db.prepare(
+        `INSERT INTO article_ai_metadata
+         (id, article_id, summary, analysis_status, processed_at, created_at)
+         VALUES (?, ?, ?, 'ready', ?, ?)`,
+      ).run(
+        `churn-meta-${i}`,
+        artId,
+        `AI Summary ${i}`,
+        now - 500,
+        now - 1_000,
+      );
+      recordPromptSnapshot(
+        db,
+        artId,
+        {
+          metadataId: `churn-meta-${i}`,
+          createdAt: now - 1_000,
+          revision: 1,
+          promptInput: normalizeArticlePromptInput({
+            title: `Churn Story ${i}`,
+            author: '',
+            categories: '[]',
+            summary: initialSummary,
+            content: body,
+          }),
+          rankingInput: normalizeArticleRankingInput({
+            title: `Churn Story ${i}`,
+            author: '',
+            categories: '[]',
+            summary: initialSummary,
+            aiSummary: `AI Summary ${i}`,
+            content: body,
+          }),
+          verifiedArticleUpdatedAt: now - 1_000,
+        },
+        now - 500,
+      );
+      items.push({
+        guid: `churn-guid-${i}`,
+        url: `https://churn-batch.example/posts/${i}`,
+        title: `Churn Story ${i}`,
+        summary: `Points: ${42 + i} | Comments: ${19 + i}`,
+        content: body,
+        categories: [],
+      });
+    }
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      httpStatus: 200,
+      items,
+    });
+
+    let snapshotAppSettingsWrites = 0;
+    const origPrepare = db.prepare.bind(db);
+    const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      const stmt = origPrepare(sql);
+      if (!sql.includes('INSERT INTO app_settings')) return stmt;
+      return new Proxy(stmt, {
+        get(target, prop, receiver) {
+          const orig = Reflect.get(target, prop, receiver);
+          if (prop === 'run' && typeof orig === 'function') {
+            return (...args: unknown[]) => {
+              if (String(args[0] ?? '').startsWith('ai_prompt_snapshots')) {
+                snapshotAppSettingsWrites += 1;
+              }
+              return orig.apply(target, args);
+            };
+          }
+          return typeof orig === 'function' ? orig.bind(target) : orig;
+        },
+      });
+    }) as typeof db.prepare);
+
+    try {
+      const res = await ingestFeed({
+        feedId: 'feed-churn-batch',
+        now: now + 2_000,
+      });
+      expect(res.success).toBe(true);
+      expect(res.articlesNew).toBe(0);
+      expect(res.aiEligibilityMutated).toBe(false);
+      // All 8 per-article churn refreshes coalesced into a single delta write
+      expect(snapshotAppSettingsWrites).toBe(1);
+    } finally {
+      prepareSpy.mockRestore();
+    }
+
+    resetInMemoryPromptSnapshots();
+    expect(markTrackedReadyRowsWithChangedPromptsStale(db, now + 3_000)).toBe(
+      0,
+    );
+  });
+
+  it('queues forced crawls stamped with removeSelector on subscribe and poll for full-HTML feeds, strips clutter from articles and FTS5, and stays within SQL statement budgets', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { commitFetchedFeedResult, ingestFeed } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const archiveMod = await import('#lib/server/archive.ts');
+    const { runDueJobs } = await import('./job-queue');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, enabled, fetch_full_text, css_selector, remove_selector, use_proxy, created_at, updated_at
+      ) VALUES ('feed-full-remove', 'https://93.184.216.34/rss.xml', 'Full HTML Cluttered Feed', 1, 1, '', ' .sponsor-box, aside.related ', 0, ?, ?)`,
+    ).run(now, now);
+
+    const makeFullRssItem = (idx: number) => ({
+      guid: `full-rm-${idx}`,
+      url: `https://93.184.216.34/posts/${idx}`,
+      title: `Kernel Dispatch ${idx}`,
+      summary: `Short summary ${idx}.`,
+      content: `<article><p>${`Detailed full RSS editorial paragraph ${idx} covering scheduler latency and lock contention. `.repeat(6)}</p><div class="sponsor-box"><p>Exclusive sponsorwidgetpromo offer code for subscribers.</p></div></article>`,
+      categories: [],
+    });
+
+    // 1. Subscribe path (commitFetchedFeedResult without logId) on 200 full-HTML items stays <= 35 prepared statements and stamps removeSelector + force: true
+    const origPrepare = db.prepare.bind(db);
+    const commitSql: string[] = [];
+    const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      const stmt = origPrepare(sql);
+      return new Proxy(stmt, {
+        get(target, prop, receiver) {
+          const val = Reflect.get(target, prop, receiver);
+          if (prop === 'run' || prop === 'get' || prop === 'all') {
+            return (...args: unknown[]) => {
+              commitSql.push(sql);
+              return (val as (...a: unknown[]) => unknown).apply(target, args);
+            };
+          }
+          return typeof val === 'function' ? val.bind(target) : val;
+        },
+      });
+    }) as typeof db.prepare);
+
+    const items200 = Array.from({ length: 200 }, (_, i) =>
+      makeFullRssItem(i + 1),
+    );
+    const subRes = commitFetchedFeedResult({
+      feedId: 'feed-full-remove',
+      fetchResult: {
+        success: true,
+        title: 'Full HTML Cluttered Feed',
+        items: items200,
+      },
+      startedAt: now,
+    });
+    prepareSpy.mockRestore();
+
+    expect(subRes.articlesNew).toBe(200);
+    expect(commitSql.length).toBeLessThanOrEqual(35);
+
+    const sampleQueued = db
+      .prepare(
+        `SELECT payload FROM jobs
+         WHERE type = 'article_crawl' AND status = 'queued'
+         ORDER BY created_at ASC LIMIT 1`,
+      )
+      .pluck()
+      .get() as string;
+    expect(JSON.parse(sampleQueued)).toMatchObject({
+      feedId: 'feed-full-remove',
+      cssSelector: '',
+      removeSelector: '.sponsor-box, aside.related',
+      useProxy: false,
+      force: true,
+    });
+
+    // Clear bulk items and test end-to-end poll + crawl + FTS5 stripping on a fresh polled full-HTML item
+    db.prepare("DELETE FROM jobs WHERE type = 'article_crawl'").run();
+    db.prepare("DELETE FROM articles WHERE feed_id = 'feed-full-remove'").run();
+
+    const pollItem = makeFullRssItem(999);
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      title: 'Full HTML Cluttered Feed',
+      items: [pollItem],
+    });
+    const pollRes = await ingestFeed({ feedId: 'feed-full-remove' });
+    expect(pollRes.articlesNew).toBe(1);
+
+    const publisherHtml = `<!doctype html><html><head><title>Kernel Dispatch 999</title></head><body><article><h1>Kernel Dispatch 999</h1><p>${'Clean publisher editorial prose explaining scheduler latency and lock contention in depth. '.repeat(4)}</p><div class="sponsor-box"><p>Exclusive sponsorwidgetpromo offer code for subscribers.</p></div><aside class="related"><p>Clickbait sidebar item.</p></aside></article></body></html>`;
+    const fetchSpy = vi
+      .spyOn(archiveMod, 'fetchPublisherArticle')
+      .mockImplementationOnce(async (_url, _proxy, cssSel, removeSel) => {
+        expect(cssSel).toBeUndefined();
+        expect(removeSel).toBe('.sponsor-box, aside.related');
+        const domCleaned = `<p>${'Clean publisher editorial prose explaining scheduler latency and lock contention in depth. '.repeat(4)}</p>`;
+        expect(publisherHtml).toContain('sponsorwidgetpromo');
+        return {
+          title: 'Kernel Dispatch 999',
+          content: domCleaned,
+          removedSelectorMatched: true,
+        };
+      });
+
+    try {
+      await runDueJobs({ types: ['article_crawl'], maxJobs: 4 });
+    } finally {
+      fetchSpy.mockRestore();
+    }
+
+    const updatedArticle = db
+      .prepare(
+        "SELECT content, body_origin FROM articles WHERE feed_id = 'feed-full-remove'",
+      )
+      .get() as { content: string; body_origin: string };
+    expect(updatedArticle.body_origin).toBe('crawled');
+    expect(updatedArticle.content).toContain('Clean publisher editorial prose');
+    expect(updatedArticle.content).not.toContain('sponsorwidgetpromo');
+
+    const sponsorFtsCount = db
+      .prepare(
+        "SELECT COUNT(*) FROM article_search WHERE article_search MATCH 'sponsorwidgetpromo'",
+      )
+      .pluck()
+      .get() as number;
+    const editorialFtsCount = db
+      .prepare(
+        "SELECT COUNT(*) FROM article_search WHERE article_search MATCH 'scheduler'",
+      )
+      .pluck()
+      .get() as number;
+    expect(sponsorFtsCount).toBe(0);
+    expect(editorialFtsCount).toBe(1);
+
+    // Subsequent poll with unchanged item stays <= 15 prepared statements and queues 0 duplicate crawls
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      title: 'Full HTML Cluttered Feed',
+      items: [pollItem],
+    });
+    const pollSql: string[] = [];
+    const pollSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      const stmt = origPrepare(sql);
+      return new Proxy(stmt, {
+        get(target, prop, receiver) {
+          const val = Reflect.get(target, prop, receiver);
+          if (prop === 'run' || prop === 'get' || prop === 'all') {
+            return (...args: unknown[]) => {
+              pollSql.push(sql);
+              return (val as (...a: unknown[]) => unknown).apply(target, args);
+            };
+          }
+          return typeof val === 'function' ? val.bind(target) : val;
+        },
+      });
+    }) as typeof db.prepare);
+
+    await ingestFeed({ feedId: 'feed-full-remove' });
+    pollSpy.mockRestore();
+    expect(pollSql.length).toBeLessThanOrEqual(15);
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE type = 'article_crawl' AND status = 'queued'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(0);
+  });
+
+  it('queues forced crawls on remove_selector feeds, defers body-based auto-hides, holds AI and Jev, and leaves fetch_full_text=0 feeds unchanged', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const preferencesMock = await import('#lib/server/preferences.ts');
+    const actualPreferences = await vi.importActual<
+      typeof import('#lib/server/preferences.ts')
+    >('#lib/server/preferences.ts');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+    const originalJevApiKey = process.env.JEV_API_KEY;
+    process.env.JEV_API_KEY = 'test-jev-key';
+
+    vi.mocked(preferencesMock.applyPreferenceModelToArticle).mockImplementation(
+      actualPreferences.applyPreferenceModelToArticle,
+    );
+    vi.mocked(preferencesMock.updateHeuristicScore).mockImplementation(
+      actualPreferences.updateHeuristicScore,
+    );
+
+    try {
+      const config = encrypt(JSON.stringify({ apiKey: 'fixture-key' }));
+      db.prepare(
+        'INSERT INTO provider_configs (id, provider_id, model_id, enabled, api_key_encrypted, api_key_nonce, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?, ?, ?)',
+      ).run(
+        'provider-rm-ingest',
+        'test-provider',
+        'test-model',
+        config.encrypted,
+        config.nonce,
+        now,
+        now,
+      );
+
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, css_selector, remove_selector, created_at, updated_at)
+         VALUES
+           ('feed-train-ingest', 'https://train-ingest.example/rss', 'Train Ingest', 1, 0, '', '', ?, ?),
+           ('feed-rm-ingest', 'https://rm-ingest.example/rss', 'Remove Selector Ingest', 1, 1, '', ' .obit-banner, .ad-box ', ?, ?),
+           ('feed-rm-off', 'https://rm-off.example/rss', 'Full Text Off With Remove Selector', 1, 0, '', '.obit-banner', ?, ?)`,
+      ).run(now, now, now, now, now, now);
+
+      // Train strong negative preferences for body-detected obituary content_type and sponsored categories
+      for (let i = 1; i <= 4; i += 1) {
+        db.prepare(
+          `INSERT INTO articles (id, feed_id, url, title, summary, content, categories, fetched_at, created_at, updated_at)
+           VALUES
+             (?, 'feed-train-ingest', ?, ?, 'Obituary notice', '<p>In memoriam notice.</p>', '[]', ?, ?, ?),
+             (?, 'feed-train-ingest', ?, ?, 'Partner post', '<p>Regular update.</p>', '["sponsored","advertorial"]', ?, ?, ?)`,
+        ).run(
+          `train-obit-${i}`,
+          `https://train-ingest.example/obit-${i}`,
+          `In Memoriam Notice ${i}`,
+          now - i * 1000,
+          now,
+          now,
+          `train-spon-${i}`,
+          `https://train-ingest.example/spon-${i}`,
+          `Partner Post ${i}`,
+          now - i * 1000,
+          now,
+          now,
+        );
+        actualPreferences.updatePreferenceMemoryFromInteractions([
+          { articleId: `train-obit-${i}`, type: 'thumbs_down' },
+          { articleId: `train-spon-${i}`, type: 'thumbs_down' },
+        ]);
+      }
+      db.prepare('DELETE FROM jobs').run();
+      db.prepare('DELETE FROM ranking_refresh_queue').run();
+
+      const pollutedFullHtml = `<article><p>${'Detailed distributed consensus benchmark analysis across geo-replicated clusters. '.repeat(8)}</p><aside class="obit-banner">In Memoriam: sponsored memorial notice.</aside></article>`;
+
+      // Pre-seed an existing unread 'full' item whose matching remove_selector crawl already settled as unchanged,
+      // plus a saved snapshot that must never be overwritten or re-crawled.
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, guid, url, title, summary, content, body_origin, read, saved, hidden, fetched_at, created_at, updated_at)
+         VALUES
+           ('rm-settled-existing', 'feed-rm-ingest', 'guid-settled', 'https://rm-ingest.example/settled', 'Settled Story', 'Short summary.', '<p>Initial clean full body exceeding summary length easily.</p>', 'full', 0, 0, 0, ?, ?, ?),
+           ('rm-saved-existing', 'feed-rm-ingest', 'guid-saved', 'https://rm-ingest.example/saved', 'Saved Story', 'Short summary.', '<p>Protected saved snapshot content exceeding summary.</p>', 'full', 0, 1, 0, ?, ?, ?)`,
+      ).run(
+        now - 5000,
+        now - 5000,
+        now - 5000,
+        now - 5000,
+        now - 5000,
+        now - 5000,
+      );
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, completed_at, created_at)
+         VALUES ('job-settled-rm', 'article_crawl', 'completed', ?, '{"status":"unchanged"}', 1, 3, ?, ?)`,
+      ).run(
+        JSON.stringify({
+          articleId: 'rm-settled-existing',
+          feedId: 'feed-rm-ingest',
+          cssSelector: '',
+          removeSelector: '.obit-banner, .ad-box',
+          useProxy: false,
+          force: true,
+        }),
+        now - 4000,
+        now - 4500,
+      );
+
+      vi.mocked(fetchFeed).mockResolvedValueOnce({
+        success: true,
+        items: [
+          {
+            guid: 'guid-new-full',
+            url: 'https://rm-ingest.example/new-full',
+            title: 'Geo-Replicated Consensus Benchmarks',
+            summary: 'Short summary.',
+            content: pollutedFullHtml,
+            categories: ['systems'],
+          },
+          {
+            guid: 'guid-new-sponsored',
+            url: 'https://rm-ingest.example/new-sponsored',
+            title: 'Vendor Cloud Pitch',
+            summary: 'Short summary.',
+            content: pollutedFullHtml,
+            categories: ['sponsored', 'advertorial'],
+          },
+          {
+            guid: 'guid-settled',
+            url: 'https://rm-ingest.example/settled',
+            title: 'Settled Story',
+            summary: 'Short summary.',
+            content: pollutedFullHtml,
+            categories: ['systems'],
+          },
+          {
+            guid: 'guid-saved',
+            url: 'https://rm-ingest.example/saved',
+            title: 'Saved Story',
+            summary: 'Short summary.',
+            content: pollutedFullHtml,
+            categories: ['systems'],
+          },
+        ],
+      });
+
+      const res = await ingestFeed({ feedId: 'feed-rm-ingest', now });
+      expect(res.success).toBe(true);
+      expect(res.articlesNew).toBe(2);
+
+      // 1. New 'full' item on remove_selector feed stays visible (body obituary auto-hide deferred!),
+      //    queues forced crawl with removeSelector, and holds AI + Jev jobs until crawl settles.
+      const newFullRow = db
+        .prepare(
+          'SELECT id, hidden, body_origin FROM articles WHERE guid = ? AND feed_id = ?',
+        )
+        .get('guid-new-full', 'feed-rm-ingest') as {
+        id: string;
+        hidden: number;
+        body_origin: string;
+      };
+      expect(newFullRow.hidden).toBe(0);
+      expect(newFullRow.body_origin).toBe('full');
+
+      const queuedJobsForNewFull = db
+        .prepare(
+          `SELECT type, payload FROM jobs
+           WHERE status = 'queued' AND json_extract(payload, '$.articleId') = ?`,
+        )
+        .all(newFullRow.id) as Array<{ type: string; payload: string }>;
+      expect(queuedJobsForNewFull).toHaveLength(1);
+      expect(queuedJobsForNewFull[0]?.type).toBe('article_crawl');
+      expect(JSON.parse(queuedJobsForNewFull[0]!.payload)).toEqual({
+        articleId: newFullRow.id,
+        feedId: 'feed-rm-ingest',
+        cssSelector: '',
+        removeSelector: '.obit-banner, .ad-box',
+        useProxy: false,
+        force: true,
+      });
+
+      // 2. Non-body metadata dislike (category 'sponsored') still auto-hides immediately without queuing crawl/AI/Jev.
+      const sponsoredRow = db
+        .prepare(
+          'SELECT id, hidden FROM articles WHERE guid = ? AND feed_id = ?',
+        )
+        .get('guid-new-sponsored', 'feed-rm-ingest') as {
+        id: string;
+        hidden: number;
+      };
+      expect(sponsoredRow.hidden).toBe(1);
+      expect(
+        db
+          .prepare(
+            `SELECT COUNT(*) FROM jobs WHERE status = 'queued' AND json_extract(payload, '$.articleId') = ?`,
+          )
+          .pluck()
+          .get(sponsoredRow.id),
+      ).toBe(0);
+
+      // 3. Existing item whose matching remove_selector crawl already settled as 'unchanged' is NOT left un-evaluated:
+      //    post-enqueue fallback evaluates full body preferences and auto-hides it without queuing AI/Jev.
+      expect(
+        db
+          .prepare('SELECT hidden FROM articles WHERE id = ?')
+          .pluck()
+          .get('rm-settled-existing'),
+      ).toBe(1);
+      expect(
+        db
+          .prepare(
+            `SELECT COUNT(*) FROM jobs WHERE status = 'queued' AND json_extract(payload, '$.articleId') = 'rm-settled-existing'`,
+          )
+          .pluck()
+          .get(),
+      ).toBe(0);
+
+      // 4. Saved snapshot remains protected and untouched with no crawl queued.
+      expect(
+        db
+          .prepare('SELECT content FROM articles WHERE id = ?')
+          .pluck()
+          .get('rm-saved-existing'),
+      ).toBe('<p>Protected saved snapshot content exceeding summary.</p>');
+      expect(
+        db
+          .prepare(
+            `SELECT COUNT(*) FROM jobs WHERE type = 'article_crawl' AND status = 'queued' AND json_extract(payload, '$.articleId') = 'rm-saved-existing'`,
+          )
+          .pluck()
+          .get(),
+      ).toBe(0);
+
+      // 5. fetch_full_text = 0 feed with remove_selector does NOT queue crawls and immediately evaluates body preferences.
+      vi.mocked(fetchFeed).mockResolvedValueOnce({
+        success: true,
+        items: [
+          {
+            guid: 'guid-off-full',
+            url: 'https://rm-off.example/post-1',
+            title: 'Regular Poll Only Post',
+            summary: 'Short summary.',
+            content: pollutedFullHtml,
+            categories: ['systems'],
+          },
+        ],
+      });
+      const offRes = await ingestFeed({
+        feedId: 'feed-rm-off',
+        now: now + 100,
+      });
+      expect(offRes.success).toBe(true);
+      const offRow = db
+        .prepare(
+          'SELECT id, hidden FROM articles WHERE guid = ? AND feed_id = ?',
+        )
+        .get('guid-off-full', 'feed-rm-off') as { id: string; hidden: number };
+      expect(offRow.hidden).toBe(1);
+      expect(
+        db
+          .prepare(
+            `SELECT COUNT(*) FROM jobs WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = ?`,
+          )
+          .pluck()
+          .get(offRow.id),
+      ).toBe(0);
+    } finally {
+      vi.mocked(preferencesMock.applyPreferenceModelToArticle).mockReset();
+      vi.mocked(preferencesMock.updateHeuristicScore).mockReset();
+      if (originalJevApiKey === undefined) delete process.env.JEV_API_KEY;
+      else process.env.JEV_API_KEY = originalJevApiKey;
+    }
+  });
+
+  it('preserves last_http_status on thrown catchOutcome errors, coalesces 304 headers, and distinguishes disabled guards from mid-fetch cancellations', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const loggingMod = await import('#lib/server/logging.ts');
+    const db = getDb();
+    const now = Date.now();
+    const errorSpy = vi.spyOn(loggingMod, 'recordAppError');
+
+    try {
+      // 1. Missing feed records app error and returns permanentFailure
+      const missingRes = await ingestFeed({ feedId: 'missing-feed-id' });
+      expect(missingRes).toEqual({
+        success: false,
+        articlesFound: 0,
+        articlesNew: 0,
+        error: 'Feed not found',
+        permanentFailure: true,
+      });
+      expect(errorSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          source: 'feed.ingester',
+          details: { feedId: 'missing-feed-id' },
+        }),
+      );
+
+      // 2. Entry disabled-feed guard includes error message, whereas mid-fetch disable omits error
+      db.prepare(
+        'INSERT INTO feeds (id, url, enabled, created_at, updated_at) VALUES (?, ?, 0, ?, ?), (?, ?, 1, ?, ?)',
+      ).run(
+        'feed-guard-disabled',
+        'https://disabled-guard.example/rss.xml',
+        now,
+        now,
+        'feed-mid-disable',
+        'https://mid-disable.example/rss.xml',
+        now,
+        now,
+      );
+      expect(await ingestFeed({ feedId: 'feed-guard-disabled' })).toEqual({
+        success: true,
+        articlesFound: 0,
+        articlesNew: 0,
+        skipped: true,
+        reason: 'feed_disabled',
+        status: 'completed',
+        error: 'Feed is disabled',
+      });
+
+      vi.mocked(fetchFeed).mockImplementationOnce(async () => {
+        db.prepare('UPDATE feeds SET enabled = 0 WHERE id = ?').run(
+          'feed-mid-disable',
+        );
+        return { success: true, items: [] };
+      });
+      const midCanceled = await ingestFeed({ feedId: 'feed-mid-disable' });
+      expect(midCanceled).toEqual({
+        success: true,
+        articlesFound: 0,
+        articlesNew: 0,
+        skipped: true,
+        reason: 'feed_disabled',
+        status: 'completed',
+      });
+      expect(midCanceled).not.toHaveProperty('error');
+
+      // 3. Non-redirect 304 preserves existing conditional headers via COALESCE when 304 omits them
+      db.prepare(
+        'INSERT INTO feeds (id, url, enabled, etag, last_modified_header, last_http_status, error_count, created_at, updated_at) VALUES (?, ?, 1, ?, ?, 200, 9, ?, ?)',
+      ).run(
+        'feed-catch-and-304',
+        'https://coalesce-catch.example/rss.xml',
+        '"kept-etag"',
+        'Wed, 03 Jan 2026 00:00:00 GMT',
+        now,
+        now,
+      );
+      vi.mocked(fetchFeed).mockResolvedValueOnce({
+        success: true,
+        notModified: true,
+        httpStatus: 304,
+        items: [],
+      });
+      expect(await ingestFeed({ feedId: 'feed-catch-and-304' })).toEqual({
+        success: true,
+        articlesFound: 0,
+        articlesNew: 0,
+        status: 'completed',
+        notModified: true,
+        aiEligibilityMutated: false,
+      });
+      expect(
+        db
+          .prepare(
+            'SELECT etag, last_modified_header, last_http_status, error_count FROM feeds WHERE id = ?',
+          )
+          .get('feed-catch-and-304'),
+      ).toEqual({
+        etag: '"kept-etag"',
+        last_modified_header: 'Wed, 03 Jan 2026 00:00:00 GMT',
+        last_http_status: 304,
+        error_count: 0,
+      });
+
+      // 4. Thrown catchOutcome error omits last_http_status from UPDATE feeds and suspends at 10 errors
+      db.prepare(
+        'UPDATE feeds SET error_count = 9, last_http_status = 200 WHERE id = ?',
+      ).run('feed-catch-and-304');
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, created_at)
+         VALUES ('job-nonforced', 'feed_fetch', 'queued', ?, ?),
+                ('job-forced', 'feed_fetch', 'queued', ?, ?)`,
+      ).run(
+        JSON.stringify({ feedId: 'feed-catch-and-304' }),
+        now,
+        JSON.stringify({ feedId: 'feed-catch-and-304', force: true }),
+        now,
+      );
+      vi.mocked(fetchFeed).mockRejectedValueOnce(new Error('Socket hang up'));
+      const catchRes = await ingestFeed({
+        feedId: 'feed-catch-and-304',
+        now,
+      });
+      expect(catchRes).toEqual({
+        success: false,
+        articlesFound: 0,
+        articlesNew: 0,
+        error: 'Socket hang up',
+        permanentFailure: true,
+      });
+      expect(
+        db
+          .prepare(
+            'SELECT error_count, last_http_status, poll_suspended_reason, last_fetch_status FROM feeds WHERE id = ?',
+          )
+          .get('feed-catch-and-304'),
+      ).toEqual({
+        error_count: 10,
+        last_http_status: 200,
+        poll_suspended_reason: 'error_limit',
+        last_fetch_status: 'error',
+      });
+      expect(
+        db
+          .prepare(
+            "SELECT id FROM jobs WHERE status = 'queued' ORDER BY id ASC",
+          )
+          .pluck()
+          .all(),
+      ).toEqual(['job-forced']);
+    } finally {
+      errorSpy.mockRestore();
+    }
   });
 });

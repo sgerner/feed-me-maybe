@@ -1,15 +1,42 @@
 <script lang="ts">
   import { refreshAll } from '$app/navigation';
-  import { tick } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { enhance } from '$app/forms';
   import ThemeChooser from '#lib/components/ThemeChooser.svelte';
   import OpmlImportSummary from '#lib/components/OpmlImportSummary.svelte';
   import { ARTICLE_OPEN_MODES } from '#lib/constants/article-open-modes.ts';
   import { THEMES } from '#lib/stores/theme.svelte.ts';
+  import {
+    ARTICLE_SORT_OPTIONS,
+    FEED_FILTER_OPTIONS,
+  } from '#lib/constants/article-sort.ts';
   import { fly } from 'svelte/transition';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
-  import { importOpmlWithToasts, type OpmlImportResult } from '#lib/feeds.ts';
-  import { createFocusGuard } from '#lib/utils/focus.ts';
+  import {
+    importOpmlUrlWithToasts,
+    importOpmlWithToasts,
+    type OpmlImportResult,
+  } from '#lib/feeds.ts';
+  import {
+    createFocusGuard,
+    escapeDismiss,
+    findElementById,
+    guardAriaDisabledClick,
+    guardAriaDisabledKeydown,
+  } from '#lib/utils/focus.ts';
+  import {
+    DEFAULT_SPEECH_AUTO_ADVANCE,
+    getAvailableSpeechVoices,
+    groupSpeechVoicesByLanguage,
+    readStoredSpeechAutoAdvance,
+    readStoredSpeechVoice,
+    SPEECH_AUTO_ADVANCE_STORAGE_KEY,
+    SPEECH_PREFERENCES_CHANGED_EVENT,
+    SPEECH_VOICE_STORAGE_KEY,
+    syncSelectElementValue,
+    writeStoredSpeechAutoAdvance,
+    writeStoredSpeechVoice,
+  } from '#lib/utils/reader-tts.ts';
 
   let { data, form } = $props();
   let rankingProvider = $state<'jev' | 'subq'>('jev');
@@ -36,14 +63,19 @@
   }
 
   async function cancelRankingProviderSwitch() {
+    if (savingRankingProvider) return;
     confirmingProviderChange = false;
     await tick();
     document.getElementById('save-ranking-provider-trigger')?.focus();
   }
 
-  async function saveRankingProvider() {
+  async function saveRankingProvider(triggerEl?: HTMLElement | null) {
+    if (savingRankingProvider) return;
+    const targetProvider = rankingProvider;
+    const focusGuard = createFocusGuard(
+      triggerEl ?? (() => findElementById('confirm-ranking-provider-switch')),
+    );
     savingRankingProvider = true;
-    confirmingProviderChange = false;
     rankingProviderMessage = '';
     try {
       const response = await fetchWithCsrf('/api/settings', {
@@ -51,7 +83,7 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           key: 'ranking_provider',
-          value: rankingProvider,
+          value: targetProvider,
         }),
       });
       const result = await response.json();
@@ -60,7 +92,8 @@
           result.message || result.error || 'Could not save ranking provider.';
         return;
       }
-      savedRankingProvider = result.provider || rankingProvider;
+      savedRankingProvider = result.provider || targetProvider;
+      rankingProvider = savedRankingProvider;
       rankingProviderMessage = result.configured
         ? result.message || 'Ranking provider saved.'
         : 'Provider saved, but its server-side API key is missing. Scores remain queued until a key is configured.';
@@ -68,6 +101,11 @@
       rankingProviderMessage = 'Could not save ranking provider.';
     } finally {
       savingRankingProvider = false;
+      confirmingProviderChange = false;
+      await tick();
+      focusGuard.restore(() =>
+        findElementById('save-ranking-provider-trigger'),
+      );
     }
   }
 
@@ -83,6 +121,87 @@
   let opmlErrorsOpen = $state(false);
   let opmlErrorsDetailsEl = $state<HTMLDetailsElement | null>(null);
   let importOpmlButtonEl = $state<HTMLButtonElement | null>(null);
+  let speechVoices = $state<SpeechSynthesisVoice[]>([]);
+  let preferredSpeechVoice = $state('');
+  let speechAutoAdvance = $state(DEFAULT_SPEECH_AUTO_ADVANCE);
+
+  const groupedSpeechVoices = $derived(
+    groupSpeechVoicesByLanguage(
+      speechVoices,
+      typeof document !== 'undefined' ? document.documentElement.lang : null,
+    ),
+  );
+  const selectedSpeechVoice = $derived.by(() => {
+    if (!preferredSpeechVoice) return '';
+    if (speechVoices.length === 0) return preferredSpeechVoice;
+    const matched = speechVoices.find(
+      (voice) =>
+        voice.voiceURI === preferredSpeechVoice ||
+        voice.name === preferredSpeechVoice,
+    );
+    return matched ? matched.voiceURI || matched.name : '';
+  });
+
+  onMount(() => {
+    preferredSpeechVoice = readStoredSpeechVoice();
+    speechAutoAdvance = readStoredSpeechAutoAdvance();
+    speechVoices = getAvailableSpeechVoices();
+
+    const refreshVoices = () => {
+      speechVoices = getAvailableSpeechVoices();
+    };
+    const syncSpeechPreferences = (event?: Event) => {
+      if (
+        event &&
+        'key' in event &&
+        (event as StorageEvent).key !== null &&
+        (event as StorageEvent).key !== SPEECH_VOICE_STORAGE_KEY &&
+        (event as StorageEvent).key !== SPEECH_AUTO_ADVANCE_STORAGE_KEY
+      ) {
+        return;
+      }
+      preferredSpeechVoice = readStoredSpeechVoice();
+      speechAutoAdvance = readStoredSpeechAutoAdvance();
+    };
+
+    const synth = 'speechSynthesis' in window ? window.speechSynthesis : null;
+    if (synth && typeof synth.addEventListener === 'function') {
+      synth.addEventListener('voiceschanged', refreshVoices);
+    }
+    window.addEventListener('storage', syncSpeechPreferences);
+    window.addEventListener(
+      SPEECH_PREFERENCES_CHANGED_EVENT,
+      syncSpeechPreferences,
+    );
+
+    return () => {
+      if (synth && typeof synth.removeEventListener === 'function') {
+        synth.removeEventListener('voiceschanged', refreshVoices);
+      }
+      window.removeEventListener('storage', syncSpeechPreferences);
+      window.removeEventListener(
+        SPEECH_PREFERENCES_CHANGED_EVENT,
+        syncSpeechPreferences,
+      );
+    };
+  });
+
+  function handleSettingsVoiceChange(event: Event): void {
+    const selectEl = event.currentTarget as HTMLSelectElement | null;
+    if (!selectEl) return;
+    preferredSpeechVoice = writeStoredSpeechVoice(selectEl.value);
+  }
+
+  function handleSettingsAutoAdvanceChange(event: Event): void {
+    const checkboxEl = event.currentTarget as HTMLInputElement | null;
+    if (!checkboxEl) return;
+    speechAutoAdvance = writeStoredSpeechAutoAdvance(checkboxEl.checked);
+  }
+
+  let remoteOpmlUrl = $state('');
+  let remoteOpmlInputEl = $state<HTMLInputElement | null>(null);
+  let remoteOpmlSubmitEl = $state<HTMLButtonElement | null>(null);
+  let opmlDismissRestoreTarget = $state<'file' | 'url'>('file');
 
   async function dismissOpmlSummary(trigger?: HTMLElement | null) {
     const focusGuard = createFocusGuard(trigger);
@@ -90,14 +209,23 @@
     opmlImportError = '';
     opmlErrorsOpen = false;
     await tick();
-    focusGuard.restore([() => importOpmlButtonEl]);
+    focusGuard.restore([
+      () =>
+        opmlDismissRestoreTarget === 'url'
+          ? (remoteOpmlInputEl ?? importOpmlButtonEl)
+          : importOpmlButtonEl,
+      () => importOpmlButtonEl,
+    ]);
   }
 
-  function importOpml() {
-    importOpmlWithToasts({
+  function buildSettingsOpmlImportOptions(
+    triggerTarget: () => HTMLElement | null,
+    clearUrlOnCleanSuccess = false,
+  ) {
+    return {
       userScope: String(data.userId || 'admin'),
       isBusy: () => importingOpml,
-      setBusy: (busy) => {
+      setBusy: (busy: boolean) => {
         importingOpml = busy;
       },
       onStart: () => {
@@ -105,15 +233,18 @@
         opmlImportError = '';
         opmlErrorsOpen = false;
       },
-      onError: (message) => {
+      onError: (message: string) => {
         dataPrivacyOpen = true;
         opmlImportError = message;
       },
-      onResult: (result) => {
+      onResult: (result: OpmlImportResult) => {
         dataPrivacyOpen = true;
         opmlImportResult = result;
         opmlErrorsOpen =
           result.added + result.updated === 0 && result.errors.length > 0;
+        if (clearUrlOnCleanSuccess && result.errors.length === 0) {
+          remoteOpmlUrl = '';
+        }
       },
       onInspectErrors: async () => {
         dataPrivacyOpen = true;
@@ -134,8 +265,29 @@
           // Keep post-import summary and error disclosure if background refresh fails.
         }
       },
-      trigger: () => importOpmlButtonEl,
-    });
+      trigger: triggerTarget,
+    };
+  }
+
+  function importOpml() {
+    opmlDismissRestoreTarget = 'file';
+    importOpmlWithToasts(
+      buildSettingsOpmlImportOptions(() => importOpmlButtonEl),
+    );
+  }
+
+  async function importRemoteOpml(event: SubmitEvent) {
+    event.preventDefault();
+    const trimmed = remoteOpmlUrl.trim();
+    if (importingOpml || !trimmed) return;
+    opmlDismissRestoreTarget = 'url';
+    await importOpmlUrlWithToasts(
+      trimmed,
+      buildSettingsOpmlImportOptions(
+        () => remoteOpmlSubmitEl ?? remoteOpmlInputEl ?? importOpmlButtonEl,
+        true,
+      ),
+    );
   }
 </script>
 
@@ -193,18 +345,38 @@
         type="button"
         id="save-ranking-provider-trigger"
         class="btn preset-filled-primary-500 inline-flex min-h-11 items-center justify-center text-sm"
-        onclick={promptRankingProviderSwitch}
-        disabled={savingRankingProvider ||
+        aria-disabled={savingRankingProvider ||
           rankingProvider === savedRankingProvider}
+        aria-busy={savingRankingProvider}
+        onclick={(event) => {
+          if (
+            guardAriaDisabledClick(
+              event,
+              savingRankingProvider || rankingProvider === savedRankingProvider,
+            )
+          ) {
+            return;
+          }
+          void promptRankingProviderSwitch();
+        }}
+        onkeydown={(event) =>
+          guardAriaDisabledKeydown(
+            event,
+            savingRankingProvider || rankingProvider === savedRankingProvider,
+          )}
       >
         {savingRankingProvider ? 'Saving…' : 'Save provider'}
       </button>
     </div>
-    {#if confirmingProviderChange && rankingProvider !== savedRankingProvider}
+    {#if confirmingProviderChange && (savingRankingProvider || rankingProvider !== savedRankingProvider)}
       <div
         class="mt-3 flex flex-wrap items-center justify-between gap-3 rounded border border-warning-500/30 bg-warning-500/10 p-3 text-xs text-surface-200"
         role="group"
         aria-label="Confirm ranking provider switch"
+        use:escapeDismiss={{
+          enabled: !savingRankingProvider,
+          onEscape: () => void cancelRankingProviderSwitch(),
+        }}
       >
         <span>
           Switch to {rankingProvider === 'subq' ? 'SubQ Snap' : 'Jev'}? Existing
@@ -215,16 +387,27 @@
             type="button"
             id="confirm-ranking-provider-switch"
             class="btn preset-filled-primary-500 px-3 py-1.5 text-xs"
-            onclick={saveRankingProvider}
-            disabled={savingRankingProvider}
+            aria-disabled={savingRankingProvider}
+            aria-busy={savingRankingProvider}
+            onclick={(event) => {
+              if (guardAriaDisabledClick(event, savingRankingProvider)) return;
+              void saveRankingProvider(event.currentTarget);
+            }}
+            onkeydown={(event) =>
+              guardAriaDisabledKeydown(event, savingRankingProvider)}
           >
             Confirm switch
           </button>
           <button
             type="button"
             class="btn preset-tonal px-3 py-1.5 text-xs"
-            onclick={cancelRankingProviderSwitch}
-            disabled={savingRankingProvider}
+            aria-disabled={savingRankingProvider}
+            onclick={(event) => {
+              if (guardAriaDisabledClick(event, savingRankingProvider)) return;
+              void cancelRankingProviderSwitch();
+            }}
+            onkeydown={(event) =>
+              guardAriaDisabledKeydown(event, savingRankingProvider)}
           >
             Cancel
           </button>
@@ -283,13 +466,16 @@
         Reading
       </h2>
       <p class="mt-1 text-xs text-surface-300">
-        Choose how articles open and leave the list.
+        Choose stream sort and feed filter defaults, plus how articles open and
+        leave the list.
       </p>
     </div>
     <form
       method="POST"
       action="?/updateArticleSettings"
-      use:enhance={() => {
+      use:enhance={({ formData }) => {
+        const submittedSort = formData.get('defaultArticleSort');
+        const submittedFilter = formData.get('defaultFeedFilter');
         savingArticleSettings = true;
         articleSettingsMessage = '';
         return async ({ result, update }) => {
@@ -297,6 +483,22 @@
             await update({ reset: false });
             if (result.type === 'success') {
               articleSettingsMessage = 'Reading settings saved.';
+              if (typeof window !== 'undefined') {
+                window.dispatchEvent(
+                  new CustomEvent('feed-me-maybe:stream-defaults-saved', {
+                    detail: {
+                      sort:
+                        typeof submittedSort === 'string'
+                          ? submittedSort
+                          : undefined,
+                      feedFilter:
+                        typeof submittedFilter === 'string'
+                          ? submittedFilter
+                          : undefined,
+                    },
+                  }),
+                );
+              }
             }
           } finally {
             savingArticleSettings = false;
@@ -309,6 +511,54 @@
         : undefined}
     >
       <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
+        <label class="label">
+          <span class="mb-1 block text-xs text-surface-300">
+            Default article sort
+          </span>
+          <select
+            id="default-article-sort"
+            name="defaultArticleSort"
+            class="select glass-input text-sm"
+            value={data.defaultArticleSort ?? 'ranked'}
+            required
+            aria-invalid={form?.action === 'updateArticleSettings' &&
+            form?.field === 'defaultArticleSort'
+              ? 'true'
+              : undefined}
+            aria-describedby={form?.action === 'updateArticleSettings' &&
+            form?.error
+              ? 'article-settings-error'
+              : undefined}
+          >
+            {#each ARTICLE_SORT_OPTIONS as option (option.value)}
+              <option value={option.value}>{option.label}</option>
+            {/each}
+          </select>
+        </label>
+        <label class="label">
+          <span class="mb-1 block text-xs text-surface-300">
+            Default feed filter
+          </span>
+          <select
+            id="default-feed-filter"
+            name="defaultFeedFilter"
+            class="select glass-input text-sm"
+            value={data.defaultFeedFilter ?? 'all'}
+            required
+            aria-invalid={form?.action === 'updateArticleSettings' &&
+            form?.field === 'defaultFeedFilter'
+              ? 'true'
+              : undefined}
+            aria-describedby={form?.action === 'updateArticleSettings' &&
+            form?.error
+              ? 'article-settings-error'
+              : undefined}
+          >
+            {#each FEED_FILTER_OPTIONS as option (option.value)}
+              <option value={option.value}>{option.label}</option>
+            {/each}
+          </select>
+        </label>
         <label class="label">
           <span class="mb-1 block text-xs text-surface-300">
             Default article open mode
@@ -398,6 +648,73 @@
         {/if}
       </div>
     </form>
+
+    <div class="mt-5 border-t border-white/10 pt-4">
+      <h3
+        class="text-xs font-semibold tracking-wide text-surface-200 uppercase"
+      >
+        Read aloud
+      </h3>
+      <p class="mt-1 text-xs leading-5 text-surface-300">
+        Choose a device voice and queue handoff preference for built-in speech
+        playback. Saved on this device and available offline.
+      </p>
+      <div class="mt-3 grid grid-cols-1 gap-4 md:grid-cols-2">
+        <label class="label">
+          <span class="mb-1 block text-xs text-surface-300">
+            Speech voice
+          </span>
+          <select
+            id="speech-voice-select"
+            data-settings-speech-voice
+            class="select glass-input min-h-11 text-sm"
+            use:syncSelectElementValue={{
+              value: selectedSpeechVoice,
+              count: speechVoices.length,
+            }}
+            onchange={handleSettingsVoiceChange}
+          >
+            <option value="" selected={selectedSpeechVoice === ''}>
+              Automatic (article language)
+            </option>
+            {#if preferredSpeechVoice && speechVoices.length === 0}
+              <option
+                value={preferredSpeechVoice}
+                selected={selectedSpeechVoice === preferredSpeechVoice}
+              >
+                Saved voice ({preferredSpeechVoice})
+              </option>
+            {/if}
+            {#each groupedSpeechVoices as group (group.lang)}
+              <optgroup label={group.label}>
+                {#each group.voices as voice (voice.voiceURI || `${voice.name}-${voice.lang}`)}
+                  {@const voiceOptionValue = voice.voiceURI || voice.name}
+                  <option
+                    value={voiceOptionValue}
+                    selected={selectedSpeechVoice === voiceOptionValue}
+                  >
+                    {voice.name}{voice.default ? ' · Default' : ''}
+                  </option>
+                {/each}
+              </optgroup>
+            {/each}
+          </select>
+        </label>
+        <label class="flex min-h-11 items-center gap-3 md:pt-5">
+          <input
+            type="checkbox"
+            id="speech-auto-advance"
+            data-settings-speech-auto-advance
+            checked={speechAutoAdvance}
+            onchange={handleSettingsAutoAdvanceChange}
+            class="checkbox"
+          />
+          <span class="text-sm text-surface-200">
+            Auto-advance to next article while listening
+          </span>
+        </label>
+      </div>
+    </div>
   </section>
 
   <details
@@ -628,8 +945,14 @@
             bind:this={importOpmlButtonEl}
             type="button"
             class="action-btn min-h-11 px-3 py-2"
-            onclick={importOpml}
-            disabled={importingOpml}
+            aria-disabled={importingOpml}
+            aria-busy={importingOpml}
+            onclick={(event) => {
+              if (guardAriaDisabledClick(event, importingOpml)) return;
+              importOpml();
+            }}
+            onkeydown={(event) =>
+              guardAriaDisabledKeydown(event, importingOpml)}
           >
             <svg
               xmlns="http://www.w3.org/2000/svg"
@@ -647,6 +970,31 @@
             </svg>
             {importingOpml ? 'Importing…' : 'Import OPML'}
           </button>
+          <form
+            class="flex flex-1 items-center gap-2 sm:min-w-64"
+            onsubmit={(event) => void importRemoteOpml(event)}
+          >
+            <label class="sr-only" for="settings-remote-opml-url">
+              Remote OPML URL
+            </label>
+            <input
+              bind:this={remoteOpmlInputEl}
+              id="settings-remote-opml-url"
+              type="url"
+              class="input glass-input min-h-11 min-w-0 flex-1 text-xs"
+              bind:value={remoteOpmlUrl}
+              placeholder="https://…/feeds.opml"
+              disabled={importingOpml}
+            />
+            <button
+              bind:this={remoteOpmlSubmitEl}
+              type="submit"
+              class="action-btn min-h-11 shrink-0 px-3 py-2 text-xs"
+              disabled={importingOpml || !remoteOpmlUrl.trim()}
+            >
+              Import URL
+            </button>
+          </form>
           <a
             href="/api/opml/export"
             class="btn preset-filled-primary-500 inline-flex min-h-11 items-center justify-center gap-2 text-xs no-underline"

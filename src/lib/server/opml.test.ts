@@ -1370,10 +1370,6 @@ describe('parseOpml', () => {
         /not valid XML/i,
       ],
       [
-        '<opml><body><outline text="Unescaped & ampersand" xmlUrl="https://a.example/rss"/></body></opml>',
-        /not valid XML/i,
-      ],
-      [
         '<?xml version="1.0"?><rss version="2.0"><channel><title>Single Feed</title></channel></rss>',
         /single RSS or Atom feed.*Add feed/i,
       ],
@@ -3734,5 +3730,827 @@ describe('parseOpml', () => {
         .get(restoredIds[0], restoredIds[1]),
     ).toBe(0);
     expect(wakePoller).not.toHaveBeenCalled();
+  });
+
+  it('executes constant O(1) SQLite queries on zero-change 200-feed OPML re-imports including Reddit and redirected feeds', () => {
+    const db = getDb();
+    testDb.reset();
+    try {
+      const outlines: string[] = [];
+      for (let i = 0; i < 200; i++) {
+        if (i % 10 === 0) {
+          outlines.push(
+            `<outline text="Subreddit ${i}" type="rss" xmlUrl="https://old.reddit.com/r/topic_${i}/.rss" category="Reddit" fmmEnabled="true" fmmUseProxy="false" fmmFetchFullText="false" fmmCustomTitle="true" />`,
+          );
+        } else if (i % 7 === 0) {
+          outlines.push(
+            `<outline text="Redirected ${i}" type="rss" xmlUrl="https://canon-${i}.example/feed.xml" fmmRedirectedFromUrl="https://legacy-${i}.example/rss" category="Tech" fmmEnabled="true" fmmUseProxy="false" fmmFetchFullText="true" fmmCssSelector="article.body" fmmCustomTitle="true" />`,
+          );
+        } else {
+          outlines.push(
+            `<outline text="Feed ${i}" type="rss" xmlUrl="https://feed-${i}.example/rss.xml" category="News" fmmEnabled="true" fmmUseProxy="false" fmmFetchFullText="true" fmmCssSelector=".post-content" fmmRemoveSelector=".ads" fmmCustomTitle="true" />`,
+          );
+        }
+      }
+      const opmlXml = `<?xml version="1.0" encoding="UTF-8"?>\n<opml version="2.0"><body>\n${outlines.join('\n')}\n</body></opml>`;
+
+      const initialSummary = importOpml(opmlXml);
+      expect(initialSummary).toMatchObject({
+        imported: 200,
+        added: 200,
+        updated: 0,
+        unchanged: 0,
+        errors: [],
+      });
+
+      let queryExecutions = 0;
+      let txInvocations = 0;
+      const origPrepare = db.prepare.bind(db);
+      const origTx = db.transaction.bind(db);
+      const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+        sql: string,
+      ) => {
+        const stmt = origPrepare(sql);
+        return new Proxy(stmt, {
+          get(target, prop, receiver) {
+            const val = Reflect.get(target, prop, receiver);
+            if (
+              typeof val === 'function' &&
+              (prop === 'run' || prop === 'get' || prop === 'all')
+            ) {
+              return (...args: unknown[]) => {
+                queryExecutions += 1;
+                return (val as (...a: unknown[]) => unknown).apply(
+                  target,
+                  args,
+                );
+              };
+            }
+            return typeof val === 'function' ? val.bind(target) : val;
+          },
+        });
+      }) as typeof db.prepare);
+      const txSpy = vi.spyOn(db, 'transaction').mockImplementation(((
+        fn: (...args: unknown[]) => unknown,
+      ) => {
+        const wrapped = origTx(fn);
+        const proxyFn = ((...args: unknown[]) => {
+          txInvocations += 1;
+          return wrapped(...args);
+        }) as ReturnType<typeof db.transaction>;
+        proxyFn.deferred = ((...args: unknown[]) => {
+          txInvocations += 1;
+          return wrapped.deferred(...args);
+        }) as typeof wrapped.deferred;
+        proxyFn.immediate = ((...args: unknown[]) => {
+          txInvocations += 1;
+          return wrapped.immediate(...args);
+        }) as typeof wrapped.immediate;
+        proxyFn.exclusive = ((...args: unknown[]) => {
+          txInvocations += 1;
+          return wrapped.exclusive(...args);
+        }) as typeof wrapped.exclusive;
+        return proxyFn;
+      }) as typeof db.transaction);
+
+      let reimportSummary;
+      try {
+        reimportSummary = importOpml(opmlXml);
+      } finally {
+        prepareSpy.mockRestore();
+        txSpy.mockRestore();
+      }
+
+      expect(reimportSummary).toMatchObject({
+        imported: 0,
+        added: 0,
+        updated: 0,
+        unchanged: 200,
+        errors: [],
+        updatedFeeds: [],
+      });
+      // Exactly 1 preload SELECT and 1 outer transaction (0 per-outline savepoints or lookups)
+      expect(queryExecutions).toBe(1);
+      expect(txInvocations).toBe(1);
+    } finally {
+      testDb.reset();
+    }
+  });
+
+  it('preserves exact DB rows, summaries, secret ciphertexts, and queued jobs when duplicate OPML outlines flip fmmEnabled, fmmCssSelector, or fmmRemoveSelector', async () => {
+    const { protectFeedSecret } = await import('./feed-auth');
+    const db = getDb();
+    testDb.reset();
+    try {
+      const fixedNow = 1_700_000_000_000;
+      const origPassCipher = protectFeedSecret('same-secret');
+      const origCookieCipher = protectFeedSecret('sid=same');
+
+      const insFeed = db.prepare(
+        `INSERT INTO feeds (
+          id, url, title, custom_title, category, enabled, use_proxy, fetch_full_text,
+          css_selector, remove_selector, auth_username, auth_password, cookie_header,
+          created_at, updated_at
+        ) VALUES (?, ?, ?, 1, 'Tech', ?, 0, 1, ?, ?, 'reader', ?, ?, ?, ?)`,
+      );
+      // 1. Enabled 1 -> 0 -> 1 (net unchanged, secret ciphertexts & updated_at restored)
+      insFeed.run(
+        'flip-enabled-net-same',
+        'https://flip-en-same.example/rss',
+        'Flip En Same',
+        1,
+        'article',
+        '',
+        origPassCipher,
+        origCookieCipher,
+        fixedNow,
+        fixedNow,
+      );
+      // 2. Enabled 1 -> 0 (net disabled, cancels active feed_fetch & crawl jobs)
+      insFeed.run(
+        'flip-enabled-net-off',
+        'https://flip-en-off.example/rss',
+        'Flip En Off',
+        1,
+        'article',
+        '',
+        '',
+        '',
+        fixedNow,
+        fixedNow,
+      );
+      // 3. CssSelector '.old' -> '.mid' -> '.final' (stamps '.old' onto legacy job and queues stub crawl with '.final')
+      insFeed.run(
+        'flip-css-net-changed',
+        'https://flip-css-chg.example/rss',
+        'Flip Css Changed',
+        1,
+        '.old',
+        '',
+        '',
+        '',
+        fixedNow,
+        fixedNow,
+      );
+      // 4. CssSelector '.keep' -> '.temp' -> '.keep' (net unchanged)
+      insFeed.run(
+        'flip-css-net-same',
+        'https://flip-css-same.example/rss',
+        'Flip Css Same',
+        1,
+        '.keep',
+        '',
+        '',
+        '',
+        fixedNow,
+        fixedNow,
+      );
+      // 5. RemoveSelector '' -> '.ad' -> '.sponsor' (queues forceOverwrite backfill)
+      insFeed.run(
+        'flip-rem-net-changed',
+        'https://flip-rem-chg.example/rss',
+        'Flip Rem Changed',
+        1,
+        'article',
+        '',
+        '',
+        '',
+        fixedNow,
+        fixedNow,
+      );
+      // 6. RemoveSelector '.keep-rm' -> '' -> '.keep-rm' (net unchanged)
+      insFeed.run(
+        'flip-rem-net-same',
+        'https://flip-rem-same.example/rss',
+        'Flip Rem Same',
+        1,
+        'article',
+        '.keep-rm',
+        '',
+        '',
+        fixedNow,
+        fixedNow,
+      );
+
+      const insArt = db.prepare(
+        `INSERT INTO articles (
+          id, feed_id, url, title, summary, content, body_origin, read, saved, hidden, published_at, fetched_at, created_at, updated_at
+        ) VALUES (?, ?, ?, 'Post', 'Stub', '<p>Stub</p>', 'summary', 0, 0, 0, ?, ?, ?, ?)`,
+      );
+      insArt.run(
+        'art-en-off',
+        'flip-enabled-net-off',
+        'https://flip-en-off.example/1',
+        fixedNow,
+        fixedNow,
+        fixedNow,
+        fixedNow,
+      );
+      insArt.run(
+        'art-css-chg',
+        'flip-css-net-changed',
+        'https://flip-css-chg.example/1',
+        fixedNow,
+        fixedNow,
+        fixedNow,
+        fixedNow,
+      );
+      insArt.run(
+        'art-rem-chg',
+        'flip-rem-net-changed',
+        'https://flip-rem-chg.example/1',
+        fixedNow,
+        fixedNow,
+        fixedNow,
+        fixedNow,
+      );
+
+      // Seed active job on flip-enabled-net-off to ensure disable cancels it, and legacy completed job on flip-css-net-changed
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, scheduled_at, created_at)
+         VALUES ('job-off-crawl', 'article_crawl', 'queued', '{"articleId":"art-en-off","feedId":"flip-enabled-net-off"}', '{}', '', 0, 2, ?, ?),
+                ('job-css-legacy', 'article_crawl', 'completed', '{"articleId":"art-css-chg","feedId":"flip-css-net-changed"}', '{"upgraded":true}', '', 1, 2, ?, ?)`,
+      ).run(fixedNow, fixedNow, fixedNow, fixedNow);
+
+      const flipXml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline text="Flip En Same" xmlUrl="https://reader:temp-secret@flip-en-same.example/rss" frssCookie="sid=temp" fmmEnabled="false" />
+    <outline text="Flip En Same" xmlUrl="https://reader:same-secret@flip-en-same.example/rss" frssCookie="sid=same" fmmEnabled="true" />
+
+    <outline text="Flip En Off" xmlUrl="https://flip-en-off.example/rss" fmmEnabled="true" />
+    <outline text="Flip En Off" xmlUrl="https://flip-en-off.example/rss" fmmEnabled="false" />
+
+    <outline text="Flip Css Changed" xmlUrl="https://flip-css-chg.example/rss" fmmCssSelector=".mid" />
+    <outline text="Flip Css Changed" xmlUrl="https://flip-css-chg.example/rss" fmmCssSelector=".final" />
+
+    <outline text="Flip Css Same" xmlUrl="https://flip-css-same.example/rss" fmmCssSelector=".temp" />
+    <outline text="Flip Css Same" xmlUrl="https://flip-css-same.example/rss" fmmCssSelector=".keep" />
+
+    <outline text="Flip Rem Changed" xmlUrl="https://flip-rem-chg.example/rss" fmmRemoveSelector=".ad" />
+    <outline text="Flip Rem Changed" xmlUrl="https://flip-rem-chg.example/rss" fmmRemoveSelector=".sponsor" />
+
+    <outline text="Flip Rem Same" xmlUrl="https://flip-rem-same.example/rss" fmmRemoveSelector="" />
+    <outline text="Flip Rem Same" xmlUrl="https://flip-rem-same.example/rss" fmmRemoveSelector=".keep-rm" />
+  </body>
+</opml>`;
+
+      const summary = importOpml(flipXml);
+      expect(summary).toMatchObject({
+        imported: 3,
+        added: 0,
+        updated: 3,
+        unchanged: 3,
+        errors: [],
+      });
+      expect(summary.updatedFeeds.map((f) => f.id).sort()).toEqual([
+        'flip-css-net-changed',
+        'flip-enabled-net-off',
+        'flip-rem-net-changed',
+      ]);
+
+      // Unchanged secret & timestamp restoration
+      expect(
+        db
+          .prepare(
+            'SELECT enabled, auth_password, cookie_header, updated_at FROM feeds WHERE id = ?',
+          )
+          .get('flip-enabled-net-same'),
+      ).toEqual({
+        enabled: 1,
+        auth_password: origPassCipher,
+        cookie_header: origCookieCipher,
+        updated_at: fixedNow,
+      });
+      expect(
+        db
+          .prepare('SELECT css_selector, updated_at FROM feeds WHERE id = ?')
+          .get('flip-css-net-same'),
+      ).toEqual({ css_selector: '.keep', updated_at: fixedNow });
+      expect(
+        db
+          .prepare('SELECT remove_selector, updated_at FROM feeds WHERE id = ?')
+          .get('flip-rem-net-same'),
+      ).toEqual({ remove_selector: '.keep-rm', updated_at: fixedNow });
+
+      // Updated rows & queued/cancelled jobs
+      expect(
+        db
+          .prepare('SELECT enabled FROM feeds WHERE id = ?')
+          .get('flip-enabled-net-off'),
+      ).toEqual({ enabled: 0 });
+      expect(
+        db
+          .prepare("SELECT COUNT(*) FROM jobs WHERE id = 'job-off-crawl'")
+          .pluck()
+          .get(),
+      ).toBe(0);
+
+      expect(
+        db
+          .prepare('SELECT css_selector FROM feeds WHERE id = ?')
+          .get('flip-css-net-changed'),
+      ).toEqual({ css_selector: '.final' });
+      const cssJob = db
+        .prepare("SELECT status, payload FROM jobs WHERE id = 'job-css-legacy'")
+        .get() as { status: string; payload: string };
+      expect(cssJob.status).toBe('queued');
+      expect(JSON.parse(cssJob.payload)).toMatchObject({
+        articleId: 'art-css-chg',
+        feedId: 'flip-css-net-changed',
+        cssSelector: '.final',
+      });
+
+      expect(
+        db
+          .prepare('SELECT remove_selector FROM feeds WHERE id = ?')
+          .get('flip-rem-net-changed'),
+      ).toEqual({ remove_selector: '.sponsor' });
+      const remJob = db
+        .prepare(
+          "SELECT status, payload FROM jobs WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = 'art-rem-chg'",
+        )
+        .get() as { status: string; payload: string };
+      expect(remJob.status).toBe('queued');
+      expect(JSON.parse(remJob.payload)).toMatchObject({
+        articleId: 'art-rem-chg',
+        feedId: 'flip-rem-net-changed',
+        forceOverwrite: true,
+      });
+    } finally {
+      testDb.reset();
+    }
+  });
+
+  it('stamps prior legacy jobs, clears failed stub tombstones, and stamps all three settings without wildcards on combined OPML selector edits', () => {
+    const db = getDb();
+    const now = Date.now();
+    vi.mocked(wakePoller).mockClear();
+
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, category, enabled, use_proxy, fetch_full_text, css_selector, remove_selector, created_at, updated_at
+      ) VALUES ('opml-rm-feed', 'https://opml-selectors.example/rss.xml', 'OPML Selector Feed', 'Tech', 1, 0, 1, '.old-body', '', ?, ?)`,
+    ).run(now, now);
+
+    // Seed 26 unread crawled articles + 1 failed stub tombstone, with legacy unstamped completed jobs
+    for (let i = 1; i <= 26; i++) {
+      const ts = now - i * 1_000;
+      const artId = `opml-art-${String(i).padStart(2, '0')}`;
+      db.prepare(
+        `INSERT INTO articles (
+          id, feed_id, url, title, summary, content, body_origin, read, saved, published_at, fetched_at, created_at, updated_at
+        ) VALUES (?, 'opml-rm-feed', ?, ?, 'Teaser', '<p>Previously crawled article body with sponsor block.</p>', 'crawled', 0, 0, ?, ?, ?, ?)`,
+      ).run(
+        artId,
+        `https://opml-selectors.example/posts/${i}`,
+        `OPML Post ${i}`,
+        ts,
+        ts,
+        ts,
+        ts,
+      );
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, completed_at, created_at)
+         VALUES (?, 'article_crawl', 'completed', ?, '{"status":"upgraded","upgraded":true}', 1, 3, ?, ?)`,
+      ).run(
+        `opml-legacy-job-${i}`,
+        JSON.stringify({ articleId: artId, feedId: 'opml-rm-feed' }),
+        ts,
+        ts,
+      );
+    }
+
+    db.prepare(
+      `INSERT INTO articles (
+        id, feed_id, url, title, summary, content, body_origin, read, saved, published_at, fetched_at, created_at, updated_at
+      ) VALUES ('opml-stub-failed', 'opml-rm-feed', 'https://opml-selectors.example/posts/stub', 'Failed Stub', 'Stub', '<p>Stub</p>', 'summary', 0, 0, ?, ?, ?, ?)`,
+    ).run(now - 50_000, now - 50_000, now - 50_000, now - 50_000);
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, completed_at, created_at)
+       VALUES ('opml-stub-tombstone', 'article_crawl', 'failed', ?, '{"permanent":true,"retryable":false}', 'No content', 3, 3, ?, ?)`,
+    ).run(
+      JSON.stringify({
+        articleId: 'opml-stub-failed',
+        feedId: 'opml-rm-feed',
+      }),
+      now - 40_000,
+      now - 40_000,
+    );
+
+    const opmlXml = `<?xml version="1.0" encoding="UTF-8"?>
+      <opml version="2.0">
+        <body>
+          <outline text="Tech" title="Tech">
+            <outline type="rss" text="OPML Selector Feed" title="OPML Selector Feed"
+              xmlUrl="https://opml-selectors.example/rss.xml"
+              fmmFetchFullText="true"
+              fmmUseProxy="true"
+              fmmCssSelector="article.new-body"
+              fmmRemoveSelector=".sponsor-unit, aside.promo" />
+          </outline>
+        </body>
+      </opml>`;
+
+    const summary = importOpml(opmlXml);
+    expect(summary.errors).toEqual([]);
+    expect(summary.updated).toBe(1);
+    expect(wakePoller).toHaveBeenCalled();
+
+    // Failed stub tombstone was cleared
+    expect(
+      db.prepare("SELECT id FROM jobs WHERE id = 'opml-stub-tombstone'").get(),
+    ).toBeUndefined();
+
+    // Rank 26 settled job was stamped with previous settings (.old-body, '', false)
+    const rank26Job = db
+      .prepare(
+        "SELECT status, payload FROM jobs WHERE id = 'opml-legacy-job-26'",
+      )
+      .get() as { status: string; payload: string };
+    expect(rank26Job.status).toBe('completed');
+    expect(JSON.parse(rank26Job.payload)).toEqual({
+      articleId: 'opml-art-26',
+      feedId: 'opml-rm-feed',
+      cssSelector: '.old-body',
+      removeSelector: '',
+      useProxy: false,
+    });
+
+    // Ranks 1..25 queued forceOverwrite jobs carry all three new settings with zero wildcards
+    const queuedPayloads = db
+      .prepare(
+        "SELECT payload FROM jobs WHERE type = 'article_crawl' AND status = 'queued' AND json_extract(payload, '$.feedId') = 'opml-rm-feed'",
+      )
+      .pluck()
+      .all() as string[];
+    expect(queuedPayloads).toHaveLength(25);
+    for (const raw of queuedPayloads) {
+      expect(JSON.parse(raw)).toEqual({
+        articleId: expect.stringMatching(/^opml-art-(0[1-9]|1\d|2[0-5])$/),
+        feedId: 'opml-rm-feed',
+        cssSelector: 'article.new-body',
+        removeSelector: '.sponsor-unit, aside.promo',
+        useProxy: true,
+        forceOverwrite: true,
+      });
+    }
+  });
+  it('normalizes feed:// URIs and @user@domain Mastodon handles during OPML import without misinterpreting handles as Basic Auth credentials', () => {
+    const db = getDb();
+
+    const opmlXml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline text="Fediverse &amp; Podcasts">
+      <outline text="Example Feed Scheme" xmlUrl="feed://discovery-opml.example.com/rss.xml" />
+      <outline text="Example Feed HTTPS" xmlUrl="feed:https://discovery-opml.example.com/atom.xml" />
+      <outline text="Example Feed HTTP" xmlUrl="feed:http://legacy.discovery-opml.example.com/rss" />
+      <outline text="Eugen Rochko" xmlUrl="@Gargron@mastodon.social" />
+      <outline text="Protected Podcast" xmlUrl="feed://patron:s3cr3t@members.discovery-opml.example.com/private.xml" />
+      <outline text="Blocked Loopback" xmlUrl="feed://127.0.0.1/private.xml" />
+      <outline text="Blocked Handle" xmlUrl="@admin@localhost" />
+      <outline text="Blocked JS" xmlUrl="feed:javascript:alert(1)" />
+    </outline>
+  </body>
+</opml>`;
+
+    const summary = importOpml(opmlXml);
+    expect(summary.added).toBe(5);
+    expect(summary.errors).toHaveLength(3);
+
+    const rows = db
+      .prepare(
+        'SELECT url, title, auth_username, auth_password FROM feeds WHERE category = ? ORDER BY url',
+      )
+      .all('Fediverse & Podcasts') as Array<{
+      url: string;
+      title: string;
+      auth_username: string;
+      auth_password: string;
+    }>;
+
+    expect(rows).toEqual([
+      {
+        url: 'http://legacy.discovery-opml.example.com/rss',
+        title: 'Example Feed HTTP',
+        auth_username: '',
+        auth_password: '',
+      },
+      {
+        url: 'https://discovery-opml.example.com/atom.xml',
+        title: 'Example Feed HTTPS',
+        auth_username: '',
+        auth_password: '',
+      },
+      {
+        url: 'https://discovery-opml.example.com/rss.xml',
+        title: 'Example Feed Scheme',
+        auth_username: '',
+        auth_password: '',
+      },
+      {
+        url: 'https://mastodon.social/@Gargron.rss',
+        title: 'Eugen Rochko',
+        auth_username: '',
+        auth_password: '',
+      },
+      {
+        url: 'https://members.discovery-opml.example.com/private.xml',
+        title: 'Protected Podcast',
+        auth_username: 'patron',
+        auth_password: expect.stringMatching(/^v1:/),
+      },
+    ]);
+
+    const exported = exportOpml();
+    expect(exported).toContain('xmlUrl="https://mastodon.social/@Gargron.rss"');
+    expect(exported).toContain(
+      'xmlUrl="https://discovery-opml.example.com/rss.xml"',
+    );
+    expect(exported).not.toContain('s3cr3t');
+  });
+  it('imports a 5-feed OPML file containing mdash, nbsp, copy, accented HTML entities, and unescaped query ampersands without aborting', () => {
+    const db = getDb();
+    db.prepare('DELETE FROM feeds').run();
+    const opml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <head><title>Real-World Export &mdash; 2026</title></head>
+  <body>
+    <!-- Comment with raw & and &mdash; stays intact -->
+    <outline text="Tech &amp; Culture">
+      <outline text="Alpha &mdash; Engineering" xmlUrl="https://alpha-ent.example/rss.xml"/>
+      <outline text="Beta&nbsp;Dispatch" xmlUrl="https://beta-ent.example/feed.xml"/>
+      <outline text="Gamma &copy; Archive" xmlUrl="https://gamma-ent.example/atom.xml"/>
+      <outline text="Delta Unescaped &amp; Query" xmlUrl="https://delta-ent.example/rss?format=xml&limit=25&copy=full"/>
+      <outline text="Caf&eacute; &AMP; R&amp;D" xmlUrl="https://epsilon-ent.example/rss?tag=news&sort=top"/>
+    </outline>
+  </body>
+</opml>`;
+
+    const summary = importOpml(opml);
+    expect(summary.errors).toEqual([]);
+    expect(summary.added).toBe(5);
+    expect(summary.imported).toBe(5);
+
+    const rows = db
+      .prepare('SELECT url, title, category FROM feeds ORDER BY url')
+      .all() as Array<{ url: string; title: string; category: string }>;
+    expect(rows).toEqual([
+      {
+        url: 'https://alpha-ent.example/rss.xml',
+        title: 'Alpha — Engineering',
+        category: 'Tech & Culture',
+      },
+      {
+        url: 'https://beta-ent.example/feed.xml',
+        title: 'Beta Dispatch',
+        category: 'Tech & Culture',
+      },
+      {
+        url: 'https://delta-ent.example/rss?format=xml&limit=25&copy=full',
+        title: 'Delta Unescaped & Query',
+        category: 'Tech & Culture',
+      },
+      {
+        url: 'https://epsilon-ent.example/rss?tag=news&sort=top',
+        title: 'Café & R&D',
+        category: 'Tech & Culture',
+      },
+      {
+        url: 'https://gamma-ent.example/atom.xml',
+        title: 'Gamma © Archive',
+        category: 'Tech & Culture',
+      },
+    ]);
+  });
+
+  it('normalizes feed:// and feed:http(s):// subscription links during OPML import while isolating invalid outlines into errors', () => {
+    const db = getDb();
+    db.prepare('DELETE FROM feeds').run();
+    const opml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline text="Legacy Feed Scheme" xmlUrl="feed://example.com/rss.xml"/>
+    <outline text="Secure Feed Scheme" xmlUrl="feed:https://example.com/feed.xml" fmmRedirectedFromUrl="feed://old-feed.example.com/rss.xml"/>
+    <outline text="Explicit HTTP Feed Scheme" xmlUrl="feed:http://plain.example.com/atom.xml"/>
+    <outline text="Blocked Loopback Feed" xmlUrl="feed://127.0.0.1/private.xml"/>
+    <outline text="Disallowed Nested Scheme" xmlUrl="feed:javascript:alert(1)"/>
+  </body>
+</opml>`;
+
+    const summary = importOpml(opml);
+    expect(summary.added).toBe(3);
+    expect(summary.errors).toHaveLength(2);
+    expect(summary.errors[0]).toContain('127.0.0.1');
+    expect(summary.errors[1]).toContain('Feed URL must use http or https');
+
+    const rows = db
+      .prepare('SELECT url, title, redirected_from_url FROM feeds ORDER BY url')
+      .all() as Array<{
+      url: string;
+      title: string;
+      redirected_from_url: string | null;
+    }>;
+    expect(rows).toEqual([
+      {
+        url: 'http://plain.example.com/atom.xml',
+        title: 'Explicit HTTP Feed Scheme',
+        redirected_from_url: null,
+      },
+      {
+        url: 'https://example.com/feed.xml',
+        title: 'Secure Feed Scheme',
+        redirected_from_url: 'https://old-feed.example.com/rss.xml',
+      },
+      {
+        url: 'https://example.com/rss.xml',
+        title: 'Legacy Feed Scheme',
+        redirected_from_url: null,
+      },
+    ]);
+  });
+
+  it('imports public remote OPML URLs via POST /api/opml/import and blocks private/loopback/oversized URLs with HTTP 400', async () => {
+    const networkMod = await import('./network');
+    const { POST } = await import('../../routes/api/opml/import/+server');
+
+    // 1. Private / loopback URLs are rejected by fetchSafe SSRF protection with HTTP 400
+    for (const unsafeUrl of [
+      'http://127.0.0.1:8080/feeds.opml',
+      'http://localhost/subscriptions.opml',
+      'http://10.0.0.5/internal.opml',
+      'http://169.254.169.254/latest/meta-data/',
+    ]) {
+      const blockedRes = await POST({
+        locals: { sessionId: 'sess-opml-remote' },
+        request: new Request('http://localhost/api/opml/import', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: unsafeUrl }),
+        }),
+      } as Parameters<typeof POST>[0]);
+      expect(blockedRes.status).toBe(400);
+      const blockedPayload = (await blockedRes.json()) as { error: string };
+      expect(blockedPayload.error).toMatch(/private network|not allowed/i);
+    }
+
+    // 2. Public remote OPML URL with ISO-8859-1 XML prolog imports subscriptions cleanly
+    const latin1RemoteXml =
+      '<?xml version="1.0" encoding="ISO-8859-1"?><opml version="2.0"><body><outline text="Caf\xe9 Remote &mdash; Daily" xmlUrl="https://remote-imported.example/rss.xml"/></body></opml>';
+    const latin1Bytes = Uint8Array.from(latin1RemoteXml, (c) =>
+      c.charCodeAt(0),
+    );
+    const fetchSafeSpy = vi
+      .spyOn(networkMod, 'fetchSafe')
+      .mockResolvedValueOnce({
+        response: new Response(latin1Bytes, {
+          status: 200,
+          headers: { 'Content-Type': 'text/x-opml' },
+        }),
+        finalUrl: 'https://public-list.example/subscriptions.opml',
+        permanentRedirect: false,
+      });
+
+    try {
+      const okRes = await POST({
+        locals: { sessionId: 'sess-opml-remote' },
+        request: new Request('http://localhost/api/opml/import', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            url: 'https://public-list.example/subscriptions.opml',
+          }),
+        }),
+      } as Parameters<typeof POST>[0]);
+      expect(okRes.status).toBe(200);
+      expect(fetchSafeSpy).toHaveBeenCalledWith(
+        'https://public-list.example/subscriptions.opml',
+        expect.any(Object),
+        expect.objectContaining({
+          maxBytes: networkMod.MAX_FEED_RESPONSE_BYTES,
+          maxRedirects: networkMod.DEFAULT_MAX_REDIRECTS,
+        }),
+      );
+      const okPayload = (await okRes.json()) as {
+        added: number;
+        errors: string[];
+      };
+      expect(okPayload.added).toBe(1);
+      expect(okPayload.errors).toEqual([]);
+
+      const db = getDb();
+      const importedRow = db
+        .prepare('SELECT title FROM feeds WHERE url = ?')
+        .get('https://remote-imported.example/rss.xml') as { title: string };
+      expect(importedRow.title).toBe('Café Remote — Daily');
+
+      // 3. Oversized response error from SafeFetchError maps to HTTP 400
+      fetchSafeSpy.mockRejectedValueOnce(
+        new networkMod.SafeFetchError(
+          'Remote response is too large',
+          'response_too_large',
+        ),
+      );
+      const largeRes = await POST({
+        locals: { sessionId: 'sess-opml-remote' },
+        request: new Request('http://localhost/api/opml/import', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            url: 'https://public-list.example/huge.opml',
+          }),
+        }),
+      } as Parameters<typeof POST>[0]);
+      expect(largeRes.status).toBe(400);
+      expect(await largeRes.json()).toEqual({
+        error: 'Remote response is too large',
+      });
+    } finally {
+      fetchSafeSpy.mockRestore();
+    }
+  });
+
+  it('filters OPML exports by Active only, category folder, or selected feed IDs while excluding paused enabled=0, retired gone_410, and encrypted secrets', async () => {
+    const db = getDb();
+    db.prepare('DELETE FROM feeds').run();
+    const { protectFeedSecret } = await import('./feed-auth');
+    const { GET } = await import('../../routes/api/opml/export/+server');
+    const now = Date.now();
+    const secretPw = ['export', 'secret', 'pw'].join('-');
+    const secretCookie = ['sid', 'secret', 'cookie'].join('=');
+    const encPw = protectFeedSecret(secretPw);
+    const encCookie = protectFeedSecret(secretCookie);
+
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, category, enabled, poll_suspended_reason,
+        auth_username, auth_password, cookie_header, created_at, updated_at
+      ) VALUES
+        ('exp-tech-active', 'https://tech-active.example/rss', 'Tech Active', 'Tech', 1, NULL, 'reader', ?, ?, ?, ?),
+        ('exp-tech-paused', 'https://tech-paused.example/rss', 'Tech Paused', 'Tech', 0, NULL, '', '', '', ?, ?),
+        ('exp-tech-410', 'https://tech-retired.example/rss', 'Tech Retired 410', 'Tech', 1, 'gone_410', '', '', '', ?, ?),
+        ('exp-news-active', 'https://news-active.example/rss', 'News Active', 'News', 1, NULL, '', '', '', ?, ?),
+        ('exp-unsorted-active', 'https://unsorted-active.example/rss', 'Unsorted Active', '', 1, NULL, '', '', '', ?, ?)`,
+    ).run(encPw, encCookie, now, now, now, now, now, now, now, now, now, now);
+
+    // Default full export includes all 5 feeds (never leaking secrets)
+    const fullRes = await GET({
+      locals: { sessionId: 'sess-export' },
+      url: new URL('http://localhost/api/opml/export'),
+    } as Parameters<typeof GET>[0]);
+    const fullXml = await fullRes.text();
+    expect(fullXml).toContain('https://tech-active.example/rss');
+    expect(fullXml).toContain('https://tech-paused.example/rss');
+    expect(fullXml).toContain('https://tech-retired.example/rss');
+    expect(fullXml).not.toContain('v1:');
+    expect(fullXml).not.toContain(secretPw);
+    expect(fullXml).not.toContain(secretCookie);
+
+    // 1. Active only filter excludes paused (enabled=0) and retired (gone_410)
+    const activeRes = await GET({
+      locals: { sessionId: 'sess-export' },
+      url: new URL('http://localhost/api/opml/export?status=active'),
+    } as Parameters<typeof GET>[0]);
+    const activeXml = await activeRes.text();
+    expect(activeXml).toContain('https://tech-active.example/rss');
+    expect(activeXml).toContain('https://news-active.example/rss');
+    expect(activeXml).toContain('https://unsorted-active.example/rss');
+    expect(activeXml).not.toContain('https://tech-paused.example/rss');
+    expect(activeXml).not.toContain('https://tech-retired.example/rss');
+    expect(activeXml).not.toContain('v1:');
+
+    // 2. Category filter excludes other categories AND paused/gone_410 by default
+    const catRes = await GET({
+      locals: { sessionId: 'sess-export' },
+      url: new URL('http://localhost/api/opml/export?category=Tech'),
+    } as Parameters<typeof GET>[0]);
+    const catXml = await catRes.text();
+    expect(catXml).toContain('https://tech-active.example/rss');
+    expect(catXml).not.toContain('https://tech-paused.example/rss');
+    expect(catXml).not.toContain('https://tech-retired.example/rss');
+    expect(catXml).not.toContain('https://news-active.example/rss');
+    expect(catXml).not.toContain('https://unsorted-active.example/rss');
+
+    // Explicit status=all on category includes paused/retired within that category
+    const catAllXml = exportOpml({ status: 'all', category: 'Tech' });
+    expect(catAllXml).toContain('https://tech-active.example/rss');
+    expect(catAllXml).toContain('https://tech-paused.example/rss');
+    expect(catAllXml).toContain('https://tech-retired.example/rss');
+    expect(catAllXml).not.toContain('https://news-active.example/rss');
+
+    // 3. Selected feed IDs filter excludes paused enabled=0 and retired gone_410
+    const selectedRes = await GET({
+      locals: { sessionId: 'sess-export' },
+      url: new URL(
+        'http://localhost/api/opml/export?id=exp-tech-active&id=exp-tech-paused&id=exp-tech-410',
+      ),
+    } as Parameters<typeof GET>[0]);
+    const selectedXml = await selectedRes.text();
+    expect(selectedXml).toContain('https://tech-active.example/rss');
+    expect(selectedXml).not.toContain('https://tech-paused.example/rss');
+    expect(selectedXml).not.toContain('https://tech-retired.example/rss');
+    expect(selectedXml).not.toContain('https://news-active.example/rss');
+    expect(selectedXml).not.toContain('v1:');
   });
 });

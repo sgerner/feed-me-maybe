@@ -70,7 +70,9 @@ import {
   getCachedLayoutFeedSummary,
   getCachedHistoryArticles,
   getCachedSavedArticles,
+  getOfflineGlobalSettings,
   getProtectedSavedState,
+  persistOfflineGlobalSettings,
   reconcileCachedFeed,
   reconcileCachedFeeds,
   reconcileCachedFeedUpdates,
@@ -710,6 +712,54 @@ describe('offline article cache', () => {
 
     await clearOfflinePrivateData();
     expect(await getCachedLayoutFeedSummary('reader')).toBeNull();
+  });
+
+  it('persists defaultArticleSort and defaultFeedFilter in offline global settings and layout summary', async () => {
+    await activateOfflineUser('reader');
+    expect(await getOfflineGlobalSettings('reader')).toEqual({
+      articleOpenMode: 'app',
+      hideOnOpen: true,
+      defaultArticleSort: 'ranked',
+      defaultFeedFilter: 'all',
+    });
+
+    await persistOfflineGlobalSettings('reader', {
+      articleOpenMode: 'tab',
+      hideOnOpen: false,
+      defaultArticleSort: 'newest',
+      defaultFeedFilter: 'unread',
+    });
+
+    expect(await getOfflineGlobalSettings('reader')).toEqual({
+      articleOpenMode: 'tab',
+      hideOnOpen: false,
+      defaultArticleSort: 'newest',
+      defaultFeedFilter: 'unread',
+    });
+
+    await cacheLayoutFeedSummary('reader', {
+      totalFeeds: 2,
+      pausedFeeds: 0,
+      feedCategories: ['Tech'],
+      globalSettings: {
+        articleOpenMode: 'tab',
+        hideOnOpen: false,
+        defaultArticleSort: 'newest',
+        defaultFeedFilter: 'unread',
+      },
+    });
+
+    expect(await getCachedLayoutFeedSummary('reader')).toEqual({
+      totalFeeds: 2,
+      pausedFeeds: 0,
+      feedCategories: ['Tech'],
+      globalSettings: {
+        articleOpenMode: 'tab',
+        hideOnOpen: false,
+        defaultArticleSort: 'newest',
+        defaultFeedFilter: 'unread',
+      },
+    });
   });
 
   it('returns all 150 unread stories plus read saved bookmarks when getCachedArticles is called without a limit', async () => {
@@ -4721,5 +4771,580 @@ describe('offline article cache', () => {
       'clear-cache-read-open-hidden',
       'clear-cache-read-unhidden',
     ]);
+  });
+
+  it('preserves paused, suspended, redirect, error, and count fields in CachedLayoutFeedSummary and returns paused-feed archives when feedId is set', async () => {
+    await cacheLayoutFeedSummary('reader', {
+      feeds: [
+        {
+          id: 'feed-retired',
+          url: 'https://retired.example/rss.xml',
+          title: 'Retired Dispatch',
+          icon_url: null,
+          category: 'News',
+          enabled: 0,
+          poll_suspended_reason: 'http_410',
+          last_http_status: 410,
+          redirected_from_url: 'https://legacy.example/rss.xml',
+          error_count: 5,
+          last_fetch_status: 'error',
+          last_fetch_at: 1_760_000_000_000,
+          last_error: 'HTTP 410 Gone',
+          unread_count: 2,
+          saved_count: 1,
+          visible_count: 3,
+        },
+      ],
+      feedCategories: ['News'],
+      totalFeeds: 1,
+      pausedFeeds: 1,
+    });
+
+    const summary = await getCachedLayoutFeedSummary('reader');
+    expect(summary?.feeds?.[0]).toMatchObject({
+      id: 'feed-retired',
+      url: 'https://retired.example/rss.xml',
+      enabled: 0,
+      poll_suspended_reason: 'http_410',
+      last_http_status: 410,
+      redirected_from_url: 'https://legacy.example/rss.xml',
+      error_count: 5,
+      last_fetch_status: 'error',
+      last_fetch_at: 1_760_000_000_000,
+      last_error: 'HTTP 410 Gone',
+      unread_count: 2,
+      saved_count: 1,
+      visible_count: 3,
+    });
+
+    await cacheArticles('reader', [
+      {
+        id: 'paused-unread',
+        feed_id: 'feed-retired',
+        feed_enabled: false,
+        url: 'https://retired.example/1',
+        title: 'Paused Unread',
+        read: false,
+        saved: false,
+        hidden: false,
+      },
+      {
+        id: 'paused-read',
+        feed_id: 'feed-retired',
+        feed_enabled: false,
+        url: 'https://retired.example/2',
+        title: 'Paused Read',
+        read: true,
+        saved: false,
+        hidden: false,
+      },
+      {
+        id: 'paused-saved',
+        feed_id: 'feed-retired',
+        feed_enabled: false,
+        url: 'https://retired.example/3',
+        title: 'Paused Saved',
+        read: true,
+        saved: true,
+        hidden: false,
+      },
+      {
+        id: 'paused-hidden',
+        feed_id: 'feed-retired',
+        feed_enabled: false,
+        url: 'https://retired.example/4',
+        title: 'Paused Hidden',
+        read: false,
+        saved: false,
+        hidden: true,
+      },
+      {
+        id: 'paused-rejected',
+        feed_id: 'feed-retired',
+        feed_enabled: false,
+        url: 'https://retired.example/5',
+        title: 'Paused Rejected',
+        read: false,
+        saved: false,
+        hidden: false,
+        thumbs_down: true,
+      },
+    ]);
+
+    expect(
+      (await getCachedArticles('reader', { visibleOnly: true })).map(
+        (item) => item.id,
+      ),
+    ).toEqual([]);
+
+    expect(
+      (
+        await getCachedArticles('reader', {
+          visibleOnly: true,
+          feedId: 'feed-retired',
+        })
+      )
+        .map((item) => item.id)
+        .sort(),
+    ).toEqual(['paused-read', 'paused-saved', 'paused-unread']);
+
+    expect(
+      (
+        await getCachedArticles('reader', {
+          visibleOnly: true,
+          feedId: 'feed-retired',
+          showHidden: true,
+        })
+      )
+        .map((item) => item.id)
+        .sort(),
+    ).toEqual([
+      'paused-hidden',
+      'paused-read',
+      'paused-rejected',
+      'paused-saved',
+      'paused-unread',
+    ]);
+  });
+
+  it('migrates CachedDigest id, key, and payload.category on category rename and prunes ungrouped category digests', async () => {
+    const { selectCachedBriefing } = await import('#lib/client/digest.ts');
+    const { reconcileCachedFeeds, reconcileCachedDigestsWithOfflineState } =
+      await import('./store');
+    const { enqueueOfflineMutation } = await import('./outbox');
+
+    await cacheDigest('reader', {
+      id: 'briefing-cat-News-7',
+      generatedAt: 1_760_000_000_000,
+      payload: {
+        generatedAt: 1_760_000_000_000,
+        windowDays: 7,
+        category: 'News',
+        feedId: null,
+        aiGenerated: true,
+        synthesisStatus: 'ai',
+        headline: 'News Folder Briefing',
+        summary: 'Category briefing summary',
+        totalArticles: 2,
+        briefing: {
+          headline: 'News Folder Briefing',
+          summary: 'Category briefing summary',
+          topSignal: [
+            {
+              article: {
+                id: 'art-d1',
+                feed_id: 'feed-news-1',
+                feed_title: 'News Feed',
+                feed_category: 'News',
+                url: 'https://news.example/1',
+                title: 'Story One',
+                read: false,
+                saved: false,
+              },
+              reason: 'Top signal',
+              status: 'new',
+              sourceCount: 1,
+              relatedArticleIds: ['art-d1'],
+            },
+          ],
+          worthYourTime: [
+            {
+              article: {
+                id: 'art-d2',
+                feed_id: 'feed-news-1',
+                feed_title: 'News Feed',
+                feed_category: 'News',
+                url: 'https://news.example/2',
+                title: 'Story Two',
+                read: false,
+                saved: false,
+              },
+              reason: 'Worth time',
+              status: 'new',
+              sourceCount: 1,
+              relatedArticleIds: ['art-d2'],
+            },
+          ],
+          whatChanged: [],
+          uncertainty: [],
+        },
+        themes: [
+          {
+            name: 'Policy',
+            summary: 'Theme summary',
+            articles: [
+              {
+                id: 'art-d1',
+                feed_id: 'feed-news-1',
+                feed_category: 'News',
+                url: 'https://news.example/1',
+                title: 'Story One',
+              },
+              {
+                id: 'art-d2',
+                feed_id: 'feed-news-1',
+                feed_category: 'News',
+                url: 'https://news.example/2',
+                title: 'Story Two',
+              },
+            ],
+          },
+        ],
+        allArticles: [
+          {
+            id: 'art-d1',
+            feed_id: 'feed-news-1',
+            feed_category: 'News',
+            url: 'https://news.example/1',
+            title: 'Story One',
+            read: false,
+            saved: false,
+          },
+          {
+            id: 'art-d2',
+            feed_id: 'feed-news-1',
+            feed_category: 'News',
+            url: 'https://news.example/2',
+            title: 'Story Two',
+            read: false,
+            saved: false,
+          },
+        ],
+      },
+    });
+
+    await reconcileCachedFeeds('reader', ['feed-news-1'], {
+      type: 'update',
+      category: 'Tech',
+    });
+
+    const digestsAfterRename = await getCachedDigests('reader');
+    expect(digestsAfterRename).toHaveLength(1);
+    expect(digestsAfterRename[0]?.id).toBe('briefing-cat-Tech-7');
+    expect(digestsAfterRename[0]?.key).toBe('reader\u0000briefing-cat-Tech-7');
+    expect(
+      (digestsAfterRename[0]?.payload as { category?: string }).category,
+    ).toBe('Tech');
+
+    const matched = selectCachedBriefing(digestsAfterRename, {
+      days: 7,
+      category: 'Tech',
+      feedId: null,
+      signature: null,
+    });
+    expect(matched?.id).toBe('briefing-cat-Tech-7');
+
+    // Queue offline hide on art-d1 and save on art-d2 -> reconcileCachedDigestsWithOfflineState removes art-d1 and syncs saved on art-d2
+    await enqueueOfflineMutation('reader', {
+      articleId: 'art-d1',
+      type: 'hide',
+    });
+    await enqueueOfflineMutation('reader', {
+      articleId: 'art-d2',
+      type: 'save',
+    });
+    const reconciled = await reconcileCachedDigestsWithOfflineState(
+      'reader',
+      digestsAfterRename,
+    );
+    const payload = reconciled[0]?.payload as {
+      briefing: {
+        topSignal: Array<{ article: { id: string } }>;
+        worthYourTime: Array<{ article: { id: string; saved?: boolean } }>;
+      };
+      themes: Array<{ articles: Array<{ id: string; saved?: boolean }> }>;
+      allArticles: Array<{ id: string; saved?: boolean }>;
+    };
+    expect(payload.briefing.topSignal).toEqual([]);
+    expect(payload.briefing.worthYourTime[0]?.article).toMatchObject({
+      id: 'art-d2',
+      saved: true,
+    });
+    expect(payload.themes[0]?.articles.map((a) => a.id)).toEqual(['art-d2']);
+    expect(payload.allArticles).toMatchObject([{ id: 'art-d2', saved: true }]);
+
+    // Ungrouping category ('category: null') prunes the category-scoped digest
+    await reconcileCachedFeeds('reader', ['feed-news-1'], {
+      type: 'update',
+      category: null,
+    });
+    expect(await getCachedDigests('reader')).toEqual([]);
+  });
+
+  it('uses timestamp-random fallback IDs when requeuing rollback saves without crypto.randomUUID', async () => {
+    vi.stubGlobal('crypto', undefined);
+    try {
+      await cacheSavedArticles(
+        'reader',
+        [
+          {
+            id: 'post-backup-save',
+            url: 'https://example.com/post-backup-save',
+            title: 'Post-backup Bookmark',
+            saved: true,
+            saved_at: 2_000,
+          },
+        ],
+        { serverStateAt: 2_000, snapshotAt: 2_000 },
+      );
+
+      await cacheSavedArticles('reader', [], {
+        serverStateAt: 1_000,
+        snapshotAt: 1_500,
+      });
+
+      const outbox = [
+        ...(memory.stores.get('outbox')!.values() as Iterable<OfflineMutation>),
+      ];
+      expect(outbox).toHaveLength(1);
+      expect(outbox[0]?.articleId).toBe('post-backup-save');
+      expect(outbox[0]?.id).toMatch(/^offline-mutation-\d+-[a-z0-9]+$/);
+      expect(outbox[0]?.idempotencyKey).toMatch(
+        /^offline-idempotency-\d+-[a-z0-9]+$/,
+      );
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('drops stale cacheSavedArticles payloads while letting cacheOfflineSnapshot cache unread items without regressing last-saved-snapshot-at', async () => {
+    await cacheSavedArticles(
+      'reader',
+      [
+        {
+          id: 'newer-saved',
+          url: 'https://example.com/newer-saved',
+          title: 'Newer Saved',
+          saved: true,
+        },
+      ],
+      { snapshotAt: 5_000 },
+    );
+
+    await cacheSavedArticles(
+      'reader',
+      [
+        {
+          id: 'older-saved',
+          url: 'https://example.com/older-saved',
+          title: 'Older Saved',
+          saved: true,
+        },
+      ],
+      { snapshotAt: 4_000 },
+    );
+    expect((await getCachedSavedArticles('reader')).map((a) => a.id)).toEqual([
+      'newer-saved',
+    ]);
+    expect(memory.meta.get('last-saved-snapshot-at:reader')).toBe(5_000);
+
+    await cacheOfflineSnapshot('reader', {
+      snapshotAt: 4_500,
+      articles: [
+        {
+          id: 'unread-from-snapshot',
+          url: 'https://example.com/unread-from-snapshot',
+          title: 'Unread From Snapshot',
+          read: false,
+          saved: false,
+        },
+      ],
+      savedArticles: [
+        {
+          id: 'newer-saved',
+          url: 'https://example.com/newer-saved',
+          title: 'Newer Saved',
+          saved: true,
+        },
+      ],
+    });
+
+    expect(memory.meta.get('last-snapshot-at:reader')).toBe(4_500);
+    expect(memory.meta.get('last-saved-snapshot-at:reader')).toBe(5_000);
+    expect(
+      (await getCachedArticles('reader', { unreadOnly: true })).map(
+        (a) => a.id,
+      ),
+    ).toContain('unread-from-snapshot');
+  });
+
+  it('aborts cacheArticles, cacheSavedArticles, and cacheOfflineSnapshot when clearOfflinePrivateData triggers mid-write', async () => {
+    const outboxStore = memory.stores.get('outbox')!;
+    const articlesStore = memory.stores.get('articles')!;
+
+    const runWithMidFlightClear = async (writeOp: () => Promise<void>) => {
+      await activateOfflineUser('reader');
+      const originalValues = outboxStore.values.bind(outboxStore);
+      let clearDone: Promise<void> | undefined;
+      vi.spyOn(outboxStore, 'values').mockImplementationOnce(() => {
+        const snapshot = [...originalValues()];
+        clearDone = clearOfflinePrivateData();
+        return snapshot.values();
+      });
+      await writeOp();
+      await clearDone;
+      vi.restoreAllMocks();
+    };
+
+    await runWithMidFlightClear(() =>
+      cacheArticles('reader', [
+        {
+          id: 'fenced-feed-article',
+          url: 'https://example.com/fenced-feed-article',
+          title: 'Fenced Feed Article',
+        },
+      ]),
+    );
+    expect(articlesStore.size).toBe(0);
+
+    await runWithMidFlightClear(() =>
+      cacheSavedArticles(
+        'reader',
+        [
+          {
+            id: 'fenced-saved-article',
+            url: 'https://example.com/fenced-saved-article',
+            title: 'Fenced Saved Article',
+            saved: true,
+          },
+        ],
+        { snapshotAt: 1_000 },
+      ),
+    );
+    expect(articlesStore.size).toBe(0);
+
+    await runWithMidFlightClear(() =>
+      cacheOfflineSnapshot('reader', {
+        snapshotAt: 2_000,
+        articles: [
+          {
+            id: 'fenced-snapshot-article',
+            url: 'https://example.com/fenced-snapshot-article',
+            title: 'Fenced Snapshot Article',
+          },
+        ],
+        savedArticles: [],
+        digests: [
+          {
+            id: 'briefing-7',
+            generatedAt: 2_000,
+            payload: {
+              windowDays: 7,
+              aiGenerated: true,
+              synthesisStatus: 'ai',
+              totalArticles: 1,
+              allArticles: [{ id: 'fenced-snapshot-article', title: 'Story' }],
+            },
+          },
+        ],
+      }),
+    );
+    expect(articlesStore.size).toBe(0);
+    expect(memory.stores.get('digests')!.size).toBe(0);
+  });
+
+  it('stores and restores preBoostState on CachedArticle and evicts server-hidden crawled items after replay reconciliation', async () => {
+    const {
+      applyMutationsToCachedArticles,
+      cacheOfflineSnapshot,
+      reconcileReplayedOfflineMutations,
+    } = await import('./store');
+
+    await cacheArticles('reader', [
+      {
+        id: 'store-preboost-open-hidden',
+        feed_id: 'feed-1',
+        feed_enabled: true,
+        url: 'https://example.com/store-preboost-open-hidden',
+        title: 'Open Hidden Before Boost',
+        content: '<p>Crawled prose</p>',
+        body_origin: 'crawled',
+        read: true,
+        read_at: 10_000,
+        saved: false,
+        hidden: true,
+        hide_on_open: true,
+        hide_reason: 'hide_on_open',
+        thumbs_up: false,
+        boosted: false,
+        thumbs_down: false,
+        rejected: false,
+      },
+    ]);
+
+    // Repeated boosts preserve the initial pre-boost baseline
+    await applyMutationsToCachedArticles('reader', [
+      { articleId: 'store-preboost-open-hidden', type: 'boost' },
+      { articleId: 'store-preboost-open-hidden', type: 'boost' },
+    ]);
+
+    const whileBoosted = (await getCachedArticles('reader')).find(
+      (item) => item.id === 'store-preboost-open-hidden',
+    );
+    expect(whileBoosted).toMatchObject({
+      hidden: false,
+      hide_on_open: false,
+      hide_reason: null,
+      thumbs_up: true,
+      boosted: true,
+      preBoostState: {
+        hidden: true,
+        hide_on_open: true,
+        hide_reason: 'hide_on_open',
+        rejected: false,
+        thumbs_down: false,
+      },
+    });
+
+    // Restoring pre-boost visibility on superseded unthumbs_up brings back hide_on_open + hidden and clears preBoostState
+    await applyMutationsToCachedArticles('reader', [
+      {
+        articleId: 'store-preboost-open-hidden',
+        type: 'unthumbs_up',
+        restorePreBoost: true,
+      },
+    ]);
+
+    const afterRestore = (await getCachedArticles('reader')).find(
+      (item) => item.id === 'store-preboost-open-hidden',
+    );
+    expect(afterRestore).toMatchObject({
+      hidden: true,
+      hide_on_open: true,
+      hide_reason: 'hide_on_open',
+      thumbs_up: false,
+      boosted: false,
+      thumbs_down: false,
+      rejected: false,
+    });
+    expect(afterRestore?.preBoostState).toBeUndefined();
+
+    // Reconciling server after-state with hidden=true, rejected=true prevents crawled read retention in cacheOfflineSnapshot
+    await reconcileReplayedOfflineMutations('reader', [
+      {
+        articleId: 'store-preboost-open-hidden',
+        type: 'unthumbs_up',
+        after: {
+          read: true,
+          readAt: 10_000,
+          saved: false,
+          savedAt: null,
+          hidden: true,
+          thumbsUp: false,
+          boosted: false,
+          thumbsDown: true,
+          rejected: true,
+        },
+      },
+    ]);
+
+    await cacheOfflineSnapshot('reader', {
+      articles: [],
+      savedArticles: [],
+      historyArticles: [],
+      recoveryArticles: [],
+    });
+
+    expect(await getCachedArticles('reader')).toEqual([]);
   });
 });

@@ -24,11 +24,14 @@ import {
   shouldCrawlArticleBody,
 } from '#lib/server/feed/body-origin.ts';
 import {
+  type DraftFeedPublisherAuthInput,
   hasStoredSensitiveFeedCredentials,
   inspectStoredFeedSecrets,
   isSameHttpOrigin,
+  resolveDraftOrStoredFeedPublisherAuth,
 } from '#lib/server/feed-auth.ts';
 import {
+  ARTICLE_CRAWL_JOB_TYPE,
   enqueueAiProcess,
   enqueueJevProcess,
   queueFallbackScoringAfterTerminalCrawl,
@@ -295,6 +298,62 @@ export function hasStoredFullArticleText(article: {
   return origin === 'full' || origin === 'crawled';
 }
 
+export function findVerifiedArchiveCrawl(
+  articleId: string,
+  db = getDb(),
+): { archiveUrl: string | null } | null {
+  const row = db
+    .prepare(
+      `
+        SELECT result FROM jobs
+        WHERE type = ?
+          AND status = 'completed'
+          AND CASE WHEN json_valid(payload) = 1
+                   THEN json_extract(payload, '$.articleId') END = ?
+          AND json_valid(result) = 1
+          AND json_extract(result, '$.source') = 'archive'
+          AND NOT EXISTS (
+            SELECT 1 FROM jobs newer
+            WHERE newer.type = jobs.type
+              AND newer.status = 'completed'
+              AND CASE WHEN json_valid(newer.payload) = 1
+                       THEN json_extract(newer.payload, '$.articleId') END = ?
+              AND json_valid(newer.result) = 1
+              AND json_extract(newer.result, '$.upgraded') = 1
+              AND COALESCE(json_extract(newer.result, '$.source'), '') != 'archive'
+              AND (
+                COALESCE(newer.completed_at, newer.created_at) >
+                  COALESCE(jobs.completed_at, jobs.created_at)
+                OR (
+                  COALESCE(newer.completed_at, newer.created_at) =
+                    COALESCE(jobs.completed_at, jobs.created_at)
+                  AND newer.rowid > jobs.rowid
+                )
+              )
+          )
+        ORDER BY COALESCE(completed_at, created_at) DESC, rowid DESC
+        LIMIT 1
+      `,
+    )
+    .get(ARTICLE_CRAWL_JOB_TYPE, articleId, articleId) as
+    { result: string | null } | undefined;
+  if (!row?.result) return null;
+  try {
+    const parsed: unknown = JSON.parse(row.result);
+    const record =
+      parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : {};
+    const archiveUrl =
+      typeof record.archiveUrl === 'string' && record.archiveUrl.trim()
+        ? record.archiveUrl.trim()
+        : null;
+    return { archiveUrl };
+  } catch {
+    return { archiveUrl: null };
+  }
+}
+
 /**
  * Determine whether automatic reader extraction (`mode=app`) should fetch from
  * the publisher based on stored text, saved-snapshot protection, `body_origin`
@@ -423,14 +482,17 @@ function getCrawlSkipOutcome(
     !options.allowSavedUpgrade &&
     !options.force &&
     row.saved &&
-    (Boolean(options.forceOverwrite) || hasNonEmptyArticleBody(row.content))
+    (Boolean(options.forceOverwrite) ||
+      (options.interactive
+        ? hasStoredFullArticleText(row)
+        : hasNonEmptyArticleBody(row.content)))
   ) {
     return { status: 'skipped', upgraded: false, reason: 'article_saved' };
   }
   if (!options.interactive) {
     if (
       !row.feed_enabled ||
-      (!row.feed_fetch_full_text && !options.forceOverwrite)
+      (!row.feed_fetch_full_text && !options.forceOverwrite && !options.force)
     ) {
       return { status: 'skipped', upgraded: false, reason: 'feed_inactive' };
     }
@@ -469,6 +531,7 @@ export function readSchemaTolerantFeedPublisherAuth(
   db: ReturnType<typeof getDb>,
   feedId: string | null | undefined,
   targetUrl: string,
+  draft?: DraftFeedPublisherAuthInput,
 ): {
   options?: Omit<PublisherArticleRequestOptions, 'removeSelector'>;
   hasSensitiveHeaders: boolean;
@@ -489,7 +552,7 @@ export function readSchemaTolerantFeedPublisherAuth(
     cols.has('auth_password') ||
     cols.has('cookie_header') ||
     cols.has('user_agent');
-  if (!hasAuthCols) {
+  if (!hasAuthCols && !draft) {
     return {
       hasSensitiveHeaders: false,
       hasStoredCredentials: false,
@@ -526,71 +589,7 @@ export function readSchemaTolerantFeedPublisherAuth(
     };
   }
 
-  const hasStoredCredentials = hasStoredSensitiveFeedCredentials(row);
-  const inspected = inspectStoredFeedSecrets(row);
-  if (inspected.unreadableError) {
-    return {
-      hasSensitiveHeaders: true,
-      hasStoredCredentials: true,
-      unreadableError: inspected.unreadableError,
-      secrets: [],
-    };
-  }
-
-  const authUsername = row.auth_username?.trim() || '';
-  const authPassword = inspected.authPassword;
-  const cookieHeader = inspected.cookieHeader.trim();
-  const userAgent = row.user_agent?.trim() || '';
-  const secrets = [authPassword, cookieHeader].filter(Boolean);
-
-  const feedUrl = row.url?.trim() || '';
-  let feedOrigin = '';
-  try {
-    const parsed = new URL(feedUrl);
-    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-      feedOrigin = parsed.origin;
-    }
-  } catch {
-    feedOrigin = '';
-  }
-
-  const allowCredentials =
-    Boolean(feedOrigin) &&
-    row.poll_suspended_reason !== 'auth_redirect' &&
-    isSameHttpOrigin(targetUrl, feedOrigin);
-  const sameOriginStoredCredentials =
-    Boolean(feedOrigin) &&
-    isSameHttpOrigin(targetUrl, feedOrigin) &&
-    hasStoredCredentials;
-
-  const authorization =
-    allowCredentials && (authUsername || authPassword)
-      ? `Basic ${Buffer.from(`${authUsername}:${authPassword}`, 'utf8').toString('base64')}`
-      : undefined;
-  const cookie = allowCredentials && cookieHeader ? cookieHeader : undefined;
-  const hasSensitiveHeaders = Boolean(
-    authorization || cookie || sameOriginStoredCredentials,
-  );
-
-  if (!authorization && !cookie && !userAgent) {
-    return {
-      hasSensitiveHeaders,
-      hasStoredCredentials,
-      secrets,
-    };
-  }
-
-  return {
-    options: {
-      ...(feedOrigin ? { feedOrigin } : {}),
-      ...(authorization ? { authorization } : {}),
-      ...(cookie ? { cookie } : {}),
-      ...(userAgent ? { userAgent } : {}),
-    },
-    hasSensitiveHeaders,
-    hasStoredCredentials,
-    secrets,
-  };
+  return resolveDraftOrStoredFeedPublisherAuth(row, targetUrl, draft);
 }
 
 type PublisherFetchDiagnosticsOutcome = {
@@ -1133,6 +1132,8 @@ export function applyArticleContentUpgrade(
           sanitizedContent,
           fresh.summary,
         );
+      const isManualOrArchiveSource =
+        options.source === 'manual' || options.source === 'archive';
       const allowSelectorShorterReplacement =
         htmlChanged &&
         extractedPlainLength > 0 &&
@@ -1140,14 +1141,12 @@ export function applyArticleContentUpgrade(
           removedSelectorMatched ||
           (selectorMatched &&
             (Boolean(options.force) ||
-              (options.source === 'manual'
-                ? plainTextChanged
-                : hasCssSelector))));
+              (isManualOrArchiveSource ? plainTextChanged : hasCssSelector))));
       const allowForcedShorterReplacement =
         (Boolean(options.force) ||
-          (options.source === 'manual' && hasCssSelector)) &&
+          (isManualOrArchiveSource && hasCssSelector)) &&
         extractedPlainLength > freshSummaryPlainLength &&
-        (options.source === 'manual'
+        (isManualOrArchiveSource
           ? extractedPlainLength >= MIN_CSS_SELECTOR_TEXT_LENGTH &&
             plainTextChanged
           : htmlChanged);

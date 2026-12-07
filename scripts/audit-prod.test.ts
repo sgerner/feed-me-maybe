@@ -23,6 +23,7 @@ import {
   resolveLockfilePackagePath,
   type BundledPackagesManifest,
 } from './bundled-packages.ts';
+import { checkDeclarations, watchDeclarations } from './check-declarations.ts';
 import {
   createDefaultCheckWatchPlan,
   runCheckWatch,
@@ -354,6 +355,7 @@ describe('TypeScript runtime program boundaries', () => {
     expect(scriptsFiles).toContain('scripts/audit-prod.ts');
     expect(scriptsFiles).toContain('scripts/audit-prod.test.ts');
     expect(scriptsFiles).toContain('scripts/bundled-packages.ts');
+    expect(scriptsFiles).toContain('scripts/check-declarations.ts');
     expect(scriptsFiles).toContain('scripts/check-watch.ts');
     expect(scriptsFiles).toContain('reddit-proxy/index.test.ts');
     expect(scriptsFiles).toContain('reddit-proxy/index.d.ts');
@@ -365,6 +367,14 @@ describe('TypeScript runtime program boundaries', () => {
     expect(scriptsFiles).not.toContain('reddit-proxy/index.js');
 
     // Cloudflare Worker program (tsconfig.worker.json)
+    const workerConfigRaw = JSON.parse(
+      readFileSync(path.join(repoRoot, 'tsconfig.worker.json'), 'utf8'),
+    ) as {
+      compilerOptions?: { skipLibCheck?: boolean };
+      include?: string[];
+    };
+    expect(workerConfigRaw.compilerOptions?.skipLibCheck).toBe(false);
+    expect(workerConfigRaw.include).toEqual(['reddit-proxy/index.js']);
     expect(workerFiles).toEqual([
       'reddit-proxy/index.d.ts',
       'reddit-proxy/index.js',
@@ -372,16 +382,317 @@ describe('TypeScript runtime program boundaries', () => {
   }, 30_000);
 });
 
+describe('declaration checks and worker export parity', () => {
+  const originalWorkerJs = readFileSync(
+    path.join(repoRoot, 'reddit-proxy/index.js'),
+    'utf8',
+  );
+  const originalWorkerDts = readFileSync(
+    path.join(repoRoot, 'reddit-proxy/index.d.ts'),
+    'utf8',
+  );
+
+  it('passes on repository declarations and allows src/app.d.ts Drizzle ORM schema imports without leaking node_modules errors', () => {
+    const baseline = checkDeclarations({
+      cwd: repoRoot,
+      pretty: false,
+      sourceFileCache,
+    });
+    expect(baseline.ok).toBe(true);
+    expect(baseline.issues).toEqual([]);
+    expect(baseline.declarationFiles).toEqual([
+      'reddit-proxy/index.d.ts',
+      'src/app.d.ts',
+    ]);
+
+    const withDrizzleImports = checkDeclarations({
+      cwd: repoRoot,
+      pretty: false,
+      sourceFileCache,
+      fileOverrides: {
+        'src/app.d.ts': [
+          '/// <reference types="@sveltejs/kit" />',
+          "import type { SavedSearch } from '#lib/server/saved-searches.ts';",
+          "import type { feeds, sessions } from '#lib/server/db/schema.ts';",
+          'declare global {',
+          '  namespace App {',
+          '    interface Locals {',
+          '      sessionId?: string;',
+          '      userId?: string;',
+          '      savedSearches?: SavedSearch[];',
+          '      pinnedSearches?: SavedSearch[];',
+          '      activeFeed?: typeof feeds.$inferSelect;',
+          '      activeSession?: typeof sessions.$inferSelect;',
+          '    }',
+          '  }',
+          '}',
+          'export {};',
+          '',
+        ].join('\n'),
+      },
+    });
+    expect(withDrizzleImports.ok).toBe(true);
+    expect(withDrizzleImports.issues).toEqual([]);
+  }, 30_000);
+
+  it('fails on broken src/app.d.ts, scripts/*.d.ts, and reddit-proxy/index.d.ts types without exposing node_modules diagnostics', () => {
+    const brokenAppDts = checkDeclarations({
+      cwd: repoRoot,
+      pretty: false,
+      sourceFileCache,
+      fileOverrides: {
+        'src/app.d.ts': [
+          '/// <reference types="@sveltejs/kit" />',
+          'declare global {',
+          '  namespace App {',
+          '    interface Locals {',
+          '      broken: MissingLocalsType;',
+          '    }',
+          '  }',
+          '}',
+          'export {};',
+          '',
+        ].join('\n'),
+      },
+    });
+    expect(brokenAppDts.ok).toBe(false);
+    expect(brokenAppDts.issues.map((issue) => issue.file)).toEqual([
+      'src/app.d.ts',
+    ]);
+    expect(brokenAppDts.formattedOutput).toContain('MissingLocalsType');
+    expect(brokenAppDts.formattedOutput).not.toContain('node_modules/');
+
+    const brokenScriptsDts = checkDeclarations({
+      cwd: repoRoot,
+      pretty: false,
+      sourceFileCache,
+      fileOverrides: {
+        'scripts/custom-env.d.ts':
+          'export type BrokenCliType = UnknownCliType;\n',
+      },
+    });
+    expect(brokenScriptsDts.ok).toBe(false);
+    expect(brokenScriptsDts.declarationFiles).toContain(
+      'scripts/custom-env.d.ts',
+    );
+    expect(brokenScriptsDts.issues.map((issue) => issue.file)).toEqual([
+      'scripts/custom-env.d.ts',
+    ]);
+    expect(brokenScriptsDts.formattedOutput).toContain('UnknownCliType');
+
+    const brokenWorkerDts = checkDeclarations({
+      cwd: repoRoot,
+      pretty: false,
+      sourceFileCache,
+      fileOverrides: {
+        'reddit-proxy/index.d.ts': [
+          'export function isSafeTargetUrl(value: MissingWorkerType): boolean;',
+          'declare const worker: { fetch(request: Request): Promise<Response> };',
+          'export default worker;',
+          '',
+        ].join('\n'),
+      },
+    });
+    expect(brokenWorkerDts.ok).toBe(false);
+    expect(
+      brokenWorkerDts.issues.every(
+        (issue) => issue.file === 'reddit-proxy/index.d.ts',
+      ),
+    ).toBe(true);
+    expect(brokenWorkerDts.formattedOutput).toContain('MissingWorkerType');
+
+    const mismatchedSignature = checkDeclarations({
+      cwd: repoRoot,
+      pretty: false,
+      sourceFileCache,
+      fileOverrides: {
+        'reddit-proxy/index.d.ts': [
+          'export function isSafeTargetUrl(value: number): number;',
+          'declare const worker: { fetch(request: Request): Promise<Response> };',
+          'export default worker;',
+          '',
+        ].join('\n'),
+      },
+    });
+    expect(mismatchedSignature.ok).toBe(false);
+    expect(mismatchedSignature.formattedOutput).toContain('isSafeTargetUrl');
+    expect(mismatchedSignature.formattedOutput).toContain(
+      'is not assignable to its declaration in reddit-proxy/index.d.ts',
+    );
+  }, 30_000);
+
+  it('enforces two-way value export parity between reddit-proxy/index.js and reddit-proxy/index.d.ts while ignoring pure type exports', () => {
+    const pureTypeExports = checkDeclarations({
+      cwd: repoRoot,
+      pretty: false,
+      sourceFileCache,
+      fileOverrides: {
+        'reddit-proxy/index.d.ts': [
+          originalWorkerDts.trimEnd(),
+          'export type ProxyRouteKind = "explicit" | "legacy";',
+          'export interface ProxyDiagnostics { readonly redirected: boolean; }',
+          '',
+        ].join('\n'),
+      },
+    });
+    expect(pureTypeExports.ok).toBe(true);
+    expect(pureTypeExports.issues).toEqual([]);
+
+    const phantomDtsExport = checkDeclarations({
+      cwd: repoRoot,
+      pretty: false,
+      sourceFileCache,
+      fileOverrides: {
+        'reddit-proxy/index.d.ts': [
+          originalWorkerDts.trimEnd(),
+          'export function nonexistentWorkerHelper(url: string): boolean;',
+          '',
+        ].join('\n'),
+      },
+    });
+    expect(phantomDtsExport.ok).toBe(false);
+    expect(phantomDtsExport.issues).toEqual([
+      expect.objectContaining({
+        file: 'reddit-proxy/index.d.ts',
+        message:
+          'Export "nonexistentWorkerHelper" is declared in reddit-proxy/index.d.ts but not exported by reddit-proxy/index.js.',
+      }),
+    ]);
+
+    const workerConfigPath = path.join(repoRoot, 'tsconfig.worker.json');
+    const workerConfigRead = ts.readConfigFile(
+      workerConfigPath,
+      ts.sys.readFile,
+    );
+    const workerParsed = ts.parseJsonConfigFileContent(
+      workerConfigRead.config,
+      ts.sys,
+      repoRoot,
+      undefined,
+      workerConfigPath,
+    );
+    const workerDtsAbs = path.join(repoRoot, 'reddit-proxy/index.d.ts');
+    const workerHost = ts.createCompilerHost(workerParsed.options);
+    const origWorkerGetSf = workerHost.getSourceFile.bind(workerHost);
+    workerHost.getSourceFile = (fileName, langVer, onError, shouldCreate) => {
+      if (path.resolve(fileName) === workerDtsAbs) {
+        return ts.createSourceFile(
+          fileName,
+          `${originalWorkerDts.trimEnd()}\nexport function nonexistentWorkerHelper(url: string): boolean;\n`,
+          langVer,
+        );
+      }
+      return origWorkerGetSf(fileName, langVer, onError, shouldCreate);
+    };
+    const workerProg = ts.createProgram({
+      rootNames: workerParsed.fileNames,
+      options: workerParsed.options,
+      host: workerHost,
+    });
+    const workerDiagnosticMessages = ts
+      .getPreEmitDiagnostics(workerProg)
+      .map((diag) => ts.flattenDiagnosticMessageText(diag.messageText, '\n'))
+      .join('\n');
+    expect(workerDiagnosticMessages).toContain('nonexistentWorkerHelper');
+
+    const undeclaredJsExport = checkDeclarations({
+      cwd: repoRoot,
+      pretty: false,
+      sourceFileCache,
+      fileOverrides: {
+        'reddit-proxy/index.js': [
+          originalWorkerJs.trimEnd(),
+          'export const undeclaredWorkerHelper = () => true;',
+          '',
+        ].join('\n'),
+      },
+    });
+    expect(undeclaredJsExport.ok).toBe(false);
+    expect(undeclaredJsExport.issues).toEqual([
+      expect.objectContaining({
+        file: 'reddit-proxy/index.js',
+        message:
+          'Export "undeclaredWorkerHelper" is exported by reddit-proxy/index.js but not declared in reddit-proxy/index.d.ts.',
+      }),
+    ]);
+  }, 30_000);
+
+  it('re-runs declaration checks on watched directory changes and closes watchers on SIGINT', async () => {
+    const signalBus = new EventEmitter();
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const watchedCallbacks: Array<{
+      dirPath: string;
+      callback: ts.DirectoryWatcherCallback;
+      closed: boolean;
+    }> = [];
+    const results: boolean[] = [];
+
+    const watchPromise = watchDeclarations({
+      cwd: repoRoot,
+      pretty: false,
+      debounceMs: 10,
+      stdout,
+      stderr,
+      signalSource: signalBus as unknown as SignalSource,
+      watchDirectory: (dirPath, callback) => {
+        const record = { dirPath, callback, closed: false };
+        watchedCallbacks.push(record);
+        return {
+          close() {
+            record.closed = true;
+          },
+        };
+      },
+      watchFile: () => ({ close() {} }),
+      onCheckComplete: (result) => {
+        results.push(result.ok);
+      },
+    });
+
+    expect(results).toEqual([true]);
+    expect(
+      watchedCallbacks.some((entry) =>
+        entry.dirPath.replaceAll('\\', '/').endsWith('/reddit-proxy'),
+      ),
+    ).toBe(true);
+
+    const workerWatcher = watchedCallbacks.find((entry) =>
+      entry.dirPath.replaceAll('\\', '/').endsWith('/reddit-proxy'),
+    )!;
+    workerWatcher.callback(path.join(repoRoot, 'reddit-proxy/index.d.ts'));
+
+    const deadline = Date.now() + 5_000;
+    while (results.length < 2) {
+      if (Date.now() > deadline) {
+        throw new Error('Timed out waiting for watchDeclarations rebuild');
+      }
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+
+    expect(results).toEqual([true, true]);
+
+    signalBus.emit('SIGINT', 'SIGINT');
+    const exitCode = await watchPromise;
+    expect(exitCode).toBe(0);
+    expect(watchedCallbacks.every((entry) => entry.closed)).toBe(true);
+  }, 30_000);
+});
+
 describe('check-watch orchestration', () => {
-  it('configures svelte-kit sync and concurrent watchers for all four tsconfig files', () => {
+  it('configures svelte-kit sync, declaration checks, and concurrent watchers for declarations and all four tsconfig files', () => {
     const pkg = JSON.parse(
       readFileSync(path.join(repoRoot, 'package.json'), 'utf8'),
     ) as { scripts?: Record<string, string> };
+    expect(pkg.scripts?.check).toMatch(
+      /^svelte-kit sync && node scripts\/check-declarations\.ts && /,
+    );
     expect(pkg.scripts?.['check:watch']).toBe('node scripts/check-watch.ts');
 
     const plan = createDefaultCheckWatchPlan({ color: false });
     expect(plan.syncCommand.args.at(-1)).toBe('sync');
     expect(plan.watchers.map((watcher) => watcher.label)).toEqual([
+      'declarations',
       'tsconfig.json',
       'tsconfig.sw.json',
       'tsconfig.scripts.json',

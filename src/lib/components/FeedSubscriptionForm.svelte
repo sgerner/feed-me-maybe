@@ -32,6 +32,7 @@
     url: string;
     redirectedFromUrl?: string;
     title: string;
+    streamLabel?: string;
     type?: FeedPreviewFormat;
     format?: FeedPreviewFormat;
     mimeType?: string;
@@ -101,6 +102,7 @@
   let feedTitle = $state('');
   let feedCategory = $state('');
   let showAuthOptions = $state(false);
+  let showExtractionOptions = $state(false);
   let authUsername = $state('');
   let authPassword = $state('');
   let cookieHeader = $state('');
@@ -192,6 +194,9 @@
       (isMultiStream && selectedCount > 1),
   );
   const formDisabled = $derived(loading || disabled);
+  const hasConfiguredExtraction = $derived(
+    Boolean(fetchFullText || cssSelector.trim() || removeSelector.trim()),
+  );
   const hasConfiguredAuthOrHeaders = $derived(
     Boolean(
       authUsername.trim() ||
@@ -324,6 +329,7 @@
     postSaveError = '';
     feedUrlInvalid = false;
     cssSelectorInvalid = false;
+    removeSelectorInvalid = false;
     await handoffFocus([() => urlInputEl, () => submitButtonEl], {
       flush: tick,
     });
@@ -344,6 +350,7 @@
     cookieHeader = '';
     userAgent = '';
     showAuthOptions = false;
+    showExtractionOptions = false;
     candidateFallbackAuth = null;
     authInvalidField = null;
     fetchFullText = false;
@@ -370,6 +377,7 @@
     return {
       url: candidate.url,
       title: candidate.title || candidate.url,
+      ...(candidate.streamLabel ? { streamLabel: candidate.streamLabel } : {}),
       description: candidate.description ?? '',
       siteUrl: candidate.siteUrl ?? '',
       format,
@@ -387,6 +395,39 @@
         ? candidate.sampleItems
         : [],
     };
+  }
+
+  async function presentPreviewCandidates(
+    nextCandidates: FeedPreviewCandidate[],
+    nextSiteUrl: string,
+    focusGuard: FocusGuard | null,
+  ) {
+    candidates = nextCandidates;
+    submittedSiteUrl = nextSiteUrl;
+    selectedCandidateUrls = buildInitialSelectedUrls(nextCandidates);
+    if (nextCandidates.length === 1 && nextCandidates[0]?.alreadySubscribed) {
+      feedError = 'You already follow this feed.';
+    }
+    setBusy(false);
+    await handoffFormFocus(
+      [
+        () =>
+          previewContainerEl?.querySelector<HTMLInputElement>(
+            'input[type="checkbox"]:checked:not(:disabled)',
+          ),
+        () =>
+          previewContainerEl?.querySelector<HTMLInputElement>(
+            'input[type="checkbox"]:not(:disabled)',
+          ),
+        () =>
+          nextCandidates.length === 1 && !nextCandidates[0]?.alreadySubscribed
+            ? submitButtonEl
+            : null,
+        () => changeUrlButtonEl,
+        () => submitButtonEl,
+      ],
+      focusGuard,
+    );
   }
 
   async function requestFeedPreview(targetUrl: string) {
@@ -488,8 +529,6 @@
 
       if (unmounted) return;
       const extractedUrl = extractClientUrlCredentials(targetUrl);
-      candidates = previewCandidates;
-      submittedSiteUrl = payload?.requestedUrl || extractedUrl.cleanUrl;
       candidateFallbackAuth =
         extractedUrl.username || extractedUrl.password
           ? {
@@ -498,32 +537,9 @@
               password: extractedUrl.password,
             }
           : null;
-      selectedCandidateUrls = buildInitialSelectedUrls(previewCandidates);
-      if (
-        previewCandidates.length === 1 &&
-        previewCandidates[0]?.alreadySubscribed
-      ) {
-        feedError = 'You already follow this feed.';
-      }
-      setBusy(false);
-      await handoffFormFocus(
-        [
-          () =>
-            previewContainerEl?.querySelector<HTMLInputElement>(
-              'input[type="checkbox"]:checked:not(:disabled)',
-            ),
-          () =>
-            previewContainerEl?.querySelector<HTMLInputElement>(
-              'input[type="checkbox"]:not(:disabled)',
-            ),
-          () =>
-            previewCandidates.length === 1 &&
-            !previewCandidates[0]?.alreadySubscribed
-              ? submitButtonEl
-              : null,
-          () => changeUrlButtonEl,
-          () => submitButtonEl,
-        ],
+      await presentPreviewCandidates(
+        previewCandidates,
+        payload?.requestedUrl || extractedUrl.cleanUrl,
         focusGuard,
       );
     } catch {
@@ -696,6 +712,9 @@
           }
           cssSelectorInvalid = payload?.field === 'css_selector';
           removeSelectorInvalid = payload?.field === 'remove_selector';
+          if (cssSelectorInvalid || removeSelectorInvalid) {
+            showExtractionOptions = true;
+          }
           setBusy(false);
           await handoffFormFocus(
             [
@@ -720,34 +739,9 @@
         const discoveredCandidates = payload.candidates.map(
           normalizeDiscoveredToPreviewCandidate,
         );
-        candidates = discoveredCandidates;
-        submittedSiteUrl = submittedSiteUrl || targetUrls[0] || '';
-        selectedCandidateUrls = buildInitialSelectedUrls(discoveredCandidates);
-        if (
-          discoveredCandidates.length === 1 &&
-          discoveredCandidates[0]?.alreadySubscribed
-        ) {
-          feedError = 'You already follow this feed.';
-        }
-        setBusy(false);
-        await handoffFormFocus(
-          [
-            () =>
-              previewContainerEl?.querySelector<HTMLInputElement>(
-                'input[type="checkbox"]:checked:not(:disabled)',
-              ),
-            () =>
-              previewContainerEl?.querySelector<HTMLInputElement>(
-                'input[type="checkbox"]:not(:disabled)',
-              ),
-            () =>
-              discoveredCandidates.length === 1 &&
-              !discoveredCandidates[0]?.alreadySubscribed
-                ? submitButtonEl
-                : null,
-            () => changeUrlButtonEl,
-            () => submitButtonEl,
-          ],
+        await presentPreviewCandidates(
+          discoveredCandidates,
+          submittedSiteUrl || targetUrls[0] || '',
           focusGuard,
         );
         return;
@@ -792,6 +786,7 @@
         cookieHeader = '';
         userAgent = '';
         showAuthOptions = false;
+        showExtractionOptions = false;
         candidateFallbackAuth = null;
         authInvalidField = null;
         fetchFullText = false;
@@ -1009,6 +1004,49 @@
   {/if}
 {/snippet}
 
+{#snippet authInput(
+  field: 'auth_username' | 'auth_password' | 'cookie_header' | 'user_agent',
+  idSuffix: string,
+  name: string,
+  label: string,
+  maxlength: number,
+  placeholder: string,
+  getValue: () => string,
+  setValue: (next: string) => void,
+  getEl: () => HTMLInputElement | null,
+  setEl: (el: HTMLInputElement | null) => void,
+  type: 'text' | 'password' = 'text',
+  autocomplete: 'off' | 'new-password' = 'off',
+)}
+  <label class="label block">
+    <span class="mb-1 block text-xs font-medium text-surface-200">
+      {label}
+    </span>
+    <input
+      bind:this={getEl, setEl}
+      id="{idPrefix}-{idSuffix}"
+      {name}
+      {type}
+      {maxlength}
+      bind:value={getValue, setValue}
+      oninput={() => {
+        feedError = '';
+        authInvalidField = null;
+      }}
+      {placeholder}
+      {autocomplete}
+      class="input glass-input w-full text-sm"
+      aria-invalid={authInvalidField === field ? 'true' : undefined}
+      readonly={formDisabled}
+      aria-disabled={formDisabled ? 'true' : undefined}
+      onkeydown={(event) =>
+        guardAriaDisabledKeydown(event, formDisabled, {
+          keys: ['Enter'],
+        })}
+    />
+  </label>
+{/snippet}
+
 <form
   bind:this={formEl}
   class="space-y-4"
@@ -1076,7 +1114,7 @@
 
       {#if isMultiStream}
         <fieldset
-          class="space-y-2"
+          class="min-w-0 space-y-2"
           aria-busy={loading || undefined}
           aria-disabled={formDisabled ? 'true' : undefined}
         >
@@ -1132,6 +1170,13 @@
                       >
                         {formatBadgeLabel(candidate.format ?? candidate.type)}
                       </span>
+                      {#if candidate.streamLabel}
+                        <span
+                          class="rounded-sm bg-primary-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-primary-200"
+                        >
+                          {candidate.streamLabel}
+                        </span>
+                      {/if}
                       {#if candidate.alreadySubscribed}
                         <span
                           class="rounded-sm bg-warning-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-warning-300"
@@ -1179,6 +1224,13 @@
             >
               {formatBadgeLabel(singleCandidate.format ?? singleCandidate.type)}
             </span>
+            {#if singleCandidate.streamLabel}
+              <span
+                class="rounded-sm bg-primary-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-primary-200"
+              >
+                {singleCandidate.streamLabel}
+              </span>
+            {/if}
             {#if singleCandidate.alreadySubscribed}
               <span
                 class="rounded-sm bg-warning-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-warning-300"
@@ -1239,15 +1291,15 @@
         id="{idPrefix}-url-help"
         class="mt-1 block text-xs text-surface-300"
       >
-        RSS, Atom, JSON Feed, website, Reddit, or
+        RSS, Atom, JSON Feed, website, GitHub, YouTube, Reddit (<code>
+          r/topic
+        </code>), Mastodon (<code>@user@domain</code>), <code>feed://</code>, or
         <code>https://user:pass@host/feed.xml</code> URLs work too.
       </span>
     </label>
   {/if}
 
-  <div
-    class={isPreviewing ? 'grid grid-cols-1 gap-3 sm:grid-cols-2' : 'space-y-4'}
-  >
+  <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
     <label class="label block">
       <span class="mb-1 block text-sm font-medium text-surface-200">
         Feed title <span class="font-normal text-surface-300">(optional)</span>
@@ -1300,117 +1352,175 @@
     {/each}
   </datalist>
 
-  <div class="space-y-1">
+  <div class="rounded-sm border border-white/10 bg-white/[0.03]">
     <button
-      id="{idPrefix}-fetch-full-text"
+      id="{idPrefix}-extraction-toggle"
       type="button"
-      role="switch"
-      aria-checked={fetchFullText}
-      aria-describedby="{idPrefix}-fetch-full-text-help"
-      aria-disabled={formDisabled ? 'true' : undefined}
+      class="flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left text-xs font-medium text-surface-200 transition hover:text-surface-100"
+      aria-expanded={showExtractionOptions}
+      aria-controls="{idPrefix}-extraction-options"
+      aria-disabled={formDisabled}
       onclick={(event) => {
         if (guardAriaDisabledClick(event, formDisabled)) return;
-        fetchFullText = !fetchFullText;
+        showExtractionOptions = !showExtractionOptions;
       }}
       onkeydown={(event) => guardAriaDisabledKeydown(event, formDisabled)}
-      class="flex w-full cursor-pointer items-center justify-between gap-3 rounded-sm border border-white/10 bg-white/[0.03] px-3 py-2 text-left transition hover:border-white/20"
     >
-      <span class="text-sm font-medium text-surface-200">
-        Fetch full text automatically
+      <span class="flex items-center gap-2">
+        <span>Full-text extraction</span>
+        <span class="font-normal text-surface-300">(optional)</span>
+        {#if hasConfiguredExtraction}
+          <span
+            class="rounded-sm bg-primary-500/15 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-primary-300"
+          >
+            Configured
+          </span>
+        {/if}
       </span>
-      <span
+      <svg
+        xmlns="http://www.w3.org/2000/svg"
+        width="14"
+        height="14"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="2"
+        class="shrink-0 transition-transform {showExtractionOptions
+          ? 'rotate-180'
+          : ''}"
         aria-hidden="true"
-        class="inline-flex h-5 w-9 shrink-0 items-center rounded-full p-0.5 transition {fetchFullText
-          ? 'bg-primary-500'
-          : 'bg-white/20'}"
       >
-        <span
-          class="h-4 w-4 rounded-full bg-white shadow-xs transition-transform {fetchFullText
-            ? 'translate-x-4'
-            : 'translate-x-0'}"
-        ></span>
-      </span>
+        <path d="m6 9 6 6 6-6" />
+      </svg>
     </button>
-    <p id="{idPrefix}-fetch-full-text-help" class="text-xs text-surface-300">
-      Queue background publisher extraction for summary-only articles.
-    </p>
+
+    {#if showExtractionOptions}
+      <div
+        id="{idPrefix}-extraction-options"
+        class="space-y-3 border-t border-white/10 px-3 py-3"
+      >
+        <div class="space-y-1">
+          <button
+            id="{idPrefix}-fetch-full-text"
+            type="button"
+            role="switch"
+            aria-checked={fetchFullText}
+            aria-describedby="{idPrefix}-fetch-full-text-help"
+            aria-disabled={formDisabled ? 'true' : undefined}
+            onclick={(event) => {
+              if (guardAriaDisabledClick(event, formDisabled)) return;
+              fetchFullText = !fetchFullText;
+            }}
+            onkeydown={(event) => guardAriaDisabledKeydown(event, formDisabled)}
+            class="flex w-full cursor-pointer items-center justify-between gap-3 rounded-sm border border-white/10 bg-white/[0.03] px-3 py-2 text-left transition hover:border-white/20"
+          >
+            <span class="text-sm font-medium text-surface-200">
+              Fetch full text automatically
+            </span>
+            <span
+              aria-hidden="true"
+              class="inline-flex h-5 w-9 shrink-0 items-center rounded-full p-0.5 transition {fetchFullText
+                ? 'bg-primary-500'
+                : 'bg-white/20'}"
+            >
+              <span
+                class="h-4 w-4 rounded-full bg-white shadow-xs transition-transform {fetchFullText
+                  ? 'translate-x-4'
+                  : 'translate-x-0'}"
+              ></span>
+            </span>
+          </button>
+          <p
+            id="{idPrefix}-fetch-full-text-help"
+            class="text-xs text-surface-300"
+          >
+            Queue background publisher extraction for summary-only articles.
+          </p>
+        </div>
+
+        <label class="label block">
+          <span class="mb-1 block text-xs font-medium text-surface-200">
+            CSS selector
+            <span class="font-normal text-surface-300">(optional)</span>
+          </span>
+          <input
+            bind:this={cssSelectorInputEl}
+            id="{idPrefix}-css-selector"
+            name="cssSelector"
+            type="text"
+            bind:value={cssSelector}
+            oninput={() => {
+              if (cssSelectorInvalid) {
+                feedError = '';
+                cssSelectorInvalid = false;
+              }
+            }}
+            placeholder="e.g. article .post-body, .entry-content"
+            autocomplete="off"
+            spellcheck="false"
+            class="input glass-input w-full font-mono text-sm"
+            aria-invalid={cssSelectorInvalid ? 'true' : undefined}
+            aria-describedby={cssSelectorInvalid
+              ? `${idPrefix}-css-selector-help ${idPrefix}-error`
+              : `${idPrefix}-css-selector-help`}
+            readonly={formDisabled}
+            aria-disabled={formDisabled ? 'true' : undefined}
+            onkeydown={(event) =>
+              guardAriaDisabledKeydown(event, formDisabled, {
+                keys: ['Enter'],
+              })}
+          />
+          <span
+            id="{idPrefix}-css-selector-help"
+            class="mt-1 block text-xs text-surface-300"
+          >
+            Tried before Readability when extracting publisher pages.
+          </span>
+        </label>
+
+        <label class="label block">
+          <span class="mb-1 block text-xs font-medium text-surface-200">
+            Remove elements selector
+            <span class="font-normal text-surface-300">(optional)</span>
+          </span>
+          <input
+            bind:this={removeSelectorInputEl}
+            id="{idPrefix}-remove-selector"
+            name="removeSelector"
+            type="text"
+            bind:value={removeSelector}
+            oninput={() => {
+              if (removeSelectorInvalid) {
+                feedError = '';
+                removeSelectorInvalid = false;
+              }
+            }}
+            placeholder="e.g. .ads, #sidebar, .newsletter-signup"
+            autocomplete="off"
+            spellcheck="false"
+            class="input glass-input w-full font-mono text-sm"
+            aria-invalid={removeSelectorInvalid ? 'true' : undefined}
+            aria-describedby={removeSelectorInvalid
+              ? `${idPrefix}-remove-selector-help ${idPrefix}-error`
+              : `${idPrefix}-remove-selector-help`}
+            readonly={formDisabled}
+            aria-disabled={formDisabled ? 'true' : undefined}
+            onkeydown={(event) =>
+              guardAriaDisabledKeydown(event, formDisabled, {
+                keys: ['Enter'],
+              })}
+          />
+          <span
+            id="{idPrefix}-remove-selector-help"
+            class="mt-1 block text-xs text-surface-300"
+          >
+            Stripped from extracted HTML before sanitization in both selector
+            and Readability modes.
+          </span>
+        </label>
+      </div>
+    {/if}
   </div>
-
-  <label class="label block">
-    <span class="mb-1 block text-sm font-medium text-surface-200">
-      CSS selector <span class="font-normal text-surface-300">(optional)</span>
-    </span>
-    <input
-      bind:this={cssSelectorInputEl}
-      id="{idPrefix}-css-selector"
-      name="cssSelector"
-      type="text"
-      bind:value={cssSelector}
-      oninput={() => {
-        if (cssSelectorInvalid) {
-          feedError = '';
-          cssSelectorInvalid = false;
-        }
-      }}
-      placeholder="e.g. article .post-body, .entry-content"
-      autocomplete="off"
-      spellcheck="false"
-      class="input glass-input w-full font-mono text-sm"
-      aria-invalid={cssSelectorInvalid ? 'true' : undefined}
-      aria-describedby={cssSelectorInvalid
-        ? `${idPrefix}-css-selector-help ${idPrefix}-error`
-        : `${idPrefix}-css-selector-help`}
-      readonly={formDisabled}
-      aria-disabled={formDisabled ? 'true' : undefined}
-      onkeydown={(event) =>
-        guardAriaDisabledKeydown(event, formDisabled, { keys: ['Enter'] })}
-    />
-    <span
-      id="{idPrefix}-css-selector-help"
-      class="mt-1 block text-xs text-surface-300"
-    >
-      Tried before Readability when extracting publisher pages.
-    </span>
-  </label>
-
-  <label class="label block">
-    <span class="mb-1 block text-sm font-medium text-surface-200">
-      Remove elements selector
-      <span class="font-normal text-surface-300">(optional)</span>
-    </span>
-    <input
-      bind:this={removeSelectorInputEl}
-      id="{idPrefix}-remove-selector"
-      name="removeSelector"
-      type="text"
-      bind:value={removeSelector}
-      oninput={() => {
-        if (removeSelectorInvalid) {
-          feedError = '';
-          removeSelectorInvalid = false;
-        }
-      }}
-      placeholder="e.g. .ads, #sidebar, .newsletter-signup"
-      autocomplete="off"
-      spellcheck="false"
-      class="input glass-input w-full font-mono text-sm"
-      aria-invalid={removeSelectorInvalid ? 'true' : undefined}
-      aria-describedby={removeSelectorInvalid
-        ? `${idPrefix}-remove-selector-help ${idPrefix}-error`
-        : `${idPrefix}-remove-selector-help`}
-      readonly={formDisabled}
-      aria-disabled={formDisabled ? 'true' : undefined}
-      onkeydown={(event) =>
-        guardAriaDisabledKeydown(event, formDisabled, { keys: ['Enter'] })}
-    />
-    <span
-      id="{idPrefix}-remove-selector-help"
-      class="mt-1 block text-xs text-surface-300"
-    >
-      Stripped from extracted HTML before sanitization in both selector and
-      Readability modes.
-    </span>
-  </label>
   <div class="rounded-sm border border-white/10 bg-white/[0.03]">
     <button
       type="button"
@@ -1458,126 +1568,61 @@
         class="space-y-3 border-t border-white/10 px-3 py-3"
       >
         <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <label class="label block">
-            <span class="mb-1 block text-xs font-medium text-surface-200">
-              HTTP Username
-            </span>
-            <input
-              bind:this={authUsernameInputEl}
-              id="{idPrefix}-auth-username"
-              name="authUsername"
-              type="text"
-              maxlength={256}
-              bind:value={authUsername}
-              oninput={() => {
-                feedError = '';
-                authInvalidField = null;
-              }}
-              placeholder="Optional username"
-              autocomplete="off"
-              class="input glass-input w-full text-sm"
-              aria-invalid={authInvalidField === 'auth_username'
-                ? 'true'
-                : undefined}
-              readonly={formDisabled}
-              aria-disabled={formDisabled ? 'true' : undefined}
-              onkeydown={(event) =>
-                guardAriaDisabledKeydown(event, formDisabled, {
-                  keys: ['Enter'],
-                })}
-            />
-          </label>
+          {@render authInput(
+            'auth_username',
+            'auth-username',
+            'authUsername',
+            'HTTP Username',
+            256,
+            'Optional username',
+            () => authUsername,
+            (next) => (authUsername = next),
+            () => authUsernameInputEl,
+            (el) => (authUsernameInputEl = el),
+          )}
 
-          <label class="label block">
-            <span class="mb-1 block text-xs font-medium text-surface-200">
-              HTTP Password
-            </span>
-            <input
-              bind:this={authPasswordInputEl}
-              id="{idPrefix}-auth-password"
-              name="authPassword"
-              type="password"
-              maxlength={512}
-              bind:value={authPassword}
-              oninput={() => {
-                feedError = '';
-                authInvalidField = null;
-              }}
-              placeholder="Optional password"
-              autocomplete="new-password"
-              class="input glass-input w-full text-sm"
-              aria-invalid={authInvalidField === 'auth_password'
-                ? 'true'
-                : undefined}
-              readonly={formDisabled}
-              aria-disabled={formDisabled ? 'true' : undefined}
-              onkeydown={(event) =>
-                guardAriaDisabledKeydown(event, formDisabled, {
-                  keys: ['Enter'],
-                })}
-            />
-          </label>
+          {@render authInput(
+            'auth_password',
+            'auth-password',
+            'authPassword',
+            'HTTP Password',
+            512,
+            'Optional password',
+            () => authPassword,
+            (next) => (authPassword = next),
+            () => authPasswordInputEl,
+            (el) => (authPasswordInputEl = el),
+            'password',
+            'new-password',
+          )}
         </div>
 
-        <label class="label block">
-          <span class="mb-1 block text-xs font-medium text-surface-200">
-            Cookie header
-          </span>
-          <input
-            bind:this={cookieHeaderInputEl}
-            id="{idPrefix}-cookie-header"
-            name="cookieHeader"
-            type="password"
-            maxlength={4096}
-            bind:value={cookieHeader}
-            oninput={() => {
-              feedError = '';
-              authInvalidField = null;
-            }}
-            placeholder="e.g. session=...; subscriber=1"
-            autocomplete="off"
-            class="input glass-input w-full text-sm"
-            aria-invalid={authInvalidField === 'cookie_header'
-              ? 'true'
-              : undefined}
-            readonly={formDisabled}
-            aria-disabled={formDisabled ? 'true' : undefined}
-            onkeydown={(event) =>
-              guardAriaDisabledKeydown(event, formDisabled, {
-                keys: ['Enter'],
-              })}
-          />
-        </label>
+        {@render authInput(
+          'cookie_header',
+          'cookie-header',
+          'cookieHeader',
+          'Cookie header',
+          4096,
+          'e.g. session=...; subscriber=1',
+          () => cookieHeader,
+          (next) => (cookieHeader = next),
+          () => cookieHeaderInputEl,
+          (el) => (cookieHeaderInputEl = el),
+          'password',
+        )}
 
-        <label class="label block">
-          <span class="mb-1 block text-xs font-medium text-surface-200">
-            Custom User-Agent
-          </span>
-          <input
-            bind:this={userAgentInputEl}
-            id="{idPrefix}-user-agent"
-            name="userAgent"
-            type="text"
-            maxlength={512}
-            bind:value={userAgent}
-            oninput={() => {
-              feedError = '';
-              authInvalidField = null;
-            }}
-            placeholder="Use default Feed Me Maybe User-Agent"
-            autocomplete="off"
-            class="input glass-input w-full text-sm"
-            aria-invalid={authInvalidField === 'user_agent'
-              ? 'true'
-              : undefined}
-            readonly={formDisabled}
-            aria-disabled={formDisabled ? 'true' : undefined}
-            onkeydown={(event) =>
-              guardAriaDisabledKeydown(event, formDisabled, {
-                keys: ['Enter'],
-              })}
-          />
-        </label>
+        {@render authInput(
+          'user_agent',
+          'user-agent',
+          'userAgent',
+          'Custom User-Agent',
+          512,
+          'Use default Feed Me Maybe User-Agent',
+          () => userAgent,
+          (next) => (userAgent = next),
+          () => userAgentInputEl,
+          (el) => (userAgentInputEl = el),
+        )}
 
         <p class="text-[11px] text-surface-300">
           Passwords and cookies are encrypted at rest and never included in OPML

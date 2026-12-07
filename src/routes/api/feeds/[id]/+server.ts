@@ -1,5 +1,9 @@
 import type { RequestHandler } from './$types';
 import { normalizeCategory } from '#lib/category.ts';
+import {
+  clearPendingRedirectMetadata,
+  extractPendingRedirectUrlFromMetadata,
+} from '#lib/redirect-banner.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import { isArticleOpenMode } from '#lib/constants/article-open-modes.ts';
 import {
@@ -25,7 +29,7 @@ import {
 import type { FetchResult } from '#lib/server/feed/fetcher.ts';
 import { commitFetchedFeedResult } from '#lib/server/feed/ingester.ts';
 import { coerceText } from '#lib/server/normalization.ts';
-import { validateCssSelector } from '#lib/server/archive.ts';
+import { parseCssSelectorFields } from '#lib/server/archive.ts';
 import {
   buildFeedAuthCacheFingerprint,
   CREDENTIALS_UNREADABLE_SUSPENDED_REASON,
@@ -90,14 +94,9 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   }
 
   const db = getDb();
-  const feedCols = new Set(
-    (
-      db.prepare('PRAGMA table_info(feeds)').all() as Array<{ name: string }>
-    ).map((col) => col.name),
-  );
   const existing = db
     .prepare(
-      `SELECT url, title, custom_title, source_type, enabled, use_proxy, fetch_full_text, css_selector, remove_selector, auth_username, auth_password, cookie_header, user_agent, poll_interval_mins, error_count, last_error, poll_suspended_reason, redirected_from_url FROM feeds WHERE id = ?`,
+      `SELECT url, title, custom_title, source_type, enabled, use_proxy, fetch_full_text, css_selector, remove_selector, auth_username, auth_password, cookie_header, user_agent, poll_interval_mins, error_count, last_error, poll_suspended_reason, redirected_from_url, source_metadata FROM feeds WHERE id = ?`,
     )
     .get(params.id) as
     | {
@@ -105,6 +104,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         title: string | null;
         custom_title: number;
         source_type: string | null;
+        source_metadata?: string | null;
         enabled: number;
         use_proxy: number;
         fetch_full_text: number;
@@ -236,53 +236,27 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     values.push(body.fetch_full_text ? 1 : 0);
   }
 
-  if (body.css_selector !== undefined) {
-    if (body.css_selector !== null && typeof body.css_selector !== 'string') {
-      return Response.json(
-        {
-          error: 'css_selector must be a string or null',
-          field: 'css_selector',
-        },
-        { status: 400 },
-      );
-    }
-    const validation = validateCssSelector(body.css_selector ?? '');
-    if (!validation.valid) {
-      return Response.json(
-        { error: validation.error, field: 'css_selector' },
-        { status: 400 },
-      );
-    }
-    nextCssSelector = validation.normalized;
+  const parsedSelectors = parseCssSelectorFields(body, {
+    cssSelector: existingCssSelector,
+    removeSelector: existingRemoveSelector,
+  });
+  if (!parsedSelectors.valid) {
+    return Response.json(
+      { error: parsedSelectors.error, field: parsedSelectors.field },
+      { status: 400 },
+    );
+  }
+  if (parsedSelectors.cssSelectorProvided) {
+    nextCssSelector = parsedSelectors.cssSelector;
     cssSelectorChanged = nextCssSelector !== existingCssSelector;
     updates.push('css_selector = ?');
-    values.push(validation.normalized);
+    values.push(nextCssSelector);
   }
-
-  if (body.remove_selector !== undefined) {
-    if (
-      body.remove_selector !== null &&
-      typeof body.remove_selector !== 'string'
-    ) {
-      return Response.json(
-        {
-          error: 'remove_selector must be a string or null',
-          field: 'remove_selector',
-        },
-        { status: 400 },
-      );
-    }
-    const validation = validateCssSelector(body.remove_selector ?? '');
-    if (!validation.valid) {
-      return Response.json(
-        { error: validation.error, field: 'remove_selector' },
-        { status: 400 },
-      );
-    }
-    nextRemoveSelector = validation.normalized;
+  if (parsedSelectors.removeSelectorProvided) {
+    nextRemoveSelector = parsedSelectors.removeSelector;
     removeSelectorChanged = nextRemoveSelector !== existingRemoveSelector;
     updates.push('remove_selector = ?');
-    values.push(validation.normalized);
+    values.push(nextRemoveSelector);
   }
 
   if (body.reload_articles !== undefined) {
@@ -391,7 +365,10 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     existing.poll_suspended_reason === 'auth_redirect' ||
     existing.poll_suspended_reason === 'duplicate_redirect';
   const knownRedirectTargetUrl = isRedirectSuspended
-    ? extractSuspendedRedirectTargetUrl(existing.last_error)
+    ? extractSuspendedRedirectTargetUrl(
+        existing.last_error,
+        existing.source_metadata,
+      )
     : null;
   const rawLeftOriginScope = Boolean(candidateAuthContext?.leftOriginScope);
   const newPasswordExplicitlyProvided =
@@ -424,12 +401,18 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     (confirmRedirect || submittingCredentialsForAuthRedirect);
   const targetOriginAuthorized =
     confirmRedirect || submittingCredentialsForAuthRedirect;
+  const carryStoredSecretsAcrossOrigins = confirmRedirect;
+  const candidateAuthTargetUrl =
+    parsedBodyUrl ??
+    (shouldResolveInterruptedRedirect
+      ? (knownRedirectTargetUrl ?? undefined)
+      : undefined);
 
   const leftOriginScope = !targetOriginAuthorized && rawLeftOriginScope;
   const crossOriginUrlChange =
-    !targetOriginAuthorized &&
-    parsedBodyUrl !== undefined &&
-    !isSameFeedAuthScope(parsedBodyUrl, existing.url);
+    !carryStoredSecretsAcrossOrigins &&
+    candidateAuthTargetUrl !== undefined &&
+    !isSameFeedAuthScope(candidateAuthTargetUrl, existing.url);
   const stripStoredSecretsForUrlScope = leftOriginScope || crossOriginUrlChange;
 
   let nextAuthUsername = existing.auth_username ?? '';
@@ -620,7 +603,6 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         : undefined;
   if (effectiveRequestedUrl !== undefined) {
     let url = effectiveRequestedUrl;
-    const requestedNormalizedUrl = parsedBodyUrl ?? existing.url;
     if (url !== existing.url && unreadableAfterPatchError) {
       return Response.json(
         { error: unreadableAfterPatchError, field: unreadableAfterPatchField },
@@ -628,8 +610,6 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
       );
     }
     if (url !== existing.url || shouldResolveInterruptedRedirect) {
-      let resolvedRedirectedFromUrl: string | null;
-
       const rawProxyBaseUrl = getConfiguredProxyBaseUrl();
       const requestedUseProxy =
         typeof body.use_proxy === 'boolean'
@@ -752,7 +732,6 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
             (originScopeUrl !== null &&
               !isSameFeedAuthScope(url, originScopeUrl)));
         validatedUrlResult = cached.fetchResult;
-        resolvedRedirectedFromUrl = cached.redirectedFromUrl ?? null;
         resolvedSourceType = cached.sourceType;
         resolvedSourceMetadata = cached.sourceMetadata;
         resolvedAutoEnabledProxy =
@@ -845,7 +824,6 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
             (originScopeUrl !== null &&
               !isSameFeedAuthScope(url, originScopeUrl)));
         validatedUrlResult = discovered.fetchResult;
-        resolvedRedirectedFromUrl = discoveredRedirectedFromUrl;
         resolvedSourceType = discovered.sourceType;
         resolvedSourceMetadata = discovered.sourceMetadata;
         resolvedAutoEnabledProxy = discovered.autoEnabledProxy;
@@ -870,9 +848,11 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         }
       }
 
+      let wroteSourceMetadata = false;
       if (resolvedSourceType === 'reddit') {
         updates.push('source_metadata = ?');
         values.push(resolvedSourceMetadata);
+        wroteSourceMetadata = true;
       }
       if (resolvedAutoEnabledProxy) {
         nextUseProxy = true;
@@ -904,11 +884,18 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
       if (urlChanged) {
         let crossesOrigin: boolean;
         try {
-          crossesOrigin = new URL(url).origin !== new URL(existing.url).origin;
+          crossesOrigin = !isSameFeedAuthScope(url, existing.url);
         } catch {
           crossesOrigin = true;
         }
-        if (crossesOrigin && !targetOriginAuthorized) {
+        if (crossesOrigin && !carryStoredSecretsAcrossOrigins) {
+          const feedCols = new Set(
+            (
+              db.prepare('PRAGMA table_info(feeds)').all() as Array<{
+                name: string;
+              }>
+            ).map((col) => col.name),
+          );
           if (
             feedCols.has('auth_username') &&
             body.auth_username === undefined &&
@@ -939,13 +926,16 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         const existingOriginUrl = existing.redirected_from_url
           ? normalizeFeedUrl(existing.redirected_from_url)
           : normalizeFeedUrl(existing.url);
-        const priorOriginUrl =
-          requestedNormalizedUrl === existing.url &&
-          existing.redirected_from_url
-            ? existingOriginUrl
-            : (resolvedRedirectedFromUrl ?? existingOriginUrl);
         const nextRedirectedFromUrl =
-          priorOriginUrl === url ? null : priorOriginUrl;
+          existingOriginUrl === url ? null : existingOriginUrl;
+        if (
+          !wroteSourceMetadata &&
+          extractPendingRedirectUrlFromMetadata(existing.source_metadata) !==
+            null
+        ) {
+          updates.push('source_metadata = ?');
+          values.push(clearPendingRedirectMetadata(existing.source_metadata));
+        }
         updates.push(
           'url = ?',
           'etag = ?',
@@ -1058,6 +1048,12 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
       ((authOrHeadersChanged || useProxyChanged) && !isRedirectSuspended));
 
   if (!urlChanged && canClearSuspensionWithoutUrlChange) {
+    if (
+      extractPendingRedirectUrlFromMetadata(existing.source_metadata) !== null
+    ) {
+      updates.push('source_metadata = ?');
+      values.push(clearPendingRedirectMetadata(existing.source_metadata));
+    }
     updates.push(
       'error_count = 0',
       'last_error = NULL',
@@ -1105,16 +1101,18 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
 
   const now = Date.now();
   const disabledNow = Boolean(existing.enabled) && !nextEnabled;
+  const selectorBackfillWhenSummaryOnly =
+    !nextFetchFullText &&
+    ((cssSelectorChanged && Boolean(nextCssSelector)) ||
+      (removeSelectorChanged &&
+        (Boolean(nextCssSelector) || Boolean(nextRemoveSelector))));
   const shouldForceOverwriteBackfill =
     nextEnabled &&
     !disabledNow &&
     !fullTextDisabledNow &&
     (reloadArticles ||
-      (removeSelectorChanged &&
-        body.fetch_full_text !== false &&
-        (nextFetchFullText ||
-          Boolean(nextCssSelector) ||
-          Boolean(nextRemoveSelector))));
+      (removeSelectorChanged && nextFetchFullText) ||
+      selectorBackfillWhenSummaryOnly);
   updates.push('updated_at = ?');
   values.push(now);
   values.push(params.id);
@@ -1150,6 +1148,30 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
           }
         }
 
+        if (
+          !disabledNow &&
+          !fullTextDisabledNow &&
+          (cssSelectorChanged ||
+            removeSelectorChanged ||
+            useProxyChanged ||
+            authOrHeadersChanged ||
+            recoveredUnreadableSuspension)
+        ) {
+          stampLegacyCrawlJobSettingsForFeed(
+            params.id,
+            {
+              cssSelector: existing.css_selector,
+              removeSelector: existing.remove_selector,
+              useProxy: existing.use_proxy,
+              authUsername: existing.auth_username,
+              authPassword: existing.auth_password,
+              cookieHeader: existing.cookie_header,
+              pollSuspendedReason: existing.poll_suspended_reason,
+            },
+            db,
+          );
+        }
+
         if (!disabledNow && shouldClearCrawlTombstonesForAuth) {
           clearFailedArticleCrawlTombstonesForFeed(params.id, {
             now,
@@ -1174,10 +1196,27 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
                  started_at = NULL,
                  scheduled_at = NULL
              WHERE type = ?
+               AND status IN ('queued', 'processing')
                AND status = 'queued'
-               AND json_valid(payload) = 1
-               AND json_extract(payload, '$.feedId') = ?`,
+               AND CASE WHEN json_valid(payload) = 1
+                        THEN json_extract(payload, '$.feedId') END = ?`,
           ).run(now, FEED_FETCH_JOB_TYPE, params.id);
+          db.prepare(
+            `UPDATE jobs
+             SET result = CASE
+                   WHEN json_valid(result) = 1 THEN json_set(result, '$.reason', 'superseded')
+                   ELSE '{"reason":"superseded"}'
+                 END
+             WHERE type = ?
+               AND status = 'failed'
+               AND json_valid(payload) = 1
+               AND json_extract(payload, '$.feedId') = ?
+               AND COALESCE(
+                     CASE WHEN json_valid(result) = 1
+                          THEN CAST(json_extract(result, '$.retryAt') AS INTEGER) END,
+                     0
+                   ) > ?`,
+          ).run(FEED_FETCH_JOB_TYPE, params.id, now);
         }
 
         if (urlChanged) {
@@ -1213,7 +1252,15 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
             });
           }
           if (shouldForceOverwriteBackfill) {
-            queuedCrawls = enqueueFeedCrawlBackfill(params.id, { now });
+            clearFailedArticleCrawlTombstonesForFeed(params.id, {
+              now,
+              force: reloadArticles,
+              preserveCompleted: Boolean(
+                authOrHeadersChanged || recoveredUnreadableSuspension,
+              ),
+              db,
+            });
+            queuedCrawls = enqueueFeedCrawlBackfill(params.id, { now, db });
           } else if (
             nextEnabled &&
             nextFetchFullText &&
@@ -1224,30 +1271,12 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
               recoveredUnreadableSuspension ||
               shouldClearCrawlTombstonesForAuth)
           ) {
-            if (
-              cssSelectorChanged ||
-              useProxyChanged ||
-              authOrHeadersChanged ||
-              recoveredUnreadableSuspension
-            ) {
-              stampLegacyCrawlJobSettingsForFeed(
-                params.id,
-                {
-                  cssSelector: existing.css_selector,
-                  useProxy: existing.use_proxy,
-                  authUsername: existing.auth_username,
-                  authPassword: existing.auth_password,
-                  cookieHeader: existing.cookie_header,
-                  pollSuspendedReason: existing.poll_suspended_reason,
-                },
-                db,
-              );
-            }
             const unreadQueued = enqueueUnreadStubCrawlsForFeed(params.id, {
               now,
               clearTombstones: Boolean(
                 fullTextEnabledNow ||
                 cssSelectorChanged ||
+                useProxyChanged ||
                 authOrHeadersChanged ||
                 recoveredUnreadableSuspension ||
                 shouldClearCrawlTombstonesForAuth,
@@ -1258,10 +1287,11 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
               reextractUnauthenticatedCrawls: Boolean(
                 authOrHeadersChanged || recoveredUnreadableSuspension,
               ),
+              db,
             });
             const retriedFailed =
               authOrHeadersChanged || recoveredUnreadableSuspension
-                ? retryFailedArticleCrawlsForFeed(params.id, { now })
+                ? retryFailedArticleCrawlsForFeed(params.id, { now, db })
                 : 0;
             queuedCrawls = unreadQueued + retriedFailed;
           }
@@ -1290,7 +1320,15 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
       });
     }
     if (shouldForceOverwriteBackfill && urlChanged) {
-      queuedCrawls = enqueueFeedCrawlBackfill(params.id, { now });
+      clearFailedArticleCrawlTombstonesForFeed(params.id, {
+        now,
+        force: reloadArticles,
+        preserveCompleted: Boolean(
+          authOrHeadersChanged || recoveredUnreadableSuspension,
+        ),
+        db,
+      });
+      queuedCrawls = enqueueFeedCrawlBackfill(params.id, { now, db });
     } else if (
       urlChanged &&
       nextEnabled &&
@@ -1305,11 +1343,13 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         clearTombstones: Boolean(
           fullTextEnabledNow ||
           cssSelectorChanged ||
+          useProxyChanged ||
           shouldClearCrawlTombstonesForAuth,
         ),
         reextractCrawledWithSelector: Boolean(
           cssSelectorChanged && nextCssSelector,
         ),
+        db,
       });
     }
   } catch (error) {
@@ -1340,7 +1380,8 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
       resumedSuspended ||
       fullTextEnabledNow ||
       fullTextDisabledNow ||
-      (nextFetchFullText && cssSelectorChanged) ||
+      ((nextFetchFullText || Boolean(nextCssSelector)) && cssSelectorChanged) ||
+      (nextFetchFullText && removeSelectorChanged) ||
       shouldForceOverwriteBackfill ||
       queuedCrawls > 0) &&
     nextEnabled

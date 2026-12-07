@@ -1,8 +1,13 @@
 import { DOMParser } from 'linkedom';
 import Parser from 'rss-parser';
-import { ensureHttpsWww, isRedditUrl } from '#lib/reddit-comments.ts';
+import {
+  deriveRedditThreadPermalink,
+  ensureHttpsWww,
+  isRedditUrl,
+} from '#lib/reddit-comments.ts';
 import {
   decodeHtmlEntities,
+  decodeXmlBytes,
   escapeHtmlAttribute,
   isHtmlWhitespace,
   isUsableImageSrc,
@@ -43,6 +48,7 @@ export interface DiscoveredFeedLinkResult {
   url: string;
   redirectedFromUrl?: string;
   linkTitle?: string;
+  streamLabel?: string;
   mimeType: string;
   format: FeedFormat;
   useProxy?: boolean;
@@ -55,6 +61,8 @@ export interface FetchResult {
   success: boolean;
   subscriptionUrl?: string;
   permanentRedirect?: boolean;
+  permanentRedirectUrl?: string;
+  crossOriginAuthTargetUrl?: string;
   title?: string;
   description?: string;
   link?: string;
@@ -482,7 +490,7 @@ export function areEquivalentRedditTargetUrls(
 }
 
 const MAX_ATOM_FOOTER_SCAN_CHARS = 16_384;
-const REDDIT_COMMENT_ENTRY_ID_RE = /^(?:tag:[^:]+,\d+:)?t1_[a-z0-9_-]+$/i;
+const REDDIT_COMMENT_ENTRY_ID_RE = /^(?:tag:[^:]+,\d+:)?t1_([a-z0-9_-]+)$/i;
 
 function findAnchorCloseTagEnd(html: string, closeStart: number): number {
   if (
@@ -512,9 +520,11 @@ export function extractRedditAtomFooterLinks(options: {
   if (!entryIsReddit && !baseIsReddit) return {};
 
   const resolvedBase = baseUrl || entryUrl || 'https://www.reddit.com';
-  const isCommentEntry = REDDIT_COMMENT_ENTRY_ID_RE.test(
+  const commentEntryMatch = REDDIT_COMMENT_ENTRY_ID_RE.exec(
     (entryId || '').trim(),
   );
+  const isCommentEntry = Boolean(commentEntryMatch);
+  const commentEntryId = commentEntryMatch?.[1];
   let linkHref = '';
   let commentsHref = '';
 
@@ -590,17 +600,21 @@ export function extractRedditAtomFooterLinks(options: {
   if (commentsHref) {
     const resolvedComments = safeHttpUrl(commentsHref, resolvedBase);
     if (resolvedComments) {
-      commentsUrl = resolvedComments;
+      commentsUrl = isCommentEntry
+        ? deriveRedditThreadPermalink(resolvedComments, {
+            isComment: true,
+            commentId: commentEntryId,
+          })
+        : resolvedComments;
     }
   }
-  if (!commentsUrl && !isCommentEntry && entryIsReddit) {
-    try {
-      if (new URL(entryUrl).pathname.toLowerCase().includes('/comments/')) {
-        commentsUrl = entryUrl;
-      }
-    } catch {
-      // Ignore malformed entry URLs.
-    }
+  if (!commentsUrl && entryIsReddit) {
+    commentsUrl = isCommentEntry
+      ? deriveRedditThreadPermalink(entryUrl, {
+          isComment: true,
+          commentId: commentEntryId,
+        })
+      : deriveRedditThreadPermalink(entryUrl);
   }
 
   return {
@@ -667,37 +681,23 @@ export function buildCaughtFetchErrorResult(
     success: false,
     items: [],
     error: err instanceof Error ? err.message : fallbackMessage,
-    ...(err instanceof SafeFetchError ? { errorCode: err.code } : {}),
+    ...(err instanceof SafeFetchError
+      ? {
+          errorCode: err.code,
+          ...(err.permanentRedirect && err.finalUrl
+            ? { subscriptionUrl: err.finalUrl, permanentRedirect: true }
+            : {}),
+          ...(err.permanentRedirectUrl
+            ? { permanentRedirectUrl: err.permanentRedirectUrl }
+            : {}),
+        }
+      : {}),
     ...(isPermanentSafeFetchError(err) ? { permanentFailure: true } : {}),
   };
 }
 
 function decodeFeed(bytes: Buffer, contentType: string): string {
-  const first = bytes.subarray(0, 384);
-  let encoding: string | undefined;
-  if (
-    (first[0] === 0xff && first[1] === 0xfe) ||
-    (first[0] === 0x3c && first[1] === 0)
-  ) {
-    encoding = 'utf-16le';
-  } else if (
-    (first[0] === 0xfe && first[1] === 0xff) ||
-    (first[0] === 0 && first[1] === 0x3c)
-  ) {
-    encoding = 'utf-16be';
-  } else if (first[0] === 0xef && first[1] === 0xbb && first[2] === 0xbf) {
-    encoding = 'utf-8';
-  }
-  encoding ??= /charset\s*=\s*["']?([^;"'\s]+)/i.exec(contentType)?.[1];
-  encoding ??= /^\s*<\?xml[^>]*encoding\s*=\s*["']([^"']+)/i.exec(
-    first.toString('ascii'),
-  )?.[1];
-  try {
-    return new TextDecoder(encoding || 'utf-8').decode(bytes);
-  } catch {
-    // Unknown charset labels are common in hand-written feeds.
-    return bytes.toString('utf8');
-  }
+  return decodeXmlBytes(bytes, contentType);
 }
 
 function isXmlWhitespace(xml: string, index: number): boolean {
@@ -1461,6 +1461,21 @@ function parseAtom(
     }
     return fallbackHref;
   };
+  const selfLink = (index: ElementIndex) => {
+    for (const element of atomChildren(index, 'link')) {
+      const relation = getAttr(element, 'rel')?.trim().toLowerCase();
+      if (
+        relation !== 'self' &&
+        relation !== 'http://www.iana.org/assignments/relation/self'
+      ) {
+        continue;
+      }
+      const resolvedBase = resolveDeclaredXmlBase(element, baseUrl) || baseUrl;
+      const href = safeHttpUrl(getAttr(element, 'href'), resolvedBase);
+      if (href) return href;
+    }
+    return '';
+  };
   const feedIndex = indexChildren(root);
   const feedDeclaredBase = resolveDeclaredXmlBase(root, baseUrl) || baseUrl;
   const feedAuthor = firstAuthorName(atomChildren(feedIndex, 'author'));
@@ -1469,6 +1484,7 @@ function parseAtom(
     title: atomPlainText(feedIndex, 'title'),
     description: atomPlainText(feedIndex, 'subtitle'),
     link: link(feedIndex),
+    selfUrl: selfLink(feedIndex) || undefined,
     image: {
       url: safeHttpUrl(feedImageRaw, feedDeclaredBase) || feedImageRaw,
     },
@@ -1576,6 +1592,7 @@ function parseJsonFeed(source: string) {
     title: coerceText(feed.title),
     description: coerceText(feed.description),
     link: coerceText(feed.home_page_url),
+    selfUrl: coerceText(feed.feed_url) || undefined,
     image: { url: coerceText(feed.icon) },
     items: feed.items.flatMap((entry: unknown) => {
       if (!entry || typeof entry !== 'object') return [];
@@ -1620,6 +1637,16 @@ function parseJsonFeed(source: string) {
 const MAX_DISCOVERY_CANDIDATES = 12;
 const MAX_CONCURRENT_DISCOVERY_FETCHES = 4;
 
+export const STANDARD_FALLBACK_FEED_PATHS = [
+  '/feed',
+  '/rss.xml',
+  '/atom.xml',
+  '/feed.xml',
+  '/index.xml',
+  '/rss',
+  '/feed.json',
+] as const;
+
 const DISCOVERY_LINK_MIME_TYPES = new Set([
   'application/rss+xml',
   'application/atom+xml',
@@ -1629,6 +1656,171 @@ const DISCOVERY_LINK_MIME_TYPES = new Set([
   'application/xml',
   'text/xml',
 ]);
+
+function isIgnoredDiscoveryLink(
+  mimeType: string,
+  candidateUrl: string,
+  relTokens: readonly string[],
+): boolean {
+  if (
+    mimeType.includes('oembed') ||
+    relTokens.includes('oembed') ||
+    relTokens.includes('https://api.w.org/')
+  ) {
+    return true;
+  }
+  try {
+    const parsed = new URL(candidateUrl);
+    const lowerPath = parsed.pathname.toLowerCase();
+    const lowerSearch = parsed.search.toLowerCase();
+    if (
+      lowerPath === '/wp-json' ||
+      lowerPath.startsWith('/wp-json/') ||
+      lowerPath.includes('/wp-json/') ||
+      parsed.searchParams.has('rest_route')
+    ) {
+      return true;
+    }
+    if (
+      lowerPath === '/oembed' ||
+      lowerPath.startsWith('/oembed/') ||
+      lowerPath.endsWith('/oembed') ||
+      lowerPath.includes('/oembed/') ||
+      lowerSearch.includes('oembed')
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+function extractRssChannelSelfUrl(
+  xml: string,
+  baseUrl: string,
+): string | undefined {
+  try {
+    const prepared = escapeBareAmpersands(xml);
+    const root = new DOMParser().parseFromString(prepared, 'text/xml')
+      .documentElement as unknown as Element | null;
+    if (!root) return undefined;
+
+    const getAttr = (element: Element, name: string): string | undefined => {
+      const target = name.toLowerCase();
+      for (const attribute of Array.from(element.attributes)) {
+        if (attribute.name.toLowerCase() === target) {
+          return attribute.value;
+        }
+      }
+      return undefined;
+    };
+
+    const resolveXmlBase = (element: Element): string => {
+      let resolved = baseUrl;
+      const chain: Element[] = [];
+      for (
+        let ancestor: Element | null = element;
+        ancestor;
+        ancestor = ancestor.parentElement
+      ) {
+        chain.unshift(ancestor);
+      }
+      for (const ancestor of chain) {
+        const declared = getAttr(ancestor, 'xml:base');
+        if (declared) {
+          const next = safeHttpUrl(declared, resolved);
+          if (next) resolved = next;
+        }
+      }
+      return resolved;
+    };
+
+    let channelEl: Element | null = null;
+    const rootTag = (root.localName || root.tagName)
+      .split(':')
+      .at(-1)
+      ?.toLowerCase();
+    if (rootTag === 'channel') {
+      channelEl = root;
+    } else {
+      for (
+        let child = root.firstElementChild;
+        child;
+        child = child.nextElementSibling
+      ) {
+        const childTag = (child.localName || child.tagName)
+          .split(':')
+          .at(-1)
+          ?.toLowerCase();
+        if (childTag === 'channel') {
+          channelEl = child;
+          break;
+        }
+      }
+    }
+    if (!channelEl) return undefined;
+
+    for (
+      let child = channelEl.firstElementChild;
+      child;
+      child = child.nextElementSibling
+    ) {
+      const childTag = (child.localName || child.tagName)
+        .split(':')
+        .at(-1)
+        ?.toLowerCase();
+      if (childTag !== 'link') continue;
+      const rel = getAttr(child, 'rel')?.trim().toLowerCase();
+      if (
+        rel !== 'self' &&
+        rel !== 'http://www.iana.org/assignments/relation/self'
+      ) {
+        continue;
+      }
+      const href = safeHttpUrl(getAttr(child, 'href'), resolveXmlBase(child));
+      if (href) return href;
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function resolveCanonicalSelfSubscriptionUrl(input: {
+  rawSelfUrl: unknown;
+  parsedUrl: URL;
+  finalUrl: string;
+  permanentRedirect: boolean;
+}): string | null {
+  const resolved = safeHttpUrl(input.rawSelfUrl, input.finalUrl);
+  if (!resolved) return null;
+
+  const wasRedirected =
+    normalizeFeedSourceUrl(input.finalUrl) !==
+    normalizeFeedSourceUrl(input.parsedUrl.href);
+  if (wasRedirected && !input.permanentRedirect) {
+    return null;
+  }
+
+  try {
+    validatePublicUrl(resolved);
+    const selfParsed = new URL(resolved);
+    const finalParsed = new URL(input.finalUrl);
+    if (selfParsed.origin !== finalParsed.origin) {
+      return null;
+    }
+    if (
+      !input.permanentRedirect &&
+      selfParsed.origin !== input.parsedUrl.origin
+    ) {
+      return null;
+    }
+    return resolved;
+  } catch {
+    return null;
+  }
+}
 
 function inferFeedFormatFromMimeType(mimeType: string): FeedFormat {
   if (mimeType === 'application/atom+xml' || mimeType === 'text/atom') {
@@ -1668,6 +1860,7 @@ export async function fetchFeed(
     proxyBaseUrl?: string;
     fallbackProxyBaseUrl?: string;
     discover?: boolean;
+    adoptSelfLink?: boolean;
     deadline?: AbortSignal;
     authorization?: string;
     cookie?: string;
@@ -1704,11 +1897,9 @@ export async function fetchFeed(
       : overallDeadline;
     const headers: Record<string, string> = {
       'User-Agent': options.userAgent?.trim() || 'FeedMeMaybe/1.0 RSS Reader',
-      Accept:
-        'application/rss+xml, application/atom+xml, application/feed+json, application/json, application/xml, text/xml' +
-        (options.discover
-          ? ', text/html;q=0.8, application/xhtml+xml;q=0.8'
-          : ''),
+      Accept: options.discover
+        ? 'text/html, application/xhtml+xml, application/rss+xml;q=0.9, application/atom+xml;q=0.9, application/feed+json;q=0.9, application/xml;q=0.8, text/xml;q=0.8, application/json;q=0.7'
+        : 'application/rss+xml, application/atom+xml, application/feed+json, application/json, application/xml, text/xml',
     };
 
     if (options.authorization) {
@@ -1724,38 +1915,54 @@ export async function fetchFeed(
       headers['If-Modified-Since'] = options.lastModified;
     }
 
-    const { response, finalUrl, permanentRedirect } = await fetchSafe(
-      parsedUrl.href,
-      {
-        headers,
-        signal: requestDeadline,
-      },
-      {
-        proxyBaseUrl: options.proxyBaseUrl,
-        maxBytes: MAX_FEED_RESPONSE_BYTES,
-        allowedContentTypes: [
-          'application/atom+xml',
-          'application/rss+xml',
-          'application/feed+json',
-          'application/json',
-          'application/xml',
-          'text/xml',
-          'text/rss',
-          'text/atom',
-          'application/rdf+xml',
-          'application/octet-stream',
-          'text/plain',
-          ...(options.discover ? ['text/html', 'application/xhtml+xml'] : []),
-        ],
-      },
-    );
+    const { response, finalUrl, permanentRedirect, permanentRedirectUrl } =
+      await fetchSafe(
+        parsedUrl.href,
+        {
+          headers,
+          signal: requestDeadline,
+        },
+        {
+          proxyBaseUrl: options.proxyBaseUrl,
+          maxBytes: MAX_FEED_RESPONSE_BYTES,
+          allowedContentTypes: [
+            'application/atom+xml',
+            'application/rss+xml',
+            'application/feed+json',
+            'application/json',
+            'application/xml',
+            'text/xml',
+            'text/rss',
+            'text/atom',
+            'application/rdf+xml',
+            'application/octet-stream',
+            'text/plain',
+            ...(options.discover ? ['text/html', 'application/xhtml+xml'] : []),
+          ],
+        },
+      );
     const subscriptionUrl = permanentRedirect ? finalUrl : parsedUrl.href;
+    const hasParentSensitiveHeaders = Boolean(
+      options.authorization || options.cookie,
+    );
+    const crossOriginPermanentRedirectUrl =
+      permanentRedirectUrl &&
+      (() => {
+        try {
+          return new URL(permanentRedirectUrl).origin !== parsedUrl.origin;
+        } catch {
+          return false;
+        }
+      })()
+        ? permanentRedirectUrl
+        : undefined;
 
     if (response.status === 304) {
       return {
         success: true,
         subscriptionUrl,
         permanentRedirect,
+        ...(permanentRedirectUrl ? { permanentRedirectUrl } : {}),
         items: [],
         notModified: true,
         httpStatus: 304,
@@ -1768,6 +1975,7 @@ export async function fetchFeed(
       return {
         ...(await buildHttpErrorFetchResult(response)),
         ...(permanentRedirect ? { subscriptionUrl, permanentRedirect } : {}),
+        ...(permanentRedirectUrl ? { permanentRedirectUrl } : {}),
       };
     }
 
@@ -1815,6 +2023,7 @@ export async function fetchFeed(
         if (!rawHref) continue;
         const candidate = safeHttpUrl(rawHref, base);
         if (!candidate) continue;
+        if (isIgnoredDiscoveryLink(type, candidate, rel)) continue;
         const normalizedCandidate = normalizeFeedSourceUrl(candidate);
         sawAdvertisedLink = true;
         try {
@@ -1833,10 +2042,55 @@ export async function fetchFeed(
         if (candidates.length >= MAX_DISCOVERY_CANDIDATES) break;
       }
 
+      if (candidates.length === 0 && !sawAdvertisedLink) {
+        const fallbackOrigin = (() => {
+          try {
+            return new URL(finalUrl).origin;
+          } catch {
+            return '';
+          }
+        })();
+        const normalizedFinalHref = normalizeFeedSourceUrl(finalUrl);
+        const normalizedInitialHref = normalizeFeedSourceUrl(parsedUrl.href);
+        if (fallbackOrigin) {
+          for (const path of STANDARD_FALLBACK_FEED_PATHS) {
+            const candidate = safeHttpUrl(path, fallbackOrigin);
+            if (!candidate) continue;
+            const normalizedCandidate = normalizeFeedSourceUrl(candidate);
+            if (
+              normalizedCandidate === normalizedFinalHref ||
+              normalizedCandidate === normalizedInitialHref ||
+              seenNormalizedUrls.has(normalizedCandidate)
+            ) {
+              continue;
+            }
+            try {
+              validatePublicUrl(candidate);
+            } catch {
+              continue;
+            }
+            seenNormalizedUrls.add(normalizedCandidate);
+            candidates.push({
+              url: candidate,
+              mimeType: path.endsWith('.json')
+                ? 'application/feed+json'
+                : path.endsWith('atom.xml')
+                  ? 'application/atom+xml'
+                  : 'application/rss+xml',
+            });
+          }
+        }
+      }
+
       if (candidates.length === 0) {
         return {
           success: false,
           items: [],
+          ...(permanentRedirect ? { subscriptionUrl, permanentRedirect } : {}),
+          ...(permanentRedirectUrl ? { permanentRedirectUrl } : {}),
+          ...(hasParentSensitiveHeaders && crossOriginPermanentRedirectUrl
+            ? { crossOriginAuthTargetUrl: crossOriginPermanentRedirectUrl }
+            : {}),
           error: sawAdvertisedLink
             ? 'The website advertised feeds, but none returned a readable feed.'
             : 'No feed was advertised by this website. Enter the feed URL directly.',
@@ -1850,6 +2104,11 @@ export async function fetchFeed(
           return false;
         }
       })();
+      const crossOriginAuthFailures: Array<{
+        url: string;
+        httpStatus?: number;
+        isPermanentRedirect?: boolean;
+      }> = [];
 
       const settledCandidates = await mapWithConcurrency(
         candidates,
@@ -1860,18 +2119,22 @@ export async function fetchFeed(
             overallDeadline,
             AbortSignal.timeout(15000),
           ]);
+          const candidateMatchesInitialOrigin = (() => {
+            try {
+              return new URL(candidate.url).origin === parsedUrl.origin;
+            } catch {
+              return false;
+            }
+          })();
           const forwardSensitiveHeaders =
-            initialOriginMatches &&
-            (() => {
-              try {
-                return new URL(candidate.url).origin === parsedUrl.origin;
-              } catch {
-                return false;
-              }
-            })();
+            initialOriginMatches && candidateMatchesInitialOrigin;
+          const candidateHasSensitiveHeaders = Boolean(
+            forwardSensitiveHeaders && hasParentSensitiveHeaders,
+          );
           let candidateUseProxy = Boolean(options.proxyBaseUrl);
           let candidateAutoEnabledProxy = false;
           let candidateResult = await fetchFeed(candidate.url, {
+            adoptSelfLink: true,
             deadline: candidateDeadline,
             proxyBaseUrl: options.proxyBaseUrl,
             ...(options.userAgent ? { userAgent: options.userAgent } : {}),
@@ -1886,7 +2149,7 @@ export async function fetchFeed(
             (!candidateResult.success || !candidateResult.subscriptionUrl) &&
             !options.proxyBaseUrl &&
             options.fallbackProxyBaseUrl &&
-            !(options.authorization || options.cookie) &&
+            !candidateHasSensitiveHeaders &&
             !overallDeadline.aborted &&
             candidateResult.errorCode !== 'invalid_url' &&
             candidateResult.errorCode !== 'private_network'
@@ -1896,6 +2159,7 @@ export async function fetchFeed(
               AbortSignal.timeout(15000),
             ]);
             const proxiedResult = await fetchFeed(candidate.url, {
+              adoptSelfLink: true,
               deadline: proxyDeadline,
               proxyBaseUrl: options.fallbackProxyBaseUrl,
               ...(options.userAgent ? { userAgent: options.userAgent } : {}),
@@ -1907,6 +2171,39 @@ export async function fetchFeed(
             }
           }
           if (!candidateResult.success || !candidateResult.subscriptionUrl) {
+            if (hasParentSensitiveHeaders) {
+              const candidateRedirectTarget =
+                candidateResult.permanentRedirectUrl &&
+                (() => {
+                  try {
+                    return (
+                      new URL(candidateResult.permanentRedirectUrl).origin !==
+                      parsedUrl.origin
+                    );
+                  } catch {
+                    return false;
+                  }
+                })()
+                  ? candidateResult.permanentRedirectUrl
+                  : undefined;
+              if (candidateRedirectTarget) {
+                crossOriginAuthFailures.push({
+                  url: candidateRedirectTarget,
+                  httpStatus: candidateResult.httpStatus,
+                  isPermanentRedirect: true,
+                });
+              } else if (
+                !forwardSensitiveHeaders &&
+                (candidateResult.httpStatus === 401 ||
+                  candidateResult.httpStatus === 403)
+              ) {
+                crossOriginAuthFailures.push({
+                  url: candidate.url,
+                  httpStatus: candidateResult.httpStatus,
+                  isPermanentRedirect: Boolean(crossOriginPermanentRedirectUrl),
+                });
+              }
+            }
             return null;
           }
           const finalCandidateMatchesOrigin = (() => {
@@ -1942,14 +2239,21 @@ export async function fetchFeed(
             usedSensitiveAuthHeaders: Boolean(
               forwardSensitiveHeaders &&
               finalCandidateMatchesOrigin &&
-              (options.authorization || options.cookie),
+              hasParentSensitiveHeaders,
             ),
           };
         },
       );
 
+      const seenResolvedUrls = new Set<string>();
       const validCandidates = settledCandidates.filter(
-        (entry): entry is DiscoveredFeedLinkResult => entry !== null,
+        (entry): entry is DiscoveredFeedLinkResult => {
+          if (entry === null) return false;
+          const normalizedResolved = normalizeFeedSourceUrl(entry.url);
+          if (seenResolvedUrls.has(normalizedResolved)) return false;
+          seenResolvedUrls.add(normalizedResolved);
+          return true;
+        },
       );
       if (validCandidates.length > 0) {
         return {
@@ -1957,11 +2261,31 @@ export async function fetchFeed(
           discoveredFeeds: validCandidates,
         };
       }
+      const primaryAuthFailure = crossOriginAuthFailures[0];
+      const fallbackCrossOriginTarget =
+        primaryAuthFailure?.url ??
+        (hasParentSensitiveHeaders
+          ? crossOriginPermanentRedirectUrl
+          : undefined);
+      const effectivePermanentRedirectUrl =
+        (primaryAuthFailure?.isPermanentRedirect
+          ? primaryAuthFailure.url
+          : undefined) ?? permanentRedirectUrl;
       return {
         success: false,
         items: [],
-        error:
-          'The website advertised feeds, but none returned a readable feed.',
+        error: sawAdvertisedLink
+          ? 'The website advertised feeds, but none returned a readable feed.'
+          : 'No feed was advertised by this website. Enter the feed URL directly.',
+        ...(effectivePermanentRedirectUrl
+          ? { permanentRedirectUrl: effectivePermanentRedirectUrl }
+          : {}),
+        ...(fallbackCrossOriginTarget
+          ? { crossOriginAuthTargetUrl: fallbackCrossOriginTarget }
+          : {}),
+        ...(primaryAuthFailure?.httpStatus
+          ? { httpStatus: primaryAuthFailure.httpStatus }
+          : {}),
       };
     }
     let format: FeedFormat = 'rss';
@@ -1969,6 +2293,7 @@ export async function fetchFeed(
       title?: unknown;
       description?: unknown;
       link?: unknown;
+      selfUrl?: unknown;
       image?: { url?: unknown };
       items?: Array<Record<string, unknown>>;
     };
@@ -1982,10 +2307,24 @@ export async function fetchFeed(
         result = atomResult;
         format = 'atom';
       } else {
-        result = await parseRssXml(xml);
+        const rssParsed = await parseRssXml(xml);
+        result = {
+          ...rssParsed,
+          selfUrl: extractRssChannelSelfUrl(xml, finalUrl),
+        };
         format = 'rss';
       }
     }
+
+    const effectiveSubscriptionUrl =
+      options.discover || options.adoptSelfLink
+        ? (resolveCanonicalSelfSubscriptionUrl({
+            rawSelfUrl: result.selfUrl,
+            parsedUrl,
+            finalUrl,
+            permanentRedirect,
+          }) ?? subscriptionUrl)
+        : subscriptionUrl;
 
     const newEtag = response.headers.get('etag') || undefined;
     const newLastModified = response.headers.get('last-modified') || undefined;
@@ -2167,8 +2506,9 @@ export async function fetchFeed(
 
     return {
       success: true,
-      subscriptionUrl,
+      subscriptionUrl: effectiveSubscriptionUrl,
       permanentRedirect,
+      ...(permanentRedirectUrl ? { permanentRedirectUrl } : {}),
       httpStatus: response.status,
       title: coercedTitle,
       description: coercedDescription,

@@ -3,6 +3,12 @@
   import { SvelteURLSearchParams } from 'svelte/reactivity';
   import { goto, invalidate } from '$app/navigation';
   import { page as pageStore } from '$app/state';
+  import {
+    buildSignInHref,
+    clearSessionExpired,
+    markSessionExpired,
+    subscribeSessionAuth,
+  } from '#lib/client/auth.ts';
   import { normalizeCategoryKey } from '#lib/category.ts';
   import { syncFeeds } from '#lib/feeds.ts';
   import {
@@ -29,21 +35,27 @@
     type ShortcutShellContext,
   } from '#lib/utils/keyboard-shortcuts.ts';
   import {
-    SHELL_FEED_STATE_CONTEXT_KEY,
-    type ShellFeedStateContext,
-  } from '#lib/utils/sidebar-state.ts';
-  import {
+    applyMutationToArticle,
+    applyMutationToCachedArticle,
     cacheArticles,
     cacheDigest,
+    enqueueOfflineMutation,
     getCachedArticles,
     getCachedDigests,
     getCachedLayoutFeedSummary,
     getCachedOfflineGlobalSettings,
+    getOfflineGlobalSettings,
+    reconcileCachedDigestsInStore,
+    reconcileCachedDigestsWithOfflineState,
     type CachedDigest,
     type CachedLayoutFeedSummary,
     type OfflineArticle,
     type OfflineJsonValue,
   } from '#lib/offline/index.ts';
+  import {
+    SHELL_FEED_STATE_CONTEXT_KEY,
+    type ShellFeedStateContext,
+  } from '#lib/utils/sidebar-state.ts';
   import { formatContent } from '#lib/utils/format.ts';
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import LoadingState from '#lib/components/LoadingState.svelte';
@@ -54,6 +66,7 @@
     findElementById,
     focusElement,
     restorePaginationFocus,
+    runWithFocusHandoff,
   } from '#lib/utils/focus.ts';
   import {
     buildReaderArticleHref,
@@ -193,6 +206,7 @@
   let hasResolvedDigest = $state(initialState.hasResolvedDigest);
   let refreshing = $state(false);
   let errorMessage = $state('');
+  let sessionExpired = $state(false);
   let snapshotUnavailable = $state(initialState.snapshotUnavailable);
   let statusAnnouncement = $state('');
   let selectedDays = $state(initialState.days);
@@ -219,6 +233,7 @@
     loadedDays: number;
   } | null>(null);
 
+  let digestHeadingEl = $state<HTMLHeadingElement | null>(null);
   let refreshButtonEl = $state<HTMLButtonElement | null>(null);
   let retryButtonEl = $state<HTMLButtonElement | null>(null);
   let returnToLiveButtonEl = $state<HTMLButtonElement | null>(null);
@@ -245,10 +260,27 @@
   );
 
   function offlineScope(): string {
-    return String(
-      pageStore.data.userId || shellFeedState?.getUserId() || 'admin',
+    return (
+      shellFeedState?.getUserId() || String(pageStore.data.userId || 'admin')
     );
   }
+
+  const signInHref = $derived.by(() => {
+    const activeUrl = getActivePageUrl();
+    return buildSignInHref(
+      activeUrl.pathname,
+      activeUrl.search,
+      activeUrl.hash,
+    );
+  });
+
+  onMount(() => {
+    return subscribeSessionAuth((expired) => {
+      if (!expired && sessionExpired) {
+        sessionExpired = false;
+      }
+    });
+  });
 
   $effect(() => {
     if (typeof window === 'undefined') return;
@@ -329,6 +361,7 @@
         title?: unknown;
         url?: unknown;
         category?: unknown;
+        enabled?: unknown;
       }>
     )
       .filter(
@@ -339,7 +372,12 @@
           title?: unknown;
           url?: unknown;
           category?: unknown;
-        } => typeof feed?.id === 'string' && feed.id.trim().length > 0,
+          enabled?: unknown;
+        } =>
+          typeof feed?.id === 'string' &&
+          feed.id.trim().length > 0 &&
+          feed.enabled !== false &&
+          feed.enabled !== 0,
       )
       .map((feed) => ({
         id: feed.id.trim(),
@@ -366,6 +404,10 @@
     if (!selectedFeedId) return null;
     const match = availableFeeds.find((feed) => feed.id === selectedFeedId);
     if (match) return match.title;
+    const shellMatch = shellFeedState
+      ?.getFeeds()
+      .find((feed) => feed.id === selectedFeedId);
+    if (shellMatch?.title?.trim()) return shellMatch.title.trim();
     const fromActive = digest.activeFeeds?.[0]?.title;
     return fromActive || selectedFeedId;
   });
@@ -581,40 +623,72 @@
       found?.feed_id || article.feed_id || digestMeta?.feed_id || null;
     const resolvedFeedTitle =
       found?.feed_title || article.feed_title || digestMeta?.feed_title || null;
-    await openCachedArticle(
-      found
-        ? {
-            ...found,
-            ...(article.external_url
-              ? { external_url: article.external_url }
-              : {}),
-            ...(article.comments_url
-              ? { comments_url: article.comments_url }
-              : {}),
-            author: resolvedAuthor,
-            summary: resolvedSummary,
-            feed_id: resolvedFeedId,
-            feed_title: resolvedFeedTitle,
-          }
-        : {
-            id: article.id,
-            ...(resolvedFeedId ? { feed_id: resolvedFeedId } : {}),
-            url: article.url,
-            external_url: article.external_url ?? null,
-            comments_url: article.comments_url ?? null,
-            title: article.title,
-            author: resolvedAuthor,
-            summary: resolvedSummary,
-            feed_title: resolvedFeedTitle,
-            feed_open_mode: article.feed_open_mode ?? null,
-            published_at: article.published_at ?? null,
-            fetched_at: article.fetched_at ?? null,
-            read: isTrue(article.read),
-            saved: isTrue(article.saved),
-            hidden: isTrue(article.hidden),
-          },
-      { origin: digestSource },
-    );
+    const baseResolved: OfflineArticle = found
+      ? {
+          ...found,
+          ...(article.external_url
+            ? { external_url: article.external_url }
+            : {}),
+          ...(article.comments_url
+            ? { comments_url: article.comments_url }
+            : {}),
+          author: resolvedAuthor,
+          summary: resolvedSummary,
+          feed_id: resolvedFeedId,
+          feed_title: resolvedFeedTitle,
+        }
+      : {
+          id: article.id,
+          ...(resolvedFeedId ? { feed_id: resolvedFeedId } : {}),
+          url: article.url,
+          external_url: article.external_url ?? null,
+          comments_url: article.comments_url ?? null,
+          title: article.title,
+          author: resolvedAuthor,
+          summary: resolvedSummary,
+          feed_title: resolvedFeedTitle,
+          feed_open_mode: article.feed_open_mode ?? null,
+          published_at: article.published_at ?? null,
+          fetched_at: article.fetched_at ?? null,
+          read: isTrue(article.read),
+          saved: isTrue(article.saved),
+          hidden: isTrue(article.hidden),
+        };
+    const hideOnOpen =
+      pageStore.data.globalSettings?.hideOnOpen !== undefined
+        ? Boolean(pageStore.data.globalSettings.hideOnOpen)
+        : (
+            await getOfflineGlobalSettings(scope).catch(() => ({
+              articleOpenMode: 'app',
+              hideOnOpen: false,
+            }))
+          ).hideOnOpen;
+    const shouldRecordOpen = shouldRecordArticleOpen(baseResolved);
+    const nextRead = shouldRecordOpen
+      ? applyMutationToArticle(baseResolved, 'open', { hideOnOpen })
+      : baseResolved;
+    if (shouldRecordOpen) {
+      try {
+        await enqueueOfflineMutation(scope, {
+          articleId: baseResolved.id,
+          type: 'open',
+          hideOnOpen,
+          articleSnapshot: baseResolved,
+        });
+        digest = applyOfflineArticleUpdateToDigest(digest, nextRead);
+        void reconcileCachedDigestsInStore(scope).catch(() => undefined);
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(
+            new CustomEvent('feed-me-maybe:offline-article-updated', {
+              detail: nextRead,
+            }),
+          );
+        }
+      } catch {
+        // Ignore read queue errors while browsing offline.
+      }
+    }
+    await openCachedArticle(nextRead, { origin: digestSource });
   }
 
   function currentWindowSelection() {
@@ -1224,7 +1298,6 @@
       },
     });
   }
-
   function patchArticleForAction(
     article: DigestArticle,
     action: TriageAction,
@@ -1351,6 +1424,95 @@
     };
   }
 
+  function applyOfflineArticleUpdateToDigest(
+    current: WeeklyDigest,
+    updated: OfflineArticle,
+  ): WeeklyDigest {
+    if (!updated?.id) return current;
+    const isExcluded = Boolean(
+      (updated.cleared_at != null && !updated.saved) ||
+      updated.thumbs_down ||
+      updated.rejected ||
+      (updated.hidden &&
+        updated.hide_reason !== 'hide_on_open' &&
+        !updated.hide_on_open &&
+        !(updated.read && !updated.hide_reason)),
+    );
+    if (isExcluded) {
+      return applyOptimisticDigestTriage(current, updated.id, 'hide');
+    }
+    const patchItem = (item: DigestArticle): DigestArticle => {
+      if (item.id !== updated.id) return item;
+      return {
+        ...item,
+        read: updated.read === undefined ? item.read : updated.read ? 1 : 0,
+        saved: updated.saved === undefined ? item.saved : updated.saved ? 1 : 0,
+        hidden:
+          updated.hidden === undefined ? item.hidden : updated.hidden ? 1 : 0,
+        thumbs_up:
+          updated.thumbs_up === undefined
+            ? item.thumbs_up
+            : updated.thumbs_up
+              ? 1
+              : 0,
+        thumbs_down:
+          updated.thumbs_down === undefined
+            ? item.thumbs_down
+            : updated.thumbs_down
+              ? 1
+              : 0,
+      };
+    };
+    const patchStories = (stories: DigestStory[] | undefined): DigestStory[] =>
+      (stories || []).map((story) =>
+        story.article.id === updated.id
+          ? { ...story, article: patchItem(story.article) }
+          : story,
+      );
+    const nextAllArticles = current.allArticles.map(patchItem);
+    let readCount = 0;
+    let unreadCount = 0;
+    let savedCount = 0;
+    let hiddenReadCount = 0;
+    for (const item of nextAllArticles) {
+      if (isTrue(item.read)) {
+        readCount += 1;
+        if (isTrue(item.hidden)) hiddenReadCount += 1;
+      } else {
+        unreadCount += 1;
+      }
+      if (isTrue(item.saved)) savedCount += 1;
+    }
+    return {
+      ...current,
+      unreadArticles: unreadCount,
+      savedArticles: savedCount,
+      allArticles: nextAllArticles,
+      topStories: patchStories(current.topStories),
+      missedStories: patchStories(current.missedStories),
+      themes: (current.themes || []).map((theme) => ({
+        ...theme,
+        articles: theme.articles.map(patchItem),
+      })),
+      briefing: current.briefing
+        ? {
+            ...current.briefing,
+            topSignal: patchStories(current.briefing.topSignal),
+            worthYourTime: patchStories(current.briefing.worthYourTime),
+            whatChanged: patchStories(current.briefing.whatChanged),
+          }
+        : current.briefing,
+      inclusionCounts: {
+        ...current.inclusionCounts,
+        read: readCount,
+        unread: unreadCount,
+        visibleUnread: unreadCount,
+        saved: savedCount,
+        hiddenRead: hiddenReadCount,
+      },
+    };
+  }
+
   function getVisibleDigestCardElements(): HTMLElement[] {
     if (typeof document === 'undefined') return [];
     return Array.from(
@@ -1382,6 +1544,21 @@
     return requested;
   }
 
+  function findFocusedDigestCardIndex(
+    visibleCards: readonly HTMLElement[],
+  ): number {
+    const activeEl =
+      typeof document !== 'undefined' ? document.activeElement : null;
+    if (activeEl instanceof Node) {
+      const domIndex = visibleCards.findIndex((el) => el.contains(activeEl));
+      if (domIndex >= 0) return domIndex;
+    }
+    if (!focusedCardKey) return -1;
+    return visibleCards.findIndex(
+      (el) => el.dataset.digestCard === focusedCardKey,
+    );
+  }
+
   async function interactDigestArticle(
     articleId: string,
     requested: 'save' | 'read' | 'hide' | 'thumbs_up' | 'thumbs_down',
@@ -1395,17 +1572,22 @@
     const previousDigest = structuredClone($state.snapshot(digest));
     const previousOfflineSnapshot = toOfflineSnapshot(targetArticle);
     const visibleCardsBefore = getVisibleDigestCardElements();
-    const activeEl =
-      typeof document !== 'undefined' ? document.activeElement : null;
-    const focusedCardIndex = visibleCardsBefore.findIndex(
-      (el) =>
-        el.dataset.digestCard === focusedCardKey ||
-        (activeEl instanceof Node && el.contains(activeEl)),
-    );
+    const focusedCardIndex = findFocusedDigestCardIndex(visibleCardsBefore);
+    const removedCardKey =
+      focusedCardIndex >= 0
+        ? (visibleCardsBefore[focusedCardIndex]?.dataset.digestCard ?? null)
+        : null;
     const wasFocusedOnRemovedArticle =
       shouldRemove &&
       focusedCardIndex >= 0 &&
       visibleCardsBefore[focusedCardIndex]?.dataset.articleId === articleId;
+    const removedCards = shouldRemove
+      ? visibleCardsBefore.filter((el) => el.dataset.articleId === articleId)
+      : [];
+    let handoffTargetEl: HTMLElement | null = null;
+    const focusGuard = shouldRemove
+      ? createFocusGuard([...removedCards, () => handoffTargetEl])
+      : null;
 
     const visibleArticleIds =
       action === 'thumbs_up' ||
@@ -1417,46 +1599,213 @@
         : undefined;
 
     pendingArticleIds = { ...pendingArticleIds, [articleId]: true };
-    digest = applyOptimisticDigestTriage(digest, articleId, action);
 
     if (wasFocusedOnRemovedArticle) {
-      await tick();
-      const remainingCards = getVisibleDigestCardElements();
-      const nextCard =
-        remainingCards[Math.min(focusedCardIndex, remainingCards.length - 1)] ??
-        null;
-      focusedCardKey = nextCard?.dataset.digestCard ?? null;
-      nextCard
-        ?.querySelector<HTMLElement>('[data-digest-primary-link]')
-        ?.focus({ preventScroll: true });
+      let nextCard: HTMLElement | null = null;
+      await runWithFocusHandoff(
+        () => {
+          digest = applyOptimisticDigestTriage(digest, articleId, action);
+        },
+        [
+          () => {
+            const remainingCards = getVisibleDigestCardElements();
+            nextCard =
+              remainingCards[
+                Math.min(focusedCardIndex, remainingCards.length - 1)
+              ] ?? null;
+            focusedCardKey = nextCard?.dataset.digestCard ?? null;
+            const nextLink =
+              nextCard?.querySelector<HTMLElement>(
+                '[data-digest-primary-link]',
+              ) ?? null;
+            handoffTargetEl = nextLink;
+            return nextLink;
+          },
+        ],
+        {
+          flush: tick,
+          guard: focusGuard?.hadFocus ? focusGuard : undefined,
+          preserveWithin: removedCards,
+          preventScroll: true,
+        },
+      );
+
+      if (!nextCard && (!focusGuard?.hadFocus || focusGuard.shouldRestore())) {
+        const activeAfter =
+          typeof document !== 'undefined' ? document.activeElement : null;
+        const canFocusFallback =
+          Boolean(focusGuard?.hadFocus) ||
+          activeAfter === null ||
+          activeAfter === document.body ||
+          activeAfter === document.documentElement;
+        if (canFocusFallback) {
+          const allIncludedHeading =
+            digest.totalArticles > 0
+              ? ((allIncludedHeadingEl?.isConnected
+                  ? allIncludedHeadingEl
+                  : null) ??
+                (typeof document !== 'undefined'
+                  ? (document.getElementById(
+                      'all-included',
+                    ) as HTMLElement | null)
+                  : null))
+              : null;
+          if (allIncludedHeading) {
+            allIncludedHeading.scrollIntoView({
+              behavior: getBriefingScrollBehavior(),
+              block: 'start',
+            });
+          } else {
+            scrollBriefingToTop();
+          }
+
+          const fallbackCandidates = [
+            () =>
+              digest.totalArticles > 0
+                ? ((allIncludedHeadingEl?.isConnected
+                    ? allIncludedHeadingEl
+                    : null) ?? findElementById('all-included'))
+                : null,
+            () =>
+              (digestHeadingEl?.isConnected ? digestHeadingEl : null) ??
+              findElementById('digest-heading'),
+            () => refreshButtonEl,
+          ];
+          for (const resolveCandidate of fallbackCandidates) {
+            const candidate = resolveCandidate() as HTMLElement | null;
+            if (focusElement(candidate, { preventScroll: true })) {
+              handoffTargetEl = candidate;
+              break;
+            }
+          }
+        }
+      }
+    } else {
+      digest = applyOptimisticDigestTriage(digest, articleId, action);
     }
 
     try {
+      const scope = offlineScope();
       const cacheSnapshot =
         action === 'save'
           ? toOfflineSnapshot(targetArticle, { saved: true })
-          : action === 'thumbs_up'
-            ? toOfflineSnapshot(targetArticle, {
-                thumbs_up: true,
-                thumbs_down: false,
-              })
-            : undefined;
+          : action === 'unsave'
+            ? toOfflineSnapshot(targetArticle, { saved: false })
+            : action === 'read'
+              ? toOfflineSnapshot(targetArticle, { read: true })
+              : action === 'unread'
+                ? toOfflineSnapshot(targetArticle, { read: false })
+                : action === 'thumbs_up'
+                  ? toOfflineSnapshot(targetArticle, {
+                      thumbs_up: true,
+                      thumbs_down: false,
+                      rejected: false,
+                    })
+                  : action === 'unthumbs_up'
+                    ? toOfflineSnapshot(targetArticle, { thumbs_up: false })
+                    : action === 'thumbs_down'
+                      ? toOfflineSnapshot(targetArticle, {
+                          thumbs_down: true,
+                          rejected: true,
+                          thumbs_up: false,
+                          hidden: true,
+                          hide_reason: 'rejected',
+                        })
+                      : action === 'hide'
+                        ? toOfflineSnapshot(targetArticle, {
+                            hidden: true,
+                            hide_reason: 'manual_hide',
+                          })
+                        : toOfflineSnapshot(targetArticle);
 
-      await executeArticleTriage({
+      const triageResult = await executeArticleTriage({
         articleId,
         action,
-        scope: offlineScope(),
+        scope,
         visibleArticleIds,
         cacheSnapshot,
         onUndo: () => {
-          void cacheArticles(offlineScope(), [previousOfflineSnapshot]).catch(
+          void cacheArticles(scope, [previousOfflineSnapshot]).catch(
             () => undefined,
           );
           digest = previousDigest;
+          if (previousDigest.totalArticles > 0) {
+            void cacheDigest(
+              scope,
+              buildCacheDigestRecord(
+                previousDigest,
+                previousDigest.windowDays || selectedDays,
+              ),
+              {},
+              { preserveArticleOrder: true },
+            ).catch(() => undefined);
+          }
+          void reconcileCachedDigestsInStore(scope).catch(() => undefined);
         },
       });
+      if (hasResolvedDigest) {
+        const snapshotDigest = $state.snapshot(digest);
+        void cacheDigest(
+          scope,
+          buildCacheDigestRecord(
+            snapshotDigest,
+            snapshotDigest.windowDays || selectedDays,
+          ),
+          {},
+          { preserveArticleOrder: true },
+        ).catch(() => undefined);
+      }
+      void reconcileCachedDigestsInStore(scope).catch(() => undefined);
+      if (triageResult.mode === 'online' && cacheSnapshot) {
+        void applyMutationToCachedArticle(
+          scope,
+          articleId,
+          action === 'save' ? 'save' : 'thumbs_up',
+        ).catch(() => undefined);
+      }
     } catch (err) {
       digest = previousDigest;
+      if (wasFocusedOnRemovedArticle) {
+        await tick();
+        const visibleAfterRestore = getVisibleDigestCardElements();
+        const restoredCard =
+          (removedCardKey
+            ? visibleAfterRestore.find(
+                (el) => el.dataset.digestCard === removedCardKey,
+              )
+            : undefined) ??
+          visibleAfterRestore.find(
+            (el) => el.dataset.articleId === articleId,
+          ) ??
+          null;
+        const restoredLink =
+          restoredCard?.querySelector<HTMLElement>(
+            '[data-digest-primary-link]',
+          ) ?? null;
+        if (focusGuard?.hadFocus) {
+          if (
+            focusGuard.restore(
+              [
+                () => restoredLink,
+                () =>
+                  (digestHeadingEl?.isConnected ? digestHeadingEl : null) ??
+                  findElementById('digest-heading'),
+                () => refreshButtonEl,
+              ],
+              { preventScroll: true },
+            )
+          ) {
+            focusedCardKey = restoredCard?.dataset.digestCard ?? removedCardKey;
+          }
+        } else if (
+          handoffTargetEl &&
+          typeof document !== 'undefined' &&
+          document.activeElement === handoffTargetEl &&
+          focusElement(restoredLink, { preventScroll: true })
+        ) {
+          focusedCardKey = restoredCard?.dataset.digestCard ?? removedCardKey;
+        }
+      }
       console.error('Briefing triage action failed', err);
       addToast('Action failed', 'error');
     } finally {
@@ -1519,12 +1868,7 @@
       const visibleCards = getVisibleDigestCardElements();
       if (visibleCards.length === 0) return false;
       event.preventDefault();
-      const activeEl = document.activeElement;
-      const currentIndex = visibleCards.findIndex(
-        (el) =>
-          el.dataset.digestCard === focusedCardKey ||
-          (activeEl instanceof Node && el.contains(activeEl)),
-      );
+      const currentIndex = findFocusedDigestCardIndex(visibleCards);
       const nextIndex =
         currentIndex < 0
           ? 0
@@ -2058,6 +2402,7 @@
       signature: selectedSignature,
     };
     const queryKey = buildQueryKey(query);
+    let activeQueryKey = queryKey;
     lastLoadedQueryKey = queryKey;
 
     const {
@@ -2076,12 +2421,13 @@
         ? 'Refreshing briefing.'
         : 'Loading briefing.';
     errorMessage = '';
+    sessionExpired = false;
     snapshotUnavailable = false;
 
     const isStillActiveQuery = () =>
       !requestController.signal.aborted &&
       requestTracker.isCurrent(currentRequest) &&
-      lastLoadedQueryKey === queryKey;
+      lastLoadedQueryKey === activeQueryKey;
 
     try {
       if (options.sync && !query.signature) {
@@ -2115,9 +2461,12 @@
           errorPayload.code === 'SNAPSHOT_UNAVAILABLE'
         ) {
           if (!isStillActiveQuery()) return 'aborted';
-          const cached = await getCachedDigests(offlineScope(), 12).catch(
-            () => [],
-          );
+          const scope = offlineScope();
+          const rawCached = await getCachedDigests(scope, 12).catch(() => []);
+          const cached = await reconcileCachedDigestsWithOfflineState(
+            scope,
+            rawCached,
+          ).catch(() => rawCached);
           if (!isStillActiveQuery()) return 'aborted';
           const exactSnapshot = pickOfflineCachedBriefing(cached, query);
           if (exactSnapshot) {
@@ -2140,7 +2489,7 @@
             snapshotUnavailable = false;
             hasResolvedDigest = true;
             statusAnnouncement = `Loaded cached snapshot from ${snapshotDateLabel(nextDigest.generatedAt)}.`;
-            return 'resolved';
+            return isStillActiveQuery() ? 'resolved' : 'aborted';
           }
           snapshotUnavailable = true;
           usingCachedFallback = false;
@@ -2150,15 +2499,29 @@
           statusAnnouncement =
             errorPayload?.error ||
             'Saved briefing snapshot is no longer available.';
-          return 'unavailable';
+          return isStillActiveQuery() ? 'unavailable' : 'aborted';
         }
       }
 
-      if (!res.ok) {
-        throw new Error(
-          res.status === 401 ? 'Unauthorized' : 'Failed to load the briefing.',
-        );
+      if (res.status === 401) {
+        if (!isStillActiveQuery()) return 'aborted';
+        markSessionExpired();
+        sessionExpired = true;
+        usingCachedFallback = false;
+        fallbackWindowNotice = null;
+        snapshotUnavailable = false;
+        selectedDays = query.days;
+        errorMessage = 'Session expired — sign in to load your briefing.';
+        statusAnnouncement = errorMessage;
+        return 'error';
       }
+
+      if (!res.ok) {
+        throw new Error('Failed to load the briefing.');
+      }
+
+      clearSessionExpired();
+      sessionExpired = false;
 
       const rawLoaded = briefingFromLegacy((await res.json()) as WeeklyDigest);
       if (!isStillActiveQuery()) return 'aborted';
@@ -2231,14 +2594,18 @@
       } else {
         statusAnnouncement = `Heuristic briefing ready (AI disabled). ${loaded.totalArticles} eligible stories from ${loaded.totalFeeds} feeds.`;
       }
-      return 'resolved';
+      return isStillActiveQuery() ? 'resolved' : 'aborted';
     } catch (err) {
       if (!isStillActiveQuery()) return 'aborted';
       const scope = offlineScope();
-      const [cached, cachedArticlesForCategories] = await Promise.all([
+      const [rawCached, cachedArticlesForCategories] = await Promise.all([
         getCachedDigests(scope, 12).catch(() => []),
         query.category ? getCachedArticles(scope).catch(() => []) : [],
       ]);
+      const cached = await reconcileCachedDigestsWithOfflineState(
+        scope,
+        rawCached,
+      ).catch(() => rawCached);
       if (!isStillActiveQuery()) return 'aborted';
 
       const extraCategoryById: Record<string, string> = Object.create(null);
@@ -2280,12 +2647,14 @@
           feedId: selectedFeedId,
           signature: selectedSignature,
         });
-        lastLoadedQueryKey = buildQueryKey({
+        const resolvedQueryKey = buildQueryKey({
           days: loadedDays,
           category: selectedCategory,
           feedId: selectedFeedId,
           signature: selectedSignature,
         });
+        activeQueryKey = resolvedQueryKey;
+        lastLoadedQueryKey = resolvedQueryKey;
         usingCachedFallback = true;
         usingScopedOfflineFallback = isScopedFromGlobal;
         fallbackWindowNotice = query.signature
@@ -2305,14 +2674,14 @@
             'warning',
           );
         }
-        return 'resolved';
+        return isStillActiveQuery() ? 'resolved' : 'aborted';
       }
 
       usingScopedOfflineFallback = false;
       selectedDays = query.days;
       errorMessage = formatError(err);
       statusAnnouncement = '';
-      return 'error';
+      return isStillActiveQuery() ? 'error' : 'aborted';
     } finally {
       clearRequestTimeout();
       release();
@@ -2370,7 +2739,22 @@
       void loadDigest({ force: effectiveInitialRefresh, query: currentQuery });
     }
 
+    const handleOfflineArticleUpdated = (event: Event) => {
+      const detail = (event as CustomEvent<OfflineArticle | undefined>).detail;
+      if (!detail?.id) return;
+      digest = applyOfflineArticleUpdateToDigest(digest, detail);
+      void reconcileCachedDigestsInStore(offlineScope()).catch(() => undefined);
+    };
+    window.addEventListener(
+      'feed-me-maybe:offline-article-updated',
+      handleOfflineArticleUpdated,
+    );
+
     return () => {
+      window.removeEventListener(
+        'feed-me-maybe:offline-article-updated',
+        handleOfflineArticleUpdated,
+      );
       window.removeEventListener('online', syncBrowserOffline);
       window.removeEventListener('offline', syncBrowserOffline);
       unregisterShortcuts?.();
@@ -2550,12 +2934,21 @@
     focusGuard.restore([() => scopeSelectEl, () => refreshButtonEl]);
   }
 
+  function getBriefingScrollBehavior(): ScrollBehavior {
+    if (
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+    ) {
+      return 'auto';
+    }
+    return 'smooth';
+  }
+
   function scrollBriefingToTop(): void {
     if (typeof window === 'undefined') return;
-    document
-      .getElementById('main-content')
-      ?.scrollTo({ top: 0, behavior: 'smooth' });
-    window.scrollTo?.({ top: 0, behavior: 'smooth' });
+    const behavior = getBriefingScrollBehavior();
+    document.getElementById('main-content')?.scrollTo?.({ top: 0, behavior });
+    window.scrollTo?.({ top: 0, behavior });
   }
 
   async function openHistorySnapshot(
@@ -2580,15 +2973,31 @@
       signature: item.signature,
     };
     syncDigestUrl(nextQuery);
-    scrollBriefingToTop();
     const outcome = await loadDigest({ query: nextQuery });
     if (outcome === 'aborted') return;
     await tick();
+    scrollBriefingToTop();
     if (focusGuard) {
       if (snapshotUnavailable) {
-        focusGuard.restore([() => returnToLiveButtonEl, () => refreshButtonEl]);
+        focusGuard.restore(
+          [() => returnToLiveButtonEl, () => refreshButtonEl],
+          { preventScroll: true },
+        );
       } else if (errorMessage) {
-        focusGuard.restore([() => retryButtonEl, () => refreshButtonEl]);
+        focusGuard.restore([() => retryButtonEl, () => refreshButtonEl], {
+          preventScroll: true,
+        });
+      } else {
+        focusGuard.restore(
+          [
+            () => returnToLiveButtonEl,
+            () =>
+              (digestHeadingEl?.isConnected ? digestHeadingEl : null) ??
+              findElementById('digest-heading'),
+            () => refreshButtonEl,
+          ],
+          { preventScroll: true },
+        );
       }
     }
   }
@@ -2815,7 +3224,7 @@
         </span>
       </summary>
       <div class="mt-4 space-y-2">
-        {#each visibleHistory.slice(0, 12) as item, historyIndex (`${historyIndex}:${item.windowDays}-${item.generatedAt}-${item.signature}`)}
+        {#each visibleHistory.slice(0, 12) as item (item.signature)}
           {@const active = isActiveHistoryItem(item)}
           <button
             type="button"
@@ -2893,7 +3302,10 @@
         {/if}
       </div>
       <h1
-        class="max-w-3xl text-3xl font-semibold tracking-tight text-surface-50 md:text-5xl"
+        id="digest-heading"
+        bind:this={digestHeadingEl}
+        tabindex="-1"
+        class="max-w-3xl scroll-mt-6 text-3xl font-semibold tracking-tight text-surface-50 md:text-5xl"
       >
         {snapshotUnavailable
           ? 'Saved briefing unavailable'
@@ -3074,21 +3486,29 @@
       </button>
     </div>
   {:else if errorMessage || !hasResolvedDigest}
-    <div class="glass-card mt-6 p-8 text-center">
+    <div
+      class="glass-card mt-6 p-8 text-center"
+      data-digest-signin-notice={sessionExpired ? '' : undefined}
+    >
       <p class="mb-2 text-lg font-medium text-surface-100">
-        Briefing unavailable
+        {sessionExpired ? 'Session expired' : 'Briefing unavailable'}
       </p>
       <p class="section-subtitle" role="alert">
         {errorMessage || 'Briefing request canceled.'}
       </p>
-      <button
-        bind:this={retryButtonEl}
-        type="button"
-        class="btn preset-filled-surface-200-800 mt-6"
-        onclick={(event) => void handleRefresh(event.currentTarget)}
-      >
-        Retry
-      </button>
+      <div class="mt-6 flex flex-wrap items-center justify-center gap-3">
+        {#if sessionExpired}
+          <a href={signInHref} class="btn preset-filled-primary-500">Sign in</a>
+        {/if}
+        <button
+          bind:this={retryButtonEl}
+          type="button"
+          class="btn preset-filled-surface-200-800"
+          onclick={(event) => void handleRefresh(event.currentTarget)}
+        >
+          Retry
+        </button>
+      </div>
     </div>
   {:else}
     {#if usingCachedFallback}

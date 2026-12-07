@@ -1,17 +1,32 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+  type Mock,
+} from 'vitest';
 import { parseSearchQuery } from '#lib/server/search.ts';
+import {
+  parseArticleSort,
+  resolveFeedUnreadOnly,
+} from '#lib/constants/article-sort.ts';
 import {
   applyFeedStateMutationToCategories,
   applyFeedStateMutationToFeeds,
   applyFeedStateMutationToSearches,
   buildCategorySearchUnreadHref,
   buildCategoryStreamHref,
+  buildFeedStreamHref,
   completeFeedStateMutation,
   emitFeedStateMutation,
   FEED_STATE_SYNC_EVENT,
   filterSidebarFeedGroups,
+  getActiveArticleSort,
   getBrowseSourcesOpen,
   getOpenSidebarCategories,
+  getSessionArticleSort,
   getSidebarUnreadOnly,
   getUnreadToggleHref,
   previewClearCategorySavedSearches,
@@ -29,7 +44,7 @@ import {
 
 describe('sidebar-state utilities', () => {
   let storageMap: Map<string, string>;
-  let dispatchEventMock: ReturnType<typeof vi.fn>;
+  let dispatchEventMock: Mock<(...args: any[]) => any>;
 
   beforeEach(() => {
     storageMap = new Map<string, string>();
@@ -229,8 +244,77 @@ describe('sidebar-state utilities', () => {
       ),
     ).toBe('/feeds/f1?sort=newest&unread=1');
     expect(
+      getUnreadToggleHref(new URL('http://localhost/saved?sort=oldest&page=2')),
+    ).toBe('/saved?sort=oldest&unread=1');
+    expect(
+      getUnreadToggleHref(
+        new URL('http://localhost/saved?unread=1&sort=ranked'),
+      ),
+    ).toBe('/saved?sort=ranked');
+    expect(
       getUnreadToggleHref(new URL('http://localhost/settings')),
     ).toBeNull();
+  });
+
+  it('toggles /search between is:unread and all while preserving effective sort and keeping explicit state filters intact', () => {
+    expect(
+      getUnreadToggleHref(
+        new URL('http://localhost/search?q=quantum+is%3Aunread&sort=relevance'),
+      ),
+    ).toBe('/search?q=quantum&sort=relevance');
+
+    expect(
+      getUnreadToggleHref(
+        new URL('http://localhost/search?q=quantum&sort=recent'),
+      ),
+    ).toBe('/search?q=quantum+is%3Aunread&sort=recent');
+
+    expect(
+      getUnreadToggleHref(new URL('http://localhost/search?q=quantum')),
+    ).toBe('/search?q=quantum+is%3Aunread&sort=relevance');
+
+    expect(
+      getUnreadToggleHref(
+        new URL(
+          'http://localhost/search?q=category%3A%22AI%22+is%3Aunread&sort=recent',
+        ),
+      ),
+    ).toBe('/search?q=category%3A%22AI%22&sort=recent');
+
+    expect(
+      getUnreadToggleHref(
+        new URL('http://localhost/search?q=quantum+-is%3Aread&sort=relevance'),
+      ),
+    ).toBe('/search?q=quantum&sort=relevance');
+
+    // Empty queries and bare state-only queries stay intact
+    expect(getUnreadToggleHref(new URL('http://localhost/search'))).toBeNull();
+    expect(
+      getUnreadToggleHref(new URL('http://localhost/search?q=%20%20')),
+    ).toBeNull();
+    expect(
+      getUnreadToggleHref(new URL('http://localhost/search?q=is%3Aunread')),
+    ).toBeNull();
+    expect(
+      getUnreadToggleHref(new URL('http://localhost/search?q=-is%3Ahidden')),
+    ).toBeNull();
+
+    // Explicit non-unread state filters and invalid state tokens return null
+    for (const query of [
+      'quantum is:saved',
+      'is:saved',
+      'quantum is:hidden',
+      'quantum is:rejected',
+      'quantum is:read',
+      'quantum -is:unread',
+      'quantum NOT is:unread',
+      'quantum is:invalid',
+    ]) {
+      const url = new URL('http://localhost/search');
+      url.searchParams.set('q', query);
+      url.searchParams.set('sort', 'relevance');
+      expect(getUnreadToggleHref(url)).toBeNull();
+    }
   });
 
   it('scopes Search unread links to active category with valid search query syntax', () => {
@@ -383,5 +467,81 @@ describe('sidebar-state utilities', () => {
         sort: 'recent',
       },
     ]);
+  });
+
+  it('preserves active session sort across g a, g u, brand link, and all seven non-stream route round-trips', () => {
+    expect(parseArticleSort(null, 'newest')).toBe('newest');
+    expect(parseArticleSort('ranked', 'newest')).toBe('ranked');
+    expect(resolveFeedUnreadOnly(null, 'unread')).toBe(true);
+    expect(resolveFeedUnreadOnly('0', 'unread')).toBe(false);
+
+    // Visit /inbox?sort=newest and verify session sort is captured
+    const streamUrl = new URL('http://localhost/inbox?sort=newest');
+    expect(getActiveArticleSort(streamUrl, { defaultSort: 'ranked' })).toBe(
+      'newest',
+    );
+    expect(getSessionArticleSort()).toBe('newest');
+
+    const nonStreamRoutes = [
+      'http://localhost/saved',
+      'http://localhost/search?q=rust&sort=recent',
+      'http://localhost/history',
+      'http://localhost/digest',
+      'http://localhost/feeds',
+      'http://localhost/settings',
+      'http://localhost/articles/art-42?from=%2Finbox%3Fsort%3Dnewest',
+    ];
+
+    for (const rawRoute of nonStreamRoutes) {
+      const routeUrl = new URL(rawRoute);
+      // Brand link & g a -> /?sort=newest
+      expect(
+        withPreservedArticleSort('/', routeUrl, { defaultSort: 'ranked' }),
+      ).toBe('/?sort=newest');
+      // g u & Unread nav -> /inbox?sort=newest
+      expect(
+        withPreservedArticleSort('/inbox', routeUrl, { defaultSort: 'ranked' }),
+      ).toBe('/inbox?sort=newest');
+      // Feed link preserves sort
+      expect(
+        buildFeedStreamHref('f1', routeUrl, {
+          defaultSort: 'ranked',
+          defaultFeedFilter: 'all',
+        }),
+      ).toBe('/feeds/f1?sort=newest');
+    }
+
+    // Explicit ?sort=ranked when global default is newest is also preserved across non-stream round-trips
+    const rankedOverrideUrl = new URL('http://localhost/?sort=ranked');
+    expect(
+      getActiveArticleSort(rankedOverrideUrl, { defaultSort: 'newest' }),
+    ).toBe('ranked');
+    expect(
+      withPreservedArticleSort('/inbox', new URL('http://localhost/settings'), {
+        defaultSort: 'newest',
+      }),
+    ).toBe('/inbox?sort=ranked');
+
+    // Feed links open in Unread mode when sidebarUnreadOnly, /inbox context, or global unread default is active
+    expect(
+      buildFeedStreamHref('f1', new URL('http://localhost/'), {
+        sidebarUnreadOnly: true,
+        defaultSort: 'newest',
+        defaultFeedFilter: 'all',
+      }),
+    ).toBe('/feeds/f1?unread=1');
+    expect(
+      buildFeedStreamHref('f1', new URL('http://localhost/?sort=ranked'), {
+        sidebarUnreadOnly: true,
+        defaultSort: 'newest',
+        defaultFeedFilter: 'all',
+      }),
+    ).toBe('/feeds/f1?unread=1&sort=ranked');
+    expect(
+      getUnreadToggleHref(new URL('http://localhost/feeds/f1'), {
+        defaultSort: 'newest',
+        defaultFeedFilter: 'unread',
+      }),
+    ).toBe('/feeds/f1?unread=0');
   });
 });

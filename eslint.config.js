@@ -221,6 +221,77 @@ export default [
       'svelte/no-navigation-without-resolve': 'off',
     },
   },
+  // Type-aware promise checks across all four TypeScript runtime projects
+  {
+    files: ['src/**/*.ts', 'src/**/*.svelte', 'static/**/*.js'],
+    ignores: ['src/sw.ts', '**/*.d.ts'],
+    languageOptions: {
+      parserOptions: {
+        project: './tsconfig.json',
+        tsconfigRootDir: import.meta.dirname,
+        extraFileExtensions: ['.svelte'],
+        disallowAutomaticSingleRunInference: true,
+      },
+    },
+    rules: {
+      '@typescript-eslint/no-floating-promises': 'error',
+      '@typescript-eslint/no-misused-promises': 'error',
+    },
+  },
+  {
+    files: ['src/sw.ts'],
+    ignores: ['**/*.d.ts'],
+    languageOptions: {
+      parserOptions: {
+        project: './tsconfig.sw.json',
+        tsconfigRootDir: import.meta.dirname,
+        disallowAutomaticSingleRunInference: true,
+      },
+    },
+    rules: {
+      '@typescript-eslint/no-floating-promises': 'error',
+      '@typescript-eslint/no-misused-promises': 'error',
+    },
+  },
+  {
+    files: [
+      'scripts/**/*.ts',
+      'scripts/**/*.js',
+      'scripts/**/*.mjs',
+      'reddit-proxy/**/*.ts',
+      'vite.config.ts',
+      'vitest.config.ts',
+      'drizzle.config.ts',
+      'eslint.config.js',
+    ],
+    ignores: ['**/*.d.ts'],
+    languageOptions: {
+      parserOptions: {
+        project: './tsconfig.scripts.json',
+        tsconfigRootDir: import.meta.dirname,
+        disallowAutomaticSingleRunInference: true,
+      },
+    },
+    rules: {
+      '@typescript-eslint/no-floating-promises': 'error',
+      '@typescript-eslint/no-misused-promises': 'error',
+    },
+  },
+  {
+    files: ['reddit-proxy/index.js'],
+    ignores: ['**/*.d.ts'],
+    languageOptions: {
+      parserOptions: {
+        project: './tsconfig.worker.json',
+        tsconfigRootDir: import.meta.dirname,
+        disallowAutomaticSingleRunInference: true,
+      },
+    },
+    rules: {
+      '@typescript-eslint/no-floating-promises': 'error',
+      '@typescript-eslint/no-misused-promises': 'error',
+    },
+  },
   // Shared modules (isomorphic across runtimes unless overridden below)
   {
     files: ['src/**/*.ts', 'src/**/*.js'],

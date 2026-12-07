@@ -6,14 +6,61 @@ import {
 } from '#lib/utils/keyboard-shortcuts.ts';
 
 export const SPEECH_RATE_STORAGE_KEY = 'feed-me-maybe:speech-rate';
+export const SPEECH_VOICE_STORAGE_KEY = 'feed-me-maybe:speech-voice';
+export const SPEECH_AUTO_ADVANCE_STORAGE_KEY =
+  'feed-me-maybe:speech-auto-advance';
+export const SPEECH_PREFERENCES_CHANGED_EVENT =
+  'feed-me-maybe:speech-preferences-changed';
 export const MIN_SPEECH_RATE = 0.75;
 export const MAX_SPEECH_RATE = 2;
 export const DEFAULT_SPEECH_RATE = 1;
+export const DEFAULT_SPEECH_AUTO_ADVANCE = false;
 export const SPEECH_RATE_STEP = 0.25;
 export const MAX_SPEECH_CHUNK_LENGTH = 1800;
 export const READER_SPEECH_DESCRIPTION_ID = 'reader-tts-active-block-state';
 
 export type SpeechPlaybackState = 'idle' | 'speaking' | 'paused';
+
+export type SpeechVoiceLike = {
+  voiceURI: string;
+  name: string;
+  lang: string;
+  localService?: boolean;
+  default?: boolean;
+};
+
+export type SpeechVoiceGroup<TVoice extends SpeechVoiceLike = SpeechVoiceLike> =
+  {
+    lang: string;
+    label: string;
+    voices: TVoice[];
+  };
+
+export type ResolveSpeechVoiceOptions = {
+  preferredVoiceURI?: string | null;
+  blockLang?: string | null;
+  articleLang?: string | null;
+  documentLang?: string | null;
+  navigatorLang?: string | null;
+};
+
+export type ReaderMediaSessionMetadataInput = {
+  title?: string | null;
+  author?: string | null;
+  feedTitle?: string | null;
+  artworkUrl?: string | null;
+  baseOrigin?: string | null;
+};
+
+export type ReaderMediaSessionHandlers = {
+  onPlay?: (() => void) | null;
+  onPause?: (() => void) | null;
+  onStop?: (() => void) | null;
+  onSeekBackward?: (() => void) | null;
+  onSeekForward?: (() => void) | null;
+  onPreviousTrack?: (() => void) | null;
+  onNextTrack?: (() => void) | null;
+};
 
 export type ReaderSpeechBlock = {
   index: number;
@@ -143,6 +190,375 @@ export function parseStoredSpeechRate(raw: string | null | undefined): number {
 export function formatSpeechRate(rate: number): string {
   const normalized = clampSpeechRate(rate);
   return `${Number(normalized.toFixed(2))}x`;
+}
+
+export function parseStoredSpeechVoice(raw: string | null | undefined): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 512) return '';
+  return trimmed;
+}
+
+export function parseStoredSpeechAutoAdvance(
+  raw: string | null | undefined,
+): boolean {
+  if (typeof raw !== 'string') return DEFAULT_SPEECH_AUTO_ADVANCE;
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === 'true' || normalized === '1') return true;
+  if (normalized === 'false' || normalized === '0') return false;
+  return DEFAULT_SPEECH_AUTO_ADVANCE;
+}
+
+function dispatchSpeechPreferencesChanged(): void {
+  if (
+    typeof window === 'undefined' ||
+    typeof window.dispatchEvent !== 'function' ||
+    typeof CustomEvent === 'undefined'
+  ) {
+    return;
+  }
+  try {
+    window.dispatchEvent(new CustomEvent(SPEECH_PREFERENCES_CHANGED_EVENT));
+  } catch {
+    // Ignore restricted event environments.
+  }
+}
+
+export function readStoredSpeechRate(): number {
+  if (typeof localStorage === 'undefined') return DEFAULT_SPEECH_RATE;
+  try {
+    return parseStoredSpeechRate(localStorage.getItem(SPEECH_RATE_STORAGE_KEY));
+  } catch {
+    return DEFAULT_SPEECH_RATE;
+  }
+}
+
+export function writeStoredSpeechRate(rate: number): number {
+  const normalized = clampSpeechRate(rate);
+  if (typeof localStorage !== 'undefined') {
+    try {
+      localStorage.setItem(SPEECH_RATE_STORAGE_KEY, String(normalized));
+      dispatchSpeechPreferencesChanged();
+    } catch {
+      // Storage may be unavailable in private/sandboxed contexts.
+    }
+  }
+  return normalized;
+}
+
+export function readStoredSpeechVoice(): string {
+  if (typeof localStorage === 'undefined') return '';
+  try {
+    return parseStoredSpeechVoice(
+      localStorage.getItem(SPEECH_VOICE_STORAGE_KEY),
+    );
+  } catch {
+    return '';
+  }
+}
+
+export function writeStoredSpeechVoice(
+  voiceURI: string | null | undefined,
+): string {
+  const normalized = parseStoredSpeechVoice(voiceURI);
+  if (typeof localStorage !== 'undefined') {
+    try {
+      if (normalized) {
+        localStorage.setItem(SPEECH_VOICE_STORAGE_KEY, normalized);
+      } else {
+        localStorage.removeItem(SPEECH_VOICE_STORAGE_KEY);
+      }
+      dispatchSpeechPreferencesChanged();
+    } catch {
+      // Storage may be unavailable in private/sandboxed contexts.
+    }
+  }
+  return normalized;
+}
+
+export function readStoredSpeechAutoAdvance(): boolean {
+  if (typeof localStorage === 'undefined') return DEFAULT_SPEECH_AUTO_ADVANCE;
+  try {
+    return parseStoredSpeechAutoAdvance(
+      localStorage.getItem(SPEECH_AUTO_ADVANCE_STORAGE_KEY),
+    );
+  } catch {
+    return DEFAULT_SPEECH_AUTO_ADVANCE;
+  }
+}
+
+export function writeStoredSpeechAutoAdvance(enabled: boolean): boolean {
+  const normalized = Boolean(enabled);
+  if (typeof localStorage !== 'undefined') {
+    try {
+      localStorage.setItem(
+        SPEECH_AUTO_ADVANCE_STORAGE_KEY,
+        normalized ? 'true' : 'false',
+      );
+      dispatchSpeechPreferencesChanged();
+    } catch {
+      // Storage may be unavailable in private/sandboxed contexts.
+    }
+  }
+  return normalized;
+}
+
+let cachedLanguageDisplayNames: Intl.DisplayNames | null | undefined;
+
+function getLanguageDisplayNames(): Intl.DisplayNames | null {
+  if (cachedLanguageDisplayNames !== undefined) {
+    return cachedLanguageDisplayNames;
+  }
+  if (typeof Intl !== 'undefined' && typeof Intl.DisplayNames === 'function') {
+    try {
+      cachedLanguageDisplayNames = new Intl.DisplayNames(['en'], {
+        type: 'language',
+      });
+      return cachedLanguageDisplayNames;
+    } catch {
+      cachedLanguageDisplayNames = null;
+      return null;
+    }
+  }
+  cachedLanguageDisplayNames = null;
+  return null;
+}
+
+export function normalizeSpeechLangTag(raw: string | null | undefined): string {
+  if (typeof raw !== 'string') return 'und';
+  const cleaned = raw.trim().replace(/_/g, '-');
+  if (!cleaned) return 'und';
+  if (
+    typeof Intl !== 'undefined' &&
+    typeof Intl.getCanonicalLocales === 'function'
+  ) {
+    try {
+      const canonical = Intl.getCanonicalLocales(cleaned)[0];
+      if (canonical) return canonical;
+    } catch {
+      // Fall back to subtag normalization below for non-standard voice tags.
+    }
+  }
+  const parts = cleaned.split('-').filter(Boolean);
+  if (parts.length === 0) return 'und';
+  return parts
+    .map((part, idx) => {
+      if (idx === 0) return part.toLowerCase();
+      if (part.length === 2 && /^[a-zA-Z]{2}$/.test(part)) {
+        return part.toUpperCase();
+      }
+      if (part.length === 4 && /^[a-zA-Z]{4}$/.test(part)) {
+        return part[0].toUpperCase() + part.slice(1).toLowerCase();
+      }
+      return part;
+    })
+    .join('-');
+}
+
+export function getPrimarySpeechLangSubtag(
+  raw: string | null | undefined,
+): string {
+  const normalized = normalizeSpeechLangTag(raw);
+  if (normalized === 'und') return '';
+  return normalized.split('-')[0]?.toLowerCase() ?? '';
+}
+
+export function formatSpeechLanguageLabel(
+  rawLang: string | null | undefined,
+): string {
+  const normalized = normalizeSpeechLangTag(rawLang);
+  if (!normalized || normalized === 'und') {
+    return 'Other languages';
+  }
+  const displayNames = getLanguageDisplayNames();
+  if (displayNames) {
+    try {
+      const resolved = displayNames.of(normalized)?.trim();
+      if (resolved && resolved.toLowerCase() !== normalized.toLowerCase()) {
+        return `${resolved} (${normalized})`;
+      }
+    } catch {
+      const primary = getPrimarySpeechLangSubtag(normalized);
+      if (primary) {
+        try {
+          const primaryLabel = displayNames.of(primary)?.trim();
+          if (
+            primaryLabel &&
+            primaryLabel.toLowerCase() !== primary.toLowerCase()
+          ) {
+            return `${primaryLabel} (${normalized})`;
+          }
+        } catch {
+          // Use normalized tag directly.
+        }
+      }
+    }
+  }
+  return normalized;
+}
+
+export function getAvailableSpeechVoices<
+  TVoice extends SpeechVoiceLike = SpeechSynthesisVoice,
+>(synth?: { getVoices?: () => readonly TVoice[] } | null): TVoice[] {
+  const targetSynth =
+    synth !== undefined
+      ? synth
+      : typeof window !== 'undefined' && 'speechSynthesis' in window
+        ? (window.speechSynthesis as unknown as {
+            getVoices?: () => readonly TVoice[];
+          })
+        : null;
+  if (!targetSynth || typeof targetSynth.getVoices !== 'function') {
+    return [];
+  }
+  let rawVoices: readonly TVoice[];
+  try {
+    rawVoices = targetSynth.getVoices() ?? [];
+  } catch {
+    return [];
+  }
+  const seen = new Set<string>();
+  const result: TVoice[] = [];
+  for (const voice of rawVoices) {
+    if (!voice || typeof voice !== 'object') continue;
+    const uri = typeof voice.voiceURI === 'string' ? voice.voiceURI.trim() : '';
+    const name = typeof voice.name === 'string' ? voice.name.trim() : '';
+    if (!uri && !name) continue;
+    const key = uri || `${name}::${voice.lang ?? ''}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(voice);
+  }
+  return result;
+}
+
+export function groupSpeechVoicesByLanguage<TVoice extends SpeechVoiceLike>(
+  voices: readonly TVoice[],
+  preferredLang?: string | null,
+): SpeechVoiceGroup<TVoice>[] {
+  if (!voices.length) return [];
+  const groupsMap = new Map<string, TVoice[]>();
+  for (const voice of voices) {
+    const tag = normalizeSpeechLangTag(voice.lang);
+    const bucket = groupsMap.get(tag);
+    if (bucket) {
+      bucket.push(voice);
+    } else {
+      groupsMap.set(tag, [voice]);
+    }
+  }
+
+  const preferredNorm = preferredLang
+    ? normalizeSpeechLangTag(preferredLang).toLowerCase()
+    : '';
+  const preferredPrimary = preferredLang
+    ? getPrimarySpeechLangSubtag(preferredLang)
+    : '';
+
+  const groups: SpeechVoiceGroup<TVoice>[] = [];
+  for (const [lang, bucket] of groupsMap) {
+    const sortedVoices = [...bucket].sort((left, right) => {
+      const nameCmp = (left.name || left.voiceURI).localeCompare(
+        right.name || right.voiceURI,
+        undefined,
+        { sensitivity: 'base' },
+      );
+      if (nameCmp !== 0) return nameCmp;
+      return Number(Boolean(right.default)) - Number(Boolean(left.default));
+    });
+    groups.push({
+      lang,
+      label: formatSpeechLanguageLabel(lang),
+      voices: sortedVoices,
+    });
+  }
+
+  groups.sort((left, right) => {
+    const leftUnd = left.lang === 'und';
+    const rightUnd = right.lang === 'und';
+    if (leftUnd !== rightUnd) return leftUnd ? 1 : -1;
+
+    if (preferredNorm && preferredNorm !== 'und') {
+      const leftExact = left.lang.toLowerCase() === preferredNorm;
+      const rightExact = right.lang.toLowerCase() === preferredNorm;
+      if (leftExact !== rightExact) return leftExact ? -1 : 1;
+    }
+
+    if (preferredPrimary) {
+      const leftPrimary =
+        getPrimarySpeechLangSubtag(left.lang) === preferredPrimary;
+      const rightPrimary =
+        getPrimarySpeechLangSubtag(right.lang) === preferredPrimary;
+      if (leftPrimary !== rightPrimary) return leftPrimary ? -1 : 1;
+    }
+
+    return left.label.localeCompare(right.label, undefined, {
+      sensitivity: 'base',
+    });
+  });
+
+  return groups;
+}
+
+function pickBestLangMatchedVoice<TVoice extends SpeechVoiceLike>(
+  matches: readonly TVoice[],
+): TVoice | null {
+  if (matches.length === 0) return null;
+  return (
+    matches.find((v) => v.default && v.localService) ??
+    matches.find((v) => v.default) ??
+    matches.find((v) => v.localService) ??
+    matches[0] ??
+    null
+  );
+}
+
+export function resolveSpeechVoice<TVoice extends SpeechVoiceLike>(
+  voices: readonly TVoice[],
+  options: ResolveSpeechVoiceOptions = {},
+): TVoice | null {
+  if (!voices.length) return null;
+
+  const preferred = parseStoredSpeechVoice(options.preferredVoiceURI);
+  if (preferred) {
+    const exactUri = voices.find((voice) => voice.voiceURI === preferred);
+    if (exactUri) return exactUri;
+    const exactName = voices.find((voice) => voice.name === preferred);
+    if (exactName) return exactName;
+  }
+
+  const fallbackCandidates = [
+    options.blockLang,
+    options.articleLang,
+    options.documentLang,
+    options.navigatorLang !== undefined
+      ? options.navigatorLang
+      : typeof navigator !== 'undefined'
+        ? navigator.language
+        : null,
+  ];
+
+  for (const candidate of fallbackCandidates) {
+    const normalized = normalizeSpeechLangTag(candidate);
+    if (!normalized || normalized === 'und') continue;
+    const lowerNorm = normalized.toLowerCase();
+    const exactMatches = voices.filter(
+      (voice) => normalizeSpeechLangTag(voice.lang).toLowerCase() === lowerNorm,
+    );
+    const exactPick = pickBestLangMatchedVoice(exactMatches);
+    if (exactPick) return exactPick;
+
+    const primary = getPrimarySpeechLangSubtag(normalized);
+    if (primary) {
+      const primaryMatches = voices.filter(
+        (voice) => getPrimarySpeechLangSubtag(voice.lang) === primary,
+      );
+      const primaryPick = pickBestLangMatchedVoice(primaryMatches);
+      if (primaryPick) return primaryPick;
+    }
+  }
+
+  return voices.find((voice) => voice.default) ?? voices[0] ?? null;
 }
 
 function normalizeSpeechText(value: string): string {
@@ -892,4 +1308,296 @@ export function resolveReaderSpeechShortcut(
   }
 
   return null;
+}
+
+const INTERACTIVE_OR_IGNORED_SPEECH_CLICK_SELECTOR =
+  'a[href], button, summary, input, select, textarea, label, audio, video, iframe, pre, table, [role="button"], [role="link"], [contenteditable="true"], [data-tts-ignore], [data-reader-outline], [aria-label="Table of contents"]';
+
+export function findClickedSpeechBlockIndex(
+  blocks: readonly ReaderSpeechBlock[],
+  target: EventTarget | Node | null | undefined,
+  options: {
+    root?: ParentNode | null;
+    selection?: { isCollapsed?: boolean; toString?: () => string } | null;
+  } = {},
+): number {
+  if (!blocks.length || !target || typeof target !== 'object') {
+    return -1;
+  }
+
+  try {
+    const sel =
+      options.selection !== undefined
+        ? options.selection
+        : typeof window !== 'undefined' &&
+            typeof window.getSelection === 'function'
+          ? window.getSelection()
+          : null;
+    if (
+      sel &&
+      sel.isCollapsed === false &&
+      String(sel.toString?.() ?? '').trim().length > 0
+    ) {
+      return -1;
+    }
+  } catch {
+    // Ignore selection inspection errors in restricted DOM environments.
+  }
+
+  const candidateNode = target as Node;
+  const startElement: Element | null = isElementNode(candidateNode)
+    ? candidateNode
+    : (candidateNode.parentElement ?? null);
+  if (!startElement) {
+    return -1;
+  }
+
+  const root = options.root ?? null;
+  if (
+    root &&
+    typeof (root as unknown as Node).contains === 'function' &&
+    !(root as unknown as Node).contains(startElement)
+  ) {
+    return -1;
+  }
+
+  if (
+    typeof startElement.closest === 'function' &&
+    Boolean(startElement.closest(INTERACTIVE_OR_IGNORED_SPEECH_CLICK_SELECTOR))
+  ) {
+    return -1;
+  }
+
+  const elementToFirstIndex = new Map<HTMLElement, number>();
+  for (let idx = 0; idx < blocks.length; idx++) {
+    const blockEl = blocks[idx]?.element;
+    if (blockEl && !elementToFirstIndex.has(blockEl)) {
+      elementToFirstIndex.set(blockEl, idx);
+    }
+  }
+  if (elementToFirstIndex.size === 0) {
+    return -1;
+  }
+
+  let current: Element | null = startElement;
+  while (current) {
+    const matchedIndex = elementToFirstIndex.get(current as HTMLElement);
+    if (matchedIndex !== undefined) {
+      return matchedIndex;
+    }
+    if (root && current === (root as unknown as Element)) {
+      break;
+    }
+    current = current.parentElement;
+  }
+
+  return -1;
+}
+
+const MEDIA_SESSION_ACTIONS: readonly MediaSessionAction[] = [
+  'play',
+  'pause',
+  'stop',
+  'seekbackward',
+  'seekforward',
+  'previoustrack',
+  'nexttrack',
+];
+
+function resolveSafeArtworkUrl(
+  rawUrl: string | null | undefined,
+  baseOrigin?: string | null,
+): string | null {
+  if (!rawUrl || !rawUrl.trim()) return null;
+  try {
+    const origin =
+      baseOrigin ??
+      (typeof location !== 'undefined' ? location.origin : undefined);
+    const parsed = origin ? new URL(rawUrl, origin) : new URL(rawUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    return parsed.href;
+  } catch {
+    return null;
+  }
+}
+
+export function buildReaderMediaArtwork(
+  artworkUrl?: string | null,
+  baseOrigin?: string | null,
+): MediaImage[] {
+  const artwork: MediaImage[] = [];
+  const heroSrc = resolveSafeArtworkUrl(artworkUrl, baseOrigin);
+  if (heroSrc) {
+    artwork.push({ src: heroSrc });
+  }
+  const icon192 = resolveSafeArtworkUrl(
+    '/android-chrome-192x192.png',
+    baseOrigin,
+  );
+  const icon512 = resolveSafeArtworkUrl(
+    '/android-chrome-512x512.png',
+    baseOrigin,
+  );
+  if (icon192) {
+    artwork.push({ src: icon192, sizes: '192x192', type: 'image/png' });
+  }
+  if (icon512) {
+    artwork.push({ src: icon512, sizes: '512x512', type: 'image/png' });
+  }
+  return artwork;
+}
+
+function getBrowserMediaSession(
+  override?: MediaSession | null,
+): MediaSession | null {
+  if (override !== undefined) return override;
+  if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+    return navigator.mediaSession ?? null;
+  }
+  return null;
+}
+
+function setMediaSessionActionSafely(
+  session: MediaSession,
+  action: MediaSessionAction,
+  handler: MediaSessionActionHandler | null,
+): void {
+  if (typeof session.setActionHandler !== 'function') return;
+  try {
+    session.setActionHandler(action, handler);
+  } catch {
+    // Ignore actions unsupported by the current user agent.
+  }
+}
+
+export function clearReaderMediaSession(
+  mediaSessionOverride?: MediaSession | null,
+): void {
+  const session = getBrowserMediaSession(mediaSessionOverride);
+  if (!session) return;
+  for (const action of MEDIA_SESSION_ACTIONS) {
+    setMediaSessionActionSafely(session, action, null);
+  }
+  try {
+    session.playbackState = 'none';
+  } catch {
+    // Ignore read-only implementations.
+  }
+  try {
+    session.metadata = null;
+  } catch {
+    // Ignore read-only implementations.
+  }
+}
+
+export function syncReaderMediaSession(
+  metadataInput: ReaderMediaSessionMetadataInput,
+  speechState: SpeechPlaybackState,
+  handlers: ReaderMediaSessionHandlers,
+  mediaSessionOverride?: MediaSession | null,
+): void {
+  const session = getBrowserMediaSession(mediaSessionOverride);
+  if (!session) return;
+
+  if (speechState === 'idle') {
+    clearReaderMediaSession(session);
+    return;
+  }
+
+  const title = metadataInput.title?.trim() || 'Untitled story';
+  const feedTitle = metadataInput.feedTitle?.trim() || '';
+  const author = metadataInput.author?.trim() || '';
+  const artist = author || feedTitle || 'Feed Me Maybe';
+  const album = feedTitle || 'Feed Me Maybe';
+  const artwork = buildReaderMediaArtwork(
+    metadataInput.artworkUrl,
+    metadataInput.baseOrigin,
+  );
+  const metadataInit: MediaMetadataInit = {
+    title,
+    artist,
+    album,
+    artwork,
+  };
+
+  try {
+    session.metadata =
+      typeof MediaMetadata === 'function'
+        ? new MediaMetadata(metadataInit)
+        : (metadataInit as unknown as MediaMetadata);
+  } catch {
+    // Ignore MediaMetadata construction errors on non-standard browsers.
+  }
+
+  try {
+    session.playbackState = speechState === 'speaking' ? 'playing' : 'paused';
+  } catch {
+    // Ignore read-only playbackState implementations.
+  }
+
+  setMediaSessionActionSafely(
+    session,
+    'play',
+    handlers.onPlay ? () => handlers.onPlay?.() : null,
+  );
+  setMediaSessionActionSafely(
+    session,
+    'pause',
+    handlers.onPause ? () => handlers.onPause?.() : null,
+  );
+  setMediaSessionActionSafely(
+    session,
+    'stop',
+    handlers.onStop ? () => handlers.onStop?.() : null,
+  );
+  setMediaSessionActionSafely(
+    session,
+    'seekbackward',
+    handlers.onSeekBackward ? () => handlers.onSeekBackward?.() : null,
+  );
+  setMediaSessionActionSafely(
+    session,
+    'seekforward',
+    handlers.onSeekForward ? () => handlers.onSeekForward?.() : null,
+  );
+  setMediaSessionActionSafely(
+    session,
+    'previoustrack',
+    handlers.onPreviousTrack ? () => handlers.onPreviousTrack?.() : null,
+  );
+  setMediaSessionActionSafely(
+    session,
+    'nexttrack',
+    handlers.onNextTrack ? () => handlers.onNextTrack?.() : null,
+  );
+}
+
+export function syncSelectElementValue(
+  node: HTMLSelectElement,
+  params: { value: string; count?: number },
+): { update: (next: { value: string; count?: number }) => void } {
+  const apply = (targetValue: string) => {
+    const options = Array.from(node.querySelectorAll('option'));
+    const resolvedValue = options.some((opt) => opt.value === targetValue)
+      ? targetValue
+      : '';
+    for (const opt of options) {
+      opt.selected = opt.value === resolvedValue;
+    }
+    if (node.value !== resolvedValue) {
+      try {
+        node.value = resolvedValue;
+      } catch {
+        // LinkeDOM HTMLSelectElement.value is getter-only; option.selected updates it.
+      }
+    }
+  };
+  apply(params.value);
+  return {
+    update(next) {
+      apply(next.value);
+    },
+  };
 }

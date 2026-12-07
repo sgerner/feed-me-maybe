@@ -2,6 +2,9 @@ import { describe, expect, it } from 'vitest';
 import type { AiProvider } from '#lib/server/ai/types.ts';
 import {
   buildSaveAiConfigPayload,
+  CUSTOM_AI_PROVIDER,
+  CUSTOM_AI_PROVIDER_ID,
+  isCustomAiProviderId,
   isLoopbackBaseUrl,
   resolveProviderSelectionTransition,
 } from './ai-settings-state';
@@ -234,5 +237,67 @@ describe('AI settings provider transitions', () => {
     );
     expect(isLoopbackBaseUrl('ftp://localhost:11434/v1')).toBe(false);
     expect(isLoopbackBaseUrl('ws://127.0.0.1:11434/v1')).toBe(false);
+  });
+
+  it('preserves custom provider selection and base URL state and builds custom save payloads cleanly', () => {
+    expect(isCustomAiProviderId('custom')).toBe(true);
+    expect(isCustomAiProviderId(' custom ')).toBe(true);
+    expect(isCustomAiProviderId('openai')).toBe(false);
+    expect(CUSTOM_AI_PROVIDER.docsUrl).toBeUndefined();
+
+    const initialCustom = resolveProviderSelectionTransition({
+      currentProviderId: '',
+      nextProvider: CUSTOM_AI_PROVIDER,
+      currentEnvConfig: {},
+      currentCustomBaseUrl: '',
+      currentCustomBaseUrlEdited: false,
+      currentHasSavedCredential: false,
+      savedProviderId: 'openrouter',
+      savedCustomBaseUrl: 'https://openrouter-proxy.example/v1',
+      savedHasCredential: true,
+    });
+    expect(initialCustom).toEqual({
+      selectedProviderId: CUSTOM_AI_PROVIDER_ID,
+      envConfig: {},
+      customBaseUrl: '',
+      customBaseUrlEdited: false,
+      hasSavedCredential: false,
+    });
+
+    // Re-selecting custom while editing preserves typed URL and credentials
+    const reselectedCustom = resolveProviderSelectionTransition({
+      currentProviderId: CUSTOM_AI_PROVIDER_ID,
+      nextProvider: CUSTOM_AI_PROVIDER,
+      currentEnvConfig: { apiKey: 'sk-local' },
+      currentCustomBaseUrl: 'http://localhost:11434/v1',
+      currentCustomBaseUrlEdited: true,
+      currentHasSavedCredential: false,
+      savedProviderId: 'openrouter',
+      savedCustomBaseUrl: 'https://openrouter-proxy.example/v1',
+      savedHasCredential: true,
+    });
+    expect(reselectedCustom).toEqual({
+      selectedProviderId: CUSTOM_AI_PROVIDER_ID,
+      envConfig: { apiKey: 'sk-local' },
+      customBaseUrl: 'http://localhost:11434/v1',
+      customBaseUrlEdited: true,
+      hasSavedCredential: false,
+    });
+
+    const savePayload = buildSaveAiConfigPayload({
+      selectedProviderId: CUSTOM_AI_PROVIDER_ID,
+      effectiveModelId: 'llama3.2:latest',
+      envConfig: {},
+      customBaseUrl: 'http://localhost:11434/v1',
+      customBaseUrlEdited: true,
+      savedProviderId: '',
+    });
+    expect(savePayload).toEqual({
+      providerId: 'custom',
+      modelId: 'llama3.2:latest',
+      config: {},
+      customBaseUrl: 'http://localhost:11434/v1',
+      confirmCustomBaseUrl: true,
+    });
   });
 });

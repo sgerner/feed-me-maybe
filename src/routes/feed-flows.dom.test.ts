@@ -6,7 +6,16 @@ import {
   tick,
   unmount,
 } from 'svelte';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { SvelteMap } from 'svelte/reactivity';
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+  type Mock,
+} from 'vitest';
 import type { FeedPreviewCandidate } from '#lib/feed-preview.ts';
 import {
   setInputValue,
@@ -28,7 +37,9 @@ const csrfMocks = vi.hoisted(() => ({
 
 const offlineMocks = vi.hoisted(() => ({
   activateOfflineUser: vi.fn(async () => undefined),
-  applyMutationToArticle: vi.fn((a) => a),
+  applyMutationToArticle: vi.fn<
+    (article: Record<string, unknown>, type?: string) => Record<string, unknown>
+  >((a) => a),
   cacheLayoutFeedSummary: vi.fn(async () => undefined),
   OFFLINE_ARTICLES_CHANGED_EVENT: 'offline-articles-changed',
   OFFLINE_OUTBOX_CHANGE_EVENT: 'offline-outbox-change',
@@ -43,7 +54,9 @@ const offlineMocks = vi.hoisted(() => ({
     state: 'online',
     needsSignIn: false,
   })),
-  getCachedArticles: vi.fn(async () => []),
+  getCachedArticles: vi.fn<() => Promise<Array<Record<string, unknown>>>>(
+    async () => [],
+  ),
   getCachedLayoutFeedSummary: vi.fn(async () => null),
   installOfflineSync: vi.fn(() => () => undefined),
   isOfflineQueueDrained: vi.fn(() => true),
@@ -58,18 +71,55 @@ const offlineMocks = vi.hoisted(() => ({
   syncOfflineFeedAction: vi.fn(async () => undefined),
 }));
 
-const pageState = vi.hoisted(() => ({
-  page: {
-    url: new URL('http://localhost/'),
-    route: { id: '/' as string | null },
-    error: null as unknown,
-    data: {
-      userId: 'admin',
-      feedCategories: ['Tech'],
-    } as Record<string, unknown>,
-  },
-  navigating: { to: null },
-}));
+const pageState = vi.hoisted(() => {
+  let reactiveMap: Map<string, unknown> = new Map<string, unknown>([
+    ['url', new URL('http://localhost/')],
+    ['route', { id: '/' as string | null }],
+    ['error', null as unknown],
+    [
+      'data',
+      {
+        userId: 'admin',
+        feedCategories: ['Tech'],
+      } as Record<string, unknown>,
+    ],
+  ]);
+  return {
+    initReactiveMap(map: Map<string, unknown>) {
+      for (const [k, v] of reactiveMap.entries()) {
+        map.set(k, v);
+      }
+      reactiveMap = map;
+    },
+    page: {
+      get url() {
+        return reactiveMap.get('url') as URL;
+      },
+      set url(next: URL) {
+        reactiveMap.set('url', next);
+      },
+      get route() {
+        return reactiveMap.get('route') as { id: string | null };
+      },
+      set route(next: { id: string | null }) {
+        reactiveMap.set('route', next);
+      },
+      get error() {
+        return reactiveMap.get('error');
+      },
+      set error(next: unknown) {
+        reactiveMap.set('error', next);
+      },
+      get data() {
+        return reactiveMap.get('data') as Record<string, unknown>;
+      },
+      set data(next: Record<string, unknown>) {
+        reactiveMap.set('data', next);
+      },
+    },
+    navigating: { to: null },
+  };
+});
 
 vi.mock('$app/navigation', () => navMocks);
 vi.mock('$app/state', () => pageState);
@@ -84,8 +134,10 @@ vi.mock('#lib/feeds.ts', async (importOriginal) => {
     ...actual,
     cancelFeedSync: vi.fn(),
     importOpmlWithToasts: vi.fn(),
+    importOpmlUrlWithToasts: vi.fn(async () => undefined),
     reconcileOpmlOfflineCache: vi.fn(async () => undefined),
     openOpmlImportPicker: vi.fn(),
+    importOpmlUrl: vi.fn(async () => undefined),
     syncFeeds: vi.fn(async () => undefined),
     syncFeed: vi.fn(async () => 'completed'),
     retryFailedCrawls: vi.fn(async () => ({ queuedCount: 0 })),
@@ -165,6 +217,7 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
     for (const toast of [...getToasts()]) {
       removeToast(toast.id);
     }
+    pageState.initReactiveMap(new SvelteMap<string, unknown>());
     pageState.page.url = new URL('http://localhost/');
     pageState.page.route = { id: '/' };
     pageState.page.error = null;
@@ -1217,6 +1270,232 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
     expect(env.document.activeElement).toBe(namedFigAnchor);
   });
 
+  it('renders deduplicated hero images in cachedReader, hides broken heroes, and previews linked images in place with fallbackSrc and Escape isolation', async () => {
+    let openCachedArticle:
+      ((article: Record<string, unknown>) => Promise<void>) | undefined;
+    const children = createRawSnippet(() => ({
+      render: () => '<div id="feed-slot">Feed list</div>',
+      setup: () => {
+        openCachedArticle = getContext('openCachedArticle');
+      },
+    }));
+
+    mounted = mount(Layout, {
+      target: env.container,
+      props: {
+        children,
+        data: {
+          sessionId: 'sess-1',
+          userId: 'admin',
+          feeds: [],
+          pinnedSearches: [],
+          totalFeeds: 0,
+          pausedFeeds: 0,
+          feedCategories: ['Tech'],
+          globalSettings: {
+            articleOpenMode: 'app',
+            hideOnOpen: false,
+          },
+        },
+      },
+    });
+    flushSync();
+
+    const dialog = env.container.querySelector('dialog') as HTMLDialogElement;
+    dialog.showModal = vi.fn(() => {
+      dialog.setAttribute('open', '');
+    });
+    dialog.close = vi.fn(() => {
+      dialog.removeAttribute('open');
+    });
+
+    await openCachedArticle!({
+      id: 'cached-img-1',
+      title: 'Offline Systems Architecture',
+      url: 'https://example.com/posts/offline-systems',
+      image_url: 'https://cdn.example.com/hero-banner.jpg?w=1200',
+      content: [
+        '<figure><a id="diagram-link" href="https://cdn.example.com/diagram-full.png"><img src="https://cdn.example.com/diagram-cached.png" alt="Cluster diagram"></a><figcaption>Cluster topology caption</figcaption></figure>',
+        '<p><a id="dashboard-link" href="https://example.com/interactive-metrics"><img src="https://cdn.example.com/metrics-thumb.png" alt="Interactive metrics"></a></p>',
+        '<p><a id="docs-link" href="https://example.com/docs">Read documentation</a></p>',
+      ].join(''),
+      summary: '',
+      read: true,
+      saved: true,
+      hidden: false,
+      thumbs_down: false,
+    });
+    flushSync();
+
+    // 1. Hero image renders when distinct from body images and hides cleanly on onerror
+    const heroImg = dialog.querySelector(
+      'img[alt="Illustration for Offline Systems Architecture"]',
+    ) as HTMLImageElement;
+    expect(heroImg).not.toBeNull();
+    expect(heroImg.getAttribute('src')).toBe(
+      'https://cdn.example.com/hero-banner.jpg?w=1200',
+    );
+    heroImg.dispatchEvent(new Event('error'));
+    flushSync();
+    expect(
+      dialog.querySelector(
+        'img[alt="Illustration for Offline Systems Architecture"]',
+      ),
+    ).toBeNull();
+
+    const diagramLink = dialog.querySelector(
+      '#user-content-diagram-link',
+    ) as HTMLAnchorElement;
+    const dashboardLink = dialog.querySelector(
+      '#user-content-dashboard-link',
+    ) as HTMLAnchorElement;
+    const docsLink = dialog.querySelector(
+      '#user-content-docs-link',
+    ) as HTMLAnchorElement;
+    expect(diagramLink.getAttribute('data-image-link')).toBe('true');
+    expect(dashboardLink.getAttribute('data-image-link')).toBe('true');
+    expect(docsLink.getAttribute('data-image-link')).toBeNull();
+
+    // 2. Modified clicks on data-image-link and primary clicks on standard links are preserved
+    const ctrlClick = Object.assign(
+      new MouseEvent('click', {
+        bubbles: true,
+        cancelable: true,
+      }),
+      {
+        button: 0,
+        ctrlKey: true,
+        metaKey: false,
+        shiftKey: false,
+        altKey: false,
+      },
+    );
+    diagramLink.dispatchEvent(ctrlClick);
+    flushSync();
+    expect(ctrlClick.defaultPrevented).toBe(false);
+    expect(
+      dialog.querySelector('[aria-label="Article image viewer"]'),
+    ).toBeNull();
+
+    const normalLinkClick = Object.assign(
+      new MouseEvent('click', { bubbles: true, cancelable: true }),
+      { button: 0 },
+    );
+    docsLink.dispatchEvent(normalLinkClick);
+    flushSync();
+    expect(normalLinkClick.defaultPrevented).toBe(false);
+    expect(
+      dialog.querySelector('[aria-label="Article image viewer"]'),
+    ).toBeNull();
+
+    // 3. Unmodified primary click on a[data-image-link="true"] opens in-place preview with fallbackSrc and retry guard
+    diagramLink.focus();
+    const previewClick = Object.assign(
+      new MouseEvent('click', { bubbles: true, cancelable: true }),
+      { button: 0 },
+    );
+    diagramLink.dispatchEvent(previewClick);
+    flushSync();
+
+    expect(previewClick.defaultPrevented).toBe(true);
+    const previewModal = dialog.querySelector(
+      '[aria-label="Article image viewer"]',
+    ) as HTMLElement;
+    expect(previewModal).not.toBeNull();
+    expect(previewModal.textContent).toContain('Cluster topology caption');
+
+    const previewImg = previewModal.querySelector('img') as HTMLImageElement;
+    expect(previewImg.getAttribute('src')).toBe(
+      'https://cdn.example.com/diagram-full.png',
+    );
+
+    // First error falls back to inline cached image; second error does not retry-loop
+    previewImg.dispatchEvent(new Event('error'));
+    flushSync();
+    expect(previewImg.getAttribute('src')).toBe(
+      'https://cdn.example.com/diagram-cached.png',
+    );
+    previewImg.dispatchEvent(new Event('error'));
+    flushSync();
+    expect(previewImg.getAttribute('src')).toBe(
+      'https://cdn.example.com/diagram-cached.png',
+    );
+
+    // 4. Escape dismisses only the image preview, keeps cachedReader open, and restores focus to opener anchor
+    const cancelEv = new Event('cancel', { cancelable: true });
+    dialog.dispatchEvent(cancelEv);
+    flushSync();
+
+    expect(cancelEv.defaultPrevented).toBe(true);
+    expect(
+      dialog.querySelector('[aria-label="Article image viewer"]'),
+    ).toBeNull();
+    expect(dialog.close).not.toHaveBeenCalled();
+    expect(dialog.hasAttribute('open')).toBe(true);
+    expect(env.document.activeElement).toBe(diagramLink);
+
+    // 5. Standalone image linking to a non-image page previews inline image and offers Open link action
+    dashboardLink.focus();
+    dashboardLink.dispatchEvent(
+      Object.assign(
+        new MouseEvent('click', { bubbles: true, cancelable: true }),
+        { button: 0 },
+      ),
+    );
+    flushSync();
+    const nonImageModal = dialog.querySelector(
+      '[aria-label="Article image viewer"]',
+    ) as HTMLElement;
+    expect(nonImageModal).not.toBeNull();
+    expect(nonImageModal.querySelector('img')?.getAttribute('src')).toBe(
+      'https://cdn.example.com/metrics-thumb.png',
+    );
+    const openExternalAnchor = Array.from(
+      nonImageModal.querySelectorAll('a'),
+    ).find((a) => a.textContent?.includes('Open link'));
+    expect(openExternalAnchor?.getAttribute('href')).toBe(
+      'https://example.com/interactive-metrics',
+    );
+
+    // Dismiss via Escape keydown inside preview dialog
+    nonImageModal.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        key: 'Escape',
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    flushSync();
+    expect(
+      dialog.querySelector('[aria-label="Article image viewer"]'),
+    ).toBeNull();
+    expect(dialog.hasAttribute('open')).toBe(true);
+    expect(env.document.activeElement).toBe(dashboardLink);
+
+    // 6. Canonical hero deduplication suppresses duplicate hero banner when image_url matches first body image
+    await openCachedArticle!({
+      id: 'cached-img-dup',
+      title: 'Deduplicated Cached Hero',
+      url: 'https://example.com/posts/deduped',
+      image_url: 'https://cdn.example.com/lead.jpg?w=600&fit=crop',
+      content:
+        '<p><img src="https://cdn.example.com/lead.jpg?w=1600" alt="Lead inline"></p>',
+      summary: '',
+      read: true,
+      saved: true,
+      hidden: false,
+      thumbs_down: false,
+    });
+    flushSync();
+
+    expect(
+      dialog.querySelector(
+        'img[alt="Illustration for Deduplicated Cached Hero"]',
+      ),
+    ).toBeNull();
+    expect(dialog.querySelector('img[alt="Lead inline"]')).not.toBeNull();
+  });
+
   it('extracts embedded URL credentials during /feeds/[id] multi-stream discovery, forwards origin_url and fallback credentials on confirmation, and clears them on Change URL', async () => {
     pageState.page.url = new URL('http://localhost/feeds/feed-embed');
     const embeddedUser = 'editor-user';
@@ -1450,5 +1729,537 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
       auth_password: embeddedPass,
       candidateTitle: 'Members Stream',
     });
+  });
+
+  it('resets cachedReader scrollTop across neighbors and close, advances or closes on Hide, restores origin from /articles, and stacks toasts above >=44px footer controls', async () => {
+    let openCachedArticle:
+      | ((
+          article: Record<string, unknown>,
+          options?: { origin?: string | null },
+        ) => Promise<void>)
+      | undefined;
+
+    const children = createRawSnippet(() => ({
+      render: () => '<div id="cached-list-probe">List</div>',
+      setup: () => {
+        openCachedArticle = getContext('openCachedArticle');
+      },
+    }));
+
+    const cachedOne = {
+      id: 'c-1',
+      title: 'Cached First Story',
+      url: 'https://example.com/c-1',
+      content: '<p>First cached body</p>',
+      summary: 'First summary',
+      read: false,
+      saved: false,
+      hidden: false,
+      thumbs_down: false,
+    };
+    const cachedTwo = {
+      id: 'c-2',
+      title: 'Cached Second Story',
+      url: 'https://example.com/c-2',
+      content: '<p>Second cached body</p>',
+      summary: 'Second summary',
+      read: false,
+      saved: false,
+      hidden: false,
+      thumbs_down: false,
+    };
+
+    const cachedStore = [cachedOne, cachedTwo];
+    offlineMocks.getCachedArticles.mockImplementation(async () =>
+      cachedStore.map((entry) => ({ ...entry })),
+    );
+    offlineMocks.applyMutationToArticle.mockImplementation(
+      (article: Record<string, unknown>, type?: string) => {
+        if (type === 'open') {
+          return { ...article, read: true };
+        }
+        if (type === 'hide') {
+          return { ...article, hidden: true, hide_reason: 'manual_hide' };
+        }
+        return { ...article };
+      },
+    );
+
+    const storageMap = new Map<string, string>();
+    const sessionStorageMock = {
+      getItem: (key: string) => storageMap.get(key) ?? null,
+      setItem: (key: string, val: string) => {
+        storageMap.set(key, String(val));
+      },
+      removeItem: (key: string) => {
+        storageMap.delete(key);
+      },
+      clear: () => storageMap.clear(),
+    };
+    Object.defineProperty(globalThis, 'sessionStorage', {
+      configurable: true,
+      writable: true,
+      value: sessionStorageMock,
+    });
+    Object.defineProperty(env.window, 'sessionStorage', {
+      configurable: true,
+      writable: true,
+      value: sessionStorageMock,
+    });
+    sessionStorageMock.setItem(
+      'feed-me-maybe:reader-queue',
+      JSON.stringify({
+        ids: ['c-1', 'c-2'],
+        source: '/inbox',
+        scope: 'admin',
+        updatedAt: Date.now(),
+      }),
+    );
+
+    pageState.page.url = new URL('http://localhost/inbox');
+    pageState.page.route = { id: '/inbox' };
+    const layoutData = {
+      sessionId: 'sess-1',
+      userId: 'admin',
+      feeds: [],
+      pinnedSearches: [],
+      totalFeeds: 1,
+      pausedFeeds: 0,
+      feedCategories: ['Tech'],
+      globalSettings: { articleOpenMode: 'app' as const, hideOnOpen: false },
+    };
+    pageState.page.data = layoutData;
+
+    mounted = mount(Layout, {
+      target: env.container,
+      props: {
+        children,
+        data: layoutData,
+      },
+    });
+    flushSync();
+
+    const dialog = env.container.querySelector('dialog') as HTMLDialogElement;
+    Object.defineProperty(dialog, 'open', {
+      configurable: true,
+      get: () => dialog.hasAttribute('open'),
+    });
+    dialog.showModal = vi.fn(() => {
+      dialog.setAttribute('open', '');
+    });
+    dialog.close = vi.fn(() => {
+      dialog.removeAttribute('open');
+      dialog.dispatchEvent(new Event('close'));
+    });
+
+    await openCachedArticle!(cachedOne, { origin: '/inbox' });
+    await tick();
+    flushSync();
+
+    expect(dialog.querySelector('#offline-article-title')?.textContent).toBe(
+      'Cached First Story',
+    );
+
+    // Every header and footer interactive control inside cachedReader has min-h-11 (>=44px)
+    const controls = Array.from(
+      dialog.querySelectorAll<HTMLElement>(
+        'form button, [aria-label="Offline article actions"] button, [aria-label="Offline article actions"] a',
+      ),
+    );
+    expect(controls.length).toBeGreaterThanOrEqual(7);
+    for (const control of controls) {
+      expect(control.className).toContain('min-h-11');
+    }
+
+    // Scroll down to 450px, then step Next -> resets scrollTop to 0 and records open on c-2
+    dialog.scrollTop = 450;
+    const nextBtn = Array.from(
+      dialog.querySelectorAll<HTMLButtonElement>('form button'),
+    ).find((btn) => btn.textContent?.includes('Next'))!;
+    nextBtn.click();
+    await vi.waitFor(() => {
+      flushSync();
+      expect(dialog.querySelector('#offline-article-title')?.textContent).toBe(
+        'Cached Second Story',
+      );
+    });
+    expect(dialog.scrollTop).toBe(0);
+    expect(offlineMocks.enqueueOfflineMutation).toHaveBeenCalledWith(
+      'admin',
+      expect.objectContaining({ articleId: 'c-2', type: 'open' }),
+    );
+
+    // Step back to c-1, scroll to 320px, and click Hide -> advances to c-2 at scrollTop 0 and stacks toast above footer actions
+    const prevBtn = Array.from(
+      dialog.querySelectorAll<HTMLButtonElement>('form button'),
+    ).find((btn) => btn.textContent?.includes('Previous'))!;
+    prevBtn.click();
+    await vi.waitFor(() => {
+      flushSync();
+      expect(dialog.querySelector('#offline-article-title')?.textContent).toBe(
+        'Cached First Story',
+      );
+    });
+
+    dialog.scrollTop = 320;
+    const hideBtn = Array.from(
+      dialog.querySelectorAll<HTMLButtonElement>(
+        '[aria-label="Offline article actions"] button',
+      ),
+    ).find((btn) => btn.textContent?.trim() === 'Hide')!;
+    hideBtn.click();
+
+    await vi.waitFor(() => {
+      flushSync();
+      expect(dialog.querySelector('#offline-article-title')?.textContent).toBe(
+        'Cached Second Story',
+      );
+    });
+    expect(dialog.scrollTop).toBe(0);
+
+    const dialogToastStack = dialog.querySelector(
+      '.app-toasts',
+    ) as HTMLElement | null;
+    const footerActions = dialog.querySelector(
+      '[aria-label="Offline article actions"]',
+    ) as HTMLElement | null;
+    expect(dialogToastStack).not.toBeNull();
+    expect(footerActions).not.toBeNull();
+    expect(dialogToastStack?.parentElement).toBe(footerActions?.parentElement);
+    expect(dialogToastStack?.nextElementSibling).toBe(footerActions);
+
+    // Hiding the final remaining item while on an /articles/[id] route closes cachedReader, resets scrollTop, and navigates to origin
+    pageState.page.url = new URL('http://localhost/articles/c-1?from=%2Finbox');
+    pageState.page.route = { id: '/articles/[id]' };
+    dialog.scrollTop = 280;
+
+    const finalHideBtn = Array.from(
+      dialog.querySelectorAll<HTMLButtonElement>(
+        '[aria-label="Offline article actions"] button',
+      ),
+    ).find((btn) => btn.textContent?.trim() === 'Hide')!;
+    finalHideBtn.click();
+
+    await vi.waitFor(() => {
+      flushSync();
+      expect(dialog.open).toBe(false);
+    });
+    expect(dialog.scrollTop).toBe(0);
+    expect(navMocks.goto).toHaveBeenCalledWith('/inbox', { replace: true });
+  });
+
+  it('opens Browse sources feed links in Unread mode on /inbox and preserves active sort across g a, g u, and brand link', async () => {
+    const Layout = (await import('./+layout.svelte')).default;
+    const children = createRawSnippet(() => ({
+      render: () => '<div data-testid="child">Stream</div>',
+    }));
+
+    pageState.page.url = new URL('http://localhost/inbox?sort=newest');
+    pageState.page.route = { id: '/inbox' };
+    pageState.page.data = {
+      userId: 'admin',
+      feedCategories: ['Tech'],
+    };
+
+    mounted = mount(Layout, {
+      target: env.container,
+      props: {
+        children,
+        data: {
+          sessionId: 'sess-1',
+          userId: 'admin',
+          feeds: [
+            {
+              id: 'feed-tech',
+              title: 'Tech Dispatch',
+              icon_url: null,
+              category: '',
+              unread_count: 4,
+              url: 'https://example.com/feed-tech.xml',
+              enabled: 1,
+              poll_suspended_reason: null,
+              last_http_status: null,
+              redirected_from_url: null,
+              error_count: 0,
+              last_fetch_status: null,
+              last_fetch_at: null,
+              last_error: null,
+              saved_count: 0,
+              visible_count: 4,
+            },
+          ],
+          pinnedSearches: [],
+          totalFeeds: 1,
+          pausedFeeds: 0,
+          feedCategories: ['Tech'],
+          globalSettings: {
+            articleOpenMode: 'app',
+            hideOnOpen: true,
+            defaultArticleSort: 'ranked',
+            defaultFeedFilter: 'all',
+          },
+        },
+      },
+    });
+    flushSync();
+
+    const feedAnchor = Array.from(
+      env.container.querySelectorAll<HTMLAnchorElement>('a'),
+    ).find((a) => a.textContent?.includes('Tech Dispatch'));
+    expect(feedAnchor).toBeTruthy();
+    expect(feedAnchor?.getAttribute('href')).toBe(
+      '/feeds/feed-tech?unread=1&sort=newest',
+    );
+
+    const brandAnchor = Array.from(
+      env.container.querySelectorAll<HTMLAnchorElement>('aside a'),
+    ).find((a) =>
+      a.textContent?.replace(/\s+/g, ' ').includes('Feed Me Maybe'),
+    );
+    expect(brandAnchor?.getAttribute('href')).toBe('/?sort=newest');
+
+    // Switch to non-stream /saved route and verify g -> a and g -> u preserve active session sort
+    pageState.page.url = new URL('http://localhost/saved');
+    pageState.page.route = { id: '/saved' };
+
+    env.document.body.dispatchEvent(
+      new env.window.KeyboardEvent('keydown', { key: 'g', bubbles: true }),
+    );
+    env.document.body.dispatchEvent(
+      new env.window.KeyboardEvent('keydown', { key: 'a', bubbles: true }),
+    );
+    expect(navMocks.goto).toHaveBeenLastCalledWith('/?sort=newest');
+
+    env.document.body.dispatchEvent(
+      new env.window.KeyboardEvent('keydown', { key: 'g', bubbles: true }),
+    );
+    env.document.body.dispatchEvent(
+      new env.window.KeyboardEvent('keydown', { key: 'u', bubbles: true }),
+    );
+    expect(navMocks.goto).toHaveBeenLastCalledWith('/inbox?sort=newest');
+  });
+
+  it('keeps /onboarding chromeless across both setup steps even after setupComplete flips true and reconciles addedFeeds reactively', async () => {
+    pageState.page.url = new URL('http://localhost/onboarding');
+    pageState.page.route = { id: '/onboarding' };
+    pageState.page.data = {
+      sessionId: 'sess-1',
+      setupComplete: false,
+      userId: 'admin',
+      feeds: [],
+      feedCategories: [],
+    };
+    offlineMocks.installOfflineSync.mockClear();
+
+    const eventSourceUrls: string[] = [];
+    class FakeEventSource {
+      url: string;
+      close = vi.fn();
+      addEventListener = vi.fn();
+      constructor(url: string) {
+        this.url = url;
+        eventSourceUrls.push(url);
+      }
+    }
+    vi.stubGlobal('EventSource', FakeEventSource);
+
+    let childInstance: Record<string, unknown> | null = null;
+    const children = createRawSnippet(() => ({
+      render: () => '<div id="onboarding-slot"></div>',
+      setup: (target) => {
+        childInstance = mount(OnboardingPage, { target });
+        return () => {
+          if (childInstance) {
+            void unmount(childInstance);
+            childInstance = null;
+          }
+        };
+      },
+    }));
+
+    const layoutProps = new SvelteMap<string, unknown>([
+      [
+        'data',
+        {
+          sessionId: 'sess-1',
+          setupComplete: false,
+          userId: 'admin',
+          feeds: [],
+          pinnedSearches: [],
+          totalFeeds: 0,
+          pausedFeeds: 0,
+          feedCategories: [],
+          globalSettings: { articleOpenMode: 'app', hideOnOpen: false },
+        },
+      ],
+    ]);
+
+    mounted = mount(Layout, {
+      target: env.container,
+      props: {
+        children,
+        get data() {
+          return layoutProps.get('data') as never;
+        },
+      },
+    });
+    flushSync();
+    await tick();
+
+    expect(env.document.getElementById('app-sidebar')).toBeNull();
+    expect(env.container.querySelector('.mobile-core-nav')).toBeNull();
+    expect(env.document.getElementById('add-feed-title')).toBeNull();
+    expect(eventSourceUrls).toHaveLength(0);
+    expect(offlineMocks.installOfflineSync).not.toHaveBeenCalled();
+
+    // Global shell shortcuts remain inert on /onboarding
+    env.document.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        key: 'k',
+        ctrlKey: true,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    flushSync();
+    expect(env.container.querySelector('[role="dialog"]')).toBeNull();
+
+    // Server load updates page.data.feeds and flips setupComplete to true while still on /onboarding
+    pageState.page.data = {
+      sessionId: 'sess-1',
+      setupComplete: true,
+      userId: 'admin',
+      feeds: [
+        {
+          id: 'f-synced-1',
+          title: 'Server Synced Feed',
+          url: 'https://synced.example.com/rss.xml',
+          category: 'Systems',
+        },
+      ],
+      feedCategories: ['Systems'],
+    };
+    layoutProps.set('data', {
+      sessionId: 'sess-1',
+      setupComplete: true,
+      userId: 'admin',
+      feeds: [
+        {
+          id: 'f-synced-1',
+          title: 'Server Synced Feed',
+          icon_url: null,
+          category: 'Systems',
+          unread_count: 3,
+        },
+      ],
+      pinnedSearches: [],
+      totalFeeds: 1,
+      pausedFeeds: 0,
+      feedCategories: ['Systems'],
+      globalSettings: { articleOpenMode: 'app', hideOnOpen: false },
+    });
+    flushSync();
+    await tick();
+    flushSync();
+
+    // Reactive addedFeeds reconciliation updates Step 1 pills while keeping /onboarding chromeless
+    expect(env.container.textContent).toContain('Added feeds (1)');
+    expect(env.container.textContent).toContain('Server Synced Feed');
+    expect(env.document.getElementById('app-sidebar')).toBeNull();
+    expect(env.container.querySelector('.mobile-core-nav')).toBeNull();
+    expect(eventSourceUrls).toHaveLength(0);
+
+    // Advance to Step 2 and verify shell remains unmounted
+    const continueBtn = Array.from(
+      env.container.querySelectorAll<HTMLButtonElement>('button'),
+    ).find((btn) => btn.textContent?.trim().startsWith('Continue'))!;
+    continueBtn.click();
+    await tick();
+    flushSync();
+
+    expect(env.container.textContent).toContain('Step 2 of 2');
+    expect(env.document.getElementById('app-sidebar')).toBeNull();
+    expect(env.container.querySelector('.mobile-core-nav')).toBeNull();
+    expect(eventSourceUrls).toHaveLength(0);
+  });
+
+  it('stops probeAuthOrReconnect without scheduling SSE reconnects or session-expired toasts on HTTP 409', async () => {
+    vi.useFakeTimers();
+    try {
+      const instances: Array<{
+        url: string;
+        close: Mock<(...args: any[]) => any>;
+        onerror: (() => void) | null;
+      }> = [];
+      class FakeEventSource {
+        url: string;
+        close = vi.fn();
+        onopen: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        addEventListener = vi.fn();
+        constructor(url: string) {
+          this.url = url;
+          instances.push(this);
+        }
+      }
+      Object.defineProperty(env.document, 'visibilityState', {
+        configurable: true,
+        value: 'visible',
+      });
+      vi.stubGlobal('EventSource', FakeEventSource);
+      const fetchSpy = vi.fn(
+        async () =>
+          new Response(JSON.stringify({ error: 'Onboarding setup required' }), {
+            status: 409,
+            headers: {
+              'Content-Type': 'application/json',
+              'Cache-Control': 'no-store',
+            },
+          }),
+      );
+      vi.stubGlobal('fetch', fetchSpy);
+
+      const children = createRawSnippet(() => ({
+        render: () => '<div>Reader</div>',
+      }));
+
+      mounted = mount(Layout, {
+        target: env.container,
+        props: {
+          children,
+          data: {
+            sessionId: 'sess-1',
+            setupComplete: true,
+            userId: 'admin',
+            feeds: [],
+            pinnedSearches: [],
+            totalFeeds: 0,
+            pausedFeeds: 0,
+            feedCategories: [],
+            globalSettings: { articleOpenMode: 'app', hideOnOpen: false },
+          },
+        },
+      });
+      flushSync();
+
+      expect(instances).toHaveLength(1);
+      instances[0]!.onerror?.();
+      await vi.waitFor(() => {
+        expect(fetchSpy).toHaveBeenCalledWith(
+          '/api/events',
+          expect.objectContaining({ method: 'HEAD' }),
+        );
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+
+      // Advance well past exponential backoff window: no second EventSource is opened and no expiry toast is shown
+      await vi.advanceTimersByTimeAsync(65_000);
+      expect(instances).toHaveLength(1);
+      expect(getToasts()).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
   });
 });

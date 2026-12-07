@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { getContext, onDestroy, tick, untrack } from 'svelte';
+  import { getContext, onDestroy, onMount, tick, untrack } from 'svelte';
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import PullToRefresh from '#lib/components/PullToRefresh.svelte';
   import ArticleList from '#lib/components/ArticleList.svelte';
@@ -30,8 +30,15 @@
     extractRedirectTargetUrlFromError,
     formatUrlOriginHost,
     sanitizeDisplayHttpUrl,
+    sanitizeExternalHttpUrl,
   } from '#lib/redirect-banner.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
+  import {
+    clearSessionExpired,
+    markSessionExpired,
+    subscribeSessionAuth,
+  } from '#lib/client/session-auth.ts';
+  import { buildLoginHref } from '#lib/redirect.ts';
   import {
     getCachedArticles,
     hasSyntheticOfflineFallback,
@@ -77,6 +84,8 @@
     id?: string;
     title?: string | null;
     custom_title?: boolean | number | null;
+    description?: string | null;
+    site_url?: string | null;
     category?: string | null;
     enabled?: boolean | number;
     error_count: number;
@@ -85,6 +94,7 @@
     redirected_from_url?: string | null;
     saved_count?: number;
     last_fetch_status?: string | null;
+    last_fetch_at?: number | null;
     last_error?: string | null;
     open_mode?: string | null;
     poll_interval_mins?: number | null;
@@ -100,6 +110,18 @@
     remove_selector?: string | null;
     source_type?: string | null;
     source_metadata?: string | null;
+  };
+
+  type FeedFetchLogItem = {
+    id: string;
+    feedId: string;
+    status: string;
+    articlesFound: number;
+    articlesNew: number;
+    errorMessage: string;
+    startedAt: number | null;
+    completedAt: number | null;
+    createdAt: number;
   };
 
   type SelectorPreviewResponse = {
@@ -129,10 +151,21 @@
       articles: FeedArticle[];
       feed: FeedData;
       feedHealth?: {
+        status?: string;
+        dormant?: boolean;
+        basePollIntervalMins?: number;
+        effectivePollIntervalMins?: number;
+        quietBackoffMultiplier?: number;
+        nextDueAt?: number | null;
+        lastFetchAt?: number | null;
+        lastSuccessAt?: number | null;
+        lastFetchStatus?: string;
+        lastError?: string;
         crawlFailureCount?: number;
         crawlPendingCount?: number;
         lastCrawlError?: string;
       } | null;
+      fetchLogs?: FeedFetchLogItem[];
       feedId: string;
       page: number;
       totalPages: number;
@@ -147,14 +180,68 @@
       proxyAvailable?: boolean;
       feedCategories?: string[];
       userId?: string | null;
+      previewArticles?: Array<{
+        id: string;
+        url: string;
+        title: string;
+      }>;
+      redirectTargetUrl?: string | null;
+      collidingFeed?: {
+        id: string;
+        title: string;
+        url: string;
+      } | null;
       offlineFallback?: boolean;
     };
   } = $props();
 
-  let articles = $state<FeedArticle[]>([]);
-  let feed = $state<FeedData>({ error_count: 0 });
-  let showSettings = $state(false);
+  type SettingsBaseline = {
+    title: string;
+    feedUrl: string;
+    category: string;
+    enabled: boolean;
+    openMode: string;
+    pollInterval: string;
+    useProxy: boolean;
+    fetchFullText: boolean;
+    cssSelector: string;
+    removeSelector: string;
+    authUsername: string;
+    userAgent: string;
+  };
+
+  function createSettingsBaseline(
+    sourceFeed: FeedData | undefined,
+  ): SettingsBaseline {
+    return {
+      title: String(sourceFeed?.title ?? ''),
+      feedUrl: sourceFeed?.url ?? '',
+      category: String(sourceFeed?.category ?? ''),
+      enabled: Boolean(sourceFeed?.enabled),
+      openMode: sourceFeed?.open_mode ?? '',
+      pollInterval:
+        sourceFeed?.poll_interval_mins == null
+          ? ''
+          : String(sourceFeed.poll_interval_mins),
+      useProxy: Boolean(sourceFeed?.use_proxy),
+      fetchFullText: Boolean(sourceFeed?.fetch_full_text),
+      cssSelector: String(sourceFeed?.css_selector ?? ''),
+      removeSelector: String(sourceFeed?.remove_selector ?? ''),
+      authUsername: String(sourceFeed?.auth_username ?? ''),
+      userAgent: String(sourceFeed?.user_agent ?? ''),
+    };
+  }
+
+  const initialBaseline = untrack(() => createSettingsBaseline(pageData.feed));
+  let articles = $state<FeedArticle[]>(untrack(() => pageData.articles ?? []));
+  let feed = $state<FeedData>(
+    untrack(() => pageData.feed ?? { error_count: 0 }),
+  );
+  let showSettings = $state(
+    untrack(() => pageStore.url?.searchParams?.get('settings') === '1'),
+  );
   let saving = $state(false);
+  let savingSelectorRules = $state(false);
   let deleting = $state(false);
   let clearing = $state(false);
   let saveSuccess = $state(false);
@@ -174,24 +261,27 @@
     | 'user_agent'
     | 'remove_selector';
 
-  // Settings form state
-  let title = $state('');
-  let feedUrl = $state('');
+  // Settings form state + baseline snapshot for dirty tracking
+  let baseline = $state<SettingsBaseline>(initialBaseline);
+  let title = $state(initialBaseline.title);
+  let feedUrl = $state(initialBaseline.feedUrl);
   let saveError = $state('');
   let saveErrorField = $state<SaveSettingsField | null>(null);
-  let category = $state('');
-  let enabled = $state(true);
-  let openMode = $state('');
-  let pollInterval = $state<string | number | null>('');
-  let useProxy = $state(false);
-  let fetchFullText = $state(false);
-  let cssSelector = $state('');
-  let authUsername = $state('');
+  let category = $state(initialBaseline.category);
+  let enabled = $state(initialBaseline.enabled);
+  let openMode = $state(initialBaseline.openMode);
+  let pollInterval = $state<string | number | null>(
+    initialBaseline.pollInterval,
+  );
+  let useProxy = $state(initialBaseline.useProxy);
+  let fetchFullText = $state(initialBaseline.fetchFullText);
+  let cssSelector = $state(initialBaseline.cssSelector);
+  let authUsername = $state(initialBaseline.authUsername);
   let authPassword = $state('');
   let clearAuthPassword = $state(false);
   let cookieHeader = $state('');
   let clearCookieHeader = $state(false);
-  let userAgent = $state('');
+  let userAgent = $state(initialBaseline.userAgent);
 
   const hasConfiguredSensitiveHeaders = $derived(
     Boolean(
@@ -205,7 +295,7 @@
     ),
   );
 
-  let removeSelector = $state('');
+  let removeSelector = $state(initialBaseline.removeSelector);
   let reloadingArticles = $state(false);
 
   // Live selector preview drawer state
@@ -217,7 +307,10 @@
   let showPreviewHtmlSource = $state(false);
   let previewTriggerEl = $state<HTMLButtonElement | null>(null);
   let previewDrawerEl = $state<HTMLElement | null>(null);
+  let previewTestButtonEl = $state<HTMLButtonElement | null>(null);
+  let previewModeToggleEl = $state<HTMLButtonElement | null>(null);
   let previewPreviouslyFocused: HTMLElement | null = null;
+  let previewRestoreFocusOnClose = true;
   let reloadButtonEl = $state<HTMLButtonElement | null>(null);
   let urlCandidates = $state<DiscoveredCandidateOption[]>([]);
   let selectedCandidateUrl = $state('');
@@ -230,14 +323,89 @@
   let feedUrlInputEl = $state<HTMLInputElement | null>(null);
   let candidateFieldsetEl = $state<HTMLFieldSetElement | null>(null);
   let changeCandidateUrlBtnEl = $state<HTMLButtonElement | null>(null);
-  let lastSyncedFeedId = '';
+  let lastSyncedFeedId = untrack(() => pageData.feedId ?? '');
+  let lastSettingsQuerySearch = untrack(() => pageStore.url?.search ?? '');
   let unmounted = false;
+  let sessionExpired = $state(false);
+  const signInHref = $derived(
+    buildLoginHref(
+      pageStore.url
+        ? `${pageStore.url.pathname}${pageStore.url.search}${pageStore.url.hash}`
+        : `/feeds/${pageData.feedId}`,
+    ),
+  );
+
+  onMount(() => {
+    return subscribeSessionAuth((expired) => {
+      sessionExpired = expired;
+    });
+  });
 
   onDestroy(() => {
     unmounted = true;
   });
 
   const isSelectingCandidate = $derived(urlCandidates.length > 1);
+  const titleDirty = $derived(title.trim() !== baseline.title.trim());
+  const feedUrlDirty = $derived(
+    isSelectingCandidate || feedUrl.trim() !== baseline.feedUrl.trim(),
+  );
+  const categoryDirty = $derived(
+    normalizeCategory(category) !== normalizeCategory(baseline.category),
+  );
+  const openModeDirty = $derived(
+    (openMode || '') !== (baseline.openMode || ''),
+  );
+  const pollIntervalDirty = $derived(
+    String(pollInterval ?? '').trim() !== baseline.pollInterval.trim(),
+  );
+  const enabledDirty = $derived(enabled !== baseline.enabled);
+  const useProxyDirty = $derived(useProxy !== baseline.useProxy);
+  const fetchFullTextDirty = $derived(fetchFullText !== baseline.fetchFullText);
+  const cssSelectorDirty = $derived(
+    cssSelector.trim() !== baseline.cssSelector.trim(),
+  );
+  const removeSelectorDirty = $derived(
+    removeSelector.trim() !== baseline.removeSelector.trim(),
+  );
+  const authUsernameDirty = $derived(
+    authUsername.trim() !== baseline.authUsername.trim(),
+  );
+  const authPasswordDirty = $derived(
+    authPassword.length > 0 || clearAuthPassword,
+  );
+  const cookieHeaderDirty = $derived(
+    cookieHeader.trim().length > 0 || clearCookieHeader,
+  );
+  const userAgentDirty = $derived(
+    userAgent.trim() !== baseline.userAgent.trim(),
+  );
+  const dirtyFieldCount = $derived(
+    [
+      titleDirty,
+      feedUrlDirty,
+      categoryDirty,
+      openModeDirty,
+      pollIntervalDirty,
+      enabledDirty,
+      useProxyDirty,
+      fetchFullTextDirty,
+      cssSelectorDirty,
+      removeSelectorDirty,
+      authUsernameDirty,
+      authPasswordDirty,
+      cookieHeaderDirty,
+      userAgentDirty,
+    ].filter(Boolean).length,
+  );
+  const previewSampleArticles = $derived(
+    Array.isArray(pageData.previewArticles) &&
+      pageData.previewArticles.length > 0
+      ? pageData.previewArticles
+      : articles,
+  );
+  const hasPreviewSamples = $derived(previewSampleArticles.length > 0);
+  const previewTriggerDisabled = $derived(previewLoading || !hasPreviewSamples);
   const selectedCandidate = $derived(
     urlCandidates.find(
       (candidate) =>
@@ -255,6 +423,7 @@
   function formatBadgeLabel(format: string | undefined): string {
     if (format === 'atom') return 'Atom';
     if (format === 'json') return 'JSON';
+    if (format === 'reddit') return 'Reddit';
     return 'RSS';
   }
 
@@ -289,8 +458,18 @@
       (feed.poll_suspended_reason === 'auth_redirect' ||
         feed.poll_suspended_reason === 'duplicate_redirect'),
   );
+  const showSuspensionBanner = $derived(
+    Boolean(feed.enabled) &&
+      !showRedirectBanner &&
+      (feed.poll_suspended_reason === 'gone_410' ||
+        feed.poll_suspended_reason === 'error_limit' ||
+        feed.poll_suspended_reason === 'credentials_unreadable' ||
+        Boolean(feed.auth_password_unreadable) ||
+        Boolean(feed.cookie_header_unreadable)),
+  );
   const redirectBannerTargetUrl = $derived(
-    extractRedirectTargetUrlFromError(feed.last_error),
+    pageData.redirectTargetUrl ||
+      extractRedirectTargetUrlFromError(feed.last_error),
   );
   const redirectFromHost = $derived(formatUrlOriginHost(feed.url));
   const redirectToHost = $derived(formatUrlOriginHost(redirectBannerTargetUrl));
@@ -313,6 +492,116 @@
     Math.max(0, Number(pageData.feedHealth?.crawlFailureCount || 0)),
   );
   const bannerBusy = $derived(bannerAction !== null);
+  const validatedSiteUrl = $derived(
+    sanitizeExternalHttpUrl(feed.site_url ?? pageData.feed?.site_url),
+  );
+  const siteDisplayLabel = $derived(
+    formatUrlOriginHost(validatedSiteUrl) || validatedSiteUrl || '',
+  );
+  const plainFeedDescription = $derived(
+    String(feed.description ?? pageData.feed?.description ?? '').trim(),
+  );
+  const diagnosticLastCheckAt = $derived(
+    pageData.feedHealth?.lastFetchAt ??
+      feed.last_fetch_at ??
+      pageData.feed?.last_fetch_at ??
+      pageData.feedHealth?.lastSuccessAt ??
+      null,
+  );
+  const diagnosticIntervalMins = $derived(
+    pageData.feedHealth?.effectivePollIntervalMins ??
+      (Number(
+        feed.poll_interval_mins ?? pageData.feed?.poll_interval_mins ?? 0,
+      ) > 0
+        ? Number(feed.poll_interval_mins ?? pageData.feed?.poll_interval_mins)
+        : null),
+  );
+  const diagnosticQuietMultiplier = $derived(
+    Math.max(1, Number(pageData.feedHealth?.quietBackoffMultiplier ?? 1)),
+  );
+  const diagnosticNextDueAt = $derived(pageData.feedHealth?.nextDueAt ?? null);
+  const hasPollDiagnostics = $derived(
+    Boolean(
+      pageData.feedHealth?.effectivePollIntervalMins !== undefined ||
+      pageData.feedHealth?.lastFetchAt !== undefined ||
+      pageData.feedHealth?.nextDueAt !== undefined ||
+      diagnosticLastCheckAt !== null,
+    ),
+  );
+  const recentFetchLogs = $derived(
+    Array.isArray(pageData.fetchLogs) ? pageData.fetchLogs.slice(0, 15) : null,
+  );
+
+  function formatDiagnosticPastTime(timestamp: number | null): string {
+    if (!timestamp) return 'Never';
+    const refNow = pageData.snapshotAt ?? Date.now();
+    const diffMins = Math.max(0, Math.floor((refNow - timestamp) / 60_000));
+    if (diffMins < 1) return 'Just now';
+    if (diffMins < 60) return `${diffMins}m ago`;
+    if (diffMins < 1440) return `${Math.floor(diffMins / 60)}h ago`;
+    return `${Math.floor(diffMins / 1440)}d ago`;
+  }
+
+  function formatDiagnosticNextDue(
+    nextDueAt: number | null,
+    isEnabled: boolean,
+    isSuspended: boolean,
+  ): string {
+    if (!isEnabled) return 'Paused';
+    if (isSuspended) return 'Suspended';
+    if (nextDueAt == null) return 'Scheduled';
+    const refNow = pageData.snapshotAt ?? Date.now();
+    const deltaMins = Math.ceil((nextDueAt - refNow) / 60_000);
+    if (deltaMins <= 0) return 'Due now';
+    if (deltaMins < 60) return `in ${deltaMins}m`;
+    if (deltaMins < 1440) return `in ${Math.round(deltaMins / 60)}h`;
+    return `in ${Math.round(deltaMins / 1440)}d`;
+  }
+
+  function formatFetchLogStatus(status: string): string {
+    switch (status) {
+      case 'success':
+        return 'Success';
+      case 'error':
+        return 'Error';
+      case 'canceled':
+        return 'Canceled';
+      case 'fetching':
+        return 'Syncing';
+      case 'pending':
+        return 'Pending';
+      default:
+        return status || 'Unknown';
+    }
+  }
+
+  function fetchLogStatusStyle(status: string): string {
+    if (status === 'success') {
+      return 'background: color-mix(in oklch, var(--color-success-500) 14%, transparent); color: var(--color-success-300);';
+    }
+    if (status === 'error') {
+      return 'background: color-mix(in oklch, var(--color-error-500) 14%, transparent); color: var(--color-error-300);';
+    }
+    if (status === 'fetching' || status === 'pending') {
+      return 'background: color-mix(in oklch, var(--color-primary-500) 14%, transparent); color: var(--color-primary-300);';
+    }
+    return 'background: color-mix(in oklch, var(--color-surface-300) 14%, transparent); color: var(--color-surface-300);';
+  }
+
+  function formatFetchLogTimestamp(log: FeedFetchLogItem): string {
+    const ts = log.completedAt ?? log.startedAt ?? log.createdAt;
+    if (!ts) return 'Unknown time';
+    try {
+      return new Date(ts).toLocaleString(undefined, {
+        month: 'short',
+        day: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+    } catch {
+      return new Date(ts).toISOString();
+    }
+  }
 
   async function handleRetryCrawls() {
     if (retryingCrawls) return;
@@ -437,7 +726,52 @@
     ),
   );
 
-  const currentSort = $derived<ArticleSort>(pageData.sort || 'ranked');
+  const defaultArticleSort = $derived<ArticleSort>(
+    pageStore.data?.globalSettings?.defaultArticleSort === 'newest' ||
+      pageStore.data?.globalSettings?.defaultArticleSort === 'oldest'
+      ? pageStore.data.globalSettings.defaultArticleSort
+      : 'ranked',
+  );
+  const serverDefaultFeedFilter = $derived<'all' | 'unread'>(
+    pageStore.data?.globalSettings?.defaultFeedFilter === 'unread'
+      ? 'unread'
+      : 'all',
+  );
+  let savedDefaultFeedFilterOverride = $state<'all' | 'unread' | null>(null);
+
+  $effect(() => {
+    void serverDefaultFeedFilter;
+    savedDefaultFeedFilterOverride = null;
+  });
+
+  $effect(() => {
+    if (typeof window === 'undefined') return;
+    const handleStreamDefaultsSaved = (event: Event) => {
+      const detail = (
+        event as CustomEvent<{ feedFilter?: unknown } | undefined>
+      ).detail;
+      if (detail?.feedFilter === 'all' || detail?.feedFilter === 'unread') {
+        savedDefaultFeedFilterOverride = detail.feedFilter;
+      }
+    };
+    window.addEventListener(
+      'feed-me-maybe:stream-defaults-saved',
+      handleStreamDefaultsSaved,
+    );
+    return () => {
+      window.removeEventListener(
+        'feed-me-maybe:stream-defaults-saved',
+        handleStreamDefaultsSaved,
+      );
+    };
+  });
+
+  const effectiveDefaultFeedFilter = $derived<'all' | 'unread'>(
+    savedDefaultFeedFilterOverride ?? serverDefaultFeedFilter,
+  );
+  const currentSort = $derived<ArticleSort>(
+    pageData.sort || defaultArticleSort,
+  );
   const currentUnreadOnly = $derived(Boolean(pageData.unreadOnly));
   const loadMoreSearchParams = $derived.by(() => {
     const params: Record<string, string> = {};
@@ -451,9 +785,20 @@
   });
 
   function setUnreadFilter(nextUnreadOnly: boolean) {
-    const next = new URL(window.location.href);
+    const baseHref =
+      typeof window !== 'undefined' && window.location?.href
+        ? window.location.href
+        : pageStore.url.href;
+    const next = new URL(baseHref);
+    const defaultIsUnread = effectiveDefaultFeedFilter === 'unread';
     if (nextUnreadOnly) {
-      next.searchParams.set('unread', '1');
+      if (defaultIsUnread) {
+        next.searchParams.delete('unread');
+      } else {
+        next.searchParams.set('unread', '1');
+      }
+    } else if (defaultIsUnread) {
+      next.searchParams.set('unread', '0');
     } else {
       next.searchParams.delete('unread');
     }
@@ -472,7 +817,7 @@
       next.searchParams.set('showHidden', '1');
     }
     next.searchParams.delete('page');
-    goto(`${next.pathname}${next.search}`, {
+    void goto(`${next.pathname}${next.search}`, {
       replace: true,
       reset: false,
     });
@@ -532,84 +877,22 @@
     const unreadOnly = currentUnreadOnly;
     const sort = currentSort;
     const scope = offlineScope;
-    const hiddenLimit = pageData.hiddenContentLimit ?? 30;
     const shellFeed = shellFeedState
       ?.getFeeds()
       .find((item) => item.id === targetFeedId);
-    const knownPaused =
-      shellFeed?.enabled === false ||
-      shellFeed?.enabled === 0 ||
-      pageData.feed.enabled === false ||
-      pageData.feed.enabled === 0;
     let cancelled = false;
 
-    const loadCachedFeedArticles = async () => {
-      if (showHidden) {
-        const allFeedCached = await getCachedArticles(scope, {
-          feedId: targetFeedId,
-          unreadOnly,
-          sort,
-          limit: 150,
-        });
-        return {
-          raw: allFeedCached,
-          filtered: allFeedCached
-            .filter(
-              (item) =>
-                Boolean(item.hidden) &&
-                !item.thumbs_down &&
-                !item.rejected &&
-                (item.cleared_at == null || Boolean(item.saved)) &&
-                !item.hide_on_open &&
-                item.hide_reason !== 'hide_on_open' &&
-                item.hide_reason !== 'manual_hide' &&
-                item.hide_reason !== 'rejected',
-            )
-            .slice(0, hiddenLimit),
-        };
-      }
-
-      if (!knownPaused) {
-        const visible = await getCachedArticles(scope, {
-          visibleOnly: true,
-          feedId: targetFeedId,
-          unreadOnly,
-          sort,
-          limit: 150,
-        });
-        if (visible.length > 0) {
-          return { raw: visible, filtered: visible };
-        }
-      }
-
-      const allFeedCached = await getCachedArticles(scope, {
-        feedId: targetFeedId,
-        unreadOnly,
-        sort,
-        limit: 150,
-      });
-      const hasPausedFeedItems =
-        knownPaused ||
-        allFeedCached.some(
-          (item) => item.feed_enabled === false || item.feed_enabled === 0,
-        );
-      if (!hasPausedFeedItems) {
-        return { raw: allFeedCached, filtered: [] };
-      }
-      return {
-        raw: allFeedCached,
-        filtered: allFeedCached.filter(
-          (item) =>
-            !item.hidden &&
-            !item.thumbs_down &&
-            !item.rejected &&
-            (item.cleared_at == null || Boolean(item.saved)),
-        ),
-      };
-    };
-
-    void loadCachedFeedArticles()
-      .then(({ raw, filtered }) => {
+    void getCachedArticles(scope, {
+      visibleOnly: true,
+      ...(showHidden ? { showHidden: true } : {}),
+      feedId: targetFeedId,
+      unreadOnly,
+      sort,
+      limit: 150,
+    })
+      .then((cached) => {
+        const raw = cached;
+        const filtered = cached;
         if (cancelled || loadedArticles.length > 0) return;
         articles = filtered.map((item) => ({
           ...item,
@@ -664,6 +947,24 @@
           url: offlineFallbackFeed.url ?? rawIncomingFeed.url,
           category: offlineFallbackFeed.category ?? rawIncomingFeed.category,
           enabled: offlineFallbackFeed.enabled ?? rawIncomingFeed.enabled,
+          poll_suspended_reason:
+            offlineFallbackFeed.poll_suspended_reason ??
+            rawIncomingFeed.poll_suspended_reason,
+          last_http_status:
+            offlineFallbackFeed.last_http_status ??
+            rawIncomingFeed.last_http_status,
+          redirected_from_url:
+            offlineFallbackFeed.redirected_from_url ??
+            rawIncomingFeed.redirected_from_url,
+          error_count:
+            offlineFallbackFeed.error_count ?? rawIncomingFeed.error_count,
+          last_fetch_status:
+            offlineFallbackFeed.last_fetch_status ??
+            rawIncomingFeed.last_fetch_status,
+          last_error:
+            offlineFallbackFeed.last_error ?? rawIncomingFeed.last_error,
+          saved_count:
+            offlineFallbackFeed.saved_count ?? rawIncomingFeed.saved_count,
         }
       : rawIncomingFeed;
     const previousFeedId = lastSyncedFeedId;
@@ -689,37 +990,84 @@
       pendingCredentialRedirectConfirm = false;
     }
     feed = incomingFeed;
-    const selectingNow = untrack(() => urlCandidates.length > 1);
-    if (!selectingNow || feedSwitched) {
-      title = String(incomingFeed.title ?? '');
-      feedUrl = incomingFeed.url ?? '';
-      category = String(incomingFeed.category ?? '');
-      enabled = !!incomingFeed.enabled;
-      openMode = incomingFeed.open_mode ?? '';
-      pollInterval =
-        incomingFeed.poll_interval_mins == null
-          ? ''
-          : String(incomingFeed.poll_interval_mins);
-      useProxy = Boolean(incomingFeed.use_proxy);
-      fetchFullText = Boolean(incomingFeed.fetch_full_text);
-      cssSelector = String(incomingFeed.css_selector ?? '');
-      authUsername = String(incomingFeed.auth_username ?? '');
-      userAgent = String(incomingFeed.user_agent ?? '');
+    const nextBaseline = createSettingsBaseline(incomingFeed);
+    if (feedSwitched) {
+      baseline = nextBaseline;
+      title = nextBaseline.title;
+      feedUrl = nextBaseline.feedUrl;
+      category = nextBaseline.category;
+      enabled = nextBaseline.enabled;
+      openMode = nextBaseline.openMode;
+      pollInterval = nextBaseline.pollInterval;
+      useProxy = nextBaseline.useProxy;
+      fetchFullText = nextBaseline.fetchFullText;
+      cssSelector = nextBaseline.cssSelector;
+      removeSelector = nextBaseline.removeSelector;
+      authUsername = nextBaseline.authUsername;
+      userAgent = nextBaseline.userAgent;
       authPassword = '';
       clearAuthPassword = false;
       cookieHeader = '';
       clearCookieHeader = false;
-      removeSelector = String(incomingFeed.remove_selector ?? '');
+      showPreviewDrawer = false;
+      previewResult = null;
+      previewError = '';
+      showSettings = pageStore.url?.searchParams?.get('settings') === '1';
+    } else {
+      untrack(() => {
+        if (!titleDirty) title = nextBaseline.title;
+        if (!feedUrlDirty && urlCandidates.length <= 1) {
+          feedUrl = nextBaseline.feedUrl;
+        }
+        if (!categoryDirty) category = nextBaseline.category;
+        if (!enabledDirty) enabled = nextBaseline.enabled;
+        if (!openModeDirty) openMode = nextBaseline.openMode;
+        if (!pollIntervalDirty) pollInterval = nextBaseline.pollInterval;
+        if (!useProxyDirty) useProxy = nextBaseline.useProxy;
+        if (!fetchFullTextDirty) fetchFullText = nextBaseline.fetchFullText;
+        if (!cssSelectorDirty) cssSelector = nextBaseline.cssSelector;
+        if (!removeSelectorDirty) removeSelector = nextBaseline.removeSelector;
+        if (!authUsernameDirty) authUsername = nextBaseline.authUsername;
+        if (!userAgentDirty) userAgent = nextBaseline.userAgent;
+        if (
+          clearAuthPassword &&
+          !incomingFeed.has_auth_password &&
+          !incomingFeed.auth_password_unreadable
+        ) {
+          clearAuthPassword = false;
+        }
+        if (
+          clearCookieHeader &&
+          !incomingFeed.has_cookie_header &&
+          !incomingFeed.cookie_header_unreadable
+        ) {
+          clearCookieHeader = false;
+        }
+        baseline = nextBaseline;
+      });
+    }
+  });
+
+  $effect(() => {
+    const currentSearch = pageStore.url?.search ?? '';
+    if (currentSearch === lastSettingsQuerySearch) return;
+    lastSettingsQuerySearch = currentSearch;
+    if (pageStore.url?.searchParams?.get('settings') === '1') {
+      showSettings = true;
     }
   });
 
   $effect(() => {
     if (
-      articles.length > 0 &&
+      previewSampleArticles.length > 0 &&
       (!selectedPreviewArticleId ||
-        !articles.some((item) => item.id === selectedPreviewArticleId))
+        !previewSampleArticles.some(
+          (item) => item.id === selectedPreviewArticleId,
+        ))
     ) {
-      selectedPreviewArticleId = articles[0].id;
+      selectedPreviewArticleId = previewSampleArticles[0].id;
+    } else if (previewSampleArticles.length === 0 && selectedPreviewArticleId) {
+      selectedPreviewArticleId = '';
     }
   });
 
@@ -742,18 +1090,15 @@
       }
       shouldRestoreRefreshFocus = focusGuard.shouldRestore();
       syncStatusAnnouncement = getFeedSyncAnnouncement(result);
-      if (
-        result === 'completed' ||
-        result === 'failed' ||
-        result === 'skipped' ||
-        result === 'canceled'
-      ) {
+      if (result === 'completed') {
         try {
-          if (result === 'completed' && pageData.page > 1) {
+          if (pageData.page > 1) {
             const targetHref = buildFeedFirstPageHref(pageData.feedId, {
               unreadOnly: pageData.unreadOnly,
               sort: pageData.sort,
               showHiddenContent: pageData.showHiddenContent,
+              defaultSort: defaultArticleSort,
+              defaultFeedFilter: effectiveDefaultFeedFilter,
               currentSearch:
                 pageStore.url?.search ||
                 (typeof window !== 'undefined' ? window.location.search : ''),
@@ -787,25 +1132,28 @@
     submittedDiscoveryUrl = '';
     candidateFallbackAuth = null;
     feed = savedFeed;
-    title = String(savedFeed.title || '');
-    feedUrl = savedFeed.url || '';
-    category = normalizeCategory(savedFeed.category);
-    enabled = Boolean(savedFeed.enabled);
-    openMode = savedFeed.open_mode ?? '';
-    pollInterval =
-      savedFeed.poll_interval_mins == null
-        ? ''
-        : String(savedFeed.poll_interval_mins);
-    useProxy = Boolean(savedFeed.use_proxy);
-    fetchFullText = Boolean(savedFeed.fetch_full_text);
-    cssSelector = String(savedFeed.css_selector ?? '');
-    authUsername = String(savedFeed.auth_username ?? '');
-    userAgent = String(savedFeed.user_agent ?? '');
+    const normalizedSavedFeed: FeedData = {
+      ...savedFeed,
+      category: normalizeCategory(savedFeed.category),
+    };
+    const nextBaseline = createSettingsBaseline(normalizedSavedFeed);
+    baseline = nextBaseline;
+    title = nextBaseline.title;
+    feedUrl = nextBaseline.feedUrl;
+    category = nextBaseline.category;
+    enabled = nextBaseline.enabled;
+    openMode = nextBaseline.openMode;
+    pollInterval = nextBaseline.pollInterval;
+    useProxy = nextBaseline.useProxy;
+    fetchFullText = nextBaseline.fetchFullText;
+    cssSelector = nextBaseline.cssSelector;
+    authUsername = nextBaseline.authUsername;
+    userAgent = nextBaseline.userAgent;
     authPassword = '';
     clearAuthPassword = false;
     cookieHeader = '';
     clearCookieHeader = false;
-    removeSelector = String(savedFeed.remove_selector ?? '');
+    removeSelector = nextBaseline.removeSelector;
     if (
       savedFeed.poll_suspended_reason !== 'auth_redirect' &&
       savedFeed.poll_suspended_reason !== 'duplicate_redirect'
@@ -813,6 +1161,22 @@
       bannerError = '';
       pendingCredentialRedirectConfirm = false;
     }
+  }
+
+  async function openSettingsUrlFromBanner(prefillUrl?: string | null) {
+    if (bannerBusy || saving) return;
+    bannerError = '';
+    saveError = '';
+    saveErrorField = null;
+    showSettings = true;
+    if (prefillUrl && prefillUrl.trim().length > 0) {
+      urlCandidates = [];
+      selectedCandidateUrl = '';
+      submittedDiscoveryUrl = '';
+      feedUrl = prefillUrl.trim();
+    }
+    await tick();
+    feedUrlInputEl?.focus();
   }
 
   async function authorizeRedirectFromBanner() {
@@ -835,9 +1199,16 @@
         feed?: FeedData;
         queuedCrawls?: number;
       } | null;
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        throw new Error('Session expired — sign in to manage feeds.');
+      }
       if (!res.ok || !data?.feed) {
         throw new Error(data?.error || 'Failed to authorize redirect');
       }
+      clearSessionExpired();
+      sessionExpired = false;
       if (!unmounted) {
         applySavedFeedState(data.feed);
       }
@@ -963,9 +1334,16 @@
         error?: string;
         feed?: FeedData;
       } | null;
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        throw new Error('Session expired — sign in to manage feeds.');
+      }
       if (!res.ok || !data?.feed) {
         throw new Error(data?.error || 'Failed to pause feed');
       }
+      clearSessionExpired();
+      sessionExpired = false;
       cancelActiveClientSync();
       syncStatusAnnouncement = 'Feed is paused. Enable it to sync.';
       if (!unmounted) {
@@ -1186,6 +1564,11 @@
         body: JSON.stringify(payload),
         timeoutMs: null,
       });
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        throw new Error('Session expired — sign in to manage feeds.');
+      }
       if (!res.ok) {
         const result = (await res.json().catch(() => null)) as {
           error?: string;
@@ -1195,6 +1578,8 @@
         saveErrorField = inferSaveErrorField(result?.field, message);
         throw new Error(message);
       }
+      clearSessionExpired();
+      sessionExpired = false;
 
       const data = await res.json();
       if (Array.isArray(data?.candidates) && data.candidates.length > 1) {
@@ -1217,6 +1602,12 @@
             : null;
         selectedCandidateUrl = firstUnsubscribed?.url ?? '';
         saving = false;
+        if (!showSettings) {
+          showSettings = true;
+        }
+        if (showPreviewDrawer) {
+          closePreviewDrawer({ restoreFocus: false });
+        }
         await tick();
         if (firstUnsubscribed) {
           const focusTarget =
@@ -1339,14 +1730,30 @@
         feed?: FeedData;
         queuedCrawls?: number;
       } | null;
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        throw new Error('Session expired — sign in to manage feeds.');
+      }
       if (!res.ok) {
         throw new Error(data?.error || 'Failed to reload unread articles');
       }
+      clearSessionExpired();
+      sessionExpired = false;
       if (data?.feed) {
+        const nextFetchFullText = Boolean(data.feed.fetch_full_text);
+        const nextCssSelector = String(data.feed.css_selector ?? '');
+        const nextRemoveSelector = String(data.feed.remove_selector ?? '');
         feed = data.feed;
-        fetchFullText = Boolean(data.feed.fetch_full_text);
-        cssSelector = String(data.feed.css_selector ?? '');
-        removeSelector = String(data.feed.remove_selector ?? '');
+        fetchFullText = nextFetchFullText;
+        cssSelector = nextCssSelector;
+        removeSelector = nextRemoveSelector;
+        baseline = {
+          ...baseline,
+          fetchFullText: nextFetchFullText,
+          cssSelector: nextCssSelector,
+          removeSelector: nextRemoveSelector,
+        };
       }
       const queued = Number(data?.queuedCrawls || 0);
       addToast(
@@ -1376,11 +1783,101 @@
     }
   }
 
+  async function saveSelectorRules() {
+    if (saving || savingSelectorRules || previewLoading) return;
+    savingSelectorRules = true;
+    previewError = '';
+    if (
+      saveErrorField === 'css_selector' ||
+      saveErrorField === 'remove_selector'
+    ) {
+      saveError = '';
+      saveErrorField = null;
+    }
+    try {
+      const res = await fetchWithCsrf(`/api/feeds/${pageData.feedId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          css_selector: cssSelector.trim(),
+          remove_selector: removeSelector.trim(),
+        }),
+      });
+      const data = (await res.json().catch(() => null)) as {
+        error?: string;
+        field?: string;
+        feed?: FeedData;
+        queuedCrawls?: number;
+      } | null;
+      if (!res.ok || !data?.feed) {
+        const message = data?.error || 'Failed to save selector rules';
+        saveErrorField = inferSaveErrorField(data?.field, message);
+        saveError = message;
+        return;
+      }
+      const nextCssSelector = String(data.feed.css_selector ?? '');
+      const nextRemoveSelector = String(data.feed.remove_selector ?? '');
+      if (!unmounted) {
+        feed = data.feed;
+        cssSelector = nextCssSelector;
+        removeSelector = nextRemoveSelector;
+        baseline = {
+          ...baseline,
+          cssSelector: nextCssSelector,
+          removeSelector: nextRemoveSelector,
+        };
+      }
+      const queued = Number(data.queuedCrawls || 0);
+      if (queued > 0) {
+        addToast(
+          `Queued full-text extraction for ${queued} unread ${queued === 1 ? 'article' : 'articles'}`,
+          'info',
+        );
+      } else {
+        addToast('Selector rules saved', 'success');
+      }
+      try {
+        await refreshAll();
+      } catch {
+        addToast(
+          'Selector rules saved, but failed to refresh the view.',
+          'warning',
+        );
+      }
+      if (!unmounted) {
+        closePreviewDrawer();
+      }
+    } catch (error) {
+      if (!unmounted) {
+        previewError =
+          error instanceof Error
+            ? error.message
+            : 'Failed to save selector rules';
+      }
+    } finally {
+      if (!unmounted) {
+        savingSelectorRules = false;
+      }
+    }
+  }
+
   async function runSelectorPreview() {
     if (previewLoading) return;
+    const previousActive =
+      typeof document !== 'undefined'
+        ? (document.activeElement as HTMLElement | null)
+        : null;
+    const focusGuard = createFocusGuard(
+      previousActive && previewDrawerEl?.contains(previousActive)
+        ? previousActive
+        : null,
+    );
     previewLoading = true;
     previewError = '';
     try {
+      const draftFeedUrl = isSelectingCandidate
+        ? selectedCandidateUrl.trim()
+        : feedUrl.trim();
       const res = await fetchWithCsrf(
         `/api/feeds/${pageData.feedId}/preview-selector`,
         {
@@ -1393,17 +1890,34 @@
             css_selector: cssSelector.trim(),
             remove_selector: removeSelector.trim(),
             use_proxy: useProxy,
+            ...(draftFeedUrl ? { feed_url: draftFeedUrl } : {}),
+            auth_username: authUsername.trim(),
+            user_agent: userAgent.trim(),
+            ...(authPassword.length > 0 ? { auth_password: authPassword } : {}),
+            ...(clearAuthPassword ? { clear_auth_password: true } : {}),
+            ...(cookieHeader.trim().length > 0
+              ? { cookie_header: cookieHeader.trim() }
+              : {}),
+            ...(clearCookieHeader ? { clear_cookie_header: true } : {}),
           }),
         },
       );
       const data = (await res.json().catch(() => null)) as
         (SelectorPreviewResponse & { error?: string }) | null;
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        previewResult = null;
+        throw new Error('Session expired — sign in to preview selectors.');
+      }
       if (!res.ok || !data?.content) {
         previewResult = null;
         throw new Error(
           data?.error || 'Could not preview selectors for this article.',
         );
       }
+      clearSessionExpired();
+      sessionExpired = false;
       previewResult = data;
     } catch (error) {
       previewError =
@@ -1412,19 +1926,45 @@
           : 'Could not preview selectors for this article.';
     } finally {
       previewLoading = false;
+      if (!unmounted && showPreviewDrawer && focusGuard.shouldRestore()) {
+        await tick();
+        if (
+          !unmounted &&
+          showPreviewDrawer &&
+          (!previewDrawerEl ||
+            typeof document === 'undefined' ||
+            !previewDrawerEl.contains(document.activeElement))
+        ) {
+          focusGuard.restore([
+            () =>
+              previousActive &&
+              previousActive !== previewDrawerEl &&
+              previewDrawerEl?.contains(previousActive)
+                ? previousActive
+                : null,
+            () => previewTestButtonEl,
+            () => previewModeToggleEl,
+            () => previewDrawerEl,
+          ]);
+        }
+      }
     }
   }
 
   function openPreviewDrawer() {
+    if (!hasPreviewSamples) return;
     previewPreviouslyFocused =
       (typeof document !== 'undefined'
         ? (document.activeElement as HTMLElement | null)
         : null) ?? previewTriggerEl;
+    previewRestoreFocusOnClose = true;
     showPreviewDrawer = true;
     void runSelectorPreview();
   }
 
-  function closePreviewDrawer() {
+  function closePreviewDrawer(options: { restoreFocus?: boolean } = {}) {
+    if (!showPreviewDrawer) return;
+    previewRestoreFocusOnClose = options.restoreFocus ?? true;
     showPreviewDrawer = false;
   }
 
@@ -1436,9 +1976,10 @@
       container: () => previewDrawerEl,
       initialFocus: 'first',
       initialFocusTiming: 'tick',
+      restoreFocus: () => previewRestoreFocusOnClose,
       previouslyFocused: opener,
       fallbackFocus: () => previewTriggerEl,
-      onEscape: closePreviewDrawer,
+      onEscape: () => closePreviewDrawer(),
     });
   });
 
@@ -1483,7 +2024,14 @@
       const res = await fetchWithCsrf(`/api/feeds/${pageData.feedId}`, {
         method: 'DELETE',
       });
-      if (res.ok) {
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        deleteFailed = true;
+        addToast('Session expired — sign in to manage feeds.', 'error');
+      } else if (res.ok) {
+        clearSessionExpired();
+        sessionExpired = false;
         cancelActiveClientSync();
         deleteMutationId = emitFeedStateMutation({
           type: 'delete_feeds',
@@ -1543,7 +2091,13 @@
       const res = await fetchWithCsrf(`/api/feeds/${pageData.feedId}/clear`, {
         method: 'POST',
       });
-      if (res.ok) {
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        addToast('Session expired — sign in to manage feeds.', 'error');
+      } else if (res.ok) {
+        clearSessionExpired();
+        sessionExpired = false;
         const result = (await res.json().catch(() => ({}))) as {
           cleared?: unknown;
           preservedSaved?: unknown;
@@ -1587,13 +2141,80 @@
   <title>{feed.title || 'Feed'} · Feed Me Maybe</title>
 </svelte:head>
 
+{#snippet dirtyBadge(isDirty: boolean)}
+  {#if isDirty}
+    <span
+      data-dirty-badge
+      class="ml-1.5 inline-flex items-center rounded-sm px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-amber-300"
+      style="background: color-mix(in oklch, var(--color-warning-500) 16%, transparent);"
+    >
+      Modified
+    </span>
+  {/if}
+{/snippet}
+
 <PullToRefresh
   onSync={handleSync}
   {syncing}
   disabled={!feed.enabled}
   statusMessage={syncStatusAnnouncement}
 >
-  <StreamHeader title={feed.title || 'Untitled Feed'}>
+  <StreamHeader
+    title={feed.title || 'Untitled Feed'}
+    showQuickJump={Boolean(pageData.showHiddenContent)}
+  >
+    {#snippet subtitle()}
+      {#if plainFeedDescription || validatedSiteUrl || hasPollDiagnostics}
+        <div class="mt-1.5 space-y-1.5">
+          {#if plainFeedDescription}
+            <p class="max-w-3xl text-sm leading-relaxed text-surface-200">
+              {plainFeedDescription}
+            </p>
+          {/if}
+          {#if validatedSiteUrl || hasPollDiagnostics}
+            <div
+              class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-surface-300"
+            >
+              {#if validatedSiteUrl}
+                <a
+                  href={validatedSiteUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="inline-flex items-center gap-1 font-medium text-primary-300 underline decoration-primary-400/40 underline-offset-2 hover:text-primary-200"
+                >
+                  <span>{siteDisplayLabel}</span>
+                  <span aria-hidden="true">↗</span>
+                </a>
+              {/if}
+              {#if hasPollDiagnostics}
+                <span>
+                  Last check: {formatDiagnosticPastTime(diagnosticLastCheckAt)}
+                </span>
+                {#if diagnosticIntervalMins !== null}
+                  <span>
+                    {diagnosticQuietMultiplier > 1
+                      ? `Poll: every ${diagnosticIntervalMins}m (${diagnosticQuietMultiplier}x quiet backoff)`
+                      : `Poll: every ${diagnosticIntervalMins}m`}
+                  </span>
+                {/if}
+                <span>
+                  Next check: {formatDiagnosticNextDue(
+                    diagnosticNextDueAt,
+                    Boolean(feed.enabled ?? pageData.feed?.enabled ?? true),
+                    Boolean(
+                      (
+                        feed.poll_suspended_reason ??
+                        pageData.feed?.poll_suspended_reason
+                      )?.trim(),
+                    ),
+                  )}
+                </span>
+              {/if}
+            </div>
+          {/if}
+        </div>
+      {/if}
+    {/snippet}
     {#snippet badges()}
       {#if feed.source_type === 'reddit'}
         {@const meta = parseRedditMeta(feed.source_metadata)}
@@ -1626,7 +2247,7 @@
         {/if}
       {/if}
 
-      {#if !feed.enabled || feed.poll_suspended_reason || feed.redirected_from_url || feed.use_proxy || feed.fetch_full_text || feed.auth_username || feed.has_auth_password || feed.auth_password_unreadable || feed.has_cookie_header || feed.cookie_header_unreadable || feed.user_agent || pageData.showHiddenContent}
+      {#if !feed.enabled || feed.poll_suspended_reason || pageData.feedHealth?.status === 'dormant' || feed.redirected_from_url || feed.use_proxy || feed.fetch_full_text || feed.auth_username || feed.has_auth_password || feed.auth_password_unreadable || feed.has_cookie_header || feed.cookie_header_unreadable || feed.user_agent || pageData.showHiddenContent}
         <div class="mt-3 flex flex-wrap items-center gap-2">
           {#if !feed.enabled}
             <span
@@ -1662,6 +2283,13 @@
               style="background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--color-warning-300); border-radius: 2px;"
             >
               Auto-paused
+            </span>
+          {:else if pageData.feedHealth?.status === 'dormant'}
+            <span
+              class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
+              style="background: color-mix(in oklch, var(--color-warning-500) 14%, transparent); color: var(--color-warning-300); border-radius: 2px;"
+            >
+              Dormant
             </span>
           {/if}
           {#if feed.redirected_from_url}
@@ -1737,7 +2365,7 @@
           {/if}
         </div>
       {/if}
-      {#if !showRedirectBanner && (feed.error_count > 0 || feed.last_fetch_status === 'error')}
+      {#if !showRedirectBanner && !showSuspensionBanner && (feed.error_count > 0 || feed.last_fetch_status === 'error')}
         {@const displayErrorCount = Math.max(1, Number(feed.error_count || 0))}
         <p class="mt-3 break-words text-sm text-error-300">
           {displayErrorCount} failed {displayErrorCount === 1
@@ -1786,7 +2414,11 @@
       {/if}
       <SpinnerButton
         bind:buttonEl={refreshButtonEl}
-        baseClass="btn preset-filled-surface-200-800 inline-flex h-10 items-center justify-center gap-2 px-3"
+        baseClass="btn preset-filled-surface-200-800 inline-flex h-10 items-center justify-center gap-2 px-3 {Boolean(
+          feed.enabled,
+        ) && Boolean(feed.poll_suspended_reason)
+          ? 'opacity-70'
+          : ''}"
         busy={syncing}
         disabled={!feed.enabled}
         label="Refresh feed"
@@ -1794,7 +2426,9 @@
         onclick={handleSync}
         title={!feed.enabled
           ? 'Feed is paused. Enable it in Settings to refresh.'
-          : undefined}
+          : feed.poll_suspended_reason
+            ? 'Automatic polling is suspended. Review the recovery banner or refresh manually.'
+            : undefined}
       />
       <ToggleButton
         class="btn flex h-10 w-10 items-center justify-center p-0 lg:w-auto lg:gap-2 lg:px-3.5"
@@ -1882,6 +2516,82 @@
     {/snippet}
   </StreamHeader>
 
+  {#if sessionExpired}
+    <div
+      data-feed-signin-notice
+      role="alert"
+      class="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-warning-400/35 bg-warning-500/10 px-4 py-3 text-sm text-warning-100"
+    >
+      <span>Session expired — sign in to manage this feed.</span>
+      <a href={signInHref} class="btn btn-sm preset-filled-primary-500">
+        Sign in
+      </a>
+    </div>
+  {/if}
+
+  {#if recentFetchLogs !== null}
+    <details
+      data-sync-history
+      class="glass-card mb-6 px-4 py-3 text-xs text-surface-200"
+    >
+      <summary
+        class="flex cursor-pointer items-center justify-between gap-3 font-medium text-surface-100 select-none"
+      >
+        <span class="flex flex-wrap items-center gap-2">
+          <span>Sync history</span>
+          <span class="text-surface-400">
+            ({recentFetchLogs.length}
+            {recentFetchLogs.length === 1 ? 'recent poll' : 'recent polls'})
+          </span>
+        </span>
+        <span class="text-[11px] text-surface-400">Toggle logs</span>
+      </summary>
+      {#if recentFetchLogs.length === 0}
+        <p class="mt-3 text-surface-400">No sync attempts recorded yet.</p>
+      {:else}
+        <ul class="mt-3 divide-y divide-white/10">
+          {#each recentFetchLogs as log (log.id)}
+            {@const logTimestamp =
+              log.completedAt ?? log.startedAt ?? log.createdAt}
+            <li class="py-2.5 first:pt-1 last:pb-0.5">
+              <div
+                class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1"
+              >
+                <div class="flex flex-wrap items-center gap-2">
+                  <span
+                    class="inline-flex items-center px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider"
+                    style="{fetchLogStatusStyle(
+                      log.status,
+                    )} border-radius: 2px;"
+                  >
+                    {formatFetchLogStatus(log.status)}
+                  </span>
+                  <time
+                    datetime={new Date(logTimestamp).toISOString()}
+                    class="text-surface-200"
+                  >
+                    {formatFetchLogTimestamp(log)}
+                  </time>
+                  <span class="text-surface-400">
+                    ({formatDiagnosticPastTime(logTimestamp)})
+                  </span>
+                </div>
+                <span class="text-surface-300">
+                  {log.articlesFound} found · {log.articlesNew} new
+                </span>
+              </div>
+              {#if log.errorMessage}
+                <p class="mt-1 break-words text-error-300">
+                  {log.errorMessage}
+                </p>
+              {/if}
+            </li>
+          {/each}
+        </ul>
+      {/if}
+    </details>
+  {/if}
+
   {#if showRedirectBanner}
     <section
       aria-labelledby="feed-redirect-banner-heading"
@@ -1947,9 +2657,15 @@
               to
               <span class="font-mono text-amber-200">
                 {redirectBannerTargetUrl || redirectToDisplay}
-              </span>, which already exists in your subscriptions. Remove the
-              duplicate feed before authorizing migration, or edit metadata and
-              settings safely without migrating.
+              </span>, which already exists in your{#if pageData.collidingFeed}
+                subscriptions (<a
+                  class="font-semibold text-amber-200 underline underline-offset-2 hover:text-amber-100"
+                  href="/feeds/{pageData.collidingFeed.id}"
+                >
+                  {pageData.collidingFeed.title}
+                </a>).{:else}
+                subscriptions.{/if} Remove the duplicate feed before authorizing migration,
+              or edit metadata and settings safely without migrating.
             </p>
           {/if}
 
@@ -1961,6 +2677,14 @@
         </div>
 
         <div class="flex shrink-0 flex-wrap items-center gap-2">
+          {#if pageData.collidingFeed && feed.poll_suspended_reason === 'duplicate_redirect'}
+            <a
+              class="rounded-lg border border-amber-500/30 bg-amber-950/60 px-3.5 py-2 text-xs font-medium text-amber-200 no-underline transition-colors hover:bg-amber-900/60"
+              href="/feeds/{pageData.collidingFeed.id}"
+            >
+              Open duplicate feed
+            </a>
+          {/if}
           <button
             bind:this={authorizeRedirectBtnEl}
             type="button"
@@ -1995,6 +2719,180 @@
             bind:this={pauseRedirectBtnEl}
             type="button"
             class="rounded-lg px-3 py-2 text-xs font-medium text-amber-300/80 transition-colors hover:bg-amber-950/40 hover:text-amber-200 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
+            aria-disabled={bannerBusy || saving}
+            aria-busy={bannerAction === 'pause' || undefined}
+            onclick={(event) => {
+              if (guardAriaDisabledClick(event, bannerBusy || saving)) return;
+              void pauseFeedFromBanner();
+            }}
+            onkeydown={(event) =>
+              guardAriaDisabledKeydown(event, bannerBusy || saving)}
+          >
+            {bannerAction === 'pause' ? 'Pausing…' : 'Pause feed'}
+          </button>
+        </div>
+      </div>
+    </section>
+  {/if}
+
+  {#if showSuspensionBanner}
+    {@const isGone410 = feed.poll_suspended_reason === 'gone_410'}
+    {@const isCredentialsUnreadable =
+      feed.poll_suspended_reason === 'credentials_unreadable' ||
+      Boolean(feed.auth_password_unreadable) ||
+      Boolean(feed.cookie_header_unreadable)}
+    <section
+      aria-labelledby="feed-suspension-banner-heading"
+      class="mb-6 rounded-xl border px-5 py-4 shadow-sm {isGone410
+        ? 'border-rose-500/30 bg-rose-950/25'
+        : 'border-amber-500/30 bg-amber-950/25'}"
+    >
+      <div
+        class="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between"
+      >
+        <div class="max-w-3xl space-y-1.5">
+          <div class="flex items-center gap-2">
+            <svg
+              class="h-4 w-4 shrink-0 {isGone410
+                ? 'text-rose-400'
+                : 'text-amber-400'}"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              viewBox="0 0 24 24"
+              aria-hidden="true"
+            >
+              <path
+                d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+            <h2
+              id="feed-suspension-banner-heading"
+              class="text-sm font-semibold {isGone410
+                ? 'text-rose-200'
+                : 'text-amber-200'}"
+            >
+              {#if isGone410}
+                Publisher retired this feed URL (HTTP 410 Gone)
+              {:else if isCredentialsUnreadable}
+                Stored credentials cannot be decrypted
+              {:else}
+                Polling auto-paused after repeated errors
+              {/if}
+            </h2>
+          </div>
+
+          {#if isGone410}
+            <p class="text-xs leading-relaxed text-rose-100/85">
+              Automatic polling stopped because the publisher returned HTTP 410
+              Gone{#if redirectBannerTargetUrl}
+                and pointed to
+                <span class="font-mono text-rose-200">
+                  {redirectBannerTargetUrl}
+                </span>{/if}. Update the feed URL in Settings to resume
+              fetching, or pause this feed to keep archived stories read-only.
+            </p>
+          {:else if isCredentialsUnreadable}
+            <p class="text-xs leading-relaxed text-amber-100/85">
+              Outbound feed polls and publisher extractions are paused because
+              saved secrets could not be decrypted with the current
+              <code>APP_SECRET</code>. Replace or clear the affected credentials
+              in Settings, or restore the matching <code>APP_SECRET</code>.
+            </p>
+          {:else}
+            {@const attempts = Math.max(1, Number(feed.error_count || 0))}
+            <p class="text-xs leading-relaxed text-amber-100/85">
+              Automatic background polling paused after {attempts} failed {attempts ===
+              1
+                ? 'attempt'
+                : 'attempts'}{feed.last_error ? ` (${feed.last_error})` : ''}.
+              Retry now if the publisher has recovered, or review the feed URL
+              and request settings.
+            </p>
+          {/if}
+
+          {#if bannerError}
+            <p class="pt-1 text-xs text-error-300" role="alert">
+              {bannerError}
+            </p>
+          {/if}
+        </div>
+
+        <div class="flex shrink-0 flex-wrap items-center gap-2">
+          {#if isGone410}
+            <button
+              type="button"
+              class="rounded-lg bg-rose-500 px-3.5 py-2 text-xs font-semibold text-slate-950 shadow-sm transition-colors hover:bg-rose-400 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
+              aria-disabled={bannerBusy || saving}
+              onclick={(event) => {
+                if (guardAriaDisabledClick(event, bannerBusy || saving)) return;
+                void openSettingsUrlFromBanner(redirectBannerTargetUrl);
+              }}
+              onkeydown={(event) =>
+                guardAriaDisabledKeydown(event, bannerBusy || saving)}
+            >
+              {redirectBannerTargetUrl
+                ? 'Use redirected URL'
+                : 'Update feed URL'}
+            </button>
+          {:else if isCredentialsUnreadable}
+            <button
+              type="button"
+              class="rounded-lg bg-amber-500 px-3.5 py-2 text-xs font-semibold text-slate-950 shadow-sm transition-colors hover:bg-amber-400 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
+              aria-disabled={bannerBusy || saving}
+              onclick={(event) => {
+                if (guardAriaDisabledClick(event, bannerBusy || saving)) return;
+                void openUpdateCredentialsFromBanner();
+              }}
+              onkeydown={(event) =>
+                guardAriaDisabledKeydown(event, bannerBusy || saving)}
+            >
+              Replace credentials
+            </button>
+          {:else}
+            <button
+              type="button"
+              class="rounded-lg bg-amber-500 px-3.5 py-2 text-xs font-semibold text-slate-950 shadow-sm transition-colors hover:bg-amber-400 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
+              aria-disabled={bannerBusy || saving || syncing}
+              aria-busy={syncing || undefined}
+              onclick={(event) => {
+                if (
+                  guardAriaDisabledClick(event, bannerBusy || saving || syncing)
+                ) {
+                  return;
+                }
+                void handleSync();
+              }}
+              onkeydown={(event) =>
+                guardAriaDisabledKeydown(
+                  event,
+                  bannerBusy || saving || syncing,
+                )}
+            >
+              {syncing ? 'Retrying…' : 'Retry now'}
+            </button>
+            <button
+              type="button"
+              class="rounded-lg border border-amber-500/30 bg-amber-950/60 px-3.5 py-2 text-xs font-medium text-amber-200 transition-colors hover:bg-amber-900/60 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
+              aria-disabled={bannerBusy || saving}
+              onclick={(event) => {
+                if (guardAriaDisabledClick(event, bannerBusy || saving)) return;
+                void openSettingsUrlFromBanner();
+              }}
+              onkeydown={(event) =>
+                guardAriaDisabledKeydown(event, bannerBusy || saving)}
+            >
+              Review settings
+            </button>
+          {/if}
+          <button
+            bind:this={pauseRedirectBtnEl}
+            type="button"
+            class="rounded-lg px-3 py-2 text-xs font-medium transition-colors aria-disabled:cursor-not-allowed aria-disabled:opacity-60 {isGone410
+              ? 'text-rose-200/80 hover:bg-rose-950/40 hover:text-rose-100'
+              : 'text-amber-300/80 hover:bg-amber-950/40 hover:text-amber-200'}"
             aria-disabled={bannerBusy || saving}
             aria-busy={bannerAction === 'pause' || undefined}
             onclick={(event) => {
@@ -2078,7 +2976,7 @@
       aria-busy={saving || undefined}
       in:fly={{ y: -10, duration: 200 }}
     >
-      {#if saveError}
+      {#if saveError && !showPreviewDrawer}
         <p
           id="feed-settings-error"
           class="mb-4 text-sm text-error-300"
@@ -2087,9 +2985,18 @@
           {saveError}
         </p>
       {/if}
+      {#if dirtyFieldCount > 0}
+        <p class="mb-4 text-xs font-medium text-amber-300">
+          {dirtyFieldCount} unsaved {dirtyFieldCount === 1
+            ? 'change'
+            : 'changes'} — background refreshes preserve edited fields
+        </p>
+      {/if}
       <div class="grid grid-cols-1 gap-6 md:grid-cols-2">
         <label class="label">
-          <span class="mb-1 block text-sm font-medium">Title</span>
+          <span class="mb-1 block text-sm font-medium">
+            Title{@render dirtyBadge(titleDirty)}
+          </span>
           <input
             class="input glass-input"
             type="text"
@@ -2181,6 +3088,13 @@
                       >
                         {formatBadgeLabel(candidate.format ?? candidate.type)}
                       </span>
+                      {#if candidate.streamLabel}
+                        <span
+                          class="rounded-sm bg-primary-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-primary-200"
+                        >
+                          {candidate.streamLabel}
+                        </span>
+                      {/if}
                       {#if isSubscribed}
                         <span
                           class="rounded-sm bg-warning-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-warning-300"
@@ -2223,34 +3137,47 @@
             {/if}
           </div>
         {:else}
-          <label class="label">
-            <span class="mb-1 block text-sm font-medium">Feed URL</span>
-            <input
-              bind:this={feedUrlInputEl}
-              class="input glass-input"
-              type="text"
-              inputmode="url"
-              autocapitalize="none"
-              spellcheck="false"
-              bind:value={feedUrl}
-              oninput={() => {
-                saveError = '';
-                if (saveErrorField === 'url') {
-                  saveErrorField = null;
-                }
-              }}
-              required
-              readonly={saving}
-              aria-disabled={saving ? 'true' : undefined}
-              aria-invalid={saveErrorField === 'url' ? 'true' : undefined}
-              aria-describedby={saveErrorField === 'url' && saveError
-                ? 'feed-settings-error'
-                : undefined}
-            />
-          </label>
+          <div>
+            <label class="label">
+              <span class="mb-1 block text-sm font-medium">
+                Feed URL{@render dirtyBadge(feedUrlDirty)}
+              </span>
+              <input
+                bind:this={feedUrlInputEl}
+                class="input glass-input"
+                type="text"
+                inputmode="url"
+                autocapitalize="none"
+                spellcheck="false"
+                bind:value={feedUrl}
+                oninput={() => {
+                  saveError = '';
+                  if (saveErrorField === 'url') {
+                    saveErrorField = null;
+                  }
+                }}
+                required
+                readonly={saving}
+                aria-disabled={saving ? 'true' : undefined}
+                aria-invalid={saveErrorField === 'url' ? 'true' : undefined}
+                aria-describedby={saveErrorField === 'url' &&
+                saveError &&
+                !showPreviewDrawer
+                  ? 'feed-settings-error'
+                  : undefined}
+              />
+            </label>
+            <p class="mt-1 text-xs text-surface-300">
+              Supports websites, GitHub, YouTube, Mastodon (<code>
+                @user@domain
+              </code>), or <code>feed://</code> URLs.
+            </p>
+          </div>
         {/if}
         <label class="label">
-          <span class="mb-1 block text-sm font-medium">Category</span>
+          <span class="mb-1 block text-sm font-medium">
+            Category{@render dirtyBadge(categoryDirty)}
+          </span>
           <input
             class="input glass-input"
             type="text"
@@ -2268,7 +3195,9 @@
           {/each}
         </datalist>
         <label class="label">
-          <span class="mb-1 block text-sm font-medium">Open Mode Override</span>
+          <span class="mb-1 block text-sm font-medium">
+            Open Mode Override{@render dirtyBadge(openModeDirty)}
+          </span>
           <select
             class="select glass-input"
             bind:value={openMode}
@@ -2288,7 +3217,7 @@
         </label>
         <label class="label">
           <span class="mb-1 block text-sm font-medium">
-            Poll Interval (minutes)
+            Poll Interval (minutes){@render dirtyBadge(pollIntervalDirty)}
           </span>
           <input
             class="input glass-input"
@@ -2309,7 +3238,8 @@
               ? 'true'
               : undefined}
             aria-describedby={saveErrorField === 'poll_interval_mins' &&
-            saveError
+            saveError &&
+            !showPreviewDrawer
               ? 'feed-settings-error'
               : undefined}
           />
@@ -2323,7 +3253,9 @@
             onclick={(event) => guardAriaDisabledClick(event, saving)}
             onkeydown={(event) => guardAriaDisabledKeydown(event, saving)}
           />
-          <span class="text-sm">Feed enabled</span>
+          <span class="text-sm">
+            Feed enabled{@render dirtyBadge(enabledDirty)}
+          </span>
         </label>
         <div class="flex flex-col gap-2 pt-5">
           <label class="flex items-center gap-3">
@@ -2346,7 +3278,9 @@
                 }
               }}
             />
-            <span class="text-sm">Fetch through proxy</span>
+            <span class="text-sm">
+              Fetch through proxy{@render dirtyBadge(useProxyDirty)}
+            </span>
           </label>
           {#if !pageData.proxyAvailable}
             <p class="text-xs" style="color: var(--color-surface-300);">
@@ -2370,7 +3304,11 @@
               onclick={(event) => guardAriaDisabledClick(event, saving)}
               onkeydown={(event) => guardAriaDisabledKeydown(event, saving)}
             />
-            <span class="text-sm">Fetch full text automatically</span>
+            <span class="text-sm">
+              Fetch full text automatically{@render dirtyBadge(
+                fetchFullTextDirty,
+              )}
+            </span>
           </label>
           <p class="text-xs" style="color: var(--color-surface-300);">
             Queue background publisher extraction for summary-only articles.
@@ -2378,7 +3316,7 @@
         </div>
         <label class="label">
           <span class="mb-1 block text-sm font-medium">
-            CSS Selector Rules (optional)
+            CSS Selector Rules (optional){@render dirtyBadge(cssSelectorDirty)}
           </span>
           <input
             class="input glass-input font-mono text-sm"
@@ -2396,7 +3334,9 @@
             aria-invalid={saveErrorField === 'css_selector'
               ? 'true'
               : undefined}
-            aria-describedby={saveErrorField === 'css_selector' && saveError
+            aria-describedby={saveErrorField === 'css_selector' &&
+            saveError &&
+            !showPreviewDrawer
               ? 'feed-css-selector-help feed-settings-error'
               : 'feed-css-selector-help'}
           />
@@ -2426,7 +3366,7 @@
           <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
             <label class="label block">
               <span class="mb-1 block text-sm font-medium">
-                HTTP Basic Auth Username
+                HTTP Basic Auth Username{@render dirtyBadge(authUsernameDirty)}
               </span>
               <input
                 class="input glass-input"
@@ -2447,7 +3387,8 @@
                   ? 'true'
                   : undefined}
                 aria-describedby={saveErrorField === 'auth_username' &&
-                saveError
+                saveError &&
+                !showPreviewDrawer
                   ? 'feed-settings-error'
                   : undefined}
               />
@@ -2461,75 +3402,44 @@
                   for="feed-settings-auth-password"
                   class="text-sm font-medium"
                 >
-                  HTTP Basic Auth Password
+                  HTTP Basic Auth Password{@render dirtyBadge(
+                    authPasswordDirty,
+                  )}
                 </label>
                 {#if feed.has_auth_password || feed.auth_password_unreadable}
                   <div class="flex items-center gap-2">
-                    {#if clearAuthPassword}
-                      <span
-                        class="rounded-sm px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider"
-                        style="background: color-mix(in oklch, var(--color-warning-500) 15%, transparent); color: var(--color-warning-300);"
-                      >
-                        Will clear on save
-                      </span>
-                      <button
-                        type="button"
-                        class="text-xs font-medium text-primary-300 underline underline-offset-2 hover:text-primary-200"
-                        aria-disabled={saving}
-                        onclick={(event) => {
-                          if (guardAriaDisabledClick(event, saving)) return;
-                          clearAuthPassword = false;
-                        }}
-                        onkeydown={(event) =>
-                          guardAriaDisabledKeydown(event, saving)}
-                      >
-                        {feed.auth_password_unreadable
-                          ? 'Undo clear'
-                          : 'Keep saved'}
-                      </button>
-                    {:else if feed.auth_password_unreadable}
-                      <span
-                        class="rounded-sm px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider"
-                        style="background: color-mix(in oklch, var(--color-warning-500) 15%, transparent); color: var(--color-warning-300);"
-                      >
-                        Password unreadable
-                      </span>
-                      <button
-                        type="button"
-                        class="text-xs font-medium text-error-300 underline underline-offset-2 hover:text-error-200"
-                        aria-disabled={saving}
-                        onclick={(event) => {
-                          if (guardAriaDisabledClick(event, saving)) return;
-                          clearAuthPassword = true;
+                    <span
+                      class="rounded-sm px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider"
+                      style={clearAuthPassword || feed.auth_password_unreadable
+                        ? 'background: color-mix(in oklch, var(--color-warning-500) 15%, transparent); color: var(--color-warning-300);'
+                        : 'background: color-mix(in oklch, var(--color-success-500) 15%, transparent); color: var(--color-success-300);'}
+                    >
+                      {clearAuthPassword
+                        ? 'Will clear on save'
+                        : feed.auth_password_unreadable
+                          ? 'Password unreadable'
+                          : 'Saved ••••••••'}
+                    </span>
+                    <ToggleButton
+                      class="rounded-sm border px-2 py-0.5 text-xs font-medium transition"
+                      pressedClass="border-warning-400/45 bg-warning-500/20 text-warning-200"
+                      unpressedClass="border-error-400/35 bg-error-500/10 text-error-300 hover:border-error-400/55 hover:bg-error-500/18 hover:text-error-200"
+                      pressed={clearAuthPassword}
+                      label="Clear password"
+                      disabled={saving}
+                      contextKey={feed.id}
+                      title={clearAuthPassword
+                        ? feed.auth_password_unreadable
+                          ? 'Undo clear password'
+                          : 'Keep saved password'
+                        : 'Clear saved password on save'}
+                      onclick={() => {
+                        clearAuthPassword = !clearAuthPassword;
+                        if (clearAuthPassword) {
                           authPassword = '';
-                        }}
-                        onkeydown={(event) =>
-                          guardAriaDisabledKeydown(event, saving)}
-                      >
-                        Clear password
-                      </button>
-                    {:else}
-                      <span
-                        class="rounded-sm px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider"
-                        style="background: color-mix(in oklch, var(--color-success-500) 15%, transparent); color: var(--color-success-300);"
-                      >
-                        Saved ••••••••
-                      </span>
-                      <button
-                        type="button"
-                        class="text-xs font-medium text-error-300 underline underline-offset-2 hover:text-error-200"
-                        aria-disabled={saving}
-                        onclick={(event) => {
-                          if (guardAriaDisabledClick(event, saving)) return;
-                          clearAuthPassword = true;
-                          authPassword = '';
-                        }}
-                        onkeydown={(event) =>
-                          guardAriaDisabledKeydown(event, saving)}
-                      >
-                        Clear password
-                      </button>
-                    {/if}
+                        }
+                      }}
+                    />
                   </div>
                 {/if}
               </div>
@@ -2560,7 +3470,8 @@
                   ? 'true'
                   : undefined}
                 aria-describedby={saveErrorField === 'auth_password' &&
-                saveError
+                saveError &&
+                !showPreviewDrawer
                   ? 'feed-settings-error'
                   : undefined}
               />
@@ -2574,75 +3485,42 @@
                   for="feed-settings-cookie-header"
                   class="text-sm font-medium"
                 >
-                  Cookie Header
+                  Cookie Header{@render dirtyBadge(cookieHeaderDirty)}
                 </label>
                 {#if feed.has_cookie_header || feed.cookie_header_unreadable}
                   <div class="flex items-center gap-2">
-                    {#if clearCookieHeader}
-                      <span
-                        class="rounded-sm px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider"
-                        style="background: color-mix(in oklch, var(--color-warning-500) 15%, transparent); color: var(--color-warning-300);"
-                      >
-                        Will clear on save
-                      </span>
-                      <button
-                        type="button"
-                        class="text-xs font-medium text-primary-300 underline underline-offset-2 hover:text-primary-200"
-                        aria-disabled={saving}
-                        onclick={(event) => {
-                          if (guardAriaDisabledClick(event, saving)) return;
-                          clearCookieHeader = false;
-                        }}
-                        onkeydown={(event) =>
-                          guardAriaDisabledKeydown(event, saving)}
-                      >
-                        {feed.cookie_header_unreadable
-                          ? 'Undo clear'
-                          : 'Keep saved'}
-                      </button>
-                    {:else if feed.cookie_header_unreadable}
-                      <span
-                        class="rounded-sm px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider"
-                        style="background: color-mix(in oklch, var(--color-warning-500) 15%, transparent); color: var(--color-warning-300);"
-                      >
-                        Cookie unreadable
-                      </span>
-                      <button
-                        type="button"
-                        class="text-xs font-medium text-error-300 underline underline-offset-2 hover:text-error-200"
-                        aria-disabled={saving}
-                        onclick={(event) => {
-                          if (guardAriaDisabledClick(event, saving)) return;
-                          clearCookieHeader = true;
+                    <span
+                      class="rounded-sm px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider"
+                      style={clearCookieHeader || feed.cookie_header_unreadable
+                        ? 'background: color-mix(in oklch, var(--color-warning-500) 15%, transparent); color: var(--color-warning-300);'
+                        : 'background: color-mix(in oklch, var(--color-success-500) 15%, transparent); color: var(--color-success-300);'}
+                    >
+                      {clearCookieHeader
+                        ? 'Will clear on save'
+                        : feed.cookie_header_unreadable
+                          ? 'Cookie unreadable'
+                          : 'Saved ••••••••'}
+                    </span>
+                    <ToggleButton
+                      class="rounded-sm border px-2 py-0.5 text-xs font-medium transition"
+                      pressedClass="border-warning-400/45 bg-warning-500/20 text-warning-200"
+                      unpressedClass="border-error-400/35 bg-error-500/10 text-error-300 hover:border-error-400/55 hover:bg-error-500/18 hover:text-error-200"
+                      pressed={clearCookieHeader}
+                      label="Clear cookie"
+                      disabled={saving}
+                      contextKey={feed.id}
+                      title={clearCookieHeader
+                        ? feed.cookie_header_unreadable
+                          ? 'Undo clear cookie'
+                          : 'Keep saved cookie'
+                        : 'Clear saved cookie on save'}
+                      onclick={() => {
+                        clearCookieHeader = !clearCookieHeader;
+                        if (clearCookieHeader) {
                           cookieHeader = '';
-                        }}
-                        onkeydown={(event) =>
-                          guardAriaDisabledKeydown(event, saving)}
-                      >
-                        Clear cookie
-                      </button>
-                    {:else}
-                      <span
-                        class="rounded-sm px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider"
-                        style="background: color-mix(in oklch, var(--color-success-500) 15%, transparent); color: var(--color-success-300);"
-                      >
-                        Saved ••••••••
-                      </span>
-                      <button
-                        type="button"
-                        class="text-xs font-medium text-error-300 underline underline-offset-2 hover:text-error-200"
-                        aria-disabled={saving}
-                        onclick={(event) => {
-                          if (guardAriaDisabledClick(event, saving)) return;
-                          clearCookieHeader = true;
-                          cookieHeader = '';
-                        }}
-                        onkeydown={(event) =>
-                          guardAriaDisabledKeydown(event, saving)}
-                      >
-                        Clear cookie
-                      </button>
-                    {/if}
+                        }
+                      }}
+                    />
                   </div>
                 {/if}
               </div>
@@ -2673,7 +3551,8 @@
                   ? 'true'
                   : undefined}
                 aria-describedby={saveErrorField === 'cookie_header' &&
-                saveError
+                saveError &&
+                !showPreviewDrawer
                   ? 'feed-settings-error'
                   : undefined}
               />
@@ -2681,7 +3560,7 @@
 
             <label class="label block">
               <span class="mb-1 block text-sm font-medium">
-                Custom User-Agent
+                Custom User-Agent{@render dirtyBadge(userAgentDirty)}
               </span>
               <input
                 class="input glass-input"
@@ -2701,7 +3580,9 @@
                 aria-invalid={saveErrorField === 'user_agent'
                   ? 'true'
                   : undefined}
-                aria-describedby={saveErrorField === 'user_agent' && saveError
+                aria-describedby={saveErrorField === 'user_agent' &&
+                saveError &&
+                !showPreviewDrawer
                   ? 'feed-settings-error'
                   : undefined}
               />
@@ -2710,7 +3591,9 @@
         </div>
         <label class="label">
           <span class="mb-1 block text-sm font-medium">
-            Remove Elements Selector (optional)
+            Remove Elements Selector (optional){@render dirtyBadge(
+              removeSelectorDirty,
+            )}
           </span>
           <input
             class="input glass-input font-mono text-sm"
@@ -2728,7 +3611,9 @@
             aria-invalid={saveErrorField === 'remove_selector'
               ? 'true'
               : undefined}
-            aria-describedby={saveErrorField === 'remove_selector' && saveError
+            aria-describedby={saveErrorField === 'remove_selector' &&
+            saveError &&
+            !showPreviewDrawer
               ? 'feed-remove-selector-help feed-settings-error'
               : 'feed-remove-selector-help'}
           />
@@ -2750,7 +3635,7 @@
               <span class="mb-1 block text-xs font-medium text-surface-200">
                 Sample article for selector preview
               </span>
-              {#if articles.length > 0}
+              {#if previewSampleArticles.length > 0}
                 <select
                   class="select glass-input text-sm"
                   bind:value={selectedPreviewArticleId}
@@ -2762,16 +3647,16 @@
                       keys: SELECT_ACTIVATION_KEYS,
                     })}
                 >
-                  {#each articles as sample (sample.id)}
+                  {#each previewSampleArticles as sample (sample.id)}
                     <option value={sample.id}>
                       {sample.title || sample.url}
                     </option>
                   {/each}
                 </select>
               {:else}
-                <p class="text-xs text-surface-300">
-                  Uses the latest stored article in this feed without saving
-                  changes.
+                <p class="text-xs text-warning-300">
+                  No stored articles available yet. Refresh this feed to fetch
+                  at least one article before previewing selectors.
                 </p>
               {/if}
             </label>
@@ -2780,17 +3665,22 @@
             <button
               bind:this={previewTriggerEl}
               type="button"
-              class="btn preset-filled-surface-200-800"
-              aria-disabled={previewLoading}
+              class="btn preset-filled-surface-200-800 aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
+              aria-disabled={previewTriggerDisabled}
               aria-busy={previewLoading && !showPreviewDrawer}
               aria-haspopup="dialog"
               aria-expanded={showPreviewDrawer}
+              title={!hasPreviewSamples
+                ? 'Refresh this feed to fetch at least one stored article before previewing selectors.'
+                : undefined}
               onclick={(event) => {
-                if (guardAriaDisabledClick(event, previewLoading)) return;
+                if (guardAriaDisabledClick(event, previewTriggerDisabled)) {
+                  return;
+                }
                 openPreviewDrawer();
               }}
               onkeydown={(event) =>
-                guardAriaDisabledKeydown(event, previewLoading)}
+                guardAriaDisabledKeydown(event, previewTriggerDisabled)}
             >
               {previewLoading && !showPreviewDrawer
                 ? 'Previewing…'
@@ -2831,7 +3721,7 @@
             class="btn preset-filled-primary-500"
             aria-disabled={saveInactive}
             aria-busy={saving}
-            aria-describedby={saveError
+            aria-describedby={saveError && !showPreviewDrawer
               ? 'feed-settings-error'
               : saveSuccess
                 ? 'feed-settings-saved'
@@ -2960,9 +3850,13 @@
       {#snippet actions()}
         <ArticleSortPills
           sort={currentSort}
+          defaultSort={defaultArticleSort}
+          feedFilter={currentUnreadOnly ? 'unread' : 'all'}
+          defaultFeedFilter={effectiveDefaultFeedFilter}
           ariaLabel="Sort feed articles"
           replace
           urlSource="window"
+          enableSaveDefault
         />
       {/snippet}
     </FeedToolbar>
@@ -2979,7 +3873,9 @@
       unreadOnly={currentUnreadOnly}
       allowOfflineFallback={!pageData.showHiddenContent &&
         Boolean(feed.enabled)}
-      liveUpdates={!pageData.showHiddenContent && Boolean(feed.enabled)}
+      liveUpdates={!pageData.showHiddenContent &&
+        Boolean(feed.enabled) &&
+        !showPreviewDrawer}
       {loadMoreSearchParams}
       showInfiniteScroll={!pageData.showHiddenContent}
       feedbackMode={pageData.showHiddenContent ? 'boost' : 'standard'}
@@ -3038,7 +3934,7 @@
         <button
           type="button"
           class="btn preset-tonal px-2.5 py-1.5 text-xs"
-          onclick={closePreviewDrawer}
+          onclick={() => closePreviewDrawer()}
           aria-label="Close selector preview"
         >
           Close
@@ -3049,7 +3945,7 @@
         class="space-y-3 border-b px-5 py-4"
         style="border-color: color-mix(in oklch, var(--color-surface-100) 10%, transparent); background: color-mix(in oklch, var(--color-surface-900) 60%, transparent);"
       >
-        {#if articles.length > 0}
+        {#if previewSampleArticles.length > 0}
           <label class="label block">
             <span class="mb-1 block text-xs font-medium text-surface-200">
               Stored article
@@ -3067,7 +3963,7 @@
                   keys: SELECT_ACTIVATION_KEYS,
                 })}
             >
-              {#each articles as sample (sample.id)}
+              {#each previewSampleArticles as sample (sample.id)}
                 <option value={sample.id}>
                   {sample.title || sample.url}
                 </option>
@@ -3085,9 +3981,21 @@
               class="input glass-input font-mono text-xs"
               type="text"
               bind:value={cssSelector}
+              oninput={() => {
+                if (saveErrorField === 'css_selector') {
+                  saveError = '';
+                  saveErrorField = null;
+                }
+              }}
               placeholder="e.g. article .post-body"
-              readonly={previewLoading}
-              aria-disabled={previewLoading ? 'true' : undefined}
+              readonly={previewLoading || saving}
+              aria-disabled={previewLoading || saving ? 'true' : undefined}
+              aria-invalid={saveErrorField === 'css_selector'
+                ? 'true'
+                : undefined}
+              aria-describedby={saveErrorField === 'css_selector' && saveError
+                ? 'selector-preview-save-error'
+                : undefined}
             />
           </label>
           <label class="label block">
@@ -3098,9 +4006,22 @@
               class="input glass-input font-mono text-xs"
               type="text"
               bind:value={removeSelector}
+              oninput={() => {
+                if (saveErrorField === 'remove_selector') {
+                  saveError = '';
+                  saveErrorField = null;
+                }
+              }}
               placeholder="e.g. .ads, #sidebar"
-              readonly={previewLoading}
-              aria-disabled={previewLoading ? 'true' : undefined}
+              readonly={previewLoading || saving}
+              aria-disabled={previewLoading || saving ? 'true' : undefined}
+              aria-invalid={saveErrorField === 'remove_selector'
+                ? 'true'
+                : undefined}
+              aria-describedby={saveErrorField === 'remove_selector' &&
+              saveError
+                ? 'selector-preview-save-error'
+                : undefined}
             />
           </label>
         </div>
@@ -3108,6 +4029,7 @@
         <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
           <div class="flex flex-wrap items-center gap-2">
             <button
+              bind:this={previewTestButtonEl}
               type="button"
               class="btn preset-filled-primary-500 px-3 py-1.5 text-xs"
               aria-disabled={previewLoading}
@@ -3121,45 +4043,64 @@
             >
               {previewLoading ? 'Testing…' : 'Test Preview'}
             </button>
-            {#if previewResult}
-              <button
-                type="button"
-                class="btn preset-tonal px-3 py-1.5 text-xs"
-                onclick={() => (showPreviewHtmlSource = !showPreviewHtmlSource)}
-              >
-                {showPreviewHtmlSource ? 'Rendered View' : 'Sanitized HTML'}
-              </button>
-            {/if}
+            <ToggleButton
+              bind:buttonEl={previewModeToggleEl}
+              class="btn px-3 py-1.5 text-xs"
+              pressedClass="border border-primary-400/45 bg-primary-500/20 text-primary-100"
+              unpressedClass="preset-tonal"
+              pressed={showPreviewHtmlSource}
+              label="Sanitized HTML"
+              disabled={!previewResult || previewLoading}
+              contextKey={feed.id}
+              title={showPreviewHtmlSource
+                ? 'Show rendered article preview'
+                : 'Show sanitized HTML source'}
+              onclick={() => {
+                showPreviewHtmlSource = !showPreviewHtmlSource;
+              }}
+            />
           </div>
           <button
             type="button"
             class="btn preset-filled-surface-200-800 px-3 py-1.5 text-xs"
-            aria-disabled={saving || previewLoading || saveInactive}
-            aria-busy={saving}
+            aria-disabled={saving || savingSelectorRules || previewLoading}
+            aria-busy={savingSelectorRules || saving}
+            aria-describedby={saveError
+              ? 'selector-preview-save-error'
+              : undefined}
             onclick={async (event) => {
               if (
                 guardAriaDisabledClick(
                   event,
-                  saving || previewLoading || saveInactive,
+                  saving || savingSelectorRules || previewLoading,
                 )
               ) {
                 return;
               }
-              await saveSettings();
-              if (!saveError) closePreviewDrawer();
+              await saveSelectorRules();
             }}
             onkeydown={(event) =>
               guardAriaDisabledKeydown(
                 event,
-                saving || previewLoading || saveInactive,
+                saving || savingSelectorRules || previewLoading,
               )}
           >
-            {saving ? 'Saving…' : 'Save Rules'}
+            {savingSelectorRules || saving ? 'Saving…' : 'Save Rules'}
           </button>
         </div>
       </div>
 
       <div class="flex-1 overflow-y-auto px-5 py-4">
+        {#if saveError}
+          <div
+            id="selector-preview-save-error"
+            role="alert"
+            class="mb-4 rounded-sm border px-3 py-2.5 text-sm text-error-300"
+            style="background: color-mix(in oklch, var(--color-error-500) 10%, transparent); border-color: color-mix(in oklch, var(--color-error-500) 24%, transparent);"
+          >
+            {saveError}
+          </div>
+        {/if}
         {#if previewError}
           <div
             role="alert"
@@ -3185,7 +4126,9 @@
               {#if previewResult.mode === 'selector'}
                 CSS Selector Mode
               {:else if previewResult.usedFallback}
-                0 Selector Matches · Readability Fallback
+                {previewResult.selectorMatches > 0
+                  ? 'Selector Ignored · Readability Fallback'
+                  : '0 Selector Matches · Readability Fallback'}
               {:else}
                 Readability Mode
               {/if}
