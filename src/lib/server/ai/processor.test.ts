@@ -905,7 +905,7 @@ describe('article enrichment', () => {
       summary: 'Keep this ready summary',
       topics: '["preserved"]',
       analysis_status: 'ready',
-      processed_at: null,
+      processed_at: expect.any(Number),
     });
   });
 
@@ -3520,5 +3520,498 @@ describe('article enrichment', () => {
     } finally {
       prepareSpy.mockRestore();
     }
+  });
+
+  it('commits on the first LLM completion across mid-flight summary churn, HTML wrapper edits, and >1,600-character tail expansions while aligning ai_prompt_snapshots with the live row', async () => {
+    const { getConfiguredAiClient } = await import('./runtime');
+    const { processArticle } = await import('./processor');
+    const {
+      hashNormalizedRankingInput,
+      hashPromptEquivalenceInput,
+      markTrackedReadyRowsWithChangedPromptsStale,
+      readPersistedPromptSnapshotForRow,
+      resetInMemoryPromptSnapshots,
+    } = await import('./prompt-snapshots');
+    const { normalizeArticleRankingInput } = await import('./prompts');
+    const { enqueueAiBackfill } = await import('#lib/server/feed/job-queue.ts');
+    const db = testDb.db;
+    const now = Date.now();
+
+    insertTestFeed(db, {
+      id: 'feed-midflight-eq',
+      url: 'https://example.com/midflight-eq.xml',
+      enabled: true,
+      now,
+    });
+
+    // 1. Full-body article with aggregator score/comment summary churn mid-flight
+    const fullBody =
+      '<article><p>Detailed storage engine writeup explaining WAL frame batching, reader snapshots, and lock-free page cache lookups across concurrent workers.</p></article>';
+    insertTestArticle(db, {
+      id: 'art-summary-churn',
+      feedId: 'feed-midflight-eq',
+      url: 'https://example.com/summary-churn',
+      title: 'WAL Frame Batching Deep Dive',
+      summary: 'Points: 12 | Comments: 3',
+      content: fullBody,
+      now,
+    });
+    db.prepare(
+      "UPDATE articles SET body_origin = 'full' WHERE id = 'art-summary-churn'",
+    ).run();
+
+    // 2. Self-post where initial summary equals content and mid-flight poll appends Top comments
+    const selfPostBody =
+      'We migrated our background job queue to single-process SQLite WAL and cut p99 latency by 64%.';
+    insertTestArticle(db, {
+      id: 'art-top-comments-churn',
+      feedId: 'feed-midflight-eq',
+      url: 'https://example.com/top-comments-churn',
+      title: 'Show Discussion: SQLite WAL Job Queue',
+      summary: `<p>${selfPostBody}</p>`,
+      content: `<p>${selfPostBody}</p>`,
+      now,
+    });
+
+    // 3. Mid-flight HTML wrapper edits and >1,600-character tail expansion (including 1,601..2,200 ranking window)
+    const lead1650 =
+      'Deterministic compiler vectorization pass benchmark analysis across server workloads. '.repeat(
+        20,
+      );
+    expect(lead1650.length).toBeGreaterThan(1600);
+    expect(lead1650.length).toBeLessThan(1800);
+    const liveExpandedHtml = `<main><section>${lead1650} Newly appended ranking-window appendix between 1700 and 2150 chars plus trailing footer.</section></main>`;
+
+    insertTestArticle(db, {
+      id: 'art-wrapper-and-tail',
+      feedId: 'feed-midflight-eq',
+      url: 'https://example.com/wrapper-and-tail',
+      title: 'Compiler Vectorization Pass Notes',
+      summary: '<p>Concise vectorization overview</p>',
+      content: `<div class="rss-body"><p>${lead1650} Initial feed footer</p></div>`,
+      now,
+    });
+
+    let llmCalls = 0;
+    vi.mocked(getConfiguredAiClient).mockImplementation(
+      async () =>
+        ({
+          analyzeArticleWithMeta: async (input: { title: string }) => {
+            llmCalls += 1;
+            if (input.title === 'WAL Frame Batching Deep Dive') {
+              db.prepare(
+                'UPDATE articles SET summary = ?, updated_at = ? WHERE id = ?',
+              ).run(
+                'Points: 184 | Comments: 79',
+                now + 1_000,
+                'art-summary-churn',
+              );
+            } else if (
+              input.title === 'Show Discussion: SQLite WAL Job Queue'
+            ) {
+              db.prepare(
+                'UPDATE articles SET summary = ?, updated_at = ? WHERE id = ?',
+              ).run(
+                `<p>${selfPostBody}</p><p>Top comments: Great writeup on busy_timeout tuning.</p>`,
+                now + 1_500,
+                'art-top-comments-churn',
+              );
+            } else if (input.title === 'Compiler Vectorization Pass Notes') {
+              db.prepare(
+                'UPDATE articles SET title = ?, summary = ?, content = ?, updated_at = ? WHERE id = ?',
+              ).run(
+                '  <h1>compiler vectorization pass notes</h1> ',
+                '<span>Concise   vectorization overview</span>',
+                liveExpandedHtml,
+                now + 2_000,
+                'art-wrapper-and-tail',
+              );
+            }
+            return {
+              analysis: {
+                summary: `Committed AI summary for ${input.title}`,
+                topics: ['systems'],
+                entities: ['SQLite'],
+                contentType: 'analysis',
+                relevanceScore: 0.91,
+                noveltyScore: 0.82,
+                qualityScore: 0.89,
+                signals: ['technical_depth'],
+              },
+              model: 'mock-gpt',
+              usage: { total_tokens: 140 },
+            };
+          },
+        }) as never,
+    );
+
+    await expect(processArticle('art-summary-churn')).resolves.toMatchObject({
+      model: 'mock-gpt',
+    });
+    await expect(
+      processArticle('art-top-comments-churn'),
+    ).resolves.toMatchObject({
+      model: 'mock-gpt',
+    });
+    await expect(processArticle('art-wrapper-and-tail')).resolves.toMatchObject(
+      {
+        model: 'mock-gpt',
+      },
+    );
+    expect(llmCalls).toBe(3);
+
+    for (const articleId of [
+      'art-summary-churn',
+      'art-top-comments-churn',
+      'art-wrapper-and-tail',
+    ]) {
+      const liveArticle = db
+        .prepare(
+          'SELECT title, author, categories, summary, content FROM articles WHERE id = ?',
+        )
+        .get(articleId) as {
+        title: string;
+        author: string;
+        categories: string;
+        summary: string;
+        content: string;
+      };
+      const meta = db
+        .prepare(
+          'SELECT id, created_at, summary, analysis_status, processed_at FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get(articleId) as {
+        id: string;
+        created_at: number;
+        summary: string;
+        analysis_status: string;
+        processed_at: number | null;
+      };
+      expect(meta.analysis_status).toBe('ready');
+      expect(meta.processed_at).toBeTypeOf('number');
+
+      const snapshot = readPersistedPromptSnapshotForRow(db, articleId, {
+        metadataId: meta.id,
+        createdAt: meta.created_at,
+      });
+      expect(snapshot).not.toBeNull();
+      expect(snapshot?.p).toBe(
+        hashPromptEquivalenceInput({
+          title: liveArticle.title,
+          author: liveArticle.author,
+          categories: liveArticle.categories,
+          summary: liveArticle.summary,
+          content: liveArticle.content,
+        }),
+      );
+      expect(snapshot?.k).toBe(
+        hashNormalizedRankingInput(
+          normalizeArticleRankingInput({
+            title: liveArticle.title,
+            author: liveArticle.author,
+            categories: liveArticle.categories,
+            summary: liveArticle.summary,
+            aiSummary: meta.summary,
+            content: liveArticle.content,
+          }),
+        ),
+      );
+    }
+
+    // Simulated restart confirms persisted snapshots match the live updated rows with zero stale resets or re-queues
+    resetInMemoryPromptSnapshots();
+    expect(markTrackedReadyRowsWithChangedPromptsStale(db, now + 3_000)).toBe(
+      0,
+    );
+    expect(enqueueAiBackfill({ now: now + 3_500 })).toBe(0);
+    expect(llmCalls).toBe(3);
+  });
+
+  it('settles mid-flight prompt mismatches through markAnalysisFailed on direct calls and exhausted worker retries leaving sqlArticleAiWaveHeld equal to 0', async () => {
+    const { getConfiguredAiClient } = await import('./runtime');
+    const { processArticle } = await import('./processor');
+    const { sqlArticleAiWaveHeld } =
+      await import('#lib/server/feed/enrichment-sql.ts');
+    const { enqueueAiProcess, getRetryDelayMs, runDueJobs } =
+      await import('#lib/server/feed/job-queue.ts');
+    const db = testDb.db;
+    const now = Date.now();
+
+    insertTestFeed(db, {
+      id: 'feed-midflight-fail',
+      url: 'https://example.com/midflight-fail.xml',
+      enabled: true,
+      now,
+    });
+
+    const readAiWaveHeld = (articleId: string): number =>
+      Number(
+        db
+          .prepare(
+            `SELECT ${sqlArticleAiWaveHeld('a')} FROM articles a WHERE a.id = ?`,
+          )
+          .pluck()
+          .get(articleId) ?? 0,
+      );
+
+    // 1a. Direct processArticle call on an article with 'pending' metadata transitions to 'failed' with non-empty error
+    insertTestArticle(db, {
+      id: 'direct-pending-mismatch',
+      feedId: 'feed-midflight-fail',
+      url: 'https://example.com/direct-pending',
+      title: 'Direct Pending Stub',
+      summary: 'Short stub teaser.',
+      content: '<p>Short stub teaser.</p>',
+      now,
+    });
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, analysis_status, analysis_error, processed_at, created_at)
+       VALUES ('meta-direct-pending', 'direct-pending-mismatch', 'pending', '', NULL, ?)`,
+    ).run(now);
+
+    // 1b. Direct processArticle call on a summary-only article (empty content) when summary changes mid-flight
+    insertTestArticle(db, {
+      id: 'direct-summary-only-mismatch',
+      feedId: 'feed-midflight-fail',
+      url: 'https://example.com/direct-summary-only',
+      title: 'Summary Only Story',
+      summary: 'Initial morning brief focusing on kernel scheduling.',
+      content: '',
+      now,
+    });
+
+    vi.mocked(getConfiguredAiClient).mockImplementation(
+      async () =>
+        ({
+          analyzeArticle: async (input: { title: string }) => {
+            if (input.title === 'Direct Pending Stub') {
+              db.prepare(
+                'UPDATE articles SET content = ?, body_origin = ?, updated_at = ? WHERE id = ?',
+              ).run(
+                '<article><p>Substantive full publisher investigation arriving mid-flight within the first 1,600 characters.</p></article>',
+                'crawled',
+                now + 500,
+                'direct-pending-mismatch',
+              );
+            } else if (input.title === 'Summary Only Story') {
+              db.prepare(
+                'UPDATE articles SET summary = ?, updated_at = ? WHERE id = ?',
+              ).run(
+                'Completely rewritten evening brief focusing on distributed consensus.',
+                now + 600,
+                'direct-summary-only-mismatch',
+              );
+            }
+            return {
+              summary: 'Stale completion from outdated prompt',
+              relevanceScore: 0.75,
+            };
+          },
+        }) as never,
+    );
+
+    await expect(processArticle('direct-pending-mismatch')).rejects.toThrow(
+      'Article content changed while AI analysis was running',
+    );
+    const directPendingMeta = db
+      .prepare(
+        'SELECT analysis_status, analysis_error, processed_at, summary FROM article_ai_metadata WHERE article_id = ?',
+      )
+      .get('direct-pending-mismatch') as {
+      analysis_status: string;
+      analysis_error: string;
+      processed_at: number | null;
+      summary: string;
+    };
+    expect(directPendingMeta.analysis_status).toBe('failed');
+    expect(directPendingMeta.analysis_error).toContain(
+      'Article content changed while AI analysis was running',
+    );
+    expect(directPendingMeta.processed_at).toBeTypeOf('number');
+    expect(directPendingMeta.summary).toBe('');
+    expect(readAiWaveHeld('direct-pending-mismatch')).toBe(0);
+
+    await expect(
+      processArticle('direct-summary-only-mismatch'),
+    ).rejects.toThrow('Article content changed while AI analysis was running');
+    const summaryOnlyMeta = db
+      .prepare(
+        'SELECT analysis_status, analysis_error, processed_at FROM article_ai_metadata WHERE article_id = ?',
+      )
+      .get('direct-summary-only-mismatch') as {
+      analysis_status: string;
+      analysis_error: string;
+      processed_at: number | null;
+    };
+    expect(summaryOnlyMeta.analysis_status).toBe('failed');
+    expect(summaryOnlyMeta.analysis_error.length).toBeGreaterThan(0);
+    expect(summaryOnlyMeta.processed_at).toBeTypeOf('number');
+    expect(readAiWaveHeld('direct-summary-only-mismatch')).toBe(0);
+
+    // 2. Exhausted worker retries (3 attempts with 30s / 60s delays) on both a new article and a tracked stale 'ready' article
+    insertTestArticle(db, {
+      id: 'worker-new-exhausted',
+      feedId: 'feed-midflight-fail',
+      url: 'https://example.com/worker-new-exhausted',
+      title: 'Worker New Exhausted',
+      summary: 'Initial stub',
+      content: '<p>Initial stub v0</p>',
+      now,
+    });
+
+    insertTestArticle(db, {
+      id: 'worker-stale-ready-exhausted',
+      feedId: 'feed-midflight-fail',
+      url: 'https://example.com/worker-stale-ready',
+      title: 'Worker Stale Ready Exhausted',
+      summary: 'Initial teaser',
+      content: '<p>Initial teaser before crawl upgrade</p>',
+      saved: true,
+      now,
+    });
+    vi.mocked(getConfiguredAiClient).mockResolvedValueOnce({
+      analyzeArticle: async () => ({
+        summary: 'Preserved prior ready summary',
+        topics: ['databases'],
+        relevanceScore: 0.88,
+      }),
+    } as never);
+    await processArticle('worker-stale-ready-exhausted');
+
+    // Simulate substantive upgrade marking the tracked 'ready' row stale (processed_at = NULL)
+    db.prepare(
+      'UPDATE articles SET content = ?, updated_at = ? WHERE id = ?',
+    ).run(
+      '<article><p>Upgraded body v0 awaiting re-enrichment.</p></article>',
+      now + 1_000,
+      'worker-stale-ready-exhausted',
+    );
+    db.prepare(
+      "UPDATE article_ai_metadata SET analysis_error = '', processed_at = NULL WHERE article_id = 'worker-stale-ready-exhausted'",
+    ).run();
+
+    enqueueAiProcess('worker-new-exhausted', {
+      feedId: 'feed-midflight-fail',
+      now: now + 1_000,
+    });
+    enqueueAiProcess('worker-stale-ready-exhausted', {
+      feedId: 'feed-midflight-fail',
+      now: now + 1_000,
+    });
+    expect(readAiWaveHeld('worker-new-exhausted')).toBe(1);
+    expect(readAiWaveHeld('worker-stale-ready-exhausted')).toBe(1);
+
+    let attemptCounter = 0;
+    vi.mocked(getConfiguredAiClient).mockImplementation(
+      async () =>
+        ({
+          analyzeArticle: async (input: { title: string }) => {
+            attemptCounter += 1;
+            const targetId =
+              input.title === 'Worker New Exhausted'
+                ? 'worker-new-exhausted'
+                : 'worker-stale-ready-exhausted';
+            db.prepare(
+              'UPDATE articles SET content = ?, updated_at = ? WHERE id = ?',
+            ).run(
+              `<article><p>Mid-flight rewritten lead paragraph #${attemptCounter} within first 1,600 chars.</p></article>`,
+              now + 2_000 + attemptCounter * 1_000,
+              targetId,
+            );
+            return {
+              summary: `Discarded stale summary #${attemptCounter}`,
+              relevanceScore: 0.5,
+            };
+          },
+        }) as never,
+    );
+
+    const t1 = now + 2_000;
+    await runDueJobs({ now: t1, maxJobs: 10, types: ['ai_process'] });
+    const afterAttempt1 = db
+      .prepare(
+        "SELECT attempts, status, scheduled_at FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = 'worker-new-exhausted'",
+      )
+      .get() as {
+      attempts: number;
+      status: string;
+      scheduled_at: number | null;
+    };
+    expect(afterAttempt1).toEqual({
+      attempts: 1,
+      status: 'queued',
+      scheduled_at: t1 + getRetryDelayMs(1),
+    });
+
+    const t2 = t1 + getRetryDelayMs(1);
+    await runDueJobs({ now: t2, maxJobs: 10, types: ['ai_process'] });
+    const afterAttempt2 = db
+      .prepare(
+        "SELECT attempts, status, scheduled_at FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = 'worker-new-exhausted'",
+      )
+      .get() as {
+      attempts: number;
+      status: string;
+      scheduled_at: number | null;
+    };
+    expect(afterAttempt2).toEqual({
+      attempts: 2,
+      status: 'queued',
+      scheduled_at: t2 + getRetryDelayMs(2),
+    });
+
+    const t3 = t2 + getRetryDelayMs(2);
+    await runDueJobs({ now: t3, maxJobs: 10, types: ['ai_process'] });
+
+    expect(
+      db
+        .prepare(
+          "SELECT attempts, status FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = 'worker-new-exhausted'",
+        )
+        .get(),
+    ).toEqual({ attempts: 3, status: 'failed' });
+    expect(
+      db
+        .prepare(
+          "SELECT attempts, status FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = 'worker-stale-ready-exhausted'",
+        )
+        .get(),
+    ).toEqual({ attempts: 3, status: 'failed' });
+
+    const newExhaustedMeta = db
+      .prepare(
+        'SELECT analysis_status, analysis_error, processed_at FROM article_ai_metadata WHERE article_id = ?',
+      )
+      .get('worker-new-exhausted') as {
+      analysis_status: string;
+      analysis_error: string;
+      processed_at: number | null;
+    };
+    expect(newExhaustedMeta.analysis_status).toBe('failed');
+    expect(newExhaustedMeta.analysis_error).toContain(
+      'Article content changed while AI analysis was running',
+    );
+    expect(newExhaustedMeta.processed_at).toBeTypeOf('number');
+    expect(readAiWaveHeld('worker-new-exhausted')).toBe(0);
+
+    const staleReadyExhaustedMeta = db
+      .prepare(
+        'SELECT summary, topics, ai_relevance_score, analysis_status, processed_at FROM article_ai_metadata WHERE article_id = ?',
+      )
+      .get('worker-stale-ready-exhausted') as {
+      summary: string;
+      topics: string;
+      ai_relevance_score: number;
+      analysis_status: string;
+      processed_at: number | null;
+    };
+    expect(staleReadyExhaustedMeta).toEqual({
+      summary: 'Preserved prior ready summary',
+      topics: '["databases"]',
+      ai_relevance_score: 0.88,
+      analysis_status: 'ready',
+      processed_at: expect.any(Number),
+    });
+    expect(readAiWaveHeld('worker-stale-ready-exhausted')).toBe(0);
   });
 });
