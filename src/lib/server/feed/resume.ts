@@ -147,6 +147,12 @@ function collectStaleScoredArticleIds(
                       AND j.status = 'completed'
                       AND CASE WHEN json_valid(j.payload) = 1
                                THEN json_extract(j.payload, '$.articleId') END = +a.id
+                      AND CASE WHEN json_valid(j.result) = 1
+                               THEN COALESCE(json_extract(j.result, '$.skipped'), 0)
+                               ELSE 0 END != 1
+                      AND CASE WHEN json_valid(j.result) = 1
+                               THEN COALESCE(json_extract(j.result, '$.processed'), 1)
+                               ELSE 1 END != 0
                       AND COALESCE(j.completed_at, 0) >= COALESCE(a.jev_processed_at, a.ranking_refreshed_at, 0)
                       AND CASE WHEN json_valid(j.result) = 1
                                THEN CAST(COALESCE(json_extract(j.result, '$.feedbackRevision'), -1) AS INTEGER)
@@ -421,6 +427,12 @@ export function reconcileResumedFeeds(
                    AND jev_done.status = 'completed'
                    AND CASE WHEN json_valid(jev_done.payload) = 1
                             THEN json_extract(jev_done.payload, '$.articleId') END = +a.id
+                   AND CASE WHEN json_valid(jev_done.result) = 1
+                            THEN COALESCE(json_extract(jev_done.result, '$.skipped'), 0)
+                            ELSE 0 END != 1
+                   AND CASE WHEN json_valid(jev_done.result) = 1
+                            THEN COALESCE(json_extract(jev_done.result, '$.processed'), 1)
+                            ELSE 1 END != 0
                ) THEN 1 ELSE 0 END AS has_completed_jev_job,
                CASE WHEN EXISTS (
                  SELECT 1 FROM jobs jev_block

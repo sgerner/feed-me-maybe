@@ -871,7 +871,7 @@
   let retryingLoadMore = $state(false);
   let retryButtonEl = $state<HTMLButtonElement | null>(null);
   let hasMore = $state(false);
-  let pendingLiveArticleIds = new SvelteSet<string>();
+  const pendingLiveArticleIds = new SvelteSet<string>();
   let liveArticleFetchTimer: ReturnType<typeof setTimeout> | null = null;
   let fetchingLiveArticles = false;
   let activeLiveFetchPromise: Promise<void> | null = null;
@@ -882,7 +882,7 @@
   let lastLiveRefreshAt = 0;
   let liveRefreshInFlight = false;
   const LIVE_REFRESH_COOLDOWN_MS = 2_000;
-  let liveOnlyArticleIds = new SvelteSet<string>();
+  const liveOnlyArticleIds = new SvelteSet<string>();
   let lastSnapshotAt: number | null = null;
   let mountedAtWatermark = Date.now();
   let lastPaginationKey: string | null = null;
@@ -890,7 +890,7 @@
   let sentinelEl = $state<HTMLDivElement | null>(null);
   let scrollContainerEl: HTMLElement | null = null;
   let recentVisibleArticles: Array<{ id: string; seenAt: number }> = [];
-  let currentlyVisibleArticleIds = new SvelteSet<string>();
+  const currentlyVisibleArticleIds = new SvelteSet<string>();
   let articleVisibilityObserver: IntersectionObserver | null = null;
   let openingArticle = $state<{ id: string; label: string } | null>(null);
   let isRestoringScroll = $state(false);
@@ -1041,7 +1041,7 @@
   let pendingRestoreState = $state<ScrollRestoreState | null>(null);
   let pendingRestoreQueueIds: string[] = [];
   let resumingScrollRestore = $state(false);
-  let partialRestoreFallbackIds = new SvelteSet<string>();
+  const partialRestoreFallbackIds = new SvelteSet<string>();
 
   const activeSnapshotAt = $derived.by((): number | null => {
     const fromParams = Number(loadMoreSearchParams.snapshotAt);
@@ -2089,7 +2089,7 @@
     };
   }
 
-  let brokenThumbnails = new SvelteSet<string>();
+  const brokenThumbnails = new SvelteSet<string>();
   let openOverflowArticleId = $state<string | null>(null);
   let overflowMenuPlacements = $state<Record<string, OverflowMenuPlacement>>(
     {},
@@ -3096,7 +3096,7 @@
         pendingRestoreQueueIds.length > storedQueueIds.length
           ? pendingRestoreQueueIds
           : storedQueueIds;
-      let candidateOrderIds = [...priorQueueIds];
+      const candidateOrderIds = [...priorQueueIds];
       const baseArticles =
         partialRestoreFallbackIds.size > 0
           ? articles.filter(

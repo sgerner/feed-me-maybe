@@ -1,5 +1,21 @@
 import { isLoopbackUrl } from '#lib/server/network.ts';
-import { decrypt } from './crypto';
+import {
+  AI_SECRET_KEY_FINGERPRINT_SETTING,
+  decryptStrict,
+  getAiSecretKeyFingerprint,
+} from './crypto';
+
+export { AI_SECRET_KEY_FINGERPRINT_SETTING, getAiSecretKeyFingerprint };
+
+export const UNREADABLE_AI_CREDENTIALS_ERROR =
+  'Saved AI provider credentials are unreadable. Restore APP_SECRET or clear saved AI settings before saving.';
+
+export type ProviderCredentialInspection = {
+  credentials: Record<string, string>;
+  hasStoredCiphertext: boolean;
+  isUnreadable: boolean;
+  hasCredentials: boolean;
+};
 
 export const CREDENTIAL_KEY_PATTERN =
   /(?:API[_-]?KEY|ACCESS[_-]?TOKEN|AUTH[_-]?TOKEN|(?:^|[_-])(?:TOKEN|PAT|KEY|SECRET))$/i;
@@ -12,12 +28,7 @@ export function isNamedCredentialKey(name: string): boolean {
   return name !== 'apiKey' && CREDENTIAL_KEY_PATTERN.test(name);
 }
 
-export function decryptProviderCredentials(
-  encrypted: string | null | undefined,
-  nonce: string | null | undefined,
-): Record<string, string> {
-  if (!encrypted || !nonce) return {};
-  const plaintext = decrypt(encrypted, nonce);
+function parseDecryptedCredentials(plaintext: string): Record<string, string> {
   if (!plaintext) return {};
 
   try {
@@ -35,6 +46,62 @@ export function decryptProviderCredentials(
     const trimmed = plaintext.trim();
     return trimmed ? { apiKey: trimmed } : {};
   }
+}
+
+export function inspectProviderCredentials(
+  encrypted: string | null | undefined,
+  nonce: string | null | undefined,
+): ProviderCredentialInspection {
+  const normalizedEncrypted = encrypted?.trim() ?? '';
+  const normalizedNonce = nonce?.trim() ?? '';
+  if (!normalizedEncrypted && !normalizedNonce) {
+    return {
+      credentials: {},
+      hasStoredCiphertext: false,
+      isUnreadable: false,
+      hasCredentials: false,
+    };
+  }
+  if (!normalizedEncrypted || !normalizedNonce) {
+    return {
+      credentials: {},
+      hasStoredCiphertext: true,
+      isUnreadable: true,
+      hasCredentials: false,
+    };
+  }
+
+  const plaintext = decryptStrict(normalizedEncrypted, normalizedNonce);
+  if (plaintext === null) {
+    return {
+      credentials: {},
+      hasStoredCiphertext: true,
+      isUnreadable: true,
+      hasCredentials: false,
+    };
+  }
+
+  const credentials = parseDecryptedCredentials(plaintext);
+  return {
+    credentials,
+    hasStoredCiphertext: true,
+    isUnreadable: false,
+    hasCredentials: Boolean(resolveCanonicalCredential(credentials)),
+  };
+}
+
+export function isProviderCredentialsUnreadable(
+  encrypted: string | null | undefined,
+  nonce: string | null | undefined,
+): boolean {
+  return inspectProviderCredentials(encrypted, nonce).isUnreadable;
+}
+
+export function decryptProviderCredentials(
+  encrypted: string | null | undefined,
+  nonce: string | null | undefined,
+): Record<string, string> {
+  return inspectProviderCredentials(encrypted, nonce).credentials;
 }
 
 export function resolveCanonicalCredential(
@@ -135,9 +202,7 @@ export function hasProviderCredentials(
   encrypted: string | null | undefined,
   nonce: string | null | undefined,
 ): boolean {
-  return Boolean(
-    resolveCanonicalCredential(decryptProviderCredentials(encrypted, nonce)),
-  );
+  return inspectProviderCredentials(encrypted, nonce).hasCredentials;
 }
 
 export function hasUsableProviderAuth(
@@ -145,7 +210,7 @@ export function hasUsableProviderAuth(
   nonce: string | null | undefined,
   customBaseUrl?: string | null,
 ): boolean {
-  return (
-    isLoopbackUrl(customBaseUrl) || hasProviderCredentials(encrypted, nonce)
-  );
+  const inspected = inspectProviderCredentials(encrypted, nonce);
+  if (inspected.isUnreadable) return false;
+  return isLoopbackUrl(customBaseUrl) || inspected.hasCredentials;
 }

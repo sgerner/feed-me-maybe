@@ -2268,7 +2268,7 @@
         <a
           href="https://github.com/opencclaw"
           target="_blank"
-          rel="noreferrer"
+          rel="noopener noreferrer"
           class="text-primary-400 hover:underline"
         >
           OpenCCLaw

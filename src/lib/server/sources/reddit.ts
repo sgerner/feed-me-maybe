@@ -3,6 +3,10 @@ import {
   ensureHttpsWww,
   isRedditUrl,
 } from '#lib/reddit-comments.ts';
+import {
+  MAX_DIAGNOSTIC_ERROR_LENGTH,
+  redactBoundedSecrets,
+} from '#lib/server/ai/redact.ts';
 import type { ArticleBodyOrigin } from '#lib/server/feed/body-origin.ts';
 import * as feedFetcher from '#lib/server/feed/fetcher.ts';
 import {
@@ -1558,7 +1562,11 @@ export async function fetchRedditSource(
 
     // Reddit sometimes returns error objects instead of listings
     if (json && (json.error || json.reason || json.message)) {
-      const errorDetail = json.message || json.reason || String(json.error);
+      const rawErrorDetail = String(json.message || json.reason || json.error);
+      const errorDetail = redactBoundedSecrets(
+        rawErrorDetail,
+        MAX_DIAGNOSTIC_ERROR_LENGTH,
+      );
       return {
         success: false,
         items: [],

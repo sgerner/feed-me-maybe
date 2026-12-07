@@ -94,7 +94,19 @@ export async function fetchWithCsrf(
     return response;
   }
 
-  const refreshedToken = getCsrfToken();
+  let refreshedToken = getCsrfToken();
+  if (!refreshedToken) {
+    await effectiveFetch('/login', {
+      method: 'GET',
+      credentials: 'include',
+      cache: 'no-store',
+      ...(requestInit.signal ? { signal: requestInit.signal } : {}),
+    }).catch(() => null);
+    if (requestInit.signal?.aborted) {
+      return response;
+    }
+    refreshedToken = getCsrfToken();
+  }
   if (!refreshedToken || refreshedToken === sentToken) {
     return response;
   }

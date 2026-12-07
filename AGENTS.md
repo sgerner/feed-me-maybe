@@ -32,7 +32,7 @@ npm ci --ignore-scripts --no-audit --no-fund
 ```bash
 python3 -m venv .venv
 . .venv/bin/activate
-python -m pip install -r requirements-dev.txt
+python -m pip install --require-hashes --only-binary :all: -r requirements-dev.txt
 ```
 
 `package.json` invokes `ruff` and `mypy` directly rather than `python3 -m ...` so standalone binaries, `.venv/bin`, and CI runners resolve tools consistently on `PATH`.
@@ -117,11 +117,13 @@ npm run test:container
 
 `npm run test:container` runs [`scripts/smoke-container.sh`](scripts/smoke-container.sh) (which also accepts `--manifests-only` in `jobs.docker` to pre-validate deployment manifests and emit the resolved `dockerfile` output before building), which:
 
-1. Validates [`captain-definition`](captain-definition) (`schemaVersion` `2` and an existing in-repo `dockerfilePath`) and [`docker-compose.yml`](docker-compose.yml) (confirming unset or empty `APP_PASSWORD` fails and checking `docker compose --env-file /dev/null config` service, port, environment, and `feed-me-maybe-data` volume settings).
-2. Starts `feed-me-maybe:ci` detached as `USER node` (`uid=1000`) on an ephemeral `127.0.0.1` port with runtime `APP_PASSWORD`, a 64-character hex `APP_SECRET`, `ORIGIN=http://127.0.0.1:3000`, offline DNS and `models.dev` isolation (`--dns 127.0.0.1` and `--add-host models.dev:127.0.0.1`), and fast healthcheck overrides (`--health-interval=1s`, `--health-start-interval=250ms`, `--health-timeout=3s`, `--health-start-period=5s`, `--health-retries=5`).
-3. Polls `docker inspect` until the container reaches `running:healthy`, failing fast if it exits or becomes `unhealthy`.
-4. Uses direct loopback requests (`curl --noproxy '*'`) to verify HTTP `200` on `GET /login` and `GET /service-worker.js`, HTTP `401` on unauthenticated `GET /api/feeds`, HTTP `200` + `feed-me-maybe-session` cookie issuance on `POST /api/login`, HTTP `200` on authenticated `GET /api/feeds`, CSRF enforcement on `POST /api/settings` (HTTP `403` without `Origin` and HTTP `200` with `Origin`), and `APP_SECRET` encryption/decryption round-tripping via loopback `customBaseUrl` (`http://127.0.0.1:11434/v1`) on `POST /api/ai/config` and `GET /api/ai/config`.
-5. Stops the container cleanly with `docker stop -t 5`, inspects `.State.Status`, `.State.ExitCode`, and `.State.OOMKilled` to require `exited:0:false`, and removes temporary resources (or dumps health state and `docker logs` to `stderr` and exits `1` on failure).
+1. Validates [`captain-definition`](captain-definition) (`schemaVersion` `2` and an existing in-repo `dockerfilePath`) and [`docker-compose.yml`](docker-compose.yml) (confirming unset or empty `APP_PASSWORD` fails, checking `docker compose --env-file /dev/null config` service, port, environment, and `feed-me-maybe-data` volume settings, and verifying `ORIGIN` defaults to `http://localhost:3000`, tracks custom `PORT`, and honors explicit `ORIGIN` overrides).
+2. Verifies the built image keeps `ORIGIN`, `APP_PASSWORD`, and `APP_SECRET` unset while preserving `PROTOCOL_HEADER=x-forwarded-proto`, `HOST_HEADER=x-forwarded-host`, and `PORT_HEADER=x-forwarded-port`, and confirms `docker-entrypoint.sh` unsets empty or whitespace-only `ORIGIN` values before launching Node.
+3. Starts two `feed-me-maybe:ci` containers detached as `USER node` (`uid=1000`) on ephemeral `127.0.0.1` ports with runtime `APP_PASSWORD`, a 64-character hex `APP_SECRET`, offline DNS and `models.dev` isolation (`--dns 127.0.0.1` and `--add-host models.dev:127.0.0.1`), and fast healthcheck overrides (`--health-interval=1s`, `--health-start-interval=250ms`, `--health-timeout=3s`, `--health-start-period=5s`, `--health-retries=5`) — one plain-HTTP container using the resolved Compose `ORIGIN` (`http://localhost:3000`) and one reverse-proxy container with `ORIGIN` unset — and polls `docker inspect` until both reach `running:healthy`.
+4. Uses direct loopback requests (`curl --noproxy '*'`) to verify:
+   - **Plain-HTTP Compose-origin container**: HTTP `200` + non-`Secure` CSRF cookie on `GET /login`, HTTP `200` on `GET /service-worker.js`, HTTP `401` on unauthenticated `GET /api/feeds`, HTML form `POST /login` (`Accept: text/html`) cross-origin HTTP `403` rejection and same-origin HTTP `303` redirect with non-`Secure` `feed-me-maybe-session` and `feed-me-maybe-csrf` cookies, JSON `POST /api/login` (`200` + non-`Secure` session cookie), authenticated `GET /api/feeds` (`200`), `POST /api/settings` CSRF enforcement (`403` without `Origin`, `200` with `Origin`), and `APP_SECRET` encryption/decryption round-tripping via loopback `customBaseUrl` (`http://127.0.0.1:11434/v1`) on `POST /api/ai/config` and `GET /api/ai/config`.
+   - **Reverse-proxy `ORIGIN`-unset container**: fail-closed HTTP `403` on plain-HTTP form `POST /login` without `X-Forwarded-Proto`, HTTP `200` / `303` + `Secure` session and CSRF cookies with `X-Forwarded-Proto: https` and `X-Forwarded-Host` (including cross-origin `403`, non-standard `X-Forwarded-Port: 8443` `303`, and port-mismatch `403`), and HTTP `303` + non-`Secure` cookies with `X-Forwarded-Proto: http` and `X-Forwarded-Host`.
+5. Stops both containers cleanly with `docker stop -t 5`, inspects `.State.Status`, `.State.ExitCode`, and `.State.OOMKilled` to require `exited:0:false` on each, and removes temporary resources (or dumps health state and `docker logs` to `stderr` and exits `1` on failure).
 
 Tip: If `feed-me-maybe:ci` has not been built yet, `npm run test:container` builds it automatically. After local edits, run `BUILD_IMAGE=1 npm run test:container` (or `docker build -t feed-me-maybe:ci . && npm run test:container`) so you test the latest image.
 
@@ -130,7 +132,8 @@ Tip: If `feed-me-maybe:ci` has not been built yet, `npm run test:container` buil
 - Vitest projects (`vitest.config.ts`):
   - `node` and `dom` run non-timing suites in parallel (`sequence.groupOrder: 0`).
   - `node-serial` runs wall-clock timing suites serially (`fileParallelism: false`, `sequence.groupOrder: 1`) after `node` and `dom` finish so CPU contention does not skew latency or scaling-ratio gates.
-  - Name new test files that call `performance.now()` as `*.timing.test.ts` (matched automatically by `SERIAL_TIMING_TESTS`), or register existing suite paths in `SERIAL_TIMING_TESTS` in `vitest.config.ts`.
+  - Name test files that call `performance.now()` as `*.timing.{test,spec}.{js,ts}` (matched automatically by `SERIAL_TIMING_TESTS`), or register non-DOM suite paths in `SERIAL_TIMING_TESTS` in `vitest.config.ts`.
+  - `src/**/*.dom.{test,spec}.{js,ts}` and `*.timing.dom.{test,spec}.{js,ts}` suites always run in `dom` for client compilation of Svelte and cannot call `performance.now()`.
 - Run a single Vitest file:
   ```bash
   APP_SECRET=ci-only-test-key-not-for-production npx vitest run reddit-proxy/index.test.ts

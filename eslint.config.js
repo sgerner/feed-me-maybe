@@ -1,8 +1,53 @@
-import { builtinModules } from 'node:module';
+import { builtinModules, createRequire } from 'node:module';
 import js from '@eslint/js';
 import tsPlugin from 'typescript-eslint';
 import globals from 'globals';
 import svelte from 'eslint-plugin-svelte';
+
+const require = createRequire(import.meta.url);
+const eslintRequire = createRequire(require.resolve('eslint/package.json'));
+/**
+ * @type {{
+ *   name: string;
+ *   version: string;
+ *   latestEcmaVersion: number;
+ *   parse: (
+ *     code: string,
+ *     options?: {
+ *       ecmaVersion?: number | 'latest';
+ *       sourceType?: 'script' | 'module' | 'commonjs';
+ *     },
+ *   ) => unknown;
+ * }}
+ */
+const espree = eslintRequire('espree');
+
+const tsParseForESLint =
+  /** @type {(text: string, options?: unknown) => unknown} */ (
+    tsPlugin.parser.parseForESLint
+  );
+
+const classicScriptParser = {
+  meta: {
+    name: espree.name,
+    version: espree.version,
+  },
+  /**
+   * @param {string} text
+   * @param {{ ecmaVersion?: number | 'latest' } | null} [options]
+   */
+  parseForESLint(text, options) {
+    espree.parse(text, {
+      ecmaVersion:
+        typeof options?.ecmaVersion === 'number' ||
+        options?.ecmaVersion === 'latest'
+          ? options.ecmaVersion
+          : espree.latestEcmaVersion,
+      sourceType: 'script',
+    });
+    return tsParseForESLint(text, options);
+  },
+};
 
 const NODE_ONLY_GLOBALS = [
   'Buffer',
@@ -419,6 +464,32 @@ export default [
       'svelte/no-navigation-without-resolve': 'off',
     },
   },
+  {
+    files: ['**/*.svelte'],
+    rules: {
+      'no-var': 'error',
+      'svelte/prefer-const': 'error',
+      'svelte/button-has-type': 'error',
+      'svelte/no-target-blank': 'error',
+      'svelte/block-lang': ['error', { script: ['ts'] }],
+    },
+  },
+  {
+    files: ['**/*.{js,mjs,cjs}'],
+    ignores: ['**/*.svelte.js'],
+    rules: {
+      'no-var': 'error',
+      'prefer-const': 'error',
+    },
+  },
+  {
+    files: ['**/*.svelte.js'],
+    rules: {
+      'no-var': 'error',
+      'prefer-const': 'off',
+      'svelte/prefer-const': 'error',
+    },
+  },
   // Type-aware promise checks across all four TypeScript runtime projects
   {
     files: ['src/**/*.ts', 'src/**/*.svelte', 'static/**/*.js'],
@@ -603,6 +674,14 @@ export default [
           extraRules: [UNROLED_ARIA_LABEL_RULE],
         }),
       ],
+    },
+  },
+  // Classic browser scripts loaded without type="module"
+  {
+    files: ['static/**/*.js'],
+    languageOptions: {
+      parser: classicScriptParser,
+      sourceType: 'script',
     },
   },
   // Server, Node CLI scripts, and build/ORM config files
