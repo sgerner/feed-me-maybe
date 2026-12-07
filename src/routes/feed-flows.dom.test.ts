@@ -540,6 +540,18 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
     expect(env.container.textContent).toContain('First Feed');
     expect(env.container.textContent).toContain('Second Feed');
     expect(env.container.textContent).toContain('Continue (2)');
+    const addedSection = env.container.querySelector(
+      'section[aria-labelledby="onboarding-added-feeds-heading"]',
+    );
+    const addedHeading = addedSection?.querySelector(
+      'h2#onboarding-added-feeds-heading',
+    );
+    const addedList = addedSection?.querySelector('ul');
+    expect(addedHeading?.textContent?.trim()).toBe('Added feeds (2)');
+    expect(addedList?.getAttribute('tabindex')).toBe('0');
+    expect(addedList?.getAttribute('aria-labelledby')).toBe(
+      'onboarding-added-feeds-heading',
+    );
   });
 
   it('renders candidate selection in feeds/[id]/+page.svelte when PATCH returns multiple feeds and resubmits the confirmed stream', async () => {
