@@ -4072,4 +4072,93 @@ describe('AI configuration API', () => {
     resetCrawledReadyState();
     expect(enqueueAiBackfill({ now: now + 6_000, limit: 10 })).toBe(3);
   });
+
+  it('allows manual retryFailed and executes retried jobs when ai_enabled is false and active credentials exist while keeping non-manual jobs paused', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { runDueJobs } = await import('#lib/server/feed/job-queue.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    // Save valid provider config, then pause background AI
+    const saveRes = await post({
+      providerId: 'openai',
+      modelId: 'test-model',
+      config: { OPENAI_API_KEY: 'sk-paused-retry-test' },
+      customBaseUrl: 'http://127.0.0.1:11434/v1',
+      confirmCustomBaseUrl: true,
+    });
+    expect(saveRes.status).toBe(200);
+    const pauseRes = await post({ enabled: false });
+    expect(pauseRes.status).toBe(200);
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+       VALUES ('feed-paused-retry', 'https://paused-retry.example/rss', 'Paused Retry Feed', 1, ?, ?)`,
+    ).run(now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, published_at, fetched_at, created_at, updated_at)
+       VALUES
+         ('art-failed-manual', 'feed-paused-retry', 'https://paused-retry.example/1', 'Failed Story', 'Summary 1', '<p>Readable content for manual retry.</p>', ?, ?, ?, ?),
+         ('art-bg-queued', 'feed-paused-retry', 'https://paused-retry.example/2', 'Background Story', 'Summary 2', '<p>Readable content for background job.</p>', ?, ?, ?, ?)`,
+    ).run(now, now, now, now, now, now, now, now);
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, analysis_status, analysis_error, processed_at, created_at)
+       VALUES ('meta-failed-manual', 'art-failed-manual', 'failed', 'Transient error', ?, ?)`,
+    ).run(now - 5_000, now - 5_000);
+    // Pre-existing non-manual background job should NOT run while ai_enabled = 'false'
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, created_at)
+       VALUES ('job-bg-only', 'ai_process', 'queued', '{"articleId":"art-bg-queued","feedId":"feed-paused-retry"}', 0, 3, ?)`,
+    ).run(now - 10_000);
+
+    const retryRes = await post({ retryFailed: true });
+    expect(retryRes.status).toBe(200);
+    expect(await retryRes.json()).toMatchObject({ success: true, queued: 1 });
+
+    const fetchMock = vi.fn(async () =>
+      Response.json({
+        choices: [
+          {
+            finish_reason: 'stop',
+            message: {
+              content: JSON.stringify({
+                summary: 'Recovered summary while background AI paused.',
+                topics: ['Systems'],
+                entities: [],
+                contentType: 'analysis',
+                relevanceScore: 0.8,
+                noveltyScore: 0.7,
+                qualityScore: 0.85,
+                likelyUserInterest: 'high',
+                signals: [],
+                explanation: 'Manual retry succeeded.',
+              }),
+            },
+          },
+        ],
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await runDueJobs({ now: now + 1_000, maxJobs: 5, types: ['ai_process'] });
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const manualMeta = db
+      .prepare(
+        'SELECT analysis_status, summary FROM article_ai_metadata WHERE article_id = ?',
+      )
+      .get('art-failed-manual') as {
+      analysis_status: string;
+      summary: string;
+    };
+    expect(manualMeta).toEqual({
+      analysis_status: 'ready',
+      summary: 'Recovered summary while background AI paused.',
+    });
+
+    const bgJob = db
+      .prepare('SELECT status FROM jobs WHERE id = ?')
+      .get('job-bg-only') as { status: string };
+    expect(bgJob.status).toBe('queued');
+  });
 });

@@ -3284,20 +3284,27 @@
           if (
             cachedReader?.open &&
             cachedArticle?.id === detail.articleId &&
-            detail.upgraded
+            (detail.upgraded || typeof detail.aiSummary === 'string')
           ) {
-            if (detail.content) {
+            if (detail.content || typeof detail.aiSummary === 'string') {
               const updatedCached: OfflineArticle = {
                 ...cachedArticle,
-                content: detail.content,
-                body_origin: detail.bodyOrigin ?? 'crawled',
+                ...(detail.content
+                  ? {
+                      content: detail.content,
+                      body_origin: detail.bodyOrigin ?? 'crawled',
+                    }
+                  : {}),
                 ...(detail.imageUrl && !cachedArticle.image_url
                   ? { image_url: detail.imageUrl }
+                  : {}),
+                ...(typeof detail.aiSummary === 'string'
+                  ? { ai_summary: detail.aiSummary }
                   : {}),
               };
               cachedArticle = updatedCached;
               void cacheArticles(userId, [updatedCached]).catch(() => {});
-            } else {
+            } else if (detail.upgraded) {
               reconcileCachedReaderArticle(detail.articleId);
             }
           }

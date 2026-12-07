@@ -70,7 +70,6 @@
   let retryingFailures = $state(false);
   const retryAnalysesDisabled = $derived(
     retryingFailures ||
-      !aiEnabled ||
       !aiConfigured ||
       analysisCounts.failed + analysisCounts.skipped + aiJobCounts.failed === 0,
   );

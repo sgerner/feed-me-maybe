@@ -8,6 +8,7 @@ import {
   isArticleEligibleForInteractiveAi,
 } from '#lib/server/ai/eligibility.ts';
 import { hasArticleAnalysisText } from '#lib/server/ai/prompts.ts';
+import * as aiRuntime from '#lib/server/ai/runtime.ts';
 import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
@@ -794,6 +795,11 @@ export const load: PageServerLoad = async ({
   const readingCheckpoint = article.saved
     ? getReadingCheckpoint(params.id, db)
     : null;
+  const canSummarize =
+    'isManualAiConfigured' in aiRuntime &&
+    typeof aiRuntime.isManualAiConfigured === 'function'
+      ? aiRuntime.isManualAiConfigured(db)
+      : isAiProcessingConfigured(db);
 
   return {
     article,
@@ -803,6 +809,7 @@ export const load: PageServerLoad = async ({
     archiveFailed,
     markedReadOnOpen,
     crawlStatus,
+    canSummarize,
     previousServerStateAt,
     serverStateAt,
     previousServerRevision: preOpenSnapshot.revision,

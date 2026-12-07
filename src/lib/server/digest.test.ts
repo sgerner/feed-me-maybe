@@ -5870,4 +5870,85 @@ describe('weekly digest', () => {
       else process.env.APP_SECRET = previousSecret;
     }
   });
+
+  it('allows manual forceRefresh AI synthesis when ai_enabled is false and active credentials exist while keeping non-refresh loads heuristic', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const { getWeeklyDigestArticles } = await import('./digest');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+       VALUES ('feed-manual-digest', 'https://manual-digest.example/rss', 'Manual Digest Feed', 1, ?, ?)`,
+    ).run(now, now);
+    db.prepare(
+      `INSERT INTO articles
+         (id, feed_id, url, title, summary, content, published_at, fetched_at, heuristic_score, combined_score, created_at, updated_at)
+       VALUES
+         ('md-1', 'feed-manual-digest', 'https://manual-digest.example/1', 'Manual Briefing Story', 'Summary for manual refresh.', '<p>Detailed content for manual briefing refresh.</p>', ?, ?, 85, 85, ?, ?)`,
+    ).run(now - 3600_000, now - 3600_000, now, now);
+
+    const creds = encrypt(
+      JSON.stringify({ OPENAI_API_KEY: 'sk-manual-digest-key' }),
+    );
+    db.prepare(
+      `INSERT INTO provider_configs
+         (id, provider_id, model_id, api_key_encrypted, api_key_nonce, custom_base_url, enabled, created_at, updated_at)
+       VALUES ('cfg-manual-digest', 'openai', 'gpt-4o-mini', ?, ?, 'http://127.0.0.1:11434/v1', 1, ?, ?)`,
+    ).run(creds.encrypted, creds.nonce, now, now);
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'false', ?)",
+    ).run(now);
+
+    const fetchMock = vi.fn(async () =>
+      Response.json({
+        choices: [
+          {
+            finish_reason: 'stop',
+            message: {
+              content: JSON.stringify({
+                headline: 'Manual AI Briefing While Paused',
+                summary: 'Synthesized on explicit refresh.',
+                takeaways: [
+                  'Manual refresh succeeded while background AI is paused.',
+                ],
+                themes: [
+                  {
+                    name: 'Systems',
+                    summary: 'Key manual refresh theme.',
+                    articleIds: ['md-1'],
+                  },
+                ],
+                topSignal: [{ articleId: 'md-1', reason: 'Top signal story.' }],
+                worthYourTime: [],
+                whatChanged: [],
+                uncertainty: [],
+              }),
+            },
+          },
+        ],
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    // Non-refresh load stays heuristic and does not call AI provider
+    const passiveResult = await getWeeklyDigestArticles({
+      now,
+      windowDays: 7,
+      forceRefresh: false,
+    });
+    expect(passiveResult.aiGenerated).toBe(false);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // Explicit forceRefresh executes AI synthesis with active credentials
+    const manualRefresh = await getWeeklyDigestArticles({
+      now: now + 1000,
+      windowDays: 7,
+      forceRefresh: true,
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(manualRefresh.aiGenerated).toBe(true);
+    expect(manualRefresh.headline).toBe('Manual AI Briefing While Paused');
+  });
 });
