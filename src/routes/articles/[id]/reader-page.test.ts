@@ -2566,4 +2566,126 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
       ),
     ).toBeNull();
   });
+
+  it('renders dismissible Resume reading banner when server checkpoint exceeds local progress, scrolls without preference mutations, persists checkpoints, and auto-marks saved bookmarks read at 95% scroll', async () => {
+    const fetchCalls: Array<{ url: string; body: unknown }> = [];
+    const mounted = await mountReaderPage({
+      prefersReducedMotion: true,
+      articleOverrides: {
+        id: 'art-saved-cp',
+        saved: true,
+        read: false,
+      },
+      storedReadingProgress: {
+        'art-saved-cp': {
+          ratio: 0.1,
+          scrollTop: 80,
+          updatedAt: 1_700_000_000_000,
+        },
+      },
+      pageDataOverrides: {
+        markedReadOnOpen: false,
+        readingCheckpoint: {
+          ratio: 0.55,
+          headingId: 'deep-dive',
+          headingText: 'Deep Dive',
+          updatedAt: 1_700_000_050_000,
+        },
+      },
+      fetchImpl: async (input, init) => {
+        const url = typeof input === 'string' ? input : String(input);
+        const body =
+          typeof init?.body === 'string' ? JSON.parse(init.body) : null;
+        fetchCalls.push({ url, body });
+        if (url === '/api/article-state') {
+          return Response.json({
+            updatedCount: 1,
+            after: {
+              read: true,
+              saved: true,
+              hidden: false,
+              thumbsUp: false,
+              boosted: false,
+              thumbsDown: false,
+            },
+          });
+        }
+        return Response.json({ success: true });
+      },
+    });
+
+    const { target, mainEl, Event, flushUi, getToasts } = mounted;
+    expect(mainEl).not.toBeNull();
+    mainEl!.scrollHeight = 1400;
+    mainEl!.clientHeight = 400; // maxScroll = 1000
+    await flushUi();
+    await new Promise((r) => setTimeout(r, 15));
+    await flushUi();
+
+    assertAllVisibleLabelsMatchAccessibleNames(target);
+
+    // 1. Saved bookmark starts unread and renders inline Resume reading banner
+    const readToggleBtn = target.querySelector(
+      'button[aria-label="Read article"]',
+    ) as HTMLButtonElement;
+    expect(readToggleBtn?.getAttribute('aria-pressed')).toBe('false');
+
+    const banner = target.querySelector('[data-reading-checkpoint-banner]');
+    expect(banner).not.toBeNull();
+    expect(banner?.textContent).toContain('Resume reading');
+    expect(banner?.textContent).toContain('Deep Dive');
+    expect(banner?.textContent).toContain('55%');
+
+    const deepDiveHeading = target.querySelector(
+      '#user-content-deep-dive',
+    ) as HTMLElement;
+    expect(deepDiveHeading).not.toBeNull();
+    attachRect(mainEl!, { top: 0, height: 400 });
+    attachRect(deepDiveHeading, {
+      top: 590 - mainEl!.scrollTop,
+      height: 32,
+    });
+
+    // 2. Clicking Resume scrolls to #user-content-deep-dive, updates local progress, clears banner, and issues zero preference mutations
+    const resumeBtn = target.querySelector(
+      'button[data-resume-reading]',
+    ) as HTMLButtonElement;
+    expect(resumeBtn).not.toBeNull();
+    resumeBtn.click();
+    await flushUi();
+
+    expect(target.querySelector('[data-reading-checkpoint-banner]')).toBeNull();
+    expect(mainEl!.scrollTop).toBeGreaterThan(400);
+    expect(fetchCalls).toHaveLength(0);
+
+    // 3. Scrolling past 95% debounces reading_checkpoint persistence and silently marks saved bookmark as read
+    await new Promise((r) => setTimeout(r, 90)); // let auto programmatic scroll flag expire
+    mainEl!.scrollTop = 960; // 96% of maxScroll (1000)
+    mainEl!.dispatchEvent(new Event('scroll'));
+    await new Promise((r) => setTimeout(r, 30));
+    await flushUi();
+
+    const stateCall = fetchCalls.find((c) => c.url === '/api/article-state');
+    expect(stateCall).toBeDefined();
+    expect(stateCall?.body).toMatchObject({
+      articleId: 'art-saved-cp',
+      action: 'read',
+    });
+    expect(readToggleBtn?.getAttribute('aria-pressed')).toBe('true');
+    expect(getToasts()).toHaveLength(0);
+
+    // Wait for 1s checkpoint debounce to flush POST /api/interactions
+    await new Promise((r) => setTimeout(r, 1_050));
+    const checkpointCall = fetchCalls.find(
+      (c) =>
+        c.url === '/api/interactions' &&
+        (c.body as { type?: string } | null)?.type === 'reading_checkpoint',
+    );
+    expect(checkpointCall).toBeDefined();
+    expect(checkpointCall?.body).toMatchObject({
+      articleId: 'art-saved-cp',
+      type: 'reading_checkpoint',
+      ratio: 0.96,
+    });
+  });
 });

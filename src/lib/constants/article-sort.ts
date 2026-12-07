@@ -25,6 +25,7 @@ export type ArticleCursor = {
   revision?: number;
   ashId?: number;
   uiId?: number;
+  shId?: number;
   score?: number;
   timestamp: number;
   id: string;
@@ -51,5 +52,30 @@ export function parseStrictArticleSort(
   }
   if (value === 'newest' || value === 'latest') return 'newest';
   if (value === 'oldest') return 'oldest';
+  throw new ArticleCursorError('sort must be ranked, newest, or oldest');
+}
+
+export function parseSavedArticleSort(
+  value: string | null | undefined,
+): ArticleSort {
+  if (value === 'ranked') return 'ranked';
+  if (value === 'oldest') return 'oldest';
+  return 'newest';
+}
+
+export function parseStrictSavedArticleSort(
+  value: string | null | undefined,
+): ArticleSort {
+  if (
+    value === null ||
+    value === undefined ||
+    value === '' ||
+    value === 'newest' ||
+    value === 'latest'
+  ) {
+    return 'newest';
+  }
+  if (value === 'oldest') return 'oldest';
+  if (value === 'ranked') return 'ranked';
   throw new ArticleCursorError('sort must be ranked, newest, or oldest');
 }

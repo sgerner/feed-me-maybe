@@ -39,7 +39,13 @@ import {
   getArticleHideReason,
   hasExplicitHide,
 } from '#lib/server/preferences.ts';
-import { applyArticleState } from '#lib/server/article-state.ts';
+import {
+  applyArticleState,
+  captureStateSnapshot,
+  getServerStateWatermark,
+  verifyClientStateAnchor,
+} from '#lib/server/article-state.ts';
+import { getReadingCheckpoint } from '#lib/server/interactions.ts';
 import { fetchArchivedArticle, isGarbageContent } from '#lib/server/archive.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
@@ -389,6 +395,7 @@ export const load: PageServerLoad = async ({
   locals,
   url,
   isDataRequest,
+  request,
 }) => {
   if (!locals.sessionId) {
     throw error(401, 'Unauthorized');
@@ -447,15 +454,29 @@ export const load: PageServerLoad = async ({
       );
 
   const wasOpenable =
+    !article.saved &&
     !article.read &&
     !article.hidden &&
     !article.rejected &&
     !article.thumbs_down;
+  const clientAnchor =
+    request?.headers?.get('x-offline-state-anchor') ??
+    url?.searchParams?.get('stateAnchor') ??
+    url?.searchParams?.get('anchor');
+  const stateAnchorPresent = verifyClientStateAnchor(clientAnchor, db);
+  const preOpenSnapshot = captureStateSnapshot(db);
+  const previousServerStateAt = getServerStateWatermark();
   let markedReadOnOpen = false;
   if (wasOpenable) {
     applyArticleState({ articleIds: [params.id], action: 'open' });
     markedReadOnOpen = true;
   }
+  const postOpenSnapshot = markedReadOnOpen
+    ? captureStateSnapshot(db)
+    : preOpenSnapshot;
+  const serverStateAt = markedReadOnOpen
+    ? getServerStateWatermark()
+    : previousServerStateAt;
 
   // Read state, scores, and explicit-hide flag after `open` so `read = 1` and
   // any `hide_on_open` state are already committed before extraction runs.
@@ -698,6 +719,10 @@ export const load: PageServerLoad = async ({
     }
   }
 
+  const readingCheckpoint = article.saved
+    ? getReadingCheckpoint(params.id, db)
+    : null;
+
   return {
     article,
     effectiveMode,
@@ -706,5 +731,14 @@ export const load: PageServerLoad = async ({
     archiveFailed,
     markedReadOnOpen,
     crawlStatus,
+    previousServerStateAt,
+    serverStateAt,
+    previousServerRevision: preOpenSnapshot.revision,
+    serverRevision: postOpenSnapshot.revision,
+    stateLineageId: postOpenSnapshot.stateLineageId,
+    previousStateHistoryAnchor: preOpenSnapshot.historyAnchor,
+    stateHistoryAnchor: postOpenSnapshot.historyAnchor,
+    ...(stateAnchorPresent !== undefined ? { stateAnchorPresent } : {}),
+    readingCheckpoint,
   };
 };

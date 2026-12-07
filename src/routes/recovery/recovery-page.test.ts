@@ -506,6 +506,10 @@ describe('/recovery +page.svelte restores beyond the 100-item cached slice', () 
         'export const addToast = (...args) => globalThis.__recoveryPageTestMocks.addToast(...args);',
         'export const redirectToLoginOnUnauthorized = (...args) => globalThis.__recoveryPageTestMocks.redirectToLoginOnUnauthorized(...args);',
         'export const fetchWithCsrf = (...args) => globalThis.__recoveryPageTestMocks.fetchWithCsrf(...args);',
+        'export const getStoredStateAnchorHeader = async () => ({});',
+        'export const hasMutationWatermarkPayload = () => false;',
+        'export const extractMutationWatermarkMetadata = () => ({});',
+        'export const recordMutationWatermarkAndRefreshIfRolledBack = async () => {};',
         'export const buildRecoveryUrlSearch = (...args) => globalThis.__recoveryPageTestMocks.recoveryClient.buildRecoveryUrlSearch(...args);',
         'export const compareRecoveryOrder = (...args) => globalThis.__recoveryPageTestMocks.recoveryClient.compareRecoveryOrder(...args);',
         'export const describeRecoveryEmptyState = (...args) => globalThis.__recoveryPageTestMocks.recoveryClient.describeRecoveryEmptyState(...args);',
@@ -562,7 +566,7 @@ describe('/recovery +page.svelte restores beyond the 100-item cached slice', () 
         `from ${JSON.stringify(loadingStateUrl)}`,
       )
       .replace(
-        /from\s+['"](\$app\/navigation|\$app\/state|#lib\/stores\/toast\.svelte\.ts|#lib\/client\/auth\.ts|#lib\/client\/csrf\.ts|#lib\/client\/recovery\.ts|#lib\/utils\/focus\.ts|#lib\/offline\/index\.ts|#lib\/reader-queue\.ts)['"]/g,
+        /from\s+['"](\$app\/navigation|\$app\/state|#lib\/stores\/toast\.svelte\.ts|#lib\/client\/auth\.ts|#lib\/client\/csrf\.ts|#lib\/client\/watermark-sync\.ts|#lib\/client\/recovery\.ts|#lib\/utils\/focus\.ts|#lib\/offline\/index\.ts|#lib\/reader-queue\.ts)['"]/g,
         `from ${JSON.stringify(stubsUrl)}`,
       );
 

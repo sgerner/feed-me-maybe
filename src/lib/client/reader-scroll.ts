@@ -8,12 +8,63 @@ export const READING_PROGRESS_STORAGE_KEY = 'feed-me-maybe:reading-progress';
 export const MAX_READING_PROGRESS_ENTRIES = 200;
 export const READING_PROGRESS_DEBOUNCE_MS = 150;
 export const ACTIVE_HEADING_OFFSET_PX = 96;
+export const SAVED_READ_COMPLETION_RATIO = 0.95;
+export const READING_CHECKPOINT_DEBOUNCE_MS = 1_000;
+export const RESUME_CHECKPOINT_MIN_RATIO = 0.05;
+export const RESUME_CHECKPOINT_MIN_DELTA = 0.05;
 
 export type SavedReadingProgress = {
   ratio: number;
   scrollTop: number;
   updatedAt: number;
 };
+
+export type ReadingCheckpointData = {
+  ratio: number;
+  headingId: string | null;
+  headingText: string | null;
+  updatedAt: number;
+};
+
+export function hasReachedSavedReadThreshold(
+  scrollTop: number,
+  maxScroll: number,
+): boolean {
+  if (
+    !Number.isFinite(scrollTop) ||
+    !Number.isFinite(maxScroll) ||
+    maxScroll <= 0
+  ) {
+    return false;
+  }
+  return scrollTop / maxScroll >= SAVED_READ_COMPLETION_RATIO;
+}
+
+export function shouldShowResumeCheckpointBanner(
+  serverCheckpoint: ReadingCheckpointData | null | undefined,
+  localProgress: Pick<SavedReadingProgress, 'ratio'> | null | undefined,
+): boolean {
+  if (
+    !serverCheckpoint ||
+    typeof serverCheckpoint.ratio !== 'number' ||
+    !Number.isFinite(serverCheckpoint.ratio)
+  ) {
+    return false;
+  }
+  if (
+    serverCheckpoint.ratio < RESUME_CHECKPOINT_MIN_RATIO ||
+    serverCheckpoint.ratio >= 0.99
+  ) {
+    return false;
+  }
+  const localRatio =
+    localProgress &&
+    typeof localProgress.ratio === 'number' &&
+    Number.isFinite(localProgress.ratio)
+      ? Math.min(1, Math.max(0, localProgress.ratio))
+      : 0;
+  return serverCheckpoint.ratio - localRatio >= RESUME_CHECKPOINT_MIN_DELTA;
+}
 
 export type StorageLike = Pick<Storage, 'getItem' | 'setItem'>;
 

@@ -25,6 +25,16 @@ import {
   isValidMutationCsrf,
   setCsrfCookie,
 } from '#lib/server/auth/csrf.ts';
+import {
+  applyPrivateTokenHeaders,
+  extractRequestTokenCredentials,
+  isAllowlistedReadApiRoute,
+  isReadOnlyHttpMethod,
+  isSyndicationRoute,
+  NO_REFERRER_POLICY,
+  PRIVATE_NO_STORE_CACHE_CONTROL,
+  validateReadToken,
+} from '#lib/server/auth/tokens.ts';
 
 if (!building) {
   initializeDatabase();
@@ -68,6 +78,8 @@ function isOnboardingBypassPath(pathname: string): boolean {
     pathname.startsWith('/settings/') ||
     pathname === '/api/settings' ||
     pathname.startsWith('/api/settings/') ||
+    pathname === '/api/tokens' ||
+    pathname.startsWith('/api/tokens/') ||
     pathname === '/api/feeds' ||
     pathname.startsWith('/api/feeds/') ||
     pathname === '/api/opml' ||
@@ -92,6 +104,79 @@ function isPwaAssetPath(pathname: string): boolean {
 }
 
 export const handle: Handle = async ({ event, resolve }) => {
+  const tokenCredentials = extractRequestTokenCredentials(
+    event.request,
+    event.url,
+  );
+  const hasTokenCredential = tokenCredentials.kind !== 'none';
+  const syndicationPath = isSyndicationRoute(event.url.pathname);
+
+  if (hasTokenCredential) {
+    const buildTokenErrorResponse = (
+      body: Record<string, string>,
+      status: 401 | 403,
+    ): Response =>
+      new Response(JSON.stringify(body), {
+        status,
+        headers: {
+          'Content-Type': 'application/json',
+          'Cache-Control': PRIVATE_NO_STORE_CACHE_CONTROL,
+          'Referrer-Policy': NO_REFERRER_POLICY,
+        },
+      });
+
+    if (tokenCredentials.kind === 'invalid') {
+      return buildTokenErrorResponse({ error: 'Unauthorized' }, 401);
+    }
+
+    // Query-string token auth is strictly restricted to outbound syndication feeds.
+    if (tokenCredentials.usedQueryParam && !syndicationPath) {
+      return buildTokenErrorResponse({ error: 'Unauthorized' }, 401);
+    }
+
+    const validatedToken = validateReadToken(tokenCredentials.secret, {
+      source: tokenCredentials.source,
+    });
+    if (!validatedToken) {
+      return buildTokenErrorResponse({ error: 'Unauthorized' }, 401);
+    }
+
+    // Reject all mutating HTTP methods (POST, PUT, PATCH, DELETE, etc.) using read tokens.
+    if (!isReadOnlyHttpMethod(event.request.method)) {
+      return buildTokenErrorResponse(
+        { error: 'Read tokens only permit GET and HEAD requests' },
+        403,
+      );
+    }
+
+    if (syndicationPath) {
+      if (validatedToken.scope !== 'feeds' && validatedToken.scope !== 'api') {
+        return buildTokenErrorResponse(
+          { error: 'Token scope does not permit feed access' },
+          403,
+        );
+      }
+    } else if (isAllowlistedReadApiRoute(event.url.pathname)) {
+      if (validatedToken.scope !== 'api') {
+        return buildTokenErrorResponse(
+          { error: 'Token scope does not permit API access' },
+          403,
+        );
+      }
+    } else {
+      return buildTokenErrorResponse(
+        { error: 'Read tokens are not permitted on this endpoint' },
+        403,
+      );
+    }
+
+    event.locals.readToken = validatedToken;
+    event.locals.userId = validatedToken.userId || 'admin';
+
+    const tokenResponse = await resolve(event);
+    return applyPrivateTokenHeaders(tokenResponse);
+  }
+
   const secureCookie = shouldUseSecureCookies(event);
   const stagedSetCookies: string[] = [];
   const stageCookieHeader = (
@@ -115,16 +200,16 @@ export const handle: Handle = async ({ event, resolve }) => {
   let csrfToken = existingCsrfCookie || createCsrfToken();
   const issueCsrfCookie = (
     token: string,
-    persistOnEvent = !isApiAuthEndpoint,
+    persistOnEvent = !isApiAuthEndpoint && !syndicationPath,
   ) => {
     if (persistOnEvent) {
       event.cookies.set(CSRF_COOKIE_NAME, token, csrfCookieOptions);
     }
-    if (event.url.pathname !== '/api/login') {
+    if (event.url.pathname !== '/api/login' && !syndicationPath) {
       stageCookieHeader(CSRF_COOKIE_NAME, token, csrfCookieOptions);
     }
   };
-  if (!existingCsrfCookie) {
+  if (!existingCsrfCookie && !syndicationPath) {
     issueCsrfCookie(csrfToken);
   }
 
@@ -161,7 +246,7 @@ export const handle: Handle = async ({ event, resolve }) => {
           maxAge: 0,
         });
       }
-      if (existingCsrfCookie) {
+      if (existingCsrfCookie && !syndicationPath) {
         csrfToken = createCsrfToken();
         issueCsrfCookie(csrfToken);
       }
@@ -174,7 +259,10 @@ export const handle: Handle = async ({ event, resolve }) => {
   ): Response => {
     const headers = new Headers({
       'Content-Type': 'application/json',
-      'Cache-Control': 'no-store',
+      'Cache-Control': syndicationPath
+        ? PRIVATE_NO_STORE_CACHE_CONTROL
+        : 'no-store',
+      ...(syndicationPath ? { 'Referrer-Policy': NO_REFERRER_POLICY } : {}),
     });
     for (const cookieHeader of stagedSetCookies) {
       headers.append('Set-Cookie', cookieHeader);
@@ -198,7 +286,7 @@ export const handle: Handle = async ({ event, resolve }) => {
   const publicPaths = new Set(['/login', '/api/login', '/api/logout']);
   const isPublicPath =
     publicPaths.has(event.url.pathname) || isPwaAssetPath(event.url.pathname);
-  const isApiRoute = event.url.pathname.startsWith('/api/');
+  const isApiRoute = event.url.pathname.startsWith('/api/') || syndicationPath;
 
   if (!event.locals.sessionId && !isPublicPath) {
     if (isApiRoute) {

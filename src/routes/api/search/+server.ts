@@ -1,4 +1,5 @@
 import type { RequestHandler } from './$types';
+import { hasReadApiAuth } from '#lib/server/auth/tokens.ts';
 import {
   searchArticles,
   SearchQueryError,
@@ -14,7 +15,7 @@ function parseLimit(value: string | null): number | undefined {
 }
 
 export const GET: RequestHandler = async ({ locals, url }) => {
-  if (!locals.sessionId)
+  if (!hasReadApiAuth(locals))
     return Response.json({ error: 'Unauthorized' }, { status: 401 });
 
   try {
@@ -38,4 +39,13 @@ export const GET: RequestHandler = async ({ locals, url }) => {
     console.error('[api/search] failed', error);
     return Response.json({ error: 'Search failed' }, { status: 500 });
   }
+};
+
+export const HEAD: RequestHandler = async (event) => {
+  const response = await GET(event);
+  return new Response(null, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers,
+  });
 };

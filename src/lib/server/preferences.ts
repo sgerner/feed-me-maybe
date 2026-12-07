@@ -8,6 +8,12 @@ import {
   refreshCombinedScore,
 } from '#lib/server/scoring.ts';
 import { sqlArticleCrawlUnsettled } from '#lib/server/feed/enrichment-sql.ts';
+import {
+  captureEffectiveScores,
+  computeEffectiveArticleScore,
+  recordScoreChangesFromBeforeMap,
+  withScoreHistorySuppressed,
+} from '#lib/server/score-history.ts';
 
 type ArticleContext = {
   id: string;
@@ -2659,6 +2665,11 @@ export function reconcileAutoHiddenArticlesWithDetails(options?: {
         ).run(now, ...chunk);
       }
     } else {
+      const beforeUnhiddenScores = captureEffectiveScores(
+        db,
+        unhiddenRows.map((row) => row.id),
+      );
+      const afterUnhiddenScores = new Map<string, number>();
       for (let offset = 0; offset < unhiddenRows.length; offset += 200) {
         const chunk = unhiddenRows.slice(offset, offset + 200);
         const valuesSql = chunk.map(() => '(?, ?, ?)').join(', ');
@@ -2667,6 +2678,10 @@ export function reconcileAutoHiddenArticlesWithDetails(options?: {
             row,
             prefStates.get(row.id),
             false,
+          );
+          afterUnhiddenScores.set(
+            row.id,
+            computeEffectiveArticleScore(heuristicScore, combinedScore),
           );
           return [row.id, heuristicScore, combinedScore];
         });
@@ -2685,10 +2700,20 @@ export function reconcileAutoHiddenArticlesWithDetails(options?: {
            WHERE articles.id = recovered.id`,
         ).run(...params, now);
       }
+      recordScoreChangesFromBeforeMap(db, beforeUnhiddenScores, {
+        now,
+        reason: 'preference',
+        afterScores: afterUnhiddenScores,
+      });
     }
   }
 
   if (!skipScoreUpdate && remainingAutoHiddenRows.length > 0) {
+    const beforeRemainingScores = captureEffectiveScores(
+      db,
+      remainingAutoHiddenRows.map((row) => row.id),
+    );
+    const afterRemainingScores = new Map<string, number>();
     for (
       let offset = 0;
       offset < remainingAutoHiddenRows.length;
@@ -2701,6 +2726,10 @@ export function reconcileAutoHiddenArticlesWithDetails(options?: {
           row,
           prefStates.get(row.id),
           false,
+        );
+        afterRemainingScores.set(
+          row.id,
+          computeEffectiveArticleScore(heuristicScore, combinedScore),
         );
         return [row.id, heuristicScore, combinedScore];
       });
@@ -2715,6 +2744,11 @@ export function reconcileAutoHiddenArticlesWithDetails(options?: {
          WHERE articles.id = scores.id`,
       ).run(...params);
     }
+    recordScoreChangesFromBeforeMap(db, beforeRemainingScores, {
+      now,
+      reason: 'preference',
+      afterScores: afterRemainingScores,
+    });
   }
 
   for (
@@ -3353,12 +3387,21 @@ export function updateHeuristicScore(
   } = {},
 ): void {
   const db = options.db ?? getDb();
+  const beforeScores = captureEffectiveScores(db, [articleId]);
   const score = calculateHeuristicScore(articleId, options);
   db.prepare('UPDATE articles SET heuristic_score = ? WHERE id = ?').run(
     score,
     articleId,
   );
-  refreshCombinedScore(articleId, db);
+  const combined = withScoreHistorySuppressed(() =>
+    refreshCombinedScore(articleId, db),
+  );
+  recordScoreChangesFromBeforeMap(db, beforeScores, {
+    now: options.now,
+    afterScores: new Map([
+      [articleId, computeEffectiveArticleScore(score, combined)],
+    ]),
+  });
 }
 
 type BatchScoringRow = ArticleContext & {
@@ -3494,6 +3537,11 @@ function scoreLoadedArticlesBatch(
     ignoreBodyContentIds,
   );
 
+  const beforeScores = captureEffectiveScores(
+    db,
+    rows.map((row) => row.id),
+  );
+  const afterScores = new Map<string, number>();
   const updates: Array<{
     id: string;
     heuristicScore: number;
@@ -3504,6 +3552,10 @@ function scoreLoadedArticlesBatch(
       row,
       preferenceStates.get(row.id),
       explicitlyHidden.has(row.id),
+    );
+    afterScores.set(
+      row.id,
+      computeEffectiveArticleScore(heuristicScore, combinedScore),
     );
     updates.push({ id: row.id, heuristicScore, combinedScore });
   }
@@ -3527,6 +3579,7 @@ function scoreLoadedArticlesBatch(
        WHERE articles.id = scores.id`,
     ).run(...params);
   }
+  recordScoreChangesFromBeforeMap(db, beforeScores, { now, afterScores });
 
   return preferenceStates;
 }

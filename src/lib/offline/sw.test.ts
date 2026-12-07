@@ -10,6 +10,15 @@ const workerMocks = vi.hoisted(() => {
 
   const routes: RouteEntry[] = [];
   const meta = new Map<string, string | number>();
+  const stores = new Map<string, Map<string, Record<string, unknown>>>([
+    ['articles', new Map()],
+    ['digests', new Map()],
+    ['outbox', new Map()],
+  ]);
+  const keyFor = (record: unknown): string => {
+    const entry = record as { key?: string; id?: string };
+    return entry.key ?? entry.id ?? '';
+  };
   const listeners = new Map<string, Array<(event: unknown) => void>>();
   const cacheFirstConfigs: Array<Record<string, unknown>> = [];
   const getCacheKeyForURL = vi.fn<(url: string) => string | null>(() => null);
@@ -44,12 +53,15 @@ const workerMocks = vi.hoisted(() => {
   return {
     routes,
     meta,
+    stores,
+    keyFor,
     listeners,
     cacheFirstConfigs,
     getCacheKeyForURL,
     navigatorState,
     reset() {
       meta.clear();
+      for (const store of stores.values()) store.clear();
       getCacheKeyForURL.mockReset();
       getCacheKeyForURL.mockReturnValue(null);
       navigatorState.onLine = true;
@@ -110,11 +122,45 @@ vi.mock('./db', () => ({
   putMetaValue: vi.fn(async (key: string, value: string | number) => {
     workerMocks.meta.set(key, value);
   }),
-  clearOfflineStores: vi.fn(async () => workerMocks.meta.clear()),
-  getAllRecords: vi.fn(async () => []),
-  putRecords: vi.fn(async () => undefined),
-  replaceRecords: vi.fn(async () => undefined),
-  settleOutboxReplay: vi.fn(async () => undefined),
+  clearOfflineStores: vi.fn(async () => {
+    workerMocks.meta.clear();
+    for (const store of workerMocks.stores.values()) store.clear();
+  }),
+  getAllRecords: vi.fn(async (name: string) => [
+    ...(workerMocks.stores.get(name)?.values() ?? []),
+  ]),
+  putRecords: vi.fn(async (name: string, records: unknown[]) => {
+    const store = workerMocks.stores.get(name);
+    if (!store) return;
+    for (const record of records) {
+      store.set(workerMocks.keyFor(record), record as Record<string, unknown>);
+    }
+  }),
+  replaceRecords: vi.fn(
+    async (name: string, records: unknown[], removed: string[]) => {
+      const store = workerMocks.stores.get(name);
+      if (!store) return;
+      for (const key of removed) store.delete(key);
+      for (const record of records) {
+        store.set(
+          workerMocks.keyFor(record),
+          record as Record<string, unknown>,
+        );
+      }
+    },
+  ),
+  settleOutboxReplay: vi.fn(
+    async (updated: unknown[], removedIds: string[]) => {
+      const store = workerMocks.stores.get('outbox')!;
+      for (const id of removedIds) store.delete(id);
+      for (const record of updated) {
+        store.set(
+          workerMocks.keyFor(record),
+          record as Record<string, unknown>,
+        );
+      }
+    },
+  ),
 }));
 
 import type { CachedLayoutFeedSummary } from './types';
@@ -363,5 +409,177 @@ describe('service worker synthetic SvelteKit __data.json fallback', () => {
     }
     await replayPromise;
     expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('calls refreshOfflineArticleBodies and replays re-queued saves when Background Sync save replay hits HTTP 404 rollback', async () => {
+    const t0 = 1_710_500_000_000;
+    workerMocks.meta.set('active-scope', 'admin');
+    workerMocks.meta.set('cache-version', 'v1');
+    workerMocks.meta.set('server-state-at:admin', t0 + 5_000);
+    workerMocks.meta.set('server-state-lineage:admin', 'lineage-1');
+    workerMocks.meta.set('server-state-revision:admin', 5);
+    workerMocks.meta.set('server-state-anchor:admin', 'op-post-5');
+
+    workerMocks.stores.get('articles')!.set('admin\u0000bm-pre-saved-post', {
+      key: 'admin\u0000bm-pre-saved-post',
+      id: 'bm-pre-saved-post',
+      scope: 'admin',
+      cacheVersion: 'v1',
+      url: 'https://example.com/bm-pre-saved-post',
+      title: 'Pre-backup Story Saved Post-Backup',
+      content: '<p>Cached pre-backup story body</p>',
+      saved: true,
+      saved_at: t0 + 4_000,
+      syncedServerStateAt: t0 + 5_000,
+      updatedAt: t0 + 5_000,
+    });
+    workerMocks.stores.get('articles')!.set('admin\u0000art-post-404', {
+      key: 'admin\u0000art-post-404',
+      id: 'art-post-404',
+      scope: 'admin',
+      cacheVersion: 'v1',
+      url: 'https://example.com/art-post-404',
+      title: 'Post-backup Story Queued Offline',
+      content: '<article><p>Protected offline HTML body</p></article>',
+      saved: true,
+      saved_at: t0 + 6_000,
+      local_only: true,
+      updatedAt: t0 + 6_000,
+    });
+    workerMocks.stores.get('outbox')!.set('mut-404', {
+      id: 'mut-404',
+      idempotencyKey: 'idem-404',
+      scope: 'admin',
+      articleId: 'art-post-404',
+      type: 'save',
+      dedupeKey: 'art-post-404:save',
+      sequence: 1,
+      queuedAt: t0 + 6_000,
+      attempts: 0,
+      nextAttemptAt: t0 + 6_000,
+      state: 'pending',
+    });
+
+    const calls: Array<{
+      url: string;
+      method: string;
+      anchor: string | null;
+      articleId?: string;
+    }> = [];
+    const fetchSpy = vi.fn<typeof fetch>(async (input, init) => {
+      const url =
+        typeof input === 'string'
+          ? input
+          : input instanceof URL
+            ? input.href
+            : input.url;
+      const headers = new Headers(init?.headers);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      const anchor = headers.get('X-Offline-State-Anchor');
+      if (url.endsWith('/api/interactions')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          articleId?: string;
+        };
+        calls.push({ url, method, anchor, articleId: body.articleId });
+        if (body.articleId === 'art-post-404') {
+          return Response.json(
+            {
+              error: 'Article not found',
+              serverStateAt: t0 + 1_000,
+              serverRevision: 2,
+              stateLineageId: 'lineage-1',
+              stateHistoryAnchor: 'op-pre-2',
+              stateAnchorPresent: false,
+            },
+            { status: 404 },
+          );
+        }
+        if (body.articleId === 'bm-pre-saved-post') {
+          return Response.json({
+            success: true,
+            operationId: 'op-resaved-3',
+            previousServerStateAt: t0 + 1_000,
+            serverStateAt: t0 + 7_000,
+            previousServerRevision: 2,
+            serverRevision: 3,
+            stateLineageId: 'lineage-1',
+            previousStateHistoryAnchor: 'op-pre-2',
+            stateHistoryAnchor: 'op-resaved-3',
+            stateAnchorPresent: true,
+          });
+        }
+      }
+      if (url.endsWith('/api/offline/articles') && method === 'GET') {
+        calls.push({ url, method, anchor });
+        return Response.json({
+          articles: [
+            {
+              id: 'bm-pre-saved-post',
+              url: 'https://example.com/bm-pre-saved-post',
+              title: 'Pre-backup Story Saved Post-Backup',
+              content: '<p>Cached pre-backup story body</p>',
+              saved: false,
+            },
+          ],
+          savedArticles: [],
+          savedArticleIds: [],
+          historyArticles: [],
+          recoveryArticles: [],
+          digests: [],
+          snapshotAt: t0 + 6_500,
+          serverStateAt: t0 + 1_000,
+          serverRevision: 2,
+          stateLineageId: 'lineage-1',
+          stateHistoryAnchor: 'op-pre-2',
+          stateAnchorPresent: false,
+        });
+      }
+      throw new Error(`Unexpected SW fetch: ${method} ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const syncListeners = workerMocks.listeners.get('sync') ?? [];
+    expect(syncListeners.length).toBeGreaterThan(0);
+
+    let syncPromise: Promise<unknown> | undefined;
+    for (const listener of syncListeners) {
+      listener({
+        tag: 'feed-me-maybe-outbox-v1',
+        waitUntil: (promise: Promise<unknown>) => {
+          syncPromise = promise;
+        },
+      });
+    }
+    await syncPromise;
+
+    // 1) Initial 404 save replay -> 2) GET /api/offline/articles snapshot refresh -> 3) Immediate replay of re-queued bm-pre-saved-post:save
+    expect(
+      calls.map(
+        (c) => `${c.method} ${c.url}${c.articleId ? ` (${c.articleId})` : ''}`,
+      ),
+    ).toEqual([
+      'POST /api/interactions (art-post-404)',
+      'GET /api/offline/articles',
+      'POST /api/interactions (bm-pre-saved-post)',
+    ]);
+
+    // Retained 404 post-backup bookmark and its full HTML body remain protected in IndexedDB
+    const retainedPost = workerMocks.stores
+      .get('articles')!
+      .get('admin\u0000art-post-404') as
+      { saved?: boolean; local_only?: boolean; content?: string } | undefined;
+    expect(retainedPost?.saved).toBe(true);
+    expect(retainedPost?.local_only).toBe(true);
+    expect(retainedPost?.content).toContain('Protected offline HTML body');
+
+    // Outbox retains only the 404-deferred post-backup save; bm-pre-saved-post was re-queued and synced
+    const remainingOutbox = [
+      ...workerMocks.stores.get('outbox')!.values(),
+    ] as Array<{ articleId: string; blockedStatus?: number }>;
+    expect(remainingOutbox).toHaveLength(1);
+    expect(remainingOutbox[0]).toMatchObject({
+      articleId: 'art-post-404',
+      blockedStatus: 404,
+    });
   });
 });

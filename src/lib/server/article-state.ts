@@ -26,14 +26,21 @@ import {
 } from '#lib/server/search.ts';
 import {
   bumpServerStateRevision,
+  captureStateSnapshot,
   getServerStateRevision,
+  verifyClientStateAnchor,
 } from '#lib/server/state-revision.ts';
+import { withScoreMutationContext } from '#lib/server/score-history.ts';
 import { getUnreadableCredentialError } from '#lib/server/webhook-credentials.ts';
 import * as webhooksMod from '#lib/server/webhooks.ts';
 import type { WebhookEvent } from '#lib/server/webhooks.ts';
 import { buildArticleWebhookPayloadsBatch } from '#lib/server/webhook-payload.ts';
 
-export { getServerStateRevision };
+export {
+  captureStateSnapshot,
+  getServerStateRevision,
+  verifyClientStateAnchor,
+};
 
 export const ARTICLE_STATE_ACTIONS = [
   'read',
@@ -99,7 +106,14 @@ export type UndoResult = {
   operationId: string;
   idempotencyKey: string;
   alreadyUndone: boolean;
+  previousServerStateAt: number;
+  serverStateAt: number;
+  previousServerRevision: number;
   serverRevision: number;
+  stateLineageId: string;
+  previousStateHistoryAnchor: string | null;
+  stateHistoryAnchor: string | null;
+  stateAnchorPresent?: boolean;
   restoredArticleIds: string[];
   conflicts: string[];
 };
@@ -1138,7 +1152,7 @@ const MANUAL_INTERACTION_WATERMARK_PREDICATE =
 const ARTICLE_SAVED_WATERMARK_TS =
   '(CASE WHEN saved_at IS NOT NULL THEN saved_at ELSE 0 END)';
 const ARTICLE_SAVED_FALLBACK_WATERMARK_TS =
-  '(CASE WHEN saved = 1 THEN CASE WHEN updated_at IS NOT NULL THEN updated_at WHEN created_at IS NOT NULL THEN created_at WHEN fetched_at IS NOT NULL THEN fetched_at ELSE 0 END ELSE 0 END)';
+  '(CASE WHEN saved = 1 THEN CASE WHEN saved_at IS NOT NULL THEN saved_at WHEN created_at IS NOT NULL THEN created_at WHEN fetched_at IS NOT NULL THEN fetched_at ELSE 0 END ELSE 0 END)';
 const ARTICLE_REJECTED_WATERMARK_TS =
   '(CASE WHEN rejected_at IS NOT NULL THEN rejected_at ELSE 0 END)';
 const ARTICLE_UNCLEARED_READ_WATERMARK_TS =
@@ -1545,11 +1559,15 @@ export function applyArticleState(
       const pendingUpdates: ArticleStateUpdateRow[] = [];
       const changedLookupIds: string[] = [];
       const openHideClearedIds: string[] = [];
+      const unsavedCleanupIds: string[] = [];
       for (const item of planned) {
         if (!item.changed) continue;
         changedLookupIds.push(item.articleId);
         if (item.clearingOpenHide) {
           openHideClearedIds.push(item.articleId);
+        }
+        if (item.before.saved && !item.next.saved) {
+          unsavedCleanupIds.push(item.articleId);
         }
         const shouldClearClearedAt =
           (item.before.hidden && !item.next.hidden) ||
@@ -1569,6 +1587,14 @@ export function applyArticleState(
 
       batchUpdateArticles(pendingUpdates, now);
       batchMarkOpenAutoHideUndone(openHideClearedIds, operationId, now);
+      if (unsavedCleanupIds.length > 0) {
+        const placeholders = unsavedCleanupIds.map(() => '?').join(', ');
+        db.prepare(
+          `DELETE FROM user_interactions
+           WHERE interaction_type = 'reading_checkpoint'
+             AND article_id IN (${placeholders})`,
+        ).run(...unsavedCleanupIds);
+      }
 
       // Compatibility triggers can fill missing timestamps on older rows.
       const afterStates =
@@ -1794,7 +1820,9 @@ export function applyArticleState(
         }
 
         if (repeatChangedIds.length > 0) {
-          updateHeuristicScores(repeatChangedIds);
+          withScoreMutationContext({ db, reason: 'hide_on_open' }, () => {
+            updateHeuristicScores(repeatChangedIds);
+          });
         }
       } else if (
         input.action === 'unread' ||
@@ -1824,15 +1852,24 @@ export function applyArticleState(
               }),
             })),
           );
-          const refresh = refreshRankingAfterReversal({
-            articleIds: changedArticleIds,
-            changedFeatureKeys: [...reversedFeatures],
-            visibleArticleIds: input.visibleArticleIds,
-            includeFeedSiblings: input.action !== 'unread',
-            preserveHiddenArticleIds,
-            allowAutoHideReconcileUnhide: reversedNegativeFeedback,
-            wakePoller: false,
-          });
+          const refresh = withScoreMutationContext(
+            {
+              db,
+              reason: input.action === 'unread' ? 'unread' : 'reversal',
+              triggerArticleId:
+                changedArticleIds.length === 1 ? changedArticleIds[0] : null,
+            },
+            () =>
+              refreshRankingAfterReversal({
+                articleIds: changedArticleIds,
+                changedFeatureKeys: [...reversedFeatures],
+                visibleArticleIds: input.visibleArticleIds,
+                includeFeedSiblings: input.action !== 'unread',
+                preserveHiddenArticleIds,
+                allowAutoHideReconcileUnhide: reversedNegativeFeedback,
+                wakePoller: false,
+              }),
+          );
           shouldWakePoller ||= refresh.enabledArticleIds.length > 0;
         }
       } else if (input.action === 'state_change') {
@@ -1894,15 +1931,36 @@ export function applyArticleState(
           for (const key of patchReversal.reversedFeatures) {
             reversedFeatures.add(key);
           }
-          const refresh = refreshRankingAfterReversal({
-            articleIds: changedArticleIds,
-            changedFeatureKeys: [...reversedFeatures],
-            visibleArticleIds: input.visibleArticleIds,
-            includeFeedSiblings: hasExplicitPatchChange,
-            preserveHiddenArticleIds,
-            allowAutoHideReconcileUnhide: reversedNegativeFeedback,
-            wakePoller: false,
-          });
+          const patchMarkedUnread = changedItems.some(
+            (change) => change.before.read && !change.after.read,
+          );
+          const patchMarkedRead =
+            !patchMarkedUnread &&
+            changedItems.some(
+              (change) => !change.before.read && change.after.read,
+            );
+          const refresh = withScoreMutationContext(
+            {
+              db,
+              reason: patchMarkedUnread
+                ? 'unread'
+                : patchMarkedRead
+                  ? 'read'
+                  : 'reversal',
+              triggerArticleId:
+                changedArticleIds.length === 1 ? changedArticleIds[0] : null,
+            },
+            () =>
+              refreshRankingAfterReversal({
+                articleIds: changedArticleIds,
+                changedFeatureKeys: [...reversedFeatures],
+                visibleArticleIds: input.visibleArticleIds,
+                includeFeedSiblings: hasExplicitPatchChange,
+                preserveHiddenArticleIds,
+                allowAutoHideReconcileUnhide: reversedNegativeFeedback,
+                wakePoller: false,
+              }),
+          );
           shouldWakePoller ||= refresh.enabledArticleIds.length > 0;
         }
       }
@@ -2207,6 +2265,7 @@ export function undoArticleState(input: {
   operationId?: string;
   idempotencyKey?: string;
   visibleArticleIds?: unknown;
+  stateHistoryAnchor?: string | null;
 }): UndoResult;
 export function undoArticleState(operationId: string): UndoResult;
 export function undoArticleState(
@@ -2215,6 +2274,7 @@ export function undoArticleState(
         operationId?: string;
         idempotencyKey?: string;
         visibleArticleIds?: unknown;
+        stateHistoryAnchor?: string | null;
       }
     | string,
 ): UndoResult {
@@ -2222,11 +2282,16 @@ export function undoArticleState(
     typeof input === 'string' ? input.trim() : input.operationId?.trim();
   const idempotencyKey =
     typeof input === 'string' ? undefined : input.idempotencyKey?.trim();
+  const clientAnchor =
+    typeof input === 'string' ? undefined : input.stateHistoryAnchor;
   if (!operationId && !idempotencyKey) {
     throw new ArticleStateError('operationId or idempotencyKey is required');
   }
 
   const db = getDb();
+  const preSnapshot = captureStateSnapshot(db);
+  const previousServerStateAt = getServerStateWatermark();
+  const stateAnchorPresent = verifyClientStateAnchor(clientAnchor, db);
   const where = operationId ? 'operation_id = ?' : 'idempotency_key = ?';
   const value = operationId || idempotencyKey;
   const rows = db
@@ -2246,7 +2311,14 @@ export function undoArticleState(
       operationId: rows[0].operation_id,
       idempotencyKey: rows[0].idempotency_key,
       alreadyUndone: true,
-      serverRevision: getServerStateRevision(db),
+      previousServerStateAt,
+      serverStateAt: previousServerStateAt,
+      previousServerRevision: preSnapshot.revision,
+      serverRevision: preSnapshot.revision,
+      stateLineageId: preSnapshot.stateLineageId,
+      previousStateHistoryAnchor: preSnapshot.historyAnchor,
+      stateHistoryAnchor: preSnapshot.historyAnchor,
+      ...(stateAnchorPresent !== undefined ? { stateAnchorPresent } : {}),
       restoredArticleIds: [],
       conflicts: [],
     };
@@ -2569,21 +2641,33 @@ export function undoArticleState(
         if (enqueueAiForEligibleArticles(changedRestored, { now }) > 0) {
           shouldWakePoller = true;
         }
-        const refresh = refreshRankingAfterReversal({
-          articleIds: changedRestored,
-          changedFeatureKeys: [...reversedFeatures],
-          visibleArticleIds:
-            typeof input === 'string' ? undefined : input.visibleArticleIds,
-          includeFeedSiblings: hasExplicitUndoChange,
-          preserveHiddenArticleIds,
-          allowAutoHideReconcileUnhide: canUnhideSiblings,
-          wakePoller: false,
-        });
+        const undoMarkedUnread = pendingArticleRestores.some(
+          (item) => !item.state.read,
+        );
+        const refresh = withScoreMutationContext(
+          {
+            db,
+            reason: undoMarkedUnread ? 'unread' : 'reversal',
+            triggerArticleId:
+              changedRestored.length === 1 ? changedRestored[0] : null,
+          },
+          () =>
+            refreshRankingAfterReversal({
+              articleIds: changedRestored,
+              changedFeatureKeys: [...reversedFeatures],
+              visibleArticleIds:
+                typeof input === 'string' ? undefined : input.visibleArticleIds,
+              includeFeedSiblings: hasExplicitUndoChange,
+              preserveHiddenArticleIds,
+              allowAutoHideReconcileUnhide: canUnhideSiblings,
+              wakePoller: false,
+            }),
+        );
         shouldWakePoller ||= refresh.enabledArticleIds.length > 0;
       }
       serverRevision =
         restored.length > 0
-          ? bumpServerStateRevision(db, now)
+          ? bumpServerStateRevision(db, now, rows[0].operation_id)
           : getServerStateRevision(db);
       return restored;
     })
@@ -2593,6 +2677,8 @@ export function undoArticleState(
     wakePoller();
   }
 
+  const postSnapshot = captureStateSnapshot(db, now);
+  const serverStateAt = getServerStateWatermark();
   const restoredSet = new Set(restoredArticleIds);
   const conflicts = rows
     .filter((row) => row.undone_at === null && !restoredSet.has(row.article_id))
@@ -2602,7 +2688,14 @@ export function undoArticleState(
     operationId: rows[0].operation_id,
     idempotencyKey: rows[0].idempotency_key,
     alreadyUndone: false,
+    previousServerStateAt,
+    serverStateAt,
+    previousServerRevision: preSnapshot.revision,
     serverRevision,
+    stateLineageId: postSnapshot.stateLineageId,
+    previousStateHistoryAnchor: preSnapshot.historyAnchor,
+    stateHistoryAnchor: postSnapshot.historyAnchor,
+    ...(stateAnchorPresent !== undefined ? { stateAnchorPresent } : {}),
     restoredArticleIds,
     conflicts: [...new Set(conflicts)],
   };

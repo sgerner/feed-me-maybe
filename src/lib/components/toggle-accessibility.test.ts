@@ -36,6 +36,7 @@ import ArticleList from '#lib/components/ArticleList.svelte';
 import ReaderPage from '../../routes/articles/[id]/+page.svelte';
 import DigestPage from '../../routes/digest/+page.svelte';
 import FeedDetailPage from '../../routes/feeds/[id]/+page.svelte';
+import SavedPage from '../../routes/saved/+page.svelte';
 import SearchPage from '../../routes/search/+page.svelte';
 
 function renderDom(component: any, props: Record<string, unknown>) {
@@ -883,5 +884,101 @@ describe('ArticleList and Reader accessible toggle controls', () => {
         )
         ?.hasAttribute('aria-pressed'),
     ).toBe(false);
+  });
+
+  it('renders SavedPage with Search saved link, compact single-row All/Unread tabs, and ArticleSortPills matching WCAG 2.5.3 labels', () => {
+    mockPage.url = new URL('http://localhost/saved');
+    const savedDefaultDoc = renderDom(SavedPage, {
+      data: {
+        articles: [
+          {
+            id: 'saved-1',
+            url: 'https://example.com/saved-1',
+            title: 'Saved Systems Essay',
+            feed_title: 'Systems Daily',
+            saved: 1,
+            read: 0,
+            thumbs_up: 0,
+            thumbs_down: 0,
+          },
+        ],
+        page: 1,
+        totalPages: 1,
+        totalArticles: 1,
+        initialHasMore: false,
+        nextCursor: null,
+        unreadOnly: false,
+        sort: 'newest',
+        snapshotAt: 1_700_000_000_000,
+      },
+    });
+    assertAllVisibleLabelsMatchAccessibleNames(savedDefaultDoc);
+
+    const searchSavedLink = savedDefaultDoc.querySelector(
+      'a[href="/search?q=is%3Asaved"]',
+    );
+    expect(searchSavedLink).not.toBeNull();
+    expect(searchSavedLink?.textContent?.trim()).toBe('Search saved');
+
+    const filterGroup = savedDefaultDoc.querySelector(
+      '[role="group"][aria-label="Filter saved articles"]',
+    );
+    expect(filterGroup).not.toBeNull();
+    const filterButtons = Array.from(
+      filterGroup!.querySelectorAll<HTMLButtonElement>('button'),
+    );
+    expect(filterButtons.map((btn) => btn.textContent?.trim())).toEqual([
+      'All',
+      'Unread',
+    ]);
+    expect(filterButtons[0]?.getAttribute('aria-pressed')).toBe('true');
+    expect(filterButtons[1]?.getAttribute('aria-pressed')).toBe('false');
+
+    const sortGroup = savedDefaultDoc.querySelector(
+      '[role="group"][aria-label="Sort saved articles"]',
+    );
+    expect(sortGroup).not.toBeNull();
+    const sortButtons = Array.from(
+      sortGroup!.querySelectorAll<HTMLButtonElement>('button'),
+    );
+    expect(sortButtons.map((btn) => btn.textContent?.trim())).toEqual([
+      'Ranked',
+      'Newest',
+      'Oldest',
+    ]);
+    expect(sortButtons[0]?.getAttribute('aria-pressed')).toBe('false');
+    expect(sortButtons[1]?.getAttribute('aria-pressed')).toBe('true');
+    expect(sortButtons[2]?.getAttribute('aria-pressed')).toBe('false');
+
+    // Unread + Ranked state updates pressed states across filter tabs and sort pills
+    mockPage.url = new URL('http://localhost/saved?unread=1&sort=ranked');
+    const savedUnreadRankedDoc = renderDom(SavedPage, {
+      data: {
+        articles: [],
+        page: 1,
+        totalPages: 1,
+        totalArticles: 0,
+        initialHasMore: false,
+        nextCursor: null,
+        unreadOnly: true,
+        sort: 'ranked',
+        snapshotAt: 1_700_000_000_000,
+      },
+    });
+    assertAllVisibleLabelsMatchAccessibleNames(savedUnreadRankedDoc);
+    const activeFilterButtons = Array.from(
+      savedUnreadRankedDoc.querySelectorAll<HTMLButtonElement>(
+        '[role="group"][aria-label="Filter saved articles"] button',
+      ),
+    );
+    expect(activeFilterButtons[0]?.getAttribute('aria-pressed')).toBe('false');
+    expect(activeFilterButtons[1]?.getAttribute('aria-pressed')).toBe('true');
+    const activeSortButtons = Array.from(
+      savedUnreadRankedDoc.querySelectorAll<HTMLButtonElement>(
+        '[role="group"][aria-label="Sort saved articles"] button',
+      ),
+    );
+    expect(activeSortButtons[0]?.getAttribute('aria-pressed')).toBe('true');
+    expect(activeSortButtons[1]?.getAttribute('aria-pressed')).toBe('false');
   });
 });

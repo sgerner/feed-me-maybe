@@ -15,6 +15,7 @@ import { getDb } from '#lib/server/db/index.ts';
 import { readPrivateEnv } from '#lib/server/env.ts';
 import { parseJsonTextArray, stripHtml } from '#lib/server/normalization.ts';
 import { refreshCombinedScore } from '#lib/server/scoring.ts';
+import { withScoreMutationContext } from '#lib/server/score-history.ts';
 import {
   resolveNetPreferences,
   type PreferenceMemoryInputRow,
@@ -640,7 +641,9 @@ async function scoreArticleWithJevInternal(
         db.prepare(
           'DELETE FROM ranking_refresh_queue WHERE article_id = ? AND requested_revision <= ?',
         ).run(articleId, profileRevision);
-        refreshCombinedScore(articleId);
+        withScoreMutationContext({ db, reason: 'background' }, () => {
+          refreshCombinedScore(articleId);
+        });
         if (scoredFeedbackSnapshots.size >= MAX_SCORED_SNAPSHOTS) {
           const oldestKey = scoredFeedbackSnapshots.keys().next().value;
           if (oldestKey !== undefined) {

@@ -34,7 +34,9 @@ import {
   diversifiedScoreExpression,
   effectiveTimestampExpression,
   parseArticleSort,
+  parseSavedArticleSort,
   rankingOrderExpression,
+  rankingScoreExpression,
   savedTimestampExpression,
   type ArticleSort,
 } from '#lib/server/ranking.ts';
@@ -44,6 +46,7 @@ import {
   parseSearchQuery,
   type ParsedSearchQuery,
 } from '#lib/server/search.ts';
+import { getScoreHistoryWatermark } from '#lib/server/state-revision.ts';
 
 export type { ArticleNeighbors };
 
@@ -194,6 +197,69 @@ function canAnchorStreamTarget(
     return false;
   }
   return true;
+}
+
+function resolvePreOpenRankedContext(
+  db: Database.Database,
+  articleId: string,
+  targetRead: number,
+): { preOpenRead: number; scoreWatermark: number | undefined } {
+  if (targetRead === 0 || !hadPriorUnreadStreamState(db, articleId)) {
+    return { preOpenRead: targetRead, scoreWatermark: undefined };
+  }
+
+  const row = db
+    .prepare(
+      `
+      WITH bounds AS (
+        SELECT COALESCE(
+          (
+            SELECT MAX(id)
+            FROM article_score_history
+            WHERE article_id = ?
+              AND reason = 'unread'
+          ),
+          0
+        ) AS last_unread_id
+      )
+      SELECT COALESCE(
+        (
+          SELECT sh.base_watermark
+          FROM article_score_history sh, bounds
+          WHERE sh.id > bounds.last_unread_id
+            AND (sh.article_id = ? OR sh.trigger_article_id = ?)
+            AND sh.reason IN ('open', 'read')
+          ORDER BY sh.id ASC
+          LIMIT 1
+        ),
+        (
+          SELECT sh.base_watermark
+          FROM article_score_history sh, bounds
+          WHERE sh.id > bounds.last_unread_id
+            AND sh.article_id = ?
+            AND sh.reason IN ('thumbs_up', 'boost', 'save', 'thumbs_down', 'hide', 'hide_on_open')
+          ORDER BY sh.id ASC
+          LIMIT 1
+        )
+      ) AS pre_open_watermark
+    `,
+    )
+    .get(articleId, articleId, articleId, articleId) as
+    { pre_open_watermark: number | null } | undefined;
+
+  const candidateWatermark = row?.pre_open_watermark;
+  const scoreWatermark =
+    typeof candidateWatermark === 'number' &&
+    Number.isSafeInteger(candidateWatermark) &&
+    candidateWatermark >= 0 &&
+    getScoreHistoryWatermark(db) > candidateWatermark
+      ? candidateWatermark
+      : undefined;
+
+  return {
+    preOpenRead: 0,
+    scoreWatermark,
+  };
 }
 
 function singleFeedNeighbors(
@@ -357,13 +423,32 @@ function queryGlobalStreamNeighbors(
     return { previous: null, next: null };
   }
 
+  const { preOpenRead, scoreWatermark } = resolvePreOpenRankedContext(
+    db,
+    articleId,
+    target.read,
+  );
+  const targetRankScore =
+    scoreWatermark !== undefined
+      ? Number(
+          (
+            db
+              .prepare(
+                `SELECT ${rankingOrderExpression('target', undefined, scoreWatermark)} AS rank_score FROM articles target WHERE target.id = ?`,
+              )
+              .get(articleId) as { rank_score: number } | undefined
+          )?.rank_score ?? target.rank_score,
+        )
+      : target.rank_score;
+
   const { whereClause, params: whereParams } = buildGlobalStreamFilter({
     category: normalizedCategory,
     unreadOnly: options.unreadOnly,
   });
-  const partitionRead = options.unreadOnly ? 0 : target.read;
+  const partitionRead = options.unreadOnly ? 0 : preOpenRead;
   const diversityCte = buildFeedDiversityCte(whereClause, {
     partitionBy: options.unreadOnly ? 'a.feed_id' : 'a.feed_id, a.read',
+    scoreWatermark,
   });
 
   const row = db
@@ -411,12 +496,12 @@ function queryGlobalStreamNeighbors(
     )
     .get(
       ...whereParams,
-      target.rank_score,
+      targetRankScore,
       target.effective_ts,
       target.feed_id,
       ...(options.unreadOnly ? [] : [partitionRead]),
       articleId,
-      target.rank_score,
+      targetRankScore,
       target.effective_ts,
       articleId,
       articleId,
@@ -588,6 +673,21 @@ function queryFeedStreamNeighbors(
     targetScoreExpr: rankingOrderExpression('target'),
     timestampExpr: effectiveTimestampExpression('a'),
     targetTimestampExpr: effectiveTimestampExpression('target'),
+    resolveScoreExpressions: (target) => {
+      const { scoreWatermark } = resolvePreOpenRankedContext(
+        db,
+        articleId,
+        target.read,
+      );
+      return {
+        scoreExpr: rankingOrderExpression('a', undefined, scoreWatermark),
+        targetScoreExpr: rankingOrderExpression(
+          'target',
+          undefined,
+          scoreWatermark,
+        ),
+      };
+    },
     canAnchorRemovedTarget: (target) =>
       canAnchorStreamTarget(db, articleId, target, {
         unreadOnly: options.unreadOnly,
@@ -653,11 +753,115 @@ function recoverPriorSavedTimestamp(
 function querySavedNeighbors(
   db: Database.Database,
   articleId: string,
+  options: {
+    unreadOnly?: boolean;
+    sort?: ArticleSort;
+  } = {},
 ): ArticleNeighbors {
+  const unreadOnly = Boolean(options.unreadOnly);
+  const sort = options.sort ?? 'newest';
+
+  if (sort === 'ranked') {
+    const nowMs = Date.now();
+    const scoreExpr = rankingScoreExpression('a', nowMs);
+    const targetScoreExpr = rankingScoreExpression('target', nowMs);
+    const tsExpr = savedTimestampExpression('a');
+    const target = db
+      .prepare(
+        `
+        SELECT target.saved,
+               target.read,
+               target.saved_at,
+               target.fetched_at,
+               ${targetScoreExpr} AS rank_score,
+               ${savedTimestampExpression('target')} AS ts
+        FROM articles target
+        JOIN feeds f ON f.id = target.feed_id
+        WHERE target.id = ?
+      `,
+      )
+      .get(articleId) as
+      | {
+          saved: number;
+          read: number;
+          saved_at: number | null;
+          fetched_at: number;
+          rank_score: number;
+          ts: number;
+        }
+      | undefined;
+    if (!target) {
+      return { previous: null, next: null };
+    }
+
+    let effectiveSavedAt: number | null = target.saved ? target.ts : null;
+    if (effectiveSavedAt === null) {
+      effectiveSavedAt =
+        target.saved_at ??
+        recoverPriorSavedTimestamp(db, articleId, target.fetched_at);
+    }
+    if (effectiveSavedAt === null) {
+      return { previous: null, next: null };
+    }
+    if (
+      unreadOnly &&
+      target.read !== 0 &&
+      !hadPriorUnreadStreamState(db, articleId)
+    ) {
+      return { previous: null, next: null };
+    }
+
+    const whereClause = unreadOnly
+      ? 'a.saved = 1 AND +a.read = 0'
+      : 'a.saved = 1';
+    const row = db
+      .prepare(
+        `
+        SELECT
+          (
+            SELECT a.id
+            FROM articles a
+            CROSS JOIN feeds f ON f.id = a.feed_id
+            WHERE ${whereClause}
+              AND a.id != ?
+              AND (${scoreExpr}, ${tsExpr}, a.id) > (?, ?, ?)
+            ORDER BY ${scoreExpr} ASC, ${tsExpr} ASC, a.id ASC
+            LIMIT 1
+          ) AS previous_id,
+          (
+            SELECT a.id
+            FROM articles a
+            CROSS JOIN feeds f ON f.id = a.feed_id
+            WHERE ${whereClause}
+              AND a.id != ?
+              AND (${scoreExpr}, ${tsExpr}, a.id) < (?, ?, ?)
+            ORDER BY ${scoreExpr} DESC, ${tsExpr} DESC, a.id DESC
+            LIMIT 1
+          ) AS next_id
+      `,
+      )
+      .get(
+        articleId,
+        target.rank_score,
+        effectiveSavedAt,
+        articleId,
+        articleId,
+        target.rank_score,
+        effectiveSavedAt,
+        articleId,
+      ) as { previous_id: string | null; next_id: string | null } | undefined;
+
+    return {
+      previous: row?.previous_id ?? null,
+      next: row?.next_id ?? null,
+    };
+  }
+
   const target = db
     .prepare(
       `
       SELECT a.saved,
+             a.read,
              a.saved_at,
              a.fetched_at,
              ${savedTimestampExpression('a')} AS ts
@@ -669,6 +873,7 @@ function querySavedNeighbors(
     .get(articleId) as
     | {
         saved: number;
+        read: number;
         saved_at: number | null;
         fetched_at: number;
         ts: number;
@@ -687,14 +892,22 @@ function querySavedNeighbors(
   if (effectiveSavedAt === null) {
     return { previous: null, next: null };
   }
+  if (
+    unreadOnly &&
+    target.read !== 0 &&
+    !hadPriorUnreadStreamState(db, articleId)
+  ) {
+    return { previous: null, next: null };
+  }
 
   return queryKeysetNeighbors(db, {
     fromClause: 'articles a CROSS JOIN feeds f ON f.id = a.feed_id',
-    whereClause: 'a.saved = 1',
+    whereClause: unreadOnly ? 'a.saved = 1 AND +a.read = 0' : 'a.saved = 1',
     sortExpr: savedTimestampExpression('a'),
     idExpr: 'a.id',
     targetSortValue: effectiveSavedAt,
     articleId,
+    ascending: sort === 'oldest',
   });
 }
 
@@ -1270,7 +1483,10 @@ export function resolveStreamNeighbors(
   if (pathname === '/saved') {
     return {
       returnPath: validFrom,
-      neighbors: querySavedNeighbors(db, article.id),
+      neighbors: querySavedNeighbors(db, article.id, {
+        unreadOnly: fromUrl.searchParams.get('unread') === '1',
+        sort: parseSavedArticleSort(fromUrl.searchParams.get('sort')),
+      }),
     };
   }
 

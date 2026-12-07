@@ -229,6 +229,14 @@ describe('sidebar-state utilities', () => {
       ),
     ).toBe('/feeds/f1?sort=newest&unread=1');
     expect(
+      getUnreadToggleHref(new URL('http://localhost/saved?sort=oldest&page=2')),
+    ).toBe('/saved?sort=oldest&unread=1');
+    expect(
+      getUnreadToggleHref(
+        new URL('http://localhost/saved?unread=1&sort=ranked'),
+      ),
+    ).toBe('/saved?sort=ranked');
+    expect(
       getUnreadToggleHref(new URL('http://localhost/settings')),
     ).toBeNull();
   });

@@ -47,6 +47,16 @@
       Webhooks
     </a>
     <a
+      href="/settings/tokens"
+      class="settings-tab inline-flex min-h-9 items-center"
+      class:settings-tab-active={page.url.pathname === '/settings/tokens'}
+      aria-current={page.url.pathname === '/settings/tokens'
+        ? 'page'
+        : undefined}
+    >
+      Tokens
+    </a>
+    <a
       href="/settings/status"
       class="settings-tab inline-flex min-h-9 items-center"
       class:settings-tab-active={page.url.pathname === '/settings/status'}

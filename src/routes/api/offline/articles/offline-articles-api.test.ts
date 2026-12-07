@@ -803,7 +803,8 @@ describe('/api/offline/articles', () => {
         (d) => d.id === 'briefing-7',
       )!.payload;
 
-      // Verify shared #217 ?signature= snapshot hydration produces the exact same membership and order
+      // Verify shared #217 ?signature= snapshot hydration produces the exact same membership and order,
+      // while GET /api/offline/articles pre-bounds allArticles to the retained offline slice (first 60 + referenced IDs)
       const historicalSnapshot = projectDigestResponse(
         await getWeeklyDigestArticles({
           now: now + 3_000,
@@ -811,7 +812,10 @@ describe('/api/offline/articles', () => {
         }),
       );
       expect(aiSpy).not.toHaveBeenCalled();
-      expect(serverHydrated.allArticles.map((a) => a.id)).toEqual(generatedIds);
+      expect(serverHydrated.totalArticles).toBe(65);
+      expect(serverHydrated.allArticles.map((a) => a.id)).toEqual(
+        generatedIds.slice(0, 60),
+      );
       expect(historicalSnapshot.allArticles.map((a) => a.id)).toEqual(
         generatedIds,
       );
@@ -2057,6 +2061,187 @@ describe('/api/offline/articles', () => {
     } finally {
       fetchSpy.mockRestore();
       broadcastSpy.mockRestore();
+    }
+  });
+
+  it('sends zero discarded allArticles rows in GET /api/offline/articles while preserving full-window digest stats across storeOfflineSnapshot', async () => {
+    const { getWeeklyDigestArticles, WEEKLY_DIGEST_LIMIT } =
+      await import('#lib/server/digest.ts');
+    const { getCachedDigests, refreshOfflineArticleBodies } =
+      await import('#lib/offline/store.ts');
+    const db = testDb.db;
+    const now = Date.UTC(2026, 11, 4, 12, 0, 0);
+
+    for (let f = 1; f <= 5; f += 1) {
+      insertTestFeed(db, {
+        id: `feed-bound-${f}`,
+        url: `https://feed-bound-${f}.example.com/rss`,
+        title: `Bound Feed ${f}`,
+        category: f <= 3 ? 'Engineering' : 'Science',
+        enabled: 1,
+        now,
+      });
+    }
+
+    const prefixes = [
+      'asteroid',
+      'barometer',
+      'capacitor',
+      'diffraction',
+      'electrolyte',
+      'ferromagnet',
+      'gyroscope',
+      'hologram',
+      'interferometer',
+      'junction',
+    ];
+    const suffixes = [
+      'analysis',
+      'benchmark',
+      'calibration',
+      'diagnostics',
+      'experiment',
+      'fieldwork',
+      'geometry',
+      'harmonics',
+      'instrumentation',
+      'kinematics',
+    ];
+
+    for (let i = 1; i <= 95; i += 1) {
+      const id = `bnd-${String(i).padStart(3, '0')}`;
+      const feedId = `feed-bound-${((i - 1) % 5) + 1}`;
+      const isClusterTailSibling = i === 88;
+      const score = 98 - i * 0.5;
+      const publishedAt = now - i * 30_000;
+      insertTestArticle(db, {
+        id,
+        feedId,
+        guid: `guid-${id}`,
+        url: isClusterTailSibling
+          ? 'https://feed-bound-1.example.com/item-001?utm_medium=rss'
+          : `https://${feedId}.example.com/item-${String(i).padStart(3, '0')}`,
+        title: isClusterTailSibling
+          ? 'Syndicated mirror of item 1'
+          : `${prefixes[(i - 1) % prefixes.length]} ${suffixes[Math.floor((i - 1) / prefixes.length) % suffixes.length]} report ${i}`,
+        summary: `Summary note for ${id}`,
+        content: `<article><p>${'Offline body text. '.repeat(220)}</p></article>`,
+        read: i % 5 === 0 ? 1 : 0,
+        saved: i % 15 === 0 ? 1 : 0,
+        hidden: 0,
+        heuristicScore: score,
+        combinedScore: score,
+        publishedAt,
+        fetchedAt: publishedAt,
+        now,
+      });
+    }
+
+    const onlineDigest = await getWeeklyDigestArticles({
+      now,
+      windowDays: 7,
+      forceRefresh: true,
+    });
+    expect(onlineDigest.totalArticles).toBe(95);
+    expect(onlineDigest.deduplicatedArticles).toBe(94);
+
+    // Also generate a second historical snapshot by adding one top story and refreshing
+    insertTestArticle(db, {
+      id: 'bnd-000',
+      feedId: 'feed-bound-1',
+      guid: 'guid-bnd-000',
+      url: 'https://feed-bound-1.example.com/item-000',
+      title: 'Breaking orbital interferometer milestone 0',
+      summary: 'Lead story zero.',
+      content: '<p>Lead body</p>',
+      read: 0,
+      saved: 1,
+      hidden: 0,
+      heuristicScore: 99.5,
+      combinedScore: 99.5,
+      publishedAt: now + 1_000,
+      fetchedAt: now + 1_000,
+      now: now + 1_000,
+    });
+    await getWeeklyDigestArticles({
+      now: now + 2_000,
+      windowDays: 7,
+      forceRefresh: true,
+    });
+
+    const res = await GET({
+      locals: { sessionId: 'sess-bound' },
+    } as Parameters<typeof GET>[0]);
+    expect(res.status).toBe(200);
+    const snapshot = (await res.clone().json()) as {
+      digests?: Array<{ id: string; payload: unknown }>;
+    };
+    expect(snapshot.digests).toBeDefined();
+    expect(snapshot.digests!.length).toBeGreaterThanOrEqual(2);
+
+    const wireById = new Map(
+      snapshot.digests!.map((d) => [
+        d.id,
+        d.payload as {
+          totalArticles: number;
+          totalFeeds: number;
+          unreadArticles: number;
+          savedArticles: number;
+          deduplicatedArticles: number;
+          activeFeeds: Array<{ feedId: string; title: string; count: number }>;
+          inclusionCounts: Record<string, number>;
+          allArticles: Array<{ id: string }>;
+        },
+      ]),
+    );
+
+    const liveWire = wireById.get('briefing-7')!;
+    expect(liveWire.totalArticles).toBe(96);
+    expect(liveWire.totalFeeds).toBe(5);
+    expect(liveWire.deduplicatedArticles).toBe(95);
+    expect(
+      liveWire.activeFeeds.reduce((sum, feed) => sum + feed.count, 0),
+    ).toBe(96);
+    expect(liveWire.inclusionCounts.windowArticles).toBe(96);
+    expect(liveWire.inclusionCounts.deduplicatedArticles).toBe(95);
+    // Top 60 + bnd-088 (cluster sibling of bnd-001) = 61 (< 96!)
+    expect(liveWire.allArticles.length).toBeLessThan(70);
+    expect(liveWire.allArticles.length).toBeGreaterThanOrEqual(
+      WEEKLY_DIGEST_LIMIT,
+    );
+    expect(liveWire.allArticles.some((a) => a.id === 'bnd-088')).toBe(true);
+
+    const synced = await refreshOfflineArticleBodies('reader', async () =>
+      res.clone(),
+    );
+    expect(synced).toBe(true);
+    const storedDigests = await getCachedDigests('reader', 8);
+    expect(storedDigests.length).toBe(snapshot.digests!.length);
+
+    // Every single allArticles row sent over GET /api/offline/articles MUST be retained by boundOfflineDigestPayload (zero discarded rows!)
+    for (const stored of storedDigests) {
+      const sent = wireById.get(stored.id)!;
+      expect(sent).toBeDefined();
+      const storedPayload = stored.payload as {
+        totalArticles: number;
+        totalFeeds: number;
+        unreadArticles: number;
+        savedArticles: number;
+        deduplicatedArticles: number;
+        inclusionCounts: Record<string, number>;
+        allArticles: Array<{ id: string }>;
+      };
+      expect(storedPayload.allArticles.map((a) => a.id)).toEqual(
+        sent.allArticles.map((a) => a.id),
+      );
+      expect(storedPayload.totalArticles).toBe(sent.totalArticles);
+      expect(storedPayload.totalFeeds).toBe(sent.totalFeeds);
+      expect(storedPayload.unreadArticles).toBe(sent.unreadArticles);
+      expect(storedPayload.savedArticles).toBe(sent.savedArticles);
+      expect(storedPayload.deduplicatedArticles).toBe(
+        sent.deduplicatedArticles,
+      );
+      expect(storedPayload.inclusionCounts).toEqual(sent.inclusionCounts);
     }
   });
 });

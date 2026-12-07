@@ -1,6 +1,7 @@
 import { error } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { normalizeCategory } from '#lib/category.ts';
+import { hasReadApiAuth } from '#lib/server/auth/tokens.ts';
 import { buildOptionalHideReasonExpression } from '#lib/server/article-state.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import { getFeedArticles } from '#lib/server/feed/articles.ts';
@@ -10,13 +11,17 @@ import {
 } from '#lib/server/history.ts';
 import {
   ArticleCursorError,
+  buildArticleCursorWhereClause,
   buildGlobalStreamFilter,
   decodeArticleCursor,
   encodeArticleCursor,
   parseArticleSort,
+  parseSavedArticleSort,
   parseStrictArticleSort,
+  parseStrictSavedArticleSort,
   queryGlobalArticlePage,
   queryGlobalArticleRankingByIds,
+  rankingScoreExpression,
   savedOrderByClause,
   savedTimestampExpression,
   type ArticleCursor,
@@ -30,6 +35,7 @@ import {
 
 type SavedCursorRow = Record<string, unknown> & {
   id: string;
+  _cursor_score?: number;
   _cursor_ts: number;
 };
 
@@ -86,7 +92,7 @@ function buildPostWatermarkSaveExclusionClause(
 }
 
 export const GET: RequestHandler = async ({ locals, url }) => {
-  if (!locals.sessionId) {
+  if (!hasReadApiAuth(locals)) {
     throw error(401, 'Unauthorized');
   }
 
@@ -178,7 +184,7 @@ export const GET: RequestHandler = async ({ locals, url }) => {
   let decodedCursor: ArticleCursor | undefined;
   if (rawCursor !== null) {
     try {
-      if (savedOnly || historyOnly) {
+      if (historyOnly) {
         if (
           rawSort !== null &&
           rawSort !== '' &&
@@ -186,12 +192,12 @@ export const GET: RequestHandler = async ({ locals, url }) => {
           rawSort !== 'latest'
         ) {
           throw new ArticleCursorError(
-            savedOnly
-              ? 'Saved articles cursor only supports newest sort'
-              : 'History articles cursor only supports newest sort',
+            'History articles cursor only supports newest sort',
           );
         }
         sort = 'newest';
+      } else if (savedOnly) {
+        sort = parseStrictSavedArticleSort(rawSort);
       } else {
         sort = parseStrictArticleSort(rawSort);
       }
@@ -225,11 +231,13 @@ export const GET: RequestHandler = async ({ locals, url }) => {
       );
     }
   } else {
-    sort = parseArticleSort(rawSort);
+    sort = savedOnly
+      ? parseSavedArticleSort(rawSort)
+      : parseArticleSort(rawSort);
   }
 
   if (savedOnly) {
-    let savedWhere = 'a.saved = 1';
+    let savedWhere = unreadOnly ? 'a.saved = 1 AND +a.read = 0' : 'a.saved = 1';
     const savedParams: unknown[] = [];
     const hideReasonExpr = buildOptionalHideReasonExpression('a');
     const stateChangedExpr = `CASE WHEN COALESCE(a.hidden, 0) = 1 OR COALESCE(a.rejected, 0) = 1 OR COALESCE(a.thumbs_down, 0) = 1 THEN COALESCE(a.hidden_at, a.rejected_at, a.fetched_at) ELSE NULL END`;
@@ -267,7 +275,7 @@ export const GET: RequestHandler = async ({ locals, url }) => {
           FROM articles a
           JOIN feeds f ON f.id = a.feed_id
           WHERE ${savedWhere} AND a.id IN (${placeholders})
-          ORDER BY ${savedOrderByClause('a')}
+          ORDER BY ${savedOrderByClause('a', sort, snapshotAt)}
         `,
         )
         .all(...savedParams, ...articleIds);
@@ -279,18 +287,24 @@ export const GET: RequestHandler = async ({ locals, url }) => {
       ? null
       : captureStateSnapshot(db, snapshotAt);
     const savedSnapshotAt = decodedCursor?.snapshotAt ?? snapshotAt;
-    if (!decodedCursor && snapshotAt !== undefined) {
+    const cursorSnapshotAt = savedSnapshotAt ?? initialSnapshot!.snapshotAt;
+    if (
+      savedSnapshotAt !== undefined &&
+      (!decodedCursor || sort !== 'newest')
+    ) {
       savedWhere += ` AND ${savedTimestampExpression('a')} <= ?`;
-      savedParams.push(snapshotAt);
+      savedParams.push(savedSnapshotAt);
     }
 
+    const savedScoreExpr = rankingScoreExpression('a', cursorSnapshotAt);
     if (decodedCursor) {
-      savedWhere += ` AND ${savedTimestampExpression('a')} <= ? AND (${savedTimestampExpression('a')}, a.id) < (?, ?)`;
-      savedParams.push(
-        decodedCursor.timestamp,
-        decodedCursor.timestamp,
-        decodedCursor.id,
-      );
+      const cursorClause = buildArticleCursorWhereClause(decodedCursor, {
+        idExpr: 'a.id',
+        timestampExpr: savedTimestampExpression('a'),
+        scoreExpr: savedScoreExpr,
+      });
+      savedWhere += ` AND ${cursorClause.sql}`;
+      savedParams.push(...cursorClause.params);
       if (
         decodedCursor.ashId !== undefined &&
         decodedCursor.uiId !== undefined &&
@@ -310,15 +324,18 @@ export const GET: RequestHandler = async ({ locals, url }) => {
       savedParams.push(...excludeIds);
     }
 
+    const cursorScoreSelect =
+      sort === 'ranked' ? `${savedScoreExpr} AS _cursor_score,` : '';
     const rows = db
       .prepare(
         `
         SELECT ${savedSelectColumns},
+               ${cursorScoreSelect}
                ${savedTimestampExpression('a')} AS _cursor_ts
         FROM articles a
         CROSS JOIN feeds f ON f.id = a.feed_id
         WHERE ${savedWhere}
-        ORDER BY ${savedOrderByClause('a')}
+        ORDER BY ${savedOrderByClause('a', sort, cursorSnapshotAt)}
         LIMIT ? OFFSET ?
       `,
       )
@@ -331,7 +348,6 @@ export const GET: RequestHandler = async ({ locals, url }) => {
     const hasMore = rows.length > limit;
     const pageRows = hasMore ? rows.slice(0, limit) : rows;
     const lastRow = pageRows.at(-1);
-    const cursorSnapshotAt = savedSnapshotAt ?? initialSnapshot!.snapshotAt;
     const cursorRevision =
       decodedCursor?.revision ?? snapshotRevision ?? initialSnapshot!.revision;
     const cursorAshId =
@@ -341,20 +357,26 @@ export const GET: RequestHandler = async ({ locals, url }) => {
     const nextCursor =
       hasMore && lastRow
         ? encodeArticleCursor({
-            sort: 'newest',
+            sort,
             snapshotAt: cursorSnapshotAt,
             scope: 'saved',
             revision: cursorRevision,
             ...(typeof cursorAshId === 'number' ? { ashId: cursorAshId } : {}),
             ...(typeof cursorUiId === 'number' ? { uiId: cursorUiId } : {}),
+            ...(sort === 'ranked'
+              ? { score: Number(lastRow._cursor_score ?? 0) }
+              : {}),
             timestamp: Number(lastRow._cursor_ts ?? 0),
             id: String(lastRow.id),
           })
         : null;
-    const articles = pageRows.map(({ _cursor_ts, ...article }) => {
-      void _cursor_ts;
-      return article;
-    });
+    const articles = pageRows.map(
+      ({ _cursor_score, _cursor_ts, ...article }) => {
+        void _cursor_score;
+        void _cursor_ts;
+        return article;
+      },
+    );
 
     return Response.json({
       articles,
@@ -454,5 +476,14 @@ export const GET: RequestHandler = async ({ locals, url }) => {
     nextCursor: pageResult.nextCursor,
     snapshotAt: pageResult.snapshotAt,
     snapshotRevision: pageResult.snapshotRevision,
+  });
+};
+
+export const HEAD: RequestHandler = async (event) => {
+  const response = await GET(event);
+  return new Response(null, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers,
   });
 };

@@ -15,7 +15,10 @@ import {
 import { registerRoute } from '@vite-pwa/workbox-swkit/routing';
 import { CacheFirst } from '@vite-pwa/workbox-swkit/strategies';
 import { getMetaValue } from './lib/offline/db';
-import { replayOfflineMutations } from './lib/offline/outbox';
+import {
+  getOfflineMutations,
+  replayOfflineMutations,
+} from './lib/offline/outbox';
 import {
   getCachedLayoutFeedSummary,
   pruneImmutableChunkCache,
@@ -82,7 +85,13 @@ export function buildOfflineSvelteKitDataResponse(
   const category = url.searchParams.get('category')?.trim() || '';
   const rawSort = url.searchParams.get('sort');
   const sort =
-    rawSort === 'newest' || rawSort === 'oldest' ? rawSort : 'ranked';
+    routePath === '/saved'
+      ? rawSort === 'ranked' || rawSort === 'oldest'
+        ? rawSort
+        : 'newest'
+      : rawSort === 'newest' || rawSort === 'oldest'
+        ? rawSort
+        : 'ranked';
   const invalidated = url.searchParams.get('x-sveltekit-invalidated') || '';
   const resolvedScope = options.scope || options.userId || 'admin';
   const layoutSummary = options.layoutSummary;
@@ -386,13 +395,43 @@ async function replayForClients(scope?: string): Promise<void> {
     return;
   }
 
-  const result = await replayOfflineMutations(resolvedScope, {
+  let result = await replayOfflineMutations(resolvedScope, {
     fetchImpl: fetch.bind(self),
   });
-  if (result.synced > 0 || result.conflicts > 0) {
-    await refreshOfflineArticleBodies(resolvedScope, fetch.bind(self)).catch(
-      () => false,
-    );
+  if (
+    result.synced > 0 ||
+    result.conflicts > 0 ||
+    (result.rollbackDetected && !result.needsSignIn)
+  ) {
+    const refreshed = await refreshOfflineArticleBodies(
+      resolvedScope,
+      fetch.bind(self),
+    ).catch(() => false);
+    if (refreshed && result.rollbackDetected && !result.needsSignIn) {
+      const pendingAfterRefresh = await getOfflineMutations(
+        resolvedScope,
+      ).catch(() => []);
+      const stillMissing404Ids = pendingAfterRefresh
+        .filter((mutation) => mutation.blockedStatus === 404)
+        .map((mutation) => mutation.id);
+      const hasReadyMutations = pendingAfterRefresh.some(
+        (mutation) =>
+          mutation.state === 'pending' &&
+          mutation.attempts === 0 &&
+          mutation.blockedStatus !== 404,
+      );
+      if (hasReadyMutations) {
+        const followUp = await replayOfflineMutations(resolvedScope, {
+          fetchImpl: fetch.bind(self),
+          skipMutationIds: stillMissing404Ids,
+        });
+        result = {
+          ...followUp,
+          rollbackDetected: true,
+          synced: result.synced + followUp.synced,
+        };
+      }
+    }
   }
   await notifyClients({
     type: 'FEED_ME_MAYBE_OUTBOX_RESULT',

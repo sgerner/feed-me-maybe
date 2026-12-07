@@ -7,6 +7,12 @@
   import PaginationControl from '#lib/components/PaginationControl.svelte';
   import { redirectToLoginOnUnauthorized } from '#lib/client/auth.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
+  import {
+    extractMutationWatermarkMetadata,
+    getStoredStateAnchorHeader,
+    hasMutationWatermarkPayload,
+    recordMutationWatermarkAndRefreshIfRolledBack,
+  } from '#lib/client/watermark-sync.ts';
   import LoadingState from '#lib/components/LoadingState.svelte';
   import {
     buildRecoveryUrlSearch,
@@ -1001,9 +1007,14 @@
     },
   ) {
     try {
+      const scope = offlineScope();
+      const anchorHeaders = await getStoredStateAnchorHeader(scope);
       const undoRes = await fetchWithCsrf('/api/article-state/undo', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...anchorHeaders,
+        },
         body: JSON.stringify({ operationId }),
       });
       if (undoRes.status === 401) {
@@ -1011,12 +1022,50 @@
         return;
       }
       if (!undoRes.ok) {
+        const errPayload = (await undoRes
+          .clone()
+          .json()
+          .catch(() => null)) as Record<string, unknown> | null;
+        if (hasMutationWatermarkPayload(errPayload)) {
+          await recordMutationWatermarkAndRefreshIfRolledBack(
+            scope,
+            typeof errPayload?.previousServerStateAt === 'number'
+              ? errPayload.previousServerStateAt
+              : undefined,
+            typeof errPayload?.serverStateAt === 'number'
+              ? errPayload.serverStateAt
+              : undefined,
+            extractMutationWatermarkMetadata(errPayload),
+          );
+        }
         throw new Error('Could not undo this restore.');
       }
       const outcome = (await undoRes.json()) as {
         restoredArticleIds?: string[];
         conflicts?: string[];
+        previousServerStateAt?: number;
+        serverStateAt?: number;
+        previousServerRevision?: number;
+        serverRevision?: number;
+        stateLineageId?: string | null;
+        previousStateHistoryAnchor?: string | null;
+        stateHistoryAnchor?: string | null;
+        stateAnchorPresent?: boolean;
       };
+      if (
+        hasMutationWatermarkPayload(
+          outcome as unknown as Record<string, unknown>,
+        )
+      ) {
+        await recordMutationWatermarkAndRefreshIfRolledBack(
+          scope,
+          outcome.previousServerStateAt,
+          outcome.serverStateAt,
+          extractMutationWatermarkMetadata(
+            outcome as unknown as Record<string, unknown>,
+          ),
+        );
+      }
       const revertedIds = new SvelteSet(outcome.restoredArticleIds || []);
       if (revertedIds.size === 0) {
         addToast(
@@ -1158,9 +1207,14 @@
         return;
       }
 
+      const scope = offlineScope();
+      const anchorHeaders = await getStoredStateAnchorHeader(scope);
       const response = await fetchWithCsrf('/api/article-state', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...anchorHeaders,
+        },
         body: JSON.stringify({
           articleIds: targetIds,
           action: 'restore',
@@ -1171,6 +1225,22 @@
         return;
       }
       if (!response.ok) {
+        const errPayload = (await response
+          .clone()
+          .json()
+          .catch(() => null)) as Record<string, unknown> | null;
+        if (hasMutationWatermarkPayload(errPayload)) {
+          await recordMutationWatermarkAndRefreshIfRolledBack(
+            scope,
+            typeof errPayload?.previousServerStateAt === 'number'
+              ? errPayload.previousServerStateAt
+              : undefined,
+            typeof errPayload?.serverStateAt === 'number'
+              ? errPayload.serverStateAt
+              : undefined,
+            extractMutationWatermarkMetadata(errPayload),
+          );
+        }
         const message = await responseErrorMessage(
           response,
           targetIds.length === 1
@@ -1185,9 +1255,16 @@
       const result = (await response.json()) as {
         operationId?: string;
         changes?: Array<{ articleId: string; changed: boolean }>;
+        previousServerStateAt?: number;
+        serverStateAt?: number;
+        previousServerRevision?: number;
+        serverRevision?: number;
+        stateLineageId?: string | null;
+        previousStateHistoryAnchor?: string | null;
+        stateHistoryAnchor?: string | null;
+        stateAnchorPresent?: boolean;
       };
 
-      const scope = offlineScope();
       await applyMutationsToCachedArticles(
         scope,
         targetIds.map((articleId) => ({
@@ -1195,6 +1272,20 @@
           type: 'restore' as const,
         })),
       ).catch(() => undefined);
+      if (
+        hasMutationWatermarkPayload(
+          result as unknown as Record<string, unknown>,
+        )
+      ) {
+        await recordMutationWatermarkAndRefreshIfRolledBack(
+          scope,
+          result.previousServerStateAt,
+          result.serverStateAt,
+          extractMutationWatermarkMetadata(
+            result as unknown as Record<string, unknown>,
+          ),
+        );
+      }
       void invalidate('app:reader-counts');
 
       const snapshotArticles = pendingArticles.map((item) => ({ ...item }));
