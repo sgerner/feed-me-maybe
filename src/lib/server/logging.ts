@@ -1,8 +1,15 @@
 import crypto from 'node:crypto';
-import { redactSecrets } from './ai/redact';
+import {
+  MAX_DIAGNOSTIC_ERROR_LENGTH,
+  redactBoundedSecrets,
+  redactSecrets,
+} from './ai/redact';
 import { getDb } from './db';
 
 type AppErrorDetails = Record<string, unknown>;
+
+const MAX_ERROR_STACK_LENGTH = 4000;
+const MAX_SERIALIZED_DETAILS_LENGTH = 16_384;
 
 const SENSITIVE_DETAIL_KEY_PATTERN =
   /(?:^|[_-])(?:pass(?:word|wd)?|secret|token|key|cookie|credentials?|signature|sig|authorization|auth)(?:$|[_-])|(?:password|passwd|secret|apikey|api_key|accesstoken|access_token|refreshtoken|refresh_token|authtoken|auth_token|apitoken|api_token|clientsecret|client_secret|cookieheader|cookie_header|authheader|auth_header|authpassword|auth_password|privatekey|private_key|secretkey|secret_key|credentials?|signature)/i;
@@ -13,7 +20,9 @@ function sanitizeDetailValue(
   depth = 0,
 ): unknown {
   if (value === null || value === undefined) return value;
-  if (typeof value === 'string') return redactSecrets(value);
+  if (typeof value === 'string') {
+    return redactBoundedSecrets(value, MAX_DIAGNOSTIC_ERROR_LENGTH);
+  }
   if (typeof value === 'number' || typeof value === 'boolean') return value;
   if (depth >= 6) return '[Truncated]';
   if (Array.isArray(value)) {
@@ -39,7 +48,7 @@ function sanitizeDetailValue(
     }
     return out;
   }
-  return redactSecrets(String(value));
+  return redactBoundedSecrets(String(value), MAX_DIAGNOSTIC_ERROR_LENGTH);
 }
 
 export function sanitizeErrorDetails(
@@ -74,7 +83,7 @@ function serializeError(error: unknown): {
 
   try {
     return {
-      message: JSON.stringify(error),
+      message: JSON.stringify(error) ?? 'Unknown error',
       stack: '',
       name: 'Error',
     };
@@ -95,18 +104,58 @@ export function recordAppError(input: {
   method?: string;
 }): void {
   const serialized = serializeError(input.error);
-  const redactedMessage = redactSecrets(serialized.message);
-  const redactedStack = serialized.stack ? redactSecrets(serialized.stack) : '';
-  const redactedPath = input.path ? redactSecrets(input.path) : '';
+  const redactedMessage = redactBoundedSecrets(
+    serialized.message,
+    MAX_DIAGNOSTIC_ERROR_LENGTH,
+  );
+  const redactedStack = serialized.stack
+    ? redactBoundedSecrets(serialized.stack, MAX_ERROR_STACK_LENGTH)
+    : '';
+  const redactedPath = input.path
+    ? redactBoundedSecrets(input.path, MAX_DIAGNOSTIC_ERROR_LENGTH)
+    : '';
   const details = sanitizeErrorDetails({
     ...(input.details || {}),
     errorName: serialized.name,
   });
   let serializedDetails: string;
   try {
-    serializedDetails = redactSecrets(JSON.stringify(details));
+    const rawDetailsJson = JSON.stringify(details);
+    if (rawDetailsJson.length <= MAX_SERIALIZED_DETAILS_LENGTH) {
+      serializedDetails = redactSecrets(rawDetailsJson);
+    } else {
+      const compactDetails: Record<string, unknown> = {
+        errorName: redactBoundedSecrets(
+          serialized.name,
+          MAX_DIAGNOSTIC_ERROR_LENGTH,
+        ),
+        truncated: true,
+      };
+      for (const idKey of ['feedId', 'articleId', 'webhookId'] as const) {
+        if (typeof details[idKey] === 'string') {
+          compactDetails[idKey] = redactBoundedSecrets(
+            details[idKey],
+            MAX_DIAGNOSTIC_ERROR_LENGTH,
+          );
+        }
+      }
+      if (Array.isArray(details.articleIds)) {
+        compactDetails.articleIds = details.articleIds
+          .slice(0, 10)
+          .filter((item): item is string => typeof item === 'string')
+          .map((item) =>
+            redactBoundedSecrets(item, MAX_DIAGNOSTIC_ERROR_LENGTH),
+          );
+      }
+      serializedDetails = redactSecrets(JSON.stringify(compactDetails));
+    }
   } catch {
-    serializedDetails = JSON.stringify({ errorName: serialized.name });
+    serializedDetails = JSON.stringify({
+      errorName: redactBoundedSecrets(
+        serialized.name,
+        MAX_DIAGNOSTIC_ERROR_LENGTH,
+      ),
+    });
   }
 
   try {

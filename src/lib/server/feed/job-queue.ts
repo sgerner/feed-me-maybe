@@ -5,7 +5,10 @@ import {
   DEFAULT_MAX_RETRY_DELAY_MS,
   ProviderHttpError,
 } from '#lib/server/ai/provider-error.ts';
-import { redactSecrets } from '#lib/server/ai/redact.ts';
+import {
+  MAX_DIAGNOSTIC_ERROR_LENGTH,
+  redactBoundedSecrets,
+} from '#lib/server/ai/redact.ts';
 import {
   isPermanentSafeFetchError,
   SafeFetchError,
@@ -1817,10 +1820,11 @@ function recoverProcessingJobsInternal(
         const missingErrorRow = !logAfterStart;
         if (!recoveredLog && !missingErrorRow && !exhausted) continue;
 
-        const errorMessage = redactSecrets(
+        const errorMessage = redactBoundedSecrets(
           (recoveredLog && logAfterStart?.error_message) ||
             logAfterStart?.error_message ||
             staleLogMessage,
+          MAX_DIAGNOSTIC_ERROR_LENGTH,
         );
 
         const isOrphanedLog = !expiredJobFeedIds.has(feedId);
@@ -10148,7 +10152,7 @@ function failOrRetryJob(
     error instanceof Error
       ? error.message
       : String(error || 'Unknown job error');
-  const message = redactSecrets(rawMessage).slice(0, 1000);
+  const message = redactBoundedSecrets(rawMessage, MAX_DIAGNOSTIC_ERROR_LENGTH);
   const chain = collectErrorChain(error);
   const providerRejection = chain.find(
     (item): item is ProviderHttpError => item instanceof ProviderHttpError,
