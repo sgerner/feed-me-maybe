@@ -37,7 +37,7 @@
     "@tailwindcss/vite": "^4.3.5",
     "@types/better-sqlite3": "^9.6.0",
     "@types/node": "^26.6.11",
-    "@vite-pwa/sveltekit": "^2.0.4",
+    "@vite-pwa/sveltekit": "^2.0.5",
     "@vite-pwa/workbox-swkit": "^8.0.15",
     "drizzle-kit": "^0.31.11",
     "drizzle-orm": "^0.45.4",
