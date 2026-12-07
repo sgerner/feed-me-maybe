@@ -10769,6 +10769,134 @@ describe('feed job queue', () => {
     }
   });
 
+  it('retains failed article_crawl tombstones in clearFailedArticleCrawlTombstonesForFeed and clearFailedArticleCrawlTombstonesForFeeds when stored secrets are unreadable', async () => {
+    const {
+      clearFailedArticleCrawlTombstonesForFeed,
+      clearFailedArticleCrawlTombstonesForFeeds,
+    } = await import('./job-queue');
+    const { protectFeedSecret } = await import('#lib/server/feed-auth.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+    const originalAppSecret = process.env.APP_SECRET;
+    const secretA = 'c'.repeat(40);
+    const secretB = 'd'.repeat(40);
+
+    try {
+      process.env.APP_SECRET = secretA;
+      const encPw = protectFeedSecret(['tomb', 'pw'].join('-'));
+      const encCookie = protectFeedSecret(['tomb_sid', '1'].join('='));
+
+      db.prepare(
+        `INSERT INTO feeds (
+          id, url, title, enabled, fetch_full_text, auth_username, auth_password, cookie_header, created_at, updated_at
+        ) VALUES
+          ('tomb-unreadable-pw', 'https://tomb-pw.example/rss', 'Tomb PW', 1, 1, 'user', ?, '', ?, ?),
+          ('tomb-unreadable-cookie', 'https://tomb-cookie.example/rss', 'Tomb Cookie', 1, 1, '', '', ?, ?, ?),
+          ('tomb-readable', 'https://tomb-ok.example/rss', 'Tomb OK', 1, 1, '', '', '', ?, ?)`,
+      ).run(encPw, now, now, encCookie, now, now, now, now);
+
+      const insArticle = db.prepare(
+        `INSERT INTO articles (
+          id, feed_id, url, title, summary, content, body_origin, read, saved, fetched_at, created_at, updated_at
+        ) VALUES (?, ?, ?, 'Item', 'Stub', '<p>Stub</p>', 'summary', 0, 0, ?, ?, ?)`,
+      );
+      insArticle.run(
+        'art-tomb-pw',
+        'tomb-unreadable-pw',
+        'https://tomb-pw.example/1',
+        now,
+        now,
+        now,
+      );
+      insArticle.run(
+        'art-tomb-cookie',
+        'tomb-unreadable-cookie',
+        'https://tomb-cookie.example/1',
+        now,
+        now,
+        now,
+      );
+      insArticle.run(
+        'art-tomb-ok',
+        'tomb-readable',
+        'https://tomb-ok.example/1',
+        now,
+        now,
+        now,
+      );
+
+      const insTombstone = db.prepare(
+        `INSERT INTO jobs (
+          id, type, status, payload, result, error_message, attempts, max_attempts, scheduled_at, completed_at, created_at
+        ) VALUES (?, 'article_crawl', 'failed', ?, '{"retryable":true}', 'HTTP 401', 2, 2, ?, ?, ?)`,
+      );
+      insTombstone.run(
+        'job-tomb-pw',
+        JSON.stringify({
+          articleId: 'art-tomb-pw',
+          feedId: 'tomb-unreadable-pw',
+          useProxy: false,
+        }),
+        now - 1000,
+        now - 1000,
+        now - 1000,
+      );
+      insTombstone.run(
+        'job-tomb-cookie',
+        JSON.stringify({
+          articleId: 'art-tomb-cookie',
+          feedId: 'tomb-unreadable-cookie',
+          useProxy: false,
+        }),
+        now - 1000,
+        now - 1000,
+        now - 1000,
+      );
+      insTombstone.run(
+        'job-tomb-ok',
+        JSON.stringify({
+          articleId: 'art-tomb-ok',
+          feedId: 'tomb-readable',
+          useProxy: false,
+        }),
+        now - 1000,
+        now - 1000,
+        now - 1000,
+      );
+
+      process.env.APP_SECRET = secretB;
+
+      expect(
+        clearFailedArticleCrawlTombstonesForFeed('tomb-unreadable-pw', {
+          now,
+          force: true,
+          db,
+        }),
+      ).toBe(0);
+      expect(
+        clearFailedArticleCrawlTombstonesForFeeds(
+          ['tomb-unreadable-pw', 'tomb-unreadable-cookie', 'tomb-readable'],
+          { now, force: true, db },
+        ),
+      ).toBe(1);
+
+      const remainingIds = (
+        db
+          .prepare(
+            `SELECT id FROM jobs
+             WHERE id IN ('job-tomb-pw', 'job-tomb-cookie', 'job-tomb-ok')
+             ORDER BY id ASC`,
+          )
+          .all() as Array<{ id: string }>
+      ).map((row) => row.id);
+      expect(remainingIds).toEqual(['job-tomb-cookie', 'job-tomb-pw']);
+    } finally {
+      if (originalAppSecret === undefined) delete process.env.APP_SECRET;
+      else process.env.APP_SECRET = originalAppSecret;
+    }
+  });
+
   it('retains crawl and AI tombstones across 35-day pruneOperationalHistory, unblocks hidden saved stubs, preserves selector re-crawls and 60-day ranking readiness, and uses idx_jobs_prunable_completed', async () => {
     const archiveMod = await import('#lib/server/archive.ts');
     const { encrypt } = await import('#lib/server/ai/crypto.ts');

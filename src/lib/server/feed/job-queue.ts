@@ -3858,16 +3858,24 @@ export function clearFailedArticleCrawlTombstonesForFeed(
   const now = options.now ?? Date.now();
   const feed = db
     .prepare(
-      'SELECT css_selector, remove_selector, use_proxy FROM feeds WHERE id = ?',
+      'SELECT css_selector, remove_selector, use_proxy, auth_password, cookie_header FROM feeds WHERE id = ?',
     )
     .get(feedId) as
     | {
         css_selector: string | null;
         remove_selector: string | null;
         use_proxy: number | null;
+        auth_password: string | null;
+        cookie_header: string | null;
       }
     | undefined;
-  if (!feed) return 0;
+  if (
+    !feed ||
+    ((feed.auth_password || feed.cookie_header) &&
+      inspectStoredFeedSecrets(feed).hasUnreadableSecret)
+  ) {
+    return 0;
+  }
 
   const settings = normalizeCrawlSettings({
     cssSelector: feed.css_selector,
@@ -4045,13 +4053,21 @@ export function clearFailedArticleCrawlTombstonesForFeeds(
       );
       const rows = db
         .prepare(
-          'SELECT f.id, f.use_proxy FROM json_each(?) je CROSS JOIN feeds f ON f.id = je.value',
+          'SELECT f.id, f.use_proxy, f.auth_password, f.cookie_header FROM json_each(?) je CROSS JOIN feeds f ON f.id = je.value',
         )
         .all(JSON.stringify(chunk)) as Array<{
         id: string;
         use_proxy: number | null;
+        auth_password: string | null;
+        cookie_header: string | null;
       }>;
       for (const row of rows) {
+        if (
+          (row.auth_password || row.cookie_header) &&
+          inspectStoredFeedSecrets(row).hasUnreadableSecret
+        ) {
+          continue;
+        }
         const useProxy = Boolean(row.use_proxy);
         useProxyByFeedId.set(row.id, useProxy);
         if (useProxy) proxyFeedIds.push(row.id);
