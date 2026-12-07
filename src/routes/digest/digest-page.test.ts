@@ -4271,4 +4271,196 @@ describe('Calm Daily Briefing consolidated client controls, snapshots, offline b
 
     await ctx.unmountPage();
   });
+
+  it('retains the active authoritative AI briefing on forced refresh fallback with a warning toast and never writes fallback payloads to IndexedDB cacheDigest', async () => {
+    memoryOfflineDb.reset();
+
+    const now = 1_765_000_000_000;
+    const aiStory = makeDigestArticle(
+      'art-ai-keep',
+      'feed-alpha',
+      'Alpha Systems',
+      'Preserved AI Lead Story',
+      97,
+      now,
+    );
+    const fallbackStory = makeDigestArticle(
+      'art-fb-drop',
+      'feed-beta',
+      'Beta Policy',
+      'Transient Fallback Replacement Story',
+      84,
+      now + 5_000,
+    );
+
+    const authoritativeAiBriefing = makeBriefingFixture({
+      generatedAt: now,
+      windowDays: 7,
+      signature: 'sig-ai-authoritative',
+      synthesisStatus: 'ai',
+      aiEnabled: true,
+      aiGenerated: true,
+      headline: 'Authoritative AI Synthesis Headline',
+      summary: 'Grounded synthesis that must stay on screen.',
+      allArticles: [aiStory],
+      topStories: [
+        {
+          article: aiStory,
+          reason: 'Synthesized AI lead reason.',
+          status: 'new',
+          sourceCount: 1,
+          relatedArticleIds: ['art-ai-keep'],
+        },
+      ],
+      missedStories: [],
+      themes: [],
+      briefing: {
+        headline: 'Authoritative AI Synthesis Headline',
+        summary: 'Grounded synthesis that must stay on screen.',
+        topSignal: [
+          {
+            article: aiStory,
+            reason: 'Synthesized AI lead reason.',
+            status: 'new',
+            sourceCount: 1,
+            relatedArticleIds: ['art-ai-keep'],
+          },
+        ],
+        worthYourTime: [],
+        whatChanged: [],
+        uncertainty: [],
+      },
+    });
+
+    const transientFallbackBriefing = makeBriefingFixture({
+      generatedAt: now + 5_000,
+      windowDays: 7,
+      signature: 'sig-fallback-transient',
+      synthesisStatus: 'fallback',
+      aiEnabled: true,
+      aiGenerated: false,
+      headline: 'A calm look at your reading',
+      summary: 'Heuristic fallback during provider 503.',
+      allArticles: [fallbackStory],
+      topStories: [
+        {
+          article: fallbackStory,
+          reason: 'Heuristic fallback reason.',
+          status: 'new',
+          sourceCount: 1,
+          relatedArticleIds: ['art-fb-drop'],
+        },
+      ],
+      missedStories: [],
+      themes: [],
+      briefing: {
+        headline: 'A calm look at your reading',
+        summary: 'Heuristic fallback during provider 503.',
+        topSignal: [
+          {
+            article: fallbackStory,
+            reason: 'Heuristic fallback reason.',
+            status: 'new',
+            sourceCount: 1,
+            relatedArticleIds: ['art-fb-drop'],
+          },
+        ],
+        worthYourTime: [],
+        whatChanged: [],
+        uncertainty: [],
+      },
+    });
+
+    const cold3dFallbackBriefing = makeBriefingFixture({
+      ...transientFallbackBriefing,
+      windowDays: 3,
+      signature: 'sig-fallback-3d',
+    });
+
+    const ctx = await mountDigestPage(async (url) => {
+      const days = Number(url.searchParams.get('days') || '7');
+      if (days === 3) {
+        return Response.json(cold3dFallbackBriefing);
+      }
+      if (url.searchParams.get('refresh') === '1') {
+        return Response.json(transientFallbackBriefing);
+      }
+      return Response.json(authoritativeAiBriefing);
+    });
+    await ctx.flushUi();
+
+    expect(ctx.target.querySelector('h1')?.textContent?.trim()).toBe(
+      'Authoritative AI Synthesis Headline',
+    );
+    expect(
+      ctx.target.querySelector(
+        'section[aria-labelledby="start-here"] article[data-article-id="art-ai-keep"]',
+      ),
+    ).not.toBeNull();
+
+    // Authoritative initial AI load populated briefing-7 in IndexedDB
+    let cached = (await ctx.mod.getCachedDigests('reader')) as Array<{
+      id: string;
+      payload: { headline?: string; synthesisStatus?: string };
+    }>;
+    expect(cached.find((d) => d.id === 'briefing-7')?.payload.headline).toBe(
+      'Authoritative AI Synthesis Headline',
+    );
+
+    // Clicking Refresh when upstream returns synthesisStatus: 'fallback' keeps the AI briefing on screen, emits a warning toast, and leaves IndexedDB untouched
+    const refreshBtn = ctx.findButtonByAriaLabel('Refresh briefing');
+    ctx.activateButton(refreshBtn);
+    await ctx.flushUi();
+
+    expect(ctx.target.querySelector('h1')?.textContent?.trim()).toBe(
+      'Authoritative AI Synthesis Headline',
+    );
+    expect(ctx.target.textContent?.replace(/\s+/g, ' ')).toContain(
+      'Grounded synthesis that must stay on screen.',
+    );
+    expect(
+      ctx.target.querySelector(
+        'section[aria-labelledby="start-here"] article[data-article-id="art-ai-keep"]',
+      ),
+    ).not.toBeNull();
+    expect(
+      ctx.target.querySelector('article[data-article-id="art-fb-drop"]'),
+    ).toBeNull();
+
+    const warningToast = [...ctx.mod.getToasts()]
+      .reverse()
+      .find((t) => t.type === 'warning');
+    expect(warningToast).toBeDefined();
+    expect(warningToast?.message).toContain('AI synthesis unavailable');
+
+    cached = (await ctx.mod.getCachedDigests('reader')) as Array<{
+      id: string;
+      payload: { headline?: string; synthesisStatus?: string };
+    }>;
+    expect(cached.find((d) => d.id === 'briefing-7')?.payload.headline).toBe(
+      'Authoritative AI Synthesis Headline',
+    );
+
+    // Switching to a cold 3d window that returns synthesisStatus: 'fallback' renders fallback for that window (no active 3d AI briefing) AND skips writing briefing-3 into IndexedDB
+    const windowSelect = ctx.target.querySelector(
+      '#briefing-window',
+    ) as HTMLSelectElement;
+    windowSelect.value = '3';
+    windowSelect.dispatchEvent(new ctx.Event('change', { bubbles: true }));
+    await ctx.flushUi();
+
+    expect(ctx.target.querySelector('h1')?.textContent?.trim()).toBe(
+      'A calm look at your reading',
+    );
+    cached = (await ctx.mod.getCachedDigests('reader')) as Array<{
+      id: string;
+      payload: { headline?: string; synthesisStatus?: string };
+    }>;
+    expect(cached.find((d) => d.id === 'briefing-3')).toBeUndefined();
+    expect(cached.find((d) => d.id === 'briefing-7')?.payload.headline).toBe(
+      'Authoritative AI Synthesis Headline',
+    );
+
+    await ctx.unmountPage();
+  });
 });
