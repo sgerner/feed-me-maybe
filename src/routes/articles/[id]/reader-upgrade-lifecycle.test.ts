@@ -1321,4 +1321,174 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
       analysis_status: 'ready',
     });
   });
+
+  it('queues one interactive ai_process job on older unhidden read reader opens and content upgrades while preserving last-good ready summaries', async () => {
+    await configureAiProvider(true);
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { fetchPublisherArticle } = await import('#lib/server/archive.ts');
+    const { fetchSafe } = await import('#lib/server/network.ts');
+    const { runDueJobs } = await import('#lib/server/feed/job-queue.ts');
+    const { load } = await import('./+page.server');
+    const { POST: postManualContent } =
+      await import('../../api/articles/[id]/content/+server');
+    const db = getDb();
+    const now = Date.now();
+    const fortyFiveDaysAgo = now - 45 * 24 * 60 * 60 * 1000;
+
+    db.prepare(
+      `INSERT INTO app_settings (key, value, updated_at)
+       VALUES ('hide_on_open', 'false', ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+    ).run(now);
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at)
+       VALUES ('feed-older-reader', 'https://example.com/older.xml', 'Older Archive Feed', 1, 0, ?, ?)`,
+    ).run(now, now);
+
+    // 1. Older unhidden read article without settled ready metadata -> reader open queues 1 interactive ai_process job
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, read, saved, hidden, published_at, fetched_at, created_at, updated_at)
+       VALUES ('older-read-unsettled', 'feed-older-reader', 'https://example.com/older-1', 'Older Unanalyzed Read Story', 'Summary text.', '<p>Older unanalyzed read story full text.</p>', 1, 0, 0, ?, ?, ?, ?)`,
+    ).run(
+      fortyFiveDaysAgo,
+      fortyFiveDaysAgo,
+      fortyFiveDaysAgo,
+      fortyFiveDaysAgo,
+    );
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, processed_at, created_at)
+       VALUES ('meta-older-1', 'older-read-unsettled', '', 'skipped', ?, ?)`,
+    ).run(fortyFiveDaysAgo, fortyFiveDaysAgo);
+
+    // 2. Older unhidden read article with settled 'ready' summary -> reader open preserves summary with 0 jobs, manual upgrade queues 1 interactive job while preserving last-good summary
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, read, saved, hidden, published_at, fetched_at, created_at, updated_at)
+       VALUES ('older-read-settled', 'feed-older-reader', 'https://example.com/older-2', 'Older Settled Read Story', 'Brief teaser.', '<p>Brief teaser.</p>', 1, 0, 0, ?, ?, ?, ?)`,
+    ).run(
+      fortyFiveDaysAgo,
+      fortyFiveDaysAgo,
+      fortyFiveDaysAgo,
+      fortyFiveDaysAgo,
+    );
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, topics, ai_relevance_score, analysis_status, processed_at, created_at)
+       VALUES ('meta-older-2', 'older-read-settled', 'Last-good settled summary.', '["history"]', 0.8, 'ready', ?, ?)`,
+    ).run(fortyFiveDaysAgo, fortyFiveDaysAgo);
+
+    let llmCalls = 0;
+    vi.mocked(fetchSafe).mockImplementation(async (rawUrl) => {
+      if (String(rawUrl).includes('systemone')) {
+        return makeJevScoreResponse(0.75);
+      }
+      llmCalls += 1;
+      return makeLlmCompletionResponse({
+        summary: `On-demand interactive summary #${llmCalls}.`,
+        topics: ['deep-dive'],
+        contentType: 'analysis',
+        relevanceScore: 0.9,
+        noveltyScore: 0.8,
+        qualityScore: 0.88,
+      });
+    });
+
+    await load({
+      params: { id: 'older-read-unsettled' },
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/articles/older-read-unsettled'),
+    } as never);
+
+    const openJobs = db
+      .prepare(
+        "SELECT payload FROM jobs WHERE type = 'ai_process' AND status = 'queued'",
+      )
+      .pluck()
+      .all() as string[];
+    expect(openJobs).toHaveLength(1);
+    expect(JSON.parse(openJobs[0])).toMatchObject({
+      articleId: 'older-read-unsettled',
+      interactive: true,
+    });
+
+    await runDueJobs({ maxJobs: 5 });
+    expect(llmCalls).toBe(1);
+    expect(
+      db
+        .prepare(
+          'SELECT summary, analysis_status FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('older-read-unsettled'),
+    ).toEqual({
+      summary: 'On-demand interactive summary #1.',
+      analysis_status: 'ready',
+    });
+
+    // Opening already-settled 'ready' read article without content upgrade queues 0 jobs
+    const settledLoaded = (await load({
+      params: { id: 'older-read-settled' },
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/articles/older-read-settled'),
+    } as never)) as { article: { ai_summary: string | null } };
+    expect(settledLoaded.article.ai_summary).toBe('Last-good settled summary.');
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE type = 'ai_process' AND status IN ('queued', 'processing')",
+        )
+        .pluck()
+        .get(),
+    ).toBe(0);
+
+    // Triggering interactive full-text upgrade queues 1 ai_process job while preserving last-good 'ready' summary
+    vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
+      title: 'Older Settled Read Story',
+      content:
+        '<article><p>Expanded archival full text extracted on demand for older read article.</p></article>',
+      imageUrl: undefined,
+    });
+    const upgradeResp = await postManualContent({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'older-read-settled' },
+    } as never);
+    expect(upgradeResp.status).toBe(200);
+    expect(await upgradeResp.json()).toMatchObject({
+      ai_summary: 'Last-good settled summary.',
+    });
+
+    const upgradeJobs = db
+      .prepare(
+        "SELECT payload FROM jobs WHERE type = 'ai_process' AND status = 'queued'",
+      )
+      .pluck()
+      .all() as string[];
+    expect(upgradeJobs).toHaveLength(1);
+    expect(JSON.parse(upgradeJobs[0])).toMatchObject({
+      articleId: 'older-read-settled',
+      interactive: true,
+    });
+    expect(
+      db
+        .prepare(
+          'SELECT summary, analysis_status, processed_at FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('older-read-settled'),
+    ).toEqual({
+      summary: 'Last-good settled summary.',
+      analysis_status: 'ready',
+      processed_at: null,
+    });
+
+    await runDueJobs({ maxJobs: 5 });
+    expect(llmCalls).toBe(2);
+    expect(
+      db
+        .prepare(
+          'SELECT summary, analysis_status, processed_at IS NOT NULL AS settled FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('older-read-settled'),
+    ).toEqual({
+      summary: 'On-demand interactive summary #2.',
+      analysis_status: 'ready',
+      settled: 1,
+    });
+  });
 });

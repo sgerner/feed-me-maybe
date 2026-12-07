@@ -13,14 +13,13 @@ import {
   readResponseText,
 } from '#lib/server/network.ts';
 import {
-  DEFAULT_MAX_RETRY_DELAY_MS,
-  parseRetryValue,
-  ProviderHttpError,
-  retryAtFromHeader,
+  buildInlineProviderHttpError,
+  hasInlineError,
+  isObjectRecord,
+  readNonOkProviderHttpError,
 } from './provider-error';
 import { redactSecrets } from './redact';
 
-const ERROR_BODY_MAX_BYTES = 16 * 1024;
 const MAX_JSON_OBJECT_CANDIDATES = 32;
 const MAX_JSON_CANDIDATE_CHARS = 64 * 1024;
 
@@ -223,227 +222,6 @@ export function parseLlmJsonObject(result: string): unknown {
 
   if (firstValid) return firstValid;
   throw new Error('AI provider returned invalid JSON');
-}
-
-function isObjectRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
-}
-
-function hasInlineError(value: unknown): boolean {
-  if (value === null || value === undefined || value === false) return false;
-  if (typeof value === 'string') return value.trim().length > 0;
-  if (typeof value === 'object') {
-    return Array.isArray(value)
-      ? value.length > 0
-      : Object.keys(value).length > 0;
-  }
-  return true;
-}
-
-function getHeaderCaseInsensitive(
-  headers: Record<string, unknown>,
-  name: string,
-): unknown {
-  const lower = name.toLowerCase();
-  for (const [key, value] of Object.entries(headers)) {
-    if (key.toLowerCase() === lower) return value;
-  }
-  return undefined;
-}
-
-function resolveInlineErrorRetryAt(
-  rawError: unknown,
-  responseHeaders: Headers,
-  now = Date.now(),
-  maxDelayMs = DEFAULT_MAX_RETRY_DELAY_MS,
-): number | undefined {
-  const record = isObjectRecord(rawError) ? rawError : undefined;
-  const metadata =
-    record && isObjectRecord(record.metadata) ? record.metadata : undefined;
-  const metaHeaders =
-    metadata && isObjectRecord(metadata.headers) ? metadata.headers : undefined;
-
-  const typedCandidates: unknown[] = [
-    record?.retryAt,
-    record?.retry_at,
-    record?.retryAfter,
-    record?.retry_after,
-    record?.resetAt,
-    record?.reset_at,
-    metadata?.retryAt,
-    metadata?.retry_at,
-    metadata?.retryAfter,
-    metadata?.retry_after,
-    metadata?.resetAt,
-    metadata?.reset_at,
-  ];
-  for (const candidate of typedCandidates) {
-    const parsed = parseRetryValue(candidate, now, maxDelayMs);
-    if (parsed !== undefined) return parsed;
-  }
-
-  if (metaHeaders) {
-    const rawMetaRetryAfter = getHeaderCaseInsensitive(
-      metaHeaders,
-      'retry-after',
-    );
-    if (typeof rawMetaRetryAfter === 'string') {
-      const parsed = retryAtFromHeader(rawMetaRetryAfter, now, maxDelayMs);
-      if (parsed !== undefined) return parsed;
-    } else if (typeof rawMetaRetryAfter === 'number') {
-      const parsed = retryAtFromHeader(
-        String(rawMetaRetryAfter),
-        now,
-        maxDelayMs,
-      );
-      if (parsed !== undefined) return parsed;
-    }
-    for (const resetHeader of ['x-ratelimit-reset', 'ratelimit-reset']) {
-      const parsed = parseRetryValue(
-        getHeaderCaseInsensitive(metaHeaders, resetHeader),
-        now,
-        maxDelayMs,
-      );
-      if (parsed !== undefined) return parsed;
-    }
-  }
-
-  const headerRetryAfter = retryAtFromHeader(
-    responseHeaders.get('retry-after'),
-    now,
-    maxDelayMs,
-  );
-  if (headerRetryAfter !== undefined) return headerRetryAfter;
-
-  for (const resetHeader of ['x-ratelimit-reset', 'ratelimit-reset']) {
-    const parsed = parseRetryValue(
-      responseHeaders.get(resetHeader),
-      now,
-      maxDelayMs,
-    );
-    if (parsed !== undefined) return parsed;
-  }
-  return undefined;
-}
-
-function resolveInlineErrorStatus(rawError: unknown): number {
-  const record = isObjectRecord(rawError) ? rawError : undefined;
-  const metadata =
-    record && isObjectRecord(record.metadata) ? record.metadata : undefined;
-
-  for (const candidate of [
-    record?.code,
-    record?.status,
-    record?.statusCode,
-    record?.http_status,
-    metadata?.status,
-    metadata?.code,
-  ]) {
-    if (
-      typeof candidate === 'number' &&
-      Number.isInteger(candidate) &&
-      candidate >= 400 &&
-      candidate <= 599
-    ) {
-      return candidate;
-    }
-    if (typeof candidate === 'string' && /^\d{3}$/.test(candidate.trim())) {
-      const parsed = Number(candidate.trim());
-      if (parsed >= 400 && parsed <= 599) return parsed;
-    }
-  }
-
-  for (const token of [record?.code, record?.type, record?.status]) {
-    if (typeof token !== 'string') continue;
-    const normalized = token.trim().toLowerCase();
-    if (!normalized) continue;
-    if (
-      normalized.includes('rate_limit') ||
-      normalized.includes('too_many_requests')
-    ) {
-      return 429;
-    }
-    if (
-      normalized.includes('insufficient_quota') ||
-      normalized.includes('insufficient_credits') ||
-      normalized.includes('payment_required') ||
-      normalized.includes('credit') ||
-      normalized.includes('billing')
-    ) {
-      return 402;
-    }
-    if (
-      normalized.includes('invalid_api_key') ||
-      normalized.includes('authentication') ||
-      normalized.includes('unauthorized') ||
-      normalized.includes('unauthenticated')
-    ) {
-      return 401;
-    }
-    if (
-      normalized.includes('permission') ||
-      normalized.includes('forbidden') ||
-      normalized.includes('access_denied') ||
-      normalized.includes('moderation')
-    ) {
-      return 403;
-    }
-    if (normalized.includes('not_found')) {
-      return 404;
-    }
-    if (normalized.includes('timeout')) {
-      return 408;
-    }
-    if (
-      normalized.includes('invalid_request') ||
-      normalized.includes('bad_request') ||
-      normalized.includes('context_length')
-    ) {
-      return 400;
-    }
-  }
-
-  return 502;
-}
-
-function buildInlineProviderHttpError(
-  rawError: unknown,
-  responseHeaders: Headers,
-  apiKey: string,
-  now = Date.now(),
-): ProviderHttpError {
-  const status = resolveInlineErrorStatus(rawError);
-  const retryAt = resolveInlineErrorRetryAt(
-    rawError,
-    responseHeaders,
-    now,
-    DEFAULT_MAX_RETRY_DELAY_MS,
-  );
-
-  let rawDetail = '';
-  if (typeof rawError === 'string') {
-    rawDetail = rawError;
-  } else if (isObjectRecord(rawError)) {
-    const messageText =
-      typeof rawError.message === 'string' ? rawError.message.trim() : '';
-    const metadata = isObjectRecord(rawError.metadata)
-      ? rawError.metadata
-      : undefined;
-    const rawMeta =
-      metadata && typeof metadata.raw === 'string' ? metadata.raw.trim() : '';
-    if (messageText && rawMeta && !messageText.includes(rawMeta)) {
-      rawDetail = `${messageText} - ${rawMeta}`;
-    } else {
-      rawDetail = messageText || rawMeta;
-    }
-  }
-
-  const detail = redactSecrets(
-    rawDetail.replace(/\s+/g, ' ').trim().slice(0, 300),
-    [apiKey],
-  );
-  const message = `AI provider returned HTTP ${status}${detail ? `: ${detail}` : ''}`;
-  return new ProviderHttpError(message, status, retryAt);
 }
 
 export interface AiClientConfig {
@@ -649,41 +427,10 @@ export function createAiClient(config: AiClientConfig) {
       ));
 
       if (!res.ok) {
-        const now = Date.now();
-        const rawError = await readResponseText(
-          res,
-          ERROR_BODY_MAX_BYTES,
-        ).catch(() => '');
-        let envelopeError: unknown;
-        try {
-          const parsedError = JSON.parse(rawError) as unknown;
-          if (
-            isObjectRecord(parsedError) &&
-            hasInlineError(parsedError.error)
-          ) {
-            envelopeError = parsedError.error;
-          }
-        } catch {
-          // Non-JSON upstream error body.
-        }
-        const retryAt =
-          retryAtFromHeader(
-            res.headers.get('retry-after'),
-            now,
-            DEFAULT_MAX_RETRY_DELAY_MS,
-          ) ??
-          resolveInlineErrorRetryAt(
-            envelopeError,
-            res.headers,
-            now,
-            DEFAULT_MAX_RETRY_DELAY_MS,
-          );
-        const detail = redactSecrets(
-          rawError.slice(0, 300).replace(/\s+/g, ' '),
-          [apiKey],
-        );
-        const message = `AI provider returned HTTP ${res.status}${detail ? `: ${detail}` : ''}`;
-        throw new ProviderHttpError(message, res.status, retryAt);
+        throw await readNonOkProviderHttpError(res, {
+          providerLabel: 'AI provider',
+          extraSecrets: [apiKey],
+        });
       }
 
       rawBody = await readResponseText(res, MAX_JSON_RESPONSE_BYTES);
@@ -710,6 +457,7 @@ export function createAiClient(config: AiClientConfig) {
       model?: unknown;
       usage?: unknown;
       error?: unknown;
+      errors?: unknown[];
       choices?: Array<{
         finish_reason?: string | null;
         error?: unknown;
@@ -727,9 +475,16 @@ export function createAiClient(config: AiClientConfig) {
       ? data.error
       : hasInlineError(choice?.error)
         ? choice?.error
-        : undefined;
+        : Array.isArray(data.errors) &&
+            data.errors.length > 0 &&
+            hasInlineError(data.errors[0])
+          ? data.errors[0]
+          : undefined;
     if (inlineError !== undefined) {
-      throw buildInlineProviderHttpError(inlineError, res.headers, apiKey);
+      throw buildInlineProviderHttpError(inlineError, res.headers, {
+        providerLabel: 'AI provider',
+        extraSecrets: [apiKey],
+      });
     }
 
     const finishReason = choice?.finish_reason ?? null;

@@ -520,4 +520,86 @@ describe('AI runtime configuration', () => {
       customBaseUrl: '',
     });
   });
+
+  it('blocks loopback and public AI client calls with zero HTTP requests when stored ciphertexts fail decryption while preserving keyless loopback', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { encrypt } = await import('./crypto');
+    const { getConfiguredAiClient, isAiProcessingConfigured } =
+      await import('./runtime');
+    const db = getDb();
+    const now = Date.now();
+    const previousSecret = process.env.APP_SECRET;
+    const secretA = 'a'.repeat(32);
+    const secretB = 'b'.repeat(32);
+
+    const dns = await import('node:dns/promises');
+    vi.spyOn(dns.default, 'lookup').mockResolvedValue([
+      { address: '127.0.0.1', family: 4 },
+    ] as never);
+
+    const seenAuthHeaders: Array<string | null> = [];
+    const fetchMock = vi.fn(async (_input: unknown, init?: RequestInit) => {
+      seenAuthHeaders.push(new Headers(init?.headers).get('authorization'));
+      return Response.json({
+        choices: [
+          { finish_reason: 'stop', message: { content: 'loopback-ok' } },
+        ],
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      process.env.APP_SECRET = secretA;
+      const keyedLoopback = encrypt(
+        JSON.stringify({ apiKey: 'local-gateway-token' }),
+      );
+      db.prepare(
+        `INSERT INTO provider_configs
+           (id, provider_id, model_id, api_key_encrypted, api_key_nonce, custom_base_url, enabled, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+      ).run(
+        'cfg-mismatch-loopback',
+        'custom',
+        'llama3.2:latest',
+        keyedLoopback.encrypted,
+        keyedLoopback.nonce,
+        'http://127.0.0.1:11434/v1',
+        now,
+        now,
+      );
+
+      // Mismatched APP_SECRET blocks loopback client creation with zero HTTP calls
+      process.env.APP_SECRET = secretB;
+      expect(isAiProcessingConfigured()).toBe(false);
+      await expect(getConfiguredAiClient()).resolves.toBeNull();
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      // Restoring matching APP_SECRET resumes authenticated loopback calls
+      process.env.APP_SECRET = secretA;
+      expect(isAiProcessingConfigured()).toBe(true);
+      const restoredClient = await getConfiguredAiClient();
+      expect(restoredClient).not.toBeNull();
+      await expect(restoredClient!.completeChat('sys', 'user')).resolves.toBe(
+        'loopback-ok',
+      );
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(seenAuthHeaders).toEqual(['Bearer local-gateway-token']);
+
+      // Empty ciphertext + empty nonce continues to support unauthenticated loopback
+      process.env.APP_SECRET = secretB;
+      db.prepare(
+        "UPDATE provider_configs SET api_key_encrypted = '', api_key_nonce = '' WHERE id = ?",
+      ).run('cfg-mismatch-loopback');
+      expect(isAiProcessingConfigured()).toBe(true);
+      const emptyKeylessClient = await getConfiguredAiClient();
+      expect(emptyKeylessClient).not.toBeNull();
+      await expect(
+        emptyKeylessClient!.completeChat('sys', 'user'),
+      ).resolves.toBe('loopback-ok');
+      expect(seenAuthHeaders[1]).toBeNull();
+    } finally {
+      if (previousSecret === undefined) delete process.env.APP_SECRET;
+      else process.env.APP_SECRET = previousSecret;
+    }
+  });
 });

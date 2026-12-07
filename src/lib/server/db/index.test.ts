@@ -537,6 +537,7 @@ describe('Database initialization', () => {
         224,
         225,
         226,
+        227,
       ];
       expect(versions).toEqual(expectedVersions);
       expect(db.pragma('table_info(articles)')).toEqual(
@@ -720,7 +721,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226,
+        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227,
       ]);
       expect(db.pragma('table_info(feeds)')).toEqual(
         expect.arrayContaining([
@@ -825,7 +826,7 @@ describe('Database initialization', () => {
 
       const defaultOut = dockerHarness.run();
       expect(defaultOut).toContain("integrity: 'ok'");
-      expect(defaultOut).toContain('schemaVersion: 226');
+      expect(defaultOut).toContain('schemaVersion: 227');
       expect(defaultOut).toContain('savedArticles: 2');
       expect(dockerHarness.readInvocations().at(-1)).toMatchObject({
         containerName: 'feed-me-maybe',
@@ -835,7 +836,7 @@ describe('Database initialization', () => {
 
       const healthyOut = dockerHarness.run(readonlySnapshot);
       expect(healthyOut).toContain("integrity: 'ok'");
-      expect(healthyOut).toContain('schemaVersion: 226');
+      expect(healthyOut).toContain('schemaVersion: 227');
       expect(healthyOut).toContain('savedArticles: 2');
       expect(healthyOut).toContain(readonlySnapshot);
       expect(dockerHarness.readInvocations().at(-1)).toMatchObject({
@@ -1678,7 +1679,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226,
+        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227,
       ]);
       expect(upgraded.pragma('integrity_check', { simple: true })).toBe('ok');
 
@@ -1897,7 +1898,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226,
+        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227,
       ]);
       expect(
         secondStartup
@@ -2256,6 +2257,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
           223,
           225,
           226,
+          227,
         ]);
 
         const insFeed = rawV16.prepare(
@@ -2377,7 +2379,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226,
+        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227,
       ]);
       expect(
         db
@@ -2640,6 +2642,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
           223,
           225,
           226,
+          227,
         ]);
 
         const now = Date.now();
@@ -2956,7 +2959,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
 
       const expectedVersions = [
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226,
+        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227,
       ];
       expect(
         firstCombined
@@ -3270,6 +3273,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
       expect(doc).toContain('Swarm.ControlAvailable');
       expect(doc).toContain('docker service ps');
       expect(doc).toContain('docker volume inspect');
+      expect(doc).not.toContain('-v "$data_mount:/app/data"');
       expect(doc).toContain('[Deployment Guide](deployment.md)');
 
       const deploymentDoc = readFileSync(
@@ -4302,7 +4306,7 @@ process.exit(2);
       .all();
     expect(afterUpgradeVersions).toEqual([
       1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
-      22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226,
+      22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227,
     ]);
     const upgradedIndexes = db
       .prepare(
@@ -4480,7 +4484,7 @@ process.exit(2);
         .all(),
     ).toEqual([
       1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
-      22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226,
+      22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227,
     ]);
   });
 
@@ -4847,7 +4851,7 @@ process.exit(2);
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226,
+        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227,
       ]);
 
       expect(
@@ -4999,7 +5003,7 @@ process.exit(2);
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226,
+        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227,
       ]);
     } finally {
       closeDb();
@@ -5156,7 +5160,7 @@ process.exit(2);
       const upgradedDb = getDb();
       const expectedUpgradedVersions = [
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226,
+        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227,
       ];
 
       expect(
@@ -5413,5 +5417,39 @@ process.exit(2);
         .pluck()
         .all(),
     ).toEqual(['idx_read_tokens_created', 'idx_read_tokens_hash']);
+  });
+
+  it('upgrades idx_jobs_prunable_completed via migration 227 to include jev_process', async () => {
+    const { getDb } = await import('./index');
+    const { initializeDatabase } = await import('./migrate');
+    const db = getDb();
+
+    db.exec(`
+      DROP INDEX IF EXISTS idx_jobs_prunable_completed;
+      CREATE INDEX idx_jobs_prunable_completed
+        ON jobs (completed_at)
+        WHERE type IN ('feed_fetch', 'article_crawl', 'ai_process', 'webhook_deliver') AND status IN ('completed', 'failed');
+      DELETE FROM schema_migrations WHERE version = 227;
+    `);
+
+    initializeDatabase();
+
+    expect(
+      db
+        .prepare(
+          'SELECT version, name FROM schema_migrations WHERE version = 227',
+        )
+        .get(),
+    ).toEqual({
+      version: 227,
+      name: 'jobs_prunable_completed_include_jev_process',
+    });
+    const indexSql = db
+      .prepare(
+        "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_jobs_prunable_completed'",
+      )
+      .pluck()
+      .get() as string;
+    expect(indexSql).toContain("'jev_process'");
   });
 });

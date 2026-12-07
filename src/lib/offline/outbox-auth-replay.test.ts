@@ -216,4 +216,90 @@ describe('offline outbox 401 re-authentication replay', () => {
     await vi.waitFor(() => expect(snapshotCalls).toBe(1));
     stop();
   });
+
+  it('keeps needsSignIn false for HTTP 403 blocks and automatically resets and drains on online, focus, and visibilitychange triggers', async () => {
+    for (const trigger of ['online', 'focus', 'visibilitychange'] as const) {
+      memory.reset();
+      await enqueueOfflineMutation('admin', {
+        articleId: `article-403-${trigger}`,
+        type: 'save',
+        queuedAt: 1_000,
+      });
+
+      const blockedResult = await replayOfflineMutations('admin', {
+        now: 2_000,
+        fetchImpl: async () =>
+          new Response('CSRF token mismatch', { status: 403 }),
+      });
+      expect(blockedResult).toMatchObject({
+        state: 'blocked',
+        blocked: 1,
+        remaining: 1,
+      });
+
+      const syncStatus = await getOfflineSyncStatus('admin');
+      expect(syncStatus).toMatchObject({
+        state: 'blocked',
+        pendingCount: 0,
+        needsSignIn: false,
+      });
+
+      let allowDrain = false;
+      const windowListeners = new Map<string, () => void>();
+      const documentListeners = new Map<string, () => void>();
+      const docStub = {
+        visibilityState: 'visible' as 'visible' | 'hidden',
+        cookie: 'feed-me-maybe-csrf=fresh-csrf',
+        addEventListener: vi.fn((type: string, cb: () => void) => {
+          documentListeners.set(type, cb);
+        }),
+        removeEventListener: vi.fn(),
+      };
+      vi.stubGlobal('window', {
+        addEventListener: vi.fn((type: string, cb: () => void) => {
+          windowListeners.set(type, cb);
+        }),
+        removeEventListener: vi.fn(),
+      });
+      vi.stubGlobal('document', docStub);
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: RequestInfo | URL) => {
+          if (String(input).startsWith('/api/offline/articles')) {
+            return Response.json({ articles: [], savedArticles: [] });
+          }
+          if (!allowDrain) {
+            return new Response('CSRF token mismatch', { status: 403 });
+          }
+          return Response.json({ success: true });
+        }),
+      );
+
+      const onReplay = vi.fn();
+      const stop = installOfflineSync('admin', { onReplay });
+      await vi.waitFor(() =>
+        expect(onReplay).toHaveBeenCalledWith(
+          expect.objectContaining({ state: 'blocked', blocked: 1 }),
+        ),
+      );
+      expect((await getOfflineSyncStatus('admin')).needsSignIn).toBe(false);
+
+      allowDrain = true;
+      onReplay.mockClear();
+      if (trigger === 'visibilitychange') {
+        docStub.visibilityState = 'visible';
+        documentListeners.get('visibilitychange')?.();
+      } else {
+        windowListeners.get(trigger)?.();
+      }
+
+      await vi.waitFor(() =>
+        expect(onReplay).toHaveBeenCalledWith(
+          expect.objectContaining({ state: 'idle', synced: 1, remaining: 0 }),
+        ),
+      );
+      expect(await getOfflineMutations('admin')).toEqual([]);
+      stop();
+    }
+  });
 });
