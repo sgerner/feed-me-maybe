@@ -25,6 +25,7 @@ import {
   getArticleCrawlBatchDelayMs,
   MAX_RETRY_DELAY_MS,
   normalizeCrawlSettings,
+  registerPendingFeedFollowUpJobs,
   type AiProcessJobPayload,
   type ArticleCrawlJobPayload,
   type FeedFetchJobPayload,
@@ -243,7 +244,9 @@ export function reconcileResumedFeeds(
     rankingProviderSnapshot.provider,
   );
   if (aiConfigured) {
-    markTrackedReadyRowsWithChangedPromptsStale(db, now);
+    markTrackedReadyRowsWithChangedPromptsStale(db, now, {
+      feedIds: uniqueFeedIds,
+    });
   }
 
   // Restore decayed preference_model auto-hides before selection and scoring.
@@ -454,6 +457,7 @@ export function reconcileResumedFeeds(
     id: string;
     type: string;
     payload: string;
+    result?: string;
     maxAttempts: number;
     scheduledAt: number;
     createdAt: number;
@@ -662,6 +666,7 @@ export function reconcileResumedFeeds(
   }
 
   let fetchJobsQueued = 0;
+  const followUpJobIdsToRegister: string[] = [];
   if (enqueueFetch) {
     const existingActiveFeeds = db
       .prepare(
@@ -672,6 +677,10 @@ export function reconcileResumedFeeds(
                       THEN json_extract(payload, '$.feedId') END AS feed_id,
                  CASE WHEN json_valid(payload) = 1
                       THEN json_extract(payload, '$.force') END AS is_forced,
+                 CASE WHEN json_valid(payload) = 1
+                      THEN json_extract(payload, '$.supersedeProcessing') END AS is_superseding,
+                 CASE WHEN json_valid(result) = 1
+                      THEN CAST(json_extract(result, '$.retryAt') AS INTEGER) END AS retry_at,
                  EXISTS (
                    SELECT 1 FROM feed_fetch_logs l
                    WHERE l.feed_id = CASE WHEN json_valid(payload) = 1
@@ -693,42 +702,149 @@ export function reconcileResumedFeeds(
       status: string;
       feed_id: string | null;
       is_forced: unknown;
+      is_superseding: unknown;
+      retry_at: number | null;
       has_active_fetch_log: number;
     }>;
 
-    const queuedJobByFeedId = new Map<string, string>();
+    const failedRetryRows = db
+      .prepare(
+        `
+          SELECT CASE WHEN json_valid(payload) = 1
+                      THEN json_extract(payload, '$.feedId') END AS feed_id,
+                 MAX(
+                   CASE WHEN json_valid(result) = 1
+                        THEN CAST(json_extract(result, '$.retryAt') AS INTEGER) END
+                 ) AS max_retry_at
+          FROM jobs
+          WHERE type = ?
+            AND status = 'failed'
+            AND CASE WHEN json_valid(payload) = 1
+                     THEN json_extract(payload, '$.feedId') END IN (
+              SELECT value FROM json_each(?)
+            )
+            AND COALESCE(
+                  CASE WHEN json_valid(result) = 1
+                       THEN json_extract(result, '$.permanent') END,
+                  0
+                ) != 1
+            AND COALESCE(
+                  CASE WHEN json_valid(result) = 1
+                       THEN json_extract(result, '$.reason') END,
+                  ''
+                ) != 'superseded'
+            AND COALESCE(
+                  CASE WHEN json_valid(result) = 1
+                       THEN CAST(json_extract(result, '$.retryAt') AS INTEGER) END,
+                  0
+                ) > ?
+          GROUP BY feed_id
+        `,
+      )
+      .all(FEED_FETCH_JOB_TYPE, serializedFeedIds, now) as Array<{
+      feed_id: string | null;
+      max_retry_at: number | null;
+    }>;
+
+    const failedRetryFloorByFeedId = new Map<string, number>();
+    for (const row of failedRetryRows) {
+      if (
+        row.feed_id &&
+        typeof row.max_retry_at === 'number' &&
+        Number.isFinite(row.max_retry_at) &&
+        row.max_retry_at > now
+      ) {
+        failedRetryFloorByFeedId.set(row.feed_id, Math.round(row.max_retry_at));
+      }
+    }
+
+    const queuedJobByFeedId = new Map<
+      string,
+      { id: string; isSuperseding: boolean }
+    >();
+    const processingFeedIds = new Set<string>();
     const processingForcedFeedIds = new Set<string>();
+    const processingRetryFloorByFeedId = new Map<string, number>();
     for (const row of existingActiveFeeds) {
       if (!row.feed_id) continue;
       if (row.status === 'queued' && !queuedJobByFeedId.has(row.feed_id)) {
-        queuedJobByFeedId.set(row.feed_id, row.id);
-      } else if (
-        row.status === 'processing' &&
-        (row.is_forced === true || row.is_forced === 1) &&
-        Boolean(row.has_active_fetch_log)
-      ) {
-        processingForcedFeedIds.add(row.feed_id);
+        queuedJobByFeedId.set(row.feed_id, {
+          id: row.id,
+          isSuperseding:
+            row.is_superseding === true || row.is_superseding === 1,
+        });
+      } else if (row.status === 'processing') {
+        processingFeedIds.add(row.feed_id);
+        if (
+          typeof row.retry_at === 'number' &&
+          Number.isFinite(row.retry_at) &&
+          row.retry_at > now
+        ) {
+          const prev = processingRetryFloorByFeedId.get(row.feed_id) ?? 0;
+          if (row.retry_at > prev) {
+            processingRetryFloorByFeedId.set(
+              row.feed_id,
+              Math.round(row.retry_at),
+            );
+          }
+        }
+        if (
+          (row.is_forced === true || row.is_forced === 1) &&
+          Boolean(row.has_active_fetch_log)
+        ) {
+          processingForcedFeedIds.add(row.feed_id);
+        }
       }
     }
 
     const jobIdsToWake: string[] = [];
+    const jobsToWakeWithRetryFloor: Array<{ id: string; retryFloor: number }> =
+      [];
     for (const feedId of uniqueFeedIds) {
-      const existingJobId = queuedJobByFeedId.get(feedId);
-      if (existingJobId) {
-        jobIdsToWake.push(existingJobId);
+      const existingQueued = queuedJobByFeedId.get(feedId);
+      const mergedFloor = Math.max(
+        failedRetryFloorByFeedId.get(feedId) ?? 0,
+        processingRetryFloorByFeedId.get(feedId) ?? 0,
+      );
+      const effectiveRetryFloor = mergedFloor > now ? mergedFloor : undefined;
+      if (existingQueued) {
+        if (
+          !existingQueued.isSuperseding &&
+          effectiveRetryFloor !== undefined
+        ) {
+          jobsToWakeWithRetryFloor.push({
+            id: existingQueued.id,
+            retryFloor: effectiveRetryFloor,
+          });
+        } else {
+          jobIdsToWake.push(existingQueued.id);
+        }
+        if (processingFeedIds.has(feedId)) {
+          followUpJobIdsToRegister.push(existingQueued.id);
+        }
         fetchJobsQueued += 1;
       } else if (!processingForcedFeedIds.has(feedId)) {
+        const jobId = crypto.randomUUID();
         queuedJobsToInsert.push({
-          id: crypto.randomUUID(),
+          id: jobId,
           type: FEED_FETCH_JOB_TYPE,
           payload: JSON.stringify({
             feedId,
             force: true,
           } satisfies FeedFetchJobPayload),
+          ...(effectiveRetryFloor !== undefined
+            ? { result: JSON.stringify({ retryAt: effectiveRetryFloor }) }
+            : {}),
           maxAttempts: DEFAULT_FEED_FETCH_MAX_ATTEMPTS,
-          scheduledAt: now,
+          scheduledAt:
+            effectiveRetryFloor !== undefined
+              ? Math.max(now, effectiveRetryFloor)
+              : now,
           createdAt: now,
         });
+        if (processingFeedIds.has(feedId)) {
+          followUpJobIdsToRegister.push(jobId);
+        }
         fetchJobsQueued += 1;
       }
     }
@@ -758,6 +874,49 @@ export function reconcileResumedFeeds(
         `,
       ).run(now, now, ...chunk);
     }
+
+    if (jobsToWakeWithRetryFloor.length > 0) {
+      const wakeWithFloorStmt = db.prepare(
+        `
+          UPDATE jobs
+          SET attempts = 0,
+              scheduled_at = MAX(
+                MIN(COALESCE(scheduled_at, ?), ?),
+                CASE
+                  WHEN json_valid(result) = 1
+                  THEN COALESCE(CAST(json_extract(result, '$.retryAt') AS INTEGER), 0)
+                  ELSE 0
+                END,
+                ?
+              ),
+              error_message = '',
+              payload = json_set(payload, '$.force', json('true')),
+              result = json_set(
+                CASE WHEN json_valid(result) = 1 THEN result ELSE '{}' END,
+                '$.retryAt',
+                MAX(
+                  CASE
+                    WHEN json_valid(result) = 1
+                    THEN COALESCE(CAST(json_extract(result, '$.retryAt') AS INTEGER), 0)
+                    ELSE 0
+                  END,
+                  ?
+                )
+              )
+          WHERE id = ?
+            AND status = 'queued'
+        `,
+      );
+      for (const item of jobsToWakeWithRetryFloor) {
+        wakeWithFloorStmt.run(
+          now,
+          now,
+          item.retryFloor,
+          item.retryFloor,
+          item.id,
+        );
+      }
+    }
   }
 
   for (
@@ -770,12 +929,13 @@ export function reconcileResumedFeeds(
       offset + JOB_INSERT_CHUNK_SIZE,
     );
     const valuesSql = chunk
-      .map(() => "(?, ?, 'queued', ?, '{}', '', 0, ?, ?, ?)")
+      .map(() => "(?, ?, 'queued', ?, ?, '', 0, ?, ?, ?)")
       .join(', ');
     const params = chunk.flatMap((job) => [
       job.id,
       job.type,
       job.payload,
+      job.result ?? '{}',
       job.maxAttempts,
       job.scheduledAt,
       job.createdAt,
@@ -788,6 +948,10 @@ export function reconcileResumedFeeds(
         ) VALUES ${valuesSql}
       `,
     ).run(...params);
+  }
+
+  if (followUpJobIdsToRegister.length > 0) {
+    registerPendingFeedFollowUpJobs(followUpJobIdsToRegister);
   }
 
   return {

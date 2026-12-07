@@ -29,7 +29,8 @@ import {
   getServerStateRevision,
 } from '#lib/server/state-revision.ts';
 import { getUnreadableCredentialError } from '#lib/server/webhook-credentials.ts';
-import { dispatchWebhookEvent } from '#lib/server/webhooks.ts';
+import * as webhooksMod from '#lib/server/webhooks.ts';
+import type { WebhookEvent } from '#lib/server/webhooks.ts';
 import { buildArticleWebhookPayloadsBatch } from '#lib/server/webhook-payload.ts';
 
 export { getServerStateRevision };
@@ -1979,15 +1980,28 @@ export function applyArticleState(
           webhookArticleIds,
           db,
         );
+        const webhookEvents: WebhookEvent[] = [];
         for (const articleId of webhookArticleIds) {
           const webhookPayload = payloadsById.get(articleId);
           if (webhookPayload) {
-            void dispatchWebhookEvent({
+            webhookEvents.push({
               type: webhookEventType,
               timestamp: now,
               payload: webhookPayload,
               idempotencyKey: `${operationId}:${webhookEventType}:${articleId}`,
             });
+          }
+        }
+        if (webhookEvents.length > 0) {
+          if (
+            'dispatchWebhookEventsBatch' in webhooksMod &&
+            typeof webhooksMod.dispatchWebhookEventsBatch === 'function'
+          ) {
+            void webhooksMod.dispatchWebhookEventsBatch(webhookEvents);
+          } else {
+            for (const event of webhookEvents) {
+              void webhooksMod.dispatchWebhookEvent(event);
+            }
           }
         }
       }
