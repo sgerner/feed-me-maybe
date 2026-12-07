@@ -17,9 +17,11 @@ import {
   type FocusTargetResolver,
 } from '#lib/utils/focus.ts';
 
-let syncRequest: Promise<boolean> | null = null;
+let manualSyncRequest: Promise<boolean> | null = null;
+let silentSyncRequest: Promise<boolean> | null = null;
 let lastSilentSyncAt = 0;
 const SILENT_SYNC_COOLDOWN_MS = 30_000;
+const OFFLINE_SYNC_WARNING = 'You are offline. Reconnect to sync feeds.';
 
 function isOffline() {
   return typeof navigator !== 'undefined' && navigator.onLine === false;
@@ -357,44 +359,91 @@ export function importOpmlWithToasts(
 
 export async function syncFeeds(options: { silent?: boolean } = {}) {
   const { silent = false } = options;
-  if (syncRequest) return syncRequest;
-  if (isOffline()) return false;
-  if (silent && prefersReducedNetworkActivity()) return true;
-  if (silent && Date.now() - lastSilentSyncAt < SILENT_SYNC_COOLDOWN_MS) {
-    return true;
+  if (isOffline()) {
+    if (!silent) {
+      addToast(OFFLINE_SYNC_WARNING, 'warning');
+    }
+    return false;
   }
 
-  if (silent) lastSilentSyncAt = Date.now();
-  syncRequest = (async () => {
+  if (silent) {
+    if (manualSyncRequest) return manualSyncRequest;
+    if (silentSyncRequest) return silentSyncRequest;
+    if (prefersReducedNetworkActivity()) return true;
+    const now = Date.now();
+    if (
+      lastSilentSyncAt > 0 &&
+      now >= lastSilentSyncAt &&
+      now - lastSilentSyncAt < SILENT_SYNC_COOLDOWN_MS
+    ) {
+      return true;
+    }
+    lastSilentSyncAt = now;
+    silentSyncRequest = (async () => {
+      try {
+        const res = await fetchWithCsrf('/api/feeds/refresh', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ force: false }),
+        });
+        if (res.status === 401) {
+          markSessionExpired();
+          return false;
+        }
+        if (res.ok) {
+          clearSessionExpired();
+        }
+        return res.ok;
+      } catch {
+        return false;
+      } finally {
+        silentSyncRequest = null;
+      }
+    })();
+    return silentSyncRequest;
+  }
+
+  if (manualSyncRequest) return manualSyncRequest;
+
+  manualSyncRequest = (async () => {
     try {
       const res = await fetchWithCsrf('/api/feeds/refresh', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ force: !silent }),
+        body: JSON.stringify({ force: true }),
       });
       if (res.status === 401) {
         markSessionExpired();
-        if (!silent) {
-          await redirectToLoginOnUnauthorized();
-        }
+        await redirectToLoginOnUnauthorized();
         return false;
       }
       if (res.ok) {
         clearSessionExpired();
-        if (!silent) {
+        const payload = (await res.json().catch(() => null)) as {
+          queued?: unknown;
+          alreadyActive?: unknown;
+        } | null;
+        const hasCounts =
+          typeof payload?.queued === 'number' ||
+          typeof payload?.alreadyActive === 'number';
+        const queued = toNonNegativeInt(payload?.queued);
+        const alreadyActive = toNonNegativeInt(payload?.alreadyActive);
+        if (hasCounts && queued === 0 && alreadyActive === 0) {
+          addToast('No active feeds to sync', 'info');
+        } else {
           addToast('Syncing feeds in background', 'success');
         }
       }
       return res.ok;
     } catch {
-      if (!silent) addToast('Sync failed', 'error');
+      addToast('Sync failed', 'error');
       return false;
     } finally {
-      syncRequest = null;
+      manualSyncRequest = null;
     }
   })();
 
-  return syncRequest;
+  return manualSyncRequest;
 }
 
 export type FeedSyncOutcome =
@@ -649,7 +698,12 @@ export async function syncFeed(
 ): Promise<FeedSyncOutcome> {
   const { silent = false, signal: externalSignal } = options;
   if (externalSignal?.aborted) return 'canceled';
-  if (isOffline()) return false;
+  if (isOffline()) {
+    if (!silent) {
+      addToast(OFFLINE_SYNC_WARNING, 'warning');
+    }
+    return false;
+  }
 
   const runController = new AbortController();
   let registeredSet = activeFeedSyncControllers.get(feedId);

@@ -4095,7 +4095,8 @@
           onfocusin={() => (focusedIndex = i)}
           class="glass-card glass-card-hover article-card group relative flex min-h-[172px] flex-col overflow-visible p-0 md:min-h-[260px]"
           style="touch-action: pan-y; --swipe-offset: {swipeOffset}px;"
-          class:article-swiping={activeSwipeId === article.id}
+          class:article-swiping={activeSwipeId === article.id &&
+            swipeDirection === 'horizontal'}
           onpointerdown={(e) => handlePointerDown(e, article.id)}
           onpointermove={(e) => handlePointerMove(e, article.id)}
           onpointerup={(e) => handlePointerUp(e, article.id)}
