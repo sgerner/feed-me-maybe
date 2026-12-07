@@ -1,7 +1,9 @@
 import type { PageServerLoad } from './$types';
+import { extractRedirectTargetUrlFromError } from '#lib/redirect-banner.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import { redactSecrets } from '#lib/server/ai/redact.ts';
 import { inspectStoredFeedSecrets } from '#lib/server/feed-auth.ts';
+import { redactUrlCredentials } from '#lib/server/opml.ts';
 import {
   isJevConfigured,
   isRankingProviderConfigured,
@@ -411,7 +413,7 @@ export const load: PageServerLoad = async ({ locals }) => {
     error_count: number;
     last_http_status: number | null;
   }>;
-  const suspendedFeeds = db
+  const rawSuspendedFeeds = db
     .prepare(
       `SELECT id, title, url, last_error, error_count, poll_suspended_reason, last_http_status, redirected_from_url
      FROM feeds
@@ -429,6 +431,67 @@ export const load: PageServerLoad = async ({ locals }) => {
     last_http_status: number | null;
     redirected_from_url: string | null;
   }>;
+  const suspendedTargetUrls = Array.from(
+    new Set(
+      rawSuspendedFeeds
+        .map((row) => extractRedirectTargetUrlFromError(row.last_error))
+        .filter((value): value is string => Boolean(value)),
+    ),
+  );
+  const collidingFeedsByUrl = new Map<
+    string,
+    Array<{ id: string; title: string; url: string }>
+  >();
+  if (suspendedTargetUrls.length > 0) {
+    const targetPlaceholders = suspendedTargetUrls.map(() => '?').join(', ');
+    const matchingFeeds = db
+      .prepare(
+        `SELECT id, title, url, redirected_from_url
+         FROM feeds
+         WHERE url IN (${targetPlaceholders})
+            OR redirected_from_url IN (${targetPlaceholders})
+         ORDER BY id ASC`,
+      )
+      .all(...suspendedTargetUrls, ...suspendedTargetUrls) as Array<{
+      id: string;
+      title: string | null;
+      url: string;
+      redirected_from_url?: string | null;
+    }>;
+    for (const match of Array.isArray(matchingFeeds) ? matchingFeeds : []) {
+      const cleanUrl = redactUrlCredentials(match.url);
+      const entry = {
+        id: match.id,
+        title: match.title || cleanUrl,
+        url: cleanUrl,
+      };
+      const urlList = collidingFeedsByUrl.get(match.url) ?? [];
+      urlList.push(entry);
+      collidingFeedsByUrl.set(match.url, urlList);
+      if (
+        match.redirected_from_url &&
+        match.redirected_from_url !== match.url
+      ) {
+        const redirList =
+          collidingFeedsByUrl.get(match.redirected_from_url) ?? [];
+        redirList.push(entry);
+        collidingFeedsByUrl.set(match.redirected_from_url, redirList);
+      }
+    }
+  }
+  const suspendedFeeds = rawSuspendedFeeds.map((row) => {
+    const redirectTargetUrl = extractRedirectTargetUrlFromError(row.last_error);
+    const collidingFeed = redirectTargetUrl
+      ? ((collidingFeedsByUrl.get(redirectTargetUrl) ?? []).find(
+          (candidate) => candidate.id !== row.id,
+        ) ?? null)
+      : null;
+    return {
+      ...row,
+      redirect_target_url: redirectTargetUrl,
+      colliding_feed: collidingFeed,
+    };
+  });
   const recentJobs = (
     db
       .prepare(

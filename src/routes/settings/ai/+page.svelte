@@ -1,15 +1,26 @@
 <script lang="ts">
-  import { tick } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { fly, fade } from 'svelte/transition';
   import type { AiProvider, AiModel } from '#lib/server/ai/types.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import {
     buildSaveAiConfigPayload,
+    CUSTOM_AI_PROVIDER,
+    CUSTOM_AI_PROVIDER_ID,
+    isCustomAiProviderId,
     isLoopbackBaseUrl,
     resolveProviderSelectionTransition,
     type SavedProviderSummary,
   } from '#lib/client/ai-settings-state.ts';
   import LoadingState from '#lib/components/LoadingState.svelte';
+  import {
+    createFocusGuard,
+    escapeDismiss,
+    findElementById,
+    focusFirstAvailable,
+    guardAriaDisabledClick,
+    guardAriaDisabledKeydown,
+  } from '#lib/utils/focus.ts';
 
   let providers = $state<AiProvider[]>([]);
   let searchQuery = $state('');
@@ -29,10 +40,19 @@
   let hasSavedCredential = $state(false);
   let logoLoadFailed = $state(false);
   let loading = $state(true);
+  let retryingRegistry = $state(false);
   let message = $state('');
   let messageIsError = $state(false);
   let registryError = $state('');
   let saving = $state(false);
+  let testingConnection = $state(false);
+  let testResult = $state<{
+    ok: boolean;
+    status: number | null;
+    durationMs: number;
+    model: string | null;
+    error: string | null;
+  } | null>(null);
   let aiEnabled = $state(true);
   let aiConfigured = $state(false);
   let savedConfigModelUnavailable = $state(false);
@@ -48,6 +68,12 @@
   let aiJobCounts = $state({ queued: 0, processing: 0, failed: 0 });
   let aiCooldownUntil = $state<number | null>(null);
   let retryingFailures = $state(false);
+  const retryAnalysesDisabled = $derived(
+    retryingFailures ||
+      !aiEnabled ||
+      !aiConfigured ||
+      analysisCounts.failed + analysisCounts.skipped + aiJobCounts.failed === 0,
+  );
   let confirmingClearConfig = $state(false);
   let clearTriggerEl = $state<HTMLButtonElement | null>(null);
   let clearConfirmButtonEl = $state<HTMLButtonElement | null>(null);
@@ -154,10 +180,12 @@
     savedProviders = rawSavedProviders.map(
       (item: {
         provider_id?: string;
+        model_id?: string;
         custom_base_url?: string | null;
         has_api_key?: boolean;
       }) => ({
         provider_id: String(item.provider_id ?? ''),
+        model_id: item.model_id ? String(item.model_id) : undefined,
         custom_base_url: item.custom_base_url ?? null,
         has_api_key: Boolean(item.has_api_key),
       }),
@@ -188,6 +216,7 @@
     selectedModelId = isCatalogModel ? savedModelId : '';
     customModelId = !isCatalogModel ? savedModelId : '';
     envConfig = {};
+    testResult = null;
   }
 
   async function refreshAiSettings() {
@@ -196,20 +225,26 @@
     applyConfigData(await response.json());
   }
 
+  const isCustomProvider = $derived(isCustomAiProviderId(selectedProviderId));
   const catalogProvider = $derived(
-    providers.find((p) => p.id === selectedProviderId),
+    !isCustomProvider
+      ? providers.find((p) => p.id === selectedProviderId)
+      : undefined,
   );
   const selectedProvider = $derived<AiProvider | undefined>(
-    catalogProvider ??
-      (hasSavedConfig && selectedProviderId
-        ? {
-            id: selectedProviderId,
-            name: selectedProviderId,
-            baseUrl: customBaseUrl.trim() || '',
-            requiredEnvVars: [],
-            models: [],
-          }
-        : undefined),
+    isCustomProvider
+      ? (providers.find((p) => p.id === CUSTOM_AI_PROVIDER_ID) ??
+          CUSTOM_AI_PROVIDER)
+      : (catalogProvider ??
+          (hasSavedConfig && selectedProviderId
+            ? {
+                id: selectedProviderId,
+                name: selectedProviderId,
+                baseUrl: customBaseUrl.trim() || '',
+                requiredEnvVars: [],
+                models: [],
+              }
+            : undefined)),
   );
   const selectedModel = $derived(
     catalogProvider?.models.find((m) => m.id === selectedModelId),
@@ -227,9 +262,19 @@
     ),
   );
 
-  async function loadProviders() {
-    loading = true;
-    registryError = '';
+  async function loadProviders(
+    options: { manual?: boolean; trigger?: HTMLElement | null } = {},
+  ) {
+    const isManualRetry = Boolean(options.manual);
+    if (retryingRegistry || (isManualRetry && loading)) return;
+    const focusGuard = isManualRetry ? createFocusGuard(options.trigger) : null;
+    if (isManualRetry) {
+      retryingRegistry = true;
+      aiStatusMessage = 'Retrying model registry…';
+    } else {
+      loading = true;
+      registryError = '';
+    }
     message = '';
     messageIsError = false;
     try {
@@ -238,25 +283,42 @@
         fetch('/api/ai/config'),
       ]);
 
-      if (providerResult.status === 'fulfilled' && providerResult.value.ok) {
+      let nextRegistryError = '';
+      if (providerResult.status === 'fulfilled') {
         try {
           const data = await providerResult.value.json();
-          providers = Array.isArray(data.providers) ? data.providers : [];
-          if (providers.length === 0) {
-            registryError = 'The model registry returned no providers.';
+          const loadedProviders = Array.isArray(data.providers)
+            ? (data.providers as AiProvider[])
+            : [];
+          providers = loadedProviders.some(
+            (p) => p.id === CUSTOM_AI_PROVIDER_ID,
+          )
+            ? loadedProviders
+            : [...loadedProviders, CUSTOM_AI_PROVIDER];
+          const catalogCount = loadedProviders.filter(
+            (p) => p.id !== CUSTOM_AI_PROVIDER_ID,
+          ).length;
+          if (!providerResult.value.ok || data.degraded || data.error) {
+            nextRegistryError = 'Could not load the model registry. Try again.';
+          } else if (catalogCount === 0) {
+            nextRegistryError = 'The model registry returned no providers.';
           }
         } catch {
-          registryError = 'Could not load the model registry. Try again.';
+          providers = [CUSTOM_AI_PROVIDER];
+          nextRegistryError = 'Could not load the model registry. Try again.';
         }
       } else {
-        registryError = 'Could not load the model registry. Try again.';
+        providers = [CUSTOM_AI_PROVIDER];
+        nextRegistryError = 'Could not load the model registry. Try again.';
       }
+      registryError = nextRegistryError;
 
       if (configResult.status === 'fulfilled' && configResult.value.ok) {
         applyConfigData(await configResult.value.json());
-        searchQuery = hasSavedConfig
-          ? customModelId.trim() || selectedModel?.name || effectiveModelId
-          : '';
+        searchQuery =
+          hasSavedConfig && !isCustomAiProviderId(selectedProviderId)
+            ? customModelId.trim() || selectedModel?.name || effectiveModelId
+            : '';
         activeModelIndex = -1;
         modelSuggestionsDismissed = Boolean(searchQuery);
       } else {
@@ -267,11 +329,25 @@
       if (hasSavedCredential && !messageIsError) {
         message = STORED_CREDENTIAL_MESSAGE;
       }
+      if (isManualRetry) {
+        aiStatusMessage = nextRegistryError
+          ? nextRegistryError
+          : 'Model registry loaded.';
+      }
     } catch {
       message = 'Failed to load AI settings.';
       messageIsError = true;
+      if (isManualRetry) {
+        aiStatusMessage = 'Failed to load AI settings.';
+      }
     } finally {
-      loading = false;
+      if (isManualRetry) {
+        retryingRegistry = false;
+        await tick();
+        focusGuard?.retain(() => findElementById('ai-model-search'));
+      } else {
+        loading = false;
+      }
     }
   }
 
@@ -312,7 +388,12 @@
   }
 
   async function setAiEnabled(event: Event) {
-    const nextEnabled = (event.currentTarget as HTMLInputElement).checked;
+    const input = event.currentTarget as HTMLInputElement;
+    if (savingAiEnabled) {
+      input.checked = aiEnabled;
+      return;
+    }
+    const nextEnabled = input.checked;
     const previousEnabled = aiEnabled;
     savingAiEnabled = true;
     aiStatusMessage = '';
@@ -329,6 +410,7 @@
         : 'Background AI processing is paused.';
     } catch {
       aiEnabled = previousEnabled;
+      input.checked = previousEnabled;
       aiStatusMessage = 'Could not update AI processing.';
     } finally {
       savingAiEnabled = false;
@@ -336,6 +418,7 @@
   }
 
   async function retryFailedAnalyses() {
+    if (retryingFailures) return;
     retryingFailures = true;
     aiStatusMessage = '';
     try {
@@ -400,6 +483,7 @@
     }
     selectedModelId = model.id;
     customModelId = '';
+    testResult = null;
     logoLoadFailed = false;
     searchQuery = model.name;
     activeModelIndex = -1;
@@ -407,7 +491,122 @@
     aiStatusMessage = `Selected ${model.name} (${model.provider.name}).`;
   }
 
+  function selectCustomProvider() {
+    const customProvider =
+      providers.find((p) => p.id === CUSTOM_AI_PROVIDER_ID) ??
+      CUSTOM_AI_PROVIDER;
+    const isCrossProvider = selectedProviderId !== CUSTOM_AI_PROVIDER_ID;
+    const transition = resolveProviderSelectionTransition({
+      currentProviderId: selectedProviderId,
+      nextProvider: customProvider,
+      currentEnvConfig: envConfig,
+      currentCustomBaseUrl: customBaseUrl,
+      currentCustomBaseUrlEdited: customBaseUrlEdited,
+      currentHasSavedCredential: hasSavedCredential,
+      savedProviderId,
+      savedCustomBaseUrl,
+      savedHasCredential: savedProviderHasCredential,
+      savedProviders,
+    });
+    selectedProviderId = transition.selectedProviderId;
+    envConfig = transition.envConfig;
+    customBaseUrl = transition.customBaseUrl;
+    customBaseUrlEdited = transition.customBaseUrlEdited;
+    hasSavedCredential = transition.hasSavedCredential;
+    if (isCrossProvider) {
+      const matchedSavedCustom = savedProviders.find(
+        (item) => item.provider_id === CUSTOM_AI_PROVIDER_ID,
+      );
+      selectedModelId = '';
+      customModelId = matchedSavedCustom?.model_id ?? '';
+      searchQuery = '';
+      message = hasSavedCredential ? STORED_CREDENTIAL_MESSAGE : '';
+      messageIsError = false;
+      testResult = null;
+    }
+    logoLoadFailed = false;
+    activeModelIndex = -1;
+    modelSuggestionsDismissed = true;
+    aiStatusMessage = `Selected ${customProvider.name}.`;
+    void tick().then(() => {
+      document.getElementById('ai-custom-base-url')?.focus();
+    });
+  }
+
+  async function testConnection() {
+    if (testingConnection) return;
+    testingConnection = true;
+    testResult = null;
+    const payload = buildSaveAiConfigPayload({
+      selectedProviderId,
+      effectiveModelId,
+      envConfig,
+      customBaseUrl,
+      customBaseUrlEdited,
+      savedProviderId,
+      savedProviders,
+    });
+    try {
+      const res = await fetchWithCsrf('/api/ai/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        status?: number | null;
+        durationMs?: number;
+        model?: string | null;
+        error?: string | null;
+      };
+      const durationMs =
+        typeof data.durationMs === 'number' && Number.isFinite(data.durationMs)
+          ? Math.max(0, Math.round(data.durationMs))
+          : 0;
+      if (res.ok && data.ok) {
+        const resolvedModel =
+          typeof data.model === 'string' && data.model.trim()
+            ? data.model.trim()
+            : effectiveModelId;
+        testResult = {
+          ok: true,
+          status: typeof data.status === 'number' ? data.status : 200,
+          durationMs,
+          model: resolvedModel,
+          error: null,
+        };
+        aiStatusMessage = `Connection verified in ${durationMs} ms (${resolvedModel}).`;
+      } else {
+        const errorText =
+          typeof data.error === 'string' && data.error.trim()
+            ? data.error.trim()
+            : 'Connection test failed.';
+        testResult = {
+          ok: false,
+          status: typeof data.status === 'number' ? data.status : null,
+          durationMs,
+          model: null,
+          error: errorText,
+        };
+        aiStatusMessage = `Connection test failed: ${errorText}`;
+      }
+    } catch {
+      testResult = {
+        ok: false,
+        status: null,
+        durationMs: 0,
+        model: null,
+        error: 'Could not reach the server to test this connection. Try again.',
+      };
+      aiStatusMessage =
+        'Could not reach the server to test this connection. Try again.';
+    } finally {
+      testingConnection = false;
+    }
+  }
+
   async function saveConfig() {
+    if (saving) return;
     message = '';
     messageIsError = false;
     saving = true;
@@ -428,12 +627,14 @@
       });
       if (res.ok) {
         await refreshAiSettings();
-        searchQuery =
-          customModelId.trim() || selectedModel?.name || effectiveModelId;
+        searchQuery = !isCustomAiProviderId(selectedProviderId)
+          ? customModelId.trim() || selectedModel?.name || effectiveModelId
+          : '';
         activeModelIndex = -1;
         modelSuggestionsDismissed = Boolean(searchQuery);
-        message =
-          'Configuration saved. Background processing keeps its current state.';
+        message = aiEnabled
+          ? 'Configuration saved. Background AI processing is active.'
+          : 'Configuration saved. Background AI processing remains paused until you enable it above.';
         messageIsError = false;
       } else {
         const err = await res.json();
@@ -449,23 +650,35 @@
   }
 
   function requestClearSelectedModel(event?: MouseEvent) {
+    if (saving) return;
+    const trigger = (event?.currentTarget as HTMLButtonElement | null) ?? null;
     if (!hasSavedConfig) {
-      void clearSelectedModel();
+      void clearSelectedModel(trigger);
       return;
     }
-    clearTriggerEl = (event?.currentTarget as HTMLButtonElement | null) ?? null;
+    clearTriggerEl = trigger;
     confirmingClearConfig = true;
     void tick().then(() => clearConfirmButtonEl?.focus());
   }
 
   function cancelClearSelectedModel() {
+    if (saving) return;
     confirmingClearConfig = false;
-    void tick().then(() => clearTriggerEl?.focus());
+    void tick().then(() =>
+      focusFirstAvailable([
+        () => clearTriggerEl,
+        () => findElementById('ai-model-search'),
+      ]),
+    );
   }
 
-  async function clearSelectedModel() {
-    confirmingClearConfig = false;
+  async function clearSelectedModel(triggerEl?: HTMLElement | null) {
+    if (saving) return;
+    const focusGuard = createFocusGuard(
+      triggerEl ?? clearConfirmButtonEl ?? clearTriggerEl,
+    );
     if (!hasSavedConfig) {
+      confirmingClearConfig = false;
       selectedProviderId = '';
       selectedModelId = '';
       customModelId = '';
@@ -474,6 +687,7 @@
       customBaseUrlEdited = false;
       logoLoadFailed = false;
       envConfig = {};
+      testResult = null;
       savedProviderId = '';
       savedProviderHasCredential = false;
       savedProviders = [];
@@ -483,6 +697,8 @@
       modelSuggestionsDismissed = false;
       message = '';
       messageIsError = false;
+      await tick();
+      focusGuard.restore(() => findElementById('ai-model-search'));
       return;
     }
 
@@ -500,17 +716,21 @@
       searchQuery = '';
       activeModelIndex = -1;
       modelSuggestionsDismissed = false;
+      testResult = null;
       message = 'Saved model configuration cleared.';
     } catch {
       message = 'Could not clear the saved model configuration.';
       messageIsError = true;
     } finally {
       saving = false;
+      confirmingClearConfig = false;
+      await tick();
+      focusGuard.restore(() => findElementById('ai-model-search'));
     }
   }
 
-  $effect(() => {
-    loadProviders();
+  onMount(() => {
+    void loadProviders();
   });
 </script>
 
@@ -534,15 +754,36 @@
     class="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-sm border border-error-500/20 bg-error-500/10 px-4 py-3 text-sm text-error-300"
     role="alert"
   >
-    <span>{registryError}</span>
-    <button
-      type="button"
-      class="btn preset-tonal-error btn-sm"
-      onclick={() => void loadProviders()}
-      disabled={loading}
-    >
-      Retry
-    </button>
+    <span>
+      {registryError} Custom and local OpenAI-compatible endpoints remain available.
+    </span>
+    <div class="flex flex-wrap items-center gap-2">
+      {#if !isCustomProvider}
+        <button
+          type="button"
+          class="btn preset-tonal btn-sm"
+          onclick={selectCustomProvider}
+          disabled={loading}
+        >
+          Use custom endpoint
+        </button>
+      {/if}
+      <button
+        type="button"
+        class="btn preset-tonal-error btn-sm"
+        aria-disabled={loading || retryingRegistry}
+        aria-busy={retryingRegistry}
+        onclick={(event) => {
+          if (guardAriaDisabledClick(event, loading || retryingRegistry))
+            return;
+          void loadProviders({ manual: true, trigger: event.currentTarget });
+        }}
+        onkeydown={(event) =>
+          guardAriaDisabledKeydown(event, loading || retryingRegistry)}
+      >
+        Retry
+      </button>
+    </div>
   </div>
 {/if}
 
@@ -574,8 +815,15 @@
             type="checkbox"
             class="h-4 w-4 accent-primary-500"
             checked={aiEnabled}
+            aria-disabled={savingAiEnabled}
+            aria-busy={savingAiEnabled}
+            onclick={(event) => {
+              guardAriaDisabledClick(event, savingAiEnabled);
+            }}
+            onkeydown={(event) => {
+              guardAriaDisabledKeydown(event, savingAiEnabled);
+            }}
             onchange={setAiEnabled}
-            disabled={savingAiEnabled}
             aria-label="Enable background AI processing"
           />
           <span>{aiEnabled ? 'Enabled' : 'Paused'}</span>
@@ -583,17 +831,30 @@
       </div>
 
       {#if !aiConfigured}
-        <p
-          class="rounded-sm border border-white/10 bg-white/5 px-3 py-2 text-sm opacity-75"
+        <div
+          class="flex flex-wrap items-center justify-between gap-3 rounded-sm border border-white/10 bg-white/5 px-3 py-2.5 text-sm"
         >
-          {savedConfigMissingCredentials
-            ? 'The saved provider configuration needs credentials. Enter the API key below and save it to resume enrichment.'
-            : registryError && hasSavedConfig
-              ? 'The model registry is currently unreachable. Add a custom base URL below or retry once the registry is available.'
-              : savedConfigModelUnavailable
-                ? 'The saved provider or model is no longer available in the compatible catalog. Choose a replacement or configure a custom endpoint below.'
-                : 'No AI provider is configured. Select a compatible model below to start enrichment.'}
-        </p>
+          <span class="opacity-80">
+            {savedConfigMissingCredentials
+              ? 'The saved provider configuration needs credentials. Enter the API key below and save it to resume enrichment.'
+              : registryError && hasSavedConfig
+                ? 'The model registry is currently unreachable. Add a custom base URL below or retry once the registry is available.'
+                : savedConfigModelUnavailable
+                  ? 'The saved provider or model is no longer available in the compatible catalog. Choose a replacement or configure a custom endpoint below.'
+                  : registryError
+                    ? 'No AI provider is configured and the model registry is unreachable. Configure a custom or local endpoint below to start enrichment.'
+                    : 'No AI provider is configured. Search the model catalog or configure a custom OpenAI-compatible endpoint below to start enrichment.'}
+          </span>
+          {#if !isCustomProvider}
+            <button
+              type="button"
+              class="btn preset-tonal btn-sm shrink-0"
+              onclick={selectCustomProvider}
+            >
+              Configure custom endpoint
+            </button>
+          {/if}
+        </div>
       {/if}
       <p class="sr-only" role="status" aria-live="polite" aria-atomic="true">
         {aiStatusMessage}
@@ -622,14 +883,14 @@
         <button
           type="button"
           class="btn preset-tonal-surface btn-sm"
-          onclick={retryFailedAnalyses}
-          disabled={retryingFailures ||
-            !aiEnabled ||
-            !aiConfigured ||
-            analysisCounts.failed +
-              analysisCounts.skipped +
-              aiJobCounts.failed ===
-              0}
+          aria-disabled={retryAnalysesDisabled}
+          aria-busy={retryingFailures}
+          onclick={(event) => {
+            if (guardAriaDisabledClick(event, retryAnalysesDisabled)) return;
+            void retryFailedAnalyses();
+          }}
+          onkeydown={(event) =>
+            guardAriaDisabledKeydown(event, retryAnalysesDisabled)}
         >
           {retryingFailures
             ? 'Queueing retries…'
@@ -793,11 +1054,34 @@
           No matching models found.
         </p>
       {/if}
+
+      <div
+        class="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-4"
+      >
+        <p class="text-xs opacity-70">
+          Self-hosting Ollama, vLLM, llama.cpp, or another OpenAI-compatible
+          server?
+        </p>
+        <button
+          type="button"
+          id="ai-use-custom-endpoint"
+          class="btn preset-tonal btn-sm"
+          onclick={selectCustomProvider}
+        >
+          {isCustomProvider
+            ? 'Custom endpoint selected'
+            : 'Use custom endpoint'}
+        </button>
+      </div>
     </div>
 
     {#if message}
       <div
-        class="flex items-center gap-2 rounded-sm border border-white/10 bg-white/5 px-4 py-3 text-sm"
+        class="flex items-center gap-2 rounded-sm border px-4 py-3 text-sm {messageIsError
+          ? 'border-error-500/30 bg-error-500/10 text-error-200'
+          : !aiEnabled && message.includes('remains paused')
+            ? 'border-warning-500/30 bg-warning-500/10 text-warning-200'
+            : 'border-white/10 bg-white/5'}"
         role={messageIsError ? 'alert' : 'status'}
         aria-live={messageIsError ? 'assertive' : 'polite'}
         aria-atomic="true"
@@ -812,6 +1096,10 @@
         class="glass-card flex flex-wrap items-center justify-between gap-4 border border-error-500/30 bg-error-500/10 p-4"
         role="region"
         aria-label="Confirm clearing saved AI configuration"
+        use:escapeDismiss={{
+          enabled: !saving,
+          onEscape: () => cancelClearSelectedModel(),
+        }}
       >
         <p class="text-sm text-white">
           Clear the saved AI provider configuration and stored credentials?
@@ -821,16 +1109,25 @@
             type="button"
             class="btn preset-tonal-error btn-sm"
             bind:this={clearConfirmButtonEl}
-            onclick={() => void clearSelectedModel()}
-            disabled={saving}
+            aria-disabled={saving}
+            aria-busy={saving}
+            onclick={(event) => {
+              if (guardAriaDisabledClick(event, saving)) return;
+              void clearSelectedModel(event.currentTarget);
+            }}
+            onkeydown={(event) => guardAriaDisabledKeydown(event, saving)}
           >
             Confirm clear
           </button>
           <button
             type="button"
             class="btn preset-tonal btn-sm"
-            onclick={cancelClearSelectedModel}
-            disabled={saving}
+            aria-disabled={saving}
+            onclick={(event) => {
+              if (guardAriaDisabledClick(event, saving)) return;
+              cancelClearSelectedModel();
+            }}
+            onkeydown={(event) => guardAriaDisabledKeydown(event, saving)}
           >
             Cancel
           </button>
@@ -838,7 +1135,7 @@
       </div>
     {/if}
 
-    {#if hasSavedConfig && !hasUsableSelection}
+    {#if hasSavedConfig && selectedProviderId === savedProviderId && !isCustomProvider && !hasUsableSelection}
       <div
         class="glass-card flex flex-wrap items-center justify-between gap-4 p-5"
         role="status"
@@ -850,8 +1147,12 @@
         <button
           type="button"
           class="btn preset-tonal-error btn-sm"
-          onclick={requestClearSelectedModel}
-          disabled={saving}
+          aria-disabled={saving}
+          onclick={(event) => {
+            if (guardAriaDisabledClick(event, saving)) return;
+            requestClearSelectedModel(event);
+          }}
+          onkeydown={(event) => guardAriaDisabledKeydown(event, saving)}
         >
           Clear saved configuration
         </button>
@@ -868,7 +1169,35 @@
           <div
             class="flex h-16 w-16 items-center justify-center rounded-lg bg-white/5 p-3"
           >
-            {#if catalogProvider && !logoLoadFailed}
+            {#if isCustomProvider}
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                width="28"
+                height="28"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.75"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                class="text-white/80"
+                aria-hidden="true"
+              >
+                <rect width="20" height="8" x="2" y="2" rx="2" ry="2" /><rect
+                  width="20"
+                  height="8"
+                  x="2"
+                  y="14"
+                  rx="2"
+                  ry="2"
+                /><line x1="6" x2="6.01" y1="6" y2="6" /><line
+                  x1="6"
+                  x2="6.01"
+                  y1="18"
+                  y2="18"
+                />
+              </svg>
+            {:else if catalogProvider && !logoLoadFailed}
               <img
                 src="https://models.dev/logos/{selectedProviderId}.svg"
                 alt={selectedProvider?.name}
@@ -896,10 +1225,12 @@
             <p class="text-sm opacity-70">
               {selectedProvider?.name}{effectiveModelId
                 ? ` — ${effectiveModelId}`
-                : ''}
+                : isCustomProvider
+                  ? ' — Local or custom endpoint'
+                  : ''}
             </p>
 
-            {#if selectedModel && !customModelId.trim()}
+            {#if selectedModel && !customModelId.trim() && !isCustomProvider}
               <div class="mt-3 flex flex-wrap gap-2">
                 <span class="badge variant-soft-surface text-[10px]">
                   {selectedModel.contextWindow.toLocaleString()} tokens
@@ -925,8 +1256,12 @@
             class="btn-icon variant-soft-surface btn-sm"
             aria-label="Clear saved model configuration"
             title="Clear saved model configuration"
-            onclick={requestClearSelectedModel}
-            disabled={saving}
+            aria-disabled={saving}
+            onclick={(event) => {
+              if (guardAriaDisabledClick(event, saving)) return;
+              requestClearSelectedModel(event);
+            }}
+            onkeydown={(event) => guardAriaDisabledKeydown(event, saving)}
           >
             <svg
               xmlns="http://www.w3.org/2000/svg"
@@ -945,8 +1280,56 @@
         <!-- Connection Settings -->
         <div class="space-y-4">
           <h4 class="text-sm font-bold uppercase tracking-wider opacity-50">
-            Connection Credentials
+            {isCustomProvider
+              ? 'Endpoint & Credentials'
+              : 'Connection Credentials'}
           </h4>
+
+          {#if isCustomProvider}
+            <div>
+              <label class="label" for="ai-custom-base-url">
+                <span class="mb-1 block text-xs font-medium opacity-80">
+                  Base URL
+                </span>
+                <input
+                  id="ai-custom-base-url"
+                  class="input glass-input w-full"
+                  type="url"
+                  bind:value={customBaseUrl}
+                  oninput={() => {
+                    customBaseUrlEdited = true;
+                    testResult = null;
+                  }}
+                  placeholder="http://localhost:11434/v1 or https://api.example.com/v1"
+                />
+              </label>
+            </div>
+
+            <div>
+              <label class="label" for="ai-custom-model-id">
+                <span class="mb-1 block text-xs font-medium opacity-80">
+                  Model ID
+                </span>
+                <input
+                  id="ai-custom-model-id"
+                  class="input glass-input w-full"
+                  type="text"
+                  bind:value={customModelId}
+                  oninput={() => {
+                    testResult = null;
+                  }}
+                  maxlength="200"
+                  autocomplete="off"
+                  placeholder="e.g. llama3.1:8b, qwen2.5:7b"
+                  aria-describedby="ai-custom-model-help"
+                />
+              </label>
+              <p id="ai-custom-model-help" class="mt-1 text-xs opacity-60">
+                Enter the model identifier served by your OpenAI-compatible
+                endpoint.
+              </p>
+            </div>
+          {/if}
 
           {#if selectedProvider?.requiredEnvVars.length === 0}
             <label class="label" for="ai-credential-api-key">
@@ -958,6 +1341,9 @@
                 class="input glass-input w-full"
                 type="password"
                 bind:value={envConfig.apiKey}
+                oninput={() => {
+                  testResult = null;
+                }}
                 autocomplete="new-password"
                 placeholder={hasSavedCredential
                   ? 'Stored securely — leave blank to keep'
@@ -979,6 +1365,9 @@
                     class="input glass-input w-full"
                     type="password"
                     bind:value={envConfig[ev]}
+                    oninput={() => {
+                      testResult = null;
+                    }}
                     autocomplete="new-password"
                     placeholder={hasSavedCredential
                       ? 'Stored securely — leave blank to keep'
@@ -998,79 +1387,153 @@
             key.
           </p>
 
-          <div class="pt-2">
-            <label class="label" for="ai-custom-base-url">
-              <span class="mb-1 block text-xs font-medium opacity-80">
-                Custom Base URL (optional)
-              </span>
-              <input
-                id="ai-custom-base-url"
-                class="input glass-input w-full"
-                type="url"
-                bind:value={customBaseUrl}
-                oninput={() => {
-                  customBaseUrlEdited = true;
-                }}
-                placeholder={selectedProvider?.baseUrl ||
-                  'https://api.example.com/v1'}
-              />
-            </label>
-          </div>
+          {#if !isCustomProvider}
+            <div class="pt-2">
+              <label class="label" for="ai-custom-base-url">
+                <span class="mb-1 block text-xs font-medium opacity-80">
+                  Custom Base URL (optional)
+                </span>
+                <input
+                  id="ai-custom-base-url"
+                  class="input glass-input w-full"
+                  type="url"
+                  bind:value={customBaseUrl}
+                  oninput={() => {
+                    customBaseUrlEdited = true;
+                    testResult = null;
+                  }}
+                  placeholder={selectedProvider?.baseUrl ||
+                    'https://api.example.com/v1'}
+                />
+              </label>
+            </div>
 
-          <div>
-            <label class="label" for="ai-custom-model-id">
-              <span class="mb-1 block text-xs font-medium opacity-80">
-                Custom model ID (optional)
-              </span>
-              <input
-                id="ai-custom-model-id"
-                class="input glass-input w-full"
-                type="text"
-                bind:value={customModelId}
-                maxlength="200"
-                autocomplete="off"
-                placeholder={selectedModelId || 'e.g. llama3.1:8b'}
-                aria-describedby="ai-custom-model-help"
-              />
-            </label>
-            <p id="ai-custom-model-help" class="mt-1 text-xs opacity-60">
-              Use this when your compatible endpoint serves a model that is not
-              listed in the registry.
-            </p>
-          </div>
+            <div>
+              <label class="label" for="ai-custom-model-id">
+                <span class="mb-1 block text-xs font-medium opacity-80">
+                  Custom model ID (optional)
+                </span>
+                <input
+                  id="ai-custom-model-id"
+                  class="input glass-input w-full"
+                  type="text"
+                  bind:value={customModelId}
+                  oninput={() => {
+                    testResult = null;
+                  }}
+                  maxlength="200"
+                  autocomplete="off"
+                  placeholder={selectedModelId || 'e.g. llama3.1:8b'}
+                  aria-describedby="ai-custom-model-help"
+                />
+              </label>
+              <p id="ai-custom-model-help" class="mt-1 text-xs opacity-60">
+                Use this when your compatible endpoint serves a model that is
+                not listed in the registry.
+              </p>
+            </div>
+          {/if}
         </div>
 
-        <div class="flex items-center justify-between pt-4">
-          <button
-            class="btn preset-filled-primary-500 flex items-center gap-2"
-            onclick={saveConfig}
-            disabled={saving}
+        {#if testResult}
+          <div
+            id="ai-test-result"
+            class="rounded-sm border px-4 py-3 text-sm {testResult.ok
+              ? 'border-success-500/30 bg-success-500/10 text-success-200'
+              : 'border-error-500/30 bg-error-500/10 text-error-200'}"
+            role={testResult.ok ? 'status' : 'alert'}
+            aria-live={testResult.ok ? 'polite' : 'assertive'}
+            aria-atomic="true"
           >
-            {#if saving}
-              <div
-                class="h-4 w-4 animate-spin rounded-full border-2 border-white border-t-transparent"
-              ></div>
+            {#if testResult.ok}
+              Connection verified in {testResult.durationMs} ms · Model:
+              <code class="font-mono text-xs">{testResult.model}</code>
             {:else}
-              <svg
-                xmlns="http://www.w3.org/2000/svg"
-                width="18"
-                height="18"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2"
-              >
-                <path
-                  d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"
-                /><polyline points="17 21 17 13 7 13 7 21" /><polyline
-                  points="7 3 7 8 15 8"
-                />
-              </svg>
+              Connection test failed{testResult.status
+                ? ` (HTTP ${testResult.status})`
+                : ''}{testResult.durationMs > 0
+                ? ` · ${testResult.durationMs} ms`
+                : ''}: {testResult.error}
             {/if}
-            Save Configuration
-          </button>
+          </div>
+        {/if}
 
-          {#if selectedProvider?.docsUrl}
+        <div class="flex flex-wrap items-center justify-between gap-3 pt-4">
+          <div class="flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              class="btn preset-filled-primary-500 flex items-center gap-2"
+              aria-disabled={saving || testingConnection}
+              aria-busy={saving}
+              onclick={(event) => {
+                if (guardAriaDisabledClick(event, saving || testingConnection))
+                  return;
+                void saveConfig();
+              }}
+              onkeydown={(event) =>
+                guardAriaDisabledKeydown(event, saving || testingConnection)}
+            >
+              {#if saving}
+                <svg
+                  class="animate-spin"
+                  xmlns="http://www.w3.org/2000/svg"
+                  width="18"
+                  height="18"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  aria-hidden="true"
+                >
+                  <path d="M21 12a9 9 0 1 1-6.219-8.56" />
+                </svg>
+              {:else}
+                <svg
+                  xmlns="http://www.w3.org/2000/svg"
+                  width="18"
+                  height="18"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                >
+                  <path
+                    d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"
+                  /><polyline points="17 21 17 13 7 13 7 21" /><polyline
+                    points="7 3 7 8 15 8"
+                  />
+                </svg>
+              {/if}
+              Save Configuration
+            </button>
+
+            <button
+              type="button"
+              id="ai-test-connection"
+              class="btn preset-tonal flex items-center gap-2"
+              aria-disabled={testingConnection || saving}
+              aria-busy={testingConnection}
+              onclick={(event) => {
+                if (guardAriaDisabledClick(event, testingConnection || saving))
+                  return;
+                void testConnection();
+              }}
+              onkeydown={(event) =>
+                guardAriaDisabledKeydown(event, testingConnection || saving)}
+            >
+              {#if testingConnection}
+                <div
+                  class="h-4 w-4 animate-spin rounded-full border-2 border-current border-t-transparent"
+                  aria-hidden="true"
+                ></div>
+                Testing…
+              {:else}
+                Test Connection
+              {/if}
+            </button>
+          </div>
+
+          {#if !isCustomProvider && selectedProvider?.docsUrl}
             <a
               href={selectedProvider.docsUrl}
               target="_blank"
@@ -1126,10 +1589,18 @@
           </svg>
         </div>
         <p class="max-w-xs text-sm opacity-50">
-          Select a model above for article enrichment, including summaries and
-          metadata. Personalized feed ranking uses the separate Jev or SubQ
-          provider together with local heuristic scores.
+          Select a model above or configure a custom OpenAI-compatible endpoint
+          for article enrichment, including summaries and metadata. Personalized
+          feed ranking uses the separate Jev or SubQ provider together with
+          local heuristic scores.
         </p>
+        <button
+          type="button"
+          class="btn preset-tonal btn-sm mt-5"
+          onclick={selectCustomProvider}
+        >
+          Configure custom endpoint
+        </button>
       </div>
     {/if}
   </div>

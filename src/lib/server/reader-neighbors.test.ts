@@ -2453,6 +2453,8 @@ describe('stream-aware reader server neighbors', () => {
       collectPlansFor(visSeed, `/feeds/${feedId}?sort=newest`);
       collectPlansFor(visSeed, `/feeds/${feedId}?unread=1&sort=oldest`);
       collectPlansFor(visSeed, '/saved');
+      collectPlansFor(visSeed, '/saved?unread=1');
+      collectPlansFor(visSeed, '/saved?unread=1&sort=oldest');
       collectPlansFor(histSeed, '/history');
       collectPlansFor(recSeed, '/recovery');
       collectPlansFor(recSeed, '/recovery?kind=hidden');
@@ -2729,5 +2731,329 @@ describe('stream-aware reader server neighbors', () => {
 
     const allIncludedNeighbors = getCachedDigestNeighbors('hidden-read-1', 7);
     expect(allIncludedNeighbors.next).toBe('hidden-read-3');
+  });
+
+  it('anchors ranked reader reloads and mode switches on pre-open scores and unread state across /inbox, /, /today, and /feeds/[id]', async () => {
+    const { load } = await import('../../routes/articles/[id]/+page.server');
+    const { applyArticleState } = await import('#lib/server/article-state.ts');
+    const db = testDb.db;
+    const now = Date.now();
+
+    const prevJevKey = process.env.JEV_API_KEY;
+    process.env.JEV_API_KEY = 'jev-reader-reload-test';
+
+    try {
+      const feedA = insertTestFeed(db, {
+        id: 'reload-feed-a',
+        title: 'Reload Feed A',
+        category: 'Systems',
+        now,
+      });
+      const feedB = insertTestFeed(db, {
+        id: 'reload-feed-b',
+        title: 'Reload Feed B',
+        category: 'Compilers',
+        now,
+      });
+      const feedC = insertTestFeed(db, {
+        id: 'reload-feed-c',
+        title: 'Reload Feed C',
+        category: 'Storage',
+        now,
+      });
+
+      // Seed closely scored unread articles (within 1 point so the +2 open read bonus
+      // would otherwise push `rel-mid` above `rel-prev` and point `next` backward to `rel-prev`!),
+      // plus cohort `combined_score` on `rel-next` that `open` invalidates, plus a read article
+      // on Home / Today (`unreadOnly = false`) to verify `rel-mid` stays anchored in the unread partition.
+      for (const spec of [
+        {
+          id: 'rel-prev',
+          feedId: feedA,
+          heuristic: 51,
+          combined: null,
+          read: 0,
+          offsetMs: 2_000,
+          hasAiMeta: true,
+        },
+        {
+          id: 'rel-mid',
+          feedId: feedB,
+          heuristic: 50,
+          combined: null,
+          read: 0,
+          offsetMs: 2_000,
+          hasAiMeta: true,
+        },
+        {
+          id: 'rel-next',
+          feedId: feedC,
+          heuristic: 44,
+          combined: 49.5,
+          read: 0,
+          offsetMs: 2_000,
+          hasAiMeta: false,
+        },
+        {
+          id: 'rel-already-read',
+          feedId: feedA,
+          heuristic: 95,
+          combined: null,
+          read: 1,
+          offsetMs: 1_000,
+          hasAiMeta: true,
+        },
+      ] as const) {
+        insertTestArticle(db, {
+          id: spec.id,
+          feedId: spec.feedId,
+          heuristicScore: spec.heuristic,
+          combinedScore: spec.combined,
+          read: spec.read,
+          publishedAt: now - spec.offsetMs,
+          fetchedAt: now - spec.offsetMs,
+          now,
+        });
+        db.prepare('UPDATE articles SET author = ? WHERE id = ?').run(
+          'Shared Cohort Author',
+          spec.id,
+        );
+        if (spec.hasAiMeta) {
+          db.prepare(
+            `INSERT OR REPLACE INTO article_ai_metadata (
+               id, article_id, summary, topics, entities, analysis_status, processed_at, created_at
+             ) VALUES (?, ?, 'Summary', '["systems","kernels"]', '["linux"]', 'ready', ?, ?)`,
+          ).run(`meta-${spec.id}`, spec.id, now, now);
+        }
+      }
+
+      // 1. Initial SSR open of `rel-mid` from `/inbox`: resolves neighbors BEFORE marking read (+2 bonus)
+      const initialInboxOpen = (await load({
+        params: { id: 'rel-mid' },
+        locals: { sessionId: 'sess' },
+        isDataRequest: false,
+        url: new URL('http://localhost/articles/rel-mid?from=%2Finbox'),
+      } as never)) as {
+        neighbors: { previous: string | null; next: string | null };
+      };
+      expect(initialInboxOpen.neighbors).toEqual({
+        previous: 'rel-prev',
+        next: 'rel-next',
+      });
+
+      // Verify `open` marked `rel-mid` read, boosted its live heuristic_score above `rel-prev` (54 > 51),
+      // and cleared `combined_score` on cohort sibling `rel-next` (49.5 -> null, fallback 44).
+      const postOpenMid = db
+        .prepare(
+          "SELECT read, heuristic_score FROM articles WHERE id = 'rel-mid'",
+        )
+        .get() as { read: number; heuristic_score: number };
+      expect(postOpenMid.read).toBe(1);
+      expect(postOpenMid.heuristic_score).toBeGreaterThan(51);
+      expect(
+        db
+          .prepare("SELECT combined_score FROM articles WHERE id = 'rel-next'")
+          .pluck()
+          .get(),
+      ).toBeNull();
+
+      // 2. Reloads & mode switches (`?mode=iframe`, `?mode=app`) across `/inbox`, `/`, and `/today`
+      //    all preserve `{ previous: 'rel-prev', next: 'rel-next' }` without pointing `next` backward to `rel-prev`!
+      for (const reloadUrl of [
+        'http://localhost/articles/rel-mid?from=%2Finbox',
+        'http://localhost/articles/rel-mid?mode=iframe&from=%2Finbox',
+        'http://localhost/articles/rel-mid?mode=app&from=%2F',
+        'http://localhost/articles/rel-mid?mode=iframe&from=%2Ftoday',
+      ]) {
+        const reloaded = (await load({
+          params: { id: 'rel-mid' },
+          locals: { sessionId: 'sess' },
+          isDataRequest: false,
+          url: new URL(reloadUrl),
+        } as never)) as {
+          neighbors: { previous: string | null; next: string | null };
+        };
+        expect(reloaded.neighbors).toEqual({
+          previous: 'rel-prev',
+          next: 'rel-next',
+        });
+      }
+
+      // 3. Single-feed ranked view (`/feeds/reload-single-feed` & `?unread=1`):
+      const singleFeed = insertTestFeed(db, {
+        id: 'reload-single-feed',
+        title: 'Single Ranked Feed',
+        now,
+      });
+      for (const [id, score] of [
+        ['sf-prev', 51],
+        ['sf-mid', 50],
+        ['sf-next', 49],
+      ] as const) {
+        insertTestArticle(db, {
+          id,
+          feedId: singleFeed,
+          heuristicScore: score,
+          read: 0,
+          publishedAt: now - 3_000,
+          fetchedAt: now - 3_000,
+          now,
+        });
+      }
+      const initialFeedOpen = (await load({
+        params: { id: 'sf-mid' },
+        locals: { sessionId: 'sess' },
+        isDataRequest: false,
+        url: new URL(
+          `http://localhost/articles/sf-mid?from=${encodeURIComponent(`/feeds/${singleFeed}`)}`,
+        ),
+      } as never)) as {
+        neighbors: { previous: string | null; next: string | null };
+      };
+      expect(initialFeedOpen.neighbors).toEqual({
+        previous: 'sf-prev',
+        next: 'sf-next',
+      });
+
+      for (const feedReloadFrom of [
+        `/feeds/${singleFeed}`,
+        `/feeds/${singleFeed}?unread=1`,
+      ]) {
+        const reloadedFeed = (await load({
+          params: { id: 'sf-mid' },
+          locals: { sessionId: 'sess' },
+          isDataRequest: false,
+          url: new URL(
+            `http://localhost/articles/sf-mid?mode=iframe&from=${encodeURIComponent(feedReloadFrom)}`,
+          ),
+        } as never)) as {
+          neighbors: { previous: string | null; next: string | null };
+        };
+        expect(reloadedFeed.neighbors).toEqual({
+          previous: 'sf-prev',
+          next: 'sf-next',
+        });
+      }
+
+      // 4. Marking `sf-mid` unread and re-opening after its score changed starts a fresh open cycle cleanly.
+      applyArticleState({ articleIds: ['sf-mid'], action: 'unread' });
+      db.prepare('UPDATE articles SET heuristic_score = 75 WHERE id = ?').run(
+        'sf-mid',
+      );
+      const reopenedTop = (await load({
+        params: { id: 'sf-mid' },
+        locals: { sessionId: 'sess' },
+        isDataRequest: false,
+        url: new URL(
+          `http://localhost/articles/sf-mid?from=${encodeURIComponent(`/feeds/${singleFeed}`)}`,
+        ),
+      } as never)) as {
+        neighbors: { previous: string | null; next: string | null };
+      };
+      expect(reopenedTop.neighbors).toEqual({
+        previous: null,
+        next: 'sf-prev',
+      });
+      const reloadedReopenedTop = (await load({
+        params: { id: 'sf-mid' },
+        locals: { sessionId: 'sess' },
+        isDataRequest: false,
+        url: new URL(
+          `http://localhost/articles/sf-mid?mode=app&from=${encodeURIComponent(`/feeds/${singleFeed}`)}`,
+        ),
+      } as never)) as {
+        neighbors: { previous: string | null; next: string | null };
+      };
+      expect(reloadedReopenedTop.neighbors).toEqual({
+        previous: null,
+        next: 'sf-prev',
+      });
+    } finally {
+      if (prevJevKey === undefined) delete process.env.JEV_API_KEY;
+      else process.env.JEV_API_KEY = prevJevKey;
+    }
+  });
+
+  it('resolves /saved stream neighbors across unread=1 and ranked, newest, and oldest sorts with anchor recovery', async () => {
+    const { applyArticleState } = await import('#lib/server/article-state.ts');
+    const { resolveStreamNeighbors } =
+      await import('#lib/server/reader-neighbors.ts');
+    const db = testDb.db;
+    const now = Date.now();
+    const feedId = insertTestFeed(db, { id: 'saved-neighbor-feed', now });
+
+    const items = [
+      { id: 'sv-1', savedAt: now - 4_000, read: 0, score: 40 },
+      { id: 'sv-2', savedAt: now - 3_000, read: 1, score: 95 },
+      { id: 'sv-3', savedAt: now - 2_000, read: 0, score: 80 },
+      { id: 'sv-4', savedAt: now - 1_000, read: 0, score: 60 },
+    ] as const;
+
+    for (const item of items) {
+      insertTestArticle(db, {
+        id: item.id,
+        feedId,
+        saved: 1,
+        read: item.read,
+        heuristicScore: item.score,
+        publishedAt: now - 10_000,
+        fetchedAt: now - 10_000,
+        now,
+      });
+      db.prepare(
+        'UPDATE articles SET saved_at = ?, combined_score = ? WHERE id = ?',
+      ).run(item.savedAt, item.score, item.id);
+    }
+
+    const seedFor = (id: string) => ({
+      id,
+      feed_id: feedId,
+      published_at: now - 10_000,
+      fetched_at: now - 10_000,
+    });
+
+    // Unread-only newest: [sv-4, sv-3, sv-1] (sv-2 is read)
+    expect(
+      resolveStreamNeighbors(db, seedFor('sv-3'), '/saved?unread=1').neighbors,
+    ).toEqual({
+      previous: 'sv-4',
+      next: 'sv-1',
+    });
+
+    // Unread-only oldest: [sv-1, sv-3, sv-4]
+    expect(
+      resolveStreamNeighbors(db, seedFor('sv-3'), '/saved?unread=1&sort=oldest')
+        .neighbors,
+    ).toEqual({
+      previous: 'sv-1',
+      next: 'sv-4',
+    });
+
+    // All ranked: [sv-2 (95), sv-3 (80), sv-4 (60), sv-1 (40)]
+    expect(
+      resolveStreamNeighbors(db, seedFor('sv-3'), '/saved?sort=ranked')
+        .neighbors,
+    ).toEqual({
+      previous: 'sv-2',
+      next: 'sv-4',
+    });
+
+    // Unread ranked: [sv-3 (80), sv-4 (60), sv-1 (40)]
+    expect(
+      resolveStreamNeighbors(db, seedFor('sv-4'), '/saved?unread=1&sort=ranked')
+        .neighbors,
+    ).toEqual({
+      previous: 'sv-3',
+      next: 'sv-1',
+    });
+
+    // Anchor recovery after marking sv-3 read inside /saved?unread=1
+    applyArticleState({ articleIds: ['sv-3'], action: 'read' });
+    expect(
+      resolveStreamNeighbors(db, seedFor('sv-3'), '/saved?unread=1').neighbors,
+    ).toEqual({
+      previous: 'sv-4',
+      next: 'sv-1',
+    });
   });
 });

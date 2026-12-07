@@ -1,4 +1,12 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import {
+  afterAll,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest';
 import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
 
 describe('feed article queries', () => {
@@ -190,8 +198,7 @@ describe('feed article queries', () => {
 
   it('diversifies the cross-feed ranking after the top story', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
-    const { queryGlobalArticleRanking } =
-      await import('#lib/server/ranking.ts');
+    const { queryGlobalArticlePage } = await import('#lib/server/ranking.ts');
     const db = getDb();
     const now = Date.now();
 
@@ -232,9 +239,10 @@ describe('feed article queries', () => {
     insertArticle('a-3', 'feed-a', 98);
     insertArticle('b-1', 'feed-b', 98);
 
-    const rows = queryGlobalArticleRanking(db, 'a.hidden = 0', [], 4) as Array<{
-      id: string;
-    }>;
+    const { articles: rows } = queryGlobalArticlePage<{ id: string }>(db, {
+      snapshotAt: now,
+      limit: 4,
+    });
 
     expect(rows.map((row) => row.id)).toEqual(['a-1', 'b-1', 'a-2', 'a-3']);
 
@@ -243,15 +251,13 @@ describe('feed article queries', () => {
       insertArticle(id, 'feed-a', 100);
       db.prepare('UPDATE articles SET read = 1 WHERE id = ?').run(id);
     }
-    const mixed = queryGlobalArticleRanking(
-      db,
-      'a.hidden = 0',
-      [],
-      10,
-    ) as Array<{
+    const { articles: mixed } = queryGlobalArticlePage<{
       id: string;
       read: number;
-    }>;
+    }>(db, {
+      snapshotAt: now,
+      limit: 10,
+    });
     expect(mixed).toHaveLength(10);
     expect(mixed.filter((row) => row.read === 0).map((row) => row.id)).toEqual([
       'a-1',
@@ -627,5 +633,179 @@ describe('feed article queries', () => {
       external_url: 'https://blog.rust-lang.org/async-traits',
       comments_url: 'https://www.reddit.com/r/rust/comments/xyz/async_traits/',
     });
+  });
+
+  it('preserves single-feed ranked continuation completeness across triage, cohort combined_score clearing, open, and background scoring while bypassing history when unchanged', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState } = await import('#lib/server/article-state.ts');
+    const networkModule = await import('#lib/server/network.ts');
+    const { scoreArticleWithJev } = await import('#lib/server/ai/jev.ts');
+    const { getFeedArticles } = await import('./articles');
+    const { GET } = await import('../../../routes/api/articles/+server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT OR REPLACE INTO app_settings (key, value, updated_at)
+       VALUES ('ranking_provider', 'jev', ?)`,
+    ).run(now);
+
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, category, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-ranked-wm',
+      'https://feed-wm.example/rss.xml',
+      'Feed Ranked Watermark',
+      'Systems',
+      now,
+      now,
+    );
+
+    for (let i = 1; i <= 7; i += 1) {
+      const id = `fwm-${i}`;
+      const ts = now - i * 5_000;
+      const heuristic = 82 - i * 4;
+      const combined = i <= 5 ? 90 - i * 4 : null;
+      db.prepare(
+        `INSERT INTO articles (
+           id, feed_id, url, title, author, summary, content,
+           heuristic_score, jev_score, combined_score,
+           read, saved, hidden, published_at, fetched_at, created_at, updated_at
+         ) VALUES (?, 'feed-ranked-wm', ?, ?, 'Feed Author', 'Summary', '<p>Body</p>', ?, ?, ?, 0, 0, 0, ?, ?, ?, ?)`,
+      ).run(
+        id,
+        `https://feed-wm.example/${id}`,
+        `Feed Story ${i}`,
+        heuristic,
+        combined != null ? 0.85 : null,
+        combined,
+        ts,
+        ts,
+        ts,
+        ts,
+      );
+      if (i !== 3) {
+        db.prepare(
+          `INSERT INTO article_ai_metadata (
+             id, article_id, summary, topics, entities, analysis_status, processed_at, created_at
+           ) VALUES (?, ?, 'Summary', '["storage","sqlite"]', '["wal"]', 'ready', ?, ?)`,
+        ).run(`fwm-meta-${i}`, id, ts, ts);
+      }
+    }
+
+    const expectedOrder = getFeedArticles({
+      feedId: 'feed-ranked-wm',
+      sort: 'ranked',
+      unreadOnly: true,
+      limit: 20,
+      snapshotAt: now,
+    }).articles.map((a) => a.id);
+    expect(expectedOrder).toEqual([
+      'fwm-1',
+      'fwm-2',
+      'fwm-3',
+      'fwm-4',
+      'fwm-5',
+      'fwm-6',
+      'fwm-7',
+    ]);
+
+    const page1 = getFeedArticles({
+      feedId: 'feed-ranked-wm',
+      sort: 'ranked',
+      unreadOnly: true,
+      limit: 2,
+      snapshotAt: now,
+    });
+    expect(page1.articles.map((a) => a.id)).toEqual(['fwm-1', 'fwm-2']);
+    expect(page1.nextCursor).toBeTruthy();
+
+    // Fast path check before any score mutation: continuation SQL has zero `article_score_history` lookups.
+    const unmutatedSql: string[] = [];
+    const origPrepare = db.prepare.bind(db);
+    const spyBefore = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      if (sql.includes('WITH scored AS')) unmutatedSql.push(sql);
+      return origPrepare(sql);
+    }) as typeof db.prepare);
+    try {
+      const previewPage2 = getFeedArticles({
+        feedId: 'feed-ranked-wm',
+        sort: 'ranked',
+        unreadOnly: true,
+        limit: 2,
+        cursor: page1.nextCursor!,
+      });
+      expect(previewPage2.articles.map((a) => a.id)).toEqual([
+        'fwm-3',
+        'fwm-4',
+      ]);
+    } finally {
+      spyBefore.mockRestore();
+    }
+    expect(unmutatedSql).toHaveLength(1);
+    expect(unmutatedSql[0]).not.toContain('article_score_history');
+
+    // Now mutate scores via open, boost, reject, cohort `combined_score` invalidation, and background Jev scoring.
+    const prevJevKey = process.env.JEV_API_KEY;
+    process.env.JEV_API_KEY = 'jev-feed-test-key';
+    const fetchSpy = vi
+      .spyOn(networkModule, 'fetchSafe')
+      .mockImplementation(async () => ({
+        finalUrl: 'https://api.typesafe.ai/v1/ask',
+        permanentRedirect: false,
+        response: new Response(
+          JSON.stringify({
+            model: 'jev-v1',
+            answers: { would_open: { noul: 0.99 } },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      }));
+    try {
+      applyArticleState({ articleIds: ['fwm-1'], action: 'open' });
+      applyArticleState({ articleIds: ['fwm-1'], action: 'boost' });
+      applyArticleState({ articleIds: ['fwm-2'], action: 'reject' });
+      await scoreArticleWithJev('fwm-7');
+    } finally {
+      fetchSpy.mockRestore();
+      if (prevJevKey === undefined) delete process.env.JEV_API_KEY;
+      else process.env.JEV_API_KEY = prevJevKey;
+    }
+
+    // Confirm cohort `combined_score` was cleared on `fwm-3` and background Jev promoted `fwm-7` above Page 1's cursor.
+    expect(
+      db
+        .prepare("SELECT combined_score FROM articles WHERE id = 'fwm-3'")
+        .pluck()
+        .get(),
+    ).toBeNull();
+    expect(
+      db
+        .prepare("SELECT combined_score FROM articles WHERE id = 'fwm-7'")
+        .pluck()
+        .get() as number,
+    ).toBeGreaterThanOrEqual(80);
+
+    const seen = page1.articles.map((a) => a.id);
+    let cursor = page1.nextCursor;
+    while (cursor) {
+      const res = await GET({
+        locals: { sessionId: 'sess' },
+        url: new URL(
+          `http://localhost/api/articles?feedId=feed-ranked-wm&unread=1&sort=ranked&limit=2&cursor=${encodeURIComponent(cursor)}`,
+        ),
+      } as never);
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        articles: Array<{ id: string }>;
+        nextCursor: string | null;
+      };
+      seen.push(...body.articles.map((a) => a.id));
+      cursor = body.nextCursor;
+    }
+
+    expect(seen).toEqual(expectedOrder);
   });
 });

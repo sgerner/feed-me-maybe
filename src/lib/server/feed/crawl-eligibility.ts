@@ -1,13 +1,20 @@
 import { buildPureHideOnOpenWhereClause } from '#lib/server/history.ts';
 import {
-  hasStoredArticleBody,
   resolveArticleBodyOrigin,
   type ArticleBodyOrigin,
 } from '#lib/server/feed/body-origin.ts';
+import { stripHtml } from '#lib/server/normalization.ts';
 import type {
   ArticleCrawlJobPayload,
   CrawlExtractionSettings,
 } from '#lib/server/feed/job-queue.ts';
+
+const RICH_MEDIA_BODY_TAG_RE = /<(?:img|picture|video|audio|svg|iframe)\b/i;
+
+function hasStoredArticleBody(content: unknown): boolean {
+  const raw = typeof content === 'string' ? content : '';
+  return stripHtml(raw).length > 0 || RICH_MEDIA_BODY_TAG_RE.test(raw);
+}
 
 export type CrawlPayloadFlags = {
   forceOverwrite: boolean;
@@ -105,13 +112,17 @@ export function buildRetryArticleCrawlPayload(input: {
     flags.force ||
     (!preserveForceOverwrite &&
       !input.saved &&
-      Boolean(input.settings.cssSelector && input.origin === 'full'));
+      Boolean(
+        (input.settings.cssSelector || input.settings.removeSelector) &&
+        input.origin === 'full',
+      ));
   const shouldInteractive = flags.interactive || input.saved;
 
   return {
     articleId: input.articleId,
     feedId: input.feedId,
     cssSelector: input.settings.cssSelector,
+    removeSelector: input.settings.removeSelector,
     useProxy: input.settings.useProxy,
     ...(input.settings.authFingerprint
       ? { authFingerprint: input.settings.authFingerprint }
@@ -350,6 +361,25 @@ export function sqlEligibleCrawlJobPredicate(
 }
 
 /**
+ * Excludes failed crawls that a retry could not change: already `crawled`
+ * bodies, and non-empty bodies on feeds without a CSS or remove selector.
+ */
+export function sqlFailedCrawlNeedsRetryBody(
+  articleAlias = 'a',
+  feedAlias = 'f',
+): string {
+  const origin = `COALESCE(${articleAlias}.body_origin, 'empty')`;
+  return `(
+    ${origin} != 'crawled'
+    AND (
+      ${origin} IN ('empty', 'summary')
+      OR COALESCE(TRIM(${feedAlias}.css_selector), '') != ''
+      OR COALESCE(TRIM(${feedAlias}.remove_selector), '') != ''
+    )
+  )`;
+}
+
+/**
  * Unified `WHERE` clause for counting and selecting retryable failed
  * `article_crawl` jobs (expects the first SQL parameter to bind `j.type = ?`).
  */
@@ -386,5 +416,6 @@ export function sqlRetryableFailedCrawlWhereClause(
       feedAlias,
       includePermanent,
     })}
+    AND ${sqlFailedCrawlNeedsRetryBody(articleAlias, feedAlias)}
     AND ${sqlIsLatestArticleCrawlJob(jobAlias, articleAlias)}`;
 }

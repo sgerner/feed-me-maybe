@@ -917,6 +917,158 @@ describe('feed management', () => {
     } finally {
       spy.mockRestore();
     }
+
+    // End-to-end with real fetchFeed:
+    // 1. Cross-origin 301 -> 302 /login (HTML with no feed links) reports reauthorization naming the 301 target URL
+    // 2. Homepage with credentials advertising a cross-origin 403 feed reports reauthorization naming the candidate URL
+    // 3. Homepage with credentials advertising a cross-origin feed blocked directly (502) falls back to proxy WITHOUT credentials
+    const dnsMod = await import('node:dns/promises');
+    const dnsSpy = vi
+      .spyOn(dnsMod.default, 'lookup')
+      .mockImplementation(
+        async () => [{ address: '93.184.216.34', family: 4 }] as never,
+      );
+    const observedRequests: Array<{
+      url: string;
+      cookie: string | null;
+      authorization: string | null;
+    }> = [];
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const reqUrl =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        const headers = new Headers(init?.headers);
+        observedRequests.push({
+          url: reqUrl,
+          cookie: headers.get('cookie'),
+          authorization: headers.get('authorization'),
+        });
+        if (reqUrl === 'https://legacy-member.example/feed.xml') {
+          return new Response(null, {
+            status: 301,
+            headers: { location: 'https://new-member.example/feed.xml' },
+          });
+        }
+        if (reqUrl === 'https://new-member.example/feed.xml') {
+          return new Response(null, {
+            status: 302,
+            headers: { location: 'https://new-member.example/login' },
+          });
+        }
+        if (reqUrl === 'https://new-member.example/login') {
+          return new Response(
+            '<!doctype html><html><body>Login</body></html>',
+            {
+              status: 200,
+              headers: { 'content-type': 'text/html' },
+            },
+          );
+        }
+        if (reqUrl === 'https://portal.example/home') {
+          return new Response(
+            '<!doctype html><html><head><link rel="alternate" type="application/rss+xml" href="https://private-cdn.example/member.xml" /></head><body>Home</body></html>',
+            { status: 200, headers: { 'content-type': 'text/html' } },
+          );
+        }
+        if (reqUrl === 'https://private-cdn.example/member.xml') {
+          return new Response('Forbidden', { status: 403 });
+        }
+        if (reqUrl === 'https://portal-proxy.example/home') {
+          return new Response(
+            '<!doctype html><html><head><link rel="alternate" type="application/rss+xml" href="https://public-cdn.example/feed.xml" /></head><body>Home</body></html>',
+            { status: 200, headers: { 'content-type': 'text/html' } },
+          );
+        }
+        if (reqUrl === 'https://public-cdn.example/feed.xml') {
+          return new Response('Bot protection', { status: 403 });
+        }
+        if (reqUrl.startsWith('https://proxy.example.workers.dev/')) {
+          if (
+            reqUrl.includes(
+              encodeURIComponent('https://private-cdn.example/member.xml'),
+            )
+          ) {
+            return new Response('Forbidden', { status: 403 });
+          }
+          return new Response(
+            '<?xml version="1.0"?><rss version="2.0"><channel><title>Proxied Public Feed</title><item><guid>p1</guid><title>Post</title><link>https://public-cdn.example/p1</link></item></channel></rss>',
+            { status: 200, headers: { 'content-type': 'application/rss+xml' } },
+          );
+        }
+        return new Response('Not found', { status: 404 });
+      },
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const { discoverAndValidateFeedSource } =
+        await import('./feed-management');
+
+      const loginBounceDiscovery = await discoverAndValidateFeedSource({
+        url: 'https://legacy-member.example/feed.xml',
+        cookie: 'member_sid=active-token',
+      });
+      expect(loginBounceDiscovery).toMatchObject({
+        ok: false,
+        error:
+          'Feed permanently redirects to a new origin (https://new-member.example/feed.xml); enter that URL directly to authorize credentials for the new origin.',
+      });
+
+      observedRequests.length = 0;
+      const candidate403Discovery = await discoverAndValidateFeedSource({
+        url: 'https://portal.example/home',
+        cookie: 'member_sid=active-token',
+        proxyBaseUrl: 'https://proxy.example.workers.dev',
+      });
+      expect(candidate403Discovery).toMatchObject({
+        ok: false,
+        error:
+          'Advertised feed requires reauthorization on a new origin (https://private-cdn.example/member.xml); enter that URL directly to authorize credentials for the new origin.',
+      });
+      // Proxy fallback was attempted for the cross-origin candidate with zero credentials
+      expect(
+        observedRequests.some(
+          (req) =>
+            req.url.startsWith('https://proxy.example.workers.dev/') &&
+            req.cookie === null &&
+            req.authorization === null,
+        ),
+      ).toBe(true);
+      expect(
+        observedRequests.some(
+          (req) =>
+            req.url.startsWith('https://proxy.example.workers.dev/') &&
+            (req.cookie !== null || req.authorization !== null),
+        ),
+      ).toBe(false);
+
+      observedRequests.length = 0;
+      const candidateProxySuccess = await discoverAndValidateFeedSource({
+        url: 'https://portal-proxy.example/home',
+        cookie: 'member_sid=active-token',
+        proxyBaseUrl: 'https://proxy.example.workers.dev',
+      });
+      expect(candidateProxySuccess).toMatchObject({
+        ok: true,
+        normalizedUrl: 'https://public-cdn.example/feed.xml',
+        useProxy: true,
+        autoEnabledProxy: true,
+      });
+      expect(
+        observedRequests.some(
+          (req) =>
+            req.url.startsWith('https://proxy.example.workers.dev/') &&
+            req.cookie === null &&
+            req.authorization === null,
+        ),
+      ).toBe(true);
+    } finally {
+      dnsSpy.mockRestore();
+      vi.unstubAllGlobals();
+    }
   });
 
   it('clears only unread unsaved unhidden stories while keeping already-read stories in history and read search', async () => {
@@ -1040,5 +1192,398 @@ describe('feed management', () => {
       query: 'feed:feed-clear-retain-reads is:hidden',
     }).articles.map((a) => a.id);
     expect(hiddenSearchIds).toEqual(['clear-open-hidden-read']);
+  });
+
+  it('classifies 30-day empty and 90-day inactive feeds as dormant, reports quiet-poll backoff multipliers, and returns up to 15 redacted fetch logs', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { protectFeedSecret } = await import('#lib/server/feed-auth.ts');
+    const { pruneOperationalHistory } = await import('#lib/server/logging.ts');
+    const { getFeedHealth, getRecentFeedFetchLogs } =
+      await import('./feed-management');
+    const db = getDb();
+    const now = Date.now();
+    const dayMs = 24 * 60 * 60 * 1000;
+
+    // 1. Zero items after 31 days -> dormant; zero items at 10 days -> healthy
+    db.prepare(
+      `INSERT OR REPLACE INTO feeds (
+         id, url, title, enabled, poll_interval_mins, fetch_count_since_change,
+         error_count, last_fetch_status, last_fetch_at, created_at, updated_at
+       ) VALUES
+         ('dormant-empty-31d', 'https://empty31.example/rss', 'Empty 31d', 1, 15, 15, 0, 'success', ?, ?, ?),
+         ('fresh-empty-10d', 'https://empty10.example/rss', 'Empty 10d', 1, 15, 0, 0, 'success', ?, ?, ?),
+         ('dormant-inactive-95d', 'https://inactive95.example/rss', 'Inactive 95d', 1, 15, 55, 0, 'success', ?, ?, ?),
+         ('undated-active-5d', 'https://undated5.example/rss', 'Undated 5d', 1, 15, 0, 0, 'success', ?, ?, ?)`,
+    ).run(
+      now - 5 * 60_000,
+      now - 31 * dayMs,
+      now,
+      now - 5 * 60_000,
+      now - 10 * dayMs,
+      now,
+      now - 5 * 60_000,
+      now - 120 * dayMs,
+      now,
+      now - 5 * 60_000,
+      now - 120 * dayMs,
+      now,
+    );
+
+    db.prepare(
+      `INSERT OR REPLACE INTO articles (
+         id, feed_id, guid, url, title, published_at, fetched_at, created_at, updated_at
+       ) VALUES
+         ('art-95d', 'dormant-inactive-95d', 'g-95d', 'https://inactive95.example/1', 'Old Post', ?, ?, ?, ?),
+         ('art-undated-5d', 'undated-active-5d', 'g-5d', 'https://undated5.example/1', 'Undated Post', NULL, ?, ?, ?)`,
+    ).run(
+      now - 95 * dayMs,
+      now - 95 * dayMs,
+      now - 95 * dayMs,
+      now - 95 * dayMs,
+      now - 5 * dayMs,
+      now - 5 * dayMs,
+      now - 5 * dayMs,
+    );
+
+    expect(getFeedHealth('dormant-empty-31d', now)).toMatchObject({
+      status: 'dormant',
+      dormant: true,
+      basePollIntervalMins: 15,
+      effectivePollIntervalMins: 30,
+      quietBackoffMultiplier: 2,
+      totalItemCount: 0,
+      lastActivityAt: null,
+    });
+    expect(getFeedHealth('fresh-empty-10d', now)).toMatchObject({
+      status: 'healthy',
+      dormant: false,
+      quietBackoffMultiplier: 1,
+    });
+    expect(getFeedHealth('dormant-inactive-95d', now)).toMatchObject({
+      status: 'dormant',
+      dormant: true,
+      basePollIntervalMins: 15,
+      effectivePollIntervalMins: 60,
+      quietBackoffMultiplier: 4,
+      totalItemCount: 1,
+      lastActivityAt: now - 95 * dayMs,
+    });
+    expect(getFeedHealth('undated-active-5d', now)).toMatchObject({
+      status: 'healthy',
+      dormant: false,
+      totalItemCount: 1,
+      lastActivityAt: now - 5 * dayMs,
+    });
+
+    // 2. Stored feed secrets + sensitive headers redacted across 18 logs (capped at 15) + 30d retention
+    const encryptedPass = protectFeedSecret('MyStoredFeedPass99!');
+    const encryptedCookie = protectFeedSecret('member_sid=MyCookieSecret88');
+    db.prepare(
+      `INSERT OR REPLACE INTO feeds (
+         id, url, title, enabled, auth_username, auth_password, cookie_header,
+         error_count, last_fetch_status, last_fetch_at, last_error, created_at, updated_at
+       ) VALUES (?, ?, ?, 1, 'member', ?, ?, 1, 'error', ?, ?, ?, ?)`,
+    ).run(
+      'feed-secret-logs',
+      'https://vault.example/rss.xml',
+      'Vault Feed',
+      encryptedPass,
+      encryptedCookie,
+      now - 60_000,
+      'Upstream failed with Cookie: member_sid=MyCookieSecret88 and pass MyStoredFeedPass99!',
+      now,
+      now,
+    );
+
+    // Insert 1 old (>30d) error log, 1 old (>30d) latest-success log, and 17 recent logs (total 19 before prune -> 18 after prune -> 15 returned)
+    db.prepare(
+      `INSERT INTO feed_fetch_logs (id, feed_id, status, articles_found, articles_new, error_message, started_at, completed_at, created_at)
+       VALUES
+         ('log-old-err', 'feed-secret-logs', 'error', 0, 0, '40d old error', ?, ?, ?),
+         ('log-old-ok', 'feed-secret-logs', 'success', 4, 2, NULL, ?, ?, ?)`,
+    ).run(
+      now - 40 * dayMs,
+      now - 40 * dayMs,
+      now - 40 * dayMs,
+      now - 35 * dayMs,
+      now - 35 * dayMs,
+      now - 35 * dayMs,
+    );
+    for (let i = 1; i <= 17; i += 1) {
+      const ts = now - (20 - i) * 60_000;
+      const errMsg =
+        i === 17
+          ? '401 at https://member:MyStoredFeedPass99!@vault.example/rss.xml (Cookie: member_sid=MyCookieSecret88) Authorization: Bearer live_tok_999'
+          : '';
+      db.prepare(
+        `INSERT INTO feed_fetch_logs (id, feed_id, status, articles_found, articles_new, error_message, started_at, completed_at, created_at)
+         VALUES (?, 'feed-secret-logs', ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        `log-recent-${i}`,
+        i === 17 ? 'error' : 'success',
+        5,
+        i % 3,
+        errMsg || null,
+        ts - 500,
+        ts,
+        ts,
+      );
+    }
+
+    pruneOperationalHistory(now);
+    // Old (>30d) non-newest error log pruned, recent logs retained
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM feed_fetch_logs WHERE id = 'log-old-err'",
+        )
+        .pluck()
+        .get(),
+    ).toBe(0);
+
+    const logs = getRecentFeedFetchLogs('feed-secret-logs', 15);
+    expect(logs).toHaveLength(15);
+    expect(logs[0]?.id).toBe('log-recent-17');
+    expect(logs[14]?.id).toBe('log-recent-3');
+    expect(logs[0]?.errorMessage).not.toContain('MyStoredFeedPass99!');
+    expect(logs[0]?.errorMessage).not.toContain('MyCookieSecret88');
+    expect(logs[0]?.errorMessage).not.toContain('live_tok_999');
+    expect(logs[0]?.errorMessage).toContain('Cookie: [REDACTED]');
+    expect(logs[0]?.errorMessage).toContain('Authorization: Bearer [REDACTED]');
+
+    const secretHealth = getFeedHealth('feed-secret-logs', now);
+    expect(secretHealth?.lastError).not.toContain('MyStoredFeedPass99!');
+    expect(secretHealth?.lastError).not.toContain('MyCookieSecret88');
+  });
+  it('discovers GitHub repo/profile streams, YouTube channel/playlist streams, and Mastodon profile/hashtag feeds with streamLabels and scoped credentials', async () => {
+    const dns = await import('node:dns/promises');
+    const { vi } = await import('vitest');
+    const dnsSpy = vi
+      .spyOn(dns.default, 'lookup')
+      .mockImplementation((async () => [
+        { address: '93.184.216.34', family: 4 },
+      ]) as never);
+
+    const seenAuthHeaders = new Map<string, string | null>();
+    const originalFetch = globalThis.fetch;
+
+    const atomDoc = (title: string) =>
+      `<?xml version="1.0" encoding="UTF-8"?><feed xmlns="http://www.w3.org/2005/Atom"><title>${title}</title><entry><id>${title}-1</id><title>${title} Entry</title><link href="https://example.com/1"/></entry></feed>`;
+    const rssDoc = (title: string) =>
+      `<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>${title}</title><item><title>${title} Item</title><link>https://example.com/1</link></item></channel></rss>`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL, init?: RequestInit) => {
+        const target = String(input);
+        seenAuthHeaders.set(
+          target,
+          new Headers(init?.headers).get('authorization'),
+        );
+
+        if (target === 'https://github.com/miniflux/v2/releases.atom') {
+          return new Response(atomDoc('Release notes from v2'), {
+            headers: { 'content-type': 'application/atom+xml' },
+          });
+        }
+        if (target === 'https://github.com/miniflux/v2/commits.atom') {
+          return new Response(atomDoc('Recent Commits to v2:main'), {
+            headers: { 'content-type': 'application/atom+xml' },
+          });
+        }
+        if (target === 'https://github.com/miniflux/v2/tags.atom') {
+          return new Response(atomDoc('Tags from v2'), {
+            headers: { 'content-type': 'application/atom+xml' },
+          });
+        }
+        if (target === 'https://github.com/torvalds.atom') {
+          return new Response(atomDoc('torvalds’s Activity'), {
+            headers: { 'content-type': 'application/atom+xml' },
+          });
+        }
+        if (target === 'https://www.youtube.com/@TED') {
+          return new Response(
+            '<!doctype html><html><head><link rel="canonical" href="https://www.youtube.com/channel/UCAuUUnT6oDeKwE6v1NGQxug"><meta itemprop="channelId" content="UCAuUUnT6oDeKwE6v1NGQxug"></head></html>',
+            { headers: { 'content-type': 'text/html; charset=utf-8' } },
+          );
+        }
+        if (
+          target ===
+          'https://www.youtube.com/feeds/videos.xml?playlist_id=UULFAuUUnT6oDeKwE6v1NGQxug'
+        ) {
+          return new Response(atomDoc('TED'), {
+            headers: { 'content-type': 'application/atom+xml' },
+          });
+        }
+        if (
+          target ===
+          'https://www.youtube.com/feeds/videos.xml?channel_id=UCAuUUnT6oDeKwE6v1NGQxug'
+        ) {
+          return new Response(atomDoc('TED'), {
+            headers: { 'content-type': 'application/atom+xml' },
+          });
+        }
+        if (
+          target ===
+          'https://www.youtube.com/feeds/videos.xml?playlist_id=UUSHAuUUnT6oDeKwE6v1NGQxug'
+        ) {
+          return new Response(atomDoc('TED'), {
+            headers: { 'content-type': 'application/atom+xml' },
+          });
+        }
+        if (
+          target ===
+          'https://www.youtube.com/feeds/videos.xml?playlist_id=UULVAuUUnT6oDeKwE6v1NGQxug'
+        ) {
+          return new Response(atomDoc('TED'), {
+            headers: { 'content-type': 'application/atom+xml' },
+          });
+        }
+        if (
+          target ===
+          'https://www.youtube.com/feeds/videos.xml?playlist_id=PL1234567890ABCDEF'
+        ) {
+          return new Response(atomDoc('Conference Talks Playlist'), {
+            headers: { 'content-type': 'application/atom+xml' },
+          });
+        }
+        if (target === 'https://mastodon.social/@Gargron.rss') {
+          return new Response(
+            rssDoc('Eugen Rochko (@Gargron@mastodon.social)'),
+            {
+              headers: { 'content-type': 'application/rss+xml' },
+            },
+          );
+        }
+        if (target === 'https://mastodon.social/tags/opensource.rss') {
+          return new Response(rssDoc('#opensource | Mastodon'), {
+            headers: { 'content-type': 'application/rss+xml' },
+          });
+        }
+        return new Response('Not Found', { status: 404 });
+      }),
+    );
+
+    try {
+      const { discoverAndValidateFeedSource } =
+        await import('./feed-management');
+
+      // 1. GitHub repository returns Releases, Commits, and Tags streams
+      const ghRepo = await discoverAndValidateFeedSource({
+        url: 'https://github.com/miniflux/v2',
+      });
+      expect(ghRepo.ok).toBe(true);
+      if (ghRepo.ok) {
+        expect(
+          ghRepo.candidates.map((c) => ({
+            url: c.url,
+            streamLabel: c.streamLabel,
+          })),
+        ).toEqual([
+          {
+            url: 'https://github.com/miniflux/v2/releases.atom',
+            streamLabel: 'Releases',
+          },
+          {
+            url: 'https://github.com/miniflux/v2/commits.atom',
+            streamLabel: 'Commits',
+          },
+          {
+            url: 'https://github.com/miniflux/v2/tags.atom',
+            streamLabel: 'Tags',
+          },
+        ]);
+      }
+
+      // 2. GitHub user profile resolves <user>.atom directly without hitting HTML 410
+      const ghProfile = await discoverAndValidateFeedSource({
+        url: 'https://github.com/torvalds',
+      });
+      expect(ghProfile.ok).toBe(true);
+      if (ghProfile.ok) {
+        expect(ghProfile.normalizedUrl).toBe(
+          'https://github.com/torvalds.atom',
+        );
+        expect(ghProfile.candidates[0]?.streamLabel).toBe('User activity');
+      }
+
+      // 3. YouTube @handle extracts channel ID and offers Videos (no Shorts), All uploads, Shorts, and Live streams
+      const ytChannel = await discoverAndValidateFeedSource({
+        url: 'https://www.youtube.com/@TED',
+      });
+      expect(ytChannel.ok).toBe(true);
+      if (ytChannel.ok) {
+        expect(
+          ytChannel.candidates.map((c) => ({
+            url: c.url,
+            title: c.title,
+            streamLabel: c.streamLabel,
+          })),
+        ).toEqual([
+          {
+            url: 'https://www.youtube.com/feeds/videos.xml?playlist_id=UULFAuUUnT6oDeKwE6v1NGQxug',
+            title: 'TED — Videos (no Shorts)',
+            streamLabel: 'Videos (no Shorts)',
+          },
+          {
+            url: 'https://www.youtube.com/feeds/videos.xml?channel_id=UCAuUUnT6oDeKwE6v1NGQxug',
+            title: 'TED — All uploads',
+            streamLabel: 'All uploads',
+          },
+          {
+            url: 'https://www.youtube.com/feeds/videos.xml?playlist_id=UUSHAuUUnT6oDeKwE6v1NGQxug',
+            title: 'TED — Shorts',
+            streamLabel: 'Shorts',
+          },
+          {
+            url: 'https://www.youtube.com/feeds/videos.xml?playlist_id=UULVAuUUnT6oDeKwE6v1NGQxug',
+            title: 'TED — Live streams',
+            streamLabel: 'Live streams',
+          },
+        ]);
+      }
+
+      // 4. YouTube short link playlist resolves www.youtube.com playlist XML without forwarding cross-origin Authorization header
+      const ytPlaylist = await discoverAndValidateFeedSource({
+        url: 'https://youtu.be/dQw4w9WgXcQ?list=PL1234567890ABCDEF',
+        authorization: 'Basic c2VjcmV0OnRva2Vu',
+      });
+      expect(ytPlaylist.ok).toBe(true);
+      if (ytPlaylist.ok) {
+        expect(ytPlaylist.normalizedUrl).toBe(
+          'https://www.youtube.com/feeds/videos.xml?playlist_id=PL1234567890ABCDEF',
+        );
+        expect(ytPlaylist.candidates[0]?.streamLabel).toBe('Playlist');
+      }
+      expect(
+        seenAuthHeaders.get(
+          'https://www.youtube.com/feeds/videos.xml?playlist_id=PL1234567890ABCDEF',
+        ),
+      ).toBeNull();
+
+      // 5. Mastodon profile (/users/Gargron) and hashtag (/tags/opensource) resolve .rss feeds
+      const mastoUser = await discoverAndValidateFeedSource({
+        url: 'https://mastodon.social/users/Gargron',
+      });
+      expect(mastoUser.ok).toBe(true);
+      if (mastoUser.ok) {
+        expect(mastoUser.normalizedUrl).toBe(
+          'https://mastodon.social/@Gargron.rss',
+        );
+      }
+
+      const mastoTag = await discoverAndValidateFeedSource({
+        url: 'https://mastodon.social/tags/opensource',
+      });
+      expect(mastoTag.ok).toBe(true);
+      if (mastoTag.ok) {
+        expect(mastoTag.normalizedUrl).toBe(
+          'https://mastodon.social/tags/opensource.rss',
+        );
+      }
+    } finally {
+      vi.stubGlobal('fetch', originalFetch);
+      dnsSpy.mockRestore();
+    }
   });
 });

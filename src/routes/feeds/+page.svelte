@@ -1,15 +1,26 @@
 <script lang="ts">
-  import { getContext, tick } from 'svelte';
+  import { getContext, onMount, tick } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
   import { fade, fly } from 'svelte/transition';
   import { refreshAll } from '$app/navigation';
   import { normalizeCategory, normalizeCategoryKey } from '#lib/category.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
+  import {
+    clearSessionExpired,
+    markSessionExpired,
+    subscribeSessionAuth,
+  } from '#lib/client/session-auth.ts';
+  import { buildLoginHref } from '#lib/redirect.ts';
   import FeedConfirmDialog from '#lib/components/FeedConfirmDialog.svelte';
   import FeedIcon from '#lib/components/FeedIcon.svelte';
+  import OpmlImportSummary from '#lib/components/OpmlImportSummary.svelte';
+  import { isConfigSuspendedReason } from '#lib/redirect-banner.ts';
+  import StreamHeader from '#lib/components/StreamHeader.svelte';
   import {
+    buildOpmlExportHref,
     cancelFeedSync,
     formatSavedBookmarkDeleteWarning,
+    importOpmlUrlWithToasts,
     importOpmlWithToasts,
     isErroredFeed,
     resolveFeedDisplayStatus,
@@ -17,7 +28,12 @@
     type OpmlImportResult,
   } from '#lib/feeds.ts';
   import {
+    getCachedArticles,
+    getCachedLayoutFeedSummary,
+    hasSyntheticOfflineFallback,
     syncOfflineFeedAction,
+    type CachedLayoutFeedSummary,
+    type OfflineArticle,
     type ReconcileCachedFeedAction,
   } from '#lib/offline/index.ts';
   import { addToast } from '#lib/stores/toast.svelte.ts';
@@ -26,6 +42,8 @@
     findElementById,
     focusElement,
     focusFirstAvailable,
+    guardAriaDisabledClick,
+    guardAriaDisabledKeydown,
     isFocusWithin,
   } from '#lib/utils/focus.ts';
   import {
@@ -74,16 +92,31 @@
     has_cookie_header?: boolean;
     cookie_header_unreadable?: boolean;
     user_agent?: string | null;
+    total_items?: number;
     last_published_at?: number | null;
+    last_activity_at?: number | null;
+    last_activity_undated?: boolean;
+    posts_30d?: number;
+    posts_per_week?: number;
+    read_count_30d?: number;
+    hidden_count_30d?: number;
+    hidden_rate_30d?: number;
+    is_dormant?: boolean;
+    effective_poll_interval_mins?: number;
+    quiet_backoff_multiplier?: number;
   };
 
-  type StatusFilter = 'all' | 'active' | 'suspended' | 'paused' | 'errored';
-  type FeedSort = 'category' | 'errors' | 'oldest_post' | 'last_sync';
+  type StatusFilter =
+    'all' | 'active' | 'dormant' | 'suspended' | 'paused' | 'errored';
+  type FeedSort =
+    'category' | 'errors' | 'oldest_post' | 'volume' | 'noise' | 'last_sync';
 
   const SORT_OPTIONS: Array<{ value: FeedSort; label: string }> = [
     { value: 'category', label: 'Category' },
     { value: 'errors', label: 'Errors' },
     { value: 'oldest_post', label: 'Oldest post' },
+    { value: 'volume', label: 'Volume' },
+    { value: 'noise', label: 'Noise' },
     { value: 'last_sync', label: 'Last sync' },
   ];
 
@@ -107,6 +140,7 @@
     data: {
       feeds: Feed[];
       userId?: string | null;
+      offlineFallback?: boolean;
       savedSearches?: SavedSearchSummary[];
     };
   } = $props();
@@ -121,6 +155,14 @@
   let searchInputEl = $state<HTMLInputElement | null>(null);
   let selectShownButtonEl = $state<HTMLButtonElement | null>(null);
   let importOpmlButtonEl = $state<HTMLButtonElement | null>(null);
+  let remoteOpmlUrl = $state('');
+  let remoteOpmlInputEl = $state<HTMLInputElement | null>(null);
+  let remoteOpmlSubmitEl = $state<HTMLButtonElement | null>(null);
+  let opmlDismissRestoreTarget = $state<'file' | 'url'>('file');
+  let exportMenuOpen = $state(false);
+  let exportMenuStatus = $state<'active' | 'all'>('active');
+  let exportMenuContainerEl = $state<HTMLDivElement | null>(null);
+  let exportMenuTriggerEl = $state<HTMLButtonElement | null>(null);
   let bulkActionsEl = $state<HTMLDivElement | null>(null);
   let batchConfirmDialogEl = $state<HTMLDivElement | null>(null);
   let batchDeleteButtonEl = $state<HTMLButtonElement | null>(null);
@@ -140,6 +182,21 @@
     null,
   );
   let ungroupConfirmDialogEl = $state<HTMLDivElement | null>(null);
+
+  let sessionExpired = $state(false);
+  const signInHref = $derived(
+    buildLoginHref(
+      typeof window !== 'undefined' && window.location?.pathname
+        ? `${window.location.pathname}${window.location.search || ''}${window.location.hash || ''}`
+        : '/feeds',
+    ),
+  );
+
+  onMount(() => {
+    return subscribeSessionAuth((expired) => {
+      sessionExpired = expired;
+    });
+  });
   type PendingLocalFeedMutation = {
     id: number;
     mutation: FeedStateMutation;
@@ -160,8 +217,12 @@
   );
   const openAddFeed = getContext<() => void>('openAddFeed');
 
-  async function handleRetryFeedCrawls(feedId: string) {
+  async function handleRetryFeedCrawls(
+    feedId: string,
+    triggerEl?: HTMLElement | null,
+  ) {
     if (retryingCrawlFeedId) return;
+    const focusGuard = createFocusGuard(triggerEl);
     retryingCrawlFeedId = feedId;
     try {
       const queued = await retryFailedCrawls({ feedId });
@@ -174,6 +235,12 @@
       }
     } finally {
       retryingCrawlFeedId = null;
+      await tick();
+      focusGuard.retain([
+        () => findElementById(`feed-card-link-${feedId}`),
+        () => searchInputEl,
+        () => feedsHeadingEl,
+      ]);
     }
   }
 
@@ -181,31 +248,138 @@
     return typeof navigator !== 'undefined' && navigator.onLine === false;
   }
 
+  type HydratableFeedInput = Partial<Feed> & { id: string };
+
+  let cachedLayoutSummary = $state<CachedLayoutFeedSummary | null>(null);
+  let cachedOfflineArticles = $state.raw<OfflineArticle[]>([]);
+  const isFallbackData = $derived(hasSyntheticOfflineFallback(data));
+  const shouldUseOfflineFeedShelf = $derived(isFallbackData || isOffline());
+
+  $effect(() => {
+    if (
+      typeof window === 'undefined' ||
+      data.feeds.length > 0 ||
+      !shouldUseOfflineFeedShelf
+    ) {
+      return;
+    }
+    const scope = String(data.userId || shellFeedState?.getUserId() || 'admin');
+    let cancelled = false;
+    if ((shellFeedState?.getFeeds().length ?? 0) === 0) {
+      void getCachedLayoutFeedSummary(scope)
+        .then((summary) => {
+          if (!cancelled && summary) {
+            cachedLayoutSummary = summary;
+          }
+        })
+        .catch(() => undefined);
+    }
+    void getCachedArticles(scope, { limit: 500 })
+      .then((articles) => {
+        if (!cancelled && Array.isArray(articles)) {
+          cachedOfflineArticles = articles;
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  });
+
   function groupDomKey(category: string): string {
     return encodeURIComponent(category);
   }
 
   const baseFeeds = $derived.by((): Feed[] => {
-    if (data.feeds.length > 0 || !isOffline() || !shellFeedState) {
+    if (data.feeds.length > 0 || !shouldUseOfflineFeedShelf) {
       return data.feeds;
     }
-    return shellFeedState.getFeeds().map((feed) => ({
-      id: feed.id,
-      url: feed.url ?? '',
-      title: feed.title ?? null,
-      category: feed.category ?? null,
-      icon_url: feed.icon_url ?? null,
-      enabled: feed.enabled ?? 1,
-      error_count: Number(feed.error_count ?? 0),
-      last_fetch_status: feed.last_fetch_status ?? null,
-      last_fetch_at: feed.last_fetch_at ?? null,
-      last_error: feed.last_error ?? null,
-      health_status: feed.health_status,
-      health_stale: feed.health_stale,
-      unread_count: Number(feed.unread_count ?? 0),
-      saved_count: Number(feed.saved_count ?? 0),
-      visible_count: Number(feed.visible_count ?? feed.unread_count ?? 0),
-    }));
+    const shellFeeds = shellFeedState?.getFeeds() ?? [];
+    const sourceFeeds: readonly HydratableFeedInput[] =
+      shellFeeds.length > 0 ? shellFeeds : (cachedLayoutSummary?.feeds ?? []);
+
+    const byId: Record<string, Feed> = Object.create(null);
+    const orderedIds: string[] = [];
+
+    for (const feed of sourceFeeds) {
+      const enabled = feed.enabled ?? 1;
+      const isPaused = enabled === false || enabled === 0;
+      const pollSuspendedReason = feed.poll_suspended_reason ?? null;
+      const derivedHealthStatus =
+        feed.health_status ??
+        (isPaused
+          ? 'disabled'
+          : pollSuspendedReason?.trim()
+            ? 'suspended'
+            : undefined);
+      byId[feed.id] = {
+        id: feed.id,
+        url: feed.url ?? '',
+        title: feed.title ?? null,
+        category: feed.category ?? null,
+        icon_url: feed.icon_url ?? null,
+        enabled,
+        error_count: Number(feed.error_count ?? 0),
+        poll_suspended_reason: pollSuspendedReason,
+        last_http_status: feed.last_http_status ?? null,
+        redirected_from_url: feed.redirected_from_url ?? null,
+        last_fetch_status: feed.last_fetch_status ?? null,
+        last_fetch_at: feed.last_fetch_at ?? null,
+        last_error: feed.last_error ?? null,
+        health_status: derivedHealthStatus,
+        health_stale: feed.health_stale,
+        unread_count: Number(feed.unread_count ?? 0),
+        saved_count: Number(feed.saved_count ?? 0),
+        visible_count: Number(feed.visible_count ?? feed.unread_count ?? 0),
+      };
+      orderedIds.push(feed.id);
+    }
+
+    for (const article of cachedOfflineArticles) {
+      const feedId = article.feed_id?.trim();
+      if (!feedId) continue;
+      const existing = byId[feedId];
+      const isSaved = Boolean(article.saved);
+      const isUnreadVisible =
+        !article.read &&
+        !article.hidden &&
+        !article.rejected &&
+        !article.thumbs_down &&
+        !article.cleared_at;
+      if (existing) {
+        if (!existing.url && article.feed_url) {
+          existing.url = article.feed_url;
+        }
+        if (isSaved) {
+          existing.saved_count = Number(existing.saved_count ?? 0) + 1;
+        }
+        continue;
+      }
+      const enabled =
+        article.feed_enabled === false || article.feed_enabled === 0 ? 0 : 1;
+      byId[feedId] = {
+        id: feedId,
+        url: article.feed_url ?? '',
+        title: article.feed_title ?? null,
+        category: article.feed_category ?? null,
+        icon_url: null,
+        enabled,
+        error_count: 0,
+        last_fetch_status: null,
+        last_fetch_at: null,
+        last_error: null,
+        health_status: enabled === 0 ? 'disabled' : undefined,
+        unread_count: isUnreadVisible ? 1 : 0,
+        saved_count: isSaved ? 1 : 0,
+        visible_count: isUnreadVisible ? 1 : 0,
+      };
+      orderedIds.push(feedId);
+    }
+
+    if (orderedIds.length === 0) {
+      return data.feeds;
+    }
+    return orderedIds.map((id) => byId[id]);
   });
 
   const effectiveFeeds = $derived.by(() => {
@@ -229,7 +403,9 @@
             health_status:
               feed.health_status === 'disabled' ||
               feed.health_status === 'suspended'
-                ? undefined
+                ? feed.is_dormant
+                  ? 'dormant'
+                  : undefined
                 : feed.health_status,
           };
         },
@@ -413,13 +589,64 @@
     };
   });
 
+  $effect(() => {
+    if (!exportMenuOpen || typeof document === 'undefined') return;
+    const handlePointerDown = (event: Event) => {
+      const target = event.target as Node | null;
+      if (
+        exportMenuContainerEl &&
+        target &&
+        typeof target.nodeType === 'number' &&
+        !exportMenuContainerEl.contains(target)
+      ) {
+        exportMenuOpen = false;
+      }
+    };
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || hasShortcutModifiers(event)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      exportMenuOpen = false;
+      exportMenuTriggerEl?.focus();
+    };
+    document.addEventListener('pointerdown', handlePointerDown);
+    document.addEventListener('keydown', handleEscape);
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown);
+      document.removeEventListener('keydown', handleEscape);
+    };
+  });
+
   function isSuspendedFeed(feed: Feed): boolean {
     return Boolean(feed.enabled) && Boolean(feed.poll_suspended_reason?.trim());
+  }
+
+  function isConfigSuspendedFeed(feed: Feed): boolean {
+    return (
+      Boolean(feed.enabled) &&
+      (isConfigSuspendedReason(feed.poll_suspended_reason) ||
+        Boolean(feed.auth_password_unreadable) ||
+        Boolean(feed.cookie_header_unreadable))
+    );
+  }
+
+  function isRetryableSuspendedFeed(feed: Feed): boolean {
+    return (
+      Boolean(feed.enabled) &&
+      isSuspendedFeed(feed) &&
+      !isConfigSuspendedFeed(feed)
+    );
+  }
+
+  function isDormantFeedCard(feed: Feed): boolean {
+    if (!feed.enabled || isSuspendedFeed(feed)) return false;
+    return resolveFeedDisplayStatus(feed) === 'dormant';
   }
 
   function matchesStatusFilter(feed: Feed, filter: StatusFilter): boolean {
     if (filter === 'active')
       return Boolean(feed.enabled) && !isSuspendedFeed(feed);
+    if (filter === 'dormant') return isDormantFeedCard(feed);
     if (filter === 'suspended') return isSuspendedFeed(feed);
     if (filter === 'paused') return !feed.enabled;
     if (filter === 'errored') return isErroredFeed(feed);
@@ -431,6 +658,7 @@
     active: effectiveFeeds.filter(
       (feed) => Boolean(feed.enabled) && !isSuspendedFeed(feed),
     ).length,
+    dormant: effectiveFeeds.filter((feed) => isDormantFeedCard(feed)).length,
     suspended: effectiveFeeds.filter((feed) => isSuspendedFeed(feed)).length,
     paused: effectiveFeeds.filter((feed) => !feed.enabled).length,
     errored: effectiveFeeds.filter((feed) => isErroredFeed(feed)).length,
@@ -478,9 +706,45 @@
     }
     if (sortBy === 'oldest_post') {
       return list.sort((a, b) => {
-        const aPub = a.last_published_at ?? Number.POSITIVE_INFINITY;
-        const bPub = b.last_published_at ?? Number.POSITIVE_INFINITY;
-        if (aPub !== bPub) return aPub - bPub;
+        const aActivity = effectiveLastActivityAt(a);
+        const bActivity = effectiveLastActivityAt(b);
+        const aZeroItems =
+          (a.total_items !== undefined && a.total_items === 0) ||
+          aActivity == null;
+        const bZeroItems =
+          (b.total_items !== undefined && b.total_items === 0) ||
+          bActivity == null;
+        if (aZeroItems !== bZeroItems) return aZeroItems ? -1 : 1;
+        if (!aZeroItems && !bZeroItems && aActivity !== bActivity) {
+          return (aActivity ?? 0) - (bActivity ?? 0);
+        }
+        return compareFeedTitle(a, b);
+      });
+    }
+    if (sortBy === 'volume') {
+      return list.sort((a, b) => {
+        const cadenceDiff =
+          Number(b.posts_per_week ?? 0) - Number(a.posts_per_week ?? 0);
+        if (cadenceDiff !== 0) return cadenceDiff;
+        const recentDiff = Number(b.posts_30d ?? 0) - Number(a.posts_30d ?? 0);
+        if (recentDiff !== 0) return recentDiff;
+        const totalDiff =
+          Number(b.total_items ?? 0) - Number(a.total_items ?? 0);
+        if (totalDiff !== 0) return totalDiff;
+        return compareFeedTitle(a, b);
+      });
+    }
+    if (sortBy === 'noise') {
+      return list.sort((a, b) => {
+        const rateDiff =
+          Number(b.hidden_rate_30d ?? 0) - Number(a.hidden_rate_30d ?? 0);
+        if (rateDiff !== 0) return rateDiff;
+        const hiddenDiff =
+          Number(b.hidden_count_30d ?? 0) - Number(a.hidden_count_30d ?? 0);
+        if (hiddenDiff !== 0) return hiddenDiff;
+        const cadenceDiff =
+          Number(b.posts_per_week ?? 0) - Number(a.posts_per_week ?? 0);
+        if (cadenceDiff !== 0) return cadenceDiff;
         return compareFeedTitle(a, b);
       });
     }
@@ -527,6 +791,41 @@
     return counts;
   });
 
+  const activeCategoryCounts = $derived.by(() => {
+    const counts: Record<string, number> = Object.create(null);
+    for (const feed of effectiveFeeds) {
+      if (!feed.enabled || isSuspendedFeed(feed)) continue;
+      const name = normalizeCategory(feed.category) || 'Unsorted';
+      counts[name] = (counts[name] || 0) + 1;
+    }
+    return counts;
+  });
+
+  const hasUncategorizedFeeds = $derived(
+    Boolean(totalCategoryCounts['Unsorted']),
+  );
+
+  function getExportCategoryCount(
+    categoryName: string,
+    status: 'active' | 'all',
+  ): number {
+    return status === 'active'
+      ? Number(activeCategoryCounts[categoryName] || 0)
+      : Number(totalCategoryCounts[categoryName] || 0);
+  }
+
+  function handleExportMenuFocusOut(event: FocusEvent) {
+    if (!exportMenuOpen || !exportMenuContainerEl) return;
+    const next = event.relatedTarget as Node | null;
+    if (
+      next &&
+      typeof next.nodeType === 'number' &&
+      !exportMenuContainerEl.contains(next)
+    ) {
+      exportMenuOpen = false;
+    }
+  }
+
   const totalUnread = $derived(
     effectiveFeeds.reduce(
       (sum, feed) =>
@@ -546,12 +845,28 @@
   const selectedFeeds = $derived(
     effectiveFeeds.filter((feed) => selectedSet.has(feed.id)),
   );
+  const selectedConfigSuspendedFeeds = $derived(
+    selectedFeeds.filter((feed) => isConfigSuspendedFeed(feed)),
+  );
+  const selectedConfigSuspendedCount = $derived(
+    selectedConfigSuspendedFeeds.length,
+  );
+  const selectedRetryableSuspendedCount = $derived(
+    selectedFeeds.filter((feed) => isRetryableSuspendedFeed(feed)).length,
+  );
   const selectedActiveCount = $derived(
-    selectedFeeds.filter((feed) => Boolean(feed.enabled)).length,
+    selectedFeeds.filter(
+      (feed) =>
+        Boolean(feed.enabled) &&
+        !isSuspendedFeed(feed) &&
+        !isConfigSuspendedFeed(feed),
+    ).length,
   );
   const selectedPausedCount = $derived(
-    selectedFeeds.filter((feed) => !feed.enabled || isSuspendedFeed(feed))
-      .length,
+    selectedFeeds.filter((feed) => !feed.enabled).length,
+  );
+  const selectedPausableCount = $derived(
+    selectedFeeds.filter((feed) => Boolean(feed.enabled)).length,
   );
   const selectedSavedCount = $derived(
     selectedFeeds.reduce((sum, feed) => sum + Number(feed.saved_count || 0), 0),
@@ -559,6 +874,9 @@
   const allFilteredSelected = $derived(
     filteredFeeds.length > 0 &&
       filteredFeeds.every((feed) => selectedSet.has(feed.id)),
+  );
+  const bulkExportHref = $derived(
+    buildOpmlExportHref({ status: 'active', feedIds: selectedIds }),
   );
 
   function toggleSelect(feedId: string) {
@@ -690,9 +1008,16 @@
         }),
       });
       const result = await res.json().catch(() => null);
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        throw new Error('Session expired — sign in to manage feeds.');
+      }
       if (!res.ok) {
         throw new Error(result?.error || 'Failed to rename category');
       }
+      clearSessionExpired();
+      sessionExpired = false;
       const hasExplicitUpdated = typeof result?.updated === 'number';
       const affectedFeedIds = Array.isArray(result?.feedIds)
         ? result.feedIds.filter(
@@ -895,9 +1220,16 @@
         }),
       });
       const result = await res.json().catch(() => null);
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        throw new Error('Session expired — sign in to manage feeds.');
+      }
       if (!res.ok) {
         throw new Error(result?.error || 'Failed to ungroup category');
       }
+      clearSessionExpired();
+      sessionExpired = false;
       const hasExplicitUpdated = typeof result?.updated === 'number';
       const affectedFeedIds = Array.isArray(result?.feedIds)
         ? result.feedIds.filter(
@@ -1096,9 +1428,16 @@
         body: JSON.stringify(payload),
       });
       const result = await res.json().catch(() => null);
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        throw new Error('Session expired — sign in to manage feeds.');
+      }
       if (!res.ok) {
         throw new Error(result?.error || 'Batch update failed');
       }
+      clearSessionExpired();
+      sessionExpired = false;
 
       if (action === 'delete') {
         mutationId = beginLocalFeedMutation({
@@ -1256,9 +1595,16 @@
         body: JSON.stringify({ category: nextCategoryValue }),
       });
       const result = await res.json().catch(() => null);
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        throw new Error('Session expired — sign in to manage feeds.');
+      }
       if (!res.ok) {
         throw new Error(result?.error || 'Failed to update category');
       }
+      clearSessionExpired();
+      sessionExpired = false;
       mutationId = beginLocalFeedMutation({
         type: 'update_feed',
         feedId,
@@ -1319,28 +1665,28 @@
     opmlErrorsOpen = false;
     await tick();
     focusGuard.restore([
+      () =>
+        opmlDismissRestoreTarget === 'url'
+          ? (remoteOpmlInputEl ?? importOpmlButtonEl)
+          : importOpmlButtonEl,
       () => importOpmlButtonEl,
       () => searchInputEl,
       () => feedsHeadingEl,
     ]);
   }
 
-  function importOpml(
-    event: MouseEvent & { currentTarget: HTMLButtonElement },
+  function buildFeedsOpmlImportOptions(
+    triggerTarget: () => HTMLElement | null,
+    clearUrlOnCleanSuccess = false,
+    fallbackTargets: Array<() => HTMLElement | null> = [
+      () => searchInputEl,
+      () => feedsHeadingEl,
+    ],
   ) {
-    if (
-      importingOpml ||
-      event.currentTarget.getAttribute('aria-disabled') === 'true'
-    ) {
-      event.preventDefault();
-      event.stopPropagation();
-      return;
-    }
-    const triggerButton = event.currentTarget;
-    importOpmlWithToasts({
+    return {
       userScope: offlineScope,
       isBusy: () => importingOpml,
-      setBusy: (busy) => {
+      setBusy: (busy: boolean) => {
         importingOpml = busy;
       },
       onStart: () => {
@@ -1348,13 +1694,16 @@
         opmlImportError = '';
         opmlErrorsOpen = false;
       },
-      onError: (message) => {
+      onError: (message: string) => {
         opmlImportError = message;
       },
-      onResult: (result) => {
+      onResult: (result: OpmlImportResult) => {
         opmlImportResult = result;
         opmlErrorsOpen =
           result.added + result.updated === 0 && result.errors.length > 0;
+        if (clearUrlOnCleanSuccess && result.errors.length === 0) {
+          remoteOpmlUrl = '';
+        }
       },
       onInspectErrors: async () => {
         opmlErrorsOpen = true;
@@ -1374,9 +1723,42 @@
           // Keep post-import state and focus restoration if background refresh fails.
         }
       },
-      trigger: () => importOpmlButtonEl ?? triggerButton,
-      fallbackFocus: [() => searchInputEl, () => feedsHeadingEl],
-    });
+      trigger: triggerTarget,
+      fallbackFocus: fallbackTargets,
+    };
+  }
+
+  function importOpml(
+    event: MouseEvent & { currentTarget: HTMLButtonElement },
+  ) {
+    if (
+      importingOpml ||
+      event.currentTarget.getAttribute('aria-disabled') === 'true'
+    ) {
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+    const triggerButton = event.currentTarget;
+    opmlDismissRestoreTarget = 'file';
+    importOpmlWithToasts(
+      buildFeedsOpmlImportOptions(() => importOpmlButtonEl ?? triggerButton),
+    );
+  }
+
+  async function importRemoteOpml(event: SubmitEvent) {
+    event.preventDefault();
+    const trimmed = remoteOpmlUrl.trim();
+    if (importingOpml || !trimmed) return;
+    opmlDismissRestoreTarget = 'url';
+    await importOpmlUrlWithToasts(
+      trimmed,
+      buildFeedsOpmlImportOptions(
+        () => remoteOpmlSubmitEl ?? remoteOpmlInputEl ?? importOpmlButtonEl,
+        true,
+        [() => importOpmlButtonEl, () => searchInputEl, () => feedsHeadingEl],
+      ),
+    );
   }
 
   function feedHostname(feed: Feed): string {
@@ -1412,6 +1794,8 @@
         return 'Needs attention';
       case 'stale':
         return 'Stale';
+      case 'dormant':
+        return 'Dormant';
       case 'healthy':
         return 'Healthy';
       case 'never':
@@ -1436,6 +1820,8 @@
     switch (displayStatus) {
       case 'error':
         return 'text-error-300 bg-error-500/10';
+      case 'dormant':
+        return 'text-warning-300 bg-warning-500/10';
       case 'healthy':
         return 'text-success-300 bg-success-500/10';
       case 'stale':
@@ -1477,6 +1863,30 @@
     if (days < 365) return `${days}d ago`;
     return `${Math.floor(days / 365)}y ago`;
   }
+
+  function effectiveLastActivityAt(feed: Feed): number | null {
+    return feed.last_activity_at ?? feed.last_published_at ?? null;
+  }
+
+  function isLastActivityUndated(feed: Feed): boolean {
+    if (feed.last_activity_undated !== undefined) {
+      return Boolean(feed.last_activity_undated);
+    }
+    return feed.last_activity_at != null && feed.last_published_at == null;
+  }
+
+  function formatLastPostLabel(feed: Feed): string {
+    const ts = effectiveLastActivityAt(feed);
+    if (!ts) return 'None';
+    const age = relativePostTime(ts);
+    return isLastActivityUndated(feed) ? `${age} (undated)` : age;
+  }
+
+  function formatWeeklyCadence(postsPerWeek?: number): string {
+    const val = Number(postsPerWeek ?? 0);
+    if (!Number.isFinite(val) || val <= 0) return '0/wk';
+    return `${Number.isInteger(val) ? val : val.toFixed(1)}/wk`;
+  }
 </script>
 
 <svelte:head>
@@ -1494,11 +1904,20 @@
 </datalist>
 
 <div class="mx-auto max-w-7xl">
-  <div
-    class="mb-6 flex flex-col gap-5 md:flex-row md:items-end md:justify-between"
-  >
-    <div>
-      <p class="eyebrow text-primary-300">Manage your feeds</p>
+  {#if sessionExpired}
+    <div
+      data-feed-signin-notice
+      role="alert"
+      class="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-warning-400/35 bg-warning-500/10 px-4 py-3 text-sm text-warning-100"
+    >
+      <span>Session expired — sign in to manage your feeds.</span>
+      <a href={signInHref} class="btn btn-sm preset-filled-primary-500">
+        Sign in
+      </a>
+    </div>
+  {/if}
+  <StreamHeader eyebrow="Manage your feeds">
+    {#snippet heading()}
       <h1
         id="feeds-heading"
         class="section-title"
@@ -1507,6 +1926,8 @@
       >
         Feeds
       </h1>
+    {/snippet}
+    {#snippet subtitle()}
       <p
         class="section-subtitle"
         role="status"
@@ -1520,8 +1941,8 @@
           {effectiveFeeds.length} feeds · {totalUnread} unread stories.
         {/if}
       </p>
-    </div>
-    <div class="flex flex-wrap items-center gap-2">
+    {/snippet}
+    {#snippet actions()}
       <button
         type="button"
         class="btn preset-filled-primary-500"
@@ -1541,13 +1962,179 @@
           {importingOpml ? 'Importing…' : 'Import OPML'}
         </span>
       </button>
-      <a href="/api/opml/export" class="btn preset-tonal no-underline">
-        Export OPML
-      </a>
+      <form
+        class="flex items-center gap-1.5"
+        onsubmit={(event) => void importRemoteOpml(event)}
+      >
+        <label class="sr-only" for="feeds-remote-opml-url">
+          Remote OPML URL
+        </label>
+        <input
+          bind:this={remoteOpmlInputEl}
+          id="feeds-remote-opml-url"
+          type="url"
+          class="input glass-input min-h-10 w-44 text-xs sm:w-52"
+          bind:value={remoteOpmlUrl}
+          placeholder="https://…/feeds.opml"
+          disabled={importingOpml}
+        />
+        <button
+          bind:this={remoteOpmlSubmitEl}
+          type="submit"
+          class="btn preset-tonal shrink-0 text-xs {importingOpml ||
+          !remoteOpmlUrl.trim()
+            ? 'cursor-not-allowed opacity-65'
+            : ''}"
+          aria-disabled={importingOpml || !remoteOpmlUrl.trim()}
+          aria-busy={importingOpml}
+          onclick={(event) => {
+            if (importingOpml || !remoteOpmlUrl.trim()) {
+              event.preventDefault();
+              event.stopPropagation();
+            }
+          }}
+        >
+          Import URL
+        </button>
+      </form>
+      <div
+        bind:this={exportMenuContainerEl}
+        class="relative"
+        onfocusout={handleExportMenuFocusOut}
+      >
+        <button
+          bind:this={exportMenuTriggerEl}
+          type="button"
+          id="feeds-export-opml-trigger"
+          class="btn preset-tonal inline-flex items-center gap-1.5"
+          aria-expanded={exportMenuOpen}
+          aria-controls="feeds-export-opml-menu"
+          onclick={() => (exportMenuOpen = !exportMenuOpen)}
+        >
+          <span>Export OPML</span>
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            width="14"
+            height="14"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            aria-hidden="true"
+            class="transition-transform {exportMenuOpen ? 'rotate-180' : ''}"
+          >
+            <path d="m6 9 6 6 6-6" />
+          </svg>
+        </button>
+        {#if exportMenuOpen}
+          <div
+            id="feeds-export-opml-menu"
+            role="group"
+            aria-label="Export OPML options"
+            class="absolute right-0 top-full z-30 mt-2 w-72 rounded-lg border border-white/15 p-3 shadow-2xl backdrop-blur-xl"
+            style="background: color-mix(in oklch, var(--color-surface-950) 96%, black);"
+          >
+            <p
+              class="mb-1.5 px-2 text-[11px] font-semibold uppercase tracking-wider text-surface-300"
+            >
+              Subscriptions
+            </p>
+            <div class="space-y-1">
+              <a
+                href={buildOpmlExportHref({ status: 'active' })}
+                class="flex min-h-9 items-center justify-between rounded px-2.5 py-1.5 text-xs text-surface-100 no-underline hover:bg-white/10"
+                onclick={() => (exportMenuOpen = false)}
+              >
+                <span>Active only</span>
+                <span class="text-surface-300">{statusCounts.active}</span>
+              </a>
+              <a
+                href={buildOpmlExportHref({ status: 'all' })}
+                class="flex min-h-9 items-center justify-between rounded px-2.5 py-1.5 text-xs text-surface-100 no-underline hover:bg-white/10"
+                onclick={() => (exportMenuOpen = false)}
+              >
+                <span>All subscriptions</span>
+                <span class="text-surface-300">{statusCounts.all}</span>
+              </a>
+            </div>
+            {#if existingCategories.length > 0}
+              <div class="mt-3 border-t border-white/10 pt-2.5">
+                <div class="mb-2 flex items-center justify-between gap-2 px-2">
+                  <span
+                    class="whitespace-nowrap text-[11px] font-semibold uppercase tracking-wider text-surface-300"
+                  >
+                    Category folder
+                  </span>
+                  <div
+                    class="inline-flex shrink-0 rounded border border-white/10 bg-black/30 p-0.5"
+                    role="group"
+                    aria-label="Category export status"
+                  >
+                    <button
+                      type="button"
+                      class="whitespace-nowrap rounded px-1.5 py-0.5 text-[11px] {exportMenuStatus ===
+                      'active'
+                        ? 'bg-primary-500/25 font-semibold text-primary-200'
+                        : 'text-surface-300 hover:text-surface-100'}"
+                      aria-pressed={exportMenuStatus === 'active'}
+                      onclick={() => (exportMenuStatus = 'active')}
+                    >
+                      Active only
+                    </button>
+                    <button
+                      type="button"
+                      class="whitespace-nowrap rounded px-1.5 py-0.5 text-[11px] {exportMenuStatus ===
+                      'all'
+                        ? 'bg-primary-500/25 font-semibold text-primary-200'
+                        : 'text-surface-300 hover:text-surface-100'}"
+                      aria-pressed={exportMenuStatus === 'all'}
+                      onclick={() => (exportMenuStatus = 'all')}
+                    >
+                      All
+                    </button>
+                  </div>
+                </div>
+                <div class="max-h-48 space-y-1 overflow-y-auto">
+                  {#each existingCategories as cat (cat)}
+                    <a
+                      href={buildOpmlExportHref({
+                        status: exportMenuStatus,
+                        category: cat,
+                      })}
+                      class="flex min-h-8 items-center justify-between rounded px-2.5 py-1 text-xs text-surface-100 no-underline hover:bg-white/10"
+                      onclick={() => (exportMenuOpen = false)}
+                    >
+                      <span class="truncate">{cat}</span>
+                      <span class="ml-2 shrink-0 text-surface-300">
+                        {getExportCategoryCount(cat, exportMenuStatus)}
+                      </span>
+                    </a>
+                  {/each}
+                  {#if hasUncategorizedFeeds}
+                    <a
+                      href={buildOpmlExportHref({
+                        status: exportMenuStatus,
+                        uncategorized: true,
+                      })}
+                      class="flex min-h-8 items-center justify-between rounded px-2.5 py-1 text-xs text-surface-100 no-underline hover:bg-white/10"
+                      onclick={() => (exportMenuOpen = false)}
+                    >
+                      <span class="truncate">Unsorted</span>
+                      <span class="ml-2 shrink-0 text-surface-300">
+                        {getExportCategoryCount('Unsorted', exportMenuStatus)}
+                      </span>
+                    </a>
+                  {/if}
+                </div>
+              </div>
+            {/if}
+          </div>
+        {/if}
+      </div>
       <label class="relative block w-full md:w-72">
         <span class="sr-only">Search feeds</span>
         <svg
-          class="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-surface-300"
+          class="glass-input-icon pointer-events-none absolute left-3 top-1/2 z-10 -translate-y-1/2 text-surface-300"
           xmlns="http://www.w3.org/2000/svg"
           width="17"
           height="17"
@@ -1566,95 +2153,17 @@
           placeholder="Search feeds"
         />
       </label>
-    </div>
-  </div>
+    {/snippet}
+  </StreamHeader>
 
-  {#if opmlImportError}
-    <div
-      class="glass-card mb-6 border border-error-500/30 bg-error-500/10 p-4 text-xs text-error-200"
-      role="alert"
-    >
-      <div class="flex items-start justify-between gap-3">
-        <p class="leading-5">{opmlImportError}</p>
-        <button
-          type="button"
-          class="btn preset-tonal min-h-6 min-w-6 shrink-0 px-2.5 py-1 text-xs"
-          onclick={(event) => void dismissOpmlSummary(event.currentTarget)}
-        >
-          Dismiss
-        </button>
-      </div>
-    </div>
-  {:else if opmlImportResult}
-    <div
-      class="glass-card mb-6 border p-4 text-xs {opmlImportResult.errors
-        .length > 0 && opmlImportResult.added + opmlImportResult.updated === 0
-        ? 'border-error-500/30 bg-error-500/10 text-surface-100'
-        : opmlImportResult.errors.length > 0
-          ? 'border-warning-500/30 bg-warning-500/10 text-surface-100'
-          : 'border-white/10 text-surface-100'}"
-      role={opmlImportResult.errors.length > 0 ? 'alert' : 'status'}
-    >
-      <div class="flex flex-wrap items-center justify-between gap-2">
-        <p class="font-semibold text-surface-50">
-          {#if opmlImportResult.errors.length > 0 && opmlImportResult.added + opmlImportResult.updated > 0}
-            OPML import partially completed
-          {:else if opmlImportResult.errors.length > 0}
-            OPML import could not add subscriptions
-          {:else if opmlImportResult.added + opmlImportResult.updated > 0}
-            OPML import summary
-          {:else}
-            All OPML subscriptions already up to date
-          {/if}
-        </p>
-        <button
-          type="button"
-          class="btn preset-tonal min-h-6 min-w-6 shrink-0 px-2.5 py-1 text-xs"
-          onclick={(event) => void dismissOpmlSummary(event.currentTarget)}
-        >
-          Dismiss
-        </button>
-      </div>
-      <p class="mt-1.5 text-surface-200">
-        <span>{opmlImportResult.added} added</span>
-        <span aria-hidden="true"> · </span>
-        <span>{opmlImportResult.updated} updated</span>
-        <span aria-hidden="true"> · </span>
-        <span>{opmlImportResult.unchanged} unchanged</span>
-        <span aria-hidden="true"> · </span>
-        <span
-          class={opmlImportResult.errors.length > 0
-            ? 'font-semibold text-error-300'
-            : ''}
-        >
-          {opmlImportResult.errors.length} failed
-        </span>
-      </p>
-      {#if opmlImportResult.errors.length > 0}
-        <details
-          bind:this={opmlErrorsDetailsEl}
-          bind:open={opmlErrorsOpen}
-          class="mt-3 rounded border border-white/10 bg-black/20 p-2.5"
-        >
-          <summary
-            class="flex min-h-6 cursor-pointer items-center justify-between gap-2 font-medium text-surface-100"
-          >
-            <span>
-              {opmlImportResult.errors.length} failed {opmlImportResult.errors
-                .length === 1
-                ? 'subscription'
-                : 'subscriptions'} — view error details
-            </span>
-          </summary>
-          <ul class="mt-2 list-disc space-y-1.5 pl-5 text-surface-200">
-            {#each opmlImportResult.errors as err, idx (`${idx}:${err}`)}
-              <li class="break-words leading-5">{err}</li>
-            {/each}
-          </ul>
-        </details>
-      {/if}
-    </div>
-  {/if}
+  <OpmlImportSummary
+    result={opmlImportResult}
+    errorMessage={opmlImportError}
+    bind:errorsOpen={opmlErrorsOpen}
+    bind:detailsEl={opmlErrorsDetailsEl}
+    onDismiss={(trigger) => void dismissOpmlSummary(trigger)}
+    class="glass-card mb-6"
+  />
 
   {#if effectiveFeeds.length > 0}
     <div class="mb-6 flex flex-wrap items-center justify-between gap-3">
@@ -1663,7 +2172,7 @@
         role="group"
         aria-label="Filter feeds by status"
       >
-        {#each [{ key: 'all', label: 'All', count: statusCounts.all }, { key: 'active', label: 'Active', count: statusCounts.active }, { key: 'suspended', label: 'Suspended', count: statusCounts.suspended }, { key: 'paused', label: 'Paused', count: statusCounts.paused }, { key: 'errored', label: 'Errored', count: statusCounts.errored }] as tab (tab.key)}
+        {#each [{ key: 'all', label: 'All', count: statusCounts.all }, { key: 'active', label: 'Active', count: statusCounts.active }, { key: 'dormant', label: 'Dormant', count: statusCounts.dormant }, { key: 'suspended', label: 'Suspended', count: statusCounts.suspended }, { key: 'paused', label: 'Paused', count: statusCounts.paused }, { key: 'errored', label: 'Errored', count: statusCounts.errored }] as tab (tab.key)}
           <button
             type="button"
             class="btn px-3 py-1.5 text-xs {statusFilter === tab.key
@@ -1720,7 +2229,7 @@
       aria-label="Bulk feed actions"
       in:fly={{ y: -8, duration: 180 }}
     >
-      <div class="flex items-center gap-3">
+      <div class="flex flex-wrap items-center gap-3">
         <span class="text-sm font-semibold text-surface-100">
           {selectedIds.length}
           {selectedIds.length === 1 ? 'feed' : 'feeds'} selected
@@ -1733,13 +2242,29 @@
         >
           Clear
         </button>
+        {#if selectedConfigSuspendedCount > 0}
+          <span class="text-xs text-warning-300">
+            {#if selectedConfigSuspendedFeeds.length === 1}
+              1 feed needs settings recovery ·
+              <a
+                class="font-medium underline underline-offset-2 hover:text-warning-200"
+                href="/feeds/{selectedConfigSuspendedFeeds[0].id}?settings=1"
+              >
+                Open settings
+              </a>
+            {:else}
+              {selectedConfigSuspendedCount} feeds need settings recovery before retrying
+            {/if}
+          </span>
+        {/if}
       </div>
       <div class="flex flex-wrap items-center gap-2">
         <button
           type="button"
           class="btn preset-filled-primary-500 px-3 py-1.5 text-xs"
           onclick={(event) => void runBatchAction('retry', event.currentTarget)}
-          disabled={batchPending || selectedActiveCount === 0}
+          disabled={batchPending ||
+            selectedActiveCount + selectedRetryableSuspendedCount === 0}
         >
           Retry
         </button>
@@ -1757,10 +2282,26 @@
           class="btn preset-tonal px-3 py-1.5 text-xs"
           onclick={(event) =>
             void runBatchAction('disable', event.currentTarget)}
-          disabled={batchPending || selectedActiveCount === 0}
+          disabled={batchPending || selectedPausableCount === 0}
         >
           Pause
         </button>
+        <a
+          href={batchPending ? undefined : bulkExportHref}
+          aria-disabled={batchPending ? 'true' : undefined}
+          tabindex={batchPending ? -1 : undefined}
+          class="btn preset-tonal px-3 py-1.5 text-xs no-underline {batchPending
+            ? 'cursor-not-allowed opacity-60'
+            : ''}"
+          onclick={(event) => {
+            if (batchPending) {
+              event.preventDefault();
+              event.stopPropagation();
+            }
+          }}
+        >
+          Export OPML
+        </a>
         <form
           class="flex items-center gap-2"
           onsubmit={(event) => {
@@ -1860,6 +2401,7 @@
             aria-label="Select {feedLabel(feed)}"
           />
           <a
+            id="feed-card-link-{feed.id}"
             href="/feeds/{feed.id}"
             class="flex min-w-0 items-center gap-3 no-underline"
           >
@@ -1951,10 +2493,8 @@
         {:else}
           <div class="flex items-center justify-between gap-2 text-xs">
             <span class="min-w-0 truncate text-surface-300">
-              Category: {normalizeCategory(feed.category) || 'Unsorted'} · Last post:
-              {relativePostTime(
-                feed.last_published_at,
-              )}{#if Number(feed.saved_count || 0) > 0}
+              Category: {normalizeCategory(feed.category) ||
+                'Unsorted'}{#if Number(feed.saved_count || 0) > 0}
                 · {feed.saved_count} saved{/if}
             </span>
             <button
@@ -1966,6 +2506,28 @@
               Edit category
             </button>
           </div>
+          <p
+            class="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-surface-300"
+          >
+            <span>Last post: {formatLastPostLabel(feed)}</span>
+            {#if feed.posts_per_week !== undefined || feed.read_count_30d !== undefined || feed.hidden_rate_30d !== undefined}
+              <span class="text-surface-400">
+                · 30d: {formatWeeklyCadence(feed.posts_per_week)} · {Number(
+                  feed.read_count_30d ?? 0,
+                )} read · {Number(feed.hidden_rate_30d ?? 0)}% hidden
+              </span>
+            {/if}
+            {#if Boolean(feed.enabled) && !isSuspendedFeed(feed) && Number(feed.quiet_backoff_multiplier ?? 1) > 1}
+              <span
+                class="inline-flex items-center rounded-sm bg-surface-200/10 px-1.5 py-0.5 text-[10px] font-medium text-surface-300"
+                title={feed.effective_poll_interval_mins
+                  ? `Quiet-poll backoff: every ${feed.effective_poll_interval_mins}m`
+                  : `Quiet-poll backoff: ${feed.quiet_backoff_multiplier}x interval`}
+              >
+                {feed.quiet_backoff_multiplier}x quiet backoff
+              </span>
+            {/if}
+          </p>
         {/if}
       </div>
 
@@ -2023,8 +2585,16 @@
             aria-label={retryingCrawlFeedId === feed.id
               ? `Retrying crawls for ${feedLabel(feed)}`
               : `Retry crawls for ${feedLabel(feed)}`}
-            disabled={retryingCrawlFeedId !== null}
-            onclick={() => void handleRetryFeedCrawls(feed.id)}
+            aria-disabled={retryingCrawlFeedId !== null}
+            aria-busy={retryingCrawlFeedId === feed.id}
+            onclick={(event) => {
+              if (guardAriaDisabledClick(event, retryingCrawlFeedId !== null)) {
+                return;
+              }
+              void handleRetryFeedCrawls(feed.id, event.currentTarget);
+            }}
+            onkeydown={(event) =>
+              guardAriaDisabledKeydown(event, retryingCrawlFeedId !== null)}
           >
             {retryingCrawlFeedId === feed.id
               ? 'Retrying crawls'

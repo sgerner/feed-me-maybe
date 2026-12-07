@@ -14,6 +14,7 @@ import {
   expect,
   it,
   vi,
+  type Mock,
 } from 'vitest';
 import { ARTICLE_SORT_OPTIONS } from '#lib/constants/article-sort.ts';
 import {
@@ -22,6 +23,7 @@ import {
   formatSavedBookmarkDeleteWarning,
   getFeedSyncAnnouncement,
 } from '#lib/feeds.ts';
+import { hasSyntheticOfflineFallback } from '#lib/offline/state.ts';
 import {
   hasShortcutModifiers,
   isEditableTarget,
@@ -38,14 +40,15 @@ import {
 } from '#lib/utils/toggle-button.ts';
 
 type FeedDetailMocks = {
-  goto: ReturnType<typeof vi.fn>;
-  refreshAll: ReturnType<typeof vi.fn>;
-  fetchWithCsrf: ReturnType<typeof vi.fn>;
-  syncFeed: ReturnType<typeof vi.fn>;
-  cancelFeedSync: ReturnType<typeof vi.fn>;
-  getCachedArticles: ReturnType<typeof vi.fn>;
-  syncOfflineFeedAction: ReturnType<typeof vi.fn>;
-  addToast: ReturnType<typeof vi.fn>;
+  goto: Mock<(...args: any[]) => any>;
+  refreshAll: Mock<(...args: any[]) => any>;
+  fetchWithCsrf: Mock<(...args: any[]) => any>;
+  syncFeed: Mock<(...args: any[]) => any>;
+  cancelFeedSync: Mock<(...args: any[]) => any>;
+  getCachedArticles: Mock<(...args: any[]) => any>;
+  hasSyntheticOfflineFallback: typeof hasSyntheticOfflineFallback;
+  syncOfflineFeedAction: Mock<(...args: any[]) => any>;
+  addToast: Mock<(...args: any[]) => any>;
   pageStore: {
     url: URL;
     data: Record<string, unknown>;
@@ -71,6 +74,7 @@ const repoRoot = process.cwd();
 let tempDir = '';
 let svelteClient: typeof import('svelte');
 let FeedDetailComponent: Parameters<typeof import('svelte').mount>[0];
+let FeedDetailHostComponent: Parameters<typeof import('svelte').mount>[0];
 let resetActiveElement: () => void = () => {};
 
 function createDomEnvironment() {
@@ -317,6 +321,15 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
     const focusTrapModuleUrl = pathToFileURL(
       path.join(repoRoot, 'src/lib/utils/focus-trap.ts'),
     ).href;
+    const sessionAuthModuleUrl = pathToFileURL(
+      path.join(repoRoot, 'src/lib/client/session-auth.ts'),
+    ).href;
+    const redirectModuleUrl = pathToFileURL(
+      path.join(repoRoot, 'src/lib/redirect.ts'),
+    ).href;
+    const articleCardUiModuleUrl = pathToFileURL(
+      path.join(repoRoot, 'src/lib/utils/article-card-ui.ts'),
+    ).href;
 
     svelteClient = (await import(svelteClientUrl)) as typeof import('svelte');
     tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'feed-detail-test-'));
@@ -335,7 +348,9 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
         'export const fetchWithCsrf = (...args) => globalThis.__feedDetailTestMocks.fetchWithCsrf(...args);',
         'export const syncFeed = (...args) => globalThis.__feedDetailTestMocks.syncFeed(...args);',
         'export const cancelFeedSync = (...args) => globalThis.__feedDetailTestMocks.cancelFeedSync(...args);',
+        'export const retryFailedCrawls = (...args) => globalThis.__feedDetailTestMocks.retryFailedCrawls ? globalThis.__feedDetailTestMocks.retryFailedCrawls(...args) : Promise.resolve({ ok: true, retried: 0 });',
         'export const getCachedArticles = (...args) => globalThis.__feedDetailTestMocks.getCachedArticles(...args);',
+        'export const hasSyntheticOfflineFallback = (...args) => globalThis.__feedDetailTestMocks.hasSyntheticOfflineFallback(...args);',
         'export const syncOfflineFeedAction = (...args) => globalThis.__feedDetailTestMocks.syncOfflineFeedAction(...args);',
         'export const addToast = (...args) => globalThis.__feedDetailTestMocks.addToast(...args);',
         'export const buildFeedFirstPageHref = (...args) => globalThis.__feedDetailTestMocks.buildFeedFirstPageHref(...args);',
@@ -427,6 +442,14 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
           `from ${JSON.stringify(stubsUrl)}`,
         )
         .replace(
+          /from\s+['"]#lib\/client\/session-auth\.ts['"]/g,
+          `from ${JSON.stringify(sessionAuthModuleUrl)}`,
+        )
+        .replace(
+          /from\s+['"]#lib\/redirect\.ts['"]/g,
+          `from ${JSON.stringify(redirectModuleUrl)}`,
+        )
+        .replace(
           /from\s+['"]#lib\/feeds\.ts['"]/g,
           `from ${JSON.stringify(stubsUrl)}`,
         )
@@ -445,6 +468,10 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
         .replace(
           /from\s+['"]#lib\/utils\/focus-trap\.ts['"]/g,
           `from ${JSON.stringify(focusTrapModuleUrl)}`,
+        )
+        .replace(
+          /from\s+['"]#lib\/utils\/article-card-ui\.ts['"]/g,
+          `from ${JSON.stringify(articleCardUiModuleUrl)}`,
         )
         .replace(
           /from\s+['"]#lib\/utils\/keyboard-shortcuts\.ts['"]/g,
@@ -515,7 +542,7 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
       'ToggleButton.mjs',
     );
     const stubArticleListUrl = await compileSourceToMjs(
-      `<script lang="ts">let { articles = $bindable([]) } = $props();</script><div data-testid="article-list-stub">{articles.length}</div>`,
+      `<script lang="ts">let { articles = $bindable([]), liveUpdates = false } = $props();</script><div data-testid="article-list-stub" data-live-updates={String(liveUpdates)}>{articles.length}</div><button type="button" data-testid="append-page-stub" onclick={() => { articles = [...articles, { id: 'extra-' + articles.length, title: 'Extra', url: 'https://alpha.example.com/' + articles.length }]; }}>Append</button>`,
       path.join(tempDir, 'ArticleListStub.svelte'),
       'ArticleListStub.mjs',
     );
@@ -535,10 +562,23 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
       },
     );
 
+    const feedDetailHostUrl = await compileSourceToMjs(
+      `<script lang="ts">import FeedDetailPage from './FeedDetailPage.mjs'; let { initialData } = $props(); let currentData = $state(initialData); export function setData(nextData: unknown) { currentData = nextData; }</script><FeedDetailPage data={currentData} />`,
+      path.join(tempDir, 'FeedDetailHost.svelte'),
+      'FeedDetailHost.mjs',
+      {
+        './FeedDetailPage.mjs': feedDetailUrl,
+      },
+    );
+
     const mod = (await import(feedDetailUrl)) as {
       default: Parameters<typeof import('svelte').mount>[0];
     };
     FeedDetailComponent = mod.default;
+    const hostMod = (await import(feedDetailHostUrl)) as {
+      default: Parameters<typeof import('svelte').mount>[0];
+    };
+    FeedDetailHostComponent = hostMod.default;
   });
 
   afterAll(() => {
@@ -564,6 +604,7 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
       syncFeed: vi.fn().mockResolvedValue('completed'),
       cancelFeedSync: vi.fn(),
       getCachedArticles: vi.fn().mockResolvedValue([]),
+      hasSyntheticOfflineFallback,
       syncOfflineFeedAction: vi.fn().mockResolvedValue(undefined),
       addToast: vi.fn(),
       pageStore: {
@@ -642,7 +683,7 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
     svelteClient.flushSync();
   }
 
-  it('disables Refresh feed and PullToRefresh when paused, refreshes UI on failed sync, and preserves filters when resetting page > 1', async () => {
+  it('disables Refresh feed and PullToRefresh when paused, preserves multi-page articles on failed/skipped/canceled syncs, and refreshes or resets page > 1 only on completed sync', async () => {
     // 1. Paused feed disables manual sync button and blocks pull-to-refresh gesture
     const target = mountFeedDetail({
       feed: { enabled: 0 },
@@ -676,16 +717,22 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
 
     expect(mocks.syncFeed).not.toHaveBeenCalled();
 
-    // 2. Enabled feed: failed sync calls refreshAll() and announces failure
+    // 2. Enabled feed with multiple infinite-scroll pages loaded: failed, skipped, and canceled syncs keep loaded articles without calling refreshAll() or goto()
     await svelteClient.unmount(mountedInstance!);
     mountedInstance = null;
     target.innerHTML = '';
 
-    mocks.syncFeed.mockResolvedValueOnce('failed');
     mocks.pageStore.url = new URL(
       'http://localhost/feeds/feed-1?page=3&unread=1&sort=newest&showHidden=1',
     );
     mountFeedDetail({
+      articles: [
+        {
+          id: 'art-1',
+          title: 'Page 1 Item',
+          url: 'https://alpha.example.com/1',
+        },
+      ],
       page: 3,
       totalPages: 4,
       unreadOnly: true,
@@ -694,16 +741,35 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
       feed: { enabled: 1 },
     });
 
+    const appendPageBtn = target.querySelector(
+      '[data-testid="append-page-stub"]',
+    ) as HTMLButtonElement;
+    appendPageBtn.click();
+    await flushUi();
+    const listStub = target.querySelector(
+      '[data-testid="article-list-stub"]',
+    ) as HTMLElement;
+    expect(listStub.textContent).toBe('2');
+
     const enabledRefreshBtn = findButtonByText(target, 'Refresh feed');
     expect(enabledRefreshBtn.getAttribute('aria-disabled')).toBe('false');
-    enabledRefreshBtn.click();
-    await flushUi();
-
-    expect(mocks.syncFeed).toHaveBeenCalledWith('feed-1');
-    expect(mocks.refreshAll).toHaveBeenCalledTimes(1);
-    expect(mocks.goto).not.toHaveBeenCalled();
     const liveStatus = target.querySelector('[role="status"]');
-    expect(liveStatus?.textContent?.trim()).toBe('Feed sync failed.');
+
+    for (const [outcome, expectedAnnouncement] of [
+      ['failed', 'Feed sync failed.'],
+      ['skipped', 'Feed sync skipped because this feed is paused.'],
+      ['canceled', 'Feed sync canceled.'],
+    ] as const) {
+      mocks.syncFeed.mockResolvedValueOnce(outcome);
+      enabledRefreshBtn.click();
+      await flushUi();
+
+      expect(mocks.syncFeed).toHaveBeenLastCalledWith('feed-1');
+      expect(mocks.refreshAll).not.toHaveBeenCalled();
+      expect(mocks.goto).not.toHaveBeenCalled();
+      expect(listStub.textContent).toBe('2');
+      expect(liveStatus?.textContent?.trim()).toBe(expectedAnnouncement);
+    }
 
     // 3. Completed sync on page > 1 navigates to page 1 while keeping ?unread=1, ?sort=newest, and ?showHidden=1
     mocks.syncFeed.mockResolvedValueOnce('completed');
@@ -714,7 +780,28 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
       '/feeds/feed-1?unread=1&sort=newest&showHidden=1',
       { replace: false },
     );
+    expect(mocks.refreshAll).not.toHaveBeenCalled();
     expect(liveStatus?.textContent?.trim()).toBe('Feed sync finished.');
+
+    // 4. Completed sync on page 1 calls refreshAll()
+    await svelteClient.unmount(mountedInstance!);
+    mountedInstance = null;
+    target.innerHTML = '';
+    mocks.goto.mockClear();
+    mocks.refreshAll.mockClear();
+    mocks.pageStore.url = new URL('http://localhost/feeds/feed-1');
+    mountFeedDetail({
+      page: 1,
+      totalPages: 2,
+      feed: { enabled: 1 },
+    });
+
+    mocks.syncFeed.mockResolvedValueOnce('completed');
+    findButtonByText(target, 'Refresh feed').click();
+    await flushUi();
+
+    expect(mocks.refreshAll).toHaveBeenCalledTimes(1);
+    expect(mocks.goto).not.toHaveBeenCalled();
   });
 
   it('opens accessible alertdialogs for Delete Feed and Clear Items, warns on saved bookmarks, formats clear counts, and isolates refreshAll errors', async () => {
@@ -1550,5 +1637,1294 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
     expect(target.textContent).not.toContain('Password unreadable');
     expect(target.textContent).not.toContain('Cookie unreadable');
     expect(target.textContent).not.toContain('Credentials unreadable');
+  });
+
+  it('hydrates enabled feeds without a Disabled flash, opens ?settings=1, preserves dirty fields across refresh/reload/Save Rules, and forwards draft preview credentials', async () => {
+    mocks.pageStore.url = new URL('http://localhost/feeds/feed-1?settings=1');
+
+    const target = document.getElementById('app') as HTMLElement;
+    const propsState = svelteClient.flushSync(() => {
+      // Mount with reactive state wrapper so we can simulate refreshAll() updating pageData
+      return {
+        articles: [
+          {
+            id: 'art-sample-1',
+            url: 'https://alpha.example.com/posts/1',
+            title: 'Sample Story One',
+          },
+        ],
+        previewArticles: [
+          {
+            id: 'art-sample-1',
+            url: 'https://alpha.example.com/posts/1',
+            title: 'Sample Story One',
+          },
+        ],
+        feedId: 'feed-1',
+        page: 1,
+        totalPages: 1,
+        unreadOnly: false,
+        sort: 'ranked',
+        showHiddenContent: false,
+        proxyAvailable: true,
+        feedCategories: ['Engineering', 'Security'],
+        userId: 'reader',
+        feed: {
+          id: 'feed-1',
+          url: 'https://alpha.example.com/rss.xml',
+          title: 'Alpha Feed',
+          category: 'Engineering',
+          enabled: 1,
+          error_count: 0,
+          fetch_full_text: 0,
+          css_selector: '',
+          remove_selector: '',
+          auth_username: '',
+          user_agent: '',
+        },
+      };
+    });
+
+    mountedInstance = svelteClient.mount(FeedDetailComponent, {
+      target,
+      props: { data: propsState },
+    });
+    // Check immediately before async ticks: no Disabled flash and Settings panel already open via ?settings=1
+    expect(target.textContent).not.toContain('Disabled');
+    expect(target.querySelector('#feed-settings-auth-password')).not.toBeNull();
+    await flushUi();
+
+    const textInputs = Array.from(
+      target.querySelectorAll('input[type="text"]'),
+    ) as HTMLInputElement[];
+    const titleInput = textInputs[0];
+    const urlInput = target.querySelector(
+      'input[inputmode="url"]',
+    ) as HTMLInputElement;
+    const cssInput = target.querySelector(
+      'input[aria-describedby*="feed-css-selector-help"]',
+    ) as HTMLInputElement;
+    const removeInput = target.querySelector(
+      'input[aria-describedby*="feed-remove-selector-help"]',
+    ) as HTMLInputElement;
+    const pwInput = target.querySelector(
+      '#feed-settings-auth-password',
+    ) as HTMLInputElement;
+    const cookieInput = target.querySelector(
+      '#feed-settings-cookie-header',
+    ) as HTMLInputElement;
+    const usernameInput = target.querySelector(
+      'input[placeholder="Optional username"]',
+    ) as HTMLInputElement;
+    const uaInput = target.querySelector(
+      'input[placeholder="Use default Feed Me Maybe User-Agent"]',
+    ) as HTMLInputElement;
+
+    titleInput.value = 'Draft Custom Title';
+    titleInput.dispatchEvent(new Event('input', { bubbles: true }));
+    urlInput.value = 'https://draft-origin.example.com/rss.xml';
+    urlInput.dispatchEvent(new Event('input', { bubbles: true }));
+    usernameInput.value = 'draft-member';
+    usernameInput.dispatchEvent(new Event('input', { bubbles: true }));
+    pwInput.value = 'draft-password-123';
+    pwInput.dispatchEvent(new Event('input', { bubbles: true }));
+    cookieInput.value = 'sid=draft-cookie-456';
+    cookieInput.dispatchEvent(new Event('input', { bubbles: true }));
+    uaInput.value = 'DraftReader/3.0';
+    uaInput.dispatchEvent(new Event('input', { bubbles: true }));
+    cssInput.value = 'article .entry-body';
+    cssInput.dispatchEvent(new Event('input', { bubbles: true }));
+    removeInput.value = '.promo-box';
+    removeInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+
+    expect(target.querySelectorAll('[data-dirty-badge]').length).toBe(8);
+
+    // 1. Reload Unread Articles rebases ONLY fetchFullText/cssSelector/removeSelector and preserves dirty Title, URL, and Auth inputs
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        feed: {
+          id: 'feed-1',
+          url: 'https://alpha.example.com/rss.xml',
+          title: 'Alpha Feed',
+          category: 'Engineering',
+          enabled: 1,
+          error_count: 0,
+          fetch_full_text: 0,
+          css_selector: 'article .entry-body',
+          remove_selector: '.promo-box',
+          auth_username: '',
+          user_agent: '',
+        },
+        queuedCrawls: 2,
+      }),
+    });
+
+    findButtonByText(target, 'Reload Unread Articles').click();
+    await flushUi();
+
+    expect(titleInput.value).toBe('Draft Custom Title');
+    expect(urlInput.value).toBe('https://draft-origin.example.com/rss.xml');
+    expect(usernameInput.value).toBe('draft-member');
+    expect(pwInput.value).toBe('draft-password-123');
+    expect(cookieInput.value).toBe('sid=draft-cookie-456');
+    expect(uaInput.value).toBe('DraftReader/3.0');
+    // Selector fields were rebased to saved baseline, leaving 6 non-selector dirty badges
+    expect(target.querySelectorAll('[data-dirty-badge]').length).toBe(6);
+
+    // 2. Preview Selectors forwards unsaved draft feed_url, auth_username, auth_password, cookie_header, and user_agent
+    cssInput.value = 'article .updated-selector';
+    cssInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        article: {
+          id: 'art-sample-1',
+          title: 'Sample Story One',
+          url: 'https://alpha.example.com/posts/1',
+        },
+        title: 'Sample Story One',
+        content: '<p>Preview extracted with draft credentials.</p>',
+        plainTextLength: 42,
+        selectorMatches: 1,
+        removedMatches: 1,
+        matchCounts: { selector: 1, removed: 1 },
+        mode: 'selector',
+        usedFallback: false,
+        finalUrl: 'https://alpha.example.com/posts/1',
+      }),
+    });
+
+    findButtonByText(target, 'Preview Selectors').click();
+    await flushUi();
+
+    const previewCall = mocks.fetchWithCsrf.mock.calls.at(-1);
+    expect(previewCall?.[0]).toBe('/api/feeds/feed-1/preview-selector');
+    const previewBody = JSON.parse(
+      (previewCall?.[1] as { body: string }).body,
+    ) as Record<string, unknown>;
+    expect(previewBody).toEqual({
+      article_id: 'art-sample-1',
+      css_selector: 'article .updated-selector',
+      remove_selector: '.promo-box',
+      use_proxy: false,
+      feed_url: 'https://draft-origin.example.com/rss.xml',
+      auth_username: 'draft-member',
+      auth_password: 'draft-password-123',
+      cookie_header: 'sid=draft-cookie-456',
+      user_agent: 'DraftReader/3.0',
+    });
+
+    // 3. Clicking Save Rules inside drawer PATCHes ONLY { css_selector, remove_selector } and preserves all dirty non-selector inputs
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        feed: {
+          id: 'feed-1',
+          url: 'https://alpha.example.com/rss.xml',
+          title: 'Alpha Feed',
+          category: 'Engineering',
+          enabled: 1,
+          error_count: 0,
+          fetch_full_text: 0,
+          css_selector: 'article .updated-selector',
+          remove_selector: '.promo-box',
+          auth_username: '',
+          user_agent: '',
+        },
+        queuedCrawls: 1,
+      }),
+    });
+
+    const drawer = target.querySelector('[role="dialog"]') as HTMLElement;
+    expect(drawer).not.toBeNull();
+    findButtonByText(drawer, 'Save Rules').click();
+    await flushUi();
+
+    const saveRulesCall = mocks.fetchWithCsrf.mock.calls.at(-1);
+    expect(saveRulesCall?.[0]).toBe('/api/feeds/feed-1');
+    expect(JSON.parse((saveRulesCall?.[1] as { body: string }).body)).toEqual({
+      css_selector: 'article .updated-selector',
+      remove_selector: '.promo-box',
+    });
+    expect(target.querySelector('[role="dialog"]')).toBeNull();
+    expect(titleInput.value).toBe('Draft Custom Title');
+    expect(urlInput.value).toBe('https://draft-origin.example.com/rss.xml');
+    expect(pwInput.value).toBe('draft-password-123');
+    expect(cookieInput.value).toBe('sid=draft-cookie-456');
+  });
+
+  it('guards Preview Selectors when zero stored articles exist, preserves preview samples when unread filter empties stream, and renders guided suspension banners', async () => {
+    // 1. Zero stored articles disables Preview Selectors with inline guidance
+    mocks.pageStore.url = new URL('http://localhost/feeds/feed-1?settings=1');
+    const target = mountFeedDetail({
+      articles: [],
+      previewArticles: [],
+      feed: { enabled: 1 },
+    });
+
+    const previewBtn = findButtonByText(target, 'Preview Selectors');
+    expect(previewBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(target.textContent).toContain('No stored articles available yet.');
+    previewBtn.click();
+    await flushUi();
+    expect(target.querySelector('[role="dialog"]')).toBeNull();
+    expect(mocks.fetchWithCsrf).not.toHaveBeenCalled();
+
+    // 2. Unread filter emptying articles still keeps Preview Selectors enabled via previewArticles; gone_410 & duplicate_redirect render guided recovery
+    await svelteClient.unmount(mountedInstance!);
+    mountedInstance = null;
+    target.innerHTML = '';
+
+    mountFeedDetail({
+      articles: [],
+      unreadOnly: true,
+      previewArticles: [
+        {
+          id: 'stored-read-art',
+          title: 'Archived Read Story',
+          url: 'https://retired.example/p1',
+        },
+      ],
+      redirectTargetUrl: 'https://replacement.example/feed.xml',
+      feed: {
+        id: 'feed-1',
+        title: 'Retired Feed',
+        url: 'https://retired.example/rss.xml',
+        enabled: 1,
+        error_count: 1,
+        poll_suspended_reason: 'gone_410',
+        last_http_status: 410,
+      },
+    });
+
+    const enabledPreviewBtn = findButtonByText(target, 'Preview Selectors');
+    expect(enabledPreviewBtn.getAttribute('aria-disabled')).toBe('false');
+    expect(target.textContent).toContain('Archived Read Story');
+
+    const goneBanner = target.querySelector(
+      'section[aria-labelledby="feed-suspension-banner-heading"]',
+    );
+    expect(goneBanner).not.toBeNull();
+    expect(goneBanner?.textContent).toContain(
+      'Publisher retired this feed URL (HTTP 410 Gone)',
+    );
+    const refreshBtn = findButtonByText(target, 'Refresh feed');
+    expect(refreshBtn.className).toContain('opacity-70');
+
+    findButtonByText(goneBanner as HTMLElement, 'Use redirected URL').click();
+    await flushUi();
+    const urlInput = target.querySelector(
+      'input[inputmode="url"]',
+    ) as HTMLInputElement;
+    expect(urlInput.value).toBe('https://replacement.example/feed.xml');
+    expect(document.activeElement).toBe(urlInput);
+
+    // 3. duplicate_redirect surfaces direct link to colliding subscription
+    await svelteClient.unmount(mountedInstance!);
+    mountedInstance = null;
+    target.innerHTML = '';
+
+    mountFeedDetail({
+      collidingFeed: {
+        id: 'feed-canonical',
+        title: 'Canonical Subscription',
+        url: 'https://canonical.example/feed.xml',
+      },
+      feed: {
+        id: 'feed-1',
+        title: 'Duplicate Feed',
+        url: 'https://legacy.example/rss.xml',
+        enabled: 1,
+        error_count: 1,
+        poll_suspended_reason: 'duplicate_redirect',
+        last_error:
+          'Permanent redirect target https://canonical.example/feed.xml is already subscribed.',
+      },
+    });
+
+    const dupBanner = target.querySelector(
+      'section[aria-labelledby="feed-redirect-banner-heading"]',
+    ) as HTMLElement;
+    expect(dupBanner).not.toBeNull();
+    const dupLinks = Array.from(
+      dupBanner.querySelectorAll('a[href="/feeds/feed-canonical"]'),
+    );
+    expect(dupLinks.length).toBeGreaterThanOrEqual(1);
+    expect(dupBanner.textContent).toContain('Canonical Subscription');
+  });
+
+  it('loads cached paused-feed archive offline, passes showHidden when showHiddenContent is true, and triggers mobile Quick jump', async () => {
+    vi.stubGlobal('navigator', { userAgent: 'node', onLine: false });
+    const openQuickJump = vi.fn();
+    mocks.pageStore.url = new URL(
+      'http://localhost/feeds/feed-paused?unread=0&showHidden=1',
+    );
+    mocks.getCachedArticles.mockResolvedValueOnce([
+      {
+        id: 'paused-unread-1',
+        feed_id: 'feed-paused',
+        feed_enabled: 0,
+        title: 'Paused Unread Story',
+        url: 'https://paused.example/1',
+        read: false,
+        saved: false,
+      },
+      {
+        id: 'paused-saved-1',
+        feed_id: 'feed-paused',
+        feed_enabled: 0,
+        title: 'Paused Saved Story',
+        url: 'https://paused.example/2',
+        read: true,
+        saved: true,
+      },
+      {
+        id: 'paused-hidden-1',
+        feed_id: 'feed-paused',
+        feed_enabled: 0,
+        title: 'Paused Hidden Story',
+        url: 'https://paused.example/3',
+        read: false,
+        saved: false,
+        hidden: true,
+      },
+    ]);
+
+    const target = document.getElementById('app') as HTMLElement;
+    mountedInstance = svelteClient.mount(FeedDetailComponent, {
+      target,
+      props: {
+        data: {
+          articles: [],
+          feed: {
+            id: 'feed-paused',
+            error_count: 0,
+            enabled: true,
+            saved_count: 0,
+          },
+          feedId: 'feed-paused',
+          page: 1,
+          totalPages: 1,
+          unreadOnly: false,
+          sort: 'newest',
+          showHiddenContent: true,
+          proxyAvailable: false,
+          snapshotAt: 0,
+        },
+      },
+      context: new Map<unknown, unknown>([
+        ['openQuickJump', openQuickJump],
+        [
+          SHELL_FEED_STATE_CONTEXT_KEY,
+          {
+            getFeeds: () => [
+              {
+                id: 'feed-paused',
+                url: 'https://paused.example/rss.xml',
+                title: 'Paused Archive Feed',
+                category: 'Archive',
+                enabled: 0,
+                unread_count: 1,
+                saved_count: 1,
+                visible_count: 2,
+              },
+            ],
+            getFeedCategories: () => ['Archive'],
+            getSavedSearches: () => [],
+            getUserId: () => 'offline-user',
+            getTotalFeeds: () => 1,
+            getPausedFeeds: () => 1,
+          },
+        ],
+      ]),
+    });
+    svelteClient.flushSync();
+    await flushUi();
+
+    expect(mocks.getCachedArticles).toHaveBeenCalledWith('offline-user', {
+      visibleOnly: true,
+      feedId: 'feed-paused',
+      unreadOnly: false,
+      sort: 'newest',
+      showHidden: true,
+      limit: 150,
+    });
+    expect(target.querySelector('h1')?.textContent?.trim()).toBe(
+      'Paused Archive Feed',
+    );
+    expect(target.textContent).toContain('Disabled');
+    expect(
+      target.querySelector('[data-testid="article-list-stub"]')?.textContent,
+    ).toBe('3');
+
+    const jumpButtons = target.querySelectorAll<HTMLButtonElement>(
+      '[data-quick-jump-trigger]',
+    );
+    expect(jumpButtons).toHaveLength(1);
+    jumpButtons[0]!.click();
+    expect(openQuickJump).toHaveBeenCalledTimes(1);
+  });
+
+  it('preserves dirty Settings and Live Selector Preview edits across background pageData.feed refreshes while pausing ArticleList liveUpdates when the preview drawer is open', async () => {
+    const target = document.getElementById('app') as HTMLElement;
+    const baseData = {
+      articles: [
+        {
+          id: 'sample-1',
+          url: 'https://alpha.example.com/post-1',
+          title: 'Sample Story 1',
+        },
+      ],
+      feedId: 'feed-1',
+      page: 1,
+      totalPages: 1,
+      unreadOnly: false,
+      sort: 'ranked',
+      showHiddenContent: false,
+      proxyAvailable: true,
+      feedCategories: ['Engineering', 'Security'],
+      userId: 'reader',
+      feed: {
+        id: 'feed-1',
+        url: 'https://alpha.example.com/rss.xml',
+        title: 'Alpha Feed',
+        category: 'Engineering',
+        open_mode: null,
+        poll_interval_mins: 15,
+        enabled: 1,
+        use_proxy: 0,
+        fetch_full_text: 0,
+        css_selector: 'article.initial',
+        remove_selector: '.initial-ad',
+        auth_username: 'initial-user',
+        has_auth_password: true,
+        has_cookie_header: true,
+        user_agent: 'InitialAgent/1.0',
+        error_count: 0,
+        saved_count: 1,
+      },
+    };
+
+    const hostExports = svelteClient.mount(FeedDetailHostComponent, {
+      target,
+      props: { initialData: baseData },
+    }) as { setData: (nextData: unknown) => void };
+    mountedInstance = hostExports;
+    await flushUi();
+
+    const listStub = () =>
+      target.querySelector('[data-testid="article-list-stub"]') as HTMLElement;
+    expect(listStub().getAttribute('data-live-updates')).toBe('true');
+
+    // Open Settings and make unsaved edits across all Settings inputs + secret clear toggles
+    const settingsBtn = target.querySelector(
+      'button[aria-label="Settings"]',
+    ) as HTMLButtonElement;
+    settingsBtn.click();
+    await flushUi();
+
+    const textInputs = Array.from(
+      target.querySelectorAll('input[type="text"]'),
+    ) as HTMLInputElement[];
+    const [
+      titleInput,
+      urlInput,
+      categoryInput,
+      cssSelectorInput,
+      authUsernameInput,
+      userAgentInput,
+      removeSelectorInput,
+    ] = textInputs;
+    const selects = Array.from(
+      target.querySelectorAll('select'),
+    ) as HTMLSelectElement[];
+    const openModeSelect = selects[0];
+    const pollInput = target.querySelector(
+      'input[type="number"]',
+    ) as HTMLInputElement;
+    const checkboxes = Array.from(
+      target.querySelectorAll('input[type="checkbox"]'),
+    ) as HTMLInputElement[];
+    const [enabledCheckbox, useProxyCheckbox, fullTextCheckbox] = checkboxes;
+    const pwInput = target.querySelector(
+      '#feed-settings-auth-password',
+    ) as HTMLInputElement;
+
+    const setInputValue = (el: HTMLInputElement, val: string) => {
+      el.value = val;
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    };
+    const setSelectValue = (el: HTMLSelectElement, val: string) => {
+      for (const opt of Array.from(el.querySelectorAll('option'))) {
+        const match = opt.getAttribute('value') === val;
+        (opt as HTMLOptionElement).selected = match;
+        if (match) {
+          opt.setAttribute('selected', '');
+        } else {
+          opt.removeAttribute('selected');
+        }
+      }
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    };
+    const setCheckbox = (el: HTMLInputElement, checked: boolean) => {
+      el.checked = checked;
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    };
+
+    setInputValue(titleInput, 'Unsaved Title Draft');
+    setInputValue(urlInput, 'https://alpha.example.com/draft.xml');
+    // Leave category clean so we verify clean fields STILL sync from background refresh!
+    setSelectValue(openModeSelect, 'tab');
+    setInputValue(pollInput, '45');
+    setCheckbox(enabledCheckbox, false);
+    setCheckbox(useProxyCheckbox, true);
+    setCheckbox(fullTextCheckbox, true);
+    setInputValue(cssSelectorInput, 'main .draft-body');
+    setInputValue(authUsernameInput, 'draft-user');
+    setInputValue(pwInput, 'super-secret-draft');
+    findButtonByText(target, 'Clear cookie').click();
+    setInputValue(userAgentInput, 'DraftAgent/2.0');
+    setInputValue(removeSelectorInput, '.draft-banner');
+    await flushUi();
+
+    titleInput.focus();
+    expect(document.activeElement).toBe(titleInput);
+
+    // Simulate background pageData.feed refresh arriving with updated server metadata
+    hostExports.setData({
+      ...baseData,
+      feed: {
+        ...baseData.feed,
+        title: 'Server Refreshed Title',
+        url: 'https://alpha.example.com/server.xml',
+        category: 'Security', // Clean field -> updates to Security
+        open_mode: 'reader',
+        poll_interval_mins: 60,
+        enabled: 1,
+        use_proxy: 0,
+        fetch_full_text: 0,
+        css_selector: 'article.server-overwrite',
+        remove_selector: '.server-ad',
+        auth_username: 'server-user',
+        user_agent: 'ServerAgent/9.0',
+      },
+    });
+    await flushUi();
+
+    // Every dirty field kept its unsaved draft value & focus stayed on titleInput!
+    expect(document.activeElement).toBe(titleInput);
+    expect(titleInput.value).toBe('Unsaved Title Draft');
+    expect(urlInput.value).toBe('https://alpha.example.com/draft.xml');
+    expect(categoryInput.value).toBe('Security'); // Clean field synced!
+    expect(openModeSelect.value).toBe('tab');
+    expect(pollInput.value).toBe('45');
+    expect(enabledCheckbox.checked).toBe(false);
+    expect(useProxyCheckbox.checked).toBe(true);
+    expect(fullTextCheckbox.checked).toBe(true);
+    expect(cssSelectorInput.value).toBe('main .draft-body');
+    expect(authUsernameInput.value).toBe('draft-user');
+    expect(pwInput.value).toBe('super-secret-draft');
+    expect(target.textContent).toContain('Will clear on save');
+    expect(userAgentInput.value).toBe('DraftAgent/2.0');
+    expect(removeSelectorInput.value).toBe('.draft-banner');
+
+    // Open Live Selector Preview -> ArticleList liveUpdates pauses immediately
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        mode: 'selector',
+        usedFallback: false,
+        selectorMatches: 1,
+        removedMatches: 1,
+        plainTextLength: 120,
+        title: 'Sample Story 1',
+        finalUrl: 'https://alpha.example.com/post-1',
+        content: '<p>Preview body</p>',
+        article: {
+          id: 'sample-1',
+          title: 'Sample Story 1',
+          url: 'https://alpha.example.com/post-1',
+        },
+      }),
+    });
+
+    findButtonByText(target, 'Preview Selectors').click();
+    await flushUi();
+
+    const dialog = target.querySelector('[role="dialog"]') as HTMLElement;
+    expect(dialog).not.toBeNull();
+    expect(listStub().getAttribute('data-live-updates')).toBe('false');
+
+    const previewInputs = Array.from(
+      dialog.querySelectorAll('input[type="text"]'),
+    ) as HTMLInputElement[];
+    expect(previewInputs).toHaveLength(2);
+    setInputValue(previewInputs[0], 'article .preview-live-edit');
+    setInputValue(previewInputs[1], '.preview-promo');
+    previewInputs[0].focus();
+    await flushUi();
+
+    // Another background pageData.feed refresh while Live Selector Preview is open
+    hostExports.setData({
+      ...baseData,
+      feed: {
+        ...baseData.feed,
+        css_selector: 'article.another-server-update',
+        remove_selector: '.another-server-remove',
+      },
+    });
+    await flushUi();
+
+    expect(previewInputs[0].value).toBe('article .preview-live-edit');
+    expect(previewInputs[1].value).toBe('.preview-promo');
+    expect(document.activeElement).toBe(previewInputs[0]);
+
+    // Closing Preview drawer re-enables ArticleList liveUpdates
+    const closePreviewBtn = dialog.querySelector(
+      'button[aria-label="Close selector preview"]',
+    ) as HTMLButtonElement;
+    closePreviewBtn.click();
+    await flushUi();
+    expect(target.querySelector('[role="dialog"]')).toBeNull();
+    expect(listStub().getAttribute('data-live-updates')).toBe('true');
+  });
+
+  it('sets explicit ?sort=ranked and ?unread=0 overrides when Newest and Unread are global defaults and saves toolbar defaults in one action', async () => {
+    mocks.pageStore.url = new URL('http://localhost/feeds/feed-1');
+    mocks.pageStore.data = {
+      feedCategories: ['Engineering', 'Security'],
+      userId: 'reader',
+      globalSettings: {
+        articleOpenMode: 'app',
+        hideOnOpen: true,
+        defaultArticleSort: 'newest',
+        defaultFeedFilter: 'unread',
+      },
+    };
+
+    const target = mountFeedDetail({
+      sort: 'newest',
+      unreadOnly: true,
+    });
+    await flushUi();
+
+    // When active sort/filter match saved defaults, Save as default is hidden
+    expect(target.querySelector('[data-save-stream-default]')).toBeNull();
+
+    // Clicking Ranked when Newest is global default sets ?sort=ranked without mutating settings
+    findButtonByText(target, 'Ranked').click();
+    await flushUi();
+    expect(mocks.goto).toHaveBeenLastCalledWith('/feeds/feed-1?sort=ranked', {
+      replace: true,
+      reset: false,
+    });
+    expect(mocks.fetchWithCsrf).not.toHaveBeenCalled();
+
+    // Clicking All when Unread is global default sets ?unread=0
+    findButtonByText(target, 'All').click();
+    await flushUi();
+    expect(mocks.goto).toHaveBeenLastCalledWith('/feeds/feed-1?unread=0', {
+      replace: true,
+      reset: false,
+    });
+
+    await svelteClient.unmount(mountedInstance!);
+    mountedInstance = null;
+
+    // Mounting with non-default active state (Oldest + All) surfaces Save as default button
+    mocks.pageStore.url = new URL(
+      'http://localhost/feeds/feed-1?unread=0&sort=oldest',
+    );
+    const nonDefaultTarget = mountFeedDetail({
+      sort: 'oldest',
+      unreadOnly: false,
+    });
+    await flushUi();
+
+    const saveDefaultBtn = nonDefaultTarget.querySelector(
+      '[data-save-stream-default]',
+    ) as HTMLButtonElement | null;
+    expect(saveDefaultBtn).not.toBeNull();
+    expect(saveDefaultBtn?.textContent).toContain('Save as default');
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        success: true,
+        defaultArticleSort: 'oldest',
+        defaultFeedFilter: 'all',
+      }),
+    });
+    saveDefaultBtn!.click();
+    await flushUi();
+
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledWith(
+      '/api/settings',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({
+          key: 'stream_defaults',
+          value: JSON.stringify({ sort: 'oldest', feedFilter: 'all' }),
+        }),
+      }),
+    );
+    expect(mocks.refreshAll).toHaveBeenCalled();
+    expect(mocks.addToast).toHaveBeenCalledWith('Saved as default', 'success');
+  });
+  it('preserves focus and constant labels on Clear password and Clear cookie ToggleButtons across toggles and secret input', async () => {
+    const target = mountFeedDetail({
+      feed: {
+        id: 'feed-1',
+        url: 'https://private.example.com/rss.xml',
+        title: 'Subscriber Feed',
+        category: 'Security',
+        enabled: 1,
+        error_count: 0,
+        has_auth_password: true,
+        has_cookie_header: true,
+      },
+    });
+
+    const settingsBtn = target.querySelector(
+      'button[aria-label="Settings"]',
+    ) as HTMLButtonElement;
+    settingsBtn.click();
+    await flushUi();
+
+    const clearPasswordBtn = findButtonByText(target, 'Clear password');
+    const clearCookieBtn = findButtonByText(target, 'Clear cookie');
+    const pwInput = target.querySelector(
+      '#feed-settings-auth-password',
+    ) as HTMLInputElement;
+    const cookieInput = target.querySelector(
+      '#feed-settings-cookie-header',
+    ) as HTMLInputElement;
+
+    expect(clearPasswordBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(clearPasswordBtn.getAttribute('aria-label')).toBe('Clear password');
+    expect(clearCookieBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(clearCookieBtn.getAttribute('aria-label')).toBe('Clear cookie');
+
+    // Toggle Clear password on and off -> same DOM button stays mounted and retains focus
+    clearPasswordBtn.focus();
+    expect(document.activeElement).toBe(clearPasswordBtn);
+    clearPasswordBtn.click();
+    await flushUi();
+
+    expect(clearPasswordBtn.isConnected).toBe(true);
+    expect(document.activeElement).toBe(clearPasswordBtn);
+    expect(clearPasswordBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(clearPasswordBtn.getAttribute('aria-label')).toBe('Clear password');
+    expect(clearPasswordBtn.textContent?.trim()).toBe('Clear password');
+    expect(target.textContent).toContain('Will clear on save');
+    expect(target.textContent).not.toContain('Keep saved');
+
+    clearPasswordBtn.click();
+    await flushUi();
+    expect(document.activeElement).toBe(clearPasswordBtn);
+    expect(clearPasswordBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(clearPasswordBtn.textContent?.trim()).toBe('Clear password');
+
+    // Toggle Clear password on, then type a new secret -> resets aria-pressed to false while keeping constant label
+    clearPasswordBtn.click();
+    await flushUi();
+    expect(clearPasswordBtn.getAttribute('aria-pressed')).toBe('true');
+    pwInput.value = 'fresh-secret';
+    pwInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+    expect(clearPasswordBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(clearPasswordBtn.textContent?.trim()).toBe('Clear password');
+
+    // Toggle Clear cookie on -> same DOM button stays mounted and retains focus; typing resets aria-pressed
+    clearCookieBtn.focus();
+    clearCookieBtn.click();
+    await flushUi();
+    expect(clearCookieBtn.isConnected).toBe(true);
+    expect(document.activeElement).toBe(clearCookieBtn);
+    expect(clearCookieBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(clearCookieBtn.getAttribute('aria-label')).toBe('Clear cookie');
+    expect(clearCookieBtn.textContent?.trim()).toBe('Clear cookie');
+
+    cookieInput.value = 'session=rotated';
+    cookieInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+    expect(clearCookieBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(clearCookieBtn.textContent?.trim()).toBe('Clear cookie');
+  });
+
+  it('keeps Sanitized HTML ToggleButton mounted across preview failures, surfaces modal validation alerts without duplicates, and hands off focus on candidate discovery', async () => {
+    const samplePreview = {
+      article: {
+        id: 'art-1',
+        title: 'Sample Article',
+        url: 'https://alpha.example.com/1',
+      },
+      title: 'Sample Article',
+      content:
+        '<p>Extracted body with <a id="preview-inline-link" href="https://alpha.example.com/ref">inline reference</a>.</p>',
+      plainTextLength: 42,
+      selectorMatches: 1,
+      removedMatches: 0,
+      matchCounts: { selector: 1, removed: 0 },
+      mode: 'selector' as const,
+      usedFallback: false,
+      finalUrl: 'https://alpha.example.com/1',
+    };
+
+    const target = mountFeedDetail({
+      articles: [
+        {
+          id: 'art-1',
+          url: 'https://alpha.example.com/1',
+          title: 'Sample Article',
+        },
+      ],
+      feed: {
+        id: 'feed-1',
+        url: 'https://alpha.example.com/rss.xml',
+        title: 'Alpha Feed',
+        category: 'Engineering',
+        enabled: 1,
+        error_count: 0,
+      },
+    });
+
+    findButtonByText(target, 'Settings').click();
+    await flushUi();
+
+    // 1. Open Live Selector Preview -> Sanitized HTML ToggleButton is mounted before/after preview loads
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => samplePreview,
+    });
+
+    const previewTriggerBtn = findButtonByText(target, 'Preview Selectors');
+    previewTriggerBtn.focus();
+    previewTriggerBtn.click();
+    await flushUi();
+
+    const drawer = document.querySelector('[role="dialog"]') as HTMLElement;
+    expect(drawer).not.toBeNull();
+
+    const modeToggleBtn = findButtonByText(drawer, 'Sanitized HTML');
+    expect(modeToggleBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(modeToggleBtn.getAttribute('aria-disabled')).toBe('false');
+    expect(modeToggleBtn.getAttribute('aria-label')).toBe('Sanitized HTML');
+
+    // Toggle to Sanitized HTML mode -> label stays constant, aria-pressed becomes true
+    modeToggleBtn.focus();
+    modeToggleBtn.click();
+    await flushUi();
+    expect(document.activeElement).toBe(modeToggleBtn);
+    expect(modeToggleBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(modeToggleBtn.textContent?.trim()).toBe('Sanitized HTML');
+    expect(drawer.querySelector('pre')?.textContent).toContain(
+      'Extracted body',
+    );
+
+    // Failed preview refresh sets previewResult = null -> Sanitized HTML button stays mounted with aria-disabled="true" and retains focus
+    let rejectPreview!: (value: unknown) => void;
+    mocks.fetchWithCsrf.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          rejectPreview = resolve;
+        }),
+    );
+    findButtonByText(drawer, 'Test Preview').click();
+    await flushUi();
+    modeToggleBtn.focus();
+    expect(modeToggleBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(document.activeElement).toBe(modeToggleBtn);
+
+    rejectPreview({
+      ok: false,
+      status: 502,
+      json: async () => ({ error: 'Upstream publisher timed out.' }),
+    });
+    await flushUi();
+
+    expect(modeToggleBtn.isConnected).toBe(true);
+    expect(modeToggleBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(document.activeElement).toBe(modeToggleBtn);
+    expect(document.activeElement).not.toBe(document.body);
+
+    // Recover preview, focus an inline link inside rendered preview content, and fail refresh -> createFocusGuard retains focus inside drawer
+    modeToggleBtn.click(); // guarded while aria-disabled="true"
+    expect(modeToggleBtn.getAttribute('aria-pressed')).toBe('true');
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => samplePreview,
+    });
+    findButtonByText(drawer, 'Test Preview').click();
+    await flushUi();
+    expect(modeToggleBtn.getAttribute('aria-disabled')).toBe('false');
+
+    modeToggleBtn.click(); // switch back to rendered view
+    await flushUi();
+    const inlineLink = drawer.querySelector(
+      '#preview-inline-link',
+    ) as HTMLAnchorElement;
+    expect(inlineLink).not.toBeNull();
+
+    let resolveFailingRefresh!: (value: unknown) => void;
+    mocks.fetchWithCsrf.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveFailingRefresh = resolve;
+        }),
+    );
+    const articleSelect = drawer.querySelector('select') as HTMLSelectElement;
+    inlineLink.focus();
+    expect(document.activeElement).toBe(inlineLink);
+    articleSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    await flushUi();
+
+    resolveFailingRefresh({
+      ok: false,
+      status: 500,
+      json: async () => ({ error: 'Preview failed' }),
+    });
+    await flushUi();
+
+    expect(inlineLink.isConnected).toBe(false);
+    expect(drawer.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement).toBe(
+      findButtonByText(drawer, 'Test Preview'),
+    );
+
+    // 2. Modal selector validation errors render #selector-preview-save-error inside drawer, hide #feed-settings-error, and wire aria-invalid / aria-describedby
+    const modalInputs = Array.from(
+      drawer.querySelectorAll('input[type="text"]'),
+    ) as HTMLInputElement[];
+    const [modalCssInput, modalRemoveInput] = modalInputs;
+    modalCssInput.value = 'article[[';
+    modalCssInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: false,
+      status: 400,
+      json: async () => ({
+        error: 'Invalid CSS selector syntax',
+        field: 'css_selector',
+      }),
+    });
+
+    const saveRulesBtn = findButtonByText(drawer, 'Save Rules');
+    saveRulesBtn.click();
+    await flushUi();
+
+    const modalAlert = drawer.querySelector('#selector-preview-save-error');
+    expect(modalAlert).not.toBeNull();
+    expect(modalAlert?.getAttribute('role')).toBe('alert');
+    expect(modalAlert?.textContent?.trim()).toBe('Invalid CSS selector syntax');
+    expect(document.getElementById('feed-settings-error')).toBeNull();
+    expect(modalCssInput.getAttribute('aria-invalid')).toBe('true');
+    expect(modalCssInput.getAttribute('aria-describedby')).toBe(
+      'selector-preview-save-error',
+    );
+    expect(modalRemoveInput.getAttribute('aria-invalid')).toBeNull();
+
+    // Typing into modal CSS selector clears error and aria-invalid
+    modalCssInput.value = 'article .post-body';
+    modalCssInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+    expect(drawer.querySelector('#selector-preview-save-error')).toBeNull();
+    expect(modalCssInput.getAttribute('aria-invalid')).toBeNull();
+
+    // Remove Elements Selector validation error also wires aria-invalid and aria-describedby inside modal
+    modalRemoveInput.value = '.ads[[';
+    modalRemoveInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: false,
+      status: 400,
+      json: async () => ({
+        error: 'Invalid remove selector syntax',
+        field: 'remove_selector',
+      }),
+    });
+
+    saveRulesBtn.click();
+    await flushUi();
+    expect(
+      drawer.querySelector('#selector-preview-save-error')?.textContent?.trim(),
+    ).toBe('Invalid remove selector syntax');
+    expect(modalRemoveInput.getAttribute('aria-invalid')).toBe('true');
+    expect(modalRemoveInput.getAttribute('aria-describedby')).toBe(
+      'selector-preview-save-error',
+    );
+    expect(modalCssInput.getAttribute('aria-invalid')).toBeNull();
+
+    modalRemoveInput.value = '.ads';
+    modalRemoveInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+    expect(drawer.querySelector('#selector-preview-save-error')).toBeNull();
+    expect(modalRemoveInput.getAttribute('aria-invalid')).toBeNull();
+  });
+  it('sanitizes publisher site_url and HTML description, displays quiet-poll backoff and next check, and renders up to 15 redacted sync history logs', async () => {
+    const { createTestDb } = await import('#lib/server/db/test-db.ts');
+    const { protectFeedSecret } = await import('#lib/server/feed-auth.ts');
+    const { load: loadFeedDetail } = await import('./+page.server');
+    const testDb = createTestDb('feed-detail-diag-');
+    try {
+      const db = testDb.db;
+      const now = Date.now();
+      const dayMs = 24 * 60 * 60 * 1000;
+
+      db.prepare(
+        `INSERT OR REPLACE INTO feeds (
+           id, url, title, description, site_url, category, enabled,
+           poll_interval_mins, fetch_count_since_change,
+           auth_username, auth_password, cookie_header,
+           error_count, last_fetch_status, last_fetch_at, last_error,
+           created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, 'Systems', 1, 15, 55, 'reader', ?, ?, 0, 'success', ?, '', ?, ?)`,
+      ).run(
+        'feed-diag-1',
+        'https://diag.example.com/rss.xml',
+        'Diagnostics Weekly',
+        '<p>Deep <strong>distributed</strong> systems notes &amp; benchmarks.</p>',
+        'https://leakeduser:leakedpass@diag.example.com/publications',
+        protectFeedSecret('SuperSecretFeedPass!'),
+        protectFeedSecret('sid=SuperSecretCookieVal'),
+        now - 10 * 60_000,
+        now - 45 * dayMs,
+        now,
+      );
+
+      // Insert 18 fetch logs; verify load caps at 15 and redacts credentials/headers
+      for (let i = 1; i <= 18; i += 1) {
+        const ts = now - (19 - i) * 60_000;
+        const isErr = i === 17;
+        const rawErr = isErr
+          ? 'Upstream 403 at https://reader:SuperSecretFeedPass!@diag.example.com/rss.xml (Cookie: sid=SuperSecretCookieVal) Authorization: Bearer tok_secret_555'
+          : null;
+        db.prepare(
+          `INSERT INTO feed_fetch_logs (
+             id, feed_id, status, articles_found, articles_new, error_message, started_at, completed_at, created_at
+           ) VALUES (?, 'feed-diag-1', ?, ?, ?, ?, ?, ?, ?)`,
+        ).run(
+          `diag-log-${i}`,
+          isErr ? 'error' : 'success',
+          12,
+          i % 4,
+          rawErr,
+          ts - 400,
+          ts,
+          ts,
+        );
+      }
+
+      const loaded = (await loadFeedDetail({
+        locals: { sessionId: 'test-session' },
+        params: { id: 'feed-diag-1' },
+        url: new URL('http://localhost/feeds/feed-diag-1'),
+      } as unknown as Parameters<typeof loadFeedDetail>[0])) as {
+        feed: Record<string, unknown>;
+        feedHealth: Record<string, unknown>;
+        fetchLogs: Array<{
+          id: string;
+          status: string;
+          articlesFound: number;
+          articlesNew: number;
+          errorMessage: string;
+          startedAt: number | null;
+          completedAt: number | null;
+          createdAt: number;
+        }>;
+        snapshotAt: number;
+      };
+
+      expect(loaded.feed.site_url).toBe(
+        'https://diag.example.com/publications',
+      );
+      expect(loaded.feed.description).toBe(
+        'Deep distributed systems notes & benchmarks.',
+      );
+      expect(loaded.feedHealth).toMatchObject({
+        status: 'dormant',
+        effectivePollIntervalMins: 60,
+        quietBackoffMultiplier: 4,
+      });
+      expect(loaded.fetchLogs).toHaveLength(15);
+      expect(loaded.fetchLogs[0]?.id).toBe('diag-log-18');
+      expect(loaded.fetchLogs[1]?.errorMessage).not.toContain(
+        'SuperSecretFeedPass!',
+      );
+      expect(loaded.fetchLogs[1]?.errorMessage).not.toContain(
+        'SuperSecretCookieVal',
+      );
+      expect(loaded.fetchLogs[1]?.errorMessage).not.toContain('tok_secret_555');
+
+      const target = mountFeedDetail({
+        feedId: 'feed-diag-1',
+        feed: loaded.feed,
+        feedHealth: loaded.feedHealth,
+        fetchLogs: loaded.fetchLogs,
+        snapshotAt: loaded.snapshotAt,
+      });
+      await flushUi();
+
+      expect(target.textContent).toContain(
+        'Deep distributed systems notes & benchmarks.',
+      );
+      expect(target.textContent).toContain('Dormant');
+      expect(target.textContent).toContain(
+        'Poll: every 60m (4x quiet backoff)',
+      );
+      expect(target.textContent).toContain('Next check: in 50m');
+
+      const publisherLink = target.querySelector(
+        'a[href="https://diag.example.com/publications"]',
+      ) as HTMLAnchorElement | null;
+      expect(publisherLink).not.toBeNull();
+      expect(publisherLink?.getAttribute('target')).toBe('_blank');
+      expect(publisherLink?.getAttribute('rel')).toContain('noopener');
+      expect(publisherLink?.textContent).toContain('diag.example.com');
+
+      const syncHistoryDetails = target.querySelector(
+        'details[data-sync-history]',
+      ) as HTMLDetailsElement | null;
+      expect(syncHistoryDetails).not.toBeNull();
+      const syncText =
+        syncHistoryDetails?.textContent?.replace(/\s+/g, ' ') ?? '';
+      expect(syncText).toContain('Sync history');
+      expect(syncText).toContain('(15 recent polls)');
+      expect(syncHistoryDetails?.querySelectorAll('li')).toHaveLength(15);
+      expect(syncText).toContain('12 found · 2 new');
+      expect(syncText).toContain('Cookie: [REDACTED]');
+      expect(syncText).not.toContain('SuperSecretFeedPass!');
+      expect(syncText).not.toContain('SuperSecretCookieVal');
+    } finally {
+      testDb.cleanup();
+    }
+  });
+
+  it('omits unsafe non-http site_url schemes on /feeds/[id]', async () => {
+    const target = mountFeedDetail({
+      feed: {
+        site_url: 'javascript:alert(document.cookie)',
+        description: 'Plain text summary',
+      },
+      fetchLogs: [],
+    });
+    await flushUi();
+
+    expect(target.querySelector('a[href^="javascript:"]')).toBeNull();
+    expect(target.textContent).toContain('Plain text summary');
+    expect(target.textContent).toContain('No sync attempts recorded yet.');
+  });
+  it('renders supported input shorthands and streamLabel badges in the Feed Settings candidate radio picker', async () => {
+    const target = mountFeedDetail({
+      feed: {
+        id: 'feed-1',
+        url: 'https://example.com/old.xml',
+        title: 'Old Feed',
+        category: 'Videos',
+        enabled: 1,
+      },
+    });
+
+    const settingsBtn = target.querySelector(
+      'button[aria-label="Settings"]',
+    ) as HTMLButtonElement;
+    settingsBtn.click();
+    await flushUi();
+
+    expect(target.textContent).toContain('GitHub');
+    expect(target.textContent).toContain('YouTube');
+    expect(target.textContent).toContain('@user@domain');
+    expect(target.textContent).toContain('feed://');
+
+    const urlInput = target.querySelector(
+      'input[inputmode="url"]',
+    ) as HTMLInputElement;
+    expect(urlInput.getAttribute('aria-describedby')).toBeNull();
+
+    urlInput.value = 'https://www.youtube.com/@TED';
+    urlInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        candidates: [
+          {
+            url: 'https://www.youtube.com/feeds/videos.xml?playlist_id=UULFAuUUnT6oDeKwE6v1NGQxug',
+            title: 'TED — Videos (no Shorts)',
+            type: 'atom',
+            format: 'atom',
+            streamLabel: 'Videos (no Shorts)',
+          },
+          {
+            url: 'https://www.youtube.com/feeds/videos.xml?playlist_id=UUSHAuUUnT6oDeKwE6v1NGQxug',
+            title: 'TED — Shorts',
+            type: 'atom',
+            format: 'atom',
+            streamLabel: 'Shorts',
+          },
+        ],
+      }),
+    });
+
+    findButtonByText(target, 'Save Changes').click();
+    await flushUi();
+
+    expect(target.textContent).toContain('Select a feed stream');
+    expect(target.textContent).toContain('Videos (no Shorts)');
+    expect(target.textContent).toContain('Shorts');
+
+    const radios = Array.from(
+      target.querySelectorAll(
+        'input[type="radio"][name="feed-settings-candidate"]',
+      ),
+    ) as HTMLInputElement[];
+    expect(radios).toHaveLength(2);
+
+    // Select the second radio option (Shorts) and save
+    radios[1]!.checked = true;
+    radios[1]!.dispatchEvent(new Event('change', { bubbles: true }));
+    await flushUi();
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        feed: {
+          id: 'feed-1',
+          url: 'https://www.youtube.com/feeds/videos.xml?playlist_id=UUSHAuUUnT6oDeKwE6v1NGQxug',
+          title: 'TED — Shorts',
+          category: 'Videos',
+          enabled: 1,
+        },
+      }),
+    });
+
+    findButtonByText(target, 'Confirm & Save Changes').click();
+    await flushUi();
+
+    expect(mocks.fetchWithCsrf).toHaveBeenLastCalledWith(
+      '/api/feeds/feed-1',
+      expect.objectContaining({
+        method: 'PATCH',
+        body: JSON.stringify({
+          url: 'https://www.youtube.com/feeds/videos.xml?playlist_id=UUSHAuUUnT6oDeKwE6v1NGQxug',
+          discover: false,
+          origin_url: 'https://www.youtube.com/@TED',
+          candidateTitle: 'TED — Shorts',
+        }),
+      }),
+    );
   });
 });

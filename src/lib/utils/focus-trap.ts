@@ -1,10 +1,11 @@
 import { tick } from 'svelte';
+import { focusFirstAvailable, isElementUnavailable } from './focus.ts';
 
 const FOCUSABLE_SELECTOR =
-  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+  'a[href]:not([tabindex="-1"]), button:not([disabled]):not([tabindex="-1"]), input:not([disabled]):not([tabindex="-1"]), select:not([disabled]):not([tabindex="-1"]), textarea:not([disabled]):not([tabindex="-1"]), [tabindex]:not([tabindex="-1"])';
 
 const FOCUSABLE_WITH_SUMMARY_SELECTOR =
-  'a[href], button:not([disabled]), summary, input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+  'a[href]:not([tabindex="-1"]), button:not([disabled]):not([tabindex="-1"]), summary:not([tabindex="-1"]), input:not([disabled]):not([tabindex="-1"]), select:not([disabled]):not([tabindex="-1"]), textarea:not([disabled]):not([tabindex="-1"]), [tabindex]:not([tabindex="-1"])';
 
 export type MaybeGetter<T> = T | (() => T);
 
@@ -27,7 +28,9 @@ export type FocusTrapDocument = {
 export type FocusTrapKeyEvent = Pick<
   KeyboardEvent,
   'key' | 'shiftKey' | 'preventDefault'
->;
+> & {
+  defaultPrevented?: boolean;
+};
 
 export type FocusTrapKeydownOptions = {
   container: MaybeGetter<HTMLElement | null | undefined>;
@@ -44,7 +47,7 @@ export type InitialFocusTiming = 'raf' | 'tick';
 export type AttachFocusTrapOptions = FocusTrapKeydownOptions & {
   initialFocus?: InitialFocusTarget;
   initialFocusTiming?: InitialFocusTiming;
-  restoreFocus?: boolean;
+  restoreFocus?: MaybeGetter<boolean>;
   previouslyFocused?: HTMLElement | null;
   fallbackFocus?: MaybeGetter<HTMLElement | null | undefined>;
   listenKeydown?: boolean;
@@ -55,11 +58,22 @@ function resolveTarget<T>(value: MaybeGetter<T> | undefined): T | undefined {
   return typeof value === 'function' ? (value as () => T)() : value;
 }
 
+function hasNegativeTabIndex(element: HTMLElement): boolean {
+  const attr = element.getAttribute?.('tabindex');
+  if (attr === null || attr === undefined) return false;
+  const trimmed = attr.trim();
+  if (trimmed === '-1') return true;
+  const parsed = Number.parseInt(trimmed, 10);
+  return !Number.isNaN(parsed) && parsed < 0;
+}
+
 function isElementVisible(element: HTMLElement): boolean {
+  if (hasNegativeTabIndex(element)) return false;
+  if (isElementUnavailable(element)) return false;
   if (typeof element.getClientRects === 'function') {
     return element.getClientRects().length > 0;
   }
-  return !element.hasAttribute?.('hidden');
+  return true;
 }
 
 export function getFocusableElements(
@@ -78,6 +92,10 @@ export function handleFocusTrapKeydown(
   event: FocusTrapKeyEvent,
   options: FocusTrapKeydownOptions,
 ): boolean {
+  if (event.defaultPrevented) {
+    return false;
+  }
+
   if (event.key === 'Escape' && options.onEscape) {
     event.preventDefault();
     options.onEscape();
@@ -143,21 +161,11 @@ export function handleFocusTrapKeydown(
 }
 
 export function restoreFocus(
-  target: HTMLElement | null | undefined,
+  target: MaybeGetter<HTMLElement | null | undefined>,
   fallback?: MaybeGetter<HTMLElement | null | undefined>,
+  options?: FocusOptions,
 ): boolean {
-  if (target?.isConnected) {
-    target.focus();
-    return true;
-  }
-
-  const fallbackEl = resolveTarget(fallback);
-  if (fallbackEl && fallbackEl.isConnected !== false) {
-    fallbackEl.focus();
-    return true;
-  }
-
-  return false;
+  return focusFirstAvailable([target, fallback], options);
 }
 
 export function attachFocusTrap(options: AttachFocusTrapOptions): () => void {
@@ -167,10 +175,10 @@ export function attachFocusTrap(options: AttachFocusTrapOptions): () => void {
       : typeof document !== 'undefined'
         ? document
         : null;
-  const shouldRestoreFocus = options.restoreFocus ?? true;
+  const captureOpener = options.restoreFocus !== false;
   const opener =
     options.previouslyFocused ??
-    (shouldRestoreFocus
+    (captureOpener
       ? ((doc?.activeElement as HTMLElement | null) ?? null)
       : null);
   const initialFocus = options.initialFocus ?? 'container';
@@ -235,7 +243,7 @@ export function attachFocusTrap(options: AttachFocusTrapOptions): () => void {
       doc.removeEventListener('keydown', onKeydown);
     }
 
-    if (shouldRestoreFocus) {
+    if (resolveTarget(options.restoreFocus) ?? true) {
       restoreFocus(opener, options.fallbackFocus);
     }
   };

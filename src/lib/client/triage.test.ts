@@ -31,6 +31,7 @@ import {
   getProtectedOnlineSaveIds,
   hasInFlightOnlineSaves,
 } from '#lib/offline/online-saves.ts';
+import { parseSearchQuery } from '#lib/search-query.ts';
 import {
   applyTriageActionToArticle,
   canRestoreReaderArticle,
@@ -39,7 +40,6 @@ import {
   getCardTriageActions,
   isOpenHiddenReaderState,
   matchesSearchStateFilters,
-  parseSearchStateFilters,
   resolveReaderInteraction,
   resolveReaderToggleRead,
   sendArticleToExternalService,
@@ -119,10 +119,20 @@ describe('shared client triage helper', () => {
       rejected: false,
     });
 
-    expect(parseSearchStateFilters('is:unread,saved')).toEqual({
-      unread: true,
-      saved: true,
-    });
+    const savedFilters = parseSearchQuery('is:unread,saved').filters;
+    expect(savedFilters).toEqual({ saved: true });
+    expect(
+      matchesSearchStateFilters(
+        { read: true, saved: true, hidden: false, thumbs_down: false },
+        savedFilters,
+      ),
+    ).toBe(true);
+    expect(
+      matchesSearchStateFilters(
+        { read: false, saved: false, hidden: false, thumbs_down: false },
+        savedFilters,
+      ),
+    ).toBe(false);
     expect(
       matchesSearchStateFilters(
         { read: false, saved: false, hidden: true, thumbs_down: false },
@@ -705,5 +715,164 @@ describe('shared client triage helper', () => {
     });
     expect(mocks.addToast).toHaveBeenCalledWith('Saved', 'success');
     expect(mocks.addToast).toHaveBeenCalledWith(credentialWarning, 'warning');
+  });
+
+  it('queues offline mutations and settles in-flight save markers on silent link drops while navigator.onLine remains true', async () => {
+    vi.stubGlobal('navigator', { onLine: true });
+
+    const saveSnapshot = {
+      id: 'a-silent-save',
+      url: 'https://example.com/a-silent-save',
+      title: 'Saved During Link Drop',
+      saved: true,
+    };
+    mocks.fetchWithCsrf.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+
+    const saveOutcome = await executeArticleTriage({
+      articleId: 'a-silent-save',
+      action: 'save',
+      scope: 'user-1',
+      cacheSnapshot: saveSnapshot,
+    });
+
+    expect(saveOutcome).toEqual({ mode: 'offline' });
+    expect(hasInFlightOnlineSaves('user-1')).toBe(false);
+    expect([...getProtectedOnlineSaveIds('user-1')]).toEqual([]);
+    expect(mocks.cacheArticles).toHaveBeenCalledWith('user-1', [saveSnapshot]);
+    expect(mocks.enqueueOfflineMutation).toHaveBeenCalledWith('user-1', {
+      articleId: 'a-silent-save',
+      type: 'save',
+    });
+    expect(mocks.addToast).toHaveBeenLastCalledWith(
+      'Action queued — will sync when you’re online',
+      'info',
+    );
+
+    mocks.fetchWithCsrf.mockRejectedValueOnce(
+      new DOMException('Request timed out', 'TimeoutError'),
+    );
+    const dislikeOutcome = await executeArticleTriage({
+      articleId: 'a-silent-dislike',
+      action: 'thumbs_down',
+      scope: 'user-1',
+      visibleArticleIds: ['a-silent-dislike', 'a-next'],
+    });
+    expect(dislikeOutcome).toEqual({ mode: 'offline' });
+    expect(mocks.applyMutationToCachedArticle).not.toHaveBeenCalled();
+    expect(mocks.enqueueOfflineMutation).toHaveBeenCalledWith('user-1', {
+      articleId: 'a-silent-dislike',
+      type: 'thumbs_down',
+      visibleArticleIds: ['a-silent-dislike', 'a-next'],
+    });
+
+    // Non-network runtime errors are still rethrown
+    mocks.fetchWithCsrf.mockRejectedValueOnce(new SyntaxError('Bad JSON'));
+    await expect(
+      executeArticleTriage({
+        articleId: 'a-syntax-err',
+        action: 'hide',
+        scope: 'user-1',
+      }),
+    ).rejects.toThrow(SyntaxError);
+  });
+
+  it('forwards pre-mutation baseline snapshot to enqueueOfflineMutation for offline and 401 boosts without writing optimistic boost flags via cacheArticles', async () => {
+    const preBoostSnapshot = {
+      id: 'a-boost-offline',
+      url: 'https://example.com/a-boost-offline',
+      title: 'Hidden Story Before Boost',
+      hidden: true,
+      hide_reason: 'preference_model' as const,
+      thumbs_up: false,
+      boosted: false,
+      thumbs_down: true,
+      rejected: true,
+    };
+    const optimisticBoostSnapshot = {
+      ...preBoostSnapshot,
+      hidden: false,
+      hide_reason: null,
+      thumbs_up: true,
+      boosted: true,
+      thumbs_down: false,
+      rejected: false,
+    };
+
+    // 1. Disconnected offline boost
+    vi.stubGlobal('navigator', { onLine: false });
+    const offlineRes = await executeArticleTriage({
+      articleId: 'a-boost-offline',
+      action: 'boost',
+      scope: 'user-1',
+      visibleArticleIds: ['a-boost-offline', 'a-2'],
+      cacheSnapshot: optimisticBoostSnapshot,
+      previousSnapshot: preBoostSnapshot,
+    });
+
+    expect(offlineRes).toEqual({ mode: 'offline' });
+    expect(mocks.cacheArticles).not.toHaveBeenCalled();
+    expect(mocks.enqueueOfflineMutation).toHaveBeenCalledWith('user-1', {
+      articleId: 'a-boost-offline',
+      type: 'boost',
+      articleSnapshot: preBoostSnapshot,
+      visibleArticleIds: ['a-boost-offline', 'a-2'],
+    });
+
+    // 2. Expired session HTTP 401 boost
+    vi.clearAllMocks();
+    vi.stubGlobal('navigator', { onLine: true });
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401 }),
+    );
+    const expiredRes = await executeArticleTriage({
+      articleId: 'a-boost-offline',
+      action: 'boost',
+      scope: 'user-1',
+      cacheSnapshot: optimisticBoostSnapshot,
+      previousSnapshot: preBoostSnapshot,
+    });
+
+    expect(expiredRes).toEqual({ mode: 'offline' });
+    expect(mocks.cacheArticles).not.toHaveBeenCalled();
+    expect(mocks.enqueueOfflineMutation).toHaveBeenCalledWith('user-1', {
+      articleId: 'a-boost-offline',
+      type: 'boost',
+      blockedStatus: 401,
+      articleSnapshot: preBoostSnapshot,
+    });
+
+    // 3. Online 200 OK boost still persists optimistic cacheSnapshot via cacheArticles
+    vi.clearAllMocks();
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        operationId: 'op-boost-online',
+        changes: [
+          {
+            changed: true,
+            after: {
+              read: false,
+              saved: false,
+              hidden: false,
+              thumbsUp: true,
+              boosted: true,
+              thumbsDown: false,
+            },
+          },
+        ],
+      }),
+    );
+
+    const onlineRes = await executeArticleTriage({
+      articleId: 'a-boost-offline',
+      action: 'boost',
+      scope: 'user-1',
+      cacheSnapshot: optimisticBoostSnapshot,
+      previousSnapshot: preBoostSnapshot,
+    });
+
+    expect(onlineRes.mode).toBe('online');
+    expect(mocks.cacheArticles).toHaveBeenCalledWith('user-1', [
+      optimisticBoostSnapshot,
+    ]);
   });
 });

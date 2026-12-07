@@ -30,11 +30,31 @@ type SafeFetchErrorCode =
 
 export class SafeFetchError extends Error {
   readonly code: SafeFetchErrorCode;
+  readonly finalUrl?: string;
+  readonly permanentRedirect?: boolean;
+  readonly permanentRedirectUrl?: string;
 
-  constructor(message: string, code: SafeFetchErrorCode) {
+  constructor(
+    message: string,
+    code: SafeFetchErrorCode,
+    details?: {
+      finalUrl?: string;
+      permanentRedirect?: boolean;
+      permanentRedirectUrl?: string;
+    },
+  ) {
     super(message);
     this.code = code;
     this.name = 'SafeFetchError';
+    if (details?.finalUrl !== undefined) {
+      this.finalUrl = details.finalUrl;
+    }
+    if (details?.permanentRedirect !== undefined) {
+      this.permanentRedirect = details.permanentRedirect;
+    }
+    if (details?.permanentRedirectUrl !== undefined) {
+      this.permanentRedirectUrl = details.permanentRedirectUrl;
+    }
   }
 }
 
@@ -541,6 +561,7 @@ export async function fetchSafe(
   response: Response;
   finalUrl: string;
   permanentRedirect: boolean;
+  permanentRedirectUrl?: string;
 }> {
   const maxRedirects = options.maxRedirects ?? DEFAULT_MAX_REDIRECTS;
   const allowLoopback = options.allowLoopback === true && !options.proxyBaseUrl;
@@ -553,6 +574,7 @@ export async function fetchSafe(
       ? stripSensitiveAuthHeaders(init)
       : init;
   let allPermanentRedirects = true;
+  let permanentRedirectUrl: string | undefined;
   const visitedUrls = new Set<string>([target.url.href]);
 
   for (let redirectCount = 0; ; redirectCount += 1) {
@@ -574,9 +596,14 @@ export async function fetchSafe(
     if (HTTP_REDIRECT_STATUSES.has(response.status)) {
       await response.body?.cancel();
       if (redirectCount >= maxRedirects) {
-        throw new SafeFetchError('Too many redirects', 'too_many_redirects');
+        throw new SafeFetchError('Too many redirects', 'too_many_redirects', {
+          finalUrl: target.url.href,
+          permanentRedirect: redirectCount > 0 && allPermanentRedirects,
+          ...(permanentRedirectUrl ? { permanentRedirectUrl } : {}),
+        });
       }
-      if (!PERMANENT_REDIRECT_STATUSES.has(response.status)) {
+      const isPermanentHop = PERMANENT_REDIRECT_STATUSES.has(response.status);
+      if (!isPermanentHop) {
         allPermanentRedirects = false;
       }
       const location = response.headers.get('location');
@@ -584,6 +611,11 @@ export async function fetchSafe(
         throw new SafeFetchError(
           'Redirect did not include a location',
           'unsafe_redirect',
+          {
+            finalUrl: target.url.href,
+            permanentRedirect: redirectCount > 0 && allPermanentRedirects,
+            ...(permanentRedirectUrl ? { permanentRedirectUrl } : {}),
+          },
         );
       }
       const nextTarget = await resolvePublicNetworkUrl(
@@ -594,9 +626,17 @@ export async function fetchSafe(
         throw new SafeFetchError(
           'Redirect loop detected',
           'too_many_redirects',
+          {
+            finalUrl: target.url.href,
+            permanentRedirect: redirectCount > 0 && allPermanentRedirects,
+            ...(permanentRedirectUrl ? { permanentRedirectUrl } : {}),
+          },
         );
       }
       visitedUrls.add(nextTarget.url.href);
+      if (isPermanentHop && allPermanentRedirects) {
+        permanentRedirectUrl = nextTarget.url.href;
+      }
       if (target.url.origin !== nextTarget.url.origin) {
         requestInit = stripSensitiveAuthHeaders(requestInit);
       }
@@ -604,6 +644,11 @@ export async function fetchSafe(
       continue;
     }
 
+    const redirectDetails = {
+      finalUrl: target.url.href,
+      permanentRedirect: redirectCount > 0 && allPermanentRedirects,
+      ...(permanentRedirectUrl ? { permanentRedirectUrl } : {}),
+    };
     if (
       response.ok &&
       options.allowedContentTypes &&
@@ -613,6 +658,7 @@ export async function fetchSafe(
       throw new SafeFetchError(
         'Remote response has an unsupported content type',
         'unsupported_content_type',
+        redirectDetails,
       );
     }
     const declaredLength = Number(response.headers.get('content-length'));
@@ -625,12 +671,12 @@ export async function fetchSafe(
       throw new SafeFetchError(
         'Remote response is too large',
         'response_too_large',
+        redirectDetails,
       );
     }
     return {
       response,
-      finalUrl: target.url.href,
-      permanentRedirect: redirectCount > 0 && allPermanentRedirects,
+      ...redirectDetails,
     };
   }
 }

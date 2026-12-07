@@ -153,7 +153,7 @@ describe('theme.svelte.ts and ThemeChooser dark palette synchronization', () => 
       target: domEnv.container,
     });
     cleanupMount = () => {
-      unmount(instance);
+      void unmount(instance);
     };
     flushSync();
     await tick();

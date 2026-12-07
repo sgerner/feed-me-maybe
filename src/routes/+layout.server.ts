@@ -1,9 +1,9 @@
 import { getDb } from '#lib/server/db/index.ts';
 import {
-  listPinnedSavedSearches,
   listSavedSearches,
   type SavedSearch,
 } from '#lib/server/saved-searches.ts';
+import { getGlobalStreamDefaults } from '#lib/server/settings.ts';
 import type { LayoutServerLoad } from './$types';
 
 export const load: LayoutServerLoad = async ({ locals, depends, url }) => {
@@ -17,6 +17,7 @@ export const load: LayoutServerLoad = async ({ locals, depends, url }) => {
       pausedFeeds: 0,
       feedCategories: [],
       sessionId: undefined,
+      setupComplete: false,
       userId: 'admin',
     };
   }
@@ -25,38 +26,41 @@ export const load: LayoutServerLoad = async ({ locals, depends, url }) => {
   const feeds = db
     .prepare(
       `
-      SELECT f.id, f.title, f.icon_url, f.category,
-             COUNT(CASE WHEN a.read = 0 AND a.hidden = 0 AND a.thumbs_down = 0 THEN 1 END) AS unread_count
+      SELECT f.id, f.url, f.title, f.icon_url, f.category, f.enabled,
+             f.poll_suspended_reason, f.last_http_status, f.redirected_from_url,
+             f.error_count, f.last_fetch_status, f.last_fetch_at, f.last_error,
+             COALESCE(SUM(CASE WHEN a.cleared_at IS NULL AND a.read = 0 AND a.hidden = 0 AND COALESCE(a.rejected, 0) = 0 AND a.thumbs_down = 0 THEN 1 ELSE 0 END), 0) AS unread_count,
+             COALESCE(SUM(CASE WHEN a.saved = 1 THEN 1 ELSE 0 END), 0) AS saved_count,
+             COALESCE(SUM(CASE WHEN (a.cleared_at IS NULL OR a.saved = 1) AND a.hidden = 0 AND COALESCE(a.rejected, 0) = 0 AND a.thumbs_down = 0 THEN 1 ELSE 0 END), 0) AS visible_count
       FROM feeds f
-      LEFT JOIN articles a ON a.feed_id = f.id
-      WHERE f.enabled = 1
+      LEFT JOIN articles a ON a.feed_id = f.id AND (a.cleared_at IS NULL OR a.saved = 1)
       GROUP BY f.id
-      ORDER BY f.title ASC
+      ORDER BY COALESCE(NULLIF(TRIM(f.title), ''), f.url) COLLATE NOCASE ASC
     `,
     )
     .all() as Array<{
     id: string;
+    url: string;
     title: string;
     icon_url: string | null;
     category: string | null;
+    enabled: number;
+    poll_suspended_reason: string | null;
+    last_http_status: number | null;
+    redirected_from_url: string | null;
+    error_count: number;
+    last_fetch_status: string | null;
+    last_fetch_at: number | null;
+    last_error: string | null;
     unread_count: number;
+    saved_count: number;
+    visible_count: number;
   }>;
   const isSearchRoute =
     url?.pathname === '/search' ||
     Boolean(url?.pathname?.startsWith('/search/'));
   let pinnedSearches: SavedSearch[];
-  let savedSearches: Array<{
-    id: string;
-    name: string;
-    query: string;
-    description?: string | null;
-    sort: 'relevance' | 'recent';
-    pinned: boolean;
-    unreadCount?: number;
-    totalCount?: number;
-    createdAt?: number;
-    updatedAt?: number;
-  }>;
+  let savedSearches: SavedSearch[];
 
   if (locals.savedSearches || isSearchRoute) {
     const fullSaved = (locals.savedSearches ??= listSavedSearches());
@@ -65,42 +69,14 @@ export const load: LayoutServerLoad = async ({ locals, depends, url }) => {
     );
     savedSearches = fullSaved;
   } else {
-    pinnedSearches = locals.pinnedSearches ??= listPinnedSavedSearches();
-    const pinnedById = new Map(pinnedSearches.map((item) => [item.id, item]));
-    const savedSearchRows = db
-      .prepare(
-        `
-        SELECT id, name, query, description, sort, pinned, created_at, updated_at
-        FROM saved_searches
-        ORDER BY pinned DESC, lower(name) ASC, updated_at DESC
-      `,
-      )
-      .all() as Array<{
-      id: string;
-      name: string;
-      query: string;
-      description: string | null;
-      sort: string | null;
-      pinned: number;
-      created_at: number;
-      updated_at: number;
-    }>;
-    savedSearches = savedSearchRows.map((row) => {
-      const pinnedItem = pinnedById.get(row.id);
-      return {
-        id: row.id,
-        name: row.name,
-        query: row.query,
-        description: row.description,
-        sort: (row.sort === 'recent' ? 'recent' : 'relevance') as
-          'relevance' | 'recent',
-        pinned: Boolean(row.pinned),
-        unreadCount: pinnedItem?.unreadCount,
-        totalCount: pinnedItem?.totalCount,
-        createdAt: row.created_at,
-        updatedAt: row.updated_at,
-      };
+    const shellSaved = listSavedSearches({
+      includeTotal: false,
+      includeReadOnlyTotal: true,
     });
+    pinnedSearches = locals.pinnedSearches ??= shellSaved.filter(
+      (search) => search.pinned,
+    );
+    savedSearches = shellSaved;
   }
 
   const feedSummary = db
@@ -132,21 +108,31 @@ export const load: LayoutServerLoad = async ({ locals, depends, url }) => {
   const hideOnOpen = db
     .prepare("SELECT value FROM app_settings WHERE key = 'hide_on_open'")
     .get() as { value: string } | undefined;
+  const streamDefaults = getGlobalStreamDefaults(db);
+  const setupCompleteSetting = db
+    .prepare("SELECT value FROM app_settings WHERE key = 'setup_complete'")
+    .get() as { value: string } | undefined;
+  const totalFeeds = Number(feedSummary?.total_feeds || 0);
+  const setupComplete =
+    setupCompleteSetting?.value === 'true' || totalFeeds > 0;
 
   return {
     feeds,
-    totalFeeds: Number(feedSummary?.total_feeds || 0),
+    totalFeeds,
     pausedFeeds: Number(feedSummary?.paused_feeds || 0),
     feedCategories: categoryRows.map((row) => row.category),
     pinnedSearches,
     savedSearches,
     sessionId: locals.sessionId,
+    setupComplete,
     // This app currently has one local account by default; honour session-bound
     // user IDs on user switches while keeping the offline scope stable on expiry.
     userId: locals.userId || 'admin',
     globalSettings: {
       articleOpenMode: openMode?.value || 'app',
       hideOnOpen: hideOnOpen?.value === 'true',
+      defaultArticleSort: streamDefaults.defaultArticleSort,
+      defaultFeedFilter: streamDefaults.defaultFeedFilter,
     },
   };
 };

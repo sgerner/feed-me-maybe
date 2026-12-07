@@ -311,9 +311,13 @@ describe('AI settings model search combobox and listbox accessibility', () => {
     providers: AiProvider[] = createProvidersFixture(),
     options: {
       configResponse?: Record<string, unknown>;
+      providersResponse?: () => Response | Promise<Response>;
       onPostConfig?: (
         body: Record<string, unknown>,
       ) => Record<string, unknown> | void;
+      onPostTest?: (
+        body: Record<string, unknown>,
+      ) => Response | Promise<Response> | Record<string, unknown>;
     } = {},
   ) {
     const dom = installLinkedomDom();
@@ -331,7 +335,28 @@ describe('AI settings model search combobox and listbox accessibility', () => {
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
         if (url.includes('/api/ai/providers')) {
+          if (options.providersResponse) {
+            return await options.providersResponse();
+          }
           return Response.json({ providers });
+        }
+        if (init?.method === 'POST' && url.includes('/api/ai/test')) {
+          const parsedBody = init.body
+            ? (JSON.parse(String(init.body)) as Record<string, unknown>)
+            : {};
+          const outcome = await options.onPostTest?.(parsedBody);
+          if (outcome instanceof Response) {
+            return outcome;
+          }
+          return Response.json(
+            outcome ?? {
+              ok: true,
+              status: 200,
+              durationMs: 42,
+              model: String(parsedBody.modelId ?? 'test-model'),
+              error: null,
+            },
+          );
         }
         if (init?.method === 'POST' && url.includes('/api/ai/config')) {
           const parsedBody = init.body
@@ -1008,5 +1033,221 @@ describe('AI settings model search combobox and listbox accessibility', () => {
       config: {},
       customBaseUrl: '',
     });
+  });
+
+  it('opens custom endpoint setup immediately during registry outage, renders neutral branding without cloud logos or docs links, probes Test Connection, and reports paused state on save', async () => {
+    const savedBodies: Array<Record<string, unknown>> = [];
+    const testedBodies: Array<Record<string, unknown>> = [];
+    let testCallCount = 0;
+
+    const { target, mod, Event } = await mountAiSettingsPage([], {
+      providersResponse: () =>
+        Response.json({
+          providers: [
+            {
+              id: 'custom',
+              name: 'Custom OpenAI-Compatible',
+              baseUrl: '',
+              requiredEnvVars: [],
+              models: [],
+            },
+          ],
+          degraded: true,
+          error: 'Failed to fetch models.dev',
+        }),
+      configResponse: {
+        aiEnabled: false,
+        aiConfigured: false,
+        configs: [],
+      },
+      onPostTest(body) {
+        testedBodies.push(body);
+        testCallCount += 1;
+        if (testCallCount === 1) {
+          return {
+            ok: false,
+            status: 401,
+            durationMs: 18,
+            model: null,
+            error: 'AI provider returned HTTP 401: [REDACTED]',
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          durationMs: 37,
+          model: 'llama3.2:3b-instruct-q4_K_M',
+          error: null,
+        };
+      },
+      onPostConfig(body) {
+        savedBodies.push(body);
+        return {
+          aiEnabled: false,
+          aiConfigured: true,
+          configs: [
+            {
+              id: 'cfg-custom-saved',
+              provider_id: 'custom',
+              model_id: body.modelId,
+              custom_base_url: body.customBaseUrl,
+              enabled: 1,
+              has_api_key: false,
+              model_available: true,
+            },
+          ],
+        };
+      },
+    });
+
+    // Registry error alert is displayed while custom endpoint action stays available
+    expect(target.textContent).toContain(
+      'Could not load the model registry. Try again.',
+    );
+    const customBtn = target.querySelector(
+      '#ai-use-custom-endpoint',
+    ) as HTMLButtonElement | null;
+    expect(customBtn).not.toBeNull();
+    customBtn!.dispatchEvent(new Event('click', { bubbles: true }));
+    mod.flushSync();
+
+    // Neutral branding: no models.dev logo image and no cloud docs link
+    expect(target.querySelector('img[src*="models.dev/logos"]')).toBeNull();
+    expect(
+      Array.from(target.querySelectorAll('a')).some((a) =>
+        a.textContent?.includes('View Documentation'),
+      ),
+    ).toBe(false);
+
+    const baseUrlInput = target.querySelector(
+      '#ai-custom-base-url',
+    ) as HTMLInputElement;
+    const modelInput = target.querySelector(
+      '#ai-custom-model-id',
+    ) as HTMLInputElement;
+    expect(baseUrlInput).not.toBeNull();
+    expect(modelInput).not.toBeNull();
+
+    baseUrlInput.value = 'http://localhost:11434/v1';
+    baseUrlInput.dispatchEvent(new Event('input', { bubbles: true }));
+    modelInput.value = 'llama3.2:latest';
+    modelInput.dispatchEvent(new Event('input', { bubbles: true }));
+    mod.flushSync();
+
+    // First Test Connection call -> renders redacted HTTP 401 failure alert
+    const testBtn = target.querySelector(
+      '#ai-test-connection',
+    ) as HTMLButtonElement;
+    expect(testBtn).not.toBeNull();
+    testBtn.dispatchEvent(new Event('click', { bubbles: true }));
+    mod.flushSync();
+    await new Promise((resolveTimer) => setTimeout(resolveTimer, 25));
+    mod.flushSync();
+
+    const failBanner = target.querySelector('#ai-test-result');
+    expect(failBanner?.getAttribute('role')).toBe('alert');
+    expect(failBanner?.textContent).toContain('HTTP 401');
+    expect(failBanner?.textContent).toContain('[REDACTED]');
+
+    // Second Test Connection call -> renders latency and resolved model status
+    testBtn.dispatchEvent(new Event('click', { bubbles: true }));
+    mod.flushSync();
+    await new Promise((resolveTimer) => setTimeout(resolveTimer, 25));
+    mod.flushSync();
+
+    const okBanner = target.querySelector('#ai-test-result');
+    expect(okBanner?.getAttribute('role')).toBe('status');
+    expect(okBanner?.textContent).toContain('37 ms');
+    expect(okBanner?.textContent).toContain('llama3.2:3b-instruct-q4_K_M');
+    expect(testedBodies[1]).toEqual({
+      providerId: 'custom',
+      modelId: 'llama3.2:latest',
+      config: {},
+      customBaseUrl: 'http://localhost:11434/v1',
+      confirmCustomBaseUrl: true,
+    });
+
+    // Saving while aiEnabled is false explicitly warns that background AI processing remains paused
+    const saveButton = Array.from(target.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.trim() === 'Save Configuration',
+    ) as HTMLButtonElement;
+    saveButton.dispatchEvent(new Event('click', { bubbles: true }));
+    mod.flushSync();
+    await new Promise((resolveTimer) => setTimeout(resolveTimer, 25));
+    mod.flushSync();
+
+    expect(savedBodies).toEqual([
+      {
+        providerId: 'custom',
+        modelId: 'llama3.2:latest',
+        config: {},
+        customBaseUrl: 'http://localhost:11434/v1',
+        confirmCustomBaseUrl: true,
+      },
+    ]);
+    expect(target.textContent).toContain(
+      'Configuration saved. Background AI processing remains paused until you enable it above.',
+    );
+    expect(target.querySelector('img[src*="models.dev/logos"]')).toBeNull();
+  });
+
+  it('reports active background AI processing when saving with aiEnabled true', async () => {
+    const { target, mod, Event } = await mountAiSettingsPage(
+      createProvidersFixture(),
+      {
+        configResponse: {
+          aiEnabled: true,
+          aiConfigured: false,
+          configs: [],
+        },
+        onPostConfig(body) {
+          return {
+            aiEnabled: true,
+            aiConfigured: true,
+            configs: [
+              {
+                id: 'cfg-active',
+                provider_id: body.providerId,
+                model_id: body.modelId,
+                custom_base_url: body.customBaseUrl,
+                enabled: 1,
+                has_api_key: false,
+                model_available: true,
+              },
+            ],
+          };
+        },
+      },
+    );
+
+    const customBtn = target.querySelector(
+      '#ai-use-custom-endpoint',
+    ) as HTMLButtonElement;
+    customBtn.dispatchEvent(new Event('click', { bubbles: true }));
+    mod.flushSync();
+
+    const baseUrlInput = target.querySelector(
+      '#ai-custom-base-url',
+    ) as HTMLInputElement;
+    const modelInput = target.querySelector(
+      '#ai-custom-model-id',
+    ) as HTMLInputElement;
+    baseUrlInput.value = 'http://127.0.0.1:11434/v1';
+    baseUrlInput.dispatchEvent(new Event('input', { bubbles: true }));
+    modelInput.value = 'qwen2.5:7b';
+    modelInput.dispatchEvent(new Event('input', { bubbles: true }));
+    mod.flushSync();
+
+    const saveButton = Array.from(target.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.trim() === 'Save Configuration',
+    ) as HTMLButtonElement;
+    saveButton.dispatchEvent(new Event('click', { bubbles: true }));
+    mod.flushSync();
+    await new Promise((resolveTimer) => setTimeout(resolveTimer, 25));
+    mod.flushSync();
+
+    expect(target.textContent).toContain(
+      'Configuration saved. Background AI processing is active.',
+    );
   });
 });

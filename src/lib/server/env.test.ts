@@ -228,11 +228,35 @@ describe('private environment configuration and guarded loader', () => {
     const source = normalizeRedditUrl('https://www.reddit.com/r/sveltejs');
     await fetchRedditSource(source);
 
+    const rssCall = fetchMock.mock.calls.find(([url]) =>
+      String(url).includes('.rss'),
+    );
+    expect(rssCall?.[1]?.headers).toMatchObject({
+      'User-Agent': 'custom:dotenv-reddit:v2.0 (by /u/tester)',
+    });
+
     const jsonCall = fetchMock.mock.calls.find(([url]) =>
       String(url).includes('.json'),
     );
     expect(jsonCall?.[1]?.headers).toMatchObject({
       'User-Agent': 'custom:dotenv-reddit:v2.0 (by /u/tester)',
+    });
+
+    fetchMock.mockClear();
+    await fetchRedditSource(source, {
+      userAgent: '  per-feed:override:v3.0 (by /u/feedowner)  ',
+    });
+    const overrideRssCall = fetchMock.mock.calls.find(([url]) =>
+      String(url).includes('.rss'),
+    );
+    const overrideJsonCall = fetchMock.mock.calls.find(([url]) =>
+      String(url).includes('.json'),
+    );
+    expect(overrideRssCall?.[1]?.headers).toMatchObject({
+      'User-Agent': 'per-feed:override:v3.0 (by /u/feedowner)',
+    });
+    expect(overrideJsonCall?.[1]?.headers).toMatchObject({
+      'User-Agent': 'per-feed:override:v3.0 (by /u/feedowner)',
     });
 
     const { POST } =

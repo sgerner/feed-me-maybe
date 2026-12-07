@@ -969,6 +969,16 @@ describe('stale-queue rejection and cross-page reader queues', () => {
     expect(
       getQueueDismissalChange('/search?q=rust+-is%3Ahidden', 'restore'),
     ).toBe(false);
+
+    // /saved vs /saved?unread=1 queue dismissal and restoration
+    expect(getQueueDismissalChange('/saved', 'read')).toBeNull();
+    expect(getQueueDismissalChange('/saved', 'unsave')).toBe(true);
+    expect(getQueueDismissalChange('/saved?unread=1&sort=ranked', 'read')).toBe(
+      true,
+    );
+    expect(getQueueDismissalChange('/saved?unread=1', 'open')).toBe(true);
+    expect(getQueueDismissalChange('/saved?unread=1', 'unread')).toBe(false);
+    expect(getQueueDismissalChange('/saved?unread=1', 'unsave')).toBe(true);
   });
 
   it('increments ArticlesQueuePagination.page when applyQueuePageResponse appends IDs and clears extended ScrollRestoreState on session reset', () => {

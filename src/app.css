@@ -97,6 +97,10 @@ mark {
   outline-offset: 3px;
 }
 
+#main-content:focus-visible {
+  outline-offset: -2px;
+}
+
 .skip-link {
   position: fixed;
   top: 1rem;
@@ -1207,20 +1211,9 @@ body:has([data-reader-return-pill]) .app-toasts-reader {
     width: 2.5rem;
   }
 
-  .reader-return-pill,
-  body:has(.reader-action-bar-tts) .reader-return-pill {
-    bottom: calc(var(--fmm-reader-bar-height) + 1.75rem);
-  }
-
   body:has(#app-sidebar) .reader-return-pill {
     left: calc(50% + (var(--fmm-sidebar-width) / 2));
     max-width: calc(100vw - var(--fmm-sidebar-width) - 2rem);
-  }
-
-  body:has([data-reader-return-pill]) .app-toasts-reader,
-  body:has(.reader-action-bar-tts):has([data-reader-return-pill])
-    .app-toasts-reader {
-    bottom: 1.25rem;
   }
 }
 
@@ -1521,6 +1514,8 @@ main::-webkit-scrollbar-thumb,
 }
 
 .glass-input {
+  position: relative;
+  z-index: 0;
   background: color-mix(
     in oklch,
     var(--color-surface-900) 58%,
@@ -1534,6 +1529,11 @@ main::-webkit-scrollbar-thumb,
     border-color var(--fmm-duration-fast) ease-out,
     box-shadow var(--fmm-duration-fast) ease-out,
     background-color var(--fmm-duration-fast) ease-out;
+}
+
+.glass-input-icon,
+:where(svg.pointer-events-none):has(+ .glass-input) {
+  z-index: 10;
 }
 
 .glass-input:focus {
@@ -1985,12 +1985,32 @@ body:has(.reader-action-bar-tts):has([data-reader-more][open]) .app-toasts {
   }
 
   body:not(:has([data-reader-more][open])):has(.reader-action-bar-tts):has(
+      [data-reader-return-pill]
+    )
+    .app-toasts {
+    bottom: calc(
+      var(--fmm-reader-bar-height) * 2 + 1rem + 3rem +
+        env(safe-area-inset-bottom)
+    );
+  }
+
+  body:not(:has([data-reader-more][open])):has(.reader-action-bar-tts):has(
       .mobile-status-strip
     )
     .app-toasts {
     bottom: calc(
       var(--fmm-reader-bar-height) * 2 + var(--fmm-mobile-status-height) +
         1rem + env(safe-area-inset-bottom)
+    );
+  }
+
+  body:not(:has([data-reader-more][open])):has(.reader-action-bar-tts):has(
+      .mobile-status-strip
+    ):has([data-reader-return-pill])
+    .app-toasts {
+    bottom: calc(
+      var(--fmm-reader-bar-height) * 2 + var(--fmm-mobile-status-height) +
+        1rem + 3rem + env(safe-area-inset-bottom)
     );
   }
 
