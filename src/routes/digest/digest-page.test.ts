@@ -22,6 +22,10 @@ import {
   type DigestArticle,
   type WeeklyDigestResult,
 } from '#lib/digest-types.ts';
+import type {
+  ShortcutKeyEvent,
+  ShortcutViewRegistration,
+} from '#lib/utils/keyboard-shortcuts.ts';
 import { hasExactVisibleLabelPrefix } from '#lib/utils/toggle-button.ts';
 
 interface ClientBundleModule {
@@ -38,11 +42,28 @@ interface ClientBundleModule {
   tick: () => Promise<void>;
   Page: unknown;
   SHORTCUT_SHELL_CONTEXT_KEY: unknown;
+  SHELL_FEED_STATE_CONTEXT_KEY: unknown;
+  cacheArticles: (scope: string, articles: unknown[]) => Promise<void>;
   cacheDigest: (
     scope: string,
     digest: { id: string; generatedAt?: number | null; payload: unknown },
   ) => Promise<void>;
   getCachedDigests: (scope: string, limit?: number) => Promise<unknown[]>;
+  getOfflineMutations: (
+    scope: string,
+  ) => Promise<
+    Array<{ articleId: string; type: string; hideOnOpen?: boolean }>
+  >;
+  persistOfflineGlobalSettings: (
+    scope: string,
+    settings: { articleOpenMode?: 'app' | 'tab'; hideOnOpen?: boolean },
+  ) => Promise<void>;
+  getToasts: () => Array<{
+    id: number;
+    message: string;
+    type: string;
+    action?: { label: string; run: () => void | Promise<void> };
+  }>;
 }
 
 interface MemoryOfflineDb {
@@ -91,6 +112,7 @@ const GLOBAL_DOM_KEYS = [
   'KeyboardEvent',
   'MouseEvent',
   'MutationObserver',
+  'matchMedia',
   'getComputedStyle',
   'requestAnimationFrame',
   'cancelAnimationFrame',
@@ -144,7 +166,7 @@ function installLinkedomDom() {
   }
 
   const parsed = parseHTML(
-    '<!doctype html><html><head></head><body><div id="app"></div></body></html>',
+    '<!doctype html><html><head></head><body><main id="main-content"><div id="app"></div></main></body></html>',
   );
   const { window, document, Event, CustomEvent } = parsed;
   const localStorage = createMemoryStorage();
@@ -155,6 +177,10 @@ function installLinkedomDom() {
   const scrollCalls: Array<{
     element: Element;
     options?: ScrollIntoViewOptions | boolean;
+  }> = [];
+  const scrollToCalls: Array<{
+    target: Element | Window;
+    options?: ScrollToOptions;
   }> = [];
 
   Object.defineProperty(window.Node.prototype, 'firstChild', {
@@ -400,7 +426,8 @@ function installLinkedomDom() {
   (
     window.Element.prototype as unknown as {
       scrollIntoView?: (options?: ScrollIntoViewOptions | boolean) => void;
-      getClientRects?: () => Array<Record<string, number>>;
+      scrollTo?: (options?: ScrollToOptions) => void;
+      getClientRects?: () => DOMRectList;
     }
   ).scrollIntoView = function (
     this: Element,
@@ -410,20 +437,54 @@ function installLinkedomDom() {
   };
   (
     window.Element.prototype as unknown as {
-      getClientRects?: () => Array<Record<string, number>>;
+      scrollTo?: (options?: ScrollToOptions) => void;
     }
-  ).getClientRects = function (this: Element) {
-    if (!this.isConnected) return [];
-    let parent = this.parentElement;
-    while (parent) {
-      if (parent.tagName === 'DETAILS' && !parent.hasAttribute('open')) {
-        return [];
+  ).scrollTo = function (this: Element, options?: ScrollToOptions) {
+    scrollToCalls.push({ target: this, options });
+  };
+  (
+    window as unknown as {
+      scrollTo?: (options?: ScrollToOptions) => void;
+    }
+  ).scrollTo = function (options?: ScrollToOptions) {
+    scrollToCalls.push({ target: window as unknown as Window, options });
+  };
+  Object.defineProperty(window.HTMLElement.prototype, 'open', {
+    configurable: true,
+    get(this: HTMLElement) {
+      return this.hasAttribute('open');
+    },
+    set(this: HTMLElement, flag: boolean) {
+      if (flag) this.setAttribute('open', '');
+      else this.removeAttribute('open');
+    },
+  });
+
+  (
+    window.Element.prototype as unknown as {
+      getClientRects?: () => DOMRectList;
+    }
+  ).getClientRects = function getClientRects(this: Element) {
+    if (!this.isConnected) return [] as unknown as DOMRectList;
+    if (this.closest('[hidden]')) return [] as unknown as DOMRectList;
+    const enclosingSummary = this.closest('summary');
+    let ancestor: Element | null = this.parentElement;
+    while (ancestor) {
+      const isDetailsOpen =
+        (ancestor as unknown as { open?: boolean }).open === true ||
+        ancestor.hasAttribute('open');
+      if (
+        ancestor.tagName === 'DETAILS' &&
+        !isDetailsOpen &&
+        enclosingSummary?.parentElement !== ancestor
+      ) {
+        return [] as unknown as DOMRectList;
       }
-      parent = parent.parentElement;
+      ancestor = ancestor.parentElement;
     }
     return [
       { top: 0, left: 0, right: 320, bottom: 80, width: 320, height: 80 },
-    ];
+    ] as unknown as DOMRectList;
   };
   const windowOpenSpy = vi.fn();
   Object.assign(window as unknown as Record<string, unknown>, {
@@ -459,6 +520,16 @@ function installLinkedomDom() {
     KeyboardEvent: window.KeyboardEvent ?? Event,
     MouseEvent: window.MouseEvent ?? Event,
     MutationObserver: window.MutationObserver,
+    matchMedia: (query: string) => ({
+      matches: false,
+      media: query,
+      onchange: null,
+      addListener() {},
+      removeListener() {},
+      addEventListener() {},
+      removeEventListener() {},
+      dispatchEvent: () => false,
+    }),
     getComputedStyle: computedStyleStub,
     requestAnimationFrame: (cb: FrameRequestCallback) =>
       setTimeout(() => cb(Date.now()), 0),
@@ -476,6 +547,7 @@ function installLinkedomDom() {
   const target = document.getElementById('app') as unknown as HTMLElement;
 
   return {
+    window: window as unknown as Window & typeof globalThis,
     document: document as unknown as Document,
     Event: Event as unknown as typeof globalThis.Event,
     localStorage,
@@ -483,6 +555,7 @@ function installLinkedomDom() {
     target,
     focusCalls,
     scrollCalls,
+    scrollToCalls,
     windowOpenSpy,
     restore() {
       for (const key of GLOBAL_DOM_KEYS) {
@@ -790,18 +863,33 @@ describe('Calm Daily Briefing consolidated client controls, snapshots, offline b
     bundlePath = join(tempDir, 'digest-page-bundle.mjs');
     const pagePath = resolve(process.cwd(), 'src/routes/digest/+page.svelte');
     const offlineStorePath = resolve(process.cwd(), 'src/lib/offline/store.ts');
+    const offlineOutboxPath = resolve(
+      process.cwd(),
+      'src/lib/offline/outbox.ts',
+    );
+    const sidebarStatePath = resolve(
+      process.cwd(),
+      'src/lib/utils/sidebar-state.ts',
+    );
     const offlineDbPath = resolve(process.cwd(), 'src/lib/offline/db.ts');
     const keyboardShortcutsPath = resolve(
       process.cwd(),
       'src/lib/utils/keyboard-shortcuts.ts',
     );
+    const toastStorePath = resolve(
+      process.cwd(),
+      'src/lib/stores/toast.svelte.ts',
+    );
 
     const wrapperSource = `
       import { mount, unmount, flushSync, tick } from 'svelte';
       import Page from ${JSON.stringify(pagePath)};
-      import { cacheDigest, getCachedDigests } from ${JSON.stringify(offlineStorePath)};
+      import { cacheArticles, cacheDigest, getCachedDigests, persistOfflineGlobalSettings } from ${JSON.stringify(offlineStorePath)};
+      import { getOfflineMutations } from ${JSON.stringify(offlineOutboxPath)};
       import { SHORTCUT_SHELL_CONTEXT_KEY } from ${JSON.stringify(keyboardShortcutsPath)};
-      export { mount, unmount, flushSync, tick, Page, SHORTCUT_SHELL_CONTEXT_KEY, cacheDigest, getCachedDigests };
+      import { SHELL_FEED_STATE_CONTEXT_KEY } from ${JSON.stringify(sidebarStatePath)};
+      import { getToasts } from ${JSON.stringify(toastStorePath)};
+      export { mount, unmount, flushSync, tick, Page, SHORTCUT_SHELL_CONTEXT_KEY, SHELL_FEED_STATE_CONTEXT_KEY, cacheArticles, cacheDigest, getCachedDigests, getOfflineMutations, persistOfflineGlobalSettings, getToasts };
     `;
 
     const result = await build({
@@ -982,6 +1070,7 @@ describe('Calm Daily Briefing consolidated client controls, snapshots, offline b
       initialUrl?: string;
       pageData?: Record<string, unknown>;
       ssrData?: Record<string, unknown>;
+      buildContext?: (mod: ClientBundleModule) => Map<unknown, unknown>;
     } = {},
   ) {
     const dom = installLinkedomDom();
@@ -1016,41 +1105,31 @@ describe('Calm Daily Briefing consolidated client controls, snapshots, offline b
       `${pathToFileURL(bundlePath).href}?t=${Date.now()}-${Math.random()}`
     )) as ClientBundleModule;
 
-    let registeredShortcutHandler:
-      | ((event: {
-          key: string;
-          shiftKey?: boolean;
-          altKey?: boolean;
-          ctrlKey?: boolean;
-          metaKey?: boolean;
-          isComposing?: boolean;
-          repeat?: boolean;
-          defaultPrevented?: boolean;
-          target?: unknown;
-          preventDefault: () => void;
-        }) => boolean)
-      | null = null;
+    let registeredViewHandler: ShortcutViewRegistration | null = null;
+    const context = new Map<unknown, unknown>([
+      [
+        mod.SHORTCUT_SHELL_CONTEXT_KEY,
+        {
+          registerViewHandler(handler: ShortcutViewRegistration) {
+            registeredViewHandler = handler;
+            return () => {
+              if (registeredViewHandler === handler) {
+                registeredViewHandler = null;
+              }
+            };
+          },
+          focusMainContent: () => false,
+        },
+      ],
+      ...(options.buildContext
+        ? Array.from(options.buildContext(mod).entries())
+        : []),
+    ]);
 
     const instance = mod.mount(mod.Page, {
       target: dom.target,
       props: options.ssrData ? { data: options.ssrData } : {},
-      context: new Map([
-        [
-          mod.SHORTCUT_SHELL_CONTEXT_KEY,
-          {
-            registerViewHandler(entry: {
-              onShortcut: NonNullable<typeof registeredShortcutHandler>;
-            }) {
-              registeredShortcutHandler = entry.onShortcut;
-              return () => {
-                if (registeredShortcutHandler === entry.onShortcut) {
-                  registeredShortcutHandler = null;
-                }
-              };
-            },
-          },
-        ],
-      ]),
+      context,
     });
     let unmounted = false;
     const unmountPage = async () => {
@@ -1094,22 +1173,55 @@ describe('Calm Daily Briefing consolidated client controls, snapshots, offline b
       return match as HTMLButtonElement;
     }
 
+    function triggerShortcut(
+      key: string,
+      overrides: Partial<ShortcutKeyEvent> = {},
+    ): boolean {
+      let defaultPrevented = false;
+      const event: ShortcutKeyEvent = {
+        key,
+        shiftKey: false,
+        altKey: false,
+        ctrlKey: false,
+        metaKey: false,
+        isComposing: false,
+        repeat: false,
+        target: dom.document.activeElement,
+        get defaultPrevented() {
+          return defaultPrevented;
+        },
+        preventDefault() {
+          defaultPrevented = true;
+        },
+        ...overrides,
+      };
+      return Boolean(registeredViewHandler?.onShortcut?.(event));
+    }
+
     function pressShortcut(key: string): {
       handled: boolean;
       defaultPrevented: boolean;
     } {
-      if (!registeredShortcutHandler) {
+      if (!registeredViewHandler?.onShortcut) {
         throw new Error('No shortcut handler registered on /digest');
       }
       let prevented = false;
-      const handled = registeredShortcutHandler({
-        key,
-        target: dom.document.activeElement,
-        defaultPrevented: false,
-        preventDefault() {
-          prevented = true;
-        },
-      });
+      const handled = Boolean(
+        registeredViewHandler.onShortcut({
+          key,
+          shiftKey: false,
+          altKey: false,
+          ctrlKey: false,
+          metaKey: false,
+          isComposing: false,
+          repeat: false,
+          target: dom.document.activeElement,
+          defaultPrevented: false,
+          preventDefault() {
+            prevented = true;
+          },
+        }),
+      );
       return { handled, defaultPrevented: prevented };
     }
 
@@ -1123,6 +1235,7 @@ describe('Calm Daily Briefing consolidated client controls, snapshots, offline b
       activateButton,
       findButtonByText,
       findButtonByAriaLabel,
+      triggerShortcut,
       pressShortcut,
     };
   }
@@ -1952,6 +2065,845 @@ describe('Calm Daily Briefing consolidated client controls, snapshots, offline b
     await ctx.unmountPage();
   });
 
+  it('filters stories from the cached global briefing when selecting a category or feed offline and resets via All feeds', async () => {
+    memoryOfflineDb.reset();
+    const now = 1_760_000_000_000;
+    const engStory1 = {
+      ...makeDigestArticle(
+        'eng-1',
+        'feed-eng-1',
+        'Systems Journal',
+        'Zero-copy SQLite WAL snapshots under load',
+        96,
+        now,
+      ),
+      feed_category: 'Engineering',
+    };
+    const engStory2 = {
+      ...makeDigestArticle(
+        'eng-2',
+        'feed-eng-2',
+        'Compiler Weekly',
+        'Incremental Cranelift codegen pass',
+        91,
+        now - 3_600_000,
+      ),
+      feed_category: 'Engineering',
+    };
+    const policyStory = {
+      ...makeDigestArticle(
+        'pol-1',
+        'feed-policy',
+        'Grid Policy Dispatch',
+        'Interconnection queue reform finalized',
+        89,
+        now - 7_200_000,
+      ),
+      feed_category: 'Policy',
+    };
+
+    const globalSevenDay = makeBriefingFixture({
+      generatedAt: now,
+      windowDays: 7,
+      headline: 'Global Weekly Synthesis',
+      allArticles: [engStory1, engStory2, policyStory],
+      totalArticles: 3,
+      totalFeeds: 3,
+      activeFeeds: [
+        { feedId: 'feed-eng-1', title: 'Systems Journal', count: 1 },
+        { feedId: 'feed-eng-2', title: 'Compiler Weekly', count: 1 },
+        { feedId: 'feed-policy', title: 'Grid Policy Dispatch', count: 1 },
+      ],
+      topStories: [
+        {
+          article: engStory1,
+          reason: 'Top systems throughput analysis.',
+          status: 'new',
+          sourceCount: 2,
+          relatedArticleIds: ['eng-1', 'pol-1'],
+        },
+      ],
+      missedStories: [
+        {
+          article: policyStory,
+          reason: 'Key regulatory update.',
+          status: 'ongoing',
+          sourceCount: 1,
+          relatedArticleIds: ['pol-1'],
+        },
+      ],
+      briefing: {
+        headline: 'Global Weekly Synthesis',
+        summary: 'Engineering and policy highlights across three feeds.',
+        topSignal: [
+          {
+            article: engStory1,
+            reason: 'Top systems throughput analysis.',
+            status: 'new',
+            sourceCount: 2,
+            relatedArticleIds: ['eng-1', 'pol-1'],
+          },
+          {
+            article: policyStory,
+            reason: 'Key regulatory update.',
+            status: 'ongoing',
+            sourceCount: 1,
+            relatedArticleIds: ['pol-1'],
+          },
+        ],
+        worthYourTime: [
+          {
+            article: engStory2,
+            reason: 'Compiler architecture deep dive.',
+            status: 'new',
+            sourceCount: 1,
+            relatedArticleIds: ['eng-2'],
+          },
+        ],
+        whatChanged: [],
+        uncertainty: [],
+      },
+    });
+
+    let isOffline = false;
+    const ctx = await mountDigestPage(
+      async () => {
+        if (isOffline) {
+          throw new TypeError('Failed to fetch');
+        }
+        return Response.json(globalSevenDay);
+      },
+      {
+        pageData: {
+          userId: 'reader',
+          feedCategories: ['Engineering', 'Policy'],
+          feeds: [
+            {
+              id: 'feed-eng-1',
+              title: 'Systems Journal',
+              category: 'Engineering',
+            },
+            {
+              id: 'feed-eng-2',
+              title: 'Compiler Weekly',
+              category: 'Engineering',
+            },
+            {
+              id: 'feed-policy',
+              title: 'Grid Policy Dispatch',
+              category: 'Policy',
+            },
+          ],
+        },
+      },
+    );
+    await ctx.flushUi();
+
+    expect(ctx.target.querySelector('[data-offline-banner]')).toBeNull();
+    expect(ctx.target.textContent).toContain(
+      'Zero-copy SQLite WAL snapshots under load',
+    );
+    expect(ctx.target.textContent).toContain(
+      'Interconnection queue reform finalized',
+    );
+
+    // Go offline and select Category: Engineering in #briefing-scope (no dedicated category cache exists)
+    isOffline = true;
+    const scopeSelect = ctx.target.querySelector(
+      '#briefing-scope',
+    ) as HTMLSelectElement;
+    scopeSelect.value = 'category:Engineering';
+    scopeSelect.dispatchEvent(
+      new ctx.target.ownerDocument.defaultView!.Event('change', {
+        bubbles: true,
+      }),
+    );
+    await ctx.flushUi();
+
+    const offlineBanner = ctx.target.querySelector(
+      '[data-offline-banner]',
+    ) as HTMLElement;
+    expect(offlineBanner).not.toBeNull();
+    const bannerText =
+      offlineBanner.textContent?.replace(/\s+/g, ' ').trim() ?? '';
+    expect(bannerText).toContain('Scoped offline cache');
+    expect(bannerText).toContain(
+      'Offline mode: showing 2 Engineering stories filtered from your cached Past 7 days briefing.',
+    );
+    const pageText = ctx.target.textContent?.replace(/\s+/g, ' ').trim() ?? '';
+    expect(pageText).toContain('Category: Engineering');
+    expect(pageText).toContain('2 stories cached offline');
+    expect(ctx.target.textContent).toContain(
+      'Zero-copy SQLite WAL snapshots under load',
+    );
+    expect(ctx.target.textContent).toContain(
+      'Incremental Cranelift codegen pass',
+    );
+    expect(ctx.target.textContent).not.toContain(
+      'Interconnection queue reform finalized',
+    );
+
+    // Verify every visible button, link, and summary label matches accessible name (WCAG 2.5.3)
+    assertAllVisibleLabelsMatchAccessibleNames(ctx.target);
+
+    // Select Feed: Grid Policy Dispatch while offline -> filters to that feed's story
+    scopeSelect.value = 'feed:feed-policy';
+    scopeSelect.dispatchEvent(
+      new ctx.target.ownerDocument.defaultView!.Event('change', {
+        bubbles: true,
+      }),
+    );
+    await ctx.flushUi();
+
+    expect(
+      ctx.target.querySelector('[data-offline-banner]')?.textContent,
+    ).toContain('Scoped offline cache');
+    expect(ctx.target.textContent).toContain(
+      'Interconnection queue reform finalized',
+    );
+    expect(ctx.target.textContent).not.toContain(
+      'Zero-copy SQLite WAL snapshots under load',
+    );
+
+    // Click inline All feeds reset button inside Scoped offline cache banner -> restores global cached briefing
+    const bannerResetBtn = ctx.target.querySelector(
+      '[data-offline-banner] button',
+    ) as HTMLButtonElement;
+    expect(bannerResetBtn?.textContent?.trim()).toBe('All feeds');
+    ctx.activateButton(bannerResetBtn);
+    await ctx.flushUi();
+
+    expect(
+      ctx.target.querySelector('[data-offline-banner]')?.textContent,
+    ).toContain('Offline cache');
+    expect(
+      ctx.target.querySelector('[data-offline-banner]')?.textContent,
+    ).not.toContain('Scoped offline cache');
+    expect(ctx.target.textContent).toContain(
+      'Zero-copy SQLite WAL snapshots under load',
+    );
+    expect(ctx.target.textContent).toContain(
+      'Interconnection queue reform finalized',
+    );
+
+    await ctx.unmountPage();
+  });
+
+  it('restores snapshot focus across empty-window unmounts, populated windows, shifted history keys, reduced motion, tab-away, and superseded fetches', async () => {
+    const now = 1_760_000_000_000;
+    const savedHistoryEntry = {
+      generatedAt: now - 86_400_000,
+      windowDays: 7,
+      headline: 'Saved Yesterday Briefing',
+      totalArticles: 3,
+      deduplicatedArticles: 2,
+      signature: 'sig-yesterday',
+    };
+    const emptyLive = makeBriefingFixture({
+      generatedAt: now,
+      windowDays: 1,
+      signature: 'sig-empty-1',
+      isHistorical: false,
+      synthesisStatus: 'empty',
+      headline: 'Quiet Past Day',
+      totalArticles: 0,
+      allArticles: [],
+      themes: [],
+      topStories: [],
+      missedStories: [],
+      activeFeeds: [],
+      briefing: {
+        headline: 'Quiet Past Day',
+        summary: 'Nothing arrived yet.',
+        topSignal: [],
+        worthYourTime: [],
+        whatChanged: [],
+        uncertainty: [],
+      },
+      history: [savedHistoryEntry],
+    });
+    const populatedSnapshot = makeBriefingFixture({
+      generatedAt: now - 86_400_000,
+      windowDays: 7,
+      signature: 'sig-yesterday',
+      isHistorical: true,
+      headline: 'Saved Yesterday Briefing',
+      history: [
+        {
+          generatedAt: now,
+          windowDays: 7,
+          headline: 'Live Seven Day Briefing',
+          totalArticles: 3,
+          deduplicatedArticles: 2,
+          signature: 'sig-live-7',
+        },
+        savedHistoryEntry,
+      ],
+    });
+    const shiftedHistorySnapshot = makeBriefingFixture({
+      generatedAt: now - 86_400_000,
+      windowDays: 7,
+      signature: 'sig-yesterday',
+      isHistorical: true,
+      headline: 'Saved Yesterday Briefing',
+      history: [
+        {
+          generatedAt: now + 60_000,
+          windowDays: 3,
+          headline: 'Newer Three Day Briefing',
+          totalArticles: 4,
+          deduplicatedArticles: 3,
+          signature: 'sig-newest-3',
+        },
+        {
+          generatedAt: now,
+          windowDays: 7,
+          headline: 'Live Seven Day Briefing',
+          totalArticles: 3,
+          deduplicatedArticles: 2,
+          signature: 'sig-live-7',
+        },
+        savedHistoryEntry,
+      ],
+    });
+    const nonHistoricalSnapshotFallback = makeBriefingFixture({
+      generatedAt: now,
+      windowDays: 7,
+      signature: 'sig-live-7',
+      isHistorical: false,
+      headline: 'Live Seven Day Briefing',
+      history: shiftedHistorySnapshot.history,
+    });
+
+    let deferredSnapshotResolve: ((res: Response) => void) | null = null;
+    let nextSnapshotMode:
+      'populated' | 'shifted' | 'non-historical' | 'deferred' = 'populated';
+
+    const ctx = await mountDigestPage(
+      async (url) => {
+        const sig = url.searchParams.get('signature');
+        const days = Number(url.searchParams.get('days') || '1');
+        if (!sig) {
+          return Response.json(
+            days === 1
+              ? emptyLive
+              : makeBriefingFixture({
+                  generatedAt: now,
+                  windowDays: days,
+                  signature: `sig-live-${days}`,
+                  isHistorical: false,
+                  headline: `Live ${days}d Briefing`,
+                  history: populatedSnapshot.history,
+                }),
+          );
+        }
+        if (nextSnapshotMode === 'deferred') {
+          return new Promise<Response>((res) => {
+            deferredSnapshotResolve = res;
+          });
+        }
+        if (nextSnapshotMode === 'shifted') {
+          return Response.json(shiftedHistorySnapshot);
+        }
+        if (nextSnapshotMode === 'non-historical') {
+          return Response.json(nonHistoricalSnapshotFallback);
+        }
+        return Response.json(populatedSnapshot);
+      },
+      { initialUrl: 'http://localhost/digest?days=1' },
+    );
+    await ctx.flushUi();
+
+    const digestHeading = ctx.document.getElementById(
+      'digest-heading',
+    ) as HTMLElement;
+    expect(digestHeading).not.toBeNull();
+    expect(digestHeading.getAttribute('tabindex')).toBe('-1');
+
+    // 1. Empty-window Briefing history aside unmounts when opening populated snapshot -> focuses Return to live briefing with preventScroll
+    expect(
+      ctx.target.querySelector('aside[aria-label="Briefing history"]'),
+    ).not.toBeNull();
+    ctx.focusCalls.length = 0;
+    ctx.scrollToCalls.length = 0;
+    const emptyWindowHistoryBtn = ctx.target.querySelector(
+      'button[data-history-signature="sig-yesterday"]',
+    ) as HTMLButtonElement;
+    ctx.activateButton(emptyWindowHistoryBtn);
+    await ctx.flushUi();
+
+    expect(
+      ctx.target.querySelector('aside[aria-label="Briefing history"]'),
+    ).toBeNull();
+    const returnBtn = ctx.findButtonByText('Return to live briefing');
+    expect(ctx.document.activeElement).toBe(returnBtn);
+    expect(ctx.focusCalls.at(-1)).toEqual({
+      element: returnBtn,
+      options: { preventScroll: true },
+    });
+    expect(ctx.scrollToCalls).toContainEqual({
+      target: ctx.document.getElementById('main-content')!,
+      options: { top: 0, behavior: 'smooth' },
+    });
+
+    // Return to live 7-day populated briefing
+    ctx.activateButton(returnBtn);
+    await ctx.flushUi();
+    expect(ctx.target.querySelector('[data-snapshot-banner]')).toBeNull();
+
+    // 2. Populated-window + shifted-index history keys + prefers-reduced-motion: reduce
+    (ctx.window as unknown as { matchMedia?: unknown }).matchMedia = (
+      query: string,
+    ) => ({
+      matches: query === '(prefers-reduced-motion: reduce)',
+      media: query,
+      addEventListener() {},
+      removeEventListener() {},
+    });
+
+    const olderBtnBeforeShift = ctx.target.querySelector(
+      'button[data-history-signature="sig-yesterday"]',
+    ) as HTMLButtonElement;
+    const liveBtnBeforeShift = ctx.target.querySelector(
+      'button[data-history-signature="sig-live-7"]',
+    ) as HTMLButtonElement;
+    expect(olderBtnBeforeShift).not.toBeNull();
+    expect(liveBtnBeforeShift).not.toBeNull();
+
+    nextSnapshotMode = 'shifted';
+    ctx.focusCalls.length = 0;
+    ctx.scrollToCalls.length = 0;
+    ctx.activateButton(olderBtnBeforeShift);
+    await ctx.flushUi();
+
+    // Signature keying keeps exact button instances connected even when prepended history shifts indices
+    expect(
+      ctx.target.querySelector(
+        'button[data-history-signature="sig-yesterday"]',
+      ),
+    ).toBe(olderBtnBeforeShift);
+    expect(
+      ctx.target.querySelector('button[data-history-signature="sig-live-7"]'),
+    ).toBe(liveBtnBeforeShift);
+    expect(olderBtnBeforeShift.isConnected).toBe(true);
+
+    const shiftedReturnBtn = ctx.findButtonByText('Return to live briefing');
+    expect(ctx.document.activeElement).toBe(shiftedReturnBtn);
+    expect(ctx.focusCalls.at(-1)).toEqual({
+      element: shiftedReturnBtn,
+      options: { preventScroll: true },
+    });
+    expect(ctx.scrollToCalls).toContainEqual({
+      target: ctx.document.getElementById('main-content')!,
+      options: { top: 0, behavior: 'auto' },
+    });
+
+    // 3. Fallback to #digest-heading when snapshot payload omits [data-snapshot-banner] (isHistorical: false)
+    nextSnapshotMode = 'non-historical';
+    ctx.focusCalls.length = 0;
+    ctx.activateButton(liveBtnBeforeShift);
+    await ctx.flushUi();
+    expect(ctx.target.querySelector('[data-snapshot-banner]')).toBeNull();
+    expect(ctx.document.activeElement).toBe(digestHeading);
+    expect(ctx.focusCalls.at(-1)).toEqual({
+      element: digestHeading,
+      options: { preventScroll: true },
+    });
+
+    // 4. Tab-away preservation while loadDigest is in flight
+    nextSnapshotMode = 'deferred';
+    ctx.activateButton(olderBtnBeforeShift);
+    const scopeSelect = ctx.document.getElementById(
+      'briefing-scope',
+    ) as HTMLSelectElement;
+    scopeSelect.focus();
+    expect(ctx.document.activeElement).toBe(scopeSelect);
+    deferredSnapshotResolve!(Response.json(populatedSnapshot));
+    await ctx.flushUi();
+    expect(ctx.document.activeElement).toBe(scopeSelect);
+
+    // 5. Stale superseded snapshot request skips scroll and focus updates
+    nextSnapshotMode = 'deferred';
+    ctx.activateButton(olderBtnBeforeShift);
+    const staleResolve = deferredSnapshotResolve!;
+    const windowSelect = ctx.document.getElementById(
+      'briefing-window',
+    ) as HTMLSelectElement;
+    windowSelect.focus();
+    windowSelect.value = '14';
+    windowSelect.dispatchEvent(new ctx.Event('change', { bubbles: true }));
+    await ctx.flushUi();
+    expect(ctx.document.activeElement).toBe(windowSelect);
+
+    ctx.focusCalls.length = 0;
+    ctx.scrollToCalls.length = 0;
+    staleResolve(Response.json(populatedSnapshot));
+    await ctx.flushUi();
+    expect(ctx.scrollToCalls).toEqual([]);
+    expect(ctx.focusCalls).toEqual([]);
+    expect(ctx.document.activeElement).toBe(windowSelect);
+
+    await ctx.unmountPage();
+  });
+
+  it('hands off final-story triage focus across Hide, Dislike, h, and x with #all-included, #digest-heading, Refresh fallbacks, closed <details>, and error rollback', async () => {
+    const now = 1_760_000_000_000;
+    const makeSingleRecommendedWithIncludedFixture = (leadId: string) => {
+      const lead = makeDigestArticle(
+        leadId,
+        'feed-alpha',
+        'Alpha Systems',
+        `Lead Story ${leadId}`,
+        95,
+        now,
+      );
+      const collapsedOnly = makeDigestArticle(
+        `${leadId}-collapsed`,
+        'feed-beta',
+        'Beta Policy',
+        `Collapsed Story ${leadId}`,
+        70,
+        now - 60_000,
+      );
+      return makeBriefingFixture({
+        generatedAt: now,
+        windowDays: 7,
+        signature: `sig-${leadId}`,
+        totalArticles: 2,
+        allArticles: [lead, collapsedOnly],
+        themes: [
+          {
+            name: 'Systems',
+            summary: 'Duplicate lead card across sections.',
+            articles: [lead],
+          },
+        ],
+        topStories: [
+          {
+            article: lead,
+            reason: 'Primary signal.',
+            status: 'new',
+            sourceCount: 1,
+            relatedArticleIds: [lead.id],
+          },
+        ],
+        missedStories: [],
+        briefing: {
+          headline: `Briefing ${leadId}`,
+          summary: 'Summary.',
+          topSignal: [
+            {
+              article: lead,
+              reason: 'Primary signal.',
+              status: 'new',
+              sourceCount: 1,
+              relatedArticleIds: [lead.id],
+            },
+          ],
+          worthYourTime: [],
+          whatChanged: [],
+          uncertainty: [],
+        },
+      });
+    };
+
+    const makeSoleStoryFixture = (
+      id: string,
+      includeClosedThemeExtra = false,
+    ) => {
+      const sole = makeDigestArticle(
+        id,
+        'feed-alpha',
+        'Alpha Systems',
+        `Sole Story ${id}`,
+        95,
+        now,
+      );
+      const closedExtra = makeDigestArticle(
+        `${id}-closed-theme`,
+        'feed-beta',
+        'Beta Policy',
+        `Closed Theme Story ${id}`,
+        80,
+        now - 30_000,
+      );
+      const allArticles = includeClosedThemeExtra
+        ? [sole, closedExtra]
+        : [sole];
+      return makeBriefingFixture({
+        generatedAt: now,
+        windowDays: 7,
+        signature: `sig-sole-${id}`,
+        totalArticles: allArticles.length,
+        allArticles,
+        themes: includeClosedThemeExtra
+          ? [
+              {
+                name: 'Closed Theme',
+                summary: 'Hidden when <details> closes.',
+                articles: [closedExtra],
+              },
+            ]
+          : [],
+        topStories: [
+          {
+            article: sole,
+            reason: 'Only visible story.',
+            status: 'new',
+            sourceCount: 1,
+            relatedArticleIds: [sole.id],
+          },
+        ],
+        missedStories: [],
+        briefing: {
+          headline: `Sole Briefing ${id}`,
+          summary: 'Single story window.',
+          topSignal: [
+            {
+              article: sole,
+              reason: 'Only visible story.',
+              status: 'new',
+              sourceCount: 1,
+              relatedArticleIds: [sole.id],
+            },
+          ],
+          worthYourTime: [],
+          whatChanged: [],
+          uncertainty: [],
+        },
+      });
+    };
+
+    let currentDigestPayload = makeBriefingFixture({ windowDays: 7 });
+    let shouldFailTriage = false;
+    let deferredTriageReject: ((err: Error) => void) | null = null;
+
+    const ctx = await mountDigestPage(async (url) => {
+      if (url.pathname === '/api/article-state') {
+        if (deferredTriageReject !== null) {
+          return new Promise<Response>((_res, rej) => {
+            deferredTriageReject = rej;
+          });
+        }
+        if (shouldFailTriage) {
+          return new Response(JSON.stringify({ error: 'Server failure' }), {
+            status: 500,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return Response.json({
+          operationId: 'op-ok',
+          changes: [
+            {
+              changed: true,
+              after: {
+                read: false,
+                saved: false,
+                hidden: true,
+                thumbsUp: false,
+                thumbsDown: false,
+              },
+            },
+          ],
+        });
+      }
+      return Response.json(currentDigestPayload);
+    });
+    await ctx.flushUi();
+
+    // 1. Prioritizes activeEl containment over stale focusedCardKey on non-final card removal
+    const firstPrimaryLink = ctx.target.querySelector(
+      '[data-digest-card="recommended:art-1"] [data-digest-primary-link]',
+    ) as HTMLAnchorElement;
+    firstPrimaryLink.focus();
+    firstPrimaryLink.dispatchEvent(new ctx.Event('focusin', { bubbles: true }));
+    await ctx.flushUi();
+
+    // Focus Hide on second recommended card (art-3) WITHOUT dispatching focusin so focusedCardKey stays recommended:art-1
+    const secondCardHideBtn = ctx.target.querySelector(
+      '[data-digest-card="recommended:art-3"] button[aria-label^="Hide "]',
+    ) as HTMLButtonElement;
+    secondCardHideBtn.focus();
+    secondCardHideBtn.dispatchEvent(new ctx.Event('click', { bubbles: true }));
+    await ctx.flushUi();
+
+    expect(ctx.document.activeElement).not.toBe(ctx.document.body);
+    expect(
+      ctx.document.activeElement?.hasAttribute('data-digest-primary-link'),
+    ).toBe(true);
+
+    async function loadFixture(nextPayload: WeeklyDigestResult) {
+      currentDigestPayload = nextPayload;
+      const refreshBtn = ctx.findButtonByAriaLabel('Refresh briefing');
+      ctx.activateButton(refreshBtn);
+      await ctx.flushUi();
+    }
+
+    // 2. Collapsed All included fallback (digest.totalArticles > 0) across Hide, Dislike, h, and x (including duplicate section cards)
+    for (const triggerMode of ['Hide', 'Dislike', 'h', 'x'] as const) {
+      await loadFixture(
+        makeSingleRecommendedWithIncludedFixture(`inc-${triggerMode}`),
+      );
+      ctx.focusCalls.length = 0;
+      ctx.scrollCalls.length = 0;
+
+      if (triggerMode === 'Hide') {
+        const themeHideBtn = ctx.target.querySelector(
+          `[data-digest-card="theme:0:inc-${triggerMode}"] button[aria-label^="Hide "]`,
+        ) as HTMLButtonElement;
+        ctx.activateButton(themeHideBtn);
+      } else if (triggerMode === 'Dislike') {
+        const recDislikeBtn = ctx.target.querySelector(
+          `[data-digest-card="recommended:inc-${triggerMode}"] button[aria-label^="Dislike and hide "]`,
+        ) as HTMLButtonElement;
+        ctx.activateButton(recDislikeBtn);
+      } else {
+        const primaryLink = ctx.target.querySelector(
+          `[data-digest-card="recommended:inc-${triggerMode}"] [data-digest-primary-link]`,
+        ) as HTMLAnchorElement;
+        primaryLink.focus();
+        expect(ctx.triggerShortcut(triggerMode)).toBe(true);
+      }
+      await ctx.flushUi();
+
+      const allIncludedHeading = ctx.document.getElementById(
+        'all-included',
+      ) as HTMLElement;
+      expect(allIncludedHeading).not.toBeNull();
+      expect(ctx.document.activeElement).toBe(allIncludedHeading);
+      expect(ctx.scrollCalls).toContainEqual({
+        element: allIncludedHeading,
+        options: { behavior: 'smooth', block: 'start' },
+      });
+      expect(ctx.focusCalls.at(-1)).toEqual({
+        element: allIncludedHeading,
+        options: { preventScroll: true },
+      });
+    }
+
+    // 3. Closed <details> returns empty getClientRects() for hidden content (while keeping <summary> visible) -> falls back to #all-included
+    await loadFixture(makeSoleStoryFixture('closed-details', true));
+    const relatedThemesDetails = ctx.target.querySelector(
+      'aside[aria-label="Themes and source coverage"] details',
+    ) as HTMLElement;
+    relatedThemesDetails.removeAttribute('open');
+    Object.defineProperty(relatedThemesDetails, 'open', {
+      configurable: true,
+      get: () => false,
+      set: () => {},
+    });
+    const closedSummary = relatedThemesDetails.querySelector(
+      'summary',
+    ) as HTMLElement;
+    const closedCard = ctx.target.querySelector(
+      '[data-digest-card="theme:0:closed-details-closed-theme"]',
+    ) as HTMLElement;
+    expect(closedSummary.getClientRects()).toHaveLength(1);
+    expect(closedCard.getClientRects()).toHaveLength(0);
+
+    const soleHideWithClosedTheme = ctx.target.querySelector(
+      '[data-digest-card="recommended:closed-details"] button[aria-label^="Hide "]',
+    ) as HTMLButtonElement;
+    ctx.activateButton(soleHideWithClosedTheme);
+    await ctx.flushUi();
+    expect(ctx.document.activeElement).toBe(
+      ctx.document.getElementById('all-included'),
+    );
+
+    // 4. Empty-briefing fallback (digest.totalArticles === 0) across Hide, Dislike, h, and x -> scrolls to top and focuses #digest-heading
+    for (const triggerMode of ['Hide', 'Dislike', 'h', 'x'] as const) {
+      await loadFixture(makeSoleStoryFixture(`empty-${triggerMode}`));
+      ctx.focusCalls.length = 0;
+      ctx.scrollToCalls.length = 0;
+
+      if (triggerMode === 'Hide') {
+        const btn = ctx.findButtonByAriaLabel(
+          `Hide Sole Story empty-${triggerMode}`,
+        );
+        ctx.activateButton(btn);
+      } else if (triggerMode === 'Dislike') {
+        const btn = ctx.findButtonByAriaLabel(
+          `Dislike and hide Sole Story empty-${triggerMode}`,
+        );
+        ctx.activateButton(btn);
+      } else {
+        const link = ctx.target.querySelector(
+          `[data-digest-card="recommended:empty-${triggerMode}"] [data-digest-primary-link]`,
+        ) as HTMLAnchorElement;
+        link.focus();
+        expect(ctx.triggerShortcut(triggerMode)).toBe(true);
+      }
+      await ctx.flushUi();
+
+      const digestHeading = ctx.document.getElementById(
+        'digest-heading',
+      ) as HTMLElement;
+      expect(ctx.document.getElementById('all-included')).toBeNull();
+      expect(ctx.document.activeElement).toBe(digestHeading);
+      expect(ctx.focusCalls.at(-1)).toEqual({
+        element: digestHeading,
+        options: { preventScroll: true },
+      });
+      expect(ctx.scrollToCalls).toContainEqual({
+        target: ctx.document.getElementById('main-content')!,
+        options: { top: 0, behavior: 'smooth' },
+      });
+    }
+
+    // 5. Falls back to Refresh briefing when #digest-heading is hidden
+    await loadFixture(makeSoleStoryFixture('refresh-fallback'));
+    const headingEl = ctx.document.getElementById(
+      'digest-heading',
+    ) as HTMLElement;
+    headingEl.setAttribute('hidden', '');
+    ctx.activateButton(
+      ctx.findButtonByAriaLabel('Hide Sole Story refresh-fallback'),
+    );
+    await ctx.flushUi();
+    expect(ctx.document.activeElement).toBe(
+      ctx.findButtonByAriaLabel('Refresh briefing'),
+    );
+    headingEl.removeAttribute('hidden');
+
+    // 6. Error rollback restores previousDigest and refocuses restored card [data-digest-primary-link], while respecting tab-away
+    await loadFixture(makeSoleStoryFixture('rollback-err'));
+    shouldFailTriage = true;
+    ctx.focusCalls.length = 0;
+    ctx.activateButton(
+      ctx.findButtonByAriaLabel('Hide Sole Story rollback-err'),
+    );
+    await ctx.flushUi();
+
+    const restoredLink = ctx.target.querySelector(
+      '[data-digest-card="recommended:rollback-err"] [data-digest-primary-link]',
+    ) as HTMLAnchorElement;
+    expect(restoredLink).not.toBeNull();
+    expect(ctx.document.activeElement).toBe(restoredLink);
+    expect(ctx.focusCalls.at(-1)).toEqual({
+      element: restoredLink,
+      options: { preventScroll: true },
+    });
+
+    // Tab away during in-flight triage failure -> keeps user focus on #briefing-scope
+    shouldFailTriage = false;
+    deferredTriageReject = () => undefined;
+    ctx.activateButton(
+      ctx.findButtonByAriaLabel('Dislike and hide Sole Story rollback-err'),
+    );
+    await ctx.flushUi();
+    const scopeSelect = ctx.document.getElementById(
+      'briefing-scope',
+    ) as HTMLSelectElement;
+    scopeSelect.focus();
+    const rejectFn = deferredTriageReject as (err: Error) => void;
+    deferredTriageReject = null;
+    rejectFn(new Error('Network failure'));
+    await ctx.flushUi();
+    expect(ctx.document.activeElement).toBe(scopeSelect);
+
+    await ctx.unmountPage();
+  });
+
   it('renders LoadingState and active Cancel button during Retry after initial error and Return to live briefing from snapshotUnavailable without flashing Quiet window or zero stories', async () => {
     memoryOfflineDb.reset();
 
@@ -2461,6 +3413,861 @@ describe('Calm Daily Briefing consolidated client controls, snapshots, offline b
     );
 
     ctx.document.body.removeEventListener('click', onBodyClick);
+    await ctx.unmountPage();
+  });
+
+  it('skips live clustering on /digest?signature=... SSR loads when snapshots store clusters while keeping all included stories searchable and filterable online', async () => {
+    const { createTestDb } = await import('#lib/server/db/test-db.ts');
+    const { getWeeklyDigestArticles } = await import('#lib/server/digest.ts');
+    const { load: loadDigestSsr } = await import('./+page.server');
+
+    const testDb = createTestDb('feed-me-maybe-digest-ssr-clusters-');
+    try {
+      const db = testDb.db;
+      const now = Date.UTC(2026, 11, 5, 12, 0, 0);
+      db.prepare(
+        'INSERT INTO feeds (id, url, title, category, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)',
+      ).run(
+        'ssr-feed-a',
+        'https://ssr-a.example.com/rss',
+        'Alpha Systems',
+        'Tech',
+        now,
+        now,
+      );
+      db.prepare(
+        'INSERT INTO feeds (id, url, title, category, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)',
+      ).run(
+        'ssr-feed-b',
+        'https://ssr-b.example.com/rss',
+        'Beta Research',
+        'Tech',
+        now,
+        now,
+      );
+
+      const nouns = [
+        'acoustic',
+        'ballistic',
+        'cryogenic',
+        'dielectric',
+        'ephemeris',
+        'photonic',
+        'geodesic',
+        'hydraulic',
+      ];
+      const topics = [
+        'aperture',
+        'busbar',
+        'cathode',
+        'dosimeter',
+        'encoder',
+        'flywheel',
+        'gimbal',
+        'heatsink',
+        'inductor',
+      ];
+      const insertArt = db.prepare(
+        `INSERT INTO articles
+           (id, feed_id, url, title, summary, published_at, fetched_at,
+            heuristic_score, combined_score, categories, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '["tech"]', ?, ?)`,
+      );
+      for (let i = 1; i <= 68; i += 1) {
+        const id = `ssr-art-${String(i).padStart(2, '0')}`;
+        const feedId = i % 2 === 1 ? 'ssr-feed-a' : 'ssr-feed-b';
+        const ts = now - i * 60_000;
+        const score = 96 - i * 0.5;
+        insertArt.run(
+          id,
+          feedId,
+          `https://${feedId}.example.com/${id}`,
+          `${nouns[(i - 1) % nouns.length]} ${topics[Math.floor((i - 1) / nouns.length) % topics.length]} bulletin ${i}`,
+          `Detailed summary for ${id}.`,
+          ts,
+          ts,
+          score,
+          score,
+          now,
+          now,
+        );
+      }
+
+      const initial = await getWeeklyDigestArticles({
+        now,
+        windowDays: 7,
+        forceRefresh: true,
+      });
+
+      // Persist a custom cluster grouping ssr-art-01 with deep-tail ssr-art-68 (unrelated title/URL)
+      // in calm_daily_briefing_history to prove loadDigestSsr reuses stored clusters without deduplicateDigestArticles!
+      const histRow = db
+        .prepare(
+          "SELECT value FROM app_settings WHERE key = 'calm_daily_briefing_history'",
+        )
+        .get() as { value: string };
+      const hist = JSON.parse(histRow.value) as Array<{
+        signature: string;
+        deduplicatedArticles: number;
+        clusters?: Array<{
+          id: string;
+          representativeId: string;
+          articleIds: string[];
+          feedIds: string[];
+        }>;
+      }>;
+      const customClusters = [
+        ...(hist[0]!.clusters ?? []),
+        {
+          id: 'ssr-art-01',
+          representativeId: 'ssr-art-01',
+          articleIds: ['ssr-art-01', 'ssr-art-68'],
+          feedIds: ['ssr-feed-a', 'ssr-feed-b'],
+        },
+      ];
+      hist[0]!.clusters = customClusters;
+      hist[0]!.deduplicatedArticles = 67;
+      db.prepare(
+        "UPDATE app_settings SET value = ? WHERE key = 'calm_daily_briefing_history'",
+      ).run(JSON.stringify(hist));
+
+      const ssrLoaded = (await loadDigestSsr({
+        locals: { sessionId: 'sess-ssr' },
+        url: new URL(
+          `http://localhost/digest?days=7&signature=${encodeURIComponent(initial.signature)}`,
+        ),
+      } as never)) as WeeklyDigestResult;
+
+      expect(ssrLoaded.isHistorical).toBe(true);
+      // Online view retains all 68 stories (unbounded) so search, source filter, and cluster filter find tail stories!
+      expect(ssrLoaded.allArticles).toHaveLength(68);
+      expect(ssrLoaded.deduplicatedArticles).toBe(67);
+      expect(ssrLoaded.briefing.topSignal[0]?.article.id).toBe('ssr-art-01');
+      expect(ssrLoaded.briefing.topSignal[0]?.relatedArticleIds).toEqual([
+        'ssr-art-01',
+        'ssr-art-68',
+      ]);
+
+      const ctx = await mountDigestPage(async () => Response.json(ssrLoaded), {
+        initialUrl: `http://localhost/digest?days=7&signature=${encodeURIComponent(initial.signature)}`,
+        ssrData: ssrLoaded as unknown as Record<string, unknown>,
+      });
+      await ctx.flushUi();
+
+      // Default showAll is false, Browse button shows full 68 count, and local search finds tail item #68!
+      const browseBtn = [
+        ...ctx.target.querySelectorAll(
+          'section[aria-labelledby="all-included"] button',
+        ),
+      ].find((btn) => btn.textContent?.includes('Browse')) as HTMLButtonElement;
+      expect(browseBtn?.textContent?.trim()).toBe('Browse 68');
+      ctx.activateButton(browseBtn);
+      await ctx.flushUi();
+
+      const searchInput = ctx.target.querySelector(
+        '#all-included-search',
+      ) as HTMLInputElement;
+      expect(searchInput).not.toBeNull();
+      searchInput.value = 'bulletin 68';
+      searchInput.dispatchEvent(new ctx.Event('input', { bubbles: true }));
+      await ctx.flushUi();
+
+      const matchedIds = [
+        ...ctx.target.querySelectorAll(
+          'section[aria-labelledby="all-included"] article[data-article-id]',
+        ),
+      ].map((el) => el.getAttribute('data-article-id'));
+      expect(matchedIds).toEqual(['ssr-art-68']);
+
+      await ctx.unmountPage();
+    } finally {
+      testDb.cleanup();
+    }
+  });
+
+  it('populates #briefing-scope from SHELL_FEED_STATE_CONTEXT_KEY offline, queues open mutations in outbox, and keeps hidden stories excluded on reload', async () => {
+    const openCachedArticle = vi.fn(async () => undefined);
+    const offlineFixture = makeBriefingFixture({
+      generatedAt: 1_760_100_000_000,
+      windowDays: 7,
+      headline: 'Offline Reconciled Briefing',
+    });
+
+    const ctx = await mountDigestPage(
+      async () => {
+        throw new TypeError('Failed to fetch');
+      },
+      {
+        pageData: {
+          userId: 'offline-reader',
+          offlineFallback: true,
+          feeds: [],
+          feedCategories: [],
+        },
+        buildContext: (mod) =>
+          new Map<unknown, unknown>([
+            ['openCachedArticle', openCachedArticle],
+            [
+              mod.SHELL_FEED_STATE_CONTEXT_KEY,
+              {
+                getFeeds: () => [
+                  {
+                    id: 'feed-alpha',
+                    title: 'Alpha Systems',
+                    category: 'Work',
+                    unread_count: 2,
+                    enabled: 1,
+                  },
+                  {
+                    id: 'feed-beta',
+                    title: 'Beta Policy',
+                    category: 'Tech',
+                    unread_count: 1,
+                    enabled: 1,
+                  },
+                  {
+                    id: 'feed-paused',
+                    title: 'Paused Archive',
+                    category: 'Archive',
+                    unread_count: 4,
+                    enabled: 0,
+                  },
+                ],
+                getFeedCategories: () => ['Work', 'Tech', 'Archive'],
+                getSavedSearches: () => [],
+                getUserId: () => 'offline-reader',
+                getTotalFeeds: () => 3,
+                getPausedFeeds: () => 1,
+              },
+            ],
+          ]),
+      },
+    );
+
+    vi.stubGlobal('navigator', { onLine: false });
+    await ctx.mod.persistOfflineGlobalSettings('offline-reader', {
+      articleOpenMode: 'app',
+      hideOnOpen: false,
+    });
+    await ctx.mod.cacheArticles(
+      'offline-reader',
+      offlineFixture.allArticles.map((article) => ({
+        ...article,
+        content: `<p>Offline body for ${article.id}</p>`,
+        read: false,
+        saved: false,
+        hidden: false,
+      })),
+    );
+    await ctx.mod.cacheDigest('offline-reader', {
+      id: 'briefing-all-7',
+      generatedAt: offlineFixture.generatedAt,
+      payload: offlineFixture,
+    });
+
+    // Retry while offline to load the cached briefing
+    ctx.activateButton(ctx.findButtonByText('Retry'));
+    await ctx.flushUi();
+
+    expect(ctx.target.querySelector('h1')?.textContent?.trim()).toBe(
+      'Offline Reconciled Briefing',
+    );
+
+    // 1. #briefing-scope lists categories and active feeds from SHELL_FEED_STATE_CONTEXT_KEY while excluding paused feeds from feed options
+    const scopeSelect = ctx.target.querySelector(
+      '#briefing-scope',
+    ) as HTMLSelectElement;
+    const scopeOptionValues = Array.from(
+      scopeSelect.querySelectorAll('option'),
+    ).map((opt) => opt.getAttribute('value'));
+    expect(scopeOptionValues).toContain('category:Work');
+    expect(scopeOptionValues).toContain('category:Tech');
+    expect(scopeOptionValues).toContain('feed:feed-alpha');
+    expect(scopeOptionValues).toContain('feed:feed-beta');
+    expect(scopeOptionValues).not.toContain('feed:feed-paused');
+
+    // 2. Opening a story link offline opens the offline modal AND queues an 'open' mutation in outbox
+    const art1Link = ctx.target.querySelector(
+      'a[href*="/articles/art-1"]',
+    ) as HTMLAnchorElement;
+    expect(art1Link).not.toBeNull();
+    const clickEvt = new ctx.Event('click', {
+      bubbles: true,
+      cancelable: true,
+    });
+    Object.defineProperty(clickEvt, 'button', { value: 0 });
+    art1Link.dispatchEvent(clickEvt);
+    await ctx.flushUi();
+
+    expect(openCachedArticle).toHaveBeenCalledTimes(1);
+    const mutationsAfterOpen =
+      await ctx.mod.getOfflineMutations('offline-reader');
+    expect(mutationsAfterOpen).toContainEqual(
+      expect.objectContaining({
+        articleId: 'art-1',
+        type: 'open',
+        hideOnOpen: false,
+      }),
+    );
+
+    // Close modal if open, then hide art-3 ("Worth your time" story) and save art-1 offline
+    const closeModalBtn = Array.from(
+      ctx.target.querySelectorAll('button'),
+    ).find((btn) => btn.getAttribute('aria-label') === 'Close');
+    if (closeModalBtn) {
+      ctx.activateButton(closeModalBtn as HTMLButtonElement);
+      await ctx.flushUi();
+    }
+
+    const art3HideBtn = Array.from(ctx.target.querySelectorAll('button')).find(
+      (btn) =>
+        btn.getAttribute('aria-label')?.includes('Hide') &&
+        btn
+          .closest('article')
+          ?.textContent?.includes(offlineFixture.allArticles[2]!.title),
+    ) as HTMLButtonElement;
+    expect(art3HideBtn).toBeDefined();
+    ctx.activateButton(art3HideBtn);
+    await ctx.flushUi();
+
+    await ctx.unmountPage();
+
+    // 3. Remount /digest offline -> hidden story art-3 stays excluded across worthYourTime and allArticles, while art-1 read state stays synced
+    const remounted = await mountDigestPage(
+      async () => {
+        throw new TypeError('Failed to fetch');
+      },
+      {
+        pageData: {
+          userId: 'offline-reader',
+          offlineFallback: true,
+          feeds: [],
+          feedCategories: [],
+        },
+      },
+    );
+    vi.stubGlobal('navigator', { onLine: false });
+    await remounted.flushUi();
+
+    expect(remounted.target.textContent).not.toContain(
+      offlineFixture.allArticles[2]!.title,
+    );
+    expect(remounted.target.textContent).toContain(
+      offlineFixture.allArticles[0]!.title,
+    );
+
+    await remounted.unmountPage();
+  });
+
+  it('honors feed_open_mode and external_url across primary click, modified click, auxclick, Open source, disliked guard, and offline outbox fallback', async () => {
+    const now = 1_700_000_000_000;
+    const artTab: DigestArticle = {
+      ...makeDigestArticle(
+        'art-tab',
+        'feed-alpha',
+        'Alpha Systems',
+        'Tab-First Story',
+        95,
+        now,
+      ),
+      url: 'https://aggregator.example/item/1',
+      external_url: 'https://publisher.example/story-1',
+      feed_open_mode: 'tab',
+    };
+    const artAppOverride: DigestArticle = {
+      ...makeDigestArticle(
+        'art-app-override',
+        'feed-beta',
+        'Beta Policy',
+        'App-Override Story',
+        90,
+        now - 1_000,
+      ),
+      url: 'https://aggregator.example/item/2',
+      external_url: 'https://publisher.example/story-2',
+      feed_open_mode: 'app',
+    };
+    const artDisliked: DigestArticle = {
+      ...makeDigestArticle(
+        'art-disliked',
+        'feed-alpha',
+        'Alpha Systems',
+        'Rejected Story',
+        85,
+        now - 2_000,
+      ),
+      url: 'https://aggregator.example/item/3',
+      external_url: 'https://publisher.example/story-3',
+      feed_open_mode: 'tab',
+      thumbs_down: 1,
+    };
+
+    const briefingFixture = makeBriefingFixture({
+      generatedAt: now,
+      windowDays: 7,
+      allArticles: [artTab, artAppOverride, artDisliked],
+      themes: [],
+      missedStories: [],
+      topStories: [
+        {
+          article: artTab,
+          reason: 'Primary tab story.',
+          status: 'new',
+          sourceCount: 1,
+          relatedArticleIds: ['art-tab'],
+        },
+        {
+          article: artAppOverride,
+          reason: 'Explicit app override.',
+          status: 'ongoing',
+          sourceCount: 1,
+          relatedArticleIds: ['art-app-override'],
+        },
+        {
+          article: artDisliked,
+          reason: 'Disliked story.',
+          status: 'new',
+          sourceCount: 1,
+          relatedArticleIds: ['art-disliked'],
+        },
+      ],
+      briefing: {
+        headline: 'Open Mode Briefing',
+        summary: 'Checks external opens.',
+        topSignal: [
+          {
+            article: artTab,
+            reason: 'Primary tab story.',
+            status: 'new',
+            sourceCount: 1,
+            relatedArticleIds: ['art-tab'],
+          },
+          {
+            article: artAppOverride,
+            reason: 'Explicit app override.',
+            status: 'ongoing',
+            sourceCount: 1,
+            relatedArticleIds: ['art-app-override'],
+          },
+          {
+            article: artDisliked,
+            reason: 'Disliked story.',
+            status: 'new',
+            sourceCount: 1,
+            relatedArticleIds: ['art-disliked'],
+          },
+        ],
+        worthYourTime: [],
+        whatChanged: [],
+        uncertainty: [],
+      },
+    });
+
+    const openApiCalls: Array<{ id: string; hideOnOpen: unknown }> = [];
+    let failOpenNetwork = false;
+
+    const ctx = await mountDigestPage(
+      async (url, init) => {
+        if (url.pathname === '/api/interactions') {
+          if (failOpenNetwork) {
+            throw new TypeError('Failed to fetch');
+          }
+          const parsedBody = init?.body
+            ? (JSON.parse(String(init.body)) as {
+                articleId: string;
+                type: string;
+                hideOnOpen?: boolean;
+              })
+            : null;
+          if (parsedBody?.type === 'open') {
+            openApiCalls.push({
+              id: parsedBody.articleId,
+              hideOnOpen: parsedBody.hideOnOpen,
+            });
+          }
+          return Response.json({ ok: true, hidden: parsedBody?.hideOnOpen });
+        }
+        return Response.json(briefingFixture);
+      },
+      {
+        pageData: {
+          globalSettings: {
+            articleOpenMode: 'tab',
+            hideOnOpen: true,
+          },
+        },
+      },
+    );
+    await ctx.flushUi();
+
+    const windowOpenSpy = ctx.windowOpenSpy;
+
+    const tabCard = ctx.target.querySelector(
+      'section[aria-labelledby="start-here"] article[data-article-id="art-tab"]',
+    ) as HTMLElement;
+    const appCard = ctx.target.querySelector(
+      'section[aria-labelledby="start-here"] article[data-article-id="art-app-override"]',
+    ) as HTMLElement;
+    const dislikedCard = ctx.target.querySelector(
+      'section[aria-labelledby="start-here"] article[data-article-id="art-disliked"]',
+    ) as HTMLElement;
+
+    const tabPrimaryLink = tabCard.querySelector(
+      '[data-digest-primary-link]',
+    ) as HTMLAnchorElement;
+    const appPrimaryLink = appCard.querySelector(
+      '[data-digest-primary-link]',
+    ) as HTMLAnchorElement;
+    const appOpenSourceLink = [...appCard.querySelectorAll('a')].find((a) =>
+      a.textContent?.includes('Open source'),
+    ) as HTMLAnchorElement;
+    const dislikedPrimaryLink = dislikedCard.querySelector(
+      '[data-digest-primary-link]',
+    ) as HTMLAnchorElement;
+
+    // Primary href honors feed_open_mode ('tab' vs explicit 'app' overriding global 'tab') and prefers external_url
+    expect(tabPrimaryLink.getAttribute('href')).toBe(
+      'https://publisher.example/story-1',
+    );
+    expect(appPrimaryLink.getAttribute('href')).toMatch(
+      /^\/articles\/art-app-override\?/,
+    );
+    expect(appOpenSourceLink.getAttribute('href')).toBe(
+      'https://publisher.example/story-2',
+    );
+
+    // Primary click on tab-mode card opens external_url in new tab and records open intent
+    const clickEv = Object.assign(
+      new ctx.Event('click', { bubbles: true, cancelable: true }),
+      {
+        button: 0,
+        altKey: false,
+        metaKey: false,
+        ctrlKey: false,
+        shiftKey: false,
+      },
+    );
+    tabPrimaryLink.dispatchEvent(clickEv);
+    await ctx.flushUi();
+
+    expect(clickEv.defaultPrevented).toBe(true);
+    expect(windowOpenSpy).toHaveBeenCalledWith(
+      'https://publisher.example/story-1',
+      '_blank',
+      'noopener,noreferrer',
+    );
+    expect(ctx.bridge.gotoCalls).toEqual([]);
+    expect(openApiCalls).toEqual([{ id: 'art-tab', hideOnOpen: true }]);
+
+    // Modified click (metaKey) and middle-click (auxclick button 1) on tab-mode card record open without window.open
+    windowOpenSpy.mockClear();
+    const metaClickEv = Object.assign(
+      new ctx.Event('click', { bubbles: true, cancelable: true }),
+      {
+        button: 0,
+        altKey: false,
+        metaKey: true,
+        ctrlKey: false,
+        shiftKey: false,
+      },
+    );
+    tabPrimaryLink.dispatchEvent(metaClickEv);
+    await ctx.flushUi();
+    expect(windowOpenSpy).not.toHaveBeenCalled();
+    expect(openApiCalls).toHaveLength(2);
+
+    const auxClickEv = Object.assign(
+      new ctx.Event('auxclick', { bubbles: true, cancelable: true }),
+      { button: 1, altKey: false },
+    );
+    tabPrimaryLink.dispatchEvent(auxClickEv);
+    await ctx.flushUi();
+    expect(openApiCalls).toHaveLength(3);
+
+    // Open source link click & auxclick on app-mode card still record external open
+    appOpenSourceLink.dispatchEvent(
+      Object.assign(
+        new ctx.Event('click', { bubbles: true, cancelable: true }),
+        {
+          button: 0,
+          altKey: false,
+          metaKey: false,
+          ctrlKey: false,
+          shiftKey: false,
+        },
+      ),
+    );
+    appOpenSourceLink.dispatchEvent(
+      Object.assign(
+        new ctx.Event('auxclick', { bubbles: true, cancelable: true }),
+        { button: 1, altKey: false },
+      ),
+    );
+    await ctx.flushUi();
+    expect(openApiCalls.slice(3)).toEqual([
+      { id: 'art-app-override', hideOnOpen: true },
+      { id: 'art-app-override', hideOnOpen: true },
+    ]);
+
+    // Keyboard 'o' on app-override card navigates in-app; keyboard 'v' forces external tab open with external_url
+    appPrimaryLink.focus();
+    expect(ctx.pressShortcut('o')).toEqual({
+      handled: true,
+      defaultPrevented: true,
+    });
+    await ctx.flushUi();
+    expect(
+      ctx.bridge.gotoCalls.some((href) =>
+        href.startsWith('/articles/art-app-override?'),
+      ),
+    ).toBe(true);
+
+    appPrimaryLink.focus();
+    windowOpenSpy.mockClear();
+    expect(ctx.pressShortcut('v')).toEqual({
+      handled: true,
+      defaultPrevented: true,
+    });
+    await ctx.flushUi();
+    expect(windowOpenSpy).toHaveBeenCalledWith(
+      'https://publisher.example/story-2',
+      '_blank',
+      'noopener,noreferrer',
+    );
+    expect(openApiCalls.at(-1)).toEqual({
+      id: 'art-app-override',
+      hideOnOpen: true,
+    });
+
+    // Disliked story skips recording open intent via shouldRecordArticleOpen
+    const openCountBeforeDisliked = openApiCalls.length;
+    dislikedPrimaryLink.focus();
+    windowOpenSpy.mockClear();
+    expect(ctx.pressShortcut('o')).toEqual({
+      handled: true,
+      defaultPrevented: true,
+    });
+    await ctx.flushUi();
+    expect(windowOpenSpy).toHaveBeenCalledWith(
+      'https://publisher.example/story-3',
+      '_blank',
+      'noopener,noreferrer',
+    );
+    expect(openApiCalls).toHaveLength(openCountBeforeDisliked);
+
+    // Offline / network-failure external open queues outbox 'open' mutation and updates cached digest read/hidden flags
+    failOpenNetwork = true;
+    tabPrimaryLink.focus();
+    ctx.pressShortcut('v');
+    await ctx.flushUi();
+    const outboxRecords = [
+      ...(memoryOfflineDb.stores.get('outbox')?.values() ?? []),
+    ] as Array<{ articleId: string; type: string; hideOnOpen?: boolean }>;
+    expect(outboxRecords).toContainEqual(
+      expect.objectContaining({
+        articleId: 'art-tab',
+        type: 'open',
+        hideOnOpen: true,
+      }),
+    );
+
+    await ctx.unmountPage();
+  });
+
+  it('prunes hidden and disliked stories from cached IndexedDB digests, syncs triage flags, and restores cached briefing on Undo', async () => {
+    const now = 1_700_000_000_000;
+    const artOne = makeDigestArticle(
+      'art-one',
+      'feed-alpha',
+      'Alpha Systems',
+      'First Briefing Story',
+      94,
+      now,
+    );
+    const artTwo = makeDigestArticle(
+      'art-two',
+      'feed-beta',
+      'Beta Policy',
+      'Second Briefing Story',
+      89,
+      now - 1_000,
+    );
+
+    const twoStoryBriefing = makeBriefingFixture({
+      generatedAt: now,
+      windowDays: 7,
+      headline: 'Two-Story Cached Briefing',
+      allArticles: [artOne, artTwo],
+      themes: [],
+      missedStories: [],
+      topStories: [
+        {
+          article: artOne,
+          reason: 'Lead story.',
+          status: 'new',
+          sourceCount: 1,
+          relatedArticleIds: ['art-one'],
+        },
+        {
+          article: artTwo,
+          reason: 'Runner-up story.',
+          status: 'ongoing',
+          sourceCount: 1,
+          relatedArticleIds: ['art-two'],
+        },
+      ],
+      briefing: {
+        headline: 'Two-Story Cached Briefing',
+        summary: 'Tests offline digest pruning and undo.',
+        topSignal: [
+          {
+            article: artOne,
+            reason: 'Lead story.',
+            status: 'new',
+            sourceCount: 1,
+            relatedArticleIds: ['art-one'],
+          },
+          {
+            article: artTwo,
+            reason: 'Runner-up story.',
+            status: 'ongoing',
+            sourceCount: 1,
+            relatedArticleIds: ['art-two'],
+          },
+        ],
+        worthYourTime: [],
+        whatChanged: [],
+        uncertainty: [],
+      },
+    });
+
+    const operations = new Map<string, string>();
+    let opCounter = 0;
+    let isOffline = false;
+
+    const ctx = await mountDigestPage(async (url, init) => {
+      if (isOffline) {
+        throw new TypeError('Failed to fetch');
+      }
+      if (url.pathname === '/api/article-state') {
+        const parsed = JSON.parse(String(init?.body || '{}')) as {
+          articleId: string;
+          action: string;
+        };
+        const operationId = `op-${++opCounter}`;
+        operations.set(operationId, parsed.articleId);
+        return Response.json({
+          operationId,
+          changes: [{ changed: true }],
+        });
+      }
+      if (url.pathname === '/api/article-state/undo') {
+        const parsed = JSON.parse(String(init?.body || '{}')) as {
+          operationId: string;
+        };
+        const restoredId = operations.get(parsed.operationId);
+        return Response.json({
+          restoredArticleIds: restoredId ? [restoredId] : [],
+        });
+      }
+      return Response.json(twoStoryBriefing);
+    });
+    await ctx.flushUi();
+
+    let cachedDigests = (await ctx.mod.getCachedDigests('reader')) as Array<{
+      id: string;
+      payload: { allArticles: Array<{ id: string; saved?: number }> };
+    }>;
+    expect(
+      cachedDigests
+        .find((d) => d.id === 'briefing-7')
+        ?.payload.allArticles.map((a) => a.id),
+    ).toEqual(['art-one', 'art-two']);
+
+    // Save art-two -> syncs saved flag into cached briefing-7
+    const cardTwo = ctx.target.querySelector(
+      'section[aria-labelledby="start-here"] article[data-article-id="art-two"]',
+    ) as HTMLElement;
+    cardTwo.querySelector<HTMLElement>('[data-digest-primary-link]')?.focus();
+    ctx.pressShortcut('s');
+    await ctx.flushUi();
+
+    cachedDigests = (await ctx.mod.getCachedDigests('reader')) as Array<{
+      id: string;
+      payload: { allArticles: Array<{ id: string; saved?: number }> };
+    }>;
+    expect(
+      cachedDigests
+        .find((d) => d.id === 'briefing-7')
+        ?.payload.allArticles.find((a) => a.id === 'art-two')?.saved,
+    ).toBe(1);
+
+    // Hide art-one -> prunes art-one from cached briefing-7
+    const cardOne = ctx.target.querySelector(
+      'section[aria-labelledby="start-here"] article[data-article-id="art-one"]',
+    ) as HTMLElement;
+    cardOne.querySelector<HTMLElement>('[data-digest-primary-link]')?.focus();
+    ctx.pressShortcut('h');
+    await ctx.flushUi();
+
+    cachedDigests = (await ctx.mod.getCachedDigests('reader')) as Array<{
+      id: string;
+      payload: { allArticles: Array<{ id: string; saved?: number }> };
+    }>;
+    expect(
+      cachedDigests
+        .find((d) => d.id === 'briefing-7')
+        ?.payload.allArticles.map((a) => a.id),
+    ).toEqual(['art-two']);
+
+    // Dislike art-two (final story) -> leaves no stories in cached briefing-7
+    const remainingCardTwo = ctx.target.querySelector(
+      'section[aria-labelledby="start-here"] article[data-article-id="art-two"]',
+    ) as HTMLElement;
+    remainingCardTwo
+      .querySelector<HTMLElement>('[data-digest-primary-link]')
+      ?.focus();
+    ctx.pressShortcut('x');
+    await ctx.flushUi();
+
+    cachedDigests = (await ctx.mod.getCachedDigests('reader')) as Array<{
+      id: string;
+      payload: { allArticles: Array<{ id: string; saved?: number }> };
+    }>;
+    expect(
+      cachedDigests.find((d) => d.id === 'briefing-7')?.payload.allArticles ??
+        [],
+    ).toEqual([]);
+
+    // Clicking Undo restores both UI state and cached briefing-7 via cacheDigest
+    const undoToast = [...ctx.mod.getToasts()]
+      .reverse()
+      .find((t) => t.action?.label === 'Undo');
+    expect(undoToast).toBeDefined();
+    await undoToast!.action!.run();
+    await ctx.flushUi();
+
+    cachedDigests = (await ctx.mod.getCachedDigests('reader')) as Array<{
+      id: string;
+      payload: { allArticles: Array<{ id: string; saved?: number }> };
+    }>;
+    expect(
+      cachedDigests
+        .find((d) => d.id === 'briefing-7')
+        ?.payload.allArticles.map((a) => a.id),
+    ).toEqual(['art-two']);
+
+    // Reloading /digest while offline renders the restored cached briefing
+    isOffline = true;
+    ctx.activateButton(ctx.findButtonByText('Refresh'));
+    await ctx.flushUi();
+    expect(ctx.target.querySelector('[data-offline-banner]')).not.toBeNull();
+    expect(
+      ctx.target.querySelector(
+        'section[aria-labelledby="start-here"] article[data-article-id="art-two"]',
+      ),
+    ).not.toBeNull();
+
     await ctx.unmountPage();
   });
 });

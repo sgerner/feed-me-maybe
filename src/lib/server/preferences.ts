@@ -7,6 +7,13 @@ import {
   calculateCombinedScore,
   refreshCombinedScore,
 } from '#lib/server/scoring.ts';
+import { sqlArticleCrawlUnsettled } from '#lib/server/feed/enrichment-sql.ts';
+import {
+  captureEffectiveScores,
+  computeEffectiveArticleScore,
+  recordScoreChangesFromBeforeMap,
+  withScoreHistorySuppressed,
+} from '#lib/server/score-history.ts';
 
 type ArticleContext = {
   id: string;
@@ -38,6 +45,7 @@ export type PreferenceMemoryDelta = {
   label: string;
   polarity: 'positive' | 'negative';
   delta: number;
+  reversed?: boolean;
 };
 
 type PreferenceUpsertResult = {
@@ -876,6 +884,7 @@ export function resolveArchivedPreferences(
 ): ResolvedArchivedPreference[] {
   const now = options.now ?? Date.now();
   const decayMissingFromEpoch = Boolean(options.decayMissingFromEpoch);
+  const validRows: PreferenceMemoryInputRow[] = [];
   const grouped = new Map<
     string,
     {
@@ -950,6 +959,19 @@ export function resolveArchivedPreferences(
     const decayedMass = storedMass * decayMultiplier;
     const decayedEvidence = evidence * decayMultiplier;
 
+    validRows.push({
+      id: rowId,
+      type: normalized.type,
+      label: normalized.label,
+      polarity,
+      strength: row.strength,
+      raw_mass: row.raw_mass,
+      evidence_count: evidence,
+      last_reinforced: lastReinforced,
+      explanation: row.explanation,
+      created_at: row.created_at,
+    });
+
     const key = `${normalized.type}|${normalized.label}`;
     const existing = grouped.get(key);
     const current = existing || {
@@ -1010,53 +1032,74 @@ export function resolveArchivedPreferences(
     grouped.set(key, current);
   }
 
+  const netByKey = new Map(
+    resolveNetPreferences(validRows, {
+      now,
+      decayMissingFromEpoch,
+    }).map((item) => [`${item.type}|${item.label}`, item]),
+  );
+
   const resolved: ResolvedArchivedPreference[] = [];
-  for (const item of grouped.values()) {
-    const netMass = item.positiveMass - item.negativeMass;
+  for (const [key, item] of grouped.entries()) {
+    const net = netByKey.get(key);
     const hasBothPolarities =
       item.positiveEvidenceCount > 0 && item.negativeEvidenceCount > 0;
 
     let polarity: 'positive' | 'negative' | 'neutral';
     let strength: number;
     let signedStrength: number;
+    let netMass: number;
+    let positiveStrength: number;
+    let negativeStrength: number;
+    let positiveMass: number;
+    let negativeMass: number;
+    let evidenceCount: number;
+    let positiveEvidenceCount: number;
+    let negativeEvidenceCount: number;
+    let opposingEvidenceCount: number;
+    let positiveDecayedEvidence: number;
+    let negativeDecayedEvidence: number;
 
-    if (Math.abs(netMass) <= NET_MASS_EPSILON) {
-      if (hasBothPolarities) {
-        polarity = 'neutral';
-        strength = 0;
-        signedStrength = 0;
-      } else if (item.positiveEvidenceCount > 0) {
-        polarity = 'positive';
-        strength = 0;
-        signedStrength = 0;
-      } else {
-        polarity = 'negative';
-        strength = 0;
-        signedStrength = 0;
-      }
+    if (net) {
+      polarity = net.polarity;
+      strength = net.strength;
+      signedStrength = net.signedStrength;
+      netMass = net.netMass;
+      positiveStrength = net.positiveStrength;
+      negativeStrength = net.negativeStrength;
+      positiveMass = net.positiveMass;
+      negativeMass = net.negativeMass;
+      evidenceCount = net.evidenceCount;
+      positiveEvidenceCount = net.positiveEvidenceCount;
+      negativeEvidenceCount = net.negativeEvidenceCount;
+      opposingEvidenceCount = net.opposingEvidenceCount;
+      positiveDecayedEvidence = net.positiveDecayedEvidence;
+      negativeDecayedEvidence = net.negativeDecayedEvidence;
     } else {
-      const candidatePolarity: 'positive' | 'negative' =
-        netMass > 0 ? 'positive' : 'negative';
-      const winningStrength =
-        candidatePolarity === 'positive'
-          ? item.positiveStrength
-          : item.negativeStrength;
-      const candidateStrength = Math.min(
-        1,
-        Math.min(winningStrength, Math.abs(netMass)),
-      );
-      if (hasBothPolarities && candidateStrength <= NET_MASS_EPSILON) {
-        polarity = 'neutral';
-        strength = 0;
-        signedStrength = 0;
-      } else {
-        polarity = candidatePolarity;
-        strength = candidateStrength;
-        signedStrength =
-          candidatePolarity === 'positive'
-            ? candidateStrength
-            : -candidateStrength;
-      }
+      netMass = item.positiveMass - item.negativeMass;
+      positiveStrength = item.positiveStrength;
+      negativeStrength = item.negativeStrength;
+      positiveMass = item.positiveMass;
+      negativeMass = item.negativeMass;
+      positiveEvidenceCount = item.positiveEvidenceCount;
+      negativeEvidenceCount = item.negativeEvidenceCount;
+      positiveDecayedEvidence = item.positiveDecayedEvidence;
+      negativeDecayedEvidence = item.negativeDecayedEvidence;
+      polarity = hasBothPolarities
+        ? 'neutral'
+        : item.positiveEvidenceCount > 0
+          ? 'positive'
+          : 'negative';
+      strength = 0;
+      signedStrength = 0;
+      evidenceCount =
+        polarity === 'negative'
+          ? item.negativeEvidenceCount
+          : item.positiveEvidenceCount;
+      opposingEvidenceCount =
+        polarity === 'negative'
+          ? item.positiveEvidenceCount
+          : item.negativeEvidenceCount;
     }
 
     let rep: ArchivedPolarityRepresentative | null;
@@ -1085,16 +1128,7 @@ export function resolveArchivedPreferences(
           : '';
     }
 
-    const evidenceCount =
-      polarity === 'negative'
-        ? item.negativeEvidenceCount
-        : item.positiveEvidenceCount;
-    const opposingEvidenceCount =
-      polarity === 'negative'
-        ? item.positiveEvidenceCount
-        : item.negativeEvidenceCount;
-
-    const resolvedId = rep?.id || '';
+    const resolvedId = rep?.id || net?.id || '';
     if (!resolvedId) continue;
 
     resolved.push({
@@ -1106,16 +1140,16 @@ export function resolveArchivedPreferences(
       strength,
       signedStrength,
       netMass,
-      positiveStrength: item.positiveStrength,
-      negativeStrength: item.negativeStrength,
-      positiveMass: item.positiveMass,
-      negativeMass: item.negativeMass,
+      positiveStrength,
+      negativeStrength,
+      positiveMass,
+      negativeMass,
       evidenceCount,
-      positiveEvidenceCount: item.positiveEvidenceCount,
-      negativeEvidenceCount: item.negativeEvidenceCount,
+      positiveEvidenceCount,
+      negativeEvidenceCount,
       opposingEvidenceCount,
-      positiveDecayedEvidence: item.positiveDecayedEvidence,
-      negativeDecayedEvidence: item.negativeDecayedEvidence,
+      positiveDecayedEvidence,
+      negativeDecayedEvidence,
       lastReinforced: rep?.lastReinforced || 0,
       explanation,
       createdAt: rep?.createdAt || 0,
@@ -1590,8 +1624,12 @@ export function reversePreferenceMemoryDeltas(
           last_reinforced: number;
         }
       | undefined;
-    if (!existing) continue;
+    if (!existing) {
+      delta.reversed = false;
+      continue;
+    }
 
+    delta.reversed = true;
     reversedFeatureKeys.push(`${delta.type}|${delta.label}`);
     const remainingEvidence = Math.max(0, existing.evidence_count - 1);
     const decayMultiplier = getDecayMultiplier(existing.last_reinforced, now);
@@ -1618,15 +1656,18 @@ export function reversePreferenceMemoryDeltas(
 export function reversePreferenceMemoryDeltasBatch(
   events: Array<{ deltas: unknown; timestamp: number }>,
 ): string[] {
+  type ParsedReversalDelta = PreferenceMemoryDelta & {
+    source: Partial<PreferenceMemoryDelta>;
+  };
   const parsedEvents: Array<{
-    deltas: PreferenceMemoryDelta[];
+    deltas: ParsedReversalDelta[];
     timestamp: number;
   }> = [];
   const candidateIds = new Set<string>();
 
   for (const event of events) {
     if (!Array.isArray(event.deltas)) continue;
-    const valid: PreferenceMemoryDelta[] = [];
+    const valid: ParsedReversalDelta[] = [];
     for (const item of event.deltas) {
       if (!item || typeof item !== 'object') continue;
       const delta = item as Partial<PreferenceMemoryDelta>;
@@ -1642,6 +1683,7 @@ export function reversePreferenceMemoryDeltasBatch(
         continue;
       }
       valid.push({
+        source: delta,
         preferenceId: delta.preferenceId,
         type: delta.type,
         label: delta.label,
@@ -1712,9 +1754,11 @@ export function reversePreferenceMemoryDeltasBatch(
         existing.label !== delta.label ||
         existing.polarity !== delta.polarity
       ) {
+        delta.source.reversed = false;
         continue;
       }
 
+      delta.source.reversed = true;
       reversedFeatureKeys.add(`${delta.type}|${delta.label}`);
       const remainingEvidence = Math.max(0, existing.evidence_count - 1);
       const decayMultiplier = getDecayMultiplier(existing.last_reinforced, now);
@@ -1828,6 +1872,9 @@ export function restorePreferenceMemoryDeltasBatch(
         label: delta.label,
         polarity: delta.polarity,
         delta: delta.delta,
+        ...(typeof delta.reversed === 'boolean'
+          ? { reversed: delta.reversed }
+          : {}),
       });
       candidateIds.add(delta.preferenceId);
       uniqueFeaturePairs.set(`${delta.type}\0${delta.label}`, [
@@ -1835,7 +1882,15 @@ export function restorePreferenceMemoryDeltasBatch(
         delta.label,
       ]);
     }
-    restoredDeltasByEvent[eventIndex] = valid;
+    restoredDeltasByEvent[eventIndex] = valid.map(
+      ({ preferenceId, type, label, polarity, delta: d }) => ({
+        preferenceId,
+        type,
+        label,
+        polarity,
+        delta: d,
+      }),
+    );
     if (valid.length > 0) {
       parsedEvents.push({
         eventIndex,
@@ -1867,6 +1922,7 @@ export function restorePreferenceMemoryDeltasBatch(
   const now = Date.now();
   const prefById = new Map<string, RestorablePrefRow>();
   const prefByTriple = new Map<string, RestorablePrefRow>();
+  const maxArchivedAtByFeature = new Map<string, number>();
 
   const registerRow = (row: {
     id: string;
@@ -1950,6 +2006,26 @@ export function restorePreferenceMemoryDeltasBatch(
       created_at: number;
     }>;
     for (const row of rows) registerRow(row);
+
+    const archivedRows = db
+      .prepare(
+        `SELECT type, label, MAX(archived_at) AS max_archived_at
+         FROM user_preference_memory_archive
+         WHERE archive_reason IN ('user_deleted', 'reset_training')
+           AND (type, label) IN (${placeholders})
+         GROUP BY type, label`,
+      )
+      .all(...params) as Array<{
+      type: string;
+      label: string;
+      max_archived_at: number | null;
+    }>;
+    for (const row of archivedRows) {
+      const maxArchivedAt = Number(row.max_archived_at);
+      if (Number.isFinite(maxArchivedAt) && maxArchivedAt > 0) {
+        maxArchivedAtByFeature.set(`${row.type}\0${row.label}`, maxArchivedAt);
+      }
+    }
   }
 
   const changedFeatureKeys = new Set<string>();
@@ -1958,16 +2034,41 @@ export function restorePreferenceMemoryDeltasBatch(
     const updatedDeltas: PreferenceMemoryDelta[] = [];
 
     for (const delta of event.deltas) {
-      const scaledDelta = delta.delta * decayMultiplier;
-      const tripleKey = `${delta.type}\0${delta.label}\0${delta.polarity}`;
+      const maxArchivedAt = maxArchivedAtByFeature.get(
+        `${delta.type}\0${delta.label}`,
+      );
+      if (
+        maxArchivedAt !== undefined &&
+        (!Number.isFinite(event.timestamp) || event.timestamp <= maxArchivedAt)
+      ) {
+        continue;
+      }
+
       const byId = prefById.get(delta.preferenceId);
-      const existing =
+      const exactById =
         byId &&
         byId.type === delta.type &&
         byId.label === delta.label &&
         byId.polarity === delta.polarity
           ? byId
-          : prefByTriple.get(tripleKey);
+          : undefined;
+
+      if (delta.reversed === false) {
+        if (exactById) {
+          updatedDeltas.push({
+            preferenceId: exactById.id,
+            type: delta.type,
+            label: delta.label,
+            polarity: delta.polarity,
+            delta: delta.delta,
+          });
+        }
+        continue;
+      }
+
+      const scaledDelta = delta.delta * decayMultiplier;
+      const tripleKey = `${delta.type}\0${delta.label}\0${delta.polarity}`;
+      const existing = exactById ?? prefByTriple.get(tripleKey);
 
       changedFeatureKeys.add(`${delta.type}|${delta.label}`);
       if (existing) {
@@ -1988,8 +2089,11 @@ export function restorePreferenceMemoryDeltasBatch(
         existing.last_reinforced = now;
         existing.isDirty = true;
         updatedDeltas.push({
-          ...delta,
           preferenceId: existing.id,
+          type: delta.type,
+          label: delta.label,
+          polarity: delta.polarity,
+          delta: delta.delta,
         });
       } else {
         const createdAt =
@@ -2017,8 +2121,11 @@ export function restorePreferenceMemoryDeltasBatch(
         prefById.set(created.id, created);
         prefByTriple.set(tripleKey, created);
         updatedDeltas.push({
-          ...delta,
           preferenceId: created.id,
+          type: delta.type,
+          label: delta.label,
+          polarity: delta.polarity,
+          delta: delta.delta,
         });
       }
     }
@@ -2120,6 +2227,7 @@ export function getPreferenceStateForArticle(
   options: {
     now?: number;
     db?: Database.Database;
+    ignoreBodyContent?: boolean;
   } = {},
 ): PreferenceState {
   const db = options.db ?? getDb();
@@ -2127,7 +2235,9 @@ export function getPreferenceStateForArticle(
   if (!ctx) return { adjustment: 0, totalNegativeEvidence: 0 };
 
   const now = options.now ?? Date.now();
-  const features = extractFeatures(ctx);
+  const features = extractFeatures(
+    options.ignoreBodyContent ? { ...ctx, summary: '', content: '' } : ctx,
+  );
   if (!features.length) return { adjustment: 0, totalNegativeEvidence: 0 };
 
   const placeholders = features.map(() => '(?, ?)').join(', ');
@@ -2225,13 +2335,22 @@ export function isArticleExemptFromAutoHide(
 
 export function applyPreferenceModelToArticle(
   articleId: string,
-  options: { now?: number; db?: Database.Database } = {},
+  options: {
+    now?: number;
+    db?: Database.Database;
+    ignoreBodyContent?: boolean;
+  } = {},
 ): void {
   const db = options.db ?? getDb();
   const now = options.now ?? Date.now();
-  updateHeuristicScore(articleId, { now, db });
+  const ignoreBodyContent = Boolean(options.ignoreBodyContent);
+  updateHeuristicScore(articleId, { now, db, ignoreBodyContent });
   if (isArticleExemptFromAutoHide(articleId, db)) return;
-  const prefState = getPreferenceStateForArticle(articleId, { now, db });
+  const prefState = getPreferenceStateForArticle(articleId, {
+    now,
+    db,
+    ignoreBodyContent,
+  });
 
   if (shouldAutoHideFromPreferenceState(prefState)) {
     const updated = db
@@ -2261,6 +2380,7 @@ export type ApplyPreferenceModelBatchOptions = {
   db?: Database.Database;
   now?: number;
   skipHeuristicUpdate?: boolean;
+  ignoreBodyContentIds?: ReadonlySet<string>;
 };
 
 /**
@@ -2281,11 +2401,21 @@ export function applyPreferenceModelToArticles(
   if (options.skipHeuristicUpdate) {
     const rows = loadBatchScoringRows(uniqueIds, db);
     if (!rows.length) return new Set();
-    const preferenceStates = computePreferenceStatesBatch(rows, db, now);
+    const preferenceStates = computePreferenceStatesBatch(
+      rows,
+      db,
+      now,
+      options.ignoreBodyContentIds,
+    );
     return autoHideScoredArticlesBatch(rows, preferenceStates, db, now);
   }
 
-  const { rows, preferenceStates } = scoreArticlesBatch(uniqueIds, db, now);
+  const { rows, preferenceStates } = scoreArticlesBatch(
+    uniqueIds,
+    db,
+    now,
+    options.ignoreBodyContentIds,
+  );
   if (!rows.length) return new Set();
 
   return autoHideScoredArticlesBatch(
@@ -2337,7 +2467,13 @@ export function reconcileFeedArticlesPreferences(
                COALESCE(am.topics, '[]') AS ai_topics,
                COALESCE(am.entities, '[]') AS ai_entities,
                COALESCE(am.content_type, '') AS ai_content_type,
-               COALESCE(am.signals, '[]') AS ai_signals
+               COALESCE(am.signals, '[]') AS ai_signals,
+               CASE
+                 WHEN COALESCE(a.read, 0) = 0
+                  AND COALESCE(a.saved, 0) = 0
+                  AND ${sqlArticleCrawlUnsettled('a', 'f')}
+                 THEN 1 ELSE 0
+               END AS crawl_unsettled
         FROM articles a
         JOIN feeds f ON f.id = a.feed_id
         LEFT JOIN article_ai_metadata am ON am.article_id = a.id AND am.analysis_status = 'ready'
@@ -2355,7 +2491,18 @@ export function reconcileFeedArticlesPreferences(
     return { reconciledCount: 0, hiddenIds: new Set() };
   }
 
-  const preferenceStates = scoreLoadedArticlesBatch(rows, db, now);
+  const unsettledCrawlIds = new Set<string>();
+  for (const row of rows) {
+    if (row.crawl_unsettled === 1) {
+      unsettledCrawlIds.add(row.id);
+    }
+  }
+  const preferenceStates = scoreLoadedArticlesBatch(
+    rows,
+    db,
+    now,
+    unsettledCrawlIds.size > 0 ? unsettledCrawlIds : undefined,
+  );
   const hiddenIds = autoHideScoredArticlesBatch(
     rows,
     preferenceStates,
@@ -2618,6 +2765,11 @@ export function reconcileAutoHiddenArticlesWithDetails(options?: {
         ).run(now, ...chunk);
       }
     } else {
+      const beforeUnhiddenScores = captureEffectiveScores(
+        db,
+        unhiddenRows.map((row) => row.id),
+      );
+      const afterUnhiddenScores = new Map<string, number>();
       for (let offset = 0; offset < unhiddenRows.length; offset += 200) {
         const chunk = unhiddenRows.slice(offset, offset + 200);
         const valuesSql = chunk.map(() => '(?, ?, ?)').join(', ');
@@ -2626,6 +2778,10 @@ export function reconcileAutoHiddenArticlesWithDetails(options?: {
             row,
             prefStates.get(row.id),
             false,
+          );
+          afterUnhiddenScores.set(
+            row.id,
+            computeEffectiveArticleScore(heuristicScore, combinedScore),
           );
           return [row.id, heuristicScore, combinedScore];
         });
@@ -2644,10 +2800,20 @@ export function reconcileAutoHiddenArticlesWithDetails(options?: {
            WHERE articles.id = recovered.id`,
         ).run(...params, now);
       }
+      recordScoreChangesFromBeforeMap(db, beforeUnhiddenScores, {
+        now,
+        reason: 'preference',
+        afterScores: afterUnhiddenScores,
+      });
     }
   }
 
   if (!skipScoreUpdate && remainingAutoHiddenRows.length > 0) {
+    const beforeRemainingScores = captureEffectiveScores(
+      db,
+      remainingAutoHiddenRows.map((row) => row.id),
+    );
+    const afterRemainingScores = new Map<string, number>();
     for (
       let offset = 0;
       offset < remainingAutoHiddenRows.length;
@@ -2660,6 +2826,10 @@ export function reconcileAutoHiddenArticlesWithDetails(options?: {
           row,
           prefStates.get(row.id),
           false,
+        );
+        afterRemainingScores.set(
+          row.id,
+          computeEffectiveArticleScore(heuristicScore, combinedScore),
         );
         return [row.id, heuristicScore, combinedScore];
       });
@@ -2674,6 +2844,11 @@ export function reconcileAutoHiddenArticlesWithDetails(options?: {
          WHERE articles.id = scores.id`,
       ).run(...params);
     }
+    recordScoreChangesFromBeforeMap(db, beforeRemainingScores, {
+      now,
+      reason: 'preference',
+      afterScores: afterRemainingScores,
+    });
   }
 
   for (
@@ -3268,7 +3443,11 @@ export function calculateHeuristicScoresForArticles(
 
 export function calculateHeuristicScore(
   articleId: string,
-  options: { now?: number; db?: Database.Database } = {},
+  options: {
+    now?: number;
+    db?: Database.Database;
+    ignoreBodyContent?: boolean;
+  } = {},
 ): number {
   const db = options.db ?? getDb();
   const article = db
@@ -3301,15 +3480,28 @@ export function calculateHeuristicScore(
 
 export function updateHeuristicScore(
   articleId: string,
-  options: { now?: number; db?: Database.Database } = {},
+  options: {
+    now?: number;
+    db?: Database.Database;
+    ignoreBodyContent?: boolean;
+  } = {},
 ): void {
   const db = options.db ?? getDb();
+  const beforeScores = captureEffectiveScores(db, [articleId]);
   const score = calculateHeuristicScore(articleId, options);
   db.prepare('UPDATE articles SET heuristic_score = ? WHERE id = ?').run(
     score,
     articleId,
   );
-  refreshCombinedScore(articleId, db);
+  const combined = withScoreHistorySuppressed(() =>
+    refreshCombinedScore(articleId, db),
+  );
+  recordScoreChangesFromBeforeMap(db, beforeScores, {
+    now: options.now,
+    afterScores: new Map([
+      [articleId, computeEffectiveArticleScore(score, combined)],
+    ]),
+  });
 }
 
 type BatchScoringRow = ArticleContext & {
@@ -3326,12 +3518,14 @@ type BatchScoringRow = ArticleContext & {
   ai_relevance_score: number;
   quality_score: number;
   novelty_score: number;
+  crawl_unsettled?: number;
 };
 
 function computePreferenceStatesBatch(
   contexts: ArticleContext[],
   db: Database.Database,
   now: number,
+  ignoreBodyContentIds?: ReadonlySet<string>,
 ): Map<string, PreferenceState> {
   const preferenceStates = new Map<string, PreferenceState>();
   if (!contexts.length) return preferenceStates;
@@ -3339,7 +3533,11 @@ function computePreferenceStatesBatch(
   const featuresByArticle = new Map<string, Feature[]>();
   const uniqueFeaturePairs = new Map<string, [string, string]>();
   for (const ctx of contexts) {
-    const features = extractFeatures(ctx);
+    const features = extractFeatures(
+      ignoreBodyContentIds?.has(ctx.id)
+        ? { ...ctx, summary: '', content: '' }
+        : ctx,
+    );
     featuresByArticle.set(ctx.id, features);
     for (const feature of features) {
       uniqueFeaturePairs.set(`${feature.type}|${feature.label}`, [
@@ -3423,6 +3621,7 @@ function scoreLoadedArticlesBatch(
   rows: BatchScoringRow[],
   db: Database.Database,
   now: number,
+  ignoreBodyContentIds?: ReadonlySet<string>,
 ): Map<string, PreferenceState> {
   if (!rows.length) return new Map();
 
@@ -3431,8 +3630,18 @@ function scoreLoadedArticlesBatch(
     db,
     { excludeTrainingReset: true },
   );
-  const preferenceStates = computePreferenceStatesBatch(rows, db, now);
+  const preferenceStates = computePreferenceStatesBatch(
+    rows,
+    db,
+    now,
+    ignoreBodyContentIds,
+  );
 
+  const beforeScores = captureEffectiveScores(
+    db,
+    rows.map((row) => row.id),
+  );
+  const afterScores = new Map<string, number>();
   const updates: Array<{
     id: string;
     heuristicScore: number;
@@ -3443,6 +3652,10 @@ function scoreLoadedArticlesBatch(
       row,
       preferenceStates.get(row.id),
       explicitlyHidden.has(row.id),
+    );
+    afterScores.set(
+      row.id,
+      computeEffectiveArticleScore(heuristicScore, combinedScore),
     );
     updates.push({ id: row.id, heuristicScore, combinedScore });
   }
@@ -3466,6 +3679,7 @@ function scoreLoadedArticlesBatch(
        WHERE articles.id = scores.id`,
     ).run(...params);
   }
+  recordScoreChangesFromBeforeMap(db, beforeScores, { now, afterScores });
 
   return preferenceStates;
 }
@@ -3643,6 +3857,7 @@ function scoreArticlesBatch(
   uniqueIds: string[],
   db: Database.Database,
   now: number,
+  ignoreBodyContentIds?: ReadonlySet<string>,
 ): {
   rows: BatchScoringRow[];
   preferenceStates: Map<string, PreferenceState>;
@@ -3650,7 +3865,12 @@ function scoreArticlesBatch(
   const rows = loadBatchScoringRows(uniqueIds, db);
   if (!rows.length) return { rows, preferenceStates: new Map() };
 
-  const preferenceStates = scoreLoadedArticlesBatch(rows, db, now);
+  const preferenceStates = scoreLoadedArticlesBatch(
+    rows,
+    db,
+    now,
+    ignoreBodyContentIds,
+  );
   return { rows, preferenceStates };
 }
 

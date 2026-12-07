@@ -1,4 +1,4 @@
-import { flushSync, mount, tick, unmount } from 'svelte';
+import { createRawSnippet, flushSync, mount, tick, unmount } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { READER_QUEUE_STORAGE_KEY } from '#lib/reader-queue.ts';
 import { getToasts, removeToast } from '#lib/stores/toast.svelte.ts';
@@ -60,6 +60,7 @@ vi.mock('#lib/client/csrf.ts', () => ({
 vi.mock('#lib/offline/index.ts', () => offlineMocks);
 
 import ArticleList from './ArticleList.svelte';
+import PullToRefresh from './PullToRefresh.svelte';
 
 function createStorageMock(): Storage {
   const store = new Map<string, string>();
@@ -496,11 +497,11 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
   });
 
   it('renders Hide on hide_on_open read cards in /search?q=is:read, keeps saved or liked cards mounted, and renders Restore on /search?q=is:hidden', async () => {
-    const { matchesSearchStateFilters, parseSearchStateFilters } =
-      await import('#lib/client/triage.ts');
+    const { matchesSearchStateFilters } = await import('#lib/client/triage.ts');
+    const { parseSearchQuery } = await import('#lib/search-query.ts');
 
     pageState.page.url = new URL('http://localhost/search?q=is%3Aread');
-    const readFilters = parseSearchStateFilters('is:read');
+    const readFilters = parseSearchQuery('is:read').filters;
 
     mounted = mount(ArticleList, {
       target: env.container,
@@ -690,6 +691,371 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
         'button[aria-label="Hide Auto-Hidden In Hidden Search"]',
       ),
     ).toBeNull();
+  });
+
+  it('toggles boost cards to unthumbs_up on repeat clicks and l shortcuts without aria-pressed, keeps previously liked auto-hidden cards hidden on unlike, and forwards pre-boost snapshots offline', async () => {
+    let registeredShortcut:
+      ((event: ShortcutKeyEvent) => boolean | void) | undefined;
+    const shortcutShell: ShortcutShellContext = {
+      registerViewHandler: (handler) => {
+        registeredShortcut = handler.onShortcut;
+        return () => {
+          registeredShortcut = undefined;
+        };
+      },
+      focusMainContent: () => undefined,
+    };
+
+    mounted = mount(ArticleList, {
+      target: env.container,
+      context: new Map<unknown, unknown>([
+        [SHORTCUT_SHELL_CONTEXT_KEY, shortcutShell],
+      ]),
+      props: {
+        articles: [
+          {
+            id: 'boost-toggle-card',
+            feed_id: 'feed-1',
+            feed_title: 'Systems Weekly',
+            title: 'Model Hidden Candidate',
+            url: 'https://publisher.example.com/model-hidden',
+            read: false,
+            saved: false,
+            hidden: true,
+            hide_reason: 'preference_model',
+            thumbs_up: false,
+            boosted: false,
+            thumbs_down: false,
+            rejected: false,
+          },
+          {
+            id: 'boost-liked-hidden',
+            feed_id: 'feed-1',
+            feed_title: 'Systems Weekly',
+            title: 'Previously Liked Auto Hidden',
+            url: 'https://publisher.example.com/liked-hidden',
+            read: false,
+            saved: false,
+            hidden: true,
+            hide_reason: 'preference_model',
+            thumbs_up: true,
+            boosted: false,
+            thumbs_down: false,
+            rejected: false,
+          },
+        ],
+        feedbackMode: 'boost',
+        keepHiddenCards: true,
+        showInfiniteScroll: false,
+      },
+    });
+    flushSync();
+
+    const boostButton = env.container.querySelector(
+      '#article-boost-toggle-card button[aria-label="Keep & boost Model Hidden Candidate"]',
+    ) as HTMLButtonElement;
+    expect(boostButton).toBeTruthy();
+    expect(boostButton.hasAttribute('aria-pressed')).toBe(false);
+
+    // 1. First click sends boost; second click toggles active boost card to unthumbs_up without aria-pressed
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        operationId: 'op-boost-1',
+        changes: [
+          {
+            changed: true,
+            after: {
+              read: false,
+              saved: false,
+              hidden: false,
+              thumbsUp: true,
+              boosted: true,
+              thumbsDown: false,
+            },
+          },
+        ],
+      }),
+    );
+    boostButton.click();
+    flushSync();
+
+    await vi.waitFor(() => {
+      expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledWith(
+        '/api/article-state',
+        expect.objectContaining({
+          method: 'POST',
+          body: expect.stringContaining('"action":"boost"'),
+        }),
+      );
+      flushSync();
+      expect(boostButton.disabled).toBe(false);
+    });
+    expect(boostButton.hasAttribute('aria-pressed')).toBe(false);
+
+    csrfMocks.fetchWithCsrf.mockClear();
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        operationId: 'op-unboost-1',
+        changes: [
+          {
+            changed: true,
+            after: {
+              read: false,
+              saved: false,
+              hidden: false,
+              thumbsUp: false,
+              boosted: false,
+              thumbsDown: false,
+            },
+          },
+        ],
+      }),
+    );
+    boostButton.click();
+    flushSync();
+
+    await vi.waitFor(() => {
+      expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledWith(
+        '/api/article-state',
+        expect.objectContaining({
+          method: 'POST',
+          body: expect.stringContaining('"action":"unthumbs_up"'),
+        }),
+      );
+      flushSync();
+      expect(boostButton.disabled).toBe(false);
+    });
+    expect(boostButton.hasAttribute('aria-pressed')).toBe(false);
+
+    // 2. Keyboard shortcut `l` boosts when unliked and toggles to `unthumbs_up` when repeated
+    const firstLink = env.container.querySelector(
+      '#article-boost-toggle-card a.article-card-link',
+    ) as HTMLAnchorElement;
+    firstLink.focus();
+    firstLink.dispatchEvent(new env.window.Event('focusin', { bubbles: true }));
+    flushSync();
+
+    csrfMocks.fetchWithCsrf.mockClear();
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        operationId: 'op-boost-key',
+        changes: [
+          {
+            changed: true,
+            after: {
+              read: false,
+              saved: false,
+              hidden: false,
+              thumbsUp: false,
+              boosted: true,
+              thumbsDown: false,
+            },
+          },
+        ],
+      }),
+    );
+    expect(
+      registeredShortcut?.({
+        key: 'l',
+        shiftKey: false,
+        ctrlKey: false,
+        metaKey: false,
+        altKey: false,
+        repeat: false,
+        isComposing: false,
+        defaultPrevented: false,
+        target: firstLink,
+        preventDefault: vi.fn(),
+      }),
+    ).toBe(true);
+
+    await vi.waitFor(() => {
+      expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledWith(
+        '/api/article-state',
+        expect.objectContaining({
+          body: expect.stringContaining('"action":"boost"'),
+        }),
+      );
+      flushSync();
+      expect(boostButton.disabled).toBe(false);
+    });
+
+    csrfMocks.fetchWithCsrf.mockClear();
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        operationId: 'op-unboost-key',
+        changes: [
+          {
+            changed: true,
+            after: {
+              read: false,
+              saved: false,
+              hidden: false,
+              thumbsUp: false,
+              boosted: false,
+              thumbsDown: false,
+            },
+          },
+        ],
+      }),
+    );
+    expect(
+      registeredShortcut?.({
+        key: 'l',
+        shiftKey: false,
+        ctrlKey: false,
+        metaKey: false,
+        altKey: false,
+        repeat: false,
+        isComposing: false,
+        defaultPrevented: false,
+        target: firstLink,
+        preventDefault: vi.fn(),
+      }),
+    ).toBe(true);
+
+    await vi.waitFor(() => {
+      expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledWith(
+        '/api/article-state',
+        expect.objectContaining({
+          body: expect.stringContaining('"action":"unthumbs_up"'),
+        }),
+      );
+      flushSync();
+      expect(boostButton.disabled).toBe(false);
+    });
+
+    // 3. Unliking a previously liked auto-hidden card clears thumbs_up while keeping hidden=true (even when keepHiddenCards=false)
+    await unmount(mounted);
+    mounted = null;
+    env.container.innerHTML = '';
+
+    const reactiveArticles = [
+      {
+        id: 'boost-liked-hidden',
+        feed_id: 'feed-1',
+        feed_title: 'Systems Weekly',
+        title: 'Previously Liked Auto Hidden',
+        url: 'https://publisher.example.com/liked-hidden',
+        read: false,
+        saved: false,
+        hidden: true,
+        hide_reason: 'preference_model' as const,
+        thumbs_up: true,
+        boosted: false,
+        thumbs_down: false,
+        rejected: false,
+      },
+      {
+        id: 'offline-boost-uncached',
+        feed_id: 'feed-1',
+        feed_title: 'Systems Weekly',
+        title: 'Offline Uncached Hidden Story',
+        url: 'https://publisher.example.com/offline-boost',
+        read: false,
+        saved: false,
+        hidden: true,
+        hide_reason: 'preference_model' as const,
+        thumbs_up: false,
+        boosted: false,
+        thumbs_down: true,
+        rejected: true,
+      },
+    ];
+
+    mounted = mount(ArticleList, {
+      target: env.container,
+      props: {
+        articles: reactiveArticles,
+        feedbackMode: 'boost',
+        showInfiniteScroll: false,
+      },
+    });
+    flushSync();
+
+    csrfMocks.fetchWithCsrf.mockClear();
+    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        operationId: 'op-unlike-hidden',
+        changes: [
+          {
+            changed: true,
+            after: {
+              read: false,
+              saved: false,
+              hidden: true,
+              thumbsUp: false,
+              boosted: false,
+              thumbsDown: false,
+            },
+          },
+        ],
+      }),
+    );
+
+    const likedHiddenBtn = env.container.querySelector(
+      '#article-boost-liked-hidden button[aria-label="Keep & boost Previously Liked Auto Hidden"]',
+    ) as HTMLButtonElement;
+    likedHiddenBtn.click();
+    flushSync();
+
+    await vi.waitFor(() => {
+      expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledWith(
+        '/api/article-state',
+        expect.objectContaining({
+          body: expect.stringContaining('"action":"unthumbs_up"'),
+        }),
+      );
+      flushSync();
+      expect(likedHiddenBtn.disabled).toBe(false);
+    });
+    await tick();
+    flushSync();
+    expect(
+      env.container.querySelector('#article-boost-liked-hidden'),
+    ).toBeTruthy();
+    expect(likedHiddenBtn.querySelector('svg')?.getAttribute('fill')).toBe(
+      'none',
+    );
+
+    // 4. Offline boost forwards pre-mutation baseline snapshot to enqueueOfflineMutation without persisting optimistic boost flags via cacheArticles
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      writable: true,
+      value: {
+        userAgent: 'Linkedom',
+        platform: 'Linux x86_64',
+        onLine: false,
+      },
+    });
+    offlineMocks.cacheArticles.mockClear();
+    offlineMocks.enqueueOfflineMutation.mockClear();
+
+    const offlineBoostBtn = env.container.querySelector(
+      '#article-offline-boost-uncached button[aria-label="Keep & boost Offline Uncached Hidden Story"]',
+    ) as HTMLButtonElement;
+    offlineBoostBtn.click();
+    flushSync();
+
+    await vi.waitFor(() => {
+      expect(offlineMocks.enqueueOfflineMutation).toHaveBeenCalledWith(
+        'admin',
+        expect.objectContaining({
+          articleId: 'offline-boost-uncached',
+          type: 'boost',
+          articleSnapshot: expect.objectContaining({
+            id: 'offline-boost-uncached',
+            hidden: true,
+            hide_reason: 'preference_model',
+            thumbs_down: true,
+            rejected: true,
+            thumbs_up: false,
+            boosted: false,
+          }),
+        }),
+      );
+    });
+    expect(offlineMocks.cacheArticles).not.toHaveBeenCalled();
   });
 
   it('keeps focus on sentinelEl off BODY when removing the 25th card with hasMore=true and focuses the first page-2 .article-card-link on load completion', async () => {
@@ -1085,5 +1451,509 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
     for (const toast of [...getToasts()]) {
       removeToast(toast.id);
     }
+  });
+
+  it('reconciles wake events incrementally without refreshAll, ignores window focus events, preserves loaded cards and nextCursor, and detaches listeners when liveUpdates turns false', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    Object.defineProperty(env.document, 'visibilityState', {
+      configurable: true,
+      get: () => 'visible',
+    });
+
+    let liveEnabled = true;
+    const hostProps = {
+      articles: [
+        {
+          id: 'p1-art-1',
+          feed_id: 'feed-1',
+          feed_title: 'Systems Daily',
+          title: 'Page One Story',
+          url: 'https://publisher.example.com/p1-1',
+          read: false,
+          saved: false,
+          hidden: false,
+          thumbs_up: false,
+          thumbs_down: false,
+        },
+        {
+          id: 'p2-art-26',
+          feed_id: 'feed-1',
+          feed_title: 'Systems Daily',
+          title: 'Page Two Loaded Story',
+          url: 'https://publisher.example.com/p2-26',
+          read: false,
+          saved: false,
+          hidden: false,
+          thumbs_up: false,
+          thumbs_down: false,
+        },
+      ],
+    };
+
+    mounted = mount(ArticleList, {
+      target: env.container,
+      props: {
+        articles: hostProps.articles,
+        initialPage: 1,
+        initialHasMore: true,
+        initialNextCursor: 'cursor-page-2',
+        liveUpdates: liveEnabled,
+        showInfiniteScroll: true,
+        loadMoreSearchParams: { sort: 'ranked', snapshotAt: '1500000' },
+      },
+    });
+    flushSync();
+
+    // 1. Focusing the window NEVER triggers fetch, refreshAll, or invalidate (SC 3.2.1 / G107)
+    env.window.dispatchEvent(new env.window.Event('focus'));
+    flushSync();
+    await tick();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(navMocks.refreshAll).not.toHaveBeenCalled();
+    expect(navMocks.invalidate).not.toHaveBeenCalled();
+
+    // 2. Wake event (visibilitychange) fetches post-watermark delta + stateIds, prepends new cards, syncs triage flags in place without reordering, and invalidates only app:reader-counts
+    fetchMock.mockResolvedValueOnce(
+      Response.json({
+        articles: [
+          {
+            id: 'wake-new-1',
+            feed_id: 'feed-1',
+            feed_title: 'Systems Daily',
+            title: 'Post Watermark Story',
+            url: 'https://publisher.example.com/wake-new-1',
+            fetched_at: 1_600_000,
+            read: false,
+            saved: false,
+            hidden: false,
+          },
+        ],
+        articleStates: [
+          {
+            id: 'p1-art-1',
+            read: 1,
+            saved: 1,
+            hidden: 0,
+            thumbs_up: 1,
+            boosted: 0,
+            thumbs_down: 0,
+            rejected: 0,
+          },
+          {
+            id: 'p2-art-26',
+            read: 0,
+            saved: 0,
+            hidden: 1,
+            hide_reason: 'manual',
+            thumbs_up: 0,
+            boosted: 0,
+            thumbs_down: 0,
+            rejected: 0,
+          },
+        ],
+      }),
+    );
+
+    const p2Link = env.container.querySelector(
+      '#article-p2-art-26 .article-card-link',
+    ) as HTMLAnchorElement;
+    p2Link.focus();
+    expect(env.document.activeElement).toBe(p2Link);
+
+    env.document.dispatchEvent(new env.window.Event('visibilitychange'));
+    await vi.waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+    await vi.waitFor(() => {
+      expect(navMocks.invalidate).toHaveBeenCalledWith('app:reader-counts');
+    });
+    await tick();
+    flushSync();
+
+    expect(navMocks.refreshAll).not.toHaveBeenCalled();
+    const requestUrl = new URL(
+      String(fetchMock.mock.calls[0]?.[0]),
+      'http://localhost',
+    );
+    expect(requestUrl.pathname).toBe('/api/articles');
+    expect(requestUrl.searchParams.get('afterSnapshotAt')).toBe('1500000');
+    expect(requestUrl.searchParams.get('stateIds')).toBe('p1-art-1,p2-art-26');
+    expect(requestUrl.searchParams.get('snapshotAt')).toBeNull();
+
+    const renderedIds = Array.from(
+      env.container.querySelectorAll('article[data-article-id]'),
+    ).map((el) => el.getAttribute('data-article-id'));
+    expect(renderedIds).toEqual(['wake-new-1', 'p1-art-1', 'p2-art-26']);
+
+    // Existing card p1-art-1 synced saved=true & thumbs_up=true in place, and p2-art-26 remained stationary without unmounting
+    expect(
+      env.container.querySelector(
+        '#article-p1-art-1 button[aria-label="Save Page One Story"][aria-pressed="true"]',
+      ),
+    ).toBeTruthy();
+    expect(
+      env.container.querySelector(
+        '#article-p1-art-1 button[aria-label="Like Page One Story"][aria-pressed="true"]',
+      ),
+    ).toBeTruthy();
+    expect(
+      env.container.querySelector(
+        '#article-p2-art-26 button[aria-label="Restore Page Two Loaded Story"]',
+      ),
+    ).toBeTruthy();
+
+    // 3. online and feed-me-maybe:sse-reconnected also use incremental fetchLiveArticles after cooldown and pass excludeIds=wake-new-1
+    const baseTime = Date.now();
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(baseTime + 10_000);
+    fetchMock.mockResolvedValueOnce(
+      Response.json({ articles: [], articleStates: [] }),
+    );
+    env.window.dispatchEvent(new env.window.Event('online'));
+    await vi.waitFor(() => {
+      expect(navMocks.invalidate).toHaveBeenCalledTimes(2);
+    });
+    const secondUrl = new URL(
+      String(fetchMock.mock.calls[1]?.[0]),
+      'http://localhost',
+    );
+    expect(secondUrl.searchParams.get('excludeIds')).toBe('wake-new-1');
+    expect(secondUrl.searchParams.get('stateIds')).toBe(
+      'wake-new-1,p1-art-1,p2-art-26',
+    );
+
+    nowSpy.mockReturnValue(baseTime + 25_000);
+    fetchMock.mockResolvedValueOnce(
+      Response.json({ articles: [], articleStates: [] }),
+    );
+    env.window.dispatchEvent(
+      new env.window.CustomEvent('feed-me-maybe:sse-reconnected'),
+    );
+    await vi.waitFor(() => {
+      expect(navMocks.invalidate).toHaveBeenCalledTimes(3);
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(navMocks.refreshAll).not.toHaveBeenCalled();
+
+    // 4. Mounting with liveUpdates=false ignores SSE and wake events completely
+    await unmount(mounted);
+    mounted = null;
+    env.container.innerHTML = '';
+    fetchMock.mockClear();
+    navMocks.invalidate.mockClear();
+    liveEnabled = false;
+
+    mounted = mount(ArticleList, {
+      target: env.container,
+      props: {
+        articles: hostProps.articles,
+        loadMoreSearchParams: { snapshotAt: '1500000' },
+        liveUpdates: liveEnabled,
+      },
+    });
+    flushSync();
+
+    nowSpy.mockReturnValue(Date.now() + 40_000);
+    env.window.dispatchEvent(new env.window.Event('online'));
+    env.document.dispatchEvent(new env.window.Event('visibilitychange'));
+    env.window.dispatchEvent(
+      new env.window.CustomEvent('feed-me-maybe:new-articles', {
+        detail: { ids: ['live-ignored-1'] },
+      }),
+    );
+    await tick();
+    flushSync();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(navMocks.invalidate).not.toHaveBeenCalled();
+    nowSpy.mockRestore();
+  });
+
+  it('restores active sub-card controls with preventScroll on keyed card reorder and closes orphaned overflow menus without stealing focus', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    Object.defineProperty(env.document, 'visibilityState', {
+      configurable: true,
+      get: () => 'visible',
+    });
+
+    const initialArticles = [
+      {
+        id: 'card-a',
+        feed_id: 'feed-1',
+        feed_title: 'Systems Daily',
+        title: 'Card Alpha',
+        url: 'https://publisher.example.com/alpha',
+        read: false,
+        saved: false,
+        hidden: false,
+      },
+      {
+        id: 'card-b',
+        feed_id: 'feed-1',
+        feed_title: 'Systems Daily',
+        title: 'Card Beta',
+        url: 'https://publisher.example.com/beta',
+        read: false,
+        saved: false,
+        hidden: false,
+      },
+    ];
+
+    mounted = mount(ArticleList, {
+      target: env.container,
+      props: {
+        articles: initialArticles,
+        loadMoreSearchParams: { snapshotAt: '2000000' },
+        liveUpdates: true,
+      },
+    });
+    flushSync();
+
+    // Simulate DOM move dropping activeElement to document.body whenever insertBefore moves a focused card's ancestor
+    const origInsertBefore = env.window.Node.prototype.insertBefore;
+    const insertBeforeSpy = vi
+      .spyOn(env.window.Node.prototype, 'insertBefore')
+      .mockImplementation(function (
+        this: Node,
+        newNode: Node,
+        refNode: Node | null,
+      ) {
+        const active = env.document.activeElement;
+        const result = origInsertBefore.call(this, newNode, refNode);
+        if (
+          active &&
+          active !== env.document.body &&
+          newNode instanceof env.window.Element &&
+          newNode.contains(active)
+        ) {
+          env.document.body.focus();
+        }
+        return result;
+      });
+
+    let seq = 1;
+    const triggerPrependMove = async () => {
+      const nextId = `prepended-${seq++}`;
+      fetchMock.mockResolvedValueOnce(
+        Response.json({
+          articles: [
+            {
+              id: nextId,
+              feed_id: 'feed-1',
+              feed_title: 'Systems Daily',
+              title: `Prepended ${nextId}`,
+              url: `https://publisher.example.com/${nextId}`,
+              read: false,
+              saved: false,
+              hidden: false,
+            },
+          ],
+          articleStates: [],
+        }),
+      );
+      const nowSpy = vi
+        .spyOn(Date, 'now')
+        .mockReturnValue(2_000_000 + seq * 20_000);
+      env.window.dispatchEvent(new env.window.Event('online'));
+      await vi.waitFor(() => {
+        expect(env.container.querySelector(`#article-${nextId}`)).toBeTruthy();
+      });
+      await tick();
+      flushSync();
+      nowSpy.mockRestore();
+    };
+
+    // 1. Sub-control: Save button keeps focus with { preventScroll: true } across card prepend
+    const saveBtnB = env.container.querySelector(
+      '#article-card-b button[aria-label="Save Card Beta"]',
+    ) as HTMLButtonElement;
+    const saveFocusSpy = vi.spyOn(saveBtnB, 'focus');
+    saveBtnB.focus();
+    saveFocusSpy.mockClear();
+    env.document.body.focus(); // Drop focus right as move reconciles? Wait: keep focus BEFORE move so $effect.pre captures it!
+    saveBtnB.focus();
+    saveFocusSpy.mockClear();
+
+    // Also open an unrelated overflow menu on card-a (unfocused -> orphaned!) while focusing Save on card-b
+    const detailsA = env.container.querySelector(
+      '#article-card-a [data-article-overflow]',
+    ) as HTMLDetailsElement;
+    detailsA.setAttribute('open', '');
+    saveBtnB.focus();
+    saveFocusSpy.mockClear();
+
+    // Force focus drop when card-b shifts down by simulating browser move drop inside a MutationObserver / effect
+    const origGetById = env.document.getElementById.bind(env.document);
+    let dropOnResolve = true;
+    const getByIdSpy = vi
+      .spyOn(env.document, 'getElementById')
+      .mockImplementation((id: string) => {
+        if (dropOnResolve && id === 'article-card-b') {
+          dropOnResolve = false;
+          env.document.body.focus();
+        }
+        return origGetById(id);
+      });
+
+    await triggerPrependMove();
+
+    expect(env.document.activeElement).toBe(saveBtnB);
+    expect(saveFocusSpy).toHaveBeenCalledWith({ preventScroll: true });
+    // Orphaned unfocused overflow menu on card-a was closed!
+    expect(detailsA.hasAttribute('open')).toBe(false);
+
+    // 2. Sub-control: Open overflow menu item keeps menu open and restores focus with { preventScroll: true }
+    const detailsB = env.container.querySelector(
+      '#article-card-b [data-article-overflow]',
+    ) as HTMLDetailsElement;
+    detailsB.setAttribute('open', '');
+    const menuItemB = detailsB.querySelector(
+      '.article-menu-item',
+    ) as HTMLElement;
+    expect(menuItemB).toBeTruthy();
+    menuItemB.focus();
+    const menuFocusSpy = vi.spyOn(menuItemB, 'focus');
+    menuFocusSpy.mockClear();
+    dropOnResolve = true;
+
+    await triggerPrependMove();
+
+    expect(detailsB.hasAttribute('open')).toBe(true);
+    expect(env.document.activeElement).toBe(menuItemB);
+    expect(menuFocusSpy).toHaveBeenCalledWith({ preventScroll: true });
+
+    getByIdSpy.mockRestore();
+    insertBeforeSpy.mockRestore();
+  });
+
+  it('prevents PullToRefresh misfires during horizontal ArticleList card swipes while allowing vertical pull-to-refresh starting on a card', async () => {
+    env.document.body.innerHTML = '<main></main>';
+    const mainEl = env.document.querySelector('main') as HTMLElement;
+    Object.defineProperty(mainEl, 'scrollTop', {
+      value: 0,
+      writable: true,
+      configurable: true,
+    });
+    mainEl.appendChild(env.container);
+
+    const onSync = vi.fn(async () => 'completed' as const);
+    let listInstance: Record<string, unknown> | null = null;
+    const children = createRawSnippet(() => ({
+      render: () => '<div data-testid="list-slot"></div>',
+      setup: (slotEl) => {
+        listInstance = mount(ArticleList, {
+          target: slotEl,
+          props: {
+            articles: [
+              {
+                id: 'top-card-1',
+                feed_id: 'feed-1',
+                feed_title: 'Mobile Web Notes',
+                title: 'Top Stream Card',
+                url: 'https://publisher.example.com/top-card-1',
+                read: false,
+                saved: false,
+                hidden: false,
+              },
+            ],
+            showInfiniteScroll: false,
+          },
+        });
+        return () => {
+          if (listInstance) {
+            void unmount(listInstance);
+            listInstance = null;
+          }
+        };
+      },
+    }));
+
+    mounted = mount(PullToRefresh, {
+      target: env.container,
+      props: {
+        onSync,
+        syncing: false,
+        children,
+      },
+    });
+    flushSync();
+
+    const wrapper = env.container.querySelector(
+      '[role="presentation"]',
+    ) as HTMLElement;
+    const banner = wrapper.firstElementChild as HTMLElement;
+    const card = env.container.querySelector(
+      '#article-top-card-1',
+    ) as HTMLElement;
+    card.setPointerCapture = vi.fn();
+    card.releasePointerCapture = vi.fn();
+    card.hasPointerCapture = vi.fn(() => false);
+
+    const firePointer = (type: string, x: number, y: number) => {
+      const ev = Object.assign(
+        new env.window.Event(type, { bubbles: true, cancelable: true }),
+        {
+          pointerId: 1,
+          pointerType: 'touch',
+          isPrimary: true,
+          button: 0,
+          clientX: x,
+          clientY: y,
+        },
+      );
+      card.dispatchEvent(ev);
+      flushSync();
+    };
+
+    const fireTouch = (type: string, x: number, y: number) => {
+      const ev = Object.assign(
+        new env.window.Event(type, { bubbles: true, cancelable: true }),
+        {
+          changedTouches: [{ screenX: x, screenY: y, clientX: x, clientY: y }],
+          touches:
+            type === 'touchend'
+              ? []
+              : [{ screenX: x, screenY: y, clientX: x, clientY: y }],
+        },
+      );
+      card.dispatchEvent(ev);
+      flushSync();
+    };
+
+    // 1. Horizontal right-swipe to save with downward drift -> card swipes, PullToRefresh stays at 0px
+    firePointer('pointerdown', 60, 100);
+    expect(card.classList.contains('article-swiping')).toBe(false);
+    fireTouch('touchstart', 60, 100);
+
+    firePointer('pointermove', 160, 130);
+    expect(card.classList.contains('article-swiping')).toBe(true);
+    expect(card.getAttribute('style')).toContain('--swipe-offset: 80px');
+
+    fireTouch('touchmove', 160, 130);
+    expect(banner.getAttribute('style')).toContain('height: 0px');
+
+    firePointer('pointerup', 160, 130);
+    fireTouch('touchend', 160, 130);
+    await tick();
+    expect(onSync).not.toHaveBeenCalled();
+
+    // 2. Vertical pull starting on the card -> undecided pointerdown does NOT block PullToRefresh
+    const remainingCard = env.container.querySelector(
+      '#article-top-card-1',
+    ) as HTMLElement;
+    remainingCard.setPointerCapture = vi.fn();
+    remainingCard.releasePointerCapture = vi.fn();
+    remainingCard.hasPointerCapture = vi.fn(() => false);
+
+    firePointer('pointerdown', 120, 40);
+    fireTouch('touchstart', 120, 40);
+    firePointer('pointermove', 122, 210);
+    fireTouch('touchmove', 122, 210);
+    expect(banner.getAttribute('style')).toContain('height: 68px');
+
+    firePointer('pointerup', 122, 210);
+    fireTouch('touchend', 122, 210);
+    await tick();
+    expect(onSync).toHaveBeenCalledTimes(1);
   });
 });

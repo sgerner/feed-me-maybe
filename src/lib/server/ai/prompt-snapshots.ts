@@ -12,7 +12,11 @@ import {
 } from './prompts';
 
 export const AI_PROMPT_SNAPSHOTS_SETTING = 'ai_prompt_snapshots';
+export const AI_PROMPT_SNAPSHOT_DELTA_PREFIX = 'ai_prompt_snapshots:delta:';
+const AI_PROMPT_SNAPSHOT_DELTA_UPPER = 'ai_prompt_snapshots:delta;';
 const MAX_PROMPT_SNAPSHOTS = 2000;
+const MAX_PROMPT_SNAPSHOT_DELTAS = 64;
+const MAX_PROMPT_SNAPSHOT_DELTA_BYTES = 32_768;
 
 export type PromptSnapshotModelScope = {
   providerId?: string | null;
@@ -35,6 +39,33 @@ export type PersistedPromptSnapshot = {
   s?: string;
 };
 
+export type MarkChangedPromptsStaleOptions = {
+  articleIds?: readonly string[];
+  feedIds?: readonly string[];
+};
+
+type VerifiedSnapshotState = {
+  m: string;
+  c: number;
+  p: string;
+  maxVerifiedUpdatedAt: number;
+};
+
+type SnapshotDeltaOp = [string, PersistedPromptSnapshot | null];
+
+type SnapshotStoreState = {
+  hydrated: boolean;
+  entries: Map<string, PersistedPromptSnapshot>;
+  verifiedSnapshots: Map<string, VerifiedSnapshotState>;
+  baseUpdatedAt: number;
+  deltaCount: number;
+  nextDeltaSeq: number;
+  batchDepth: number;
+  pendingBatchOps: Map<string, PersistedPromptSnapshot | null>;
+};
+
+let memoryStores = new WeakMap<Database.Database, SnapshotStoreState>();
+
 export function serializePromptSnapshotModelScope(
   scope?: PromptSnapshotModelScope | null,
 ): string {
@@ -44,13 +75,6 @@ export function serializePromptSnapshotModelScope(
   if (!providerId && !modelId && !customBaseUrl) return '';
   return `${providerId}\n${modelId}\n${customBaseUrl}`;
 }
-
-type SnapshotStoreState = {
-  hydrated: boolean;
-  entries: Map<string, PersistedPromptSnapshot>;
-};
-
-let memoryStores = new WeakMap<Database.Database, SnapshotStoreState>();
 
 export function hashNormalizedPromptInput(
   input: NormalizedArticlePromptInput,
@@ -122,58 +146,286 @@ function isValidSnapshotRecord(
   );
 }
 
-function getHydratedStore(
-  db: Database.Database,
-): Map<string, PersistedPromptSnapshot> {
-  let state = memoryStores.get(db);
-  if (!state) {
-    state = { hydrated: false, entries: new Map() };
-    memoryStores.set(db, state);
-  }
-  if (state.hydrated) return state.entries;
-
-  state.hydrated = true;
-  const row = db
-    .prepare('SELECT value FROM app_settings WHERE key = ?')
-    .get(AI_PROMPT_SNAPSHOTS_SETTING) as { value: string | null } | undefined;
-  if (!row?.value) return state.entries;
-
-  try {
-    const parsed = JSON.parse(row.value) as unknown;
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      for (const [articleId, entry] of Object.entries(
-        parsed as Record<string, unknown>,
-      )) {
-        if (articleId && isValidSnapshotRecord(entry)) {
-          state.entries.set(articleId, entry);
-        }
-      }
-    }
-  } catch {
-    state.entries.clear();
-  }
-  return state.entries;
+function createEmptyStoreState(): SnapshotStoreState {
+  return {
+    hydrated: false,
+    entries: new Map(),
+    verifiedSnapshots: new Map(),
+    baseUpdatedAt: 0,
+    deltaCount: 0,
+    nextDeltaSeq: 1,
+    batchDepth: 0,
+    pendingBatchOps: new Map(),
+  };
 }
 
-function persistStore(
-  db: Database.Database,
+function invalidateInMemoryStoreState(db: Database.Database): void {
+  memoryStores.delete(db);
+}
+
+function applyEntryUpsertInMemory(
   entries: Map<string, PersistedPromptSnapshot>,
-  now = Date.now(),
-): void {
-  if (entries.size === 0) {
-    db.prepare('DELETE FROM app_settings WHERE key = ?').run(
+  articleId: string,
+  snapshot: PersistedPromptSnapshot,
+): string | undefined {
+  let evictedKey: string | undefined;
+  if (!entries.has(articleId) && entries.size >= MAX_PROMPT_SNAPSHOTS) {
+    const oldestKey = entries.keys().next().value;
+    if (oldestKey !== undefined) {
+      entries.delete(oldestKey);
+      evictedKey = oldestKey;
+    }
+  }
+  entries.delete(articleId);
+  entries.set(articleId, snapshot);
+  return evictedKey;
+}
+
+function getStoreState(db: Database.Database): SnapshotStoreState {
+  let state = memoryStores.get(db);
+  if (!state) {
+    state = createEmptyStoreState();
+    memoryStores.set(db, state);
+  }
+  if (state.hydrated) return state;
+
+  const rows = db
+    .prepare(
+      `SELECT key, value, updated_at
+       FROM app_settings
+       WHERE key = ?
+          OR (key >= ? AND key < ?)
+       ORDER BY key ASC`,
+    )
+    .all(
       AI_PROMPT_SNAPSHOTS_SETTING,
+      AI_PROMPT_SNAPSHOT_DELTA_PREFIX,
+      AI_PROMPT_SNAPSHOT_DELTA_UPPER,
+    ) as Array<{
+    key: string;
+    value: string | null;
+    updated_at: number | null;
+  }>;
+
+  state.entries.clear();
+  state.verifiedSnapshots.clear();
+  state.pendingBatchOps.clear();
+  state.baseUpdatedAt = 0;
+  state.deltaCount = 0;
+  state.nextDeltaSeq = 1;
+
+  let hasBaseRow = false;
+  let maxDeltaSeq = 0;
+
+  for (const row of rows) {
+    if (row.key === AI_PROMPT_SNAPSHOTS_SETTING) {
+      hasBaseRow = true;
+      state.baseUpdatedAt =
+        typeof row.updated_at === 'number' && Number.isFinite(row.updated_at)
+          ? row.updated_at
+          : 0;
+      if (!row.value) continue;
+      try {
+        const parsed = JSON.parse(row.value) as unknown;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          for (const [articleId, entry] of Object.entries(
+            parsed as Record<string, unknown>,
+          )) {
+            if (articleId && isValidSnapshotRecord(entry)) {
+              state.entries.set(articleId, entry);
+            }
+          }
+        }
+      } catch {
+        state.entries.clear();
+      }
+      continue;
+    }
+
+    if (!row.key.startsWith(AI_PROMPT_SNAPSHOT_DELTA_PREFIX)) continue;
+    state.deltaCount += 1;
+    const rawSeq = Number.parseInt(
+      row.key.slice(AI_PROMPT_SNAPSHOT_DELTA_PREFIX.length),
+      10,
     );
+    if (Number.isSafeInteger(rawSeq) && rawSeq > maxDeltaSeq) {
+      maxDeltaSeq = rawSeq;
+    }
+
+    const rowUpdatedAt =
+      typeof row.updated_at === 'number' && Number.isFinite(row.updated_at)
+        ? row.updated_at
+        : 0;
+    if (hasBaseRow && rowUpdatedAt < state.baseUpdatedAt) {
+      continue;
+    }
+    if (!row.value) continue;
+
+    try {
+      const parsed = JSON.parse(row.value) as unknown;
+      if (!Array.isArray(parsed)) continue;
+      for (const item of parsed) {
+        if (!Array.isArray(item) || item.length < 2) continue;
+        const [articleId, entry] = item as [unknown, unknown];
+        if (typeof articleId !== 'string' || !articleId) continue;
+        if (entry === null) {
+          state.entries.delete(articleId);
+        } else if (isValidSnapshotRecord(entry)) {
+          applyEntryUpsertInMemory(state.entries, articleId, entry);
+        }
+      }
+    } catch {
+      // Ignore malformed delta rows rather than dropping valid base entries.
+    }
+  }
+
+  state.nextDeltaSeq = maxDeltaSeq + 1;
+  state.hydrated = true;
+  return state;
+}
+
+function compactStore(
+  db: Database.Database,
+  state: SnapshotStoreState,
+  now: number,
+): void {
+  const effectiveNow = Math.max(now, state.baseUpdatedAt);
+  const runCompact = () => {
+    if (state.entries.size === 0) {
+      db.prepare(
+        `DELETE FROM app_settings
+         WHERE key = ?
+            OR (key >= ? AND key < ?)`,
+      ).run(
+        AI_PROMPT_SNAPSHOTS_SETTING,
+        AI_PROMPT_SNAPSHOT_DELTA_PREFIX,
+        AI_PROMPT_SNAPSHOT_DELTA_UPPER,
+      );
+    } else {
+      const serialized = JSON.stringify(Object.fromEntries(state.entries));
+      db.prepare(
+        `INSERT INTO app_settings (key, value, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET
+           value = excluded.value,
+           updated_at = excluded.updated_at`,
+      ).run(AI_PROMPT_SNAPSHOTS_SETTING, serialized, effectiveNow);
+      if (state.deltaCount > 0) {
+        db.prepare('DELETE FROM app_settings WHERE key >= ? AND key < ?').run(
+          AI_PROMPT_SNAPSHOT_DELTA_PREFIX,
+          AI_PROMPT_SNAPSHOT_DELTA_UPPER,
+        );
+      }
+    }
+  };
+
+  try {
+    if (db.inTransaction) {
+      runCompact();
+    } else {
+      db.transaction(runCompact).immediate();
+    }
+    state.baseUpdatedAt = state.entries.size === 0 ? 0 : effectiveNow;
+    state.deltaCount = 0;
+    state.nextDeltaSeq = 1;
+  } catch (err) {
+    invalidateInMemoryStoreState(db);
+    throw err;
+  }
+}
+
+function persistDeltaOps(
+  db: Database.Database,
+  state: SnapshotStoreState,
+  ops: readonly SnapshotDeltaOp[],
+  now: number,
+): void {
+  if (ops.length === 0) return;
+
+  if (state.batchDepth > 0) {
+    for (const [articleId, snapshot] of ops) {
+      state.pendingBatchOps.delete(articleId);
+      state.pendingBatchOps.set(articleId, snapshot);
+    }
     return;
   }
-  const serialized = JSON.stringify(Object.fromEntries(entries));
-  db.prepare(
-    `INSERT INTO app_settings (key, value, updated_at)
-     VALUES (?, ?, ?)
-     ON CONFLICT(key) DO UPDATE SET
-       value = excluded.value,
-       updated_at = excluded.updated_at`,
-  ).run(AI_PROMPT_SNAPSHOTS_SETTING, serialized, now);
+
+  if (
+    state.entries.size === 0 ||
+    state.deltaCount >= MAX_PROMPT_SNAPSHOT_DELTAS
+  ) {
+    compactStore(db, state, now);
+    return;
+  }
+
+  const serializedDelta = JSON.stringify(ops);
+  if (serializedDelta.length >= MAX_PROMPT_SNAPSHOT_DELTA_BYTES) {
+    compactStore(db, state, now);
+    return;
+  }
+
+  const deltaKey = `${AI_PROMPT_SNAPSHOT_DELTA_PREFIX}${String(
+    state.nextDeltaSeq,
+  ).padStart(8, '0')}`;
+  const effectiveNow = Math.max(now, state.baseUpdatedAt);
+
+  try {
+    db.prepare(
+      `INSERT INTO app_settings (key, value, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET
+         value = excluded.value,
+         updated_at = excluded.updated_at`,
+    ).run(deltaKey, serializedDelta, effectiveNow);
+    state.nextDeltaSeq += 1;
+    state.deltaCount += 1;
+  } catch (err) {
+    invalidateInMemoryStoreState(db);
+    throw err;
+  }
+}
+
+/**
+ * Coalesce multiple prompt-snapshot mutations executed inside `fn` (such as
+ * per-article feed ingestion churn updates) into a single incremental delta
+ * write on completion. If `fn` throws, in-memory cache state is invalidated so
+ * rolled-back SQLite transactions never leak uncommitted entries.
+ */
+export function withBatchedPromptSnapshotWrites<T>(
+  db: Database.Database,
+  now: number,
+  fn: () => T,
+): T {
+  const state = getStoreState(db);
+  state.batchDepth += 1;
+  try {
+    const result = fn();
+    state.batchDepth -= 1;
+    if (state.batchDepth === 0 && state.pendingBatchOps.size > 0) {
+      const ops: SnapshotDeltaOp[] = [...state.pendingBatchOps.entries()];
+      state.pendingBatchOps.clear();
+      persistDeltaOps(db, state, ops, now);
+    }
+    return result;
+  } catch (err) {
+    invalidateInMemoryStoreState(db);
+    throw err;
+  }
+}
+
+function areSnapshotsEqual(
+  a: PersistedPromptSnapshot | undefined,
+  b: PersistedPromptSnapshot,
+): boolean {
+  if (!a) return false;
+  return (
+    a.m === b.m &&
+    a.c === b.c &&
+    a.r === b.r &&
+    a.p === b.p &&
+    a.k === b.k &&
+    (a.s ?? '') === (b.s ?? '')
+  );
 }
 
 export function recordPromptSnapshot(
@@ -186,27 +438,68 @@ export function recordPromptSnapshot(
     promptInput: NormalizedArticlePromptInput;
     rankingInput: NormalizedArticleRankingInput;
     modelScope?: PromptSnapshotModelScope | null;
+    verifiedArticleUpdatedAt?: number | null;
   },
   now = Date.now(),
 ): void {
-  const entries = getHydratedStore(db);
-  if (!entries.has(articleId) && entries.size >= MAX_PROMPT_SNAPSHOTS) {
-    const oldestKey = entries.keys().next().value;
-    if (oldestKey !== undefined) {
-      entries.delete(oldestKey);
-    }
-  }
+  const state = getStoreState(db);
+  const { entries, verifiedSnapshots } = state;
   const scopeKey = serializePromptSnapshotModelScope(options.modelScope);
-  entries.delete(articleId);
-  entries.set(articleId, {
+  const nextSnapshot: PersistedPromptSnapshot = {
     m: options.metadataId,
     c: options.createdAt,
     r: options.revision,
     p: hashNormalizedPromptInput(options.promptInput),
     k: hashNormalizedRankingInput(options.rankingInput),
     ...(scopeKey ? { s: scopeKey } : {}),
-  });
-  persistStore(db, entries, now);
+  };
+
+  const updateVerification = () => {
+    if (
+      options.verifiedArticleUpdatedAt !== undefined &&
+      options.verifiedArticleUpdatedAt !== null &&
+      Number.isFinite(options.verifiedArticleUpdatedAt)
+    ) {
+      const prevVerified = verifiedSnapshots.get(articleId);
+      const prevMax =
+        prevVerified &&
+        prevVerified.m === nextSnapshot.m &&
+        prevVerified.c === nextSnapshot.c &&
+        prevVerified.p === nextSnapshot.p
+          ? prevVerified.maxVerifiedUpdatedAt
+          : options.verifiedArticleUpdatedAt;
+      verifiedSnapshots.set(articleId, {
+        m: nextSnapshot.m,
+        c: nextSnapshot.c,
+        p: nextSnapshot.p,
+        maxVerifiedUpdatedAt: Math.max(
+          prevMax,
+          options.verifiedArticleUpdatedAt,
+        ),
+      });
+    } else {
+      verifiedSnapshots.delete(articleId);
+    }
+  };
+
+  const existing = entries.get(articleId);
+  if (areSnapshotsEqual(existing, nextSnapshot)) {
+    updateVerification();
+    return;
+  }
+
+  const evictedKey = applyEntryUpsertInMemory(entries, articleId, nextSnapshot);
+  if (evictedKey !== undefined) {
+    verifiedSnapshots.delete(evictedKey);
+  }
+  updateVerification();
+
+  const ops: SnapshotDeltaOp[] = [];
+  if (evictedKey !== undefined) {
+    ops.push([evictedKey, null]);
+  }
+  ops.push([articleId, nextSnapshot]);
+  persistDeltaOps(db, state, ops, now);
 }
 
 /**
@@ -220,16 +513,18 @@ export function refreshTrackedPromptSnapshotForIgnoredChurn(
   input: PromptEquivalenceInput,
   now = Date.now(),
 ): void {
-  const entries = getHydratedStore(db);
-  const existing = entries.get(articleId);
+  const state = getStoreState(db);
+  const existing = state.entries.get(articleId);
   if (!existing) return;
   const nextPromptHash = hashPromptEquivalenceInput(input);
   if (existing.p === nextPromptHash) return;
-  entries.set(articleId, {
+  const updated: PersistedPromptSnapshot = {
     ...existing,
     p: nextPromptHash,
-  });
-  persistStore(db, entries, now);
+  };
+  applyEntryUpsertInMemory(state.entries, articleId, updated);
+  state.verifiedSnapshots.delete(articleId);
+  persistDeltaOps(db, state, [[articleId, updated]], now);
 }
 
 /**
@@ -248,8 +543,8 @@ export function refreshTrackedPromptSnapshotForEquivalentChurn(
   },
   now = Date.now(),
 ): boolean {
-  const entries = getHydratedStore(db);
-  const entry = entries.get(articleId);
+  const state = getStoreState(db);
+  const entry = state.entries.get(articleId);
   if (!entry) return false;
   if (entry.m !== options.metadataId || entry.c !== options.createdAt) {
     return false;
@@ -267,9 +562,14 @@ export function refreshTrackedPromptSnapshotForEquivalentChurn(
     return false;
   }
 
-  entry.p = nextPromptHash;
-  entry.k = nextRankingHash;
-  persistStore(db, entries, now);
+  const updated: PersistedPromptSnapshot = {
+    ...entry,
+    p: nextPromptHash,
+    k: nextRankingHash,
+  };
+  applyEntryUpsertInMemory(state.entries, articleId, updated);
+  state.verifiedSnapshots.delete(articleId);
+  persistDeltaOps(db, state, [[articleId, updated]], now);
   return true;
 }
 
@@ -281,7 +581,7 @@ export function readPersistedPromptSnapshotForRow(
     createdAt: number;
   },
 ): PersistedPromptSnapshot | null {
-  const entries = getHydratedStore(db);
+  const { entries } = getStoreState(db);
   const entry = entries.get(articleId);
   if (!entry) return null;
   if (entry.m !== options.metadataId || entry.c !== options.createdAt) {
@@ -365,6 +665,12 @@ export function readVerifiedPromptSnapshot(
   };
 }
 
+function isReadonlyStringArray(
+  value: readonly string[] | MarkChangedPromptsStaleOptions | undefined,
+): value is readonly string[] {
+  return Array.isArray(value);
+}
+
 /**
  * Inspect tracked `'ready'` AI metadata rows whose `processed_at` is still set
  * and mark `processed_at = NULL` (keeping `analysis_status = 'ready'` so
@@ -375,41 +681,74 @@ export function readVerifiedPromptSnapshot(
 export function markTrackedReadyRowsWithChangedPromptsStale(
   db = getDb(),
   now = Date.now(),
-  articleIds?: readonly string[],
+  scope?: readonly string[] | MarkChangedPromptsStaleOptions,
 ): number {
-  const entries = getHydratedStore(db);
+  const state = getStoreState(db);
+  const { entries, verifiedSnapshots } = state;
   if (entries.size === 0) return 0;
 
+  const rawArticleIds = isReadonlyStringArray(scope)
+    ? scope
+    : scope?.articleIds;
+  const rawFeedIds = isReadonlyStringArray(scope) ? undefined : scope?.feedIds;
+  const hasArticleFilter = rawArticleIds !== undefined;
+  const hasFeedFilter = rawFeedIds !== undefined;
+
   const targetIdSet = new Set(
-    (articleIds ?? []).map((id) => id.trim()).filter(Boolean),
+    (rawArticleIds ?? []).map((id) => id.trim()).filter(Boolean),
   );
-  const trackedIds = [...entries.keys()];
-  const rows = db
-    .prepare(
-      `SELECT a.id AS article_id,
-              a.title,
-              a.author,
-              a.categories,
-              a.summary,
-              a.content,
-              a.read,
-              a.saved,
-              a.hidden,
-              am.id AS metadata_id,
-              am.created_at AS metadata_created_at,
-              am.analysis_status,
-              am.processed_at
-       FROM articles a
-       JOIN article_ai_metadata am ON am.article_id = a.id
-       WHERE a.id IN (SELECT value FROM json_each(?))`,
-    )
-    .all(JSON.stringify(trackedIds)) as Array<{
+  const feedIdList = hasFeedFilter
+    ? [...new Set((rawFeedIds ?? []).map((id) => id.trim()).filter(Boolean))]
+    : [];
+
+  if (hasArticleFilter && targetIdSet.size === 0) return 0;
+  if (hasFeedFilter && feedIdList.length === 0) return 0;
+
+  const candidateIds = hasArticleFilter
+    ? [...targetIdSet].filter((id) => entries.has(id))
+    : [...entries.keys()];
+  if (candidateIds.length === 0) return 0;
+
+  // Phase 1: Inspect lightweight timestamps, visibility flags, and metadata IDs
+  // without loading full HTML `summary` or `content` columns.
+  const metaRows = (
+    hasFeedFilter
+      ? db
+          .prepare(
+            `SELECT a.id AS article_id,
+                    a.updated_at,
+                    a.read,
+                    a.saved,
+                    a.hidden,
+                    am.id AS metadata_id,
+                    am.created_at AS metadata_created_at,
+                    am.analysis_status,
+                    am.processed_at
+             FROM articles a
+             JOIN article_ai_metadata am ON am.article_id = a.id
+             WHERE a.id IN (SELECT value FROM json_each(?))
+               AND a.feed_id IN (SELECT value FROM json_each(?))`,
+          )
+          .all(JSON.stringify(candidateIds), JSON.stringify(feedIdList))
+      : db
+          .prepare(
+            `SELECT a.id AS article_id,
+                    a.updated_at,
+                    a.read,
+                    a.saved,
+                    a.hidden,
+                    am.id AS metadata_id,
+                    am.created_at AS metadata_created_at,
+                    am.analysis_status,
+                    am.processed_at
+             FROM articles a
+             JOIN article_ai_metadata am ON am.article_id = a.id
+             WHERE a.id IN (SELECT value FROM json_each(?))`,
+          )
+          .all(JSON.stringify(candidateIds))
+  ) as Array<{
     article_id: string;
-    title: string | null;
-    author: string | null;
-    categories: string | null;
-    summary: string | null;
-    content: string | null;
+    updated_at: number | null;
     read: number | null;
     saved: number | null;
     hidden: number | null;
@@ -420,10 +759,10 @@ export function markTrackedReadyRowsWithChangedPromptsStale(
   }>;
 
   const seenIds = new Set<string>();
-  const staleArticleIds: string[] = [];
-  let storeMutated = false;
+  const needsContentCheckIds: string[] = [];
+  const deltaOps: SnapshotDeltaOp[] = [];
 
-  for (const row of rows) {
+  for (const row of metaRows) {
     seenIds.add(row.article_id);
     const snapshot = entries.get(row.article_id);
     if (!snapshot) continue;
@@ -432,18 +771,85 @@ export function markTrackedReadyRowsWithChangedPromptsStale(
       snapshot.c !== row.metadata_created_at
     ) {
       entries.delete(row.article_id);
-      storeMutated = true;
+      verifiedSnapshots.delete(row.article_id);
+      deltaOps.push([row.article_id, null]);
       continue;
     }
+
     const eligibleForBackgroundRefresh =
       (!row.hidden || Boolean(row.saved)) &&
       (!row.read || Boolean(row.saved) || targetIdSet.has(row.article_id));
     if (
-      eligibleForBackgroundRefresh &&
-      row.analysis_status === 'ready' &&
-      row.processed_at != null &&
-      hasArticleAnalysisText(row.summary, row.content)
+      !eligibleForBackgroundRefresh ||
+      row.analysis_status !== 'ready' ||
+      row.processed_at == null
     ) {
+      continue;
+    }
+
+    const verified = verifiedSnapshots.get(row.article_id);
+    const isVerifiedUnchanged =
+      verified !== undefined &&
+      verified.m === snapshot.m &&
+      verified.c === snapshot.c &&
+      verified.p === snapshot.p &&
+      row.updated_at != null &&
+      (row.updated_at <= row.processed_at ||
+        row.updated_at <= verified.maxVerifiedUpdatedAt);
+    if (!isVerifiedUnchanged) {
+      needsContentCheckIds.push(row.article_id);
+    }
+  }
+
+  // Only prune missing rows when no feed filter excluded other feeds' rows.
+  if (!hasFeedFilter) {
+    for (const candidateId of candidateIds) {
+      if (!seenIds.has(candidateId)) {
+        entries.delete(candidateId);
+        verifiedSnapshots.delete(candidateId);
+        deltaOps.push([candidateId, null]);
+      }
+    }
+  }
+
+  const staleArticleIds: string[] = [];
+  if (needsContentCheckIds.length > 0) {
+    const contentRows = db
+      .prepare(
+        `SELECT a.id AS article_id,
+                a.updated_at,
+                a.title,
+                a.author,
+                a.categories,
+                a.summary,
+                a.content
+         FROM articles a
+         WHERE a.id IN (SELECT value FROM json_each(?))`,
+      )
+      .all(JSON.stringify(needsContentCheckIds)) as Array<{
+      article_id: string;
+      updated_at: number | null;
+      title: string | null;
+      author: string | null;
+      categories: string | null;
+      summary: string | null;
+      content: string | null;
+    }>;
+
+    for (const row of contentRows) {
+      const snapshot = entries.get(row.article_id);
+      if (!snapshot) continue;
+      if (!hasArticleAnalysisText(row.summary, row.content)) {
+        if (row.updated_at != null && Number.isFinite(row.updated_at)) {
+          verifiedSnapshots.set(row.article_id, {
+            m: snapshot.m,
+            c: snapshot.c,
+            p: snapshot.p,
+            maxVerifiedUpdatedAt: row.updated_at,
+          });
+        }
+        continue;
+      }
       const currentHash = hashPromptEquivalenceInput({
         title: row.title,
         author: row.author,
@@ -452,15 +858,24 @@ export function markTrackedReadyRowsWithChangedPromptsStale(
         content: row.content,
       });
       if (currentHash !== snapshot.p) {
+        verifiedSnapshots.delete(row.article_id);
         staleArticleIds.push(row.article_id);
+      } else if (row.updated_at != null && Number.isFinite(row.updated_at)) {
+        const prevVerified = verifiedSnapshots.get(row.article_id);
+        const prevMax =
+          prevVerified &&
+          prevVerified.m === snapshot.m &&
+          prevVerified.c === snapshot.c &&
+          prevVerified.p === snapshot.p
+            ? prevVerified.maxVerifiedUpdatedAt
+            : row.updated_at;
+        verifiedSnapshots.set(row.article_id, {
+          m: snapshot.m,
+          c: snapshot.c,
+          p: snapshot.p,
+          maxVerifiedUpdatedAt: Math.max(prevMax, row.updated_at),
+        });
       }
-    }
-  }
-
-  for (const trackedId of trackedIds) {
-    if (!seenIds.has(trackedId)) {
-      entries.delete(trackedId);
-      storeMutated = true;
     }
   }
 
@@ -474,8 +889,8 @@ export function markTrackedReadyRowsWithChangedPromptsStale(
     ).run(JSON.stringify(staleArticleIds));
   }
 
-  if (storeMutated) {
-    persistStore(db, entries, now);
+  if (deltaOps.length > 0) {
+    persistDeltaOps(db, state, deltaOps, now);
   }
 
   return staleArticleIds.length;
@@ -485,10 +900,22 @@ export function clearPersistedPromptSnapshots(db = getDb()): void {
   const state = memoryStores.get(db);
   if (state) {
     state.entries.clear();
+    state.verifiedSnapshots.clear();
+    state.pendingBatchOps.clear();
+    state.baseUpdatedAt = 0;
+    state.deltaCount = 0;
+    state.nextDeltaSeq = 1;
+    state.batchDepth = 0;
     state.hydrated = true;
   }
-  db.prepare('DELETE FROM app_settings WHERE key = ?').run(
+  db.prepare(
+    `DELETE FROM app_settings
+     WHERE key = ?
+        OR (key >= ? AND key < ?)`,
+  ).run(
     AI_PROMPT_SNAPSHOTS_SETTING,
+    AI_PROMPT_SNAPSHOT_DELTA_PREFIX,
+    AI_PROMPT_SNAPSHOT_DELTA_UPPER,
   );
 }
 

@@ -1,8 +1,10 @@
+import type Database from 'better-sqlite3';
 import {
   applyArticleState,
   ArticleStateError,
   type ArticleStateAction,
 } from '#lib/server/article-state.ts';
+import { getDb } from '#lib/server/db/index.ts';
 
 export type InteractionType =
   | 'read'
@@ -15,11 +17,170 @@ export type InteractionType =
   | 'boost'
   | 'unhide'
   | 'unsave'
-  | 'open';
+  | 'open'
+  | 'reading_checkpoint';
+
+export type ReadingCheckpoint = {
+  ratio: number;
+  headingId: string | null;
+  headingText: string | null;
+  updatedAt: number;
+};
+
+const MAX_HEADING_ID_LENGTH = 200;
+const MAX_HEADING_TEXT_LENGTH = 240;
+
+function normalizeOptionalHeadingField(
+  value: unknown,
+  maxLength: number,
+): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  return trimmed.slice(0, maxLength);
+}
+
+export function normalizeReadingCheckpoint(
+  raw: unknown,
+  fallbackTimestamp?: number,
+): ReadingCheckpoint | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null;
+  }
+  const record = raw as Record<string, unknown>;
+  if (typeof record.ratio !== 'number' || !Number.isFinite(record.ratio)) {
+    return null;
+  }
+  const clampedRatio =
+    Math.round(Math.min(1, Math.max(0, record.ratio)) * 10000) / 10000;
+  const rawUpdatedAt =
+    typeof record.updatedAt === 'number' &&
+    Number.isFinite(record.updatedAt) &&
+    record.updatedAt > 0
+      ? Math.floor(record.updatedAt)
+      : typeof fallbackTimestamp === 'number' &&
+          Number.isFinite(fallbackTimestamp) &&
+          fallbackTimestamp > 0
+        ? Math.floor(fallbackTimestamp)
+        : Date.now();
+  return {
+    ratio: clampedRatio,
+    headingId: normalizeOptionalHeadingField(
+      record.headingId,
+      MAX_HEADING_ID_LENGTH,
+    ),
+    headingText: normalizeOptionalHeadingField(
+      record.headingText,
+      MAX_HEADING_TEXT_LENGTH,
+    ),
+    updatedAt: rawUpdatedAt,
+  };
+}
+
+export function getReadingCheckpoint(
+  articleId: string,
+  db: Database.Database = getDb(),
+): ReadingCheckpoint | null {
+  if (!articleId) return null;
+  const row = db
+    .prepare(
+      `SELECT metadata, timestamp
+       FROM user_interactions
+       WHERE interaction_type = 'reading_checkpoint' AND article_id = ?
+       ORDER BY timestamp DESC, rowid DESC
+       LIMIT 1`,
+    )
+    .get(articleId) as
+    { metadata: string | null; timestamp: number } | undefined;
+  if (!row || !row.metadata) return null;
+  try {
+    const parsed: unknown = JSON.parse(row.metadata);
+    return normalizeReadingCheckpoint(parsed, row.timestamp);
+  } catch {
+    return null;
+  }
+}
+
+export function saveReadingCheckpoint(
+  articleId: string,
+  input: {
+    ratio: number;
+    headingId?: string | null;
+    headingText?: string | null;
+    updatedAt?: number;
+  },
+  db: Database.Database = getDb(),
+):
+  | { status: 'not_found' }
+  | { status: 'unsaved'; checkpoint: null }
+  | { status: 'saved'; checkpoint: ReadingCheckpoint } {
+  const articleRow = db
+    .prepare('SELECT id, saved FROM articles WHERE id = ?')
+    .get(articleId) as { id: string; saved: number } | undefined;
+  if (!articleRow) {
+    return { status: 'not_found' };
+  }
+  if (!articleRow.saved) {
+    db.prepare(
+      "DELETE FROM user_interactions WHERE interaction_type = 'reading_checkpoint' AND article_id = ?",
+    ).run(articleId);
+    return { status: 'unsaved', checkpoint: null };
+  }
+
+  const timestamp =
+    typeof input.updatedAt === 'number' &&
+    Number.isFinite(input.updatedAt) &&
+    input.updatedAt > 0
+      ? Math.floor(input.updatedAt)
+      : Date.now();
+  const checkpoint = normalizeReadingCheckpoint(
+    {
+      ratio: input.ratio,
+      headingId: input.headingId ?? null,
+      headingText: input.headingText ?? null,
+      updatedAt: timestamp,
+    },
+    timestamp,
+  );
+  if (!checkpoint) {
+    throw new ArticleStateError('Invalid reading checkpoint payload', 400);
+  }
+
+  const serialized = JSON.stringify(checkpoint);
+  const persistTx = db.transaction(() => {
+    const existingRows = db
+      .prepare(
+        `SELECT id
+         FROM user_interactions
+         WHERE interaction_type = 'reading_checkpoint' AND article_id = ?
+         ORDER BY timestamp DESC, rowid DESC`,
+      )
+      .all(articleId) as Array<{ id: string }>;
+    if (existingRows.length > 0) {
+      const primaryId = existingRows[0]!.id;
+      db.prepare(
+        'UPDATE user_interactions SET timestamp = ?, metadata = ? WHERE id = ?',
+      ).run(timestamp, serialized, primaryId);
+      for (let i = 1; i < existingRows.length; i += 1) {
+        db.prepare('DELETE FROM user_interactions WHERE id = ?').run(
+          existingRows[i]!.id,
+        );
+      }
+    } else {
+      db.prepare(
+        `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+         VALUES (?, ?, 'reading_checkpoint', ?, ?)`,
+      ).run(crypto.randomUUID(), articleId, timestamp, serialized);
+    }
+  });
+  persistTx();
+
+  return { status: 'saved', checkpoint };
+}
 
 export function recordInteraction(
   articleId: string,
-  type: InteractionType,
+  type: Exclude<InteractionType, 'reading_checkpoint'>,
   options: { visibleArticleIds?: unknown; hideOnOpen?: boolean } = {},
 ): { read: boolean; hidden: boolean; warning?: string } | null {
   const action: ArticleStateAction = type === 'thumbs_down' ? 'reject' : type;

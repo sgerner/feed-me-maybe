@@ -1,5 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
+import { POST as aiConfigPost } from './ai/config/+server';
+import { POST as aiTestPost } from './ai/test/+server';
 import { POST as articleStatePost } from './article-state/+server';
 import { POST as feedsPost } from './feeds/+server';
 import { POST as feedsPreviewPost } from './feeds/preview/+server';
@@ -18,6 +20,8 @@ type Handler = (event: never) => Response | Promise<Response>;
 // Routes that read a JSON object body. A JSON `null` body used to throw on the
 // first property access and surface as a 500.
 const routes: Array<[string, string, Handler]> = [
+  ['POST /api/ai/config', 'POST', aiConfigPost],
+  ['POST /api/ai/test', 'POST', aiTestPost],
   ['POST /api/article-state', 'POST', articleStatePost],
   ['POST /api/feeds', 'POST', feedsPost],
   ['POST /api/feeds/preview', 'POST', feedsPreviewPost],

@@ -3,6 +3,11 @@
   import PaginationControl from '#lib/components/PaginationControl.svelte';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import {
+    clearSessionExpired,
+    markSessionExpired,
+  } from '#lib/client/session-auth.ts';
+  import { buildLoginHref } from '#lib/redirect.ts';
+  import {
     type RedditComment,
     type RedditCommentSort,
     type RedditCommentsPayload,
@@ -59,6 +64,7 @@
   let loading = $state(false);
   let hasLoaded = $state(false);
   let error = $state('');
+  let unauthorized = $state(false);
   let expanded = $state(true);
   let topLevelPages = $state(1);
   let containerEl = $state<HTMLDivElement | null>(null);
@@ -77,6 +83,13 @@
   >();
 
   const effectiveThreadUrl = $derived(threadUrl || permalink);
+  const signInHref = $derived(
+    buildLoginHref(
+      typeof window !== 'undefined' && window.location
+        ? `${window.location.pathname || '/'}${window.location.search || ''}${window.location.hash || ''}`
+        : '/',
+    ),
+  );
   const visibleTopLevelLimit = $derived(topLevelPages * TOP_LEVEL_PAGE_SIZE);
   const visibleTopLevelComments = $derived(
     comments.slice(0, visibleTopLevelLimit),
@@ -209,10 +222,19 @@
       }),
     });
 
+    if (res.status === 401) {
+      markSessionExpired();
+      unauthorized = true;
+      throw new Error('Session expired — sign in to load comments.');
+    }
+
     if (!res.ok) {
       const body = await res.json().catch(() => ({}));
       throw new Error(body.error || `Error ${res.status}`);
     }
+
+    clearSessionExpired();
+    unauthorized = false;
 
     const data = await res.json();
     return {
@@ -239,6 +261,7 @@
     const seq = ++requestSeq;
     loading = true;
     error = '';
+    unauthorized = false;
     topLevelPages = 1;
     try {
       const loaded = await fetchCommentsFromServer(
@@ -357,6 +380,7 @@
       loading = false;
       hasLoaded = false;
       error = '';
+      unauthorized = false;
       topLevelPages = 1;
       hasStartedLoad = false;
 
@@ -507,13 +531,24 @@
         style="color: var(--color-error-300); border-color: color-mix(in oklch, var(--color-error-500) 28%, transparent); background: color-mix(in oklch, var(--color-error-500) 8%, transparent);"
       >
         <span>{error}</span>
-        <button
-          type="button"
-          class="btn btn-sm preset-tonal"
-          onclick={() => void loadComments(permalink, useProxy, sort)}
-        >
-          Retry
-        </button>
+        <div class="flex flex-wrap items-center gap-2">
+          {#if unauthorized}
+            <a
+              data-comments-signin
+              href={signInHref}
+              class="btn btn-sm preset-filled-primary-500"
+            >
+              Sign in
+            </a>
+          {/if}
+          <button
+            type="button"
+            class="btn btn-sm preset-tonal"
+            onclick={() => void loadComments(permalink, useProxy, sort)}
+          >
+            Retry
+          </button>
+        </div>
       </div>
     {:else if !hasLoaded}
       <!-- Deferred until scrolled near viewport or toggled -->

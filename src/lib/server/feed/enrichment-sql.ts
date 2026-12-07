@@ -6,15 +6,29 @@
  * share a single SQL contract without circular dependencies or load side effects.
  */
 
+export type CrawlEligibilitySqlOptions = {
+  requireArticleUrl?: boolean;
+  allowCrawledSelectorMismatch?: boolean;
+  reextractCrawledWithSelector?: boolean;
+  allowUnauthenticatedReextract?: boolean;
+  legacyContentMaxChars?: number;
+  authFingerprintExpr?: string;
+  blockSkippedCompleted?: boolean;
+  transientFailureNowExpr?: string;
+  transientCooldownMs?: number;
+};
+
 export function sqlArticleNeedsEligibleCrawl(
   articleAlias = 'a',
   feedAlias = 'f',
+  options?: CrawlEligibilitySqlOptions,
 ): string {
-  return `(
-    COALESCE(${feedAlias}.fetch_full_text, 0) = 1
-    AND (COALESCE(${articleAlias}.read, 0) = 0 OR COALESCE(${articleAlias}.saved, 0) = 1)
+  if (!options) {
+    return `(
+    ${feedAlias}.fetch_full_text = 1
+    AND (${articleAlias}.read = 0 OR ${articleAlias}.saved = 1)
     AND NOT (
-      COALESCE(${articleAlias}.saved, 0) = 1
+      ${articleAlias}.saved = 1
       AND length(strip_html(COALESCE(${articleAlias}.content, ''))) > 0
     )
     AND TRIM(COALESCE(NULLIF(TRIM(${articleAlias}.external_url), ''), ${articleAlias}.url, '')) != ''
@@ -22,33 +36,41 @@ export function sqlArticleNeedsEligibleCrawl(
       COALESCE(${articleAlias}.body_origin, '') IN ('empty', 'summary')
       OR (
         COALESCE(${articleAlias}.body_origin, '') = 'full'
-        AND TRIM(COALESCE(${feedAlias}.css_selector, '')) != ''
+        AND (
+          TRIM(COALESCE(${feedAlias}.css_selector, '')) != ''
+          OR TRIM(COALESCE(${feedAlias}.remove_selector, '')) != ''
+        )
       )
       OR (
         COALESCE(${articleAlias}.body_origin, '') = 'crawled'
-        AND TRIM(COALESCE(${feedAlias}.css_selector, '')) != ''
         AND EXISTS (
           SELECT 1 FROM jobs crawl_prev
           WHERE crawl_prev.type = 'article_crawl'
             AND crawl_prev.status = 'completed'
             AND CASE WHEN json_valid(crawl_prev.payload) = 1
                      THEN json_extract(crawl_prev.payload, '$.articleId') END = +${articleAlias}.id
-            AND NOT (
-              json_valid(crawl_prev.payload) = 1
-              AND json_extract(crawl_prev.payload, '$.forceOverwrite') IN (1, true)
-              AND json_type(crawl_prev.payload, '$.cssSelector') IS NULL
+            AND (
+              (
+                TRIM(COALESCE(${feedAlias}.css_selector, '')) != ''
+                AND TRIM(COALESCE(
+                  CASE WHEN json_valid(crawl_prev.payload) = 1
+                       THEN json_extract(crawl_prev.payload, '$.cssSelector') END,
+                  ''
+                )) != TRIM(COALESCE(${feedAlias}.css_selector, ''))
+              )
+              OR TRIM(COALESCE(
+                CASE WHEN json_valid(crawl_prev.payload) = 1
+                     THEN json_extract(crawl_prev.payload, '$.removeSelector') END,
+                ''
+              )) != TRIM(COALESCE(${feedAlias}.remove_selector, ''))
             )
-            AND TRIM(COALESCE(
-              CASE WHEN json_valid(crawl_prev.payload) = 1
-                   THEN json_extract(crawl_prev.payload, '$.cssSelector') END,
-              ''
-            )) != TRIM(COALESCE(${feedAlias}.css_selector, ''))
         )
       )
       OR (
         COALESCE(${articleAlias}.body_origin, '') NOT IN ('empty', 'summary', 'full', 'crawled')
         AND (
           TRIM(COALESCE(${feedAlias}.css_selector, '')) != ''
+          OR TRIM(COALESCE(${feedAlias}.remove_selector, '')) != ''
           OR length(strip_html(COALESCE(${articleAlias}.content, ''))) <= length(strip_html(COALESCE(${articleAlias}.summary, '')))
           OR (
             length(strip_html(COALESCE(${articleAlias}.summary, ''))) = 0
@@ -76,26 +98,191 @@ export function sqlArticleNeedsEligibleCrawl(
             ''
           ) != 'skipped'
         )
+        AND TRIM(COALESCE(
+          CASE WHEN json_valid(crawl_done.payload) = 1
+               THEN json_extract(crawl_done.payload, '$.cssSelector') END,
+          ''
+        )) = TRIM(COALESCE(${feedAlias}.css_selector, ''))
+        AND TRIM(COALESCE(
+          CASE WHEN json_valid(crawl_done.payload) = 1
+               THEN json_extract(crawl_done.payload, '$.removeSelector') END,
+          ''
+        )) = TRIM(COALESCE(${feedAlias}.remove_selector, ''))
+        AND CASE
+              WHEN json_valid(crawl_done.payload) = 1
+               AND json_extract(crawl_done.payload, '$.useProxy') IN (1, true)
+              THEN 1 ELSE 0
+            END = CASE WHEN COALESCE(${feedAlias}.use_proxy, 0) != 0 THEN 1 ELSE 0 END
+    )
+  )`;
+  }
+
+  const requireArticleUrl = options.requireArticleUrl !== false;
+  const legacyMaxChars = Math.max(
+    0,
+    Math.floor(options.legacyContentMaxChars ?? 400),
+  );
+  const transientCooldownMs = Math.max(
+    0,
+    Math.floor(options.transientCooldownMs ?? 5 * 60 * 1000),
+  );
+  const originClauses: string[] = [
+    `COALESCE(${articleAlias}.body_origin, '') IN ('empty', 'summary', 'feed_summary', 'feed_excerpt')`,
+    `(
+        COALESCE(${articleAlias}.body_origin, '') IN ('full', 'feed', 'feed_full')
         AND (
-          (
-            json_valid(crawl_done.payload) = 1
-            AND json_extract(crawl_done.payload, '$.forceOverwrite') IN (1, true)
-            AND json_type(crawl_done.payload, '$.cssSelector') IS NULL
-            AND json_type(crawl_done.payload, '$.useProxy') IS NULL
-          )
+          TRIM(COALESCE(${feedAlias}.css_selector, '')) != ''
+          OR TRIM(COALESCE(${feedAlias}.remove_selector, '')) != ''
           OR (
-            TRIM(COALESCE(
-              CASE WHEN json_valid(crawl_done.payload) = 1
-                   THEN json_extract(crawl_done.payload, '$.cssSelector') END,
-              ''
-            )) = TRIM(COALESCE(${feedAlias}.css_selector, ''))
-            AND CASE
-                  WHEN json_valid(crawl_done.payload) = 1
-                   AND json_extract(crawl_done.payload, '$.useProxy') IN (1, true)
-                  THEN 1 ELSE 0
-                END = CASE WHEN COALESCE(${feedAlias}.use_proxy, 0) != 0 THEN 1 ELSE 0 END
+            length(strip_html(COALESCE(${articleAlias}.summary, ''))) = 0
+            AND length(strip_html(COALESCE(${articleAlias}.content, ''))) = 0
+            AND COALESCE(${articleAlias}.body_origin, '') IN ('feed', 'feed_full')
           )
         )
+      )`,
+  ];
+
+  if (options.reextractCrawledWithSelector) {
+    originClauses.push(`(
+        COALESCE(${articleAlias}.body_origin, '') IN ('crawled', 'extracted')
+        AND (
+          TRIM(COALESCE(${feedAlias}.css_selector, '')) != ''
+          OR TRIM(COALESCE(${feedAlias}.remove_selector, '')) != ''
+        )
+      )`);
+  } else if (options.allowCrawledSelectorMismatch !== false) {
+    originClauses.push(`(
+        COALESCE(${articleAlias}.body_origin, '') IN ('crawled', 'extracted')
+        AND EXISTS (
+          SELECT 1 FROM jobs crawl_prev
+          WHERE crawl_prev.type = 'article_crawl'
+            AND crawl_prev.status = 'completed'
+            AND CASE WHEN json_valid(crawl_prev.payload) = 1
+                     THEN json_extract(crawl_prev.payload, '$.articleId') END = +${articleAlias}.id
+            AND (
+              (
+                TRIM(COALESCE(${feedAlias}.css_selector, '')) != ''
+                AND TRIM(COALESCE(
+                  CASE WHEN json_valid(crawl_prev.payload) = 1
+                       THEN json_extract(crawl_prev.payload, '$.cssSelector') END,
+                  ''
+                )) != TRIM(COALESCE(${feedAlias}.css_selector, ''))
+              )
+              OR TRIM(COALESCE(
+                CASE WHEN json_valid(crawl_prev.payload) = 1
+                     THEN json_extract(crawl_prev.payload, '$.removeSelector') END,
+                ''
+              )) != TRIM(COALESCE(${feedAlias}.remove_selector, ''))
+            )
+        )
+      )`);
+  }
+
+  if (options.allowUnauthenticatedReextract) {
+    originClauses.push(`(
+        COALESCE(${articleAlias}.body_origin, '') IN ('crawled', 'extracted')
+        OR EXISTS (
+          SELECT 1 FROM jobs crawl_unauth
+          WHERE crawl_unauth.type = 'article_crawl'
+            AND crawl_unauth.status IN ('completed', 'failed')
+            AND CASE WHEN json_valid(crawl_unauth.payload) = 1
+                     THEN json_extract(crawl_unauth.payload, '$.articleId') END = +${articleAlias}.id
+        )
+      )`);
+  }
+
+  originClauses.push(`(
+        COALESCE(${articleAlias}.body_origin, '') NOT IN ('empty', 'summary', 'full', 'crawled', 'extracted', 'feed', 'feed_full', 'feed_summary', 'feed_excerpt')
+        AND (
+          TRIM(COALESCE(${feedAlias}.css_selector, '')) != ''
+          OR TRIM(COALESCE(${feedAlias}.remove_selector, '')) != ''
+          OR length(strip_html(COALESCE(${articleAlias}.content, ''))) <= length(strip_html(COALESCE(${articleAlias}.summary, '')))
+          OR length(strip_html(COALESCE(${articleAlias}.content, ''))) <= ${legacyMaxChars}
+        )
+      )`);
+
+  const completedBlocksClause = options.blockSkippedCompleted
+    ? "crawl_done.status = 'completed'"
+    : `(
+          crawl_done.status = 'completed'
+          AND COALESCE(
+            CASE WHEN json_valid(crawl_done.result) = 1
+                 THEN json_extract(crawl_done.result, '$.status') END,
+            ''
+          ) != 'skipped'
+        )`;
+
+  const failedBlocksClause = options.transientFailureNowExpr
+    ? `(
+          crawl_done.status = 'failed'
+          AND NOT (
+            json_valid(crawl_done.result) = 1
+            AND json_extract(crawl_done.result, '$.retryable') IN (1, true)
+            AND COALESCE(json_extract(crawl_done.result, '$.permanent'), 0) NOT IN (1, true)
+            AND COALESCE(json_extract(crawl_done.result, '$.ssrfBlocked'), 0) NOT IN (1, true)
+            AND CASE
+                  WHEN COALESCE(CAST(json_extract(crawl_done.result, '$.cooldownUntil') AS INTEGER), 0) > 0
+                  THEN CAST(json_extract(crawl_done.result, '$.cooldownUntil') AS INTEGER)
+                  WHEN COALESCE(CAST(json_extract(crawl_done.result, '$.retryAt') AS INTEGER), 0) > 0
+                  THEN CAST(json_extract(crawl_done.result, '$.retryAt') AS INTEGER)
+                  WHEN COALESCE(crawl_done.completed_at, crawl_done.created_at) IS NOT NULL
+                  THEN COALESCE(crawl_done.completed_at, crawl_done.created_at) + ${transientCooldownMs}
+                  ELSE NULL
+                END <= ${options.transientFailureNowExpr}
+          )
+        )`
+    : "crawl_done.status = 'failed'";
+
+  const authMatchClause = options.authFingerprintExpr
+    ? `AND TRIM(COALESCE(
+          CASE WHEN json_valid(crawl_done.payload) = 1
+               THEN json_extract(crawl_done.payload, '$.authFingerprint') END,
+          ''
+        )) = ${options.authFingerprintExpr}`
+    : '';
+
+  return `(
+    COALESCE(${feedAlias}.fetch_full_text, 0) = 1
+    AND (COALESCE(${articleAlias}.read, 0) = 0 OR COALESCE(${articleAlias}.saved, 0) = 1)
+    AND NOT (
+      COALESCE(${articleAlias}.saved, 0) = 1
+      AND length(strip_html(COALESCE(${articleAlias}.content, ''))) > 0
+    )
+    ${requireArticleUrl ? `AND TRIM(COALESCE(NULLIF(TRIM(${articleAlias}.external_url), ''), ${articleAlias}.url, '')) != ''` : ''}
+    AND (
+      ${originClauses.join('\n      OR ')}
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM jobs crawl_done
+      WHERE crawl_done.rowid = (
+        SELECT crawl_latest.rowid FROM jobs crawl_latest
+        WHERE crawl_latest.type = 'article_crawl'
+          AND crawl_latest.status IN ('completed', 'failed')
+          AND CASE WHEN json_valid(crawl_latest.payload) = 1
+                   THEN json_extract(crawl_latest.payload, '$.articleId') END = +${articleAlias}.id
+        ORDER BY COALESCE(crawl_latest.completed_at, crawl_latest.created_at) DESC, crawl_latest.rowid DESC
+        LIMIT 1
+      )
+        AND (
+          ${failedBlocksClause}
+          OR ${completedBlocksClause}
+        )
+        ${authMatchClause}
+        AND TRIM(COALESCE(
+          CASE WHEN json_valid(crawl_done.payload) = 1
+               THEN json_extract(crawl_done.payload, '$.cssSelector') END,
+          ''
+        )) = TRIM(COALESCE(${feedAlias}.css_selector, ''))
+        AND TRIM(COALESCE(
+          CASE WHEN json_valid(crawl_done.payload) = 1
+               THEN json_extract(crawl_done.payload, '$.removeSelector') END,
+          ''
+        )) = TRIM(COALESCE(${feedAlias}.remove_selector, ''))
+        AND CASE
+              WHEN json_valid(crawl_done.payload) = 1
+               AND json_extract(crawl_done.payload, '$.useProxy') IN (1, true)
+              THEN 1 ELSE 0
+            END = CASE WHEN COALESCE(${feedAlias}.use_proxy, 0) != 0 THEN 1 ELSE 0 END
     )
   )`;
 }

@@ -3,6 +3,7 @@ import type {
   FeedPreviewFormat,
   FeedPreviewSampleItem,
 } from '#lib/feed-preview.ts';
+import { sanitizeExternalHttpUrl as sanitizeExternalHttpUrlOrNull } from '#lib/redirect-banner.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   buildFeedAuthCacheFingerprint,
@@ -34,7 +35,7 @@ import { isRedditUrl, normalizeRedditUrl } from '#lib/server/sources/reddit.ts';
 
 export const PREVIEW_CACHE_TTL_MS = 5 * 60 * 1000;
 export const PREVIEW_CACHE_MAX_ENTRIES = 50;
-export const PREVIEW_SAMPLE_ITEMS_LIMIT = 5;
+const PREVIEW_SAMPLE_ITEMS_LIMIT = 5;
 const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
 const MAX_PREVIEW_DESCRIPTION_LENGTH = 280;
 const MAX_PREVIEW_HEADLINE_LENGTH = 200;
@@ -59,6 +60,7 @@ export type CachedPreviewDiscoveryCandidate = {
   url: string;
   redirectedFromUrl?: string;
   title: string;
+  streamLabel?: string;
   type: FeedPreviewFormat;
   format: FeedPreviewFormat;
   mimeType?: string;
@@ -447,6 +449,9 @@ export function cacheDiscoveredFeedPreview(input: {
               candidate.title === candidate.url
                 ? cleanCandidateUrl
                 : candidate.title,
+            ...(candidate.streamLabel
+              ? { streamLabel: candidate.streamLabel }
+              : {}),
             type: candidate.type,
             format: candidate.format,
             ...(candidate.mimeType ? { mimeType: candidate.mimeType } : {}),
@@ -637,29 +642,8 @@ export function clearFeedPreviewCache(): void {
   aliasToCanonicalKey.clear();
 }
 
-export function getFeedDiscoveryCacheSize(nowMs = Date.now()): number {
-  pruneExpiredDiscoveryEntries(nowMs);
-  return previewDiscoveryCache.size;
-}
-
-export function getFeedPreviewCacheSize(nowMs = Date.now()): number {
-  pruneExpiredPreviewEntries(nowMs);
-  return previewStreamCache.size;
-}
-
 function sanitizeExternalHttpUrl(rawUrl: unknown): string {
-  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return '';
-  try {
-    const parsed = new URL(rawUrl.trim());
-    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-      parsed.username = '';
-      parsed.password = '';
-      return parsed.href;
-    }
-    return '';
-  } catch {
-    return '';
-  }
+  return sanitizeExternalHttpUrlOrNull(rawUrl) ?? '';
 }
 
 function cleanPreviewText(raw: unknown, maxLength: number): string {
@@ -812,17 +796,6 @@ export function findExistingSubscribedFeedId(
   return null;
 }
 
-export function isFeedUrlAlreadySubscribed(
-  candidateUrl: string,
-  db = getDb(),
-  options: {
-    excludeFeedId?: string;
-    redirectedFromUrl?: string | null;
-  } = {},
-): boolean {
-  return findExistingSubscribedFeedId(candidateUrl, db, options) !== null;
-}
-
 function collectExistingNonRedditFeedUrls(
   candidateUrls: readonly string[],
   db: ReturnType<typeof getDb>,
@@ -890,6 +863,7 @@ export function buildDiscoveredCandidateOptions(
     url: string;
     redirectedFromUrl?: string;
     title: string;
+    streamLabel?: string;
     type: FeedPreviewFormat;
     format: FeedPreviewFormat;
     mimeType?: string;
@@ -942,6 +916,7 @@ export function buildDiscoveredCandidateOptions(
         : {}),
       title:
         candidate.title === candidate.url ? cleanCandidateUrl : candidate.title,
+      ...(candidate.streamLabel ? { streamLabel: candidate.streamLabel } : {}),
       type: candidate.type,
       format: candidate.format,
       ...(candidate.mimeType ? { mimeType: candidate.mimeType } : {}),
@@ -1059,6 +1034,7 @@ export function buildFeedPreviewCandidates(
     return {
       url: cleanCandidateUrl,
       title: cleanTitle,
+      ...(candidate.streamLabel ? { streamLabel: candidate.streamLabel } : {}),
       ...(cleanRedirectedFromUrl
         ? { redirectedFromUrl: cleanRedirectedFromUrl }
         : {}),
