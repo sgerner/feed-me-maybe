@@ -270,7 +270,7 @@
 
       <div class="relative mb-3">
         <svg
-          class="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-surface-300"
+          class="glass-input-icon pointer-events-none absolute left-3 top-1/2 z-10 -translate-y-1/2 text-surface-300"
           xmlns="http://www.w3.org/2000/svg"
           width="16"
           height="16"
