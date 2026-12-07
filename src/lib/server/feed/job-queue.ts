@@ -45,6 +45,16 @@ import {
   resolveArticleBodyOrigin,
   shouldCrawlArticleBody,
 } from '#lib/server/feed/body-origin.ts';
+import {
+  buildRetryArticleCrawlPayload,
+  extractCrawlPayloadFlags,
+  isCrawlResultBlockedFromRetry,
+  isSavedArticleBlockedFromCrawlRetry,
+  sqlCrawlJobArticleIdExpr,
+  sqlEligibleCrawlJobPredicate,
+  sqlFailedCrawlNeedsRetryBody,
+  sqlIsLatestArticleCrawlJob,
+} from '#lib/server/feed/crawl-eligibility.ts';
 import { stripHtml } from '#lib/server/normalization.ts';
 import * as preferencesMod from '#lib/server/preferences.ts';
 import { hasExplicitHide } from '#lib/server/preferences.ts';
@@ -5263,9 +5273,7 @@ function evaluateCrawlBackfillCandidate(
   });
   // Loose check: whether a crawled body may need selector re-extraction is
   // confirmed against settled jobs inside the write transaction.
-  const mayReextractSelector = Boolean(
-    (settings.cssSelector || settings.removeSelector) && origin === 'crawled',
-  );
+  const mayReextractSelector = origin === 'crawled';
   if (
     !mayReextractSelector &&
     !shouldCrawlArticleBody(
@@ -5626,6 +5634,12 @@ export function retryFailedArticleCrawls(
     feed_poll_suspended_reason: string | null;
   };
 
+  const eligibleRetryWhere = sqlEligibleCrawlJobPredicate({
+    jobAlias: 'j',
+    articleAlias: 'a',
+    feedAlias: 'f',
+    includePermanent: Boolean(options.includePermanent),
+  });
   const runRetry = (): number => {
     const failedRows = (
       targetFeedId !== null
@@ -5644,24 +5658,12 @@ export function retryFailedArticleCrawls(
                 CROSS JOIN articles a ON a.feed_id = f.id
                 CROSS JOIN jobs j
                   ON j.type = ?
-                 AND CASE WHEN json_valid(j.payload) = 1
-                          THEN json_extract(j.payload, '$.articleId') END = +a.id
+                 AND ${sqlCrawlJobArticleIdExpr('j')} = +a.id
                  AND j.status = 'failed'
                 WHERE f.id = ?
-                  AND f.enabled = 1
-                  AND f.fetch_full_text = 1
-                  AND a.cleared_at IS NULL
-                  AND (a.hidden = 0 OR COALESCE(a.saved, 0) = 1)
-                  AND COALESCE(a.rejected, 0) = 0
-                  AND COALESCE(a.thumbs_down, 0) = 0
-                  AND j.rowid = (
-                    SELECT j2.rowid FROM jobs j2
-                    WHERE j2.type = j.type
-                      AND CASE WHEN json_valid(j2.payload) = 1
-                               THEN json_extract(j2.payload, '$.articleId') END = +a.id
-                    ORDER BY COALESCE(j2.completed_at, j2.created_at) DESC, j2.rowid DESC
-                    LIMIT 1
-                  )
+                  AND ${eligibleRetryWhere}
+                  AND ${sqlFailedCrawlNeedsRetryBody('a', 'f')}
+                  AND ${sqlIsLatestArticleCrawlJob('j', 'a')}
                 ORDER BY COALESCE(j.completed_at, j.created_at) DESC, j.rowid DESC
               `,
             )
@@ -5679,25 +5681,13 @@ export function retryFailedArticleCrawls(
                        f.cookie_header AS feed_cookie_header, f.poll_suspended_reason AS feed_poll_suspended_reason
                 FROM jobs j
                 JOIN articles a
-                  ON a.id = CASE WHEN json_valid(j.payload) = 1
-                                 THEN json_extract(j.payload, '$.articleId') END
+                  ON a.id = ${sqlCrawlJobArticleIdExpr('j')}
                 JOIN feeds f ON f.id = a.feed_id
                 WHERE j.type = ?
                   AND j.status = 'failed'
-                  AND f.enabled = 1
-                  AND f.fetch_full_text = 1
-                  AND a.cleared_at IS NULL
-                  AND (COALESCE(a.hidden, 0) = 0 OR COALESCE(a.saved, 0) = 1)
-                  AND COALESCE(a.rejected, 0) = 0
-                  AND COALESCE(a.thumbs_down, 0) = 0
-                  AND j.rowid = (
-                    SELECT j2.rowid FROM jobs j2
-                    WHERE j2.type = j.type
-                      AND CASE WHEN json_valid(j2.payload) = 1
-                               THEN json_extract(j2.payload, '$.articleId') END = +a.id
-                    ORDER BY COALESCE(j2.completed_at, j2.created_at) DESC, j2.rowid DESC
-                    LIMIT 1
-                  )
+                  AND ${eligibleRetryWhere}
+                  AND ${sqlFailedCrawlNeedsRetryBody('a', 'f')}
+                  AND ${sqlIsLatestArticleCrawlJob('j', 'a')}
                 ORDER BY COALESCE(j.completed_at, j.created_at) DESC, j.rowid DESC
               `,
             )
@@ -5712,25 +5702,30 @@ export function retryFailedArticleCrawls(
       if (seenArticleIds.has(row.article_id)) continue;
       seenArticleIds.add(row.article_id);
 
+      const payloadFlags = extractCrawlPayloadFlags(row.payload);
       const origin = resolveArticleBodyOrigin({
         bodyOrigin: row.body_origin,
         summary: row.summary,
         content: row.content,
       });
       if (
-        row.saved &&
-        stripHtml(row.content || '').length > 0 &&
-        (origin === 'full' || origin === 'crawled')
+        isSavedArticleBlockedFromCrawlRetry(
+          {
+            saved: row.saved,
+            bodyOrigin: row.body_origin,
+            summary: row.summary,
+            content: row.content,
+          },
+          payloadFlags,
+        )
       ) {
         continue;
       }
       const parsedResult = parseJsonObject(row.result);
-      if (parsedResult.ssrfBlocked === true) {
-        continue;
-      }
       if (
-        !options.includePermanent &&
-        (parsedResult.permanent === true || parsedResult.retryable === false)
+        isCrawlResultBlockedFromRetry(parsedResult, {
+          includePermanent: options.includePermanent,
+        })
       ) {
         continue;
       }
@@ -5759,28 +5754,14 @@ export function retryFailedArticleCrawls(
         cookieHeader: row.feed_cookie_header,
         pollSuspendedReason: row.feed_poll_suspended_reason,
       });
-      const existingPayload = parseJsonObject(row.payload);
-      const nextPayload: ArticleCrawlJobPayload = {
+      const nextPayload = buildRetryArticleCrawlPayload({
         articleId: row.article_id,
         feedId: row.feed_id,
-        cssSelector: settings.cssSelector,
-        removeSelector: settings.removeSelector,
-        useProxy: settings.useProxy,
-        ...(existingPayload.forceOverwrite === true && !row.saved
-          ? { forceOverwrite: true }
-          : {}),
-        ...(settings.authFingerprint
-          ? { authFingerprint: settings.authFingerprint }
-          : {}),
-        ...(existingPayload.force === true ||
-        Boolean(
-          (settings.cssSelector || settings.removeSelector) &&
-          origin === 'full',
-        )
-          ? { force: true }
-          : {}),
-        ...(row.saved ? { interactive: true } : {}),
-      };
+        settings,
+        existingPayload: row.payload,
+        saved: Boolean(row.saved),
+        origin,
+      });
       const retryFloor = parseRetryAt(parsedResult.retryAt) ?? 0;
       const scheduledAt = Math.max(
         now + getArticleCrawlBatchDelayMs(retried),
