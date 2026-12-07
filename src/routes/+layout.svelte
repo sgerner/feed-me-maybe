@@ -4069,6 +4069,7 @@
             aria-label="More"
           >
             <button
+              type="button"
               class="nav-section-toggle"
               onclick={() => (secondaryOpen = !secondaryOpen)}
               aria-expanded={secondaryOpen}
@@ -4172,6 +4173,7 @@
               {/each}
 
               <button
+                type="button"
                 class="nav-item bg-transparent text-left"
                 onclick={() => (showShortcuts = true)}
               >

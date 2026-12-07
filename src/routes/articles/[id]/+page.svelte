@@ -6189,7 +6189,7 @@
                 href={article.feed_site_url}
                 class="flex items-center gap-1 underline transition-colors hover:text-primary-400"
                 target="_blank"
-                rel="noopener"
+                rel="noopener noreferrer"
               >
                 <svg
                   xmlns="http://www.w3.org/2000/svg"
