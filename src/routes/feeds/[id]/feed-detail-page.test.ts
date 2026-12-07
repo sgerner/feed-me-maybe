@@ -2318,4 +2318,421 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
     expect(mocks.refreshAll).toHaveBeenCalled();
     expect(mocks.addToast).toHaveBeenCalledWith('Saved as default', 'success');
   });
+  it('preserves focus and constant labels on Clear password and Clear cookie ToggleButtons across toggles and secret input', async () => {
+    const target = mountFeedDetail({
+      feed: {
+        id: 'feed-1',
+        url: 'https://private.example.com/rss.xml',
+        title: 'Subscriber Feed',
+        category: 'Security',
+        enabled: 1,
+        error_count: 0,
+        has_auth_password: true,
+        has_cookie_header: true,
+      },
+    });
+
+    const settingsBtn = target.querySelector(
+      'button[aria-label="Settings"]',
+    ) as HTMLButtonElement;
+    settingsBtn.click();
+    await flushUi();
+
+    const clearPasswordBtn = findButtonByText(target, 'Clear password');
+    const clearCookieBtn = findButtonByText(target, 'Clear cookie');
+    const pwInput = target.querySelector(
+      '#feed-settings-auth-password',
+    ) as HTMLInputElement;
+    const cookieInput = target.querySelector(
+      '#feed-settings-cookie-header',
+    ) as HTMLInputElement;
+
+    expect(clearPasswordBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(clearPasswordBtn.getAttribute('aria-label')).toBe('Clear password');
+    expect(clearCookieBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(clearCookieBtn.getAttribute('aria-label')).toBe('Clear cookie');
+
+    // Toggle Clear password on and off -> same DOM button stays mounted and retains focus
+    clearPasswordBtn.focus();
+    expect(document.activeElement).toBe(clearPasswordBtn);
+    clearPasswordBtn.click();
+    await flushUi();
+
+    expect(clearPasswordBtn.isConnected).toBe(true);
+    expect(document.activeElement).toBe(clearPasswordBtn);
+    expect(clearPasswordBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(clearPasswordBtn.getAttribute('aria-label')).toBe('Clear password');
+    expect(clearPasswordBtn.textContent?.trim()).toBe('Clear password');
+    expect(target.textContent).toContain('Will clear on save');
+    expect(target.textContent).not.toContain('Keep saved');
+
+    clearPasswordBtn.click();
+    await flushUi();
+    expect(document.activeElement).toBe(clearPasswordBtn);
+    expect(clearPasswordBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(clearPasswordBtn.textContent?.trim()).toBe('Clear password');
+
+    // Toggle Clear password on, then type a new secret -> resets aria-pressed to false while keeping constant label
+    clearPasswordBtn.click();
+    await flushUi();
+    expect(clearPasswordBtn.getAttribute('aria-pressed')).toBe('true');
+    pwInput.value = 'fresh-secret';
+    pwInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+    expect(clearPasswordBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(clearPasswordBtn.textContent?.trim()).toBe('Clear password');
+
+    // Toggle Clear cookie on -> same DOM button stays mounted and retains focus; typing resets aria-pressed
+    clearCookieBtn.focus();
+    clearCookieBtn.click();
+    await flushUi();
+    expect(clearCookieBtn.isConnected).toBe(true);
+    expect(document.activeElement).toBe(clearCookieBtn);
+    expect(clearCookieBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(clearCookieBtn.getAttribute('aria-label')).toBe('Clear cookie');
+    expect(clearCookieBtn.textContent?.trim()).toBe('Clear cookie');
+
+    cookieInput.value = 'session=rotated';
+    cookieInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+    expect(clearCookieBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(clearCookieBtn.textContent?.trim()).toBe('Clear cookie');
+  });
+
+  it('keeps Sanitized HTML ToggleButton mounted across preview failures, surfaces modal validation alerts without duplicates, and hands off focus on candidate discovery', async () => {
+    const samplePreview = {
+      article: {
+        id: 'art-1',
+        title: 'Sample Article',
+        url: 'https://alpha.example.com/1',
+      },
+      title: 'Sample Article',
+      content:
+        '<p>Extracted body with <a id="preview-inline-link" href="https://alpha.example.com/ref">inline reference</a>.</p>',
+      plainTextLength: 42,
+      selectorMatches: 1,
+      removedMatches: 0,
+      matchCounts: { selector: 1, removed: 0 },
+      mode: 'selector' as const,
+      usedFallback: false,
+      finalUrl: 'https://alpha.example.com/1',
+    };
+
+    const target = mountFeedDetail({
+      articles: [
+        {
+          id: 'art-1',
+          url: 'https://alpha.example.com/1',
+          title: 'Sample Article',
+        },
+      ],
+      feed: {
+        id: 'feed-1',
+        url: 'https://alpha.example.com/rss.xml',
+        title: 'Alpha Feed',
+        category: 'Engineering',
+        enabled: 1,
+        error_count: 0,
+      },
+    });
+
+    findButtonByText(target, 'Settings').click();
+    await flushUi();
+
+    // 1. Open Live Selector Preview -> Sanitized HTML ToggleButton is mounted before/after preview loads
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => samplePreview,
+    });
+
+    const previewTriggerBtn = findButtonByText(target, 'Preview Selectors');
+    previewTriggerBtn.focus();
+    previewTriggerBtn.click();
+    await flushUi();
+
+    const drawer = document.querySelector('[role="dialog"]') as HTMLElement;
+    expect(drawer).not.toBeNull();
+
+    const modeToggleBtn = findButtonByText(drawer, 'Sanitized HTML');
+    expect(modeToggleBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(modeToggleBtn.getAttribute('aria-disabled')).toBe('false');
+    expect(modeToggleBtn.getAttribute('aria-label')).toBe('Sanitized HTML');
+
+    // Toggle to Sanitized HTML mode -> label stays constant, aria-pressed becomes true
+    modeToggleBtn.focus();
+    modeToggleBtn.click();
+    await flushUi();
+    expect(document.activeElement).toBe(modeToggleBtn);
+    expect(modeToggleBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(modeToggleBtn.textContent?.trim()).toBe('Sanitized HTML');
+    expect(drawer.querySelector('pre')?.textContent).toContain(
+      'Extracted body',
+    );
+
+    // Failed preview refresh sets previewResult = null -> Sanitized HTML button stays mounted with aria-disabled="true" and retains focus
+    let rejectPreview!: (value: unknown) => void;
+    mocks.fetchWithCsrf.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          rejectPreview = resolve;
+        }),
+    );
+    findButtonByText(drawer, 'Test Preview').click();
+    await flushUi();
+    modeToggleBtn.focus();
+    expect(modeToggleBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(document.activeElement).toBe(modeToggleBtn);
+
+    rejectPreview({
+      ok: false,
+      status: 502,
+      json: async () => ({ error: 'Upstream publisher timed out.' }),
+    });
+    await flushUi();
+
+    expect(modeToggleBtn.isConnected).toBe(true);
+    expect(modeToggleBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(document.activeElement).toBe(modeToggleBtn);
+    expect(document.activeElement).not.toBe(document.body);
+
+    // Recover preview, focus an inline link inside rendered preview content, and fail refresh -> createFocusGuard retains focus inside drawer
+    modeToggleBtn.click(); // guarded while aria-disabled="true"
+    expect(modeToggleBtn.getAttribute('aria-pressed')).toBe('true');
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => samplePreview,
+    });
+    findButtonByText(drawer, 'Test Preview').click();
+    await flushUi();
+    expect(modeToggleBtn.getAttribute('aria-disabled')).toBe('false');
+
+    modeToggleBtn.click(); // switch back to rendered view
+    await flushUi();
+    const inlineLink = drawer.querySelector(
+      '#preview-inline-link',
+    ) as HTMLAnchorElement;
+    expect(inlineLink).not.toBeNull();
+
+    let resolveFailingRefresh!: (value: unknown) => void;
+    mocks.fetchWithCsrf.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveFailingRefresh = resolve;
+        }),
+    );
+    const articleSelect = drawer.querySelector('select') as HTMLSelectElement;
+    inlineLink.focus();
+    expect(document.activeElement).toBe(inlineLink);
+    articleSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    await flushUi();
+
+    resolveFailingRefresh({
+      ok: false,
+      status: 500,
+      json: async () => ({ error: 'Preview failed' }),
+    });
+    await flushUi();
+
+    expect(inlineLink.isConnected).toBe(false);
+    expect(drawer.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement).toBe(
+      findButtonByText(drawer, 'Test Preview'),
+    );
+
+    // 2. Modal selector validation errors render #selector-preview-save-error inside drawer, hide #feed-settings-error, and wire aria-invalid / aria-describedby
+    const modalInputs = Array.from(
+      drawer.querySelectorAll('input[type="text"]'),
+    ) as HTMLInputElement[];
+    const [modalCssInput, modalRemoveInput] = modalInputs;
+    modalCssInput.value = 'article[[';
+    modalCssInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: false,
+      status: 400,
+      json: async () => ({
+        error: 'Invalid CSS selector syntax',
+        field: 'css_selector',
+      }),
+    });
+
+    const saveRulesBtn = findButtonByText(drawer, 'Save Rules');
+    saveRulesBtn.click();
+    await flushUi();
+
+    const modalAlert = drawer.querySelector('#selector-preview-save-error');
+    expect(modalAlert).not.toBeNull();
+    expect(modalAlert?.getAttribute('role')).toBe('alert');
+    expect(modalAlert?.textContent?.trim()).toBe('Invalid CSS selector syntax');
+    expect(document.getElementById('feed-settings-error')).toBeNull();
+    expect(modalCssInput.getAttribute('aria-invalid')).toBe('true');
+    expect(modalCssInput.getAttribute('aria-describedby')).toBe(
+      'selector-preview-save-error',
+    );
+    expect(modalRemoveInput.getAttribute('aria-invalid')).toBeNull();
+
+    // Typing into modal CSS selector clears error and aria-invalid
+    modalCssInput.value = 'article .post-body';
+    modalCssInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+    expect(drawer.querySelector('#selector-preview-save-error')).toBeNull();
+    expect(modalCssInput.getAttribute('aria-invalid')).toBeNull();
+
+    // Remove Elements Selector validation error also wires aria-invalid and aria-describedby inside modal
+    modalRemoveInput.value = '.ads[[';
+    modalRemoveInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: false,
+      status: 400,
+      json: async () => ({
+        error: 'Invalid remove selector syntax',
+        field: 'remove_selector',
+      }),
+    });
+
+    saveRulesBtn.click();
+    await flushUi();
+    expect(
+      drawer.querySelector('#selector-preview-save-error')?.textContent?.trim(),
+    ).toBe('Invalid remove selector syntax');
+    expect(modalRemoveInput.getAttribute('aria-invalid')).toBe('true');
+    expect(modalRemoveInput.getAttribute('aria-describedby')).toBe(
+      'selector-preview-save-error',
+    );
+    expect(modalCssInput.getAttribute('aria-invalid')).toBeNull();
+
+    modalRemoveInput.value = '.ads';
+    modalRemoveInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+    expect(drawer.querySelector('#selector-preview-save-error')).toBeNull();
+    expect(modalRemoveInput.getAttribute('aria-invalid')).toBeNull();
+
+    // Main-panel error (poll_interval_mins) triggered from Save Rules surfaces in modal while open, then reappears in #feed-settings-error on close
+    const pollInput = target.querySelector(
+      'input[type="number"]',
+    ) as HTMLInputElement;
+    pollInput.value = '0';
+    pollInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+
+    saveRulesBtn.click();
+    await flushUi();
+    expect(
+      drawer.querySelector('#selector-preview-save-error')?.textContent?.trim(),
+    ).toBe('Poll interval must be a whole number from 1 to 1440 minutes.');
+    expect(document.getElementById('feed-settings-error')).toBeNull();
+
+    findButtonByText(drawer, 'Close').click();
+    await flushUi();
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(document.activeElement).toBe(previewTriggerBtn);
+    const mainAlert = document.getElementById('feed-settings-error');
+    expect(mainAlert?.getAttribute('role')).toBe('alert');
+    expect(mainAlert?.textContent?.trim()).toBe(
+      'Poll interval must be a whole number from 1 to 1440 minutes.',
+    );
+
+    // Fix poll interval, set discovery URL, reopen Live Selector Preview, and click Save Rules -> candidate radio receives focus without trap restoration overwriting it
+    pollInput.value = '';
+    pollInput.dispatchEvent(new Event('input', { bubbles: true }));
+    const urlInput = target.querySelector(
+      'input[inputmode="url"]',
+    ) as HTMLInputElement;
+    urlInput.value = 'https://blog.example.com';
+    urlInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => samplePreview,
+    });
+    previewTriggerBtn.click();
+    await flushUi();
+
+    const reopenedDrawer = document.querySelector(
+      '[role="dialog"]',
+    ) as HTMLElement;
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        candidates: [
+          {
+            url: 'https://blog.example.com/rss.xml',
+            title: 'Engineering Blog RSS',
+            format: 'rss',
+            alreadySubscribed: false,
+          },
+          {
+            url: 'https://blog.example.com/atom.xml',
+            title: 'Engineering Blog Atom',
+            format: 'atom',
+            alreadySubscribed: false,
+          },
+        ],
+      }),
+    });
+
+    findButtonByText(reopenedDrawer, 'Save Rules').click();
+    await flushUi();
+
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    const candidateRadios = Array.from(
+      target.querySelectorAll<HTMLInputElement>(
+        'input[name="feed-settings-candidate"]',
+      ),
+    );
+    expect(candidateRadios).toHaveLength(2);
+    expect(document.activeElement).toBe(candidateRadios[0]);
+    expect(document.activeElement).not.toBe(previewTriggerBtn);
+
+    // Edge case: when all discovered candidates are already subscribed, Save Rules closes drawer and focuses Change URL
+    findButtonByText(target, 'Change URL').click();
+    await flushUi();
+
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => samplePreview,
+    });
+    previewTriggerBtn.click();
+    await flushUi();
+
+    const thirdDrawer = document.querySelector(
+      '[role="dialog"]',
+    ) as HTMLElement;
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        candidates: [
+          {
+            url: 'https://blog.example.com/rss.xml',
+            title: 'Engineering Blog RSS',
+            format: 'rss',
+            alreadySubscribed: true,
+          },
+          {
+            url: 'https://blog.example.com/atom.xml',
+            title: 'Engineering Blog Atom',
+            format: 'atom',
+            alreadySubscribed: true,
+          },
+        ],
+      }),
+    });
+
+    findButtonByText(thirdDrawer, 'Save Rules').click();
+    await flushUi();
+
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(document.activeElement).toBe(findButtonByText(target, 'Change URL'));
+  });
 });
