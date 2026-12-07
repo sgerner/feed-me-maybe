@@ -17,6 +17,10 @@ const navMocks = vi.hoisted(() => ({
   invalidateAll: vi.fn(async () => undefined),
 }));
 
+const pageState = vi.hoisted(() => ({
+  page: { url: new URL('http://localhost/settings/memory') },
+}));
+
 const csrfMocks = vi.hoisted(() => ({
   fetchWithCsrf: vi.fn(),
 }));
@@ -24,6 +28,8 @@ const csrfMocks = vi.hoisted(() => ({
 vi.mock('$app/navigation', () => ({
   invalidateAll: navMocks.invalidateAll,
 }));
+
+vi.mock('$app/state', () => pageState);
 
 vi.mock('#lib/client/csrf.ts', () => ({
   fetchWithCsrf: csrfMocks.fetchWithCsrf,
@@ -46,6 +52,7 @@ describe('/settings/memory optimistic mixed-polarity parity', () => {
 
   beforeEach(() => {
     testDb.reset();
+    pageState.page.url = new URL('http://localhost/settings/memory');
     domEnv = setupDomTestEnv();
     navMocks.invalidateAll.mockReset();
     navMocks.invalidateAll.mockImplementation(async () => undefined);
@@ -239,10 +246,9 @@ describe('/settings/memory optimistic mixed-polarity parity', () => {
       locals: { sessionId: 'test-session' },
     } as never)) as PageData;
 
-    Object.defineProperty(domEnv.window, 'location', {
-      value: new URL('http://localhost/settings/memory?pref=phrase-partner'),
-      configurable: true,
-    });
+    pageState.page.url = new URL(
+      'http://localhost/settings/memory?pref=phrase-partner',
+    );
 
     const mounted = mount(MemoryPage, {
       target: domEnv.container,

@@ -6232,7 +6232,8 @@
                 onclick={(event) =>
                   runGuardedButtonClick(event, summarizing, () => {
                     void summarizeArticle({
-                      force: Boolean(visibleAiSummary) || bodyUpgradedClientSide,
+                      force:
+                        Boolean(visibleAiSummary) || bodyUpgradedClientSide,
                     });
                   })}
                 onkeydown={(event) => {
@@ -6244,7 +6245,9 @@
                     class="inline-block h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-current border-t-transparent"
                     aria-hidden="true"
                   ></span>
-                  <span>{visibleAiSummary ? 'Regenerating…' : 'Summarizing…'}</span>
+                  <span>
+                    {visibleAiSummary ? 'Regenerating…' : 'Summarizing…'}
+                  </span>
                 {:else}
                   <span>Summarize</span>
                   <kbd
