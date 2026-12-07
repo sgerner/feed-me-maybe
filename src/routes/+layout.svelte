@@ -218,8 +218,12 @@
     data,
   }: {
     children: LayoutProps['children'];
-    data: Omit<LayoutProps['data'], 'savedSearches' | 'globalSettings'> & {
+    data: Omit<
+      LayoutProps['data'],
+      'savedSearches' | 'globalSettings' | 'setupComplete'
+    > & {
       savedSearches?: LayoutProps['data']['savedSearches'];
+      setupComplete?: LayoutProps['data']['setupComplete'];
       globalSettings?: Omit<
         NonNullable<LayoutProps['data']['globalSettings']>,
         'defaultArticleSort' | 'defaultFeedFilter'
@@ -245,7 +249,11 @@
     page.url.pathname === '/login' || page.url.pathname.startsWith('/login/'),
   );
   const showAppShell = $derived(
-    isSignedInShellActive(effectiveSessionId, page.url.pathname),
+    isSignedInShellActive(
+      effectiveSessionId,
+      page.url.pathname,
+      data.setupComplete,
+    ),
   );
   const userId = $derived(String(data.userId || 'admin'));
   const isFallbackLayout = $derived(hasSyntheticOfflineFallback(data));
@@ -2240,6 +2248,7 @@
       enabled: !import.meta.env.DEV,
       sessionId: effectiveSessionId,
       pathname: page.url.pathname,
+      setupComplete: data.setupComplete,
     }),
   );
 
@@ -2571,6 +2580,16 @@
   $effect(() => {
     if (!showAppShell) {
       shortcutDispatcher.reset();
+      showAddFeedModal = false;
+      addFeedBusy = false;
+      showQuickJump = false;
+      showShortcuts = false;
+      sidebarOpen = false;
+      cachedArticle = null;
+      cachedReaderOrigin = null;
+      if (cachedReader?.open) {
+        cachedReader.close();
+      }
       return;
     }
 
@@ -2772,7 +2791,8 @@
 
   // Real-time updates via SSE (with lightweight auth probe on Data Saver resume)
   $effect(() => {
-    if (!showAppShell) return;
+    const setupReady = data.setupComplete !== false;
+    if (!showAppShell || !setupReady) return;
 
     type NetworkInformation = { saveData?: boolean };
     type NavigatorWithConnection = Navigator & {
@@ -2788,6 +2808,7 @@
     let authBlocked = untrack(
       () => syncNeedsSignIn || coordinatorNeedsSignIn || liveStreamNeedsSignIn,
     );
+    let setupBlocked = false;
     let disposed = false;
     const reconnectBaseMs = 5000;
     const reconnectMaxMs = 60_000;
@@ -2811,6 +2832,7 @@
     function canUseLiveUpdates() {
       return (
         !isSessionBlockedByAuth() &&
+        !setupBlocked &&
         document.visibilityState === 'visible' &&
         navigator.onLine !== false &&
         !isSaveDataEnabled()
@@ -2919,6 +2941,13 @@
                 'warning',
               );
             }
+            return;
+          }
+
+          if (res.status === 409) {
+            setupBlocked = true;
+            shouldScheduleReconnect = false;
+            closeConnection();
             return;
           }
 

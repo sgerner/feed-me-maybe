@@ -255,7 +255,7 @@ export const handle: Handle = async ({ event, resolve }) => {
 
   const buildAuthErrorResponse = (
     body: Record<string, string>,
-    status: 401 | 403,
+    status: 401 | 403 | 409,
   ): Response => {
     const headers = new Headers({
       'Content-Type': 'application/json',
@@ -306,6 +306,12 @@ export const handle: Handle = async ({ event, resolve }) => {
       event.url.pathname !== '/onboarding' &&
       !isOnboardingBypassPath(event.url.pathname)
     ) {
+      if (isApiRoute) {
+        return buildAuthErrorResponse(
+          { error: 'Onboarding setup required' },
+          409,
+        );
+      }
       throw redirect(302, '/onboarding');
     }
   }
