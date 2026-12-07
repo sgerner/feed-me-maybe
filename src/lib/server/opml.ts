@@ -1,13 +1,19 @@
 import type Database from 'better-sqlite3';
 import { DOMParser } from 'linkedom';
 import { normalizeCategory } from '#lib/category.ts';
+import {
+  clearPendingRedirectMetadata,
+  extractPendingRedirectUrlFromMetadata,
+} from '#lib/redirect-banner.ts';
 import { decodeHtmlEntities, decodeXmlBytes } from '#lib/utils/format.ts';
 import { redactSecrets } from './ai/redact';
 import { validateCssSelector } from './archive';
 import { getDb } from './db';
 import { isRedditUrl, normalizeRedditUrl } from './sources/reddit';
 import {
+  CREDENTIALS_UNREADABLE_SUSPENDED_REASON,
   extractFeedUrlCredentials,
+  inspectStoredFeedSecrets,
   protectFeedSecret,
   redactUrlCredentials,
   revealFeedSecret,
@@ -25,6 +31,7 @@ import {
   enqueueFeedFetchBatch,
   enqueueFeedsCrawlBackfill,
   enqueueUnreadStubCrawlsForFeeds,
+  retryFailedArticleCrawlsForFeed,
   stampLegacyCrawlJobSettingsForFeeds,
   type LegacyCrawlSettingsInput,
   type UnreadStubCrawlFeedEntry,
@@ -32,6 +39,7 @@ import {
 import { reconcileResumedFeeds } from './feed/resume';
 import {
   cancelActiveFetchLogsForFeeds,
+  extractSuspendedRedirectTargetUrl,
   indexNormalizedRedditFeeds,
   normalizeFeedUrl,
   parseRedditSourceMetadata,
@@ -85,6 +93,7 @@ type ExistingOpmlFeedRow = {
   site_url: string | null;
   icon_url: string | null;
   category: string | null;
+  source_metadata: string | null;
   enabled: number | null;
   use_proxy: number | null;
   fetch_full_text: number | null;
@@ -96,6 +105,10 @@ type ExistingOpmlFeedRow = {
   remove_selector: string | null;
   open_mode: string | null;
   poll_interval_mins: number | null;
+  error_count: number | null;
+  last_error: string | null;
+  last_http_status: number | null;
+  last_fetch_status: string | null;
   poll_suspended_reason: string | null;
   redirected_from_url: string | null;
   updated_at: number | null;
@@ -272,7 +285,8 @@ export function sanitizeOpmlTitle(rawTitle: string | undefined): string {
 function safeRevealSecretForCompare(stored: string | null | undefined): string {
   if (!stored) return '';
   try {
-    return revealFeedSecret(stored);
+    const revealed = revealFeedSecret(stored);
+    return revealed || `\u0000unreadable:${stored}`;
   } catch {
     return `\u0000unreadable:${stored}`;
   }
@@ -1315,7 +1329,8 @@ export function importOpml(xml: string): OpmlImportSummary {
             category, source_type, source_metadata, enabled, use_proxy,
             fetch_full_text, css_selector, auth_username, auth_password,
             cookie_header, user_agent, remove_selector, open_mode,
-            poll_interval_mins, poll_suspended_reason, redirected_from_url,
+            poll_interval_mins, error_count, last_error, last_http_status,
+            last_fetch_status, poll_suspended_reason, redirected_from_url,
             updated_at, rowid AS _order
      FROM feeds
      ORDER BY rowid ASC`,
@@ -1390,13 +1405,39 @@ export function importOpml(xml: string): OpmlImportSummary {
       }
       return bestId;
     };
+    const firstNonRedditFeedIdByOrder = (
+      ids: Iterable<string> | undefined,
+    ): string | null => {
+      if (!ids) return null;
+      let bestId: string | null = null;
+      let bestOrder = Infinity;
+      for (const id of ids) {
+        const row = feedsById.get(id);
+        if (
+          row &&
+          (row.source_type ?? 'rss') !== 'reddit' &&
+          row._order < bestOrder
+        ) {
+          bestOrder = row._order;
+          bestId = id;
+        }
+      }
+      return bestId;
+    };
     const findFeedIdByUrlOrRedirect = (targetUrl: string): string | null => {
-      const urlMatchId = feedIdByUrl.get(targetUrl) ?? null;
-      const redirectMatchId = firstFeedIdByOrder(
+      const rawUrlMatchId = feedIdByUrl.get(targetUrl) ?? null;
+      const urlMatchRow = rawUrlMatchId
+        ? feedsById.get(rawUrlMatchId)
+        : undefined;
+      const urlMatchId =
+        urlMatchRow && (urlMatchRow.source_type ?? 'rss') !== 'reddit'
+          ? rawUrlMatchId
+          : null;
+      const redirectMatchId = firstNonRedditFeedIdByOrder(
         feedIdsByRedirectedFromUrl.get(targetUrl),
       );
       if (urlMatchId && redirectMatchId) {
-        const urlOrder = feedsById.get(urlMatchId)?._order ?? Infinity;
+        const urlOrder = urlMatchRow?._order ?? Infinity;
         const redirectOrder =
           feedsById.get(redirectMatchId)?._order ?? Infinity;
         return urlOrder <= redirectOrder ? urlMatchId : redirectMatchId;
@@ -1667,18 +1708,105 @@ export function importOpml(xml: string): OpmlImportSummary {
               nextUserAgent = '';
             }
 
-            const sameOriginExistingScope = isSameFeedAuthScope(
-              existing.url,
+            const existingSuspendedReason =
+              existing.poll_suspended_reason?.trim() || null;
+            const existingRedirectedFromUrl =
+              existing.redirected_from_url?.trim() || null;
+            const existingPendingRedirectUrl =
+              existingSuspendedReason === 'auth_redirect' ||
+              existingSuspendedReason === 'duplicate_redirect'
+                ? extractSuspendedRedirectTargetUrl(
+                    existing.last_error,
+                    existing.source_metadata,
+                  )
+                : null;
+            const hasForwardRedirectEvidence =
+              redirectedFromDirective.kind === 'set' &&
+              (redirectedFromDirective.url === existing.url ||
+                (existingRedirectedFromUrl !== null &&
+                  redirectedFromDirective.url === existingRedirectedFromUrl &&
+                  existingPendingRedirectUrl !== null &&
+                  storedUrl === existingPendingRedirectUrl));
+            const isForwardUrlMigration =
+              !redditSource &&
+              (existing.source_type ?? 'rss') !== 'reddit' &&
+              storedUrl !== existing.url &&
+              storedUrl !== existingRedirectedFromUrl &&
+              hasForwardRedirectEvidence;
+            const collidingFeedId = feedIdByUrl.get(storedUrl);
+            const canAdvanceUrl =
+              !collidingFeedId || collidingFeedId === existing.id;
+            const nextUrl =
+              isForwardUrlMigration && canAdvanceUrl ? storedUrl : existing.url;
+            const urlChanged = nextUrl !== existing.url;
+            const urlCrossedOrigin =
+              urlChanged && !isSameFeedAuthScope(nextUrl, existing.url);
+            const outlineTargetsActiveUrl =
+              Boolean(redditSource) || nextUrl === storedUrl;
+
+            const sameOriginTargetScope = isSameFeedAuthScope(
+              nextUrl,
               storedUrl,
             );
+            const allowOutlineCredentials =
+              sameOriginTargetScope && outlineTargetsActiveUrl;
             const existingAuthUsername = existing.auth_username ?? '';
-            const nextAuthUsername = sameOriginExistingScope
+            const nextAuthUsername = urlCrossedOrigin
               ? extractedCredentials.hadEmbeddedCredentials
                 ? usernameValidation.value
                 : fmmUsernameValidation !== null
                   ? fmmUsernameValidation.value
-                  : existingAuthUsername
-              : existingAuthUsername;
+                  : ''
+              : allowOutlineCredentials
+                ? extractedCredentials.hadEmbeddedCredentials
+                  ? usernameValidation.value
+                  : fmmUsernameValidation !== null
+                    ? fmmUsernameValidation.value
+                    : existingAuthUsername
+                : existingAuthUsername;
+
+            const existingAuthPassword = existing.auth_password ?? '';
+            let nextAuthPassword = urlCrossedOrigin ? '' : existingAuthPassword;
+            if (
+              allowOutlineCredentials &&
+              extractedCredentials.hadEmbeddedCredentials &&
+              passwordValidation.value &&
+              (urlCrossedOrigin ||
+                passwordValidation.value !==
+                  safeRevealSecretForCompare(existing.auth_password))
+            ) {
+              nextAuthPassword = protectFeedSecret(passwordValidation.value);
+            }
+
+            const existingCookieHeader = existing.cookie_header ?? '';
+            let nextCookieHeader = urlCrossedOrigin ? '' : existingCookieHeader;
+            if (
+              allowOutlineCredentials &&
+              validatedCookie &&
+              validatedCookie.valid &&
+              validatedCookie.value &&
+              (urlCrossedOrigin ||
+                validatedCookie.value !==
+                  safeRevealSecretForCompare(existing.cookie_header))
+            ) {
+              nextCookieHeader = protectFeedSecret(validatedCookie.value);
+            }
+
+            const nextSecrets =
+              nextAuthPassword || nextCookieHeader
+                ? inspectStoredFeedSecrets({
+                    auth_password: nextAuthPassword,
+                    cookie_header: nextCookieHeader,
+                  })
+                : null;
+            const nextUnreadableError = nextSecrets?.unreadableError ?? null;
+            const nextHasUnreadableSecret = Boolean(
+              nextSecrets?.hasUnreadableSecret,
+            );
+            const secretsClearedOrReplaced =
+              !nextHasUnreadableSecret &&
+              (nextAuthPassword !== existingAuthPassword ||
+                nextCookieHeader !== existingCookieHeader);
 
             const existingOpenMode = existing.open_mode ?? null;
             let nextOpenMode = existingOpenMode;
@@ -1711,32 +1839,105 @@ export function importOpml(xml: string): OpmlImportSummary {
               nextPollIntervalMins = null;
             }
 
-            const existingSuspendedReason =
-              existing.poll_suspended_reason?.trim() || null;
+            const canAutoClearExistingSuspension =
+              !existingSuspendedReason ||
+              isAllowedOpmlSuspendedReason(existingSuspendedReason) ||
+              (existingSuspendedReason ===
+                CREDENTIALS_UNREADABLE_SUSPENDED_REASON &&
+                !nextHasUnreadableSecret);
+            const applicableSuspendedDirective: OpmlSuspendedDirective =
+              suspendedDirective.kind === 'set' && !outlineTargetsActiveUrl
+                ? { kind: 'unset' }
+                : suspendedDirective;
+            const effectiveSuspendedDirective: OpmlSuspendedDirective =
+              applicableSuspendedDirective.kind !== 'unset'
+                ? applicableSuspendedDirective
+                : (isFullFmmOutline &&
+                      outlineTargetsActiveUrl &&
+                      outline.fmmSuspendedReason === undefined &&
+                      canAutoClearExistingSuspension) ||
+                    (urlChanged && canAutoClearExistingSuspension) ||
+                    (existingSuspendedReason ===
+                      CREDENTIALS_UNREADABLE_SUSPENDED_REASON &&
+                      secretsClearedOrReplaced)
+                  ? { kind: 'clear' }
+                  : { kind: 'unset' };
+
             let nextSuspendedReason = existingSuspendedReason;
-            if (suspendedDirective.kind === 'clear') {
+            if (effectiveSuspendedDirective.kind === 'clear') {
               nextSuspendedReason = null;
-            } else if (suspendedDirective.kind === 'set') {
-              nextSuspendedReason = suspendedDirective.reason;
+            } else if (effectiveSuspendedDirective.kind === 'set') {
+              nextSuspendedReason = effectiveSuspendedDirective.reason;
             } else if (!existingEnabled && Boolean(nextEnabled)) {
               nextSuspendedReason = null;
             }
 
-            const existingRedirectedFromUrl =
-              existing.redirected_from_url?.trim() || null;
-            let nextRedirectedFromUrl = existingRedirectedFromUrl;
-            if (redirectedFromDirective.kind === 'clear') {
-              nextRedirectedFromUrl = null;
-            } else if (redirectedFromDirective.kind === 'set') {
-              nextRedirectedFromUrl =
-                redirectedFromDirective.url === existing.url
-                  ? null
-                  : redirectedFromDirective.url;
+            const clampUnreadableSuspension = Boolean(
+              nextUnreadableError &&
+              (Boolean(nextEnabled) ||
+                existingSuspendedReason ===
+                  CREDENTIALS_UNREADABLE_SUSPENDED_REASON),
+            );
+            if (clampUnreadableSuspension) {
+              nextSuspendedReason = CREDENTIALS_UNREADABLE_SUSPENDED_REASON;
             }
+
+            let nextRedirectedFromUrl = existingRedirectedFromUrl;
+            if (urlChanged) {
+              const earliestOriginUrl =
+                existingRedirectedFromUrl ||
+                (redirectedFromDirective.kind === 'set'
+                  ? redirectedFromDirective.url
+                  : null) ||
+                existing.url;
+              nextRedirectedFromUrl =
+                earliestOriginUrl === nextUrl ? null : earliestOriginUrl;
+            } else if (outlineTargetsActiveUrl) {
+              if (redirectedFromDirective.kind === 'clear') {
+                nextRedirectedFromUrl = null;
+              } else if (redirectedFromDirective.kind === 'set') {
+                nextRedirectedFromUrl =
+                  redirectedFromDirective.url === nextUrl
+                    ? null
+                    : redirectedFromDirective.url;
+              }
+            } else if (
+              redirectedFromDirective.kind === 'set' &&
+              (!existingRedirectedFromUrl ||
+                existingRedirectedFromUrl === storedUrl) &&
+              redirectedFromDirective.url !== nextUrl
+            ) {
+              nextRedirectedFromUrl = redirectedFromDirective.url;
+            }
+
+            const existingSourceMetadata = existing.source_metadata ?? '{}';
+            const shouldClearPendingRedirect =
+              !clampUnreadableSuspension &&
+              (urlChanged ||
+                (nextSuspendedReason === null &&
+                  existingSuspendedReason !== null)) &&
+              extractPendingRedirectUrlFromMetadata(existingSourceMetadata) !==
+                null;
+            const nextSourceMetadata = shouldClearPendingRedirect
+              ? clearPendingRedirectMetadata(existingSourceMetadata)
+              : existingSourceMetadata;
 
             const updates: string[] = [];
             const values: Array<string | number | null> = [];
 
+            if (urlChanged) {
+              updates.push(
+                'url = ?',
+                'etag = NULL',
+                'last_modified_header = NULL',
+                'fetch_count_since_change = 0',
+              );
+              values.push(nextUrl);
+            }
+            if (nextSourceMetadata !== existingSourceMetadata) {
+              updates.push('source_metadata = ?');
+              values.push(nextSourceMetadata);
+            }
             if (nextTitle !== existingTitle) {
               updates.push('title = ?');
               values.push(nextTitle);
@@ -1785,28 +1986,11 @@ export function importOpml(xml: string): OpmlImportSummary {
               updates.push('auth_username = ?');
               values.push(nextAuthUsername);
             }
-            let nextAuthPassword = existing.auth_password ?? '';
-            if (
-              sameOriginExistingScope &&
-              extractedCredentials.hadEmbeddedCredentials &&
-              passwordValidation.value &&
-              passwordValidation.value !==
-                safeRevealSecretForCompare(existing.auth_password)
-            ) {
-              nextAuthPassword = protectFeedSecret(passwordValidation.value);
+            if (nextAuthPassword !== existingAuthPassword) {
               updates.push('auth_password = ?');
               values.push(nextAuthPassword);
             }
-            let nextCookieHeader = existing.cookie_header ?? '';
-            if (
-              sameOriginExistingScope &&
-              validatedCookie &&
-              validatedCookie.valid &&
-              validatedCookie.value &&
-              validatedCookie.value !==
-                safeRevealSecretForCompare(existing.cookie_header)
-            ) {
-              nextCookieHeader = protectFeedSecret(validatedCookie.value);
+            if (nextCookieHeader !== existingCookieHeader) {
               updates.push('cookie_header = ?');
               values.push(nextCookieHeader);
             }
@@ -1822,7 +2006,38 @@ export function importOpml(xml: string): OpmlImportSummary {
               updates.push('poll_interval_mins = ?');
               values.push(nextPollIntervalMins);
             }
-            if (nextSuspendedReason !== existingSuspendedReason) {
+
+            let nextErrorCount = existing.error_count ?? 0;
+            let nextLastError = existing.last_error;
+            let nextLastHttpStatus = existing.last_http_status;
+            let nextLastFetchStatus = existing.last_fetch_status;
+
+            if (clampUnreadableSuspension && nextUnreadableError) {
+              const clampedErrorCount =
+                !existingEnabled && Boolean(nextEnabled) ? 0 : nextErrorCount;
+              if (nextSuspendedReason !== existingSuspendedReason) {
+                updates.push('poll_suspended_reason = ?');
+                values.push(nextSuspendedReason);
+              }
+              if (clampedErrorCount !== nextErrorCount) {
+                updates.push('error_count = ?');
+                values.push(clampedErrorCount);
+                nextErrorCount = clampedErrorCount;
+              }
+              if (nextLastError !== nextUnreadableError) {
+                updates.push('last_error = ?');
+                values.push(nextUnreadableError);
+                nextLastError = nextUnreadableError;
+              }
+              if (nextLastHttpStatus !== null) {
+                updates.push('last_http_status = NULL');
+                nextLastHttpStatus = null;
+              }
+              if (nextLastFetchStatus !== 'error') {
+                updates.push("last_fetch_status = 'error'");
+                nextLastFetchStatus = 'error';
+              }
+            } else if (nextSuspendedReason !== existingSuspendedReason) {
               updates.push('poll_suspended_reason = ?');
               values.push(nextSuspendedReason);
               if (nextSuspendedReason === null) {
@@ -1832,6 +2047,13 @@ export function importOpml(xml: string): OpmlImportSummary {
                   'last_http_status = NULL',
                   "last_fetch_status = CASE WHEN last_fetch_status = 'error' THEN 'never' ELSE last_fetch_status END",
                 );
+                nextErrorCount = 0;
+                nextLastError = null;
+                nextLastHttpStatus = null;
+                nextLastFetchStatus =
+                  nextLastFetchStatus === 'error'
+                    ? 'never'
+                    : nextLastFetchStatus;
               }
             }
             if (nextRedirectedFromUrl !== existingRedirectedFromUrl) {
@@ -1839,10 +2061,12 @@ export function importOpml(xml: string): OpmlImportSummary {
               values.push(nextRedirectedFromUrl);
             }
 
-            const suspendedOutcomeDirective =
-              suspendedDirective.kind !== 'unset'
-                ? suspendedDirective.kind
-                : undefined;
+            const suspendedOutcomeDirective: 'clear' | 'set' | undefined =
+              clampUnreadableSuspension
+                ? 'set'
+                : effectiveSuspendedDirective.kind !== 'unset'
+                  ? effectiveSuspendedDirective.kind
+                  : undefined;
 
             if (updates.length === 0) {
               return {
@@ -1870,12 +2094,20 @@ export function importOpml(xml: string): OpmlImportSummary {
               };
             }
 
+            if (urlChanged) {
+              if (feedIdByUrl.get(existing.url) === existing.id) {
+                feedIdByUrl.delete(existing.url);
+              }
+              feedIdByUrl.set(nextUrl, existing.id);
+            }
             if (nextRedirectedFromUrl !== existing.redirected_from_url) {
               removeRedirectedUrl(existing.redirected_from_url, existing.id);
               addRedirectedUrl(nextRedirectedFromUrl, existing.id);
             }
             feedsById.set(existing.id, {
               ...existing,
+              url: nextUrl,
+              source_metadata: nextSourceMetadata,
               title: nextTitle,
               custom_title: nextCustomTitle,
               description: nextDescription,
@@ -1893,6 +2125,10 @@ export function importOpml(xml: string): OpmlImportSummary {
               user_agent: nextUserAgent,
               open_mode: nextOpenMode,
               poll_interval_mins: nextPollIntervalMins,
+              error_count: nextErrorCount,
+              last_error: nextLastError,
+              last_http_status: nextLastHttpStatus,
+              last_fetch_status: nextLastFetchStatus,
               poll_suspended_reason: nextSuspendedReason,
               redirected_from_url: nextRedirectedFromUrl,
               updated_at: now,
@@ -2051,6 +2287,10 @@ export function importOpml(xml: string): OpmlImportSummary {
             remove_selector: removeSelector,
             open_mode: openMode,
             poll_interval_mins: pollIntervalMins,
+            error_count: 0,
+            last_error: '',
+            last_http_status: null,
+            last_fetch_status: 'never',
             poll_suspended_reason: initialSuspendedReason,
             redirected_from_url: initialRedirectedFromUrl,
             updated_at: now,
@@ -2139,6 +2379,7 @@ export function importOpml(xml: string): OpmlImportSummary {
       updatedAt: number | null;
     }> = [];
     const suspendedFetchCancelFeedIds: string[] = [];
+    const unreadableSecretCancelFeedIds: string[] = [];
     const authClearTombstoneFeedIds: string[] = [];
     const disabledCancelFeedIds: string[] = [];
     const fullTextDisabledCancelFeedIds: string[] = [];
@@ -2149,11 +2390,20 @@ export function importOpml(xml: string): OpmlImportSummary {
       previousSettings: LegacyCrawlSettingsInput;
     }> = [];
     const stubCrawlEntries: UnreadStubCrawlFeedEntry[] = [];
+    const recoveredUnreadableCrawlFeedIds: string[] = [];
     const forcedFetchFeedIds: string[] = [];
 
     for (const [feedId, initial] of initialExistingFeeds) {
       const final = feedsById.get(feedId);
       if (!final) continue;
+
+      const hasUnreadableSecrets = Boolean(
+        (final.auth_password || final.cookie_header) &&
+        inspectStoredFeedSecrets(final).hasUnreadableSecret,
+      );
+      if (hasUnreadableSecrets) {
+        unreadableSecretCancelFeedIds.push(feedId);
+      }
 
       const wasEnabled = Boolean(initial.enabled);
       const isEnabled = Boolean(final.enabled);
@@ -2161,11 +2411,14 @@ export function importOpml(xml: string): OpmlImportSummary {
       const finalSuspended = final.poll_suspended_reason?.trim() || null;
       const isSuspended = Boolean(finalSuspended);
       const lastSuspendedDirective = lastSuspendedDirectiveByFeed.get(feedId);
+      const netUrlChanged = final.url !== initial.url;
       const netReEnabled = !wasEnabled && isEnabled;
       const netResumedSuspended =
+        !hasUnreadableSecrets &&
         Boolean(initialSuspended) &&
         !isSuspended &&
         (lastSuspendedDirective === 'clear' ||
+          netUrlChanged ||
           (netReEnabled && lastSuspendedDirective !== 'set'));
       const netAuthOrHeadersChanged =
         (final.auth_username ?? '') !== (initial.auth_username ?? '') ||
@@ -2174,10 +2427,19 @@ export function importOpml(xml: string): OpmlImportSummary {
         safeRevealSecretForCompare(final.cookie_header) !==
           safeRevealSecretForCompare(initial.cookie_header) ||
         (final.user_agent ?? '') !== (initial.user_agent ?? '');
+      const netUnreadableStateClamped =
+        hasUnreadableSecrets &&
+        (final.last_error !== initial.last_error ||
+          final.last_http_status !== initial.last_http_status ||
+          final.last_fetch_status !== initial.last_fetch_status ||
+          (final.error_count ?? 0) !== (initial.error_count ?? 0));
 
       const hasNetChange =
+        netUrlChanged ||
         netResumedSuspended ||
+        netUnreadableStateClamped ||
         finalSuspended !== initialSuspended ||
+        (final.source_metadata ?? '{}') !== (initial.source_metadata ?? '{}') ||
         (final.redirected_from_url?.trim() || null) !==
           (initial.redirected_from_url?.trim() || null) ||
         (final.title ?? '') !== (initial.title ?? '') ||
@@ -2228,28 +2490,37 @@ export function importOpml(xml: string): OpmlImportSummary {
         (initial.remove_selector ?? '').trim();
       const netShouldForceOverwriteBackfill =
         isEnabled &&
+        !hasUnreadableSecrets &&
         !netDisabledNow &&
         !netFullTextDisabledNow &&
         netRemoveSelectorChanged &&
         (Boolean(final.fetch_full_text) ||
           Boolean((final.css_selector ?? '').trim()) ||
           Boolean((final.remove_selector ?? '').trim()));
+      const netRecoveredUnreadableSuspension =
+        !hasUnreadableSecrets &&
+        !isSuspended &&
+        initialSuspended === CREDENTIALS_UNREADABLE_SUSPENDED_REASON;
       const shouldBackfillCrawls =
         isEnabled &&
+        !hasUnreadableSecrets &&
         Boolean(final.fetch_full_text) &&
         (netFullTextEnabledNow ||
           netReEnabled ||
           netCssSelectorChanged ||
           netUseProxyChanged ||
-          netAuthOrHeadersChanged);
+          netAuthOrHeadersChanged ||
+          netRecoveredUnreadableSuspension);
 
-      if (isEnabled && netFullTextEnabledNow) {
+      if (isEnabled && netFullTextEnabledNow && !netUrlChanged) {
         etagResetFeedIds.push(feedId);
       }
 
       if (
+        !hasUnreadableSecrets &&
         !isSuspended &&
-        (netAuthOrHeadersChanged ||
+        (netUrlChanged ||
+          netAuthOrHeadersChanged ||
           netUseProxyChanged ||
           netReEnabled ||
           netResumedSuspended)
@@ -2261,7 +2532,11 @@ export function importOpml(xml: string): OpmlImportSummary {
               ? final.updated_at
               : reconcileNow,
         });
-      } else if (isSuspended && finalSuspended !== initialSuspended) {
+      } else if (
+        !hasUnreadableSecrets &&
+        isSuspended &&
+        finalSuspended !== initialSuspended
+      ) {
         suspendedFetchCancelFeedIds.push(feedId);
       }
 
@@ -2288,7 +2563,7 @@ export function importOpml(xml: string): OpmlImportSummary {
         });
       }
 
-      if (isEnabled && netAuthOrHeadersChanged) {
+      if (isEnabled && !hasUnreadableSecrets && netAuthOrHeadersChanged) {
         authClearTombstoneFeedIds.push(feedId);
       }
 
@@ -2309,6 +2584,9 @@ export function importOpml(xml: string): OpmlImportSummary {
           shouldWakePoller = true;
         }
       } else if (shouldBackfillCrawls) {
+        if (netRecoveredUnreadableSuspension) {
+          recoveredUnreadableCrawlFeedIds.push(feedId);
+        }
         stubCrawlEntries.push({
           feedId,
           clearTombstones:
@@ -2319,14 +2597,18 @@ export function importOpml(xml: string): OpmlImportSummary {
           reextractCrawledWithSelector: Boolean(
             netCssSelectorChanged && final.css_selector,
           ),
+          reextractUnauthenticatedCrawls: Boolean(
+            netAuthOrHeadersChanged || netRecoveredUnreadableSuspension,
+          ),
         });
       }
 
-      if (!isSuspended) {
+      if (!hasUnreadableSecrets && !isSuspended) {
         if (netReEnabled) {
           needsResumeReconcile.add(feedId);
         } else if (
-          (netAuthOrHeadersChanged ||
+          (netUrlChanged ||
+            netAuthOrHeadersChanged ||
             netUseProxyChanged ||
             netResumedSuspended) &&
           isEnabled
@@ -2336,7 +2618,7 @@ export function importOpml(xml: string): OpmlImportSummary {
         }
       }
 
-      if (netFullTextEnabledNow && isEnabled) {
+      if (netFullTextEnabledNow && isEnabled && !hasUnreadableSecrets) {
         shouldWakePoller = true;
       }
 
@@ -2430,6 +2712,7 @@ export function importOpml(xml: string): OpmlImportSummary {
       ...addedDisabledFeedIds,
       ...addedSuspendedFeedIds,
       ...suspendedFetchCancelFeedIds,
+      ...unreadableSecretCancelFeedIds,
       ...disabledCancelFeedIds,
     ];
     if (allFetchCancelIds.length > 0) {
@@ -2450,8 +2733,12 @@ export function importOpml(xml: string): OpmlImportSummary {
       cancelActiveFetchLogsForFeeds(allActiveLogCancelIds, reconcileNow, db);
     }
 
-    if (fullTextDisabledCancelFeedIds.length > 0) {
-      cancelQueuedCrawlWorkForFeeds(fullTextDisabledCancelFeedIds, db);
+    const allCrawlCancelIds = [
+      ...fullTextDisabledCancelFeedIds,
+      ...unreadableSecretCancelFeedIds,
+    ];
+    if (allCrawlCancelIds.length > 0) {
+      cancelQueuedCrawlWorkForFeeds(allCrawlCancelIds, db);
     }
 
     if (legacyStampEntries.length > 0) {
@@ -2489,6 +2776,16 @@ export function importOpml(xml: string): OpmlImportSummary {
       });
       if (queuedCrawls > 0) {
         shouldWakePoller = true;
+      }
+    }
+
+    if (recoveredUnreadableCrawlFeedIds.length > 0) {
+      for (const feedId of recoveredUnreadableCrawlFeedIds) {
+        if (
+          retryFailedArticleCrawlsForFeed(feedId, { now: reconcileNow, db }) > 0
+        ) {
+          shouldWakePoller = true;
+        }
       }
     }
 
