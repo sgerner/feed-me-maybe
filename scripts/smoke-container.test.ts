@@ -91,6 +91,41 @@ describe('docker-entrypoint.sh ORIGIN normalization', () => {
 });
 
 describe('Dockerfile and docker-compose.yml origin and proxy-header contracts', () => {
+  const PINNED_NODE_FROM_RE =
+    /^FROM\s+(node:\d+\.\d+\.\d+-slim@(sha256:[0-9a-f]{64}))(?:\s+AS\s+([a-z0-9._-]+))?$/i;
+
+  it('pins all Dockerfile stages to the same literal node semver tag and sha256 digest without ARG interpolation', () => {
+    const dockerfile = readFileSync(dockerfilePath, 'utf8');
+    const fromLines = dockerfile
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => /^FROM\s+/i.test(line));
+
+    expect(fromLines).toHaveLength(3);
+
+    const parsedStages = fromLines.map((line) => {
+      expect(line).not.toContain('$');
+      const match = PINNED_NODE_FROM_RE.exec(line);
+      expect(
+        match,
+        `Expected pinned FROM node:<major>.<minor>.<patch>-slim@sha256:<64-hex>, got '${line}'`,
+      ).not.toBeNull();
+      return {
+        imageRef: match![1],
+        digest: match![2],
+        stage: match![3],
+      };
+    });
+
+    expect(parsedStages.map((entry) => entry.stage)).toEqual([
+      'prod-deps',
+      'builder',
+      'runner',
+    ]);
+    expect(new Set(parsedStages.map((entry) => entry.imageRef)).size).toBe(1);
+    expect(new Set(parsedStages.map((entry) => entry.digest)).size).toBe(1);
+  });
+
   it('keeps ORIGIN and secrets out of Dockerfile while retaining reverse-proxy header defaults', () => {
     const dockerfile = readFileSync(dockerfilePath, 'utf8');
     const envLines = dockerfile
@@ -205,6 +240,85 @@ describe('Dockerfile and docker-compose.yml origin and proxy-header contracts', 
         expect(ignoredOverride.status).toBe(1);
         expect(ignoredOverride.stderr).toContain(
           'Expected Compose ORIGIN to honor explicit override',
+        );
+      } finally {
+        rmSync(tempRepo, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.skipIf(!hasDockerCompose())(
+    'fails --manifests-only when Dockerfile omits a patch tag, omits a sha256 digest, uses ARG interpolation, or diverges across stages',
+    () => {
+      const tempRepo = mkdtempSync(path.join(tmpdir(), 'fmm-dockerfile-pin-'));
+      try {
+        copyFileSync(captainPath, path.join(tempRepo, 'captain-definition'));
+        copyFileSync(composePath, path.join(tempRepo, 'docker-compose.yml'));
+
+        const originalDockerfile = readFileSync(dockerfilePath, 'utf8');
+        const firstFromMatch = PINNED_NODE_FROM_RE.exec(
+          originalDockerfile
+            .split(/\r?\n/)
+            .map((line) => line.trim())
+            .find((line) => /^FROM\s+/i.test(line)) ?? '',
+        );
+        expect(firstFromMatch).not.toBeNull();
+        const pinnedRef = firstFromMatch![1];
+        const pinnedDigest = firstFromMatch![2];
+
+        const runManifestsOnly = (mutatedDockerfile: string) => {
+          writeFileSync(path.join(tempRepo, 'Dockerfile'), mutatedDockerfile);
+          return spawnSync('bash', [smokeScriptPath, '--manifests-only'], {
+            cwd: repoRoot,
+            env: { ...process.env, SMOKE_REPO_ROOT: tempRepo },
+            encoding: 'utf8',
+          });
+        };
+
+        // 1. Floating major tag with digest (omits patch tag) must fail
+        const floatingWithDigest = runManifestsOnly(
+          originalDockerfile.replace(pinnedRef, `node:26-slim@${pinnedDigest}`),
+        );
+        expect(floatingWithDigest.status).toBe(1);
+        expect(floatingWithDigest.stderr).toContain(
+          'exact node:<major>.<minor>.<patch>-slim tag',
+        );
+
+        // 2. Omitting @sha256: digest must fail
+        const missingDigest = runManifestsOnly(
+          originalDockerfile.replace(pinnedRef, 'node:26.14.0-slim'),
+        );
+        expect(missingDigest.status).toBe(1);
+        expect(missingDigest.stderr).toContain('64-character @sha256: digest');
+
+        // 3. Truncated/malformed @sha256: digest must fail
+        const shortDigest = runManifestsOnly(
+          originalDockerfile.replace(
+            pinnedRef,
+            'node:26.14.0-slim@sha256:0266f6c9',
+          ),
+        );
+        expect(shortDigest.status).toBe(1);
+        expect(shortDigest.stderr).toContain('64-character @sha256: digest');
+
+        // 4. ARG interpolation in FROM must fail
+        const argInterpolation = runManifestsOnly(
+          `ARG BASE_IMAGE=${pinnedRef}\n${originalDockerfile.replace(pinnedRef, '${BASE_IMAGE}')}`,
+        );
+        expect(argInterpolation.status).toBe(1);
+        expect(argInterpolation.stderr).toContain('ARG interpolation');
+
+        // 5. Digest mismatch between stages must fail
+        const alternateDigest = `sha256:${'f'.repeat(64)}`;
+        const mismatchedStage = runManifestsOnly(
+          originalDockerfile.replace(
+            `${pinnedRef} AS runner`,
+            `node:26.14.0-slim@${alternateDigest} AS runner`,
+          ),
+        );
+        expect(mismatchedStage.status).toBe(1);
+        expect(mismatchedStage.stderr).toContain(
+          'does not match stage 1 base image',
         );
       } finally {
         rmSync(tempRepo, { recursive: true, force: true });

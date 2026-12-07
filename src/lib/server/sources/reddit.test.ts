@@ -2445,7 +2445,7 @@ describe('Reddit bidirectional .rss/.json ingestion and publisher crawl integrat
     const { getDb } = await import('#lib/server/db/index.ts');
     const { ingestFeed } = await import('#lib/server/feed/ingester.ts');
     const {
-      fetchArticlePublisherContent,
+      fetchArticlePublisherOutcome,
       getArticleCrawlRow,
       getArticlePublisherTargetUrl,
     } = await import('#lib/server/feed/article-crawl.ts');
@@ -2526,7 +2526,11 @@ describe('Reddit bidirectional .rss/.json ingestion and publisher crawl integrat
       content:
         '<p>Full publisher article body explaining async traits, executors, and structured concurrency in detail for Rust 2026 readers.</p>',
     });
-    await fetchArticlePublisherContent(crawlRow);
+    const outcome = await fetchArticlePublisherOutcome(crawlRow);
+    expect(outcome.failure).toBeNull();
+    expect(outcome.extracted?.content).toContain(
+      'Full publisher article body explaining async traits',
+    );
     expect(archiveMocks.fetchPublisherArticle).toHaveBeenLastCalledWith(
       'https://blog.rust-lang.example/2026/async-await',
       undefined,

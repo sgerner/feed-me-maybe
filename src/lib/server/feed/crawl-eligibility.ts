@@ -37,7 +37,7 @@ function parseJsonRecord(
   }
 }
 
-export function hasCrawlPayloadFlag(value: unknown): boolean {
+function hasCrawlPayloadFlag(value: unknown): boolean {
   return value === true || value === 1;
 }
 
@@ -188,7 +188,7 @@ export function sqlIsLatestArticleCrawlJob(
  * on enabled `fetch_full_text = 0` feeds only when the job payload sets
  * `forceOverwrite`, `force`, or `interactive`.
  */
-export function sqlFeedAllowsCrawlJob(feedAlias = 'f', jobAlias = 'j'): string {
+function sqlFeedAllowsCrawlJob(feedAlias = 'f', jobAlias = 'j'): string {
   return `(
     COALESCE(${feedAlias}.enabled, 0) = 1
     AND (
@@ -212,7 +212,7 @@ export function sqlFeedAllowsCrawlJob(feedAlias = 'f', jobAlias = 'j'): string {
  * while excluding cleared, rejected, thumbs-down, manually hidden, bare
  * `hidden = 1`, and `preference_model` auto-hidden articles.
  */
-export function sqlArticleCrawlVisibilityEligible(articleAlias = 'a'): string {
+function sqlArticleCrawlVisibilityEligible(articleAlias = 'a'): string {
   return `(
     ${articleAlias}.cleared_at IS NULL
     AND COALESCE(${articleAlias}.rejected, 0) = 0
@@ -250,7 +250,7 @@ function sqlHasRichMediaArticleTag(contentExpr: string): string {
  * articles that already hold non-empty `full` or `crawled` content unless the
  * crawl payload explicitly sets `force`.
  */
-export function sqlSavedArticleAllowsCrawlJob(
+function sqlSavedArticleAllowsCrawlJob(
   articleAlias = 'a',
   jobAlias = 'j',
 ): string {
@@ -300,7 +300,7 @@ export function sqlSavedArticleAllowsCrawlJob(
  * Excludes `ssrfBlocked` crawl results unconditionally and optionally excludes
  * permanent HTTP failures (`permanent = true` or `retryable = false`).
  */
-export function sqlCrawlResultAllowsRetry(
+function sqlCrawlResultAllowsRetry(
   jobAlias = 'j',
   options: { includePermanent?: boolean } = {},
 ): string {
@@ -361,20 +361,45 @@ export function sqlEligibleCrawlJobPredicate(
 }
 
 /**
- * Excludes failed crawls that a retry could not change: already `crawled`
- * bodies, and non-empty bodies on feeds without a CSS or remove selector.
+ * Excludes failed crawls that a retry could not change: non-forced crawls on
+ * already `crawled` (or legacy `extracted`) bodies, and non-forced crawls on
+ * non-empty `full` (or legacy `feed`/`feed_full`) bodies when the feed has no
+ * CSS or remove selector.
  */
 export function sqlFailedCrawlNeedsRetryBody(
   articleAlias = 'a',
   feedAlias = 'f',
+  jobAlias = 'j',
 ): string {
-  const origin = `COALESCE(${articleAlias}.body_origin, 'empty')`;
+  const origin = `COALESCE(${articleAlias}.body_origin, '')`;
+  const contentExpr = `COALESCE(${articleAlias}.content, '')`;
+  const hasNonEmptyContent = `(
+    length(strip_html(${contentExpr})) > 0
+    OR ${sqlHasRichMediaArticleTag(contentExpr)}
+  )`;
+  const hasForcedPayload = `CASE
+    WHEN json_valid(${jobAlias}.payload) = 1
+      AND (
+        json_extract(${jobAlias}.payload, '$.forceOverwrite') IN (1, true)
+        OR json_extract(${jobAlias}.payload, '$.force') IN (1, true)
+      )
+    THEN 1
+    ELSE 0
+  END = 1`;
+
   return `(
-    ${origin} != 'crawled'
-    AND (
-      ${origin} IN ('empty', 'summary')
-      OR COALESCE(TRIM(${feedAlias}.css_selector), '') != ''
-      OR COALESCE(TRIM(${feedAlias}.remove_selector), '') != ''
+    ${hasForcedPayload}
+    OR (
+      ${origin} NOT IN ('crawled', 'extracted')
+      AND (
+        ${origin} IN ('', 'empty', 'summary', 'feed_summary', 'feed_excerpt')
+        OR (
+          ${origin} IN ('full', 'feed', 'feed_full')
+          AND NOT ${hasNonEmptyContent}
+        )
+        OR COALESCE(TRIM(${feedAlias}.css_selector), '') != ''
+        OR COALESCE(TRIM(${feedAlias}.remove_selector), '') != ''
+      )
     )
   )`;
 }
@@ -416,6 +441,6 @@ export function sqlRetryableFailedCrawlWhereClause(
       feedAlias,
       includePermanent,
     })}
-    AND ${sqlFailedCrawlNeedsRetryBody(articleAlias, feedAlias)}
+    AND ${sqlFailedCrawlNeedsRetryBody(articleAlias, feedAlias, jobAlias)}
     AND ${sqlIsLatestArticleCrawlJob(jobAlias, articleAlias)}`;
 }

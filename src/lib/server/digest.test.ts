@@ -1596,13 +1596,16 @@ describe('weekly digest', () => {
     }
 
     const history = await import('#lib/server/history.ts');
+    const pureHideOnOpenIds = history.getPureHideOnOpenArticleIds(
+      cases.map((item) => item.id),
+    );
     const expectedEligibleIds = cases
       .filter(
         (item) =>
           !item.thumbsDown &&
           !item.rejected &&
           (!item.hidden ||
-            (Boolean(item.read) && history.hasPureHideOnOpen(item.id))),
+            (Boolean(item.read) && pureHideOnOpenIds.has(item.id))),
       )
       .map((item) => item.id)
       .sort();
@@ -1612,7 +1615,6 @@ describe('weekly digest', () => {
     expect(expectedEligibleIds).not.toContain('manual-hide-active');
 
     const explicitHideSpy = vi.spyOn(preferences, 'hasExplicitHide');
-    const singlePureSpy = vi.spyOn(history, 'hasPureHideOnOpen');
     try {
       const cold = await getWeeklyDigestArticles({
         now,
@@ -1620,7 +1622,6 @@ describe('weekly digest', () => {
         forceRefresh: true,
       });
       expect(explicitHideSpy).not.toHaveBeenCalled();
-      expect(singlePureSpy).not.toHaveBeenCalled();
       expect(cold.allArticles.map((a) => a.id).sort()).toEqual(
         expectedEligibleIds,
       );
@@ -1657,7 +1658,6 @@ describe('weekly digest', () => {
         const body = await response.json();
         expect(body.cacheHit).toBe(true);
         expect(explicitHideSpy).not.toHaveBeenCalled();
-        expect(singlePureSpy).not.toHaveBeenCalled();
         expect(interactionQueries).toBeLessThanOrEqual(1);
         expect(
           body.allArticles.map((a: { id: string }) => a.id).sort(),
@@ -1668,7 +1668,6 @@ describe('weekly digest', () => {
         const { getCachedDigestNeighbors } = await import('./digest');
         const neighbors = getCachedDigestNeighbors('auto-hide-open', 30);
         expect(explicitHideSpy).not.toHaveBeenCalled();
-        expect(singlePureSpy).not.toHaveBeenCalled();
         expect(interactionQueries).toBeLessThanOrEqual(1);
         expect(neighbors.previous !== null || neighbors.next !== null).toBe(
           true,
@@ -1684,7 +1683,6 @@ describe('weekly digest', () => {
         prepareSpy.mockRestore();
       }
     } finally {
-      singlePureSpy.mockRestore();
       explicitHideSpy.mockRestore();
     }
   });

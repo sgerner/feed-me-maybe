@@ -5798,4 +5798,96 @@ describe('parseOpml', () => {
     expect(exp40k.xml).toContain('https://fixture.example/tail-40k.xml');
     expect(exp40k.xml).not.toContain('tail-marker');
   });
+
+  it('preserves unexpired failed and processing Retry-After floors when OPML import triggers forced batch feed fetches', () => {
+    const db = getDb();
+    const now = Date.now();
+    const failedRetryAt = now + 240_000;
+    const processingRetryAt = now + 360_000;
+
+    const failedFeedUrl = 'https://opml-retry-failed.example/rss.xml';
+    const processingFeedUrl = 'https://opml-retry-proc.example/rss.xml';
+    const cleanFeedUrl = 'https://opml-retry-clean.example/rss.xml';
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, use_proxy, created_at, updated_at)
+       VALUES (?, ?, ?, 1, 0, ?, ?)`,
+    ).run('opml-rf-failed', failedFeedUrl, 'Failed Retry Feed', now, now);
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, use_proxy, created_at, updated_at)
+       VALUES (?, ?, ?, 1, 0, ?, ?)`,
+    ).run('opml-rf-proc', processingFeedUrl, 'Processing Retry Feed', now, now);
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, use_proxy, created_at, updated_at)
+       VALUES (?, ?, ?, 1, 0, ?, ?)`,
+    ).run('opml-rf-clean', cleanFeedUrl, 'Clean Feed', now, now);
+
+    db.prepare(
+      `INSERT INTO jobs (
+         id, type, status, payload, result, error_message, attempts, max_attempts, scheduled_at, completed_at, created_at
+       ) VALUES (?, 'feed_fetch', 'failed', ?, ?, 'HTTP 429', 1, 3, ?, ?, ?)`,
+    ).run(
+      'opml-rf-job-failed',
+      JSON.stringify({ feedId: 'opml-rf-failed' }),
+      JSON.stringify({ retryAt: failedRetryAt }),
+      now - 10_000,
+      now - 5_000,
+      now - 20_000,
+    );
+    db.prepare(
+      `INSERT INTO jobs (
+         id, type, status, payload, result, error_message, attempts, max_attempts, scheduled_at, completed_at, created_at
+       ) VALUES (?, 'feed_fetch', 'processing', ?, ?, '', 1, 3, ?, NULL, ?)`,
+    ).run(
+      'opml-rf-job-proc',
+      JSON.stringify({ feedId: 'opml-rf-proc' }),
+      JSON.stringify({ retryAt: processingRetryAt }),
+      now - 5_000,
+      now - 10_000,
+    );
+
+    // Toggle fmmUseProxy="true" on all three existing feeds to trigger forcedFetchFeedIds -> enqueueFeedFetchBatch({ force: true, resetAttempts: true })
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline text="Failed Retry Feed" type="rss" xmlUrl="${failedFeedUrl}" fmmUseProxy="true"/>
+    <outline text="Processing Retry Feed" type="rss" xmlUrl="${processingFeedUrl}" fmmUseProxy="true"/>
+    <outline text="Clean Feed" type="rss" xmlUrl="${cleanFeedUrl}" fmmUseProxy="true"/>
+  </body>
+</opml>`;
+
+    const result = importOpml(xml);
+    expect(result.errors).toEqual([]);
+    expect(result.updated).toBe(3);
+
+    const readQueued = (feedId: string) =>
+      db
+        .prepare(
+          `SELECT scheduled_at, result, payload
+           FROM jobs
+           WHERE type = 'feed_fetch'
+             AND status = 'queued'
+             AND json_extract(payload, '$.feedId') = ?`,
+        )
+        .get(feedId) as
+        | { scheduled_at: number | null; result: string; payload: string }
+        | undefined;
+
+    const queuedFailed = readQueued('opml-rf-failed');
+    expect(queuedFailed?.scheduled_at).toBe(failedRetryAt);
+    expect(JSON.parse(queuedFailed?.result ?? '{}')).toEqual({
+      retryAt: failedRetryAt,
+    });
+
+    const queuedProc = readQueued('opml-rf-proc');
+    expect(queuedProc?.scheduled_at).toBe(processingRetryAt);
+    expect(JSON.parse(queuedProc?.result ?? '{}')).toEqual({
+      retryAt: processingRetryAt,
+    });
+
+    const queuedClean = readQueued('opml-rf-clean');
+    expect(queuedClean?.scheduled_at).toBeGreaterThanOrEqual(now);
+    expect(queuedClean?.scheduled_at).toBeLessThan(now + 10_000);
+    expect(queuedClean?.result).toBe('{}');
+  });
 });

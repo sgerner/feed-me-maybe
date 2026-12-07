@@ -12,9 +12,9 @@ import {
   getServerStateRevision,
 } from '#lib/server/state-revision.ts';
 
-export const DEFAULT_HISTORY_PAGE_LIMIT = 25;
+const DEFAULT_HISTORY_PAGE_LIMIT = 25;
 
-export type HistoryArticleRow = OfflineArticle & {
+type HistoryArticleRow = OfflineArticle & {
   read_at: number | null;
   hide_on_open: boolean;
 };
@@ -135,81 +135,6 @@ export function getPureHideOnOpenArticleIds(
     }
   }
   return matched;
-}
-
-export function hasPureHideOnOpen(articleId: string): boolean {
-  return getPureHideOnOpenArticleIds([articleId]).has(articleId);
-}
-
-export function markHideOnOpenInteractionsUndoneBatch(
-  articleIds: string[],
-  now: number,
-  undoOperationId?: string,
-): number {
-  const uniqueIds = [...new Set(articleIds)].filter(Boolean);
-  if (!uniqueIds.length) return 0;
-
-  const db = getDb();
-  const safeMeta = "CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END";
-  let updatedCount = 0;
-
-  for (
-    let offset = 0;
-    offset < uniqueIds.length;
-    offset += HISTORY_IN_CHUNK_SIZE
-  ) {
-    const chunk = uniqueIds.slice(offset, offset + HISTORY_IN_CHUNK_SIZE);
-    const placeholders = chunk.map(() => '?').join(', ');
-    const result = undoOperationId
-      ? db
-          .prepare(
-            `UPDATE user_interactions
-             SET metadata = json_set(
-               ${safeMeta},
-               '$.auto', json('true'),
-               '$.reason', 'hide_on_open',
-               '$.undone_at', ?,
-               '$.undo_operation_id', ?
-             )
-             WHERE article_id IN (${placeholders})
-               AND interaction_type = 'hide'
-               AND COALESCE(json_extract(${safeMeta}, '$.auto'), 0) = 1
-               AND json_extract(${safeMeta}, '$.reason') = 'hide_on_open'
-               AND COALESCE(json_extract(${safeMeta}, '$.undone_at'), 0) = 0`,
-          )
-          .run(now, undoOperationId, ...chunk)
-      : db
-          .prepare(
-            `UPDATE user_interactions
-             SET metadata = json_set(
-               ${safeMeta},
-               '$.auto', json('true'),
-               '$.reason', 'hide_on_open',
-               '$.undone_at', ?
-             )
-             WHERE article_id IN (${placeholders})
-               AND interaction_type = 'hide'
-               AND COALESCE(json_extract(${safeMeta}, '$.auto'), 0) = 1
-               AND json_extract(${safeMeta}, '$.reason') = 'hide_on_open'
-               AND COALESCE(json_extract(${safeMeta}, '$.undone_at'), 0) = 0`,
-          )
-          .run(now, ...chunk);
-    updatedCount += result.changes;
-  }
-
-  return updatedCount;
-}
-
-export function markHideOnOpenInteractionsUndone(
-  articleId: string,
-  now: number,
-  undoOperationId?: string,
-): number {
-  return markHideOnOpenInteractionsUndoneBatch(
-    [articleId],
-    now,
-    undoOperationId,
-  );
 }
 
 function buildPostWatermarkReadExclusionClause(

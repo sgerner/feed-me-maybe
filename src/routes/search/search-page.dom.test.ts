@@ -740,4 +740,215 @@ describe('/search +page.svelte fallback, live updates, pin toggle, and undo dele
       mainEl.querySelector('[data-saved-search-row="ss-restored-new"]'),
     ).not.toBeNull();
   });
+
+  it('guards focus across Refresh results loading and restores to the first result anchor or retry button', async () => {
+    vi.useFakeTimers();
+    setTestUrl('http://localhost/search?q=quantum&sort=relevance');
+
+    let phase: 'initial' | 'live' | 'refresh-ok' | 'refresh-err' = 'initial';
+    let resolveRefresh: ((res: Response) => void) | null = null;
+
+    fetchMock.mockImplementation(async () => {
+      if (phase === 'initial') {
+        return jsonResponse({
+          articles: [
+            {
+              id: 'art-1',
+              feedId: 'f1',
+              feedTitle: 'Systems Daily',
+              url: 'https://example.com/1',
+              title: 'Existing Quantum Story',
+              read: 0,
+            },
+          ],
+          total: 1,
+          sort: 'relevance',
+          nextCursor: null,
+        });
+      }
+      if (phase === 'live') {
+        return jsonResponse({
+          articles: [
+            {
+              id: 'art-2',
+              feedId: 'f1',
+              feedTitle: 'Systems Daily',
+              url: 'https://example.com/2',
+              title: 'Fresh Live Quantum Story',
+              read: 0,
+            },
+            {
+              id: 'art-1',
+              feedId: 'f1',
+              feedTitle: 'Systems Daily',
+              url: 'https://example.com/1',
+              title: 'Existing Quantum Story',
+              read: 0,
+            },
+          ],
+          total: 2,
+          sort: 'relevance',
+          nextCursor: null,
+        });
+      }
+      return await new Promise<Response>((resolve) => {
+        resolveRefresh = resolve;
+      });
+    });
+
+    mounted = mount(SearchPage, {
+      target: mainEl,
+      props: { data: { savedSearches: [] } as any },
+    });
+    await flushAsync();
+
+    // Trigger live arrival banner on relevance sort
+    phase = 'live';
+    env.window.dispatchEvent(
+      new CustomEvent('feed-me-maybe:new-articles', {
+        detail: { ids: ['art-2'], feedId: 'f1' },
+      }),
+    );
+    await vi.advanceTimersByTimeAsync(150);
+    await flushAsync();
+
+    const refreshBtn = mainEl.querySelector(
+      '[data-search-live-refresh] button',
+    ) as HTMLButtonElement | null;
+    expect(refreshBtn).not.toBeNull();
+    refreshBtn!.focus();
+    expect(env.document.activeElement).toBe(refreshBtn);
+
+    phase = 'refresh-ok';
+    refreshBtn!.click();
+    await flushAsync();
+
+    // During loading, focus moves to an interim search control (never document.body)
+    expect(env.document.activeElement).not.toBe(env.document.body);
+    expect(mainEl.contains(env.document.activeElement)).toBe(true);
+
+    resolveRefresh!(
+      jsonResponse({
+        articles: [
+          {
+            id: 'art-2',
+            feedId: 'f1',
+            feedTitle: 'Systems Daily',
+            url: 'https://example.com/2',
+            title: 'Fresh Live Quantum Story',
+            read: 0,
+          },
+        ],
+        total: 1,
+        sort: 'relevance',
+        nextCursor: null,
+      }),
+    );
+    await flushAsync();
+
+    const firstAnchor = mainEl.querySelector(
+      '#article-art-2 .article-card-link',
+    );
+    expect(firstAnchor).not.toBeNull();
+    expect(env.document.activeElement).toBe(firstAnchor);
+
+    // Trigger another live arrival and fail Refresh results -> focuses #search-retry-button
+    phase = 'live';
+    env.window.dispatchEvent(
+      new CustomEvent('feed-me-maybe:new-articles', {
+        detail: { ids: ['art-3'], feedId: 'f1' },
+      }),
+    );
+    await vi.advanceTimersByTimeAsync(150);
+    await flushAsync();
+
+    const refreshBtn2 = mainEl.querySelector(
+      '[data-search-live-refresh] button',
+    ) as HTMLButtonElement | null;
+    expect(refreshBtn2).not.toBeNull();
+    refreshBtn2!.focus();
+
+    phase = 'refresh-err';
+    refreshBtn2!.click();
+    await flushAsync();
+    expect(env.document.activeElement).not.toBe(env.document.body);
+
+    resolveRefresh!(jsonResponse({ error: 'Search backend error' }, 500));
+    await flushAsync();
+
+    const retryBtn = mainEl.querySelector('#search-retry-button');
+    expect(retryBtn).not.toBeNull();
+    expect(env.document.activeElement).toBe(retryBtn);
+  });
+
+  it('guards focus across Show all matches loading and restores to the first result anchor or search input', async () => {
+    setTestUrl('http://localhost/search?q=quantum+is%3Aunread&sort=relevance');
+
+    let resolveShowAll: ((res: Response) => void) | null = null;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input), 'http://localhost');
+      const q = url.searchParams.get('q');
+      if (q === 'quantum is:unread') {
+        return jsonResponse({
+          articles: [],
+          total: 0,
+          sort: 'relevance',
+          nextCursor: null,
+        });
+      }
+      if (q === 'quantum') {
+        return await new Promise<Response>((resolve) => {
+          resolveShowAll = resolve;
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url.href}`);
+    });
+
+    mounted = mount(SearchPage, {
+      target: mainEl,
+      props: { data: { savedSearches: [] } as any },
+    });
+    await flushAsync();
+
+    const showAllBtn = Array.from(mainEl.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.trim() === 'Show all matches',
+    );
+    expect(showAllBtn).toBeDefined();
+    showAllBtn!.focus();
+    expect(env.document.activeElement).toBe(showAllBtn);
+
+    showAllBtn!.click();
+    await flushAsync();
+
+    // During loading, focus moves to an interim search control (never document.body)
+    expect(env.document.activeElement).not.toBe(env.document.body);
+    expect(mainEl.contains(env.document.activeElement)).toBe(true);
+
+    resolveShowAll!(
+      jsonResponse({
+        articles: [
+          {
+            id: 'art-read-1',
+            feedId: 'f1',
+            feedTitle: 'Systems Daily',
+            url: 'https://example.com/read-1',
+            title: 'Quantum Read Archive Story',
+            read: 1,
+            saved: 0,
+            hidden: 0,
+          },
+        ],
+        total: 1,
+        sort: 'relevance',
+        nextCursor: null,
+      }),
+    );
+    await flushAsync();
+
+    const firstAnchor = mainEl.querySelector(
+      '#article-art-read-1 .article-card-link',
+    );
+    expect(firstAnchor).not.toBeNull();
+    expect(env.document.activeElement).toBe(firstAnchor);
+  });
 });

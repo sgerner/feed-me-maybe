@@ -138,65 +138,6 @@ export function clearPendingRedirectMetadata(
   return JSON.stringify(next);
 }
 
-const EQUIVALENT_REDDIT_HOSTS = new Set([
-  'reddit.com',
-  'www.reddit.com',
-  'old.reddit.com',
-  'new.reddit.com',
-  'np.reddit.com',
-]);
-
-function parseComparableFeedInputUrl(
-  rawUrl: string | null | undefined,
-): URL | null {
-  if (!rawUrl || typeof rawUrl !== 'string') return null;
-  const trimmed = rawUrl.trim();
-  if (!trimmed) return null;
-  const withProtocol = /^[a-z][a-z0-9+.-]*:/i.test(trimmed)
-    ? trimmed
-    : `https://${trimmed}`;
-  try {
-    const parsed = new URL(withProtocol);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      return null;
-    }
-    if (!parsed.hostname) return null;
-    parsed.username = '';
-    parsed.password = '';
-    return parsed;
-  } catch {
-    return null;
-  }
-}
-
-export function isCrossOriginFeedUrlEdit(
-  currentFeedUrl: string | null | undefined,
-  candidateInputUrl: string | null | undefined,
-): boolean {
-  const current = parseComparableFeedInputUrl(currentFeedUrl);
-  const candidate = parseComparableFeedInputUrl(candidateInputUrl);
-  if (!current || !candidate) return false;
-  const currentHost = current.hostname.toLowerCase();
-  const candidateHost = candidate.hostname.toLowerCase();
-  const defaultCurrentPort =
-    current.port === '' ||
-    (current.protocol === 'https:' && current.port === '443') ||
-    (current.protocol === 'http:' && current.port === '80');
-  const defaultCandidatePort =
-    candidate.port === '' ||
-    (candidate.protocol === 'https:' && candidate.port === '443') ||
-    (candidate.protocol === 'http:' && candidate.port === '80');
-  if (
-    defaultCurrentPort &&
-    defaultCandidatePort &&
-    EQUIVALENT_REDDIT_HOSTS.has(currentHost) &&
-    EQUIVALENT_REDDIT_HOSTS.has(candidateHost)
-  ) {
-    return false;
-  }
-  return current.origin !== candidate.origin;
-}
-
 export function extractClientUrlCredentials(rawUrl: string): {
   cleanUrl: string;
   origin: string | null;
@@ -248,13 +189,13 @@ export function extractClientUrlCredentials(rawUrl: string): {
   }
 }
 
-export const PERMANENT_CONFIG_SUSPENDED_REASONS = [
+const PERMANENT_CONFIG_SUSPENDED_REASONS = [
   'gone_410',
   'auth_redirect',
   'duplicate_redirect',
 ] as const;
 
-export const CONFIG_SUSPENDED_REASONS = [
+const CONFIG_SUSPENDED_REASONS = [
   ...PERMANENT_CONFIG_SUSPENDED_REASONS,
   'credentials_unreadable',
 ] as const;

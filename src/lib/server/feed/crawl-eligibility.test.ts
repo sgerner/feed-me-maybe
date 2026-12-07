@@ -867,6 +867,494 @@ describe('unified crawl eligibility across status, feed health, retries, and wor
     });
   });
 
+  it('counts and retries failed force and forceOverwrite jobs on crawled articles across status, feed health, and per-feed/global retry endpoints while protecting saved forceOverwrite rows and handling malformed JSON', async () => {
+    const archiveMod = await import('#lib/server/archive.ts');
+    const { getAllFeedHealth, getFeedHealth } =
+      await import('#lib/server/feed-management.ts');
+    const { getJob, runDueJobs } =
+      await import('#lib/server/feed/job-queue.ts');
+    const { POST: crawlRetryPost } =
+      await import('../../../routes/api/feeds/crawl-retry/+server.ts');
+    const { POST: feedRefreshPost } =
+      await import('../../../routes/api/feeds/[id]/refresh/+server.ts');
+    const { load: loadStatus } =
+      await import('../../../routes/settings/status/+page.server.ts');
+
+    const db = testDb.db;
+    const now = 1_825_000_000_000;
+
+    db.prepare(
+      `INSERT INTO feeds (
+         id, url, title, enabled, fetch_full_text, css_selector, created_at, updated_at
+       ) VALUES
+         ('feed-reextract-1', 'https://re1.example/rss', 'Re-extract Feed 1', 1, 1, 'article', ?, ?),
+         ('feed-reextract-2', 'https://re2.example/rss', 'Re-extract Feed 2', 1, 0, NULL, ?, ?)`,
+    ).run(now, now, now, now);
+
+    const insertArticle = db.prepare(
+      `INSERT INTO articles (
+         id, feed_id, url, title, summary, content, body_origin,
+         read, saved, hidden, fetched_at, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, 'Summary', '<article><p>Existing crawled body.</p></article>', ?, 0, ?, 0, ?, ?, ?)`,
+    );
+
+    // Feed 1: force: true on crawled, forceOverwrite: 1 on crawled, non-forced on crawled (excluded), malformed JSON (ignored safely)
+    insertArticle.run(
+      'art-crawled-force',
+      'feed-reextract-1',
+      'https://re1.example/force',
+      'Crawled Force',
+      'crawled',
+      0,
+      now,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'art-crawled-force-overwrite-num',
+      'feed-reextract-1',
+      'https://re1.example/force-overwrite-num',
+      'Crawled Force Overwrite Num',
+      'crawled',
+      0,
+      now - 1,
+      now - 1,
+      now - 1,
+    );
+    insertArticle.run(
+      'art-crawled-non-forced',
+      'feed-reextract-1',
+      'https://re1.example/non-forced',
+      'Crawled Non Forced',
+      'crawled',
+      0,
+      now - 2,
+      now - 2,
+      now - 2,
+    );
+    insertArticle.run(
+      'art-crawled-saved-force-overwrite',
+      'feed-reextract-1',
+      'https://re1.example/saved-fo',
+      'Crawled Saved Force Overwrite',
+      'crawled',
+      1,
+      now - 3,
+      now - 3,
+      now - 3,
+    );
+
+    // Feed 2 (fetch_full_text = 0): forceOverwrite: true on crawled, force: 1 on saved crawled
+    insertArticle.run(
+      'art-crawled-force-overwrite',
+      'feed-reextract-2',
+      'https://re2.example/fo',
+      'Crawled Force Overwrite',
+      'crawled',
+      0,
+      now,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'art-crawled-saved-force',
+      'feed-reextract-2',
+      'https://re2.example/saved-force',
+      'Crawled Saved Force',
+      'crawled',
+      1,
+      now - 1,
+      now - 1,
+      now - 1,
+    );
+
+    const insertFailedJob = db.prepare(
+      `INSERT INTO jobs (
+         id, type, status, payload, result, error_message,
+         attempts, max_attempts, completed_at, created_at
+       ) VALUES (?, 'article_crawl', 'failed', ?, '{"retryable":true,"httpStatus":503}', 'Publisher HTTP 503', 3, 3, ?, ?)`,
+    );
+
+    insertFailedJob.run(
+      'job-crawled-force',
+      JSON.stringify({
+        articleId: 'art-crawled-force',
+        feedId: 'feed-reextract-1',
+        force: true,
+      }),
+      now + 1_000,
+      now,
+    );
+    insertFailedJob.run(
+      'job-crawled-force-overwrite-num',
+      JSON.stringify({
+        articleId: 'art-crawled-force-overwrite-num',
+        feedId: 'feed-reextract-1',
+        forceOverwrite: 1,
+      }),
+      now + 1_000,
+      now,
+    );
+    insertFailedJob.run(
+      'job-crawled-non-forced',
+      JSON.stringify({
+        articleId: 'art-crawled-non-forced',
+        feedId: 'feed-reextract-1',
+      }),
+      now + 1_000,
+      now,
+    );
+    insertFailedJob.run(
+      'job-crawled-saved-force-overwrite',
+      JSON.stringify({
+        articleId: 'art-crawled-saved-force-overwrite',
+        feedId: 'feed-reextract-1',
+        forceOverwrite: true,
+      }),
+      now + 1_000,
+      now,
+    );
+    // Malformed payload row must never cause SQLite json_extract errors
+    insertFailedJob.run(
+      'job-malformed-payload',
+      '{not-valid-json',
+      now + 1_000,
+      now,
+    );
+
+    insertFailedJob.run(
+      'job-crawled-force-overwrite',
+      JSON.stringify({
+        articleId: 'art-crawled-force-overwrite',
+        feedId: 'feed-reextract-2',
+        forceOverwrite: true,
+      }),
+      now + 1_000,
+      now,
+    );
+    insertFailedJob.run(
+      'job-crawled-saved-force',
+      JSON.stringify({
+        articleId: 'art-crawled-saved-force',
+        feedId: 'feed-reextract-2',
+        force: 1,
+      }),
+      now + 1_000,
+      now,
+    );
+
+    // Feed health counts failed forced re-extractions (and excludes saved forceOverwrite)
+    expect(getFeedHealth('feed-reextract-1', now + 2_000)).toMatchObject({
+      crawlFailureCount: 3, // feed health also includes non-forced failed job on feed 1
+    });
+    expect(getFeedHealth('feed-reextract-2', now + 2_000)).toMatchObject({
+      crawlFailureCount: 2,
+    });
+    expect(
+      getAllFeedHealth(now + 2_000).find((h) => h.feedId === 'feed-reextract-2')
+        ?.crawlFailureCount,
+    ).toBe(2);
+
+    // Status page counts the 4 retryable forced re-extractions (excludes non-forced crawled & saved forceOverwrite)
+    const statusBefore = (await loadStatus({
+      locals: { sessionId: 'sess-1' },
+    } as never)) as { crawl: { retryableFailedCount: number } };
+    expect(statusBefore.crawl.retryableFailedCount).toBe(4);
+
+    const pubSpy = vi
+      .spyOn(archiveMod, 'fetchPublisherArticle')
+      .mockImplementation(async (url) => ({
+        title: 'Re-extracted Title',
+        content: `<article><p>Freshly re-extracted body for ${url}.</p></article>`,
+        imageUrl: undefined,
+      }));
+
+    try {
+      // Per-feed retry on feed-reextract-1 requeues the 2 forced jobs and skips non-forced & saved forceOverwrite
+      const perFeedRes = await feedRefreshPost({
+        params: { id: 'feed-reextract-1' },
+        locals: { sessionId: 'sess-1' },
+        request: new Request(
+          'http://localhost/api/feeds/feed-reextract-1/refresh',
+          {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ retryCrawls: true }),
+          },
+        ),
+      } as never);
+      expect(perFeedRes.status).toBe(202);
+      expect(await perFeedRes.json()).toMatchObject({
+        queued: true,
+        retriedCrawls: 2,
+      });
+
+      expect(getJob('job-crawled-force')?.payload).toMatchObject({
+        articleId: 'art-crawled-force',
+        feedId: 'feed-reextract-1',
+        force: true,
+      });
+      expect(getJob('job-crawled-force-overwrite-num')?.payload).toMatchObject({
+        articleId: 'art-crawled-force-overwrite-num',
+        feedId: 'feed-reextract-1',
+        forceOverwrite: true,
+      });
+      expect(getJob('job-crawled-non-forced')?.status).toBe('failed');
+      expect(getJob('job-crawled-saved-force-overwrite')?.status).toBe(
+        'failed',
+      );
+
+      // Global retry requeues the remaining 2 forced jobs on feed-reextract-2
+      const globalRes = await crawlRetryPost({
+        locals: { sessionId: 'sess-1' },
+        request: new Request('http://localhost/api/feeds/crawl-retry', {
+          method: 'POST',
+        }),
+      } as never);
+      expect(globalRes.status).toBe(200);
+      expect(await globalRes.json()).toMatchObject({ retried: 2 });
+
+      expect(getJob('job-crawled-force-overwrite')?.payload).toMatchObject({
+        articleId: 'art-crawled-force-overwrite',
+        feedId: 'feed-reextract-2',
+        forceOverwrite: true,
+      });
+      expect(getJob('job-crawled-saved-force')?.payload).toMatchObject({
+        articleId: 'art-crawled-saved-force',
+        feedId: 'feed-reextract-2',
+        force: true,
+        interactive: true,
+      });
+
+      const statusAfter = (await loadStatus({
+        locals: { sessionId: 'sess-1' },
+      } as never)) as { crawl: { retryableFailedCount: number } };
+      expect(statusAfter.crawl.retryableFailedCount).toBe(0);
+
+      await runDueJobs({ now: Date.now() + 60_000, maxJobs: 10 });
+    } finally {
+      pubSpy.mockRestore();
+    }
+
+    // All 4 forced re-extractions updated their bodies; non-forced & saved forceOverwrite stayed untouched
+    for (const [articleId, expectedUrl] of [
+      ['art-crawled-force', 'https://re1.example/force'],
+      [
+        'art-crawled-force-overwrite-num',
+        'https://re1.example/force-overwrite-num',
+      ],
+      ['art-crawled-force-overwrite', 'https://re2.example/fo'],
+      ['art-crawled-saved-force', 'https://re2.example/saved-force'],
+    ] as const) {
+      const row = db
+        .prepare('SELECT content, body_origin FROM articles WHERE id = ?')
+        .get(articleId) as { content: string; body_origin: string };
+      expect(row.body_origin).toBe('crawled');
+      expect(row.content).toContain(
+        `Freshly re-extracted body for ${expectedUrl}.`,
+      );
+    }
+    for (const untouchedId of [
+      'art-crawled-non-forced',
+      'art-crawled-saved-force-overwrite',
+    ]) {
+      const row = db
+        .prepare('SELECT content FROM articles WHERE id = ?')
+        .get(untouchedId) as { content: string };
+      expect(row.content).toBe(
+        '<article><p>Existing crawled body.</p></article>',
+      );
+    }
+  });
+
+  it('normalizes legacy and empty body_origin values for non-forced retries on selectorless and selector-configured feeds', async () => {
+    const { getJob, retryFailedArticleCrawls } =
+      await import('#lib/server/feed/job-queue.ts');
+    const { load: loadStatus } =
+      await import('../../../routes/settings/status/+page.server.ts');
+
+    const db = testDb.db;
+    const now = 1_830_000_000_000;
+
+    db.prepare(
+      `INSERT INTO feeds (
+         id, url, title, enabled, fetch_full_text, css_selector, remove_selector, created_at, updated_at
+       ) VALUES
+         ('feed-legacy-plain', 'https://legacy-plain.example/rss', 'Legacy Plain Feed', 1, 1, NULL, NULL, ?, ?),
+         ('feed-legacy-sel', 'https://legacy-sel.example/rss', 'Legacy Selector Feed', 1, 1, 'article.main', NULL, ?, ?)`,
+    ).run(now, now, now, now);
+
+    const insertArticle = db.prepare(
+      `INSERT INTO articles (
+         id, feed_id, url, title, summary, content, body_origin,
+         read, saved, hidden, fetched_at, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, 'Teaser summary', ?, ?, 0, 0, 0, ?, ?, ?)`,
+    );
+    const insertFailedJob = db.prepare(
+      `INSERT INTO jobs (
+         id, type, status, payload, result, error_message,
+         attempts, max_attempts, completed_at, created_at
+       ) VALUES (?, 'article_crawl', 'failed', ?, '{"retryable":true,"httpStatus":502}', 'Publisher HTTP 502', 3, 3, ?, ?)`,
+    );
+
+    const selectorlessCases: Array<{
+      id: string;
+      origin: string;
+      content: string;
+      shouldRetry: boolean;
+    }> = [
+      {
+        id: 'art-leg-blank',
+        origin: '',
+        content: '<p>Teaser</p>',
+        shouldRetry: true,
+      },
+      {
+        id: 'art-leg-feed-summary',
+        origin: 'feed_summary',
+        content: '<p>Teaser</p>',
+        shouldRetry: true,
+      },
+      {
+        id: 'art-leg-feed-excerpt',
+        origin: 'feed_excerpt',
+        content: '<p>Teaser</p>',
+        shouldRetry: true,
+      },
+      {
+        id: 'art-leg-extracted',
+        origin: 'extracted',
+        content: '<p>Already extracted body</p>',
+        shouldRetry: false,
+      },
+      {
+        id: 'art-leg-feed-empty',
+        origin: 'feed',
+        content: '<p>   </p>',
+        shouldRetry: true,
+      },
+      {
+        id: 'art-leg-feed-full-empty',
+        origin: 'feed_full',
+        content: '',
+        shouldRetry: true,
+      },
+      {
+        id: 'art-leg-full-empty',
+        origin: 'full',
+        content: '',
+        shouldRetry: true,
+      },
+      {
+        id: 'art-leg-feed-nonempty',
+        origin: 'feed',
+        content: '<p>Full inline article body from feed.</p>',
+        shouldRetry: false,
+      },
+      {
+        id: 'art-leg-feed-full-nonempty',
+        origin: 'feed_full',
+        content: '<p>Full inline article body from feed_full.</p>',
+        shouldRetry: false,
+      },
+      {
+        id: 'art-leg-feed-full-media',
+        origin: 'feed_full',
+        content: '<img src="https://legacy-plain.example/hero.jpg">',
+        shouldRetry: false,
+      },
+    ];
+
+    for (const [idx, c] of selectorlessCases.entries()) {
+      insertArticle.run(
+        c.id,
+        'feed-legacy-plain',
+        `https://legacy-plain.example/${c.id}`,
+        c.id,
+        c.content,
+        c.origin,
+        now - idx,
+        now - idx,
+        now - idx,
+      );
+      insertFailedJob.run(
+        `job-${c.id}`,
+        JSON.stringify({ articleId: c.id, feedId: 'feed-legacy-plain' }),
+        now + 1_000,
+        now,
+      );
+    }
+
+    // Selector-configured feed: non-empty 'feed' and 'feed_full' ARE retryable, while legacy 'extracted' stays excluded
+    insertArticle.run(
+      'art-sel-feed-full',
+      'feed-legacy-sel',
+      'https://legacy-sel.example/feed-full',
+      'Sel Feed Full',
+      '<p>Full inline body needing selector cleanup.</p>',
+      'feed_full',
+      now,
+      now,
+      now,
+    );
+    insertFailedJob.run(
+      'job-art-sel-feed-full',
+      JSON.stringify({
+        articleId: 'art-sel-feed-full',
+        feedId: 'feed-legacy-sel',
+      }),
+      now + 1_000,
+      now,
+    );
+    insertArticle.run(
+      'art-sel-extracted',
+      'feed-legacy-sel',
+      'https://legacy-sel.example/extracted',
+      'Sel Extracted',
+      '<p>Already extracted body.</p>',
+      'extracted',
+      now - 1,
+      now - 1,
+      now - 1,
+    );
+    insertFailedJob.run(
+      'job-art-sel-extracted',
+      JSON.stringify({
+        articleId: 'art-sel-extracted',
+        feedId: 'feed-legacy-sel',
+      }),
+      now + 1_000,
+      now,
+    );
+
+    const expectedPlainRetries = selectorlessCases.filter((c) => c.shouldRetry);
+    const statusBefore = (await loadStatus({
+      locals: { sessionId: 'sess-1' },
+    } as never)) as { crawl: { retryableFailedCount: number } };
+    expect(statusBefore.crawl.retryableFailedCount).toBe(
+      expectedPlainRetries.length + 1,
+    );
+
+    // Per-feed retry on selectorless feed
+    expect(
+      retryFailedArticleCrawls({
+        feedId: 'feed-legacy-plain',
+        now: now + 2_000,
+      }),
+    ).toBe(expectedPlainRetries.length);
+
+    for (const c of selectorlessCases) {
+      expect(getJob(`job-${c.id}`)?.status).toBe(
+        c.shouldRetry ? 'queued' : 'failed',
+      );
+    }
+
+    // Global retry picks up only art-sel-feed-full and leaves art-sel-extracted failed
+    expect(retryFailedArticleCrawls({ now: now + 2_000 })).toBe(1);
+    expect(getJob('job-art-sel-feed-full')?.status).toBe('queued');
+    expect(getJob('job-art-sel-extracted')?.status).toBe('failed');
+  });
+
   it('uses existing partial and expression indexes in EXPLAIN QUERY PLAN without table scans on jobs or user_interactions subqueries', async () => {
     const { sqlCrawlJobArticleIdExpr, sqlRetryableFailedCrawlWhereClause } =
       await import('#lib/server/feed/crawl-eligibility.ts');

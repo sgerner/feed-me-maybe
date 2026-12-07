@@ -48,12 +48,12 @@ import { readJsonObject } from '#lib/server/request-body.ts';
 
 const MIN_POLL_INTERVAL_MINS = 1;
 const MAX_POLL_INTERVAL_MINS = 24 * 60;
-export const DORMANT_EMPTY_AGE_MS = 30 * 24 * 60 * 60 * 1000;
-export const DORMANT_INACTIVE_AGE_MS = 90 * 24 * 60 * 60 * 1000;
-export const DISCOVERY_OVERALL_TIMEOUT_MS = 30_000;
+const DORMANT_EMPTY_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+const DORMANT_INACTIVE_AGE_MS = 90 * 24 * 60 * 60 * 1000;
+const DISCOVERY_OVERALL_TIMEOUT_MS = 30_000;
 const DISCOVERY_ATTEMPT_TIMEOUT_MS = 15_000;
 
-export type FeedHealthStatus =
+type FeedHealthStatus =
   | 'healthy'
   | 'dormant'
   | 'queued'
@@ -159,7 +159,7 @@ export function getGlobalPollIntervalMins(): number {
   }
 }
 
-export function getQuietPollBackoffMultiplier(
+function getQuietPollBackoffMultiplier(
   fetchCountSinceChange: number | null | undefined,
 ): 1 | 2 | 4 {
   const quietFetches = Math.max(0, Number(fetchCountSinceChange || 0));
@@ -1214,7 +1214,7 @@ export function dispatchAllFeedsRefresh(options: { force: boolean }): {
   };
 }
 
-export type DiscoveredFeedCandidate = {
+type DiscoveredFeedCandidate = {
   url: string;
   redirectedFromUrl?: string;
   title: string;

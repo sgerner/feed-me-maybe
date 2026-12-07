@@ -19,12 +19,12 @@ volume with the same name may be a different volume on another node.
 
 ### Building the Image
 
-The project uses a three-stage Dockerfile to isolate cached dependency layers and minimize the final image size:
+The project uses a three-stage Dockerfile to isolate cached dependency layers and minimize the final image size. All three stages pin the same literal `node:26.x.y-slim@sha256:<digest>` multi-architecture manifest-list reference (updated together via Dependabot's weekly grouped `docker` PRs after the 7-day cooldown) so CI and CapRover builds stay identical:
 
 ```dockerfile
-Stage 1 (prod-deps): node:26-slim → npm ci --omit=dev --ignore-scripts --no-audit --no-fund + better-sqlite3 prebuild check
-Stage 2 (builder):   node:26-slim → npm ci --ignore-scripts --no-audit --no-fund + npm run build
-Stage 3 (runner):    node:26-slim → copy production node_modules from prod-deps and build output from builder
+Stage 1 (prod-deps): node:26.x.y-slim@sha256:<digest> → npm ci --omit=dev --ignore-scripts --no-audit --no-fund + better-sqlite3 prebuild check
+Stage 2 (builder):   node:26.x.y-slim@sha256:<digest> → npm ci --ignore-scripts --no-audit --no-fund + npm run build
+Stage 3 (runner):    node:26.x.y-slim@sha256:<digest> → copy production node_modules from prod-deps and build output from builder
 ```
 
 None of the stages install a compiler toolchain (`better-sqlite3` loads its bundled Linux prebuild), and the final image runs the app as the unprivileged `node` user. Docker reports the container healthy after the public login page returns successfully.

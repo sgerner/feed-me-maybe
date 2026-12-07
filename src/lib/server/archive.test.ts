@@ -6,12 +6,14 @@ import {
   extractWithCssSelector,
   fetchArchivedArticle,
   fetchPublisherArticle,
+  fetchPublisherArticleDetailed,
   hasRootHtmlBackgroundColor,
   isArchiveSearchPage,
   isArchiveSnapshotPage,
   isCloudflareChallenge,
   isGarbageContent,
   isJinaErrorPayload,
+  previewHtmlWithSelectors,
   previewPublisherArticle,
   validateCssSelector,
 } from './archive';
@@ -3397,5 +3399,266 @@ describe('archive fetching safety and challenge detection', () => {
       expect(preview?.selectorMatches).toBe(1);
       expect(preview?.content).toContain('Real editorial article body');
     }
+  });
+
+  it('extracts valid publisher articles, selector previews, archive snapshots, and Jina payloads mentioning Cloudflare/reCAPTCHA/challenge prose while still rejecting real interstitials and cf-mitigated responses', async () => {
+    const ordinaryPublisherHtml = `<!doctype html>
+      <html>
+        <head>
+          <title>How Edge Caching Works</title>
+          <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+          <script defer src="https://static.cloudflareinsights.com/beacon.min.js"></script>
+          <script src="https://www.google.com/recaptcha/api.js"></script>
+        </head>
+        <body>
+          <article class="post-body">
+            <h1>How Edge Caching Works</h1>
+            <p>Take just a moment to review how an ordinary publisher configures Cloudflare CDN rules, inspects a Ray ID in logs, and runs a routine security check before deploying.</p>
+            <p>Comment forms on the page also load a reCAPTCHA widget and a Turnstile checkbox without turning the entire article into an interstitial.</p>
+          </article>
+          <div class="g-recaptcha" data-sitekey="abc"></div>
+          <div class="cf-turnstile" data-sitekey="xyz"></div>
+        </body>
+      </html>`;
+
+    expect(isCloudflareChallenge(ordinaryPublisherHtml)).toBe(false);
+
+    // Long technical article (>1500 visible chars) quoting real interstitial phrases must not trigger full-page challenge detection
+    const longTechnicalArticleHtml = `<!doctype html>
+      <html>
+        <head><title>Debugging Bot Mitigation</title></head>
+        <body>
+          <article>
+            <h1>Debugging Bot Mitigation</h1>
+            <p>Sometimes automated clients see "Checking your browser" or "Verify you are a human" or "Enable JavaScript and cookies to continue" when testing edge rules.</p>
+            <p>${'Detailed engineering analysis of CDN caching, TLS handshakes, HTTP headers, and observability metrics across distributed edge pops. '.repeat(16)}</p>
+          </article>
+        </body>
+      </html>`;
+    expect(isCloudflareChallenge(longTechnicalArticleHtml)).toBe(false);
+
+    // Real interstitials (structural markers with short text or challenge title, and prose interstitials) still trigger challenge detection
+    const structuralInterstitialHtml = `<!doctype html>
+      <html>
+        <head><title>Just a moment...</title></head>
+        <body>
+          <div id="cf-browser-verification">
+            <form id="challenge-form" action="/?__cf_chl_jschl_tk__=abc"></form>
+            <script src="/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1"></script>
+          </div>
+          <noscript>Please enable JavaScript and cookies to continue.</noscript>
+        </body>
+      </html>`;
+    expect(isCloudflareChallenge(structuralInterstitialHtml)).toBe(true);
+
+    const captchaInterstitialHtml = `<!doctype html>
+      <html>
+        <head><title>Attention Required! | Cloudflare</title></head>
+        <body>
+          <h1>One more step</h1>
+          <p>Please complete the security check to access example.com</p>
+        </body>
+      </html>`;
+    expect(isCloudflareChallenge(captchaInterstitialHtml)).toBe(true);
+
+    // Preview via HTML directly (both CSS selector and Readability fallback)
+    const selectorPreview = previewHtmlWithSelectors(
+      ordinaryPublisherHtml,
+      'https://93.184.216.34/edge-caching',
+      { cssSelector: 'article.post-body' },
+    );
+    expect(selectorPreview).not.toBeNull();
+    expect(selectorPreview?.mode).toBe('selector');
+    expect(selectorPreview?.content).toContain('Cloudflare CDN rules');
+    expect(selectorPreview?.content).toContain('security check');
+
+    const readabilityPreview = previewHtmlWithSelectors(
+      ordinaryPublisherHtml,
+      'https://93.184.216.34/edge-caching',
+    );
+    expect(readabilityPreview).not.toBeNull();
+    expect(readabilityPreview?.mode).toBe('readability');
+    expect(readabilityPreview?.content).toContain('Ray ID in logs');
+
+    // Publisher extraction & preview over fetch succeed on ordinary page
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(ordinaryPublisherHtml, {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          }),
+      ),
+    );
+    const publisherDetailed = await fetchPublisherArticleDetailed(
+      'https://93.184.216.34/edge-caching',
+    );
+    expect(publisherDetailed.failure).toBeUndefined();
+    expect(publisherDetailed.article?.content).toContain(
+      'Cloudflare CDN rules',
+    );
+
+    const fetchedPreview = await previewPublisherArticle(
+      'https://93.184.216.34/edge-caching',
+      { cssSelector: 'article.post-body' },
+    );
+    expect(fetchedPreview).not.toBeNull();
+    expect(fetchedPreview?.content).toContain('reCAPTCHA widget');
+
+    // Explicit cf-mitigated: challenge HTTP header records permanent challenge on both 403 and 200 responses
+    for (const status of [403, 503, 200]) {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(
+          async () =>
+            new Response('<html><body><p>Challenge</p></body></html>', {
+              status,
+              headers: {
+                'content-type': 'text/html; charset=utf-8',
+                'cf-mitigated': 'challenge',
+              },
+            }),
+        ),
+      );
+      const mitigated = await fetchPublisherArticleDetailed(
+        'https://93.184.216.34/mitigated',
+      );
+      expect(mitigated.article).toBeNull();
+      expect(mitigated.failure).toMatchObject({
+        reason: 'challenge',
+        permanent: true,
+        retryable: false,
+      });
+
+      const mitigatedPreview = await previewPublisherArticle(
+        'https://93.184.216.34/mitigated',
+      );
+      expect(mitigatedPreview).toBeNull();
+    }
+
+    // Real interstitial HTML without cf-mitigated header still records permanent challenge
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(structuralInterstitialHtml, {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          }),
+      ),
+    );
+    const interstitialRes = await fetchPublisherArticleDetailed(
+      'https://93.184.216.34/interstitial',
+    );
+    expect(interstitialRes.article).toBeNull();
+    expect(interstitialRes.failure).toMatchObject({
+      reason: 'challenge',
+      permanent: true,
+      retryable: false,
+    });
+
+    // Archive snapshot (#EEEEEE) whose extracted fragment mentions Cloudflare, security check, and "just a moment"
+    const archiveSnapshotHtml = `<!doctype html>
+      <html style="background-color:#EEEEEE">
+        <head><title>Archived Edge Post</title></head>
+        <body>
+          <article>
+            <h1>Archived Edge Post</h1>
+            <p>Take just a moment to read why Cloudflare and reCAPTCHA appeared in our quarterly security check audit with Ray ID tracing enabled.</p>
+            <p>Additional paragraph ensuring Readability extracts the full archived story cleanly without dropping the fragment.</p>
+          </article>
+        </body>
+      </html>`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === 'https://archive.is/https://93.184.216.34/archived-edge') {
+          return new Response(archiveSnapshotHtml, {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          });
+        }
+        return new Response('Not found', {
+          status: 404,
+          headers: { 'content-type': 'text/html' },
+        });
+      }),
+    );
+    const archivedSnapshot = await fetchArchivedArticle(
+      'https://93.184.216.34/archived-edge',
+      'Fallback Title',
+    );
+    expect(archivedSnapshot).not.toBeNull();
+    expect(archivedSnapshot?.content).toContain('quarterly security check');
+
+    // Jina.ai fallback accepts valid markdown mentioning Cloudflare / security check / just a moment
+    const validJinaMarkdown = [
+      'Title: Understanding Edge Security',
+      'URL Source: https://93.184.216.34/jina-edge',
+      'Markdown Content:',
+      'Take just a moment to read how Cloudflare handles edge routing, how engineers trace a Ray ID, and how a routine security check interacts with reCAPTCHA.',
+      '',
+      'More prose describing normal web infrastructure and deployment pipelines.',
+    ].join('\n');
+    expect(isJinaErrorPayload(validJinaMarkdown)).toBe(false);
+    expect(
+      isJinaErrorPayload(
+        'Title: Just a moment...\nURL Source: https://example.com\nMarkdown Content:\nVerify you are a human',
+      ),
+    ).toBe(true);
+    expect(
+      isJinaErrorPayload(
+        'Title: Example\nMarkdown Content:\nChecking your browser before accessing example.com. Enable JavaScript and cookies to continue.',
+      ),
+    ).toBe(true);
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === 'https://r.jina.ai/https://93.184.216.34/jina-edge') {
+          return new Response(validJinaMarkdown, {
+            status: 200,
+            headers: { 'content-type': 'text/plain; charset=utf-8' },
+          });
+        }
+        return new Response('Not found', {
+          status: 404,
+          headers: { 'content-type': 'text/html' },
+        });
+      }),
+    );
+    const jinaArchived = await fetchArchivedArticle(
+      'https://93.184.216.34/jina-edge',
+      'Fallback Title',
+    );
+    expect(jinaArchived).not.toBeNull();
+    expect(jinaArchived?.archiveUrl).toBe(
+      'https://r.jina.ai/https://93.184.216.34/jina-edge',
+    );
+    expect(jinaArchived?.content).toContain('routine security check');
+
+    // Bounded body validation rejects short challenge stubs but accepts valid prose mentioning challenge terms
+    expect(
+      isGarbageContent(
+        '<p>Checking your browser before accessing example.com. Enable JavaScript and cookies to continue.</p>',
+      ),
+    ).toBe(true);
+    expect(
+      isGarbageContent(
+        '<p>Take just a moment to inspect your Cloudflare Ray ID after the security check.</p>',
+      ),
+    ).toBe(false);
+
+    // Linear-time guard on adversarial unclosed <script>/<style> inputs
+    const unclosedScripts = '<script '.repeat(16_000) + '<style '.repeat(8_000);
+    const start = performance.now();
+    expect(isCloudflareChallenge(unclosedScripts)).toBe(false);
+    expect(isGarbageContent(unclosedScripts)).toBe(true);
+    const elapsedMs = performance.now() - start;
+    expect(elapsedMs).toBeLessThan(50);
   });
 });

@@ -640,39 +640,6 @@ export function readStoredStrengthAndMass(
   return { storedStrength, storedMass };
 }
 
-export function getDecayedStrength(
-  strength: number,
-  lastReinforced: number,
-  nowOrOptions?: number | { now?: number; decayMissingFromEpoch?: boolean },
-): number {
-  const now =
-    typeof nowOrOptions === 'number'
-      ? nowOrOptions
-      : (nowOrOptions?.now ?? Date.now());
-  const decayMissingFromEpoch =
-    typeof nowOrOptions === 'object' && nowOrOptions !== null
-      ? Boolean(nowOrOptions.decayMissingFromEpoch)
-      : false;
-  const clampedStrength = Math.max(
-    0,
-    Math.min(1, Number.isFinite(strength) ? strength : 0),
-  );
-  if (
-    !decayMissingFromEpoch &&
-    (!lastReinforced || !Number.isFinite(lastReinforced))
-  ) {
-    return clampedStrength;
-  }
-  return Math.max(
-    0,
-    Math.min(
-      1,
-      clampedStrength *
-        getDecayMultiplier(lastReinforced, now, decayMissingFromEpoch),
-    ),
-  );
-}
-
 type PolarityRepresentative = {
   id: string;
   decayedMass: number;
@@ -1161,70 +1128,6 @@ export function resolveArchivedPreferences(
   return resolved;
 }
 
-function upsertPreference(
-  type: string,
-  label: string,
-  polarity: 'positive' | 'negative',
-  delta: number,
-): PreferenceUpsertResult {
-  const db = getDb();
-  const now = Date.now();
-  const existing = db
-    .prepare(
-      'SELECT id, strength, raw_mass, evidence_count, last_reinforced FROM user_preference_memory WHERE type = ? AND label = ? AND polarity = ? ORDER BY COALESCE(raw_mass, strength) DESC, last_reinforced DESC LIMIT 1',
-    )
-    .get(type, label, polarity) as
-    | {
-        id: string;
-        strength: number;
-        raw_mass: number | null;
-        evidence_count: number;
-        last_reinforced: number;
-      }
-    | undefined;
-
-  if (existing) {
-    const decayMultiplier = getDecayMultiplier(existing.last_reinforced, now);
-    const { storedStrength, storedMass } = readStoredStrengthAndMass(
-      existing.strength,
-      existing.raw_mass,
-    );
-    const decayedStrength = storedStrength * decayMultiplier;
-    const decayedMass = storedMass * decayMultiplier;
-    const nextStrength = Math.max(0, Math.min(1, decayedStrength + delta));
-    const nextMass = Math.max(0, decayedMass + delta);
-    db.prepare(
-      'UPDATE user_preference_memory SET strength = ?, raw_mass = ?, evidence_count = ?, last_reinforced = ? WHERE id = ?',
-    ).run(
-      nextStrength,
-      nextMass,
-      (existing.evidence_count || 0) + 1,
-      now,
-      existing.id,
-    );
-    return { preferenceId: existing.id, delta: nextMass - decayedMass };
-  }
-
-  const rawMass = Math.max(0.02, delta);
-  const strength = Math.min(1, rawMass);
-  const preferenceId = crypto.randomUUID();
-  db.prepare(
-    'INSERT INTO user_preference_memory (id, label, type, polarity, strength, raw_mass, evidence_count, last_reinforced, explanation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-  ).run(
-    preferenceId,
-    label,
-    type,
-    polarity,
-    strength,
-    rawMass,
-    1,
-    now,
-    '',
-    now,
-  );
-  return { preferenceId, delta: rawMass };
-}
-
 function interactionPolarityDeltas(type: InteractionType): {
   positiveDelta: number;
   negativeDelta: number;
@@ -1244,73 +1147,6 @@ function interactionPolarityDeltas(type: InteractionType): {
   const negativeDelta =
     type === 'thumbs_down' ? 0.3 : type === 'hide' ? 0.04 : 0;
   return { positiveDelta, negativeDelta };
-}
-
-export function updatePreferenceMemoryFromInteraction(
-  articleId: string,
-  type: InteractionType,
-  capturedDeltas?: PreferenceMemoryDelta[],
-): string[] {
-  const { positiveDelta, negativeDelta } = interactionPolarityDeltas(type);
-  if (!positiveDelta && !negativeDelta) return [];
-
-  const ctx = getArticleContext(articleId);
-  if (!ctx) return [];
-  const features = extractFeatures(ctx);
-  const isImplicitFeedback = type === 'open' || type === 'read';
-  const changedFeatureKeys: string[] = [];
-
-  for (const feature of features) {
-    if (isImplicitFeedback && feature.type === 'phrase') continue;
-    if (feature.type === 'signal') {
-      if (
-        negativeDelta > 0 &&
-        positiveDelta === 0 &&
-        !isSignalAllowedForPolarity(feature.label, 'negative')
-      ) {
-        continue;
-      }
-      if (
-        positiveDelta > 0 &&
-        negativeDelta === 0 &&
-        !isSignalAllowedForPolarity(feature.label, 'positive')
-      ) {
-        continue;
-      }
-    }
-    changedFeatureKeys.push(`${feature.type}|${feature.label}`);
-    if (negativeDelta) {
-      const update = upsertPreference(
-        feature.type,
-        feature.label,
-        'negative',
-        negativeDelta * feature.weight,
-      );
-      capturedDeltas?.push({
-        preferenceId: update.preferenceId,
-        type: feature.type,
-        label: feature.label,
-        polarity: 'negative',
-        delta: update.delta,
-      });
-    }
-    if (positiveDelta) {
-      const update = upsertPreference(
-        feature.type,
-        feature.label,
-        'positive',
-        positiveDelta * feature.weight,
-      );
-      capturedDeltas?.push({
-        preferenceId: update.preferenceId,
-        type: feature.type,
-        label: feature.label,
-        polarity: 'positive',
-        delta: update.delta,
-      });
-    }
-  }
-  return changedFeatureKeys;
 }
 
 /** Batch preference memory updates across multiple article interactions. */
@@ -1571,85 +1407,6 @@ export function updatePreferenceMemoryFromInteractions(
   }
 
   return { changedFeatureKeys: [...changedFeatureKeys], deltasByItem };
-}
-
-/** Remove the preference contribution captured on one operation's interaction. */
-export function reversePreferenceMemoryDeltas(
-  value: unknown,
-  interactionTimestamp: number,
-): string[] {
-  if (!Array.isArray(value)) return [];
-
-  const reversedFeatureKeys: string[] = [];
-  const db = getDb();
-  const now = Date.now();
-  const decayFactor = getDecayMultiplier(interactionTimestamp, now);
-  const find = db.prepare(
-    `SELECT id, strength, raw_mass, evidence_count, last_reinforced
-     FROM user_preference_memory
-     WHERE id = ? AND type = ? AND label = ? AND polarity = ?`,
-  );
-  const remove = db.prepare('DELETE FROM user_preference_memory WHERE id = ?');
-  const update = db.prepare(
-    `UPDATE user_preference_memory
-     SET strength = ?, raw_mass = ?, evidence_count = ?, last_reinforced = ? WHERE id = ?`,
-  );
-
-  for (const item of value) {
-    if (!item || typeof item !== 'object') continue;
-    const delta = item as Partial<PreferenceMemoryDelta>;
-    if (
-      typeof delta.preferenceId !== 'string' ||
-      typeof delta.type !== 'string' ||
-      typeof delta.label !== 'string' ||
-      (delta.polarity !== 'positive' && delta.polarity !== 'negative') ||
-      typeof delta.delta !== 'number' ||
-      !Number.isFinite(delta.delta) ||
-      delta.delta < 0
-    ) {
-      continue;
-    }
-
-    const existing = find.get(
-      delta.preferenceId,
-      delta.type,
-      delta.label,
-      delta.polarity,
-    ) as
-      | {
-          id: string;
-          strength: number;
-          raw_mass: number | null;
-          evidence_count: number;
-          last_reinforced: number;
-        }
-      | undefined;
-    if (!existing) {
-      delta.reversed = false;
-      continue;
-    }
-
-    delta.reversed = true;
-    reversedFeatureKeys.push(`${delta.type}|${delta.label}`);
-    const remainingEvidence = Math.max(0, existing.evidence_count - 1);
-    const decayMultiplier = getDecayMultiplier(existing.last_reinforced, now);
-    const { storedStrength, storedMass } = readStoredStrengthAndMass(
-      existing.strength,
-      existing.raw_mass,
-    );
-    const currentStrength = storedStrength * decayMultiplier;
-    const currentMass = storedMass * decayMultiplier;
-    const remainingMass = Math.max(0, currentMass - delta.delta * decayFactor);
-    if (remainingEvidence === 0) {
-      remove.run(existing.id);
-    } else {
-      const nextMass =
-        remainingMass > 0 ? remainingMass : Math.min(currentMass, 0.02);
-      const nextStrength = Math.max(0, Math.min(currentStrength, nextMass));
-      update.run(nextStrength, nextMass, remainingEvidence, now, existing.id);
-    }
-  }
-  return [...new Set(reversedFeatureKeys)];
 }
 
 /** Batch-reverse preference contributions across multiple undone interactions. */
@@ -3388,45 +3145,6 @@ export function getActivelyHiddenArticleIds(
     }
   }
   return result;
-}
-
-export function hasActiveHide(
-  articleId: string,
-  db: Database.Database = getDb(),
-): boolean {
-  const safeMeta =
-    "CASE WHEN json_valid(ui.metadata) THEN metadata ELSE '{}' END";
-  const state = db
-    .prepare(
-      `
-      SELECT ui.interaction_type
-      FROM user_interactions ui
-      WHERE ui.article_id = ?
-        AND (
-          (
-            ui.interaction_type IN ('hide', 'unhide', 'restore', 'unreject')
-            AND COALESCE(json_extract(${safeMeta}, '$.undone_at'), 0) = 0
-          )
-          OR (
-            ui.interaction_type = 'boost'
-            AND (
-              COALESCE(json_extract(${safeMeta}, '$.undone_at'), 0) = 0
-              OR EXISTS (
-                SELECT 1 FROM article_state_history ash
-                WHERE ash.article_id = ui.article_id
-                  AND ash.operation_id = json_extract(${safeMeta}, '$.operation_id')
-                  AND ash.undone_at IS NULL
-              )
-            )
-          )
-        )
-      ORDER BY ui.timestamp DESC, ui.rowid DESC
-      LIMIT 1
-    `,
-    )
-    .get(articleId) as { interaction_type: string } | undefined;
-
-  return state?.interaction_type === 'hide';
 }
 
 export function calculateHeuristicScoresForArticles(

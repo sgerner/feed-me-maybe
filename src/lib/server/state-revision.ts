@@ -175,19 +175,7 @@ export function captureStateSnapshot(
   };
 }
 
-export function getServerStateLineageId(
-  db: Database.Database = getDb(),
-): string {
-  return ensureStateLineageId(db);
-}
-
-export function getLatestStateHistoryAnchor(
-  db: Database.Database = getDb(),
-): string | null {
-  return readSnapshotRow(db).historyAnchor;
-}
-
-export function hasStateHistoryAnchor(
+function hasStateHistoryAnchor(
   anchor: string | null | undefined,
   db: Database.Database = getDb(),
 ): boolean {

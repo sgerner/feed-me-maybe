@@ -10,8 +10,7 @@ import { isLoopbackUrl } from '#lib/server/network.ts';
 import {
   isCustomAiProviderId,
   isValidCustomModelId,
-  normalizeComparableBaseUrl,
-  validateCustomBaseUrl,
+  resolveValidatedAiConfigRequest,
 } from '#lib/server/ai/config-validation.ts';
 import { getProvider } from '#lib/server/ai/models-dev.ts';
 import {
@@ -731,165 +730,39 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     return Response.json({ success: true, cleared: true });
   }
 
-  if (typeof providerId !== 'string' || typeof modelId !== 'string')
-    return Response.json(
-      { error: 'providerId and modelId required' },
-      { status: 400 },
-    );
-  const providerIdValue = providerId.trim();
-  const modelIdValue = modelId.trim();
-  if (!providerIdValue || !modelIdValue)
-    return Response.json(
-      { error: 'providerId and modelId required' },
-      { status: 400 },
-    );
-
-  if (
-    (config !== undefined &&
-      (typeof config !== 'object' ||
-        config === null ||
-        Array.isArray(config))) ||
-    (customBaseUrl !== undefined && typeof customBaseUrl !== 'string') ||
-    (confirmCustomBaseUrl !== undefined &&
-      typeof confirmCustomBaseUrl !== 'boolean')
-  ) {
-    return Response.json(
-      { error: 'Invalid AI configuration' },
-      { status: 400 },
-    );
-  }
-
-  const db = getDb();
-  const allConfigRows = db
-    .prepare(
-      `SELECT id, provider_id, model_id, custom_base_url, enabled,
-              api_key_encrypted, api_key_nonce
-       FROM provider_configs
-       ORDER BY enabled DESC, updated_at DESC, id DESC`,
-    )
-    .all() as Array<{
-    id: string;
-    provider_id: string;
-    model_id: string;
-    custom_base_url: string | null;
-    enabled: number;
-    api_key_encrypted: string | null;
-    api_key_nonce: string | null;
-  }>;
-  if (
-    allConfigRows.some((row) =>
-      isProviderCredentialsUnreadable(row.api_key_encrypted, row.api_key_nonce),
-    )
-  ) {
-    return Response.json(
-      { error: UNREADABLE_AI_CREDENTIALS_ERROR },
-      { status: 409 },
-    );
-  }
-  const previousActive = allConfigRows.find((row) => row.enabled === 1);
-  const existingRows = allConfigRows.filter(
-    (row) => row.provider_id === providerIdValue,
+  const validation = await resolveValidatedAiConfigRequest(
+    {
+      providerId,
+      modelId,
+      config,
+      customBaseUrl,
+      confirmCustomBaseUrl,
+    },
+    {
+      unreadableCredentialsPolicy: 'all_rows',
+      requireResolvedBaseUrl: false,
+      allowCatalogUnavailableWithExisting: true,
+      redactUrlError: false,
+    },
   );
-  const existing =
-    existingRows.find((row) =>
-      hasProviderCredentials(row.api_key_encrypted, row.api_key_nonce),
-    ) ?? existingRows[0];
-
-  const isCustomProvider = isCustomAiProviderId(providerIdValue);
-  let provider;
-  let catalogUnavailable = false;
-  if (!isCustomProvider) {
-    try {
-      provider = await getProvider(providerIdValue);
-    } catch {
-      provider = undefined;
-      catalogUnavailable = true;
-    }
-  }
-
-  const rawCustomBaseUrl =
-    typeof customBaseUrl === 'string' ? customBaseUrl.trim() : '';
-  const isCrossProviderSwitch = Boolean(
-    previousActive && previousActive.provider_id !== providerIdValue,
-  );
-  const matchesOtherProviderUrl =
-    rawCustomBaseUrl.length > 0 &&
-    allConfigRows.some(
-      (row) =>
-        row.provider_id !== providerIdValue &&
-        normalizeComparableBaseUrl(row.custom_base_url) ===
-          normalizeComparableBaseUrl(rawCustomBaseUrl),
-    );
-  const matchesExistingTargetProviderUrl =
-    rawCustomBaseUrl.length > 0 &&
-    Boolean(existing?.custom_base_url) &&
-    normalizeComparableBaseUrl(existing?.custom_base_url) ===
-      normalizeComparableBaseUrl(rawCustomBaseUrl);
-  const isCatalogModel = Boolean(
-    provider?.models.some((model) => model.id === modelIdValue),
-  );
-  const stripUnconfirmedCrossProviderUrl = isCustomProvider
-    ? confirmCustomBaseUrl === false
-    : rawCustomBaseUrl.length > 0 &&
-      confirmCustomBaseUrl !== true &&
-      !matchesExistingTargetProviderUrl &&
-      (confirmCustomBaseUrl === false ||
-        matchesOtherProviderUrl ||
-        (isCrossProviderSwitch && isCatalogModel));
-  const effectiveCustomBaseUrl = stripUnconfirmedCrossProviderUrl
-    ? ''
-    : rawCustomBaseUrl;
-
-  let validatedBaseUrl: string | null =
-    customBaseUrl === undefined || stripUnconfirmedCrossProviderUrl
-      ? (existing?.custom_base_url ?? null)
-      : null;
-  if (effectiveCustomBaseUrl) {
-    const urlCheck = await validateCustomBaseUrl(effectiveCustomBaseUrl);
-    if (!urlCheck.ok) {
-      return Response.json({ error: urlCheck.error }, { status: 400 });
-    }
-    validatedBaseUrl = urlCheck.url;
-  }
-
-  if (isCustomProvider && !validatedBaseUrl) {
+  if (!validation.ok) {
     return Response.json(
-      { error: 'Enter a custom base URL for the custom provider.' },
-      { status: 400 },
+      { error: validation.error },
+      { status: validation.status },
     );
   }
 
-  const isCustomModel = Boolean(validatedBaseUrl);
-  const canUseProvider = Boolean(
-    isCustomProvider ||
-    provider ||
-    isCustomModel ||
-    (catalogUnavailable && existing),
-  );
-  if (!canUseProvider) {
-    return Response.json(
-      { error: 'Select a supported text chat model and provider.' },
-      { status: 400 },
-    );
-  }
-  const isModelValid = Boolean(
-    provider?.models.some((model) => model.id === modelIdValue) ||
-    isValidCustomModelId(modelIdValue),
-  );
-  if (!isModelValid) {
-    return Response.json(
-      { error: 'Enter a valid model ID for the selected provider.' },
-      { status: 400 },
-    );
-  }
-
-  const safeConfig = Object.fromEntries(
-    Object.entries((config || {}) as Record<string, unknown>)
-      .filter(
-        ([, value]) => typeof value === 'string' && value.trim().length > 0,
-      )
-      .map(([key, value]) => [key, String(value).trim()]),
-  );
+  const {
+    db,
+    providerId: providerIdValue,
+    modelId: modelIdValue,
+    safeConfig,
+    previousActive,
+    existing,
+    existingCredentials,
+    provider,
+    validatedBaseUrl,
+  } = validation;
 
   const lastConfiguredModelRow = db
     .prepare(
@@ -905,10 +778,6 @@ export const POST: RequestHandler = async ({ request, locals }) => {
   const modelChanged =
     previousModelKey !== null && previousModelKey !== nextModelKey;
 
-  const existingCredentials = decryptProviderCredentials(
-    existing?.api_key_encrypted,
-    existing?.api_key_nonce,
-  );
   const credentialsToStore = mergeProviderCredentials(
     existingCredentials,
     safeConfig,

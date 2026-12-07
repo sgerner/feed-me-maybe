@@ -1,10 +1,10 @@
 import { getDb } from '#lib/server/db/index.ts';
 
-export const RANKING_PROVIDERS = ['jev', 'subq'] as const;
+const RANKING_PROVIDERS = ['jev', 'subq'] as const;
 export type RankingProvider = (typeof RANKING_PROVIDERS)[number];
 
-export const RANKING_PROVIDER_SETTING = 'ranking_provider';
-export const RANKING_PROVIDER_REVISION_SETTING = 'ranking_provider_revision';
+const RANKING_PROVIDER_SETTING = 'ranking_provider';
+const RANKING_PROVIDER_REVISION_SETTING = 'ranking_provider_revision';
 
 export function isRankingProvider(value: unknown): value is RankingProvider {
   return RANKING_PROVIDERS.includes(value as RankingProvider);

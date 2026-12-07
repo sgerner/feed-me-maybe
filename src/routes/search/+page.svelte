@@ -964,8 +964,15 @@
 
   async function runSearch(
     updateUrl = true,
-    options: { allowIncompleteStrip?: boolean; preserveError?: boolean } = {},
+    options: {
+      allowIncompleteStrip?: boolean;
+      preserveError?: boolean;
+      trigger?: HTMLElement | null;
+    } = {},
   ): Promise<boolean> {
+    const focusGuard = options.trigger
+      ? createFocusGuard(options.trigger)
+      : null;
     const sequence = ++searchSequence;
     searchController?.abort();
     loadMoreController?.abort();
@@ -981,6 +988,14 @@
     }
     searchUnauthorized = false;
     statusAnnouncement = 'Searching your library.';
+    if (focusGuard?.hadFocus) {
+      focusGuard.focusInterim(
+        () =>
+          searchSubmitButtonEl ??
+          searchInputEl ??
+          findElementById('search-query'),
+      );
+    }
 
     const searchQuery = buildSearchQuery(Boolean(options.allowIncompleteStrip));
     const requestedSort = resolveEffectiveSearchSort(
@@ -1085,6 +1100,14 @@
       if (sequence === searchSequence) {
         searchController = null;
         loading = false;
+        if (focusGuard) {
+          await tick();
+          focusGuard.restore([
+            () => (articles[0] ? findArticleCardAnchor(articles[0].id) : null),
+            () => retrySearchButtonEl ?? findElementById('search-retry-button'),
+            () => searchInputEl ?? findElementById('search-query'),
+          ]);
+        }
       }
     }
   }
@@ -1700,12 +1723,12 @@
     void runSearch(true, { allowIncompleteStrip: true });
   }
 
-  function applyFilter(value: SearchStateFilter) {
+  function applyFilter(value: SearchStateFilter, trigger?: HTMLElement | null) {
     query = setQueryStateFilter(query, value);
     cursorIndex = query.length;
     showFilters = true;
     resetSearchScrollAndSnapshot();
-    void runSearch(true, { allowIncompleteStrip: true });
+    void runSearch(true, { allowIncompleteStrip: true, trigger });
   }
 
   function applyScope(nextScope: SearchScope) {
@@ -3342,9 +3365,9 @@
         <button
           type="button"
           class="btn preset-filled-primary-500 h-8 px-3 text-xs"
-          onclick={() => {
+          onclick={(event) => {
             resetSearchScrollAndSnapshot();
-            void runSearch(false);
+            void runSearch(false, { trigger: event.currentTarget });
           }}
         >
           Refresh results
@@ -3396,9 +3419,9 @@
             ? 'Try fewer words, a different source, or a wider date range.'
             : 'Search by title, source, or full text to find a story.'}
       emptyCtaAction={isActiveUnreadOnlySearch
-        ? () => {
+        ? (event) => {
             query = activeSearchQuery;
-            applyFilter('all');
+            applyFilter('all', event?.currentTarget ?? null);
           }
         : null}
       emptyCtaHref={isActiveUnreadOnlySearch ? null : '/'}
