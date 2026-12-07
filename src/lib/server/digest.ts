@@ -3912,11 +3912,10 @@ function loadOfflineHistoryCandidates(
  */
 export function getCachedOfflineDigests(
   limit: number = DEFAULT_OFFLINE_LIMITS.digests,
-  options?: { now?: number },
+  _options?: { now?: number },
 ): OfflineDigest[] {
   const maxDigests = Math.max(0, Math.floor(limit));
   if (maxDigests === 0) return [];
-  const now = options?.now ?? Date.now();
   const db = getDb();
   const rows = db
     .prepare(
