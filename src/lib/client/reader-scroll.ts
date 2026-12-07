@@ -12,6 +12,7 @@ export const SAVED_READ_COMPLETION_RATIO = 0.95;
 export const READING_CHECKPOINT_DEBOUNCE_MS = 1_000;
 export const RESUME_CHECKPOINT_MIN_RATIO = 0.05;
 export const RESUME_CHECKPOINT_MIN_DELTA = 0.05;
+export const DETOUR_SCROLL_THRESHOLD_PX = 4;
 
 export type SavedReadingProgress = {
   ratio: number;
@@ -83,7 +84,29 @@ export type ReaderReturnSpot = {
   proseOffsetTop: number | null;
   targetId: string;
   triggerEl: HTMLElement | null;
+  landingScrollTop?: number | null;
+  openedOutline?: boolean;
+  resumedProgress?: boolean;
 };
+
+export function hasDetourMovedManually(
+  spot:
+    | Pick<ReaderReturnSpot, 'landingScrollTop' | 'resumedProgress'>
+    | null
+    | undefined,
+  scrollTop: number,
+  thresholdPx: number = DETOUR_SCROLL_THRESHOLD_PX,
+): boolean {
+  if (!spot) return true;
+  if (spot.resumedProgress) return true;
+  if (
+    typeof spot.landingScrollTop !== 'number' ||
+    !Number.isFinite(spot.landingScrollTop)
+  ) {
+    return false;
+  }
+  return Math.abs(scrollTop - spot.landingScrollTop) > thresholdPx;
+}
 
 function hasOwnEntry<T extends object>(obj: T, key: string): boolean {
   return Object.prototype.hasOwnProperty.call(obj, key);
@@ -489,6 +512,12 @@ export function computeSpeechComfortBottomLimit(
     ?.getBoundingClientRect();
   if (statusRect && statusRect.height > 0 && statusRect.top > mainRect.top) {
     limit = Math.min(limit, statusRect.top - 16);
+  }
+  const pillRect = doc
+    .querySelector<HTMLElement>('[data-reader-return-pill]')
+    ?.getBoundingClientRect();
+  if (pillRect && pillRect.height > 0 && pillRect.top > mainRect.top) {
+    limit = Math.min(limit, pillRect.top - 16);
   }
   return limit;
 }

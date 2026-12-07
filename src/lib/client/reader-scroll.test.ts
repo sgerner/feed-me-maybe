@@ -10,10 +10,12 @@ import {
   computeSpeechComfortBottomLimit,
   createReadingProgressCache,
   createScrollFrameCoalescer,
+  DETOUR_SCROLL_THRESHOLD_PX,
   filterReaderOutlineHeadings,
   findReaderFragmentTarget,
   getReaderScrollBehavior,
   hasReachedSavedReadThreshold,
+  hasDetourMovedManually,
   MAX_READING_PROGRESS_ENTRIES,
   openClosedDetailsAncestors,
   READING_PROGRESS_DEBOUNCE_MS,
@@ -797,12 +799,13 @@ describe('outline heading filtering, cached heading sync, and collapsed outline 
       block: 'center',
     });
 
-    // computeSpeechComfortBottomLimit: clears .reader-action-bar and visible .mobile-status-strip
+    // computeSpeechComfortBottomLimit: clears .reader-action-bar, visible .mobile-status-strip, and visible [data-reader-return-pill]
     const mainRect = { top: 0, bottom: 800 };
     expect(computeSpeechComfortBottomLimit(mainRect, null)).toBe(684);
 
     const barRect: DOMRect | null = makeRect(660, 772);
     let stripRect: DOMRect | null = makeRect(0, 0); // height 0 on desktop (display: none)
+    let pillRect: DOMRect | null = makeRect(0, 0); // hidden/zero-height pill ignored
     const mockDoc = {
       querySelector: (selector: string) => {
         if (selector === '.reader-action-bar' && barRect) {
@@ -811,6 +814,9 @@ describe('outline heading filtering, cached heading sync, and collapsed outline 
         if (selector === '.mobile-status-strip' && stripRect) {
           return { getBoundingClientRect: () => stripRect! } as HTMLElement;
         }
+        if (selector === '[data-reader-return-pill]' && pillRect) {
+          return { getBoundingClientRect: () => pillRect! } as HTMLElement;
+        }
         return null;
       },
     };
@@ -818,6 +824,68 @@ describe('outline heading filtering, cached heading sync, and collapsed outline 
 
     stripRect = makeRect(628, 656); // visible 28px mobile status strip stacked above action bar
     expect(computeSpeechComfortBottomLimit(mainRect, mockDoc)).toBe(612);
+
+    pillRect = makeRect(580, 620); // visible 40px return pill stacked above status strip / TTS bar
+    expect(computeSpeechComfortBottomLimit(mainRect, mockDoc)).toBe(564);
+  });
+
+  it('detects manual detour movement past landingScrollTop threshold and latches resumedProgress', () => {
+    expect(hasDetourMovedManually(null, 0)).toBe(true);
+    expect(hasDetourMovedManually(undefined, 250)).toBe(true);
+    expect(hasDetourMovedManually({ landingScrollTop: null }, 250)).toBe(false);
+    expect(hasDetourMovedManually({}, 250)).toBe(false);
+
+    const spot = { landingScrollTop: 1800, resumedProgress: false };
+    expect(hasDetourMovedManually(spot, 1800)).toBe(false);
+    expect(
+      hasDetourMovedManually(spot, 1800 + DETOUR_SCROLL_THRESHOLD_PX),
+    ).toBe(false);
+    expect(
+      hasDetourMovedManually(spot, 1800 - DETOUR_SCROLL_THRESHOLD_PX),
+    ).toBe(false);
+    expect(
+      hasDetourMovedManually(spot, 1800 + DETOUR_SCROLL_THRESHOLD_PX + 1),
+    ).toBe(true);
+    expect(
+      hasDetourMovedManually(spot, 1800 - DETOUR_SCROLL_THRESHOLD_PX - 1),
+    ).toBe(true);
+
+    expect(
+      hasDetourMovedManually(
+        { landingScrollTop: 1800, resumedProgress: true },
+        1800,
+      ),
+    ).toBe(true);
+  });
+
+  it('aligns .reader-return-pill and .app-toasts-reader with --fmm-reader-toast-bottom on tablet/desktop and clears return pill during mobile TTS', () => {
+    const css = readFileSync(resolve(process.cwd(), 'src/app.css'), 'utf8');
+
+    expect(css).toMatch(
+      /\.reader-return-pill\s*\{[\s\S]*?bottom:\s*calc\(var\(--fmm-reader-toast-bottom\)\s*-\s*0\.125rem\);/,
+    );
+    expect(css).toMatch(
+      /body:has\(\[data-reader-return-pill\]\)\s+\.app-toasts-reader\s*\{\s*bottom:\s*calc\(var\(--fmm-reader-toast-bottom\)\s*\+\s*3rem\);/,
+    );
+
+    // No hardcoded 768px overrides pinning .reader-return-pill to 72px or .app-toasts-reader to 1.25rem
+    expect(css).not.toContain('calc(var(--fmm-reader-bar-height) + 1.75rem)');
+    expect(css).not.toMatch(
+      /\.app-toasts-reader\s*\{\s*bottom:\s*1\.25rem;\s*\}/,
+    );
+
+    // Sidebar horizontal alignment preserved on >=768px
+    expect(css).toMatch(
+      /body:has\(#app-sidebar\)\s+\.reader-return-pill\s*\{[\s\S]*?left:\s*calc\(50%\s*\+\s*\(var\(--fmm-sidebar-width\)\s*\/\s*2\)\);/,
+    );
+
+    // Mobile speech toast rules add 3rem clearance when [data-reader-return-pill] is mounted
+    expect(css).toMatch(
+      /body:not\(:has\(\[data-reader-more\]\[open\]\)\):has\(\.reader-action-bar-tts\):has\(\s*\[data-reader-return-pill\]\s*\)\s*\.app-toasts\s*\{\s*bottom:\s*calc\(\s*var\(--fmm-reader-bar-height\)\s*\*\s*2\s*\+\s*1rem\s*\+\s*3rem\s*\+\s*env\(safe-area-inset-bottom\)\s*\);/,
+    );
+    expect(css).toMatch(
+      /body:not\(:has\(\[data-reader-more\]\[open\]\)\):has\(\.reader-action-bar-tts\):has\(\s*\.mobile-status-strip\s*\):has\(\[data-reader-return-pill\]\)\s*\.app-toasts\s*\{\s*bottom:\s*calc\(\s*var\(--fmm-reader-bar-height\)\s*\*\s*2\s*\+\s*var\(--fmm-mobile-status-height\)\s*\+\s*1rem\s*\+\s*3rem\s*\+\s*env\(safe-area-inset-bottom\)\s*\);/,
+    );
   });
 
   it('evaluates saved 95% auto-read threshold and Resume reading checkpoint banner eligibility', () => {
