@@ -3521,4 +3521,250 @@ describe('article enrichment', () => {
       prepareSpy.mockRestore();
     }
   });
+
+  it('settles failed ready refreshes in place across truncation, refusal, HTTP 400, and exhausted HTTP 503 while holding transient retries', async () => {
+    const { AiRefusalError, AiTruncationError } = await import('./client');
+    const { ProviderHttpError } = await import('./provider-error');
+    const { getConfiguredAiClient, getConfiguredAiModelScope } =
+      await import('./runtime');
+    const {
+      sqlArticleAiWaveHeld,
+      sqlArticlePendingAiEnrichment,
+      sqlHasPermanentTruncationFailure,
+    } = await import('#lib/server/feed/enrichment-sql.ts');
+    const {
+      enqueueAiBackfill,
+      enqueueAiProcess,
+      getJob,
+      isArticleReadyForRanking,
+      runDueJobs,
+    } = await import('#lib/server/feed/job-queue.ts');
+    const { reconcileResumedFeeds } =
+      await import('#lib/server/feed/resume.ts');
+    const db = testDb.db;
+    const now = Date.now();
+
+    vi.mocked(getConfiguredAiModelScope).mockReturnValue({
+      providerId: 'openai',
+      modelId: 'gpt-4o-mini',
+      customBaseUrl: 'https://gateway.example/v1',
+    });
+
+    insertTestFeed(db, {
+      id: 'feed-ready-settle',
+      url: 'https://example.com/ready-settle.xml',
+      now,
+    });
+
+    const cases = [
+      'art-ready-trunc',
+      'art-ready-refusal',
+      'art-ready-400',
+      'art-ready-503',
+    ] as const;
+
+    for (const id of cases) {
+      insertTestArticle(db, {
+        id,
+        feedId: 'feed-ready-settle',
+        url: `https://example.com/${id}`,
+        title: `Story ${id}`,
+        summary: 'Teaser summary',
+        content: '<p>Upgraded full-text article body after crawl.</p>',
+        now,
+      });
+      db.prepare(
+        `INSERT INTO article_ai_metadata
+         (id, article_id, summary, topics, entities, content_type,
+          ai_relevance_score, novelty_score, quality_score, likely_user_interest,
+          signals, explanation, provider_id, model_id, custom_base_url,
+          analysis_status, analysis_error, processed_at, created_at)
+         VALUES (?, ?, ?, ?, ?, 'deep_dive', 0.91, 0.77, 0.88, 'high', ?, ?,
+                 'openai', 'gpt-4o-mini', 'https://gateway.example/v1',
+                 'ready', '', NULL, ?)`,
+      ).run(
+        `meta-${id}`,
+        id,
+        `Preserved summary for ${id}`,
+        JSON.stringify(['rust', 'sqlite']),
+        JSON.stringify(['SQLite']),
+        JSON.stringify(['primary-source']),
+        `Preserved explanation for ${id}`,
+        now - 10_000,
+      );
+    }
+
+    vi.mocked(getConfiguredAiClient).mockImplementation(
+      async () =>
+        ({
+          analyzeArticleWithMeta: async (input: { title: string }) => {
+            if (input.title.includes('art-ready-trunc')) {
+              throw new AiTruncationError(
+                `Output limit reached with Bearer sk-proj-secret1234567890abcdef ${'z'.repeat(560)}`,
+              );
+            }
+            if (input.title.includes('art-ready-refusal')) {
+              throw new AiRefusalError(
+                'Model refused safety check at https://api.example/v1?api_key=secret_refusal_token_987654321',
+              );
+            }
+            if (input.title.includes('art-ready-400')) {
+              throw new ProviderHttpError(
+                'HTTP 400 invalid request x-api-key: secret_400_key_abcdef123456',
+                400,
+              );
+            }
+            throw new ProviderHttpError(
+              'HTTP 503 upstream overloaded sk-live-503secret9876543210abcdef',
+              503,
+            );
+          },
+        }) as never,
+    );
+
+    const readPredicates = (id: string) =>
+      db
+        .prepare(
+          `SELECT ${sqlArticlePendingAiEnrichment('a')} AS pending_ai,
+                  ${sqlArticleAiWaveHeld('a')} AS wave_held,
+                  ${sqlHasPermanentTruncationFailure('a', 'am')} AS perm_trunc
+           FROM articles a
+           LEFT JOIN article_ai_metadata am ON am.article_id = a.id
+           WHERE a.id = ?`,
+        )
+        .get(id) as {
+        pending_ai: number;
+        wave_held: number;
+        perm_trunc: number;
+      };
+
+    const job503 = enqueueAiProcess('art-ready-503', {
+      feedId: 'feed-ready-settle',
+      now,
+    })!;
+    await runDueJobs({ now: now + 100, maxJobs: 1, jobId: job503.id });
+
+    // Transient HTTP 503 retry stays queued and keeps holding sqlArticleAiWaveHeld
+    expect(getJob(job503.id)?.status).toBe('queued');
+    expect(readPredicates('art-ready-503')).toMatchObject({
+      pending_ai: 1,
+      wave_held: 1,
+    });
+    expect(isArticleReadyForRanking('art-ready-503', { waveAware: true })).toBe(
+      false,
+    );
+
+    // Enqueue remaining 3 permanent failures and exhaust HTTP 503 retries
+    const jobTrunc = enqueueAiProcess('art-ready-trunc', {
+      feedId: 'feed-ready-settle',
+      now: now + 200,
+    })!;
+    const jobRefusal = enqueueAiProcess('art-ready-refusal', {
+      feedId: 'feed-ready-settle',
+      now: now + 200,
+    })!;
+    const job400 = enqueueAiProcess('art-ready-400', {
+      feedId: 'feed-ready-settle',
+      now: now + 200,
+    })!;
+
+    let tick = now + 120_000;
+    for (let step = 0; step < 6; step += 1) {
+      db.prepare(
+        "DELETE FROM app_settings WHERE key = 'provider_cooldown_ai_process'",
+      ).run();
+      await runDueJobs({ now: tick, maxJobs: 10 });
+      tick += 120_000;
+    }
+
+    for (const [id, jobId] of [
+      ['art-ready-trunc', jobTrunc.id],
+      ['art-ready-refusal', jobRefusal.id],
+      ['art-ready-400', job400.id],
+      ['art-ready-503', job503.id],
+    ] as const) {
+      expect(getJob(jobId)?.status).toBe('failed');
+      expect(readPredicates(id)).toMatchObject({
+        pending_ai: 0,
+        wave_held: 0,
+      });
+      expect(isArticleReadyForRanking(id, { waveAware: true })).toBe(true);
+      expect(isArticleReadyForRanking(id)).toBe(true);
+
+      const meta = db
+        .prepare(
+          `SELECT summary, topics, entities, signals, ai_relevance_score,
+                  novelty_score, quality_score, explanation, provider_id,
+                  model_id, custom_base_url, analysis_status, analysis_error,
+                  processed_at
+           FROM article_ai_metadata
+           WHERE article_id = ?`,
+        )
+        .get(id) as Record<string, unknown>;
+
+      expect(meta).toMatchObject({
+        summary: `Preserved summary for ${id}`,
+        topics: JSON.stringify(['rust', 'sqlite']),
+        entities: JSON.stringify(['SQLite']),
+        signals: JSON.stringify(['primary-source']),
+        ai_relevance_score: 0.91,
+        novelty_score: 0.77,
+        quality_score: 0.88,
+        explanation: `Preserved explanation for ${id}`,
+        provider_id: 'openai',
+        model_id: 'gpt-4o-mini',
+        custom_base_url: 'https://gateway.example/v1',
+        analysis_status: 'ready',
+        processed_at: null,
+      });
+      const errText = String(meta.analysis_error || '');
+      expect(errText.length).toBeGreaterThan(0);
+      expect(errText.length).toBeLessThanOrEqual(500);
+      expect(errText).not.toMatch(
+        /sk-proj-secret|secret_refusal_token|secret_400_key|sk-live-503secret/,
+      );
+    }
+
+    // Permanent truncation on 'ready' row blocks automatic backfill and resume loops even if failed job row is pruned
+    expect(readPredicates('art-ready-trunc').perm_trunc).toBe(1);
+    db.prepare('DELETE FROM jobs WHERE id = ?').run(jobTrunc.id);
+    expect(readPredicates('art-ready-trunc').perm_trunc).toBe(1);
+    expect(
+      enqueueAiBackfill({
+        now: tick + 600_000,
+        includeFailed: true,
+        respectFailureCooldown: false,
+      }),
+    ).toBe(3);
+    const backfilledIds = db
+      .prepare(
+        `SELECT json_extract(payload, '$.articleId')
+         FROM jobs
+         WHERE type = 'ai_process' AND status = 'queued'
+         ORDER BY 1`,
+      )
+      .pluck()
+      .all();
+    expect(backfilledIds).toEqual([
+      'art-ready-400',
+      'art-ready-503',
+      'art-ready-refusal',
+    ]);
+
+    db.prepare("DELETE FROM jobs WHERE type = 'ai_process'").run();
+    reconcileResumedFeeds(['feed-ready-settle'], {
+      now: tick + 700_000,
+      enqueueFetch: false,
+      db,
+    });
+    const resumedAiIds = db
+      .prepare(
+        `SELECT json_extract(payload, '$.articleId')
+         FROM jobs
+         WHERE type = 'ai_process' AND status = 'queued'`,
+      )
+      .pluck()
+      .all();
+    expect(resumedAiIds).not.toContain('art-ready-trunc');
+  });
 });

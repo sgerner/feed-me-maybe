@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { getDb } from '#lib/server/db/index.ts';
+import { getAiConfigRevision } from './config-revision';
 import {
   hasArticleAnalysisText,
   normalizeArticlePromptInput,
@@ -10,6 +11,7 @@ import {
   type PromptEquivalenceInput,
   type RankingEquivalenceInput,
 } from './prompts';
+import * as aiRuntime from './runtime';
 
 export const AI_PROMPT_SNAPSHOTS_SETTING = 'ai_prompt_snapshots';
 export const AI_PROMPT_SNAPSHOT_DELTA_PREFIX = 'ai_prompt_snapshots:delta:';
@@ -74,6 +76,34 @@ export function serializePromptSnapshotModelScope(
   const customBaseUrl = (scope?.customBaseUrl ?? '').trim().replace(/\/+$/, '');
   if (!providerId && !modelId && !customBaseUrl) return '';
   return `${providerId}\n${modelId}\n${customBaseUrl}`;
+}
+
+function resolveConfiguredModelScope(
+  db: Database.Database,
+): PromptSnapshotModelScope | undefined {
+  if (
+    'getConfiguredAiModelScope' in aiRuntime &&
+    typeof aiRuntime.getConfiguredAiModelScope === 'function'
+  ) {
+    return aiRuntime.getConfiguredAiModelScope(db);
+  }
+  const row = db
+    .prepare(
+      'SELECT provider_id, model_id, custom_base_url FROM provider_configs WHERE enabled = 1 LIMIT 1',
+    )
+    .get() as
+    | {
+        provider_id: string;
+        model_id: string;
+        custom_base_url: string | null;
+      }
+    | undefined;
+  if (!row) return undefined;
+  return {
+    providerId: row.provider_id,
+    modelId: row.model_id,
+    customBaseUrl: row.custom_base_url,
+  };
 }
 
 export function hashNormalizedPromptInput(
@@ -444,7 +474,11 @@ export function recordPromptSnapshot(
 ): void {
   const state = getStoreState(db);
   const { entries, verifiedSnapshots } = state;
-  const scopeKey = serializePromptSnapshotModelScope(options.modelScope);
+  const effectiveModelScope =
+    options.modelScope === undefined
+      ? resolveConfiguredModelScope(db)
+      : options.modelScope;
+  const scopeKey = serializePromptSnapshotModelScope(effectiveModelScope);
   const nextSnapshot: PersistedPromptSnapshot = {
     m: options.metadataId,
     c: options.createdAt,
@@ -607,7 +641,14 @@ export function hasMatchingPersistedPromptSnapshot(
     metadataId: row.metadataId,
     createdAt: row.metadataCreatedAt,
   });
-  if (!snapshot) return false;
+  if (
+    !isSnapshotCompatibleWithScopeAndRevision(snapshot, {
+      revision: getAiConfigRevision(db),
+      modelScope: resolveConfiguredModelScope(db),
+    })
+  ) {
+    return false;
+  }
   return (
     snapshot.p ===
     hashPromptEquivalenceInput({

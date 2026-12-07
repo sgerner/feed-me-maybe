@@ -679,6 +679,33 @@ function markJobCompleted(
   return updateResult.changes === 1;
 }
 
+function clampRankingRefreshQueueNotBefore(
+  db: DbConnection,
+  articleId: string,
+  settledAt: number,
+): void {
+  db.prepare(
+    `UPDATE ranking_refresh_queue
+     SET not_before = CASE
+       WHEN EXISTS (
+         SELECT 1 FROM articles a
+         WHERE a.id = ? AND a.ranking_refreshed_at IS NULL
+       ) THEN MIN(not_before, ?)
+       ELSE MIN(
+         not_before,
+         MAX(
+           ?,
+           COALESCE(
+             (SELECT ranking_refreshed_at FROM articles a WHERE a.id = ?),
+             0
+           ) + 10000
+         )
+       )
+     END
+     WHERE article_id = ?`,
+  ).run(articleId, settledAt, settledAt, articleId, articleId);
+}
+
 function settleProcessingJobOutcome(
   db: DbConnection,
   options: {
@@ -859,6 +886,9 @@ function settleProcessingJobOutcome(
           ? ((payload as Record<string, unknown>).articleId as string)
           : '';
       if (aiArticleId) {
+        const safeAnalysisError =
+          redactSecrets(message).replace(/\s+/g, ' ').trim().slice(0, 500) ||
+          'AI enrichment failed';
         db.prepare(
           `UPDATE article_ai_metadata
            SET analysis_status = 'failed',
@@ -866,7 +896,16 @@ function settleProcessingJobOutcome(
                processed_at = ?
            WHERE article_id = ?
              AND analysis_status = 'pending'`,
-        ).run(message, now, aiArticleId);
+        ).run(safeAnalysisError, now, aiArticleId);
+        db.prepare(
+          `UPDATE article_ai_metadata
+           SET analysis_error = ?
+           WHERE article_id = ?
+             AND analysis_status = 'ready'
+             AND processed_at IS NULL
+             AND COALESCE(analysis_error, '') = ''`,
+        ).run(safeAnalysisError, aiArticleId);
+        clampRankingRefreshQueueNotBefore(db, aiArticleId, now);
       }
     }
 
@@ -8294,6 +8333,11 @@ export function enqueueAiBackfill(
                     am.analysis_status, am.processed_at,
                     CASE WHEN (
                       am.analysis_status = 'failed'
+                      OR (
+                        am.analysis_status = 'ready'
+                        AND am.processed_at IS NULL
+                        AND COALESCE(am.analysis_error, '') != ''
+                      )
                       OR EXISTS (
                         SELECT 1 FROM jobs j_prev_fail
                         WHERE j_prev_fail.type = ?
@@ -8367,6 +8411,20 @@ export function enqueueAiBackfill(
                    am.analysis_status = 'pending'
                    OR (
                      am.analysis_status = 'ready'
+                     AND COALESCE(am.analysis_error, '') = ''
+                     AND NOT EXISTS (
+                       SELECT 1 FROM jobs ai_ready_fail
+                       WHERE ai_ready_fail.rowid = (
+                         SELECT ai_rf.rowid FROM jobs ai_rf
+                         WHERE ai_rf.type = 'ai_process'
+                           AND ai_rf.status IN ('completed', 'failed')
+                           AND CASE WHEN json_valid(ai_rf.payload) = 1
+                                    THEN json_extract(ai_rf.payload, '$.articleId') END = +a.id
+                         ORDER BY COALESCE(ai_rf.completed_at, ai_rf.created_at) DESC, ai_rf.rowid DESC
+                         LIMIT 1
+                       )
+                         AND ai_ready_fail.status = 'failed'
+                     )
                      AND (
                        am.processed_at IS NULL
                        OR EXISTS (
@@ -10607,26 +10665,7 @@ async function executeJob(
       ? await processArticle(articleId, { interactive: true })
       : await processArticle(articleId);
     const settledAt = getJobNow();
-    db.prepare(
-      `UPDATE ranking_refresh_queue
-       SET not_before = CASE
-         WHEN EXISTS (
-           SELECT 1 FROM articles a
-           WHERE a.id = ? AND a.ranking_refreshed_at IS NULL
-         ) THEN MIN(not_before, ?)
-         ELSE MIN(
-           not_before,
-           MAX(
-             ?,
-             COALESCE(
-               (SELECT ranking_refreshed_at FROM articles a WHERE a.id = ?),
-               0
-             ) + 10000
-           )
-         )
-       END
-       WHERE article_id = ?`,
-    ).run(articleId, settledAt, settledAt, articleId, articleId);
+    clampRankingRefreshQueueNotBefore(db, articleId, settledAt);
     const metaRow = db
       .prepare(
         'SELECT analysis_status FROM article_ai_metadata WHERE article_id = ?',

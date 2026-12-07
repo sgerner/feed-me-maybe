@@ -304,6 +304,43 @@ export function sqlArticleCrawlUnsettled(
   )`;
 }
 
+function sqlArticleHasTerminalAiFailure(
+  articleAlias = 'a',
+  activeArticleIdExpr = `+${articleAlias}.id`,
+): string {
+  return `(
+    NOT EXISTS (
+      SELECT 1 FROM jobs ai_retry_active
+      WHERE ai_retry_active.type = 'ai_process'
+        AND ai_retry_active.status IN ('queued', 'processing')
+        AND CASE WHEN json_valid(ai_retry_active.payload) = 1
+                 THEN json_extract(ai_retry_active.payload, '$.articleId') END = ${activeArticleIdExpr}
+    )
+    AND (
+      EXISTS (
+        SELECT 1 FROM jobs ai_latest_settled
+        WHERE ai_latest_settled.rowid = (
+          SELECT ai_s.rowid FROM jobs ai_s
+          WHERE ai_s.type = 'ai_process'
+            AND ai_s.status IN ('completed', 'failed')
+            AND CASE WHEN json_valid(ai_s.payload) = 1
+                     THEN json_extract(ai_s.payload, '$.articleId') END = ${activeArticleIdExpr}
+          ORDER BY COALESCE(ai_s.completed_at, ai_s.created_at) DESC, ai_s.rowid DESC
+          LIMIT 1
+        )
+          AND ai_latest_settled.status = 'failed'
+      )
+      OR EXISTS (
+        SELECT 1 FROM article_ai_metadata am_failed_ready
+        WHERE am_failed_ready.article_id = ${articleAlias}.id
+          AND am_failed_ready.analysis_status = 'ready'
+          AND am_failed_ready.processed_at IS NULL
+          AND COALESCE(am_failed_ready.analysis_error, '') != ''
+      )
+    )
+  )`;
+}
+
 export function sqlArticlePendingAiEnrichment(articleAlias = 'a'): string {
   return `(
     (COALESCE(${articleAlias}.read, 0) = 0 OR COALESCE(${articleAlias}.saved, 0) = 1)
@@ -315,6 +352,7 @@ export function sqlArticlePendingAiEnrichment(articleAlias = 'a'): string {
           OR am_done.analysis_status IN ('failed', 'skipped')
         )
     )
+    AND NOT ${sqlArticleHasTerminalAiFailure(articleAlias)}
     AND (
       length(strip_html(COALESCE(${articleAlias}.summary, ''))) > 0
       OR length(strip_html(COALESCE(${articleAlias}.content, ''))) > 0
@@ -394,6 +432,7 @@ export function sqlArticleAiWaveHeld(
             OR am_done.analysis_status IN ('failed', 'skipped')
           )
       )
+      AND NOT ${sqlArticleHasTerminalAiFailure(articleAlias, activeArticleIdExpr)}
       AND (
         EXISTS (
           SELECT 1 FROM article_ai_metadata am_pending
@@ -441,7 +480,13 @@ export function sqlHasPermanentTruncationFailure(
 ): string {
   return `(
     (
-      ${metaAlias}.analysis_status = 'failed'
+      (
+        ${metaAlias}.analysis_status = 'failed'
+        OR (
+          ${metaAlias}.analysis_status = 'ready'
+          AND ${metaAlias}.processed_at IS NULL
+        )
+      )
       AND (
         lower(COALESCE(${metaAlias}.analysis_error, '')) LIKE '%truncat%'
         OR lower(COALESCE(${metaAlias}.analysis_error, '')) LIKE '%output limit%'

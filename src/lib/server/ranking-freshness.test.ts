@@ -1898,4 +1898,197 @@ describe('ranking freshness after explicit feedback', () => {
       ),
     ).toHaveLength(0);
   });
+
+  it('clamps ranking_refresh_queue.not_before on terminal ai_process failure and scores upgraded ready articles via flushRankingRefreshQueue, getFeedbackTargets, and enqueueJevBackfill', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const { enqueueAiProcess, enqueueJevBackfill, runDueJobs } =
+      await import('./feed/job-queue');
+    const { recordInteraction } = await import('./interactions');
+    const { flushRankingRefreshQueue } = await import('./ranking-freshness');
+    const { wakePoller } = await import('#lib/server/poller.ts');
+    vi.mocked(wakePoller).mockImplementation(() => {});
+    const dns = (await import('node:dns/promises')).default;
+    vi.mocked(dns.lookup).mockResolvedValue([
+      { address: '8.8.8.8', family: 4 },
+    ] as never);
+    const db = getDb();
+    const now = Date.now();
+    const prevSecret = process.env.APP_SECRET;
+    process.env.APP_SECRET = 'test-app-secret-which-is-at-least-32-characters';
+
+    try {
+      const creds = encrypt(JSON.stringify({ apiKey: 'test-ai-key' }));
+      db.prepare(
+        `INSERT INTO provider_configs
+         (id, provider_id, model_id, api_key_encrypted, api_key_nonce, custom_base_url, enabled, created_at, updated_at)
+         VALUES ('rf-ready-fail-cfg', 'custom', 'gpt-4o-mini', ?, ?, 'https://custom-llm.example/v1', 1, ?, ?)`,
+      ).run(creds.encrypted, creds.nonce, now, now);
+      db.prepare(
+        `INSERT INTO app_settings (key, value, updated_at)
+         VALUES ('ai_enabled', 'true', ?)
+         ON CONFLICT(key) DO UPDATE SET value = 'true', updated_at = excluded.updated_at`,
+      ).run(now);
+
+      const seedUpgradedReady = (id: string) => {
+        db.prepare(
+          `INSERT INTO articles
+           (id, feed_id, url, title, summary, content, body_origin, jev_score, ranking_refreshed_at, heuristic_score, combined_score, fetched_at, created_at, updated_at)
+           VALUES (?, 'fresh-feed', ?, ?, 'Short teaser', '<p>Upgraded full crawled body text.</p>', 'crawled', NULL, NULL, 55, 55, ?, ?, ?)`,
+        ).run(
+          id,
+          `https://example.com/${id}`,
+          `Upgraded ${id}`,
+          now - 5_000,
+          now - 5_000,
+          now - 1_000,
+        );
+        db.prepare(
+          `INSERT INTO article_ai_metadata
+           (id, article_id, summary, topics, analysis_status, analysis_error, processed_at, created_at)
+           VALUES (?, ?, ?, '["systems"]', 'ready', '', NULL, ?)`,
+        ).run(`meta-${id}`, id, `Preserved AI summary for ${id}`, now - 5_000);
+        db.prepare(
+          `INSERT INTO jobs (id, type, status, payload, result, completed_at, created_at)
+           VALUES (?, 'article_crawl', 'completed', ?, ?, ?, ?)`,
+        ).run(
+          `crawl-${id}`,
+          JSON.stringify({ articleId: id, feedId: 'fresh-feed' }),
+          JSON.stringify({
+            upgraded: true,
+            status: 'upgraded',
+            source: 'auto',
+          }),
+          now - 1_000,
+          now - 1_000,
+        );
+      };
+
+      await article('seed-feedback-anchor');
+      seedUpgradedReady('art-upgrade-flush');
+      seedUpgradedReady('art-upgrade-feedback');
+      seedUpgradedReady('art-upgrade-backfill');
+
+      // Queue art-upgrade-flush in ranking_refresh_queue with a far-future not_before
+      const futureNotBefore = now + 90_000;
+      db.prepare(
+        `INSERT INTO ranking_refresh_queue
+         (article_id, requested_revision, heuristic_revision, not_before, created_at)
+         VALUES ('art-upgrade-flush', 1, 1, ?, ?)`,
+      ).run(futureNotBefore, now);
+
+      const jevPrompts: string[] = [];
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+        const url = String(input);
+        if (url.includes('/chat/completions')) {
+          return new Response(
+            JSON.stringify({
+              error: {
+                message: 'HTTP 422 permanent schema validation failure',
+              },
+            }),
+            { status: 422 },
+          );
+        }
+        const bodyText = typeof init?.body === 'string' ? init.body : '';
+        jevPrompts.push(bodyText);
+        return new Response(
+          JSON.stringify({ answers: { would_open: { noul: 0.87 } } }),
+          { status: 200 },
+        );
+      });
+
+      const failAt = now + 2_000;
+      const aiFlushJob = enqueueAiProcess('art-upgrade-flush', {
+        feedId: 'fresh-feed',
+        now,
+      })!;
+      const aiFeedbackJob = enqueueAiProcess('art-upgrade-feedback', {
+        feedId: 'fresh-feed',
+        now,
+      })!;
+      const aiBackfillJob = enqueueAiProcess('art-upgrade-backfill', {
+        feedId: 'fresh-feed',
+        now,
+      })!;
+
+      await runDueJobs({ now: failAt, maxJobs: 10, types: ['ai_process'] });
+      for (const id of [aiFlushJob.id, aiFeedbackJob.id, aiBackfillJob.id]) {
+        expect(
+          db.prepare('SELECT status FROM jobs WHERE id = ?').pluck().get(id),
+        ).toBe('failed');
+      }
+
+      // 1) Terminal ai_process failure clamped ranking_refresh_queue.not_before from futureNotBefore to failAt
+      const clampedNotBefore = db
+        .prepare(
+          "SELECT not_before FROM ranking_refresh_queue WHERE article_id = 'art-upgrade-flush'",
+        )
+        .pluck()
+        .get() as number;
+      expect(clampedNotBefore).toBe(failAt);
+
+      await flushRankingRefreshQueue(failAt);
+      expect(
+        db
+          .prepare(
+            "SELECT status FROM jobs WHERE type = 'jev_process' AND json_extract(payload, '$.articleId') = 'art-upgrade-flush'",
+          )
+          .pluck()
+          .get(),
+      ).toBe('queued');
+
+      // 2) getFeedbackTargets (via recordInteraction) picks up art-upgrade-feedback now that AI refresh settled as failed
+      db.prepare(
+        "DELETE FROM jobs WHERE type = 'jev_process' AND json_extract(payload, '$.articleId') IN ('art-upgrade-feedback', 'art-upgrade-backfill')",
+      ).run();
+      db.prepare(
+        'UPDATE articles SET jev_score = 0.5, ranking_refreshed_at = ? WHERE id = ?',
+      ).run(now - 20_000, 'art-upgrade-feedback');
+      recordInteraction('seed-feedback-anchor', 'thumbs_up');
+      expect(
+        db
+          .prepare(
+            "SELECT 1 FROM ranking_refresh_queue WHERE article_id = 'art-upgrade-feedback'",
+          )
+          .pluck()
+          .get(),
+      ).toBe(1);
+      await flushRankingRefreshQueue(Date.now() + 15_000);
+
+      // 3) enqueueJevBackfill queues unscored art-upgrade-backfill once sqlArticleAiWaveHeld released
+      db.prepare(
+        "DELETE FROM ranking_refresh_queue WHERE article_id = 'art-upgrade-backfill'",
+      ).run();
+      db.prepare(
+        "DELETE FROM jobs WHERE type = 'jev_process' AND json_extract(payload, '$.articleId') = 'art-upgrade-backfill'",
+      ).run();
+      expect(enqueueJevBackfill({ now: failAt + 1_000, limit: 10 })).toBe(1);
+
+      await runDueJobs({ now: Date.now() + 20_000, maxJobs: 10 });
+
+      const scoredRows = db
+        .prepare(
+          `SELECT id, jev_score
+           FROM articles
+           WHERE id IN ('art-upgrade-flush', 'art-upgrade-feedback', 'art-upgrade-backfill')
+           ORDER BY id`,
+        )
+        .all();
+      expect(scoredRows).toEqual([
+        { id: 'art-upgrade-backfill', jev_score: 0.87 },
+        { id: 'art-upgrade-feedback', jev_score: 0.87 },
+        { id: 'art-upgrade-flush', jev_score: 0.87 },
+      ]);
+      expect(jevPrompts.join('\n')).toContain(
+        'Preserved AI summary for art-upgrade-flush',
+      );
+      expect(jevPrompts.join('\n')).toContain(
+        'Upgraded full crawled body text.',
+      );
+    } finally {
+      if (prevSecret === undefined) delete process.env.APP_SECRET;
+      else process.env.APP_SECRET = prevSecret;
+    }
+  });
 });

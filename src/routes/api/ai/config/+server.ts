@@ -39,8 +39,16 @@ import {
   markTrackedReadyRowsWithChangedPromptsStale,
 } from '#lib/server/ai/prompt-snapshots.ts';
 import { hasArticleAnalysisText } from '#lib/server/ai/prompts.ts';
+import { redactSecrets } from '#lib/server/ai/redact.ts';
 import { hasExplicitHide } from '#lib/server/preferences.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
+
+function sanitizeAnalysisError(raw: string | null | undefined): string {
+  return redactSecrets(String(raw ?? ''))
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 500);
+}
 
 export const POST: RequestHandler = async ({ request, locals }) => {
   if (!locals.sessionId)
@@ -707,6 +715,12 @@ export const POST: RequestHandler = async ({ request, locals }) => {
          WHERE analysis_status IN ('failed', 'skipped')`,
       ).run();
       db.prepare(
+        `UPDATE article_ai_metadata
+         SET analysis_error = ''
+         WHERE analysis_status = 'ready'
+           AND COALESCE(analysis_error, '') != ''`,
+      ).run();
+      db.prepare(
         "DELETE FROM jobs WHERE type = 'ai_process' AND status = 'failed'",
       ).run();
     } else if (
@@ -727,6 +741,32 @@ export const POST: RequestHandler = async ({ request, locals }) => {
                OR lower(COALESCE(analysis_error, '')) LIKE '%token limit%'
              )
            )
+           AND NOT EXISTS (
+             SELECT 1 FROM jobs ai_trunc
+             WHERE ai_trunc.type = 'ai_process'
+               AND ai_trunc.status = 'failed'
+               AND CASE WHEN json_valid(ai_trunc.payload) = 1
+                        THEN json_extract(ai_trunc.payload, '$.articleId') END = +article_ai_metadata.article_id
+               AND (
+                 COALESCE(
+                   CASE WHEN json_valid(ai_trunc.result) = 1
+                        THEN json_extract(ai_trunc.result, '$.truncation') END,
+                   0
+                 ) = 1
+                 OR lower(COALESCE(ai_trunc.error_message, '')) LIKE '%truncat%'
+                 OR lower(COALESCE(ai_trunc.error_message, '')) LIKE '%output limit%'
+                 OR lower(COALESCE(ai_trunc.error_message, '')) LIKE '%token limit%'
+               )
+           )`,
+      ).run();
+      db.prepare(
+        `UPDATE article_ai_metadata
+         SET analysis_error = ''
+         WHERE analysis_status = 'ready'
+           AND COALESCE(analysis_error, '') != ''
+           AND lower(COALESCE(analysis_error, '')) NOT LIKE '%truncat%'
+           AND lower(COALESCE(analysis_error, '')) NOT LIKE '%output limit%'
+           AND lower(COALESCE(analysis_error, '')) NOT LIKE '%token limit%'
            AND NOT EXISTS (
              SELECT 1 FROM jobs ai_trunc
              WHERE ai_trunc.type = 'ai_process'
@@ -939,6 +979,53 @@ export const GET: RequestHandler = async ({ locals }) => {
     )
     .get() as { count: number } | undefined;
   analysisCounts.pending += Number(unindexedQueuedAiRow?.count) || 0;
+  const failedReadyRow = db
+    .prepare(
+      `SELECT COUNT(*) AS count
+       FROM article_ai_metadata am
+       JOIN articles a ON a.id = am.article_id
+       WHERE am.analysis_status = 'ready'
+         AND NOT EXISTS (
+           SELECT 1 FROM jobs active_ai
+           WHERE active_ai.type = 'ai_process'
+             AND active_ai.status IN ('queued', 'processing')
+             AND CASE WHEN json_valid(active_ai.payload) = 1
+                      THEN json_extract(active_ai.payload, '$.articleId') END = +a.id
+         )
+         AND (
+           (am.processed_at IS NULL AND COALESCE(am.analysis_error, '') != '')
+           OR (
+             (
+               am.processed_at IS NULL
+               OR EXISTS (
+                 SELECT 1 FROM jobs c
+                 WHERE c.type = 'article_crawl'
+                   AND c.status = 'completed'
+                   AND CASE WHEN json_valid(c.payload) = 1
+                            THEN json_extract(c.payload, '$.articleId') END = +a.id
+                   AND CASE WHEN json_valid(c.result) = 1
+                            THEN json_extract(c.result, '$.upgraded') END = 1
+                   AND COALESCE(c.completed_at, c.created_at) > am.processed_at
+               )
+             )
+             AND EXISTS (
+               SELECT 1 FROM jobs jf
+               WHERE jf.rowid = (
+                 SELECT js.rowid FROM jobs js
+                 WHERE js.type = 'ai_process'
+                   AND js.status IN ('completed', 'failed')
+                   AND CASE WHEN json_valid(js.payload) = 1
+                            THEN json_extract(js.payload, '$.articleId') END = +a.id
+                 ORDER BY COALESCE(js.completed_at, js.created_at) DESC, js.rowid DESC
+                 LIMIT 1
+               )
+                 AND jf.status = 'failed'
+             )
+           )
+         )`,
+    )
+    .get() as { count: number } | undefined;
+  analysisCounts.failed += Number(failedReadyRow?.count) || 0;
   const oldestQueuedRow = db
     .prepare(
       `SELECT MIN(created_at) AS oldest
@@ -950,14 +1037,89 @@ export const GET: RequestHandler = async ({ locals }) => {
   const cooldownUntil = getProviderCooldown(AI_PROCESS_JOB_TYPE, db, now);
   const recentFailures = db
     .prepare(
-      `SELECT am.article_id, a.title, f.title AS feed_title,
-              am.analysis_status, am.analysis_error, am.processed_at
+      `SELECT am.article_id,
+              a.title,
+              f.title AS feed_title,
+              CASE
+                WHEN am.analysis_status = 'ready' THEN 'failed'
+                ELSE am.analysis_status
+              END AS analysis_status,
+              COALESCE(
+                NULLIF(am.analysis_error, ''),
+                (
+                  SELECT jf.error_message
+                  FROM jobs jf
+                  WHERE jf.type = 'ai_process'
+                    AND jf.status = 'failed'
+                    AND CASE WHEN json_valid(jf.payload) = 1
+                             THEN json_extract(jf.payload, '$.articleId') END = +a.id
+                  ORDER BY COALESCE(jf.completed_at, jf.created_at) DESC, jf.rowid DESC
+                  LIMIT 1
+                ),
+                ''
+              ) AS analysis_error,
+              COALESCE(
+                am.processed_at,
+                (
+                  SELECT jf.completed_at
+                  FROM jobs jf
+                  WHERE jf.type = 'ai_process'
+                    AND jf.status = 'failed'
+                    AND CASE WHEN json_valid(jf.payload) = 1
+                             THEN json_extract(jf.payload, '$.articleId') END = +a.id
+                  ORDER BY COALESCE(jf.completed_at, jf.created_at) DESC, jf.rowid DESC
+                  LIMIT 1
+                )
+              ) AS processed_at
        FROM article_ai_metadata am
        JOIN articles a ON a.id = am.article_id
        JOIN feeds f ON f.id = a.feed_id
-       WHERE am.analysis_status IN ('failed', 'skipped')
+       WHERE (
+         am.analysis_status IN ('failed', 'skipped')
          AND COALESCE(am.analysis_error, '') != ''
-       ORDER BY COALESCE(am.processed_at, am.created_at) DESC
+       )
+       OR (
+         am.analysis_status = 'ready'
+         AND NOT EXISTS (
+           SELECT 1 FROM jobs active_ai
+           WHERE active_ai.type = 'ai_process'
+             AND active_ai.status IN ('queued', 'processing')
+             AND CASE WHEN json_valid(active_ai.payload) = 1
+                      THEN json_extract(active_ai.payload, '$.articleId') END = +a.id
+         )
+         AND (
+           (am.processed_at IS NULL AND COALESCE(am.analysis_error, '') != '')
+           OR (
+             (
+               am.processed_at IS NULL
+               OR EXISTS (
+                 SELECT 1 FROM jobs c
+                 WHERE c.type = 'article_crawl'
+                   AND c.status = 'completed'
+                   AND CASE WHEN json_valid(c.payload) = 1
+                            THEN json_extract(c.payload, '$.articleId') END = +a.id
+                   AND CASE WHEN json_valid(c.result) = 1
+                            THEN json_extract(c.result, '$.upgraded') END = 1
+                   AND COALESCE(c.completed_at, c.created_at) > am.processed_at
+               )
+             )
+             AND EXISTS (
+               SELECT 1 FROM jobs jf
+               WHERE jf.rowid = (
+                 SELECT js.rowid FROM jobs js
+                 WHERE js.type = 'ai_process'
+                   AND js.status IN ('completed', 'failed')
+                   AND CASE WHEN json_valid(js.payload) = 1
+                            THEN json_extract(js.payload, '$.articleId') END = +a.id
+                 ORDER BY COALESCE(js.completed_at, js.created_at) DESC, js.rowid DESC
+                 LIMIT 1
+               )
+                 AND jf.status = 'failed'
+             )
+           )
+         )
+       )
+       ORDER BY COALESCE(processed_at, am.created_at) DESC
        LIMIT 12`,
     )
     .all() as Array<{
@@ -989,11 +1151,16 @@ export const GET: RequestHandler = async ({ locals }) => {
         ? oldestQueuedRow.oldest
         : null,
     aiCooldownUntil: cooldownUntil > now ? cooldownUntil : null,
-    recentFailures: recentFailures.map((item) => ({
-      ...item,
-      title: String(item.title || 'Untitled article').slice(0, 180),
-      feed_title: String(item.feed_title || 'Unknown feed').slice(0, 100),
-      analysis_error: String(item.analysis_error || '').slice(0, 500),
-    })),
+    recentFailures: recentFailures.map((item) => {
+      const sanitized = sanitizeAnalysisError(item.analysis_error);
+      return {
+        ...item,
+        title: String(item.title || 'Untitled article').slice(0, 180),
+        feed_title: String(item.feed_title || 'Unknown feed').slice(0, 100),
+        analysis_error:
+          sanitized ||
+          (item.analysis_status === 'failed' ? 'AI enrichment failed' : ''),
+      };
+    }),
   });
 };

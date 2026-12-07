@@ -2802,4 +2802,293 @@ describe('AI configuration API', () => {
     ]);
     expect(JSON.stringify(getPublic)).not.toContain('sk-custom-secret-1234');
   });
+
+  it('reports failed ready refreshes in analysisCounts.failed and recentFailures with redacted <=500-char errors and clears diagnostics after retry succeeds', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { resetInMemoryPromptSnapshots } =
+      await import('#lib/server/ai/prompt-snapshots.ts');
+    const { enqueueAiProcess, runDueJobs } =
+      await import('#lib/server/feed/job-queue.ts');
+    resetInMemoryPromptSnapshots();
+    const db = getDb();
+    const now = Date.now();
+
+    await post({
+      providerId: 'test-provider',
+      modelId: 'test-model',
+      config: { TEST_API_KEY: 'secret-key' },
+    });
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+       VALUES ('diag-feed', 'https://diag.example/rss', 'Diagnostics Dispatch', 1, ?, ?)`,
+    ).run(now, now);
+    db.prepare(
+      `INSERT INTO articles
+       (id, feed_id, url, title, summary, content, body_origin, fetched_at, created_at, updated_at)
+       VALUES ('art-ready-diag', 'diag-feed', 'https://diag.example/post', 'Upgraded Ready Article', 'Teaser', '<p>Upgraded full crawled body.</p>', 'crawled', ?, ?, ?)`,
+    ).run(now - 10_000, now - 10_000, now - 1_000);
+    db.prepare(
+      `INSERT INTO article_ai_metadata
+       (id, article_id, summary, topics, analysis_status, analysis_error, processed_at, created_at)
+       VALUES ('meta-ready-diag', 'art-ready-diag', 'Prior good summary', '["ai"]', 'ready', '', NULL, ?)`,
+    ).run(now - 10_000);
+
+    let shouldFail = true;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        if (shouldFail) {
+          return new Response(
+            `HTTP 400 Invalid parameter with Bearer sk-live-supersecret1234567890abcdef ${'w'.repeat(550)}`,
+            { status: 400 },
+          );
+        }
+        return Response.json({
+          model: 'test-model',
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: {
+                content: JSON.stringify({
+                  summary: 'Refreshed full-text summary',
+                  topics: ['ai', 'diagnostics'],
+                  relevanceScore: 0.9,
+                  qualityScore: 0.85,
+                  noveltyScore: 0.7,
+                }),
+              },
+            },
+          ],
+        });
+      }),
+    );
+
+    enqueueAiProcess('art-ready-diag', { feedId: 'diag-feed', now });
+    await runDueJobs({ now: now + 500, maxJobs: 2 });
+
+    const diagBefore = await (
+      await GET({ locals: { sessionId: 'test-session' } } as Parameters<
+        typeof GET
+      >[0])
+    ).json();
+    expect(diagBefore.analysisCounts.ready).toBe(1);
+    expect(diagBefore.analysisCounts.failed).toBe(1);
+    expect(diagBefore.aiJobCounts.failed).toBe(1);
+    expect(diagBefore.recentFailures).toHaveLength(1);
+    expect(diagBefore.recentFailures[0]).toMatchObject({
+      article_id: 'art-ready-diag',
+      title: 'Upgraded Ready Article',
+      feed_title: 'Diagnostics Dispatch',
+      analysis_status: 'failed',
+      processed_at: now + 500,
+    });
+    expect(
+      diagBefore.recentFailures[0].analysis_error.length,
+    ).toBeLessThanOrEqual(500);
+    expect(diagBefore.recentFailures[0].analysis_error).not.toContain(
+      'sk-live-supersecret',
+    );
+
+    // Retry succeeds and clears failed counts and recentFailures
+    shouldFail = false;
+
+    const retryRes = await post({ retryFailed: true });
+    expect(await retryRes.json()).toMatchObject({ success: true, queued: 1 });
+    await runDueJobs({ now: now + 2_000, maxJobs: 2 });
+
+    const diagAfter = await (
+      await GET({ locals: { sessionId: 'test-session' } } as Parameters<
+        typeof GET
+      >[0])
+    ).json();
+    expect(diagAfter.analysisCounts.failed).toBe(0);
+    expect(diagAfter.aiJobCounts.failed).toBe(0);
+    expect(diagAfter.recentFailures).toEqual([]);
+  });
+
+  it('queues crawled ready rows (unread and saved, scoped and revision-bumped) across POST /api/ai/config, retryFailed, enqueueAiForEligibleArticles, and enqueueAiBackfill after switching AI models', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { normalizeArticlePromptInput, normalizeArticleRankingInput } =
+      await import('#lib/server/ai/prompts.ts');
+    const { recordPromptSnapshot, resetInMemoryPromptSnapshots } =
+      await import('#lib/server/ai/prompt-snapshots.ts');
+    const { enqueueAiBackfill, enqueueAiForEligibleArticles } =
+      await import('#lib/server/feed/job-queue.ts');
+    resetInMemoryPromptSnapshots();
+    const db = getDb();
+    const now = Date.now();
+
+    await post({
+      providerId: 'test-provider',
+      modelId: 'test-model',
+      config: { TEST_API_KEY: 'secret-key-v1' },
+    });
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+       VALUES ('switch-feed', 'https://switch.example/rss', 'Switch Feed', 1, ?, ?)`,
+    ).run(now, now);
+
+    const prefix1700 = 'Compiler register allocation invariant check. '.repeat(
+      40,
+    );
+    const upgradedBody = `<p>${prefix1700} Extended crawled appendix after character 1700.</p>`;
+
+    const seedCrawledReady = (
+      id: string,
+      opts: {
+        saved: number;
+        read: number;
+        scoped: boolean;
+        truncated?: boolean;
+      },
+    ) => {
+      db.prepare(
+        `INSERT INTO articles
+         (id, feed_id, url, title, summary, content, body_origin, read, saved, hidden, fetched_at, created_at, updated_at)
+         VALUES (?, 'switch-feed', ?, ?, 'Short summary', ?, 'crawled', ?, ?, 0, ?, ?, ?)`,
+      ).run(
+        id,
+        `https://switch.example/${id}`,
+        `Title ${id}`,
+        upgradedBody,
+        opts.read,
+        opts.saved,
+        now - 20_000,
+        now - 20_000,
+        now - 2_000,
+      );
+      const processedAt = opts.truncated ? null : now - 15_000;
+      const errText = opts.truncated
+        ? 'Output limit reached during generation'
+        : '';
+      db.prepare(
+        `INSERT INTO article_ai_metadata
+         (id, article_id, summary, provider_id, model_id, analysis_status, analysis_error, processed_at, created_at)
+         VALUES (?, ?, 'Model v1 summary', 'test-provider', 'test-model', 'ready', ?, ?, ?)`,
+      ).run(`meta-${id}`, id, errText, processedAt, now - 15_000);
+
+      recordPromptSnapshot(
+        db,
+        id,
+        {
+          metadataId: `meta-${id}`,
+          createdAt: now - 15_000,
+          revision: 1,
+          modelScope: opts.scoped
+            ? { providerId: 'test-provider', modelId: 'test-model' }
+            : null,
+          promptInput: normalizeArticlePromptInput({
+            title: `Title ${id}`,
+            summary: 'Short summary',
+            content: `<p>${prefix1700}</p>`,
+          }),
+          rankingInput: normalizeArticleRankingInput({
+            title: `Title ${id}`,
+            summary: 'Short summary',
+            aiSummary: 'Model v1 summary',
+            content: `<p>${prefix1700}</p>`,
+          }),
+        },
+        now - 15_000,
+      );
+
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, result, completed_at, created_at)
+         VALUES (?, 'article_crawl', 'completed', ?, ?, ?, ?)`,
+      ).run(
+        `crawl-${id}`,
+        JSON.stringify({ articleId: id, feedId: 'switch-feed' }),
+        JSON.stringify({ upgraded: true, status: 'upgraded', source: 'auto' }),
+        now - 2_000,
+        now - 2_000,
+      );
+    };
+
+    seedCrawledReady('art-unread-scoped', { saved: 0, read: 0, scoped: true });
+    seedCrawledReady('art-saved-scoped', { saved: 1, read: 1, scoped: true });
+    seedCrawledReady('art-unread-unscoped', {
+      saved: 0,
+      read: 0,
+      scoped: false,
+    });
+    seedCrawledReady('art-ready-truncated', {
+      saved: 0,
+      read: 0,
+      scoped: true,
+      truncated: true,
+    });
+
+    // Same-model credential rotation preserves permanent truncation tombstone on art-ready-truncated
+    await post({
+      providerId: 'test-provider',
+      modelId: 'test-model',
+      config: { TEST_API_KEY: 'secret-key-rotated' },
+    });
+    expect(
+      db
+        .prepare(
+          "SELECT analysis_error FROM article_ai_metadata WHERE article_id = 'art-ready-truncated'",
+        )
+        .pluck()
+        .get(),
+    ).toBe('Output limit reached during generation');
+    db.prepare("DELETE FROM jobs WHERE type = 'ai_process'").run();
+
+    // 1) Switching AI model via POST /api/ai/config clears ready truncation error and queues all 4 crawled ready rows
+    const switchRes = await post({
+      providerId: 'test-provider',
+      modelId: 'test-model-v2',
+      config: {},
+    });
+    expect(switchRes.status).toBe(200);
+
+    const queuedOnSwitch = db
+      .prepare(
+        `SELECT json_extract(payload, '$.articleId')
+         FROM jobs
+         WHERE type = 'ai_process' AND status = 'queued'
+         ORDER BY 1`,
+      )
+      .pluck()
+      .all();
+    expect(queuedOnSwitch).toEqual([
+      'art-ready-truncated',
+      'art-saved-scoped',
+      'art-unread-scoped',
+      'art-unread-unscoped',
+    ]);
+
+    // Reset processed_at back to pre-crawl timestamp to test retryFailed, enqueueAiForEligibleArticles, and enqueueAiBackfill individually after model switch
+    const resetCrawledReadyState = () => {
+      db.prepare("DELETE FROM jobs WHERE type = 'ai_process'").run();
+      db.prepare(
+        `UPDATE article_ai_metadata
+         SET processed_at = ?, analysis_error = ''
+         WHERE article_id IN ('art-unread-scoped', 'art-saved-scoped', 'art-unread-unscoped')`,
+      ).run(now - 15_000);
+    };
+
+    // 2) POST /api/ai/config { retryFailed: true } queues crawled ready rows after model switch
+    resetCrawledReadyState();
+    db.prepare(
+      "UPDATE article_ai_metadata SET processed_at = ? WHERE article_id = 'art-ready-truncated'",
+    ).run(now);
+    const retryRes = await post({ retryFailed: true });
+    expect(await retryRes.json()).toMatchObject({ success: true, queued: 3 });
+
+    // 3) enqueueAiForEligibleArticles queues crawled ready rows after model switch
+    resetCrawledReadyState();
+    expect(
+      enqueueAiForEligibleArticles(
+        ['art-unread-scoped', 'art-saved-scoped', 'art-unread-unscoped'],
+        { now: now + 5_000 },
+      ),
+    ).toBe(3);
+
+    // 4) enqueueAiBackfill queues crawled ready rows after model switch
+    resetCrawledReadyState();
+    expect(enqueueAiBackfill({ now: now + 6_000, limit: 10 })).toBe(3);
+  });
 });

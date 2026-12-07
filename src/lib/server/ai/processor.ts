@@ -143,6 +143,10 @@ function markAnalysisFailed(
 ): void {
   const db = getDb();
   const now = Date.now();
+  const safeMessage =
+    status === 'failed'
+      ? truncateError(message)
+      : redactSecrets(message).replace(/\s+/g, ' ').trim().slice(0, 500);
   const { hasMetadataScopeColumns } = getReusableCacheSchemaCapabilities();
   const { providerId, modelId, customBaseUrl } =
     normalizeCacheModelScope(scope);
@@ -163,6 +167,14 @@ function markAnalysisFailed(
            WHERE article_id = ?
              AND analysis_status = 'ready'`,
         ).run(now, articleId);
+      } else {
+        db.prepare(
+          `UPDATE article_ai_metadata
+           SET analysis_error = ?,
+               processed_at = NULL
+           WHERE article_id = ?
+             AND analysis_status = 'ready'`,
+        ).run(safeMessage, articleId);
       }
       return;
     }
@@ -175,7 +187,7 @@ function markAnalysisFailed(
          WHERE article_id = ?`,
       ).run(
         status,
-        message,
+        safeMessage,
         providerId,
         modelId,
         customBaseUrl,
@@ -185,7 +197,7 @@ function markAnalysisFailed(
     } else {
       db.prepare(
         'UPDATE article_ai_metadata SET analysis_status = ?, analysis_error = ?, processed_at = ? WHERE article_id = ?',
-      ).run(status, message, now, articleId);
+      ).run(status, safeMessage, now, articleId);
     }
   } else if (hasMetadataScopeColumns) {
     db.prepare(
@@ -199,7 +211,7 @@ function markAnalysisFailed(
       modelId,
       customBaseUrl,
       status,
-      message,
+      safeMessage,
       now,
       now,
     );
@@ -208,7 +220,7 @@ function markAnalysisFailed(
       `INSERT INTO article_ai_metadata
        (id, article_id, analysis_status, analysis_error, processed_at, created_at)
        VALUES (?, ?, ?, ?, ?, ?)`,
-    ).run(crypto.randomUUID(), articleId, status, message, now, now);
+    ).run(crypto.randomUUID(), articleId, status, safeMessage, now, now);
   }
 }
 
