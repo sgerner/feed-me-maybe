@@ -27,7 +27,7 @@
   import { normalizeCategory } from '#lib/category.ts';
   import {
     extractClientUrlCredentials,
-    extractRedirectTargetUrlFromError,
+    extractPendingRedirectTargetUrl,
     formatUrlOriginHost,
     sanitizeDisplayHttpUrl,
     sanitizeExternalHttpUrl,
@@ -471,7 +471,7 @@
   );
   const redirectBannerTargetUrl = $derived(
     pageData.redirectTargetUrl ||
-      extractRedirectTargetUrlFromError(feed.last_error),
+      extractPendingRedirectTargetUrl(feed.source_metadata, feed.last_error),
   );
   const redirectFromHost = $derived(formatUrlOriginHost(feed.url));
   const redirectToHost = $derived(formatUrlOriginHost(redirectBannerTargetUrl));
@@ -1083,7 +1083,7 @@
     }
   });
 
-  async function handleSync() {
+  async function handleSync(triggerEl?: HTMLElement | null) {
     if (syncing) return false;
     if (!feed.enabled) {
       syncStatusAnnouncement = 'Feed is paused. Enable it to sync.';
@@ -1091,7 +1091,7 @@
       return 'skipped' as const;
     }
     const runId = ++activeSyncRunId;
-    const focusGuard = createFocusGuard(refreshButtonEl);
+    const focusGuard = createFocusGuard(triggerEl ?? refreshButtonEl);
     let shouldRestoreRefreshFocus = focusGuard.hadFocus;
     syncing = true;
     syncStatusAnnouncement = 'Syncing feed.';
@@ -1132,7 +1132,7 @@
         syncing = false;
         if (shouldRestoreRefreshFocus) {
           await tick();
-          focusGuard.restore(() => refreshButtonEl);
+          focusGuard.restore([() => triggerEl, () => refreshButtonEl]);
         }
       }
     }
@@ -2453,7 +2453,7 @@
         disabled={!feed.enabled}
         label="Refresh feed"
         busyLabel="Refreshing…"
-        onclick={handleSync}
+        onclick={() => void handleSync()}
         title={!feed.enabled
           ? 'Feed is paused. Enable it in Settings to refresh.'
           : feed.poll_suspended_reason
@@ -2893,7 +2893,7 @@
                 ) {
                   return;
                 }
-                void handleSync();
+                void handleSync(event.currentTarget);
               }}
               onkeydown={(event) =>
                 guardAriaDisabledKeydown(

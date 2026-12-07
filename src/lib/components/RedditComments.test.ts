@@ -26,6 +26,8 @@ import {
 import {
   createFocusGuard,
   findElementById,
+  guardAriaDisabledClick,
+  guardAriaDisabledKeydown,
   restorePaginationFocus,
 } from '#lib/utils/focus.ts';
 import { formatContent } from '#lib/utils/format.ts';
@@ -38,6 +40,8 @@ type RedditCommentsTestMocks = {
   formatContent: Mock<(...args: any[]) => any>;
   createFocusGuard: typeof createFocusGuard;
   findElementById: typeof findElementById;
+  guardAriaDisabledClick: typeof guardAriaDisabledClick;
+  guardAriaDisabledKeydown: typeof guardAriaDisabledKeydown;
   restorePaginationFocus: typeof restorePaginationFocus;
 };
 
@@ -382,6 +386,8 @@ describe('RedditComments deferred loading, bounded pagination, sorting, continua
         'export const formatContent = (...args) => globalThis.__redditCommentsTestMocks.formatContent(...args);',
         'export const createFocusGuard = (...args) => globalThis.__redditCommentsTestMocks.createFocusGuard(...args);',
         'export const findElementById = (...args) => globalThis.__redditCommentsTestMocks.findElementById(...args);',
+        'export const guardAriaDisabledClick = (...args) => globalThis.__redditCommentsTestMocks.guardAriaDisabledClick(...args);',
+        'export const guardAriaDisabledKeydown = (...args) => globalThis.__redditCommentsTestMocks.guardAriaDisabledKeydown(...args);',
         'export const restorePaginationFocus = (...args) => globalThis.__redditCommentsTestMocks.restorePaginationFocus(...args);',
       ].join('\n'),
       'utf8',
@@ -493,6 +499,8 @@ describe('RedditComments deferred loading, bounded pagination, sorting, continua
       formatContent: vi.fn(),
       createFocusGuard,
       findElementById,
+      guardAriaDisabledClick,
+      guardAriaDisabledKeydown,
       restorePaginationFocus,
     };
 
@@ -534,6 +542,8 @@ describe('RedditComments deferred loading, bounded pagination, sorting, continua
         ),
       createFocusGuard,
       findElementById,
+      guardAriaDisabledClick,
+      guardAriaDisabledKeydown,
       restorePaginationFocus,
     };
     globalThis.__redditCommentsTestMocks = mocks;
@@ -1059,5 +1069,261 @@ describe('RedditComments deferred loading, bounded pagination, sorting, continua
       'src/lib/components/RedditComments.svelte',
     ]);
     expect(lintResult?.messages).toEqual([]);
+  });
+
+  it('keeps focus on active sort tab with aria-disabled and blocks duplicate activations while loading', async () => {
+    let resolveTopSort!: (value: Response) => void;
+    const topSortPromise = new Promise<Response>((resolve) => {
+      resolveTopSort = resolve;
+    });
+
+    mocks.fetchWithCsrf
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            comments: [makeComment('best1', 0, [], 'alice')],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      .mockImplementationOnce(() => topSortPromise);
+
+    stubDomGlobals(dom, undefined);
+    const target = dom.document.createElement('div');
+    dom.document.body.appendChild(target);
+
+    mountedInstance = svelteClient.mount(RedditCommentsClient, {
+      target,
+      props: {
+        permalink: 'https://www.reddit.com/r/sveltejs/comments/sort/post/',
+      },
+    });
+    await flushAsync();
+
+    const topSortBtn = Array.from(
+      target.querySelectorAll('button.feed-sort-tab'),
+    ).find((btn) => btn.textContent?.trim() === 'Top') as HTMLButtonElement;
+    expect(topSortBtn).toBeDefined();
+    topSortBtn.focus();
+    expect(dom.document.activeElement).toBe(topSortBtn);
+
+    topSortBtn.dispatchEvent(
+      new dom.Event('click', { bubbles: true, cancelable: true }),
+    );
+    await svelteClient.tick();
+
+    // Sort tab stays focused with aria-disabled="true" and aria-busy="true" (no native disabled)
+    expect(topSortBtn.hasAttribute('disabled')).toBe(false);
+    expect(topSortBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(topSortBtn.getAttribute('aria-busy')).toBe('true');
+    expect(dom.document.activeElement).toBe(topSortBtn);
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledTimes(2);
+
+    // Duplicate click, Enter, and Space activations are blocked without issuing duplicate fetches
+    const dupClick = new dom.Event('click', {
+      bubbles: true,
+      cancelable: true,
+    });
+    topSortBtn.dispatchEvent(dupClick);
+    expect(dupClick.defaultPrevented).toBe(true);
+
+    const dupEnter = Object.assign(
+      new dom.Event('keydown', { bubbles: true, cancelable: true }),
+      { key: 'Enter' },
+    );
+    topSortBtn.dispatchEvent(dupEnter);
+    expect(dupEnter.defaultPrevented).toBe(true);
+
+    const dupSpace = Object.assign(
+      new dom.Event('keydown', { bubbles: true, cancelable: true }),
+      { key: ' ' },
+    );
+    topSortBtn.dispatchEvent(dupSpace);
+    expect(dupSpace.defaultPrevented).toBe(true);
+
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledTimes(2);
+    expect(dom.document.activeElement).toBe(topSortBtn);
+
+    resolveTopSort(
+      new Response(
+        JSON.stringify({
+          comments: [makeComment('top1', 0, [], 'bob')],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+    await flushAsync();
+
+    expect(topSortBtn.getAttribute('aria-disabled')).toBeNull();
+    expect(topSortBtn.getAttribute('aria-busy')).toBeNull();
+    expect(dom.document.activeElement).toBe(topSortBtn);
+  });
+
+  it('guards Retry focus transitions across loading, repeated error, empty result, success, and tab-away', async () => {
+    const createDeferred = () => {
+      let resolve!: (value: Response) => void;
+      const promise = new Promise<Response>((res) => {
+        resolve = res;
+      });
+      return { promise, resolve };
+    };
+
+    const reqRetryError = createDeferred();
+    const reqRetryEmpty = createDeferred();
+    const reqRetrySuccess = createDeferred();
+    const reqRetryTabAway = createDeferred();
+
+    mocks.fetchWithCsrf
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: 'Upstream unavailable' }), {
+          status: 502,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      .mockImplementationOnce(() => reqRetryError.promise)
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: 'Temporary failure' }), {
+          status: 503,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      .mockImplementationOnce(() => reqRetryEmpty.promise)
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: 'Another error' }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      .mockImplementationOnce(() => reqRetrySuccess.promise)
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: 'Final error' }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      .mockImplementationOnce(() => reqRetryTabAway.promise);
+
+    stubDomGlobals(dom, undefined);
+    const target = dom.document.createElement('div');
+    dom.document.body.appendChild(target);
+
+    mountedInstance = svelteClient.mount(RedditCommentsClient, {
+      target,
+      props: {
+        permalink: 'https://www.reddit.com/r/sveltejs/comments/retry/post/',
+      },
+    });
+    await flushAsync();
+
+    const disclosureBtn = target.querySelector(
+      'button[aria-expanded]',
+    ) as HTMLButtonElement;
+    expect(disclosureBtn).not.toBeNull();
+
+    const getRetryBtn = () =>
+      Array.from(target.querySelectorAll('button')).find(
+        (btn) => btn.textContent?.trim() === 'Retry',
+      ) as HTMLButtonElement | undefined;
+
+    // 1. Repeated error: interim focus moves to disclosureBtn, then restores to re-mounted Retry button
+    const retryBtn1 = getRetryBtn()!;
+    expect(retryBtn1).toBeDefined();
+    retryBtn1.focus();
+    expect(dom.document.activeElement).toBe(retryBtn1);
+
+    retryBtn1.dispatchEvent(new dom.Event('click', { bubbles: true }));
+    await svelteClient.tick();
+    await svelteClient.tick();
+    expect(dom.document.activeElement).toBe(disclosureBtn);
+
+    reqRetryError.resolve(
+      new Response(JSON.stringify({ error: 'Still failing' }), {
+        status: 502,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    await flushAsync();
+
+    const retryBtn2 = getRetryBtn()!;
+    expect(retryBtn2).toBeDefined();
+    expect(dom.document.activeElement).toBe(retryBtn2);
+
+    // 2. Empty comments result: trigger a fresh error via sort change, then retry -> restores to disclosureBtn
+    const topBtn = Array.from(
+      target.querySelectorAll('button.feed-sort-tab'),
+    ).find((btn) => btn.textContent?.trim() === 'Top') as HTMLButtonElement;
+    topBtn.dispatchEvent(new dom.Event('click', { bubbles: true }));
+    await flushAsync();
+
+    const retryBtn3 = getRetryBtn()!;
+    retryBtn3.focus();
+    retryBtn3.dispatchEvent(new dom.Event('click', { bubbles: true }));
+    await svelteClient.tick();
+    await svelteClient.tick();
+    expect(dom.document.activeElement).toBe(disclosureBtn);
+
+    reqRetryEmpty.resolve(
+      new Response(JSON.stringify({ comments: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    await flushAsync();
+    expect(dom.document.activeElement).toBe(disclosureBtn);
+
+    // 3. Success with comments: restores focus to first comment anchor
+    const newBtn = Array.from(
+      target.querySelectorAll('button.feed-sort-tab'),
+    ).find((btn) => btn.textContent?.trim() === 'New') as HTMLButtonElement;
+    newBtn.dispatchEvent(new dom.Event('click', { bubbles: true }));
+    await flushAsync();
+
+    const retryBtn4 = getRetryBtn()!;
+    retryBtn4.focus();
+    retryBtn4.dispatchEvent(new dom.Event('click', { bubbles: true }));
+    await svelteClient.tick();
+    await svelteClient.tick();
+    expect(dom.document.activeElement).toBe(disclosureBtn);
+
+    reqRetrySuccess.resolve(
+      new Response(
+        JSON.stringify({
+          comments: [makeComment('first_loaded', 0, [], 'alice')],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+    await flushAsync();
+    expect((dom.document.activeElement as HTMLElement | null)?.id).toMatch(
+      /-comment-first_loaded$/,
+    );
+
+    // 4. User moves focus away during retry load -> completion does not steal focus
+    const oldBtn = Array.from(
+      target.querySelectorAll('button.feed-sort-tab'),
+    ).find((btn) => btn.textContent?.trim() === 'Old') as HTMLButtonElement;
+    oldBtn.dispatchEvent(new dom.Event('click', { bubbles: true }));
+    await flushAsync();
+
+    const retryBtn5 = getRetryBtn()!;
+    retryBtn5.focus();
+    retryBtn5.dispatchEvent(new dom.Event('click', { bubbles: true }));
+    await svelteClient.tick();
+    await svelteClient.tick();
+    expect(dom.document.activeElement).toBe(disclosureBtn);
+
+    oldBtn.focus();
+    expect(dom.document.activeElement).toBe(oldBtn);
+
+    reqRetryTabAway.resolve(
+      new Response(
+        JSON.stringify({
+          comments: [makeComment('after_tab_away', 0, [], 'bob')],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+    await flushAsync();
+    expect(dom.document.activeElement).toBe(oldBtn);
   });
 });

@@ -1,7 +1,7 @@
 import { error } from '@sveltejs/kit';
 import type { PageServerLoad } from './$types';
 import {
-  extractRedirectTargetUrlFromError,
+  extractPendingRedirectTargetUrl,
   sanitizeExternalHttpUrl,
 } from '#lib/redirect-banner.ts';
 import { resolveFeedUnreadOnly } from '#lib/constants/article-sort.ts';
@@ -121,7 +121,10 @@ export const load: PageServerLoad = async ({ locals, params, url }) => {
     hidden: Number(row.hidden || 0),
   }));
 
-  const redirectTargetUrl = extractRedirectTargetUrlFromError(
+  const redirectTargetUrl = extractPendingRedirectTargetUrl(
+    typeof rawFeed.source_metadata === 'string'
+      ? rawFeed.source_metadata
+      : null,
     typeof feed.last_error === 'string' ? feed.last_error : null,
   );
   let collidingFeed: CollidingFeedLink | null = null;
@@ -130,10 +133,11 @@ export const load: PageServerLoad = async ({ locals, params, url }) => {
       .prepare(
         `SELECT id, title, url
          FROM feeds
-         WHERE id != ? AND url = ?
+         WHERE id != ? AND (url = ? OR redirected_from_url = ?)
+         ORDER BY CASE WHEN url = ? THEN 0 ELSE 1 END ASC, id ASC
          LIMIT 1`,
       )
-      .get(feedId, redirectTargetUrl) as
+      .get(feedId, redirectTargetUrl, redirectTargetUrl, redirectTargetUrl) as
       { id: string; title: string | null; url: string } | undefined;
     if (matched) {
       collidingFeed = {

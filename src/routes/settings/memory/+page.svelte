@@ -248,9 +248,30 @@
   }
 
   async function cancelClearArchived() {
+    if (pending) return;
     confirmingClearArchived = false;
     await tick();
     focusElement(() => findElementById('clear-archived-prefs-trigger'));
+  }
+
+  async function resetPolarityFilter(trigger?: HTMLElement | null) {
+    const focusGuard = createFocusGuard(trigger);
+    polarityFilter = 'all';
+    await tick();
+    focusGuard.restore([
+      () => findElementById('polarity-filter-all'),
+      () => findElementById('memory-preferences-heading'),
+    ]);
+  }
+
+  async function clearArchiveSearch(trigger?: HTMLElement | null) {
+    const focusGuard = createFocusGuard(trigger);
+    archiveSearchQuery = '';
+    await tick();
+    focusGuard.restore([
+      () => findElementById('archived-preferences-search'),
+      () => findElementById('memory-preferences-heading'),
+    ]);
   }
 
   async function showMorePhrases(trigger?: HTMLElement | null) {
@@ -771,6 +792,7 @@
     >
       <button
         type="button"
+        id="polarity-filter-all"
         class="btn px-3 py-1.5 text-xs {polarityFilter === 'all'
           ? 'preset-filled-primary-500'
           : 'preset-tonal'}"
@@ -1021,7 +1043,7 @@
       <button
         type="button"
         class="btn preset-tonal mt-4 px-3 py-1.5 text-xs font-semibold"
-        onclick={() => (polarityFilter = 'all')}
+        onclick={(event) => void resetPolarityFilter(event.currentTarget)}
       >
         Show all preferences
       </button>
@@ -1237,6 +1259,10 @@
         class="mt-4 space-y-2 rounded border border-error-500/30 bg-error-500/10 p-3"
         role="group"
         aria-labelledby="confirm-clear-archived-heading"
+        use:escapeDismiss={{
+          enabled: !pending,
+          onEscape: () => void cancelClearArchived(),
+        }}
       >
         <p
           id="confirm-clear-archived-heading"
@@ -1267,8 +1293,12 @@
           <button
             type="button"
             class="btn preset-tonal px-3 py-1.5 text-xs"
-            onclick={cancelClearArchived}
-            disabled={pending}
+            aria-disabled={pending}
+            onclick={(event) => {
+              if (guardAriaDisabledClick(event, pending)) return;
+              void cancelClearArchived();
+            }}
+            onkeydown={(event) => guardAriaDisabledKeydown(event, pending)}
           >
             Cancel
           </button>
@@ -1298,7 +1328,7 @@
         <button
           type="button"
           class="btn preset-tonal mt-3 px-3 py-1.5 text-xs font-semibold"
-          onclick={() => (archiveSearchQuery = '')}
+          onclick={(event) => void clearArchiveSearch(event.currentTarget)}
         >
           Clear search
         </button>

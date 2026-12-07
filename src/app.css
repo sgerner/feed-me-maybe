@@ -1753,7 +1753,8 @@ main::-webkit-scrollbar-thumb,
     background-color var(--fmm-duration-fast) ease-out;
 }
 
-.feed-sort-tab:disabled {
+.feed-sort-tab:disabled,
+.feed-sort-tab[aria-disabled='true'] {
   opacity: 0.45;
   cursor: not-allowed;
 }
@@ -1775,7 +1776,7 @@ main::-webkit-scrollbar-thumb,
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .feed-sort-tab:not(:disabled):hover {
+  .feed-sort-tab:not(:disabled):not([aria-disabled='true']):hover {
     color: var(--color-surface-100);
   }
 }

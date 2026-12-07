@@ -71,6 +71,82 @@
   /** @type {ReturnType<typeof setTimeout> | undefined} */
   let retryTimer;
 
+  /**
+   * @param {HTMLButtonElement | null} button
+   * @param {boolean} disabled
+   */
+  function setOfflineAriaDisabled(button, disabled) {
+    if (!button) return;
+    button.setAttribute('aria-disabled', disabled ? 'true' : 'false');
+  }
+
+  /**
+   * @param {Event} event
+   * @returns {boolean}
+   */
+  function guardOfflineAriaDisabledClick(event) {
+    const target = event.currentTarget;
+    if (
+      !(target instanceof HTMLElement) ||
+      target.getAttribute('aria-disabled') !== 'true'
+    ) {
+      return false;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    if (typeof event.stopImmediatePropagation === 'function') {
+      event.stopImmediatePropagation();
+    }
+    return true;
+  }
+
+  /**
+   * @param {KeyboardEvent} event
+   * @returns {boolean}
+   */
+  function guardOfflineAriaDisabledKeydown(event) {
+    const target = event.currentTarget;
+    if (
+      !(target instanceof HTMLElement) ||
+      target.getAttribute('aria-disabled') !== 'true'
+    ) {
+      return false;
+    }
+    if (event.altKey || event.ctrlKey || event.metaKey || event.isComposing) {
+      return false;
+    }
+    if (
+      event.key !== 'Enter' &&
+      event.key !== ' ' &&
+      event.key !== 'Spacebar'
+    ) {
+      return false;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    if (typeof event.stopImmediatePropagation === 'function') {
+      event.stopImmediatePropagation();
+    }
+    return true;
+  }
+
+  /**
+   * @param {Array<HTMLButtonElement | null>} hidingButtons
+   * @param {HTMLButtonElement | null} fallbackTarget
+   */
+  function relocateOfflineTtsFocus(hidingButtons, fallbackTarget) {
+    if (!fallbackTarget || fallbackTarget.hidden) return;
+    const active = document.activeElement;
+    if (!active) return;
+    const activeWillHide = hidingButtons.some(
+      (btn) => btn !== null && (active === btn || btn.contains(active)),
+    );
+    if (!activeWillHide) return;
+    if (typeof fallbackTarget.focus === 'function') {
+      fallbackTarget.focus({ preventScroll: true });
+    }
+  }
+
   const clearRetryTimer = () => {
     if (retryTimer !== undefined) clearTimeout(retryTimer);
     retryTimer = undefined;
@@ -5597,23 +5673,40 @@
           toggleSpeechBtn.removeAttribute('aria-pressed');
         }
       }
+      if (!isActive) {
+        relocateOfflineTtsFocus(
+          [stopSpeechBtn, prevBlockBtn, nextBlockBtn],
+          toggleSpeechBtn,
+        );
+      }
       if (stopSpeechBtn) {
         stopSpeechBtn.hidden = !isActive;
       }
       if (prevBlockBtn) {
         prevBlockBtn.hidden = !isActive;
-        prevBlockBtn.disabled = !isActive || speechBlockIndex <= 0;
+        setOfflineAriaDisabled(
+          prevBlockBtn,
+          !isActive || speechBlockIndex <= 0,
+        );
       }
       if (nextBlockBtn) {
         nextBlockBtn.hidden = !isActive;
-        nextBlockBtn.disabled =
-          !isActive || speechBlockIndex >= speechBlocks.length - 1;
+        setOfflineAriaDisabled(
+          nextBlockBtn,
+          !isActive || speechBlockIndex >= speechBlocks.length - 1,
+        );
       }
       if (slowerBtn) {
-        slowerBtn.disabled = speechRate <= OFFLINE_MIN_SPEECH_RATE;
+        setOfflineAriaDisabled(
+          slowerBtn,
+          speechRate <= OFFLINE_MIN_SPEECH_RATE,
+        );
       }
       if (fasterBtn) {
-        fasterBtn.disabled = speechRate >= OFFLINE_MAX_SPEECH_RATE;
+        setOfflineAriaDisabled(
+          fasterBtn,
+          speechRate >= OFFLINE_MAX_SPEECH_RATE,
+        );
       }
       if (rateBadge) {
         rateBadge.textContent = formatOfflineSpeechRate(speechRate);
@@ -5848,30 +5941,36 @@
       prevBlockBtn.setAttribute('data-offline-speech-prev', 'true');
       prevBlockBtn.textContent = 'Previous';
       prevBlockBtn.hidden = true;
-      prevBlockBtn.addEventListener('click', () => {
+      prevBlockBtn.addEventListener('click', (event) => {
+        if (guardOfflineAriaDisabledClick(event)) return;
         if (speechBlockIndex > 0) {
           speakOfflineBlockAt(speechBlockIndex - 1);
         }
       });
+      prevBlockBtn.addEventListener('keydown', guardOfflineAriaDisabledKeydown);
 
       nextBlockBtn = document.createElement('button');
       nextBlockBtn.type = 'button';
       nextBlockBtn.setAttribute('data-offline-speech-next', 'true');
       nextBlockBtn.textContent = 'Next';
       nextBlockBtn.hidden = true;
-      nextBlockBtn.addEventListener('click', () => {
+      nextBlockBtn.addEventListener('click', (event) => {
+        if (guardOfflineAriaDisabledClick(event)) return;
         if (speechBlockIndex + 1 < speechBlocks.length) {
           speakOfflineBlockAt(speechBlockIndex + 1);
         }
       });
+      nextBlockBtn.addEventListener('keydown', guardOfflineAriaDisabledKeydown);
 
       slowerBtn = document.createElement('button');
       slowerBtn.type = 'button';
       slowerBtn.setAttribute('data-offline-speech-slower', 'true');
       slowerBtn.textContent = 'Slower';
-      slowerBtn.addEventListener('click', () => {
+      slowerBtn.addEventListener('click', (event) => {
+        if (guardOfflineAriaDisabledClick(event)) return;
         adjustOfflineSpeechRate(-OFFLINE_SPEECH_RATE_STEP);
       });
+      slowerBtn.addEventListener('keydown', guardOfflineAriaDisabledKeydown);
 
       rateBadge = document.createElement('span');
       rateBadge.className = 'offline-tts-rate';
@@ -5883,9 +5982,11 @@
       fasterBtn.type = 'button';
       fasterBtn.setAttribute('data-offline-speech-faster', 'true');
       fasterBtn.textContent = 'Faster';
-      fasterBtn.addEventListener('click', () => {
+      fasterBtn.addEventListener('click', (event) => {
+        if (guardOfflineAriaDisabledClick(event)) return;
         adjustOfflineSpeechRate(OFFLINE_SPEECH_RATE_STEP);
       });
+      fasterBtn.addEventListener('keydown', guardOfflineAriaDisabledKeydown);
 
       const voiceLabel = document.createElement('label');
       voiceLabel.className = 'offline-tts-voice-label';

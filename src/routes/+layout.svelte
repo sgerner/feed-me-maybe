@@ -81,7 +81,10 @@
   import ToggleButton from '#lib/components/ToggleButton.svelte';
   import { attachFocusTrap } from '#lib/utils/focus-trap.ts';
   import {
+    createFocusGuard,
     focusFirstAvailable,
+    guardAriaDisabledClick,
+    guardAriaDisabledKeydown,
     isBodyOrMissingFocus,
     isFocusWithin,
     runWithFocusHandoff,
@@ -625,9 +628,10 @@
       if (cachedReader?.open) {
         cachedReader.close();
       }
-      stopCachedSpeech();
+      stopCachedSpeech({ restoreFocus: false });
       cachedArticle = null;
       cachedReaderOrigin = null;
+      cachedReaderOpener = null;
       cachedAvailableArticles = [];
     };
     window.addEventListener(
@@ -655,8 +659,14 @@
   let cachedReader = $state<HTMLDialogElement>();
   let cachedArticle = $state<OfflineArticle | null>(null);
   let cachedReaderOrigin = $state<string | null>(null);
+  let cachedReaderOpener: HTMLElement | null = null;
   let cachedAvailableArticles = $state<OfflineArticle[]>([]);
   let cachedQueueVersion = $state(0);
+  let cachedQueuePrevBtnEl = $state<HTMLButtonElement | null>(null);
+  let cachedQueueNextBtnEl = $state<HTMLButtonElement | null>(null);
+  let cachedReaderCloseBtnEl = $state<HTMLButtonElement | null>(null);
+  let cachedSpeechControlsEl = $state<HTMLDivElement | null>(null);
+  let cachedSpeechToggleBtnEl = $state<HTMLButtonElement | null>(null);
   let cachedArticleTitleEl = $state<HTMLHeadingElement | null>(null);
   let cachedArticleBodyEl = $state<HTMLDivElement | null>(null);
   let cachedOutlineHeadings = $state<ReaderHeading[]>([]);
@@ -804,7 +814,14 @@
     }
   }
 
-  function stopCachedSpeech(): void {
+  function stopCachedSpeech(options: { restoreFocus?: boolean } = {}): void {
+    const shouldRestoreFocus =
+      options.restoreFocus !== false && Boolean(cachedReader?.open);
+    const speechControlsGuard = shouldRestoreFocus
+      ? createFocusGuard(cachedSpeechControlsEl)
+      : null;
+    const stoppedArticleId = cachedArticle?.id ?? null;
+
     cachedSpeechSessionToken += 1;
     clearCachedSpeechResumeTimer();
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
@@ -821,6 +838,27 @@
     clearCachedSpeechHighlight();
     if (wasActive) {
       clearReaderMediaSession();
+    }
+
+    if (shouldRestoreFocus && speechControlsGuard?.hadFocus) {
+      void tick().then(() => {
+        if (
+          !cachedReader?.open ||
+          (stoppedArticleId && cachedArticle?.id !== stoppedArticleId) ||
+          cachedSpeechState !== 'idle'
+        ) {
+          return;
+        }
+        if (
+          speechControlsGuard.shouldRestore() &&
+          isBodyOrMissingFocus(document.activeElement)
+        ) {
+          speechControlsGuard.restore(
+            [() => cachedSpeechToggleBtnEl, () => cachedReaderCloseBtnEl],
+            { preventScroll: true },
+          );
+        }
+      });
     }
   }
 
@@ -1431,7 +1469,7 @@
           refreshCachedSpeechVoices,
         );
       }
-      stopCachedSpeech();
+      stopCachedSpeech({ restoreFocus: false });
       media.removeEventListener('change', updateViewport);
     };
   });
@@ -1506,7 +1544,7 @@
     if (cachedReader?.open) {
       cachedReader.close();
     }
-    stopCachedSpeech();
+    stopCachedSpeech({ restoreFocus: false });
     const shouldFocusFromMobileSidebar = sidebarOpen && isMobileViewport;
     sidebarOpen = false;
     if (shouldFocusFromMobileSidebar || shouldFocusFromQuickJump) {
@@ -1536,7 +1574,15 @@
       options?: { origin?: string | null; autoStartSpeech?: boolean },
     ) => {
       if (!showAppShell || !cachedReader) return;
-      stopCachedSpeech();
+      const wasAlreadyOpen = cachedReader.open;
+      if (!wasAlreadyOpen && typeof document !== 'undefined') {
+        const active = document.activeElement;
+        cachedReaderOpener =
+          active instanceof HTMLElement && !cachedReader.contains(active)
+            ? active
+            : null;
+      }
+      stopCachedSpeech({ restoreFocus: false });
       cachedOutlineOpen = false;
       cachedSpeechVoices = getAvailableSpeechVoices();
       cachedReaderOrigin = validateStreamOrigin(
@@ -1547,7 +1593,6 @@
         ...article,
         url: normalizedUrl,
       };
-      const wasAlreadyOpen = cachedReader.open;
       if (wasAlreadyOpen) {
         cachedReader.scrollTop = 0;
       }
@@ -1662,6 +1707,14 @@
     ) {
       return;
     }
+    const activeBeforeNav =
+      typeof document !== 'undefined' &&
+      cachedReader &&
+      document.activeElement instanceof HTMLElement &&
+      cachedReader.contains(document.activeElement)
+        ? document.activeElement
+        : null;
+    const focusGuard = createFocusGuard(activeBeforeNav ?? cachedReader);
     const scope = userId;
     const latestCached = await getCachedArticles(scope).catch(
       () => cachedAvailableArticles,
@@ -1675,7 +1728,7 @@
       }
       return;
     }
-    stopCachedSpeech();
+    stopCachedSpeech({ restoreFocus: false });
     cachedOutlineOpen = false;
     const normalizedUrl = safeExternalArticleUrl(target.url) ?? '';
     const hideOnOpen =
@@ -1700,6 +1753,21 @@
       if (cachedReader?.open && cachedArticle?.id === target.id) {
         startCachedSpeech({ fromTop: true });
       }
+    }
+    if (cachedReader?.open && focusGuard.hadFocus) {
+      const fallbacks = options?.autoStartSpeech
+        ? [
+            () => cachedSpeechToggleBtnEl,
+            () => cachedQueueNextBtnEl,
+            () => cachedQueuePrevBtnEl,
+            () => cachedReaderCloseBtnEl,
+          ]
+        : [
+            () => cachedQueueNextBtnEl,
+            () => cachedQueuePrevBtnEl,
+            () => cachedReaderCloseBtnEl,
+          ];
+      focusGuard.retain(fallbacks, { preventScroll: true });
     }
     if (shouldRecordOpen) {
       try {
@@ -1727,6 +1795,15 @@
   async function updateCachedArticle(type: OfflineMutationType) {
     const article = cachedArticle;
     if (!article || cachedActionPending) return;
+    const activeBeforeAction =
+      typeof document !== 'undefined' &&
+      cachedReader &&
+      document.activeElement instanceof HTMLElement &&
+      cachedReader.contains(document.activeElement)
+        ? document.activeElement
+        : null;
+    const openerToRestore = cachedReaderOpener;
+    const focusGuard = createFocusGuard(activeBeforeAction ?? cachedReader);
     const shouldAdvanceOnDismiss =
       type === 'hide' ||
       type === 'thumbs_down' ||
@@ -1772,6 +1849,23 @@
       addToast('Could not queue the article action', 'error');
     } finally {
       cachedActionPending = false;
+      await tick();
+      if (focusGuard.hadFocus) {
+        if (cachedReader?.open) {
+          focusGuard.retain(
+            [
+              () => cachedQueueNextBtnEl,
+              () => cachedQueuePrevBtnEl,
+              () => cachedReaderCloseBtnEl,
+            ],
+            { preventScroll: true },
+          );
+        } else {
+          focusGuard.restore([() => openerToRestore, () => mainContentEl], {
+            preventScroll: true,
+          });
+        }
+      }
     }
   }
 
@@ -2349,9 +2443,10 @@
           if (cachedReader?.open) {
             cachedReader.close();
           }
-          stopCachedSpeech();
+          stopCachedSpeech({ restoreFocus: false });
           cachedArticle = null;
           cachedReaderOrigin = null;
+          cachedReaderOpener = null;
           cachedAvailableArticles = [];
           cachedLayoutSummary = null;
           cachedPinnedSearches = [];
@@ -2444,7 +2539,7 @@
       if (cachedReader?.open) {
         cachedReader.close();
       }
-      stopCachedSpeech();
+      stopCachedSpeech({ restoreFocus: false });
     }
     const promise = activateOfflineUser(scope);
     promise.catch((error) =>
@@ -4468,7 +4563,7 @@
       onkeydown={handleCachedReaderKeydown}
       onclose={() => {
         const originToRestore = cachedReaderOrigin;
-        stopCachedSpeech();
+        stopCachedSpeech({ restoreFocus: false });
         closeCachedImagePreview(false);
         cachedHeroBroken = false;
         cachedOutlineOpen = false;
@@ -4478,6 +4573,7 @@
         }
         cachedArticle = null;
         cachedReaderOrigin = null;
+        cachedReaderOpener = null;
         if (originToRestore && isActiveArticleReaderPage(page)) {
           void goto(originToRestore, { replace: true }).catch(() => undefined);
         }
@@ -4490,25 +4586,47 @@
         <span class="text-sm text-surface-300">Offline article</span>
         <div class="flex items-center gap-2">
           {#if cachedQueueNeighbors.previous || cachedQueueNeighbors.next}
+            {@const cachedQueuePrevDisabled =
+              !cachedQueueNeighbors.previous || cachedActionPending}
+            {@const cachedQueueNextDisabled =
+              !cachedQueueNeighbors.next || cachedActionPending}
             <button
+              bind:this={cachedQueuePrevBtnEl}
               type="button"
               class="btn preset-tonal min-h-11 px-3"
-              disabled={!cachedQueueNeighbors.previous || cachedActionPending}
-              onclick={() =>
-                openCachedQueueNeighbor(cachedQueueNeighbors.previous)}
+              aria-disabled={cachedQueuePrevDisabled}
+              onclick={(event) => {
+                if (guardAriaDisabledClick(event, cachedQueuePrevDisabled)) {
+                  return;
+                }
+                void openCachedQueueNeighbor(cachedQueueNeighbors.previous);
+              }}
+              onkeydown={(event) => {
+                guardAriaDisabledKeydown(event, cachedQueuePrevDisabled);
+              }}
             >
               Previous
             </button>
             <button
+              bind:this={cachedQueueNextBtnEl}
               type="button"
               class="btn preset-tonal min-h-11 px-3"
-              disabled={!cachedQueueNeighbors.next || cachedActionPending}
-              onclick={() => openCachedQueueNeighbor(cachedQueueNeighbors.next)}
+              aria-disabled={cachedQueueNextDisabled}
+              onclick={(event) => {
+                if (guardAriaDisabledClick(event, cachedQueueNextDisabled)) {
+                  return;
+                }
+                void openCachedQueueNeighbor(cachedQueueNeighbors.next);
+              }}
+              onkeydown={(event) => {
+                guardAriaDisabledKeydown(event, cachedQueueNextDisabled);
+              }}
             >
               Next
             </button>
           {/if}
           <button
+            bind:this={cachedReaderCloseBtnEl}
             type="submit"
             class="btn preset-filled-surface-200-800 min-h-11 px-3"
           >
@@ -4537,6 +4655,13 @@
           .map((part) => part?.trim())
           .filter(Boolean)
           .join(' · ')}
+        {@const isCachedArticleHidden = Boolean(
+          (cachedArticle.hidden &&
+            cachedArticle.hide_reason !== 'hide_on_open' &&
+            !cachedArticle.hide_on_open) ||
+          cachedArticle.rejected ||
+          cachedArticle.thumbs_down,
+        )}
         {#if showCachedHero && cachedHeroSrc}
           <div class="mb-4 overflow-hidden rounded-sm">
             <img
@@ -4561,63 +4686,89 @@
           <p class="mb-4 text-sm text-surface-300">{offlineByline}</p>
         {/if}
         {#if offlineBody}
+          {@const cachedSpeechPrevDisabled = cachedSpeechBlockIndex <= 0}
+          {@const cachedSpeechNextDisabled =
+            cachedSpeechBlockIndex >= cachedSpeechBlocks.length - 1}
+          {@const cachedSpeechSlowerDisabled =
+            cachedSpeechRate <= MIN_SPEECH_RATE}
+          {@const cachedSpeechFasterDisabled =
+            cachedSpeechRate >= MAX_SPEECH_RATE}
           <div
+            bind:this={cachedSpeechControlsEl}
             class="mb-4 flex flex-col gap-2 rounded-sm border border-white/10 bg-surface-950/60 p-3"
             role="group"
             aria-label="Read aloud controls"
           >
             <div class="flex flex-wrap items-center gap-1.5">
-              {#if cachedSpeechState === 'idle'}
-                <button
-                  type="button"
-                  class="btn preset-tonal min-h-11 px-3 text-xs"
-                  aria-label="Listen to offline article"
-                  title="Listen to article (p)"
-                  onclick={() => startCachedSpeech()}
-                >
-                  Listen
-                </button>
-              {:else}
-                <button
-                  type="button"
-                  class="btn preset-tonal min-h-11 px-3 text-xs"
-                  aria-label={cachedSpeechState === 'speaking'
+              <button
+                bind:this={cachedSpeechToggleBtnEl}
+                type="button"
+                class="btn preset-tonal min-h-11 px-3 text-xs"
+                aria-label={cachedSpeechState === 'idle'
+                  ? 'Listen to offline article'
+                  : cachedSpeechState === 'speaking'
                     ? 'Pause reading aloud'
                     : 'Resume reading aloud'}
-                  title={cachedSpeechState === 'speaking'
+                title={cachedSpeechState === 'idle'
+                  ? 'Listen to article (p)'
+                  : cachedSpeechState === 'speaking'
                     ? 'Pause reading aloud (p)'
                     : 'Resume reading aloud (p)'}
-                  onclick={toggleCachedSpeech}
-                >
-                  {cachedSpeechState === 'speaking' ? 'Pause' : 'Resume'}
-                </button>
+                onclick={toggleCachedSpeech}
+              >
+                {cachedSpeechState === 'idle'
+                  ? 'Listen'
+                  : cachedSpeechState === 'speaking'
+                    ? 'Pause'
+                    : 'Resume'}
+              </button>
+              {#if cachedSpeechState !== 'idle'}
                 <button
                   type="button"
                   class="btn preset-tonal min-h-11 px-3 text-xs"
                   aria-label="Stop reading aloud"
                   title="Stop reading aloud (Shift+P)"
-                  onclick={stopCachedSpeech}
+                  onclick={() => stopCachedSpeech()}
                 >
                   Stop
                 </button>
                 <button
                   type="button"
                   class="btn preset-tonal min-h-11 px-3 text-xs"
-                  disabled={cachedSpeechBlockIndex <= 0}
+                  aria-disabled={cachedSpeechPrevDisabled}
                   aria-label="Previous spoken block"
                   title="Previous spoken block (←)"
-                  onclick={() => skipCachedSpeechBlock(-1)}
+                  onclick={(event) => {
+                    if (
+                      guardAriaDisabledClick(event, cachedSpeechPrevDisabled)
+                    ) {
+                      return;
+                    }
+                    skipCachedSpeechBlock(-1);
+                  }}
+                  onkeydown={(event) => {
+                    guardAriaDisabledKeydown(event, cachedSpeechPrevDisabled);
+                  }}
                 >
                   Previous
                 </button>
                 <button
                   type="button"
                   class="btn preset-tonal min-h-11 px-3 text-xs"
-                  disabled={cachedSpeechBlockIndex >=
-                    cachedSpeechBlocks.length - 1}
+                  aria-disabled={cachedSpeechNextDisabled}
                   aria-label="Next spoken block"
                   title="Next spoken block (→)"
-                  onclick={() => skipCachedSpeechBlock(1)}
+                  onclick={(event) => {
+                    if (
+                      guardAriaDisabledClick(event, cachedSpeechNextDisabled)
+                    ) {
+                      return;
+                    }
+                    skipCachedSpeechBlock(1);
+                  }}
+                  onkeydown={(event) => {
+                    guardAriaDisabledKeydown(event, cachedSpeechNextDisabled);
+                  }}
                 >
                   Next
                 </button>
@@ -4625,10 +4776,20 @@
               <button
                 type="button"
                 class="btn preset-tonal min-h-11 px-3 text-xs"
-                disabled={cachedSpeechRate <= MIN_SPEECH_RATE}
+                aria-disabled={cachedSpeechSlowerDisabled}
                 aria-label="Slower speech speed"
                 title="Decrease speech speed (,)"
-                onclick={() => adjustCachedSpeechRate(-SPEECH_RATE_STEP)}
+                onclick={(event) => {
+                  if (
+                    guardAriaDisabledClick(event, cachedSpeechSlowerDisabled)
+                  ) {
+                    return;
+                  }
+                  adjustCachedSpeechRate(-SPEECH_RATE_STEP);
+                }}
+                onkeydown={(event) => {
+                  guardAriaDisabledKeydown(event, cachedSpeechSlowerDisabled);
+                }}
               >
                 Slower
               </button>
@@ -4642,10 +4803,20 @@
               <button
                 type="button"
                 class="btn preset-tonal min-h-11 px-3 text-xs"
-                disabled={cachedSpeechRate >= MAX_SPEECH_RATE}
+                aria-disabled={cachedSpeechFasterDisabled}
                 aria-label="Faster speech speed"
                 title="Increase speech speed (.)"
-                onclick={() => adjustCachedSpeechRate(SPEECH_RATE_STEP)}
+                onclick={(event) => {
+                  if (
+                    guardAriaDisabledClick(event, cachedSpeechFasterDisabled)
+                  ) {
+                    return;
+                  }
+                  adjustCachedSpeechRate(SPEECH_RATE_STEP);
+                }}
+                onkeydown={(event) => {
+                  guardAriaDisabledKeydown(event, cachedSpeechFasterDisabled);
+                }}
               >
                 Faster
               </button>
@@ -4830,47 +5001,36 @@
             role="group"
             aria-label="Offline article actions"
           >
-            <button
-              type="button"
-              class="btn preset-tonal min-h-11 px-3"
-              disabled={cachedActionPending}
+            <SpinnerButton
+              baseClass="btn preset-tonal inline-flex min-h-11 items-center justify-center gap-2 px-3"
+              busy={cachedActionPending}
+              ariaDisabled={cachedActionPending}
+              label={cachedArticle.read ? 'Mark unread' : 'Mark read'}
               onclick={() =>
-                updateCachedArticle(cachedArticle?.read ? 'unread' : 'read')}
-            >
-              {cachedArticle.read ? 'Mark unread' : 'Mark read'}
-            </button>
-            <button
-              type="button"
-              class="btn preset-tonal min-h-11 px-3"
-              disabled={cachedActionPending}
-              onclick={() =>
-                updateCachedArticle(cachedArticle?.saved ? 'unsave' : 'save')}
-            >
-              {cachedArticle.saved ? 'Unsave' : 'Save'}
-            </button>
-            <button
-              type="button"
-              class="btn preset-tonal min-h-11 px-3"
-              disabled={cachedActionPending}
-              onclick={() =>
-                updateCachedArticle(
-                  (cachedArticle?.hidden &&
-                    cachedArticle?.hide_reason !== 'hide_on_open' &&
-                    !cachedArticle?.hide_on_open) ||
-                    cachedArticle?.rejected ||
-                    cachedArticle?.thumbs_down
-                    ? 'restore'
-                    : 'hide',
+                void updateCachedArticle(
+                  cachedArticle?.read ? 'unread' : 'read',
                 )}
-            >
-              {(cachedArticle.hidden &&
-                cachedArticle.hide_reason !== 'hide_on_open' &&
-                !cachedArticle.hide_on_open) ||
-              cachedArticle.rejected ||
-              cachedArticle.thumbs_down
-                ? 'Restore'
-                : 'Hide'}
-            </button>
+            />
+            <SpinnerButton
+              baseClass="btn preset-tonal inline-flex min-h-11 items-center justify-center gap-2 px-3"
+              busy={cachedActionPending}
+              ariaDisabled={cachedActionPending}
+              label={cachedArticle.saved ? 'Unsave' : 'Save'}
+              onclick={() =>
+                void updateCachedArticle(
+                  cachedArticle?.saved ? 'unsave' : 'save',
+                )}
+            />
+            <SpinnerButton
+              baseClass="btn preset-tonal inline-flex min-h-11 items-center justify-center gap-2 px-3"
+              busy={cachedActionPending}
+              ariaDisabled={cachedActionPending}
+              label={isCachedArticleHidden ? 'Restore' : 'Hide'}
+              onclick={() =>
+                void updateCachedArticle(
+                  isCachedArticleHidden ? 'restore' : 'hide',
+                )}
+            />
             {#if cachedArticleSourceHref}
               <a
                 href={cachedArticleSourceHref}

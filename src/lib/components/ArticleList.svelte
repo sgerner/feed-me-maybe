@@ -170,6 +170,8 @@
     findArticleCardControl,
     findElementById,
     focusContentElement,
+    guardAriaDisabledClick,
+    guardAriaDisabledKeydown,
     isBodyOrMissingFocus,
     isFocusWithin,
     restorePaginationFocus,
@@ -297,7 +299,13 @@
     emptyMessage?: string;
     emptyCtaHref?: string | null;
     emptyCtaLabel?: string;
-    emptyCtaAction?: (() => void) | null;
+    emptyCtaAction?:
+      | ((
+          event?: MouseEvent & {
+            currentTarget: EventTarget & HTMLButtonElement;
+          },
+        ) => void)
+      | null;
   } = $props();
 
   const openCachedArticle = getContext<
@@ -1621,6 +1629,34 @@
 
     let removedOptimistically = false;
     let removalFocusGuard: FocusGuard | null = null;
+    let inPlaceOrigin: HTMLElement | null = null;
+    let inPlaceControl: ArticleCardControlDescriptor | null = null;
+    let inPlaceFocusGuard: FocusGuard | null = null;
+    const restoreInPlaceFocus = async (onlyIfLost = false) => {
+      if (
+        !inPlaceFocusGuard?.hadFocus ||
+        removedOptimistically ||
+        typeof document === 'undefined'
+      ) {
+        return;
+      }
+      await tick();
+      if (typeof document === 'undefined') return;
+      if (
+        onlyIfLost &&
+        !isBodyOrMissingFocus(document.activeElement, document)
+      ) {
+        return;
+      }
+      inPlaceFocusGuard.restore(
+        [
+          () => (inPlaceOrigin?.isConnected ? inPlaceOrigin : null),
+          () => findArticleCardControl(articleId, inPlaceControl, document),
+          () => findArticleCardAnchor(articleId, document),
+        ],
+        { preventScroll: true },
+      );
+    };
     if (shouldRemove && previousArticle) {
       removedOptimistically = true;
       const card = document.getElementById(`article-${articleId}`);
@@ -1643,9 +1679,27 @@
         restoreFocusAfterCardRemoval(removalFocusGuard, articleIndex);
       }
     } else if (nextArticle) {
-      articles = articles.map((item: Article) =>
-        item.id === articleId ? nextArticle : item,
-      );
+      const card = document.getElementById(`article-${articleId}`);
+      const activeEl =
+        typeof document !== 'undefined' &&
+        document.activeElement instanceof HTMLElement
+          ? document.activeElement
+          : null;
+      if (card && activeEl && card.contains(activeEl)) {
+        inPlaceOrigin = activeEl;
+        inPlaceControl = captureArticleCardControl(activeEl, document);
+        inPlaceFocusGuard = createFocusGuard(activeEl, { doc: document });
+      }
+      if (inPlaceFocusGuard?.hadFocus) {
+        skipEffectFocusCapture = true;
+      }
+      try {
+        articles = articles.map((item: Article) =>
+          item.id === articleId ? nextArticle : item,
+        );
+      } finally {
+        skipEffectFocusCapture = false;
+      }
     }
 
     try {
@@ -1788,6 +1842,7 @@
             articles = articles.map((item: Article) =>
               item.id === articleId ? reconciledArticle : item,
             );
+            await restoreInPlaceFocus(true);
           }
         }
         if (
@@ -1868,6 +1923,7 @@
           articles = articles.map((item: Article) =>
             item.id === articleId ? previousArticle : item,
           );
+          await restoreInPlaceFocus(true);
         }
       }
       if (!isUnauthorizedError(err)) {
@@ -1877,7 +1933,11 @@
     } finally {
       const { [articleId]: _pending, ...rest } = pendingArticleIds;
       pendingArticleIds = rest;
-      if (removedOptimistically) void tick().then(maybeLoadMore);
+      if (removedOptimistically) {
+        void tick().then(maybeLoadMore);
+      } else if (inPlaceFocusGuard?.hadFocus) {
+        await restoreInPlaceFocus(true);
+      }
     }
   }
 
@@ -4108,7 +4168,7 @@
     {#if resolvedEmptyCtaAction}
       <button
         type="button"
-        onclick={resolvedEmptyCtaAction}
+        onclick={(event) => resolvedEmptyCtaAction(event)}
         class="btn preset-filled-primary-500 inline-flex items-center gap-2"
       >
         <svg
@@ -4460,12 +4520,17 @@
                   article.boosted
                     ? 'border-primary-500/40 bg-primary-500/20 shadow-[0_0_0_1px_rgba(59,130,246,0.2)]'
                     : 'border-primary-500/20 bg-primary-500/10'}"
-                  disabled={isPending}
+                  aria-disabled={isPending}
+                  aria-busy={isPending}
                   onpointerdown={(e) => e.stopPropagation()}
                   onpointerup={(e) => e.stopPropagation()}
                   onclick={(e) => {
+                    if (guardAriaDisabledClick(e, isPending)) return;
                     e.stopPropagation();
                     void interact(article.id, 'boost');
+                  }}
+                  onkeydown={(e) => {
+                    guardAriaDisabledKeydown(e, isPending);
                   }}
                   aria-label="Keep &amp; boost {article.title}"
                   title="Restore to feeds and strongly boost relevance"
@@ -4502,12 +4567,17 @@
                   <button
                     type="button"
                     class="card-action-btn card-action-desktop"
-                    disabled={isPending}
+                    aria-disabled={isPending}
+                    aria-busy={isPending}
                     onpointerdown={(e) => e.stopPropagation()}
                     onpointerup={(e) => e.stopPropagation()}
                     onclick={(e) => {
+                      if (guardAriaDisabledClick(e, isPending)) return;
                       e.stopPropagation();
                       void interact(article.id, 'restore');
+                    }}
+                    onkeydown={(e) => {
+                      guardAriaDisabledKeydown(e, isPending);
                     }}
                     aria-label="Restore {article.title}"
                     title="Restore article"
@@ -4534,12 +4604,17 @@
                   <button
                     type="button"
                     class="card-action-btn card-action-desktop"
-                    disabled={isPending}
+                    aria-disabled={isPending}
+                    aria-busy={isPending}
                     onpointerdown={(e) => e.stopPropagation()}
                     onpointerup={(e) => e.stopPropagation()}
                     onclick={(e) => {
+                      if (guardAriaDisabledClick(e, isPending)) return;
                       e.stopPropagation();
                       void interact(article.id, 'hide');
+                    }}
+                    onkeydown={(e) => {
+                      guardAriaDisabledKeydown(e, isPending);
                     }}
                     aria-label="Hide {article.title}"
                     title="Hide article (h)"
@@ -4677,12 +4752,17 @@
                     class:card-action-btn-disliked={Boolean(
                       article.thumbs_down || article.rejected,
                     )}
-                    disabled={isPending}
+                    aria-disabled={isPending}
+                    aria-busy={isPending}
                     onpointerdown={(e) => e.stopPropagation()}
                     onpointerup={(e) => e.stopPropagation()}
                     onclick={(e) => {
+                      if (guardAriaDisabledClick(e, isPending)) return;
                       e.stopPropagation();
                       void interact(article.id, 'thumbs_down');
+                    }}
+                    onkeydown={(e) => {
+                      guardAriaDisabledKeydown(e, isPending);
                     }}
                     aria-label="Dislike and hide {article.title}"
                     title="Dislike and hide article"
