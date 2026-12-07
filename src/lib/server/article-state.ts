@@ -1724,7 +1724,10 @@ export function applyArticleState(
               articleId: change.articleId,
               interactionType: 'hide',
               timestamp: now,
-              metadata: '{"auto":true,"reason":"hide_on_open"}',
+              metadata: interactionMetadata(operationId, idempotencyKey, {
+                auto: true,
+                reason: 'hide_on_open',
+              }),
             });
           }
         }
@@ -2219,8 +2222,12 @@ function restoreInteractionsUndoneByBatch(
   const restorableEvents: Array<{ deltas: unknown; timestamp: number }> = [];
   matchedRows.forEach((row, index) => {
     const metadata = parsedMetadataByRow[index];
+    const hasActiveDeltas =
+      Array.isArray(metadata.preference_deltas) &&
+      metadata.preference_deltas.length > 0;
     const isNonEvidenceMarker =
-      Boolean(metadata.auto) || Boolean(metadata.training_reset_at);
+      Boolean(metadata.auto) ||
+      (Boolean(metadata.training_reset_at) && !hasActiveDeltas);
     if (
       !isNonEvidenceMarker &&
       reversibleTypes.has(row.interaction_type as InteractionType)
@@ -2247,8 +2254,12 @@ function restoreInteractionsUndoneByBatch(
     const metadata = parsedMetadataByRow[index] || {};
     delete metadata.undone_at;
     delete metadata.undo_operation_id;
+    const hasActiveDeltas =
+      Array.isArray(metadata.preference_deltas) &&
+      metadata.preference_deltas.length > 0;
     const isNonEvidenceMarker =
-      Boolean(metadata.auto) || Boolean(metadata.training_reset_at);
+      Boolean(metadata.auto) ||
+      (Boolean(metadata.training_reset_at) && !hasActiveDeltas);
     if (isNonEvidenceMarker) {
       delete metadata.preference_deltas;
     } else if (deltasByRowIndex.has(index)) {
@@ -2359,6 +2370,7 @@ export function undoArticleState(
       const pendingArticleRestores: ArticleStateUpdateRow[] = [];
       const operationsByArticle = new Map<string, string>();
       const autoHideArticlesToClear: string[] = [];
+      const unreadRestoredArticleIds: string[] = [];
       const reversedFeatures = new Set<string>();
       let canUnhideSiblings = false;
       let hasExplicitUndoChange = false;
@@ -2546,6 +2558,9 @@ export function undoArticleState(
         if (!restoredState.hidden && current.hidden) {
           autoHideArticlesToClear.push(row.article_id);
         }
+        if (after.read && !restoredState.read && !restoredState.hidden) {
+          unreadRestoredArticleIds.push(row.article_id);
+        }
         currentStates.set(row.article_id, {
           ...restoredState,
           stateVersion: current.stateVersion + 1,
@@ -2645,6 +2660,11 @@ export function undoArticleState(
       )) {
         reversedFeatures.add(key);
       }
+      batchMarkOpenAutoHideUndone(
+        unreadRestoredArticleIds,
+        undoOperationId,
+        now,
+      );
       for (const key of restoreInteractionsUndoneByBatch(operationsByArticle)) {
         reversedFeatures.add(key);
       }
