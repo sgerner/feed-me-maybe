@@ -1424,4 +1424,156 @@ describe('/articles/[id]/+page.server load', () => {
     };
     expect(row).toEqual({ read: 0, hidden: 0, saved: 1 });
   });
+
+  it('preserves saved-article protection, upgrade length checks, and verified archive reuse when stored prose mentions Cloudflare, reCAPTCHA, or security check', async () => {
+    const archiveMod = await import('#lib/server/archive.ts');
+    const {
+      applyArticleContentUpgrade,
+      crawlAndSaveArticleFullText,
+      hasNonEmptyArticleBody,
+      isArticleBlockedForBackgroundCrawl,
+      shouldExtractArticleFullText,
+    } = await import('#lib/server/feed/article-crawl.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { load } = await import('./+page.server');
+    const db = getDb();
+    const now = Date.now();
+
+    const storedChallengeProseBody =
+      '<p>Take just a moment to review our Cloudflare and reCAPTCHA configuration after the annual security check with Ray ID diagnostics enabled across all edge nodes.</p><p>This saved article has plenty of legitimate editorial content that must never be treated as an empty or challenged stub.</p>';
+    const richMediaCloudflareBody =
+      '<figure><img src="https://cdnjs.cloudflare.com/ajax/libs/hero.png" alt="" /></figure>';
+
+    // 1. hasNonEmptyArticleBody accepts valid text mentioning challenge terms and rich-media Cloudflare URLs
+    expect(hasNonEmptyArticleBody(storedChallengeProseBody)).toBe(true);
+    expect(hasNonEmptyArticleBody(richMediaCloudflareBody)).toBe(true);
+    expect(hasNonEmptyArticleBody('')).toBe(false);
+    expect(
+      hasNonEmptyArticleBody(
+        '<p>Verify you are a human. Enable JavaScript and cookies to continue.</p>',
+      ),
+    ).toBe(false);
+
+    // 2. Saved-article guards stay active in shouldExtractArticleFullText, isArticleBlockedForBackgroundCrawl, crawlAndSaveArticleFullText, and resolveAppModeCrawl
+    expect(
+      shouldExtractArticleFullText({
+        saved: 1,
+        body_origin: 'summary',
+        summary: 'Short summary',
+        content: storedChallengeProseBody,
+      }),
+    ).toBe(false);
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at)
+       VALUES ('feed-cf-guard', 'https://example.com/rss', 'CF Guard Feed', 1, 1, ?, ?)`,
+    ).run(now, now);
+
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, read, saved, hidden, state_version, fetched_at, created_at, updated_at)
+       VALUES (?, 'feed-cf-guard', 'https://example.com/saved-cf', 'Saved CF Article', 'Short summary.', ?, 'summary', 0, 1, 1, 0, ?, ?, ?),
+              (?, 'feed-cf-guard', 'https://example.com/upgrade-cf', 'Upgrade CF Article', 'Short summary.', ?, 'crawled', 0, 0, 0, 0, ?, ?, ?),
+              (?, 'feed-cf-guard', 'https://example.com/archive-cf', 'Archive CF Article', 'Short summary.', ?, 'crawled', 0, 0, 0, 0, ?, ?, ?)`,
+    ).run(
+      'art-saved-cf',
+      storedChallengeProseBody,
+      now,
+      now,
+      now,
+      'art-upgrade-cf',
+      storedChallengeProseBody,
+      now,
+      now,
+      now,
+      'art-archive-cf',
+      storedChallengeProseBody,
+      now,
+      now,
+      now,
+    );
+
+    expect(
+      isArticleBlockedForBackgroundCrawl({
+        id: 'art-saved-cf',
+        read: 0,
+        saved: 1,
+        hidden: 1,
+        content: storedChallengeProseBody,
+        rejected: 0,
+        thumbs_down: 0,
+        cleared_at: null,
+      }),
+    ).toBe(true);
+
+    const publisherSpy = vi.spyOn(archiveMod, 'fetchPublisherArticle');
+    const archiveSpy = vi.spyOn(archiveMod, 'fetchArchivedArticle');
+    try {
+      const skipOutcome = await crawlAndSaveArticleFullText('art-saved-cf');
+      expect(skipOutcome).toMatchObject({
+        status: 'skipped',
+        upgraded: false,
+        reason: 'article_saved',
+      });
+      expect(publisherSpy).not.toHaveBeenCalled();
+
+      const appLoaded = (await load({
+        params: { id: 'art-saved-cf' },
+        locals: { sessionId: 'sess-1' },
+        url: new URL('http://localhost/articles/art-saved-cf?mode=app'),
+      } as never)) as { crawlStatus: string; article: { content: string } };
+      expect(appLoaded.crawlStatus).toBe('idle');
+      expect(appLoaded.article.content).toContain('Cloudflare and reCAPTCHA');
+      expect(publisherSpy).not.toHaveBeenCalled();
+
+      // 3. applyArticleContentUpgrade keeps real freshContentPlainText length and refuses shorter replacement
+      const upgradeResult = applyArticleContentUpgrade('art-upgrade-cf', {
+        content: '<p>Much shorter replacement snippet than stored body.</p>',
+        source: 'background_crawl',
+      });
+      expect(upgradeResult.upgraded).toBe(false);
+      const unchangedRow = db
+        .prepare('SELECT content FROM articles WHERE id = ?')
+        .get('art-upgrade-cf') as { content: string };
+      expect(unchangedRow.content).toContain('Cloudflare and reCAPTCHA');
+
+      // 4. Archive mode reuses findVerifiedArchiveCrawl when stored body mentions challenge terms
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, created_at, completed_at)
+         VALUES ('verified-cf-arch-job', 'article_crawl', 'completed', ?, ?, 1, 1, ?, ?)`,
+      ).run(
+        JSON.stringify({
+          articleId: 'art-archive-cf',
+          feedId: 'feed-cf-guard',
+        }),
+        JSON.stringify({
+          upgraded: true,
+          source: 'archive',
+          archiveUrl:
+            'https://archive.is/cf-snap/https://example.com/archive-cf',
+        }),
+        now,
+        now,
+      );
+
+      const archiveLoaded = (await load({
+        params: { id: 'art-archive-cf' },
+        locals: { sessionId: 'sess-1' },
+        url: new URL('http://localhost/articles/art-archive-cf?mode=archive'),
+      } as never)) as {
+        article: { content: string; archive_url?: string };
+        archiveFailed: boolean;
+      };
+      expect(archiveSpy).not.toHaveBeenCalled();
+      expect(archiveLoaded.archiveFailed).toBe(false);
+      expect(archiveLoaded.article.archive_url).toBe(
+        'https://archive.is/cf-snap/https://example.com/archive-cf',
+      );
+      expect(archiveLoaded.article.content).toContain(
+        'Cloudflare and reCAPTCHA',
+      );
+    } finally {
+      publisherSpy.mockRestore();
+      archiveSpy.mockRestore();
+    }
+  });
 });

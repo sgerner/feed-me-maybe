@@ -186,13 +186,7 @@ export function hasNonEmptyArticleBody(content: unknown): boolean {
       ? !archiveModule.isGarbageContent(raw)
       : true;
   }
-  return (
-    RICH_MEDIA_BODY_TAG_RE.test(raw) &&
-    ('isCloudflareChallenge' in archiveModule &&
-    typeof archiveModule.isCloudflareChallenge === 'function'
-      ? !archiveModule.isCloudflareChallenge(raw)
-      : true)
-  );
+  return RICH_MEDIA_BODY_TAG_RE.test(raw);
 }
 
 export function hasArticleBodyOriginColumn(db = getDb()): boolean {
