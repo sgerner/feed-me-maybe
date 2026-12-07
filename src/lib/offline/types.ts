@@ -199,6 +199,8 @@ export interface OfflineMutation {
   type: OfflineMutationType;
   hideOnOpen?: boolean;
   visibleArticleIds?: string[];
+  clearedRejection?: boolean;
+  cancelledOpen?: boolean;
   dedupeKey: string;
   sequence: number;
   queuedAt: number;
