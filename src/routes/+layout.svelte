@@ -102,7 +102,6 @@
     getUnreadToggleHref,
     isArticleStreamPathname,
     resolveAutoExpandedSidebarTargets,
-    setBrowseSourcesOpen,
     setSessionArticleSort,
     setSidebarUnreadOnly,
     SHELL_FEED_STATE_CONTEXT_KEY,

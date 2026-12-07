@@ -2244,9 +2244,13 @@ describe('offline PWA contract', () => {
 
       expect(digestEnv.heading.textContent).toBe('Tech Category Briefing');
       expect(digestEnv.results.textContent).toContain('Visible Tech Story');
-      expect(digestEnv.results.textContent).not.toContain(
+      // The offline briefing keeps hidden stories visible with a Hidden badge
+      // and a Restore control instead of dropping them.
+      expect(digestEnv.results.textContent).toContain(
         'Outbox Hidden Tech Story',
       );
+      expect(digestEnv.results.textContent).toContain('Hidden');
+      expect(digestEnv.results.textContent).toContain('Restore');
 
       const pausedFeedEnv = await bootOfflinePage({
         pathname: '/feeds/feed-paused',
@@ -4259,7 +4263,17 @@ describe('offline PWA contract', () => {
       );
       expect(fnStart).toBeGreaterThan(-1);
       expect(fnEnd).toBeGreaterThan(fnStart);
-      const fnJs = stripTypeScriptTypes(swSource.slice(fnStart, fnEnd));
+      const flattenStart = swSource.indexOf('function flattenDevalueData(');
+      const flattenEnd = swSource.indexOf(
+        'function buildOfflineArticlePayload(',
+        flattenStart,
+      );
+      expect(flattenStart).toBeGreaterThan(-1);
+      expect(flattenEnd).toBeGreaterThan(flattenStart);
+      const fnJs = stripTypeScriptTypes(
+        swSource.slice(flattenStart, flattenEnd) +
+          swSource.slice(fnStart, fnEnd),
+      );
       const buildResponse = vm.runInNewContext(
         fnJs + '\nbuildOfflineSvelteKitDataResponse;',
         { URL, Response },
@@ -4365,6 +4379,9 @@ describe('offline PWA contract', () => {
       };
       expect(digestJson.nodes[0]).toBeNull();
       expect(unflatten(digestJson.nodes[1]!.data)).toEqual({
+        windowDays: 7,
+        category: 'Tech',
+        feedId: null,
         offlineFallback: true,
       });
     });

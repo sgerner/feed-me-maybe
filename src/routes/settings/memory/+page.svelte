@@ -1046,14 +1046,14 @@
       id="reset-training-trigger"
       class="action-btn px-4 py-2 text-error-300"
       style="border-color: color-mix(in oklch, var(--color-error-500) 15%, transparent);"
-      aria-disabled={pending || !hasTrainingHistory}
+      disabled={!hasTrainingHistory}
+      aria-disabled={pending}
       onclick={(event) => {
         if (guardAriaDisabledClick(event, pending || !hasTrainingHistory))
           return;
         void promptResetTraining();
       }}
-      onkeydown={(event) =>
-        guardAriaDisabledKeydown(event, pending || !hasTrainingHistory)}
+      onkeydown={(event) => guardAriaDisabledKeydown(event, pending)}
     >
       <svg
         xmlns="http://www.w3.org/2000/svg"

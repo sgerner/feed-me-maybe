@@ -542,6 +542,7 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
         'export const OFFLINE_OUTBOX_CHANGE_EVENT = "feed-me-maybe:offline-outbox-change";',
         'export const OFFLINE_PRIVATE_DATA_CLEARED_EVENT = "feed-me-maybe:private-data-cleared";',
         'export const OFFLINE_ARTICLES_CHANGED_EVENT = "feed-me-maybe:offline-articles-changed";',
+        'export const THEMES = [{ name: "cerberus", label: "Cerberus", themeColor: "#121212" }];',
         'export const themeStore = { current: "cerberus", set() {}, init() {} };',
       ].join('\n'),
       'utf8',

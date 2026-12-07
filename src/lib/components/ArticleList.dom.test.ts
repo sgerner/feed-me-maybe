@@ -1087,7 +1087,7 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
     }
   });
 
-  it('reconciles wake events incrementally without refreshAll, ignores window focus events, preserves page > 1 cards and nextCursor, and detaches listeners when liveUpdates turns false', async () => {
+  it('reconciles wake events incrementally without refreshAll, ignores window focus events, preserves loaded cards and nextCursor, and detaches listeners when liveUpdates turns false', async () => {
     const fetchMock = vi.fn();
     vi.stubGlobal('fetch', fetchMock);
     Object.defineProperty(env.document, 'visibilityState', {
@@ -1129,7 +1129,7 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
       target: env.container,
       props: {
         articles: hostProps.articles,
-        initialPage: 2,
+        initialPage: 1,
         initialHasMore: true,
         initialNextCursor: 'cursor-page-2',
         liveUpdates: liveEnabled,

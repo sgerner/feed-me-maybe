@@ -1698,7 +1698,7 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
               id: 'feed-tech',
               title: 'Tech Dispatch',
               icon_url: null,
-              category: 'Tech',
+              category: '',
               unread_count: 4,
               url: 'https://example.com/feed-tech.xml',
               enabled: 1,

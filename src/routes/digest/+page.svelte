@@ -3512,8 +3512,7 @@
               </span>
             </summary>
             <div class="mt-4 space-y-4">
-              {#each digest.themes as theme, themeIndex (`${themeIndex}:${theme.name.toLowerCase()}`)}<div
-                >
+              {#each digest.themes as theme, themeIndex (`${themeIndex}:${theme.name.toLowerCase()}`)}<div>
                   <div class="text-sm font-semibold text-surface-100">
                     {theme.name}
                   </div>
