@@ -2339,10 +2339,12 @@ type JobRunControl = {
   feedBudget: number;
   crawlBudget: number;
   scoringBudget: number;
+  jevBudget: number;
   webhookBudget: number;
   feedProcessed: number;
   crawlProcessed: number;
   scoringProcessed: number;
+  jevProcessed: number;
   webhookProcessed: number;
   crawlProcessedByFeed: Map<string, number>;
   allowedTypes: Set<string> | null;
@@ -11125,6 +11127,8 @@ export function wakeActiveWorker(
   } else {
     runControl.allowedTypes = null;
   }
+  const jevAllowed =
+    options.types === undefined || options.types.includes(JEV_PROCESS_JOB_TYPE);
   if (options.maxJobs !== undefined) {
     const budget = Math.max(1, Math.floor(options.maxJobs));
     runControl.feedBudget = Math.max(
@@ -11140,15 +11144,29 @@ export function wakeActiveWorker(
       runControl.scoringBudget,
       runControl.scoringProcessed + budget,
     );
+    if (jevAllowed) {
+      runControl.jevBudget = Math.max(
+        runControl.jevBudget,
+        runControl.jevProcessed + Math.min(budget, DEFAULT_JEV_JOBS_PER_RUN),
+      );
+    }
     runControl.webhookBudget = Math.max(
       runControl.webhookBudget,
       runControl.webhookProcessed + budget,
     );
-  } else if (claimableJobId) {
-    runControl.feedBudget = Math.max(
-      runControl.feedBudget,
-      runControl.feedProcessed + runControl.targetedFeedJobIds.size,
-    );
+  } else {
+    if (claimableJobId) {
+      runControl.feedBudget = Math.max(
+        runControl.feedBudget,
+        runControl.feedProcessed + runControl.targetedFeedJobIds.size,
+      );
+    }
+    if (jevAllowed) {
+      runControl.jevBudget = Math.max(
+        runControl.jevBudget,
+        runControl.jevProcessed + DEFAULT_JEV_JOBS_PER_RUN,
+      );
+    }
   }
   if (
     options.types === undefined ||
@@ -11345,7 +11363,6 @@ async function runDueJobsInternal(
     failed: 0,
     recovered: { ...recovered },
   };
-  let jevExecutions = 0;
 
   function promoteReadyFeedFollowUp(feedId: string, settledNow: number): void {
     if (!feedId) return;
@@ -11402,13 +11419,14 @@ async function runDueJobsInternal(
     const { job } = task;
     try {
       const settled = await settleClaimedJobWithOutput(job, getNow);
+      if (task.released) return;
       task.disposition = settled.disposition;
       task.output = settled.output;
       if (settled.disposition !== 'superseded') {
         result[settled.disposition] += 1;
       }
     } finally {
-      if (job.type === FEED_FETCH_JOB_TYPE) {
+      if (!task.released && job.type === FEED_FETCH_JOB_TYPE) {
         const feedId =
           typeof (job.payload as FeedFetchJobPayload).feedId === 'string'
             ? (job.payload as FeedFetchJobPayload).feedId
@@ -11503,9 +11521,11 @@ async function runDueJobsInternal(
             midRecovered.fetchLogsRecovered;
           crawlBackfillDirty = true;
           const db = getDb();
-          for (const task of activeTasks.values()) {
+          for (const [work, task] of activeTasks.entries()) {
             if (!task.released && !isActiveJobAttempt(task.job, db)) {
               releaseTaskSlot(task, checkNow);
+              pending.delete(work);
+              activeTasks.delete(work);
             }
           }
         }
@@ -11534,7 +11554,7 @@ async function runDueJobsInternal(
         !activeJev &&
         canClaimScoring() &&
         isRankingProviderConfigured() &&
-        jevExecutions < DEFAULT_JEV_JOBS_PER_RUN;
+        control.jevProcessed < control.jevBudget;
       if (control.dirtyBackfill) {
         control.dirtyBackfill = false;
         crawlBackfillDirty ||= isTypeAllowed(ARTICLE_CRAWL_JOB_TYPE);
@@ -11568,7 +11588,7 @@ async function runDueJobsInternal(
             scoringNow,
             DEFAULT_JEV_QUEUE_CAPACITY,
           );
-          if (jevExecutions < DEFAULT_JEV_JOBS_PER_RUN) {
+          if (control.jevProcessed < control.jevBudget) {
             enqueueJevBackfill({ now: getNow() });
           }
         }
@@ -11622,8 +11642,12 @@ async function runDueJobsInternal(
       }
       if (!job) {
         if (!pending.size) break;
+        let woken = false;
         const wake = new Promise<void>((resolve) => {
-          control.wake = resolve;
+          control.wake = () => {
+            woken = true;
+            resolve();
+          };
         });
         if (control.onParkCallbacks.size > 0) {
           const callbacks = [...control.onParkCallbacks];
@@ -11636,9 +11660,42 @@ async function runDueJobsInternal(
             }
           }
         }
+        let leaseTimer: ReturnType<typeof setTimeout> | null = null;
+        const racePromises: Array<Promise<void>> = [wake, ...pending];
+        if (!woken && control.pinnedNow === null && activeTasks.size > 0) {
+          let earliestLeaseDeadline = Number.POSITIVE_INFINITY;
+          for (const task of activeTasks.values()) {
+            if (task.released) continue;
+            const startedAt = Number(task.job.startedAt ?? task.job.createdAt);
+            const deadline = startedAt + leaseMsForJobType(task.job.type);
+            if (deadline < earliestLeaseDeadline) {
+              earliestLeaseDeadline = deadline;
+            }
+          }
+          if (Number.isFinite(earliestLeaseDeadline)) {
+            const delayMs = Math.max(0, earliestLeaseDeadline - getNow());
+            racePromises.push(
+              new Promise<void>((resolve) => {
+                leaseTimer = setTimeout(resolve, delayMs);
+                if (
+                  typeof leaseTimer === 'object' &&
+                  leaseTimer !== null &&
+                  'unref' in leaseTimer &&
+                  typeof leaseTimer.unref === 'function'
+                ) {
+                  leaseTimer.unref();
+                }
+              }),
+            );
+          }
+        }
         try {
-          await Promise.race([wake, ...pending]);
+          await Promise.race(racePromises);
         } finally {
+          if (leaseTimer !== null) {
+            clearTimeout(leaseTimer);
+            leaseTimer = null;
+          }
           control.wake = undefined;
         }
         continue;
@@ -11667,7 +11724,7 @@ async function runDueJobsInternal(
       } else {
         control.scoringProcessed += 1;
         if (isJev) {
-          jevExecutions += 1;
+          control.jevProcessed += 1;
           activeJev = true;
         } else {
           activeAi = true;
@@ -11683,10 +11740,14 @@ async function runDueJobsInternal(
       };
       const work = processJob(task)
         .catch((error: unknown) => {
-          workerFailure ??= { error };
+          if (!task.released) {
+            workerFailure ??= { error };
+          }
         })
         .finally(() => {
-          releaseTaskSlot(task, getNow());
+          if (!task.released) {
+            releaseTaskSlot(task, getNow());
+          }
           pending.delete(work);
           activeTasks.delete(work);
         });
@@ -11715,7 +11776,7 @@ async function runDueJobsInternal(
     isTypeAllowed(JEV_PROCESS_JOB_TYPE) &&
     (jevBackfillDirty ||
       control.scoringProcessed >= control.scoringBudget ||
-      jevExecutions >= DEFAULT_JEV_JOBS_PER_RUN);
+      control.jevProcessed >= control.jevBudget);
   if (needExitCrawlBackfill || needExitAiBackfill || needExitJevBackfill) {
     const finalNow = getNow();
     if (needExitCrawlBackfill) {
@@ -11763,10 +11824,12 @@ export function runDueJobs(
     feedBudget: budget,
     crawlBudget: budget,
     scoringBudget: budget,
+    jevBudget: DEFAULT_JEV_JOBS_PER_RUN,
     webhookBudget: budget,
     feedProcessed: 0,
     crawlProcessed: 0,
     scoringProcessed: 0,
+    jevProcessed: 0,
     webhookProcessed: 0,
     crawlProcessedByFeed: new Map(),
     allowedTypes: options.types ? new Set(options.types) : null,
@@ -11780,9 +11843,21 @@ export function runDueJobs(
     dirtyBackfill: false,
     onParkCallbacks: new Set(options.onPark ? [options.onPark] : []),
   };
-  activeRun = runDueJobsInternal(options, runControl).finally(() => {
+  const currentControl = runControl;
+  activeRun = runDueJobsInternal(options, currentControl).finally(() => {
     activeRun = null;
     runControl = null;
+    if (currentControl.onParkCallbacks.size > 0) {
+      const callbacks = [...currentControl.onParkCallbacks];
+      currentControl.onParkCallbacks.clear();
+      for (const cb of callbacks) {
+        try {
+          cb();
+        } catch {
+          // Ignore listener errors so the worker loop stays resilient.
+        }
+      }
+    }
     feedFetchSettledHandler?.();
   });
   return activeRun;
