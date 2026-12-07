@@ -1,6 +1,5 @@
 import { getDb } from '#lib/server/db/index.ts';
 import {
-  listPinnedSavedSearches,
   listSavedSearches,
   type SavedSearch,
 } from '#lib/server/saved-searches.ts';
@@ -18,6 +17,7 @@ export const load: LayoutServerLoad = async ({ locals, depends, url }) => {
       pausedFeeds: 0,
       feedCategories: [],
       sessionId: undefined,
+      setupComplete: false,
       userId: 'admin',
     };
   }
@@ -60,18 +60,7 @@ export const load: LayoutServerLoad = async ({ locals, depends, url }) => {
     url?.pathname === '/search' ||
     Boolean(url?.pathname?.startsWith('/search/'));
   let pinnedSearches: SavedSearch[];
-  let savedSearches: Array<{
-    id: string;
-    name: string;
-    query: string;
-    description?: string | null;
-    sort: 'relevance' | 'recent';
-    pinned: boolean;
-    unreadCount?: number;
-    totalCount?: number;
-    createdAt?: number;
-    updatedAt?: number;
-  }>;
+  let savedSearches: SavedSearch[];
 
   if (locals.savedSearches || isSearchRoute) {
     const fullSaved = (locals.savedSearches ??= listSavedSearches());
@@ -80,42 +69,14 @@ export const load: LayoutServerLoad = async ({ locals, depends, url }) => {
     );
     savedSearches = fullSaved;
   } else {
-    pinnedSearches = locals.pinnedSearches ??= listPinnedSavedSearches();
-    const pinnedById = new Map(pinnedSearches.map((item) => [item.id, item]));
-    const savedSearchRows = db
-      .prepare(
-        `
-        SELECT id, name, query, description, sort, pinned, created_at, updated_at
-        FROM saved_searches
-        ORDER BY pinned DESC, lower(name) ASC, updated_at DESC
-      `,
-      )
-      .all() as Array<{
-      id: string;
-      name: string;
-      query: string;
-      description: string | null;
-      sort: string | null;
-      pinned: number;
-      created_at: number;
-      updated_at: number;
-    }>;
-    savedSearches = savedSearchRows.map((row) => {
-      const pinnedItem = pinnedById.get(row.id);
-      return {
-        id: row.id,
-        name: row.name,
-        query: row.query,
-        description: row.description,
-        sort: (row.sort === 'recent' ? 'recent' : 'relevance') as
-          'relevance' | 'recent',
-        pinned: Boolean(row.pinned),
-        unreadCount: pinnedItem?.unreadCount,
-        totalCount: pinnedItem?.totalCount,
-        createdAt: row.created_at,
-        updatedAt: row.updated_at,
-      };
+    const shellSaved = listSavedSearches({
+      includeTotal: false,
+      includeReadOnlyTotal: true,
     });
+    pinnedSearches = locals.pinnedSearches ??= shellSaved.filter(
+      (search) => search.pinned,
+    );
+    savedSearches = shellSaved;
   }
 
   const feedSummary = db
@@ -148,15 +109,22 @@ export const load: LayoutServerLoad = async ({ locals, depends, url }) => {
     .prepare("SELECT value FROM app_settings WHERE key = 'hide_on_open'")
     .get() as { value: string } | undefined;
   const streamDefaults = getGlobalStreamDefaults(db);
+  const setupCompleteSetting = db
+    .prepare("SELECT value FROM app_settings WHERE key = 'setup_complete'")
+    .get() as { value: string } | undefined;
+  const totalFeeds = Number(feedSummary?.total_feeds || 0);
+  const setupComplete =
+    setupCompleteSetting?.value === 'true' || totalFeeds > 0;
 
   return {
     feeds,
-    totalFeeds: Number(feedSummary?.total_feeds || 0),
+    totalFeeds,
     pausedFeeds: Number(feedSummary?.paused_feeds || 0),
     feedCategories: categoryRows.map((row) => row.category),
     pinnedSearches,
     savedSearches,
     sessionId: locals.sessionId,
+    setupComplete,
     // This app currently has one local account by default; honour session-bound
     // user IDs on user switches while keeping the offline scope stable on expiry.
     userId: locals.userId || 'admin',

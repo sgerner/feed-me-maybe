@@ -37,11 +37,15 @@ export function buildSignInHref(
 export function isSignedInShellActive(
   sessionId: string | null | undefined,
   pathname = '',
+  setupComplete: boolean | null | undefined = true,
 ): boolean {
   return (
     Boolean(sessionId) &&
+    setupComplete !== false &&
     pathname !== '/login' &&
-    !pathname.startsWith('/login/')
+    !pathname.startsWith('/login/') &&
+    pathname !== '/onboarding' &&
+    !pathname.startsWith('/onboarding/')
   );
 }
 

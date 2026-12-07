@@ -6451,4 +6451,159 @@ describe('feed ingester identity and duplicate handling', () => {
       else process.env.JEV_API_KEY = originalJevApiKey;
     }
   });
+
+  it('preserves last_http_status on thrown catchOutcome errors, coalesces 304 headers, and distinguishes disabled guards from mid-fetch cancellations', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const loggingMod = await import('#lib/server/logging.ts');
+    const db = getDb();
+    const now = Date.now();
+    const errorSpy = vi.spyOn(loggingMod, 'recordAppError');
+
+    try {
+      // 1. Missing feed records app error and returns permanentFailure
+      const missingRes = await ingestFeed({ feedId: 'missing-feed-id' });
+      expect(missingRes).toEqual({
+        success: false,
+        articlesFound: 0,
+        articlesNew: 0,
+        error: 'Feed not found',
+        permanentFailure: true,
+      });
+      expect(errorSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          source: 'feed.ingester',
+          details: { feedId: 'missing-feed-id' },
+        }),
+      );
+
+      // 2. Entry disabled-feed guard includes error message, whereas mid-fetch disable omits error
+      db.prepare(
+        'INSERT INTO feeds (id, url, enabled, created_at, updated_at) VALUES (?, ?, 0, ?, ?), (?, ?, 1, ?, ?)',
+      ).run(
+        'feed-guard-disabled',
+        'https://disabled-guard.example/rss.xml',
+        now,
+        now,
+        'feed-mid-disable',
+        'https://mid-disable.example/rss.xml',
+        now,
+        now,
+      );
+      expect(await ingestFeed({ feedId: 'feed-guard-disabled' })).toEqual({
+        success: true,
+        articlesFound: 0,
+        articlesNew: 0,
+        skipped: true,
+        reason: 'feed_disabled',
+        status: 'completed',
+        error: 'Feed is disabled',
+      });
+
+      vi.mocked(fetchFeed).mockImplementationOnce(async () => {
+        db.prepare('UPDATE feeds SET enabled = 0 WHERE id = ?').run(
+          'feed-mid-disable',
+        );
+        return { success: true, items: [] };
+      });
+      const midCanceled = await ingestFeed({ feedId: 'feed-mid-disable' });
+      expect(midCanceled).toEqual({
+        success: true,
+        articlesFound: 0,
+        articlesNew: 0,
+        skipped: true,
+        reason: 'feed_disabled',
+        status: 'completed',
+      });
+      expect(midCanceled).not.toHaveProperty('error');
+
+      // 3. Non-redirect 304 preserves existing conditional headers via COALESCE when 304 omits them
+      db.prepare(
+        'INSERT INTO feeds (id, url, enabled, etag, last_modified_header, last_http_status, error_count, created_at, updated_at) VALUES (?, ?, 1, ?, ?, 200, 9, ?, ?)',
+      ).run(
+        'feed-catch-and-304',
+        'https://coalesce-catch.example/rss.xml',
+        '"kept-etag"',
+        'Wed, 03 Jan 2026 00:00:00 GMT',
+        now,
+        now,
+      );
+      vi.mocked(fetchFeed).mockResolvedValueOnce({
+        success: true,
+        notModified: true,
+        httpStatus: 304,
+        items: [],
+      });
+      expect(await ingestFeed({ feedId: 'feed-catch-and-304' })).toEqual({
+        success: true,
+        articlesFound: 0,
+        articlesNew: 0,
+        status: 'completed',
+        notModified: true,
+        aiEligibilityMutated: false,
+      });
+      expect(
+        db
+          .prepare(
+            'SELECT etag, last_modified_header, last_http_status, error_count FROM feeds WHERE id = ?',
+          )
+          .get('feed-catch-and-304'),
+      ).toEqual({
+        etag: '"kept-etag"',
+        last_modified_header: 'Wed, 03 Jan 2026 00:00:00 GMT',
+        last_http_status: 304,
+        error_count: 0,
+      });
+
+      // 4. Thrown catchOutcome error omits last_http_status from UPDATE feeds and suspends at 10 errors
+      db.prepare(
+        'UPDATE feeds SET error_count = 9, last_http_status = 200 WHERE id = ?',
+      ).run('feed-catch-and-304');
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, created_at)
+         VALUES ('job-nonforced', 'feed_fetch', 'queued', ?, ?),
+                ('job-forced', 'feed_fetch', 'queued', ?, ?)`,
+      ).run(
+        JSON.stringify({ feedId: 'feed-catch-and-304' }),
+        now,
+        JSON.stringify({ feedId: 'feed-catch-and-304', force: true }),
+        now,
+      );
+      vi.mocked(fetchFeed).mockRejectedValueOnce(new Error('Socket hang up'));
+      const catchRes = await ingestFeed({
+        feedId: 'feed-catch-and-304',
+        now,
+      });
+      expect(catchRes).toEqual({
+        success: false,
+        articlesFound: 0,
+        articlesNew: 0,
+        error: 'Socket hang up',
+        permanentFailure: true,
+      });
+      expect(
+        db
+          .prepare(
+            'SELECT error_count, last_http_status, poll_suspended_reason, last_fetch_status FROM feeds WHERE id = ?',
+          )
+          .get('feed-catch-and-304'),
+      ).toEqual({
+        error_count: 10,
+        last_http_status: 200,
+        poll_suspended_reason: 'error_limit',
+        last_fetch_status: 'error',
+      });
+      expect(
+        db
+          .prepare(
+            "SELECT id FROM jobs WHERE status = 'queued' ORDER BY id ASC",
+          )
+          .pluck()
+          .all(),
+      ).toEqual(['job-forced']);
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
 });

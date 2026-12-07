@@ -2229,7 +2229,11 @@
   let fallbackHydrationSeq = 0;
 
   async function appendCachedFallbackArticles(
-    options: { replace?: boolean; allowEmpty?: boolean } = {},
+    options: {
+      replace?: boolean;
+      allowEmpty?: boolean;
+      expectedPaginationKey?: string;
+    } = {},
   ): Promise<boolean> {
     if (!allowOfflineFallback) return false;
     const requestSeq = ++fallbackHydrationSeq;
@@ -2247,7 +2251,14 @@
             feedCategoryById,
             sort: sortOrder,
           });
-      if (liveUpdatesDisposed || suppressStorageWrites) return false;
+      if (
+        liveUpdatesDisposed ||
+        suppressStorageWrites ||
+        (options.expectedPaginationKey !== undefined &&
+          buildPaginationKey() !== options.expectedPaginationKey)
+      ) {
+        return false;
+      }
       if (options.replace) {
         if (requestSeq !== fallbackHydrationSeq || effectiveHasLiveSnapshot) {
           return false;
@@ -2346,6 +2357,68 @@
     }
   });
 
+  async function applyPaginationFocus(
+    focusGuard: FocusGuard | null,
+    requestPaginationKey: string,
+    options: {
+      firstNewItemId?: string | null;
+      failed?: boolean;
+      manualRetry?: boolean;
+      holdInterimFocus?: boolean;
+    } = {},
+  ): Promise<void> {
+    loadingMore = false;
+    retryingLoadMore = false;
+    if (!focusGuard || buildPaginationKey() !== requestPaginationKey) return;
+    await tick();
+    if (buildPaginationKey() !== requestPaginationKey) return;
+    if (!options.failed && options.holdInterimFocus && sentinelEl) {
+      if (focusGuard.focusInterim(() => sentinelEl, { preventScroll: true })) {
+        pendingPaginationFocusGuard = focusGuard;
+      }
+      return;
+    }
+    restorePaginationFocus({
+      guard: focusGuard,
+      ...(options.firstNewItemId !== undefined
+        ? { firstNewItemId: options.firstNewItemId }
+        : {}),
+      ...(options.failed !== undefined ? { failed: options.failed } : {}),
+      lastItemId: articles[articles.length - 1]?.id ?? null,
+      resolveItemAnchor: (id) => findArticleCardAnchor(id),
+      paginationButton: () => retryButtonEl,
+      fallbackTarget: () =>
+        options.failed || options.manualRetry
+          ? findElementById('main-content')
+          : (resolveEmptyStateFocusTarget() ?? findElementById('main-content')),
+    });
+    if (!options.failed) {
+      syncFocusedIndexFromDom();
+    }
+  }
+
+  async function handleLoadMoreFailure(
+    focusGuard: FocusGuard | null,
+    requestPaginationKey: string,
+    logArgs: readonly unknown[],
+    status?: number,
+  ): Promise<void> {
+    if (buildPaginationKey() !== requestPaginationKey) return;
+    console.error(...logArgs);
+    loadMoreError = true;
+    if (status === 401) {
+      markSessionExpired();
+      loadMoreUnauthorized = true;
+    } else if (allowOfflineFallback) {
+      await appendCachedFallbackArticles({
+        expectedPaginationKey: requestPaginationKey,
+      });
+    }
+    await applyPaginationFocus(focusGuard, requestPaginationKey, {
+      failed: true,
+    });
+  }
+
   async function loadMore(
     options: { manualRetry?: boolean; trigger?: HTMLElement | null } = {},
   ) {
@@ -2440,82 +2513,25 @@
         hasMore = result.hasMore;
         advanced = result.advanced;
         writeReaderQueue();
-        loadingMore = false;
-        retryingLoadMore = false;
-        if (focusGuard) {
-          await tick();
-          if (
+        await applyPaginationFocus(focusGuard, requestPaginationKey, {
+          firstNewItemId,
+          manualRetry,
+          holdInterimFocus:
             !manualRetry &&
             appendedArticles.length === 0 &&
             result.hasMore &&
-            articles.length === 0 &&
-            sentinelEl
-          ) {
-            if (
-              focusGuard.focusInterim(() => sentinelEl, { preventScroll: true })
-            ) {
-              pendingPaginationFocusGuard = focusGuard;
-            }
-          } else {
-            restorePaginationFocus({
-              guard: focusGuard,
-              firstNewItemId,
-              lastItemId: articles[articles.length - 1]?.id ?? null,
-              resolveItemAnchor: (id) => findArticleCardAnchor(id),
-              paginationButton: () => retryButtonEl,
-              fallbackTarget: () =>
-                manualRetry
-                  ? findElementById('main-content')
-                  : (resolveEmptyStateFocusTarget() ??
-                    findElementById('main-content')),
-            });
-            syncFocusedIndexFromDom();
-          }
-        }
+            articles.length === 0,
+        });
       } else {
-        console.error('Failed to load more articles', result.status);
-        loadMoreError = true;
-        if (result.status === 401) {
-          markSessionExpired();
-          loadMoreUnauthorized = true;
-        } else if (allowOfflineFallback) {
-          await appendCachedFallbackArticles();
-        }
-        loadingMore = false;
-        retryingLoadMore = false;
-        if (focusGuard && buildPaginationKey() === requestPaginationKey) {
-          await tick();
-          restorePaginationFocus({
-            guard: focusGuard,
-            failed: true,
-            lastItemId: articles[articles.length - 1]?.id ?? null,
-            resolveItemAnchor: (id) => findArticleCardAnchor(id),
-            paginationButton: () => retryButtonEl,
-            fallbackTarget: () => findElementById('main-content'),
-          });
-        }
+        await handleLoadMoreFailure(
+          focusGuard,
+          requestPaginationKey,
+          ['Failed to load more articles', result.status],
+          result.status,
+        );
       }
     } catch (err) {
-      if (buildPaginationKey() === requestPaginationKey) {
-        console.error(err);
-        loadMoreError = true;
-        if (allowOfflineFallback) {
-          await appendCachedFallbackArticles();
-        }
-        loadingMore = false;
-        retryingLoadMore = false;
-        if (focusGuard && buildPaginationKey() === requestPaginationKey) {
-          await tick();
-          restorePaginationFocus({
-            guard: focusGuard,
-            failed: true,
-            lastItemId: articles[articles.length - 1]?.id ?? null,
-            resolveItemAnchor: (id) => findArticleCardAnchor(id),
-            paginationButton: () => retryButtonEl,
-            fallbackTarget: () => findElementById('main-content'),
-          });
-        }
-      }
+      await handleLoadMoreFailure(focusGuard, requestPaginationKey, [err]);
     } finally {
       loadingMore = false;
       retryingLoadMore = false;
@@ -4079,7 +4095,8 @@
           onfocusin={() => (focusedIndex = i)}
           class="glass-card glass-card-hover article-card group relative flex min-h-[172px] flex-col overflow-visible p-0 md:min-h-[260px]"
           style="touch-action: pan-y; --swipe-offset: {swipeOffset}px;"
-          class:article-swiping={activeSwipeId === article.id}
+          class:article-swiping={activeSwipeId === article.id &&
+            swipeDirection === 'horizontal'}
           onpointerdown={(e) => handlePointerDown(e, article.id)}
           onpointermove={(e) => handlePointerMove(e, article.id)}
           onpointerup={(e) => handlePointerUp(e, article.id)}

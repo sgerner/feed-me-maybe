@@ -21,7 +21,7 @@
   const showImage = $derived(
     normalizedSrc.length > 0 && failedSrc !== normalizedSrc,
   );
-  const shouldLazyLoad = $derived(lazy ?? variant === 'card');
+  const shouldLazyLoad = $derived(lazy !== false);
   const containerClass = $derived(
     customClass ||
       (variant === 'sidebar'

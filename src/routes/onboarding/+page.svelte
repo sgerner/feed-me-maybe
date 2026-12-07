@@ -1,7 +1,7 @@
 <script lang="ts">
   import { goto } from '$app/navigation';
   import { page } from '$app/state';
-  import { tick } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import { fly } from 'svelte/transition';
   import { redirectToLoginOnUnauthorized } from '#lib/client/auth.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
@@ -68,6 +68,14 @@
   let addedFeeds = $state<AddedOnboardingFeed[]>(
     seedAddedFeedsFromPageData(page.data.feeds),
   );
+
+  $effect(() => {
+    if (Array.isArray(page.data.feeds) && page.data.feeds.length > 0) {
+      syncAddedFeedsFromServerRows(
+        page.data.feeds as Array<Record<string, unknown>>,
+      );
+    }
+  });
   let importedFeedCount = $state(0);
   let remoteOpmlUrl = $state('');
   let remoteOpmlInputEl = $state<HTMLInputElement | null>(null);
@@ -176,13 +184,14 @@
     const parsedServer = seedAddedFeedsFromPageData(serverFeeds);
     if (parsedServer.length === 0) return;
 
+    const currentFeeds = untrack(() => addedFeeds);
     const matchedServer = Array.from(
       { length: parsedServer.length },
       () => false,
     );
     const reconciled: AddedOnboardingFeed[] = [];
 
-    for (const existing of addedFeeds) {
+    for (const existing of currentFeeds) {
       const matchIndex = parsedServer.findIndex(
         (candidate, idx) =>
           !matchedServer[idx] &&
@@ -205,7 +214,18 @@
       }
     }
 
-    addedFeeds = reconciled;
+    const unchanged =
+      reconciled.length === currentFeeds.length &&
+      reconciled.every(
+        (item, index) =>
+          item.id === currentFeeds[index]?.id &&
+          item.title === currentFeeds[index]?.title &&
+          item.url === currentFeeds[index]?.url &&
+          item.category === currentFeeds[index]?.category,
+      );
+    if (!unchanged) {
+      addedFeeds = reconciled;
+    }
   }
 
   async function refreshAddedFeedsFromServer() {
@@ -331,8 +351,8 @@
   <title>Get Started · Feed Me Maybe</title>
 </svelte:head>
 
-<div class="container mx-auto max-w-lg px-4 py-8 sm:py-10">
-  <div class="mb-8 flex items-center justify-between gap-4">
+<div class="container mx-auto max-w-lg px-4 py-5 sm:py-8">
+  <div class="mb-5 flex items-center justify-between gap-4 sm:mb-6">
     <p
       class="text-xs font-semibold uppercase tracking-[0.2em] text-surface-300"
     >
@@ -349,17 +369,17 @@
   </ol>
 
   {#if step === 1}
-    <div class="glass-card p-6 md:p-8" in:fly={{ y: 16, duration: 350 }}>
-      <div class="mb-6 flex items-start gap-4">
+    <div class="glass-card p-5 sm:p-6 md:p-7" in:fly={{ y: 16, duration: 350 }}>
+      <div class="mb-5 flex items-start gap-3.5 sm:gap-4">
         <div
-          class="inline-flex h-12 w-12 shrink-0 items-center justify-center rounded-full"
+          class="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full"
           style="background: color-mix(in oklch, var(--color-primary-500) 12%, transparent); color: var(--color-primary-400);"
           aria-hidden="true"
         >
           <svg
             xmlns="http://www.w3.org/2000/svg"
-            width="26"
-            height="26"
+            width="24"
+            height="24"
             viewBox="0 0 24 24"
             fill="none"
             stroke="currentColor"
@@ -372,7 +392,7 @@
         </div>
         <div>
           <h1 class="gradient-text text-2xl font-bold">Add your feeds</h1>
-          <p class="mt-2 text-sm text-surface-300">
+          <p class="mt-1.5 text-sm text-surface-300">
             Preview and add your favorite sources, or import an existing OPML
             list. Continue whenever you're ready.
           </p>

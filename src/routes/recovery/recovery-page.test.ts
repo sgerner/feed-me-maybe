@@ -84,6 +84,8 @@ import { cacheOfflineSnapshot } from '#lib/offline/store.ts';
 import * as recoveryClient from '#lib/client/recovery.ts';
 import * as focusUtils from '#lib/utils/focus.ts';
 import * as readerQueue from '#lib/reader-queue.ts';
+import * as articleLinks from '#lib/utils/article-links.ts';
+import * as keyboardShortcuts from '#lib/utils/keyboard-shortcuts.ts';
 
 type ToastAction = {
   label: string;
@@ -128,6 +130,8 @@ type RecoveryPageMocks = {
   recoveryClient: typeof recoveryClient;
   focusUtils: typeof focusUtils;
   readerQueue: typeof readerQueue;
+  articleLinks: typeof articleLinks;
+  keyboardShortcuts: typeof keyboardShortcuts;
 };
 
 declare global {
@@ -316,34 +320,36 @@ function createDomEnvironment() {
   return dom;
 }
 
+const sessionStorageMap = new Map<string, string>();
+const stubSessionStorage: Storage = {
+  get length() {
+    return sessionStorageMap.size;
+  },
+  clear() {
+    sessionStorageMap.clear();
+  },
+  getItem(key: string) {
+    return sessionStorageMap.has(key) ? sessionStorageMap.get(key)! : null;
+  },
+  key(index: number) {
+    return Array.from(sessionStorageMap.keys())[index] ?? null;
+  },
+  removeItem(key: string) {
+    sessionStorageMap.delete(key);
+  },
+  setItem(key: string, value: string) {
+    sessionStorageMap.set(key, String(value));
+  },
+};
+
 function stubDomGlobals(dom: ReturnType<typeof parseHTML>) {
   class StubMediaElement {}
-  const store = new Map<string, string>();
-  const storageMock: Storage = {
-    get length() {
-      return store.size;
-    },
-    clear() {
-      store.clear();
-    },
-    getItem(key: string) {
-      return store.get(key) ?? null;
-    },
-    key(index: number) {
-      return [...store.keys()][index] ?? null;
-    },
-    removeItem(key: string) {
-      store.delete(key);
-    },
-    setItem(key: string, value: string) {
-      store.set(key, String(value));
-    },
-  };
-  Object.assign(dom.window, { sessionStorage: storageMock });
+  sessionStorageMap.clear();
+  Object.assign(dom.window, { sessionStorage: stubSessionStorage });
   const globalsToStub: Record<string, unknown> = {
     window: dom.window,
     document: dom.document,
-    sessionStorage: storageMock,
+    sessionStorage: stubSessionStorage,
     navigator: { userAgent: 'node', onLine: true },
     fetch: (input: RequestInfo | URL, init?: RequestInit) =>
       globalThis.__recoveryPageTestMocks!.fetchWithCsrf(String(input), init),
@@ -526,11 +532,15 @@ describe('/recovery +page.svelte restores beyond the 100-item cached slice', () 
         'export const EMPTY_COUNTS = globalThis.__recoveryPageTestMocks.recoveryClient.EMPTY_COUNTS;',
         'export const mapCachedToRecoveryArticle = (...args) => globalThis.__recoveryPageTestMocks.recoveryClient.mapCachedToRecoveryArticle(...args);',
         'export const matchesActiveReason = (...args) => globalThis.__recoveryPageTestMocks.recoveryClient.matchesActiveReason(...args);',
+        'export const matchesActiveRecoveryFilter = (...args) => globalThis.__recoveryPageTestMocks.recoveryClient.matchesActiveRecoveryFilter(...args);',
         'export const matchesOfflineRecoveryQuery = (...args) => globalThis.__recoveryPageTestMocks.recoveryClient.matchesOfflineRecoveryQuery(...args);',
         'export const parseRecoveryUrlFilters = (...args) => globalThis.__recoveryPageTestMocks.recoveryClient.parseRecoveryUrlFilters(...args);',
         'export const projectOfflineRecovery = (...args) => globalThis.__recoveryPageTestMocks.recoveryClient.projectOfflineRecovery(...args);',
         'export const REASON_OPTIONS = globalThis.__recoveryPageTestMocks.recoveryClient.REASON_OPTIONS;',
         'export const toOfflineCacheArticle = (...args) => globalThis.__recoveryPageTestMocks.recoveryClient.toOfflineCacheArticle(...args);',
+        'export const resolveArticlePrimaryExternalUrl = (...args) => globalThis.__recoveryPageTestMocks.articleLinks.resolveArticlePrimaryExternalUrl(...args);',
+        'export const canTriggerSingleKeyShortcut = (...args) => globalThis.__recoveryPageTestMocks.keyboardShortcuts.canTriggerSingleKeyShortcut(...args);',
+        'export const SHORTCUT_SHELL_CONTEXT_KEY = globalThis.__recoveryPageTestMocks.keyboardShortcuts.SHORTCUT_SHELL_CONTEXT_KEY;',
         'export const createFocusGuard = (...args) => globalThis.__recoveryPageTestMocks.focusUtils.createFocusGuard(...args);',
         'export const findElementById = (...args) => globalThis.__recoveryPageTestMocks.focusUtils.findElementById(...args);',
         'export const focusElement = (...args) => globalThis.__recoveryPageTestMocks.focusElement ? globalThis.__recoveryPageTestMocks.focusElement(...args) : globalThis.__recoveryPageTestMocks.focusUtils.focusElement(...args);',
@@ -575,7 +585,7 @@ describe('/recovery +page.svelte restores beyond the 100-item cached slice', () 
         `from ${JSON.stringify(loadingStateUrl)}`,
       )
       .replace(
-        /from\s+['"](\$app\/navigation|\$app\/state|#lib\/stores\/toast\.svelte\.ts|#lib\/client\/auth\.ts|#lib\/client\/csrf\.ts|#lib\/client\/watermark-sync\.ts|#lib\/client\/recovery\.ts|#lib\/utils\/focus\.ts|#lib\/offline\/index\.ts|#lib\/reader-queue\.ts)['"]/g,
+        /from\s+['"](\$app\/navigation|\$app\/state|#lib\/stores\/toast\.svelte\.ts|#lib\/client\/auth\.ts|#lib\/client\/csrf\.ts|#lib\/client\/watermark-sync\.ts|#lib\/client\/recovery\.ts|#lib\/utils\/article-links\.ts|#lib\/utils\/focus\.ts|#lib\/utils\/keyboard-shortcuts\.ts|#lib\/offline\/index\.ts|#lib\/reader-queue\.ts)['"]/g,
         `from ${JSON.stringify(stubsUrl)}`,
       );
 
@@ -602,6 +612,8 @@ describe('/recovery +page.svelte restores beyond the 100-item cached slice', () 
       recoveryClient,
       focusUtils,
       readerQueue,
+      articleLinks,
+      keyboardShortcuts,
     };
     const mod = (await import(pathToFileURL(compiledPagePath).href)) as {
       default: Parameters<typeof import('svelte').mount>[0];
@@ -611,6 +623,7 @@ describe('/recovery +page.svelte restores beyond the 100-item cached slice', () 
 
   beforeEach(() => {
     memory.reset();
+    sessionStorageMap.clear();
     stubDomGlobals(dom);
     const target = dom.document.getElementById('app')!;
     target.innerHTML = '';
@@ -656,6 +669,8 @@ describe('/recovery +page.svelte restores beyond the 100-item cached slice', () 
       recoveryClient,
       focusUtils,
       readerQueue,
+      articleLinks,
+      keyboardShortcuts,
     };
     globalThis.__recoveryPageTestMocks = mocks;
   });
@@ -1269,6 +1284,584 @@ describe('/recovery +page.svelte restores beyond the 100-item cached slice', () 
     expect(toastCalls.at(-1)?.message).toBe(
       '120 restores queued — will sync when you’re online',
     );
+  });
+
+  it('renders author, clamped summary, safe Open source link, Keep & boost, pending-filtered batch counts, and refreshes reader queue on Undo', async () => {
+    const items: recoveryClient.RecoveryArticle[] = [
+      {
+        id: 'rec-auto-1',
+        feedId: 'feed-alpha',
+        feedTitle: 'Alpha Tech',
+        title: 'Auto-hidden Systems Gem',
+        url: 'https://news.ycombinator.com/item?id=9001',
+        externalUrl: 'https://publisher.example.com/systems-gem',
+        commentsUrl: 'https://news.ycombinator.com/item?id=9001',
+        author: 'Leslie Lamport',
+        summary: 'Concise plain-text summary of consensus protocols.',
+        read: false,
+        saved: false,
+        hidden: true,
+        rejected: false,
+        thumbsUp: false,
+        thumbsDown: false,
+        hideReason: 'preference_model',
+        stateChangedAt: 1_700_000_000_000,
+      },
+      {
+        id: 'rec-manual-2',
+        feedId: 'feed-alpha',
+        feedTitle: 'Alpha Tech',
+        title: 'Manual HiddenUnsafe Link Item',
+        url: 'javascript:alert(1)',
+        externalUrl: 'javascript:alert(2)',
+        author: 'Ada Lovelace',
+        summary: 'Manual hidden item with unsafe external scheme.',
+        read: false,
+        saved: false,
+        hidden: true,
+        rejected: false,
+        thumbsUp: false,
+        thumbsDown: false,
+        hideReason: 'manual_hide',
+        stateChangedAt: 1_699_999_900_000,
+      },
+      {
+        id: 'rec-auto-3',
+        feedId: 'feed-alpha',
+        feedTitle: 'Alpha Tech',
+        title: 'Second Auto-hidden Story',
+        url: 'https://alpha.example.com/auto-3',
+        author: 'Barbara Liskov',
+        summary: 'Replication state machine guarantees.',
+        read: false,
+        saved: false,
+        hidden: true,
+        rejected: false,
+        thumbsUp: false,
+        thumbsDown: false,
+        hideReason: 'preference_model',
+        stateChangedAt: 1_699_999_800_000,
+      },
+    ];
+
+    const activeIds = new Set(items.map((item) => item.id));
+    const postedActions: Array<{ articleIds: string[]; action: string }> = [];
+    let resolveInFlightSingleRestore = null as (() => void) | null;
+
+    mocks.fetchWithCsrf.mockImplementation(
+      async (url: string, init?: RequestInit) => {
+        if (url.startsWith('/api/article-state/recovery')) {
+          const active = items.filter((item) => activeIds.has(item.id));
+          return Response.json({
+            articles: active,
+            nextCursor: 'cur-next-page',
+            reasonCounts: {
+              actionable: active.length,
+              all: active.length,
+              preference_model: active.filter(
+                (a) => a.hideReason === 'preference_model',
+              ).length,
+              manual_hide: active.filter((a) => a.hideReason === 'manual_hide')
+                .length,
+              rejected: 0,
+              hide_on_open: 0,
+            },
+            feeds: [
+              {
+                id: 'feed-alpha',
+                title: 'Alpha Tech',
+                enabled: true,
+                count: active.length,
+              },
+            ],
+          });
+        }
+        if (url === '/api/article-state' && init?.method === 'POST') {
+          const body = JSON.parse(String(init.body)) as {
+            articleIds: string[];
+            action: string;
+          };
+          postedActions.push(body);
+          if (
+            body.articleIds.length === 1 &&
+            body.articleIds[0] === 'rec-manual-2'
+          ) {
+            await new Promise<void>((resolve) => {
+              resolveInFlightSingleRestore = resolve;
+            });
+          }
+          for (const id of body.articleIds) activeIds.delete(id);
+          return Response.json({
+            operationId: `op-${body.action}-${body.articleIds.join(',')}`,
+            changes: body.articleIds.map((articleId) => ({
+              articleId,
+              changed: true,
+            })),
+          });
+        }
+        if (url === '/api/article-state/undo' && init?.method === 'POST') {
+          const last = postedActions.at(-1)!;
+          for (const id of last.articleIds) activeIds.add(id);
+          return Response.json({
+            restoredArticleIds: last.articleIds,
+            conflicts: [],
+          });
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      },
+    );
+
+    const target = dom.document.getElementById('app')!;
+    mountedInstance = svelteClient.mount(RecoveryPageComponent, {
+      target,
+      context: new Map([['refreshFeedSidebar', vi.fn()]]),
+    }) as Record<string, unknown>;
+    await flushUi();
+
+    // Verify enriched card metadata on auto-hidden vs manual-hidden cards
+    const cards = Array.from(target.querySelectorAll('article'));
+    expect(cards).toHaveLength(3);
+    expect(cards[0].textContent).toContain('Leslie Lamport');
+    const summaryEl = cards[0].querySelector('p.line-clamp-2');
+    expect(summaryEl?.textContent?.trim()).toBe(
+      'Concise plain-text summary of consensus protocols.',
+    );
+    const openSourceLink = cards[0].querySelector(
+      'a[target="_blank"]',
+    ) as HTMLAnchorElement | null;
+    expect(openSourceLink?.getAttribute('href')).toBe(
+      'https://publisher.example.com/systems-gem',
+    );
+    expect(openSourceLink?.textContent).toContain('Open source');
+    expect(target.querySelector('#boost-rec-auto-1')).not.toBeNull();
+
+    // Unsafe javascript: scheme never renders an Open source link, and manual_hide omits inline Keep & boost
+    expect(cards[1].querySelector('a[target="_blank"]')).toBeNull();
+    expect(target.querySelector('#boost-rec-manual-2')).toBeNull();
+
+    // Click Keep & boost on rec-auto-1 -> posts action: 'boost' and updates reader queue; Undo refreshes both snapshot and reader queue
+    (target.querySelector('#boost-rec-auto-1') as HTMLButtonElement).click();
+    await flushUi();
+
+    expect(postedActions.at(-1)).toEqual({
+      articleIds: ['rec-auto-1'],
+      action: 'boost',
+    });
+    expect(target.querySelector('#boost-rec-auto-1')).toBeNull();
+    expect(toastCalls.at(-1)?.message).toBe('Article restored and boosted');
+
+    const queueAfterBoost = JSON.parse(
+      stubSessionStorage.getItem(readerQueue.READER_QUEUE_STORAGE_KEY) ?? '{}',
+    ) as { ids?: string[] };
+    expect(queueAfterBoost.ids).toEqual(['rec-manual-2', 'rec-auto-3']);
+
+    // Run Undo on boost -> both writeRecoverySnapshot and writeRecoveryReaderQueue in sessionStorage include rec-auto-1 again
+    await toastCalls.at(-1)!.action!.run();
+    await flushUi();
+
+    const snapshotAfterUndo = JSON.parse(
+      stubSessionStorage.getItem('feed-me-maybe:recovery-snapshot:/recovery') ??
+        '{}',
+    ) as { articles?: Array<{ id: string }> };
+    const queueAfterUndo = JSON.parse(
+      stubSessionStorage.getItem(readerQueue.READER_QUEUE_STORAGE_KEY) ?? '{}',
+    ) as { ids?: string[] };
+    expect(snapshotAfterUndo.articles?.map((a) => a.id)).toEqual([
+      'rec-auto-1',
+      'rec-manual-2',
+      'rec-auto-3',
+    ]);
+    expect(queueAfterUndo.ids).toEqual([
+      'rec-auto-1',
+      'rec-manual-2',
+      'rec-auto-3',
+    ]);
+
+    // Select all 3 items, start an in-flight single restore on rec-manual-2, and verify pending-filtered count (2) on #batch-restore-button & #batch-boost-button
+    (target.querySelector('#select-all-recovery') as HTMLInputElement).click();
+    await flushUi();
+    expect(
+      (target.querySelector('#batch-restore-button') as HTMLButtonElement)
+        .textContent,
+    ).toContain('Restore selected (3)');
+    expect(
+      (target.querySelector('#batch-boost-button') as HTMLButtonElement)
+        .textContent,
+    ).toContain('Keep & boost (3)');
+
+    (
+      target.querySelector('#restore-rec-manual-2') as HTMLButtonElement
+    ).click();
+    await flushUi();
+
+    expect(
+      (target.querySelector('#batch-restore-button') as HTMLButtonElement)
+        .textContent,
+    ).toContain('Restore selected (2)');
+    expect(
+      (target.querySelector('#batch-boost-button') as HTMLButtonElement)
+        .textContent,
+    ).toContain('Keep & boost (2)');
+
+    resolveInFlightSingleRestore?.();
+    await flushUi();
+
+    // Batch Keep & boost offline queues 'boost' mutations in outbox
+    mocks.fetchWithCsrf.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    (target.querySelector('#batch-boost-button') as HTMLButtonElement).click();
+    await flushUi();
+
+    const queued = (await memory.getAllRecords('outbox')) as OfflineMutation[];
+    expect(queued.map((m) => `${m.articleId}:${m.type}`)).toEqual([
+      'rec-auto-1:boost',
+      'rec-auto-3:boost',
+    ]);
+  });
+
+  it('supports keyboard shortcuts j, k, Space, o, v, r, and l while honoring canTriggerSingleKeyShortcut for search inputs and modals', async () => {
+    const items: recoveryClient.RecoveryArticle[] = [
+      {
+        id: 'rec-key-1',
+        feedId: 'feed-alpha',
+        feedTitle: 'Alpha Tech',
+        title: 'Keyboard Story One',
+        url: 'https://alpha.example.com/key-1',
+        externalUrl: 'https://publisher.example.com/key-1',
+        author: 'Author One',
+        summary: 'First summary',
+        read: false,
+        saved: false,
+        hidden: true,
+        rejected: false,
+        thumbsUp: false,
+        thumbsDown: false,
+        hideReason: 'preference_model',
+        stateChangedAt: 1_700_000_000_000,
+      },
+      {
+        id: 'rec-key-2',
+        feedId: 'feed-alpha',
+        feedTitle: 'Alpha Tech',
+        title: 'Keyboard Story Two',
+        url: 'https://alpha.example.com/key-2',
+        externalUrl: 'https://publisher.example.com/key-2',
+        author: 'Author Two',
+        summary: 'Second summary',
+        read: false,
+        saved: false,
+        hidden: true,
+        rejected: false,
+        thumbsUp: false,
+        thumbsDown: false,
+        hideReason: 'preference_model',
+        stateChangedAt: 1_699_999_000_000,
+      },
+      {
+        id: 'rec-key-3',
+        feedId: 'feed-alpha',
+        feedTitle: 'Alpha Tech',
+        title: 'Keyboard Story Three',
+        url: 'https://alpha.example.com/key-3',
+        author: 'Author Three',
+        summary: 'Third summary',
+        read: false,
+        saved: false,
+        hidden: true,
+        rejected: false,
+        thumbsUp: false,
+        thumbsDown: false,
+        hideReason: 'manual_hide',
+        stateChangedAt: 1_699_998_000_000,
+      },
+    ];
+
+    const postedActions: Array<{ articleIds: string[]; action: string }> = [];
+    const activeIds = new Set(items.map((item) => item.id));
+
+    mocks.fetchWithCsrf.mockImplementation(
+      async (url: string, init?: RequestInit) => {
+        if (url.startsWith('/api/article-state/recovery')) {
+          const active = items.filter((item) => activeIds.has(item.id));
+          return Response.json({
+            articles: active,
+            nextCursor: null,
+            reasonCounts: {
+              actionable: active.length,
+              all: active.length,
+              preference_model: 2,
+              manual_hide: 1,
+              rejected: 0,
+              hide_on_open: 0,
+            },
+            feeds: [
+              {
+                id: 'feed-alpha',
+                title: 'Alpha Tech',
+                enabled: true,
+                count: active.length,
+              },
+            ],
+          });
+        }
+        if (url === '/api/article-state' && init?.method === 'POST') {
+          const body = JSON.parse(String(init.body)) as {
+            articleIds: string[];
+            action: string;
+          };
+          postedActions.push(body);
+          for (const id of body.articleIds) activeIds.delete(id);
+          return Response.json({
+            operationId: `op-${body.action}`,
+            changes: body.articleIds.map((articleId) => ({
+              articleId,
+              changed: true,
+            })),
+          });
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      },
+    );
+
+    const openSpy = vi.fn();
+    (dom.window as unknown as { open: typeof openSpy }).open = openSpy;
+
+    let modalOpen = false;
+    const dispatcher = keyboardShortcuts.createShortcutDispatcher({
+      chordRoutes: {},
+      onChordNavigate: vi.fn(),
+      isModalOpen: () => modalOpen,
+      doc: dom.document as unknown as Parameters<
+        typeof keyboardShortcuts.createShortcutDispatcher
+      >[0]['doc'],
+    });
+
+    const shortcutShell: keyboardShortcuts.ShortcutShellContext = {
+      registerViewHandler: (handler) => dispatcher.registerViewHandler(handler),
+      focusMainContent: vi.fn(),
+    };
+
+    const target = dom.document.getElementById('app')!;
+    mountedInstance = svelteClient.mount(RecoveryPageComponent, {
+      target,
+      context: new Map<unknown, unknown>([
+        ['refreshFeedSidebar', vi.fn()],
+        [keyboardShortcuts.SHORTCUT_SHELL_CONTEXT_KEY, shortcutShell],
+      ]),
+    }) as Record<string, unknown>;
+    await flushUi();
+
+    const pressKey = (key: string, eventTarget?: Element | null) => {
+      let prevented = false;
+      const handled = dispatcher.handleKeydown({
+        key,
+        target: eventTarget ?? dom.document.activeElement,
+        defaultPrevented: false,
+        preventDefault() {
+          prevented = true;
+        },
+      });
+      return { handled, prevented };
+    };
+
+    // Guardrail 1: typing inside #recovery-search never triggers triage keys
+    const searchInputEl = target.querySelector(
+      '#recovery-search',
+    ) as HTMLInputElement;
+    searchInputEl.focus();
+    expect(pressKey('j', searchInputEl).handled).toBe(false);
+    expect(pressKey('r', searchInputEl).handled).toBe(false);
+    expect(pressKey('l', searchInputEl).handled).toBe(false);
+    searchInputEl.blur();
+
+    // Guardrail 2: open modal blocks single-key shortcuts
+    modalOpen = true;
+    expect(pressKey('j').handled).toBe(false);
+    modalOpen = false;
+
+    // j focuses first row, j again advances to second row, k returns to first row
+    expect(pressKey('j').handled).toBe(true);
+    await flushUi();
+    expect(dom.document.activeElement?.id).toBe('recovery-title-rec-key-1');
+
+    expect(pressKey('j').handled).toBe(true);
+    await flushUi();
+    expect(dom.document.activeElement?.id).toBe('recovery-title-rec-key-2');
+
+    expect(pressKey('k').handled).toBe(true);
+    await flushUi();
+    expect(dom.document.activeElement?.id).toBe('recovery-title-rec-key-1');
+
+    // Space toggles batch selection on the focused row
+    expect(pressKey(' ').handled).toBe(true);
+    await flushUi();
+    expect(
+      (target.querySelector('#select-rec-key-1') as HTMLInputElement).checked,
+    ).toBe(true);
+
+    // o opens the reader page for the focused row
+    expect(pressKey('o').handled).toBe(true);
+    await flushUi();
+    expect(mocks.goto).toHaveBeenCalledWith(
+      expect.stringContaining('/articles/rec-key-1'),
+    );
+
+    // v opens the safe publisher URL in a new tab
+    expect(pressKey('v').handled).toBe(true);
+    expect(openSpy).toHaveBeenCalledWith(
+      'https://publisher.example.com/key-1',
+      '_blank',
+      'noopener,noreferrer',
+    );
+
+    // l boosts the focused row (rec-key-1) and advances focus to rec-key-2
+    expect(pressKey('l').handled).toBe(true);
+    await flushUi();
+    expect(postedActions.at(-1)).toEqual({
+      articleIds: ['rec-key-1'],
+      action: 'boost',
+    });
+    expect(dom.document.activeElement?.id).toBe('recovery-title-rec-key-2');
+
+    // r restores the focused row (rec-key-2)
+    expect(pressKey('r').handled).toBe(true);
+    await flushUi();
+    expect(postedActions.at(-1)).toEqual({
+      articleIds: ['rec-key-2'],
+      action: 'restore',
+    });
+  });
+
+  it('synchronizes /recovery?kind=hidden across active filter pills, offline feed counts, live offline events, and Reset filters empty states', async () => {
+    mocks.page.url = new URL('http://localhost/recovery?kind=hidden');
+
+    await cacheOfflineSnapshot('reader', {
+      articles: [],
+      savedArticles: [],
+      recoveryArticles: [
+        {
+          id: 'hid-pref-1',
+          url: 'https://alpha.example.com/hid-1',
+          title: 'Hidden Auto Story',
+          feed_id: 'feed-alpha',
+          feed_title: 'Alpha Tech',
+          hidden: true,
+          rejected: false,
+          thumbs_down: false,
+          hide_reason: 'preference_model',
+          state_changed_at: 5_000,
+        },
+        {
+          id: 'unhidden-rejected-2',
+          url: 'https://alpha.example.com/rej-2',
+          title: 'Standalone Rejected Story',
+          feed_id: 'feed-alpha',
+          feed_title: 'Alpha Tech',
+          hidden: false,
+          rejected: true,
+          thumbs_down: false,
+          hide_reason: 'rejected',
+          state_changed_at: 6_000,
+        },
+      ],
+    });
+
+    // Offline fallback on /recovery?kind=hidden
+    mocks.fetchWithCsrf.mockRejectedValue(new TypeError('Failed to fetch'));
+
+    const target = dom.document.getElementById('app')!;
+    mountedInstance = svelteClient.mount(RecoveryPageComponent, {
+      target,
+      context: new Map([['refreshFeedSidebar', vi.fn()]]),
+    }) as Record<string, unknown>;
+    await flushUi();
+
+    // Hidden only pill is active while All reason chip remains unpressed
+    const hiddenOnlyChip = target.querySelector(
+      '[data-kind-filter="hidden"]',
+    ) as HTMLButtonElement | null;
+    expect(hiddenOnlyChip).not.toBeNull();
+    expect(hiddenOnlyChip?.getAttribute('aria-pressed')).toBe('true');
+    expect(hiddenOnlyChip?.textContent).toContain('Hidden only');
+
+    const allChip = target.querySelector(
+      '[data-reason-filter="all"]',
+    ) as HTMLButtonElement | null;
+    expect(allChip?.getAttribute('aria-pressed')).toBe('false');
+    const actionableChip = target.querySelector(
+      '[data-reason-filter="actionable"]',
+    ) as HTMLButtonElement | null;
+    expect(actionableChip?.getAttribute('aria-pressed')).toBe('false');
+
+    // Only hidden rows render (unhidden rejected row excluded), and feed option count is scoped to 1 hidden row
+    const renderedIds = Array.from(
+      target.querySelectorAll('article a[id^="recovery-title-"]'),
+    ).map((el) => el.id);
+    expect(renderedIds).toEqual(['recovery-title-hid-pref-1']);
+
+    const feedSelect = target.querySelector(
+      '#recovery-feed-filter',
+    ) as HTMLSelectElement;
+    const alphaOption = Array.from(feedSelect.querySelectorAll('option')).find(
+      (opt) => opt.getAttribute('value') === 'feed-alpha',
+    );
+    expect(alphaOption?.textContent).toContain('Alpha Tech (1)');
+
+    // Restoring the single hidden item offline transitions to the empty state with Reset filters available
+    (target.querySelector('#restore-hid-pref-1') as HTMLButtonElement).click();
+    await flushUi();
+
+    expect(target.querySelectorAll('article')).toHaveLength(0);
+    const resetFiltersBtn = Array.from(target.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.trim() === 'Reset filters',
+    );
+    expect(resetFiltersBtn).toBeDefined();
+
+    // Also verify online mode ignores offline:article-updated for unhidden rejected items when selectedKind === 'hidden'
+    await svelteClient.unmount(mountedInstance);
+    mountedInstance = null;
+    mocks.fetchWithCsrf.mockImplementation(async (url: string) => {
+      if (url.startsWith('/api/article-state/recovery')) {
+        expect(url).toContain('kind=hidden');
+        return Response.json({
+          articles: [],
+          nextCursor: null,
+          reasonCounts: {
+            actionable: 1,
+            all: 1,
+            preference_model: 0,
+            manual_hide: 0,
+            rejected: 1,
+            hide_on_open: 0,
+          },
+          feeds: [],
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    mountedInstance = svelteClient.mount(RecoveryPageComponent, {
+      target,
+      context: new Map([['refreshFeedSidebar', vi.fn()]]),
+    }) as Record<string, unknown>;
+    await flushUi();
+
+    dom.window.dispatchEvent(
+      new dom.CustomEvent('feed-me-maybe:offline-article-updated', {
+        detail: {
+          id: 'unhidden-rejected-live',
+          url: 'https://alpha.example.com/rej-live',
+          title: 'Unhidden Rejected Live Event',
+          feed_id: 'feed-alpha',
+          feed_title: 'Alpha Tech',
+          hidden: false,
+          rejected: true,
+          thumbs_down: false,
+          hide_reason: 'rejected',
+        },
+      }),
+    );
+    await flushUi();
+    expect(target.querySelectorAll('article')).toHaveLength(0);
   });
 
   it('restores awaitingReaderReturn recovery snapshots while offline with queued mutation reconciliation and preserves snapshots across failed loads until explicit filter changes', async () => {

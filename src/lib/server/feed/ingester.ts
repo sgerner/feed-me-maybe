@@ -182,6 +182,33 @@ function makeCanceledIngestResult(disabled: boolean): IngestResult {
   };
 }
 
+function makeMissingFeedIngestResult(feedId: string): IngestResult {
+  recordAppError({
+    source: 'feed.ingester',
+    error: new Error(`Feed not found: ${feedId}`),
+    details: { feedId },
+  });
+  return {
+    success: false,
+    articlesFound: 0,
+    articlesNew: 0,
+    error: 'Feed not found',
+    permanentFailure: true,
+  };
+}
+
+function makeDisabledFeedIngestResult(): IngestResult {
+  return {
+    success: true,
+    articlesFound: 0,
+    articlesNew: 0,
+    skipped: true,
+    reason: 'feed_disabled',
+    status: 'completed',
+    error: 'Feed is disabled',
+  };
+}
+
 function isFetchLogStillActive(
   db: ReturnType<typeof getDb>,
   feedId: string,
@@ -406,6 +433,51 @@ function resolveNow(now?: number | (() => number)): number {
   return typeof now === 'function' ? now() : (now ?? Date.now());
 }
 
+function settleActiveFetchLogError<T>(
+  db: ReturnType<typeof getDb>,
+  params: {
+    feedId: string;
+    logId: string;
+    expectedUrl: string;
+    now?: number | (() => number);
+    errorMessage: string;
+    onSettled: (completedAt: number) => T;
+  },
+):
+  | { canceled: true; disabled: boolean }
+  | { canceled: false; completedAt: number; result: T } {
+  const { feedId, logId, expectedUrl, now, errorMessage, onSettled } = params;
+  return db
+    .transaction(() => {
+      const completedAt = resolveNow(now);
+      const state = isFetchLogStillActive(db, feedId, logId, expectedUrl);
+      if (!state.active) {
+        cancelFetchLogIfActive(
+          db,
+          feedId,
+          logId,
+          completedAt,
+          state.feedExists,
+        );
+        return { canceled: true as const, disabled: state.disabled };
+      }
+      const updated = db
+        .prepare(
+          "UPDATE feed_fetch_logs SET status = ?, error_message = ?, completed_at = ? WHERE id = ? AND status IN ('pending', 'fetching')",
+        )
+        .run('error', errorMessage, completedAt, logId);
+      if (updated.changes === 0) {
+        return { canceled: true as const, disabled: false };
+      }
+      return {
+        canceled: false as const,
+        completedAt,
+        result: onSettled(completedAt),
+      };
+    })
+    .immediate();
+}
+
 export async function ingestFeed(
   options: IngestOptions,
 ): Promise<IngestResult> {
@@ -440,30 +512,11 @@ export async function ingestFeed(
     | undefined;
 
   if (!feedRecord) {
-    recordAppError({
-      source: 'feed.ingester',
-      error: new Error(`Feed not found: ${feedId}`),
-      details: { feedId },
-    });
-    return {
-      success: false,
-      articlesFound: 0,
-      articlesNew: 0,
-      error: 'Feed not found',
-      permanentFailure: true,
-    };
+    return makeMissingFeedIngestResult(feedId);
   }
 
   if (!feedRecord.enabled) {
-    return {
-      success: true,
-      articlesFound: 0,
-      articlesNew: 0,
-      skipped: true,
-      reason: 'feed_disabled',
-      status: 'completed',
-      error: 'Feed is disabled',
-    };
+    return makeDisabledFeedIngestResult();
   }
 
   const secretState = inspectStoredFeedSecrets(feedRecord);
@@ -546,29 +599,10 @@ export async function ingestFeed(
     .immediate();
 
   if (startOutcome.kind === 'missing') {
-    recordAppError({
-      source: 'feed.ingester',
-      error: new Error(`Feed not found: ${feedId}`),
-      details: { feedId },
-    });
-    return {
-      success: false,
-      articlesFound: 0,
-      articlesNew: 0,
-      error: 'Feed not found',
-      permanentFailure: true,
-    };
+    return makeMissingFeedIngestResult(feedId);
   }
   if (startOutcome.kind === 'disabled') {
-    return {
-      success: true,
-      articlesFound: 0,
-      articlesNew: 0,
-      skipped: true,
-      reason: 'feed_disabled',
-      status: 'completed',
-      error: 'Feed is disabled',
-    };
+    return makeDisabledFeedIngestResult();
   }
   if (startOutcome.kind === 'canceled') {
     return makeCanceledIngestResult(false);
@@ -589,33 +623,13 @@ export async function ingestFeed(
   const sourceType = feedRecord.source_type || 'rss';
   if (secretState.unreadableError) {
     const safeError = secretState.unreadableError;
-    const unreadableOutcome = db
-      .transaction(() => {
-        const completedAt = resolveNow(options.now);
-        const state = isFetchLogStillActive(
-          db,
-          feedId,
-          logId,
-          effectiveExpectedUrl,
-        );
-        if (!state.active) {
-          cancelFetchLogIfActive(
-            db,
-            feedId,
-            logId,
-            completedAt,
-            state.feedExists,
-          );
-          return { canceled: true as const, disabled: state.disabled };
-        }
-        const updated = db
-          .prepare(
-            "UPDATE feed_fetch_logs SET status = ?, error_message = ?, completed_at = ? WHERE id = ? AND status IN ('pending', 'fetching')",
-          )
-          .run('error', safeError, completedAt, logId);
-        if (updated.changes === 0) {
-          return { canceled: true as const, disabled: false };
-        }
+    const unreadableOutcome = settleActiveFetchLogError(db, {
+      feedId,
+      logId,
+      expectedUrl: effectiveExpectedUrl,
+      now: options.now,
+      errorMessage: safeError,
+      onSettled: (completedAt) => {
         db.prepare(
           `UPDATE feeds
            SET last_fetch_status = 'error',
@@ -634,9 +648,8 @@ export async function ingestFeed(
         );
         cancelNonForcedFeedFetchJobs(feedId, completedAt);
         cancelQueuedCrawlWorkForFeeds([feedId], db);
-        return { canceled: false as const };
-      })
-      .immediate();
+      },
+    });
 
     if (unreadableOutcome.canceled) {
       return makeCanceledIngestResult(unreadableOutcome.disabled);
@@ -742,86 +755,42 @@ export async function ingestFeed(
       const recordedHttpStatus =
         fetchResult.httpStatus ?? (fetchResult.success ? 200 : null);
       const increment = options.countFailure === false ? 0 : 1;
-      const suspendOutcome = db
-        .transaction(() => {
-          const completedAt = resolveNow(options.now);
-          const state = isFetchLogStillActive(
-            db,
+      const suspendOutcome = settleActiveFetchLogError(db, {
+        feedId,
+        logId,
+        expectedUrl: effectiveExpectedUrl,
+        now: options.now,
+        errorMessage: safeError,
+        onSettled: (completedAt) => {
+          db.prepare(
+            `UPDATE feeds
+             SET last_fetch_status = 'error',
+                 last_fetch_at = MAX(COALESCE(last_fetch_at, 0), ?),
+                 last_error = ?,
+                 error_count = CASE
+                   WHEN COALESCE(error_count, 0) = 0 THEN 1
+                   ELSE COALESCE(error_count, 0) + ?
+                 END,
+                 last_http_status = ?,
+                 poll_suspended_reason = ?,
+                 ${supportsSourceMetadata && nextSourceMetadata !== null ? 'source_metadata = ?,' : ''}
+                 updated_at = ?
+             WHERE id = ?`,
+          ).run(
+            completedAt,
+            safeError,
+            increment,
+            recordedHttpStatus,
+            reason,
+            ...(supportsSourceMetadata && nextSourceMetadata !== null
+              ? [nextSourceMetadata]
+              : []),
+            completedAt,
             feedId,
-            logId,
-            effectiveExpectedUrl,
           );
-          if (!state.active) {
-            cancelFetchLogIfActive(
-              db,
-              feedId,
-              logId,
-              completedAt,
-              state.feedExists,
-            );
-            return { canceled: true as const, disabled: state.disabled };
-          }
-          const updated = db
-            .prepare(
-              "UPDATE feed_fetch_logs SET status = ?, error_message = ?, completed_at = ? WHERE id = ? AND status IN ('pending', 'fetching')",
-            )
-            .run('error', safeError, completedAt, logId);
-          if (updated.changes === 0) {
-            return { canceled: true as const, disabled: false };
-          }
-          if (supportsSourceMetadata && nextSourceMetadata !== null) {
-            db.prepare(
-              `UPDATE feeds
-               SET last_fetch_status = 'error',
-                   last_fetch_at = MAX(COALESCE(last_fetch_at, 0), ?),
-                   last_error = ?,
-                   error_count = CASE
-                     WHEN COALESCE(error_count, 0) = 0 THEN 1
-                     ELSE COALESCE(error_count, 0) + ?
-                   END,
-                   last_http_status = ?,
-                   poll_suspended_reason = ?,
-                   source_metadata = ?,
-                   updated_at = ?
-               WHERE id = ?`,
-            ).run(
-              completedAt,
-              safeError,
-              increment,
-              recordedHttpStatus,
-              reason,
-              nextSourceMetadata,
-              completedAt,
-              feedId,
-            );
-          } else {
-            db.prepare(
-              `UPDATE feeds
-               SET last_fetch_status = 'error',
-                   last_fetch_at = MAX(COALESCE(last_fetch_at, 0), ?),
-                   last_error = ?,
-                   error_count = CASE
-                     WHEN COALESCE(error_count, 0) = 0 THEN 1
-                     ELSE COALESCE(error_count, 0) + ?
-                   END,
-                   last_http_status = ?,
-                   poll_suspended_reason = ?,
-                   updated_at = ?
-               WHERE id = ?`,
-            ).run(
-              completedAt,
-              safeError,
-              increment,
-              recordedHttpStatus,
-              reason,
-              completedAt,
-              feedId,
-            );
-          }
           cancelNonForcedFeedFetchJobs(feedId, completedAt);
-          return { canceled: false as const };
-        })
-        .immediate();
+        },
+      });
 
       if (suspendOutcome.canceled) {
         return makeCanceledIngestResult(suspendOutcome.disabled);
@@ -879,33 +848,13 @@ export async function ingestFeed(
         fetchResult.error || 'Unknown error',
         feedExtraSecrets,
       );
-      const failedOutcome = db
-        .transaction(() => {
-          const completedAt = resolveNow(options.now);
-          const state = isFetchLogStillActive(
-            db,
-            feedId,
-            logId,
-            effectiveExpectedUrl,
-          );
-          if (!state.active) {
-            cancelFetchLogIfActive(
-              db,
-              feedId,
-              logId,
-              completedAt,
-              state.feedExists,
-            );
-            return { canceled: true as const, disabled: state.disabled };
-          }
-          const updated = db
-            .prepare(
-              "UPDATE feed_fetch_logs SET status = ?, error_message = ?, completed_at = ? WHERE id = ? AND status IN ('pending', 'fetching')",
-            )
-            .run('error', safeFetchError, completedAt, logId);
-          if (updated.changes === 0) {
-            return { canceled: true as const, disabled: false };
-          }
+      const failedOutcome = settleActiveFetchLogError(db, {
+        feedId,
+        logId,
+        expectedUrl: effectiveExpectedUrl,
+        now: options.now,
+        errorMessage: safeFetchError,
+        onSettled: (completedAt) => {
           const liveFeed = db
             .prepare(
               'SELECT error_count, poll_suspended_reason FROM feeds WHERE id = ?',
@@ -954,18 +903,14 @@ export async function ingestFeed(
           if (nextSuspendedReason) {
             cancelNonForcedFeedFetchJobs(feedId, completedAt);
           }
-          return {
-            canceled: false as const,
-            completedAt,
-            nextSuspendedReason,
-          };
-        })
-        .immediate();
+          return nextSuspendedReason;
+        },
+      });
 
       if (failedOutcome.canceled) {
         return makeCanceledIngestResult(failedOutcome.disabled);
       }
-      const { nextSuspendedReason } = failedOutcome;
+      const nextSuspendedReason = failedOutcome.result;
       const hasActivePublisherRetryDeadline =
         fetchResult.retryAt !== undefined &&
         fetchResult.retryAt > failedOutcome.completedAt &&
@@ -1258,33 +1203,13 @@ export async function ingestFeed(
       [secretState.authPassword, secretState.cookieHeader],
     );
     const increment = options.countFailure === false ? 0 : 1;
-    const catchOutcome = db
-      .transaction(() => {
-        const completedAt = resolveNow(options.now);
-        const state = isFetchLogStillActive(
-          db,
-          feedId,
-          logId,
-          effectiveExpectedUrl,
-        );
-        if (!state.active) {
-          cancelFetchLogIfActive(
-            db,
-            feedId,
-            logId,
-            completedAt,
-            state.feedExists,
-          );
-          return { canceled: true as const, disabled: state.disabled };
-        }
-        const updated = db
-          .prepare(
-            "UPDATE feed_fetch_logs SET status = ?, error_message = ?, completed_at = ? WHERE id = ? AND status IN ('pending', 'fetching')",
-          )
-          .run('error', errorMessage, completedAt, logId);
-        if (updated.changes === 0) {
-          return { canceled: true as const, disabled: false };
-        }
+    const catchOutcome = settleActiveFetchLogError(db, {
+      feedId,
+      logId,
+      expectedUrl: effectiveExpectedUrl,
+      now: options.now,
+      errorMessage: errorMessage,
+      onSettled: (completedAt) => {
         const liveFeed = db
           .prepare(
             'SELECT error_count, poll_suspended_reason FROM feeds WHERE id = ?',
@@ -1329,14 +1254,14 @@ export async function ingestFeed(
         if (nextSuspendedReason) {
           cancelNonForcedFeedFetchJobs(feedId, completedAt);
         }
-        return { canceled: false as const, nextSuspendedReason };
-      })
-      .immediate();
+        return nextSuspendedReason;
+      },
+    });
 
     if (catchOutcome.canceled) {
       return makeCanceledIngestResult(catchOutcome.disabled);
     }
-    const { nextSuspendedReason } = catchOutcome;
+    const nextSuspendedReason = catchOutcome.result;
     recordAppError({
       source: 'feed.ingester.transaction',
       error: errorMessage,

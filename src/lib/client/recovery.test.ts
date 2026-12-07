@@ -4,6 +4,7 @@ import {
   describeRecoveryEmptyState,
   effectiveHideReason,
   mapCachedToRecoveryArticle,
+  matchesActiveRecoveryFilter,
   matchesOfflineRecoveryQuery,
   parseRecoveryUrlFilters,
   projectOfflineRecovery,
@@ -845,5 +846,119 @@ describe('recovery client helpers', () => {
       vi.unstubAllGlobals();
       clearOfflineSearchTokenCache();
     }
+  });
+
+  it('maps summary, author, externalUrl, commentsUrl, and boosted in offline helpers and scopes kind=hidden projections and empty states', () => {
+    const liveItem: RecoveryArticle = {
+      id: 'rec-enriched',
+      feedId: 'feed-alpha',
+      feedTitle: 'Alpha Kernel',
+      title: 'Enriched Recovery Item',
+      url: 'https://news.ycombinator.com/item?id=42',
+      externalUrl: 'https://publisher.example/story',
+      commentsUrl: 'https://news.ycombinator.com/item?id=42',
+      author: 'Ken Thompson',
+      summary: 'Bounded plain-text summary.',
+      read: false,
+      saved: false,
+      hidden: true,
+      rejected: false,
+      thumbsUp: true,
+      thumbsDown: false,
+      boosted: true,
+      hideReason: 'preference_model',
+      stateChangedAt: 12_345,
+    };
+
+    const cachedPayload = toOfflineCacheArticle(liveItem);
+    expect(cachedPayload).toMatchObject({
+      id: 'rec-enriched',
+      external_url: 'https://publisher.example/story',
+      comments_url: 'https://news.ycombinator.com/item?id=42',
+      author: 'Ken Thompson',
+      summary: 'Bounded plain-text summary.',
+      boosted: true,
+      thumbs_up: true,
+      hide_reason: 'preference_model',
+    });
+
+    const longHtmlSummary = `<script>alert("xss")</script><p>${'Clean excerpt token '.repeat(25)}</p>`;
+    const mapped = mapCachedToRecoveryArticle({
+      ...cachedPayload,
+      summary: longHtmlSummary,
+    });
+    expect(mapped.externalUrl).toBe('https://publisher.example/story');
+    expect(mapped.commentsUrl).toBe('https://news.ycombinator.com/item?id=42');
+    expect(mapped.author).toBe('Ken Thompson');
+    expect(mapped.boosted).toBe(true);
+    expect(mapped.summary).not.toContain('alert');
+    expect(mapped.summary).not.toContain('<p>');
+    expect(Array.from(mapped.summary ?? '').length).toBeLessThanOrEqual(280);
+    expect(mapped.summary?.endsWith('…')).toBe(true);
+
+    // kind=hidden excludes standalone rejected items from articles and feed counts
+    const mixedCached: Array<OfflineArticle & { updatedAt: number }> = [
+      {
+        id: 'hidden-1',
+        url: 'https://alpha.example/h1',
+        title: 'Hidden Story',
+        feed_id: 'feed-alpha',
+        feed_title: 'Alpha Kernel',
+        hidden: true,
+        rejected: false,
+        thumbs_down: false,
+        hide_reason: 'preference_model',
+        state_changed_at: 2_000,
+        updatedAt: 2_000,
+      },
+      {
+        id: 'unhidden-rejected-1',
+        url: 'https://alpha.example/r1',
+        title: 'Standalone Rejected Story',
+        feed_id: 'feed-alpha',
+        feed_title: 'Alpha Kernel',
+        hidden: false,
+        rejected: true,
+        thumbs_down: false,
+        hide_reason: 'rejected',
+        state_changed_at: 3_000,
+        updatedAt: 3_000,
+      },
+    ];
+
+    const hiddenProjected = projectOfflineRecovery(mixedCached, {
+      reason: 'all',
+      kind: 'hidden',
+      feedId: '',
+      appliedQuery: '',
+    });
+    expect(hiddenProjected.articles.map((a) => a.id)).toEqual(['hidden-1']);
+    expect(hiddenProjected.feeds).toEqual([
+      { id: 'feed-alpha', title: 'Alpha Kernel', enabled: true, count: 1 },
+    ]);
+
+    expect(
+      matchesActiveRecoveryFilter(mapCachedToRecoveryArticle(mixedCached[0]), {
+        reason: 'all',
+        kind: 'hidden',
+      }),
+    ).toBe(true);
+    expect(
+      matchesActiveRecoveryFilter(mapCachedToRecoveryArticle(mixedCached[1]), {
+        reason: 'all',
+        kind: 'hidden',
+      }),
+    ).toBe(false);
+
+    const hiddenEmptyState = describeRecoveryEmptyState({
+      nextCursor: null,
+      selectedReason: 'all',
+      selectedKind: 'hidden',
+      selectedFeedId: '',
+      appliedQuery: '',
+      hideOnOpenCount: 0,
+    });
+    expect(hiddenEmptyState.showResetFilters).toBe(true);
+    expect(hiddenEmptyState.heading).toBe('No matching recovery articles');
   });
 });

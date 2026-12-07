@@ -234,7 +234,9 @@ function normalizeSort(
 const SAVED_SEARCH_COLUMNS =
   'id, name, query, description, sort, pinned, created_at, updated_at';
 
-export function listSavedSearches(): SavedSearch[] {
+export function listSavedSearches(
+  options: BatchCountOptions = { includeTotal: true },
+): SavedSearch[] {
   const db = getDb();
   const rows = db
     .prepare(
@@ -243,7 +245,7 @@ export function listSavedSearches(): SavedSearch[] {
        ORDER BY pinned DESC, lower(name) ASC, updated_at DESC`,
     )
     .all() as SavedSearchRow[];
-  return mapSavedSearchesBatch(rows, { includeTotal: true });
+  return mapSavedSearchesBatch(rows, options);
 }
 
 export function listPinnedSavedSearches(): SavedSearch[] {

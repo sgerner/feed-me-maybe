@@ -81,19 +81,33 @@ describe('focus-trap utilities', () => {
     vi.unstubAllGlobals();
   });
 
-  it('queries focusable elements with optional summary support and skips hidden or disabled controls', () => {
+  it('queries focusable elements with optional summary support and skips hidden, inert, or negative-tabindex controls', () => {
     const { document } = createTestDom(`
       <div id="trap">
         <a id="link" href="/feeds">Feeds</a>
+        <a id="neg-link" href="/skip" tabindex="-1">Skip link</a>
         <a>Missing href</a>
         <button id="disabled-btn" disabled>Disabled</button>
+        <button id="option-btn" type="button" role="option" tabindex="-1">Option</button>
         <details><summary id="more">More</summary></details>
+        <details><summary id="neg-summary" tabindex="-1">Skip summary</summary></details>
         <input id="input" />
+        <input id="neg-input" tabindex="-1" />
         <button id="hidden-btn" hidden>Hidden</button>
+        <div hidden><button id="inside-hidden">Inside hidden</button></div>
+        <button id="inert-btn" inert>Inert</button>
+        <div inert><button id="inside-inert">Inside inert</button></div>
+        <div id="prop-inert-wrap"><button id="inside-prop-inert">Inside prop inert</button></div>
+        <div aria-hidden="true"><button id="inside-aria-hidden">Inside aria-hidden</button></div>
         <div id="neg-tab" tabindex="-1">Skip</div>
         <div id="zero-tab" tabindex="0">Custom</div>
       </div>
     `);
+
+    const propInertWrap = document.getElementById(
+      'prop-inert-wrap',
+    ) as HTMLElement & { inert?: boolean };
+    propInertWrap.inert = true;
 
     const trap = document.getElementById('trap') as HTMLElement;
 
@@ -105,6 +119,69 @@ describe('focus-trap utilities', () => {
     expect(
       getFocusableElements(trap, { includeSummary: true }).map((el) => el.id),
     ).toEqual(['link', 'more', 'input', 'zero-tab']);
+  });
+
+  it('ignores Escape and Tab keydowns when event.defaultPrevented is true', () => {
+    const { document, doc, setActiveElement } = createTestDom(`
+      <button id="outside">Outside</button>
+      <div id="dialog" tabindex="-1">
+        <button id="first">First</button>
+        <button id="last">Last</button>
+      </div>
+    `);
+
+    const outside = document.getElementById('outside') as HTMLElement;
+    const dialog = document.getElementById('dialog') as HTMLElement;
+    const last = document.getElementById('last') as HTMLElement;
+    const onEscape = vi.fn();
+
+    const preventedEscape = {
+      key: 'Escape',
+      shiftKey: false,
+      defaultPrevented: true,
+      preventDefault: vi.fn(),
+    };
+    expect(
+      handleFocusTrapKeydown(preventedEscape, {
+        container: dialog,
+        onEscape,
+        doc,
+      }),
+    ).toBe(false);
+    expect(preventedEscape.preventDefault).not.toHaveBeenCalled();
+    expect(onEscape).not.toHaveBeenCalled();
+
+    setActiveElement(outside);
+    const preventedTabFromOutside = {
+      key: 'Tab',
+      shiftKey: false,
+      defaultPrevented: true,
+      preventDefault: vi.fn(),
+    };
+    expect(
+      handleFocusTrapKeydown(preventedTabFromOutside, {
+        container: dialog,
+        doc,
+      }),
+    ).toBe(false);
+    expect(preventedTabFromOutside.preventDefault).not.toHaveBeenCalled();
+    expect(doc.activeElement).toBe(outside);
+
+    setActiveElement(last);
+    const preventedWrapTab = {
+      key: 'Tab',
+      shiftKey: false,
+      defaultPrevented: true,
+      preventDefault: vi.fn(),
+    };
+    expect(
+      handleFocusTrapKeydown(preventedWrapTab, {
+        container: dialog,
+        doc,
+      }),
+    ).toBe(false);
+    expect(preventedWrapTab.preventDefault).not.toHaveBeenCalled();
+    expect(doc.activeElement).toBe(last);
   });
 
   it('handles Escape and wraps Tab / Shift+Tab across first, last, outside, and container flags', () => {
@@ -319,8 +396,14 @@ describe('focus-trap utilities', () => {
     expect(doc.activeElement).toBe(summary);
   });
 
-  it('skips disconnected openers and falls back to fallbackFocus during restoration', () => {
+  it('skips disconnected, inert, or hidden openers and falls back to fallbackFocus during restoration', () => {
     const { document, doc } = createTestDom(`
+      <aside id="sidebar" inert>
+        <button id="inert-opener">Mobile Link</button>
+      </aside>
+      <div hidden>
+        <button id="hidden-opener">Hidden Link</button>
+      </div>
       <main id="main" tabindex="-1">
         <button id="opener">Add Feed</button>
       </main>
@@ -329,6 +412,10 @@ describe('focus-trap utilities', () => {
 
     const main = document.getElementById('main') as HTMLElement;
     const opener = document.getElementById('opener') as HTMLElement;
+    const inertOpener = document.getElementById('inert-opener') as HTMLElement;
+    const hiddenOpener = document.getElementById(
+      'hidden-opener',
+    ) as HTMLElement;
     const modal = document.getElementById('modal') as HTMLElement;
 
     opener.focus();
@@ -350,8 +437,31 @@ describe('focus-trap utilities', () => {
     expect(main.focus).toHaveBeenCalledOnce();
     expect(doc.activeElement).toBe(main);
 
+    // Inert ancestor opener falls back cleanly to main
+    (main.focus as ReturnType<typeof vi.fn>).mockClear();
+    (inertOpener.focus as ReturnType<typeof vi.fn>).mockClear();
+    const cleanupInert = attachFocusTrap({
+      container: modal,
+      initialFocus: false,
+      previouslyFocused: inertOpener,
+      fallbackFocus: () => main,
+      doc,
+    });
+    cleanupInert();
+    expect(inertOpener.focus).not.toHaveBeenCalled();
+    expect(main.focus).toHaveBeenCalledOnce();
+    expect(doc.activeElement).toBe(main);
+
+    // Hidden ancestor opener falls back cleanly to main
+    (main.focus as ReturnType<typeof vi.fn>).mockClear();
+    (hiddenOpener.focus as ReturnType<typeof vi.fn>).mockClear();
+    expect(restoreFocus(hiddenOpener, () => main)).toBe(true);
+    expect(hiddenOpener.focus).not.toHaveBeenCalled();
+    expect(main.focus).toHaveBeenCalledOnce();
+
     // Direct restoreFocus helper returns false when both target and fallback are unavailable
     expect(restoreFocus(opener)).toBe(false);
+    expect(restoreFocus(inertOpener)).toBe(false);
   });
 
   it('evaluates MaybeGetter<boolean> restoreFocus at cleanup time so callers can suppress or allow opener restoration dynamically', () => {

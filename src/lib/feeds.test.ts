@@ -1520,4 +1520,132 @@ describe('unified feed sync, URL, dialog, and health helpers', () => {
     expect(sanitizeExternalHttpUrl('file:///etc/passwd')).toBeNull();
     expect(sanitizeExternalHttpUrl('')).toBeNull();
   });
+
+  it('shows a single warning toast and issues no network request when manual syncFeeds or syncFeed runs offline', async () => {
+    vi.stubGlobal('navigator', { onLine: false });
+
+    await expect(syncFeeds()).resolves.toBe(false);
+    expect(mocks.fetchWithCsrf).not.toHaveBeenCalled();
+    expect(mocks.addToast).toHaveBeenCalledTimes(1);
+    expect(mocks.addToast).toHaveBeenLastCalledWith(
+      'You are offline. Reconnect to sync feeds.',
+      'warning',
+    );
+
+    mocks.addToast.mockClear();
+    await expect(syncFeed('feed-offline')).resolves.toBe(false);
+    expect(mocks.fetchWithCsrf).not.toHaveBeenCalled();
+    expect(mocks.addToast).toHaveBeenCalledTimes(1);
+    expect(mocks.addToast).toHaveBeenLastCalledWith(
+      'You are offline. Reconnect to sync feeds.',
+      'warning',
+    );
+
+    // Silent background calls remain silent while offline
+    mocks.addToast.mockClear();
+    await expect(syncFeeds({ silent: true })).resolves.toBe(false);
+    await expect(syncFeed('feed-offline', { silent: true })).resolves.toBe(
+      false,
+    );
+    expect(mocks.fetchWithCsrf).not.toHaveBeenCalled();
+    expect(mocks.addToast).not.toHaveBeenCalled();
+  });
+
+  it('sends { force: true } and shows user feedback when manual syncFeeds runs during an active silent sync', async () => {
+    const futureNow = Date.now() + 60_000;
+    vi.useFakeTimers();
+    vi.setSystemTime(futureNow);
+
+    let resolveSilent!: (res: Response) => void;
+    mocks.fetchWithCsrf
+      .mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveSilent = resolve;
+          }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          success: true,
+          queued: 2,
+          alreadyActive: 0,
+          jobs: [],
+        }),
+      );
+
+    const silentPromise = syncFeeds({ silent: true });
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledTimes(1);
+    expect(mocks.fetchWithCsrf).toHaveBeenNthCalledWith(
+      1,
+      '/api/feeds/refresh',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({ force: false }),
+      }),
+    );
+
+    // Manual sync while silent request is still pending must NOT reuse silent request
+    const manualResult = await syncFeeds();
+    expect(manualResult).toBe(true);
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledTimes(2);
+    expect(mocks.fetchWithCsrf).toHaveBeenNthCalledWith(
+      2,
+      '/api/feeds/refresh',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({ force: true }),
+      }),
+    );
+    expect(mocks.addToast).toHaveBeenCalledTimes(1);
+    expect(mocks.addToast).toHaveBeenCalledWith(
+      'Syncing feeds in background',
+      'success',
+    );
+
+    resolveSilent(
+      Response.json({
+        success: true,
+        queued: 0,
+        alreadyActive: 0,
+        jobs: [],
+      }),
+    );
+    await expect(silentPromise).resolves.toBe(true);
+    expect(mocks.addToast).toHaveBeenCalledTimes(1);
+  });
+
+  it('toasts No active feeds to sync when queued and alreadyActive are both 0, and Syncing feeds in background when active feeds exist', async () => {
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        success: true,
+        queued: 0,
+        alreadyActive: 0,
+        jobs: [],
+      }),
+    );
+
+    await expect(syncFeeds()).resolves.toBe(true);
+    expect(mocks.addToast).toHaveBeenCalledTimes(1);
+    expect(mocks.addToast).toHaveBeenLastCalledWith(
+      'No active feeds to sync',
+      'info',
+    );
+
+    mocks.addToast.mockClear();
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        success: true,
+        queued: 0,
+        alreadyActive: 1,
+        jobs: [],
+      }),
+    );
+
+    await expect(syncFeeds()).resolves.toBe(true);
+    expect(mocks.addToast).toHaveBeenCalledTimes(1);
+    expect(mocks.addToast).toHaveBeenLastCalledWith(
+      'Syncing feeds in background',
+      'success',
+    );
+  });
 });

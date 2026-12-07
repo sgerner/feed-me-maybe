@@ -9,7 +9,7 @@ export type SearchSort = 'relevance' | 'recent';
 export type SearchScope =
   'all' | 'title' | 'content' | 'author' | 'domain' | 'url';
 
-export const STATE_FILTER_VALUES = [
+const STATE_FILTER_VALUES = [
   'unread',
   'saved',
   'read',
@@ -155,7 +155,7 @@ function isQuotedToken(token: string): boolean {
   return token.length >= 2 && token.startsWith('"') && token.endsWith('"');
 }
 
-export function unquoteSearchValue(value: string): string {
+function unquoteSearchValue(value: string): string {
   const trimmed = value.trim();
   if (isQuotedToken(trimmed)) {
     return trimmed.slice(1, -1).replace(/""/g, '"');
@@ -163,7 +163,7 @@ export function unquoteSearchValue(value: string): string {
   return trimmed;
 }
 
-export function quoteSearchTokenIfNeeded(value: string): string {
+function quoteSearchTokenIfNeeded(value: string): string {
   const trimmed = value.trim();
   if (!trimmed) return '';
   if (/[\s"]/u.test(trimmed)) {
@@ -172,7 +172,7 @@ export function quoteSearchTokenIfNeeded(value: string): string {
   return trimmed;
 }
 
-export function tokenizeSearchQuery(value: string): string[] {
+function tokenizeSearchQuery(value: string): string[] {
   return value.trim().match(/(?:[^\s"]+|"[^"]*")+/g) || [];
 }
 
@@ -188,15 +188,7 @@ export function extractPhraseWords(raw: string): string[] {
     .filter((word) => /[\p{L}\p{N}]/u.test(word));
 }
 
-export function normalizeFtsPhrase(raw: string): string {
-  const words = extractPhraseWords(raw);
-  return words.length ? `"${words.join(' ').replace(/"/g, '""')}"` : '';
-}
-
-export function formatFtsColumnExpr(
-  target: FtsFieldTarget,
-  phrase: string,
-): string {
+function formatFtsColumnExpr(target: FtsFieldTarget, phrase: string): string {
   if (!phrase) return '';
   if (target === 'title') return `title : ${phrase}`;
   if (target === 'author') return `author : ${phrase}`;
@@ -406,7 +398,7 @@ export function parseDate(
   return timestamp;
 }
 
-export function normalizeDomainFilter(raw: string): string {
+function normalizeDomainFilter(raw: string): string {
   let cleaned = unquoteSearchValue(raw).trim().toLowerCase();
   if (!cleaned) {
     throw new SearchQueryError('domain requires a value');
@@ -529,8 +521,6 @@ export function extractStandaloneNegation(ftsText: string): string | null {
   if (tail) parts.push(tail);
   return parts.length ? parts.join(' OR ') : null;
 }
-
-export const extractStandaloneNegationFromFts = extractStandaloneNegation;
 
 function pushFilterValue(
   filters: SearchFilters,
@@ -957,117 +947,13 @@ export function parseSearchQuery(
   };
 }
 
-export function extractTextTermsFromTokens(tokens: string[]): string[] {
-  const terms: string[] = [];
-  for (let i = 0; i < tokens.length; i += 1) {
-    const token = tokens[i];
-    if (token === 'NOT' && i + 1 < tokens.length) {
-      const next = tokens[i + 1];
-      const stripped =
-        next.startsWith('-') && next.length > 1 ? next.slice(1) : next;
-      const op = isQuotedToken(stripped)
-        ? null
-        : stripped.match(/^([a-z][a-z_]*)\s*:(.*)$/i);
-      if (op && KNOWN_OPERATORS.has(op[1].toLowerCase())) {
-        i += 1;
-        continue;
-      }
-      terms.push(token);
-      continue;
-    }
-    const candidate =
-      token.startsWith('-') && token.length > 1 ? token.slice(1) : token;
-    const operator = isQuotedToken(candidate)
-      ? null
-      : candidate.match(/^([a-z][a-z_]*)\s*:(.*)$/i);
-    if (operator && KNOWN_OPERATORS.has(operator[1].toLowerCase())) {
-      continue;
-    }
-    terms.push(token);
-  }
-  return terms;
-}
-
-export function matchesOfflineTextQuery(
-  tokens: string[],
-  rawHaystack: string,
-): boolean {
-  const terms = extractTextTermsFromTokens(tokens);
-  if (terms.length === 0) return true;
-
-  const normalizedHaystack = foldSearchDiacritics(stripSearchHtml(rawHaystack))
-    .replace(/[^\p{L}\p{N}_-]+/gu, ' ')
-    .trim()
-    .replace(/\s+/g, ' ');
-  const haystackPadded = ` ${normalizedHaystack} `;
-
-  const offlinePhraseWords = (raw: string): string[] =>
-    extractPhraseWords(
-      foldSearchDiacritics(stripSearchHtml(unquoteSearchValue(raw))),
-    );
-
-  const phraseMatches = (raw: string): boolean => {
-    const words = offlinePhraseWords(raw);
-    if (words.length === 0) return false;
-    const target = words.join(' ');
-    return (
-      haystackPadded.includes(` ${target} `) ||
-      normalizedHaystack.includes(target)
-    );
-  };
-
-  const positiveGroups: string[][] = [];
-  const negatedPhrases: string[] = [];
-  let pendingOr = false;
-
-  for (let i = 0; i < terms.length; i += 1) {
-    const token = terms[i];
-    if (token === 'NOT' && i + 1 < tokens.length) {
-      const next = terms[i + 1];
-      if (next !== 'OR' && next !== 'NOT') {
-        i += 1;
-        if (offlinePhraseWords(next).length > 0) negatedPhrases.push(next);
-      }
-      pendingOr = false;
-      continue;
-    }
-    if (token.startsWith('-') && token.length > 1) {
-      const stripped = token.slice(1);
-      if (offlinePhraseWords(stripped).length > 0) {
-        negatedPhrases.push(stripped);
-      }
-      pendingOr = false;
-      continue;
-    }
-    if (token === 'OR') {
-      if (positiveGroups.length > 0) pendingOr = true;
-      continue;
-    }
-    if (offlinePhraseWords(token).length === 0) continue;
-    if (pendingOr && positiveGroups.length > 0) {
-      positiveGroups[positiveGroups.length - 1].push(token);
-    } else {
-      positiveGroups.push([token]);
-    }
-    pendingOr = false;
-  }
-
-  for (const neg of negatedPhrases) {
-    if (phraseMatches(neg)) return false;
-  }
-  for (const group of positiveGroups) {
-    if (!group.some(phraseMatches)) return false;
-  }
-  return true;
-}
-
-export function hasSearchFilters(filters: SearchFilters): boolean {
+function hasSearchFilters(filters: SearchFilters): boolean {
   return Object.values(filters).some((val) =>
     Array.isArray(val) ? val.length > 0 : val !== undefined,
   );
 }
 
-export function hasPositiveFts(
+function hasPositiveFts(
   parsed: Pick<ParsedSearchQuery, 'text' | 'standaloneNegation'>,
 ): boolean {
   const standalone =
@@ -1184,7 +1070,7 @@ export const resolveClientSearchSort = resolveEffectiveSearchSort;
    STATE FILTER CANONICALIZATION & PINNED SEARCH HELPERS
    ===================================================================== */
 
-export function operatorForStateFilter(value: string): string {
+function operatorForStateFilter(value: string): string {
   return (
     SEARCH_STATE_FILTERS.find((filter) => filter.value === value)?.operator ||
     ''
@@ -1287,21 +1173,7 @@ function analyzeQueryStateTokens(rawQuery: string): AnalyzedQueryStateTokens {
   };
 }
 
-export function extractSearchStateFilters(
-  rawQuery: string,
-): ExplicitSearchStateFilter[] {
-  const analyzed = analyzeQueryStateTokens(rawQuery);
-  if (
-    analyzed.hasInvalidStateToken ||
-    !analyzed.effectiveState ||
-    analyzed.effectiveState === 'excludeHidden'
-  ) {
-    return [];
-  }
-  return [analyzed.effectiveState];
-}
-
-export function hasExplicitStateFilter(rawQuery: string): boolean {
+function hasExplicitStateFilter(rawQuery: string): boolean {
   const analyzed = analyzeQueryStateTokens(rawQuery);
   return (
     !analyzed.hasInvalidStateToken &&
@@ -1339,36 +1211,6 @@ export function isReadOnlySearchQuery(rawQuery: string): boolean {
 
 export function stripSearchStateFilters(rawQuery: string): string {
   return analyzeQueryStateTokens(rawQuery).nonStateTokens.join(' ').trim();
-}
-
-export const stripUnquotedStateOperators = stripSearchStateFilters;
-
-export function splitPrimaryStateFilter(rawQuery: string): {
-  textQuery: string;
-  primaryFilter: SearchStateFilter | null;
-} {
-  const trimmed = rawQuery.trim();
-  const analyzed = analyzeQueryStateTokens(trimmed);
-  if (analyzed.hasInvalidStateToken) {
-    return {
-      textQuery: trimmed,
-      primaryFilter: null,
-    };
-  }
-  if (analyzed.effectiveState === 'excludeHidden') {
-    return {
-      textQuery: [...analyzed.nonStateTokens, '-is:hidden']
-        .filter(Boolean)
-        .join(' ')
-        .trim(),
-      primaryFilter: 'all',
-    };
-  }
-  const primaryFilter: SearchStateFilter = analyzed.effectiveState ?? 'all';
-  return {
-    textQuery: analyzed.nonStateTokens.join(' ').trim(),
-    primaryFilter,
-  };
 }
 
 export type SplitSearchStateResult = {
@@ -1655,40 +1497,6 @@ export function removeCategoryFromSearchQuery(
 
   return cleaned.join(' ').trim();
 }
-
-export function extractCategorySearchFilter(rawQuery: string): {
-  category: string | null;
-  remainingQuery: string;
-} {
-  const tokens = tokenizeSearchInput(rawQuery);
-  const remaining: string[] = [];
-  let category: string | null = null;
-
-  for (const token of tokens) {
-    if (!isQuotedToken(token)) {
-      const match = token.match(/^category\s*:(.*)$/i);
-      if (match) {
-        const value = normalizeCategory(unquoteSearchValue(match[1]));
-        if (value) {
-          category = value;
-          continue;
-        }
-      }
-    }
-    remaining.push(token);
-  }
-
-  return {
-    category,
-    remainingQuery: remaining.join(' ').trim(),
-  };
-}
-
-export function buildUnreadSearchQuery(category?: string | null): string {
-  const categoryToken = formatCategorySearchToken(category);
-  return buildSearchQuery(categoryToken, 'unread');
-}
-
 export function applyMatchCountDelta(
   currentTotal: number,
   delta: number,
@@ -1902,7 +1710,7 @@ function scopeFromOperatorName(name: string): SearchScope | null {
   return null;
 }
 
-export function resolveMatchedFeedOption(
+function resolveMatchedFeedOption(
   rawFeedTokenValue: string,
   feeds: readonly FeedPickerOption[],
 ): string {
@@ -1920,7 +1728,7 @@ export function resolveMatchedFeedOption(
   return partial ? partial.title || partial.id : rawFeedTokenValue.trim();
 }
 
-export function resolveMatchedCategoryOption(
+function resolveMatchedCategoryOption(
   rawCategoryValue: string,
   categories: readonly string[],
 ): string {
@@ -2534,8 +2342,6 @@ export type CachedSearchableArticle = {
   rank_score?: number | null;
 };
 
-export type OfflineSearchableArticle = CachedSearchableArticle;
-
 export type SearchFeedMetadata = {
   id: string;
   title?: string | null;
@@ -2789,7 +2595,7 @@ function stripRawSearchHtmlMarkup(rawValue: string): string {
   return chunks.length === 1 ? chunks[0] : chunks.join('');
 }
 
-function stripSearchHtml(value: string | null | undefined): string {
+export function stripSearchHtml(value: string | null | undefined): string {
   if (!value) return '';
   return decodeHtmlEntities(stripRawSearchHtmlMarkup(value))
     .replace(/\s+/g, ' ')
@@ -3430,7 +3236,6 @@ function evaluateSingleArticleMatch(
   parsed: ParsedSearchQuery,
   options: {
     fallbackFeed?: SearchFeedMetadata;
-    feedCategoryById?: Readonly<Record<string, string>>;
     sort: SearchSort;
     nowMs: number;
     constrainToVisibleStream: boolean;
@@ -3438,13 +3243,7 @@ function evaluateSingleArticleMatch(
   },
 ): { matched: boolean; score: number; sortTimestamp: number } {
   const { filters } = parsed;
-  const {
-    fallbackFeed,
-    feedCategoryById,
-    sort,
-    nowMs,
-    constrainToVisibleStream,
-  } = options;
+  const { fallbackFeed, sort, nowMs, constrainToVisibleStream } = options;
 
   const isRead = Boolean(article.read);
   const isSaved = Boolean(article.saved);
@@ -3525,10 +3324,7 @@ function evaluateSingleArticleMatch(
   const getResolvedFeedCategory = (): string => {
     if (cachedResolvedFeedCategory === undefined) {
       cachedResolvedFeedCategory = normalizeCategory(
-        article.feed_category ??
-          fallbackFeed?.category ??
-          (article.feed_id ? feedCategoryById?.[article.feed_id] : '') ??
-          '',
+        article.feed_category ?? fallbackFeed?.category ?? '',
       );
     }
     return cachedResolvedFeedCategory;
@@ -3628,19 +3424,6 @@ function evaluateSingleArticleMatch(
     : (pubTimestamp ?? 0);
 
   return { matched: true, score, sortTimestamp };
-}
-
-export function matchesOfflineSearchArticle(
-  article: OfflineSearchableArticle,
-  parsed: ParsedSearchQuery,
-  feedCategoryById?: Readonly<Record<string, string>>,
-): boolean {
-  return evaluateSingleArticleMatch(article, parsed, {
-    feedCategoryById,
-    sort: 'recent',
-    nowMs: Date.now(),
-    constrainToVisibleStream: true,
-  }).matched;
 }
 
 export type SearchCachedArticlesOptions = {
