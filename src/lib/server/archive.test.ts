@@ -996,7 +996,10 @@ describe('archive fetching safety and challenge detection', () => {
         archiveFailed: boolean;
       };
       expect(headerLoaded.archiveFailed).toBe(false);
-      expect(headerLoaded.article.title).toBe('Header Padded Archive Check');
+      expect(headerLoaded.article.archive_title).toBe(
+        'Header Padded Archive Check',
+      );
+      expect(headerLoaded.article.title).toBe('Short Header Title');
       expect(headerLoginData).toEqual({ returnTo: '/' });
       expect(scheduledLoginElapsedMs).toBeLessThan(100);
       expect(headerRouteElapsedMs).toBeLessThan(200);
@@ -1031,8 +1034,9 @@ describe('archive fetching safety and challenge detection', () => {
       expect(loaded.article.archive_url).toBe(
         'https://r.jina.ai/https://93.184.216.34/large',
       );
-      expect(loaded.article.title).toBe('Large Archive Check');
-      expect(String(loaded.article.content)).toContain(
+      expect(loaded.article.archive_title).toBe('Large Archive Check');
+      expect(loaded.article.title).toBe('Short Feed Title');
+      expect(String(loaded.article.archive_content)).toContain(
         'This archived article body has enough normal prose to exceed the short feed summary.',
       );
       expect(loginOutcome.data).toEqual({ returnTo: '/' });

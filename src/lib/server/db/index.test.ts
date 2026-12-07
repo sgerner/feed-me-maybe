@@ -538,6 +538,7 @@ describe('Database initialization', () => {
         225,
         226,
         227,
+        228,
       ];
       expect(versions).toEqual(expectedVersions);
       expect(db.pragma('table_info(articles)')).toEqual(
@@ -721,7 +722,7 @@ describe('Database initialization', () => {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227,
+        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228,
       ]);
       expect(db.pragma('table_info(feeds)')).toEqual(
         expect.arrayContaining([
@@ -826,7 +827,7 @@ describe('Database initialization', () => {
 
       const defaultOut = dockerHarness.run();
       expect(defaultOut).toContain("integrity: 'ok'");
-      expect(defaultOut).toContain('schemaVersion: 227');
+      expect(defaultOut).toContain('schemaVersion: 228');
       expect(defaultOut).toContain('savedArticles: 2');
       expect(dockerHarness.readInvocations().at(-1)).toMatchObject({
         containerName: 'feed-me-maybe',
@@ -836,7 +837,7 @@ describe('Database initialization', () => {
 
       const healthyOut = dockerHarness.run(readonlySnapshot);
       expect(healthyOut).toContain("integrity: 'ok'");
-      expect(healthyOut).toContain('schemaVersion: 227');
+      expect(healthyOut).toContain('schemaVersion: 228');
       expect(healthyOut).toContain('savedArticles: 2');
       expect(healthyOut).toContain(readonlySnapshot);
       expect(dockerHarness.readInvocations().at(-1)).toMatchObject({
@@ -1679,7 +1680,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227,
+        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228,
       ]);
       expect(upgraded.pragma('integrity_check', { simple: true })).toBe('ok');
 
@@ -1898,7 +1899,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227,
+        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228,
       ]);
       expect(
         secondStartup
@@ -2258,6 +2259,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
           225,
           226,
           227,
+          228,
         ]);
 
         const insFeed = rawV16.prepare(
@@ -2379,7 +2381,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227,
+        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228,
       ]);
       expect(
         db
@@ -2643,6 +2645,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
           225,
           226,
           227,
+          228,
         ]);
 
         const now = Date.now();
@@ -2959,7 +2962,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
 
       const expectedVersions = [
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227,
+        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228,
       ];
       expect(
         firstCombined
@@ -3517,7 +3520,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
       .all();
     expect(afterUpgradeVersions).toEqual([
       1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
-      22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227,
+      22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228,
     ]);
     const upgradedIndexes = db
       .prepare(
@@ -3695,7 +3698,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
         .all(),
     ).toEqual([
       1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
-      22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227,
+      22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228,
     ]);
   });
 
@@ -4062,7 +4065,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227,
+        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228,
       ]);
 
       expect(
@@ -4214,7 +4217,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
           .all(),
       ).toEqual([
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227,
+        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228,
       ]);
     } finally {
       closeDb();
@@ -4371,7 +4374,7 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
       const upgradedDb = getDb();
       const expectedUpgradedVersions = [
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227,
+        21, 22, 23, 24, 156, 162, 172, 222, 223, 224, 225, 226, 227, 228,
       ];
 
       expect(

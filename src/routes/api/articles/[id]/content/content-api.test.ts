@@ -1555,7 +1555,7 @@ describe('POST /api/articles/[id]/content', () => {
       now,
     );
 
-    // 1. Shorter snapshot when no verified archive exists -> 422 with alreadyFullText: false
+    // 1. Shorter snapshot stores into archive_content without overwriting content or settling crawl jobs
     vi.mocked(fetchArchivedArticle).mockResolvedValueOnce({
       archiveUrl: 'https://archive.is/newest/https://example.com/posts/arch-1',
       title: 'Archive API Story',
@@ -1575,13 +1575,14 @@ describe('POST /api/articles/[id]/content', () => {
         },
       ),
     } as Parameters<typeof POST>[0]);
-    expect(shorterRes.status).toBe(422);
+    expect(shorterRes.status).toBe(200);
     expect(await shorterRes.json()).toMatchObject({
-      alreadyFullText: false,
+      archiveUrl: 'https://archive.is/newest/https://example.com/posts/arch-1',
+      archiveTitle: 'Archive API Story',
     });
     expect(fetchPublisherArticle).not.toHaveBeenCalled();
 
-    // 2. Full archived snapshot -> 200, upgrades content, returns archiveUrl, and stores archiveUrl in jobs.result
+    // 2. Full archived snapshot -> 200, writes only archive columns, returns archiveUrl, and does not create/settle article_crawl jobs
     vi.mocked(fetchArchivedArticle).mockResolvedValueOnce({
       archiveUrl:
         'https://archive.is/20260701/https://example.com/posts/arch-1',
@@ -1613,6 +1614,7 @@ describe('POST /api/articles/[id]/content', () => {
     );
     const upgradeBody = (await upgradeRes.json()) as {
       content: string;
+      archiveContent?: string;
       archiveUrl?: string;
       imageUrl?: string;
     };
@@ -1623,19 +1625,37 @@ describe('POST /api/articles/[id]/content', () => {
     expect(upgradeBody.content).toContain(
       'Complete archived full-text body recovered from mirror',
     );
+    expect(upgradeBody.archiveContent).toContain(
+      'Complete archived full-text body recovered from mirror',
+    );
+
+    const storedRow = db
+      .prepare(
+        'SELECT content, body_origin, archive_content, archive_url FROM articles WHERE id = ?',
+      )
+      .get('art-api-archive') as {
+      content: string;
+      body_origin: string;
+      archive_content: string;
+      archive_url: string;
+    };
+    expect(storedRow.body_origin).toBe('full');
+    expect(storedRow.content).toBe(
+      '<p>Lead teaser paragraph from RSS.</p><p>Second teaser paragraph before paywall.</p>',
+    );
+    expect(storedRow.archive_content).toContain(
+      'Complete archived full-text body recovered from mirror',
+    );
+    expect(storedRow.archive_url).toBe(
+      'https://archive.is/20260701/https://example.com/posts/arch-1',
+    );
 
     const jobRow = db
       .prepare(
         "SELECT result FROM jobs WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = ? ORDER BY created_at DESC LIMIT 1",
       )
-      .get('art-api-archive') as { result: string };
-    expect(JSON.parse(jobRow.result)).toEqual({
-      upgraded: true,
-      status: 'upgraded',
-      source: 'archive',
-      archiveUrl:
-        'https://archive.is/20260701/https://example.com/posts/arch-1',
-    });
+      .get('art-api-archive') as { result: string } | undefined;
+    expect(jobRow).toBeUndefined();
 
     // 3. Forced archive refresh with distinct snapshot text -> 200 and updates archiveUrl
     vi.mocked(fetchArchivedArticle).mockResolvedValueOnce({
@@ -1723,5 +1743,118 @@ describe('POST /api/articles/[id]/content', () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it('honors force: true on cluttered full feeds even when extracted prose is shorter while preserving feed_content, and forwards removeSelector in archive mode', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { fetchArchivedArticle, fetchPublisherArticle } =
+      await import('#lib/server/archive.ts');
+    const { applyArticleContentUpgrade } =
+      await import('#lib/server/feed/article-crawl.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, remove_selector, created_at, updated_at)
+       VALUES ('feed-clutter-force', 'https://example.com/clutter.xml', 'Clutter Feed', 1, '.promo-banner', ?, ?)`,
+    ).run(now, now);
+
+    const clutteredFeedHtml = `<p>Lead paragraph from feed.</p><div class="promo-banner"><p>${'Repeated sponsor boilerplate and newsletter clutter. '.repeat(14)}</p></div>`;
+    const cleanShorterProse =
+      '<p>Clean publisher prose without the bloated sponsor banner, concise yet complete and well above minimum readable length.</p>';
+
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, feed_content, body_origin, fetched_at, created_at, updated_at)
+       VALUES ('art-clutter-bg', 'feed-clutter-force', 'https://example.com/clutter-bg', 'Clutter BG', 'Lead paragraph from feed.', ?, ?, 'full', ?, ?, ?)`,
+    ).run(clutteredFeedHtml, clutteredFeedHtml, now, now, now);
+
+    // 1. Unforced background crawl preserves length guard and does NOT replace longer full feed HTML
+    const bgResult = applyArticleContentUpgrade('art-clutter-bg', {
+      title: 'Clutter BG',
+      content: cleanShorterProse,
+      source: 'background_crawl',
+    });
+    expect(bgResult.upgraded).toBe(false);
+
+    // 2. Explicit manual trigger with force: true replaces content while preserving feed_content
+    vi.mocked(fetchPublisherArticle).mockResolvedValueOnce({
+      title: 'Clutter BG',
+      content: cleanShorterProse,
+    });
+    const forcedRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-clutter-bg' },
+      url: new URL('http://localhost/api/articles/art-clutter-bg/content'),
+      request: new Request(
+        'http://localhost/api/articles/art-clutter-bg/content',
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ mode: 'app', force: true }),
+        },
+      ),
+    } as Parameters<typeof POST>[0]);
+    expect(forcedRes.status).toBe(200);
+    const forcedBody = (await forcedRes.json()) as { content: string };
+    expect(forcedBody.content).toContain('Clean publisher prose');
+
+    const afterForced = db
+      .prepare(
+        'SELECT content, feed_content, body_origin FROM articles WHERE id = ?',
+      )
+      .get('art-clutter-bg') as {
+      content: string;
+      feed_content: string;
+      body_origin: string;
+    };
+    expect(afterForced.body_origin).toBe('crawled');
+    expect(afterForced.content).toContain('Clean publisher prose');
+    expect(afterForced.feed_content).toBe(clutteredFeedHtml);
+
+    // 3. mode: 'archive' forwards removeSelector and leaves content/feed_content untouched
+    vi.mocked(fetchArchivedArticle).mockResolvedValueOnce({
+      archiveUrl: 'https://archive.ph/clean-snap',
+      title: 'Archived Clean Title',
+      content: '<p>Archived clean snapshot prose.</p>',
+    });
+    const archRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      params: { id: 'art-clutter-bg' },
+      url: new URL('http://localhost/api/articles/art-clutter-bg/content'),
+      request: new Request(
+        'http://localhost/api/articles/art-clutter-bg/content',
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ mode: 'archive', force: true }),
+        },
+      ),
+    } as Parameters<typeof POST>[0]);
+    expect(archRes.status).toBe(200);
+    expect(fetchArchivedArticle).toHaveBeenLastCalledWith(
+      'https://example.com/clutter-bg',
+      'Clutter BG',
+      undefined,
+      undefined,
+      { removeSelector: '.promo-banner' },
+    );
+    const afterArchive = db
+      .prepare(
+        'SELECT content, feed_content, archive_content, archive_title, archive_url FROM articles WHERE id = ?',
+      )
+      .get('art-clutter-bg') as {
+      content: string;
+      feed_content: string;
+      archive_content: string;
+      archive_title: string;
+      archive_url: string;
+    };
+    expect(afterArchive.content).toContain('Clean publisher prose');
+    expect(afterArchive.feed_content).toBe(clutteredFeedHtml);
+    expect(afterArchive.archive_content).toContain(
+      'Archived clean snapshot prose.',
+    );
+    expect(afterArchive.archive_title).toBe('Archived Clean Title');
+    expect(afterArchive.archive_url).toBe('https://archive.ph/clean-snap');
   });
 });
