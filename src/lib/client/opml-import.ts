@@ -1,0 +1,186 @@
+import { tick } from 'svelte';
+import { refreshAll } from '$app/navigation';
+import {
+  importOpmlUrlWithToasts,
+  importOpmlWithToasts,
+  type OpmlImportResult,
+  type OpmlToastImportOptions,
+} from '#lib/feeds.ts';
+import {
+  createFocusGuard,
+  guardAriaDisabledClick,
+  type ClickGuardEventLike,
+  type FocusTargetResolver,
+} from '#lib/utils/focus.ts';
+
+export type OpmlDismissRestoreTarget = 'file' | 'url';
+
+export type OpmlImportControllerConfig = {
+  getUserScope: () => string;
+  isBusy: () => boolean;
+  setBusy: (busy: boolean) => void;
+  setResult: (result: OpmlImportResult | null) => void;
+  setError: (message: string) => void;
+  setErrorsOpen: (open: boolean) => void;
+  getErrorsDetailsEl: () => HTMLDetailsElement | null;
+  getRemoteUrl: () => string;
+  setRemoteUrl: (value: string) => void;
+  getFileTriggerEl: () => HTMLElement | null;
+  getRemoteInputEl: () => HTMLElement | null;
+  getRemoteSubmitEl: () => HTMLElement | null;
+  fallbackFocus?: ReadonlyArray<FocusTargetResolver>;
+  onRevealSummary?: () => void;
+  refresh?: () => Promise<void>;
+};
+
+export type OpmlImportController = {
+  buildImportOptions: (
+    triggerTarget: FocusTargetResolver,
+    options?: {
+      clearUrlOnCleanSuccess?: boolean;
+      fallbackFocus?: ReadonlyArray<FocusTargetResolver>;
+    },
+  ) => OpmlToastImportOptions;
+  importFile: (
+    event?: ClickGuardEventLike & { currentTarget: HTMLElement | null },
+  ) => boolean;
+  importRemoteUrl: (event: SubmitEvent) => Promise<boolean>;
+  dismissSummary: (trigger?: HTMLElement | null) => Promise<void>;
+  getDismissRestoreTarget: () => OpmlDismissRestoreTarget;
+};
+
+export function createOpmlImportController(
+  config: OpmlImportControllerConfig,
+): OpmlImportController {
+  let dismissRestoreTarget: OpmlDismissRestoreTarget = 'file';
+
+  const baseFallbackFocus = config.fallbackFocus ?? [];
+
+  function buildImportOptions(
+    triggerTarget: FocusTargetResolver,
+    options: {
+      clearUrlOnCleanSuccess?: boolean;
+      fallbackFocus?: ReadonlyArray<FocusTargetResolver>;
+    } = {},
+  ): OpmlToastImportOptions {
+    const {
+      clearUrlOnCleanSuccess = false,
+      fallbackFocus = baseFallbackFocus,
+    } = options;
+    return {
+      userScope: config.getUserScope(),
+      isBusy: config.isBusy,
+      setBusy: config.setBusy,
+      onStart: () => {
+        config.setResult(null);
+        config.setError('');
+        config.setErrorsOpen(false);
+      },
+      onError: (message: string) => {
+        config.onRevealSummary?.();
+        config.setError(message);
+      },
+      onResult: (result: OpmlImportResult) => {
+        config.onRevealSummary?.();
+        config.setResult(result);
+        config.setErrorsOpen(
+          result.added + result.updated === 0 && result.errors.length > 0,
+        );
+        if (clearUrlOnCleanSuccess && result.errors.length === 0) {
+          config.setRemoteUrl('');
+        }
+      },
+      onInspectErrors: async () => {
+        config.onRevealSummary?.();
+        config.setErrorsOpen(true);
+        await tick();
+        const detailsEl = config.getErrorsDetailsEl();
+        detailsEl?.scrollIntoView?.({
+          behavior: 'smooth',
+          block: 'nearest',
+        });
+        (detailsEl?.querySelector('summary') as HTMLElement | null)?.focus();
+      },
+      onImported: async () => {
+        try {
+          await (config.refresh ?? refreshAll)();
+        } catch {
+          // Keep post-import state and focus restoration if background refresh fails.
+        }
+      },
+      trigger: triggerTarget,
+      fallbackFocus: fallbackFocus.length > 0 ? fallbackFocus : undefined,
+    };
+  }
+
+  function importFile(
+    event?: ClickGuardEventLike & { currentTarget: HTMLElement | null },
+  ): boolean {
+    if (event) {
+      if (guardAriaDisabledClick(event, config.isBusy())) {
+        return false;
+      }
+    } else if (config.isBusy()) {
+      return false;
+    }
+
+    const triggerButton = event?.currentTarget ?? null;
+    dismissRestoreTarget = 'file';
+    importOpmlWithToasts(
+      buildImportOptions(() => config.getFileTriggerEl() ?? triggerButton, {
+        fallbackFocus: baseFallbackFocus,
+      }),
+    );
+    return true;
+  }
+
+  async function importRemoteUrl(event: SubmitEvent): Promise<boolean> {
+    event.preventDefault();
+    const trimmed = config.getRemoteUrl().trim();
+    if (config.isBusy() || !trimmed) return false;
+
+    dismissRestoreTarget = 'url';
+    const urlFallbackFocus: FocusTargetResolver[] = [
+      () => config.getFileTriggerEl(),
+      ...baseFallbackFocus,
+    ];
+    await importOpmlUrlWithToasts(
+      trimmed,
+      buildImportOptions(
+        () =>
+          config.getRemoteSubmitEl() ??
+          config.getRemoteInputEl() ??
+          config.getFileTriggerEl(),
+        {
+          clearUrlOnCleanSuccess: true,
+          fallbackFocus: urlFallbackFocus,
+        },
+      ),
+    );
+    return true;
+  }
+
+  async function dismissSummary(trigger?: HTMLElement | null): Promise<void> {
+    const focusGuard = createFocusGuard(trigger);
+    config.setResult(null);
+    config.setError('');
+    config.setErrorsOpen(false);
+    await tick();
+    focusGuard.restore([
+      () =>
+        dismissRestoreTarget === 'url'
+          ? (config.getRemoteInputEl() ?? config.getFileTriggerEl())
+          : config.getFileTriggerEl(),
+      () => config.getFileTriggerEl(),
+      ...baseFallbackFocus,
+    ]);
+  }
+
+  return {
+    buildImportOptions,
+    importFile,
+    importRemoteUrl,
+    dismissSummary,
+    getDismissRestoreTarget: () => dismissRestoreTarget,
+  };
+}

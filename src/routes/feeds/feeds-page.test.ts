@@ -484,10 +484,10 @@ describe('/feeds +page.svelte category button target sizing and spacing', () => 
       'utf8',
     );
     const saveMatch = template.match(
-      /<button\s+type="submit"\s+class="([^"]+)"\s+disabled=\{savingCategory\}\s*>\s*Save\s*<\/button>/,
+      /<button\s+type="submit"\s+class="([^"]+)"\s+aria-disabled=\{savingCategory\}[\s\S]*?>\s*Save\s*<\/button>/,
     );
     const cancelMatch = template.match(
-      /<button\s+type="button"\s+class="([^"]+)"\s+onclick=\{cancelCategoryEdit\}\s+disabled=\{savingCategory\}\s*>\s*Cancel\s*<\/button>/,
+      /<button\s+type="button"\s+class="([^"]+)"\s+aria-disabled=\{savingCategory\}[\s\S]*?cancelCategoryEdit\(\)[\s\S]*?>\s*Cancel\s*<\/button>/,
     );
 
     expect(saveMatch).not.toBeNull();

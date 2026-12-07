@@ -2261,4 +2261,319 @@ describe('/recovery +page.svelte restores beyond the 100-item cached slice', () 
       3,
     );
   });
+
+  it('restores focus to the Actionable chip when clearing the Hidden only filter chip', async () => {
+    mocks.page.url = new URL('http://localhost/recovery?kind=hidden');
+    const item = makeRecoveryArticle(1);
+    let resolveReload: ((res: Response) => void) | null = null;
+    let getCount = 0;
+
+    mocks.fetchWithCsrf.mockImplementation(async (input: string) => {
+      if (input.startsWith('/api/article-state/recovery')) {
+        getCount += 1;
+        if (getCount === 1) {
+          return new Response(
+            JSON.stringify({
+              articles: [item],
+              nextCursor: null,
+              reasonCounts: {
+                actionable: 1,
+                all: 1,
+                preference_model: 0,
+                manual_hide: 1,
+                rejected: 0,
+                hide_on_open: 0,
+              },
+              feeds: [
+                {
+                  id: 'feed-alpha',
+                  title: 'Alpha Tech',
+                  enabled: true,
+                  count: 1,
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return await new Promise<Response>((resolve) => {
+          resolveReload = resolve;
+        });
+      }
+      throw new Error(`Unexpected fetch: ${input}`);
+    });
+
+    const target = dom.document.getElementById('app')!;
+    mountedInstance = svelteClient.mount(RecoveryPageComponent, {
+      target,
+      context: new Map([['refreshFeedSidebar', vi.fn()]]),
+    }) as Record<string, unknown>;
+    await flushUi();
+
+    const hiddenChip = target.querySelector(
+      '[data-kind-filter="hidden"]',
+    ) as HTMLButtonElement | null;
+    expect(hiddenChip).not.toBeNull();
+    hiddenChip!.focus();
+    expect(dom.document.activeElement).toBe(hiddenChip);
+
+    hiddenChip!.click();
+    await flushUi();
+
+    // While loading, focus moved to interim target (never document.body)
+    expect(dom.document.activeElement).not.toBe(dom.document.body);
+    expect(target.querySelector('[data-kind-filter="hidden"]')).toBeNull();
+
+    resolveReload!(
+      new Response(
+        JSON.stringify({
+          articles: [item],
+          nextCursor: null,
+          reasonCounts: {
+            actionable: 1,
+            all: 1,
+            preference_model: 0,
+            manual_hide: 1,
+            rejected: 0,
+            hide_on_open: 0,
+          },
+          feeds: [
+            { id: 'feed-alpha', title: 'Alpha Tech', enabled: true, count: 1 },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+    await flushUi();
+
+    const actionableChip = target.querySelector(
+      '[data-reason-filter="actionable"]',
+    ) as HTMLButtonElement | null;
+    expect(actionableChip).not.toBeNull();
+    expect(dom.document.activeElement).toBe(actionableChip);
+  });
+
+  it('retains focus on SpinnerButton Try again across repeated failure and focuses first article anchor on recovery', async () => {
+    const item = makeRecoveryArticle(1);
+    let attempt = 0;
+    let resolvePending: ((res: Response) => void) | null = null;
+
+    mocks.fetchWithCsrf.mockImplementation(async (input: string) => {
+      if (input.startsWith('/api/article-state/recovery')) {
+        attempt += 1;
+        if (attempt === 1) {
+          return new Response(JSON.stringify({ error: 'Recovery down' }), {
+            status: 400,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return await new Promise<Response>((resolve) => {
+          resolvePending = resolve;
+        });
+      }
+      throw new Error(`Unexpected fetch: ${input}`);
+    });
+
+    const target = dom.document.getElementById('app')!;
+    mountedInstance = svelteClient.mount(RecoveryPageComponent, {
+      target,
+      context: new Map([['refreshFeedSidebar', vi.fn()]]),
+    }) as Record<string, unknown>;
+    await flushUi();
+
+    const retryBtn = target.querySelector(
+      '#recovery-retry-button',
+    ) as HTMLButtonElement | null;
+    expect(retryBtn).not.toBeNull();
+    retryBtn!.focus();
+    expect(dom.document.activeElement).toBe(retryBtn);
+
+    // First retry -> stays in error card with busy SpinnerButton and fails again
+    retryBtn!.click();
+    await flushUi();
+
+    expect(dom.document.activeElement).toBe(retryBtn);
+    expect(retryBtn!.hasAttribute('disabled')).toBe(false);
+    expect(retryBtn!.getAttribute('aria-disabled')).toBe('true');
+    expect(retryBtn!.getAttribute('aria-busy')).toBe('true');
+
+    resolvePending!(
+      new Response(JSON.stringify({ error: 'Still failing' }), {
+        status: 400,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    await flushUi();
+
+    expect(dom.document.activeElement).toBe(retryBtn);
+    expect(retryBtn!.getAttribute('aria-disabled')).toBe('false');
+    expect(retryBtn!.getAttribute('aria-busy')).toBe('false');
+
+    // Second retry -> succeeds and restores focus to first article title anchor
+    retryBtn!.click();
+    await flushUi();
+    expect(dom.document.activeElement).toBe(retryBtn);
+
+    resolvePending!(
+      new Response(
+        JSON.stringify({
+          articles: [item],
+          nextCursor: null,
+          reasonCounts: {
+            actionable: 1,
+            all: 1,
+            preference_model: 0,
+            manual_hide: 1,
+            rejected: 0,
+            hide_on_open: 0,
+          },
+          feeds: [
+            { id: 'feed-alpha', title: 'Alpha Tech', enabled: true, count: 1 },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+    await flushUi();
+
+    const firstAnchor = dom.document.getElementById(
+      `recovery-title-${item.id}`,
+    );
+    expect(firstAnchor).not.toBeNull();
+    expect(dom.document.activeElement).toBe(firstAnchor);
+  });
+
+  it('keeps row selection checkbox focusable with aria-disabled during r/l shortcuts, blocks toggles while pending, and retains focus on failure', async () => {
+    const item = makeRecoveryArticle(1);
+    let resolveMutation: ((res: Response) => void) | null = null;
+
+    mocks.fetchWithCsrf.mockImplementation(async (input: string) => {
+      if (input.startsWith('/api/article-state/recovery')) {
+        return new Response(
+          JSON.stringify({
+            articles: [item],
+            nextCursor: null,
+            reasonCounts: {
+              actionable: 1,
+              all: 1,
+              preference_model: 0,
+              manual_hide: 1,
+              rejected: 0,
+              hide_on_open: 0,
+            },
+            feeds: [
+              {
+                id: 'feed-alpha',
+                title: 'Alpha Tech',
+                enabled: true,
+                count: 1,
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (input === '/api/article-state') {
+        return await new Promise<Response>((resolve) => {
+          resolveMutation = resolve;
+        });
+      }
+      throw new Error(`Unexpected fetch: ${input}`);
+    });
+
+    const dispatcher = keyboardShortcuts.createShortcutDispatcher({
+      chordRoutes: {},
+      onChordNavigate: vi.fn(),
+      isModalOpen: () => false,
+      doc: dom.document as unknown as Parameters<
+        typeof keyboardShortcuts.createShortcutDispatcher
+      >[0]['doc'],
+    });
+    const shortcutShell: keyboardShortcuts.ShortcutShellContext = {
+      registerViewHandler: (handler) => dispatcher.registerViewHandler(handler),
+      focusMainContent: vi.fn(),
+    };
+
+    const target = dom.document.getElementById('app')!;
+    mountedInstance = svelteClient.mount(RecoveryPageComponent, {
+      target,
+      context: new Map<unknown, unknown>([
+        ['refreshFeedSidebar', vi.fn()],
+        [keyboardShortcuts.SHORTCUT_SHELL_CONTEXT_KEY, shortcutShell],
+      ]),
+    }) as Record<string, unknown>;
+    await flushUi();
+
+    const checkbox = dom.document.getElementById(
+      `select-${item.id}`,
+    ) as HTMLInputElement | null;
+    expect(checkbox).not.toBeNull();
+    checkbox!.focus();
+    checkbox!.dispatchEvent(
+      new dom.Event('focusin', { bubbles: true, cancelable: false }),
+    );
+    await flushUi();
+    expect(dom.document.activeElement).toBe(checkbox);
+
+    // Press 'r' while focused on row checkbox
+    const rEvent = new (dom.KeyboardEvent ?? dom.Event)('keydown', {
+      bubbles: true,
+      cancelable: true,
+    }) as KeyboardEvent;
+    Object.defineProperty(rEvent, 'key', { value: 'r' });
+    checkbox!.dispatchEvent(rEvent);
+    await flushUi();
+
+    expect(checkbox!.hasAttribute('disabled')).toBe(false);
+    expect(checkbox!.getAttribute('aria-disabled')).toBe('true');
+    expect(dom.document.activeElement).toBe(checkbox);
+
+    // Attempting to toggle checkbox via click or Space while pending is blocked
+    checkbox!.click();
+    const spaceEvent = new (dom.KeyboardEvent ?? dom.Event)('keydown', {
+      bubbles: true,
+      cancelable: true,
+    }) as KeyboardEvent;
+    Object.defineProperty(spaceEvent, 'key', { value: ' ' });
+    checkbox!.dispatchEvent(spaceEvent);
+    await flushUi();
+    expect(spaceEvent.defaultPrevented).toBe(true);
+    expect(checkbox!.checked).toBe(false);
+
+    // Request fails with HTTP 400 -> focus stays on checkbox
+    resolveMutation!(
+      new Response(JSON.stringify({ error: 'Restore rejected' }), {
+        status: 400,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    await flushUi();
+
+    expect(checkbox!.getAttribute('aria-disabled')).toBe('false');
+    expect(dom.document.activeElement).toBe(checkbox);
+
+    // Press 'l' (boost) while focused on row checkbox -> same aria-disabled retention on failure
+    const lEvent = new (dom.KeyboardEvent ?? dom.Event)('keydown', {
+      bubbles: true,
+      cancelable: true,
+    }) as KeyboardEvent;
+    Object.defineProperty(lEvent, 'key', { value: 'l' });
+    checkbox!.dispatchEvent(lEvent);
+    await flushUi();
+
+    expect(checkbox!.hasAttribute('disabled')).toBe(false);
+    expect(checkbox!.getAttribute('aria-disabled')).toBe('true');
+    expect(dom.document.activeElement).toBe(checkbox);
+
+    resolveMutation!(
+      new Response(JSON.stringify({ error: 'Boost rejected' }), {
+        status: 400,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    await flushUi();
+
+    expect(checkbox!.getAttribute('aria-disabled')).toBe('false');
+    expect(dom.document.activeElement).toBe(checkbox);
+  });
 });

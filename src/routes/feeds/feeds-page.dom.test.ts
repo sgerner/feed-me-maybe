@@ -1480,13 +1480,13 @@ describe('feeds page batch delete alertdialog accessibility', () => {
     dispatchEnterSubmit(categoryInput);
     await flushUi();
 
-    // While savingCategory is true, Escape does not cancel the edit
-    expect(categoryInput.disabled).toBe(true);
+    // While savingCategory is true, Escape does not cancel the edit and input stays focus-safe (readonly + aria-disabled)
+    expect(categoryInput.disabled).toBe(false);
+    expect(categoryInput.readOnly).toBe(true);
+    expect(categoryInput.getAttribute('aria-disabled')).toBe('true');
     const savingEscape = dispatchEscape(categoryInput);
     expect(savingEscape.defaultPrevented).toBe(false);
-    // Simulate browser dropping focus to BODY when focused input becomes disabled
-    categoryInput.blur();
-    expect(document.activeElement).toBe(document.body);
+    expect(document.activeElement).toBe(categoryInput);
 
     resolveEnter400({
       ok: false,
@@ -1497,6 +1497,8 @@ describe('feeds page batch delete alertdialog accessibility', () => {
 
     expect(mocks.addToast).toHaveBeenCalledWith('Category too long', 'error');
     expect(categoryInput.disabled).toBe(false);
+    expect(categoryInput.readOnly).toBe(false);
+    expect(categoryInput.getAttribute('aria-disabled')).toBeNull();
     expect(document.activeElement).toBe(categoryInput);
 
     // 3. 400 error via Save button restores focus to Save button
@@ -1586,9 +1588,11 @@ describe('feeds page batch delete alertdialog accessibility', () => {
     // 2a. Retry 500 error restores Retry (while Enable is disabled for active-only selection); Retry success focuses Feeds heading
     toggleCheckbox(alphaCheckbox, true);
     await flushUi();
-    expect(findButtonByText(target, 'Enable').disabled).toBe(true);
+    expect(
+      findButtonByText(target, 'Enable').getAttribute('aria-disabled'),
+    ).toBe('true');
     const retryButton = findButtonByText(target, 'Retry');
-    expect(retryButton.disabled).toBe(false);
+    expect(retryButton.getAttribute('aria-disabled')).toBe('false');
     retryButton.focus();
     mocks.fetchWithCsrf.mockResolvedValueOnce({
       ok: false,
@@ -1616,8 +1620,12 @@ describe('feeds page batch delete alertdialog accessibility', () => {
     // 2b. Enable 500 error restores Enable on paused selection (while Retry/Pause are disabled); Enable success focuses Feeds heading
     toggleCheckbox(betaCheckbox, true);
     await flushUi();
-    expect(findButtonByText(target, 'Retry').disabled).toBe(true);
-    expect(findButtonByText(target, 'Pause').disabled).toBe(true);
+    expect(
+      findButtonByText(target, 'Retry').getAttribute('aria-disabled'),
+    ).toBe('true');
+    expect(
+      findButtonByText(target, 'Pause').getAttribute('aria-disabled'),
+    ).toBe('true');
     const enableButton = findButtonByText(target, 'Enable');
     enableButton.focus();
     mocks.fetchWithCsrf.mockResolvedValueOnce({
@@ -2804,17 +2812,29 @@ describe('feeds page batch delete alertdialog accessibility', () => {
       target.querySelector(
         '[role="region"][aria-label="Bulk feed actions"]',
       ) as HTMLElement;
-    expect(findButtonByText(bulkRegion(), 'Retry').disabled).toBe(false);
-    expect(findButtonByText(bulkRegion(), 'Enable').disabled).toBe(true);
-    expect(findButtonByText(bulkRegion(), 'Pause').disabled).toBe(false);
+    expect(
+      findButtonByText(bulkRegion(), 'Retry').getAttribute('aria-disabled'),
+    ).toBe('false');
+    expect(
+      findButtonByText(bulkRegion(), 'Enable').getAttribute('aria-disabled'),
+    ).toBe('true');
+    expect(
+      findButtonByText(bulkRegion(), 'Pause').getAttribute('aria-disabled'),
+    ).toBe('false');
 
     // 2. Config-suspended (gone_410): Retry disabled, Enable disabled, Pause enabled, settings recovery link shown
     toggleCheckbox(checkboxFor('Retryable Suspended Dispatch'), false);
     toggleCheckbox(checkboxFor('Retired Dispatch'), true);
     await flushUi();
-    expect(findButtonByText(bulkRegion(), 'Retry').disabled).toBe(true);
-    expect(findButtonByText(bulkRegion(), 'Enable').disabled).toBe(true);
-    expect(findButtonByText(bulkRegion(), 'Pause').disabled).toBe(false);
+    expect(
+      findButtonByText(bulkRegion(), 'Retry').getAttribute('aria-disabled'),
+    ).toBe('true');
+    expect(
+      findButtonByText(bulkRegion(), 'Enable').getAttribute('aria-disabled'),
+    ).toBe('true');
+    expect(
+      findButtonByText(bulkRegion(), 'Pause').getAttribute('aria-disabled'),
+    ).toBe('false');
     expect(
       bulkRegion().querySelector('a[href="/feeds/feed-gone-410?settings=1"]'),
     ).not.toBeNull();
@@ -2823,9 +2843,15 @@ describe('feeds page batch delete alertdialog accessibility', () => {
     toggleCheckbox(checkboxFor('Retired Dispatch'), false);
     toggleCheckbox(checkboxFor('Paused Dispatch'), true);
     await flushUi();
-    expect(findButtonByText(bulkRegion(), 'Retry').disabled).toBe(true);
-    expect(findButtonByText(bulkRegion(), 'Enable').disabled).toBe(false);
-    expect(findButtonByText(bulkRegion(), 'Pause').disabled).toBe(true);
+    expect(
+      findButtonByText(bulkRegion(), 'Retry').getAttribute('aria-disabled'),
+    ).toBe('true');
+    expect(
+      findButtonByText(bulkRegion(), 'Enable').getAttribute('aria-disabled'),
+    ).toBe('false');
+    expect(
+      findButtonByText(bulkRegion(), 'Pause').getAttribute('aria-disabled'),
+    ).toBe('true');
 
     // 4. OPML import renders stripped-selector warnings via shared OpmlImportSummary
     findButtonByText(target, 'Import OPML').click();
@@ -3109,5 +3135,127 @@ describe('feeds page batch delete alertdialog accessibility', () => {
     expect(bulkExportLink?.getAttribute('href')).toBe(
       '/api/opml/export?status=active&id=feed-active-tech&id=feed-paused-tech&id=feed-410-news',
     );
+  });
+
+  it('blocks batch and single-feed category mutations while offline and prevents concurrent batch actions while category save is pending', async () => {
+    const target = mountFeedsPage([
+      {
+        id: 'feed-1',
+        url: 'https://alpha.example/rss.xml',
+        title: 'Alpha Feed',
+        category: 'Tech',
+        enabled: true,
+        error_count: 0,
+        unread_count: 2,
+        visible_count: 2,
+      },
+    ]);
+    await flushUi();
+
+    const originalOnLine = navigator.onLine;
+    Object.defineProperty(navigator, 'onLine', {
+      configurable: true,
+      get: () => false,
+    });
+
+    try {
+      // 1. Offline single-feed category edit is blocked without network call and restores focus
+      const editBtn = document.getElementById(
+        'feed-edit-category-feed-1',
+      ) as HTMLButtonElement;
+      editBtn.click();
+      await flushUi();
+
+      const catInput = document.getElementById(
+        'feed-category-input-feed-1',
+      ) as HTMLInputElement;
+      catInput.focus();
+      catInput.value = 'Security';
+      catInput.dispatchEvent(new Event('input', { bubbles: true }));
+      await flushUi();
+
+      catInput
+        .closest('form')!
+        .dispatchEvent(
+          new Event('submit', { bubbles: true, cancelable: true }),
+        );
+      await flushUi();
+
+      expect(mocks.fetchWithCsrf).not.toHaveBeenCalled();
+      expect(mocks.addToast).toHaveBeenCalledWith(
+        'Cannot update category while offline. Reconnect and try again.',
+        'error',
+      );
+      expect(document.activeElement).toBe(catInput);
+
+      // Cancel inline edit so we can test offline batch action
+      findButtonByText(catInput.closest('form')!, 'Cancel').click();
+      await flushUi();
+
+      // 2. Offline batch action is blocked without network call and preserves selection
+      findButtonByText(target, 'Select shown').click();
+      await flushUi();
+      const bulkRegion = target.querySelector(
+        '[aria-label="Bulk feed actions"]',
+      ) as HTMLElement;
+      const pauseBtn = findButtonByText(bulkRegion, 'Pause');
+      pauseBtn.focus();
+      pauseBtn.click();
+      await flushUi();
+
+      expect(mocks.fetchWithCsrf).not.toHaveBeenCalled();
+      expect(mocks.addToast).toHaveBeenCalledWith(
+        'Cannot update feeds while offline. Reconnect and try again.',
+        'error',
+      );
+      expect(document.activeElement).toBe(pauseBtn);
+    } finally {
+      Object.defineProperty(navigator, 'onLine', {
+        configurable: true,
+        get: () => originalOnLine,
+      });
+    }
+
+    // 3. Concurrent batch action is blocked while a single-feed category save is in flight
+    let resolvePatch!: (value: unknown) => void;
+    mocks.fetchWithCsrf.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolvePatch = resolve;
+        }),
+    );
+
+    const editBtn = document.getElementById(
+      'feed-edit-category-feed-1',
+    ) as HTMLButtonElement;
+    editBtn.click();
+    await flushUi();
+    const catInput = document.getElementById(
+      'feed-category-input-feed-1',
+    ) as HTMLInputElement;
+    catInput.value = 'Engineering';
+    catInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+
+    catInput
+      .closest('form')!
+      .dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await flushUi();
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledTimes(1);
+
+    // Attempt batch Pause while savingCategory is true -> must be ignored
+    const bulkRegion = target.querySelector(
+      '[aria-label="Bulk feed actions"]',
+    ) as HTMLElement;
+    findButtonByText(bulkRegion, 'Pause').click();
+    await flushUi();
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledTimes(1);
+
+    resolvePatch({
+      ok: true,
+      status: 200,
+      json: async () => ({ success: true }),
+    });
+    await flushUi();
   });
 });

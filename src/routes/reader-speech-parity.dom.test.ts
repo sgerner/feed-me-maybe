@@ -818,4 +818,218 @@ describe('Reader speech controls, Settings sync, MediaSession, paragraph tap, au
     expect(env.mediaSession.playbackState).toBe('none');
     expect(env.mediaSession.metadata).toBeNull();
   });
+
+  it('preserves keyboard focus across cachedReader Listen/Pause/Resume toggle, Stop/onend teardown, and aria-disabled speech boundaries', async () => {
+    const env = installSpeechAndMediaEnv({ onLine: false });
+    pageState.page.url = new URL('http://localhost/saved');
+    pageState.page.data = {
+      userId: 'admin',
+      sessionId: 'sess-live',
+      feeds: [],
+      totalFeeds: 0,
+      pausedFeeds: 0,
+      feedCategories: [],
+      pinnedSearches: [],
+      globalSettings: { articleOpenMode: 'app', hideOnOpen: false },
+    };
+
+    const cachedRecord = {
+      id: 'cached-focus-1',
+      scope: 'admin',
+      key: 'admin\u0000cached-focus-1',
+      cacheVersion: 'v1',
+      cachedAt: 1000,
+      updatedAt: 1000,
+      url: 'https://example.com/cached-focus-1',
+      title: 'Keyboard Focus Offline Story',
+      feed_title: 'Accessibility Weekly',
+      content: '<p id="cf-1">Single spoken paragraph for boundary checks.</p>',
+      read: false,
+      saved: true,
+      hidden: false,
+    };
+    offlineMocks.getCachedArticles.mockResolvedValue([cachedRecord]);
+
+    let openCachedArticleFn:
+      | ((
+          article: Record<string, unknown>,
+          options?: { origin?: string | null; autoStartSpeech?: boolean },
+        ) => Promise<void>)
+      | undefined;
+
+    const children = createRawSnippet(() => {
+      openCachedArticleFn = getContext('openCachedArticle');
+      return {
+        render: () => '<section id="saved-list">Saved Offline List</section>',
+      };
+    });
+
+    mounted = mount(Layout, {
+      target: domEnv.container,
+      props: {
+        data: pageState.page.data as never,
+        children,
+      },
+    });
+    flushSync();
+    await tick();
+
+    await openCachedArticleFn!(cachedRecord, { origin: '/saved' });
+    flushSync();
+    await tick();
+
+    const dialog = domEnv.container.querySelector<HTMLDialogElement>(
+      'dialog[aria-labelledby="offline-article-title"]',
+    )!;
+    expect(dialog.hasAttribute('open')).toBe(true);
+
+    // 1. Persistent Listen/Pause/Resume toggle keeps the exact same DOM node & focus
+    const toggleBtn = dialog.querySelector<HTMLButtonElement>(
+      'button[aria-label="Listen to offline article"]',
+    )!;
+    expect(toggleBtn).not.toBeNull();
+    toggleBtn.focus();
+    expect(document.activeElement).toBe(toggleBtn);
+
+    toggleBtn.click();
+    flushSync();
+    expect(document.activeElement).toBe(toggleBtn);
+    expect(toggleBtn.textContent?.trim()).toBe('Pause');
+    expect(toggleBtn.getAttribute('aria-label')).toBe('Pause reading aloud');
+
+    toggleBtn.click();
+    flushSync();
+    expect(document.activeElement).toBe(toggleBtn);
+    expect(toggleBtn.textContent?.trim()).toBe('Resume');
+    expect(toggleBtn.getAttribute('aria-label')).toBe('Resume reading aloud');
+
+    toggleBtn.click();
+    flushSync();
+    expect(document.activeElement).toBe(toggleBtn);
+    expect(toggleBtn.textContent?.trim()).toBe('Pause');
+
+    // 2. Boundary buttons use aria-disabled="true" (never native disabled), retain focus, and block click/Enter/Space while allowing Tab/Escape
+    const prevBlockBtn = dialog.querySelector<HTMLButtonElement>(
+      'button[aria-label="Previous spoken block"]',
+    )!;
+    const nextBlockBtn = dialog.querySelector<HTMLButtonElement>(
+      'button[aria-label="Next spoken block"]',
+    )!;
+    const slowerBtn = dialog.querySelector<HTMLButtonElement>(
+      'button[aria-label="Slower speech speed"]',
+    )!;
+    const fasterBtn = dialog.querySelector<HTMLButtonElement>(
+      'button[aria-label="Faster speech speed"]',
+    )!;
+    const stopBtn = dialog.querySelector<HTMLButtonElement>(
+      'button[aria-label="Stop reading aloud"]',
+    )!;
+
+    expect(prevBlockBtn.disabled).toBe(false);
+    expect(prevBlockBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(nextBlockBtn.disabled).toBe(false);
+    expect(nextBlockBtn.getAttribute('aria-disabled')).toBe('false');
+
+    prevBlockBtn.focus();
+    const utteranceCountBefore = env.utterances.length;
+    const prevClickEv = new MouseEvent('click', {
+      bubbles: true,
+      cancelable: true,
+    });
+    prevBlockBtn.dispatchEvent(prevClickEv);
+    expect(prevClickEv.defaultPrevented).toBe(true);
+    expect(env.utterances.length).toBe(utteranceCountBefore);
+    expect(document.activeElement).toBe(prevBlockBtn);
+
+    const prevEnterEv = new KeyboardEvent('keydown', {
+      key: 'Enter',
+      bubbles: true,
+      cancelable: true,
+    });
+    prevBlockBtn.dispatchEvent(prevEnterEv);
+    expect(prevEnterEv.defaultPrevented).toBe(true);
+
+    const prevSpaceEv = new KeyboardEvent('keydown', {
+      key: ' ',
+      bubbles: true,
+      cancelable: true,
+    });
+    prevBlockBtn.dispatchEvent(prevSpaceEv);
+    expect(prevSpaceEv.defaultPrevented).toBe(true);
+
+    const prevTabEv = new KeyboardEvent('keydown', {
+      key: 'Tab',
+      bubbles: true,
+      cancelable: true,
+    });
+    prevBlockBtn.dispatchEvent(prevTabEv);
+    expect(prevTabEv.defaultPrevented).toBe(false);
+
+    // Advance to final block -> Next becomes aria-disabled="true" and retains focus
+    nextBlockBtn.focus();
+    nextBlockBtn.click();
+    flushSync();
+    expect(nextBlockBtn.disabled).toBe(false);
+    expect(nextBlockBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(document.activeElement).toBe(nextBlockBtn);
+
+    // Step Slower to MIN_SPEECH_RATE -> aria-disabled="true", retains focus, blocks repeat activation
+    slowerBtn.focus();
+    for (let step = 0; step < 8; step += 1) {
+      if (slowerBtn.getAttribute('aria-disabled') === 'true') break;
+      slowerBtn.click();
+      flushSync();
+    }
+    expect(slowerBtn.disabled).toBe(false);
+    expect(slowerBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(document.activeElement).toBe(slowerBtn);
+
+    const slowerClickEv = new MouseEvent('click', {
+      bubbles: true,
+      cancelable: true,
+    });
+    slowerBtn.dispatchEvent(slowerClickEv);
+    expect(slowerClickEv.defaultPrevented).toBe(true);
+
+    // Step Faster to MAX_SPEECH_RATE -> aria-disabled="true", retains focus, blocks repeat activation
+    fasterBtn.focus();
+    for (let step = 0; step < 12; step += 1) {
+      if (fasterBtn.getAttribute('aria-disabled') === 'true') break;
+      fasterBtn.click();
+      flushSync();
+    }
+    expect(fasterBtn.disabled).toBe(false);
+    expect(fasterBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(document.activeElement).toBe(fasterBtn);
+
+    // 3. Activating Stop moves focus to the persistent Listen toggle button (never BODY)
+    stopBtn.focus();
+    expect(document.activeElement).toBe(stopBtn);
+    stopBtn.click();
+    flushSync();
+    await tick();
+
+    expect(toggleBtn.textContent?.trim()).toBe('Listen');
+    expect(document.activeElement).toBe(toggleBtn);
+    expect(document.activeElement).not.toBe(document.body);
+
+    // 4. Natural playback completion (onend on final block) while focused on Next moves focus to Listen toggle
+    toggleBtn.click();
+    flushSync();
+    const activeNextBtn = dialog.querySelector<HTMLButtonElement>(
+      'button[aria-label="Next spoken block"]',
+    )!;
+    activeNextBtn.focus();
+    activeNextBtn.click();
+    flushSync();
+    expect(document.activeElement).toBe(activeNextBtn);
+
+    env.utterances.at(-1)?.onend?.();
+    flushSync();
+    await tick();
+
+    expect(toggleBtn.textContent?.trim()).toBe('Listen');
+    expect(document.activeElement).toBe(toggleBtn);
+    expect(document.activeElement).not.toBe(document.body);
+  });
 });
