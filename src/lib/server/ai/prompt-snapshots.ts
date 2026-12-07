@@ -1,15 +1,20 @@
 import crypto from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { getDb } from '#lib/server/db/index.ts';
+import { getAiConfigRevision } from './config-revision';
 import {
   hasArticleAnalysisText,
-  normalizeArticlePromptInput,
+  hashNormalizedPromptInput,
+  hashPromptEquivalenceInput,
   normalizeArticleRankingInput,
   type NormalizedArticlePromptInput,
   type NormalizedArticleRankingInput,
   type PromptEquivalenceInput,
   type RankingEquivalenceInput,
 } from './prompts';
+import * as aiRuntime from './runtime';
+
+export { hashNormalizedPromptInput, hashPromptEquivalenceInput };
 
 export const AI_PROMPT_SNAPSHOTS_SETTING = 'ai_prompt_snapshots';
 export const AI_PROMPT_SNAPSHOT_DELTA_PREFIX = 'ai_prompt_snapshots:delta:';
@@ -78,37 +83,32 @@ export function serializePromptSnapshotModelScope(
   return `${providerId}\n${modelId}\n${customBaseUrl}`;
 }
 
-export function hashNormalizedPromptInput(
-  input: NormalizedArticlePromptInput,
-): string {
-  // Hash canonical content/metadata prompt fields excluding wall-clock `age`
-  // bucket drift so a valid analysis remains reusable across day boundaries.
-  const canonical = JSON.stringify([
-    input.title,
-    input.author,
-    input.categories,
-    input.summary,
-    input.content,
-  ]);
-  return crypto
-    .createHash('sha256')
-    .update(canonical)
-    .digest('hex')
-    .slice(0, 32);
-}
-
-export function hashPromptEquivalenceInput(
-  input: PromptEquivalenceInput,
-): string {
-  return hashNormalizedPromptInput(
-    normalizeArticlePromptInput({
-      title: input.title,
-      author: input.author,
-      categories: input.categories,
-      summary: input.summary,
-      content: input.content,
-    }),
-  );
+function resolveConfiguredModelScope(
+  db: Database.Database,
+): PromptSnapshotModelScope | undefined {
+  if (
+    'getConfiguredAiModelScope' in aiRuntime &&
+    typeof aiRuntime.getConfiguredAiModelScope === 'function'
+  ) {
+    return aiRuntime.getConfiguredAiModelScope(db);
+  }
+  const row = db
+    .prepare(
+      'SELECT provider_id, model_id, custom_base_url FROM provider_configs WHERE enabled = 1 LIMIT 1',
+    )
+    .get() as
+    | {
+        provider_id: string;
+        model_id: string;
+        custom_base_url: string | null;
+      }
+    | undefined;
+  if (!row) return undefined;
+  return {
+    providerId: row.provider_id,
+    modelId: row.model_id,
+    customBaseUrl: row.custom_base_url,
+  };
 }
 
 export function hashNormalizedRankingInput(
@@ -449,7 +449,11 @@ export function recordPromptSnapshot(
 ): void {
   const state = getStoreState(db);
   const { entries, verifiedSnapshots } = state;
-  const scopeKey = serializePromptSnapshotModelScope(options.modelScope);
+  const effectiveModelScope =
+    options.modelScope === undefined
+      ? resolveConfiguredModelScope(db)
+      : options.modelScope;
+  const scopeKey = serializePromptSnapshotModelScope(effectiveModelScope);
   const hasVerifiedUpdatedAt =
     options.verifiedArticleUpdatedAt !== undefined &&
     options.verifiedArticleUpdatedAt !== null &&
@@ -695,7 +699,15 @@ export function hasMatchingPersistedPromptSnapshot(
     metadataId: row.metadataId,
     createdAt: row.metadataCreatedAt,
   });
-  if (!snapshot) return false;
+  if (
+    !isSnapshotCompatibleWithScopeAndRevision(snapshot, {
+      revision: getAiConfigRevision(db),
+      modelScope: resolveConfiguredModelScope(db),
+      allowSameScopeAcrossRevisions: true,
+    })
+  ) {
+    return false;
+  }
   return (
     snapshot.p ===
     hashPromptEquivalenceInput({
@@ -799,7 +811,60 @@ export function markTrackedReadyRowsWithChangedPromptsStale(
 
   const seenIds = new Set<string>();
   const staleArticleIds: string[] = [];
+  const clearedFailedReadyIds: string[] = [];
   const deltaOps: SnapshotDeltaOp[] = [];
+  let selectLatestFailedJobStmt: ReturnType<typeof db.prepare> | null = null;
+  const didPromptChangeSinceLatestFailure = (
+    articleId: string,
+    currentHash: string,
+    snapshotHash: string,
+    articleUpdatedAt: number | null,
+  ): boolean => {
+    selectLatestFailedJobStmt ??= db.prepare(
+      `SELECT CASE
+                WHEN json_valid(result) = 1
+                THEN json_extract(result, '$.promptHash')
+              END AS prompt_hash,
+              CASE
+                WHEN json_valid(result) = 1
+                THEN json_extract(result, '$.identityUnavailable')
+              END AS identity_unavailable,
+              COALESCE(completed_at, created_at, 0) AS failed_at
+       FROM jobs
+       WHERE type = 'ai_process'
+         AND status = 'failed'
+         AND CASE
+               WHEN json_valid(payload) = 1
+               THEN json_extract(payload, '$.articleId')
+             END = ?
+       ORDER BY COALESCE(completed_at, created_at) DESC, rowid DESC
+       LIMIT 1`,
+    );
+    const failedJob = selectLatestFailedJobStmt.get(articleId) as
+      | {
+          prompt_hash: string | null;
+          identity_unavailable: number | boolean | null;
+          failed_at: number;
+        }
+      | undefined;
+    if (
+      failedJob?.identity_unavailable === 1 ||
+      failedJob?.identity_unavailable === true
+    ) {
+      return currentHash !== snapshotHash;
+    }
+    if (failedJob?.prompt_hash) {
+      return currentHash !== failedJob.prompt_hash;
+    }
+    if (failedJob) {
+      return (
+        articleUpdatedAt !== null &&
+        Number.isFinite(articleUpdatedAt) &&
+        articleUpdatedAt > failedJob.failed_at
+      );
+    }
+    return currentHash !== snapshotHash;
+  };
 
   if (hasArticleFilter) {
     const scopedRows = (
@@ -819,6 +884,7 @@ export function markTrackedReadyRowsWithChangedPromptsStale(
                       am.id AS metadata_id,
                       am.created_at AS metadata_created_at,
                       am.analysis_status,
+                      am.analysis_error,
                       am.processed_at
                FROM articles a
                JOIN article_ai_metadata am ON am.article_id = a.id
@@ -841,6 +907,7 @@ export function markTrackedReadyRowsWithChangedPromptsStale(
                       am.id AS metadata_id,
                       am.created_at AS metadata_created_at,
                       am.analysis_status,
+                      am.analysis_error,
                       am.processed_at
                FROM articles a
                JOIN article_ai_metadata am ON am.article_id = a.id
@@ -861,6 +928,7 @@ export function markTrackedReadyRowsWithChangedPromptsStale(
       metadata_id: string;
       metadata_created_at: number;
       analysis_status: string | null;
+      analysis_error: string | null;
       processed_at: number | null;
     }>;
 
@@ -881,11 +949,33 @@ export function markTrackedReadyRowsWithChangedPromptsStale(
       const eligibleForBackgroundRefresh =
         (!row.hidden || Boolean(row.saved)) &&
         (!row.read || Boolean(row.saved) || targetIdSet.has(row.article_id));
-      if (
-        !eligibleForBackgroundRefresh ||
-        row.analysis_status !== 'ready' ||
-        row.processed_at == null
-      ) {
+      if (!eligibleForBackgroundRefresh || row.analysis_status !== 'ready') {
+        continue;
+      }
+      if (row.processed_at == null) {
+        if (
+          Boolean(row.analysis_error?.trim()) &&
+          hasArticleAnalysisText(row.summary, row.content)
+        ) {
+          const currentHash = hashPromptEquivalenceInput({
+            title: row.title,
+            author: row.author,
+            categories: row.categories,
+            summary: row.summary,
+            content: row.content,
+          });
+          if (
+            didPromptChangeSinceLatestFailure(
+              row.article_id,
+              currentHash,
+              snapshot.p,
+              row.updated_at,
+            )
+          ) {
+            verifiedSnapshots.delete(row.article_id);
+            clearedFailedReadyIds.push(row.article_id);
+          }
+        }
         continue;
       }
 
@@ -965,6 +1055,7 @@ export function markTrackedReadyRowsWithChangedPromptsStale(
                       am.id AS metadata_id,
                       am.created_at AS metadata_created_at,
                       am.analysis_status,
+                      am.analysis_error,
                       am.processed_at
                FROM articles a
                JOIN article_ai_metadata am ON am.article_id = a.id
@@ -982,6 +1073,7 @@ export function markTrackedReadyRowsWithChangedPromptsStale(
                       am.id AS metadata_id,
                       am.created_at AS metadata_created_at,
                       am.analysis_status,
+                      am.analysis_error,
                       am.processed_at
                FROM articles a
                JOIN article_ai_metadata am ON am.article_id = a.id
@@ -997,10 +1089,12 @@ export function markTrackedReadyRowsWithChangedPromptsStale(
       metadata_id: string;
       metadata_created_at: number;
       analysis_status: string | null;
+      analysis_error: string | null;
       processed_at: number | null;
     }>;
 
     const needsContentCheckIds: string[] = [];
+    const failedReadyCheckIds = new Set<string>();
 
     for (const row of metaRows) {
       seenIds.add(row.article_id);
@@ -1019,11 +1113,14 @@ export function markTrackedReadyRowsWithChangedPromptsStale(
       const eligibleForBackgroundRefresh =
         (!row.hidden || Boolean(row.saved)) &&
         (!row.read || Boolean(row.saved) || targetIdSet.has(row.article_id));
-      if (
-        !eligibleForBackgroundRefresh ||
-        row.analysis_status !== 'ready' ||
-        row.processed_at == null
-      ) {
+      if (!eligibleForBackgroundRefresh || row.analysis_status !== 'ready') {
+        continue;
+      }
+      if (row.processed_at == null) {
+        if (row.analysis_error?.trim()) {
+          needsContentCheckIds.push(row.article_id);
+          failedReadyCheckIds.add(row.article_id);
+        }
         continue;
       }
 
@@ -1079,6 +1176,29 @@ export function markTrackedReadyRowsWithChangedPromptsStale(
       for (const row of contentRows) {
         const snapshot = entries.get(row.article_id);
         if (!snapshot) continue;
+        if (failedReadyCheckIds.has(row.article_id)) {
+          if (hasArticleAnalysisText(row.summary, row.content)) {
+            const currentHash = hashPromptEquivalenceInput({
+              title: row.title,
+              author: row.author,
+              categories: row.categories,
+              summary: row.summary,
+              content: row.content,
+            });
+            if (
+              didPromptChangeSinceLatestFailure(
+                row.article_id,
+                currentHash,
+                snapshot.p,
+                row.updated_at,
+              )
+            ) {
+              verifiedSnapshots.delete(row.article_id);
+              clearedFailedReadyIds.push(row.article_id);
+            }
+          }
+          continue;
+        }
         if (!hasArticleAnalysisText(row.summary, row.content)) {
           if (row.updated_at !== null && Number.isFinite(row.updated_at)) {
             if (snapshot.u !== row.updated_at) {
@@ -1153,6 +1273,20 @@ export function markTrackedReadyRowsWithChangedPromptsStale(
       )
       .run(JSON.stringify(staleArticleIds));
     newlyStaleCount = result.changes;
+  }
+
+  if (clearedFailedReadyIds.length > 0) {
+    const cleared = db
+      .prepare(
+        `UPDATE article_ai_metadata
+         SET analysis_error = ''
+         WHERE article_id IN (SELECT value FROM json_each(?))
+           AND analysis_status = 'ready'
+           AND processed_at IS NULL
+           AND COALESCE(analysis_error, '') != ''`,
+      )
+      .run(JSON.stringify(clearedFailedReadyIds));
+    newlyStaleCount += cleared.changes;
   }
 
   if (deltaOps.length > 0) {

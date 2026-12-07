@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import {
   parseJsonTextArray,
   stripHtml,
@@ -245,6 +246,39 @@ export function areArticlePromptInputsEquivalent(
   return areNormalizedPromptInputsEqual(
     normalizeArticlePromptInput(left),
     normalizeArticlePromptInput(right),
+  );
+}
+
+export function hashNormalizedPromptInput(
+  input: NormalizedArticlePromptInput,
+): string {
+  // Hash canonical content/metadata prompt fields excluding wall-clock `age`
+  // bucket drift so a valid analysis remains reusable across day boundaries.
+  const canonical = JSON.stringify([
+    input.title,
+    input.author,
+    input.categories,
+    input.summary,
+    input.content,
+  ]);
+  return crypto
+    .createHash('sha256')
+    .update(canonical)
+    .digest('hex')
+    .slice(0, 32);
+}
+
+export function hashPromptEquivalenceInput(
+  input: PromptEquivalenceInput,
+): string {
+  return hashNormalizedPromptInput(
+    normalizeArticlePromptInput({
+      title: input.title,
+      author: input.author,
+      categories: input.categories,
+      summary: input.summary,
+      content: input.content,
+    }),
   );
 }
 

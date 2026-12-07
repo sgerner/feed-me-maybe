@@ -40,6 +40,10 @@ import {
 import { withScoreMutationContext } from '#lib/server/score-history.ts';
 import { markArticleForRankingRefresh } from '#lib/server/ranking-freshness.ts';
 import { isRankingProviderConfigured } from './jev';
+import {
+  attachAiAttemptRequestIdentity,
+  type AiAttemptRequestIdentity,
+} from './provider-error';
 import { redactBoundedSecrets } from './redact';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -147,9 +151,17 @@ function markAnalysisFailed(
   status: 'failed' | 'skipped',
   message: string,
   scope?: AiCacheModelScope,
+  options?: { settleReadyMismatch?: boolean },
 ): void {
   const db = getDb();
   const now = Date.now();
+  const safeMessage =
+    status === 'failed'
+      ? truncateError(message)
+      : redactBoundedSecrets(message.trimStart(), 2000)
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 500);
   const { hasMetadataScopeColumns } = getReusableCacheSchemaCapabilities();
   const { providerId, modelId, customBaseUrl } =
     normalizeCacheModelScope(scope);
@@ -162,17 +174,27 @@ function markAnalysisFailed(
 
   if (existing) {
     if (existing.analysis_status === 'ready') {
-      db.prepare(
-        `UPDATE article_ai_metadata
-         SET analysis_error = '',
-             processed_at = MAX(
-               COALESCE(processed_at, 0),
-               ?,
-               COALESCE((SELECT updated_at FROM articles WHERE id = ?), ?)
-             )
-         WHERE article_id = ?
-           AND analysis_status = 'ready'`,
-      ).run(now, articleId, now, articleId);
+      if (status === 'skipped' || options?.settleReadyMismatch) {
+        db.prepare(
+          `UPDATE article_ai_metadata
+           SET analysis_error = '',
+               processed_at = MAX(
+                 COALESCE(processed_at, 0),
+                 ?,
+                 COALESCE((SELECT updated_at FROM articles WHERE id = ?), ?)
+               )
+           WHERE article_id = ?
+             AND analysis_status = 'ready'`,
+        ).run(now, articleId, now, articleId);
+      } else {
+        db.prepare(
+          `UPDATE article_ai_metadata
+           SET analysis_error = ?,
+               processed_at = NULL
+           WHERE article_id = ?
+             AND analysis_status = 'ready'`,
+        ).run(safeMessage, articleId);
+      }
       return;
     }
     if (hasMetadataScopeColumns) {
@@ -184,7 +206,7 @@ function markAnalysisFailed(
          WHERE article_id = ?`,
       ).run(
         status,
-        message,
+        safeMessage,
         providerId,
         modelId,
         customBaseUrl,
@@ -194,7 +216,7 @@ function markAnalysisFailed(
     } else {
       db.prepare(
         'UPDATE article_ai_metadata SET analysis_status = ?, analysis_error = ?, processed_at = ? WHERE article_id = ?',
-      ).run(status, message, now, articleId);
+      ).run(status, safeMessage, now, articleId);
     }
   } else if (hasMetadataScopeColumns) {
     db.prepare(
@@ -208,7 +230,7 @@ function markAnalysisFailed(
       modelId,
       customBaseUrl,
       status,
-      message,
+      safeMessage,
       now,
       now,
     );
@@ -217,7 +239,7 @@ function markAnalysisFailed(
       `INSERT INTO article_ai_metadata
        (id, article_id, analysis_status, analysis_error, processed_at, created_at)
        VALUES (?, ?, ?, ?, ?, ?)`,
-    ).run(crypto.randomUUID(), articleId, status, message, now, now);
+    ).run(crypto.randomUUID(), articleId, status, safeMessage, now, now);
   }
 }
 
@@ -736,6 +758,8 @@ export async function processArticle(
       ? getConfiguredAiModelScope(db)
       : undefined,
   );
+  const startedModelScopeKey =
+    serializePromptSnapshotModelScope(startedModelScope);
 
   const { hasBodyOriginCol } = getReusableCacheSchemaCapabilities();
   const selectArticle = db.prepare(
@@ -783,6 +807,37 @@ export async function processArticle(
     summary: article.summary,
     content: article.content,
   });
+  const startedPromptHash = hashNormalizedPromptInput(currentPromptInput);
+  const doesAttemptMatchCurrentRefresh = (): boolean => {
+    if (
+      !isAiProcessingConfigured() ||
+      getAiConfigRevision(db) !== startedRevision
+    ) {
+      return false;
+    }
+    const liveModelScopeKey = serializePromptSnapshotModelScope(
+      typeof getConfiguredAiModelScope === 'function'
+        ? getConfiguredAiModelScope(db)
+        : undefined,
+    );
+    if (liveModelScopeKey !== startedModelScopeKey) {
+      return false;
+    }
+    const current = selectArticle.get(articleId) as
+      ArticleAnalysisRow | undefined;
+    if (!current) {
+      return false;
+    }
+    return (
+      hashPromptEquivalenceInput({
+        title: current.title,
+        author: current.author,
+        categories: current.categories,
+        summary: current.summary,
+        content: current.content,
+      }) === startedPromptHash
+    );
+  };
 
   let analysis: Partial<ArticleScore>;
   let model: string | undefined;
@@ -791,6 +846,7 @@ export async function processArticle(
   let selfReused = false;
   let prevSelfStatus: string | null | undefined;
   let prevRankingHash: string | undefined;
+  let requestIdentity: AiAttemptRequestIdentity | null = null;
 
   const reusableMatch = findReusableAnalysis(
     articleId,
@@ -823,7 +879,15 @@ export async function processArticle(
         );
         return;
       }
-      if (getAiConfigRevision(db) !== startedRevision) {
+      const preCallModelScopeKey = serializePromptSnapshotModelScope(
+        typeof getConfiguredAiModelScope === 'function'
+          ? getConfiguredAiModelScope(db)
+          : undefined,
+      );
+      if (
+        getAiConfigRevision(db) !== startedRevision ||
+        preCallModelScopeKey !== startedModelScopeKey
+      ) {
         return;
       }
       const input = {
@@ -833,6 +897,12 @@ export async function processArticle(
         author: article.author || '',
         publishedAge,
         categories: parsedCategories,
+      };
+      requestIdentity = {
+        articleId,
+        promptHash: startedPromptHash,
+        modelScope: startedModelScopeKey,
+        configRevision: startedRevision,
       };
       if (
         'analyzeArticleWithMeta' in client &&
@@ -853,10 +923,18 @@ export async function processArticle(
         return;
       }
       const message = truncateError(error);
-      markAnalysisFailed(articleId, 'failed', message, startedModelScope);
-      throw new Error(`AI analysis failed for ${articleId}: ${message}`, {
-        cause: error,
-      });
+      if (requestIdentity !== null && doesAttemptMatchCurrentRefresh()) {
+        markAnalysisFailed(articleId, 'failed', message, startedModelScope);
+      }
+      const wrapped = new Error(
+        `AI analysis failed for ${articleId}: ${message}`,
+        {
+          cause: error,
+        },
+      );
+      throw requestIdentity
+        ? attachAiAttemptRequestIdentity(wrapped, requestIdentity)
+        : wrapped;
     }
   }
 
@@ -868,8 +946,15 @@ export async function processArticle(
       return;
     }
     const message = 'AI provider returned no usable article analysis';
-    markAnalysisFailed(articleId, 'failed', message, startedModelScope);
-    throw new Error(`AI analysis failed for ${articleId}: ${message}`);
+    if (requestIdentity !== null && doesAttemptMatchCurrentRefresh()) {
+      markAnalysisFailed(articleId, 'failed', message, startedModelScope);
+    }
+    const emptyError = new Error(
+      `AI analysis failed for ${articleId}: ${message}`,
+    );
+    throw requestIdentity
+      ? attachAiAttemptRequestIdentity(emptyError, requestIdentity)
+      : emptyError;
   }
 
   const now = Date.now();
@@ -891,8 +976,11 @@ export async function processArticle(
       if (
         !isAiProcessingConfigured() ||
         getAiConfigRevision(db) !== startedRevision ||
-        serializePromptSnapshotModelScope(getConfiguredAiModelScope(db)) !==
-          serializePromptSnapshotModelScope(startedModelScope)
+        serializePromptSnapshotModelScope(
+          typeof getConfiguredAiModelScope === 'function'
+            ? getConfiguredAiModelScope(db)
+            : undefined,
+        ) !== startedModelScopeKey
       ) {
         return 'aborted';
       }
@@ -948,6 +1036,7 @@ export async function processArticle(
           'failed',
           mismatchMessage,
           startedModelScope,
+          { settleReadyMismatch: true },
         );
         return 'prompt_changed';
       }
@@ -1215,7 +1304,12 @@ export async function processArticle(
     .immediate();
 
   if (commitOutcome === 'prompt_changed') {
-    throw new Error(`AI analysis failed for ${articleId}: ${mismatchMessage}`);
+    const mismatchError = new Error(
+      `AI analysis failed for ${articleId}: ${mismatchMessage}`,
+    );
+    throw requestIdentity
+      ? attachAiAttemptRequestIdentity(mismatchError, requestIdentity)
+      : mismatchError;
   }
   if (commitOutcome !== 'committed') return;
   if (cached || model || usage) {

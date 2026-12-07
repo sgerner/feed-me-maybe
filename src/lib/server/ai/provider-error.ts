@@ -24,6 +24,71 @@ export class ProviderHttpError extends Error {
   }
 }
 
+export type AiAttemptRequestIdentity = {
+  articleId: string;
+  promptHash: string;
+  modelScope: string;
+  configRevision: number;
+};
+
+const AI_ATTEMPT_REQUEST_IDENTITY_SYMBOL = Symbol.for(
+  'feed-me-maybe.aiAttemptRequestIdentity',
+);
+
+export function attachAiAttemptRequestIdentity<T extends Error>(
+  error: T,
+  identity: AiAttemptRequestIdentity,
+): T {
+  Object.defineProperty(error, AI_ATTEMPT_REQUEST_IDENTITY_SYMBOL, {
+    value: identity,
+    enumerable: false,
+    configurable: true,
+  });
+  return error;
+}
+
+export function extractAiAttemptRequestIdentity(
+  error: unknown,
+  expectedArticleId?: string,
+): AiAttemptRequestIdentity | null {
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  while (current !== undefined && current !== null && !seen.has(current)) {
+    seen.add(current);
+    if (typeof current === 'object') {
+      const candidate = (
+        current as { [AI_ATTEMPT_REQUEST_IDENTITY_SYMBOL]?: unknown }
+      )[AI_ATTEMPT_REQUEST_IDENTITY_SYMBOL];
+      if (
+        isObjectRecord(candidate) &&
+        typeof candidate.articleId === 'string' &&
+        candidate.articleId.length > 0 &&
+        typeof candidate.promptHash === 'string' &&
+        typeof candidate.modelScope === 'string' &&
+        typeof candidate.configRevision === 'number' &&
+        Number.isFinite(candidate.configRevision)
+      ) {
+        if (
+          expectedArticleId === undefined ||
+          candidate.articleId === expectedArticleId
+        ) {
+          return {
+            articleId: candidate.articleId,
+            promptHash: candidate.promptHash,
+            modelScope: candidate.modelScope,
+            configRevision: candidate.configRevision,
+          };
+        }
+      }
+      current =
+        'cause' in current ? (current as { cause?: unknown }).cause : undefined;
+    } else {
+      break;
+    }
+  }
+  return null;
+}
+
 export const MAX_RETRY_DELAY_MS = 60 * 60 * 1000;
 export const DEFAULT_MAX_RETRY_DELAY_MS = MAX_RETRY_DELAY_MS;
 export const ERROR_BODY_MAX_BYTES = 16 * 1024;
