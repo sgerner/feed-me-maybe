@@ -313,6 +313,68 @@ beforeAll(async () => {
     refreshAll: mockRefreshAll,
     addToast: mockAddToast,
   };
+  const selectedState = new WeakMap<HTMLOptionElement, boolean>();
+  const optionProto = Object.getPrototypeOf(
+    domDocument.createElement('option'),
+  ) as HTMLOptionElement;
+  Object.defineProperty(optionProto, 'selected', {
+    configurable: true,
+    get(this: HTMLOptionElement) {
+      return selectedState.get(this) ?? this.hasAttribute('selected');
+    },
+    set(this: HTMLOptionElement, next: boolean) {
+      const flag = Boolean(next);
+      const parentSelect = this.closest('select') as HTMLSelectElement | null;
+      if (flag && parentSelect && !parentSelect.multiple) {
+        for (const sibling of Array.from(
+          parentSelect.querySelectorAll('option'),
+        ) as HTMLOptionElement[]) {
+          selectedState.set(sibling, sibling === this);
+        }
+      } else {
+        selectedState.set(this, flag);
+      }
+    },
+  });
+  Object.defineProperty(optionProto, 'value', {
+    configurable: true,
+    get(this: HTMLOptionElement & { __value?: string }) {
+      return (
+        this.__value ?? this.getAttribute('value') ?? this.textContent ?? ''
+      );
+    },
+    set(this: HTMLOptionElement, next: string) {
+      this.setAttribute('value', String(next));
+    },
+  });
+
+  const selectProto = Object.getPrototypeOf(
+    domDocument.createElement('select'),
+  ) as HTMLSelectElement;
+  Object.defineProperty(selectProto, 'options', {
+    configurable: true,
+    get(this: HTMLSelectElement) {
+      return Array.from(this.querySelectorAll('option'));
+    },
+  });
+  Object.defineProperty(selectProto, 'value', {
+    configurable: true,
+    get(this: HTMLSelectElement) {
+      const options = Array.from(
+        this.querySelectorAll('option'),
+      ) as HTMLOptionElement[];
+      const selected =
+        options.find((opt) => opt.selected) ?? options[0] ?? null;
+      return selected ? selected.value : '';
+    },
+    set(this: HTMLSelectElement, next: string) {
+      for (const opt of Array.from(
+        this.querySelectorAll('option'),
+      ) as HTMLOptionElement[]) {
+        opt.selected = opt.value === String(next);
+      }
+    },
+  });
 
   const repoRoot = process.cwd();
   const svelteClientUrl = pathToFileURL(
@@ -454,6 +516,7 @@ afterAll(() => {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mockFetchWithCsrf.mockReset();
   stubDomGlobals();
   mockRefreshAll.mockImplementation(async () => undefined);
   focusedElement = null;
@@ -511,6 +574,12 @@ function setInputValue(input: HTMLInputElement, value: string) {
 function toggleCheckbox(checkbox: HTMLInputElement, checked: boolean) {
   checkbox.checked = checked;
   checkbox.dispatchEvent(new domWindow.Event('change', { bubbles: true }));
+  svelteClient.flushSync();
+}
+
+function setSelectValue(select: HTMLSelectElement, value: string) {
+  select.value = value;
+  select.dispatchEvent(new domWindow.Event('change', { bubbles: true }));
   svelteClient.flushSync();
 }
 
@@ -952,7 +1021,7 @@ describe('settings webhooks page disclosure and focus management', () => {
     );
   });
 
-  it('replays running deliveries and disabled webhooks and clears unreadable headers', async () => {
+  it('confirms disabled webhook replays inline and clears unreadable headers when both groups are cleared', async () => {
     const { target } = renderPage([
       {
         id: 'hook-disabled-running',
@@ -994,10 +1063,21 @@ describe('settings webhooks page disclosure and focus management', () => {
     expect(target.textContent).toContain('processing');
 
     const replayBtn = domDocument.querySelector(
-      '[data-delivery-id="del-running-1"] button',
+      '[data-delivery-replay="del-running-1"]',
     ) as HTMLButtonElement;
     expect(replayBtn).toBeTruthy();
     expect(replayBtn.disabled).toBe(false);
+
+    // Clicking Replay on a disabled webhook prompts inline confirmation before sending
+    clickElement(replayBtn);
+    await flushUi();
+    expect(mockFetchWithCsrf).not.toHaveBeenCalled();
+    expect(target.textContent).toContain('Webhook disabled — send anyway?');
+
+    const confirmBtn = domDocument.querySelector(
+      '[data-delivery-confirm-replay="del-running-1"]',
+    ) as HTMLButtonElement;
+    expect(confirmBtn).toBeTruthy();
 
     mockFetchWithCsrf.mockResolvedValueOnce(
       Response.json({
@@ -1009,12 +1089,16 @@ describe('settings webhooks page disclosure and focus management', () => {
         },
       }),
     );
-    clickElement(replayBtn);
+    clickElement(confirmBtn);
     await flushUi();
 
     expect(mockFetchWithCsrf).toHaveBeenCalledWith(
       '/api/webhooks/hook-disabled-running/deliveries/del-running-1/replay',
-      { method: 'POST' },
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ confirm: true }),
+      },
     );
 
     const editTrigger = domDocument.getElementById(
@@ -1026,12 +1110,27 @@ describe('settings webhooks page disclosure and focus management', () => {
     const form = domDocument.getElementById(
       'webhook-edit-form-hook-disabled-running',
     ) as HTMLFormElement;
-    const checkboxes = Array.from(
-      form.querySelectorAll('input[type="checkbox"]'),
-    ) as HTMLInputElement[];
-    const clearHeadersCheckbox = checkboxes[0]!;
-    toggleCheckbox(clearHeadersCheckbox, true);
+    const clearAuthCheckbox = form.querySelector(
+      '[data-clear-auth-header="hook-disabled-running"]',
+    ) as HTMLInputElement;
+    const clearCustomCheckbox = form.querySelector(
+      '[data-clear-custom-headers="hook-disabled-running"]',
+    ) as HTMLInputElement;
+    expect(clearAuthCheckbox).toBeTruthy();
+    expect(clearCustomCheckbox).toBeTruthy();
 
+    // Partial unreadable clear (only auth cleared) blocks submit with a clear validation message
+    toggleCheckbox(clearAuthCheckbox, true);
+    form.dispatchEvent(
+      new domWindow.Event('submit', { bubbles: true, cancelable: true }),
+    );
+    await flushUi();
+    expect(form.textContent).toContain(
+      'Stored encrypted headers are unreadable. Clear or replace both the Authorization token and custom headers.',
+    );
+
+    // Clearing both header groups submits authHeader: null and customHeaders: null
+    toggleCheckbox(clearCustomCheckbox, true);
     mockFetchWithCsrf.mockResolvedValueOnce(Response.json({ ok: true }));
     form.dispatchEvent(
       new domWindow.Event('submit', { bubbles: true, cancelable: true }),
@@ -1046,7 +1145,8 @@ describe('settings webhooks page disclosure and focus management', () => {
           name: 'Disabled Linkding Hook',
           url: 'https://linkding.example.com/api/bookmarks/',
           events: ['article.manual_save'],
-          headers: null,
+          authHeader: null,
+          customHeaders: null,
         }),
       }),
     );
@@ -1185,16 +1285,16 @@ describe('settings webhooks page disclosure and focus management', () => {
           name: 'Readwise Proxy Hook',
           url: 'https://readwise.io/api/v3/save/',
           events: ['article.saved', 'article.manual_save'],
-          headers: {
+          authHeader: expectedToken,
+          customHeaders: {
             'X-Source-Instance': null,
-            Authorization: expectedToken,
           },
         }),
       }),
     );
 
-    // 2. Reopen editor, add an incomplete custom header row, then check "Clear stored encrypted headers on save":
-    // hidden incomplete row must NOT block validation, and PATCH submits headers: null!
+    // 2. Reopen editor, add an incomplete custom header row, then check "Clear stored custom headers on save":
+    // hidden incomplete row must NOT block validation, and PATCH submits customHeaders: null while leaving authHeader untouched!
     clickElement(editTrigger);
     await flushUi();
     form = domDocument.getElementById(
@@ -1211,16 +1311,11 @@ describe('settings webhooks page disclosure and focus management', () => {
       'input[aria-label="Edit custom header name"]',
     ) as HTMLInputElement;
     setInputValue(customHeaderNameInput, 'X-Incomplete-Hidden-Header');
-    // Leave custom header value empty and check Clear stored encrypted headers on save
-    const clearHeadersCheckbox = Array.from(
-      form.querySelectorAll('input[type="checkbox"]'),
-    ).find((cb) =>
-      cb.parentElement?.textContent?.includes(
-        'Clear stored encrypted headers on save',
-      ),
+    const clearCustomHeadersCheckbox = form.querySelector(
+      '[data-clear-custom-headers="hook-merge-ui"]',
     ) as HTMLInputElement;
-    expect(clearHeadersCheckbox).toBeTruthy();
-    toggleCheckbox(clearHeadersCheckbox, true);
+    expect(clearCustomHeadersCheckbox).toBeTruthy();
+    toggleCheckbox(clearCustomHeadersCheckbox, true);
     await flushUi();
 
     mockFetchWithCsrf.mockResolvedValueOnce(Response.json({ success: true }));
@@ -1237,7 +1332,39 @@ describe('settings webhooks page disclosure and focus management', () => {
           name: 'Readwise Proxy Hook',
           url: 'https://readwise.io/api/v3/save/',
           events: ['article.saved', 'article.manual_save'],
-          headers: null,
+          customHeaders: null,
+        }),
+      }),
+    );
+
+    // 3. Reopen editor and clear ONLY the Authorization token -> submits authHeader: null without customHeaders
+    clickElement(editTrigger);
+    await flushUi();
+    form = domDocument.getElementById(
+      'webhook-edit-form-hook-merge-ui',
+    ) as HTMLFormElement;
+    const clearAuthCheckbox = form.querySelector(
+      '[data-clear-auth-header="hook-merge-ui"]',
+    ) as HTMLInputElement;
+    expect(clearAuthCheckbox).toBeTruthy();
+    toggleCheckbox(clearAuthCheckbox, true);
+    await flushUi();
+
+    mockFetchWithCsrf.mockResolvedValueOnce(Response.json({ success: true }));
+    form.dispatchEvent(
+      new domWindow.Event('submit', { bubbles: true, cancelable: true }),
+    );
+    await flushUi();
+
+    expect(mockFetchWithCsrf).toHaveBeenLastCalledWith(
+      '/api/webhooks/hook-merge-ui',
+      expect.objectContaining({
+        method: 'PATCH',
+        body: JSON.stringify({
+          name: 'Readwise Proxy Hook',
+          url: 'https://readwise.io/api/v3/save/',
+          events: ['article.saved', 'article.manual_save'],
+          authHeader: null,
         }),
       }),
     );
@@ -1844,5 +1971,293 @@ describe('settings webhooks page disclosure and focus management', () => {
 
     resolveDelete(Response.json({ error: 'Keep open' }, { status: 500 }));
     await flushUi();
+  });
+
+  it('updates editPreset defaultUrl and help copy, formats plain event labels, mutes disabled badges, and guards delivered vs failed/test delivery actions', async () => {
+    const { target } = renderPage([
+      {
+        id: 'hook-active-actions',
+        name: 'Active Reader Hook',
+        url: 'https://readwise.io/api/v3/save/',
+        preset: 'readwise',
+        has_secret: 0,
+        has_headers: 1,
+        header_count: 1,
+        has_auth_header: true,
+        custom_header_names: [],
+        headers_unreadable: false,
+        events: [
+          'article.saved',
+          'article.manual_save',
+          'article.ingested',
+          'article.thumbs_up',
+          'article.read',
+        ],
+        enabled: true,
+        failed_deliveries_count: 1,
+        retryable_failed_count: 1,
+        paused_deliveries_count: 0,
+        last_error: 'HTTP 502: Bad Gateway',
+        last_error_at: 1700000005000,
+        deliveries: [
+          {
+            id: 'del-test-row',
+            webhook_id: 'hook-active-actions',
+            event_type: 'webhook.test',
+            status: 'delivered',
+            attempts: 1,
+            max_attempts: 1,
+            response_status: 200,
+            duration_ms: 15,
+            error_message: '',
+            next_retry_at: null,
+            created_at: 1700000001000,
+            updated_at: 1700000001000,
+            completed_at: 1700000001000,
+            article_title: null,
+            article_url: null,
+          },
+          {
+            id: 'del-failed-row',
+            webhook_id: 'hook-active-actions',
+            event_type: 'article.saved',
+            status: 'failed',
+            attempts: 4,
+            max_attempts: 4,
+            response_status: 502,
+            duration_ms: 40,
+            error_message: 'HTTP 502: Bad Gateway',
+            next_retry_at: null,
+            created_at: 1700000002000,
+            updated_at: 1700000002000,
+            completed_at: 1700000002000,
+            article_title: 'Failed Story',
+            article_url: 'https://example.com/failed',
+          },
+          {
+            id: 'del-delivered-row',
+            webhook_id: 'hook-active-actions',
+            event_type: 'article.manual_save',
+            status: 'delivered',
+            attempts: 1,
+            max_attempts: 4,
+            response_status: 201,
+            duration_ms: 25,
+            error_message: '',
+            next_retry_at: null,
+            created_at: 1700000003000,
+            updated_at: 1700000003000,
+            completed_at: 1700000003000,
+            article_title: 'Delivered Story',
+            article_url: 'https://example.com/delivered',
+          },
+        ],
+      } as WebhookFixture & Record<string, unknown>,
+      {
+        id: 'hook-disabled-muted',
+        name: 'Disabled Muted Hook',
+        url: 'https://custom.example.com/hook',
+        preset: 'json',
+        has_secret: 0,
+        has_headers: 0,
+        header_count: 0,
+        has_auth_header: false,
+        custom_header_names: [],
+        headers_unreadable: false,
+        events: ['article.saved'],
+        enabled: false,
+        failed_deliveries_count: 2,
+        retryable_failed_count: 2,
+        paused_deliveries_count: 1,
+        last_error: 'HTTP 500: Internal Server Error',
+        last_error_at: 1700000004000,
+        deliveries: [],
+      } as WebhookFixture & Record<string, unknown>,
+    ]);
+
+    // 1. Event pills render EVENT_OPTIONS labels rather than raw event codes
+    const eventPills = Array.from(
+      target.querySelectorAll('span[title^="article."]'),
+    ).map((el) => el.textContent?.trim());
+    expect(eventPills).toEqual([
+      'Article Saved',
+      'Send to External Service',
+      'Article Ingested',
+      'Article Liked',
+      'Article Read',
+      'Article Saved',
+    ]);
+
+    // 2. Active card shows error/status alerts, whereas disabled card mutes failure badges and omits role="status"
+    const cards = Array.from(target.querySelectorAll('.glass-card'));
+    const activeCard = cards.find((el) =>
+      el.textContent?.includes('Active Reader Hook'),
+    )!;
+    const disabledCard = cards.find((el) =>
+      el.textContent?.includes('Disabled Muted Hook'),
+    )!;
+
+    const activeFailedBadge = Array.from(
+      activeCard.querySelectorAll('span'),
+    ).find((el) => el.textContent?.trim() === 'Delivery failed')!;
+    expect(activeFailedBadge.className).toContain('text-error-300');
+    const activeFailureParagraph = Array.from(
+      activeCard.querySelectorAll('p'),
+    ).find((el) => el.textContent?.includes('Last failure:'))!;
+    expect(activeFailureParagraph.getAttribute('role')).toBe('status');
+    expect(activeFailureParagraph.className).toContain('text-error-300');
+
+    const disabledFailedBadge = Array.from(
+      disabledCard.querySelectorAll('span'),
+    ).find((el) => el.textContent?.trim() === 'Delivery failed')!;
+    expect(disabledFailedBadge.className).toContain('text-surface-400');
+    expect(disabledFailedBadge.className).not.toContain('text-error-300');
+
+    const disabledPausedBadge = Array.from(
+      disabledCard.querySelectorAll('span'),
+    ).find((el) => el.textContent?.trim() === '1 paused')!;
+    expect(disabledPausedBadge.className).toContain('text-surface-400');
+    expect(disabledPausedBadge.className).not.toContain('text-warning-300');
+
+    const disabledFailureParagraph = Array.from(
+      disabledCard.querySelectorAll('p'),
+    ).find((el) => el.textContent?.includes('Last failure:'))!;
+    expect(disabledFailureParagraph.getAttribute('role')).toBeNull();
+    expect(disabledFailureParagraph.className).toContain('text-surface-400');
+    expect(disabledFailureParagraph.className).not.toContain('text-error-300');
+
+    // 3. Delivery actions: webhook.test omits replay; failed active shows Retry (immediate); delivered confirms inline
+    expect(
+      domDocument.querySelector('[data-delivery-id="del-test-row"] button'),
+    ).toBeNull();
+
+    const retryFailedRowBtn = domDocument.querySelector(
+      '[data-delivery-replay="del-failed-row"]',
+    ) as HTMLButtonElement;
+    expect(retryFailedRowBtn.textContent?.trim()).toBe('Retry');
+    mockFetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        success: true,
+        delivery: {
+          status: 'delivered',
+          response_status: 200,
+          error_message: '',
+        },
+      }),
+    );
+    clickElement(retryFailedRowBtn);
+    await flushUi();
+    expect(mockFetchWithCsrf).toHaveBeenCalledWith(
+      '/api/webhooks/hook-active-actions/deliveries/del-failed-row/replay',
+      { method: 'POST' },
+    );
+
+    const replayDeliveredBtn = domDocument.querySelector(
+      '[data-delivery-replay="del-delivered-row"]',
+    ) as HTMLButtonElement;
+    expect(replayDeliveredBtn.textContent?.trim()).toBe('Replay');
+    clickElement(replayDeliveredBtn);
+    await flushUi();
+    expect(target.textContent).toContain('Already delivered — send duplicate?');
+    expect(mockFetchWithCsrf).toHaveBeenCalledTimes(1);
+
+    // Escape cancels inline replay confirmation and restores focus to Replay button
+    const confirmDeliveredBtn = domDocument.querySelector(
+      '[data-delivery-confirm-replay="del-delivered-row"]',
+    ) as HTMLButtonElement;
+    pressEscape(confirmDeliveredBtn);
+    await flushUi();
+    expect(
+      domDocument.querySelector(
+        '[data-delivery-confirm-replay="del-delivered-row"]',
+      ),
+    ).toBeNull();
+
+    // Open inline confirm again and click Confirm -> sends { confirm: true }
+    const replayDeliveredAgain = domDocument.querySelector(
+      '[data-delivery-replay="del-delivered-row"]',
+    ) as HTMLButtonElement;
+    clickElement(replayDeliveredAgain);
+    await flushUi();
+    mockFetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        success: true,
+        delivery: {
+          status: 'delivered',
+          response_status: 200,
+          error_message: '',
+        },
+      }),
+    );
+    clickElement(
+      domDocument.querySelector(
+        '[data-delivery-confirm-replay="del-delivered-row"]',
+      ) as HTMLButtonElement,
+    );
+    await flushUi();
+    expect(mockFetchWithCsrf).toHaveBeenLastCalledWith(
+      '/api/webhooks/hook-active-actions/deliveries/del-delivered-row/replay',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ confirm: true }),
+      },
+    );
+
+    // 4. Edit preset change handler renders description + authHelp and fills defaultUrl without overwriting custom URLs
+    const editActiveTrigger = domDocument.getElementById(
+      'webhook-edit-trigger-hook-active-actions',
+    ) as HTMLButtonElement;
+    clickElement(editActiveTrigger);
+    await flushUi();
+
+    const activeForm = domDocument.getElementById(
+      'webhook-edit-form-hook-active-actions',
+    ) as HTMLFormElement;
+    const presetHelp = domDocument.getElementById(
+      'edit-hook-preset-help-hook-active-actions',
+    )!;
+    const authHelp = domDocument.getElementById(
+      'edit-hook-auth-help-hook-active-actions',
+    )!;
+    expect(presetHelp.textContent).toContain('Readwise Reader');
+    expect(authHelp.textContent).toContain('readwise.io/access_token');
+
+    const presetSelect = activeForm.querySelector(
+      'select',
+    ) as HTMLSelectElement;
+    const urlInput = activeForm.querySelector(
+      'input[type="url"]',
+    ) as HTMLInputElement;
+    expect(urlInput.value).toBe('https://readwise.io/api/v3/save/');
+
+    // Clear URL and switch preset to readwise after switching to linkding: empty URL fills readwise defaultUrl
+    setInputValue(urlInput, '');
+    setSelectValue(presetSelect, 'linkding');
+    expect(presetHelp.textContent).toContain('Linkding');
+    expect(authHelp.textContent).toContain('Settings → Integrations');
+
+    setSelectValue(presetSelect, 'readwise');
+    expect(urlInput.value).toBe('https://readwise.io/api/v3/save/');
+
+    // Switching preset on a custom URL keeps the custom URL intact
+    const editDisabledTrigger = domDocument.getElementById(
+      'webhook-edit-trigger-hook-disabled-muted',
+    ) as HTMLButtonElement;
+    clickElement(editDisabledTrigger);
+    await flushUi();
+
+    const disabledForm = domDocument.getElementById(
+      'webhook-edit-form-hook-disabled-muted',
+    ) as HTMLFormElement;
+    const disabledPresetSelect = disabledForm.querySelector(
+      'select',
+    ) as HTMLSelectElement;
+    const disabledUrlInput = disabledForm.querySelector(
+      'input[type="url"]',
+    ) as HTMLInputElement;
+    expect(disabledUrlInput.value).toBe('https://custom.example.com/hook');
+    setSelectValue(disabledPresetSelect, 'readwise');
+    expect(disabledUrlInput.value).toBe('https://custom.example.com/hook');
   });
 });
