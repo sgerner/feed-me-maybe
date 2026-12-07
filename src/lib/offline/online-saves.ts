@@ -145,6 +145,7 @@ export type ProtectedOnlineSaveQueryOptions = {
   snapshotRevision?: number | null;
   snapshotAt?: number | null;
   incomingIds?: ReadonlySet<string>;
+  serverSavedIds?: ReadonlySet<string>;
 };
 
 export function getProtectedOnlineSaveKeys(
@@ -175,19 +176,31 @@ export function getProtectedOnlineSaveKeys(
     }
     if (!key.startsWith(prefix)) continue;
     const articleId = key.slice(prefix.length);
+    const materializedInSnapshot = options.incomingIds?.has(articleId) ?? false;
+    const confirmedSavedBeyondMaterialized =
+      !materializedInSnapshot &&
+      (options.serverSavedIds?.has(articleId) ?? false);
 
     if (snapshotRevision !== undefined && entry.serverRevision !== undefined) {
       if (snapshotRevision >= entry.serverRevision) {
+        if (confirmedSavedBeyondMaterialized) {
+          protectedKeys.add(key);
+          continue;
+        }
         settledByKey.delete(key);
         continue;
       }
-      if (!options.incomingIds?.has(articleId)) {
+      if (!materializedInSnapshot) {
         protectedKeys.add(key);
       }
       continue;
     }
 
-    if (options.incomingIds?.has(articleId)) {
+    if (materializedInSnapshot) {
+      continue;
+    }
+    if (confirmedSavedBeyondMaterialized) {
+      protectedKeys.add(key);
       continue;
     }
     if (snapshotAt !== undefined) {

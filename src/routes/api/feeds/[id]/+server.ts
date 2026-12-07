@@ -1404,8 +1404,14 @@ export const DELETE: RequestHandler = async ({ params, locals }) => {
   }
 
   const db = getDb();
+  let deletedArticleIds: string[] = [];
   const deleted = db
     .transaction(() => {
+      deletedArticleIds = (
+        db
+          .prepare('SELECT id FROM articles WHERE feed_id = ?')
+          .all(params.id) as Array<{ id: string }>
+      ).map((row) => row.id);
       deleteJobsForFeeds([params.id], db);
       return db.prepare('DELETE FROM feeds WHERE id = ?').run(params.id)
         .changes;
@@ -1414,5 +1420,5 @@ export const DELETE: RequestHandler = async ({ params, locals }) => {
   if (deleted === 0) {
     return Response.json({ error: 'Feed not found' }, { status: 404 });
   }
-  return Response.json({ success: true });
+  return Response.json({ success: true, deletedArticleIds });
 };
