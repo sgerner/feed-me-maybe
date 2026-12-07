@@ -2257,12 +2257,12 @@ describe('offline mutation outbox', () => {
           offlineSteps: [{ type: 'boost' }, { type: 'unthumbs_up' }],
           expectedCompacted: ['restore', 'unthumbs_up'],
         },
-        // 2a. [thumbs_up, unthumbs_up] on rejected article (unrejects + unhides)
+        // 2a. [thumbs_up, unthumbs_up] -> [restore, unthumbs_up] on rejected article (unrejects + unhides without keeping positive vote)
         {
           id: 'seq-2a-thumbs-up-unthumbs-up-rejected',
           seedActions: [{ action: 'reject' }],
           offlineSteps: [{ type: 'thumbs_up' }, { type: 'unthumbs_up' }],
-          expectedCompacted: ['thumbs_up', 'unthumbs_up'],
+          expectedCompacted: ['restore', 'unthumbs_up'],
         },
         // 2b. [thumbs_up, unthumbs_up] on manually hidden article (preserves manual hide)
         {
@@ -2315,6 +2315,16 @@ describe('offline mutation outbox', () => {
             { type: 'unread' },
           ],
           expectedCompacted: ['unread'],
+        },
+        {
+          id: 'seq-open-unread-read',
+          seedActions: [],
+          offlineSteps: [
+            { type: 'open', hideOnOpen: true },
+            { type: 'unread' },
+            { type: 'read' },
+          ],
+          expectedCompacted: ['read'],
         },
         {
           id: 'seq-open-thumbs-down',
@@ -2406,7 +2416,7 @@ describe('offline mutation outbox', () => {
 
       // Clear seed user_interactions for clean webhook/preference verification on rewritten sequences
       db.prepare(
-        `DELETE FROM user_interactions WHERE article_id IN ('seq-1-boost-unthumbs-up', 'seq-6a-thumbs-down-restore', 'seq-6b-thumbs-down-unhide')`,
+        `DELETE FROM user_interactions WHERE article_id IN ('seq-1-boost-unthumbs-up', 'seq-2a-thumbs-up-unthumbs-up-rejected', 'seq-6a-thumbs-down-restore', 'seq-6b-thumbs-down-unhide')`,
       ).run();
 
       await cacheArticles('test-user', initialCached);
@@ -2512,10 +2522,10 @@ describe('offline mutation outbox', () => {
         });
       }
 
-      // Verify [boost, unthumbs_up] -> [restore, unthumbs_up] emitted zero positive vote interactions
+      // Verify [boost|thumbs_up, unthumbs_up] -> [restore, unthumbs_up] on rejected stories emitted zero positive vote interactions
       const boostUnthumbsInteractions = db
         .prepare(
-          `SELECT interaction_type FROM user_interactions WHERE article_id = 'seq-1-boost-unthumbs-up'`,
+          `SELECT interaction_type FROM user_interactions WHERE article_id IN ('seq-1-boost-unthumbs-up', 'seq-2a-thumbs-up-unthumbs-up-rejected')`,
         )
         .all() as Array<{ interaction_type: string }>;
       expect(
@@ -2525,6 +2535,13 @@ describe('offline mutation outbox', () => {
             row.interaction_type === 'thumbs_up',
         ),
       ).toEqual([]);
+
+      // Verify [open(hideOnOpen: true), unread, read] -> [read] leaves read = 1 and hidden = 0
+      expect(getArticleState('seq-open-unread-read')).toMatchObject({
+        read: true,
+        hidden: false,
+        rejected: false,
+      });
 
       // Verify [thumbs_down, restore|unhide] -> [unthumbs_up, restore|unhide] emitted zero negative vote interactions
       const thumbsDownRestoreInteractions = db
@@ -3060,5 +3077,113 @@ describe('offline mutation outbox', () => {
     );
 
     expect(await getCachedArticles('test-user')).toEqual([]);
+  });
+
+  it('suppresses companion restore when a newer hide or thumbs_down exists and collapses queued thumbs_down -> thumbs_up -> unthumbs_up to restore + unthumbs_up', () => {
+    const compacted = coalesceMutations([
+      mutation(1, 'art-boost-hide', 'boost'),
+      mutation(2, 'art-boost-hide', 'hide'),
+      mutation(3, 'art-boost-hide', 'unthumbs_up'),
+      mutation(4, 'art-td-tu-un', 'thumbs_down'),
+      mutation(5, 'art-td-tu-un', 'thumbs_up'),
+      mutation(6, 'art-td-tu-un', 'unthumbs_up'),
+      mutation(7, 'art-td-tu-hide-un', 'thumbs_down'),
+      mutation(8, 'art-td-tu-hide-un', 'thumbs_up'),
+      mutation(9, 'art-td-tu-hide-un', 'hide'),
+      mutation(10, 'art-td-tu-hide-un', 'unthumbs_up'),
+      mutation(11, 'art-open-unread-read', 'open', { hideOnOpen: true }),
+      mutation(12, 'art-open-unread-read', 'unread'),
+      mutation(13, 'art-open-unread-read', 'read'),
+    ]);
+
+    expect(compacted.map((item) => `${item.articleId}:${item.type}`)).toEqual([
+      'art-boost-hide:hide',
+      'art-boost-hide:unthumbs_up',
+      'art-td-tu-un:restore',
+      'art-td-tu-un:unthumbs_up',
+      'art-td-tu-hide-un:hide',
+      'art-td-tu-hide-un:unthumbs_up',
+      'art-open-unread-read:read',
+    ]);
+  });
+
+  it('inherits blockedStatus: 401 across dedupe groups and onto companion replacements while preserving needsSignIn: true', async () => {
+    const crossGroupPairs: Array<{
+      id: string;
+      initial: OfflineMutationType;
+      replacement: OfflineMutationType;
+      expectedTypes: OfflineMutationType[];
+    }> = [
+      {
+        id: 'auth-td-to-tu',
+        initial: 'thumbs_down',
+        replacement: 'thumbs_up',
+        expectedTypes: ['thumbs_up'],
+      },
+      {
+        id: 'auth-hide-to-boost',
+        initial: 'hide',
+        replacement: 'boost',
+        expectedTypes: ['boost'],
+      },
+      {
+        id: 'auth-tu-to-td',
+        initial: 'thumbs_up',
+        replacement: 'thumbs_down',
+        expectedTypes: ['thumbs_down'],
+      },
+      {
+        id: 'auth-read-to-open',
+        initial: 'read',
+        replacement: 'open',
+        expectedTypes: ['open'],
+      },
+      {
+        id: 'auth-boost-to-unthumbs',
+        initial: 'boost',
+        replacement: 'unthumbs_up',
+        expectedTypes: ['restore', 'unthumbs_up'],
+      },
+      {
+        id: 'auth-td-to-restore',
+        initial: 'thumbs_down',
+        replacement: 'restore',
+        expectedTypes: ['unthumbs_up', 'restore'],
+      },
+    ];
+
+    for (const pair of crossGroupPairs) {
+      memory.reset();
+      await enqueueOfflineMutation('test-user', {
+        articleId: pair.id,
+        type: pair.initial,
+        queuedAt: 1_000,
+        blockedStatus: 401,
+        lastError: 'Session expired',
+      });
+      expect((await getOfflineSyncStatus('test-user')).needsSignIn).toBe(true);
+
+      await enqueueOfflineMutation('test-user', {
+        articleId: pair.id,
+        type: pair.replacement,
+        ...(pair.replacement === 'open' ? { hideOnOpen: true } : {}),
+        queuedAt: 2_000,
+      });
+
+      const stored = await getOfflineMutations('test-user');
+      expect(stored.map((item) => item.type)).toEqual(pair.expectedTypes);
+      for (const item of stored) {
+        expect(item).toMatchObject({
+          state: 'blocked',
+          blockedStatus: 401,
+          lastError: 'Session expired',
+        });
+      }
+      expect(await getOfflineSyncStatus('test-user')).toMatchObject({
+        state: 'blocked',
+        needsSignIn: true,
+        pendingCount: 0,
+      });
+    }
   });
 });
