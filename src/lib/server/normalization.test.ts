@@ -5,6 +5,7 @@ import {
   normalizeTextArray,
   parseJsonTextArray,
   stripHtml,
+  stripHtmlPrefix,
 } from './normalization';
 
 describe('provider value normalization', () => {
@@ -224,5 +225,91 @@ describe('provider value normalization', () => {
     const entityStart = performance.now();
     expect(stripHtml(entityPayload)).toBe(`${marker} ${'<!--'.repeat(12000)}`);
     expect(performance.now() - entityStart).toBeLessThan(800);
+  });
+
+  it('stripHtmlPrefix matches stripHtml prefixes across entity boundaries, scripts, styles, comments, and surrogate pairs while stopping early on large HTML', async () => {
+    const {
+      normalizeArticleAnalysisText,
+      normalizeArticlePromptInput,
+      normalizeArticleRankingInput,
+    } = await import('#lib/server/ai/prompts.ts');
+
+    expect(stripHtmlPrefix('Hello world', 0)).toBe('');
+    expect(stripHtmlPrefix('Hello world', -5)).toBe('');
+
+    const samples = [
+      '<p>Alpha &ldquo;Beta&rdquo; &amp; &#x1F980; &#8212; Gamma &amp;lt;Delta&amp;gt;</p>',
+      '   <!-- lead comment --> <script>const x = "a > b";</script><style>.c{display:none}</style> <div>First\n\tsecond   third &nbsp; fourth</div>',
+      'Price <10 &amp; >5 with 🦀🚀 emojis and &unknownentity; plus &#x26; end',
+      '<span>İstanbul &amp; Москва</span><!-- unclosed tail',
+    ];
+
+    for (const sample of samples) {
+      const full = stripHtml(sample);
+      for (let limit = 1; limit <= full.length + 5; limit += 1) {
+        expect(stripHtmlPrefix(sample, limit)).toBe(full.slice(0, limit));
+      }
+    }
+
+    // Complete entity decoding when maxChars lands right on the decoded entity character(s)
+    expect(stripHtmlPrefix('abcd&ldquo;efgh', 5)).toBe('abcd“');
+    expect(stripHtmlPrefix('abcd&#x1F980;efgh', 6)).toBe('abcd🦀');
+
+    // Stops past limit without scanning a 31 KB HTML tail
+    const prefixProse = `<p>${'w'.repeat(1600)}</p>`;
+    const hugeTail = `<p>${'&ldquo;tail&rdquo; '.repeat(2500)}</p>`;
+    expect(stripHtmlPrefix(prefixProse + hugeTail, 1600)).toBe(
+      'w'.repeat(1600),
+    );
+
+    // Preserves summary === content deduplication below and above MAX_CONTENT_CHARS (1,600)
+    const identicalShort = `<p>${'a'.repeat(500)} &amp; Co.</p>`;
+    expect(
+      normalizeArticleAnalysisText({
+        title: 'Title',
+        summary: identicalShort,
+        content: `<div>${'a'.repeat(500)} &amp; Co.</div>`,
+      }).summary,
+    ).toBe('');
+    expect(
+      normalizeArticlePromptInput({
+        title: 'Title',
+        summary: identicalShort,
+        content: `<div>${'a'.repeat(500)} &amp; Co.</div>`,
+      }).summary,
+    ).toBe('');
+
+    const shared2k = 'b'.repeat(1_700);
+    const divergingLongSummary = `<p>${shared2k} summary-only-tail</p>`;
+    const divergingLongContent = `<div>${shared2k} content-only-tail</div>`;
+    expect(
+      normalizeArticleAnalysisText({
+        title: 'Long Story',
+        summary: divergingLongSummary,
+        content: divergingLongContent,
+      }).summary,
+    ).toBe(`${'b'.repeat(519)}…`);
+    expect(
+      normalizeArticleAnalysisText({
+        title: 'Long Story',
+        summary: `<p>${shared2k} same-tail</p>`,
+        content: `<div>${shared2k} same-tail</div>`,
+      }).summary,
+    ).toBe('');
+    expect(
+      normalizeArticleRankingInput({
+        title: '<b>Ranked</b>',
+        author: '<span>Alice &amp; Bob</span>',
+        categories: ['<span>Rust &amp; Go</span>'],
+        summary: '<p>Lead summary</p>',
+        content: `<article>${'c'.repeat(5_000)}</article>`,
+      }),
+    ).toEqual({
+      title: 'ranked',
+      author: 'Alice & Bob',
+      categories: 'Rust & Go',
+      summary: 'Lead summary',
+      contentExcerpt: 'c'.repeat(2_200),
+    });
   });
 });

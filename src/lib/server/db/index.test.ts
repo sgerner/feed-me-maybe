@@ -38,15 +38,34 @@ function extractVerificationShellCommand(): string {
   return codeBlock;
 }
 
+function extractOnlineBackupShellScript(): string {
+  const docPath = resolve(process.cwd(), 'docs/backup-restore.md');
+  const doc = readFileSync(docPath, 'utf8');
+  const section = doc.split('### Method 3: SQLite Online Backup')[1];
+  const codeBlock = section?.match(/```sh\n([\s\S]*?)```/)?.[1];
+  if (!codeBlock) {
+    throw new Error(
+      'Missing online backup sh snippet in docs/backup-restore.md',
+    );
+  }
+  return codeBlock;
+}
+
 function createDockerExecHarness(
   directory: string,
   liveContainerDbPath: string,
 ): {
-  run: (backupDb?: string, options?: { containerAppSecret?: string }) => string;
+  run: (
+    backupDb?: string,
+    options?: {
+      containerAppSecret?: string | null;
+      nodeImportModule?: string;
+    },
+  ) => string;
   readInvocations: () => RecordedDockerExec[];
 } {
   const binDir = join(directory, 'mock-docker-bin');
-  mkdirSync(binDir);
+  mkdirSync(binDir, { recursive: true });
   const logPath = join(directory, 'mock-docker-exec.jsonl');
   const shimMjsPath = join(binDir, 'docker-shim.mjs');
   const wrapperPath = join(binDir, 'docker');
@@ -64,7 +83,8 @@ if (args[0] !== 'exec') {
 
 // Simulate docker exec env isolation: host env vars (like BACKUP_DB) are NOT
 // inherited inside the container unless passed explicitly via -e / --env.
-// MOCK_CONTAINER_APP_SECRET models the container's own startup APP_SECRET.
+// MOCK_CONTAINER_APP_SECRET models the container's own startup APP_SECRET
+// (empty by default on password-only Docker Compose hosts).
 const containerEnv = {
   PATH: process.env.PATH ?? '',
   HOME: process.env.HOME ?? '',
@@ -147,7 +167,12 @@ if (
   containerEnv.BACKUP_DB = process.env.MOCK_CONTAINER_LIVE_DB;
 }
 
-const result = spawnSync(cmd, cmdArgs, {
+const spawnArgs =
+  cmd === 'node' && process.env.MOCK_CONTAINER_NODE_IMPORT
+    ? ['--import', process.env.MOCK_CONTAINER_NODE_IMPORT, ...cmdArgs]
+    : cmdArgs;
+
+const result = spawnSync(cmd, spawnArgs, {
   cwd: process.cwd(),
   env: containerEnv,
   stdio: 'inherit',
@@ -166,21 +191,30 @@ process.exit(result.status ?? 1);
 
   const verifyCmd = extractVerificationShellCommand();
   return {
-    run(backupDb?: string, options?: { containerAppSecret?: string }): string {
-      const defaultSecret =
-        process.env.APP_SECRET && process.env.APP_SECRET.length >= 32
-          ? process.env.APP_SECRET
-          : 'ci-only-test-key-not-for-production';
+    run(
+      backupDb?: string,
+      options?: {
+        containerAppSecret?: string | null;
+        nodeImportModule?: string;
+      },
+    ): string {
       const hostEnv: NodeJS.ProcessEnv = {
         ...process.env,
         PATH: `${binDir}:${process.env.PATH ?? ''}`,
         MOCK_DOCKER_LOG: logPath,
         MOCK_CONTAINER_LIVE_DB: liveContainerDbPath,
-        MOCK_CONTAINER_APP_SECRET:
-          options?.containerAppSecret !== undefined
-            ? options.containerAppSecret
-            : defaultSecret,
       };
+      delete hostEnv.APP_SECRET;
+      if (options?.containerAppSecret === null) {
+        delete hostEnv.MOCK_CONTAINER_APP_SECRET;
+      } else {
+        hostEnv.MOCK_CONTAINER_APP_SECRET = options?.containerAppSecret ?? '';
+      }
+      if (options?.nodeImportModule) {
+        hostEnv.MOCK_CONTAINER_NODE_IMPORT = options.nodeImportModule;
+      } else {
+        delete hostEnv.MOCK_CONTAINER_NODE_IMPORT;
+      }
       if (backupDb === undefined) {
         delete hostEnv.BACKUP_DB;
       } else {
@@ -196,6 +230,170 @@ process.exit(result.status ?? 1);
     readInvocations(): RecordedDockerExec[] {
       const raw = readFileSync(logPath, 'utf8').trim();
       return raw ? raw.split('\n').map((line) => JSON.parse(line)) : [];
+    },
+  };
+}
+
+function createOnlineBackupHarness(
+  directory: string,
+  liveContainerDbPath: string,
+): {
+  run: (
+    backupDir: string,
+    options?: { fixedTimestamp?: string; simulateHardlinkEperm?: boolean },
+  ) => void;
+  remoteTmpRoot: string;
+} {
+  const baseBinDir = join(directory, 'mock-online-backup-bin');
+  const epermBinDir = join(directory, 'mock-online-eperm-bin');
+  const remoteTmpRoot = join(directory, 'mock-container-tmp');
+  mkdirSync(baseBinDir);
+  mkdirSync(epermBinDir);
+  mkdirSync(remoteTmpRoot);
+
+  const scriptPath = join(directory, 'backup-feed-me-maybe.sh');
+  writeFileSync(scriptPath, extractOnlineBackupShellScript(), 'utf8');
+  chmodSync(scriptPath, 0o755);
+
+  const dockerShimMjs = join(baseBinDir, 'online-docker-shim.mjs');
+  writeFileSync(
+    dockerShimMjs,
+    `import { spawnSync } from 'node:child_process';
+import { copyFileSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+
+const args = process.argv.slice(2);
+const sub = args[0];
+
+if (sub === 'cp') {
+  const srcSpec = args[1] ?? '';
+  const dstPath = args[2] ?? '';
+  const colon = srcSpec.indexOf(':');
+  if (colon <= 0 || !dstPath) {
+    process.stderr.write('Invalid docker cp args\\n');
+    process.exit(2);
+  }
+  copyFileSync(srcSpec.slice(colon + 1), dstPath);
+  process.exit(0);
+}
+
+if (sub !== 'exec') {
+  process.stderr.write('Unexpected docker subcommand: ' + (sub ?? '') + '\\n');
+  process.exit(2);
+}
+
+const containerEnv = {
+  PATH: process.env.PATH ?? '',
+  HOME: process.env.HOME ?? '',
+};
+let i = 1;
+while (i < args.length) {
+  const arg = args[i];
+  if (arg === '-e' || arg === '--env') {
+    const spec = args[i + 1] ?? '';
+    const eq = spec.indexOf('=');
+    if (eq !== -1) containerEnv[spec.slice(0, eq)] = spec.slice(eq + 1);
+    i += 2;
+    continue;
+  }
+  if (arg === '-i' || arg === '--interactive') {
+    i += 1;
+    continue;
+  }
+  break;
+}
+
+const containerName = args[i] ?? '';
+const cmd = args[i + 1] ?? '';
+const cmdArgs = args.slice(i + 2);
+if (!containerName || !cmd) {
+  process.stderr.write('Missing container or command\\n');
+  process.exit(2);
+}
+
+if (cmd === 'mktemp' && cmdArgs[0] === '-d') {
+  const created = mkdtempSync(join(process.env.MOCK_REMOTE_TMP_ROOT, 'feed-me-maybe-backup.'));
+  process.stdout.write(created + '\\n');
+  process.exit(0);
+}
+
+if (cmd === 'rm' && cmdArgs[0] === '-rf' && cmdArgs[1] === '--') {
+  if (cmdArgs[2]) {
+    rmSync(cmdArgs[2], { recursive: true, force: true });
+  }
+  process.exit(0);
+}
+
+if (cmd === 'node') {
+  const stdinScript = readFileSync(0, 'utf8').replaceAll(
+    '/app/data/feed-me-maybe.db',
+    process.env.MOCK_CONTAINER_LIVE_DB,
+  );
+  const res = spawnSync(process.execPath, cmdArgs, {
+    cwd: process.cwd(),
+    env: containerEnv,
+    input: stdinScript,
+    encoding: 'utf8',
+    stdio: ['pipe', 'inherit', 'inherit'],
+  });
+  if (res.error) throw res.error;
+  process.exit(res.status ?? 1);
+}
+
+process.stderr.write('Unsupported container command: ' + cmd + '\\n');
+process.exit(2);
+`,
+  );
+
+  const dockerWrapper = join(baseBinDir, 'docker');
+  writeFileSync(
+    dockerWrapper,
+    `#!/bin/sh\nexec "${process.execPath}" "${dockerShimMjs}" "$@"\n`,
+  );
+  chmodSync(dockerWrapper, 0o755);
+
+  const dateWrapper = join(baseBinDir, 'date');
+  writeFileSync(
+    dateWrapper,
+    '#!/bin/sh\nif [ -n "${MOCK_FIXED_TIMESTAMP:-}" ]; then\n  printf "%s\\n" "$MOCK_FIXED_TIMESTAMP"\n  exit 0\nfi\nexec /bin/date "$@"\n',
+  );
+  chmodSync(dateWrapper, 0o755);
+
+  const epermLnWrapper = join(epermBinDir, 'ln');
+  writeFileSync(
+    epermLnWrapper,
+    '#!/bin/sh\necho "ln: failed to create hard link: Operation not permitted" >&2\nexit 1\n',
+  );
+  chmodSync(epermLnWrapper, 0o755);
+
+  return {
+    remoteTmpRoot,
+    run(
+      backupDir: string,
+      options?: { fixedTimestamp?: string; simulateHardlinkEperm?: boolean },
+    ): void {
+      const pathEntries = [
+        ...(options?.simulateHardlinkEperm ? [epermBinDir] : []),
+        baseBinDir,
+        process.env.PATH ?? '',
+      ];
+      const hostEnv: NodeJS.ProcessEnv = {
+        ...process.env,
+        PATH: pathEntries.join(':'),
+        MOCK_CONTAINER_LIVE_DB: liveContainerDbPath,
+        MOCK_REMOTE_TMP_ROOT: remoteTmpRoot,
+      };
+      if (options?.fixedTimestamp) {
+        hostEnv.MOCK_FIXED_TIMESTAMP = options.fixedTimestamp;
+      } else {
+        delete hostEnv.MOCK_FIXED_TIMESTAMP;
+      }
+      execFileSync('/bin/sh', [scriptPath, backupDir], {
+        cwd: process.cwd(),
+        env: hostEnv,
+        encoding: 'utf8',
+        stdio: 'pipe',
+      });
     },
   };
 }
@@ -881,6 +1079,22 @@ describe('Database initialization', () => {
       };
 
       const allValidSnap = makeCredentialSnapshot('all-valid');
+      const feedOnlySnap = makeCredentialSnapshot('feed-only', (credDb) => {
+        credDb.exec('DELETE FROM webhooks; DELETE FROM provider_configs;');
+      });
+      const webhookOnlySnap = makeCredentialSnapshot(
+        'webhook-only',
+        (credDb) => {
+          credDb.exec(
+            'UPDATE feeds SET auth_password = NULL, cookie_header = NULL; DELETE FROM provider_configs;',
+          );
+        },
+      );
+      const aiOnlySnap = makeCredentialSnapshot('ai-only', (credDb) => {
+        credDb.exec(
+          'UPDATE feeds SET auth_password = NULL, cookie_header = NULL; DELETE FROM webhooks;',
+        );
+      });
       const badFeedSnap = makeCredentialSnapshot('bad-feed', (credDb) => {
         process.env.APP_SECRET = wrongSecret;
         credDb
@@ -905,6 +1119,15 @@ describe('Database initialization', () => {
       });
 
       try {
+        // 0-secret snapshot passes when APP_SECRET is unset or empty.
+        const unsetSecretOut = dockerHarness.run(readonlySnapshot, {
+          containerAppSecret: null,
+        });
+        expect(unsetSecretOut).toContain("integrity: 'ok'");
+        expect(unsetSecretOut).toContain(
+          'verifiedSecrets: { feeds: 0, webhooks: 0, aiProviders: 0 }',
+        );
+
         const validCredOut = dockerHarness.run(allValidSnap.roSnapPath, {
           containerAppSecret: backupSecret,
         });
@@ -920,6 +1143,53 @@ describe('Database initialization', () => {
           }),
         ).toThrow(/APP_SECRET must be set/);
         expect(readdirSync(allValidSnap.snapDir)).toEqual(['backup.db']);
+
+        // Single-table ciphertexts in feeds, webhooks, or provider_configs each
+        // fail when APP_SECRET is missing/short or wrong, and pass when valid.
+        for (const singleTableCase of [
+          {
+            snap: feedOnlySnap,
+            expectedCounts: 'feeds: 2, webhooks: 0, aiProviders: 0',
+            expectedWrongError:
+              /Credential decryption failed for feed:backup-feed:auth_password/,
+          },
+          {
+            snap: webhookOnlySnap,
+            expectedCounts: 'feeds: 0, webhooks: 2, aiProviders: 0',
+            expectedWrongError:
+              /Credential decryption failed for webhook:backup-hook:secret/,
+          },
+          {
+            snap: aiOnlySnap,
+            expectedCounts: 'feeds: 0, webhooks: 0, aiProviders: 1',
+            expectedWrongError:
+              /Credential decryption failed for provider_config:backup-ai:openai/,
+          },
+        ]) {
+          expect(() =>
+            dockerHarness.run(singleTableCase.snap.roSnapPath, {
+              containerAppSecret: '',
+            }),
+          ).toThrow(/APP_SECRET must be set to at least 32 characters/);
+          expect(() =>
+            dockerHarness.run(singleTableCase.snap.roSnapPath, {
+              containerAppSecret: 'too-short-secret',
+            }),
+          ).toThrow(/APP_SECRET must be set to at least 32 characters/);
+          expect(() =>
+            dockerHarness.run(singleTableCase.snap.roSnapPath, {
+              containerAppSecret: wrongSecret,
+            }),
+          ).toThrow(singleTableCase.expectedWrongError);
+          const singleValidOut = dockerHarness.run(
+            singleTableCase.snap.roSnapPath,
+            { containerAppSecret: backupSecret },
+          );
+          expect(singleValidOut).toContain(singleTableCase.expectedCounts);
+          expect(readdirSync(singleTableCase.snap.snapDir)).toEqual([
+            'backup.db',
+          ]);
+        }
 
         expect(() =>
           dockerHarness.run(badFeedSnap.roSnapPath, {
@@ -950,6 +1220,9 @@ describe('Database initialization', () => {
       } finally {
         for (const snap of [
           allValidSnap,
+          feedOnlySnap,
+          webhookOnlySnap,
+          aiOnlySnap,
           badFeedSnap,
           badWebhookSnap,
           badAiSnap,
@@ -957,11 +1230,207 @@ describe('Database initialization', () => {
           chmodSync(snap.snapDir, 0o755);
         }
       }
+
+      // 7) Decomposed Unicode (NFD combining marks \p{M}) in sampleToken extraction
+      //    and BEGIN DEFERRED snapshot isolation across concurrent live WAL writes.
+      const nfdWalDir = join(directory, 'live-nfd-wal');
+      mkdirSync(nfdWalDir);
+      const nfdWalDbPath = join(nfdWalDir, 'feed-me-maybe.db');
+      copyFileSync(stagedPath, nfdWalDbPath);
+      const nfdTitle =
+        'Re\u0301sume\u0301 Cafe\u0301 Nai\u0308vete\u0301'.normalize('NFD');
+      const nfdLiveDb = new Database(nfdWalDbPath);
+      try {
+        registerDbFunctions(nfdLiveDb);
+        expect(nfdLiveDb.pragma('journal_mode = WAL', { simple: true })).toBe(
+          'wal',
+        );
+        nfdLiveDb.exec('DELETE FROM articles;');
+        nfdLiveDb
+          .prepare(
+            `INSERT INTO articles
+              (id, feed_id, url, title, author, summary, content, read, saved, fetched_at, created_at, updated_at)
+             VALUES (?, 'backup-feed', 'https://example.com/nfd-1', ?, ?, ?, ?, 0, 1, ?, ?, ?)`,
+          )
+          .run(
+            'nfd-article-1',
+            nfdTitle,
+            'Zo\u0065\u0308',
+            'Decomposed A\u030angstro\u0308m summary.',
+            '<p>Co\u0308rdinated FTS5 verification check.</p>',
+            now,
+            now,
+            now,
+          );
+      } finally {
+        nfdLiveDb.close();
+      }
+
+      // Inject a deterministic concurrent WAL write mid-verification right after
+      // counts.articles is read (before article_search_map / article_search /
+      // activeArticles counts run). Without BEGIN DEFERRED, counts.articles=1
+      // would disagree with article_search=2 and throw parity mismatch.
+      const midVerifyWriterModule = join(
+        directory,
+        'mid-verify-wal-writer.mjs',
+      );
+      const repoPkgPath = resolve(process.cwd(), 'package.json');
+      writeFileSync(
+        midVerifyWriterModule,
+        `import { createRequire } from 'node:module';
+
+const require = createRequire(${JSON.stringify(repoPkgPath)});
+const Database = require('better-sqlite3');
+const origPrepare = Database.prototype.prepare;
+let injected = false;
+Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
+  const stmt = origPrepare.call(this, sql, ...rest);
+  if (!injected && sql === 'SELECT COUNT(*) AS count FROM articles') {
+    const origGet = stmt.get.bind(stmt);
+    stmt.get = (...args) => {
+      const row = origGet(...args);
+      if (!injected) {
+        injected = true;
+        const writer = new Database(process.env.BACKUP_DB);
+        writer.function('strip_html', { deterministic: true }, (v) =>
+          typeof v === 'string' ? v.replace(/<[^>]*>/g, ' ').replace(/\\s+/g, ' ').trim() : '',
+        );
+        try {
+          const ts = Date.now();
+          writer
+            .prepare(
+              "INSERT INTO articles (id, feed_id, url, title, summary, content, read, saved, fetched_at, created_at, updated_at) VALUES ('concurrent-wal-article', 'backup-feed', 'https://example.com/nfd-2', ?, 'Live poller summary', 'Live poller body', 0, 0, ?, ?, ?)",
+            )
+            .run('Cr\u0065\u0300me Bru\u0302le\u0301e'.normalize('NFD'), ts, ts, ts);
+        } finally {
+          writer.close();
+        }
+      }
+      return row;
+    };
+  }
+  return stmt;
+};
+`,
+      );
+
+      const nfdHarness = createDockerExecHarness(directory, nfdWalDbPath);
+      const concurrentWalOut = nfdHarness.run(undefined, {
+        containerAppSecret: '',
+        nodeImportModule: midVerifyWriterModule,
+      });
+      expect(concurrentWalOut).toContain("integrity: 'ok'");
+      expect(concurrentWalOut).toContain('articles: 1');
+      expect(concurrentWalOut).toContain('activeArticles: 1');
+      expect(concurrentWalOut).toContain("matchToken: 'Re\u0301sume\u0301'");
+      expect(concurrentWalOut).toContain('matchCount: 1');
+
+      // A subsequent verification run observes the committed concurrent WAL write.
+      const postWalOut = nfdHarness.run(undefined, { containerAppSecret: '' });
+      expect(postWalOut).toContain('articles: 2');
+      expect(postWalOut).toContain('activeArticles: 2');
+      expect(postWalOut).toContain("matchToken: 'Re\u0301sume\u0301'");
+      expect(postWalOut).toContain('matchCount: 1');
+
+      // 8) Execute the unmodified online backup script (docs/backup-restore.md:L70-L115)
+      //    under same-second timestamp collisions and EPERM hard-link errors.
+      const onlineHarness = createOnlineBackupHarness(directory, nfdWalDbPath);
+
+      const sameSecondDir = join(directory, 'online-same-second');
+      onlineHarness.run(sameSecondDir, { fixedTimestamp: '20261206-202500' });
+
+      const appendLiveArticle = (id: string, title: string) => {
+        const writer = new Database(nfdWalDbPath);
+        try {
+          registerDbFunctions(writer);
+          const ts = Date.now();
+          writer
+            .prepare(
+              `INSERT INTO articles
+                (id, feed_id, url, title, summary, content, read, saved, fetched_at, created_at, updated_at)
+               VALUES (?, 'backup-feed', ?, ?, 'Online backup summary', 'Online backup content', 0, 0, ?, ?, ?)`,
+            )
+            .run(id, `https://example.com/${id}`, title, ts, ts, ts);
+        } finally {
+          writer.close();
+        }
+      };
+
+      appendLiveArticle('same-second-run-2', 'Second same-second snapshot row');
+      onlineHarness.run(sameSecondDir, { fixedTimestamp: '20261206-202500' });
+
+      expect(readdirSync(sameSecondDir).sort()).toEqual([
+        'feed-me-maybe-20261206-202500-1.db',
+        'feed-me-maybe-20261206-202500.db',
+      ]);
+      expect(readdirSync(onlineHarness.remoteTmpRoot)).toEqual([]);
+
+      const firstSameSecPath = join(
+        sameSecondDir,
+        'feed-me-maybe-20261206-202500.db',
+      );
+      const secondSameSecPath = join(
+        sameSecondDir,
+        'feed-me-maybe-20261206-202500-1.db',
+      );
+      expect([...readFileSync(firstSameSecPath).subarray(18, 20)]).toEqual([
+        1, 1,
+      ]);
+      expect([...readFileSync(secondSameSecPath).subarray(18, 20)]).toEqual([
+        1, 1,
+      ]);
+      expect(nfdHarness.run(firstSameSecPath)).toContain('articles: 2');
+      expect(nfdHarness.run(secondSameSecPath)).toContain('articles: 3');
+
+      // Non-hardlink mount (EPERM on ln) + same-second collision preserves both
+      // snapshots without clobbering existing backups or leaving staging files.
+      const epermBackupDir = join(directory, 'online-eperm-mount');
+      onlineHarness.run(epermBackupDir, {
+        fixedTimestamp: '20261206-202501',
+        simulateHardlinkEperm: true,
+      });
+      appendLiveArticle('eperm-run-2', 'Second EPERM mount snapshot row');
+      onlineHarness.run(epermBackupDir, {
+        fixedTimestamp: '20261206-202501',
+        simulateHardlinkEperm: true,
+      });
+
+      expect(readdirSync(epermBackupDir).sort()).toEqual([
+        'feed-me-maybe-20261206-202501-1.db',
+        'feed-me-maybe-20261206-202501.db',
+      ]);
+      expect(readdirSync(onlineHarness.remoteTmpRoot)).toEqual([]);
+
+      const firstEpermPath = join(
+        epermBackupDir,
+        'feed-me-maybe-20261206-202501.db',
+      );
+      const secondEpermPath = join(
+        epermBackupDir,
+        'feed-me-maybe-20261206-202501-1.db',
+      );
+      expect([...readFileSync(firstEpermPath).subarray(18, 20)]).toEqual([
+        1, 1,
+      ]);
+      expect([...readFileSync(secondEpermPath).subarray(18, 20)]).toEqual([
+        1, 1,
+      ]);
+      chmodSync(epermBackupDir, 0o555);
+      try {
+        expect(nfdHarness.run(firstEpermPath)).toContain('articles: 3');
+        expect(nfdHarness.run(secondEpermPath)).toContain('articles: 4');
+        expect(readdirSync(epermBackupDir).sort()).toEqual([
+          'feed-me-maybe-20261206-202501-1.db',
+          'feed-me-maybe-20261206-202501.db',
+        ]);
+      } finally {
+        chmodSync(epermBackupDir, 0o755);
+      }
     } finally {
       chmodSync(readonlyDir, 0o755);
       rmSync(directory, { recursive: true, force: true });
     }
-  });
+  }, 30_000);
 
   it('upgrades a populated production v13 database to migration 23 without touching credential/config policy and survives a second startup', async () => {
     const upgradeDir = mkdtempSync(join(tmpdir(), 'feed-db-v13-upgrade-'));
@@ -2798,6 +3267,61 @@ describe('Database initialization', () => {
         '## Post-Restore Client Reconciliation (IndexedDB)',
       );
       expect(doc).toContain('serverStateAt');
+      expect(doc).toContain('single-node CapRover Swarm only');
+      expect(doc).toContain('docker service scale "${service}=0"');
+      expect(doc).toContain('docker service scale "${service}=1"');
+      expect(doc).toContain('docker node ls -q | wc -l');
+      expect(doc).toContain('com.docker.swarm.node.id');
+      expect(doc).toContain('test "$helper_data_mount" = "$task_data_mount"');
+      expect(doc).not.toContain('-v "$data_mount:/app/data"');
+      expect(doc).toContain('com.docker.swarm.service.name=srv-captain--feed');
+      expect(doc).toContain('[Deployment Guide](deployment.md)');
+
+      const backupWorkflow = doc
+        .split('### CapRover / Docker Swarm (Offline File Copy)')[1]
+        .split('### Method 3: SQLite Online Backup')[0];
+      const backupMountCheck = backupWorkflow.indexOf(
+        'test "$helper_data_mount" = "$task_data_mount"',
+      );
+      const backupCopy = backupWorkflow.indexOf(
+        'docker exec "$helper_id" sh -ec',
+      );
+      expect(backupMountCheck).toBeGreaterThanOrEqual(0);
+      expect(backupMountCheck).toBeLessThan(backupCopy);
+      const restoreWorkflow = doc.split('### CapRover / Docker Swarm')[2];
+      const restoreMountCheck = restoreWorkflow.indexOf(
+        'test "$helper_data_mount" = "$task_data_mount"',
+      );
+      const restoreCopy = restoreWorkflow.indexOf(
+        'docker exec "$helper_id" sh -ec',
+      );
+      expect(restoreMountCheck).toBeGreaterThanOrEqual(0);
+      expect(restoreMountCheck).toBeLessThan(restoreCopy);
+
+      const deploymentDoc = readFileSync(
+        resolve(process.cwd(), 'docs/deployment.md'),
+        'utf8',
+      );
+      expect(deploymentDoc).toContain('single-node CapRover Swarm only');
+      expect(deploymentDoc).toContain('manager-local `docker ps`');
+      expect(deploymentDoc).toContain('[Backup & Restore](backup-restore.md)');
+      expect(deploymentDoc).toMatch(/APP_SECRET[\s\S]*?feeds/);
+
+      const readmeDoc = readFileSync(
+        resolve(process.cwd(), 'README.md'),
+        'utf8',
+      );
+      expect(readmeDoc).toContain('single-node Swarm only');
+      expect(readmeDoc).toContain('manager-local `docker ps`');
+      expect(readmeDoc).toContain('(docs/backup-restore.md)');
+      expect(readmeDoc).toContain('(docs/deployment.md)');
+      expect(readmeDoc).toMatch(/APP_SECRET[\s\S]*?feeds/);
+
+      const envExample = readFileSync(
+        resolve(process.cwd(), '.env.example'),
+        'utf8',
+      );
+      expect(envExample).toMatch(/feeds[\s\S]*?APP_SECRET=/);
 
       const sourceDir = join(directory, 'source-backup-20250101-120000');
       mkdirSync(sourceDir);

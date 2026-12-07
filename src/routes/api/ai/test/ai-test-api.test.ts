@@ -318,4 +318,44 @@ describe('POST /api/ai/test', () => {
       error: 'Connection test timed out after 10s.',
     });
   });
+
+  it('rejects unauthenticated loopback connection probes with HTTP 409 when stored credentials fail decryption', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const db = getDb();
+    const now = Date.now();
+    const previousSecret = process.env.APP_SECRET;
+    const secretA = 'a'.repeat(32);
+    const secretB = 'b'.repeat(32);
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      process.env.APP_SECRET = secretA;
+      const stored = encrypt(
+        JSON.stringify({ apiKey: 'loopback-gateway-key' }),
+      );
+      db.prepare(
+        `INSERT INTO provider_configs
+           (id, provider_id, model_id, api_key_encrypted, api_key_nonce, custom_base_url, enabled, created_at, updated_at)
+         VALUES ('cfg-loopback-mismatch', 'custom', 'llama3.2:latest', ?, ?, 'http://127.0.0.1:11434/v1', 1, ?, ?)`,
+      ).run(stored.encrypted, stored.nonce, now, now);
+
+      process.env.APP_SECRET = secretB;
+      const mismatchProbe = await postTest({
+        providerId: 'custom',
+        modelId: 'llama3.2:latest',
+        customBaseUrl: 'http://127.0.0.1:11434/v1',
+        config: {},
+      });
+      expect(mismatchProbe.status).toBe(409);
+      const payload = await mismatchProbe.json();
+      expect(payload.ok).toBe(false);
+      expect(payload.error).toContain('Restore APP_SECRET or clear');
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      if (previousSecret === undefined) delete process.env.APP_SECRET;
+      else process.env.APP_SECRET = previousSecret;
+    }
+  });
 });

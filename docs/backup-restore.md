@@ -4,11 +4,12 @@ Feed Me Maybe stores all data in a single SQLite database file. Backup and resto
 
 ## Database Location
 
-| Deployment            | Path                                              |
-| --------------------- | ------------------------------------------------- |
-| Local development     | `./data/feed-me-maybe.db`                         |
-| Docker (named volume) | `/app/data/feed-me-maybe.db` inside the container |
-| Docker (bind mount)   | The host path you specified                       |
+| Deployment              | Path                                                                                           |
+| ----------------------- | ---------------------------------------------------------------------------------------------- |
+| Local development       | `./data/feed-me-maybe.db`                                                                      |
+| Docker (named volume)   | `/app/data/feed-me-maybe.db` inside the container                                              |
+| Docker (bind mount)     | The host path you specified                                                                    |
+| CapRover / Docker Swarm | `/app/data/feed-me-maybe.db` on the `srv-captain--feed` service's persistent `/app/data` mount |
 
 ## SQLite WAL Mode
 
@@ -26,7 +27,11 @@ The database runs in WAL (Write-Ahead Logging) mode, which creates two additiona
 
 These commands reuse the stopped container’s mounted volume, including a
 Compose project volume. Keep the container in place during backup and restore.
-Replace `feed-me-maybe` with the actual container name if it differs.
+Replace `feed-me-maybe` with the actual container name if it differs. On
+CapRover / Docker Swarm (`srv-captain--feed`), do **not** run `docker stop`
+because Swarm immediately respawns stopped task containers — use the
+`docker service scale` workflow below instead (see
+[Deployment Guide](deployment.md)).
 
 ```bash
 # Stop the container to ensure the database and WAL files form a consistent snapshot.
@@ -54,6 +59,55 @@ cp -a /path/on/host/data/. "$backup_dir/"
 docker start feed-me-maybe
 ```
 
+### CapRover / Docker Swarm (Offline File Copy)
+
+This offline workflow supports a **single-node CapRover Swarm only**. Do not
+use it on a multi-node cluster: local `docker ps` sees only this manager's
+containers and cannot prove cluster-wide quiescence. It creates a helper
+container from the running task's captured mount, then verifies the helper's
+`/app/data` mount matches before any file copy. For a service with a different
+app name, replace `srv-captain--feed` below (see
+[Deployment Guide](deployment.md)).
+
+```bash
+set -eu
+service=srv-captain--feed
+
+# Prove this manager is the only ready, active node in the cluster.
+swarm_node=$(docker info --format '{{.Swarm.NodeID}}')
+test -n "$swarm_node"
+test "$(docker node ls -q | wc -l | tr -d '[:space:]')" = 1
+test "$(docker node inspect -f '{{.Status.State}} {{.Spec.Availability}} {{.ManagerStatus.Leader}}' "$swarm_node")" = 'ready active true'
+
+# Capture the one running task and confirm it is on this node.
+task_containers=$(docker ps --filter "label=com.docker.swarm.service.name=$service" --format '{{.ID}}')
+test -n "$task_containers"
+test "$(printf '%s\n' "$task_containers" | wc -l | tr -d '[:space:]')" = 1
+task_container=$task_containers
+task_node=$(docker inspect -f '{{index .Config.Labels "com.docker.swarm.node.id"}}' "$task_container")
+test "$task_node" = "$swarm_node"
+
+# Capture the actual mount and create a holder before the task exits.
+task_data_mount=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/app/data"}}{{printf "%s|%s|%s|%t" .Type .Name .Source .RW}}{{end}}{{end}}' "$task_container")
+test -n "$task_data_mount"
+backup_dir="$(pwd)/backups/feed-me-maybe-$(date +%Y%m%d-%H%M%S)"
+mkdir -p "$backup_dir"
+helper_name="feed-data-helper-$$"
+helper_id=$(docker create --name "$helper_name" --volumes-from "$task_container" -v "$backup_dir:/backup" alpine sleep infinity)
+
+docker service scale "${service}=0"
+test "$(docker info --format '{{.Swarm.NodeID}}')" = "$swarm_node"
+test "$(docker node ls -q | wc -l | tr -d '[:space:]')" = 1
+test -z "$(docker ps -q --filter "label=com.docker.swarm.service.name=$service")"
+docker start "$helper_id" >/dev/null
+helper_data_mount=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/app/data"}}{{printf "%s|%s|%s|%t" .Type .Name .Source .RW}}{{end}}{{end}}' "$helper_id")
+test "$helper_data_mount" = "$task_data_mount"
+
+docker exec "$helper_id" sh -ec 'test -s /app/data/feed-me-maybe.db; cp -a /app/data/. /backup/'
+docker rm -f "$helper_id" >/dev/null
+docker service scale "${service}=1"
+```
+
 ### Method 3: SQLite Online Backup (No Downtime)
 
 Use the SQLite backup API through the app's installed `better-sqlite3` package
@@ -64,7 +118,8 @@ so the resulting standalone snapshot can be verified from a read-only mount.
 
 Save the following as `backup-feed-me-maybe.sh` and run
 `sh backup-feed-me-maybe.sh ./backups`. Set `CONTAINER` if your container has a
-different name.
+different name (on CapRover Swarm, pass
+`CONTAINER=$(docker ps -q --filter label=com.docker.swarm.service.name=srv-captain--feed | head -n 1)`).
 
 ```sh
 #!/bin/sh
@@ -73,11 +128,13 @@ set -eu
 container=${CONTAINER:-feed-me-maybe}
 backup_dir=${1:-.}
 mkdir -p "$backup_dir"
-destination="$backup_dir/feed-me-maybe-$(date +%Y%m%d-%H%M%S).db"
+timestamp=$(date +%Y%m%d-%H%M%S)
 local_stage=$(mktemp "$backup_dir/.feed-me-maybe.XXXXXXXX")
 remote_stage=''
 cleanup() {
-  rm -f -- "$local_stage"
+  if [ -n "$local_stage" ]; then
+    rm -f -- "$local_stage"
+  fi
   if [ -n "$remote_stage" ]; then
     docker exec "$container" rm -rf -- "$remote_stage"
   fi
@@ -107,11 +164,36 @@ try {
 }
 JS
 docker cp "$container:$remote_stage/snapshot.db" "$local_stage"
-# Publish only a complete snapshot. A concurrent run keeps its own output.
-if ! ln "$local_stage" "$destination"; then
-  echo "Could not publish backup at $destination" >&2
-  exit 1
-fi
+# Publish only a complete snapshot without clobbering existing backups.
+# Select a unique suffix on same-second runs and fall back to a non-clobbering
+# move when the target mount (e.g. SMB, FUSE, or exFAT) rejects hard links.
+suffix=0
+while :; do
+  if [ "$suffix" -eq 0 ]; then
+    destination="$backup_dir/feed-me-maybe-$timestamp.db"
+  else
+    destination="$backup_dir/feed-me-maybe-$timestamp-$suffix.db"
+  fi
+  if ln "$local_stage" "$destination" 2>/dev/null; then
+    break
+  fi
+  if [ ! -e "$destination" ] && [ ! -L "$destination" ]; then
+    if (set -C; : > "$destination") 2>/dev/null; then
+      if mv -f -- "$local_stage" "$destination"; then
+        local_stage=''
+        break
+      fi
+      rm -f -- "$destination"
+      echo "Could not publish backup at $destination" >&2
+      exit 1
+    fi
+    if [ ! -e "$destination" ] && [ ! -L "$destination" ]; then
+      echo "Could not publish backup at $destination" >&2
+      exit 1
+    fi
+  fi
+  suffix=$((suffix + 1))
+done
 ```
 
 ### Method 4: Automated Cron Backup
@@ -127,7 +209,10 @@ path below. Add this line with `crontab -e` to back up daily at 2 AM and retain
 ## Restore Procedure
 
 Stop every process using the destination database and keep it stopped until
-the restore completes. Keep a separate copy of the current database and any
+the restore completes. The next two subsections target standalone Docker
+containers. On CapRover, use only the single-node Swarm workflow below; do not
+run `docker stop` on a task container because Swarm immediately respawns it.
+Keep a separate copy of the current database and any
 matching WAL file before replacing them. A WAL is part of its original
 database snapshot and must never be reused with a standalone backup. The
 restore commands set ownership on `/app/data` recursively to UID and GID 1000
@@ -180,6 +265,59 @@ docker run --rm \
 docker start feed-me-maybe
 ```
 
+### CapRover / Docker Swarm
+
+This offline restore supports a **single-node CapRover Swarm only**. The
+preflight proves this manager is the sole ready, active node, and that the
+captured task is on it. After scaling the service to zero, the local running
+container check is therefore cluster-wide. A helper is created from the
+captured task before it exits; restore proceeds only after its `/app/data`
+mount matches the captured task mount. Do not use this workflow on a
+multi-node cluster. Replace `srv-captain--feed` if the CapRover app name
+differs from `feed`.
+
+```bash
+# Capture and check the sole manager and its running task before scaling down.
+set -eu
+service=srv-captain--feed
+swarm_node=$(docker info --format '{{.Swarm.NodeID}}')
+test -n "$swarm_node"
+test "$(docker node ls -q | wc -l | tr -d '[:space:]')" = 1
+test "$(docker node inspect -f '{{.Status.State}} {{.Spec.Availability}} {{.ManagerStatus.Leader}}' "$swarm_node")" = 'ready active true'
+
+task_containers=$(docker ps --filter "label=com.docker.swarm.service.name=$service" --format '{{.ID}}')
+test -n "$task_containers"
+test "$(printf '%s\n' "$task_containers" | wc -l | tr -d '[:space:]')" = 1
+task_container=$task_containers
+task_node=$(docker inspect -f '{{index .Config.Labels "com.docker.swarm.node.id"}}' "$task_container")
+test "$task_node" = "$swarm_node"
+task_data_mount=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/app/data"}}{{printf "%s|%s|%s|%t" .Type .Name .Source .RW}}{{end}}{{end}}' "$task_container")
+test -n "$task_data_mount"
+
+restore_file="$(pwd)/feed-me-maybe-20250101.db"
+test -s "$restore_file"
+helper_name="feed-data-helper-$$"
+helper_id=$(docker create --name "$helper_name" --volumes-from "$task_container" -v "$restore_file:/backup.db:ro" alpine sleep infinity)
+
+docker service scale "${service}=0"
+test "$(docker info --format '{{.Swarm.NodeID}}')" = "$swarm_node"
+test "$(docker node ls -q | wc -l | tr -d '[:space:]')" = 1
+test -z "$(docker ps -q --filter "label=com.docker.swarm.service.name=$service")"
+docker start "$helper_id" >/dev/null
+helper_data_mount=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/app/data"}}{{printf "%s|%s|%s|%t" .Type .Name .Source .RW}}{{end}}{{end}}' "$helper_id")
+test "$helper_data_mount" = "$task_data_mount"
+
+docker exec "$helper_id" sh -ec 'test -s /backup.db
+    mkdir -p /app/data
+    cp /backup.db /app/data/feed-me-maybe.db.restore
+    rm -f /app/data/feed-me-maybe.db-wal /app/data/feed-me-maybe.db-shm
+    mv /app/data/feed-me-maybe.db.restore /app/data/feed-me-maybe.db
+    chown -hR 1000:1000 /app/data'
+
+docker rm -f "$helper_id" >/dev/null
+docker service scale "${service}=1"
+```
+
 The database backup does not contain `APP_SECRET`. Back up `APP_SECRET`
 separately in your secret store or password manager and restore the exact
 `APP_SECRET` used when the database was backed up so encrypted feed (`feeds`),
@@ -222,10 +360,14 @@ Authenticated browsers cache a bounded private library (`feed-me-maybe-offline`,
 
 After restoring, run the verification command below to check SQLite integrity,
 schema migration version, core and saved-article counts, encrypted credential
-decryption (`feeds`, `webhooks`, and `provider_configs`) against the container's
-`APP_SECRET`, and `article_search` FTS5 parity and query health against
-`/app/data/feed-me-maybe.db` — never run destructive checks against a live
-production database or rotate `APP_SECRET` during verification.
+decryption (`feeds`, `webhooks`, and `provider_configs`, requiring a
+32+-character `APP_SECRET` in the container environment only when stored
+ciphertexts exist), and `article_search` FTS5 parity and query health inside a
+single `BEGIN DEFERRED` read transaction against `/app/data/feed-me-maybe.db`
+(on CapRover Swarm, replace `feed-me-maybe` with
+`"$(docker ps -q --filter label=com.docker.swarm.service.name=srv-captain--feed | head -n 1)"`)
+— never run destructive checks against a live production database or rotate
+`APP_SECRET` during verification.
 
 To audit a standalone rollback-mode snapshot without replacing the live
 database, first make the snapshot file visible inside the container — either
@@ -427,57 +569,12 @@ docker exec -e BACKUP_DB="${BACKUP_DB:-/app/data/feed-me-maybe.db}" feed-me-mayb
     const withoutTags = chunks.length === 1 ? chunks[0] : chunks.join('');
     return decodeHtmlEntities(withoutTags).replace(/\s+/g, ' ').trim();
   };
-  const appSecret = process.env.APP_SECRET ?? '';
-  if (appSecret.length < 32) {
-    throw new Error('APP_SECRET must be set to at least 32 characters in the container environment to verify encrypted credentials');
-  }
-  const secretKey = crypto.createHash('sha256').update(appSecret).digest();
-  const decryptAesGcm = (encryptedHex, nonceHex, label) => {
-    try {
-      if (!encryptedHex || !nonceHex || nonceHex.length !== 24 || encryptedHex.length <= 32 || encryptedHex.length % 2 !== 0) {
-        throw new Error('malformed ciphertext');
-      }
-      const nonce = Buffer.from(nonceHex, 'hex');
-      const authTag = Buffer.from(encryptedHex.slice(-32), 'hex');
-      const ciphertext = encryptedHex.slice(0, -32);
-      const decipher = crypto.createDecipheriv('aes-256-gcm', secretKey, nonce);
-      decipher.setAuthTag(authTag);
-      const plaintext = decipher.update(ciphertext, 'hex', 'utf8') + decipher.final('utf8');
-      if (!plaintext) {
-        throw new Error('empty plaintext');
-      }
-      return plaintext;
-    } catch {
-      throw new Error('Credential decryption failed for ' + label + ' (verify APP_SECRET matches this backup)');
-    }
-  };
-  const verifyPrefixedSecret = (stored, label, expectJsonObject = false) => {
-    const raw = String(stored ?? '');
-    if (!raw) return 0;
-    if (!raw.startsWith('v1:')) return 0;
-    const sep = raw.indexOf(':', 3);
-    if (sep <= 3) {
-      throw new Error('Malformed encrypted credential for ' + label);
-    }
-    const plaintext = decryptAesGcm(raw.slice(sep + 1), raw.slice(3, sep), label);
-    if (expectJsonObject) {
-      let parsed;
-      try {
-        parsed = JSON.parse(plaintext);
-      } catch {
-        throw new Error('Decrypted JSON credential is invalid for ' + label);
-      }
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        throw new Error('Decrypted JSON credential is invalid for ' + label);
-      }
-    }
-    return 1;
-  };
   const db = new Database(dbPath, { readonly: true });
   db.function('strip_html', { deterministic: true }, (value) =>
     typeof value === 'string' ? stripHtml(value) : '',
   );
   try {
+    db.exec('BEGIN DEFERRED');
     const integrity = db.pragma('integrity_check', { simple: true });
     if (integrity !== 'ok') {
       throw new Error('SQLite integrity_check failed: ' + JSON.stringify(integrity));
@@ -542,7 +639,7 @@ docker exec -e BACKUP_DB="${BACKUP_DB:-/app/data/feed-me-maybe.db}" feed-me-mayb
     let sampleToken = null;
     for (const row of sampleRows) {
       const text = [stripHtml(row.title), row.author, stripHtml(row.summary), stripHtml(row.content)].join(' ');
-      const match = text.match(/[\p{L}\p{N}]+/u);
+      const match = text.match(/[\p{L}\p{N}][\p{L}\p{N}\p{M}]*/u);
       if (match) {
         sampleToken = match[0];
         break;
@@ -555,6 +652,60 @@ docker exec -e BACKUP_DB="${BACKUP_DB:-/app/data/feed-me-maybe.db}" feed-me-mayb
     if (sampleToken && matchCount < 1) {
       throw new Error('article_search MATCH returned 0 rows for token: ' + sampleToken);
     }
+    const appSecret = process.env.APP_SECRET ?? '';
+    let secretKey = null;
+    const requireSecretKey = () => {
+      if (!secretKey) {
+        if (appSecret.length < 32) {
+          throw new Error('APP_SECRET must be set to at least 32 characters in the container environment to verify encrypted credentials');
+        }
+        secretKey = crypto.createHash('sha256').update(appSecret).digest();
+      }
+      return secretKey;
+    };
+    const decryptAesGcm = (encryptedHex, nonceHex, label) => {
+      const key = requireSecretKey();
+      try {
+        if (!encryptedHex || !nonceHex || nonceHex.length !== 24 || encryptedHex.length <= 32 || encryptedHex.length % 2 !== 0) {
+          throw new Error('malformed ciphertext');
+        }
+        const nonce = Buffer.from(nonceHex, 'hex');
+        const authTag = Buffer.from(encryptedHex.slice(-32), 'hex');
+        const ciphertext = encryptedHex.slice(0, -32);
+        const decipher = crypto.createDecipheriv('aes-256-gcm', key, nonce);
+        decipher.setAuthTag(authTag);
+        const plaintext = decipher.update(ciphertext, 'hex', 'utf8') + decipher.final('utf8');
+        if (!plaintext) {
+          throw new Error('empty plaintext');
+        }
+        return plaintext;
+      } catch {
+        throw new Error('Credential decryption failed for ' + label + ' (verify APP_SECRET matches this backup)');
+      }
+    };
+    const verifyPrefixedSecret = (stored, label, expectJsonObject = false) => {
+      const raw = String(stored ?? '');
+      if (!raw) return 0;
+      if (!raw.startsWith('v1:')) return 0;
+      requireSecretKey();
+      const sep = raw.indexOf(':', 3);
+      if (sep <= 3) {
+        throw new Error('Malformed encrypted credential for ' + label);
+      }
+      const plaintext = decryptAesGcm(raw.slice(sep + 1), raw.slice(3, sep), label);
+      if (expectJsonObject) {
+        let parsed;
+        try {
+          parsed = JSON.parse(plaintext);
+        } catch {
+          throw new Error('Decrypted JSON credential is invalid for ' + label);
+        }
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          throw new Error('Decrypted JSON credential is invalid for ' + label);
+        }
+      }
+      return 1;
+    };
     const tableSet = new Set(
       db.prepare(\"SELECT name FROM sqlite_master WHERE type = 'table'\").pluck().all(),
     );
@@ -604,7 +755,13 @@ docker exec -e BACKUP_DB="${BACKUP_DB:-/app/data/feed-me-maybe.db}" feed-me-mayb
         verifiedSecrets.aiProviders += 1;
       }
     }
+    db.exec('COMMIT');
     console.log({ dbPath, integrity, schemaVersion, ...counts, activeArticles, savedArticles, verifiedSecrets, matchToken: sampleToken, matchCount });
+  } catch (error) {
+    if (db.inTransaction) {
+      db.exec('ROLLBACK');
+    }
+    throw error;
   } finally {
     db.close();
   }

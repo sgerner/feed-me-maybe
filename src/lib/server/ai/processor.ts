@@ -4,6 +4,7 @@ import { getDb } from '#lib/server/db/index.ts';
 import { getAiConfigRevision } from './config-revision';
 import {
   canAnalyzeExistingArticle,
+  hasPreferenceModelAutoHide,
   settlePendingAiMetadataAsSkipped,
 } from './eligibility';
 import {
@@ -23,6 +24,7 @@ import {
 } from './runtime';
 import type { ArticleScore } from './types';
 import {
+  areNormalizedPromptInputsEqual,
   hasArticleAnalysisText,
   normalizeArticleAnalysisText,
   normalizeArticlePromptInput,
@@ -54,10 +56,12 @@ type ArticleAnalysisRow = {
   published_at: number | string | Date | null;
   updated_at: number | null;
   read: number | null;
+  saved: number | null;
   hidden: number | null;
   rejected: number | null;
   thumbs_down: number | null;
   cleared_at: number | null;
+  body_origin: string | null;
   feed_enabled: number | null;
 };
 
@@ -82,6 +86,9 @@ type CachedAiMetadataRow = {
   likely_user_interest: string | null;
   signals: string | null;
   explanation: string | null;
+  provider_id?: string | null;
+  model_id?: string | null;
+  custom_base_url?: string | null;
   cached_processed_at?: number | null;
   cached_created_at?: number | null;
 };
@@ -155,15 +162,17 @@ function markAnalysisFailed(
 
   if (existing) {
     if (existing.analysis_status === 'ready') {
-      if (status === 'skipped') {
-        db.prepare(
-          `UPDATE article_ai_metadata
-           SET analysis_error = '',
-               processed_at = ?
-           WHERE article_id = ?
-             AND analysis_status = 'ready'`,
-        ).run(now, articleId);
-      }
+      db.prepare(
+        `UPDATE article_ai_metadata
+         SET analysis_error = '',
+             processed_at = MAX(
+               COALESCE(processed_at, 0),
+               ?,
+               COALESCE((SELECT updated_at FROM articles WHERE id = ?), ?)
+             )
+         WHERE article_id = ?
+           AND analysis_status = 'ready'`,
+      ).run(now, articleId, now, articleId);
       return;
     }
     if (hasMetadataScopeColumns) {
@@ -253,6 +262,34 @@ function isEquivalentAnalysisText(
   );
 }
 
+function shouldIgnoreMidflightSummaryChurn(
+  started: Pick<ArticleAnalysisRow, 'summary' | 'content' | 'body_origin'>,
+  current: Pick<ArticleAnalysisRow, 'summary' | 'content' | 'body_origin'>,
+): boolean {
+  const prevSummaryPlain = stripHtml(started.summary || '');
+  const nextSummaryPlain = stripHtml(current.summary || '');
+  if (prevSummaryPlain === nextSummaryPlain) return false;
+
+  const prevContentPlain = stripHtml(started.content || '');
+  const nextContentPlain = stripHtml(current.content || '');
+  if (!prevContentPlain || !nextContentPlain) return false;
+
+  const contentMutated = prevContentPlain !== nextContentPlain;
+  const hasFullBody =
+    current.body_origin === 'full' ||
+    current.body_origin === 'crawled' ||
+    started.body_origin === 'full' ||
+    started.body_origin === 'crawled' ||
+    prevContentPlain !== prevSummaryPlain ||
+    (!contentMutated &&
+      (nextSummaryPlain.includes('Top comments:') ||
+        nextSummaryPlain.startsWith(prevContentPlain)));
+
+  return (
+    hasFullBody && (!contentMutated || nextContentPlain !== nextSummaryPlain)
+  );
+}
+
 function toReusableScore(
   cached: Pick<
     CachedAiMetadataRow,
@@ -310,6 +347,7 @@ type ReusableCacheSchemaCapabilities = {
   schemaVersion: number;
   hasUrlIndex: boolean;
   hasNormalizedTitleIndex: boolean;
+  hasBodyOriginCol: boolean;
   hasMetadataScopeColumns: boolean;
 };
 
@@ -344,6 +382,9 @@ function getReusableCacheSchemaCapabilities(): Omit<
     const hasNormalizedTitleCol = articleCols.some(
       (col) => col.name === 'normalized_title',
     );
+    const hasBodyOriginCol = articleCols.some(
+      (col) => col.name === 'body_origin',
+    );
     const metaCols = db.pragma('table_info(article_ai_metadata)') as Array<{
       name?: string;
     }>;
@@ -355,6 +396,7 @@ function getReusableCacheSchemaCapabilities(): Omit<
       hasNormalizedTitleIndex:
         hasNormalizedTitleCol &&
         indexNames.has('idx_articles_normalized_title'),
+      hasBodyOriginCol,
       hasMetadataScopeColumns:
         metaColNames.has('provider_id') &&
         metaColNames.has('model_id') &&
@@ -366,6 +408,7 @@ function getReusableCacheSchemaCapabilities(): Omit<
     return {
       hasUrlIndex: false,
       hasNormalizedTitleIndex: false,
+      hasBodyOriginCol: false,
       hasMetadataScopeColumns: false,
     };
   }
@@ -399,6 +442,9 @@ export function buildReusableAnalysisQuery(
   }
 
   const caps = getReusableCacheSchemaCapabilities();
+  const candidateScopeColumns = caps.hasMetadataScopeColumns
+    ? ',\n  am.provider_id, am.model_id, am.custom_base_url'
+    : '';
   const normalizedScope = normalizeCacheModelScope(scope);
   const hasConcreteScope = Boolean(
     normalizedScope.providerId ||
@@ -440,7 +486,7 @@ export function buildReusableAnalysisQuery(
       : 'FROM article_ai_metadata am JOIN articles a ON a.id = am.article_id';
     return {
       sql: `
-        SELECT ${REUSABLE_CANDIDATE_COLUMNS}
+        SELECT ${REUSABLE_CANDIDATE_COLUMNS}${candidateScopeColumns}
         ${fromClause}
         WHERE a.url = ?
           AND a.id != ?
@@ -460,7 +506,7 @@ export function buildReusableAnalysisQuery(
       : 'LOWER(SUBSTR(strip_html(a.title), 1, 239)) = LOWER(SUBSTR(?, 1, 239))';
     return {
       sql: `
-        SELECT ${REUSABLE_CANDIDATE_COLUMNS}
+        SELECT ${REUSABLE_CANDIDATE_COLUMNS}${candidateScopeColumns}
         ${fromClause}
         WHERE ${titlePredicate}
           AND a.id != ?
@@ -624,7 +670,25 @@ function findReusableAnalysis(
     );
     if (!candidateSnapshot) {
       if (startedRevision > 0 || currentScopeKey.length > 0) {
-        continue;
+        const candidateScope = caps.hasMetadataScopeColumns
+          ? normalizeCacheModelScope({
+              providerId: cached.provider_id,
+              modelId: cached.model_id,
+              customBaseUrl: cached.custom_base_url,
+            })
+          : null;
+        const candidateScopeKey = candidateScope
+          ? serializePromptSnapshotModelScope(candidateScope)
+          : '';
+        if (
+          !candidateScope ||
+          !candidateScope.providerId ||
+          !candidateScope.modelId ||
+          currentScopeKey.length === 0 ||
+          candidateScopeKey !== currentScopeKey
+        ) {
+          continue;
+        }
       }
     } else if (
       !isSnapshotCompatibleWithScopeAndRevision(candidateSnapshot, {
@@ -673,11 +737,13 @@ export async function processArticle(
       : undefined,
   );
 
+  const { hasBodyOriginCol } = getReusableCacheSchemaCapabilities();
   const selectArticle = db.prepare(
     `
     SELECT a.feed_id, a.guid, a.title, a.url, a.summary, a.content, a.author,
-           a.categories, a.published_at, a.updated_at, a.read, a.hidden, a.rejected,
-           a.thumbs_down, a.cleared_at, f.enabled AS feed_enabled
+           a.categories, a.published_at, a.updated_at, a.read, a.saved, a.hidden, a.rejected,
+           a.thumbs_down, a.cleared_at, ${hasBodyOriginCol ? 'a.body_origin' : 'NULL AS body_origin'},
+           f.enabled AS feed_enabled
     FROM articles a
     JOIN feeds f ON f.id = a.feed_id
     WHERE a.id = ?
@@ -817,45 +883,82 @@ export async function processArticle(
   const qualityScore = clampScore(analysis.qualityScore);
   const likelyInterest = String(analysis.likelyUserInterest || '');
   const explanation = String(analysis.explanation || '');
-  const nextRankingInput = normalizeArticleRankingInput({
-    title: article.title,
-    author: article.author,
-    categories: parsedCategories,
-    summary: article.summary,
-    aiSummary,
-    content: article.content,
-  });
+  const mismatchMessage =
+    'Article content changed while AI analysis was running';
 
-  const committed = db
-    .transaction(() => {
+  const commitOutcome = db
+    .transaction((): 'committed' | 'aborted' | 'prompt_changed' => {
       if (
         !isAiProcessingConfigured() ||
         getAiConfigRevision(db) !== startedRevision ||
         serializePromptSnapshotModelScope(getConfiguredAiModelScope(db)) !==
           serializePromptSnapshotModelScope(startedModelScope)
       ) {
-        return false;
+        return 'aborted';
       }
       const current = selectArticle.get(articleId) as
         ArticleAnalysisRow | undefined;
-      if (!current) return false;
+      if (!current) return 'aborted';
+      const allowMidflightReadCommit =
+        Boolean(options.interactive) ||
+        !current.hidden ||
+        Boolean(current.saved) ||
+        !hasPreferenceModelAutoHide(articleId, db);
       if (
+        !allowMidflightReadCommit ||
         !canAnalyzeExistingArticle(articleId, {
-          interactive: options.interactive,
+          interactive: true,
           db,
         })
       ) {
         settlePendingAiMetadataAsSkipped(articleId, now, db);
-        return false;
+        return 'aborted';
       }
+      const ignoreSummaryChurn = shouldIgnoreMidflightSummaryChurn(
+        article,
+        current,
+      );
+      const liveCategories = parseJsonTextArray(current.categories);
+      const livePromptInput = normalizeArticlePromptInput({
+        title: current.title,
+        author: current.author,
+        publishedAge,
+        categories: liveCategories,
+        summary: current.summary,
+        content: current.content,
+      });
+      const comparisonPromptInput = ignoreSummaryChurn
+        ? normalizeArticlePromptInput({
+            title: current.title,
+            author: current.author,
+            publishedAge,
+            categories: liveCategories,
+            summary: article.summary,
+            content: current.content,
+          })
+        : livePromptInput;
       if (
-        current.content !== article.content ||
-        current.summary !== article.summary
+        !areNormalizedPromptInputsEqual(
+          currentPromptInput,
+          comparisonPromptInput,
+        )
       ) {
-        throw new Error(
-          'Article content changed while AI analysis was running',
+        markAnalysisFailed(
+          articleId,
+          'failed',
+          mismatchMessage,
+          startedModelScope,
         );
+        return 'prompt_changed';
       }
+      const nextRankingInput = normalizeArticleRankingInput({
+        title: current.title,
+        author: current.author,
+        categories: liveCategories,
+        summary: current.summary,
+        aiSummary,
+        content: current.content,
+      });
       const { hasMetadataScopeColumns } = getReusableCacheSchemaCapabilities();
       const existing = db
         .prepare(
@@ -1046,7 +1149,7 @@ export async function processArticle(
           metadataId,
           createdAt: metadataCreatedAt,
           revision: startedRevision,
-          promptInput: currentPromptInput,
+          promptInput: livePromptInput,
           rankingInput: nextRankingInput,
           modelScope: startedModelScope,
           verifiedArticleUpdatedAt: current.updated_at,
@@ -1107,11 +1210,14 @@ export async function processArticle(
         // queue is full. The worker will submit it when capacity returns.
         markArticleForRankingRefresh(articleId);
       }
-      return true;
+      return 'committed';
     })
     .immediate();
 
-  if (!committed) return;
+  if (commitOutcome === 'prompt_changed') {
+    throw new Error(`AI analysis failed for ${articleId}: ${mismatchMessage}`);
+  }
+  if (commitOutcome !== 'committed') return;
   if (cached || model || usage) {
     return {
       ...(cached ? { cached: true } : {}),

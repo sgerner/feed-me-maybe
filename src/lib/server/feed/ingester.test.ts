@@ -7067,4 +7067,219 @@ describe('feed ingester identity and duplicate handling', () => {
       });
     }
   });
+
+  it('refreshes tracked prompt snapshot when Top comments churn updates a read unsaved Reddit post so saving triggers zero duplicate LLM calls without extra SQLite queries on untracked rows', async () => {
+    const runtime = await import('#lib/server/ai/runtime.ts');
+    const { processArticle } = await import('#lib/server/ai/processor.ts');
+    const { resetInMemoryPromptSnapshots } =
+      await import('#lib/server/ai/prompt-snapshots.ts');
+    const { enqueueAiForEligibleArticles } =
+      await import('#lib/server/feed/job-queue.ts');
+    const { commitFetchedFeedResult } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    resetInMemoryPromptSnapshots();
+    const aiCfgSpy = vi
+      .spyOn(runtime, 'isAiProcessingConfigured')
+      .mockReturnValue(true);
+    const scopeSpy = vi
+      .spyOn(runtime, 'getConfiguredAiModelScope')
+      .mockReturnValue({
+        providerId: 'openai',
+        modelId: 'gpt-4o-mini',
+        customBaseUrl: '',
+      });
+    let llmCalls = 0;
+    const clientSpy = vi
+      .spyOn(runtime, 'getConfiguredAiClient')
+      .mockImplementation(
+        async () =>
+          ({
+            analyzeArticleWithMeta: async () => {
+              llmCalls += 1;
+              return {
+                analysis: {
+                  summary: `Reddit thread analysis #${llmCalls}`,
+                  topics: ['rust'],
+                  entities: ['SQLite'],
+                  contentType: 'discussion',
+                  relevanceScore: 0.88,
+                  noveltyScore: 0.72,
+                  qualityScore: 0.84,
+                  signals: ['technical_depth'],
+                },
+                providerId: 'openai',
+                modelId: 'gpt-4o-mini',
+              };
+            },
+          }) as never,
+      );
+
+    try {
+      db.prepare(
+        'INSERT INTO feeds (id, url, source_type, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+      ).run(
+        'feed-reddit-read-churn',
+        'https://www.reddit.com/r/rust/.json',
+        'reddit',
+        now,
+        now,
+      );
+
+      const fullPostBody =
+        '<p>Detailed benchmark writeup comparing bounded HTML prefix scanning against full document stripping on 31 KB feeds.</p>';
+
+      // 1. Ingest initial Reddit thread (plus a second untracked thread)
+      commitFetchedFeedResult({
+        feedId: 'feed-reddit-read-churn',
+        now,
+        fetchResult: {
+          success: true,
+          items: [
+            {
+              guid: 't3_tracked_reddit',
+              url: 'https://www.reddit.com/r/rust/comments/tracked1/bounded_html/',
+              title: 'Bounded HTML prefix scanning benchmark',
+              author: '/u/perf_author',
+              categories: ['r/rust'],
+              summary:
+                'Detailed benchmark writeup comparing bounded HTML prefix scanning. Top comments: /u/c1: Great numbers!',
+              content: fullPostBody,
+              bodyOrigin: 'full',
+            },
+            {
+              guid: 't3_untracked_reddit',
+              url: 'https://www.reddit.com/r/rust/comments/untracked1/other_post/',
+              title: 'Untracked read post',
+              author: '/u/other_author',
+              categories: ['r/rust'],
+              summary: 'Other post body. Top comments: /u/c1: First!',
+              content: '<p>Other post full self-text body for churn check.</p>',
+              bodyOrigin: 'full',
+            },
+          ],
+        },
+      });
+
+      const trackedId = db
+        .prepare("SELECT id FROM articles WHERE guid = 't3_tracked_reddit'")
+        .pluck()
+        .get() as string;
+      const untrackedId = db
+        .prepare("SELECT id FROM articles WHERE guid = 't3_untracked_reddit'")
+        .pluck()
+        .get() as string;
+
+      db.prepare("DELETE FROM jobs WHERE type = 'ai_process'").run();
+
+      // Analyze only trackedId (1 LLM call); leave untrackedId unanalyzed & untracked
+      await processArticle(trackedId);
+      expect(llmCalls).toBe(1);
+
+      // Mark both articles read = 1, saved = 0
+      db.prepare(
+        'UPDATE articles SET read = 1, saved = 0, updated_at = ? WHERE id IN (?, ?)',
+      ).run(now + 500, trackedId, untrackedId);
+      db.prepare("DELETE FROM jobs WHERE type = 'ai_process'").run();
+
+      // 2. Verify untracked read Reddit comment churn issues zero app_settings snapshot writes
+      let snapshotSettingQueries = 0;
+      const origPrepare = db.prepare.bind(db);
+      const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+        sql: string,
+      ) => {
+        if (sql.includes('ai_prompt_snapshot')) {
+          snapshotSettingQueries += 1;
+        }
+        return origPrepare(sql);
+      }) as typeof db.prepare);
+
+      try {
+        commitFetchedFeedResult({
+          feedId: 'feed-reddit-read-churn',
+          now: now + 1_000,
+          fetchResult: {
+            success: true,
+            items: [
+              {
+                guid: 't3_untracked_reddit',
+                url: 'https://www.reddit.com/r/rust/comments/untracked1/other_post/',
+                title: 'Untracked read post',
+                author: '/u/other_author',
+                categories: ['r/rust'],
+                summary:
+                  'Other post body. Top comments: /u/c1: First! | /u/c2: Second!',
+                content:
+                  '<p>Other post full self-text body for churn check.</p>',
+                bodyOrigin: 'full',
+              },
+            ],
+          },
+        });
+        expect(snapshotSettingQueries).toBe(0);
+      } finally {
+        prepareSpy.mockRestore();
+      }
+
+      // 3. Re-ingest tracked read unsaved Reddit post with updated Top comments:
+      commitFetchedFeedResult({
+        feedId: 'feed-reddit-read-churn',
+        now: now + 2_000,
+        fetchResult: {
+          success: true,
+          items: [
+            {
+              guid: 't3_tracked_reddit',
+              url: 'https://www.reddit.com/r/rust/comments/tracked1/bounded_html/',
+              title: 'Bounded HTML prefix scanning benchmark',
+              author: '/u/perf_author',
+              categories: ['r/rust'],
+              summary:
+                'Detailed benchmark writeup comparing bounded HTML prefix scanning. Top comments: /u/c99: Brand new top comment with 450 upvotes!',
+              content: fullPostBody,
+              bodyOrigin: 'full',
+            },
+          ],
+        },
+      });
+
+      // 4. Save the read Reddit post -> ready metadata stays fresh, zero ai_process jobs queued, zero duplicate LLM calls
+      db.prepare(
+        'UPDATE articles SET saved = 1, updated_at = ? WHERE id = ?',
+      ).run(now + 3_000, trackedId);
+      expect(
+        enqueueAiForEligibleArticles([trackedId], { now: now + 3_000 }),
+      ).toBe(0);
+
+      const metaAfterSave = db
+        .prepare(
+          'SELECT analysis_status, summary, processed_at FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get(trackedId) as {
+        analysis_status: string;
+        summary: string;
+        processed_at: number | null;
+      };
+      expect(metaAfterSave.analysis_status).toBe('ready');
+      expect(metaAfterSave.summary).toBe('Reddit thread analysis #1');
+      expect(metaAfterSave.processed_at).not.toBeNull();
+      expect(
+        db
+          .prepare(
+            "SELECT COUNT(*) FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = ?",
+          )
+          .pluck()
+          .get(trackedId),
+      ).toBe(0);
+
+      await processArticle(trackedId);
+      expect(llmCalls).toBe(1);
+    } finally {
+      aiCfgSpy.mockRestore();
+      scopeSpy.mockRestore();
+      clientSpy.mockRestore();
+    }
+  });
 });
