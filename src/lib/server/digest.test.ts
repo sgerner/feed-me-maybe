@@ -5096,4 +5096,778 @@ describe('weekly digest', () => {
       'snap-visible-tail',
     ]);
   });
+
+  it('preserves authoritative AI briefings across normal and forced fallback failures while throttling retries via fallbackRetry and clearing on new AI or empty windows', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const cryptoModule = await import('#lib/server/ai/crypto.ts');
+    const { advanceAiConfigRevision } =
+      await import('#lib/server/ai/config-revision.ts');
+    const { ProviderHttpError } =
+      await import('#lib/server/ai/provider-error.ts');
+    const runtimeModule = await import('#lib/server/ai/runtime.ts');
+    const {
+      getCachedOfflineDigests,
+      getInitialDigestPageData,
+      getWeeklyDigestArticles,
+    } = await import('./digest');
+
+    const db = getDb();
+    const now = Date.UTC(2026, 11, 6, 12, 0, 0);
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-slot-ai',
+      'https://example.com/slot-ai.xml',
+      'Slot AI Feed',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles
+         (id, feed_id, url, title, summary, read, published_at, fetched_at, heuristic_score, combined_score, created_at, updated_at)
+       VALUES
+         ('slot-art-1', 'feed-slot-ai', 'https://example.com/slot-1', 'Distributed Consensus Verification', 'Formal proofs for quorum replication.', 0, ?, ?, 94, 94, ?, ?),
+         ('slot-art-2', 'feed-slot-ai', 'https://example.com/slot-2', 'Memory-Safe Kernel Drivers', 'Zero-copy DMA buffer lifetimes.', 0, ?, ?, 88, 88, ?, ?)`,
+    ).run(
+      now - 2_000,
+      now - 2_000,
+      now,
+      now,
+      now - 4_000,
+      now - 4_000,
+      now,
+      now,
+    );
+
+    const creds = cryptoModule.encrypt(
+      JSON.stringify({ OPENAI_API_KEY: 'sk-slot-test' }),
+    );
+    db.prepare(
+      `INSERT INTO provider_configs
+         (id, provider_id, model_id, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at)
+       VALUES ('slot-ai-cfg', 'openai', 'gpt-4o-mini', ?, ?, 1, ?, ?)`,
+    ).run(creds.encrypted, creds.nonce, now, now);
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'true', ?)",
+    ).run(now);
+
+    const buildAiJson = (headline: string, ids: string[]) =>
+      JSON.stringify({
+        headline,
+        summary: `Synthesis for ${headline}.`,
+        takeaways: ['Quorum proofs shipped across production clusters.'],
+        themes: [
+          {
+            name: 'Systems Reliability',
+            summary: 'Verification and kernel safety.',
+            articleIds: ids,
+          },
+        ],
+        topSignal: [{ articleId: ids[0], reason: 'Primary technical signal.' }],
+        worthYourTime: ids[1]
+          ? [{ articleId: ids[1], reason: 'Deep kernel analysis.' }]
+          : [],
+        whatChanged: [],
+        uncertainty: [],
+      });
+
+    let completeCalls = 0;
+    let nextAiBehavior: 'ai-1' | 'http-503' | 'malformed' | 'ai-2' = 'ai-1';
+    const aiSpy = vi
+      .spyOn(runtimeModule, 'getConfiguredAiClient')
+      .mockImplementation(
+        async () =>
+          ({
+            providerId: 'openai',
+            modelId: 'gpt-4o-mini',
+            completeChat: vi.fn(async () => {
+              completeCalls += 1;
+              if (nextAiBehavior === 'http-503') {
+                throw new ProviderHttpError(
+                  'AI provider returned HTTP 503: Service Unavailable',
+                  503,
+                );
+              }
+              if (nextAiBehavior === 'malformed') {
+                return 'not valid json {{{';
+              }
+              if (nextAiBehavior === 'ai-2') {
+                return buildAiJson('Recovered AI Synthesis Headline', [
+                  'slot-art-1',
+                  'slot-art-2',
+                  'slot-art-3',
+                ]);
+              }
+              return buildAiJson('Original Preserved AI Headline', [
+                'slot-art-1',
+                'slot-art-2',
+              ]);
+            }),
+          }) as unknown as Awaited<
+            ReturnType<typeof runtimeModule.getConfiguredAiClient>
+          >,
+      );
+
+    try {
+      // 1. Seed initial authoritative 'ai' briefing
+      const initialAi = await getWeeklyDigestArticles({ now, windowDays: 7 });
+      expect(initialAi.synthesisStatus).toBe('ai');
+      expect(initialAi.aiGenerated).toBe(true);
+      expect(initialAi.headline).toBe('Original Preserved AI Headline');
+      expect(completeCalls).toBe(1);
+
+      // 2. Scenario 2: Forced refresh fails with HTTP 503 -> preserves 'ai' top-level slot AND records fallbackRetry
+      nextAiBehavior = 'http-503';
+      const failedForce = await getWeeklyDigestArticles({
+        now: now + 5_000,
+        windowDays: 7,
+        forceRefresh: true,
+      });
+      expect(failedForce.synthesisStatus).toBe('fallback');
+      expect(failedForce.aiGenerated).toBe(false);
+      expect(completeCalls).toBe(2);
+
+      const readRawCache = () => {
+        const row = db
+          .prepare(
+            "SELECT value FROM app_settings WHERE key = 'weekly_digest_cache'",
+          )
+          .get() as { value: string };
+        return JSON.parse(row.value) as Record<string, unknown>;
+      };
+
+      const afterFailedForceCache = readRawCache();
+      expect(afterFailedForceCache.source).toBe('ai');
+      expect(afterFailedForceCache.signature).toBe(initialAi.signature);
+      expect(
+        (afterFailedForceCache.raw as { headline?: string }).headline,
+      ).toBe('Original Preserved AI Headline');
+      expect(afterFailedForceCache.fallbackRetry).toMatchObject({
+        signature: initialAi.signature,
+        generatedAt: now + 5_000,
+        articleIds: ['slot-art-1', 'slot-art-2'],
+      });
+      expect(
+        typeof (
+          afterFailedForceCache.fallbackRetry as { aiConfigRevision?: unknown }
+        ).aiConfigRevision,
+      ).toBe('string');
+
+      // When signature still matches preserved 'ai', normal load serves the preserved 'ai' briefing directly (0 LLM calls)
+      const normalSameSig = await getWeeklyDigestArticles({
+        now: now + 10_000,
+        windowDays: 7,
+      });
+      expect(normalSameSig.cacheHit).toBe(true);
+      expect(normalSameSig.synthesisStatus).toBe('ai');
+      expect(normalSameSig.headline).toBe('Original Preserved AI Headline');
+      expect(completeCalls).toBe(2);
+
+      // 3. Scenario 1: Triage read toggle + new story changes signature during upstream HTTP 503
+      db.prepare('UPDATE articles SET read = 1 WHERE id = ?').run('slot-art-1');
+      db.prepare(
+        `INSERT INTO articles
+           (id, feed_id, url, title, summary, read, published_at, fetched_at, heuristic_score, combined_score, created_at, updated_at)
+         VALUES ('slot-art-3', 'feed-slot-ai', 'https://example.com/slot-3', 'Deterministic Scheduler Trace', 'Low-jitter wakeup queues.', 0, ?, ?, 85, 85, ?, ?)`,
+      ).run(now + 12_000, now + 12_000, now + 12_000, now + 12_000);
+
+      const normalShiftedOutage = await getWeeklyDigestArticles({
+        now: now + 15_000,
+        windowDays: 7,
+      });
+      expect(normalShiftedOutage.cacheHit).toBe(false);
+      expect(normalShiftedOutage.synthesisStatus).toBe('fallback');
+      expect(normalShiftedOutage.signature).not.toBe(initialAi.signature);
+      expect(completeCalls).toBe(3);
+
+      // Preserved 'ai' slot in weekly_digest_cache is untouched!
+      const afterShiftedOutageCache = readRawCache();
+      expect(afterShiftedOutageCache.source).toBe('ai');
+      expect(afterShiftedOutageCache.signature).toBe(initialAi.signature);
+      expect(
+        (afterShiftedOutageCache.raw as { headline?: string }).headline,
+      ).toBe('Original Preserved AI Headline');
+      expect(afterShiftedOutageCache.fallbackRetry).toMatchObject({
+        signature: normalShiftedOutage.signature,
+        generatedAt: now + 15_000,
+        articleIds: ['slot-art-1', 'slot-art-2', 'slot-art-3'],
+      });
+
+      // Repeat normal loads within FALLBACK_CACHE_RETRY_MS (300,000 ms) serve fallbackRetry with cacheHit: true and 0 LLM calls
+      const throttledNormal = await getWeeklyDigestArticles({
+        now: now + 15_000 + 120_000,
+        windowDays: 7,
+      });
+      expect(throttledNormal.cacheHit).toBe(true);
+      expect(throttledNormal.synthesisStatus).toBe('fallback');
+      expect(completeCalls).toBe(3);
+
+      // Forced refresh with malformed JSON on the shifted signature updates fallbackRetry.generatedAt while STILL keeping preserved 'ai'
+      nextAiBehavior = 'malformed';
+      const forcedShiftedFailure = await getWeeklyDigestArticles({
+        now: now + 200_000,
+        windowDays: 7,
+        forceRefresh: true,
+      });
+      expect(forcedShiftedFailure.synthesisStatus).toBe('fallback');
+      expect(completeCalls).toBe(4);
+      expect(readRawCache().source).toBe('ai');
+      expect(
+        (readRawCache().fallbackRetry as { generatedAt?: number }).generatedAt,
+      ).toBe(now + 200_000);
+
+      // Subsequent normal load 250s after forced failure (within 300s of forced failure, past 300s of earlier normal failure) still makes 0 LLM calls
+      const throttledAfterForced = await getWeeklyDigestArticles({
+        now: now + 450_000,
+        windowDays: 7,
+      });
+      expect(throttledAfterForced.cacheHit).toBe(true);
+      expect(throttledAfterForced.synthesisStatus).toBe('fallback');
+      expect(completeCalls).toBe(4);
+
+      // Offline bundle and snapshot lookup STILL hydrate the preserved 'ai' briefing (never fallbackRetry)
+      const offlineDuringOutage = getCachedOfflineDigests(8, {
+        now: now + 450_000,
+      });
+      const offline7d = offlineDuringOutage.find((d) => d.id === 'briefing-7');
+      expect(offline7d).toBeDefined();
+      expect(
+        (offline7d?.payload as { headline?: string; synthesisStatus?: string })
+          .headline,
+      ).toBe('Original Preserved AI Headline');
+      expect(
+        (offline7d?.payload as { synthesisStatus?: string }).synthesisStatus,
+      ).toBe('ai');
+
+      // Remove history temporarily to prove findSnapshotBySignature reads preserved 'ai' directly from weekly_digest_cache
+      const savedHistoryRow = db
+        .prepare(
+          "SELECT value FROM app_settings WHERE key = 'calm_daily_briefing_history'",
+        )
+        .get() as { value: string } | undefined;
+      db.prepare(
+        "DELETE FROM app_settings WHERE key = 'calm_daily_briefing_history'",
+      ).run();
+      const hydratedFromCacheSlot = getInitialDigestPageData({
+        windowDays: 7,
+        forceRefresh: false,
+        signature: initialAi.signature,
+      });
+      expect(hydratedFromCacheSlot).toMatchObject({
+        headline: 'Original Preserved AI Headline',
+        synthesisStatus: 'ai',
+        isHistorical: true,
+      });
+      const missingRetrySnapshot = getInitialDigestPageData({
+        windowDays: 7,
+        forceRefresh: false,
+        signature: normalShiftedOutage.signature,
+      });
+      expect(missingRetrySnapshot).toMatchObject({
+        snapshotUnavailable: true,
+      });
+      if (savedHistoryRow) {
+        db.prepare(
+          "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('calm_daily_briefing_history', ?, ?)",
+        ).run(savedHistoryRow.value, now);
+      }
+
+      // Advancing ai_config_revision invalidates fallbackRetry immediately so recovered AI synthesis succeeds and replaces the 'ai' slot
+      advanceAiConfigRevision(now + 460_000, db);
+      nextAiBehavior = 'ai-2';
+      const recoveredAi = await getWeeklyDigestArticles({
+        now: now + 460_000,
+        windowDays: 7,
+      });
+      expect(recoveredAi.cacheHit).toBe(false);
+      expect(recoveredAi.synthesisStatus).toBe('ai');
+      expect(recoveredAi.headline).toBe('Recovered AI Synthesis Headline');
+      expect(completeCalls).toBe(5);
+
+      const recoveredCache = readRawCache();
+      expect(recoveredCache.source).toBe('ai');
+      expect((recoveredCache.raw as { headline?: string }).headline).toBe(
+        'Recovered AI Synthesis Headline',
+      );
+      expect(recoveredCache.fallbackRetry).toBeUndefined();
+
+      // When all articles in the window are cleared ('empty'), the authoritative slot transitions cleanly to 'empty'
+      db.prepare('UPDATE articles SET cleared_at = ?').run(now + 470_000);
+      const emptyWindow = await getWeeklyDigestArticles({
+        now: now + 470_000,
+        windowDays: 7,
+      });
+      expect(emptyWindow.synthesisStatus).toBe('empty');
+      expect(readRawCache().source).toBe('empty');
+    } finally {
+      aiSpy.mockRestore();
+    }
+  });
+
+  it('serves paused heuristicCache with cacheHit: true and zero .immediate() transactions while keeping preserved AI first for offline/snapshots and accepting legacy flat rows', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const cryptoModule = await import('#lib/server/ai/crypto.ts');
+    const runtimeModule = await import('#lib/server/ai/runtime.ts');
+    const {
+      getCachedOfflineDigests,
+      getInitialDigestPageData,
+      getWeeklyDigestArticles,
+    } = await import('./digest');
+
+    const db = getDb();
+    const now = Date.UTC(2026, 11, 6, 16, 0, 0);
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, category, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-paused-mode',
+      'https://example.com/paused.xml',
+      'Paused Mode Feed',
+      'Engineering',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles
+         (id, feed_id, url, title, summary, read, published_at, fetched_at, heuristic_score, combined_score, created_at, updated_at)
+       VALUES
+         ('pm-1', 'feed-paused-mode', 'https://example.com/pm-1', 'Compiler Register Allocation Deep Dive', 'SSA interference graph coloring.', 0, ?, ?, 93, 93, ?, ?),
+         ('pm-2', 'feed-paused-mode', 'https://example.com/pm-2', 'Structured Concurrency Cancellation Scopes', 'Deterministic task nurseries.', 0, ?, ?, 87, 87, ?, ?)`,
+    ).run(
+      now - 5_000,
+      now - 5_000,
+      now,
+      now,
+      now - 10_000,
+      now - 10_000,
+      now,
+      now,
+    );
+
+    const creds = cryptoModule.encrypt(
+      JSON.stringify({ OPENAI_API_KEY: 'sk-paused-mode' }),
+    );
+    db.prepare(
+      `INSERT INTO provider_configs
+         (id, provider_id, model_id, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at)
+       VALUES ('paused-cfg', 'openai', 'gpt-4o-mini', ?, ?, 1, ?, ?)`,
+    ).run(creds.encrypted, creds.nonce, now, now);
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'true', ?)",
+    ).run(now);
+
+    const aiSpy = vi
+      .spyOn(runtimeModule, 'getConfiguredAiClient')
+      .mockImplementation(
+        async () =>
+          ({
+            providerId: 'openai',
+            modelId: 'gpt-4o-mini',
+            completeChat: vi.fn(async () =>
+              JSON.stringify({
+                headline: 'Preserved AI Briefing Before Pause',
+                summary: 'AI summary preserved across pause.',
+                takeaways: ['Compiler coloring improved spill counts.'],
+                themes: [
+                  {
+                    name: 'Compilers',
+                    summary: 'Register allocation and concurrency.',
+                    articleIds: ['pm-1', 'pm-2'],
+                  },
+                ],
+                topSignal: [{ articleId: 'pm-1', reason: 'Lead AI pick.' }],
+                worthYourTime: [
+                  { articleId: 'pm-2', reason: 'Worth reading.' },
+                ],
+                whatChanged: [],
+                uncertainty: [],
+              }),
+            ),
+          }) as unknown as Awaited<
+            ReturnType<typeof runtimeModule.getConfiguredAiClient>
+          >,
+      );
+
+    let immediateCalls = 0;
+    const origTransaction = db.transaction.bind(db);
+    const txSpy = vi.spyOn(db, 'transaction').mockImplementation(((
+      fn: (...args: unknown[]) => unknown,
+    ) => {
+      const wrapped = origTransaction(fn);
+      return Object.assign((...args: unknown[]) => wrapped(...args), {
+        deferred: (...args: unknown[]) => wrapped.deferred(...args),
+        immediate: (...args: unknown[]) => {
+          immediateCalls += 1;
+          return wrapped.immediate(...args);
+        },
+        exclusive: (...args: unknown[]) => wrapped.exclusive(...args),
+      });
+    }) as typeof db.transaction);
+
+    try {
+      // 1. Generate authoritative AI briefing for 7d window
+      const aiBriefing = await getWeeklyDigestArticles({ now, windowDays: 7 });
+      expect(aiBriefing.synthesisStatus).toBe('ai');
+      expect(aiBriefing.headline).toBe('Preserved AI Briefing Before Pause');
+
+      // 2. Pause AI: first 7d load computes heuristicCache (1 immediate transaction), preserving 'ai' slot
+      db.prepare(
+        "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'false', ?)",
+      ).run(now + 1_000);
+      immediateCalls = 0;
+
+      const firstPaused = await getWeeklyDigestArticles({
+        now: now + 2_000,
+        windowDays: 7,
+      });
+      expect(firstPaused.cacheHit).toBe(false);
+      expect(firstPaused.synthesisStatus).toBe('heuristic');
+      expect(firstPaused.aiGenerated).toBe(false);
+      expect(immediateCalls).toBe(1);
+
+      const raw7d = JSON.parse(
+        (
+          db
+            .prepare(
+              "SELECT value FROM app_settings WHERE key = 'weekly_digest_cache'",
+            )
+            .get() as { value: string }
+        ).value,
+      ) as Record<string, unknown>;
+      expect(raw7d.source).toBe('ai');
+      expect((raw7d.raw as { headline?: string }).headline).toBe(
+        'Preserved AI Briefing Before Pause',
+      );
+      expect(raw7d.heuristicCache).toMatchObject({
+        signature: firstPaused.signature,
+        generatedAt: now + 2_000,
+        articleIds: ['pm-1', 'pm-2'],
+      });
+
+      // 3. 10 repeat paused loads serve heuristicCache with cacheHit: true and ZERO .immediate() transactions!
+      immediateCalls = 0;
+      for (let i = 1; i <= 10; i += 1) {
+        const repeatPaused = await getWeeklyDigestArticles({
+          now: now + 2_000 + i * 1_000,
+          windowDays: 7,
+        });
+        expect(repeatPaused.cacheHit).toBe(true);
+        expect(repeatPaused.synthesisStatus).toBe('heuristic');
+        expect(repeatPaused.generatedAt).toBe(now + 2_000);
+      }
+      expect(immediateCalls).toBe(0);
+
+      // 4. Also generate a paused-only 3d briefing (no 'ai' slot exists on weekly_digest_cache:3)
+      const paused3d = await getWeeklyDigestArticles({
+        now: now + 20_000,
+        windowDays: 3,
+      });
+      expect(paused3d.cacheHit).toBe(false);
+      expect(paused3d.synthesisStatus).toBe('heuristic');
+
+      immediateCalls = 0;
+      const paused3dHit = await getWeeklyDigestArticles({
+        now: now + 21_000,
+        windowDays: 3,
+      });
+      expect(paused3dHit.cacheHit).toBe(true);
+      expect(paused3dHit.synthesisStatus).toBe('heuristic');
+      expect(immediateCalls).toBe(0);
+
+      // 5. Offline bundle & snapshot lookup read preserved 'ai' first for 7d, and fall back to heuristicCache for 3d (where no 'ai' exists)
+      db.prepare(
+        "DELETE FROM app_settings WHERE key = 'calm_daily_briefing_history'",
+      ).run();
+      const offlineBundle = getCachedOfflineDigests(8, { now: now + 22_000 });
+      const offline7d = offlineBundle.find((d) => d.id === 'briefing-7');
+      const offline3d = offlineBundle.find((d) => d.id === 'briefing-3');
+      expect(
+        (offline7d?.payload as { headline?: string; aiGenerated?: boolean })
+          .headline,
+      ).toBe('Preserved AI Briefing Before Pause');
+      expect(
+        (offline7d?.payload as { aiGenerated?: boolean }).aiGenerated,
+      ).toBe(true);
+      expect(offline3d).toBeDefined();
+      expect(
+        (offline3d?.payload as { synthesisStatus?: string }).synthesisStatus,
+      ).toBe('heuristic');
+
+      expect(
+        getInitialDigestPageData({
+          windowDays: 7,
+          forceRefresh: false,
+          signature: aiBriefing.signature,
+        }),
+      ).toMatchObject({
+        headline: 'Preserved AI Briefing Before Pause',
+        aiGenerated: true,
+      });
+      expect(
+        getInitialDigestPageData({
+          windowDays: 3,
+          forceRefresh: false,
+          signature: paused3d.signature,
+        }),
+      ).toMatchObject({
+        synthesisStatus: 'heuristic',
+        isHistorical: true,
+      });
+
+      // 6. Resume AI: immediately restores preserved 'ai' briefing with cacheHit: true and zero new LLM or transaction calls
+      db.prepare(
+        "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'true', ?)",
+      ).run(now + 25_000);
+      aiSpy.mockClear();
+      immediateCalls = 0;
+
+      const resumedAi = await getWeeklyDigestArticles({
+        now: now + 26_000,
+        windowDays: 7,
+      });
+      expect(resumedAi.cacheHit).toBe(true);
+      expect(resumedAi.aiGenerated).toBe(true);
+      expect(resumedAi.synthesisStatus).toBe('ai');
+      expect(resumedAi.headline).toBe('Preserved AI Briefing Before Pause');
+      expect(aiSpy).not.toHaveBeenCalled();
+      expect(immediateCalls).toBe(0);
+
+      // 7. Legacy flat DigestCachePayload upgrade check: flat row without source or nested slots still serves cached AI briefing without invalidation
+      const legacyFlatRow = {
+        signature: aiBriefing.signature,
+        generatedAt: now,
+        windowDays: 7,
+        raw: {
+          headline: 'Legacy Flat Upgraded AI Briefing',
+          summary: 'Upgraded without invalidation.',
+          takeaways: ['Legacy takeaway.'],
+          themes: [],
+          topSignal: [{ articleId: 'pm-1', reason: 'Legacy AI reason.' }],
+          worthYourTime: [],
+          whatChanged: [],
+          uncertainty: [],
+        },
+      };
+      db.prepare(
+        "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('weekly_digest_cache', ?, ?)",
+      ).run(JSON.stringify(legacyFlatRow), now + 27_000);
+
+      const fromLegacyFlat = await getWeeklyDigestArticles({
+        now: now + 28_000,
+        windowDays: 7,
+      });
+      expect(fromLegacyFlat.cacheHit).toBe(true);
+      expect(fromLegacyFlat.aiGenerated).toBe(true);
+      expect(fromLegacyFlat.synthesisStatus).toBe('ai');
+      expect(fromLegacyFlat.headline).toBe('Legacy Flat Upgraded AI Briefing');
+      expect(aiSpy).not.toHaveBeenCalled();
+    } finally {
+      txSpy.mockRestore();
+      aiSpy.mockRestore();
+    }
+  });
+
+  it('leaves weekly_digest_cache, scoped caches, and calm_daily_briefing_history unchanged when /digest loads during an APP_SECRET mismatch and resumes cached briefings after restore', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const { getWeeklyDigestArticles } = await import('./digest');
+    const db = getDb();
+    const now = Date.UTC(2026, 11, 5, 12, 0, 0);
+    const dayMs = 24 * 60 * 60 * 1000;
+    const previousSecret = process.env.APP_SECRET;
+    const secretA = 'p'.repeat(32);
+    const secretB = 'q'.repeat(32);
+
+    db.prepare(
+      "INSERT INTO feeds (id, url, title, category, enabled, created_at, updated_at) VALUES ('feed-briefing-guard', 'https://briefing-guard.example/rss', 'Briefing Guard Feed', 'Systems', 1, ?, ?)",
+    ).run(now, now);
+    db.prepare(
+      `INSERT INTO articles
+         (id, feed_id, url, title, summary, content, published_at, fetched_at, heuristic_score, combined_score, created_at, updated_at)
+       VALUES
+         ('bg-1', 'feed-briefing-guard', 'https://briefing-guard.example/1', 'Restored Briefing Anchor Story', 'Anchor summary for weekly and 3-day windows.', '<p>Anchor summary for weekly and 3-day windows.</p>', ?, ?, 92, 92, ?, ?)`,
+    ).run(now - 60_000, now - 60_000, now, now);
+
+    const makeBriefingJson = (headline: string) =>
+      JSON.stringify({
+        headline,
+        summary: `${headline} calm synthesis.`,
+        takeaways: ['Key restore verification takeaway.'],
+        themes: [
+          {
+            name: 'Systems Reliability',
+            summary: 'Backup verification coverage.',
+            articleIds: ['bg-1'],
+          },
+        ],
+        topSignal: [
+          {
+            articleId: 'bg-1',
+            reason: 'Primary restore story.',
+            status: 'new',
+          },
+        ],
+        worthYourTime: [],
+        whatChanged: [],
+        uncertainty: [],
+      });
+
+    const queuedHeadlines = [
+      'Preserved 7-Day AI Briefing',
+      'Preserved 3-Day AI Briefing',
+    ];
+    const fetchMock = vi.fn(async () => {
+      const nextHeadline =
+        queuedHeadlines.shift() ?? 'Unexpected Extra AI Call';
+      return Response.json({
+        model: 'llama3.2:latest',
+        choices: [
+          {
+            finish_reason: 'stop',
+            message: { content: makeBriefingJson(nextHeadline) },
+          },
+        ],
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      process.env.APP_SECRET = secretA;
+      const creds = encrypt(
+        JSON.stringify({ apiKey: 'digest-provider-token' }),
+      );
+      db.prepare(
+        `INSERT INTO provider_configs
+           (id, provider_id, model_id, api_key_encrypted, api_key_nonce, custom_base_url, enabled, created_at, updated_at)
+         VALUES ('cfg-digest-guard', 'custom', 'llama3.2:latest', ?, ?, 'http://127.0.0.1:11434/v1', 1, ?, ?)`,
+      ).run(creds.encrypted, creds.nonce, now, now);
+      db.prepare(
+        "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'true', ?)",
+      ).run(now);
+
+      const initial7d = await getWeeklyDigestArticles({ now, windowDays: 7 });
+      expect(initial7d.aiEnabled).toBe(true);
+      expect(initial7d.aiGenerated).toBe(true);
+      expect(initial7d.headline).toBe('Preserved 7-Day AI Briefing');
+
+      const initial3d = await getWeeklyDigestArticles({ now, windowDays: 3 });
+      expect(initial3d.aiGenerated).toBe(true);
+      expect(initial3d.headline).toBe('Preserved 3-Day AI Briefing');
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+
+      // Ensure an unreadable secret cannot overwrite either #396 mode slot.
+      const addModeSlots = (key: string, generatedAt: number) => {
+        const row = db
+          .prepare('SELECT value FROM app_settings WHERE key = ?')
+          .get(key) as { value: string };
+        const cache = JSON.parse(row.value) as {
+          signature: string;
+          raw: Record<string, unknown>;
+        } & Record<string, unknown>;
+        cache.fallbackRetry = {
+          signature: `${cache.signature}-retry`,
+          generatedAt,
+          raw: cache.raw,
+          articleIds: ['bg-1'],
+          revision: 0,
+          aiConfigRevision: 'config-revision',
+        };
+        cache.heuristicCache = {
+          signature: `${cache.signature}-heuristic`,
+          generatedAt,
+          raw: cache.raw,
+          articleIds: ['bg-1'],
+          clusters: [],
+          deduplicatedArticles: 1,
+          revision: 0,
+        };
+        db.prepare('UPDATE app_settings SET value = ? WHERE key = ?').run(
+          JSON.stringify(cache),
+          key,
+        );
+      };
+      addModeSlots('weekly_digest_cache', now + 1_000);
+      addModeSlots('weekly_digest_cache:3', now + 1_000);
+      fetchMock.mockClear();
+
+      const snapshotSettings = () =>
+        db
+          .prepare(
+            `SELECT key, value, updated_at
+             FROM app_settings
+             WHERE key = 'calm_daily_briefing_history'
+                OR key = 'weekly_digest_cache'
+                OR key LIKE 'weekly_digest_cache:%'
+             ORDER BY key ASC`,
+          )
+          .all();
+
+      const beforeMismatch = snapshotSettings();
+      expect(beforeMismatch).toHaveLength(3);
+
+      // Simulate operator opening /digest during post-restore verification while APP_SECRET mismatches
+      process.env.APP_SECRET = secretB;
+
+      // Same window, forceRefresh, shifted window with new article, scoped window, and empty category window
+      const mismatchSameWindow = await getWeeklyDigestArticles({
+        now,
+        windowDays: 7,
+      });
+      expect(mismatchSameWindow.aiEnabled).toBe(false);
+      expect(mismatchSameWindow.aiGenerated).toBe(false);
+      expect(mismatchSameWindow.synthesisStatus).toBe('heuristic');
+
+      const mismatchForceRefresh = await getWeeklyDigestArticles({
+        now: now + 30_000,
+        windowDays: 7,
+        forceRefresh: true,
+      });
+      expect(mismatchForceRefresh.aiGenerated).toBe(false);
+
+      const shiftedNow = now + 2 * dayMs;
+      db.prepare(
+        `INSERT INTO articles
+           (id, feed_id, url, title, summary, content, published_at, fetched_at, heuristic_score, combined_score, created_at, updated_at)
+         VALUES
+           ('bg-2', 'feed-briefing-guard', 'https://briefing-guard.example/2', 'Post-Shift Story During Mismatch', 'Arrived while APP_SECRET mismatched.', '<p>Arrived while APP_SECRET mismatched.</p>', ?, ?, 88, 88, ?, ?)`,
+      ).run(shiftedNow - 10_000, shiftedNow - 10_000, shiftedNow, shiftedNow);
+
+      const mismatchShiftedWindow = await getWeeklyDigestArticles({
+        now: shiftedNow,
+        windowDays: 7,
+      });
+      expect(mismatchShiftedWindow.aiEnabled).toBe(false);
+      expect(mismatchShiftedWindow.aiGenerated).toBe(false);
+
+      const mismatchScoped = await getWeeklyDigestArticles({
+        now: shiftedNow,
+        windowDays: 3,
+      });
+      expect(mismatchScoped.aiGenerated).toBe(false);
+
+      const mismatchEmpty = await getWeeklyDigestArticles({
+        now: shiftedNow,
+        windowDays: 7,
+        category: 'Unpopulated',
+      });
+      expect(mismatchEmpty.synthesisStatus).toBe('empty');
+
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(snapshotSettings()).toEqual(beforeMismatch);
+
+      // Remove post-shift article and restore secretA: original cached 7-day AI briefing is served intact without AI calls
+      db.prepare("DELETE FROM articles WHERE id = 'bg-2'").run();
+      process.env.APP_SECRET = secretA;
+      const restoredHit = await getWeeklyDigestArticles({ now, windowDays: 7 });
+      expect(restoredHit.cacheHit).toBe(true);
+      expect(restoredHit.aiEnabled).toBe(true);
+      expect(restoredHit.aiGenerated).toBe(true);
+      expect(restoredHit.headline).toBe('Preserved 7-Day AI Briefing');
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      if (previousSecret === undefined) delete process.env.APP_SECRET;
+      else process.env.APP_SECRET = previousSecret;
+    }
+  });
 });

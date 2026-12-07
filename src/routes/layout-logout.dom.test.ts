@@ -566,7 +566,7 @@ describe('+layout.svelte logout resilience in DOM', () => {
       expect(navMocks.refreshAll).toHaveBeenCalledTimes(1);
 
       // 5. dismissOfflineActions STILL calls refreshAll()
-      offlineMocks.getOfflineSyncStatus.mockResolvedValueOnce({
+      offlineMocks.getOfflineSyncStatus.mockResolvedValue({
         pendingCount: 1,
         state: 'blocked',
         needsSignIn: false,
@@ -587,12 +587,66 @@ describe('+layout.svelte logout resilience in DOM', () => {
       flushSync();
       await tick();
 
-      const dismissBtn = await vi.waitFor(() => {
-        const btn = Array.from(
+      await vi.waitFor(() => {
+        const btns = Array.from(
           domEnv.container.querySelectorAll<HTMLButtonElement>('button'),
-        ).find((el) => el.textContent?.trim() === 'Dismiss');
-        expect(btn).toBeDefined();
-        return btn!;
+        ).filter((el) => el.textContent?.trim() === 'Dismiss');
+        expect(btns.length).toBeGreaterThanOrEqual(2);
+      });
+      const retryButtons = Array.from(
+        domEnv.container.querySelectorAll<HTMLButtonElement>('button'),
+      ).filter((el) => el.textContent?.trim() === 'Retry');
+      expect(retryButtons.length).toBeGreaterThanOrEqual(2);
+
+      // While offline, both desktop and mobile Dismiss buttons are disabled to match Retry
+      Object.defineProperty(navigator, 'onLine', {
+        value: false,
+        configurable: true,
+      });
+      window.dispatchEvent(new Event('offline'));
+      await vi.waitFor(() => {
+        const currentDismiss = Array.from(
+          domEnv.container.querySelectorAll<HTMLButtonElement>('button'),
+        ).filter((el) => el.textContent?.trim() === 'Dismiss');
+        const currentRetry = Array.from(
+          domEnv.container.querySelectorAll<HTMLButtonElement>('button'),
+        ).filter((el) => el.textContent?.trim() === 'Retry');
+        expect(currentDismiss.length).toBeGreaterThanOrEqual(2);
+        expect(currentRetry.length).toBeGreaterThanOrEqual(2);
+        for (const btn of [...currentDismiss, ...currentRetry]) {
+          expect(btn.disabled).toBe(true);
+        }
+      });
+
+      // Reconnecting re-enables both desktop and mobile Dismiss and Retry buttons
+      Object.defineProperty(navigator, 'onLine', {
+        value: true,
+        configurable: true,
+      });
+      window.dispatchEvent(new Event('online'));
+      const reenabledDismissButtons = await vi.waitFor(() => {
+        const currentDismiss = Array.from(
+          domEnv.container.querySelectorAll<HTMLButtonElement>('button'),
+        ).filter((el) => el.textContent?.trim() === 'Dismiss');
+        const currentRetry = Array.from(
+          domEnv.container.querySelectorAll<HTMLButtonElement>('button'),
+        ).filter((el) => el.textContent?.trim() === 'Retry');
+        expect(currentDismiss.length).toBeGreaterThanOrEqual(2);
+        expect(currentRetry.length).toBeGreaterThanOrEqual(2);
+        for (const btn of [...currentDismiss, ...currentRetry]) {
+          expect(btn.disabled).toBe(false);
+        }
+        return currentDismiss;
+      });
+
+      const dismissBtn = reenabledDismissButtons[0]!;
+      offlineMocks.getOfflineSyncStatus.mockResolvedValue({
+        pendingCount: 0,
+        state: 'idle',
+        needsSignIn: false,
+        lastSyncedAt: null,
+        nextAttemptAt: null,
+        lastError: null,
       });
       navMocks.refreshAll.mockClear();
       offlineMocks.dismissBlockedOfflineMutations.mockResolvedValueOnce({

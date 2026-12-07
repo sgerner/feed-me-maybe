@@ -8,6 +8,7 @@ import {
   OpmlValidationError,
   parseMinifluxRemoveSelector,
   redactUrlCredentials,
+  sanitizeOpmlTitle,
 } from './opml';
 import { getDb } from './db';
 import { createTestDb, type TestDbHandle } from './db/test-db';
@@ -4802,6 +4803,263 @@ describe('parseOpml', () => {
     expect(afterLegacyRow.auth_username).toBe('newuser');
     expect(revealFeedSecret(afterLegacyRow.auth_password)).toBe(targetPw);
     expect(revealFeedSecret(afterLegacyRow.cookie_header)).toBe(targetCookie);
+
+    // Chained migration A -> B -> C: importing an intermediate historical native export for B (with fmmRedirectedFromUrl="A")
+    // must NOT rewrite C back to B, overwrite C's credentials (cross-origin or same-origin), wipe C's conditional headers, or clobber C's suspension state.
+    const hopAPw = ['hop', 'a', 'pw'].join('-');
+    const hopBPw = ['hop', 'b', 'pw'].join('-');
+    const hopBCookie = ['hop_b_sid', 'mid'].join('=');
+    const hopCPw = ['hop', 'c', 'pw'].join('-');
+    const hopCCookie = ['hop_c_sid', 'final'].join('=');
+
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, category, enabled, use_proxy, fetch_full_text, custom_title, open_mode, poll_interval_mins,
+        etag, last_modified_header, auth_username, auth_password, cookie_header,
+        poll_suspended_reason, redirected_from_url, source_metadata,
+        error_count, last_error, last_http_status, last_fetch_status,
+        created_at, updated_at
+      ) VALUES
+        ('chain-cross', 'https://hop-a.example/rss.xml', 'Chained Cross Feed', 'ChainTech', 1, 0, 0, 0, NULL, NULL,
+         '"etag-a"', 'Wed, 01 Jan 2026 00:00:00 GMT', 'user-a', ?, '',
+         NULL, NULL, '{}', 0, NULL, 200, 'success', ?, ?),
+        ('chain-same', 'https://same-chain.example/v1/rss.xml', 'Chained Same Feed', 'ChainTech', 1, 0, 0, 0, NULL, NULL,
+         '"etag-v1"', 'Wed, 01 Jan 2026 00:00:00 GMT', 'user-v1', ?, '',
+         NULL, NULL, '{}', 0, NULL, 200, 'success', ?, ?)`,
+    ).run(
+      protectFeedSecret(hopAPw),
+      now,
+      now,
+      protectFeedSecret(hopAPw),
+      now,
+      now,
+    );
+
+    // Step 1 (A -> B): migrate both feeds to intermediate hop B and capture an authentic native OPML export at stage B
+    db.prepare(
+      `UPDATE feeds
+       SET url = 'https://hop-b.example/rss.xml',
+           redirected_from_url = 'https://hop-a.example/rss.xml',
+           etag = '"etag-b"',
+           last_modified_header = 'Thu, 02 Jan 2026 00:00:00 GMT',
+           auth_username = 'user-b',
+           auth_password = ?,
+           cookie_header = ?
+       WHERE id = 'chain-cross'`,
+    ).run(protectFeedSecret(hopBPw), protectFeedSecret(hopBCookie));
+    db.prepare(
+      `UPDATE feeds
+       SET url = 'https://same-chain.example/v2/rss.xml',
+           redirected_from_url = 'https://same-chain.example/v1/rss.xml',
+           etag = '"etag-v2"',
+           last_modified_header = 'Thu, 02 Jan 2026 00:00:00 GMT',
+           auth_username = 'user-v2',
+           auth_password = ?,
+           cookie_header = ?
+       WHERE id = 'chain-same'`,
+    ).run(protectFeedSecret(hopBPw), protectFeedSecret(hopBCookie));
+
+    const stageBNativeExport = exportOpml({
+      feedIds: ['chain-cross', 'chain-same'],
+      status: 'all',
+    });
+    expect(stageBNativeExport).toContain(
+      'xmlUrl="https://hop-b.example/rss.xml"',
+    );
+    expect(stageBNativeExport).toContain(
+      'fmmRedirectedFromUrl="https://hop-a.example/rss.xml"',
+    );
+    expect(stageBNativeExport).toContain(
+      'xmlUrl="https://same-chain.example/v2/rss.xml"',
+    );
+    expect(stageBNativeExport).toContain(
+      'fmmRedirectedFromUrl="https://same-chain.example/v1/rss.xml"',
+    );
+
+    // Step 2 (B -> C): cross-origin hop B hits auth_redirect to C (recording pendingRedirectUrl = C while preserving redirected_from_url = A);
+    // importing an authorized native export for C (with fmmRedirectedFromUrl="A") has forward evidence via pendingRedirectUrl and advances B -> C!
+    db.prepare(
+      `UPDATE feeds
+       SET poll_suspended_reason = 'auth_redirect',
+           source_metadata = '{"pendingRedirectUrl":"https://hop-c.example/feed.xml"}',
+           error_count = 1,
+           last_error = 'Cross-origin redirect to https://hop-c.example/feed.xml',
+           last_http_status = 308,
+           last_fetch_status = 'error'
+       WHERE id = 'chain-cross'`,
+    ).run();
+    db.prepare(
+      `UPDATE feeds
+       SET url = 'https://same-chain.example/v3/rss.xml',
+           redirected_from_url = 'https://same-chain.example/v1/rss.xml',
+           etag = '"etag-v3"',
+           last_modified_header = 'Fri, 03 Jan 2026 00:00:00 GMT',
+           auth_username = 'user-v3',
+           auth_password = ?,
+           cookie_header = ?
+       WHERE id = 'chain-same'`,
+    ).run(protectFeedSecret(hopCPw), protectFeedSecret(hopCCookie));
+
+    db.prepare('DELETE FROM jobs').run();
+    const hopCEmbedded = ['user-c', hopCPw].join(':');
+    const adoptPendingHopCOpml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0" xmlns:frss="https://freshrss.org/opml">
+  <body>
+    <outline text="Chained Cross Feed" type="rss" xmlUrl="https://${hopCEmbedded}@hop-c.example/feed.xml" frss:CURLOPT_COOKIE="${hopCCookie}" fmmAuthUsername="user-c" fmmRedirectedFromUrl="https://hop-a.example/rss.xml" category="ChainTech" fmmEnabled="true" fmmUseProxy="false" fmmFetchFullText="false" fmmCustomTitle="false" />
+  </body>
+</opml>`;
+    const adoptHopCSummary = importOpml(adoptPendingHopCOpml);
+    expect(adoptHopCSummary.errors).toEqual([]);
+    expect(adoptHopCSummary.added).toBe(0);
+    expect(adoptHopCSummary.updated).toBe(1);
+
+    db.prepare(
+      `UPDATE feeds
+       SET etag = '"etag-c"',
+           last_modified_header = 'Fri, 03 Jan 2026 00:00:00 GMT'
+       WHERE id = 'chain-cross'`,
+    ).run();
+    db.prepare('DELETE FROM jobs').run();
+    const feedCountAtC = Number(
+      db.prepare('SELECT COUNT(*) FROM feeds').pluck().get(),
+    );
+
+    // Step 3: Re-import the intermediate historical native export from stage B ( plus credentialed & suspended stage-B variants ) after A -> B -> C
+    const stageBNativeResult = importOpml(stageBNativeExport);
+    expect(stageBNativeResult).toEqual({
+      imported: 0,
+      added: 0,
+      updated: 0,
+      unchanged: 2,
+      errors: [],
+      updatedFeeds: [],
+    });
+
+    const hopBEmbedded = ['user-b', hopBPw].join(':');
+    const intermediateHistoricalStageBOpml = `<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0" xmlns:frss="https://freshrss.org/opml">
+  <body>
+    <outline text="Chained Cross Feed" type="rss" xmlUrl="https://${hopBEmbedded}@hop-b.example/rss.xml" frss:CURLOPT_COOKIE="${hopBCookie}" fmmAuthUsername="user-b" fmmRedirectedFromUrl="https://hop-a.example/rss.xml" fmmSuspendedReason="auth_redirect" category="ChainTech" fmmEnabled="true" fmmUseProxy="false" fmmFetchFullText="false" fmmCustomTitle="false" />
+    <outline text="Chained Same Feed" type="rss" xmlUrl="https://${hopBEmbedded}@same-chain.example/v2/rss.xml" frss:CURLOPT_COOKIE="${hopBCookie}" fmmAuthUsername="user-v2" fmmRedirectedFromUrl="https://same-chain.example/v1/rss.xml" category="ChainTech" fmmEnabled="true" fmmUseProxy="false" fmmFetchFullText="false" fmmCustomTitle="false" />
+  </body>
+</opml>`;
+    const intermediateResult = importOpml(intermediateHistoricalStageBOpml);
+    expect(intermediateResult).toEqual({
+      imported: 0,
+      added: 0,
+      updated: 0,
+      unchanged: 2,
+      errors: [],
+      updatedFeeds: [],
+    });
+    expect(Number(db.prepare('SELECT COUNT(*) FROM feeds').pluck().get())).toBe(
+      feedCountAtC,
+    );
+
+    const afterChainCross = db
+      .prepare(
+        `SELECT url, redirected_from_url, etag, last_modified_header,
+                auth_username, auth_password, cookie_header,
+                poll_suspended_reason, source_metadata
+         FROM feeds WHERE id = 'chain-cross'`,
+      )
+      .get() as {
+      url: string;
+      redirected_from_url: string | null;
+      etag: string | null;
+      last_modified_header: string | null;
+      auth_username: string;
+      auth_password: string;
+      cookie_header: string;
+      poll_suspended_reason: string | null;
+      source_metadata: string;
+    };
+    expect(afterChainCross.url).toBe('https://hop-c.example/feed.xml');
+    expect(afterChainCross.redirected_from_url).toBe(
+      'https://hop-a.example/rss.xml',
+    );
+    expect(afterChainCross.etag).toBe('"etag-c"');
+    expect(afterChainCross.last_modified_header).toBe(
+      'Fri, 03 Jan 2026 00:00:00 GMT',
+    );
+    expect(afterChainCross.auth_username).toBe('user-c');
+    expect(revealFeedSecret(afterChainCross.auth_password)).toBe(hopCPw);
+    expect(revealFeedSecret(afterChainCross.cookie_header)).toBe(hopCCookie);
+    expect(afterChainCross.poll_suspended_reason).toBeNull();
+    expect(afterChainCross.source_metadata).toBe('{}');
+
+    const afterChainSame = db
+      .prepare(
+        `SELECT url, redirected_from_url, etag, last_modified_header,
+                auth_username, auth_password, cookie_header, poll_suspended_reason
+         FROM feeds WHERE id = 'chain-same'`,
+      )
+      .get() as {
+      url: string;
+      redirected_from_url: string | null;
+      etag: string | null;
+      last_modified_header: string | null;
+      auth_username: string;
+      auth_password: string;
+      cookie_header: string;
+      poll_suspended_reason: string | null;
+    };
+    expect(afterChainSame.url).toBe('https://same-chain.example/v3/rss.xml');
+    expect(afterChainSame.redirected_from_url).toBe(
+      'https://same-chain.example/v1/rss.xml',
+    );
+    expect(afterChainSame.etag).toBe('"etag-v3"');
+    expect(afterChainSame.last_modified_header).toBe(
+      'Fri, 03 Jan 2026 00:00:00 GMT',
+    );
+    expect(afterChainSame.auth_username).toBe('user-v3');
+    expect(revealFeedSecret(afterChainSame.auth_password)).toBe(hopCPw);
+    expect(revealFeedSecret(afterChainSame.cookie_header)).toBe(hopCCookie);
+    expect(afterChainSame.poll_suspended_reason).toBeNull();
+
+    // Also verify that if C is later suspended (e.g., auth_redirect to D), importing a healthy stage-B native export does NOT clear C's suspension or pendingRedirectUrl
+    db.prepare(
+      `UPDATE feeds
+       SET poll_suspended_reason = 'auth_redirect',
+           source_metadata = '{"pendingRedirectUrl":"https://hop-d.example/feed.xml"}'
+       WHERE id = 'chain-cross'`,
+    ).run();
+    const healthyStageBOverSuspendedC =
+      importOpml(`<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline text="Chained Cross Feed" type="rss" xmlUrl="https://hop-b.example/rss.xml" fmmRedirectedFromUrl="https://hop-a.example/rss.xml" category="ChainTech" fmmEnabled="true" fmmUseProxy="false" fmmFetchFullText="false" fmmCustomTitle="false" />
+  </body>
+</opml>`);
+    expect(healthyStageBOverSuspendedC).toEqual({
+      imported: 0,
+      added: 0,
+      updated: 0,
+      unchanged: 1,
+      errors: [],
+      updatedFeeds: [],
+    });
+    expect(
+      db
+        .prepare(
+          "SELECT url, redirected_from_url, poll_suspended_reason, source_metadata FROM feeds WHERE id = 'chain-cross'",
+        )
+        .get(),
+    ).toEqual({
+      url: 'https://hop-c.example/feed.xml',
+      redirected_from_url: 'https://hop-a.example/rss.xml',
+      poll_suspended_reason: 'auth_redirect',
+      source_metadata:
+        '{"pendingRedirectUrl":"https://hop-d.example/feed.xml"}',
+    });
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE type = 'feed_fetch' AND status = 'queued' AND json_extract(payload, '$.feedId') IN ('chain-cross', 'chain-same')",
+        )
+        .pluck()
+        .get(),
+    ).toBe(0);
   });
 
   it('clears error_limit, gone_410, auth_redirect, and duplicate_redirect on healthy full native OPML outlines and resumes pollFeeds polling while keeping third-party outlines non-destructive', async () => {
@@ -5306,5 +5564,238 @@ describe('parseOpml', () => {
       if (originalAppSecret === undefined) delete process.env.APP_SECRET;
       else process.env.APP_SECRET = originalAppSecret;
     }
+  });
+
+  it('strips standalone and inline URL userinfo in linear O(n) time across OPML import and export while preserving non-URL @ signs', async () => {
+    const db = getDb();
+    db.prepare('DELETE FROM feeds').run();
+    const { POST: importOpmlPost } =
+      await import('../../routes/api/opml/import/+server');
+    const { GET: exportOpmlGet } =
+      await import('../../routes/api/opml/export/+server');
+
+    // 1. Standalone URLs (http, https, feed://, feed:https://, percent-encoded & colon userinfo)
+    expect(sanitizeOpmlTitle(undefined)).toBe('');
+    expect(sanitizeOpmlTitle('')).toBe('');
+    expect(sanitizeOpmlTitle('  Plain Reader Title  ')).toBe(
+      '  Plain Reader Title  ',
+    );
+    expect(
+      sanitizeOpmlTitle(
+        '  https://standalone-user:standalone-secret@fixture.example/feed.xml  ',
+      ),
+    ).toBe('https://fixture.example/feed.xml');
+    expect(
+      sanitizeOpmlTitle(
+        'feed://scheme-user:scheme-secret@fixture.example/atom.xml',
+      ),
+    ).toBe('feed://fixture.example/atom.xml');
+    expect(
+      sanitizeOpmlTitle(
+        'feed:https://nested-user:nested-secret@fixture.example/rss.xml',
+      ),
+    ).toBe('feed:https://fixture.example/rss.xml');
+    expect(
+      sanitizeOpmlTitle(
+        'https://acct%40org.example:p%3Ass%23word:extra@fixture.example:8443/private.xml',
+      ),
+    ).toBe('https://fixture.example:8443/private.xml');
+
+    // 2. Inline credentialed URLs (multiple URLs, colons, percent-encoded & embedded-@ userinfo, nested schemes)
+    expect(
+      sanitizeOpmlTitle(
+        'Mirror https://demo-user:demo-marker@fixture.example/control.xml feed',
+      ),
+    ).toBe('Mirror https://fixture.example/control.xml feed');
+    expect(
+      sanitizeOpmlTitle(
+        'https://u1:s1@one.example/a.xml + feed:https://u2:s2@two.example/b.xml + custom+rss-v2.1://u3:s3@three.example?k=1#top',
+      ),
+    ).toBe(
+      'https://one.example/a.xml + feed:https://two.example/b.xml + custom+rss-v2.1://three.example?k=1#top',
+    );
+    expect(
+      sanitizeOpmlTitle(
+        'Vault (https://user%40team:part1:part2%3Atok@raw@vault.example:9443/feed.xml) & proxy https://proxy.example/fetch?url=https://inner:inner-secret@target.example/rss.xml',
+      ),
+    ).toBe(
+      'Vault (https://vault.example:9443/feed.xml) & proxy https://proxy.example/fetch?url=https://target.example/rss.xml',
+    );
+    expect(
+      sanitizeOpmlTitle(
+        'Nested feed://https://chained-user:chained-secret@fixture.example/rss.xml',
+      ),
+    ).toBe('Nested feed://https://fixture.example/rss.xml');
+
+    // 3. Non-URL @ signs and invalid scheme boundaries preserved
+    expect(
+      sanitizeOpmlTitle(
+        'Notes by editor@fixture.example and @newsdesk (mailto:tips@fixture.example)',
+      ),
+    ).toBe(
+      'Notes by editor@fixture.example and @newsdesk (mailto:tips@fixture.example)',
+    );
+    expect(
+      sanitizeOpmlTitle(
+        'Follow @newsdesk or editor@fixture.example — https://fixture.example/@newsdesk?by=@alice#sec@2',
+      ),
+    ).toBe(
+      'Follow @newsdesk or editor@fixture.example — https://fixture.example/@newsdesk?by=@alice#sec@2',
+    );
+    expect(
+      sanitizeOpmlTitle(
+        'Pathless https://fixture.example contact@fixture.example',
+      ),
+    ).toBe('Pathless https://fixture.example contact@fixture.example');
+    expect(
+      sanitizeOpmlTitle(
+        'Contact editor@fixture.example — Mirror https://inline-user:inline-secret@fixture.example/rss.xml (@mirror)',
+      ),
+    ).toBe(
+      'Contact editor@fixture.example — Mirror https://fixture.example/rss.xml (@mirror)',
+    );
+    expect(
+      sanitizeOpmlTitle('foo_https://not-boundary@fixture.example/rss.xml'),
+    ).toBe('foo_https://not-boundary@fixture.example/rss.xml');
+    expect(sanitizeOpmlTitle('123://digits-only@fixture.example/rss.xml')).toBe(
+      '123://digits-only@fixture.example/rss.xml',
+    );
+
+    // 4. End-to-end control redaction across POST /api/opml/import and GET /api/opml/export
+    const escapeAttr = (val: string) =>
+      val
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    const buildOpml = (title: string, xmlUrl: string) =>
+      `<?xml version="1.0" encoding="UTF-8"?>\n<opml version="2.0"><body><outline text="${escapeAttr(title)}" type="rss" xmlUrl="${escapeAttr(xmlUrl)}" /></body></opml>`;
+
+    const controlOpml = buildOpml(
+      'Mirror https://demo-user:demo-marker@fixture.example/control.xml feed',
+      'https://fixture.example/control.xml',
+    );
+    const controlImportRes = await importOpmlPost({
+      locals: { sessionId: 'sess-opml-linear' },
+      request: new Request('http://localhost/api/opml/import', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ opml: controlOpml }),
+      }),
+    } as Parameters<typeof importOpmlPost>[0]);
+    expect(controlImportRes.status).toBe(200);
+    expect(await controlImportRes.json()).toMatchObject({
+      imported: 1,
+      added: 1,
+      errors: [],
+    });
+
+    // Also insert a legacy DB row with unredacted inline credentials + non-URL @ signs to exercise renderOutlineAttributes directly on export
+    const now = Date.now();
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, category, source_type, source_metadata, created_at, updated_at
+      ) VALUES (?, ?, ?, '', 'rss', '{}', ?, ?)`,
+    ).run(
+      'legacy-inline-export',
+      'https://fixture.example/legacy-inline.xml',
+      'Curated by editor@fixture.example (@curator): feed:https://leg-u1:leg-marker-1@fixture.example/a.xml & https://leg-u2%40org:leg-marker-2@fixture.example/b.xml',
+      now,
+      now,
+    );
+
+    const controlExportRes = await exportOpmlGet({
+      locals: { sessionId: 'sess-opml-linear' },
+      url: new URL('http://localhost/api/opml/export'),
+    } as Parameters<typeof exportOpmlGet>[0]);
+    expect(controlExportRes.status).toBe(200);
+    const controlExportXml = await controlExportRes.text();
+    expect(controlExportXml).toContain(
+      'text="Mirror https://fixture.example/control.xml feed"',
+    );
+    expect(controlExportXml).toContain(
+      'text="Curated by editor@fixture.example (@curator): feed:https://fixture.example/a.xml &amp; https://fixture.example/b.xml"',
+    );
+    expect(controlExportXml).not.toContain('demo-user');
+    expect(controlExportXml).not.toContain('demo-marker');
+    expect(controlExportXml).not.toContain('leg-marker-1');
+    expect(controlExportXml).not.toContain('leg-marker-2');
+
+    // 5. Linear O(n) scaling across 10,000 vs 40,000 'a.' pairs on import and export
+    const elapsedMsSince = (startNs: bigint): number =>
+      Number(process.hrtime.bigint() - startNs) / 1_000_000;
+
+    const measureOpmlImport = async (
+      pairs: number,
+      slug: string,
+    ): Promise<{ elapsedMs: number }> => {
+      const title = 'a.'.repeat(pairs);
+      const xmlUrl = `https://fixture.example/${slug}.xml`;
+      const payload = JSON.stringify({ opml: buildOpml(title, xmlUrl) });
+      db.prepare('DELETE FROM feeds WHERE url = ?').run(xmlUrl);
+
+      const startNs = process.hrtime.bigint();
+      const res = await importOpmlPost({
+        locals: { sessionId: 'sess-opml-linear' },
+        request: new Request('http://localhost/api/opml/import', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: payload,
+        }),
+      } as Parameters<typeof importOpmlPost>[0]);
+      const elapsedMs = elapsedMsSince(startNs);
+      expect(res.status).toBe(200);
+      return { elapsedMs };
+    };
+
+    const measureOpmlExport = async (): Promise<{
+      elapsedMs: number;
+      xml: string;
+    }> => {
+      const startNs = process.hrtime.bigint();
+      const res = await exportOpmlGet({
+        locals: { sessionId: 'sess-opml-linear' },
+        url: new URL('http://localhost/api/opml/export'),
+      } as Parameters<typeof exportOpmlGet>[0]);
+      const xml = await res.text();
+      const elapsedMs = elapsedMsSince(startNs);
+      expect(res.status).toBe(200);
+      return { elapsedMs, xml };
+    };
+
+    // Warm up route & XML parser once
+    await measureOpmlImport(1_000, 'import-warmup');
+    db.prepare('DELETE FROM feeds WHERE url = ?').run(
+      'https://fixture.example/import-warmup.xml',
+    );
+
+    const import10k = await measureOpmlImport(10_000, 'import-10k');
+    const exp10k = await measureOpmlExport();
+    db.prepare('DELETE FROM feeds WHERE url = ?').run(
+      'https://fixture.example/import-10k.xml',
+    );
+
+    const import40k = await measureOpmlImport(40_000, 'import-40k');
+    // Also verify a 40k 'a.' title followed by an inline credentialed URL redacts in linear time
+    db.prepare(
+      `INSERT INTO feeds (
+        id, url, title, category, source_type, source_metadata, created_at, updated_at
+      ) VALUES (?, ?, ?, '', 'rss', '{}', ?, ?)`,
+    ).run(
+      'tail-40k-inline',
+      'https://fixture.example/tail-40k.xml',
+      `${'a.'.repeat(40_000)} https://tail-user:tail-marker@fixture.example/tail-40k.xml`,
+      now,
+      now,
+    );
+    const exp40k = await measureOpmlExport();
+
+    const importRatio = import40k.elapsedMs / Math.max(import10k.elapsedMs, 1);
+    const exportRatio = exp40k.elapsedMs / Math.max(exp10k.elapsedMs, 1);
+
+    expect(import40k.elapsedMs < 350 || importRatio < 8).toBe(true);
+    expect(exp40k.elapsedMs < 350 || exportRatio < 8).toBe(true);
+    expect(exp40k.xml).toContain('https://fixture.example/tail-40k.xml');
+    expect(exp40k.xml).not.toContain('tail-marker');
   });
 });

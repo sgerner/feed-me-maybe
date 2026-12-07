@@ -18,6 +18,7 @@ import { isRankingProviderConfigured } from '#lib/server/ai/jev.ts';
 import { clearProviderScoresAndRefreshCombinedScores } from '#lib/server/scoring.ts';
 import {
   applyPreferenceModelToArticles,
+  getDecayMultiplier,
   readStoredStrengthAndMass,
   reconcileAutoHiddenArticlesWithDetails,
   resolveNetPreferences,
@@ -79,6 +80,117 @@ function isValidRestorableArchiveRow(row: ArchivedPreferenceRow): boolean {
   return true;
 }
 
+function parseSafeInteractionMetadata(
+  raw: string | null,
+): Record<string, unknown> {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function batchUpdateInteractionMetadata(
+  db: Database.Database,
+  updates: Array<{ id: string; metadata: string }>,
+): void {
+  if (!updates.length) return;
+  for (let offset = 0; offset < updates.length; offset += 300) {
+    const chunk = updates.slice(offset, offset + 300);
+    const valuesSql = chunk.map(() => '(?, ?)').join(', ');
+    const params = chunk.flatMap((item) => [item.id, item.metadata]);
+    db.prepare(
+      `WITH updated(id, metadata) AS (
+         VALUES ${valuesSql}
+       )
+       UPDATE user_interactions
+       SET metadata = updated.metadata
+       FROM updated
+       WHERE user_interactions.id = updated.id`,
+    ).run(...params);
+  }
+}
+
+function fencePreferenceDeltasForDeletedPreference(
+  db: Database.Database,
+  target: { prefId: string; type: string; label: string },
+): void {
+  const rows = db
+    .prepare(
+      `SELECT id, metadata
+       FROM user_interactions
+       WHERE json_type(
+         CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
+         '$.preference_deltas'
+       ) = 'array'`,
+    )
+    .all() as Array<{ id: string; metadata: string | null }>;
+  if (!rows.length) return;
+
+  const hasFeature = Boolean(target.type && target.label);
+  const updates: Array<{ id: string; metadata: string }> = [];
+  for (const row of rows) {
+    const metadata = parseSafeInteractionMetadata(row.metadata);
+    if (!Array.isArray(metadata.preference_deltas)) continue;
+
+    const kept: unknown[] = [];
+    const fenced: unknown[] = [];
+    for (const item of metadata.preference_deltas) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        kept.push(item);
+        continue;
+      }
+      const entry = item as Record<string, unknown>;
+      const entryPrefId =
+        typeof entry.preferenceId === 'string'
+          ? entry.preferenceId
+          : typeof entry.id === 'string'
+            ? entry.id
+            : '';
+      const matches = hasFeature
+        ? (entry.type === target.type && entry.label === target.label) ||
+          ((!entry.type || !entry.label) && entryPrefId === target.prefId)
+        : entryPrefId === target.prefId;
+      if (matches) {
+        fenced.push(entry);
+      } else {
+        kept.push(item);
+      }
+    }
+
+    if (fenced.length === 0) continue;
+    const existingArchived = Array.isArray(metadata.archived_preference_deltas)
+      ? metadata.archived_preference_deltas
+      : [];
+    metadata.archived_preference_deltas = [...existingArchived, ...fenced];
+    if (kept.length > 0) {
+      metadata.preference_deltas = kept;
+    } else {
+      delete metadata.preference_deltas;
+    }
+    updates.push({ id: row.id, metadata: JSON.stringify(metadata) });
+  }
+
+  batchUpdateInteractionMetadata(db, updates);
+}
+
+type ActivePreferenceRowState = {
+  id: string;
+  label: string;
+  type: string;
+  polarity: 'positive' | 'negative';
+  strength: number;
+  raw_mass: number | null;
+  evidence_count: number;
+  last_reinforced: number;
+  explanation: string | null;
+  created_at: number;
+};
+
 function restoreArchivedRows(
   rows: ArchivedPreferenceRow[],
   now: number,
@@ -87,7 +199,148 @@ function restoreArchivedRows(
   restoredGroupCount: number;
   hasNegativeNetMass: boolean;
 } {
+  const validRows = rows.filter(isValidRestorableArchiveRow);
+  if (validRows.length === 0) {
+    return {
+      restoredRowCount: 0,
+      restoredGroupCount: 0,
+      hasNegativeNetMass: false,
+    };
+  }
+
   const db = getDb();
+  const validByOriginalId = new Map<string, ArchivedPreferenceRow>();
+  const targetGroups = new Set<string>();
+  const uniquePairs: Array<[string, string]> = [];
+  for (const row of validRows) {
+    validByOriginalId.set(row.original_id, row);
+    const groupKey = `${row.type}\0${row.label}`;
+    if (!targetGroups.has(groupKey)) {
+      targetGroups.add(groupKey);
+      uniquePairs.push([row.type, row.label]);
+    }
+  }
+
+  const archivedInteractionRows = db
+    .prepare(
+      `SELECT id, timestamp, metadata
+       FROM user_interactions
+       WHERE json_type(
+         CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
+         '$.archived_preference_deltas'
+       ) = 'array'
+       ORDER BY timestamp ASC, rowid ASC`,
+    )
+    .all() as Array<{ id: string; timestamp: number; metadata: string | null }>;
+
+  type PendingUndoneDiscount = {
+    preferenceId: string;
+    type: string;
+    label: string;
+    polarity: 'positive' | 'negative';
+    delta: number;
+    timestamp: number;
+    consumed: boolean;
+  };
+  const pendingDiscountsByTriple = new Map<string, PendingUndoneDiscount[]>();
+  const parsedInteractions = archivedInteractionRows.map((interaction) => {
+    const metadata = parseSafeInteractionMetadata(interaction.metadata);
+    const isUndone = Number(metadata.undone_at || 0) !== 0;
+    const rawArchived = Array.isArray(metadata.archived_preference_deltas)
+      ? metadata.archived_preference_deltas
+      : [];
+    if (isUndone) {
+      for (const item of rawArchived) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+        const entry = item as Record<string, unknown>;
+        if (entry.reversed === true) continue;
+        const entryPrefId =
+          typeof entry.preferenceId === 'string'
+            ? entry.preferenceId
+            : typeof entry.id === 'string'
+              ? entry.id
+              : '';
+        const fallbackRow = entryPrefId
+          ? validByOriginalId.get(entryPrefId)
+          : undefined;
+        const entryType =
+          typeof entry.type === 'string' && entry.type
+            ? entry.type
+            : (fallbackRow?.type ?? '');
+        const entryLabel =
+          typeof entry.label === 'string' && entry.label
+            ? entry.label
+            : (fallbackRow?.label ?? '');
+        const rawPolarity =
+          entry.polarity === 'positive' || entry.polarity === 'negative'
+            ? entry.polarity
+            : fallbackRow?.polarity;
+        if (
+          !entryType ||
+          !entryLabel ||
+          (rawPolarity !== 'positive' && rawPolarity !== 'negative') ||
+          !targetGroups.has(`${entryType}\0${entryLabel}`)
+        ) {
+          continue;
+        }
+        const deltaValue = Number(entry.delta);
+        if (!Number.isFinite(deltaValue) || deltaValue < 0) continue;
+        const tripleKey = `${entryType}\0${entryLabel}\0${rawPolarity}`;
+        const list = pendingDiscountsByTriple.get(tripleKey);
+        const discount: PendingUndoneDiscount = {
+          preferenceId: entryPrefId,
+          type: entryType,
+          label: entryLabel,
+          polarity: rawPolarity,
+          delta: deltaValue,
+          timestamp: Number(interaction.timestamp),
+          consumed: false,
+        };
+        if (list) list.push(discount);
+        else pendingDiscountsByTriple.set(tripleKey, [discount]);
+      }
+    }
+    return { id: interaction.id, metadata, isUndone };
+  });
+
+  const activeByTriple = new Map<string, ActivePreferenceRowState>();
+  for (let offset = 0; offset < uniquePairs.length; offset += 350) {
+    const chunk = uniquePairs.slice(offset, offset + 350);
+    const placeholders = chunk.map(() => '(?, ?)').join(', ');
+    const params = chunk.flatMap(([type, label]) => [type, label]);
+    const existingRows = db
+      .prepare(
+        `SELECT id, label, type, polarity, strength, raw_mass, evidence_count,
+                last_reinforced, explanation, created_at
+         FROM user_preference_memory
+         WHERE (type, label) IN (${placeholders})
+         ORDER BY COALESCE(raw_mass, strength) DESC, last_reinforced DESC, id ASC`,
+      )
+      .all(...params) as Array<{
+      id: string;
+      label: string;
+      type: string;
+      polarity: string;
+      strength: number;
+      raw_mass: number | null;
+      evidence_count: number;
+      last_reinforced: number;
+      explanation: string | null;
+      created_at: number;
+    }>;
+    for (const existing of existingRows) {
+      if (existing.polarity !== 'positive' && existing.polarity !== 'negative')
+        continue;
+      const tripleKey = `${existing.type}\0${existing.label}\0${existing.polarity}`;
+      if (!activeByTriple.has(tripleKey)) {
+        activeByTriple.set(tripleKey, {
+          ...existing,
+          polarity: existing.polarity,
+        });
+      }
+    }
+  }
+
   const idExists = db.prepare(
     'SELECT 1 FROM user_preference_memory WHERE id = ? LIMIT 1',
   );
@@ -96,20 +349,27 @@ function restoreArchivedRows(
        (id, label, type, polarity, strength, raw_mass, evidence_count, last_reinforced, explanation, created_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   );
+  const updateMerged = db.prepare(
+    `UPDATE user_preference_memory
+     SET strength = ?,
+         raw_mass = ?,
+         evidence_count = ?,
+         last_reinforced = ?,
+         explanation = ?,
+         created_at = ?
+     WHERE id = ?`,
+  );
   const deleteArchived = db.prepare(
     'DELETE FROM user_preference_memory_archive WHERE original_id = ?',
   );
 
-  const restoredRows: ArchivedPreferenceRow[] = [];
-  const restoredGroups = new Set<string>();
-  for (const row of rows) {
-    if (!isValidRestorableArchiveRow(row)) continue;
+  let restoredRowCount = 0;
+  const processedGroups = new Set<string>();
+
+  for (const row of validRows) {
     const rowStored = readStoredStrengthAndMass(row.strength, row.raw_mass);
-    const targetId = idExists.get(row.original_id)
-      ? crypto.randomUUID()
-      : row.original_id;
     const rawEvidence = Number(row.evidence_count);
-    const restoredEvidence =
+    let remainingEvidence =
       Number.isFinite(rawEvidence) && rawEvidence > 0 ? rawEvidence : 1;
     const rawLastReinforced = Number(row.last_reinforced);
     const restoredLastReinforced =
@@ -120,22 +380,237 @@ function restoreArchivedRows(
     const restoredCreatedAt =
       Number.isFinite(rawCreatedAt) && rawCreatedAt > 0 ? rawCreatedAt : now;
 
-    insertRestored.run(
-      targetId,
-      row.label,
-      row.type,
-      row.polarity,
-      rowStored.storedStrength,
-      rowStored.storedMass,
-      restoredEvidence,
-      restoredLastReinforced,
-      row.explanation ?? '',
-      restoredCreatedAt,
-    );
+    const tripleKey = `${row.type}\0${row.label}\0${row.polarity}`;
+    const candidates = pendingDiscountsByTriple.get(tripleKey) || [];
+    const archivedAt = Number(row.archived_at);
+    const matchedDiscounts: PendingUndoneDiscount[] = [];
+    for (const item of candidates) {
+      if (item.consumed || matchedDiscounts.length >= remainingEvidence)
+        continue;
+      if (item.preferenceId && item.preferenceId === row.original_id) {
+        matchedDiscounts.push(item);
+      }
+    }
+    for (const item of candidates) {
+      if (item.consumed || matchedDiscounts.length >= remainingEvidence)
+        continue;
+      if (matchedDiscounts.includes(item)) continue;
+      if (
+        item.preferenceId &&
+        validByOriginalId.has(item.preferenceId) &&
+        item.preferenceId !== row.original_id
+      ) {
+        continue;
+      }
+      if (
+        Number.isFinite(archivedAt) &&
+        archivedAt > 0 &&
+        Number.isFinite(item.timestamp) &&
+        item.timestamp > archivedAt
+      ) {
+        continue;
+      }
+      matchedDiscounts.push(item);
+    }
+
+    let remainingMass = rowStored.storedMass;
+    for (const discount of matchedDiscounts) {
+      discount.consumed = true;
+      remainingEvidence = Math.max(0, remainingEvidence - 1);
+      const decayFactor = getDecayMultiplier(
+        discount.timestamp,
+        restoredLastReinforced,
+      );
+      remainingMass = Math.max(0, remainingMass - discount.delta * decayFactor);
+    }
+
     deleteArchived.run(row.original_id);
-    restoredRows.push(row);
-    restoredGroups.add(`${row.type}|${row.label}`);
+    processedGroups.add(`${row.type}|${row.label}`);
+
+    if (matchedDiscounts.length > 0 && remainingEvidence === 0) {
+      continue;
+    }
+
+    const nextMass =
+      matchedDiscounts.length > 0
+        ? remainingMass > 0
+          ? remainingMass
+          : Math.min(rowStored.storedMass, 0.02)
+        : rowStored.storedMass;
+    const nextStrength =
+      matchedDiscounts.length > 0
+        ? Math.max(0, Math.min(1, Math.min(rowStored.storedStrength, nextMass)))
+        : rowStored.storedStrength;
+
+    const existing = activeByTriple.get(tripleKey);
+    if (existing) {
+      const existingStored = readStoredStrengthAndMass(
+        existing.strength,
+        existing.raw_mass,
+      );
+      const mergedLastReinforced = Math.max(
+        existing.last_reinforced,
+        restoredLastReinforced,
+      );
+      const existingScale = getDecayMultiplier(
+        existing.last_reinforced,
+        mergedLastReinforced,
+      );
+      const restoredScale = getDecayMultiplier(
+        restoredLastReinforced,
+        mergedLastReinforced,
+      );
+      const mergedMass =
+        existingStored.storedMass * existingScale + nextMass * restoredScale;
+      const mergedStrength = Math.max(
+        0,
+        Math.min(
+          1,
+          existingStored.storedStrength * existingScale +
+            nextStrength * restoredScale,
+        ),
+      );
+      const mergedEvidence = (existing.evidence_count || 0) + remainingEvidence;
+      const mergedCreatedAt = Math.min(existing.created_at, restoredCreatedAt);
+      const mergedExplanation = existing.explanation?.trim()
+        ? existing.explanation
+        : (row.explanation ?? '');
+
+      updateMerged.run(
+        mergedStrength,
+        mergedMass,
+        mergedEvidence,
+        mergedLastReinforced,
+        mergedExplanation,
+        mergedCreatedAt,
+        existing.id,
+      );
+      existing.strength = mergedStrength;
+      existing.raw_mass = mergedMass;
+      existing.evidence_count = mergedEvidence;
+      existing.last_reinforced = mergedLastReinforced;
+      existing.explanation = mergedExplanation;
+      existing.created_at = mergedCreatedAt;
+      restoredRowCount += 1;
+    } else {
+      const targetId = idExists.get(row.original_id)
+        ? crypto.randomUUID()
+        : row.original_id;
+      const explanation = row.explanation ?? '';
+      insertRestored.run(
+        targetId,
+        row.label,
+        row.type,
+        row.polarity,
+        nextStrength,
+        nextMass,
+        remainingEvidence,
+        restoredLastReinforced,
+        explanation,
+        restoredCreatedAt,
+      );
+      activeByTriple.set(tripleKey, {
+        id: targetId,
+        label: row.label,
+        type: row.type,
+        polarity: row.polarity,
+        strength: nextStrength,
+        raw_mass: nextMass,
+        evidence_count: remainingEvidence,
+        last_reinforced: restoredLastReinforced,
+        explanation,
+        created_at: restoredCreatedAt,
+      });
+      restoredRowCount += 1;
+    }
   }
+
+  const metadataUpdates: Array<{ id: string; metadata: string }> = [];
+  for (const item of parsedInteractions) {
+    const { id, metadata, isUndone } = item;
+    if (!Array.isArray(metadata.archived_preference_deltas)) continue;
+
+    const keptArchived: unknown[] = [];
+    const unfenced: unknown[] = [];
+    for (const rawEntry of metadata.archived_preference_deltas) {
+      if (
+        !rawEntry ||
+        typeof rawEntry !== 'object' ||
+        Array.isArray(rawEntry)
+      ) {
+        keptArchived.push(rawEntry);
+        continue;
+      }
+      const entry = rawEntry as Record<string, unknown>;
+      const entryPrefId =
+        typeof entry.preferenceId === 'string'
+          ? entry.preferenceId
+          : typeof entry.id === 'string'
+            ? entry.id
+            : '';
+      const fallbackRow = entryPrefId
+        ? validByOriginalId.get(entryPrefId)
+        : undefined;
+      const entryType =
+        typeof entry.type === 'string' && entry.type
+          ? entry.type
+          : (fallbackRow?.type ?? '');
+      const entryLabel =
+        typeof entry.label === 'string' && entry.label
+          ? entry.label
+          : (fallbackRow?.label ?? '');
+      const entryPolarity =
+        entry.polarity === 'positive' || entry.polarity === 'negative'
+          ? entry.polarity
+          : fallbackRow?.polarity;
+
+      if (
+        !entryType ||
+        !entryLabel ||
+        !targetGroups.has(`${entryType}\0${entryLabel}`)
+      ) {
+        keptArchived.push(rawEntry);
+        continue;
+      }
+
+      if (!isUndone && entry.reversed === true) {
+        // This delta was already subtracted before the preference was archived
+        // and its replay was blocked while archived; do not re-arm it.
+        continue;
+      }
+
+      const activeRow =
+        entryPolarity === 'positive' || entryPolarity === 'negative'
+          ? activeByTriple.get(`${entryType}\0${entryLabel}\0${entryPolarity}`)
+          : undefined;
+      const nextEntry: Record<string, unknown> = {
+        ...entry,
+        ...(entryType ? { type: entryType } : {}),
+        ...(entryLabel ? { label: entryLabel } : {}),
+        ...(entryPolarity ? { polarity: entryPolarity } : {}),
+        ...(activeRow
+          ? { preferenceId: activeRow.id }
+          : entryPrefId
+            ? { preferenceId: entryPrefId }
+            : {}),
+        ...(isUndone ? { reversed: true } : {}),
+      };
+      unfenced.push(nextEntry);
+    }
+
+    if (unfenced.length === 0) continue;
+    const existingDeltas = Array.isArray(metadata.preference_deltas)
+      ? metadata.preference_deltas
+      : [];
+    metadata.preference_deltas = [...existingDeltas, ...unfenced];
+    if (keptArchived.length > 0) {
+      metadata.archived_preference_deltas = keptArchived;
+    } else {
+      delete metadata.archived_preference_deltas;
+    }
+    metadataUpdates.push({ id, metadata: JSON.stringify(metadata) });
+  }
+  batchUpdateInteractionMetadata(db, metadataUpdates);
 
   const activeRows = db
     .prepare(
@@ -145,17 +620,17 @@ function restoreArchivedRows(
     )
     .all() as PreferenceMemoryInputRow[];
   const hasNegativeNetMass =
-    restoredGroups.size > 0 &&
+    processedGroups.size > 0 &&
     resolveNetPreferences(
       activeRows.filter((row) =>
-        restoredGroups.has(`${row.type}|${row.label}`),
+        processedGroups.has(`${row.type}|${row.label}`),
       ),
       { now },
     ).some((group) => group.polarity === 'negative');
 
   return {
-    restoredRowCount: restoredRows.length,
-    restoredGroupCount: restoredGroups.size,
+    restoredRowCount,
+    restoredGroupCount: processedGroups.size,
     hasNegativeNetMass,
   };
 }
@@ -401,76 +876,94 @@ export function applySettingsMutation(
         skipHeuristicUpdate: true,
       });
 
-      const preservedHideRows = db
+      const safeUiMeta =
+        "CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END";
+      const retainedInteractionRows = db
         .prepare(
-          `SELECT ui.id
+          `SELECT ui.id, ui.metadata
            FROM user_interactions ui
            JOIN articles a ON a.id = ui.article_id
-           WHERE a.hidden = 1
-             AND a.cleared_at IS NULL
-             AND ui.interaction_type = 'hide'
-             AND COALESCE(
-               json_extract(
-                 CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END,
-                 '$.undone_at'
-               ),
-               0
-             ) = 0
+           WHERE COALESCE(json_extract(${safeUiMeta}, '$.undone_at'), 0) = 0
              AND (
-               COALESCE(
-                 json_extract(
-                   CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END,
-                   '$.auto'
-                 ),
-                 0
-               ) = 0
-               OR COALESCE(
-                 json_extract(
-                   CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END,
-                   '$.reason'
-                 ),
-                 'hide_on_open'
-               ) != 'preference_model'
-             )
-             AND NOT EXISTS (
-               SELECT 1
-               FROM user_interactions newer
-               WHERE newer.article_id = ui.article_id
-                 AND newer.interaction_type IN ('unhide', 'restore', 'unreject', 'boost')
-                 AND COALESCE(
-                   json_extract(
-                     CASE WHEN json_valid(newer.metadata) THEN newer.metadata ELSE '{}' END,
-                     '$.undone_at'
-                   ),
-                   0
-                 ) = 0
+               (
+                 COALESCE(json_extract(${safeUiMeta}, '$.auto'), 0) = 0
                  AND (
-                   newer.timestamp > ui.timestamp
-                   OR (newer.timestamp = ui.timestamp AND newer.rowid > ui.rowid)
+                   (ui.interaction_type IN ('open', 'read') AND COALESCE(a.read, 0) = 1)
+                   OR (ui.interaction_type = 'save' AND COALESCE(a.saved, 0) = 1)
+                   OR (ui.interaction_type = 'thumbs_up' AND COALESCE(a.thumbs_up, 0) = 1)
+                   OR (ui.interaction_type = 'boost' AND COALESCE(a.boosted, 0) = 1)
+                   OR (
+                     ui.interaction_type = 'thumbs_down'
+                     AND (COALESCE(a.thumbs_down, 0) = 1 OR COALESCE(a.rejected, 0) = 1)
+                   )
+                   OR (
+                     ui.interaction_type = 'reading_checkpoint'
+                     AND COALESCE(a.saved, 0) = 1
+                   )
                  )
+               )
+               OR (
+                 ui.interaction_type = 'hide'
+                 AND a.hidden = 1
+                 AND a.cleared_at IS NULL
+                 AND (
+                   COALESCE(json_extract(${safeUiMeta}, '$.auto'), 0) = 0
+                   OR COALESCE(
+                     json_extract(${safeUiMeta}, '$.reason'),
+                     'hide_on_open'
+                   ) != 'preference_model'
+                 )
+                 AND NOT EXISTS (
+                   SELECT 1
+                   FROM user_interactions newer
+                   WHERE newer.article_id = ui.article_id
+                     AND newer.interaction_type IN ('unhide', 'restore', 'unreject', 'boost')
+                     AND COALESCE(
+                       json_extract(
+                         CASE WHEN json_valid(newer.metadata) THEN newer.metadata ELSE '{}' END,
+                         '$.undone_at'
+                       ),
+                       0
+                     ) = 0
+                     AND (
+                       newer.timestamp > ui.timestamp
+                       OR (newer.timestamp = ui.timestamp AND newer.rowid > ui.rowid)
+                     )
+                 )
+               )
              )`,
         )
-        .all() as Array<{ id: string }>;
+        .all() as Array<{ id: string; metadata: string | null }>;
 
-      if (preservedHideRows.length > 0) {
-        const preservedJson = JSON.stringify(
-          preservedHideRows.map((row) => row.id),
+      if (retainedInteractionRows.length > 0) {
+        const retainedUpdates = retainedInteractionRows.map((row) => {
+          const metadata = parseSafeInteractionMetadata(row.metadata);
+          metadata.training_reset_at = now;
+          if (
+            Array.isArray(metadata.preference_deltas) &&
+            metadata.preference_deltas.length > 0
+          ) {
+            const existingArchived = Array.isArray(
+              metadata.archived_preference_deltas,
+            )
+              ? metadata.archived_preference_deltas
+              : [];
+            metadata.archived_preference_deltas = [
+              ...existingArchived,
+              ...metadata.preference_deltas,
+            ];
+          }
+          delete metadata.preference_deltas;
+          return { id: row.id, metadata: JSON.stringify(metadata) };
+        });
+        batchUpdateInteractionMetadata(db, retainedUpdates);
+
+        const retainedJson = JSON.stringify(
+          retainedInteractionRows.map((row) => row.id),
         );
         db.prepare(
-          `UPDATE user_interactions
-           SET metadata = json_remove(
-             json_set(
-               CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
-               '$.training_reset_at',
-               ?
-             ),
-             '$.preference_deltas'
-           )
-           WHERE id IN (SELECT value FROM json_each(?))`,
-        ).run(now, preservedJson);
-        db.prepare(
           'DELETE FROM user_interactions WHERE id NOT IN (SELECT value FROM json_each(?))',
-        ).run(preservedJson);
+        ).run(retainedJson);
       } else {
         db.prepare('DELETE FROM user_interactions').run();
       }
@@ -537,6 +1030,11 @@ export function applySettingsMutation(
       }
 
       if (deletedChanges > 0) {
+        fencePreferenceDeltasForDeletedPreference(db, {
+          prefId,
+          type: target.type,
+          label: target.label,
+        });
         refreshRankingAfterGlobalProfileMutation();
       }
     }).immediate();

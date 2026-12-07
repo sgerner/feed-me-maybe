@@ -39,6 +39,7 @@ import {
 import { reconcileResumedFeeds } from './feed/resume';
 import {
   cancelActiveFetchLogsForFeeds,
+  extractSuspendedRedirectTargetUrl,
   indexNormalizedRedditFeeds,
   normalizeFeedUrl,
   parseRedditSourceMetadata,
@@ -137,16 +138,148 @@ function parseHttpXmlUrl(value: string): URL | null {
   }
 }
 
-function sanitizeOpmlTitle(rawTitle: string | undefined): string {
+function isAsciiAlpha(code: number): boolean {
+  return (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a);
+}
+
+function isAsciiDigit(code: number): boolean {
+  return code >= 0x30 && code <= 0x39;
+}
+
+function isAsciiWordChar(code: number): boolean {
+  return isAsciiAlpha(code) || isAsciiDigit(code) || code === 0x5f;
+}
+
+function isAsciiSchemeChar(code: number): boolean {
+  return (
+    isAsciiAlpha(code) ||
+    isAsciiDigit(code) ||
+    code === 0x2b ||
+    code === 0x2d ||
+    code === 0x2e
+  );
+}
+
+function isWhitespaceCode(code: number): boolean {
+  if (code <= 0x7f) {
+    return code === 0x20 || (code >= 0x09 && code <= 0x0d);
+  }
+  return (
+    code === 0x00a0 ||
+    code === 0x1680 ||
+    (code >= 0x2000 && code <= 0x200a) ||
+    code === 0x2028 ||
+    code === 0x2029 ||
+    code === 0x202f ||
+    code === 0x205f ||
+    code === 0x3000 ||
+    code === 0xfeff
+  );
+}
+
+function hasWhitespace(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    if (isWhitespaceCode(value.charCodeAt(i))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isAuthorityTerminator(code: number): boolean {
+  return (
+    code === 0x2f || code === 0x3f || code === 0x23 || isWhitespaceCode(code)
+  );
+}
+
+function hasSchemeAt(value: string, start: number): number {
+  if (start >= value.length || !isAsciiAlpha(value.charCodeAt(start))) {
+    return -1;
+  }
+  let i = start + 1;
+  while (i < value.length && isAsciiSchemeChar(value.charCodeAt(i))) {
+    i += 1;
+  }
+  return i < value.length && value.charCodeAt(i) === 0x3a ? i : -1;
+}
+
+function startsWithUrlScheme(value: string): boolean {
+  const colonIndex = hasSchemeAt(value, 0);
+  if (colonIndex === -1) return false;
+  if (
+    value.charCodeAt(colonIndex + 1) === 0x2f &&
+    value.charCodeAt(colonIndex + 2) === 0x2f
+  ) {
+    return true;
+  }
+  if (colonIndex === 4 && value.slice(0, 5).toLowerCase() === 'feed:') {
+    const nestedColonIndex = hasSchemeAt(value, 5);
+    return (
+      nestedColonIndex !== -1 &&
+      value.charCodeAt(nestedColonIndex + 1) === 0x2f &&
+      value.charCodeAt(nestedColonIndex + 2) === 0x2f
+    );
+  }
+  return false;
+}
+
+function hasValidSchemeBefore(value: string, colonIndex: number): boolean {
+  let p = colonIndex - 1;
+  while (p >= 0 && isAsciiSchemeChar(value.charCodeAt(p))) {
+    if (
+      isAsciiAlpha(value.charCodeAt(p)) &&
+      (p === 0 || !isAsciiWordChar(value.charCodeAt(p - 1)))
+    ) {
+      return true;
+    }
+    p -= 1;
+  }
+  return false;
+}
+
+export function sanitizeOpmlTitle(rawTitle: string | undefined): string {
   if (!rawTitle) return '';
+  if (!rawTitle.includes('://')) return rawTitle;
+
   const trimmed = rawTitle.trim();
-  if (/^(?:feed:)?[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) {
+  if (startsWithUrlScheme(trimmed) && !hasWhitespace(trimmed)) {
     return redactUrlCredentials(trimmed);
   }
-  return rawTitle.replace(
-    /\b((?:feed:)?[a-z][a-z0-9+.-]*:\/\/)[^/\s?#]+@/gi,
-    '$1',
-  );
+
+  let result = '';
+  let copyFrom = 0;
+  let searchFrom = 0;
+
+  while (searchFrom < rawTitle.length) {
+    const delimIndex = rawTitle.indexOf('://', searchFrom);
+    if (delimIndex === -1) break;
+
+    const authorityStart = delimIndex + 3;
+    if (!hasValidSchemeBefore(rawTitle, delimIndex)) {
+      searchFrom = authorityStart;
+      continue;
+    }
+
+    let authorityEnd = authorityStart;
+    let lastAtIndex = -1;
+    while (authorityEnd < rawTitle.length) {
+      const code = rawTitle.charCodeAt(authorityEnd);
+      if (isAuthorityTerminator(code)) break;
+      if (code === 0x40) {
+        lastAtIndex = authorityEnd;
+      }
+      authorityEnd += 1;
+    }
+
+    if (lastAtIndex > authorityStart) {
+      result += rawTitle.slice(copyFrom, authorityStart);
+      copyFrom = lastAtIndex + 1;
+    }
+
+    searchFrom = Math.max(authorityStart, authorityEnd - 1);
+  }
+
+  return copyFrom === 0 ? rawTitle : result + rawTitle.slice(copyFrom);
 }
 
 function safeRevealSecretForCompare(stored: string | null | undefined): string {
@@ -162,9 +295,7 @@ function safeRevealSecretForCompare(stored: string | null | undefined): string {
 function renderOutlineAttributes(feed: OpmlExportFeedRow): string {
   const xmlUrl = redactUrlCredentials(getExportUrl(feed));
   const rawTitle = feed.title?.trim() ? feed.title : xmlUrl;
-  const exportTitle = /^[a-z][a-z0-9+.-]*:\/\//i.test(rawTitle.trim())
-    ? redactUrlCredentials(rawTitle.trim())
-    : rawTitle.replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^/\s?#]+@/gi, '$1');
+  const exportTitle = sanitizeOpmlTitle(rawTitle);
   const attrs: string[] = [
     `text="${escapeXml(exportTitle)}"`,
     'type="rss"',
@@ -1577,16 +1708,31 @@ export function importOpml(xml: string): OpmlImportSummary {
               nextUserAgent = '';
             }
 
+            const existingSuspendedReason =
+              existing.poll_suspended_reason?.trim() || null;
             const existingRedirectedFromUrl =
               existing.redirected_from_url?.trim() || null;
+            const existingPendingRedirectUrl =
+              existingSuspendedReason === 'auth_redirect' ||
+              existingSuspendedReason === 'duplicate_redirect'
+                ? extractSuspendedRedirectTargetUrl(
+                    existing.last_error,
+                    existing.source_metadata,
+                  )
+                : null;
+            const hasForwardRedirectEvidence =
+              redirectedFromDirective.kind === 'set' &&
+              (redirectedFromDirective.url === existing.url ||
+                (existingRedirectedFromUrl !== null &&
+                  redirectedFromDirective.url === existingRedirectedFromUrl &&
+                  existingPendingRedirectUrl !== null &&
+                  storedUrl === existingPendingRedirectUrl));
             const isForwardUrlMigration =
               !redditSource &&
               (existing.source_type ?? 'rss') !== 'reddit' &&
-              redirectedFromDirective.kind === 'set' &&
               storedUrl !== existing.url &&
               storedUrl !== existingRedirectedFromUrl &&
-              (redirectedFromDirective.url === existing.url ||
-                redirectedFromDirective.url === existingRedirectedFromUrl);
+              hasForwardRedirectEvidence;
             const collidingFeedId = feedIdByUrl.get(storedUrl);
             const canAdvanceUrl =
               !collidingFeedId || collidingFeedId === existing.id;
@@ -1595,14 +1741,15 @@ export function importOpml(xml: string): OpmlImportSummary {
             const urlChanged = nextUrl !== existing.url;
             const urlCrossedOrigin =
               urlChanged && !isSameFeedAuthScope(nextUrl, existing.url);
+            const outlineTargetsActiveUrl =
+              Boolean(redditSource) || nextUrl === storedUrl;
 
             const sameOriginTargetScope = isSameFeedAuthScope(
               nextUrl,
               storedUrl,
             );
             const allowOutlineCredentials =
-              sameOriginTargetScope &&
-              (Boolean(redditSource) || nextUrl === storedUrl);
+              sameOriginTargetScope && outlineTargetsActiveUrl;
             const existingAuthUsername = existing.auth_username ?? '';
             const nextAuthUsername = urlCrossedOrigin
               ? extractedCredentials.hadEmbeddedCredentials
@@ -1692,18 +1839,21 @@ export function importOpml(xml: string): OpmlImportSummary {
               nextPollIntervalMins = null;
             }
 
-            const existingSuspendedReason =
-              existing.poll_suspended_reason?.trim() || null;
             const canAutoClearExistingSuspension =
               !existingSuspendedReason ||
               isAllowedOpmlSuspendedReason(existingSuspendedReason) ||
               (existingSuspendedReason ===
                 CREDENTIALS_UNREADABLE_SUSPENDED_REASON &&
                 !nextHasUnreadableSecret);
+            const applicableSuspendedDirective: OpmlSuspendedDirective =
+              suspendedDirective.kind === 'set' && !outlineTargetsActiveUrl
+                ? { kind: 'unset' }
+                : suspendedDirective;
             const effectiveSuspendedDirective: OpmlSuspendedDirective =
-              suspendedDirective.kind !== 'unset'
-                ? suspendedDirective
+              applicableSuspendedDirective.kind !== 'unset'
+                ? applicableSuspendedDirective
                 : (isFullFmmOutline &&
+                      outlineTargetsActiveUrl &&
                       outline.fmmSuspendedReason === undefined &&
                       canAutoClearExistingSuspension) ||
                     (urlChanged && canAutoClearExistingSuspension) ||
@@ -1742,13 +1892,22 @@ export function importOpml(xml: string): OpmlImportSummary {
                 existing.url;
               nextRedirectedFromUrl =
                 earliestOriginUrl === nextUrl ? null : earliestOriginUrl;
-            } else if (redirectedFromDirective.kind === 'clear') {
-              nextRedirectedFromUrl = null;
-            } else if (redirectedFromDirective.kind === 'set') {
-              nextRedirectedFromUrl =
-                redirectedFromDirective.url === nextUrl
-                  ? null
-                  : redirectedFromDirective.url;
+            } else if (outlineTargetsActiveUrl) {
+              if (redirectedFromDirective.kind === 'clear') {
+                nextRedirectedFromUrl = null;
+              } else if (redirectedFromDirective.kind === 'set') {
+                nextRedirectedFromUrl =
+                  redirectedFromDirective.url === nextUrl
+                    ? null
+                    : redirectedFromDirective.url;
+              }
+            } else if (
+              redirectedFromDirective.kind === 'set' &&
+              (!existingRedirectedFromUrl ||
+                existingRedirectedFromUrl === storedUrl) &&
+              redirectedFromDirective.url !== nextUrl
+            ) {
+              nextRedirectedFromUrl = redirectedFromDirective.url;
             }
 
             const existingSourceMetadata = existing.source_metadata ?? '{}';

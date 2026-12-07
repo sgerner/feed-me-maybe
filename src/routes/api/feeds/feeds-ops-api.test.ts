@@ -318,6 +318,10 @@ describe('feed settings, refresh, and batch APIs', () => {
       requestEvent('DELETE', undefined, { id: 'feed-del' }),
     );
     expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({
+      success: true,
+      deletedArticleIds: ['art-del'],
+    });
     expect(db.prepare('SELECT COUNT(*) AS c FROM jobs').get()).toEqual({
       c: 0,
     });

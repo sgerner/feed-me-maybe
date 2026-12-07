@@ -11,7 +11,7 @@ services:
       - NODE_ENV=production
       - APP_PASSWORD=${APP_PASSWORD:?}
       - APP_SECRET=${APP_SECRET:-}
-      - ORIGIN
+      - ORIGIN=${ORIGIN:-http://localhost:${PORT:-3000}}
       - COOKIE_SECURE
       - DATABASE_URL=/app/data/feed-me-maybe.db
       - HOST=0.0.0.0

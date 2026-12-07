@@ -304,9 +304,182 @@ export function sqlArticleCrawlUnsettled(
   )`;
 }
 
-export function sqlArticlePendingAiEnrichment(articleAlias = 'a'): string {
+export const RECENT_AI_STALE_UPGRADE_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+
+function resolveRecentAiStaleCutoffSql(recentCutoffExpr?: string): string {
+  const trimmed = recentCutoffExpr?.trim();
+  if (trimmed) return trimmed;
+  return `(CAST(unixepoch('subsec') * 1000 AS INTEGER) - ${RECENT_AI_STALE_UPGRADE_WINDOW_MS})`;
+}
+
+export function sqlArticleHasReadableText(articleAlias = 'a'): string {
   return `(
-    (COALESCE(${articleAlias}.read, 0) = 0 OR COALESCE(${articleAlias}.saved, 0) = 1)
+    length(strip_html(COALESCE(${articleAlias}.summary, ''))) > 0
+    OR length(strip_html(COALESCE(${articleAlias}.content, ''))) > 0
+  )`;
+}
+
+export function sqlArticleHasRecentStaleAiUpgrade(
+  articleAlias = 'a',
+  metaAlias = 'am',
+  recentCutoffExpr?: string,
+  options?: { requireNullProcessedAt?: boolean },
+): string {
+  const cutoffSql = resolveRecentAiStaleCutoffSql(recentCutoffExpr);
+  const requireNullProcessedAt = options?.requireNullProcessedAt === true;
+
+  const visibleStaleClause = requireNullProcessedAt
+    ? `(
+        ${metaAlias}.processed_at IS NULL
+        AND (
+          MAX(
+            COALESCE(${articleAlias}.updated_at, 0),
+            COALESCE(${articleAlias}.fetched_at, 0),
+            COALESCE(${metaAlias}.created_at, 0)
+          ) >= ${cutoffSql}
+          OR EXISTS (
+            SELECT 1 FROM jobs c_recent
+            WHERE c_recent.type = 'article_crawl'
+              AND c_recent.status = 'completed'
+              AND CASE WHEN json_valid(c_recent.payload) = 1
+                       THEN json_extract(c_recent.payload, '$.articleId') END = +${articleAlias}.id
+              AND CASE WHEN json_valid(c_recent.result) = 1
+                       THEN json_extract(c_recent.result, '$.upgraded') END = 1
+              AND COALESCE(c_recent.completed_at, c_recent.created_at) >= ${cutoffSql}
+          )
+        )
+      )`
+    : `(
+        (
+          ${metaAlias}.processed_at IS NULL
+          AND (
+            MAX(
+              COALESCE(${articleAlias}.updated_at, 0),
+              COALESCE(${articleAlias}.fetched_at, 0),
+              COALESCE(${metaAlias}.created_at, 0)
+            ) >= ${cutoffSql}
+            OR EXISTS (
+              SELECT 1 FROM jobs c_recent
+              WHERE c_recent.type = 'article_crawl'
+                AND c_recent.status = 'completed'
+                AND CASE WHEN json_valid(c_recent.payload) = 1
+                         THEN json_extract(c_recent.payload, '$.articleId') END = +${articleAlias}.id
+                AND CASE WHEN json_valid(c_recent.result) = 1
+                         THEN json_extract(c_recent.result, '$.upgraded') END = 1
+                AND COALESCE(c_recent.completed_at, c_recent.created_at) >= ${cutoffSql}
+            )
+          )
+        )
+        OR (
+          ${metaAlias}.processed_at IS NOT NULL
+          AND EXISTS (
+            SELECT 1 FROM jobs c_recent
+            WHERE c_recent.type = 'article_crawl'
+              AND c_recent.status = 'completed'
+              AND CASE WHEN json_valid(c_recent.payload) = 1
+                       THEN json_extract(c_recent.payload, '$.articleId') END = +${articleAlias}.id
+              AND CASE WHEN json_valid(c_recent.result) = 1
+                       THEN json_extract(c_recent.result, '$.upgraded') END = 1
+              AND CASE WHEN json_valid(c_recent.result) = 1
+                       THEN json_extract(c_recent.result, '$.source') END IN ('app_open', 'manual', 'archive')
+              AND COALESCE(c_recent.completed_at, c_recent.created_at) > ${metaAlias}.processed_at
+              AND COALESCE(c_recent.completed_at, c_recent.created_at) >= ${cutoffSql}
+          )
+        )
+      )`;
+
+  const hiddenStaleClause = requireNullProcessedAt
+    ? `(
+        ${metaAlias}.processed_at IS NULL
+        AND EXISTS (
+          SELECT 1 FROM jobs ic_recent
+          WHERE ic_recent.type = 'article_crawl'
+            AND ic_recent.status = 'completed'
+            AND CASE WHEN json_valid(ic_recent.payload) = 1
+                     THEN json_extract(ic_recent.payload, '$.articleId') END = +${articleAlias}.id
+            AND CASE WHEN json_valid(ic_recent.result) = 1
+                     THEN json_extract(ic_recent.result, '$.upgraded') END = 1
+            AND CASE WHEN json_valid(ic_recent.result) = 1
+                     THEN json_extract(ic_recent.result, '$.source') END IN ('app_open', 'manual', 'archive')
+            AND COALESCE(ic_recent.completed_at, ic_recent.created_at) >= ${cutoffSql}
+        )
+      )`
+    : `EXISTS (
+        SELECT 1 FROM jobs ic_recent
+        WHERE ic_recent.type = 'article_crawl'
+          AND ic_recent.status = 'completed'
+          AND CASE WHEN json_valid(ic_recent.payload) = 1
+                   THEN json_extract(ic_recent.payload, '$.articleId') END = +${articleAlias}.id
+          AND CASE WHEN json_valid(ic_recent.result) = 1
+                   THEN json_extract(ic_recent.result, '$.upgraded') END = 1
+          AND CASE WHEN json_valid(ic_recent.result) = 1
+                   THEN json_extract(ic_recent.result, '$.source') END IN ('app_open', 'manual', 'archive')
+          AND COALESCE(ic_recent.completed_at, ic_recent.created_at) >= ${cutoffSql}
+          AND (
+            ${metaAlias}.processed_at IS NULL
+            OR COALESCE(ic_recent.completed_at, ic_recent.created_at) > ${metaAlias}.processed_at
+          )
+      )`;
+
+  return `(
+    COALESCE(${articleAlias}.read, 0) = 1
+    AND COALESCE(${articleAlias}.saved, 0) = 0
+    AND ${metaAlias}.analysis_status = 'ready'
+    AND (
+      (
+        COALESCE(${articleAlias}.hidden, 0) = 0
+        AND ${visibleStaleClause}
+      )
+      OR (
+        COALESCE(${articleAlias}.hidden, 0) = 1
+        AND ${hiddenStaleClause}
+      )
+    )
+  )`;
+}
+
+export function sqlArticleEligibleForBackgroundAi(
+  articleAlias = 'a',
+  metaAlias = 'am',
+  recentCutoffExpr?: string,
+): string {
+  return `(
+    (COALESCE(${articleAlias}.hidden, 0) = 0 AND COALESCE(${articleAlias}.read, 0) = 0)
+    OR COALESCE(${articleAlias}.saved, 0) = 1
+    OR ${sqlArticleHasRecentStaleAiUpgrade(articleAlias, metaAlias, recentCutoffExpr)}
+  )`;
+}
+
+function sqlArticleEligibleForPendingAiState(
+  articleAlias: string,
+  recentCutoffExpr?: string,
+): string {
+  return `(
+    (COALESCE(${articleAlias}.hidden, 0) = 0 AND COALESCE(${articleAlias}.read, 0) = 0)
+    OR COALESCE(${articleAlias}.saved, 0) = 1
+    OR EXISTS (
+      SELECT 1 FROM article_ai_metadata am_stale
+      WHERE am_stale.article_id = ${articleAlias}.id
+        AND ${sqlArticleHasRecentStaleAiUpgrade(
+          articleAlias,
+          'am_stale',
+          recentCutoffExpr,
+          { requireNullProcessedAt: true },
+        )}
+    )
+  )`;
+}
+
+export function sqlArticlePendingAiEnrichment(
+  articleAlias = 'a',
+  recentCutoffExpr?: string,
+): string {
+  const stateEligibleSql = sqlArticleEligibleForPendingAiState(
+    articleAlias,
+    recentCutoffExpr,
+  );
+  return `(
+    ${stateEligibleSql}
     AND NOT EXISTS (
       SELECT 1 FROM article_ai_metadata am_done
       WHERE am_done.article_id = ${articleAlias}.id
@@ -314,10 +487,6 @@ export function sqlArticlePendingAiEnrichment(articleAlias = 'a'): string {
           (am_done.analysis_status = 'ready' AND am_done.processed_at IS NOT NULL)
           OR am_done.analysis_status IN ('failed', 'skipped')
         )
-    )
-    AND (
-      length(strip_html(COALESCE(${articleAlias}.summary, ''))) > 0
-      OR length(strip_html(COALESCE(${articleAlias}.content, ''))) > 0
     )
     AND (
       EXISTS (
@@ -349,12 +518,18 @@ export function sqlArticlePendingAiEnrichment(articleAlias = 'a'): string {
           )
       )
     )
+    AND CASE
+          WHEN ${stateEligibleSql}
+          THEN ${sqlArticleHasReadableText(articleAlias)}
+          ELSE 0
+        END = 1
   )`;
 }
 
 export function sqlArticleAiUnsettled(
   articleAlias = 'a',
   activeArticleIdExpr = `+${articleAlias}.id`,
+  recentCutoffExpr?: string,
 ): string {
   return `(
     EXISTS (
@@ -364,14 +539,19 @@ export function sqlArticleAiUnsettled(
         AND CASE WHEN json_valid(ai_active.payload) = 1
                  THEN json_extract(ai_active.payload, '$.articleId') END = ${activeArticleIdExpr}
     )
-    OR ${sqlArticlePendingAiEnrichment(articleAlias)}
+    OR ${sqlArticlePendingAiEnrichment(articleAlias, recentCutoffExpr)}
   )`;
 }
 
 export function sqlArticleAiWaveHeld(
   articleAlias = 'a',
   activeArticleIdExpr = `+${articleAlias}.id`,
+  recentCutoffExpr?: string,
 ): string {
+  const stateEligibleSql = sqlArticleEligibleForPendingAiState(
+    articleAlias,
+    recentCutoffExpr,
+  );
   return `(
     EXISTS (
       SELECT 1 FROM jobs ai_active
@@ -381,11 +561,7 @@ export function sqlArticleAiWaveHeld(
                  THEN json_extract(ai_active.payload, '$.articleId') END = ${activeArticleIdExpr}
     )
     OR (
-      (COALESCE(${articleAlias}.read, 0) = 0 OR COALESCE(${articleAlias}.saved, 0) = 1)
-      AND (
-        length(strip_html(COALESCE(${articleAlias}.summary, ''))) > 0
-        OR length(strip_html(COALESCE(${articleAlias}.content, ''))) > 0
-      )
+      ${stateEligibleSql}
       AND NOT EXISTS (
         SELECT 1 FROM article_ai_metadata am_done
         WHERE am_done.article_id = ${articleAlias}.id
@@ -431,6 +607,11 @@ export function sqlArticleAiWaveHeld(
           )
         )
       )
+      AND CASE
+            WHEN ${stateEligibleSql}
+            THEN ${sqlArticleHasReadableText(articleAlias)}
+            ELSE 0
+          END = 1
     )
   )`;
 }

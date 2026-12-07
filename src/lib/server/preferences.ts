@@ -1923,6 +1923,7 @@ export function restorePreferenceMemoryDeltasBatch(
   const prefById = new Map<string, RestorablePrefRow>();
   const prefByTriple = new Map<string, RestorablePrefRow>();
   const maxArchivedAtByFeature = new Map<string, number>();
+  const userDeletedOriginalIds = new Set<string>();
 
   const registerRow = (row: {
     id: string;
@@ -2009,21 +2010,33 @@ export function restorePreferenceMemoryDeltasBatch(
 
     const archivedRows = db
       .prepare(
-        `SELECT type, label, MAX(archived_at) AS max_archived_at
+        `SELECT original_id,
+                type,
+                label,
+                archive_reason,
+                archived_at
          FROM user_preference_memory_archive
          WHERE archive_reason IN ('user_deleted', 'reset_training')
-           AND (type, label) IN (${placeholders})
-         GROUP BY type, label`,
+           AND (type, label) IN (${placeholders})`,
       )
       .all(...params) as Array<{
+      original_id: string;
       type: string;
       label: string;
-      max_archived_at: number | null;
+      archive_reason: string;
+      archived_at: number | null;
     }>;
     for (const row of archivedRows) {
-      const maxArchivedAt = Number(row.max_archived_at);
-      if (Number.isFinite(maxArchivedAt) && maxArchivedAt > 0) {
-        maxArchivedAtByFeature.set(`${row.type}\0${row.label}`, maxArchivedAt);
+      if (row.archive_reason === 'user_deleted' && row.original_id) {
+        userDeletedOriginalIds.add(row.original_id);
+      }
+      const archivedAt = Number(row.archived_at);
+      if (Number.isFinite(archivedAt) && archivedAt >= 0) {
+        const key = `${row.type}\0${row.label}`;
+        const prev = maxArchivedAtByFeature.get(key);
+        if (prev === undefined || archivedAt > prev) {
+          maxArchivedAtByFeature.set(key, archivedAt);
+        }
       }
     }
   }
@@ -2034,6 +2047,9 @@ export function restorePreferenceMemoryDeltasBatch(
     const updatedDeltas: PreferenceMemoryDelta[] = [];
 
     for (const delta of event.deltas) {
+      if (userDeletedOriginalIds.has(delta.preferenceId)) {
+        continue;
+      }
       const maxArchivedAt = maxArchivedAtByFeature.get(
         `${delta.type}\0${delta.label}`,
       );
@@ -2360,6 +2376,37 @@ export function applyPreferenceModelToArticle(
       .run(now, now, articleId);
     if (updated.changes > 0) {
       db.prepare(
+        `UPDATE user_interactions
+         SET metadata = json_set(
+           CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
+           '$.undone_at',
+           ?
+         )
+         WHERE article_id = ?
+           AND interaction_type = 'hide'
+           AND COALESCE(
+             json_extract(
+               CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
+               '$.auto'
+             ),
+             0
+           ) = 1
+           AND COALESCE(
+             json_extract(
+               CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
+               '$.reason'
+             ),
+             ''
+           ) != 'preference_model'
+           AND COALESCE(
+             json_extract(
+               CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
+               '$.undone_at'
+             ),
+             0
+           ) = 0`,
+      ).run(now, articleId);
+      db.prepare(
         'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
       ).run(
         crypto.randomUUID(),
@@ -2524,7 +2571,8 @@ function getActiveOpenHiddenArticleIds(
   const result = new Set<string>();
   const uniqueIds = [...new Set(articleIds)].filter(Boolean);
   if (!uniqueIds.length) return result;
-  const safeMeta = "CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END";
+  const safeMeta =
+    "CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END";
 
   for (
     let offset = 0;
@@ -2537,16 +2585,18 @@ function getActiveOpenHiddenArticleIds(
         `
         SELECT article_id, interaction_type
         FROM (
-          SELECT article_id, interaction_type,
+          SELECT ui.article_id, ui.interaction_type,
                  ROW_NUMBER() OVER (
-                   PARTITION BY article_id
-                   ORDER BY timestamp DESC, rowid DESC
+                   PARTITION BY ui.article_id
+                   ORDER BY ui.timestamp DESC, ui.rowid DESC
                  ) AS rn
-          FROM user_interactions
-          WHERE article_id IN (${chunk.map(() => '?').join(', ')})
-            AND interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
+          FROM user_interactions ui
+          JOIN articles a ON a.id = ui.article_id
+          WHERE ui.article_id IN (${chunk.map(() => '?').join(', ')})
+            AND COALESCE(a.read, 0) != 0
+            AND ui.interaction_type IN ('hide', 'unhide', 'restore', 'unreject', 'boost')
             AND (
-              interaction_type != 'hide'
+              ui.interaction_type != 'hide'
               OR (
                 COALESCE(json_extract(${safeMeta}, '$.auto'), 0) = 1
                 AND COALESCE(json_extract(${safeMeta}, '$.reason'), '') != 'preference_model'
@@ -2714,18 +2764,24 @@ export function reconcileAutoHiddenArticlesWithDetails(options?: {
   const unhiddenRows: BatchScoringRow[] = [];
   const remainingAutoHiddenRows: BatchScoringRow[] = [];
   const idsToRetractModelHide: string[] = [];
+  const unreadIdsToRetractStrandedOpenHide: string[] = [];
   const unhiddenArticleIds: string[] = [];
   const remainingAutoHiddenIds: string[] = [];
 
   for (const row of activeCandidates) {
     const { id, cleared_at } = row;
+    const isUnread = Number(row.read) === 0;
+    if (isUnread) {
+      unreadIdsToRetractStrandedOpenHide.push(id);
+    }
     const prefState = prefStates.get(id) || {
       adjustment: 0,
       totalNegativeEvidence: 0,
     };
     const shouldStayModelHidden = shouldAutoHideFromPreferenceState(prefState);
+    const isOpenHidden = !isUnread && openHidden.has(id);
 
-    if (cleared_at != null || explicitlyHidden.has(id) || openHidden.has(id)) {
+    if (cleared_at != null || explicitlyHidden.has(id) || isOpenHidden) {
       if (allowUnhide && !shouldStayModelHidden) {
         idsToRetractModelHide.push(id);
       }
@@ -2880,6 +2936,48 @@ export function reconcileAutoHiddenArticlesWithDetails(options?: {
            CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
            '$.reason'
          ) = 'preference_model'
+         AND COALESCE(
+           json_extract(
+             CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
+             '$.undone_at'
+           ),
+           0
+         ) = 0`,
+    ).run(now, ...chunk);
+  }
+
+  for (
+    let offset = 0;
+    offset < unreadIdsToRetractStrandedOpenHide.length;
+    offset += SQLITE_IN_CHUNK_SIZE
+  ) {
+    const chunk = unreadIdsToRetractStrandedOpenHide.slice(
+      offset,
+      offset + SQLITE_IN_CHUNK_SIZE,
+    );
+    db.prepare(
+      `UPDATE user_interactions
+       SET metadata = json_set(
+         CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
+         '$.undone_at',
+         ?
+       )
+       WHERE article_id IN (${chunk.map(() => '?').join(', ')})
+         AND interaction_type = 'hide'
+         AND COALESCE(
+           json_extract(
+             CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
+             '$.auto'
+           ),
+           0
+         ) = 1
+         AND COALESCE(
+           json_extract(
+             CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
+             '$.reason'
+           ),
+           ''
+         ) != 'preference_model'
          AND COALESCE(
            json_extract(
              CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
@@ -3782,6 +3880,54 @@ function autoHideScoredArticlesBatch(
       newlyHiddenIds.push(row.id);
       hiddenIds.add(row.id);
     }
+  }
+
+  const unreadRowIds = new Set(
+    rows.filter((row) => Number(row.read) === 0).map((row) => row.id),
+  );
+  const newlyHiddenUnreadIds = newlyHiddenIds.filter((id) =>
+    unreadRowIds.has(id),
+  );
+  for (
+    let offset = 0;
+    offset < newlyHiddenUnreadIds.length;
+    offset += SQLITE_IN_CHUNK_SIZE
+  ) {
+    const chunk = newlyHiddenUnreadIds.slice(
+      offset,
+      offset + SQLITE_IN_CHUNK_SIZE,
+    );
+    db.prepare(
+      `UPDATE user_interactions
+       SET metadata = json_set(
+         CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
+         '$.undone_at',
+         ?
+       )
+       WHERE article_id IN (${chunk.map(() => '?').join(', ')})
+         AND interaction_type = 'hide'
+         AND COALESCE(
+           json_extract(
+             CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
+             '$.auto'
+           ),
+           0
+         ) = 1
+         AND COALESCE(
+           json_extract(
+             CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
+             '$.reason'
+           ),
+           ''
+         ) != 'preference_model'
+         AND COALESCE(
+           json_extract(
+             CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
+             '$.undone_at'
+           ),
+           0
+         ) = 0`,
+    ).run(now, ...chunk);
   }
 
   for (let offset = 0; offset < newlyHiddenIds.length; offset += 150) {
