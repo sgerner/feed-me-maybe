@@ -17,7 +17,10 @@ import {
   MAX_RETRY_DELAY_MS,
   setProviderCooldown,
 } from '#lib/server/feed/job-queue.ts';
-import { hasUsableProviderAuth } from '#lib/server/ai/credentials.ts';
+import {
+  hasUsableProviderAuth,
+  isProviderCredentialsUnreadable,
+} from '#lib/server/ai/credentials.ts';
 import { isLoopbackUrl } from '#lib/server/network.ts';
 import {
   WEEKLY_DIGEST_SYSTEM_PROMPT,
@@ -762,6 +765,7 @@ function getAiCacheState(
   options: { skipCredentialDecryption?: boolean } = {},
 ): {
   enabled: boolean;
+  credentialsUnreadable: boolean;
   revision: number;
   signature: string;
   configRevision: string;
@@ -794,6 +798,15 @@ function getAiCacheState(
   const aiEnabledSetting = settingsRow?.ai_enabled !== 'false';
   const hasStoredEncryptedCredentials = Boolean(
     config?.api_key_encrypted?.trim() && config?.api_key_nonce?.trim(),
+  );
+  const credentialsUnreadable = Boolean(
+    aiEnabledSetting &&
+    config &&
+    !options.skipCredentialDecryption &&
+    isProviderCredentialsUnreadable(
+      config.api_key_encrypted,
+      config.api_key_nonce,
+    ),
   );
   const enabled =
     aiEnabledSetting &&
@@ -831,6 +844,7 @@ function getAiCacheState(
 
   return {
     enabled,
+    credentialsUnreadable,
     revision,
     signature: JSON.stringify({
       provider_id: config?.provider_id ?? '',
@@ -1392,7 +1406,10 @@ function saveCache(
   db: ReturnType<typeof getDb>,
   key: string,
   cache: DigestCachePayload,
+  options?: { credentialsUnreadable?: boolean },
 ): void {
+  if (options?.credentialsUnreadable) return;
+
   const existing = loadCache(db, key);
   const existingIsAi = isPreservedAiCachePayload(existing);
   let nextPayload: DigestCachePayload;
@@ -3488,9 +3505,7 @@ export async function getWeeklyDigestArticles(
     windowEndLabel,
     now,
   );
-  const aiState = getAiCacheState(db, {
-    skipCredentialDecryption: isEmptyWindow,
-  });
+  const aiState = getAiCacheState(db);
   const signature = hashArticles(
     promptCandidate.includedArticles,
     clusterLookup(clusters),
@@ -3509,7 +3524,7 @@ export async function getWeeklyDigestArticles(
     aiGenerated: boolean;
   } | null = null;
 
-  if (cacheEntry) {
+  if (cacheEntry && !aiState.credentialsUnreadable) {
     if (
       isEmptyWindow &&
       cacheEntry.source === 'empty' &&
@@ -3707,33 +3722,39 @@ export async function getWeeklyDigestArticles(
 
         const existingCache = loadCache(db, activeCacheKey);
         const preservesExistingAiBriefing = Boolean(
-          source === 'fallback' &&
-          existingCache &&
-          isPreservedAiCachePayload(existingCache) &&
-          (aiState.enabled ||
-            existingCache.signature === signature ||
-            forceRefresh),
+          aiState.credentialsUnreadable ||
+          (source === 'fallback' &&
+            existingCache &&
+            isPreservedAiCachePayload(existingCache) &&
+            (aiState.enabled ||
+              existingCache.signature === signature ||
+              forceRefresh)),
         );
 
         const persistedClusters = compactDigestClusters(clusters);
 
-        saveCache(db, activeCacheKey, {
-          signature,
-          generatedAt: now,
-          windowDays,
-          ...(category ? { category } : {}),
-          ...(feedId ? { feedId } : {}),
-          articleIds,
-          clusters: persistedClusters,
-          deduplicatedArticles: representatives.length,
-          raw: persistedRaw,
-          source,
-          revision: startedRevision,
-          aiAttempted: aiState.enabled,
-          ...(aiState.enabled && source === 'fallback'
-            ? { aiConfigRevision: startedConfigRevision }
-            : {}),
-        });
+        saveCache(
+          db,
+          activeCacheKey,
+          {
+            signature,
+            generatedAt: now,
+            windowDays,
+            ...(category ? { category } : {}),
+            ...(feedId ? { feedId } : {}),
+            articleIds,
+            clusters: persistedClusters,
+            deduplicatedArticles: representatives.length,
+            raw: persistedRaw,
+            source,
+            revision: startedRevision,
+            aiAttempted: aiState.enabled,
+            ...(aiState.enabled && source === 'fallback'
+              ? { aiConfigRevision: startedConfigRevision }
+              : {}),
+          },
+          { credentialsUnreadable: aiState.credentialsUnreadable },
+        );
 
         const shouldSkipFallbackHistory =
           preservesExistingAiBriefing ||

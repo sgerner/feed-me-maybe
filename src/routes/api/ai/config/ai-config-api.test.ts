@@ -2863,4 +2863,246 @@ describe('AI configuration API', () => {
       expect(payload.recentFailures[0].analysis_error).not.toContain(secret);
     }
   });
+
+  it('rejects partial, cross-provider, and retryFailed requests with HTTP 409 when any stored provider_configs row fails decryption, preserves CLOUDFLARE_ACCOUNT_ID and single-secret verification, and resets cleanly on clear', async () => {
+    const cryptoNode = await import('node:crypto');
+    const { getProvider } = await import('#lib/server/ai/models-dev.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const {
+      AI_SECRET_KEY_FINGERPRINT_SETTING,
+      decryptProviderCredentials,
+      getAiSecretKeyFingerprint,
+    } = await import('#lib/server/ai/credentials.ts');
+    const db = getDb();
+
+    const post = (payload: Record<string, unknown>) =>
+      POST({
+        request: new Request('http://localhost/api/ai/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        }),
+        locals: { sessionId: 'test-session' },
+      } as Parameters<typeof POST>[0]);
+
+    vi.mocked(getProvider).mockImplementation(async (id: string) => {
+      if (id === 'cloudflare-workers-ai') {
+        return {
+          id,
+          name: 'Cloudflare Workers AI',
+          baseUrl: 'https://api.cloudflare.com/client/v4',
+          requiredEnvVars: ['CLOUDFLARE_ACCOUNT_ID', 'CLOUDFLARE_API_TOKEN'],
+          models: [
+            {
+              id: '@cf/meta/llama-3.1-8b-instruct',
+              name: 'Llama 3.1 8B',
+              contextWindow: 32_000,
+              inputPrice: 0,
+              outputPrice: 0,
+            },
+            {
+              id: '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
+              name: 'Llama 3.3 70B',
+              contextWindow: 64_000,
+              inputPrice: 0,
+              outputPrice: 0,
+            },
+          ],
+        };
+      }
+      return defaultGetProvider(id);
+    });
+
+    const verifySingleSecretProviderRows = (secret: string): number => {
+      const key = cryptoNode.default
+        .createHash('sha256')
+        .update(secret)
+        .digest();
+      const rows = db
+        .prepare(
+          `SELECT id, provider_id, api_key_encrypted, api_key_nonce
+           FROM provider_configs
+           WHERE COALESCE(api_key_encrypted, '') != ''
+              OR COALESCE(api_key_nonce, '') != ''`,
+        )
+        .all() as Array<{
+        id: string;
+        provider_id: string;
+        api_key_encrypted: string | null;
+        api_key_nonce: string | null;
+      }>;
+      for (const row of rows) {
+        const encrypted = String(row.api_key_encrypted ?? '');
+        const nonceHex = String(row.api_key_nonce ?? '');
+        const nonce = Buffer.from(nonceHex, 'hex');
+        const authTag = Buffer.from(encrypted.slice(-32), 'hex');
+        const ciphertext = encrypted.slice(0, -32);
+        const decipher = cryptoNode.default.createDecipheriv(
+          'aes-256-gcm',
+          key,
+          nonce,
+        );
+        decipher.setAuthTag(authTag);
+        decipher.update(ciphertext, 'hex', 'utf8');
+        decipher.final('utf8');
+      }
+      return rows.length;
+    };
+
+    const previousSecret = process.env.APP_SECRET;
+    const secretA = 's'.repeat(32);
+    const secretB = 't'.repeat(32);
+
+    try {
+      process.env.APP_SECRET = secretA;
+      const expectedFpA = getAiSecretKeyFingerprint();
+
+      // 1. Save Cloudflare multi-field credentials and also save OpenRouter so Cloudflare becomes disabled (enabled = 0)
+      const saveCloudflare = await post({
+        providerId: 'cloudflare-workers-ai',
+        modelId: '@cf/meta/llama-3.1-8b-instruct',
+        config: {
+          CLOUDFLARE_ACCOUNT_ID: 'cf-account-preserved-123',
+          CLOUDFLARE_API_TOKEN: 'cf-initial-token',
+        },
+      });
+      expect(saveCloudflare.status).toBe(200);
+
+      const saveOpenRouter = await post({
+        providerId: 'openrouter',
+        modelId: 'openrouter/auto',
+        config: { OPENROUTER_API_KEY: 'or-initial-token' },
+      });
+      expect(saveOpenRouter.status).toBe(200);
+
+      const storedFpA = db
+        .prepare('SELECT value FROM app_settings WHERE key = ?')
+        .pluck()
+        .get(AI_SECRET_KEY_FINGERPRINT_SETTING) as string | undefined;
+      expect(storedFpA).toBe(expectedFpA);
+      expect(storedFpA).not.toContain(secretA);
+      expect(verifySingleSecretProviderRows(secretA)).toBe(2);
+
+      const snapshotBeforeMismatch = db
+        .prepare(
+          'SELECT id, provider_id, model_id, api_key_encrypted, api_key_nonce, enabled, updated_at FROM provider_configs ORDER BY provider_id ASC',
+        )
+        .all();
+
+      // 2. Simulate restored backup with mismatched APP_SECRET
+      process.env.APP_SECRET = secretB;
+
+      // Partial save rotating CLOUDFLARE_API_TOKEN must NOT drop CLOUDFLARE_ACCOUNT_ID or split keys
+      const partialCloudflare = await post({
+        providerId: 'cloudflare-workers-ai',
+        modelId: '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
+        config: { CLOUDFLARE_API_TOKEN: 'cf-replacement-token' },
+      });
+      expect(partialCloudflare.status).toBe(409);
+      const partialErr = (await partialCloudflare.json()).error as string;
+      expect(partialErr).toContain('Restore APP_SECRET or clear');
+
+      // Model-only save on active provider must also fail with 409
+      const modelOnly = await post({
+        providerId: 'openrouter',
+        modelId: 'openrouter/auto',
+        config: {},
+      });
+      expect(modelOnly.status).toBe(409);
+
+      // Saving a brand-new provider while disabled rows remain unreadable must also fail with 409 (no split-key rows)
+      const splitProvider = await post({
+        providerId: 'deepseek',
+        modelId: 'deepseek-chat',
+        config: { DEEPSEEK_API_KEY: 'ds-new-secret-key' },
+      });
+      expect(splitProvider.status).toBe(409);
+
+      // Even if active row is keyless, a disabled unreadable row still blocks saves with 409
+      db.prepare(
+        "UPDATE provider_configs SET api_key_encrypted = '', api_key_nonce = '', custom_base_url = 'http://127.0.0.1:11434/v1' WHERE provider_id = 'openrouter'",
+      ).run();
+      const disabledRowConflict = await post({
+        providerId: 'openrouter',
+        modelId: 'openrouter/auto',
+        customBaseUrl: 'http://127.0.0.1:11434/v1',
+        config: {},
+      });
+      expect(disabledRowConflict.status).toBe(409);
+
+      // Restore exact pre-test OpenRouter ciphertext and verify retryFailed also returns actionable 409
+      const origOpenRouter = snapshotBeforeMismatch.find(
+        (r: unknown) =>
+          (r as { provider_id: string }).provider_id === 'openrouter',
+      ) as { api_key_encrypted: string; api_key_nonce: string };
+      db.prepare(
+        "UPDATE provider_configs SET api_key_encrypted = ?, api_key_nonce = ?, custom_base_url = NULL WHERE provider_id = 'openrouter'",
+      ).run(origOpenRouter.api_key_encrypted, origOpenRouter.api_key_nonce);
+
+      const retryDuringMismatch = await post({ retryFailed: true });
+      expect(retryDuringMismatch.status).toBe(409);
+      expect((await retryDuringMismatch.json()).error).toContain(
+        'Restore APP_SECRET or clear',
+      );
+
+      // Neither CLOUDFLARE_ACCOUNT_ID nor disabled/active rows were mutated
+      expect(
+        db
+          .prepare(
+            'SELECT id, provider_id, model_id, api_key_encrypted, api_key_nonce, enabled, updated_at FROM provider_configs ORDER BY provider_id ASC',
+          )
+          .all(),
+      ).toEqual(snapshotBeforeMismatch);
+
+      // Restoring secretA proves all rows still pass docs/backup-restore.md single-secret verification and preserve CLOUDFLARE_ACCOUNT_ID
+      process.env.APP_SECRET = secretA;
+      expect(verifySingleSecretProviderRows(secretA)).toBe(2);
+      const cfRow = db
+        .prepare(
+          "SELECT api_key_encrypted, api_key_nonce FROM provider_configs WHERE provider_id = 'cloudflare-workers-ai'",
+        )
+        .get() as { api_key_encrypted: string; api_key_nonce: string };
+      expect(
+        decryptProviderCredentials(
+          cfRow.api_key_encrypted,
+          cfRow.api_key_nonce,
+        ),
+      ).toEqual({
+        CLOUDFLARE_ACCOUNT_ID: 'cf-account-preserved-123',
+        CLOUDFLARE_API_TOKEN: 'cf-initial-token',
+      });
+
+      // 3. Operator without original secretA clears saved settings under secretB and saves cleanly
+      process.env.APP_SECRET = secretB;
+      const expectedFpB = getAiSecretKeyFingerprint();
+      const clearRes = await post({ clear: true });
+      expect(clearRes.status).toBe(200);
+      expect(await clearRes.json()).toEqual({ success: true, cleared: true });
+      expect(
+        db.prepare('SELECT COUNT(*) AS count FROM provider_configs').get(),
+      ).toEqual({ count: 0 });
+      expect(
+        db
+          .prepare('SELECT value FROM app_settings WHERE key = ?')
+          .get(AI_SECRET_KEY_FINGERPRINT_SETTING),
+      ).toBeUndefined();
+
+      const freshSaveUnderB = await post({
+        providerId: 'deepseek',
+        modelId: 'deepseek-chat',
+        config: { DEEPSEEK_API_KEY: 'ds-fresh-after-clear' },
+      });
+      expect(freshSaveUnderB.status).toBe(200);
+      expect(
+        db
+          .prepare('SELECT value FROM app_settings WHERE key = ?')
+          .pluck()
+          .get(AI_SECRET_KEY_FINGERPRINT_SETTING),
+      ).toBe(expectedFpB);
+      expect(verifySingleSecretProviderRows(secretB)).toBe(1);
+    } finally {
+      if (previousSecret === undefined) delete process.env.APP_SECRET;
+      else process.env.APP_SECRET = previousSecret;
+    }
+  });
 });

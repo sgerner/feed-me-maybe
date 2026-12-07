@@ -19,6 +19,11 @@ import { isRankingProviderConfigured } from '#lib/server/ai/jev.ts';
 import { hasArticleAnalysisText } from '#lib/server/ai/prompts.ts';
 import { getAiConfigRevision } from '#lib/server/ai/config-revision.ts';
 import {
+  AI_SECRET_KEY_FINGERPRINT_SETTING,
+  getAiSecretKeyFingerprint,
+  isProviderCredentialsUnreadable,
+} from '#lib/server/ai/credentials.ts';
+import {
   canAnalyzeExistingArticle,
   hasInteractiveCrawlUpgrade,
   settlePendingAiMetadataAsSkipped,
@@ -102,6 +107,57 @@ const DEFAULT_RETRY_BASE_MS = 30 * 1000;
 export const MAX_RETRY_DELAY_MS = DEFAULT_MAX_RETRY_DELAY_MS;
 const FAILED_JEV_BACKFILL_COOLDOWN_MS = MAX_RETRY_DELAY_MS;
 export const FAILED_AI_BACKFILL_COOLDOWN_MS = MAX_RETRY_DELAY_MS;
+const AI_COOLDOWN_SECRET_FINGERPRINT_SETTING =
+  'provider_cooldown_ai_process_secret_fingerprint';
+
+function hasUnreadableActiveAiCredentials(db = getDb()): boolean {
+  const setting = db
+    .prepare("SELECT value FROM app_settings WHERE key = 'ai_enabled'")
+    .get() as { value: string } | undefined;
+  if (setting?.value === 'false') return false;
+  const config = db
+    .prepare(
+      `SELECT api_key_encrypted, api_key_nonce
+       FROM provider_configs WHERE enabled = 1
+       ORDER BY updated_at DESC, id DESC LIMIT 1`,
+    )
+    .get() as
+    | { api_key_encrypted: string | null; api_key_nonce: string | null }
+    | undefined;
+  return Boolean(
+    config &&
+    isProviderCredentialsUnreadable(
+      config.api_key_encrypted,
+      config.api_key_nonce,
+    ),
+  );
+}
+
+function readStoredAiSecretFingerprint(db = getDb()): string {
+  const row = db
+    .prepare('SELECT value FROM app_settings WHERE key = ?')
+    .get(AI_SECRET_KEY_FINGERPRINT_SETTING) as
+    { value: string | null } | undefined;
+  return typeof row?.value === 'string' ? row.value.trim() : '';
+}
+
+function sqlAiJobMatchesSecretContext(alias: string): string {
+  const recordedExpr = `COALESCE(
+    NULLIF(TRIM(CASE WHEN json_valid(${alias}.result) = 1 THEN json_extract(${alias}.result, '$.secretFingerprint') END), ''),
+    NULLIF(TRIM(CASE WHEN json_valid(${alias}.payload) = 1 THEN json_extract(${alias}.payload, '$.secretFingerprint') END), '')
+  )`;
+  return `(
+    (SELECT current_fp FROM secret_ctx) = ''
+    OR (
+      (${recordedExpr}) IS NOT NULL
+      AND (${recordedExpr}) = (SELECT current_fp FROM secret_ctx)
+    )
+    OR (
+      (${recordedExpr}) IS NULL
+      AND (SELECT secret_changed FROM secret_ctx) = 0
+    )
+  )`;
+}
 
 type JobStatus = 'queued' | 'processing' | 'completed' | 'failed';
 
@@ -233,6 +289,7 @@ export type AiProcessJobPayload = {
   feedId?: string;
   aiBackfillRecovery?: boolean;
   interactive?: boolean;
+  secretFingerprint?: string;
 };
 
 type JevProcessJobPayload = {
@@ -8271,6 +8328,30 @@ export function enqueueAiBackfill(
 
   return db
     .transaction(() => {
+      const currentSecretFingerprint = getAiSecretKeyFingerprint();
+      const storedSecretFingerprint = readStoredAiSecretFingerprint(db);
+      const secretFingerprintChanged = Boolean(
+        currentSecretFingerprint &&
+        storedSecretFingerprint &&
+        storedSecretFingerprint !== currentSecretFingerprint,
+      );
+      if (secretFingerprintChanged) {
+        db.prepare('DELETE FROM app_settings WHERE key IN (?, ?)').run(
+          `provider_cooldown_${AI_PROCESS_JOB_TYPE}`,
+          AI_COOLDOWN_SECRET_FINGERPRINT_SETTING,
+        );
+      }
+      if (
+        currentSecretFingerprint &&
+        storedSecretFingerprint !== currentSecretFingerprint
+      ) {
+        db.prepare(
+          `INSERT INTO app_settings (key, value, updated_at)
+           VALUES (?, ?, ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+        ).run(AI_SECRET_KEY_FINGERPRINT_SETTING, currentSecretFingerprint, now);
+      }
+
       if (
         onlyWhenIdle &&
         getProviderCooldown(AI_PROCESS_JOB_TYPE, db, now) > now
@@ -8293,7 +8374,10 @@ export function enqueueAiBackfill(
 
       const candidates = db
         .prepare(
-          `SELECT id, feed_id, title, author, categories, summary, content,
+          `WITH secret_ctx(current_fp, secret_changed) AS (
+             SELECT ?, ?
+           )
+           SELECT id, feed_id, title, author, categories, summary, content,
                   hidden, saved, metadata_id, metadata_created_at,
                   analysis_status, processed_at, ai_backfill_recovery
            FROM (
@@ -8302,13 +8386,25 @@ export function enqueueAiBackfill(
                     am.id AS metadata_id, am.created_at AS metadata_created_at,
                     am.analysis_status, am.processed_at,
                     CASE WHEN (
-                      am.analysis_status = 'failed'
+                      (
+                        am.analysis_status = 'failed'
+                        AND (SELECT secret_changed FROM secret_ctx) = 0
+                        AND NOT EXISTS (
+                          SELECT 1 FROM jobs j_prev_mismatch
+                          WHERE j_prev_mismatch.type = 'ai_process'
+                            AND j_prev_mismatch.status = 'failed'
+                            AND CASE WHEN json_valid(j_prev_mismatch.payload) = 1
+                                     THEN json_extract(j_prev_mismatch.payload, '$.articleId') END = +a.id
+                            AND NOT ${sqlAiJobMatchesSecretContext('j_prev_mismatch')}
+                        )
+                      )
                       OR EXISTS (
                         SELECT 1 FROM jobs j_prev_fail
                         WHERE j_prev_fail.type = ?
                           AND j_prev_fail.status = 'failed'
                           AND CASE WHEN json_valid(j_prev_fail.payload) = 1
                                    THEN json_extract(j_prev_fail.payload, '$.articleId') END = +a.id
+                          AND ${sqlAiJobMatchesSecretContext('j_prev_fail')}
                       )
                     ) THEN 1 ELSE 0 END AS ai_backfill_recovery,
                     ROW_NUMBER() OVER (
@@ -8398,6 +8494,7 @@ export function enqueueAiBackfill(
                          AND ai_prior_fail.status = 'failed'
                          AND CASE WHEN json_valid(ai_prior_fail.payload) = 1
                                   THEN json_extract(ai_prior_fail.payload, '$.articleId') END = +a.id
+                         AND ${sqlAiJobMatchesSecretContext('ai_prior_fail')}
                      )
                    )
                  ))
@@ -8431,7 +8528,16 @@ export function enqueueAiBackfill(
                  OR (
                    NOT (
                      am.analysis_status = 'failed'
+                     AND (SELECT secret_changed FROM secret_ctx) = 0
                      AND COALESCE(am.processed_at, am.created_at, 0) > ?
+                     AND NOT EXISTS (
+                       SELECT 1 FROM jobs ai_meta_mismatch
+                       WHERE ai_meta_mismatch.type = 'ai_process'
+                         AND ai_meta_mismatch.status = 'failed'
+                         AND CASE WHEN json_valid(ai_meta_mismatch.payload) = 1
+                                  THEN json_extract(ai_meta_mismatch.payload, '$.articleId') END = +a.id
+                         AND NOT ${sqlAiJobMatchesSecretContext('ai_meta_mismatch')}
+                     )
                    )
                    AND NOT EXISTS (
                      SELECT 1 FROM jobs ai_fail
@@ -8439,6 +8545,7 @@ export function enqueueAiBackfill(
                        AND ai_fail.status = 'failed'
                        AND CASE WHEN json_valid(ai_fail.payload) = 1
                                 THEN json_extract(ai_fail.payload, '$.articleId') END = +a.id
+                       AND ${sqlAiJobMatchesSecretContext('ai_fail')}
                        AND (
                          COALESCE(ai_fail.completed_at, ai_fail.created_at) > ?
                          OR CASE WHEN json_valid(ai_fail.payload) = 1
@@ -8452,6 +8559,8 @@ export function enqueueAiBackfill(
            LIMIT ?`,
         )
         .all(
+          currentSecretFingerprint,
+          secretFingerprintChanged ? 1 : 0,
           AI_PROCESS_JOB_TYPE,
           includeFailed ? 1 : 0,
           includeFailed ? 1 : 0,
@@ -8549,6 +8658,9 @@ export function enqueueAiBackfill(
             ...(interactive ? { interactive: true } : {}),
             ...(onlyWhenIdle && article.ai_backfill_recovery
               ? { aiBackfillRecovery: true }
+              : {}),
+            ...(currentSecretFingerprint
+              ? { secretFingerprint: currentSecretFingerprint }
               : {}),
           } satisfies AiProcessJobPayload,
           maxAttempts: DEFAULT_AI_PROCESS_MAX_ATTEMPTS,
@@ -8924,6 +9036,42 @@ export function getProviderCooldown(
   if (!isAiCooldownJobType(type)) {
     return rawDue;
   }
+  if (type === AI_PROCESS_JOB_TYPE && rawDue > now) {
+    const currentFp = getAiSecretKeyFingerprint();
+    if (currentFp) {
+      const fpRows = db
+        .prepare('SELECT key, value FROM app_settings WHERE key IN (?, ?)')
+        .all(
+          AI_COOLDOWN_SECRET_FINGERPRINT_SETTING,
+          AI_SECRET_KEY_FINGERPRINT_SETTING,
+        ) as Array<{ key: string; value: string | null }>;
+      let cooldownFp = '';
+      let savedFp = '';
+      for (const fpRow of fpRows) {
+        if (fpRow.key === AI_COOLDOWN_SECRET_FINGERPRINT_SETTING) {
+          cooldownFp = (fpRow.value ?? '').trim();
+        } else if (fpRow.key === AI_SECRET_KEY_FINGERPRINT_SETTING) {
+          savedFp = (fpRow.value ?? '').trim();
+        }
+      }
+      const mismatchedFp = cooldownFp
+        ? cooldownFp !== currentFp
+        : Boolean(savedFp && savedFp !== currentFp);
+      if (mismatchedFp && isAiProcessingConfigured(db)) {
+        try {
+          if (!db.readonly) {
+            db.prepare('DELETE FROM app_settings WHERE key IN (?, ?)').run(
+              key,
+              AI_COOLDOWN_SECRET_FINGERPRINT_SETTING,
+            );
+          }
+        } catch {
+          // Ignore read-side self-heal errors on busy/readonly handles.
+        }
+        return 0;
+      }
+    }
+  }
   const maxDue = now + MAX_RETRY_DELAY_MS;
   if (rawDue > maxDue) {
     try {
@@ -8966,6 +9114,15 @@ export function setProviderCooldown(
          ),
          updated_at = excluded.updated_at`,
     ).run(key, String(cappedRetryAt), now, maxDue, maxDue);
+    if (type === AI_PROCESS_JOB_TYPE) {
+      const currentFp = getAiSecretKeyFingerprint();
+      if (currentFp) {
+        db.prepare(
+          `INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+        ).run(AI_COOLDOWN_SECRET_FINGERPRINT_SETTING, currentFp, now);
+      }
+    }
     return;
   }
   db.prepare(
@@ -10148,8 +10305,9 @@ function failOrRetryJob(
   const failedAt = Math.max(now, job.startedAt ?? 0);
   if (
     job.type === AI_PROCESS_JOB_TYPE &&
-    startedAiRevision !== null &&
-    getAiConfigRevision(db) !== startedAiRevision
+    ((startedAiRevision !== null &&
+      getAiConfigRevision(db) !== startedAiRevision) ||
+      hasUnreadableActiveAiCredentials(db))
   ) {
     return requeueStaleAiJob(job, failedAt, db) ? 'retried' : 'superseded';
   }
@@ -10251,10 +10409,14 @@ function failOrRetryJob(
     effectiveRetryAt !== undefined &&
     effectiveRetryAt > failedAt;
 
+  const aiSecretFingerprint =
+    job.type === AI_PROCESS_JOB_TYPE ? getAiSecretKeyFingerprint() : '';
+
   const failureResult: Record<string, unknown> = {
     ...(permanentFlag ? { permanent: true } : {}),
     ...(truncationFlag ? { truncation: true } : {}),
     ...(hasUnexpiredRetryAt ? { retryAt: effectiveRetryAt } : {}),
+    ...(aiSecretFingerprint ? { secretFingerprint: aiSecretFingerprint } : {}),
     ...(isCrawl
       ? {
           retryable: crawlRetryable,
@@ -10273,6 +10435,7 @@ function failOrRetryJob(
 
   const requeueResult: Record<string, unknown> = {
     ...(effectiveRetryAt !== undefined ? { retryAt: effectiveRetryAt } : {}),
+    ...(aiSecretFingerprint ? { secretFingerprint: aiSecretFingerprint } : {}),
     ...(isCrawl && httpStatus !== undefined ? { httpStatus } : {}),
   };
 
@@ -10925,7 +11088,8 @@ async function settleClaimedJobWithOutput(
     const finishNow = getNow();
     if (
       startedAiRevision !== null &&
-      getAiConfigRevision() !== startedAiRevision
+      (getAiConfigRevision() !== startedAiRevision ||
+        hasUnreadableActiveAiCredentials())
     ) {
       if (output.skipped === true) {
         return {

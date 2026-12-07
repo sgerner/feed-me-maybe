@@ -23,10 +23,14 @@ import {
 } from '#lib/server/feed/job-queue.ts';
 import { wakePoller } from '#lib/server/poller.ts';
 import {
+  AI_SECRET_KEY_FINGERPRINT_SETTING,
   decryptProviderCredentials,
+  getAiSecretKeyFingerprint,
   hasProviderCredentials,
   hasUsableProviderAuth,
+  isProviderCredentialsUnreadable,
   mergeProviderCredentials,
+  UNREADABLE_AI_CREDENTIALS_ERROR,
 } from '#lib/server/ai/credentials.ts';
 import { advanceAiConfigRevision } from '#lib/server/ai/config-revision.ts';
 import {
@@ -80,6 +84,18 @@ export const POST: RequestHandler = async ({ request, locals }) => {
           api_key_nonce: string | null;
         }
       | undefined;
+    if (
+      activeConfig &&
+      isProviderCredentialsUnreadable(
+        activeConfig.api_key_encrypted,
+        activeConfig.api_key_nonce,
+      )
+    ) {
+      return Response.json(
+        { error: UNREADABLE_AI_CREDENTIALS_ERROR },
+        { status: 409 },
+      );
+    }
     if (
       !activeConfig ||
       !hasUsableProviderAuth(
@@ -417,6 +433,10 @@ export const POST: RequestHandler = async ({ request, locals }) => {
         ).run(`${currentActive.provider_id}\n${currentActive.model_id}`, now);
       }
       const deleted = db.prepare('DELETE FROM provider_configs').run();
+      db.prepare(
+        `DELETE FROM app_settings
+         WHERE key IN (?, 'provider_cooldown_ai_process_secret_fingerprint')`,
+      ).run(AI_SECRET_KEY_FINGERPRINT_SETTING);
       clearPersistedPromptSnapshots(db);
       if (deleted.changes > 0) {
         advanceAiConfigRevision(now, db);
@@ -475,6 +495,16 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     api_key_encrypted: string | null;
     api_key_nonce: string | null;
   }>;
+  if (
+    allConfigRows.some((row) =>
+      isProviderCredentialsUnreadable(row.api_key_encrypted, row.api_key_nonce),
+    )
+  ) {
+    return Response.json(
+      { error: UNREADABLE_AI_CREDENTIALS_ERROR },
+      { status: 409 },
+    );
+  }
   const previousActive = allConfigRows.find((row) => row.enabled === 1);
   const existingRows = allConfigRows.filter(
     (row) => row.provider_id === providerIdValue,
@@ -645,7 +675,27 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       JSON.stringify(credentialsToStore);
 
   const now = Date.now();
+  const secretFingerprint = getAiSecretKeyFingerprint();
+  let conflictDetectedInTx = false;
   db.transaction(() => {
+    const currentRows = db
+      .prepare('SELECT api_key_encrypted, api_key_nonce FROM provider_configs')
+      .all() as Array<{
+      api_key_encrypted: string | null;
+      api_key_nonce: string | null;
+    }>;
+    if (
+      currentRows.some((row) =>
+        isProviderCredentialsUnreadable(
+          row.api_key_encrypted,
+          row.api_key_nonce,
+        ),
+      )
+    ) {
+      conflictDetectedInTx = true;
+      return;
+    }
+
     let activeId: string;
     if (existing) {
       activeId = existing.id;
@@ -692,6 +742,20 @@ export const POST: RequestHandler = async ({ request, locals }) => {
        VALUES ('ai_last_configured_model', ?, ?)
        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
     ).run(nextModelKey, now);
+    if (secretFingerprint) {
+      db.prepare(
+        `INSERT INTO app_settings (key, value, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+      ).run(AI_SECRET_KEY_FINGERPRINT_SETTING, secretFingerprint, now);
+    } else {
+      db.prepare('DELETE FROM app_settings WHERE key = ?').run(
+        AI_SECRET_KEY_FINGERPRINT_SETTING,
+      );
+    }
+    db.prepare(
+      "DELETE FROM app_settings WHERE key = 'provider_cooldown_ai_process_secret_fingerprint'",
+    ).run();
 
     if (configChanged) {
       advanceAiConfigRevision(now, db);
@@ -761,6 +825,12 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       ).run();
     }
   })();
+  if (conflictDetectedInTx) {
+    return Response.json(
+      { error: UNREADABLE_AI_CREDENTIALS_ERROR },
+      { status: 409 },
+    );
+  }
 
   enqueueAiBackfill({ limit: 25 });
   wakePoller();

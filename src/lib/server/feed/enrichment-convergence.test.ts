@@ -1328,5 +1328,213 @@ describe(
         1,
       );
     });
+
+    it('sends zero loopback HTTP calls during an APP_SECRET mismatch and retries articles with mismatched-fingerprint aiBackfillRecovery exclusions once APP_SECRET matches', async () => {
+      const { getDb } = await import('#lib/server/db/index.ts');
+      const { AI_SECRET_KEY_FINGERPRINT_SETTING, getAiSecretKeyFingerprint } =
+        await import('#lib/server/ai/credentials.ts');
+      const {
+        AI_PROCESS_JOB_TYPE,
+        enqueueAiBackfill,
+        getProviderCooldown,
+        refillAiBackfillWave,
+        runDueJobs,
+        setProviderCooldown,
+      } = await import('./job-queue');
+      const db = getDb();
+      const now = Date.now();
+      const previousSecret = process.env.APP_SECRET;
+      const secretA = 'm'.repeat(32);
+      const secretB = 'n'.repeat(32);
+
+      const dns = await import('node:dns/promises');
+      vi.spyOn(dns.default, 'lookup').mockResolvedValue([
+        { address: '127.0.0.1', family: 4 },
+      ] as never);
+
+      let loopbackFetchCount = 0;
+      const seenAuthHeaders: Array<string | null> = [];
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: unknown, init?: RequestInit) => {
+          const url = String(input);
+          if (url.startsWith('http://127.0.0.1:11434/v1')) {
+            loopbackFetchCount += 1;
+            seenAuthHeaders.push(
+              new Headers(init?.headers).get('authorization'),
+            );
+            const bodyObj = JSON.parse(
+              typeof init?.body === 'string' ? init.body : '{}',
+            ) as { messages?: Array<{ role: string; content: string }> };
+            const userJson =
+              bodyObj.messages?.find((m) => m.role === 'user')?.content || '{}';
+            const parsedUser = JSON.parse(userJson) as { title?: string };
+            return new Response(
+              JSON.stringify({
+                model: 'llama3.2:latest',
+                usage: { prompt_tokens: 100, completion_tokens: 50 },
+                choices: [
+                  {
+                    finish_reason: 'stop',
+                    message: {
+                      content: JSON.stringify({
+                        summary: `Loopback enriched summary for ${parsedUser.title || 'story'}`,
+                        topics: ['distributed_systems', 'databases'],
+                        entities: ['SQLite'],
+                        contentType: 'analysis',
+                        relevanceScore: 0.85,
+                        noveltyScore: 0.75,
+                        qualityScore: 0.9,
+                        signals: ['technical_depth', 'specific_details'],
+                      }),
+                    },
+                  },
+                ],
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+          return Response.json({ score: 0.8 });
+        }),
+      );
+
+      try {
+        process.env.APP_SECRET = secretA;
+        const fpA = getAiSecretKeyFingerprint();
+        await postAiConfig({
+          providerId: 'custom',
+          modelId: 'llama3.2:latest',
+          customBaseUrl: 'http://127.0.0.1:11434/v1',
+          config: { apiKey: 'loopback-gateway-secret' },
+        });
+        // Clear initial backfill jobs before seeding test articles
+        db.prepare('DELETE FROM jobs').run();
+
+        db.prepare(
+          `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at)
+           VALUES ('feed-mismatch-loopback', 'https://loopback-test.example/rss', 'Loopback Feed', 1, 0, ?, ?)`,
+        ).run(now - 10_000, now - 10_000);
+
+        const insArticle = db.prepare(
+          `INSERT INTO articles (id, feed_id, guid, url, title, summary, content, read, saved, fetched_at, created_at, updated_at)
+           VALUES (?, 'feed-mismatch-loopback', ?, ?, ?, ?, ?, 0, 0, ?, ?, ?)`,
+        );
+        insArticle.run(
+          'art-fresh-mismatch',
+          'g-fresh',
+          'https://loopback-test.example/fresh',
+          'Fresh Loopback Story',
+          'Detailed summary text for fresh story.',
+          '<p>Detailed summary text for fresh story.</p>',
+          now - 3_000,
+          now - 3_000,
+          now - 3_000,
+        );
+        insArticle.run(
+          'art-recovery-mismatch',
+          'g-rec-mismatch',
+          'https://loopback-test.example/rec-mismatch',
+          'Mismatched Secret Recovery Story',
+          'Detailed summary text for mismatched secret recovery story.',
+          '<p>Detailed summary text for mismatched secret recovery story.</p>',
+          now - 2_000,
+          now - 2_000,
+          now - 2_000,
+        );
+        insArticle.run(
+          'art-recovery-same-secret',
+          'g-rec-same',
+          'https://loopback-test.example/rec-same',
+          'Same Secret Exhausted Recovery Story',
+          'Detailed summary text for genuine same-secret recovery failure.',
+          '<p>Detailed summary text for genuine same-secret recovery failure.</p>',
+          now - 1_000,
+          now - 1_000,
+          now - 1_000,
+        );
+
+        // Switch to mismatched secretB: runtime and worker must send ZERO loopback calls
+        process.env.APP_SECRET = secretB;
+        const fpB = getAiSecretKeyFingerprint();
+        expect(refillAiBackfillWave({ now })).toBe(0);
+        expect(enqueueAiBackfill({ now, limit: 25 })).toBe(0);
+        await runDueJobs({ now, maxJobs: 10 });
+        expect(loopbackFetchCount).toBe(0);
+
+        // Seed a failed aiBackfillRecovery job + provider cooldown recorded under mismatched secretB,
+        // plus a genuine failed aiBackfillRecovery job recorded under matching secretA
+        setProviderCooldown(AI_PROCESS_JOB_TYPE, now + 600_000, now);
+        db.prepare(
+          `INSERT INTO app_settings (key, value, updated_at)
+           VALUES (?, ?, ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+        ).run(AI_SECRET_KEY_FINGERPRINT_SETTING, fpB, now);
+        db.prepare(
+          `INSERT INTO article_ai_metadata (id, article_id, analysis_status, analysis_error, processed_at, created_at)
+           VALUES
+             ('meta-rec-mismatch', 'art-recovery-mismatch', 'failed', 'HTTP 401 under wrong secret', ?, ?),
+             ('meta-rec-same', 'art-recovery-same-secret', 'failed', 'Upstream error under matching secret', ?, ?)`,
+        ).run(now - 500, now - 500, now - 7_200_000, now - 7_200_000);
+        db.prepare(
+          `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, completed_at, created_at)
+           VALUES
+             ('job-rec-mismatch', 'ai_process', 'failed', ?, ?, 'HTTP 401', 3, 3, ?, ?),
+             ('job-rec-same', 'ai_process', 'failed', ?, ?, 'HTTP 502', 3, 3, ?, ?)`,
+        ).run(
+          JSON.stringify({
+            articleId: 'art-recovery-mismatch',
+            feedId: 'feed-mismatch-loopback',
+            aiBackfillRecovery: true,
+            secretFingerprint: fpB,
+          }),
+          JSON.stringify({ secretFingerprint: fpB }),
+          now - 500,
+          now - 500,
+          JSON.stringify({
+            articleId: 'art-recovery-same-secret',
+            feedId: 'feed-mismatch-loopback',
+            aiBackfillRecovery: true,
+            secretFingerprint: fpA,
+          }),
+          JSON.stringify({ secretFingerprint: fpA }),
+          now - 7_200_000,
+          now - 7_200_000,
+        );
+
+        // Restore matching secretA: cooldown & mismatched-fingerprint recovery exclusion are ignored,
+        // while genuine same-secret recovery exclusion still holds!
+        process.env.APP_SECRET = secretA;
+        expect(getProviderCooldown(AI_PROCESS_JOB_TYPE, db, now + 100)).toBe(0);
+        const queuedAfterRestore = refillAiBackfillWave({ now: now + 100 });
+        expect(queuedAfterRestore).toBe(2);
+        expect(
+          db
+            .prepare('SELECT value FROM app_settings WHERE key = ?')
+            .pluck()
+            .get(AI_SECRET_KEY_FINGERPRINT_SETTING),
+        ).toBe(fpA);
+
+        await runDueJobs({ now: now + 200, maxJobs: 10 });
+        expect(loopbackFetchCount).toBe(2);
+        expect(seenAuthHeaders).toEqual([
+          'Bearer loopback-gateway-secret',
+          'Bearer loopback-gateway-secret',
+        ]);
+
+        const statuses = db
+          .prepare(
+            'SELECT article_id, analysis_status FROM article_ai_metadata ORDER BY article_id ASC',
+          )
+          .all();
+        expect(statuses).toEqual([
+          { article_id: 'art-fresh-mismatch', analysis_status: 'ready' },
+          { article_id: 'art-recovery-mismatch', analysis_status: 'ready' },
+          { article_id: 'art-recovery-same-secret', analysis_status: 'failed' },
+        ]);
+      } finally {
+        if (previousSecret === undefined) delete process.env.APP_SECRET;
+        else process.env.APP_SECRET = previousSecret;
+      }
+    });
   },
 );
