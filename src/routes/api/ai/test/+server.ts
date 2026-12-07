@@ -1,22 +1,11 @@
 import type { RequestHandler } from './$types';
-import { getDb } from '#lib/server/db/index.ts';
 import { isLoopbackUrl, SafeFetchError } from '#lib/server/network.ts';
 import { createAiClient } from '#lib/server/ai/client.ts';
+import { resolveValidatedAiConfigRequest } from '#lib/server/ai/config-validation.ts';
 import {
-  isCustomAiProviderId,
-  isValidCustomModelId,
-  normalizeComparableBaseUrl,
-  validateCustomBaseUrl,
-} from '#lib/server/ai/config-validation.ts';
-import {
-  hasProviderCredentials,
-  inspectProviderCredentials,
   mergeProviderCredentials,
-  resolveCanonicalCredential,
   resolveProviderApiKey,
-  UNREADABLE_AI_CREDENTIALS_ERROR,
 } from '#lib/server/ai/credentials.ts';
-import { getProvider } from '#lib/server/ai/models-dev.ts';
 import { ProviderHttpError } from '#lib/server/ai/provider-error.ts';
 import { redactSecrets } from '#lib/server/ai/redact.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
@@ -75,6 +64,19 @@ function formatProbeError(
   ]);
 }
 
+function validationFailureResponse(status: number, error: string): Response {
+  return Response.json(
+    {
+      ok: false,
+      status: null,
+      durationMs: 0,
+      model: null,
+      error,
+    } satisfies AiConnectionTestResult,
+    { status },
+  );
+}
+
 export const POST: RequestHandler = async ({ request, locals }) => {
   if (!locals.sessionId) {
     return Response.json({ error: 'Unauthorized' }, { status: 401 });
@@ -94,226 +96,35 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       confirmCustomBaseUrl?: unknown;
     };
 
-  if (typeof providerId !== 'string' || typeof modelId !== 'string') {
-    return Response.json(
-      {
-        ok: false,
-        status: null,
-        durationMs: 0,
-        model: null,
-        error: 'providerId and modelId required',
-      } satisfies AiConnectionTestResult,
-      { status: 400 },
-    );
-  }
-
-  const providerIdValue = providerId.trim();
-  const modelIdValue = modelId.trim();
-  if (!providerIdValue || !modelIdValue) {
-    return Response.json(
-      {
-        ok: false,
-        status: null,
-        durationMs: 0,
-        model: null,
-        error: 'providerId and modelId required',
-      } satisfies AiConnectionTestResult,
-      { status: 400 },
-    );
-  }
-
-  if (
-    (config !== undefined &&
-      (typeof config !== 'object' ||
-        config === null ||
-        Array.isArray(config))) ||
-    (customBaseUrl !== undefined && typeof customBaseUrl !== 'string') ||
-    (confirmCustomBaseUrl !== undefined &&
-      typeof confirmCustomBaseUrl !== 'boolean')
-  ) {
-    return Response.json(
-      {
-        ok: false,
-        status: null,
-        durationMs: 0,
-        model: null,
-        error: 'Invalid AI configuration',
-      } satisfies AiConnectionTestResult,
-      { status: 400 },
-    );
-  }
-
-  const safeConfig = Object.fromEntries(
-    Object.entries((config || {}) as Record<string, unknown>)
-      .filter(
-        ([, value]) => typeof value === 'string' && value.trim().length > 0,
-      )
-      .map(([key, value]) => [key, String(value).trim()]),
+  const validation = await resolveValidatedAiConfigRequest(
+    {
+      providerId,
+      modelId,
+      config,
+      customBaseUrl,
+      confirmCustomBaseUrl,
+    },
+    {
+      unreadableCredentialsPolicy: 'target_without_incoming_credential',
+      requireResolvedBaseUrl: true,
+      allowCatalogUnavailableWithExisting: false,
+      redactUrlError: true,
+    },
   );
-
-  const db = getDb();
-  const allConfigRows = db
-    .prepare(
-      `SELECT id, provider_id, model_id, custom_base_url, enabled,
-              api_key_encrypted, api_key_nonce
-       FROM provider_configs
-       ORDER BY enabled DESC, updated_at DESC, id DESC`,
-    )
-    .all() as Array<{
-    id: string;
-    provider_id: string;
-    model_id: string;
-    custom_base_url: string | null;
-    enabled: number;
-    api_key_encrypted: string | null;
-    api_key_nonce: string | null;
-  }>;
-  const previousActive = allConfigRows.find((row) => row.enabled === 1);
-  const existingRows = allConfigRows.filter(
-    (row) => row.provider_id === providerIdValue,
-  );
-  const existing =
-    existingRows.find((row) =>
-      hasProviderCredentials(row.api_key_encrypted, row.api_key_nonce),
-    ) ?? existingRows[0];
-
-  const inspectedExisting = inspectProviderCredentials(
-    existing?.api_key_encrypted,
-    existing?.api_key_nonce,
-  );
-  const existingCredentials = inspectedExisting.credentials;
-  const incomingSecretCandidates = [
-    ...Object.values(safeConfig),
-    ...Object.values(existingCredentials),
-  ];
-
-  const isCustomProvider = isCustomAiProviderId(providerIdValue);
-  let provider;
-  let catalogUnavailable = false;
-  if (!isCustomProvider) {
-    try {
-      provider = await getProvider(providerIdValue);
-    } catch {
-      provider = undefined;
-      catalogUnavailable = true;
-    }
+  if (!validation.ok) {
+    return validationFailureResponse(validation.status, validation.error);
   }
 
-  const rawCustomBaseUrl =
-    typeof customBaseUrl === 'string' ? customBaseUrl.trim() : '';
-  const isCrossProviderSwitch = Boolean(
-    previousActive && previousActive.provider_id !== providerIdValue,
-  );
-  const matchesOtherProviderUrl =
-    rawCustomBaseUrl.length > 0 &&
-    allConfigRows.some(
-      (row) =>
-        row.provider_id !== providerIdValue &&
-        normalizeComparableBaseUrl(row.custom_base_url) ===
-          normalizeComparableBaseUrl(rawCustomBaseUrl),
-    );
-  const matchesExistingTargetProviderUrl =
-    rawCustomBaseUrl.length > 0 &&
-    Boolean(existing?.custom_base_url) &&
-    normalizeComparableBaseUrl(existing?.custom_base_url) ===
-      normalizeComparableBaseUrl(rawCustomBaseUrl);
-  const isCatalogModel = Boolean(
-    provider?.models.some((model) => model.id === modelIdValue),
-  );
-  const stripUnconfirmedCrossProviderUrl = isCustomProvider
-    ? confirmCustomBaseUrl === false
-    : rawCustomBaseUrl.length > 0 &&
-      confirmCustomBaseUrl !== true &&
-      !matchesExistingTargetProviderUrl &&
-      (confirmCustomBaseUrl === false ||
-        matchesOtherProviderUrl ||
-        (isCrossProviderSwitch && isCatalogModel));
-  const effectiveCustomBaseUrl = stripUnconfirmedCrossProviderUrl
-    ? ''
-    : rawCustomBaseUrl;
-
-  let validatedBaseUrl: string | null =
-    customBaseUrl === undefined || stripUnconfirmedCrossProviderUrl
-      ? (existing?.custom_base_url ?? null)
-      : null;
-  if (effectiveCustomBaseUrl) {
-    const urlCheck = await validateCustomBaseUrl(effectiveCustomBaseUrl);
-    if (!urlCheck.ok) {
-      return Response.json(
-        {
-          ok: false,
-          status: null,
-          durationMs: 0,
-          model: null,
-          error: redactSecrets(urlCheck.error, incomingSecretCandidates),
-        } satisfies AiConnectionTestResult,
-        { status: 400 },
-      );
-    }
-    validatedBaseUrl = urlCheck.url;
-  }
-
-  if (isCustomProvider && !validatedBaseUrl) {
-    return Response.json(
-      {
-        ok: false,
-        status: null,
-        durationMs: 0,
-        model: null,
-        error: 'Enter a custom base URL for the custom provider.',
-      } satisfies AiConnectionTestResult,
-      { status: 400 },
-    );
-  }
-
-  const resolvedBaseUrl = validatedBaseUrl || provider?.baseUrl || '';
-  if (!resolvedBaseUrl) {
-    return Response.json(
-      {
-        ok: false,
-        status: null,
-        durationMs: 0,
-        model: null,
-        error: catalogUnavailable
-          ? 'Model registry is unreachable. Enter a custom base URL to test this connection.'
-          : 'Select a supported text chat model and provider, or enter a custom base URL.',
-      } satisfies AiConnectionTestResult,
-      { status: 400 },
-    );
-  }
-
-  const isModelValid = Boolean(
-    provider?.models.some((model) => model.id === modelIdValue) ||
-    isValidCustomModelId(modelIdValue),
-  );
-  if (!isModelValid) {
-    return Response.json(
-      {
-        ok: false,
-        status: null,
-        durationMs: 0,
-        model: null,
-        error: 'Enter a valid model ID for the selected provider.',
-      } satisfies AiConnectionTestResult,
-      { status: 400 },
-    );
-  }
-
-  if (
-    inspectedExisting.isUnreadable &&
-    !resolveCanonicalCredential(safeConfig, provider?.requiredEnvVars ?? [])
-  ) {
-    return Response.json(
-      {
-        ok: false,
-        status: null,
-        durationMs: 0,
-        model: null,
-        error: UNREADABLE_AI_CREDENTIALS_ERROR,
-      } satisfies AiConnectionTestResult,
-      { status: 409 },
-    );
-  }
+  const {
+    providerId: providerIdValue,
+    modelId: modelIdValue,
+    safeConfig,
+    existingCredentials,
+    incomingSecretCandidates,
+    provider,
+    validatedBaseUrl,
+    resolvedBaseUrl,
+  } = validation;
 
   const mergedCredentials = mergeProviderCredentials(
     existingCredentials,
