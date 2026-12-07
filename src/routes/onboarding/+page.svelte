@@ -488,7 +488,12 @@
               class="input glass-input min-h-11 min-w-0 flex-1 text-xs"
               bind:value={remoteOpmlUrl}
               placeholder="https://…/feeds.opml"
-              disabled={stepOneBusy}
+              readonly={stepOneBusy}
+              aria-disabled={stepOneBusy ? 'true' : undefined}
+              onkeydown={(event) =>
+                guardAriaDisabledKeydown(event, stepOneBusy, {
+                  keys: ['Enter'],
+                })}
               aria-describedby={opmlError ? 'opml-error' : undefined}
             />
             <button

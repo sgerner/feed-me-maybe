@@ -266,6 +266,7 @@
         }
       },
       trigger: triggerTarget,
+      fallbackFocus: [() => remoteOpmlInputEl, () => importOpmlButtonEl],
     };
   }
 
@@ -984,13 +985,34 @@
               class="input glass-input min-h-11 min-w-0 flex-1 text-xs"
               bind:value={remoteOpmlUrl}
               placeholder="https://…/feeds.opml"
-              disabled={importingOpml}
+              readonly={importingOpml}
+              aria-disabled={importingOpml ? 'true' : undefined}
+              onkeydown={(event) =>
+                guardAriaDisabledKeydown(event, importingOpml, {
+                  keys: ['Enter'],
+                })}
             />
             <button
               bind:this={remoteOpmlSubmitEl}
               type="submit"
               class="action-btn min-h-11 shrink-0 px-3 py-2 text-xs"
-              disabled={importingOpml || !remoteOpmlUrl.trim()}
+              aria-disabled={importingOpml || !remoteOpmlUrl.trim()}
+              aria-busy={importingOpml}
+              onclick={(event) => {
+                if (
+                  guardAriaDisabledClick(
+                    event,
+                    importingOpml || !remoteOpmlUrl.trim(),
+                  )
+                ) {
+                  return;
+                }
+              }}
+              onkeydown={(event) =>
+                guardAriaDisabledKeydown(
+                  event,
+                  importingOpml || !remoteOpmlUrl.trim(),
+                )}
             >
               Import URL
             </button>
