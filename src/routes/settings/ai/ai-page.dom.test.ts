@@ -1,48 +1,8 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
-import { build } from 'esbuild';
-import { parseHTML } from 'linkedom';
-import { compile } from 'svelte/compiler';
-import {
-  afterAll,
-  afterEach,
-  beforeAll,
-  describe,
-  expect,
-  it,
-  vi,
-} from 'vitest';
+import { flushSync, mount, unmount } from 'svelte';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AiModel, AiProvider } from '#lib/server/ai/types.ts';
-
-interface ClientBundleModule {
-  mount: (
-    component: unknown,
-    options: { target: Element; props?: Record<string, unknown> },
-  ) => Record<string, unknown>;
-  unmount: (component: Record<string, unknown>) => Promise<void> | void;
-  flushSync: (fn?: () => void) => void;
-  Page: unknown;
-}
-
-const GLOBAL_DOM_KEYS = [
-  'window',
-  'document',
-  'Element',
-  'HTMLElement',
-  'HTMLMediaElement',
-  'SVGElement',
-  'Node',
-  'Text',
-  'Comment',
-  'DocumentFragment',
-  'Event',
-  'CustomEvent',
-  'getComputedStyle',
-  'requestAnimationFrame',
-  'cancelAnimationFrame',
-] as const;
+import { setupDomTestEnv } from '#lib/test-utils/dom.ts';
+import Page from './+page.svelte';
 
 function createModel(id: string, name: string): AiModel {
   return {
@@ -84,214 +44,8 @@ function createProvidersFixture(): AiProvider[] {
   ];
 }
 
-function installLinkedomDom() {
-  const savedDescriptors = new Map<string, PropertyDescriptor | undefined>();
-  for (const key of GLOBAL_DOM_KEYS) {
-    savedDescriptors.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
-  }
-
-  const parsed = parseHTML(
-    '<!doctype html><html><head></head><body><div id="app"></div></body></html>',
-  );
-  const { window, document, Event, CustomEvent } = parsed;
-  (document as unknown as { cookie?: string }).cookie ??= '';
-
-  Object.defineProperty(window.Node.prototype, 'firstChild', {
-    configurable: true,
-    get(this: { childNodes?: unknown[] } | null) {
-      return this?.childNodes?.[0] ?? null;
-    },
-  });
-  Object.defineProperty(window.Node.prototype, 'nextSibling', {
-    configurable: true,
-    get(this: { parentNode?: { childNodes: unknown[] } | null } | null) {
-      const parent = this?.parentNode;
-      if (!parent) return null;
-      const siblings = parent.childNodes;
-      const index = siblings.indexOf(this);
-      return index >= 0 ? (siblings[index + 1] ?? null) : null;
-    },
-  });
-
-  const eventTargetProto = Object.getPrototypeOf(window.Node.prototype) as {
-    addEventListener: (
-      type: string,
-      listener: EventListenerOrEventListenerObject,
-      options?: boolean | AddEventListenerOptions,
-    ) => void;
-    removeEventListener: (
-      type: string,
-      listener: EventListenerOrEventListenerObject,
-      options?: boolean | EventListenerOptions,
-    ) => void;
-  };
-  const origAdd = eventTargetProto.addEventListener;
-  const origRemove = eventTargetProto.removeEventListener;
-  const listenerMap = new WeakMap<
-    EventListener,
-    WeakMap<object, EventListener>
-  >();
-
-  eventTargetProto.addEventListener = function (
-    this: object,
-    type: string,
-    listener: EventListenerOrEventListenerObject,
-    options?: boolean | AddEventListenerOptions,
-  ) {
-    if (typeof listener !== 'function') {
-      return origAdd.call(this, type, listener, options);
-    }
-    let byTarget = listenerMap.get(listener);
-    if (!byTarget) {
-      byTarget = new WeakMap();
-      listenerMap.set(listener, byTarget);
-    }
-    let wrapped = byTarget.get(this);
-    if (!wrapped) {
-      wrapped = (ev: Event) => listener.call(this, ev);
-      byTarget.set(this, wrapped);
-    }
-    const capture =
-      typeof options === 'object' ? Boolean(options?.capture) : options;
-    return origAdd.call(this, type, wrapped, capture);
-  };
-
-  eventTargetProto.removeEventListener = function (
-    this: object,
-    type: string,
-    listener: EventListenerOrEventListenerObject,
-    options?: boolean | EventListenerOptions,
-  ) {
-    const wrapped =
-      typeof listener === 'function'
-        ? (listenerMap.get(listener)?.get(this) ?? listener)
-        : listener;
-    const capture =
-      typeof options === 'object' ? Boolean(options?.capture) : options;
-    return origRemove.call(this, type, wrapped, capture);
-  };
-
-  const computedStyleStub = () => ({
-    getPropertyValue: () => '',
-    opacity: '1',
-    transform: 'none',
-  });
-  (
-    window as unknown as { getComputedStyle: typeof computedStyleStub }
-  ).getComputedStyle = computedStyleStub;
-  (
-    window.Element.prototype as unknown as {
-      animate?: () => {
-        cancel: () => void;
-        finish: () => void;
-        onfinish: null;
-        finished: Promise<void>;
-      };
-      scrollIntoView?: () => void;
-    }
-  ).animate ??= () => ({
-    cancel() {},
-    finish() {},
-    onfinish: null,
-    finished: Promise.resolve(),
-  });
-  (
-    window.Element.prototype as unknown as { scrollIntoView?: () => void }
-  ).scrollIntoView ??= () => {};
-
-  Object.assign(globalThis, {
-    window,
-    document,
-    Element: window.Element,
-    HTMLElement: window.HTMLElement,
-    HTMLMediaElement:
-      (window as unknown as { HTMLMediaElement?: unknown }).HTMLMediaElement ??
-      class HTMLMediaElement {},
-    SVGElement: window.SVGElement,
-    Node: window.Node,
-    Text: window.Text,
-    Comment: window.Comment,
-    DocumentFragment: window.DocumentFragment,
-    Event,
-    CustomEvent,
-    getComputedStyle: computedStyleStub,
-    requestAnimationFrame: (cb: FrameRequestCallback) =>
-      setTimeout(() => cb(Date.now()), 0),
-    cancelAnimationFrame: (id: ReturnType<typeof setTimeout>) =>
-      clearTimeout(id),
-  });
-
-  const target = document.getElementById('app') as unknown as HTMLElement;
-
-  return {
-    document: document as unknown as Document,
-    Event: Event as unknown as typeof globalThis.Event,
-    target,
-    restore() {
-      for (const key of GLOBAL_DOM_KEYS) {
-        const desc = savedDescriptors.get(key);
-        if (desc) {
-          Object.defineProperty(globalThis, key, desc);
-        } else {
-          Reflect.deleteProperty(globalThis, key);
-        }
-      }
-    },
-  };
-}
-
 describe('AI settings model search combobox and listbox accessibility', () => {
-  let tempDir = '';
-  let bundlePath = '';
   const cleanupFns: Array<() => Promise<void> | void> = [];
-
-  beforeAll(async () => {
-    tempDir = mkdtempSync(join(tmpdir(), 'fmm-ai-page-test-'));
-    bundlePath = join(tempDir, 'ai-page-bundle.mjs');
-    const pagePath = resolve(
-      process.cwd(),
-      'src/routes/settings/ai/+page.svelte',
-    );
-    const wrapperSource = `
-      import { mount, unmount, flushSync } from 'svelte';
-      import Page from ${JSON.stringify(pagePath)};
-      export { mount, unmount, flushSync, Page };
-    `;
-
-    const result = await build({
-      stdin: {
-        contents: wrapperSource,
-        resolveDir: process.cwd(),
-        loader: 'ts',
-      },
-      bundle: true,
-      write: false,
-      format: 'esm',
-      platform: 'browser',
-      conditions: ['browser', 'svelte'],
-      plugins: [
-        {
-          name: 'svelte-client-compiler',
-          setup(builder) {
-            builder.onLoad({ filter: /\.svelte$/ }, (args) => {
-              const source = readFileSync(args.path, 'utf8');
-              const compiled = compile(source, {
-                filename: args.path,
-                generate: 'client',
-                css: 'injected',
-              });
-              return {
-                contents: compiled.js.code.replaceAll('<!>', '<!---->'),
-                loader: 'js',
-              };
-            });
-          },
-        },
-      ],
-    });
-
-    writeFileSync(bundlePath, result.outputFiles[0].text, 'utf8');
-  });
 
   afterEach(async () => {
     while (cleanupFns.length > 0) {
@@ -299,12 +53,6 @@ describe('AI settings model search combobox and listbox accessibility', () => {
       await fn?.();
     }
     vi.unstubAllGlobals();
-  });
-
-  afterAll(() => {
-    if (tempDir) {
-      rmSync(tempDir, { recursive: true, force: true });
-    }
   });
 
   async function mountAiSettingsPage(
@@ -320,8 +68,28 @@ describe('AI settings model search combobox and listbox accessibility', () => {
       ) => Response | Promise<Response> | Record<string, unknown>;
     } = {},
   ) {
-    const dom = installLinkedomDom();
-    cleanupFns.push(() => dom.restore());
+    const env = setupDomTestEnv();
+    (env.document as unknown as { cookie?: string }).cookie ??= '';
+    (
+      env.window.Element.prototype as unknown as { scrollIntoView?: () => void }
+    ).scrollIntoView ??= () => {};
+
+    const prevRaf = env.window.requestAnimationFrame;
+    const prevCancelRaf = env.window.cancelAnimationFrame;
+    const timerRaf = (cb: FrameRequestCallback) =>
+      setTimeout(() => cb(Date.now()), 0) as unknown as number;
+    const timerCancelRaf = (id: number) =>
+      clearTimeout(id as unknown as ReturnType<typeof setTimeout>);
+    env.window.requestAnimationFrame = timerRaf;
+    env.window.cancelAnimationFrame = timerCancelRaf;
+    vi.stubGlobal('requestAnimationFrame', timerRaf);
+    vi.stubGlobal('cancelAnimationFrame', timerCancelRaf);
+
+    cleanupFns.push(() => {
+      env.window.requestAnimationFrame = prevRaf;
+      env.window.cancelAnimationFrame = prevCancelRaf;
+      env.cleanup();
+    });
 
     let currentConfigResponse: Record<string, unknown> =
       options.configResponse ?? {
@@ -378,41 +146,37 @@ describe('AI settings model search combobox and listbox accessibility', () => {
       }),
     );
 
-    const mod = (await import(
-      `${pathToFileURL(bundlePath).href}?t=${Date.now()}-${Math.random()}`
-    )) as ClientBundleModule;
-
-    const instance = mod.mount(mod.Page, { target: dom.target });
-    cleanupFns.push(() => mod.unmount(instance));
-    mod.flushSync();
+    const instance = mount(Page, { target: env.container });
+    cleanupFns.push(() => unmount(instance));
+    flushSync();
 
     await new Promise((resolveTimer) => setTimeout(resolveTimer, 25));
-    mod.flushSync();
+    flushSync();
 
-    const input = dom.target.querySelector(
+    const input = env.container.querySelector(
       'input[role="combobox"]',
     ) as HTMLInputElement | null;
     expect(input).not.toBeNull();
 
     function typeQuery(value: string) {
       input!.value = value;
-      input!.dispatchEvent(new dom.Event('input', { bubbles: true }));
-      mod.flushSync();
+      input!.dispatchEvent(new Event('input', { bubbles: true }));
+      flushSync();
     }
 
     function pressKey(key: string) {
       const event = Object.assign(
-        new dom.Event('keydown', { bubbles: true, cancelable: true }),
+        new Event('keydown', { bubbles: true, cancelable: true }),
         { key },
       );
       input!.dispatchEvent(event);
-      mod.flushSync();
+      flushSync();
       return event;
     }
 
     return {
-      ...dom,
-      mod,
+      document: env.document,
+      target: env.container,
       input: input!,
       typeQuery,
       pressKey,
@@ -481,8 +245,7 @@ describe('AI settings model search combobox and listbox accessibility', () => {
   });
 
   it('renders non-truncated option sets with accurate set attributes and omits truncation status', async () => {
-    const { target, mod, Event, input, typeQuery, pressKey } =
-      await mountAiSettingsPage();
+    const { target, input, typeQuery, pressKey } = await mountAiSettingsPage();
 
     typeQuery('claude');
 
@@ -530,13 +293,12 @@ describe('AI settings model search combobox and listbox accessibility', () => {
     ) as HTMLButtonElement | null;
     expect(clearTrigger).not.toBeNull();
     clearTrigger!.dispatchEvent(new Event('click', { bubbles: true }));
-    mod.flushSync();
+    flushSync();
     expect(input.value).toBe('');
   });
 
   it('keeps > 50 match truncation status outside #ai-model-options with valid option ownership and set counts', async () => {
-    const { target, input, Event, typeQuery, pressKey } =
-      await mountAiSettingsPage();
+    const { target, input, typeQuery, pressKey } = await mountAiSettingsPage();
 
     typeQuery('gpt');
 
@@ -600,8 +362,9 @@ describe('AI settings model search combobox and listbox accessibility', () => {
   });
 
   it('populates searchQuery from saved models, exposes single aria-selected on configured models, and clears searchQuery when cleared', async () => {
-    const { target, mod, input, Event, typeQuery, pressKey } =
-      await mountAiSettingsPage(createProvidersFixture(), {
+    const { target, input, typeQuery, pressKey } = await mountAiSettingsPage(
+      createProvidersFixture(),
+      {
         configResponse: {
           aiEnabled: true,
           aiConfigured: true,
@@ -617,7 +380,8 @@ describe('AI settings model search combobox and listbox accessibility', () => {
             },
           ],
         },
-      });
+      },
+    );
 
     const listbox = target.querySelector('#ai-model-options') as HTMLElement;
     const popupWrapper = listbox.parentElement as HTMLElement;
@@ -652,16 +416,16 @@ describe('AI settings model search combobox and listbox accessibility', () => {
     ) as HTMLButtonElement | null;
     expect(clearTrigger).not.toBeNull();
     clearTrigger!.dispatchEvent(new Event('click', { bubbles: true }));
-    mod.flushSync();
+    flushSync();
 
     const confirmButton = Array.from(target.querySelectorAll('button')).find(
       (btn) => btn.textContent?.trim() === 'Confirm clear',
     ) as HTMLButtonElement | undefined;
     expect(confirmButton).toBeDefined();
     confirmButton!.dispatchEvent(new Event('click', { bubbles: true }));
-    mod.flushSync();
+    flushSync();
     await new Promise((resolveTimer) => setTimeout(resolveTimer, 25));
-    mod.flushSync();
+    flushSync();
 
     expect(input.value).toBe('');
     expect(input.getAttribute('aria-expanded')).toBe('false');
@@ -808,8 +572,9 @@ describe('AI settings model search combobox and listbox accessibility', () => {
 
   it('isolates customBaseUrl across provider switches, restores savedCustomBaseUrl when returning, and sends confirmCustomBaseUrl when edited', async () => {
     const postedBodies: Array<Record<string, unknown>> = [];
-    const { target, mod, Event, typeQuery, pressKey } =
-      await mountAiSettingsPage(createProvidersFixture(), {
+    const { target, typeQuery, pressKey } = await mountAiSettingsPage(
+      createProvidersFixture(),
+      {
         configResponse: {
           aiEnabled: true,
           aiConfigured: true,
@@ -846,7 +611,8 @@ describe('AI settings model search combobox and listbox accessibility', () => {
             ],
           };
         },
-      });
+      },
+    );
 
     const getCustomBaseInput = () =>
       Array.from(target.querySelectorAll('input[type="url"]'))[0] as
@@ -883,16 +649,16 @@ describe('AI settings model search combobox and listbox accessibility', () => {
     const urlInput = getCustomBaseInput()!;
     urlInput.value = 'https://anthropic-proxy.example/v1';
     urlInput.dispatchEvent(new Event('input', { bubbles: true }));
-    mod.flushSync();
+    flushSync();
 
     const saveButton = Array.from(target.querySelectorAll('button')).find(
       (btn) => btn.textContent?.trim() === 'Save Configuration',
     ) as HTMLButtonElement | undefined;
     expect(saveButton).toBeDefined();
     saveButton!.dispatchEvent(new Event('click', { bubbles: true }));
-    mod.flushSync();
+    flushSync();
     await new Promise((resolveTimer) => setTimeout(resolveTimer, 25));
-    mod.flushSync();
+    flushSync();
 
     expect(postedBodies).toEqual([
       {
@@ -907,8 +673,9 @@ describe('AI settings model search combobox and listbox accessibility', () => {
 
   it('shows optional credential placeholders for loopback endpoints across API-key and env-var providers without missing-key warnings', async () => {
     const postedBodies: Array<Record<string, unknown>> = [];
-    const { target, mod, Event, typeQuery, pressKey } =
-      await mountAiSettingsPage(createProvidersFixture(), {
+    const { target, typeQuery, pressKey } = await mountAiSettingsPage(
+      createProvidersFixture(),
+      {
         configResponse: {
           aiEnabled: true,
           aiConfigured: true,
@@ -927,7 +694,8 @@ describe('AI settings model search combobox and listbox accessibility', () => {
         onPostConfig(body) {
           postedBodies.push(body);
         },
-      });
+      },
+    );
 
     // Keyless loopback config shows optional placeholder and does NOT warn about missing stored credentials
     expect(target.textContent).not.toContain(
@@ -957,7 +725,7 @@ describe('AI settings model search combobox and listbox accessibility', () => {
     ) as HTMLInputElement;
     urlInput.value = 'http://localhost:11434/v1';
     urlInput.dispatchEvent(new Event('input', { bubbles: true }));
-    mod.flushSync();
+    flushSync();
 
     expect(anthropicCredInput.getAttribute('placeholder')).toBe(
       'Optional for loopback endpoints',
@@ -967,9 +735,9 @@ describe('AI settings model search combobox and listbox accessibility', () => {
       (btn) => btn.textContent?.trim() === 'Save Configuration',
     ) as HTMLButtonElement;
     saveButton.dispatchEvent(new Event('click', { bubbles: true }));
-    mod.flushSync();
+    flushSync();
     await new Promise((resolveTimer) => setTimeout(resolveTimer, 25));
-    mod.flushSync();
+    flushSync();
 
     expect(postedBodies).toEqual([
       {
@@ -984,7 +752,7 @@ describe('AI settings model search combobox and listbox accessibility', () => {
 
   it('supports custom model overrides without customBaseUrl and clears custom model input cleanly', async () => {
     const postedBodies: Array<Record<string, unknown>> = [];
-    const { target, mod, input, Event } = await mountAiSettingsPage(
+    const { target, input } = await mountAiSettingsPage(
       createProvidersFixture(),
       {
         configResponse: {
@@ -1017,15 +785,15 @@ describe('AI settings model search combobox and listbox accessibility', () => {
     // Editing custom model ID to a different unlisted model while customBaseUrl remains empty submits the new custom model ID
     customModelInput.value = 'ft:gpt-4o-mini:acme:2';
     customModelInput.dispatchEvent(new Event('input', { bubbles: true }));
-    mod.flushSync();
+    flushSync();
 
     const saveButton = Array.from(target.querySelectorAll('button')).find(
       (btn) => btn.textContent?.trim() === 'Save Configuration',
     ) as HTMLButtonElement;
     saveButton.dispatchEvent(new Event('click', { bubbles: true }));
-    mod.flushSync();
+    flushSync();
     await new Promise((resolveTimer) => setTimeout(resolveTimer, 25));
-    mod.flushSync();
+    flushSync();
 
     expect(postedBodies[0]).toEqual({
       providerId: 'openai',
@@ -1040,7 +808,7 @@ describe('AI settings model search combobox and listbox accessibility', () => {
     const testedBodies: Array<Record<string, unknown>> = [];
     let testCallCount = 0;
 
-    const { target, mod, Event } = await mountAiSettingsPage([], {
+    const { target } = await mountAiSettingsPage([], {
       providersResponse: () =>
         Response.json({
           providers: [
@@ -1109,7 +877,7 @@ describe('AI settings model search combobox and listbox accessibility', () => {
     ) as HTMLButtonElement | null;
     expect(customBtn).not.toBeNull();
     customBtn!.dispatchEvent(new Event('click', { bubbles: true }));
-    mod.flushSync();
+    flushSync();
 
     // Neutral branding: no models.dev logo image and no cloud docs link
     expect(target.querySelector('img[src*="models.dev/logos"]')).toBeNull();
@@ -1132,7 +900,7 @@ describe('AI settings model search combobox and listbox accessibility', () => {
     baseUrlInput.dispatchEvent(new Event('input', { bubbles: true }));
     modelInput.value = 'llama3.2:latest';
     modelInput.dispatchEvent(new Event('input', { bubbles: true }));
-    mod.flushSync();
+    flushSync();
 
     // First Test Connection call -> renders redacted HTTP 401 failure alert
     const testBtn = target.querySelector(
@@ -1140,9 +908,9 @@ describe('AI settings model search combobox and listbox accessibility', () => {
     ) as HTMLButtonElement;
     expect(testBtn).not.toBeNull();
     testBtn.dispatchEvent(new Event('click', { bubbles: true }));
-    mod.flushSync();
+    flushSync();
     await new Promise((resolveTimer) => setTimeout(resolveTimer, 25));
-    mod.flushSync();
+    flushSync();
 
     const failBanner = target.querySelector('#ai-test-result');
     expect(failBanner?.getAttribute('role')).toBe('alert');
@@ -1151,9 +919,9 @@ describe('AI settings model search combobox and listbox accessibility', () => {
 
     // Second Test Connection call -> renders latency and resolved model status
     testBtn.dispatchEvent(new Event('click', { bubbles: true }));
-    mod.flushSync();
+    flushSync();
     await new Promise((resolveTimer) => setTimeout(resolveTimer, 25));
-    mod.flushSync();
+    flushSync();
 
     const okBanner = target.querySelector('#ai-test-result');
     expect(okBanner?.getAttribute('role')).toBe('status');
@@ -1172,9 +940,9 @@ describe('AI settings model search combobox and listbox accessibility', () => {
       (btn) => btn.textContent?.trim() === 'Save Configuration',
     ) as HTMLButtonElement;
     saveButton.dispatchEvent(new Event('click', { bubbles: true }));
-    mod.flushSync();
+    flushSync();
     await new Promise((resolveTimer) => setTimeout(resolveTimer, 25));
-    mod.flushSync();
+    flushSync();
 
     expect(savedBodies).toEqual([
       {
@@ -1192,39 +960,36 @@ describe('AI settings model search combobox and listbox accessibility', () => {
   });
 
   it('reports active background AI processing when saving with aiEnabled true', async () => {
-    const { target, mod, Event } = await mountAiSettingsPage(
-      createProvidersFixture(),
-      {
-        configResponse: {
-          aiEnabled: true,
-          aiConfigured: false,
-          configs: [],
-        },
-        onPostConfig(body) {
-          return {
-            aiEnabled: true,
-            aiConfigured: true,
-            configs: [
-              {
-                id: 'cfg-active',
-                provider_id: body.providerId,
-                model_id: body.modelId,
-                custom_base_url: body.customBaseUrl,
-                enabled: 1,
-                has_api_key: false,
-                model_available: true,
-              },
-            ],
-          };
-        },
+    const { target } = await mountAiSettingsPage(createProvidersFixture(), {
+      configResponse: {
+        aiEnabled: true,
+        aiConfigured: false,
+        configs: [],
       },
-    );
+      onPostConfig(body) {
+        return {
+          aiEnabled: true,
+          aiConfigured: true,
+          configs: [
+            {
+              id: 'cfg-active',
+              provider_id: body.providerId,
+              model_id: body.modelId,
+              custom_base_url: body.customBaseUrl,
+              enabled: 1,
+              has_api_key: false,
+              model_available: true,
+            },
+          ],
+        };
+      },
+    });
 
     const customBtn = target.querySelector(
       '#ai-use-custom-endpoint',
     ) as HTMLButtonElement;
     customBtn.dispatchEvent(new Event('click', { bubbles: true }));
-    mod.flushSync();
+    flushSync();
 
     const baseUrlInput = target.querySelector(
       '#ai-custom-base-url',
@@ -1236,15 +1001,15 @@ describe('AI settings model search combobox and listbox accessibility', () => {
     baseUrlInput.dispatchEvent(new Event('input', { bubbles: true }));
     modelInput.value = 'qwen2.5:7b';
     modelInput.dispatchEvent(new Event('input', { bubbles: true }));
-    mod.flushSync();
+    flushSync();
 
     const saveButton = Array.from(target.querySelectorAll('button')).find(
       (btn) => btn.textContent?.trim() === 'Save Configuration',
     ) as HTMLButtonElement;
     saveButton.dispatchEvent(new Event('click', { bubbles: true }));
-    mod.flushSync();
+    flushSync();
     await new Promise((resolveTimer) => setTimeout(resolveTimer, 25));
-    mod.flushSync();
+    flushSync();
 
     expect(target.textContent).toContain(
       'Configuration saved. Background AI processing is active.',

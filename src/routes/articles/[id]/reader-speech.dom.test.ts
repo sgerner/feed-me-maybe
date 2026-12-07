@@ -1,22 +1,27 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
-import { build, transform } from 'esbuild';
-import { parseHTML } from 'linkedom';
-import { compile, compileModule } from 'svelte/compiler';
-import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
+import { flushSync, mount, unmount } from 'svelte';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { setupDomTestEnv, type DomTestEnv } from '#lib/test-utils/dom.ts';
 import { hasExactVisibleLabelPrefix } from '#lib/utils/toggle-button.ts';
 
-type ClientBundleModule = {
-  mount: (
-    component: unknown,
-    options: { target: Element; props: Record<string, unknown> },
-  ) => Record<string, unknown>;
-  unmount: (instance: Record<string, unknown>) => Promise<void>;
-  flushSync: () => void;
-  Page: unknown;
-};
+vi.mock('$app/state', () => ({
+  page: {
+    url: new URL('http://localhost/articles/art-1'),
+    data: {
+      userId: 'admin',
+      sessionId: 'test-session',
+      globalSettings: { articleOpenMode: 'app', hideOnOpen: false },
+    },
+  },
+}));
+
+vi.mock('$app/navigation', () => ({
+  beforeNavigate: () => {},
+  goto: async () => {},
+  invalidate: async () => {},
+  refreshAll: async () => {},
+}));
+
+import Page from './+page.svelte';
 
 type FakeUtterance = {
   text: string;
@@ -28,36 +33,6 @@ type FakeUtterance = {
   onend: (() => void) | null;
   onerror: ((event?: unknown) => void) | null;
 };
-
-const GLOBAL_DOM_KEYS = [
-  'window',
-  'document',
-  'navigator',
-  'location',
-  'localStorage',
-  'sessionStorage',
-  'Node',
-  'Text',
-  'Comment',
-  'DocumentFragment',
-  'Element',
-  'HTMLElement',
-  'HTMLMediaElement',
-  'HTMLDetailsElement',
-  'HTMLInputElement',
-  'HTMLAnchorElement',
-  'HTMLButtonElement',
-  'SVGElement',
-  'Event',
-  'MouseEvent',
-  'KeyboardEvent',
-  'CustomEvent',
-  'getComputedStyle',
-  'requestAnimationFrame',
-  'cancelAnimationFrame',
-  'SpeechSynthesisUtterance',
-  'speechSynthesis',
-] as const;
 
 function createMemoryStorage(): Storage {
   const store = new Map<string, string>();
@@ -100,45 +75,11 @@ function assertAllVisibleLabelsMatchAccessibleNames(root: ParentNode) {
   }
 }
 
-function installReaderDom(options: { reducedMotion?: boolean } = {}) {
-  const {
-    window,
-    document,
-    Node,
-    Element,
-    HTMLElement,
-    HTMLInputElement,
-    HTMLAnchorElement,
-    HTMLButtonElement,
-    SVGElement,
-    Event,
-    CustomEvent,
-  } = parseHTML(
-    '<!doctype html><html><head></head><body><main id="main-content"><div id="app"></div></main></body></html>',
-  );
-
-  Object.defineProperty(window.Node.prototype, 'firstChild', {
-    configurable: true,
-    get(this: { childNodes?: unknown[] } | null) {
-      return this?.childNodes?.[0] ?? null;
-    },
-  });
-  Object.defineProperty(window.Node.prototype, 'nextSibling', {
-    configurable: true,
-    get(this: { parentNode?: { childNodes: unknown[] } | null } | null) {
-      const parent = this?.parentNode;
-      if (!parent) return null;
-      const siblings = parent.childNodes;
-      const index = siblings.indexOf(this);
-      return index >= 0 ? (siblings[index + 1] ?? null) : null;
-    },
-  });
-
-  const savedDescriptors = new Map<string, PropertyDescriptor | undefined>();
-  for (const key of GLOBAL_DOM_KEYS) {
-    savedDescriptors.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
-  }
-
+function installReaderDom(
+  env: DomTestEnv,
+  options: { reducedMotion?: boolean } = {},
+) {
+  const { window, document } = env;
   const localStorage = createMemoryStorage();
   const sessionStorage = createMemoryStorage();
 
@@ -213,134 +154,85 @@ function installReaderDom(options: { reducedMotion?: boolean } = {}) {
       getPropertyValue: () => '',
     }) as unknown as CSSStyleDeclaration;
 
-  const eventTargetProto = Object.getPrototypeOf(
-    window.Element.prototype,
-  ) as EventTarget;
-  const origAdd = eventTargetProto.addEventListener;
-  const origRemove = eventTargetProto.removeEventListener;
-  const listenerMap = new WeakMap<
-    EventListener,
-    WeakMap<object, EventListener>
-  >();
-  eventTargetProto.addEventListener = function (
-    this: object,
-    type: string,
-    listener: EventListenerOrEventListenerObject,
-    evtOpts?: boolean | AddEventListenerOptions,
-  ) {
-    if (typeof listener !== 'function') {
-      return origAdd.call(this, type, listener, evtOpts);
-    }
-    let byTarget = listenerMap.get(listener);
-    if (!byTarget) {
-      byTarget = new WeakMap();
-      listenerMap.set(listener, byTarget);
-    }
-    let wrapped = byTarget.get(this);
-    if (!wrapped) {
-      wrapped = (ev: Event) => listener.call(this, ev);
-      byTarget.set(this, wrapped);
-    }
-    const capture =
-      typeof evtOpts === 'object' ? Boolean(evtOpts?.capture) : evtOpts;
-    return origAdd.call(this, type, wrapped, capture);
-  };
-  eventTargetProto.removeEventListener = function (
-    this: object,
-    type: string,
-    listener: EventListenerOrEventListenerObject,
-    evtOpts?: boolean | EventListenerOptions,
-  ) {
-    const wrapped =
-      typeof listener === 'function'
-        ? (listenerMap.get(listener)?.get(this) ?? listener)
-        : listener;
-    const capture =
-      typeof evtOpts === 'object' ? Boolean(evtOpts?.capture) : evtOpts;
-    return origRemove.call(this, type, wrapped, capture);
-  };
-
-  (
-    window.Element.prototype as unknown as {
-      animate?: () => {
-        cancel: () => void;
-        finish: () => void;
-        onfinish: null;
-        finished: Promise<void>;
-      };
-      scrollIntoView?: () => void;
-    }
-  ).animate ??= () => ({
-    cancel() {},
-    finish() {},
-    onfinish: null,
-    finished: Promise.resolve(),
-  });
   (
     window.Element.prototype as unknown as { scrollIntoView?: () => void }
   ).scrollIntoView ??= () => {};
 
-  Object.assign(window, {
-    localStorage,
-    sessionStorage,
-    speechSynthesis,
-    SpeechSynthesisUtterance: MockSpeechSynthesisUtterance,
-    matchMedia,
-    getComputedStyle: computedStyleStub,
-    location: new URL('http://localhost/articles/art-1'),
-    requestAnimationFrame: (cb: FrameRequestCallback) =>
-      setTimeout(() => cb(Date.now()), 0),
-    cancelAnimationFrame: (id: ReturnType<typeof setTimeout>) =>
-      clearTimeout(id),
+  const prevGetComputedStyle = window.getComputedStyle;
+  const prevMatchMedia = window.matchMedia;
+  const prevRaf = window.requestAnimationFrame;
+  const prevCancelRaf = window.cancelAnimationFrame;
+
+  const timerRaf = (cb: FrameRequestCallback) =>
+    setTimeout(() => cb(Date.now()), 0) as unknown as number;
+  const timerCancelRaf = (id: number) =>
+    clearTimeout(id as unknown as ReturnType<typeof setTimeout>);
+
+  Object.defineProperty(window, 'localStorage', {
+    value: localStorage,
+    configurable: true,
+    writable: true,
+  });
+  Object.defineProperty(window, 'sessionStorage', {
+    value: sessionStorage,
+    configurable: true,
+    writable: true,
+  });
+  Object.defineProperty(window, 'speechSynthesis', {
+    value: speechSynthesis,
+    configurable: true,
+    writable: true,
+  });
+  Object.defineProperty(window, 'SpeechSynthesisUtterance', {
+    value: MockSpeechSynthesisUtterance,
+    configurable: true,
+    writable: true,
+  });
+  Object.defineProperty(window, 'matchMedia', {
+    value: matchMedia,
+    configurable: true,
+    writable: true,
+  });
+  Object.defineProperty(window, 'getComputedStyle', {
+    value: computedStyleStub,
+    configurable: true,
+    writable: true,
+  });
+  Object.defineProperty(window, 'location', {
+    value: new URL('http://localhost/articles/art-1'),
+    configurable: true,
+    writable: true,
+  });
+  Object.defineProperty(window, 'requestAnimationFrame', {
+    value: timerRaf,
+    configurable: true,
+    writable: true,
+  });
+  Object.defineProperty(window, 'cancelAnimationFrame', {
+    value: timerCancelRaf,
+    configurable: true,
+    writable: true,
   });
 
-  const DetailsCtor =
-    (window as unknown as { HTMLDetailsElement?: unknown })
-      .HTMLDetailsElement ?? HTMLElement;
+  vi.stubGlobal('navigator', {
+    onLine: true,
+    clipboard: { writeText: vi.fn() },
+  });
+  vi.stubGlobal('location', new URL('http://localhost/articles/art-1'));
+  vi.stubGlobal('localStorage', localStorage);
+  vi.stubGlobal('sessionStorage', sessionStorage);
+  vi.stubGlobal('getComputedStyle', computedStyleStub);
+  vi.stubGlobal('matchMedia', matchMedia);
+  vi.stubGlobal('requestAnimationFrame', timerRaf);
+  vi.stubGlobal('cancelAnimationFrame', timerCancelRaf);
+  vi.stubGlobal('SpeechSynthesisUtterance', MockSpeechSynthesisUtterance);
+  vi.stubGlobal('speechSynthesis', speechSynthesis);
 
-  const globalPatches: Record<string, unknown> = {
-    window,
-    document,
-    navigator: { onLine: true, clipboard: { writeText: vi.fn() } },
-    location: new URL('http://localhost/articles/art-1'),
-    localStorage,
-    sessionStorage,
-    Node: window.Node ?? Node,
-    Text: window.Text,
-    Comment: window.Comment,
-    DocumentFragment: window.DocumentFragment,
-    Element,
-    HTMLElement,
-    HTMLMediaElement:
-      (window as unknown as { HTMLMediaElement?: unknown }).HTMLMediaElement ??
-      class HTMLMediaElement {},
-    HTMLDetailsElement: DetailsCtor,
-    HTMLInputElement,
-    HTMLAnchorElement,
-    HTMLButtonElement,
-    SVGElement,
-    Event,
-    MouseEvent: Event,
-    KeyboardEvent: Event,
-    CustomEvent,
-    getComputedStyle: computedStyleStub,
-    requestAnimationFrame: window.requestAnimationFrame,
-    cancelAnimationFrame: window.cancelAnimationFrame,
-    SpeechSynthesisUtterance: MockSpeechSynthesisUtterance,
-    speechSynthesis,
-  };
-  for (const [key, value] of Object.entries(globalPatches)) {
-    Object.defineProperty(globalThis, key, {
-      value,
-      configurable: true,
-      writable: true,
-    });
-  }
-
-  const main = document.getElementById(
-    'main-content',
-  ) as unknown as HTMLElement;
-  const target = document.getElementById('app') as unknown as HTMLElement;
+  const main = document.createElement('main');
+  main.id = 'main-content';
+  const target = document.createElement('div');
+  main.appendChild(target);
+  env.container.appendChild(main);
 
   let mainScrollTop = 0;
   let mainScrollHeight = 2000;
@@ -388,8 +280,7 @@ function installReaderDom(options: { reducedMotion?: boolean } = {}) {
   }) as HTMLElement['scrollTo'];
 
   return {
-    document: document as unknown as Document,
-    Event: Event as unknown as typeof globalThis.Event,
+    document,
     main,
     target,
     localStorage,
@@ -401,14 +292,27 @@ function installReaderDom(options: { reducedMotion?: boolean } = {}) {
       mainScrollHeight = scrollHeight;
     },
     restore() {
-      for (const key of GLOBAL_DOM_KEYS) {
-        const desc = savedDescriptors.get(key);
-        if (desc) {
-          Object.defineProperty(globalThis, key, desc);
-        } else {
-          Reflect.deleteProperty(globalThis, key);
-        }
-      }
+      Object.defineProperty(window, 'getComputedStyle', {
+        value: prevGetComputedStyle,
+        configurable: true,
+        writable: true,
+      });
+      Object.defineProperty(window, 'matchMedia', {
+        value: prevMatchMedia,
+        configurable: true,
+        writable: true,
+      });
+      Object.defineProperty(window, 'requestAnimationFrame', {
+        value: prevRaf,
+        configurable: true,
+        writable: true,
+      });
+      Object.defineProperty(window, 'cancelAnimationFrame', {
+        value: prevCancelRaf,
+        configurable: true,
+        writable: true,
+      });
+      env.cleanup();
     },
   };
 }
@@ -466,117 +370,7 @@ function attachLayoutRects(
 }
 
 describe('Reader speech More menu controls and completed-article playback restart', () => {
-  let tempDir = '';
-  let bundlePath = '';
   const cleanupFns: Array<() => Promise<void> | void> = [];
-
-  const setupBundle = async () => {
-    if (bundlePath) return;
-    tempDir = mkdtempSync(join(tmpdir(), 'fmm-reader-speech-test-'));
-    bundlePath = join(tempDir, 'reader-page-bundle.mjs');
-    const pagePath = resolve(
-      process.cwd(),
-      'src/routes/articles/[id]/+page.svelte',
-    );
-    const wrapperSource = `
-      import { mount, unmount, flushSync } from 'svelte';
-      import Page from ${JSON.stringify(pagePath)};
-      export { mount, unmount, flushSync, Page };
-    `;
-
-    const result = await build({
-      stdin: {
-        contents: wrapperSource,
-        resolveDir: process.cwd(),
-        loader: 'ts',
-      },
-      bundle: true,
-      write: false,
-      format: 'esm',
-      platform: 'browser',
-      conditions: ['browser', 'svelte'],
-      plugins: [
-        {
-          name: 'sveltekit-runtime-shims',
-          setup(builder) {
-            builder.onResolve({ filter: /^\$app\/state$/ }, () => ({
-              path: 'virtual:app-state',
-              namespace: 'sveltekit-shim',
-            }));
-            builder.onLoad(
-              { filter: /^virtual:app-state$/, namespace: 'sveltekit-shim' },
-              () => ({
-                contents: `
-                  export const page = {
-                    url: new URL('http://localhost/articles/art-1'),
-                    data: {
-                      userId: 'admin',
-                      sessionId: 'test-session',
-                      globalSettings: { articleOpenMode: 'app', hideOnOpen: false },
-                    },
-                  };
-                `,
-                loader: 'ts',
-              }),
-            );
-            builder.onResolve({ filter: /^\$app\/navigation$/ }, () => ({
-              path: 'virtual:app-navigation',
-              namespace: 'sveltekit-shim',
-            }));
-            builder.onLoad(
-              {
-                filter: /^virtual:app-navigation$/,
-                namespace: 'sveltekit-shim',
-              },
-              () => ({
-                contents: `
-                  export const beforeNavigate = () => {};
-                  export const goto = async () => {};
-                  export const invalidate = async () => {};
-                  export const refreshAll = async () => {};
-                `,
-                loader: 'ts',
-              }),
-            );
-          },
-        },
-        {
-          name: 'svelte-client-compiler',
-          setup(builder) {
-            builder.onLoad({ filter: /\.svelte\.[jt]s$/ }, async (args) => {
-              const source = readFileSync(args.path, 'utf8');
-              const stripped = await transform(source, {
-                loader: args.path.endsWith('.ts') ? 'ts' : 'js',
-                format: 'esm',
-              });
-              const compiled = compileModule(stripped.code, {
-                filename: args.path,
-                generate: 'client',
-              });
-              return {
-                contents: compiled.js.code,
-                loader: 'js',
-              };
-            });
-            builder.onLoad({ filter: /\.svelte$/ }, (args) => {
-              const source = readFileSync(args.path, 'utf8');
-              const compiled = compile(source, {
-                filename: args.path,
-                generate: 'client',
-                css: 'injected',
-              });
-              return {
-                contents: compiled.js.code.replaceAll('<!>', '<!---->'),
-                loader: 'js',
-              };
-            });
-          },
-        },
-      ],
-    });
-
-    writeFileSync(bundlePath, result.outputFiles[0].text, 'utf8');
-  };
 
   afterEach(async () => {
     while (cleanupFns.length > 0) {
@@ -586,20 +380,14 @@ describe('Reader speech More menu controls and completed-article playback restar
     vi.unstubAllGlobals();
   });
 
-  afterAll(() => {
-    if (tempDir) {
-      rmSync(tempDir, { recursive: true, force: true });
-    }
-  });
-
   async function mountReaderPage(
     options: {
       reducedMotion?: boolean;
       savedProgress?: { ratio: number; scrollTop: number; updatedAt: number };
     } = {},
   ) {
-    await setupBundle();
-    const dom = installReaderDom({ reducedMotion: options.reducedMotion });
+    const env = setupDomTestEnv();
+    const dom = installReaderDom(env, { reducedMotion: options.reducedMotion });
     cleanupFns.push(() => dom.restore());
 
     if (options.savedProgress) {
@@ -609,16 +397,12 @@ describe('Reader speech More menu controls and completed-article playback restar
       );
     }
 
-    const mod = (await import(
-      `${pathToFileURL(bundlePath).href}?t=${Date.now()}-${Math.random()}`
-    )) as ClientBundleModule;
-
     const paragraphsHtml = Array.from(
       { length: 6 },
       (_, idx) => `<p>Paragraph ${idx + 1} prose body for speech testing.</p>`,
     ).join('');
 
-    const instance = mod.mount(mod.Page, {
+    const instance = mount(Page, {
       target: dom.target,
       props: {
         data: {
@@ -635,26 +419,26 @@ describe('Reader speech More menu controls and completed-article playback restar
             explicitly_hidden: false,
           },
           neighbors: { previous: 'art-0', next: 'art-2' },
-        },
+        } as any,
       },
     });
-    cleanupFns.push(() => mod.unmount(instance));
-    mod.flushSync();
+    cleanupFns.push(() => unmount(instance));
+    flushSync();
 
     await new Promise((r) => setTimeout(r, 25));
-    mod.flushSync();
+    flushSync();
 
     const layout = attachLayoutRects(dom.target, () => dom.main.scrollTop);
 
     function click(el: Element | null) {
       expect(el).not.toBeNull();
       el!.dispatchEvent(
-        new dom.Event('click', { bubbles: true, cancelable: true }),
+        new Event('click', { bubbles: true, cancelable: true }),
       );
-      mod.flushSync();
+      flushSync();
     }
 
-    return { dom, mod, layout, click };
+    return { dom, layout, click };
   }
 
   it('shows Listen when idle, shows Pause/Resume beside Stop without aria-pressed during playback, and halts on Stop', async () => {
@@ -724,7 +508,7 @@ describe('Reader speech More menu controls and completed-article playback restar
   });
 
   it('restarts at block 0 and scrolls back to the title on articles restored to 100% progress and after natural completion', async () => {
-    const { dom, mod, click } = await mountReaderPage({
+    const { dom, click } = await mountReaderPage({
       reducedMotion: true,
       savedProgress: {
         ratio: 1,
@@ -756,7 +540,7 @@ describe('Reader speech More menu controls and completed-article playback restar
       // Simulate speech auto-scrolling partway down (even if below 100% due to comments/footer)
       dom.setScrollMetrics(900, 2000);
       current?.onend?.();
-      mod.flushSync();
+      flushSync();
     }
 
     expect(dom.main.scrollTop).toBe(900);

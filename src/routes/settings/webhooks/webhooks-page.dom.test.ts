@@ -1,8 +1,6 @@
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
-import { parseHTML } from 'linkedom';
+import { flushSync, mount, settled, tick, unmount } from 'svelte';
 import { compile, preprocess } from 'svelte/compiler';
 import { vitePreprocess } from '@sveltejs/vite-plugin-svelte';
 import {
@@ -15,6 +13,26 @@ import {
   it,
   vi,
 } from 'vitest';
+import { createReactiveProps } from '#lib/test-utils/reactive-props.svelte.ts';
+import WebhooksPage from './+page.svelte';
+
+vi.mock('svelte/transition', () => ({
+  fly: () => ({ duration: 0 }),
+}));
+
+vi.mock('$app/navigation', () => ({
+  refreshAll: () => globalThis.__webhooksPageTestMocks?.refreshAll(),
+}));
+
+vi.mock('#lib/stores/toast.svelte.ts', () => ({
+  addToast: (...args: unknown[]) =>
+    globalThis.__webhooksPageTestMocks?.addToast(...args),
+}));
+
+vi.mock('#lib/client/csrf.ts', () => ({
+  fetchWithCsrf: (...args: unknown[]) =>
+    globalThis.__webhooksPageTestMocks?.fetchWithCsrf(...args),
+}));
 
 interface WebhookFixture {
   id: string;
@@ -28,17 +46,6 @@ interface WebhookFixture {
   last_error: string | null;
 }
 
-interface SvelteClientApi {
-  mount: (
-    component: unknown,
-    options: { target: Element; props?: Record<string, unknown> },
-  ) => Record<string, unknown>;
-  unmount: (component: Record<string, unknown>) => Promise<void> | void;
-  flushSync: (fn?: () => void) => void;
-  tick: () => Promise<void>;
-  settled: () => Promise<void>;
-}
-
 const mockFetchWithCsrf = vi.fn();
 const mockRefreshAll = vi.fn(async () => undefined);
 const mockAddToast = vi.fn();
@@ -48,11 +55,8 @@ let domWindow: Window & typeof globalThis;
 let focusedElement: Element | null = null;
 let compiledWarnings: unknown[] = [];
 let compiledCss = '';
-let svelteClient: SvelteClientApi;
-let svelteInternal: { proxy: <T>(value: T) => T };
-let WebhooksPage: unknown;
+const svelteClient = { mount, unmount, flushSync, tick, settled };
 let mountedInstance: Record<string, unknown> | null = null;
-let tempDir = '';
 
 declare global {
   var __webhooksPageTestMocks:
@@ -136,11 +140,8 @@ function stubDomGlobals(): void {
 }
 
 beforeAll(async () => {
-  const parsed = parseHTML(
-    '<!doctype html><html><head></head><body></body></html>',
-  );
-  domWindow = parsed.window as unknown as Window & typeof globalThis;
-  domDocument = parsed.document as unknown as Document;
+  domWindow = globalThis.window as unknown as Window & typeof globalThis;
+  domDocument = globalThis.document as unknown as Document;
 
   const winRecord = domWindow as unknown as Record<string, unknown>;
   const BaseHtmlElement = winRecord.HTMLElement as typeof HTMLElement;
@@ -376,148 +377,30 @@ beforeAll(async () => {
     },
   });
 
-  const repoRoot = process.cwd();
-  const svelteClientUrl = pathToFileURL(
-    path.join(repoRoot, 'node_modules/svelte/src/index-client.js'),
-  ).href;
-  const svelteInternalClientUrl = pathToFileURL(
-    path.join(repoRoot, 'node_modules/svelte/src/internal/client/index.js'),
-  ).href;
-  const svelteInitOpsUrl = pathToFileURL(
-    path.join(repoRoot, 'node_modules/svelte/src/internal/init-operations.js'),
-  ).href;
-  const svelteDiscloseUrl = pathToFileURL(
-    path.join(repoRoot, 'node_modules/svelte/src/internal/disclose-version.js'),
-  ).href;
-  const focusModuleUrl = pathToFileURL(
-    path.join(repoRoot, 'src/lib/utils/focus.ts'),
-  ).href;
-
-  await import(svelteInitOpsUrl);
-  await import(svelteDiscloseUrl);
-  svelteInternal = (await import(svelteInternalClientUrl)) as unknown as {
-    proxy: <T>(value: T) => T;
-  };
-  svelteClient = (await import(svelteClientUrl)) as unknown as SvelteClientApi;
-
-  tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'webhooks-page-test-'));
-  const stubsPath = path.join(tempDir, 'stubs.mjs');
-  fs.writeFileSync(
-    stubsPath,
-    [
-      'export const fly = () => ({ duration: 0 });',
-      'export const refreshAll = (...args) => globalThis.__webhooksPageTestMocks.refreshAll(...args);',
-      'export const addToast = (...args) => globalThis.__webhooksPageTestMocks.addToast(...args);',
-      'export const fetchWithCsrf = (...args) => globalThis.__webhooksPageTestMocks.fetchWithCsrf(...args);',
-    ].join('\n'),
-    'utf8',
-  );
-  const stubsUrl = pathToFileURL(stubsPath).href;
-
-  const compileComponentToMjs = async (
-    relPath: string,
-    outFile: string,
-    extraRewrites: Record<string, string> = {},
-    captureMetadata = false,
-  ) => {
-    const fullPath = path.join(repoRoot, relPath);
-    const rawSource = fs.readFileSync(fullPath, 'utf8');
-    const preprocessed = await preprocess(rawSource, vitePreprocess(), {
-      filename: fullPath,
-    });
-    const compiled = compile(preprocessed.code, {
-      generate: 'client',
-      filename: fullPath,
-      css: 'external',
-    });
-    if (captureMetadata) {
-      compiledWarnings = compiled.warnings;
-      compiledCss = compiled.css?.code ?? '';
-    }
-    let rewrittenCode = compiled.js.code
-      .replace(
-        /from\s+['"]svelte\/internal\/init-operations['"]/g,
-        `from ${JSON.stringify(svelteInitOpsUrl)}`,
-      )
-      .replace(
-        /import\s+['"]svelte\/internal\/init-operations['"]/g,
-        `import ${JSON.stringify(svelteInitOpsUrl)}`,
-      )
-      .replace(
-        /import\s+['"]svelte\/internal\/disclose-version['"]/g,
-        `import ${JSON.stringify(svelteDiscloseUrl)}`,
-      )
-      .replace(
-        /from\s+['"]svelte\/internal\/client['"]/g,
-        `from ${JSON.stringify(svelteInternalClientUrl)}`,
-      )
-      .replace(
-        /from\s+['"]svelte['"]/g,
-        `from ${JSON.stringify(svelteClientUrl)}`,
-      )
-      .replace(
-        /from\s+['"]svelte\/transition['"]/g,
-        `from ${JSON.stringify(stubsUrl)}`,
-      )
-      .replace(
-        /from\s+['"]\$app\/navigation['"]/g,
-        `from ${JSON.stringify(stubsUrl)}`,
-      )
-      .replace(
-        /from\s+['"]#lib\/stores\/toast\.svelte\.ts['"]/g,
-        `from ${JSON.stringify(stubsUrl)}`,
-      )
-      .replace(
-        /from\s+['"]#lib\/client\/csrf\.ts['"]/g,
-        `from ${JSON.stringify(stubsUrl)}`,
-      )
-      .replace(
-        /from\s+['"]#lib\/utils\/focus\.ts['"]/g,
-        `from ${JSON.stringify(focusModuleUrl)}`,
-      );
-    for (const [specifier, targetUrl] of Object.entries(extraRewrites)) {
-      const escaped = specifier.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      rewrittenCode = rewrittenCode.replace(
-        new RegExp(`from\\s+['"]${escaped}['"]`, 'g'),
-        `from ${JSON.stringify(targetUrl)}`,
-      );
-    }
-    const compiledPath = path.join(tempDir, outFile);
-    fs.writeFileSync(compiledPath, rewrittenCode, 'utf8');
-    return pathToFileURL(compiledPath).href;
-  };
-
-  const spinnerButtonUrl = await compileComponentToMjs(
-    'src/lib/components/SpinnerButton.svelte',
-    'SpinnerButton.mjs',
-  );
-  const webhooksPageUrl = await compileComponentToMjs(
+  const fullPath = path.join(
+    process.cwd(),
     'src/routes/settings/webhooks/+page.svelte',
-    'WebhooksPage.mjs',
-    {
-      '#lib/components/SpinnerButton.svelte': spinnerButtonUrl,
-    },
-    true,
   );
-  const mod = (await import(webhooksPageUrl)) as {
-    default: unknown;
-  };
-  WebhooksPage = mod.default;
+  const rawSource = fs.readFileSync(fullPath, 'utf8');
+  const preprocessed = await preprocess(rawSource, vitePreprocess(), {
+    filename: fullPath,
+  });
+  const compiled = compile(preprocessed.code, {
+    generate: 'client',
+    filename: fullPath,
+    css: 'external',
+  });
+  compiledWarnings = compiled.warnings;
+  compiledCss = compiled.css?.code ?? '';
 });
 
 afterAll(() => {
-  if (tempDir) {
-    fs.rmSync(tempDir, { recursive: true, force: true });
-    tempDir = '';
-  }
   globalThis.__webhooksPageTestMocks = undefined;
-  vi.unstubAllGlobals();
 });
 
 beforeEach(() => {
   vi.clearAllMocks();
   mockFetchWithCsrf.mockReset();
-  stubDomGlobals();
   mockRefreshAll.mockImplementation(async () => undefined);
   focusedElement = null;
   domDocument.body.innerHTML = '';
@@ -525,24 +408,23 @@ beforeEach(() => {
 
 afterEach(async () => {
   if (mountedInstance) {
-    if (typeof globalThis.document === 'undefined') {
-      stubDomGlobals();
-    }
     await svelteClient.unmount(mountedInstance);
     mountedInstance = null;
   }
   focusedElement = null;
   domDocument.body.innerHTML = '';
-  vi.unstubAllGlobals();
 });
 
 function renderPage(webhooks: WebhookFixture[] = createFixtures()) {
   const target = domDocument.createElement('div');
   domDocument.body.appendChild(target);
-  const props = svelteInternal.proxy({
+  const props = createReactiveProps({
     data: { webhooks },
   });
-  mountedInstance = svelteClient.mount(WebhooksPage, { target, props });
+  mountedInstance = svelteClient.mount(WebhooksPage, {
+    target,
+    props: props as any,
+  });
   svelteClient.flushSync();
   return { target, props };
 }

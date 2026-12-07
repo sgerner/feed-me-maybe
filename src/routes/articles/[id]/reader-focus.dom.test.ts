@@ -1,10 +1,5 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
-import { build } from 'esbuild';
 import { parseHTML } from 'linkedom';
-import { compile } from 'svelte/compiler';
+import { flushSync, mount, settled, tick, unmount } from 'svelte';
 import {
   afterAll,
   afterEach,
@@ -15,28 +10,96 @@ import {
   vi,
   type Mock,
 } from 'vitest';
+import { createReactiveBox } from '#lib/test-utils/reactive-props.svelte.ts';
 import { SHORTCUT_SHELL_CONTEXT_KEY } from '#lib/utils/keyboard-shortcuts.ts';
+import Page from './+page.svelte';
 
-interface ReaderBundleModule {
+const mockUrlBox = createReactiveBox(
+  new URL('http://localhost/articles/art-1'),
+);
+
+function setMockUrl(href: string) {
+  mockUrlBox.current = new URL(href);
+}
+
+function createPageProps(initial: Record<string, unknown>) {
+  const articleBox = createReactiveBox(initial);
+  return {
+    get data() {
+      return { article: articleBox.current };
+    },
+    setArticle(next: Record<string, unknown>) {
+      articleBox.current = next;
+    },
+  };
+}
+
+vi.mock('$app/state', () => ({
+  page: {
+    get url() {
+      return mockUrlBox.current;
+    },
+    data: {
+      userId: 'admin',
+      sessionId: 'test-session',
+    },
+  },
+}));
+
+vi.mock('$app/navigation', () => ({
+  beforeNavigate: () => {},
+  goto: (...args: unknown[]) =>
+    globalThis.__readerFocusTestMocks?.goto(...args),
+  preloadCode: async () => {},
+  refreshAll: (...args: unknown[]) =>
+    globalThis.__readerFocusTestMocks?.refreshAll(...args),
+  invalidate: (...args: unknown[]) =>
+    globalThis.__readerFocusTestMocks?.invalidate(...args),
+}));
+
+vi.mock('#lib/client/csrf.ts', () => ({
+  fetchWithCsrf: (...args: unknown[]) =>
+    globalThis.__readerFocusTestMocks?.fetchWithCsrf(...args),
+}));
+
+vi.mock('#lib/offline/index.ts', () => ({
+  cacheArticles: async () => {},
+  getCachedArticles: async () => [],
+  getOfflineMutations: async () => [],
+  OFFLINE_OUTBOX_CHANGE_EVENT: 'feed-me-maybe:outbox-changed',
+  applyMutationToCachedArticle: async () => {},
+  clearSupersededOfflineMutations: async () => [],
+  enqueueOfflineMutation: async () => {},
+  OFFLINE_ARTICLES_CHANGED_EVENT: 'feed-me-maybe:offline-articles-changed',
+}));
+
+vi.mock('#lib/stores/toast.svelte.ts', () => ({
+  addToast: (...args: unknown[]) =>
+    globalThis.__readerFocusTestMocks?.addToast(...args),
+}));
+
+const mod = {
   mount: (
-    component: unknown,
+    component: typeof Page,
     options: {
       target: Element;
       props?: Record<string, unknown>;
       context?: Map<unknown, unknown>;
     },
-  ) => Record<string, unknown>;
-  unmount: (component: Record<string, unknown>) => Promise<void> | void;
-  flushSync: (fn?: () => void) => void;
-  tick: () => Promise<void>;
-  settled: () => Promise<void>;
-  createPageProps: (initial: Record<string, unknown>) => {
-    data: Record<string, unknown>;
-    setArticle: (next: Record<string, unknown>) => void;
-  };
-  setMockUrl: (href: string) => void;
-  Page: unknown;
-}
+  ) =>
+    mount(component, {
+      target: options.target,
+      props: options.props as any,
+      context: options.context,
+    }),
+  unmount,
+  flushSync,
+  tick,
+  settled,
+  createPageProps,
+  setMockUrl,
+  Page,
+};
 
 interface MockUtterance {
   text: string;
@@ -481,188 +544,11 @@ function deferredResponse() {
 }
 
 describe('Reader speech and toolbar focus retention', () => {
-  let tempDir = '';
-  let bundlePath = '';
-  let mod: ReaderBundleModule;
   let suiteDom: ReturnType<typeof installReaderDom>;
   const cleanupFns: Array<() => Promise<void> | void> = [];
 
-  beforeAll(async () => {
-    tempDir = mkdtempSync(join(tmpdir(), 'fmm-reader-focus-test-'));
-    bundlePath = join(tempDir, 'reader-focus-bundle.mjs');
-    const pagePath = resolve(
-      process.cwd(),
-      'src/routes/articles/[id]/+page.svelte',
-    );
-    const stateHelperPath = join(tempDir, 'state-helper.svelte.ts');
-    writeFileSync(
-      stateHelperPath,
-      `
-        let currentUrl = $state(new URL('http://localhost/articles/art-1'));
-        export const page = {
-          get url() {
-            return currentUrl;
-          },
-          data: {
-            userId: 'admin',
-            sessionId: 'test-session',
-          },
-        };
-        export function setMockUrl(href: string) {
-          currentUrl = new URL(href);
-        }
-        export function createPageProps(initial: Record<string, unknown>) {
-          let article = $state(initial);
-          return {
-            get data() {
-              return { article };
-            },
-            setArticle(next: Record<string, unknown>) {
-              article = next;
-            },
-          };
-        }
-      `,
-      'utf8',
-    );
-
-    const wrapperSource = `
-      import { mount, unmount, flushSync, tick, settled } from 'svelte';
-      import { createPageProps, setMockUrl } from ${JSON.stringify(stateHelperPath)};
-      import Page from ${JSON.stringify(pagePath)};
-      export { mount, unmount, flushSync, tick, settled, createPageProps, setMockUrl, Page };
-    `;
-
-    const result = await build({
-      stdin: {
-        contents: wrapperSource,
-        resolveDir: process.cwd(),
-        loader: 'ts',
-      },
-      bundle: true,
-      write: false,
-      format: 'esm',
-      platform: 'browser',
-      conditions: ['browser', 'svelte'],
-      plugins: [
-        {
-          name: 'reader-virtual-mocks',
-          setup(builder) {
-            builder.onResolve({ filter: /^\$app\/state$/ }, () => ({
-              path: stateHelperPath,
-            }));
-            builder.onResolve({ filter: /^\$app\/navigation$/ }, () => ({
-              path: 'virtual:app-navigation',
-              namespace: 'virtual',
-            }));
-            builder.onResolve({ filter: /^#lib\/client\/csrf\.ts$/ }, () => ({
-              path: 'virtual:csrf',
-              namespace: 'virtual',
-            }));
-            builder.onResolve({ filter: /^#lib\/offline\/index\.ts$/ }, () => ({
-              path: 'virtual:offline',
-              namespace: 'virtual',
-            }));
-            builder.onResolve(
-              { filter: /^#lib\/stores\/toast\.svelte\.ts$/ },
-              () => ({
-                path: 'virtual:toast',
-                namespace: 'virtual',
-              }),
-            );
-
-            builder.onLoad(
-              { filter: /^virtual:app-navigation$/, namespace: 'virtual' },
-              () => ({
-                contents: `
-                  export const beforeNavigate = () => {};
-                  export const goto = (...args) => globalThis.__readerFocusTestMocks.goto(...args);
-                  export const preloadCode = async () => {};
-                  export const refreshAll = (...args) => globalThis.__readerFocusTestMocks.refreshAll(...args);
-                  export const invalidate = (...args) => globalThis.__readerFocusTestMocks.invalidate(...args);
-                `,
-                loader: 'js',
-              }),
-            );
-            builder.onLoad(
-              { filter: /^virtual:csrf$/, namespace: 'virtual' },
-              () => ({
-                contents: `
-                  export const fetchWithCsrf = (...args) => globalThis.__readerFocusTestMocks.fetchWithCsrf(...args);
-                `,
-                loader: 'js',
-              }),
-            );
-            builder.onLoad(
-              { filter: /^virtual:offline$/, namespace: 'virtual' },
-              () => ({
-                contents: `
-                  export const cacheArticles = async () => {};
-                  export const getCachedArticles = async () => [];
-                  export const getOfflineMutations = async () => [];
-                  export const OFFLINE_OUTBOX_CHANGE_EVENT = 'feed-me-maybe:outbox-changed';
-                  export const applyMutationToCachedArticle = async () => {};
-                  export const clearSupersededOfflineMutations = async () => [];
-                  export const enqueueOfflineMutation = async () => {};
-                  export const OFFLINE_ARTICLES_CHANGED_EVENT = 'feed-me-maybe:offline-articles-changed';
-                `,
-                loader: 'js',
-              }),
-            );
-            builder.onLoad(
-              { filter: /^virtual:toast$/, namespace: 'virtual' },
-              () => ({
-                contents: `
-                  export const addToast = (...args) => globalThis.__readerFocusTestMocks.addToast(...args);
-                `,
-                loader: 'js',
-              }),
-            );
-          },
-        },
-        {
-          name: 'svelte-client-compiler',
-          setup(builder) {
-            builder.onLoad({ filter: /\.svelte\.ts$/ }, (args) => {
-              const source = readFileSync(args.path, 'utf8');
-              const compiled = compile(
-                `<script module lang="ts">${source}</script>`,
-                {
-                  filename: args.path,
-                  generate: 'client',
-                },
-              );
-              return {
-                contents: compiled.js.code,
-                loader: 'js',
-                resolveDir: args.path.startsWith(tempDir)
-                  ? process.cwd()
-                  : dirname(args.path),
-              };
-            });
-            builder.onLoad({ filter: /\.svelte$/ }, (args) => {
-              const source = readFileSync(args.path, 'utf8');
-              const compiled = compile(source, {
-                filename: args.path,
-                generate: 'client',
-                css: 'injected',
-              });
-              return {
-                contents: compiled.js.code.replaceAll('<!>', '<!---->'),
-                loader: 'js',
-                resolveDir: args.path.startsWith(tempDir)
-                  ? process.cwd()
-                  : dirname(args.path),
-              };
-            });
-          },
-        },
-      ],
-    });
-
-    writeFileSync(bundlePath, result.outputFiles[0].text, 'utf8');
+  beforeAll(() => {
     suiteDom = installReaderDom();
-    mod = (await import(pathToFileURL(bundlePath).href)) as ReaderBundleModule;
   });
 
   afterEach(async () => {
@@ -675,9 +561,6 @@ describe('Reader speech and toolbar focus retention', () => {
 
   afterAll(() => {
     suiteDom?.restore();
-    if (tempDir) {
-      rmSync(tempDir, { recursive: true, force: true });
-    }
   });
 
   async function mountReader(

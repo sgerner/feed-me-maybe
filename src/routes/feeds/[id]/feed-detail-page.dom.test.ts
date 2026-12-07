@@ -1,10 +1,5 @@
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { parseHTML } from 'linkedom';
-import { compile, preprocess } from 'svelte/compiler';
-import { vitePreprocess } from '@sveltejs/vite-plugin-svelte';
+import { flushSync, mount, tick, unmount } from 'svelte';
 import {
   afterAll,
   afterEach,
@@ -16,7 +11,6 @@ import {
   vi,
   type Mock,
 } from 'vitest';
-import { ARTICLE_SORT_OPTIONS } from '#lib/constants/article-sort.ts';
 import {
   buildFeedFirstPageHref,
   formatClearFeedResultToast,
@@ -24,6 +18,7 @@ import {
   getFeedSyncAnnouncement,
 } from '#lib/feeds.ts';
 import { hasSyntheticOfflineFallback } from '#lib/offline/state.ts';
+import { createReactiveBox } from '#lib/test-utils/reactive-props.svelte.ts';
 import {
   hasShortcutModifiers,
   isEditableTarget,
@@ -38,6 +33,143 @@ import {
   createToggleLabelInvariant,
   resolveToggleButtonContract,
 } from '#lib/utils/toggle-button.ts';
+import FeedDetailComponent from './+page.svelte';
+
+vi.mock('svelte/transition', () => ({
+  fade: () => ({ duration: 0 }),
+  fly: () => ({ duration: 0 }),
+}));
+
+vi.mock('$app/navigation', () => ({
+  goto: (...args: unknown[]) => globalThis.__feedDetailTestMocks?.goto(...args),
+  refreshAll: (...args: unknown[]) =>
+    globalThis.__feedDetailTestMocks?.refreshAll(...args),
+}));
+
+vi.mock('$app/state', () => ({
+  page: {
+    get url() {
+      return globalThis.__feedDetailTestMocks!.pageStore.url;
+    },
+    get data() {
+      return globalThis.__feedDetailTestMocks!.pageStore.data;
+    },
+  },
+}));
+
+vi.mock('#lib/constants/article-open-modes.ts', () => ({
+  ARTICLE_OPEN_MODES: [
+    { value: 'reader', label: 'Reader' },
+    { value: 'tab', label: 'Original Tab' },
+  ],
+}));
+
+vi.mock('#lib/client/csrf.ts', () => ({
+  fetchWithCsrf: (...args: unknown[]) =>
+    globalThis.__feedDetailTestMocks?.fetchWithCsrf(...args),
+}));
+
+vi.mock('#lib/feeds.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('#lib/feeds.ts')>();
+  return {
+    ...actual,
+    syncFeed: (...args: unknown[]) =>
+      globalThis.__feedDetailTestMocks?.syncFeed(...args),
+    cancelFeedSync: (...args: unknown[]) =>
+      globalThis.__feedDetailTestMocks?.cancelFeedSync(...args),
+    retryFailedCrawls: (...args: unknown[]) =>
+      (
+        globalThis.__feedDetailTestMocks as FeedDetailMocks & {
+          retryFailedCrawls?: (...a: unknown[]) => unknown;
+        }
+      )?.retryFailedCrawls?.(...args) ??
+      Promise.resolve({ ok: true, retried: 0 }),
+  };
+});
+
+vi.mock('#lib/offline/index.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('#lib/offline/index.ts')>();
+  return {
+    ...actual,
+    getCachedArticles: (...args: unknown[]) =>
+      globalThis.__feedDetailTestMocks?.getCachedArticles(...args),
+    hasSyntheticOfflineFallback: (
+      ...args: Parameters<typeof actual.hasSyntheticOfflineFallback>
+    ) =>
+      globalThis.__feedDetailTestMocks?.hasSyntheticOfflineFallback(...args) ??
+      actual.hasSyntheticOfflineFallback(...args),
+    replayOfflineMutations: (...args: unknown[]) =>
+      globalThis.__feedDetailTestMocks?.replayOfflineMutations(...args),
+    syncOfflineFeedAction: (...args: unknown[]) =>
+      globalThis.__feedDetailTestMocks?.syncOfflineFeedAction(...args),
+  };
+});
+
+vi.mock('#lib/stores/toast.svelte.ts', () => ({
+  addToast: (...args: unknown[]) =>
+    globalThis.__feedDetailTestMocks?.addToast(...args),
+}));
+
+vi.mock('#lib/utils/sidebar-state.ts', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('#lib/utils/sidebar-state.ts')>();
+  return {
+    ...actual,
+    completeFeedStateMutation: (
+      ...args: Parameters<typeof actual.completeFeedStateMutation>
+    ) =>
+      globalThis.__feedDetailTestMocks?.completeFeedStateMutation(...args) ??
+      actual.completeFeedStateMutation(...args),
+    emitFeedStateMutation: (
+      ...args: Parameters<typeof actual.emitFeedStateMutation>
+    ) =>
+      globalThis.__feedDetailTestMocks?.emitFeedStateMutation(...args) ??
+      actual.emitFeedStateMutation(...args),
+  };
+});
+
+vi.mock('#lib/components/ArticleList.svelte', async () => ({
+  default: (await import('#lib/test-utils/ArticleListStub.svelte')).default,
+}));
+
+const FeedDetailHostComponent = Symbol('FeedDetailHost');
+
+const svelteClient = {
+  mount(
+    component: unknown,
+    options: {
+      target: Element;
+      props?: Record<string, unknown>;
+      context?: Map<unknown, unknown>;
+    },
+  ): Record<string, unknown> {
+    if (component === FeedDetailHostComponent) {
+      const dataBox = createReactiveBox(options.props?.initialData);
+      const instance = mount(FeedDetailComponent, {
+        target: options.target,
+        props: {
+          get data() {
+            return dataBox.current;
+          },
+        } as any,
+        context: options.context,
+      });
+      return Object.assign(instance, {
+        setData(nextData: unknown) {
+          dataBox.current = nextData;
+        },
+      });
+    }
+    return mount(component as any, {
+      target: options.target,
+      props: options.props as any,
+      context: options.context,
+    });
+  },
+  unmount,
+  flushSync,
+  tick,
+};
 
 type FeedDetailMocks = {
   goto: Mock<(...args: any[]) => any>;
@@ -71,11 +203,6 @@ declare global {
   var __feedDetailTestMocks: FeedDetailMocks | undefined;
 }
 
-const repoRoot = process.cwd();
-let tempDir = '';
-let svelteClient: typeof import('svelte');
-let FeedDetailComponent: Parameters<typeof import('svelte').mount>[0];
-let FeedDetailHostComponent: Parameters<typeof import('svelte').mount>[0];
 let resetActiveElement: () => void = () => {};
 
 function createDomEnvironment() {
@@ -285,317 +412,24 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
   let mountedInstance: Record<string, unknown> | null = null;
   let mocks: FeedDetailMocks;
 
-  beforeAll(async () => {
+  beforeAll(() => {
     dom = createDomEnvironment();
     stubDomGlobals(dom);
-
-    const svelteClientUrl = pathToFileURL(
-      path.join(repoRoot, 'node_modules/svelte/src/index-client.js'),
-    ).href;
-    const svelteInternalClientUrl = pathToFileURL(
-      path.join(repoRoot, 'node_modules/svelte/src/internal/client/index.js'),
-    ).href;
-    const svelteInitOpsUrl = pathToFileURL(
-      path.join(
-        repoRoot,
-        'node_modules/svelte/src/internal/init-operations.js',
-      ),
-    ).href;
-    const svelteDiscloseUrl = pathToFileURL(
-      path.join(
-        repoRoot,
-        'node_modules/svelte/src/internal/disclose-version.js',
-      ),
-    ).href;
-    const svelteReactivityUrl = pathToFileURL(
-      path.join(repoRoot, 'node_modules/svelte/src/reactivity/index-client.js'),
-    ).href;
-    const categoryModuleUrl = pathToFileURL(
-      path.join(repoRoot, 'src/lib/category.ts'),
-    ).href;
-    const redirectBannerModuleUrl = pathToFileURL(
-      path.join(repoRoot, 'src/lib/redirect-banner.ts'),
-    ).href;
-    const focusModuleUrl = pathToFileURL(
-      path.join(repoRoot, 'src/lib/utils/focus.ts'),
-    ).href;
-    const focusTrapModuleUrl = pathToFileURL(
-      path.join(repoRoot, 'src/lib/utils/focus-trap.ts'),
-    ).href;
-    const sessionAuthModuleUrl = pathToFileURL(
-      path.join(repoRoot, 'src/lib/client/session-auth.ts'),
-    ).href;
-    const redirectModuleUrl = pathToFileURL(
-      path.join(repoRoot, 'src/lib/redirect.ts'),
-    ).href;
-    const articleCardUiModuleUrl = pathToFileURL(
-      path.join(repoRoot, 'src/lib/utils/article-card-ui.ts'),
-    ).href;
-
-    svelteClient = (await import(svelteClientUrl)) as typeof import('svelte');
-    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'feed-detail-test-'));
-
-    const stubsPath = path.join(tempDir, 'stubs.mjs');
-    fs.writeFileSync(
-      stubsPath,
-      [
-        'export const fade = () => ({ duration: 0 });',
-        'export const fly = () => ({ duration: 0 });',
-        'export const ARTICLE_OPEN_MODES = [{ value: "reader", label: "Reader" }, { value: "tab", label: "Original Tab" }];',
-        `export const ARTICLE_SORT_OPTIONS = ${JSON.stringify(ARTICLE_SORT_OPTIONS)};`,
-        'export const goto = (...args) => globalThis.__feedDetailTestMocks.goto(...args);',
-        'export const refreshAll = (...args) => globalThis.__feedDetailTestMocks.refreshAll(...args);',
-        'export const page = { get url() { return globalThis.__feedDetailTestMocks.pageStore.url; }, get data() { return globalThis.__feedDetailTestMocks.pageStore.data; } };',
-        'export const fetchWithCsrf = (...args) => globalThis.__feedDetailTestMocks.fetchWithCsrf(...args);',
-        'export const syncFeed = (...args) => globalThis.__feedDetailTestMocks.syncFeed(...args);',
-        'export const cancelFeedSync = (...args) => globalThis.__feedDetailTestMocks.cancelFeedSync(...args);',
-        'export const retryFailedCrawls = (...args) => globalThis.__feedDetailTestMocks.retryFailedCrawls ? globalThis.__feedDetailTestMocks.retryFailedCrawls(...args) : Promise.resolve({ ok: true, retried: 0 });',
-        'export const getCachedArticles = (...args) => globalThis.__feedDetailTestMocks.getCachedArticles(...args);',
-        'export const hasSyntheticOfflineFallback = (...args) => globalThis.__feedDetailTestMocks.hasSyntheticOfflineFallback(...args);',
-        'export const replayOfflineMutations = (...args) => globalThis.__feedDetailTestMocks.replayOfflineMutations(...args);',
-        'export const syncOfflineFeedAction = (...args) => globalThis.__feedDetailTestMocks.syncOfflineFeedAction(...args);',
-        'export const addToast = (...args) => globalThis.__feedDetailTestMocks.addToast(...args);',
-        'export const buildFeedFirstPageHref = (...args) => globalThis.__feedDetailTestMocks.buildFeedFirstPageHref(...args);',
-        'export const formatClearFeedResultToast = (...args) => globalThis.__feedDetailTestMocks.formatClearFeedResultToast(...args);',
-        'export const formatSavedBookmarkDeleteWarning = (...args) => globalThis.__feedDetailTestMocks.formatSavedBookmarkDeleteWarning(...args);',
-        'export const getFeedSyncAnnouncement = (...args) => globalThis.__feedDetailTestMocks.getFeedSyncAnnouncement(...args);',
-        'export const hasShortcutModifiers = (...args) => globalThis.__feedDetailTestMocks.hasShortcutModifiers(...args);',
-        'export const isEditableTarget = (...args) => globalThis.__feedDetailTestMocks.isEditableTarget(...args);',
-        'export const isModalTargetOrOpen = (...args) => globalThis.__feedDetailTestMocks.isModalTargetOrOpen(...args);',
-        `export const SHELL_FEED_STATE_CONTEXT_KEY = ${JSON.stringify(SHELL_FEED_STATE_CONTEXT_KEY)};`,
-        'export const completeFeedStateMutation = (...args) => globalThis.__feedDetailTestMocks.completeFeedStateMutation(...args);',
-        'export const emitFeedStateMutation = (...args) => globalThis.__feedDetailTestMocks.emitFeedStateMutation(...args);',
-        'export const createToggleLabelInvariant = (...args) => globalThis.__feedDetailTestMocks.createToggleLabelInvariant(...args);',
-        'export const resolveToggleButtonContract = (...args) => globalThis.__feedDetailTestMocks.resolveToggleButtonContract(...args);',
-      ].join('\n'),
-      'utf8',
-    );
-    const stubsUrl = pathToFileURL(stubsPath).href;
-
-    const compileSourceToMjs = async (
-      rawSource: string,
-      filename: string,
-      outFile: string,
-      extraRewrites: Record<string, string> = {},
-    ) => {
-      const preprocessed = await preprocess(rawSource, vitePreprocess(), {
-        filename,
-      });
-      const compiled = compile(preprocessed.code, {
-        filename,
-        generate: 'client',
-      });
-
-      let rewrittenCode = compiled.js.code
-        .replace(
-          /from\s+['"]svelte\/internal\/init-operations['"]/g,
-          `from ${JSON.stringify(svelteInitOpsUrl)}`,
-        )
-        .replace(
-          /import\s+['"]svelte\/internal\/init-operations['"]/g,
-          `import ${JSON.stringify(svelteInitOpsUrl)}`,
-        )
-        .replace(
-          /import\s+['"]svelte\/internal\/disclose-version['"]/g,
-          `import ${JSON.stringify(svelteDiscloseUrl)}`,
-        )
-        .replace(
-          /from\s+['"]svelte\/internal\/client['"]/g,
-          `from ${JSON.stringify(svelteInternalClientUrl)}`,
-        )
-        .replace(
-          /from\s+['"]svelte['"]/g,
-          `from ${JSON.stringify(svelteClientUrl)}`,
-        )
-        .replace(
-          /from\s+['"]svelte\/reactivity['"]/g,
-          `from ${JSON.stringify(svelteReactivityUrl)}`,
-        )
-        .replace(
-          /from\s+['"]svelte\/transition['"]/g,
-          `from ${JSON.stringify(stubsUrl)}`,
-        )
-        .replace(
-          /from\s+['"]\$app\/navigation['"]/g,
-          `from ${JSON.stringify(stubsUrl)}`,
-        )
-        .replace(
-          /from\s+['"]\$app\/state['"]/g,
-          `from ${JSON.stringify(stubsUrl)}`,
-        )
-        .replace(
-          /from\s+['"]#lib\/category\.ts['"]/g,
-          `from ${JSON.stringify(categoryModuleUrl)}`,
-        )
-        .replace(
-          /from\s+['"]#lib\/redirect-banner\.ts['"]/g,
-          `from ${JSON.stringify(redirectBannerModuleUrl)}`,
-        )
-        .replace(
-          /from\s+['"]#lib\/constants\/article-open-modes\.ts['"]/g,
-          `from ${JSON.stringify(stubsUrl)}`,
-        )
-        .replace(
-          /from\s+['"]#lib\/constants\/article-sort\.ts['"]/g,
-          `from ${JSON.stringify(stubsUrl)}`,
-        )
-        .replace(
-          /from\s+['"]#lib\/client\/csrf\.ts['"]/g,
-          `from ${JSON.stringify(stubsUrl)}`,
-        )
-        .replace(
-          /from\s+['"]#lib\/client\/session-auth\.ts['"]/g,
-          `from ${JSON.stringify(sessionAuthModuleUrl)}`,
-        )
-        .replace(
-          /from\s+['"]#lib\/redirect\.ts['"]/g,
-          `from ${JSON.stringify(redirectModuleUrl)}`,
-        )
-        .replace(
-          /from\s+['"]#lib\/feeds\.ts['"]/g,
-          `from ${JSON.stringify(stubsUrl)}`,
-        )
-        .replace(
-          /from\s+['"]#lib\/offline\/index\.ts['"]/g,
-          `from ${JSON.stringify(stubsUrl)}`,
-        )
-        .replace(
-          /from\s+['"]#lib\/stores\/toast\.svelte\.ts['"]/g,
-          `from ${JSON.stringify(stubsUrl)}`,
-        )
-        .replace(
-          /from\s+['"]#lib\/utils\/focus\.ts['"]/g,
-          `from ${JSON.stringify(focusModuleUrl)}`,
-        )
-        .replace(
-          /from\s+['"]#lib\/utils\/focus-trap\.ts['"]/g,
-          `from ${JSON.stringify(focusTrapModuleUrl)}`,
-        )
-        .replace(
-          /from\s+['"]#lib\/utils\/article-card-ui\.ts['"]/g,
-          `from ${JSON.stringify(articleCardUiModuleUrl)}`,
-        )
-        .replace(
-          /from\s+['"]#lib\/utils\/keyboard-shortcuts\.ts['"]/g,
-          `from ${JSON.stringify(stubsUrl)}`,
-        )
-        .replace(
-          /from\s+['"]#lib\/utils\/sidebar-state\.ts['"]/g,
-          `from ${JSON.stringify(stubsUrl)}`,
-        )
-        .replace(
-          /from\s+['"]#lib\/utils\/toggle-button\.ts['"]/g,
-          `from ${JSON.stringify(stubsUrl)}`,
-        );
-
-      for (const [specifier, targetUrl] of Object.entries(extraRewrites)) {
-        const escaped = specifier.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        rewrittenCode = rewrittenCode.replace(
-          new RegExp(`from\\s+['"]${escaped}['"]`, 'g'),
-          `from ${JSON.stringify(targetUrl)}`,
-        );
-      }
-
-      const compiledPath = path.join(tempDir, outFile);
-      fs.writeFileSync(compiledPath, rewrittenCode, 'utf8');
-      return pathToFileURL(compiledPath).href;
-    };
-
-    const compileFile = (
-      relPath: string,
-      outFile: string,
-      extraRewrites: Record<string, string> = {},
-    ) => {
-      const fullPath = path.join(repoRoot, relPath);
-      return compileSourceToMjs(
-        fs.readFileSync(fullPath, 'utf8'),
-        fullPath,
-        outFile,
-        extraRewrites,
-      );
-    };
-
-    const pullToRefreshUrl = await compileFile(
-      'src/lib/components/PullToRefresh.svelte',
-      'PullToRefresh.mjs',
-    );
-    const articleSortPillsUrl = await compileFile(
-      'src/lib/components/ArticleSortPills.svelte',
-      'ArticleSortPills.mjs',
-    );
-    const feedConfirmDialogUrl = await compileFile(
-      'src/lib/components/FeedConfirmDialog.svelte',
-      'FeedConfirmDialog.mjs',
-    );
-    const spinnerButtonUrl = await compileFile(
-      'src/lib/components/SpinnerButton.svelte',
-      'SpinnerButton.mjs',
-    );
-    const streamHeaderUrl = await compileFile(
-      'src/lib/components/StreamHeader.svelte',
-      'StreamHeader.mjs',
-    );
-    const feedToolbarUrl = await compileFile(
-      'src/lib/components/FeedToolbar.svelte',
-      'FeedToolbar.mjs',
-    );
-    const toggleButtonUrl = await compileFile(
-      'src/lib/components/ToggleButton.svelte',
-      'ToggleButton.mjs',
-    );
-    const stubArticleListUrl = await compileSourceToMjs(
-      `<script lang="ts">let { articles = $bindable([]), liveUpdates = false } = $props();</script><div data-testid="article-list-stub" data-live-updates={String(liveUpdates)}>{articles.length}</div><button type="button" data-testid="append-page-stub" onclick={() => { articles = [...articles, { id: 'extra-' + articles.length, title: 'Extra', url: 'https://alpha.example.com/' + articles.length }]; }}>Append</button>`,
-      path.join(tempDir, 'ArticleListStub.svelte'),
-      'ArticleListStub.mjs',
-    );
-
-    const feedDetailUrl = await compileFile(
-      'src/routes/feeds/[id]/+page.svelte',
-      'FeedDetailPage.mjs',
-      {
-        '#lib/components/PullToRefresh.svelte': pullToRefreshUrl,
-        '#lib/components/ArticleList.svelte': stubArticleListUrl,
-        '#lib/components/ArticleSortPills.svelte': articleSortPillsUrl,
-        '#lib/components/FeedConfirmDialog.svelte': feedConfirmDialogUrl,
-        '#lib/components/SpinnerButton.svelte': spinnerButtonUrl,
-        '#lib/components/StreamHeader.svelte': streamHeaderUrl,
-        '#lib/components/FeedToolbar.svelte': feedToolbarUrl,
-        '#lib/components/ToggleButton.svelte': toggleButtonUrl,
-      },
-    );
-
-    const feedDetailHostUrl = await compileSourceToMjs(
-      `<script lang="ts">import FeedDetailPage from './FeedDetailPage.mjs'; let { initialData } = $props(); let currentData = $state(initialData); export function setData(nextData: unknown) { currentData = nextData; }</script><FeedDetailPage data={currentData} />`,
-      path.join(tempDir, 'FeedDetailHost.svelte'),
-      'FeedDetailHost.mjs',
-      {
-        './FeedDetailPage.mjs': feedDetailUrl,
-      },
-    );
-
-    const mod = (await import(feedDetailUrl)) as {
-      default: Parameters<typeof import('svelte').mount>[0];
-    };
-    FeedDetailComponent = mod.default;
-    const hostMod = (await import(feedDetailHostUrl)) as {
-      default: Parameters<typeof import('svelte').mount>[0];
-    };
-    FeedDetailHostComponent = hostMod.default;
   });
 
   afterAll(() => {
-    if (tempDir) {
-      fs.rmSync(tempDir, { recursive: true, force: true });
-    }
     globalThis.__feedDetailTestMocks = undefined;
     vi.unstubAllGlobals();
   });
 
-  beforeEach(() => {
+  beforeEach(async () => {
     stubDomGlobals(dom);
     dom.document.head.innerHTML = '';
     dom.document.body.innerHTML = '<main><div id="app"></div></main>';
     resetActiveElement();
+    const actualSidebarState = await vi.importActual<
+      typeof import('#lib/utils/sidebar-state.ts')
+    >('#lib/utils/sidebar-state.ts');
     mocks = {
       goto: vi.fn().mockResolvedValue(undefined),
       refreshAll: vi.fn().mockResolvedValue(undefined),
@@ -630,12 +464,18 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
       hasShortcutModifiers,
       isEditableTarget,
       isModalTargetOrOpen,
-      completeFeedStateMutation,
-      emitFeedStateMutation,
+      completeFeedStateMutation: actualSidebarState.completeFeedStateMutation,
+      emitFeedStateMutation: actualSidebarState.emitFeedStateMutation,
       createToggleLabelInvariant,
       resolveToggleButtonContract,
     };
     globalThis.__feedDetailTestMocks = mocks;
+    Object.defineProperty(dom.window, 'location', {
+      configurable: true,
+      get: () =>
+        globalThis.__feedDetailTestMocks?.pageStore.url ??
+        new URL('http://localhost/feeds/feed-1'),
+    });
   });
 
   afterEach(async () => {
