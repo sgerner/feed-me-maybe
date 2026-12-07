@@ -2030,16 +2030,33 @@ describe('feed job queue', () => {
     ).run(now, now);
 
     expect(enqueueAiProcess('hoq-ready')).toBeNull();
-    expect(enqueueAiBackfill({ limit: 10 })).toBe(2);
+    expect(enqueueAiProcess('hoq-ready', { interactive: true })).toBeNull();
+    expect(enqueueAiProcess('hoq-historic-unsaved')).toBeNull();
+    expect(enqueueAiBackfill({ limit: 10 })).toBe(0);
+    expect(
+      db
+        .prepare(
+          "SELECT analysis_status FROM article_ai_metadata WHERE article_id = 'hoq-pending'",
+        )
+        .pluck()
+        .get(),
+    ).toBe('skipped');
+
+    expect(
+      enqueueAiProcess('hoq-historic-unsaved', { interactive: true }),
+    ).not.toBeNull();
 
     aiMocks.processArticle.mockClear();
     aiMocks.processArticle.mockResolvedValue(undefined);
 
     const runResult = await runDueJobs({ maxJobs: 5 });
     expect(runResult.completed).toBeGreaterThanOrEqual(1);
-    expect(aiMocks.processArticle).toHaveBeenCalledWith('hoq-pending');
+    expect(aiMocks.processArticle).not.toHaveBeenCalledWith('hoq-pending');
     expect(aiMocks.processArticle).not.toHaveBeenCalledWith('hoq-ready');
-    expect(aiMocks.processArticle).toHaveBeenCalledWith('hoq-historic-unsaved');
+    expect(aiMocks.processArticle).toHaveBeenCalledWith(
+      'hoq-historic-unsaved',
+      { interactive: true },
+    );
   });
 
   it('allows forceOverwrite crawls to replace 2,682-char noisy Readability HTML with shorter clean selector output, skips saved=1 articles, and caps backfill at 25 with concurrency preserved', async () => {
@@ -11391,6 +11408,667 @@ describe('feed job queue', () => {
     } finally {
       crawlSpy.mockRestore();
       jevMocks.isRankingProviderConfigured.mockReturnValue(true);
+    }
+  });
+
+  it('runs 25 LLM calls only on unread items when enabling AI with 60 historical read archives and 25 unread items', async () => {
+    const { refillAiBackfillWave, runDueJobs } = await import('./job-queue');
+    const actualProcessor = await vi.importActual<
+      typeof import('#lib/server/ai/processor.ts')
+    >('#lib/server/ai/processor.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const db = getDb();
+    const now = 1_800_000_000_000;
+    const thirtyDaysMs = 30 * 24 * 60 * 60 * 1000;
+
+    jevMocks.isRankingProviderConfigured.mockReturnValue(false);
+    aiMocks.processArticle.mockImplementation((async (
+      articleId?: string,
+      opts?: { interactive?: boolean },
+    ) => {
+      await actualProcessor.processArticle(articleId ?? '', opts);
+    }) as () => Promise<void>);
+
+    const creds = encrypt(JSON.stringify({ apiKey: 'sk-archive-wave-key' }));
+    db.prepare('DELETE FROM provider_configs').run();
+    db.prepare(
+      `INSERT INTO provider_configs (id, provider_id, model_id, custom_base_url, api_key_encrypted, api_key_nonce, enabled, created_at, updated_at)
+       VALUES ('cfg-arch-wave', 'openrouter', 'qwen/qwen3-32b', 'https://1.1.1.1/v1', ?, ?, 1, ?, ?)`,
+    ).run(creds.encrypted, creds.nonce, now, now);
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+       VALUES ('feed-hist-a', 'https://example.com/hist-a.xml', 'Hist A', 1, ?, ?),
+              ('feed-hist-b', 'https://example.com/hist-b.xml', 'Hist B', 1, ?, ?)`,
+    ).run(now, now, now, now);
+
+    const insertArticle = db.prepare(
+      `INSERT INTO articles (
+         id, feed_id, url, title, summary, content, body_origin,
+         read, saved, hidden, published_at, fetched_at, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
+    );
+    const insertInteraction = db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES (?, ?, ?, ?, ?)`,
+    );
+    const insertCrawlJob = db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, completed_at, created_at)
+       VALUES (?, 'article_crawl', 'completed', ?, ?, 1, 2, ?, ?)`,
+    );
+
+    db.transaction(() => {
+      // 30 unbookmarked hide_on_open read archives
+      for (let i = 0; i < 30; i += 1) {
+        const id = `hist-hoo-${String(i).padStart(2, '0')}`;
+        const feedId = i % 2 === 0 ? 'feed-hist-a' : 'feed-hist-b';
+        const ts = now - thirtyDaysMs + i * 1_000;
+        insertArticle.run(
+          id,
+          feedId,
+          `https://example.com/${id}`,
+          `Historical HOO ${i}`,
+          'Archive summary',
+          `<p>Historical hide-on-open article body ${i}.</p>`,
+          'crawled',
+          1,
+          1,
+          ts,
+          ts,
+          ts,
+          ts,
+        );
+        insertInteraction.run(`open-${id}`, id, 'open', ts, '{}');
+        insertInteraction.run(
+          `hide-${id}`,
+          id,
+          'hide',
+          ts,
+          '{"auto":true,"reason":"hide_on_open"}',
+        );
+        insertCrawlJob.run(
+          `crawl-${id}`,
+          JSON.stringify({ articleId: id, feedId }),
+          JSON.stringify({ upgraded: true, source: 'app_open' }),
+          ts,
+          ts,
+        );
+      }
+
+      // 30 unbookmarked crawled visible read archives (including recent timestamps)
+      for (let i = 0; i < 30; i += 1) {
+        const id = `hist-read-${String(i).padStart(2, '0')}`;
+        const feedId = i % 2 === 0 ? 'feed-hist-a' : 'feed-hist-b';
+        const ts =
+          i < 15 ? now - thirtyDaysMs + i * 1_000 : now - (i + 1) * 500;
+        insertArticle.run(
+          id,
+          feedId,
+          `https://example.com/${id}`,
+          `Historical Read ${i}`,
+          'Archive summary',
+          `<p>Historical crawled read article body ${i}.</p>`,
+          'crawled',
+          1,
+          0,
+          ts,
+          ts,
+          ts,
+          ts,
+        );
+        insertCrawlJob.run(
+          `crawl-${id}`,
+          JSON.stringify({ articleId: id, feedId }),
+          JSON.stringify({ upgraded: true, source: 'app_open' }),
+          ts,
+          ts,
+        );
+      }
+
+      // 25 unread visible articles
+      for (let i = 0; i < 25; i += 1) {
+        const id = `fresh-unread-${String(i).padStart(2, '0')}`;
+        const feedId = i % 2 === 0 ? 'feed-hist-a' : 'feed-hist-b';
+        const ts = now - 60_000 - i * 1_000;
+        insertArticle.run(
+          id,
+          feedId,
+          `https://example.com/${id}`,
+          `Fresh Unread ${i}`,
+          'Unread teaser',
+          `<p>Fresh unread essay content number ${i} for AI enrichment.</p>`,
+          'full',
+          0,
+          0,
+          ts,
+          ts,
+          ts,
+          ts,
+        );
+      }
+    })();
+
+    const llmPromptTitles: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes('models.dev')) {
+          return Response.json({
+            openrouter: {
+              name: 'OpenRouter',
+              npm: '@openrouter/ai-sdk-provider',
+              api: 'https://openrouter.ai/api/v1',
+              env: ['OPENROUTER_API_KEY'],
+              models: {
+                'qwen/qwen3-32b': {
+                  name: 'Qwen3 32B',
+                  limit: { context: 32768 },
+                  modalities: { input: ['text'], output: ['text'] },
+                },
+              },
+            },
+          });
+        }
+        const bodyObj = JSON.parse(String(init?.body ?? '{}')) as {
+          messages?: Array<{ role: string; content: string }>;
+        };
+        const userMsg =
+          bodyObj.messages?.find((m) => m.role === 'user')?.content ?? '';
+        llmPromptTitles.push(userMsg);
+        return Response.json({
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: {
+                content: JSON.stringify({
+                  summary: 'Concise unread summary.',
+                  topics: ['tech'],
+                  entities: [],
+                  contentType: 'news',
+                  relevanceScore: 0.85,
+                  noveltyScore: 0.75,
+                  qualityScore: 0.8,
+                  likelyUserInterest: 'high',
+                  signals: ['specific_details'],
+                  explanation: 'Direct unread analysis.',
+                }),
+              },
+            },
+          ],
+          usage: {
+            prompt_tokens: 100,
+            completion_tokens: 40,
+            total_tokens: 140,
+          },
+        });
+      }),
+    );
+
+    try {
+      const wave1Queued = refillAiBackfillWave({ now });
+      expect(wave1Queued).toBe(25);
+      await runDueJobs({ now: now + 10, maxJobs: 40 });
+      const wave2Queued = refillAiBackfillWave({ now: now + 20 });
+      expect(wave2Queued).toBe(0);
+
+      expect(llmPromptTitles).toHaveLength(25);
+      for (const prompt of llmPromptTitles) {
+        expect(prompt).toContain('Fresh Unread ');
+        expect(prompt).not.toContain('Historical HOO ');
+        expect(prompt).not.toContain('Historical Read ');
+      }
+
+      const readyIds = db
+        .prepare(
+          "SELECT article_id FROM article_ai_metadata WHERE analysis_status = 'ready' ORDER BY article_id",
+        )
+        .pluck()
+        .all() as string[];
+      expect(readyIds).toHaveLength(25);
+      expect(readyIds.every((id) => id.startsWith('fresh-unread-'))).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('ranks all 25 unread and saved items ahead of recent stale post-upgrade read refreshes across feeds in Wave 1 and excludes stale read upgrades older than 7 days', async () => {
+    const { enqueueAiBackfill } = await import('./job-queue');
+    const { RECENT_AI_STALE_UPGRADE_WINDOW_MS } =
+      await import('./enrichment-sql');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = 1_810_000_000_000;
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+       VALUES ('feed-tier-1', 'https://example.com/t1.xml', 'Tier 1', 1, ?, ?),
+              ('feed-tier-2', 'https://example.com/t2.xml', 'Tier 2', 1, ?, ?),
+              ('feed-tier-3', 'https://example.com/t3.xml', 'Tier 3', 1, ?, ?)`,
+    ).run(now, now, now, now, now, now);
+
+    const feeds = ['feed-tier-1', 'feed-tier-2', 'feed-tier-3'];
+    const insArt = db.prepare(
+      `INSERT INTO articles (
+         id, feed_id, url, title, summary, content, read, saved, hidden, fetched_at, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, 'Summary', '<p>Readable body text</p>', ?, ?, ?, ?, ?, ?)`,
+    );
+    const insMeta = db.prepare(
+      `INSERT INTO article_ai_metadata (
+         id, article_id, summary, analysis_status, processed_at, created_at
+       ) VALUES (?, ?, 'Prior summary', 'ready', NULL, ?)`,
+    );
+    const insCrawl = db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, completed_at, created_at)
+       VALUES (?, 'article_crawl', 'completed', ?, ?, 1, 2, ?, ?)`,
+    );
+
+    db.transaction(() => {
+      // 8 recent stale post-upgrade read items with NEWER fetched_at than all unread/saved items
+      for (let i = 0; i < 8; i += 1) {
+        const id = `recent-stale-read-${i}`;
+        const feedId = feeds[i % feeds.length];
+        const ts = now - i * 100;
+        const isHoo = i % 2 === 1;
+        insArt.run(
+          id,
+          feedId,
+          `https://example.com/${id}`,
+          `Recent Stale ${i}`,
+          1,
+          0,
+          isHoo ? 1 : 0,
+          ts,
+          ts,
+          ts,
+        );
+        insMeta.run(`meta-${id}`, id, ts);
+        insCrawl.run(
+          `crawl-${id}`,
+          JSON.stringify({ articleId: id, feedId }),
+          JSON.stringify({
+            upgraded: true,
+            source: isHoo ? 'app_open' : 'manual',
+          }),
+          ts,
+          ts,
+        );
+        if (isHoo) {
+          db.prepare(
+            `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+             VALUES (?, ?, 'open', ?, '{}'),
+                    (?, ?, 'hide', ?, '{"auto":true,"reason":"hide_on_open"}')`,
+          ).run(`open-${id}`, id, ts, `hide-${id}`, id, ts);
+        }
+      }
+
+      // 4 stale post-upgrade read items older than 7 days -> must be excluded
+      const expiredTs = now - RECENT_AI_STALE_UPGRADE_WINDOW_MS - 60_000;
+      for (let i = 0; i < 4; i += 1) {
+        const id = `expired-stale-read-${i}`;
+        const feedId = feeds[i % feeds.length];
+        insArt.run(
+          id,
+          feedId,
+          `https://example.com/${id}`,
+          `Expired Stale ${i}`,
+          1,
+          0,
+          0,
+          expiredTs,
+          expiredTs,
+          expiredTs,
+        );
+        insMeta.run(`meta-${id}`, id, expiredTs);
+        insCrawl.run(
+          `crawl-${id}`,
+          JSON.stringify({ articleId: id, feedId }),
+          JSON.stringify({ upgraded: true, source: 'manual' }),
+          expiredTs,
+          expiredTs,
+        );
+      }
+
+      // 20 fresh unread items + 5 saved read bookmarks with OLDER fetched_at than recent-stale-read-*
+      for (let i = 0; i < 20; i += 1) {
+        const id = `tier0-unread-${String(i).padStart(2, '0')}`;
+        const feedId = feeds[i % feeds.length];
+        const ts = now - 120_000 - i * 1_000;
+        insArt.run(
+          id,
+          feedId,
+          `https://example.com/${id}`,
+          `Unread ${i}`,
+          0,
+          0,
+          0,
+          ts,
+          ts,
+          ts,
+        );
+      }
+      for (let i = 0; i < 5; i += 1) {
+        const id = `tier0-saved-${String(i).padStart(2, '0')}`;
+        const feedId = feeds[i % feeds.length];
+        const ts = now - 240_000 - i * 1_000;
+        insArt.run(
+          id,
+          feedId,
+          `https://example.com/${id}`,
+          `Saved ${i}`,
+          1,
+          1,
+          0,
+          ts,
+          ts,
+          ts,
+        );
+      }
+    })();
+
+    // Wave 1 (limit 25): queues all 25 unread + saved items ahead of any read refreshes
+    expect(enqueueAiBackfill({ now, limit: 25 })).toBe(25);
+    const wave1Payloads = (
+      db
+        .prepare(
+          "SELECT payload FROM jobs WHERE type = 'ai_process' AND status = 'queued'",
+        )
+        .pluck()
+        .all() as string[]
+    ).map((raw) => JSON.parse(raw) as { articleId: string });
+    const wave1Ids = wave1Payloads.map((p) => p.articleId);
+    expect(wave1Ids).toHaveLength(25);
+    expect(
+      wave1Ids.every(
+        (id) => id.startsWith('tier0-unread-') || id.startsWith('tier0-saved-'),
+      ),
+    ).toBe(true);
+
+    // Settle Wave 1 jobs as completed ready rows, then run Wave 2
+    db.transaction(() => {
+      db.prepare(
+        "UPDATE jobs SET status = 'completed', completed_at = ? WHERE type = 'ai_process' AND status = 'queued'",
+      ).run(now + 10);
+      for (const id of wave1Ids) {
+        db.prepare(
+          `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, processed_at, created_at)
+           VALUES (?, ?, 'Done', 'ready', ?, ?)`,
+        ).run(`done-${id}`, id, now + 10, now + 10);
+      }
+    })();
+
+    // Wave 2 queues only the 8 recent stale read upgrades and excludes the 4 >7d stale read upgrades
+    expect(enqueueAiBackfill({ now: now + 20, limit: 25 })).toBe(8);
+    const wave2Payloads = (
+      db
+        .prepare(
+          "SELECT payload FROM jobs WHERE type = 'ai_process' AND status = 'queued' ORDER BY json_extract(payload, '$.articleId')",
+        )
+        .pluck()
+        .all() as string[]
+    ).map(
+      (raw) => JSON.parse(raw) as { articleId: string; interactive?: boolean },
+    );
+    expect(wave2Payloads.map((p) => p.articleId)).toEqual(
+      Array.from({ length: 8 }, (_, i) => `recent-stale-read-${i}`),
+    );
+    for (const payload of wave2Payloads) {
+      const idx = Number(payload.articleId.split('-').pop());
+      if (idx % 2 === 1) {
+        expect(payload.interactive).toBe(true);
+      } else {
+        expect(payload.interactive).toBeUndefined();
+      }
+    }
+  });
+
+  it('refillAiBackfillWave queues all 20 readable unread items in one wave despite 100 skipped image stubs and settles textless pending stubs once', async () => {
+    const { refillAiBackfillWave } = await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = 1_820_000_000_000;
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+       VALUES ('feed-mixed-photo', 'https://example.com/photos.xml', 'Photo & Essay Feed', 1, ?, ?)`,
+    ).run(now, now);
+
+    const insArt = db.prepare(
+      `INSERT INTO articles (
+         id, feed_id, url, title, summary, content, read, saved, hidden, fetched_at, created_at, updated_at
+       ) VALUES (?, 'feed-mixed-photo', ?, ?, ?, ?, 0, 0, 0, ?, ?, ?)`,
+    );
+    const insMeta = db.prepare(
+      `INSERT INTO article_ai_metadata (
+         id, article_id, summary, analysis_status, processed_at, created_at
+       ) VALUES (?, ?, '', ?, ?, ?)`,
+    );
+
+    db.transaction(() => {
+      // 100 newer skipped image-only stubs
+      for (let i = 0; i < 100; i += 1) {
+        const id = `img-skipped-${String(i).padStart(3, '0')}`;
+        const ts = now - i * 100;
+        insArt.run(
+          id,
+          `https://example.com/${id}`,
+          `Photo ${i}`,
+          '',
+          `<figure><img src="https://cdn.example.com/${id}.jpg" alt="" /></figure>`,
+          ts,
+          ts,
+          ts,
+        );
+        insMeta.run(`meta-${id}`, id, 'skipped', ts, ts);
+      }
+
+      // 10 newer textless stale 'ready' image stubs -> must also be filtered in SQL
+      for (let i = 0; i < 10; i += 1) {
+        const id = `img-ready-stale-${String(i).padStart(2, '0')}`;
+        const ts = now - 20_000 - i * 100;
+        insArt.run(
+          id,
+          `https://example.com/${id}`,
+          `Photo Ready ${i}`,
+          '   ',
+          `<div><img src="https://cdn.example.com/${id}.png" /></div>`,
+          ts,
+          ts,
+          ts,
+        );
+        insMeta.run(`meta-${id}`, id, 'ready', null, ts);
+      }
+
+      // 12 newer textless 'pending' stubs -> must be admitted once and settled to 'skipped'
+      for (let i = 0; i < 12; i += 1) {
+        const id = `img-pending-${String(i).padStart(2, '0')}`;
+        const ts = now - 30_000 - i * 100;
+        insArt.run(
+          id,
+          `https://example.com/${id}`,
+          `Photo Pending ${i}`,
+          '',
+          `<p><img src="https://cdn.example.com/${id}.webp" /></p>`,
+          ts,
+          ts,
+          ts,
+        );
+        insMeta.run(`meta-${id}`, id, 'pending', null, ts);
+      }
+
+      // 20 older readable unread essays behind all 122 image stubs
+      for (let i = 0; i < 20; i += 1) {
+        const id = `readable-essay-${String(i).padStart(2, '0')}`;
+        const ts = now - 500_000 - i * 1_000;
+        insArt.run(
+          id,
+          `https://example.com/${id}`,
+          `Essay ${i}`,
+          'Longform essay',
+          `<article><p>Readable longform essay body ${i} discussing architecture.</p></article>`,
+          ts,
+          ts,
+          ts,
+        );
+      }
+    })();
+
+    const queued = refillAiBackfillWave({ now });
+    expect(queued).toBe(20);
+
+    const queuedIds = (
+      db
+        .prepare(
+          "SELECT json_extract(payload, '$.articleId') FROM jobs WHERE type = 'ai_process' AND status = 'queued' ORDER BY json_extract(payload, '$.articleId')",
+        )
+        .pluck()
+        .all() as string[]
+    ).sort();
+    expect(queuedIds).toEqual(
+      Array.from(
+        { length: 20 },
+        (_, i) => `readable-essay-${String(i).padStart(2, '0')}`,
+      ),
+    );
+
+    // All 12 textless 'pending' stubs were settled to 'skipped'
+    const pendingStubRemaining = db
+      .prepare(
+        "SELECT COUNT(*) FROM article_ai_metadata WHERE article_id LIKE 'img-pending-%' AND analysis_status != 'skipped'",
+      )
+      .pluck()
+      .get() as number;
+    expect(pendingStubRemaining).toBe(0);
+  });
+
+  it('avoids idx_articles_search_counts planner trap, evaluates strip_html only after cheap predicates pass, and keeps enrichment-sql.ts free of runtime imports', async () => {
+    const fs = await import('node:fs/promises');
+    const path = await import('node:path');
+    const { refillAiBackfillWave } = await import('./job-queue');
+    const { stripHtml } = await import('#lib/server/normalization.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = 1_830_000_000_000;
+
+    // 1. enrichment-sql.ts must have zero runtime imports
+    const enrichmentSqlSource = await fs.readFile(
+      path.resolve(process.cwd(), 'src/lib/server/feed/enrichment-sql.ts'),
+      'utf8',
+    );
+    const nonCommentLines = enrichmentSqlSource
+      .split('\n')
+      .map((line) => line.trim())
+      .filter(
+        (line) =>
+          line.length > 0 &&
+          !line.startsWith('//') &&
+          !line.startsWith('/*') &&
+          !line.startsWith('*'),
+      );
+    const runtimeImportLines = nonCommentLines.filter(
+      (line) =>
+        (line.startsWith('import ') && !line.startsWith('import type ')) ||
+        line.includes('require('),
+    );
+    expect(runtimeImportLines).toEqual([]);
+
+    // 2. Seed ineligible rows that must short-circuit BEFORE strip_html + 2 eligible unread rows
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+       VALUES ('feed-guard-on', 'https://example.com/gon.xml', 'Guard On', 1, ?, ?),
+              ('feed-guard-off', 'https://example.com/goff.xml', 'Guard Off', 0, ?, ?)`,
+    ).run(now, now, now, now);
+
+    db.prepare(
+      `INSERT INTO articles (
+         id, feed_id, url, title, summary, content, read, saved, hidden, rejected, thumbs_down, cleared_at, fetched_at, created_at, updated_at
+       ) VALUES
+         ('guard-paused', 'feed-guard-off', 'https://example.com/gp', 'Paused', 'MARKER_PAUSED', '<p>MARKER_PAUSED</p>', 0, 0, 0, 0, 0, NULL, ?, ?, ?),
+         ('guard-cleared', 'feed-guard-on', 'https://example.com/gc', 'Cleared', 'MARKER_CLEARED', '<p>MARKER_CLEARED</p>', 0, 0, 0, 0, 0, ?, ?, ?, ?),
+         ('guard-disliked', 'feed-guard-on', 'https://example.com/gd', 'Disliked', 'MARKER_DISLIKED', '<p>MARKER_DISLIKED</p>', 0, 0, 0, 0, 1, NULL, ?, ?, ?),
+         ('guard-rejected', 'feed-guard-on', 'https://example.com/gr', 'Rejected', 'MARKER_REJECTED', '<p>MARKER_REJECTED</p>', 0, 0, 0, 1, 0, NULL, ?, ?, ?),
+         ('guard-hist-read', 'feed-guard-on', 'https://example.com/ghr', 'Hist Read', 'MARKER_HIST_READ', '<p>MARKER_HIST_READ</p>', 1, 0, 0, 0, 0, NULL, ?, ?, ?),
+         ('guard-settled-ready', 'feed-guard-on', 'https://example.com/gsr', 'Settled Ready', 'MARKER_SETTLED_READY', '<p>MARKER_SETTLED_READY</p>', 0, 0, 0, 0, 0, NULL, ?, ?, ?),
+         ('guard-unread-ok', 'feed-guard-on', 'https://example.com/gok', 'Unread OK', 'MARKER_UNREAD_OK', '<p>MARKER_UNREAD_OK</p>', 0, 0, 0, 0, 0, NULL, ?, ?, ?)`,
+    ).run(
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, processed_at, created_at)
+       VALUES ('meta-gsr', 'guard-settled-ready', 'Already ready', 'ready', ?, ?)`,
+    ).run(now, now);
+
+    const seenStripInputs: string[] = [];
+    let capturedCandidateSql = '';
+    let capturedCandidateArgs: unknown[] = [];
+    const origPrepare = db.prepare.bind(db);
+    const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      const stmt = origPrepare(sql);
+      if (sql.includes('priority_tier') && sql.includes('feed_rank')) {
+        capturedCandidateSql = sql;
+        const origAll = stmt.all.bind(stmt);
+        stmt.all = ((...args: unknown[]) => {
+          capturedCandidateArgs = args;
+          return origAll(...args);
+        }) as typeof stmt.all;
+      }
+      return stmt;
+    }) as typeof db.prepare);
+
+    db.function('strip_html', { deterministic: true }, (html: unknown) => {
+      const text = typeof html === 'string' ? html : '';
+      seenStripInputs.push(text);
+      return stripHtml(text);
+    });
+
+    try {
+      expect(refillAiBackfillWave({ now })).toBe(1);
+
+      const joinedStripInputs = seenStripInputs.join('\n');
+      expect(joinedStripInputs).toContain('MARKER_UNREAD_OK');
+      expect(joinedStripInputs).not.toContain('MARKER_PAUSED');
+      expect(joinedStripInputs).not.toContain('MARKER_CLEARED');
+      expect(joinedStripInputs).not.toContain('MARKER_DISLIKED');
+      expect(joinedStripInputs).not.toContain('MARKER_REJECTED');
+      expect(joinedStripInputs).not.toContain('MARKER_HIST_READ');
+      expect(joinedStripInputs).not.toContain('MARKER_SETTLED_READY');
+
+      expect(capturedCandidateSql.length).toBeGreaterThan(0);
+      db.exec('ANALYZE');
+      const planRows = origPrepare(
+        `EXPLAIN QUERY PLAN ${capturedCandidateSql}`,
+      ).all(...capturedCandidateArgs) as Array<{ detail: string }>;
+      const planDetails = planRows.map((r) => r.detail).join('\n');
+      expect(planDetails).not.toContain('idx_articles_search_counts');
+    } finally {
+      prepareSpy.mockRestore();
+      db.function('strip_html', { deterministic: true }, (html: unknown) =>
+        typeof html === 'string' ? stripHtml(html) : '',
+      );
     }
   });
 });

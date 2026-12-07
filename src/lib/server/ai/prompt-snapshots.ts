@@ -1143,6 +1143,12 @@ export function markTrackedReadyRowsWithChangedPromptsStale(
              AND CASE WHEN json_valid(j.payload) = 1
                       THEN json_extract(j.payload, '$.articleId') END = article_ai_metadata.article_id
              AND COALESCE(j.completed_at, j.created_at) >= article_ai_metadata.processed_at
+             AND COALESCE(
+               (SELECT a.updated_at
+                FROM articles a
+                WHERE a.id = article_ai_metadata.article_id),
+               0
+             ) <= COALESCE(j.completed_at, j.created_at)
          )`,
       )
       .run(JSON.stringify(staleArticleIds));

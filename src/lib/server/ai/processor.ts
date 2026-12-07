@@ -4,6 +4,7 @@ import { getDb } from '#lib/server/db/index.ts';
 import { getAiConfigRevision } from './config-revision';
 import {
   canAnalyzeExistingArticle,
+  hasPreferenceModelAutoHide,
   settlePendingAiMetadataAsSkipped,
 } from './eligibility';
 import {
@@ -55,6 +56,7 @@ type ArticleAnalysisRow = {
   published_at: number | string | Date | null;
   updated_at: number | null;
   read: number | null;
+  saved: number | null;
   hidden: number | null;
   rejected: number | null;
   thumbs_down: number | null;
@@ -739,7 +741,7 @@ export async function processArticle(
   const selectArticle = db.prepare(
     `
     SELECT a.feed_id, a.guid, a.title, a.url, a.summary, a.content, a.author,
-           a.categories, a.published_at, a.updated_at, a.read, a.hidden, a.rejected,
+           a.categories, a.published_at, a.updated_at, a.read, a.saved, a.hidden, a.rejected,
            a.thumbs_down, a.cleared_at, ${hasBodyOriginCol ? 'a.body_origin' : 'NULL AS body_origin'},
            f.enabled AS feed_enabled
     FROM articles a
@@ -897,9 +899,15 @@ export async function processArticle(
       const current = selectArticle.get(articleId) as
         ArticleAnalysisRow | undefined;
       if (!current) return 'aborted';
+      const allowMidflightReadCommit =
+        Boolean(options.interactive) ||
+        !current.hidden ||
+        Boolean(current.saved) ||
+        !hasPreferenceModelAutoHide(articleId, db);
       if (
+        !allowMidflightReadCommit ||
         !canAnalyzeExistingArticle(articleId, {
-          interactive: options.interactive,
+          interactive: true,
           db,
         })
       ) {

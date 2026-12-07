@@ -732,6 +732,9 @@ describe('article enrichment', () => {
 
     try {
       await processArticle('hide-open-missing-ai');
+      expect(analyzeMock).toHaveBeenCalledTimes(0);
+
+      await processArticle('hide-open-missing-ai', { interactive: true });
       expect(analyzeMock).toHaveBeenCalledTimes(1);
       expect(
         db
@@ -752,8 +755,8 @@ describe('article enrichment', () => {
           .get(),
       ).toBe(0);
 
-      await processArticle('hide-open-ready-ai');
-      await processArticle('manual-hide-read');
+      await processArticle('hide-open-ready-ai', { interactive: true });
+      await processArticle('manual-hide-read', { interactive: true });
       expect(analyzeMock).toHaveBeenCalledTimes(1);
     } finally {
       applySettingsMutation('auto_hide_low_affinity', 'false');
@@ -1486,6 +1489,8 @@ describe('article enrichment', () => {
       now,
     });
     await processArticle('already-read-art');
+    expect(analyzeWithMetaMock).toHaveBeenCalledTimes(1);
+    await processArticle('already-read-art', { interactive: true });
     expect(analyzeWithMetaMock).toHaveBeenCalledTimes(2);
     expect(
       db
@@ -3734,6 +3739,8 @@ describe('article enrichment', () => {
       await import('#lib/server/feed/enrichment-sql.ts');
     const { enqueueAiProcess, getRetryDelayMs, runDueJobs } =
       await import('#lib/server/feed/job-queue.ts');
+    const { markTrackedReadyRowsWithChangedPromptsStale } =
+      await import('./prompt-snapshots');
     const db = testDb.db;
     const now = Date.now();
 
@@ -4013,6 +4020,36 @@ describe('article enrichment', () => {
       processed_at: expect.any(Number),
     });
     expect(readAiWaveHeld('worker-stale-ready-exhausted')).toBe(0);
+
+    const terminalMismatchAt = db
+      .prepare(
+        `SELECT MAX(COALESCE(completed_at, created_at))
+         FROM jobs
+         WHERE type = 'ai_process'
+           AND status = 'failed'
+           AND json_extract(payload, '$.articleId') = ?`,
+      )
+      .pluck()
+      .get('worker-stale-ready-exhausted') as number;
+    db.prepare(
+      'UPDATE articles SET content = ?, updated_at = ? WHERE id = ?',
+    ).run(
+      '<article><p>A later publisher correction after the exhausted mismatch.</p></article>',
+      terminalMismatchAt + 1,
+      'worker-stale-ready-exhausted',
+    );
+    expect(
+      markTrackedReadyRowsWithChangedPromptsStale(db, terminalMismatchAt + 2, [
+        'worker-stale-ready-exhausted',
+      ]),
+    ).toBe(1);
+    expect(
+      db
+        .prepare(
+          'SELECT analysis_status, processed_at FROM article_ai_metadata WHERE article_id = ?',
+        )
+        .get('worker-stale-ready-exhausted'),
+    ).toEqual({ analysis_status: 'ready', processed_at: null });
   });
 
   it('queries a single row on Save or Like among 2,000 tracked 31 KB HTML articles and reads zero content bodies across two idle refillAiBackfillWave calls when updated_at matches snapshot.u', async () => {
