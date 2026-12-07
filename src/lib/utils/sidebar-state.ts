@@ -617,10 +617,10 @@ export function buildCategorySearchHref(
 }
 
 export function buildFeedSearchHref(
-  feedId: string,
+  feedId: string | null | undefined,
   unreadOnly = false,
 ): string {
-  const trimmed = feedId.trim();
+  const trimmed = (feedId ?? '').trim();
   if (!trimmed) {
     return unreadOnly ? '/search?q=is%3Aunread' : '/search';
   }

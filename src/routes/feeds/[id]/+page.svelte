@@ -3878,7 +3878,10 @@
           enableSaveDefault
         />
         <a
-          href={buildFeedSearchHref(pageData.feedId, currentUnreadOnly)}
+          href={buildFeedSearchHref(
+            pageData.feedId ?? feed.id,
+            currentUnreadOnly,
+          )}
           class="btn preset-tonal no-underline"
         >
           Search feed

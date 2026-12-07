@@ -194,19 +194,27 @@ describe('saved searches service, counts, and migration', () => {
     });
     expect(updatedToRecent.sort).toBe('recent');
 
+    // Explicit sort=oldest is accepted and persisted
+    const oldestSearch = createSavedSearch({
+      name: 'Oldest Quantum',
+      query: 'quantum',
+      sort: 'oldest',
+    });
+    expect(oldestSearch.sort).toBe('oldest');
+
     // Validation errors on invalid sort, name, query, description, or non-field IDs
     expect(() =>
       createSavedSearch({
         name: 'Bad Sort',
         query: 'quantum',
-        sort: 'oldest' as never,
+        sort: 'invalid' as never,
       }),
     ).toThrow(SavedSearchError);
     expect(() =>
       createSavedSearch({
         name: 'Bad Sort',
         query: 'quantum',
-        sort: 'oldest' as never,
+        sort: 'invalid' as never,
       }),
     ).toThrow(
       expect.objectContaining({
