@@ -9,7 +9,10 @@ import {
   areArticleRankingInputsEquivalent,
   hasArticleAnalysisText,
 } from '#lib/server/ai/prompts.ts';
-import { redactSecrets } from '#lib/server/ai/redact.ts';
+import {
+  MAX_DIAGNOSTIC_ERROR_LENGTH,
+  redactBoundedSecrets,
+} from '#lib/server/ai/redact.ts';
 import { normalizeSourceUrl } from '#lib/server/source-url.ts';
 import {
   clearPendingRedirectMetadata,
@@ -317,6 +320,54 @@ export function normalizeArticleUrl(value: string): string {
 }
 function normalizeGuid(value: string | undefined): string {
   return String(value || '').trim();
+}
+
+function isAsciiAlphaCode(code: number): boolean {
+  return (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a);
+}
+
+/**
+ * Single-pass linear-time equivalent of `/<\/?[a-z!][^>]*>/i.test(value)`.
+ * Once the earliest `<` followed by `[A-Za-z!]` or `/[A-Za-z!]` is located,
+ * any closing `>` at or after `afterPrefix` completes a tag match, whereas if
+ * no `>` follows `afterPrefix`, no later `<` can have a closing `>` either.
+ */
+export function hasHtmlTagMarkup(value: string): boolean {
+  let scanPos = 0;
+  while (scanPos < value.length) {
+    const lt = value.indexOf('<', scanPos);
+    if (lt === -1 || lt + 1 >= value.length) return false;
+    const c1 = value.charCodeAt(lt + 1);
+    if (c1 === 0x2f) {
+      if (lt + 2 >= value.length) return false;
+      const c2 = value.charCodeAt(lt + 2);
+      if (isAsciiAlphaCode(c2) || c2 === 0x21) {
+        return value.indexOf('>', lt + 3) !== -1;
+      }
+    } else if (isAsciiAlphaCode(c1) || c1 === 0x21) {
+      return value.indexOf('>', lt + 2) !== -1;
+    }
+    scanPos = lt + 1;
+  }
+  return false;
+}
+
+/**
+ * Single-pass linear-time equivalent of `/<[a-z][\s\S]*>/i.test(value)`.
+ * Once the earliest `<` followed by `[A-Za-z]` is located, a match exists if
+ * and only if at least one `>` follows that two-character prefix.
+ */
+export function hasOpeningHtmlTagMarkup(value: string): boolean {
+  let scanPos = 0;
+  while (scanPos < value.length) {
+    const lt = value.indexOf('<', scanPos);
+    if (lt === -1 || lt + 1 >= value.length) return false;
+    if (isAsciiAlphaCode(value.charCodeAt(lt + 1))) {
+      return value.indexOf('>', lt + 2) !== -1;
+    }
+    scanPos = lt + 1;
+  }
+  return false;
 }
 
 function getRedditCanonicalIdSuffix(guid: string): string | null {
@@ -743,7 +794,11 @@ export async function ingestFeed(
       rawMessage: string,
       targetUrl: string,
     ): IngestResult => {
-      const safeError = redactSecrets(rawMessage, feedExtraSecrets);
+      const safeError = redactBoundedSecrets(
+        rawMessage,
+        MAX_DIAGNOSTIC_ERROR_LENGTH,
+        feedExtraSecrets,
+      );
       const safeTargetUrl = redactUrlCredentials(targetUrl);
       const supportsSourceMetadata = hasFeedColumn('source_metadata');
       const nextSourceMetadata = supportsSourceMetadata
@@ -844,8 +899,9 @@ export async function ingestFeed(
     if (!fetchResult.success) {
       const increment = options.countFailure === false ? 0 : 1;
       const httpStatus = fetchResult.httpStatus ?? null;
-      const safeFetchError = redactSecrets(
+      const safeFetchError = redactBoundedSecrets(
         fetchResult.error || 'Unknown error',
+        MAX_DIAGNOSTIC_ERROR_LENGTH,
         feedExtraSecrets,
       );
       const failedOutcome = settleActiveFetchLogError(db, {
@@ -924,7 +980,11 @@ export async function ingestFeed(
           sourceType,
           proxyEnabled,
           proxyConfigured: Boolean(proxyBaseUrl),
-          canonicalUrl: redactSecrets(canonicalUrl),
+          canonicalUrl: redactBoundedSecrets(
+            canonicalUrl,
+            MAX_DIAGNOSTIC_ERROR_LENGTH,
+            feedExtraSecrets,
+          ),
           httpStatus,
           pollSuspendedReason: nextSuspendedReason,
         },
@@ -1198,8 +1258,9 @@ export async function ingestFeed(
       throw err;
     }
   } catch (err) {
-    const errorMessage = redactSecrets(
+    const errorMessage = redactBoundedSecrets(
       err instanceof Error ? err.message : 'Feed ingestion failed',
+      MAX_DIAGNOSTIC_ERROR_LENGTH,
       [secretState.authPassword, secretState.cookieHeader],
     );
     const increment = options.countFailure === false ? 0 : 1;
@@ -2079,8 +2140,7 @@ export function commitFetchedFeedResult(options: {
               const newContent = item.content || '';
               if (newContent.length > 0 && newContent !== stored) {
                 const hasHtmlMarkup =
-                  /<\/?[a-z!][^>]*>/i.test(stored) ||
-                  /<\/?[a-z!][^>]*>/i.test(newContent);
+                  hasHtmlTagMarkup(stored) || hasHtmlTagMarkup(newContent);
                 if (newContent.length > stored.length + 50) {
                   const existingTextLen = stripHtml(stored).length;
                   const newTextLen = stripHtml(newContent).length;
@@ -2150,8 +2210,8 @@ export function commitFetchedFeedResult(options: {
                 const newTextLen = stripHtml(newContent).length;
                 const upgradesUnformattedMarkdown =
                   newTextLen >= existingTextLen &&
-                  !/<[a-z][\s\S]*>/i.test(stored) &&
-                  /<[a-z][\s\S]*>/i.test(newContent);
+                  !hasOpeningHtmlTagMarkup(stored) &&
+                  hasOpeningHtmlTagMarkup(newContent);
                 shouldUpgradeContent =
                   newTextLen > existingTextLen ||
                   existingTextLen === 0 ||
@@ -2185,8 +2245,8 @@ export function commitFetchedFeedResult(options: {
         const isLongTagFreeSummary =
           Boolean(rawBodies) &&
           (rawSummaryCandidate || '').length > 500 &&
-          !/<\/?[a-z!][^>]*>/i.test(rawSummaryCandidate || '') &&
-          !/<\/?[a-z!][^>]*>/i.test(existingSummary);
+          !hasHtmlTagMarkup(rawSummaryCandidate || '') &&
+          !hasHtmlTagMarkup(existingSummary);
         const mayNeedSummary =
           !shouldUpgradeContent &&
           !(

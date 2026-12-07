@@ -685,4 +685,140 @@ describe('digest API query, snapshots, and timeout handling', () => {
     expect(clientThrowBody.aiGenerated).toBe(false);
     expect(clientThrowBody.headline).toBe('A calm look at your reading');
   });
+
+  it('omits embedded URL credentials and query parameters from outbound Source prompt lines while preserving reader article links', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const db = getDb();
+    const now = Date.now();
+    const creds = encrypt(
+      JSON.stringify({
+        OPENAI_API_KEY: ['test', 'digest', 'url', 'key'].join('-'),
+      }),
+    );
+    const urlCreds = ['member', 'privatePass77'].join(':');
+    const rawFeedUrl = `https://${urlCreds}@private.example.com/feed.xml?auth=feed_tok_99`;
+    const rawArticleUrl = `https://${urlCreds}@private.example.com/articles/deep-dive?access_token=art_tok_88&sig=hmac_77#section-2`;
+
+    db.prepare(
+      'INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, custom_base_url, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'digest-priv-cfg',
+      'openai',
+      'gpt-4o-mini',
+      creds.encrypted,
+      creds.nonce,
+      'https://1.1.1.1/v1',
+      now,
+      now,
+    );
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run('priv-feed', rawFeedUrl, 'Private Member Dispatch', now, now);
+    db.prepare(
+      `INSERT INTO articles
+         (id, feed_id, url, title, summary, published_at, fetched_at,
+          heuristic_score, combined_score, categories, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 91, 91, '["research"]', ?, ?)`,
+    ).run(
+      'priv-art-1',
+      'priv-feed',
+      rawArticleUrl,
+      'Quarterly Private Architecture Review',
+      'Detailed benchmark notes from the subscriber edition.',
+      now - 2_000,
+      now - 2_000,
+      now,
+      now,
+    );
+
+    const capturedPrompts: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const target = String(input);
+        if (target.includes('models.dev')) {
+          return Response.json({
+            openai: {
+              name: 'OpenAI',
+              npm: '@ai-sdk/openai',
+              api: 'https://api.openai.com/v1',
+              env: ['OPENAI_API_KEY'],
+              models: {
+                'gpt-4o-mini': {
+                  name: 'GPT-4o mini',
+                  limit: { context: 128_000 },
+                  modalities: { input: ['text'], output: ['text'] },
+                },
+              },
+            },
+          });
+        }
+        const parsedBody = JSON.parse(String(init?.body ?? '{}'));
+        const userMsg = parsedBody.messages?.find(
+          (m: { role: string }) => m.role === 'user',
+        );
+        capturedPrompts.push(String(userMsg?.content ?? ''));
+        return Response.json({
+          model: 'gpt-4o-mini',
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: {
+                content: JSON.stringify({
+                  headline: 'Private Architecture Briefing',
+                  summary: 'A calm review of subscriber benchmarks.',
+                  takeaways: ['Benchmark notes reviewed cleanly.'],
+                  topSignal: [
+                    {
+                      articleId: 'priv-art-1',
+                      reason: 'Covers quarterly benchmark results.',
+                      status: 'new',
+                    },
+                  ],
+                  worthYourTime: [],
+                  whatChanged: [],
+                  uncertainty: [],
+                  themes: [],
+                }),
+              },
+            },
+          ],
+        });
+      }),
+    );
+
+    const res = await GET({
+      locals: { sessionId: 'user-session' },
+      url: new URL('http://localhost/api/digest?refresh=1'),
+      request: new Request('http://localhost/api/digest?refresh=1'),
+    } as unknown as Parameters<typeof GET>[0]);
+    expect(res.status).toBe(200);
+    const body = await res.json();
+
+    expect(capturedPrompts).toHaveLength(1);
+    expect(capturedPrompts[0]).toContain(
+      'Source: https://private.example.com/articles/deep-dive',
+    );
+    for (const secret of [
+      'member',
+      'privatePass77',
+      'feed_tok_99',
+      'art_tok_88',
+      'hmac_77',
+      '#section-2',
+    ]) {
+      expect(capturedPrompts[0]).not.toContain(secret);
+    }
+
+    expect(body.aiGenerated).toBe(true);
+    expect(body.briefing.topSignal[0]?.article.id).toBe('priv-art-1');
+    expect(body.briefing.topSignal[0]?.article.url).toBe(rawArticleUrl);
+    expect(body.allArticles[0]?.url).toBe(rawArticleUrl);
+    const storedUrl = db
+      .prepare('SELECT url FROM articles WHERE id = ?')
+      .pluck()
+      .get('priv-art-1');
+    expect(storedUrl).toBe(rawArticleUrl);
+  });
 });

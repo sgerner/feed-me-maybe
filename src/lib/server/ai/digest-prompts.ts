@@ -1,3 +1,5 @@
+import { sanitizeOutboundUrl } from './redact';
+
 export type WeeklyDigestArticleContext = {
   id: string;
   title: string;
@@ -86,11 +88,12 @@ export function buildWeeklyDigestPromptResult(
       article.read ? 'read' : 'unread',
       article.saved ? 'saved' : 'not_saved',
     ].join(', ');
+    const sanitizedSourceUrl = sanitizeOutboundUrl(article.sourceUrl);
     const line = [
       `- ID: ${safeId}`,
       `Title: ${clipText(article.title, 160)}`,
       `Feed: ${clipText(article.feedTitle, 60)}`,
-      `Source: ${clipText(article.sourceUrl, 180)}`,
+      sanitizedSourceUrl ? `Source: ${clipText(sanitizedSourceUrl, 180)}` : '',
       `Published: ${sanitizeInlineText(article.publishedAtLabel)}`,
       `Score: ${Math.round(article.score)}`,
       `Flags: ${flags}`,

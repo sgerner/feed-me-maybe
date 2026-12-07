@@ -114,4 +114,34 @@ describe('calm daily briefing prompt', () => {
       result.prompt.split('\n').filter((line) => line.startsWith('- ID: ')),
     ).toHaveLength(1);
   });
+
+  it('strips embedded URL credentials, query tokens, and fragments from Source lines', () => {
+    const creds = ['subscriber', 'digestSecret88'].join(':');
+    const result = buildWeeklyDigestPromptResult('Nov 11', 'Nov 18', [
+      {
+        id: 'priv-1',
+        title: 'Private briefing item',
+        feedTitle: 'Subscriber Feed',
+        sourceUrl: `https://${creds}@private.example.com/posts/briefing-1?auth=sub_tok_123&utm_source=rss#comments`,
+        summary: 'Summary text',
+        categories: ['security'],
+        read: false,
+        saved: false,
+        publishedAtLabel: 'Nov 18',
+        score: 90,
+        clusterId: 'priv-1',
+        clusterSize: 1,
+        relatedArticleIds: ['priv-1'],
+      },
+    ]);
+
+    expect(result.prompt).toContain(
+      'Source: https://private.example.com/posts/briefing-1',
+    );
+    expect(result.prompt).not.toContain('subscriber');
+    expect(result.prompt).not.toContain('digestSecret88');
+    expect(result.prompt).not.toContain('sub_tok_123');
+    expect(result.prompt).not.toContain('utm_source');
+    expect(result.prompt).not.toContain('#comments');
+  });
 });

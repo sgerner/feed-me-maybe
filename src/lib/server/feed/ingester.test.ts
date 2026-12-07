@@ -3374,7 +3374,7 @@ describe('feed ingester identity and duplicate handling', () => {
        WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = ?`,
     ).run(fortyDaysAgo, fortyDaysAgo, crawledRow.id);
 
-    // Prune >30-day job history: upgraded crawl job row is deleted, leaving body_origin='crawled' as sole provenance
+    // Prune >30-day job history: unread crawled article on full-text feed retains its newest crawl tombstone while body_origin='crawled' stays durable
     pruneOperationalHistory(now);
     expect(
       db
@@ -3384,7 +3384,7 @@ describe('feed ingester identity and duplicate handling', () => {
         )
         .pluck()
         .get(crawledRow.id),
-    ).toBe(0);
+    ).toBe(1);
 
     // 2. Repoll with shorter RSS retraction (where summary === content -> bodyOrigin='summary') + <a href> repair +
     //    JSON Feed metadata updates on guid-editable, and an edited teaser + new RSS thumbnail on guid-crawled
@@ -4770,7 +4770,7 @@ describe('feed ingester identity and duplicate handling', () => {
           .get(idByGuid['crawl-unchanged']),
       ).toBe('<p>Shortened correction.</p>');
 
-      // Prune jobs after 31 days: crawled-ok's job is pruned while body_origin = 'crawled' stays durable
+      // Prune jobs after 31 days: unread crawled-ok retains its newest crawl tombstone while body_origin = 'crawled' stays durable
       const thirtyOneDaysMs = 31 * 24 * 60 * 60 * 1000;
       pruneOperationalHistory(now + 10 + thirtyOneDaysMs);
       expect(
@@ -4780,7 +4780,7 @@ describe('feed ingester identity and duplicate handling', () => {
           )
           .pluck()
           .get(idByGuid['crawled-ok']),
-      ).toBe(0);
+      ).toBe(1);
       expect(
         db
           .prepare('SELECT body_origin FROM articles WHERE id = ?')
@@ -6604,6 +6604,467 @@ describe('feed ingester identity and duplicate handling', () => {
       ).toEqual(['job-forced']);
     } finally {
       errorSpy.mockRestore();
+    }
+  });
+
+  it('matches HTML tag and opening-tag semantics across closing tags, comments, declarations, uppercase tags, math expressions, and unclosed prefixes', async () => {
+    const { hasHtmlTagMarkup, hasOpeningHtmlTagMarkup } =
+      await import('./ingester');
+
+    const legacyAnyTagRe = /<\/?[a-z!][^>]*>/i;
+    const legacyOpeningTagRe = /<[a-z][\s\S]*>/i;
+
+    const paritySamples = [
+      '',
+      'Plain text without angle brackets',
+      '1 < 2',
+      'a < b > c',
+      'x < 3 && y > 4',
+      'a < 2 > b </3> c <//p> d <_custom>',
+      'trailing <',
+      'trailing </',
+      'trailing <p',
+      'trailing </p',
+      'a > b <p class="unclosed"',
+      'a > b </p unclosed',
+      'a > b <!-- unclosed comment',
+      '<p>Paragraph</p>',
+      '</p>',
+      '</SPAN>',
+      '<!-- comment -->',
+      '<!---->',
+      '<!DOCTYPE html>',
+      '</!>',
+      '<DIV class="card">Uppercase</DIV>',
+      '<<p>double open</p>',
+      '</<p>slash before open</p>',
+      'a < b > c <p>after math</p>',
+      '1 < 2 <!-- comment after math -->',
+      '1 < 2 </p>',
+      '1 < 2 <DIV>uppercase after math</DIV>',
+      '<a title="x > y">quoted gt</a>',
+    ];
+
+    for (const sample of paritySamples) {
+      expect(hasHtmlTagMarkup(sample), `hasHtmlTagMarkup(${sample})`).toBe(
+        legacyAnyTagRe.test(sample),
+      );
+      expect(
+        hasOpeningHtmlTagMarkup(sample),
+        `hasOpeningHtmlTagMarkup(${sample})`,
+      ).toBe(legacyOpeningTagRe.test(sample));
+    }
+
+    const unclosedSamples = [
+      '<p '.repeat(8_000),
+      '</p '.repeat(8_000),
+      '<!DOCTYPE '.repeat(8_000),
+      '< '.repeat(8_000) + '<DIV attr="unclosed',
+      'math a > b first ' + '<span '.repeat(8_000),
+    ];
+
+    for (const unclosed of unclosedSamples) {
+      expect(hasHtmlTagMarkup(unclosed)).toBe(false);
+      expect(hasOpeningHtmlTagMarkup(unclosed)).toBe(false);
+    }
+  });
+
+  it('preserves tag-bearing vs tag-free summary, GUID content, and legacy Reddit markdown upgrade decisions in reconcileExisting', async () => {
+    const { fetchFeed } = await import('./fetcher');
+    const { attachLazySanitizedBodies } =
+      await vi.importActual<typeof import('./fetcher')>('./fetcher');
+    const formatMod = await import('#lib/utils/format.ts');
+    const { ingestFeed } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, source_type, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'feed-html-reconcile',
+      'https://example.com/reconcile.xml',
+      'rss',
+      now,
+      now,
+    );
+
+    const makeGuidItem = (
+      guid: string,
+      url: string,
+      rawSummary: string,
+      rawContent: string,
+    ) =>
+      attachLazySanitizedBodies(
+        {
+          guid,
+          url,
+          title: `Story ${guid}`,
+          categories: ['tech'],
+        },
+        {
+          rawSummary,
+          summaryBase: url,
+          rawContent,
+          contentBase: url,
+        },
+      );
+
+    // 1. Long (>500 char) tag-free summary with math '<' and '>' fast-skips sanitizeHtml on repoll,
+    //    whereas appending a valid uppercase/comment/closing HTML tag triggers reconciliation.
+    const longMathSummary =
+      'Math expression 1 < 2 and a < b > c holds. '.repeat(16);
+    expect(longMathSummary.length).toBeGreaterThan(500);
+    const stableBody =
+      '<p>Stable body paragraph that does not change between summary reconciliation polls.</p>';
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: [
+        makeGuidItem(
+          'guid-summary-check',
+          'https://example.com/summary-check',
+          longMathSummary,
+          stableBody,
+        ),
+      ],
+    });
+    expect(
+      (await ingestFeed({ feedId: 'feed-html-reconcile' })).articlesNew,
+    ).toBe(1);
+
+    const initialRow = db
+      .prepare('SELECT summary, content FROM articles WHERE guid = ?')
+      .get('guid-summary-check') as { summary: string; content: string };
+
+    const sanitizeSpy = vi.spyOn(formatMod, 'sanitizeHtml');
+    try {
+      vi.mocked(fetchFeed).mockResolvedValueOnce({
+        success: true,
+        items: [
+          makeGuidItem(
+            'guid-summary-check',
+            'https://example.com/summary-check',
+            longMathSummary,
+            initialRow.content,
+          ),
+        ],
+      });
+      await ingestFeed({ feedId: 'feed-html-reconcile' });
+      expect(sanitizeSpy).not.toHaveBeenCalled();
+
+      // Tag-bearing >500-char summary (math prefix + uppercase <DIV> after char 500) must not fast-skip sanitizeHtml
+      const longTagBearingSummary = `${longMathSummary}<DIV>Updated trailing block</DIV>`;
+      vi.mocked(fetchFeed).mockResolvedValueOnce({
+        success: true,
+        items: [
+          makeGuidItem(
+            'guid-summary-check',
+            'https://example.com/summary-check',
+            longTagBearingSummary,
+            initialRow.content,
+          ),
+        ],
+      });
+      await ingestFeed({ feedId: 'feed-html-reconcile' });
+      expect(sanitizeSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      sanitizeSpy.mockRestore();
+    }
+
+    // 2. GUID body edit: plain text (+1..50 chars, even with math `a < b > c`) does not upgrade,
+    //    while HTML tag markup (`<DIV>...</DIV>`) upgrades cleanly.
+    const basePlainBody =
+      'Plain report where a < b > c and baseline prose is long enough to exceed summary length by far.';
+    db.prepare(
+      `INSERT INTO articles (
+         id, feed_id, guid, url, title, summary, content, body_origin,
+         published_at, fetched_at, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, 'full', ?, ?, ?, ?)`,
+    ).run(
+      'art-plain-guid',
+      'feed-html-reconcile',
+      'guid-body-markup',
+      'https://example.com/body-markup',
+      'Story guid-body-markup',
+      'Short summary',
+      basePlainBody,
+      now,
+      now,
+      now,
+      now,
+    );
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: [
+        makeGuidItem(
+          'guid-body-markup',
+          'https://example.com/body-markup',
+          'Short summary',
+          `${basePlainBody} extra plain note`,
+        ),
+      ],
+    });
+    await ingestFeed({ feedId: 'feed-html-reconcile' });
+    expect(
+      db
+        .prepare('SELECT content FROM articles WHERE id = ?')
+        .pluck()
+        .get('art-plain-guid'),
+    ).toBe(basePlainBody);
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: [
+        makeGuidItem(
+          'guid-body-markup',
+          'https://example.com/body-markup',
+          'Short summary',
+          `<DIV>${basePlainBody}</DIV>`,
+        ),
+      ],
+    });
+    await ingestFeed({ feedId: 'feed-html-reconcile' });
+    expect(
+      db
+        .prepare('SELECT content FROM articles WHERE id = ?')
+        .pluck()
+        .get('art-plain-guid'),
+    ).toBe(`<div>${basePlainBody.replace('<', '&lt;')}</div>`);
+
+    // 3. Legacy reddit_ -> t3_ upgrade: stored unformatted markdown with math/comment (no opening <[A-Za-z] tag)
+    //    upgrades when canonical item supplies formatted HTML tags of equal plain-text length.
+    db.prepare(
+      'INSERT INTO feeds (id, url, source_type, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'feed-reddit-md-upgrade',
+      'https://www.reddit.com/r/typescript/.rss',
+      'reddit',
+      now,
+      now,
+    );
+    const legacyPlainMarkdown = '1 < 2 <!-- note --> bold item';
+    db.prepare(
+      `INSERT INTO articles (
+         id, feed_id, guid, url, title, summary, content, body_origin,
+         published_at, fetched_at, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, 'full', ?, ?, ?, ?)`,
+    ).run(
+      'art-reddit-legacy-md',
+      'feed-reddit-md-upgrade',
+      'reddit_xyz987',
+      'https://www.reddit.com/r/typescript/comments/xyz987/post/',
+      'Reddit Markdown Upgrade',
+      '1 &lt; 2 bold item',
+      legacyPlainMarkdown,
+      now,
+      now,
+      now,
+      now,
+    );
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      items: [
+        makeGuidItem(
+          't3_xyz987',
+          'https://www.reddit.com/r/typescript/comments/xyz987/post/',
+          '1 &lt; 2 bold item',
+          '<p>1 &lt; 2 <strong>bold</strong> item</p>',
+        ),
+      ],
+    });
+    await ingestFeed({ feedId: 'feed-reddit-md-upgrade' });
+    const upgradedReddit = db
+      .prepare('SELECT guid, content FROM articles WHERE id = ?')
+      .get('art-reddit-legacy-md') as { guid: string; content: string };
+    expect(upgradedReddit.guid).toBe('t3_xyz987');
+    expect(upgradedReddit.content).toBe(
+      '<p>1 &lt; 2 <strong>bold</strong> item</p>',
+    );
+  });
+
+  it('reconciles duplicate guidless RSS items with 4x unclosed <p summaries in linear time without stalling concurrent GET /login', async () => {
+    const dns = (await import('node:dns/promises')).default;
+    vi.mocked(dns.lookup).mockResolvedValue([
+      { address: '93.184.216.34', family: 4 },
+    ] as never);
+    const http = await import('node:http');
+    const { fetchFeed } = await import('./fetcher');
+    const { fetchFeed: actualFetchFeed } =
+      await vi.importActual<typeof import('./fetcher')>('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { load: loadLogin } =
+      await import('../../../routes/login/+page.server');
+    const db = getDb();
+    const now = Date.now();
+
+    const elapsedMsSince = (startNs: bigint): number =>
+      Number(process.hrtime.bigint() - startNs) / 1_000_000;
+
+    const buildDuplicateGuidlessRss = (
+      feedTitle: string,
+      rawSummary: string,
+      duplicateCount = 12,
+    ): string => {
+      const itemXml = `<item>
+        <title>Guidless Shared Story</title>
+        <link>https://example.com/guidless-shared-story</link>
+        <summary><![CDATA[${rawSummary}]]></summary>
+      </item>`;
+      return `<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0">
+          <channel>
+            <title>${feedTitle}</title>
+            <link>https://example.com</link>
+            <description>${feedTitle}</description>
+            ${itemXml.repeat(duplicateCount)}
+          </channel>
+        </rss>`;
+    };
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, source_type, created_at, updated_at) VALUES (?, ?, ?, ?, ?), (?, ?, ?, ?, ?)',
+    ).run(
+      'feed-scale-small',
+      'https://example.com/scale-small.xml',
+      'rss',
+      now,
+      now,
+      'feed-scale-large',
+      'https://example.com/scale-large.xml',
+      'rss',
+      now,
+      now,
+    );
+
+    const runIngestForXml = async (
+      feedId: string,
+      xml: string,
+    ): Promise<{ elapsedMs: number; articlesFound: number }> => {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn().mockResolvedValue(
+          new Response(xml, {
+            status: 200,
+            headers: { 'content-type': 'application/rss+xml' },
+          }),
+        ),
+      );
+      vi.mocked(fetchFeed).mockImplementationOnce((url, options) =>
+        actualFetchFeed(url, options),
+      );
+      const startedNs = process.hrtime.bigint();
+      const result = await ingestFeed({ feedId });
+      const elapsedMs = elapsedMsSince(startedNs);
+      expect(result.success).toBe(true);
+      return { elapsedMs, articlesFound: result.articlesFound };
+    };
+
+    const scaleSmallXml = buildDuplicateGuidlessRss(
+      'Scale Small Feed',
+      '<p '.repeat(2_000),
+    );
+    const scaleLargeXml = buildDuplicateGuidlessRss(
+      'Scale Large Feed',
+      '<p '.repeat(8_000),
+    );
+
+    // Warm up JIT and seed existing guidless rows so subsequent refreshes reconcile every item
+    await runIngestForXml('feed-scale-small', scaleSmallXml);
+    await runIngestForXml('feed-scale-large', scaleLargeXml);
+
+    const smallSamples: number[] = [];
+    const largeSamples: number[] = [];
+    for (let sample = 0; sample < 5; sample += 1) {
+      const small = await runIngestForXml('feed-scale-small', scaleSmallXml);
+      expect(small.articlesFound).toBe(12);
+      smallSamples.push(small.elapsedMs);
+
+      const large = await runIngestForXml('feed-scale-large', scaleLargeXml);
+      expect(large.articlesFound).toBe(12);
+      largeSamples.push(large.elapsedMs);
+    }
+
+    const median = (values: number[]): number =>
+      [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)];
+    const runSmall = { elapsedMs: median(smallSamples) };
+    const runLarge = { elapsedMs: median(largeSamples) };
+    const scalingRatio = runLarge.elapsedMs / Math.max(runSmall.elapsedMs, 1);
+    expect(scalingRatio).toBeLessThan(8.0);
+
+    const server = http.createServer((req, res) => {
+      void (async () => {
+        if (req.method === 'GET' && req.url?.startsWith('/login')) {
+          const data = await loadLogin({
+            cookies: { get: () => undefined },
+            url: new URL(req.url, 'http://127.0.0.1'),
+          } as unknown as Parameters<typeof loadLogin>[0]);
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify(data));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      })().catch((error) => {
+        res.writeHead(500);
+        res.end(String(error));
+      });
+    });
+
+    await new Promise<void>((resolve) => {
+      server.listen(0, '127.0.0.1', () => resolve());
+    });
+
+    try {
+      const address = server.address();
+      const port = typeof address === 'object' && address ? address.port : 0;
+
+      const requestLogin = () =>
+        new Promise<{ statusCode?: number; elapsedMs: number }>(
+          (resolve, reject) => {
+            const loginStartedNs = process.hrtime.bigint();
+            const req = http.get(`http://127.0.0.1:${port}/login`, (res) => {
+              res.resume();
+              res.on('end', () => {
+                resolve({
+                  statusCode: res.statusCode,
+                  elapsedMs: elapsedMsSince(loginStartedNs),
+                });
+              });
+            });
+            req.on('error', reject);
+          },
+        );
+
+      let refreshing = true;
+      let peakLoginElapsedMs = 0;
+      const probeLoginLoop = (async () => {
+        while (refreshing) {
+          const probe = await requestLogin();
+          expect(probe.statusCode).toBe(200);
+          peakLoginElapsedMs = Math.max(peakLoginElapsedMs, probe.elapsedMs);
+        }
+      })();
+
+      try {
+        const refreshResult = await runIngestForXml(
+          'feed-scale-large',
+          scaleLargeXml,
+        );
+        expect(refreshResult.articlesFound).toBe(12);
+      } finally {
+        refreshing = false;
+      }
+
+      await probeLoginLoop;
+      expect(peakLoginElapsedMs).toBeLessThan(800);
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        server.close((err) => (err ? reject(err) : resolve()));
+      });
     }
   });
 });

@@ -255,17 +255,32 @@ describe('settings API mutations', () => {
 
     expect(result.success).toBe(true);
     expect(learningInteractions.c).toBe(0);
-    expect(preservedMarker).toHaveLength(1);
-    expect(preservedMarker[0]).toMatchObject({
+    expect(preservedMarker).toHaveLength(2);
+    const hideMarker = preservedMarker.find((row) => row.id === 'i-1');
+    const openMarker = preservedMarker.find((row) => row.id === 'i-open');
+    expect(hideMarker).toMatchObject({
       id: 'i-1',
       interaction_type: 'hide',
     });
-    const markerMeta = JSON.parse(preservedMarker[0].metadata) as Record<
+    expect(openMarker).toMatchObject({
+      id: 'i-open',
+      interaction_type: 'open',
+    });
+    const markerMeta = JSON.parse(hideMarker!.metadata) as Record<
       string,
       unknown
     >;
     expect(markerMeta.training_reset_at).toEqual(expect.any(Number));
     expect(markerMeta.preference_deltas).toBeUndefined();
+    expect(markerMeta.archived_preference_deltas).toEqual([
+      { id: 'pref-2', delta: 0.9 },
+    ]);
+    const openMeta = JSON.parse(openMarker!.metadata) as Record<
+      string,
+      unknown
+    >;
+    expect(openMeta.training_reset_at).toEqual(expect.any(Number));
+    expect(openMeta.preference_deltas).toBeUndefined();
     expect(prefs.c).toBe(0);
     expect(aiMeta.c).toBe(1);
     expect(article.hidden).toBe(1);
@@ -2920,25 +2935,14 @@ describe('settings API mutations', () => {
         evidence_count: number;
         last_reinforced: number;
       }>;
-      expect(rumorRows).toHaveLength(3);
-      expect(
-        rumorRows.find((row) => row.last_reinforced === staleTimestamp),
-      ).toMatchObject({
-        strength: 1.0,
-        raw_mass: 2.0,
-        evidence_count: 4,
-        last_reinforced: staleTimestamp,
-      });
-      expect(
-        rumorRows.find((row) => row.last_reinforced === staleTimestamp)?.id,
-      ).not.toBe('rumor-collide-id');
+      expect(rumorRows).toHaveLength(2);
       expect(
         rumorRows.find((row) => row.id === 'rumor-collide-id'),
       ).toMatchObject({
         id: 'rumor-collide-id',
         strength: 1.0,
-        raw_mass: 2.5,
-        evidence_count: 2,
+        raw_mass: 2.5 + 2.0 * Math.pow(0.5, 180 / 45),
+        evidence_count: 6,
         last_reinforced: now,
       });
       expect(
@@ -3132,5 +3136,117 @@ describe('settings API mutations', () => {
       .prepare('SELECT original_id FROM user_preference_memory_archive')
       .all() as Array<{ original_id: string }>;
     expect(remainingRawArchive).toEqual([{ original_id: 'audit-mig3-row' }]);
+  });
+
+  it('rolls back delete_pref_* and restore_archived_training atomically when an interior write fails', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState } = await import('#lib/server/article-state.ts');
+    const { applySettingsMutation } = await import('#lib/server/settings.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run('tx-feed', 'https://example.com/tx.xml', 'Tx Feed', now, now);
+    db.prepare(
+      `INSERT INTO articles
+         (id, feed_id, url, title, summary, content, categories, fetched_at, created_at, updated_at)
+       VALUES (?, 'tx-feed', 'https://example.com/tx-1', 'Tx Story', 'Summary', 'Content', '["txcat"]', ?, ?, ?)`,
+    ).run('tx-art-1', now, now, now);
+
+    applyArticleState({ articleIds: ['tx-art-1'], action: 'reject' });
+    const pref = db
+      .prepare(
+        "SELECT id FROM user_preference_memory WHERE polarity = 'negative' LIMIT 1",
+      )
+      .get() as { id: string };
+    const beforeInteractions = db
+      .prepare(
+        "SELECT metadata FROM user_interactions WHERE article_id = 'tx-art-1'",
+      )
+      .get() as { metadata: string };
+
+    db.exec(`
+      CREATE TEMP TRIGGER _abort_delete_pref_articles
+      BEFORE UPDATE ON articles
+      BEGIN
+        SELECT RAISE(ABORT, 'simulated article update failure');
+      END;
+    `);
+    try {
+      expect(() =>
+        applySettingsMutation(`delete_pref_${pref.id}`, 'true'),
+      ).toThrow(/simulated article update failure/);
+    } finally {
+      db.exec('DROP TRIGGER IF EXISTS temp._abort_delete_pref_articles;');
+    }
+
+    // Active rule, empty archive, and unfenced interaction metadata remain untouched
+    expect(
+      db
+        .prepare('SELECT id FROM user_preference_memory WHERE id = ?')
+        .get(pref.id),
+    ).toEqual({ id: pref.id });
+    expect(
+      db
+        .prepare(
+          'SELECT COUNT(*) AS c FROM user_preference_memory_archive WHERE original_id = ?',
+        )
+        .get(pref.id),
+    ).toEqual({ c: 0 });
+    expect(
+      db
+        .prepare(
+          "SELECT metadata FROM user_interactions WHERE article_id = 'tx-art-1'",
+        )
+        .get(),
+    ).toEqual(beforeInteractions);
+
+    // Succeeds once trigger is removed; then verify restore_archived_training also rolls back atomically
+    expect(
+      applySettingsMutation(`delete_pref_${pref.id}`, 'true').success,
+    ).toBe(true);
+    const fencedInteraction = db
+      .prepare(
+        "SELECT metadata FROM user_interactions WHERE article_id = 'tx-art-1'",
+      )
+      .get() as { metadata: string };
+
+    db.exec(`
+      CREATE TEMP TRIGGER _abort_restore_articles
+      BEFORE UPDATE ON articles
+      BEGIN
+        SELECT RAISE(ABORT, 'simulated restore failure');
+      END;
+    `);
+    try {
+      expect(() =>
+        applySettingsMutation('restore_archived_training', 'true'),
+      ).toThrow(/simulated restore failure/);
+    } finally {
+      db.exec('DROP TRIGGER IF EXISTS temp._abort_restore_articles;');
+    }
+
+    expect(
+      db
+        .prepare(
+          'SELECT COUNT(*) AS c FROM user_preference_memory WHERE id = ?',
+        )
+        .get(pref.id),
+    ).toEqual({ c: 0 });
+    expect(
+      db
+        .prepare(
+          'SELECT COUNT(*) AS c FROM user_preference_memory_archive WHERE original_id = ?',
+        )
+        .get(pref.id),
+    ).toEqual({ c: 1 });
+    expect(
+      db
+        .prepare(
+          "SELECT metadata FROM user_interactions WHERE article_id = 'tx-art-1'",
+        )
+        .get(),
+    ).toEqual(fencedInteraction);
   });
 });
