@@ -4204,6 +4204,177 @@ describe('article state foundation', () => {
     ).toEqual({ read: 0, hidden: 0 });
   });
 
+  it('projects bounded plain-text summaries (preferring ready AI summaries), authors, externalUrl, and commentsUrl in listRecoveryArticles and reinforces positive preferences on boost with Undo', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const {
+      applyArticleState,
+      getArticleState,
+      listRecoveryArticles,
+      undoArticleState,
+    } = await import('./article-state');
+
+    const db = getDb();
+    const now = Date.parse('2026-07-01T12:00:00Z');
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, site_url, category, enabled, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 1, ?, ?)`,
+    ).run(
+      'feed-enrich',
+      'https://enrich.example/rss.xml',
+      'Enriched Systems',
+      'https://enrich.example',
+      'Systems',
+      now,
+      now,
+    );
+
+    const insertArticle = db.prepare(
+      `INSERT INTO articles
+        (id, feed_id, url, external_url, comments_url, title, author, summary, categories,
+         published_at, fetched_at, read, saved, hidden, hidden_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 1, ?, ?, ?)`,
+    );
+    const insertInteraction = db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES (?, ?, 'hide', ?, '{"auto":true,"reason":"preference_model"}')`,
+    );
+    const insertAiMeta = db.prepare(
+      `INSERT INTO article_ai_metadata
+        (id, article_id, summary, analysis_status, created_at)
+       VALUES (?, ?, ?, ?, ?)`,
+    );
+
+    // 1. Ready AI summary overrides raw HTML summary and strips HTML/entities
+    insertArticle.run(
+      'enrich-ready-ai',
+      'feed-enrich',
+      'https://news.ycombinator.com/item?id=1001',
+      'https://publisher.example/deep-dive',
+      'https://news.ycombinator.com/item?id=1001',
+      'Zero-copy kernel networking',
+      'Van Jacobson',
+      '<p>Fallback raw RSS summary that should be overridden.</p>',
+      '["Networking","Kernel"]',
+      now - 1_000,
+      now - 1_000,
+      now - 100,
+      now,
+      now,
+    );
+    insertInteraction.run('int-enrich-1', 'enrich-ready-ai', now - 100);
+    insertAiMeta.run(
+      'ai-enrich-1',
+      'enrich-ready-ai',
+      '<p>AI synthesized <strong>packet&nbsp;ring</strong> overview &amp; benchmarks.</p>',
+      'ready',
+      now,
+    );
+
+    // 2. Non-ready AI metadata falls back to articles.summary, strips <script>/<style>, and caps at 280 chars
+    const longPlainSentence =
+      'Distributed consensus throughput analysis '.repeat(12);
+    insertArticle.run(
+      'enrich-long-fallback',
+      'feed-enrich',
+      'https://enrich.example/long',
+      null,
+      null,
+      'Long fallback summary article',
+      'Barbara Liskov',
+      `<script>window.bad="leak";</script><style>.x{display:none}</style><p>${longPlainSentence}</p>`,
+      '["Consensus"]',
+      now - 2_000,
+      now - 2_000,
+      now - 200,
+      now,
+      now,
+    );
+    insertInteraction.run('int-enrich-2', 'enrich-long-fallback', now - 200);
+    insertAiMeta.run(
+      'ai-enrich-2',
+      'enrich-long-fallback',
+      'Pending summary should not be used while pending',
+      'pending',
+      now,
+    );
+
+    const listed = listRecoveryArticles({
+      reason: 'preference_model',
+      feedId: 'feed-enrich',
+      limit: 10,
+    });
+    expect(listed.articles.map((a) => a.id)).toEqual([
+      'enrich-ready-ai',
+      'enrich-long-fallback',
+    ]);
+
+    const first = listed.articles[0];
+    expect(first).toMatchObject({
+      id: 'enrich-ready-ai',
+      author: 'Van Jacobson',
+      externalUrl: 'https://publisher.example/deep-dive',
+      commentsUrl: 'https://news.ycombinator.com/item?id=1001',
+      summary: 'AI synthesized packet ring overview & benchmarks.',
+    });
+
+    const second = listed.articles[1];
+    expect(second.author).toBe('Barbara Liskov');
+    expect(second.externalUrl).toBeNull();
+    expect(second.commentsUrl).toBeNull();
+    expect(second.summary).not.toContain('leak');
+    expect(second.summary).not.toContain('<');
+    expect(Array.from(second.summary ?? '').length).toBeLessThanOrEqual(280);
+    expect(second.summary?.endsWith('…')).toBe(true);
+
+    // Boosting from recovery clears hidden, sets boosted + thumbsUp, and records positive preference weights
+    const boostResult = applyArticleState({
+      articleIds: ['enrich-ready-ai'],
+      action: 'boost',
+    });
+    expect(boostResult.changes).toMatchObject([
+      { articleId: 'enrich-ready-ai', changed: true },
+    ]);
+    expect(getArticleState('enrich-ready-ai')).toMatchObject({
+      hidden: false,
+      rejected: false,
+      thumbsUp: true,
+      boosted: true,
+    });
+
+    const positiveAuthorRow = db
+      .prepare(
+        "SELECT polarity, strength, evidence_count FROM user_preference_memory WHERE label = 'author:van_jacobson'",
+      )
+      .get() as
+      | { polarity: string; strength: number; evidence_count: number }
+      | undefined;
+    expect(positiveAuthorRow).toBeDefined();
+    expect(positiveAuthorRow?.polarity).toBe('positive');
+    expect(positiveAuthorRow?.strength).toBeGreaterThan(0);
+
+    // Undoing the boost restores the article to recovery and reverts preference weights
+    const undoBoost = undoArticleState({
+      operationId: boostResult.operationId,
+    });
+    expect(undoBoost).toMatchObject({
+      restoredArticleIds: ['enrich-ready-ai'],
+      conflicts: [],
+    });
+    expect(getArticleState('enrich-ready-ai')).toMatchObject({
+      hidden: true,
+      boosted: false,
+      thumbsUp: false,
+    });
+    expect(
+      listRecoveryArticles({
+        reason: 'preference_model',
+        feedId: 'feed-enrich',
+        limit: 10,
+      }).articles.map((a) => a.id),
+    ).toContain('enrich-ready-ai');
+  });
+
   it('uses SEARCH ... USING INDEX across all three watermark subqueries before and after ANALYZE and preserves exact numerical equivalence', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { getServerStateWatermark } = await import('./article-state');

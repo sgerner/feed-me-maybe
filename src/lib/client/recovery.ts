@@ -11,6 +11,7 @@ import {
   EMPTY_SEARCH_QUERY_MESSAGE,
   searchCachedArticles,
   SearchQueryError,
+  stripSearchHtml,
   type CachedSearchableArticle,
   type SearchFeedMetadata,
 } from '#lib/search-query.ts';
@@ -65,6 +66,10 @@ export type RecoveryArticle = {
   id: string;
   title: string;
   url: string;
+  externalUrl?: string | null;
+  commentsUrl?: string | null;
+  author?: string | null;
+  summary?: string | null;
   feedId?: string;
   feedTitle: string;
   read: boolean;
@@ -73,10 +78,27 @@ export type RecoveryArticle = {
   rejected: boolean;
   thumbsDown: boolean;
   thumbsUp?: boolean;
+  boosted?: boolean;
   hideReason?: HideReason;
   stateChangedAt?: number | null;
   cached?: RecoveryCachedArticle;
 };
+
+export const MAX_RECOVERY_EXCERPT_CHARS = 280;
+
+export function formatRecoveryExcerpt(
+  value: string | null | undefined,
+): string | null {
+  const plain = stripSearchHtml(value);
+  if (!plain) return null;
+  if (plain.length <= MAX_RECOVERY_EXCERPT_CHARS) return plain;
+  let prefix = plain.slice(0, MAX_RECOVERY_EXCERPT_CHARS - 1);
+  const lastCode = prefix.charCodeAt(prefix.length - 1);
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+    prefix = prefix.slice(0, -1);
+  }
+  return `${prefix.trimEnd()}…`;
+}
 
 export const REASON_OPTIONS: ReadonlyArray<{
   value: RecoveryReasonFilter;
@@ -117,6 +139,25 @@ export function matchesActiveReason(
   if (filter === 'all') return true;
   if (filter === 'actionable') return reason !== 'hide_on_open';
   return reason === filter;
+}
+
+export function matchesActiveRecoveryFilter(
+  article: Pick<
+    RecoveryArticle,
+    'hidden' | 'rejected' | 'thumbsDown' | 'hideReason'
+  >,
+  filters: {
+    reason: RecoveryReasonFilter;
+    kind?: 'hidden' | null;
+  },
+): boolean {
+  if (filters.kind === 'hidden') {
+    return Boolean(article.hidden);
+  }
+  return matchesActiveReason(
+    effectiveHideReason(article as RecoveryArticle),
+    filters.reason,
+  );
 }
 
 export function compareRecoveryOrder(
@@ -197,11 +238,33 @@ export function toOfflineCacheArticle(
   const feedCategory =
     article.cached?.feed_category ?? categorySource?.category;
   const feedEnabled = article.cached?.feed_enabled ?? enabledSource?.enabled;
+  const resolvedExternalUrl =
+    article.externalUrl !== undefined
+      ? article.externalUrl
+      : article.cached?.external_url;
+  const resolvedCommentsUrl =
+    article.commentsUrl !== undefined
+      ? article.commentsUrl
+      : article.cached?.comments_url;
+  const resolvedAuthor =
+    article.author !== undefined ? article.author : article.cached?.author;
+  const resolvedSummary =
+    article.cached?.summary !== undefined
+      ? article.cached.summary
+      : article.summary;
   return {
     ...article.cached,
     id: article.id,
     url: article.url,
+    ...(resolvedExternalUrl !== undefined
+      ? { external_url: resolvedExternalUrl }
+      : {}),
+    ...(resolvedCommentsUrl !== undefined
+      ? { comments_url: resolvedCommentsUrl }
+      : {}),
     title: article.title,
+    ...(resolvedAuthor !== undefined ? { author: resolvedAuthor } : {}),
+    ...(resolvedSummary !== undefined ? { summary: resolvedSummary } : {}),
     ...(article.feedId ? { feed_id: article.feedId } : {}),
     feed_title: article.feedTitle,
     ...(feedCategory !== undefined ? { feed_category: feedCategory } : {}),
@@ -215,6 +278,9 @@ export function toOfflineCacheArticle(
     thumbs_down: Boolean(article.thumbsDown),
     ...(typeof article.thumbsUp === 'boolean'
       ? { thumbs_up: article.thumbsUp }
+      : {}),
+    ...(typeof article.boosted === 'boolean'
+      ? { boosted: article.boosted }
       : {}),
     hide_reason: isHiddenOrRejected ? reason : null,
     ...(article.stateChangedAt !== undefined
@@ -231,10 +297,15 @@ export function mapCachedToRecoveryArticle(
   const hideReason: HideReason =
     resolveOfflineHideReason(item) ?? (rejected ? 'rejected' : 'manual_hide');
   const feedMeta = item.feed_id ? feedMetaById?.get(item.feed_id) : undefined;
+  const plainAuthor = stripSearchHtml(item.author);
   return {
     id: item.id,
     title: item.title,
     url: item.url,
+    externalUrl: item.external_url?.trim() || null,
+    commentsUrl: item.comments_url?.trim() || null,
+    author: plainAuthor || null,
+    summary: formatRecoveryExcerpt(item.summary),
     feedId: item.feed_id ?? undefined,
     feedTitle: item.feed_title || feedMeta?.title || 'Unknown source',
     read: Boolean(item.read),
@@ -243,6 +314,7 @@ export function mapCachedToRecoveryArticle(
     rejected,
     thumbsDown: Boolean(item.thumbs_down),
     thumbsUp: Boolean(item.thumbs_up),
+    ...(item.boosted !== undefined ? { boosted: Boolean(item.boosted) } : {}),
     hideReason,
     stateChangedAt:
       item.state_changed_at ??
@@ -271,10 +343,10 @@ function toCachedSearchableArticle(
     url: article.url,
     title: article.title,
     get author() {
-      return cached?.author ?? null;
+      return cached?.author ?? article.author ?? null;
     },
     get summary() {
-      return cached?.summary ?? null;
+      return cached?.summary ?? article.summary ?? null;
     },
     get content() {
       return cached?.content ?? null;
@@ -337,6 +409,7 @@ export function projectOfflineRecovery(
   cached: Array<RecoveryCachedArticle>,
   filters: {
     reason: RecoveryReasonFilter;
+    kind?: 'hidden' | null;
     feedId: string;
     appliedQuery: string;
   },
@@ -447,7 +520,7 @@ export function projectOfflineRecovery(
         enabled,
         count: 0,
       });
-    if (matchesActiveReason(effectiveHideReason(article), filters.reason)) {
+    if (matchesActiveRecoveryFilter(article, filters)) {
       entry.count += 1;
     }
   }
@@ -478,7 +551,7 @@ export function projectOfflineRecovery(
   }
 
   const articles = feedAndQueryMatched.filter((item) =>
-    matchesActiveReason(effectiveHideReason(item), filters.reason),
+    matchesActiveRecoveryFilter(item, filters),
   );
 
   return {
@@ -498,6 +571,7 @@ export type RecoveryEmptyStateDescription = {
 export function describeRecoveryEmptyState(options: {
   nextCursor: string | null;
   selectedReason: RecoveryReasonFilter;
+  selectedKind?: 'hidden' | null;
   selectedFeedId: string;
   appliedQuery: string;
   hideOnOpenCount: number;
@@ -505,6 +579,7 @@ export function describeRecoveryEmptyState(options: {
   const {
     nextCursor,
     selectedReason,
+    selectedKind = null,
     selectedFeedId,
     appliedQuery,
     hideOnOpenCount,
@@ -512,6 +587,7 @@ export function describeRecoveryEmptyState(options: {
   const hasExplicitFilter = Boolean(
     appliedQuery.trim() ||
     selectedFeedId ||
+    selectedKind === 'hidden' ||
     (selectedReason !== 'actionable' && selectedReason !== 'all'),
   );
 
@@ -525,7 +601,11 @@ export function describeRecoveryEmptyState(options: {
     };
   }
 
-  if (selectedReason === 'actionable' && hideOnOpenCount > 0) {
+  if (
+    selectedKind !== 'hidden' &&
+    selectedReason === 'actionable' &&
+    hideOnOpenCount > 0
+  ) {
     return {
       heading: 'No actionable hidden or rejected articles',
       subtitle: `${hideOnOpenCount} ${hideOnOpenCount === 1 ? 'article was' : 'articles were'} hidden automatically after opening.`,
@@ -534,7 +614,7 @@ export function describeRecoveryEmptyState(options: {
     };
   }
 
-  if (appliedQuery.trim() || selectedFeedId) {
+  if (appliedQuery.trim() || selectedFeedId || selectedKind === 'hidden') {
     return {
       heading: 'No matching recovery articles',
       subtitle: 'Try adjusting your search query, feed filter, or hide reason.',

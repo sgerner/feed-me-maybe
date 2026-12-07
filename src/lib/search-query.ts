@@ -2789,7 +2789,7 @@ function stripRawSearchHtmlMarkup(rawValue: string): string {
   return chunks.length === 1 ? chunks[0] : chunks.join('');
 }
 
-function stripSearchHtml(value: string | null | undefined): string {
+export function stripSearchHtml(value: string | null | undefined): string {
   if (!value) return '';
   return decodeHtmlEntities(stripRawSearchHtmlMarkup(value))
     .replace(/\s+/g, ' ')

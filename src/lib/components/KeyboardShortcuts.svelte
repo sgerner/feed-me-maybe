@@ -72,6 +72,19 @@
     ],
   };
 
+  const recoverySection: ShortcutSection = {
+    title: 'Recovery',
+    items: [
+      { key: 'j', description: 'Focus next recovery article' },
+      { key: 'k', description: 'Focus previous recovery article' },
+      { key: 'Space', description: 'Toggle selection for focused article' },
+      { key: 'o', description: 'Open focused article in reader' },
+      { key: 'v', description: 'Open original link in new tab' },
+      { key: 'r', description: 'Restore focused article' },
+      { key: 'l', description: 'Keep & boost focused article' },
+    ],
+  };
+
   const isEmbeddedReaderMode = $derived(
     reader && (readerMode === 'iframe' || readerMode === 'proxy'),
   );
@@ -125,8 +138,8 @@
 
   const shortcutSections = $derived(
     reader
-      ? [readerSection, globalSection, listSection]
-      : [globalSection, listSection, readerSection],
+      ? [readerSection, globalSection, listSection, recoverySection]
+      : [globalSection, listSection, recoverySection, readerSection],
   );
 
   onMount(() => {
