@@ -84,6 +84,9 @@ type CachedAiMetadataRow = {
   likely_user_interest: string | null;
   signals: string | null;
   explanation: string | null;
+  provider_id?: string | null;
+  model_id?: string | null;
+  custom_base_url?: string | null;
   cached_processed_at?: number | null;
   cached_created_at?: number | null;
 };
@@ -437,6 +440,9 @@ export function buildReusableAnalysisQuery(
   }
 
   const caps = getReusableCacheSchemaCapabilities();
+  const candidateScopeColumns = caps.hasMetadataScopeColumns
+    ? ',\n  am.provider_id, am.model_id, am.custom_base_url'
+    : '';
   const normalizedScope = normalizeCacheModelScope(scope);
   const hasConcreteScope = Boolean(
     normalizedScope.providerId ||
@@ -478,7 +484,7 @@ export function buildReusableAnalysisQuery(
       : 'FROM article_ai_metadata am JOIN articles a ON a.id = am.article_id';
     return {
       sql: `
-        SELECT ${REUSABLE_CANDIDATE_COLUMNS}
+        SELECT ${REUSABLE_CANDIDATE_COLUMNS}${candidateScopeColumns}
         ${fromClause}
         WHERE a.url = ?
           AND a.id != ?
@@ -498,7 +504,7 @@ export function buildReusableAnalysisQuery(
       : 'LOWER(SUBSTR(strip_html(a.title), 1, 239)) = LOWER(SUBSTR(?, 1, 239))';
     return {
       sql: `
-        SELECT ${REUSABLE_CANDIDATE_COLUMNS}
+        SELECT ${REUSABLE_CANDIDATE_COLUMNS}${candidateScopeColumns}
         ${fromClause}
         WHERE ${titlePredicate}
           AND a.id != ?
@@ -662,7 +668,25 @@ function findReusableAnalysis(
     );
     if (!candidateSnapshot) {
       if (startedRevision > 0 || currentScopeKey.length > 0) {
-        continue;
+        const candidateScope = caps.hasMetadataScopeColumns
+          ? normalizeCacheModelScope({
+              providerId: cached.provider_id,
+              modelId: cached.model_id,
+              customBaseUrl: cached.custom_base_url,
+            })
+          : null;
+        const candidateScopeKey = candidateScope
+          ? serializePromptSnapshotModelScope(candidateScope)
+          : '';
+        if (
+          !candidateScope ||
+          !candidateScope.providerId ||
+          !candidateScope.modelId ||
+          currentScopeKey.length === 0 ||
+          candidateScopeKey !== currentScopeKey
+        ) {
+          continue;
+        }
       }
     } else if (
       !isSnapshotCompatibleWithScopeAndRevision(candidateSnapshot, {

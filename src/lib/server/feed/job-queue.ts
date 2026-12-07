@@ -6763,12 +6763,16 @@ function mergeSettledCrawlJobState(input: {
   const incomingUpgraded = input.incomingResult.upgraded === true;
 
   if (incomingUpgraded) {
+    const merged: Record<string, unknown> = {
+      ...existingResult,
+      ...input.incomingResult,
+    };
+    if (input.incomingResult.promptUnchanged !== true) {
+      delete merged.promptUnchanged;
+    }
     return {
       disposition: 'completed',
-      result: cleanUpgradedCrawlResult({
-        ...existingResult,
-        ...input.incomingResult,
-      }),
+      result: cleanUpgradedCrawlResult(merged),
       errorMessage: '',
     };
   }
@@ -7114,10 +7118,14 @@ export function settleArticleCrawlJob(
         const existingProcessingResult = processing.result ?? {};
         let nextProcessingResult: Record<string, unknown>;
         if (upgraded) {
-          nextProcessingResult = cleanUpgradedCrawlResult({
+          const mergedProcessing: Record<string, unknown> = {
             ...existingProcessingResult,
             ...mergedResult,
-          });
+          };
+          if (mergedResult.promptUnchanged !== true) {
+            delete mergedProcessing.promptUnchanged;
+          }
+          nextProcessingResult = cleanUpgradedCrawlResult(mergedProcessing);
         } else if (existingProcessingResult.upgraded === true) {
           nextProcessingResult = cleanUpgradedCrawlResult({
             ...mergedResult,
@@ -7386,6 +7394,11 @@ export function enqueueAiForEligibleArticles(
                             THEN json_extract(c.payload, '$.articleId') END = +a.id
                    AND CASE WHEN json_valid(c.result) = 1
                             THEN json_extract(c.result, '$.upgraded') END = 1
+                   AND COALESCE(
+                     CASE WHEN json_valid(c.result) = 1
+                          THEN json_extract(c.result, '$.promptUnchanged') END,
+                     0
+                   ) != 1
                    AND COALESCE(c.completed_at, c.created_at) > am.processed_at
                )
              )
@@ -8463,6 +8476,11 @@ export function enqueueAiBackfill(
                                     THEN json_extract(c.payload, '$.articleId') END = +a.id
                            AND CASE WHEN json_valid(c.result) = 1
                                     THEN json_extract(c.result, '$.upgraded') END = 1
+                           AND COALESCE(
+                             CASE WHEN json_valid(c.result) = 1
+                                  THEN json_extract(c.result, '$.promptUnchanged') END,
+                             0
+                           ) != 1
                            AND COALESCE(c.completed_at, c.created_at) > am.processed_at
                        )
                      )
@@ -8482,6 +8500,11 @@ export function enqueueAiBackfill(
                                     THEN json_extract(c.payload, '$.articleId') END = +a.id
                            AND CASE WHEN json_valid(c.result) = 1
                                     THEN json_extract(c.result, '$.upgraded') END = 1
+                           AND COALESCE(
+                             CASE WHEN json_valid(c.result) = 1
+                                  THEN json_extract(c.result, '$.promptUnchanged') END,
+                             0
+                           ) != 1
                            AND COALESCE(c.completed_at, c.created_at) > am.processed_at
                        )
                      )
@@ -10035,10 +10058,14 @@ function completeJob(
           .get(job.id) as { result: string | null } | undefined;
         const liveResult = liveRow ? parseJsonObject(liveRow.result) : {};
         if (result.upgraded === true) {
-          const mergedUpgraded = cleanUpgradedCrawlResult({
+          const rawMerged: Record<string, unknown> = {
             ...liveResult,
             ...result,
-          });
+          };
+          if (result.promptUnchanged !== true) {
+            delete rawMerged.promptUnchanged;
+          }
+          const mergedUpgraded = cleanUpgradedCrawlResult(rawMerged);
           const completed = markJobCompleted(
             db,
             job.id,
@@ -10760,6 +10787,9 @@ async function executeJob(
         ? { source: 'app_open' }
         : {}),
       ...('reason' in outcome ? { reason: outcome.reason } : {}),
+      ...('promptUnchanged' in outcome && outcome.promptUnchanged
+        ? { promptUnchanged: true }
+        : {}),
     };
   }
 

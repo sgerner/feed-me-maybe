@@ -37,6 +37,8 @@ export type PersistedPromptSnapshot = {
   k: string;
   /** Optional normalized `(providerId, modelId, customBaseUrl)` scope key. */
   s?: string;
+  /** Optional `articles.updated_at` watermark verified against `p`. */
+  u?: number;
 };
 
 export type MarkChangedPromptsStaleOptions = {
@@ -142,7 +144,9 @@ function isValidSnapshotRecord(
     candidate.p.length > 0 &&
     typeof candidate.k === 'string' &&
     candidate.k.length > 0 &&
-    (candidate.s === undefined || typeof candidate.s === 'string')
+    (candidate.s === undefined || typeof candidate.s === 'string') &&
+    (candidate.u === undefined ||
+      (typeof candidate.u === 'number' && Number.isFinite(candidate.u)))
   );
 }
 
@@ -424,7 +428,8 @@ function areSnapshotsEqual(
     a.r === b.r &&
     a.p === b.p &&
     a.k === b.k &&
-    (a.s ?? '') === (b.s ?? '')
+    (a.s ?? '') === (b.s ?? '') &&
+    (a.u ?? null) === (b.u ?? null)
   );
 }
 
@@ -445,6 +450,10 @@ export function recordPromptSnapshot(
   const state = getStoreState(db);
   const { entries, verifiedSnapshots } = state;
   const scopeKey = serializePromptSnapshotModelScope(options.modelScope);
+  const hasVerifiedUpdatedAt =
+    options.verifiedArticleUpdatedAt !== undefined &&
+    options.verifiedArticleUpdatedAt !== null &&
+    Number.isFinite(options.verifiedArticleUpdatedAt);
   const nextSnapshot: PersistedPromptSnapshot = {
     m: options.metadataId,
     c: options.createdAt,
@@ -452,6 +461,7 @@ export function recordPromptSnapshot(
     p: hashNormalizedPromptInput(options.promptInput),
     k: hashNormalizedRankingInput(options.rankingInput),
     ...(scopeKey ? { s: scopeKey } : {}),
+    ...(hasVerifiedUpdatedAt ? { u: options.verifiedArticleUpdatedAt! } : {}),
   };
 
   const updateVerification = () => {
@@ -502,6 +512,14 @@ export function recordPromptSnapshot(
   persistDeltaOps(db, state, ops, now);
 }
 
+export function hasTrackedPromptSnapshot(
+  db: Database.Database,
+  articleId: string,
+): boolean {
+  if (!articleId) return false;
+  return getStoreState(db).entries.has(articleId);
+}
+
 /**
  * Update an existing tracked snapshot's prompt hash when feed reconciliation
  * intentionally updates `articles.summary` for live aggregator/comment churn
@@ -512,18 +530,52 @@ export function refreshTrackedPromptSnapshotForIgnoredChurn(
   articleId: string,
   input: PromptEquivalenceInput,
   now = Date.now(),
+  articleUpdatedAt?: number | null,
 ): void {
   const state = getStoreState(db);
   const existing = state.entries.get(articleId);
   if (!existing) return;
   const nextPromptHash = hashPromptEquivalenceInput(input);
-  if (existing.p === nextPromptHash) return;
+  const hasArticleUpdatedAt =
+    articleUpdatedAt !== undefined &&
+    articleUpdatedAt !== null &&
+    Number.isFinite(articleUpdatedAt);
+  if (existing.p === nextPromptHash) {
+    if (hasArticleUpdatedAt) {
+      if (existing.u !== articleUpdatedAt) {
+        const updated: PersistedPromptSnapshot = {
+          ...existing,
+          u: articleUpdatedAt!,
+        };
+        applyEntryUpsertInMemory(state.entries, articleId, updated);
+        persistDeltaOps(db, state, [[articleId, updated]], now);
+      }
+      state.verifiedSnapshots.set(articleId, {
+        m: existing.m,
+        c: existing.c,
+        p: existing.p,
+        maxVerifiedUpdatedAt: articleUpdatedAt!,
+      });
+    }
+    return;
+  }
+  const { u: _prevU, ...rest } = existing;
   const updated: PersistedPromptSnapshot = {
-    ...existing,
+    ...rest,
     p: nextPromptHash,
+    ...(hasArticleUpdatedAt ? { u: articleUpdatedAt! } : {}),
   };
   applyEntryUpsertInMemory(state.entries, articleId, updated);
-  state.verifiedSnapshots.delete(articleId);
+  if (hasArticleUpdatedAt) {
+    state.verifiedSnapshots.set(articleId, {
+      m: updated.m,
+      c: updated.c,
+      p: updated.p,
+      maxVerifiedUpdatedAt: articleUpdatedAt!,
+    });
+  } else {
+    state.verifiedSnapshots.delete(articleId);
+  }
   persistDeltaOps(db, state, [[articleId, updated]], now);
 }
 
@@ -540,6 +592,7 @@ export function refreshTrackedPromptSnapshotForEquivalentChurn(
     createdAt: number;
     promptInput?: PromptEquivalenceInput;
     rankingInput?: RankingEquivalenceInput;
+    articleUpdatedAt?: number | null;
   },
   now = Date.now(),
 ): boolean {
@@ -558,17 +611,52 @@ export function refreshTrackedPromptSnapshotForEquivalentChurn(
         normalizeArticleRankingInput(options.rankingInput),
       )
     : entry.k;
+  const hasArticleUpdatedAt =
+    options.articleUpdatedAt !== undefined &&
+    options.articleUpdatedAt !== null &&
+    Number.isFinite(options.articleUpdatedAt);
   if (nextPromptHash === entry.p && nextRankingHash === entry.k) {
+    if (hasArticleUpdatedAt) {
+      if (entry.u !== options.articleUpdatedAt) {
+        const updated: PersistedPromptSnapshot = {
+          ...entry,
+          u: options.articleUpdatedAt!,
+        };
+        applyEntryUpsertInMemory(state.entries, articleId, updated);
+        persistDeltaOps(db, state, [[articleId, updated]], now);
+      }
+      state.verifiedSnapshots.set(articleId, {
+        m: entry.m,
+        c: entry.c,
+        p: entry.p,
+        maxVerifiedUpdatedAt: options.articleUpdatedAt!,
+      });
+    }
     return false;
   }
 
+  const { u: _prevU, ...rest } = entry;
   const updated: PersistedPromptSnapshot = {
-    ...entry,
+    ...rest,
     p: nextPromptHash,
     k: nextRankingHash,
+    ...(hasArticleUpdatedAt
+      ? { u: options.articleUpdatedAt! }
+      : nextPromptHash === entry.p && entry.u !== undefined
+        ? { u: entry.u }
+        : {}),
   };
   applyEntryUpsertInMemory(state.entries, articleId, updated);
-  state.verifiedSnapshots.delete(articleId);
+  if (hasArticleUpdatedAt && options.promptInput) {
+    state.verifiedSnapshots.set(articleId, {
+      m: updated.m,
+      c: updated.c,
+      p: updated.p,
+      maxVerifiedUpdatedAt: options.articleUpdatedAt!,
+    });
+  } else if (nextPromptHash !== entry.p) {
+    state.verifiedSnapshots.delete(articleId);
+  }
   persistDeltaOps(db, state, [[articleId, updated]], now);
   return true;
 }
@@ -709,124 +797,57 @@ export function markTrackedReadyRowsWithChangedPromptsStale(
     : [...entries.keys()];
   if (candidateIds.length === 0) return 0;
 
-  // Phase 1: Inspect lightweight timestamps, visibility flags, and metadata IDs
-  // without loading full HTML `summary` or `content` columns.
-  const metaRows = (
-    hasFeedFilter
-      ? db
-          .prepare(
-            `SELECT a.id AS article_id,
-                    a.updated_at,
-                    a.read,
-                    a.saved,
-                    a.hidden,
-                    am.id AS metadata_id,
-                    am.created_at AS metadata_created_at,
-                    am.analysis_status,
-                    am.processed_at
-             FROM articles a
-             JOIN article_ai_metadata am ON am.article_id = a.id
-             WHERE a.id IN (SELECT value FROM json_each(?))
-               AND a.feed_id IN (SELECT value FROM json_each(?))`,
-          )
-          .all(JSON.stringify(candidateIds), JSON.stringify(feedIdList))
-      : db
-          .prepare(
-            `SELECT a.id AS article_id,
-                    a.updated_at,
-                    a.read,
-                    a.saved,
-                    a.hidden,
-                    am.id AS metadata_id,
-                    am.created_at AS metadata_created_at,
-                    am.analysis_status,
-                    am.processed_at
-             FROM articles a
-             JOIN article_ai_metadata am ON am.article_id = a.id
-             WHERE a.id IN (SELECT value FROM json_each(?))`,
-          )
-          .all(JSON.stringify(candidateIds))
-  ) as Array<{
-    article_id: string;
-    updated_at: number | null;
-    read: number | null;
-    saved: number | null;
-    hidden: number | null;
-    metadata_id: string;
-    metadata_created_at: number;
-    analysis_status: string | null;
-    processed_at: number | null;
-  }>;
-
   const seenIds = new Set<string>();
-  const needsContentCheckIds: string[] = [];
+  const staleArticleIds: string[] = [];
   const deltaOps: SnapshotDeltaOp[] = [];
 
-  for (const row of metaRows) {
-    seenIds.add(row.article_id);
-    const snapshot = entries.get(row.article_id);
-    if (!snapshot) continue;
-    if (
-      snapshot.m !== row.metadata_id ||
-      snapshot.c !== row.metadata_created_at
-    ) {
-      entries.delete(row.article_id);
-      verifiedSnapshots.delete(row.article_id);
-      deltaOps.push([row.article_id, null]);
-      continue;
-    }
-
-    const eligibleForBackgroundRefresh =
-      (!row.hidden || Boolean(row.saved)) &&
-      (!row.read || Boolean(row.saved) || targetIdSet.has(row.article_id));
-    if (
-      !eligibleForBackgroundRefresh ||
-      row.analysis_status !== 'ready' ||
-      row.processed_at == null
-    ) {
-      continue;
-    }
-
-    const verified = verifiedSnapshots.get(row.article_id);
-    const isVerifiedUnchanged =
-      verified !== undefined &&
-      verified.m === snapshot.m &&
-      verified.c === snapshot.c &&
-      verified.p === snapshot.p &&
-      row.updated_at != null &&
-      (row.updated_at <= row.processed_at ||
-        row.updated_at <= verified.maxVerifiedUpdatedAt);
-    if (!isVerifiedUnchanged) {
-      needsContentCheckIds.push(row.article_id);
-    }
-  }
-
-  // Only prune missing rows when no feed filter excluded other feeds' rows.
-  if (!hasFeedFilter) {
-    for (const candidateId of candidateIds) {
-      if (!seenIds.has(candidateId)) {
-        entries.delete(candidateId);
-        verifiedSnapshots.delete(candidateId);
-        deltaOps.push([candidateId, null]);
-      }
-    }
-  }
-
-  const staleArticleIds: string[] = [];
-  if (needsContentCheckIds.length > 0) {
-    const contentRows = db
-      .prepare(
-        `SELECT a.id AS article_id,
-                a.updated_at,
-                a.title,
-                a.author,
-                a.categories,
-                a.summary,
-                a.content
-         FROM articles a
-         WHERE a.id IN (SELECT value FROM json_each(?))`,
-      )
-      .all(JSON.stringify(needsContentCheckIds)) as Array<{
+  if (hasArticleFilter) {
+    const scopedRows = (
+      hasFeedFilter
+        ? db
+            .prepare(
+              `SELECT a.id AS article_id,
+                      a.updated_at,
+                      a.title,
+                      a.author,
+                      a.categories,
+                      a.summary,
+                      a.content,
+                      a.read,
+                      a.saved,
+                      a.hidden,
+                      am.id AS metadata_id,
+                      am.created_at AS metadata_created_at,
+                      am.analysis_status,
+                      am.processed_at
+               FROM articles a
+               JOIN article_ai_metadata am ON am.article_id = a.id
+               WHERE a.id IN (SELECT value FROM json_each(?))
+                 AND a.feed_id IN (SELECT value FROM json_each(?))`,
+            )
+            .all(JSON.stringify(candidateIds), JSON.stringify(feedIdList))
+        : db
+            .prepare(
+              `SELECT a.id AS article_id,
+                      a.updated_at,
+                      a.title,
+                      a.author,
+                      a.categories,
+                      a.summary,
+                      a.content,
+                      a.read,
+                      a.saved,
+                      a.hidden,
+                      am.id AS metadata_id,
+                      am.created_at AS metadata_created_at,
+                      am.analysis_status,
+                      am.processed_at
+               FROM articles a
+               JOIN article_ai_metadata am ON am.article_id = a.id
+               WHERE a.id IN (SELECT value FROM json_each(?))`,
+            )
+            .all(JSON.stringify(candidateIds))
+    ) as Array<{
       article_id: string;
       updated_at: number | null;
       title: string | null;
@@ -834,13 +855,59 @@ export function markTrackedReadyRowsWithChangedPromptsStale(
       categories: string | null;
       summary: string | null;
       content: string | null;
+      read: number | null;
+      saved: number | null;
+      hidden: number | null;
+      metadata_id: string;
+      metadata_created_at: number;
+      analysis_status: string | null;
+      processed_at: number | null;
     }>;
 
-    for (const row of contentRows) {
+    for (const row of scopedRows) {
+      seenIds.add(row.article_id);
       const snapshot = entries.get(row.article_id);
       if (!snapshot) continue;
+      if (
+        snapshot.m !== row.metadata_id ||
+        snapshot.c !== row.metadata_created_at
+      ) {
+        entries.delete(row.article_id);
+        verifiedSnapshots.delete(row.article_id);
+        deltaOps.push([row.article_id, null]);
+        continue;
+      }
+
+      const eligibleForBackgroundRefresh =
+        (!row.hidden || Boolean(row.saved)) &&
+        (!row.read || Boolean(row.saved) || targetIdSet.has(row.article_id));
+      if (
+        !eligibleForBackgroundRefresh ||
+        row.analysis_status !== 'ready' ||
+        row.processed_at == null
+      ) {
+        continue;
+      }
+
+      const verified = verifiedSnapshots.get(row.article_id);
+      if (
+        verified !== undefined &&
+        verified.m === snapshot.m &&
+        verified.c === snapshot.c &&
+        verified.p === snapshot.p &&
+        snapshot.u !== undefined &&
+        row.updated_at !== null &&
+        Number.isFinite(row.updated_at) &&
+        row.updated_at === snapshot.u
+      ) {
+        continue;
+      }
+
       if (!hasArticleAnalysisText(row.summary, row.content)) {
-        if (row.updated_at != null && Number.isFinite(row.updated_at)) {
+        if (row.updated_at !== null && Number.isFinite(row.updated_at)) {
+          if (snapshot.u !== row.updated_at) {
+            entries.set(row.article_id, { ...snapshot, u: row.updated_at });
+          }
           verifiedSnapshots.set(row.article_id, {
             m: snapshot.m,
             c: snapshot.c,
@@ -850,6 +917,7 @@ export function markTrackedReadyRowsWithChangedPromptsStale(
         }
         continue;
       }
+
       const currentHash = hashPromptEquivalenceInput({
         title: row.title,
         author: row.author,
@@ -860,21 +928,198 @@ export function markTrackedReadyRowsWithChangedPromptsStale(
       if (currentHash !== snapshot.p) {
         verifiedSnapshots.delete(row.article_id);
         staleArticleIds.push(row.article_id);
-      } else if (row.updated_at != null && Number.isFinite(row.updated_at)) {
-        const prevVerified = verifiedSnapshots.get(row.article_id);
-        const prevMax =
-          prevVerified &&
-          prevVerified.m === snapshot.m &&
-          prevVerified.c === snapshot.c &&
-          prevVerified.p === snapshot.p
-            ? prevVerified.maxVerifiedUpdatedAt
-            : row.updated_at;
+      } else if (row.updated_at !== null && Number.isFinite(row.updated_at)) {
+        if (snapshot.u !== row.updated_at) {
+          entries.set(row.article_id, { ...snapshot, u: row.updated_at });
+        }
         verifiedSnapshots.set(row.article_id, {
           m: snapshot.m,
           c: snapshot.c,
           p: snapshot.p,
-          maxVerifiedUpdatedAt: Math.max(prevMax, row.updated_at),
+          maxVerifiedUpdatedAt: row.updated_at,
         });
+      }
+    }
+
+    if (!hasFeedFilter) {
+      for (const candidateId of candidateIds) {
+        if (!seenIds.has(candidateId)) {
+          entries.delete(candidateId);
+          verifiedSnapshots.delete(candidateId);
+          deltaOps.push([candidateId, null]);
+        }
+      }
+    }
+  } else {
+    // Phase 1: Inspect lightweight timestamps, visibility flags, and metadata IDs
+    // without loading full HTML `summary` or `content` columns.
+    const metaRows = (
+      hasFeedFilter
+        ? db
+            .prepare(
+              `SELECT a.id AS article_id,
+                      a.updated_at,
+                      a.read,
+                      a.saved,
+                      a.hidden,
+                      am.id AS metadata_id,
+                      am.created_at AS metadata_created_at,
+                      am.analysis_status,
+                      am.processed_at
+               FROM articles a
+               JOIN article_ai_metadata am ON am.article_id = a.id
+               WHERE a.id IN (SELECT value FROM json_each(?))
+                 AND a.feed_id IN (SELECT value FROM json_each(?))`,
+            )
+            .all(JSON.stringify(candidateIds), JSON.stringify(feedIdList))
+        : db
+            .prepare(
+              `SELECT a.id AS article_id,
+                      a.updated_at,
+                      a.read,
+                      a.saved,
+                      a.hidden,
+                      am.id AS metadata_id,
+                      am.created_at AS metadata_created_at,
+                      am.analysis_status,
+                      am.processed_at
+               FROM articles a
+               JOIN article_ai_metadata am ON am.article_id = a.id
+               WHERE a.id IN (SELECT value FROM json_each(?))`,
+            )
+            .all(JSON.stringify(candidateIds))
+    ) as Array<{
+      article_id: string;
+      updated_at: number | null;
+      read: number | null;
+      saved: number | null;
+      hidden: number | null;
+      metadata_id: string;
+      metadata_created_at: number;
+      analysis_status: string | null;
+      processed_at: number | null;
+    }>;
+
+    const needsContentCheckIds: string[] = [];
+
+    for (const row of metaRows) {
+      seenIds.add(row.article_id);
+      const snapshot = entries.get(row.article_id);
+      if (!snapshot) continue;
+      if (
+        snapshot.m !== row.metadata_id ||
+        snapshot.c !== row.metadata_created_at
+      ) {
+        entries.delete(row.article_id);
+        verifiedSnapshots.delete(row.article_id);
+        deltaOps.push([row.article_id, null]);
+        continue;
+      }
+
+      const eligibleForBackgroundRefresh =
+        (!row.hidden || Boolean(row.saved)) &&
+        (!row.read || Boolean(row.saved) || targetIdSet.has(row.article_id));
+      if (
+        !eligibleForBackgroundRefresh ||
+        row.analysis_status !== 'ready' ||
+        row.processed_at == null
+      ) {
+        continue;
+      }
+
+      const verified = verifiedSnapshots.get(row.article_id);
+      const matchesWatermark =
+        verified !== undefined &&
+        verified.m === snapshot.m &&
+        verified.c === snapshot.c &&
+        verified.p === snapshot.p &&
+        snapshot.u !== undefined &&
+        row.updated_at !== null &&
+        Number.isFinite(row.updated_at) &&
+        row.updated_at === snapshot.u;
+      if (!matchesWatermark) {
+        needsContentCheckIds.push(row.article_id);
+      }
+    }
+
+    // Only prune missing rows when no feed filter excluded other feeds' rows.
+    if (!hasFeedFilter) {
+      for (const candidateId of candidateIds) {
+        if (!seenIds.has(candidateId)) {
+          entries.delete(candidateId);
+          verifiedSnapshots.delete(candidateId);
+          deltaOps.push([candidateId, null]);
+        }
+      }
+    }
+
+    if (needsContentCheckIds.length > 0) {
+      const contentRows = db
+        .prepare(
+          `SELECT a.id AS article_id,
+                  a.updated_at,
+                  a.title,
+                  a.author,
+                  a.categories,
+                  a.summary,
+                  a.content
+           FROM articles a
+           WHERE a.id IN (SELECT value FROM json_each(?))`,
+        )
+        .all(JSON.stringify(needsContentCheckIds)) as Array<{
+        article_id: string;
+        updated_at: number | null;
+        title: string | null;
+        author: string | null;
+        categories: string | null;
+        summary: string | null;
+        content: string | null;
+      }>;
+
+      for (const row of contentRows) {
+        const snapshot = entries.get(row.article_id);
+        if (!snapshot) continue;
+        if (!hasArticleAnalysisText(row.summary, row.content)) {
+          if (row.updated_at !== null && Number.isFinite(row.updated_at)) {
+            if (snapshot.u !== row.updated_at) {
+              entries.set(row.article_id, {
+                ...snapshot,
+                u: row.updated_at,
+              });
+            }
+            verifiedSnapshots.set(row.article_id, {
+              m: snapshot.m,
+              c: snapshot.c,
+              p: snapshot.p,
+              maxVerifiedUpdatedAt: row.updated_at,
+            });
+          }
+          continue;
+        }
+        const currentHash = hashPromptEquivalenceInput({
+          title: row.title,
+          author: row.author,
+          categories: row.categories,
+          summary: row.summary,
+          content: row.content,
+        });
+        if (currentHash !== snapshot.p) {
+          verifiedSnapshots.delete(row.article_id);
+          staleArticleIds.push(row.article_id);
+        } else if (row.updated_at !== null && Number.isFinite(row.updated_at)) {
+          if (snapshot.u !== row.updated_at) {
+            entries.set(row.article_id, {
+              ...snapshot,
+              u: row.updated_at,
+            });
+          }
+          verifiedSnapshots.set(row.article_id, {
+            m: snapshot.m,
+            c: snapshot.c,
+            p: snapshot.p,
+            maxVerifiedUpdatedAt: row.updated_at,
+          });
+        }
       }
     }
   }

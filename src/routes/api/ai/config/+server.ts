@@ -157,6 +157,11 @@ export const POST: RequestHandler = async ({ request, locals }) => {
                             THEN json_extract(c.payload, '$.articleId') END = +am.article_id
                    AND CASE WHEN json_valid(c.result) = 1
                             THEN json_extract(c.result, '$.upgraded') END = 1
+                   AND COALESCE(
+                     CASE WHEN json_valid(c.result) = 1
+                          THEN json_extract(c.result, '$.promptUnchanged') END,
+                     0
+                   ) != 1
                    AND COALESCE(c.completed_at, c.created_at) > am.processed_at
                )
              )
@@ -196,6 +201,11 @@ export const POST: RequestHandler = async ({ request, locals }) => {
                             THEN json_extract(c.payload, '$.articleId') END = +a.id
                    AND CASE WHEN json_valid(c.result) = 1
                             THEN json_extract(c.result, '$.upgraded') END = 1
+                   AND COALESCE(
+                     CASE WHEN json_valid(c.result) = 1
+                          THEN json_extract(c.result, '$.promptUnchanged') END,
+                     0
+                   ) != 1
                    AND COALESCE(c.completed_at, c.created_at) > am.processed_at
                )
              ))
@@ -207,6 +217,11 @@ export const POST: RequestHandler = async ({ request, locals }) => {
                             THEN json_extract(c.payload, '$.articleId') END = +a.id
                    AND CASE WHEN json_valid(c.result) = 1
                             THEN json_extract(c.result, '$.upgraded') END = 1
+                   AND COALESCE(
+                     CASE WHEN json_valid(c.result) = 1
+                          THEN json_extract(c.result, '$.promptUnchanged') END,
+                     0
+                   ) != 1
                    AND CASE WHEN json_valid(c.result) = 1
                             THEN json_extract(c.result, '$.source') END IN ('app_open', 'manual', 'archive')
                    AND COALESCE(c.completed_at, c.created_at) > am.processed_at
@@ -432,12 +447,26 @@ export const POST: RequestHandler = async ({ request, locals }) => {
            ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
         ).run(`${currentActive.provider_id}\n${currentActive.model_id}`, now);
       }
+      const storedCredentials = db
+        .prepare(
+          'SELECT api_key_encrypted, api_key_nonce FROM provider_configs',
+        )
+        .all() as Array<{
+        api_key_encrypted: string | null;
+        api_key_nonce: string | null;
+      }>;
+      if (
+        storedCredentials.some(({ api_key_encrypted, api_key_nonce }) =>
+          isProviderCredentialsUnreadable(api_key_encrypted, api_key_nonce),
+        )
+      ) {
+        clearPersistedPromptSnapshots(db);
+      }
       const deleted = db.prepare('DELETE FROM provider_configs').run();
       db.prepare(
         `DELETE FROM app_settings
          WHERE key IN (?, 'provider_cooldown_ai_process_secret_fingerprint')`,
       ).run(AI_SECRET_KEY_FINGERPRINT_SETTING);
-      clearPersistedPromptSnapshots(db);
       if (deleted.changes > 0) {
         advanceAiConfigRevision(now, db);
       } else {
@@ -979,6 +1008,11 @@ export const GET: RequestHandler = async ({ locals }) => {
                             THEN json_extract(c.payload, '$.articleId') END = +a.id
                    AND CASE WHEN json_valid(c.result) = 1
                             THEN json_extract(c.result, '$.upgraded') END = 1
+                   AND COALESCE(
+                     CASE WHEN json_valid(c.result) = 1
+                          THEN json_extract(c.result, '$.promptUnchanged') END,
+                     0
+                   ) != 1
                    AND COALESCE(c.completed_at, c.created_at) > am.processed_at
                )
              )

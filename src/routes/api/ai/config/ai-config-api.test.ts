@@ -3105,4 +3105,150 @@ describe('AI configuration API', () => {
       else process.env.APP_SECRET = previousSecret;
     }
   });
+
+  it('preserves ai_prompt_snapshots across { clear: true } and queues zero duplicate ai_process jobs when re-saving the same model or retrying unchanged post-crawl ready rows', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { recordPromptSnapshot, readPersistedPromptSnapshotForRow } =
+      await import('#lib/server/ai/prompt-snapshots.ts');
+    const { getAiConfigRevision } =
+      await import('#lib/server/ai/config-revision.ts');
+    const { normalizeArticlePromptInput, normalizeArticleRankingInput } =
+      await import('#lib/server/ai/prompts.ts');
+    const { refillAiBackfillWave } =
+      await import('#lib/server/feed/job-queue.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    const save1 = await post({
+      providerId: 'test-provider',
+      modelId: 'test-model',
+      config: { TEST_API_KEY: 'sk-first-key' },
+    });
+    expect(save1.status).toBe(200);
+    const rev1 = getAiConfigRevision(db);
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-clear-keep',
+      'https://example.com/clear-keep.xml',
+      'Clear Keep',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, read, saved, hidden, fetched_at, created_at, updated_at)
+       VALUES ('art-clear-1', 'feed-clear-keep', 'https://example.com/ck1', 'Ready Story 1', '', '<p>Analyzed body one.</p>', 0, 1, 0, ?, ?, ?),
+              ('art-clear-evicted', 'feed-clear-keep', 'https://example.com/ck2', 'Post-Crawl Unchanged Story', '', '<p>Analyzed body two.</p>', 0, 1, 0, ?, ?, ?)`,
+    ).run(now, now, now, now, now, now);
+    db.prepare(
+      `INSERT INTO article_ai_metadata
+         (id, article_id, summary, analysis_status, provider_id, model_id, custom_base_url, processed_at, created_at)
+       VALUES ('meta-ck-1', 'art-clear-1', 'Summary 1', 'ready', 'test-provider', 'test-model', '', ?, ?),
+              ('meta-ck-2', 'art-clear-evicted', 'Summary 2', 'ready', 'test-provider', 'test-model', '', ?, ?)`,
+    ).run(now, now, now, now);
+
+    // Record snapshot for art-clear-1; simulate art-clear-evicted having an evicted snapshot + post-analysis unchanged crawl + historic failed ai_process job
+    recordPromptSnapshot(
+      db,
+      'art-clear-1',
+      {
+        metadataId: 'meta-ck-1',
+        createdAt: now,
+        revision: rev1,
+        promptInput: normalizeArticlePromptInput({
+          title: 'Ready Story 1',
+          summary: '',
+          content: '<p>Analyzed body one.</p>',
+        }),
+        rankingInput: normalizeArticleRankingInput({
+          title: 'Ready Story 1',
+          summary: '',
+          aiSummary: 'Summary 1',
+          content: '<p>Analyzed body one.</p>',
+        }),
+        modelScope: {
+          providerId: 'test-provider',
+          modelId: 'test-model',
+          customBaseUrl: '',
+        },
+        verifiedArticleUpdatedAt: now,
+      },
+      now,
+    );
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, completed_at, created_at)
+       VALUES ('crawl-ck-1', 'article_crawl', 'completed', ?, ?, ?, ?),
+              ('crawl-ck-2', 'article_crawl', 'completed', ?, ?, ?, ?),
+              ('old-fail-ck-2', 'ai_process', 'failed', ?, '{}', ?, ?)`,
+    ).run(
+      JSON.stringify({ articleId: 'art-clear-1', feedId: 'feed-clear-keep' }),
+      JSON.stringify({ upgraded: true }),
+      now + 100,
+      now + 100,
+      JSON.stringify({
+        articleId: 'art-clear-evicted',
+        feedId: 'feed-clear-keep',
+      }),
+      JSON.stringify({ upgraded: true, promptUnchanged: true }),
+      now + 100,
+      now + 100,
+      JSON.stringify({
+        articleId: 'art-clear-evicted',
+        feedId: 'feed-clear-keep',
+      }),
+      now - 500,
+      now - 500,
+    );
+    db.prepare("DELETE FROM jobs WHERE status = 'queued'").run();
+
+    // POST { clear: true } preserves persisted prompt snapshots in app_settings and across hydration
+    const { resetInMemoryPromptSnapshots } =
+      await import('#lib/server/ai/prompt-snapshots.ts');
+    const cleared = await post({ clear: true });
+    expect(cleared.status).toBe(200);
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM app_settings WHERE key = 'ai_prompt_snapshots' OR key LIKE 'ai_prompt_snapshots:delta:%'",
+        )
+        .pluck()
+        .get(),
+    ).toBeGreaterThan(0);
+    resetInMemoryPromptSnapshots();
+    expect(
+      readPersistedPromptSnapshotForRow(db, 'art-clear-1', {
+        metadataId: 'meta-ck-1',
+        createdAt: now,
+      }),
+    ).not.toBeNull();
+
+    // Re-saving the same model queues zero duplicate ai_process jobs
+    const resaved = await post({
+      providerId: 'test-provider',
+      modelId: 'test-model',
+      config: { TEST_API_KEY: 'sk-rotated-key' },
+    });
+    expect(resaved.status).toBe(200);
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE type = 'ai_process' AND status IN ('queued', 'processing')",
+        )
+        .pluck()
+        .get(),
+    ).toBe(0);
+    expect(refillAiBackfillWave({ now: now + 500 })).toBe(0);
+
+    // Explicit retryFailed and GET status also report 0 failed/stale jobs for unchanged post-crawl ready rows
+    const retryRes = await post({ retryFailed: true });
+    expect(retryRes.status).toBe(200);
+    expect(await retryRes.json()).toMatchObject({ queued: 0 });
+    const statusJson = await (
+      await GET({ locals: { sessionId: 'test-session' } } as Parameters<
+        typeof GET
+      >[0])
+    ).json();
+    expect(statusJson.aiJobCounts.failed).toBe(0);
+  });
 });
