@@ -150,8 +150,9 @@ replace the container.
 to a different location. Overriding it to a path outside the persistent volume
 (e.g. `/data/feed-me-maybe.db`) will cause data loss on every redeploy.
 
-If you change `APP_SECRET` after storing AI provider credentials, previously saved
-encrypted values may no longer be readable.
+If you change `APP_SECRET` after storing private feed passwords or cookies (`feeds`),
+webhook secrets or custom headers (`webhooks`), or AI provider credentials
+(`provider_configs`), previously saved encrypted values may no longer be readable.
 
 ### CapRover
 
@@ -177,23 +178,34 @@ SvelteKit behind CapRover. `DATABASE_URL` also defaults to `/app/data/feed-me-ma
 in the image. You do not need to set these manually unless you want a different
 database location.
 
+CapRover runs each app as a Docker Swarm service (`srv-captain--feed` for an app
+named `feed`). During offline file-copy backups or SQLite restores, do **not**
+run `docker stop` on a task container because Swarm immediately respawns a
+replacement task. Instead, scale the service down with
+`docker service scale srv-captain--feed=0`, confirm zero running
+`srv-captain--feed` containers before copying `/app/data` or deleting `-wal` and
+`-shm` sidecars, and scale back up with
+`docker service scale srv-captain--feed=1` — see
+[Backup & Restore](docs/backup-restore.md) and the
+[Deployment Guide](docs/deployment.md) for complete workflows.
+
 **Note:** If you deploy behind a reverse proxy (including CapRover), you may
 need to set `ORIGIN` to your public URL (e.g. `https://feed.example.com`) for
 CSRF protection to work correctly.
 
 ## Environment Variables
 
-| Variable            | Required                        | Default                                                                   | Description                                                                                                                                         |
-| ------------------- | ------------------------------- | ------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `APP_PASSWORD`      | Yes                             | -                                                                         | Password for application access                                                                                                                     |
-| `APP_SECRET`        | Required for AI/webhook secrets | -                                                                         | Random secret used to encrypt provider and webhook credentials; generate with `openssl rand -hex 32`. There is no fallback key.                     |
-| `ORIGIN`            | Recommended                     | -                                                                         | Public URL (e.g. `https://feed.example.com`). Required for CSRF protection when behind a reverse proxy                                              |
-| `COOKIE_SECURE`     | No                              | Request protocol (`true` on `https:`, `false` on `http:`)                 | Explicit `true` or `false` override for the `Secure` attribute on session and CSRF cookies                                                          |
-| `DATABASE_URL`      | No                              | `./data/feed-me-maybe.db` locally, `/app/data/feed-me-maybe.db` in Docker | Path to the SQLite database file. Already set in the Docker image; do not override unless you need a different location                             |
-| `HOST`              | No                              | `0.0.0.0`                                                                 | Server bind address                                                                                                                                 |
-| `PORT`              | No                              | `3000`                                                                    | Server port                                                                                                                                         |
-| `REDDIT_USER_AGENT` | No                              | `web:feed-me-maybe:v1.0 (by /u/sgerner)`                                  | Custom User-Agent for Reddit requests; use this to bypass 403 Forbidden blocks                                                                      |
-| `PROXY_BASE_URL`    | No                              | `https://feed-me-maybe-proxy.your-name.workers.dev`                       | Generic proxy worker used for per-feed proxying, Reddit comments, and other blocked fetches. `REDDIT_BASE_URL` is still accepted as a legacy alias. |
+| Variable            | Required                                   | Default                                                                   | Description                                                                                                                                                                                                                                                             |
+| ------------------- | ------------------------------------------ | ------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `APP_PASSWORD`      | Yes                                        | -                                                                         | Password for application access                                                                                                                                                                                                                                         |
+| `APP_SECRET`        | Required for feed, AI, and webhook secrets | -                                                                         | Random secret (at least 32 characters) used to encrypt private feed passwords and cookies (`feeds`), webhook secrets and custom headers (`webhooks`), and AI provider credentials (`provider_configs`); generate with `openssl rand -hex 32`. There is no fallback key. |
+| `ORIGIN`            | Recommended                                | -                                                                         | Public URL (e.g. `https://feed.example.com`). Required for CSRF protection when behind a reverse proxy                                                                                                                                                                  |
+| `COOKIE_SECURE`     | No                                         | Request protocol (`true` on `https:`, `false` on `http:`)                 | Explicit `true` or `false` override for the `Secure` attribute on session and CSRF cookies                                                                                                                                                                              |
+| `DATABASE_URL`      | No                                         | `./data/feed-me-maybe.db` locally, `/app/data/feed-me-maybe.db` in Docker | Path to the SQLite database file. Already set in the Docker image; do not override unless you need a different location                                                                                                                                                 |
+| `HOST`              | No                                         | `0.0.0.0`                                                                 | Server bind address                                                                                                                                                                                                                                                     |
+| `PORT`              | No                                         | `3000`                                                                    | Server port                                                                                                                                                                                                                                                             |
+| `REDDIT_USER_AGENT` | No                                         | `web:feed-me-maybe:v1.0 (by /u/sgerner)`                                  | Custom User-Agent for Reddit requests; use this to bypass 403 Forbidden blocks                                                                                                                                                                                          |
+| `PROXY_BASE_URL`    | No                                         | `https://feed-me-maybe-proxy.your-name.workers.dev`                       | Generic proxy worker used for per-feed proxying, Reddit comments, and other blocked fetches. `REDDIT_BASE_URL` is still accepted as a legacy alias.                                                                                                                     |
 
 AI providers are configured in **Settings > AI** and stored in SQLite (`provider_configs`).
 
