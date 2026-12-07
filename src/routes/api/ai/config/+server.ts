@@ -1,6 +1,6 @@
 import {
   buildPureHideOnOpenWhereClause,
-  hasPureHideOnOpen,
+  getPureHideOnOpenArticleIds,
 } from '#lib/server/history.ts';
 import type { RequestHandler } from './$types';
 import { encrypt } from '#lib/server/ai/crypto.ts';
@@ -16,8 +16,9 @@ import {
 import { getProvider } from '#lib/server/ai/models-dev.ts';
 import {
   AI_PROCESS_JOB_TYPE,
+  type AiRetryBatchCandidate,
   enqueueAiBackfill,
-  enqueueAiProcess,
+  enqueueAiRetryBatch,
   getProviderCooldown,
 } from '#lib/server/feed/job-queue.ts';
 import { wakePoller } from '#lib/server/poller.ts';
@@ -122,12 +123,31 @@ export const POST: RequestHandler = async ({ request, locals }) => {
 
     const candidates = db
       .prepare(
-        `WITH retry_evidence(article_id, changed_at) AS (
+        `WITH retry_evidence(article_id, changed_at) AS MATERIALIZED (
            SELECT article_id, COALESCE(processed_at, created_at)
            FROM article_ai_metadata
-           WHERE analysis_status IN ('pending', 'failed', 'skipped', 'ready')
+           WHERE analysis_status IN ('pending', 'failed', 'skipped')
            UNION ALL
-           SELECT json_extract(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END, '$.articleId'),
+           SELECT am.article_id, COALESCE(am.processed_at, am.created_at)
+           FROM article_ai_metadata am
+           WHERE am.analysis_status = 'ready'
+             AND (
+               am.processed_at IS NULL
+               OR EXISTS (
+                 SELECT 1 FROM jobs c
+                 WHERE c.type = 'article_crawl' AND c.status = 'completed'
+                   AND CASE WHEN json_valid(c.payload) = 1
+                            THEN json_extract(c.payload, '$.articleId') END = +am.article_id
+                   AND CASE WHEN json_valid(c.result) = 1
+                            THEN json_extract(c.result, '$.upgraded') END = 1
+                   AND COALESCE(c.completed_at, c.created_at) > am.processed_at
+               )
+             )
+           UNION ALL
+           SELECT CASE
+                    WHEN json_valid(payload) = 1
+                    THEN json_extract(payload, '$.articleId')
+                  END,
                   COALESCE(completed_at, created_at)
            FROM jobs
            WHERE type = 'ai_process' AND status = 'failed'
@@ -137,7 +157,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
                 am.id AS metadata_id, am.created_at AS metadata_created_at,
                 am.analysis_status, am.processed_at
          FROM retry_evidence e
-         JOIN articles a ON a.id = e.article_id
+         CROSS JOIN articles a ON a.id = e.article_id
          JOIN feeds f ON f.id = a.feed_id
          LEFT JOIN article_ai_metadata am ON am.article_id = a.id
          WHERE f.enabled = 1 AND a.cleared_at IS NULL
@@ -155,8 +175,10 @@ export const POST: RequestHandler = async ({ request, locals }) => {
                am.processed_at IS NULL OR EXISTS (
                  SELECT 1 FROM jobs c
                  WHERE c.type = 'article_crawl' AND c.status = 'completed'
-                   AND json_extract(CASE WHEN json_valid(c.payload) THEN c.payload ELSE '{}' END, '$.articleId') = +a.id
-                   AND json_extract(CASE WHEN json_valid(c.result) THEN c.result ELSE '{}' END, '$.upgraded') = 1
+                   AND CASE WHEN json_valid(c.payload) = 1
+                            THEN json_extract(c.payload, '$.articleId') END = +a.id
+                   AND CASE WHEN json_valid(c.result) = 1
+                            THEN json_extract(c.result, '$.upgraded') END = 1
                    AND COALESCE(c.completed_at, c.created_at) > am.processed_at
                )
              ))
@@ -164,9 +186,12 @@ export const POST: RequestHandler = async ({ request, locals }) => {
                am.processed_at IS NULL OR EXISTS (
                  SELECT 1 FROM jobs c
                  WHERE c.type = 'article_crawl' AND c.status = 'completed'
-                   AND json_extract(CASE WHEN json_valid(c.payload) THEN c.payload ELSE '{}' END, '$.articleId') = +a.id
-                   AND json_extract(CASE WHEN json_valid(c.result) THEN c.result ELSE '{}' END, '$.upgraded') = 1
-                   AND json_extract(CASE WHEN json_valid(c.result) THEN c.result ELSE '{}' END, '$.source') IN ('app_open', 'manual', 'archive')
+                   AND CASE WHEN json_valid(c.payload) = 1
+                            THEN json_extract(c.payload, '$.articleId') END = +a.id
+                   AND CASE WHEN json_valid(c.result) = 1
+                            THEN json_extract(c.result, '$.upgraded') END = 1
+                   AND CASE WHEN json_valid(c.result) = 1
+                            THEN json_extract(c.result, '$.source') END IN ('app_open', 'manual', 'archive')
                    AND COALESCE(c.completed_at, c.created_at) > am.processed_at
                )
              ))
@@ -175,7 +200,8 @@ export const POST: RequestHandler = async ({ request, locals }) => {
              SELECT 1 FROM jobs active
              WHERE active.type IN ('ai_process', 'article_crawl')
                AND active.status IN ('queued', 'processing')
-               AND json_extract(CASE WHEN json_valid(active.payload) THEN active.payload ELSE '{}' END, '$.articleId') = +a.id
+               AND CASE WHEN json_valid(active.payload) = 1
+                        THEN json_extract(active.payload, '$.articleId') END = +a.id
            )
          GROUP BY a.id
          ORDER BY MAX(e.changed_at) DESC
@@ -197,80 +223,132 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       processed_at: number | null;
     }>;
 
-    getProviderCooldown(AI_PROCESS_JOB_TYPE, db, retryNow);
-    let queued = 0;
-    const markReadyStale = db.prepare(
-      `UPDATE article_ai_metadata
-       SET analysis_error = '', processed_at = NULL
-       WHERE article_id = ? AND analysis_status = 'ready'`,
-    );
-    const clearFailedAiJobs = db.prepare(
-      `DELETE FROM jobs
-       WHERE type = 'ai_process' AND status = 'failed'
-         AND CASE WHEN json_valid(payload) = 1
-                  THEN json_extract(payload, '$.articleId') END = ?`,
-    );
-    for (const article of candidates) {
+    const preFiltered = candidates.filter((article) => {
       if (
         (article.analysis_status === 'ready' ||
           article.analysis_status === 'skipped') &&
         !hasArticleAnalysisText(article.summary, article.content)
       ) {
-        continue;
+        return false;
       }
-      const interactive =
-        hasInteractiveCrawlUpgrade(article.article_id, db) ||
-        (Boolean(article.hidden) && hasPureHideOnOpen(article.article_id));
-      if (article.analysis_status === 'ready' && article.processed_at != null) {
-        if (
-          article.metadata_id &&
-          article.metadata_created_at != null &&
-          hasMatchingPersistedPromptSnapshot(db, article.article_id, {
-            metadataId: article.metadata_id,
-            metadataCreatedAt: article.metadata_created_at,
-            title: article.title,
-            author: article.author,
-            categories: article.categories,
-            summary: article.summary,
-            content: article.content,
-          })
-        ) {
-          continue;
-        }
-        if (
-          !article.hidden ||
-          (!hasExplicitHide(article.article_id, db) &&
-            (Boolean(article.saved) || interactive))
-        ) {
-          markReadyStale.run(article.article_id);
-        }
-      }
-      if (!canAnalyzeExistingArticle(article.article_id, { interactive, db })) {
-        continue;
-      }
-      clearFailedAiJobs.run(article.article_id);
-      const isHiddenUnsaved = Boolean(article.hidden) && !article.saved;
       if (
-        !enqueueAiProcess(article.article_id, {
-          feedId: article.feed_id,
-          now: retryNow,
-          ...(interactive && isHiddenUnsaved ? { interactive: true } : {}),
+        article.analysis_status === 'ready' &&
+        article.processed_at != null &&
+        article.metadata_id &&
+        article.metadata_created_at != null &&
+        hasMatchingPersistedPromptSnapshot(db, article.article_id, {
+          metadataId: article.metadata_id,
+          metadataCreatedAt: article.metadata_created_at,
+          title: article.title,
+          author: article.author,
+          categories: article.categories,
+          summary: article.summary,
+          content: article.content,
         })
       ) {
-        continue;
+        return false;
       }
-      if (article.analysis_status === 'ready') {
-        markReadyStale.run(article.article_id);
-      } else {
+      return true;
+    });
+
+    if (preFiltered.length === 0) {
+      getProviderCooldown(AI_PROCESS_JOB_TYPE, db, retryNow);
+      return Response.json({ success: true, queued: 0, limit: 25 });
+    }
+
+    const hiddenCandidateIds = preFiltered
+      .filter((article) => Boolean(article.hidden))
+      .map((article) => article.article_id);
+    const pureHideOnOpenIds = getPureHideOnOpenArticleIds(
+      hiddenCandidateIds,
+      db,
+    );
+
+    const queued = db
+      .transaction(() => {
+        getProviderCooldown(AI_PROCESS_JOB_TYPE, db, retryNow);
+
+        const retryBatchItems: AiRetryBatchCandidate[] = [];
+        let markReadyStale: ReturnType<typeof db.prepare> | null = null;
+
+        for (const article of preFiltered) {
+          const isHidden = Boolean(article.hidden);
+          const isSaved = Boolean(article.saved);
+          const isHiddenUnsaved = isHidden && !isSaved;
+          let interactive = false;
+
+          if (isHidden) {
+            if (isHiddenUnsaved) {
+              interactive =
+                pureHideOnOpenIds.has(article.article_id) ||
+                hasInteractiveCrawlUpgrade(article.article_id, db);
+              if (
+                article.analysis_status === 'ready' &&
+                article.processed_at != null &&
+                interactive &&
+                !hasExplicitHide(article.article_id, db)
+              ) {
+                markReadyStale ??= db.prepare(
+                  `UPDATE article_ai_metadata
+                   SET analysis_error = '', processed_at = NULL
+                   WHERE article_id = ? AND analysis_status = 'ready'`,
+                );
+                markReadyStale.run(article.article_id);
+              }
+            }
+            if (
+              !canAnalyzeExistingArticle(article.article_id, {
+                interactive,
+                db,
+              })
+            ) {
+              continue;
+            }
+          }
+
+          retryBatchItems.push({
+            articleId: article.article_id,
+            feedId: article.feed_id,
+            ...(interactive && isHiddenUnsaved ? { interactive: true } : {}),
+          });
+          if (retryBatchItems.length >= 25) break;
+        }
+
+        if (retryBatchItems.length === 0) return 0;
+
+        const queuedIds = enqueueAiRetryBatch(retryBatchItems, {
+          now: retryNow,
+          limit: 25,
+          db,
+          trustedHiddenEligibility: true,
+        });
+        if (queuedIds.length === 0) return 0;
+
+        const queuedIdsJson = JSON.stringify(queuedIds);
+        db.prepare(
+          `DELETE FROM jobs
+           WHERE type = 'ai_process' AND status = 'failed'
+             AND CASE WHEN json_valid(payload) = 1
+                      THEN json_extract(payload, '$.articleId') END IN (
+                   SELECT value FROM json_each(?)
+                 )`,
+        ).run(queuedIdsJson);
         db.prepare(
           `UPDATE article_ai_metadata
-           SET analysis_status = 'pending', analysis_error = '', processed_at = NULL
-           WHERE article_id = ? AND analysis_status IN ('failed', 'skipped', 'pending')`,
-        ).run(article.article_id);
-      }
-      queued += 1;
-      if (queued >= 25) break;
-    }
+           SET analysis_status = CASE
+                 WHEN analysis_status = 'ready' THEN 'ready'
+                 ELSE 'pending'
+               END,
+               analysis_error = '',
+               processed_at = NULL
+           WHERE article_id IN (SELECT value FROM json_each(?))
+             AND analysis_status IN ('ready', 'failed', 'skipped', 'pending')`,
+        ).run(queuedIdsJson);
+
+        return queuedIds.length;
+      })
+      .immediate();
+
     if (queued > 0) wakePoller();
     return Response.json({ success: true, queued, limit: 25 });
   }

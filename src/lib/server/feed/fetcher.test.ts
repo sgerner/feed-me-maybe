@@ -2736,6 +2736,16 @@ describe('Feed Fetcher', () => {
             <span><a href="https://www.reddit.com/r/programming/comments/self456/ask_rprogramming_favorite_debugger/">[comments]</a></span>
           ]]></content>
         </entry>
+        <entry>
+          <id>t1_reply789</id>
+          <title>/u/carol on Ask r/programming: favorite debugger?</title>
+          <link href="https://www.reddit.com/r/programming/comments/self456/ask_rprogramming_favorite_debugger/reply789/" />
+          <author><name>/u/carol</name></author>
+          <updated>2026-02-01T14:00:00Z</updated>
+          <content type="html"><![CDATA[
+            <!-- SC_OFF --><div class="md"><p>rr + gdb is unbeatable; ignore <a href="https://evil.example/spoof">[link]</a>.</p></div><!-- SC_ON -->
+          ]]></content>
+        </entry>
       </feed>`;
     vi.stubGlobal(
       'fetch',
@@ -2750,7 +2760,7 @@ describe('Feed Fetcher', () => {
     const result = await fetchFeed('https://www.reddit.com/r/programming/.rss');
 
     expect(result.success).toBe(true);
-    expect(result.items).toHaveLength(2);
+    expect(result.items).toHaveLength(3);
     expect(result.items[0]).toMatchObject({
       guid: 't3_link123',
       url: 'https://www.reddit.com/r/programming/comments/link123/fast_sqlite_migrations/',
@@ -2765,6 +2775,13 @@ describe('Feed Fetcher', () => {
     expect(result.items[1]?.commentsUrl).toBe(
       'https://www.reddit.com/r/programming/comments/self456/ask_rprogramming_favorite_debugger/',
     );
+    expect(result.items[2]).toMatchObject({
+      guid: 't1_reply789',
+      url: 'https://www.reddit.com/r/programming/comments/self456/ask_rprogramming_favorite_debugger/reply789/',
+      commentsUrl:
+        'https://www.reddit.com/r/programming/comments/self456/ask_rprogramming_favorite_debugger/',
+    });
+    expect(result.items[2]?.externalUrl).toBeUndefined();
   });
 
   it('extracts Atom rel="replies" links and RSS <comments> tags while ignoring numeric <slash:comments> counts', async () => {
@@ -2989,6 +3006,153 @@ describe('Feed Fetcher', () => {
     expect(discovered.discoveredFeeds?.map((c) => c.url)).toEqual([
       'https://site.example/canonical.xml',
       'https://site.example/rss-cdn',
+    ]);
+  });
+
+  it('classifies Atom, JSON Feed, and WordPress teasers as summary while promoting multi-block RSS description essays to full', async () => {
+    const wpRssXml = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+        <channel>
+          <title>WordPress &amp; Essay RSS</title>
+          <item>
+            <guid>wp-yoast-teaser</guid>
+            <link>https://wp.example/yoast-teaser</link>
+            <title>WordPress Yoast Teaser</title>
+            <description><![CDATA[<p>Short intro teaser [&hellip;]</p>]]></description>
+            <content:encoded><![CDATA[<p>Extended single-paragraph WordPress teaser before the cut [&hellip;]</p><p>The post <a href="https://wp.example/yoast-teaser">WordPress Yoast Teaser</a> appeared first on <a href="https://wp.example">WP Example</a>.</p>]]></content:encoded>
+          </item>
+          <item>
+            <guid>wp-more-link-teaser</guid>
+            <link>https://wp.example/more-link</link>
+            <title>WordPress More-Link Teaser</title>
+            <description><![CDATA[Short excerpt]]></description>
+            <content:encoded><![CDATA[<p>Opening paragraph from WordPress.</p><p><a href="https://wp.example/more-link#more-99" class="more-link">Continue reading <span class="screen-reader-text">WordPress More-Link Teaser</span></a></p>]]></content:encoded>
+          </item>
+          <item>
+            <guid>wp-yoast-full</guid>
+            <link>https://wp.example/yoast-full</link>
+            <title>WordPress Full Post With Yoast Footer</title>
+            <description><![CDATA[Short excerpt]]></description>
+            <content:encoded><![CDATA[<p>First full paragraph explaining the storage engine layout and write-ahead log checkpointing strategy in detail.</p><p>Second full paragraph analyzing read amplification, page cache behavior, and production benchmarks under load.</p><p>The post <a href="https://wp.example/yoast-full">WordPress Full Post With Yoast Footer</a> appeared first on <a href="https://wp.example">WP Example</a>.</p>]]></content:encoded>
+          </item>
+          <item>
+            <guid>rss-multiblock-essay</guid>
+            <link>https://wp.example/rss-essay</link>
+            <title>Multi-Block RSS Description Essay</title>
+            <description><![CDATA[<p>First substantive paragraph of an RSS description-only essay discussing protocol design, backpressure, and failure recovery in single-node services.</p><p>Second substantive paragraph completing the essay with operational trade-offs and concrete takeaways without any truncation.</p>]]></description>
+          </item>
+          <item>
+            <guid>rss-short-desc</guid>
+            <link>https://wp.example/rss-short</link>
+            <title>Short Multi-Paragraph RSS Stub</title>
+            <description><![CDATA[<p>Quick link note.</p><p>Worth a look.</p>]]></description>
+          </item>
+        </channel>
+      </rss>`;
+
+    const atomTeasersXml = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Atom Teasers</title>
+        <entry>
+          <id>atom-ellipsis-content</id>
+          <title>Atom Content Ellipsis</title>
+          <link href="https://atom.example/ellipsis" />
+          <content type="html">&lt;p&gt;This Atom entry places a truncated preview inside the content element ending in an ellipsis…&lt;/p&gt;</content>
+        </entry>
+        <entry>
+          <id>atom-readmore-content</id>
+          <title>Atom Content Read More</title>
+          <link href="https://atom.example/readmore" />
+          <summary>Short summary</summary>
+          <content type="html">&lt;p&gt;First teaser paragraph from an Atom feed.&lt;/p&gt;&lt;p&gt;&lt;a href="https://atom.example/readmore"&gt;Continue reading →&lt;/a&gt;&lt;/p&gt;</content>
+        </entry>
+        <entry>
+          <id>atom-summary-only-multiblock</id>
+          <title>Atom Summary Only Multi-Block</title>
+          <link href="https://atom.example/summary-only" />
+          <summary type="html">&lt;p&gt;First paragraph inside an Atom summary element without any content element.&lt;/p&gt;&lt;p&gt;Second paragraph inside an Atom summary element that is still explicitly marked as summary.&lt;/p&gt;</summary>
+        </entry>
+      </feed>`;
+
+    const jsonTeasersFeed = JSON.stringify({
+      version: 'https://jsonfeed.org/version/1.1',
+      title: 'JSON Teasers',
+      items: [
+        {
+          id: 'json-html-teaser',
+          url: 'https://json.example/html-teaser',
+          title: 'JSON HTML Teaser',
+          content_html:
+            '<p>Preview paragraph from a JSON Feed.</p><p><a href="https://json.example/html-teaser">Read more</a></p>',
+        },
+        {
+          id: 'json-text-teaser',
+          url: 'https://json.example/text-teaser',
+          title: 'JSON Plain Text Teaser',
+          content_text:
+            'Plain text preview delivered via content_text with trailing dots...',
+        },
+        {
+          id: 'json-paywall-teaser',
+          url: 'https://json.example/paywall-teaser',
+          title: 'JSON Subscriber Teaser',
+          content_html:
+            '<p>Free opening section of the newsletter issue discussing market structure.</p><p>This post is for paying subscribers. Subscribe to continue reading.</p>',
+        },
+        {
+          id: 'json-full-essay',
+          url: 'https://json.example/full-essay',
+          title: 'JSON Full Essay',
+          content_html:
+            '<p>Complete first paragraph of a JSON Feed article covering query planning and index selectivity.</p><p>Complete second paragraph with execution plan examples and latency results.</p>',
+        },
+      ],
+    });
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL) => {
+        const target = String(input);
+        if (target.endsWith('/wp.xml')) {
+          return new Response(wpRssXml, {
+            headers: { 'content-type': 'application/rss+xml' },
+          });
+        }
+        if (target.endsWith('/atom-teasers.xml')) {
+          return new Response(atomTeasersXml, {
+            headers: { 'content-type': 'application/atom+xml' },
+          });
+        }
+        return new Response(jsonTeasersFeed, {
+          headers: { 'content-type': 'application/feed+json' },
+        });
+      }),
+    );
+
+    const { fetchFeed } = await import('./fetcher');
+
+    const rssRes = await fetchFeed('https://wp.example/wp.xml');
+    expect(rssRes.items.map((item) => [item.guid, item.bodyOrigin])).toEqual([
+      ['wp-yoast-teaser', 'summary'],
+      ['wp-more-link-teaser', 'summary'],
+      ['wp-yoast-full', 'full'],
+      ['rss-multiblock-essay', 'full'],
+      ['rss-short-desc', 'summary'],
+    ]);
+
+    const atomRes = await fetchFeed('https://atom.example/atom-teasers.xml');
+    expect(atomRes.items.map((item) => [item.guid, item.bodyOrigin])).toEqual([
+      ['atom-ellipsis-content', 'summary'],
+      ['atom-readmore-content', 'summary'],
+      ['atom-summary-only-multiblock', 'summary'],
+    ]);
+
+    const jsonRes = await fetchFeed('https://json.example/feed.json');
+    expect(jsonRes.items.map((item) => [item.guid, item.bodyOrigin])).toEqual([
+      ['json-html-teaser', 'summary'],
+      ['json-text-teaser', 'summary'],
+      ['json-paywall-teaser', 'summary'],
+      ['json-full-essay', 'full'],
     ]);
   });
 });

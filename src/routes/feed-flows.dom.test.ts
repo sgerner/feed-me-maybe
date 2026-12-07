@@ -28,7 +28,9 @@ const csrfMocks = vi.hoisted(() => ({
 
 const offlineMocks = vi.hoisted(() => ({
   activateOfflineUser: vi.fn(async () => undefined),
-  applyMutationToArticle: vi.fn((a) => a),
+  applyMutationToArticle: vi.fn<
+    (article: Record<string, unknown>, type?: string) => Record<string, unknown>
+  >((a) => a),
   cacheLayoutFeedSummary: vi.fn(async () => undefined),
   OFFLINE_ARTICLES_CHANGED_EVENT: 'offline-articles-changed',
   OFFLINE_OUTBOX_CHANGE_EVENT: 'offline-outbox-change',
@@ -43,7 +45,9 @@ const offlineMocks = vi.hoisted(() => ({
     state: 'online',
     needsSignIn: false,
   })),
-  getCachedArticles: vi.fn(async () => []),
+  getCachedArticles: vi.fn<() => Promise<Array<Record<string, unknown>>>>(
+    async () => [],
+  ),
   getCachedLayoutFeedSummary: vi.fn(async () => null),
   installOfflineSync: vi.fn(() => () => undefined),
   isOfflineQueueDrained: vi.fn(() => true),
@@ -1215,5 +1219,548 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
     });
     expect(dialog.scrollTop).toBe(536);
     expect(env.document.activeElement).toBe(namedFigAnchor);
+  });
+
+  it('extracts embedded URL credentials during /feeds/[id] multi-stream discovery, forwards origin_url and fallback credentials on confirmation, and clears them on Change URL', async () => {
+    pageState.page.url = new URL('http://localhost/feeds/feed-embed');
+    const embeddedUser = 'editor-user';
+    const embeddedPass = ['editor', 'secret'].join('-');
+    const embeddedCreds = [embeddedUser, embeddedPass].join(':');
+
+    csrfMocks.fetchWithCsrf
+      // 1st discovery with embedded URL credentials -> returns 2 candidates
+      .mockResolvedValueOnce(
+        Response.json({
+          candidates: [
+            makePreviewCandidate({
+              url: 'https://private-hub.example.com/members.xml',
+              title: 'Members Stream',
+            }),
+            makePreviewCandidate({
+              url: 'https://cdn-public.example.com/public.atom',
+              title: 'Public Mirror',
+            }),
+          ],
+        }),
+      )
+      // After Change URL -> 2nd discovery without embedded credentials
+      .mockResolvedValueOnce(
+        Response.json({
+          candidates: [
+            makePreviewCandidate({
+              url: 'https://open-hub.example.com/news.xml',
+              title: 'Open News',
+            }),
+            makePreviewCandidate({
+              url: 'https://open-hub.example.com/dev.atom',
+              title: 'Open Dev',
+            }),
+          ],
+        }),
+      )
+      // Confirming candidate from 2nd discovery (must NOT leak 1st discovery's fallback credentials)
+      .mockResolvedValueOnce(
+        Response.json({
+          feed: {
+            id: 'feed-embed',
+            url: 'https://open-hub.example.com/news.xml',
+            title: 'Open News',
+            category: 'Tech',
+            enabled: 1,
+            error_count: 0,
+            use_proxy: 0,
+            fetch_full_text: 0,
+            css_selector: '',
+          },
+        }),
+      )
+      // Re-open settings -> 3rd discovery with embedded credentials and immediate confirmation
+      .mockResolvedValueOnce(
+        Response.json({
+          candidates: [
+            makePreviewCandidate({
+              url: 'https://private-hub.example.com/members.xml',
+              title: 'Members Stream',
+            }),
+            makePreviewCandidate({
+              url: 'https://cdn-public.example.com/public.atom',
+              title: 'Public Mirror',
+            }),
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          feed: {
+            id: 'feed-embed',
+            url: 'https://private-hub.example.com/members.xml',
+            title: 'Members Stream',
+            category: 'Tech',
+            enabled: 1,
+            error_count: 0,
+            use_proxy: 0,
+            fetch_full_text: 0,
+            css_selector: '',
+            auth_username: embeddedUser,
+            has_auth_password: true,
+          },
+        }),
+      );
+
+    mounted = mount(FeedDetailPage, {
+      target: env.container,
+      props: {
+        data: {
+          articles: [],
+          feed: {
+            id: 'feed-embed',
+            url: 'https://initial.example.com/rss.xml',
+            title: 'Initial Feed',
+            category: 'Tech',
+            enabled: true,
+            error_count: 0,
+            use_proxy: 0,
+            fetch_full_text: 0,
+            css_selector: '',
+          },
+          feedId: 'feed-embed',
+          page: 1,
+          totalPages: 1,
+          proxyAvailable: true,
+        },
+      },
+    });
+    flushSync();
+
+    const settingsBtn = env.container.querySelector(
+      'button[aria-label="Settings"]',
+    ) as HTMLButtonElement;
+    settingsBtn.click();
+    flushSync();
+
+    const getUrlInput = () =>
+      Array.from(
+        env.container.querySelectorAll<HTMLInputElement>('input[type="text"]'),
+      ).find((el) => el.getAttribute('inputmode') === 'url')!;
+
+    setInputValue(
+      getUrlInput(),
+      `https://${embeddedCreds}@private-hub.example.com/directory`,
+    );
+    flushSync();
+
+    const clickButtonWithText = (label: string) => {
+      const btn = Array.from(
+        env.container.querySelectorAll<HTMLButtonElement>('button'),
+      ).find((el) => el.textContent?.includes(label))!;
+      expect(btn).toBeTruthy();
+      btn.click();
+    };
+
+    clickButtonWithText('Save Changes');
+
+    await vi.waitFor(() => {
+      flushSync();
+      expect(
+        env.container.querySelectorAll('input[type="radio"]'),
+      ).toHaveLength(2);
+    });
+    await tick();
+    flushSync();
+
+    // Picker header displays redacted submittedDiscoveryUrl without leaking embedded user/password
+    expect(env.container.textContent).toContain(
+      'Choose a stream from https://private-hub.example.com/directory',
+    );
+    expect(env.container.textContent).not.toContain(embeddedUser);
+    expect(env.container.textContent).not.toContain(embeddedPass);
+
+    // Clicking Change URL resets candidate selection, submittedDiscoveryUrl, and fallback credentials
+    clickButtonWithText('Change URL');
+    await tick();
+    flushSync();
+    expect(env.container.querySelectorAll('input[type="radio"]')).toHaveLength(
+      0,
+    );
+
+    setInputValue(getUrlInput(), 'https://open-hub.example.com/');
+    flushSync();
+    clickButtonWithText('Save Changes');
+
+    await vi.waitFor(() => {
+      flushSync();
+      expect(
+        env.container.querySelectorAll('input[type="radio"]'),
+      ).toHaveLength(2);
+    });
+    await tick();
+    flushSync();
+
+    clickButtonWithText('Confirm & Save Changes');
+    await vi.waitFor(() => {
+      flushSync();
+      expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledTimes(3);
+      expect(getUrlInput()).toBeTruthy();
+    });
+    await tick();
+    flushSync();
+
+    const [, cleanConfirmInit] = csrfMocks.fetchWithCsrf.mock.calls[2] as [
+      string,
+      RequestInit,
+    ];
+    const cleanConfirmPayload = JSON.parse(
+      String(cleanConfirmInit.body),
+    ) as Record<string, unknown>;
+    expect(cleanConfirmPayload).toMatchObject({
+      url: 'https://open-hub.example.com/news.xml',
+      discover: false,
+      origin_url: 'https://open-hub.example.com/',
+    });
+    expect(cleanConfirmPayload.auth_username).toBeUndefined();
+    expect(cleanConfirmPayload.auth_password).toBeUndefined();
+
+    // Discover with embedded URL credentials and confirm: forwards clean origin_url + fallback credentials
+    setInputValue(
+      getUrlInput(),
+      `https://${embeddedCreds}@private-hub.example.com/directory`,
+    );
+    flushSync();
+    clickButtonWithText('Save Changes');
+
+    await vi.waitFor(() => {
+      flushSync();
+      expect(
+        env.container.querySelectorAll('input[type="radio"]'),
+      ).toHaveLength(2);
+    });
+    await tick();
+    flushSync();
+
+    clickButtonWithText('Confirm & Save Changes');
+    await vi.waitFor(() => {
+      expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledTimes(5);
+    });
+
+    const [, authConfirmInit] = csrfMocks.fetchWithCsrf.mock.calls[4] as [
+      string,
+      RequestInit,
+    ];
+    expect(JSON.parse(String(authConfirmInit.body))).toMatchObject({
+      url: 'https://private-hub.example.com/members.xml',
+      discover: false,
+      origin_url: 'https://private-hub.example.com',
+      auth_username: embeddedUser,
+      auth_password: embeddedPass,
+      candidateTitle: 'Members Stream',
+    });
+  });
+
+  it('resets cachedReader scrollTop across neighbors and close, advances or closes on Hide, restores origin from /articles, and stacks toasts above >=44px footer controls', async () => {
+    let openCachedArticle:
+      | ((
+          article: Record<string, unknown>,
+          options?: { origin?: string | null },
+        ) => Promise<void>)
+      | undefined;
+
+    const children = createRawSnippet(() => ({
+      render: () => '<div id="cached-list-probe">List</div>',
+      setup: () => {
+        openCachedArticle = getContext('openCachedArticle');
+      },
+    }));
+
+    const cachedOne = {
+      id: 'c-1',
+      title: 'Cached First Story',
+      url: 'https://example.com/c-1',
+      content: '<p>First cached body</p>',
+      summary: 'First summary',
+      read: false,
+      saved: false,
+      hidden: false,
+      thumbs_down: false,
+    };
+    const cachedTwo = {
+      id: 'c-2',
+      title: 'Cached Second Story',
+      url: 'https://example.com/c-2',
+      content: '<p>Second cached body</p>',
+      summary: 'Second summary',
+      read: false,
+      saved: false,
+      hidden: false,
+      thumbs_down: false,
+    };
+
+    const cachedStore = [cachedOne, cachedTwo];
+    offlineMocks.getCachedArticles.mockImplementation(async () =>
+      cachedStore.map((entry) => ({ ...entry })),
+    );
+    offlineMocks.applyMutationToArticle.mockImplementation(
+      (article: Record<string, unknown>, type?: string) => {
+        if (type === 'open') {
+          return { ...article, read: true };
+        }
+        if (type === 'hide') {
+          return { ...article, hidden: true, hide_reason: 'manual_hide' };
+        }
+        return { ...article };
+      },
+    );
+
+    const storageMap = new Map<string, string>();
+    const sessionStorageMock = {
+      getItem: (key: string) => storageMap.get(key) ?? null,
+      setItem: (key: string, val: string) => {
+        storageMap.set(key, String(val));
+      },
+      removeItem: (key: string) => {
+        storageMap.delete(key);
+      },
+      clear: () => storageMap.clear(),
+    };
+    Object.defineProperty(globalThis, 'sessionStorage', {
+      configurable: true,
+      writable: true,
+      value: sessionStorageMock,
+    });
+    Object.defineProperty(env.window, 'sessionStorage', {
+      configurable: true,
+      writable: true,
+      value: sessionStorageMock,
+    });
+    sessionStorageMock.setItem(
+      'feed-me-maybe:reader-queue',
+      JSON.stringify({
+        ids: ['c-1', 'c-2'],
+        source: '/inbox',
+        scope: 'admin',
+        updatedAt: Date.now(),
+      }),
+    );
+
+    pageState.page.url = new URL('http://localhost/inbox');
+    pageState.page.route = { id: '/inbox' };
+    const layoutData = {
+      sessionId: 'sess-1',
+      userId: 'admin',
+      feeds: [],
+      pinnedSearches: [],
+      totalFeeds: 1,
+      pausedFeeds: 0,
+      feedCategories: ['Tech'],
+      globalSettings: { articleOpenMode: 'app' as const, hideOnOpen: false },
+    };
+    pageState.page.data = layoutData;
+
+    mounted = mount(Layout, {
+      target: env.container,
+      props: {
+        children,
+        data: layoutData,
+      },
+    });
+    flushSync();
+
+    const dialog = env.container.querySelector('dialog') as HTMLDialogElement;
+    Object.defineProperty(dialog, 'open', {
+      configurable: true,
+      get: () => dialog.hasAttribute('open'),
+    });
+    dialog.showModal = vi.fn(() => {
+      dialog.setAttribute('open', '');
+    });
+    dialog.close = vi.fn(() => {
+      dialog.removeAttribute('open');
+      dialog.dispatchEvent(new Event('close'));
+    });
+
+    await openCachedArticle!(cachedOne, { origin: '/inbox' });
+    await tick();
+    flushSync();
+
+    expect(dialog.querySelector('#offline-article-title')?.textContent).toBe(
+      'Cached First Story',
+    );
+
+    // Every header and footer interactive control inside cachedReader has min-h-11 (>=44px)
+    const controls = Array.from(
+      dialog.querySelectorAll<HTMLElement>(
+        'form button, [aria-label="Offline article actions"] button, [aria-label="Offline article actions"] a',
+      ),
+    );
+    expect(controls.length).toBeGreaterThanOrEqual(7);
+    for (const control of controls) {
+      expect(control.className).toContain('min-h-11');
+    }
+
+    // Scroll down to 450px, then step Next -> resets scrollTop to 0 and records open on c-2
+    dialog.scrollTop = 450;
+    const nextBtn = Array.from(
+      dialog.querySelectorAll<HTMLButtonElement>('form button'),
+    ).find((btn) => btn.textContent?.includes('Next'))!;
+    nextBtn.click();
+    await vi.waitFor(() => {
+      flushSync();
+      expect(dialog.querySelector('#offline-article-title')?.textContent).toBe(
+        'Cached Second Story',
+      );
+    });
+    expect(dialog.scrollTop).toBe(0);
+    expect(offlineMocks.enqueueOfflineMutation).toHaveBeenCalledWith(
+      'admin',
+      expect.objectContaining({ articleId: 'c-2', type: 'open' }),
+    );
+
+    // Step back to c-1, scroll to 320px, and click Hide -> advances to c-2 at scrollTop 0 and stacks toast above footer actions
+    const prevBtn = Array.from(
+      dialog.querySelectorAll<HTMLButtonElement>('form button'),
+    ).find((btn) => btn.textContent?.includes('Previous'))!;
+    prevBtn.click();
+    await vi.waitFor(() => {
+      flushSync();
+      expect(dialog.querySelector('#offline-article-title')?.textContent).toBe(
+        'Cached First Story',
+      );
+    });
+
+    dialog.scrollTop = 320;
+    const hideBtn = Array.from(
+      dialog.querySelectorAll<HTMLButtonElement>(
+        '[aria-label="Offline article actions"] button',
+      ),
+    ).find((btn) => btn.textContent?.trim() === 'Hide')!;
+    hideBtn.click();
+
+    await vi.waitFor(() => {
+      flushSync();
+      expect(dialog.querySelector('#offline-article-title')?.textContent).toBe(
+        'Cached Second Story',
+      );
+    });
+    expect(dialog.scrollTop).toBe(0);
+
+    const dialogToastStack = dialog.querySelector(
+      '.app-toasts',
+    ) as HTMLElement | null;
+    const footerActions = dialog.querySelector(
+      '[aria-label="Offline article actions"]',
+    ) as HTMLElement | null;
+    expect(dialogToastStack).not.toBeNull();
+    expect(footerActions).not.toBeNull();
+    expect(dialogToastStack?.parentElement).toBe(footerActions?.parentElement);
+    expect(dialogToastStack?.nextElementSibling).toBe(footerActions);
+
+    // Hiding the final remaining item while on an /articles/[id] route closes cachedReader, resets scrollTop, and navigates to origin
+    pageState.page.url = new URL('http://localhost/articles/c-1?from=%2Finbox');
+    pageState.page.route = { id: '/articles/[id]' };
+    dialog.scrollTop = 280;
+
+    const finalHideBtn = Array.from(
+      dialog.querySelectorAll<HTMLButtonElement>(
+        '[aria-label="Offline article actions"] button',
+      ),
+    ).find((btn) => btn.textContent?.trim() === 'Hide')!;
+    finalHideBtn.click();
+
+    await vi.waitFor(() => {
+      flushSync();
+      expect(dialog.open).toBe(false);
+    });
+    expect(dialog.scrollTop).toBe(0);
+    expect(navMocks.goto).toHaveBeenCalledWith('/inbox', { replace: true });
+  });
+
+  it('opens Browse sources feed links in Unread mode on /inbox and preserves active sort across g a, g u, and brand link', async () => {
+    const Layout = (await import('./+layout.svelte')).default;
+    const children = createRawSnippet(() => ({
+      render: () => '<div data-testid="child">Stream</div>',
+    }));
+
+    pageState.page.url = new URL('http://localhost/inbox?sort=newest');
+    pageState.page.route = { id: '/inbox' };
+    pageState.page.data = {
+      userId: 'admin',
+      feedCategories: ['Tech'],
+    };
+
+    mounted = mount(Layout, {
+      target: env.container,
+      props: {
+        children,
+        data: {
+          sessionId: 'sess-1',
+          userId: 'admin',
+          feeds: [
+            {
+              id: 'feed-tech',
+              title: 'Tech Dispatch',
+              icon_url: null,
+              category: '',
+              unread_count: 4,
+              url: 'https://example.com/feed-tech.xml',
+              enabled: 1,
+              poll_suspended_reason: null,
+              last_http_status: null,
+              redirected_from_url: null,
+              error_count: 0,
+              last_fetch_status: null,
+              last_fetch_at: null,
+              last_error: null,
+              saved_count: 0,
+              visible_count: 4,
+            },
+          ],
+          pinnedSearches: [],
+          totalFeeds: 1,
+          pausedFeeds: 0,
+          feedCategories: ['Tech'],
+          globalSettings: {
+            articleOpenMode: 'app',
+            hideOnOpen: true,
+            defaultArticleSort: 'ranked',
+            defaultFeedFilter: 'all',
+          },
+        },
+      },
+    });
+    flushSync();
+
+    const feedAnchor = Array.from(
+      env.container.querySelectorAll<HTMLAnchorElement>('a'),
+    ).find((a) => a.textContent?.includes('Tech Dispatch'));
+    expect(feedAnchor).toBeTruthy();
+    expect(feedAnchor?.getAttribute('href')).toBe(
+      '/feeds/feed-tech?unread=1&sort=newest',
+    );
+
+    const brandAnchor = Array.from(
+      env.container.querySelectorAll<HTMLAnchorElement>('aside a'),
+    ).find((a) =>
+      a.textContent?.replace(/\s+/g, ' ').includes('Feed Me Maybe'),
+    );
+    expect(brandAnchor?.getAttribute('href')).toBe('/?sort=newest');
+
+    // Switch to non-stream /saved route and verify g -> a and g -> u preserve active session sort
+    pageState.page.url = new URL('http://localhost/saved');
+    pageState.page.route = { id: '/saved' };
+
+    env.document.body.dispatchEvent(
+      new env.window.KeyboardEvent('keydown', { key: 'g', bubbles: true }),
+    );
+    env.document.body.dispatchEvent(
+      new env.window.KeyboardEvent('keydown', { key: 'a', bubbles: true }),
+    );
+    expect(navMocks.goto).toHaveBeenLastCalledWith('/?sort=newest');
+
+    env.document.body.dispatchEvent(
+      new env.window.KeyboardEvent('keydown', { key: 'g', bubbles: true }),
+    );
+    env.document.body.dispatchEvent(
+      new env.window.KeyboardEvent('keydown', { key: 'u', bubbles: true }),
+    );
+    expect(navMocks.goto).toHaveBeenLastCalledWith('/inbox?sort=newest');
   });
 });

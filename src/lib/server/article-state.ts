@@ -26,13 +26,21 @@ import {
 } from '#lib/server/search.ts';
 import {
   bumpServerStateRevision,
+  captureStateSnapshot,
   getServerStateRevision,
+  verifyClientStateAnchor,
 } from '#lib/server/state-revision.ts';
+import { withScoreMutationContext } from '#lib/server/score-history.ts';
 import { getUnreadableCredentialError } from '#lib/server/webhook-credentials.ts';
-import { dispatchWebhookEvent } from '#lib/server/webhooks.ts';
+import * as webhooksMod from '#lib/server/webhooks.ts';
+import type { WebhookEvent } from '#lib/server/webhooks.ts';
 import { buildArticleWebhookPayloadsBatch } from '#lib/server/webhook-payload.ts';
 
-export { getServerStateRevision };
+export {
+  captureStateSnapshot,
+  getServerStateRevision,
+  verifyClientStateAnchor,
+};
 
 export const ARTICLE_STATE_ACTIONS = [
   'read',
@@ -88,6 +96,8 @@ export type StateMutationResult = {
   idempotencyKey: string;
   idempotent: boolean;
   serverRevision: number;
+  previousServerStateAt: number;
+  serverStateAt: number;
   changes: StateChange[];
   warning?: string;
 };
@@ -96,7 +106,14 @@ export type UndoResult = {
   operationId: string;
   idempotencyKey: string;
   alreadyUndone: boolean;
+  previousServerStateAt: number;
+  serverStateAt: number;
+  previousServerRevision: number;
   serverRevision: number;
+  stateLineageId: string;
+  previousStateHistoryAnchor: string | null;
+  stateHistoryAnchor: string | null;
+  stateAnchorPresent?: boolean;
   restoredArticleIds: string[];
   conflicts: string[];
 };
@@ -282,26 +299,33 @@ function actionsSupersededByAction(
 }
 
 function batchMarkInteractionsUndone(
-  interactionIds: string[],
+  items: Array<{ id: string; metadata: Record<string, unknown> }>,
   undoOperationId: string,
   now: number,
 ): void {
-  if (!interactionIds.length) return;
+  if (!items.length) return;
   const db = getDb();
-  for (
-    let offset = 0;
-    offset < interactionIds.length;
-    offset += UPDATE_IN_CHUNK_SIZE
-  ) {
-    const chunk = interactionIds.slice(offset, offset + UPDATE_IN_CHUNK_SIZE);
+  const updates = items.map((item) => ({
+    id: item.id,
+    metadata: JSON.stringify({
+      ...item.metadata,
+      undone_at: now,
+      undo_operation_id: undoOperationId,
+    }),
+  }));
+  for (let offset = 0; offset < updates.length; offset += 300) {
+    const chunk = updates.slice(offset, offset + 300);
+    const valuesSql = chunk.map(() => '(?, ?)').join(', ');
+    const params = chunk.flatMap((item) => [item.id, item.metadata]);
     db.prepare(
-      `UPDATE user_interactions
-       SET metadata = json_set(
-         CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
-         '$.undone_at', ?, '$.undo_operation_id', ?
+      `WITH undone(id, metadata) AS (
+         VALUES ${valuesSql}
        )
-       WHERE id IN (${chunk.map(() => '?').join(', ')})`,
-    ).run(now, undoOperationId, ...chunk);
+       UPDATE user_interactions
+       SET metadata = undone.metadata
+       FROM undone
+       WHERE user_interactions.id = undone.id`,
+    ).run(...params);
   }
 }
 
@@ -464,18 +488,21 @@ function reverseSupersededInteractionsBatch(
   }
 
   if (eventsToReverse.length > 0) {
-    const deltaEvents = eventsToReverse.map((event) => {
-      const metadata = parseInteractionMetadata(event.metadata);
-      return {
-        deltas: metadata.preference_deltas,
-        timestamp: Number(event.timestamp),
-      };
-    });
+    const parsedMetadataByEvent = eventsToReverse.map((event) =>
+      parseInteractionMetadata(event.metadata),
+    );
+    const deltaEvents = eventsToReverse.map((event, index) => ({
+      deltas: parsedMetadataByEvent[index].preference_deltas,
+      timestamp: Number(event.timestamp),
+    }));
     for (const key of reversePreferenceMemoryDeltasBatch(deltaEvents)) {
       reversedFeatures.add(key);
     }
     batchMarkInteractionsUndone(
-      eventsToReverse.map((event) => event.id),
+      eventsToReverse.map((event, index) => ({
+        id: event.id,
+        metadata: parsedMetadataByEvent[index],
+      })),
       undoOperationId,
       now,
     );
@@ -829,11 +856,14 @@ function existingMutation(
         409,
       );
     }
+    const serverStateAt = getServerStateWatermark();
     return {
       operationId: exactRows[0].operation_id,
       idempotencyKey,
       idempotent: true,
       serverRevision: getServerStateRevision(db),
+      previousServerStateAt: serverStateAt,
+      serverStateAt,
       changes: exactRows.map(mapHistoryRow),
     };
   }
@@ -847,11 +877,14 @@ function existingMutation(
   const aliasRows = rows.filter(
     (row) => row.idempotency_key === matchingAliasKey && row.action === action,
   );
+  const serverStateAt = getServerStateWatermark();
   return {
     operationId: aliasRows[0].operation_id,
     idempotencyKey,
     idempotent: true,
     serverRevision: getServerStateRevision(db),
+    previousServerStateAt: serverStateAt,
+    serverStateAt,
     changes: aliasRows.map(mapHistoryRow),
   };
 }
@@ -1120,35 +1153,47 @@ function latestServerStateMutationMap(
   return latestById;
 }
 
+const HISTORY_WATERMARK_EXPR =
+  'CASE WHEN (CASE WHEN undone_at IS NOT NULL THEN undone_at ELSE 0 END) > (CASE WHEN created_at IS NOT NULL THEN created_at ELSE 0 END) THEN (CASE WHEN undone_at IS NOT NULL THEN undone_at ELSE 0 END) ELSE (CASE WHEN created_at IS NOT NULL THEN created_at ELSE 0 END) END';
+
+const MANUAL_INTERACTION_WATERMARK_PREDICATE =
+  "CASE WHEN json_valid(metadata) = 1 AND (metadata ->> '$.auto') IS NOT NULL THEN (metadata ->> '$.auto') ELSE 0 END = 0";
+
+const ARTICLE_SAVED_WATERMARK_TS =
+  '(CASE WHEN saved_at IS NOT NULL THEN saved_at ELSE 0 END)';
+const ARTICLE_SAVED_FALLBACK_WATERMARK_TS =
+  '(CASE WHEN saved = 1 THEN CASE WHEN saved_at IS NOT NULL THEN saved_at WHEN created_at IS NOT NULL THEN created_at WHEN fetched_at IS NOT NULL THEN fetched_at ELSE 0 END ELSE 0 END)';
+const ARTICLE_REJECTED_WATERMARK_TS =
+  '(CASE WHEN rejected_at IS NOT NULL THEN rejected_at ELSE 0 END)';
+const ARTICLE_UNCLEARED_READ_WATERMARK_TS =
+  '(CASE WHEN cleared_at IS NULL AND read_at IS NOT NULL THEN read_at ELSE 0 END)';
+const ARTICLE_MAX_SAVED_WATERMARK_PAIR = `(CASE WHEN ${ARTICLE_SAVED_WATERMARK_TS} >= ${ARTICLE_SAVED_FALLBACK_WATERMARK_TS} THEN ${ARTICLE_SAVED_WATERMARK_TS} ELSE ${ARTICLE_SAVED_FALLBACK_WATERMARK_TS} END)`;
+const ARTICLE_MAX_READ_REJECT_WATERMARK_PAIR = `(CASE WHEN ${ARTICLE_REJECTED_WATERMARK_TS} >= ${ARTICLE_UNCLEARED_READ_WATERMARK_TS} THEN ${ARTICLE_REJECTED_WATERMARK_TS} ELSE ${ARTICLE_UNCLEARED_READ_WATERMARK_TS} END)`;
+const ARTICLE_STATE_WATERMARK_EXPR = `CASE WHEN ${ARTICLE_MAX_SAVED_WATERMARK_PAIR} >= ${ARTICLE_MAX_READ_REJECT_WATERMARK_PAIR} THEN ${ARTICLE_MAX_SAVED_WATERMARK_PAIR} ELSE ${ARTICLE_MAX_READ_REJECT_WATERMARK_PAIR} END`;
+const ARTICLE_STATE_WATERMARK_PREDICATE =
+  'saved = 1 OR saved_at IS NOT NULL OR rejected_at IS NOT NULL OR (cleared_at IS NULL AND read_at IS NOT NULL)';
+
+const SERVER_STATE_WATERMARK_SQL = `SELECT MAX(
+  COALESCE((
+    SELECT MAX(${HISTORY_WATERMARK_EXPR})
+    FROM article_state_history
+  ), 0),
+  COALESCE((
+    SELECT MAX(timestamp)
+    FROM user_interactions
+    WHERE ${MANUAL_INTERACTION_WATERMARK_PREDICATE}
+  ), 0),
+  COALESCE((
+    SELECT MAX(${ARTICLE_STATE_WATERMARK_EXPR})
+    FROM articles
+    WHERE ${ARTICLE_STATE_WATERMARK_PREDICATE}
+  ), 0)
+) AS watermark`;
+
 export function getServerStateWatermark(): number {
   const db = getDb();
-  const safeMeta = "CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END";
-  const row = db
-    .prepare(
-      `SELECT MAX(
-        COALESCE((
-          SELECT MAX(MAX(COALESCE(created_at, 0), COALESCE(undone_at, 0)))
-          FROM article_state_history
-        ), 0),
-        COALESCE((
-          SELECT MAX(COALESCE(timestamp, 0))
-          FROM user_interactions
-          WHERE COALESCE(json_extract(${safeMeta}, '$.auto'), 0) = 0
-        ), 0),
-        COALESCE((
-          SELECT MAX(
-            MAX(
-              COALESCE(saved_at, 0),
-              CASE WHEN saved = 1 THEN COALESCE(updated_at, created_at, fetched_at, 0) ELSE 0 END,
-              COALESCE(rejected_at, 0),
-              CASE WHEN cleared_at IS NULL THEN COALESCE(read_at, 0) ELSE 0 END
-            )
-          )
-          FROM articles
-        ), 0)
-      ) AS watermark`,
-    )
-    .get() as { watermark: number | null } | undefined;
+  const row = db.prepare(SERVER_STATE_WATERMARK_SQL).get() as
+    { watermark: number | null } | undefined;
   return Math.max(0, Math.floor(Number(row?.watermark || 0)));
 }
 
@@ -1411,6 +1456,8 @@ export function applyArticleState(
   const firstOpenArticleIds = new Set<string>();
   let shouldWakePoller = false;
   let serverRevision = 0;
+  let previousServerStateAt = 0;
+  let serverStateAt = 0;
   const changes = db
     .transaction(() => {
       const hideOnOpen =
@@ -1455,6 +1502,8 @@ export function applyArticleState(
           }
         }
       }
+
+      previousServerStateAt = getServerStateWatermark();
 
       const explicitlyHiddenIds =
         input.action === 'hide'
@@ -1520,11 +1569,15 @@ export function applyArticleState(
       const pendingUpdates: ArticleStateUpdateRow[] = [];
       const changedLookupIds: string[] = [];
       const openHideClearedIds: string[] = [];
+      const unsavedCleanupIds: string[] = [];
       for (const item of planned) {
         if (!item.changed) continue;
         changedLookupIds.push(item.articleId);
         if (item.clearingOpenHide) {
           openHideClearedIds.push(item.articleId);
+        }
+        if (item.before.saved && !item.next.saved) {
+          unsavedCleanupIds.push(item.articleId);
         }
         const shouldClearClearedAt =
           (item.before.hidden && !item.next.hidden) ||
@@ -1544,6 +1597,14 @@ export function applyArticleState(
 
       batchUpdateArticles(pendingUpdates, now);
       batchMarkOpenAutoHideUndone(openHideClearedIds, operationId, now);
+      if (unsavedCleanupIds.length > 0) {
+        const placeholders = unsavedCleanupIds.map(() => '?').join(', ');
+        db.prepare(
+          `DELETE FROM user_interactions
+           WHERE interaction_type = 'reading_checkpoint'
+             AND article_id IN (${placeholders})`,
+        ).run(...unsavedCleanupIds);
+      }
 
       // Compatibility triggers can fill missing timestamps on older rows.
       const afterStates =
@@ -1769,7 +1830,9 @@ export function applyArticleState(
         }
 
         if (repeatChangedIds.length > 0) {
-          updateHeuristicScores(repeatChangedIds);
+          withScoreMutationContext({ db, reason: 'hide_on_open' }, () => {
+            updateHeuristicScores(repeatChangedIds);
+          });
         }
       } else if (
         input.action === 'unread' ||
@@ -1799,15 +1862,24 @@ export function applyArticleState(
               }),
             })),
           );
-          const refresh = refreshRankingAfterReversal({
-            articleIds: changedArticleIds,
-            changedFeatureKeys: [...reversedFeatures],
-            visibleArticleIds: input.visibleArticleIds,
-            includeFeedSiblings: input.action !== 'unread',
-            preserveHiddenArticleIds,
-            allowAutoHideReconcileUnhide: reversedNegativeFeedback,
-            wakePoller: false,
-          });
+          const refresh = withScoreMutationContext(
+            {
+              db,
+              reason: input.action === 'unread' ? 'unread' : 'reversal',
+              triggerArticleId:
+                changedArticleIds.length === 1 ? changedArticleIds[0] : null,
+            },
+            () =>
+              refreshRankingAfterReversal({
+                articleIds: changedArticleIds,
+                changedFeatureKeys: [...reversedFeatures],
+                visibleArticleIds: input.visibleArticleIds,
+                includeFeedSiblings: input.action !== 'unread',
+                preserveHiddenArticleIds,
+                allowAutoHideReconcileUnhide: reversedNegativeFeedback,
+                wakePoller: false,
+              }),
+          );
           shouldWakePoller ||= refresh.enabledArticleIds.length > 0;
         }
       } else if (input.action === 'state_change') {
@@ -1869,15 +1941,36 @@ export function applyArticleState(
           for (const key of patchReversal.reversedFeatures) {
             reversedFeatures.add(key);
           }
-          const refresh = refreshRankingAfterReversal({
-            articleIds: changedArticleIds,
-            changedFeatureKeys: [...reversedFeatures],
-            visibleArticleIds: input.visibleArticleIds,
-            includeFeedSiblings: hasExplicitPatchChange,
-            preserveHiddenArticleIds,
-            allowAutoHideReconcileUnhide: reversedNegativeFeedback,
-            wakePoller: false,
-          });
+          const patchMarkedUnread = changedItems.some(
+            (change) => change.before.read && !change.after.read,
+          );
+          const patchMarkedRead =
+            !patchMarkedUnread &&
+            changedItems.some(
+              (change) => !change.before.read && change.after.read,
+            );
+          const refresh = withScoreMutationContext(
+            {
+              db,
+              reason: patchMarkedUnread
+                ? 'unread'
+                : patchMarkedRead
+                  ? 'read'
+                  : 'reversal',
+              triggerArticleId:
+                changedArticleIds.length === 1 ? changedArticleIds[0] : null,
+            },
+            () =>
+              refreshRankingAfterReversal({
+                articleIds: changedArticleIds,
+                changedFeatureKeys: [...reversedFeatures],
+                visibleArticleIds: input.visibleArticleIds,
+                includeFeedSiblings: hasExplicitPatchChange,
+                preserveHiddenArticleIds,
+                allowAutoHideReconcileUnhide: reversedNegativeFeedback,
+                wakePoller: false,
+              }),
+          );
           shouldWakePoller ||= refresh.enabledArticleIds.length > 0;
         }
       }
@@ -1904,6 +1997,7 @@ export function applyArticleState(
         changedForAi.length > 0 || firstOpenArticleIds.size > 0
           ? bumpServerStateRevision(db, now)
           : getServerStateRevision(db);
+      serverStateAt = getServerStateWatermark();
       return output;
     })
     .immediate();
@@ -1954,15 +2048,28 @@ export function applyArticleState(
           webhookArticleIds,
           db,
         );
+        const webhookEvents: WebhookEvent[] = [];
         for (const articleId of webhookArticleIds) {
           const webhookPayload = payloadsById.get(articleId);
           if (webhookPayload) {
-            void dispatchWebhookEvent({
+            webhookEvents.push({
               type: webhookEventType,
               timestamp: now,
               payload: webhookPayload,
               idempotencyKey: `${operationId}:${webhookEventType}:${articleId}`,
             });
+          }
+        }
+        if (webhookEvents.length > 0) {
+          if (
+            'dispatchWebhookEventsBatch' in webhooksMod &&
+            typeof webhooksMod.dispatchWebhookEventsBatch === 'function'
+          ) {
+            void webhooksMod.dispatchWebhookEventsBatch(webhookEvents);
+          } else {
+            for (const event of webhookEvents) {
+              void webhooksMod.dispatchWebhookEvent(event);
+            }
           }
         }
       }
@@ -1972,6 +2079,8 @@ export function applyArticleState(
       idempotencyKey,
       idempotent: false,
       serverRevision,
+      previousServerStateAt,
+      serverStateAt,
       changes,
       ...(webhookWarning ? { warning: webhookWarning } : {}),
     };
@@ -1981,6 +2090,8 @@ export function applyArticleState(
     idempotencyKey,
     idempotent: false,
     serverRevision,
+    previousServerStateAt,
+    serverStateAt,
     changes,
   };
 }
@@ -2021,14 +2132,20 @@ function markOperationInteractionsUndoneBatch(
 
   if (!matchedEvents.length) return [];
 
+  const parsedMetadataByEvent = matchedEvents.map((event) =>
+    parseInteractionMetadata(event.metadata),
+  );
   const reversedKeys = reversePreferenceMemoryDeltasBatch(
-    matchedEvents.map((event) => ({
-      deltas: parseInteractionMetadata(event.metadata).preference_deltas,
+    matchedEvents.map((event, index) => ({
+      deltas: parsedMetadataByEvent[index].preference_deltas,
       timestamp: Number(event.timestamp),
     })),
   );
   batchMarkInteractionsUndone(
-    matchedEvents.map((event) => event.id),
+    matchedEvents.map((event, index) => ({
+      id: event.id,
+      metadata: parsedMetadataByEvent[index],
+    })),
     undoOperationId,
     now,
   );
@@ -2164,6 +2281,7 @@ export function undoArticleState(input: {
   operationId?: string;
   idempotencyKey?: string;
   visibleArticleIds?: unknown;
+  stateHistoryAnchor?: string | null;
 }): UndoResult;
 export function undoArticleState(operationId: string): UndoResult;
 export function undoArticleState(
@@ -2172,6 +2290,7 @@ export function undoArticleState(
         operationId?: string;
         idempotencyKey?: string;
         visibleArticleIds?: unknown;
+        stateHistoryAnchor?: string | null;
       }
     | string,
 ): UndoResult {
@@ -2179,11 +2298,16 @@ export function undoArticleState(
     typeof input === 'string' ? input.trim() : input.operationId?.trim();
   const idempotencyKey =
     typeof input === 'string' ? undefined : input.idempotencyKey?.trim();
+  const clientAnchor =
+    typeof input === 'string' ? undefined : input.stateHistoryAnchor;
   if (!operationId && !idempotencyKey) {
     throw new ArticleStateError('operationId or idempotencyKey is required');
   }
 
   const db = getDb();
+  const preSnapshot = captureStateSnapshot(db);
+  const previousServerStateAt = getServerStateWatermark();
+  const stateAnchorPresent = verifyClientStateAnchor(clientAnchor, db);
   const where = operationId ? 'operation_id = ?' : 'idempotency_key = ?';
   const value = operationId || idempotencyKey;
   const rows = db
@@ -2203,7 +2327,14 @@ export function undoArticleState(
       operationId: rows[0].operation_id,
       idempotencyKey: rows[0].idempotency_key,
       alreadyUndone: true,
-      serverRevision: getServerStateRevision(db),
+      previousServerStateAt,
+      serverStateAt: previousServerStateAt,
+      previousServerRevision: preSnapshot.revision,
+      serverRevision: preSnapshot.revision,
+      stateLineageId: preSnapshot.stateLineageId,
+      previousStateHistoryAnchor: preSnapshot.historyAnchor,
+      stateHistoryAnchor: preSnapshot.historyAnchor,
+      ...(stateAnchorPresent !== undefined ? { stateAnchorPresent } : {}),
       restoredArticleIds: [],
       conflicts: [],
     };
@@ -2526,21 +2657,33 @@ export function undoArticleState(
         if (enqueueAiForEligibleArticles(changedRestored, { now }) > 0) {
           shouldWakePoller = true;
         }
-        const refresh = refreshRankingAfterReversal({
-          articleIds: changedRestored,
-          changedFeatureKeys: [...reversedFeatures],
-          visibleArticleIds:
-            typeof input === 'string' ? undefined : input.visibleArticleIds,
-          includeFeedSiblings: hasExplicitUndoChange,
-          preserveHiddenArticleIds,
-          allowAutoHideReconcileUnhide: canUnhideSiblings,
-          wakePoller: false,
-        });
+        const undoMarkedUnread = pendingArticleRestores.some(
+          (item) => !item.state.read,
+        );
+        const refresh = withScoreMutationContext(
+          {
+            db,
+            reason: undoMarkedUnread ? 'unread' : 'reversal',
+            triggerArticleId:
+              changedRestored.length === 1 ? changedRestored[0] : null,
+          },
+          () =>
+            refreshRankingAfterReversal({
+              articleIds: changedRestored,
+              changedFeatureKeys: [...reversedFeatures],
+              visibleArticleIds:
+                typeof input === 'string' ? undefined : input.visibleArticleIds,
+              includeFeedSiblings: hasExplicitUndoChange,
+              preserveHiddenArticleIds,
+              allowAutoHideReconcileUnhide: canUnhideSiblings,
+              wakePoller: false,
+            }),
+        );
         shouldWakePoller ||= refresh.enabledArticleIds.length > 0;
       }
       serverRevision =
         restored.length > 0
-          ? bumpServerStateRevision(db, now)
+          ? bumpServerStateRevision(db, now, rows[0].operation_id)
           : getServerStateRevision(db);
       return restored;
     })
@@ -2550,6 +2693,8 @@ export function undoArticleState(
     wakePoller();
   }
 
+  const postSnapshot = captureStateSnapshot(db, now);
+  const serverStateAt = getServerStateWatermark();
   const restoredSet = new Set(restoredArticleIds);
   const conflicts = rows
     .filter((row) => row.undone_at === null && !restoredSet.has(row.article_id))
@@ -2559,7 +2704,14 @@ export function undoArticleState(
     operationId: rows[0].operation_id,
     idempotencyKey: rows[0].idempotency_key,
     alreadyUndone: false,
+    previousServerStateAt,
+    serverStateAt,
+    previousServerRevision: preSnapshot.revision,
     serverRevision,
+    stateLineageId: postSnapshot.stateLineageId,
+    previousStateHistoryAnchor: preSnapshot.historyAnchor,
+    stateHistoryAnchor: postSnapshot.historyAnchor,
+    ...(stateAnchorPresent !== undefined ? { stateAnchorPresent } : {}),
     restoredArticleIds,
     conflicts: [...new Set(conflicts)],
   };

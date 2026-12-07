@@ -1,4 +1,5 @@
 import type { RequestHandler } from './$types';
+import { hasReadApiAuth } from '#lib/server/auth/tokens.ts';
 import {
   DigestQueryError,
   DigestSnapshotNotFoundError,
@@ -8,7 +9,7 @@ import {
 } from '#lib/server/digest.ts';
 
 export const GET: RequestHandler = async ({ locals, url, request }) => {
-  if (!locals.sessionId) {
+  if (!hasReadApiAuth(locals)) {
     return Response.json({ error: 'Unauthorized' }, { status: 401 });
   }
 
@@ -16,6 +17,7 @@ export const GET: RequestHandler = async ({ locals, url, request }) => {
     const query = parseDigestQuery(url);
     const digest = await getWeeklyDigestArticles({
       ...query,
+      forceRefresh: locals.sessionId ? query.forceRefresh : false,
       signal: request?.signal,
     });
     return Response.json(projectDigestResponse(digest));
@@ -41,4 +43,13 @@ export const GET: RequestHandler = async ({ locals, url, request }) => {
       { status: 500 },
     );
   }
+};
+
+export const HEAD: RequestHandler = async (event) => {
+  const response = await GET(event);
+  return new Response(null, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers,
+  });
 };

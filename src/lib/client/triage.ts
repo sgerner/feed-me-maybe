@@ -1,6 +1,17 @@
 import { invalidate } from '$app/navigation';
-import { redirectToLoginOnUnauthorized } from '#lib/client/auth.ts';
+import {
+  clearSessionExpired,
+  markSessionExpired,
+  redirectToLoginOnUnauthorized,
+} from '#lib/client/auth.ts';
 import { fetchWithCsrf } from '#lib/client/csrf.ts';
+import {
+  extractMutationWatermarkMetadata,
+  getStoredStateAnchorHeader,
+  hasMutationWatermarkPayload,
+  peekStoredStateAnchorHeader,
+  recordMutationWatermarkAndRefreshIfRolledBack,
+} from '#lib/client/watermark-sync.ts';
 import { addToast } from '#lib/stores/toast.svelte.ts';
 import * as offline from '#lib/offline/index.ts';
 import {
@@ -16,27 +27,6 @@ import {
   clearSettledOnlineSave,
   recordSettledOnlineSave,
 } from '#lib/offline/online-saves.ts';
-
-async function recordMutationWatermarkAndRefreshIfRolledBack(
-  scope: string,
-  previousServerStateAt?: number | null,
-  nextServerStateAt?: number | null,
-): Promise<void> {
-  const registry = offline as Record<string, unknown>;
-  const recordWatermark = registry['recordServerMutationWatermark'];
-  if (typeof recordWatermark !== 'function') {
-    return;
-  }
-  const rolledBack = await (
-    recordWatermark as typeof offline.recordServerMutationWatermark
-  )(scope, previousServerStateAt, nextServerStateAt).catch(() => false);
-  const refreshBodies = registry['refreshOfflineArticleBodies'];
-  if (rolledBack && typeof refreshBodies === 'function') {
-    void (refreshBodies as typeof offline.refreshOfflineArticleBodies)(
-      scope,
-    ).catch(() => false);
-  }
-}
 
 export type TriageAction =
   | 'read'
@@ -501,8 +491,20 @@ export function triageActionLabel(action: TriageAction): string {
   return ACTION_LABELS[action];
 }
 
+export const OFFLINE_SYNC_RECONCILED_EVENT =
+  'feed-me-maybe:offline-sync-reconciled';
+
 export function invalidateReaderCounts(): void {
   void invalidate('app:reader-counts');
+}
+
+export function dispatchOfflineSyncReconciled(scope: string): void {
+  if (typeof window === 'undefined') return;
+  window.dispatchEvent(
+    new CustomEvent<{ scope: string }>(OFFLINE_SYNC_RECONCILED_EVENT, {
+      detail: { scope },
+    }),
+  );
 }
 
 export async function executeArticleTriage(options: {
@@ -512,14 +514,22 @@ export async function executeArticleTriage(options: {
   visibleArticleIds?: string[];
   cacheSnapshot?: OfflineArticle;
   onUndo?: () => void | Promise<void>;
+  silent?: boolean;
 }): Promise<{
   mode: 'offline' | 'online';
   operationId?: string;
   changed?: boolean;
   after?: ArticleStatePayload;
 }> {
-  const { articleId, action, scope, visibleArticleIds, cacheSnapshot, onUndo } =
-    options;
+  const {
+    articleId,
+    action,
+    scope,
+    visibleArticleIds,
+    cacheSnapshot,
+    onUndo,
+    silent = false,
+  } = options;
   const offlineType = toOfflineMutationType(action);
   const sendVisibility =
     visibleArticleIds?.length &&
@@ -541,7 +551,9 @@ export async function executeArticleTriage(options: {
         : {}),
       ...(sendVisibility ? { visibleArticleIds } : {}),
     });
-    addToast('Action queued — will sync when you’re online', 'info');
+    if (!silent) {
+      addToast('Action queued — will sync when you’re online', 'info');
+    }
     return { mode: 'offline' };
   }
 
@@ -564,9 +576,13 @@ export async function executeArticleTriage(options: {
 
   let res: Response;
   try {
+    const anchorHeaders = peekStoredStateAnchorHeader(scope);
     res = await fetchWithCsrf('/api/article-state', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        ...anchorHeaders,
+      },
       body: JSON.stringify({
         articleId,
         action: toStateAction(action),
@@ -574,6 +590,29 @@ export async function executeArticleTriage(options: {
       }),
     });
   } catch (error) {
+    const isNetworkFailure =
+      error instanceof TypeError ||
+      (typeof DOMException !== 'undefined' &&
+        error instanceof DOMException &&
+        error.name === 'TimeoutError');
+    if (isNetworkFailure) {
+      if (finishOnlineSave) {
+        finishOnlineSave({ committed: false });
+      }
+      if (cacheSnapshot && snapshotPersistedViaCacheArticles) {
+        await cacheArticles(scope, [cacheSnapshot]).catch(() => undefined);
+      }
+      await enqueueOfflineMutation(scope, {
+        articleId,
+        type: offlineType,
+        ...(cacheSnapshot && !snapshotPersistedViaCacheArticles
+          ? { articleSnapshot: cacheSnapshot }
+          : {}),
+        ...(sendVisibility ? { visibleArticleIds } : {}),
+      });
+      addToast('Action queued — will sync when you’re online', 'info');
+      return { mode: 'offline' };
+    }
     if (finishOnlineSave) {
       finishOnlineSave({ committed: false });
       void applyMutationToCachedArticle(scope, articleId, 'unsave').catch(
@@ -584,6 +623,7 @@ export async function executeArticleTriage(options: {
   }
 
   if (res.status === 401) {
+    markSessionExpired();
     if (finishOnlineSave) {
       finishOnlineSave({ committed: false });
     }
@@ -620,14 +660,20 @@ export async function executeArticleTriage(options: {
         () => undefined,
       );
     }
-    const errPayload = (await res.json().catch(() => null)) as {
-      serverStateAt?: number;
-    } | null;
-    if (typeof errPayload?.serverStateAt === 'number') {
+    const errPayload = (await res.json().catch(() => null)) as Record<
+      string,
+      unknown
+    > | null;
+    if (hasMutationWatermarkPayload(errPayload)) {
       await recordMutationWatermarkAndRefreshIfRolledBack(
         scope,
-        undefined,
-        errPayload.serverStateAt,
+        typeof errPayload?.previousServerStateAt === 'number'
+          ? errPayload.previousServerStateAt
+          : undefined,
+        typeof errPayload?.serverStateAt === 'number'
+          ? errPayload.serverStateAt
+          : undefined,
+        extractMutationWatermarkMetadata(errPayload),
       );
     }
     if (res.status === 404 && action === 'unsave') {
@@ -651,9 +697,14 @@ export async function executeArticleTriage(options: {
 
   let result: {
     operationId: string;
+    previousServerRevision?: number;
     serverRevision?: number;
     previousServerStateAt?: number;
     serverStateAt?: number;
+    stateLineageId?: string | null;
+    previousStateHistoryAnchor?: string | null;
+    stateHistoryAnchor?: string | null;
+    stateAnchorPresent?: boolean;
     warning?: string;
     changes: Array<{
       changed: boolean;
@@ -662,18 +713,7 @@ export async function executeArticleTriage(options: {
     }>;
   };
   try {
-    result = (await res.json()) as {
-      operationId: string;
-      serverRevision?: number;
-      previousServerStateAt?: number;
-      serverStateAt?: number;
-      warning?: string;
-      changes: Array<{
-        changed: boolean;
-        createdAt?: number;
-        after?: ArticleStatePayload;
-      }>;
-    };
+    result = (await res.json()) as typeof result;
   } catch (error) {
     if (finishOnlineSave) {
       finishOnlineSave({ committed: false });
@@ -682,6 +722,7 @@ export async function executeArticleTriage(options: {
   }
 
   const changes = Array.isArray(result?.changes) ? result.changes : [];
+  clearSessionExpired();
   const change = changes[0];
   const after = change?.after;
   const changed = changes.some((item) => item.changed);
@@ -736,13 +777,15 @@ export async function executeArticleTriage(options: {
     }
   }
   if (
-    typeof result.previousServerStateAt === 'number' ||
-    typeof result.serverStateAt === 'number'
+    hasMutationWatermarkPayload(result as unknown as Record<string, unknown>)
   ) {
     await recordMutationWatermarkAndRefreshIfRolledBack(
       scope,
       result.previousServerStateAt,
       effectiveWatermark,
+      extractMutationWatermarkMetadata(
+        result as unknown as Record<string, unknown>,
+      ),
     );
   } else if (effectiveWatermark !== undefined) {
     const advanceWatermark = (offline as Record<string, unknown>)[
@@ -764,26 +807,70 @@ export async function executeArticleTriage(options: {
   invalidateReaderCounts();
 
   const label = triageActionLabel(action);
-  if (changed && onUndo) {
+  if (silent) {
+    // Caller owns user feedback.
+  } else if (changed && onUndo) {
     addToast(label, 'success', 3000, {
       label: 'Undo',
       run: async () => {
         try {
+          const anchorHeaders = await getStoredStateAnchorHeader(scope);
           const undoRes = await fetchWithCsrf('/api/article-state/undo', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: {
+              'Content-Type': 'application/json',
+              ...anchorHeaders,
+            },
             body: JSON.stringify({ operationId: result.operationId }),
           });
           if (undoRes.status === 401) {
             await redirectToLoginOnUnauthorized();
             return;
           }
-          if (!undoRes.ok) throw new Error('Undo failed');
+          if (!undoRes.ok) {
+            const errPayload = (await undoRes
+              .json()
+              .catch(() => null)) as Record<string, unknown> | null;
+            if (hasMutationWatermarkPayload(errPayload)) {
+              await recordMutationWatermarkAndRefreshIfRolledBack(
+                scope,
+                typeof errPayload?.previousServerStateAt === 'number'
+                  ? errPayload.previousServerStateAt
+                  : undefined,
+                typeof errPayload?.serverStateAt === 'number'
+                  ? errPayload.serverStateAt
+                  : undefined,
+                extractMutationWatermarkMetadata(errPayload),
+              );
+            }
+            throw new Error('Undo failed');
+          }
           const outcome = (await undoRes.json()) as {
             restoredArticleIds: string[];
             conflicts?: string[];
+            previousServerStateAt?: number;
+            serverStateAt?: number;
+            previousServerRevision?: number;
             serverRevision?: number;
+            stateLineageId?: string | null;
+            previousStateHistoryAnchor?: string | null;
+            stateHistoryAnchor?: string | null;
+            stateAnchorPresent?: boolean;
           };
+          if (
+            hasMutationWatermarkPayload(
+              outcome as unknown as Record<string, unknown>,
+            )
+          ) {
+            await recordMutationWatermarkAndRefreshIfRolledBack(
+              scope,
+              outcome.previousServerStateAt,
+              outcome.serverStateAt,
+              extractMutationWatermarkMetadata(
+                outcome as unknown as Record<string, unknown>,
+              ),
+            );
+          }
           if (
             outcome.conflicts?.length ||
             !outcome.restoredArticleIds.includes(articleId)

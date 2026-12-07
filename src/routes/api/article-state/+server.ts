@@ -1,10 +1,13 @@
 import type { RequestHandler } from './$types';
+import { getDb } from '#lib/server/db/index.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
 import {
   applyArticleState,
   ARTICLE_STATE_ACTIONS,
   ArticleStateError,
+  captureStateSnapshot,
   getServerStateWatermark,
+  verifyClientStateAnchor,
   type ArticleStateAction,
 } from '#lib/server/article-state.ts';
 
@@ -57,6 +60,11 @@ export const POST: RequestHandler = async ({ request, locals }) => {
   if (!body) {
     return Response.json({ error: 'Invalid request body' }, { status: 400 });
   }
+  const clientAnchor =
+    request?.headers?.get('x-offline-state-anchor') ??
+    (typeof body.stateHistoryAnchor === 'string'
+      ? body.stateHistoryAnchor
+      : undefined);
   try {
     const headerKey = request.headers.get('idempotency-key') || undefined;
     const key = body.idempotencyKey ?? headerKey;
@@ -74,7 +82,9 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       throw new ArticleStateError('hideOnOpen must be a boolean', 400);
     }
     const hideOnOpen = body.hideOnOpen;
-    const previousServerStateAt = getServerStateWatermark();
+    const db = getDb();
+    const stateAnchorPresent = verifyClientStateAnchor(clientAnchor, db);
+    const preSnapshot = captureStateSnapshot(db);
     const result = applyArticleState({
       articleIds: articleIds(body),
       action,
@@ -83,11 +93,15 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       queuedAt,
       ...(action === 'open' && hideOnOpen !== undefined ? { hideOnOpen } : {}),
     });
-    const serverStateAt = getServerStateWatermark();
+    const postSnapshot = captureStateSnapshot(db);
     return Response.json({
       ...result,
-      previousServerStateAt,
-      serverStateAt,
+      previousServerRevision: preSnapshot.revision,
+      serverRevision: postSnapshot.revision,
+      stateLineageId: postSnapshot.stateLineageId,
+      previousStateHistoryAnchor: preSnapshot.historyAnchor,
+      stateHistoryAnchor: postSnapshot.historyAnchor,
+      ...(stateAnchorPresent !== undefined ? { stateAnchorPresent } : {}),
     });
   } catch (error: unknown) {
     const message =
@@ -98,12 +112,27 @@ export const POST: RequestHandler = async ({ request, locals }) => {
         : message === 'Article not found'
           ? 404
           : 400;
-    const serverStateAt =
-      status === 404 || status === 409 ? getServerStateWatermark() : undefined;
+    const includeStateMeta = status === 404 || status === 409;
+    const db = includeStateMeta ? getDb() : null;
+    const errSnapshot = db ? captureStateSnapshot(db) : null;
+    const serverStateAt = includeStateMeta
+      ? getServerStateWatermark()
+      : undefined;
+    const stateAnchorPresent = db
+      ? verifyClientStateAnchor(clientAnchor, db)
+      : undefined;
     return Response.json(
       {
         error: message,
         ...(serverStateAt !== undefined ? { serverStateAt } : {}),
+        ...(errSnapshot
+          ? {
+              serverRevision: errSnapshot.revision,
+              stateLineageId: errSnapshot.stateLineageId,
+              stateHistoryAnchor: errSnapshot.historyAnchor,
+            }
+          : {}),
+        ...(stateAnchorPresent !== undefined ? { stateAnchorPresent } : {}),
       },
       { status },
     );

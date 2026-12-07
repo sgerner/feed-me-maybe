@@ -1,6 +1,8 @@
 import { normalizeCategoryKey } from '#lib/category.ts';
 import type {
   OfflineArticle,
+  OfflineArticleSort,
+  OfflineFeedFilter,
   OfflineGlobalSettings,
   OfflineHideReason,
   OfflineMutationType,
@@ -12,11 +14,15 @@ export type OfflineVisibilityFilter =
 export type OfflineVisibilityOptions = {
   filter?: OfflineVisibilityFilter;
   category?: string | null;
+  feedId?: string | null;
+  showHidden?: boolean;
 };
 
 export const DEFAULT_OFFLINE_GLOBAL_SETTINGS: OfflineGlobalSettings = {
   articleOpenMode: 'app',
   hideOnOpen: true,
+  defaultArticleSort: 'ranked',
+  defaultFeedFilter: 'all',
 };
 
 export function parseStoredHideOnOpen(
@@ -30,12 +36,32 @@ export function parseStoredHideOnOpen(
   return value === 'true' || value === '1';
 }
 
+export function parseStoredArticleSort(
+  value: string | number | boolean | null | undefined,
+): OfflineArticleSort {
+  if (value === 'newest' || value === 'oldest' || value === 'ranked') {
+    return value;
+  }
+  if (value === 'latest') return 'newest';
+  return DEFAULT_OFFLINE_GLOBAL_SETTINGS.defaultArticleSort;
+}
+
+export function parseStoredFeedFilter(
+  value: string | number | boolean | null | undefined,
+): OfflineFeedFilter {
+  return value === 'unread'
+    ? 'unread'
+    : DEFAULT_OFFLINE_GLOBAL_SETTINGS.defaultFeedFilter;
+}
+
 export function buildOfflineDataEnvelope(
   url: URL,
   options: {
     userId?: string;
     articleOpenMode?: string;
     hideOnOpen?: boolean;
+    defaultArticleSort?: OfflineArticleSort;
+    defaultFeedFilter?: OfflineFeedFilter;
   } = {},
 ): {
   type: 'data';
@@ -52,9 +78,19 @@ export function buildOfflineDataEnvelope(
     return null;
   }
   const category = url.searchParams.get('category')?.trim() || '';
+  const defaultArticleSort = parseStoredArticleSort(options.defaultArticleSort);
+  const defaultFeedFilter = parseStoredFeedFilter(options.defaultFeedFilter);
   const rawSort = url.searchParams.get('sort');
   const sort =
-    rawSort === 'newest' || rawSort === 'oldest' ? rawSort : 'ranked';
+    rawSort === 'ranked'
+      ? 'ranked'
+      : rawSort === 'newest' || rawSort === 'latest'
+        ? 'newest'
+        : rawSort === 'oldest'
+          ? 'oldest'
+          : routePath === '/' || routePath === '/inbox'
+            ? defaultArticleSort
+            : 'ranked';
   const invalidated = url.searchParams.get('x-sveltekit-invalidated') || '';
   const userId = options.userId || 'admin';
   const articleOpenMode =
@@ -74,14 +110,21 @@ export function buildOfflineDataEnvelope(
             sessionId: 2,
             userId: 3,
             globalSettings: 4,
-            offlineFallback: 7,
+            offlineFallback: 9,
           },
           [],
           'offline',
           userId,
-          { articleOpenMode: 5, hideOnOpen: 6 },
+          {
+            articleOpenMode: 5,
+            hideOnOpen: 6,
+            defaultArticleSort: 7,
+            defaultFeedFilter: 8,
+          },
           articleOpenMode,
           Boolean(hideOnOpen),
+          defaultArticleSort,
+          defaultFeedFilter,
           true,
         ],
         uses: { dependencies: ['app:reader-counts'] },
@@ -215,6 +258,7 @@ export function resolveOfflineHideReason(article: {
 
 export function matchesOfflineVisibility(
   article: {
+    feed_id?: string | null;
     hidden?: boolean | number | null;
     rejected?: boolean | number | null;
     thumbs_down?: boolean | number | null;
@@ -237,10 +281,24 @@ export function matchesOfflineVisibility(
     typeof filterOrOptions === 'string'
       ? ''
       : normalizeCategoryKey(filterOrOptions.category);
+  const targetFeedId =
+    typeof filterOrOptions === 'object' &&
+    typeof filterOrOptions.feedId === 'string'
+      ? filterOrOptions.feedId.trim()
+      : '';
+  const showHidden =
+    typeof filterOrOptions === 'object' && Boolean(filterOrOptions.showHidden);
   const isHidden = Boolean(article.hidden);
   const isRejected = Boolean(article.thumbs_down || article.rejected);
   const isRead = Boolean(article.read);
   if (article.cleared_at != null && !article.saved) return false;
+  if (
+    targetFeedId &&
+    article.feed_id !== undefined &&
+    article.feed_id !== targetFeedId
+  ) {
+    return false;
+  }
   if (
     categoryKey &&
     article.feed_category !== undefined &&
@@ -258,8 +316,14 @@ export function matchesOfflineVisibility(
   if (filter === 'history') {
     return isRead && !isRejected && (!isHidden || isPureHideOnOpen);
   }
-  if (article.feed_enabled === false || article.feed_enabled === 0) {
+  if (
+    !targetFeedId &&
+    (article.feed_enabled === false || article.feed_enabled === 0)
+  ) {
     return false;
+  }
+  if (showHidden) {
+    return true;
   }
   if (filter === 'searchable') {
     return !isRejected && (!isHidden || (isRead && isPureHideOnOpen));

@@ -33,6 +33,7 @@ import {
   applyFeedStateMutationToFeeds,
   completeFeedStateMutation,
   emitFeedStateMutation,
+  previewClearCategorySavedSearches,
   removeSidebarCategory,
   renameSidebarCategory,
   SHELL_FEED_STATE_CONTEXT_KEY,
@@ -244,6 +245,7 @@ type FeedsPageMocks = {
   applyFeedStateMutationToFeeds: typeof applyFeedStateMutationToFeeds;
   completeFeedStateMutation: typeof completeFeedStateMutation;
   emitFeedStateMutation: typeof emitFeedStateMutation;
+  previewClearCategorySavedSearches: typeof previewClearCategorySavedSearches;
 };
 
 declare global {
@@ -805,8 +807,17 @@ describe('feeds page batch delete alertdialog accessibility', () => {
     const categoryModuleUrl = pathToFileURL(
       path.join(repoRoot, 'src/lib/category.ts'),
     ).href;
+    const redirectBannerModuleUrl = pathToFileURL(
+      path.join(repoRoot, 'src/lib/redirect-banner.ts'),
+    ).href;
     const focusModuleUrl = pathToFileURL(
       path.join(repoRoot, 'src/lib/utils/focus.ts'),
+    ).href;
+    const sessionAuthModuleUrl = pathToFileURL(
+      path.join(repoRoot, 'src/lib/client/session-auth.ts'),
+    ).href;
+    const redirectModuleUrl = pathToFileURL(
+      path.join(repoRoot, 'src/lib/redirect.ts'),
     ).href;
 
     svelteClient = (await import(svelteClientUrl)) as typeof import('svelte');
@@ -839,6 +850,7 @@ describe('feeds page batch delete alertdialog accessibility', () => {
         'export const applyFeedStateMutationToFeeds = (...args) => globalThis.__feedsPageTestMocks.applyFeedStateMutationToFeeds(...args);',
         'export const completeFeedStateMutation = (...args) => globalThis.__feedsPageTestMocks.completeFeedStateMutation(...args);',
         'export const emitFeedStateMutation = (...args) => globalThis.__feedsPageTestMocks.emitFeedStateMutation(...args);',
+        'export const previewClearCategorySavedSearches = (...args) => globalThis.__feedsPageTestMocks.previewClearCategorySavedSearches(...args);',
       ].join('\n'),
       'utf8',
     );
@@ -897,8 +909,20 @@ describe('feeds page batch delete alertdialog accessibility', () => {
           `from ${JSON.stringify(categoryModuleUrl)}`,
         )
         .replace(
+          /from\s+['"]#lib\/redirect-banner\.ts['"]/g,
+          `from ${JSON.stringify(redirectBannerModuleUrl)}`,
+        )
+        .replace(
           /from\s+['"]#lib\/client\/csrf\.ts['"]/g,
           `from ${JSON.stringify(stubsUrl)}`,
+        )
+        .replace(
+          /from\s+['"]#lib\/client\/session-auth\.ts['"]/g,
+          `from ${JSON.stringify(sessionAuthModuleUrl)}`,
+        )
+        .replace(
+          /from\s+['"]#lib\/redirect\.ts['"]/g,
+          `from ${JSON.stringify(redirectModuleUrl)}`,
         )
         .replace(
           /from\s+['"]#lib\/client\/article-card\.ts['"]/g,
@@ -950,12 +974,22 @@ describe('feeds page batch delete alertdialog accessibility', () => {
       'src/lib/components/FeedIcon.svelte',
       'FeedIcon.mjs',
     );
+    const opmlImportSummaryUrl = await compileSvelteToMjs(
+      'src/lib/components/OpmlImportSummary.svelte',
+      'OpmlImportSummary.mjs',
+    );
+    const streamHeaderUrl = await compileSvelteToMjs(
+      'src/lib/components/StreamHeader.svelte',
+      'StreamHeader.mjs',
+    );
     const feedsPageUrl = await compileSvelteToMjs(
       'src/routes/feeds/+page.svelte',
       'FeedsPage.mjs',
       {
         '#lib/components/FeedConfirmDialog.svelte': feedConfirmDialogUrl,
         '#lib/components/FeedIcon.svelte': feedIconUrl,
+        '#lib/components/OpmlImportSummary.svelte': opmlImportSummaryUrl,
+        '#lib/components/StreamHeader.svelte': streamHeaderUrl,
       },
     );
 
@@ -1007,6 +1041,7 @@ describe('feeds page batch delete alertdialog accessibility', () => {
       applyFeedStateMutationToFeeds,
       completeFeedStateMutation,
       emitFeedStateMutation,
+      previewClearCategorySavedSearches,
     };
     globalThis.__feedsPageTestMocks = mocks;
   });
@@ -2725,5 +2760,389 @@ describe('feeds page batch delete alertdialog accessibility', () => {
     expect(target.textContent).toContain('Password unreadable');
     expect(target.textContent).toContain('Cookie unreadable');
     expect(target.textContent).not.toContain('Saved ••••••••');
+  });
+
+  it('previews affected saved searches in a confirmation dialog before ungrouping, restores focus on Escape/Cancel, and executes clear_category on Confirm', async () => {
+    mocks.fetchWithCsrf = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        success: true,
+        action: 'clear_category',
+        updated: 2,
+        category: '',
+        feedIds: ['feed-1', 'feed-2'],
+      }),
+    });
+
+    const target = document.getElementById('app') as HTMLElement;
+    mountedInstance = svelteClient.mount(FeedsPageComponent, {
+      target,
+      props: {
+        data: {
+          feeds: sampleFeeds(),
+          savedSearches: [
+            {
+              id: 's-multi',
+              name: 'Tech Rust',
+              query: 'rust category:Tech',
+              sort: 'relevance' as const,
+              pinned: true,
+            },
+            {
+              id: 's-pure',
+              name: 'Pure Tech',
+              query: 'category:Tech',
+              sort: 'recent' as const,
+              pinned: true,
+            },
+          ],
+        },
+      },
+      context: new Map([['openAddFeed', mocks.openAddFeed]]),
+    });
+    svelteClient.flushSync();
+    await flushUi();
+
+    const ungroupBtn = target.querySelector(
+      '[aria-label="Ungroup Tech"]',
+    ) as HTMLButtonElement;
+    expect(ungroupBtn).not.toBeNull();
+    ungroupBtn.focus();
+    ungroupBtn.click();
+    await flushUi();
+
+    // Batch API should not have been called yet
+    expect(mocks.fetchWithCsrf).not.toHaveBeenCalled();
+
+    const dialog = target.querySelector('[role="alertdialog"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog?.textContent).toContain('Confirm ungrouping Tech');
+    expect(dialog?.textContent).toContain('"Tech Rust" → rust');
+    expect(dialog?.textContent).toContain('"Pure Tech"');
+
+    // Escape closes dialog and restores focus to Ungroup Tech button
+    dispatchEscape();
+    await flushUi();
+    expect(target.querySelector('[role="alertdialog"]')).toBeNull();
+    expect(document.activeElement).toBe(ungroupBtn);
+
+    // Reopen and confirm ungroup
+    ungroupBtn.click();
+    await flushUi();
+    const confirmBtn = findButtonByText(target, 'Confirm ungroup');
+    confirmBtn.click();
+    await flushUi();
+
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledWith(
+      '/api/feeds/batch',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({
+          action: 'clear_category',
+          category: 'Tech',
+        }),
+      }),
+    );
+    expect(target.querySelector('[role="alertdialog"]')).toBeNull();
+    expect(document.activeElement?.id).toBe('feeds-heading');
+  });
+
+  it('keeps category Rename and Ungroup controls accessible across Errors, Oldest post, and Last sync sorts', async () => {
+    mocks.fetchWithCsrf = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        success: true,
+        action: 'rename_category',
+        updated: 2,
+        category: 'Systems',
+        feedIds: ['feed-1', 'feed-2'],
+      }),
+    });
+
+    const target = mountFeedsPage(sampleFeeds());
+
+    for (const sortLabel of ['Errors', 'Oldest post', 'Last sync']) {
+      findButtonByText(target, sortLabel).click();
+      await flushUi();
+
+      expect(
+        target.querySelector('section[aria-label="Categories"]'),
+      ).not.toBeNull();
+      expect(target.querySelector('[aria-label="Rename Tech"]')).not.toBeNull();
+      expect(
+        target.querySelector('[aria-label="Ungroup Tech"]'),
+      ).not.toBeNull();
+    }
+
+    // Rename Tech -> Systems directly while in Last sync sort
+    const renameBtn = target.querySelector(
+      '[aria-label="Rename Tech"]',
+    ) as HTMLButtonElement;
+    renameBtn.click();
+    await flushUi();
+
+    const renameInput = target.querySelector(
+      'input[aria-label="Category name for Tech"]',
+    ) as HTMLInputElement;
+    expect(renameInput).not.toBeNull();
+    renameInput.value = 'Systems';
+    renameInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+
+    findButtonByText(target, 'Save').click();
+    await flushUi();
+
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledWith(
+      '/api/feeds/batch',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({
+          action: 'rename_category',
+          category: 'Tech',
+          nextCategory: 'Systems',
+        }),
+      }),
+    );
+    expect(
+      target.querySelector('[aria-label="Rename Systems"]'),
+    ).not.toBeNull();
+  });
+
+  it('prevents Retry, Enable, and Pause bulk button conflicts across active, paused, error_limit, and config-suspended selections and renders OPML warnings', async () => {
+    const target = mountFeedsPage([
+      {
+        id: 'feed-active',
+        url: 'https://active.example/rss',
+        title: 'Active Dispatch',
+        category: 'Ops',
+        enabled: 1,
+        error_count: 0,
+        unread_count: 1,
+        visible_count: 1,
+      },
+      {
+        id: 'feed-paused',
+        url: 'https://paused.example/rss',
+        title: 'Paused Dispatch',
+        category: 'Ops',
+        enabled: 0,
+        error_count: 0,
+        unread_count: 0,
+        visible_count: 0,
+      },
+      {
+        id: 'feed-err-limit',
+        url: 'https://err.example/rss',
+        title: 'Retryable Suspended Dispatch',
+        category: 'Ops',
+        enabled: 1,
+        error_count: 5,
+        poll_suspended_reason: 'error_limit',
+        last_error: 'HTTP 503',
+        unread_count: 0,
+        visible_count: 1,
+      },
+      {
+        id: 'feed-gone-410',
+        url: 'https://gone.example/rss',
+        title: 'Retired Dispatch',
+        category: 'Ops',
+        enabled: 1,
+        error_count: 1,
+        poll_suspended_reason: 'gone_410',
+        last_error: 'HTTP 410 Gone',
+        unread_count: 0,
+        visible_count: 1,
+      },
+    ]);
+
+    const checkboxFor = (label: string) =>
+      target.querySelector(
+        `input[type="checkbox"][aria-label="Select ${label}"]`,
+      ) as HTMLInputElement;
+
+    // 1. Retryable-suspended (error_limit): Retry + Pause enabled, Enable disabled (never conflicting)
+    toggleCheckbox(checkboxFor('Retryable Suspended Dispatch'), true);
+    await flushUi();
+    const bulkRegion = () =>
+      target.querySelector(
+        '[role="region"][aria-label="Bulk feed actions"]',
+      ) as HTMLElement;
+    expect(findButtonByText(bulkRegion(), 'Retry').disabled).toBe(false);
+    expect(findButtonByText(bulkRegion(), 'Enable').disabled).toBe(true);
+    expect(findButtonByText(bulkRegion(), 'Pause').disabled).toBe(false);
+
+    // 2. Config-suspended (gone_410): Retry disabled, Enable disabled, Pause enabled, settings recovery link shown
+    toggleCheckbox(checkboxFor('Retryable Suspended Dispatch'), false);
+    toggleCheckbox(checkboxFor('Retired Dispatch'), true);
+    await flushUi();
+    expect(findButtonByText(bulkRegion(), 'Retry').disabled).toBe(true);
+    expect(findButtonByText(bulkRegion(), 'Enable').disabled).toBe(true);
+    expect(findButtonByText(bulkRegion(), 'Pause').disabled).toBe(false);
+    expect(
+      bulkRegion().querySelector('a[href="/feeds/feed-gone-410?settings=1"]'),
+    ).not.toBeNull();
+
+    // 3. Paused: Enable enabled, Retry + Pause disabled
+    toggleCheckbox(checkboxFor('Retired Dispatch'), false);
+    toggleCheckbox(checkboxFor('Paused Dispatch'), true);
+    await flushUi();
+    expect(findButtonByText(bulkRegion(), 'Retry').disabled).toBe(true);
+    expect(findButtonByText(bulkRegion(), 'Enable').disabled).toBe(false);
+    expect(findButtonByText(bulkRegion(), 'Pause').disabled).toBe(true);
+
+    // 4. OPML import renders stripped-selector warnings via shared OpmlImportSummary
+    findButtonByText(target, 'Import OPML').click();
+    await flushUi();
+    const callOptions = mocks.importOpmlWithToasts.mock.calls.at(-1)?.[0] as {
+      onResult?: (result: {
+        imported: number;
+        added: number;
+        updated: number;
+        unchanged: number;
+        errors: string[];
+        warnings?: string[];
+      }) => void;
+    };
+    callOptions.onResult?.({
+      imported: 1,
+      added: 1,
+      updated: 0,
+      unchanged: 0,
+      errors: [],
+      warnings: [
+        'Stripped invalid cssSelector on Active Dispatch: unsupported combinator',
+      ],
+    });
+    await flushUi();
+    expect(target.textContent).toContain(
+      'Stripped invalid cssSelector on Active Dispatch: unsupported combinator',
+    );
+  });
+
+  it('renders paused and suspended feeds offline from SHELL_FEED_STATE_CONTEXT_KEY with accurate statusCounts, lifecycle badges, and mobile Jump button', async () => {
+    vi.stubGlobal('navigator', { userAgent: 'node', onLine: false });
+    const openQuickJump = vi.fn();
+    const target = document.getElementById('app') as HTMLElement;
+    mountedInstance = svelteClient.mount(FeedsPageComponent, {
+      target,
+      props: { data: { feeds: [], userId: 'offline-admin' } },
+      context: new Map<unknown, unknown>([
+        ['openAddFeed', mocks.openAddFeed],
+        ['openQuickJump', openQuickJump],
+        [
+          SHELL_FEED_STATE_CONTEXT_KEY,
+          {
+            getFeeds: () => [
+              {
+                id: 'f-migrated',
+                url: 'https://new.example/rss.xml',
+                title: 'Migrated Feed',
+                category: 'Tech',
+                enabled: 1,
+                redirected_from_url: 'https://old.example/rss.xml',
+                error_count: 0,
+                last_fetch_status: 'success',
+                unread_count: 3,
+                saved_count: 0,
+                visible_count: 5,
+              },
+              {
+                id: 'f-reauth',
+                url: 'https://private.example/rss.xml',
+                title: 'Suspended Auth Feed',
+                category: 'Tech',
+                enabled: 1,
+                poll_suspended_reason: 'auth_redirect',
+                error_count: 1,
+                last_error: 'Cross-origin redirect requires authorization',
+                unread_count: 1,
+                saved_count: 0,
+                visible_count: 2,
+              },
+              {
+                id: 'f-errored',
+                url: 'https://flaky.example/rss.xml',
+                title: 'Flaky Active Feed',
+                category: 'News',
+                enabled: 1,
+                error_count: 3,
+                last_fetch_status: 'error',
+                last_error: 'HTTP 502 Bad Gateway',
+                unread_count: 0,
+                saved_count: 0,
+                visible_count: 1,
+              },
+              {
+                id: 'f-retired',
+                url: 'https://gone.example/rss.xml',
+                title: 'Retired Feed',
+                category: 'Archive',
+                enabled: 1,
+                poll_suspended_reason: 'gone_410',
+                last_http_status: 410,
+                error_count: 0,
+                unread_count: 0,
+                saved_count: 2,
+                visible_count: 2,
+              },
+              {
+                id: 'f-autopaused',
+                url: 'https://dead.example/rss.xml',
+                title: 'Auto Paused Feed',
+                category: 'Archive',
+                enabled: 1,
+                poll_suspended_reason: 'error_threshold',
+                error_count: 12,
+                last_error: 'Repeated upstream timeouts',
+                unread_count: 0,
+                saved_count: 0,
+                visible_count: 1,
+              },
+              {
+                id: 'f-manual-paused',
+                url: 'https://paused.example/rss.xml',
+                title: 'Manually Paused Feed',
+                category: 'Archive',
+                enabled: 0,
+                error_count: 0,
+                unread_count: 0,
+                saved_count: 1,
+                visible_count: 1,
+              },
+            ],
+            getFeedCategories: () => ['Tech', 'News', 'Archive'],
+            getSavedSearches: () => [],
+            getUserId: () => 'offline-admin',
+            getTotalFeeds: () => 6,
+            getPausedFeeds: () => 1,
+          },
+        ],
+      ]),
+    });
+    svelteClient.flushSync();
+    await flushUi();
+
+    // Verify statusCounts: All (6), Active (2), Suspended (3), Paused (1), Errored (1)
+    expect(findButtonByText(target, 'All (6)')).toBeDefined();
+    expect(findButtonByText(target, 'Active (2)')).toBeDefined();
+    expect(findButtonByText(target, 'Suspended (3)')).toBeDefined();
+    expect(findButtonByText(target, 'Paused (1)')).toBeDefined();
+    expect(findButtonByText(target, 'Errored (1)')).toBeDefined();
+
+    // Verify lifecycle, suspension, paused, and redirect badges
+    expect(target.textContent).toContain('Migrated from old.example');
+    expect(target.textContent).toContain('Reauth needed');
+    expect(target.textContent).toContain('Retired (410)');
+    expect(target.textContent).toContain('Auto-paused');
+    expect(target.textContent).toContain('Manually Paused Feed');
+
+    // Verify mobile Jump button in StreamHeader invokes openQuickJump
+    const jumpBtn = target.querySelector<HTMLButtonElement>(
+      '[data-quick-jump-trigger]',
+    );
+    expect(jumpBtn).not.toBeNull();
+    jumpBtn!.click();
+    expect(openQuickJump).toHaveBeenCalledTimes(1);
   });
 });

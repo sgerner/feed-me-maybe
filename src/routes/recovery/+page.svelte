@@ -5,8 +5,21 @@
   import { page as pageStore } from '$app/state';
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import PaginationControl from '#lib/components/PaginationControl.svelte';
-  import { redirectToLoginOnUnauthorized } from '#lib/client/auth.ts';
+  import {
+    buildSignInHref,
+    clearSessionExpired,
+    isSessionExpired,
+    markSessionExpired,
+    redirectToLoginOnUnauthorized,
+    subscribeSessionAuth,
+  } from '#lib/client/auth.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
+  import {
+    extractMutationWatermarkMetadata,
+    getStoredStateAnchorHeader,
+    hasMutationWatermarkPayload,
+    recordMutationWatermarkAndRefreshIfRolledBack,
+  } from '#lib/client/watermark-sync.ts';
   import LoadingState from '#lib/components/LoadingState.svelte';
   import {
     buildRecoveryUrlSearch,
@@ -41,6 +54,7 @@
     cacheArticles,
     enqueueOfflineMutations,
     getCachedArticles,
+    reconcileArticlesWithOfflineState,
     type OfflineArticle,
   } from '#lib/offline/index.ts';
   import type { SearchFeedMetadata } from '#lib/search-query.ts';
@@ -95,6 +109,14 @@
   let nextCursor = $state<string | null>(null);
   let boundedNextCursor = $state<string | null>(null);
   let offlineFallback = $state(false);
+  let recoveryUnauthorized = $state(false);
+  const recoverySignInHref = $derived(
+    buildSignInHref(
+      pageStore.url.pathname,
+      pageStore.url.search,
+      pageStore.url.hash,
+    ),
+  );
 
   let lastAppliedUrlSearch: string | null = null;
   let requestSequence = 0;
@@ -542,7 +564,14 @@
     }
 
     try {
-      if (navigator.onLine === false && !append) {
+      if (
+        (navigator.onLine === false ||
+          Boolean(
+            (pageStore.data as { offlineFallback?: boolean } | null | undefined)
+              ?.offlineFallback,
+          )) &&
+        !append
+      ) {
         if (await loadCachedRecoveryFallback()) return;
       }
       const params = new SvelteURLSearchParams({
@@ -566,6 +595,17 @@
           AbortSignal.timeout(12_000),
         ]),
       });
+      if (response.status === 401) {
+        markSessionExpired();
+        recoveryUnauthorized = true;
+        const authError = new Error(
+          append
+            ? 'Session expired — sign in to load more recovery articles.'
+            : 'Session expired — sign in to view recovery articles.',
+        );
+        (authError as Error & { isHttpError?: boolean }).isHttpError = true;
+        throw authError;
+      }
       if (!response.ok) {
         const message = await responseErrorMessage(
           response,
@@ -577,6 +617,8 @@
         (httpError as Error & { isHttpError?: boolean }).isHttpError = true;
         throw httpError;
       }
+      clearSessionExpired();
+      recoveryUnauthorized = false;
 
       const payload = (await response.json()) as {
         articles?: RecoveryArticle[];
@@ -691,7 +733,9 @@
     }
   }
 
-  function resetPaginationAndSelection() {
+  function resetPaginationAndSelection(
+    options: { clearSnapshot?: boolean; previousOrigin?: string } = {},
+  ) {
     nextCursor = null;
     boundedNextCursor = null;
     loadMoreError = '';
@@ -700,8 +744,13 @@
     if (scrollContainerEl) {
       scrollContainerEl.scrollTop = 0;
     }
-    clearRecoverySnapshot(canonicalRecoveryOrigin);
-    clearRecoverySnapshot(recoverySource);
+    if (options.clearSnapshot) {
+      if (options.previousOrigin) {
+        clearRecoverySnapshot(options.previousOrigin);
+      }
+      clearRecoverySnapshot(canonicalRecoveryOrigin);
+      clearRecoverySnapshot(recoverySource);
+    }
   }
 
   function handleReasonChange(
@@ -724,10 +773,11 @@
       clearTimeout(searchDebounceTimer);
       searchDebounceTimer = null;
     }
+    const previousOrigin = canonicalRecoveryOrigin;
     appliedQuery = searchInput.trim();
     selectedKind = null;
     selectedReason = nextReason;
-    resetPaginationAndSelection();
+    resetPaginationAndSelection({ clearSnapshot: true, previousOrigin });
     void syncUrlFilters();
     const reloadPromise = loadRecovery();
     if (focusGuard) {
@@ -754,9 +804,10 @@
       clearTimeout(searchDebounceTimer);
       searchDebounceTimer = null;
     }
+    const previousOrigin = canonicalRecoveryOrigin;
     appliedQuery = searchInput.trim();
     selectedFeedId = nextFeedId;
-    resetPaginationAndSelection();
+    resetPaginationAndSelection({ clearSnapshot: true, previousOrigin });
     void syncUrlFilters();
     void loadRecovery();
   }
@@ -768,8 +819,9 @@
     }
     const trimmed = nextRawQuery.trim();
     if (trimmed === appliedQuery && !errorMessage && !loadMoreError) return;
+    const previousOrigin = canonicalRecoveryOrigin;
     appliedQuery = trimmed;
-    resetPaginationAndSelection();
+    resetPaginationAndSelection({ clearSnapshot: true, previousOrigin });
     void syncUrlFilters();
     void loadRecovery();
   }
@@ -801,12 +853,13 @@
       clearTimeout(searchDebounceTimer);
       searchDebounceTimer = null;
     }
+    const previousOrigin = canonicalRecoveryOrigin;
     selectedKind = null;
     selectedReason = 'actionable';
     selectedFeedId = '';
     searchInput = '';
     appliedQuery = '';
-    resetPaginationAndSelection();
+    resetPaginationAndSelection({ clearSnapshot: true, previousOrigin });
     void syncUrlFilters();
     const reloadPromise = loadRecovery();
     if (focusGuard) {
@@ -941,22 +994,33 @@
   async function removeArticlesAndRefocus(
     removedArticles: RecoveryArticle[],
     focusGuard: FocusGuard,
+    options?: { skipAutoAppend?: boolean },
   ) {
     if (removedArticles.length === 0) return;
     const removedSet = new SvelteSet(removedArticles.map((item) => item.id));
     const firstIndex = articles.findIndex((item) => removedSet.has(item.id));
+    const actuallyPresent = articles.filter((item) => removedSet.has(item.id));
 
     for (const id of removedSet) {
       selectedIds.delete(id);
     }
     articles = articles.filter((item) => !removedSet.has(item.id));
-    adjustLocalCounts(removedArticles, -1);
+    if (actuallyPresent.length > 0) {
+      adjustLocalCounts(actuallyPresent, -1);
+    }
     if (articles.length <= MAX_SNAPSHOT_ITEMS) {
       boundedNextCursor = nextCursor;
     }
     writeRecoverySnapshot();
 
-    if (articles.length === 0 && nextCursor && !offlineFallback) {
+    if (
+      articles.length === 0 &&
+      nextCursor &&
+      !offlineFallback &&
+      !options?.skipAutoAppend &&
+      !recoveryUnauthorized &&
+      !isSessionExpired()
+    ) {
       if (navigator.onLine === false) {
         loadMoreError = 'You appear to be offline. Load more when reconnected.';
       } else {
@@ -989,9 +1053,14 @@
     },
   ) {
     try {
+      const scope = offlineScope();
+      const anchorHeaders = await getStoredStateAnchorHeader(scope);
       const undoRes = await fetchWithCsrf('/api/article-state/undo', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...anchorHeaders,
+        },
         body: JSON.stringify({ operationId }),
       });
       if (undoRes.status === 401) {
@@ -999,12 +1068,50 @@
         return;
       }
       if (!undoRes.ok) {
+        const errPayload = (await undoRes
+          .clone()
+          .json()
+          .catch(() => null)) as Record<string, unknown> | null;
+        if (hasMutationWatermarkPayload(errPayload)) {
+          await recordMutationWatermarkAndRefreshIfRolledBack(
+            scope,
+            typeof errPayload?.previousServerStateAt === 'number'
+              ? errPayload.previousServerStateAt
+              : undefined,
+            typeof errPayload?.serverStateAt === 'number'
+              ? errPayload.serverStateAt
+              : undefined,
+            extractMutationWatermarkMetadata(errPayload),
+          );
+        }
         throw new Error('Could not undo this restore.');
       }
       const outcome = (await undoRes.json()) as {
         restoredArticleIds?: string[];
         conflicts?: string[];
+        previousServerStateAt?: number;
+        serverStateAt?: number;
+        previousServerRevision?: number;
+        serverRevision?: number;
+        stateLineageId?: string | null;
+        previousStateHistoryAnchor?: string | null;
+        stateHistoryAnchor?: string | null;
+        stateAnchorPresent?: boolean;
       };
+      if (
+        hasMutationWatermarkPayload(
+          outcome as unknown as Record<string, unknown>,
+        )
+      ) {
+        await recordMutationWatermarkAndRefreshIfRolledBack(
+          scope,
+          outcome.previousServerStateAt,
+          outcome.serverStateAt,
+          extractMutationWatermarkMetadata(
+            outcome as unknown as Record<string, unknown>,
+          ),
+        );
+      }
       const revertedIds = new SvelteSet(outcome.restoredArticleIds || []);
       if (revertedIds.size === 0) {
         addToast(
@@ -1146,19 +1253,78 @@
         return;
       }
 
+      const scope = offlineScope();
+      const anchorHeaders = await getStoredStateAnchorHeader(scope);
       const response = await fetchWithCsrf('/api/article-state', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...anchorHeaders,
+        },
         body: JSON.stringify({
           articleIds: targetIds,
           action: 'restore',
         }),
       });
       if (response.status === 401) {
+        markSessionExpired();
+        recoveryUnauthorized = true;
+        const scope = offlineScope();
+        const knownFeeds = [...feeds, ...layoutFeedMetadata()];
+        await enqueueOfflineMutations(
+          scope,
+          pendingArticles.map((item) => ({
+            articleId: item.id,
+            type: 'restore' as const,
+            blockedStatus: 401,
+            articleSnapshot: {
+              ...toOfflineCacheArticle(item, knownFeeds),
+              hidden: false,
+              hide_on_open: false,
+              hide_reason: null,
+              thumbs_down: false,
+              rejected: false,
+            },
+          })),
+        );
+        if (
+          typeof window !== 'undefined' &&
+          typeof window.dispatchEvent === 'function'
+        ) {
+          window.dispatchEvent(
+            new CustomEvent('feed-me-maybe:outbox-changed', {
+              detail: { scope },
+            }),
+          );
+        }
+        clearPending();
+        await removeArticlesAndRefocus(pendingArticles, focusGuard, {
+          skipAutoAppend: true,
+        });
+        statusAnnouncement =
+          targetIds.length === 1
+            ? 'Session expired — queued 1 article restore for sign-in.'
+            : `Session expired — queued ${targetIds.length} article restores for sign-in.`;
         await redirectToLoginOnUnauthorized();
         return;
       }
       if (!response.ok) {
+        const errPayload = (await response
+          .clone()
+          .json()
+          .catch(() => null)) as Record<string, unknown> | null;
+        if (hasMutationWatermarkPayload(errPayload)) {
+          await recordMutationWatermarkAndRefreshIfRolledBack(
+            scope,
+            typeof errPayload?.previousServerStateAt === 'number'
+              ? errPayload.previousServerStateAt
+              : undefined,
+            typeof errPayload?.serverStateAt === 'number'
+              ? errPayload.serverStateAt
+              : undefined,
+            extractMutationWatermarkMetadata(errPayload),
+          );
+        }
         const message = await responseErrorMessage(
           response,
           targetIds.length === 1
@@ -1169,13 +1335,22 @@
         (httpError as Error & { isHttpError?: boolean }).isHttpError = true;
         throw httpError;
       }
+      clearSessionExpired();
+      recoveryUnauthorized = false;
 
       const result = (await response.json()) as {
         operationId?: string;
         changes?: Array<{ articleId: string; changed: boolean }>;
+        previousServerStateAt?: number;
+        serverStateAt?: number;
+        previousServerRevision?: number;
+        serverRevision?: number;
+        stateLineageId?: string | null;
+        previousStateHistoryAnchor?: string | null;
+        stateHistoryAnchor?: string | null;
+        stateAnchorPresent?: boolean;
       };
 
-      const scope = offlineScope();
       await applyMutationsToCachedArticles(
         scope,
         targetIds.map((articleId) => ({
@@ -1183,6 +1358,20 @@
           type: 'restore' as const,
         })),
       ).catch(() => undefined);
+      if (
+        hasMutationWatermarkPayload(
+          result as unknown as Record<string, unknown>,
+        )
+      ) {
+        await recordMutationWatermarkAndRefreshIfRolledBack(
+          scope,
+          result.previousServerStateAt,
+          result.serverStateAt,
+          extractMutationWatermarkMetadata(
+            result as unknown as Record<string, unknown>,
+          ),
+        );
+      }
       void invalidate('app:reader-counts');
 
       const snapshotArticles = pendingArticles.map((item) => ({ ...item }));
@@ -1278,7 +1467,13 @@
   });
 
   function tryRestoreRecoveryFromSnapshot(): boolean {
-    if (typeof window === 'undefined' || navigator.onLine === false) {
+    if (
+      typeof window === 'undefined' ||
+      Boolean(
+        (pageStore.data as { offlineFallback?: boolean } | null | undefined)
+          ?.offlineFallback,
+      )
+    ) {
       return false;
     }
     const urlOrigin = validateStreamOrigin(
@@ -1311,10 +1506,19 @@
         kept.push(item);
       }
     }
-    if (kept.length === 0 && pruned.length > 0 && snapshot.nextCursor) {
+    const isOnline =
+      typeof navigator === 'undefined' || navigator.onLine !== false;
+    if (
+      kept.length === 0 &&
+      pruned.length > 0 &&
+      snapshot.nextCursor &&
+      isOnline
+    ) {
       return false;
     }
 
+    const restoreSequence = ++requestSequence;
+    activeController?.abort();
     reasonCounts = { ...snapshot.reasonCounts };
     feeds = [...snapshot.feeds];
     if (pruned.length > 0) {
@@ -1332,6 +1536,85 @@
     writeRecoveryReaderQueue();
     writeRecoverySnapshot(snapshot.scrollTop, false);
     void restoreRecoveryScrollPosition(snapshot.scrollTop);
+    if (kept.length > 0) {
+      const activeKind = selectedKind;
+      const activeReason = selectedReason;
+      const knownFeeds: SearchFeedMetadata[] = [
+        ...layoutFeedMetadata(),
+        ...snapshot.feeds.map((feed) => ({
+          id: feed.id,
+          title: feed.title,
+          enabled: feed.enabled,
+        })),
+      ];
+      const feedMetaById = new Map(
+        knownFeeds.filter((feed) => Boolean(feed?.id)).map((f) => [f.id, f]),
+      );
+      void (async () => {
+        try {
+          const offlineInputs = kept.map((item) =>
+            toOfflineCacheArticle(item, knownFeeds),
+          );
+          const reconciledRaw = await reconcileArticlesWithOfflineState(
+            offlineScope(),
+            offlineInputs,
+          );
+          if (restoreSequence !== requestSequence) return;
+          const reconciledById = new Map(
+            reconciledRaw.map((entry) => [entry.id, entry]),
+          );
+          const nextKept: RecoveryArticle[] = [];
+          for (const original of kept) {
+            const updated = reconciledById.get(original.id);
+            if (!updated) {
+              selectedIds.delete(original.id);
+              adjustLocalCounts([original], -1);
+              continue;
+            }
+            const stillHiddenOrRejected =
+              updated.cleared_at == null &&
+              Boolean(
+                updated.hidden || updated.thumbs_down || updated.rejected,
+              );
+            if (!stillHiddenOrRejected) {
+              selectedIds.delete(original.id);
+              adjustLocalCounts([original], -1);
+              continue;
+            }
+            const candidate: RecoveryArticle = {
+              ...original,
+              ...mapCachedToRecoveryArticle(updated, feedMetaById),
+              stateChangedAt: original.stateChangedAt,
+            };
+            if (
+              effectiveHideReason(original) !== effectiveHideReason(candidate)
+            ) {
+              adjustLocalCounts([original], -1);
+              adjustLocalCounts([candidate], 1);
+            }
+            const matchesFilter =
+              activeKind === 'hidden'
+                ? Boolean(candidate.hidden)
+                : matchesActiveReason(
+                    effectiveHideReason(candidate),
+                    activeReason,
+                  );
+            if (!matchesFilter) {
+              selectedIds.delete(original.id);
+              continue;
+            }
+            nextKept.push(candidate);
+          }
+          articles = nextKept;
+          statusAnnouncement = buildLoadedAnnouncement(nextKept.length, false);
+          writeRecoveryReaderQueue();
+          writeRecoverySnapshot(snapshot.scrollTop, false);
+          await restoreRecoveryScrollPosition(snapshot.scrollTop);
+        } catch {
+          // Keep snapshot articles when IndexedDB is unavailable.
+        }
+      })();
+    }
     return true;
   }
 
@@ -1377,6 +1660,11 @@
   });
 
   onMount(() => {
+    const unsubscribeSessionAuth = subscribeSessionAuth((expired) => {
+      if (!expired) {
+        recoveryUnauthorized = false;
+      }
+    });
     scrollContainerEl = document.querySelector<HTMLElement>(
       '#main-content, main',
     );
@@ -1423,7 +1711,9 @@
           if (
             articles.length === 0 &&
             nextCursor &&
-            navigator.onLine !== false
+            navigator.onLine !== false &&
+            !recoveryUnauthorized &&
+            !isSessionExpired()
           ) {
             void loadRecovery({ append: true, silent: true });
           }
@@ -1491,6 +1781,7 @@
       handleOfflineArticleUpdated,
     );
     return () => {
+      unsubscribeSessionAuth();
       scrollContainerEl?.removeEventListener('scroll', onScroll);
       window.removeEventListener('pagehide', onPageHide);
       window.removeEventListener(
@@ -1651,16 +1942,27 @@
   {:else if errorMessage && !nextCursor && articles.length === 0}
     <div class="glass-card p-8 text-center">
       <p class="text-error-300" role="alert">{errorMessage}</p>
-      <button
-        type="button"
-        class="btn preset-tonal mt-4"
-        onclick={() => {
-          resetPaginationAndSelection();
-          void loadRecovery();
-        }}
-      >
-        Try again
-      </button>
+      <div class="mt-4 flex flex-wrap items-center justify-center gap-2">
+        {#if recoveryUnauthorized}
+          <a
+            href={recoverySignInHref}
+            data-recovery-signin
+            class="btn preset-filled-primary-500 no-underline"
+          >
+            Sign in
+          </a>
+        {/if}
+        <button
+          type="button"
+          class="btn preset-tonal"
+          onclick={() => {
+            resetPaginationAndSelection();
+            void loadRecovery();
+          }}
+        >
+          Try again
+        </button>
+      </div>
     </div>
   {:else if articles.length === 0}
     {@const emptyState = describeRecoveryEmptyState({
@@ -1902,5 +2204,16 @@
       error={loadMoreError}
       onActivate={(button) => loadRecovery({ append: true, trigger: button })}
     />
+    {#if recoveryUnauthorized && loadMoreError}
+      <div class="mt-2 flex justify-center">
+        <a
+          href={recoverySignInHref}
+          data-recovery-signin
+          class="btn preset-filled-primary-500 text-xs no-underline"
+        >
+          Sign in
+        </a>
+      </div>
+    {/if}
   {/if}
 </div>

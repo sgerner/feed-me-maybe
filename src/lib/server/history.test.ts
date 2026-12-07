@@ -580,4 +580,39 @@ describe('reading history query, routes, and offline snapshot', () => {
     db.exec('ANALYZE');
     checkKeysetPlan();
   });
+
+  it('does not register app:reader-counts in /history +page.server load while preserving layout count dependency', async () => {
+    const { load: loadHistoryPage } =
+      await import('../../routes/history/+page.server');
+    const { load: loadLayout } = await import('../../routes/+layout.server');
+
+    const historyDeps: string[] = [];
+    const historyResult = (await loadHistoryPage({
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/history'),
+      depends: (dep: string) => {
+        historyDeps.push(dep);
+      },
+    } as unknown as Parameters<typeof loadHistoryPage>[0])) as {
+      articles: unknown[];
+      page: number;
+      totalArticles: number;
+    };
+
+    expect(historyDeps).not.toContain('app:reader-counts');
+    expect(historyDeps).toEqual([]);
+    expect(historyResult.page).toBe(1);
+    expect(historyResult.totalArticles).toBe(0);
+    expect(historyResult.articles).toEqual([]);
+
+    const layoutDeps: string[] = [];
+    await loadLayout({
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/history'),
+      depends: (dep: string) => {
+        layoutDeps.push(dep);
+      },
+    } as unknown as Parameters<typeof loadLayout>[0]);
+    expect(layoutDeps).toContain('app:reader-counts');
+  });
 });

@@ -567,4 +567,81 @@ describe('ArticleList cursor pagination and scroll restoration', () => {
     ]);
     expect(savedP2.hasMore).toBe(false);
   });
+
+  it('returns error: true from restoreArticlesThroughPage when a cursor page returns !response.ok (e.g. HTTP 503) or throws', async () => {
+    const page1 = Array.from({ length: 25 }, (_, i) => ({
+      id: `p1-${i + 1}`,
+      title: `Page 1 Story ${i + 1}`,
+    }));
+    const page2 = Array.from({ length: 25 }, (_, i) => ({
+      id: `p2-${i + 1}`,
+      title: `Page 2 Story ${i + 1}`,
+    }));
+
+    // 1. Immediate HTTP 503 on page 2 returns error: true and preserves page 1 + nextCursor
+    const res503 = await restoreArticlesThroughPage({
+      articles: page1,
+      page: 1,
+      targetPage: 3,
+      hasMore: true,
+      nextCursor: 'cursor-after-p1',
+      origin: 'http://localhost',
+      searchParams: { snapshotAt: '1700000000000' },
+      fetcher: (async () =>
+        new Response(JSON.stringify({ error: 'Service Unavailable' }), {
+          status: 503,
+        })) as typeof fetch,
+    });
+    expect(res503).toEqual({
+      articles: page1,
+      page: 1,
+      nextCursor: 'cursor-after-p1',
+      hasMore: true,
+      error: true,
+    });
+
+    // 2. Partial progress (page 2 succeeds, page 3 returns 503 when pageSize=25 & server caps batch to 25) returns error: true with page 2 preserved
+    let callCount = 0;
+    const partialRes = await restoreArticlesThroughPage({
+      articles: page1,
+      page: 1,
+      targetPage: 3,
+      hasMore: true,
+      nextCursor: 'cursor-after-p1',
+      origin: 'http://localhost',
+      searchParams: { snapshotAt: '1700000000000' },
+      fetcher: (async () => {
+        callCount += 1;
+        if (callCount === 1) {
+          return Response.json({
+            articles: page2,
+            nextCursor: 'cursor-after-p2',
+          });
+        }
+        return new Response('Bad Gateway', { status: 502 });
+      }) as typeof fetch,
+    });
+    expect(partialRes.error).toBe(true);
+    expect(partialRes.page).toBe(2);
+    expect(partialRes.nextCursor).toBe('cursor-after-p2');
+    expect(partialRes.hasMore).toBe(true);
+    expect(partialRes.articles).toHaveLength(50);
+
+    // 3. Network throw also returns error: true
+    const networkRes = await restoreArticlesThroughPage({
+      articles: page1,
+      page: 1,
+      targetPage: 3,
+      hasMore: true,
+      nextCursor: 'cursor-after-p1',
+      origin: 'http://localhost',
+      searchParams: { snapshotAt: '1700000000000' },
+      fetcher: (async () => {
+        throw new TypeError('Failed to fetch');
+      }) as typeof fetch,
+    });
+    expect(networkRes.error).toBe(true);
+    expect(networkRes.page).toBe(1);
+    expect(networkRes.nextCursor).toBe('cursor-after-p1');
+  });
 });

@@ -11,6 +11,7 @@ import {
   parseStoredReaderQueue,
   queueCanLoadMore,
   readDismissedQueueIds,
+  READER_QUEUE_STORAGE_KEY,
   resolveOfflineQueueNeighbors,
   resolveReaderReturnPath,
   serializeReaderQueue,
@@ -968,5 +969,116 @@ describe('stale-queue rejection and cross-page reader queues', () => {
     expect(
       getQueueDismissalChange('/search?q=rust+-is%3Ahidden', 'restore'),
     ).toBe(false);
+
+    // /saved vs /saved?unread=1 queue dismissal and restoration
+    expect(getQueueDismissalChange('/saved', 'read')).toBeNull();
+    expect(getQueueDismissalChange('/saved', 'unsave')).toBe(true);
+    expect(getQueueDismissalChange('/saved?unread=1&sort=ranked', 'read')).toBe(
+      true,
+    );
+    expect(getQueueDismissalChange('/saved?unread=1', 'open')).toBe(true);
+    expect(getQueueDismissalChange('/saved?unread=1', 'unread')).toBe(false);
+    expect(getQueueDismissalChange('/saved?unread=1', 'unsave')).toBe(true);
+  });
+
+  it('increments ArticlesQueuePagination.page when applyQueuePageResponse appends IDs and clears extended ScrollRestoreState on session reset', () => {
+    const page1Ids = Array.from({ length: 25 }, (_, i) => `step-${i + 1}`);
+    let queue: ReaderQueue = {
+      ids: page1Ids,
+      source: '/inbox',
+      scope: 'admin',
+      pagination: {
+        kind: 'articles',
+        nextCursor: 'cur-p1',
+        limit: 25,
+        page: 1,
+        params: { snapshotAt: '1700000000000' },
+      },
+    };
+
+    // Overlapping page with 0 new IDs does NOT increment page
+    queue = applyQueuePageResponse(queue, {
+      articles: page1Ids.map((id) => ({ id })),
+      nextCursor: 'cur-p1-overlap',
+    });
+    expect(queue.pagination).toMatchObject({
+      kind: 'articles',
+      page: 1,
+      overlapPages: 1,
+      nextCursor: 'cur-p1-overlap',
+    });
+
+    // Appending page 2 (items 26..50) increments page to 2
+    queue = applyQueuePageResponse(queue, {
+      articles: Array.from({ length: 25 }, (_, i) => ({
+        id: `step-${i + 26}`,
+      })),
+      nextCursor: 'cur-p2',
+    });
+    expect(queue.pagination).toMatchObject({
+      kind: 'articles',
+      page: 2,
+      nextCursor: 'cur-p2',
+    });
+
+    // Appending page 3 (items 51..65) increments page to 3 and survives serialize/parse round-trip
+    queue = applyQueuePageResponse(queue, {
+      articles: Array.from({ length: 15 }, (_, i) => ({
+        id: `step-${i + 51}`,
+      })),
+      nextCursor: null,
+    });
+    expect(queue.pagination).toMatchObject({
+      kind: 'articles',
+      page: 3,
+      nextCursor: null,
+    });
+
+    const serialized = serializeReaderQueue(queue);
+    expect(serialized).toBeTruthy();
+    const parsed = parseStoredReaderQueue(serialized, {
+      articleId: 'step-55',
+      rawFrom: '/inbox',
+      scope: 'admin',
+    });
+    expect(parsed?.pagination).toMatchObject({
+      kind: 'articles',
+      page: 3,
+      nextCursor: null,
+    });
+
+    // clearReaderSessionState clears extended ScrollRestoreState payloads with targetArticleId
+    const entries = new Map<string, string>([
+      [READER_QUEUE_STORAGE_KEY, serialized!],
+      [
+        'feed-me-maybe:article-list-scroll:/inbox',
+        JSON.stringify({
+          scrollTop: 0,
+          page: 3,
+          targetArticleId: 'step-55',
+        }),
+      ],
+      [
+        'feed-me-maybe:article-list-scroll:/feeds/feed-1?unread=1',
+        JSON.stringify({
+          scrollTop: 920,
+          page: 2,
+          targetArticleId: 'step-40',
+        }),
+      ],
+      ['theme', 'noir'],
+    ]);
+    clearReaderSessionState({
+      get length() {
+        return entries.size;
+      },
+      key(index: number) {
+        return [...entries.keys()][index] ?? null;
+      },
+      removeItem(key: string) {
+        entries.delete(key);
+      },
+    });
+    expect([...entries.keys()]).toEqual(['theme']);
   });
 });

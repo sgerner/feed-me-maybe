@@ -544,11 +544,14 @@ describe('normal feed edit path with real fetchFeed/fetchSafe redirect handling 
     } as never);
     const beforeForceBody = await beforeForceStatus.json();
     expect(beforeForceBody.health.status).toBe('suspended');
-    expect(beforeForceBody.job.id).toBe(pollJob.id);
+    expect(beforeForceBody.job).toMatchObject({
+      id: pollJob.id,
+      status: 'failed',
+    });
     const retryDeadline = beforeForceBody.job.result.retryAt as number;
     expect(retryDeadline).toBeGreaterThan(now + 3_500_000);
 
-    // Manual Retry promotes the existing Retry-After job to force=true while honoring the #196 deadline
+    // Manual Retry enqueues a new force=true job after terminal 10th-error settlement while honoring the #196 deadline
     const manualRetryRes = await refreshPost({
       request: new Request('http://localhost/api/feeds/susp-10th-429/refresh', {
         method: 'POST',
@@ -560,8 +563,8 @@ describe('normal feed edit path with real fetchFeed/fetchSafe redirect handling 
     } as never);
     expect(manualRetryRes.status).toBe(202);
     const manualRetryBody = await manualRetryRes.json();
+    expect(manualRetryBody.job.id).not.toBe(pollJob.id);
     expect(manualRetryBody.job).toMatchObject({
-      id: pollJob.id,
       status: 'queued',
       scheduledAt: retryDeadline,
       payload: { feedId: 'susp-10th-429', force: true },
@@ -571,7 +574,7 @@ describe('normal feed edit path with real fetchFeed/fetchSafe redirect handling 
       pollSuspendedReason: 'error_limit',
       nextDueAt: retryDeadline,
       activeJob: {
-        id: pollJob.id,
+        id: manualRetryBody.job.id,
         status: 'queued',
         scheduledAt: retryDeadline,
       },
@@ -601,5 +604,237 @@ describe('normal feed edit path with real fetchFeed/fetchSafe redirect handling 
       poll_suspended_reason: 'auth_redirect',
     });
     expect(disableBody.health.status).toBe('disabled');
+  });
+
+  it('returns HTTP 409 on legacy redirected_from_url collisions across 301->302 chains and PROXY_BASE_URL in POST /api/feeds and PATCH /api/feeds/[id], while allowing editing a feed back to its own redirected_from_url', async () => {
+    const originalProxyUrl = process.env.PROXY_BASE_URL;
+    try {
+      const { getDb } = await import('#lib/server/db/index.ts');
+      const { POST } = await import('./+server');
+      const { PATCH } = await import('./[id]/+server');
+      const db = getDb();
+      const now = Date.now();
+
+      db.prepare(
+        `INSERT INTO feeds (id, url, redirected_from_url, title, category, enabled, last_http_status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 1, 200, ?, ?)`,
+      ).run(
+        'owner-chain',
+        'https://canonical-chain.example/feed.xml',
+        'https://legacy-chain.example/rss.xml',
+        'Canonical Chain Owner',
+        'Tech',
+        now,
+        now,
+      );
+
+      db.prepare(
+        `INSERT INTO feeds (id, url, redirected_from_url, title, category, enabled, use_proxy, last_http_status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 1, 1, 200, ?, ?)`,
+      ).run(
+        'owner-proxy',
+        'https://canonical-proxy.example/feed.xml',
+        'https://legacy-proxy.example/rss.xml',
+        'Canonical Proxy Owner',
+        'Tech',
+        now,
+        now,
+      );
+
+      db.prepare(
+        `INSERT INTO feeds (id, url, redirected_from_url, title, category, enabled, last_http_status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 1, 200, ?, ?)`,
+      ).run(
+        'editable-feed',
+        'https://editable-canonical.example/feed.xml',
+        'https://editable-legacy.example/rss.xml',
+        'Editable Feed',
+        'Tech',
+        now,
+        now,
+      );
+
+      function createEvent(body: unknown) {
+        return {
+          request: new Request('http://localhost/api/feeds', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+          }),
+          locals: { sessionId: 'session-1' },
+        } as never;
+      }
+
+      // 1. Mixed 301 -> 302 redirect chain keeps subscriptionUrl at legacy URL (permanentRedirect = false), colliding with owner-chain.redirected_from_url
+      const chainDiscoveryHtml = `<!doctype html><html><head><link rel="alternate" type="application/rss+xml" href="https://legacy-chain.example/rss.xml"></head><body>Chain Hub</body></html>`;
+      const mockMixedChainDiscoveryFetch = () =>
+        vi
+          .fn()
+          .mockResolvedValueOnce(
+            new Response(chainDiscoveryHtml, {
+              status: 200,
+              headers: { 'content-type': 'text/html; charset=utf-8' },
+            }),
+          )
+          .mockResolvedValueOnce(
+            new Response(null, {
+              status: 301,
+              headers: {
+                location: 'https://canonical-chain.example/feed.xml',
+              },
+            }),
+          )
+          .mockResolvedValueOnce(
+            new Response(null, {
+              status: 302,
+              headers: { location: 'https://temp-mirror.example/feed.xml' },
+            }),
+          )
+          .mockResolvedValueOnce(
+            new Response(SAMPLE_RSS, {
+              status: 200,
+              headers: { 'content-type': 'application/rss+xml; charset=utf-8' },
+            }),
+          );
+
+      // Direct legacy URL submission hits pre-discovery redirected_from_url conflict check
+      const directPostConflict = await POST(
+        createEvent({ url: 'https://legacy-chain.example/rss.xml' }),
+      );
+      expect(directPostConflict.status).toBe(409);
+      expect(await directPostConflict.json()).toEqual({
+        error: 'Feed URL already exists',
+        field: 'url',
+      });
+
+      // HTML discovery resolving to legacy URL across a 301 -> 302 chain hits post-discovery redirected_from_url conflict check
+      const chainPostFetch = mockMixedChainDiscoveryFetch();
+      vi.stubGlobal('fetch', chainPostFetch);
+      const postChainConflict = await POST(
+        createEvent({ url: 'https://chain-hub.example/' }),
+      );
+      expect(postChainConflict.status).toBe(409);
+      expect(chainPostFetch).toHaveBeenCalledTimes(4);
+      expect(await postChainConflict.json()).toEqual({
+        error: 'Feed URL already exists',
+        field: 'url',
+        feedId: 'owner-chain',
+      });
+
+      const chainPatchFetch = mockMixedChainDiscoveryFetch();
+      vi.stubGlobal('fetch', chainPatchFetch);
+      const patchChainConflict = await PATCH(
+        patchEvent('editable-feed', {
+          url: 'https://chain-hub.example/',
+          category: 'Tech',
+          enabled: true,
+          open_mode: null,
+          use_proxy: false,
+          fetch_full_text: false,
+          css_selector: '',
+          poll_interval_mins: null,
+        }),
+      );
+      expect(patchChainConflict.status).toBe(409);
+      expect(chainPatchFetch).toHaveBeenCalledTimes(4);
+      expect(await patchChainConflict.json()).toEqual({
+        error: 'Feed URL already exists',
+        field: 'url',
+      });
+
+      // 2. PROXY_BASE_URL follows upstream redirects internally and returns 200 for the legacy URL, colliding with owner-proxy.redirected_from_url
+      process.env.PROXY_BASE_URL = 'https://proxy.example.workers.dev';
+      const proxyDiscoveryHtml = `<!doctype html><html><head><link rel="alternate" type="application/rss+xml" href="https://legacy-proxy.example/rss.xml"></head><body>Proxy Hub</body></html>`;
+      const makeProxyFetch = () =>
+        vi.fn().mockImplementation(async (input: unknown) => {
+          const reqUrl = String(input);
+          if (!reqUrl.startsWith('https://proxy.example.workers.dev')) {
+            return new Response('Blocked direct', { status: 403 });
+          }
+          if (
+            reqUrl.includes(encodeURIComponent('https://proxy-hub.example/'))
+          ) {
+            return new Response(proxyDiscoveryHtml, {
+              status: 200,
+              headers: { 'content-type': 'text/html; charset=utf-8' },
+            });
+          }
+          return new Response(SAMPLE_RSS, {
+            status: 200,
+            headers: { 'content-type': 'application/rss+xml; charset=utf-8' },
+          });
+        });
+
+      const postProxyFetch = makeProxyFetch();
+      vi.stubGlobal('fetch', postProxyFetch);
+      const postProxyConflict = await POST(
+        createEvent({
+          url: 'https://proxy-hub.example/',
+        }),
+      );
+      expect(postProxyConflict.status).toBe(409);
+      expect(await postProxyConflict.json()).toEqual({
+        error: 'Feed URL already exists',
+        field: 'url',
+        feedId: 'owner-proxy',
+      });
+
+      const patchProxyFetch = makeProxyFetch();
+      vi.stubGlobal('fetch', patchProxyFetch);
+      const patchProxyConflict = await PATCH(
+        patchEvent('editable-feed', {
+          url: 'https://proxy-hub.example/',
+          category: 'Tech',
+          enabled: true,
+          open_mode: null,
+          use_proxy: true,
+          fetch_full_text: false,
+          css_selector: '',
+          poll_interval_mins: null,
+        }),
+      );
+      expect(patchProxyConflict.status).toBe(409);
+      expect(patchProxyFetch).toHaveBeenCalledTimes(2);
+      expect(await patchProxyConflict.json()).toEqual({
+        error: 'Feed URL already exists',
+        field: 'url',
+      });
+
+      // 3. Editing editable-feed back to its OWN redirected_from_url succeeds via excludeFeedId and resets last_http_status to null
+      delete process.env.PROXY_BASE_URL;
+      vi.stubGlobal(
+        'fetch',
+        vi.fn().mockResolvedValueOnce(
+          new Response(SAMPLE_RSS, {
+            status: 200,
+            headers: { 'content-type': 'application/rss+xml; charset=utf-8' },
+          }),
+        ),
+      );
+      const revertSelfRes = await PATCH(
+        patchEvent('editable-feed', {
+          url: 'https://editable-legacy.example/rss.xml',
+          category: 'Tech',
+          enabled: true,
+          open_mode: null,
+          use_proxy: false,
+          fetch_full_text: false,
+          css_selector: '',
+          poll_interval_mins: null,
+        }),
+      );
+      expect(revertSelfRes.status).toBe(200);
+      const revertSelfBody = await revertSelfRes.json();
+      expect(revertSelfBody.feed).toMatchObject({
+        id: 'editable-feed',
+        url: 'https://editable-legacy.example/rss.xml',
+        redirected_from_url: null,
+        last_http_status: null,
+        last_fetch_status: 'success',
+      });
+    } finally {
+      if (originalProxyUrl === undefined) delete process.env.PROXY_BASE_URL;
+      else process.env.PROXY_BASE_URL = originalProxyUrl;
+    }
   });
 });

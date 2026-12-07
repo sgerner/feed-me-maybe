@@ -5,7 +5,6 @@ import {
   getNextQueuedJobAt,
   reclaimInterruptedProcessingJobs,
   recoverAbandonedJobs,
-  refillAiBackfillWave,
   runDueJobs,
   setFeedFetchSettledHandler,
   wakeActiveWorker,
@@ -189,7 +188,6 @@ async function runPollCycle(
     }
   }
 
-  refillAiBackfillWave({ now });
   const dueWebhookCount = Number(
     (getDb()
       .prepare(
@@ -208,7 +206,6 @@ async function runPollCycle(
       if (pollStarted) scheduleNextPoll();
     },
   });
-  refillAiBackfillWave({ now: explicitNow ?? Date.now() });
 
   return {
     checked: feeds.length,

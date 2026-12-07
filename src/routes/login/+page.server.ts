@@ -6,6 +6,7 @@ import {
   destroySession,
   getSessionCookieName,
   getSessionCookieOptions,
+  markPostLoginReaderReturn,
   validateSession,
 } from '#lib/server/auth/session.ts';
 import {
@@ -13,6 +14,7 @@ import {
   getClientAddress as getSafeClientAddress,
   resetLoginAttempts,
 } from '#lib/server/auth/rate-limit.ts';
+import { withPostLoginReaderGate } from '#lib/redirect.ts';
 import { safeReturnTo } from '#lib/server/auth/redirect.ts';
 
 export const load: PageServerLoad = async ({ cookies, url, request }) => {
@@ -28,7 +30,8 @@ export const load: PageServerLoad = async ({ cookies, url, request }) => {
           getSessionCookieOptions({ url, request }),
         );
       }
-      throw redirect(302, returnTo);
+      markPostLoginReaderReturn(session.id, returnTo);
+      throw redirect(302, withPostLoginReaderGate(returnTo));
     }
   }
   return { returnTo };
@@ -75,6 +78,7 @@ export const actions: Actions = {
         ? formReturnTo
         : url.searchParams.get('returnTo'),
     );
-    throw redirect(303, returnTo);
+    markPostLoginReaderReturn(session.id, returnTo);
+    throw redirect(303, withPostLoginReaderGate(returnTo));
   },
 };

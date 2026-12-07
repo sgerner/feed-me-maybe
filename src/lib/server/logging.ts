@@ -4,6 +4,53 @@ import { getDb } from './db';
 
 type AppErrorDetails = Record<string, unknown>;
 
+const SENSITIVE_DETAIL_KEY_PATTERN =
+  /(?:^|[_-])(?:pass(?:word)?|secret|token|key|cookie|credential|signature|authorization)(?:$|[_-])|(?:password|secret|apikey|api_key|accesstoken|access_token|refreshtoken|refresh_token|cookieheader|cookie_header|authheader|auth_header|privatekey|private_key)/i;
+
+function sanitizeDetailValue(
+  value: unknown,
+  seen: WeakSet<object>,
+  depth = 0,
+): unknown {
+  if (value === null || value === undefined) return value;
+  if (typeof value === 'string') return redactSecrets(value);
+  if (typeof value === 'number' || typeof value === 'boolean') return value;
+  if (depth >= 6) return '[Truncated]';
+  if (Array.isArray(value)) {
+    if (seen.has(value)) return '[Circular]';
+    seen.add(value);
+    return value.map((item) => sanitizeDetailValue(item, seen, depth + 1));
+  }
+  if (typeof value === 'object') {
+    if (seen.has(value)) return '[Circular]';
+    seen.add(value);
+    const out: Record<string, unknown> = {};
+    for (const [entryKey, entryVal] of Object.entries(
+      value as Record<string, unknown>,
+    )) {
+      if (SENSITIVE_DETAIL_KEY_PATTERN.test(entryKey)) {
+        out[entryKey] =
+          entryVal === null || entryVal === undefined || entryVal === ''
+            ? entryVal
+            : '[REDACTED]';
+      } else {
+        out[entryKey] = sanitizeDetailValue(entryVal, seen, depth + 1);
+      }
+    }
+    return out;
+  }
+  return redactSecrets(String(value));
+}
+
+export function sanitizeErrorDetails(
+  details: Record<string, unknown> | null | undefined,
+): Record<string, unknown> {
+  if (!details || typeof details !== 'object' || Array.isArray(details)) {
+    return {};
+  }
+  return sanitizeDetailValue(details, new WeakSet()) as Record<string, unknown>;
+}
+
 function serializeError(error: unknown): {
   message: string;
   stack: string;
@@ -51,10 +98,10 @@ export function recordAppError(input: {
   const redactedMessage = redactSecrets(serialized.message);
   const redactedStack = serialized.stack ? redactSecrets(serialized.stack) : '';
   const redactedPath = input.path ? redactSecrets(input.path) : '';
-  const details = {
+  const details = sanitizeErrorDetails({
     ...(input.details || {}),
     errorName: serialized.name,
-  };
+  });
   let serializedDetails: string;
   try {
     serializedDetails = redactSecrets(JSON.stringify(details));
@@ -85,10 +132,13 @@ export function recordAppError(input: {
   }
 }
 
+const SCORE_HISTORY_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+
 /** Trim operational history without touching reader history or active ranking tombstones. */
 export function pruneOperationalHistory(now: number): void {
   const db = getDb();
   const cutoff = now - 30 * 24 * 60 * 60 * 1000;
+  const scoreHistoryCutoff = now - SCORE_HISTORY_RETENTION_MS;
   db.transaction(() => {
     db.prepare('DELETE FROM app_error_logs WHERE created_at < ?').run(cutoff);
     db.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(now);
@@ -223,6 +273,9 @@ export function pruneOperationalHistory(now: number): void {
        END
        WHERE COALESCE(body_origin, '') NOT IN ('empty', 'summary', 'full', 'crawled')`,
     ).run();
+    db.prepare('DELETE FROM article_score_history WHERE created_at < ?').run(
+      scoreHistoryCutoff,
+    );
     db.prepare(
       `DELETE FROM jobs
        WHERE status IN ('completed', 'failed')
@@ -233,44 +286,71 @@ export function pruneOperationalHistory(now: number): void {
              type = 'article_crawl'
              AND (
                status != 'completed'
-               OR id != COALESCE((
-                 SELECT keep.id
-                 FROM jobs keep
-                 JOIN articles a
-                   ON a.id = CASE
-                     WHEN json_valid(keep.payload) = 1
-                     THEN json_extract(keep.payload, '$.articleId')
-                   END
-                 WHERE keep.type = 'article_crawl'
-                   AND keep.status = 'completed'
-                   AND COALESCE(a.read, 0) = 0
-                   AND a.cleared_at IS NULL
-                   AND (
-                     a.body_origin IN ('empty', 'summary')
-                     OR (
-                       a.body_origin = 'full'
-                       AND EXISTS (
-                         SELECT 1 FROM feeds f
-                         WHERE f.id = a.feed_id
-                           AND TRIM(COALESCE(f.css_selector, '')) != ''
+               OR (
+                 id != COALESCE((
+                   SELECT keep.id
+                   FROM jobs keep
+                   JOIN articles a
+                     ON a.id = CASE
+                       WHEN json_valid(keep.payload) = 1
+                       THEN json_extract(keep.payload, '$.articleId')
+                     END
+                   WHERE keep.type = 'article_crawl'
+                     AND keep.status = 'completed'
+                     AND COALESCE(a.read, 0) = 0
+                     AND a.cleared_at IS NULL
+                     AND (
+                       a.body_origin IN ('empty', 'summary')
+                       OR (
+                         a.body_origin = 'full'
+                         AND EXISTS (
+                           SELECT 1 FROM feeds f
+                           WHERE f.id = a.feed_id
+                             AND (
+                               TRIM(COALESCE(f.css_selector, '')) != ''
+                               OR TRIM(COALESCE(f.remove_selector, '')) != ''
+                             )
+                         )
+                       )
+                       OR (
+                         COALESCE(a.body_origin, '') = ''
+                         AND length(strip_html(COALESCE(a.content, ''))) <=
+                             length(strip_html(COALESCE(a.summary, '')))
                        )
                      )
-                     OR (
-                       COALESCE(a.body_origin, '') = ''
-                       AND length(strip_html(COALESCE(a.content, ''))) <=
-                           length(strip_html(COALESCE(a.summary, '')))
-                     )
-                   )
-                   AND CASE
-                     WHEN json_valid(keep.payload) = 1
-                     THEN json_extract(keep.payload, '$.articleId')
-                   END = CASE
-                     WHEN json_valid(jobs.payload) = 1
-                     THEN json_extract(jobs.payload, '$.articleId')
-                   END
-                 ORDER BY keep.completed_at DESC, keep.created_at DESC, keep.id DESC
-                 LIMIT 1
-               ), '')
+                     AND CASE
+                       WHEN json_valid(keep.payload) = 1
+                       THEN json_extract(keep.payload, '$.articleId')
+                     END = CASE
+                       WHEN json_valid(jobs.payload) = 1
+                       THEN json_extract(jobs.payload, '$.articleId')
+                     END
+                   ORDER BY keep.completed_at DESC, keep.created_at DESC, keep.id DESC
+                   LIMIT 1
+                 ), '')
+                 AND id != COALESCE((
+                   SELECT keep_arch.id
+                   FROM jobs keep_arch
+                   JOIN articles a
+                     ON a.id = CASE
+                       WHEN json_valid(keep_arch.payload) = 1
+                       THEN json_extract(keep_arch.payload, '$.articleId')
+                     END
+                   WHERE keep_arch.type = 'article_crawl'
+                     AND keep_arch.status = 'completed'
+                     AND json_valid(keep_arch.result) = 1
+                     AND json_extract(keep_arch.result, '$.source') = 'archive'
+                     AND CASE
+                       WHEN json_valid(keep_arch.payload) = 1
+                       THEN json_extract(keep_arch.payload, '$.articleId')
+                     END = CASE
+                       WHEN json_valid(jobs.payload) = 1
+                       THEN json_extract(jobs.payload, '$.articleId')
+                     END
+                   ORDER BY keep_arch.completed_at DESC, keep_arch.created_at DESC, keep_arch.id DESC
+                   LIMIT 1
+                 ), '')
+               )
              )
            )
            OR (
