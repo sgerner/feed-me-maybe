@@ -12199,4 +12199,427 @@ describe('feed job queue', () => {
       );
     }
   });
+
+  it('enforces failed and processing Retry-After floors and floor invalidation in enqueueFeedFetchBatch with indexed query plans', async () => {
+    const { enqueueFeedFetchBatch } = await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+    const prefix = 'batch-retry-floor-';
+
+    const insFeed = db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+       VALUES (?, ?, ?, 1, ?, ?)`,
+    );
+    const insJob = db.prepare(
+      `INSERT INTO jobs (
+         id, type, status, payload, result, error_message, attempts, max_attempts, scheduled_at, completed_at, created_at
+       ) VALUES (?, 'feed_fetch', ?, ?, ?, ?, ?, 3, ?, ?, ?)`,
+    );
+
+    const feedIds = [
+      `${prefix}fresh-failed`,
+      `${prefix}fresh-ignored`,
+      `${prefix}fresh-clean`,
+      `${prefix}queued-forced`,
+      `${prefix}queued-unforced`,
+      `${prefix}processing-followup`,
+      `${prefix}processing-expired`,
+      `${prefix}supersede`,
+    ];
+    for (const id of feedIds) {
+      insFeed.run(id, `https://${id}.example/rss`, id, now, now);
+    }
+
+    const failedFloorFresh = now + 180_000;
+    const failedFloorQueuedForced = now + 240_000;
+    const queuedExistingFloor = now + 120_000;
+    const failedFloorQueuedUnforced = now + 300_000;
+    const failedFloorProc = now + 200_000;
+    const processingFloor = now + 360_000;
+    const failedFloorSupersede = now + 420_000;
+
+    // 1. Fresh insert with unexpired failed retryAt (plus lower failed retryAt)
+    insJob.run(
+      `${prefix}job-failed-fresh-lo`,
+      'failed',
+      JSON.stringify({ feedId: `${prefix}fresh-failed` }),
+      JSON.stringify({ retryAt: now + 60_000 }),
+      'HTTP 429',
+      1,
+      now - 20_000,
+      now - 10_000,
+      now - 30_000,
+    );
+    insJob.run(
+      `${prefix}job-failed-fresh-hi`,
+      'failed',
+      JSON.stringify({ feedId: `${prefix}fresh-failed` }),
+      JSON.stringify({ retryAt: failedFloorFresh }),
+      'HTTP 429',
+      1,
+      now - 10_000,
+      now - 5_000,
+      now - 20_000,
+    );
+
+    // 2. Fresh insert with failed rows that MUST be ignored (permanent, superseded, expired)
+    insJob.run(
+      `${prefix}job-failed-permanent`,
+      'failed',
+      JSON.stringify({ feedId: `${prefix}fresh-ignored` }),
+      JSON.stringify({ permanent: 1, retryAt: now + 900_000 }),
+      'HTTP 410',
+      1,
+      now - 10_000,
+      now - 5_000,
+      now - 20_000,
+    );
+    insJob.run(
+      `${prefix}job-failed-superseded`,
+      'failed',
+      JSON.stringify({ feedId: `${prefix}fresh-ignored` }),
+      JSON.stringify({ reason: 'superseded', retryAt: now + 900_000 }),
+      'HTTP 429',
+      1,
+      now - 10_000,
+      now - 5_000,
+      now - 20_000,
+    );
+    insJob.run(
+      `${prefix}job-failed-expired`,
+      'failed',
+      JSON.stringify({ feedId: `${prefix}fresh-ignored` }),
+      JSON.stringify({ retryAt: now }),
+      'HTTP 429',
+      1,
+      now - 10_000,
+      now - 5_000,
+      now - 20_000,
+    );
+
+    // 3. Existing queued job updated by forced batch enqueue (merges queued retryAt & failed floor)
+    insJob.run(
+      `${prefix}job-failed-qf`,
+      'failed',
+      JSON.stringify({ feedId: `${prefix}queued-forced` }),
+      JSON.stringify({ retryAt: failedFloorQueuedForced }),
+      'HTTP 429',
+      1,
+      now - 10_000,
+      now - 5_000,
+      now - 20_000,
+    );
+    insJob.run(
+      `${prefix}job-queued-qf`,
+      'queued',
+      JSON.stringify({ feedId: `${prefix}queued-forced` }),
+      JSON.stringify({ retryAt: queuedExistingFloor }),
+      'prior error',
+      2,
+      queuedExistingFloor,
+      null,
+      now - 10_000,
+    );
+
+    // 4. Existing queued job touched by unforced batch enqueue (raises schedule to failed floor, preserves attempts/error)
+    insJob.run(
+      `${prefix}job-failed-qu`,
+      'failed',
+      JSON.stringify({ feedId: `${prefix}queued-unforced` }),
+      JSON.stringify({ retryAt: failedFloorQueuedUnforced }),
+      'HTTP 429',
+      1,
+      now - 10_000,
+      now - 5_000,
+      now - 20_000,
+    );
+    insJob.run(
+      `${prefix}job-queued-qu`,
+      'queued',
+      JSON.stringify({ feedId: `${prefix}queued-unforced` }),
+      '{}',
+      'keep-this-error',
+      2,
+      now + 10_000,
+      null,
+      now - 10_000,
+    );
+
+    // 5. Follow-up insert behind unforced processing job with unexpired retryAt > failed floor
+    insJob.run(
+      `${prefix}job-failed-proc`,
+      'failed',
+      JSON.stringify({ feedId: `${prefix}processing-followup` }),
+      JSON.stringify({ retryAt: failedFloorProc }),
+      'HTTP 429',
+      1,
+      now - 10_000,
+      now - 5_000,
+      now - 20_000,
+    );
+    insJob.run(
+      `${prefix}job-proc-active`,
+      'processing',
+      JSON.stringify({ feedId: `${prefix}processing-followup` }),
+      JSON.stringify({ retryAt: processingFloor }),
+      '',
+      1,
+      now - 5_000,
+      null,
+      now - 10_000,
+    );
+
+    // 6. Follow-up insert behind processing job with EXPIRED retryAt (should schedule at now with {})
+    insJob.run(
+      `${prefix}job-proc-expired`,
+      'processing',
+      JSON.stringify({ feedId: `${prefix}processing-expired` }),
+      JSON.stringify({ retryAt: now - 1_000 }),
+      '',
+      1,
+      now - 5_000,
+      null,
+      now - 10_000,
+    );
+
+    // 7. Supersede target with failed floor + queued floor + processing floor
+    insJob.run(
+      `${prefix}job-failed-sup`,
+      'failed',
+      JSON.stringify({ feedId: `${prefix}supersede` }),
+      JSON.stringify({ retryAt: failedFloorSupersede }),
+      'HTTP 429',
+      1,
+      now - 10_000,
+      now - 5_000,
+      now - 20_000,
+    );
+    insJob.run(
+      `${prefix}job-queued-sup`,
+      'queued',
+      JSON.stringify({ feedId: `${prefix}supersede` }),
+      JSON.stringify({ retryAt: failedFloorSupersede }),
+      'HTTP 429',
+      2,
+      failedFloorSupersede,
+      null,
+      now - 5_000,
+    );
+
+    // Run unforced batch on queued-unforced + fresh-failed + fresh-ignored + fresh-clean
+    enqueueFeedFetchBatch(
+      [
+        `${prefix}fresh-failed`,
+        `${prefix}fresh-ignored`,
+        `${prefix}fresh-clean`,
+        `${prefix}queued-unforced`,
+      ],
+      { now, db },
+    );
+
+    // Run forced batch on queued-forced + processing-followup + processing-expired
+    enqueueFeedFetchBatch(
+      [
+        `${prefix}queued-forced`,
+        `${prefix}processing-followup`,
+        `${prefix}processing-expired`,
+      ],
+      { force: true, resetAttempts: true, now, db },
+    );
+
+    const readQueuedForFeed = (feedId: string) =>
+      db
+        .prepare(
+          `SELECT id, attempts, error_message, scheduled_at, payload, result
+           FROM jobs
+           WHERE type = 'feed_fetch'
+             AND status = 'queued'
+             AND json_extract(payload, '$.feedId') = ?`,
+        )
+        .get(feedId) as
+        | {
+            id: string;
+            attempts: number;
+            error_message: string;
+            scheduled_at: number | null;
+            payload: string;
+            result: string;
+          }
+        | undefined;
+
+    // Assert fresh-failed preserved failedFloorFresh
+    const freshFailed = readQueuedForFeed(`${prefix}fresh-failed`);
+    expect(freshFailed?.scheduled_at).toBe(failedFloorFresh);
+    expect(JSON.parse(freshFailed?.result ?? '{}')).toEqual({
+      retryAt: failedFloorFresh,
+    });
+
+    // Assert fresh-ignored & fresh-clean scheduled at now with '{}'
+    const freshIgnored = readQueuedForFeed(`${prefix}fresh-ignored`);
+    expect(freshIgnored?.scheduled_at).toBe(now);
+    expect(freshIgnored?.result).toBe('{}');
+
+    const freshClean = readQueuedForFeed(`${prefix}fresh-clean`);
+    expect(freshClean?.scheduled_at).toBe(now);
+    expect(freshClean?.result).toBe('{}');
+
+    // Assert queued-unforced raised scheduled_at & set result.retryAt while preserving attempts & error_message
+    const queuedUnforced = readQueuedForFeed(`${prefix}queued-unforced`);
+    expect(queuedUnforced?.id).toBe(`${prefix}job-queued-qu`);
+    expect(queuedUnforced?.scheduled_at).toBe(failedFloorQueuedUnforced);
+    expect(JSON.parse(queuedUnforced?.result ?? '{}')).toEqual({
+      retryAt: failedFloorQueuedUnforced,
+    });
+    expect(queuedUnforced?.attempts).toBe(2);
+    expect(queuedUnforced?.error_message).toBe('keep-this-error');
+
+    // Assert queued-forced merged queued retryAt and higher failed floor, reset attempts & cleared error
+    const queuedForced = readQueuedForFeed(`${prefix}queued-forced`);
+    expect(queuedForced?.id).toBe(`${prefix}job-queued-qf`);
+    expect(queuedForced?.scheduled_at).toBe(failedFloorQueuedForced);
+    expect(JSON.parse(queuedForced?.result ?? '{}')).toEqual({
+      retryAt: failedFloorQueuedForced,
+    });
+    expect(queuedForced?.attempts).toBe(0);
+    expect(queuedForced?.error_message).toBe('');
+    expect(JSON.parse(queuedForced?.payload ?? '{}')).toMatchObject({
+      feedId: `${prefix}queued-forced`,
+      force: true,
+    });
+
+    // Assert processing-followup merged failed and processing retryAt floors
+    const procFollowUp = readQueuedForFeed(`${prefix}processing-followup`);
+    expect(procFollowUp?.scheduled_at).toBe(processingFloor);
+    expect(JSON.parse(procFollowUp?.result ?? '{}')).toEqual({
+      retryAt: processingFloor,
+    });
+    expect(JSON.parse(procFollowUp?.payload ?? '{}')).toMatchObject({
+      feedId: `${prefix}processing-followup`,
+      force: true,
+    });
+
+    // Assert processing-expired ignored expired processing retryAt
+    const procExpired = readQueuedForFeed(`${prefix}processing-expired`);
+    expect(procExpired?.scheduled_at).toBe(now);
+    expect(procExpired?.result).toBe('{}');
+
+    // Now test supersedeProcessing: true invalidates failed floor and clears queued floor
+    enqueueFeedFetchBatch([`${prefix}supersede`], {
+      force: true,
+      supersedeProcessing: true,
+      now,
+      db,
+    });
+
+    const supersededFailed = db
+      .prepare('SELECT result FROM jobs WHERE id = ?')
+      .get(`${prefix}job-failed-sup`) as { result: string };
+    expect(JSON.parse(supersededFailed.result)).toMatchObject({
+      reason: 'superseded',
+      retryAt: failedFloorSupersede,
+    });
+
+    const supersededQueued = readQueuedForFeed(`${prefix}supersede`);
+    expect(supersededQueued?.scheduled_at).toBe(now);
+    expect(JSON.parse(supersededQueued?.result ?? '{}')).toEqual({});
+    expect(supersededQueued?.attempts).toBe(0);
+    expect(JSON.parse(supersededQueued?.payload ?? '{}')).toMatchObject({
+      feedId: `${prefix}supersede`,
+      force: true,
+      supersedeProcessing: true,
+    });
+
+    // Verify EXPLAIN QUERY PLAN after ANALYZE on a populated jobs table for both non-superseding and superseding paths
+    db.transaction(() => {
+      for (let i = 0; i < 200; i++) {
+        insJob.run(
+          `${prefix}filler-${i}`,
+          i % 2 === 0 ? 'completed' : 'failed',
+          JSON.stringify({ feedId: `${prefix}filler-feed-${i % 40}` }),
+          '{}',
+          '',
+          1,
+          now - 60_000,
+          now - 30_000,
+          now - 90_000,
+        );
+      }
+    })();
+    db.exec('ANALYZE');
+    const capturedPlans: Array<{ sql: string; details: string[] }> = [];
+    const origPrepare = db.prepare.bind(db);
+    const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      const stmt = origPrepare(sql);
+      const trimmed = sql.trim();
+      const canExplain = /^(SELECT|UPDATE|DELETE)\b/i.test(trimmed);
+      const recordPlan = (args: unknown[]) => {
+        if (!canExplain) return;
+        const planRows = origPrepare(`EXPLAIN QUERY PLAN ${trimmed}`).all(
+          ...args,
+        ) as Array<{ detail: string }>;
+        capturedPlans.push({
+          sql: trimmed,
+          details: planRows.map((r) => r.detail),
+        });
+      };
+      return new Proxy(stmt, {
+        get(target, prop, receiver) {
+          const val = Reflect.get(target, prop, receiver);
+          if (
+            typeof val === 'function' &&
+            (prop === 'run' || prop === 'get' || prop === 'all')
+          ) {
+            return (...args: unknown[]) => {
+              recordPlan(args);
+              return (val as (...a: unknown[]) => unknown).apply(target, args);
+            };
+          }
+          return typeof val === 'function' ? val.bind(target) : val;
+        },
+      });
+    }) as typeof db.prepare);
+
+    try {
+      enqueueFeedFetchBatch([`${prefix}fresh-failed`, `${prefix}fresh-clean`], {
+        force: true,
+        now,
+        db,
+      });
+      enqueueFeedFetchBatch([`${prefix}supersede`], {
+        force: true,
+        supersedeProcessing: true,
+        now,
+        db,
+      });
+    } finally {
+      prepareSpy.mockRestore();
+    }
+
+    expect(capturedPlans.length).toBeGreaterThanOrEqual(4);
+    for (const plan of capturedPlans) {
+      for (const detail of plan.details) {
+        expect(detail, `Unexpected SCAN jobs in:\n${plan.sql}`).not.toMatch(
+          /\bSCAN (?:jobs|j)\b/,
+        );
+      }
+    }
+    expect(
+      capturedPlans.some(
+        (p) =>
+          p.sql.includes("j.status = 'failed'") &&
+          p.details.some((d) => d.includes('idx_jobs_feed_latest')),
+      ),
+    ).toBe(true);
+    expect(
+      capturedPlans.some(
+        (p) =>
+          p.sql.includes('UPDATE jobs') &&
+          p.sql.includes("'superseded'") &&
+          p.details.some((d) => d.includes('idx_jobs_feed_latest')),
+      ),
+    ).toBe(true);
+  });
 });

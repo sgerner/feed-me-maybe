@@ -2437,6 +2437,118 @@ function supersedeFailedFeedRetryFloors(
   ).run(FEED_FETCH_JOB_TYPE, feedId, now);
 }
 
+function readUnexpiredFailedFeedRetryAtBatch(
+  db: DbConnection,
+  feedIds: string[],
+  now: number,
+): Map<string, number> {
+  const retryFloorByFeedId = new Map<string, number>();
+  for (
+    let offset = 0;
+    offset < feedIds.length;
+    offset += BATCH_ARTICLE_SELECT_CHUNK_SIZE
+  ) {
+    const chunk = feedIds.slice(
+      offset,
+      offset + BATCH_ARTICLE_SELECT_CHUNK_SIZE,
+    );
+    const rows = db
+      .prepare(
+        `
+          SELECT CASE WHEN json_valid(j.payload) = 1
+                      THEN json_extract(j.payload, '$.feedId') END AS feed_id,
+                 MAX(
+                   CASE
+                     WHEN json_valid(j.result) = 1
+                     THEN CAST(json_extract(j.result, '$.retryAt') AS INTEGER)
+                   END
+                 ) AS max_retry_at
+          FROM json_each(?) je
+          CROSS JOIN jobs j
+            ON j.type = ?
+           AND j.status = 'failed'
+           AND CASE WHEN json_valid(j.payload) = 1
+                    THEN json_extract(j.payload, '$.feedId') END = +je.value
+          WHERE COALESCE(
+                  CASE WHEN json_valid(j.result) = 1
+                       THEN json_extract(j.result, '$.permanent') END,
+                  0
+                ) != 1
+            AND COALESCE(
+                  CASE WHEN json_valid(j.result) = 1
+                       THEN json_extract(j.result, '$.reason') END,
+                  ''
+                ) != 'superseded'
+            AND COALESCE(
+                  CASE WHEN json_valid(j.result) = 1
+                       THEN CAST(json_extract(j.result, '$.retryAt') AS INTEGER) END,
+                  0
+                ) > ?
+          GROUP BY feed_id
+        `,
+      )
+      .all(JSON.stringify(chunk), FEED_FETCH_JOB_TYPE, now) as Array<{
+      feed_id: string | null;
+      max_retry_at: number | null;
+    }>;
+    for (const row of rows) {
+      if (!row.feed_id) continue;
+      const retryAt = parseRetryAt(row.max_retry_at ?? undefined);
+      if (retryAt !== undefined && retryAt > now) {
+        const merged = mergeRetryAt(
+          retryFloorByFeedId.get(row.feed_id),
+          retryAt,
+        );
+        if (merged !== undefined) {
+          retryFloorByFeedId.set(row.feed_id, merged);
+        }
+      }
+    }
+  }
+  return retryFloorByFeedId;
+}
+
+function supersedeFailedFeedRetryFloorsBatch(
+  db: DbConnection,
+  feedIds: string[],
+  now: number,
+): void {
+  for (
+    let offset = 0;
+    offset < feedIds.length;
+    offset += BATCH_ARTICLE_SELECT_CHUNK_SIZE
+  ) {
+    const chunk = feedIds.slice(
+      offset,
+      offset + BATCH_ARTICLE_SELECT_CHUNK_SIZE,
+    );
+    db.prepare(
+      `
+        UPDATE jobs
+        SET result = CASE
+              WHEN json_valid(result) = 1
+              THEN json_set(result, '$.reason', 'superseded')
+              ELSE '{"reason":"superseded"}'
+            END
+        WHERE rowid IN (
+          SELECT j.rowid
+          FROM json_each(?) je
+          CROSS JOIN jobs j
+            ON j.type = ?
+           AND j.status = 'failed'
+           AND CASE WHEN json_valid(j.payload) = 1
+                    THEN json_extract(j.payload, '$.feedId') END = +je.value
+          WHERE COALESCE(
+                  CASE WHEN json_valid(j.result) = 1
+                       THEN CAST(json_extract(j.result, '$.retryAt') AS INTEGER) END,
+                  0
+                ) > ?
+        )
+      `,
+    ).run(JSON.stringify(chunk), FEED_FETCH_JOB_TYPE, now);
+  }
+}
+
 function enqueueJob(
   type: string,
   payload: JobPayload,
@@ -2726,6 +2838,13 @@ export function enqueueFeedFetchBatch(
   const pendingFollowUpIds: string[] = [];
 
   const runBatch = (): number => {
+    if (supersedeProcessing) {
+      supersedeFailedFeedRetryFloorsBatch(db, uniqueFeedIds, now);
+    }
+    const failedRetryFloorByFeedId = !supersedeProcessing
+      ? readUnexpiredFailedFeedRetryAtBatch(db, uniqueFeedIds, now)
+      : new Map<string, number>();
+
     type ActiveFeedJobRow = {
       id: string;
       status: string;
@@ -2784,9 +2903,20 @@ export function enqueueFeedFetchBatch(
       payload: string;
       result: string;
     }> = [];
-    const inserts: Array<{ id: string; payload: FeedFetchJobPayload }> = [];
+    const queuedFloorUpdates: Array<{
+      id: string;
+      scheduledAt: number;
+      result: string;
+    }> = [];
+    const inserts: Array<{
+      id: string;
+      payload: FeedFetchJobPayload;
+      scheduledAt: number;
+      result: string;
+    }> = [];
 
     for (const feedId of uniqueFeedIds) {
+      const failedFeedRetryFloor = failedRetryFloorByFeedId.get(feedId);
       const existingProcessing = firstProcessingByFeedId.get(feedId);
       const existingQueued = firstQueuedByFeedId.get(feedId);
 
@@ -2796,7 +2926,7 @@ export function enqueueFeedFetchBatch(
           const parsedResult = parseJsonObject(existingQueued.result);
           const rawRetryFloor = supersedeProcessing
             ? undefined
-            : parseRetryAt(parsedResult.retryAt);
+            : mergeRetryAt(parsedResult.retryAt, failedFeedRetryFloor);
           const existingSchedule =
             existingQueued.scheduled_at == null
               ? now
@@ -2822,6 +2952,25 @@ export function enqueueFeedFetchBatch(
             payload: JSON.stringify(nextPayload),
             result: JSON.stringify(nextResult),
           });
+        } else if (
+          failedFeedRetryFloor !== undefined &&
+          (existingQueued.scheduled_at == null
+            ? 0
+            : Number(existingQueued.scheduled_at)) < failedFeedRetryFloor
+        ) {
+          const parsedResult = parseJsonObject(existingQueued.result);
+          const nextRetryFloor =
+            mergeRetryAt(parsedResult.retryAt, failedFeedRetryFloor) ??
+            failedFeedRetryFloor;
+          const nextResult: Record<string, unknown> = {
+            ...parsedResult,
+            retryAt: nextRetryFloor,
+          };
+          queuedFloorUpdates.push({
+            id: existingQueued.id,
+            scheduledAt: nextRetryFloor,
+            result: JSON.stringify(nextResult),
+          });
         }
         if (existingProcessing && (forceRefresh || supersedeProcessing)) {
           pendingFollowUpIds.push(existingQueued.id);
@@ -2838,26 +2987,38 @@ export function enqueueFeedFetchBatch(
         if (!canFollowUpProcessing) {
           continue;
         }
-        const followUpId = crypto.randomUUID();
-        pendingFollowUpIds.push(followUpId);
-        inserts.push({
-          id: followUpId,
-          payload: {
-            feedId,
-            ...(forceRefresh ? { force: true } : {}),
-            ...(supersedeProcessing ? { supersedeProcessing: true } : {}),
-          },
-        });
-        continue;
       }
 
+      const processingRetryAt =
+        !supersedeProcessing && existingProcessing
+          ? parseRetryAt(parseJsonObject(existingProcessing.result).retryAt)
+          : undefined;
+      const activeProcessingRetryFloor =
+        processingRetryAt !== undefined && processingRetryAt > now
+          ? processingRetryAt
+          : undefined;
+      const insertRetryFloor = !supersedeProcessing
+        ? mergeRetryAt(failedFeedRetryFloor, activeProcessingRetryFloor)
+        : undefined;
+      const effectiveInsertScheduledAt = Math.max(now, insertRetryFloor ?? 0);
+      const insertResult =
+        insertRetryFloor !== undefined
+          ? JSON.stringify({ retryAt: insertRetryFloor })
+          : '{}';
+
+      const jobId = crypto.randomUUID();
+      if (existingProcessing) {
+        pendingFollowUpIds.push(jobId);
+      }
       inserts.push({
-        id: crypto.randomUUID(),
+        id: jobId,
         payload: {
           feedId,
           ...(forceRefresh ? { force: true } : {}),
           ...(supersedeProcessing ? { supersedeProcessing: true } : {}),
         },
+        scheduledAt: effectiveInsertScheduledAt,
+        result: insertResult,
       });
     }
 
@@ -2888,12 +3049,36 @@ export function enqueueFeedFetchBatch(
 
     for (
       let offset = 0;
+      offset < queuedFloorUpdates.length;
+      offset += BATCH_JOB_INSERT_CHUNK_SIZE
+    ) {
+      const chunk = queuedFloorUpdates.slice(
+        offset,
+        offset + BATCH_JOB_INSERT_CHUNK_SIZE,
+      );
+      db.prepare(
+        `
+          UPDATE jobs
+          SET scheduled_at = MAX(
+                COALESCE(scheduled_at, 0),
+                CAST(json_extract(u.value, '$.scheduledAt') AS INTEGER)
+              ),
+              result = json_extract(u.value, '$.result')
+          FROM json_each(?) AS u
+          WHERE jobs.id = json_extract(u.value, '$.id')
+            AND +jobs.status = 'queued'
+        `,
+      ).run(JSON.stringify(chunk));
+    }
+
+    for (
+      let offset = 0;
       offset < inserts.length;
       offset += BATCH_JOB_INSERT_CHUNK_SIZE
     ) {
       const chunk = inserts.slice(offset, offset + BATCH_JOB_INSERT_CHUNK_SIZE);
       const valuesSql = chunk
-        .map(() => "(?, ?, 'queued', ?, '{}', '', 0, ?, ?, ?)")
+        .map(() => "(?, ?, 'queued', ?, ?, '', 0, ?, ?, ?)")
         .join(', ');
       const params: Array<string | number> = [];
       for (const entry of chunk) {
@@ -2901,8 +3086,9 @@ export function enqueueFeedFetchBatch(
           entry.id,
           FEED_FETCH_JOB_TYPE,
           JSON.stringify(entry.payload),
+          entry.result,
           maxAttempts,
-          now,
+          entry.scheduledAt,
           now,
         );
       }
