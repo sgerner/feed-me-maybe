@@ -44,10 +44,17 @@ docker run -d \
   --name feed-me-maybe \
   -p 3000:3000 \
   -e APP_PASSWORD=your-strong-password \
+  -e ORIGIN=http://localhost:3000 \
   -v feed-me-maybe-data:/app/data \
   --restart unless-stopped \
   feed-me-maybe
 ```
+
+Because the Docker image keeps `ORIGIN` unset for reverse proxies and
+`@sveltejs/adapter-node` assumes `https:` when neither `ORIGIN` nor
+`X-Forwarded-Proto` is set, plain-HTTP `docker run` setups must set `ORIGIN` to
+the exact URL opened in the browser (for example `http://localhost:3000` or
+`http://192.168.1.50:3000`).
 
 ### Docker Compose
 
@@ -68,23 +75,24 @@ The `docker-compose.yml` defines:
 
 - A named volume `feed-me-maybe-data` mounted at `/app/data` inside the container
 - Port mapping from `${PORT:-3000}` on the host to `3000` in the container
+- Default `ORIGIN=${ORIGIN:-http://localhost:${PORT:-3000}}` for local plain-HTTP browser sign-in (set `ORIGIN` in `.env` when accessing via a LAN IP/hostname or reverse proxy)
 - `restart: unless-stopped` for automatic recovery
 
 ## Environment Variables Reference
 
-| Variable                | Required                        | Default                                                                   | Description                                                                                                                                               |
-| ----------------------- | ------------------------------- | ------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `APP_PASSWORD`          | **Yes**                         | —                                                                         | Password for application access. Must be set or login will fail.                                                                                          |
-| `ORIGIN`                | Recommended                     | —                                                                         | Public URL of the app (e.g. `https://feed.example.com`). Required for CSRF protection when behind a reverse proxy.                                        |
-| `DATABASE_URL`          | No                              | `./data/feed-me-maybe.db` (local) / `/app/data/feed-me-maybe.db` (Docker) | Path to the SQLite database file. Already set in the Docker image; only override if you need a different location.                                        |
-| `HOST`                  | No                              | `0.0.0.0`                                                                 | Network interface to bind the server to.                                                                                                                  |
-| `PORT`                  | No                              | `3000`                                                                    | HTTP port to listen on.                                                                                                                                   |
-| `APP_SECRET`            | Required for AI/webhook secrets | —                                                                         | Random encryption key for AI provider and webhook secrets. Generate with `openssl rand -hex 32` and keep stable across deploys; there is no fallback key. |
-| `PROXY_BASE_URL`        | No                              | `https://feed-me-maybe-proxy.your-name.workers.dev`                       | Generic proxy worker URL used for feed fetching, Reddit comments, and other blocked requests. `REDDIT_BASE_URL` is still accepted as a legacy alias.      |
-| `TYPESAFE_API_KEY`      | No                              | —                                                                         | Jev ranking key; `JEV_API_KEY` is also accepted. In Docker Swarm, mount a secret at `/run/secrets/typesafe_api_key`.                                      |
-| `TYPESAFE_API_KEY_FILE` | No                              | —                                                                         | Path to a file containing the Jev ranking key.                                                                                                            |
-| `SUBQ_API_KEY`          | No                              | —                                                                         | SubQ Snap ranking key.                                                                                                                                    |
-| `SUBQ_API_KEY_FILE`     | No                              | —                                                                         | Path to a file containing the SubQ key; `/run/secrets/subq_api_key` is checked by default.                                                                |
+| Variable                | Required                        | Default                                                                   | Description                                                                                                                                                                                                          |
+| ----------------------- | ------------------------------- | ------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `APP_PASSWORD`          | **Yes**                         | —                                                                         | Password for application access. Must be set or login will fail.                                                                                                                                                     |
+| `ORIGIN`                | Recommended                     | — (`http://localhost:${PORT:-3000}` in Docker Compose)                    | Browser-facing URL of the app (e.g. `http://localhost:3000` or `https://feed.example.com`). Required for plain-HTTP `docker run` and LAN access; when unset in Docker, `X-Forwarded-*` headers determine the origin. |
+| `DATABASE_URL`          | No                              | `./data/feed-me-maybe.db` (local) / `/app/data/feed-me-maybe.db` (Docker) | Path to the SQLite database file. Already set in the Docker image; only override if you need a different location.                                                                                                   |
+| `HOST`                  | No                              | `0.0.0.0`                                                                 | Network interface to bind the server to.                                                                                                                                                                             |
+| `PORT`                  | No                              | `3000`                                                                    | HTTP port to listen on.                                                                                                                                                                                              |
+| `APP_SECRET`            | Required for AI/webhook secrets | —                                                                         | Random encryption key for AI provider and webhook secrets. Generate with `openssl rand -hex 32` and keep stable across deploys; there is no fallback key.                                                            |
+| `PROXY_BASE_URL`        | No                              | `https://feed-me-maybe-proxy.your-name.workers.dev`                       | Generic proxy worker URL used for feed fetching, Reddit comments, and other blocked requests. `REDDIT_BASE_URL` is still accepted as a legacy alias.                                                                 |
+| `TYPESAFE_API_KEY`      | No                              | —                                                                         | Jev ranking key; `JEV_API_KEY` is also accepted. In Docker Swarm, mount a secret at `/run/secrets/typesafe_api_key`.                                                                                                 |
+| `TYPESAFE_API_KEY_FILE` | No                              | —                                                                         | Path to a file containing the Jev ranking key.                                                                                                                                                                       |
+| `SUBQ_API_KEY`          | No                              | —                                                                         | SubQ Snap ranking key.                                                                                                                                                                                               |
+| `SUBQ_API_KEY_FILE`     | No                              | —                                                                         | Path to a file containing the SubQ key; `/run/secrets/subq_api_key` is checked by default.                                                                                                                           |
 
 Choose Jev or SubQ Snap in **Settings → General → Article ranking provider**.
 The setting defaults to Jev. The page reports key availability without
@@ -111,6 +119,15 @@ protected.
 When feeds or article/comments pages need to bypass IP-based blocking, deploy the Cloudflare worker in `reddit-proxy/` and set `PROXY_BASE_URL` to the resulting URL. The worker accepts the target URL through `?url=...` and also keeps legacy Reddit path behavior for older deployments.
 
 ## Reverse Proxy Configuration
+
+The Docker image sets `PROTOCOL_HEADER=x-forwarded-proto`,
+`HOST_HEADER=x-forwarded-host`, and `PORT_HEADER=x-forwarded-port` while leaving
+`ORIGIN` unset (and unsetting blank `ORIGIN=""` values in `docker-entrypoint.sh`).
+Standalone containers behind CapRover, Caddy, or Nginx derive HTTPS origins and
+`Secure` cookies from forwarded headers automatically. If you deploy via
+`docker-compose.yml` behind a reverse proxy, set `ORIGIN=https://rss.example.com`
+in `.env` so Compose's `http://localhost:${PORT:-3000}` default does not override
+the public origin.
 
 ### Caddy
 
@@ -181,6 +198,7 @@ docker run -d \
   --name feed-me-maybe \
   -p 3000:3000 \
   -e APP_PASSWORD=your-strong-password \
+  -e ORIGIN=http://localhost:3000 \
   -v /path/on/host/data:/app/data \
   feed-me-maybe
 ```
