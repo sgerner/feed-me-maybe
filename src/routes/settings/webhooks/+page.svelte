@@ -1367,8 +1367,7 @@
         <legend class="font-medium opacity-80">Events (required)</legend>
         <p id="webhook-events-help" class="text-xs opacity-60">
           Choose at least one event to receive. Include
-          <code>Send to External Service</code> for on-demand outbound saves (<kbd
-          >
+          <code>Send to External Service</code> for on-demand outbound saves (<kbd>
             Shift + S
           </kbd>).
         </p>

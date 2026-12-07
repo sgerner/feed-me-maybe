@@ -348,16 +348,16 @@ beforeAll(async () => {
     },
   });
 
-  const selectProto = Object.getPrototypeOf(
+  const selectElementProto = Object.getPrototypeOf(
     domDocument.createElement('select'),
   ) as HTMLSelectElement;
-  Object.defineProperty(selectProto, 'options', {
+  Object.defineProperty(selectElementProto, 'options', {
     configurable: true,
     get(this: HTMLSelectElement) {
       return Array.from(this.querySelectorAll('option'));
     },
   });
-  Object.defineProperty(selectProto, 'value', {
+  Object.defineProperty(selectElementProto, 'value', {
     configurable: true,
     get(this: HTMLSelectElement) {
       const options = Array.from(
@@ -1473,12 +1473,12 @@ describe('settings webhooks page disclosure and focus management', () => {
     await flushUi();
     expect(domDocument.activeElement).toBe(editAddHeaderBtn);
 
-    // Checking "Clear stored encrypted headers on save" sets aria-disabled without blurring
+    // Checking "Clear stored custom headers on save" sets aria-disabled without blurring
     const clearHeadersCheckbox = Array.from(
       editForm.querySelectorAll('input[type="checkbox"]'),
     ).find((cb) =>
       cb.parentElement?.textContent?.includes(
-        'Clear stored encrypted headers on save',
+        'Clear stored custom headers on save',
       ),
     ) as HTMLInputElement;
     toggleCheckbox(clearHeadersCheckbox, true);
