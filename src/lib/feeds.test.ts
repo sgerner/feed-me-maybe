@@ -18,11 +18,15 @@ vi.mock('#lib/offline/index.ts', () => ({
 
 import {
   buildFeedFirstPageHref,
+  buildOpmlExportHref,
   cancelFeedSync,
   formatClearFeedResultToast,
   formatSavedBookmarkDeleteWarning,
   getFeedSyncAnnouncement,
+  importOpmlUrl,
+  importOpmlUrlWithToasts,
   importOpmlWithToasts,
+  isDormantFeed,
   isErroredFeed,
   openOpmlImportPicker,
   reconcileOpmlOfflineCache,
@@ -31,11 +35,18 @@ import {
   syncFeed,
   syncFeeds,
 } from './feeds';
+import { sanitizeExternalHttpUrl } from './redirect-banner';
+
+type MockFileEntry = {
+  text: () => Promise<string>;
+  arrayBuffer?: () => Promise<ArrayBuffer>;
+  type?: string;
+};
 
 type MockFileInput = {
   type: string;
   accept: string;
-  files: Array<{ text: () => Promise<string> }> | null;
+  files: Array<MockFileEntry> | null;
   onchange: (() => Promise<void>) | null;
   click: ReturnType<typeof vi.fn>;
 };
@@ -359,6 +370,133 @@ describe('shared OPML import client helpers', () => {
     );
     expect(mocks.refreshOfflineArticleBodies).toHaveBeenCalledTimes(2);
     expect(onImported).toHaveBeenCalledTimes(4);
+  });
+
+  it('decodes ISO-8859-1, windows-1252, and UTF-16 OPML uploads via openOpmlImportPicker with zero U+FFFD replacement characters', async () => {
+    const { inputs } = setupMockDocument();
+
+    const makeByteFile = (bytes: Uint8Array, type = 'text/x-opml') => ({
+      type,
+      arrayBuffer: async () =>
+        bytes.buffer.slice(
+          bytes.byteOffset,
+          bytes.byteOffset + bytes.byteLength,
+        ) as ArrayBuffer,
+      text: async () => new TextDecoder('utf-8').decode(bytes),
+    });
+
+    // 1. ISO-8859-1 OPML upload
+    const isoXml =
+      '<?xml version="1.0" encoding="ISO-8859-1"?><opml version="2.0"><body><outline text="Caf\xe9 M\xfcnchner \xdcbersicht" xmlUrl="https://iso.example/rss"/></body></opml>';
+    const isoBytes = Uint8Array.from(isoXml, (c) => c.charCodeAt(0));
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        imported: 1,
+        added: 1,
+        updated: 0,
+        unchanged: 0,
+        errors: [],
+      }),
+    );
+    openOpmlImportPicker();
+    inputs[0]!.files = [makeByteFile(isoBytes)];
+    await inputs[0]!.onchange?.();
+
+    const isoSent = JSON.parse(
+      String(mocks.fetchWithCsrf.mock.calls[0]?.[1]?.body),
+    ) as { opml: string };
+    expect(isoSent.opml).toContain('Café Münchner Übersicht');
+    expect(isoSent.opml).not.toContain('\uFFFD');
+
+    // 2. windows-1252 OPML upload (0x92 ’, 0x96 –, accented chars)
+    const winPrefix =
+      '<?xml version="1.0" encoding="windows-1252"?><opml version="2.0"><body><outline text="';
+    const winSuffix = '" xmlUrl="https://cp1252.example/rss"/></body></opml>';
+    const winBytes = new Uint8Array([
+      ...Array.from(winPrefix, (c) => c.charCodeAt(0)),
+      0x4c,
+      0x92,
+      0xc9,
+      0x63,
+      0x68,
+      0x6f,
+      0x20,
+      0x96,
+      0x20,
+      0xc9,
+      0x64,
+      0x69,
+      0x74,
+      0x69,
+      0x6f,
+      0x6e,
+      ...Array.from(winSuffix, (c) => c.charCodeAt(0)),
+    ]);
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        imported: 1,
+        added: 1,
+        updated: 0,
+        unchanged: 0,
+        errors: [],
+      }),
+    );
+    openOpmlImportPicker();
+    inputs[1]!.files = [makeByteFile(winBytes)];
+    await inputs[1]!.onchange?.();
+
+    const winSent = JSON.parse(
+      String(mocks.fetchWithCsrf.mock.calls[1]?.[1]?.body),
+    ) as { opml: string };
+    expect(winSent.opml).toContain('L’Écho – Édition');
+    expect(winSent.opml).not.toContain('\uFFFD');
+
+    // 3. Remote OPML URL import helper & export href builder
+    mocks.fetchWithCsrf.mockResolvedValueOnce(
+      Response.json({
+        imported: 2,
+        added: 2,
+        updated: 0,
+        unchanged: 0,
+        errors: [],
+        warnings: [
+          'Ignored invalid fmmCssSelector on https://warn.example/rss',
+        ],
+      }),
+    );
+    const onResult = vi.fn();
+    await importOpmlUrlWithToasts('  https://public.example/feeds.opml  ', {
+      userScope: 'admin',
+      onResult,
+    });
+    expect(mocks.fetchWithCsrf).toHaveBeenLastCalledWith('/api/opml/import', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: 'https://public.example/feeds.opml' }),
+    });
+    expect(onResult).toHaveBeenCalledWith(
+      expect.objectContaining({
+        added: 2,
+        warnings: [
+          'Ignored invalid fmmCssSelector on https://warn.example/rss',
+        ],
+      }),
+    );
+
+    // Blank URL is ignored without network call
+    await importOpmlUrl('   ');
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledTimes(3);
+
+    expect(buildOpmlExportHref()).toBe('/api/opml/export');
+    expect(buildOpmlExportHref({ status: 'active' })).toBe(
+      '/api/opml/export?status=active',
+    );
+    expect(
+      buildOpmlExportHref({ status: 'active', category: 'Tech & Science' }),
+    ).toBe('/api/opml/export?status=active&category=Tech+%26+Science');
+    expect(
+      buildOpmlExportHref({ status: 'active', feedIds: ['f1', 'f2'] }),
+    ).toBe('/api/opml/export?status=active&id=f1&id=f2');
   });
 
   it('handles HTTP JSON errors, non-JSON HTTP errors, 401 redirects, and network failures in toast mode', async () => {
@@ -1336,6 +1474,51 @@ describe('unified feed sync, URL, dialog, and health helpers', () => {
         last_fetch_status: 'error',
       }),
     ).toBe(true);
+  });
+
+  it('resolves dormant feed display status and sanitizes external publisher URLs', () => {
+    expect(
+      resolveFeedDisplayStatus({ enabled: 1, health_status: 'dormant' }),
+    ).toBe('dormant');
+    expect(
+      resolveFeedDisplayStatus({
+        enabled: 1,
+        is_dormant: true,
+        last_fetch_status: 'success',
+      }),
+    ).toBe('dormant');
+    expect(
+      isDormantFeed({
+        enabled: 1,
+        health_status: 'dormant',
+      }),
+    ).toBe(true);
+    expect(
+      isDormantFeed({
+        enabled: 0,
+        health_status: 'dormant',
+      }),
+    ).toBe(false);
+    expect(
+      isDormantFeed({
+        enabled: 1,
+        poll_suspended_reason: 'gone_410',
+        health_status: 'dormant',
+      }),
+    ).toBe(false);
+
+    expect(
+      sanitizeExternalHttpUrl('https://alice:hunter2@publisher.example/blog'),
+    ).toBe('https://publisher.example/blog');
+    expect(sanitizeExternalHttpUrl('http://publisher.example/news')).toBe(
+      'http://publisher.example/news',
+    );
+    expect(sanitizeExternalHttpUrl('javascript:alert(1)')).toBeNull();
+    expect(
+      sanitizeExternalHttpUrl('data:text/html,<script>alert(1)</script>'),
+    ).toBeNull();
+    expect(sanitizeExternalHttpUrl('file:///etc/passwd')).toBeNull();
+    expect(sanitizeExternalHttpUrl('')).toBeNull();
   });
 
   it('shows a single warning toast and issues no network request when manual syncFeeds or syncFeed runs offline', async () => {

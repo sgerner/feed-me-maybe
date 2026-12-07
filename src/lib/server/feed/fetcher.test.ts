@@ -3009,6 +3009,237 @@ describe('Feed Fetcher', () => {
     ]);
   });
 
+  it('prefers text/html in Accept during discovery to avoid GitHub 410s while keeping feed MIME priority for background polling', async () => {
+    const seenAccepts: Array<{ url: string; accept: string | null }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL, init?: RequestInit) => {
+        const target = String(input);
+        const headers = new Headers(init?.headers);
+        const accept = headers.get('accept');
+        seenAccepts.push({ url: target, accept });
+
+        if (target === 'https://github.com/torvalds') {
+          const htmlIdx = accept?.indexOf('text/html') ?? -1;
+          const atomIdx = accept?.indexOf('application/atom+xml') ?? -1;
+          if (atomIdx !== -1 && (htmlIdx === -1 || atomIdx < htmlIdx)) {
+            return new Response('Gone', { status: 410 });
+          }
+          return new Response(
+            '<!doctype html><html><head><link rel="alternate" type="application/atom+xml" title="Atom" href="/torvalds.atom"></head></html>',
+            { headers: { 'content-type': 'text/html; charset=utf-8' } },
+          );
+        }
+        if (target === 'https://github.com/torvalds.atom') {
+          return new Response(
+            '<feed xmlns="http://www.w3.org/2005/Atom"><title>torvalds’s Activity</title></feed>',
+            { headers: { 'content-type': 'application/atom+xml' } },
+          );
+        }
+        throw new Error(`Unexpected fetch: ${target}`);
+      }),
+    );
+
+    const { fetchFeed } = await import('./fetcher');
+    const discovered = await fetchFeed('https://github.com/torvalds', {
+      discover: true,
+    });
+    expect(discovered.success).toBe(true);
+    expect(discovered.subscriptionUrl).toBe('https://github.com/torvalds.atom');
+    expect(seenAccepts[0]?.accept?.startsWith('text/html')).toBe(true);
+    expect(seenAccepts[1]?.accept?.startsWith('application/rss+xml')).toBe(
+      true,
+    );
+  });
+
+  it('ignores WordPress wp-json and oEmbed link tags and probes standard same-origin fallback paths with bounded concurrency', async () => {
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const requestedUrls: string[] = [];
+    const seenAuthByUrl = new Map<string, string | null>();
+
+    const wpHtml = `<!doctype html>
+      <html>
+        <head>
+          <title>Untagged WordPress Site</title>
+          <link rel="https://api.w.org/" href="https://wpblog.example/wp-json/" />
+          <link rel="alternate" type="application/json" href="https://wpblog.example/wp-json/wp/v2/posts" />
+          <link rel="alternate" type="application/json" href="https://wpblog.example/?rest_route=/wp/v2/pages/2" />
+          <link rel="alternate" type="application/json+oembed" href="https://wpblog.example/wp-json/oembed/1.0/embed?url=https%3A%2F%2Fwpblog.example%2F" />
+          <link rel="alternate" type="text/xml+oembed" href="https://wpblog.example/wp-json/oembed/1.0/embed?format=xml" />
+        </head>
+        <body><p>Welcome</p></body>
+      </html>`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL, init?: RequestInit) => {
+        const target = String(input);
+        const headers = new Headers(init?.headers);
+        requestedUrls.push(target);
+        seenAuthByUrl.set(target, headers.get('authorization'));
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        inFlight -= 1;
+
+        if (target === 'https://wpblog.example/subpage') {
+          return new Response(wpHtml, {
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          });
+        }
+        if (target === 'https://wpblog.example/feed.xml') {
+          return new Response(
+            '<rss version="2.0"><channel><title>WP Blog RSS</title></channel></rss>',
+            { headers: { 'content-type': 'application/rss+xml' } },
+          );
+        }
+        if (target === 'https://wpblog.example/feed.json') {
+          return new Response(null, {
+            status: 302,
+            headers: { location: 'https://cdn.other-origin.example/feed.json' },
+          });
+        }
+        if (target === 'https://cdn.other-origin.example/feed.json') {
+          return Response.json({
+            version: 'https://jsonfeed.org/version/1.1',
+            title: 'WP Blog JSON',
+            items: [],
+          });
+        }
+        return new Response('Not Found', { status: 404 });
+      }),
+    );
+
+    const { fetchFeed } = await import('./fetcher');
+    const result = await fetchFeed('https://wpblog.example/subpage', {
+      discover: true,
+      authorization: 'Basic dXNlcjpwYXNz',
+    });
+
+    expect(result.success).toBe(true);
+    expect(maxInFlight).toBeLessThanOrEqual(4);
+    expect(requestedUrls).not.toContain(
+      'https://wpblog.example/wp-json/wp/v2/posts',
+    );
+    expect(result.subscriptionUrl).toBe('https://wpblog.example/feed.xml');
+    expect(result.discoveredFeeds?.map((f) => f.url)).toEqual([
+      'https://wpblog.example/feed.xml',
+      'https://wpblog.example/feed.json',
+    ]);
+    // Same-origin probes keep credentials; cross-origin redirect strips Authorization
+    expect(seenAuthByUrl.get('https://wpblog.example/feed.xml')).toBe(
+      'Basic dXNlcjpwYXNz',
+    );
+    expect(
+      seenAuthByUrl.get('https://cdn.other-origin.example/feed.json'),
+    ).toBe(null);
+  });
+
+  it('adopts same-origin canonical self-declared URLs across RSS, Atom, and JSON Feed during discovery while ignoring cross-origin or item-level self links', async () => {
+    const rssWithSelf = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
+        <channel>
+          <title>Mastodon Negotiated Profile</title>
+          <atom:link href="https://social.example/@alice.rss" rel="self" type="application/rss+xml" />
+          <item>
+            <title>Post 1</title>
+            <link>https://social.example/@alice/1</link>
+            <atom:link href="https://social.example/@alice/item-self.rss" rel="self" />
+          </item>
+        </channel>
+      </rss>`;
+
+    const atomWithSelf = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Negotiated Atom Blog</title>
+        <link rel="alternate" type="text/html" href="https://atom.example/" />
+        <link rel="self" type="application/atom+xml" href="/index.atom" />
+      </feed>`;
+
+    const jsonWithSelf = JSON.stringify({
+      version: 'https://jsonfeed.org/version/1.1',
+      title: 'Negotiated JSON Blog',
+      home_page_url: 'https://json.example/',
+      feed_url: 'https://json.example/feed.json',
+      items: [],
+    });
+
+    const rssCrossOriginSelf = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
+        <channel>
+          <title>Cross Origin Self</title>
+          <atom:link href="https://evil.example/hijack.rss" rel="self" type="application/rss+xml" />
+          <item>
+            <title>Only Item Self</title>
+            <atom:link href="https://social.example/wrong-item.rss" rel="self" />
+          </item>
+        </channel>
+      </rss>`;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL) => {
+        const target = String(input);
+        if (target === 'https://social.example/@alice') {
+          return new Response(rssWithSelf, {
+            headers: { 'content-type': 'application/rss+xml' },
+          });
+        }
+        if (target === 'https://atom.example/about') {
+          return new Response(atomWithSelf, {
+            headers: { 'content-type': 'application/atom+xml' },
+          });
+        }
+        if (target === 'https://json.example/') {
+          return new Response(jsonWithSelf, {
+            headers: { 'content-type': 'application/feed+json' },
+          });
+        }
+        if (target === 'https://social.example/cross') {
+          return new Response(rssCrossOriginSelf, {
+            headers: { 'content-type': 'application/rss+xml' },
+          });
+        }
+        throw new Error(`Unexpected fetch: ${target}`);
+      }),
+    );
+
+    const { fetchFeed } = await import('./fetcher');
+
+    const rssDiscovered = await fetchFeed('https://social.example/@alice', {
+      discover: true,
+    });
+    expect(rssDiscovered.subscriptionUrl).toBe(
+      'https://social.example/@alice.rss',
+    );
+
+    // Background polling (discover omitted/false) preserves existing subscriptionUrl
+    const rssPolled = await fetchFeed('https://social.example/@alice');
+    expect(rssPolled.subscriptionUrl).toBe('https://social.example/@alice');
+
+    const atomDiscovered = await fetchFeed('https://atom.example/about', {
+      discover: true,
+    });
+    expect(atomDiscovered.subscriptionUrl).toBe(
+      'https://atom.example/index.atom',
+    );
+
+    const jsonDiscovered = await fetchFeed('https://json.example/', {
+      discover: true,
+    });
+    expect(jsonDiscovered.subscriptionUrl).toBe(
+      'https://json.example/feed.json',
+    );
+
+    const crossDiscovered = await fetchFeed('https://social.example/cross', {
+      discover: true,
+    });
+    expect(crossDiscovered.subscriptionUrl).toBe(
+      'https://social.example/cross',
+    );
+  });
+
   it('classifies Atom, JSON Feed, and WordPress teasers as summary while promoting multi-block RSS description essays to full', async () => {
     const wpRssXml = `<?xml version="1.0" encoding="UTF-8"?>
       <rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">

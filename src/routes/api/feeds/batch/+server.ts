@@ -10,7 +10,10 @@ import {
   CREDENTIALS_UNREADABLE_SUSPENDED_REASON,
   inspectStoredFeedSecrets,
 } from '#lib/server/feed-auth.ts';
-import { cancelActiveFetchLogsForFeeds } from '#lib/server/feed-management.ts';
+import {
+  cancelActiveFetchLogsForFeeds,
+  getAllFeedHealth,
+} from '#lib/server/feed-management.ts';
 import {
   cancelQueuedArticleWorkForFeeds,
   cancelQueuedCrawlWorkForFeeds,
@@ -248,19 +251,36 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     });
   }
 
-  if (
-    !Array.isArray(body.feedIds) ||
-    body.feedIds.length === 0 ||
-    body.feedIds.some((id) => typeof id !== 'string' || !id.trim())
-  ) {
-    return Response.json(
-      { error: 'feedIds must be a non-empty array of feed IDs' },
-      { status: 400 },
+  let resolvedFeedIds: string[];
+  if (body.feedIds === undefined && body.statusFilter === 'dormant') {
+    resolvedFeedIds = getAllFeedHealth(now)
+      .filter((entry) => entry.status === 'dormant')
+      .map((entry) => entry.feedId);
+    if (resolvedFeedIds.length === 0) {
+      return Response.json({
+        success: true,
+        action,
+        updated: 0,
+        ...(action === 'retry' || action === 'refresh' ? { queued: 0 } : {}),
+        ...(action === 'delete' ? { deletedArticleIds: [] } : {}),
+      });
+    }
+  } else {
+    if (
+      !Array.isArray(body.feedIds) ||
+      body.feedIds.length === 0 ||
+      body.feedIds.some((id) => typeof id !== 'string' || !id.trim())
+    ) {
+      return Response.json(
+        { error: 'feedIds must be a non-empty array of feed IDs' },
+        { status: 400 },
+      );
+    }
+    resolvedFeedIds = Array.from(
+      new Set(body.feedIds.map((id) => (id as string).trim())),
     );
   }
-  const feedIds = Array.from(
-    new Set(body.feedIds.map((id) => (id as string).trim())),
-  );
+  const feedIds = resolvedFeedIds;
   if (feedIds.length > MAX_BATCH_SIZE) {
     return Response.json(
       { error: `Cannot modify more than ${MAX_BATCH_SIZE} feeds at once` },
@@ -331,28 +351,64 @@ export const POST: RequestHandler = async ({ request, locals }) => {
               `
               UPDATE feeds
               SET enabled = 1,
-                  error_count = CASE WHEN enabled = 0 OR COALESCE(poll_suspended_reason, '') != '' THEN 0 ELSE error_count END,
-                  last_error = CASE WHEN enabled = 0 OR COALESCE(poll_suspended_reason, '') != '' THEN NULL ELSE last_error END,
-                  poll_suspended_reason = CASE WHEN enabled = 0 OR COALESCE(poll_suspended_reason, '') != '' THEN NULL ELSE poll_suspended_reason END,
-                  last_http_status = CASE WHEN enabled = 0 OR COALESCE(poll_suspended_reason, '') != '' THEN NULL ELSE last_http_status END,
-                  last_fetch_status = CASE WHEN (enabled = 0 OR COALESCE(poll_suspended_reason, '') != '') AND last_fetch_status = 'error' THEN 'never' ELSE last_fetch_status END,
+                  error_count = CASE
+                    WHEN poll_suspended_reason = ? THEN 0
+                    WHEN COALESCE(poll_suspended_reason, '') != '' THEN error_count
+                    WHEN enabled = 0 THEN 0
+                    ELSE error_count
+                  END,
+                  last_error = CASE
+                    WHEN poll_suspended_reason = ? THEN NULL
+                    WHEN COALESCE(poll_suspended_reason, '') != '' THEN last_error
+                    WHEN enabled = 0 THEN NULL
+                    ELSE last_error
+                  END,
+                  poll_suspended_reason = CASE
+                    WHEN poll_suspended_reason = ? THEN NULL
+                    ELSE poll_suspended_reason
+                  END,
+                  last_http_status = CASE
+                    WHEN poll_suspended_reason = ? THEN NULL
+                    ELSE last_http_status
+                  END,
+                  last_fetch_status = CASE
+                    WHEN poll_suspended_reason = ? AND last_fetch_status = 'error' THEN 'never'
+                    WHEN enabled = 0 AND COALESCE(poll_suspended_reason, '') = '' AND last_fetch_status = 'error' THEN 'never'
+                    ELSE last_fetch_status
+                  END,
                   updated_at = ?
               WHERE id IN (${readablePlaceholders})
                 AND (enabled = 0 OR COALESCE(poll_suspended_reason, '') != '')
             `,
             )
-            .run(now, ...readableIds).changes;
+            .run(
+              CREDENTIALS_UNREADABLE_SUSPENDED_REASON,
+              CREDENTIALS_UNREADABLE_SUSPENDED_REASON,
+              CREDENTIALS_UNREADABLE_SUSPENDED_REASON,
+              CREDENTIALS_UNREADABLE_SUSPENDED_REASON,
+              CREDENTIALS_UNREADABLE_SUSPENDED_REASON,
+              now,
+              ...readableIds,
+            ).changes;
 
+          const hasRemotePollSuspension = (
+            row: (typeof readableRows)[number],
+          ) =>
+            Boolean(
+              row.poll_suspended_reason &&
+              row.poll_suspended_reason !==
+                CREDENTIALS_UNREADABLE_SUSPENDED_REASON,
+            );
           const resumedDisabledIds = readableRows
-            .filter((row) => !row.enabled)
+            .filter((row) => !row.enabled && !hasRemotePollSuspension(row))
             .map((row) => row.id);
-          const resumedSuspendedRows = readableRows.filter((row) =>
-            Boolean(row.enabled),
+          const forcedFetchRows = readableRows.filter(
+            (row) => Boolean(row.enabled) || hasRemotePollSuspension(row),
           );
           if (resumedDisabledIds.length > 0) {
             reconcileResumedFeeds(resumedDisabledIds, { now, db });
           }
-          for (const suspendedRow of resumedSuspendedRows) {
+          for (const suspendedRow of forcedFetchRows) {
             enqueueFeedFetch(suspendedRow.id, {
               force: true,
               resetAttempts: true,
@@ -442,16 +498,41 @@ export const POST: RequestHandler = async ({ request, locals }) => {
             .prepare(
               `
               UPDATE feeds
-              SET error_count = 0,
-                  last_error = NULL,
-                  poll_suspended_reason = NULL,
-                  last_http_status = NULL,
-                  last_fetch_status = CASE WHEN last_fetch_status = 'error' THEN 'never' ELSE last_fetch_status END,
+              SET error_count = CASE
+                    WHEN poll_suspended_reason IN (?, 'error_limit') THEN 0
+                    WHEN COALESCE(poll_suspended_reason, '') != '' THEN error_count
+                    ELSE 0
+                  END,
+                  last_error = CASE
+                    WHEN poll_suspended_reason IN (?, 'error_limit') THEN NULL
+                    WHEN COALESCE(poll_suspended_reason, '') != '' THEN last_error
+                    ELSE NULL
+                  END,
+                  poll_suspended_reason = CASE
+                    WHEN poll_suspended_reason IN (?, 'error_limit') THEN NULL
+                    ELSE poll_suspended_reason
+                  END,
+                  last_http_status = CASE
+                    WHEN poll_suspended_reason IN (?, 'error_limit') THEN NULL
+                    ELSE last_http_status
+                  END,
+                  last_fetch_status = CASE
+                    WHEN (poll_suspended_reason IN (?, 'error_limit') OR COALESCE(poll_suspended_reason, '') = '') AND last_fetch_status = 'error' THEN 'never'
+                    ELSE last_fetch_status
+                  END,
                   updated_at = ?
               WHERE id IN (${readablePlaceholders}) AND enabled = 1
             `,
             )
-            .run(now, ...readableIds).changes;
+            .run(
+              CREDENTIALS_UNREADABLE_SUSPENDED_REASON,
+              CREDENTIALS_UNREADABLE_SUSPENDED_REASON,
+              CREDENTIALS_UNREADABLE_SUSPENDED_REASON,
+              CREDENTIALS_UNREADABLE_SUSPENDED_REASON,
+              CREDENTIALS_UNREADABLE_SUSPENDED_REASON,
+              now,
+              ...readableIds,
+            ).changes;
           for (const row of readableRows) {
             const job = enqueueFeedFetch(row.id, {
               force: true,

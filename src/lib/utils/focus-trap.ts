@@ -47,7 +47,7 @@ export type InitialFocusTiming = 'raf' | 'tick';
 export type AttachFocusTrapOptions = FocusTrapKeydownOptions & {
   initialFocus?: InitialFocusTarget;
   initialFocusTiming?: InitialFocusTiming;
-  restoreFocus?: boolean;
+  restoreFocus?: MaybeGetter<boolean>;
   previouslyFocused?: HTMLElement | null;
   fallbackFocus?: MaybeGetter<HTMLElement | null | undefined>;
   listenKeydown?: boolean;
@@ -175,10 +175,10 @@ export function attachFocusTrap(options: AttachFocusTrapOptions): () => void {
       : typeof document !== 'undefined'
         ? document
         : null;
-  const shouldRestoreFocus = options.restoreFocus ?? true;
+  const captureOpener = options.restoreFocus !== false;
   const opener =
     options.previouslyFocused ??
-    (shouldRestoreFocus
+    (captureOpener
       ? ((doc?.activeElement as HTMLElement | null) ?? null)
       : null);
   const initialFocus = options.initialFocus ?? 'container';
@@ -243,7 +243,7 @@ export function attachFocusTrap(options: AttachFocusTrapOptions): () => void {
       doc.removeEventListener('keydown', onKeydown);
     }
 
-    if (shouldRestoreFocus) {
+    if (resolveTarget(options.restoreFocus) ?? true) {
       restoreFocus(opener, options.fallbackFocus);
     }
   };

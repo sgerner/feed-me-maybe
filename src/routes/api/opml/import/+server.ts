@@ -1,6 +1,10 @@
 import type { RequestHandler } from './$types';
 import { readJsonObject } from '#lib/server/request-body.ts';
-import { importOpml, OpmlValidationError } from '#lib/server/opml.ts';
+import {
+  fetchRemoteOpml,
+  importOpml,
+  OpmlValidationError,
+} from '#lib/server/opml.ts';
 
 export const POST: RequestHandler = async ({ request, locals }) => {
   if (!locals.sessionId)
@@ -11,12 +15,24 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     return Response.json({ error: 'Invalid body' }, { status: 400 });
   }
 
-  const { opml } = body;
-  if (typeof opml !== 'string' || !opml)
+  const { opml, url } = body;
+  const hasRemoteUrl = url !== undefined && url !== null;
+  if (!hasRemoteUrl && (typeof opml !== 'string' || !opml)) {
     return Response.json({ error: 'OPML content required' }, { status: 400 });
+  }
+  if (hasRemoteUrl && (typeof url !== 'string' || !url.trim())) {
+    return Response.json(
+      { error: 'Remote OPML URL is required' },
+      { status: 400 },
+    );
+  }
 
   try {
-    const result = importOpml(opml);
+    const opmlXml =
+      typeof url === 'string' && url.trim()
+        ? await fetchRemoteOpml(url)
+        : (opml as string);
+    const result = importOpml(opmlXml);
     return Response.json(result);
   } catch (err: unknown) {
     if (err instanceof OpmlValidationError) {

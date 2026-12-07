@@ -463,4 +463,52 @@ describe('focus-trap utilities', () => {
     expect(restoreFocus(opener)).toBe(false);
     expect(restoreFocus(inertOpener)).toBe(false);
   });
+
+  it('evaluates MaybeGetter<boolean> restoreFocus at cleanup time so callers can suppress or allow opener restoration dynamically', () => {
+    const { document, doc } = createTestDom(`
+      <button id="opener">Preview Selectors</button>
+      <div id="modal" tabindex="-1">
+        <button id="save">Save Rules</button>
+      </div>
+      <input id="candidate-radio" type="radio" />
+    `);
+
+    const opener = document.getElementById('opener') as HTMLElement;
+    const modal = document.getElementById('modal') as HTMLElement;
+    const candidateRadio = document.getElementById(
+      'candidate-radio',
+    ) as HTMLElement;
+
+    // 1. Suppressing restoreFocus dynamically before cleanup preserves focus handed off to candidate radio
+    let shouldRestore = true;
+    opener.focus();
+    const cleanupSuppressed = attachFocusTrap({
+      container: modal,
+      initialFocus: false,
+      restoreFocus: () => shouldRestore,
+      doc,
+    });
+
+    candidateRadio.focus();
+    expect(doc.activeElement).toBe(candidateRadio);
+    shouldRestore = false;
+    cleanupSuppressed();
+    expect(doc.activeElement).toBe(candidateRadio);
+
+    // 2. Keeping restoreFocus getter true restores focus to opener captured at setup (even if initially false)
+    let allowRestoreLater = false;
+    opener.focus();
+    const cleanupRestored = attachFocusTrap({
+      container: modal,
+      initialFocus: false,
+      restoreFocus: () => allowRestoreLater,
+      doc,
+    });
+
+    modal.focus();
+    expect(doc.activeElement).toBe(modal);
+    allowRestoreLater = true;
+    cleanupRestored();
+    expect(doc.activeElement).toBe(opener);
+  });
 });

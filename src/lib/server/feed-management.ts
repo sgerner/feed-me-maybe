@@ -1,4 +1,5 @@
-import { extractRedirectTargetUrlFromError } from '#lib/redirect-banner.ts';
+import { extractPendingRedirectTargetUrl } from '#lib/redirect-banner.ts';
+import { redactSecrets } from '#lib/server/ai/redact.ts';
 import {
   normalizeFeedInputUrl,
   normalizeFeedSourceUrl,
@@ -23,6 +24,10 @@ import {
   type RedditNormalizedSource,
 } from '#lib/server/sources/reddit.ts';
 import {
+  inferStreamLabelFromFeedUrl,
+  tryDiscoverPlatformSource,
+} from '#lib/server/sources/platforms.ts';
+import {
   cancelQueuedWorkForClearedArticles,
   enqueueFeedFetch,
   enqueueUnreadStubCrawlsForFeed,
@@ -43,11 +48,14 @@ import { readJsonObject } from '#lib/server/request-body.ts';
 
 const MIN_POLL_INTERVAL_MINS = 1;
 const MAX_POLL_INTERVAL_MINS = 24 * 60;
+export const DORMANT_EMPTY_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+export const DORMANT_INACTIVE_AGE_MS = 90 * 24 * 60 * 60 * 1000;
 export const DISCOVERY_OVERALL_TIMEOUT_MS = 30_000;
 const DISCOVERY_ATTEMPT_TIMEOUT_MS = 15_000;
 
 export type FeedHealthStatus =
   | 'healthy'
+  | 'dormant'
   | 'queued'
   | 'stale'
   | 'error'
@@ -60,12 +68,15 @@ export type FeedHealth = {
   feedId: string;
   status: FeedHealthStatus;
   enabled: boolean;
+  dormant: boolean;
   pollSuspendedReason: string | null;
   lastHttpStatus: number | null;
   stale: boolean;
   ageMs: number | null;
   ageMins: number | null;
+  basePollIntervalMins: number;
   effectivePollIntervalMins: number;
+  quietBackoffMultiplier: 1 | 2 | 4;
   staleAfterMins: number;
   nextDueAt: number | null;
   errorCount: number;
@@ -74,6 +85,8 @@ export type FeedHealth = {
   lastFetchAt: number | null;
   lastSuccessAt: number | null;
   lastError: string;
+  totalItemCount: number;
+  lastActivityAt: number | null;
   crawlFailureCount: number;
   crawlPendingCount: number;
   lastCrawlError: string;
@@ -113,6 +126,7 @@ type FeedHealthRow = {
   last_fetch_status: string | null;
   last_fetch_at: number | null;
   last_error: string | null;
+  created_at: number | null;
 };
 
 function parsePollInterval(
@@ -145,6 +159,15 @@ export function getGlobalPollIntervalMins(): number {
   }
 }
 
+export function getQuietPollBackoffMultiplier(
+  fetchCountSinceChange: number | null | undefined,
+): 1 | 2 | 4 {
+  const quietFetches = Math.max(0, Number(fetchCountSinceChange || 0));
+  if (quietFetches > 50) return 4;
+  if (quietFetches > 10) return 2;
+  return 1;
+}
+
 export function getEffectivePollIntervalMins(
   feedInterval: number | null | undefined,
   fetchCountSinceChange: number | null | undefined,
@@ -168,6 +191,8 @@ type GroupedFeedHealthRow = FeedHealthRow & {
   has_active_fetch: number | null;
   last_success_at: number | null;
   recent_error_count: number | null;
+  total_item_count: number | null;
+  last_activity_at: number | null;
   job_id: string | null;
   job_status: string | null;
   job_forced: number | null;
@@ -195,9 +220,12 @@ const GROUPED_FEED_HEALTH_SELECT = `
     f.last_fetch_status,
     f.last_fetch_at,
     f.last_error,
+    f.created_at,
     COALESCE(l.has_active_fetch, 0) AS has_active_fetch,
     l.last_success_at,
     COALESCE(l.recent_error_count, 0) AS recent_error_count,
+    COALESCE(aa.total_item_count, 0) AS total_item_count,
+    aa.last_activity_at,
     j.job_id,
     j.job_status,
     j.job_forced,
@@ -209,6 +237,14 @@ const GROUPED_FEED_HEALTH_SELECT = `
     COALESCE(c.crawl_pending_count, 0) AS crawl_pending_count,
     c.last_crawl_error
   FROM feeds f
+  LEFT JOIN (
+    SELECT
+      feed_id,
+      COUNT(*) AS total_item_count,
+      MAX(COALESCE(published_at, fetched_at)) AS last_activity_at
+    FROM articles
+    GROUP BY feed_id
+  ) aa ON aa.feed_id = f.id
   LEFT JOIN (
     SELECT
       feed_id,
@@ -322,6 +358,7 @@ const SINGLE_FEED_HEALTH_SELECT = `
     f.last_fetch_status,
     f.last_fetch_at,
     f.last_error,
+    f.created_at,
     COALESCE(l.has_active_fetch, 0) AS has_active_fetch,
     l.last_success_at,
     COALESCE(l.recent_error_count, 0) AS recent_error_count,
@@ -334,8 +371,19 @@ const SINGLE_FEED_HEALTH_SELECT = `
     j.job_started_at,
     COALESCE(c.crawl_failure_count, 0) AS crawl_failure_count,
     COALESCE(c.crawl_pending_count, 0) AS crawl_pending_count,
+    COALESCE(aa.total_item_count, 0) AS total_item_count,
+    aa.last_activity_at,
     c.last_crawl_error
   FROM feeds f
+  LEFT JOIN (
+    SELECT
+      feed_id,
+      COUNT(*) AS total_item_count,
+      MAX(COALESCE(published_at, fetched_at)) AS last_activity_at
+    FROM articles
+    WHERE feed_id = ?
+    GROUP BY feed_id
+  ) aa ON aa.feed_id = f.id
   LEFT JOIN (
     SELECT
       feed_id,
@@ -436,11 +484,29 @@ const SINGLE_FEED_HEALTH_SELECT = `
   WHERE f.id = ?
 `;
 
+function resolveReadableSecretValues(row: {
+  auth_password?: string | null;
+  cookie_header?: string | null;
+}): Array<string | undefined> {
+  const inspected = inspectStoredFeedSecrets({
+    auth_password: row.auth_password ?? null,
+    cookie_header: row.cookie_header ?? null,
+  });
+  return [inspected.authPassword, inspected.cookieHeader];
+}
+
 function buildFeedHealthFromRow(
   feed: GroupedFeedHealthRow,
   globalInterval: number,
   now: number,
 ): FeedHealth {
+  const basePollIntervalMins = parsePollInterval(
+    feed.poll_interval_mins,
+    globalInterval,
+  );
+  const rawQuietMultiplier = getQuietPollBackoffMultiplier(
+    feed.fetch_count_since_change,
+  );
   const effectivePollIntervalMins = getEffectivePollIntervalMins(
     feed.poll_interval_mins,
     feed.fetch_count_since_change,
@@ -461,6 +527,12 @@ function buildFeedHealthFromRow(
   const ageMins = ageMs == null ? null : Math.floor(ageMs / 60_000);
   const pollSuspendedReason = feed.poll_suspended_reason?.trim() || null;
   const isSuspended = Boolean(feed.enabled) && Boolean(pollSuspendedReason);
+  const quietBackoffMultiplier: 1 | 2 | 4 =
+    Boolean(feed.enabled) &&
+    !isSuspended &&
+    effectivePollIntervalMins > basePollIntervalMins
+      ? rawQuietMultiplier
+      : 1;
   const stale =
     Boolean(feed.enabled) &&
     !isSuspended &&
@@ -486,6 +558,17 @@ function buildFeedHealthFromRow(
         }
       : null;
   const activeFetchLog = Boolean(feed.has_active_fetch);
+  const totalItemCount = Math.max(0, Number(feed.total_item_count || 0));
+  const lastActivityAt =
+    feed.last_activity_at == null ? null : Number(feed.last_activity_at);
+  const createdAt = feed.created_at == null ? null : Number(feed.created_at);
+  const isDormantByActivity =
+    (totalItemCount === 0 &&
+      createdAt !== null &&
+      now - createdAt >= DORMANT_EMPTY_AGE_MS) ||
+    (totalItemCount > 0 &&
+      lastActivityAt !== null &&
+      now - lastActivityAt >= DORMANT_INACTIVE_AGE_MS);
 
   let status: FeedHealthStatus;
   if (!feed.enabled) status = 'disabled';
@@ -502,28 +585,42 @@ function buildFeedHealthFromRow(
   else if (lastSuccessAt != null && stale) status = 'stale';
   else if (activeJob?.status === 'queued') status = 'queued';
   else if (lastSuccessAt == null) status = 'never';
+  else if (isDormantByActivity) status = 'dormant';
   else status = 'healthy';
 
   const canRunFeedCrawls =
     Boolean(feed.enabled) &&
     !inspectStoredFeedSecrets(feed).hasUnreadableSecret;
+  const extraSecrets = resolveReadableSecretValues(feed);
+  const safeLastError = feed.last_error
+    ? redactSecrets(feed.last_error, extraSecrets)
+    : '';
+  const safeLastCrawlError =
+    canRunFeedCrawls &&
+    Number(feed.crawl_failure_count || 0) > 0 &&
+    feed.last_crawl_error
+      ? redactSecrets(feed.last_crawl_error, extraSecrets)
+      : '';
 
   return {
     feedId: feed.id,
     status,
     enabled: Boolean(feed.enabled),
+    dormant: status === 'dormant',
     pollSuspendedReason,
     lastHttpStatus:
       feed.last_http_status == null ? null : Number(feed.last_http_status),
     stale,
     ageMs,
     ageMins,
+    basePollIntervalMins,
     effectivePollIntervalMins,
+    quietBackoffMultiplier,
     staleAfterMins,
     nextDueAt:
       activeJob?.status === 'queued' && activeJob.scheduledAt != null
         ? activeJob.scheduledAt
-        : isSuspended
+        : !feed.enabled || isSuspended
           ? null
           : feed.last_fetch_at == null
             ? now
@@ -533,17 +630,16 @@ function buildFeedHealthFromRow(
     lastFetchStatus: feed.last_fetch_status || 'never',
     lastFetchAt: feed.last_fetch_at,
     lastSuccessAt,
-    lastError: feed.last_error || '',
+    lastError: safeLastError,
+    totalItemCount,
+    lastActivityAt,
     crawlFailureCount: canRunFeedCrawls
       ? Number(feed.crawl_failure_count || 0)
       : 0,
     crawlPendingCount: canRunFeedCrawls
       ? Number(feed.crawl_pending_count || 0)
       : 0,
-    lastCrawlError:
-      canRunFeedCrawls && Number(feed.crawl_failure_count || 0) > 0
-        ? feed.last_crawl_error || ''
-        : '',
+    lastCrawlError: safeLastCrawlError,
     activeJob,
   };
 }
@@ -620,7 +716,7 @@ export function getFeedHealth(
   const db = getDb();
   const row = db
     .prepare(SINGLE_FEED_HEALTH_SELECT)
-    .get(now - 24 * 60 * 60 * 1000, feedId, feedId, feedId, feedId) as
+    .get(feedId, now - 24 * 60 * 60 * 1000, feedId, feedId, feedId, feedId) as
     GroupedFeedHealthRow | undefined;
   if (!row) return null;
   return buildFeedHealthFromRow(row, getGlobalPollIntervalMins(), now);
@@ -635,10 +731,18 @@ export function getAllFeedHealth(now = Date.now()): FeedHealth[] {
   return rows.map((row) => buildFeedHealthFromRow(row, globalInterval, now));
 }
 
-export function getLatestFeedFetchLog(
+export function getRecentFeedFetchLogs(
   feedId: string,
-): FeedFetchLogSummary | null {
-  const row = getDb()
+  limit = 15,
+): FeedFetchLogSummary[] {
+  const safeLimit = Math.max(1, Math.min(50, Math.floor(Number(limit) || 15)));
+  const db = getDb();
+  const feedRow = db
+    .prepare('SELECT auth_password, cookie_header FROM feeds WHERE id = ?')
+    .get(feedId) as
+    { auth_password: string | null; cookie_header: string | null } | undefined;
+  const extraSecrets = feedRow ? resolveReadableSecretValues(feedRow) : [];
+  const rows = db
     .prepare(
       `
         SELECT id, feed_id, status, articles_found, articles_new,
@@ -646,34 +750,39 @@ export function getLatestFeedFetchLog(
         FROM feed_fetch_logs
         WHERE feed_id = ?
         ORDER BY created_at DESC, rowid DESC
-        LIMIT 1
+        LIMIT ?
       `,
     )
-    .get(feedId) as
-    | {
-        id: string;
-        feed_id: string;
-        status: string;
-        articles_found: number | null;
-        articles_new: number | null;
-        error_message: string | null;
-        started_at: number | null;
-        completed_at: number | null;
-        created_at: number;
-      }
-    | undefined;
-  if (!row) return null;
-  return {
+    .all(feedId, safeLimit) as Array<{
+    id: string;
+    feed_id: string;
+    status: string;
+    articles_found: number | null;
+    articles_new: number | null;
+    error_message: string | null;
+    started_at: number | null;
+    completed_at: number | null;
+    created_at: number;
+  }>;
+  return rows.map((row) => ({
     id: row.id,
     feedId: row.feed_id,
     status: row.status,
     articlesFound: Number(row.articles_found || 0),
     articlesNew: Number(row.articles_new || 0),
-    errorMessage: row.error_message || '',
+    errorMessage: row.error_message
+      ? redactSecrets(row.error_message, extraSecrets)
+      : '',
     startedAt: row.started_at == null ? null : Number(row.started_at),
     completedAt: row.completed_at == null ? null : Number(row.completed_at),
     createdAt: Number(row.created_at),
-  };
+  }));
+}
+
+export function getLatestFeedFetchLog(
+  feedId: string,
+): FeedFetchLogSummary | null {
+  return getRecentFeedFetchLogs(feedId, 1)[0] ?? null;
 }
 
 export function clearFeedArticles(feedId: string): {
@@ -1109,6 +1218,7 @@ export type DiscoveredFeedCandidate = {
   url: string;
   redirectedFromUrl?: string;
   title: string;
+  streamLabel?: string;
   format: FeedFormat;
   type: FeedFormat;
   mimeType?: string;
@@ -1182,11 +1292,58 @@ export type DiscoveredFeedSource =
 
 export function extractSuspendedRedirectTargetUrl(
   lastError: string | null | undefined,
+  sourceMetadata?: string | null | undefined,
 ): string | null {
-  const candidate = extractRedirectTargetUrlFromError(lastError);
+  const candidate = extractPendingRedirectTargetUrl(sourceMetadata, lastError);
   if (!candidate) return null;
   try {
     return normalizeFeedUrl(validatePublicUrl(candidate).href);
+  } catch {
+    return null;
+  }
+}
+
+function resolveCrossOriginAuthTarget(
+  result: FetchResult,
+  sourceUrl: string,
+): { targetUrl: string; isPermanentRedirect: boolean } | null {
+  const rawPermanentTarget =
+    result.permanentRedirectUrl ||
+    (result.permanentRedirect === true && result.subscriptionUrl
+      ? result.subscriptionUrl
+      : undefined);
+  const rawCandidateTarget = result.crossOriginAuthTargetUrl;
+  const rawTarget = rawCandidateTarget || rawPermanentTarget;
+  if (!rawTarget) return null;
+
+  const isPermanentRedirect = Boolean(
+    rawPermanentTarget &&
+    (() => {
+      try {
+        return new URL(rawPermanentTarget).origin !== new URL(sourceUrl).origin;
+      } catch {
+        return false;
+      }
+    })(),
+  );
+
+  // Only classify as an auth-related cross-origin failure when either:
+  // - a cross-origin autodiscovery candidate/redirect explicitly triggered crossOriginAuthTargetUrl, or
+  // - a leading cross-origin permanent redirect hit 401/403 or bounced to an HTML login page (unsupported_content_type).
+  const isAuthRelatedFailure = Boolean(
+    rawCandidateTarget ||
+    result.httpStatus === 401 ||
+    result.httpStatus === 403 ||
+    result.errorCode === 'unsupported_content_type',
+  );
+  if (!isAuthRelatedFailure) return null;
+
+  try {
+    const normalized = normalizeFeedUrl(validatePublicUrl(rawTarget).href);
+    if (isSameHttpOrigin(normalized, sourceUrl)) {
+      return null;
+    }
+    return { targetUrl: normalized, isPermanentRedirect };
   } catch {
     return null;
   }
@@ -1291,57 +1448,85 @@ export async function discoverAndValidateFeedSource(input: {
   const canFallbackToProxy = Boolean(
     !useProxy && allowProxyFallback && effectiveProxyBaseUrl,
   );
-  let result = await fetchFeed(url, {
+  const discoveryCandidateFallbackProxyUrl =
+    discover && !useProxy && allowProxyFallback ? proxyBaseUrl : undefined;
+
+  const platformResult = await tryDiscoverPlatformSource({
+    url,
     discover,
-    proxyBaseUrl: useProxy ? effectiveProxyBaseUrl : undefined,
-    fallbackProxyBaseUrl:
-      discover && canFallbackToProxy ? effectiveProxyBaseUrl : undefined,
-    deadline:
-      !discover && canFallbackToProxy ? nextAttemptDeadline() : overallDeadline,
+    overallDeadline,
+    requestedUseProxy: useProxy,
+    canFallbackToProxy,
+    effectiveProxyBaseUrl,
     ...authFetchOptions,
   });
-  if (!result.success && canFallbackToProxy && !overallDeadline.aborted) {
-    const proxied = await fetchFeed(url, {
+
+  let result: FetchResult;
+  let authorizedCrossOriginTarget = false;
+
+  if (platformResult.handled) {
+    useProxy = platformResult.useProxy;
+    if (!platformResult.ok) {
+      return {
+        ok: false,
+        sourceType: 'rss',
+        error: platformResult.error,
+        useProxy,
+        fetchResult: platformResult.fetchResult,
+      };
+    }
+    autoEnabledProxy = platformResult.autoEnabledProxy;
+    result = {
+      ...platformResult.primaryFetchResult,
+      discoveredFeeds: platformResult.discoveredFeeds,
+    };
+  } else {
+    result = await fetchFeed(url, {
       discover,
-      proxyBaseUrl: effectiveProxyBaseUrl,
-      deadline: nextAttemptDeadline(),
+      proxyBaseUrl: useProxy ? effectiveProxyBaseUrl : undefined,
+      fallbackProxyBaseUrl: discoveryCandidateFallbackProxyUrl,
+      deadline:
+        !discover && canFallbackToProxy
+          ? nextAttemptDeadline()
+          : overallDeadline,
       ...authFetchOptions,
     });
-    if (proxied.success) {
-      result = proxied;
-      useProxy = true;
-      autoEnabledProxy = true;
+    if (!result.success && canFallbackToProxy && !overallDeadline.aborted) {
+      const proxied = await fetchFeed(url, {
+        discover,
+        proxyBaseUrl: effectiveProxyBaseUrl,
+        deadline: nextAttemptDeadline(),
+        ...authFetchOptions,
+      });
+      if (proxied.success) {
+        result = proxied;
+        useProxy = true;
+        autoEnabledProxy = true;
+      }
     }
-  }
-  let authorizedCrossOriginTarget = false;
-  if (
-    authorizeCrossOriginRedirect &&
-    hasSensitiveAuthHeaders &&
-    !overallDeadline.aborted &&
-    !result.success &&
-    result.permanentRedirect === true &&
-    result.subscriptionUrl &&
-    !isSameHttpOrigin(result.subscriptionUrl, url) &&
-    (result.httpStatus === 401 || result.httpStatus === 403)
-  ) {
-    let directTargetUrl: string | null;
-    try {
-      directTargetUrl = normalizeFeedUrl(
-        validatePublicUrl(result.subscriptionUrl).href,
-      );
-    } catch {
-      directTargetUrl = null;
-    }
-    if (directTargetUrl) {
+    const detectedCrossOriginAuthTarget =
+      hasSensitiveAuthHeaders && !result.success
+        ? resolveCrossOriginAuthTarget(result, url)
+        : null;
+    if (
+      authorizeCrossOriginRedirect &&
+      hasSensitiveAuthHeaders &&
+      !overallDeadline.aborted &&
+      !result.success &&
+      detectedCrossOriginAuthTarget
+    ) {
+      const directTargetUrl = detectedCrossOriginAuthTarget.targetUrl;
       const directResult = await fetchFeed(directTargetUrl, {
         discover,
         proxyBaseUrl: undefined,
+        fallbackProxyBaseUrl: discoveryCandidateFallbackProxyUrl,
         deadline: overallDeadline,
         ...authFetchOptions,
       });
       result = {
         ...directResult,
         permanentRedirect: true,
+        permanentRedirectUrl: directTargetUrl,
         subscriptionUrl: directResult.subscriptionUrl || directTargetUrl,
       };
       if (directResult.success) {
@@ -1350,19 +1535,16 @@ export async function discoverAndValidateFeedSource(input: {
     }
   }
   if (!result.success || !result.subscriptionUrl) {
-    const crossOriginAuthRedirectTarget =
-      hasSensitiveAuthHeaders &&
-      result.permanentRedirect === true &&
-      result.subscriptionUrl &&
-      !isSameHttpOrigin(result.subscriptionUrl, url) &&
-      (result.httpStatus === 401 || result.httpStatus === 403)
-        ? normalizeFeedUrl(result.subscriptionUrl)
-        : null;
+    const crossOriginAuthRedirect = hasSensitiveAuthHeaders
+      ? resolveCrossOriginAuthTarget(result, url)
+      : null;
     return {
       ok: false,
       sourceType: 'rss',
-      error: crossOriginAuthRedirectTarget
-        ? `Feed permanently redirects to a new origin (${crossOriginAuthRedirectTarget}); enter that URL directly to authorize credentials for the new origin.`
+      error: crossOriginAuthRedirect
+        ? crossOriginAuthRedirect.isPermanentRedirect
+          ? `Feed permanently redirects to a new origin (${crossOriginAuthRedirect.targetUrl}); enter that URL directly to authorize credentials for the new origin.`
+          : `Advertised feed requires reauthorization on a new origin (${crossOriginAuthRedirect.targetUrl}); enter that URL directly to authorize credentials for the new origin.`
         : result.error || 'This URL did not return a readable feed',
       useProxy,
       fetchResult: result,
@@ -1385,12 +1567,15 @@ export async function discoverAndValidateFeedSource(input: {
         entry.fetchResult.title,
         candidateUrl,
       );
+      const streamLabel =
+        entry.streamLabel ?? inferStreamLabelFromFeedUrl(candidateUrl);
       candidates.push({
         url: candidateUrl,
         ...(redirectedFromUrl && redirectedFromUrl !== candidateUrl
           ? { redirectedFromUrl }
           : {}),
         title: resolvedTitle.title,
+        ...(streamLabel ? { streamLabel } : {}),
         format: entry.format,
         type: entry.format,
         mimeType: entry.mimeType,
@@ -1415,11 +1600,13 @@ export async function discoverAndValidateFeedSource(input: {
         : undefined;
     const format = result.format ?? 'rss';
     const coercedTitle = coerceText(result.title);
+    const streamLabel = inferStreamLabelFromFeedUrl(normalizedCandidateUrl);
     candidates = [
       {
         url: normalizedCandidateUrl,
         ...(redirectedFromUrl ? { redirectedFromUrl } : {}),
         title: coercedTitle || normalizedCandidateUrl,
+        ...(streamLabel ? { streamLabel } : {}),
         format,
         type: format,
         siteUrl: result.link,

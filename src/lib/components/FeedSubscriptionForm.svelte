@@ -32,6 +32,7 @@
     url: string;
     redirectedFromUrl?: string;
     title: string;
+    streamLabel?: string;
     type?: FeedPreviewFormat;
     format?: FeedPreviewFormat;
     mimeType?: string;
@@ -376,6 +377,7 @@
     return {
       url: candidate.url,
       title: candidate.title || candidate.url,
+      ...(candidate.streamLabel ? { streamLabel: candidate.streamLabel } : {}),
       description: candidate.description ?? '',
       siteUrl: candidate.siteUrl ?? '',
       format,
@@ -393,6 +395,39 @@
         ? candidate.sampleItems
         : [],
     };
+  }
+
+  async function presentPreviewCandidates(
+    nextCandidates: FeedPreviewCandidate[],
+    nextSiteUrl: string,
+    focusGuard: FocusGuard | null,
+  ) {
+    candidates = nextCandidates;
+    submittedSiteUrl = nextSiteUrl;
+    selectedCandidateUrls = buildInitialSelectedUrls(nextCandidates);
+    if (nextCandidates.length === 1 && nextCandidates[0]?.alreadySubscribed) {
+      feedError = 'You already follow this feed.';
+    }
+    setBusy(false);
+    await handoffFormFocus(
+      [
+        () =>
+          previewContainerEl?.querySelector<HTMLInputElement>(
+            'input[type="checkbox"]:checked:not(:disabled)',
+          ),
+        () =>
+          previewContainerEl?.querySelector<HTMLInputElement>(
+            'input[type="checkbox"]:not(:disabled)',
+          ),
+        () =>
+          nextCandidates.length === 1 && !nextCandidates[0]?.alreadySubscribed
+            ? submitButtonEl
+            : null,
+        () => changeUrlButtonEl,
+        () => submitButtonEl,
+      ],
+      focusGuard,
+    );
   }
 
   async function requestFeedPreview(targetUrl: string) {
@@ -494,8 +529,6 @@
 
       if (unmounted) return;
       const extractedUrl = extractClientUrlCredentials(targetUrl);
-      candidates = previewCandidates;
-      submittedSiteUrl = payload?.requestedUrl || extractedUrl.cleanUrl;
       candidateFallbackAuth =
         extractedUrl.username || extractedUrl.password
           ? {
@@ -504,32 +537,9 @@
               password: extractedUrl.password,
             }
           : null;
-      selectedCandidateUrls = buildInitialSelectedUrls(previewCandidates);
-      if (
-        previewCandidates.length === 1 &&
-        previewCandidates[0]?.alreadySubscribed
-      ) {
-        feedError = 'You already follow this feed.';
-      }
-      setBusy(false);
-      await handoffFormFocus(
-        [
-          () =>
-            previewContainerEl?.querySelector<HTMLInputElement>(
-              'input[type="checkbox"]:checked:not(:disabled)',
-            ),
-          () =>
-            previewContainerEl?.querySelector<HTMLInputElement>(
-              'input[type="checkbox"]:not(:disabled)',
-            ),
-          () =>
-            previewCandidates.length === 1 &&
-            !previewCandidates[0]?.alreadySubscribed
-              ? submitButtonEl
-              : null,
-          () => changeUrlButtonEl,
-          () => submitButtonEl,
-        ],
+      await presentPreviewCandidates(
+        previewCandidates,
+        payload?.requestedUrl || extractedUrl.cleanUrl,
         focusGuard,
       );
     } catch {
@@ -729,34 +739,9 @@
         const discoveredCandidates = payload.candidates.map(
           normalizeDiscoveredToPreviewCandidate,
         );
-        candidates = discoveredCandidates;
-        submittedSiteUrl = submittedSiteUrl || targetUrls[0] || '';
-        selectedCandidateUrls = buildInitialSelectedUrls(discoveredCandidates);
-        if (
-          discoveredCandidates.length === 1 &&
-          discoveredCandidates[0]?.alreadySubscribed
-        ) {
-          feedError = 'You already follow this feed.';
-        }
-        setBusy(false);
-        await handoffFormFocus(
-          [
-            () =>
-              previewContainerEl?.querySelector<HTMLInputElement>(
-                'input[type="checkbox"]:checked:not(:disabled)',
-              ),
-            () =>
-              previewContainerEl?.querySelector<HTMLInputElement>(
-                'input[type="checkbox"]:not(:disabled)',
-              ),
-            () =>
-              discoveredCandidates.length === 1 &&
-              !discoveredCandidates[0]?.alreadySubscribed
-                ? submitButtonEl
-                : null,
-            () => changeUrlButtonEl,
-            () => submitButtonEl,
-          ],
+        await presentPreviewCandidates(
+          discoveredCandidates,
+          submittedSiteUrl || targetUrls[0] || '',
           focusGuard,
         );
         return;
@@ -1019,6 +1004,49 @@
   {/if}
 {/snippet}
 
+{#snippet authInput(
+  field: 'auth_username' | 'auth_password' | 'cookie_header' | 'user_agent',
+  idSuffix: string,
+  name: string,
+  label: string,
+  maxlength: number,
+  placeholder: string,
+  getValue: () => string,
+  setValue: (next: string) => void,
+  getEl: () => HTMLInputElement | null,
+  setEl: (el: HTMLInputElement | null) => void,
+  type: 'text' | 'password' = 'text',
+  autocomplete: 'off' | 'new-password' = 'off',
+)}
+  <label class="label block">
+    <span class="mb-1 block text-xs font-medium text-surface-200">
+      {label}
+    </span>
+    <input
+      bind:this={getEl, setEl}
+      id="{idPrefix}-{idSuffix}"
+      {name}
+      {type}
+      {maxlength}
+      bind:value={getValue, setValue}
+      oninput={() => {
+        feedError = '';
+        authInvalidField = null;
+      }}
+      {placeholder}
+      {autocomplete}
+      class="input glass-input w-full text-sm"
+      aria-invalid={authInvalidField === field ? 'true' : undefined}
+      readonly={formDisabled}
+      aria-disabled={formDisabled ? 'true' : undefined}
+      onkeydown={(event) =>
+        guardAriaDisabledKeydown(event, formDisabled, {
+          keys: ['Enter'],
+        })}
+    />
+  </label>
+{/snippet}
+
 <form
   bind:this={formEl}
   class="space-y-4"
@@ -1086,7 +1114,7 @@
 
       {#if isMultiStream}
         <fieldset
-          class="space-y-2"
+          class="min-w-0 space-y-2"
           aria-busy={loading || undefined}
           aria-disabled={formDisabled ? 'true' : undefined}
         >
@@ -1142,6 +1170,13 @@
                       >
                         {formatBadgeLabel(candidate.format ?? candidate.type)}
                       </span>
+                      {#if candidate.streamLabel}
+                        <span
+                          class="rounded-sm bg-primary-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-primary-200"
+                        >
+                          {candidate.streamLabel}
+                        </span>
+                      {/if}
                       {#if candidate.alreadySubscribed}
                         <span
                           class="rounded-sm bg-warning-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-warning-300"
@@ -1189,6 +1224,13 @@
             >
               {formatBadgeLabel(singleCandidate.format ?? singleCandidate.type)}
             </span>
+            {#if singleCandidate.streamLabel}
+              <span
+                class="rounded-sm bg-primary-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-primary-200"
+              >
+                {singleCandidate.streamLabel}
+              </span>
+            {/if}
             {#if singleCandidate.alreadySubscribed}
               <span
                 class="rounded-sm bg-warning-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-warning-300"
@@ -1249,7 +1291,9 @@
         id="{idPrefix}-url-help"
         class="mt-1 block text-xs text-surface-300"
       >
-        RSS, Atom, JSON Feed, website, Reddit, or
+        RSS, Atom, JSON Feed, website, GitHub, YouTube, Reddit (<code>
+          r/topic
+        </code>), Mastodon (<code>@user@domain</code>), <code>feed://</code>, or
         <code>https://user:pass@host/feed.xml</code> URLs work too.
       </span>
     </label>
@@ -1524,126 +1568,61 @@
         class="space-y-3 border-t border-white/10 px-3 py-3"
       >
         <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <label class="label block">
-            <span class="mb-1 block text-xs font-medium text-surface-200">
-              HTTP Username
-            </span>
-            <input
-              bind:this={authUsernameInputEl}
-              id="{idPrefix}-auth-username"
-              name="authUsername"
-              type="text"
-              maxlength={256}
-              bind:value={authUsername}
-              oninput={() => {
-                feedError = '';
-                authInvalidField = null;
-              }}
-              placeholder="Optional username"
-              autocomplete="off"
-              class="input glass-input w-full text-sm"
-              aria-invalid={authInvalidField === 'auth_username'
-                ? 'true'
-                : undefined}
-              readonly={formDisabled}
-              aria-disabled={formDisabled ? 'true' : undefined}
-              onkeydown={(event) =>
-                guardAriaDisabledKeydown(event, formDisabled, {
-                  keys: ['Enter'],
-                })}
-            />
-          </label>
+          {@render authInput(
+            'auth_username',
+            'auth-username',
+            'authUsername',
+            'HTTP Username',
+            256,
+            'Optional username',
+            () => authUsername,
+            (next) => (authUsername = next),
+            () => authUsernameInputEl,
+            (el) => (authUsernameInputEl = el),
+          )}
 
-          <label class="label block">
-            <span class="mb-1 block text-xs font-medium text-surface-200">
-              HTTP Password
-            </span>
-            <input
-              bind:this={authPasswordInputEl}
-              id="{idPrefix}-auth-password"
-              name="authPassword"
-              type="password"
-              maxlength={512}
-              bind:value={authPassword}
-              oninput={() => {
-                feedError = '';
-                authInvalidField = null;
-              }}
-              placeholder="Optional password"
-              autocomplete="new-password"
-              class="input glass-input w-full text-sm"
-              aria-invalid={authInvalidField === 'auth_password'
-                ? 'true'
-                : undefined}
-              readonly={formDisabled}
-              aria-disabled={formDisabled ? 'true' : undefined}
-              onkeydown={(event) =>
-                guardAriaDisabledKeydown(event, formDisabled, {
-                  keys: ['Enter'],
-                })}
-            />
-          </label>
+          {@render authInput(
+            'auth_password',
+            'auth-password',
+            'authPassword',
+            'HTTP Password',
+            512,
+            'Optional password',
+            () => authPassword,
+            (next) => (authPassword = next),
+            () => authPasswordInputEl,
+            (el) => (authPasswordInputEl = el),
+            'password',
+            'new-password',
+          )}
         </div>
 
-        <label class="label block">
-          <span class="mb-1 block text-xs font-medium text-surface-200">
-            Cookie header
-          </span>
-          <input
-            bind:this={cookieHeaderInputEl}
-            id="{idPrefix}-cookie-header"
-            name="cookieHeader"
-            type="password"
-            maxlength={4096}
-            bind:value={cookieHeader}
-            oninput={() => {
-              feedError = '';
-              authInvalidField = null;
-            }}
-            placeholder="e.g. session=...; subscriber=1"
-            autocomplete="off"
-            class="input glass-input w-full text-sm"
-            aria-invalid={authInvalidField === 'cookie_header'
-              ? 'true'
-              : undefined}
-            readonly={formDisabled}
-            aria-disabled={formDisabled ? 'true' : undefined}
-            onkeydown={(event) =>
-              guardAriaDisabledKeydown(event, formDisabled, {
-                keys: ['Enter'],
-              })}
-          />
-        </label>
+        {@render authInput(
+          'cookie_header',
+          'cookie-header',
+          'cookieHeader',
+          'Cookie header',
+          4096,
+          'e.g. session=...; subscriber=1',
+          () => cookieHeader,
+          (next) => (cookieHeader = next),
+          () => cookieHeaderInputEl,
+          (el) => (cookieHeaderInputEl = el),
+          'password',
+        )}
 
-        <label class="label block">
-          <span class="mb-1 block text-xs font-medium text-surface-200">
-            Custom User-Agent
-          </span>
-          <input
-            bind:this={userAgentInputEl}
-            id="{idPrefix}-user-agent"
-            name="userAgent"
-            type="text"
-            maxlength={512}
-            bind:value={userAgent}
-            oninput={() => {
-              feedError = '';
-              authInvalidField = null;
-            }}
-            placeholder="Use default Feed Me Maybe User-Agent"
-            autocomplete="off"
-            class="input glass-input w-full text-sm"
-            aria-invalid={authInvalidField === 'user_agent'
-              ? 'true'
-              : undefined}
-            readonly={formDisabled}
-            aria-disabled={formDisabled ? 'true' : undefined}
-            onkeydown={(event) =>
-              guardAriaDisabledKeydown(event, formDisabled, {
-                keys: ['Enter'],
-              })}
-          />
-        </label>
+        {@render authInput(
+          'user_agent',
+          'user-agent',
+          'userAgent',
+          'Custom User-Agent',
+          512,
+          'Use default Feed Me Maybe User-Agent',
+          () => userAgent,
+          (next) => (userAgent = next),
+          () => userAgentInputEl,
+          (el) => (userAgentInputEl = el),
+        )}
 
         <p class="text-[11px] text-surface-300">
           Passwords and cookies are encrypted at rest and never included in OPML

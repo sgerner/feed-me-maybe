@@ -2706,4 +2706,100 @@ describe('AI configuration API', () => {
       limit: 25,
     });
   });
+
+  it('accepts providerId custom with required base URL and model ID, optional loopback keys, and SSRF enforcement during registry outages', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { getProvider } = await import('#lib/server/ai/models-dev.ts');
+    const db = getDb();
+
+    // Simulate models.dev outage
+    vi.mocked(getProvider).mockRejectedValue(
+      new Error('Failed to fetch models.dev'),
+    );
+
+    // Rejects custom provider without a base URL
+    const missingUrl = await post({
+      providerId: 'custom',
+      modelId: 'llama3.2:latest',
+      config: {},
+    });
+    expect(missingUrl.status).toBe(400);
+    expect((await missingUrl.json()).error).toContain('base URL');
+
+    // Rejects private LAN non-loopback URLs
+    const lanRejected = await post({
+      providerId: 'custom',
+      modelId: 'llama3.2:latest',
+      config: {},
+      customBaseUrl: 'http://192.168.1.42:11434/v1',
+    });
+    expect(lanRejected.status).toBe(400);
+
+    // Rejects public HTTPS URL without an API key
+    const publicMissingKey = await post({
+      providerId: 'custom',
+      modelId: 'qwen2.5:7b',
+      config: {},
+      customBaseUrl: 'https://custom-llm.example/v1',
+    });
+    expect(publicMissingKey.status).toBe(400);
+    expect((await publicMissingKey.json()).error).toContain('credential');
+
+    // Accepts keyless loopback endpoint for custom provider
+    const loopbackSave = await post({
+      providerId: 'custom',
+      modelId: 'llama3.2:latest',
+      config: {},
+      customBaseUrl: 'http://127.0.0.1:11434/v1/',
+    });
+    expect(loopbackSave.status).toBe(200);
+
+    const getLoopback = await (
+      await GET({ locals: { sessionId: 'test-session' } } as Parameters<
+        typeof GET
+      >[0])
+    ).json();
+    expect(getLoopback.aiConfigured).toBe(true);
+    expect(getLoopback.configs).toEqual([
+      expect.objectContaining({
+        provider_id: 'custom',
+        model_id: 'llama3.2:latest',
+        custom_base_url: 'http://127.0.0.1:11434/v1',
+        has_api_key: false,
+        model_available: true,
+      }),
+    ]);
+
+    // Accepts public HTTPS custom provider with API key even if another inactive row used the same URL
+    db.prepare(
+      `INSERT INTO provider_configs
+       (id, provider_id, model_id, api_key_encrypted, api_key_nonce, custom_base_url, enabled, created_at, updated_at)
+       VALUES ('legacy-gw', 'openrouter', 'openrouter/auto', '', '', 'https://custom-llm.example/v1', 0, 1, 1)`,
+    ).run();
+
+    const publicSave = await post({
+      providerId: 'custom',
+      modelId: 'qwen2.5-coder:32b',
+      config: { apiKey: 'sk-custom-secret-1234' },
+      customBaseUrl: 'https://custom-llm.example/v1/',
+    });
+    expect(publicSave.status).toBe(200);
+
+    const getPublic = await (
+      await GET({ locals: { sessionId: 'test-session' } } as Parameters<
+        typeof GET
+      >[0])
+    ).json();
+    expect(getPublic.aiConfigured).toBe(true);
+    expect(getPublic.configs).toEqual([
+      expect.objectContaining({
+        provider_id: 'custom',
+        model_id: 'qwen2.5-coder:32b',
+        custom_base_url: 'https://custom-llm.example/v1',
+        has_api_key: true,
+        model_available: true,
+      }),
+    ]);
+    expect(JSON.stringify(getPublic)).not.toContain('sk-custom-secret-1234');
+  });
 });

@@ -24,6 +24,21 @@ function stripTrailingUrlPunctuation(candidate: string): string {
   return trimmed;
 }
 
+export function sanitizeExternalHttpUrl(rawUrl: unknown): string | null {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return null;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    parsed.username = '';
+    parsed.password = '';
+    return parsed.href;
+  } catch {
+    return null;
+  }
+}
+
 export function sanitizeDisplayHttpUrl(
   rawUrl: string | null | undefined,
 ): string | null {
@@ -68,6 +83,120 @@ export function formatUrlOriginHost(
   }
 }
 
+function parseMetadataObject(
+  sourceMetadata: string | null | undefined,
+): Record<string, unknown> {
+  if (!sourceMetadata || typeof sourceMetadata !== 'string') return {};
+  try {
+    const parsed: unknown = JSON.parse(sourceMetadata);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return { ...(parsed as Record<string, unknown>) };
+    }
+  } catch {
+    // Ignore malformed metadata JSON and treat as empty object.
+  }
+  return {};
+}
+
+export function extractPendingRedirectUrlFromMetadata(
+  sourceMetadata: string | null | undefined,
+): string | null {
+  const parsed = parseMetadataObject(sourceMetadata);
+  if (typeof parsed.pendingRedirectUrl !== 'string') return null;
+  return sanitizeDisplayHttpUrl(parsed.pendingRedirectUrl);
+}
+
+export function extractPendingRedirectTargetUrl(
+  sourceMetadata: string | null | undefined,
+  lastError: string | null | undefined,
+): string | null {
+  return (
+    extractPendingRedirectUrlFromMetadata(sourceMetadata) ??
+    extractRedirectTargetUrlFromError(lastError)
+  );
+}
+
+export function writePendingRedirectMetadata(
+  sourceMetadata: string | null | undefined,
+  targetUrl: string | null | undefined,
+): string {
+  const next = parseMetadataObject(sourceMetadata);
+  const sanitized = sanitizeDisplayHttpUrl(targetUrl);
+  if (sanitized) {
+    next.pendingRedirectUrl = sanitized;
+  } else {
+    delete next.pendingRedirectUrl;
+  }
+  return JSON.stringify(next);
+}
+
+export function clearPendingRedirectMetadata(
+  sourceMetadata: string | null | undefined,
+): string {
+  const next = parseMetadataObject(sourceMetadata);
+  delete next.pendingRedirectUrl;
+  return JSON.stringify(next);
+}
+
+const EQUIVALENT_REDDIT_HOSTS = new Set([
+  'reddit.com',
+  'www.reddit.com',
+  'old.reddit.com',
+  'new.reddit.com',
+  'np.reddit.com',
+]);
+
+function parseComparableFeedInputUrl(
+  rawUrl: string | null | undefined,
+): URL | null {
+  if (!rawUrl || typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  const withProtocol = /^[a-z][a-z0-9+.-]*:/i.test(trimmed)
+    ? trimmed
+    : `https://${trimmed}`;
+  try {
+    const parsed = new URL(withProtocol);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    if (!parsed.hostname) return null;
+    parsed.username = '';
+    parsed.password = '';
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function isCrossOriginFeedUrlEdit(
+  currentFeedUrl: string | null | undefined,
+  candidateInputUrl: string | null | undefined,
+): boolean {
+  const current = parseComparableFeedInputUrl(currentFeedUrl);
+  const candidate = parseComparableFeedInputUrl(candidateInputUrl);
+  if (!current || !candidate) return false;
+  const currentHost = current.hostname.toLowerCase();
+  const candidateHost = candidate.hostname.toLowerCase();
+  const defaultCurrentPort =
+    current.port === '' ||
+    (current.protocol === 'https:' && current.port === '443') ||
+    (current.protocol === 'http:' && current.port === '80');
+  const defaultCandidatePort =
+    candidate.port === '' ||
+    (candidate.protocol === 'https:' && candidate.port === '443') ||
+    (candidate.protocol === 'http:' && candidate.port === '80');
+  if (
+    defaultCurrentPort &&
+    defaultCandidatePort &&
+    EQUIVALENT_REDDIT_HOSTS.has(currentHost) &&
+    EQUIVALENT_REDDIT_HOSTS.has(candidateHost)
+  ) {
+    return false;
+  }
+  return current.origin !== candidate.origin;
+}
+
 export function extractClientUrlCredentials(rawUrl: string): {
   cleanUrl: string;
   origin: string | null;
@@ -75,8 +204,20 @@ export function extractClientUrlCredentials(rawUrl: string): {
   password: string;
 } {
   const trimmed = rawUrl.trim();
+  if (/^@[a-z0-9_.-]+@[^/\s?#]+\/?$/i.test(trimmed)) {
+    return { cleanUrl: trimmed, origin: null, username: '', password: '' };
+  }
+  const unwrapped = /^feed:(https?:\/\/.+)$/i.test(trimmed)
+    ? trimmed.replace(/^feed:/i, '')
+    : /^feed:\/\/(.+)$/i.test(trimmed)
+      ? /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed.slice(7))
+        ? trimmed.slice(7)
+        : /^[a-z][a-z0-9+.-]*:(?!\d+(?:[/?#]|$))/i.test(trimmed.slice(7))
+          ? trimmed.slice(7)
+          : `https://${trimmed.slice(7)}`
+      : trimmed;
   try {
-    const parsed = new URL(trimmed);
+    const parsed = new URL(unwrapped);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       return { cleanUrl: trimmed, origin: null, username: '', password: '' };
     }
