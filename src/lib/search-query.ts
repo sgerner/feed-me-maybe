@@ -1213,6 +1213,58 @@ export function stripSearchStateFilters(rawQuery: string): string {
   return analyzeQueryStateTokens(rawQuery).nonStateTokens.join(' ').trim();
 }
 
+export type SplitSearchStateResult = {
+  textQuery: string;
+  activeFilter: SearchFilterPillValue | null;
+  stateFilters: ExplicitSearchStateFilter[];
+  valid: boolean;
+};
+
+export function splitSearchStateFilters(
+  rawQuery: string,
+): SplitSearchStateResult {
+  const trimmed = rawQuery.trim();
+  if (!trimmed) {
+    return {
+      textQuery: '',
+      activeFilter: 'all',
+      stateFilters: [],
+      valid: true,
+    };
+  }
+
+  const analyzed = analyzeQueryStateTokens(trimmed);
+  if (analyzed.hasInvalidStateToken) {
+    return {
+      textQuery: trimmed,
+      activeFilter: null,
+      stateFilters: [],
+      valid: false,
+    };
+  }
+
+  if (analyzed.effectiveState === 'excludeHidden') {
+    return {
+      textQuery: [...analyzed.nonStateTokens, '-is:hidden']
+        .filter(Boolean)
+        .join(' ')
+        .trim(),
+      activeFilter: 'all',
+      stateFilters: [],
+      valid: true,
+    };
+  }
+
+  const activeState = analyzed.effectiveState;
+
+  return {
+    textQuery: analyzed.nonStateTokens.join(' ').trim(),
+    activeFilter: activeState ?? 'all',
+    stateFilters: activeState ? [activeState] : [],
+    valid: true,
+  };
+}
+
 export function canonicalizeSearchQuery(rawQuery: string): string {
   const trimmed = rawQuery.trim();
   if (!trimmed) return '';
