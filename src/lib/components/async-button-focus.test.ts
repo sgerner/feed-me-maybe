@@ -49,6 +49,7 @@ type TestMocks = {
   fetchWithCsrf: ReturnType<typeof vi.fn>;
   addToast: ReturnType<typeof vi.fn>;
   getCachedArticles: ReturnType<typeof vi.fn>;
+  onRestorePaginationFocus: ReturnType<typeof vi.fn>;
   page: {
     url: URL;
     data: Record<string, unknown>;
@@ -470,6 +471,23 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
     };
 
     tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'async-btn-focus-test-'));
+    const realFocusUrl = pathToFileURL(
+      path.join(repoRoot, 'src/lib/utils/focus.ts'),
+    ).href;
+    const focusBridgePath = path.join(tempDir, 'focus-bridge.mjs');
+    fs.writeFileSync(
+      focusBridgePath,
+      [
+        `import * as actualFocus from ${JSON.stringify(realFocusUrl)};`,
+        `export * from ${JSON.stringify(realFocusUrl)};`,
+        'export function restorePaginationFocus(params) {',
+        '  globalThis.__asyncButtonFocusMocks?.onRestorePaginationFocus?.(params);',
+        '  return actualFocus.restorePaginationFocus(params);',
+        '}',
+      ].join('\n'),
+      'utf8',
+    );
+    const focusBridgeUrl = pathToFileURL(focusBridgePath).href;
     const stubsPath = path.join(tempDir, 'stubs.mjs');
     fs.writeFileSync(
       stubsPath,
@@ -634,6 +652,18 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
           continue;
         }
 
+        if (spec === '#lib/utils/focus.ts') {
+          code = code.replaceAll(
+            `from '${spec}'`,
+            `from ${JSON.stringify(focusBridgeUrl)}`,
+          );
+          code = code.replaceAll(
+            `from "${spec}"`,
+            `from ${JSON.stringify(focusBridgeUrl)}`,
+          );
+          continue;
+        }
+
         let resolvedTarget: string | null = null;
         if (spec.startsWith('#lib/')) {
           resolvedTarget = path.join(
@@ -754,6 +784,7 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
       }),
       addToast: vi.fn(),
       getCachedArticles: vi.fn().mockResolvedValue([]),
+      onRestorePaginationFocus: vi.fn(),
       page: {
         url: new URL('http://localhost/'),
         data: {
@@ -1249,6 +1280,269 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
         target.querySelector('#article-a2 .article-card-link'),
       ).not.toBeNull();
       expect(document.activeElement).toBe(firstCardLink);
+    });
+
+    it('recovers from rejected loadMore retries, respects allowOfflineFallback, and resets busy state before restorePaginationFocus', async () => {
+      setupScrollNearBottom();
+      const abortErr = new DOMException(
+        'The operation was aborted.',
+        'AbortError',
+      );
+      fetchMock.mockRejectedValueOnce(abortErr);
+
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      try {
+        const target = mountComponent(ArticleListClient, {
+          articles: [makeArticle('a1', 'First Story')],
+          totalPages: 2,
+          showInfiniteScroll: true,
+        });
+        await flushUi();
+
+        const firstCardLink = target.querySelector(
+          '#article-a1 .article-card-link',
+        ) as HTMLAnchorElement;
+        firstCardLink.focus();
+
+        // Automatic sentinel rejection logs error, checks offline cache, and skips restorePaginationFocus
+        triggerSentinelIntersect(target);
+        await flushUi();
+
+        expect(errorSpy).toHaveBeenCalledWith(abortErr);
+        expect(mocks.getCachedArticles).toHaveBeenCalledTimes(1);
+        expect(mocks.onRestorePaginationFocus).not.toHaveBeenCalled();
+        expect(document.activeElement).toBe(firstCardLink);
+
+        // Manual retry rejection with allowOfflineFallback=true:
+        // verifies exact order: console.error -> getCachedArticles -> reset busy/retrying + tick DOM -> restorePaginationFocus
+        errorSpy.mockClear();
+        mocks.getCachedArticles.mockClear();
+        mocks.onRestorePaginationFocus.mockClear();
+
+        const callOrder: string[] = [];
+        const networkErr = new TypeError('Failed to fetch');
+        errorSpy.mockImplementation((...args: unknown[]) => {
+          if (args[0] === networkErr) {
+            callOrder.push('console.error');
+          }
+        });
+        mocks.getCachedArticles.mockImplementationOnce(async () => {
+          callOrder.push('getCachedArticles');
+          return [makeArticle('cached-2', 'Cached Fallback Story')];
+        });
+
+        const retryBtn = findButtonByText(target, 'Retry');
+        retryBtn.focus();
+        expect(document.activeElement).toBe(retryBtn);
+
+        mocks.onRestorePaginationFocus.mockImplementationOnce(
+          (params: { failed?: boolean; lastItemId?: string | null }) => {
+            callOrder.push('restorePaginationFocus');
+            expect(params.failed).toBe(true);
+            expect(params.lastItemId).toBe('cached-2');
+            // Busy state must already be cleared and DOM flushed via tick() before restorePaginationFocus runs
+            expect(retryBtn.getAttribute('aria-busy')).toBe('false');
+            expect(retryBtn.getAttribute('aria-disabled')).toBe('false');
+            expect(
+              target.querySelector('#article-cached-2 .article-card-link'),
+            ).not.toBeNull();
+          },
+        );
+
+        const rejectedRetry = createDeferred<never>();
+        fetchMock.mockReturnValueOnce(rejectedRetry.promise);
+
+        retryBtn.click();
+        await flushUi();
+        expect(retryBtn.getAttribute('aria-busy')).toBe('true');
+
+        rejectedRetry.reject(networkErr);
+        await flushUi();
+
+        expect(callOrder).toEqual([
+          'console.error',
+          'getCachedArticles',
+          'restorePaginationFocus',
+        ]);
+        // Appending cached cards while focus is inside the sentinel region
+        // lets the article-list focus-restore effect land on a card link, so
+        // only require that focus stays inside the list rather than the body.
+        expect(document.activeElement).not.toBe(document.body);
+        expect(target.contains(document.activeElement)).toBe(true);
+        expect(
+          target.querySelector('#article-cached-2 .article-card-link'),
+        ).not.toBeNull();
+        expect(
+          target.querySelector('[role="alert"]')?.textContent?.trim(),
+        ).toBe('Could not load more articles.');
+
+        // When allowOfflineFallback=false (e.g. /search), rejected retries skip getCachedArticles
+        await svelteClient.unmount(mountedInstances.pop()!);
+        target.innerHTML = '';
+        intersectionObservers = [];
+        errorSpy.mockClear();
+        mocks.getCachedArticles.mockClear();
+        mocks.onRestorePaginationFocus.mockClear();
+
+        fetchMock.mockResolvedValueOnce({
+          ok: false,
+          status: 500,
+          json: async () => ({}),
+        });
+        mountComponent(ArticleListClient, {
+          articles: [makeArticle('s1', 'Search Story')],
+          totalPages: 2,
+          showInfiniteScroll: true,
+          allowOfflineFallback: false,
+        });
+        await flushUi();
+        triggerSentinelIntersect(target);
+        await flushUi();
+        expect(mocks.getCachedArticles).not.toHaveBeenCalled();
+
+        const noFallbackOrder: string[] = [];
+        const searchNetworkErr = new TypeError('Search offline');
+        errorSpy.mockImplementation((...args: unknown[]) => {
+          if (args[0] === searchNetworkErr) {
+            noFallbackOrder.push('console.error');
+          }
+        });
+        mocks.onRestorePaginationFocus.mockImplementationOnce(
+          (params: { failed?: boolean }) => {
+            noFallbackOrder.push('restorePaginationFocus');
+            expect(params.failed).toBe(true);
+            expect(noFallbackRetryBtn.getAttribute('aria-busy')).toBe('false');
+          },
+        );
+
+        const noFallbackRetryBtn = findButtonByText(target, 'Retry');
+        noFallbackRetryBtn.focus();
+        fetchMock.mockRejectedValueOnce(searchNetworkErr);
+        noFallbackRetryBtn.click();
+        await flushUi();
+
+        expect(mocks.getCachedArticles).not.toHaveBeenCalled();
+        expect(noFallbackOrder).toEqual([
+          'console.error',
+          'restorePaginationFocus',
+        ]);
+        expect(document.activeElement).toBe(noFallbackRetryBtn);
+      } finally {
+        errorSpy.mockRestore();
+      }
+    });
+
+    it('skips stale state updates and restorePaginationFocus when buildPaginationKey() changes during rejected fetch or offline cache hydration', async () => {
+      setupScrollNearBottom();
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      try {
+        // 1. Route changes while rejected loadMore fetch is in flight
+        fetchMock.mockResolvedValueOnce({
+          ok: false,
+          status: 500,
+          json: async () => ({}),
+        });
+
+        const reactiveProps = svelteInternalClient.proxy({
+          articles: [makeArticle('a1', 'Feed One Story')],
+          feedId: 'feed-1' as string | null,
+          loadMoreSearchParams: { category: 'systems' } as Record<
+            string,
+            string
+          >,
+          totalPages: 2,
+          showInfiniteScroll: true,
+        });
+
+        const target = mountComponent(ArticleListClient, reactiveProps);
+        await flushUi();
+
+        triggerSentinelIntersect(target);
+        await flushUi();
+
+        const retryBtn = findButtonByText(target, 'Retry');
+        retryBtn.focus();
+
+        errorSpy.mockClear();
+        mocks.getCachedArticles.mockClear();
+        mocks.onRestorePaginationFocus.mockClear();
+
+        const inFlightFailure = createDeferred<never>();
+        fetchMock.mockReturnValueOnce(inFlightFailure.promise);
+        retryBtn.click();
+        await flushUi();
+        expect(retryBtn.getAttribute('aria-busy')).toBe('true');
+
+        // Navigate to a different feed before the in-flight request rejects
+        reactiveProps.feedId = 'feed-2';
+        reactiveProps.loadMoreSearchParams = { category: 'ai' };
+        reactiveProps.articles = [makeArticle('b1', 'Feed Two Story')];
+        svelteClient.flushSync();
+
+        const feedTwoLink = target.querySelector(
+          '#article-b1 .article-card-link',
+        ) as HTMLAnchorElement;
+        feedTwoLink.focus();
+
+        inFlightFailure.reject(new TypeError('Stale feed-1 failure'));
+        await flushUi();
+
+        expect(errorSpy).not.toHaveBeenCalled();
+        expect(mocks.getCachedArticles).not.toHaveBeenCalled();
+        expect(mocks.onRestorePaginationFocus).not.toHaveBeenCalled();
+        expect(target.querySelector('[role="alert"]')).toBeNull();
+        expect(document.activeElement).toBe(feedTwoLink);
+
+        // 2. Route changes while appendCachedFallbackArticles() awaits IndexedDB
+        fetchMock.mockResolvedValueOnce({
+          ok: false,
+          status: 500,
+          json: async () => ({}),
+        });
+        triggerSentinelIntersect(target);
+        await flushUi();
+
+        const feedTwoRetryBtn = findButtonByText(target, 'Retry');
+        feedTwoRetryBtn.focus();
+
+        errorSpy.mockClear();
+        mocks.getCachedArticles.mockClear();
+        mocks.onRestorePaginationFocus.mockClear();
+
+        const cacheDeferred =
+          createDeferred<ReturnType<typeof makeArticle>[]>();
+        mocks.getCachedArticles.mockReturnValueOnce(cacheDeferred.promise);
+        fetchMock.mockRejectedValueOnce(new TypeError('Offline during feed-2'));
+
+        feedTwoRetryBtn.click();
+        await Promise.resolve();
+        await svelteClient.tick();
+        expect(mocks.getCachedArticles).toHaveBeenCalledTimes(1);
+
+        // Change route (updating buildPaginationKey()) while IndexedDB cache read is still pending
+        reactiveProps.feedId = null;
+        reactiveProps.loadMoreSearchParams = { category: 'security' };
+        reactiveProps.articles = [makeArticle('c1', 'Security Stream Story')];
+        svelteClient.flushSync();
+
+        const securityCardLink = target.querySelector(
+          '#article-c1 .article-card-link',
+        ) as HTMLAnchorElement;
+        securityCardLink.focus();
+
+        cacheDeferred.resolve([
+          makeArticle('stale-cached', 'Stale Cached Feed Two Story'),
+        ]);
+        await flushUi();
+
+        expect(target.querySelector('#article-stale-cached')).toBeNull();
+        expect(target.querySelector('#article-c1')).not.toBeNull();
+        expect(target.querySelector('[role="alert"]')).toBeNull();
+        expect(mocks.onRestorePaginationFocus).not.toHaveBeenCalled();
+        expect(document.activeElement).toBe(securityCardLink);
+      } finally {
+        errorSpy.mockRestore();
+      }
     });
   });
 
