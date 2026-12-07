@@ -101,6 +101,7 @@
   let feedTitle = $state('');
   let feedCategory = $state('');
   let showAuthOptions = $state(false);
+  let showExtractionOptions = $state(false);
   let authUsername = $state('');
   let authPassword = $state('');
   let cookieHeader = $state('');
@@ -192,6 +193,9 @@
       (isMultiStream && selectedCount > 1),
   );
   const formDisabled = $derived(loading || disabled);
+  const hasConfiguredExtraction = $derived(
+    Boolean(fetchFullText || cssSelector.trim() || removeSelector.trim()),
+  );
   const hasConfiguredAuthOrHeaders = $derived(
     Boolean(
       authUsername.trim() ||
@@ -324,6 +328,7 @@
     postSaveError = '';
     feedUrlInvalid = false;
     cssSelectorInvalid = false;
+    removeSelectorInvalid = false;
     await handoffFocus([() => urlInputEl, () => submitButtonEl], {
       flush: tick,
     });
@@ -344,6 +349,7 @@
     cookieHeader = '';
     userAgent = '';
     showAuthOptions = false;
+    showExtractionOptions = false;
     candidateFallbackAuth = null;
     authInvalidField = null;
     fetchFullText = false;
@@ -696,6 +702,9 @@
           }
           cssSelectorInvalid = payload?.field === 'css_selector';
           removeSelectorInvalid = payload?.field === 'remove_selector';
+          if (cssSelectorInvalid || removeSelectorInvalid) {
+            showExtractionOptions = true;
+          }
           setBusy(false);
           await handoffFormFocus(
             [
@@ -792,6 +801,7 @@
         cookieHeader = '';
         userAgent = '';
         showAuthOptions = false;
+        showExtractionOptions = false;
         candidateFallbackAuth = null;
         authInvalidField = null;
         fetchFullText = false;
@@ -1245,9 +1255,7 @@
     </label>
   {/if}
 
-  <div
-    class={isPreviewing ? 'grid grid-cols-1 gap-3 sm:grid-cols-2' : 'space-y-4'}
-  >
+  <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
     <label class="label block">
       <span class="mb-1 block text-sm font-medium text-surface-200">
         Feed title <span class="font-normal text-surface-300">(optional)</span>
@@ -1300,117 +1308,175 @@
     {/each}
   </datalist>
 
-  <div class="space-y-1">
+  <div class="rounded-sm border border-white/10 bg-white/[0.03]">
     <button
-      id="{idPrefix}-fetch-full-text"
+      id="{idPrefix}-extraction-toggle"
       type="button"
-      role="switch"
-      aria-checked={fetchFullText}
-      aria-describedby="{idPrefix}-fetch-full-text-help"
-      aria-disabled={formDisabled ? 'true' : undefined}
+      class="flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left text-xs font-medium text-surface-200 transition hover:text-surface-100"
+      aria-expanded={showExtractionOptions}
+      aria-controls="{idPrefix}-extraction-options"
+      aria-disabled={formDisabled}
       onclick={(event) => {
         if (guardAriaDisabledClick(event, formDisabled)) return;
-        fetchFullText = !fetchFullText;
+        showExtractionOptions = !showExtractionOptions;
       }}
       onkeydown={(event) => guardAriaDisabledKeydown(event, formDisabled)}
-      class="flex w-full cursor-pointer items-center justify-between gap-3 rounded-sm border border-white/10 bg-white/[0.03] px-3 py-2 text-left transition hover:border-white/20"
     >
-      <span class="text-sm font-medium text-surface-200">
-        Fetch full text automatically
+      <span class="flex items-center gap-2">
+        <span>Full-text extraction</span>
+        <span class="font-normal text-surface-300">(optional)</span>
+        {#if hasConfiguredExtraction}
+          <span
+            class="rounded-sm bg-primary-500/15 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-primary-300"
+          >
+            Configured
+          </span>
+        {/if}
       </span>
-      <span
+      <svg
+        xmlns="http://www.w3.org/2000/svg"
+        width="14"
+        height="14"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="2"
+        class="shrink-0 transition-transform {showExtractionOptions
+          ? 'rotate-180'
+          : ''}"
         aria-hidden="true"
-        class="inline-flex h-5 w-9 shrink-0 items-center rounded-full p-0.5 transition {fetchFullText
-          ? 'bg-primary-500'
-          : 'bg-white/20'}"
       >
-        <span
-          class="h-4 w-4 rounded-full bg-white shadow-xs transition-transform {fetchFullText
-            ? 'translate-x-4'
-            : 'translate-x-0'}"
-        ></span>
-      </span>
+        <path d="m6 9 6 6 6-6" />
+      </svg>
     </button>
-    <p id="{idPrefix}-fetch-full-text-help" class="text-xs text-surface-300">
-      Queue background publisher extraction for summary-only articles.
-    </p>
+
+    {#if showExtractionOptions}
+      <div
+        id="{idPrefix}-extraction-options"
+        class="space-y-3 border-t border-white/10 px-3 py-3"
+      >
+        <div class="space-y-1">
+          <button
+            id="{idPrefix}-fetch-full-text"
+            type="button"
+            role="switch"
+            aria-checked={fetchFullText}
+            aria-describedby="{idPrefix}-fetch-full-text-help"
+            aria-disabled={formDisabled ? 'true' : undefined}
+            onclick={(event) => {
+              if (guardAriaDisabledClick(event, formDisabled)) return;
+              fetchFullText = !fetchFullText;
+            }}
+            onkeydown={(event) => guardAriaDisabledKeydown(event, formDisabled)}
+            class="flex w-full cursor-pointer items-center justify-between gap-3 rounded-sm border border-white/10 bg-white/[0.03] px-3 py-2 text-left transition hover:border-white/20"
+          >
+            <span class="text-sm font-medium text-surface-200">
+              Fetch full text automatically
+            </span>
+            <span
+              aria-hidden="true"
+              class="inline-flex h-5 w-9 shrink-0 items-center rounded-full p-0.5 transition {fetchFullText
+                ? 'bg-primary-500'
+                : 'bg-white/20'}"
+            >
+              <span
+                class="h-4 w-4 rounded-full bg-white shadow-xs transition-transform {fetchFullText
+                  ? 'translate-x-4'
+                  : 'translate-x-0'}"
+              ></span>
+            </span>
+          </button>
+          <p
+            id="{idPrefix}-fetch-full-text-help"
+            class="text-xs text-surface-300"
+          >
+            Queue background publisher extraction for summary-only articles.
+          </p>
+        </div>
+
+        <label class="label block">
+          <span class="mb-1 block text-xs font-medium text-surface-200">
+            CSS selector
+            <span class="font-normal text-surface-300">(optional)</span>
+          </span>
+          <input
+            bind:this={cssSelectorInputEl}
+            id="{idPrefix}-css-selector"
+            name="cssSelector"
+            type="text"
+            bind:value={cssSelector}
+            oninput={() => {
+              if (cssSelectorInvalid) {
+                feedError = '';
+                cssSelectorInvalid = false;
+              }
+            }}
+            placeholder="e.g. article .post-body, .entry-content"
+            autocomplete="off"
+            spellcheck="false"
+            class="input glass-input w-full font-mono text-sm"
+            aria-invalid={cssSelectorInvalid ? 'true' : undefined}
+            aria-describedby={cssSelectorInvalid
+              ? `${idPrefix}-css-selector-help ${idPrefix}-error`
+              : `${idPrefix}-css-selector-help`}
+            readonly={formDisabled}
+            aria-disabled={formDisabled ? 'true' : undefined}
+            onkeydown={(event) =>
+              guardAriaDisabledKeydown(event, formDisabled, {
+                keys: ['Enter'],
+              })}
+          />
+          <span
+            id="{idPrefix}-css-selector-help"
+            class="mt-1 block text-xs text-surface-300"
+          >
+            Tried before Readability when extracting publisher pages.
+          </span>
+        </label>
+
+        <label class="label block">
+          <span class="mb-1 block text-xs font-medium text-surface-200">
+            Remove elements selector
+            <span class="font-normal text-surface-300">(optional)</span>
+          </span>
+          <input
+            bind:this={removeSelectorInputEl}
+            id="{idPrefix}-remove-selector"
+            name="removeSelector"
+            type="text"
+            bind:value={removeSelector}
+            oninput={() => {
+              if (removeSelectorInvalid) {
+                feedError = '';
+                removeSelectorInvalid = false;
+              }
+            }}
+            placeholder="e.g. .ads, #sidebar, .newsletter-signup"
+            autocomplete="off"
+            spellcheck="false"
+            class="input glass-input w-full font-mono text-sm"
+            aria-invalid={removeSelectorInvalid ? 'true' : undefined}
+            aria-describedby={removeSelectorInvalid
+              ? `${idPrefix}-remove-selector-help ${idPrefix}-error`
+              : `${idPrefix}-remove-selector-help`}
+            readonly={formDisabled}
+            aria-disabled={formDisabled ? 'true' : undefined}
+            onkeydown={(event) =>
+              guardAriaDisabledKeydown(event, formDisabled, {
+                keys: ['Enter'],
+              })}
+          />
+          <span
+            id="{idPrefix}-remove-selector-help"
+            class="mt-1 block text-xs text-surface-300"
+          >
+            Stripped from extracted HTML before sanitization in both selector
+            and Readability modes.
+          </span>
+        </label>
+      </div>
+    {/if}
   </div>
-
-  <label class="label block">
-    <span class="mb-1 block text-sm font-medium text-surface-200">
-      CSS selector <span class="font-normal text-surface-300">(optional)</span>
-    </span>
-    <input
-      bind:this={cssSelectorInputEl}
-      id="{idPrefix}-css-selector"
-      name="cssSelector"
-      type="text"
-      bind:value={cssSelector}
-      oninput={() => {
-        if (cssSelectorInvalid) {
-          feedError = '';
-          cssSelectorInvalid = false;
-        }
-      }}
-      placeholder="e.g. article .post-body, .entry-content"
-      autocomplete="off"
-      spellcheck="false"
-      class="input glass-input w-full font-mono text-sm"
-      aria-invalid={cssSelectorInvalid ? 'true' : undefined}
-      aria-describedby={cssSelectorInvalid
-        ? `${idPrefix}-css-selector-help ${idPrefix}-error`
-        : `${idPrefix}-css-selector-help`}
-      readonly={formDisabled}
-      aria-disabled={formDisabled ? 'true' : undefined}
-      onkeydown={(event) =>
-        guardAriaDisabledKeydown(event, formDisabled, { keys: ['Enter'] })}
-    />
-    <span
-      id="{idPrefix}-css-selector-help"
-      class="mt-1 block text-xs text-surface-300"
-    >
-      Tried before Readability when extracting publisher pages.
-    </span>
-  </label>
-
-  <label class="label block">
-    <span class="mb-1 block text-sm font-medium text-surface-200">
-      Remove elements selector
-      <span class="font-normal text-surface-300">(optional)</span>
-    </span>
-    <input
-      bind:this={removeSelectorInputEl}
-      id="{idPrefix}-remove-selector"
-      name="removeSelector"
-      type="text"
-      bind:value={removeSelector}
-      oninput={() => {
-        if (removeSelectorInvalid) {
-          feedError = '';
-          removeSelectorInvalid = false;
-        }
-      }}
-      placeholder="e.g. .ads, #sidebar, .newsletter-signup"
-      autocomplete="off"
-      spellcheck="false"
-      class="input glass-input w-full font-mono text-sm"
-      aria-invalid={removeSelectorInvalid ? 'true' : undefined}
-      aria-describedby={removeSelectorInvalid
-        ? `${idPrefix}-remove-selector-help ${idPrefix}-error`
-        : `${idPrefix}-remove-selector-help`}
-      readonly={formDisabled}
-      aria-disabled={formDisabled ? 'true' : undefined}
-      onkeydown={(event) =>
-        guardAriaDisabledKeydown(event, formDisabled, { keys: ['Enter'] })}
-    />
-    <span
-      id="{idPrefix}-remove-selector-help"
-      class="mt-1 block text-xs text-surface-300"
-    >
-      Stripped from extracted HTML before sanitization in both selector and
-      Readability modes.
-    </span>
-  </label>
   <div class="rounded-sm border border-white/10 bg-white/[0.03]">
     <button
       type="button"

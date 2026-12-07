@@ -82,6 +82,7 @@
   } from '#lib/utils/focus.ts';
   import {
     createShortcutDispatcher,
+    isModalTargetOrOpen,
     isQuickJumpShortcut,
     SHORTCUT_SHELL_CONTEXT_KEY,
     type ShortcutShellContext,
@@ -186,8 +187,12 @@
   let sidebarOpener: HTMLElement | null = null;
   let showShortcuts = $state(false);
   let showQuickJump = $state(false);
+  let quickJumpPreviouslyFocused = $state<HTMLElement | null>(null);
+  let pendingQuickJumpFocus = false;
+  let suppressQuickJumpCleanupFocus = $state(false);
   let sidebarStateHydrated = $state(false);
   let openCategories = $state<string[]>([]);
+  let sessionOpenedCategories = $state<string[]>([]);
   let sidebarUnreadOnly = $state(false);
   let lastAutoExpandedRouteKey = '';
   let syncing = $state(false);
@@ -213,8 +218,12 @@
     data,
   }: {
     children: LayoutProps['children'];
-    data: Omit<LayoutProps['data'], 'savedSearches' | 'globalSettings'> & {
+    data: Omit<
+      LayoutProps['data'],
+      'savedSearches' | 'globalSettings' | 'setupComplete'
+    > & {
       savedSearches?: LayoutProps['data']['savedSearches'];
+      setupComplete?: LayoutProps['data']['setupComplete'];
       globalSettings?: Omit<
         NonNullable<LayoutProps['data']['globalSettings']>,
         'defaultArticleSort' | 'defaultFeedFilter'
@@ -240,7 +249,11 @@
     page.url.pathname === '/login' || page.url.pathname.startsWith('/login/'),
   );
   const showAppShell = $derived(
-    isSignedInShellActive(effectiveSessionId, page.url.pathname),
+    isSignedInShellActive(
+      effectiveSessionId,
+      page.url.pathname,
+      data.setupComplete,
+    ),
   );
   const userId = $derived(String(data.userId || 'admin'));
   const isFallbackLayout = $derived(hasSyntheticOfflineFallback(data));
@@ -411,6 +424,8 @@
       lastLivePausedFeeds = 0;
       pendingShellFeedMutations = [];
       lastServerFeedsRef = undefined;
+      sessionOpenedCategories = [];
+      lastAutoExpandedRouteKey = '';
       return;
     }
     if (!isFallbackLayout) {
@@ -494,6 +509,27 @@
       defaultSort: defaultArticleSort,
     });
   });
+  const sessionOpenedCategorySet = $derived(new Set(sessionOpenedCategories));
+  const canLoadSidebarIcons = $derived(
+    sidebarStateHydrated && (!isMobileViewport || sidebarOpen),
+  );
+
+  function rememberSessionOpenedCategories(categories: Iterable<string>) {
+    const additions: string[] = [];
+    for (const entry of categories) {
+      const normalized = normalizeCategory(entry);
+      if (
+        normalized &&
+        !sessionOpenedCategorySet.has(normalized) &&
+        !additions.includes(normalized)
+      ) {
+        additions.push(normalized);
+      }
+    }
+    if (additions.length > 0) {
+      sessionOpenedCategories = [...sessionOpenedCategories, ...additions];
+    }
+  }
   const ssrAutoExpand = $derived(
     resolveAutoExpandedSidebarTargets(
       page.url.pathname,
@@ -572,6 +608,9 @@
       clearReaderSessionState();
       setSessionArticleSort(null);
       sessionSortRevision += 1;
+      openCategories = [];
+      sessionOpenedCategories = [];
+      lastAutoExpandedRouteKey = '';
       cachedLayoutSummary = null;
       cachedPinnedSearches = [];
       if (cachedReader?.open) {
@@ -1122,6 +1161,14 @@
   });
 
   onMount(() => {
+    const media = window.matchMedia('(max-width: 767px)');
+    const updateViewport = () => {
+      isMobileViewport = media.matches;
+      if (!media.matches) sidebarOpen = false;
+    };
+    updateViewport();
+    media.addEventListener('change', updateViewport);
+
     const syncSidebarPreferences = () => {
       openCategories = getOpenSidebarCategories();
       sidebarUnreadOnly = getSidebarUnreadOnly();
@@ -1178,6 +1225,25 @@
       const detail = (event as CustomEvent<FeedStateSyncEventDetail>).detail;
       if (!detail) return;
       if (detail.phase === 'apply') {
+        if (detail.mutation.type === 'rename_category') {
+          const fromTrimmed = normalizeCategory(detail.mutation.category);
+          const toTrimmed = normalizeCategory(detail.mutation.nextCategory);
+          if (fromTrimmed && sessionOpenedCategorySet.has(fromTrimmed)) {
+            const remaining = sessionOpenedCategories.filter(
+              (item) => item !== fromTrimmed && item !== toTrimmed,
+            );
+            sessionOpenedCategories = toTrimmed
+              ? [...remaining, toTrimmed]
+              : remaining;
+          }
+        } else if (detail.mutation.type === 'clear_category') {
+          const fromTrimmed = normalizeCategory(detail.mutation.category);
+          if (fromTrimmed && sessionOpenedCategorySet.has(fromTrimmed)) {
+            sessionOpenedCategories = sessionOpenedCategories.filter(
+              (item) => item !== fromTrimmed,
+            );
+          }
+        }
         pendingShellFeedMutations = [
           ...pendingShellFeedMutations,
           {
@@ -1257,13 +1323,6 @@
     );
     window.addEventListener(FEED_STATE_SYNC_EVENT, handleFeedStateSync);
 
-    const media = window.matchMedia('(max-width: 767px)');
-    const updateViewport = () => {
-      isMobileViewport = media.matches;
-      if (!media.matches) sidebarOpen = false;
-    };
-    updateViewport();
-    media.addEventListener('change', updateViewport);
     return () => {
       window.removeEventListener(
         SIDEBAR_STATE_CHANGE_EVENT,
@@ -1291,6 +1350,11 @@
       stopCachedSpeech();
       media.removeEventListener('change', updateViewport);
     };
+  });
+
+  $effect(() => {
+    if (!canLoadSidebarIcons || openCategories.length === 0) return;
+    rememberSessionOpenedCategories(openCategories);
   });
 
   $effect(() => {
@@ -1346,6 +1410,11 @@
     if (showAddFeedModal) {
       suppressAddFeedCleanupFocus = true;
     }
+    const shouldFocusFromQuickJump = showQuickJump || pendingQuickJumpFocus;
+    if (showQuickJump) {
+      suppressQuickJumpCleanupFocus = true;
+    }
+    pendingQuickJumpFocus = false;
     addFeedBusy = false;
     showAddFeedModal = false;
     showShortcuts = false;
@@ -1356,7 +1425,7 @@
     stopCachedSpeech();
     const shouldFocusFromMobileSidebar = sidebarOpen && isMobileViewport;
     sidebarOpen = false;
-    if (shouldFocusFromMobileSidebar) {
+    if (shouldFocusFromMobileSidebar || shouldFocusFromQuickJump) {
       void tick().then(() => focusMainContent());
       return;
     }
@@ -2125,6 +2194,8 @@
           showShortcuts = false;
           showQuickJump = false;
           openCategories = [];
+          sessionOpenedCategories = [];
+          lastAutoExpandedRouteKey = '';
           lastLiveFeeds = [];
           lastLiveFeedCategories = undefined;
           lastLivePinnedSearches = [];
@@ -2177,6 +2248,7 @@
       enabled: !import.meta.env.DEV,
       sessionId: effectiveSessionId,
       pathname: page.url.pathname,
+      setupComplete: data.setupComplete,
     }),
   );
 
@@ -2186,12 +2258,19 @@
     scope: string;
     promise: Promise<string>;
   } | null = null;
+  let lastSidebarScope: string | null = null;
   $effect.pre(() => {
     if (typeof window === 'undefined' || !showAppShell) {
       activeScopeActivation = null;
       return;
     }
     const scope = userId;
+    if (lastSidebarScope !== null && lastSidebarScope !== scope) {
+      openCategories = [];
+      sessionOpenedCategories = [];
+      lastAutoExpandedRouteKey = '';
+    }
+    lastSidebarScope = scope;
     if (activeScopeActivation && activeScopeActivation.scope === scope) {
       return;
     }
@@ -2210,6 +2289,8 @@
       cachedPinnedSearches = [];
       showQuickJump = false;
       openCategories = [];
+      sessionOpenedCategories = [];
+      lastAutoExpandedRouteKey = '';
       lastLiveFeeds = [];
       lastLiveFeedCategories = undefined;
       lastLivePinnedSearches = [];
@@ -2352,10 +2433,65 @@
     };
   });
 
+  $effect(() => {
+    if (!showQuickJump) {
+      quickJumpPreviouslyFocused = null;
+    }
+  });
+
   function openQuickJumpModal() {
+    suppressQuickJumpCleanupFocus = false;
+    pendingQuickJumpFocus = false;
+    quickJumpPreviouslyFocused =
+      isMobileViewport && sidebarOpen
+        ? mobileMoreButtonEl
+        : (document.activeElement as HTMLElement | null);
+    if (isMobileViewport && sidebarOpen) closeSidebar(false);
     showQuickJump = true;
   }
   setContext('openQuickJump', openQuickJumpModal);
+
+  function isIgnoredQuickJumpModalNode(value: unknown): boolean {
+    if (!value || typeof value !== 'object') return false;
+    if (
+      sidebarEl &&
+      (value === sidebarEl ||
+        (typeof sidebarEl.contains === 'function' &&
+          sidebarEl.contains(value as Node)))
+    ) {
+      return true;
+    }
+    const el = value as {
+      hasAttribute?: (name: string) => boolean;
+      closest?: (selector: string) => unknown;
+    };
+    return Boolean(
+      el.hasAttribute?.('data-quick-jump-dialog') ||
+      el.closest?.('[data-quick-jump-dialog]'),
+    );
+  }
+
+  function hasBlockingNonSidebarModal(event: KeyboardEvent): boolean {
+    if (showAddFeedModal || showShortcuts || Boolean(cachedReader?.open)) {
+      return true;
+    }
+    return isModalTargetOrOpen(
+      isIgnoredQuickJumpModalNode(event.target) ? null : event.target,
+      {
+        activeElement: isIgnoredQuickJumpModalNode(document.activeElement)
+          ? null
+          : document.activeElement,
+        querySelector: (selector: string) => {
+          for (const el of document.querySelectorAll(selector)) {
+            if (isIgnoredQuickJumpModalNode(el)) continue;
+            if (el.hasAttribute('inert') || el.closest('[inert]')) continue;
+            return el;
+          }
+          return null;
+        },
+      },
+    );
+  }
 
   type GChordAction = { type: 'route'; href: string } | { type: 'quick-jump' };
 
@@ -2444,12 +2580,22 @@
   $effect(() => {
     if (!showAppShell) {
       shortcutDispatcher.reset();
+      showAddFeedModal = false;
+      addFeedBusy = false;
+      showQuickJump = false;
+      showShortcuts = false;
+      sidebarOpen = false;
+      cachedArticle = null;
+      cachedReaderOrigin = null;
+      if (cachedReader?.open) {
+        cachedReader.close();
+      }
       return;
     }
 
     const handleGlobalShortcut = (event: KeyboardEvent) => {
       if (isQuickJumpShortcut(event)) {
-        if (showAddFeedModal || showShortcuts || cachedReader?.open) {
+        if (hasBlockingNonSidebarModal(event)) {
           return;
         }
         event.preventDefault();
@@ -2645,7 +2791,8 @@
 
   // Real-time updates via SSE (with lightweight auth probe on Data Saver resume)
   $effect(() => {
-    if (!showAppShell) return;
+    const setupReady = data.setupComplete !== false;
+    if (!showAppShell || !setupReady) return;
 
     type NetworkInformation = { saveData?: boolean };
     type NavigatorWithConnection = Navigator & {
@@ -2661,6 +2808,7 @@
     let authBlocked = untrack(
       () => syncNeedsSignIn || coordinatorNeedsSignIn || liveStreamNeedsSignIn,
     );
+    let setupBlocked = false;
     let disposed = false;
     const reconnectBaseMs = 5000;
     const reconnectMaxMs = 60_000;
@@ -2684,6 +2832,7 @@
     function canUseLiveUpdates() {
       return (
         !isSessionBlockedByAuth() &&
+        !setupBlocked &&
         document.visibilityState === 'visible' &&
         navigator.onLine !== false &&
         !isSaveDataEnabled()
@@ -2792,6 +2941,13 @@
                 'warning',
               );
             }
+            return;
+          }
+
+          if (res.status === 409) {
+            setupBlocked = true;
+            shouldScheduleReconnect = false;
+            closeConnection();
             return;
           }
 
@@ -3271,7 +3427,7 @@
           : 'max-md:invisible'}"
         class:translate-x-0={sidebarOpen}
         class:-translate-x-full={!sidebarOpen}
-        inert={isMobileViewport && !sidebarOpen}
+        inert={(isMobileViewport && !sidebarOpen) || showQuickJump}
         role={isMobileViewport && sidebarOpen ? 'dialog' : undefined}
         aria-modal={isMobileViewport && sidebarOpen ? 'true' : undefined}
         aria-label="Application navigation"
@@ -3284,7 +3440,12 @@
             data-sveltekit-preload-data
             class="hidden items-center gap-2 no-underline md:inline-flex"
           >
-            <BrandMark size={32} class="shrink-0" />
+            <BrandMark
+              size={32}
+              loading="lazy"
+              decoding="async"
+              class="shrink-0"
+            />
             <span class="gradient-text text-lg font-bold tracking-tight">
               Feed Me <span class="italic">Maybe</span>
             </span>
@@ -3487,7 +3648,7 @@
               {@const activeCategoryParam = normalizeCategory(
                 page.url.searchParams.get('category'),
               )}
-              <div class="mt-1 flex flex-col gap-1">
+              <div class="mt-1 flex flex-col gap-1" data-sidebar-sources>
                 {#if sidebarFilteredSources.groups.length === 0}
                   <p class="px-3 py-2 text-xs text-surface-300">
                     No unread sources
@@ -3498,6 +3659,9 @@
                       {@const isFolderOpen = sidebarStateHydrated
                         ? openCategorySet.has(group.category)
                         : ssrAutoExpand.expandCategory === group.category}
+                      {@const keepFolderMounted =
+                        canLoadSidebarIcons &&
+                        sessionOpenedCategorySet.has(group.category)}
                       {@const folderPanelId = `sidebar-folder-panel-${groupIndex}`}
                       {@const isCategoryStreamActive =
                         (page.url.pathname === '/' ||
@@ -3521,6 +3685,11 @@
                                 group.category,
                                 nextOpen,
                               );
+                              if (nextOpen && canLoadSidebarIcons) {
+                                rememberSessionOpenedCategories([
+                                  group.category,
+                                ]);
+                              }
                             }}
                           >
                             <svg
@@ -3570,8 +3739,14 @@
                             {/if}
                           </a>
                         </div>
-                        {#if isFolderOpen}
-                          <div id={folderPanelId} class="nav-folder-children">
+                        {#if isFolderOpen || keepFolderMounted}
+                          <div
+                            id={folderPanelId}
+                            class="nav-folder-children"
+                            style:display={isFolderOpen ? undefined : 'none'}
+                            hidden={!isFolderOpen ? true : undefined}
+                            inert={!isFolderOpen}
+                          >
                             <div
                               class="nav-folder-pills"
                               role="group"
@@ -3579,7 +3754,8 @@
                             >
                               <a
                                 class={'nav-folder-pill' +
-                                  (page.url.pathname === '/' &&
+                                  (isFolderOpen &&
+                                  page.url.pathname === '/' &&
                                   activeCategoryParam === group.category
                                     ? ' nav-folder-pill-active'
                                     : '')}
@@ -3590,7 +3766,8 @@
                                   defaultArticleSort,
                                 )}
                                 data-sveltekit-preload-data
-                                aria-current={page.url.pathname === '/' &&
+                                aria-current={isFolderOpen &&
+                                page.url.pathname === '/' &&
                                 activeCategoryParam === group.category
                                   ? 'page'
                                   : undefined}
@@ -3599,7 +3776,8 @@
                               </a>
                               <a
                                 class={'nav-folder-pill' +
-                                  (page.url.pathname === '/inbox' &&
+                                  (isFolderOpen &&
+                                  page.url.pathname === '/inbox' &&
                                   activeCategoryParam === group.category
                                     ? ' nav-folder-pill-active'
                                     : '')}
@@ -3610,7 +3788,8 @@
                                   defaultArticleSort,
                                 )}
                                 data-sveltekit-preload-data
-                                aria-current={page.url.pathname === '/inbox' &&
+                                aria-current={isFolderOpen &&
+                                page.url.pathname === '/inbox' &&
                                 activeCategoryParam === group.category
                                   ? 'page'
                                   : undefined}
@@ -3619,7 +3798,8 @@
                               </a>
                               <a
                                 class={'nav-folder-pill' +
-                                  (page.url.pathname === '/digest' &&
+                                  (isFolderOpen &&
+                                  page.url.pathname === '/digest' &&
                                   activeCategoryParam === group.category
                                     ? ' nav-folder-pill-active'
                                     : '')}
@@ -3627,7 +3807,8 @@
                                   group.category,
                                 )}"
                                 data-sveltekit-preload-data
-                                aria-current={page.url.pathname === '/digest' &&
+                                aria-current={isFolderOpen &&
+                                page.url.pathname === '/digest' &&
                                 activeCategoryParam === group.category
                                   ? 'page'
                                   : undefined}
@@ -3636,14 +3817,19 @@
                               </a>
                             </div>
                             {#each group.feeds as feed (feed.id)}
-                              {@render feedLink(feed, true)}
+                              {@render feedLink(
+                                feed,
+                                group.category,
+                                true,
+                                isFolderOpen,
+                              )}
                             {/each}
                           </div>
                         {/if}
                       </div>
                     {:else}
                       {#each group.feeds as feed (feed.id)}
-                        {@render feedLink(feed, false)}
+                        {@render feedLink(feed, '', false, true)}
                       {/each}
                     {/if}
                   {/each}
@@ -3651,8 +3837,17 @@
               </div>
               {#snippet feedLink(
                 feed: (typeof shellFeeds)[number],
+                category: string,
                 indented: boolean,
+                isVisible: boolean,
               )}
+                {@const showFeedIcon =
+                  canLoadSidebarIcons &&
+                  (!category ||
+                    openCategorySet.has(category) ||
+                    sessionOpenedCategorySet.has(category))}
+                {@const isActiveFeedRoute =
+                  isVisible && page.url.pathname === `/feeds/${feed.id}`}
                 <a
                   href={buildFeedStreamHref(feed.id, page.url, {
                     sidebarUnreadOnly,
@@ -3660,17 +3855,16 @@
                     defaultFeedFilter,
                     encodeId: false,
                   })}
-                  aria-current={page.url.pathname === `/feeds/${feed.id}`
-                    ? 'page'
-                    : undefined}
+                  aria-current={isActiveFeedRoute ? 'page' : undefined}
                   data-sveltekit-preload-data
                   class={'nav-item nav-item-subtle' +
                     (indented ? ' nav-item-indented' : '') +
-                    (page.url.pathname === `/feeds/${feed.id}`
-                      ? ' nav-item-active'
-                      : '')}
+                    (isActiveFeedRoute ? ' nav-item-active' : '')}
                 >
-                  <FeedIcon src={feed.icon_url} variant="sidebar" />
+                  <FeedIcon
+                    src={showFeedIcon ? feed.icon_url : null}
+                    variant="sidebar"
+                  />
                   <span class="min-w-0 flex-1 truncate">
                     {feed.title || 'Untitled'}
                   </span>
@@ -3960,9 +4154,9 @@
         id="main-content"
         bind:this={mainContentEl}
         tabindex="-1"
-        class="relative flex-1 overflow-auto focus:outline-none md:p-8"
+        class="relative flex-1 overflow-auto md:p-8"
         aria-busy={Boolean(navigating.to)}
-        inert={isMobileViewport && sidebarOpen}
+        inert={(isMobileViewport && sidebarOpen) || showQuickJump}
       >
         {@render children()}
       </main>
@@ -3975,7 +4169,7 @@
           ? 'bottom-[calc(var(--fmm-reader-bar-height)+1px+env(safe-area-inset-bottom))]'
           : 'bottom-[calc(var(--fmm-mobile-nav-height)+env(safe-area-inset-bottom))]'}"
         role="status"
-        inert={isMobileViewport && sidebarOpen}
+        inert={(isMobileViewport && sidebarOpen) || showQuickJump}
       >
         {#if offlineState === 'blocked'}
           <span>Sync needs attention</span>
@@ -4021,7 +4215,7 @@
       <nav
         class="mobile-core-nav md:hidden"
         aria-label="Mobile primary navigation"
-        inert={isMobileViewport && sidebarOpen}
+        inert={(isMobileViewport && sidebarOpen) || showQuickJump}
       >
         {#each mobileCoreItems as item (item.href)}
           <a
@@ -4607,6 +4801,13 @@
       {defaultFeedFilter}
       onSelect={() => {
         if (isMobileViewport && sidebarOpen) closeSidebar(false);
+      }}
+      previouslyFocused={quickJumpPreviouslyFocused}
+      mobileMoreButtonEl={isMobileViewport ? mobileMoreButtonEl : null}
+      {mainContentEl}
+      suppressRestoreFocus={suppressQuickJumpCleanupFocus}
+      onNavigate={() => {
+        pendingQuickJumpFocus = true;
       }}
     />
     <KeyboardShortcuts

@@ -6,6 +6,7 @@ import {
   tick,
   unmount,
 } from 'svelte';
+import { SvelteMap } from 'svelte/reactivity';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { FeedPreviewCandidate } from '#lib/feed-preview.ts';
 import {
@@ -62,18 +63,55 @@ const offlineMocks = vi.hoisted(() => ({
   syncOfflineFeedAction: vi.fn(async () => undefined),
 }));
 
-const pageState = vi.hoisted(() => ({
-  page: {
-    url: new URL('http://localhost/'),
-    route: { id: '/' as string | null },
-    error: null as unknown,
-    data: {
-      userId: 'admin',
-      feedCategories: ['Tech'],
-    } as Record<string, unknown>,
-  },
-  navigating: { to: null },
-}));
+const pageState = vi.hoisted(() => {
+  let reactiveMap: Map<string, unknown> = new Map<string, unknown>([
+    ['url', new URL('http://localhost/')],
+    ['route', { id: '/' as string | null }],
+    ['error', null as unknown],
+    [
+      'data',
+      {
+        userId: 'admin',
+        feedCategories: ['Tech'],
+      } as Record<string, unknown>,
+    ],
+  ]);
+  return {
+    initReactiveMap(map: Map<string, unknown>) {
+      for (const [k, v] of reactiveMap.entries()) {
+        map.set(k, v);
+      }
+      reactiveMap = map;
+    },
+    page: {
+      get url() {
+        return reactiveMap.get('url') as URL;
+      },
+      set url(next: URL) {
+        reactiveMap.set('url', next);
+      },
+      get route() {
+        return reactiveMap.get('route') as { id: string | null };
+      },
+      set route(next: { id: string | null }) {
+        reactiveMap.set('route', next);
+      },
+      get error() {
+        return reactiveMap.get('error');
+      },
+      set error(next: unknown) {
+        reactiveMap.set('error', next);
+      },
+      get data() {
+        return reactiveMap.get('data') as Record<string, unknown>;
+      },
+      set data(next: Record<string, unknown>) {
+        reactiveMap.set('data', next);
+      },
+    },
+    navigating: { to: null },
+  };
+});
 
 vi.mock('$app/navigation', () => navMocks);
 vi.mock('$app/state', () => pageState);
@@ -169,6 +207,7 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
     for (const toast of [...getToasts()]) {
       removeToast(toast.id);
     }
+    pageState.initReactiveMap(new SvelteMap<string, unknown>());
     pageState.page.url = new URL('http://localhost/');
     pageState.page.route = { id: '/' };
     pageState.page.error = null;
@@ -1762,5 +1801,229 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
       new env.window.KeyboardEvent('keydown', { key: 'u', bubbles: true }),
     );
     expect(navMocks.goto).toHaveBeenLastCalledWith('/inbox?sort=newest');
+  });
+
+  it('keeps /onboarding chromeless across both setup steps even after setupComplete flips true and reconciles addedFeeds reactively', async () => {
+    pageState.page.url = new URL('http://localhost/onboarding');
+    pageState.page.route = { id: '/onboarding' };
+    pageState.page.data = {
+      sessionId: 'sess-1',
+      setupComplete: false,
+      userId: 'admin',
+      feeds: [],
+      feedCategories: [],
+    };
+    offlineMocks.installOfflineSync.mockClear();
+
+    const eventSourceUrls: string[] = [];
+    class FakeEventSource {
+      url: string;
+      close = vi.fn();
+      addEventListener = vi.fn();
+      constructor(url: string) {
+        this.url = url;
+        eventSourceUrls.push(url);
+      }
+    }
+    vi.stubGlobal('EventSource', FakeEventSource);
+
+    let childInstance: Record<string, unknown> | null = null;
+    const children = createRawSnippet(() => ({
+      render: () => '<div id="onboarding-slot"></div>',
+      setup: (target) => {
+        childInstance = mount(OnboardingPage, { target });
+        return () => {
+          if (childInstance) {
+            void unmount(childInstance);
+            childInstance = null;
+          }
+        };
+      },
+    }));
+
+    const layoutProps = new SvelteMap<string, unknown>([
+      [
+        'data',
+        {
+          sessionId: 'sess-1',
+          setupComplete: false,
+          userId: 'admin',
+          feeds: [],
+          pinnedSearches: [],
+          totalFeeds: 0,
+          pausedFeeds: 0,
+          feedCategories: [],
+          globalSettings: { articleOpenMode: 'app', hideOnOpen: false },
+        },
+      ],
+    ]);
+
+    mounted = mount(Layout, {
+      target: env.container,
+      props: {
+        children,
+        get data() {
+          return layoutProps.get('data') as never;
+        },
+      },
+    });
+    flushSync();
+    await tick();
+
+    expect(env.document.getElementById('app-sidebar')).toBeNull();
+    expect(env.container.querySelector('.mobile-core-nav')).toBeNull();
+    expect(env.document.getElementById('add-feed-title')).toBeNull();
+    expect(eventSourceUrls).toHaveLength(0);
+    expect(offlineMocks.installOfflineSync).not.toHaveBeenCalled();
+
+    // Global shell shortcuts remain inert on /onboarding
+    env.document.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        key: 'k',
+        ctrlKey: true,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    flushSync();
+    expect(env.container.querySelector('[role="dialog"]')).toBeNull();
+
+    // Server load updates page.data.feeds and flips setupComplete to true while still on /onboarding
+    pageState.page.data = {
+      sessionId: 'sess-1',
+      setupComplete: true,
+      userId: 'admin',
+      feeds: [
+        {
+          id: 'f-synced-1',
+          title: 'Server Synced Feed',
+          url: 'https://synced.example.com/rss.xml',
+          category: 'Systems',
+        },
+      ],
+      feedCategories: ['Systems'],
+    };
+    layoutProps.set('data', {
+      sessionId: 'sess-1',
+      setupComplete: true,
+      userId: 'admin',
+      feeds: [
+        {
+          id: 'f-synced-1',
+          title: 'Server Synced Feed',
+          icon_url: null,
+          category: 'Systems',
+          unread_count: 3,
+        },
+      ],
+      pinnedSearches: [],
+      totalFeeds: 1,
+      pausedFeeds: 0,
+      feedCategories: ['Systems'],
+      globalSettings: { articleOpenMode: 'app', hideOnOpen: false },
+    });
+    flushSync();
+    await tick();
+    flushSync();
+
+    // Reactive addedFeeds reconciliation updates Step 1 pills while keeping /onboarding chromeless
+    expect(env.container.textContent).toContain('Added feeds (1)');
+    expect(env.container.textContent).toContain('Server Synced Feed');
+    expect(env.document.getElementById('app-sidebar')).toBeNull();
+    expect(env.container.querySelector('.mobile-core-nav')).toBeNull();
+    expect(eventSourceUrls).toHaveLength(0);
+
+    // Advance to Step 2 and verify shell remains unmounted
+    const continueBtn = Array.from(
+      env.container.querySelectorAll<HTMLButtonElement>('button'),
+    ).find((btn) => btn.textContent?.trim().startsWith('Continue'))!;
+    continueBtn.click();
+    await tick();
+    flushSync();
+
+    expect(env.container.textContent).toContain('Step 2 of 2');
+    expect(env.document.getElementById('app-sidebar')).toBeNull();
+    expect(env.container.querySelector('.mobile-core-nav')).toBeNull();
+    expect(eventSourceUrls).toHaveLength(0);
+  });
+
+  it('stops probeAuthOrReconnect without scheduling SSE reconnects or session-expired toasts on HTTP 409', async () => {
+    vi.useFakeTimers();
+    try {
+      const instances: Array<{
+        url: string;
+        close: ReturnType<typeof vi.fn>;
+        onerror: (() => void) | null;
+      }> = [];
+      class FakeEventSource {
+        url: string;
+        close = vi.fn();
+        onopen: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        addEventListener = vi.fn();
+        constructor(url: string) {
+          this.url = url;
+          instances.push(this);
+        }
+      }
+      Object.defineProperty(env.document, 'visibilityState', {
+        configurable: true,
+        value: 'visible',
+      });
+      vi.stubGlobal('EventSource', FakeEventSource);
+      const fetchSpy = vi.fn(
+        async () =>
+          new Response(JSON.stringify({ error: 'Onboarding setup required' }), {
+            status: 409,
+            headers: {
+              'Content-Type': 'application/json',
+              'Cache-Control': 'no-store',
+            },
+          }),
+      );
+      vi.stubGlobal('fetch', fetchSpy);
+
+      const children = createRawSnippet(() => ({
+        render: () => '<div>Reader</div>',
+      }));
+
+      mounted = mount(Layout, {
+        target: env.container,
+        props: {
+          children,
+          data: {
+            sessionId: 'sess-1',
+            setupComplete: true,
+            userId: 'admin',
+            feeds: [],
+            pinnedSearches: [],
+            totalFeeds: 0,
+            pausedFeeds: 0,
+            feedCategories: [],
+            globalSettings: { articleOpenMode: 'app', hideOnOpen: false },
+          },
+        },
+      });
+      flushSync();
+
+      expect(instances).toHaveLength(1);
+      instances[0]!.onerror?.();
+      await vi.waitFor(() => {
+        expect(fetchSpy).toHaveBeenCalledWith(
+          '/api/events',
+          expect.objectContaining({ method: 'HEAD' }),
+        );
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+
+      // Advance well past exponential backoff window: no second EventSource is opened and no expiry toast is shown
+      await vi.advanceTimersByTimeAsync(65_000);
+      expect(instances).toHaveLength(1);
+      expect(getToasts()).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
   });
 });

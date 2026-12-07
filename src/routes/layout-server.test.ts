@@ -28,6 +28,7 @@ describe('+layout.server load feed counts', () => {
       pausedFeeds: number;
       feedCategories: string[];
       sessionId?: string;
+      setupComplete: boolean;
     };
     expect(signedOutDepends).toContain('app:reader-counts');
     expect(signedOut.sessionId).toBeUndefined();
@@ -36,6 +37,7 @@ describe('+layout.server load feed counts', () => {
       totalFeeds: 0,
       pausedFeeds: 0,
       feedCategories: [],
+      setupComplete: false,
     });
 
     const emptySignedIn = (await load({
@@ -46,13 +48,31 @@ describe('+layout.server load feed counts', () => {
       totalFeeds: number;
       pausedFeeds: number;
       feedCategories: string[];
+      setupComplete: boolean;
     };
     expect(emptySignedIn).toMatchObject({
       feeds: [],
       totalFeeds: 0,
       pausedFeeds: 0,
       feedCategories: [],
+      setupComplete: false,
     });
+
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    db.prepare(
+      'INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
+    ).run('setup_complete', 'true', Date.now());
+    const skippedOnboardingSignedIn = (await load({
+      locals: { sessionId: 'sess-1' },
+      depends: () => undefined,
+    } as unknown as Parameters<typeof load>[0])) as {
+      setupComplete: boolean;
+      totalFeeds: number;
+    };
+    expect(skippedOnboardingSignedIn.totalFeeds).toBe(0);
+    expect(skippedOnboardingSignedIn.setupComplete).toBe(true);
+    db.prepare("DELETE FROM app_settings WHERE key = 'setup_complete'").run();
   });
 
   it('distinguishes total feeds and paused feeds and includes categories from paused feeds', async () => {
@@ -104,6 +124,7 @@ describe('+layout.server load feed counts', () => {
       totalFeeds: number;
       pausedFeeds: number;
       feedCategories: string[];
+      setupComplete: boolean;
     };
 
     expect(result.feeds.map((f) => ({ id: f.id, enabled: f.enabled }))).toEqual(
@@ -129,6 +150,7 @@ describe('+layout.server load feed counts', () => {
     expect(result.totalFeeds).toBe(2);
     expect(result.pausedFeeds).toBe(1);
     expect(result.feedCategories).toEqual(['Releases', 'Tech']);
+    expect(result.setupComplete).toBe(true);
   });
 
   it('preserves and sanitizes returnTo on /login load and post-login redirect', async () => {
