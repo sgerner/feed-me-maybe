@@ -27,7 +27,7 @@
   import { normalizeCategory } from '#lib/category.ts';
   import {
     extractClientUrlCredentials,
-    extractRedirectTargetUrlFromError,
+    extractPendingRedirectTargetUrl,
     formatUrlOriginHost,
     sanitizeDisplayHttpUrl,
     sanitizeExternalHttpUrl,
@@ -470,7 +470,7 @@
   );
   const redirectBannerTargetUrl = $derived(
     pageData.redirectTargetUrl ||
-      extractRedirectTargetUrlFromError(feed.last_error),
+      extractPendingRedirectTargetUrl(feed.source_metadata, feed.last_error),
   );
   const redirectFromHost = $derived(formatUrlOriginHost(feed.url));
   const redirectToHost = $derived(formatUrlOriginHost(redirectBannerTargetUrl));
