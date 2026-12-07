@@ -50,6 +50,13 @@
     disclosureMenu,
   } from '#lib/utils/disclosure-menu.ts';
   import { formatContent, sanitizeHtml } from '#lib/utils/format.ts';
+  import { fetchWithCsrf } from '#lib/client/csrf.ts';
+  import AutoHideAttribution from '#lib/components/AutoHideAttribution.svelte';
+  import {
+    formatPreferenceLabel,
+    formatPreferenceType,
+    type AutoHideAttributionFeature,
+  } from '#lib/utils/preference-format.ts';
   import {
     resolveArticleDiscussionUrl,
     resolveArticlePrimaryExternalUrl,
@@ -210,6 +217,7 @@
     hidden?: boolean | null;
     hide_on_open?: boolean | null;
     hide_reason?: ReaderHideReason | null;
+    matched_features?: AutoHideAttributionFeature[];
     thumbs_up?: boolean | null;
     boosted?: boolean | null;
     thumbs_down?: boolean | null;
@@ -246,6 +254,7 @@
     keepHiddenCards = false,
     allowOfflineFallback = true,
     feedbackMode = 'standard',
+    onPreferenceMutation = undefined,
     emptyTitle,
     emptyMessage,
     emptyCtaHref,
@@ -280,6 +289,10 @@
     keepHiddenCards?: boolean;
     allowOfflineFallback?: boolean;
     feedbackMode?: 'standard' | 'boost';
+    onPreferenceMutation?: (info: {
+      action: 'archive' | 'restore';
+      restoredCount?: number;
+    }) => void;
     emptyTitle?: string;
     emptyMessage?: string;
     emptyCtaHref?: string | null;
@@ -980,6 +993,115 @@
   let pendingPaginationFocusGuard: FocusGuard | null = null;
   let skipEffectFocusCapture = false;
   let isBoostReview = $derived(feedbackMode === 'boost');
+  let archivingPrefId = $state<string | null>(null);
+
+  function updateLoadedAttributionActiveState(
+    feature: AutoHideAttributionFeature,
+    active: boolean,
+  ) {
+    articles = articles.map((article) => {
+      if (!article.matched_features?.length) return article;
+      let changed = false;
+      const nextFeatures = article.matched_features.map((item) => {
+        if (
+          item.id === feature.id ||
+          (item.type === feature.type && item.label === feature.label)
+        ) {
+          if (item.active !== active) {
+            changed = true;
+            return { ...item, active };
+          }
+        }
+        return item;
+      });
+      return changed ? { ...article, matched_features: nextFeatures } : article;
+    });
+  }
+
+  async function restoreArchivedPreferenceFromCard(
+    feature: AutoHideAttributionFeature,
+  ) {
+    const typeLabel = formatPreferenceType(feature.type, 'negative');
+    const displayLabel = formatPreferenceLabel(feature.label, feature.type);
+    try {
+      const response = await fetchWithCsrf('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          key: `restore_pref_${feature.id}`,
+          value: 'true',
+        }),
+      });
+      if (response.status === 401) {
+        markSessionExpired();
+        return;
+      }
+      if (!response.ok) {
+        throw new Error('Could not restore preference');
+      }
+      updateLoadedAttributionActiveState(feature, true);
+      onPreferenceMutation?.({ action: 'restore' });
+      addToast(`Restored '${typeLabel} · ${displayLabel}'.`, 'success');
+    } catch (error) {
+      addToast(
+        error instanceof Error ? error.message : 'Could not restore preference',
+        'error',
+      );
+    }
+  }
+
+  async function archivePreferenceFromCard(
+    feature: AutoHideAttributionFeature,
+  ) {
+    if (archivingPrefId) return;
+    archivingPrefId = feature.id;
+    const typeLabel = formatPreferenceType(feature.type, 'negative');
+    const displayLabel = formatPreferenceLabel(feature.label, feature.type);
+    try {
+      const response = await fetchWithCsrf('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          key: `delete_pref_${feature.id}`,
+          value: 'true',
+        }),
+      });
+      if (response.status === 401) {
+        markSessionExpired();
+        return;
+      }
+      if (!response.ok) {
+        throw new Error('Could not archive preference');
+      }
+      const payload = (await response.json().catch(() => ({}))) as {
+        restoredCount?: number;
+      };
+      const restoredCount =
+        typeof payload.restoredCount === 'number' &&
+        Number.isFinite(payload.restoredCount)
+          ? Math.max(0, Math.floor(payload.restoredCount))
+          : 0;
+      updateLoadedAttributionActiveState(feature, false);
+      onPreferenceMutation?.({ action: 'archive', restoredCount });
+      const toastLabel =
+        restoredCount > 0
+          ? `Archived '${typeLabel} · ${displayLabel}' and restored ${restoredCount} auto-hidden ${restoredCount === 1 ? 'story' : 'stories'}.`
+          : `Archived '${typeLabel} · ${displayLabel}'.`;
+      addToast(toastLabel, 'success', 6000, {
+        label: 'Undo',
+        run: async () => {
+          await restoreArchivedPreferenceFromCard(feature);
+        },
+      });
+    } catch (error) {
+      addToast(
+        error instanceof Error ? error.message : 'Could not archive preference',
+        'error',
+      );
+    } finally {
+      archivingPrefId = null;
+    }
+  }
 
   function resolveEmptyStateFocusTarget(): HTMLElement | null {
     if (!emptyState || !emptyState.isConnected) return null;
@@ -4262,6 +4384,18 @@
               >
                 <!-- eslint-disable-next-line svelte/no-at-html-tags -->
                 {@html formattedSummary}
+              </div>
+            {/if}
+
+            {#if isBoostReview && article.matched_features?.length}
+              <div class="relative z-20">
+                <AutoHideAttribution
+                  features={article.matched_features}
+                  {archivingPrefId}
+                  compact
+                  onArchive={(feature) =>
+                    void archivePreferenceFromCard(feature)}
+                />
               </div>
             {/if}
           </div>

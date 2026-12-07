@@ -15,10 +15,7 @@ import {
   getCachedDigestNeighbors,
   WEEKLY_DIGEST_WINDOW_DAYS,
 } from '#lib/server/digest.ts';
-import {
-  buildAutoHiddenFeedQuery,
-  HIDDEN_FEED_CONTENT_LIMIT,
-} from '#lib/server/feed/articles.ts';
+import { buildAutoHiddenWhereClause } from '#lib/server/feed/articles.ts';
 import {
   buildHistoryVisibleWhereClause,
   buildPureHideOnOpenWhereClause,
@@ -529,16 +526,35 @@ function queryFeedStreamNeighbors(
   },
 ): ArticleNeighbors {
   if (options.showHiddenContent) {
+    const now = Date.now();
+    const unreadPredicate = options.unreadOnly ? 'AND a.read = 0' : '';
+    const scoreExpr =
+      options.sort === 'ranked' ? rankingOrderExpression('a', now) : '0.0';
+    const orderBy =
+      options.sort === 'oldest'
+        ? `effective_ts ASC, a.id ASC`
+        : options.sort === 'newest'
+          ? `effective_ts DESC, a.id DESC`
+          : `effective_score DESC, effective_ts DESC, a.id DESC`;
+
     const liveRows = db
       .prepare(
-        buildAutoHiddenFeedQuery(
-          `a.id, ${effectiveTimestampExpression('a')} AS effective_ts, a.fetched_at`,
-        ),
+        `
+        SELECT a.id,
+               ${effectiveTimestampExpression('a')} AS effective_ts,
+               ${scoreExpr} AS effective_score
+        FROM articles a
+        JOIN feeds f ON f.id = a.feed_id
+        WHERE a.feed_id = ?
+          AND ${buildAutoHiddenWhereClause('a')}
+          ${unreadPredicate}
+        ORDER BY ${orderBy}
+      `,
       )
-      .all(feedId, HIDDEN_FEED_CONTENT_LIMIT) as Array<{
+      .all(feedId) as Array<{
       id: string;
       effective_ts: number;
-      fetched_at: number;
+      effective_score: number;
     }>;
 
     const liveIndex = liveRows.findIndex((row) => row.id === articleId);
@@ -555,7 +571,7 @@ function queryFeedStreamNeighbors(
         `
         SELECT a.id,
                ${effectiveTimestampExpression('a')} AS effective_ts,
-               a.fetched_at
+               ${scoreExpr} AS effective_score
         FROM articles a
         WHERE a.id = ?
           AND a.feed_id = ?
@@ -571,38 +587,39 @@ function queryFeedStreamNeighbors(
       `,
       )
       .get(articleId, feedId) as
-      { id: string; effective_ts: number; fetched_at: number } | undefined;
+      { id: string; effective_ts: number; effective_score: number } | undefined;
     if (!target || liveRows.length === 0) {
       return { previous: null, next: null };
     }
 
-    const compareHiddenTuple = (
-      left: { id: string; effective_ts: number; fetched_at: number },
-      right: { id: string; effective_ts: number; fetched_at: number },
+    // Returns negative if `left` comes before `right` in the stream order.
+    const compareInStreamOrder = (
+      left: { id: string; effective_ts: number; effective_score: number },
+      right: { id: string; effective_ts: number; effective_score: number },
     ): number => {
+      if (options.sort === 'ranked') {
+        if (left.effective_score !== right.effective_score) {
+          return right.effective_score - left.effective_score;
+        }
+        if (left.effective_ts !== right.effective_ts) {
+          return right.effective_ts - left.effective_ts;
+        }
+        return left.id < right.id ? 1 : left.id > right.id ? -1 : 0;
+      }
+      const dir = options.sort === 'oldest' ? 1 : -1;
       if (left.effective_ts !== right.effective_ts) {
-        return left.effective_ts - right.effective_ts;
+        return dir * (left.effective_ts - right.effective_ts);
       }
-      if (left.fetched_at !== right.fetched_at) {
-        return left.fetched_at - right.fetched_at;
-      }
-      return left.id < right.id ? -1 : left.id > right.id ? 1 : 0;
+      return dir * (left.id < right.id ? -1 : left.id > right.id ? 1 : 0);
     };
-
-    const oldestLive = liveRows[liveRows.length - 1]!;
-    if (
-      liveRows.length >= HIDDEN_FEED_CONTENT_LIMIT &&
-      compareHiddenTuple(target, oldestLive) < 0
-    ) {
-      return { previous: null, next: null };
-    }
 
     let previous: string | null = null;
     let next: string | null = null;
     for (const row of liveRows) {
-      if (compareHiddenTuple(row, target) > 0) {
+      const cmp = compareInStreamOrder(row, target);
+      if (cmp < 0) {
         previous = row.id;
-      } else if (compareHiddenTuple(row, target) < 0) {
+      } else if (cmp > 0) {
         next = row.id;
         break;
       }

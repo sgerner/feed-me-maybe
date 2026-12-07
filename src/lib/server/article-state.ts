@@ -14,10 +14,12 @@ import {
   getArticleHideReasonsMap,
   getExplicitlyHiddenArticleIds,
   hasExplicitHide,
+  resolveAutoHideAttributionForArticles,
   restorePreferenceMemoryDeltasBatch,
   reversePreferenceMemoryDeltasBatch,
   updateHeuristicScores,
 } from '#lib/server/preferences.ts';
+import type { AutoHideAttributionFeature } from '#lib/utils/preference-format.ts';
 import {
   appendSearchFilterClauses,
   EMPTY_SEARCH_QUERY_MESSAGE,
@@ -2974,6 +2976,7 @@ export type RecoveryArticle = ArticleState & {
   feedId: string;
   feedTitle: string;
   hideReason: HideReason;
+  matchedFeatures?: AutoHideAttributionFeature[];
   stateChangedAt: number | null;
 };
 
@@ -3449,8 +3452,19 @@ export function listRecoveryArticles(
   >;
   const hasMore = rows.length > limit;
   const resultRows = hasMore ? rows.slice(0, limit) : rows;
+  const autoHiddenIds = resultRows
+    .filter((row) => row.hide_reason === 'preference_model')
+    .map((row) => row.id);
+  const attributionByArticleId =
+    autoHiddenIds.length > 0
+      ? resolveAutoHideAttributionForArticles(db, autoHiddenIds)
+      : new Map<string, AutoHideAttributionFeature[]>();
   const articles: RecoveryArticle[] = resultRows.map((row) => {
     const plainAuthor = row.author ? stripHtml(row.author) : '';
+    const matchedFeatures =
+      row.hide_reason === 'preference_model'
+        ? attributionByArticleId.get(row.id)
+        : undefined;
     return {
       id: row.id,
       title: row.title,
@@ -3463,6 +3477,9 @@ export function listRecoveryArticles(
       feedTitle: row.feed_title,
       ...toState(row),
       hideReason: row.hide_reason,
+      ...(matchedFeatures && matchedFeatures.length > 0
+        ? { matchedFeatures }
+        : {}),
       stateChangedAt: row.state_changed_at,
     };
   });

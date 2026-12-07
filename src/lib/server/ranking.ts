@@ -138,7 +138,12 @@ const SAFE_PRIOR_UI_META_SQL =
   "CASE WHEN json_valid(prior_ui.metadata) THEN prior_ui.metadata ELSE '{}' END";
 
 function isValidCursorScope(value: unknown): value is ArticleCursorScope {
-  return value === 'live' || value === 'saved' || value === 'history';
+  return (
+    value === 'live' ||
+    value === 'saved' ||
+    value === 'history' ||
+    value === 'hidden'
+  );
 }
 
 function isNonNegativeSafeInt(value: unknown): value is number {

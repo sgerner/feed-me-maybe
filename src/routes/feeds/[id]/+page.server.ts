@@ -163,6 +163,7 @@ export const load: PageServerLoad = async ({ locals, params, url }) => {
     collidingFeed,
     page: articlePage.page,
     totalPages: articlePage.totalPages,
+    ...(showHiddenContent ? { totalArticles: articlePage.totalArticles } : {}),
     hiddenContentLimit: articlePage.hiddenContentLimit,
     initialHasMore: articlePage.hasMore,
     nextCursor: articlePage.nextCursor,

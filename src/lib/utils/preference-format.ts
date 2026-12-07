@@ -1,3 +1,16 @@
+export const MAX_PERSISTED_MATCHED_FEATURES = 3;
+
+export type MatchedAutoHideFeature = {
+  id: string;
+  type: string;
+  label: string;
+  contribution: number;
+};
+
+export type AutoHideAttributionFeature = MatchedAutoHideFeature & {
+  active: boolean;
+};
+
 const SPECIAL_TOKENS: Record<string, string> = {
   c_plus_plus: 'C++',
   c_sharp: 'C#',

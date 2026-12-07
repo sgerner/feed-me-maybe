@@ -9,6 +9,11 @@ import {
 } from '#lib/server/scoring.ts';
 import { sqlArticleCrawlUnsettled } from '#lib/server/feed/enrichment-sql.ts';
 import {
+  MAX_PERSISTED_MATCHED_FEATURES,
+  type AutoHideAttributionFeature,
+  type MatchedAutoHideFeature,
+} from '#lib/utils/preference-format.ts';
+import {
   captureEffectiveScores,
   computeEffectiveArticleScore,
   recordScoreChangesFromBeforeMap,
@@ -37,6 +42,7 @@ type Feature = {
 type PreferenceState = {
   adjustment: number;
   totalNegativeEvidence: number;
+  matchedFeatures: MatchedAutoHideFeature[];
 };
 
 export type PreferenceMemoryDelta = {
@@ -2212,16 +2218,19 @@ function computePreferenceStateFromFeatures(
   resolvedByKey: Map<string, ResolvedNetPreference>,
 ): PreferenceState {
   if (!features.length || !resolvedByKey.size) {
-    return { adjustment: 0, totalNegativeEvidence: 0 };
+    return { adjustment: 0, totalNegativeEvidence: 0, matchedFeatures: [] };
   }
 
   let signal = 0;
   let totalNegativeEvidence = 0;
+  const negativeMatchesByKey = new Map<string, MatchedAutoHideFeature>();
   for (const feature of features) {
     if (!feature.weight) continue;
-    const item = resolvedByKey.get(`${feature.type}|${feature.label}`);
+    const key = `${feature.type}|${feature.label}`;
+    const item = resolvedByKey.get(key);
     if (!item) continue;
-    signal += feature.weight * item.signedStrength;
+    const weightedImpact = feature.weight * item.signedStrength;
+    signal += weightedImpact;
     if (item.signedStrength < 0) {
       const effectiveNegativeEvidence = Math.max(
         0,
@@ -2231,11 +2240,50 @@ function computePreferenceStateFromFeatures(
         totalNegativeEvidence,
         effectiveNegativeEvidence,
       );
+      const contribution = Number(weightedImpact.toFixed(4));
+      const existing = negativeMatchesByKey.get(key);
+      if (!existing || contribution < existing.contribution) {
+        negativeMatchesByKey.set(key, {
+          id: item.id,
+          type: item.type,
+          label: item.label,
+          contribution,
+        });
+      }
     }
   }
 
+  const matchedFeatures = [...negativeMatchesByKey.values()]
+    .sort((a, b) => {
+      if (a.contribution !== b.contribution) {
+        return a.contribution - b.contribution;
+      }
+      if (a.type !== b.type) return a.type.localeCompare(b.type);
+      if (a.label !== b.label) return a.label.localeCompare(b.label);
+      return a.id.localeCompare(b.id);
+    })
+    .slice(0, MAX_PERSISTED_MATCHED_FEATURES);
+
   const adjustment = Math.max(-25, Math.min(25, Math.round(signal * 8)));
-  return { adjustment, totalNegativeEvidence };
+  return { adjustment, totalNegativeEvidence, matchedFeatures };
+}
+
+function serializeAutoHideMetadata(
+  matchedFeatures?: readonly MatchedAutoHideFeature[],
+): string {
+  const capped = (matchedFeatures ?? [])
+    .slice(0, MAX_PERSISTED_MATCHED_FEATURES)
+    .map((feature) => ({
+      id: feature.id,
+      type: feature.type,
+      label: feature.label,
+      contribution: Number(feature.contribution.toFixed(4)),
+    }));
+  return JSON.stringify({
+    auto: true,
+    reason: 'preference_model',
+    matchedFeatures: capped,
+  });
 }
 
 export function getPreferenceStateForArticle(
@@ -2248,13 +2296,17 @@ export function getPreferenceStateForArticle(
 ): PreferenceState {
   const db = options.db ?? getDb();
   const ctx = getArticleContext(articleId, db);
-  if (!ctx) return { adjustment: 0, totalNegativeEvidence: 0 };
+  if (!ctx) {
+    return { adjustment: 0, totalNegativeEvidence: 0, matchedFeatures: [] };
+  }
 
   const now = options.now ?? Date.now();
   const features = extractFeatures(
     options.ignoreBodyContent ? { ...ctx, summary: '', content: '' } : ctx,
   );
-  if (!features.length) return { adjustment: 0, totalNegativeEvidence: 0 };
+  if (!features.length) {
+    return { adjustment: 0, totalNegativeEvidence: 0, matchedFeatures: [] };
+  }
 
   const placeholders = features.map(() => '(?, ?)').join(', ');
   const params = features.flatMap((feature) => [feature.type, feature.label]);
@@ -2413,7 +2465,7 @@ export function applyPreferenceModelToArticle(
         articleId,
         'hide',
         now,
-        '{"auto":true,"reason":"preference_model"}',
+        serializeAutoHideMetadata(prefState.matchedFeatures),
       );
       db.prepare('DELETE FROM ranking_refresh_queue WHERE article_id = ?').run(
         articleId,
@@ -2777,6 +2829,7 @@ export function reconcileAutoHiddenArticlesWithDetails(options?: {
     const prefState = prefStates.get(id) || {
       adjustment: 0,
       totalNegativeEvidence: 0,
+      matchedFeatures: [],
     };
     const shouldStayModelHidden = shouldAutoHideFromPreferenceState(prefState);
     const isOpenHidden = !isUnread && openHidden.has(id);
@@ -3938,7 +3991,9 @@ function autoHideScoredArticlesBatch(
       articleId,
       'hide',
       now,
-      '{"auto":true,"reason":"preference_model"}',
+      serializeAutoHideMetadata(
+        preferenceStates.get(articleId)?.matchedFeatures,
+      ),
     ]);
     db.prepare(
       `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
@@ -4055,4 +4110,173 @@ export function rebuildArticleHeuristicScores(): number {
     db.transaction(run).immediate();
   }
   return articleIds.length;
+}
+
+function parsePersistedMatchedFeatures(
+  rawMetadata: string | null | undefined,
+): MatchedAutoHideFeature[] | null {
+  if (!rawMetadata) return null;
+  try {
+    const parsed = JSON.parse(rawMetadata) as { matchedFeatures?: unknown };
+    if (!Array.isArray(parsed.matchedFeatures)) return null;
+    const valid: MatchedAutoHideFeature[] = [];
+    for (const item of parsed.matchedFeatures) {
+      if (!item || typeof item !== 'object') continue;
+      const candidate = item as Record<string, unknown>;
+      const id = typeof candidate.id === 'string' ? candidate.id.trim() : '';
+      const type =
+        typeof candidate.type === 'string' ? candidate.type.trim() : '';
+      const label =
+        typeof candidate.label === 'string' ? candidate.label.trim() : '';
+      const contribution =
+        typeof candidate.contribution === 'number' &&
+        Number.isFinite(candidate.contribution)
+          ? candidate.contribution
+          : NaN;
+      if (!id || !type || !label || !Number.isFinite(contribution)) continue;
+      valid.push({ id, type, label, contribution });
+      if (valid.length >= MAX_PERSISTED_MATCHED_FEATURES) break;
+    }
+    return valid.length > 0 ? valid : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolve triggering negative preference attribution for preference_model
+ * auto-hidden articles. Uses persisted `matchedFeatures` from the latest
+ * active hide interaction when present, and falls back to live feature
+ * matching against active negative preferences for legacy rows.
+ */
+export function resolveAutoHideAttributionForArticles(
+  db: Database.Database,
+  articleIds: readonly string[],
+  options: { now?: number } = {},
+): Map<string, AutoHideAttributionFeature[]> {
+  const result = new Map<string, AutoHideAttributionFeature[]>();
+  const uniqueIds = [...new Set(articleIds)].filter(Boolean);
+  if (!uniqueIds.length) return result;
+
+  const now = options.now ?? Date.now();
+  const prefRows = db
+    .prepare(
+      `SELECT id, type, label, polarity, strength, raw_mass, evidence_count, last_reinforced
+       FROM user_preference_memory`,
+    )
+    .all() as PreferenceMemoryInputRow[];
+  const resolvedByKey = new Map<string, ResolvedNetPreference>(
+    resolveNetPreferences(prefRows, { now }).map((item) => [
+      `${item.type}|${item.label}`,
+      item,
+    ]),
+  );
+
+  const metadataByArticleId = new Map<string, string | null>();
+  for (
+    let offset = 0;
+    offset < uniqueIds.length;
+    offset += SQLITE_IN_CHUNK_SIZE
+  ) {
+    const chunk = uniqueIds.slice(offset, offset + SQLITE_IN_CHUNK_SIZE);
+    const placeholders = chunk.map(() => '?').join(', ');
+    const rows = db
+      .prepare(
+        `SELECT article_id, metadata
+         FROM (
+           SELECT ui.article_id,
+                  ui.metadata,
+                  ROW_NUMBER() OVER (
+                    PARTITION BY ui.article_id
+                    ORDER BY ui.timestamp DESC, ui.rowid DESC
+                  ) AS rn
+           FROM user_interactions ui
+           WHERE ui.article_id IN (${placeholders})
+             AND ui.interaction_type = 'hide'
+             AND COALESCE(
+               json_extract(
+                 CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END,
+                 '$.auto'
+               ),
+               0
+             ) = 1
+             AND json_extract(
+               CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END,
+               '$.reason'
+             ) = 'preference_model'
+             AND COALESCE(
+               json_extract(
+                 CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END,
+                 '$.undone_at'
+               ),
+               0
+             ) = 0
+         )
+         WHERE rn = 1`,
+      )
+      .all(...chunk) as Array<{ article_id: string; metadata: string | null }>;
+    for (const row of rows) {
+      metadataByArticleId.set(row.article_id, row.metadata);
+    }
+  }
+
+  const fallbackIds: string[] = [];
+  for (const articleId of uniqueIds) {
+    const persisted = parsePersistedMatchedFeatures(
+      metadataByArticleId.get(articleId),
+    );
+    if (persisted) {
+      result.set(
+        articleId,
+        persisted.map((feature) => {
+          const activePref = resolvedByKey.get(
+            `${feature.type}|${feature.label}`,
+          );
+          const isActive = Boolean(activePref && activePref.signedStrength < 0);
+          return {
+            id: isActive && activePref ? activePref.id : feature.id,
+            type: feature.type,
+            label: feature.label,
+            contribution: feature.contribution,
+            active: isActive,
+          };
+        }),
+      );
+    } else {
+      fallbackIds.push(articleId);
+    }
+  }
+
+  if (fallbackIds.length > 0 && resolvedByKey.size > 0) {
+    const batchRows = loadBatchScoringRows(fallbackIds, db);
+    for (const row of batchRows) {
+      const features = extractFeatures({
+        id: row.id,
+        title: row.title || '',
+        summary: row.summary || '',
+        content: row.content || '',
+        author: row.author || '',
+        categories: row.categories || '[]',
+        ai_topics: row.ai_topics || '[]',
+        ai_entities: row.ai_entities || '[]',
+        ai_content_type: row.ai_content_type || '',
+        ai_signals: row.ai_signals || '[]',
+      });
+      const prefState = computePreferenceStateFromFeatures(
+        features,
+        resolvedByKey,
+      );
+      if (prefState.matchedFeatures.length > 0) {
+        result.set(
+          row.id,
+          prefState.matchedFeatures.map((feature) => ({
+            ...feature,
+            active: true,
+          })),
+        );
+      }
+    }
+  }
+
+  return result;
 }
