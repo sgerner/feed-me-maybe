@@ -26,6 +26,7 @@ import {
   parseStoredHideOnOpen,
   resolveOfflineHideReason,
   type OfflineVisibilityFilter,
+  createOfflineId,
 } from './state';
 import { clearReaderSessionState } from '#lib/reader-queue.ts';
 import {
@@ -1463,11 +1464,6 @@ async function commitArticleChanges(
   if (changedRecords.length > 0 || deleteKeys.length > 0) {
     notifyOfflineArticlesChanged();
   }
-}
-
-function createOfflineId(prefix: string): string {
-  const uuid = globalThis.crypto?.randomUUID?.();
-  return `${prefix}-${uuid || `${Date.now()}-${Math.random().toString(36).slice(2)}`}`;
 }
 
 export interface ServerMutationWatermarkMetadata {

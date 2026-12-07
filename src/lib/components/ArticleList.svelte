@@ -696,15 +696,54 @@
       return;
     }
 
-    const outcome = await submitArticleOpenIntent({
-      scope: offlineScope(),
-      article: toOfflineArticle(previousArticle),
-      hideOnOpen,
-      isOnline: !isOffline,
-      onSynced: () => {
-        void invalidate('app:reader-counts');
-      },
-    });
+    let outcome: Awaited<ReturnType<typeof submitArticleOpenIntent>>;
+    try {
+      outcome = await submitArticleOpenIntent({
+        scope: offlineScope(),
+        article: toOfflineArticle(previousArticle),
+        hideOnOpen,
+        isOnline: !isOffline,
+        onSynced: () => {
+          void invalidate('app:reader-counts');
+        },
+      });
+    } catch {
+      offlineRemovedArticles.delete(previousArticle.id);
+      if (shouldRemove && articleIndex >= 0) {
+        const next = [...articles];
+        next.splice(Math.min(articleIndex, next.length), 0, previousArticle);
+        articles = next;
+        if (liveOnlyArticleIds.has(previousArticle.id)) {
+          onLiveArticleVisibilityChanged?.(previousArticle.id, true);
+        } else if (!previousArticle.local_only) {
+          onSnapshotCountDelta?.(1);
+        }
+      } else if (articleIndex >= 0) {
+        articles = articles.map((a: Article) =>
+          a.id === previousArticle.id ? previousArticle : a,
+        );
+      }
+      addToast('Could not mark article as opened', 'error');
+      return;
+    }
+    if (outcome.mode === 'not_found') {
+      offlineRemovedArticles.delete(previousArticle.id);
+      const currentIndex = articles.findIndex(
+        (a: Article) => a.id === previousArticle.id,
+      );
+      if (currentIndex >= 0) {
+        await removeOpenedCardFromList(
+          previousArticle.id,
+          currentIndex,
+          Boolean(previousArticle.local_only),
+        );
+      }
+      void invalidate('app:reader-counts');
+      if (!isOffline) {
+        void tick().then(maybeLoadMore);
+      }
+      return;
+    }
     if (outcome.mode === 'queued' && !isOffline) {
       if (shouldRemove && articleIndex >= 0) {
         offlineRemovedArticles.set(previousArticle.id, {
@@ -2236,7 +2275,11 @@
   let fallbackHydrationSeq = 0;
 
   async function appendCachedFallbackArticles(
-    options: { replace?: boolean; allowEmpty?: boolean } = {},
+    options: {
+      replace?: boolean;
+      allowEmpty?: boolean;
+      expectedPaginationKey?: string;
+    } = {},
   ): Promise<boolean> {
     if (!allowOfflineFallback) return false;
     const requestSeq = ++fallbackHydrationSeq;
@@ -2254,7 +2297,14 @@
             feedCategoryById,
             sort: sortOrder,
           });
-      if (liveUpdatesDisposed || suppressStorageWrites) return false;
+      if (
+        liveUpdatesDisposed ||
+        suppressStorageWrites ||
+        (options.expectedPaginationKey !== undefined &&
+          buildPaginationKey() !== options.expectedPaginationKey)
+      ) {
+        return false;
+      }
       if (options.replace) {
         if (requestSeq !== fallbackHydrationSeq || effectiveHasLiveSnapshot) {
           return false;
@@ -2353,6 +2403,68 @@
     }
   });
 
+  async function applyPaginationFocus(
+    focusGuard: FocusGuard | null,
+    requestPaginationKey: string,
+    options: {
+      firstNewItemId?: string | null;
+      failed?: boolean;
+      manualRetry?: boolean;
+      holdInterimFocus?: boolean;
+    } = {},
+  ): Promise<void> {
+    loadingMore = false;
+    retryingLoadMore = false;
+    if (!focusGuard || buildPaginationKey() !== requestPaginationKey) return;
+    await tick();
+    if (buildPaginationKey() !== requestPaginationKey) return;
+    if (!options.failed && options.holdInterimFocus && sentinelEl) {
+      if (focusGuard.focusInterim(() => sentinelEl, { preventScroll: true })) {
+        pendingPaginationFocusGuard = focusGuard;
+      }
+      return;
+    }
+    restorePaginationFocus({
+      guard: focusGuard,
+      ...(options.firstNewItemId !== undefined
+        ? { firstNewItemId: options.firstNewItemId }
+        : {}),
+      ...(options.failed !== undefined ? { failed: options.failed } : {}),
+      lastItemId: articles[articles.length - 1]?.id ?? null,
+      resolveItemAnchor: (id) => findArticleCardAnchor(id),
+      paginationButton: () => retryButtonEl,
+      fallbackTarget: () =>
+        options.failed || options.manualRetry
+          ? findElementById('main-content')
+          : (resolveEmptyStateFocusTarget() ?? findElementById('main-content')),
+    });
+    if (!options.failed) {
+      syncFocusedIndexFromDom();
+    }
+  }
+
+  async function handleLoadMoreFailure(
+    focusGuard: FocusGuard | null,
+    requestPaginationKey: string,
+    logArgs: readonly unknown[],
+    status?: number,
+  ): Promise<void> {
+    if (buildPaginationKey() !== requestPaginationKey) return;
+    console.error(...logArgs);
+    loadMoreError = true;
+    if (status === 401) {
+      markSessionExpired();
+      loadMoreUnauthorized = true;
+    } else if (allowOfflineFallback) {
+      await appendCachedFallbackArticles({
+        expectedPaginationKey: requestPaginationKey,
+      });
+    }
+    await applyPaginationFocus(focusGuard, requestPaginationKey, {
+      failed: true,
+    });
+  }
+
   async function loadMore(
     options: { manualRetry?: boolean; trigger?: HTMLElement | null } = {},
   ) {
@@ -2447,82 +2559,25 @@
         hasMore = result.hasMore;
         advanced = result.advanced;
         writeReaderQueue();
-        loadingMore = false;
-        retryingLoadMore = false;
-        if (focusGuard) {
-          await tick();
-          if (
+        await applyPaginationFocus(focusGuard, requestPaginationKey, {
+          firstNewItemId,
+          manualRetry,
+          holdInterimFocus:
             !manualRetry &&
             appendedArticles.length === 0 &&
             result.hasMore &&
-            articles.length === 0 &&
-            sentinelEl
-          ) {
-            if (
-              focusGuard.focusInterim(() => sentinelEl, { preventScroll: true })
-            ) {
-              pendingPaginationFocusGuard = focusGuard;
-            }
-          } else {
-            restorePaginationFocus({
-              guard: focusGuard,
-              firstNewItemId,
-              lastItemId: articles[articles.length - 1]?.id ?? null,
-              resolveItemAnchor: (id) => findArticleCardAnchor(id),
-              paginationButton: () => retryButtonEl,
-              fallbackTarget: () =>
-                manualRetry
-                  ? findElementById('main-content')
-                  : (resolveEmptyStateFocusTarget() ??
-                    findElementById('main-content')),
-            });
-            syncFocusedIndexFromDom();
-          }
-        }
+            articles.length === 0,
+        });
       } else {
-        console.error('Failed to load more articles', result.status);
-        loadMoreError = true;
-        if (result.status === 401) {
-          markSessionExpired();
-          loadMoreUnauthorized = true;
-        } else if (allowOfflineFallback) {
-          await appendCachedFallbackArticles();
-        }
-        loadingMore = false;
-        retryingLoadMore = false;
-        if (focusGuard && buildPaginationKey() === requestPaginationKey) {
-          await tick();
-          restorePaginationFocus({
-            guard: focusGuard,
-            failed: true,
-            lastItemId: articles[articles.length - 1]?.id ?? null,
-            resolveItemAnchor: (id) => findArticleCardAnchor(id),
-            paginationButton: () => retryButtonEl,
-            fallbackTarget: () => findElementById('main-content'),
-          });
-        }
+        await handleLoadMoreFailure(
+          focusGuard,
+          requestPaginationKey,
+          ['Failed to load more articles', result.status],
+          result.status,
+        );
       }
     } catch (err) {
-      if (buildPaginationKey() === requestPaginationKey) {
-        console.error(err);
-        loadMoreError = true;
-        if (allowOfflineFallback) {
-          await appendCachedFallbackArticles();
-        }
-        loadingMore = false;
-        retryingLoadMore = false;
-        if (focusGuard && buildPaginationKey() === requestPaginationKey) {
-          await tick();
-          restorePaginationFocus({
-            guard: focusGuard,
-            failed: true,
-            lastItemId: articles[articles.length - 1]?.id ?? null,
-            resolveItemAnchor: (id) => findArticleCardAnchor(id),
-            paginationButton: () => retryButtonEl,
-            fallbackTarget: () => findElementById('main-content'),
-          });
-        }
-      }
+      await handleLoadMoreFailure(focusGuard, requestPaginationKey, [err]);
     } finally {
       loadingMore = false;
       retryingLoadMore = false;
@@ -4086,7 +4141,8 @@
           onfocusin={() => (focusedIndex = i)}
           class="glass-card glass-card-hover article-card group relative flex min-h-[172px] flex-col overflow-visible p-0 md:min-h-[260px]"
           style="touch-action: pan-y; --swipe-offset: {swipeOffset}px;"
-          class:article-swiping={activeSwipeId === article.id}
+          class:article-swiping={activeSwipeId === article.id &&
+            swipeDirection === 'horizontal'}
           onpointerdown={(e) => handlePointerDown(e, article.id)}
           onpointermove={(e) => handlePointerMove(e, article.id)}
           onpointerup={(e) => handlePointerUp(e, article.id)}
@@ -4234,7 +4290,7 @@
                   onpointerup={(e) => e.stopPropagation()}
                   onclick={(e) => {
                     e.stopPropagation();
-                    interact(article.id, 'save');
+                    void interact(article.id, 'save');
                   }}
                   title={isSaved ? 'Remove from Saved (s)' : 'Save (s)'}
                 >
@@ -4275,7 +4331,7 @@
                   onpointerup={(e) => e.stopPropagation()}
                   onclick={(e) => {
                     e.stopPropagation();
-                    interact(article.id, 'boost');
+                    void interact(article.id, 'boost');
                   }}
                   aria-label="Keep &amp; boost {article.title}"
                   title="Restore to feeds and strongly boost relevance"
@@ -4317,7 +4373,7 @@
                     onpointerup={(e) => e.stopPropagation()}
                     onclick={(e) => {
                       e.stopPropagation();
-                      interact(article.id, 'restore');
+                      void interact(article.id, 'restore');
                     }}
                     aria-label="Restore {article.title}"
                     title="Restore article"
@@ -4349,7 +4405,7 @@
                     onpointerup={(e) => e.stopPropagation()}
                     onclick={(e) => {
                       e.stopPropagation();
-                      interact(article.id, 'hide');
+                      void interact(article.id, 'hide');
                     }}
                     aria-label="Hide {article.title}"
                     title="Hide article (h)"
@@ -4386,7 +4442,7 @@
                   onpointerup={(e) => e.stopPropagation()}
                   onclick={(e) => {
                     e.stopPropagation();
-                    interact(article.id, 'save');
+                    void interact(article.id, 'save');
                   }}
                   title={isSaved ? 'Remove from Saved (s)' : 'Save (s)'}
                 >
@@ -4454,7 +4510,7 @@
                   onpointerup={(e) => e.stopPropagation()}
                   onclick={(e) => {
                     e.stopPropagation();
-                    interact(article.id, 'thumbs_up');
+                    void interact(article.id, 'thumbs_up');
                   }}
                   pressed={Boolean(article.thumbs_up)}
                   label={`Like ${article.title}`}
@@ -4492,7 +4548,7 @@
                     onpointerup={(e) => e.stopPropagation()}
                     onclick={(e) => {
                       e.stopPropagation();
-                      interact(article.id, 'thumbs_down');
+                      void interact(article.id, 'thumbs_down');
                     }}
                     aria-label="Dislike and hide {article.title}"
                     title="Dislike and hide article"
@@ -4619,7 +4675,7 @@
                         disabled={isPending}
                         onclick={(e) => {
                           closeDisclosureMenu(e.currentTarget);
-                          interact(article.id, 'restore');
+                          void interact(article.id, 'restore');
                         }}
                       >
                         <svg
@@ -4648,7 +4704,7 @@
                         disabled={isPending}
                         onclick={(e) => {
                           closeDisclosureMenu(e.currentTarget);
-                          interact(article.id, 'hide');
+                          void interact(article.id, 'hide');
                         }}
                       >
                         <svg
@@ -4769,7 +4825,10 @@
                       disabled={isPending}
                       onclick={(e) => {
                         closeDisclosureMenu(e.currentTarget);
-                        interact(article.id, article.read ? 'unread' : 'read');
+                        void interact(
+                          article.id,
+                          article.read ? 'unread' : 'read',
+                        );
                       }}
                     >
                       <svg

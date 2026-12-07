@@ -132,9 +132,9 @@ describe('+layout.svelte logout resilience in DOM', () => {
     pageState.page.data = { ...layoutData };
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     if (mounted) {
-      unmount(mounted);
+      await unmount(mounted);
       mounted = null;
     }
     domEnv.cleanup();
@@ -673,7 +673,7 @@ describe('+layout.svelte logout resilience in DOM', () => {
         });
         return () => {
           if (headerMounted) {
-            unmount(headerMounted);
+            void unmount(headerMounted);
             headerMounted = null;
           }
         };

@@ -7,7 +7,11 @@ import {
   replaceRecords,
   settleOutboxReplay,
 } from './db';
-import { mutationDedupeKey, supersedesMutationType } from './state';
+import {
+  createOfflineId,
+  mutationDedupeKey,
+  supersedesMutationType,
+} from './state';
 import {
   OFFLINE_CACHE_VERSION,
   OUTBOX_PROCESSING_LEASE_MS,
@@ -101,13 +105,117 @@ export function isAuthBlockedMutation(mutation: OfflineMutation): boolean {
   );
 }
 
+function rewriteMutationType(
+  mutation: OfflineMutation,
+  nextType: OfflineMutationType,
+): OfflineMutation {
+  const rewritten: OfflineMutation = {
+    ...mutation,
+    type: nextType,
+    dedupeKey: mutationDedupeKey(mutation.articleId, nextType),
+  };
+  delete rewritten.hideOnOpen;
+  delete rewritten.visibleArticleIds;
+  return rewritten;
+}
+
+function withInheritedAuthBlock(
+  target: OfflineMutation,
+  source: OfflineMutation | undefined,
+): OfflineMutation {
+  if (
+    source?.state === 'blocked' &&
+    source.blockedStatus === 401 &&
+    target.state === 'pending'
+  ) {
+    return {
+      ...target,
+      state: 'blocked',
+      blockedStatus: 401,
+      lastError: source.lastError ?? 'Unauthorized',
+    };
+  }
+  return target;
+}
+
 export function coalesceMutations(
   mutations: OfflineMutation[],
 ): OfflineMutation[] {
   const ordered = orderMutations(mutations);
   const kept: OfflineMutation[] = [];
   for (const mutation of ordered) {
-    let previousSameGroup: OfflineMutation | undefined;
+    let absorbedIntoIndex = -1;
+    for (let index = 0; index < kept.length; index += 1) {
+      const candidate = kept[index];
+      if (
+        candidate.scope !== mutation.scope ||
+        candidate.articleId !== mutation.articleId
+      ) {
+        continue;
+      }
+      if (
+        (mutation.type === 'read' && candidate.type === 'open') ||
+        (mutation.type === 'thumbs_up' && candidate.type === 'boost') ||
+        (mutation.type === 'hide' && candidate.type === 'thumbs_down') ||
+        ((mutation.type === 'restore' || mutation.type === 'unhide') &&
+          candidate.type === 'boost')
+      ) {
+        absorbedIntoIndex = index;
+        break;
+      }
+    }
+
+    if (absorbedIntoIndex >= 0) {
+      let inheritedAuthSource: OfflineMutation | undefined =
+        mutation.state === 'blocked' && mutation.blockedStatus === 401
+          ? mutation
+          : undefined;
+      for (let index = kept.length - 1; index >= 0; index -= 1) {
+        if (index === absorbedIntoIndex) continue;
+        const candidate = kept[index];
+        if (
+          candidate.scope !== mutation.scope ||
+          candidate.articleId !== mutation.articleId
+        ) {
+          continue;
+        }
+        if (
+          (mutation.type === 'restore' || mutation.type === 'unhide') &&
+          candidate.type === 'open'
+        ) {
+          if (candidate.hideOnOpen !== false) {
+            kept[index] = {
+              ...candidate,
+              hideOnOpen: false,
+            };
+          }
+          continue;
+        }
+        if (
+          candidate.dedupeKey === mutation.dedupeKey ||
+          supersedesMutationType(mutation.type, candidate.type)
+        ) {
+          if (
+            !inheritedAuthSource &&
+            candidate.state === 'blocked' &&
+            candidate.blockedStatus === 401
+          ) {
+            inheritedAuthSource = candidate;
+          }
+          kept.splice(index, 1);
+          if (index < absorbedIntoIndex) {
+            absorbedIntoIndex -= 1;
+          }
+        }
+      }
+      kept[absorbedIntoIndex] = withInheritedAuthBlock(
+        kept[absorbedIntoIndex],
+        inheritedAuthSource,
+      );
+      continue;
+    }
+
+    let previousAuthBlocked: OfflineMutation | undefined;
     for (let index = kept.length - 1; index >= 0; index -= 1) {
       const candidate = kept[index];
       if (
@@ -116,28 +224,60 @@ export function coalesceMutations(
       ) {
         continue;
       }
-      if (!previousSameGroup && candidate.dedupeKey === mutation.dedupeKey) {
-        previousSameGroup = candidate;
+      if (mutation.type === 'read' && candidate.type === 'unread') {
+        continue;
+      }
+      if (mutation.type === 'unthumbs_up' && candidate.type === 'thumbs_up') {
+        continue;
+      }
+      if (mutation.type === 'unthumbs_up' && candidate.type === 'boost') {
+        kept[index] = rewriteMutationType(candidate, 'restore');
+        continue;
+      }
+      if (
+        (mutation.type === 'restore' || mutation.type === 'unhide') &&
+        candidate.type === 'thumbs_down'
+      ) {
+        kept[index] = rewriteMutationType(candidate, 'unthumbs_up');
+        continue;
+      }
+      if (
+        (mutation.type === 'hide' ||
+          mutation.type === 'unhide' ||
+          mutation.type === 'restore') &&
+        candidate.type === 'open'
+      ) {
+        if (candidate.hideOnOpen !== false) {
+          kept[index] = {
+            ...candidate,
+            hideOnOpen: false,
+          };
+        }
+        continue;
+      }
+      if (
+        mutation.type === 'hide' &&
+        (candidate.type === 'boost' ||
+          candidate.type === 'restore' ||
+          candidate.type === 'unhide')
+      ) {
+        continue;
       }
       if (
         candidate.dedupeKey === mutation.dedupeKey ||
         supersedesMutationType(mutation.type, candidate.type)
       ) {
+        if (
+          !previousAuthBlocked &&
+          candidate.state === 'blocked' &&
+          candidate.blockedStatus === 401
+        ) {
+          previousAuthBlocked = candidate;
+        }
         kept.splice(index, 1);
       }
     }
-    const merged =
-      previousSameGroup?.state === 'blocked' &&
-      previousSameGroup.blockedStatus === 401 &&
-      mutation.state === 'pending'
-        ? {
-            ...mutation,
-            state: 'blocked' as const,
-            blockedStatus: 401,
-            lastError: previousSameGroup.lastError ?? 'Unauthorized',
-          }
-        : mutation;
-    kept.push(merged);
+    kept.push(withInheritedAuthBlock(mutation, previousAuthBlocked));
   }
   return orderMutations(kept);
 }
@@ -392,11 +532,6 @@ function emitOutboxChange(scope: string, mutations: OfflineMutation[]): void {
   );
 }
 
-function createId(prefix: string): string {
-  const uuid = globalThis.crypto?.randomUUID?.();
-  return `${prefix}-${uuid || `${Date.now()}-${Math.random().toString(36).slice(2)}`}`;
-}
-
 export function requeueBlockedMutations(
   mutations: OfflineMutation[],
   now = Date.now(),
@@ -414,7 +549,7 @@ export function requeueBlockedMutations(
           ...(mutation.state === 'conflict'
             ? {
                 ...(mutation.type !== 'open'
-                  ? { idempotencyKey: createId('offline-idempotency') }
+                  ? { idempotencyKey: createOfflineId('offline-idempotency') }
                   : {}),
                 queuedAt: conflictQueuedAt,
               }
@@ -535,10 +670,10 @@ function buildMutation(
     idempotencyKey.trim().length > 0 &&
     idempotencyKey.trim().length <= 180
       ? idempotencyKey.trim()
-      : createId('offline-idempotency');
+      : createOfflineId('offline-idempotency');
   const isBlocked = blockedStatus !== undefined;
   return {
-    id: createId('offline-mutation'),
+    id: createOfflineId('offline-mutation'),
     idempotencyKey: normalizedKey,
     scope,
     articleId,
@@ -875,6 +1010,58 @@ export async function enqueueOfflineMutation(
   return mutation;
 }
 
+async function mutateScopedOutbox<T>(
+  userScope: string,
+  fallback: T,
+  mutate: (
+    existing: OfflineMutation[],
+    generation: number,
+    writableScope: string,
+  ) => Promise<{ value: T; nextMutations: OfflineMutation[] } | null>,
+): Promise<T> {
+  const generation = getClearGeneration();
+  return serializeEnqueue(async () => {
+    const scope = await resolveWritableScope(userScope, generation);
+    if (!scope || generation !== getClearGeneration()) return fallback;
+    return withOutboxLock(scope, async () => {
+      const fenced = await runFencedScopeWrite(
+        scope,
+        generation,
+        async (writableScope) => {
+          const existing = await getScopedMutations(writableScope);
+          if (generation !== getClearGeneration()) return null;
+          return mutate(existing, generation, writableScope);
+        },
+      );
+      if (!fenced.ok || !fenced.value) return fallback;
+      emitOutboxChange(scope, fenced.value.nextMutations);
+      return fenced.value.value;
+    });
+  });
+}
+
+async function removeScopedOutboxMutations(
+  userScope: string,
+  shouldRemove: (mutation: OfflineMutation) => boolean,
+): Promise<string[]> {
+  return mutateScopedOutbox(userScope, [], async (existing, generation) => {
+    const removedIds = existing
+      .filter(shouldRemove)
+      .map((mutation) => mutation.id);
+    if (removedIds.length === 0 || generation !== getClearGeneration()) {
+      return null;
+    }
+    const removedSet = new Set(removedIds);
+    await replaceRecords('outbox', [], removedIds);
+    return {
+      value: removedIds,
+      nextMutations: existing.filter(
+        (mutation) => !removedSet.has(mutation.id),
+      ),
+    };
+  });
+}
+
 export async function clearSupersededOfflineMutations(
   userScope: string,
   articleId: string,
@@ -882,48 +1069,33 @@ export async function clearSupersededOfflineMutations(
 ): Promise<string[]> {
   const normalizedArticleId = articleId.trim();
   if (!normalizedArticleId) return [];
-  const generation = getClearGeneration();
-  return serializeEnqueue(async () => {
-    const scope = await resolveWritableScope(userScope, generation);
-    if (!scope || generation !== getClearGeneration()) return [];
-    return withOutboxLock(scope, async () => {
-      const fenced = await runFencedScopeWrite(
-        scope,
-        generation,
-        async (writableScope) => {
-          const existing = await getScopedMutations(writableScope);
-          const incomingDedupeKey = mutationDedupeKey(
-            normalizedArticleId,
-            incomingType,
-          );
-          const removedMutations = existing.filter(
-            (mutation) =>
-              mutation.articleId === normalizedArticleId &&
-              mutation.state !== 'processing' &&
-              (mutation.dedupeKey === incomingDedupeKey ||
-                supersedesMutationType(incomingType, mutation.type)),
-          );
-          const removedIds = removedMutations.map((mutation) => mutation.id);
-          if (removedIds.length === 0 || generation !== getClearGeneration()) {
-            return null;
-          }
-          const removedSet = new Set(removedIds);
-          await replaceRecords('outbox', [], removedIds);
-          return {
-            removedIds,
-            supersededBoost:
-              incomingType === 'unthumbs_up' &&
-              removedMutations.some((mutation) => mutation.type === 'boost'),
-            remaining: existing.filter(
-              (mutation) => !removedSet.has(mutation.id),
-            ),
-          };
-        },
+  const incomingDedupeKey = mutationDedupeKey(
+    normalizedArticleId,
+    incomingType,
+  );
+  return mutateScopedOutbox(
+    userScope,
+    [],
+    async (existing, generation, writableScope) => {
+      const removedMutations = existing.filter(
+        (mutation) =>
+          mutation.articleId === normalizedArticleId &&
+          mutation.state !== 'processing' &&
+          (mutation.dedupeKey === incomingDedupeKey ||
+            supersedesMutationType(incomingType, mutation.type)),
       );
-      if (!fenced.ok || !fenced.value) return [];
-      if (fenced.value.supersededBoost) {
+      const removedIds = removedMutations.map((mutation) => mutation.id);
+      if (removedIds.length === 0 || generation !== getClearGeneration()) {
+        return null;
+      }
+      const removedSet = new Set(removedIds);
+      await replaceRecords('outbox', [], removedIds);
+      if (
+        incomingType === 'unthumbs_up' &&
+        removedMutations.some((mutation) => mutation.type === 'boost')
+      ) {
         await applyMutationsToCachedArticles(
-          scope,
+          writableScope,
           [
             {
               articleId: normalizedArticleId,
@@ -934,41 +1106,30 @@ export async function clearSupersededOfflineMutations(
           generation,
         );
       }
-      emitOutboxChange(scope, fenced.value.remaining);
-      return fenced.value.removedIds;
-    });
-  });
+      return {
+        value: removedIds,
+        nextMutations: existing.filter(
+          (mutation) => !removedSet.has(mutation.id),
+        ),
+      };
+    },
+  );
 }
 
 export async function resetPendingOfflineMutations(
   userScope: string,
   now = Date.now(),
 ): Promise<number> {
-  const generation = getClearGeneration();
-  return serializeEnqueue(async () => {
-    const scope = await resolveWritableScope(userScope, generation);
-    if (!scope || generation !== getClearGeneration()) return 0;
-    return withOutboxLock(scope, async () => {
-      const fenced = await runFencedScopeWrite(
-        scope,
-        generation,
-        async (writableScope) => {
-          const existing = await getScopedMutations(writableScope);
-          const nextMutations = resetPendingMutations(existing, now);
-          const reset = nextMutations.filter(
-            (mutation, index) => mutation !== existing[index],
-          );
-          if (reset.length === 0 || generation !== getClearGeneration()) {
-            return null;
-          }
-          await putRecords('outbox', reset);
-          return { resetCount: reset.length, nextMutations };
-        },
-      );
-      if (!fenced.ok || !fenced.value) return 0;
-      emitOutboxChange(scope, fenced.value.nextMutations);
-      return fenced.value.resetCount;
-    });
+  return mutateScopedOutbox(userScope, 0, async (existing, generation) => {
+    const nextMutations = resetPendingMutations(existing, now);
+    const reset = nextMutations.filter(
+      (mutation, index) => mutation !== existing[index],
+    );
+    if (reset.length === 0 || generation !== getClearGeneration()) {
+      return null;
+    }
+    await putRecords('outbox', reset);
+    return { value: reset.length, nextMutations };
   });
 }
 
@@ -976,44 +1137,17 @@ export async function removeOfflineMutationsForArticles(
   userScope: string,
   articleIds: string[],
 ): Promise<number> {
-  const generation = getClearGeneration();
-  return serializeEnqueue(async () => {
-    const targetIds = new Set(
-      articleIds
-        .filter((id): id is string => typeof id === 'string')
-        .map((id) => id.trim())
-        .filter(Boolean),
-    );
-    if (targetIds.size === 0) return 0;
-    const scope = await resolveWritableScope(userScope, generation);
-    if (!scope || generation !== getClearGeneration()) return 0;
-    return withOutboxLock(scope, async () => {
-      const fenced = await runFencedScopeWrite(
-        scope,
-        generation,
-        async (writableScope) => {
-          const existing = await getScopedMutations(writableScope);
-          const removedIds = existing
-            .filter((mutation) => targetIds.has(mutation.articleId))
-            .map((mutation) => mutation.id);
-          if (removedIds.length === 0 || generation !== getClearGeneration()) {
-            return null;
-          }
-          const removedSet = new Set(removedIds);
-          await replaceRecords('outbox', [], removedIds);
-          return {
-            removedCount: removedIds.length,
-            remaining: existing.filter(
-              (mutation) => !removedSet.has(mutation.id),
-            ),
-          };
-        },
-      );
-      if (!fenced.ok || !fenced.value) return 0;
-      emitOutboxChange(scope, fenced.value.remaining);
-      return fenced.value.removedCount;
-    });
-  });
+  const targetIds = new Set(
+    articleIds
+      .filter((id): id is string => typeof id === 'string')
+      .map((id) => id.trim())
+      .filter(Boolean),
+  );
+  if (targetIds.size === 0) return 0;
+  const removedIds = await removeScopedOutboxMutations(userScope, (mutation) =>
+    targetIds.has(mutation.articleId),
+  );
+  return removedIds.length;
 }
 
 export async function getOfflineMutations(

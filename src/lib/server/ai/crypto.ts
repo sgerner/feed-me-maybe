@@ -11,6 +11,8 @@ function getAppSecret(): string {
   return secret;
 }
 
+const ENCRYPTED_SECRET_PREFIX = 'v1:';
+
 export function encrypt(text: string): { encrypted: string; nonce: string } {
   const key = crypto.createHash('sha256').update(getAppSecret()).digest();
   const nonce = crypto.randomBytes(12);
@@ -35,4 +37,48 @@ export function decrypt(encrypted: string, nonceHex: string): string {
   } catch {
     return '';
   }
+}
+
+export function protectSecretEnvelope(
+  secret: string | undefined | null,
+  emptyFallback?: '',
+): string;
+export function protectSecretEnvelope<TEmpty>(
+  secret: string | undefined | null,
+  emptyFallback: TEmpty,
+): string | TEmpty;
+export function protectSecretEnvelope<TEmpty = ''>(
+  secret: string | undefined | null,
+  emptyFallback: TEmpty = '' as TEmpty,
+): string | TEmpty {
+  if (!secret) return emptyFallback;
+  const { encrypted, nonce } = encrypt(secret);
+  return `${ENCRYPTED_SECRET_PREFIX}${nonce}:${encrypted}`;
+}
+
+export function revealSecretEnvelope(
+  stored: string | undefined | null,
+  emptyFallback?: '',
+): string;
+export function revealSecretEnvelope<TEmpty>(
+  stored: string | undefined | null,
+  emptyFallback: TEmpty,
+): string | TEmpty;
+export function revealSecretEnvelope<TEmpty = ''>(
+  stored: string | undefined | null,
+  emptyFallback: TEmpty = '' as TEmpty,
+): string | TEmpty {
+  if (!stored) return emptyFallback;
+  if (!stored.startsWith(ENCRYPTED_SECRET_PREFIX)) return stored;
+  const separator = stored.indexOf(':', ENCRYPTED_SECRET_PREFIX.length);
+  if (
+    separator <= ENCRYPTED_SECRET_PREFIX.length ||
+    separator >= stored.length - 1
+  ) {
+    return '';
+  }
+  return decrypt(
+    stored.slice(separator + 1),
+    stored.slice(ENCRYPTED_SECRET_PREFIX.length, separator),
+  );
 }

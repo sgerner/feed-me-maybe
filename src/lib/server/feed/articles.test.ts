@@ -198,8 +198,7 @@ describe('feed article queries', () => {
 
   it('diversifies the cross-feed ranking after the top story', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
-    const { queryGlobalArticleRanking } =
-      await import('#lib/server/ranking.ts');
+    const { queryGlobalArticlePage } = await import('#lib/server/ranking.ts');
     const db = getDb();
     const now = Date.now();
 
@@ -240,9 +239,10 @@ describe('feed article queries', () => {
     insertArticle('a-3', 'feed-a', 98);
     insertArticle('b-1', 'feed-b', 98);
 
-    const rows = queryGlobalArticleRanking(db, 'a.hidden = 0', [], 4) as Array<{
-      id: string;
-    }>;
+    const { articles: rows } = queryGlobalArticlePage<{ id: string }>(db, {
+      snapshotAt: now,
+      limit: 4,
+    });
 
     expect(rows.map((row) => row.id)).toEqual(['a-1', 'b-1', 'a-2', 'a-3']);
 
@@ -251,15 +251,13 @@ describe('feed article queries', () => {
       insertArticle(id, 'feed-a', 100);
       db.prepare('UPDATE articles SET read = 1 WHERE id = ?').run(id);
     }
-    const mixed = queryGlobalArticleRanking(
-      db,
-      'a.hidden = 0',
-      [],
-      10,
-    ) as Array<{
+    const { articles: mixed } = queryGlobalArticlePage<{
       id: string;
       read: number;
-    }>;
+    }>(db, {
+      snapshotAt: now,
+      limit: 10,
+    });
     expect(mixed).toHaveLength(10);
     expect(mixed.filter((row) => row.read === 0).map((row) => row.id)).toEqual([
       'a-1',

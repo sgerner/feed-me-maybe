@@ -9,6 +9,7 @@
     markSessionExpired,
     subscribeSessionAuth,
   } from '#lib/client/auth.ts';
+  import { normalizeCategoryKey } from '#lib/category.ts';
   import { syncFeeds } from '#lib/feeds.ts';
   import {
     openUrlInBackgroundTab,
@@ -35,16 +36,19 @@
   } from '#lib/utils/keyboard-shortcuts.ts';
   import {
     applyMutationToArticle,
+    applyMutationToCachedArticle,
     cacheArticles,
     cacheDigest,
     enqueueOfflineMutation,
     getCachedArticles,
     getCachedDigests,
+    getCachedLayoutFeedSummary,
     getCachedOfflineGlobalSettings,
     getOfflineGlobalSettings,
     reconcileCachedDigestsInStore,
     reconcileCachedDigestsWithOfflineState,
     type CachedDigest,
+    type CachedLayoutFeedSummary,
     type OfflineArticle,
     type OfflineJsonValue,
   } from '#lib/offline/index.ts';
@@ -62,6 +66,7 @@
     findElementById,
     focusElement,
     restorePaginationFocus,
+    runWithFocusHandoff,
   } from '#lib/utils/focus.ts';
   import {
     buildReaderArticleHref,
@@ -221,11 +226,14 @@
   let focusedCardKey = $state<string | null>(null);
   let includedPagination = $state({ key: '', pages: 1 });
   let usingCachedFallback = $state(false);
+  let usingScopedOfflineFallback = $state(false);
+  let cachedLayoutSummary = $state<CachedLayoutFeedSummary | null>(null);
   let fallbackWindowNotice = $state<{
     requestedDays: number;
     loadedDays: number;
   } | null>(null);
 
+  let digestHeadingEl = $state<HTMLHeadingElement | null>(null);
   let refreshButtonEl = $state<HTMLButtonElement | null>(null);
   let retryButtonEl = $state<HTMLButtonElement | null>(null);
   let returnToLiveButtonEl = $state<HTMLButtonElement | null>(null);
@@ -274,6 +282,25 @@
     });
   });
 
+  $effect(() => {
+    if (typeof window === 'undefined') return;
+    const hasPageFeeds =
+      Array.isArray(pageStore.data.feeds) && pageStore.data.feeds.length > 0;
+    const hasShellFeeds = (shellFeedState?.getFeeds().length ?? 0) > 0;
+    if (hasPageFeeds || hasShellFeeds) return;
+    let cancelled = false;
+    void getCachedLayoutFeedSummary(offlineScope())
+      .then((summary) => {
+        if (!cancelled && summary) {
+          cachedLayoutSummary = summary;
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  });
+
   function formatWindowOptionLabel(days: number): string {
     return days === 1 ? 'Past day' : `Past ${days} days`;
   }
@@ -299,12 +326,16 @@
   });
 
   const availableCategories = $derived.by<string[]>(() => {
-    const pageCategories = pageStore.data.feedCategories;
+    const pageCats = Array.isArray(pageStore.data.feedCategories)
+      ? pageStore.data.feedCategories
+      : [];
+    const shellCats = shellFeedState?.getFeedCategories() ?? [];
     const raw =
-      Array.isArray(pageCategories) && pageCategories.length > 0
-        ? pageCategories
-        : (shellFeedState?.getFeedCategories() ?? []);
-    if (!Array.isArray(raw)) return [];
+      pageCats.length > 0
+        ? pageCats
+        : shellCats.length > 0
+          ? shellCats
+          : (cachedLayoutSummary?.feedCategories ?? []);
     return raw
       .filter(
         (item): item is string =>
@@ -314,12 +345,16 @@
   });
 
   const availableFeeds = $derived.by<ScopeFeedOption[]>(() => {
-    const pageFeeds = pageStore.data.feeds;
+    const pageFeeds = Array.isArray(pageStore.data.feeds)
+      ? pageStore.data.feeds
+      : [];
+    const shellFeeds = shellFeedState?.getFeeds() ?? [];
     const raw =
-      Array.isArray(pageFeeds) && pageFeeds.length > 0
+      pageFeeds.length > 0
         ? pageFeeds
-        : (shellFeedState?.getFeeds() ?? []);
-    if (!Array.isArray(raw)) return [];
+        : shellFeeds.length > 0
+          ? shellFeeds
+          : (cachedLayoutSummary?.feeds ?? []);
     return (
       raw as Array<{
         id?: unknown;
@@ -1263,7 +1298,6 @@
       },
     });
   }
-
   function patchArticleForAction(
     article: DigestArticle,
     action: TriageAction,
@@ -1510,6 +1544,21 @@
     return requested;
   }
 
+  function findFocusedDigestCardIndex(
+    visibleCards: readonly HTMLElement[],
+  ): number {
+    const activeEl =
+      typeof document !== 'undefined' ? document.activeElement : null;
+    if (activeEl instanceof Node) {
+      const domIndex = visibleCards.findIndex((el) => el.contains(activeEl));
+      if (domIndex >= 0) return domIndex;
+    }
+    if (!focusedCardKey) return -1;
+    return visibleCards.findIndex(
+      (el) => el.dataset.digestCard === focusedCardKey,
+    );
+  }
+
   async function interactDigestArticle(
     articleId: string,
     requested: 'save' | 'read' | 'hide' | 'thumbs_up' | 'thumbs_down',
@@ -1523,17 +1572,22 @@
     const previousDigest = structuredClone($state.snapshot(digest));
     const previousOfflineSnapshot = toOfflineSnapshot(targetArticle);
     const visibleCardsBefore = getVisibleDigestCardElements();
-    const activeEl =
-      typeof document !== 'undefined' ? document.activeElement : null;
-    const focusedCardIndex = visibleCardsBefore.findIndex(
-      (el) =>
-        el.dataset.digestCard === focusedCardKey ||
-        (activeEl instanceof Node && el.contains(activeEl)),
-    );
+    const focusedCardIndex = findFocusedDigestCardIndex(visibleCardsBefore);
+    const removedCardKey =
+      focusedCardIndex >= 0
+        ? (visibleCardsBefore[focusedCardIndex]?.dataset.digestCard ?? null)
+        : null;
     const wasFocusedOnRemovedArticle =
       shouldRemove &&
       focusedCardIndex >= 0 &&
       visibleCardsBefore[focusedCardIndex]?.dataset.articleId === articleId;
+    const removedCards = shouldRemove
+      ? visibleCardsBefore.filter((el) => el.dataset.articleId === articleId)
+      : [];
+    let handoffTargetEl: HTMLElement | null = null;
+    const focusGuard = shouldRemove
+      ? createFocusGuard([...removedCards, () => handoffTargetEl])
+      : null;
 
     const visibleArticleIds =
       action === 'thumbs_up' ||
@@ -1545,18 +1599,89 @@
         : undefined;
 
     pendingArticleIds = { ...pendingArticleIds, [articleId]: true };
-    digest = applyOptimisticDigestTriage(digest, articleId, action);
 
     if (wasFocusedOnRemovedArticle) {
-      await tick();
-      const remainingCards = getVisibleDigestCardElements();
-      const nextCard =
-        remainingCards[Math.min(focusedCardIndex, remainingCards.length - 1)] ??
-        null;
-      focusedCardKey = nextCard?.dataset.digestCard ?? null;
-      nextCard
-        ?.querySelector<HTMLElement>('[data-digest-primary-link]')
-        ?.focus({ preventScroll: true });
+      let nextCard: HTMLElement | null = null;
+      await runWithFocusHandoff(
+        () => {
+          digest = applyOptimisticDigestTriage(digest, articleId, action);
+        },
+        [
+          () => {
+            const remainingCards = getVisibleDigestCardElements();
+            nextCard =
+              remainingCards[
+                Math.min(focusedCardIndex, remainingCards.length - 1)
+              ] ?? null;
+            focusedCardKey = nextCard?.dataset.digestCard ?? null;
+            const nextLink =
+              nextCard?.querySelector<HTMLElement>(
+                '[data-digest-primary-link]',
+              ) ?? null;
+            handoffTargetEl = nextLink;
+            return nextLink;
+          },
+        ],
+        {
+          flush: tick,
+          guard: focusGuard?.hadFocus ? focusGuard : undefined,
+          preserveWithin: removedCards,
+          preventScroll: true,
+        },
+      );
+
+      if (!nextCard && (!focusGuard?.hadFocus || focusGuard.shouldRestore())) {
+        const activeAfter =
+          typeof document !== 'undefined' ? document.activeElement : null;
+        const canFocusFallback =
+          Boolean(focusGuard?.hadFocus) ||
+          activeAfter === null ||
+          activeAfter === document.body ||
+          activeAfter === document.documentElement;
+        if (canFocusFallback) {
+          const allIncludedHeading =
+            digest.totalArticles > 0
+              ? ((allIncludedHeadingEl?.isConnected
+                  ? allIncludedHeadingEl
+                  : null) ??
+                (typeof document !== 'undefined'
+                  ? (document.getElementById(
+                      'all-included',
+                    ) as HTMLElement | null)
+                  : null))
+              : null;
+          if (allIncludedHeading) {
+            allIncludedHeading.scrollIntoView({
+              behavior: getBriefingScrollBehavior(),
+              block: 'start',
+            });
+          } else {
+            scrollBriefingToTop();
+          }
+
+          const fallbackCandidates = [
+            () =>
+              digest.totalArticles > 0
+                ? ((allIncludedHeadingEl?.isConnected
+                    ? allIncludedHeadingEl
+                    : null) ?? findElementById('all-included'))
+                : null,
+            () =>
+              (digestHeadingEl?.isConnected ? digestHeadingEl : null) ??
+              findElementById('digest-heading'),
+            () => refreshButtonEl,
+          ];
+          for (const resolveCandidate of fallbackCandidates) {
+            const candidate = resolveCandidate() as HTMLElement | null;
+            if (focusElement(candidate, { preventScroll: true })) {
+              handoffTargetEl = candidate;
+              break;
+            }
+          }
+        }
+      }
+    } else {
+      digest = applyOptimisticDigestTriage(digest, articleId, action);
     }
 
     try {
@@ -1593,7 +1718,7 @@
                           })
                         : toOfflineSnapshot(targetArticle);
 
-      await executeArticleTriage({
+      const triageResult = await executeArticleTriage({
         articleId,
         action,
         scope,
@@ -1631,8 +1756,56 @@
         ).catch(() => undefined);
       }
       void reconcileCachedDigestsInStore(scope).catch(() => undefined);
+      if (triageResult.mode === 'online' && cacheSnapshot) {
+        void applyMutationToCachedArticle(
+          scope,
+          articleId,
+          action === 'save' ? 'save' : 'thumbs_up',
+        ).catch(() => undefined);
+      }
     } catch (err) {
       digest = previousDigest;
+      if (wasFocusedOnRemovedArticle) {
+        await tick();
+        const visibleAfterRestore = getVisibleDigestCardElements();
+        const restoredCard =
+          (removedCardKey
+            ? visibleAfterRestore.find(
+                (el) => el.dataset.digestCard === removedCardKey,
+              )
+            : undefined) ??
+          visibleAfterRestore.find(
+            (el) => el.dataset.articleId === articleId,
+          ) ??
+          null;
+        const restoredLink =
+          restoredCard?.querySelector<HTMLElement>(
+            '[data-digest-primary-link]',
+          ) ?? null;
+        if (focusGuard?.hadFocus) {
+          if (
+            focusGuard.restore(
+              [
+                () => restoredLink,
+                () =>
+                  (digestHeadingEl?.isConnected ? digestHeadingEl : null) ??
+                  findElementById('digest-heading'),
+                () => refreshButtonEl,
+              ],
+              { preventScroll: true },
+            )
+          ) {
+            focusedCardKey = restoredCard?.dataset.digestCard ?? removedCardKey;
+          }
+        } else if (
+          handoffTargetEl &&
+          typeof document !== 'undefined' &&
+          document.activeElement === handoffTargetEl &&
+          focusElement(restoredLink, { preventScroll: true })
+        ) {
+          focusedCardKey = restoredCard?.dataset.digestCard ?? removedCardKey;
+        }
+      }
       console.error('Briefing triage action failed', err);
       addToast('Action failed', 'error');
     } finally {
@@ -1695,12 +1868,7 @@
       const visibleCards = getVisibleDigestCardElements();
       if (visibleCards.length === 0) return false;
       event.preventDefault();
-      const activeEl = document.activeElement;
-      const currentIndex = visibleCards.findIndex(
-        (el) =>
-          el.dataset.digestCard === focusedCardKey ||
-          (activeEl instanceof Node && el.contains(activeEl)),
-      );
+      const currentIndex = findFocusedDigestCardIndex(visibleCards);
       const nextIndex =
         currentIndex < 0
           ? 0
@@ -1965,13 +2133,248 @@
     };
   }
 
+  const SCOPED_OFFLINE_CACHE_ID_PREFIX = 'scoped-offline:';
+
+  function buildFeedCategoryById(
+    extraFeedCategoryById: Readonly<Record<string, string>> = {},
+  ): Record<string, string> {
+    const byId: Record<string, string> = Object.create(null);
+    for (const [feedId, category] of Object.entries(extraFeedCategoryById)) {
+      if (feedId && category) byId[feedId] = category;
+    }
+    for (const feed of availableFeeds) {
+      if (feed.id && feed.category) {
+        byId[feed.id] = feed.category;
+      }
+    }
+    return byId;
+  }
+
+  function filterBriefingPayloadToScope(
+    rawPayload: WeeklyDigest,
+    query: DigestQueryParams,
+    feedCategoryById: Readonly<Record<string, string>>,
+  ): WeeklyDigest {
+    const base = briefingFromLegacy(rawPayload);
+    const targetCategoryKey = query.category
+      ? normalizeCategoryKey(query.category)
+      : '';
+    const targetFeedId = !targetCategoryKey && query.feedId ? query.feedId : '';
+
+    const matchesArticle = (article: DigestArticle): boolean => {
+      if (targetFeedId) {
+        return article.feed_id === targetFeedId;
+      }
+      if (targetCategoryKey) {
+        const articleCatKey =
+          normalizeCategoryKey(article.feed_category) ||
+          (article.feed_id
+            ? normalizeCategoryKey(feedCategoryById[article.feed_id])
+            : '');
+        return articleCatKey === targetCategoryKey;
+      }
+      return true;
+    };
+
+    const seenIds: Record<string, true> = Object.create(null);
+    const articleById: Record<string, DigestArticle> = Object.create(null);
+    const filteredAllArticles: DigestArticle[] = [];
+    const pushMatching = (article: DigestArticle | undefined) => {
+      if (!article?.id || seenIds[article.id] || !matchesArticle(article)) {
+        return;
+      }
+      seenIds[article.id] = true;
+      articleById[article.id] = article;
+      filteredAllArticles.push(article);
+    };
+
+    for (const article of base.allArticles) pushMatching(article);
+    for (const story of [
+      ...(base.briefing?.topSignal ?? []),
+      ...(base.briefing?.worthYourTime ?? []),
+      ...(base.briefing?.whatChanged ?? []),
+      ...(base.topStories ?? []),
+      ...(base.missedStories ?? []),
+    ]) {
+      pushMatching(story?.article);
+    }
+    for (const theme of base.themes ?? []) {
+      for (const article of theme?.articles ?? []) {
+        pushMatching(article);
+      }
+    }
+
+    const filterStories = (
+      stories: readonly DigestStory[] | undefined,
+    ): DigestStory[] => {
+      if (!Array.isArray(stories)) return [];
+      const result: DigestStory[] = [];
+      for (const story of stories) {
+        if (!story?.article || !matchesArticle(story.article)) continue;
+        const relatedArticleIds = (story.relatedArticleIds ?? []).filter(
+          (id: string) => Boolean(seenIds[id]),
+        );
+        const normalizedRelatedIds =
+          relatedArticleIds.length > 0 ? relatedArticleIds : [story.article.id];
+        const seenFeeds: Record<string, true> = Object.create(null);
+        let feedCount = 0;
+        if (story.article.feed_id) {
+          seenFeeds[story.article.feed_id] = true;
+          feedCount += 1;
+        }
+        for (const id of normalizedRelatedIds) {
+          const matched = articleById[id];
+          if (matched?.feed_id && !seenFeeds[matched.feed_id]) {
+            seenFeeds[matched.feed_id] = true;
+            feedCount += 1;
+          }
+        }
+        result.push({
+          ...story,
+          relatedArticleIds: normalizedRelatedIds,
+          sourceCount: Math.max(1, feedCount),
+        });
+      }
+      return result;
+    };
+
+    const topStories = filterStories(base.topStories);
+    const missedStories = filterStories(base.missedStories);
+    const topSignal = filterStories(
+      base.briefing?.topSignal ?? base.topStories,
+    );
+    const worthYourTime = filterStories(
+      base.briefing?.worthYourTime ?? base.missedStories,
+    );
+    const whatChanged = filterStories(base.briefing?.whatChanged);
+    const themes = (base.themes ?? [])
+      .map((theme) => ({
+        ...theme,
+        articles: (theme.articles ?? []).filter(matchesArticle),
+      }))
+      .filter((theme) => theme.articles.length > 0);
+
+    const countsByFeed: Record<string, number> = Object.create(null);
+    const titlesByFeed: Record<string, string> = Object.create(null);
+    for (const feed of base.activeFeeds ?? []) {
+      if (feed.feedId && feed.title) titlesByFeed[feed.feedId] = feed.title;
+    }
+    for (const feed of availableFeeds) {
+      if (feed.id && feed.title && !titlesByFeed[feed.id]) {
+        titlesByFeed[feed.id] = feed.title;
+      }
+    }
+    for (const article of filteredAllArticles) {
+      if (!article.feed_id) continue;
+      countsByFeed[article.feed_id] = (countsByFeed[article.feed_id] || 0) + 1;
+      if (!titlesByFeed[article.feed_id] && article.feed_title?.trim()) {
+        titlesByFeed[article.feed_id] = article.feed_title.trim();
+      }
+    }
+    const activeFeeds = Object.keys(countsByFeed)
+      .map((feedId) => ({
+        feedId,
+        title: formatFeedTitle(titlesByFeed[feedId], 'Unknown Feed'),
+        count: countsByFeed[feedId],
+      }))
+      .sort(
+        (a, b) =>
+          b.count - a.count ||
+          a.title.localeCompare(b.title) ||
+          a.feedId.localeCompare(b.feedId),
+      );
+
+    const totalArticles = filteredAllArticles.length;
+    const readCount = filteredAllArticles.filter((a) => isTrue(a.read)).length;
+    const unreadCount = totalArticles - readCount;
+    const savedCount = filteredAllArticles.filter((a) =>
+      isTrue(a.saved),
+    ).length;
+    const visibleUnread = filteredAllArticles.filter(
+      (a) => !isTrue(a.read) && !isTrue(a.hidden),
+    ).length;
+    const hiddenRead = filteredAllArticles.filter(
+      (a) => isTrue(a.read) && isTrue(a.hidden),
+    ).length;
+
+    return {
+      ...base,
+      category: query.category ?? null,
+      feedId: !query.category ? (query.feedId ?? null) : null,
+      totalArticles,
+      deduplicatedArticles: totalArticles,
+      totalFeeds: activeFeeds.length,
+      unreadArticles: unreadCount,
+      savedArticles: savedCount,
+      synthesisStatus: totalArticles === 0 ? 'empty' : base.synthesisStatus,
+      topStories,
+      missedStories,
+      themes,
+      activeFeeds,
+      allArticles: filteredAllArticles,
+      totalPages: Math.max(1, Math.ceil(totalArticles / INCLUDED_PAGE_SIZE)),
+      briefing: {
+        headline: base.briefing?.headline || base.headline,
+        summary: base.briefing?.summary || base.summary,
+        topSignal,
+        worthYourTime,
+        whatChanged,
+        uncertainty: base.briefing?.uncertainty ?? [],
+      },
+      inclusionCounts: {
+        ...base.inclusionCounts,
+        windowArticles: totalArticles,
+        eligibleArticles: totalArticles,
+        visibleUnread,
+        hiddenRead,
+        read: readCount,
+        unread: unreadCount,
+        saved: savedCount,
+        duplicateArticles: 0,
+        deduplicatedArticles: totalArticles,
+      },
+    };
+  }
+
   function pickOfflineCachedBriefing(
     cached: readonly CachedDigest[],
     query: DigestQueryParams,
+    extraFeedCategoryById: Readonly<Record<string, string>> = {},
   ): CachedDigest | undefined {
     const selected = selectCachedBriefing(cached, query);
     if (selected) return selected;
-    if (query.signature || query.category || query.feedId) return undefined;
+    if (query.signature) return undefined;
+    if (query.category || query.feedId) {
+      const globalBriefing =
+        selectCachedBriefing(cached, {
+          days: query.days,
+          category: null,
+          feedId: null,
+        }) ??
+        cached.find((item) => {
+          const payload = item.payload as Partial<WeeklyDigest> | null;
+          return Boolean(
+            payload &&
+            !payload.isHistorical &&
+            !payload.category &&
+            !payload.feedId &&
+            payload.windowDays === query.days &&
+            inferDigestSynthesisStatus(payload) !== 'fallback',
+          );
+        });
+      if (!globalBriefing) return undefined;
+      const mergedCategoryById = buildFeedCategoryById(extraFeedCategoryById);
+      const filteredPayload = filterBriefingPayloadToScope(
+        globalBriefing.payload as unknown as WeeklyDigest,
+        query,
+        mergedCategoryById,
+      );
+      return {
+        ...globalBriefing,
+        id: `${SCOPED_OFFLINE_CACHE_ID_PREFIX}${globalBriefing.id}`,
+        payload: filteredPayload as unknown as OfflineJsonValue,
+      };
+    }
     return cached.find((item) => {
       const payload = item.payload as Partial<WeeklyDigest> | null;
       return Boolean(
@@ -1999,6 +2402,7 @@
       signature: selectedSignature,
     };
     const queryKey = buildQueryKey(query);
+    let activeQueryKey = queryKey;
     lastLoadedQueryKey = queryKey;
 
     const {
@@ -2023,7 +2427,7 @@
     const isStillActiveQuery = () =>
       !requestController.signal.aborted &&
       requestTracker.isCurrent(currentRequest) &&
-      lastLoadedQueryKey === queryKey;
+      lastLoadedQueryKey === activeQueryKey;
 
     try {
       if (options.sync && !query.signature) {
@@ -2080,20 +2484,22 @@
             selectedFeedId = nextDigest.feedId ?? query.feedId;
             selectedSignature = query.signature;
             usingCachedFallback = true;
+            usingScopedOfflineFallback = false;
             fallbackWindowNotice = null;
             snapshotUnavailable = false;
             hasResolvedDigest = true;
             statusAnnouncement = `Loaded cached snapshot from ${snapshotDateLabel(nextDigest.generatedAt)}.`;
-            return 'resolved';
+            return isStillActiveQuery() ? 'resolved' : 'aborted';
           }
           snapshotUnavailable = true;
           usingCachedFallback = false;
+          usingScopedOfflineFallback = false;
           fallbackWindowNotice = null;
           errorMessage = '';
           statusAnnouncement =
             errorPayload?.error ||
             'Saved briefing snapshot is no longer available.';
-          return 'unavailable';
+          return isStillActiveQuery() ? 'unavailable' : 'aborted';
         }
       }
 
@@ -2147,6 +2553,7 @@
       }
 
       usingCachedFallback = false;
+      usingScopedOfflineFallback = false;
       fallbackWindowNotice = null;
       snapshotUnavailable = false;
       resetIncludedPagination();
@@ -2187,19 +2594,36 @@
       } else {
         statusAnnouncement = `Heuristic briefing ready (AI disabled). ${loaded.totalArticles} eligible stories from ${loaded.totalFeeds} feeds.`;
       }
-      return 'resolved';
+      return isStillActiveQuery() ? 'resolved' : 'aborted';
     } catch (err) {
       if (!isStillActiveQuery()) return 'aborted';
       const scope = offlineScope();
-      const rawCached = await getCachedDigests(scope, 12).catch(() => []);
+      const [rawCached, cachedArticlesForCategories] = await Promise.all([
+        getCachedDigests(scope, 12).catch(() => []),
+        query.category ? getCachedArticles(scope).catch(() => []) : [],
+      ]);
       const cached = await reconcileCachedDigestsWithOfflineState(
         scope,
         rawCached,
       ).catch(() => rawCached);
       if (!isStillActiveQuery()) return 'aborted';
 
-      const cachedBriefing = pickOfflineCachedBriefing(cached, query);
+      const extraCategoryById: Record<string, string> = Object.create(null);
+      for (const item of cachedArticlesForCategories) {
+        if (item.feed_id && item.feed_category) {
+          extraCategoryById[item.feed_id] = item.feed_category;
+        }
+      }
+
+      const cachedBriefing = pickOfflineCachedBriefing(
+        cached,
+        query,
+        extraCategoryById,
+      );
       if (cachedBriefing) {
+        const isScopedFromGlobal = cachedBriefing.id.startsWith(
+          SCOPED_OFFLINE_CACHE_ID_PREFIX,
+        );
         const rawNextDigest = briefingFromLegacy(
           cachedBriefing.payload as unknown as WeeklyDigest,
         );
@@ -2223,21 +2647,25 @@
           feedId: selectedFeedId,
           signature: selectedSignature,
         });
-        lastLoadedQueryKey = buildQueryKey({
+        const resolvedQueryKey = buildQueryKey({
           days: loadedDays,
           category: selectedCategory,
           feedId: selectedFeedId,
           signature: selectedSignature,
         });
+        activeQueryKey = resolvedQueryKey;
+        lastLoadedQueryKey = resolvedQueryKey;
         usingCachedFallback = true;
+        usingScopedOfflineFallback = isScopedFromGlobal;
         fallbackWindowNotice = query.signature
           ? null
           : { requestedDays: query.days, loadedDays };
         snapshotUnavailable = false;
         hasResolvedDigest = true;
         errorMessage = '';
-        statusAnnouncement =
-          !query.signature && query.days !== loadedDays
+        statusAnnouncement = isScopedFromGlobal
+          ? `Offline mode: showing ${nextDigest.allArticles.length} ${selectedCategory || selectedFeedTitle || 'scoped'} ${nextDigest.allArticles.length === 1 ? 'story' : 'stories'} filtered from your cached ${formatWindowOptionLabel(loadedDays)} briefing.`
+          : !query.signature && query.days !== loadedDays
             ? `Offline fallback: ${formatWindowOptionLabel(query.days)} is not cached; showing cached ${formatWindowOptionLabel(loadedDays)} briefing with ${nextDigest.allArticles.length} cached stories.`
             : `Offline mode: showing cached ${formatWindowOptionLabel(loadedDays)} briefing with ${nextDigest.allArticles.length} cached stories.`;
         if (options.force) {
@@ -2246,13 +2674,14 @@
             'warning',
           );
         }
-        return 'resolved';
+        return isStillActiveQuery() ? 'resolved' : 'aborted';
       }
 
+      usingScopedOfflineFallback = false;
       selectedDays = query.days;
       errorMessage = formatError(err);
       statusAnnouncement = '';
-      return 'error';
+      return isStillActiveQuery() ? 'error' : 'aborted';
     } finally {
       clearRequestTimeout();
       release();
@@ -2263,7 +2692,19 @@
     }
   }
 
+  let browserOffline = $state(
+    typeof navigator !== 'undefined' && navigator.onLine === false,
+  );
+
   onMount(() => {
+    const syncBrowserOffline = () => {
+      browserOffline =
+        typeof navigator !== 'undefined' && navigator.onLine === false;
+    };
+    syncBrowserOffline();
+    window.addEventListener('online', syncBrowserOffline);
+    window.addEventListener('offline', syncBrowserOffline);
+
     const unregisterShortcuts = shortcutShell?.registerViewHandler({
       onShortcut: handleDigestShortcut,
     });
@@ -2314,6 +2755,8 @@
         'feed-me-maybe:offline-article-updated',
         handleOfflineArticleUpdated,
       );
+      window.removeEventListener('online', syncBrowserOffline);
+      window.removeEventListener('offline', syncBrowserOffline);
       unregisterShortcuts?.();
       requestTracker.abortAll();
     };
@@ -2491,12 +2934,21 @@
     focusGuard.restore([() => scopeSelectEl, () => refreshButtonEl]);
   }
 
+  function getBriefingScrollBehavior(): ScrollBehavior {
+    if (
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+    ) {
+      return 'auto';
+    }
+    return 'smooth';
+  }
+
   function scrollBriefingToTop(): void {
     if (typeof window === 'undefined') return;
-    document
-      .getElementById('main-content')
-      ?.scrollTo({ top: 0, behavior: 'smooth' });
-    window.scrollTo?.({ top: 0, behavior: 'smooth' });
+    const behavior = getBriefingScrollBehavior();
+    document.getElementById('main-content')?.scrollTo?.({ top: 0, behavior });
+    window.scrollTo?.({ top: 0, behavior });
   }
 
   async function openHistorySnapshot(
@@ -2521,15 +2973,31 @@
       signature: item.signature,
     };
     syncDigestUrl(nextQuery);
-    scrollBriefingToTop();
     const outcome = await loadDigest({ query: nextQuery });
     if (outcome === 'aborted') return;
     await tick();
+    scrollBriefingToTop();
     if (focusGuard) {
       if (snapshotUnavailable) {
-        focusGuard.restore([() => returnToLiveButtonEl, () => refreshButtonEl]);
+        focusGuard.restore(
+          [() => returnToLiveButtonEl, () => refreshButtonEl],
+          { preventScroll: true },
+        );
       } else if (errorMessage) {
-        focusGuard.restore([() => retryButtonEl, () => refreshButtonEl]);
+        focusGuard.restore([() => retryButtonEl, () => refreshButtonEl], {
+          preventScroll: true,
+        });
+      } else {
+        focusGuard.restore(
+          [
+            () => returnToLiveButtonEl,
+            () =>
+              (digestHeadingEl?.isConnected ? digestHeadingEl : null) ??
+              findElementById('digest-heading'),
+            () => refreshButtonEl,
+          ],
+          { preventScroll: true },
+        );
       }
     }
   }
@@ -2756,7 +3224,7 @@
         </span>
       </summary>
       <div class="mt-4 space-y-2">
-        {#each visibleHistory.slice(0, 12) as item, historyIndex (`${historyIndex}:${item.windowDays}-${item.generatedAt}-${item.signature}`)}
+        {#each visibleHistory.slice(0, 12) as item (item.signature)}
           {@const active = isActiveHistoryItem(item)}
           <button
             type="button"
@@ -2834,7 +3302,10 @@
         {/if}
       </div>
       <h1
-        class="max-w-3xl text-3xl font-semibold tracking-tight text-surface-50 md:text-5xl"
+        id="digest-heading"
+        bind:this={digestHeadingEl}
+        tabindex="-1"
+        class="max-w-3xl scroll-mt-6 text-3xl font-semibold tracking-tight text-surface-50 md:text-5xl"
       >
         {snapshotUnavailable
           ? 'Saved briefing unavailable'
@@ -2846,13 +3317,21 @@
         <p
           class="mt-3 max-w-2xl text-sm leading-relaxed text-surface-300 md:text-base"
         >
-          {windowLabel(digest.windowStart)} – {windowLabel(digest.windowEnd)} · {digest.totalFeeds}
-          {digest.totalFeeds === 1 ? 'feed' : 'feeds'} · {digest.totalArticles}
-          eligible {digest.totalArticles === 1
-            ? 'story'
-            : 'stories'}{hasBoundedArticleSet
-            ? ` · ${retainedArticleCount} cached offline`
-            : ''}
+          {#if usingScopedOfflineFallback && activeScopeLabel}
+            {activeScopeLabel} · {windowLabel(digest.windowStart)} – {windowLabel(
+              digest.windowEnd,
+            )} · {retainedArticleCount}
+            {retainedArticleCount === 1 ? 'story' : 'stories'} cached offline
+          {:else}
+            {windowLabel(digest.windowStart)} – {windowLabel(digest.windowEnd)} ·
+            {digest.totalFeeds}
+            {digest.totalFeeds === 1 ? 'feed' : 'feeds'} · {digest.totalArticles}
+            eligible {digest.totalArticles === 1
+              ? 'story'
+              : 'stories'}{hasBoundedArticleSet
+              ? ` · ${retainedArticleCount} cached offline`
+              : ''}
+          {/if}
         </p>
       {:else}
         <p
@@ -2950,11 +3429,12 @@
         type="button"
         class="btn {isSynthesizing
           ? 'preset-outlined-warning-400-600 text-warning-200 hover:bg-warning-500/15'
-          : 'preset-filled-surface-200-800'}"
+          : `preset-filled-surface-200-800${browserOffline ? ' cursor-not-allowed opacity-60' : ''}`}"
         onclick={(event) =>
           void (isSynthesizing
             ? handleCancel(event.currentTarget)
             : handleRefresh(event.currentTarget))}
+        aria-disabled={!isSynthesizing && browserOffline ? 'true' : undefined}
         aria-label={isSynthesizing ? 'Cancel briefing' : 'Refresh briefing'}
       >
         {#if isSynthesizing}<span
@@ -3034,21 +3514,30 @@
     {#if usingCachedFallback}
       <div
         data-offline-banner
-        class="mb-6 flex flex-col gap-2 rounded-2xl border border-secondary-400/30 bg-secondary-500/10 p-4 text-sm text-surface-100 sm:flex-row sm:items-center sm:justify-between"
+        class="mb-6 flex flex-col gap-3 rounded-2xl border border-secondary-400/30 bg-secondary-500/10 p-4 text-sm text-surface-100 sm:flex-row sm:items-center sm:justify-between"
         role="status"
       >
         <div class="flex items-start gap-3">
           <span
             class="mt-0.5 inline-flex flex-none items-center rounded-full bg-secondary-500/20 px-2.5 py-0.5 text-xs font-bold uppercase tracking-wider text-secondary-200"
           >
-            {fallbackWindowNotice &&
-            fallbackWindowNotice.requestedDays !==
-              fallbackWindowNotice.loadedDays
-              ? 'Cross-window fallback'
-              : 'Offline cache'}
+            {usingScopedOfflineFallback
+              ? 'Scoped offline cache'
+              : fallbackWindowNotice &&
+                  fallbackWindowNotice.requestedDays !==
+                    fallbackWindowNotice.loadedDays
+                ? 'Cross-window fallback'
+                : 'Offline cache'}
           </span>
           <p class="leading-relaxed text-surface-200">
-            {#if fallbackWindowNotice && fallbackWindowNotice.requestedDays !== fallbackWindowNotice.loadedDays}
+            {#if usingScopedOfflineFallback}
+              Offline mode: showing {retainedArticleCount}
+              <strong>
+                {selectedCategory || selectedFeedTitle || 'scoped'}
+              </strong>
+              {retainedArticleCount === 1 ? 'story' : 'stories'} filtered from your
+              cached <strong>{formatWindowOptionLabel(selectedDays)}</strong> briefing.
+            {:else if fallbackWindowNotice && fallbackWindowNotice.requestedDays !== fallbackWindowNotice.loadedDays}
               Offline fallback: <strong>
                 {formatWindowOptionLabel(fallbackWindowNotice.requestedDays)}
               </strong>
@@ -3071,6 +3560,16 @@
             {/if}
           </p>
         </div>
+        {#if usingScopedOfflineFallback}
+          <button
+            type="button"
+            class="btn preset-outlined-surface-300-700 flex-none self-start sm:self-center"
+            onclick={(event) => void clearScope(event.currentTarget)}
+            aria-label="All feeds — reset offline briefing scope"
+          >
+            All feeds
+          </button>
+        {/if}
       </div>
     {/if}
 

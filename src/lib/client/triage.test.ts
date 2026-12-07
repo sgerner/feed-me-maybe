@@ -31,6 +31,7 @@ import {
   getProtectedOnlineSaveIds,
   hasInFlightOnlineSaves,
 } from '#lib/offline/online-saves.ts';
+import { parseSearchQuery } from '#lib/search-query.ts';
 import {
   applyTriageActionToArticle,
   canRestoreReaderArticle,
@@ -39,7 +40,6 @@ import {
   getCardTriageActions,
   isOpenHiddenReaderState,
   matchesSearchStateFilters,
-  parseSearchStateFilters,
   resolveReaderInteraction,
   resolveReaderToggleRead,
   sendArticleToExternalService,
@@ -119,10 +119,20 @@ describe('shared client triage helper', () => {
       rejected: false,
     });
 
-    expect(parseSearchStateFilters('is:unread,saved')).toEqual({
-      unread: true,
-      saved: true,
-    });
+    const savedFilters = parseSearchQuery('is:unread,saved').filters;
+    expect(savedFilters).toEqual({ saved: true });
+    expect(
+      matchesSearchStateFilters(
+        { read: true, saved: true, hidden: false, thumbs_down: false },
+        savedFilters,
+      ),
+    ).toBe(true);
+    expect(
+      matchesSearchStateFilters(
+        { read: false, saved: false, hidden: false, thumbs_down: false },
+        savedFilters,
+      ),
+    ).toBe(false);
     expect(
       matchesSearchStateFilters(
         { read: false, saved: false, hidden: true, thumbs_down: false },

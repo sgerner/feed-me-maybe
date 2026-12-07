@@ -3,6 +3,7 @@ import type {
   FeedPreviewFormat,
   FeedPreviewSampleItem,
 } from '#lib/feed-preview.ts';
+import { sanitizeExternalHttpUrl as sanitizeExternalHttpUrlOrNull } from '#lib/redirect-banner.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   buildFeedAuthCacheFingerprint,
@@ -59,6 +60,7 @@ export type CachedPreviewDiscoveryCandidate = {
   url: string;
   redirectedFromUrl?: string;
   title: string;
+  streamLabel?: string;
   type: FeedPreviewFormat;
   format: FeedPreviewFormat;
   mimeType?: string;
@@ -447,6 +449,9 @@ export function cacheDiscoveredFeedPreview(input: {
               candidate.title === candidate.url
                 ? cleanCandidateUrl
                 : candidate.title,
+            ...(candidate.streamLabel
+              ? { streamLabel: candidate.streamLabel }
+              : {}),
             type: candidate.type,
             format: candidate.format,
             ...(candidate.mimeType ? { mimeType: candidate.mimeType } : {}),
@@ -638,18 +643,7 @@ export function clearFeedPreviewCache(): void {
 }
 
 function sanitizeExternalHttpUrl(rawUrl: unknown): string {
-  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return '';
-  try {
-    const parsed = new URL(rawUrl.trim());
-    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-      parsed.username = '';
-      parsed.password = '';
-      return parsed.href;
-    }
-    return '';
-  } catch {
-    return '';
-  }
+  return sanitizeExternalHttpUrlOrNull(rawUrl) ?? '';
 }
 
 function cleanPreviewText(raw: unknown, maxLength: number): string {
@@ -869,6 +863,7 @@ export function buildDiscoveredCandidateOptions(
     url: string;
     redirectedFromUrl?: string;
     title: string;
+    streamLabel?: string;
     type: FeedPreviewFormat;
     format: FeedPreviewFormat;
     mimeType?: string;
@@ -921,6 +916,7 @@ export function buildDiscoveredCandidateOptions(
         : {}),
       title:
         candidate.title === candidate.url ? cleanCandidateUrl : candidate.title,
+      ...(candidate.streamLabel ? { streamLabel: candidate.streamLabel } : {}),
       type: candidate.type,
       format: candidate.format,
       ...(candidate.mimeType ? { mimeType: candidate.mimeType } : {}),
@@ -1038,6 +1034,7 @@ export function buildFeedPreviewCandidates(
     return {
       url: cleanCandidateUrl,
       title: cleanTitle,
+      ...(candidate.streamLabel ? { streamLabel: candidate.streamLabel } : {}),
       ...(cleanRedirectedFromUrl
         ? { redirectedFromUrl: cleanRedirectedFromUrl }
         : {}),

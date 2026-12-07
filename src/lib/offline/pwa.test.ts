@@ -1491,6 +1491,194 @@ describe('offline PWA contract', () => {
       ).toBe('manual_hide');
     });
 
+    it('renders deduplicated article.image_url heroes in offline.js, removes broken heroes, and previews a[data-image-link="true"] images with fallbackSrc retry guard and Escape dismissal', async () => {
+      const env = await bootOfflinePage({
+        pathname: '/articles/offline-diagrams-1',
+        articles: [
+          {
+            id: 'offline-diagrams-1',
+            title: 'Offline Mesh Diagrams',
+            url: 'https://example.com/posts/mesh',
+            image_url: 'https://cdn.example.com/mesh-hero.jpg?w=1200',
+            content: [
+              '<figure><a id="mesh-zoom" href="https://cdn.example.com/mesh-full.png"><img src="https://cdn.example.com/mesh-cached.png" alt="Mesh topology"></a><figcaption>Mesh topology caption</figcaption></figure>',
+              '<p><a id="mesh-dashboard" href="https://example.com/live-mesh"><img src="https://cdn.example.com/mesh-dash.png" alt="Live mesh"></a></p>',
+              '<p><a id="mesh-spec" href="https://example.com/mesh-spec">Read mesh spec</a></p>',
+            ].join(''),
+            read: true,
+            saved: true,
+          },
+        ],
+      });
+
+      // 1. Distinct article.image_url renders .article-hero before .article-body and removes cleanly on error
+      const heroContainer = env.results.querySelector(
+        '.article-hero',
+      ) as HTMLElement;
+      expect(heroContainer).not.toBeNull();
+      expect(env.results.firstElementChild).toBe(heroContainer);
+      const heroImg = heroContainer.querySelector('img') as HTMLElement;
+      expect(heroImg.getAttribute('src')).toBe(
+        'https://cdn.example.com/mesh-hero.jpg?w=1200',
+      );
+
+      heroImg.dispatchEvent(new env.LinkedomEvent('error'));
+      expect(env.results.querySelector('.article-hero')).toBeNull();
+
+      const zoomAnchor = env.results.querySelector(
+        '#user-content-mesh-zoom',
+      ) as HTMLAnchorElement;
+      const dashAnchor = env.results.querySelector(
+        '#user-content-mesh-dashboard',
+      ) as HTMLAnchorElement;
+      const specAnchor = env.results.querySelector(
+        '#user-content-mesh-spec',
+      ) as HTMLAnchorElement;
+      const previewDialog = env.document.getElementById(
+        'image-preview',
+      ) as HTMLElement;
+
+      expect(zoomAnchor.getAttribute('data-image-link')).toBe('true');
+      expect(dashAnchor.getAttribute('data-image-link')).toBe('true');
+      expect(specAnchor.getAttribute('data-image-link')).toBeNull();
+      expect(previewDialog.hidden).toBe(true);
+
+      // 2. Modified clicks on data-image-link and primary clicks on standard external links are preserved
+      const metaClick = Object.assign(
+        new env.LinkedomEvent('click', { bubbles: true, cancelable: true }),
+        {
+          button: 0,
+          metaKey: true,
+          ctrlKey: false,
+          shiftKey: false,
+          altKey: false,
+        },
+      );
+      zoomAnchor.dispatchEvent(metaClick);
+      expect(metaClick.defaultPrevented).toBe(false);
+      expect(previewDialog.hidden).toBe(true);
+
+      const standardClick = Object.assign(
+        new env.LinkedomEvent('click', { bubbles: true, cancelable: true }),
+        {
+          button: 0,
+          metaKey: false,
+          ctrlKey: false,
+          shiftKey: false,
+          altKey: false,
+        },
+      );
+      specAnchor.dispatchEvent(standardClick);
+      expect(standardClick.defaultPrevented).toBe(false);
+      expect(previewDialog.hidden).toBe(true);
+
+      // 3. Primary click on a[data-image-link="true"] opens #image-preview in place, falls back to inline src on error, and guards against retry loops
+      zoomAnchor.focus();
+      const openClick = Object.assign(
+        new env.LinkedomEvent('click', { bubbles: true, cancelable: true }),
+        {
+          button: 0,
+          metaKey: false,
+          ctrlKey: false,
+          shiftKey: false,
+          altKey: false,
+        },
+      );
+      zoomAnchor.dispatchEvent(openClick);
+
+      expect(openClick.defaultPrevented).toBe(true);
+      expect(previewDialog.hidden).toBe(false);
+      expect(
+        previewDialog.querySelector('.image-preview-caption')?.textContent,
+      ).toBe('Mesh topology caption');
+
+      const previewImg = previewDialog.querySelector(
+        '.image-preview-stage img',
+      ) as HTMLElement;
+      expect(previewImg.getAttribute('src')).toBe(
+        'https://cdn.example.com/mesh-full.png',
+      );
+
+      previewImg.dispatchEvent(new env.LinkedomEvent('error'));
+      expect(previewImg.getAttribute('src')).toBe(
+        'https://cdn.example.com/mesh-cached.png',
+      );
+
+      // Second error when offline fallback also fails must not loop
+      previewImg.dispatchEvent(new env.LinkedomEvent('error'));
+      expect(previewImg.getAttribute('src')).toBe(
+        'https://cdn.example.com/mesh-cached.png',
+      );
+
+      // 4. Escape dismisses #image-preview without removing reader content and restores focus to zoomAnchor
+      const escapeEv = Object.assign(
+        new env.LinkedomEvent('keydown', { bubbles: true, cancelable: true }),
+        { key: 'Escape' },
+      );
+      env.document.dispatchEvent(escapeEv);
+
+      expect(escapeEv.defaultPrevented).toBe(true);
+      expect(previewDialog.hidden).toBe(true);
+      expect(env.results.querySelector('.article-body')).not.toBeNull();
+      expect(env.document.activeElement).toBe(zoomAnchor);
+
+      // 5. Image anchor linking to a non-image page previews inline image and renders Open link external anchor
+      dashAnchor.focus();
+      dashAnchor.dispatchEvent(
+        Object.assign(
+          new env.LinkedomEvent('click', { bubbles: true, cancelable: true }),
+          {
+            button: 0,
+            metaKey: false,
+            ctrlKey: false,
+            shiftKey: false,
+            altKey: false,
+          },
+        ),
+      );
+      expect(previewDialog.hidden).toBe(false);
+      expect(
+        previewDialog
+          .querySelector('.image-preview-stage img')
+          ?.getAttribute('src'),
+      ).toBe('https://cdn.example.com/mesh-dash.png');
+      const extAction = previewDialog.querySelector(
+        '.image-preview-link',
+      ) as HTMLAnchorElement;
+      expect(extAction.getAttribute('href')).toBe(
+        'https://example.com/live-mesh',
+      );
+      expect(extAction.getAttribute('target')).toBe('_blank');
+
+      const closeBtn = previewDialog.querySelector(
+        '.image-preview-close',
+      ) as HTMLButtonElement;
+      closeBtn.click();
+      expect(previewDialog.hidden).toBe(true);
+      expect(env.document.activeElement).toBe(dashAnchor);
+
+      // 6. Deduplicates article.image_url when first content image shares canonical key across CDN sizing params / <picture>
+      const dedupedEnv = await bootOfflinePage({
+        pathname: '/articles/offline-deduped-hero',
+        articles: [
+          {
+            id: 'offline-deduped-hero',
+            title: 'Deduplicated Offline Hero',
+            url: 'https://example.com/posts/deduped',
+            image_url:
+              'https://cdn.example.com/lead-diagram.jpg?w=640&fit=crop',
+            content:
+              '<picture><source srcset="https://cdn.example.com/lead-diagram.webp 1600w" type="image/webp"><img src="https://cdn.example.com/lead-diagram.jpg?w=1280" alt="Lead diagram"></picture>',
+            read: true,
+          },
+        ],
+      });
+      expect(dedupedEnv.results.querySelector('.article-hero')).toBeNull();
+      expect(
+        dedupedEnv.results.querySelector('img[alt="Lead diagram"]'),
+      ).not.toBeNull();
+    });
+
     it('prefers cached AI digest records over newer non-AI fallback digests', async () => {
       const env = await bootOfflinePage({
         pathname: '/digest',
@@ -3077,7 +3265,7 @@ describe('offline PWA contract', () => {
       );
     });
 
-    it('preserves minimal offline precache footprint with zero runtime ES imports in static/offline.js', () => {
+    it('preserves selective offline precache footprint with zero runtime ES imports in static/offline.js', () => {
       const swSource = readFileSync(resolve(root, 'src/sw.ts'), 'utf8');
       const viteConfig = readFileSync(resolve(root, 'vite.config.ts'), 'utf8');
       const offlineScript = readFileSync(
@@ -3087,7 +3275,7 @@ describe('offline PWA contract', () => {
 
       expect(swSource).toContain("matchPrecache('/offline')");
       expect(viteConfig).toMatch(
-        /const OFFLINE_SHELL_ROUTES = \['\/', '\/inbox', '\/saved'\] as const;/,
+        /export const OFFLINE_SHELL_ROUTES = \[\s*'\/',\s*'\/inbox',\s*'\/saved',\s*'\/search',\s*'\/history',\s*'\/digest',\s*'\/recovery',\s*'\/feeds',\s*'\/feeds\/\[id\]',\s*\] as const;/,
       );
       expect(viteConfig).toMatch(
         /const OFFLINE_STATIC_URLS = \[\s*'offline',\s*'offline\.js',\s*'brand-mark\.svg',\s*'favicon-32x32\.png',\s*'favicon-16x16\.png',\s*'favicon\.ico',\s*\] as const;/,
@@ -4320,9 +4508,9 @@ describe('offline PWA contract', () => {
       expect(unflatten(searchJson.nodes[0]!.data)).toMatchObject({
         userId: 'user-42',
       });
-      expect(searchJson.nodes[1]).toMatchObject({
-        type: 'data',
-        data: [{ savedSearches: 1 }, []],
+      expect(unflatten(searchJson.nodes[1]!.data)).toEqual({
+        savedSearches: [],
+        offlineFallback: true,
       });
 
       const feedsRes = buildFallback(
@@ -4338,6 +4526,7 @@ describe('offline PWA contract', () => {
       expect(unflatten(feedsJson.nodes[1]!.data)).toEqual({
         feeds: [],
         userId: 'user-42',
+        offlineFallback: true,
       });
 
       const detailRes = buildFallback(
@@ -4366,6 +4555,7 @@ describe('offline PWA contract', () => {
         snapshotAt: 0,
         feedId: 'feed alpha',
         proxyAvailable: false,
+        offlineFallback: true,
       });
 
       const digestRes = buildFallback(
@@ -4570,6 +4760,28 @@ describe('offline PWA contract', () => {
         'Read Latest Story',
         'Newer Chronological Story',
       ]);
+    });
+
+    it('blocks service worker registration on /login, /onboarding, and unconfigured sessions', () => {
+      expect(isServiceWorkerRegistrationAllowed('sess-1', '/', true)).toBe(
+        true,
+      );
+      expect(isServiceWorkerRegistrationAllowed('sess-1', '/saved')).toBe(true);
+      expect(isServiceWorkerRegistrationAllowed('sess-1', '/', false)).toBe(
+        false,
+      );
+      expect(
+        isServiceWorkerRegistrationAllowed('sess-1', '/onboarding', true),
+      ).toBe(false);
+      expect(
+        isServiceWorkerRegistrationAllowed('sess-1', '/onboarding/step-2'),
+      ).toBe(false);
+      expect(isServiceWorkerRegistrationAllowed('sess-1', '/login', true)).toBe(
+        false,
+      );
+      expect(isServiceWorkerRegistrationAllowed('offline', '/', true)).toBe(
+        false,
+      );
     });
   });
 });

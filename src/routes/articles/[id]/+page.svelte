@@ -1,6 +1,6 @@
 <script lang="ts">
   import { fade, fly } from 'svelte/transition';
-  import { getContext, onMount, tick, untrack } from 'svelte';
+  import { flushSync, getContext, onMount, tick, untrack } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
   import {
     beforeNavigate,
@@ -117,10 +117,12 @@
     computeSpeechComfortBottomLimit,
     createReadingProgressCache,
     createScrollFrameCoalescer,
+    escapeCssIdent,
     filterReaderOutlineHeadings,
     findReaderFragmentTarget,
     getReaderScrollBehavior,
     hasReachedSavedReadThreshold,
+    hasDetourMovedManually,
     openClosedDetailsAncestors,
     READING_CHECKPOINT_DEBOUNCE_MS,
     resolveHeadingElements,
@@ -354,6 +356,8 @@
   let lightboxOpen = $state(false);
   let lightboxIndex = $state(0);
   let mediaPictureSources = $state<Record<number, string>>({});
+  let inlineImageFallbacks = $state<Record<number, string>>({});
+  let failedLightboxPrimary = $state<Record<number, string>>({});
   let articleTitleEl = $state<HTMLHeadingElement | null>(null);
   let articleContentEl = $state<HTMLDivElement | null>(null);
   let readerAuthorEl = $state<HTMLSpanElement | null>(null);
@@ -413,6 +417,8 @@
   let outlineScrollMaxTimer: ReturnType<typeof setTimeout> | null = null;
   let programmaticScroll = false;
   let programmaticScrollMode: ScrollBehavior = 'auto';
+  let programmaticScrollOrigin: number | null = null;
+  let programmaticScrollLastTop: number | null = null;
   let programmaticScrollTarget: number | null = null;
   let programmaticScrollTimer: ReturnType<typeof setTimeout> | null = null;
   let anchorReturn = $state<ReaderReturnSpot | null>(null);
@@ -431,6 +437,8 @@
 
   function clearProgrammaticScroll(): void {
     programmaticScroll = false;
+    programmaticScrollOrigin = null;
+    programmaticScrollLastTop = null;
     programmaticScrollTarget = null;
     if (programmaticScrollTimer !== null) {
       clearTimeout(programmaticScrollTimer);
@@ -446,6 +454,8 @@
     clearProgrammaticScroll();
     programmaticScroll = true;
     programmaticScrollMode = behavior;
+    programmaticScrollOrigin = scrollEl ? scrollEl.scrollTop : null;
+    programmaticScrollLastTop = programmaticScrollOrigin;
     programmaticScrollTarget =
       targetTop !== null ? Math.round(targetTop) : null;
     const timeoutMs = behavior === 'auto' ? 80 : 900;
@@ -456,9 +466,33 @@
     }
     programmaticScrollTimer = setTimeout(() => {
       programmaticScroll = false;
+      programmaticScrollOrigin = null;
+      programmaticScrollLastTop = null;
       programmaticScrollTarget = null;
       programmaticScrollTimer = null;
     }, timeoutMs);
+  }
+
+  function isOnProgrammaticTrajectory(currentTop: number): boolean {
+    if (programmaticScrollTarget === null) return true;
+    if (Math.abs(currentTop - programmaticScrollTarget) <= 2) return true;
+    if (programmaticScrollMode === 'auto') return false;
+    if (
+      programmaticScrollOrigin === null ||
+      programmaticScrollLastTop === null
+    ) {
+      return true;
+    }
+    if (programmaticScrollTarget >= programmaticScrollOrigin) {
+      return (
+        currentTop >= programmaticScrollLastTop - 2 &&
+        currentTop <= programmaticScrollTarget + 2
+      );
+    }
+    return (
+      currentTop <= programmaticScrollLastTop + 2 &&
+      currentTop >= programmaticScrollTarget - 2
+    );
   }
 
   const EMBEDDED_FRAME_LOAD_TIMEOUT_MS = 4000;
@@ -761,9 +795,14 @@
     scrollTop: number,
     maxScroll: number,
   ): void {
+    const movedManually =
+      !programmaticScroll && hasDetourMovedManually(anchorReturn, scrollTop);
+    if (anchorReturn && movedManually && !anchorReturn.resumedProgress) {
+      anchorReturn.resumedProgress = true;
+    }
     readingProgressCache.record(targetArticleId, scrollTop, maxScroll, {
       restoringScroll,
-      paused: programmaticScroll || anchorReturn !== null,
+      paused: programmaticScroll || !movedManually,
     });
   }
 
@@ -938,12 +977,14 @@
       const atTarget =
         programmaticScrollTarget !== null &&
         Math.abs(main.scrollTop - programmaticScrollTarget) <= 2;
-      if (programmaticScrollMode === 'auto' && !atTarget) {
+      if (!isOnProgrammaticTrajectory(main.scrollTop)) {
         clearProgrammaticScroll();
         saveArticleScrollProgress(currentArticleId, main.scrollTop, max);
         userScrolled = true;
       } else if (atTarget) {
         clearProgrammaticScroll();
+      } else {
+        programmaticScrollLastTop = main.scrollTop;
       }
     } else {
       saveArticleScrollProgress(currentArticleId, main.scrollTop, max);
@@ -1700,7 +1741,9 @@
       lightboxOpen = false;
       lightboxIndex = 0;
       mediaPictureSources = {};
-      resetLightboxSwipeState();
+      inlineImageFallbacks = {};
+      failedLightboxPrimary = {};
+      resetLightboxSwipeState(true);
       lightboxSuppressClickUntil = 0;
       speechCompletedNaturally = false;
       speechCompletedScrollTop = null;
@@ -1771,17 +1814,56 @@
       content: activeBodyContent,
     }),
   );
-  const articleImages = $derived(
+  const extractedArticleImages = $derived(
     extractArticleImages({
       articleUrl: primaryExternalHref,
       heroUrl: showHero ? heroImageUrl : null,
       content: activeBodyContent,
     }),
   );
+  const articleImages = $derived(
+    extractedArticleImages.map((item, index) => {
+      const domFallback = inlineImageFallbacks[index];
+      const primarySrc = mediaPictureSources[index] || item.src;
+      if (domFallback && domFallback !== primarySrc) {
+        return item.fallbackSrc === domFallback
+          ? item
+          : { ...item, fallbackSrc: domFallback };
+      }
+      return item;
+    }),
+  );
+
+  function getLightboxPrimarySrc(image: ArticleImage, index: number): string {
+    return mediaPictureSources[index] || image.src;
+  }
+
+  function resolveLightboxImageSrc(image: ArticleImage, index: number): string {
+    const primary = getLightboxPrimarySrc(image, index);
+    const fallback =
+      image.fallbackSrc && image.fallbackSrc !== primary
+        ? image.fallbackSrc
+        : undefined;
+    if (fallback && failedLightboxPrimary[index] === primary) {
+      return fallback;
+    }
+    return primary;
+  }
+
+  function handleLightboxImageError(index: number): void {
+    const image = articleImages[index];
+    if (!image) return;
+    const primary = getLightboxPrimarySrc(image, index);
+    const fallback = image.fallbackSrc;
+    if (!fallback || fallback === primary) return;
+    if (failedLightboxPrimary[index] === primary) return;
+    failedLightboxPrimary = { ...failedLightboxPrimary, [index]: primary };
+  }
+
   const activeLightboxImage = $derived(articleImages[lightboxIndex] ?? null);
   const activeLightboxSrc = $derived(
     activeLightboxImage
-      ? mediaPictureSources[lightboxIndex] || activeLightboxImage.src
+      ? resolveLightboxImageSrc(activeLightboxImage, lightboxIndex)
       : '',
   );
   const activeLightboxCaption = $derived(
@@ -2372,6 +2454,9 @@
     }
 
     const handleUserScrollInput = () => {
+      if (programmaticScroll) {
+        clearProgrammaticScroll();
+      }
       if (lockedOutlineHeadingId) {
         clearOutlineHeadingLock();
       }
@@ -3429,6 +3514,35 @@
     );
   }
 
+  function syncInlineImageFallback(
+    index: number,
+    image: HTMLImageElement | null,
+    fromLoadEvent = false,
+  ): void {
+    if (index < 0 || !image) return;
+    if (
+      !fromLoadEvent &&
+      image.complete === true &&
+      typeof image.naturalWidth === 'number' &&
+      image.naturalWidth === 0
+    ) {
+      return;
+    }
+    const rawCurrent =
+      image.currentSrc ||
+      (fromLoadEvent ? (image.getAttribute('src') ?? '') : '');
+    if (!rawCurrent) return;
+    const normalized = normalizeArticleImageUrl(
+      rawCurrent,
+      primaryExternalHref,
+    );
+    if (!normalized) return;
+    const prev = untrack(() => inlineImageFallbacks);
+    if (prev[index] !== normalized) {
+      inlineImageFallbacks = { ...prev, [index]: normalized };
+    }
+  }
+
   function syncMediaPictureSource(
     index: number,
     image: HTMLImageElement | null,
@@ -3443,7 +3557,7 @@
         anchor.getAttribute('href') ?? '',
         primaryExternalHref,
       );
-      const slide = untrack(() => articleImages[index]);
+      const slide = untrack(() => extractedArticleImages[index]);
       if (href && slide && slide.src === href && !slide.linkHref) {
         const pictureUrls = [
           image.currentSrc,
@@ -3477,14 +3591,18 @@
 
   $effect(() => {
     const content = articleContentEl;
-    const images = articleImages;
+    const images = extractedArticleImages;
     // Rebuild controls when Svelte replaces the rendered article HTML.
     if (!content || !renderedArticleContent) {
       mediaPictureSources = {};
+      inlineImageFallbacks = {};
+      failedLightboxPrimary = {};
       return;
     }
 
     mediaPictureSources = {};
+    inlineImageFallbacks = {};
+    failedLightboxPrimary = {};
     const cleanups: (() => void)[] = [];
     const buttons: HTMLButtonElement[] = [];
 
@@ -3495,6 +3613,13 @@
         image,
         anchor?.getAttribute('href'),
       );
+      if (index >= 0) {
+        syncInlineImageFallback(index, image, false);
+        const onLoadFallback = () =>
+          syncInlineImageFallback(index, image, true);
+        image.addEventListener('load', onLoadFallback);
+        cleanups.push(() => image.removeEventListener('load', onLoadFallback));
+      }
       const picture = image.closest('picture');
       if (index >= 0 && picture?.querySelector('source[media]')) {
         const sync = () => syncMediaPictureSource(index, image, anchor);
@@ -3517,6 +3642,7 @@
           : `Enlarge article image ${index + 1}`,
       );
       button.onclick = () => {
+        syncInlineImageFallback(index, image, false);
         syncMediaPictureSource(index, image, null);
         openLightbox(index, button);
       };
@@ -3526,7 +3652,7 @@
     }
 
     const onResize = () => {
-      for (const image of content.querySelectorAll('picture img')) {
+      for (const image of content.querySelectorAll('img')) {
         if (!(image instanceof HTMLImageElement)) continue;
         const anchor = image.closest<HTMLAnchorElement>('a[href]');
         const index = findArticleImageIndex(
@@ -3534,7 +3660,10 @@
           image,
           anchor?.getAttribute('href'),
         );
-        syncMediaPictureSource(index, image, anchor);
+        syncInlineImageFallback(index, image, false);
+        if (image.closest('picture')) {
+          syncMediaPictureSource(index, image, anchor);
+        }
       }
     };
     window.addEventListener('resize', onResize, { passive: true });
@@ -3603,11 +3732,26 @@
     targetEl: HTMLElement,
     options: ScrollIntoContainerOptions = {},
   ): boolean {
-    return scrollElementIntoContainer(
-      getMainScrollContainer(),
-      targetEl,
-      options,
-    );
+    const main = getMainScrollContainer();
+    const didScroll = scrollElementIntoContainer(main, targetEl, options);
+    if (
+      didScroll &&
+      main &&
+      programmaticScroll &&
+      programmaticScrollTarget !== null &&
+      Math.abs(main.scrollTop - programmaticScrollTarget) <= 2
+    ) {
+      programmaticScrollLastTop = main.scrollTop;
+    }
+    return didScroll;
+  }
+
+  function resolveLandingScrollTop(nextTop: number, maxScroll: number): number {
+    const clamped =
+      maxScroll > 0
+        ? Math.min(maxScroll, Math.max(0, nextTop))
+        : Math.max(0, nextTop);
+    return Math.round(clamped);
   }
 
   function getElementMeasuredHeight(el: HTMLElement | null): number {
@@ -3626,23 +3770,51 @@
     main: HTMLElement | null,
     targetId: string,
     triggerEl: HTMLElement | null = null,
+    spotOptions?: {
+      landingScrollTop?: number | null;
+      openedOutline?: boolean;
+    },
   ): ReaderReturnSpot {
     return {
       scrollTop: Math.max(0, Math.round(main?.scrollTop ?? 0)),
       proseOffsetTop: getProseOffsetInMain(main),
       targetId,
       triggerEl,
+      landingScrollTop: spotOptions?.landingScrollTop ?? null,
+      openedOutline: spotOptions?.openedOutline ?? false,
+      resumedProgress: false,
     };
+  }
+
+  function focusReaderOutlineLink(preferredHeadingId?: string): void {
+    const listEl =
+      readerOutlineList ??
+      (typeof document !== 'undefined'
+        ? document.getElementById('reader-outline-list')
+        : null);
+    if (!listEl) return;
+    const preferredLink = preferredHeadingId
+      ? listEl.querySelector<HTMLElement>(
+          `a[href="#${escapeCssIdent(preferredHeadingId)}"]`,
+        )
+      : null;
+    const targetLink =
+      preferredLink ??
+      listEl.querySelector<HTMLElement>('a[aria-current="location"]') ??
+      listEl.querySelector<HTMLElement>('a[href]');
+    targetLink?.focus({ preventScroll: true });
   }
 
   async function toggleOutline(
     triggerEl: HTMLElement | null = null,
+    options?: { fromShortcut?: boolean },
   ): Promise<void> {
     if (!hasOutline) return;
     const main = getMainScrollContainer();
     const navEl = outlineNavEl;
 
     if (!outlineOpen) {
+      const originHeadingId = activeHeadingId;
       const mainRect = main?.getBoundingClientRect();
       const navRect = navEl?.getBoundingClientRect();
       const isOffScreenAbove = Boolean(
@@ -3655,22 +3827,56 @@
             main,
             'reader-outline-list',
             triggerEl,
+            { openedOutline: true },
           );
+        } else {
+          anchorReturn = {
+            ...anchorReturn,
+            targetId: 'reader-outline-list',
+            openedOutline: true,
+            landingScrollTop: null,
+            resumedProgress: false,
+          };
         }
         outlineOpen = true;
         await tick();
         if (outlineNavEl) {
           scrollReaderElementIntoMain(outlineNavEl, {
+            clampToMax: 'when-positive',
             getTopOffset: () => 24,
-            beforeContainerScroll: (scrollMain, nextTop, _max, behavior) => {
+            beforeContainerScroll: (scrollMain, nextTop, max, behavior) => {
+              if (anchorReturn) {
+                anchorReturn = {
+                  ...anchorReturn,
+                  landingScrollTop: resolveLandingScrollTop(nextTop, max),
+                  resumedProgress: false,
+                };
+              }
               beginProgrammaticScroll(behavior, nextTop, scrollMain);
             },
           });
+        }
+        if (options?.fromShortcut) {
+          focusReaderOutlineLink(originHeadingId);
         }
         return;
       }
 
       outlineOpen = true;
+      if (options?.fromShortcut) {
+        await tick();
+        focusReaderOutlineLink(originHeadingId);
+      }
+      return;
+    }
+
+    if (
+      options?.fromShortcut &&
+      anchorReturn?.openedOutline &&
+      anchorReturn.targetId === 'reader-outline-list' &&
+      !hasDetourMovedManually(anchorReturn, main?.scrollTop ?? 0)
+    ) {
+      returnToReadingPosition();
       return;
     }
 
@@ -3805,6 +4011,7 @@
             (anchorReturn !== null || wasInProse));
 
         if (shouldRecordReturn) {
+          const landingTop = resolveLandingScrollTop(nextTop, max);
           if (anchorReturn !== null) {
             const expectedReturnTop = computeReturnTargetScrollTop({
               spotScrollTop: anchorReturn.scrollTop,
@@ -3816,13 +4023,19 @@
             anchorReturn =
               Math.abs(nextTop - expectedReturnTop) <= 80
                 ? null
-                : { ...anchorReturn, targetId: resolvedTargetId };
+                : {
+                    ...anchorReturn,
+                    targetId: resolvedTargetId,
+                    landingScrollTop: landingTop,
+                    resumedProgress: false,
+                  };
           } else if (Math.abs(nextTop - originScrollTop) >= 4) {
             beginProgrammaticScroll(resolvedBehavior, nextTop, scrollMain);
             anchorReturn = captureReaderReturnSpot(
               scrollMain,
               resolvedTargetId,
               options.triggerEl ?? null,
+              { landingScrollTop: landingTop },
             );
           } else {
             beginProgrammaticScroll(resolvedBehavior, nextTop, scrollMain);
@@ -3838,6 +4051,9 @@
             proseOffsetTop: null,
             targetId: resolvedTargetId,
             triggerEl: options.triggerEl ?? null,
+            landingScrollTop: null,
+            openedOutline: false,
+            resumedProgress: false,
           };
         }
         beginProgrammaticScroll(resolvedBehavior, null, null);
@@ -3851,13 +4067,24 @@
   function returnToReadingPosition(): void {
     if (!anchorReturn) return;
     const spot = anchorReturn;
-    const focusWasInsidePill =
-      typeof document !== 'undefined' &&
-      Boolean(
-        document.activeElement &&
-        returnPillEl?.contains(document.activeElement),
-      );
+    const activeEl =
+      typeof document !== 'undefined' ? document.activeElement : null;
+    const focusWasInsidePill = Boolean(
+      activeEl && returnPillEl?.contains(activeEl),
+    );
+    const focusWasInsideCollapsedOutline = Boolean(
+      spot.openedOutline &&
+      outlineOpen &&
+      activeEl &&
+      (readerOutlineList?.contains(activeEl) ||
+        outlineNavEl?.contains(activeEl)),
+    );
     anchorReturn = null;
+    if (spot.openedOutline && outlineOpen) {
+      flushSync(() => {
+        outlineOpen = false;
+      });
+    }
     const main = getMainScrollContainer();
     if (main) {
       const max = Math.max(0, main.scrollHeight - main.clientHeight);
@@ -3870,11 +4097,17 @@
       beginProgrammaticScroll('auto', nextTop, main);
       scrollElementTo(main, nextTop, 'auto');
       readingProgress = max > 0 ? Math.round((main.scrollTop / max) * 100) : 0;
+      readingProgressCache.record(
+        activeArticleId || article.id,
+        main.scrollTop,
+        max,
+        { restoringScroll },
+      );
       syncActiveHeading(main);
     }
     if (spot.triggerEl?.isConnected) {
       spot.triggerEl.focus({ preventScroll: true });
-    } else if (focusWasInsidePill) {
+    } else if (focusWasInsidePill || focusWasInsideCollapsedOutline) {
       shortcutShell?.focusMainContent();
     }
   }
@@ -3903,9 +4136,11 @@
   }
 
   async function jumpToReaderOutline(): Promise<void> {
+    const originHeadingId = activeHeadingId;
     closeReaderMore({ focusSummary: false });
     const main = getMainScrollContainer();
-    if (main && !anchorReturn) {
+    const wasOutlineClosed = !outlineOpen;
+    if (main) {
       const mainRect = main.getBoundingClientRect();
       const navRect = outlineNavEl?.getBoundingClientRect();
       const proseOffset = getProseOffsetInMain(main);
@@ -3914,11 +4149,22 @@
         (proseOffset !== null && main.scrollTop >= proseOffset - 24),
       );
       if (isPastOutline) {
-        anchorReturn = captureReaderReturnSpot(
-          main,
-          'reader-outline-list',
-          null,
-        );
+        if (!anchorReturn) {
+          anchorReturn = captureReaderReturnSpot(
+            main,
+            'reader-outline-list',
+            null,
+            { openedOutline: wasOutlineClosed },
+          );
+        } else {
+          anchorReturn = {
+            ...anchorReturn,
+            targetId: 'reader-outline-list',
+            openedOutline: anchorReturn.openedOutline || wasOutlineClosed,
+            landingScrollTop: null,
+            resumedProgress: false,
+          };
+        }
       }
     }
     if (!outlineOpen) {
@@ -3931,16 +4177,23 @@
     scrollReaderElementIntoMain(targetEl, {
       fallbackBlock: 'start',
       fallbackTarget: outlineListEl,
+      clampToMax: 'when-positive',
       getTopOffset: () => 16,
-      beforeContainerScroll: (scrollMain, nextTop, _max, behavior) => {
+      beforeContainerScroll: (scrollMain, nextTop, max, behavior) => {
+        if (anchorReturn) {
+          anchorReturn = {
+            ...anchorReturn,
+            landingScrollTop: resolveLandingScrollTop(nextTop, max),
+            resumedProgress: false,
+          };
+        }
         beginProgrammaticScroll(behavior, nextTop, scrollMain);
       },
       beforeFallbackScroll: (behavior) => {
         beginProgrammaticScroll(behavior, null, null);
       },
     });
-    const firstLink = outlineListEl.querySelector<HTMLElement>('a[href]');
-    firstLink?.focus({ preventScroll: true });
+    focusReaderOutlineLink(originHeadingId);
   }
 
   function handleOutlineLinkClick(event: MouseEvent, headingId: string): void {
@@ -4060,6 +4313,7 @@
           );
           if (index >= 0) {
             event.preventDefault();
+            syncInlineImageFallback(index, image, false);
             syncMediaPictureSource(index, image, anchor);
             openLightbox(index, anchor);
             return;
@@ -4122,19 +4376,23 @@
   let lightboxSwipeStartY: number | null = null;
   let lightboxSwipePointerId: number | null = null;
   let lightboxSwipeMoved = false;
-  let lightboxTouchActive = false;
+  let lightboxActivePointerIds: number[] = [];
+  let lightboxMultiPointerLocked = false;
   let lightboxSuppressClickUntil = 0;
   const LIGHTBOX_SWIPE_THRESHOLD = 48;
   const LIGHTBOX_SWIPE_MAX_VERTICAL_DRIFT = 96;
   const LIGHTBOX_KEEP_OPEN_SELECTOR =
     'img, button, a, [role="status"], [data-lightbox-keep-open]';
 
-  function resetLightboxSwipeState() {
+  function resetLightboxSwipeState(clearPointers = false) {
     lightboxSwipeStartX = null;
     lightboxSwipeStartY = null;
     lightboxSwipePointerId = null;
     lightboxSwipeMoved = false;
-    lightboxTouchActive = false;
+    if (clearPointers) {
+      lightboxActivePointerIds = [];
+      lightboxMultiPointerLocked = false;
+    }
   }
 
   function finishLightboxSwipeGesture(endX: number, endY: number) {
@@ -4152,6 +4410,13 @@
     }
 
     if (
+      typeof window !== 'undefined' &&
+      (window.visualViewport?.scale ?? 1) > 1.02
+    ) {
+      return;
+    }
+
+    if (
       articleImages.length > 1 &&
       Math.abs(dx) >= LIGHTBOX_SWIPE_THRESHOLD &&
       Math.abs(dy) <= LIGHTBOX_SWIPE_MAX_VERTICAL_DRIFT &&
@@ -4161,9 +4426,35 @@
     }
   }
 
+  function removeLightboxActivePointer(pointerId: number) {
+    lightboxActivePointerIds = lightboxActivePointerIds.filter(
+      (id) => id !== pointerId,
+    );
+    if (lightboxActivePointerIds.length === 0) {
+      lightboxMultiPointerLocked = false;
+    }
+  }
+
   function handleLightboxPointerDown(event: PointerEvent) {
+    if (event.pointerType !== 'mouse') {
+      if (!lightboxActivePointerIds.includes(event.pointerId)) {
+        lightboxActivePointerIds.push(event.pointerId);
+      }
+    }
+    if (!event.isPrimary || lightboxActivePointerIds.length > 1) {
+      if (
+        lightboxSwipeMoved ||
+        lightboxSwipePointerId !== null ||
+        lightboxActivePointerIds.length > 1
+      ) {
+        lightboxSuppressClickUntil = Date.now() + 400;
+      }
+      lightboxMultiPointerLocked = true;
+      resetLightboxSwipeState();
+      return;
+    }
     if (
-      !event.isPrimary ||
+      lightboxMultiPointerLocked ||
       (event.pointerType === 'mouse' && event.button !== 0) ||
       (event.target instanceof Element && Boolean(event.target.closest('a')))
     ) {
@@ -4173,10 +4464,17 @@
     lightboxSwipeStartY = event.clientY;
     lightboxSwipePointerId = event.pointerId;
     lightboxSwipeMoved = false;
-    lightboxTouchActive = false;
   }
 
   function handleLightboxPointerMove(event: PointerEvent) {
+    if (!event.isPrimary || lightboxMultiPointerLocked) {
+      if (!event.isPrimary && lightboxSwipePointerId !== null) {
+        lightboxMultiPointerLocked = true;
+        lightboxSuppressClickUntil = Date.now() + 400;
+        resetLightboxSwipeState();
+      }
+      return;
+    }
     if (
       event.pointerId !== lightboxSwipePointerId ||
       lightboxSwipeStartX === null ||
@@ -4192,64 +4490,19 @@
   }
 
   function handleLightboxPointerUp(event: PointerEvent) {
-    if (event.pointerId !== lightboxSwipePointerId) return;
+    const trackedPointerId = lightboxSwipePointerId;
+    const locked = lightboxMultiPointerLocked;
+    removeLightboxActivePointer(event.pointerId);
+    if (locked || event.pointerId !== trackedPointerId) return;
     finishLightboxSwipeGesture(event.clientX, event.clientY);
   }
 
-  function handleLightboxPointerCancel() {
+  function handleLightboxPointerCancel(event: PointerEvent) {
     if (lightboxSwipeMoved) {
       lightboxSuppressClickUntil = Date.now() + 400;
     }
+    removeLightboxActivePointer(event.pointerId);
     resetLightboxSwipeState();
-  }
-
-  function handleLightboxTouchStart(event: TouchEvent) {
-    if (lightboxSwipePointerId !== null || event.touches.length !== 1) return;
-    if (event.target instanceof Element && Boolean(event.target.closest('a'))) {
-      return;
-    }
-    const touch = event.touches[0];
-    if (!touch) return;
-    lightboxSwipeStartX = touch.clientX;
-    lightboxSwipeStartY = touch.clientY;
-    lightboxSwipeMoved = false;
-    lightboxTouchActive = true;
-  }
-
-  function handleLightboxTouchMove(event: TouchEvent) {
-    if (
-      !lightboxTouchActive ||
-      lightboxSwipeStartX === null ||
-      lightboxSwipeStartY === null
-    ) {
-      return;
-    }
-    if (event.touches.length !== 1) {
-      lightboxSwipeMoved = true;
-      resetLightboxSwipeState();
-      lightboxSuppressClickUntil = Date.now() + 400;
-      return;
-    }
-    const touch = event.touches[0];
-    if (!touch) return;
-    if (
-      Math.hypot(
-        touch.clientX - lightboxSwipeStartX,
-        touch.clientY - lightboxSwipeStartY,
-      ) > 10
-    ) {
-      lightboxSwipeMoved = true;
-    }
-  }
-
-  function handleLightboxTouchEnd(event: TouchEvent) {
-    if (!lightboxTouchActive) return;
-    const touch = event.changedTouches[0];
-    if (!touch) {
-      resetLightboxSwipeState();
-      return;
-    }
-    finishLightboxSwipeGesture(touch.clientX, touch.clientY);
   }
 
   $effect(() => {
@@ -4293,7 +4546,10 @@
 
   function openLightbox(index: number, trigger: HTMLElement) {
     if (!articleImages.length) return;
-    resetLightboxSwipeState();
+    resetLightboxSwipeState(true);
+    if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+      failedLightboxPrimary = {};
+    }
     lightboxSuppressClickUntil = 0;
     lightboxIndex = Math.max(0, Math.min(index, articleImages.length - 1));
     lightboxPreviouslyFocused = trigger;
@@ -4301,7 +4557,7 @@
   }
 
   function closeLightbox() {
-    resetLightboxSwipeState();
+    resetLightboxSwipeState(true);
     lightboxSuppressClickUntil = 0;
     lightboxOpen = false;
   }
@@ -4370,7 +4626,7 @@
         document.activeElement !== document.documentElement
           ? document.activeElement
           : null;
-      void toggleOutline(activeEl);
+      void toggleOutline(activeEl, { fromShortcut: true });
       return true;
     }
 
@@ -6302,15 +6558,11 @@
           class="relative flex min-h-0 flex-1 select-none items-center justify-center px-3 pb-3 md:px-6 md:pb-6"
           role="group"
           aria-label="Image stage"
-          style:touch-action="pinch-zoom"
+          style:touch-action="pan-x pan-y pinch-zoom"
           onpointerdown={handleLightboxPointerDown}
           onpointermove={handleLightboxPointerMove}
           onpointerup={handleLightboxPointerUp}
           onpointercancel={handleLightboxPointerCancel}
-          ontouchstart={handleLightboxTouchStart}
-          ontouchmove={handleLightboxTouchMove}
-          ontouchend={handleLightboxTouchEnd}
-          ontouchcancel={handleLightboxPointerCancel}
         >
           {#if articleImages.length > 1}
             <button
@@ -6346,6 +6598,7 @@
               class="max-h-full max-w-full select-none object-contain"
               draggable="false"
               decoding="async"
+              onerror={() => handleLightboxImageError(lightboxIndex)}
             />
           </div>
 
@@ -6435,12 +6688,13 @@
                     aria-pressed={index === lightboxIndex}
                   >
                     <img
-                      src={mediaPictureSources[index] || image.src}
+                      src={resolveLightboxImageSrc(image, index)}
                       alt=""
                       class="h-full w-full object-cover"
                       draggable="false"
                       loading="lazy"
                       decoding="async"
+                      onerror={() => handleLightboxImageError(index)}
                     />
                   </button>
                 {/each}

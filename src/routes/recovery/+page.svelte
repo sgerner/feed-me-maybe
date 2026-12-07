@@ -28,7 +28,7 @@
     effectiveHideReason,
     EMPTY_COUNTS,
     mapCachedToRecoveryArticle,
-    matchesActiveReason,
+    matchesActiveRecoveryFilter,
     matchesOfflineRecoveryQuery,
     parseRecoveryUrlFilters,
     projectOfflineRecovery,
@@ -40,6 +40,7 @@
     type RecoveryReasonCounts,
     type RecoveryReasonFilter,
   } from '#lib/client/recovery.ts';
+  import { resolveArticlePrimaryExternalUrl } from '#lib/utils/article-links.ts';
   import {
     createFocusGuard,
     findElementById,
@@ -49,6 +50,12 @@
     restorePaginationFocus,
     type FocusGuard,
   } from '#lib/utils/focus.ts';
+  import {
+    canTriggerSingleKeyShortcut,
+    SHORTCUT_SHELL_CONTEXT_KEY,
+    type ShortcutKeyEvent,
+    type ShortcutShellContext,
+  } from '#lib/utils/keyboard-shortcuts.ts';
   import {
     applyMutationsToCachedArticles,
     cacheArticles,
@@ -100,11 +107,16 @@
   let loadMoreError = $state('');
   let statusAnnouncement = $state('');
   let restoring = $state<Record<string, boolean>>({});
+  let restoringActionById = $state<Record<string, 'restore' | 'boost'>>({});
   let batchRestoring = $state(false);
+  let batchActionPendingCount = $state(0);
+  let batchActionType = $state<'restore' | 'boost' | null>(null);
+  let focusedArticleId = $state<string | null>(null);
   let heading = $state<HTMLHeadingElement>();
   let searchInputEl = $state<HTMLInputElement | null>(null);
   let selectAllInputEl = $state<HTMLInputElement | null>(null);
   let batchRestoreButtonEl = $state<HTMLButtonElement | null>(null);
+  let batchBoostButtonEl = $state<HTMLButtonElement | null>(null);
   let loadMoreButtonEl = $state<HTMLButtonElement | null>(null);
   let nextCursor = $state<string | null>(null);
   let boundedNextCursor = $state<string | null>(null);
@@ -134,9 +146,20 @@
       ) => Promise<void>)
     | undefined
   >('openCachedArticle');
+  const shortcutShell = getContext<ShortcutShellContext | undefined>(
+    SHORTCUT_SHELL_CONTEXT_KEY,
+  );
 
   const selectableArticles = $derived(articles.slice(0, MAX_BATCH_RESTORE));
   const selectedCount = $derived(selectedIds.size);
+  const selectedArticles = $derived(
+    articles
+      .filter((article) => selectedIds.has(article.id))
+      .slice(0, MAX_BATCH_RESTORE),
+  );
+  const pendingFilteredSelectedCount = $derived(
+    selectedArticles.filter((article) => !restoring[article.id]).length,
+  );
   const allSelectableSelected = $derived(
     selectableArticles.length > 0 &&
       selectableArticles.every((article) => selectedIds.has(article.id)),
@@ -145,10 +168,7 @@
     selectedCount > 0 && !allSelectableSelected,
   );
   const allSelectedRestoring = $derived(
-    selectedCount > 0 &&
-      articles
-        .filter((article) => selectedIds.has(article.id))
-        .every((article) => Boolean(restoring[article.id])),
+    selectedCount > 0 && pendingFilteredSelectedCount === 0,
   );
   const isBatchRestoreInactive = $derived(
     selectedCount === 0 || batchRestoring || allSelectedRestoring,
@@ -401,8 +421,14 @@
     );
   }
 
+  function activeFilterLabel(): string {
+    return selectedKind === 'hidden'
+      ? 'Hidden only'
+      : reasonFilterLabel(selectedReason);
+  }
+
   function buildLoadedAnnouncement(count: number, cached = false): string {
-    const label = reasonFilterLabel(selectedReason).toLowerCase();
+    const label = activeFilterLabel().toLowerCase();
     const parts: string[] = [];
     if (selectedFeedId) {
       const feedName =
@@ -494,6 +520,7 @@
         cached,
         {
           reason: selectedKind === 'hidden' ? 'all' : selectedReason,
+          kind: selectedKind,
           feedId: selectedFeedId,
           appliedQuery,
         },
@@ -502,10 +529,7 @@
       );
       feeds = projected.feeds;
       reasonCounts = projected.reasonCounts;
-      articles =
-        selectedKind === 'hidden'
-          ? projected.articles.filter((item) => item.hidden)
-          : projected.articles;
+      articles = projected.articles;
       nextCursor = null;
       offlineFallback = true;
       loadMoreError = '';
@@ -559,7 +583,7 @@
       errorMessage = '';
       if (!silent) {
         loading = true;
-        statusAnnouncement = `Loading ${reasonFilterLabel(selectedReason).toLowerCase()} recovery articles.`;
+        statusAnnouncement = `Loading ${activeFilterLabel().toLowerCase()} recovery articles.`;
       }
     }
 
@@ -740,6 +764,7 @@
     boundedNextCursor = null;
     loadMoreError = '';
     selectedIds.clear();
+    focusedArticleId = null;
     lastKnownScrollTop = 0;
     if (scrollContainerEl) {
       scrollContainerEl.scrollTop = 0;
@@ -925,7 +950,13 @@
       if (reason !== 'hide_on_open') {
         nextCounts.actionable = Math.max(0, nextCounts.actionable + direction);
       }
-      if (item.feedId) {
+      if (
+        item.feedId &&
+        matchesActiveRecoveryFilter(item, {
+          reason: selectedReason,
+          kind: selectedKind,
+        })
+      ) {
         feedDeltas[item.feedId] = (feedDeltas[item.feedId] || 0) + direction;
       }
     }
@@ -940,6 +971,37 @@
     }
   }
 
+  function resolveRecoveryExternalUrl(article: RecoveryArticle): string {
+    return resolveArticlePrimaryExternalUrl({
+      url: article.url,
+      external_url: article.externalUrl ?? article.cached?.external_url,
+      comments_url: article.commentsUrl ?? article.cached?.comments_url,
+    });
+  }
+
+  async function navigateToRecoveryReader(article: RecoveryArticle) {
+    flushRecoverySnapshot(true);
+    const writtenQueue = writeRecoveryReaderQueue();
+    if ((offlineFallback || navigator.onLine === false) && openCachedArticle) {
+      const cached =
+        article.cached ??
+        (await getCachedArticles(offlineScope())
+          .then((list) => list.find((item) => item.id === article.id))
+          .catch(() => undefined));
+      await openCachedArticle(
+        cached ??
+          toOfflineCacheArticle(article, [...feeds, ...layoutFeedMetadata()]),
+        { origin: recoverySource },
+      );
+      return;
+    }
+    await goto(
+      recoveryArticleHref(article.id, {
+        queued: canSkipServerNeighbors(writtenQueue, article.id),
+      }),
+    );
+  }
+
   async function openRecoveryArticle(
     event: MouseEvent,
     article: RecoveryArticle,
@@ -951,50 +1013,19 @@
       event.ctrlKey ||
       event.shiftKey ||
       event.altKey;
-    flushRecoverySnapshot(!isModifiedClick);
-    const writtenQueue = writeRecoveryReaderQueue();
     if (isModifiedClick) {
-      return;
-    }
-    if ((offlineFallback || navigator.onLine === false) && openCachedArticle) {
-      event.preventDefault();
-      const cached =
-        article.cached ??
-        (await getCachedArticles(offlineScope())
-          .then((list) => list.find((item) => item.id === article.id))
-          .catch(() => undefined));
-      await openCachedArticle(
-        cached ?? {
-          id: article.id,
-          title: article.title,
-          url: article.url,
-          feed_id: article.feedId,
-          feed_title: article.feedTitle,
-          read: article.read,
-          saved: article.saved,
-          hidden: article.hidden,
-          rejected: article.rejected,
-          thumbs_up: article.thumbsUp,
-          thumbs_down: article.thumbsDown,
-          hide_reason: effectiveHideReason(article),
-          state_changed_at: article.stateChangedAt,
-        },
-        { origin: recoverySource },
-      );
+      flushRecoverySnapshot(false);
+      writeRecoveryReaderQueue();
       return;
     }
     event.preventDefault();
-    await goto(
-      recoveryArticleHref(article.id, {
-        queued: canSkipServerNeighbors(writtenQueue, article.id),
-      }),
-    );
+    await navigateToRecoveryReader(article);
   }
 
   async function removeArticlesAndRefocus(
     removedArticles: RecoveryArticle[],
     focusGuard: FocusGuard,
-    options?: { skipAutoAppend?: boolean },
+    options: { skipAutoAppend?: boolean; preferTitleFocus?: boolean } = {},
   ) {
     if (removedArticles.length === 0) return;
     const removedSet = new SvelteSet(removedArticles.map((item) => item.id));
@@ -1012,6 +1043,7 @@
       boundedNextCursor = nextCursor;
     }
     writeRecoverySnapshot();
+    writeRecoveryReaderQueue();
 
     if (
       articles.length === 0 &&
@@ -1034,8 +1066,13 @@
       Math.min(firstIndex >= 0 ? firstIndex : 0, articles.length - 1),
     );
     const neighbor = articles[neighborIndex];
+    focusedArticleId = neighbor?.id ?? null;
     focusGuard.restore([
+      options.preferTitleFocus && neighbor
+        ? () => findElementById(`recovery-title-${neighbor.id}`)
+        : null,
       neighbor ? () => findElementById(`restore-${neighbor.id}`) : null,
+      neighbor ? () => findElementById(`recovery-title-${neighbor.id}`) : null,
       () => loadMoreButtonEl,
       () => heading,
       () => searchInputEl ?? findElementById('recovery-search'),
@@ -1051,6 +1088,7 @@
       feedId: string;
       query: string;
     },
+    actionKind: 'restore' | 'boost' = 'restore',
   ) {
     try {
       const scope = offlineScope();
@@ -1084,7 +1122,11 @@
             extractMutationWatermarkMetadata(errPayload),
           );
         }
-        throw new Error('Could not undo this restore.');
+        throw new Error(
+          actionKind === 'boost'
+            ? 'Could not undo this boost.'
+            : 'Could not undo this restore.',
+        );
       }
       const outcome = (await undoRes.json()) as {
         restoredArticleIds?: string[];
@@ -1116,8 +1158,12 @@
       if (revertedIds.size === 0) {
         addToast(
           outcome.conflicts?.length
-            ? 'Article state changed since this restore'
-            : 'Restore was already undone',
+            ? actionKind === 'boost'
+              ? 'Article state changed since this boost'
+              : 'Article state changed since this restore'
+            : actionKind === 'boost'
+              ? 'Boost was already undone'
+              : 'Restore was already undone',
           'warning',
         );
         return;
@@ -1142,6 +1188,7 @@
       if (filtersChanged) {
         selectedIds.clear();
         await loadRecovery({ silent: true });
+        writeRecoveryReaderQueue();
       } else {
         const existingIds = new SvelteSet(articles.map((item) => item.id));
         const merged = [
@@ -1151,41 +1198,56 @@
         articles = merged;
         adjustLocalCounts(revertedItems, 1);
         writeRecoverySnapshot();
+        writeRecoveryReaderQueue();
 
         if (!nextCursor && merged.length <= PAGE_LIMIT) {
-          void loadRecovery({ silent: true });
+          void loadRecovery({ silent: true }).then(() => {
+            writeRecoveryReaderQueue();
+          });
         }
       }
 
       void invalidate('app:reader-counts');
 
       const count = revertedIds.size;
+      const actionNoun = actionKind === 'boost' ? 'boost' : 'restore';
       statusAnnouncement =
         count === 1
-          ? 'Restore undone.'
-          : `Undid restore for ${count} articles.`;
+          ? actionKind === 'boost'
+            ? 'Boost undone.'
+            : 'Restore undone.'
+          : `Undid ${actionNoun} for ${count} articles.`;
       if (outcome.conflicts?.length) {
         addToast(
-          `Undid ${count} ${count === 1 ? 'restore' : 'restores'} (${outcome.conflicts.length} changed meanwhile)`,
+          `Undid ${count} ${count === 1 ? actionNoun : `${actionNoun}s`} (${outcome.conflicts.length} changed meanwhile)`,
           'warning',
         );
       } else {
         addToast(
           count === 1
-            ? 'Restore undone'
-            : `Undid restore for ${count} articles`,
+            ? actionKind === 'boost'
+              ? 'Boost undone'
+              : 'Restore undone'
+            : `Undid ${actionNoun} for ${count} articles`,
           'success',
         );
       }
     } catch {
-      addToast('Could not undo this restore', 'error');
+      addToast(
+        actionKind === 'boost'
+          ? 'Could not undo this boost'
+          : 'Could not undo this restore',
+        'error',
+      );
     }
   }
 
-  async function performRestore(
+  async function performRecoveryAction(
     targetArticles: RecoveryArticle[],
-    trigger: HTMLButtonElement | null,
+    trigger: HTMLElement | null,
     isBatch: boolean,
+    action: 'restore' | 'boost',
+    options: { preferTitleFocus?: boolean } = {},
   ) {
     if (batchRestoring || isAriaDisabled(trigger)) return;
     const pendingArticles = targetArticles
@@ -1200,56 +1262,85 @@
       feedId: selectedFeedId,
       query: appliedQuery.trim(),
     };
-    const focusGuard = createFocusGuard(
-      trigger ?? (isBatch ? batchRestoreButtonEl : undefined),
-    );
+    const fallbackTrigger = isBatch
+      ? action === 'boost'
+        ? batchBoostButtonEl
+        : batchRestoreButtonEl
+      : typeof document !== 'undefined' &&
+          document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : undefined;
+    const focusGuard = createFocusGuard(trigger ?? fallbackTrigger);
 
     if (isBatch) {
       batchRestoring = true;
+      batchActionPendingCount = pendingArticles.length;
+      batchActionType = action;
     }
     const nextRestoring = { ...restoring };
+    const nextActions = { ...restoringActionById };
     for (const id of targetIds) {
       nextRestoring[id] = true;
+      nextActions[id] = action;
     }
     restoring = nextRestoring;
+    restoringActionById = nextActions;
 
     const clearPending = () => {
       if (isBatch) {
         batchRestoring = false;
+        batchActionPendingCount = 0;
+        batchActionType = null;
       }
       const cleaned = { ...restoring };
+      const cleanedActions = { ...restoringActionById };
       for (const id of targetIds) {
         delete cleaned[id];
+        delete cleanedActions[id];
       }
       restoring = cleaned;
+      restoringActionById = cleanedActions;
     };
 
-    const queueOfflineRestore = async () => {
+    const queueOfflineMutation = async () => {
       const scope = offlineScope();
       await enqueueOfflineMutations(
         scope,
         targetIds.map((articleId) => ({
           articleId,
-          type: 'restore' as const,
+          type: action,
         })),
       );
       clearPending();
-      await removeArticlesAndRefocus(pendingArticles, focusGuard);
-      statusAnnouncement =
-        targetIds.length === 1
-          ? 'Queued 1 article restore for sync.'
-          : `Queued ${targetIds.length} article restores for sync.`;
-      addToast(
-        targetIds.length === 1
-          ? 'Restore queued — will sync when you’re online'
-          : `${targetIds.length} restores queued — will sync when you’re online`,
-        'info',
-      );
+      await removeArticlesAndRefocus(pendingArticles, focusGuard, options);
+      if (action === 'boost') {
+        statusAnnouncement =
+          targetIds.length === 1
+            ? 'Queued 1 article boost for sync.'
+            : `Queued ${targetIds.length} article boosts for sync.`;
+        addToast(
+          targetIds.length === 1
+            ? 'Keep & boost queued — will sync when you’re online'
+            : `${targetIds.length} boosts queued — will sync when you’re online`,
+          'info',
+        );
+      } else {
+        statusAnnouncement =
+          targetIds.length === 1
+            ? 'Queued 1 article restore for sync.'
+            : `Queued ${targetIds.length} article restores for sync.`;
+        addToast(
+          targetIds.length === 1
+            ? 'Restore queued — will sync when you’re online'
+            : `${targetIds.length} restores queued — will sync when you’re online`,
+          'info',
+        );
+      }
     };
 
     try {
       if (navigator.onLine === false || offlineFallback) {
-        await queueOfflineRestore();
+        await queueOfflineMutation();
         return;
       }
 
@@ -1263,7 +1354,7 @@
         },
         body: JSON.stringify({
           articleIds: targetIds,
-          action: 'restore',
+          action,
         }),
       });
       if (response.status === 401) {
@@ -1327,9 +1418,13 @@
         }
         const message = await responseErrorMessage(
           response,
-          targetIds.length === 1
-            ? 'Could not restore this article.'
-            : 'Could not restore selected articles.',
+          action === 'boost'
+            ? targetIds.length === 1
+              ? 'Could not boost this article.'
+              : 'Could not boost selected articles.'
+            : targetIds.length === 1
+              ? 'Could not restore this article.'
+              : 'Could not restore selected articles.',
         );
         const httpError = new Error(message);
         (httpError as Error & { isHttpError?: boolean }).isHttpError = true;
@@ -1355,7 +1450,7 @@
         scope,
         targetIds.map((articleId) => ({
           articleId,
-          type: 'restore' as const,
+          type: action,
         })),
       ).catch(() => undefined);
       if (
@@ -1376,18 +1471,26 @@
 
       const snapshotArticles = pendingArticles.map((item) => ({ ...item }));
       clearPending();
-      await removeArticlesAndRefocus(pendingArticles, focusGuard);
+      await removeArticlesAndRefocus(pendingArticles, focusGuard, options);
 
       const count = targetIds.length;
       statusAnnouncement =
-        count === 1
-          ? 'Restored 1 article to your feed.'
-          : `Restored ${count} articles to your feed.`;
+        action === 'boost'
+          ? count === 1
+            ? 'Restored and boosted 1 article.'
+            : `Restored and boosted ${count} articles.`
+          : count === 1
+            ? 'Restored 1 article to your feed.'
+            : `Restored ${count} articles to your feed.`;
 
       const toastLabel =
-        count === 1
-          ? 'Article restored to your feed'
-          : `${count} articles restored to your feed`;
+        action === 'boost'
+          ? count === 1
+            ? 'Article restored and boosted'
+            : `${count} articles restored and boosted`
+          : count === 1
+            ? 'Article restored to your feed'
+            : `${count} articles restored to your feed`;
 
       const operationId = result.operationId;
       const anyChanged =
@@ -1400,6 +1503,7 @@
               operationId,
               snapshotArticles,
               restoreFilters,
+              action,
             );
           },
         });
@@ -1412,14 +1516,18 @@
         (error instanceof DOMException && error.name === 'TimeoutError')
       ) {
         try {
-          await queueOfflineRestore();
+          await queueOfflineMutation();
           return;
         } catch {
           // Fall through to error toast below.
         }
       }
       addToast(
-        error instanceof Error ? error.message : 'Restore failed',
+        error instanceof Error
+          ? error.message
+          : action === 'boost'
+            ? 'Keep & boost failed'
+            : 'Restore failed',
         'error',
       );
       clearPending();
@@ -1438,14 +1546,154 @@
     article: RecoveryArticle,
     trigger: HTMLButtonElement,
   ) {
-    await performRestore([article], trigger, false);
+    await performRecoveryAction([article], trigger, false, 'restore');
+  }
+
+  async function boostSingle(
+    article: RecoveryArticle,
+    trigger: HTMLButtonElement,
+  ) {
+    await performRecoveryAction([article], trigger, false, 'boost');
   }
 
   async function restoreSelected(trigger: HTMLButtonElement) {
     const chosen = articles
       .filter((article) => selectedIds.has(article.id))
       .slice(0, MAX_BATCH_RESTORE);
-    await performRestore(chosen, trigger, true);
+    await performRecoveryAction(chosen, trigger, true, 'restore');
+  }
+
+  async function boostSelected(trigger: HTMLButtonElement) {
+    const chosen = articles
+      .filter((article) => selectedIds.has(article.id))
+      .slice(0, MAX_BATCH_RESTORE);
+    await performRecoveryAction(chosen, trigger, true, 'boost');
+  }
+
+  function syncFocusedArticleFromDom(): number {
+    const active =
+      typeof document !== 'undefined' &&
+      document.activeElement instanceof Element
+        ? document.activeElement
+        : null;
+    const cardEl = active?.closest<HTMLElement>('[data-recovery-article-id]');
+    const activeId = cardEl?.dataset.recoveryArticleId;
+    if (activeId) {
+      const domIndex = articles.findIndex((item) => item.id === activeId);
+      if (domIndex >= 0) {
+        focusedArticleId = activeId;
+        return domIndex;
+      }
+    }
+    if (focusedArticleId) {
+      const idx = articles.findIndex((item) => item.id === focusedArticleId);
+      if (idx >= 0) return idx;
+    }
+    return -1;
+  }
+
+  function handleRecoveryShortcut(event: ShortcutKeyEvent): boolean {
+    const allowRepeat =
+      !event.shiftKey && (event.key === 'j' || event.key === 'k');
+    if (!canTriggerSingleKeyShortcut(event, { allowRepeat })) {
+      return false;
+    }
+    if (event.shiftKey) {
+      return false;
+    }
+
+    const currentIndex = syncFocusedArticleFromDom();
+
+    if (event.key === 'j' || event.key === 'k') {
+      if (articles.length === 0) return false;
+      event.preventDefault();
+      const nextIndex =
+        currentIndex < 0
+          ? 0
+          : Math.max(
+              0,
+              Math.min(
+                currentIndex + (event.key === 'j' ? 1 : -1),
+                articles.length - 1,
+              ),
+            );
+      const targetArticle = articles[nextIndex];
+      if (!targetArticle) return false;
+      focusedArticleId = targetArticle.id;
+      const titleLink = findElementById(`recovery-title-${targetArticle.id}`);
+      titleLink?.focus({ preventScroll: true });
+      const cardEl =
+        typeof document !== 'undefined'
+          ? document.getElementById(`recovery-card-${targetArticle.id}`)
+          : null;
+      cardEl?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+      return true;
+    }
+
+    if (currentIndex < 0 || !articles[currentIndex]) {
+      return false;
+    }
+    const focusedArticle = articles[currentIndex];
+
+    if (event.key === ' ') {
+      const targetEl =
+        event.target instanceof Element
+          ? event.target
+          : typeof document !== 'undefined' &&
+              document.activeElement instanceof Element
+            ? document.activeElement
+            : null;
+      if (targetEl?.closest('button')) {
+        return false;
+      }
+      if (batchRestoring || restoring[focusedArticle.id]) {
+        return false;
+      }
+      event.preventDefault();
+      const wasSelected = selectedIds.has(focusedArticle.id);
+      toggleRowSelection(focusedArticle.id);
+      const nowSelected = selectedIds.has(focusedArticle.id);
+      if (nowSelected !== wasSelected) {
+        statusAnnouncement = nowSelected
+          ? `Selected ${focusedArticle.title}.`
+          : `Deselected ${focusedArticle.title}.`;
+      }
+      return true;
+    }
+
+    if (event.key === 'o') {
+      event.preventDefault();
+      void navigateToRecoveryReader(focusedArticle);
+      return true;
+    }
+
+    if (event.key === 'v') {
+      const externalHref = resolveRecoveryExternalUrl(focusedArticle);
+      if (!externalHref) return false;
+      event.preventDefault();
+      window.open(externalHref, '_blank', 'noopener,noreferrer');
+      return true;
+    }
+
+    if (event.key === 'r') {
+      if (batchRestoring || restoring[focusedArticle.id]) return false;
+      event.preventDefault();
+      void performRecoveryAction([focusedArticle], null, false, 'restore', {
+        preferTitleFocus: true,
+      });
+      return true;
+    }
+
+    if (event.key === 'l') {
+      if (batchRestoring || restoring[focusedArticle.id]) return false;
+      event.preventDefault();
+      void performRecoveryAction([focusedArticle], null, false, 'boost', {
+        preferTitleFocus: true,
+      });
+      return true;
+    }
+
+    return false;
   }
 
   function relativeTime(value?: number | null): string {
@@ -1592,13 +1840,10 @@
               adjustLocalCounts([original], -1);
               adjustLocalCounts([candidate], 1);
             }
-            const matchesFilter =
-              activeKind === 'hidden'
-                ? Boolean(candidate.hidden)
-                : matchesActiveReason(
-                    effectiveHideReason(candidate),
-                    activeReason,
-                  );
+            const matchesFilter = matchesActiveRecoveryFilter(candidate, {
+              reason: activeReason,
+              kind: activeKind,
+            });
             if (!matchesFilter) {
               selectedIds.delete(original.id);
               continue;
@@ -1740,25 +1985,34 @@
         },
         metaList,
       );
-      const matchesReason = matchesActiveReason(
-        effectiveHideReason(candidate),
-        selectedReason,
+      const activeFilter = {
+        reason: selectedReason,
+        kind: selectedKind,
+      };
+      const matchesFilter = matchesActiveRecoveryFilter(
+        candidate,
+        activeFilter,
       );
 
       if (existing) {
-        const reasonChanged =
-          effectiveHideReason(existing) !== effectiveHideReason(candidate);
+        const existingMatchedFilter = matchesActiveRecoveryFilter(
+          existing,
+          activeFilter,
+        );
+        const classificationChanged =
+          effectiveHideReason(existing) !== effectiveHideReason(candidate) ||
+          existingMatchedFilter !== matchesFilter;
         if (!matchesQueryAndFeed) {
           selectedIds.delete(updated.id);
           articles = articles.filter((item) => item.id !== updated.id);
           adjustLocalCounts([existing], -1);
           return;
         }
-        if (reasonChanged) {
+        if (classificationChanged) {
           adjustLocalCounts([existing], -1);
           adjustLocalCounts([candidate], 1);
         }
-        if (!matchesReason) {
+        if (!matchesFilter) {
           selectedIds.delete(updated.id);
           articles = articles.filter((item) => item.id !== updated.id);
           return;
@@ -1771,7 +2025,7 @@
 
       if (matchesQueryAndFeed) {
         adjustLocalCounts([candidate], 1);
-        if (matchesReason) {
+        if (matchesFilter) {
           articles = [...articles, candidate].sort(compareRecoveryOrder);
         }
       }
@@ -1780,8 +2034,12 @@
       'feed-me-maybe:offline-article-updated',
       handleOfflineArticleUpdated,
     );
+    const unregisterShortcuts = shortcutShell?.registerViewHandler({
+      onShortcut: handleRecoveryShortcut,
+    });
     return () => {
       unsubscribeSessionAuth();
+      unregisterShortcuts?.();
       scrollContainerEl?.removeEventListener('scroll', onScroll);
       window.removeEventListener('pagehide', onPageHide);
       window.removeEventListener(
@@ -1904,9 +2162,21 @@
       role="group"
       aria-label="Filter by hide reason"
     >
+      {#if selectedKind === 'hidden'}
+        <button
+          type="button"
+          data-kind-filter="hidden"
+          class="inline-flex items-center gap-1.5 rounded-full border border-secondary-400/45 bg-secondary-500/20 px-3 py-1.5 text-xs font-semibold text-secondary-100 transition"
+          aria-pressed={true}
+          onclick={() => handleReasonChange('actionable')}
+        >
+          <span>Hidden only</span>
+        </button>
+      {/if}
       {#each REASON_OPTIONS as option (option.value)}
         {@const count = reasonCounts[option.value]}
-        {@const isActive = selectedReason === option.value}
+        {@const isActive =
+          selectedKind === null && selectedReason === option.value}
         <button
           type="button"
           data-reason-filter={option.value}
@@ -1968,6 +2238,7 @@
     {@const emptyState = describeRecoveryEmptyState({
       nextCursor,
       selectedReason,
+      selectedKind,
       selectedFeedId,
       appliedQuery,
       hideOnOpenCount: reasonCounts.hide_on_open,
@@ -2068,30 +2339,75 @@
             {/if}
           </div>
 
-          <button
-            id="batch-restore-button"
-            bind:this={batchRestoreButtonEl}
-            type="button"
-            class="btn preset-filled-secondary-500 text-sm {isBatchRestoreInactive
-              ? 'cursor-not-allowed'
-              : ''}"
-            aria-busy={batchRestoring}
-            aria-disabled={isBatchRestoreInactive}
-            onclick={(event) => {
-              if (guardAriaDisabledClick(event, isBatchRestoreInactive)) return;
-              void restoreSelected(event.currentTarget);
-            }}
-          >
-            <span class={isBatchRestoreInactive ? 'opacity-65' : undefined}>
-              {#if batchRestoring}
-                Restoring {selectedCount}…
-              {:else if selectedCount > 0}
-                Restore selected ({selectedCount})
-              {:else}
-                Restore selected
-              {/if}
-            </span>
-          </button>
+          <div class="flex flex-wrap items-center gap-2">
+            <button
+              id="batch-boost-button"
+              bind:this={batchBoostButtonEl}
+              type="button"
+              class="inline-flex items-center gap-2 rounded-sm border border-primary-500/30 bg-primary-500/10 px-3.5 py-2 text-sm font-semibold text-white transition hover:border-primary-400/60 hover:bg-primary-500/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400/60 {isBatchRestoreInactive
+                ? 'cursor-not-allowed'
+                : ''}"
+              aria-busy={batchRestoring && batchActionType === 'boost'}
+              aria-disabled={isBatchRestoreInactive}
+              title="Restore selected articles and strongly boost relevance"
+              onclick={(event) => {
+                if (guardAriaDisabledClick(event, isBatchRestoreInactive))
+                  return;
+                void boostSelected(event.currentTarget);
+              }}
+            >
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                width="13"
+                height="13"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                aria-hidden="true"
+                class={isBatchRestoreInactive ? 'opacity-65' : undefined}
+              >
+                <path
+                  d="m12 2 2.9 6.2L21 10l-6 3.8L16.7 20 12 16.7 7.3 20 8 13.8 2 10l6.1-1.8Z"
+                />
+              </svg>
+              <span class={isBatchRestoreInactive ? 'opacity-65' : undefined}>
+                {#if batchRestoring && batchActionType === 'boost'}
+                  Boosting {batchActionPendingCount}…
+                {:else if pendingFilteredSelectedCount > 0}
+                  Keep &amp; boost ({pendingFilteredSelectedCount})
+                {:else}
+                  Keep &amp; boost
+                {/if}
+              </span>
+            </button>
+
+            <button
+              id="batch-restore-button"
+              bind:this={batchRestoreButtonEl}
+              type="button"
+              class="btn preset-filled-secondary-500 text-sm {isBatchRestoreInactive
+                ? 'cursor-not-allowed'
+                : ''}"
+              aria-busy={batchRestoring && batchActionType === 'restore'}
+              aria-disabled={isBatchRestoreInactive}
+              onclick={(event) => {
+                if (guardAriaDisabledClick(event, isBatchRestoreInactive))
+                  return;
+                void restoreSelected(event.currentTarget);
+              }}
+            >
+              <span class={isBatchRestoreInactive ? 'opacity-65' : undefined}>
+                {#if batchRestoring && batchActionType === 'restore'}
+                  Restoring {batchActionPendingCount}…
+                {:else if pendingFilteredSelectedCount > 0}
+                  Restore selected ({pendingFilteredSelectedCount})
+                {:else}
+                  Restore selected
+                {/if}
+              </span>
+            </button>
+          </div>
         </div>
       </div>
 
@@ -2100,12 +2416,27 @@
           {@const reason = effectiveHideReason(article)}
           {@const badge = reasonBadge(reason)}
           {@const isSelected = selectedIds.has(article.id)}
+          {@const isFocused = focusedArticleId === article.id}
           {@const isRowPending =
             Boolean(restoring[article.id]) || batchRestoring}
+          {@const isRowBoosting =
+            Boolean(restoring[article.id]) &&
+            restoringActionById[article.id] === 'boost'}
+          {@const isRowRestoring =
+            Boolean(restoring[article.id]) &&
+            restoringActionById[article.id] !== 'boost'}
+          {@const externalHref = resolveRecoveryExternalUrl(article)}
+          {@const authorLabel = article.author?.trim() || ''}
+          {@const summaryText = article.summary?.trim() || ''}
           <article
+            id="recovery-card-{article.id}"
+            data-recovery-article-id={article.id}
+            onfocusin={() => {
+              focusedArticleId = article.id;
+            }}
             class="glass-card flex scroll-mt-28 flex-col gap-4 p-4 transition md:flex-row md:items-center md:justify-between md:p-5 {isSelected
               ? 'border-secondary-400/40 bg-secondary-500/[0.06]'
-              : ''}"
+              : ''} {isFocused ? 'ring-1 ring-primary-400/45' : ''}"
           >
             <div class="flex min-w-0 items-start gap-3.5">
               <div class="pt-0.5">
@@ -2131,6 +2462,10 @@
                     {badge.label}
                   </span>
                   <span>{article.feedTitle || 'Unknown source'}</span>
+                  {#if authorLabel}
+                    <span>·</span>
+                    <span data-recovery-author>{authorLabel}</span>
+                  {/if}
                   <span>·</span>
                   <span>{relativeTime(article.stateChangedAt)}</span>
                 </div>
@@ -2138,6 +2473,9 @@
                   id="recovery-title-{article.id}"
                   class="block font-semibold text-surface-100 no-underline transition hover:text-primary-300"
                   href={recoveryArticleHref(article.id)}
+                  onfocus={() => {
+                    focusedArticleId = article.id;
+                  }}
                   onauxclick={(e) => {
                     if (e.button === 1) {
                       flushRecoverySnapshot();
@@ -2148,10 +2486,33 @@
                 >
                   {article.title}
                 </a>
+                {#if summaryText}
+                  <p
+                    data-recovery-summary
+                    class="mt-1.5 line-clamp-2 text-sm leading-relaxed text-surface-300"
+                  >
+                    {summaryText}
+                  </p>
+                {/if}
+                {#if externalHref}
+                  <div class="mt-2 flex flex-wrap items-center gap-3 text-xs">
+                    <a
+                      href={externalHref}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      aria-label="Open source for {article.title}"
+                      class="inline-flex min-h-6 items-center gap-1 py-0.5 text-primary-300 underline decoration-primary-400/30 underline-offset-2 hover:text-primary-200"
+                    >
+                      <span>Open source</span><span aria-hidden="true">↗</span>
+                    </a>
+                  </div>
+                {/if}
               </div>
             </div>
 
-            <div class="flex shrink-0 items-center gap-2 pl-7 md:pl-0">
+            <div
+              class="flex shrink-0 flex-wrap items-center gap-2 pl-7 md:pl-0"
+            >
               <a
                 class="btn preset-tonal no-underline"
                 href={recoveryArticleHref(article.id)}
@@ -2166,16 +2527,56 @@
               >
                 Review
               </a>
+              {#if reason === 'preference_model'}
+                <button
+                  type="button"
+                  id="boost-{article.id}"
+                  class="inline-flex items-center gap-2 rounded-sm border px-3.5 py-2 text-sm font-semibold text-white transition hover:border-primary-400/60 hover:bg-primary-500/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-400/60 {article.thumbsUp
+                    ? 'border-primary-500/40 bg-primary-500/20 shadow-[0_0_0_1px_rgba(59,130,246,0.2)]'
+                    : 'border-primary-500/20 bg-primary-500/10'} {isRowPending
+                    ? 'cursor-not-allowed'
+                    : ''}"
+                  aria-label={isRowBoosting
+                    ? `Boosting… ${article.title}`
+                    : `Keep & boost ${article.title}`}
+                  aria-busy={isRowBoosting}
+                  aria-disabled={isRowPending}
+                  title="Restore to feeds and strongly boost relevance"
+                  onclick={(event) => {
+                    if (guardAriaDisabledClick(event, isRowPending)) return;
+                    void boostSingle(article, event.currentTarget);
+                  }}
+                >
+                  <svg
+                    xmlns="http://www.w3.org/2000/svg"
+                    width="13"
+                    height="13"
+                    viewBox="0 0 24 24"
+                    fill={article.thumbsUp ? 'currentColor' : 'none'}
+                    stroke="currentColor"
+                    stroke-width="2"
+                    aria-hidden="true"
+                    class={isRowPending ? 'opacity-65' : undefined}
+                  >
+                    <path
+                      d="m12 2 2.9 6.2L21 10l-6 3.8L16.7 20 12 16.7 7.3 20 8 13.8 2 10l6.1-1.8Z"
+                    />
+                  </svg>
+                  <span class={isRowPending ? 'opacity-65' : undefined}>
+                    {isRowBoosting ? 'Boosting…' : 'Keep & boost'}
+                  </span>
+                </button>
+              {/if}
               <button
                 type="button"
                 class="btn preset-filled-secondary-500 {isRowPending
                   ? 'cursor-not-allowed'
                   : ''}"
                 id="restore-{article.id}"
-                aria-label={restoring[article.id]
+                aria-label={isRowRestoring
                   ? `Restoring… ${article.title}`
                   : `Restore ${article.title}`}
-                aria-busy={Boolean(restoring[article.id])}
+                aria-busy={isRowRestoring}
                 aria-disabled={isRowPending}
                 onclick={(event) => {
                   if (guardAriaDisabledClick(event, isRowPending)) return;
@@ -2183,7 +2584,7 @@
                 }}
               >
                 <span class={isRowPending ? 'opacity-65' : undefined}>
-                  {restoring[article.id] ? 'Restoring…' : 'Restore'}
+                  {isRowRestoring ? 'Restoring…' : 'Restore'}
                 </span>
               </button>
             </div>

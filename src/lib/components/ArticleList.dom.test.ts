@@ -1,5 +1,13 @@
-import { flushSync, mount, tick, unmount } from 'svelte';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createRawSnippet, flushSync, mount, tick, unmount } from 'svelte';
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+  type Mock,
+} from 'vitest';
 import { READER_QUEUE_STORAGE_KEY } from '#lib/reader-queue.ts';
 import { getToasts, removeToast } from '#lib/stores/toast.svelte.ts';
 import { setupDomTestEnv, type DomTestEnv } from '#lib/test-utils/dom.ts';
@@ -60,6 +68,7 @@ vi.mock('#lib/client/csrf.ts', () => ({
 vi.mock('#lib/offline/index.ts', () => offlineMocks);
 
 import ArticleList from './ArticleList.svelte';
+import PullToRefresh from './PullToRefresh.svelte';
 
 function createStorageMock(): Storage {
   const store = new Map<string, string>();
@@ -121,7 +130,7 @@ function dispatchPointerMouseEvent(
 describe('ArticleList tab triage, b shortcut, overflow reader link, and normal click fallbacks', () => {
   let env: DomTestEnv;
   let mounted: Record<string, unknown> | null = null;
-  let windowOpenMock: ReturnType<typeof vi.fn>;
+  let windowOpenMock: Mock<(...args: any[]) => any>;
   let sessionStorageMock: Storage;
 
   beforeEach(() => {
@@ -496,11 +505,11 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
   });
 
   it('renders Hide on hide_on_open read cards in /search?q=is:read, keeps saved or liked cards mounted, and renders Restore on /search?q=is:hidden', async () => {
-    const { matchesSearchStateFilters, parseSearchStateFilters } =
-      await import('#lib/client/triage.ts');
+    const { matchesSearchStateFilters } = await import('#lib/client/triage.ts');
+    const { parseSearchQuery } = await import('#lib/search-query.ts');
 
     pageState.page.url = new URL('http://localhost/search?q=is%3Aread');
-    const readFilters = parseSearchStateFilters('is:read');
+    const readFilters = parseSearchQuery('is:read').filters;
 
     mounted = mount(ArticleList, {
       target: env.container,
@@ -1823,5 +1832,136 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
 
     getByIdSpy.mockRestore();
     insertBeforeSpy.mockRestore();
+  });
+
+  it('prevents PullToRefresh misfires during horizontal ArticleList card swipes while allowing vertical pull-to-refresh starting on a card', async () => {
+    env.document.body.innerHTML = '<main></main>';
+    const mainEl = env.document.querySelector('main') as HTMLElement;
+    Object.defineProperty(mainEl, 'scrollTop', {
+      value: 0,
+      writable: true,
+      configurable: true,
+    });
+    mainEl.appendChild(env.container);
+
+    const onSync = vi.fn(async () => 'completed' as const);
+    let listInstance: Record<string, unknown> | null = null;
+    const children = createRawSnippet(() => ({
+      render: () => '<div data-testid="list-slot"></div>',
+      setup: (slotEl) => {
+        listInstance = mount(ArticleList, {
+          target: slotEl,
+          props: {
+            articles: [
+              {
+                id: 'top-card-1',
+                feed_id: 'feed-1',
+                feed_title: 'Mobile Web Notes',
+                title: 'Top Stream Card',
+                url: 'https://publisher.example.com/top-card-1',
+                read: false,
+                saved: false,
+                hidden: false,
+              },
+            ],
+            showInfiniteScroll: false,
+          },
+        });
+        return () => {
+          if (listInstance) {
+            void unmount(listInstance);
+            listInstance = null;
+          }
+        };
+      },
+    }));
+
+    mounted = mount(PullToRefresh, {
+      target: env.container,
+      props: {
+        onSync,
+        syncing: false,
+        children,
+      },
+    });
+    flushSync();
+
+    const wrapper = env.container.querySelector(
+      '[role="presentation"]',
+    ) as HTMLElement;
+    const banner = wrapper.firstElementChild as HTMLElement;
+    const card = env.container.querySelector(
+      '#article-top-card-1',
+    ) as HTMLElement;
+    card.setPointerCapture = vi.fn();
+    card.releasePointerCapture = vi.fn();
+    card.hasPointerCapture = vi.fn(() => false);
+
+    const firePointer = (type: string, x: number, y: number) => {
+      const ev = Object.assign(
+        new env.window.Event(type, { bubbles: true, cancelable: true }),
+        {
+          pointerId: 1,
+          pointerType: 'touch',
+          isPrimary: true,
+          button: 0,
+          clientX: x,
+          clientY: y,
+        },
+      );
+      card.dispatchEvent(ev);
+      flushSync();
+    };
+
+    const fireTouch = (type: string, x: number, y: number) => {
+      const ev = Object.assign(
+        new env.window.Event(type, { bubbles: true, cancelable: true }),
+        {
+          changedTouches: [{ screenX: x, screenY: y, clientX: x, clientY: y }],
+          touches:
+            type === 'touchend'
+              ? []
+              : [{ screenX: x, screenY: y, clientX: x, clientY: y }],
+        },
+      );
+      card.dispatchEvent(ev);
+      flushSync();
+    };
+
+    // 1. Horizontal right-swipe to save with downward drift -> card swipes, PullToRefresh stays at 0px
+    firePointer('pointerdown', 60, 100);
+    expect(card.classList.contains('article-swiping')).toBe(false);
+    fireTouch('touchstart', 60, 100);
+
+    firePointer('pointermove', 160, 130);
+    expect(card.classList.contains('article-swiping')).toBe(true);
+    expect(card.getAttribute('style')).toContain('--swipe-offset: 80px');
+
+    fireTouch('touchmove', 160, 130);
+    expect(banner.getAttribute('style')).toContain('height: 0px');
+
+    firePointer('pointerup', 160, 130);
+    fireTouch('touchend', 160, 130);
+    await tick();
+    expect(onSync).not.toHaveBeenCalled();
+
+    // 2. Vertical pull starting on the card -> undecided pointerdown does NOT block PullToRefresh
+    const remainingCard = env.container.querySelector(
+      '#article-top-card-1',
+    ) as HTMLElement;
+    remainingCard.setPointerCapture = vi.fn();
+    remainingCard.releasePointerCapture = vi.fn();
+    remainingCard.hasPointerCapture = vi.fn(() => false);
+
+    firePointer('pointerdown', 120, 40);
+    fireTouch('touchstart', 120, 40);
+    firePointer('pointermove', 122, 210);
+    fireTouch('touchmove', 122, 210);
+    expect(banner.getAttribute('style')).toContain('height: 68px');
+
+    firePointer('pointerup', 122, 210);
+    fireTouch('touchend', 122, 210);
+    await tick();
+    expect(onSync).toHaveBeenCalledTimes(1);
   });
 });

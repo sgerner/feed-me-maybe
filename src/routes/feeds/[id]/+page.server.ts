@@ -1,10 +1,21 @@
 import { error } from '@sveltejs/kit';
 import type { PageServerLoad } from './$types';
-import { extractRedirectTargetUrlFromError } from '#lib/redirect-banner.ts';
+import {
+  extractRedirectTargetUrlFromError,
+  sanitizeExternalHttpUrl,
+} from '#lib/redirect-banner.ts';
 import { resolveFeedUnreadOnly } from '#lib/constants/article-sort.ts';
+import { redactSecrets } from '#lib/server/ai/redact.ts';
 import { getDb } from '#lib/server/db/index.ts';
-import { redactFeedSecrets } from '#lib/server/feed-auth.ts';
-import { getFeedHealth } from '#lib/server/feed-management.ts';
+import {
+  inspectStoredFeedSecrets,
+  redactFeedSecrets,
+} from '#lib/server/feed-auth.ts';
+import {
+  getFeedHealth,
+  getRecentFeedFetchLogs,
+} from '#lib/server/feed-management.ts';
+import { coerceText, stripHtml } from '#lib/server/normalization.ts';
 import { hasConfiguredProxy } from '#lib/server/proxy.ts';
 import { getFeedArticles } from '#lib/server/feed/articles.ts';
 import { redactUrlCredentials } from '#lib/server/opml.ts';
@@ -56,7 +67,29 @@ export const load: PageServerLoad = async ({ locals, params, url }) => {
   if (!rawFeed) {
     throw error(404, 'Feed not found');
   }
-  const feed = redactFeedSecrets(rawFeed);
+  const secretState = inspectStoredFeedSecrets({
+    auth_password:
+      typeof rawFeed.auth_password === 'string' ? rawFeed.auth_password : null,
+    cookie_header:
+      typeof rawFeed.cookie_header === 'string' ? rawFeed.cookie_header : null,
+  });
+  const redactedFeed = redactFeedSecrets(rawFeed);
+  const feedHealth = getFeedHealth(feedId, snapshotAt);
+  const plainDescription = stripHtml(coerceText(rawFeed.description)).trim();
+  const safeSiteUrl = sanitizeExternalHttpUrl(rawFeed.site_url);
+  const safeLastError =
+    typeof rawFeed.last_error === 'string' && rawFeed.last_error
+      ? redactSecrets(rawFeed.last_error, [
+          secretState.authPassword,
+          secretState.cookieHeader,
+        ])
+      : rawFeed.last_error;
+  const feed = {
+    ...redactedFeed,
+    site_url: safeSiteUrl ?? '',
+    description: plainDescription,
+    last_error: feedHealth?.lastError || safeLastError,
+  };
 
   const previewArticles = (
     db
@@ -122,7 +155,8 @@ export const load: PageServerLoad = async ({ locals, params, url }) => {
 
   return {
     feed,
-    feedHealth: getFeedHealth(feedId, snapshotAt),
+    feedHealth,
+    fetchLogs: getRecentFeedFetchLogs(feedId, 15),
     articles: articlePage.articles,
     previewArticles,
     redirectTargetUrl,

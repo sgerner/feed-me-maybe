@@ -1,0 +1,1052 @@
+import { DOMParser } from 'linkedom';
+import { isSameHttpOrigin } from '#lib/server/feed-auth.ts';
+import {
+  fetchFeed,
+  type DiscoveredFeedLinkResult,
+  type FeedFormat,
+  type FetchResult,
+} from '#lib/server/feed/fetcher.ts';
+import {
+  MAX_FEED_RESPONSE_BYTES,
+  fetchSafe,
+  readResponseText,
+  validatePublicUrl,
+} from '#lib/server/network.ts';
+import { coerceText } from '#lib/server/normalization.ts';
+import { normalizeFeedSourceUrl } from '#lib/server/source-url.ts';
+
+const MAX_CONCURRENT_PLATFORM_PROBES = 4;
+const PLATFORM_ATTEMPT_TIMEOUT_MS = 15_000;
+
+const GITHUB_RESERVED_SEGMENTS = new Set([
+  'about',
+  'account',
+  'apps',
+  'blog',
+  'codespaces',
+  'collections',
+  'contact',
+  'customer-stories',
+  'dashboard',
+  'enterprise',
+  'events',
+  'explore',
+  'features',
+  'gist',
+  'gists',
+  'issues',
+  'join',
+  'login',
+  'logout',
+  'marketplace',
+  'new',
+  'notifications',
+  'orgs',
+  'organizations',
+  'packages',
+  'pricing',
+  'pulls',
+  'readme',
+  'search',
+  'security',
+  'session',
+  'settings',
+  'signup',
+  'site',
+  'sponsors',
+  'team',
+  'topics',
+  'trending',
+  'users',
+  'watching',
+]);
+
+const NON_MASTODON_HANDLE_HOSTS = new Set([
+  'github.com',
+  'medium.com',
+  'npmjs.com',
+  'reddit.com',
+  'substack.com',
+  'threads.net',
+  'tiktok.com',
+  'unsplash.com',
+  'youtube.com',
+  'youtu.be',
+]);
+
+const GENERIC_YOUTUBE_FEED_TITLES = new Set([
+  'videos',
+  'short videos',
+  'shorts',
+  'live streams',
+  'uploads',
+  'youtube',
+]);
+
+type SynthesizedSpec = {
+  url: string;
+  streamLabel: string;
+  linkTitle?: string;
+  mimeType: string;
+  formatHint: FeedFormat;
+};
+
+export type PlatformDiscoveryResult =
+  | {
+      handled: true;
+      ok: true;
+      useProxy: boolean;
+      autoEnabledProxy: boolean;
+      discoveredFeeds: DiscoveredFeedLinkResult[];
+      primaryFetchResult: FetchResult;
+    }
+  | {
+      handled: true;
+      ok: false;
+      useProxy: boolean;
+      error: string;
+      fetchResult: FetchResult;
+    }
+  | {
+      handled: false;
+    };
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.max(1, Math.min(concurrency, items.length));
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIndex < items.length) {
+        const currentIndex = nextIndex;
+        nextIndex += 1;
+        results[currentIndex] = await worker(items[currentIndex], currentIndex);
+      }
+    }),
+  );
+  return results;
+}
+
+function isNonMastodonHandleHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  if (NON_MASTODON_HANDLE_HOSTS.has(lower)) return true;
+  for (const domain of NON_MASTODON_HANDLE_HOSTS) {
+    if (lower.endsWith(`.${domain}`)) return true;
+  }
+  return false;
+}
+
+function isYoutubeHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  return (
+    lower === 'youtube.com' ||
+    lower.endsWith('.youtube.com') ||
+    lower === 'youtu.be'
+  );
+}
+
+function isGithubHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  return lower === 'github.com' || lower === 'www.github.com';
+}
+
+export function inferStreamLabelFromFeedUrl(url: string): string | undefined {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return undefined;
+  }
+
+  if (isGithubHost(parsed.hostname)) {
+    const segments = parsed.pathname.split('/').filter(Boolean);
+    if (
+      segments.length === 1 &&
+      segments[0].toLowerCase().endsWith('.atom') &&
+      segments[0].length > 5
+    ) {
+      return 'User activity';
+    }
+    if (segments.length >= 3) {
+      const leaf = segments.at(-1)?.toLowerCase() ?? '';
+      if (leaf === 'releases.atom') return 'Releases';
+      if (leaf === 'tags.atom') return 'Tags';
+      if (
+        leaf === 'commits.atom' ||
+        (segments[2]?.toLowerCase() === 'commits' && leaf.endsWith('.atom'))
+      ) {
+        return 'Commits';
+      }
+    }
+    return undefined;
+  }
+
+  if (
+    isYoutubeHost(parsed.hostname) &&
+    parsed.pathname === '/feeds/videos.xml'
+  ) {
+    const playlistId = parsed.searchParams.get('playlist_id')?.trim() || '';
+    const channelId = parsed.searchParams.get('channel_id')?.trim() || '';
+    if (playlistId.startsWith('UULF')) return 'Videos (no Shorts)';
+    if (playlistId.startsWith('UUSH')) return 'Shorts';
+    if (playlistId.startsWith('UULV')) return 'Live streams';
+    if (channelId.startsWith('UC') || playlistId.startsWith('UU')) {
+      return 'All uploads';
+    }
+    if (playlistId) return 'Playlist';
+    return undefined;
+  }
+
+  if (!isNonMastodonHandleHost(parsed.hostname)) {
+    if (
+      /^\/(?:@[a-z0-9_.-]+|users\/[a-z0-9_.-]+)\.rss$/i.test(parsed.pathname)
+    ) {
+      return 'Profile';
+    }
+    if (/^\/tags\/[^/?#]+\.rss$/i.test(parsed.pathname)) {
+      return 'Hashtag';
+    }
+  }
+
+  return undefined;
+}
+
+async function probeSynthesizedSpecs(input: {
+  specs: readonly SynthesizedSpec[];
+  initialRequestUrl: string;
+  overallDeadline: AbortSignal;
+  requestedUseProxy: boolean;
+  canFallbackToProxy: boolean;
+  effectiveProxyBaseUrl?: string;
+  authorization?: string;
+  cookie?: string;
+  userAgent?: string;
+}): Promise<DiscoveredFeedLinkResult[]> {
+  const {
+    specs,
+    initialRequestUrl,
+    overallDeadline,
+    requestedUseProxy,
+    canFallbackToProxy,
+    effectiveProxyBaseUrl,
+    authorization,
+    cookie,
+    userAgent,
+  } = input;
+
+  const validatedSpecs: SynthesizedSpec[] = [];
+  const seenNormalized = new Set<string>();
+  for (const spec of specs) {
+    let validHref: string;
+    try {
+      validHref = validatePublicUrl(spec.url).href;
+    } catch {
+      continue;
+    }
+    const normalized = normalizeFeedSourceUrl(validHref);
+    if (seenNormalized.has(normalized)) continue;
+    seenNormalized.add(normalized);
+    validatedSpecs.push({ ...spec, url: validHref });
+  }
+
+  if (validatedSpecs.length === 0) return [];
+
+  const hasSensitiveHeaders = Boolean(authorization || cookie);
+  const settled = await mapWithConcurrency(
+    validatedSpecs,
+    MAX_CONCURRENT_PLATFORM_PROBES,
+    async (spec): Promise<DiscoveredFeedLinkResult | null> => {
+      if (overallDeadline.aborted) return null;
+      const forwardSensitive =
+        hasSensitiveHeaders && isSameHttpOrigin(spec.url, initialRequestUrl);
+      const initialUseProxy = Boolean(
+        !hasSensitiveHeaders && requestedUseProxy && effectiveProxyBaseUrl,
+      );
+      let candidateUseProxy = initialUseProxy;
+      let candidateAutoEnabledProxy = false;
+
+      const attemptDeadline = AbortSignal.any([
+        overallDeadline,
+        AbortSignal.timeout(PLATFORM_ATTEMPT_TIMEOUT_MS),
+      ]);
+
+      let result = await fetchFeed(spec.url, {
+        adoptSelfLink: true,
+        deadline: attemptDeadline,
+        proxyBaseUrl: initialUseProxy ? effectiveProxyBaseUrl : undefined,
+        ...(userAgent ? { userAgent } : {}),
+        ...(forwardSensitive && authorization ? { authorization } : {}),
+        ...(forwardSensitive && cookie ? { cookie } : {}),
+      });
+
+      if (
+        (!result.success || !result.subscriptionUrl) &&
+        !initialUseProxy &&
+        !hasSensitiveHeaders &&
+        canFallbackToProxy &&
+        effectiveProxyBaseUrl &&
+        !overallDeadline.aborted &&
+        result.errorCode !== 'invalid_url' &&
+        result.errorCode !== 'private_network'
+      ) {
+        const proxyDeadline = AbortSignal.any([
+          overallDeadline,
+          AbortSignal.timeout(PLATFORM_ATTEMPT_TIMEOUT_MS),
+        ]);
+        const proxied = await fetchFeed(spec.url, {
+          adoptSelfLink: true,
+          deadline: proxyDeadline,
+          proxyBaseUrl: effectiveProxyBaseUrl,
+          ...(userAgent ? { userAgent } : {}),
+        });
+        if (proxied.success && proxied.subscriptionUrl) {
+          result = proxied;
+          candidateUseProxy = true;
+          candidateAutoEnabledProxy = true;
+        }
+      }
+
+      if (!result.success || !result.subscriptionUrl) {
+        return null;
+      }
+
+      const normalizedCandidateHref = normalizeFeedSourceUrl(spec.url);
+      const normalizedSubscriptionHref = normalizeFeedSourceUrl(
+        result.subscriptionUrl,
+      );
+      const redirectedFromUrl =
+        result.permanentRedirect === true &&
+        normalizedSubscriptionHref !== normalizedCandidateHref
+          ? normalizedCandidateHref
+          : undefined;
+
+      return {
+        url: result.subscriptionUrl,
+        ...(redirectedFromUrl ? { redirectedFromUrl } : {}),
+        linkTitle: spec.linkTitle,
+        streamLabel: spec.streamLabel,
+        mimeType: spec.mimeType,
+        format: result.format ?? spec.formatHint,
+        useProxy: candidateUseProxy,
+        autoEnabledProxy: candidateAutoEnabledProxy,
+        fetchResult: result,
+        usedSensitiveAuthHeaders: Boolean(
+          forwardSensitive &&
+          isSameHttpOrigin(result.subscriptionUrl, initialRequestUrl),
+        ),
+      };
+    },
+  );
+
+  const seenResolved = new Set<string>();
+  return settled.filter((entry): entry is DiscoveredFeedLinkResult => {
+    if (!entry) return false;
+    const normalized = normalizeFeedSourceUrl(entry.url);
+    if (seenResolved.has(normalized)) return false;
+    seenResolved.add(normalized);
+    return true;
+  });
+}
+
+function extractYoutubeChannelMetadataFromHtml(html: string): {
+  channelId: string | null;
+  channelTitle: string;
+} {
+  let channelId: string | null = null;
+  let channelTitle = '';
+
+  try {
+    const doc = new DOMParser().parseFromString(
+      html,
+      'text/html',
+    ) as unknown as Document;
+
+    for (const link of doc.querySelectorAll('link')) {
+      const rel = (link.getAttribute('rel') || '').toLowerCase();
+      const href = link.getAttribute('href') || '';
+      if (!href) continue;
+
+      if (rel === 'canonical') {
+        const canonicalMatch =
+          /\/channel\/(UC[A-Za-z0-9_-]{20,30})(?:[/?#]|$)/.exec(href);
+        if (canonicalMatch) {
+          channelId = canonicalMatch[1];
+          break;
+        }
+      }
+
+      if (rel.split(/\s+/).includes('alternate')) {
+        const rssMatch =
+          /[?&]channel_id=(UC[A-Za-z0-9_-]{20,30})(?:[&#]|$)/.exec(href);
+        if (rssMatch) {
+          channelId = rssMatch[1];
+          break;
+        }
+      }
+    }
+
+    if (!channelId) {
+      for (const meta of doc.querySelectorAll('meta')) {
+        const itemprop = (meta.getAttribute('itemprop') || '').toLowerCase();
+        const property = (meta.getAttribute('property') || '').toLowerCase();
+        const content = (meta.getAttribute('content') || '').trim();
+        if (!content) continue;
+        if (
+          (itemprop === 'channelid' || itemprop === 'identifier') &&
+          /^UC[A-Za-z0-9_-]{20,30}$/.test(content)
+        ) {
+          channelId = content;
+          break;
+        }
+        if (property === 'og:url') {
+          const ogMatch = /\/channel\/(UC[A-Za-z0-9_-]{20,30})(?:[/?#]|$)/.exec(
+            content,
+          );
+          if (ogMatch) {
+            channelId = ogMatch[1];
+            break;
+          }
+        }
+      }
+    }
+
+    const ogTitle = doc
+      .querySelector('meta[property="og:title"]')
+      ?.getAttribute('content')
+      ?.trim();
+    const rawDocTitle = doc.querySelector('title')?.textContent?.trim();
+    const cleanedDocTitle = rawDocTitle
+      ? rawDocTitle.replace(/\s*-\s*YouTube\s*$/i, '').trim()
+      : '';
+    channelTitle = coerceText(ogTitle || cleanedDocTitle);
+  } catch {
+    // Fall through to regex extraction below
+  }
+
+  if (!channelId) {
+    const regexPatterns = [
+      /\/channel\/(UC[A-Za-z0-9_-]{20,30})(?:["'/?#]|$)/,
+      /[?&]channel_id=(UC[A-Za-z0-9_-]{20,30})(?:["'&#]|$)/,
+      /"(?:externalId|channelId|browseId)"\s*:\s*"(UC[A-Za-z0-9_-]{20,30})"/,
+    ];
+    for (const pattern of regexPatterns) {
+      const match = pattern.exec(html);
+      if (match) {
+        channelId = match[1];
+        break;
+      }
+    }
+  }
+
+  return { channelId, channelTitle };
+}
+
+async function fetchYoutubeChannelHtml(input: {
+  url: string;
+  initialRequestUrl: string;
+  overallDeadline: AbortSignal;
+  requestedUseProxy: boolean;
+  canFallbackToProxy: boolean;
+  effectiveProxyBaseUrl?: string;
+  authorization?: string;
+  cookie?: string;
+  userAgent?: string;
+}): Promise<
+  | {
+      ok: true;
+      html: string;
+      useProxy: boolean;
+      autoEnabledProxy: boolean;
+    }
+  | {
+      ok: false;
+      useProxy: boolean;
+      httpStatus?: number;
+      error: string;
+    }
+> {
+  const {
+    url,
+    initialRequestUrl,
+    overallDeadline,
+    requestedUseProxy,
+    canFallbackToProxy,
+    effectiveProxyBaseUrl,
+    authorization,
+    cookie,
+    userAgent,
+  } = input;
+
+  const validatedHref = validatePublicUrl(url).href;
+  const hasSensitiveHeaders = Boolean(authorization || cookie);
+  const forwardSensitive =
+    hasSensitiveHeaders && isSameHttpOrigin(validatedHref, initialRequestUrl);
+  const headers: Record<string, string> = {
+    'User-Agent': userAgent?.trim() || 'FeedMeMaybe/1.0 RSS Reader',
+    Accept: 'text/html, application/xhtml+xml, application/xml;q=0.8',
+  };
+  if (forwardSensitive && authorization) {
+    headers['Authorization'] = authorization;
+  }
+  if (forwardSensitive && cookie) {
+    headers['Cookie'] = cookie;
+  }
+
+  const allowedContentTypes = [
+    'text/html',
+    'application/xhtml+xml',
+    'text/plain',
+  ];
+
+  const runFetch = async (proxyUrl?: string) => {
+    const signal = AbortSignal.any([
+      overallDeadline,
+      AbortSignal.timeout(PLATFORM_ATTEMPT_TIMEOUT_MS),
+    ]);
+    const { response } = await fetchSafe(
+      validatedHref,
+      { headers, signal },
+      {
+        proxyBaseUrl: proxyUrl,
+        maxBytes: MAX_FEED_RESPONSE_BYTES,
+        allowedContentTypes,
+      },
+    );
+    if (!response.ok) {
+      await response.body?.cancel();
+      return {
+        ok: false as const,
+        httpStatus: response.status,
+        error: `HTTP error ${response.status}`,
+      };
+    }
+    const html = await readResponseText(response, MAX_FEED_RESPONSE_BYTES);
+    return { ok: true as const, html };
+  };
+
+  let useProxy = Boolean(
+    !hasSensitiveHeaders && requestedUseProxy && effectiveProxyBaseUrl,
+  );
+  let autoEnabledProxy = false;
+
+  try {
+    const initial = await runFetch(
+      useProxy ? effectiveProxyBaseUrl : undefined,
+    );
+    if (initial.ok) {
+      return {
+        ok: true,
+        html: initial.html,
+        useProxy,
+        autoEnabledProxy,
+      };
+    }
+    if (
+      !useProxy &&
+      !hasSensitiveHeaders &&
+      canFallbackToProxy &&
+      effectiveProxyBaseUrl &&
+      !overallDeadline.aborted
+    ) {
+      const proxied = await runFetch(effectiveProxyBaseUrl);
+      if (proxied.ok) {
+        return {
+          ok: true,
+          html: proxied.html,
+          useProxy: true,
+          autoEnabledProxy: true,
+        };
+      }
+    }
+    return {
+      ok: false,
+      useProxy,
+      httpStatus: initial.httpStatus,
+      error: initial.error,
+    };
+  } catch (err) {
+    if (
+      !useProxy &&
+      !hasSensitiveHeaders &&
+      canFallbackToProxy &&
+      effectiveProxyBaseUrl &&
+      !overallDeadline.aborted
+    ) {
+      try {
+        const proxied = await runFetch(effectiveProxyBaseUrl);
+        if (proxied.ok) {
+          useProxy = true;
+          autoEnabledProxy = true;
+          return {
+            ok: true,
+            html: proxied.html,
+            useProxy,
+            autoEnabledProxy,
+          };
+        }
+      } catch {
+        // Keep original error below
+      }
+    }
+    return {
+      ok: false,
+      useProxy,
+      error:
+        err instanceof Error ? err.message : 'Failed to fetch channel page',
+    };
+  }
+}
+
+function buildGithubSpecs(parsed: URL): {
+  kind: 'profile' | 'repo';
+  specs: SynthesizedSpec[];
+} | null {
+  if (/\.(?:atom|rss|xml|json)$/i.test(parsed.pathname)) {
+    return null;
+  }
+
+  const segments = parsed.pathname.split('/').filter(Boolean);
+  if (segments.length === 0) return null;
+
+  const firstLower = segments[0].toLowerCase();
+  if (GITHUB_RESERVED_SEGMENTS.has(firstLower)) return null;
+
+  const baseOrigin =
+    parsed.hostname.toLowerCase() === 'github.com'
+      ? parsed.origin
+      : `${parsed.protocol}//github.com`;
+
+  if (segments.length === 1) {
+    const user = segments[0];
+    if (!/^[a-z0-9](?:[a-z0-9-]{0,38})$/i.test(user)) return null;
+    return {
+      kind: 'profile',
+      specs: [
+        {
+          url: `${baseOrigin}/${encodeURIComponent(user)}.atom`,
+          streamLabel: 'User activity',
+          mimeType: 'application/atom+xml',
+          formatHint: 'atom',
+        },
+      ],
+    };
+  }
+
+  const owner = segments[0];
+  const repo = segments[1].replace(/\.git$/i, '');
+  if (
+    !repo ||
+    !/^[a-z0-9_.-]+$/i.test(owner) ||
+    !/^[a-z0-9_.-]+$/i.test(repo)
+  ) {
+    return null;
+  }
+
+  const subroute = segments[2]?.toLowerCase();
+  if (
+    subroute &&
+    subroute !== 'releases' &&
+    subroute !== 'commits' &&
+    subroute !== 'tags' &&
+    subroute !== 'tree'
+  ) {
+    return null;
+  }
+
+  const repoBase = `${baseOrigin}/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
+  const repoSlug = `${owner}/${repo}`;
+
+  const branchSegments =
+    (subroute === 'commits' || subroute === 'tree') && segments.length > 3
+      ? segments.slice(3)
+      : [];
+  const encodedBranch = branchSegments.map(encodeURIComponent).join('/');
+  const branchLabel = branchSegments.join('/');
+
+  const releasesSpec: SynthesizedSpec = {
+    url: `${repoBase}/releases.atom`,
+    streamLabel: 'Releases',
+    linkTitle: `${repoSlug} — Releases`,
+    mimeType: 'application/atom+xml',
+    formatHint: 'atom',
+  };
+  const commitsSpec: SynthesizedSpec = {
+    url: encodedBranch
+      ? `${repoBase}/commits/${encodedBranch}.atom`
+      : `${repoBase}/commits.atom`,
+    streamLabel: 'Commits',
+    linkTitle: branchLabel
+      ? `${repoSlug} (${branchLabel}) — Commits`
+      : `${repoSlug} — Commits`,
+    mimeType: 'application/atom+xml',
+    formatHint: 'atom',
+  };
+  const tagsSpec: SynthesizedSpec = {
+    url: `${repoBase}/tags.atom`,
+    streamLabel: 'Tags',
+    linkTitle: `${repoSlug} — Tags`,
+    mimeType: 'application/atom+xml',
+    formatHint: 'atom',
+  };
+
+  if (subroute === 'commits') {
+    return { kind: 'repo', specs: [commitsSpec, releasesSpec, tagsSpec] };
+  }
+  if (subroute === 'tags') {
+    return { kind: 'repo', specs: [tagsSpec, releasesSpec, commitsSpec] };
+  }
+  return { kind: 'repo', specs: [releasesSpec, commitsSpec, tagsSpec] };
+}
+
+function buildMastodonSpecs(parsed: URL): SynthesizedSpec[] | null {
+  if (isNonMastodonHandleHost(parsed.hostname)) return null;
+  if (/\.(?:rss|atom|xml|json)$/i.test(parsed.pathname)) return null;
+
+  const atProfileMatch = /^\/(@[a-z0-9_.-]+)\/?$/i.exec(parsed.pathname);
+  if (atProfileMatch) {
+    return [
+      {
+        url: `${parsed.origin}/${atProfileMatch[1]}.rss`,
+        streamLabel: 'Profile',
+        mimeType: 'application/rss+xml',
+        formatHint: 'rss',
+      },
+    ];
+  }
+
+  const usersProfileMatch = /^\/users\/([a-z0-9_.-]+)\/?$/i.exec(
+    parsed.pathname,
+  );
+  if (usersProfileMatch) {
+    const username = usersProfileMatch[1];
+    return [
+      {
+        url: `${parsed.origin}/@${username}.rss`,
+        streamLabel: 'Profile',
+        mimeType: 'application/rss+xml',
+        formatHint: 'rss',
+      },
+      {
+        url: `${parsed.origin}/users/${username}.rss`,
+        streamLabel: 'Profile',
+        mimeType: 'application/rss+xml',
+        formatHint: 'rss',
+      },
+    ];
+  }
+
+  const tagMatch = /^\/tags\/([^/?#]+)\/?$/i.exec(parsed.pathname);
+  if (tagMatch) {
+    return [
+      {
+        url: `${parsed.origin}/tags/${tagMatch[1]}.rss`,
+        streamLabel: 'Hashtag',
+        mimeType: 'application/rss+xml',
+        formatHint: 'rss',
+      },
+    ];
+  }
+
+  return null;
+}
+
+export async function tryDiscoverPlatformSource(input: {
+  url: string;
+  discover: boolean;
+  overallDeadline: AbortSignal;
+  requestedUseProxy: boolean;
+  canFallbackToProxy: boolean;
+  effectiveProxyBaseUrl?: string;
+  authorization?: string;
+  cookie?: string;
+  userAgent?: string;
+}): Promise<PlatformDiscoveryResult> {
+  let parsed: URL;
+  try {
+    parsed = new URL(input.url);
+  } catch {
+    return { handled: false };
+  }
+
+  // 1. YouTube playlists (supported with or without discover flag) and channels (discover mode)
+  if (isYoutubeHost(parsed.hostname)) {
+    if (parsed.pathname === '/feeds/videos.xml') {
+      return { handled: false };
+    }
+
+    const listId = parsed.searchParams.get('list')?.trim() || '';
+    if (
+      listId &&
+      /^[A-Za-z0-9_-]{2,128}$/.test(listId) &&
+      (parsed.pathname === '/playlist' ||
+        parsed.pathname === '/watch' ||
+        parsed.hostname.toLowerCase() === 'youtu.be')
+    ) {
+      const specs: SynthesizedSpec[] = [
+        {
+          url: `https://www.youtube.com/feeds/videos.xml?playlist_id=${encodeURIComponent(listId)}`,
+          streamLabel: 'Playlist',
+          mimeType: 'application/atom+xml',
+          formatHint: 'atom',
+        },
+      ];
+      const discoveredFeeds = await probeSynthesizedSpecs({
+        specs,
+        initialRequestUrl: input.url,
+        overallDeadline: input.overallDeadline,
+        requestedUseProxy: input.requestedUseProxy,
+        canFallbackToProxy: input.canFallbackToProxy,
+        effectiveProxyBaseUrl: input.effectiveProxyBaseUrl,
+        authorization: input.authorization,
+        cookie: input.cookie,
+        userAgent: input.userAgent,
+      });
+      if (discoveredFeeds.length > 0) {
+        const first = discoveredFeeds[0];
+        return {
+          handled: true,
+          ok: true,
+          useProxy: Boolean(first.useProxy),
+          autoEnabledProxy: Boolean(first.autoEnabledProxy),
+          discoveredFeeds,
+          primaryFetchResult: first.fetchResult,
+        };
+      }
+      return {
+        handled: true,
+        ok: false,
+        useProxy: input.requestedUseProxy,
+        error: 'YouTube did not return a readable feed for this playlist.',
+        fetchResult: {
+          success: false,
+          items: [],
+          error: 'YouTube did not return a readable feed for this playlist.',
+        },
+      };
+    }
+
+    if (input.discover && parsed.hostname.toLowerCase() !== 'youtu.be') {
+      const directChannelMatch =
+        /^\/channel\/(UC[A-Za-z0-9_-]{20,30})(?:\/|$)/.exec(parsed.pathname);
+      const handleMatch = /^\/@([A-Za-z0-9_.-]+)(?:\/|$)/.exec(parsed.pathname);
+      const isChannelPath =
+        Boolean(directChannelMatch) ||
+        Boolean(handleMatch) ||
+        /^\/(?:c|user)\/[A-Za-z0-9_.-]+(?:\/|$)/i.test(parsed.pathname);
+
+      if (isChannelPath) {
+        let channelId = directChannelMatch ? directChannelMatch[1] : null;
+        let htmlChannelTitle = '';
+        let htmlUseProxy = input.requestedUseProxy;
+        let htmlAutoEnabledProxy = false;
+
+        if (!channelId) {
+          const pageFetch = await fetchYoutubeChannelHtml({
+            url: input.url,
+            initialRequestUrl: input.url,
+            overallDeadline: input.overallDeadline,
+            requestedUseProxy: input.requestedUseProxy,
+            canFallbackToProxy: input.canFallbackToProxy,
+            effectiveProxyBaseUrl: input.effectiveProxyBaseUrl,
+            authorization: input.authorization,
+            cookie: input.cookie,
+            userAgent: input.userAgent,
+          });
+          if (!pageFetch.ok) {
+            return {
+              handled: true,
+              ok: false,
+              useProxy: pageFetch.useProxy,
+              error: pageFetch.error,
+              fetchResult: {
+                success: false,
+                items: [],
+                error: pageFetch.error,
+                ...(pageFetch.httpStatus
+                  ? { httpStatus: pageFetch.httpStatus }
+                  : {}),
+              },
+            };
+          }
+          htmlUseProxy = pageFetch.useProxy;
+          htmlAutoEnabledProxy = pageFetch.autoEnabledProxy;
+          const extracted = extractYoutubeChannelMetadataFromHtml(
+            pageFetch.html,
+          );
+          channelId = extracted.channelId;
+          htmlChannelTitle = extracted.channelTitle;
+        }
+
+        if (channelId && channelId.startsWith('UC') && channelId.length > 4) {
+          const suffix = channelId.slice(2);
+          const specs: SynthesizedSpec[] = [
+            {
+              url: `https://www.youtube.com/feeds/videos.xml?playlist_id=UULF${suffix}`,
+              streamLabel: 'Videos (no Shorts)',
+              mimeType: 'application/atom+xml',
+              formatHint: 'atom',
+            },
+            {
+              url: `https://www.youtube.com/feeds/videos.xml?channel_id=UC${suffix}`,
+              streamLabel: 'All uploads',
+              mimeType: 'application/atom+xml',
+              formatHint: 'atom',
+            },
+            {
+              url: `https://www.youtube.com/feeds/videos.xml?playlist_id=UUSH${suffix}`,
+              streamLabel: 'Shorts',
+              mimeType: 'application/atom+xml',
+              formatHint: 'atom',
+            },
+            {
+              url: `https://www.youtube.com/feeds/videos.xml?playlist_id=UULV${suffix}`,
+              streamLabel: 'Live streams',
+              mimeType: 'application/atom+xml',
+              formatHint: 'atom',
+            },
+          ];
+
+          const discoveredFeeds = await probeSynthesizedSpecs({
+            specs,
+            initialRequestUrl: input.url,
+            overallDeadline: input.overallDeadline,
+            requestedUseProxy: htmlUseProxy,
+            canFallbackToProxy: input.canFallbackToProxy,
+            effectiveProxyBaseUrl: input.effectiveProxyBaseUrl,
+            authorization: input.authorization,
+            cookie: input.cookie,
+            userAgent: input.userAgent,
+          });
+
+          if (discoveredFeeds.length > 0) {
+            const allUploadsEntry = discoveredFeeds.find(
+              (entry) => entry.streamLabel === 'All uploads',
+            );
+            const candidateChannelTitle = [
+              coerceText(allUploadsEntry?.fetchResult.title),
+              htmlChannelTitle,
+              ...discoveredFeeds.map((entry) =>
+                coerceText(entry.fetchResult.title),
+              ),
+              handleMatch ? handleMatch[1] : '',
+            ].find(
+              (name) =>
+                Boolean(name) &&
+                !GENERIC_YOUTUBE_FEED_TITLES.has(name.toLowerCase()),
+            );
+
+            const titledFeeds = discoveredFeeds.map((entry) => ({
+              ...entry,
+              useProxy: Boolean(htmlUseProxy || entry.useProxy),
+              autoEnabledProxy: Boolean(
+                htmlAutoEnabledProxy || entry.autoEnabledProxy,
+              ),
+              linkTitle: entry.streamLabel
+                ? candidateChannelTitle
+                  ? `${candidateChannelTitle} — ${entry.streamLabel}`
+                  : entry.streamLabel
+                : entry.linkTitle,
+            }));
+
+            return {
+              handled: true,
+              ok: true,
+              useProxy: htmlUseProxy,
+              autoEnabledProxy: htmlAutoEnabledProxy,
+              discoveredFeeds: titledFeeds,
+              primaryFetchResult: titledFeeds[0].fetchResult,
+            };
+          }
+
+          return {
+            handled: true,
+            ok: false,
+            useProxy: htmlUseProxy,
+            error: 'YouTube did not return a readable feed for this channel.',
+            fetchResult: {
+              success: false,
+              items: [],
+              error: 'YouTube did not return a readable feed for this channel.',
+            },
+          };
+        }
+      }
+    }
+  }
+
+  if (!input.discover) {
+    return { handled: false };
+  }
+
+  // 2. GitHub repositories and user profiles
+  if (isGithubHost(parsed.hostname)) {
+    const githubPlan = buildGithubSpecs(parsed);
+    if (githubPlan) {
+      const discoveredFeeds = await probeSynthesizedSpecs({
+        specs: githubPlan.specs,
+        initialRequestUrl: input.url,
+        overallDeadline: input.overallDeadline,
+        requestedUseProxy: input.requestedUseProxy,
+        canFallbackToProxy: input.canFallbackToProxy,
+        effectiveProxyBaseUrl: input.effectiveProxyBaseUrl,
+        authorization: input.authorization,
+        cookie: input.cookie,
+        userAgent: input.userAgent,
+      });
+
+      if (discoveredFeeds.length > 0) {
+        const first = discoveredFeeds[0];
+        return {
+          handled: true,
+          ok: true,
+          useProxy: input.requestedUseProxy,
+          autoEnabledProxy: false,
+          discoveredFeeds,
+          primaryFetchResult: first.fetchResult,
+        };
+      }
+      // Fall back to standard HTML discovery if synthesized .atom URLs did not resolve
+      return { handled: false };
+    }
+  }
+
+  // 3. Mastodon profile (/@user, /users/user) and hashtag (/tags/tag) URLs
+  const mastodonSpecs = buildMastodonSpecs(parsed);
+  if (mastodonSpecs) {
+    for (const spec of mastodonSpecs) {
+      if (input.overallDeadline.aborted) break;
+      const discoveredFeeds = await probeSynthesizedSpecs({
+        specs: [spec],
+        initialRequestUrl: input.url,
+        overallDeadline: input.overallDeadline,
+        requestedUseProxy: input.requestedUseProxy,
+        canFallbackToProxy: input.canFallbackToProxy,
+        effectiveProxyBaseUrl: input.effectiveProxyBaseUrl,
+        authorization: input.authorization,
+        cookie: input.cookie,
+        userAgent: input.userAgent,
+      });
+
+      if (discoveredFeeds.length > 0) {
+        const first = discoveredFeeds[0];
+        return {
+          handled: true,
+          ok: true,
+          useProxy: Boolean(first.useProxy),
+          autoEnabledProxy: Boolean(first.autoEnabledProxy),
+          discoveredFeeds,
+          primaryFetchResult: first.fetchResult,
+        };
+      }
+    }
+    // Fall back seamlessly to standard HTML discovery for non-Mastodon /@handle or /tags/ sites
+    return { handled: false };
+  }
+
+  return { handled: false };
+}
