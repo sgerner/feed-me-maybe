@@ -1,11 +1,5 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
-import { vitePreprocess } from '@sveltejs/vite-plugin-svelte';
-import { build, transform } from 'esbuild';
 import { parseHTML } from 'linkedom';
-import { compile, compileModule, preprocess } from 'svelte/compiler';
+import { flushSync, mount, tick, unmount } from 'svelte';
 import {
   afterAll,
   afterEach,
@@ -16,11 +10,15 @@ import {
   vi,
   type Mock,
 } from 'vitest';
+import { getToasts, removeToast } from '#lib/stores/toast.svelte.ts';
+import { createReactiveBox } from '#lib/test-utils/reactive-props.svelte.ts';
+import { SHORTCUT_SHELL_CONTEXT_KEY } from '#lib/utils/keyboard-shortcuts.ts';
 import {
   READER_SPEECH_DESCRIPTION_ID,
   SPEECH_RATE_STORAGE_KEY,
 } from '#lib/utils/reader-tts.ts';
 import { hasExactVisibleLabelPrefix } from '#lib/utils/toggle-button.ts';
+import Page from './+page.svelte';
 
 type ReaderPageTestMocks = {
   beforeNavigate: Mock<(...args: any[]) => any>;
@@ -37,25 +35,38 @@ declare global {
   var __readerPageTestMocks: ReaderPageTestMocks | undefined;
 }
 
-interface ClientBundleModule {
-  mount: (
-    component: unknown,
-    options: {
-      target: Element;
-      props?: Record<string, unknown>;
-      context?: Map<unknown, unknown>;
+vi.mock('$app/navigation', () => ({
+  beforeNavigate: (...args: unknown[]) =>
+    globalThis.__readerPageTestMocks?.beforeNavigate(...args),
+  goto: (...args: unknown[]) => globalThis.__readerPageTestMocks?.goto(...args),
+  invalidate: (...args: unknown[]) =>
+    globalThis.__readerPageTestMocks?.invalidate(...args),
+  refreshAll: (...args: unknown[]) =>
+    globalThis.__readerPageTestMocks?.refreshAll(...args),
+}));
+
+vi.mock('$app/state', () => ({
+  page: {
+    get url() {
+      return globalThis.__readerPageTestMocks!.page.url;
     },
-  ) => Record<string, unknown>;
-  unmount: (component: Record<string, unknown>) => Promise<void> | void;
-  flushSync: (fn?: () => void) => void;
-  tick: () => Promise<void>;
-  Page: unknown;
-  SHORTCUT_SHELL_CONTEXT_KEY: symbol;
-  getToasts: () => Array<{ id: number; message: string; type: string }>;
-  removeToast: (id: number) => void;
-  createReactivePageProps: (initialData: Record<string, unknown>) => {
-    props: { data: Record<string, unknown> };
-    setData: (nextData: Record<string, unknown>) => void;
+    get data() {
+      return globalThis.__readerPageTestMocks!.page.data;
+    },
+  },
+}));
+
+function createReactivePageProps(initialData: Record<string, unknown>) {
+  const dataBox = createReactiveBox(initialData);
+  return {
+    props: {
+      get data() {
+        return dataBox.current;
+      },
+    },
+    setData(nextData: Record<string, unknown>) {
+      dataBox.current = nextData;
+    },
   };
 }
 
@@ -210,32 +221,26 @@ function assertAllVisibleLabelsMatchAccessibleNames(root: ParentNode) {
   }
 }
 
-function installReaderDom(options?: {
-  withMain?: boolean;
-  prefersReducedMotion?: boolean;
-}) {
-  const withMain = options?.withMain !== false;
-  let reducedMotion = Boolean(options?.prefersReducedMotion);
+function createSuiteReaderDom() {
+  let reducedMotion = false;
 
   const savedDescriptors = new Map<string, PropertyDescriptor | undefined>();
   for (const key of GLOBAL_DOM_KEYS) {
     savedDescriptors.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
   }
 
-  const shellHtml = withMain
-    ? '<!doctype html><html><head></head><body><main id="main-content"><div id="app"></div></main></body></html>'
-    : '<!doctype html><html><head></head><body><div id="app"></div></body></html>';
-
-  const parsed = parseHTML(shellHtml);
+  const parsed = parseHTML(
+    '<!doctype html><html><head></head><body><main id="main-content"><div id="app"></div></main></body></html>',
+  );
   const { window, document, Event, CustomEvent } = parsed;
 
   let activeEl: Element | null = document.body;
-  const focusCalls: Array<{ target: HTMLElement; options?: FocusOptions }> = [];
-  const scrollIntoViewCalls: Array<{
+  let focusCalls: Array<{ target: HTMLElement; options?: FocusOptions }> = [];
+  let scrollIntoViewCalls: Array<{
     target: Element;
     options?: ScrollIntoViewOptions | boolean;
   }> = [];
-  const scrollMargins = new WeakMap<Element, string>();
+  let scrollMargins = new WeakMap<Element, string>();
 
   Object.defineProperty(document, 'activeElement', {
     configurable: true,
@@ -436,10 +441,6 @@ function installReaderDom(options?: {
     scrollIntoViewCalls.push({ target: this, options: arg });
   });
 
-  const localStorageMock = createStorageMock();
-  const sessionStorageMock = createStorageMock();
-  const speechSynthesis = createSpeechSynthesisController();
-  const locationUrl = new URL('http://localhost/articles/art-1');
   const cssPolyfill = {
     escape(value: string): string {
       return String(value)
@@ -447,17 +448,6 @@ function installReaderDom(options?: {
         .replace(/^(-?\d)/u, '\\$1');
     },
   };
-
-  Object.assign(window, {
-    localStorage: localStorageMock,
-    sessionStorage: sessionStorageMock,
-    matchMedia,
-    getComputedStyle: computedStyleStub,
-    speechSynthesis,
-    SpeechSynthesisUtterance: MockSpeechSynthesisUtterance,
-    CSS: cssPolyfill,
-    location: locationUrl,
-  });
 
   type MockMainElement = Omit<
     HTMLElement,
@@ -468,114 +458,156 @@ function installReaderDom(options?: {
     scrollTo: Mock<(...args: any[]) => any>;
   };
 
-  const mainEl = document.getElementById(
-    'main-content',
-  ) as MockMainElement | null;
-  if (mainEl) {
-    let currentScrollTop = 0;
-    let currentScrollHeight = 2400;
-    let currentClientHeight = 800;
-    Object.defineProperties(mainEl, {
-      scrollTop: {
-        configurable: true,
-        get: () => currentScrollTop,
-        set: (val: number) => {
-          currentScrollTop = val;
+  function prepareMount(options?: {
+    withMain?: boolean;
+    prefersReducedMotion?: boolean;
+  }) {
+    const withMain = options?.withMain !== false;
+    reducedMotion = Boolean(options?.prefersReducedMotion);
+    focusCalls = [];
+    scrollIntoViewCalls = [];
+    scrollMargins = new WeakMap<Element, string>();
+    document.cookie = '';
+    document.body.innerHTML = withMain
+      ? '<main id="main-content"><div id="app"></div></main>'
+      : '<div id="app"></div>';
+    activeEl = document.body;
+
+    const localStorageMock = createStorageMock();
+    const sessionStorageMock = createStorageMock();
+    const speechSynthesis = createSpeechSynthesisController();
+    const locationUrl = new URL('http://localhost/articles/art-1');
+
+    Object.assign(window, {
+      localStorage: localStorageMock,
+      sessionStorage: sessionStorageMock,
+      matchMedia,
+      getComputedStyle: computedStyleStub,
+      speechSynthesis,
+      SpeechSynthesisUtterance: MockSpeechSynthesisUtterance,
+      CSS: cssPolyfill,
+      location: locationUrl,
+    });
+
+    const mainEl = document.getElementById(
+      'main-content',
+    ) as MockMainElement | null;
+    if (mainEl) {
+      let currentScrollTop = 0;
+      let currentScrollHeight = 2400;
+      let currentClientHeight = 800;
+      Object.defineProperties(mainEl, {
+        scrollTop: {
+          configurable: true,
+          get: () => currentScrollTop,
+          set: (val: number) => {
+            currentScrollTop = val;
+          },
         },
-      },
-      scrollLeft: {
+        scrollLeft: {
+          configurable: true,
+          writable: true,
+          value: 0,
+        },
+        scrollHeight: {
+          configurable: true,
+          get: () => currentScrollHeight,
+          set: (val: number) => {
+            currentScrollHeight = val;
+          },
+        },
+        clientHeight: {
+          configurable: true,
+          get: () => currentClientHeight,
+          set: (val: number) => {
+            currentClientHeight = val;
+          },
+        },
+      });
+      attachRect(mainEl, { top: 0, height: 800, bottom: 800 });
+      mainEl.scrollTo = vi.fn((opts?: ScrollToOptions | number, y?: number) => {
+        if (typeof opts === 'number') {
+          currentScrollTop = y ?? 0;
+        } else if (opts && typeof opts.top === 'number') {
+          currentScrollTop = opts.top;
+        }
+      });
+    }
+
+    const domGlobals: Record<string, unknown> = {
+      window,
+      document,
+      location: locationUrl,
+      navigator: { onLine: true, userAgent: 'node' },
+      localStorage: localStorageMock,
+      sessionStorage: sessionStorageMock,
+      Element: window.Element,
+      HTMLElement: window.HTMLElement,
+      HTMLDetailsElement: LinkedomDetailsElement,
+      HTMLButtonElement: window.HTMLButtonElement ?? window.HTMLElement,
+      HTMLHeadingElement: window.HTMLHeadingElement ?? window.HTMLElement,
+      HTMLInputElement: window.HTMLInputElement ?? window.HTMLElement,
+      HTMLMediaElement:
+        (window as unknown as { HTMLMediaElement?: unknown })
+          .HTMLMediaElement ?? class HTMLMediaElement {},
+      SVGElement: window.SVGElement,
+      Node: window.Node,
+      Text: window.Text,
+      Comment: window.Comment,
+      DocumentFragment: window.DocumentFragment,
+      Event,
+      CustomEvent,
+      KeyboardEvent: window.KeyboardEvent ?? Event,
+      MouseEvent: window.MouseEvent ?? Event,
+      MutationObserver: window.MutationObserver,
+      SpeechSynthesisUtterance: MockSpeechSynthesisUtterance,
+      CSS: cssPolyfill,
+      getComputedStyle: computedStyleStub,
+      requestAnimationFrame: (cb: FrameRequestCallback) =>
+        setTimeout(() => cb(Date.now()), 0),
+      cancelAnimationFrame: (id: ReturnType<typeof setTimeout>) =>
+        clearTimeout(id),
+    };
+    for (const [key, value] of Object.entries(domGlobals)) {
+      Object.defineProperty(globalThis, key, {
         configurable: true,
         writable: true,
-        value: 0,
+        value,
+      });
+    }
+
+    const target = document.getElementById('app') as unknown as HTMLElement;
+
+    return {
+      window,
+      document: document as unknown as Document,
+      Event: Event as unknown as typeof globalThis.Event,
+      MouseEvent: (window.MouseEvent ??
+        Event) as unknown as typeof globalThis.MouseEvent,
+      target,
+      mainEl,
+      localStorage: localStorageMock,
+      speechSynthesis,
+      focusCalls,
+      scrollIntoViewCalls,
+      setReducedMotion(next: boolean) {
+        reducedMotion = next;
       },
-      scrollHeight: {
-        configurable: true,
-        get: () => currentScrollHeight,
-        set: (val: number) => {
-          currentScrollHeight = val;
-        },
+      setScrollMarginTop(el: Element, value: string) {
+        scrollMargins.set(el, value);
       },
-      clientHeight: {
-        configurable: true,
-        get: () => currentClientHeight,
-        set: (val: number) => {
-          currentClientHeight = val;
-        },
+      restore() {
+        document.body.innerHTML = '';
+        activeEl = document.body;
       },
-    });
-    attachRect(mainEl, { top: 0, height: 800, bottom: 800 });
-    mainEl.scrollTo = vi.fn((opts?: ScrollToOptions | number, y?: number) => {
-      if (typeof opts === 'number') {
-        currentScrollTop = y ?? 0;
-      } else if (opts && typeof opts.top === 'number') {
-        currentScrollTop = opts.top;
-      }
-    });
+    };
   }
 
-  const domGlobals: Record<string, unknown> = {
-    window,
-    document,
-    location: locationUrl,
-    navigator: { onLine: true, userAgent: 'node' },
-    localStorage: localStorageMock,
-    sessionStorage: sessionStorageMock,
-    Element: window.Element,
-    HTMLElement: window.HTMLElement,
-    HTMLDetailsElement: LinkedomDetailsElement,
-    HTMLButtonElement: window.HTMLButtonElement ?? window.HTMLElement,
-    HTMLHeadingElement: window.HTMLHeadingElement ?? window.HTMLElement,
-    HTMLInputElement: window.HTMLInputElement ?? window.HTMLElement,
-    HTMLMediaElement:
-      (window as unknown as { HTMLMediaElement?: unknown }).HTMLMediaElement ??
-      class HTMLMediaElement {},
-    SVGElement: window.SVGElement,
-    Node: window.Node,
-    Text: window.Text,
-    Comment: window.Comment,
-    DocumentFragment: window.DocumentFragment,
-    Event,
-    CustomEvent,
-    KeyboardEvent: window.KeyboardEvent ?? Event,
-    MouseEvent: window.MouseEvent ?? Event,
-    MutationObserver: window.MutationObserver,
-    SpeechSynthesisUtterance: MockSpeechSynthesisUtterance,
-    CSS: cssPolyfill,
-    getComputedStyle: computedStyleStub,
-    requestAnimationFrame: (cb: FrameRequestCallback) =>
-      setTimeout(() => cb(Date.now()), 0),
-    cancelAnimationFrame: (id: ReturnType<typeof setTimeout>) =>
-      clearTimeout(id),
-  };
-  for (const [key, value] of Object.entries(domGlobals)) {
-    Object.defineProperty(globalThis, key, {
-      configurable: true,
-      writable: true,
-      value,
-    });
-  }
-
-  const target = document.getElementById('app') as unknown as HTMLElement;
+  prepareMount();
 
   return {
-    window,
-    document: document as unknown as Document,
-    Event: Event as unknown as typeof globalThis.Event,
-    MouseEvent: (window.MouseEvent ??
-      Event) as unknown as typeof globalThis.MouseEvent,
-    target,
-    mainEl,
-    localStorage: localStorageMock,
-    speechSynthesis,
-    focusCalls,
-    scrollIntoViewCalls,
-    setReducedMotion(next: boolean) {
-      reducedMotion = next;
-    },
-    setScrollMarginTop(el: Element, value: string) {
-      scrollMargins.set(el, value);
-    },
-    restore() {
+    prepareMount,
+    restoreAll() {
       for (const key of GLOBAL_DOM_KEYS) {
         const desc = savedDescriptors.get(key);
         if (desc) {
@@ -589,145 +621,12 @@ function installReaderDom(options?: {
 }
 
 describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity', () => {
-  let tempDir = '';
-  let bundlePath = '';
+  let suiteDom: ReturnType<typeof createSuiteReaderDom>;
   const cleanupFns: Array<() => Promise<void> | void> = [];
 
-  beforeAll(async () => {
-    tempDir = mkdtempSync(join(tmpdir(), 'fmm-reader-page-test-'));
-    bundlePath = join(tempDir, 'reader-page-bundle.mjs');
-    const pagePath = resolve(
-      process.cwd(),
-      'src/routes/articles/[id]/+page.svelte',
-    );
-    const reactivePropsPath = join(tempDir, 'reactive-props.svelte.ts');
-    writeFileSync(
-      reactivePropsPath,
-      `
-        export function createReactivePageProps(initialData: Record<string, unknown>) {
-          let currentData = $state(initialData);
-          return {
-            props: {
-              get data() {
-                return currentData;
-              },
-            },
-            setData(nextData: Record<string, unknown>) {
-              currentData = nextData;
-            },
-          };
-        }
-      `,
-      'utf8',
-    );
-    const wrapperSource = `
-      import { mount, unmount, flushSync, tick } from 'svelte';
-      import Page from ${JSON.stringify(pagePath)};
-      import { SHORTCUT_SHELL_CONTEXT_KEY } from '#lib/utils/keyboard-shortcuts.ts';
-      import { getToasts, removeToast } from '#lib/stores/toast.svelte.ts';
-      import { createReactivePageProps } from ${JSON.stringify(reactivePropsPath)};
-      export {
-        mount,
-        unmount,
-        flushSync,
-        tick,
-        Page,
-        SHORTCUT_SHELL_CONTEXT_KEY,
-        getToasts,
-        removeToast,
-        createReactivePageProps,
-      };
-    `;
-
-    const result = await build({
-      stdin: {
-        contents: wrapperSource,
-        resolveDir: process.cwd(),
-        loader: 'ts',
-      },
-      bundle: true,
-      write: false,
-      format: 'esm',
-      platform: 'browser',
-      conditions: ['browser', 'svelte'],
-      plugins: [
-        {
-          name: 'sveltekit-app-stubs',
-          setup(builder) {
-            builder.onResolve(
-              { filter: /^\$app\/(navigation|state)$/ },
-              (args) => ({
-                path: args.path,
-                namespace: 'sveltekit-app-stub',
-              }),
-            );
-            builder.onLoad(
-              { filter: /.*/, namespace: 'sveltekit-app-stub' },
-              (args) => {
-                if (args.path === '$app/navigation') {
-                  return {
-                    contents: `
-                      export const beforeNavigate = (...a) => globalThis.__readerPageTestMocks.beforeNavigate(...a);
-                      export const goto = (...a) => globalThis.__readerPageTestMocks.goto(...a);
-                      export const invalidate = (...a) => globalThis.__readerPageTestMocks.invalidate(...a);
-                      export const refreshAll = (...a) => globalThis.__readerPageTestMocks.refreshAll(...a);
-                    `,
-                    loader: 'js',
-                  };
-                }
-                return {
-                  contents: `
-                    export const page = {
-                      get url() { return globalThis.__readerPageTestMocks.page.url; },
-                      get data() { return globalThis.__readerPageTestMocks.page.data; },
-                    };
-                  `,
-                  loader: 'js',
-                };
-              },
-            );
-          },
-        },
-        {
-          name: 'svelte-client-compiler',
-          setup(builder) {
-            builder.onLoad({ filter: /\.svelte\.(js|ts)$/ }, async (args) => {
-              const source = readFileSync(args.path, 'utf8');
-              const stripped = args.path.endsWith('.ts')
-                ? (await transform(source, { loader: 'ts' })).code
-                : source;
-              const compiled = compileModule(stripped, {
-                filename: args.path,
-                generate: 'client',
-              });
-              return {
-                contents: compiled.js.code,
-                loader: 'js',
-                resolveDir: process.cwd(),
-              };
-            });
-            builder.onLoad({ filter: /\.svelte$/ }, async (args) => {
-              const source = readFileSync(args.path, 'utf8');
-              const preprocessed = await preprocess(source, vitePreprocess(), {
-                filename: args.path,
-              });
-              const compiled = compile(preprocessed.code, {
-                filename: args.path,
-                generate: 'client',
-                css: 'injected',
-              });
-              return {
-                contents: compiled.js.code.replaceAll('<!>', '<!---->'),
-                loader: 'js',
-              };
-            });
-          },
-        },
-      ],
-    });
-
-    writeFileSync(bundlePath, result.outputFiles[0].text, 'utf8');
-  }, 30_000);
+  beforeAll(() => {
+    suiteDom = createSuiteReaderDom();
+  });
 
   afterEach(async () => {
     while (cleanupFns.length > 0) {
@@ -735,13 +634,11 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
       await fn?.();
     }
     globalThis.__readerPageTestMocks = undefined;
-    vi.unstubAllGlobals();
   });
 
   afterAll(() => {
-    if (tempDir) {
-      rmSync(tempDir, { recursive: true, force: true });
-    }
+    suiteDom?.restoreAll();
+    vi.unstubAllGlobals();
   });
 
   async function mountReaderPage(options?: {
@@ -763,7 +660,7 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
       init?: RequestInit,
     ) => Promise<Response>;
   }) {
-    const dom = installReaderDom({
+    const dom = suiteDom.prepareMount({
       withMain: options?.withMain,
       prefersReducedMotion: options?.prefersReducedMotion,
     });
@@ -801,12 +698,8 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
     );
     vi.stubGlobal('fetch', fetchMock);
 
-    const clientBundle = (await import(
-      `${pathToFileURL(bundlePath).href}?t=${Date.now()}-${Math.random()}`
-    )) as ClientBundleModule;
-
-    for (const existing of [...clientBundle.getToasts()]) {
-      clientBundle.removeToast(existing.id);
+    for (const existing of [...getToasts()]) {
+      removeToast(existing.id);
     }
 
     let registeredViewHandler: {
@@ -828,7 +721,7 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
             '<p>Second spoken paragraph with additional detail.</p>',
           ].join('');
 
-    const reactiveState = clientBundle.createReactivePageProps({
+    const reactiveState = createReactivePageProps({
       article: {
         id: 'art-1',
         url: 'https://example.com/posts/art-1',
@@ -852,7 +745,7 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
 
     const context = new Map<unknown, unknown>([
       [
-        clientBundle.SHORTCUT_SHELL_CONTEXT_KEY,
+        SHORTCUT_SHELL_CONTEXT_KEY,
         {
           registerViewHandler(handler: typeof registeredViewHandler) {
             registeredViewHandler = handler;
@@ -868,25 +761,25 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
     ]);
 
     let unmounted = false;
-    const instance = clientBundle.mount(clientBundle.Page, {
+    const instance = mount(Page, {
       target: dom.target,
-      props: reactiveState.props,
+      props: reactiveState.props as any,
       context,
     });
     const unmountPage = async () => {
       if (unmounted) return;
       unmounted = true;
-      await clientBundle.unmount(instance);
+      await unmount(instance);
     };
     cleanupFns.push(unmountPage);
 
     async function flushUi() {
-      clientBundle.flushSync();
+      flushSync();
       for (let i = 0; i < 4; i++) {
-        await clientBundle.tick();
+        await tick();
         await Promise.resolve();
       }
-      clientBundle.flushSync();
+      flushSync();
     }
 
     function dispatchPrimaryClick(el: Element) {
@@ -937,7 +830,7 @@ describe('Reader +page.svelte deduplicated TTS controls and scroll helper parity
         registeredViewHandler?.onEscape?.(event) ?? false,
       setPageData: reactiveState.setData,
       unmountPage,
-      getToasts: clientBundle.getToasts,
+      getToasts,
       focusMainContent,
     };
   }

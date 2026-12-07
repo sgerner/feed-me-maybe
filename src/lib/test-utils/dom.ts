@@ -189,7 +189,21 @@ const getComputedStyle = () =>
     getPropertyValue: () => '',
   }) as unknown as CSSStyleDeclaration;
 
+const defaultLocation = new URL('http://localhost/') as unknown as Location;
+const defaultHistory = {
+  length: 1,
+  state: null,
+  scrollRestoration: 'auto' as ScrollRestoration,
+  pushState: () => undefined,
+  replaceState: () => undefined,
+  back: () => undefined,
+  forward: () => undefined,
+  go: () => undefined,
+} as unknown as History;
+
 Object.assign(win, {
+  location: defaultLocation,
+  history: defaultHistory,
   requestAnimationFrame,
   cancelAnimationFrame,
   matchMedia,
@@ -199,6 +213,8 @@ Object.assign(win, {
 const overrides: Record<string, unknown> = {
   window: win,
   document: doc,
+  location: defaultLocation,
+  history: defaultHistory,
   navigator: {
     userAgent: 'Linkedom',
     onLine: true,

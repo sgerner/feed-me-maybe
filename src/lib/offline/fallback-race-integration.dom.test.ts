@@ -1,11 +1,8 @@
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
 import * as devalue from 'devalue';
 import { parseHTML } from 'linkedom';
-import { compile, compileModule, preprocess } from 'svelte/compiler';
-import { vitePreprocess } from '@sveltejs/vite-plugin-svelte';
+import { flushSync, mount, tick, unmount } from 'svelte';
 import {
   afterAll,
   afterEach,
@@ -17,6 +14,10 @@ import {
   vi,
   type Mock,
 } from 'vitest';
+import { createReactiveBox } from '#lib/test-utils/reactive-props.svelte.ts';
+import HomeHostComponent from '../../routes/+page.svelte';
+import InboxHostComponent from '../../routes/inbox/+page.svelte';
+import SavedHostComponent from '../../routes/saved/+page.svelte';
 
 const harness = vi.hoisted(() => {
   const stores = new Map<string, Map<string, unknown>>();
@@ -198,28 +199,9 @@ vi.mock('@vite-pwa/workbox-swkit/routing', () => ({
   ),
 }));
 
-import * as categoryModule from '#lib/category.ts';
-import * as articleCardModule from '#lib/client/article-card.ts';
-import * as articleListPaginationModule from '#lib/client/article-list-pagination.ts';
 import * as authModule from '#lib/client/auth.ts';
-import * as csrfModule from '#lib/client/csrf.ts';
-import * as liveArticlesModule from '#lib/client/live-articles.ts';
-import * as openArticleModule from '#lib/client/open-article.ts';
-import * as triageModule from '#lib/client/triage.ts';
-import * as articleSortModule from '#lib/constants/article-sort.ts';
-import * as feedsModule from '#lib/feeds.ts';
 import * as offlineIndexModule from '#lib/offline/index.ts';
-import * as offlineTypesModule from '#lib/offline/types.ts';
-import * as readerQueueModule from '#lib/reader-queue.ts';
-import * as searchQueryModule from '#lib/search-query.ts';
-import * as articleCardUiModule from '#lib/utils/article-card-ui.ts';
-import * as articleLinksModule from '#lib/utils/article-links.ts';
-import * as disclosureMenuModule from '#lib/utils/disclosure-menu.ts';
-import * as focusModule from '#lib/utils/focus.ts';
-import * as formatModule from '#lib/utils/format.ts';
-import * as keyboardShortcutsModule from '#lib/utils/keyboard-shortcuts.ts';
-import * as sidebarStateModule from '#lib/utils/sidebar-state.ts';
-import * as toggleButtonModule from '#lib/utils/toggle-button.ts';
+import type * as offlineTypesModule from '#lib/offline/types.ts';
 
 type BuildOfflineSvelteKitDataResponse = (
   url: URL,
@@ -394,24 +376,115 @@ function createDomEnvironment() {
 }
 
 const repoRoot = process.cwd();
-let tempDir = '';
-let svelteClient: typeof import('svelte');
-let appStateClient: {
-  page: {
-    data: Record<string, unknown>;
-    url: URL;
-  };
-  setPageState: (next: {
-    data?: Record<string, unknown>;
-    url?: string | URL;
-  }) => void;
-};
-let SavedHostComponent: Parameters<typeof import('svelte').mount>[0];
-let InboxHostComponent: Parameters<typeof import('svelte').mount>[0];
-let HomeHostComponent: Parameters<typeof import('svelte').mount>[0];
 
-type HostHandle<T> = {
+const pageDataBox = createReactiveBox<Record<string, unknown>>({
+  sessionId: 'live-session',
+  userId: 'admin',
+  feeds: [],
+  totalFeeds: 1,
+  pausedFeeds: 0,
+  feedCategories: ['Tech', 'News'],
+});
+const pageUrlBox = createReactiveBox<URL>(
+  new URL('https://reader.example.com/saved'),
+);
+
+const appStateClient = {
+  page: {
+    get data() {
+      return pageDataBox.current;
+    },
+    get url() {
+      return pageUrlBox.current;
+    },
+  },
+  setPageState(next: { data?: Record<string, unknown>; url?: string | URL }) {
+    if (next.data !== undefined) pageDataBox.current = next.data;
+    if (next.url !== undefined) {
+      pageUrlBox.current =
+        next.url instanceof URL ? next.url : new URL(String(next.url));
+    }
+  },
+};
+
+vi.mock('svelte/transition', () => ({
+  fade: () => ({ duration: 0 }),
+  fly: () => ({ duration: 0 }),
+}));
+
+vi.mock('$app/state', () => ({
+  page: {
+    get data() {
+      return pageDataBox.current;
+    },
+    get url() {
+      return pageUrlBox.current;
+    },
+  },
+}));
+
+vi.mock('$app/navigation', () => ({
+  goto: (url: string | URL, opts?: Record<string, unknown>) =>
+    (harness.navMocks.goto as (...args: unknown[]) => unknown)(url, opts),
+  invalidate: (resource?: unknown) =>
+    (harness.navMocks.invalidate as (...args: unknown[]) => unknown)(resource),
+  refreshAll: () =>
+    (harness.navMocks.refreshAll as (...args: unknown[]) => unknown)(),
+}));
+
+vi.mock('#lib/stores/toast.svelte.ts', () => ({
+  get toasts() {
+    return harness.toastMocks.toasts;
+  },
+  addToast: (...args: Parameters<typeof harness.toastMocks.addToast>) =>
+    harness.toastMocks.addToast(...args),
+  getToasts: () => harness.toastMocks.getToasts(),
+  removeToast: (...args: Parameters<typeof harness.toastMocks.removeToast>) =>
+    harness.toastMocks.removeToast(...args),
+  pauseToast: () => harness.toastMocks.pauseToast(),
+  resumeToast: () => harness.toastMocks.resumeToast(),
+}));
+
+vi.mock('#lib/feeds.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('#lib/feeds.ts')>();
+  return {
+    ...actual,
+    syncFeeds: vi.fn(async () => true),
+  };
+});
+
+type HostHandle<T> = Record<string, unknown> & {
   setData: (next: T) => void;
+};
+
+const svelteClient = {
+  mount<T>(
+    component: any,
+    options: {
+      target: Element;
+      props?: { initialData?: T };
+      context?: Map<unknown, unknown>;
+    },
+  ): HostHandle<T> {
+    const dataBox = createReactiveBox(options.props?.initialData as T);
+    const instance = mount(component, {
+      target: options.target,
+      props: {
+        get data() {
+          return dataBox.current;
+        },
+      } as any,
+      context: options.context,
+    });
+    return Object.assign(instance, {
+      setData(next: T) {
+        dataBox.current = next;
+      },
+    }) as HostHandle<T>;
+  },
+  unmount,
+  flushSync,
+  tick,
 };
 
 describe('#142/#149/#249/#146 stale-fallback race, reconnect, and logout integration', () => {
@@ -551,343 +624,13 @@ describe('#142/#149/#249/#146 stale-fallback race, reconnect, and logout integra
     vi.stubGlobal('dispatchEvent', origDispatch);
   }
 
-  beforeAll(async () => {
+  beforeAll(() => {
     dom = createDomEnvironment();
     installDomGlobals();
-
-    globalThis.__fallbackRaceBridge = {
-      navigation: harness.navMocks,
-      toast: harness.toastMocks,
-      feeds: { ...feedsModule, syncFeeds: vi.fn(async () => true) },
-      category: categoryModule,
-      articleCard: articleCardModule,
-      articleListPagination: articleListPaginationModule,
-      auth: authModule,
-      csrf: csrfModule,
-      liveArticles: liveArticlesModule,
-      openArticle: openArticleModule,
-      triage: triageModule,
-      articleSort: articleSortModule,
-      offlineIndex: offlineIndexModule,
-      offlineTypes: offlineTypesModule,
-      readerQueue: readerQueueModule,
-      searchQuery: searchQueryModule,
-      articleCardUi: articleCardUiModule,
-      articleLinks: articleLinksModule,
-      disclosureMenu: disclosureMenuModule,
-      focus: focusModule,
-      format: formatModule,
-      keyboardShortcuts: keyboardShortcutsModule,
-      sidebarState: sidebarStateModule,
-      toggleButton: toggleButtonModule,
-    };
-
-    const svelteUrls = {
-      client: pathToFileURL(
-        path.join(repoRoot, 'node_modules/svelte/src/index-client.js'),
-      ).href,
-      internalClient: pathToFileURL(
-        path.join(repoRoot, 'node_modules/svelte/src/internal/client/index.js'),
-      ).href,
-      initOps: pathToFileURL(
-        path.join(
-          repoRoot,
-          'node_modules/svelte/src/internal/init-operations.js',
-        ),
-      ).href,
-      disclose: pathToFileURL(
-        path.join(
-          repoRoot,
-          'node_modules/svelte/src/internal/disclose-version.js',
-        ),
-      ).href,
-      reactivity: pathToFileURL(
-        path.join(
-          repoRoot,
-          'node_modules/svelte/src/reactivity/index-client.js',
-        ),
-      ).href,
-    };
-
-    svelteClient = (await import(svelteUrls.client)) as typeof import('svelte');
-    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fallback-race-int-'));
-
-    const rewriteSvelteRuntimeImports = (code: string) =>
-      code
-        .replace(
-          /from\s+['"]svelte\/internal\/init-operations['"]/g,
-          `from ${JSON.stringify(svelteUrls.initOps)}`,
-        )
-        .replace(
-          /import\s+['"]svelte\/internal\/init-operations['"]/g,
-          `import ${JSON.stringify(svelteUrls.initOps)}`,
-        )
-        .replace(
-          /import\s+['"]svelte\/internal\/disclose-version['"]/g,
-          `import ${JSON.stringify(svelteUrls.disclose)}`,
-        )
-        .replace(
-          /from\s+['"]svelte\/internal\/client['"]/g,
-          `from ${JSON.stringify(svelteUrls.internalClient)}`,
-        )
-        .replace(
-          /from\s+['"]svelte['"]/g,
-          `from ${JSON.stringify(svelteUrls.client)}`,
-        )
-        .replace(
-          /from\s+['"]svelte\/reactivity['"]/g,
-          `from ${JSON.stringify(svelteUrls.reactivity)}`,
-        );
-
-    // Compile reactive $app/state client module using Svelte 5 runes
-    const appStateCompiled = compileModule(
-      `
-      let currentData = $state({
-        sessionId: 'live-session',
-        userId: 'admin',
-        feeds: [],
-        totalFeeds: 1,
-        pausedFeeds: 0,
-        feedCategories: ['Tech', 'News'],
-      });
-      let currentUrl = $state(new URL('https://reader.example.com/saved'));
-
-      export const page = {
-        get data() {
-          return currentData;
-        },
-        get url() {
-          return currentUrl;
-        },
-      };
-
-      export function setPageState(next) {
-        if (next.data !== undefined) currentData = next.data;
-        if (next.url !== undefined) {
-          currentUrl = next.url instanceof URL ? next.url : new URL(String(next.url));
-        }
-      }
-      `,
-      { filename: 'app-state.svelte.js', generate: 'client' },
-    );
-    const appStatePath = path.join(tempDir, 'app-state.mjs');
-    fs.writeFileSync(
-      appStatePath,
-      rewriteSvelteRuntimeImports(appStateCompiled.js.code),
-      'utf8',
-    );
-    const appStateUrl = pathToFileURL(appStatePath).href;
-    appStateClient = (await import(appStateUrl)) as typeof appStateClient;
-
-    const writeBridgeModule = (fileName: string, bridgeKey: string) => {
-      const modObj = globalThis.__fallbackRaceBridge![bridgeKey] as Record<
-        string,
-        unknown
-      >;
-      const lines = Object.keys(modObj).map((key) =>
-        typeof modObj[key] === 'function'
-          ? `export const ${key} = (...args) => globalThis.__fallbackRaceBridge[${JSON.stringify(bridgeKey)}][${JSON.stringify(key)}](...args);`
-          : `export const ${key} = globalThis.__fallbackRaceBridge[${JSON.stringify(bridgeKey)}][${JSON.stringify(key)}];`,
-      );
-      const target = path.join(tempDir, fileName);
-      fs.writeFileSync(target, lines.join('\n'), 'utf8');
-      return pathToFileURL(target).href;
-    };
-
-    const transitionsPath = path.join(tempDir, 'transitions.mjs');
-    fs.writeFileSync(
-      transitionsPath,
-      'export const fade = () => ({ duration: 0 });\nexport const fly = () => ({ duration: 0 });\n',
-      'utf8',
-    );
-
-    const moduleMap: Record<string, string> = {
-      'svelte/transition': pathToFileURL(transitionsPath).href,
-      '$app/state': appStateUrl,
-      '$app/navigation': writeBridgeModule('navigation.mjs', 'navigation'),
-      '#lib/stores/toast.svelte.ts': writeBridgeModule('toast.mjs', 'toast'),
-      '#lib/feeds.ts': writeBridgeModule('feeds.mjs', 'feeds'),
-      '#lib/category.ts': writeBridgeModule('category.mjs', 'category'),
-      '#lib/client/article-card.ts': writeBridgeModule(
-        'article-card.mjs',
-        'articleCard',
-      ),
-      '#lib/client/article-list-pagination.ts': writeBridgeModule(
-        'article-list-pagination.mjs',
-        'articleListPagination',
-      ),
-      '#lib/client/auth.ts': writeBridgeModule('auth.mjs', 'auth'),
-      '#lib/client/csrf.ts': writeBridgeModule('csrf.mjs', 'csrf'),
-      '#lib/client/live-articles.ts': writeBridgeModule(
-        'live-articles.mjs',
-        'liveArticles',
-      ),
-      '#lib/client/open-article.ts': writeBridgeModule(
-        'open-article.mjs',
-        'openArticle',
-      ),
-      '#lib/client/triage.ts': writeBridgeModule('triage.mjs', 'triage'),
-      '#lib/constants/article-sort.ts': writeBridgeModule(
-        'article-sort.mjs',
-        'articleSort',
-      ),
-      '#lib/offline/index.ts': writeBridgeModule(
-        'offline-index.mjs',
-        'offlineIndex',
-      ),
-      '#lib/offline/types.ts': writeBridgeModule(
-        'offline-types.mjs',
-        'offlineTypes',
-      ),
-      '#lib/reader-queue.ts': writeBridgeModule(
-        'reader-queue.mjs',
-        'readerQueue',
-      ),
-      '#lib/search-query.ts': writeBridgeModule(
-        'search-query.mjs',
-        'searchQuery',
-      ),
-      '#lib/utils/article-card-ui.ts': writeBridgeModule(
-        'article-card-ui.mjs',
-        'articleCardUi',
-      ),
-      '#lib/utils/article-links.ts': writeBridgeModule(
-        'article-links.mjs',
-        'articleLinks',
-      ),
-      '#lib/utils/disclosure-menu.ts': writeBridgeModule(
-        'disclosure-menu.mjs',
-        'disclosureMenu',
-      ),
-      '#lib/utils/focus.ts': writeBridgeModule('focus.mjs', 'focus'),
-      '#lib/utils/format.ts': writeBridgeModule('format.mjs', 'format'),
-      '#lib/utils/keyboard-shortcuts.ts': writeBridgeModule(
-        'keyboard-shortcuts.mjs',
-        'keyboardShortcuts',
-      ),
-      '#lib/utils/sidebar-state.ts': writeBridgeModule(
-        'sidebar-state.mjs',
-        'sidebarState',
-      ),
-      '#lib/utils/toggle-button.ts': writeBridgeModule(
-        'toggle-button.mjs',
-        'toggleButton',
-      ),
-    };
-
-    const compileSvelteComponent = async (
-      relPath: string,
-      outName: string,
-    ): Promise<string> => {
-      const absPath = path.join(repoRoot, relPath);
-      const raw = fs.readFileSync(absPath, 'utf8');
-      const pre = await preprocess(raw, vitePreprocess(), {
-        filename: absPath,
-      });
-      const compiled = compile(pre.code, {
-        filename: absPath,
-        generate: 'client',
-      });
-      let code = rewriteSvelteRuntimeImports(compiled.js.code);
-      for (const [specifier, resolvedUrl] of Object.entries(moduleMap)) {
-        const escaped = specifier.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        code = code.replace(
-          new RegExp(`from\\s+['"]${escaped}['"]`, 'g'),
-          `from ${JSON.stringify(resolvedUrl)}`,
-        );
-      }
-      const outPath = path.join(tempDir, outName);
-      fs.writeFileSync(outPath, code, 'utf8');
-      return pathToFileURL(outPath).href;
-    };
-
-    moduleMap['#lib/components/ArticleSortPills.svelte'] =
-      await compileSvelteComponent(
-        'src/lib/components/ArticleSortPills.svelte',
-        'ArticleSortPills.mjs',
-      );
-    moduleMap['#lib/components/StreamHeader.svelte'] =
-      await compileSvelteComponent(
-        'src/lib/components/StreamHeader.svelte',
-        'StreamHeader.mjs',
-      );
-    moduleMap['#lib/components/FeedToolbar.svelte'] =
-      await compileSvelteComponent(
-        'src/lib/components/FeedToolbar.svelte',
-        'FeedToolbar.mjs',
-      );
-    moduleMap['#lib/components/PullToRefresh.svelte'] =
-      await compileSvelteComponent(
-        'src/lib/components/PullToRefresh.svelte',
-        'PullToRefresh.mjs',
-      );
-    moduleMap['#lib/components/ToggleButton.svelte'] =
-      await compileSvelteComponent(
-        'src/lib/components/ToggleButton.svelte',
-        'ToggleButton.mjs',
-      );
-    moduleMap['#lib/components/PaginationControl.svelte'] =
-      await compileSvelteComponent(
-        'src/lib/components/PaginationControl.svelte',
-        'PaginationControl.mjs',
-      );
-    moduleMap['#lib/components/ArticleList.svelte'] =
-      await compileSvelteComponent(
-        'src/lib/components/ArticleList.svelte',
-        'ArticleList.mjs',
-      );
-
-    const savedPageUrl = await compileSvelteComponent(
-      'src/routes/saved/+page.svelte',
-      'SavedPage.mjs',
-    );
-    const inboxPageUrl = await compileSvelteComponent(
-      'src/routes/inbox/+page.svelte',
-      'InboxPage.mjs',
-    );
-    const homePageUrl = await compileSvelteComponent(
-      'src/routes/+page.svelte',
-      'HomePage.mjs',
-    );
-
-    const compileHost = async (targetUrl: string, outName: string) => {
-      const hostSource = `
-        <script>
-          import TargetPage from ${JSON.stringify(targetUrl)};
-          let { initialData } = $props();
-          let currentData = $state(initialData);
-          export function setData(next) {
-            currentData = next;
-          }
-        </script>
-        <TargetPage data={currentData} />
-      `;
-      const compiled = compile(hostSource, {
-        filename: outName,
-        generate: 'client',
-      });
-      const outPath = path.join(tempDir, outName);
-      fs.writeFileSync(
-        outPath,
-        rewriteSvelteRuntimeImports(compiled.js.code),
-        'utf8',
-      );
-      const imported = (await import(pathToFileURL(outPath).href)) as {
-        default: Parameters<typeof import('svelte').mount>[0];
-      };
-      return imported.default;
-    };
-
-    SavedHostComponent = await compileHost(savedPageUrl, 'SavedHost.mjs');
-    InboxHostComponent = await compileHost(inboxPageUrl, 'InboxHost.mjs');
-    HomeHostComponent = await compileHost(homePageUrl, 'HomeHost.mjs');
   });
 
   afterAll(() => {
-    if (tempDir) {
-      fs.rmSync(tempDir, { recursive: true, force: true });
-    }
-    delete globalThis.__fallbackRaceBridge;
+    vi.unstubAllGlobals();
   });
 
   beforeEach(() => {

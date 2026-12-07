@@ -1065,3 +1065,824 @@ describe('/search +page.svelte fallback, live updates, pin toggle, and undo dele
     expect(env.document.activeElement).toBe(firstAnchor);
   });
 });
+
+interface Deferred<T> {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+  reject: (reason?: unknown) => void;
+}
+
+function createDeferred<T>(): Deferred<T> {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function makeSearchArticle(overrides: {
+  id: string;
+  feedId: string;
+  feedTitle: string;
+  title?: string;
+}) {
+  return {
+    id: overrides.id,
+    feed_id: overrides.feedId,
+    feed_title: overrides.feedTitle,
+    title: overrides.title ?? `Story ${overrides.id}`,
+    url: `https://example.com/${overrides.id}`,
+    summary: `Summary for ${overrides.id}`,
+    published_at: 1_700_000_000_000,
+    read: false,
+    saved: false,
+    hidden: false,
+  };
+}
+
+describe('/search +page.svelte combobox semantics and loading focus preservation', () => {
+  let env: DomTestEnv;
+  const cleanupFns: Array<() => Promise<void> | void> = [];
+
+  afterEach(async () => {
+    while (cleanupFns.length > 0) {
+      const fn = cleanupFns.pop();
+      await fn?.();
+    }
+    for (const toast of [...getToasts()]) {
+      removeToast(toast.id);
+    }
+    vi.unstubAllGlobals();
+  });
+
+  async function mountSearchPage(
+    options: {
+      initialUrl?: string;
+      onSearchFetch?: (
+        url: string,
+        init?: RequestInit,
+      ) => Promise<Response> | Response;
+    } = {},
+  ) {
+    env = setupDomTestEnv();
+    const { window, document, container } = env;
+
+    // Preserve activeElement + focus/blur event dispatch semantics for combobox tests
+    const prevActiveElementDesc = Object.getOwnPropertyDescriptor(
+      document,
+      'activeElement',
+    );
+    const prevFocus = window.HTMLElement.prototype.focus;
+    const prevBlur = window.HTMLElement.prototype.blur;
+    const prevGetComputedStyle = window.getComputedStyle;
+    const prevRaf = window.requestAnimationFrame;
+    const prevCancelRaf = window.cancelAnimationFrame;
+
+    let activeEl: Element | null = document.body;
+    Object.defineProperty(document, 'activeElement', {
+      configurable: true,
+      get() {
+        if (
+          activeEl &&
+          activeEl.isConnected &&
+          !activeEl.hasAttribute('disabled')
+        ) {
+          return activeEl;
+        }
+        return document.body;
+      },
+    });
+    const setActiveEl = (el: Element | null) => {
+      activeEl = el;
+    };
+    window.HTMLElement.prototype.focus = function (this: HTMLElement) {
+      if (this.hasAttribute('disabled') || !this.isConnected) return;
+      if (activeEl === this) return;
+      const prev = activeEl;
+      setActiveEl(this);
+      if (prev && prev !== document.body && prev.isConnected) {
+        prev.dispatchEvent(new Event('blur', { bubbles: false }));
+      }
+      this.dispatchEvent(new Event('focus', { bubbles: false }));
+    };
+    window.HTMLElement.prototype.blur = function (this: HTMLElement) {
+      if (activeEl === this) {
+        activeEl = document.body;
+        this.dispatchEvent(new Event('blur', { bubbles: false }));
+      }
+    };
+
+    const selectionMap = new WeakMap<
+      object,
+      { start: number | null; end: number | null }
+    >();
+    const inputProto = (window.HTMLInputElement ?? window.HTMLElement)
+      .prototype as HTMLInputElement;
+    Object.defineProperty(inputProto, 'selectionStart', {
+      configurable: true,
+      get(this: HTMLInputElement) {
+        const state = selectionMap.get(this);
+        if (state && state.start !== null) return state.start;
+        return String(this.value ?? '').length;
+      },
+      set(this: HTMLInputElement, value: number | null) {
+        const prev = selectionMap.get(this) ?? { start: null, end: null };
+        selectionMap.set(this, { start: value, end: prev.end ?? value });
+      },
+    });
+    Object.defineProperty(inputProto, 'selectionEnd', {
+      configurable: true,
+      get(this: HTMLInputElement) {
+        const state = selectionMap.get(this);
+        if (state && state.end !== null) return state.end;
+        return String(this.value ?? '').length;
+      },
+      set(this: HTMLInputElement, value: number | null) {
+        const prev = selectionMap.get(this) ?? { start: null, end: null };
+        selectionMap.set(this, { start: prev.start ?? value, end: value });
+      },
+    });
+    inputProto.setSelectionRange = function (
+      this: HTMLInputElement,
+      start: number | null,
+      end: number | null,
+    ) {
+      selectionMap.set(this, { start, end });
+    };
+
+    const selectProto = Object.getPrototypeOf(
+      document.createElement('select'),
+    ) as object;
+    if (!Object.getOwnPropertyDescriptor(selectProto, 'value')?.set) {
+      const selectValues = new WeakMap<object, string>();
+      Object.defineProperty(selectProto, 'value', {
+        configurable: true,
+        get(this: HTMLSelectElement) {
+          if (selectValues.has(this)) return selectValues.get(this)!;
+          const firstOpt = this.querySelector('option');
+          return firstOpt?.getAttribute('value') ?? '';
+        },
+        set(this: HTMLSelectElement, next: unknown) {
+          selectValues.set(this, next == null ? '' : String(next));
+        },
+      });
+    }
+
+    const computedStyleStub = ((el?: Element) => {
+      const isHidden =
+        el instanceof window.HTMLElement &&
+        (el.hasAttribute('hidden') ||
+          (el.getAttribute('class') ?? '').split(/\s+/).includes('hidden'));
+      return {
+        display: isHidden ? 'none' : 'block',
+        visibility: 'visible',
+        opacity: '1',
+        transform: 'none',
+        getPropertyValue: () => '',
+      };
+    }) as unknown as typeof window.getComputedStyle;
+    window.getComputedStyle = computedStyleStub;
+    vi.stubGlobal('getComputedStyle', computedStyleStub);
+
+    const timerRaf = (cb: FrameRequestCallback) =>
+      setTimeout(() => cb(Date.now()), 0) as unknown as number;
+    const timerCancelRaf = (id: number) =>
+      clearTimeout(id as unknown as ReturnType<typeof setTimeout>);
+    window.requestAnimationFrame = timerRaf;
+    window.cancelAnimationFrame = timerCancelRaf;
+    vi.stubGlobal('requestAnimationFrame', timerRaf);
+    vi.stubGlobal('cancelAnimationFrame', timerCancelRaf);
+
+    (
+      window.Element.prototype as unknown as { scrollIntoView?: () => void }
+    ).scrollIntoView ??= () => {};
+
+    const initialUrl = new URL(options.initialUrl ?? 'http://localhost/search');
+    Object.defineProperty(window, 'location', {
+      value: initialUrl,
+      configurable: true,
+      writable: true,
+    });
+    vi.stubGlobal('location', initialUrl);
+    vi.stubGlobal('localStorage', createStorageMock());
+    vi.stubGlobal('sessionStorage', createStorageMock());
+    vi.stubGlobal('navigator', { userAgent: 'node', onLine: true });
+    vi.stubGlobal(
+      'IntersectionObserver',
+      class {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      },
+    );
+
+    const reactivePage = createReactiveBox({
+      url: initialUrl,
+      state: {} as Record<string, unknown>,
+      data: {
+        userId: 'reader-1',
+        feeds: [
+          { id: 'feed-alpha', title: 'Alpha Tech', category: 'Tech' },
+          { id: 'feed-beta', title: 'Beta Science', category: 'Science' },
+        ],
+        feedCategories: ['Science', 'Tech'],
+        savedSearches: [],
+      } as Record<string, unknown>,
+    });
+    Object.defineProperty(pageState, 'page', {
+      get: () => reactivePage.current,
+      configurable: true,
+    });
+
+    navMocks.goto.mockImplementation(async (target: string | URL) => {
+      const resolved = new URL(String(target), 'http://localhost');
+      initialUrl.href = resolved.href;
+      reactivePage.current = { ...reactivePage.current, url: resolved };
+    });
+    navMocks.replaceState.mockImplementation((target: string | URL) => {
+      const resolved = new URL(String(target), 'http://localhost');
+      initialUrl.href = resolved.href;
+      reactivePage.current = { ...reactivePage.current, url: resolved };
+    });
+    navMocks.invalidate.mockReset().mockResolvedValue(undefined);
+    navMocks.refreshAll.mockReset().mockResolvedValue(undefined);
+
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.startsWith('/api/search?') || url === '/api/search') {
+          if (options.onSearchFetch) {
+            return await options.onSearchFetch(url, init);
+          }
+          return Response.json({
+            articles: [],
+            total: 0,
+            nextCursor: null,
+            sort: 'relevance',
+          });
+        }
+        if (url.startsWith('/api/searches')) {
+          return Response.json({ searches: [] });
+        }
+        return Response.json({});
+      },
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    cleanupFns.push(() => {
+      if (prevActiveElementDesc) {
+        Object.defineProperty(document, 'activeElement', prevActiveElementDesc);
+      }
+      window.HTMLElement.prototype.focus = prevFocus;
+      window.HTMLElement.prototype.blur = prevBlur;
+      window.getComputedStyle = prevGetComputedStyle;
+      window.requestAnimationFrame = prevRaf;
+      window.cancelAnimationFrame = prevCancelRaf;
+      env.cleanup();
+    });
+
+    const instance = mount(SearchPage, {
+      target: container,
+      props: { data: { savedSearches: [] } as any },
+    });
+    cleanupFns.push(() => unmount(instance));
+    flushSync();
+
+    const flushUi = async () => {
+      for (let i = 0; i < 6; i += 1) {
+        await Promise.resolve();
+        await new Promise((r) => setTimeout(r, 0));
+      }
+      flushSync();
+    };
+
+    await flushUi();
+
+    const input = document.getElementById(
+      'search-query',
+    ) as HTMLInputElement | null;
+    expect(input).not.toBeNull();
+
+    function typeQuery(value: string) {
+      input!.value = value;
+      input!.setSelectionRange(value.length, value.length);
+      input!.dispatchEvent(new Event('input', { bubbles: true }));
+      flushSync();
+    }
+
+    function pressKey(key: string) {
+      const event = Object.assign(
+        new Event('keydown', { bubbles: true, cancelable: true }),
+        { key },
+      );
+      input!.dispatchEvent(event);
+      flushSync();
+      return event;
+    }
+
+    return {
+      document,
+      fetchMock,
+      flushUi,
+      input: input!,
+      typeQuery,
+      pressKey,
+    };
+  }
+
+  it('keeps non-option Operators label outside role="listbox", sets aria-haspopup="listbox", and assigns tabindex="-1" to every option', async () => {
+    const { document, input } = await mountSearchPage();
+
+    expect(input.getAttribute('role')).toBe('combobox');
+    expect(input.getAttribute('aria-autocomplete')).toBe('list');
+    expect(input.getAttribute('aria-haspopup')).toBe('listbox');
+    expect(input.getAttribute('aria-controls')).toBe(
+      'search-operator-suggestions',
+    );
+    expect(input.getAttribute('aria-expanded')).toBe('false');
+    expect(input.className).toContain('pr-36');
+
+    const listbox = document.getElementById('search-operator-suggestions');
+    expect(listbox).not.toBeNull();
+    expect(listbox!.getAttribute('role')).toBe('listbox');
+    expect(listbox!.getAttribute('aria-label')).toBe(
+      'Search operator suggestions',
+    );
+    expect(listbox!.className).toContain('flex');
+    expect(listbox!.className).not.toContain('contents');
+    expect(listbox!.children.length).toBe(0);
+
+    // Focusing #search-query opens default operator suggestions.
+    input.focus();
+    flushSync();
+
+    expect(input.getAttribute('aria-expanded')).toBe('true');
+    const wrapper = listbox!.parentElement as HTMLElement | null;
+    expect(wrapper).not.toBeNull();
+    expect(wrapper!.hasAttribute('hidden')).toBe(false);
+    expect(wrapper!.textContent).toContain('Operators:');
+
+    // Every direct child of role="listbox" must be role="option" (SC 1.3.1 / SC 4.1.2 / Failure F15).
+    const children = Array.from(listbox!.children) as HTMLElement[];
+    expect(children.length).toBeGreaterThan(0);
+    for (const child of children) {
+      expect(child.tagName.toUpperCase()).toBe('BUTTON');
+      expect(child.getAttribute('role')).toBe('option');
+      expect(child.getAttribute('tabindex')).toBe('-1');
+      expect(child.tabIndex).toBe(-1);
+      expect(child.textContent).not.toContain('Operators:');
+    }
+  });
+
+  it('dismisses operator suggestions on Escape without losing input focus and reopens via typing for is:, feed:, category:, and after:', async () => {
+    const { document, input, typeQuery, pressKey } = await mountSearchPage();
+
+    input.focus();
+    flushSync();
+    expect(document.activeElement).toBe(input);
+    expect(input.getAttribute('aria-expanded')).toBe('true');
+
+    // Escape dismisses suggestions while keeping #search-query focused.
+    const escEvent = pressKey('Escape');
+    expect(escEvent.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(input);
+    expect(input.getAttribute('aria-expanded')).toBe('false');
+
+    const listbox = document.getElementById('search-operator-suggestions')!;
+    expect(listbox.children.length).toBe(0);
+
+    const expectedByPrefix: Array<{ prefix: string; expectedToken: string }> = [
+      { prefix: 'is:', expectedToken: 'is:unread' },
+      { prefix: 'feed:', expectedToken: 'Alpha Tech' },
+      { prefix: 'category:', expectedToken: 'category:Tech' },
+      { prefix: 'after:', expectedToken: 'after:7d' },
+    ];
+
+    for (const { prefix, expectedToken } of expectedByPrefix) {
+      // Without blurring/refocusing, typing each operator prefix reopens the listbox.
+      typeQuery(prefix);
+      expect(document.activeElement).toBe(input);
+      expect(input.getAttribute('aria-expanded')).toBe('true');
+      expect(listbox.children.length).toBeGreaterThan(0);
+      expect(listbox.textContent).toContain(expectedToken);
+
+      // Dismiss again with Escape to prove subsequent prefixes also reopen cleanly.
+      pressKey('Escape');
+      expect(document.activeElement).toBe(input);
+      expect(input.getAttribute('aria-expanded')).toBe('false');
+      expect(listbox.children.length).toBe(0);
+    }
+  });
+
+  it('reopens dismissed suggestions on ArrowDown/ArrowUp, input click, and applyScope, keeps incomplete operators open, and dismisses on complete selection or submit', async () => {
+    const { document, input, typeQuery, pressKey, flushUi } =
+      await mountSearchPage();
+
+    input.focus();
+    flushSync();
+    pressKey('Escape');
+    expect(input.getAttribute('aria-expanded')).toBe('false');
+
+    // ArrowDown reopens suggestions and sets aria-activedescendant to the first option.
+    pressKey('ArrowDown');
+    expect(input.getAttribute('aria-expanded')).toBe('true');
+    expect(input.getAttribute('aria-activedescendant')).toBe(
+      'search-suggestion-0',
+    );
+
+    // Escape clears active descendant and collapses suggestions.
+    pressKey('Escape');
+    expect(input.getAttribute('aria-expanded')).toBe('false');
+    expect(input.hasAttribute('aria-activedescendant')).toBe(false);
+
+    // ArrowUp reopens suggestions and highlights the last option.
+    pressKey('ArrowUp');
+    const listbox = document.getElementById('search-operator-suggestions')!;
+    const lastIdx = listbox.children.length - 1;
+    expect(input.getAttribute('aria-expanded')).toBe('true');
+    expect(input.getAttribute('aria-activedescendant')).toBe(
+      `search-suggestion-${lastIdx}`,
+    );
+
+    // Escape then clicking the input reopens suggestions.
+    pressKey('Escape');
+    expect(input.getAttribute('aria-expanded')).toBe('false');
+    input.click();
+    flushSync();
+    expect(input.getAttribute('aria-expanded')).toBe('true');
+
+    // Selecting an incomplete operator suggestion (`feed:`) keeps completions open.
+    const feedOption = Array.from(listbox.children).find((el) =>
+      el.textContent?.includes('feed:'),
+    ) as HTMLButtonElement | undefined;
+    expect(feedOption).toBeDefined();
+    feedOption!.click();
+    await flushUi();
+    expect(input.value).toBe('feed:');
+    expect(document.activeElement).toBe(input);
+    expect(input.getAttribute('aria-expanded')).toBe('true');
+    expect(listbox.textContent).toContain('Alpha Tech');
+
+    // Selecting a complete feed suggestion dismisses the listbox and triggers search.
+    const alphaOption = Array.from(listbox.children).find((el) =>
+      el.textContent?.includes('Alpha Tech'),
+    ) as HTMLButtonElement | undefined;
+    expect(alphaOption).toBeDefined();
+    alphaOption!.click();
+    await flushUi();
+    expect(input.getAttribute('aria-expanded')).toBe('false');
+
+    // Type incomplete `is:`, dismiss via Escape while keeping input focused, then use Scope select (`applyScope('title')`).
+    typeQuery('is:');
+    pressKey('Escape');
+    expect(document.activeElement).toBe(input);
+    expect(input.getAttribute('aria-expanded')).toBe('false');
+
+    const scopeSelect = document.getElementById(
+      'search-scope-select',
+    ) as HTMLSelectElement | null;
+    expect(scopeSelect).not.toBeNull();
+    scopeSelect!.value = 'title';
+    scopeSelect!.dispatchEvent(new Event('change', { bubbles: true }));
+    await flushUi();
+    expect(input.value).toBe('is: title:');
+    expect(document.activeElement).toBe(input);
+    // Moving cursor back onto `is:` (index 3) without input/focus/click proves applyScope reset suggestionsDismissed = false.
+    input.setSelectionRange(3, 3);
+    input.dispatchEvent(
+      Object.assign(new Event('keyup', { bubbles: true }), {
+        key: 'ArrowLeft',
+      }),
+    );
+    flushSync();
+    expect(input.getAttribute('aria-expanded')).toBe('true');
+
+    // Submitting the search form dismisses operator suggestions.
+    const form = input.closest('form')!;
+    form.dispatchEvent(
+      new Event('submit', { bubbles: true, cancelable: true }),
+    );
+    await flushUi();
+    expect(input.getAttribute('aria-expanded')).toBe('false');
+  });
+
+  it('preserves focus on the Search submit SpinnerButton throughout loading and completion', async () => {
+    const searchDeferred = createDeferred<Response>();
+    const { document, typeQuery, flushUi } = await mountSearchPage({
+      onSearchFetch: () => searchDeferred.promise,
+    });
+
+    typeQuery('svelte');
+
+    const submitButton = document.getElementById(
+      'search-submit-button',
+    ) as HTMLButtonElement | null;
+    expect(submitButton).not.toBeNull();
+
+    submitButton!.focus();
+    expect(document.activeElement).toBe(submitButton);
+
+    submitButton!.click();
+    flushSync();
+
+    // During loading: aria-disabled + aria-busy instead of native disabled; focus never drops to BODY.
+    expect(submitButton!.hasAttribute('disabled')).toBe(false);
+    expect(submitButton!.getAttribute('aria-disabled')).toBe('true');
+    expect(submitButton!.getAttribute('aria-busy')).toBe('true');
+    expect(submitButton!.textContent).toContain('Searching…');
+    expect(document.activeElement).toBe(submitButton);
+
+    searchDeferred.resolve(
+      Response.json({
+        articles: [
+          makeSearchArticle({
+            id: 'art-1',
+            feedId: 'feed-alpha',
+            feedTitle: 'Alpha Tech',
+          }),
+        ],
+        total: 1,
+        nextCursor: null,
+        sort: 'relevance',
+      }),
+    );
+    await flushUi();
+
+    expect(submitButton!.getAttribute('aria-busy')).toBe('false');
+    expect(submitButton!.getAttribute('aria-disabled')).toBe('false');
+    expect(submitButton!.textContent).toContain('Search');
+    expect(document.activeElement).toBe(submitButton);
+  });
+
+  it('keeps Matching feeds mounted during loading and preserves/restores focus for both filter and exclude ToggleButtons', async () => {
+    let pendingSearch: Deferred<Response> | null = null;
+    const { document, typeQuery, flushUi } = await mountSearchPage({
+      onSearchFetch: () => {
+        if (pendingSearch) return pendingSearch.promise;
+        return Response.json({
+          articles: [
+            makeSearchArticle({
+              id: 'art-alpha',
+              feedId: 'feed-alpha',
+              feedTitle: 'Alpha Tech',
+            }),
+            makeSearchArticle({
+              id: 'art-beta',
+              feedId: 'feed-beta',
+              feedTitle: 'Beta Science',
+            }),
+          ],
+          total: 2,
+          nextCursor: null,
+          sort: 'relevance',
+        });
+      },
+    });
+
+    // Run initial search to populate Matching feeds.
+    typeQuery('science');
+    const submitButton = document.getElementById(
+      'search-submit-button',
+    ) as HTMLButtonElement;
+    submitButton.click();
+    await flushUi();
+
+    const matchingGroup = document.querySelector(
+      '[role="group"][aria-label="Matching feeds"]',
+    );
+    expect(matchingGroup).not.toBeNull();
+
+    // 1. Filter ToggleButton (`#search-source-filter-feed-alpha`)
+    const filterAlpha = document.getElementById(
+      'search-source-filter-feed-alpha',
+    ) as HTMLButtonElement | null;
+    expect(filterAlpha).not.toBeNull();
+    filterAlpha!.focus();
+    expect(document.activeElement).toBe(filterAlpha);
+
+    pendingSearch = createDeferred<Response>();
+    filterAlpha!.click();
+    flushSync();
+
+    // Group and button stay mounted during refresh with aria-busy/aria-disabled; focus stays on filterAlpha.
+    expect(filterAlpha!.isConnected).toBe(true);
+    expect(filterAlpha!.hasAttribute('disabled')).toBe(false);
+    expect(filterAlpha!.getAttribute('aria-busy')).toBe('true');
+    expect(filterAlpha!.getAttribute('aria-disabled')).toBe('true');
+    expect(document.activeElement).toBe(filterAlpha);
+
+    pendingSearch.resolve(
+      Response.json({
+        articles: [
+          makeSearchArticle({
+            id: 'art-alpha',
+            feedId: 'feed-alpha',
+            feedTitle: 'Alpha Tech',
+          }),
+          makeSearchArticle({
+            id: 'art-beta',
+            feedId: 'feed-beta',
+            feedTitle: 'Beta Science',
+          }),
+        ],
+        total: 2,
+        nextCursor: null,
+        sort: 'relevance',
+      }),
+    );
+    pendingSearch = null;
+    await flushUi();
+
+    const filterAlphaAfter = document.getElementById(
+      'search-source-filter-feed-alpha',
+    ) as HTMLButtonElement;
+    expect(filterAlphaAfter.getAttribute('aria-pressed')).toBe('true');
+    expect(filterAlphaAfter.getAttribute('aria-busy')).toBe('false');
+    expect(document.activeElement).toBe(filterAlphaAfter);
+
+    // 2. Exclude ToggleButton (`#search-source-exclude-feed-alpha`)
+    const excludeAlpha = document.getElementById(
+      'search-source-exclude-feed-alpha',
+    ) as HTMLButtonElement | null;
+    expect(excludeAlpha).not.toBeNull();
+    excludeAlpha!.focus();
+    expect(document.activeElement).toBe(excludeAlpha);
+
+    pendingSearch = createDeferred<Response>();
+    excludeAlpha!.click();
+    flushSync();
+
+    // During loading, exclude button remains mounted and focused.
+    expect(excludeAlpha!.isConnected).toBe(true);
+    expect(excludeAlpha!.hasAttribute('disabled')).toBe(false);
+    expect(excludeAlpha!.getAttribute('aria-busy')).toBe('true');
+    expect(excludeAlpha!.getAttribute('aria-disabled')).toBe('true');
+    expect(document.activeElement).toBe(excludeAlpha);
+
+    // Resolve with Alpha excluded so `#search-source-exclude-feed-alpha` unmounts;
+    // createFocusGuard restores focus to the remaining feed pill (`#search-source-filter-feed-beta`).
+    pendingSearch.resolve(
+      Response.json({
+        articles: [
+          makeSearchArticle({
+            id: 'art-beta',
+            feedId: 'feed-beta',
+            feedTitle: 'Beta Science',
+          }),
+        ],
+        total: 1,
+        nextCursor: null,
+        sort: 'relevance',
+      }),
+    );
+    pendingSearch = null;
+    await flushUi();
+
+    expect(
+      document.getElementById('search-source-exclude-feed-alpha'),
+    ).toBeNull();
+    const filterBeta = document.getElementById(
+      'search-source-filter-feed-beta',
+    );
+    expect(filterBeta).not.toBeNull();
+    expect(document.activeElement).toBe(filterBeta);
+    expect(document.activeElement).not.toBe(document.body);
+  });
+
+  it('keeps error card mounted during Try again retry, preserves focus on repeated failure, and restores focus on recovery without stale retries stealing focus', async () => {
+    let nextResponse: () => Promise<Response> | Response = () =>
+      new Response(JSON.stringify({ error: 'Search backend unavailable.' }), {
+        status: 503,
+        headers: { 'Content-Type': 'application/json' },
+      });
+
+    const { document, input, typeQuery, flushUi } = await mountSearchPage({
+      onSearchFetch: () => nextResponse(),
+    });
+
+    typeQuery('resilience');
+    const submitButton = document.getElementById(
+      'search-submit-button',
+    ) as HTMLButtonElement;
+    submitButton.click();
+    await flushUi();
+
+    const retryButton = document.getElementById(
+      'search-retry-button',
+    ) as HTMLButtonElement | null;
+    expect(retryButton).not.toBeNull();
+    expect(retryButton!.textContent).toContain('Try again');
+
+    // 1. Retry while focused on #search-retry-button -> stays mounted with "Retrying…" and retains focus on repeated failure.
+    retryButton!.focus();
+    expect(document.activeElement).toBe(retryButton);
+
+    const retryFailDeferred = createDeferred<Response>();
+    nextResponse = () => retryFailDeferred.promise;
+
+    retryButton!.click();
+    flushSync();
+
+    expect(retryButton!.isConnected).toBe(true);
+    expect(retryButton!.hasAttribute('disabled')).toBe(false);
+    expect(retryButton!.getAttribute('aria-busy')).toBe('true');
+    expect(retryButton!.getAttribute('aria-disabled')).toBe('true');
+    expect(retryButton!.textContent).toContain('Retrying…');
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain(
+      'Search backend unavailable.',
+    );
+    expect(document.activeElement).toBe(retryButton);
+
+    retryFailDeferred.resolve(
+      new Response(JSON.stringify({ error: 'Still unavailable.' }), {
+        status: 503,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    await flushUi();
+
+    expect(retryButton!.getAttribute('aria-busy')).toBe('false');
+    expect(retryButton!.textContent).toContain('Try again');
+    expect(document.activeElement).toBe(retryButton);
+
+    // 2. Superseded retry guard: start retry #1, then move focus to #search-query and start a newer search #2.
+    const staleRetryDeferred = createDeferred<Response>();
+    nextResponse = () => staleRetryDeferred.promise;
+    retryButton!.click();
+    flushSync();
+
+    // User moves focus to #search-query and triggers a newer search via scope/filter.
+    const newerSearchDeferred = createDeferred<Response>();
+    nextResponse = () => newerSearchDeferred.promise;
+    input.focus();
+    const unreadChip = Array.from(
+      document.querySelectorAll<HTMLButtonElement>(
+        '[aria-label="Article status"] button',
+      ),
+    ).find((btn) => btn.textContent?.trim() === 'Unread');
+    expect(unreadChip).toBeDefined();
+    unreadChip!.click();
+    flushSync();
+    input.focus();
+    expect(document.activeElement).toBe(input);
+
+    // Stale retry resolves first — must NOT steal focus from #search-query.
+    staleRetryDeferred.resolve(
+      new Response(JSON.stringify({ error: 'Stale error' }), {
+        status: 503,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    await flushUi();
+    expect(document.activeElement).toBe(input);
+
+    // Newer search fails so we get back to the retry state cleanly.
+    newerSearchDeferred.resolve(
+      new Response(JSON.stringify({ error: 'Temporary outage.' }), {
+        status: 503,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    await flushUi();
+
+    // 3. Successful retry restores focus from unmounted #search-retry-button to first article card anchor.
+    const retryAfter = document.getElementById(
+      'search-retry-button',
+    ) as HTMLButtonElement;
+    retryAfter.focus();
+    expect(document.activeElement).toBe(retryAfter);
+
+    const retrySuccessDeferred = createDeferred<Response>();
+    nextResponse = () => retrySuccessDeferred.promise;
+    retryAfter.click();
+    flushSync();
+    expect(document.activeElement).toBe(retryAfter);
+
+    retrySuccessDeferred.resolve(
+      Response.json({
+        articles: [
+          makeSearchArticle({
+            id: 'art-recovered-1',
+            feedId: 'feed-alpha',
+            feedTitle: 'Alpha Tech',
+            title: 'Recovered Search Result',
+          }),
+        ],
+        total: 1,
+        nextCursor: null,
+        sort: 'relevance',
+      }),
+    );
+    await flushUi();
+
+    expect(document.getElementById('search-retry-button')).toBeNull();
+    expect(document.activeElement).not.toBe(document.body);
+    const firstCard = document.querySelector(
+      '[data-article-id="art-recovered-1"]',
+    );
+    expect(firstCard).not.toBeNull();
+    expect(firstCard!.contains(document.activeElement)).toBe(true);
+  });
+});

@@ -1,10 +1,5 @@
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { parseHTML } from 'linkedom';
-import { compile, preprocess } from 'svelte/compiler';
-import { vitePreprocess } from '@sveltejs/vite-plugin-svelte';
+import { flushSync, mount, tick, unmount } from 'svelte';
 import {
   afterAll,
   afterEach,
@@ -16,6 +11,80 @@ import {
   vi,
   type Mock,
 } from 'vitest';
+import RecoveryPageComponent from './+page.svelte';
+
+vi.mock('$app/navigation', () => ({
+  beforeNavigate: () => {},
+  goto: (...args: unknown[]) =>
+    globalThis.__recoveryPageTestMocks?.goto(...args),
+  invalidate: (...args: unknown[]) =>
+    globalThis.__recoveryPageTestMocks?.invalidate(...args),
+}));
+
+vi.mock('$app/state', () => ({
+  page: {
+    get url() {
+      return globalThis.__recoveryPageTestMocks!.page.url;
+    },
+    get data() {
+      return globalThis.__recoveryPageTestMocks!.page.data;
+    },
+  },
+}));
+
+vi.mock('#lib/stores/toast.svelte.ts', () => ({
+  addToast: (...args: unknown[]) =>
+    globalThis.__recoveryPageTestMocks?.addToast(...args),
+}));
+
+vi.mock('#lib/client/auth.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('#lib/client/auth.ts')>();
+  return {
+    ...actual,
+    redirectToLoginOnUnauthorized: (...args: unknown[]) =>
+      globalThis.__recoveryPageTestMocks?.redirectToLoginOnUnauthorized(
+        ...args,
+      ),
+  };
+});
+
+vi.mock('#lib/client/csrf.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('#lib/client/csrf.ts')>();
+  return {
+    ...actual,
+    fetchWithCsrf: (
+      input: RequestInfo | URL,
+      init?: Parameters<typeof actual.fetchWithCsrf>[1],
+      fetchImpl?: typeof fetch,
+    ) => {
+      if (fetchImpl) {
+        return actual.fetchWithCsrf(input, init, fetchImpl);
+      }
+      return globalThis.__recoveryPageTestMocks?.fetchWithCsrf(
+        String(input),
+        init,
+      );
+    },
+  };
+});
+
+vi.mock('#lib/client/watermark-sync.ts', () => ({
+  getStoredStateAnchorHeader: async () => ({}),
+  hasMutationWatermarkPayload: () => false,
+  extractMutationWatermarkMetadata: () => ({}),
+  recordMutationWatermarkAndRefreshIfRolledBack: async () => {},
+}));
+
+vi.mock('#lib/utils/focus.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('#lib/utils/focus.ts')>();
+  return {
+    ...actual,
+    focusElement: (...args: Parameters<typeof actual.focusElement>) =>
+      globalThis.__recoveryPageTestMocks?.focusElement
+        ? globalThis.__recoveryPageTestMocks.focusElement(...args)
+        : actual.focusElement(...args),
+  };
+});
 
 const memory = vi.hoisted(() => {
   const stores = new Map<string, Map<string, unknown>>();
@@ -141,6 +210,7 @@ type RecoveryPageMocks = {
   };
   recoveryClient: typeof recoveryClient;
   focusUtils: typeof focusUtils;
+  focusElement?: typeof focusUtils.focusElement;
   readerQueue: typeof readerQueue;
   articleLinks: typeof articleLinks;
   keyboardShortcuts: typeof keyboardShortcuts;
@@ -150,10 +220,7 @@ declare global {
   var __recoveryPageTestMocks: RecoveryPageMocks | undefined;
 }
 
-const repoRoot = process.cwd();
-let tempDir = '';
-let svelteClient: typeof import('svelte');
-let RecoveryPageComponent: Parameters<typeof import('svelte').mount>[0];
+const svelteClient = { flushSync, mount, unmount, tick };
 
 function createDomEnvironment() {
   const dom = parseHTML(
@@ -430,261 +497,9 @@ describe('/recovery +page.svelte restores beyond the 100-item cached slice', () 
   let mocks: RecoveryPageMocks;
   let toastCalls: ToastCall[];
 
-  beforeAll(async () => {
+  beforeAll(() => {
     dom = createDomEnvironment();
     stubDomGlobals(dom);
-
-    const svelteClientUrl = pathToFileURL(
-      path.join(repoRoot, 'node_modules/svelte/src/index-client.js'),
-    ).href;
-    const svelteInternalClientUrl = pathToFileURL(
-      path.join(repoRoot, 'node_modules/svelte/src/internal/client/index.js'),
-    ).href;
-    const svelteInitOpsUrl = pathToFileURL(
-      path.join(
-        repoRoot,
-        'node_modules/svelte/src/internal/init-operations.js',
-      ),
-    ).href;
-    const svelteDiscloseUrl = pathToFileURL(
-      path.join(
-        repoRoot,
-        'node_modules/svelte/src/internal/disclose-version.js',
-      ),
-    ).href;
-    const svelteReactivityUrl = pathToFileURL(
-      path.join(repoRoot, 'node_modules/svelte/src/reactivity/index-client.js'),
-    ).href;
-
-    svelteClient = (await import(svelteClientUrl)) as typeof import('svelte');
-    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'recovery-page-test-'));
-
-    const rewriteSvelteRuntimeImports = (code: string) =>
-      code
-        .replace(
-          /from\s+['"]svelte\/internal\/init-operations['"]/g,
-          `from ${JSON.stringify(svelteInitOpsUrl)}`,
-        )
-        .replace(
-          /import\s+['"]svelte\/internal\/init-operations['"]/g,
-          `import ${JSON.stringify(svelteInitOpsUrl)}`,
-        )
-        .replace(
-          /import\s+['"]svelte\/internal\/disclose-version['"]/g,
-          `import ${JSON.stringify(svelteDiscloseUrl)}`,
-        )
-        .replace(
-          /from\s+['"]svelte\/internal\/client['"]/g,
-          `from ${JSON.stringify(svelteInternalClientUrl)}`,
-        )
-        .replace(
-          /from\s+['"]svelte['"]/g,
-          `from ${JSON.stringify(svelteClientUrl)}`,
-        )
-        .replace(
-          /from\s+['"]svelte\/reactivity['"]/g,
-          `from ${JSON.stringify(svelteReactivityUrl)}`,
-        );
-
-    const preferenceFormatUrl = pathToFileURL(
-      path.join(repoRoot, 'src/lib/utils/preference-format.ts'),
-    ).href;
-    const compileSvelteFile = async (relPath: string, outName: string) => {
-      const fullPath = path.join(repoRoot, relPath);
-      const raw = fs.readFileSync(fullPath, 'utf8');
-      const pre = await preprocess(raw, vitePreprocess(), {
-        filename: fullPath,
-      });
-      const comp = compile(pre.code, {
-        filename: fullPath,
-        generate: 'client',
-      });
-      const outPath = path.join(tempDir, outName);
-      fs.writeFileSync(
-        outPath,
-        rewriteSvelteRuntimeImports(comp.js.code).replace(
-          /from\s+['"]#lib\/utils\/preference-format\.ts['"]/g,
-          `from ${JSON.stringify(preferenceFormatUrl)}`,
-        ),
-      );
-      return pathToFileURL(outPath).href;
-    };
-
-    const paginationUrl = await compileSvelteFile(
-      'src/lib/components/PaginationControl.svelte',
-      'PaginationControl.mjs',
-    );
-    const loadingStateUrl = await compileSvelteFile(
-      'src/lib/components/LoadingState.svelte',
-      'LoadingState.mjs',
-    );
-    const autoHideAttributionUrl = await compileSvelteFile(
-      'src/lib/components/AutoHideAttribution.svelte',
-      'AutoHideAttribution.mjs',
-    );
-
-    const sessionAuthUrl = pathToFileURL(
-      path.join(repoRoot, 'src/lib/client/session-auth.ts'),
-    ).href;
-    const redirectUrl = pathToFileURL(
-      path.join(repoRoot, 'src/lib/redirect.ts'),
-    ).href;
-    const stubsPath = path.join(tempDir, 'stubs.mjs');
-    fs.writeFileSync(
-      stubsPath,
-      [
-        `import { buildLoginHref } from ${JSON.stringify(redirectUrl)};`,
-        `export { clearSessionExpired, isSessionExpired, markSessionExpired, SESSION_AUTH_CHANGE_EVENT, subscribeSessionAuth } from ${JSON.stringify(sessionAuthUrl)};`,
-        'export const buildSignInHref = (pathname, search = "", hash = "") => buildLoginHref(`${pathname}${search}${hash}`);',
-        'export const beforeNavigate = () => {};',
-        'export const goto = (...args) => globalThis.__recoveryPageTestMocks.goto(...args);',
-        'export const invalidate = (...args) => globalThis.__recoveryPageTestMocks.invalidate(...args);',
-        'export const page = {',
-        '  get url() { return globalThis.__recoveryPageTestMocks.page.url; },',
-        '  get data() { return globalThis.__recoveryPageTestMocks.page.data; },',
-        '};',
-        'export const addToast = (...args) => globalThis.__recoveryPageTestMocks.addToast(...args);',
-        'export const redirectToLoginOnUnauthorized = (...args) => globalThis.__recoveryPageTestMocks.redirectToLoginOnUnauthorized(...args);',
-        'export const fetchWithCsrf = (...args) => globalThis.__recoveryPageTestMocks.fetchWithCsrf(...args);',
-        'export const getStoredStateAnchorHeader = async () => ({});',
-        'export const hasMutationWatermarkPayload = () => false;',
-        'export const extractMutationWatermarkMetadata = () => ({});',
-        'export const recordMutationWatermarkAndRefreshIfRolledBack = async () => {};',
-        'export const applyCompensatingUndoToRecoveryArticle = (...args) => globalThis.__recoveryPageTestMocks.recoveryClient.applyCompensatingUndoToRecoveryArticle(...args);',
-        'export const buildCompensatingRecoveryUndoMutations = (...args) => globalThis.__recoveryPageTestMocks.recoveryClient.buildCompensatingRecoveryUndoMutations(...args);',
-        'export const buildRecoveryUrlSearch = (...args) => globalThis.__recoveryPageTestMocks.recoveryClient.buildRecoveryUrlSearch(...args);',
-        'export const compareRecoveryOrder = (...args) => globalThis.__recoveryPageTestMocks.recoveryClient.compareRecoveryOrder(...args);',
-        'export const describeRecoveryEmptyState = (...args) => globalThis.__recoveryPageTestMocks.recoveryClient.describeRecoveryEmptyState(...args);',
-        'export const effectiveHideReason = (...args) => globalThis.__recoveryPageTestMocks.recoveryClient.effectiveHideReason(...args);',
-        'export const EMPTY_COUNTS = globalThis.__recoveryPageTestMocks.recoveryClient.EMPTY_COUNTS;',
-        'export const isTransientHttpStatus = (...args) => globalThis.__recoveryPageTestMocks.recoveryClient.isTransientHttpStatus(...args);',
-        'export const isTransientNetworkError = (...args) => globalThis.__recoveryPageTestMocks.recoveryClient.isTransientNetworkError(...args);',
-        'export const mapCachedToRecoveryArticle = (...args) => globalThis.__recoveryPageTestMocks.recoveryClient.mapCachedToRecoveryArticle(...args);',
-        'export const matchesActiveReason = (...args) => globalThis.__recoveryPageTestMocks.recoveryClient.matchesActiveReason(...args);',
-        'export const matchesActiveRecoveryFilter = (...args) => globalThis.__recoveryPageTestMocks.recoveryClient.matchesActiveRecoveryFilter(...args);',
-        'export const matchesOfflineRecoveryQuery = (...args) => globalThis.__recoveryPageTestMocks.recoveryClient.matchesOfflineRecoveryQuery(...args);',
-        'export const parseRecoveryUrlFilters = (...args) => globalThis.__recoveryPageTestMocks.recoveryClient.parseRecoveryUrlFilters(...args);',
-        'export const projectOfflineRecovery = (...args) => globalThis.__recoveryPageTestMocks.recoveryClient.projectOfflineRecovery(...args);',
-        'export const REASON_OPTIONS = globalThis.__recoveryPageTestMocks.recoveryClient.REASON_OPTIONS;',
-        'export const toOfflineCacheArticle = (...args) => globalThis.__recoveryPageTestMocks.recoveryClient.toOfflineCacheArticle(...args);',
-        'export const resolveArticlePrimaryExternalUrl = (...args) => globalThis.__recoveryPageTestMocks.articleLinks.resolveArticlePrimaryExternalUrl(...args);',
-        'export const canTriggerSingleKeyShortcut = (...args) => globalThis.__recoveryPageTestMocks.keyboardShortcuts.canTriggerSingleKeyShortcut(...args);',
-        'export const getSingleKeyShortcutsEnabled = (...args) => globalThis.__recoveryPageTestMocks.keyboardShortcuts.getSingleKeyShortcutsEnabled(...args);',
-        'export const isModalTargetOrOpen = (...args) => globalThis.__recoveryPageTestMocks.keyboardShortcuts.isModalTargetOrOpen(...args);',
-        'export const SHORTCUT_SHELL_CONTEXT_KEY = globalThis.__recoveryPageTestMocks.keyboardShortcuts.SHORTCUT_SHELL_CONTEXT_KEY;',
-        'export const createFocusGuard = (...args) => globalThis.__recoveryPageTestMocks.focusUtils.createFocusGuard(...args);',
-        'export const findElementById = (...args) => globalThis.__recoveryPageTestMocks.focusUtils.findElementById(...args);',
-        'export const focusElement = (...args) => globalThis.__recoveryPageTestMocks.focusElement ? globalThis.__recoveryPageTestMocks.focusElement(...args) : globalThis.__recoveryPageTestMocks.focusUtils.focusElement(...args);',
-        'export const guardAriaDisabledClick = (...args) => globalThis.__recoveryPageTestMocks.focusUtils.guardAriaDisabledClick(...args);',
-        'export const guardAriaDisabledKeydown = (...args) => globalThis.__recoveryPageTestMocks.focusUtils.guardAriaDisabledKeydown(...args);',
-        'export const isAriaDisabled = (...args) => globalThis.__recoveryPageTestMocks.focusUtils.isAriaDisabled(...args);',
-        'export const restorePaginationFocus = (...args) => globalThis.__recoveryPageTestMocks.focusUtils.restorePaginationFocus(...args);',
-        'export const applyMutationsToCachedArticles = (...args) => globalThis.__recoveryPageTestMocks.offline.applyMutationsToCachedArticles(...args);',
-        'export const cacheArticles = (...args) => globalThis.__recoveryPageTestMocks.offline.cacheArticles(...args);',
-        'export const enqueueOfflineMutations = (...args) => globalThis.__recoveryPageTestMocks.offline.enqueueOfflineMutations(...args);',
-        'export const getCachedArticles = (...args) => globalThis.__recoveryPageTestMocks.offline.getCachedArticles(...args);',
-        'export const reconcileArticlesWithOfflineState = (...args) => globalThis.__recoveryPageTestMocks.offline.reconcileArticlesWithOfflineState(...args);',
-        'export const resolveOfflineHideReason = (...args) => globalThis.__recoveryPageTestMocks.offline.resolveOfflineHideReason(...args);',
-        'export const buildReaderArticleHref = (...args) => globalThis.__recoveryPageTestMocks.readerQueue.buildReaderArticleHref(...args);',
-        'export const canSkipServerNeighbors = (...args) => globalThis.__recoveryPageTestMocks.readerQueue.canSkipServerNeighbors(...args);',
-        'export const normalizeReaderQueue = (...args) => globalThis.__recoveryPageTestMocks.readerQueue.normalizeReaderQueue(...args);',
-        'export const READER_QUEUE_STORAGE_KEY = globalThis.__recoveryPageTestMocks.readerQueue.READER_QUEUE_STORAGE_KEY;',
-        'export const readDismissedQueueIds = (...args) => globalThis.__recoveryPageTestMocks.readerQueue.readDismissedQueueIds(...args);',
-        'export const serializeReaderQueue = (...args) => globalThis.__recoveryPageTestMocks.readerQueue.serializeReaderQueue(...args);',
-        'export const validateStreamOrigin = (...args) => globalThis.__recoveryPageTestMocks.readerQueue.validateStreamOrigin(...args);',
-      ].join('\n'),
-      'utf8',
-    );
-    const stubsUrl = pathToFileURL(stubsPath).href;
-
-    const spinnerRaw = fs.readFileSync(
-      path.join(repoRoot, 'src/lib/components/SpinnerButton.svelte'),
-      'utf8',
-    );
-    const spinnerPre = await preprocess(spinnerRaw, vitePreprocess(), {
-      filename: path.join(repoRoot, 'src/lib/components/SpinnerButton.svelte'),
-    });
-    const spinnerComp = compile(spinnerPre.code, {
-      filename: path.join(repoRoot, 'src/lib/components/SpinnerButton.svelte'),
-      generate: 'client',
-    });
-    const spinnerOutPath = path.join(tempDir, 'SpinnerButton.mjs');
-    fs.writeFileSync(
-      spinnerOutPath,
-      rewriteSvelteRuntimeImports(spinnerComp.js.code).replace(
-        /from\s+['"]#lib\/utils\/focus\.ts['"]/g,
-        `from ${JSON.stringify(stubsUrl)}`,
-      ),
-      'utf8',
-    );
-    const spinnerButtonUrl = pathToFileURL(spinnerOutPath).href;
-
-    const pagePath = path.join(repoRoot, 'src/routes/recovery/+page.svelte');
-    const rawPage = fs.readFileSync(pagePath, 'utf8');
-    const prePage = await preprocess(rawPage, vitePreprocess(), {
-      filename: pagePath,
-    });
-    const compPage = compile(prePage.code, {
-      filename: pagePath,
-      generate: 'client',
-    });
-
-    const rewrittenPage = rewriteSvelteRuntimeImports(compPage.js.code)
-      .replace(
-        /from\s+['"]#lib\/components\/PaginationControl\.svelte['"]/g,
-        `from ${JSON.stringify(paginationUrl)}`,
-      )
-      .replace(
-        /from\s+['"]#lib\/components\/LoadingState\.svelte['"]/g,
-        `from ${JSON.stringify(loadingStateUrl)}`,
-      )
-      .replace(
-        /from\s+['"]#lib\/components\/SpinnerButton\.svelte['"]/g,
-        `from ${JSON.stringify(spinnerButtonUrl)}`,
-      )
-      .replace(
-        /from\s+['"]#lib\/components\/AutoHideAttribution\.svelte['"]/g,
-        `from ${JSON.stringify(autoHideAttributionUrl)}`,
-      )
-      .replace(
-        /from\s+['"]#lib\/utils\/preference-format\.ts['"]/g,
-        `from ${JSON.stringify(preferenceFormatUrl)}`,
-      )
-      .replace(
-        /from\s+['"](\$app\/navigation|\$app\/state|#lib\/stores\/toast\.svelte\.ts|#lib\/client\/auth\.ts|#lib\/client\/csrf\.ts|#lib\/client\/watermark-sync\.ts|#lib\/client\/recovery\.ts|#lib\/utils\/article-links\.ts|#lib\/utils\/focus\.ts|#lib\/utils\/keyboard-shortcuts\.ts|#lib\/offline\/index\.ts|#lib\/reader-queue\.ts)['"]/g,
-        `from ${JSON.stringify(stubsUrl)}`,
-      );
-
-    const compiledPagePath = path.join(tempDir, 'RecoveryPage.client.mjs');
-    fs.writeFileSync(compiledPagePath, rewrittenPage, 'utf8');
-    globalThis.__recoveryPageTestMocks = {
-      fetchWithCsrf: vi.fn(),
-      addToast: vi.fn(),
-      goto: vi.fn(),
-      invalidate: vi.fn(),
-      redirectToLoginOnUnauthorized: vi.fn(),
-      page: {
-        url: new URL('http://localhost/recovery'),
-        data: { userId: 'reader', feeds: [] },
-      },
-      offline: {
-        applyMutationsToCachedArticles,
-        cacheArticles,
-        enqueueOfflineMutations,
-        getCachedArticles,
-        reconcileArticlesWithOfflineState,
-        resolveOfflineHideReason,
-      },
-      recoveryClient,
-      focusUtils,
-      readerQueue,
-      articleLinks,
-      keyboardShortcuts,
-    };
-    const mod = (await import(pathToFileURL(compiledPagePath).href)) as {
-      default: Parameters<typeof import('svelte').mount>[0];
-    };
-    RecoveryPageComponent = mod.default;
   });
 
   beforeEach(() => {
@@ -749,9 +564,6 @@ describe('/recovery +page.svelte restores beyond the 100-item cached slice', () 
   });
 
   afterAll(() => {
-    if (tempDir) {
-      fs.rmSync(tempDir, { recursive: true, force: true });
-    }
     vi.unstubAllGlobals();
   });
 
