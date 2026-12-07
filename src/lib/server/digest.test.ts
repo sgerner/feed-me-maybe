@@ -5096,4 +5096,173 @@ describe('weekly digest', () => {
       'snap-visible-tail',
     ]);
   });
+
+  it('leaves weekly_digest_cache, scoped caches, and calm_daily_briefing_history unchanged when /digest loads during an APP_SECRET mismatch and resumes cached briefings after restore', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const { getWeeklyDigestArticles } = await import('./digest');
+    const db = getDb();
+    const now = Date.UTC(2026, 11, 5, 12, 0, 0);
+    const dayMs = 24 * 60 * 60 * 1000;
+    const previousSecret = process.env.APP_SECRET;
+    const secretA = 'p'.repeat(32);
+    const secretB = 'q'.repeat(32);
+
+    db.prepare(
+      "INSERT INTO feeds (id, url, title, category, enabled, created_at, updated_at) VALUES ('feed-briefing-guard', 'https://briefing-guard.example/rss', 'Briefing Guard Feed', 'Systems', 1, ?, ?)",
+    ).run(now, now);
+    db.prepare(
+      `INSERT INTO articles
+         (id, feed_id, url, title, summary, content, published_at, fetched_at, heuristic_score, combined_score, created_at, updated_at)
+       VALUES
+         ('bg-1', 'feed-briefing-guard', 'https://briefing-guard.example/1', 'Restored Briefing Anchor Story', 'Anchor summary for weekly and 3-day windows.', '<p>Anchor summary for weekly and 3-day windows.</p>', ?, ?, 92, 92, ?, ?)`,
+    ).run(now - 60_000, now - 60_000, now, now);
+
+    const makeBriefingJson = (headline: string) =>
+      JSON.stringify({
+        headline,
+        summary: `${headline} calm synthesis.`,
+        takeaways: ['Key restore verification takeaway.'],
+        themes: [
+          {
+            name: 'Systems Reliability',
+            summary: 'Backup verification coverage.',
+            articleIds: ['bg-1'],
+          },
+        ],
+        topSignal: [
+          {
+            articleId: 'bg-1',
+            reason: 'Primary restore story.',
+            status: 'new',
+          },
+        ],
+        worthYourTime: [],
+        whatChanged: [],
+        uncertainty: [],
+      });
+
+    const queuedHeadlines = [
+      'Preserved 7-Day AI Briefing',
+      'Preserved 3-Day AI Briefing',
+    ];
+    const fetchMock = vi.fn(async () => {
+      const nextHeadline =
+        queuedHeadlines.shift() ?? 'Unexpected Extra AI Call';
+      return Response.json({
+        model: 'llama3.2:latest',
+        choices: [
+          {
+            finish_reason: 'stop',
+            message: { content: makeBriefingJson(nextHeadline) },
+          },
+        ],
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      process.env.APP_SECRET = secretA;
+      const creds = encrypt(
+        JSON.stringify({ apiKey: 'digest-provider-token' }),
+      );
+      db.prepare(
+        `INSERT INTO provider_configs
+           (id, provider_id, model_id, api_key_encrypted, api_key_nonce, custom_base_url, enabled, created_at, updated_at)
+         VALUES ('cfg-digest-guard', 'custom', 'llama3.2:latest', ?, ?, 'http://127.0.0.1:11434/v1', 1, ?, ?)`,
+      ).run(creds.encrypted, creds.nonce, now, now);
+      db.prepare(
+        "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'true', ?)",
+      ).run(now);
+
+      const initial7d = await getWeeklyDigestArticles({ now, windowDays: 7 });
+      expect(initial7d.aiEnabled).toBe(true);
+      expect(initial7d.aiGenerated).toBe(true);
+      expect(initial7d.headline).toBe('Preserved 7-Day AI Briefing');
+
+      const initial3d = await getWeeklyDigestArticles({ now, windowDays: 3 });
+      expect(initial3d.aiGenerated).toBe(true);
+      expect(initial3d.headline).toBe('Preserved 3-Day AI Briefing');
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      fetchMock.mockClear();
+
+      const snapshotSettings = () =>
+        db
+          .prepare(
+            `SELECT key, value, updated_at
+             FROM app_settings
+             WHERE key = 'calm_daily_briefing_history'
+                OR key = 'weekly_digest_cache'
+                OR key LIKE 'weekly_digest_cache:%'
+             ORDER BY key ASC`,
+          )
+          .all();
+
+      const beforeMismatch = snapshotSettings();
+      expect(beforeMismatch).toHaveLength(3);
+
+      // Simulate operator opening /digest during post-restore verification while APP_SECRET mismatches
+      process.env.APP_SECRET = secretB;
+
+      // Same window, forceRefresh, shifted window with new article, scoped window, and empty category window
+      const mismatchSameWindow = await getWeeklyDigestArticles({
+        now,
+        windowDays: 7,
+      });
+      expect(mismatchSameWindow.aiEnabled).toBe(false);
+      expect(mismatchSameWindow.aiGenerated).toBe(false);
+      expect(mismatchSameWindow.synthesisStatus).toBe('heuristic');
+
+      const mismatchForceRefresh = await getWeeklyDigestArticles({
+        now: now + 30_000,
+        windowDays: 7,
+        forceRefresh: true,
+      });
+      expect(mismatchForceRefresh.aiGenerated).toBe(false);
+
+      const shiftedNow = now + 2 * dayMs;
+      db.prepare(
+        `INSERT INTO articles
+           (id, feed_id, url, title, summary, content, published_at, fetched_at, heuristic_score, combined_score, created_at, updated_at)
+         VALUES
+           ('bg-2', 'feed-briefing-guard', 'https://briefing-guard.example/2', 'Post-Shift Story During Mismatch', 'Arrived while APP_SECRET mismatched.', '<p>Arrived while APP_SECRET mismatched.</p>', ?, ?, 88, 88, ?, ?)`,
+      ).run(shiftedNow - 10_000, shiftedNow - 10_000, shiftedNow, shiftedNow);
+
+      const mismatchShiftedWindow = await getWeeklyDigestArticles({
+        now: shiftedNow,
+        windowDays: 7,
+      });
+      expect(mismatchShiftedWindow.aiEnabled).toBe(false);
+      expect(mismatchShiftedWindow.aiGenerated).toBe(false);
+
+      const mismatchScoped = await getWeeklyDigestArticles({
+        now: shiftedNow,
+        windowDays: 3,
+      });
+      expect(mismatchScoped.aiGenerated).toBe(false);
+
+      const mismatchEmpty = await getWeeklyDigestArticles({
+        now: shiftedNow,
+        windowDays: 7,
+        category: 'Unpopulated',
+      });
+      expect(mismatchEmpty.synthesisStatus).toBe('empty');
+
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(snapshotSettings()).toEqual(beforeMismatch);
+
+      // Remove post-shift article and restore secretA: original cached 7-day AI briefing is served intact without AI calls
+      db.prepare("DELETE FROM articles WHERE id = 'bg-2'").run();
+      process.env.APP_SECRET = secretA;
+      const restoredHit = await getWeeklyDigestArticles({ now, windowDays: 7 });
+      expect(restoredHit.cacheHit).toBe(true);
+      expect(restoredHit.aiEnabled).toBe(true);
+      expect(restoredHit.aiGenerated).toBe(true);
+      expect(restoredHit.headline).toBe('Preserved 7-Day AI Briefing');
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      if (previousSecret === undefined) delete process.env.APP_SECRET;
+      else process.env.APP_SECRET = previousSecret;
+    }
+  });
 });

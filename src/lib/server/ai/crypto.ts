@@ -12,6 +12,21 @@ function getAppSecret(): string {
 }
 
 const ENCRYPTED_SECRET_PREFIX = 'v1:';
+const AI_SECRET_KEY_FINGERPRINT_DOMAIN =
+  'feed-me-maybe:ai-secret-key-fingerprint:v1';
+
+export const AI_SECRET_KEY_FINGERPRINT_SETTING = 'ai_secret_key_fingerprint';
+
+export function getAiSecretKeyFingerprint(): string {
+  try {
+    return crypto
+      .createHmac('sha256', getAppSecret())
+      .update(AI_SECRET_KEY_FINGERPRINT_DOMAIN, 'utf8')
+      .digest('hex');
+  } catch {
+    return '';
+  }
+}
 
 export function encrypt(text: string): { encrypted: string; nonce: string } {
   const key = crypto.createHash('sha256').update(getAppSecret()).digest();
@@ -23,7 +38,18 @@ export function encrypt(text: string): { encrypted: string; nonce: string } {
   return { encrypted: encrypted + authTag, nonce: nonce.toString('hex') };
 }
 
-export function decrypt(encrypted: string, nonceHex: string): string {
+export function decryptStrict(
+  encrypted: string,
+  nonceHex: string,
+): string | null {
+  if (
+    !/^[0-9a-f]{24}$/i.test(nonceHex) ||
+    encrypted.length < 32 ||
+    encrypted.length % 2 !== 0 ||
+    !/^[0-9a-f]+$/i.test(encrypted)
+  ) {
+    return null;
+  }
   try {
     const key = crypto.createHash('sha256').update(getAppSecret()).digest();
     const nonce = Buffer.from(nonceHex, 'hex');
@@ -35,8 +61,12 @@ export function decrypt(encrypted: string, nonceHex: string): string {
     dec += decipher.final('utf8');
     return dec;
   } catch {
-    return '';
+    return null;
   }
+}
+
+export function decrypt(encrypted: string, nonceHex: string): string {
+  return decryptStrict(encrypted, nonceHex) ?? '';
 }
 
 export function protectSecretEnvelope(
