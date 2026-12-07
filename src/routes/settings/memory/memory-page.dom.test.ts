@@ -199,4 +199,70 @@ describe('/settings/memory optimistic mixed-polarity parity', () => {
     );
     expect(optimisticActiveText).toBe(serverActiveText);
   });
+
+  it('reveals and focuses a collapsed phrase card when navigated with ?pref=<id>', async () => {
+    const db = getDb();
+    const now = Date.now();
+    db.prepare(
+      `INSERT INTO user_preference_memory
+        (id, label, type, polarity, strength, raw_mass, evidence_count, last_reinforced, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'topic-rust',
+      'rust',
+      'topic',
+      'positive',
+      0.8,
+      1.6,
+      4,
+      now - 1_000,
+      now - 5_000,
+    );
+    db.prepare(
+      `INSERT INTO user_preference_memory
+        (id, label, type, polarity, strength, raw_mass, evidence_count, last_reinforced, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'phrase-partner',
+      'phrase:partner:spotlight',
+      'phrase',
+      'negative',
+      0.9,
+      1.8,
+      5,
+      now - 1_000,
+      now - 5_000,
+    );
+
+    const { load } = await import('./+page.server.ts');
+    const initialData = (await load({
+      locals: { sessionId: 'test-session' },
+    } as never)) as PageData;
+
+    Object.defineProperty(domEnv.window, 'location', {
+      value: new URL('http://localhost/settings/memory?pref=phrase-partner'),
+      configurable: true,
+    });
+
+    const mounted = mount(MemoryPage, {
+      target: domEnv.container,
+      props: {
+        data: initialData,
+      },
+    });
+    flushSync();
+
+    try {
+      await vi.waitFor(() => {
+        const card = domEnv.document.getElementById('pref-card-phrase-partner');
+        expect(card).not.toBeNull();
+        expect(card?.getAttribute('data-highlighted')).toBe('true');
+        expect(domEnv.document.activeElement?.id).toBe(
+          'pref-card-phrase-partner',
+        );
+      });
+    } finally {
+      void unmount(mounted);
+    }
+  });
 });

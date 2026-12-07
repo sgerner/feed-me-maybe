@@ -486,6 +486,9 @@ describe('/recovery +page.svelte restores beyond the 100-item cached slice', () 
           `from ${JSON.stringify(svelteReactivityUrl)}`,
         );
 
+    const preferenceFormatUrl = pathToFileURL(
+      path.join(repoRoot, 'src/lib/utils/preference-format.ts'),
+    ).href;
     const compileSvelteFile = async (relPath: string, outName: string) => {
       const fullPath = path.join(repoRoot, relPath);
       const raw = fs.readFileSync(fullPath, 'utf8');
@@ -497,7 +500,13 @@ describe('/recovery +page.svelte restores beyond the 100-item cached slice', () 
         generate: 'client',
       });
       const outPath = path.join(tempDir, outName);
-      fs.writeFileSync(outPath, rewriteSvelteRuntimeImports(comp.js.code));
+      fs.writeFileSync(
+        outPath,
+        rewriteSvelteRuntimeImports(comp.js.code).replace(
+          /from\s+['"]#lib\/utils\/preference-format\.ts['"]/g,
+          `from ${JSON.stringify(preferenceFormatUrl)}`,
+        ),
+      );
       return pathToFileURL(outPath).href;
     };
 
@@ -508,6 +517,10 @@ describe('/recovery +page.svelte restores beyond the 100-item cached slice', () 
     const loadingStateUrl = await compileSvelteFile(
       'src/lib/components/LoadingState.svelte',
       'LoadingState.mjs',
+    );
+    const autoHideAttributionUrl = await compileSvelteFile(
+      'src/lib/components/AutoHideAttribution.svelte',
+      'AutoHideAttribution.mjs',
     );
 
     const sessionAuthUrl = pathToFileURL(
@@ -628,6 +641,14 @@ describe('/recovery +page.svelte restores beyond the 100-item cached slice', () 
       .replace(
         /from\s+['"]#lib\/components\/SpinnerButton\.svelte['"]/g,
         `from ${JSON.stringify(spinnerButtonUrl)}`,
+      )
+      .replace(
+        /from\s+['"]#lib\/components\/AutoHideAttribution\.svelte['"]/g,
+        `from ${JSON.stringify(autoHideAttributionUrl)}`,
+      )
+      .replace(
+        /from\s+['"]#lib\/utils\/preference-format\.ts['"]/g,
+        `from ${JSON.stringify(preferenceFormatUrl)}`,
       )
       .replace(
         /from\s+['"](\$app\/navigation|\$app\/state|#lib\/stores\/toast\.svelte\.ts|#lib\/client\/auth\.ts|#lib\/client\/csrf\.ts|#lib\/client\/watermark-sync\.ts|#lib\/client\/recovery\.ts|#lib\/utils\/article-links\.ts|#lib\/utils\/focus\.ts|#lib\/utils\/keyboard-shortcuts\.ts|#lib\/offline\/index\.ts|#lib\/reader-queue\.ts)['"]/g,

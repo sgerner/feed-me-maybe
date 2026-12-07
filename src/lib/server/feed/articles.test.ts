@@ -82,15 +82,17 @@ describe('feed article queries', () => {
       showHiddenContent: true,
     });
 
-    expect(result.hiddenContentLimit).toBe(30);
+    expect(result.hiddenContentLimit).toBeNull();
     expect(result.totalArticles).toBe(1);
     expect(result.totalPages).toBe(1);
+    expect(result.hasMore).toBe(false);
+    expect(result.nextCursor).toBeNull();
     expect(result.articles.map((article) => article.id)).toEqual([
       'auto-model',
     ]);
   });
 
-  it('limits hidden content to the 30 most recent model-hidden articles', async () => {
+  it('paginates hidden content past 30 model-hidden articles via cursor', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
     const { getFeedArticles } = await import('./articles');
     const db = getDb();
@@ -100,7 +102,7 @@ describe('feed article queries', () => {
       'INSERT OR REPLACE INTO feeds (id, url, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
     ).run('feed-2', 'https://example.com/rss-2', 'Example 2', now, now);
 
-    for (let i = 0; i < 31; i += 1) {
+    for (let i = 0; i < 45; i += 1) {
       const id = `model-${i.toString().padStart(2, '0')}`;
       const publishedAt = now - i * 1000;
       db.prepare(
@@ -127,15 +129,35 @@ describe('feed article queries', () => {
       );
     }
 
-    const result = getFeedArticles({
+    const page1 = getFeedArticles({
       feedId: 'feed-2',
       showHiddenContent: true,
+      sort: 'newest',
     });
 
-    expect(result.articles).toHaveLength(30);
-    expect(result.articles[0]?.id).toBe('model-00');
-    expect(result.articles[29]?.id).toBe('model-29');
-    expect(result.totalArticles).toBe(31);
+    expect(page1.hiddenContentLimit).toBeNull();
+    expect(page1.totalArticles).toBe(45);
+    expect(page1.totalPages).toBe(2);
+    expect(page1.articles).toHaveLength(25);
+    expect(page1.articles[0]?.id).toBe('model-00');
+    expect(page1.articles[24]?.id).toBe('model-24');
+    expect(page1.hasMore).toBe(true);
+    expect(page1.nextCursor).toBeTruthy();
+
+    const page2 = getFeedArticles({
+      feedId: 'feed-2',
+      showHiddenContent: true,
+      sort: 'newest',
+      cursor: page1.nextCursor!,
+      snapshotAt: page1.snapshotAt,
+      snapshotRevision: page1.snapshotRevision,
+    });
+
+    expect(page2.articles).toHaveLength(20);
+    expect(page2.articles[0]?.id).toBe('model-25');
+    expect(page2.articles[19]?.id).toBe('model-44');
+    expect(page2.hasMore).toBe(false);
+    expect(page2.nextCursor).toBeNull();
   });
 
   it('falls back to heuristic scores when AI has not produced a score', async () => {

@@ -171,6 +171,7 @@
       feedId: string;
       page: number;
       totalPages: number;
+      totalArticles?: number;
       initialHasMore?: boolean;
       nextCursor?: string | null;
       hiddenContentLimit?: number | null;
@@ -797,12 +798,22 @@
     pageData.sort || defaultArticleSort,
   );
   const currentUnreadOnly = $derived(Boolean(pageData.unreadOnly));
+  const totalHiddenArticles = $derived(
+    typeof pageData.totalArticles === 'number' &&
+      Number.isFinite(pageData.totalArticles)
+      ? Math.max(0, Math.floor(pageData.totalArticles))
+      : articles.length,
+  );
+  const recoveryHiddenHref = $derived(
+    `/recovery?feedId=${encodeURIComponent(pageData.feedId)}&reason=preference_model`,
+  );
   const loadMoreSearchParams = $derived.by(() => {
     const params: Record<string, string> = {};
     if (pageData.snapshotAt) params.snapshotAt = String(pageData.snapshotAt);
     if (pageData.snapshotRevision !== undefined) {
       params.snapshotRevision = String(pageData.snapshotRevision);
     }
+    if (pageData.showHiddenContent) params.showHidden = '1';
     if (currentUnreadOnly) params.unread = '1';
     if (currentSort !== 'ranked') params.sort = currentSort;
     return params;
@@ -2533,10 +2544,11 @@
           {/if}
           {#if pageData.showHiddenContent}
             <span
+              data-hidden-count-badge
               class="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider"
               style="background: color-mix(in oklch, var(--color-secondary-500) 12%, transparent); color: var(--color-secondary-300); border-radius: 2px;"
             >
-              Hidden · {pageData.hiddenContentLimit || 30} recent
+              Hidden · {totalHiddenArticles}
             </span>
           {/if}
         </div>
@@ -3114,26 +3126,28 @@
           </div>
           <div class="min-w-0">
             <p class="text-sm font-semibold text-surface-50">
-              Auto-hidden review
+              Auto-hidden review · {totalHiddenArticles}
+              {totalHiddenArticles === 1 ? 'article' : 'articles'}
             </p>
             <p
               class="mt-1 max-w-2xl text-sm"
               style="color: color-mix(in oklch, var(--color-surface-100) 84%, transparent);"
             >
-              These are the {pageData.hiddenContentLimit || 30} most recent articles
-              the model hid automatically. Use <strong>Keep &amp; boost</strong> to
-              restore a story to your feeds and give it a much stronger positive signal
-              than a standard thumbs-up.
+              Showing {totalHiddenArticles} auto-hidden
+              {totalHiddenArticles === 1 ? 'article' : 'articles'} from this feed.
+              Use <strong>Keep &amp; boost</strong> to restore a story to your feeds
+              with a strong positive signal, or archive noisy preferences below.
             </p>
           </div>
         </div>
         <div class="flex flex-wrap items-center gap-2 text-xs">
-          <span
-            class="inline-flex items-center gap-1 px-2 py-1 font-medium"
-            style="border-radius: 2px; background: color-mix(in oklch, var(--color-secondary-500) 12%, transparent); color: var(--color-secondary-200);"
+          <a
+            href={recoveryHiddenHref}
+            class="btn preset-tonal inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold no-underline"
           >
-            Review queue
-          </span>
+            Review all in Recovery
+            <span aria-hidden="true">→</span>
+          </a>
           <span
             class="inline-flex items-center gap-1 px-2 py-1 font-medium"
             style="border-radius: 2px; background: color-mix(in oklch, var(--color-primary-500) 12%, transparent); color: var(--color-primary-200);"
@@ -4093,55 +4107,49 @@
     </div>
   {/if}
 
-  {#if !pageData.showHiddenContent}
-    <FeedToolbar>
-      <div
-        class="feed-sort-tabs"
-        role="group"
-        aria-label="Filter feed articles"
+  <FeedToolbar>
+    <div class="feed-sort-tabs" role="group" aria-label="Filter feed articles">
+      <button
+        type="button"
+        class="feed-sort-tab"
+        class:feed-sort-tab-active={!currentUnreadOnly}
+        aria-pressed={!currentUnreadOnly}
+        onclick={() => setUnreadFilter(false)}
       >
-        <button
-          type="button"
-          class="feed-sort-tab"
-          class:feed-sort-tab-active={!currentUnreadOnly}
-          aria-pressed={!currentUnreadOnly}
-          onclick={() => setUnreadFilter(false)}
-        >
-          All
-        </button>
-        <button
-          type="button"
-          class="feed-sort-tab"
-          class:feed-sort-tab-active={currentUnreadOnly}
-          aria-pressed={currentUnreadOnly}
-          onclick={() => setUnreadFilter(true)}
-        >
-          Unread
-        </button>
-      </div>
-      {#snippet actions()}
-        <ArticleSortPills
-          sort={currentSort}
-          defaultSort={defaultArticleSort}
-          feedFilter={currentUnreadOnly ? 'unread' : 'all'}
-          defaultFeedFilter={effectiveDefaultFeedFilter}
-          ariaLabel="Sort feed articles"
-          replace
-          urlSource="window"
-          enableSaveDefault
-        />
-        <a
-          href={buildFeedSearchHref(
-            pageData.feedId ?? feed.id,
-            currentUnreadOnly,
-          )}
-          class="btn preset-tonal no-underline"
-        >
-          Search feed
-        </a>
-      {/snippet}
-    </FeedToolbar>
-  {/if}
+        All
+      </button>
+      <button
+        type="button"
+        class="feed-sort-tab"
+        class:feed-sort-tab-active={currentUnreadOnly}
+        aria-pressed={currentUnreadOnly}
+        onclick={() => setUnreadFilter(true)}
+      >
+        Unread
+      </button>
+    </div>
+    {#snippet actions()}
+      <ArticleSortPills
+        sort={currentSort}
+        defaultSort={defaultArticleSort}
+        feedFilter={currentUnreadOnly ? 'unread' : 'all'}
+        defaultFeedFilter={effectiveDefaultFeedFilter}
+        ariaLabel="Sort feed articles"
+        replace
+        urlSource="window"
+        enableSaveDefault
+      />
+      <a
+        href={buildFeedSearchHref(
+          pageData.feedId ?? feed.id,
+          currentUnreadOnly,
+        )}
+        class="btn preset-tonal no-underline"
+      >
+        Search feed
+      </a>
+    {/snippet}
+  </FeedToolbar>
 
   {#key `${pageData.feedId}:${currentUnreadOnly}:${currentSort}:${Boolean(pageData.showHiddenContent)}:${Boolean(feed.enabled)}`}
     <ArticleList
@@ -4158,8 +4166,11 @@
         Boolean(feed.enabled) &&
         !showPreviewDrawer}
       {loadMoreSearchParams}
-      showInfiniteScroll={!pageData.showHiddenContent}
+      showInfiniteScroll={true}
       feedbackMode={pageData.showHiddenContent ? 'boost' : 'standard'}
+      onPreferenceMutation={() => {
+        void refreshAll().catch(() => {});
+      }}
       emptyTitle={pageData.showHiddenContent
         ? 'No auto-hidden articles yet'
         : currentUnreadOnly

@@ -34,7 +34,7 @@ export class ArticleCursorError extends Error {
   }
 }
 
-export type ArticleCursorScope = 'live' | 'saved' | 'history';
+export type ArticleCursorScope = 'live' | 'saved' | 'history' | 'hidden';
 
 export type ArticleCursor = {
   sort: ArticleSort;

@@ -979,6 +979,7 @@ export function refreshRankingAfterGlobalProfileMutation(
 ): {
   revision: number;
   articleCount: number;
+  unhiddenCount: number;
 } {
   const db = getDb();
   const now = Date.now();
@@ -1291,7 +1292,11 @@ export function refreshRankingAfterGlobalProfileMutation(
         }
       }
 
-      return { revision, articleCount: activeCount + extraQueuedCount };
+      return {
+        revision,
+        articleCount: activeCount + extraQueuedCount,
+        unhiddenCount: extraUnhiddenIds.length,
+      };
     })
     .immediate();
   if (result.articleCount > 0) wakePoller();

@@ -15,6 +15,7 @@ import {
   type CachedSearchableArticle,
   type SearchFeedMetadata,
 } from '#lib/search-query.ts';
+import type { AutoHideAttributionFeature } from '#lib/utils/preference-format.ts';
 
 const registeredWindowClearListeners = new WeakSet<
   (type: string, listener: () => void) => void
@@ -80,6 +81,7 @@ export type RecoveryArticle = {
   thumbsUp?: boolean;
   boosted?: boolean;
   hideReason?: HideReason;
+  matchedFeatures?: AutoHideAttributionFeature[];
   stateChangedAt?: number | null;
   cached?: RecoveryCachedArticle;
 };
