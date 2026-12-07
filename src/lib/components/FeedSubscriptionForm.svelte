@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onDestroy, tick, untrack } from 'svelte';
+  import { ARTICLE_OPEN_MODES } from '#lib/constants/article-open-modes.ts';
   import { redirectToLoginOnUnauthorized } from '#lib/client/auth.ts';
   import {
     FEED_DISCOVERY_TIMEOUT_MS,
@@ -40,6 +41,9 @@
     description?: string;
     hasStreamTitle?: boolean;
     alreadySubscribed?: boolean;
+    feedId?: string;
+    enabled?: boolean;
+    pollSuspendedReason?: string | null;
   };
 
   export type FeedSubscriptionSuccessMeta = {
@@ -50,6 +54,7 @@
   let {
     idPrefix = 'feed',
     categories = [],
+    proxyAvailable = false,
     submitLabel = 'Add feed',
     submittingLabel = 'Adding feed...',
     previewLabel = 'Preview feed',
@@ -64,6 +69,7 @@
   }: {
     idPrefix?: string;
     categories?: string[];
+    proxyAvailable?: boolean;
     submitLabel?: string;
     submittingLabel?: string;
     previewLabel?: string;
@@ -101,6 +107,9 @@
   let feedUrl = $state(seededUrl);
   let feedTitle = $state('');
   let feedCategory = $state('');
+  let openMode = $state('');
+  let useProxy = $state(false);
+  let resumingFeedId = $state<string | null>(null);
   let showAuthOptions = $state(false);
   let showExtractionOptions = $state(false);
   let authUsername = $state('');
@@ -164,6 +173,15 @@
     }
   });
 
+  const SELECT_ACTIVATION_KEYS: ReadonlyArray<string> = [
+    'Enter',
+    ' ',
+    'ArrowUp',
+    'ArrowDown',
+    'ArrowLeft',
+    'ArrowRight',
+  ];
+
   const isPreviewing = $derived(candidates.length > 0);
   const isMultiStream = $derived(candidates.length > 1);
   const singleCandidate = $derived(
@@ -203,6 +221,13 @@
       authPassword.length > 0 ||
       cookieHeader.trim().length > 0 ||
       userAgent.trim().length > 0,
+    ),
+  );
+  const hasConfiguredSensitiveHeaders = $derived(
+    Boolean(
+      authUsername.trim() ||
+      authPassword.length > 0 ||
+      cookieHeader.trim().length > 0,
     ),
   );
   const uniqueCategories = $derived(
@@ -345,6 +370,9 @@
     }
     feedUrl = '';
     feedTitle = '';
+    feedCategory = '';
+    openMode = '';
+    useProxy = false;
     authUsername = '';
     authPassword = '';
     cookieHeader = '';
@@ -385,6 +413,13 @@
       ...(candidate.mimeType ? { mimeType: candidate.mimeType } : {}),
       ...(candidate.hasStreamTitle ? { hasStreamTitle: true } : {}),
       alreadySubscribed: Boolean(candidate.alreadySubscribed),
+      ...(candidate.feedId ? { feedId: candidate.feedId } : {}),
+      ...(candidate.enabled !== undefined
+        ? { enabled: candidate.enabled }
+        : {}),
+      ...(candidate.pollSuspendedReason !== undefined
+        ? { pollSuspendedReason: candidate.pollSuspendedReason }
+        : {}),
       totalItems: candidate.totalItems ?? 0,
       latestPostAt: candidate.latestPostAt ?? null,
       recentPostCount30d: candidate.recentPostCount30d ?? 0,
@@ -450,6 +485,9 @@
 
     try {
       const previewRequestBody: Record<string, unknown> = { url: targetUrl };
+      if (useProxy) {
+        previewRequestBody.use_proxy = true;
+      }
       if (authUsername.trim()) {
         previewRequestBody.auth_username = authUsername.trim();
       }
@@ -480,19 +518,25 @@
         | (Partial<FeedPreviewResponse> & {
             error?: string;
             field?: string;
+            httpStatus?: number;
           })
         | null;
 
       if (!response.ok) {
         if (unmounted) return;
         feedError = payload?.error || 'Failed to preview feed';
+        const isAuthChallenge =
+          payload?.httpStatus === 401 || payload?.httpStatus === 403;
         if (
+          isAuthChallenge ||
           payload?.field === 'auth_username' ||
           payload?.field === 'auth_password' ||
           payload?.field === 'cookie_header' ||
           payload?.field === 'user_agent'
         ) {
-          authInvalidField = payload.field;
+          authInvalidField = isAuthChallenge
+            ? 'auth_username'
+            : (payload?.field ?? 'auth_username');
           showAuthOptions = true;
           feedUrlInvalid = false;
         } else {
@@ -604,6 +648,8 @@
       const trimmedCssSelector = cssSelector.trim();
       const trimmedRemoveSelector = removeSelector.trim();
       const extractionOverrides = {
+        ...(useProxy ? { use_proxy: true } : {}),
+        ...(openMode ? { open_mode: openMode } : {}),
         ...(fetchFullText ? { fetch_full_text: true } : {}),
         ...(trimmedCssSelector ? { css_selector: trimmedCssSelector } : {}),
         ...(trimmedRemoveSelector
@@ -781,6 +827,8 @@
         feedUrl = '';
         feedTitle = '';
         feedCategory = '';
+        openMode = '';
+        useProxy = false;
         authUsername = '';
         authPassword = '';
         cookieHeader = '';
@@ -890,7 +938,95 @@
 
     await confirmSubscription();
   }
+
+  async function resumeSubscribedFeed(candidate: FeedPreviewCandidate) {
+    if (!candidate.feedId || formDisabled || resumingFeedId !== null) return;
+    resumingFeedId = candidate.feedId;
+    feedError = '';
+    try {
+      const response = await fetchWithCsrf(`/api/feeds/${candidate.feedId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: true }),
+        timeoutMs: null,
+      });
+      if (response.status === 401) {
+        await redirectToLoginOnUnauthorized();
+        return;
+      }
+      const payload = (await response.json().catch(() => null)) as {
+        error?: string;
+      } | null;
+      if (!response.ok) {
+        if (!unmounted) {
+          feedError = payload?.error || 'Failed to resume feed';
+        }
+        return;
+      }
+      if (!unmounted) {
+        candidates = candidates.map((entry) =>
+          entry.feedId === candidate.feedId
+            ? { ...entry, enabled: true, pollSuspendedReason: null }
+            : entry,
+        );
+        addToast(`Resumed ${candidate.title}`, 'success');
+      }
+    } catch {
+      if (!unmounted) {
+        feedError =
+          'Failed to resume feed. Check your connection and try again.';
+      }
+    } finally {
+      if (!unmounted) {
+        resumingFeedId = null;
+      }
+    }
+  }
 </script>
+
+{#snippet subscribedCandidateActions(candidate: FeedPreviewCandidate)}
+  {#if candidate.alreadySubscribed && candidate.feedId}
+    {@const isPaused = candidate.enabled === false}
+    {@const isSuspended = Boolean(candidate.pollSuspendedReason)}
+    {@const canResume = isPaused || isSuspended}
+    {@const isResuming = resumingFeedId === candidate.feedId}
+    <div class="mt-2 flex flex-wrap items-center gap-2">
+      {#if isPaused}
+        <span
+          class="rounded-sm bg-white/10 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-surface-300"
+        >
+          Paused
+        </span>
+      {:else if isSuspended}
+        <span
+          class="rounded-sm bg-warning-500/15 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-warning-300"
+        >
+          Suspended
+        </span>
+      {/if}
+      <a
+        href="/feeds/{candidate.feedId}"
+        onclick={() => {
+          onCancel?.();
+        }}
+        class="inline-flex items-center rounded-sm border border-white/15 bg-white/8 px-2 py-1 text-xs font-medium text-primary-200 transition hover:border-primary-400/50 hover:bg-primary-500/15 hover:text-primary-100"
+      >
+        Open feed
+      </a>
+      {#if canResume}
+        <button
+          type="button"
+          class="inline-flex items-center rounded-sm border border-warning-400/40 bg-warning-500/15 px-2 py-1 text-xs font-medium text-warning-200 transition hover:border-warning-400/60 hover:bg-warning-500/25 disabled:cursor-not-allowed disabled:opacity-60"
+          disabled={formDisabled || resumingFeedId !== null}
+          aria-busy={isResuming ? 'true' : undefined}
+          onclick={() => void resumeSubscribedFeed(candidate)}
+        >
+          {isResuming ? 'Resuming…' : 'Resume'}
+        </button>
+      {/if}
+    </div>
+  {/if}
+{/snippet}
 
 {#snippet candidateDetails(candidate: FeedPreviewCandidate)}
   <div
@@ -1197,6 +1333,7 @@
                     >
                       {candidate.url}
                     </p>
+                    {@render subscribedCandidateActions(candidate)}
                     {@render candidateDetails(candidate)}
                   </div>
                 </div>
@@ -1251,6 +1388,7 @@
           >
             {singleCandidate.url}
           </p>
+          {@render subscribedCandidateActions(singleCandidate)}
           {@render candidateDetails(singleCandidate)}
         </div>
       {/if}
@@ -1351,6 +1489,87 @@
       <option value={category}></option>
     {/each}
   </datalist>
+
+  <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+    <label class="label block">
+      <span class="mb-1 block text-sm font-medium text-surface-200">
+        Open Mode Override
+      </span>
+      <select
+        id="{idPrefix}-open-mode"
+        name="openMode"
+        class="select glass-input w-full"
+        bind:value={openMode}
+        aria-disabled={formDisabled ? 'true' : undefined}
+        onmousedown={(event) => guardAriaDisabledClick(event, formDisabled)}
+        onclick={(event) => guardAriaDisabledClick(event, formDisabled)}
+        onkeydown={(event) =>
+          guardAriaDisabledKeydown(event, formDisabled, {
+            keys: SELECT_ACTIVATION_KEYS,
+          })}
+      >
+        <option value="">Use Global Default</option>
+        {#each ARTICLE_OPEN_MODES as option (option.value)}
+          <option value={option.value}>{option.label}</option>
+        {/each}
+      </select>
+    </label>
+
+    <div class="flex flex-col justify-center gap-1.5 sm:pt-5">
+      <button
+        id="{idPrefix}-use-proxy"
+        type="button"
+        role="switch"
+        aria-checked={useProxy}
+        aria-describedby={!proxyAvailable ||
+        (useProxy && hasConfiguredSensitiveHeaders)
+          ? `${idPrefix}-use-proxy-help`
+          : undefined}
+        disabled={!proxyAvailable}
+        aria-disabled={proxyAvailable && formDisabled ? 'true' : undefined}
+        onclick={(event) => {
+          if (!proxyAvailable || guardAriaDisabledClick(event, formDisabled)) {
+            return;
+          }
+          useProxy = !useProxy;
+        }}
+        onkeydown={(event) => {
+          if (proxyAvailable) {
+            guardAriaDisabledKeydown(event, formDisabled);
+          }
+        }}
+        class="flex w-full items-center justify-between gap-3 rounded-sm border border-white/10 bg-white/[0.03] px-3 py-2 text-left transition {proxyAvailable
+          ? 'cursor-pointer hover:border-white/20'
+          : 'cursor-not-allowed opacity-65'}"
+      >
+        <span class="text-sm font-medium text-surface-200">
+          Fetch through proxy
+        </span>
+        <span
+          aria-hidden="true"
+          class="inline-flex h-5 w-9 shrink-0 items-center rounded-full p-0.5 transition {useProxy
+            ? 'bg-primary-500'
+            : 'bg-white/20'}"
+        >
+          <span
+            class="h-4 w-4 rounded-full bg-white shadow-xs transition-transform {useProxy
+              ? 'translate-x-4'
+              : 'translate-x-0'}"
+          ></span>
+        </span>
+      </button>
+      {#if !proxyAvailable}
+        <p id="{idPrefix}-use-proxy-help" class="text-[11px] text-surface-300">
+          Set <code>PROXY_BASE_URL</code> to enable proxy fetching.
+        </p>
+      {:else if useProxy && hasConfiguredSensitiveHeaders}
+        <p id="{idPrefix}-use-proxy-help" class="text-[11px] text-warning-300">
+          Direct requests are used automatically while Basic Auth or Cookie
+          headers are configured so credentials are not stripped by the proxy.
+        </p>
+      {/if}
+    </div>
+  </div>
 
   <div class="rounded-sm border border-white/10 bg-white/[0.03]">
     <button

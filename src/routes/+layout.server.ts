@@ -1,5 +1,6 @@
 import { getDb } from '#lib/server/db/index.ts';
 import { redactSecrets } from '#lib/server/ai/redact.ts';
+import { hasConfiguredProxy } from '#lib/server/proxy.ts';
 import {
   listSavedSearches,
   type SavedSearch,
@@ -19,6 +20,7 @@ export const load: LayoutServerLoad = async ({ locals, depends, url }) => {
       feedCategories: [],
       sessionId: undefined,
       setupComplete: false,
+      proxyAvailable: hasConfiguredProxy(),
       userId: 'admin',
     };
   }
@@ -134,6 +136,7 @@ export const load: LayoutServerLoad = async ({ locals, depends, url }) => {
     savedSearches,
     sessionId: locals.sessionId,
     setupComplete,
+    proxyAvailable: hasConfiguredProxy(),
     // This app currently has one local account by default; honour session-bound
     // user IDs on user switches while keeping the offline scope stable on expiry.
     userId: locals.userId || 'admin',

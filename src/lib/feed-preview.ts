@@ -18,6 +18,9 @@ export type FeedPreviewCandidate = {
   mimeType?: string;
   hasStreamTitle?: boolean;
   alreadySubscribed: boolean;
+  feedId?: string;
+  enabled?: boolean;
+  pollSuspendedReason?: string | null;
   totalItems: number;
   latestPostAt: number | null;
   recentPostCount30d: number;

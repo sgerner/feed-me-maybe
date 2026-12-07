@@ -232,10 +232,11 @@
     children: LayoutProps['children'];
     data: Omit<
       LayoutProps['data'],
-      'savedSearches' | 'globalSettings' | 'setupComplete'
+      'savedSearches' | 'globalSettings' | 'setupComplete' | 'proxyAvailable'
     > & {
       savedSearches?: LayoutProps['data']['savedSearches'];
       setupComplete?: LayoutProps['data']['setupComplete'];
+      proxyAvailable?: LayoutProps['data']['proxyAvailable'];
       globalSettings?: Omit<
         NonNullable<LayoutProps['data']['globalSettings']>,
         'defaultArticleSort' | 'defaultFeedFilter'
@@ -5211,6 +5212,7 @@
           <FeedSubscriptionForm
             idPrefix="modal-feed"
             categories={modalCategories}
+            proxyAvailable={Boolean(data.proxyAvailable)}
             submitLabel="Add Feed"
             submittingLabel="Adding..."
             allowAddAnother={true}
