@@ -192,6 +192,7 @@
   let suppressQuickJumpCleanupFocus = $state(false);
   let sidebarStateHydrated = $state(false);
   let openCategories = $state<string[]>([]);
+  let sessionOpenedCategories = $state<string[]>([]);
   let sidebarUnreadOnly = $state(false);
   let lastAutoExpandedRouteKey = '';
   let syncing = $state(false);
@@ -415,6 +416,8 @@
       lastLivePausedFeeds = 0;
       pendingShellFeedMutations = [];
       lastServerFeedsRef = undefined;
+      sessionOpenedCategories = [];
+      lastAutoExpandedRouteKey = '';
       return;
     }
     if (!isFallbackLayout) {
@@ -498,6 +501,27 @@
       defaultSort: defaultArticleSort,
     });
   });
+  const sessionOpenedCategorySet = $derived(new Set(sessionOpenedCategories));
+  const canLoadSidebarIcons = $derived(
+    sidebarStateHydrated && (!isMobileViewport || sidebarOpen),
+  );
+
+  function rememberSessionOpenedCategories(categories: Iterable<string>) {
+    const additions: string[] = [];
+    for (const entry of categories) {
+      const normalized = normalizeCategory(entry);
+      if (
+        normalized &&
+        !sessionOpenedCategorySet.has(normalized) &&
+        !additions.includes(normalized)
+      ) {
+        additions.push(normalized);
+      }
+    }
+    if (additions.length > 0) {
+      sessionOpenedCategories = [...sessionOpenedCategories, ...additions];
+    }
+  }
   const ssrAutoExpand = $derived(
     resolveAutoExpandedSidebarTargets(
       page.url.pathname,
@@ -576,6 +600,9 @@
       clearReaderSessionState();
       setSessionArticleSort(null);
       sessionSortRevision += 1;
+      openCategories = [];
+      sessionOpenedCategories = [];
+      lastAutoExpandedRouteKey = '';
       cachedLayoutSummary = null;
       cachedPinnedSearches = [];
       if (cachedReader?.open) {
@@ -1126,6 +1153,14 @@
   });
 
   onMount(() => {
+    const media = window.matchMedia('(max-width: 767px)');
+    const updateViewport = () => {
+      isMobileViewport = media.matches;
+      if (!media.matches) sidebarOpen = false;
+    };
+    updateViewport();
+    media.addEventListener('change', updateViewport);
+
     const syncSidebarPreferences = () => {
       openCategories = getOpenSidebarCategories();
       sidebarUnreadOnly = getSidebarUnreadOnly();
@@ -1182,6 +1217,25 @@
       const detail = (event as CustomEvent<FeedStateSyncEventDetail>).detail;
       if (!detail) return;
       if (detail.phase === 'apply') {
+        if (detail.mutation.type === 'rename_category') {
+          const fromTrimmed = normalizeCategory(detail.mutation.category);
+          const toTrimmed = normalizeCategory(detail.mutation.nextCategory);
+          if (fromTrimmed && sessionOpenedCategorySet.has(fromTrimmed)) {
+            const remaining = sessionOpenedCategories.filter(
+              (item) => item !== fromTrimmed && item !== toTrimmed,
+            );
+            sessionOpenedCategories = toTrimmed
+              ? [...remaining, toTrimmed]
+              : remaining;
+          }
+        } else if (detail.mutation.type === 'clear_category') {
+          const fromTrimmed = normalizeCategory(detail.mutation.category);
+          if (fromTrimmed && sessionOpenedCategorySet.has(fromTrimmed)) {
+            sessionOpenedCategories = sessionOpenedCategories.filter(
+              (item) => item !== fromTrimmed,
+            );
+          }
+        }
         pendingShellFeedMutations = [
           ...pendingShellFeedMutations,
           {
@@ -1261,13 +1315,6 @@
     );
     window.addEventListener(FEED_STATE_SYNC_EVENT, handleFeedStateSync);
 
-    const media = window.matchMedia('(max-width: 767px)');
-    const updateViewport = () => {
-      isMobileViewport = media.matches;
-      if (!media.matches) sidebarOpen = false;
-    };
-    updateViewport();
-    media.addEventListener('change', updateViewport);
     return () => {
       window.removeEventListener(
         SIDEBAR_STATE_CHANGE_EVENT,
@@ -1295,6 +1342,11 @@
       stopCachedSpeech();
       media.removeEventListener('change', updateViewport);
     };
+  });
+
+  $effect(() => {
+    if (!canLoadSidebarIcons || openCategories.length === 0) return;
+    rememberSessionOpenedCategories(openCategories);
   });
 
   $effect(() => {
@@ -2134,6 +2186,8 @@
           showShortcuts = false;
           showQuickJump = false;
           openCategories = [];
+          sessionOpenedCategories = [];
+          lastAutoExpandedRouteKey = '';
           lastLiveFeeds = [];
           lastLiveFeedCategories = undefined;
           lastLivePinnedSearches = [];
@@ -2195,12 +2249,19 @@
     scope: string;
     promise: Promise<string>;
   } | null = null;
+  let lastSidebarScope: string | null = null;
   $effect.pre(() => {
     if (typeof window === 'undefined' || !showAppShell) {
       activeScopeActivation = null;
       return;
     }
     const scope = userId;
+    if (lastSidebarScope !== null && lastSidebarScope !== scope) {
+      openCategories = [];
+      sessionOpenedCategories = [];
+      lastAutoExpandedRouteKey = '';
+    }
+    lastSidebarScope = scope;
     if (activeScopeActivation && activeScopeActivation.scope === scope) {
       return;
     }
@@ -2219,6 +2280,8 @@
       cachedPinnedSearches = [];
       showQuickJump = false;
       openCategories = [];
+      sessionOpenedCategories = [];
+      lastAutoExpandedRouteKey = '';
       lastLiveFeeds = [];
       lastLiveFeedCategories = undefined;
       lastLivePinnedSearches = [];
@@ -3348,7 +3411,12 @@
             data-sveltekit-preload-data
             class="hidden items-center gap-2 no-underline md:inline-flex"
           >
-            <BrandMark size={32} class="shrink-0" />
+            <BrandMark
+              size={32}
+              loading="lazy"
+              decoding="async"
+              class="shrink-0"
+            />
             <span class="gradient-text text-lg font-bold tracking-tight">
               Feed Me <span class="italic">Maybe</span>
             </span>
@@ -3551,7 +3619,7 @@
               {@const activeCategoryParam = normalizeCategory(
                 page.url.searchParams.get('category'),
               )}
-              <div class="mt-1 flex flex-col gap-1">
+              <div class="mt-1 flex flex-col gap-1" data-sidebar-sources>
                 {#if sidebarFilteredSources.groups.length === 0}
                   <p class="px-3 py-2 text-xs text-surface-300">
                     No unread sources
@@ -3562,6 +3630,9 @@
                       {@const isFolderOpen = sidebarStateHydrated
                         ? openCategorySet.has(group.category)
                         : ssrAutoExpand.expandCategory === group.category}
+                      {@const keepFolderMounted =
+                        canLoadSidebarIcons &&
+                        sessionOpenedCategorySet.has(group.category)}
                       {@const folderPanelId = `sidebar-folder-panel-${groupIndex}`}
                       {@const isCategoryStreamActive =
                         (page.url.pathname === '/' ||
@@ -3585,6 +3656,11 @@
                                 group.category,
                                 nextOpen,
                               );
+                              if (nextOpen && canLoadSidebarIcons) {
+                                rememberSessionOpenedCategories([
+                                  group.category,
+                                ]);
+                              }
                             }}
                           >
                             <svg
@@ -3634,8 +3710,14 @@
                             {/if}
                           </a>
                         </div>
-                        {#if isFolderOpen}
-                          <div id={folderPanelId} class="nav-folder-children">
+                        {#if isFolderOpen || keepFolderMounted}
+                          <div
+                            id={folderPanelId}
+                            class="nav-folder-children"
+                            style:display={isFolderOpen ? undefined : 'none'}
+                            hidden={!isFolderOpen ? true : undefined}
+                            inert={!isFolderOpen}
+                          >
                             <div
                               class="nav-folder-pills"
                               role="group"
@@ -3643,7 +3725,8 @@
                             >
                               <a
                                 class={'nav-folder-pill' +
-                                  (page.url.pathname === '/' &&
+                                  (isFolderOpen &&
+                                  page.url.pathname === '/' &&
                                   activeCategoryParam === group.category
                                     ? ' nav-folder-pill-active'
                                     : '')}
@@ -3654,7 +3737,8 @@
                                   defaultArticleSort,
                                 )}
                                 data-sveltekit-preload-data
-                                aria-current={page.url.pathname === '/' &&
+                                aria-current={isFolderOpen &&
+                                page.url.pathname === '/' &&
                                 activeCategoryParam === group.category
                                   ? 'page'
                                   : undefined}
@@ -3663,7 +3747,8 @@
                               </a>
                               <a
                                 class={'nav-folder-pill' +
-                                  (page.url.pathname === '/inbox' &&
+                                  (isFolderOpen &&
+                                  page.url.pathname === '/inbox' &&
                                   activeCategoryParam === group.category
                                     ? ' nav-folder-pill-active'
                                     : '')}
@@ -3674,7 +3759,8 @@
                                   defaultArticleSort,
                                 )}
                                 data-sveltekit-preload-data
-                                aria-current={page.url.pathname === '/inbox' &&
+                                aria-current={isFolderOpen &&
+                                page.url.pathname === '/inbox' &&
                                 activeCategoryParam === group.category
                                   ? 'page'
                                   : undefined}
@@ -3683,7 +3769,8 @@
                               </a>
                               <a
                                 class={'nav-folder-pill' +
-                                  (page.url.pathname === '/digest' &&
+                                  (isFolderOpen &&
+                                  page.url.pathname === '/digest' &&
                                   activeCategoryParam === group.category
                                     ? ' nav-folder-pill-active'
                                     : '')}
@@ -3691,7 +3778,8 @@
                                   group.category,
                                 )}"
                                 data-sveltekit-preload-data
-                                aria-current={page.url.pathname === '/digest' &&
+                                aria-current={isFolderOpen &&
+                                page.url.pathname === '/digest' &&
                                 activeCategoryParam === group.category
                                   ? 'page'
                                   : undefined}
@@ -3700,14 +3788,19 @@
                               </a>
                             </div>
                             {#each group.feeds as feed (feed.id)}
-                              {@render feedLink(feed, true)}
+                              {@render feedLink(
+                                feed,
+                                group.category,
+                                true,
+                                isFolderOpen,
+                              )}
                             {/each}
                           </div>
                         {/if}
                       </div>
                     {:else}
                       {#each group.feeds as feed (feed.id)}
-                        {@render feedLink(feed, false)}
+                        {@render feedLink(feed, '', false, true)}
                       {/each}
                     {/if}
                   {/each}
@@ -3715,8 +3808,17 @@
               </div>
               {#snippet feedLink(
                 feed: (typeof shellFeeds)[number],
+                category: string,
                 indented: boolean,
+                isVisible: boolean,
               )}
+                {@const showFeedIcon =
+                  canLoadSidebarIcons &&
+                  (!category ||
+                    openCategorySet.has(category) ||
+                    sessionOpenedCategorySet.has(category))}
+                {@const isActiveFeedRoute =
+                  isVisible && page.url.pathname === `/feeds/${feed.id}`}
                 <a
                   href={buildFeedStreamHref(feed.id, page.url, {
                     sidebarUnreadOnly,
@@ -3724,17 +3826,16 @@
                     defaultFeedFilter,
                     encodeId: false,
                   })}
-                  aria-current={page.url.pathname === `/feeds/${feed.id}`
-                    ? 'page'
-                    : undefined}
+                  aria-current={isActiveFeedRoute ? 'page' : undefined}
                   data-sveltekit-preload-data
                   class={'nav-item nav-item-subtle' +
                     (indented ? ' nav-item-indented' : '') +
-                    (page.url.pathname === `/feeds/${feed.id}`
-                      ? ' nav-item-active'
-                      : '')}
+                    (isActiveFeedRoute ? ' nav-item-active' : '')}
                 >
-                  <FeedIcon src={feed.icon_url} variant="sidebar" />
+                  <FeedIcon
+                    src={showFeedIcon ? feed.icon_url : null}
+                    variant="sidebar"
+                  />
                   <span class="min-w-0 flex-1 truncate">
                     {feed.title || 'Untitled'}
                   </span>

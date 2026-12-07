@@ -73,7 +73,7 @@ function isElementVisible(element: HTMLElement): boolean {
   if (typeof element.getClientRects === 'function') {
     return element.getClientRects().length > 0;
   }
-  return !element.hasAttribute?.('hidden');
+  return true;
 }
 
 export function getFocusableElements(
