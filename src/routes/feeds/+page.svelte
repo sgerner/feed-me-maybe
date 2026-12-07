@@ -17,8 +17,10 @@
   import { isConfigSuspendedReason } from '#lib/redirect-banner.ts';
   import StreamHeader from '#lib/components/StreamHeader.svelte';
   import {
+    buildOpmlExportHref,
     cancelFeedSync,
     formatSavedBookmarkDeleteWarning,
+    importOpmlUrlWithToasts,
     importOpmlWithToasts,
     isErroredFeed,
     resolveFeedDisplayStatus,
@@ -147,6 +149,14 @@
   let searchInputEl = $state<HTMLInputElement | null>(null);
   let selectShownButtonEl = $state<HTMLButtonElement | null>(null);
   let importOpmlButtonEl = $state<HTMLButtonElement | null>(null);
+  let remoteOpmlUrl = $state('');
+  let remoteOpmlInputEl = $state<HTMLInputElement | null>(null);
+  let remoteOpmlSubmitEl = $state<HTMLButtonElement | null>(null);
+  let opmlDismissRestoreTarget = $state<'file' | 'url'>('file');
+  let exportMenuOpen = $state(false);
+  let exportMenuStatus = $state<'active' | 'all'>('active');
+  let exportMenuContainerEl = $state<HTMLDivElement | null>(null);
+  let exportMenuTriggerEl = $state<HTMLButtonElement | null>(null);
   let bulkActionsEl = $state<HTMLDivElement | null>(null);
   let batchConfirmDialogEl = $state<HTMLDivElement | null>(null);
   let batchDeleteButtonEl = $state<HTMLButtonElement | null>(null);
@@ -480,6 +490,34 @@
     };
   });
 
+  $effect(() => {
+    if (!exportMenuOpen || typeof document === 'undefined') return;
+    const handlePointerDown = (event: Event) => {
+      const target = event.target as Node | null;
+      if (
+        exportMenuContainerEl &&
+        target &&
+        typeof target.nodeType === 'number' &&
+        !exportMenuContainerEl.contains(target)
+      ) {
+        exportMenuOpen = false;
+      }
+    };
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || hasShortcutModifiers(event)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      exportMenuOpen = false;
+      exportMenuTriggerEl?.focus();
+    };
+    document.addEventListener('pointerdown', handlePointerDown);
+    document.addEventListener('keydown', handleEscape);
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown);
+      document.removeEventListener('keydown', handleEscape);
+    };
+  });
+
   function isSuspendedFeed(feed: Feed): boolean {
     return Boolean(feed.enabled) && Boolean(feed.poll_suspended_reason?.trim());
   }
@@ -654,6 +692,41 @@
     return counts;
   });
 
+  const activeCategoryCounts = $derived.by(() => {
+    const counts: Record<string, number> = Object.create(null);
+    for (const feed of effectiveFeeds) {
+      if (!feed.enabled || isSuspendedFeed(feed)) continue;
+      const name = normalizeCategory(feed.category) || 'Unsorted';
+      counts[name] = (counts[name] || 0) + 1;
+    }
+    return counts;
+  });
+
+  const hasUncategorizedFeeds = $derived(
+    Boolean(totalCategoryCounts['Unsorted']),
+  );
+
+  function getExportCategoryCount(
+    categoryName: string,
+    status: 'active' | 'all',
+  ): number {
+    return status === 'active'
+      ? Number(activeCategoryCounts[categoryName] || 0)
+      : Number(totalCategoryCounts[categoryName] || 0);
+  }
+
+  function handleExportMenuFocusOut(event: FocusEvent) {
+    if (!exportMenuOpen || !exportMenuContainerEl) return;
+    const next = event.relatedTarget as Node | null;
+    if (
+      next &&
+      typeof next.nodeType === 'number' &&
+      !exportMenuContainerEl.contains(next)
+    ) {
+      exportMenuOpen = false;
+    }
+  }
+
   const totalUnread = $derived(
     effectiveFeeds.reduce(
       (sum, feed) =>
@@ -702,6 +775,9 @@
   const allFilteredSelected = $derived(
     filteredFeeds.length > 0 &&
       filteredFeeds.every((feed) => selectedSet.has(feed.id)),
+  );
+  const bulkExportHref = $derived(
+    buildOpmlExportHref({ status: 'active', feedIds: selectedIds }),
   );
 
   function toggleSelect(feedId: string) {
@@ -1490,28 +1566,28 @@
     opmlErrorsOpen = false;
     await tick();
     focusGuard.restore([
+      () =>
+        opmlDismissRestoreTarget === 'url'
+          ? (remoteOpmlInputEl ?? importOpmlButtonEl)
+          : importOpmlButtonEl,
       () => importOpmlButtonEl,
       () => searchInputEl,
       () => feedsHeadingEl,
     ]);
   }
 
-  function importOpml(
-    event: MouseEvent & { currentTarget: HTMLButtonElement },
+  function buildFeedsOpmlImportOptions(
+    triggerTarget: () => HTMLElement | null,
+    clearUrlOnCleanSuccess = false,
+    fallbackTargets: Array<() => HTMLElement | null> = [
+      () => searchInputEl,
+      () => feedsHeadingEl,
+    ],
   ) {
-    if (
-      importingOpml ||
-      event.currentTarget.getAttribute('aria-disabled') === 'true'
-    ) {
-      event.preventDefault();
-      event.stopPropagation();
-      return;
-    }
-    const triggerButton = event.currentTarget;
-    importOpmlWithToasts({
+    return {
       userScope: offlineScope,
       isBusy: () => importingOpml,
-      setBusy: (busy) => {
+      setBusy: (busy: boolean) => {
         importingOpml = busy;
       },
       onStart: () => {
@@ -1519,13 +1595,16 @@
         opmlImportError = '';
         opmlErrorsOpen = false;
       },
-      onError: (message) => {
+      onError: (message: string) => {
         opmlImportError = message;
       },
-      onResult: (result) => {
+      onResult: (result: OpmlImportResult) => {
         opmlImportResult = result;
         opmlErrorsOpen =
           result.added + result.updated === 0 && result.errors.length > 0;
+        if (clearUrlOnCleanSuccess && result.errors.length === 0) {
+          remoteOpmlUrl = '';
+        }
       },
       onInspectErrors: async () => {
         opmlErrorsOpen = true;
@@ -1545,9 +1624,42 @@
           // Keep post-import state and focus restoration if background refresh fails.
         }
       },
-      trigger: () => importOpmlButtonEl ?? triggerButton,
-      fallbackFocus: [() => searchInputEl, () => feedsHeadingEl],
-    });
+      trigger: triggerTarget,
+      fallbackFocus: fallbackTargets,
+    };
+  }
+
+  function importOpml(
+    event: MouseEvent & { currentTarget: HTMLButtonElement },
+  ) {
+    if (
+      importingOpml ||
+      event.currentTarget.getAttribute('aria-disabled') === 'true'
+    ) {
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+    const triggerButton = event.currentTarget;
+    opmlDismissRestoreTarget = 'file';
+    importOpmlWithToasts(
+      buildFeedsOpmlImportOptions(() => importOpmlButtonEl ?? triggerButton),
+    );
+  }
+
+  async function importRemoteOpml(event: SubmitEvent) {
+    event.preventDefault();
+    const trimmed = remoteOpmlUrl.trim();
+    if (importingOpml || !trimmed) return;
+    opmlDismissRestoreTarget = 'url';
+    await importOpmlUrlWithToasts(
+      trimmed,
+      buildFeedsOpmlImportOptions(
+        () => remoteOpmlSubmitEl ?? remoteOpmlInputEl ?? importOpmlButtonEl,
+        true,
+        [() => importOpmlButtonEl, () => searchInputEl, () => feedsHeadingEl],
+      ),
+    );
   }
 
   function feedHostname(feed: Feed): string {
@@ -1751,9 +1863,175 @@
           {importingOpml ? 'Importing…' : 'Import OPML'}
         </span>
       </button>
-      <a href="/api/opml/export" class="btn preset-tonal no-underline">
-        Export OPML
-      </a>
+      <form
+        class="flex items-center gap-1.5"
+        onsubmit={(event) => void importRemoteOpml(event)}
+      >
+        <label class="sr-only" for="feeds-remote-opml-url">
+          Remote OPML URL
+        </label>
+        <input
+          bind:this={remoteOpmlInputEl}
+          id="feeds-remote-opml-url"
+          type="url"
+          class="input glass-input min-h-10 w-44 text-xs sm:w-52"
+          bind:value={remoteOpmlUrl}
+          placeholder="https://…/feeds.opml"
+          disabled={importingOpml}
+        />
+        <button
+          bind:this={remoteOpmlSubmitEl}
+          type="submit"
+          class="btn preset-tonal shrink-0 text-xs {importingOpml ||
+          !remoteOpmlUrl.trim()
+            ? 'cursor-not-allowed opacity-65'
+            : ''}"
+          aria-disabled={importingOpml || !remoteOpmlUrl.trim()}
+          aria-busy={importingOpml}
+          onclick={(event) => {
+            if (importingOpml || !remoteOpmlUrl.trim()) {
+              event.preventDefault();
+              event.stopPropagation();
+            }
+          }}
+        >
+          Import URL
+        </button>
+      </form>
+      <div
+        bind:this={exportMenuContainerEl}
+        class="relative"
+        onfocusout={handleExportMenuFocusOut}
+      >
+        <button
+          bind:this={exportMenuTriggerEl}
+          type="button"
+          id="feeds-export-opml-trigger"
+          class="btn preset-tonal inline-flex items-center gap-1.5"
+          aria-expanded={exportMenuOpen}
+          aria-controls="feeds-export-opml-menu"
+          onclick={() => (exportMenuOpen = !exportMenuOpen)}
+        >
+          <span>Export OPML</span>
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            width="14"
+            height="14"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            aria-hidden="true"
+            class="transition-transform {exportMenuOpen ? 'rotate-180' : ''}"
+          >
+            <path d="m6 9 6 6 6-6" />
+          </svg>
+        </button>
+        {#if exportMenuOpen}
+          <div
+            id="feeds-export-opml-menu"
+            role="group"
+            aria-label="Export OPML options"
+            class="absolute right-0 top-full z-30 mt-2 w-72 rounded-lg border border-white/15 p-3 shadow-2xl backdrop-blur-xl"
+            style="background: color-mix(in oklch, var(--color-surface-950) 96%, black);"
+          >
+            <p
+              class="mb-1.5 px-2 text-[11px] font-semibold uppercase tracking-wider text-surface-300"
+            >
+              Subscriptions
+            </p>
+            <div class="space-y-1">
+              <a
+                href={buildOpmlExportHref({ status: 'active' })}
+                class="flex min-h-9 items-center justify-between rounded px-2.5 py-1.5 text-xs text-surface-100 no-underline hover:bg-white/10"
+                onclick={() => (exportMenuOpen = false)}
+              >
+                <span>Active only</span>
+                <span class="text-surface-300">{statusCounts.active}</span>
+              </a>
+              <a
+                href={buildOpmlExportHref({ status: 'all' })}
+                class="flex min-h-9 items-center justify-between rounded px-2.5 py-1.5 text-xs text-surface-100 no-underline hover:bg-white/10"
+                onclick={() => (exportMenuOpen = false)}
+              >
+                <span>All subscriptions</span>
+                <span class="text-surface-300">{statusCounts.all}</span>
+              </a>
+            </div>
+            {#if existingCategories.length > 0}
+              <div class="mt-3 border-t border-white/10 pt-2.5">
+                <div class="mb-2 flex items-center justify-between gap-2 px-2">
+                  <span
+                    class="whitespace-nowrap text-[11px] font-semibold uppercase tracking-wider text-surface-300"
+                  >
+                    Category folder
+                  </span>
+                  <div
+                    class="inline-flex shrink-0 rounded border border-white/10 bg-black/30 p-0.5"
+                    role="group"
+                    aria-label="Category export status"
+                  >
+                    <button
+                      type="button"
+                      class="whitespace-nowrap rounded px-1.5 py-0.5 text-[11px] {exportMenuStatus ===
+                      'active'
+                        ? 'bg-primary-500/25 font-semibold text-primary-200'
+                        : 'text-surface-300 hover:text-surface-100'}"
+                      aria-pressed={exportMenuStatus === 'active'}
+                      onclick={() => (exportMenuStatus = 'active')}
+                    >
+                      Active only
+                    </button>
+                    <button
+                      type="button"
+                      class="whitespace-nowrap rounded px-1.5 py-0.5 text-[11px] {exportMenuStatus ===
+                      'all'
+                        ? 'bg-primary-500/25 font-semibold text-primary-200'
+                        : 'text-surface-300 hover:text-surface-100'}"
+                      aria-pressed={exportMenuStatus === 'all'}
+                      onclick={() => (exportMenuStatus = 'all')}
+                    >
+                      All
+                    </button>
+                  </div>
+                </div>
+                <div class="max-h-48 space-y-1 overflow-y-auto">
+                  {#each existingCategories as cat (cat)}
+                    <a
+                      href={buildOpmlExportHref({
+                        status: exportMenuStatus,
+                        category: cat,
+                      })}
+                      class="flex min-h-8 items-center justify-between rounded px-2.5 py-1 text-xs text-surface-100 no-underline hover:bg-white/10"
+                      onclick={() => (exportMenuOpen = false)}
+                    >
+                      <span class="truncate">{cat}</span>
+                      <span class="ml-2 shrink-0 text-surface-300">
+                        {getExportCategoryCount(cat, exportMenuStatus)}
+                      </span>
+                    </a>
+                  {/each}
+                  {#if hasUncategorizedFeeds}
+                    <a
+                      href={buildOpmlExportHref({
+                        status: exportMenuStatus,
+                        uncategorized: true,
+                      })}
+                      class="flex min-h-8 items-center justify-between rounded px-2.5 py-1 text-xs text-surface-100 no-underline hover:bg-white/10"
+                      onclick={() => (exportMenuOpen = false)}
+                    >
+                      <span class="truncate">Unsorted</span>
+                      <span class="ml-2 shrink-0 text-surface-300">
+                        {getExportCategoryCount('Unsorted', exportMenuStatus)}
+                      </span>
+                    </a>
+                  {/if}
+                </div>
+              </div>
+            {/if}
+          </div>
+        {/if}
+      </div>
       <label class="relative block w-full md:w-72">
         <span class="sr-only">Search feeds</span>
         <svg
@@ -1909,6 +2187,22 @@
         >
           Pause
         </button>
+        <a
+          href={batchPending ? undefined : bulkExportHref}
+          aria-disabled={batchPending ? 'true' : undefined}
+          tabindex={batchPending ? -1 : undefined}
+          class="btn preset-tonal px-3 py-1.5 text-xs no-underline {batchPending
+            ? 'cursor-not-allowed opacity-60'
+            : ''}"
+          onclick={(event) => {
+            if (batchPending) {
+              event.preventDefault();
+              event.stopPropagation();
+            }
+          }}
+        >
+          Export OPML
+        </a>
         <form
           class="flex items-center gap-2"
           onsubmit={(event) => {

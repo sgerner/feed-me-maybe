@@ -7,6 +7,7 @@ import {
 } from '#lib/reddit-comments.ts';
 import {
   decodeHtmlEntities,
+  decodeXmlBytes,
   escapeHtmlAttribute,
   isHtmlWhitespace,
   isUsableImageSrc,
@@ -696,31 +697,7 @@ export function buildCaughtFetchErrorResult(
 }
 
 function decodeFeed(bytes: Buffer, contentType: string): string {
-  const first = bytes.subarray(0, 384);
-  let encoding: string | undefined;
-  if (
-    (first[0] === 0xff && first[1] === 0xfe) ||
-    (first[0] === 0x3c && first[1] === 0)
-  ) {
-    encoding = 'utf-16le';
-  } else if (
-    (first[0] === 0xfe && first[1] === 0xff) ||
-    (first[0] === 0 && first[1] === 0x3c)
-  ) {
-    encoding = 'utf-16be';
-  } else if (first[0] === 0xef && first[1] === 0xbb && first[2] === 0xbf) {
-    encoding = 'utf-8';
-  }
-  encoding ??= /charset\s*=\s*["']?([^;"'\s]+)/i.exec(contentType)?.[1];
-  encoding ??= /^\s*<\?xml[^>]*encoding\s*=\s*["']([^"']+)/i.exec(
-    first.toString('ascii'),
-  )?.[1];
-  try {
-    return new TextDecoder(encoding || 'utf-8').decode(bytes);
-  } catch {
-    // Unknown charset labels are common in hand-written feeds.
-    return bytes.toString('utf8');
-  }
+  return decodeXmlBytes(bytes, contentType);
 }
 
 function isXmlWhitespace(xml: string, index: number): boolean {
