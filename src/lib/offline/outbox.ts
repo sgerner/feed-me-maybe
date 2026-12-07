@@ -13,6 +13,11 @@ import {
   supersedesMutationType,
 } from './state';
 import {
+  isTransientHttpStatus,
+  isTransientNetworkError,
+  isTransientResponse,
+} from './transient';
+import {
   OFFLINE_CACHE_VERSION,
   OUTBOX_PROCESSING_LEASE_MS,
   OUTBOX_RETRY_BASE_MS,
@@ -31,10 +36,12 @@ import {
   getClearGeneration,
   getOfflineGlobalSettings,
   getServerStateAnchor,
+  reconcileDismissedArticlesFromServer,
   reconcileReplayedOfflineMutations,
   recordServerMutationWatermark,
   refreshOfflineArticleBodies,
   resolveWritableScope,
+  revertLocalOnlyDismissedMutationsOnCachedArticles,
   runFencedScopeWrite,
 } from './store';
 
@@ -403,15 +410,7 @@ export function coalesceMutations(
   return orderMutations(kept);
 }
 
-function isTransientResponse(response: ReplayResponse): boolean {
-  return (
-    response.status === 408 ||
-    response.status === 425 ||
-    response.status === 429 ||
-    response.status >= 500 ||
-    response.status === 0
-  );
-}
+export { isTransientHttpStatus, isTransientNetworkError, isTransientResponse };
 
 function recoverLeasedMutation(
   mutation: OfflineMutation,
@@ -1931,6 +1930,9 @@ export async function dismissBlockedOfflineMutations(
           await replaceRecords('outbox', [], dismissableIds);
         }
         const nextRemaining = await getOfflineMutations(writableScope);
+        const dismissedArticleIds = [
+          ...new Set(dismissable.map((mutation) => mutation.articleId)),
+        ];
         const remainingSaveIds = new Set(
           nextRemaining
             .filter((mutation) => mutation.type === 'save')
@@ -1967,6 +1969,7 @@ export async function dismissBlockedOfflineMutations(
           dismissed: dismissableIds.length,
           remaining: nextRemaining.length,
           nextRemaining,
+          dismissedArticleIds,
           dismissedSaveArticleIds,
           dismissedBoostArticleIds,
         };
@@ -1977,20 +1980,27 @@ export async function dismissBlockedOfflineMutations(
       fenced.value.dismissedSaveArticleIds.length > 0 ||
       fenced.value.dismissedBoostArticleIds.length > 0
     ) {
-      await applyMutationsToCachedArticles(
+      await revertLocalOnlyDismissedMutationsOnCachedArticles(
         scope,
-        [
-          ...fenced.value.dismissedSaveArticleIds.map((articleId) => ({
-            articleId,
-            type: 'unsave' as const,
-          })),
-          ...fenced.value.dismissedBoostArticleIds.map((articleId) => ({
-            articleId,
-            type: 'unthumbs_up' as const,
-            restorePreBoost: true,
-          })),
-        ],
+        {
+          dismissedSaveArticleIds: fenced.value.dismissedSaveArticleIds,
+          dismissedBoostArticleIds: fenced.value.dismissedBoostArticleIds,
+        },
         generation,
+      );
+      if (generation !== getClearGeneration()) return null;
+    }
+    if (
+      fenced.value.dismissedArticleIds.length > 0 &&
+      (typeof navigator === 'undefined' || navigator.onLine !== false)
+    ) {
+      await reconcileDismissedArticlesFromServer(
+        scope,
+        fenced.value.dismissedArticleIds,
+        {
+          fetchImpl: options.fetchImpl,
+          expectedGeneration: generation,
+        },
       );
       if (generation !== getClearGeneration()) return null;
     }
