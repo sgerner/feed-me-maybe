@@ -784,6 +784,15 @@ describe('OPML structured summary and full error disclosure across /settings and
     const addedSection = dom.target.querySelector(
       'section[aria-labelledby="onboarding-added-feeds-heading"]',
     );
+    const addedHeading = addedSection?.querySelector(
+      'h2#onboarding-added-feeds-heading',
+    );
+    const addedList = addedSection?.querySelector('ul');
+    expect(addedHeading?.textContent?.trim()).toBe('Added feeds (3)');
+    expect(addedList?.getAttribute('tabindex')).toBe('0');
+    expect(addedList?.getAttribute('aria-labelledby')).toBe(
+      'onboarding-added-feeds-heading',
+    );
     expect(addedSection?.textContent).toContain('Alpha Restored Top-Level');
     expect(addedSection?.textContent).not.toContain('Engineering');
     expect(addedSection?.textContent).toContain('Beta Daily');

@@ -15,6 +15,8 @@
   import {
     createFocusGuard,
     findElementById,
+    guardAriaDisabledClick,
+    guardAriaDisabledKeydown,
     restorePaginationFocus,
   } from '#lib/utils/focus.ts';
   import { formatContent } from '#lib/utils/format.ts';
@@ -69,6 +71,7 @@
   let topLevelPages = $state(1);
   let containerEl = $state<HTMLDivElement | null>(null);
   let disclosureButtonEl = $state<HTMLButtonElement | null>(null);
+  let retryButtonEl = $state<HTMLButtonElement | null>(null);
   let topLevelPaginationButtonEl = $state<HTMLButtonElement | null>(null);
 
   let hasStartedLoad = false;
@@ -254,22 +257,38 @@
     targetPermalink = permalink,
     targetUseProxy = useProxy,
     selectedSort = sort,
+    focusTrigger?: HTMLElement | null,
   ) {
     if (!targetPermalink) return;
     disconnectObserver();
     hasStartedLoad = true;
+    const focusGuard = focusTrigger ? createFocusGuard(focusTrigger) : null;
     const seq = ++requestSeq;
     loading = true;
     error = '';
     unauthorized = false;
     topLevelPages = 1;
+    const requestOutcome = fetchCommentsFromServer(
+      targetPermalink,
+      targetUseProxy,
+      selectedSort,
+    ).then(
+      (loaded) => ({ ok: true as const, loaded }),
+      (err: unknown) => ({ ok: false as const, err }),
+    );
+    if (focusGuard?.hadFocus) {
+      await tick();
+      if (seq === requestSeq && loading) {
+        focusGuard.focusInterim(disclosureButtonEl);
+      }
+    }
     try {
-      const loaded = await fetchCommentsFromServer(
-        targetPermalink,
-        targetUseProxy,
-        selectedSort,
-      );
+      const outcome = await requestOutcome;
       if (seq !== requestSeq) return;
+      if (!outcome.ok) {
+        throw outcome.err;
+      }
+      const { loaded } = outcome;
       comments = loaded.comments;
       moreCount = loaded.moreCount;
       threadUrl = loaded.threadUrl || targetPermalink;
@@ -283,6 +302,20 @@
     } finally {
       if (seq === requestSeq) {
         loading = false;
+        if (focusGuard?.hadFocus) {
+          await tick();
+          if (seq === requestSeq) {
+            const firstCommentId = comments[0]?.id ?? null;
+            focusGuard.restore([
+              () =>
+                expanded && firstCommentId
+                  ? findElementById(`${commentsId}-comment-${firstCommentId}`)
+                  : null,
+              () => (expanded ? retryButtonEl : null),
+              () => disclosureButtonEl,
+            ]);
+          }
+        }
       }
     }
   }
@@ -304,6 +337,7 @@
   }
 
   function selectSort(nextSort: RedditCommentSort) {
+    if (loading && nextSort === sort) return;
     if (nextSort === sort && hasLoaded && !error) return;
     sort = nextSort;
     void loadComments(permalink, useProxy, nextSort);
@@ -488,13 +522,20 @@
         aria-label="Sort Reddit comments"
       >
         {#each SORT_OPTIONS as option (option.value)}
+          {@const isSortLoading = loading && sort === option.value}
           <button
             type="button"
             class="feed-sort-tab !min-h-8 !px-2.5 !text-xs"
             class:feed-sort-tab-active={sort === option.value}
             aria-pressed={sort === option.value}
-            disabled={loading && sort === option.value}
-            onclick={() => selectSort(option.value)}
+            aria-disabled={isSortLoading ? 'true' : undefined}
+            aria-busy={isSortLoading ? 'true' : undefined}
+            onclick={(event) => {
+              if (guardAriaDisabledClick(event, isSortLoading)) return;
+              selectSort(option.value);
+            }}
+            onkeydown={(event) =>
+              guardAriaDisabledKeydown(event, isSortLoading)}
           >
             {option.label}
           </button>
@@ -542,9 +583,11 @@
             </a>
           {/if}
           <button
+            bind:this={retryButtonEl}
             type="button"
             class="btn btn-sm preset-tonal"
-            onclick={() => void loadComments(permalink, useProxy, sort)}
+            onclick={(event) =>
+              void loadComments(permalink, useProxy, sort, event.currentTarget)}
           >
             Retry
           </button>

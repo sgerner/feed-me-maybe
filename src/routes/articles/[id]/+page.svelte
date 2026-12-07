@@ -19,6 +19,7 @@
     focusElement,
     guardAriaDisabledClick,
     guardAriaDisabledKeydown,
+    isBodyOrMissingFocus,
     type FocusGuard,
   } from '#lib/utils/focus.ts';
   import {
@@ -363,6 +364,12 @@
   let iframeLoading = $state(true);
   let iframeNoticeDismissed = $state(false);
   let iframeEl = $state<HTMLIFrameElement | null>(null);
+  let iframeNoticeDismissButtonEl = $state<HTMLButtonElement | null>(null);
+  let iframeLoadingOverlayEl = $state<HTMLDivElement | null>(null);
+  let iframeLoadingDismissButtonEl = $state<HTMLButtonElement | null>(null);
+  let backToListLinkEl = $state<HTMLAnchorElement | null>(null);
+  let previousArticleLinkEl = $state<HTMLAnchorElement | null>(null);
+  let loadMoreNextButtonEl = $state<HTMLButtonElement | null>(null);
   let lightboxOpen = $state(false);
   let lightboxIndex = $state(0);
   let mediaPictureSources = $state<Record<number, string>>({});
@@ -1318,7 +1325,11 @@
 
   async function handleLoadMoreNext(options?: {
     autoStartSpeech?: boolean;
+    trigger?: HTMLElement | null;
   }): Promise<boolean> {
+    const focusGuard = createFocusGuard(
+      options?.trigger ?? loadMoreNextButtonEl,
+    );
     if (nextId) {
       readerNavigationSeq += 1;
       const navigated = await navigateToReaderNeighbor(nextId, options);
@@ -1352,6 +1363,19 @@
     }
     if (options?.autoStartSpeech) {
       pendingSpeechAutoStart = false;
+    }
+    if (article.id === requestedArticleId && focusGuard.hadFocus) {
+      await tick();
+      if (article.id === requestedArticleId && focusGuard.shouldRestore()) {
+        if (
+          !focusGuard.retain([
+            () => previousArticleLinkEl,
+            () => backToListLinkEl,
+          ])
+        ) {
+          shortcutShell?.focusMainContent();
+        }
+      }
     }
     return false;
   }
@@ -2365,7 +2389,7 @@
     mainScrollEl = document.querySelector<HTMLElement>('#main-content, main');
     void restoreArticleScrollProgress(article.id);
     if (isEmbeddedMode && iframeLoading && isIframeAlreadyReady(iframeEl)) {
-      dismissIframeLoading();
+      void dismissIframeLoading();
     }
 
     const handleUserScrollInput = () => {
@@ -5560,9 +5584,48 @@
     }
   }
 
-  function dismissIframeLoading(): void {
+  async function dismissIframeNotice(
+    trigger?: HTMLElement | null,
+  ): Promise<void> {
+    const focusGuard = createFocusGuard(trigger ?? iframeNoticeDismissButtonEl);
+    iframeNoticeDismissed = true;
+    if (!focusGuard.hadFocus) return;
+    await tick();
+    if (!readerComponentMounted || !isEmbeddedMode) return;
+    if (!focusGuard.shouldRestore()) return;
+    const restored = focusGuard.restore([
+      () => iframeLoadingDismissButtonEl,
+      () => iframeEl,
+    ]);
+    if (
+      !restored ||
+      (typeof document !== 'undefined' &&
+        isBodyOrMissingFocus(document.activeElement, document))
+    ) {
+      shortcutShell?.focusMainContent();
+    }
+  }
+
+  async function dismissIframeLoading(): Promise<void> {
     clearIframeLoadTimer();
+    if (!iframeLoading) return;
+    const focusGuard = createFocusGuard([
+      iframeLoadingOverlayEl,
+      iframeLoadingDismissButtonEl,
+    ]);
     iframeLoading = false;
+    if (!focusGuard.hadFocus) return;
+    await tick();
+    if (!readerComponentMounted || !isEmbeddedMode) return;
+    if (!focusGuard.shouldRestore()) return;
+    const restored = focusGuard.restore([() => iframeEl]);
+    if (
+      !restored ||
+      (typeof document !== 'undefined' &&
+        isBodyOrMissingFocus(document.activeElement, document))
+    ) {
+      shortcutShell?.focusMainContent();
+    }
   }
 
   function isIframeAlreadyReady(frame: HTMLIFrameElement | null): boolean {
@@ -5609,7 +5672,7 @@
     if (typeof window !== 'undefined') {
       iframeLoadTimeout = setTimeout(() => {
         iframeLoadTimeout = null;
-        iframeLoading = false;
+        void dismissIframeLoading();
       }, EMBEDDED_FRAME_LOAD_TIMEOUT_MS);
     }
   });
@@ -5746,9 +5809,10 @@
               </a>
             {/each}
             <button
+              bind:this={iframeNoticeDismissButtonEl}
               type="button"
               class="action-btn min-h-11 min-w-11 rounded-full !p-0"
-              onclick={() => (iframeNoticeDismissed = true)}
+              onclick={(event) => void dismissIframeNotice(event.currentTarget)}
               aria-label="Dismiss frame notice"
               title="Dismiss notice"
             >
@@ -5772,6 +5836,7 @@
       <div class="relative min-h-0 flex-1 w-full overflow-hidden" in:fade>
         {#if iframeLoading}
           <div
+            bind:this={iframeLoadingOverlayEl}
             class="absolute inset-0 z-10 flex flex-col items-center justify-center gap-4 bg-surface-950/50 p-4 backdrop-blur-sm"
             role="status"
             aria-live="polite"
@@ -5785,9 +5850,10 @@
                 : 'Loading Article...'}
             </p>
             <button
+              bind:this={iframeLoadingDismissButtonEl}
               type="button"
               class="action-btn min-h-11 rounded-full px-4"
-              onclick={dismissIframeLoading}
+              onclick={() => void dismissIframeLoading()}
             >
               Dismiss
             </button>
@@ -5801,7 +5867,7 @@
             class="h-full w-full border-none"
             sandbox="allow-same-origin allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads"
             referrerpolicy="no-referrer"
-            onload={dismissIframeLoading}
+            onload={() => void dismissIframeLoading()}
           ></iframe>
         {/key}
       </div>
@@ -6923,6 +6989,7 @@
 
     <div class="reader-bar-primary">
       <a
+        bind:this={backToListLinkEl}
         href={returnPath}
         data-sveltekit-preload-code="eager"
         data-sveltekit-replacestate
@@ -6949,6 +7016,7 @@
 
       {#if previousId}
         <a
+          bind:this={previousArticleLinkEl}
           class="reader-bar-btn"
           href={readerHref(previousId)}
           onclick={(event) => handleNeighborLinkClick(event, previousId)}
@@ -6998,6 +7066,7 @@
         </a>
       {:else if canLoadMoreNext}
         <button
+          bind:this={loadMoreNextButtonEl}
           type="button"
           class="reader-bar-btn"
           aria-label="Next article"
@@ -7007,7 +7076,8 @@
             : failedPrefetchKey
               ? 'Retry loading next article (j)'
               : 'Next article (j)'}
-          onclick={() => void handleLoadMoreNext()}
+          onclick={(event) =>
+            void handleLoadMoreNext({ trigger: event.currentTarget })}
         >
           {#if prefetchingQueue}
             <span
