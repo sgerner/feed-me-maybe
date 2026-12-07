@@ -25,6 +25,7 @@ import {
   applyMutationsToCachedArticles,
   getClearGeneration,
   getOfflineGlobalSettings,
+  getServerStateAnchor,
   reconcileReplayedOfflineMutations,
   recordServerMutationWatermark,
   refreshOfflineArticleBodies,
@@ -619,7 +620,12 @@ async function getScopedMutations(scope: string): Promise<OfflineMutation[]> {
 
 export function buildInteractionRequest(
   mutation: OfflineMutation,
+  stateHistoryAnchor?: string | null,
 ): RequestInit & { credentials: 'include' } {
+  const trimmedAnchor =
+    typeof stateHistoryAnchor === 'string' && stateHistoryAnchor.trim()
+      ? stateHistoryAnchor.trim()
+      : null;
   return {
     method: 'POST',
     credentials: 'include',
@@ -629,6 +635,7 @@ export function buildInteractionRequest(
       'X-Offline-Idempotency-Key': mutation.idempotencyKey,
       'X-Offline-Protocol': OFFLINE_CACHE_VERSION,
       'X-Offline-Queued-At': String(mutation.queuedAt),
+      ...(trimmedAnchor ? { 'X-Offline-State-Anchor': trimmedAnchor } : {}),
     },
     body: JSON.stringify({
       articleId: mutation.articleId,
@@ -1024,6 +1031,7 @@ export async function replayOfflineMutations(
     maxMutations?: number;
     resumeUnauthorized?: boolean;
     retryUnauthorized?: boolean;
+    skipMutationIds?: Iterable<string>;
   } = {},
 ): Promise<OfflineReplayResult> {
   const generation = getClearGeneration();
@@ -1090,6 +1098,7 @@ async function replayScopedMutations(
     maxMutations?: number;
     resumeUnauthorized?: boolean;
     retryUnauthorized?: boolean;
+    skipMutationIds?: Iterable<string>;
   },
   generation: number,
 ): Promise<OfflineReplayResult> {
@@ -1107,7 +1116,7 @@ async function replayScopedMutations(
   let rollbackDetected = false;
   let lastError: string | null = null;
   let lastBatchTime = options.now ?? Date.now();
-  const attempted404SaveIds = new Set<string>();
+  const attempted404SaveIds = new Set<string>(options.skipMutationIds);
   const shouldResumeUnauthorized = Boolean(
     options.resumeUnauthorized || options.retryUnauthorized,
   );
@@ -1136,7 +1145,8 @@ async function replayScopedMutations(
       candidates,
       async (mutation) => {
         try {
-          const requestInit = buildInteractionRequest(mutation);
+          const storedAnchor = await getServerStateAnchor(scope);
+          const requestInit = buildInteractionRequest(mutation, storedAnchor);
           const response = await fetchImpl('/api/interactions', {
             ...requestInit,
             signal: AbortSignal.timeout(15_000),
@@ -1150,6 +1160,12 @@ async function replayScopedMutations(
                 error?: unknown;
                 previousServerStateAt?: unknown;
                 serverStateAt?: unknown;
+                previousServerRevision?: unknown;
+                serverRevision?: unknown;
+                stateLineageId?: unknown;
+                previousStateHistoryAnchor?: unknown;
+                stateHistoryAnchor?: unknown;
+                stateAnchorPresent?: unknown;
                 changes?: unknown;
               };
               const prevWatermark =
@@ -1160,15 +1176,48 @@ async function replayScopedMutations(
                 typeof parsed.serverStateAt === 'number'
                   ? parsed.serverStateAt
                   : undefined;
-              if (
-                (prevWatermark !== undefined || nextWatermark !== undefined) &&
-                generation === getClearGeneration()
-              ) {
+              const hasStateMeta =
+                prevWatermark !== undefined ||
+                nextWatermark !== undefined ||
+                typeof parsed.serverRevision === 'number' ||
+                typeof parsed.stateAnchorPresent === 'boolean' ||
+                typeof parsed.stateLineageId === 'string';
+              if (hasStateMeta && generation === getClearGeneration()) {
                 const detected = await recordServerMutationWatermark(
                   scope,
                   prevWatermark,
                   nextWatermark,
                   generation,
+                  {
+                    ...(typeof parsed.previousServerRevision === 'number'
+                      ? {
+                          previousServerRevision: parsed.previousServerRevision,
+                        }
+                      : {}),
+                    ...(typeof parsed.serverRevision === 'number'
+                      ? { serverRevision: parsed.serverRevision }
+                      : {}),
+                    ...(typeof parsed.stateLineageId === 'string' ||
+                    parsed.stateLineageId === null
+                      ? { stateLineageId: parsed.stateLineageId }
+                      : {}),
+                    ...('previousStateHistoryAnchor' in parsed &&
+                    (typeof parsed.previousStateHistoryAnchor === 'string' ||
+                      parsed.previousStateHistoryAnchor === null)
+                      ? {
+                          previousStateHistoryAnchor:
+                            parsed.previousStateHistoryAnchor,
+                        }
+                      : {}),
+                    ...('stateHistoryAnchor' in parsed &&
+                    (typeof parsed.stateHistoryAnchor === 'string' ||
+                      parsed.stateHistoryAnchor === null)
+                      ? { stateHistoryAnchor: parsed.stateHistoryAnchor }
+                      : {}),
+                    ...(typeof parsed.stateAnchorPresent === 'boolean'
+                      ? { stateAnchorPresent: parsed.stateAnchorPresent }
+                      : {}),
+                  },
                 );
                 if (detected) rollbackDetected = true;
               }

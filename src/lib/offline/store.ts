@@ -21,6 +21,8 @@ import {
   isValidOfflineHideReason,
   matchesOfflineVisibility,
   mutationDedupeKey,
+  parseStoredArticleSort,
+  parseStoredFeedFilter,
   parseStoredHideOnOpen,
   resolveOfflineHideReason,
   type OfflineVisibilityFilter,
@@ -60,6 +62,7 @@ const READING_PROGRESS_STORAGE_KEY = 'feed-me-maybe:reading-progress';
 const SIDEBAR_OPEN_CATEGORIES_STORAGE_KEY =
   'feed-me-maybe:sidebar-open-categories';
 const cachedGlobalSettingsByScope = new Map<string, OfflineGlobalSettings>();
+const cachedStateAnchorByScope = new Map<string, string | null>();
 
 function hideOnOpenMetaKey(scope: string): string {
   return `hide-on-open:${scope}`;
@@ -67,6 +70,14 @@ function hideOnOpenMetaKey(scope: string): string {
 
 function articleOpenModeMetaKey(scope: string): string {
   return `article-open-mode:${scope}`;
+}
+
+function defaultArticleSortMetaKey(scope: string): string {
+  return `default-article-sort:${scope}`;
+}
+
+function defaultFeedFilterMetaKey(scope: string): string {
+  return `default-feed-filter:${scope}`;
 }
 
 export const IMMUTABLE_CHUNKS_CACHE_NAME = 'feed-me-maybe-immutable-chunks-v1';
@@ -309,6 +320,7 @@ async function activateOfflineUserInternal(
     clearGeneration += 1;
     activeGeneration = clearGeneration;
     cachedGlobalSettingsByScope.clear();
+    cachedStateAnchorByScope.clear();
     clearOnlineSaves();
     try {
       await clearOfflineStores();
@@ -336,10 +348,13 @@ async function activateOfflineUserInternal(
 async function getOfflineGlobalSettingsInternal(
   scope: string,
 ): Promise<OfflineGlobalSettings> {
-  const [rawHideOnOpen, rawOpenMode] = await Promise.all([
-    getMetaValue(hideOnOpenMetaKey(scope)),
-    getMetaValue(articleOpenModeMetaKey(scope)),
-  ]);
+  const [rawHideOnOpen, rawOpenMode, rawDefaultSort, rawDefaultFilter] =
+    await Promise.all([
+      getMetaValue(hideOnOpenMetaKey(scope)),
+      getMetaValue(articleOpenModeMetaKey(scope)),
+      getMetaValue(defaultArticleSortMetaKey(scope)),
+      getMetaValue(defaultFeedFilterMetaKey(scope)),
+    ]);
   const cached = cachedGlobalSettingsByScope.get(scope);
   const resolved: OfflineGlobalSettings = {
     articleOpenMode:
@@ -351,6 +366,16 @@ async function getOfflineGlobalSettingsInternal(
       rawHideOnOpen !== undefined
         ? parseStoredHideOnOpen(rawHideOnOpen)
         : (cached?.hideOnOpen ?? DEFAULT_OFFLINE_GLOBAL_SETTINGS.hideOnOpen),
+    defaultArticleSort:
+      rawDefaultSort !== undefined
+        ? parseStoredArticleSort(rawDefaultSort)
+        : (cached?.defaultArticleSort ??
+          DEFAULT_OFFLINE_GLOBAL_SETTINGS.defaultArticleSort),
+    defaultFeedFilter:
+      rawDefaultFilter !== undefined
+        ? parseStoredFeedFilter(rawDefaultFilter)
+        : (cached?.defaultFeedFilter ??
+          DEFAULT_OFFLINE_GLOBAL_SETTINGS.defaultFeedFilter),
   };
   cachedGlobalSettingsByScope.set(scope, resolved);
   return resolved;
@@ -393,6 +418,17 @@ export async function persistOfflineGlobalSettings(
         typeof settings.hideOnOpen === 'boolean'
           ? settings.hideOnOpen
           : current.hideOnOpen,
+      defaultArticleSort:
+        settings.defaultArticleSort === 'ranked' ||
+        settings.defaultArticleSort === 'newest' ||
+        settings.defaultArticleSort === 'oldest'
+          ? settings.defaultArticleSort
+          : current.defaultArticleSort,
+      defaultFeedFilter:
+        settings.defaultFeedFilter === 'all' ||
+        settings.defaultFeedFilter === 'unread'
+          ? settings.defaultFeedFilter
+          : current.defaultFeedFilter,
     };
     cachedGlobalSettingsByScope.set(scope, next);
     await putMetaValue(
@@ -400,6 +436,11 @@ export async function persistOfflineGlobalSettings(
       next.hideOnOpen ? 'true' : 'false',
     );
     await putMetaValue(articleOpenModeMetaKey(scope), next.articleOpenMode);
+    await putMetaValue(
+      defaultArticleSortMetaKey(scope),
+      next.defaultArticleSort,
+    );
+    await putMetaValue(defaultFeedFilterMetaKey(scope), next.defaultFeedFilter);
     return next;
   });
 }
@@ -1429,6 +1470,27 @@ function createOfflineId(prefix: string): string {
   return `${prefix}-${uuid || `${Date.now()}-${Math.random().toString(36).slice(2)}`}`;
 }
 
+export interface ServerMutationWatermarkMetadata {
+  previousServerRevision?: number | null;
+  serverRevision?: number | null;
+  stateLineageId?: string | null;
+  previousStateHistoryAnchor?: string | null;
+  stateHistoryAnchor?: string | null;
+  stateAnchorPresent?: boolean | null;
+}
+
+function normalizeMetaRevision(value: unknown): number | null {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+    ? value
+    : null;
+}
+
+function normalizeMetaString(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
 export async function getServerStateWatermark(
   userScope: string,
 ): Promise<number | null> {
@@ -1438,6 +1500,31 @@ export async function getServerStateWatermark(
     if (activeScope !== undefined && activeScope !== scope) return null;
     const value = await getMetaValue(`server-state-at:${scope}`);
     return typeof value === 'number' && Number.isFinite(value) ? value : null;
+  });
+}
+
+export function getCachedServerStateAnchor(
+  userScope: string,
+): string | null | undefined {
+  try {
+    return cachedStateAnchorByScope.get(normalizeOfflineScope(userScope));
+  } catch {
+    return undefined;
+  }
+}
+
+export async function getServerStateAnchor(
+  userScope: string,
+): Promise<string | null> {
+  return serialize(async () => {
+    const scope = normalizeOfflineScope(userScope);
+    const activeScope = await getMetaValue(ACTIVE_SCOPE_KEY);
+    if (activeScope !== undefined && activeScope !== scope) return null;
+    const anchor = normalizeMetaString(
+      await getMetaValue(`server-state-anchor:${scope}`),
+    );
+    cachedStateAnchorByScope.set(scope, anchor);
+    return anchor;
   });
 }
 
@@ -1468,8 +1555,19 @@ export async function recordServerMutationWatermark(
   userScope: string,
   previousServerStateAt?: number | null,
   nextServerStateAt?: number | null,
-  expectedGeneration = clearGeneration,
+  expectedGenerationOrMeta:
+    number | ServerMutationWatermarkMetadata = clearGeneration,
+  maybeMeta?: ServerMutationWatermarkMetadata,
 ): Promise<boolean> {
+  const expectedGeneration =
+    typeof expectedGenerationOrMeta === 'number'
+      ? expectedGenerationOrMeta
+      : clearGeneration;
+  const meta =
+    typeof expectedGenerationOrMeta === 'object' &&
+    expectedGenerationOrMeta !== null
+      ? expectedGenerationOrMeta
+      : maybeMeta;
   if (expectedGeneration !== clearGeneration || inFlightClears > 0) {
     return false;
   }
@@ -1480,14 +1578,26 @@ export async function recordServerMutationWatermark(
     );
     if (!scope || expectedGeneration !== clearGeneration) return false;
     const watermarkKey = `server-state-at:${scope}`;
+    const lineageKey = `server-state-lineage:${scope}`;
+    const revisionKey = `server-state-revision:${scope}`;
+    const anchorKey = `server-state-anchor:${scope}`;
     const save404Key = `save-404-rollback:${scope}`;
     const restoredAtKey = `rollback-restored-at:${scope}`;
-    const prevValue = await getMetaValue(watermarkKey);
+    const [prevValue, rawLineage, rawRevision, rawAnchor] = await Promise.all([
+      getMetaValue(watermarkKey),
+      getMetaValue(lineageKey),
+      getMetaValue(revisionKey),
+      getMetaValue(anchorKey),
+    ]);
     if (expectedGeneration !== clearGeneration) return false;
     const storedWatermark =
       typeof prevValue === 'number' && Number.isFinite(prevValue)
         ? prevValue
         : null;
+    const storedLineage = normalizeMetaString(rawLineage);
+    const storedRevision = normalizeMetaRevision(rawRevision);
+    const storedAnchor = normalizeMetaString(rawAnchor);
+    cachedStateAnchorByScope.set(scope, storedAnchor);
 
     const normalizedPrev =
       typeof previousServerStateAt === 'number' &&
@@ -1502,24 +1612,63 @@ export async function recordServerMutationWatermark(
         ? Math.floor(nextServerStateAt)
         : null;
 
+    const prevRevision = normalizeMetaRevision(meta?.previousServerRevision);
+    const nextRevision = normalizeMetaRevision(meta?.serverRevision);
+    const observedPreRevision = prevRevision ?? nextRevision;
+    const incomingLineage = normalizeMetaString(meta?.stateLineageId);
+    const hasPrevAnchorField =
+      meta !== undefined && 'previousStateHistoryAnchor' in meta;
+    const hasNextAnchorField =
+      meta !== undefined && 'stateHistoryAnchor' in meta;
+    const prevAnchor = normalizeMetaString(meta?.previousStateHistoryAnchor);
+    const nextAnchor = normalizeMetaString(meta?.stateHistoryAnchor);
+    const anchorPresent =
+      typeof meta?.stateAnchorPresent === 'boolean'
+        ? meta.stateAnchorPresent
+        : null;
+
     const observedPreWrite = normalizedPrev ?? normalizedNext;
-    let rollbackDetected = false;
-    if (
+    const watermarkRegressed =
       observedPreWrite !== null &&
       storedWatermark !== null &&
-      observedPreWrite < storedWatermark
-    ) {
-      rollbackDetected = true;
+      observedPreWrite < storedWatermark;
+    const lineageChanged =
+      storedLineage !== null &&
+      incomingLineage !== null &&
+      storedLineage !== incomingLineage &&
+      (storedWatermark !== null ||
+        storedRevision !== null ||
+        storedAnchor !== null);
+    const sameLineageRevisionRegressed =
+      observedPreRevision !== null &&
+      storedRevision !== null &&
+      observedPreRevision < storedRevision &&
+      (!storedLineage || !incomingLineage || storedLineage === incomingLineage);
+    const missingHistoryAnchor =
+      anchorPresent === false ||
+      (storedAnchor !== null &&
+        ((hasPrevAnchorField && prevAnchor === null) ||
+          (!hasPrevAnchorField && hasNextAnchorField && nextAnchor === null)));
+
+    const rollbackDetected =
+      watermarkRegressed ||
+      lineageChanged ||
+      sameLineageRevisionRegressed ||
+      missingHistoryAnchor;
+    if (rollbackDetected) {
       await putMetaValue(save404Key, 1);
-      const existingRestored = await getMetaValue(restoredAtKey);
       if (expectedGeneration !== clearGeneration) return false;
-      const nextRestored =
-        typeof existingRestored === 'number' &&
-        Number.isFinite(existingRestored) &&
-        existingRestored >= 0
-          ? Math.min(existingRestored, observedPreWrite)
-          : observedPreWrite;
-      await putMetaValue(restoredAtKey, nextRestored);
+      if (watermarkRegressed && observedPreWrite !== null) {
+        const existingRestored = await getMetaValue(restoredAtKey);
+        if (expectedGeneration !== clearGeneration) return false;
+        const nextRestored =
+          typeof existingRestored === 'number' &&
+          Number.isFinite(existingRestored) &&
+          existingRestored >= 0
+            ? Math.min(existingRestored, observedPreWrite)
+            : observedPreWrite;
+        await putMetaValue(restoredAtKey, nextRestored);
+      }
     }
 
     if (normalizedNext !== null && expectedGeneration === clearGeneration) {
@@ -1529,6 +1678,37 @@ export async function recordServerMutationWatermark(
         normalizedNext > storedWatermark
       ) {
         await putMetaValue(watermarkKey, normalizedNext);
+      }
+    }
+    if (incomingLineage !== null && expectedGeneration === clearGeneration) {
+      await putMetaValue(lineageKey, incomingLineage);
+    }
+    if (nextRevision !== null && expectedGeneration === clearGeneration) {
+      if (
+        rollbackDetected ||
+        storedRevision === null ||
+        nextRevision > storedRevision
+      ) {
+        await putMetaValue(revisionKey, nextRevision);
+      }
+    }
+    const canAdvanceAnchor =
+      rollbackDetected ||
+      storedAnchor === null ||
+      anchorPresent === true ||
+      prevAnchor === storedAnchor ||
+      nextAnchor === storedAnchor;
+    if (expectedGeneration === clearGeneration && canAdvanceAnchor) {
+      if (nextAnchor !== null) {
+        await putMetaValue(anchorKey, nextAnchor);
+        cachedStateAnchorByScope.set(scope, nextAnchor);
+      } else if (
+        rollbackDetected &&
+        hasNextAnchorField &&
+        storedAnchor !== null
+      ) {
+        await putMetaValue(anchorKey, '');
+        cachedStateAnchorByScope.set(scope, null);
       }
     }
     return rollbackDetected;
@@ -1542,19 +1722,40 @@ interface WatermarkEvaluation {
   incomingWatermark: number | null;
 }
 
+interface EvaluateWatermarkMetadata {
+  serverRevision?: number | null;
+  stateLineageId?: string | null;
+  stateHistoryAnchor?: string | null;
+  stateAnchorPresent?: boolean | null;
+  hasIncomingAnchorField?: boolean;
+}
+
 async function evaluateServerWatermark(
   scope: string,
   serverStateAt: number | null | undefined,
   expectedGeneration: number,
+  meta?: EvaluateWatermarkMetadata,
 ): Promise<WatermarkEvaluation> {
   const watermarkKey = `server-state-at:${scope}`;
+  const lineageKey = `server-state-lineage:${scope}`;
+  const revisionKey = `server-state-revision:${scope}`;
+  const anchorKey = `server-state-anchor:${scope}`;
   const save404Key = `save-404-rollback:${scope}`;
   const restoredAtKey = `rollback-restored-at:${scope}`;
-  const prevValue = await getMetaValue(watermarkKey);
+  const [prevValue, rawLineage, rawRevision, rawAnchor] = await Promise.all([
+    getMetaValue(watermarkKey),
+    getMetaValue(lineageKey),
+    getMetaValue(revisionKey),
+    getMetaValue(anchorKey),
+  ]);
   const prevWatermark =
     typeof prevValue === 'number' && Number.isFinite(prevValue)
       ? prevValue
       : null;
+  const storedLineage = normalizeMetaString(rawLineage);
+  const storedRevision = normalizeMetaRevision(rawRevision);
+  const storedAnchor = normalizeMetaString(rawAnchor);
+  cachedStateAnchorByScope.set(scope, storedAnchor);
   const save404Rollback = (await getMetaValue(save404Key)) === 1;
   const rawLatchedRestored = await getMetaValue(restoredAtKey);
   const latchedRestoredAt =
@@ -1569,18 +1770,51 @@ async function evaluateServerWatermark(
     Number.isFinite(serverStateAt) &&
     serverStateAt >= 0;
   const normalizedIncoming = hasIncoming ? Math.floor(serverStateAt) : null;
+  const incomingRevision = normalizeMetaRevision(meta?.serverRevision);
+  const incomingLineage = normalizeMetaString(meta?.stateLineageId);
+  const incomingAnchor = normalizeMetaString(meta?.stateHistoryAnchor);
+  const anchorPresent =
+    typeof meta?.stateAnchorPresent === 'boolean'
+      ? meta.stateAnchorPresent
+      : null;
+
   const regressed =
     normalizedIncoming !== null &&
     prevWatermark !== null &&
     normalizedIncoming < prevWatermark;
-  const isRollback = regressed || save404Rollback || latchedRestoredAt !== null;
+  const lineageChanged =
+    storedLineage !== null &&
+    incomingLineage !== null &&
+    storedLineage !== incomingLineage &&
+    (prevWatermark !== null ||
+      storedRevision !== null ||
+      storedAnchor !== null);
+  const sameLineageRevisionRegressed =
+    incomingRevision !== null &&
+    storedRevision !== null &&
+    incomingRevision < storedRevision &&
+    (!storedLineage || !incomingLineage || storedLineage === incomingLineage);
+  const missingHistoryAnchor =
+    anchorPresent === false ||
+    (storedAnchor !== null &&
+      Boolean(meta?.hasIncomingAnchorField) &&
+      incomingAnchor === null);
+  const isRollback =
+    regressed ||
+    lineageChanged ||
+    sameLineageRevisionRegressed ||
+    missingHistoryAnchor ||
+    save404Rollback ||
+    latchedRestoredAt !== null;
 
+  const candidateIncomingRestored =
+    regressed && normalizedIncoming !== null ? normalizedIncoming : null;
   const restoredWatermark =
     latchedRestoredAt !== null
-      ? normalizedIncoming !== null
-        ? Math.min(latchedRestoredAt, normalizedIncoming)
+      ? candidateIncomingRestored !== null
+        ? Math.min(latchedRestoredAt, candidateIncomingRestored)
         : latchedRestoredAt
-      : normalizedIncoming;
+      : candidateIncomingRestored;
 
   if (expectedGeneration !== clearGeneration) {
     return {
@@ -1598,6 +1832,23 @@ async function evaluateServerWatermark(
   }
   if (normalizedIncoming !== null && expectedGeneration === clearGeneration) {
     await putMetaValue(watermarkKey, normalizedIncoming);
+  }
+  if (incomingLineage !== null && expectedGeneration === clearGeneration) {
+    await putMetaValue(lineageKey, incomingLineage);
+  }
+  if (incomingRevision !== null && expectedGeneration === clearGeneration) {
+    await putMetaValue(revisionKey, incomingRevision);
+  }
+  if (expectedGeneration === clearGeneration) {
+    if (incomingAnchor !== null) {
+      await putMetaValue(anchorKey, incomingAnchor);
+      cachedStateAnchorByScope.set(scope, incomingAnchor);
+    } else if (meta?.hasIncomingAnchorField) {
+      if (storedAnchor !== null) {
+        await putMetaValue(anchorKey, '');
+      }
+      cachedStateAnchorByScope.set(scope, null);
+    }
   }
   return {
     isRollback,
@@ -1848,13 +2099,15 @@ export async function cacheSavedArticles(
   ) {
     return;
   }
+  const hasAuthoritativeSavedIds = Array.isArray(options.savedArticleIds);
   const isPartial =
     options.partial === true ||
     (typeof options.page === 'number' && options.page > 1) ||
-    options.hasMore === true ||
-    (typeof options.totalPages === 'number' && options.totalPages > 1) ||
-    (typeof options.totalArticles === 'number' &&
-      options.totalArticles > articles.length);
+    (!hasAuthoritativeSavedIds &&
+      (options.hasMore === true ||
+        (typeof options.totalPages === 'number' && options.totalPages > 1) ||
+        (typeof options.totalArticles === 'number' &&
+          options.totalArticles > articles.length)));
   if (isPartial) {
     await cacheArticles(
       userScope,
@@ -1879,6 +2132,13 @@ export async function cacheSavedArticles(
       scope,
       serverStateAt,
       generation,
+      {
+        serverRevision: options.snapshotRevision,
+        stateLineageId: options.stateLineageId,
+        stateHistoryAnchor: options.stateHistoryAnchor,
+        stateAnchorPresent: options.stateAnchorPresent,
+        hasIncomingAnchorField: 'stateHistoryAnchor' in options,
+      },
     );
     if (generation !== clearGeneration) return;
 
@@ -1912,7 +2172,15 @@ export async function cacheSavedArticles(
     );
     const pendingSaveKeys = getPendingSaveKeys(scope, pending);
     const failedSaveIds = getFailedSaveArticleIds(scope, pending);
-    const incomingIds = new Set(articles.map((article) => article.id));
+    const incomingPageIds = new Set(articles.map((article) => article.id));
+    const authoritativeSavedIds = hasAuthoritativeSavedIds
+      ? new Set([
+          ...(options.savedArticleIds ?? []).filter(
+            (id): id is string => typeof id === 'string' && id.length > 0,
+          ),
+          ...incomingPageIds,
+        ])
+      : incomingPageIds;
     const requeued = watermarkEval.isRollback
       ? await requeueRollbackSaves(
           scope,
@@ -1921,7 +2189,7 @@ export async function cacheSavedArticles(
           initialActiveByArticleId,
           pendingSaveKeys,
           failedSaveIds,
-          incomingIds,
+          authoritativeSavedIds,
           normalizedLimits.savedArticles,
           watermarkEval.restoredWatermark,
           watermarkEval.previousWatermark,
@@ -1931,7 +2199,7 @@ export async function cacheSavedArticles(
     const woken = await wakeRegeneratedSaves(
       scope,
       pending,
-      incomingIds,
+      authoritativeSavedIds,
       generation,
     );
     shouldReplay = requeued || woken;
@@ -1943,7 +2211,7 @@ export async function cacheSavedArticles(
     const onlineSaveKeys = getProtectedOnlineSaveKeys(scope, {
       snapshotRevision: options.snapshotRevision,
       snapshotAt: options.snapshotAt,
-      incomingIds,
+      incomingIds: authoritativeSavedIds,
     });
     const currentPendingSaveKeys = getPendingSaveKeys(scope, pending);
     const protectedSavedKeys = getProtectedSavedKeys(
@@ -1962,16 +2230,29 @@ export async function cacheSavedArticles(
           activeByArticleId,
           defaultHideOnOpen,
         );
+        const isServerSaved = authoritativeSavedIds.has(article.id);
         const isUnconfirmedSave =
           resolved.saved === true &&
-          !incomingIds.has(article.id) &&
+          !isServerSaved &&
           (article.local_only === true ||
             currentPendingSaveKeys.has(article.key));
+        const syncedStamp = isServerSaved
+          ? resolveSavedWatermarkStamp(
+              true,
+              false,
+              article,
+              watermarkEval.incomingWatermark,
+            )
+          : undefined;
         return makeCachedArticle(
           scope,
           {
             ...resolved,
+            ...(isServerSaved ? { local_only: false } : {}),
             ...(isUnconfirmedSave ? { local_only: true } : {}),
+            ...(syncedStamp !== undefined
+              ? { syncedServerStateAt: syncedStamp }
+              : {}),
             ...(resolved.saved !== true &&
             article.syncedServerStateAt !== undefined
               ? { syncedServerStateAt: null }
@@ -1984,7 +2265,7 @@ export async function cacheSavedArticles(
       .filter(
         (article) =>
           article.saved !== true ||
-          incomingIds.has(article.id) ||
+          authoritativeSavedIds.has(article.id) ||
           protectedSavedKeys.has(article.key),
       );
     const merged = new Map(retained.map((article) => [article.key, article]));
@@ -2040,10 +2321,17 @@ export async function getCachedArticles(
   const articles = (await getScopedArticles(scope))
     .filter((article) => {
       if (options.savedOnly && article.saved !== true) return false;
+      if (!options.savedOnly && article.cleared_at != null && !article.saved) {
+        return false;
+      }
       if (
         options.visibleOnly &&
         !options.savedOnly &&
-        !matchesOfflineVisibility(article)
+        !matchesOfflineVisibility(article, {
+          category: options.category,
+          feedId: options.feedId,
+          showHidden: options.showHidden,
+        })
       ) {
         return false;
       }
@@ -2065,6 +2353,17 @@ export async function getCachedArticles(
     : articles.slice(0, Math.max(0, options.limit));
 }
 
+export async function getCachedArticleById(
+  userScope: string,
+  articleId: string,
+): Promise<CachedArticle | null> {
+  const normalizedId = articleId.trim();
+  if (!normalizedId) return null;
+  const scope = normalizeOfflineScope(userScope);
+  const articles = await getScopedArticles(scope);
+  return articles.find((article) => article.id === normalizedId) ?? null;
+}
+
 export async function getCachedSavedArticles(
   userScope: string,
   limit?: number,
@@ -2084,6 +2383,7 @@ export async function reconcileArticlesWithOfflineState<
     visibility?: OfflineVisibilityFilter;
     includeRetainedSaved?: boolean;
     isFullSavedSnapshot?: boolean;
+    savedArticleIds?: readonly string[];
     snapshotAt?: number | null;
     snapshotRevision?: number;
   } = {},
@@ -2104,10 +2404,20 @@ export async function reconcileArticlesWithOfflineState<
   const serverIds = new Set(
     articles.filter((item) => !item.local_only).map((item) => item.id),
   );
+  const authoritativeSavedIds = Array.isArray(options.savedArticleIds)
+    ? new Set(
+        options.savedArticleIds.filter(
+          (id): id is string => typeof id === 'string' && id.length > 0,
+        ),
+      )
+    : null;
+  const knownServerSavedIds = authoritativeSavedIds
+    ? new Set([...serverIds, ...authoritativeSavedIds])
+    : serverIds;
   const onlineSaveKeys = getProtectedOnlineSaveKeys(scope, {
     snapshotRevision: options.snapshotRevision,
     snapshotAt: options.snapshotAt ?? undefined,
-    incomingIds: serverIds,
+    incomingIds: knownServerSavedIds,
   });
 
   const reconciled: T[] = [];
@@ -2163,14 +2473,14 @@ export async function reconcileArticlesWithOfflineState<
       .filter(
         ({ original, isOnlineSaved, resolved }) =>
           resolved.saved === true &&
-          !serverIds.has(resolved.id) &&
+          !knownServerSavedIds.has(resolved.id) &&
           !seenIds.has(resolved.id) &&
           !(
             failedSaveIds.has(resolved.id) &&
             !pendingSaveIds.has(resolved.id) &&
             !isOnlineSaved
           ) &&
-          (options.isFullSavedSnapshot
+          (options.isFullSavedSnapshot || authoritativeSavedIds !== null
             ? true
             : Boolean(original.local_only) ||
               pendingSaveIds.has(resolved.id) ||
@@ -3009,6 +3319,607 @@ export async function getCachedDigests(
   return limit === undefined ? digests : digests.slice(0, Math.max(0, limit));
 }
 
+function syncDigestBooleanOrNumberFlag(
+  existingValue: unknown,
+  nextFlag: boolean,
+): boolean | number {
+  if (typeof existingValue === 'number') {
+    return nextFlag ? 1 : 0;
+  }
+  return nextFlag;
+}
+
+export function reconcileDigestPayloadWithOfflineState(
+  payload: OfflineJsonValue,
+  articlesById: ReadonlyMap<string, OfflineArticle>,
+  activeByArticleId: ReadonlyMap<string, OfflineMutation[]>,
+  defaultHideOnOpen: boolean,
+): { changed: boolean; empty: boolean; payload: OfflineJsonValue } {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return { changed: false, empty: false, payload };
+  }
+
+  const record = payload as Record<string, unknown>;
+  let changed = false;
+  const removedIds = new Set<string>();
+
+  const reconcileArticleRecord = (
+    rawArticle: unknown,
+  ): { keep: boolean; article: Record<string, unknown> | null } => {
+    if (
+      !rawArticle ||
+      typeof rawArticle !== 'object' ||
+      Array.isArray(rawArticle)
+    ) {
+      return { keep: true, article: null };
+    }
+    const art = rawArticle as Record<string, unknown>;
+    const artId = typeof art.id === 'string' ? art.id.trim() : '';
+    if (!artId) {
+      return { keep: true, article: art };
+    }
+
+    const cachedArt = articlesById.get(artId);
+    const activeMutations = activeByArticleId.get(artId);
+    const hasOfflineState =
+      cachedArt !== undefined || Boolean(activeMutations?.length);
+
+    if (!hasOfflineState) {
+      if (
+        isFlagTrue(art.rejected) ||
+        isFlagTrue(art.thumbs_down) ||
+        (isFlagTrue(art.hidden) && !isFlagTrue(art.read))
+      ) {
+        changed = true;
+        removedIds.add(artId);
+        return { keep: false, article: null };
+      }
+      return { keep: true, article: art };
+    }
+
+    const baseArticle: OfflineArticle = {
+      id: artId,
+      url:
+        cachedArt?.url ||
+        (typeof art.url === 'string' ? art.url : '') ||
+        `https://offline.local/${encodeURIComponent(artId)}`,
+      title:
+        cachedArt?.title ||
+        (typeof art.title === 'string' ? art.title : 'Untitled'),
+      read:
+        cachedArt?.read !== undefined ? cachedArt.read : isFlagTrue(art.read),
+      saved:
+        cachedArt?.saved !== undefined
+          ? cachedArt.saved
+          : isFlagTrue(art.saved),
+      hidden:
+        cachedArt?.hidden !== undefined
+          ? cachedArt.hidden
+          : isFlagTrue(art.hidden),
+      hide_on_open:
+        cachedArt?.hide_on_open !== undefined
+          ? cachedArt.hide_on_open
+          : isFlagTrue(art.hidden) && isFlagTrue(art.read),
+      hide_reason:
+        cachedArt?.hide_reason !== undefined
+          ? cachedArt.hide_reason
+          : isFlagTrue(art.hidden) && isFlagTrue(art.read)
+            ? 'hide_on_open'
+            : null,
+      rejected:
+        cachedArt?.rejected !== undefined
+          ? cachedArt.rejected
+          : isFlagTrue(art.rejected),
+      thumbs_up:
+        cachedArt?.thumbs_up !== undefined
+          ? cachedArt.thumbs_up
+          : isFlagTrue(art.thumbs_up),
+      thumbs_down:
+        cachedArt?.thumbs_down !== undefined
+          ? cachedArt.thumbs_down
+          : isFlagTrue(art.thumbs_down),
+      boosted:
+        cachedArt?.boosted !== undefined
+          ? cachedArt.boosted
+          : isFlagTrue(art.boosted),
+      cleared_at: cachedArt?.cleared_at ?? null,
+    };
+
+    const resolved = applyPendingIntentFromIndex(
+      baseArticle,
+      activeByArticleId,
+      defaultHideOnOpen,
+    );
+
+    const nextRead = isFlagTrue(resolved.read);
+    const nextSaved = isFlagTrue(resolved.saved);
+    const nextHidden = isFlagTrue(resolved.hidden);
+    const nextRejected =
+      isFlagTrue(resolved.rejected) || isFlagTrue(resolved.thumbs_down);
+    const nextThumbsUp = isFlagTrue(resolved.thumbs_up);
+    const nextThumbsDown = isFlagTrue(resolved.thumbs_down);
+    const nextBoosted = isFlagTrue(resolved.boosted);
+
+    if (resolved.cleared_at != null && !nextSaved) {
+      changed = true;
+      removedIds.add(artId);
+      return { keep: false, article: null };
+    }
+
+    const isPureHideOnOpenRead =
+      nextRead &&
+      (Boolean(resolved.hide_on_open) ||
+        resolved.hide_reason === 'hide_on_open') &&
+      resolved.hide_reason !== 'manual_hide' &&
+      resolved.hide_reason !== 'preference_model' &&
+      resolved.hide_reason !== 'rejected';
+
+    if (nextRejected || (nextHidden && !isPureHideOnOpenRead)) {
+      changed = true;
+      removedIds.add(artId);
+      return { keep: false, article: null };
+    }
+
+    const syncedRead = syncDigestBooleanOrNumberFlag(art.read, nextRead);
+    const syncedSaved = syncDigestBooleanOrNumberFlag(art.saved, nextSaved);
+    const syncedHidden = syncDigestBooleanOrNumberFlag(art.hidden, nextHidden);
+    const syncedThumbsUp =
+      art.thumbs_up !== undefined || nextThumbsUp
+        ? syncDigestBooleanOrNumberFlag(art.thumbs_up ?? 0, nextThumbsUp)
+        : undefined;
+    const syncedThumbsDown =
+      art.thumbs_down !== undefined || nextThumbsDown
+        ? syncDigestBooleanOrNumberFlag(art.thumbs_down ?? 0, nextThumbsDown)
+        : undefined;
+    const syncedBoosted =
+      art.boosted !== undefined || nextBoosted
+        ? syncDigestBooleanOrNumberFlag(art.boosted ?? 0, nextBoosted)
+        : undefined;
+
+    if (
+      syncedRead !== art.read ||
+      syncedSaved !== art.saved ||
+      syncedHidden !== art.hidden ||
+      (syncedThumbsUp !== undefined && syncedThumbsUp !== art.thumbs_up) ||
+      (syncedThumbsDown !== undefined &&
+        syncedThumbsDown !== art.thumbs_down) ||
+      (syncedBoosted !== undefined && syncedBoosted !== art.boosted)
+    ) {
+      changed = true;
+      return {
+        keep: true,
+        article: {
+          ...art,
+          read: syncedRead,
+          saved: syncedSaved,
+          hidden: syncedHidden,
+          ...(syncedThumbsUp !== undefined
+            ? { thumbs_up: syncedThumbsUp }
+            : {}),
+          ...(syncedThumbsDown !== undefined
+            ? { thumbs_down: syncedThumbsDown }
+            : {}),
+          ...(syncedBoosted !== undefined ? { boosted: syncedBoosted } : {}),
+        },
+      };
+    }
+
+    return { keep: true, article: art };
+  };
+
+  const reconcileArticleArray = (value: unknown): unknown => {
+    if (!Array.isArray(value)) return value;
+    const next: unknown[] = [];
+    for (const item of value) {
+      const res = reconcileArticleRecord(item);
+      if (!res.keep) continue;
+      next.push(res.article ?? item);
+    }
+    return next;
+  };
+
+  const reconcileStoryArray = (value: unknown): unknown => {
+    if (!Array.isArray(value)) return value;
+    const next: Array<Record<string, unknown>> = [];
+    for (const rawStory of value) {
+      if (
+        !rawStory ||
+        typeof rawStory !== 'object' ||
+        Array.isArray(rawStory)
+      ) {
+        continue;
+      }
+      const story = rawStory as Record<string, unknown>;
+      const res = reconcileArticleRecord(story.article);
+      if (!res.keep) continue;
+      next.push(
+        res.article && res.article !== story.article
+          ? { ...story, article: res.article }
+          : story,
+      );
+    }
+    return next;
+  };
+
+  const hadAllArticles =
+    Array.isArray(record.allArticles) && record.allArticles.length > 0;
+  const nextAllArticles = reconcileArticleArray(record.allArticles);
+  let nextTopStories = reconcileStoryArray(record.topStories);
+  let nextMissedStories = reconcileStoryArray(record.missedStories);
+
+  let nextBriefing = record.briefing;
+  if (
+    record.briefing &&
+    typeof record.briefing === 'object' &&
+    !Array.isArray(record.briefing)
+  ) {
+    const briefingObj = record.briefing as Record<string, unknown>;
+    nextBriefing = {
+      ...briefingObj,
+      topSignal: reconcileStoryArray(briefingObj.topSignal),
+      worthYourTime: reconcileStoryArray(briefingObj.worthYourTime),
+      whatChanged: reconcileStoryArray(briefingObj.whatChanged),
+    };
+  }
+
+  let nextThemes = record.themes;
+  if (Array.isArray(record.themes)) {
+    const updatedThemes: unknown[] = [];
+    for (const rawTheme of record.themes) {
+      if (
+        !rawTheme ||
+        typeof rawTheme !== 'object' ||
+        Array.isArray(rawTheme)
+      ) {
+        updatedThemes.push(rawTheme);
+        continue;
+      }
+      const theme = rawTheme as Record<string, unknown>;
+      if (!Array.isArray(theme.articles)) {
+        updatedThemes.push(theme);
+        continue;
+      }
+      const hadArticles = theme.articles.length > 0;
+      const articles = reconcileArticleArray(theme.articles) as unknown[];
+      if (hadArticles && articles.length === 0) {
+        changed = true;
+        continue;
+      }
+      updatedThemes.push({ ...theme, articles });
+    }
+    nextThemes = updatedThemes;
+  }
+
+  if (!changed) {
+    return { changed: false, empty: false, payload };
+  }
+
+  let nextClusters = record.clusters;
+  const clusterByArticleId = new Map<string, Record<string, unknown>>();
+  if (Array.isArray(record.clusters)) {
+    const remainingFeedByArticleId = new Map<string, string>();
+    if (Array.isArray(nextAllArticles)) {
+      for (const item of nextAllArticles) {
+        if (item && typeof item === 'object' && !Array.isArray(item)) {
+          const art = item as Record<string, unknown>;
+          if (typeof art.id === 'string' && typeof art.feed_id === 'string') {
+            remainingFeedByArticleId.set(art.id, art.feed_id);
+          }
+        }
+      }
+    }
+    const updatedClusters: Array<Record<string, unknown>> = [];
+    for (const rawCluster of record.clusters) {
+      if (
+        !rawCluster ||
+        typeof rawCluster !== 'object' ||
+        Array.isArray(rawCluster)
+      ) {
+        continue;
+      }
+      const cluster = rawCluster as Record<string, unknown>;
+      const rawIds = Array.isArray(cluster.articleIds)
+        ? cluster.articleIds.filter(
+            (id): id is string => typeof id === 'string',
+          )
+        : [];
+      const articleIds = rawIds.filter((id) => !removedIds.has(id));
+      if (articleIds.length === 0) {
+        continue;
+      }
+      const rawFeedIds = Array.isArray(cluster.feedIds)
+        ? cluster.feedIds.filter((id): id is string => typeof id === 'string')
+        : [];
+      const feedIds =
+        remainingFeedByArticleId.size > 0
+          ? Array.from(
+              new Set(
+                articleIds
+                  .map((id) => remainingFeedByArticleId.get(id))
+                  .filter((id): id is string => Boolean(id)),
+              ),
+            )
+          : rawFeedIds;
+      const representativeId =
+        typeof cluster.representativeId === 'string' &&
+        articleIds.includes(cluster.representativeId)
+          ? cluster.representativeId
+          : articleIds[0];
+      const nextCluster = {
+        ...cluster,
+        representativeId,
+        articleIds,
+        feedIds: feedIds.length > 0 ? feedIds : rawFeedIds,
+      };
+      updatedClusters.push(nextCluster);
+      for (const id of articleIds) clusterByArticleId.set(id, nextCluster);
+    }
+    nextClusters = updatedClusters;
+  }
+
+  if (removedIds.size > 0) {
+    const pruneRelatedOnStories = (stories: unknown): unknown => {
+      if (!Array.isArray(stories)) return stories;
+      return stories.map((entry) => {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+          return entry;
+        }
+        const story = entry as Record<string, unknown>;
+        const art =
+          story.article && typeof story.article === 'object'
+            ? (story.article as Record<string, unknown>)
+            : null;
+        const artId = typeof art?.id === 'string' ? art.id : '';
+        const related = Array.isArray(story.relatedArticleIds)
+          ? story.relatedArticleIds.filter(
+              (id): id is string =>
+                typeof id === 'string' && !removedIds.has(id),
+            )
+          : [];
+        const cluster = artId ? clusterByArticleId.get(artId) : undefined;
+        const clusterFeedCount = Array.isArray(cluster?.feedIds)
+          ? cluster.feedIds.length
+          : undefined;
+        return {
+          ...story,
+          ...(Array.isArray(story.relatedArticleIds)
+            ? {
+                relatedArticleIds:
+                  related.length > 0 ? related : artId ? [artId] : [],
+              }
+            : {}),
+          ...(clusterFeedCount !== undefined
+            ? { sourceCount: Math.max(1, clusterFeedCount) }
+            : {}),
+        };
+      });
+    };
+
+    nextTopStories = pruneRelatedOnStories(nextTopStories);
+    nextMissedStories = pruneRelatedOnStories(nextMissedStories);
+    if (
+      nextBriefing &&
+      typeof nextBriefing === 'object' &&
+      !Array.isArray(nextBriefing)
+    ) {
+      const briefingObj = nextBriefing as Record<string, unknown>;
+      nextBriefing = {
+        ...briefingObj,
+        topSignal: pruneRelatedOnStories(briefingObj.topSignal),
+        worthYourTime: pruneRelatedOnStories(briefingObj.worthYourTime),
+        whatChanged: pruneRelatedOnStories(briefingObj.whatChanged),
+      };
+    }
+  }
+
+  let nextActiveFeeds = record.activeFeeds;
+  if (removedIds.size > 0 && hadAllArticles && Array.isArray(nextAllArticles)) {
+    const counts = new Map<
+      string,
+      { feedId: string; title: string; count: number }
+    >();
+    for (const rawArt of nextAllArticles) {
+      if (!rawArt || typeof rawArt !== 'object' || Array.isArray(rawArt)) {
+        continue;
+      }
+      const art = rawArt as Record<string, unknown>;
+      const fId = typeof art.feed_id === 'string' ? art.feed_id : '';
+      if (!fId) continue;
+      const rawTitle =
+        typeof art.feed_title === 'string' ? art.feed_title.trim() : '';
+      const current = counts.get(fId) || {
+        feedId: fId,
+        title: rawTitle || 'Unknown Feed',
+        count: 0,
+      };
+      current.count += 1;
+      counts.set(fId, current);
+    }
+    nextActiveFeeds = [...counts.values()].sort(
+      (a, b) =>
+        b.count - a.count ||
+        a.title.localeCompare(b.title) ||
+        a.feedId.localeCompare(b.feedId),
+    );
+  }
+
+  const nextRecord: Record<string, unknown> = {
+    ...record,
+    ...(Array.isArray(record.allArticles)
+      ? { allArticles: nextAllArticles }
+      : {}),
+    ...(Array.isArray(record.topStories) ? { topStories: nextTopStories } : {}),
+    ...(Array.isArray(record.missedStories)
+      ? { missedStories: nextMissedStories }
+      : {}),
+    ...(nextBriefing !== undefined ? { briefing: nextBriefing } : {}),
+    ...(Array.isArray(record.themes) ? { themes: nextThemes } : {}),
+    ...(Array.isArray(record.clusters) ? { clusters: nextClusters } : {}),
+    ...(Array.isArray(record.activeFeeds)
+      ? { activeFeeds: nextActiveFeeds }
+      : {}),
+  };
+
+  if (Array.isArray(nextAllArticles)) {
+    const artRecords = nextAllArticles.filter(
+      (item): item is Record<string, unknown> =>
+        Boolean(item && typeof item === 'object' && !Array.isArray(item)),
+    );
+    const totalArticles = artRecords.length;
+    const totalFeeds = new Set(
+      artRecords
+        .map((item) => item.feed_id)
+        .filter((id): id is string => typeof id === 'string' && id.length > 0),
+    ).size;
+    const unreadArticles = artRecords.filter(
+      (item) => !isFlagTrue(item.read),
+    ).length;
+    const savedArticles = artRecords.filter((item) =>
+      isFlagTrue(item.saved),
+    ).length;
+    const readCount = totalArticles - unreadArticles;
+    const visibleUnread = artRecords.filter(
+      (item) => !isFlagTrue(item.read) && !isFlagTrue(item.hidden),
+    ).length;
+    const hiddenRead = artRecords.filter(
+      (item) => isFlagTrue(item.read) && isFlagTrue(item.hidden),
+    ).length;
+    const deduplicatedArticles = Array.isArray(nextClusters)
+      ? nextClusters.length
+      : Math.min(Number(record.deduplicatedArticles) || 0, totalArticles);
+    const pageLimit = Math.max(1, Number(record.limit) || 60);
+
+    nextRecord.totalArticles = totalArticles;
+    nextRecord.totalFeeds = totalFeeds;
+    nextRecord.unreadArticles = unreadArticles;
+    nextRecord.savedArticles = savedArticles;
+    nextRecord.deduplicatedArticles = deduplicatedArticles;
+    nextRecord.totalPages = Math.max(1, Math.ceil(totalArticles / pageLimit));
+
+    if (
+      record.inclusionCounts &&
+      typeof record.inclusionCounts === 'object' &&
+      !Array.isArray(record.inclusionCounts)
+    ) {
+      const prevInclusion = record.inclusionCounts as Record<string, unknown>;
+      const prevWindow = Math.max(
+        totalArticles,
+        Number(prevInclusion.windowArticles) || 0,
+      );
+      nextRecord.inclusionCounts = {
+        ...prevInclusion,
+        windowArticles: prevWindow,
+        excludedArticles: Math.max(0, prevWindow - totalArticles),
+        eligibleArticles: totalArticles,
+        visibleUnread,
+        hiddenRead,
+        read: readCount,
+        unread: unreadArticles,
+        saved: savedArticles,
+        deduplicatedArticles,
+        duplicateArticles: Math.max(0, totalArticles - deduplicatedArticles),
+      };
+    }
+  }
+
+  const empty =
+    hadAllArticles &&
+    Array.isArray(nextAllArticles) &&
+    nextAllArticles.length === 0;
+  if (empty) {
+    nextRecord.synthesisStatus = 'empty';
+  }
+
+  return {
+    changed: true,
+    empty,
+    payload: nextRecord as OfflineJsonValue,
+  };
+}
+
+export async function reconcileCachedDigestsWithOfflineState(
+  userScope: string,
+  digests?: ReadonlyArray<CachedDigest>,
+): Promise<CachedDigest[]> {
+  const scope = normalizeOfflineScope(userScope);
+  const sourceDigests = digests ? [...digests] : await getCachedDigests(scope);
+  if (sourceDigests.length === 0) return [];
+  const [articles, pending, globalSettings] = await Promise.all([
+    getScopedArticles(scope),
+    getAllRecords<OfflineMutation>('outbox'),
+    getOfflineGlobalSettingsInternal(scope),
+  ]);
+  const articlesById = new Map<string, OfflineArticle>();
+  for (const article of articles) {
+    if (article.id) {
+      articlesById.set(article.id, article);
+    }
+  }
+  const activeByArticleId = buildActiveMutationsByArticleId(scope, pending);
+  if (articlesById.size === 0 && activeByArticleId.size === 0) {
+    return sourceDigests;
+  }
+  const reconciled: CachedDigest[] = [];
+  for (const digest of sourceDigests) {
+    const result = reconcileDigestPayloadWithOfflineState(
+      digest.payload,
+      articlesById,
+      activeByArticleId,
+      globalSettings.hideOnOpen,
+    );
+    reconciled.push(
+      result.changed ? { ...digest, payload: result.payload } : digest,
+    );
+  }
+  return reconciled;
+}
+
+export async function reconcileCachedDigestsInStore(
+  userScope: string,
+): Promise<void> {
+  const generation = clearGeneration;
+  return serialize(async () => {
+    const scope = await resolveWritableScopeInternal(userScope, generation);
+    if (!scope || generation !== clearGeneration) return;
+    const existingDigests = (
+      await getAllRecords<CachedDigest>('digests')
+    ).filter(
+      (item) =>
+        item.scope === scope && item.cacheVersion === OFFLINE_CACHE_VERSION,
+    );
+    if (existingDigests.length === 0) return;
+    const [articles, pending, globalSettings] = await Promise.all([
+      getScopedArticles(scope),
+      getAllRecords<OfflineMutation>('outbox'),
+      getOfflineGlobalSettingsInternal(scope),
+    ]);
+    if (generation !== clearGeneration) return;
+    const articlesById = new Map<string, OfflineArticle>();
+    for (const article of articles) {
+      if (article.id) articlesById.set(article.id, article);
+    }
+    const activeByArticleId = buildActiveMutationsByArticleId(scope, pending);
+    if (articlesById.size === 0 && activeByArticleId.size === 0) return;
+    const updated: CachedDigest[] = [];
+    for (const digest of existingDigests) {
+      const res = reconcileDigestPayloadWithOfflineState(
+        digest.payload,
+        articlesById,
+        activeByArticleId,
+        globalSettings.hideOnOpen,
+      );
+      if (!res.changed) continue;
+      updated.push({
+        ...digest,
+        payload: res.payload,
+      });
+    }
+    if (updated.length > 0) {
+      await replaceRecords('digests', updated, []);
+    }
+  });
+}
+
 export async function cacheOfflineSnapshot(
   userScope: string,
   snapshot: OfflineLibrarySnapshot,
@@ -3039,6 +3950,13 @@ export async function cacheOfflineSnapshot(
       scope,
       snapshot.serverStateAt,
       generation,
+      {
+        serverRevision: snapshot.serverRevision,
+        stateLineageId: snapshot.stateLineageId,
+        stateHistoryAnchor: snapshot.stateHistoryAnchor,
+        stateAnchorPresent: snapshot.stateAnchorPresent,
+        hasIncomingAnchorField: 'stateHistoryAnchor' in snapshot,
+      },
     );
     if (generation !== clearGeneration) return;
 
@@ -3090,11 +4008,16 @@ export async function cacheOfflineSnapshot(
     );
     const pendingSaveKeys = getPendingSaveKeys(scope, pending);
     const failedSaveIds = getFailedSaveArticleIds(scope, pending);
-    const hasAuthoritativeSavedList = Array.isArray(snapshot.savedArticles);
+    const hasAuthoritativeSavedList =
+      Array.isArray(snapshot.savedArticles) ||
+      Array.isArray(snapshot.savedArticleIds);
     const serverSavedIds = new Set(
-      (snapshot.savedArticles ?? [])
-        .map((article) => article.id)
-        .filter(Boolean),
+      [
+        ...(snapshot.savedArticles ?? []).map((article) => article.id),
+        ...(snapshot.savedArticleIds ?? []).filter(
+          (id): id is string => typeof id === 'string',
+        ),
+      ].filter(Boolean),
     );
     const requeued =
       watermarkEval.isRollback && hasAuthoritativeSavedList
@@ -3137,6 +4060,11 @@ export async function cacheOfflineSnapshot(
         ...(snapshot.historyArticles ?? []),
       ]
         .map((article) => article.id)
+        .concat(
+          (snapshot.savedArticleIds ?? []).filter(
+            (id): id is string => typeof id === 'string',
+          ),
+        )
         .filter(Boolean),
     );
     const woken = await wakeRegeneratedSaves(
@@ -3262,9 +4190,11 @@ export async function cacheOfflineSnapshot(
         activeByArticleId,
         defaultHideOnOpen,
       );
+      const isServerSaved = savedSnapshotIds?.has(previous.id) ?? false;
       const isProtectedSaved = protectedSavedKeys.has(previous.key);
       const preserveExistingSavedWhenOmitted =
-        !hasAuthoritativeSavedList && resolvedPrevious.saved === true;
+        (!hasAuthoritativeSavedList || isServerSaved) &&
+        resolvedPrevious.saved === true;
       if (
         isProtectedSaved ||
         preserveExistingSavedWhenOmitted ||
@@ -3297,6 +4227,7 @@ export async function cacheOfflineSnapshot(
                 : null,
               local_only: hasAuthoritativeSavedList
                 ? withLocalIntent.saved === true &&
+                  !isServerSaved &&
                   (Boolean(previous.local_only) ||
                     currentPendingSaveKeys.has(previous.key))
                 : Boolean(previous.local_only),
@@ -3402,18 +4333,105 @@ function normalizeLayoutFeedSummary(
         .slice(0, 500)
         .map((feed) => ({
           id: feed.id,
+          ...(typeof feed.url === 'string' ? { url: feed.url } : {}),
           title: typeof feed.title === 'string' ? feed.title : 'Untitled',
           icon_url: typeof feed.icon_url === 'string' ? feed.icon_url : null,
           category:
             typeof feed.category === 'string' && feed.category.trim().length > 0
               ? feed.category.trim()
               : null,
+          ...(feed.enabled !== undefined
+            ? {
+                enabled: feed.enabled === false || feed.enabled === 0 ? 0 : 1,
+              }
+            : {}),
+          ...(feed.poll_suspended_reason !== undefined
+            ? {
+                poll_suspended_reason:
+                  typeof feed.poll_suspended_reason === 'string' &&
+                  feed.poll_suspended_reason.trim().length > 0
+                    ? feed.poll_suspended_reason.trim()
+                    : null,
+              }
+            : {}),
+          ...(feed.last_http_status !== undefined
+            ? {
+                last_http_status:
+                  typeof feed.last_http_status === 'number' &&
+                  Number.isFinite(feed.last_http_status)
+                    ? Math.trunc(feed.last_http_status)
+                    : null,
+              }
+            : {}),
+          ...(feed.redirected_from_url !== undefined
+            ? {
+                redirected_from_url:
+                  typeof feed.redirected_from_url === 'string' &&
+                  feed.redirected_from_url.trim().length > 0
+                    ? feed.redirected_from_url.trim()
+                    : null,
+              }
+            : {}),
+          ...(feed.error_count !== undefined
+            ? {
+                error_count:
+                  typeof feed.error_count === 'number' &&
+                  Number.isFinite(feed.error_count) &&
+                  feed.error_count >= 0
+                    ? Math.floor(feed.error_count)
+                    : 0,
+              }
+            : {}),
+          ...(feed.last_fetch_status !== undefined
+            ? {
+                last_fetch_status:
+                  typeof feed.last_fetch_status === 'string' &&
+                  feed.last_fetch_status.trim().length > 0
+                    ? feed.last_fetch_status.trim()
+                    : null,
+              }
+            : {}),
+          ...(feed.last_fetch_at !== undefined
+            ? {
+                last_fetch_at:
+                  typeof feed.last_fetch_at === 'number' &&
+                  Number.isFinite(feed.last_fetch_at)
+                    ? Math.trunc(feed.last_fetch_at)
+                    : null,
+              }
+            : {}),
+          ...(feed.last_error !== undefined
+            ? {
+                last_error:
+                  typeof feed.last_error === 'string' ? feed.last_error : null,
+              }
+            : {}),
           unread_count:
             typeof feed.unread_count === 'number' &&
             Number.isFinite(feed.unread_count) &&
             feed.unread_count >= 0
               ? Math.floor(feed.unread_count)
               : 0,
+          ...(feed.saved_count !== undefined
+            ? {
+                saved_count:
+                  typeof feed.saved_count === 'number' &&
+                  Number.isFinite(feed.saved_count) &&
+                  feed.saved_count >= 0
+                    ? Math.floor(feed.saved_count)
+                    : 0,
+              }
+            : {}),
+          ...(feed.visible_count !== undefined
+            ? {
+                visible_count:
+                  typeof feed.visible_count === 'number' &&
+                  Number.isFinite(feed.visible_count) &&
+                  feed.visible_count >= 0
+                    ? Math.floor(feed.visible_count)
+                    : 0,
+              }
+            : {}),
         }))
     : undefined;
   const globalSettings =
@@ -3425,6 +4443,15 @@ function normalizeLayoutFeedSummary(
               ? summary.globalSettings.articleOpenMode
               : 'app',
           hideOnOpen: Boolean(summary.globalSettings.hideOnOpen),
+          ...(summary.globalSettings.defaultArticleSort === 'ranked' ||
+          summary.globalSettings.defaultArticleSort === 'newest' ||
+          summary.globalSettings.defaultArticleSort === 'oldest'
+            ? { defaultArticleSort: summary.globalSettings.defaultArticleSort }
+            : {}),
+          ...(summary.globalSettings.defaultFeedFilter === 'all' ||
+          summary.globalSettings.defaultFeedFilter === 'unread'
+            ? { defaultFeedFilter: summary.globalSettings.defaultFeedFilter }
+            : {}),
         }
       : undefined;
 
@@ -3629,7 +4656,7 @@ function reconcileDigestPayloadForFeed(
     normalizedActionCategory !== undefined
   ) {
     const targetCategoryKey = normalizeCategoryKey(normalizedActionCategory);
-    if (targetCategoryKey !== digestCategoryKey) {
+    if (normalizedActionCategory !== rawDigestCategory) {
       const digestFeedIds = collectDigestFeedIds(record);
       const prevFeedCategoryKey = normalizeCategoryKey(
         context?.previousFeedCategories?.get(feedId),
@@ -3640,6 +4667,7 @@ function reconcileDigestPayloadForFeed(
       if (feedMatchesCategoryDigest) {
         let siblingRemainsInDigestCategory = false;
         const isFeedMovingToTarget = (otherFeedId: string): boolean => {
+          if (targetCategoryKey === digestCategoryKey) return true;
           const otherAction = context?.actionsByFeedId?.get(otherFeedId);
           if (!otherAction) return false;
           if (otherAction.type === 'delete') return true;
@@ -4132,6 +5160,143 @@ function reconcileDigestPayloadForFeed(
   };
 }
 
+function resolveReconciledDigestId(
+  digest: CachedDigest,
+  payload: OfflineJsonValue,
+): string {
+  const record = asObjectRecord(payload);
+  if (!record || record.isHistorical === true) {
+    return digest.id;
+  }
+  const category =
+    typeof record.category === 'string' && record.category.trim().length > 0
+      ? record.category.trim()
+      : '';
+  const feedId =
+    typeof record.feedId === 'string' && record.feedId.trim().length > 0
+      ? record.feedId.trim()
+      : '';
+  if (category && !feedId) {
+    const days = getDigestWindowDays({ id: digest.id, payload }) ?? 7;
+    return `briefing-cat-${encodeURIComponent(category)}-${days}`;
+  }
+  return digest.id;
+}
+
+async function reconcileCachedLayoutSummaryForFeedMap(
+  scope: string,
+  actionsByFeedId: ReadonlyMap<string, ReconcileCachedFeedAction>,
+  previousFeedCategories: Map<string, string | null>,
+): Promise<void> {
+  const raw = await getMetaValue(layoutSummaryMetaKey(scope));
+  if (typeof raw !== 'string' || !raw) return;
+  let parsed: Partial<CachedLayoutFeedSummary> | null;
+  try {
+    parsed = JSON.parse(raw) as Partial<CachedLayoutFeedSummary> | null;
+  } catch {
+    return;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+
+  const currentSummary = normalizeLayoutFeedSummary({
+    totalFeeds: Number(parsed.totalFeeds ?? 0),
+    pausedFeeds: Number(parsed.pausedFeeds ?? 0),
+    feedCategories: Array.isArray(parsed.feedCategories)
+      ? parsed.feedCategories
+      : [],
+    feeds: Array.isArray(parsed.feeds) ? parsed.feeds : undefined,
+    globalSettings: parsed.globalSettings,
+  });
+
+  if (Array.isArray(currentSummary.feeds)) {
+    for (const feed of currentSummary.feeds) {
+      if (!previousFeedCategories.has(feed.id)) {
+        previousFeedCategories.set(feed.id, feed.category ?? null);
+      }
+    }
+  }
+
+  if (!Array.isArray(currentSummary.feeds)) return;
+
+  let summaryChanged = false;
+  const nextFeeds: CachedLayoutFeedItem[] = [];
+  for (const feed of currentSummary.feeds) {
+    const action = actionsByFeedId.get(feed.id);
+    if (!action) {
+      nextFeeds.push(feed);
+      continue;
+    }
+    if (action.type === 'delete') {
+      summaryChanged = true;
+      continue;
+    }
+    if (action.type === 'clear') {
+      summaryChanged = true;
+      nextFeeds.push({
+        ...feed,
+        unread_count: 0,
+        visible_count: Math.max(0, Number(feed.saved_count || 0)),
+      });
+      continue;
+    }
+    if (action.type === 'update') {
+      const nextEnabled =
+        action.enabled === undefined ? feed.enabled : action.enabled ? 1 : 0;
+      const nextTitle =
+        action.title !== undefined
+          ? action.title?.trim() || 'Untitled'
+          : feed.title;
+      const nextCategory =
+        action.category !== undefined
+          ? typeof action.category === 'string' &&
+            action.category.trim().length > 0
+            ? action.category.trim()
+            : null
+          : feed.category;
+      if (
+        nextEnabled !== feed.enabled ||
+        nextTitle !== feed.title ||
+        nextCategory !== feed.category
+      ) {
+        summaryChanged = true;
+      }
+      nextFeeds.push({
+        ...feed,
+        enabled: nextEnabled,
+        title: nextTitle,
+        category: nextCategory,
+      });
+      continue;
+    }
+    nextFeeds.push(feed);
+  }
+
+  if (!summaryChanged) return;
+
+  const totalFeeds = nextFeeds.length;
+  const pausedFeeds = nextFeeds.filter(
+    (feed) => feed.enabled === false || feed.enabled === 0,
+  ).length;
+  const feedCategories = Array.from(
+    new Set(
+      nextFeeds
+        .map((feed) =>
+          typeof feed.category === 'string' ? feed.category.trim() : '',
+        )
+        .filter((cat) => cat.length > 0),
+    ),
+  ).sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }));
+
+  const nextSummary = normalizeLayoutFeedSummary({
+    ...currentSummary,
+    totalFeeds,
+    pausedFeeds,
+    feedCategories,
+    feeds: nextFeeds,
+  });
+  await putMetaValue(layoutSummaryMetaKey(scope), JSON.stringify(nextSummary));
+}
+
 async function reconcileCachedFeedMap(
   userScope: string,
   actionsByFeedId: ReadonlyMap<string, ReconcileCachedFeedAction>,
@@ -4183,6 +5348,13 @@ async function reconcileCachedFeedMap(
         previousFeedCategories.set(article.feed_id, cat);
       }
     }
+
+    await reconcileCachedLayoutSummaryForFeedMap(
+      scope,
+      actionsByFeedId,
+      previousFeedCategories,
+    );
+    if (generation !== clearGeneration) return;
 
     for (const article of existing) {
       const action = article.feed_id
@@ -4315,17 +5487,30 @@ async function reconcileCachedFeedMap(
         deletedDigestKeys.add(digest.key);
         continue;
       }
-      updatedDigestsByKey.set(digest.key, {
+      const nextId = resolveReconciledDigestId(digest, currentPayload);
+      const nextKey = scopedKey(scope, nextId);
+      if (nextKey !== digest.key) {
+        deletedDigestKeys.add(digest.key);
+      }
+      updatedDigestsByKey.set(nextKey, {
         ...digest,
+        id: nextId,
+        key: nextKey,
         payload: currentPayload,
         updatedAt: digest.updatedAt,
       });
     }
     if (updatedDigestsByKey.size > 0) {
       const survivingBySlot = new Map<string, CachedDigest>();
-      for (const item of existingDigests) {
-        if (deletedDigestKeys.has(item.key)) continue;
-        const candidate = updatedDigestsByKey.get(item.key) ?? item;
+      const candidatePool: CachedDigest[] = [
+        ...existingDigests.filter(
+          (item) =>
+            !deletedDigestKeys.has(item.key) &&
+            !updatedDigestsByKey.has(item.key),
+        ),
+        ...updatedDigestsByKey.values(),
+      ];
+      for (const candidate of candidatePool) {
         const slotKey = getDigestSlotKey(candidate);
         if (!slotKey) continue;
         const prev = survivingBySlot.get(slotKey);
@@ -4346,6 +5531,9 @@ async function reconcileCachedFeedMap(
           survivingBySlot.set(slotKey, candidate);
         }
       }
+    }
+    for (const key of updatedDigestsByKey.keys()) {
+      deletedDigestKeys.delete(key);
     }
     if (updatedDigestsByKey.size > 0 || deletedDigestKeys.size > 0) {
       await replaceRecords(
@@ -4494,9 +5682,24 @@ export async function refreshOfflineArticleBodies(
     return false;
   }
 
+  let storedAnchor: string | null;
+  if (cachedStateAnchorByScope.has(normalizedScope)) {
+    storedAnchor = cachedStateAnchorByScope.get(normalizedScope) ?? null;
+  } else {
+    const rawStoredAnchor = await getMetaValue(
+      `server-state-anchor:${normalizedScope}`,
+    );
+    if (generation !== clearGeneration) return false;
+    storedAnchor = normalizeMetaString(rawStoredAnchor);
+    cachedStateAnchorByScope.set(normalizedScope, storedAnchor);
+  }
+
   const response = await fetchImpl('/api/offline/articles', {
     credentials: 'include',
     cache: 'no-store',
+    ...(storedAnchor
+      ? { headers: { 'X-Offline-State-Anchor': storedAnchor } }
+      : {}),
     signal: AbortSignal.timeout(15_000),
   });
   if (!response.ok || generation !== clearGeneration) return false;
@@ -4509,6 +5712,7 @@ export async function refreshOfflineArticleBodies(
   const snapshot = payload as {
     articles?: unknown;
     savedArticles?: unknown;
+    savedArticleIds?: unknown;
     historyArticles?: unknown;
     serverRevision?: unknown;
     recoveryArticles?: unknown;
@@ -4516,6 +5720,9 @@ export async function refreshOfflineArticleBodies(
     sessionId?: unknown;
     snapshotAt?: unknown;
     serverStateAt?: unknown;
+    stateLineageId?: unknown;
+    stateHistoryAnchor?: unknown;
+    stateAnchorPresent?: unknown;
     digests?: unknown;
   };
   if (
@@ -4542,6 +5749,11 @@ export async function refreshOfflineArticleBodies(
 
   const unreadArticles = snapshot.articles.filter(isOfflineArticle);
   const savedArticles = snapshot.savedArticles.filter(isOfflineArticle);
+  const savedArticleIds = Array.isArray(snapshot.savedArticleIds)
+    ? snapshot.savedArticleIds.filter(
+        (id): id is string => typeof id === 'string' && id.length > 0,
+      )
+    : undefined;
   const historyArticles = Array.isArray(snapshot.historyArticles)
     ? snapshot.historyArticles.filter(isOfflineArticle)
     : [];
@@ -4615,6 +5827,7 @@ export async function refreshOfflineArticleBodies(
           headers: {
             'Content-Type': 'application/json',
             'X-Offline-Protocol': OFFLINE_CACHE_VERSION,
+            ...(storedAnchor ? { 'X-Offline-State-Anchor': storedAnchor } : {}),
           },
           body: JSON.stringify({ ids: batchIds }),
           signal: AbortSignal.timeout(15_000),
@@ -4698,6 +5911,7 @@ export async function refreshOfflineArticleBodies(
     {
       articles: [...unreadArticles, ...reconciledReadArticles],
       savedArticles,
+      ...(savedArticleIds !== undefined ? { savedArticleIds } : {}),
       historyArticles,
       serverRevision,
       digests: Array.isArray(snapshot.digests)
@@ -4714,6 +5928,18 @@ export async function refreshOfflineArticleBodies(
         Number.isFinite(snapshot.serverStateAt)
           ? snapshot.serverStateAt
           : undefined,
+      ...(typeof snapshot.stateLineageId === 'string' ||
+      snapshot.stateLineageId === null
+        ? { stateLineageId: snapshot.stateLineageId }
+        : {}),
+      ...('stateHistoryAnchor' in snapshot &&
+      (typeof snapshot.stateHistoryAnchor === 'string' ||
+        snapshot.stateHistoryAnchor === null)
+        ? { stateHistoryAnchor: snapshot.stateHistoryAnchor }
+        : {}),
+      ...(typeof snapshot.stateAnchorPresent === 'boolean'
+        ? { stateAnchorPresent: snapshot.stateAnchorPresent }
+        : {}),
     },
     {},
     generation,
@@ -5148,12 +6374,14 @@ export async function clearOfflinePrivateData(): Promise<void> {
   const clearGen = clearGeneration;
   inFlightClears += 1;
   cachedGlobalSettingsByScope.clear();
+  cachedStateAnchorByScope.clear();
   clearOnlineSaves();
   clearReaderWebStorage();
   try {
     await serialize(async () => {
       let cleanupError: unknown;
       cachedGlobalSettingsByScope.clear();
+      cachedStateAnchorByScope.clear();
       clearOnlineSaves();
 
       removeReaderWebStorageEntries();

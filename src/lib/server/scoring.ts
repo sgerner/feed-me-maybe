@@ -1,5 +1,10 @@
 import type Database from 'better-sqlite3';
 import { getDb } from '#lib/server/db/index.ts';
+import {
+  computeEffectiveArticleScore,
+  getActiveScoreMutationContext,
+  recordScoreChangesFromBeforeMap,
+} from '#lib/server/score-history.ts';
 
 /**
  * Jev is the personalized semantic signal. The existing heuristic remains
@@ -59,7 +64,7 @@ export function refreshCombinedScore(
   const row = db
     .prepare(
       `
-        SELECT a.heuristic_score, a.jev_score,
+        SELECT a.heuristic_score, a.combined_score, a.jev_score,
                CASE WHEN am.analysis_status = 'ready' THEN 1 ELSE 0 END AS has_ai_analysis,
                COALESCE(am.ai_relevance_score, 0) AS ai_relevance_score,
                COALESCE(am.quality_score, 0) AS quality_score,
@@ -72,6 +77,7 @@ export function refreshCombinedScore(
     .get(articleId) as
     | {
         heuristic_score: number | null;
+        combined_score: number | null;
         jev_score: number | null;
         has_ai_analysis: number;
         ai_relevance_score: number;
@@ -82,6 +88,10 @@ export function refreshCombinedScore(
 
   if (!row) return null;
 
+  const beforeEffective = computeEffectiveArticleScore(
+    row.heuristic_score,
+    row.combined_score,
+  );
   const aiComposite =
     Number(row.ai_relevance_score || 0) * 0.7 +
     Number(row.quality_score || 0) * 0.2 +
@@ -100,6 +110,19 @@ export function refreshCombinedScore(
     combined,
     articleId,
   );
+  const afterEffective = computeEffectiveArticleScore(
+    row.heuristic_score,
+    combined,
+  );
+  if (beforeEffective !== afterEffective) {
+    recordScoreChangesFromBeforeMap(
+      db,
+      new Map([[articleId, beforeEffective]]),
+      {
+        afterScores: new Map([[articleId, afterEffective]]),
+      },
+    );
+  }
   return combined;
 }
 
@@ -109,6 +132,73 @@ export function refreshCombinedScore(
  */
 export function clearProviderScoresAndRefreshCombinedScores(): void {
   const db = getDb();
+  const activeContext = getActiveScoreMutationContext();
+  if (!activeContext?.suppressed) {
+    const reason = activeContext?.reason || 'preference';
+    const triggerArticleId = activeContext?.triggerArticleId ?? null;
+    const baseWatermarkParam =
+      activeContext?.baseWatermark !== undefined
+        ? activeContext.baseWatermark
+        : null;
+    db.prepare(
+      `WITH wm AS (
+         SELECT COALESCE(
+           ?,
+           MAX(
+             COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'article_score_history'), 0),
+             COALESCE((SELECT MAX(id) FROM article_score_history), 0)
+           )
+         ) AS base_watermark
+       ),
+       computed AS (
+         SELECT
+           a.id AS article_id,
+           COALESCE(NULLIF(a.combined_score, 0), a.heuristic_score, 0) AS before_score,
+           COALESCE(
+             NULLIF(
+               CASE
+                 WHEN am.analysis_status = 'ready' THEN ROUND(
+                   MAX(0.0, MIN(100.0,
+                     MAX(0.0, MIN(100.0, COALESCE(a.heuristic_score, 50.0))) * 0.6 +
+                     MAX(0.0, MIN(1.0,
+                       COALESCE(am.ai_relevance_score, 0.0) * 0.7 +
+                       COALESCE(am.quality_score, 0.0) * 0.2 +
+                       COALESCE(am.novelty_score, 0.0) * 0.1
+                     )) * 100.0 * 0.4
+                   ))
+                 )
+                 ELSE NULL
+               END,
+               0
+             ),
+             a.heuristic_score,
+             0
+           ) AS after_score
+         FROM articles a
+         LEFT JOIN article_ai_metadata am ON am.article_id = a.id
+       )
+       INSERT INTO article_score_history (
+         article_id,
+         before_score,
+         after_score,
+         base_watermark,
+         reason,
+         trigger_article_id,
+         created_at
+       )
+       SELECT
+         computed.article_id,
+         computed.before_score,
+         computed.after_score,
+         wm.base_watermark,
+         ?,
+         ?,
+         ?
+       FROM computed
+       CROSS JOIN wm
+       WHERE computed.before_score != computed.after_score`,
+    ).run(baseWatermarkParam, reason, triggerArticleId, Date.now());
+  }
   db.prepare(
     `UPDATE articles
      SET jev_score = NULL,

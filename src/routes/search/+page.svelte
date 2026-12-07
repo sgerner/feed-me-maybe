@@ -1,7 +1,7 @@
 <script lang="ts">
   import { getContext, onDestroy, onMount, tick, untrack } from 'svelte';
   import { SvelteSet, SvelteURLSearchParams } from 'svelte/reactivity';
-  import { beforeNavigate, goto, replaceState } from '$app/navigation';
+  import { beforeNavigate, goto } from '$app/navigation';
   import { page as pageStore } from '$app/state';
   import type { PageProps } from './$types';
   import ArticleList from '#lib/components/ArticleList.svelte';
@@ -9,6 +9,12 @@
   import StreamHeader from '#lib/components/StreamHeader.svelte';
   import FeedToolbar from '#lib/components/FeedToolbar.svelte';
   import ToggleButton from '#lib/components/ToggleButton.svelte';
+  import {
+    buildSignInHref,
+    clearSessionExpired,
+    markSessionExpired,
+    subscribeSessionAuth,
+  } from '#lib/client/auth.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import {
     createSavedSearchesLoader,
@@ -79,6 +85,11 @@
     SHELL_FEED_STATE_CONTEXT_KEY,
     type ShellFeedStateContext,
   } from '#lib/utils/sidebar-state.ts';
+  import {
+    buildSyndicationUrl,
+    buildTokensSettingsHref,
+    type SyndicationFormat,
+  } from '#lib/syndication.ts';
 
   let { data: pageData }: Partial<PageProps> = $props();
 
@@ -231,7 +242,10 @@
   let searched = $state(false);
   let offlineResults = $state(false);
   let errorMessage = $state('');
+  let searchUnauthorized = $state(false);
   let loadMoreError = $state('');
+  let loadMoreUnauthorized = $state(false);
+  let savedSearchUnauthorized = $state(false);
   let statusAnnouncement = $state('');
   let savedSearches = $state<SavedSearchItem[]>(initialSavedSearches);
   let showSaveSearch = $state(false);
@@ -349,6 +363,13 @@
   );
 
   onMount(() => {
+    const unsubscribeSessionAuth = subscribeSessionAuth((expired) => {
+      if (!expired) {
+        searchUnauthorized = false;
+        loadMoreUnauthorized = false;
+        savedSearchUnauthorized = false;
+      }
+    });
     const handleFeedStateSync = (event: Event) => {
       const detail = (event as CustomEvent<FeedStateSyncEventDetail>).detail;
       if (!detail || detail.phase !== 'apply') return;
@@ -364,6 +385,7 @@
     };
     window.addEventListener(FEED_STATE_SYNC_EVENT, handleFeedStateSync);
     return () => {
+      unsubscribeSessionAuth();
       window.removeEventListener(FEED_STATE_SYNC_EVENT, handleFeedStateSync);
     };
   });
@@ -779,7 +801,16 @@
     savedSearchError = '';
     savedSearchErrorId = null;
     savedSearchErrorField = null;
+    savedSearchUnauthorized = false;
   }
+
+  const signInHref = $derived(
+    buildSignInHref(
+      pageStore.url.pathname,
+      pageStore.url.search,
+      pageStore.url.hash,
+    ),
+  );
 
   async function savedSearchResponseError(
     response: Response,
@@ -817,7 +848,11 @@
     lastAppliedUrlSearch = nextSearch;
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
       try {
-        replaceState(target, pageStore.state);
+        await goto(target, {
+          state: pageStore.state,
+          shallow: true,
+          replace: true,
+        });
       } catch {
         // Non-navigation test contexts may not have a router state.
       }
@@ -890,10 +925,12 @@
     loadMoreController?.abort();
     loadingMore = false;
     loadMoreError = '';
+    loadMoreUnauthorized = false;
     const controller = new AbortController();
     searchController = controller;
     loading = true;
     errorMessage = '';
+    searchUnauthorized = false;
     statusAnnouncement = 'Searching your library.';
 
     const searchQuery = buildSearchQuery(Boolean(options.allowIncompleteStrip));
@@ -925,12 +962,22 @@
         ]),
       });
       if (!response.ok) {
-        httpErrorMessage = await responseError(
-          response,
-          'Search is unavailable right now.',
-        );
+        if (response.status === 401) {
+          markSessionExpired();
+          searchUnauthorized = true;
+          httpErrorMessage =
+            'Session expired — sign in to search your library.';
+        } else {
+          httpErrorMessage = await responseError(
+            response,
+            'Search is unavailable right now.',
+          );
+        }
         throw new Error(httpErrorMessage);
       }
+
+      clearSessionExpired();
+      searchUnauthorized = false;
 
       const payload = (await response.json()) as SearchResponse;
       if (sequence !== searchSequence) return;
@@ -996,6 +1043,7 @@
     loadMoreController = controller;
     loadingMore = true;
     loadMoreError = '';
+    loadMoreUnauthorized = false;
     try {
       const params = new SvelteURLSearchParams({
         q: activeSearchQuery,
@@ -1009,10 +1057,17 @@
         ]),
       });
       if (!response.ok) {
+        if (response.status === 401) {
+          markSessionExpired();
+          loadMoreUnauthorized = true;
+          throw new Error('Session expired — sign in to load more results.');
+        }
         throw new Error(
           await responseError(response, 'Could not load more results.'),
         );
       }
+      clearSessionExpired();
+      loadMoreUnauthorized = false;
       const payload = (await response.json()) as SearchResponse;
       if (sequence !== searchSequence) return;
       if (payload.sort === 'recent' || payload.sort === 'relevance') {
@@ -1079,6 +1134,103 @@
       : null,
   );
 
+  let searchFeedFormat = $state<SyndicationFormat>('rss');
+  let copiedSearchHeaderFeed = $state(false);
+  let copiedSavedSearchFeedId = $state<string | null>(null);
+
+  const effectiveFeedSearchQuery = $derived(
+    (searched ? activeSearchQuery : currentBuiltQuery).trim(),
+  );
+
+  const activeSearchFeedUrl = $derived.by(() => {
+    const origin = pageStore.url.origin || 'http://localhost:3000';
+    if (loadedSavedSearchId) {
+      return buildSyndicationUrl(origin, {
+        stream: 'search',
+        format: searchFeedFormat,
+        searchId: loadedSavedSearchId,
+      });
+    }
+    if (effectiveFeedSearchQuery) {
+      return buildSyndicationUrl(origin, {
+        stream: 'search',
+        format: searchFeedFormat,
+        query: effectiveFeedSearchQuery,
+        sort: effectiveSort,
+      });
+    }
+    return null;
+  });
+
+  const searchTokensBuilderHref = $derived(
+    buildTokensSettingsHref({
+      stream: 'search',
+      format: searchFeedFormat,
+      searchId: loadedSavedSearchId,
+      query: loadedSavedSearchId ? null : effectiveFeedSearchQuery || null,
+      sort: loadedSavedSearchId ? null : effectiveSort,
+    }),
+  );
+
+  async function copySearchClipboardText(value: string): Promise<boolean> {
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(value);
+        return true;
+      } catch {
+        // Fall through to textarea fallback.
+      }
+    }
+    if (typeof document === 'undefined') return false;
+    try {
+      const textarea = document.createElement('textarea');
+      textarea.value = value;
+      textarea.setAttribute('readonly', 'true');
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.select();
+      const copied = document.execCommand('copy');
+      document.body.removeChild(textarea);
+      return copied;
+    } catch {
+      return false;
+    }
+  }
+
+  async function copyActiveSearchFeedUrl(): Promise<void> {
+    if (!activeSearchFeedUrl) return;
+    const copied = await copySearchClipboardText(activeSearchFeedUrl);
+    if (copied) {
+      copiedSearchHeaderFeed = true;
+      statusAnnouncement = 'Copied outbound search feed URL to clipboard.';
+      setTimeout(() => {
+        copiedSearchHeaderFeed = false;
+      }, 2500);
+    }
+  }
+
+  async function copySavedSearchRowFeedUrl(
+    savedSearch: SavedSearchItem,
+  ): Promise<void> {
+    const origin = pageStore.url.origin || 'http://localhost:3000';
+    const feedUrl = buildSyndicationUrl(origin, {
+      stream: 'search',
+      format: searchFeedFormat,
+      searchId: savedSearch.id,
+    });
+    const copied = await copySearchClipboardText(feedUrl);
+    if (copied) {
+      copiedSavedSearchFeedId = savedSearch.id;
+      statusAnnouncement = `Copied outbound feed URL for ${savedSearch.name}.`;
+      setTimeout(() => {
+        if (copiedSavedSearchFeedId === savedSearch.id) {
+          copiedSavedSearchFeedId = null;
+        }
+      }, 2500);
+    }
+  }
+
   function isSavedSearchCurrentlyLoaded(
     candidate: Pick<SavedSearchItem, 'query' | 'sort'> & { id?: string },
   ): boolean {
@@ -1130,6 +1282,15 @@
         }),
       });
       if (!response.ok) {
+        if (response.status === 401) {
+          markSessionExpired();
+          savedSearchUnauthorized = true;
+          savedSearchError =
+            'Session expired — sign in to manage saved searches.';
+          savedSearchErrorId = null;
+          savedSearchErrorField = 'form';
+          return;
+        }
         const failed = await savedSearchResponseError(
           response,
           'Could not save this search.',
@@ -1139,6 +1300,7 @@
         savedSearchErrorField = failed.field;
         return;
       }
+      clearSessionExpired();
       const payload = (await response.json()) as {
         search?: Partial<SavedSearchItem>;
       };
@@ -1222,6 +1384,16 @@
         body: JSON.stringify({ id, ...updates }),
       });
       if (!response.ok) {
+        if (response.status === 401) {
+          markSessionExpired();
+          savedSearchUnauthorized = true;
+          savedSearchError =
+            'Session expired — sign in to manage saved searches.';
+          savedSearchErrorId = id;
+          savedSearchErrorField = 'form';
+          statusAnnouncement = '';
+          return null;
+        }
         if (response.status === 404) {
           void loadSavedSearches();
         }
@@ -1235,6 +1407,7 @@
         statusAnnouncement = '';
         return null;
       }
+      clearSessionExpired();
       const payload = (await response.json()) as {
         search?: Partial<SavedSearchItem>;
       };
@@ -1342,6 +1515,16 @@
         body: JSON.stringify({ id }),
       });
       if (!response.ok) {
+        if (response.status === 401) {
+          markSessionExpired();
+          savedSearchUnauthorized = true;
+          savedSearchError =
+            'Session expired — sign in to manage saved searches.';
+          savedSearchErrorId = id;
+          savedSearchErrorField = 'form';
+          statusAnnouncement = '';
+          return;
+        }
         if (response.status === 404) {
           void loadSavedSearches();
         }
@@ -1355,6 +1538,7 @@
         statusAnnouncement = '';
         return;
       }
+      clearSessionExpired();
       savedSearches = savedSearches.filter((search) => search.id !== id);
       if (editingSavedSearchId === id) {
         editingSavedSearchId = null;
@@ -1807,6 +1991,7 @@
     eyebrow="Search your library"
     title="Search"
     subtitle="Find stories by title, source, summary, or full article text."
+    showQuickJump={false}
   >
     {#snippet badges()}
       <details class="mt-3 max-w-2xl text-sm text-surface-300">
@@ -1844,6 +2029,34 @@
           </code>.
         </p>
       </details>
+    {/snippet}
+    {#snippet actions()}
+      <select
+        id="search-feed-format"
+        aria-label="Search feed format"
+        bind:value={searchFeedFormat}
+        class="select glass-input h-9 !w-auto pr-8 pl-2.5 py-0 text-xs"
+      >
+        <option value="rss">RSS 2.0</option>
+        <option value="atom">Atom 1.0</option>
+        <option value="json">JSON Feed</option>
+      </select>
+      {#if activeSearchFeedUrl}
+        <button
+          type="button"
+          data-copy-search-feed
+          class="btn preset-tonal h-9 px-3 text-xs"
+          onclick={() => void copyActiveSearchFeedUrl()}
+        >
+          {copiedSearchHeaderFeed ? 'Copied feed URL' : 'Copy feed URL'}
+        </button>
+      {/if}
+      <a
+        href={searchTokensBuilderHref}
+        class="btn preset-tonal h-9 px-3 text-xs"
+      >
+        Tokens &amp; feeds
+      </a>
     {/snippet}
   </StreamHeader>
 
@@ -2219,6 +2432,9 @@
           role="alert"
         >
           {savedSearchError}
+          {#if savedSearchUnauthorized}
+            <a href={signInHref} class="ml-2 underline">Sign in</a>
+          {/if}
         </p>
       {/if}
       {#if savedSearches.length > 0}
@@ -2446,6 +2662,20 @@
                         )}
                     />
                     <button
+                      type="button"
+                      data-saved-search-feed={savedSearch.id}
+                      class="btn preset-tonal h-8 px-3 text-xs"
+                      aria-label={copiedSavedSearchFeedId === savedSearch.id
+                        ? `Copied feed for ${savedSearch.name}`
+                        : `Copy feed for ${savedSearch.name}`}
+                      onclick={() =>
+                        void copySavedSearchRowFeedUrl(savedSearch)}
+                    >
+                      {copiedSavedSearchFeedId === savedSearch.id
+                        ? 'Copied feed'
+                        : 'Copy feed'}
+                    </button>
+                    <button
                       id="saved-search-edit-{savedSearch.id}"
                       type="button"
                       class="btn preset-tonal h-8 px-3 text-xs"
@@ -2477,6 +2707,9 @@
                   role="alert"
                 >
                   {savedSearchError}
+                  {#if savedSearchUnauthorized}
+                    <a href={signInHref} class="ml-2 underline">Sign in</a>
+                  {/if}
                 </p>
               {/if}
             </div>
@@ -2501,20 +2734,28 @@
   {/if}
 
   {#if errorMessage}
-    <div class="glass-card p-8 text-center">
+    <div
+      class="glass-card p-8 text-center"
+      data-search-signin-notice={searchUnauthorized ? '' : undefined}
+    >
       <p class="text-lg font-semibold text-error-300" role="alert">
         {errorMessage}
       </p>
-      <button
-        class="btn preset-tonal mt-4"
-        type="button"
-        onclick={() => {
-          resetSearchScrollAndSnapshot();
-          void runSearch();
-        }}
-      >
-        Try again
-      </button>
+      <div class="mt-4 flex flex-wrap items-center justify-center gap-3">
+        {#if searchUnauthorized}
+          <a href={signInHref} class="btn preset-filled-primary-500">Sign in</a>
+        {/if}
+        <button
+          class="btn preset-tonal"
+          type="button"
+          onclick={() => {
+            resetSearchScrollAndSnapshot();
+            void runSearch();
+          }}
+        >
+          Try again
+        </button>
+      </div>
     </div>
   {:else if loading}
     <div
@@ -2629,15 +2870,22 @@
       emptyCtaLabel="Return to the feed"
     />
     {#if nextCursor}
-      <PaginationControl
-        bind:buttonEl={loadMoreButtonEl}
-        label="Load more results"
-        busyLabel="Loading…"
-        busyAnnouncement="Loading more search results."
-        busy={loadingMore}
-        error={loadMoreError}
-        onActivate={(button) => loadMoreSearch(button)}
-      />
+      <div class="flex flex-col items-center gap-2">
+        <PaginationControl
+          bind:buttonEl={loadMoreButtonEl}
+          label="Load more results"
+          busyLabel="Loading…"
+          busyAnnouncement="Loading more search results."
+          busy={loadingMore}
+          error={loadMoreError}
+          onActivate={(button) => loadMoreSearch(button)}
+        />
+        {#if loadMoreUnauthorized}
+          <a href={signInHref} class="btn btn-sm preset-filled-primary-500">
+            Sign in
+          </a>
+        {/if}
+      </div>
     {/if}
   {/if}
 </div>

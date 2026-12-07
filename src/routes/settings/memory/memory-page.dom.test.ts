@@ -1,0 +1,202 @@
+import { flushSync, mount, tick, unmount } from 'svelte';
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest';
+import { createTestDb, type TestDbHandle } from '#lib/server/db/test-db.ts';
+import { setupDomTestEnv, type DomTestEnv } from '#lib/test-utils/dom.ts';
+import { createReactiveBox } from '#lib/test-utils/reactive-props.svelte.ts';
+
+const navMocks = vi.hoisted(() => ({
+  invalidateAll: vi.fn(async () => undefined),
+}));
+
+const csrfMocks = vi.hoisted(() => ({
+  fetchWithCsrf: vi.fn(),
+}));
+
+vi.mock('$app/navigation', () => ({
+  invalidateAll: navMocks.invalidateAll,
+}));
+
+vi.mock('#lib/client/csrf.ts', () => ({
+  fetchWithCsrf: csrfMocks.fetchWithCsrf,
+}));
+
+import MemoryPage from './+page.svelte';
+import { load } from './+page.server';
+import type { PageData } from './$types';
+import { applySettingsMutation } from '#lib/server/settings.ts';
+import { getDb } from '#lib/server/db/index.ts';
+
+describe('/settings/memory optimistic mixed-polarity parity', () => {
+  let testDb: TestDbHandle;
+  let domEnv: DomTestEnv;
+  let mounted: Record<string, unknown> | null = null;
+
+  beforeAll(() => {
+    testDb = createTestDb('feed-me-maybe-memory-dom-');
+  });
+
+  beforeEach(() => {
+    testDb.reset();
+    domEnv = setupDomTestEnv();
+    navMocks.invalidateAll.mockReset();
+    navMocks.invalidateAll.mockImplementation(async () => undefined);
+    csrfMocks.fetchWithCsrf.mockReset();
+    csrfMocks.fetchWithCsrf.mockImplementation(
+      async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          key: string;
+          value: string;
+        };
+        const result = applySettingsMutation(body.key, body.value);
+        return new Response(JSON.stringify(result), {
+          status: result.success ? 200 : 400,
+          headers: { 'content-type': 'application/json' },
+        });
+      },
+    );
+  });
+
+  afterEach(() => {
+    if (mounted) {
+      unmount(mounted);
+      mounted = null;
+    }
+    domEnv.cleanup();
+  });
+
+  afterAll(() => {
+    testDb.cleanup();
+  });
+
+  function normalizedText(root: Element | null): string {
+    return (root?.textContent ?? '').replace(/\s+/g, ' ').trim();
+  }
+
+  it('matches server reload output on optimistic mixed-polarity delete and restore', async () => {
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO user_preference_memory
+         (id, label, type, polarity, strength, raw_mass, evidence_count, last_reinforced, explanation, created_at)
+       VALUES
+         ('obit-pos', 'negative_filter:obituary', 'negative_filter', 'positive', 1.0, 1.6, 5, ?, 'Boosted tributes.', ?),
+         ('obit-neg', 'negative_filter:obituary', 'negative_filter', 'negative', 1.0, 1.35, 3, ?, 'Hid routine notices.', ?)`,
+    ).run(now, now, now, now);
+
+    const initialData = (await load({
+      locals: { sessionId: 'test-session' },
+    } as never)) as PageData;
+    const dataBox = createReactiveBox(initialData);
+
+    mounted = mount(MemoryPage, {
+      target: domEnv.container,
+      props: {
+        get data() {
+          return dataBox.current;
+        },
+      },
+    });
+    flushSync();
+
+    expect(normalizedText(domEnv.container)).toContain(
+      '25% net strength · 5 positive · 3 negative',
+    );
+
+    // 1. Delete mixed-polarity rule optimistically (invalidateAll stays a no-op first)
+    const deleteBtn = domEnv.document.getElementById('delete-pref-obit-pos');
+    expect(deleteBtn).not.toBeNull();
+    deleteBtn?.dispatchEvent(
+      new domEnv.window.Event('click', { bubbles: true }),
+    );
+    await tick();
+    flushSync();
+
+    const confirmBtn = domEnv.document.getElementById(
+      'confirm-delete-pref-obit-pos',
+    );
+    expect(confirmBtn).not.toBeNull();
+    confirmBtn?.dispatchEvent(
+      new domEnv.window.Event('click', { bubbles: true }),
+    );
+    await vi.waitFor(() => {
+      expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledTimes(1);
+      expect(
+        domEnv.document.getElementById('restore-pref-obit-pos'),
+      ).not.toBeNull();
+    });
+    flushSync();
+
+    const optimisticArchivedText = normalizedText(
+      domEnv.document.querySelector(
+        'section[aria-labelledby="archived-preferences-heading"]',
+      ),
+    );
+    expect(optimisticArchivedText).toContain('Archived Preferences (1)');
+    expect(optimisticArchivedText).toContain('Content Filter (Allowed)');
+    expect(optimisticArchivedText).toContain(
+      '25% net strength · 5 positive · 3 negative',
+    );
+
+    // Compare against server reload
+    const reloadedAfterDelete = (await load({
+      locals: { sessionId: 'test-session' },
+    } as never)) as PageData;
+    dataBox.current = reloadedAfterDelete;
+    flushSync();
+
+    const serverArchivedText = normalizedText(
+      domEnv.document.querySelector(
+        'section[aria-labelledby="archived-preferences-heading"]',
+      ),
+    );
+    expect(optimisticArchivedText).toBe(serverArchivedText);
+
+    // 2. Restore mixed-polarity rule optimistically and compare against server reload
+    const restoreBtn = domEnv.document.getElementById('restore-pref-obit-pos');
+    expect(restoreBtn).not.toBeNull();
+    restoreBtn?.dispatchEvent(
+      new domEnv.window.Event('click', { bubbles: true }),
+    );
+    await vi.waitFor(() => {
+      expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledTimes(2);
+      expect(
+        domEnv.document.getElementById('delete-pref-obit-pos'),
+      ).not.toBeNull();
+    });
+    flushSync();
+
+    expect(
+      domEnv.document.querySelector(
+        'section[aria-labelledby="archived-preferences-heading"]',
+      ),
+    ).toBeNull();
+    const optimisticActiveText = normalizedText(
+      domEnv.document.querySelector(
+        'section[aria-labelledby="primary-preferences-heading"]',
+      ),
+    );
+
+    const reloadedAfterRestore = (await load({
+      locals: { sessionId: 'test-session' },
+    } as never)) as PageData;
+    dataBox.current = reloadedAfterRestore;
+    flushSync();
+
+    const serverActiveText = normalizedText(
+      domEnv.document.querySelector(
+        'section[aria-labelledby="primary-preferences-heading"]',
+      ),
+    );
+    expect(optimisticActiveText).toBe(serverActiveText);
+  });
+});

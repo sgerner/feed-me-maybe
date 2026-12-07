@@ -5,8 +5,10 @@ import {
   createSession,
   destroySession,
   getSessionCookieName,
+  markPostLoginReaderReturn,
   setSessionCookie,
 } from '#lib/server/auth/session.ts';
+import { withPostLoginReaderGate } from '#lib/redirect.ts';
 import { safeReturnTo } from '#lib/server/auth/redirect.ts';
 import {
   consumeLoginAttempt,
@@ -59,9 +61,11 @@ export const POST: RequestHandler = async ({
   resetLoginAttempts(getSafeClientAddress(getClientAddress));
   const sessionCookieHeader = setSessionCookie(session.id, { url, request });
   const csrfCookieHeader = setCsrfCookie(createCsrfToken(), { url, request });
-  const returnTo = safeReturnTo(
+  const rawReturnTo = safeReturnTo(
     body.returnTo ?? url.searchParams.get('returnTo'),
   );
+  markPostLoginReaderReturn(session.id, rawReturnTo);
+  const returnTo = withPostLoginReaderGate(rawReturnTo);
   const headers = new Headers({
     'Content-Type': 'application/json',
     'Cache-Control': 'no-store',

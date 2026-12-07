@@ -1,3 +1,8 @@
+import {
+  clearSessionExpired,
+  markSessionExpired,
+} from '#lib/client/session-auth.ts';
+
 export type PaginatableArticle = {
   id: string;
 };
@@ -112,8 +117,12 @@ export async function fetchNextArticlesPage<T extends PaginatableArticle>(
       options.signal ? { signal: options.signal } : undefined,
     );
     if (!response.ok) {
+      if (response.status === 401) {
+        markSessionExpired();
+      }
       return { ok: false, status: response.status };
     }
+    clearSessionExpired();
 
     const payload = (await response.json()) as {
       articles?: unknown;
@@ -180,8 +189,12 @@ export async function fetchNextArticlesPage<T extends PaginatableArticle>(
       options.signal ? { signal: options.signal } : undefined,
     );
     if (!response.ok) {
+      if (response.status === 401) {
+        markSessionExpired();
+      }
       return { ok: false, status: response.status };
     }
+    clearSessionExpired();
 
     const payload = (await response.json()) as {
       articles?: unknown;
@@ -304,6 +317,9 @@ export async function restoreArticlesThroughPage<T extends PaginatableArticle>(
         signal ? { signal } : undefined,
       );
       if (!response.ok) {
+        if (response.status === 401) {
+          markSessionExpired();
+        }
         return {
           articles: currentArticles,
           page: currentPage,
@@ -312,6 +328,7 @@ export async function restoreArticlesThroughPage<T extends PaginatableArticle>(
           error: true,
         };
       }
+      clearSessionExpired();
 
       const payload = (await response.json()) as {
         articles?: unknown;

@@ -9,14 +9,73 @@ updates:
     groups:
       npm-production:
         dependency-type: production
+        patterns:
+          - '*'
+        update-types:
+          - minor
+          - patch
+      npm-framework:
+        dependency-type: development
+        patterns:
+          - '@skeletonlabs/skeleton'
+          - '@sveltejs/*'
+          - '@tailwindcss/*'
+          - '@vite-pwa/*'
+          - svelte
+          - 'tailwindcss*'
+          - vite
         update-types:
           - minor
           - patch
       npm-development:
         dependency-type: development
+        patterns:
+          - '*'
+        exclude-patterns:
+          - '@skeletonlabs/skeleton'
+          - '@sveltejs/*'
+          - '@tailwindcss/*'
+          - '@vite-pwa/*'
+          - eslint-plugin-svelte
+          - prettier
+          - prettier-plugin-svelte
+          - svelte
+          - svelte-check
+          - 'tailwindcss*'
+          - vite
         update-types:
           - minor
           - patch
+      sveltekit-major:
+        dependency-type: development
+        patterns:
+          - '@sveltejs/*'
+          - '@vite-pwa/*'
+        update-types:
+          - major
+      eslint-major:
+        dependency-type: development
+        patterns:
+          - '@eslint/js'
+          - eslint
+          - typescript-eslint
+        update-types:
+          - major
+      tailwind-major:
+        dependency-type: development
+        patterns:
+          - '@skeletonlabs/skeleton'
+          - '@tailwindcss/*'
+          - 'tailwindcss*'
+        update-types:
+          - major
+      drizzle-major:
+        dependency-type: development
+        patterns:
+          - drizzle-kit
+          - drizzle-orm
+        update-types:
+          - major
     # Ignore TypeScript 7+ until @typescript-eslint/parser and svelte-check add support
     ignore:
       - dependency-name: typescript

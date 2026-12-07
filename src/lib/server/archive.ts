@@ -1941,6 +1941,51 @@ function prepareDocumentMediaForExtraction(document: ParsedDocument): void {
   promoteLazyMediaAttributesInSubtree(document, document);
 }
 
+function evaluateCssSelectorOnDocument(
+  document: ParsedDocument,
+  pageUrl: string,
+  normalizedCss: string,
+  originalUrl?: string,
+): { selectorMatches: number; content: string | null } | null {
+  try {
+    const matches = Array.from(document.querySelectorAll(normalizedCss));
+    if (matches.length === 0) {
+      return { selectorMatches: 0, content: null };
+    }
+
+    const topLevelMatches = filterTopLevelMatches(matches);
+    const matchCount = topLevelMatches.length;
+    const prunedFragments = topLevelMatches
+      .map((element) => serializePrunedSelectorMatch(element))
+      .filter(Boolean);
+    if (prunedFragments.length === 0) {
+      return { selectorMatches: matchCount, content: null };
+    }
+
+    const combinedHtml = prunedFragments.join('\n');
+    if (!combinedHtml.trim()) {
+      return { selectorMatches: matchCount, content: null };
+    }
+
+    const content = normalizeContent(combinedHtml, pageUrl, originalUrl);
+    if (
+      !content.trim() ||
+      plainTextLength(content) < MIN_CSS_SELECTOR_TEXT_LENGTH ||
+      isCloudflareChallenge(content) ||
+      isGarbageContent(content)
+    ) {
+      return { selectorMatches: matchCount, content: null };
+    }
+
+    return {
+      selectorMatches: matchCount,
+      content,
+    };
+  } catch {
+    return null;
+  }
+}
+
 function extractFromDocumentWithCssSelector(
   document: ParsedDocument,
   pageUrl: string,
@@ -1953,42 +1998,22 @@ function extractFromDocumentWithCssSelector(
     return null;
   }
 
-  try {
-    prepareDocumentMediaForExtraction(document);
-    const matches = Array.from(
-      document.querySelectorAll(validation.normalized),
-    );
-    if (matches.length === 0) {
-      return null;
-    }
-
-    const topLevelMatches = filterTopLevelMatches(matches);
-    const combinedHtml = topLevelMatches
-      .map((element) => serializePrunedSelectorMatch(element))
-      .filter(Boolean)
-      .join('\n');
-    if (!combinedHtml.trim()) {
-      return null;
-    }
-
-    const content = normalizeContent(combinedHtml, pageUrl, originalUrl);
-    if (
-      !content.trim() ||
-      plainTextLength(content) < MIN_CSS_SELECTOR_TEXT_LENGTH ||
-      isCloudflareChallenge(content) ||
-      isGarbageContent(content)
-    ) {
-      return null;
-    }
-
-    return {
-      title: resolveTitle(),
-      content,
-      selectorMatched: true,
-    };
-  } catch {
+  prepareDocumentMediaForExtraction(document);
+  const evaluated = evaluateCssSelectorOnDocument(
+    document,
+    pageUrl,
+    validation.normalized,
+    originalUrl,
+  );
+  if (!evaluated || !evaluated.content) {
     return null;
   }
+
+  return {
+    title: resolveTitle(),
+    content: evaluated.content,
+    selectorMatched: true,
+  };
 }
 
 function stripRemovedElements(
@@ -2119,26 +2144,16 @@ export function previewHtmlWithSelectors(
   let selectorContent: string | null = null;
 
   if (normalizedCss) {
-    try {
-      const matches = Array.from(document.querySelectorAll(normalizedCss));
-      const topLevelMatches = filterTopLevelMatches(matches);
-      selectorMatches = topLevelMatches.length;
-
-      if (topLevelMatches.length > 0) {
-        const combinedHtml = topLevelMatches
-          .map((element) => element.outerHTML || element.innerHTML || '')
-          .filter(Boolean)
-          .join('\n');
-        if (combinedHtml.trim()) {
-          const normalized = normalizeContent(combinedHtml, pageUrl);
-          if (normalized.trim() && !isGarbageContent(normalized)) {
-            selectorContent = normalized;
-          }
-        }
-      }
-    } catch {
+    const evaluated = evaluateCssSelectorOnDocument(
+      document,
+      pageUrl,
+      normalizedCss,
+    );
+    if (!evaluated) {
       return null;
     }
+    selectorMatches = evaluated.selectorMatches;
+    selectorContent = evaluated.content;
   }
 
   if (selectorContent !== null) {
@@ -2161,6 +2176,7 @@ export function previewHtmlWithSelectors(
   if (
     !readability ||
     !readability.content.trim() ||
+    isCloudflareChallenge(readability.content) ||
     isGarbageContent(readability.content)
   ) {
     return null;

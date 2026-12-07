@@ -90,11 +90,6 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   }
 
   const db = getDb();
-  const feedCols = new Set(
-    (
-      db.prepare('PRAGMA table_info(feeds)').all() as Array<{ name: string }>
-    ).map((col) => col.name),
-  );
   const existing = db
     .prepare(
       `SELECT url, title, custom_title, source_type, enabled, use_proxy, fetch_full_text, css_selector, remove_selector, auth_username, auth_password, cookie_header, user_agent, poll_interval_mins, error_count, last_error, poll_suspended_reason, redirected_from_url FROM feeds WHERE id = ?`,
@@ -909,6 +904,13 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
           crossesOrigin = true;
         }
         if (crossesOrigin && !targetOriginAuthorized) {
+          const feedCols = new Set(
+            (
+              db.prepare('PRAGMA table_info(feeds)').all() as Array<{
+                name: string;
+              }>
+            ).map((col) => col.name),
+          );
           if (
             feedCols.has('auth_username') &&
             body.auth_username === undefined &&
@@ -1105,16 +1107,18 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
 
   const now = Date.now();
   const disabledNow = Boolean(existing.enabled) && !nextEnabled;
+  const selectorBackfillWhenSummaryOnly =
+    !nextFetchFullText &&
+    ((cssSelectorChanged && Boolean(nextCssSelector)) ||
+      (removeSelectorChanged &&
+        (Boolean(nextCssSelector) || Boolean(nextRemoveSelector))));
   const shouldForceOverwriteBackfill =
     nextEnabled &&
     !disabledNow &&
     !fullTextDisabledNow &&
     (reloadArticles ||
-      (removeSelectorChanged &&
-        body.fetch_full_text !== false &&
-        (nextFetchFullText ||
-          Boolean(nextCssSelector) ||
-          Boolean(nextRemoveSelector))));
+      (removeSelectorChanged && nextFetchFullText) ||
+      selectorBackfillWhenSummaryOnly);
   updates.push('updated_at = ?');
   values.push(now);
   values.push(params.id);
@@ -1150,6 +1154,30 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
           }
         }
 
+        if (
+          !disabledNow &&
+          !fullTextDisabledNow &&
+          (cssSelectorChanged ||
+            removeSelectorChanged ||
+            useProxyChanged ||
+            authOrHeadersChanged ||
+            recoveredUnreadableSuspension)
+        ) {
+          stampLegacyCrawlJobSettingsForFeed(
+            params.id,
+            {
+              cssSelector: existing.css_selector,
+              removeSelector: existing.remove_selector,
+              useProxy: existing.use_proxy,
+              authUsername: existing.auth_username,
+              authPassword: existing.auth_password,
+              cookieHeader: existing.cookie_header,
+              pollSuspendedReason: existing.poll_suspended_reason,
+            },
+            db,
+          );
+        }
+
         if (!disabledNow && shouldClearCrawlTombstonesForAuth) {
           clearFailedArticleCrawlTombstonesForFeed(params.id, {
             now,
@@ -1174,10 +1202,27 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
                  started_at = NULL,
                  scheduled_at = NULL
              WHERE type = ?
+               AND status IN ('queued', 'processing')
                AND status = 'queued'
-               AND json_valid(payload) = 1
-               AND json_extract(payload, '$.feedId') = ?`,
+               AND CASE WHEN json_valid(payload) = 1
+                        THEN json_extract(payload, '$.feedId') END = ?`,
           ).run(now, FEED_FETCH_JOB_TYPE, params.id);
+          db.prepare(
+            `UPDATE jobs
+             SET result = CASE
+                   WHEN json_valid(result) = 1 THEN json_set(result, '$.reason', 'superseded')
+                   ELSE '{"reason":"superseded"}'
+                 END
+             WHERE type = ?
+               AND status = 'failed'
+               AND json_valid(payload) = 1
+               AND json_extract(payload, '$.feedId') = ?
+               AND COALESCE(
+                     CASE WHEN json_valid(result) = 1
+                          THEN CAST(json_extract(result, '$.retryAt') AS INTEGER) END,
+                     0
+                   ) > ?`,
+          ).run(FEED_FETCH_JOB_TYPE, params.id, now);
         }
 
         if (urlChanged) {
@@ -1213,7 +1258,15 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
             });
           }
           if (shouldForceOverwriteBackfill) {
-            queuedCrawls = enqueueFeedCrawlBackfill(params.id, { now });
+            clearFailedArticleCrawlTombstonesForFeed(params.id, {
+              now,
+              force: reloadArticles,
+              preserveCompleted: Boolean(
+                authOrHeadersChanged || recoveredUnreadableSuspension,
+              ),
+              db,
+            });
+            queuedCrawls = enqueueFeedCrawlBackfill(params.id, { now, db });
           } else if (
             nextEnabled &&
             nextFetchFullText &&
@@ -1224,30 +1277,12 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
               recoveredUnreadableSuspension ||
               shouldClearCrawlTombstonesForAuth)
           ) {
-            if (
-              cssSelectorChanged ||
-              useProxyChanged ||
-              authOrHeadersChanged ||
-              recoveredUnreadableSuspension
-            ) {
-              stampLegacyCrawlJobSettingsForFeed(
-                params.id,
-                {
-                  cssSelector: existing.css_selector,
-                  useProxy: existing.use_proxy,
-                  authUsername: existing.auth_username,
-                  authPassword: existing.auth_password,
-                  cookieHeader: existing.cookie_header,
-                  pollSuspendedReason: existing.poll_suspended_reason,
-                },
-                db,
-              );
-            }
             const unreadQueued = enqueueUnreadStubCrawlsForFeed(params.id, {
               now,
               clearTombstones: Boolean(
                 fullTextEnabledNow ||
                 cssSelectorChanged ||
+                useProxyChanged ||
                 authOrHeadersChanged ||
                 recoveredUnreadableSuspension ||
                 shouldClearCrawlTombstonesForAuth,
@@ -1258,10 +1293,11 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
               reextractUnauthenticatedCrawls: Boolean(
                 authOrHeadersChanged || recoveredUnreadableSuspension,
               ),
+              db,
             });
             const retriedFailed =
               authOrHeadersChanged || recoveredUnreadableSuspension
-                ? retryFailedArticleCrawlsForFeed(params.id, { now })
+                ? retryFailedArticleCrawlsForFeed(params.id, { now, db })
                 : 0;
             queuedCrawls = unreadQueued + retriedFailed;
           }
@@ -1290,7 +1326,15 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
       });
     }
     if (shouldForceOverwriteBackfill && urlChanged) {
-      queuedCrawls = enqueueFeedCrawlBackfill(params.id, { now });
+      clearFailedArticleCrawlTombstonesForFeed(params.id, {
+        now,
+        force: reloadArticles,
+        preserveCompleted: Boolean(
+          authOrHeadersChanged || recoveredUnreadableSuspension,
+        ),
+        db,
+      });
+      queuedCrawls = enqueueFeedCrawlBackfill(params.id, { now, db });
     } else if (
       urlChanged &&
       nextEnabled &&
@@ -1305,11 +1349,13 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         clearTombstones: Boolean(
           fullTextEnabledNow ||
           cssSelectorChanged ||
+          useProxyChanged ||
           shouldClearCrawlTombstonesForAuth,
         ),
         reextractCrawledWithSelector: Boolean(
           cssSelectorChanged && nextCssSelector,
         ),
+        db,
       });
     }
   } catch (error) {
@@ -1340,7 +1386,8 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
       resumedSuspended ||
       fullTextEnabledNow ||
       fullTextDisabledNow ||
-      (nextFetchFullText && cssSelectorChanged) ||
+      ((nextFetchFullText || Boolean(nextCssSelector)) && cssSelectorChanged) ||
+      (nextFetchFullText && removeSelectorChanged) ||
       shouldForceOverwriteBackfill ||
       queuedCrawls > 0) &&
     nextEnabled
