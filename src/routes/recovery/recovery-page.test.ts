@@ -66,6 +66,16 @@ const memory = vi.hoisted(() => {
       for (const key of removed) store.delete(key);
       for (const record of records) store.set(keyFor(record), record);
     },
+    async settleOutboxReplay(
+      updated: Array<{ id: string }>,
+      removedIds: string[],
+    ) {
+      const store = stores.get('outbox')!;
+      for (const id of removedIds) store.delete(id);
+      for (const mutation of updated) {
+        if (store.has(mutation.id)) store.set(mutation.id, mutation);
+      }
+    },
   };
 });
 
@@ -77,6 +87,7 @@ import {
   cacheArticles,
   enqueueOfflineMutations,
   getCachedArticles,
+  installOfflineSync,
   reconcileArticlesWithOfflineState,
   resolveOfflineHideReason,
 } from '#lib/offline/index.ts';
@@ -526,11 +537,15 @@ describe('/recovery +page.svelte restores beyond the 100-item cached slice', () 
         'export const hasMutationWatermarkPayload = () => false;',
         'export const extractMutationWatermarkMetadata = () => ({});',
         'export const recordMutationWatermarkAndRefreshIfRolledBack = async () => {};',
+        'export const applyCompensatingUndoToRecoveryArticle = (...args) => globalThis.__recoveryPageTestMocks.recoveryClient.applyCompensatingUndoToRecoveryArticle(...args);',
+        'export const buildCompensatingRecoveryUndoMutations = (...args) => globalThis.__recoveryPageTestMocks.recoveryClient.buildCompensatingRecoveryUndoMutations(...args);',
         'export const buildRecoveryUrlSearch = (...args) => globalThis.__recoveryPageTestMocks.recoveryClient.buildRecoveryUrlSearch(...args);',
         'export const compareRecoveryOrder = (...args) => globalThis.__recoveryPageTestMocks.recoveryClient.compareRecoveryOrder(...args);',
         'export const describeRecoveryEmptyState = (...args) => globalThis.__recoveryPageTestMocks.recoveryClient.describeRecoveryEmptyState(...args);',
         'export const effectiveHideReason = (...args) => globalThis.__recoveryPageTestMocks.recoveryClient.effectiveHideReason(...args);',
         'export const EMPTY_COUNTS = globalThis.__recoveryPageTestMocks.recoveryClient.EMPTY_COUNTS;',
+        'export const isTransientHttpStatus = (...args) => globalThis.__recoveryPageTestMocks.recoveryClient.isTransientHttpStatus(...args);',
+        'export const isTransientNetworkError = (...args) => globalThis.__recoveryPageTestMocks.recoveryClient.isTransientNetworkError(...args);',
         'export const mapCachedToRecoveryArticle = (...args) => globalThis.__recoveryPageTestMocks.recoveryClient.mapCachedToRecoveryArticle(...args);',
         'export const matchesActiveReason = (...args) => globalThis.__recoveryPageTestMocks.recoveryClient.matchesActiveReason(...args);',
         'export const matchesActiveRecoveryFilter = (...args) => globalThis.__recoveryPageTestMocks.recoveryClient.matchesActiveRecoveryFilter(...args);',
@@ -1995,5 +2010,393 @@ describe('/recovery +page.svelte restores beyond the 100-item cached slice', () 
     } finally {
       mainEl.remove();
     }
+  });
+
+  it('queues all 500 batch restores in outbox during HTTP 401 and HTTP 503 and replays all 500 cleanly via installOfflineSync', async () => {
+    const allItems = Array.from({ length: 500 }, (_, i) =>
+      makeRecoveryArticle(i),
+    );
+    Object.defineProperty(dom.document, 'visibilityState', {
+      value: 'visible',
+      configurable: true,
+    });
+
+    for (const status of [401, 503] as const) {
+      memory.reset();
+      await activateOfflineUser('reader');
+      toastCalls.length = 0;
+      mocks.redirectToLoginOnUnauthorized.mockClear();
+
+      mocks.fetchWithCsrf.mockImplementation(
+        async (url: string, init?: RequestInit) => {
+          if (url.startsWith('/api/article-state/recovery')) {
+            return Response.json({
+              articles: allItems,
+              nextCursor: null,
+              reasonCounts: {
+                actionable: 500,
+                all: 500,
+                preference_model: 334,
+                manual_hide: 166,
+                rejected: 0,
+                hide_on_open: 0,
+              },
+              feeds: [
+                {
+                  id: 'feed-alpha',
+                  title: 'Alpha Tech',
+                  enabled: true,
+                  count: 500,
+                },
+              ],
+            });
+          }
+          if (url === '/api/article-state' && init?.method === 'POST') {
+            return new Response(
+              JSON.stringify({
+                error: status === 401 ? 'Unauthorized' : 'Service unavailable',
+              }),
+              {
+                status,
+                headers: { 'Content-Type': 'application/json' },
+              },
+            );
+          }
+          throw new Error(`Unexpected fetch: ${url}`);
+        },
+      );
+
+      const target = dom.document.getElementById('app')!;
+      target.innerHTML = '';
+      mountedInstance = svelteClient.mount(RecoveryPageComponent, {
+        target,
+        context: new Map([['refreshFeedSidebar', vi.fn()]]),
+      }) as Record<string, unknown>;
+      await flushUi();
+
+      expect(target.querySelectorAll('article')).toHaveLength(500);
+
+      (
+        target.querySelector('#select-all-recovery') as HTMLInputElement
+      ).click();
+      await flushUi();
+      expect(
+        (target.querySelector('#batch-restore-button') as HTMLButtonElement)
+          .textContent,
+      ).toContain('Restore selected (500)');
+
+      (
+        target.querySelector('#batch-restore-button') as HTMLButtonElement
+      ).click();
+      await flushUi();
+
+      const queued = (await memory.getAllRecords(
+        'outbox',
+      )) as OfflineMutation[];
+      expect(queued).toHaveLength(500);
+      expect(queued.every((m) => m.type === 'restore')).toBe(true);
+      expect(new Set(queued.map((m) => m.articleId)).size).toBe(500);
+
+      if (status === 401) {
+        expect(
+          queued.every((m) => m.state === 'blocked' && m.blockedStatus === 401),
+        ).toBe(true);
+        expect(mocks.redirectToLoginOnUnauthorized).toHaveBeenCalledTimes(1);
+      } else {
+        expect(
+          queued.every(
+            (m) => m.state === 'pending' && m.blockedStatus === undefined,
+          ),
+        ).toBe(true);
+        expect(toastCalls.at(-1)?.message).toBe(
+          '500 restores queued — will sync when you’re online',
+        );
+      }
+
+      // Replay all 500 queued restore mutations cleanly via installOfflineSync
+      const replayedArticleIds: string[] = [];
+      let totalSynced = 0;
+      const syncFetch: typeof fetch = async (input, init) => {
+        const url =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.pathname
+              : input.url;
+        if (url.endsWith('/api/interactions') && init?.method === 'POST') {
+          const payload = JSON.parse(String(init.body)) as {
+            articleId: string;
+            type: string;
+          };
+          expect(payload.type).toBe('restore');
+          replayedArticleIds.push(payload.articleId);
+          return Response.json({
+            ok: true,
+            applied: true,
+            after: {
+              read: false,
+              saved: false,
+              hidden: false,
+              thumbsUp: false,
+              boosted: false,
+              thumbsDown: false,
+              rejected: false,
+            },
+          });
+        }
+        if (url.includes('/api/offline/snapshot')) {
+          return Response.json({
+            articles: [],
+            savedArticles: [],
+            recoveryArticles: [],
+            digests: [],
+          });
+        }
+        throw new Error(`Unexpected sync fetch: ${url}`);
+      };
+
+      const stopSync = installOfflineSync('reader', {
+        fetchImpl: syncFetch,
+        onReplay: (res) => {
+          totalSynced += res.synced;
+        },
+      });
+      try {
+        await vi.waitFor(async () => {
+          const remaining = (await memory.getAllRecords(
+            'outbox',
+          )) as OfflineMutation[];
+          expect(remaining).toHaveLength(0);
+        });
+      } finally {
+        stopSync();
+      }
+
+      expect(totalSynced).toBe(500);
+      expect(new Set(replayedArticleIds).size).toBe(500);
+
+      await svelteClient.unmount(mountedInstance);
+      mountedInstance = null;
+    }
+  });
+
+  it('queues compensating mutations on recovery Undo during HTTP 503 and HTTP 401 and renders cached recovery items on HTTP 5xx loads without wiping state on HTTP 401', async () => {
+    const initialItems: recoveryClient.RecoveryArticle[] = [
+      {
+        id: 'rec-rej-1',
+        feedId: 'feed-alpha',
+        feedTitle: 'Alpha Tech',
+        title: 'Rejected Story One',
+        url: 'https://alpha.example.com/rej-1',
+        read: false,
+        saved: false,
+        hidden: true,
+        rejected: true,
+        thumbsUp: false,
+        thumbsDown: true,
+        hideReason: 'rejected',
+        stateChangedAt: 1_700_000_010_000,
+      },
+      {
+        id: 'rec-auto-2',
+        feedId: 'feed-alpha',
+        feedTitle: 'Alpha Tech',
+        title: 'Auto Hidden Story Two',
+        url: 'https://alpha.example.com/auto-2',
+        read: false,
+        saved: false,
+        hidden: true,
+        rejected: false,
+        thumbsUp: false,
+        thumbsDown: false,
+        hideReason: 'preference_model',
+        stateChangedAt: 1_700_000_009_000,
+      },
+      {
+        id: 'rec-man-3',
+        feedId: 'feed-alpha',
+        feedTitle: 'Alpha Tech',
+        title: 'Manual Hidden Story Three',
+        url: 'https://alpha.example.com/man-3',
+        read: false,
+        saved: false,
+        hidden: true,
+        rejected: false,
+        thumbsUp: false,
+        thumbsDown: false,
+        hideReason: 'manual_hide',
+        stateChangedAt: 1_700_000_008_000,
+      },
+    ];
+
+    await activateOfflineUser('reader');
+    await cacheOfflineSnapshot('reader', {
+      articles: [],
+      savedArticles: [],
+      recoveryArticles: initialItems.map((item) =>
+        recoveryClient.toOfflineCacheArticle(item),
+      ),
+      digests: [],
+    });
+
+    let recoveryGetStatus = 200;
+    let undoPostStatus = 503;
+
+    mocks.fetchWithCsrf.mockImplementation(
+      async (url: string, init?: RequestInit) => {
+        if (url.startsWith('/api/article-state/recovery')) {
+          if (recoveryGetStatus !== 200) {
+            return new Response(
+              JSON.stringify({ error: `Status ${recoveryGetStatus}` }),
+              {
+                status: recoveryGetStatus,
+                headers: { 'Content-Type': 'application/json' },
+              },
+            );
+          }
+          return Response.json({
+            articles: initialItems,
+            nextCursor: null,
+            reasonCounts: {
+              actionable: 2,
+              all: 3,
+              preference_model: 1,
+              manual_hide: 1,
+              rejected: 1,
+              hide_on_open: 0,
+            },
+            feeds: [
+              {
+                id: 'feed-alpha',
+                title: 'Alpha Tech',
+                enabled: true,
+                count: 3,
+              },
+            ],
+          });
+        }
+        if (url === '/api/article-state' && init?.method === 'POST') {
+          const body = JSON.parse(String(init.body)) as {
+            articleIds: string[];
+            action: string;
+          };
+          return Response.json({
+            operationId: `op-${body.action}-${body.articleIds.join(',')}`,
+            changes: body.articleIds.map((articleId) => ({
+              articleId,
+              changed: true,
+            })),
+          });
+        }
+        if (url === '/api/article-state/undo' && init?.method === 'POST') {
+          return new Response(
+            JSON.stringify({ error: `Undo failed ${undoPostStatus}` }),
+            {
+              status: undoPostStatus,
+              headers: { 'Content-Type': 'application/json' },
+            },
+          );
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      },
+    );
+
+    const target = dom.document.getElementById('app')!;
+    mountedInstance = svelteClient.mount(RecoveryPageComponent, {
+      target,
+      context: new Map([['refreshFeedSidebar', vi.fn()]]),
+    }) as Record<string, unknown>;
+    await flushUi();
+
+    // Switch to All filter so rejected + auto + manual are all visible
+    (
+      target.querySelector('[data-reason-filter="all"]') as HTMLButtonElement
+    ).click();
+    await flushUi();
+    expect(target.querySelectorAll('article')).toHaveLength(3);
+
+    // 1. Boost rec-auto-2 online, then click Undo during HTTP 503 -> queues ['unthumbs_up', 'hide'] and re-inserts card
+    (target.querySelector('#boost-rec-auto-2') as HTMLButtonElement).click();
+    await flushUi();
+    expect(target.querySelector('#boost-rec-auto-2')).toBeNull();
+
+    undoPostStatus = 503;
+    await toastCalls.at(-1)!.action!.run();
+    await flushUi();
+
+    expect(target.querySelector('#restore-rec-auto-2')).not.toBeNull();
+    expect(target.querySelector('#recovery-title-rec-auto-2')).not.toBeNull();
+    expect(toastCalls.at(-1)?.message).toBe(
+      'Undo queued — will sync when you’re online',
+    );
+    let queued = (await memory.getAllRecords('outbox')) as OfflineMutation[];
+    expect(queued.map((m) => `${m.articleId}:${m.type}`)).toEqual([
+      'rec-auto-2:unthumbs_up',
+      'rec-auto-2:hide',
+    ]);
+
+    // 2. Restore rejected rec-rej-1 online, then click Undo during HTTP 401 -> queues blocked 'thumbs_down' and redirects
+    (target.querySelector('#restore-rec-rej-1') as HTMLButtonElement).click();
+    await flushUi();
+    expect(target.querySelector('#restore-rec-rej-1')).toBeNull();
+
+    undoPostStatus = 401;
+    await toastCalls.at(-1)!.action!.run();
+    await flushUi();
+
+    queued = (await memory.getAllRecords('outbox')) as OfflineMutation[];
+    const rejUndo = queued.find((m) => m.articleId === 'rec-rej-1');
+    expect(rejUndo).toMatchObject({
+      articleId: 'rec-rej-1',
+      type: 'thumbs_down',
+      state: 'blocked',
+      blockedStatus: 401,
+    });
+    expect(mocks.redirectToLoginOnUnauthorized).toHaveBeenCalledTimes(1);
+
+    // 3. Remount /recovery during HTTP 503 server restart -> renders cached recovery items instead of empty articles=[]
+    await svelteClient.unmount(mountedInstance);
+    mountedInstance = null;
+    target.innerHTML = '';
+    memory.reset();
+    await activateOfflineUser('reader');
+    await cacheOfflineSnapshot('reader', {
+      articles: [],
+      savedArticles: [],
+      recoveryArticles: initialItems.map((item) =>
+        recoveryClient.toOfflineCacheArticle(item),
+      ),
+      digests: [],
+    });
+    mocks.redirectToLoginOnUnauthorized.mockClear();
+    recoveryGetStatus = 503;
+
+    mountedInstance = svelteClient.mount(RecoveryPageComponent, {
+      target,
+      context: new Map([['refreshFeedSidebar', vi.fn()]]),
+    }) as Record<string, unknown>;
+    await flushUi();
+
+    // All 3 cached items (rejected, preference_model, manual_hide) render during HTTP 503 server restart
+    expect(target.querySelectorAll('article')).toHaveLength(3);
+    expect(target.querySelector('p[role="status"]')?.textContent).toContain(
+      'Showing 3 cached',
+    );
+
+    // 4. Reloading via filter chip when server returns HTTP 401 -> redirects cleanly without wiping rendered or cached recovery state
+    recoveryGetStatus = 401;
+    (
+      target.querySelector(
+        '[data-reason-filter="manual_hide"]',
+      ) as HTMLButtonElement
+    ).click();
+    await flushUi();
+
+    expect(mocks.redirectToLoginOnUnauthorized).toHaveBeenCalledTimes(1);
+    expect(target.querySelectorAll('article')).toHaveLength(3);
+    const cachedAfter401 = await getCachedArticles('reader');
+    expect(cachedAfter401.filter((a) => a.hidden || a.rejected)).toHaveLength(
+      3,
+    );
   });
 });

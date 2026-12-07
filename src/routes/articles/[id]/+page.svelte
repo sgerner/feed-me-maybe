@@ -72,7 +72,6 @@
     type SpeechPlaybackState,
   } from '#lib/utils/reader-tts.ts';
   import {
-    countUserContentIds,
     extractArticleHeadings,
     extractSameDocumentFragment,
     formatContent,
@@ -103,7 +102,6 @@
   import {
     buildSignInHref,
     clearSessionExpired,
-    isUnauthorizedError,
     markSessionExpired,
     subscribeSessionAuth,
   } from '#lib/client/auth.ts';
@@ -140,9 +138,15 @@
     recordMutationWatermarkAndRefreshIfRolledBack,
   } from '#lib/client/watermark-sync.ts';
   import {
+    executeDetachedReaderTriage,
+    persistReaderStateSnapshot,
+    READER_TRIAGE_NAVIGATION_WAIT_MS,
+    waitForInFlightReaderTriage,
+    type ReaderStateSnapshot,
+  } from '#lib/client/reader-triage.ts';
+  import {
     canRestoreReaderArticle,
     deriveInitialReaderHideReason,
-    executeArticleTriage,
     invalidateReaderCounts,
     resolveReaderInteraction,
     resolveReaderToggleRead,
@@ -349,7 +353,13 @@
   let read = $state(untrack(() => Boolean(article.read)));
   let pendingActionsByArticle = $state<Record<string, InteractionType>>({});
   const pendingAction = $derived(pendingActionsByArticle[article.id] ?? null);
-  const inFlightTriagePromises = new SvelteSet<Promise<void>>();
+  let readerComponentMounted = true;
+  $effect(() => {
+    readerComponentMounted = true;
+    return () => {
+      readerComponentMounted = false;
+    };
+  });
   let iframeLoading = $state(true);
   let iframeNoticeDismissed = $state(false);
   let iframeEl = $state<HTMLIFrameElement | null>(null);
@@ -1880,19 +1890,6 @@
     return String(page.data.userId || 'admin');
   }
 
-  type ReaderStateSnapshot = {
-    read: boolean;
-    saved: boolean;
-    hidden: boolean;
-    hideReason?: ReaderHideReason | null;
-    thumbsUp: boolean;
-    boosted?: boolean;
-    thumbsDown: boolean;
-    rejected?: boolean;
-    readAt?: number | null;
-    explicitlyHidden?: boolean;
-  };
-
   function captureArticleSnapshot(state: ReaderStateSnapshot): OfflineArticle {
     const resolvedHideReason =
       state.hidden && state.hideReason !== 'cleared'
@@ -1973,31 +1970,10 @@
     };
   }
 
-  function trackInFlightTriage(promise: Promise<void>): Promise<void> {
-    inFlightTriagePromises.add(promise);
-    void promise.finally(() => {
-      inFlightTriagePromises.delete(promise);
-    });
-    return promise;
-  }
-
   async function returnToStream(): Promise<void> {
     readerNavigationSeq += 1;
     const destination = returnPath;
-    if (inFlightTriagePromises.size > 0) {
-      const pending = [...inFlightTriagePromises];
-      let timeoutId: ReturnType<typeof setTimeout> | null = null;
-      const boundedTimeout = new Promise<void>((resolve) => {
-        timeoutId = setTimeout(resolve, 120);
-      });
-      await Promise.race([
-        Promise.allSettled(pending).then(() => undefined),
-        boundedTimeout,
-      ]);
-      if (timeoutId !== null) {
-        clearTimeout(timeoutId);
-      }
-    }
+    await waitForInFlightReaderTriage(READER_TRIAGE_NAVIGATION_WAIT_MS);
     syncArticleListScrollState(
       readerQueue,
       article.id,
@@ -2069,74 +2045,13 @@
     if (!snapshot && article.id !== targetId) return;
     const baseSnapshot = snapshot ?? captureArticleSnapshot(state);
     if (baseSnapshot.id !== targetId) return;
-    try {
-      const scope = offlineScope();
-      const candidateContent = String(baseSnapshot.content || '');
-      let bestContent = candidateContent;
-      const existing = (await getCachedArticles(scope)).find(
-        (item) => item.id === targetId,
-      );
-      if (existing?.content && !hasLoadedFullText) {
-        const existingPlainLen = stripHtmlToText(existing.content).length;
-        const candidatePlainLen = stripHtmlToText(candidateContent).length;
-        const candidateHasMoreIds =
-          countUserContentIds(candidateContent) >
-          countUserContentIds(existing.content);
-        if (
-          existingPlainLen > candidatePlainLen ||
-          (existing.content.length > candidateContent.length &&
-            !candidateHasMoreIds)
-        ) {
-          bestContent = existing.content;
-        }
-      }
-      if (!snapshot && article.id !== targetId) return;
-      const resolvedReadAt = state.read
-        ? (state.readAt ??
-          existing?.read_at ??
-          baseSnapshot.read_at ??
-          baseSnapshot.published_at ??
-          baseSnapshot.fetched_at ??
-          Date.now())
-        : null;
-      const resolvedHideReason =
-        state.hidden && state.hideReason !== 'cleared'
-          ? (state.hideReason ?? baseSnapshot.hide_reason ?? null)
-          : null;
-      const resolvedExplicitlyHidden = Boolean(
-        state.explicitlyHidden ?? resolvedHideReason === 'manual_hide',
-      );
-      const resolvedRejected = Boolean(state.rejected ?? state.thumbsDown);
-      const isPureHideOnOpen =
-        state.hidden &&
-        !resolvedExplicitlyHidden &&
-        !resolvedRejected &&
-        (resolvedHideReason === null || resolvedHideReason === 'hide_on_open');
-      const isHistoryEligible =
-        state.read &&
-        !state.saved &&
-        !resolvedRejected &&
-        (!state.hidden || isPureHideOnOpen);
-      await cacheArticles(scope, [
-        {
-          ...baseSnapshot,
-          content: bestContent,
-          read: state.read,
-          read_at: resolvedReadAt,
-          saved: state.saved,
-          hidden: state.hidden,
-          hide_reason: resolvedHideReason,
-          rejected: resolvedRejected,
-          thumbs_up: state.thumbsUp,
-          boosted: state.boosted ?? baseSnapshot.boosted ?? false,
-          thumbs_down: state.thumbsDown,
-          hide_on_open: isPureHideOnOpen,
-          history_cached: isHistoryEligible,
-        },
-      ]);
-    } catch {
-      // IndexedDB is a convenience cache; it must not fail an online action.
-    }
+    await persistReaderStateSnapshot({
+      scope: offlineScope(),
+      targetId,
+      state,
+      snapshot: baseSnapshot,
+      hasLoadedFullText,
+    });
   }
 
   async function applyLiveArticleUpdate(
@@ -4839,226 +4754,209 @@
       enableCurrentArticleSkipOpen();
     }
 
-    await trackInFlightTriage(
-      (async () => {
-        try {
-          const result = await executeArticleTriage({
-            articleId: targetArticleId,
-            action: actualType,
-            scope: offlineScope(),
-            visibleArticleIds,
-            cacheSnapshot: optimisticSnapshot,
-            previousSnapshot,
-            onUndo: async () => {
-              if (article.id === targetArticleId) {
-                liked = prevLiked;
-                boosted = prevBoosted;
-                disliked = prevDisliked;
-                saved = prevSaved;
-                hidden = prevHidden;
-                explicitlyHidden = prevExplicitlyHidden;
-                hideReason = prevHideReason;
-                read = prevRead;
-              }
-              markQueueArticleDismissed(
-                targetArticleId,
-                wasDismissedBeforeInteract,
-              );
-              if (!readerQueue && article.id !== targetArticleId) {
-                void invalidate((url) => url.pathname.startsWith('/articles/'));
-              }
-              void cacheReaderState(
-                {
-                  read: prevRead,
-                  saved: prevSaved,
-                  hidden: prevHidden,
-                  hideReason: prevHideReason,
-                  thumbsUp: prevLiked,
-                  boosted: prevBoosted,
-                  thumbsDown: prevDisliked,
-                  rejected: prevDisliked,
-                  readAt: prevRead ? (article.read_at ?? Date.now()) : null,
-                  explicitlyHidden: prevExplicitlyHidden,
-                },
-                targetArticleId,
-                previousSnapshot,
-              );
-              if (shouldHide && !page.url.pathname.startsWith('/articles/')) {
-                await refreshAll();
-              }
-            },
-          });
+    const previousState: ReaderStateSnapshot = {
+      read: prevRead,
+      saved: prevSaved,
+      hidden: prevHidden,
+      hideReason: prevHideReason,
+      thumbsUp: prevLiked,
+      boosted: prevBoosted,
+      thumbsDown: prevDisliked,
+      rejected: prevDisliked,
+      readAt: prevRead ? (article.read_at ?? Date.now()) : null,
+      explicitlyHidden: prevExplicitlyHidden,
+    };
+    const optimisticState: ReaderStateSnapshot = {
+      read: prevRead,
+      saved: optimistic.saved,
+      hidden: optimistic.hidden,
+      hideReason: optimistic.hideReason,
+      thumbsUp: optimistic.liked,
+      boosted: nextBoosted,
+      thumbsDown: optimistic.disliked,
+      rejected: optimistic.disliked,
+      readAt: prevRead ? (article.read_at ?? Date.now()) : null,
+      explicitlyHidden: optimistic.explicitlyHidden,
+    };
+    const scope = offlineScope();
+    const capturedHasLoadedFullText = hasLoadedFullText;
+    const capturedReadAt = article.read_at;
 
-          if (result.mode === 'online') {
-            const after = result.after;
-            let resolvedExplicitlyHidden = optimistic.explicitlyHidden;
-            let resolvedHideReason = optimistic.hideReason;
-            if (actualType === 'hide') {
-              resolvedExplicitlyHidden = true;
-              resolvedHideReason = 'manual_hide';
-            } else if (actualType === 'thumbs_down') {
-              resolvedHideReason = 'rejected';
-            } else if (
-              actualType === 'restore' ||
-              actualType === 'unhide' ||
-              actualType === 'boost' ||
-              (after && !after.hidden)
-            ) {
-              resolvedExplicitlyHidden = false;
-              resolvedHideReason = null;
+    await executeDetachedReaderTriage({
+      scope,
+      targetId: targetArticleId,
+      action: actualType,
+      visibleArticleIds,
+      previousState,
+      previousSnapshot,
+      optimisticState,
+      optimisticSnapshot,
+      hasLoadedFullText: capturedHasLoadedFullText,
+      errorToastMessage: 'Action failed',
+      resolveOnlineState: (after) => {
+        let resolvedExplicitlyHidden = optimistic.explicitlyHidden;
+        let resolvedHideReason = optimistic.hideReason;
+        if (actualType === 'hide') {
+          resolvedExplicitlyHidden = true;
+          resolvedHideReason = 'manual_hide';
+        } else if (actualType === 'thumbs_down') {
+          resolvedHideReason = 'rejected';
+        } else if (
+          actualType === 'restore' ||
+          actualType === 'unhide' ||
+          actualType === 'boost' ||
+          (after && !after.hidden)
+        ) {
+          resolvedExplicitlyHidden = false;
+          resolvedHideReason = null;
+        }
+        return after
+          ? {
+              read: after.read,
+              saved: after.saved,
+              hidden: after.hidden,
+              hideReason: after.hidden ? resolvedHideReason : null,
+              thumbsUp: after.thumbsUp,
+              boosted: after.boosted ?? nextBoosted,
+              thumbsDown: after.thumbsDown,
+              rejected: after.thumbsDown,
+              readAt: after.read ? (capturedReadAt ?? Date.now()) : null,
+              explicitlyHidden: resolvedExplicitlyHidden,
             }
-            const state: ReaderStateSnapshot = after
-              ? {
-                  read: after.read,
-                  saved: after.saved,
-                  hidden: after.hidden,
-                  hideReason: after.hidden ? resolvedHideReason : null,
-                  thumbsUp: after.thumbsUp,
-                  boosted: after.boosted ?? nextBoosted,
-                  thumbsDown: after.thumbsDown,
-                  rejected: after.thumbsDown,
-                  readAt: after.read ? (article.read_at ?? Date.now()) : null,
-                  explicitlyHidden: resolvedExplicitlyHidden,
-                }
-              : {
-                  read: prevRead,
-                  saved: optimistic.saved,
-                  hidden: optimistic.hidden,
-                  hideReason: optimistic.hidden ? resolvedHideReason : null,
-                  thumbsUp: optimistic.liked,
-                  boosted: nextBoosted,
-                  thumbsDown: optimistic.disliked,
-                  rejected: optimistic.disliked,
-                  readAt: prevRead ? (article.read_at ?? Date.now()) : null,
-                  explicitlyHidden: resolvedExplicitlyHidden,
-                };
-            if (after && isSavedQueue) {
-              markQueueArticleDismissed(targetArticleId, !state.saved);
-            }
-            if (article.id === targetArticleId) {
-              explicitlyHidden = resolvedExplicitlyHidden;
-              hideReason = state.hideReason ?? null;
-              read = state.read;
-              if (after) {
-                saved = state.saved;
-                hidden = state.hidden;
-                liked = state.thumbsUp;
-                boosted = state.boosted ?? nextBoosted;
-                disliked = state.thumbsDown;
-              }
-            }
-            await cacheReaderState(state, targetArticleId, optimisticSnapshot);
-          } else if (result.mode === 'offline') {
-            if (!isNavigatorOffline) {
-              linkDropDetected = true;
-            }
-            await cacheReaderState(
-              {
-                read: prevRead,
-                saved: optimistic.saved,
-                hidden: optimistic.hidden,
-                hideReason: optimistic.hideReason,
-                thumbsUp: optimistic.liked,
-                boosted: nextBoosted,
-                thumbsDown: optimistic.disliked,
-                rejected: optimistic.disliked,
-                readAt: prevRead ? (article.read_at ?? Date.now()) : null,
-                explicitlyHidden: optimistic.explicitlyHidden,
-              },
-              targetArticleId,
-              optimisticSnapshot,
-            );
-            await refreshCachedArticleIds();
-          }
-
-          if (
-            shouldHide &&
-            article.id === targetArticleId &&
-            readerNavigationSeq === navSeqAtStart
-          ) {
-            closeDisclosureMenu(readerMoreSummaryEl, {
-              focusSummary: false,
-              onOpenChange: (open) => {
-                readerMoreOpen = open;
-              },
-            });
-            readerMoreOpen = false;
-            let destinationId = nextId;
-            if (!destinationId && canLoadMoreNext) {
-              for (
-                let step = 0;
-                step <= MAX_OVERLAPPING_QUEUE_PAGES &&
-                !nextId &&
-                readerQueue &&
-                queueCanLoadMore(readerQueue) &&
-                article.id === targetArticleId &&
-                readerNavigationSeq === navSeqAtStart;
-                step += 1
-              ) {
-                failedPrefetchKey = null;
-                await prefetchNextQueuePage();
-                if (failedPrefetchKey !== null) {
-                  break;
-                }
-              }
-              destinationId = nextId;
-            }
-            if (
-              article.id === targetArticleId &&
-              readerNavigationSeq === navSeqAtStart
-            ) {
-              setArticlePendingAction(targetArticleId, null);
-              readerNavigationSeq += 1;
-              if (destinationId) {
-                await navigateToReaderNeighbor(destinationId);
-                shortcutShell?.focusMainContent();
-              } else {
-                await goto(returnPath, { replace: true }).catch(
-                  () => undefined,
-                );
-              }
-            }
-          }
-        } catch (err) {
-          // Revert on failure
-          if (article.id === targetArticleId) {
-            liked = prevLiked;
-            boosted = prevBoosted;
-            disliked = prevDisliked;
-            saved = prevSaved;
-            hidden = prevHidden;
-            explicitlyHidden = prevExplicitlyHidden;
-            hideReason = prevHideReason;
-            read = prevRead;
-          }
+          : {
+              read: prevRead,
+              saved: optimistic.saved,
+              hidden: optimistic.hidden,
+              hideReason: optimistic.hidden ? resolvedHideReason : null,
+              thumbsUp: optimistic.liked,
+              boosted: nextBoosted,
+              thumbsDown: optimistic.disliked,
+              rejected: optimistic.disliked,
+              readAt: prevRead ? (capturedReadAt ?? Date.now()) : null,
+              explicitlyHidden: resolvedExplicitlyHidden,
+            };
+      },
+      onUndo: async () => {
+        if (readerComponentMounted && article.id === targetArticleId) {
+          liked = prevLiked;
+          boosted = prevBoosted;
+          disliked = prevDisliked;
+          saved = prevSaved;
+          hidden = prevHidden;
+          explicitlyHidden = prevExplicitlyHidden;
+          hideReason = prevHideReason;
+          read = prevRead;
+        }
+        if (readerComponentMounted) {
           markQueueArticleDismissed(
             targetArticleId,
             wasDismissedBeforeInteract,
           );
-          void cacheReaderState(
-            {
-              read: prevRead,
-              saved: prevSaved,
-              hidden: prevHidden,
-              hideReason: prevHideReason,
-              thumbsUp: prevLiked,
-              boosted: prevBoosted,
-              thumbsDown: prevDisliked,
-              rejected: prevDisliked,
-              readAt: prevRead ? (article.read_at ?? Date.now()) : null,
-              explicitlyHidden: prevExplicitlyHidden,
-            },
-            targetArticleId,
-            previousSnapshot,
-          );
-          if (!isUnauthorizedError(err)) {
-            addToast('Action failed', 'error');
+          if (!readerQueue && article.id !== targetArticleId) {
+            void invalidate((url) => url.pathname.startsWith('/articles/'));
           }
-        } finally {
+        }
+        if (shouldHide && !page.url.pathname.startsWith('/articles/')) {
+          await refreshAll();
+        }
+      },
+      onOnline: (result, state) => {
+        if (!readerComponentMounted) return;
+        if (result.after && isSavedQueue) {
+          markQueueArticleDismissed(targetArticleId, !state.saved);
+        }
+        if (article.id === targetArticleId) {
+          explicitlyHidden = Boolean(state.explicitlyHidden);
+          hideReason = state.hideReason ?? null;
+          read = state.read;
+          if (result.after) {
+            saved = state.saved;
+            hidden = state.hidden;
+            liked = state.thumbsUp;
+            boosted = state.boosted ?? nextBoosted;
+            disliked = state.thumbsDown;
+          }
+        }
+      },
+      onOffline: async () => {
+        if (!readerComponentMounted) return;
+        if (!isNavigatorOffline) {
+          linkDropDetected = true;
+        }
+        await refreshCachedArticleIds();
+      },
+      onCompleted: async () => {
+        if (
+          !readerComponentMounted ||
+          !shouldHide ||
+          article.id !== targetArticleId ||
+          readerNavigationSeq !== navSeqAtStart
+        ) {
+          return;
+        }
+        closeDisclosureMenu(readerMoreSummaryEl, {
+          focusSummary: false,
+          onOpenChange: (open) => {
+            readerMoreOpen = open;
+          },
+        });
+        readerMoreOpen = false;
+        let destinationId = nextId;
+        if (!destinationId && canLoadMoreNext) {
+          for (
+            let step = 0;
+            step <= MAX_OVERLAPPING_QUEUE_PAGES &&
+            !nextId &&
+            readerQueue &&
+            queueCanLoadMore(readerQueue) &&
+            readerComponentMounted &&
+            article.id === targetArticleId &&
+            readerNavigationSeq === navSeqAtStart;
+            step += 1
+          ) {
+            failedPrefetchKey = null;
+            await prefetchNextQueuePage();
+            if (failedPrefetchKey !== null) {
+              break;
+            }
+          }
+          destinationId = nextId;
+        }
+        if (
+          readerComponentMounted &&
+          article.id === targetArticleId &&
+          readerNavigationSeq === navSeqAtStart
+        ) {
+          setArticlePendingAction(targetArticleId, null);
+          readerNavigationSeq += 1;
+          if (destinationId) {
+            await navigateToReaderNeighbor(destinationId);
+            shortcutShell?.focusMainContent();
+          } else {
+            await goto(returnPath, { replace: true }).catch(() => undefined);
+          }
+        }
+      },
+      onError: () => {
+        if (!readerComponentMounted) return;
+        if (article.id === targetArticleId) {
+          liked = prevLiked;
+          boosted = prevBoosted;
+          disliked = prevDisliked;
+          saved = prevSaved;
+          hidden = prevHidden;
+          explicitlyHidden = prevExplicitlyHidden;
+          hideReason = prevHideReason;
+          read = prevRead;
+        }
+        markQueueArticleDismissed(targetArticleId, wasDismissedBeforeInteract);
+      },
+      onSettled: () => {
+        if (readerComponentMounted) {
           setArticlePendingAction(targetArticleId, null);
         }
-      })(),
-    );
+      },
+    });
   }
 
   function readerHref(id: string, options: { queued?: boolean } = {}) {
@@ -5229,132 +5127,104 @@
       explicitlyHidden: snapExplicitlyHidden,
     });
 
-    await trackInFlightTriage(
-      (async () => {
-        try {
-          const result = await executeArticleTriage({
-            articleId: targetArticleId,
-            action: nextAction,
-            scope: offlineScope(),
-            cacheSnapshot: optimisticSnapshot,
-            onUndo: () => {
-              if (article.id === targetArticleId) {
-                read = prevRead;
-                hidden = snapHidden;
-                explicitlyHidden = snapExplicitlyHidden;
-                hideReason = snapHideReason;
-              }
-              markQueueArticleDismissed(
-                targetArticleId,
-                wasDismissedBeforeToggleRead,
-              );
-              void cacheReaderState(
-                {
-                  read: prevRead,
-                  saved: snapSaved,
-                  hidden: snapHidden,
-                  hideReason: snapHideReason,
-                  thumbsUp: snapLiked,
-                  boosted: snapBoosted,
-                  thumbsDown: snapDisliked,
-                  rejected: snapDisliked,
-                  readAt: prevRead ? (article.read_at ?? Date.now()) : null,
-                  explicitlyHidden: snapExplicitlyHidden,
-                },
-                targetArticleId,
-                previousSnapshot,
-              );
-            },
-          });
-          if (result.mode === 'online') {
-            const finalRead = result.after ? result.after.read : nextRead;
-            const finalHidden = result.after ? result.after.hidden : nextHidden;
-            const finalExplicitlyHidden = finalHidden
-              ? snapExplicitlyHidden
-              : false;
-            const finalHideReason = finalHidden ? nextHideReason : null;
-            if (article.id === targetArticleId) {
-              read = finalRead;
-              hidden = finalHidden;
-              explicitlyHidden = finalExplicitlyHidden;
-              hideReason = finalHideReason;
-            }
-            await cacheReaderState(
-              {
-                read: finalRead,
-                saved: result.after ? result.after.saved : snapSaved,
-                hidden: finalHidden,
-                hideReason: finalHideReason,
-                thumbsUp: result.after ? result.after.thumbsUp : snapLiked,
-                boosted: result.after?.boosted ?? snapBoosted,
-                thumbsDown: result.after
-                  ? result.after.thumbsDown
-                  : snapDisliked,
-                rejected: result.after ? result.after.thumbsDown : snapDisliked,
-                readAt: finalRead ? Date.now() : null,
-                explicitlyHidden: finalExplicitlyHidden,
-              },
-              targetArticleId,
-              optimisticSnapshot,
-            );
-          } else if (result.mode === 'offline') {
-            await cacheReaderState(
-              {
-                read: nextRead,
-                saved: snapSaved,
-                hidden: nextHidden,
-                hideReason: nextHideReason,
-                thumbsUp: snapLiked,
-                boosted: snapBoosted,
-                thumbsDown: snapDisliked,
-                rejected: snapDisliked,
-                readAt: nextRead ? Date.now() : null,
-                explicitlyHidden: snapExplicitlyHidden,
-              },
-              targetArticleId,
-              optimisticSnapshot,
-            );
-          }
-        } catch (err) {
-          if (article.id === targetArticleId) {
-            read = prevRead;
-            hidden = snapHidden;
-            explicitlyHidden = snapExplicitlyHidden;
-            hideReason = snapHideReason;
-          }
-          markQueueArticleDismissed(
-            targetArticleId,
-            wasDismissedBeforeToggleRead,
-          );
-          void cacheReaderState(
-            {
-              read: prevRead,
-              saved: snapSaved,
-              hidden: snapHidden,
-              hideReason: snapHideReason,
-              thumbsUp: snapLiked,
-              boosted: snapBoosted,
-              thumbsDown: snapDisliked,
-              rejected: snapDisliked,
-              readAt: prevRead ? (article.read_at ?? Date.now()) : null,
-              explicitlyHidden: snapExplicitlyHidden,
-            },
-            targetArticleId,
-            previousSnapshot,
-          );
-          if (!isUnauthorizedError(err)) {
-            addToast(
-              prevRead
-                ? 'Could not mark article as unread'
-                : 'Could not mark article as read',
-              'error',
-            );
-          }
-        } finally {
+    const previousState: ReaderStateSnapshot = {
+      read: prevRead,
+      saved: snapSaved,
+      hidden: snapHidden,
+      hideReason: snapHideReason,
+      thumbsUp: snapLiked,
+      boosted: snapBoosted,
+      thumbsDown: snapDisliked,
+      rejected: snapDisliked,
+      readAt: prevRead ? (article.read_at ?? Date.now()) : null,
+      explicitlyHidden: snapExplicitlyHidden,
+    };
+    const optimisticState: ReaderStateSnapshot = {
+      read: nextRead,
+      saved: snapSaved,
+      hidden: nextHidden,
+      hideReason: nextHideReason,
+      thumbsUp: snapLiked,
+      boosted: snapBoosted,
+      thumbsDown: snapDisliked,
+      rejected: snapDisliked,
+      readAt: nextRead ? Date.now() : null,
+      explicitlyHidden: snapExplicitlyHidden,
+    };
+    const scope = offlineScope();
+    const capturedHasLoadedFullText = hasLoadedFullText;
+
+    await executeDetachedReaderTriage({
+      scope,
+      targetId: targetArticleId,
+      action: nextAction,
+      previousState,
+      previousSnapshot,
+      optimisticState,
+      optimisticSnapshot,
+      hasLoadedFullText: capturedHasLoadedFullText,
+      errorToastMessage: prevRead
+        ? 'Could not mark article as unread'
+        : 'Could not mark article as read',
+      resolveOnlineState: (after) => {
+        const finalRead = after ? after.read : nextRead;
+        const finalHidden = after ? after.hidden : nextHidden;
+        const finalExplicitlyHidden = finalHidden
+          ? snapExplicitlyHidden
+          : false;
+        const finalHideReason = finalHidden ? nextHideReason : null;
+        return {
+          read: finalRead,
+          saved: after ? after.saved : snapSaved,
+          hidden: finalHidden,
+          hideReason: finalHideReason,
+          thumbsUp: after ? after.thumbsUp : snapLiked,
+          boosted: after?.boosted ?? snapBoosted,
+          thumbsDown: after ? after.thumbsDown : snapDisliked,
+          rejected: after ? after.thumbsDown : snapDisliked,
+          readAt: finalRead ? Date.now() : null,
+          explicitlyHidden: finalExplicitlyHidden,
+        };
+      },
+      onUndo: () => {
+        if (!readerComponentMounted) return;
+        if (article.id === targetArticleId) {
+          read = prevRead;
+          hidden = snapHidden;
+          explicitlyHidden = snapExplicitlyHidden;
+          hideReason = snapHideReason;
+        }
+        markQueueArticleDismissed(
+          targetArticleId,
+          wasDismissedBeforeToggleRead,
+        );
+      },
+      onOnline: (_result, state) => {
+        if (!readerComponentMounted || article.id !== targetArticleId) return;
+        read = state.read;
+        hidden = state.hidden;
+        explicitlyHidden = Boolean(state.explicitlyHidden);
+        hideReason = state.hideReason ?? null;
+      },
+      onError: () => {
+        if (!readerComponentMounted) return;
+        if (article.id === targetArticleId) {
+          read = prevRead;
+          hidden = snapHidden;
+          explicitlyHidden = snapExplicitlyHidden;
+          hideReason = snapHideReason;
+        }
+        markQueueArticleDismissed(
+          targetArticleId,
+          wasDismissedBeforeToggleRead,
+        );
+      },
+      onSettled: () => {
+        if (readerComponentMounted) {
           setArticlePendingAction(targetArticleId, null);
         }
-      })(),
-    );
+      },
+    });
   }
 
   async function autoMarkSavedArticleRead(
@@ -5430,98 +5300,88 @@
       explicitlyHidden: snapExplicitlyHidden,
     });
 
-    await trackInFlightTriage(
-      (async () => {
-        try {
-          const result = await executeArticleTriage({
-            articleId: targetArticleId,
-            action: 'read',
-            scope: offlineScope(),
-            cacheSnapshot: optimisticSnapshot,
-            silent: true,
-          });
-          if (result.mode === 'online') {
-            const finalRead = result.after ? result.after.read : nextRead;
-            const finalHidden = result.after ? result.after.hidden : nextHidden;
-            const finalExplicitlyHidden = finalHidden
-              ? snapExplicitlyHidden
-              : false;
-            const finalHideReason = finalHidden ? nextHideReason : null;
-            if (article.id === targetArticleId) {
-              read = finalRead;
-              hidden = finalHidden;
-              explicitlyHidden = finalExplicitlyHidden;
-              hideReason = finalHideReason;
-            }
-            await cacheReaderState(
-              {
-                read: finalRead,
-                saved: result.after ? result.after.saved : snapSaved,
-                hidden: finalHidden,
-                hideReason: finalHideReason,
-                thumbsUp: result.after ? result.after.thumbsUp : snapLiked,
-                boosted: result.after?.boosted ?? snapBoosted,
-                thumbsDown: result.after
-                  ? result.after.thumbsDown
-                  : snapDisliked,
-                rejected: result.after ? result.after.thumbsDown : snapDisliked,
-                readAt: finalRead ? Date.now() : null,
-                explicitlyHidden: finalExplicitlyHidden,
-              },
-              targetArticleId,
-              optimisticSnapshot,
-            );
-          } else if (result.mode === 'offline') {
-            await cacheReaderState(
-              {
-                read: nextRead,
-                saved: snapSaved,
-                hidden: nextHidden,
-                hideReason: nextHideReason,
-                thumbsUp: snapLiked,
-                boosted: snapBoosted,
-                thumbsDown: snapDisliked,
-                rejected: snapDisliked,
-                readAt: Date.now(),
-                explicitlyHidden: snapExplicitlyHidden,
-              },
-              targetArticleId,
-              optimisticSnapshot,
-            );
-          }
-        } catch {
-          autoMarkedReadForId = null;
-          if (article.id === targetArticleId) {
-            read = prevRead;
-            hidden = snapHidden;
-            explicitlyHidden = snapExplicitlyHidden;
-            hideReason = snapHideReason;
-          }
-          markQueueArticleDismissed(
-            targetArticleId,
-            wasDismissedBeforeAutoRead,
-          );
-          void cacheReaderState(
-            {
-              read: prevRead,
-              saved: snapSaved,
-              hidden: snapHidden,
-              hideReason: snapHideReason,
-              thumbsUp: snapLiked,
-              boosted: snapBoosted,
-              thumbsDown: snapDisliked,
-              rejected: snapDisliked,
-              readAt: null,
-              explicitlyHidden: snapExplicitlyHidden,
-            },
-            targetArticleId,
-            previousSnapshot,
-          );
-        } finally {
+    const previousState: ReaderStateSnapshot = {
+      read: prevRead,
+      saved: snapSaved,
+      hidden: snapHidden,
+      hideReason: snapHideReason,
+      thumbsUp: snapLiked,
+      boosted: snapBoosted,
+      thumbsDown: snapDisliked,
+      rejected: snapDisliked,
+      readAt: null,
+      explicitlyHidden: snapExplicitlyHidden,
+    };
+    const optimisticState: ReaderStateSnapshot = {
+      read: nextRead,
+      saved: snapSaved,
+      hidden: nextHidden,
+      hideReason: nextHideReason,
+      thumbsUp: snapLiked,
+      boosted: snapBoosted,
+      thumbsDown: snapDisliked,
+      rejected: snapDisliked,
+      readAt: Date.now(),
+      explicitlyHidden: snapExplicitlyHidden,
+    };
+    const scope = offlineScope();
+    const capturedHasLoadedFullText = hasLoadedFullText;
+
+    await executeDetachedReaderTriage({
+      scope,
+      targetId: targetArticleId,
+      action: 'read',
+      previousState,
+      previousSnapshot,
+      optimisticState,
+      optimisticSnapshot,
+      hasLoadedFullText: capturedHasLoadedFullText,
+      silent: true,
+      errorToastMessage: null,
+      resolveOnlineState: (after) => {
+        const finalRead = after ? after.read : nextRead;
+        const finalHidden = after ? after.hidden : nextHidden;
+        const finalExplicitlyHidden = finalHidden
+          ? snapExplicitlyHidden
+          : false;
+        const finalHideReason = finalHidden ? nextHideReason : null;
+        return {
+          read: finalRead,
+          saved: after ? after.saved : snapSaved,
+          hidden: finalHidden,
+          hideReason: finalHideReason,
+          thumbsUp: after ? after.thumbsUp : snapLiked,
+          boosted: after?.boosted ?? snapBoosted,
+          thumbsDown: after ? after.thumbsDown : snapDisliked,
+          rejected: after ? after.thumbsDown : snapDisliked,
+          readAt: finalRead ? Date.now() : null,
+          explicitlyHidden: finalExplicitlyHidden,
+        };
+      },
+      onOnline: (_result, state) => {
+        if (!readerComponentMounted || article.id !== targetArticleId) return;
+        read = state.read;
+        hidden = state.hidden;
+        explicitlyHidden = Boolean(state.explicitlyHidden);
+        hideReason = state.hideReason ?? null;
+      },
+      onError: () => {
+        if (!readerComponentMounted) return;
+        autoMarkedReadForId = null;
+        if (article.id === targetArticleId) {
+          read = prevRead;
+          hidden = snapHidden;
+          explicitlyHidden = snapExplicitlyHidden;
+          hideReason = snapHideReason;
+        }
+        markQueueArticleDismissed(targetArticleId, wasDismissedBeforeAutoRead);
+      },
+      onSettled: () => {
+        if (readerComponentMounted) {
           setArticlePendingAction(targetArticleId, null);
         }
-      })(),
-    );
+      },
+    });
   }
 
   function runGuardedButtonClick(

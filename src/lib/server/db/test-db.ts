@@ -62,6 +62,11 @@ export function createTestDb(prefix = 'feed-me-maybe-test-'): TestDbHandle {
       DELETE FROM user_preference_memory;
       DELETE FROM user_preference_memory_archive;
       DELETE FROM provider_configs;
+      DELETE FROM app_settings
+        WHERE key IN (
+          'ai_secret_key_fingerprint',
+          'provider_cooldown_ai_process_secret_fingerprint'
+        );
       DELETE FROM webhook_deliveries;
       DELETE FROM webhooks;
       DELETE FROM app_error_logs;

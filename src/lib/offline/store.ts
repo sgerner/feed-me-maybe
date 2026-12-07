@@ -13,6 +13,7 @@ import {
   clearOnlineSaves,
   clearSettledOnlineSave,
   getProtectedOnlineSaveKeys,
+  recordSettledOnlineSave,
 } from './online-saves';
 import {
   applyMutationToArticle,
@@ -2207,7 +2208,10 @@ export async function cacheSavedArticles(
     const onlineSaveKeys = getProtectedOnlineSaveKeys(scope, {
       snapshotRevision: options.snapshotRevision,
       snapshotAt: options.snapshotAt,
-      incomingIds: authoritativeSavedIds,
+      incomingIds: incomingPageIds,
+      ...(hasAuthoritativeSavedIds
+        ? { serverSavedIds: authoritativeSavedIds }
+        : {}),
     });
     const currentPendingSaveKeys = getPendingSaveKeys(scope, pending);
     const protectedSavedKeys = getProtectedSavedKeys(
@@ -4075,10 +4079,16 @@ export async function cacheOfflineSnapshot(
       requeued || woken
         ? buildActiveMutationsByArticleId(scope, pending)
         : initialActiveByArticleId;
+    const materializedSavedIds = new Set(
+      (snapshot.savedArticles ?? [])
+        .map((article) => article.id)
+        .filter((id): id is string => typeof id === 'string' && id.length > 0),
+    );
     const onlineSaveKeys = getProtectedOnlineSaveKeys(scope, {
       snapshotRevision: snapshot.serverRevision,
       snapshotAt: snapshot.snapshotAt,
-      incomingIds: serverSavedIds,
+      incomingIds: materializedSavedIds,
+      ...(savedSnapshotIds ? { serverSavedIds: savedSnapshotIds } : {}),
     });
     const currentPendingSaveKeys = getPendingSaveKeys(scope, pending);
     const protectedSavedKeys = getProtectedSavedKeys(
@@ -5319,11 +5329,9 @@ async function reconcileCachedFeedMap(
       defaultHideOnOpen,
     );
     const updated: CachedArticle[] = [];
-    let hasExplicitDeletedArticleIds = false;
     const deletedArticleIds = new Set<string>();
     for (const feedAction of actionsByFeedId.values()) {
       if (feedAction.type === 'delete' && feedAction.articleIds) {
-        hasExplicitDeletedArticleIds = true;
         for (const id of feedAction.articleIds) {
           if (typeof id === 'string' && id.trim()) {
             deletedArticleIds.add(id.trim());
@@ -5361,9 +5369,7 @@ async function reconcileCachedFeedMap(
         continue;
       }
       if (action.type === 'delete') {
-        if (hasExplicitDeletedArticleIds) {
-          deletedArticleIds.add(article.id);
-        }
+        deletedArticleIds.add(article.id);
         continue;
       }
       const resolved = applyPendingIntentFromIndex(
@@ -5432,7 +5438,7 @@ async function reconcileCachedFeedMap(
     }
 
     if (generation !== clearGeneration) return;
-    if (hasExplicitDeletedArticleIds && deletedArticleIds.size > 0) {
+    if (deletedArticleIds.size > 0) {
       const removedOutboxIds = pending
         .filter(
           (mutation) =>
@@ -6191,6 +6197,329 @@ export async function reconcileReplayedOfflineMutations(
   });
 }
 
+export async function revertLocalOnlyDismissedMutationsOnCachedArticles(
+  userScope: string,
+  input: {
+    dismissedSaveArticleIds: ReadonlyArray<string>;
+    dismissedBoostArticleIds: ReadonlyArray<string>;
+  },
+  expectedGeneration = clearGeneration,
+): Promise<void> {
+  if (
+    (input.dismissedSaveArticleIds.length === 0 &&
+      input.dismissedBoostArticleIds.length === 0) ||
+    expectedGeneration !== clearGeneration ||
+    inFlightClears > 0
+  ) {
+    return;
+  }
+  const generation = expectedGeneration;
+  return serialize(async () => {
+    const scope = await resolveWritableScopeInternal(userScope, generation);
+    if (!scope || generation !== clearGeneration) return;
+    const articles = await getScopedArticles(scope);
+    if (articles.length === 0 || generation !== clearGeneration) return;
+    const byId = new Map(articles.map((item) => [item.id, item]));
+    const changed = new Map<string, CachedArticle>();
+
+    for (const articleId of input.dismissedSaveArticleIds) {
+      const original = byId.get(articleId);
+      const current = changed.get(articleId) ?? original;
+      if (
+        !current ||
+        !original ||
+        current.local_only !== true ||
+        current.syncedServerStateAt != null
+      ) {
+        continue;
+      }
+      clearSettledOnlineSave(scope, articleId);
+      const applied = applyMutationToArticle(current, 'unsave');
+      const updated = makeCachedArticle(
+        scope,
+        {
+          ...applied,
+          local_only: false,
+          ...(current.syncedServerStateAt !== undefined
+            ? { syncedServerStateAt: null }
+            : {}),
+        },
+        original,
+      );
+      if (updated === original) {
+        changed.delete(articleId);
+      } else {
+        changed.set(articleId, updated);
+      }
+    }
+
+    for (const articleId of input.dismissedBoostArticleIds) {
+      const original = byId.get(articleId);
+      const current = changed.get(articleId) ?? original;
+      if (!current || !original) continue;
+      const rawApplied = applyMutationToArticle(current, 'unthumbs_up');
+      const applied = current.preBoostState
+        ? restorePreBoostVisibility(rawApplied, current.preBoostState)
+        : rawApplied;
+      const updated = makeCachedArticle(
+        scope,
+        {
+          ...applied,
+          preBoostState: null,
+        },
+        original,
+      );
+      if (updated === original) {
+        changed.delete(articleId);
+      } else {
+        changed.set(articleId, updated);
+      }
+    }
+
+    if (changed.size === 0 || generation !== clearGeneration) return;
+    await putRecords('articles', [...changed.values()]);
+    notifyOfflineArticlesChanged();
+  });
+}
+
+export async function reconcileDismissedArticlesFromServer(
+  userScope: string,
+  articleIds: ReadonlyArray<string>,
+  options: { fetchImpl?: typeof fetch; expectedGeneration?: number } = {},
+): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return false;
+  }
+  const generation = options.expectedGeneration ?? clearGeneration;
+  if (generation !== clearGeneration || inFlightClears > 0) {
+    return false;
+  }
+  const uniqueIds: string[] = [];
+  const seen = new Set<string>();
+  for (const rawId of articleIds) {
+    const trimmed = typeof rawId === 'string' ? rawId.trim() : '';
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    uniqueIds.push(trimmed);
+  }
+  if (uniqueIds.length === 0) return false;
+
+  const normalizedScope = await resolveWritableScopeInternal(
+    userScope,
+    generation,
+  );
+  if (!normalizedScope || generation !== clearGeneration) return false;
+  const storedAnchor = await getServerStateAnchor(normalizedScope);
+  if (generation !== clearGeneration) return false;
+
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const returnedById = new Map<string, OfflineArticle>();
+  const reconciledBatchIds = new Set<string>();
+  let latestServerRevision: number | undefined;
+  let latestServerStateAt: number | undefined;
+  const batchSize = 50;
+
+  for (let offset = 0; offset < uniqueIds.length; offset += batchSize) {
+    if (generation !== clearGeneration) return false;
+    const batchIds = uniqueIds.slice(offset, offset + batchSize);
+    try {
+      const postRes = await fetchImpl('/api/offline/articles', {
+        method: 'POST',
+        credentials: 'include',
+        cache: 'no-store',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Offline-Protocol': OFFLINE_CACHE_VERSION,
+          ...(storedAnchor ? { 'X-Offline-State-Anchor': storedAnchor } : {}),
+        },
+        body: JSON.stringify({ ids: batchIds }),
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (!postRes.ok) continue;
+      const postPayload: unknown = await postRes.json();
+      if (
+        postPayload &&
+        typeof postPayload === 'object' &&
+        !Array.isArray(postPayload) &&
+        !('savedArticles' in postPayload) &&
+        Array.isArray((postPayload as { articles?: unknown }).articles)
+      ) {
+        const typedPayload = postPayload as {
+          articles: unknown[];
+          serverRevision?: unknown;
+          serverStateAt?: unknown;
+        };
+        if (
+          typeof typedPayload.serverRevision === 'number' &&
+          Number.isSafeInteger(typedPayload.serverRevision) &&
+          typedPayload.serverRevision >= 0
+        ) {
+          latestServerRevision =
+            latestServerRevision !== undefined
+              ? Math.max(latestServerRevision, typedPayload.serverRevision)
+              : typedPayload.serverRevision;
+        }
+        if (
+          typeof typedPayload.serverStateAt === 'number' &&
+          Number.isFinite(typedPayload.serverStateAt) &&
+          typedPayload.serverStateAt >= 0
+        ) {
+          const floored = Math.floor(typedPayload.serverStateAt);
+          latestServerStateAt =
+            latestServerStateAt !== undefined
+              ? Math.max(latestServerStateAt, floored)
+              : floored;
+        }
+        const batchSet = new Set(batchIds);
+        for (const id of batchIds) {
+          reconciledBatchIds.add(id);
+        }
+        for (const entry of typedPayload.articles) {
+          if (isOfflineArticle(entry) && batchSet.has(entry.id)) {
+            returnedById.set(entry.id, entry);
+          }
+        }
+      }
+    } catch {
+      // Keep cached baseline if targeted reconciliation fails.
+    }
+  }
+
+  if (reconciledBatchIds.size === 0 || generation !== clearGeneration) {
+    return false;
+  }
+
+  let applied = false;
+  await serialize(async () => {
+    const scope = await resolveWritableScopeInternal(
+      normalizedScope,
+      generation,
+    );
+    if (!scope || generation !== clearGeneration) return;
+    const existing = await getScopedArticles(scope);
+    if (generation !== clearGeneration) return;
+    const pending = await getAllRecords<OfflineMutation>('outbox');
+    if (generation !== clearGeneration) return;
+    const { hideOnOpen: defaultHideOnOpen } =
+      await getOfflineGlobalSettingsInternal(scope);
+    if (generation !== clearGeneration) return;
+
+    const activeByArticleId = buildActiveMutationsByArticleId(scope, pending);
+    const existingById = new Map(existing.map((item) => [item.id, item]));
+    const upserts: CachedArticle[] = [];
+    const deleteKeys: string[] = [];
+    const timestamp = Date.now();
+
+    for (const articleId of reconciledBatchIds) {
+      const found = returnedById.get(articleId);
+      const previous = existingById.get(articleId);
+      const hasPendingBoost = hasActiveBoostMutation(
+        articleId,
+        activeByArticleId,
+      );
+
+      if (found) {
+        const serverSaved = Boolean(found.saved);
+        const syncedStamp = resolveSavedWatermarkStamp(
+          serverSaved,
+          false,
+          previous,
+          latestServerStateAt ?? null,
+        );
+        const mergedBase = mergeArticleWithPrevious(found, previous, {
+          local_only: false,
+          saved: serverSaved,
+          ...(serverSaved ? {} : { saved_at: null }),
+          ...(syncedStamp !== undefined
+            ? { syncedServerStateAt: syncedStamp }
+            : !serverSaved && previous?.syncedServerStateAt !== undefined
+              ? { syncedServerStateAt: null }
+              : {}),
+        });
+        const withLocalIntent = applyPendingIntentFromIndex(
+          mergedBase,
+          activeByArticleId,
+          defaultHideOnOpen,
+        );
+        if (serverSaved && withLocalIntent.saved === true) {
+          recordSettledOnlineSave(scope, found.id, latestServerRevision);
+        } else {
+          clearSettledOnlineSave(scope, found.id);
+        }
+        const shouldSetHistoryCached =
+          withLocalIntent.history_cached !== undefined ||
+          Boolean(withLocalIntent.read);
+        const updated = makeCachedArticle(
+          scope,
+          {
+            ...withLocalIntent,
+            ...(shouldSetHistoryCached
+              ? {
+                  history_cached:
+                    !withLocalIntent.saved &&
+                    matchesOfflineVisibility(withLocalIntent, 'history'),
+                }
+              : {}),
+            preBoostState: hasPendingBoost
+              ? (previous?.preBoostState ?? capturePreBoostState(mergedBase))
+              : null,
+          },
+          previous,
+          timestamp,
+        );
+        if (!previous || updated !== previous) {
+          upserts.push(updated);
+        }
+        continue;
+      }
+
+      clearSettledOnlineSave(scope, articleId);
+      if (!previous) continue;
+      const clearedBase: OfflineArticle = {
+        ...previous,
+        saved: false,
+        saved_at: null,
+        local_only: false,
+        ...(previous.syncedServerStateAt !== undefined
+          ? { syncedServerStateAt: null }
+          : {}),
+      };
+      const withLocalIntent = applyPendingIntentFromIndex(
+        clearedBase,
+        activeByArticleId,
+        defaultHideOnOpen,
+      );
+      if (previous.local_only === true && withLocalIntent.saved !== true) {
+        deleteKeys.push(previous.key);
+        continue;
+      }
+      const updated = makeCachedArticle(
+        scope,
+        {
+          ...withLocalIntent,
+          preBoostState: hasPendingBoost
+            ? (previous.preBoostState ?? capturePreBoostState(clearedBase))
+            : null,
+        },
+        previous,
+        timestamp,
+      );
+      if (updated !== previous) {
+        upserts.push(updated);
+      }
+    }
+
+    if (generation !== clearGeneration) return;
+    applied = true;
+    if (upserts.length > 0 || deleteKeys.length > 0) {
+      await replaceRecords('articles', upserts, deleteKeys);
+      notifyOfflineArticlesChanged();
+    }
+  });
+
+  return applied;
+}
+
 export async function applyMutationsToCachedArticles(
   userScope: string,
   mutations: ReadonlyArray<{
@@ -6199,6 +6528,8 @@ export async function applyMutationsToCachedArticles(
     hideOnOpen?: boolean;
     fallbackArticle?: OfflineArticle;
     restorePreBoost?: boolean;
+    rollbackFailedSave?: boolean;
+    previousSaved?: boolean;
   }>,
   expectedGeneration = clearGeneration,
 ): Promise<void> {
@@ -6219,26 +6550,47 @@ export async function applyMutationsToCachedArticles(
     const defaultHideOnOpen = needsDefaultHideOnOpen
       ? (await getOfflineGlobalSettingsInternal(scope)).hideOnOpen
       : undefined;
-    const unsaveIds = new Set(
+    const explicitUnsaveIds = new Set(
       mutations
-        .filter((item) => item.type === 'unsave')
+        .filter((item) => item.type === 'unsave' && !item.rollbackFailedSave)
         .map((item) => item.articleId),
     );
-    if (unsaveIds.size > 0) {
+    const hasFailedSaveRollback = mutations.some(
+      (item) => item.type === 'unsave' && item.rollbackFailedSave,
+    );
+    let queuedSaveArticleIds = new Set<string>();
+    if (explicitUnsaveIds.size > 0 || hasFailedSaveRollback) {
       const pending = await getAllRecords<OfflineMutation>('outbox');
       if (generation !== clearGeneration) return;
-      const removedSaveIds = pending
-        .filter(
-          (mutation) =>
-            mutation.scope === scope &&
-            unsaveIds.has(mutation.articleId) &&
-            mutation.type === 'save',
-        )
-        .map((mutation) => mutation.id);
-      if (removedSaveIds.length > 0) {
-        await replaceRecords('outbox', [], removedSaveIds);
+      if (explicitUnsaveIds.size > 0) {
+        const removedSaveIds = pending
+          .filter(
+            (mutation) =>
+              mutation.scope === scope &&
+              explicitUnsaveIds.has(mutation.articleId) &&
+              mutation.type === 'save',
+          )
+          .map((mutation) => mutation.id);
+        if (removedSaveIds.length > 0) {
+          await replaceRecords('outbox', [], removedSaveIds);
+        }
+      }
+      if (hasFailedSaveRollback) {
+        queuedSaveArticleIds = new Set(
+          pending
+            .filter(
+              (mutation) =>
+                mutation.scope === scope &&
+                !explicitUnsaveIds.has(mutation.articleId) &&
+                mutation.type === 'save',
+            )
+            .map((mutation) => mutation.articleId),
+        );
       }
     }
+    const protectedOnlineSaveKeys = hasFailedSaveRollback
+      ? getProtectedOnlineSaveKeys(scope)
+      : null;
     const articles = await getScopedArticles(scope);
     if (generation !== clearGeneration) return;
     const byId = new Map(articles.map((item) => [item.id, item]));
@@ -6249,12 +6601,42 @@ export async function applyMutationsToCachedArticles(
       hideOnOpen,
       fallbackArticle,
       restorePreBoost,
+      rollbackFailedSave,
+      previousSaved,
     } of mutations) {
-      if (type === 'unsave') {
-        clearSettledOnlineSave(scope, articleId);
-      }
       const original = byId.get(articleId);
       const current = changed.get(articleId) ?? original;
+      if (type === 'unsave' && rollbackFailedSave) {
+        const hasQueuedSave = queuedSaveArticleIds.has(articleId);
+        const hasProtectedOnlineSave = Boolean(
+          protectedOnlineSaveKeys?.has(scopedKey(scope, articleId)),
+        );
+        const hadPriorSavedState =
+          previousSaved === true ||
+          hasProtectedOnlineSave ||
+          (previousSaved === undefined &&
+            Boolean(
+              current?.saved &&
+              (current.local_only || current.syncedServerStateAt != null),
+            ));
+        if (hasQueuedSave || hadPriorSavedState) {
+          if (current && !current.saved) {
+            const restoredSaved = makeCachedArticle(
+              scope,
+              { ...current, saved: true },
+              original,
+            );
+            if (original && restoredSaved === original) {
+              changed.delete(articleId);
+            } else {
+              changed.set(articleId, restoredSaved);
+            }
+          }
+          continue;
+        }
+      } else if (type === 'unsave') {
+        clearSettledOnlineSave(scope, articleId);
+      }
       const base = current
         ? fallbackArticle?.hide_reason !== undefined &&
           (fallbackArticle.hide_reason !== null || !current.hidden)
@@ -6323,6 +6705,8 @@ export async function applyMutationToCachedArticle(
         hideOnOpen?: boolean;
         fallbackArticle?: OfflineArticle;
         restorePreBoost?: boolean;
+        rollbackFailedSave?: boolean;
+        previousSaved?: boolean;
       }
     | OfflineArticle,
   expectedGeneration = clearGeneration,
@@ -6339,11 +6723,19 @@ export async function applyMutationToCachedArticle(
     optionsOrFallback !== undefined &&
     ('hideOnOpen' in optionsOrFallback ||
       'fallbackArticle' in optionsOrFallback ||
-      'restorePreBoost' in optionsOrFallback) &&
+      'restorePreBoost' in optionsOrFallback ||
+      'rollbackFailedSave' in optionsOrFallback ||
+      'previousSaved' in optionsOrFallback) &&
     !('id' in optionsOrFallback && 'url' in optionsOrFallback);
   const hideOnOpen = isOptionsBag ? optionsOrFallback.hideOnOpen : undefined;
   const restorePreBoost = isOptionsBag
     ? optionsOrFallback.restorePreBoost
+    : undefined;
+  const rollbackFailedSave = isOptionsBag
+    ? optionsOrFallback.rollbackFailedSave
+    : undefined;
+  const previousSaved = isOptionsBag
+    ? optionsOrFallback.previousSaved
     : undefined;
   const fallbackArticle = isOptionsBag
     ? optionsOrFallback.fallbackArticle
@@ -6357,6 +6749,8 @@ export async function applyMutationToCachedArticle(
         hideOnOpen,
         fallbackArticle,
         restorePreBoost,
+        rollbackFailedSave,
+        previousSaved,
       },
     ],
     expectedGeneration,

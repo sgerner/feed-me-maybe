@@ -6,6 +6,10 @@ import {
   isRedditUrl,
 } from '#lib/reddit-comments.ts';
 import {
+  MAX_DIAGNOSTIC_ERROR_LENGTH,
+  redactBoundedSecrets,
+} from '#lib/server/ai/redact.ts';
+import {
   decodeHtmlEntities,
   decodeXmlBytes,
   escapeHtmlAttribute,
@@ -677,10 +681,11 @@ export function buildCaughtFetchErrorResult(
   err: unknown,
   fallbackMessage = 'Unknown fetch error',
 ): FetchResult {
+  const rawError = err instanceof Error ? err.message : fallbackMessage;
   return {
     success: false,
     items: [],
-    error: err instanceof Error ? err.message : fallbackMessage,
+    error: redactBoundedSecrets(rawError, MAX_DIAGNOSTIC_ERROR_LENGTH),
     ...(err instanceof SafeFetchError
       ? {
           errorCode: err.code,

@@ -558,6 +558,7 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
         'export const clearOfflinePrivateData = async () => undefined;',
         'export const getOfflineSyncStatus = async () => ({ state: "online", pendingCount: 0, needsSignIn: false });',
         'export const installOfflineSync = () => () => undefined;',
+        'export const replayOfflineMutations = async () => ({ state: "idle", synced: 0, failed: 0, conflicts: 0, remaining: 0 });',
         'export const retryBlockedOfflineMutations = async () => ({ remaining: 0, synced: 0, blocked: 0, conflicts: 0 });',
         'export const dismissBlockedOfflineMutations = async () => ({ dismissed: 0, remaining: 0 });',
         'export const registerAuthenticatedServiceWorker = () => () => undefined;',

@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { defineConfig, type Plugin } from 'vitest/config';
+import { configDefaults, defineConfig, type Plugin } from 'vitest/config';
 import { sveltekit } from '@sveltejs/kit/vite';
 import { compile, compileModule, preprocess } from 'svelte/compiler';
 import ts from 'typescript';
@@ -109,6 +109,13 @@ function svelteClientDomPlugin(): Plugin {
   };
 }
 
+export const BASE_PROJECT_EXCLUDES = [
+  ...configDefaults.exclude,
+  '**/dist/**',
+  '**/.wrangler/**',
+  '**/.venv/**',
+];
+
 export const SERIAL_TIMING_TESTS = [
   '{src,reddit-proxy,scripts}/**/*.timing.{test,spec}.{js,ts}',
   'src/lib/components/RedditComments.test.ts',
@@ -127,6 +134,7 @@ export default defineConfig({
   // directory without any so tests only see what they export themselves.
   plugins: [sveltekit({ env: { dir: 'src' } })],
   test: {
+    exclude: [...BASE_PROJECT_EXCLUDES],
     projects: [
       {
         extends: true,
@@ -137,7 +145,11 @@ export default defineConfig({
             'reddit-proxy/**/*.{test,spec}.{js,ts}',
             'scripts/**/*.{test,spec}.{js,ts}',
           ],
-          exclude: ['src/**/*.dom.{test,spec}.{js,ts}', ...SERIAL_TIMING_TESTS],
+          exclude: [
+            ...BASE_PROJECT_EXCLUDES,
+            'src/**/*.dom.{test,spec}.{js,ts}',
+            ...SERIAL_TIMING_TESTS,
+          ],
           sequence: {
             groupOrder: 0,
           },
@@ -167,6 +179,7 @@ export default defineConfig({
         test: {
           name: 'dom',
           include: ['src/**/*.dom.{test,spec}.{js,ts}'],
+          exclude: [...BASE_PROJECT_EXCLUDES],
           setupFiles: ['src/test-setup.ts', 'src/lib/test-utils/dom.ts'],
           sequence: {
             groupOrder: 0,
@@ -180,7 +193,10 @@ export default defineConfig({
         test: {
           name: 'node-serial',
           include: SERIAL_TIMING_TESTS,
-          exclude: ['src/**/*.dom.{test,spec}.{js,ts}'],
+          exclude: [
+            ...BASE_PROJECT_EXCLUDES,
+            'src/**/*.dom.{test,spec}.{js,ts}',
+          ],
           fileParallelism: false,
           sequence: {
             groupOrder: 1,

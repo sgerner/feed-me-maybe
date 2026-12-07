@@ -26,7 +26,7 @@ from collections import Counter
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit, urlunsplit
 
 
 DEFAULT_CUTOFF = "2026-09-22T00:00:00Z"
@@ -145,6 +145,73 @@ def iso_timestamp(epoch_ms: int | float | None) -> str | None:
         .isoformat()
         .replace("+00:00", "Z")
     )
+
+
+_FEED_OR_HTTP_URL_RE = re.compile(
+    r"^(?:(feed:(?://)?)(https?://[\s\S]*)|(feed://)([\s\S]*)|(https?://[\s\S]*))$",
+    re.IGNORECASE,
+)
+
+
+def _strip_malformed_url_parts(raw: str) -> str:
+    without_creds = re.sub(r"//[^/\s?#]+@", "//", raw)
+    query_idx = without_creds.find("?")
+    hash_idx = without_creds.find("#")
+    cut_indices = [idx for idx in (query_idx, hash_idx) if idx != -1]
+    return without_creds[: min(cut_indices)] if cut_indices else without_creds
+
+
+def _sanitize_http_like_url(raw_http_url: str) -> str:
+    without_complex_creds = (
+        re.sub(r"//[^/\s?#]+@", "//", raw_http_url)
+        if re.search(r"//[^/\s?#]+@", raw_http_url)
+        else raw_http_url
+    )
+    had_creds = without_complex_creds != raw_http_url
+    try:
+        parsed = urlsplit(without_complex_creds)
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+            return _strip_malformed_url_parts(without_complex_creds)
+        has_parsed_creds = bool(parsed.username or parsed.password)
+        has_query_or_hash = bool(parsed.query or parsed.fragment)
+        if not had_creds and not has_parsed_creds and not has_query_or_hash:
+            return raw_http_url
+        host = parsed.hostname
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        netloc = f"{host}:{parsed.port}" if parsed.port else host
+        path = parsed.path or "/"
+        return urlunsplit((parsed.scheme.lower(), netloc, path, "", ""))
+    except ValueError:
+        return _strip_malformed_url_parts(without_complex_creds)
+
+
+def sanitize_outbound_url(value: Any) -> str:
+    if value is None:
+        return ""
+    raw = str(value)
+    trimmed = raw.strip()
+    if not trimmed:
+        return ""
+    match = _FEED_OR_HTTP_URL_RE.match(trimmed)
+    if not match:
+        return raw
+    if match.group(1) and match.group(2):
+        sanitized_inner = _sanitize_http_like_url(match.group(2))
+        return (
+            trimmed if sanitized_inner == match.group(2) else f"{match.group(1)}{sanitized_inner}"
+        )
+    if match.group(3) and match.group(4) is not None:
+        inner_body = match.group(4)
+        if not inner_body:
+            return trimmed
+        synthetic = f"http://{inner_body}"
+        sanitized_synthetic = _sanitize_http_like_url(synthetic)
+        if sanitized_synthetic == synthetic:
+            return trimmed
+        stripped = re.sub(r"^http://", "", sanitized_synthetic, count=1, flags=re.IGNORECASE)
+        return f"{match.group(3)}{stripped}"
+    return _sanitize_http_like_url(match.group(5) or trimmed)
 
 
 def compact_text(value: Any, limit: int) -> str:
@@ -544,14 +611,14 @@ def source_counts(
     ).fetchall()
     preferred = [
         {
-            "source": compact_text(row["source"], 100),
+            "source": compact_text(sanitize_outbound_url(row["source"]), 100),
             "interactions": int(row["interaction_count"] or 0),
         }
         for row in positive
     ]
     avoided = [
         {
-            "source": compact_text(row["source"], 100),
+            "source": compact_text(sanitize_outbound_url(row["source"]), 100),
             "interactions": int(row["interaction_count"] or 0),
         }
         for row in negative
@@ -759,7 +826,10 @@ def temporal_profile(
     def ranked_sources(counts: Counter[str]) -> list[dict[str, Any]]:
         names: dict[str, str] = {}
         for event in events:
-            names.setdefault(str(event["feed_id"]), compact_text(event["source"], 100))
+            names.setdefault(
+                str(event["feed_id"]),
+                compact_text(sanitize_outbound_url(event["source"]), 100),
+            )
         rows = sorted(counts.items(), key=lambda item: (-item[1], names.get(item[0], "")))[:5]
         return [
             {"source": names.get(feed_id, ""), "interactions": count} for feed_id, count in rows
@@ -784,7 +854,7 @@ def state_for_article(
         "candidate": {
             "title": compact_text(row["title"], 240),
             "author": compact_text(row["author"], 120),
-            "source": compact_text(row["feed_title"], 120),
+            "source": compact_text(sanitize_outbound_url(row["feed_title"]), 120),
             "source_category": compact_text(row["feed_category"], 80),
             "summary": compact_text(row["ai_summary"] or row["summary"], 1400),
             "content_excerpt": compact_text(row["content"], 2200),
@@ -1065,7 +1135,7 @@ def export_cohort(args: argparse.Namespace) -> dict[str, Any]:
                     "firstActionType": str(article["first_action_type"] or "unknown"),
                     "mixedOpenAndDown": bool(article["has_open"] and article["has_down"]),
                     "feedId": article["feed_id"],
-                    "feed": compact_text(article["feed_title"], 120),
+                    "feed": compact_text(sanitize_outbound_url(article["feed_title"]), 120),
                 }
             else:
                 reader_profile = current_profile or {}

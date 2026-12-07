@@ -6,6 +6,14 @@ DB_DIR="$(dirname "$DB_PATH")"
 
 mkdir -p "$DB_DIR"
 
+case "${ORIGIN-}" in
+  *[![:space:]]*)
+    ;;
+  *)
+    unset ORIGIN
+    ;;
+esac
+
 if [ "$#" -gt 0 ]; then
   case "$1" in
     node|nodejs)

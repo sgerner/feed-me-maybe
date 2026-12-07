@@ -1552,7 +1552,7 @@ describe('article state foundation', () => {
       expect(savedRow.saved).toBe(1);
     }
 
-    // 3. Explicit clearFeedArticles flags stale save with 409 and resolves in one Retry request
+    // 3. Explicit clearFeedArticles promotes stale save with HTTP 200 and resets cleared_at to null
     clearFeedArticles('feed-clear-test');
     const clearedRow = db
       .prepare('SELECT read, hidden, cleared_at FROM articles WHERE id = ?')
@@ -1578,35 +1578,18 @@ describe('article state foundation', () => {
       nextAttemptAt: offlineQueuedAt,
       state: 'pending' as const,
     };
-    const clearedConflictRes = await postInteraction({
+    const clearedPromoteRes = await postInteraction({
       request: new Request(
         'http://localhost/api/interactions',
         buildInteractionRequest(staleClearedSave),
       ),
       locals: { sessionId: 'sess' },
     } as never);
-    expect(clearedConflictRes.status).toBe(409);
-
-    const [requeuedCleared] = requeueBlockedMutations(
-      [
-        {
-          ...staleClearedSave,
-          state: 'conflict',
-          blockedStatus: 409,
-          lastError: 'Article state changed more recently on the server',
-        },
-      ],
-      Date.now() + 10,
-    );
-    const clearedRetryRes = await postInteraction({
-      request: new Request(
-        'http://localhost/api/interactions',
-        buildInteractionRequest(requeuedCleared),
-      ),
-      locals: { sessionId: 'sess' },
-    } as never);
-    expect(clearedRetryRes.status).toBe(200);
-    expect(getArticleState('save-after-clear')?.saved).toBe(true);
+    expect(clearedPromoteRes.status).toBe(200);
+    expect(getArticleState('save-after-clear')).toMatchObject({
+      saved: true,
+      clearedAt: null,
+    });
 
     // Genuine same-group conflict (server explicit save -> unsave newer than queuedAt) returns 409,
     // and clicking Retry refreshes queuedAt and resolves in a single request.
@@ -3447,6 +3430,34 @@ describe('article state foundation', () => {
         await postStaleOffline(
           'explicit-undo',
           'restore',
+          'convergent-undo-restore',
+        )
+      ).status,
+    ).toBe(200);
+    // Divergent restore after undoing an online restore (server back to hidden=1) still rejects with 409
+    const hiddenBase = applyArticleState({
+      articleIds: ['explicit-undo'],
+      action: 'hide',
+    });
+    db.prepare(
+      'UPDATE article_state_history SET created_at = ? WHERE operation_id = ?',
+    ).run(staleQueuedAt - 1_000, hiddenBase.operationId);
+    db.prepare(
+      'UPDATE user_interactions SET timestamp = ? WHERE article_id = ?',
+    ).run(staleQueuedAt - 1_000, 'explicit-undo');
+    const onlineRestore = applyArticleState({
+      articleIds: ['explicit-undo'],
+      action: 'restore',
+    });
+    db.prepare(
+      'UPDATE article_state_history SET created_at = ? WHERE operation_id = ?',
+    ).run(staleQueuedAt - 500, onlineRestore.operationId);
+    undoArticleState({ operationId: onlineRestore.operationId });
+    expect(
+      (
+        await postStaleOffline(
+          'explicit-undo',
+          'restore',
           'conflict-undo-restore',
         )
       ).status,
@@ -3459,7 +3470,7 @@ describe('article state foundation', () => {
         .status,
     ).toBe(409);
 
-    // 4. Explicit clearFeedArticles online mutation rejects save/hide/read domains with 409 while allowing orthogonal thumbs_up
+    // 4. Explicit clearFeedArticles rejects stale hide/unread with 409 while promoting save/read/open and allowing orthogonal thumbs_up
     db.prepare(
       'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
     ).run(
@@ -3478,16 +3489,16 @@ describe('article state foundation', () => {
       staleQueuedAt - 5_000,
       staleQueuedAt - 5_000,
     );
+    insertArticle.run(
+      'cleared-promote-save-article',
+      'feed-clear-guard',
+      'https://example.com/cleared-promote-save',
+      'Cleared Promote Save',
+      staleQueuedAt - 5_000,
+      staleQueuedAt - 5_000,
+      staleQueuedAt - 5_000,
+    );
     clearFeedArticles('feed-clear-guard');
-    expect(
-      (
-        await postStaleOffline(
-          'cleared-guard-article',
-          'save',
-          'conflict-cleared-save',
-        )
-      ).status,
-    ).toBe(409);
     expect(
       (
         await postStaleOffline(
@@ -3512,6 +3523,15 @@ describe('article state foundation', () => {
           'cleared-guard-article',
           'thumbs_up',
           'orthogonal-cleared-thumbs-up',
+        )
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await postStaleOffline(
+          'cleared-promote-save-article',
+          'save',
+          'promote-cleared-save',
         )
       ).status,
     ).toBe(200);
@@ -5217,5 +5237,242 @@ describe('article state foundation', () => {
     } finally {
       nowSpy.mockRestore();
     }
+  });
+
+  it('promotes cleared rows on pre-clear and retried open, read, and save into /history with user_interactions and accepts convergent offline save/unsave with HTTP 200', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { clearFeedArticles } =
+      await import('#lib/server/feed-management.ts');
+    const { buildHistoryVisibleWhereClause } =
+      await import('#lib/server/history.ts');
+    const { applyArticleState, getArticleState } =
+      await import('./article-state');
+    const { POST: postInteraction } =
+      await import('../../routes/api/interactions/+server');
+    const { buildInteractionRequest, requeueBlockedMutations } =
+      await import('#lib/offline/outbox.ts');
+    const { mutationDedupeKey } = await import('#lib/offline/state.ts');
+
+    const db = getDb();
+    const t0 = Date.now();
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-clear-promo',
+      'https://example.com/clear-promo.xml',
+      'Clear Promotion Feed',
+      t0 - 20_000,
+      t0 - 20_000,
+    );
+    const insertArt = db.prepare(
+      'INSERT INTO articles (id, feed_id, url, title, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    );
+    for (const id of [
+      'pre-clear-open-visible',
+      'pre-clear-open-hoo',
+      'pre-clear-read',
+      'pre-clear-save',
+      'retry-clear-open',
+      'retry-clear-read',
+      'conv-save',
+      'conv-unsave',
+      'passive-open-hidden',
+    ]) {
+      insertArt.run(
+        id,
+        'feed-clear-promo',
+        `https://example.com/${id}`,
+        id,
+        t0 - 20_000,
+        t0 - 20_000,
+        t0 - 20_000,
+      );
+    }
+
+    const preClearQueuedAt = t0 - 10_000;
+    clearFeedArticles('feed-clear-promo');
+
+    // 1. Pre-clear offline open (hideOnOpen=false & hideOnOpen=true), read, and save promote with HTTP 200 and zero 409s
+    for (const item of [
+      {
+        id: 'pre-clear-open-visible',
+        type: 'open' as const,
+        hideOnOpen: false,
+      },
+      { id: 'pre-clear-open-hoo', type: 'open' as const, hideOnOpen: true },
+      { id: 'pre-clear-read', type: 'read' as const },
+      { id: 'pre-clear-save', type: 'save' as const },
+    ]) {
+      const res = await postInteraction({
+        request: new Request(
+          'http://localhost/api/interactions',
+          buildInteractionRequest({
+            id: `mut-${item.id}`,
+            idempotencyKey: `offline:${item.id}`,
+            scope: 'admin',
+            articleId: item.id,
+            type: item.type,
+            ...(item.hideOnOpen !== undefined
+              ? { hideOnOpen: item.hideOnOpen }
+              : {}),
+            dedupeKey: mutationDedupeKey(item.id, item.type),
+            sequence: 1,
+            queuedAt: preClearQueuedAt,
+            attempts: 0,
+            nextAttemptAt: preClearQueuedAt,
+            state: 'pending',
+          }),
+        ),
+        locals: { sessionId: 'sess' },
+      } as never);
+      expect(res.status, `expected 200 for ${item.id}`).toBe(200);
+    }
+
+    expect(getArticleState('pre-clear-open-visible')).toMatchObject({
+      read: true,
+      hidden: false,
+      clearedAt: null,
+    });
+    expect(getArticleState('pre-clear-open-hoo')).toMatchObject({
+      read: true,
+      hidden: true,
+      clearedAt: null,
+    });
+    expect(getArticleState('pre-clear-read')).toMatchObject({
+      read: true,
+      hidden: false,
+      clearedAt: null,
+    });
+    expect(getArticleState('pre-clear-save')).toMatchObject({
+      saved: true,
+      clearedAt: null,
+    });
+
+    // 2. Retried conflicted open and read on cleared rows reset cleared_at, record user_interactions, and show in /history
+    const [retriedOpen, retriedRead] = requeueBlockedMutations(
+      [
+        {
+          id: 'mut-retry-open',
+          idempotencyKey: 'offline:retry-clear-open',
+          scope: 'admin',
+          articleId: 'retry-clear-open',
+          type: 'open',
+          hideOnOpen: true,
+          dedupeKey: mutationDedupeKey('retry-clear-open', 'open'),
+          sequence: 2,
+          queuedAt: preClearQueuedAt,
+          attempts: 1,
+          nextAttemptAt: preClearQueuedAt,
+          state: 'conflict',
+          blockedStatus: 409,
+        },
+        {
+          id: 'mut-retry-read',
+          idempotencyKey: 'offline:retry-clear-read',
+          scope: 'admin',
+          articleId: 'retry-clear-read',
+          type: 'read',
+          dedupeKey: mutationDedupeKey('retry-clear-read', 'read'),
+          sequence: 3,
+          queuedAt: preClearQueuedAt,
+          attempts: 1,
+          nextAttemptAt: preClearQueuedAt,
+          state: 'conflict',
+          blockedStatus: 409,
+        },
+      ],
+      t0 + 5_000,
+    );
+
+    for (const mut of [retriedOpen, retriedRead]) {
+      const res = await postInteraction({
+        request: new Request(
+          'http://localhost/api/interactions',
+          buildInteractionRequest(mut),
+        ),
+        locals: { sessionId: 'sess' },
+      } as never);
+      expect(res.status).toBe(200);
+    }
+
+    const historyIds = (
+      db
+        .prepare(
+          `SELECT a.id FROM articles a
+           JOIN feeds f ON f.id = a.feed_id
+           WHERE a.feed_id = 'feed-clear-promo'
+             AND ${buildHistoryVisibleWhereClause('a')}
+           ORDER BY a.id ASC`,
+        )
+        .all() as Array<{ id: string }>
+    ).map((row) => row.id);
+    expect(historyIds).toEqual([
+      'pre-clear-open-hoo',
+      'pre-clear-open-visible',
+      'pre-clear-read',
+      'retry-clear-open',
+      'retry-clear-read',
+    ]);
+
+    for (const [articleId, expectedType] of [
+      ['pre-clear-open-visible', 'open'],
+      ['pre-clear-open-hoo', 'open'],
+      ['pre-clear-read', 'read'],
+      ['retry-clear-open', 'open'],
+      ['retry-clear-read', 'read'],
+    ] as const) {
+      const count = db
+        .prepare(
+          'SELECT COUNT(*) AS c FROM user_interactions WHERE article_id = ? AND interaction_type = ?',
+        )
+        .get(articleId, expectedType) as { c: number };
+      expect(count.c, `interaction ${expectedType} for ${articleId}`).toBe(1);
+    }
+
+    // 3. Convergent offline save & unsave (and passive open on explicitly hidden uncleared row) return HTTP 200
+    // Clear cleared_at on conv-save, conv-unsave, passive-open-hidden first to make them uncleared
+    applyArticleState({
+      articleIds: ['conv-save', 'conv-unsave', 'passive-open-hidden'],
+      action: 'restore',
+    });
+    applyArticleState({ articleIds: ['conv-save'], action: 'save' });
+    applyArticleState({ articleIds: ['conv-unsave'], action: 'save' });
+    applyArticleState({ articleIds: ['conv-unsave'], action: 'unsave' });
+    applyArticleState({ articleIds: ['passive-open-hidden'], action: 'hide' });
+
+    for (const item of [
+      { id: 'conv-save', type: 'save' as const },
+      { id: 'conv-unsave', type: 'unsave' as const },
+      { id: 'passive-open-hidden', type: 'open' as const, hideOnOpen: false },
+    ]) {
+      const res = await postInteraction({
+        request: new Request(
+          'http://localhost/api/interactions',
+          buildInteractionRequest({
+            id: `mut-${item.id}`,
+            idempotencyKey: `offline:${item.id}`,
+            scope: 'admin',
+            articleId: item.id,
+            type: item.type,
+            ...(item.hideOnOpen !== undefined
+              ? { hideOnOpen: item.hideOnOpen }
+              : {}),
+            dedupeKey: mutationDedupeKey(item.id, item.type),
+            sequence: 10,
+            queuedAt: preClearQueuedAt,
+            attempts: 0,
+            nextAttemptAt: preClearQueuedAt,
+            state: 'pending',
+          }),
+        ),
+        locals: { sessionId: 'sess' },
+      } as never);
+      expect(res.status, `convergent 200 for ${item.id}`).toBe(200);
+    }
+    expect(getArticleState('conv-save')?.saved).toBe(true);
+    expect(getArticleState('conv-unsave')?.saved).toBe(false);
+    expect(getArticleState('passive-open-hidden')).toMatchObject({
+      hidden: true,
+    });
   });
 });
