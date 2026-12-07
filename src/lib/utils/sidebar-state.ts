@@ -12,6 +12,7 @@ import {
   buildSearchQuery,
   MAX_SEARCH_LENGTH,
   parseSearchQuery,
+  quoteSearchTokenIfNeeded,
   removeCategoryFromSearchQuery,
   renameCategoryInSearchQuery,
   resolveEffectiveSearchSort,
@@ -596,15 +597,139 @@ export function getUnreadToggleHref(
 }
 
 export function buildCategorySearchUnreadHref(category: string): string {
+  return buildCategorySearchHref(category, true);
+}
+
+export function buildCategorySearchHref(
+  category: string,
+  unreadOnly = false,
+): string {
   const trimmed = normalizeCategory(category);
   if (!trimmed) {
-    return '/search?q=is%3Aunread';
+    return unreadOnly ? '/search?q=is%3Aunread' : '/search';
   }
   const escaped = trimmed.replace(/"/g, '""');
-  const params = new URLSearchParams({
-    q: `category:"${escaped}" is:unread`,
-  });
+  const q = unreadOnly
+    ? `category:"${escaped}" is:unread`
+    : `category:"${escaped}"`;
+  const params = new URLSearchParams({ q });
   return `/search?${params.toString()}`;
+}
+
+export function buildFeedSearchHref(
+  feedId: string,
+  unreadOnly = false,
+): string {
+  const trimmed = feedId.trim();
+  if (!trimmed) {
+    return unreadOnly ? '/search?q=is%3Aunread' : '/search';
+  }
+  const feedToken = `feed:${quoteSearchTokenIfNeeded(trimmed)}`;
+  const q = unreadOnly ? `${feedToken} is:unread` : feedToken;
+  const params = new URLSearchParams({ q });
+  return `/search?${params.toString()}`;
+}
+
+export function buildScopedSearchHref(
+  url: UrlLike,
+  options: { defaultFeedFilter?: FeedFilter } = {},
+): string {
+  const pathname = url.pathname;
+  const unreadParam = url.searchParams.get('unread');
+  const hasExplicitUnread = unreadParam === '1' || unreadParam === 'true';
+
+  const feedMatch = pathname.match(/^\/feeds\/([^/]+)$/);
+  if (feedMatch) {
+    let feedId = feedMatch[1];
+    try {
+      feedId = decodeURIComponent(feedId);
+    } catch {
+      // Keep raw segment if malformed percent-encoding.
+    }
+    const unreadOnly = resolveFeedUnreadOnly(
+      unreadParam,
+      options.defaultFeedFilter ?? 'all',
+    );
+    return buildFeedSearchHref(feedId, unreadOnly);
+  }
+
+  if (pathname === '/') {
+    const category = normalizeCategory(url.searchParams.get('category') || '');
+    if (category) {
+      return buildCategorySearchHref(category, hasExplicitUnread);
+    }
+    if (hasExplicitUnread) {
+      return '/search?q=is%3Aunread';
+    }
+    return '/search';
+  }
+
+  if (pathname === '/inbox') {
+    const category = normalizeCategory(url.searchParams.get('category') || '');
+    return buildCategorySearchHref(category, true);
+  }
+
+  if (pathname === '/saved') {
+    const q = hasExplicitUnread ? 'is:saved is:unread' : 'is:saved';
+    const params = new URLSearchParams({ q });
+    return `/search?${params.toString()}`;
+  }
+
+  if (pathname === '/history') {
+    const params = new URLSearchParams({ q: 'is:read' });
+    return `/search?${params.toString()}`;
+  }
+
+  return '/search';
+}
+
+export type SearchReturnTarget = {
+  href: string;
+  label: string;
+};
+
+export function describeSearchReturnTarget(
+  url: UrlLike | null | undefined,
+  feeds: readonly { id: string; title?: string | null }[] = [],
+): SearchReturnTarget | null {
+  if (!url) return null;
+  const pathname = url.pathname;
+  const href = `${pathname}${url.search}`;
+
+  const feedMatch = pathname.match(/^\/feeds\/([^/]+)$/);
+  if (feedMatch) {
+    let feedId = feedMatch[1];
+    try {
+      feedId = decodeURIComponent(feedId);
+    } catch {
+      // Keep raw segment if malformed.
+    }
+    const matched = feeds.find(
+      (feed) => feed.id.trim().toLowerCase() === feedId.trim().toLowerCase(),
+    );
+    const label = matched?.title?.trim() || feedId;
+    return { href, label };
+  }
+
+  if (pathname === '/') {
+    const category = normalizeCategory(url.searchParams.get('category') || '');
+    return { href, label: category || 'All Articles' };
+  }
+
+  if (pathname === '/inbox') {
+    const category = normalizeCategory(url.searchParams.get('category') || '');
+    return { href, label: category ? `${category} inbox` : 'Inbox' };
+  }
+
+  if (pathname === '/saved') {
+    return { href, label: 'Saved' };
+  }
+
+  if (pathname === '/history') {
+    return { href, label: 'History' };
+  }
+
+  return null;
 }
 
 export function emitFeedStateMutation(mutation: FeedStateMutation): number {
@@ -844,6 +969,7 @@ export type ShellFeedStateContext = {
   getFeeds: () => ReadonlyArray<{
     id: string;
     url?: string;
+    site_url?: string | null;
     title?: string | null;
     icon_url?: string | null;
     category?: string | null;
@@ -866,7 +992,7 @@ export type ShellFeedStateContext = {
     id: string;
     name: string;
     query: string;
-    sort: 'relevance' | 'recent';
+    sort: 'relevance' | 'recent' | 'oldest';
     pinned: boolean;
     unreadCount?: number;
     totalCount?: number;

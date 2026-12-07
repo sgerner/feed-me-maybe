@@ -17,6 +17,7 @@ import {
   findActiveSavedSearchId,
   findActiveTokenBounds,
   formatCategorySearchToken,
+  formatFeedPickerLabel,
   getSearchOperatorSuggestions,
   hasPositiveSearchTerms,
   hasSearchCriteria,
@@ -306,8 +307,13 @@ describe('shared runtime-neutral search-query parser and contract', () => {
     expect(resolveSearchSort(parseSearchQuery('-clickbait'), 'relevance')).toBe(
       'relevance',
     );
-    expect(resolveEffectiveSearchSort('is:saved', null)).toBe('relevance');
+    expect(resolveEffectiveSearchSort('is:saved', null)).toBe('recent');
+    expect(resolveEffectiveSearchSort('is:saved', 'relevance')).toBe(
+      'relevance',
+    );
     expect(resolveEffectiveSearchSort('is:saved', 'recent')).toBe('recent');
+    expect(resolveEffectiveSearchSort('is:saved', 'oldest')).toBe('oldest');
+    expect(resolveEffectiveSearchSort('quantum', null)).toBe('relevance');
   });
 
   it('rejects empty, unsupported, and negated unsupported is: tokens identically in parseSearchQuery and searchCachedArticles without ever dropping them', () => {
@@ -1022,6 +1028,12 @@ describe('pinned saved search links and active search matching', () => {
         query: 'category:science is:unread',
         sort: null,
       }),
+    ).toBe('cat-science-recent');
+    expect(
+      findActiveSavedSearchId([categoryRelevance, categoryRecent], {
+        query: 'category:science is:unread',
+        sort: 'relevance',
+      }),
     ).toBe('cat-science');
     expect(
       findActiveSavedSearchId([categoryRelevance, categoryRecent], {
@@ -1124,8 +1136,10 @@ describe('offline search evaluator and parser edge cases', () => {
     expect(resolveSearchSort(emptyParsed, 'relevance')).toBe('recent');
 
     const filterOnly = parseSearchQuery('is:unread');
-    expect(resolveSearchSort(filterOnly)).toBe('relevance');
+    expect(resolveSearchSort(filterOnly)).toBe('recent');
+    expect(resolveSearchSort(filterOnly, 'relevance')).toBe('relevance');
     expect(resolveSearchSort(filterOnly, 'recent')).toBe('recent');
+    expect(resolveSearchSort(filterOnly, 'oldest')).toBe('oldest');
 
     const withTerms = parseSearchQuery('quantum is:unread');
     expect(resolveSearchSort(withTerms)).toBe('relevance');
@@ -1948,5 +1962,207 @@ describe('lazy offline field tokenization and revision/hash token cache', () => 
       }
     }
     clearOfflineSearchTokenCache();
+  });
+
+  it('matches exact feed IDs strictly without bleeding into substring-matching titles, disambiguates duplicate labels, and sorts oldest-first', () => {
+    const feeds = [
+      {
+        id: 'feed-go',
+        title: 'Go',
+        url: 'https://go.dev/blog/feed.atom',
+        siteUrl: 'https://go.dev/',
+        category: 'Engineering',
+      },
+      {
+        id: 'feed-google',
+        title: 'Google Cloud Blog',
+        url: 'https://cloud.google.com/blog/rss',
+        siteUrl: 'https://cloud.google.com/',
+        category: 'Engineering',
+      },
+      {
+        id: 'feed-eng-a',
+        title: 'Engineering Blog',
+        url: 'https://alpha.example.com/feed.xml',
+        siteUrl: 'https://alpha.example.com/',
+        category: 'Engineering',
+      },
+      {
+        id: 'feed-eng-b',
+        title: 'Engineering Blog',
+        url: 'https://beta.example.com/rss.xml',
+        siteUrl: 'https://beta.example.com/',
+        category: 'Engineering',
+      },
+    ];
+
+    // Duplicate title disambiguation appends host domain
+    expect(formatFeedPickerLabel(feeds[0], feeds)).toBe('Go');
+    expect(formatFeedPickerLabel(feeds[2], feeds)).toBe(
+      'Engineering Blog (alpha.example.com)',
+    );
+    expect(formatFeedPickerLabel(feeds[3], feeds)).toBe(
+      'Engineering Blog (beta.example.com)',
+    );
+
+    const articles: CachedSearchableArticle[] = [
+      {
+        id: 'go-old',
+        feed_id: 'feed-go',
+        feed_title: 'Go',
+        feed_url: 'https://go.dev/blog/feed.atom',
+        feed_site_url: 'https://go.dev/',
+        feed_category: 'Engineering',
+        feed_enabled: true,
+        url: 'https://go.dev/blog/go1.21',
+        title: 'Go 1.21 Release',
+        author: null,
+        summary: 'Go 1.21 summary',
+        content: 'Go 1.21 content',
+        categories: null,
+        published_at: 1_700_000_000_000,
+        fetched_at: 1_700_000_000_000,
+        read: false,
+        saved: false,
+        hidden: false,
+        thumbs_down: false,
+        rejected: false,
+      },
+      {
+        id: 'go-new',
+        feed_id: 'feed-go',
+        feed_title: 'Go',
+        feed_url: 'https://go.dev/blog/feed.atom',
+        feed_site_url: 'https://go.dev/',
+        feed_category: 'Engineering',
+        feed_enabled: true,
+        url: 'https://go.dev/blog/go1.24',
+        title: 'Go 1.24 Release',
+        author: null,
+        summary: 'Go 1.24 summary',
+        content: 'Go 1.24 content',
+        categories: null,
+        published_at: 1_700_000_500_000,
+        fetched_at: 1_700_000_500_000,
+        read: false,
+        saved: false,
+        hidden: false,
+        thumbs_down: false,
+        rejected: false,
+      },
+      {
+        id: 'google-1',
+        feed_id: 'feed-google',
+        feed_title: 'Google Cloud Blog',
+        feed_url: 'https://cloud.google.com/blog/rss',
+        feed_site_url: 'https://cloud.google.com/',
+        feed_category: 'Engineering',
+        feed_enabled: true,
+        url: 'https://cloud.google.com/blog/next',
+        title: 'Google Cloud Next',
+        author: null,
+        summary: 'Cloud summary',
+        content: 'Cloud content',
+        categories: null,
+        published_at: 1_700_000_300_000,
+        fetched_at: 1_700_000_300_000,
+        read: false,
+        saved: false,
+        hidden: false,
+        thumbs_down: false,
+        rejected: false,
+      },
+      {
+        id: 'eng-a-1',
+        feed_id: 'feed-eng-a',
+        feed_title: 'Engineering Blog',
+        feed_url: 'https://alpha.example.com/feed.xml',
+        feed_site_url: 'https://alpha.example.com/',
+        feed_category: 'Engineering',
+        feed_enabled: true,
+        url: 'https://alpha.example.com/post-1',
+        title: 'Alpha Post',
+        author: null,
+        summary: 'Alpha summary',
+        content: 'Alpha content',
+        categories: null,
+        published_at: 1_700_000_100_000,
+        fetched_at: 1_700_000_100_000,
+        read: false,
+        saved: false,
+        hidden: false,
+        thumbs_down: false,
+        rejected: false,
+      },
+      {
+        id: 'eng-b-1',
+        feed_id: 'feed-eng-b',
+        feed_title: 'Engineering Blog',
+        feed_url: 'https://beta.example.com/rss.xml',
+        feed_site_url: 'https://beta.example.com/',
+        feed_category: 'Engineering',
+        feed_enabled: true,
+        url: 'https://beta.example.com/post-1',
+        title: 'Beta Post',
+        author: null,
+        summary: 'Beta summary',
+        content: 'Beta content',
+        categories: null,
+        published_at: 1_700_000_200_000,
+        fetched_at: 1_700_000_200_000,
+        read: false,
+        saved: false,
+        hidden: false,
+        thumbs_down: false,
+        rejected: false,
+      },
+    ];
+
+    // Exact feed ID matches only feed-go, never Google Cloud Blog
+    const exactIdResult = searchCachedArticles(articles, {
+      query: 'feed:feed-go',
+      feeds,
+    });
+    expect(exactIdResult.sort).toBe('recent');
+    expect(exactIdResult.articles.map((a) => a.id)).toEqual([
+      'go-new',
+      'go-old',
+    ]);
+
+    // Oldest sort orders ascending by timestamp
+    const oldestResult = searchCachedArticles(articles, {
+      query: 'feed:feed-go',
+      sort: 'oldest',
+      feeds,
+    });
+    expect(oldestResult.sort).toBe('oldest');
+    expect(oldestResult.articles.map((a) => a.id)).toEqual([
+      'go-old',
+      'go-new',
+    ]);
+
+    // Exact title "Go" matches only Go feed, not "Google Cloud Blog"
+    const exactTitleResult = searchCachedArticles(articles, {
+      query: 'feed:Go',
+      feeds,
+    });
+    expect(exactTitleResult.articles.map((a) => a.id)).toEqual([
+      'go-new',
+      'go-old',
+    ]);
+
+    // Substring fallback still works when no exact ID/title/url matches
+    const substringResult = searchCachedArticles(articles, {
+      query: 'feed:Cloud',
+      feeds,
+    });
+    expect(substringResult.articles.map((a) => a.id)).toEqual(['google-1']);
+
+    // Exact feed ID isolates one of two feeds with identical titles
+    const dupIdResult = searchCachedArticles(articles, {
+      query: 'feed:feed-eng-a',
+      feeds,
+    });
+    expect(dupIdResult.articles.map((a) => a.id)).toEqual(['eng-a-1']);
   });
 });

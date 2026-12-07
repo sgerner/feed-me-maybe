@@ -50,7 +50,7 @@ export type SearchQueuePagination = {
   kind: 'search';
   nextCursor: string | null;
   query: string;
-  sort?: 'relevance' | 'recent';
+  sort?: 'relevance' | 'recent' | 'oldest';
   overlapPages?: number;
 };
 
@@ -397,7 +397,9 @@ function normalizeQueuePagination(
         ? record.nextCursor.trim()
         : null;
     const sort =
-      record.sort === 'recent' || record.sort === 'relevance'
+      record.sort === 'recent' ||
+      record.sort === 'oldest' ||
+      record.sort === 'relevance'
         ? record.sort
         : undefined;
     const overlapPages = normalizeOverlapPages(record.overlapPages);
@@ -1126,7 +1128,11 @@ export function buildQueueNextPageRequest(
       params.set('q', pagination.query);
     }
     params.set('cursor', pagination.nextCursor);
-    if (pagination.sort === 'recent' || pagination.sort === 'relevance') {
+    if (
+      pagination.sort === 'recent' ||
+      pagination.sort === 'oldest' ||
+      pagination.sort === 'relevance'
+    ) {
       params.set('sort', pagination.sort);
     }
     return `/api/search?${params.toString()}`;

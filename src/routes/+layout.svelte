@@ -112,6 +112,7 @@
     setSessionArticleSort,
     setSidebarUnreadOnly,
     SHELL_FEED_STATE_CONTEXT_KEY,
+    buildScopedSearchHref,
     type ShellFeedStateContext,
     SIDEBAR_STATE_CHANGE_EVENT,
     toggleSidebarCategoryOpen,
@@ -2654,19 +2655,42 @@
     c: { type: 'quick-jump' },
   };
 
-  async function focusSearchFromShortcut() {
-    if (page.url.pathname !== '/search') {
-      await goto('/search');
-      await tick();
-    }
+  function focusSearchInputElement(appendTrailingSpace: boolean): boolean {
     const searchInput = document.getElementById(
       'search-query',
     ) as HTMLInputElement | null;
-    if (searchInput) {
-      searchInput.focus();
-    } else {
+    if (!searchInput) return false;
+    if (
+      appendTrailingSpace &&
+      searchInput.value.length > 0 &&
+      !/\s$/.test(searchInput.value)
+    ) {
+      searchInput.value = `${searchInput.value} `;
+      searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    searchInput.focus();
+    const end = searchInput.value.length;
+    try {
+      searchInput.setSelectionRange(end, end);
+    } catch {
+      // Ignore selection errors on unsupported input environments.
+    }
+    return true;
+  }
+
+  async function focusSearchFromShortcut() {
+    let appendTrailingSpace = false;
+    if (page.url.pathname !== '/search') {
+      const targetHref = buildScopedSearchHref(page.url, {
+        defaultFeedFilter,
+      });
+      appendTrailingSpace = targetHref.includes('?q=');
+      await goto(targetHref);
+      await tick();
+    }
+    if (!focusSearchInputElement(appendTrailingSpace)) {
       requestAnimationFrame(() => {
-        document.getElementById('search-query')?.focus();
+        focusSearchInputElement(appendTrailingSpace);
       });
     }
   }
@@ -2858,7 +2882,7 @@
 
   function savedSearchHref(search: {
     query: string;
-    sort: 'relevance' | 'recent';
+    sort: 'relevance' | 'recent' | 'oldest';
   }): string {
     const normalizedQuery = buildPinnedSearchQuery(search.query);
     const params = new SvelteURLSearchParams();

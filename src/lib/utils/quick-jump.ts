@@ -29,7 +29,7 @@ export type QuickJumpSavedSearchInput = {
   id: string;
   name: string;
   query: string;
-  sort: 'relevance' | 'recent';
+  sort: 'relevance' | 'recent' | 'oldest';
   unreadCount?: number | null;
   totalCount?: number | null;
 };
@@ -118,7 +118,7 @@ const VIEW_DEFINITIONS: ReadonlyArray<{
 
 function buildSavedSearchHref(search: {
   query: string;
-  sort: 'relevance' | 'recent';
+  sort: 'relevance' | 'recent' | 'oldest';
 }): string {
   return buildPinnedSearchHref(search);
 }

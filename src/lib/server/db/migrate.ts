@@ -1088,7 +1088,9 @@ const migrations: Migration[] = [
       );
       for (const row of rows) {
         const candidateSort: SearchSort | undefined =
-          row.sort === 'recent' || row.sort === 'relevance'
+          row.sort === 'recent' ||
+          row.sort === 'oldest' ||
+          row.sort === 'relevance'
             ? row.sort
             : undefined;
         let normalizedSort: SearchSort = 'recent';
