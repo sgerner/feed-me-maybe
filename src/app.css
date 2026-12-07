@@ -97,6 +97,10 @@ mark {
   outline-offset: 3px;
 }
 
+#main-content:focus-visible {
+  outline-offset: -2px;
+}
+
 .skip-link {
   position: fixed;
   top: 1rem;
