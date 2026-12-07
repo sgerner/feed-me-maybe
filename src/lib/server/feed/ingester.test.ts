@@ -5421,6 +5421,162 @@ describe('feed ingester identity and duplicate handling', () => {
     });
   });
 
+  it('suspends a cookie-authenticated feed redirecting 301 cross-origin then 302 to /login on the first poll, tracks pendingRedirectUrl in source_metadata, omits it from OPML, and clears it on recovery', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { fetchFeed } = await import('./fetcher');
+    const { ingestFeed } = await import('./ingester');
+    const db = getDb();
+    const now = Date.now();
+    const { protectFeedSecret } = await import('../feed-auth');
+    const { exportOpml, importOpml } = await import('../opml');
+    const actualFetcher =
+      await vi.importActual<typeof import('./fetcher')>('./fetcher');
+    const dnsMod = await import('node:dns/promises');
+
+    db.prepare(
+      `INSERT INTO feeds (
+         id, url, title, enabled, cookie_header, source_type, source_metadata, created_at, updated_at
+       ) VALUES (?, ?, ?, 1, ?, 'rss', '{}', ?, ?)`,
+    ).run(
+      'feed-cookie-301-302-login',
+      'https://old-pub.example/private.xml',
+      'Subscriber Dispatch',
+      protectFeedSecret('sub_sid=secret-cookie-value'),
+      now,
+      now,
+    );
+
+    const dnsSpy = vi
+      .spyOn(dnsMod.default, 'lookup')
+      .mockImplementation(
+        async () => [{ address: '93.184.216.34', family: 4 }] as never,
+      );
+    const seenHeaders: Array<{ url: string; cookie: string | null }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const reqUrl =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        seenHeaders.push({
+          url: reqUrl,
+          cookie: new Headers(init?.headers).get('cookie'),
+        });
+        if (reqUrl === 'https://old-pub.example/private.xml') {
+          return new Response(null, {
+            status: 301,
+            headers: { location: 'https://new-pub.example/private.xml' },
+          });
+        }
+        if (reqUrl === 'https://new-pub.example/private.xml') {
+          return new Response(null, {
+            status: 302,
+            headers: { location: 'https://new-pub.example/login' },
+          });
+        }
+        return new Response('<!doctype html><html><body>Login</body></html>', {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        });
+      }),
+    );
+    vi.mocked(fetchFeed).mockImplementation(actualFetcher.fetchFeed);
+
+    try {
+      const firstPoll = await ingestFeed({
+        feedId: 'feed-cookie-301-302-login',
+      });
+      expect(firstPoll).toMatchObject({
+        success: false,
+        permanentFailure: true,
+        error:
+          'Feed permanently redirects to a new origin (https://new-pub.example/private.xml); update the URL and re-enter credentials in Feed Settings to authorize forwarding.',
+      });
+      expect(seenHeaders).toEqual([
+        {
+          url: 'https://old-pub.example/private.xml',
+          cookie: 'sub_sid=secret-cookie-value',
+        },
+        { url: 'https://new-pub.example/private.xml', cookie: null },
+        { url: 'https://new-pub.example/login', cookie: null },
+      ]);
+
+      const suspendedRow = db
+        .prepare(
+          'SELECT url, error_count, poll_suspended_reason, source_metadata, last_error FROM feeds WHERE id = ?',
+        )
+        .get('feed-cookie-301-302-login') as {
+        url: string;
+        error_count: number;
+        poll_suspended_reason: string | null;
+        source_metadata: string;
+        last_error: string;
+      };
+      expect(suspendedRow).toMatchObject({
+        url: 'https://old-pub.example/private.xml',
+        error_count: 1,
+        poll_suspended_reason: 'auth_redirect',
+      });
+      expect(JSON.parse(suspendedRow.source_metadata)).toEqual({
+        pendingRedirectUrl: 'https://new-pub.example/private.xml',
+      });
+
+      // OPML export omits pending redirect metadata and encrypted secrets
+      const exportedXml = exportOpml();
+      expect(exportedXml).toContain('https://old-pub.example/private.xml');
+      expect(exportedXml).not.toContain('https://new-pub.example/private.xml');
+      expect(exportedXml).not.toContain('pendingRedirectUrl');
+      expect(exportedXml).not.toContain('secret-cookie-value');
+
+      // Automatic unforced poll skips the suspended feed; forced retry after publisher rollback clears pendingRedirectUrl
+      const skippedPoll = await ingestFeed({
+        feedId: 'feed-cookie-301-302-login',
+      });
+      expect(skippedPoll.skipped).toBe(true);
+
+      vi.mocked(fetchFeed).mockResolvedValueOnce({
+        success: true,
+        httpStatus: 200,
+        subscriptionUrl: 'https://old-pub.example/private.xml',
+        items: [],
+      });
+      const recovered = await ingestFeed({
+        feedId: 'feed-cookie-301-302-login',
+        force: true,
+      });
+      expect(recovered.success).toBe(true);
+      const recoveredRow = db
+        .prepare(
+          'SELECT poll_suspended_reason, source_metadata FROM feeds WHERE id = ?',
+        )
+        .get('feed-cookie-301-302-login') as {
+        poll_suspended_reason: string | null;
+        source_metadata: string;
+      };
+      expect(recoveredRow).toEqual({
+        poll_suspended_reason: null,
+        source_metadata: '{}',
+      });
+
+      // OPML re-import matching via redirected_from_url stays intact
+      db.prepare(
+        'UPDATE feeds SET url = ?, redirected_from_url = ? WHERE id = ?',
+      ).run(
+        'https://new-pub.example/private.xml',
+        'https://old-pub.example/private.xml',
+        'feed-cookie-301-302-login',
+      );
+      const reimported = importOpml(exportedXml);
+      expect(reimported.added).toBe(0);
+    } finally {
+      dnsSpy.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('heals misclassified full and summary provenance on unread active-poll entries while preserving saved, crawled, read, and rotated-out rows', async () => {
     const { fetchFeed } = await import('./fetcher');
     const { ingestFeed } = await import('./ingester');

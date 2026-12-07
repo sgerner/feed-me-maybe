@@ -1,5 +1,9 @@
 import type { RequestHandler } from './$types';
 import { normalizeCategory } from '#lib/category.ts';
+import {
+  clearPendingRedirectMetadata,
+  extractPendingRedirectUrlFromMetadata,
+} from '#lib/redirect-banner.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import { isArticleOpenMode } from '#lib/constants/article-open-modes.ts';
 import {
@@ -92,7 +96,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
   const db = getDb();
   const existing = db
     .prepare(
-      `SELECT url, title, custom_title, source_type, enabled, use_proxy, fetch_full_text, css_selector, remove_selector, auth_username, auth_password, cookie_header, user_agent, poll_interval_mins, error_count, last_error, poll_suspended_reason, redirected_from_url FROM feeds WHERE id = ?`,
+      `SELECT url, title, custom_title, source_type, enabled, use_proxy, fetch_full_text, css_selector, remove_selector, auth_username, auth_password, cookie_header, user_agent, poll_interval_mins, error_count, last_error, poll_suspended_reason, redirected_from_url, source_metadata FROM feeds WHERE id = ?`,
     )
     .get(params.id) as
     | {
@@ -100,6 +104,7 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         title: string | null;
         custom_title: number;
         source_type: string | null;
+        source_metadata?: string | null;
         enabled: number;
         use_proxy: number;
         fetch_full_text: number;
@@ -360,7 +365,10 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     existing.poll_suspended_reason === 'auth_redirect' ||
     existing.poll_suspended_reason === 'duplicate_redirect';
   const knownRedirectTargetUrl = isRedirectSuspended
-    ? extractSuspendedRedirectTargetUrl(existing.last_error)
+    ? extractSuspendedRedirectTargetUrl(
+        existing.last_error,
+        existing.source_metadata,
+      )
     : null;
   const rawLeftOriginScope = Boolean(candidateAuthContext?.leftOriginScope);
   const newPasswordExplicitlyProvided =
@@ -393,12 +401,18 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     (confirmRedirect || submittingCredentialsForAuthRedirect);
   const targetOriginAuthorized =
     confirmRedirect || submittingCredentialsForAuthRedirect;
+  const carryStoredSecretsAcrossOrigins = confirmRedirect;
+  const candidateAuthTargetUrl =
+    parsedBodyUrl ??
+    (shouldResolveInterruptedRedirect
+      ? (knownRedirectTargetUrl ?? undefined)
+      : undefined);
 
   const leftOriginScope = !targetOriginAuthorized && rawLeftOriginScope;
   const crossOriginUrlChange =
-    !targetOriginAuthorized &&
-    parsedBodyUrl !== undefined &&
-    !isSameFeedAuthScope(parsedBodyUrl, existing.url);
+    !carryStoredSecretsAcrossOrigins &&
+    candidateAuthTargetUrl !== undefined &&
+    !isSameFeedAuthScope(candidateAuthTargetUrl, existing.url);
   const stripStoredSecretsForUrlScope = leftOriginScope || crossOriginUrlChange;
 
   let nextAuthUsername = existing.auth_username ?? '';
@@ -589,7 +603,6 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         : undefined;
   if (effectiveRequestedUrl !== undefined) {
     let url = effectiveRequestedUrl;
-    const requestedNormalizedUrl = parsedBodyUrl ?? existing.url;
     if (url !== existing.url && unreadableAfterPatchError) {
       return Response.json(
         { error: unreadableAfterPatchError, field: unreadableAfterPatchField },
@@ -597,8 +610,6 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
       );
     }
     if (url !== existing.url || shouldResolveInterruptedRedirect) {
-      let resolvedRedirectedFromUrl: string | null;
-
       const rawProxyBaseUrl = getConfiguredProxyBaseUrl();
       const requestedUseProxy =
         typeof body.use_proxy === 'boolean'
@@ -721,7 +732,6 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
             (originScopeUrl !== null &&
               !isSameFeedAuthScope(url, originScopeUrl)));
         validatedUrlResult = cached.fetchResult;
-        resolvedRedirectedFromUrl = cached.redirectedFromUrl ?? null;
         resolvedSourceType = cached.sourceType;
         resolvedSourceMetadata = cached.sourceMetadata;
         resolvedAutoEnabledProxy =
@@ -814,7 +824,6 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
             (originScopeUrl !== null &&
               !isSameFeedAuthScope(url, originScopeUrl)));
         validatedUrlResult = discovered.fetchResult;
-        resolvedRedirectedFromUrl = discoveredRedirectedFromUrl;
         resolvedSourceType = discovered.sourceType;
         resolvedSourceMetadata = discovered.sourceMetadata;
         resolvedAutoEnabledProxy = discovered.autoEnabledProxy;
@@ -839,9 +848,11 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         }
       }
 
+      let wroteSourceMetadata = false;
       if (resolvedSourceType === 'reddit') {
         updates.push('source_metadata = ?');
         values.push(resolvedSourceMetadata);
+        wroteSourceMetadata = true;
       }
       if (resolvedAutoEnabledProxy) {
         nextUseProxy = true;
@@ -873,11 +884,11 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
       if (urlChanged) {
         let crossesOrigin: boolean;
         try {
-          crossesOrigin = new URL(url).origin !== new URL(existing.url).origin;
+          crossesOrigin = !isSameFeedAuthScope(url, existing.url);
         } catch {
           crossesOrigin = true;
         }
-        if (crossesOrigin && !targetOriginAuthorized) {
+        if (crossesOrigin && !carryStoredSecretsAcrossOrigins) {
           const feedCols = new Set(
             (
               db.prepare('PRAGMA table_info(feeds)').all() as Array<{
@@ -915,13 +926,16 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
         const existingOriginUrl = existing.redirected_from_url
           ? normalizeFeedUrl(existing.redirected_from_url)
           : normalizeFeedUrl(existing.url);
-        const priorOriginUrl =
-          requestedNormalizedUrl === existing.url &&
-          existing.redirected_from_url
-            ? existingOriginUrl
-            : (resolvedRedirectedFromUrl ?? existingOriginUrl);
         const nextRedirectedFromUrl =
-          priorOriginUrl === url ? null : priorOriginUrl;
+          existingOriginUrl === url ? null : existingOriginUrl;
+        if (
+          !wroteSourceMetadata &&
+          extractPendingRedirectUrlFromMetadata(existing.source_metadata) !==
+            null
+        ) {
+          updates.push('source_metadata = ?');
+          values.push(clearPendingRedirectMetadata(existing.source_metadata));
+        }
         updates.push(
           'url = ?',
           'etag = ?',
@@ -1034,6 +1048,12 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
       ((authOrHeadersChanged || useProxyChanged) && !isRedirectSuspended));
 
   if (!urlChanged && canClearSuspensionWithoutUrlChange) {
+    if (
+      extractPendingRedirectUrlFromMetadata(existing.source_metadata) !== null
+    ) {
+      updates.push('source_metadata = ?');
+      values.push(clearPendingRedirectMetadata(existing.source_metadata));
+    }
     updates.push(
       'error_count = 0',
       'last_error = NULL',

@@ -1,4 +1,4 @@
-import { extractRedirectTargetUrlFromError } from '#lib/redirect-banner.ts';
+import { extractPendingRedirectTargetUrl } from '#lib/redirect-banner.ts';
 import {
   normalizeFeedInputUrl,
   normalizeFeedSourceUrl,
@@ -1181,11 +1181,58 @@ export type DiscoveredFeedSource =
 
 export function extractSuspendedRedirectTargetUrl(
   lastError: string | null | undefined,
+  sourceMetadata?: string | null | undefined,
 ): string | null {
-  const candidate = extractRedirectTargetUrlFromError(lastError);
+  const candidate = extractPendingRedirectTargetUrl(sourceMetadata, lastError);
   if (!candidate) return null;
   try {
     return normalizeFeedUrl(validatePublicUrl(candidate).href);
+  } catch {
+    return null;
+  }
+}
+
+function resolveCrossOriginAuthTarget(
+  result: FetchResult,
+  sourceUrl: string,
+): { targetUrl: string; isPermanentRedirect: boolean } | null {
+  const rawPermanentTarget =
+    result.permanentRedirectUrl ||
+    (result.permanentRedirect === true && result.subscriptionUrl
+      ? result.subscriptionUrl
+      : undefined);
+  const rawCandidateTarget = result.crossOriginAuthTargetUrl;
+  const rawTarget = rawCandidateTarget || rawPermanentTarget;
+  if (!rawTarget) return null;
+
+  const isPermanentRedirect = Boolean(
+    rawPermanentTarget &&
+    (() => {
+      try {
+        return new URL(rawPermanentTarget).origin !== new URL(sourceUrl).origin;
+      } catch {
+        return false;
+      }
+    })(),
+  );
+
+  // Only classify as an auth-related cross-origin failure when either:
+  // - a cross-origin autodiscovery candidate/redirect explicitly triggered crossOriginAuthTargetUrl, or
+  // - a leading cross-origin permanent redirect hit 401/403 or bounced to an HTML login page (unsupported_content_type).
+  const isAuthRelatedFailure = Boolean(
+    rawCandidateTarget ||
+    result.httpStatus === 401 ||
+    result.httpStatus === 403 ||
+    result.errorCode === 'unsupported_content_type',
+  );
+  if (!isAuthRelatedFailure) return null;
+
+  try {
+    const normalized = normalizeFeedUrl(validatePublicUrl(rawTarget).href);
+    if (isSameHttpOrigin(normalized, sourceUrl)) {
+      return null;
+    }
+    return { targetUrl: normalized, isPermanentRedirect };
   } catch {
     return null;
   }
@@ -1290,11 +1337,12 @@ export async function discoverAndValidateFeedSource(input: {
   const canFallbackToProxy = Boolean(
     !useProxy && allowProxyFallback && effectiveProxyBaseUrl,
   );
+  const discoveryCandidateFallbackProxyUrl =
+    discover && !useProxy && allowProxyFallback ? proxyBaseUrl : undefined;
   let result = await fetchFeed(url, {
     discover,
     proxyBaseUrl: useProxy ? effectiveProxyBaseUrl : undefined,
-    fallbackProxyBaseUrl:
-      discover && canFallbackToProxy ? effectiveProxyBaseUrl : undefined,
+    fallbackProxyBaseUrl: discoveryCandidateFallbackProxyUrl,
     deadline:
       !discover && canFallbackToProxy ? nextAttemptDeadline() : overallDeadline,
     ...authFetchOptions,
@@ -1313,55 +1361,46 @@ export async function discoverAndValidateFeedSource(input: {
     }
   }
   let authorizedCrossOriginTarget = false;
+  const detectedCrossOriginAuthTarget =
+    hasSensitiveAuthHeaders && !result.success
+      ? resolveCrossOriginAuthTarget(result, url)
+      : null;
   if (
     authorizeCrossOriginRedirect &&
     hasSensitiveAuthHeaders &&
     !overallDeadline.aborted &&
     !result.success &&
-    result.permanentRedirect === true &&
-    result.subscriptionUrl &&
-    !isSameHttpOrigin(result.subscriptionUrl, url) &&
-    (result.httpStatus === 401 || result.httpStatus === 403)
+    detectedCrossOriginAuthTarget
   ) {
-    let directTargetUrl: string | null;
-    try {
-      directTargetUrl = normalizeFeedUrl(
-        validatePublicUrl(result.subscriptionUrl).href,
-      );
-    } catch {
-      directTargetUrl = null;
-    }
-    if (directTargetUrl) {
-      const directResult = await fetchFeed(directTargetUrl, {
-        discover,
-        proxyBaseUrl: undefined,
-        deadline: overallDeadline,
-        ...authFetchOptions,
-      });
-      result = {
-        ...directResult,
-        permanentRedirect: true,
-        subscriptionUrl: directResult.subscriptionUrl || directTargetUrl,
-      };
-      if (directResult.success) {
-        authorizedCrossOriginTarget = true;
-      }
+    const directTargetUrl = detectedCrossOriginAuthTarget.targetUrl;
+    const directResult = await fetchFeed(directTargetUrl, {
+      discover,
+      proxyBaseUrl: undefined,
+      fallbackProxyBaseUrl: discoveryCandidateFallbackProxyUrl,
+      deadline: overallDeadline,
+      ...authFetchOptions,
+    });
+    result = {
+      ...directResult,
+      permanentRedirect: true,
+      permanentRedirectUrl: directTargetUrl,
+      subscriptionUrl: directResult.subscriptionUrl || directTargetUrl,
+    };
+    if (directResult.success) {
+      authorizedCrossOriginTarget = true;
     }
   }
   if (!result.success || !result.subscriptionUrl) {
-    const crossOriginAuthRedirectTarget =
-      hasSensitiveAuthHeaders &&
-      result.permanentRedirect === true &&
-      result.subscriptionUrl &&
-      !isSameHttpOrigin(result.subscriptionUrl, url) &&
-      (result.httpStatus === 401 || result.httpStatus === 403)
-        ? normalizeFeedUrl(result.subscriptionUrl)
-        : null;
+    const crossOriginAuthRedirect = hasSensitiveAuthHeaders
+      ? resolveCrossOriginAuthTarget(result, url)
+      : null;
     return {
       ok: false,
       sourceType: 'rss',
-      error: crossOriginAuthRedirectTarget
-        ? `Feed permanently redirects to a new origin (${crossOriginAuthRedirectTarget}); enter that URL directly to authorize credentials for the new origin.`
+      error: crossOriginAuthRedirect
+        ? crossOriginAuthRedirect.isPermanentRedirect
+          ? `Feed permanently redirects to a new origin (${crossOriginAuthRedirect.targetUrl}); enter that URL directly to authorize credentials for the new origin.`
+          : `Advertised feed requires reauthorization on a new origin (${crossOriginAuthRedirect.targetUrl}); enter that URL directly to authorize credentials for the new origin.`
         : result.error || 'This URL did not return a readable feed',
       useProxy,
       fetchResult: result,

@@ -11,6 +11,11 @@ import {
 } from '#lib/server/ai/prompts.ts';
 import { redactSecrets } from '#lib/server/ai/redact.ts';
 import { normalizeSourceUrl } from '#lib/server/source-url.ts';
+import {
+  clearPendingRedirectMetadata,
+  extractPendingRedirectUrlFromMetadata,
+  writePendingRedirectMetadata,
+} from '#lib/redirect-banner.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   fetchFeed,
@@ -719,8 +724,19 @@ export async function ingestFeed(
     const suspendRedirectFailure = (
       reason: 'duplicate_redirect' | 'auth_redirect',
       rawMessage: string,
+      targetUrl: string,
     ): IngestResult => {
       const safeError = redactSecrets(rawMessage);
+      const safeTargetUrl = redactUrlCredentials(targetUrl);
+      const supportsSourceMetadata = hasFeedColumn('source_metadata');
+      const nextSourceMetadata = supportsSourceMetadata
+        ? writePendingRedirectMetadata(
+            feedRecord.source_metadata,
+            safeTargetUrl,
+          )
+        : null;
+      const recordedHttpStatus =
+        fetchResult.httpStatus ?? (fetchResult.success ? 200 : null);
       const increment = options.countFailure === false ? 0 : 1;
       const suspendOutcome = db
         .transaction(() => {
@@ -749,28 +765,55 @@ export async function ingestFeed(
           if (updated.changes === 0) {
             return { canceled: true as const, disabled: false };
           }
-          db.prepare(
-            `UPDATE feeds
-             SET last_fetch_status = 'error',
-                 last_fetch_at = MAX(COALESCE(last_fetch_at, 0), ?),
-                 last_error = ?,
-                 error_count = CASE
-                   WHEN COALESCE(error_count, 0) = 0 THEN 1
-                   ELSE COALESCE(error_count, 0) + ?
-                 END,
-                 last_http_status = ?,
-                 poll_suspended_reason = ?,
-                 updated_at = ?
-             WHERE id = ?`,
-          ).run(
-            completedAt,
-            safeError,
-            increment,
-            fetchResult.httpStatus ?? 200,
-            reason,
-            completedAt,
-            feedId,
-          );
+          if (supportsSourceMetadata && nextSourceMetadata !== null) {
+            db.prepare(
+              `UPDATE feeds
+               SET last_fetch_status = 'error',
+                   last_fetch_at = MAX(COALESCE(last_fetch_at, 0), ?),
+                   last_error = ?,
+                   error_count = CASE
+                     WHEN COALESCE(error_count, 0) = 0 THEN 1
+                     ELSE COALESCE(error_count, 0) + ?
+                   END,
+                   last_http_status = ?,
+                   poll_suspended_reason = ?,
+                   source_metadata = ?,
+                   updated_at = ?
+               WHERE id = ?`,
+            ).run(
+              completedAt,
+              safeError,
+              increment,
+              recordedHttpStatus,
+              reason,
+              nextSourceMetadata,
+              completedAt,
+              feedId,
+            );
+          } else {
+            db.prepare(
+              `UPDATE feeds
+               SET last_fetch_status = 'error',
+                   last_fetch_at = MAX(COALESCE(last_fetch_at, 0), ?),
+                   last_error = ?,
+                   error_count = CASE
+                     WHEN COALESCE(error_count, 0) = 0 THEN 1
+                     ELSE COALESCE(error_count, 0) + ?
+                   END,
+                   last_http_status = ?,
+                   poll_suspended_reason = ?,
+                   updated_at = ?
+               WHERE id = ?`,
+            ).run(
+              completedAt,
+              safeError,
+              increment,
+              recordedHttpStatus,
+              reason,
+              completedAt,
+              feedId,
+            );
+          }
           cancelNonForcedFeedFetchJobs(feedId, completedAt);
           return { canceled: false as const };
         })
@@ -792,23 +835,36 @@ export async function ingestFeed(
       suspendRedirectFailure(
         'duplicate_redirect',
         `Feed permanently redirects to existing subscription (${targetUrl})`,
+        targetUrl,
       );
 
     const suspendCrossOriginAuthRedirect = (targetUrl: string): IngestResult =>
       suspendRedirectFailure(
         'auth_redirect',
         `Feed permanently redirects to a new origin (${targetUrl}); update the URL and re-enter credentials in Feed Settings to authorize forwarding.`,
+        targetUrl,
       );
 
+    const crossOriginPermanentTargetUrl =
+      sourceType !== 'reddit'
+        ? fetchResult.permanentRedirect && fetchResult.subscriptionUrl
+          ? fetchResult.subscriptionUrl
+          : !fetchResult.success &&
+              fetchResult.permanentRedirectUrl &&
+              (fetchResult.httpStatus === 401 ||
+                fetchResult.httpStatus === 403 ||
+                fetchResult.errorCode === 'unsupported_content_type' ||
+                Boolean(fetchResult.crossOriginAuthTargetUrl))
+            ? fetchResult.permanentRedirectUrl
+            : null
+        : null;
     if (
-      sourceType !== 'reddit' &&
-      fetchResult.permanentRedirect &&
-      fetchResult.subscriptionUrl &&
-      !isSameHttpOrigin(fetchResult.subscriptionUrl, canonicalUrl) &&
+      crossOriginPermanentTargetUrl &&
+      !isSameHttpOrigin(crossOriginPermanentTargetUrl, canonicalUrl) &&
       feedHasStoredSensitiveCredentials(db, feedId)
     ) {
       return suspendCrossOriginAuthRedirect(
-        redactUrlCredentials(fetchResult.subscriptionUrl),
+        redactUrlCredentials(crossOriginPermanentTargetUrl),
       );
     }
 
@@ -1074,6 +1130,13 @@ export async function ingestFeed(
             if (updated.changes === 0) {
               return { canceled: true as const, disabled: false };
             }
+            const clearStaleRedirectMetaOn304 =
+              hasFeedColumn('source_metadata') &&
+              extractPendingRedirectUrlFromMetadata(
+                feedRecord?.source_metadata,
+              ) !== null
+                ? clearPendingRedirectMetadata(feedRecord?.source_metadata)
+                : null;
             if (migratedRedirect) {
               db.prepare(
                 `UPDATE feeds
@@ -1082,6 +1145,7 @@ export async function ingestFeed(
                      etag = ?,
                      last_modified_header = ?,
                      poll_suspended_reason = NULL,
+                     ${clearStaleRedirectMetaOn304 !== null ? 'source_metadata = ?,' : ''}
                      last_http_status = 304,
                      last_fetch_status = 'success',
                      last_fetch_at = MAX(COALESCE(last_fetch_at, 0), ?),
@@ -1095,6 +1159,9 @@ export async function ingestFeed(
                 migratedRedirect.redirectedFromUrl,
                 fetchResult.etag ?? null,
                 fetchResult.lastModified ?? null,
+                ...(clearStaleRedirectMetaOn304 !== null
+                  ? [clearStaleRedirectMetaOn304]
+                  : []),
                 completedAt,
                 (feedRecord?.fetch_count_since_change || 0) + 1,
                 completedAt,
@@ -1107,6 +1174,7 @@ export async function ingestFeed(
                  SET etag = COALESCE(?, etag),
                      last_modified_header = COALESCE(?, last_modified_header),
                      poll_suspended_reason = NULL,
+                     ${clearStaleRedirectMetaOn304 !== null ? 'source_metadata = ?,' : ''}
                      last_http_status = 304,
                      last_fetch_status = 'success',
                      last_fetch_at = MAX(COALESCE(last_fetch_at, 0), ?),
@@ -1118,6 +1186,9 @@ export async function ingestFeed(
               ).run(
                 fetchResult.etag ?? null,
                 fetchResult.lastModified ?? null,
+                ...(clearStaleRedirectMetaOn304 !== null
+                  ? [clearStaleRedirectMetaOn304]
+                  : []),
                 completedAt,
                 (feedRecord?.fetch_count_since_change || 0) + 1,
                 completedAt,
@@ -1312,6 +1383,21 @@ export function commitFetchedFeedResult(options: {
     if (options.recordHttpStatus !== undefined) {
       metadataUpdates.push('last_http_status = ?');
       metadataValues.push(options.recordHttpStatus);
+    }
+  }
+  if (hasFeedColumn('source_metadata')) {
+    const currentMetaRow = db
+      .prepare('SELECT source_metadata FROM feeds WHERE id = ?')
+      .get(feedId) as { source_metadata: string | null } | undefined;
+    if (
+      currentMetaRow &&
+      extractPendingRedirectUrlFromMetadata(currentMetaRow.source_metadata) !==
+        null
+    ) {
+      metadataUpdates.push('source_metadata = ?');
+      metadataValues.push(
+        clearPendingRedirectMetadata(currentMetaRow.source_metadata),
+      );
     }
   }
   if (coercedTitle && !options.customTitle) {

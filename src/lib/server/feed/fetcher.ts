@@ -59,6 +59,8 @@ export interface FetchResult {
   success: boolean;
   subscriptionUrl?: string;
   permanentRedirect?: boolean;
+  permanentRedirectUrl?: string;
+  crossOriginAuthTargetUrl?: string;
   title?: string;
   description?: string;
   link?: string;
@@ -677,7 +679,17 @@ export function buildCaughtFetchErrorResult(
     success: false,
     items: [],
     error: err instanceof Error ? err.message : fallbackMessage,
-    ...(err instanceof SafeFetchError ? { errorCode: err.code } : {}),
+    ...(err instanceof SafeFetchError
+      ? {
+          errorCode: err.code,
+          ...(err.permanentRedirect && err.finalUrl
+            ? { subscriptionUrl: err.finalUrl, permanentRedirect: true }
+            : {}),
+          ...(err.permanentRedirectUrl
+            ? { permanentRedirectUrl: err.permanentRedirectUrl }
+            : {}),
+        }
+      : {}),
     ...(isPermanentSafeFetchError(err) ? { permanentFailure: true } : {}),
   };
 }
@@ -1734,38 +1746,54 @@ export async function fetchFeed(
       headers['If-Modified-Since'] = options.lastModified;
     }
 
-    const { response, finalUrl, permanentRedirect } = await fetchSafe(
-      parsedUrl.href,
-      {
-        headers,
-        signal: requestDeadline,
-      },
-      {
-        proxyBaseUrl: options.proxyBaseUrl,
-        maxBytes: MAX_FEED_RESPONSE_BYTES,
-        allowedContentTypes: [
-          'application/atom+xml',
-          'application/rss+xml',
-          'application/feed+json',
-          'application/json',
-          'application/xml',
-          'text/xml',
-          'text/rss',
-          'text/atom',
-          'application/rdf+xml',
-          'application/octet-stream',
-          'text/plain',
-          ...(options.discover ? ['text/html', 'application/xhtml+xml'] : []),
-        ],
-      },
-    );
+    const { response, finalUrl, permanentRedirect, permanentRedirectUrl } =
+      await fetchSafe(
+        parsedUrl.href,
+        {
+          headers,
+          signal: requestDeadline,
+        },
+        {
+          proxyBaseUrl: options.proxyBaseUrl,
+          maxBytes: MAX_FEED_RESPONSE_BYTES,
+          allowedContentTypes: [
+            'application/atom+xml',
+            'application/rss+xml',
+            'application/feed+json',
+            'application/json',
+            'application/xml',
+            'text/xml',
+            'text/rss',
+            'text/atom',
+            'application/rdf+xml',
+            'application/octet-stream',
+            'text/plain',
+            ...(options.discover ? ['text/html', 'application/xhtml+xml'] : []),
+          ],
+        },
+      );
     const subscriptionUrl = permanentRedirect ? finalUrl : parsedUrl.href;
+    const hasParentSensitiveHeaders = Boolean(
+      options.authorization || options.cookie,
+    );
+    const crossOriginPermanentRedirectUrl =
+      permanentRedirectUrl &&
+      (() => {
+        try {
+          return new URL(permanentRedirectUrl).origin !== parsedUrl.origin;
+        } catch {
+          return false;
+        }
+      })()
+        ? permanentRedirectUrl
+        : undefined;
 
     if (response.status === 304) {
       return {
         success: true,
         subscriptionUrl,
         permanentRedirect,
+        ...(permanentRedirectUrl ? { permanentRedirectUrl } : {}),
         items: [],
         notModified: true,
         httpStatus: 304,
@@ -1778,6 +1806,7 @@ export async function fetchFeed(
       return {
         ...(await buildHttpErrorFetchResult(response)),
         ...(permanentRedirect ? { subscriptionUrl, permanentRedirect } : {}),
+        ...(permanentRedirectUrl ? { permanentRedirectUrl } : {}),
       };
     }
 
@@ -1847,6 +1876,11 @@ export async function fetchFeed(
         return {
           success: false,
           items: [],
+          ...(permanentRedirect ? { subscriptionUrl, permanentRedirect } : {}),
+          ...(permanentRedirectUrl ? { permanentRedirectUrl } : {}),
+          ...(hasParentSensitiveHeaders && crossOriginPermanentRedirectUrl
+            ? { crossOriginAuthTargetUrl: crossOriginPermanentRedirectUrl }
+            : {}),
           error: sawAdvertisedLink
             ? 'The website advertised feeds, but none returned a readable feed.'
             : 'No feed was advertised by this website. Enter the feed URL directly.',
@@ -1860,6 +1894,11 @@ export async function fetchFeed(
           return false;
         }
       })();
+      const crossOriginAuthFailures: Array<{
+        url: string;
+        httpStatus?: number;
+        isPermanentRedirect?: boolean;
+      }> = [];
 
       const settledCandidates = await mapWithConcurrency(
         candidates,
@@ -1870,15 +1909,18 @@ export async function fetchFeed(
             overallDeadline,
             AbortSignal.timeout(15000),
           ]);
+          const candidateMatchesInitialOrigin = (() => {
+            try {
+              return new URL(candidate.url).origin === parsedUrl.origin;
+            } catch {
+              return false;
+            }
+          })();
           const forwardSensitiveHeaders =
-            initialOriginMatches &&
-            (() => {
-              try {
-                return new URL(candidate.url).origin === parsedUrl.origin;
-              } catch {
-                return false;
-              }
-            })();
+            initialOriginMatches && candidateMatchesInitialOrigin;
+          const candidateHasSensitiveHeaders = Boolean(
+            forwardSensitiveHeaders && hasParentSensitiveHeaders,
+          );
           let candidateUseProxy = Boolean(options.proxyBaseUrl);
           let candidateAutoEnabledProxy = false;
           let candidateResult = await fetchFeed(candidate.url, {
@@ -1896,7 +1938,7 @@ export async function fetchFeed(
             (!candidateResult.success || !candidateResult.subscriptionUrl) &&
             !options.proxyBaseUrl &&
             options.fallbackProxyBaseUrl &&
-            !(options.authorization || options.cookie) &&
+            !candidateHasSensitiveHeaders &&
             !overallDeadline.aborted &&
             candidateResult.errorCode !== 'invalid_url' &&
             candidateResult.errorCode !== 'private_network'
@@ -1917,6 +1959,39 @@ export async function fetchFeed(
             }
           }
           if (!candidateResult.success || !candidateResult.subscriptionUrl) {
+            if (hasParentSensitiveHeaders) {
+              const candidateRedirectTarget =
+                candidateResult.permanentRedirectUrl &&
+                (() => {
+                  try {
+                    return (
+                      new URL(candidateResult.permanentRedirectUrl).origin !==
+                      parsedUrl.origin
+                    );
+                  } catch {
+                    return false;
+                  }
+                })()
+                  ? candidateResult.permanentRedirectUrl
+                  : undefined;
+              if (candidateRedirectTarget) {
+                crossOriginAuthFailures.push({
+                  url: candidateRedirectTarget,
+                  httpStatus: candidateResult.httpStatus,
+                  isPermanentRedirect: true,
+                });
+              } else if (
+                !forwardSensitiveHeaders &&
+                (candidateResult.httpStatus === 401 ||
+                  candidateResult.httpStatus === 403)
+              ) {
+                crossOriginAuthFailures.push({
+                  url: candidate.url,
+                  httpStatus: candidateResult.httpStatus,
+                  isPermanentRedirect: Boolean(crossOriginPermanentRedirectUrl),
+                });
+              }
+            }
             return null;
           }
           const finalCandidateMatchesOrigin = (() => {
@@ -1952,7 +2027,7 @@ export async function fetchFeed(
             usedSensitiveAuthHeaders: Boolean(
               forwardSensitiveHeaders &&
               finalCandidateMatchesOrigin &&
-              (options.authorization || options.cookie),
+              hasParentSensitiveHeaders,
             ),
           };
         },
@@ -1967,11 +2042,30 @@ export async function fetchFeed(
           discoveredFeeds: validCandidates,
         };
       }
+      const primaryAuthFailure = crossOriginAuthFailures[0];
+      const fallbackCrossOriginTarget =
+        primaryAuthFailure?.url ??
+        (hasParentSensitiveHeaders
+          ? crossOriginPermanentRedirectUrl
+          : undefined);
+      const effectivePermanentRedirectUrl =
+        (primaryAuthFailure?.isPermanentRedirect
+          ? primaryAuthFailure.url
+          : undefined) ?? permanentRedirectUrl;
       return {
         success: false,
         items: [],
         error:
           'The website advertised feeds, but none returned a readable feed.',
+        ...(effectivePermanentRedirectUrl
+          ? { permanentRedirectUrl: effectivePermanentRedirectUrl }
+          : {}),
+        ...(fallbackCrossOriginTarget
+          ? { crossOriginAuthTargetUrl: fallbackCrossOriginTarget }
+          : {}),
+        ...(primaryAuthFailure?.httpStatus
+          ? { httpStatus: primaryAuthFailure.httpStatus }
+          : {}),
       };
     }
     let format: FeedFormat = 'rss';
@@ -2179,6 +2273,7 @@ export async function fetchFeed(
       success: true,
       subscriptionUrl,
       permanentRedirect,
+      ...(permanentRedirectUrl ? { permanentRedirectUrl } : {}),
       httpStatus: response.status,
       title: coercedTitle,
       description: coercedDescription,
