@@ -42,6 +42,7 @@
   import {
     getCachedArticles,
     hasSyntheticOfflineFallback,
+    replayOfflineMutations,
     syncOfflineFeedAction,
   } from '#lib/offline/index.ts';
   import {
@@ -2032,6 +2033,17 @@
       } else if (res.ok) {
         clearSessionExpired();
         sessionExpired = false;
+        const result =
+          typeof res.json === 'function'
+            ? ((await res.json().catch(() => null)) as {
+                deletedArticleIds?: unknown;
+              } | null)
+            : null;
+        const deletedArticleIds = Array.isArray(result?.deletedArticleIds)
+          ? result.deletedArticleIds.filter(
+              (id): id is string => typeof id === 'string',
+            )
+          : undefined;
         cancelActiveClientSync();
         deleteMutationId = emitFeedStateMutation({
           type: 'delete_feeds',
@@ -2039,6 +2051,7 @@
         });
         await syncOfflineFeedAction(offlineScope, [pageData.feedId], {
           type: 'delete',
+          ...(deletedArticleIds ? { articleIds: deletedArticleIds } : {}),
         }).catch(() => undefined);
         addToast('Feed deleted', 'success');
         deleted = true;
@@ -2088,6 +2101,11 @@
     clearing = true;
     let clearedOk = false;
     try {
+      if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+        await replayOfflineMutations(offlineScope, {
+          fetchImpl: fetchWithCsrf,
+        }).catch(() => undefined);
+      }
       const res = await fetchWithCsrf(`/api/feeds/${pageData.feedId}/clear`, {
         method: 'POST',
       });

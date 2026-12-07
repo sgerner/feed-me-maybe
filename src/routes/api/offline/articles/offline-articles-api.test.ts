@@ -2373,4 +2373,79 @@ describe('/api/offline/articles', () => {
       payload.articles.filter((item) => item.id.startsWith('fresh-unread-')),
     ).toHaveLength(150);
   });
+
+  it('returns read_at, saved_at, boosted, hide_on_open, and state_changed_at from POST /api/offline/articles', async () => {
+    const { applyArticleState } = await import('#lib/server/article-state.ts');
+    const { POST } = await import('./+server');
+    const db = testDb.db;
+    const now = Date.now();
+    const feedId = insertTestFeed(db, {
+      id: 'feed-targeted-post',
+      title: 'Targeted POST Feed',
+    });
+
+    insertTestArticle(db, {
+      id: 'targeted-boost-saved',
+      feedId,
+      title: 'Boosted & Saved',
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'targeted-open-hidden',
+      feedId,
+      title: 'Opened & Auto-Hidden',
+      now,
+    });
+
+    applyArticleState({
+      articleIds: ['targeted-boost-saved'],
+      action: 'save',
+    });
+    applyArticleState({
+      articleIds: ['targeted-boost-saved'],
+      action: 'boost',
+    });
+    applyArticleState({
+      articleIds: ['targeted-boost-saved'],
+      action: 'read',
+    });
+    applyArticleState({
+      articleIds: ['targeted-open-hidden'],
+      action: 'open',
+      hideOnOpen: true,
+    });
+
+    const res = await POST({
+      locals: { sessionId: 'sess-targeted' },
+      request: new Request('http://localhost/api/offline/articles', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ids: ['targeted-boost-saved', 'targeted-open-hidden'],
+        }),
+      }),
+    } as never);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      articles: Array<Record<string, unknown>>;
+    };
+    const byId = new Map(body.articles.map((row) => [String(row.id), row]));
+
+    const boostedSaved = byId.get('targeted-boost-saved');
+    expect(boostedSaved).toBeDefined();
+    expect(boostedSaved?.saved).toBe(1);
+    expect(typeof boostedSaved?.saved_at).toBe('number');
+    expect(typeof boostedSaved?.read_at).toBe('number');
+    expect(boostedSaved?.boosted).toBe(1);
+    expect(boostedSaved?.hide_on_open).toBe(0);
+    expect(boostedSaved?.state_changed_at).toBeNull();
+
+    const openedHidden = byId.get('targeted-open-hidden');
+    expect(openedHidden).toBeDefined();
+    expect(typeof openedHidden?.read_at).toBe('number');
+    expect(openedHidden?.saved_at).toBeNull();
+    expect(openedHidden?.boosted).toBe(0);
+    expect(openedHidden?.hide_on_open).toBe(1);
+    expect(typeof openedHidden?.state_changed_at).toBe('number');
+  });
 });

@@ -3667,17 +3667,30 @@ describe('offline article cache', () => {
         'u-unsaved',
       ]);
 
-      // 4. Bulk delete across ['feed-a', 'feed-b', 'feed-c'] purges all target feed items in 1 pass, leaving feed-untouched intact
+      // 4. Bulk delete across ['feed-a', 'feed-b', 'feed-c'] purges all target feed items in 1 pass and prunes outbox entries for cached articles on those feeds even when articleIds is omitted
       dispatchedEvents.length = 0;
       replaceSpy.mockClear();
       await syncOfflineFeedAction('reader', ['feed-a', 'feed-b', 'feed-c'], {
         type: 'delete',
       });
-      expect(replaceSpy).toHaveBeenCalledTimes(1);
+      expect(replaceSpy.mock.calls.map(([store]) => store)).toEqual([
+        'outbox',
+        'articles',
+      ]);
+      expect(outbox.has('bulk-pending-save')).toBe(false);
+      expect(outbox.has('bulk-auth-blocked-save')).toBe(false);
+      expect(outbox.size).toBe(3);
       expect(dispatchedEvents).toEqual([OFFLINE_ARTICLES_CHANGED_EVENT]);
       expect(
         (await getCachedArticles('reader')).map((item) => item.id),
       ).toEqual(['u-unsaved']);
+
+      // Passing explicit deleted articleIds also prunes outbox entries for uncached articles that belonged to the deleted feeds
+      await syncOfflineFeedAction('reader', ['feed-a', 'feed-b'], {
+        type: 'delete',
+        articleIds: ['a-conflict-save', 'b-bad-blocked-save', 'a-server-saved'],
+      });
+      expect(outbox.size).toBe(0);
     } finally {
       replaceSpy.mockRestore();
       vi.unstubAllGlobals();
