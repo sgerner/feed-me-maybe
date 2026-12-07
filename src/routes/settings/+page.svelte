@@ -4,6 +4,7 @@
   import { enhance } from '$app/forms';
   import ThemeChooser from '#lib/components/ThemeChooser.svelte';
   import OpmlImportSummary from '#lib/components/OpmlImportSummary.svelte';
+  import SpinnerButton from '#lib/components/SpinnerButton.svelte';
   import { ARTICLE_OPEN_MODES } from '#lib/constants/article-open-modes.ts';
   import { THEMES } from '#lib/stores/theme.svelte.ts';
   import {
@@ -114,8 +115,10 @@
   let dataPrivacyOpen = $state(false);
   let savingArticleSettings = $state(false);
   let articleSettingsMessage = $state('');
+  let articleSettingsSubmitEl = $state<HTMLButtonElement | null>(null);
   let savingPolling = $state(false);
   let pollingMessage = $state('');
+  let pollingSubmitEl = $state<HTMLButtonElement | null>(null);
   let opmlImportResult = $state<OpmlImportResult | null>(null);
   let opmlImportError = $state('');
   let opmlErrorsOpen = $state(false);
@@ -473,7 +476,12 @@
     <form
       method="POST"
       action="?/updateArticleSettings"
-      use:enhance={({ formData }) => {
+      use:enhance={({ formData, cancel }) => {
+        if (savingArticleSettings) {
+          cancel();
+          return;
+        }
+        const focusGuard = createFocusGuard(() => articleSettingsSubmitEl);
         const submittedSort = formData.get('defaultArticleSort');
         const submittedFilter = formData.get('defaultFeedFilter');
         savingArticleSettings = true;
@@ -502,6 +510,8 @@
             }
           } finally {
             savingArticleSettings = false;
+            await tick();
+            focusGuard.retain();
           }
         };
       }}
@@ -612,30 +622,33 @@
         </p>
       {/if}
       <div class="flex flex-wrap items-center gap-3">
-        <button
+        <SpinnerButton
+          bind:buttonEl={articleSettingsSubmitEl}
           type="submit"
-          class="btn preset-filled-primary-500 inline-flex min-h-11 items-center gap-2 text-sm"
-          disabled={savingArticleSettings}
-          aria-busy={savingArticleSettings}
+          busy={savingArticleSettings}
+          label="Save reading settings"
+          busyLabel="Saving…"
+          baseClass="btn preset-filled-primary-500 inline-flex min-h-11 items-center gap-2 text-sm"
         >
-          <svg
-            xmlns="http://www.w3.org/2000/svg"
-            width="14"
-            height="14"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2"
-            aria-hidden="true"
-          >
-            <path
-              d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"
-            /><polyline points="17 21 17 13 7 13 7 21" /><polyline
-              points="7 3 7 8 15 8"
-            />
-          </svg>
-          {savingArticleSettings ? 'Saving…' : 'Save reading settings'}
-        </button>
+          {#snippet icon()}
+            <svg
+              xmlns="http://www.w3.org/2000/svg"
+              width="14"
+              height="14"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              aria-hidden="true"
+            >
+              <path
+                d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"
+              /><polyline points="17 21 17 13 7 13 7 21" /><polyline
+                points="7 3 7 8 15 8"
+              />
+            </svg>
+          {/snippet}
+        </SpinnerButton>
         {#if !savingArticleSettings && !(form?.action === 'updateArticleSettings' && form?.error) && (articleSettingsMessage || (form?.action === 'updateArticleSettings' && form?.success))}
           <p
             id="article-settings-status"
@@ -753,7 +766,12 @@
       <form
         method="POST"
         action="?/updatePolling"
-        use:enhance={() => {
+        use:enhance={({ cancel }) => {
+          if (savingPolling) {
+            cancel();
+            return;
+          }
+          const focusGuard = createFocusGuard(() => pollingSubmitEl);
           savingPolling = true;
           pollingMessage = '';
           return async ({ result, update }) => {
@@ -764,6 +782,8 @@
               }
             } finally {
               savingPolling = false;
+              await tick();
+              focusGuard.retain();
             }
           };
         }}
@@ -804,30 +824,33 @@
             Enter a whole number from 1 to 1440 minutes.
           </span>
         </label>
-        <button
+        <SpinnerButton
+          bind:buttonEl={pollingSubmitEl}
           type="submit"
-          class="btn preset-filled-primary-500 inline-flex min-h-11 items-center justify-center gap-2 text-sm"
-          disabled={savingPolling}
-          aria-busy={savingPolling}
+          busy={savingPolling}
+          label="Save"
+          busyLabel="Saving…"
+          baseClass="btn preset-filled-primary-500 inline-flex min-h-11 items-center justify-center gap-2 text-sm"
         >
-          <svg
-            xmlns="http://www.w3.org/2000/svg"
-            width="14"
-            height="14"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2"
-            aria-hidden="true"
-          >
-            <path
-              d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"
-            /><polyline points="17 21 7 21 7 13 17 13 17 21" /><polyline
-              points="7 3 7 8 15 8"
-            />
-          </svg>
-          {savingPolling ? 'Saving…' : 'Save'}
-        </button>
+          {#snippet icon()}
+            <svg
+              xmlns="http://www.w3.org/2000/svg"
+              width="14"
+              height="14"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              aria-hidden="true"
+            >
+              <path
+                d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"
+              /><polyline points="17 21 7 21 7 13 17 13 17 21" /><polyline
+                points="7 3 7 8 15 8"
+              />
+            </svg>
+          {/snippet}
+        </SpinnerButton>
         {#if form?.action === 'updatePolling' && form?.error}
           <p
             id="poll-interval-error"
