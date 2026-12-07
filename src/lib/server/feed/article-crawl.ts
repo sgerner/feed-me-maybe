@@ -70,6 +70,7 @@ export type ContentUpgradeOutcome =
       queuedWork: boolean;
       feedId?: string;
       selectorMatched?: boolean;
+      promptUnchanged?: boolean;
     }
   | {
       status: 'unchanged';
@@ -106,6 +107,7 @@ export type ArticleCrawlOutcome =
       previousLength: number;
       queuedWork?: boolean;
       selectorMatched?: boolean;
+      promptUnchanged?: boolean;
     }
   | {
       status: 'unchanged';
@@ -1221,6 +1223,27 @@ export function applyArticleContentUpgrade(
           };
         }
 
+        const repairNextTitle =
+          typeof options.title === 'string' && options.title.trim()
+            ? options.title.trim()
+            : fresh.title;
+        const repairPromptUnchanged = areArticlePromptInputsEquivalent(
+          {
+            title: fresh.title,
+            author: fresh.author,
+            categories: fresh.categories,
+            summary: fresh.summary,
+            content: fresh.content,
+          },
+          {
+            title: repairNextTitle,
+            author: fresh.author,
+            categories: fresh.categories,
+            summary: fresh.summary,
+            content: sanitizedContent,
+          },
+        );
+
         if (shouldSettleCrawlJob) {
           settleArticleCrawlJob(articleId, 'completed', {
             feedId: fresh.feed_id,
@@ -1233,6 +1256,7 @@ export function applyArticleContentUpgrade(
                 ? { archiveUrl: archiveBaseUrl }
                 : {}),
               ...(selectorMatched ? { selectorMatched: true } : {}),
+              ...(repairPromptUnchanged ? { promptUnchanged: true } : {}),
             },
             now: commitNow,
           });
@@ -1250,6 +1274,7 @@ export function applyArticleContentUpgrade(
             queuedWork: false,
             feedId: fresh.feed_id,
             ...(selectorMatched ? { selectorMatched: true } : {}),
+            ...(repairPromptUnchanged ? { promptUnchanged: true } : {}),
           } satisfies ContentUpgradeOutcome,
           shouldQueueAi: false,
           shouldQueueJev: false,
@@ -1355,6 +1380,7 @@ export function applyArticleContentUpgrade(
               ? { archiveUrl: archiveBaseUrl }
               : {}),
             ...(selectorMatched ? { selectorMatched: true } : {}),
+            ...(!promptChanged ? { promptUnchanged: true } : {}),
           },
           now: commitNow,
         });
@@ -1427,6 +1453,7 @@ export function applyArticleContentUpgrade(
           queuedWork: false,
           feedId: fresh.feed_id,
           ...(selectorMatched ? { selectorMatched: true } : {}),
+          ...(!promptChanged ? { promptUnchanged: true } : {}),
         } satisfies ContentUpgradeOutcome,
         shouldQueueAi,
         shouldQueueJev: shouldRefreshRanking && !interactive && !shouldQueueAi,
@@ -1618,6 +1645,22 @@ export async function crawlAndSaveArticleFullText(
           }),
         );
       }
+      const concurrentPromptUnchanged = areArticlePromptInputsEquivalent(
+        {
+          title: initial.title,
+          author: initial.author,
+          categories: initial.categories,
+          summary: initial.summary,
+          content: initial.content,
+        },
+        {
+          title: freshAfterUnchanged.title,
+          author: freshAfterUnchanged.author,
+          categories: freshAfterUnchanged.categories,
+          summary: freshAfterUnchanged.summary,
+          content: freshAfterUnchanged.content,
+        },
+      );
       return {
         status: 'upgraded',
         upgraded: true,
@@ -1630,6 +1673,7 @@ export async function crawlAndSaveArticleFullText(
         ),
         queuedWork,
         ...(selectorMatched ? { selectorMatched: true } : {}),
+        ...(concurrentPromptUnchanged ? { promptUnchanged: true } : {}),
       };
     }
 
@@ -1679,5 +1723,6 @@ export async function crawlAndSaveArticleFullText(
     previousLength: upgraded.previousLength,
     queuedWork: upgraded.queuedWork,
     ...(selectorMatched ? { selectorMatched: true } : {}),
+    ...(upgraded.promptUnchanged ? { promptUnchanged: true } : {}),
   };
 }

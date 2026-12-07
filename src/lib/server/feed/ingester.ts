@@ -1,5 +1,6 @@
 import { isAiProcessingConfigured } from '#lib/server/ai/runtime.ts';
 import {
+  hasTrackedPromptSnapshot,
   refreshTrackedPromptSnapshotForEquivalentChurn,
   refreshTrackedPromptSnapshotForIgnoredChurn,
   withBatchedPromptSnapshotWrites,
@@ -2526,7 +2527,44 @@ export function commitFetchedFeedResult(options: {
         }
         refreshCombinedScore(existing.id);
 
-        if (existing.read && !existing.saved) return;
+        if (existing.read && !existing.saved) {
+          if (
+            ignoreSummaryChurn &&
+            hasTrackedPromptSnapshot(db, existing.id) &&
+            (onlyIgnoredSummaryChurn ||
+              areArticlePromptInputsEquivalent(
+                {
+                  title: prevTitle,
+                  author: prevAuthor,
+                  categories: prevCategories,
+                  summary: prevSummary,
+                  content: prevContent,
+                },
+                {
+                  title: existing.title,
+                  author: existing.author,
+                  categories: existing.categories,
+                  summary: prevSummary,
+                  content: nextContent,
+                },
+              ))
+          ) {
+            refreshTrackedPromptSnapshotForIgnoredChurn(
+              db,
+              existing.id,
+              {
+                title: existing.title,
+                author: existing.author,
+                categories: existing.categories,
+                summary: existing.summary,
+                content: nextContent,
+              },
+              batchFetchedAt,
+              needsUpdate ? batchFetchedAt : undefined,
+            );
+          }
+          return;
+        }
 
         const effectiveAfterSummary = ignoreSummaryChurn
           ? prevSummary
@@ -2656,6 +2694,7 @@ export function commitFetchedFeedResult(options: {
                     },
                   }
                 : {}),
+              ...(needsUpdate ? { articleUpdatedAt: batchFetchedAt } : {}),
             },
             batchFetchedAt,
           );
@@ -2671,6 +2710,7 @@ export function commitFetchedFeedResult(options: {
               content: nextContent,
             },
             batchFetchedAt,
+            needsUpdate ? batchFetchedAt : undefined,
           );
         }
 

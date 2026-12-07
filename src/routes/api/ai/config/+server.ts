@@ -34,7 +34,6 @@ import {
   hasInteractiveCrawlUpgrade,
 } from '#lib/server/ai/eligibility.ts';
 import {
-  clearPersistedPromptSnapshots,
   hasMatchingPersistedPromptSnapshot,
   markTrackedReadyRowsWithChangedPromptsStale,
 } from '#lib/server/ai/prompt-snapshots.ts';
@@ -140,6 +139,11 @@ export const POST: RequestHandler = async ({ request, locals }) => {
                             THEN json_extract(c.payload, '$.articleId') END = +am.article_id
                    AND CASE WHEN json_valid(c.result) = 1
                             THEN json_extract(c.result, '$.upgraded') END = 1
+                   AND COALESCE(
+                     CASE WHEN json_valid(c.result) = 1
+                          THEN json_extract(c.result, '$.promptUnchanged') END,
+                     0
+                   ) != 1
                    AND COALESCE(c.completed_at, c.created_at) > am.processed_at
                )
              )
@@ -179,6 +183,11 @@ export const POST: RequestHandler = async ({ request, locals }) => {
                             THEN json_extract(c.payload, '$.articleId') END = +a.id
                    AND CASE WHEN json_valid(c.result) = 1
                             THEN json_extract(c.result, '$.upgraded') END = 1
+                   AND COALESCE(
+                     CASE WHEN json_valid(c.result) = 1
+                          THEN json_extract(c.result, '$.promptUnchanged') END,
+                     0
+                   ) != 1
                    AND COALESCE(c.completed_at, c.created_at) > am.processed_at
                )
              ))
@@ -190,6 +199,11 @@ export const POST: RequestHandler = async ({ request, locals }) => {
                             THEN json_extract(c.payload, '$.articleId') END = +a.id
                    AND CASE WHEN json_valid(c.result) = 1
                             THEN json_extract(c.result, '$.upgraded') END = 1
+                   AND COALESCE(
+                     CASE WHEN json_valid(c.result) = 1
+                          THEN json_extract(c.result, '$.promptUnchanged') END,
+                     0
+                   ) != 1
                    AND CASE WHEN json_valid(c.result) = 1
                             THEN json_extract(c.result, '$.source') END IN ('app_open', 'manual', 'archive')
                    AND COALESCE(c.completed_at, c.created_at) > am.processed_at
@@ -416,7 +430,6 @@ export const POST: RequestHandler = async ({ request, locals }) => {
         ).run(`${currentActive.provider_id}\n${currentActive.model_id}`, now);
       }
       const deleted = db.prepare('DELETE FROM provider_configs').run();
-      clearPersistedPromptSnapshots(db);
       if (deleted.changes > 0) {
         advanceAiConfigRevision(now, db);
       } else {
@@ -908,6 +921,11 @@ export const GET: RequestHandler = async ({ locals }) => {
                             THEN json_extract(c.payload, '$.articleId') END = +a.id
                    AND CASE WHEN json_valid(c.result) = 1
                             THEN json_extract(c.result, '$.upgraded') END = 1
+                   AND COALESCE(
+                     CASE WHEN json_valid(c.result) = 1
+                          THEN json_extract(c.result, '$.promptUnchanged') END,
+                     0
+                   ) != 1
                    AND COALESCE(c.completed_at, c.created_at) > am.processed_at
                )
              )

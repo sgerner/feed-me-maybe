@@ -3521,4 +3521,469 @@ describe('article enrichment', () => {
       prepareSpy.mockRestore();
     }
   });
+
+  it('queries a single row on Save or Like among 2,000 tracked 31 KB HTML articles and reads zero content bodies across two idle refillAiBackfillWave calls when updated_at matches snapshot.u', async () => {
+    const { applyArticleState } = await import('#lib/server/article-state.ts');
+    const { refillAiBackfillWave } =
+      await import('#lib/server/feed/job-queue.ts');
+    const {
+      markTrackedReadyRowsWithChangedPromptsStale,
+      recordPromptSnapshot,
+      resetInMemoryPromptSnapshots,
+    } = await import('./prompt-snapshots');
+    const { normalizeArticlePromptInput, normalizeArticleRankingInput } =
+      await import('./prompts');
+    const db = testDb.db;
+    const now = Date.now();
+
+    insertTestFeed(db, {
+      id: 'feed-2k',
+      url: 'https://example.com/2k.xml',
+      now,
+    });
+
+    const html31k = `<article><p>${'Long analytical paragraph with <code>&amp;</code> entities. '.repeat(540)}</p></article>`;
+    expect(html31k.length).toBeGreaterThanOrEqual(31_000);
+
+    const insertArt = db.prepare(
+      `INSERT INTO articles (id, feed_id, guid, url, title, summary, content, read, saved, hidden, fetched_at, created_at, updated_at)
+       VALUES (?, 'feed-2k', ?, ?, ?, '', ?, 0, 0, 0, ?, ?, ?)`,
+    );
+    const insertMeta = db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, processed_at, created_at)
+       VALUES (?, ?, 'Ready summary', 'ready', ?, ?)`,
+    );
+
+    const sharedPrompt = normalizeArticlePromptInput({
+      title: 'Tracked Article',
+      summary: '',
+      content: html31k,
+    });
+    const sharedRanking = normalizeArticleRankingInput({
+      title: 'Tracked Article',
+      summary: '',
+      aiSummary: 'Ready summary',
+      content: html31k,
+    });
+
+    db.transaction(() => {
+      for (let i = 0; i < 2_000; i += 1) {
+        const id = `art-2k-${String(i).padStart(4, '0')}`;
+        const ts = now - 10_000 + i;
+        insertArt.run(
+          id,
+          `guid-${i}`,
+          `https://example.com/2k/${i}`,
+          'Tracked Article',
+          html31k,
+          ts,
+          ts,
+          ts,
+        );
+        insertMeta.run(`meta-${id}`, id, ts + 5, ts + 5);
+        recordPromptSnapshot(
+          db,
+          id,
+          {
+            metadataId: `meta-${id}`,
+            createdAt: ts + 5,
+            revision: 0,
+            promptInput: sharedPrompt,
+            rankingInput: sharedRanking,
+            verifiedArticleUpdatedAt: ts,
+          },
+          ts + 5,
+        );
+      }
+    })();
+
+    // Verify persisted snapshot JSON includes numeric `u` watermark and remains backward-compatible when `u` is omitted
+    const rawSetting = db
+      .prepare(
+        "SELECT value FROM app_settings WHERE key = 'ai_prompt_snapshots'",
+      )
+      .pluck()
+      .get() as string;
+    const parsedStore = JSON.parse(rawSetting) as Record<
+      string,
+      Record<string, unknown>
+    >;
+    expect(typeof parsedStore['art-2k-0042']?.u).toBe('number');
+
+    const snapshotQueryBoundLengths: number[] = [];
+    let contentColumnReads = 0;
+    const origPrepare = db.prepare.bind(db);
+    const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      const stmt = origPrepare(sql);
+      const isSnapshotTableScan =
+        sql.includes('a.id AS article_id') &&
+        sql.includes('WHERE a.id IN (SELECT value FROM json_each(?))');
+      if (!isSnapshotTableScan) {
+        return stmt;
+      }
+      const readsHtmlBodies =
+        sql.includes('a.summary') && sql.includes('a.content');
+      const origAll = stmt.all.bind(stmt);
+      stmt.all = ((...args: unknown[]) => {
+        if (typeof args[0] === 'string') {
+          const ids = JSON.parse(args[0]) as string[];
+          snapshotQueryBoundLengths.push(ids.length);
+          if (readsHtmlBodies) {
+            contentColumnReads += ids.length;
+          }
+        }
+        return origAll(...args);
+      }) as typeof stmt.all;
+      return stmt;
+    }) as typeof db.prepare);
+
+    try {
+      // 1. Saving one item among 2,000 tracked 31 KB rows queries exactly 1 row in prompt-snapshots.ts
+      applyArticleState({
+        articleIds: ['art-2k-0042'],
+        action: 'save',
+      });
+      expect(snapshotQueryBoundLengths).toEqual([1]);
+
+      // 2. Liking one item among 2,000 tracked 31 KB rows also queries exactly 1 row in prompt-snapshots.ts
+      snapshotQueryBoundLengths.length = 0;
+      applyArticleState({
+        articleIds: ['art-2k-0099'],
+        action: 'thumbs_up',
+      });
+      expect(snapshotQueryBoundLengths).toEqual([1]);
+
+      // Align snapshot.u for the two mutated articles (whose updated_at advanced on Save/Like) via scoped check
+      markTrackedReadyRowsWithChangedPromptsStale(db, now + 50, [
+        'art-2k-0042',
+        'art-2k-0099',
+      ]);
+
+      // 3. Two idle refillAiBackfillWave calls read zero articles.content bodies when articles.updated_at matches snapshot.u
+      contentColumnReads = 0;
+      expect(refillAiBackfillWave({ now: now + 100 })).toBe(0);
+      expect(refillAiBackfillWave({ now: now + 200 })).toBe(0);
+      expect(contentColumnReads).toBe(0);
+
+      // 4. Legacy ai_prompt_snapshots records omitting `u` remain valid in isValidSnapshotRecord across hydration
+      delete parsedStore['art-2k-0000'].u;
+      origPrepare(
+        `UPDATE app_settings SET value = ?, updated_at = ? WHERE key = 'ai_prompt_snapshots'`,
+      ).run(JSON.stringify(parsedStore), now + 250);
+      origPrepare(
+        "DELETE FROM app_settings WHERE key LIKE 'ai_prompt_snapshots:delta:%'",
+      ).run();
+      resetInMemoryPromptSnapshots();
+      expect(
+        markTrackedReadyRowsWithChangedPromptsStale(db, now + 300, [
+          'art-2k-0000',
+        ]),
+      ).toBe(0);
+    } finally {
+      prepareSpy.mockRestore();
+    }
+  });
+
+  it('preserves cross-article syndication reuse and unchanged post-crawl ready rows after FIFO eviction past MAX_PROMPT_SNAPSHOTS', async () => {
+    const runtime = await import('./runtime');
+    const { advanceAiConfigRevision } = await import('./config-revision');
+    const { processArticle } = await import('./processor');
+    const { recordPromptSnapshot } = await import('./prompt-snapshots');
+    const { normalizeArticlePromptInput, normalizeArticleRankingInput } =
+      await import('./prompts');
+    const { applyArticleContentUpgrade } =
+      await import('#lib/server/feed/article-crawl.ts');
+    const {
+      enqueueAiBackfill,
+      enqueueAiForEligibleArticles,
+      refillAiBackfillWave,
+    } = await import('#lib/server/feed/job-queue.ts');
+    const db = testDb.db;
+    const now = Date.now();
+
+    const activeScope = {
+      providerId: 'openai',
+      modelId: 'gpt-4o-mini',
+      customBaseUrl: 'https://llm.example.com/v1',
+    };
+    vi.mocked(runtime.getConfiguredAiModelScope).mockReturnValue(activeScope);
+    const rev = advanceAiConfigRevision(now, db);
+
+    let llmCalls = 0;
+    vi.mocked(runtime.getConfiguredAiClient).mockImplementation(
+      async () =>
+        ({
+          analyzeArticleWithMeta: async () => {
+            llmCalls += 1;
+            return {
+              analysis: {
+                summary: `Scoped analysis #${llmCalls}`,
+                topics: ['systems'],
+                entities: ['SQLite'],
+                contentType: 'news',
+                relevanceScore: 0.85,
+                noveltyScore: 0.7,
+                qualityScore: 0.9,
+                signals: ['original_reporting'],
+              },
+              providerId: activeScope.providerId,
+              modelId: activeScope.modelId,
+            };
+          },
+        }) as never,
+    );
+
+    insertTestFeed(db, {
+      id: 'feed-origin',
+      url: 'https://origin.example.com/rss.xml',
+      now,
+    });
+    db.prepare('UPDATE feeds SET fetch_full_text = 1 WHERE id = ?').run(
+      'feed-origin',
+    );
+    insertTestFeed(db, {
+      id: 'feed-syndicated',
+      url: 'https://syndicated.example.com/rss.xml',
+      now,
+    });
+
+    const sharedPrefix = 'Canonical investigative body paragraph. '.repeat(45); // 1,800 chars (>1,600)
+    const canonicalUrl = 'https://publisher.example.com/shared-story';
+
+    // Seed & analyze original syndicated article + crawled article
+    insertTestArticle(db, {
+      id: 'evicted-synd-source',
+      feedId: 'feed-origin',
+      url: canonicalUrl,
+      title: 'Shared Syndicated Story',
+      summary: sharedPrefix.slice(0, 300),
+      content: `<p>${sharedPrefix} Initial tail A.</p>`,
+      now: now - 20_000,
+    });
+    await processArticle('evicted-synd-source');
+    expect(llmCalls).toBe(1);
+
+    insertTestArticle(db, {
+      id: 'evicted-crawl-unchanged',
+      feedId: 'feed-origin',
+      url: 'https://publisher.example.com/crawled-story',
+      title: 'Crawled Story With Stable Prompt Input',
+      summary: '',
+      content: `<p>${'Stable full article text for crawl test. '.repeat(350)}</p>`,
+      now: now - 19_000,
+    });
+    await processArticle('evicted-crawl-unchanged');
+    expect(llmCalls).toBe(2);
+
+    // Upgrade crawled body with extra whitespace/formatting wrapper that leaves normalized prompt input unchanged (<=12,000 chars identical plain text, longer extracted plain text NOT needed if selectorMatched/force or formatting upgrade; test genuine body upgrade beyond 12,000-char prompt cap!)
+    const base12k = 'D'.repeat(12_100);
+    db.prepare(
+      'UPDATE articles SET content = ?, updated_at = ? WHERE id = ?',
+    ).run(`<p>${base12k}</p>`, now - 18_000, 'evicted-crawl-unchanged');
+    await processArticle('evicted-crawl-unchanged');
+    expect(llmCalls).toBe(3);
+
+    const crawlOutcome = applyArticleContentUpgrade('evicted-crawl-unchanged', {
+      content: `<article><p>${base12k} Extended appendix beyond the 12,000-character prompt window that adds 600 chars of publisher footnotes. ${'Footnote detail. '.repeat(40)}</p></article>`,
+      source: 'background_crawl',
+      settleCrawlJob: true,
+      now: now + 5_000,
+    });
+    expect(crawlOutcome.status).toBe('upgraded');
+    if (crawlOutcome.status === 'upgraded') {
+      expect(crawlOutcome.promptUnchanged).toBe(true);
+    }
+
+    const crawlJobRow = db
+      .prepare(
+        `SELECT result FROM jobs
+         WHERE type = 'article_crawl'
+           AND json_extract(payload, '$.articleId') = 'evicted-crawl-unchanged'`,
+      )
+      .get() as { result: string };
+    expect(JSON.parse(crawlJobRow.result)).toMatchObject({
+      upgraded: true,
+      promptUnchanged: true,
+    });
+
+    // FIFO-evict both entries by recording 2,005 newer snapshots
+    const dummyPrompt = normalizeArticlePromptInput({
+      title: 'Filler',
+      content: 'Filler body',
+    });
+    const dummyRanking = normalizeArticleRankingInput({
+      title: 'Filler',
+      content: 'Filler body',
+    });
+    for (let i = 0; i < 2_005; i += 1) {
+      recordPromptSnapshot(
+        db,
+        `filler-${i}`,
+        {
+          metadataId: `meta-filler-${i}`,
+          createdAt: now + i,
+          revision: rev,
+          promptInput: dummyPrompt,
+          rankingInput: dummyRanking,
+          modelScope: activeScope,
+          verifiedArticleUpdatedAt: now + i,
+        },
+        now + 6_000,
+      );
+    }
+
+    // 1. Unchanged post-crawl ready row remains ready with non-null processed_at and zero queued jobs despite snapshot eviction
+    expect(
+      enqueueAiForEligibleArticles(['evicted-crawl-unchanged'], {
+        now: now + 7_000,
+      }),
+    ).toBe(0);
+    expect(refillAiBackfillWave({ now: now + 7_100 })).toBe(0);
+    expect(enqueueAiBackfill({ now: now + 7_200, includeFailed: false })).toBe(
+      0,
+    );
+    const crawlMeta = db
+      .prepare(
+        "SELECT analysis_status, processed_at FROM article_ai_metadata WHERE article_id = 'evicted-crawl-unchanged'",
+      )
+      .get() as { analysis_status: string; processed_at: number | null };
+    expect(crawlMeta.analysis_status).toBe('ready');
+    expect(crawlMeta.processed_at).not.toBeNull();
+
+    // 2. Syndicated article on another feed reuses evicted source metadata via matching (provider_id, model_id, custom_base_url) with 0 new LLM calls
+    insertTestArticle(db, {
+      id: 'syndicated-copy-same-scope',
+      feedId: 'feed-syndicated',
+      url: canonicalUrl,
+      title: 'Shared Syndicated Story',
+      summary: sharedPrefix.slice(0, 300),
+      content: `<div>${sharedPrefix} Tail beyond 1600 chars? Wait: exact same text within 12k: Initial tail A.</div>`,
+      now: now + 8_000,
+    });
+    db.prepare('UPDATE articles SET content = ? WHERE id = ?').run(
+      `<div>${sharedPrefix} Initial tail A.</div>`,
+      'syndicated-copy-same-scope',
+    );
+    await processArticle('syndicated-copy-same-scope');
+    expect(llmCalls).toBe(3);
+    expect(
+      db
+        .prepare(
+          "SELECT analysis_status, summary FROM article_ai_metadata WHERE article_id = 'syndicated-copy-same-scope'",
+        )
+        .get(),
+    ).toEqual({
+      analysis_status: 'ready',
+      summary: 'Scoped analysis #1',
+    });
+
+    // 3. Mismatched model scope or empty/unattributed metadata never reuses evicted candidate
+    vi.mocked(runtime.getConfiguredAiModelScope).mockReturnValue({
+      ...activeScope,
+      modelId: 'gpt-4.1-mini',
+    });
+    insertTestArticle(db, {
+      id: 'syndicated-copy-different-model',
+      feedId: 'feed-syndicated',
+      url: 'https://publisher.example.com/shared-story?utm_source=rss2',
+      externalUrl: canonicalUrl,
+      title: 'Shared Syndicated Story',
+      summary: sharedPrefix.slice(0, 300),
+      content: `<p>${sharedPrefix} Initial tail A.</p>`,
+      now: now + 9_000,
+    });
+    await processArticle('syndicated-copy-different-model');
+    expect(llmCalls).toBe(4);
+
+    // 4. Subsequent crawl that DOES change the prompt prefix clears promptUnchanged and marks ready metadata stale
+    const changedCrawl = applyArticleContentUpgrade('evicted-crawl-unchanged', {
+      content: `<article><p>Completely rewritten lead paragraph from publisher correction. ${'E'.repeat(14_000)}</p></article>`,
+      source: 'manual',
+      force: true,
+      now: now + 10_000,
+    });
+    expect(changedCrawl.status).toBe('upgraded');
+    const updatedCrawlJob = db
+      .prepare(
+        `SELECT result FROM jobs
+         WHERE type = 'article_crawl'
+           AND json_extract(payload, '$.articleId') = 'evicted-crawl-unchanged'`,
+      )
+      .get() as { result: string };
+    expect(JSON.parse(updatedCrawlJob.result).promptUnchanged).toBeUndefined();
+
+    // 5. End-to-end read unsaved Reddit Top comments: churn followed by applyArticleState({ action: 'save' }) triggers zero duplicate LLM calls
+    const { commitFetchedFeedResult } =
+      await import('#lib/server/feed/ingester.ts');
+    const { applyArticleState } = await import('#lib/server/article-state.ts');
+    insertTestFeed(db, {
+      id: 'feed-reddit-e2e',
+      url: 'https://www.reddit.com/r/programming/.json',
+      now,
+    });
+    commitFetchedFeedResult({
+      feedId: 'feed-reddit-e2e',
+      now: now + 11_000,
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: 't3_reddit_e2e',
+            url: 'https://www.reddit.com/r/programming/comments/e2e1/post/',
+            title: 'End-to-end Reddit Save After Comment Churn',
+            author: '/u/e2e',
+            categories: ['r/programming'],
+            summary: 'Self post body text. Top comments: /u/a: Initial comment',
+            content:
+              '<p>Self post body text with full detailed technical writeup.</p>',
+            bodyOrigin: 'full',
+          },
+        ],
+      },
+    });
+    const redditArticleId = db
+      .prepare("SELECT id FROM articles WHERE guid = 't3_reddit_e2e'")
+      .pluck()
+      .get() as string;
+    db.prepare("DELETE FROM jobs WHERE type = 'ai_process'").run();
+    const callsBeforeReddit = llmCalls;
+    await processArticle(redditArticleId);
+    expect(llmCalls).toBe(callsBeforeReddit + 1);
+
+    applyArticleState({ articleIds: [redditArticleId], action: 'read' });
+    commitFetchedFeedResult({
+      feedId: 'feed-reddit-e2e',
+      now: now + 12_000,
+      fetchResult: {
+        success: true,
+        items: [
+          {
+            guid: 't3_reddit_e2e',
+            url: 'https://www.reddit.com/r/programming/comments/e2e1/post/',
+            title: 'End-to-end Reddit Save After Comment Churn',
+            author: '/u/e2e',
+            categories: ['r/programming'],
+            summary:
+              'Self post body text. Top comments: /u/b: Updated top comment thread!',
+            content:
+              '<p>Self post body text with full detailed technical writeup.</p>',
+            bodyOrigin: 'full',
+          },
+        ],
+      },
+    });
+    applyArticleState({ articleIds: [redditArticleId], action: 'save' });
+    expect(
+      db
+        .prepare(
+          "SELECT COUNT(*) FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = ?",
+        )
+        .pluck()
+        .get(redditArticleId),
+    ).toBe(0);
+    await processArticle(redditArticleId);
+    expect(llmCalls).toBe(callsBeforeReddit + 1);
+  });
 });
