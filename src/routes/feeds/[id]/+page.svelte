@@ -1635,7 +1635,7 @@
       if (!res.ok || !data?.feed) {
         const message = data?.error || 'Failed to save selector rules';
         saveErrorField = inferSaveErrorField(data?.field, message);
-        previewError = message;
+        saveError = message;
         return;
       }
       const nextCssSelector = String(data.feed.css_selector ?? '');
