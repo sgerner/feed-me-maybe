@@ -5368,7 +5368,6 @@ export function enqueueArticleCrawlBackfill(
            FROM articles a
            CROSS JOIN feeds f ON f.id = a.feed_id
            WHERE a.saved = 1
-             AND +a.hidden = 0
              AND a.rejected = 0
              AND a.thumbs_down = 0
              AND a.cleared_at IS NULL
@@ -5425,7 +5424,7 @@ export function enqueueArticleCrawlBackfill(
            AND f.fetch_full_text = 1
            AND COALESCE(f.poll_suspended_reason, '') != ?
            AND a.cleared_at IS NULL
-           AND a.hidden = 0
+           AND (a.hidden = 0 OR a.saved = 1)
            AND a.rejected = 0
            AND a.thumbs_down = 0
            AND NOT EXISTS (

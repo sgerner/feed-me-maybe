@@ -1955,11 +1955,17 @@ describe('feed job queue', () => {
         last_fetch_status: 'success',
       });
 
-      // Prunes finished article_crawl jobs older than 30 days
+      // Retains failed crawl tombstone while unread past 30 days, then prunes once unsaved article becomes read
       const thirtyOneDaysMs = 31 * 24 * 60 * 60 * 1000;
       pruneOperationalHistory(now + 10 + 1_000);
       expect(getJob(crawlJob.id)).not.toBeNull();
 
+      pruneOperationalHistory(now + 10 + thirtyOneDaysMs);
+      expect(getJob(crawlJob.id)).not.toBeNull();
+
+      db.prepare('UPDATE articles SET read = 1 WHERE id = ?').run(
+        'art-crawl-fail',
+      );
       pruneOperationalHistory(now + 10 + thirtyOneDaysMs);
       expect(getJob(crawlJob.id)).toBeNull();
     } finally {
@@ -8694,7 +8700,7 @@ describe('feed job queue', () => {
         now,
         now,
       );
-      // Hidden saved empty-body item must also be excluded by +a.hidden = 0 on the saved branch.
+      // Hidden saved empty-body stub is queued on the saved branch, while a hidden saved non-empty snapshot remains protected.
       insertArticle.run(
         'hidden-saved-empty-1',
         'ft-plan-feed-1',
@@ -8706,8 +8712,24 @@ describe('feed job queue', () => {
         1,
         1,
         1,
-        now + 4_950,
-        now + 4_950,
+        now + 4_800,
+        now + 4_800,
+        now,
+        now,
+      );
+      insertArticle.run(
+        'hidden-saved-snap-1',
+        'ft-plan-feed-1',
+        'https://plan-1.example/hidden-saved-snap',
+        'Hidden Saved Snapshot',
+        'Stub',
+        longBody,
+        'full',
+        1,
+        1,
+        1,
+        now + 4_980,
+        now + 4_980,
         now,
         now,
       );
@@ -8723,9 +8745,9 @@ describe('feed job queue', () => {
         ).run();
       };
 
-      expect(enqueueArticleCrawlBackfill({ now: now + 6_000 })).toBe(2);
+      expect(enqueueArticleCrawlBackfill({ now: now + 6_000 })).toBe(3);
       expect(immediateLocks).toBe(1);
-      expect(recheckPlans.length).toBeGreaterThanOrEqual(4);
+      expect(recheckPlans.length).toBeGreaterThanOrEqual(5);
       for (const plan of recheckPlans) {
         expect(
           plan.some((detail) =>
@@ -8744,6 +8766,7 @@ describe('feed job queue', () => {
       ).map((row) => row.article_id);
       expect(queuedCrawlArticles).toEqual([
         'keep-unread-0',
+        'hidden-saved-empty-1',
         'keep-saved-empty-1',
       ]);
 
@@ -8758,6 +8781,11 @@ describe('feed job queue', () => {
             retryAt: retryAtDeadline,
           }),
         )
+        .mockResolvedValueOnce({
+          title: 'Hidden Saved Empty',
+          content: '<p>Hidden saved extracted content body.</p>',
+          selectorMatched: true,
+        })
         .mockResolvedValueOnce({
           title: 'Keep Saved Empty 1',
           content: '<p>Saved extracted content body.</p>',
@@ -10721,6 +10749,648 @@ describe('feed job queue', () => {
       crawlSpy.mockRestore();
       if (originalJevApiKey === undefined) delete process.env.JEV_API_KEY;
       else process.env.JEV_API_KEY = originalJevApiKey;
+    }
+  });
+
+  it('retains crawl and AI tombstones across 35-day pruneOperationalHistory, unblocks hidden saved stubs, preserves selector re-crawls and 60-day ranking readiness, and uses idx_jobs_prunable_completed', async () => {
+    const archiveMod = await import('#lib/server/archive.ts');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const { pruneOperationalHistory } = await import('#lib/server/logging.ts');
+    const { flushRankingRefreshQueue, markArticleForRankingRefresh } =
+      await import('#lib/server/ranking-freshness.ts');
+    const { POST: postAiConfig } =
+      await import('../../../routes/api/ai/config/+server');
+    const {
+      sqlArticleCrawlUnsettled,
+      sqlArticleNeedsEligibleCrawl,
+      sqlArticlePendingAiEnrichment,
+      sqlHasPermanentTruncationFailure,
+    } = await import('./enrichment-sql');
+    const { enqueueArticleCrawlBackfill, refillAiBackfillWave, runDueJobs } =
+      await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const dayMs = 24 * 60 * 60 * 1000;
+    const baseNow = Date.now();
+    const fortyFiveDaysAgo = baseNow - 45 * dayMs;
+    const thirtyFiveDaysAgo = baseNow - 35 * dayMs;
+    db.prepare('DELETE FROM provider_configs').run();
+    jevMocks.isRankingProviderConfigured.mockReturnValue(false);
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, css_selector, remove_selector, use_proxy, created_at, updated_at)
+       VALUES
+         ('feed-tombstones', 'https://tombstones.example/rss', 'Tombstone Feed', 1, 1, '', '', 0, ?, ?),
+         ('feed-selector-test', 'https://selector.example/rss', 'Selector Feed', 1, 1, '', '', 0, ?, ?)`,
+    ).run(
+      fortyFiveDaysAgo,
+      fortyFiveDaysAgo,
+      fortyFiveDaysAgo,
+      fortyFiveDaysAgo,
+    );
+
+    // 1. Hidden saved stub bookmark (auto-hidden on open) crawls without deadlock,
+    //    settles 404 failure tombstone, survives 35-day pruning, and enriches via refillAiBackfillWave.
+    db.prepare(
+      `INSERT INTO articles (
+         id, feed_id, url, title, summary, content, body_origin,
+         read, saved, hidden, fetched_at, created_at, updated_at
+       ) VALUES (
+         'art-hidden-saved-stub', 'feed-tombstones', 'https://tombstones.example/hidden-stub',
+         'Hidden Saved Stub', 'Short saved link teaser.', '', 'empty',
+         1, 1, 1, ?, ?, ?
+       )`,
+    ).run(thirtyFiveDaysAgo, thirtyFiveDaysAgo, thirtyFiveDaysAgo);
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES ('hide-saved-stub', 'art-hidden-saved-stub', 'hide', ?, '{"auto":true}')`,
+    ).run(thirtyFiveDaysAgo);
+
+    // 2. Stale ready AI row that hit AiTruncationError (analysis_status stays 'ready', processed_at IS NULL)
+    db.prepare(
+      `INSERT INTO articles (
+         id, feed_id, url, title, summary, content, body_origin,
+         read, saved, hidden, fetched_at, created_at, updated_at
+       ) VALUES (
+         'art-stale-ready-trunc', 'feed-tombstones', 'https://tombstones.example/stale-trunc',
+         'Long Upgraded Essay', 'Initial summary', '<p>Full crawled essay text exceeding model output token cap.</p>', 'crawled',
+         0, 0, 0, ?, ?, ?
+       )`,
+    ).run(thirtyFiveDaysAgo, thirtyFiveDaysAgo, thirtyFiveDaysAgo);
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, analysis_error, processed_at, created_at)
+       VALUES ('meta-stale-ready', 'art-stale-ready-trunc', 'Preserved teaser summary', 'ready', '', NULL, ?)`,
+    ).run(thirtyFiveDaysAgo - 5_000);
+
+    // 3. Failed ai_process row with $.aiBackfillRecovery = 1
+    db.prepare(
+      `INSERT INTO articles (
+         id, feed_id, url, title, summary, content, body_origin,
+         read, saved, hidden, fetched_at, created_at, updated_at
+       ) VALUES (
+         'art-ai-recovery-capped', 'feed-tombstones', 'https://tombstones.example/ai-capped',
+         'Capped AI Failure', 'Summary for capped AI retry.', '<p>Full RSS body text for capped AI retry.</p>', 'full',
+         0, 0, 0, ?, ?, ?
+       )`,
+    ).run(thirtyFiveDaysAgo, thirtyFiveDaysAgo, thirtyFiveDaysAgo);
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, analysis_status, analysis_error, processed_at, created_at)
+       VALUES ('meta-ai-capped', 'art-ai-recovery-capped', 'failed', 'Upstream HTTP 500', ?, ?)`,
+    ).run(thirtyFiveDaysAgo, thirtyFiveDaysAgo);
+
+    // 4. Active unread and saved articles without article_ai_metadata (terminal non-skipped ai_process rows)
+    db.prepare(
+      `INSERT INTO articles (
+         id, feed_id, url, title, summary, content, body_origin,
+         read, saved, hidden, fetched_at, created_at, updated_at
+       ) VALUES
+         ('art-untracked-ai-done', 'feed-tombstones', 'https://tombstones.example/untracked-done',
+          'Untracked AI Completed', 'Summary A', '<p>Full body A.</p>', 'full', 0, 0, 0, ?, ?, ?),
+         ('art-untracked-ai-fail-saved', 'feed-tombstones', 'https://tombstones.example/untracked-fail',
+          'Untracked Saved AI Failed', 'Summary B', '<p>Full body B.</p>', 'full', 1, 1, 0, ?, ?, ?)`,
+    ).run(
+      thirtyFiveDaysAgo,
+      thirtyFiveDaysAgo,
+      thirtyFiveDaysAgo,
+      thirtyFiveDaysAgo,
+      thirtyFiveDaysAgo,
+      thirtyFiveDaysAgo,
+    );
+
+    // 5. 45-day-old unread failed 404 stub (within 60-day ranking window) + 45-day-old unread crawled story
+    db.prepare(
+      `INSERT INTO articles (
+         id, feed_id, url, title, summary, content, body_origin,
+         read, saved, hidden, fetched_at, created_at, updated_at
+       ) VALUES
+         ('art-45d-404-stub', 'feed-tombstones', 'https://tombstones.example/404-stub',
+          '45d 404 Link Post', 'Short teaser for 404 post.', '<p>Short teaser for 404 post.</p>', 'summary',
+          0, 0, 0, ?, ?, ?),
+         ('art-45d-crawled', 'feed-selector-test', 'https://selector.example/45d-crawled',
+          '45d Crawled Story', 'Teaser', '<p>Extracted Readability prose before selector edit.</p>', 'crawled',
+          0, 0, 0, ?, ?, ?)`,
+    ).run(
+      fortyFiveDaysAgo,
+      fortyFiveDaysAgo,
+      fortyFiveDaysAgo,
+      fortyFiveDaysAgo,
+      fortyFiveDaysAgo,
+      fortyFiveDaysAgo,
+    );
+    db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, processed_at, created_at)
+       VALUES
+         ('meta-45d-404', 'art-45d-404-stub', 'Ready summary', 'ready', ?, ?),
+         ('meta-45d-crawled', 'art-45d-crawled', 'Ready summary', 'ready', ?, ?)`,
+    ).run(
+      fortyFiveDaysAgo,
+      fortyFiveDaysAgo,
+      fortyFiveDaysAgo,
+      fortyFiveDaysAgo,
+    );
+
+    const crawlSpy = vi
+      .spyOn(archiveMod, 'fetchPublisherArticle')
+      .mockRejectedValueOnce(
+        new archiveMod.PublisherFetchError('HTTP 404 Not Found', {
+          retryable: false,
+          httpStatus: 404,
+        }),
+      );
+
+    try {
+      // Hidden saved stub is initially crawl-unsettled and crawled by enqueueArticleCrawlBackfill despite hidden = 1
+      const readCrawlUnsettled = (articleId: string) =>
+        db
+          .prepare(
+            `SELECT CASE WHEN ${sqlArticleCrawlUnsettled('a', 'f')} THEN 1 ELSE 0 END
+             FROM articles a JOIN feeds f ON f.id = a.feed_id WHERE a.id = ?`,
+          )
+          .pluck()
+          .get(articleId) as number;
+
+      expect(readCrawlUnsettled('art-hidden-saved-stub')).toBe(1);
+      expect(
+        enqueueArticleCrawlBackfill({ now: thirtyFiveDaysAgo, limit: 10 }),
+      ).toBe(2); // art-hidden-saved-stub + art-45d-404-stub
+
+      crawlSpy.mockRejectedValueOnce(
+        new archiveMod.PublisherFetchError('HTTP 404 Not Found', {
+          retryable: false,
+          httpStatus: 404,
+        }),
+      );
+      // Settle the initial 35-day-old crawls before enabling AI/ranking so post-prune backfill wave is tested cleanly
+      await runDueJobs({ now: thirtyFiveDaysAgo + 100, maxJobs: 4 });
+      const encKey = encrypt(
+        JSON.stringify({ apiKey: 'sk-test-tombstone-key' }),
+      );
+      db.prepare(
+        'INSERT INTO provider_configs (id, provider_id, model_id, custom_base_url, enabled, api_key_encrypted, api_key_nonce, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?)',
+      ).run(
+        'prov-tombstones',
+        'openai',
+        'gpt-4o-mini',
+        'http://127.0.0.1:11434/v1',
+        encKey.encrypted,
+        encKey.nonce,
+        thirtyFiveDaysAgo,
+        thirtyFiveDaysAgo,
+      );
+      jevMocks.isRankingProviderConfigured.mockReturnValue(true);
+
+      expect(readCrawlUnsettled('art-hidden-saved-stub')).toBe(0);
+      expect(readCrawlUnsettled('art-45d-404-stub')).toBe(0);
+
+      // Seed historical (>30d) Crawl & AI tombstones, PLUS older superseded duplicates and skipped rows
+      const insJob = db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, completed_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, 1, 3, ?, ?)`,
+      );
+      // Older duplicate + newer skipped crawl on art-hidden-saved-stub (newest non-skipped failed 404 crawl must win)
+      insJob.run(
+        'crawl-hidden-older-dup',
+        'article_crawl',
+        'failed',
+        JSON.stringify({
+          articleId: 'art-hidden-saved-stub',
+          feedId: 'feed-tombstones',
+          cssSelector: '',
+          removeSelector: '',
+          useProxy: false,
+        }),
+        JSON.stringify({ permanent: true, httpStatus: 404 }),
+        'Older 404',
+        thirtyFiveDaysAgo - 1_000,
+        thirtyFiveDaysAgo - 1_000,
+      );
+      insJob.run(
+        'crawl-hidden-newer-skipped',
+        'article_crawl',
+        'completed',
+        JSON.stringify({
+          articleId: 'art-hidden-saved-stub',
+          feedId: 'feed-tombstones',
+          cssSelector: '',
+          removeSelector: '',
+          useProxy: false,
+        }),
+        JSON.stringify({
+          status: 'skipped',
+          upgraded: false,
+          reason: 'feed_inactive',
+        }),
+        '',
+        thirtyFiveDaysAgo + 500,
+        thirtyFiveDaysAgo + 500,
+      );
+
+      // Crawls for art-stale-ready-trunc and art-45d-crawled (with older superseded crawl on art-45d-crawled)
+      insJob.run(
+        'crawl-stale-ready-ok',
+        'article_crawl',
+        'completed',
+        JSON.stringify({
+          articleId: 'art-stale-ready-trunc',
+          feedId: 'feed-tombstones',
+          cssSelector: '',
+          removeSelector: '',
+          useProxy: false,
+        }),
+        JSON.stringify({ status: 'upgraded', upgraded: true }),
+        '',
+        thirtyFiveDaysAgo - 2_000,
+        thirtyFiveDaysAgo - 2_000,
+      );
+      insJob.run(
+        'crawl-45d-older',
+        'article_crawl',
+        'completed',
+        JSON.stringify({
+          articleId: 'art-45d-crawled',
+          feedId: 'feed-selector-test',
+          cssSelector: '.old',
+          removeSelector: '',
+          useProxy: false,
+        }),
+        JSON.stringify({ status: 'upgraded', upgraded: true }),
+        '',
+        fortyFiveDaysAgo - 2_000,
+        fortyFiveDaysAgo - 2_000,
+      );
+      insJob.run(
+        'crawl-45d-newest',
+        'article_crawl',
+        'completed',
+        JSON.stringify({
+          articleId: 'art-45d-crawled',
+          feedId: 'feed-selector-test',
+          cssSelector: '',
+          removeSelector: '',
+          useProxy: false,
+        }),
+        JSON.stringify({ status: 'upgraded', upgraded: true }),
+        '',
+        fortyFiveDaysAgo,
+        fortyFiveDaysAgo,
+      );
+
+      // Stale ready truncation tombstones (older + newest)
+      insJob.run(
+        'ai-trunc-older',
+        'ai_process',
+        'failed',
+        JSON.stringify({
+          articleId: 'art-stale-ready-trunc',
+          feedId: 'feed-tombstones',
+        }),
+        JSON.stringify({ permanent: true, truncation: true }),
+        'AI output truncated (older)',
+        thirtyFiveDaysAgo - 1_000,
+        thirtyFiveDaysAgo - 1_000,
+      );
+      insJob.run(
+        'ai-trunc-newest',
+        'ai_process',
+        'failed',
+        JSON.stringify({
+          articleId: 'art-stale-ready-trunc',
+          feedId: 'feed-tombstones',
+        }),
+        JSON.stringify({ permanent: true, truncation: true }),
+        'AI output truncated at max_tokens',
+        thirtyFiveDaysAgo,
+        thirtyFiveDaysAgo,
+      );
+
+      // Capped aiBackfillRecovery tombstones (older transient + newest aiBackfillRecovery=true)
+      insJob.run(
+        'ai-capped-older',
+        'ai_process',
+        'failed',
+        JSON.stringify({
+          articleId: 'art-ai-recovery-capped',
+          feedId: 'feed-tombstones',
+        }),
+        '{}',
+        'HTTP 500 initial',
+        thirtyFiveDaysAgo - 2_000,
+        thirtyFiveDaysAgo - 2_000,
+      );
+      insJob.run(
+        'ai-capped-newest',
+        'ai_process',
+        'failed',
+        JSON.stringify({
+          articleId: 'art-ai-recovery-capped',
+          feedId: 'feed-tombstones',
+          aiBackfillRecovery: true,
+        }),
+        '{}',
+        'HTTP 500 recovery exhausted',
+        thirtyFiveDaysAgo,
+        thirtyFiveDaysAgo,
+      );
+
+      // Untracked AI terminal tombstones (older + newest non-skipped + newer skipped)
+      insJob.run(
+        'ai-untracked-done-older',
+        'ai_process',
+        'failed',
+        JSON.stringify({
+          articleId: 'art-untracked-ai-done',
+          feedId: 'feed-tombstones',
+        }),
+        '{}',
+        'Earlier failure',
+        thirtyFiveDaysAgo - 1_000,
+        thirtyFiveDaysAgo - 1_000,
+      );
+      insJob.run(
+        'ai-untracked-done-newest',
+        'ai_process',
+        'completed',
+        JSON.stringify({
+          articleId: 'art-untracked-ai-done',
+          feedId: 'feed-tombstones',
+        }),
+        JSON.stringify({ skipped: false }),
+        '',
+        thirtyFiveDaysAgo,
+        thirtyFiveDaysAgo,
+      );
+      insJob.run(
+        'ai-untracked-done-skipped',
+        'ai_process',
+        'completed',
+        JSON.stringify({
+          articleId: 'art-untracked-ai-done',
+          feedId: 'feed-tombstones',
+        }),
+        JSON.stringify({ skipped: true }),
+        '',
+        thirtyFiveDaysAgo + 500,
+        thirtyFiveDaysAgo + 500,
+      );
+      insJob.run(
+        'ai-untracked-fail-saved-newest',
+        'ai_process',
+        'failed',
+        JSON.stringify({
+          articleId: 'art-untracked-ai-fail-saved',
+          feedId: 'feed-tombstones',
+          aiBackfillRecovery: true,
+        }),
+        '{}',
+        'Saved untracked failure',
+        thirtyFiveDaysAgo,
+        thirtyFiveDaysAgo,
+      );
+
+      // Capture EXPLAIN QUERY PLAN for DELETE FROM jobs during 35-day pruneOperationalHistory
+      const origPrepare = db.prepare.bind(db);
+      const deleteJobPlans: string[][] = [];
+      let capturedDeleteJobsSql = '';
+      const prepSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+        sql: string,
+      ) => {
+        if (
+          !sql.trim().startsWith('EXPLAIN') &&
+          sql.includes('DELETE FROM jobs') &&
+          sql.includes('completed_at < ?')
+        ) {
+          capturedDeleteJobsSql = sql;
+          const details = (
+            origPrepare(`EXPLAIN QUERY PLAN ${sql}`).all(
+              baseNow - 30 * dayMs,
+            ) as Array<{ detail: string }>
+          ).map((r) => r.detail);
+          deleteJobPlans.push(details);
+        }
+        return origPrepare(sql);
+      }) as typeof db.prepare);
+
+      pruneOperationalHistory(baseNow);
+      prepSpy.mockRestore();
+
+      expect(capturedDeleteJobsSql).not.toBe('');
+      expect(deleteJobPlans[0]).toBeDefined();
+      expect(
+        deleteJobPlans[0].some((d) =>
+          d.includes('idx_jobs_prunable_completed'),
+        ),
+      ).toBe(true);
+      const insertRecentFetchJob = db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, result, completed_at, created_at)
+         VALUES (?, 'feed_fetch', 'completed', '{"feedId":"feed-tombstones"}', '{}', ?, ?)`,
+      );
+      for (let i = 0; i < 60; i++) {
+        insertRecentFetchJob.run(
+          `recent-fetch-stat-${i}`,
+          baseNow - dayMs + i,
+          baseNow - dayMs + i,
+        );
+      }
+      db.exec('ANALYZE');
+      const postAnalyzeDetails = (
+        db
+          .prepare(`EXPLAIN QUERY PLAN ${capturedDeleteJobsSql}`)
+          .all(baseNow - 30 * dayMs) as Array<{ detail: string }>
+      ).map((r) => r.detail);
+      expect(
+        postAnalyzeDetails.some((d) =>
+          d.includes('idx_jobs_prunable_completed'),
+        ),
+      ).toBe(true);
+      db.prepare("DELETE FROM jobs WHERE id LIKE 'recent-fetch-stat-%'").run();
+
+      // At most 1 crawl tombstone and 1 AI tombstone per article; older duplicates and skipped rows pruned
+      const crawlCounts = db
+        .prepare(
+          `SELECT json_extract(payload, '$.articleId') AS article_id, COUNT(*) AS cnt
+           FROM jobs WHERE type = 'article_crawl'
+           GROUP BY article_id ORDER BY article_id`,
+        )
+        .all() as Array<{ article_id: string; cnt: number }>;
+      expect(crawlCounts).toEqual([
+        { article_id: 'art-45d-404-stub', cnt: 1 },
+        { article_id: 'art-45d-crawled', cnt: 1 },
+        { article_id: 'art-hidden-saved-stub', cnt: 1 },
+        { article_id: 'art-stale-ready-trunc', cnt: 1 },
+      ]);
+      expect(
+        db
+          .prepare(
+            "SELECT id FROM jobs WHERE type = 'ai_process' ORDER BY id ASC",
+          )
+          .pluck()
+          .all(),
+      ).toEqual([
+        'ai-capped-newest',
+        'ai-trunc-newest',
+        'ai-untracked-done-newest',
+        'ai-untracked-fail-saved-newest',
+      ]);
+
+      // Acceptance criterion 1: sqlArticleCrawlUnsettled stays 0 for hidden saved stub, 0 repeat crawls,
+      // and refillAiBackfillWave queues pending AI work ONLY for art-hidden-saved-stub!
+      expect(readCrawlUnsettled('art-hidden-saved-stub')).toBe(0);
+      expect(readCrawlUnsettled('art-45d-404-stub')).toBe(0);
+      expect(enqueueArticleCrawlBackfill({ now: baseNow, limit: 10 })).toBe(0);
+
+      // Acceptance criterion 2: sqlHasPermanentTruncationFailure stays 1 on stale ready row
+      const hasPermTrunc = db
+        .prepare(
+          `SELECT CASE WHEN ${sqlHasPermanentTruncationFailure('a', 'am')} THEN 1 ELSE 0 END
+           FROM articles a LEFT JOIN article_ai_metadata am ON am.article_id = a.id
+           WHERE a.id = 'art-stale-ready-trunc'`,
+        )
+        .pluck()
+        .get() as number;
+      expect(hasPermTrunc).toBe(1);
+
+      // Untracked completed/failed articles stay settled in sqlArticlePendingAiEnrichment
+      const readPendingAi = (articleId: string) =>
+        db
+          .prepare(
+            `SELECT CASE WHEN ${sqlArticlePendingAiEnrichment('a')} THEN 1 ELSE 0 END
+             FROM articles a WHERE a.id = ?`,
+          )
+          .pluck()
+          .get(articleId) as number;
+      expect(readPendingAi('art-untracked-ai-done')).toBe(0);
+      expect(readPendingAi('art-untracked-ai-fail-saved')).toBe(0);
+
+      // refillAiBackfillWave queues ONLY art-hidden-saved-stub (0 repeat jobs for trunc, capped recovery, or untracked)
+      expect(refillAiBackfillWave({ now: baseNow })).toBe(1);
+      const queuedAiForSavedStub = db
+        .prepare(
+          `SELECT json_extract(payload, '$.articleId') FROM jobs WHERE type = 'ai_process' AND status = 'queued'`,
+        )
+        .pluck()
+        .all();
+      expect(queuedAiForSavedStub).toEqual(['art-hidden-saved-stub']);
+
+      aiMocks.processArticle.mockImplementationOnce(async () => {
+        db.prepare(
+          `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, processed_at, created_at)
+           VALUES ('meta-hidden-saved', 'art-hidden-saved-stub', 'Enriched saved stub summary', 'ready', ?, ?)`,
+        ).run(baseNow + 10, baseNow + 10);
+      });
+      await runDueJobs({ now: baseNow + 10, maxJobs: 4 });
+      expect(refillAiBackfillWave({ now: baseNow + 20 })).toBe(0);
+
+      // Acceptance criterion 4: 45-day-old unread failed stub stays settled in ranking-freshness,
+      // and feeds.css_selector edit re-crawls 45-day-old crawled article.
+      markArticleForRankingRefresh('art-45d-404-stub', 1, baseNow + 30);
+      expect(await flushRankingRefreshQueue(baseNow + 30)).toBe(1);
+      expect(
+        db
+          .prepare(
+            `SELECT COUNT(*) FROM jobs WHERE type = 'jev_process' AND status = 'queued' AND json_extract(payload, '$.articleId') = 'art-45d-404-stub'`,
+          )
+          .pluck()
+          .get(),
+      ).toBe(1);
+
+      db.prepare(
+        `UPDATE feeds SET css_selector = '.article-prose' WHERE id = 'feed-selector-test'`,
+      ).run();
+      const crawledNeedsRecrawl = db
+        .prepare(
+          `SELECT CASE WHEN ${sqlArticleNeedsEligibleCrawl('a', 'f')} THEN 1 ELSE 0 END
+           FROM articles a JOIN feeds f ON f.id = a.feed_id WHERE a.id = 'art-45d-crawled'`,
+        )
+        .pluck()
+        .get() as number;
+      expect(crawledNeedsRecrawl).toBe(1);
+      expect(
+        enqueueArticleCrawlBackfill({ now: baseNow + 40, limit: 10 }),
+      ).toBe(1);
+      expect(
+        db
+          .prepare(
+            `SELECT json_extract(payload, '$.articleId') FROM jobs WHERE type = 'article_crawl' AND status = 'queued'`,
+          )
+          .pluck()
+          .all(),
+      ).toEqual(['art-45d-crawled']);
+      // Settle the selector re-crawl in the past so we can verify read/cleared tombstone deletion
+      db.prepare(
+        `UPDATE jobs SET status = 'completed', result = '{"status":"upgraded","upgraded":true}', completed_at = ?, created_at = ?
+         WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = 'art-45d-crawled'`,
+      ).run(thirtyFiveDaysAgo, thirtyFiveDaysAgo);
+
+      // Constraint 4: Unsaved tombstones are deleted once the article becomes read or cleared and passes 30 days
+      db.prepare(
+        `UPDATE articles SET read = 1 WHERE id IN ('art-45d-404-stub', 'art-untracked-ai-done')`,
+      ).run();
+      db.prepare(
+        `UPDATE articles SET cleared_at = ? WHERE id IN ('art-45d-crawled', 'art-stale-ready-trunc')`,
+      ).run(thirtyFiveDaysAgo);
+
+      pruneOperationalHistory(baseNow);
+
+      expect(
+        db
+          .prepare(
+            `SELECT type || ':' || json_extract(payload, '$.articleId') FROM jobs
+             WHERE type IN ('article_crawl', 'ai_process')
+               AND completed_at < ?
+             ORDER BY type, json_extract(payload, '$.articleId')`,
+          )
+          .pluck()
+          .all(baseNow - 30 * dayMs),
+      ).toEqual([
+        'ai_process:art-ai-recovery-capped', // unread -> retained
+        'ai_process:art-untracked-ai-fail-saved', // saved = 1, cleared_at IS NULL -> retained
+        'article_crawl:art-hidden-saved-stub', // saved = 1, cleared_at IS NULL -> retained
+      ]);
+
+      // Acceptance criterion 3: POST /api/ai/config retryFailed unblocks $.aiBackfillRecovery = 1 row
+      const retryReq = new Request('http://localhost/api/ai/config', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          retryFailed: true,
+        }),
+      });
+      const retryRes = await postAiConfig({
+        request: retryReq,
+        locals: { sessionId: 'sess-tombstone' },
+      } as never);
+      expect(retryRes.status).toBe(200);
+      const retriedAiIds = db
+        .prepare(
+          `SELECT json_extract(payload, '$.articleId') FROM jobs WHERE type = 'ai_process' AND status = 'queued' ORDER BY json_extract(payload, '$.articleId')`,
+        )
+        .pluck()
+        .all();
+      expect(retriedAiIds).toEqual([
+        'art-ai-recovery-capped',
+        'art-untracked-ai-fail-saved',
+      ]);
+
+      // Once art-ai-recovery-capped's retry settles or if an unsaved article becomes read, >30d tombstones prune cleanly
+      db.prepare(
+        `UPDATE jobs SET status = 'failed', completed_at = ?, created_at = ?
+         WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = 'art-ai-recovery-capped'`,
+      ).run(thirtyFiveDaysAgo, thirtyFiveDaysAgo);
+      db.prepare(
+        `UPDATE articles SET read = 1 WHERE id = 'art-ai-recovery-capped'`,
+      ).run();
+      pruneOperationalHistory(baseNow);
+      expect(
+        db
+          .prepare(
+            `SELECT COUNT(*) FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = 'art-ai-recovery-capped'`,
+          )
+          .pluck()
+          .get(),
+      ).toBe(0);
+    } finally {
+      crawlSpy.mockRestore();
+      jevMocks.isRankingProviderConfigured.mockReturnValue(true);
     }
   });
 });

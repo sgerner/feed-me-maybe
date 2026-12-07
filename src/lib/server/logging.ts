@@ -134,7 +134,7 @@ export function recordAppError(input: {
 
 const SCORE_HISTORY_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
-/** Trim operational history without touching reader history or active ranking tombstones. */
+/** Trim operational history without touching reader history or active crawl, AI, or ranking tombstones. */
 export function pruneOperationalHistory(now: number): void {
   const db = getDb();
   const cutoff = now - 30 * 24 * 60 * 60 * 1000;
@@ -278,80 +278,214 @@ export function pruneOperationalHistory(now: number): void {
     );
     db.prepare(
       `DELETE FROM jobs
-       WHERE status IN ('completed', 'failed')
+       WHERE type IN ('feed_fetch', 'article_crawl', 'ai_process', 'webhook_deliver', 'jev_process')
+         AND status IN ('completed', 'failed')
          AND completed_at < ?
          AND (
-           type IN ('feed_fetch', 'ai_process', 'webhook_deliver')
+           type IN ('feed_fetch', 'webhook_deliver')
            OR (
-             type = 'article_crawl'
-             AND (
-               status != 'completed'
-               OR (
-                 id != COALESCE((
-                   SELECT keep.id
-                   FROM jobs keep
-                   JOIN articles a
-                     ON a.id = CASE
-                       WHEN json_valid(keep.payload) = 1
-                       THEN json_extract(keep.payload, '$.articleId')
-                     END
-                   WHERE keep.type = 'article_crawl'
-                     AND keep.status = 'completed'
-                     AND COALESCE(a.read, 0) = 0
-                     AND a.cleared_at IS NULL
+             type = 'ai_process'
+             AND id != COALESCE((
+               SELECT keep_ai.id
+               FROM jobs keep_ai
+               JOIN articles a
+                 ON a.id = CASE
+                   WHEN json_valid(keep_ai.payload) = 1
+                   THEN json_extract(keep_ai.payload, '$.articleId')
+                 END
+               WHERE keep_ai.type = 'ai_process'
+                 AND keep_ai.status IN ('completed', 'failed')
+                 AND (COALESCE(a.read, 0) = 0 OR COALESCE(a.saved, 0) = 1)
+                 AND a.cleared_at IS NULL
+                 AND (
+                   (
+                     keep_ai.status = 'failed'
                      AND (
-                       a.body_origin IN ('empty', 'summary')
-                       OR (
-                         a.body_origin = 'full'
-                         AND EXISTS (
-                           SELECT 1 FROM feeds f
-                           WHERE f.id = a.feed_id
-                             AND (
-                               TRIM(COALESCE(f.css_selector, '')) != ''
-                               OR TRIM(COALESCE(f.remove_selector, '')) != ''
-                             )
+                       COALESCE(
+                         CASE
+                           WHEN json_valid(keep_ai.payload) = 1
+                           THEN json_extract(keep_ai.payload, '$.aiBackfillRecovery')
+                         END,
+                         0
+                       ) = 1
+                       OR COALESCE(
+                         CASE
+                           WHEN json_valid(keep_ai.result) = 1
+                           THEN json_extract(keep_ai.result, '$.truncation')
+                         END,
+                         0
+                       ) = 1
+                       OR COALESCE(
+                         CASE
+                           WHEN json_valid(keep_ai.result) = 1
+                           THEN json_extract(keep_ai.result, '$.permanentTruncation')
+                         END,
+                         0
+                       ) = 1
+                       OR lower(COALESCE(keep_ai.error_message, '')) LIKE '%truncat%'
+                       OR lower(COALESCE(keep_ai.error_message, '')) LIKE '%output limit%'
+                       OR lower(COALESCE(keep_ai.error_message, '')) LIKE '%token limit%'
+                     )
+                     AND NOT EXISTS (
+                       SELECT 1 FROM jobs newer_ai
+                       WHERE newer_ai.type = 'ai_process'
+                         AND newer_ai.status = 'completed'
+                         AND CASE
+                           WHEN json_valid(newer_ai.payload) = 1
+                           THEN json_extract(newer_ai.payload, '$.articleId')
+                         END = a.id
+                         AND COALESCE(
+                           CASE
+                             WHEN json_valid(newer_ai.result) = 1
+                             THEN json_extract(newer_ai.result, '$.skipped')
+                           END,
+                           0
+                         ) != 1
+                         AND (
+                           COALESCE(newer_ai.completed_at, newer_ai.created_at) >
+                             COALESCE(keep_ai.completed_at, keep_ai.created_at)
+                           OR (
+                             COALESCE(newer_ai.completed_at, newer_ai.created_at) =
+                               COALESCE(keep_ai.completed_at, keep_ai.created_at)
+                             AND newer_ai.rowid > keep_ai.rowid
+                           )
                          )
-                       )
+                     )
+                   )
+                   OR (
+                     NOT EXISTS (
+                       SELECT 1 FROM article_ai_metadata am
+                       WHERE am.article_id = a.id
+                     )
+                     AND (
+                       keep_ai.status = 'failed'
                        OR (
-                         COALESCE(a.body_origin, '') = ''
-                         AND length(strip_html(COALESCE(a.content, ''))) <=
-                             length(strip_html(COALESCE(a.summary, '')))
+                         keep_ai.status = 'completed'
+                         AND COALESCE(
+                           CASE
+                             WHEN json_valid(keep_ai.result) = 1
+                             THEN json_extract(keep_ai.result, '$.skipped')
+                           END,
+                           0
+                         ) != 1
                        )
                      )
-                     AND CASE
-                       WHEN json_valid(keep.payload) = 1
-                       THEN json_extract(keep.payload, '$.articleId')
-                     END = CASE
-                       WHEN json_valid(jobs.payload) = 1
-                       THEN json_extract(jobs.payload, '$.articleId')
-                     END
-                   ORDER BY keep.completed_at DESC, keep.created_at DESC, keep.id DESC
-                   LIMIT 1
-                 ), '')
-                 AND id != COALESCE((
-                   SELECT keep_arch.id
-                   FROM jobs keep_arch
-                   JOIN articles a
-                     ON a.id = CASE
-                       WHEN json_valid(keep_arch.payload) = 1
-                       THEN json_extract(keep_arch.payload, '$.articleId')
-                     END
-                   WHERE keep_arch.type = 'article_crawl'
-                     AND keep_arch.status = 'completed'
-                     AND json_valid(keep_arch.result) = 1
-                     AND json_extract(keep_arch.result, '$.source') = 'archive'
-                     AND CASE
-                       WHEN json_valid(keep_arch.payload) = 1
-                       THEN json_extract(keep_arch.payload, '$.articleId')
-                     END = CASE
-                       WHEN json_valid(jobs.payload) = 1
-                       THEN json_extract(jobs.payload, '$.articleId')
-                     END
-                   ORDER BY keep_arch.completed_at DESC, keep_arch.created_at DESC, keep_arch.id DESC
-                   LIMIT 1
-                 ), '')
-               )
-             )
+                   )
+                 )
+                 AND CASE
+                   WHEN json_valid(keep_ai.payload) = 1
+                   THEN json_extract(keep_ai.payload, '$.articleId')
+                 END = CASE
+                   WHEN json_valid(jobs.payload) = 1
+                   THEN json_extract(jobs.payload, '$.articleId')
+                 END
+               ORDER BY COALESCE(keep_ai.completed_at, keep_ai.created_at) DESC, keep_ai.created_at DESC, keep_ai.rowid DESC
+               LIMIT 1
+             ), '')
+           )
+           OR (
+             type = 'article_crawl'
+             AND id != COALESCE((
+               SELECT keep.id
+               FROM jobs keep
+               JOIN articles a
+                 ON a.id = CASE
+                   WHEN json_valid(keep.payload) = 1
+                   THEN json_extract(keep.payload, '$.articleId')
+                 END
+               WHERE keep.type = 'article_crawl'
+                 AND (
+                   keep.status = 'failed'
+                   OR (
+                     keep.status = 'completed'
+                     AND COALESCE(
+                       CASE
+                         WHEN json_valid(keep.result) = 1
+                         THEN json_extract(keep.result, '$.status')
+                       END,
+                       ''
+                     ) != 'skipped'
+                   )
+                 )
+                 AND (COALESCE(a.read, 0) = 0 OR COALESCE(a.saved, 0) = 1)
+                 AND a.cleared_at IS NULL
+                 AND (
+                   a.body_origin IN ('empty', 'summary')
+                   OR (
+                     a.body_origin = 'crawled'
+                     AND EXISTS (
+                       SELECT 1 FROM feeds f
+                       WHERE f.id = a.feed_id
+                         AND (
+                           COALESCE(f.fetch_full_text, 0) = 1
+                           OR TRIM(COALESCE(f.css_selector, '')) != ''
+                           OR TRIM(COALESCE(f.remove_selector, '')) != ''
+                         )
+                     )
+                   )
+                   OR (
+                     a.body_origin = 'full'
+                     AND EXISTS (
+                       SELECT 1 FROM feeds f
+                       WHERE f.id = a.feed_id
+                         AND (
+                           TRIM(COALESCE(f.css_selector, '')) != ''
+                           OR TRIM(COALESCE(f.remove_selector, '')) != ''
+                         )
+                     )
+                   )
+                   OR (
+                     COALESCE(a.body_origin, '') = ''
+                     AND length(strip_html(COALESCE(a.content, ''))) <=
+                         length(strip_html(COALESCE(a.summary, '')))
+                   )
+                   OR COALESCE(
+                     CASE
+                       WHEN json_valid(keep.result) = 1
+                       THEN json_extract(keep.result, '$.truncation')
+                     END,
+                     0
+                   ) = 1
+                   OR COALESCE(
+                     CASE
+                       WHEN json_valid(keep.result) = 1
+                       THEN json_extract(keep.result, '$.permanentTruncation')
+                     END,
+                     0
+                   ) = 1
+                 )
+                 AND CASE
+                   WHEN json_valid(keep.payload) = 1
+                   THEN json_extract(keep.payload, '$.articleId')
+                 END = CASE
+                   WHEN json_valid(jobs.payload) = 1
+                   THEN json_extract(jobs.payload, '$.articleId')
+                 END
+               ORDER BY COALESCE(keep.completed_at, keep.created_at) DESC, keep.created_at DESC, keep.rowid DESC
+               LIMIT 1
+             ), '')
+             AND id != COALESCE((
+               SELECT keep_arch.id
+               FROM jobs keep_arch
+               JOIN articles a
+                 ON a.id = CASE
+                   WHEN json_valid(keep_arch.payload) = 1
+                   THEN json_extract(keep_arch.payload, '$.articleId')
+                 END
+               WHERE keep_arch.type = 'article_crawl'
+                 AND keep_arch.status = 'completed'
+                 AND json_valid(keep_arch.result) = 1
+                 AND json_extract(keep_arch.result, '$.source') = 'archive'
+                 AND CASE
+                   WHEN json_valid(keep_arch.payload) = 1
+                   THEN json_extract(keep_arch.payload, '$.articleId')
+                 END = CASE
+                   WHEN json_valid(jobs.payload) = 1
+                   THEN json_extract(jobs.payload, '$.articleId')
+                 END
+               ORDER BY keep_arch.completed_at DESC, keep_arch.created_at DESC, keep_arch.id DESC
+               LIMIT 1
+             ), '')
            )
            OR (
              type = 'jev_process'
