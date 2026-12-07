@@ -4,10 +4,22 @@ import { describe, expect, it } from 'vitest';
 
 const REPO_ROOT = path.resolve(import.meta.dirname, '../../..');
 const DOCKERIGNORE_PATH = path.join(REPO_ROOT, '.dockerignore');
+const GITIGNORE_PATH = path.join(REPO_ROOT, '.gitignore');
+const PACKAGE_JSON_PATH = path.join(REPO_ROOT, 'package.json');
+const PACKAGE_LOCK_PATH = path.join(REPO_ROOT, 'package-lock.json');
+const LICENSE_PATH = path.join(REPO_ROOT, 'LICENSE');
 
 type DockerignoreRule = {
   pattern: string;
   inverted: boolean;
+  regex: RegExp;
+};
+
+type GitignoreRule = {
+  pattern: string;
+  inverted: boolean;
+  directoryOnly: boolean;
+  anchored: boolean;
   regex: RegExp;
 };
 
@@ -120,6 +132,84 @@ function isIgnoredByDockerignore(
   }
 
   return ignored;
+}
+
+function parseGitignore(contents: string): GitignoreRule[] {
+  const rules: GitignoreRule[] = [];
+  for (const rawLine of contents.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#')) {
+      continue;
+    }
+
+    const inverted = trimmed.startsWith('!');
+    const withoutBang = (inverted ? trimmed.slice(1) : trimmed)
+      .replaceAll('\\', '/')
+      .trim();
+    const directoryOnly = withoutBang.endsWith('/');
+    const withoutTrailingSlash = withoutBang.replace(/\/+$/, '');
+    const anchored = withoutTrailingSlash.includes('/');
+    const pattern = cleanPosixPattern(withoutTrailingSlash);
+    if (!pattern || pattern === '.') {
+      continue;
+    }
+
+    rules.push({
+      pattern,
+      inverted,
+      directoryOnly,
+      anchored,
+      regex: compileDockerignorePattern(pattern),
+    });
+  }
+  return rules;
+}
+
+function matchesGitignoreTarget(
+  rules: GitignoreRule[],
+  relPath: string,
+  basename: string,
+  isDirectory: boolean,
+): boolean {
+  let ignored = false;
+  for (const rule of rules) {
+    if (rule.directoryOnly && !isDirectory) {
+      continue;
+    }
+    if (rule.inverted && !ignored) {
+      continue;
+    }
+    if (!rule.inverted && ignored) {
+      continue;
+    }
+    const target = rule.anchored ? relPath : basename;
+    if (rule.regex.test(target)) {
+      ignored = !rule.inverted;
+    }
+  }
+  return ignored;
+}
+
+function isIgnoredByGitignore(
+  rules: GitignoreRule[],
+  candidatePath: string,
+): boolean {
+  const cleaned = cleanPosixPattern(candidatePath);
+  const segments = cleaned.split('/').filter(Boolean);
+  if (segments.length === 0) {
+    return false;
+  }
+
+  for (let i = 1; i < segments.length; i += 1) {
+    const dirPath = segments.slice(0, i).join('/');
+    const dirName = segments[i - 1];
+    if (matchesGitignoreTarget(rules, dirPath, dirName, true)) {
+      return true;
+    }
+  }
+
+  const fileName = segments[segments.length - 1];
+  return matchesGitignoreTarget(rules, cleaned, fileName, false);
 }
 
 function listFilesRecursively(dirPath: string, baseDir = REPO_ROOT): string[] {
@@ -308,6 +398,67 @@ describe('.dockerignore build context exclusions', () => {
       expect(isIgnoredByDockerignore(rules, runtimeFile), runtimeFile).toBe(
         false,
       );
+    }
+  });
+});
+
+describe('package manifests and .gitignore secret exclusions', () => {
+  const gitignoreContents = readFileSync(GITIGNORE_PATH, 'utf8');
+  const gitignoreRules = parseGitignore(gitignoreContents);
+
+  it('locks package.json to private and records MIT licensing across manifests and LICENSE', () => {
+    const packageJson = JSON.parse(
+      readFileSync(PACKAGE_JSON_PATH, 'utf8'),
+    ) as Record<string, unknown>;
+    const packageLock = JSON.parse(readFileSync(PACKAGE_LOCK_PATH, 'utf8')) as {
+      packages?: Record<string, Record<string, unknown>>;
+    };
+    const licenseText = readFileSync(LICENSE_PATH, 'utf8');
+
+    expect(packageJson.private).toBe(true);
+    expect(packageJson.license).toBe('MIT');
+    expect(packageLock.packages?.['']?.license).toBe('MIT');
+    expect(licenseText).toContain('MIT License');
+  });
+
+  it('ignores root and reddit-proxy .dev.vars* and .env* secrets while keeping .env.example and wrangler.toml tracked', () => {
+    for (const secretPath of [
+      '.env',
+      '.env.local',
+      '.env.development',
+      '.env.production',
+      '.env.production.local',
+      'nested/.env',
+      'nested/.env.local',
+      'reddit-proxy/.env',
+      'reddit-proxy/.env.local',
+      '.dev.vars',
+      '.dev.vars.local',
+      '.dev.vars.production',
+      'reddit-proxy/.dev.vars',
+      'reddit-proxy/.dev.vars.local',
+      'reddit-proxy/.dev.vars.production',
+    ]) {
+      expect(isIgnoredByGitignore(gitignoreRules, secretPath), secretPath).toBe(
+        true,
+      );
+    }
+
+    for (const trackedPath of [
+      '.env.example',
+      'reddit-proxy/wrangler.toml',
+      'reddit-proxy/index.js',
+      'package.json',
+      'package-lock.json',
+      'LICENSE',
+    ]) {
+      expect(existsSync(path.join(REPO_ROOT, trackedPath)), trackedPath).toBe(
+        true,
+      );
+      expect(
+        isIgnoredByGitignore(gitignoreRules, trackedPath),
+        trackedPath,
+      ).toBe(false);
     }
   });
 });

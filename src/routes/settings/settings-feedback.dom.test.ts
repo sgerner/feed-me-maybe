@@ -12,7 +12,9 @@ type EnhanceCallbackResult = (args: {
   update: (opts?: { reset?: boolean }) => Promise<void>;
 }) => Promise<void>;
 
-type EnhanceSubmitFn = () => EnhanceCallbackResult;
+type EnhanceSubmitFn = (input?: {
+  formData: FormData;
+}) => EnhanceCallbackResult;
 
 const formEnhancers = vi.hoisted(() => new Map<string, EnhanceSubmitFn>());
 
@@ -177,7 +179,9 @@ describe('Settings inline feedback, memory archive controls, and status retry in
     const articleEnhancer = formEnhancers.get('?/updateArticleSettings');
     expect(articleEnhancer).toBeDefined();
 
-    const finishArticleSubmit = articleEnhancer!();
+    const finishArticleSubmit = articleEnhancer!({
+      formData: new FormData(),
+    });
     flushSync();
     expect(readingSubmit?.disabled).toBe(true);
     expect(readingSubmit?.getAttribute('aria-busy')).toBe('true');

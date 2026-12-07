@@ -132,10 +132,13 @@ export function recordAppError(input: {
   }
 }
 
+const SCORE_HISTORY_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+
 /** Trim operational history without touching reader history or active ranking tombstones. */
 export function pruneOperationalHistory(now: number): void {
   const db = getDb();
   const cutoff = now - 30 * 24 * 60 * 60 * 1000;
+  const scoreHistoryCutoff = now - SCORE_HISTORY_RETENTION_MS;
   db.transaction(() => {
     db.prepare('DELETE FROM app_error_logs WHERE created_at < ?').run(cutoff);
     db.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(now);
@@ -270,6 +273,9 @@ export function pruneOperationalHistory(now: number): void {
        END
        WHERE COALESCE(body_origin, '') NOT IN ('empty', 'summary', 'full', 'crawled')`,
     ).run();
+    db.prepare('DELETE FROM article_score_history WHERE created_at < ?').run(
+      scoreHistoryCutoff,
+    );
     db.prepare(
       `DELETE FROM jobs
        WHERE status IN ('completed', 'failed')
@@ -280,44 +286,71 @@ export function pruneOperationalHistory(now: number): void {
              type = 'article_crawl'
              AND (
                status != 'completed'
-               OR id != COALESCE((
-                 SELECT keep.id
-                 FROM jobs keep
-                 JOIN articles a
-                   ON a.id = CASE
-                     WHEN json_valid(keep.payload) = 1
-                     THEN json_extract(keep.payload, '$.articleId')
-                   END
-                 WHERE keep.type = 'article_crawl'
-                   AND keep.status = 'completed'
-                   AND COALESCE(a.read, 0) = 0
-                   AND a.cleared_at IS NULL
-                   AND (
-                     a.body_origin IN ('empty', 'summary')
-                     OR (
-                       a.body_origin = 'full'
-                       AND EXISTS (
-                         SELECT 1 FROM feeds f
-                         WHERE f.id = a.feed_id
-                           AND TRIM(COALESCE(f.css_selector, '')) != ''
+               OR (
+                 id != COALESCE((
+                   SELECT keep.id
+                   FROM jobs keep
+                   JOIN articles a
+                     ON a.id = CASE
+                       WHEN json_valid(keep.payload) = 1
+                       THEN json_extract(keep.payload, '$.articleId')
+                     END
+                   WHERE keep.type = 'article_crawl'
+                     AND keep.status = 'completed'
+                     AND COALESCE(a.read, 0) = 0
+                     AND a.cleared_at IS NULL
+                     AND (
+                       a.body_origin IN ('empty', 'summary')
+                       OR (
+                         a.body_origin = 'full'
+                         AND EXISTS (
+                           SELECT 1 FROM feeds f
+                           WHERE f.id = a.feed_id
+                             AND (
+                               TRIM(COALESCE(f.css_selector, '')) != ''
+                               OR TRIM(COALESCE(f.remove_selector, '')) != ''
+                             )
+                         )
+                       )
+                       OR (
+                         COALESCE(a.body_origin, '') = ''
+                         AND length(strip_html(COALESCE(a.content, ''))) <=
+                             length(strip_html(COALESCE(a.summary, '')))
                        )
                      )
-                     OR (
-                       COALESCE(a.body_origin, '') = ''
-                       AND length(strip_html(COALESCE(a.content, ''))) <=
-                           length(strip_html(COALESCE(a.summary, '')))
-                     )
-                   )
-                   AND CASE
-                     WHEN json_valid(keep.payload) = 1
-                     THEN json_extract(keep.payload, '$.articleId')
-                   END = CASE
-                     WHEN json_valid(jobs.payload) = 1
-                     THEN json_extract(jobs.payload, '$.articleId')
-                   END
-                 ORDER BY keep.completed_at DESC, keep.created_at DESC, keep.id DESC
-                 LIMIT 1
-               ), '')
+                     AND CASE
+                       WHEN json_valid(keep.payload) = 1
+                       THEN json_extract(keep.payload, '$.articleId')
+                     END = CASE
+                       WHEN json_valid(jobs.payload) = 1
+                       THEN json_extract(jobs.payload, '$.articleId')
+                     END
+                   ORDER BY keep.completed_at DESC, keep.created_at DESC, keep.id DESC
+                   LIMIT 1
+                 ), '')
+                 AND id != COALESCE((
+                   SELECT keep_arch.id
+                   FROM jobs keep_arch
+                   JOIN articles a
+                     ON a.id = CASE
+                       WHEN json_valid(keep_arch.payload) = 1
+                       THEN json_extract(keep_arch.payload, '$.articleId')
+                     END
+                   WHERE keep_arch.type = 'article_crawl'
+                     AND keep_arch.status = 'completed'
+                     AND json_valid(keep_arch.result) = 1
+                     AND json_extract(keep_arch.result, '$.source') = 'archive'
+                     AND CASE
+                       WHEN json_valid(keep_arch.payload) = 1
+                       THEN json_extract(keep_arch.payload, '$.articleId')
+                     END = CASE
+                       WHEN json_valid(jobs.payload) = 1
+                       THEN json_extract(jobs.payload, '$.articleId')
+                     END
+                   ORDER BY keep_arch.completed_at DESC, keep_arch.created_at DESC, keep_arch.id DESC
+                   LIMIT 1
+                 ), '')
+               )
              )
            )
            OR (

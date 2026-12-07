@@ -170,6 +170,71 @@ describe('article-card-ui utilities', () => {
 
       action.destroy();
     });
+
+    it('closes detached and BODY-orphaned menus while preserving an actively focused menu when preserveFocusedMenu is set', () => {
+      const { document } = parseHTML(`<!doctype html><html><body>
+        <details id="orphaned-menu" data-article-overflow open>
+          <summary id="orphaned-summary">Orphaned more</summary>
+          <div role="group">
+            <button id="orphaned-share" type="button">Share</button>
+          </div>
+        </details>
+        <details id="focused-menu" data-article-overflow open>
+          <summary id="focused-summary">Focused more</summary>
+          <div role="group">
+            <button id="focused-share" type="button">Share</button>
+          </div>
+        </details>
+      </body></html>`);
+
+      const orphanedMenu = document.getElementById(
+        'orphaned-menu',
+      ) as HTMLDetailsElement;
+      const focusedMenu = document.getElementById(
+        'focused-menu',
+      ) as HTMLDetailsElement;
+      const focusedShare = document.getElementById(
+        'focused-share',
+      ) as HTMLElement;
+      const detachedSummaryFocus = vi.fn();
+      const detachedMenu: OverflowMenuElementLike = {
+        open: true,
+        isConnected: false,
+        removeAttribute: vi.fn(),
+        querySelector: () => ({
+          isConnected: false,
+          focus: detachedSummaryFocus,
+        }),
+      };
+
+      const closedWhileFocused = closeOpenOverflowMenus(
+        {
+          activeElement: focusedShare,
+          querySelectorAll: () => [
+            orphanedMenu as unknown as OverflowMenuElementLike,
+            focusedMenu as unknown as OverflowMenuElementLike,
+            detachedMenu,
+          ],
+        },
+        {
+          preserveFocusedMenu: true,
+        },
+      );
+
+      expect(closedWhileFocused).toBe(2);
+      expect(isDisclosureOpen(orphanedMenu)).toBe(false);
+      expect(detachedMenu.open).toBe(false);
+      expect(detachedSummaryFocus).not.toHaveBeenCalled();
+      expect(isDisclosureOpen(focusedMenu)).toBe(true);
+
+      // If focus drops to BODY, preserveFocusedMenu closes the remaining orphaned menu too
+      const closedAfterBodyDrop = closeOpenOverflowMenus(document, {
+        activeElement: document.body,
+        preserveFocusedMenu: true,
+      });
+      expect(closedAfterBodyDrop).toBe(1);
+      expect(isDisclosureOpen(focusedMenu)).toBe(false);
+    });
   });
 
   describe('canSwipeCardLeft and clampCardSwipeOffset', () => {

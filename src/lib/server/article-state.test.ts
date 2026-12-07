@@ -4284,7 +4284,7 @@ describe('article state foundation', () => {
         SELECT MAX(
           MAX(
             COALESCE(saved_at, 0),
-            CASE WHEN saved = 1 THEN COALESCE(updated_at, created_at, fetched_at, 0) ELSE 0 END,
+            CASE WHEN saved = 1 THEN COALESCE(saved_at, created_at, fetched_at, 0) ELSE 0 END,
             COALESCE(rejected_at, 0),
             CASE WHEN cleared_at IS NULL THEN COALESCE(read_at, 0) ELSE 0 END
           )
@@ -4377,7 +4377,7 @@ describe('article state foundation', () => {
     expect(getServerStateWatermark()).toBe(t0 + 1_000);
     expect(getServerStateWatermark()).toBe(readLegacyWatermark());
 
-    // 4. saved = 1 with updated_at > saved_at uses updated_at
+    // 4. saved = 1 with updated_at > saved_at ignores updated_at
     insertArt.run(
       'wm-saved-updated',
       'feed-state',
@@ -4397,7 +4397,7 @@ describe('article state foundation', () => {
       t0,
       t0 + 2_500,
     );
-    expect(getServerStateWatermark()).toBe(t0 + 2_500);
+    expect(getServerStateWatermark()).toBe(t0 + 1_500);
     expect(getServerStateWatermark()).toBe(readLegacyWatermark());
 
     // 5. rejected_at advances watermark even if saved = 0
@@ -4689,7 +4689,7 @@ describe('article state foundation', () => {
         locals: { sessionId: 'sess' },
       } as never);
       expect(notFoundStateRes.status).toBe(404);
-      expect(await notFoundStateRes.json()).toEqual({
+      expect(await notFoundStateRes.json()).toMatchObject({
         error: 'Article not found',
         serverStateAt: openBody.serverStateAt,
       });
@@ -4709,7 +4709,7 @@ describe('article state foundation', () => {
         locals: { sessionId: 'sess' },
       } as never);
       expect(conflictStateRes.status).toBe(409);
-      expect(await conflictStateRes.json()).toEqual({
+      expect(await conflictStateRes.json()).toMatchObject({
         error: 'Idempotency key was already used for a different state action',
         serverStateAt: openBody.serverStateAt,
       });
@@ -4750,13 +4750,300 @@ describe('article state foundation', () => {
         locals: { sessionId: 'sess' },
       } as never);
       expect(offlineNotFoundRes.status).toBe(404);
-      expect(await offlineNotFoundRes.json()).toEqual({
+      expect(await offlineNotFoundRes.json()).toMatchObject({
         error: 'Article not found',
         serverStateAt: openBody.serverStateAt,
       });
       expect(watermarkExecutions).toBe(1);
     } finally {
       prepareSpy.mockRestore();
+      nowSpy.mockRestore();
+    }
+  });
+
+  it('queries at most the mutated article snapshot row during single-article applyArticleState save and undoArticleState', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const { normalizeArticlePromptInput, normalizeArticleRankingInput } =
+      await import('#lib/server/ai/prompts.ts');
+    const { readPersistedPromptSnapshotForRow, recordPromptSnapshot } =
+      await import('#lib/server/ai/prompt-snapshots.ts');
+    const { applyArticleState, undoArticleState } =
+      await import('./article-state');
+
+    const db = getDb();
+    const now = Date.now();
+    const creds = encrypt(JSON.stringify({ apiKey: 'sk-triage-scope' }));
+    db.prepare(
+      `INSERT OR REPLACE INTO provider_configs
+       (id, provider_id, model_id, api_key_encrypted, api_key_nonce, custom_base_url, enabled, created_at, updated_at)
+       VALUES ('cfg-triage-scope', 'openai', 'gpt-4o-mini', ?, ?, NULL, 1, ?, ?)`,
+    ).run(creds.encrypted, creds.nonce, now, now);
+    db.prepare(
+      `INSERT OR REPLACE INTO app_settings (key, value, updated_at)
+       VALUES ('ai_enabled', 'true', ?), ('ai_config_revision', '1', ?)`,
+    ).run(now, now);
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-triage-scope',
+      'https://triage-scope.example/rss.xml',
+      'Triage Scope Feed',
+      now,
+      now,
+    );
+
+    for (let i = 0; i < 40; i += 1) {
+      const artId = `triage-scope-art-${i}`;
+      const body = `<p>Tracked ready story body ${i} for single-article triage scope test.</p>`;
+      db.prepare(
+        `INSERT OR REPLACE INTO articles
+         (id, feed_id, guid, url, title, summary, content, body_origin, read, saved, hidden, fetched_at, created_at, updated_at)
+         VALUES (?, 'feed-triage-scope', ?, ?, ?, 'Summary', ?, 'full', 0, 0, 0, ?, ?, ?)`,
+      ).run(
+        artId,
+        `triage-guid-${i}`,
+        `https://triage-scope.example/posts/${i}`,
+        `Triage Story ${i}`,
+        body,
+        now - 1_000,
+        now - 1_000,
+        now - 1_000,
+      );
+      db.prepare(
+        `INSERT OR REPLACE INTO article_ai_metadata
+         (id, article_id, summary, analysis_status, processed_at, created_at)
+         VALUES (?, ?, 'Ready AI summary', 'ready', ?, ?)`,
+      ).run(`triage-meta-${i}`, artId, now - 500, now - 1_000);
+      recordPromptSnapshot(
+        db,
+        artId,
+        {
+          metadataId: `triage-meta-${i}`,
+          createdAt: now - 1_000,
+          revision: 1,
+          promptInput: normalizeArticlePromptInput({
+            title: `Triage Story ${i}`,
+            author: '',
+            categories: '[]',
+            summary: 'Summary',
+            content: body,
+          }),
+          rankingInput: normalizeArticleRankingInput({
+            title: `Triage Story ${i}`,
+            author: '',
+            categories: '[]',
+            summary: 'Summary',
+            aiSummary: 'Ready AI summary',
+            content: body,
+          }),
+          verifiedArticleUpdatedAt: now - 1_000,
+        },
+        now - 500,
+      );
+    }
+
+    db.prepare(
+      `INSERT OR REPLACE INTO articles
+       (id, feed_id, guid, url, title, summary, content, body_origin, read, saved, hidden, fetched_at, created_at, updated_at)
+       VALUES ('triage-untracked-art', 'feed-triage-scope', 'untracked-guid', 'https://triage-scope.example/untracked', 'Untracked Story', 'Summary', '<p>Untracked body</p>', 'full', 0, 0, 0, ?, ?, ?)`,
+    ).run(now - 1_000, now - 1_000, now - 1_000);
+
+    let snapshotRowsQueried = 0;
+    const origPrepare = db.prepare.bind(db);
+    const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      const stmt = origPrepare(sql);
+      const isSnapshotScan =
+        sql.includes('JOIN article_ai_metadata am ON am.article_id = a.id') &&
+        !sql.includes('LEFT JOIN article_ai_metadata') &&
+        sql.includes('json_each');
+      if (!isSnapshotScan) return stmt;
+      return new Proxy(stmt, {
+        get(target, prop, receiver) {
+          const orig = Reflect.get(target, prop, receiver);
+          if (prop === 'all' && typeof orig === 'function') {
+            return (...args: unknown[]) => {
+              const rows = orig.apply(target, args) as unknown[];
+              snapshotRowsQueried += rows.length;
+              return rows;
+            };
+          }
+          return typeof orig === 'function' ? orig.bind(target) : orig;
+        },
+      });
+    }) as typeof db.prepare);
+
+    try {
+      // 1. Saving a single tracked article queries at most that 1 article's snapshot row (not all 40)
+      snapshotRowsQueried = 0;
+      applyArticleState({
+        articleIds: ['triage-scope-art-0'],
+        action: 'save',
+      });
+      expect(snapshotRowsQueried).toBeLessThanOrEqual(1);
+
+      // 2. Undoing a single-article hide queries at most that 1 article's snapshot row
+      const hideOp = applyArticleState({
+        articleIds: ['triage-scope-art-1'],
+        action: 'hide',
+      });
+      snapshotRowsQueried = 0;
+      undoArticleState({ operationId: hideOp.operationId });
+      expect(snapshotRowsQueried).toBeLessThanOrEqual(1);
+
+      // 3. Saving an untracked article queries 0 snapshot rows
+      snapshotRowsQueried = 0;
+      applyArticleState({
+        articleIds: ['triage-untracked-art'],
+        action: 'save',
+      });
+      expect(snapshotRowsQueried).toBe(0);
+    } finally {
+      prepareSpy.mockRestore();
+    }
+
+    // Sibling tracked snapshots remain intact (not pruned as missing from the scoped query)
+    expect(
+      readPersistedPromptSnapshotForRow(db, 'triage-scope-art-39', {
+        metadataId: 'triage-meta-39',
+        createdAt: now - 1_000,
+      }),
+    ).not.toBeNull();
+  });
+
+  it('keeps getServerStateWatermark() unchanged when feed polling or full-text crawling updates saved = 1 rows, persists state_lineage_id, and returns pre/post anchors on undo', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const {
+      applyArticleState,
+      captureStateSnapshot,
+      getServerStateWatermark,
+      undoArticleState,
+      verifyClientStateAnchor,
+    } = await import('./article-state');
+    const { commitFetchedFeedResult } = await import('./feed/ingester');
+    const { updateArticleExtractedContent } =
+      await import('./feed/article-crawl');
+
+    const db = getDb();
+    const t0 = 1_710_000_000_000;
+    let currentClock = t0;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => currentClock);
+
+    try {
+      const lineageRow = db
+        .prepare(
+          "SELECT value FROM app_settings WHERE key = 'state_lineage_id'",
+        )
+        .get() as { value: string } | undefined;
+      expect(typeof lineageRow?.value).toBe('string');
+      expect(lineageRow!.value.length).toBeGreaterThan(0);
+
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, enabled, open_mode, created_at, updated_at)
+         VALUES ('feed-wm', 'https://feeds.invalid/wm.xml', 'Watermark Feed', 1, 'app', ?, ?)`,
+      ).run(t0, t0);
+
+      db.prepare(
+        `INSERT INTO articles (
+           id, feed_id, guid, url, title, summary, content, saved, saved_at,
+           published_at, fetched_at, created_at, updated_at
+         ) VALUES (?, 'feed-wm', 'guid-saved-wm', 'https://example.com/saved-wm', 'Saved Story', 'Short summary', '<p>Initial feed body</p>', 0, NULL, ?, ?, ?, ?)`,
+      ).run('art-saved-wm', t0, t0, t0, t0);
+
+      currentClock = t0 + 1_000;
+      const saveRes = applyArticleState({
+        articleIds: ['art-saved-wm'],
+        action: 'save',
+      });
+      const postSaveSnap = captureStateSnapshot(db, t0 + 1_000);
+      expect(postSaveSnap.stateLineageId).toBe(lineageRow!.value);
+      expect(postSaveSnap.historyAnchor).toBe(saveRes.operationId);
+      expect(verifyClientStateAnchor(saveRes.operationId, db)).toBe(true);
+      expect(verifyClientStateAnchor('missing-post-backup-op', db)).toBe(false);
+      expect(verifyClientStateAnchor(undefined, db)).toBeUndefined();
+
+      const baselineWatermark = getServerStateWatermark();
+      expect(baselineWatermark).toBe(t0 + 1_000);
+
+      // Simulate a background startup feed poll updating categories/author/comments_url and bumping updated_at on saved = 1 row
+      commitFetchedFeedResult({
+        feedId: 'feed-wm',
+        now: t0 + 50_000,
+        fetchResult: {
+          success: true,
+          title: 'Watermark Feed',
+          description: '',
+          items: [
+            {
+              guid: 'guid-saved-wm',
+              url: 'https://example.com/saved-wm',
+              title: 'Saved Story',
+              author: 'Updated Author',
+              summary: 'Short summary',
+              content: '<p>Initial feed body</p>',
+              categories: ['Systems', 'SQLite'],
+              commentsUrl: 'https://example.com/saved-wm#comments',
+              publishedAt: new Date(t0),
+            },
+          ],
+        },
+      });
+
+      const afterPollRow = db
+        .prepare(
+          'SELECT saved, saved_at, updated_at FROM articles WHERE id = ?',
+        )
+        .get('art-saved-wm') as {
+        saved: number;
+        saved_at: number;
+        updated_at: number;
+      };
+      expect(afterPollRow.saved).toBe(1);
+      expect(afterPollRow.saved_at).toBe(t0 + 1_000);
+      expect(afterPollRow.updated_at).toBe(t0 + 50_000);
+      expect(getServerStateWatermark()).toBe(baselineWatermark);
+
+      // Simulate full-text extraction upgrading content and bumping updated_at on saved = 1 row
+      const upgraded = updateArticleExtractedContent(
+        'art-saved-wm',
+        {
+          content:
+            '<article><p>Extracted full-text body from publisher page.</p></article>',
+          now: t0 + 90_000,
+        },
+        db,
+      );
+      expect(upgraded).toBe(true);
+
+      const afterCrawlRow = db
+        .prepare('SELECT updated_at, body_origin FROM articles WHERE id = ?')
+        .get('art-saved-wm') as { updated_at: number; body_origin: string };
+      expect(afterCrawlRow.updated_at).toBe(t0 + 90_000);
+      expect(afterCrawlRow.body_origin).toBe('crawled');
+      expect(getServerStateWatermark()).toBe(baselineWatermark);
+
+      // Undo returns pre-write and post-write watermarks, revisions, lineage, and anchors
+      currentClock = t0 + 120_000;
+      const undone = undoArticleState({
+        operationId: saveRes.operationId,
+        stateHistoryAnchor: saveRes.operationId,
+      });
+      expect(undone).toMatchObject({
+        restoredArticleIds: ['art-saved-wm'],
+        conflicts: [],
+        previousServerStateAt: baselineWatermark,
+        serverStateAt: t0 + 120_000,
+        previousServerRevision: saveRes.serverRevision,
+        stateLineageId: lineageRow!.value,
+        previousStateHistoryAnchor: saveRes.operationId,
+        stateAnchorPresent: true,
+      });
+      expect(undone.serverRevision).toBeGreaterThan(saveRes.serverRevision);
+      expect(undone.stateHistoryAnchor).toBeTruthy();
+      expect(undone.stateHistoryAnchor).not.toBe(saveRes.operationId);
+    } finally {
       nowSpy.mockRestore();
     }
   });

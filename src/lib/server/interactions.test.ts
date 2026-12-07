@@ -925,7 +925,7 @@ describe('interaction side effects', () => {
       hide_reason: 'hide_on_open',
     });
 
-    // Saved open keeps hidden = 0 and hide_reason = null
+    // Saved open keeps read = 0, hidden = 0, and hide_reason = null until 95% scroll or manual mark-as-read
     const savedLoaded = (await load({
       params: { id: 'prov-saved' },
       locals: { sessionId: 'sess' },
@@ -934,7 +934,7 @@ describe('interaction side effects', () => {
       article: { read: number; hidden: number; hide_reason: string | null };
     };
     expect(savedLoaded.article).toMatchObject({
-      read: 1,
+      read: 0,
       hidden: 0,
       hide_reason: null,
     });
@@ -2022,5 +2022,142 @@ describe('interaction side effects', () => {
     } finally {
       spy.mockRestore();
     }
+  });
+
+  it('persists a single latest reading_checkpoint record per saved article without mutating scores and cleans up on unsave', async () => {
+    const { applyArticleState } = await import('#lib/server/article-state.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { getReadingCheckpoint, saveReadingCheckpoint } =
+      await import('#lib/server/interactions.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT OR REPLACE INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'feed-checkpoint',
+      'https://checkpoint.example/rss',
+      'Checkpoint Feed',
+      now,
+      now,
+    );
+    db.prepare(
+      `INSERT OR REPLACE INTO articles (
+         id, feed_id, url, title, summary, content, saved, saved_at, read,
+         heuristic_score, combined_score, state_version, fetched_at, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, 0, 50, 50, 1, ?, ?, ?)`,
+    ).run(
+      'art-checkpoint-1',
+      'feed-checkpoint',
+      'https://checkpoint.example/post-1',
+      'Saved Essay',
+      'Summary',
+      '<h2 id="sec-1">Section 1</h2><p>Essay body</p>',
+      now,
+      now,
+      now,
+      now,
+    );
+
+    const beforePrefs = db
+      .prepare('SELECT COUNT(*) FROM user_preference_memory')
+      .pluck()
+      .get() as number;
+    const beforeHistory = db
+      .prepare(
+        'SELECT COUNT(*) FROM article_state_history WHERE article_id = ?',
+      )
+      .pluck()
+      .get('art-checkpoint-1') as number;
+
+    const first = saveReadingCheckpoint(
+      'art-checkpoint-1',
+      {
+        ratio: 0.28,
+        headingId: 'sec-1',
+        headingText: 'Section 1',
+        updatedAt: now + 1_000,
+      },
+      db,
+    );
+    expect(first).toEqual({
+      status: 'saved',
+      checkpoint: {
+        ratio: 0.28,
+        headingId: 'sec-1',
+        headingText: 'Section 1',
+        updatedAt: now + 1_000,
+      },
+    });
+
+    const second = saveReadingCheckpoint(
+      'art-checkpoint-1',
+      {
+        ratio: 0.64,
+        headingId: 'sec-2',
+        headingText: 'Section 2',
+        updatedAt: now + 2_000,
+      },
+      db,
+    );
+    expect(second).toEqual({
+      status: 'saved',
+      checkpoint: {
+        ratio: 0.64,
+        headingId: 'sec-2',
+        headingText: 'Section 2',
+        updatedAt: now + 2_000,
+      },
+    });
+    expect(getReadingCheckpoint('art-checkpoint-1', db)).toEqual(
+      second.status === 'saved' ? second.checkpoint : null,
+    );
+
+    const checkpointRowCount = db
+      .prepare(
+        "SELECT COUNT(*) FROM user_interactions WHERE article_id = ? AND interaction_type = 'reading_checkpoint'",
+      )
+      .pluck()
+      .get('art-checkpoint-1') as number;
+    expect(checkpointRowCount).toBe(1);
+
+    const articleAfter = db
+      .prepare(
+        'SELECT read, saved, heuristic_score, combined_score, state_version FROM articles WHERE id = ?',
+      )
+      .get('art-checkpoint-1');
+    expect(articleAfter).toEqual({
+      read: 0,
+      saved: 1,
+      heuristic_score: 50,
+      combined_score: 50,
+      state_version: 1,
+    });
+    expect(
+      db.prepare('SELECT COUNT(*) FROM user_preference_memory').pluck().get(),
+    ).toBe(beforePrefs);
+    expect(
+      db
+        .prepare(
+          'SELECT COUNT(*) FROM article_state_history WHERE article_id = ?',
+        )
+        .pluck()
+        .get('art-checkpoint-1'),
+    ).toBe(beforeHistory);
+
+    // Unsaving removes the checkpoint and prevents new checkpoints while unsaved
+    applyArticleState({ articleIds: ['art-checkpoint-1'], action: 'unsave' });
+    expect(getReadingCheckpoint('art-checkpoint-1', db)).toBeNull();
+    expect(
+      saveReadingCheckpoint(
+        'art-checkpoint-1',
+        {
+          ratio: 0.8,
+          headingId: null,
+          headingText: null,
+        },
+        db,
+      ),
+    ).toEqual({ status: 'unsaved', checkpoint: null });
   });
 });

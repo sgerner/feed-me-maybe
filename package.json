@@ -1,7 +1,8 @@
 {
   "name": "feed-me-maybe",
   "version": "0.1.0",
-  "private": false,
+  "private": true,
+  "license": "MIT",
   "type": "module",
   "engines": {
     "node": ">=22.19.0"
@@ -12,7 +13,7 @@
     "audit:prod": "node scripts/audit-prod.ts",
     "build:worker": "wrangler deploy --config reddit-proxy/wrangler.toml --dry-run --outdir dist/reddit-proxy",
     "preview": "vite preview",
-    "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --fail-on-warnings && tsc -p tsconfig.sw.json --noEmit && tsc -p tsconfig.scripts.json --noEmit && tsc -p tsconfig.worker.json --noEmit",
+    "check": "svelte-kit sync && node scripts/check-declarations.ts && svelte-check --tsconfig ./tsconfig.json --fail-on-warnings && tsc -p tsconfig.sw.json --noEmit && tsc -p tsconfig.scripts.json --noEmit && tsc -p tsconfig.worker.json --noEmit",
     "check:watch": "node scripts/check-watch.ts",
     "check:python": "mypy",
     "lint": "prettier --check . && eslint --max-warnings=0 .",

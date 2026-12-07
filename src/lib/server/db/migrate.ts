@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { getDb, registerDbFunctions } from './index';
 import { refreshTrackedPromptSnapshotForEquivalentChurn } from '#lib/server/ai/prompt-snapshots.ts';
 import {
@@ -1980,6 +1981,33 @@ const migrations: Migration[] = [
     },
   },
   {
+    version: 224,
+    name: 'article_score_history',
+    apply: (db) => {
+      db.prepare(
+        `CREATE TABLE IF NOT EXISTS article_score_history (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          article_id TEXT NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
+          before_score REAL NOT NULL,
+          after_score REAL NOT NULL,
+          base_watermark INTEGER NOT NULL DEFAULT 0,
+          reason TEXT NOT NULL DEFAULT '',
+          trigger_article_id TEXT,
+          created_at INTEGER NOT NULL
+        )`,
+      ).run();
+      db.prepare(
+        'CREATE INDEX IF NOT EXISTS idx_article_score_history_lookup ON article_score_history(article_id, id, before_score)',
+      ).run();
+      db.prepare(
+        'CREATE INDEX IF NOT EXISTS idx_article_score_history_trigger_open ON article_score_history(trigger_article_id, id) WHERE trigger_article_id IS NOT NULL',
+      ).run();
+      db.prepare(
+        'CREATE INDEX IF NOT EXISTS idx_article_score_history_created_at ON article_score_history(created_at)',
+      ).run();
+    },
+  },
+  {
     version: 156,
     name: 'webhooks_presets_and_durable_deliveries',
     apply: (db) => {
@@ -2040,6 +2068,85 @@ const migrations: Migration[] = [
       ensureColumn(db, 'feeds', 'redirected_from_url', 'TEXT');
     },
   },
+  {
+    version: 223,
+    name: 'webhook_delivery_and_job_covering_indexes',
+    apply: (db) => {
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_webhook_activity
+          ON webhook_deliveries (webhook_id, updated_at DESC, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_webhook_status_updated
+          ON webhook_deliveries (webhook_id, status, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_jobs_active_delivery_lookup
+          ON jobs (
+            type,
+            CASE WHEN json_valid(payload) = 1
+                 THEN json_extract(payload, '$.deliveryId') END,
+            status,
+            created_at
+          )
+          WHERE status IN ('queued', 'processing');
+        CREATE INDEX IF NOT EXISTS idx_jobs_active_webhook_lookup
+          ON jobs (
+            type,
+            CASE WHEN json_valid(payload) = 1
+                 THEN json_extract(payload, '$.webhookId') END,
+            status,
+            created_at
+          )
+          WHERE status IN ('queued', 'processing');
+        CREATE INDEX IF NOT EXISTS idx_app_error_logs_source_created
+          ON app_error_logs (source, created_at DESC);
+      `);
+    },
+  },
+  {
+    version: 225,
+    name: 'read_tokens_and_outbound_syndication',
+    apply: (db) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS read_tokens (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL DEFAULT 'admin',
+          name TEXT NOT NULL,
+          token_prefix TEXT NOT NULL,
+          token_hash TEXT NOT NULL,
+          scope TEXT NOT NULL DEFAULT 'feeds',
+          last_used_at INTEGER,
+          created_at INTEGER NOT NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_read_tokens_hash
+          ON read_tokens (token_hash);
+        CREATE INDEX IF NOT EXISTS idx_read_tokens_created
+          ON read_tokens (created_at DESC);
+      `);
+    },
+  },
+  {
+    version: 226,
+    name: 'state_watermark_saved_fallback_without_updated_at',
+    apply: (db) => {
+      // Saved rows must not advance the state watermark when feed polling or
+      // full-text crawling touches updated_at, so the expression index changes.
+      const savedTs =
+        '(CASE WHEN saved_at IS NOT NULL THEN saved_at ELSE 0 END)';
+      const savedFallbackTs =
+        '(CASE WHEN saved = 1 THEN CASE WHEN saved_at IS NOT NULL THEN saved_at WHEN created_at IS NOT NULL THEN created_at WHEN fetched_at IS NOT NULL THEN fetched_at ELSE 0 END ELSE 0 END)';
+      const rejectedTs =
+        '(CASE WHEN rejected_at IS NOT NULL THEN rejected_at ELSE 0 END)';
+      const unclearedReadTs =
+        '(CASE WHEN cleared_at IS NULL AND read_at IS NOT NULL THEN read_at ELSE 0 END)';
+      const maxSavedPair = `(CASE WHEN ${savedTs} >= ${savedFallbackTs} THEN ${savedTs} ELSE ${savedFallbackTs} END)`;
+      const maxReadRejectPair = `(CASE WHEN ${rejectedTs} >= ${unclearedReadTs} THEN ${rejectedTs} ELSE ${unclearedReadTs} END)`;
+      const articleStateWatermarkExpr = `CASE WHEN ${maxSavedPair} >= ${maxReadRejectPair} THEN ${maxSavedPair} ELSE ${maxReadRejectPair} END`;
+      db.exec(`
+        DROP INDEX IF EXISTS idx_articles_state_watermark;
+        CREATE INDEX idx_articles_state_watermark
+          ON articles (${articleStateWatermarkExpr} DESC)
+          WHERE saved = 1 OR saved_at IS NOT NULL OR rejected_at IS NOT NULL OR (cleared_at IS NULL AND read_at IS NOT NULL);
+      `);
+    },
+  },
 ];
 
 function parseStoredValue(value: string | null | undefined): unknown {
@@ -2079,6 +2186,15 @@ export function initializeDatabase(): void {
 
   db.prepare(
     "CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, user_id TEXT NOT NULL DEFAULT 'admin', created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL)",
+  ).run();
+  db.prepare(
+    "CREATE TABLE IF NOT EXISTS read_tokens (id TEXT PRIMARY KEY, user_id TEXT NOT NULL DEFAULT 'admin', name TEXT NOT NULL, token_prefix TEXT NOT NULL, token_hash TEXT NOT NULL, scope TEXT NOT NULL DEFAULT 'feeds', last_used_at INTEGER, created_at INTEGER NOT NULL)",
+  ).run();
+  db.prepare(
+    'CREATE UNIQUE INDEX IF NOT EXISTS idx_read_tokens_hash ON read_tokens(token_hash)',
+  ).run();
+  db.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_read_tokens_created ON read_tokens(created_at DESC)',
   ).run();
   db.prepare(
     'CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL)',
@@ -2281,10 +2397,44 @@ export function initializeDatabase(): void {
     "CREATE INDEX IF NOT EXISTS idx_jobs_prunable_completed ON jobs (completed_at) WHERE type IN ('feed_fetch', 'article_crawl', 'ai_process', 'webhook_deliver') AND status IN ('completed', 'failed')",
   ).run();
   db.prepare(
+    `CREATE INDEX IF NOT EXISTS idx_jobs_active_delivery_lookup
+     ON jobs(
+       type,
+       CASE WHEN json_valid(payload) = 1
+            THEN json_extract(payload, '$.deliveryId') END,
+       status,
+       created_at
+     )
+     WHERE status IN ('queued', 'processing')`,
+  ).run();
+  db.prepare(
+    `CREATE INDEX IF NOT EXISTS idx_jobs_active_webhook_lookup
+     ON jobs(
+       type,
+       CASE WHEN json_valid(payload) = 1
+            THEN json_extract(payload, '$.webhookId') END,
+       status,
+       created_at
+     )
+     WHERE status IN ('queued', 'processing')`,
+  ).run();
+  db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_webhook_created ON webhook_deliveries (webhook_id, created_at DESC)',
   ).run();
   db.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_webhook_activity ON webhook_deliveries (webhook_id, updated_at DESC, created_at DESC)',
+  ).run();
+  db.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_webhook_status_updated ON webhook_deliveries (webhook_id, status, updated_at DESC)',
+  ).run();
+  db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_completed ON webhook_deliveries (completed_at)',
+  ).run();
+  db.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_app_error_logs_created ON app_error_logs (created_at)',
+  ).run();
+  db.prepare(
+    'CREATE INDEX IF NOT EXISTS idx_app_error_logs_source_created ON app_error_logs (source, created_at DESC)',
   ).run();
   db.prepare(
     'CREATE INDEX IF NOT EXISTS idx_interactions_article ON user_interactions(article_id)',
@@ -2368,6 +2518,15 @@ export function initializeDatabase(): void {
   ).run(Date.now());
   db.prepare(
     "INSERT OR IGNORE INTO app_settings (key, value, updated_at) VALUES ('ranking_provider', 'jev', ?)",
+  ).run(Date.now());
+  db.prepare(
+    "INSERT OR IGNORE INTO app_settings (key, value, updated_at) VALUES ('state_lineage_id', ?, ?)",
+  ).run(crypto.randomUUID(), Date.now());
+  db.prepare(
+    "INSERT OR IGNORE INTO app_settings (key, value, updated_at) VALUES ('default_article_sort', 'ranked', ?)",
+  ).run(Date.now());
+  db.prepare(
+    "INSERT OR IGNORE INTO app_settings (key, value, updated_at) VALUES ('default_feed_filter', 'all', ?)",
   ).run(Date.now());
 
   initializedConnections.add(db);

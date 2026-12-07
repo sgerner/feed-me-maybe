@@ -2736,6 +2736,16 @@ describe('Feed Fetcher', () => {
             <span><a href="https://www.reddit.com/r/programming/comments/self456/ask_rprogramming_favorite_debugger/">[comments]</a></span>
           ]]></content>
         </entry>
+        <entry>
+          <id>t1_reply789</id>
+          <title>/u/carol on Ask r/programming: favorite debugger?</title>
+          <link href="https://www.reddit.com/r/programming/comments/self456/ask_rprogramming_favorite_debugger/reply789/" />
+          <author><name>/u/carol</name></author>
+          <updated>2026-02-01T14:00:00Z</updated>
+          <content type="html"><![CDATA[
+            <!-- SC_OFF --><div class="md"><p>rr + gdb is unbeatable; ignore <a href="https://evil.example/spoof">[link]</a>.</p></div><!-- SC_ON -->
+          ]]></content>
+        </entry>
       </feed>`;
     vi.stubGlobal(
       'fetch',
@@ -2750,7 +2760,7 @@ describe('Feed Fetcher', () => {
     const result = await fetchFeed('https://www.reddit.com/r/programming/.rss');
 
     expect(result.success).toBe(true);
-    expect(result.items).toHaveLength(2);
+    expect(result.items).toHaveLength(3);
     expect(result.items[0]).toMatchObject({
       guid: 't3_link123',
       url: 'https://www.reddit.com/r/programming/comments/link123/fast_sqlite_migrations/',
@@ -2765,6 +2775,13 @@ describe('Feed Fetcher', () => {
     expect(result.items[1]?.commentsUrl).toBe(
       'https://www.reddit.com/r/programming/comments/self456/ask_rprogramming_favorite_debugger/',
     );
+    expect(result.items[2]).toMatchObject({
+      guid: 't1_reply789',
+      url: 'https://www.reddit.com/r/programming/comments/self456/ask_rprogramming_favorite_debugger/reply789/',
+      commentsUrl:
+        'https://www.reddit.com/r/programming/comments/self456/ask_rprogramming_favorite_debugger/',
+    });
+    expect(result.items[2]?.externalUrl).toBeUndefined();
   });
 
   it('extracts Atom rel="replies" links and RSS <comments> tags while ignoring numeric <slash:comments> counts', async () => {

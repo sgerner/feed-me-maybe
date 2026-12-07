@@ -46,3 +46,22 @@ export function buildLoginHref(returnTo?: unknown): string {
   loginUrl.searchParams.set('returnTo', sanitized);
   return `${loginUrl.pathname}${loginUrl.search}`;
 }
+
+/**
+ * Append `skipOpen=1` when redirecting from `/login` back to `/articles/[id]`
+ * so returning after re-authentication does not trigger a passive `open`
+ * mutation over `unread` or `restore` state.
+ */
+export function withPostLoginReaderGate(returnTo: unknown): string {
+  const sanitized = safeReturnTo(returnTo);
+  try {
+    const target = new URL(sanitized, 'http://feed-me-maybe.local');
+    if (/^\/articles\/[^/]+$/.test(target.pathname)) {
+      target.searchParams.set('skipOpen', '1');
+      return `${target.pathname}${target.search}${target.hash}`;
+    }
+  } catch {
+    // Fall back to the sanitized path below.
+  }
+  return sanitized;
+}
