@@ -637,6 +637,15 @@ describe('weekly digest', () => {
     };
 
     seedArticle('hidden-read', 'Read article hidden on open', 1, 1, 95);
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'ui-hidden-read-open',
+      'hidden-read',
+      'hide',
+      now - 1_000,
+      '{"auto":1,"reason":"hide_on_open"}',
+    );
     seedArticle('visible-unread', 'Unread article still visible', 0, 0, 90);
     seedArticle(
       'thumbs-down-visible',
@@ -984,6 +993,15 @@ describe('weekly digest', () => {
         );
 
     insert('read-hidden', 'A read story remains useful', 1, 1);
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'ui-read-hidden-open',
+      'read-hidden',
+      'hide',
+      now - 1_000,
+      '{"auto":1,"reason":"hide_on_open"}',
+    );
     insert('unread-visible', 'A new story needs a look', 0, 0);
 
     const result = await getWeeklyDigestArticles({
@@ -1501,6 +1519,38 @@ describe('weekly digest', () => {
           },
         ],
       },
+      {
+        id: 'preference-model-hide-read',
+        read: 1,
+        hidden: 1,
+        interactions: [
+          {
+            id: 'i-pref-model',
+            type: 'hide',
+            ts: now - 450,
+            meta: '{"auto":1,"reason":"preference_model"}',
+          },
+        ],
+      },
+      {
+        id: 'open-hide-then-manual-hide-undone',
+        read: 1,
+        hidden: 1,
+        interactions: [
+          {
+            id: 'i-open-prev',
+            type: 'hide',
+            ts: now - 700,
+            meta: '{"auto":true,"reason":"hide_on_open"}',
+          },
+          {
+            id: 'i-manual-after-open-undone',
+            type: 'hide',
+            ts: now - 200,
+            meta: JSON.stringify({ undone_at: now - 100 }),
+          },
+        ],
+      },
     ];
 
     for (let idx = 0; idx < 25; idx += 1) {
@@ -1545,18 +1595,24 @@ describe('weekly digest', () => {
       }
     }
 
+    const history = await import('#lib/server/history.ts');
     const expectedEligibleIds = cases
       .filter(
         (item) =>
           !item.thumbsDown &&
           !item.rejected &&
           (!item.hidden ||
-            (Boolean(item.read) && !preferences.hasExplicitHide(item.id))),
+            (Boolean(item.read) && history.hasPureHideOnOpen(item.id))),
       )
       .map((item) => item.id)
       .sort();
+    expect(expectedEligibleIds).toContain('auto-hide-open');
+    expect(expectedEligibleIds).toContain('open-hide-then-manual-hide-undone');
+    expect(expectedEligibleIds).not.toContain('preference-model-hide-read');
+    expect(expectedEligibleIds).not.toContain('manual-hide-active');
 
     const explicitHideSpy = vi.spyOn(preferences, 'hasExplicitHide');
+    const singlePureSpy = vi.spyOn(history, 'hasPureHideOnOpen');
     try {
       const cold = await getWeeklyDigestArticles({
         now,
@@ -1564,6 +1620,7 @@ describe('weekly digest', () => {
         forceRefresh: true,
       });
       expect(explicitHideSpy).not.toHaveBeenCalled();
+      expect(singlePureSpy).not.toHaveBeenCalled();
       expect(cold.allArticles.map((a) => a.id).sort()).toEqual(
         expectedEligibleIds,
       );
@@ -1573,7 +1630,8 @@ describe('weekly digest', () => {
           eligibleArticles: expectedEligibleIds.length,
           excludedThumbsDown: 1,
           excludedRejected: 1,
-          excludedHiddenUnread: 3,
+          excludedHiddenUnread:
+            cases.length - expectedEligibleIds.length - 1 - 1,
         }),
       );
 
@@ -1599,26 +1657,34 @@ describe('weekly digest', () => {
         const body = await response.json();
         expect(body.cacheHit).toBe(true);
         expect(explicitHideSpy).not.toHaveBeenCalled();
+        expect(singlePureSpy).not.toHaveBeenCalled();
         expect(interactionQueries).toBeLessThanOrEqual(1);
         expect(
           body.allArticles.map((a: { id: string }) => a.id).sort(),
         ).toEqual(expectedEligibleIds);
 
-        // Verify getCachedDigestNeighbors also batches explicit-hide checks without calling hasExplicitHide
+        // Verify getCachedDigestNeighbors also batches pure hide_on_open checks and excludes preference_model read hides
         interactionQueries = 0;
         const { getCachedDigestNeighbors } = await import('./digest');
         const neighbors = getCachedDigestNeighbors('auto-hide-open', 30);
         expect(explicitHideSpy).not.toHaveBeenCalled();
+        expect(singlePureSpy).not.toHaveBeenCalled();
         expect(interactionQueries).toBeLessThanOrEqual(1);
         expect(neighbors.previous !== null || neighbors.next !== null).toBe(
           true,
         );
         expect(neighbors.previous).not.toBe('manual-hide-active');
         expect(neighbors.next).not.toBe('manual-hide-active');
+        expect(neighbors.previous).not.toBe('preference-model-hide-read');
+        expect(neighbors.next).not.toBe('preference-model-hide-read');
+        expect(
+          getCachedDigestNeighbors('preference-model-hide-read', 30),
+        ).toEqual({ previous: null, next: null });
       } finally {
         prepareSpy.mockRestore();
       }
     } finally {
+      singlePureSpy.mockRestore();
       explicitHideSpy.mockRestore();
     }
   });
@@ -3419,6 +3485,15 @@ describe('weekly digest', () => {
         'UPDATE articles SET read = 1, saved = 1, hidden = 1 WHERE id = ?',
       ).run(originalWorkIds[0]);
       db.prepare(
+        'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+      ).run(
+        'ui-work-open-hide',
+        originalWorkIds[0],
+        'hide',
+        now + 500,
+        '{"auto":1,"reason":"hide_on_open"}',
+      );
+      db.prepare(
         `INSERT INTO articles
            (id, feed_id, url, title, summary, published_at, fetched_at,
             heuristic_score, combined_score, categories, created_at, updated_at)
@@ -4155,14 +4230,11 @@ describe('weekly digest', () => {
       "UPDATE app_settings SET value = ? WHERE key = 'weekly_digest_cache'",
     ).run(JSON.stringify(updatedCache));
 
-    // Mutate live flags (pause feed-opt-4, mark opt-001 saved & read, mark opt-080 thumbs_down, upgrade AI summary on opt-002)
-    db.prepare("UPDATE feeds SET enabled = 0 WHERE id = 'feed-opt-4'").run();
+    // Mutate live flags that keep stories eligible (mark opt-001 saved & read, mark opt-080 thumbs_up, upgrade AI summary on opt-002)
     db.prepare(
       "UPDATE articles SET read = 1, saved = 1 WHERE id = 'opt-001'",
     ).run();
-    db.prepare(
-      "UPDATE articles SET thumbs_down = 1 WHERE id = 'opt-080'",
-    ).run();
+    db.prepare("UPDATE articles SET thumbs_up = 1 WHERE id = 'opt-080'").run();
     db.prepare(
       `INSERT INTO article_ai_metadata
          (id, article_id, summary, analysis_status, processed_at, created_at)
@@ -4218,7 +4290,7 @@ describe('weekly digest', () => {
     expect(
       onlineSnap.allArticles.find((a) => a.id === 'opt-080'),
     ).toMatchObject({
-      thumbs_down: 1,
+      thumbs_up: 1,
     });
 
     // Offline hydration (`getCachedOfflineDigests`) bounds allArticles to top 60 + referenced story/cluster/theme(<=3) IDs
@@ -4807,5 +4879,221 @@ describe('weekly digest', () => {
     } finally {
       decryptSpy.mockRestore();
     }
+  });
+
+  it('filters snapshot hydration on read for disabled feeds and non-open hides while keeping persisted articleIds for undo/restore and projecting external_url + feed_open_mode', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const {
+      getCachedDigestNeighbors,
+      getWeeklyDigestArticles,
+      projectDigestResponse,
+    } = await import('./digest');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, open_mode, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'snap-feed-tab',
+      'https://hn.example.com/rss',
+      'Aggregator Feed',
+      'tab',
+      now,
+      now,
+    );
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, open_mode, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)',
+    ).run(
+      'snap-feed-pausable',
+      'https://paused.example.com/rss',
+      'Pausable Feed',
+      'app',
+      now,
+      now,
+    );
+
+    const seed = (
+      id: string,
+      feedId: string,
+      score: number,
+      externalUrl: string | null = null,
+    ) => {
+      db.prepare(
+        `INSERT INTO articles
+           (id, feed_id, url, external_url, title, summary, read, saved, hidden,
+            published_at, fetched_at, heuristic_score, combined_score, categories,
+            created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, '["tech"]', ?, ?)`,
+      ).run(
+        id,
+        feedId,
+        `https://aggregator.example.com/item/${id}`,
+        externalUrl ?? '',
+        `Distinct Snapshot Story ${id}`,
+        `Summary for ${id}`,
+        now - score * 1_000,
+        now - score * 1_000,
+        score,
+        score,
+        now,
+        now,
+      );
+    };
+
+    seed(
+      'snap-open-hidden',
+      'snap-feed-tab',
+      98,
+      'https://publisher.example.com/open-hidden',
+    );
+    seed('snap-paused-feed', 'snap-feed-pausable', 95);
+    seed('snap-manual-hide', 'snap-feed-tab', 92);
+    seed('snap-pref-model-hide', 'snap-feed-tab', 89);
+    seed('snap-disliked', 'snap-feed-tab', 86);
+    seed('snap-cleared', 'snap-feed-tab', 83);
+    seed(
+      'snap-visible-tail',
+      'snap-feed-tab',
+      80,
+      'https://publisher.example.com/tail',
+    );
+
+    const generated = await getWeeklyDigestArticles({
+      now,
+      windowDays: 7,
+      forceRefresh: true,
+    });
+    const originalOrder = generated.allArticles.map((item) => item.id);
+    expect(originalOrder).toEqual([
+      'snap-open-hidden',
+      'snap-paused-feed',
+      'snap-manual-hide',
+      'snap-pref-model-hide',
+      'snap-disliked',
+      'snap-cleared',
+      'snap-visible-tail',
+    ]);
+
+    // Mutate states after snapshot generation
+    db.prepare(
+      'UPDATE articles SET read = 1, hidden = 1, heuristic_score = 1, combined_score = 1 WHERE id = ?',
+    ).run('snap-open-hidden');
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'ui-snap-open',
+      'snap-open-hidden',
+      'hide',
+      now + 100,
+      '{"auto":1,"reason":"hide_on_open"}',
+    );
+
+    db.prepare('UPDATE feeds SET enabled = 0 WHERE id = ?').run(
+      'snap-feed-pausable',
+    );
+
+    db.prepare('UPDATE articles SET read = 1, hidden = 1 WHERE id = ?').run(
+      'snap-manual-hide',
+    );
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run('ui-snap-manual', 'snap-manual-hide', 'hide', now + 200, '{}');
+
+    db.prepare('UPDATE articles SET read = 1, hidden = 1 WHERE id = ?').run(
+      'snap-pref-model-hide',
+    );
+    db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    ).run(
+      'ui-snap-pref',
+      'snap-pref-model-hide',
+      'hide',
+      now + 300,
+      '{"auto":1,"reason":"preference_model"}',
+    );
+
+    db.prepare('UPDATE articles SET thumbs_down = 1 WHERE id = ?').run(
+      'snap-disliked',
+    );
+    db.prepare(
+      'UPDATE articles SET rejected = 1, cleared_at = ? WHERE id = ?',
+    ).run(now + 400, 'snap-cleared');
+
+    // Hydrate historical snapshot: filters paused/manual-hide/preference_model/disliked/cleared while keeping snapshot order
+    const hydrated = projectDigestResponse(
+      await getWeeklyDigestArticles({
+        now: now + 1_000,
+        signature: generated.signature,
+      }),
+    );
+    expect(hydrated.allArticles.map((item) => item.id)).toEqual([
+      'snap-open-hidden',
+      'snap-visible-tail',
+    ]);
+    expect(hydrated.allArticles[0]).toMatchObject({
+      id: 'snap-open-hidden',
+      external_url: 'https://publisher.example.com/open-hidden',
+      feed_open_mode: 'tab',
+      read: 1,
+      hidden: 1,
+    });
+    expect(hydrated.allArticles[1]).toMatchObject({
+      id: 'snap-visible-tail',
+      external_url: 'https://publisher.example.com/tail',
+      feed_open_mode: 'tab',
+    });
+
+    // Snapshot neighbor lookup skips filtered rows too
+    expect(
+      getCachedDigestNeighbors('snap-open-hidden', {
+        windowDays: 7,
+        signature: generated.signature,
+      }),
+    ).toEqual({
+      previous: null,
+      next: 'snap-visible-tail',
+    });
+
+    // Persisted articleIds in weekly_digest_cache & calm_daily_briefing_history remain intact so undo/restore recovers stories in original order
+    const cacheRow = db
+      .prepare(
+        "SELECT value FROM app_settings WHERE key = 'weekly_digest_cache'",
+      )
+      .get() as { value: string };
+    expect(JSON.parse(cacheRow.value).articleIds).toEqual(originalOrder);
+    const historyRow = db
+      .prepare(
+        "SELECT value FROM app_settings WHERE key = 'calm_daily_briefing_history'",
+      )
+      .get() as { value: string };
+    const savedHistoryEntry = (
+      JSON.parse(historyRow.value) as Array<{
+        signature: string;
+        articleIds?: string[];
+      }>
+    ).find((entry) => entry.signature === generated.signature);
+    expect(savedHistoryEntry?.articleIds).toEqual(originalOrder);
+
+    db.prepare('UPDATE feeds SET enabled = 1 WHERE id = ?').run(
+      'snap-feed-pausable',
+    );
+    db.prepare('UPDATE articles SET hidden = 0 WHERE id = ?').run(
+      'snap-manual-hide',
+    );
+    db.prepare('UPDATE articles SET thumbs_down = 0 WHERE id = ?').run(
+      'snap-disliked',
+    );
+
+    const recovered = await getWeeklyDigestArticles({
+      now: now + 2_000,
+      signature: generated.signature,
+    });
+    expect(recovered.allArticles.map((item) => item.id)).toEqual([
+      'snap-open-hidden',
+      'snap-paused-feed',
+      'snap-manual-hide',
+      'snap-disliked',
+      'snap-visible-tail',
+    ]);
   });
 });

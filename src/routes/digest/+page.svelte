@@ -36,6 +36,7 @@
   } from '#lib/utils/keyboard-shortcuts.ts';
   import {
     applyMutationToArticle,
+    applyMutationToCachedArticle,
     cacheArticles,
     cacheDigest,
     enqueueOfflineMutation,
@@ -1297,7 +1298,6 @@
       },
     });
   }
-
   function patchArticleForAction(
     article: DigestArticle,
     action: TriageAction,
@@ -1718,7 +1718,7 @@
                           })
                         : toOfflineSnapshot(targetArticle);
 
-      await executeArticleTriage({
+      const triageResult = await executeArticleTriage({
         articleId,
         action,
         scope,
@@ -1756,6 +1756,13 @@
         ).catch(() => undefined);
       }
       void reconcileCachedDigestsInStore(scope).catch(() => undefined);
+      if (triageResult.mode === 'online' && cacheSnapshot) {
+        void applyMutationToCachedArticle(
+          scope,
+          articleId,
+          action === 'save' ? 'save' : 'thumbs_up',
+        ).catch(() => undefined);
+      }
     } catch (err) {
       digest = previousDigest;
       if (wasFocusedOnRemovedArticle) {

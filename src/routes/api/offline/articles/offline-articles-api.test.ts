@@ -724,17 +724,25 @@ describe('/api/offline/articles', () => {
       );
 
       // Mutate visibility & scores on original stories AND insert newer higher-ranked arrivals without regenerating the cached issue:
-      // - orig-lead: explicitly hidden + read + saved, AND heuristic_score dropped to 1 (below orig-65!)
-      // - pausedLaterFeed: disabled (enabled = 0) and orig-second-paused-feed boosted to score 999 (would jump ahead of orig-lead if re-sorted!)
-      // - orig-third-aged: published_at pushed to 20 days ago + thumbs_down + score dropped to 2
-      // - orig-fourth-cleared-rejected: rejected = 1 + cleared_at set + thumbs_up = 1
-      // - late-arrival-unprompted: inserted with score 999 inside the live 7-day window
+      // - orig-lead: explicitly hidden + read + saved, AND heuristic_score dropped to 1 (filtered out on read until unhidden!)
+      // - pausedLaterFeed: disabled (enabled = 0) and orig-second-paused-feed boosted to score 999 (filtered out while feed is paused!)
+      // - orig-third-aged: published_at pushed to 20 days ago + thumbs_down + score dropped to 2 (filtered out while disliked!)
+      // - orig-fourth-cleared-rejected: rejected = 1 + cleared_at set + thumbs_up = 1 (filtered out!)
+      // - orig-05: aged to 20 days ago + read + saved + pure hide_on_open + score dropped to 1 (stays eligible at index 0 in snapshot order!)
+      // - late-arrival-unprompted: inserted with score 999 inside the live 7-day window (never admitted into snapshot!)
       db.prepare(
         'UPDATE articles SET read = 1, saved = 1, hidden = 1, heuristic_score = 1, combined_score = 1 WHERE id = ?',
       ).run('orig-lead');
       db.prepare(
         "INSERT INTO user_interactions (id, article_id, interaction_type, timestamp) VALUES ('ui-hide', 'orig-lead', 'hide', ?), ('ui-down', 'orig-third-aged', 'thumbs_down', ?)",
       ).run(now + 1_000, now + 1_000);
+      db.prepare(
+        'UPDATE articles SET published_at = ?, fetched_at = ?, read = 1, saved = 1, hidden = 1, heuristic_score = 1, combined_score = 1 WHERE id = ?',
+      ).run(now - 20 * 86_400_000, now - 20 * 86_400_000, 'orig-05');
+      db.prepare(
+        `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+         VALUES ('ui-open-05', 'orig-05', 'hide', ?, '{"auto":1,"reason":"hide_on_open"}')`,
+      ).run(now + 1_100);
       db.prepare('UPDATE feeds SET enabled = 0 WHERE id = ?').run(
         pausedLaterFeed,
       );
@@ -803,7 +811,27 @@ describe('/api/offline/articles', () => {
         (d) => d.id === 'briefing-7',
       )!.payload;
 
-      // Verify shared #217 ?signature= snapshot hydration produces the exact same membership and order,
+      const excludedSnapshotIds = new Set([
+        'orig-lead',
+        'orig-second-paused-feed',
+        'orig-third-aged',
+        'orig-fourth-cleared-rejected',
+      ]);
+      const eligibleGeneratedIds = generatedIds.filter(
+        (id) => !excludedSnapshotIds.has(id),
+      );
+      expect(eligibleGeneratedIds).toHaveLength(61);
+      const filteredTopSignalIds = expectedTopSignalIds.filter(
+        (id) => !excludedSnapshotIds.has(id),
+      );
+      const filteredWorthIds = expectedWorthIds.filter(
+        (id) => !excludedSnapshotIds.has(id),
+      );
+      const filteredChangedIds = expectedChangedIds.filter(
+        (id) => !excludedSnapshotIds.has(id),
+      );
+
+      // Verify shared #217 ?signature= snapshot hydration filters ineligible stories while keeping snapshot order,
       // while GET /api/offline/articles pre-bounds allArticles to the retained offline slice (first 60 + referenced IDs)
       const historicalSnapshot = projectDigestResponse(
         await getWeeklyDigestArticles({
@@ -817,26 +845,26 @@ describe('/api/offline/articles', () => {
         generatedIds.slice(0, 60),
       );
       expect(historicalSnapshot.allArticles.map((a) => a.id)).toEqual(
-        generatedIds,
+        eligibleGeneratedIds,
       );
       expect(
         serverHydrated.briefing.topSignal.map((s) => s.article.id),
       ).toEqual(expectedTopSignalIds);
       expect(
         historicalSnapshot.briefing.topSignal.map((s) => s.article.id),
-      ).toEqual(expectedTopSignalIds);
+      ).toEqual(filteredTopSignalIds);
       expect(
         serverHydrated.briefing.worthYourTime.map((s) => s.article.id),
       ).toEqual(expectedWorthIds);
       expect(
         historicalSnapshot.briefing.worthYourTime.map((s) => s.article.id),
-      ).toEqual(expectedWorthIds);
+      ).toEqual(filteredWorthIds);
       expect(
         serverHydrated.briefing.whatChanged.map((s) => s.article.id),
       ).toEqual(expectedChangedIds);
       expect(
         historicalSnapshot.briefing.whatChanged.map((s) => s.article.id),
-      ).toEqual(expectedChangedIds);
+      ).toEqual(filteredChangedIds);
 
       const ok = await refreshOfflineArticleBodies('reader', async () =>
         res.clone(),
@@ -864,7 +892,7 @@ describe('/api/offline/articles', () => {
 
       expect(payload.signature).toBe(generatedIssue.signature);
       expect(payload.totalArticles).toBe(65);
-      // Bounded IndexedDB cache retains the exact first 60 generatedIds in generation order (never dropping orig-lead/orig-third-aged or inserting late-arrival-unprompted!)
+      // Bounded IndexedDB cache retains the exact first 60 generatedIds in generation order (never inserting late-arrival-unprompted!)
       expect(payload.allArticles.map((a) => a.id)).toEqual(
         generatedIds.slice(0, 60),
       );
@@ -964,6 +992,21 @@ describe('/api/offline/articles', () => {
         read: 1,
         saved: 1,
       });
+
+      // Restoring orig-lead and re-enabling pausedLaterFeed recovers them in exact original snapshot order
+      db.prepare('UPDATE articles SET hidden = 0 WHERE id = ?').run(
+        'orig-lead',
+      );
+      db.prepare('UPDATE feeds SET enabled = 1 WHERE id = ?').run(
+        pausedLaterFeed,
+      );
+      const recoveredSnapshot = await getWeeklyDigestArticles({
+        now: now + 6_000,
+        signature: generatedIssue.signature,
+      });
+      expect(
+        recoveredSnapshot.allArticles.slice(0, 3).map((a) => a.id),
+      ).toEqual(['orig-lead', 'orig-second-paused-feed', 'orig-05']);
     } finally {
       aiSpy.mockRestore();
     }
@@ -2243,5 +2286,92 @@ describe('/api/offline/articles', () => {
       );
       expect(storedPayload.inclusionCounts).toEqual(sent.inclusionCounts);
     }
+  });
+
+  it('excludes manual and preference_model hidden read briefing candidates from briefingReadArticles and retains all 150 unread slots', async () => {
+    const { GET } = await import('./+server');
+    const { getWeeklyDigestArticles } = await import('#lib/server/digest.ts');
+    const { DEFAULT_OFFLINE_LIMITS } = await import('#lib/offline/types.ts');
+    const db = testDb.db;
+    const now = Date.now();
+
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'false', ?)",
+    ).run(now);
+
+    const feedId = insertTestFeed(db, {
+      id: 'feed-quota',
+      title: 'Quota Feed',
+      now,
+    });
+
+    // Seed 25 stories that start eligible so they enter the cached briefing snapshot
+    for (let idx = 1; idx <= 25; idx += 1) {
+      insertTestArticle(db, {
+        id: `briefing-hidden-read-${idx}`,
+        feedId,
+        title: `Distinct Briefing Candidate ${idx} Alpha`,
+        summary: `Summary ${idx}`,
+        heuristicScore: 95 - (idx % 20),
+        publishedAt: now - idx * 60_000,
+        fetchedAt: now - idx * 60_000,
+        now,
+      });
+    }
+
+    await getWeeklyDigestArticles({ now, windowDays: 7, forceRefresh: true });
+
+    // Transition all 25 briefing stories to read + non-open hides (manual hide, preference_model auto-hide, bare hidden=1)
+    const updateHiddenRead = db.prepare(
+      'UPDATE articles SET read = 1, hidden = 1, saved = 0 WHERE id = ?',
+    );
+    const insertUi = db.prepare(
+      'INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata) VALUES (?, ?, ?, ?, ?)',
+    );
+    for (let idx = 1; idx <= 25; idx += 1) {
+      const id = `briefing-hidden-read-${idx}`;
+      updateHiddenRead.run(id);
+      if (idx <= 10) {
+        insertUi.run(`ui-man-${idx}`, id, 'hide', now + idx, '{}');
+      } else if (idx <= 20) {
+        insertUi.run(
+          `ui-model-${idx}`,
+          id,
+          'hide',
+          now + idx,
+          '{"auto":1,"reason":"preference_model"}',
+        );
+      }
+    }
+
+    // Seed 155 visible unread stories after the briefing was cached
+    for (let idx = 1; idx <= 155; idx += 1) {
+      insertTestArticle(db, {
+        id: `fresh-unread-${idx}`,
+        feedId,
+        title: `Fresh Unread Story ${idx}`,
+        summary: `Unread summary ${idx}`,
+        heuristicScore: 80 - (idx % 30),
+        publishedAt: now - 3_600_000 - idx * 1_000,
+        fetchedAt: now - 3_600_000 - idx * 1_000,
+        now: now + 500,
+      });
+    }
+
+    const res = await GET({ locals: { sessionId: 'sess' } } as never);
+    expect(res.status).toBe(200);
+    const payload = (await res.json()) as {
+      articles: Array<{ id: string; read?: number | boolean }>;
+    };
+
+    expect(payload.articles).toHaveLength(DEFAULT_OFFLINE_LIMITS.articles);
+    expect(
+      payload.articles.some((item) =>
+        item.id.startsWith('briefing-hidden-read-'),
+      ),
+    ).toBe(false);
+    expect(
+      payload.articles.filter((item) => item.id.startsWith('fresh-unread-')),
+    ).toHaveLength(150);
   });
 });
