@@ -2605,4 +2605,738 @@ describe('ranking freshness after explicit feedback', () => {
       else process.env.APP_SECRET = prevSecret;
     }
   });
+
+  it('captures pre-call request identity so in-flight article edits, model switches, and identity-unavailable failures never terminally settle replacement refreshes', async () => {
+    const prevSecret = process.env.APP_SECRET;
+    process.env.APP_SECRET =
+      'in-flight-request-identity-regression-secret-0123456789';
+    try {
+      const { getDb } = await import('#lib/server/db/index.ts');
+      const { encrypt } = await import('./ai/crypto');
+      const { hashPromptEquivalenceInput } = await import('./ai/prompts');
+      const { processArticle } = await import('./ai/processor');
+      const { commitFetchedFeedResult } = await import('./feed/ingester');
+      const {
+        sqlAiFailedJobMatchesCurrentRefresh,
+        sqlArticleReadyRefreshTerminallyFailed,
+        sqlHasPermanentTruncationFailure,
+      } = await import('./feed/enrichment-sql');
+      const {
+        enqueueAiProcess,
+        enqueueJevBackfill,
+        getProviderCooldown,
+        isArticleReadyForRanking,
+        recoverAbandonedJobs,
+        refillAiBackfillWave,
+        runDueJobs,
+      } = await import('./feed/job-queue');
+      const { flushRankingRefreshQueue, markArticleForRankingRefresh } =
+        await import('./ranking-freshness');
+      const { GET: getAiConfig, POST: postAiConfig } =
+        await import('../../routes/api/ai/config/+server');
+
+      const db = getDb();
+      const now = Date.now();
+      const encrypted = encrypt(
+        JSON.stringify({ apiKey: 'sk-inflight-request-identity-key' }),
+      );
+
+      db.prepare(
+        `INSERT INTO provider_configs
+         (id, provider_id, api_key_encrypted, api_key_nonce, model_id, custom_base_url, enabled, created_at, updated_at)
+         VALUES ('cfg-inflight-gate', 'custom', ?, ?, 'gpt-4o-mini', 'https://custom-llm.example/v1', 1, ?, ?)`,
+      ).run(encrypted.encrypted, encrypted.nonce, now - 30_000, now - 30_000);
+      db.prepare(
+        `INSERT INTO app_settings (key, value, updated_at)
+         VALUES ('ai_enabled', 'true', ?)
+         ON CONFLICT(key) DO UPDATE SET value = 'true', updated_at = excluded.updated_at`,
+      ).run(now - 30_000);
+
+      const createBarrier = <T>() => {
+        let resolve!: (value: T) => void;
+        const promise = new Promise<T>((res) => {
+          resolve = res;
+        });
+        return { promise, resolve };
+      };
+
+      const buildChatCompletionResponse = (summaryText: string) =>
+        new Response(
+          JSON.stringify({
+            choices: [
+              {
+                finish_reason: 'stop',
+                message: {
+                  content: JSON.stringify({
+                    summary: summaryText,
+                    topics: ['storage'],
+                    entities: ['SQLite'],
+                    contentType: 'analysis',
+                    relevanceScore: 0.91,
+                    noveltyScore: 0.87,
+                    qualityScore: 0.93,
+                    likelyUserInterest: 'high',
+                    signals: ['technical_depth'],
+                    explanation: 'Deterministic storage benchmark.',
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+
+      let nextAiHandler: (bodyText: string) => Promise<Response> = async () =>
+        buildChatCompletionResponse('Initial AI summary v1');
+      let nextJevScore = 0.95;
+      const jevBodies: string[] = [];
+
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+        const url = String(input);
+        const bodyText = typeof init?.body === 'string' ? init.body : '';
+        if (url.includes('/chat/completions')) {
+          return nextAiHandler(bodyText);
+        }
+        jevBodies.push(bodyText);
+        return new Response(
+          JSON.stringify({ answers: { would_open: { noul: nextJevScore } } }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      });
+
+      const insertFutureAiSentinel = () => {
+        db.prepare(
+          `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, scheduled_at, created_at)
+           VALUES ('job-ai-idle-sentinel', 'ai_process', 'queued', '{"articleId":"sentinel-hold"}', 0, 3, ?, ?)`,
+        ).run(now + 3_600_000, now);
+      };
+      const removeFutureAiSentinel = () => {
+        db.prepare("DELETE FROM jobs WHERE id = 'job-ai-idle-sentinel'").run();
+      };
+
+      // --- Scenario 1: In-flight article edit (v2 -> v3) followed by terminal truncation failure ---
+      db.prepare(
+        `INSERT INTO articles
+         (id, feed_id, guid, url, title, summary, content, read, saved, hidden, jev_score, heuristic_score, combined_score, fetched_at, created_at, updated_at)
+         VALUES ('art-inflight-edit', 'fresh-feed', 'guid-inflight-edit', 'https://example.com/inflight-edit', 'B-Tree Page Split Analysis', 'Initial B-tree summary v1.', '<p>Initial B-tree page split benchmark body v1.</p>', 0, 0, 0, NULL, 50, NULL, ?, ?, ?)`,
+      ).run(now - 25_000, now - 25_000, now - 25_000);
+
+      await processArticle('art-inflight-edit');
+
+      const v2Content =
+        '<p>Expanded B-tree benchmark v2 with overflow page latency measurements that trigger a ready refresh.</p>';
+      const v3Content =
+        '<p>Corrected B-tree benchmark v3 with WAL checkpoint contention tables arriving while v2 is in flight.</p>';
+      commitFetchedFeedResult({
+        feedId: 'fresh-feed',
+        now: now - 20_000,
+        fetchResult: {
+          success: true,
+          items: [
+            {
+              guid: 'guid-inflight-edit',
+              url: 'https://example.com/inflight-edit',
+              title: 'B-Tree Page Split Analysis',
+              categories: [],
+              summary: 'Expanded B-tree summary v2.',
+              content: v2Content,
+              bodyOrigin: 'full',
+            },
+          ],
+        },
+      });
+      const v2PromptHash = hashPromptEquivalenceInput(
+        db
+          .prepare(
+            "SELECT title, author, categories, summary, content FROM articles WHERE id = 'art-inflight-edit'",
+          )
+          .get() as {
+          title: string;
+          author: string | null;
+          categories: string | null;
+          summary: string | null;
+          content: string | null;
+        },
+      );
+
+      insertFutureAiSentinel();
+      const editRequestStarted = createBarrier<string>();
+      const editReleaseResponse = createBarrier<Response>();
+      nextAiHandler = async (reqBody) => {
+        editRequestStarted.resolve(reqBody);
+        return editReleaseResponse.promise;
+      };
+
+      const editWorkerPromise = runDueJobs({
+        now: now - 19_000,
+        maxJobs: 1,
+        types: ['ai_process'],
+      });
+      const sentV2Body = await editRequestStarted.promise;
+      expect(sentV2Body).toContain('overflow page latency measurements');
+
+      // Mutate article to v3 while the v2 provider call is in flight
+      commitFetchedFeedResult({
+        feedId: 'fresh-feed',
+        now: now - 18_500,
+        fetchResult: {
+          success: true,
+          items: [
+            {
+              guid: 'guid-inflight-edit',
+              url: 'https://example.com/inflight-edit',
+              title: 'B-Tree Page Split Analysis',
+              categories: [],
+              summary: 'Corrected B-tree summary v3.',
+              content: v3Content,
+              bodyOrigin: 'full',
+            },
+          ],
+        },
+      });
+      markArticleForRankingRefresh(
+        'art-inflight-edit',
+        undefined,
+        now - 18_500,
+      );
+      const v3PromptHash = hashPromptEquivalenceInput(
+        db
+          .prepare(
+            "SELECT title, author, categories, summary, content FROM articles WHERE id = 'art-inflight-edit'",
+          )
+          .get() as {
+          title: string;
+          author: string | null;
+          categories: string | null;
+          summary: string | null;
+          content: string | null;
+        },
+      );
+      expect(v3PromptHash).not.toBe(v2PromptHash);
+
+      // Fail the in-flight v2 request terminally with truncation
+      editReleaseResponse.resolve(
+        new Response(
+          JSON.stringify({
+            choices: [
+              {
+                finish_reason: 'length',
+                message: { content: '{"summary":"Truncated v2 output' },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+      await editWorkerPromise;
+
+      const failedEditJob = db
+        .prepare(
+          "SELECT status, result FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = 'art-inflight-edit'",
+        )
+        .get() as { status: string; result: string };
+      expect(failedEditJob.status).toBe('failed');
+      const failedEditResult = JSON.parse(failedEditJob.result) as Record<
+        string,
+        unknown
+      >;
+      expect(failedEditResult).toMatchObject({
+        requestIdentity: true,
+        promptHash: v2PromptHash,
+        modelScope: 'custom\ngpt-4o-mini\nhttps://custom-llm.example/v1',
+        permanent: true,
+        truncation: true,
+      });
+
+      const metaAfterInflightEditFail = db
+        .prepare(
+          "SELECT analysis_status, summary, analysis_error, processed_at FROM article_ai_metadata WHERE article_id = 'art-inflight-edit'",
+        )
+        .get() as {
+        analysis_status: string;
+        summary: string;
+        analysis_error: string;
+        processed_at: number | null;
+      };
+      expect(metaAfterInflightEditFail).toEqual({
+        analysis_status: 'ready',
+        summary: 'Initial AI summary v1',
+        analysis_error: '',
+        processed_at: null,
+      });
+      expect(
+        db
+          .prepare(
+            `SELECT ${sqlArticleReadyRefreshTerminallyFailed('a', 'am', '+a.id')} AS settled,
+                    ${sqlHasPermanentTruncationFailure('a', 'am')} AS truncated
+             FROM articles a
+             JOIN article_ai_metadata am ON am.article_id = a.id
+             WHERE a.id = 'art-inflight-edit'`,
+          )
+          .get(),
+      ).toEqual({ settled: 0, truncated: 0 });
+      expect(
+        isArticleReadyForRanking('art-inflight-edit', { waveAware: true }),
+      ).toBe(false);
+      await flushRankingRefreshQueue(now - 18_000);
+      expect(enqueueJevBackfill({ now: now - 18_000, limit: 10 })).toBe(0);
+      expect(jevBodies).toHaveLength(0);
+
+      removeFutureAiSentinel();
+      const statusAfterInflightEditFail = (await (
+        await getAiConfig({ locals: { sessionId: 'test-sess' } } as never)
+      ).json()) as {
+        analysisCounts: { failed: number };
+        aiJobCounts: { failed: number };
+        recentFailures: unknown[];
+      };
+      expect(statusAfterInflightEditFail.analysisCounts.failed).toBe(0);
+      expect(statusAfterInflightEditFail.aiJobCounts.failed).toBe(0);
+      expect(statusAfterInflightEditFail.recentFailures).toHaveLength(0);
+
+      // Automatic backfill queues v3, holds ranking gate across transient 503 retry, then recovers metadata + JEV
+      expect(refillAiBackfillWave({ now: now - 17_500 })).toBe(1);
+      let editRetryRemaining = 1;
+      nextAiHandler = async () => {
+        if (editRetryRemaining > 0) {
+          editRetryRemaining -= 1;
+          return new Response(
+            JSON.stringify({ error: { message: 'HTTP 503 transient retry' } }),
+            { status: 503, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return buildChatCompletionResponse(
+          'Recovered AI summary v3 after in-flight edit',
+        );
+      };
+      await runDueJobs({
+        now: now - 17_000,
+        maxJobs: 5,
+        types: ['ai_process'],
+      });
+      const queuedEditRetry = db
+        .prepare(
+          "SELECT status, attempts, scheduled_at FROM jobs WHERE type = 'ai_process' AND status = 'queued' AND json_extract(payload, '$.articleId') = 'art-inflight-edit'",
+        )
+        .get() as { status: string; attempts: number; scheduled_at: number };
+      expect(queuedEditRetry.status).toBe('queued');
+      expect(queuedEditRetry.attempts).toBe(1);
+      expect(
+        isArticleReadyForRanking('art-inflight-edit', { waveAware: true }),
+      ).toBe(false);
+
+      nextJevScore = 0.95;
+      await runDueJobs({
+        now: queuedEditRetry.scheduled_at + 100,
+        maxJobs: 5,
+        types: ['ai_process'],
+      });
+      expect(
+        db
+          .prepare(
+            "SELECT analysis_status, summary, analysis_error, processed_at IS NOT NULL AS settled FROM article_ai_metadata WHERE article_id = 'art-inflight-edit'",
+          )
+          .get(),
+      ).toEqual({
+        analysis_status: 'ready',
+        summary: 'Recovered AI summary v3 after in-flight edit',
+        analysis_error: '',
+        settled: 1,
+      });
+      expect(
+        isArticleReadyForRanking('art-inflight-edit', { waveAware: true }),
+      ).toBe(true);
+      await flushRankingRefreshQueue(queuedEditRetry.scheduled_at + 20_000);
+      await runDueJobs({
+        now: queuedEditRetry.scheduled_at + 20_100,
+        maxJobs: 5,
+        types: ['jev_process'],
+      });
+      expect(
+        db
+          .prepare(
+            "SELECT jev_score FROM articles WHERE id = 'art-inflight-edit'",
+          )
+          .pluck()
+          .get(),
+      ).toBe(0.95);
+      expect(jevBodies.join('\n')).toContain(
+        'Recovered AI summary v3 after in-flight edit',
+      );
+
+      // --- Scenario 2: In-flight model switch (gpt-4o-mini -> gpt-4.1) followed by terminal HTTP 400 ---
+      db.prepare(
+        `INSERT INTO articles
+         (id, feed_id, guid, url, title, summary, content, read, saved, hidden, jev_score, heuristic_score, combined_score, fetched_at, created_at, updated_at)
+         VALUES ('art-inflight-model', 'fresh-feed', 'guid-inflight-model', 'https://example.com/inflight-model', 'Raft Lease Read Optimization', 'Initial Raft summary.', '<p>Initial Raft lease read analysis v1.</p>', 0, 0, 0, NULL, 50, NULL, ?, ?, ?)`,
+      ).run(now - 10_000, now - 10_000, now - 10_000);
+      nextAiHandler = async () =>
+        buildChatCompletionResponse('Initial Raft summary under gpt-4o-mini');
+      await processArticle('art-inflight-model');
+
+      db.prepare(
+        `UPDATE articles
+         SET content = '<p>Expanded Raft linearizability proof v2 requiring model refresh.</p>',
+             jev_score = NULL,
+             jev_processed_at = NULL,
+             updated_at = ?
+         WHERE id = 'art-inflight-model'`,
+      ).run(now - 9_000);
+      db.prepare(
+        "UPDATE article_ai_metadata SET processed_at = NULL, analysis_error = '' WHERE article_id = 'art-inflight-model'",
+      ).run();
+      enqueueAiProcess('art-inflight-model', {
+        feedId: 'fresh-feed',
+        now: now - 9_000,
+      });
+      markArticleForRankingRefresh(
+        'art-inflight-model',
+        undefined,
+        now - 9_000,
+      );
+      insertFutureAiSentinel();
+
+      const modelRequestStarted = createBarrier<string>();
+      const modelReleaseResponse = createBarrier<Response>();
+      nextAiHandler = async (reqBody) => {
+        modelRequestStarted.resolve(reqBody);
+        return modelReleaseResponse.promise;
+      };
+
+      const modelWorkerPromise = runDueJobs({
+        now: now - 8_500,
+        maxJobs: 1,
+        types: ['ai_process'],
+      });
+      const sentModelABody = await modelRequestStarted.promise;
+      expect(sentModelABody).toContain('"model":"gpt-4o-mini"');
+
+      // Switch active model to gpt-4.1 while gpt-4o-mini request is in flight
+      db.prepare(
+        "UPDATE provider_configs SET model_id = 'gpt-4.1', updated_at = ? WHERE id = 'cfg-inflight-gate'",
+      ).run(now - 8_200);
+
+      // Fail in-flight gpt-4o-mini request with terminal HTTP 400
+      modelReleaseResponse.resolve(
+        new Response(
+          JSON.stringify({
+            error: { message: 'HTTP 400 unsupported schema on gpt-4o-mini' },
+          }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+      await modelWorkerPromise;
+
+      const failedModelJob = db
+        .prepare(
+          "SELECT status, result FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = 'art-inflight-model'",
+        )
+        .get() as { status: string; result: string };
+      expect(failedModelJob.status).toBe('failed');
+      expect(JSON.parse(failedModelJob.result)).toMatchObject({
+        requestIdentity: true,
+        modelScope: 'custom\ngpt-4o-mini\nhttps://custom-llm.example/v1',
+        permanent: true,
+      });
+      expect(getProviderCooldown('ai_process')).toBe(0);
+      expect(
+        db
+          .prepare(
+            "SELECT analysis_status, summary, analysis_error, processed_at FROM article_ai_metadata WHERE article_id = 'art-inflight-model'",
+          )
+          .get(),
+      ).toEqual({
+        analysis_status: 'ready',
+        summary: 'Initial Raft summary under gpt-4o-mini',
+        analysis_error: '',
+        processed_at: null,
+      });
+      expect(
+        isArticleReadyForRanking('art-inflight-model', { waveAware: true }),
+      ).toBe(false);
+
+      removeFutureAiSentinel();
+      const statusAfterInflightModelFail = (await (
+        await getAiConfig({ locals: { sessionId: 'test-sess' } } as never)
+      ).json()) as {
+        analysisCounts: { failed: number };
+        aiJobCounts: { failed: number };
+        recentFailures: unknown[];
+      };
+      expect(statusAfterInflightModelFail.analysisCounts.failed).toBe(0);
+      expect(statusAfterInflightModelFail.aiJobCounts.failed).toBe(0);
+      expect(statusAfterInflightModelFail.recentFailures).toHaveLength(0);
+
+      jevBodies.length = 0;
+      await flushRankingRefreshQueue(now - 8_000);
+      expect(enqueueJevBackfill({ now: now - 8_000, limit: 10 })).toBe(0);
+      expect(jevBodies).toHaveLength(0);
+
+      // Replacement refresh runs under gpt-4.1, holds across retry, and updates metadata + JEV
+      expect(refillAiBackfillWave({ now: now - 7_500 })).toBe(1);
+      let modelRetryRemaining = 1;
+      nextAiHandler = async () => {
+        if (modelRetryRemaining > 0) {
+          modelRetryRemaining -= 1;
+          return new Response(
+            JSON.stringify({ error: { message: 'HTTP 503 transient retry' } }),
+            { status: 503, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return buildChatCompletionResponse(
+          'Recovered Raft summary under gpt-4.1',
+        );
+      };
+      await runDueJobs({
+        now: now - 7_000,
+        maxJobs: 5,
+        types: ['ai_process'],
+      });
+      const queuedModelRetry = db
+        .prepare(
+          "SELECT status, attempts, scheduled_at FROM jobs WHERE type = 'ai_process' AND status = 'queued' AND json_extract(payload, '$.articleId') = 'art-inflight-model'",
+        )
+        .get() as { status: string; attempts: number; scheduled_at: number };
+      expect(queuedModelRetry.status).toBe('queued');
+      expect(queuedModelRetry.attempts).toBe(1);
+      expect(
+        isArticleReadyForRanking('art-inflight-model', { waveAware: true }),
+      ).toBe(false);
+
+      nextJevScore = 0.92;
+      await runDueJobs({
+        now: queuedModelRetry.scheduled_at + 100,
+        maxJobs: 5,
+        types: ['ai_process'],
+      });
+      expect(
+        db
+          .prepare(
+            "SELECT analysis_status, summary, model_id, analysis_error, processed_at IS NOT NULL AS settled FROM article_ai_metadata WHERE article_id = 'art-inflight-model'",
+          )
+          .get(),
+      ).toEqual({
+        analysis_status: 'ready',
+        summary: 'Recovered Raft summary under gpt-4.1',
+        model_id: 'gpt-4.1',
+        analysis_error: '',
+        settled: 1,
+      });
+      expect(
+        isArticleReadyForRanking('art-inflight-model', { waveAware: true }),
+      ).toBe(true);
+      await flushRankingRefreshQueue(queuedModelRetry.scheduled_at + 20_000);
+      await runDueJobs({
+        now: queuedModelRetry.scheduled_at + 20_100,
+        maxJobs: 5,
+        types: ['jev_process'],
+      });
+      expect(
+        db
+          .prepare(
+            "SELECT jev_score FROM articles WHERE id = 'art-inflight-model'",
+          )
+          .pluck()
+          .get(),
+      ).toBe(0.92);
+      expect(jevBodies.join('\n')).toContain(
+        'Recovered Raft summary under gpt-4.1',
+      );
+
+      // --- Scenario 3: In-flight POST /api/ai/config model switch followed by terminal HTTP 400 ---
+      const postSwitchStart = queuedModelRetry.scheduled_at + 30_000;
+      db.prepare(
+        `UPDATE articles
+         SET content = '<p>Third Raft quorum proof v3 tested across POST /api/ai/config in-flight switch.</p>',
+             jev_score = NULL,
+             jev_processed_at = NULL,
+             updated_at = ?
+         WHERE id = 'art-inflight-model'`,
+      ).run(postSwitchStart);
+      db.prepare(
+        "UPDATE article_ai_metadata SET processed_at = NULL, analysis_error = '' WHERE article_id = 'art-inflight-model'",
+      ).run();
+      enqueueAiProcess('art-inflight-model', {
+        feedId: 'fresh-feed',
+        now: postSwitchStart,
+      });
+      markArticleForRankingRefresh(
+        'art-inflight-model',
+        undefined,
+        postSwitchStart,
+      );
+
+      const apiSwitchStarted = createBarrier<string>();
+      const apiSwitchRelease = createBarrier<Response>();
+      nextAiHandler = async (reqBody) => {
+        apiSwitchStarted.resolve(reqBody);
+        return apiSwitchRelease.promise;
+      };
+      const apiSwitchWorker = runDueJobs({
+        now: postSwitchStart + 500,
+        maxJobs: 1,
+        types: ['ai_process'],
+      });
+      await apiSwitchStarted.promise;
+
+      const saveRes = await postAiConfig({
+        locals: { sessionId: 'test-sess' },
+        request: new Request('http://localhost/api/ai/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            providerId: 'custom',
+            modelId: 'gpt-4.1-mini',
+            customBaseUrl: 'https://custom-llm.example/v1',
+            config: { apiKey: 'sk-inflight-request-identity-key' },
+          }),
+        }),
+      } as never);
+      expect(saveRes.status).toBe(200);
+
+      apiSwitchRelease.resolve(
+        new Response(
+          JSON.stringify({ error: { message: 'HTTP 400 old model failure' } }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+      await apiSwitchWorker;
+
+      expect(getProviderCooldown('ai_process')).toBe(0);
+      expect(
+        db
+          .prepare(
+            "SELECT status, attempts FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = 'art-inflight-model' ORDER BY rowid DESC LIMIT 1",
+          )
+          .get(),
+      ).toEqual({ status: 'queued', attempts: 0 });
+      expect(
+        isArticleReadyForRanking('art-inflight-model', { waveAware: true }),
+      ).toBe(false);
+
+      nextAiHandler = async () =>
+        buildChatCompletionResponse(
+          'Recovered Raft summary under gpt-4.1-mini',
+        );
+      nextJevScore = 0.96;
+      jevBodies.length = 0;
+      await runDueJobs({
+        now: Date.now() + 60_000,
+        maxJobs: 5,
+        types: ['ai_process'],
+      });
+      expect(
+        db
+          .prepare(
+            "SELECT model_id, summary, analysis_error, processed_at IS NOT NULL AS settled FROM article_ai_metadata WHERE article_id = 'art-inflight-model'",
+          )
+          .get(),
+      ).toEqual({
+        model_id: 'gpt-4.1-mini',
+        summary: 'Recovered Raft summary under gpt-4.1-mini',
+        analysis_error: '',
+        settled: 1,
+      });
+
+      // --- Scenario 4: Failure settlement when request identity is unavailable (lease expiry on 3rd attempt) ---
+      const expiryBase = Date.now() + 120_000;
+      db.prepare(
+        `UPDATE articles
+         SET content = '<p>Fourth B-tree revision v4 entering lease-expired attempt.</p>',
+             jev_score = NULL,
+             jev_processed_at = NULL,
+             updated_at = ?
+         WHERE id = 'art-inflight-edit'`,
+      ).run(expiryBase);
+      db.prepare(
+        "UPDATE article_ai_metadata SET processed_at = NULL, analysis_error = '' WHERE article_id = 'art-inflight-edit'",
+      ).run();
+      db.prepare(
+        "DELETE FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = 'art-inflight-edit'",
+      ).run();
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, started_at, created_at)
+         VALUES ('job-expired-ready-refresh', 'ai_process', 'processing', '{"articleId":"art-inflight-edit","feedId":"fresh-feed"}', 3, 3, ?, ?)`,
+      ).run(expiryBase, expiryBase);
+
+      // Edit to v5 before the abandoned 3-of-3 job is recovered so updated_at < completed_at
+      db.prepare(
+        `UPDATE articles
+         SET content = '<p>Fifth B-tree revision v5 edited before lease recovery settles the lost worker.</p>',
+             updated_at = ?
+         WHERE id = 'art-inflight-edit'`,
+      ).run(expiryBase + 10_000);
+
+      recoverAbandonedJobs(expiryBase + 600_000);
+
+      const expiredJob = db
+        .prepare(
+          "SELECT status, result FROM jobs WHERE id = 'job-expired-ready-refresh'",
+        )
+        .get() as { status: string; result: string };
+      expect(expiredJob.status).toBe('failed');
+      const expiredResult = JSON.parse(expiredJob.result) as Record<
+        string,
+        unknown
+      >;
+      expect(expiredResult.identityUnavailable).toBe(true);
+      expect(expiredResult.promptHash).toBeUndefined();
+      expect(expiredResult.modelScope).toBeUndefined();
+
+      expect(
+        db
+          .prepare(
+            "SELECT analysis_error, processed_at FROM article_ai_metadata WHERE article_id = 'art-inflight-edit'",
+          )
+          .get(),
+      ).toEqual({ analysis_error: '', processed_at: null });
+      expect(
+        db
+          .prepare(
+            `SELECT ${sqlAiFailedJobMatchesCurrentRefresh('j', 'a', '+a.id')} AS matches
+             FROM jobs j
+             JOIN articles a ON a.id = 'art-inflight-edit'
+             WHERE j.id = 'job-expired-ready-refresh'`,
+          )
+          .get(),
+      ).toEqual({ matches: 0 });
+      expect(
+        isArticleReadyForRanking('art-inflight-edit', { waveAware: true }),
+      ).toBe(false);
+
+      const statusAfterExpired = (await (
+        await getAiConfig({ locals: { sessionId: 'test-sess' } } as never)
+      ).json()) as {
+        analysisCounts: { failed: number };
+        aiJobCounts: { failed: number };
+      };
+      expect(statusAfterExpired.analysisCounts.failed).toBe(0);
+      expect(statusAfterExpired.aiJobCounts.failed).toBe(0);
+
+      nextAiHandler = async () =>
+        buildChatCompletionResponse(
+          'Recovered B-tree summary v5 after lease expiry',
+        );
+      expect(refillAiBackfillWave({ now: expiryBase + 601_000 })).toBe(1);
+      await runDueJobs({
+        now: expiryBase + 602_000,
+        maxJobs: 5,
+        types: ['ai_process'],
+      });
+      expect(
+        db
+          .prepare(
+            "SELECT summary, analysis_error, processed_at IS NOT NULL AS settled FROM article_ai_metadata WHERE article_id = 'art-inflight-edit'",
+          )
+          .get(),
+      ).toEqual({
+        summary: 'Recovered B-tree summary v5 after lease expiry',
+        analysis_error: '',
+        settled: 1,
+      });
+    } finally {
+      if (prevSecret === undefined) delete process.env.APP_SECRET;
+      else process.env.APP_SECRET = prevSecret;
+    }
+  });
 });

@@ -825,6 +825,10 @@ export function markTrackedReadyRowsWithChangedPromptsStale(
                 WHEN json_valid(result) = 1
                 THEN json_extract(result, '$.promptHash')
               END AS prompt_hash,
+              CASE
+                WHEN json_valid(result) = 1
+                THEN json_extract(result, '$.identityUnavailable')
+              END AS identity_unavailable,
               COALESCE(completed_at, created_at, 0) AS failed_at
        FROM jobs
        WHERE type = 'ai_process'
@@ -837,7 +841,18 @@ export function markTrackedReadyRowsWithChangedPromptsStale(
        LIMIT 1`,
     );
     const failedJob = selectLatestFailedJobStmt.get(articleId) as
-      { prompt_hash: string | null; failed_at: number } | undefined;
+      | {
+          prompt_hash: string | null;
+          identity_unavailable: number | boolean | null;
+          failed_at: number;
+        }
+      | undefined;
+    if (
+      failedJob?.identity_unavailable === 1 ||
+      failedJob?.identity_unavailable === true
+    ) {
+      return currentHash !== snapshotHash;
+    }
     if (failedJob?.prompt_hash) {
       return currentHash !== failedJob.prompt_hash;
     }

@@ -1210,27 +1210,33 @@ export const GET: RequestHandler = async ({ locals }) => {
                       THEN json_extract(active_ai.payload, '$.articleId') END = +a.id
          )
          AND (
-           am.analysis_status IS NULL
+           (
+             am.analysis_status IS NULL
+             AND ${sqlAiFailedJobMatchesCurrentRefresh('j', 'a', '+a.id')}
+           )
            OR am.analysis_status IN ('failed', 'skipped')
            OR (
              am.analysis_status = 'ready'
              AND ${sqlAiFailedJobMatchesCurrentRefresh('j', 'a', '+a.id')}
              AND (
-               am.processed_at IS NULL
-               OR EXISTS (
-                 SELECT 1 FROM jobs c
-                 WHERE c.type = 'article_crawl'
-                   AND c.status = 'completed'
-                   AND CASE WHEN json_valid(c.payload) = 1
-                            THEN json_extract(c.payload, '$.articleId') END = +a.id
-                   AND CASE WHEN json_valid(c.result) = 1
-                            THEN json_extract(c.result, '$.upgraded') END = 1
-                   AND COALESCE(
-                     CASE WHEN json_valid(c.result) = 1
-                          THEN json_extract(c.result, '$.promptUnchanged') END,
-                     0
-                   ) != 1
-                   AND COALESCE(c.completed_at, c.created_at) > am.processed_at
+               ${sqlArticleReadyRefreshTerminallyFailed('a', 'am', '+a.id')}
+               OR (
+                 am.processed_at IS NOT NULL
+                 AND EXISTS (
+                   SELECT 1 FROM jobs c
+                   WHERE c.type = 'article_crawl'
+                     AND c.status = 'completed'
+                     AND CASE WHEN json_valid(c.payload) = 1
+                              THEN json_extract(c.payload, '$.articleId') END = +a.id
+                     AND CASE WHEN json_valid(c.result) = 1
+                              THEN json_extract(c.result, '$.upgraded') END = 1
+                     AND COALESCE(
+                       CASE WHEN json_valid(c.result) = 1
+                            THEN json_extract(c.result, '$.promptUnchanged') END,
+                       0
+                     ) != 1
+                     AND COALESCE(c.completed_at, c.created_at) > am.processed_at
+                 )
                )
              )
            )

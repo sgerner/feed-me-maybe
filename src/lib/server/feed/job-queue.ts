@@ -3,6 +3,7 @@ import type Database from 'better-sqlite3';
 import { AiTruncationError } from '#lib/server/ai/client.ts';
 import {
   DEFAULT_MAX_RETRY_DELAY_MS,
+  extractAiAttemptRequestIdentity,
   ProviderHttpError,
 } from '#lib/server/ai/provider-error.ts';
 import {
@@ -779,37 +780,51 @@ function clampRankingRefreshQueueNotBefore(
   ).run(articleId, settledAt, settledAt, articleId, articleId);
 }
 
-function buildAiFailureContext(
+function doesCapturedAiFailureMatchCurrentRefresh(
   db: DbConnection,
   articleId: string,
-): Record<string, unknown> {
-  const articleRow = articleId
-    ? (db
-        .prepare(
-          `SELECT title, author, categories, summary, content
-           FROM articles
-           WHERE id = ?`,
-        )
-        .get(articleId) as
-        | {
-            title: string | null;
-            author: string | null;
-            categories: string | null;
-            summary: string | null;
-            content: string | null;
-          }
-        | undefined)
-    : undefined;
-  const promptHash = articleRow ? hashPromptEquivalenceInput(articleRow) : '';
-  const modelScope = serializePromptSnapshotModelScope(
+  failedResult?: Record<string, unknown>,
+): boolean {
+  if (
+    !articleId ||
+    !failedResult ||
+    failedResult.identityUnavailable === true ||
+    failedResult.requestIdentity !== true
+  ) {
+    return false;
+  }
+  const capturedPromptHash =
+    typeof failedResult.promptHash === 'string' ? failedResult.promptHash : '';
+  const capturedModelScope =
+    typeof failedResult.modelScope === 'string' ? failedResult.modelScope : '';
+  if (!capturedPromptHash) {
+    return false;
+  }
+  const liveModelScope = serializePromptSnapshotModelScope(
     getConfiguredAiModelScope(db),
   );
-  const configRevision = getAiConfigRevision(db);
-  return {
-    ...(promptHash ? { promptHash } : {}),
-    ...(modelScope ? { modelScope } : {}),
-    configRevision,
-  };
+  if (capturedModelScope !== liveModelScope) {
+    return false;
+  }
+  const articleRow = db
+    .prepare(
+      `SELECT title, author, categories, summary, content
+       FROM articles
+       WHERE id = ?`,
+    )
+    .get(articleId) as
+    | {
+        title: string | null;
+        author: string | null;
+        categories: string | null;
+        summary: string | null;
+        content: string | null;
+      }
+    | undefined;
+  if (!articleRow) {
+    return false;
+  }
+  return hashPromptEquivalenceInput(articleRow) === capturedPromptHash;
 }
 
 function settleProcessingJobOutcome(
@@ -934,10 +949,12 @@ function settleProcessingJobOutcome(
         : '';
     const effectiveFailedResult =
       type === AI_PROCESS_JOB_TYPE
-        ? {
-            ...buildAiFailureContext(db, aiArticleId),
-            ...(failedResult ?? {}),
-          }
+        ? failedResult?.requestIdentity === true
+          ? failedResult
+          : {
+              identityUnavailable: true,
+              ...(failedResult ?? {}),
+            }
         : failedResult;
     const failedUpdate =
       effectiveFailedResult !== undefined
@@ -999,20 +1016,30 @@ function settleProcessingJobOutcome(
     releaseToken();
 
     if (type === AI_PROCESS_JOB_TYPE && aiArticleId) {
+      const appliesToCurrentRefresh = doesCapturedAiFailureMatchCurrentRefresh(
+        db,
+        aiArticleId,
+        effectiveFailedResult,
+      );
+      const hasCapturedRequestIdentity =
+        effectiveFailedResult?.requestIdentity === true;
       const safeAnalysisError =
         redactBoundedSecrets(message.trimStart(), MAX_DIAGNOSTIC_ERROR_LENGTH)
           .replace(/\s+/g, ' ')
           .trim()
           .slice(0, 500) || 'AI enrichment failed';
-      db.prepare(
-        `UPDATE article_ai_metadata
-         SET analysis_status = 'failed',
-             analysis_error = ?,
-             processed_at = ?
-         WHERE article_id = ?
-           AND analysis_status = 'pending'`,
-      ).run(safeAnalysisError, now, aiArticleId);
+      if (!hasCapturedRequestIdentity || appliesToCurrentRefresh) {
+        db.prepare(
+          `UPDATE article_ai_metadata
+           SET analysis_status = 'failed',
+               analysis_error = ?,
+               processed_at = ?
+           WHERE article_id = ?
+             AND analysis_status = 'pending'`,
+        ).run(safeAnalysisError, now, aiArticleId);
+      }
       if (
+        appliesToCurrentRefresh &&
         !message.includes(
           'Article content changed while AI analysis was running',
         )
@@ -1025,8 +1052,19 @@ function settleProcessingJobOutcome(
              AND processed_at IS NULL
              AND COALESCE(analysis_error, '') = ''`,
         ).run(safeAnalysisError, aiArticleId);
+      } else if (!appliesToCurrentRefresh) {
+        db.prepare(
+          `UPDATE article_ai_metadata
+           SET analysis_error = ''
+           WHERE article_id = ?
+             AND analysis_status = 'ready'
+             AND processed_at IS NULL
+             AND COALESCE(analysis_error, '') != ''`,
+        ).run(aiArticleId);
       }
-      clampRankingRefreshQueueNotBefore(db, aiArticleId, now);
+      if (isArticleReadyForRanking(aiArticleId, { waveAware: true })) {
+        clampRankingRefreshQueueNotBefore(db, aiArticleId, now);
+      }
     }
 
     const forcedSuccessors = nonSupersedingSuccessors.filter((candidate) =>
@@ -10502,6 +10540,13 @@ function requeueStaleAiJob(job: JobRecord, now: number, db = getDb()): boolean {
                processed_at = NULL
            WHERE article_id = ? AND analysis_status IN ('failed', 'skipped')`,
         ).run(articleId);
+        db.prepare(
+          `UPDATE article_ai_metadata
+           SET analysis_error = ''
+           WHERE article_id = ?
+             AND analysis_status = 'ready'
+             AND COALESCE(analysis_error, '') != ''`,
+        ).run(articleId);
       }
       return true;
     })
@@ -10633,9 +10678,22 @@ function failOrRetryJob(
     typeof (job.payload as Record<string, unknown>).articleId === 'string'
       ? ((job.payload as Record<string, unknown>).articleId as string)
       : '';
-  const aiFailureContext =
+  const aiRequestIdentity =
+    job.type === AI_PROCESS_JOB_TYPE && aiArticleId
+      ? extractAiAttemptRequestIdentity(error, aiArticleId)
+      : null;
+  const aiFailureContext: Record<string, unknown> | undefined =
     job.type === AI_PROCESS_JOB_TYPE
-      ? buildAiFailureContext(db, aiArticleId)
+      ? aiRequestIdentity
+        ? {
+            requestIdentity: true,
+            promptHash: aiRequestIdentity.promptHash,
+            modelScope: aiRequestIdentity.modelScope,
+            configRevision: aiRequestIdentity.configRevision,
+          }
+        : {
+            identityUnavailable: true,
+          }
       : undefined;
 
   const failureResult: Record<string, unknown> = {
@@ -10831,7 +10889,13 @@ function failOrRetryJob(
       if (disposition === 'stale') {
         return 'superseded';
       }
+      const shouldSkipStaleModelCooldown =
+        job.type === AI_PROCESS_JOB_TYPE &&
+        aiRequestIdentity !== null &&
+        aiRequestIdentity.modelScope !==
+          serializePromptSnapshotModelScope(getConfiguredAiModelScope(db));
       if (
+        !shouldSkipStaleModelCooldown &&
         isAiCooldownJobType(job.type) &&
         providerRejection &&
         [400, 401, 402, 403, 404, 429].includes(providerRejection.status)
@@ -11339,7 +11403,8 @@ async function settleClaimedJobWithOutput(
     } else if (
       job.type === AI_PROCESS_JOB_TYPE &&
       payloadArticleId &&
-      disposition === 'failed'
+      disposition === 'failed' &&
+      isArticleReadyForRanking(payloadArticleId, { waveAware: true })
     ) {
       const db = getDb();
       const pendingRefresh = db

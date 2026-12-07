@@ -4762,4 +4762,227 @@ describe('article enrichment', () => {
     await processArticle(redditArticleId);
     expect(llmCalls).toBe(callsBeforeReddit + 1);
   });
+
+  it('attaches pre-call request identity on provider errors, omits identity on pre-call client errors, and preserves ready refreshes across mid-flight drift', async () => {
+    const { AiTruncationError } = await import('./client');
+    const { extractAiAttemptRequestIdentity, ProviderHttpError } =
+      await import('./provider-error');
+    const { hashPromptEquivalenceInput } = await import('./prompts');
+    const { serializePromptSnapshotModelScope } =
+      await import('./prompt-snapshots');
+    const runtime = await import('./runtime');
+    const { processArticle } = await import('./processor');
+    const { enqueueAiProcess, isArticleReadyForRanking, runDueJobs } =
+      await import('#lib/server/feed/job-queue.ts');
+    const db = testDb.db;
+    const now = Date.now();
+
+    let activeScope = {
+      providerId: 'openai',
+      modelId: 'gpt-4o-mini',
+      customBaseUrl: '',
+    };
+    vi.mocked(runtime.getConfiguredAiModelScope).mockImplementation(
+      () => activeScope,
+    );
+
+    insertTestFeed(db, {
+      id: 'feed-precall-identity',
+      url: 'https://example.com/precall-identity.xml',
+      now,
+    });
+    insertTestArticle(db, {
+      id: 'art-precall-identity',
+      feedId: 'feed-precall-identity',
+      url: 'https://example.com/precall-identity',
+      title: 'Pre-call Request Identity Story',
+      summary: 'Initial summary v1',
+      content: '<p>Initial body v1 analyzed cleanly.</p>',
+      now,
+    });
+
+    vi.mocked(runtime.getConfiguredAiClient).mockResolvedValueOnce({
+      analyzeArticleWithMeta: async () => ({
+        analysis: {
+          summary: 'Preserved ready summary v1',
+          topics: ['systems'],
+          relevanceScore: 0.86,
+        },
+        model: 'gpt-4o-mini',
+      }),
+    } as never);
+    await processArticle('art-precall-identity');
+
+    // Upgrade to v2 so the ready row needs a refresh
+    db.prepare(
+      'UPDATE articles SET content = ?, updated_at = ? WHERE id = ?',
+    ).run(
+      '<p>Upgraded body v2 entering in-flight provider call.</p>',
+      now + 1_000,
+      'art-precall-identity',
+    );
+    db.prepare(
+      "UPDATE article_ai_metadata SET processed_at = NULL, analysis_error = '' WHERE article_id = 'art-precall-identity'",
+    ).run();
+    const expectedV2Hash = hashPromptEquivalenceInput(
+      db
+        .prepare(
+          "SELECT title, author, categories, summary, content FROM articles WHERE id = 'art-precall-identity'",
+        )
+        .get() as {
+        title: string;
+        author: string | null;
+        categories: string | null;
+        summary: string | null;
+        content: string | null;
+      },
+    );
+
+    // 1. Mid-flight article edit + terminal truncation error -> carries v2 promptHash and leaves analysis_error empty
+    vi.mocked(runtime.getConfiguredAiClient).mockResolvedValueOnce({
+      analyzeArticleWithMeta: async () => {
+        db.prepare(
+          'UPDATE articles SET content = ?, updated_at = ? WHERE id = ?',
+        ).run(
+          '<p>Edited body v3 while v2 provider call was running.</p>',
+          now + 1_500,
+          'art-precall-identity',
+        );
+        throw new AiTruncationError('Truncated v2 response');
+      },
+    } as never);
+
+    let caughtEditErr: unknown;
+    try {
+      await processArticle('art-precall-identity');
+    } catch (err) {
+      caughtEditErr = err;
+    }
+    expect(caughtEditErr).toBeInstanceOf(Error);
+    expect(
+      extractAiAttemptRequestIdentity(caughtEditErr, 'art-precall-identity'),
+    ).toEqual({
+      articleId: 'art-precall-identity',
+      promptHash: expectedV2Hash,
+      modelScope: serializePromptSnapshotModelScope({
+        providerId: 'openai',
+        modelId: 'gpt-4o-mini',
+        customBaseUrl: '',
+      }),
+      configRevision: expect.any(Number),
+    });
+    expect(
+      db
+        .prepare(
+          "SELECT analysis_status, summary, analysis_error, processed_at FROM article_ai_metadata WHERE article_id = 'art-precall-identity'",
+        )
+        .get(),
+    ).toEqual({
+      analysis_status: 'ready',
+      summary: 'Preserved ready summary v1',
+      analysis_error: '',
+      processed_at: null,
+    });
+
+    // 2. Mid-flight model-scope switch + terminal ProviderHttpError(400) -> carries started modelScope and leaves analysis_error empty
+    const expectedV3Hash = hashPromptEquivalenceInput(
+      db
+        .prepare(
+          "SELECT title, author, categories, summary, content FROM articles WHERE id = 'art-precall-identity'",
+        )
+        .get() as {
+        title: string;
+        author: string | null;
+        categories: string | null;
+        summary: string | null;
+        content: string | null;
+      },
+    );
+    vi.mocked(runtime.getConfiguredAiClient).mockResolvedValueOnce({
+      analyzeArticleWithMeta: async () => {
+        activeScope = {
+          providerId: 'openai',
+          modelId: 'gpt-4.1',
+          customBaseUrl: '',
+        };
+        throw new ProviderHttpError('HTTP 400 on gpt-4o-mini', 400);
+      },
+    } as never);
+
+    let caughtModelErr: unknown;
+    try {
+      await processArticle('art-precall-identity');
+    } catch (err) {
+      caughtModelErr = err;
+    }
+    expect(
+      extractAiAttemptRequestIdentity(caughtModelErr, 'art-precall-identity'),
+    ).toEqual({
+      articleId: 'art-precall-identity',
+      promptHash: expectedV3Hash,
+      modelScope: serializePromptSnapshotModelScope({
+        providerId: 'openai',
+        modelId: 'gpt-4o-mini',
+        customBaseUrl: '',
+      }),
+      configRevision: expect.any(Number),
+    });
+    expect(
+      db
+        .prepare(
+          "SELECT analysis_error, processed_at FROM article_ai_metadata WHERE article_id = 'art-precall-identity'",
+        )
+        .get(),
+    ).toEqual({
+      analysis_error: '',
+      processed_at: null,
+    });
+
+    // 3. Error before provider call (getConfiguredAiClient throws permanent 400) -> identity unavailable, does not terminally settle ready refresh
+    vi.mocked(runtime.getConfiguredAiClient).mockRejectedValueOnce(
+      new ProviderHttpError('Pre-call client initialization failure', 400),
+    );
+    enqueueAiProcess('art-precall-identity', {
+      feedId: 'feed-precall-identity',
+      now: now + 2_000,
+    });
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, attempts, max_attempts, scheduled_at, created_at)
+       VALUES ('job-precall-idle-hold', 'ai_process', 'queued', '{"articleId":"hold"}', 0, 3, ?, ?)`,
+    ).run(now + 3_600_000, now + 2_000);
+
+    await runDueJobs({
+      now: now + 2_500,
+      maxJobs: 1,
+      types: ['ai_process'],
+    });
+    db.prepare("DELETE FROM jobs WHERE id = 'job-precall-idle-hold'").run();
+
+    const preCallFailedJob = db
+      .prepare(
+        "SELECT status, result FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = 'art-precall-identity'",
+      )
+      .get() as { status: string; result: string };
+    expect(preCallFailedJob.status).toBe('failed');
+    const preCallResult = JSON.parse(preCallFailedJob.result) as Record<
+      string,
+      unknown
+    >;
+    expect(preCallResult.identityUnavailable).toBe(true);
+    expect(preCallResult.promptHash).toBeUndefined();
+    expect(preCallResult.modelScope).toBeUndefined();
+    expect(
+      db
+        .prepare(
+          "SELECT analysis_error, processed_at FROM article_ai_metadata WHERE article_id = 'art-precall-identity'",
+        )
+        .get(),
+    ).toEqual({
+      analysis_error: '',
+      processed_at: null,
+    });
+    expect(
+      isArticleReadyForRanking('art-precall-identity', { waveAware: true }),
+    ).toBe(false);
+  });
 });

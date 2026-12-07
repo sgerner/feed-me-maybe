@@ -369,7 +369,12 @@ export function sqlAiFailedJobMatchesCurrentRefresh(
 ): string {
   const activeScopeSql = sqlActiveAiModelScope();
   return `(
-    NOT EXISTS (
+    COALESCE(
+      CASE WHEN json_valid(${jobAlias}.result) = 1
+           THEN json_extract(${jobAlias}.result, '$.identityUnavailable') END,
+      0
+    ) NOT IN (1, true)
+    AND NOT EXISTS (
       SELECT 1 FROM jobs c_after_fail
       WHERE c_after_fail.type = 'article_crawl'
         AND c_after_fail.status = 'completed'
@@ -387,8 +392,11 @@ export function sqlAiFailedJobMatchesCurrentRefresh(
     )
     AND CASE
       WHEN json_valid(${jobAlias}.result) = 1
-       AND COALESCE(json_extract(${jobAlias}.result, '$.promptHash'), '') != ''
-      THEN json_extract(${jobAlias}.result, '$.promptHash') = (
+       AND (
+         COALESCE(json_extract(${jobAlias}.result, '$.requestIdentity'), 0) IN (1, true)
+         OR COALESCE(json_extract(${jobAlias}.result, '$.promptHash'), '') != ''
+       )
+      THEN COALESCE(json_extract(${jobAlias}.result, '$.promptHash'), '') = (
         SELECT article_prompt_hash(
           a_ph.title,
           a_ph.author,
@@ -410,16 +418,24 @@ export function sqlAiFailedJobMatchesCurrentRefresh(
         WHERE a_ts.id = ${articleAlias}.id
       )
     END
-    AND (
-      COALESCE(
-        CASE WHEN json_valid(${jobAlias}.result) = 1
-             THEN json_extract(${jobAlias}.result, '$.modelScope') END,
-        ''
-      ) = ''
-      OR ${activeScopeSql} = ''
-      OR CASE WHEN json_valid(${jobAlias}.result) = 1
-              THEN json_extract(${jobAlias}.result, '$.modelScope') END = ${activeScopeSql}
-    )
+    AND CASE
+      WHEN json_valid(${jobAlias}.result) = 1
+       AND COALESCE(json_extract(${jobAlias}.result, '$.requestIdentity'), 0) IN (1, true)
+      THEN (
+        ${activeScopeSql} = ''
+        OR COALESCE(json_extract(${jobAlias}.result, '$.modelScope'), '') = ${activeScopeSql}
+      )
+      ELSE (
+        COALESCE(
+          CASE WHEN json_valid(${jobAlias}.result) = 1
+               THEN json_extract(${jobAlias}.result, '$.modelScope') END,
+          ''
+        ) = ''
+        OR ${activeScopeSql} = ''
+        OR CASE WHEN json_valid(${jobAlias}.result) = 1
+                THEN json_extract(${jobAlias}.result, '$.modelScope') END = ${activeScopeSql}
+      )
+    END
   )`;
 }
 
@@ -461,6 +477,11 @@ export function sqlArticleReadyRefreshTerminallyFailed(
           )}
           AND (
             COALESCE(
+              CASE WHEN json_valid(ai_latest_settled.result) = 1
+                   THEN json_extract(ai_latest_settled.result, '$.requestIdentity') END,
+              0
+            ) IN (1, true)
+            OR COALESCE(
               CASE WHEN json_valid(ai_latest_settled.result) = 1
                    THEN json_extract(ai_latest_settled.result, '$.modelScope') END,
               ''

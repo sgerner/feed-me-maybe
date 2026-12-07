@@ -40,6 +40,10 @@ import {
 import { withScoreMutationContext } from '#lib/server/score-history.ts';
 import { markArticleForRankingRefresh } from '#lib/server/ranking-freshness.ts';
 import { isRankingProviderConfigured } from './jev';
+import {
+  attachAiAttemptRequestIdentity,
+  type AiAttemptRequestIdentity,
+} from './provider-error';
 import { redactBoundedSecrets } from './redact';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -754,6 +758,8 @@ export async function processArticle(
       ? getConfiguredAiModelScope(db)
       : undefined,
   );
+  const startedModelScopeKey =
+    serializePromptSnapshotModelScope(startedModelScope);
 
   const { hasBodyOriginCol } = getReusableCacheSchemaCapabilities();
   const selectArticle = db.prepare(
@@ -801,6 +807,37 @@ export async function processArticle(
     summary: article.summary,
     content: article.content,
   });
+  const startedPromptHash = hashNormalizedPromptInput(currentPromptInput);
+  const doesAttemptMatchCurrentRefresh = (): boolean => {
+    if (
+      !isAiProcessingConfigured() ||
+      getAiConfigRevision(db) !== startedRevision
+    ) {
+      return false;
+    }
+    const liveModelScopeKey = serializePromptSnapshotModelScope(
+      typeof getConfiguredAiModelScope === 'function'
+        ? getConfiguredAiModelScope(db)
+        : undefined,
+    );
+    if (liveModelScopeKey !== startedModelScopeKey) {
+      return false;
+    }
+    const current = selectArticle.get(articleId) as
+      ArticleAnalysisRow | undefined;
+    if (!current) {
+      return false;
+    }
+    return (
+      hashPromptEquivalenceInput({
+        title: current.title,
+        author: current.author,
+        categories: current.categories,
+        summary: current.summary,
+        content: current.content,
+      }) === startedPromptHash
+    );
+  };
 
   let analysis: Partial<ArticleScore>;
   let model: string | undefined;
@@ -809,6 +846,7 @@ export async function processArticle(
   let selfReused = false;
   let prevSelfStatus: string | null | undefined;
   let prevRankingHash: string | undefined;
+  let requestIdentity: AiAttemptRequestIdentity | null = null;
 
   const reusableMatch = findReusableAnalysis(
     articleId,
@@ -841,7 +879,15 @@ export async function processArticle(
         );
         return;
       }
-      if (getAiConfigRevision(db) !== startedRevision) {
+      const preCallModelScopeKey = serializePromptSnapshotModelScope(
+        typeof getConfiguredAiModelScope === 'function'
+          ? getConfiguredAiModelScope(db)
+          : undefined,
+      );
+      if (
+        getAiConfigRevision(db) !== startedRevision ||
+        preCallModelScopeKey !== startedModelScopeKey
+      ) {
         return;
       }
       const input = {
@@ -851,6 +897,12 @@ export async function processArticle(
         author: article.author || '',
         publishedAge,
         categories: parsedCategories,
+      };
+      requestIdentity = {
+        articleId,
+        promptHash: startedPromptHash,
+        modelScope: startedModelScopeKey,
+        configRevision: startedRevision,
       };
       if (
         'analyzeArticleWithMeta' in client &&
@@ -871,10 +923,18 @@ export async function processArticle(
         return;
       }
       const message = truncateError(error);
-      markAnalysisFailed(articleId, 'failed', message, startedModelScope);
-      throw new Error(`AI analysis failed for ${articleId}: ${message}`, {
-        cause: error,
-      });
+      if (requestIdentity !== null && doesAttemptMatchCurrentRefresh()) {
+        markAnalysisFailed(articleId, 'failed', message, startedModelScope);
+      }
+      const wrapped = new Error(
+        `AI analysis failed for ${articleId}: ${message}`,
+        {
+          cause: error,
+        },
+      );
+      throw requestIdentity
+        ? attachAiAttemptRequestIdentity(wrapped, requestIdentity)
+        : wrapped;
     }
   }
 
@@ -886,8 +946,15 @@ export async function processArticle(
       return;
     }
     const message = 'AI provider returned no usable article analysis';
-    markAnalysisFailed(articleId, 'failed', message, startedModelScope);
-    throw new Error(`AI analysis failed for ${articleId}: ${message}`);
+    if (requestIdentity !== null && doesAttemptMatchCurrentRefresh()) {
+      markAnalysisFailed(articleId, 'failed', message, startedModelScope);
+    }
+    const emptyError = new Error(
+      `AI analysis failed for ${articleId}: ${message}`,
+    );
+    throw requestIdentity
+      ? attachAiAttemptRequestIdentity(emptyError, requestIdentity)
+      : emptyError;
   }
 
   const now = Date.now();
@@ -909,8 +976,11 @@ export async function processArticle(
       if (
         !isAiProcessingConfigured() ||
         getAiConfigRevision(db) !== startedRevision ||
-        serializePromptSnapshotModelScope(getConfiguredAiModelScope(db)) !==
-          serializePromptSnapshotModelScope(startedModelScope)
+        serializePromptSnapshotModelScope(
+          typeof getConfiguredAiModelScope === 'function'
+            ? getConfiguredAiModelScope(db)
+            : undefined,
+        ) !== startedModelScopeKey
       ) {
         return 'aborted';
       }
@@ -1234,7 +1304,12 @@ export async function processArticle(
     .immediate();
 
   if (commitOutcome === 'prompt_changed') {
-    throw new Error(`AI analysis failed for ${articleId}: ${mismatchMessage}`);
+    const mismatchError = new Error(
+      `AI analysis failed for ${articleId}: ${mismatchMessage}`,
+    );
+    throw requestIdentity
+      ? attachAiAttemptRequestIdentity(mismatchError, requestIdentity)
+      : mismatchError;
   }
   if (commitOutcome !== 'committed') return;
   if (cached || model || usage) {
