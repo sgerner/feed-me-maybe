@@ -1,5 +1,13 @@
 import { flushSync, mount, tick, unmount } from 'svelte';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+  type Mock,
+} from 'vitest';
 import {
   setInputValue,
   setupDomTestEnv,
@@ -131,7 +139,7 @@ describe('/search +page.svelte fallback, live updates, pin toggle, and undo dele
   let env: DomTestEnv;
   let mainEl: HTMLElement;
   let mounted: Record<string, unknown> | null = null;
-  let fetchMock: ReturnType<typeof vi.fn>;
+  let fetchMock: Mock<(...args: any[]) => any>;
   let reactivePage: {
     current: {
       url: URL;
@@ -261,9 +269,9 @@ describe('/search +page.svelte fallback, live updates, pin toggle, and undo dele
     });
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     if (mounted) {
-      unmount(mounted);
+      await unmount(mounted);
       mounted = null;
     }
     for (const toast of [...getToasts()]) {

@@ -15,6 +15,7 @@ import {
   expect,
   it,
   vi,
+  type Mock,
 } from 'vitest';
 
 const harness = vi.hoisted(() => {
@@ -420,9 +421,9 @@ describe('#142/#149/#249/#146 stale-fallback race, reconnect, and logout integra
   let navigatorMock: {
     onLine: boolean;
     serviceWorker: {
-      controller: { postMessage: ReturnType<typeof vi.fn> };
-      addEventListener: ReturnType<typeof vi.fn>;
-      removeEventListener: ReturnType<typeof vi.fn>;
+      controller: { postMessage: Mock<(...args: any[]) => any> };
+      addEventListener: Mock<(...args: any[]) => any>;
+      removeEventListener: Mock<(...args: any[]) => any>;
       ready: Promise<unknown>;
     };
   };

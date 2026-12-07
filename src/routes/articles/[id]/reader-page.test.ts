@@ -14,6 +14,7 @@ import {
   expect,
   it,
   vi,
+  type Mock,
 } from 'vitest';
 import {
   READER_SPEECH_DESCRIPTION_ID,
@@ -22,10 +23,10 @@ import {
 import { hasExactVisibleLabelPrefix } from '#lib/utils/toggle-button.ts';
 
 type ReaderPageTestMocks = {
-  beforeNavigate: ReturnType<typeof vi.fn>;
-  goto: ReturnType<typeof vi.fn>;
-  invalidate: ReturnType<typeof vi.fn>;
-  refreshAll: ReturnType<typeof vi.fn>;
+  beforeNavigate: Mock<(...args: any[]) => any>;
+  goto: Mock<(...args: any[]) => any>;
+  invalidate: Mock<(...args: any[]) => any>;
+  refreshAll: Mock<(...args: any[]) => any>;
   page: {
     url: URL;
     data: Record<string, unknown>;
@@ -464,7 +465,7 @@ function installReaderDom(options?: {
   > & {
     scrollHeight: number;
     clientHeight: number;
-    scrollTo: ReturnType<typeof vi.fn>;
+    scrollTo: Mock<(...args: any[]) => any>;
   };
 
   const mainEl = document.getElementById(

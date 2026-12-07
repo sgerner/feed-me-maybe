@@ -1,6 +1,6 @@
 import { parseHTML } from 'linkedom';
 import { tick } from 'svelte';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi, type Mock } from 'vitest';
 import {
   attachFocusTrap,
   getFocusableElements,
@@ -430,7 +430,7 @@ describe('focus-trap utilities', () => {
     // Disconnect opener before closing the modal
     opener.remove();
     expect(opener.isConnected).toBe(false);
-    (opener.focus as ReturnType<typeof vi.fn>).mockClear();
+    (opener.focus as Mock<(...args: any[]) => any>).mockClear();
 
     cleanup();
     expect(opener.focus).not.toHaveBeenCalled();
@@ -438,8 +438,8 @@ describe('focus-trap utilities', () => {
     expect(doc.activeElement).toBe(main);
 
     // Inert ancestor opener falls back cleanly to main
-    (main.focus as ReturnType<typeof vi.fn>).mockClear();
-    (inertOpener.focus as ReturnType<typeof vi.fn>).mockClear();
+    (main.focus as Mock<(...args: any[]) => any>).mockClear();
+    (inertOpener.focus as Mock<(...args: any[]) => any>).mockClear();
     const cleanupInert = attachFocusTrap({
       container: modal,
       initialFocus: false,
@@ -453,8 +453,8 @@ describe('focus-trap utilities', () => {
     expect(doc.activeElement).toBe(main);
 
     // Hidden ancestor opener falls back cleanly to main
-    (main.focus as ReturnType<typeof vi.fn>).mockClear();
-    (hiddenOpener.focus as ReturnType<typeof vi.fn>).mockClear();
+    (main.focus as Mock<(...args: any[]) => any>).mockClear();
+    (hiddenOpener.focus as Mock<(...args: any[]) => any>).mockClear();
     expect(restoreFocus(hiddenOpener, () => main)).toBe(true);
     expect(hiddenOpener.focus).not.toHaveBeenCalled();
     expect(main.focus).toHaveBeenCalledOnce();

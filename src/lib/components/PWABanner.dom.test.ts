@@ -12,9 +12,9 @@ describe('PWABanner restricted localStorage handling', () => {
     env = setupDomTestEnv();
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     if (mounted) {
-      unmount(mounted);
+      await unmount(mounted);
       mounted = null;
     }
     env.cleanup();
@@ -78,14 +78,14 @@ describe('PWABanner restricted localStorage handling', () => {
     );
   });
 
-  it('cleans up pending iOS reveal timer when unmounted before timeout elapses', () => {
+  it('cleans up pending iOS reveal timer when unmounted before timeout elapses', async () => {
     vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue(
       'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15',
     );
 
     mounted = mount(PWABanner, { target: env.container });
     flushSync();
-    unmount(mounted);
+    await unmount(mounted);
     mounted = null;
 
     expect(() => {

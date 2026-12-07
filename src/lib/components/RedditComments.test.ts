@@ -17,6 +17,7 @@ import {
   expect,
   it,
   vi,
+  type Mock,
 } from 'vitest';
 import {
   REDDIT_COMMENT_SORTS,
@@ -33,8 +34,8 @@ import RedditCommentsSsr from './RedditComments.svelte';
 
 type RedditCommentsTestMocks = {
   REDDIT_COMMENT_SORTS: typeof REDDIT_COMMENT_SORTS;
-  fetchWithCsrf: ReturnType<typeof vi.fn>;
-  formatContent: ReturnType<typeof vi.fn>;
+  fetchWithCsrf: Mock<(...args: any[]) => any>;
+  formatContent: Mock<(...args: any[]) => any>;
   createFocusGuard: typeof createFocusGuard;
   findElementById: typeof findElementById;
   restorePaginationFocus: typeof restorePaginationFocus;
@@ -538,10 +539,10 @@ describe('RedditComments deferred loading, bounded pagination, sorting, continua
     globalThis.__redditCommentsTestMocks = mocks;
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     stubDomGlobals(dom, installObserverMock(observers));
     if (mountedInstance) {
-      svelteClient.unmount(mountedInstance);
+      await svelteClient.unmount(mountedInstance);
       mountedInstance = null;
     }
     dom.document.body.innerHTML = '';
@@ -638,7 +639,7 @@ describe('RedditComments deferred loading, bounded pagination, sorting, continua
     expect(observers).toHaveLength(1);
     expect(observers[0]?.disconnected).toBe(false);
 
-    svelteClient.unmount(mountedInstance);
+    await svelteClient.unmount(mountedInstance);
     mountedInstance = null;
 
     expect(observers[0]?.disconnected).toBe(true);
@@ -659,7 +660,7 @@ describe('RedditComments deferred loading, bounded pagination, sorting, continua
     });
     await flushAsync();
     expect(mocks.fetchWithCsrf).toHaveBeenCalledTimes(1);
-    svelteClient.unmount(mountedInstance);
+    await svelteClient.unmount(mountedInstance);
     mountedInstance = null;
 
     // 2. Container starts within 300px preload margin of 800px viewport (top = 1050 <= 1100)
@@ -692,7 +693,7 @@ describe('RedditComments deferred loading, bounded pagination, sorting, continua
       await flushAsync();
       expect(mocks.fetchWithCsrf).toHaveBeenCalledTimes(1);
       expect(observers).toHaveLength(0);
-      svelteClient.unmount(mountedInstance);
+      await svelteClient.unmount(mountedInstance);
       mountedInstance = null;
     } finally {
       dom.HTMLElement.prototype.getBoundingClientRect = origRect;
@@ -752,7 +753,7 @@ describe('RedditComments deferred loading, bounded pagination, sorting, continua
     expect(mocks.fetchWithCsrf).toHaveBeenCalledTimes(1);
 
     // Unmount before stale response resolves, then mount fresh instance
-    svelteClient.unmount(mountedInstance);
+    await svelteClient.unmount(mountedInstance);
     mountedInstance = svelteClient.mount(RedditCommentsClient, {
       target,
       props: {

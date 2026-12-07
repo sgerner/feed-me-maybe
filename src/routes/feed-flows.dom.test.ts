@@ -7,7 +7,15 @@ import {
   unmount,
 } from 'svelte';
 import { SvelteMap } from 'svelte/reactivity';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+  type Mock,
+} from 'vitest';
 import type { FeedPreviewCandidate } from '#lib/feed-preview.ts';
 import {
   setInputValue,
@@ -2180,7 +2188,7 @@ describe('modal focus & dismissal, multi-feed onboarding, and feed settings disc
     try {
       const instances: Array<{
         url: string;
-        close: ReturnType<typeof vi.fn>;
+        close: Mock<(...args: any[]) => any>;
         onerror: (() => void) | null;
       }> = [];
       class FakeEventSource {

@@ -1,5 +1,13 @@
 import { createRawSnippet, flushSync, mount, tick, unmount } from 'svelte';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+  type Mock,
+} from 'vitest';
 import { READER_QUEUE_STORAGE_KEY } from '#lib/reader-queue.ts';
 import { getToasts, removeToast } from '#lib/stores/toast.svelte.ts';
 import { setupDomTestEnv, type DomTestEnv } from '#lib/test-utils/dom.ts';
@@ -122,7 +130,7 @@ function dispatchPointerMouseEvent(
 describe('ArticleList tab triage, b shortcut, overflow reader link, and normal click fallbacks', () => {
   let env: DomTestEnv;
   let mounted: Record<string, unknown> | null = null;
-  let windowOpenMock: ReturnType<typeof vi.fn>;
+  let windowOpenMock: Mock<(...args: any[]) => any>;
   let sessionStorageMock: Storage;
 
   beforeEach(() => {

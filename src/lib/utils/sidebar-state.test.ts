@@ -1,4 +1,12 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+  type Mock,
+} from 'vitest';
 import { parseSearchQuery } from '#lib/server/search.ts';
 import {
   parseArticleSort,
@@ -36,7 +44,7 @@ import {
 
 describe('sidebar-state utilities', () => {
   let storageMap: Map<string, string>;
-  let dispatchEventMock: ReturnType<typeof vi.fn>;
+  let dispatchEventMock: Mock<(...args: any[]) => any>;
 
   beforeEach(() => {
     storageMap = new Map<string, string>();

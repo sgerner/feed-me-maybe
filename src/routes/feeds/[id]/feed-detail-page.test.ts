@@ -14,6 +14,7 @@ import {
   expect,
   it,
   vi,
+  type Mock,
 } from 'vitest';
 import { ARTICLE_SORT_OPTIONS } from '#lib/constants/article-sort.ts';
 import {
@@ -39,15 +40,15 @@ import {
 } from '#lib/utils/toggle-button.ts';
 
 type FeedDetailMocks = {
-  goto: ReturnType<typeof vi.fn>;
-  refreshAll: ReturnType<typeof vi.fn>;
-  fetchWithCsrf: ReturnType<typeof vi.fn>;
-  syncFeed: ReturnType<typeof vi.fn>;
-  cancelFeedSync: ReturnType<typeof vi.fn>;
-  getCachedArticles: ReturnType<typeof vi.fn>;
+  goto: Mock<(...args: any[]) => any>;
+  refreshAll: Mock<(...args: any[]) => any>;
+  fetchWithCsrf: Mock<(...args: any[]) => any>;
+  syncFeed: Mock<(...args: any[]) => any>;
+  cancelFeedSync: Mock<(...args: any[]) => any>;
+  getCachedArticles: Mock<(...args: any[]) => any>;
   hasSyntheticOfflineFallback: typeof hasSyntheticOfflineFallback;
-  syncOfflineFeedAction: ReturnType<typeof vi.fn>;
-  addToast: ReturnType<typeof vi.fn>;
+  syncOfflineFeedAction: Mock<(...args: any[]) => any>;
+  addToast: Mock<(...args: any[]) => any>;
   pageStore: {
     url: URL;
     data: Record<string, unknown>;

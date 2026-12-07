@@ -13,6 +13,7 @@ import {
   expect,
   it,
   vi,
+  type Mock,
 } from 'vitest';
 import { SHORTCUT_SHELL_CONTEXT_KEY } from '#lib/utils/keyboard-shortcuts.ts';
 
@@ -49,11 +50,11 @@ interface MockUtterance {
 }
 
 type ReaderTestMocks = {
-  fetchWithCsrf: ReturnType<typeof vi.fn>;
-  goto: ReturnType<typeof vi.fn>;
-  refreshAll: ReturnType<typeof vi.fn>;
-  invalidate: ReturnType<typeof vi.fn>;
-  addToast: ReturnType<typeof vi.fn>;
+  fetchWithCsrf: Mock<(...args: any[]) => any>;
+  goto: Mock<(...args: any[]) => any>;
+  refreshAll: Mock<(...args: any[]) => any>;
+  invalidate: Mock<(...args: any[]) => any>;
+  addToast: Mock<(...args: any[]) => any>;
 };
 
 declare global {

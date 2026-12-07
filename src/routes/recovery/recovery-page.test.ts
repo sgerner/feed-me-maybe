@@ -14,6 +14,7 @@ import {
   expect,
   it,
   vi,
+  type Mock,
 } from 'vitest';
 
 const memory = vi.hoisted(() => {
@@ -103,10 +104,10 @@ type RecoveryPageMocks = {
   fetchWithCsrf: ReturnType<
     typeof vi.fn<(url: string, init?: RequestInit) => Promise<Response>>
   >;
-  addToast: ReturnType<typeof vi.fn>;
-  goto: ReturnType<typeof vi.fn>;
-  invalidate: ReturnType<typeof vi.fn>;
-  redirectToLoginOnUnauthorized: ReturnType<typeof vi.fn>;
+  addToast: Mock<(...args: any[]) => any>;
+  goto: Mock<(...args: any[]) => any>;
+  invalidate: Mock<(...args: any[]) => any>;
+  redirectToLoginOnUnauthorized: Mock<(...args: any[]) => any>;
   page: {
     url: URL;
     data: {

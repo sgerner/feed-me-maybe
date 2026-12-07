@@ -15,6 +15,7 @@ import {
   expect,
   it,
   vi,
+  type Mock,
 } from 'vitest';
 import { hasExactVisibleLabelPrefix } from '#lib/utils/toggle-button.ts';
 
@@ -282,13 +283,13 @@ interface ClientNavBundleModule {
 }
 
 type FocusGuardsClientMocks = {
-  afterNavigate: ReturnType<typeof vi.fn>;
-  beforeNavigate: ReturnType<typeof vi.fn>;
-  goto: ReturnType<typeof vi.fn>;
-  invalidate: ReturnType<typeof vi.fn>;
-  refreshAll: ReturnType<typeof vi.fn>;
-  fetchWithCsrf: ReturnType<typeof vi.fn>;
-  getCachedArticles: ReturnType<typeof vi.fn>;
+  afterNavigate: Mock<(...args: any[]) => any>;
+  beforeNavigate: Mock<(...args: any[]) => any>;
+  goto: Mock<(...args: any[]) => any>;
+  invalidate: Mock<(...args: any[]) => any>;
+  refreshAll: Mock<(...args: any[]) => any>;
+  fetchWithCsrf: Mock<(...args: any[]) => any>;
+  getCachedArticles: Mock<(...args: any[]) => any>;
 };
 
 declare global {

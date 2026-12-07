@@ -1,7 +1,15 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { parseHTML } from 'linkedom';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+  type Mock,
+} from 'vitest';
 import { extractArticleHeadings } from '#lib/utils/format.ts';
 import {
   computeActiveHeadingId,
@@ -133,8 +141,8 @@ describe('reader scroll frame coalescing', () => {
 
 describe('in-memory reading progress cache, detour freeze, and two-tab isolation', () => {
   let storageData: Map<string, string>;
-  let getItemMock: ReturnType<typeof vi.fn>;
-  let setItemMock: ReturnType<typeof vi.fn>;
+  let getItemMock: Mock<(...args: any[]) => any>;
+  let setItemMock: Mock<(...args: any[]) => any>;
 
   beforeEach(() => {
     vi.useFakeTimers();

@@ -15,6 +15,7 @@ import {
   expect,
   it,
   vi,
+  type Mock,
 } from 'vitest';
 import FeedSubscriptionForm from './FeedSubscriptionForm.svelte';
 
@@ -35,21 +36,21 @@ function createDeferred<T>(): Deferred<T> {
 }
 
 type TestMocks = {
-  goto: ReturnType<typeof vi.fn>;
-  invalidate: ReturnType<typeof vi.fn>;
-  invalidateAll: ReturnType<typeof vi.fn>;
-  refreshAll: ReturnType<typeof vi.fn>;
-  afterNavigate: ReturnType<typeof vi.fn>;
-  syncFeed: ReturnType<typeof vi.fn>;
-  syncFeeds: ReturnType<typeof vi.fn>;
-  retryFailedCrawls: ReturnType<typeof vi.fn>;
-  importOpmlWithToasts: ReturnType<typeof vi.fn>;
-  openOpmlImportPicker: ReturnType<typeof vi.fn>;
-  reconcileOpmlOfflineCache: ReturnType<typeof vi.fn>;
-  fetchWithCsrf: ReturnType<typeof vi.fn>;
-  addToast: ReturnType<typeof vi.fn>;
-  getCachedArticles: ReturnType<typeof vi.fn>;
-  onRestorePaginationFocus: ReturnType<typeof vi.fn>;
+  goto: Mock<(...args: any[]) => any>;
+  invalidate: Mock<(...args: any[]) => any>;
+  invalidateAll: Mock<(...args: any[]) => any>;
+  refreshAll: Mock<(...args: any[]) => any>;
+  afterNavigate: Mock<(...args: any[]) => any>;
+  syncFeed: Mock<(...args: any[]) => any>;
+  syncFeeds: Mock<(...args: any[]) => any>;
+  retryFailedCrawls: Mock<(...args: any[]) => any>;
+  importOpmlWithToasts: Mock<(...args: any[]) => any>;
+  openOpmlImportPicker: Mock<(...args: any[]) => any>;
+  reconcileOpmlOfflineCache: Mock<(...args: any[]) => any>;
+  fetchWithCsrf: Mock<(...args: any[]) => any>;
+  addToast: Mock<(...args: any[]) => any>;
+  getCachedArticles: Mock<(...args: any[]) => any>;
+  onRestorePaginationFocus: Mock<(...args: any[]) => any>;
   page: {
     url: URL;
     data: Record<string, unknown>;
@@ -437,7 +438,7 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
   let dom: ReturnType<typeof parseHTML>;
   const mountedInstances: Array<Record<string, unknown>> = [];
   let mocks: TestMocks;
-  let fetchMock: ReturnType<typeof vi.fn>;
+  let fetchMock: Mock<(...args: any[]) => any>;
 
   beforeAll(async () => {
     dom = createDomEnvironment();
