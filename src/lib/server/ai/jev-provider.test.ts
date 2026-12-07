@@ -1531,4 +1531,659 @@ describe('selected ranking provider', () => {
       }
     }
   });
+
+  it('parses bounded 16 KiB non-2xx JSON retry_after without Retry-After header and schedules retries + provider_cooldown_jev_process capped at 1 hour', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { DEFAULT_MAX_RETRY_DELAY_MS, ERROR_BODY_MAX_BYTES } =
+      await import('./provider-error');
+    const {
+      enqueueJevProcess,
+      getProviderCooldown,
+      JEV_PROCESS_JOB_TYPE,
+      runDueJobs,
+    } = await import('#lib/server/feed/job-queue.ts');
+    const db = getDb();
+    const fixedNow = 1_795_375_669_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(fixedNow);
+    try {
+      await insertArticle('jev-429-json-90s');
+      vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            error: {
+              message: 'Rate limit exceeded via JSON body',
+              retry_after: 90,
+            },
+          }),
+          {
+            status: 429,
+            headers: { 'content-type': 'application/json' },
+          },
+        ),
+      );
+
+      const job90 = enqueueJevProcess('jev-429-json-90s', { now: fixedNow });
+      expect(job90).not.toBeNull();
+      await runDueJobs({ now: fixedNow, types: [JEV_PROCESS_JOB_TYPE] });
+
+      const scheduledRow90 = db
+        .prepare(
+          'SELECT status, attempts, scheduled_at, error_message FROM jobs WHERE id = ?',
+        )
+        .get(job90!.id) as {
+        status: string;
+        attempts: number;
+        scheduled_at: number | null;
+        error_message: string;
+      };
+      expect(scheduledRow90.status).toBe('queued');
+      expect(scheduledRow90.attempts).toBe(1);
+      expect(scheduledRow90.scheduled_at).toBe(fixedNow + 90_000);
+      expect(scheduledRow90.error_message).toContain(
+        'Rate limit exceeded via JSON body',
+      );
+      expect(getProviderCooldown(JEV_PROCESS_JOB_TYPE, db, fixedNow)).toBe(
+        fixedNow + 90_000,
+      );
+
+      // Verify oversized non-2xx streaming error bodies stop reading at the 16 KiB bound
+      db.prepare(
+        "DELETE FROM app_settings WHERE key = 'provider_cooldown_jev_process'",
+      ).run();
+      await insertArticle('jev-503-oversized-stream');
+      let streamedBytes = 0;
+      let streamCanceled = false;
+      vi.spyOn(globalThis, 'fetch').mockImplementationOnce(async () => {
+        const body = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            const filler = new Uint8Array(8192).fill(65);
+            streamedBytes += filler.byteLength;
+            controller.enqueue(filler);
+          },
+          cancel() {
+            streamCanceled = true;
+          },
+        });
+        return new Response(body, {
+          status: 503,
+          headers: { 'content-type': 'text/plain' },
+        });
+      });
+
+      const jobStream = enqueueJevProcess('jev-503-oversized-stream', {
+        now: fixedNow,
+      });
+      expect(jobStream).not.toBeNull();
+      await runDueJobs({ now: fixedNow, types: [JEV_PROCESS_JOB_TYPE] });
+      expect(streamCanceled).toBe(true);
+      expect(streamedBytes).toBeLessThanOrEqual(ERROR_BODY_MAX_BYTES + 16_384);
+
+      // Clear cooldown and verify oversized JSON retry_after is capped at 1 hour
+      db.prepare(
+        "DELETE FROM app_settings WHERE key = 'provider_cooldown_jev_process'",
+      ).run();
+      await insertArticle('jev-429-json-capped');
+      vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            error: {
+              message: 'Daily quota exhausted',
+              retry_after: 86_400,
+            },
+          }),
+          {
+            status: 429,
+            headers: { 'content-type': 'application/json' },
+          },
+        ),
+      );
+
+      const jobCapped = enqueueJevProcess('jev-429-json-capped', {
+        now: fixedNow,
+      });
+      expect(jobCapped).not.toBeNull();
+      await runDueJobs({ now: fixedNow, types: [JEV_PROCESS_JOB_TYPE] });
+
+      const scheduledRowCapped = db
+        .prepare('SELECT status, attempts, scheduled_at FROM jobs WHERE id = ?')
+        .get(jobCapped!.id) as {
+        status: string;
+        attempts: number;
+        scheduled_at: number | null;
+      };
+      expect(scheduledRowCapped.status).toBe('queued');
+      expect(scheduledRowCapped.attempts).toBe(1);
+      expect(scheduledRowCapped.scheduled_at).toBe(
+        fixedNow + DEFAULT_MAX_RETRY_DELAY_MS,
+      );
+      expect(getProviderCooldown(JEV_PROCESS_JOB_TYPE, db, fixedNow)).toBe(
+        fixedNow + DEFAULT_MAX_RETRY_DELAY_MS,
+      );
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it('redacts ranking API keys and credentials from articles.jev_error and jobs.error_message on non-2xx and HTTP 200 inline errors', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { enqueueJevProcess, JEV_PROCESS_JOB_TYPE, runDueJobs } =
+      await import('#lib/server/feed/job-queue.ts');
+    const db = getDb();
+    const customJevSecret = 'jev-plain-secret-key-987654';
+    process.env.JEV_API_KEY = customJevSecret;
+    const fixedNow = 1_795_375_669_000;
+
+    const cases: Array<{ id: string; status: number; body: unknown }> = [
+      {
+        id: 'redact-non-2xx',
+        status: 401,
+        body: {
+          error: {
+            message: `Invalid key ${customJevSecret} with Bearer live_tok_123456, sk-liveSecretKey999999, and https://api.typesafe.ai/v1?api_key=urlsecret99`,
+          },
+        },
+      },
+      {
+        id: 'redact-200-top-error',
+        status: 200,
+        body: {
+          error: {
+            code: 403,
+            message: `Forbidden key ${customJevSecret} and Authorization: Token secret_tok_abc`,
+          },
+          answers: { would_open: { noul: 0.91 } },
+        },
+      },
+      {
+        id: 'redact-200-question-error',
+        status: 200,
+        body: {
+          answers: {
+            would_open: {
+              error: `Question failed for ${customJevSecret} and sk-questionSecret12345`,
+              noul: 0.75,
+            },
+          },
+        },
+      },
+    ];
+
+    for (const testCase of cases) {
+      db.prepare(
+        "DELETE FROM app_settings WHERE key = 'provider_cooldown_jev_process'",
+      ).run();
+      await insertArticle(testCase.id);
+      vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+        new Response(JSON.stringify(testCase.body), {
+          status: testCase.status,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+
+      const job = enqueueJevProcess(testCase.id, { now: fixedNow });
+      expect(job).not.toBeNull();
+      await runDueJobs({ now: fixedNow, types: [JEV_PROCESS_JOB_TYPE] });
+
+      const articleRow = db
+        .prepare('SELECT jev_score, jev_error FROM articles WHERE id = ?')
+        .get(testCase.id) as { jev_score: number | null; jev_error: string };
+      const jobRow = db
+        .prepare('SELECT status, error_message FROM jobs WHERE id = ?')
+        .get(job!.id) as { status: string; error_message: string };
+
+      expect(articleRow.jev_score).toBeNull();
+      expect(articleRow.jev_error).toContain('[REDACTED]');
+      expect(jobRow.error_message).toContain('[REDACTED]');
+      for (const leaked of [
+        customJevSecret,
+        'live_tok_123456',
+        'sk-liveSecretKey999999',
+        'urlsecret99',
+        'secret_tok_abc',
+        'sk-questionSecret12345',
+      ]) {
+        expect(articleRow.jev_error).not.toContain(leaked);
+        expect(jobRow.error_message).not.toContain(leaked);
+      }
+    }
+  });
+
+  it('fails permanently on attempt 1 for HTTP 200 inline 400/401/402/403/answers.would_open.error and sets provider_cooldown_jev_process for inline 400/401/402/403/404/429', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const {
+      enqueueJevProcess,
+      getProviderCooldown,
+      JEV_PROCESS_JOB_TYPE,
+      runDueJobs,
+    } = await import('#lib/server/feed/job-queue.ts');
+    const db = getDb();
+    const fixedNow = 1_795_375_669_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(fixedNow);
+
+    try {
+      const permanentCases: Array<{
+        id: string;
+        payload: unknown;
+        expectCooldown: boolean;
+      }> = [
+        {
+          id: 'inline-200-400',
+          payload: {
+            error: { code: 400, message: 'Malformed question schema' },
+            answers: { would_open: { noul: 0.8 } },
+          },
+          expectCooldown: true,
+        },
+        {
+          id: 'inline-200-401',
+          payload: {
+            error: { status: 401, message: 'Invalid credentials' },
+            answers: { would_open: { noul: 0.8 } },
+          },
+          expectCooldown: true,
+        },
+        {
+          id: 'inline-200-402',
+          payload: {
+            error: { code: 402, message: 'Insufficient credits' },
+            answers: { would_open: { noul: 0.8 } },
+          },
+          expectCooldown: true,
+        },
+        {
+          id: 'inline-200-403',
+          payload: {
+            errors: [{ status: 403, message: 'Account suspended' }],
+            answers: { would_open: { noul: 0.8 } },
+          },
+          expectCooldown: true,
+        },
+        {
+          id: 'inline-200-404',
+          payload: {
+            error: { code: 404, message: 'Model jev-latest not found' },
+            answers: { would_open: { noul: 0.8 } },
+          },
+          expectCooldown: true,
+        },
+        {
+          id: 'inline-200-would-open-err',
+          payload: {
+            answers: {
+              would_open: {
+                error: { message: 'Question evaluation rejected' },
+                noul: 0.8,
+              },
+            },
+          },
+          expectCooldown: false,
+        },
+      ];
+
+      for (const testCase of permanentCases) {
+        db.prepare(
+          "DELETE FROM app_settings WHERE key = 'provider_cooldown_jev_process'",
+        ).run();
+        await insertArticle(testCase.id);
+        vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+          new Response(JSON.stringify(testCase.payload), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }),
+        );
+
+        const job = enqueueJevProcess(testCase.id, { now: fixedNow });
+        expect(job).not.toBeNull();
+        await runDueJobs({ now: fixedNow, types: [JEV_PROCESS_JOB_TYPE] });
+
+        const jobRow = db
+          .prepare('SELECT status, attempts FROM jobs WHERE id = ?')
+          .get(job!.id) as { status: string; attempts: number };
+        expect(jobRow.status).toBe('failed');
+        expect(jobRow.attempts).toBe(1);
+
+        const cooldown = getProviderCooldown(
+          JEV_PROCESS_JOB_TYPE,
+          db,
+          fixedNow,
+        );
+        if (testCase.expectCooldown) {
+          expect(cooldown).toBe(fixedNow + 60_000);
+        } else {
+          expect(cooldown).toBe(0);
+        }
+      }
+
+      // HTTP 200 inline 429 sets provider_cooldown_jev_process and retries instead of failing permanently
+      db.prepare(
+        "DELETE FROM app_settings WHERE key = 'provider_cooldown_jev_process'",
+      ).run();
+      await insertArticle('inline-200-429');
+      vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            error: {
+              code: 429,
+              message: 'Inline rate limit exceeded',
+              retry_after: 120,
+            },
+          }),
+          {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          },
+        ),
+      );
+
+      const rateLimitedJob = enqueueJevProcess('inline-200-429', {
+        now: fixedNow,
+      });
+      expect(rateLimitedJob).not.toBeNull();
+      await runDueJobs({ now: fixedNow, types: [JEV_PROCESS_JOB_TYPE] });
+
+      const rateLimitedRow = db
+        .prepare('SELECT status, attempts, scheduled_at FROM jobs WHERE id = ?')
+        .get(rateLimitedJob!.id) as {
+        status: string;
+        attempts: number;
+        scheduled_at: number | null;
+      };
+      expect(rateLimitedRow.status).toBe('queued');
+      expect(rateLimitedRow.attempts).toBe(1);
+      expect(rateLimitedRow.scheduled_at).toBe(fixedNow + 120_000);
+      expect(getProviderCooldown(JEV_PROCESS_JOB_TYPE, db, fixedNow)).toBe(
+        fixedNow + 120_000,
+      );
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it('records processed:false and skipped:true on mid-flight auto-hide and feed pause aborts while direct processJevArticle resolves to undefined, and backfills after auto-hide decay or feed resume', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { processJevArticle } = await import('./jev');
+    const { enqueueJevBackfill, JEV_PROCESS_JOB_TYPE, runDueJobs } =
+      await import('#lib/server/feed/job-queue.ts');
+    const { applyPreferenceModelToArticles, reconcileAutoHiddenArticles } =
+      await import('#lib/server/preferences.ts');
+    const { recordInteraction } = await import('#lib/server/interactions.ts');
+    const { reconcileResumedFeeds } =
+      await import('#lib/server/feed/resume.ts');
+    const { pruneOperationalHistory } = await import('#lib/server/logging.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    // 1. Direct processJevArticle call still resolves to undefined on mid-flight auto-hide
+    await insertArticle('direct-autohide-race');
+    let resolveDirectFetch!: (response: Response) => void;
+    vi.spyOn(globalThis, 'fetch').mockImplementationOnce(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveDirectFetch = resolve;
+        }),
+    );
+    const directPromise = processJevArticle('direct-autohide-race');
+    await vi.waitFor(() => expect(resolveDirectFetch).toBeTypeOf('function'));
+    db.prepare('UPDATE articles SET hidden = 1 WHERE id = ?').run(
+      'direct-autohide-race',
+    );
+    resolveDirectFetch(
+      new Response(
+        JSON.stringify({ answers: { would_open: { noul: 0.88 } } }),
+        { status: 200 },
+      ),
+    );
+    expect(await directPromise).toBeUndefined();
+    expect(
+      db
+        .prepare('SELECT jev_score FROM articles WHERE id = ?')
+        .get('direct-autohide-race'),
+    ).toEqual({ jev_score: null });
+
+    // Remove the hidden test article so backfill focuses on the worker scenarios
+    db.prepare('DELETE FROM articles WHERE id = ?').run('direct-autohide-race');
+
+    // 2. Mid-flight auto-hide during backfill job records { processed: false, skipped: true },
+    //    allows pruneOperationalHistory to prune expired skipped tombstones, and scores after preference decay
+    db.prepare(
+      `INSERT INTO articles
+         (id, feed_id, url, title, summary, content, categories, jev_score,
+          heuristic_score, combined_score, fetched_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 50, 50, ?, ?, ?)`,
+    ).run(
+      'backfill-autohide-decay',
+      'provider-feed',
+      'https://example.com/backfill-autohide-decay',
+      'Crypto Hype Story',
+      'Summary about speculative tokens.',
+      'Detailed body about speculative tokens.',
+      JSON.stringify(['crypto', 'nft']),
+      now,
+      now,
+      now,
+    );
+
+    expect(enqueueJevBackfill({ limit: 10, now })).toBe(1);
+    const autoHideBackfillJob = db
+      .prepare(
+        "SELECT id FROM jobs WHERE type = 'jev_process' AND json_extract(payload, '$.articleId') = ?",
+      )
+      .get('backfill-autohide-decay') as { id: string };
+
+    let resolveAutoHideFetch!: (response: Response) => void;
+    vi.spyOn(globalThis, 'fetch').mockImplementationOnce(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveAutoHideFetch = resolve;
+        }),
+    );
+
+    const pendingAutoHideRun = runDueJobs({
+      now,
+      types: [JEV_PROCESS_JOB_TYPE],
+    });
+    await vi.waitFor(() => expect(resolveAutoHideFetch).toBeTypeOf('function'));
+
+    // Trigger real auto-hide mid-flight via thumbs_down interactions on matching categories
+    db.prepare(
+      'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+    ).run(
+      'seed-neg-feed',
+      'https://seed-neg.example/rss',
+      'Seed Neg',
+      now,
+      now,
+    );
+    for (let i = 0; i < 12; i += 1) {
+      const seedId = `seed-neg-${i}`;
+      db.prepare(
+        `INSERT INTO articles
+           (id, feed_id, url, title, summary, content, categories, fetched_at, created_at, updated_at)
+         VALUES (?, 'seed-neg-feed', ?, ?, 'Speculative tokens', 'Speculative tokens', ?, ?, ?, ?)`,
+      ).run(
+        seedId,
+        `https://seed-neg.example/${i}`,
+        `Crypto Hype ${i}`,
+        JSON.stringify(['crypto', 'nft']),
+        now - i,
+        now,
+        now,
+      );
+      recordInteraction(seedId, 'thumbs_down');
+    }
+    const hiddenSet = applyPreferenceModelToArticles(
+      ['backfill-autohide-decay'],
+      { now },
+    );
+    expect(
+      hiddenSet.has('backfill-autohide-decay') ||
+        (
+          db
+            .prepare('SELECT hidden FROM articles WHERE id = ?')
+            .get('backfill-autohide-decay') as { hidden: number }
+        ).hidden === 1,
+    ).toBe(true);
+
+    resolveAutoHideFetch(
+      new Response(
+        JSON.stringify({ answers: { would_open: { noul: 0.72 } } }),
+        { status: 200 },
+      ),
+    );
+    await pendingAutoHideRun;
+
+    const skippedAutoHideRow = db
+      .prepare('SELECT status, result FROM jobs WHERE id = ?')
+      .get(autoHideBackfillJob.id) as { status: string; result: string };
+    expect(skippedAutoHideRow.status).toBe('completed');
+    expect(JSON.parse(skippedAutoHideRow.result)).toEqual({
+      articleId: 'backfill-autohide-decay',
+      processed: false,
+      skipped: true,
+    });
+    expect(
+      db
+        .prepare('SELECT jev_score, hidden FROM articles WHERE id = ?')
+        .get('backfill-autohide-decay'),
+    ).toEqual({ jev_score: null, hidden: 1 });
+
+    // Advance 365 days (> 8 half-lives) so reconcileAutoHiddenArticles naturally decays negative strength and unhides the article
+    const afterDecayNow = now + 365 * 24 * 60 * 60 * 1000;
+    expect(reconcileAutoHiddenArticles({ now: afterDecayNow })).toBe(1);
+    expect(
+      db
+        .prepare('SELECT hidden, jev_score FROM articles WHERE id = ?')
+        .get('backfill-autohide-decay'),
+    ).toEqual({ hidden: 0, jev_score: null });
+
+    // Skipped backfill completion must NOT act as a tombstone: enqueueJevBackfill queues and scores it
+    expect(enqueueJevBackfill({ limit: 10, now: afterDecayNow + 1_000 })).toBe(
+      1,
+    );
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({ answers: { would_open: { noul: 0.64 } } }),
+        { status: 200 },
+      ),
+    );
+    await runDueJobs({
+      now: afterDecayNow + 1_000,
+      types: [JEV_PROCESS_JOB_TYPE],
+    });
+    expect(
+      db
+        .prepare('SELECT jev_score FROM articles WHERE id = ?')
+        .get('backfill-autohide-decay'),
+    ).toEqual({ jev_score: 0.64 });
+
+    // 3. Mid-flight feed pause records { processed: false, skipped: true },
+    //    does not block pruneOperationalHistory when expired, and scores after feed resume
+    const pauseNow = afterDecayNow + 2_000;
+    await insertArticle('backfill-feed-pause');
+    expect(enqueueJevBackfill({ limit: 10, now: pauseNow })).toBe(1);
+    const pauseBackfillJob = db
+      .prepare(
+        "SELECT id FROM jobs WHERE type = 'jev_process' AND json_extract(payload, '$.articleId') = ?",
+      )
+      .get('backfill-feed-pause') as { id: string };
+
+    let resolvePauseFetch!: (response: Response) => void;
+    vi.spyOn(globalThis, 'fetch').mockImplementationOnce(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolvePauseFetch = resolve;
+        }),
+    );
+
+    const pendingPauseRun = runDueJobs({
+      now: pauseNow,
+      types: [JEV_PROCESS_JOB_TYPE],
+    });
+    await vi.waitFor(() => expect(resolvePauseFetch).toBeTypeOf('function'));
+
+    // Pause the feed mid-flight
+    db.prepare('UPDATE feeds SET enabled = 0 WHERE id = ?').run(
+      'provider-feed',
+    );
+    resolvePauseFetch(
+      new Response(
+        JSON.stringify({ answers: { would_open: { noul: 0.93 } } }),
+        { status: 200 },
+      ),
+    );
+    await pendingPauseRun;
+
+    const skippedPauseRow = db
+      .prepare('SELECT status, result FROM jobs WHERE id = ?')
+      .get(pauseBackfillJob.id) as { status: string; result: string };
+    expect(skippedPauseRow.status).toBe('completed');
+    expect(JSON.parse(skippedPauseRow.result)).toEqual({
+      articleId: 'backfill-feed-pause',
+      processed: false,
+      skipped: true,
+    });
+    expect(
+      db
+        .prepare('SELECT jev_score FROM articles WHERE id = ?')
+        .get('backfill-feed-pause'),
+    ).toEqual({ jev_score: null });
+
+    // Re-enable feed: reconcileResumedFeeds and enqueueJevBackfill ignore the skipped completion and score the article
+    db.prepare('UPDATE feeds SET enabled = 1 WHERE id = ?').run(
+      'provider-feed',
+    );
+    reconcileResumedFeeds(['provider-feed'], { now: pauseNow + 1_000 });
+
+    // If the skipped job is aged past operational retention, pruneOperationalHistory deletes it even while unscored,
+    // while retaining a genuinely processed backfill tombstone on an unscored article
+    const expiredTs = pauseNow - 60 * 24 * 60 * 60 * 1000;
+    await insertArticle('real-tombstone-article');
+    db.prepare(
+      `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, completed_at, created_at)
+       VALUES (?, 'jev_process', 'completed', ?, ?, 1, 4, ?, ?)`,
+    ).run(
+      'real-backfill-tombstone',
+      JSON.stringify({
+        articleId: 'real-tombstone-article',
+        feedId: 'provider-feed',
+        backfill: true,
+      }),
+      JSON.stringify({
+        articleId: 'real-tombstone-article',
+        processed: true,
+      }),
+      expiredTs,
+      expiredTs,
+    );
+    db.prepare(
+      'UPDATE jobs SET created_at = ?, completed_at = ? WHERE id = ?',
+    ).run(expiredTs, expiredTs, pauseBackfillJob.id);
+    pruneOperationalHistory(pauseNow + 1_000);
+    expect(
+      db.prepare('SELECT id FROM jobs WHERE id = ?').get(pauseBackfillJob.id),
+    ).toBeUndefined();
+    expect(
+      db
+        .prepare('SELECT id FROM jobs WHERE id = ?')
+        .get('real-backfill-tombstone'),
+    ).toEqual({ id: 'real-backfill-tombstone' });
+
+    // Ensure a backfill or resume-queued jev_process job runs and stores the score
+    enqueueJevBackfill({ limit: 10, now: pauseNow + 1_000 });
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({ answers: { would_open: { noul: 0.81 } } }),
+        { status: 200 },
+      ),
+    );
+    await runDueJobs({
+      now: pauseNow + 1_000,
+      types: [JEV_PROCESS_JOB_TYPE],
+    });
+    expect(
+      db
+        .prepare('SELECT jev_score FROM articles WHERE id = ?')
+        .get('backfill-feed-pause'),
+    ).toEqual({ jev_score: 0.81 });
+  });
 });

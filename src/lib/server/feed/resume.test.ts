@@ -4411,4 +4411,133 @@ describe('synchronous feed resume reconciliation', () => {
       },
     ]);
   });
+
+  it('ignores skipped and processed:false completed jev_process jobs in scored_at_current_state and has_completed_jev_job on resume', async () => {
+    const prevJevKey = process.env.JEV_API_KEY;
+    const prevTypesafeKey = process.env.TYPESAFE_API_KEY;
+    const prevSubqKey = process.env.SUBQ_API_KEY;
+    process.env.JEV_API_KEY = '';
+    process.env.TYPESAFE_API_KEY = '';
+    process.env.SUBQ_API_KEY = '';
+    try {
+      const { getDb } = await import('#lib/server/db/index.ts');
+      const { reconcileResumedFeeds } = await import('./resume');
+      const db = getDb();
+      const t0 = 1_700_600_000_000;
+      const feedbackTs = t0 + 10_000;
+
+      db.prepare(
+        "DELETE FROM app_settings WHERE key IN ('ranking_feedback_revision', 'ranking_provider_revision')",
+      ).run();
+
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at)
+         VALUES ('feed-skip-jev', 'https://skip-jev.example/rss', 'Skip Jev Feed', 1, 0, ?, ?)`,
+      ).run(t0, t0);
+
+      // 1. Unscored visible article with a prior skipped completed jev_process job:
+      //    when ranking is unconfigured and no feedback exists yet, has_completed_jev_job
+      //    must be 0 so it does not insert a blocking ranking_refresh_queue entry.
+      db.prepare(
+        `INSERT INTO articles
+           (id, feed_id, url, title, summary, content, body_origin, read, hidden,
+            jev_score, heuristic_score, combined_score, fetched_at, created_at, updated_at)
+         VALUES ('unscored-skipped-jev', 'feed-skip-jev', 'https://skip-jev.example/1',
+                 'Unscored After Pause', 'Summary', 'Full article text.', 'full', 0, 0,
+                 NULL, 55, 55, ?, ?, ?)`,
+      ).run(t0, t0, t0);
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, completed_at, created_at)
+         VALUES ('job-skip-unscored', 'jev_process', 'completed', ?, ?, 1, 4, ?, ?)`,
+      ).run(
+        JSON.stringify({
+          articleId: 'unscored-skipped-jev',
+          feedId: 'feed-skip-jev',
+          backfill: true,
+        }),
+        JSON.stringify({
+          articleId: 'unscored-skipped-jev',
+          processed: false,
+          skipped: true,
+        }),
+        t0 + 1_000,
+        t0 + 1_000,
+      );
+
+      const unconfiguredResume = reconcileResumedFeeds(['feed-skip-jev'], {
+        now: t0 + 2_000,
+        enqueueFetch: false,
+        db,
+      });
+      expect(unconfiguredResume.refreshesQueued).toBe(0);
+
+      // 2. Now enable ranking and add a stale scored article at tie timestamp
+      //    whose only rev-2 job was skipped: scored_at_current_state must ignore it.
+      process.env.JEV_API_KEY = 'test-jev-resume-key';
+      db.prepare(
+        `INSERT INTO articles
+           (id, feed_id, url, title, summary, content, body_origin, read, hidden,
+            jev_score, jev_processed_at, heuristic_score, combined_score, fetched_at, created_at, updated_at)
+         VALUES ('tie-stale-skipped', 'feed-skip-jev', 'https://skip-jev.example/2',
+                 'Tie Stale With Skipped Job', 'Summary', 'Full article text.', 'full', 0, 0,
+                 0.91, ?, 55, 84, ?, ?, ?)`,
+      ).run(feedbackTs, t0, t0, t0);
+      db.prepare(
+        `INSERT INTO app_settings (key, value, updated_at)
+         VALUES ('ranking_feedback_revision', '2', ?)
+         ON CONFLICT(key) DO UPDATE SET value = '2', updated_at = excluded.updated_at`,
+      ).run(feedbackTs);
+      db.prepare(
+        `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+         VALUES ('ui-fb-skip', 'unscored-skipped-jev', 'open', ?, '{}')`,
+      ).run(feedbackTs);
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, completed_at, created_at)
+         VALUES ('job-tie-skipped', 'jev_process', 'completed', ?, ?, 1, 4, ?, ?)`,
+      ).run(
+        JSON.stringify({
+          articleId: 'tie-stale-skipped',
+          feedId: 'feed-skip-jev',
+        }),
+        JSON.stringify({
+          articleId: 'tie-stale-skipped',
+          processed: false,
+          skipped: true,
+          feedbackRevision: 2,
+          feedbackTimestamp: feedbackTs,
+        }),
+        feedbackTs,
+        feedbackTs,
+      );
+
+      const resumed = reconcileResumedFeeds(['feed-skip-jev'], {
+        now: feedbackTs + 5_000,
+        enqueueFetch: false,
+        db,
+      });
+
+      expect(resumed.staleScoresCleared).toBe(1);
+      expect(resumed.refreshesQueued).toBe(2);
+      expect(
+        db
+          .prepare('SELECT jev_score FROM articles WHERE id = ?')
+          .pluck()
+          .get('tie-stale-skipped'),
+      ).toBeNull();
+
+      const refreshQueueArticles = db
+        .prepare('SELECT article_id FROM ranking_refresh_queue')
+        .pluck()
+        .all() as string[];
+      expect(refreshQueueArticles).toContain('unscored-skipped-jev');
+      expect(refreshQueueArticles).toContain('tie-stale-skipped');
+    } finally {
+      if (prevJevKey === undefined) delete process.env.JEV_API_KEY;
+      else process.env.JEV_API_KEY = prevJevKey;
+      if (prevTypesafeKey === undefined) delete process.env.TYPESAFE_API_KEY;
+      else process.env.TYPESAFE_API_KEY = prevTypesafeKey;
+      if (prevSubqKey === undefined) delete process.env.SUBQ_API_KEY;
+      else process.env.SUBQ_API_KEY = prevSubqKey;
+    }
+  });
 });
