@@ -24,6 +24,21 @@ function stripTrailingUrlPunctuation(candidate: string): string {
   return trimmed;
 }
 
+export function sanitizeExternalHttpUrl(rawUrl: unknown): string | null {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return null;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    parsed.username = '';
+    parsed.password = '';
+    return parsed.href;
+  } catch {
+    return null;
+  }
+}
+
 export function sanitizeDisplayHttpUrl(
   rawUrl: string | null | undefined,
 ): string | null {

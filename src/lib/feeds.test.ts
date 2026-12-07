@@ -23,6 +23,7 @@ import {
   formatSavedBookmarkDeleteWarning,
   getFeedSyncAnnouncement,
   importOpmlWithToasts,
+  isDormantFeed,
   isErroredFeed,
   openOpmlImportPicker,
   reconcileOpmlOfflineCache,
@@ -31,6 +32,7 @@ import {
   syncFeed,
   syncFeeds,
 } from './feeds';
+import { sanitizeExternalHttpUrl } from './redirect-banner';
 
 type MockFileInput = {
   type: string;
@@ -1336,5 +1338,50 @@ describe('unified feed sync, URL, dialog, and health helpers', () => {
         last_fetch_status: 'error',
       }),
     ).toBe(true);
+  });
+
+  it('resolves dormant feed display status and sanitizes external publisher URLs', () => {
+    expect(
+      resolveFeedDisplayStatus({ enabled: 1, health_status: 'dormant' }),
+    ).toBe('dormant');
+    expect(
+      resolveFeedDisplayStatus({
+        enabled: 1,
+        is_dormant: true,
+        last_fetch_status: 'success',
+      }),
+    ).toBe('dormant');
+    expect(
+      isDormantFeed({
+        enabled: 1,
+        health_status: 'dormant',
+      }),
+    ).toBe(true);
+    expect(
+      isDormantFeed({
+        enabled: 0,
+        health_status: 'dormant',
+      }),
+    ).toBe(false);
+    expect(
+      isDormantFeed({
+        enabled: 1,
+        poll_suspended_reason: 'gone_410',
+        health_status: 'dormant',
+      }),
+    ).toBe(false);
+
+    expect(
+      sanitizeExternalHttpUrl('https://alice:hunter2@publisher.example/blog'),
+    ).toBe('https://publisher.example/blog');
+    expect(sanitizeExternalHttpUrl('http://publisher.example/news')).toBe(
+      'http://publisher.example/news',
+    );
+    expect(sanitizeExternalHttpUrl('javascript:alert(1)')).toBeNull();
+    expect(
+      sanitizeExternalHttpUrl('data:text/html,<script>alert(1)</script>'),
+    ).toBeNull();
+    expect(sanitizeExternalHttpUrl('file:///etc/passwd')).toBeNull();
+    expect(sanitizeExternalHttpUrl('')).toBeNull();
   });
 });

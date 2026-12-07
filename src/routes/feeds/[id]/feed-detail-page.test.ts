@@ -2613,4 +2613,157 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
     expect(drawer.querySelector('#selector-preview-save-error')).toBeNull();
     expect(modalRemoveInput.getAttribute('aria-invalid')).toBeNull();
   });
+  it('sanitizes publisher site_url and HTML description, displays quiet-poll backoff and next check, and renders up to 15 redacted sync history logs', async () => {
+    const { createTestDb } = await import('#lib/server/db/test-db.ts');
+    const { protectFeedSecret } = await import('#lib/server/feed-auth.ts');
+    const { load: loadFeedDetail } = await import('./+page.server');
+    const testDb = createTestDb('feed-detail-diag-');
+    try {
+      const db = testDb.db;
+      const now = Date.now();
+      const dayMs = 24 * 60 * 60 * 1000;
+
+      db.prepare(
+        `INSERT OR REPLACE INTO feeds (
+           id, url, title, description, site_url, category, enabled,
+           poll_interval_mins, fetch_count_since_change,
+           auth_username, auth_password, cookie_header,
+           error_count, last_fetch_status, last_fetch_at, last_error,
+           created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, 'Systems', 1, 15, 55, 'reader', ?, ?, 0, 'success', ?, '', ?, ?)`,
+      ).run(
+        'feed-diag-1',
+        'https://diag.example.com/rss.xml',
+        'Diagnostics Weekly',
+        '<p>Deep <strong>distributed</strong> systems notes &amp; benchmarks.</p>',
+        'https://leakeduser:leakedpass@diag.example.com/publications',
+        protectFeedSecret('SuperSecretFeedPass!'),
+        protectFeedSecret('sid=SuperSecretCookieVal'),
+        now - 10 * 60_000,
+        now - 45 * dayMs,
+        now,
+      );
+
+      // Insert 18 fetch logs; verify load caps at 15 and redacts credentials/headers
+      for (let i = 1; i <= 18; i += 1) {
+        const ts = now - (19 - i) * 60_000;
+        const isErr = i === 17;
+        const rawErr = isErr
+          ? 'Upstream 403 at https://reader:SuperSecretFeedPass!@diag.example.com/rss.xml (Cookie: sid=SuperSecretCookieVal) Authorization: Bearer tok_secret_555'
+          : null;
+        db.prepare(
+          `INSERT INTO feed_fetch_logs (
+             id, feed_id, status, articles_found, articles_new, error_message, started_at, completed_at, created_at
+           ) VALUES (?, 'feed-diag-1', ?, ?, ?, ?, ?, ?, ?)`,
+        ).run(
+          `diag-log-${i}`,
+          isErr ? 'error' : 'success',
+          12,
+          i % 4,
+          rawErr,
+          ts - 400,
+          ts,
+          ts,
+        );
+      }
+
+      const loaded = (await loadFeedDetail({
+        locals: { sessionId: 'test-session' },
+        params: { id: 'feed-diag-1' },
+        url: new URL('http://localhost/feeds/feed-diag-1'),
+      } as unknown as Parameters<typeof loadFeedDetail>[0])) as {
+        feed: Record<string, unknown>;
+        feedHealth: Record<string, unknown>;
+        fetchLogs: Array<{
+          id: string;
+          status: string;
+          articlesFound: number;
+          articlesNew: number;
+          errorMessage: string;
+          startedAt: number | null;
+          completedAt: number | null;
+          createdAt: number;
+        }>;
+        snapshotAt: number;
+      };
+
+      expect(loaded.feed.site_url).toBe(
+        'https://diag.example.com/publications',
+      );
+      expect(loaded.feed.description).toBe(
+        'Deep distributed systems notes & benchmarks.',
+      );
+      expect(loaded.feedHealth).toMatchObject({
+        status: 'dormant',
+        effectivePollIntervalMins: 60,
+        quietBackoffMultiplier: 4,
+      });
+      expect(loaded.fetchLogs).toHaveLength(15);
+      expect(loaded.fetchLogs[0]?.id).toBe('diag-log-18');
+      expect(loaded.fetchLogs[1]?.errorMessage).not.toContain(
+        'SuperSecretFeedPass!',
+      );
+      expect(loaded.fetchLogs[1]?.errorMessage).not.toContain(
+        'SuperSecretCookieVal',
+      );
+      expect(loaded.fetchLogs[1]?.errorMessage).not.toContain('tok_secret_555');
+
+      const target = mountFeedDetail({
+        feedId: 'feed-diag-1',
+        feed: loaded.feed,
+        feedHealth: loaded.feedHealth,
+        fetchLogs: loaded.fetchLogs,
+        snapshotAt: loaded.snapshotAt,
+      });
+      await flushUi();
+
+      expect(target.textContent).toContain(
+        'Deep distributed systems notes & benchmarks.',
+      );
+      expect(target.textContent).toContain('Dormant');
+      expect(target.textContent).toContain(
+        'Poll: every 60m (4x quiet backoff)',
+      );
+      expect(target.textContent).toContain('Next check: in 50m');
+
+      const publisherLink = target.querySelector(
+        'a[href="https://diag.example.com/publications"]',
+      ) as HTMLAnchorElement | null;
+      expect(publisherLink).not.toBeNull();
+      expect(publisherLink?.getAttribute('target')).toBe('_blank');
+      expect(publisherLink?.getAttribute('rel')).toContain('noopener');
+      expect(publisherLink?.textContent).toContain('diag.example.com');
+
+      const syncHistoryDetails = target.querySelector(
+        'details[data-sync-history]',
+      ) as HTMLDetailsElement | null;
+      expect(syncHistoryDetails).not.toBeNull();
+      const syncText =
+        syncHistoryDetails?.textContent?.replace(/\s+/g, ' ') ?? '';
+      expect(syncText).toContain('Sync history');
+      expect(syncText).toContain('(15 recent polls)');
+      expect(syncHistoryDetails?.querySelectorAll('li')).toHaveLength(15);
+      expect(syncText).toContain('12 found · 2 new');
+      expect(syncText).toContain('Cookie: [REDACTED]');
+      expect(syncText).not.toContain('SuperSecretFeedPass!');
+      expect(syncText).not.toContain('SuperSecretCookieVal');
+    } finally {
+      testDb.cleanup();
+    }
+  });
+
+  it('omits unsafe non-http site_url schemes on /feeds/[id]', async () => {
+    const target = mountFeedDetail({
+      feed: {
+        site_url: 'javascript:alert(document.cookie)',
+        description: 'Plain text summary',
+      },
+      fetchLogs: [],
+    });
+    await flushUi();
+
+    expect(target.querySelector('a[href^="javascript:"]')).toBeNull();
+    expect(target.textContent).toContain('Plain text summary');
+    expect(target.textContent).toContain('No sync attempts recorded yet.');
+  });
 });
