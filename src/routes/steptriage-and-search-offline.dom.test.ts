@@ -68,6 +68,7 @@ const memory = vi.hoisted(() => {
 });
 
 const navMocks = vi.hoisted(() => ({
+  afterNavigate: vi.fn(),
   beforeNavigate: vi.fn(),
   goto: vi.fn(async () => undefined),
   invalidate: vi.fn(async () => undefined),
@@ -148,6 +149,7 @@ describe('Reader stepped scroll restoration state and offline /search snapshot r
     memory.reset();
     await activateOfflineUser('reader');
     env = setupDomTestEnv();
+    navMocks.afterNavigate.mockReset();
     navMocks.beforeNavigate.mockReset();
     navMocks.goto.mockReset().mockResolvedValue(undefined);
     navMocks.invalidate.mockReset().mockResolvedValue(undefined);

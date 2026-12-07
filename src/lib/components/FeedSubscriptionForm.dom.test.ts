@@ -1135,4 +1135,232 @@ describe('FeedSubscriptionForm DOM behavior', () => {
     expect(extractionToggle.getAttribute('aria-expanded')).toBe('false');
     expect(extractionToggle.textContent).not.toContain('Configured');
   });
+
+  it('auto-expands auth options and focuses username on HTTP 401/403 preview failures, and forwards use_proxy and open_mode', async () => {
+    const onSuccess = vi.fn();
+    csrfMocks.fetchWithCsrf
+      .mockResolvedValueOnce(
+        Response.json(
+          {
+            error: 'HTTP 401 Unauthorized',
+            field: 'url',
+            httpStatus: 401,
+          },
+          { status: 422 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          requestedUrl: 'https://members.example.com/feed.xml',
+          sourceType: 'rss',
+          candidates: [
+            makePreviewCandidate({
+              url: 'https://members.example.com/feed.xml',
+              title: 'Members Feed',
+              alreadySubscribed: false,
+            }),
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json(
+          {
+            feed: {
+              id: 'feed-parity-1',
+              url: 'https://members.example.com/feed.xml',
+              title: 'Members Feed',
+              category: '',
+            },
+          },
+          { status: 201 },
+        ),
+      );
+
+    mounted = mount(FeedSubscriptionForm, {
+      target: env.container,
+      props: {
+        idPrefix: 'parity-feed',
+        proxyAvailable: true,
+        onSuccess,
+      },
+    });
+    flushSync();
+
+    const urlInput = env.document.getElementById(
+      'parity-feed-url',
+    ) as HTMLInputElement;
+    setInputValue(urlInput, 'https://members.example.com/feed.xml');
+    flushSync();
+
+    // Expand extraction/reading options and select open_mode + use_proxy
+    const extractionToggle = env.document.getElementById(
+      'parity-feed-extraction-toggle',
+    ) as HTMLButtonElement;
+    extractionToggle.click();
+    flushSync();
+
+    const openModeSelect = env.document.getElementById(
+      'parity-feed-open-mode',
+    ) as HTMLSelectElement;
+    expect(openModeSelect).toBeTruthy();
+    const options = Array.from(openModeSelect.querySelectorAll('option'));
+    const archiveOption = options.find(
+      (option) => option.getAttribute('value') === 'archive',
+    ) as HTMLOptionElement;
+    expect(archiveOption).toBeTruthy();
+    for (const option of options) {
+      const match = option === archiveOption;
+      option.selected = match;
+      if (match) {
+        option.setAttribute('selected', '');
+      } else {
+        option.removeAttribute('selected');
+      }
+    }
+    const origQuerySelector = openModeSelect.querySelector.bind(openModeSelect);
+    openModeSelect.querySelector = ((selector: string) =>
+      selector === ':checked'
+        ? archiveOption
+        : origQuerySelector(selector)) as typeof openModeSelect.querySelector;
+    openModeSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    flushSync();
+
+    const proxySwitch = env.document.getElementById(
+      'parity-feed-use-proxy',
+    ) as HTMLButtonElement;
+    expect(proxySwitch).toBeTruthy();
+    expect(proxySwitch.disabled).toBe(false);
+    proxySwitch.click();
+    flushSync();
+    expect(proxySwitch.getAttribute('aria-checked')).toBe('true');
+
+    // Submit -> 401 failure should auto-expand auth section and focus authUsernameInputEl
+    const form = env.container.querySelector('form') as HTMLFormElement;
+    form.dispatchEvent(
+      new Event('submit', { bubbles: true, cancelable: true }),
+    );
+    await vi.waitFor(() => {
+      flushSync();
+      const usernameInput = env.document.getElementById(
+        'parity-feed-auth-username',
+      ) as HTMLInputElement | null;
+      expect(usernameInput).toBeTruthy();
+      expect(env.document.activeElement).toBe(usernameInput);
+    });
+
+    const firstPreviewBody = JSON.parse(
+      String(csrfMocks.fetchWithCsrf.mock.calls[0]?.[1]?.body),
+    ) as Record<string, unknown>;
+    expect(firstPreviewBody.use_proxy).toBe(true);
+
+    // Retry preview -> succeeds, then confirm -> POST /api/feeds includes use_proxy and open_mode
+    form.dispatchEvent(
+      new Event('submit', { bubbles: true, cancelable: true }),
+    );
+    await vi.waitFor(() => {
+      flushSync();
+      expect(env.container.textContent).toContain('Feed preview');
+    });
+    await tick();
+    flushSync();
+
+    form.dispatchEvent(
+      new Event('submit', { bubbles: true, cancelable: true }),
+    );
+    await vi.waitFor(() => {
+      flushSync();
+      expect(onSuccess).toHaveBeenCalledTimes(1);
+    });
+
+    const createBody = JSON.parse(
+      String(csrfMocks.fetchWithCsrf.mock.calls[2]?.[1]?.body),
+    ) as Record<string, unknown>;
+    expect(createBody.use_proxy).toBe(true);
+    expect(createBody.open_mode).toBe('archive');
+  });
+
+  it('renders Open feed and Resume controls for already-subscribed paused/suspended candidates and resumes via PATCH', async () => {
+    const onCancel = vi.fn();
+    csrfMocks.fetchWithCsrf
+      .mockResolvedValueOnce(
+        Response.json({
+          requestedUrl: 'https://paused.example.com/feed.xml',
+          sourceType: 'rss',
+          candidates: [
+            makePreviewCandidate({
+              url: 'https://paused.example.com/feed.xml',
+              title: 'Paused Dispatch',
+              alreadySubscribed: true,
+              feedId: 'feed-paused-1',
+              enabled: false,
+              pollSuspendedReason: 'HTTP 401 Unauthorized',
+            }),
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          feed: {
+            id: 'feed-paused-1',
+            enabled: 1,
+            poll_suspended_reason: null,
+          },
+        }),
+      );
+
+    mounted = mount(FeedSubscriptionForm, {
+      target: env.container,
+      props: {
+        idPrefix: 'resume-feed',
+        onCancel,
+      },
+    });
+    flushSync();
+
+    const urlInput = env.document.getElementById(
+      'resume-feed-url',
+    ) as HTMLInputElement;
+    setInputValue(urlInput, 'https://paused.example.com/feed.xml');
+    flushSync();
+
+    const form = env.container.querySelector('form') as HTMLFormElement;
+    form.dispatchEvent(
+      new Event('submit', { bubbles: true, cancelable: true }),
+    );
+    await vi.waitFor(() => {
+      flushSync();
+      expect(env.container.textContent).toContain('Open feed');
+    });
+
+    const openFeedLink = Array.from(
+      env.container.querySelectorAll<HTMLAnchorElement>('a'),
+    ).find((a) => a.textContent?.trim() === 'Open feed');
+    expect(openFeedLink?.getAttribute('href')).toBe('/feeds/feed-paused-1');
+
+    const resumeBtn = Array.from(
+      env.container.querySelectorAll<HTMLButtonElement>('button'),
+    ).find((b) => b.textContent?.trim() === 'Resume');
+    expect(resumeBtn).toBeTruthy();
+
+    resumeBtn!.click();
+    await vi.waitFor(() => {
+      flushSync();
+      expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledTimes(2);
+    });
+
+    expect(csrfMocks.fetchWithCsrf.mock.calls[1]?.[0]).toBe(
+      '/api/feeds/feed-paused-1',
+    );
+    expect(csrfMocks.fetchWithCsrf.mock.calls[1]?.[1]).toMatchObject({
+      method: 'PATCH',
+      body: JSON.stringify({ enabled: true }),
+    });
+    await vi.waitFor(() => {
+      flushSync();
+      const remainingResume = Array.from(
+        env.container.querySelectorAll<HTMLButtonElement>('button'),
+      ).find((b) => b.textContent?.trim() === 'Resume');
+      expect(remainingResume).toBeUndefined();
+    });
+  });
 });

@@ -16,10 +16,14 @@ import {
   applyFeedStateMutationToCategories,
   applyFeedStateMutationToFeeds,
   applyFeedStateMutationToSearches,
+  buildCategorySearchHref,
   buildCategorySearchUnreadHref,
   buildCategoryStreamHref,
+  buildFeedSearchHref,
   buildFeedStreamHref,
+  buildScopedSearchHref,
   completeFeedStateMutation,
+  describeSearchReturnTarget,
   emitFeedStateMutation,
   FEED_STATE_SYNC_EVENT,
   filterSidebarFeedGroups,
@@ -543,5 +547,73 @@ describe('sidebar-state utilities', () => {
         defaultFeedFilter: 'unread',
       }),
     ).toBe('/feeds/f1?unread=0');
+  });
+
+  it('builds scoped search URLs and return targets for feed, category, inbox, saved, and history streams', () => {
+    expect(buildFeedSearchHref('feed-go', false)).toBe(
+      '/search?q=feed%3Afeed-go',
+    );
+    expect(buildFeedSearchHref('feed-go', true)).toBe(
+      '/search?q=feed%3Afeed-go+is%3Aunread',
+    );
+    expect(buildCategorySearchHref('Engineering')).toBe(
+      '/search?q=category%3A%22Engineering%22',
+    );
+    expect(
+      buildScopedSearchHref(new URL('http://localhost/feeds/feed-go?unread=1')),
+    ).toBe('/search?q=feed%3Afeed-go+is%3Aunread');
+    expect(
+      buildScopedSearchHref(new URL('http://localhost/feeds/feed-go')),
+    ).toBe('/search?q=feed%3Afeed-go');
+    expect(
+      buildScopedSearchHref(new URL('http://localhost/?category=Engineering')),
+    ).toBe('/search?q=category%3A%22Engineering%22');
+    expect(buildScopedSearchHref(new URL('http://localhost/inbox'))).toBe(
+      '/search?q=is%3Aunread',
+    );
+    expect(
+      buildScopedSearchHref(
+        new URL('http://localhost/inbox?category=Engineering'),
+      ),
+    ).toBe('/search?q=category%3A%22Engineering%22+is%3Aunread');
+    expect(buildScopedSearchHref(new URL('http://localhost/saved'))).toBe(
+      '/search?q=is%3Asaved',
+    );
+    expect(
+      buildScopedSearchHref(new URL('http://localhost/saved?unread=1')),
+    ).toBe('/search?q=is%3Asaved+is%3Aunread');
+    expect(buildScopedSearchHref(new URL('http://localhost/history'))).toBe(
+      '/search?q=is%3Aread',
+    );
+    expect(buildScopedSearchHref(new URL('http://localhost/settings'))).toBe(
+      '/search',
+    );
+
+    expect(
+      describeSearchReturnTarget(
+        new URL('http://localhost/feeds/feed-go?unread=1'),
+        [{ id: 'feed-go', title: 'Golang Weekly' }],
+      ),
+    ).toEqual({
+      href: '/feeds/feed-go?unread=1',
+      label: 'Golang Weekly',
+    });
+    expect(
+      describeSearchReturnTarget(
+        new URL('http://localhost/?category=Engineering'),
+      ),
+    ).toEqual({
+      href: '/?category=Engineering',
+      label: 'Engineering',
+    });
+    expect(
+      describeSearchReturnTarget(new URL('http://localhost/saved')),
+    ).toEqual({
+      href: '/saved',
+      label: 'Saved',
+    });
+    expect(
+      describeSearchReturnTarget(new URL('http://localhost/settings')),
+    ).toBeNull();
   });
 });

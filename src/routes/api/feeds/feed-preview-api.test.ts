@@ -2201,6 +2201,7 @@ describe('POST /api/feeds/preview and cached POST /api/feeds confirmation', () =
       error:
         'Advertised feed requires reauthorization on a new origin (https://auth-feeds.example.net/private.atom); enter that URL directly to authorize credentials for the new origin.',
       field: 'url',
+      httpStatus: 401,
     });
   });
 
@@ -2899,5 +2900,88 @@ describe('POST /api/feeds/preview and cached POST /api/feeds confirmation', () =
       vi.stubGlobal('fetch', originalFetch);
       dnsSpy.mockRestore();
     }
+  });
+
+  it('forwards use_proxy (bypassed for auth headers), returns upstream httpStatus on 401/403, and includes matched feedId/enabled/pollSuspendedReason on subscribed candidates', async () => {
+    const { fetchFeed } = await import('#lib/server/feed/fetcher.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+
+    // 1. use_proxy: true forwards configured proxy when no auth headers exist
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      httpStatus: 200,
+      subscriptionUrl: 'https://proxied-preview.example.com/rss.xml',
+      title: 'Proxied Preview',
+      format: 'rss',
+      items: [],
+    });
+    const proxyRes = await sendPreview({
+      url: 'https://proxied-preview.example.com/rss.xml',
+      use_proxy: true,
+    });
+    expect(proxyRes.status).toBe(200);
+    expect(vi.mocked(fetchFeed).mock.calls.at(-1)?.[1]).toMatchObject({
+      proxyBaseUrl: 'https://proxy.example.workers.dev',
+    });
+
+    // 2. use_proxy: true with Basic Auth / Cookie headers keeps requests direct (no proxyBaseUrl)
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: false,
+      httpStatus: 403,
+      items: [],
+      error: 'HTTP 403 Forbidden',
+    });
+    const authRes = await sendPreview({
+      url: 'https://protected-preview.example.com/rss.xml',
+      use_proxy: true,
+      cookie_header: 'session=secret-cookie',
+    });
+    expect(authRes.status).toBe(422);
+    expect(await authRes.json()).toEqual({
+      error: 'HTTP 403 Forbidden',
+      field: 'url',
+      httpStatus: 403,
+    });
+    expect(
+      vi.mocked(fetchFeed).mock.calls.at(-1)?.[1]?.proxyBaseUrl,
+    ).toBeUndefined();
+
+    // 3. Matched subscribed feed returns feedId, enabled, and pollSuspendedReason
+    const now = Date.now();
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, category, enabled, poll_suspended_reason, created_at, updated_at)
+       VALUES (?, ?, ?, '', 0, ?, ?, ?)`,
+    ).run(
+      'suspended-feed-1',
+      'https://suspended.example.com/feed.xml',
+      'Suspended Feed',
+      'HTTP 401 Unauthorized',
+      now,
+      now,
+    );
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      httpStatus: 200,
+      subscriptionUrl: 'https://suspended.example.com/feed.xml',
+      title: 'Suspended Feed',
+      format: 'rss',
+      items: [],
+    });
+    const matchedRes = await sendPreview({
+      url: 'https://suspended.example.com/feed.xml',
+    });
+    expect(matchedRes.status).toBe(200);
+    const matchedBody = (await matchedRes.json()) as FeedPreviewResponse;
+    expect(matchedBody.candidates).toEqual([
+      expect.objectContaining({
+        url: 'https://suspended.example.com/feed.xml',
+        alreadySubscribed: true,
+        feedId: 'suspended-feed-1',
+        enabled: false,
+        pollSuspendedReason: 'HTTP 401 Unauthorized',
+      }),
+    ]);
   });
 });

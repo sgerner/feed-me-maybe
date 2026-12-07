@@ -97,4 +97,94 @@ describe('Drizzle schema parity with runtime migrations', () => {
       runtimeHandle.cleanup();
     }
   });
+
+  it('backfills articles.feed_content only for summary and full rows in migration 228', async () => {
+    const runtimeHandle = createTestDb('feed-me-maybe-mig-228-');
+    try {
+      const db = runtimeHandle.db;
+      const now = Date.now();
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+         VALUES ('f-228', 'https://example.com/228.xml', 'Mig 228 Feed', 1, ?, ?)`,
+      ).run(now, now);
+      const insertArticle = db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, content, feed_content, body_origin, fetched_at, created_at, updated_at)
+         VALUES (?, 'f-228', ?, ?, ?, ?, NULL, ?, ?, ?, ?)`,
+      );
+      insertArticle.run(
+        'a-summary',
+        'https://example.com/s',
+        'Summary Row',
+        'Short summary',
+        '<p>Summary feed HTML</p>',
+        'summary',
+        now,
+        now,
+        now,
+      );
+      insertArticle.run(
+        'a-full',
+        'https://example.com/f',
+        'Full Row',
+        'Full summary',
+        '<p>Full feed HTML</p>',
+        'full',
+        now,
+        now,
+        now,
+      );
+      insertArticle.run(
+        'a-crawled',
+        'https://example.com/c',
+        'Crawled Row',
+        'Crawled summary',
+        '<p>Publisher crawled HTML</p>',
+        'crawled',
+        now,
+        now,
+        now,
+      );
+      insertArticle.run(
+        'a-empty',
+        'https://example.com/e',
+        'Empty Row',
+        '',
+        '',
+        'empty',
+        now,
+        now,
+        now,
+      );
+
+      db.prepare('DELETE FROM schema_migrations WHERE version = 228').run();
+      const { initializeDatabase } = await import('./migrate');
+      initializeDatabase();
+
+      const rows = db
+        .prepare(
+          'SELECT id, body_origin, feed_content FROM articles ORDER BY id',
+        )
+        .all() as Array<{
+        id: string;
+        body_origin: string;
+        feed_content: string | null;
+      }>;
+      expect(rows).toEqual([
+        { id: 'a-crawled', body_origin: 'crawled', feed_content: null },
+        { id: 'a-empty', body_origin: 'empty', feed_content: null },
+        {
+          id: 'a-full',
+          body_origin: 'full',
+          feed_content: '<p>Full feed HTML</p>',
+        },
+        {
+          id: 'a-summary',
+          body_origin: 'summary',
+          feed_content: '<p>Summary feed HTML</p>',
+        },
+      ]);
+    } finally {
+      runtimeHandle.cleanup();
+    }
+  });
 });

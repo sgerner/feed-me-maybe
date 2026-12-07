@@ -10,11 +10,12 @@ import {
   applyArticleContentUpgrade,
   broadcastArticleUpdated,
   fetchArticlePublisherOutcome,
-  findVerifiedArchiveCrawl,
   getArticleCrawlRow,
   getArticlePublisherTargetUrl,
+  hasNonEmptyArticleBody,
   readReaderVisibleAiSummary,
   readSchemaTolerantFeedPublisherAuth,
+  updateArticleArchiveSnapshot,
 } from '#lib/server/feed/article-crawl.ts';
 import { resolveArticleBodyOrigin } from '#lib/server/feed/body-origin.ts';
 import {
@@ -24,7 +25,7 @@ import {
 import { wakePoller } from '#lib/server/poller.ts';
 import { getConfiguredProxyBaseUrl } from '#lib/server/proxy.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
-import { stripHtmlToText } from '#lib/utils/format.ts';
+import { sanitizeHtml, stripHtmlToText } from '#lib/utils/format.ts';
 
 const MAX_SSE_ARTICLE_CONTENT_CHARS = 250_000;
 
@@ -114,21 +115,6 @@ export const POST: RequestHandler = async ({
     const unreadableError =
       rowSecrets.unreadableError || authCheck?.unreadableError;
     if (unreadableError) {
-      const failedAt = Date.now();
-      settleArticleCrawlJob(params.id, 'failed', {
-        feedId: article.feed_id,
-        recordIfMissing: true,
-        now: failedAt,
-        errorMessage: unreadableError,
-        result: {
-          upgraded: false,
-          status: 'failed',
-          source: 'archive',
-          retryable: true,
-          permanent: false,
-          cooldownUntil: failedAt + ARTICLE_CRAWL_TRANSIENT_COOLDOWN_MS,
-        },
-      });
       return Response.json(
         { error: unreadableError, retryable: true },
         { status: 502 },
@@ -151,36 +137,27 @@ export const POST: RequestHandler = async ({
         ? getConfiguredProxyBaseUrl()
         : undefined;
     const cssSelector = article.feed_css_selector?.trim() || undefined;
-    const archived = await archiveModule.fetchArchivedArticle(
-      targetUrl,
-      article.title || 'Archived Article',
-      proxyBaseUrl,
-      ...(cssSelector ? [cssSelector] : []),
-    );
+    const removeSelector = article.feed_remove_selector?.trim() || undefined;
+    const archived = removeSelector
+      ? await archiveModule.fetchArchivedArticle(
+          targetUrl,
+          article.title || 'Archived Article',
+          proxyBaseUrl,
+          cssSelector,
+          { removeSelector },
+        )
+      : await archiveModule.fetchArchivedArticle(
+          targetUrl,
+          article.title || 'Archived Article',
+          proxyBaseUrl,
+          ...(cssSelector ? [cssSelector] : []),
+        );
 
     if (
       !archived ||
       !archived.content.trim() ||
       archiveModule.isGarbageContent(archived.content)
     ) {
-      const freshAfterEmpty = getArticleCrawlRow(params.id, db);
-      if (
-        freshAfterEmpty?.content &&
-        stripHtmlToText(freshAfterEmpty.content).length > initialLength
-      ) {
-        const verifiedAfterEmpty = findVerifiedArchiveCrawl(params.id, db);
-        return Response.json({
-          content: freshAfterEmpty.content,
-          ...(freshAfterEmpty.image_url
-            ? { imageUrl: freshAfterEmpty.image_url }
-            : {}),
-          ...(verifiedAfterEmpty?.archiveUrl
-            ? { archiveUrl: verifiedAfterEmpty.archiveUrl }
-            : {}),
-          ai_summary: readReaderVisibleAiSummary(params.id, db),
-        });
-      }
-
       return Response.json(
         {
           error: hasCustomSelector
@@ -191,86 +168,46 @@ export const POST: RequestHandler = async ({
       );
     }
 
-    const hadVerifiedArchive = Boolean(findVerifiedArchiveCrawl(params.id, db));
-    const outcome = applyArticleContentUpgrade(params.id, {
-      title: archived.title || article.title,
-      content: archived.content,
-      imageUrl: archived.imageUrl,
-      archiveUrl: archived.archiveUrl,
-      source: 'archive',
-      allowFootnoteIdRepair: true,
-      ...(force ? { force: true } : {}),
-    });
-
-    if (outcome.status === 'skipped') {
-      return Response.json({ error: 'Article not found' }, { status: 404 });
-    }
-    if (outcome.status === 'conflict') {
+    const sanitizedArchivedContent = sanitizeHtml(
+      archived.content,
+      archived.archiveUrl || targetUrl,
+      targetUrl,
+    );
+    if (!hasNonEmptyArticleBody(sanitizedArchivedContent)) {
       return Response.json(
         {
-          error:
-            'The article changed while fetching archived snapshot. Try again.',
-        },
-        { status: 409 },
-      );
-    }
-    if (outcome.status === 'unchanged') {
-      if (
-        outcome.content &&
-        stripHtmlToText(outcome.content).length > initialLength
-      ) {
-        return Response.json({
-          content: outcome.content,
-          ...(outcome.imageUrl ? { imageUrl: outcome.imageUrl } : {}),
-          ...(archived.archiveUrl ? { archiveUrl: archived.archiveUrl } : {}),
-          ai_summary: readReaderVisibleAiSummary(params.id, db),
-        });
-      }
-      const freshAfterUnchanged = getArticleCrawlRow(params.id, db);
-      const origin = resolveArticleBodyOrigin({
-        bodyOrigin: freshAfterUnchanged?.body_origin ?? article.body_origin,
-        summary: freshAfterUnchanged?.summary ?? article.summary,
-        content: freshAfterUnchanged?.content ?? article.content,
-      });
-      if (hasCustomSelector && (origin === 'empty' || origin === 'summary')) {
-        return Response.json(
-          {
-            error:
-              'Configured CSS selector did not return more text than the feed summary. Check the feed’s CSS selector rule.',
-            alreadyFullText: false,
-          },
-          { status: 422 },
-        );
-      }
-      return Response.json(
-        {
-          error: hadVerifiedArchive
-            ? 'Archived snapshot did not return more text than is already available.'
-            : 'Archived snapshot did not return fuller text than stored content.',
-          alreadyFullText: hadVerifiedArchive,
+          error: hasCustomSelector
+            ? 'Configured CSS selector did not return readable archived text. Check the feed’s CSS selector rule.'
+            : 'No archived snapshot with readable article text was available.',
         },
         { status: 422 },
       );
     }
 
-    broadcastArticleUpdated({
-      articleId: params.id,
-      feedId: outcome.feedId || article.feed_id,
-      status: 'upgraded',
-      upgraded: true,
-      ...(outcome.content.length <= MAX_SSE_ARTICLE_CONTENT_CHARS
-        ? { content: outcome.content }
-        : {}),
-      ...(outcome.imageUrl ? { imageUrl: outcome.imageUrl } : {}),
-      bodyOrigin: 'crawled',
-    });
-    if (outcome.queuedWork) {
-      wakePoller();
+    const nextArchiveTitle = archived.title?.trim() || article.title || '';
+    const nextArchiveUrl = archived.archiveUrl?.trim() || '';
+    const saved = updateArticleArchiveSnapshot(
+      params.id,
+      {
+        content: sanitizedArchivedContent,
+        title: nextArchiveTitle,
+        archiveUrl: nextArchiveUrl,
+        imageUrl: archived.imageUrl,
+      },
+      db,
+    );
+    if (!saved) {
+      return Response.json({ error: 'Article not found' }, { status: 404 });
     }
+
+    const resolvedImageUrl =
+      article.image_url?.trim() || archived.imageUrl?.trim() || '';
     return Response.json({
-      content: outcome.content,
-      ...(outcome.imageUrl ? { imageUrl: outcome.imageUrl } : {}),
-      ...(archived.archiveUrl ? { archiveUrl: archived.archiveUrl } : {}),
+      content: sanitizedArchivedContent,
+      archiveContent: sanitizedArchivedContent,
+      ...(nextArchiveTitle ? { archiveTitle: nextArchiveTitle } : {}),
+      ...(resolvedImageUrl ? { imageUrl: resolvedImageUrl } : {}),
+      ...(nextArchiveUrl ? { archiveUrl: nextArchiveUrl } : {}),
       ai_summary: readReaderVisibleAiSummary(params.id, db),
     });
   }

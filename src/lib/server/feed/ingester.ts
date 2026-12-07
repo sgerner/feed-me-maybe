@@ -1430,6 +1430,7 @@ export function commitFetchedFeedResult(options: {
   const queueAi = fetchResult.items.length > 0 && isAiProcessingConfigured();
   const supportsExternalUrl = hasArticleColumn('external_url');
   const supportsBodyOrigin = hasArticleColumn('body_origin');
+  const supportsFeedContent = hasArticleColumn('feed_content');
   const supportsCssSelector = hasFeedColumn('css_selector');
   const supportsRemoveSelector = hasFeedColumn('remove_selector');
   const supportsUseProxy = hasFeedColumn('use_proxy');
@@ -2367,6 +2368,10 @@ export function commitFetchedFeedResult(options: {
           nextContent = upgradedContent ?? null;
           articleUpdates.push('content = ?');
           params.push(upgradedContent);
+          if (supportsFeedContent) {
+            articleUpdates.push('feed_content = ?');
+            params.push(upgradedContent);
+          }
           storedContentById.set(existing.id, upgradedContent ?? null);
           existing.has_content = upgradedContent ? 1 : 0;
           existing.content_length_lower = Array.from(
@@ -2823,6 +2828,7 @@ export function commitFetchedFeedResult(options: {
         'author',
         'summary',
         'content',
+        ...(supportsFeedContent ? ['feed_content'] : []),
         ...(supportsBodyOrigin ? ['body_origin'] : []),
         'image_url',
         ...(supportsExternalUrl ? ['external_url'] : []),
@@ -2898,6 +2904,7 @@ export function commitFetchedFeedResult(options: {
           boundedAuthor,
           sanitizedSummary,
           sanitizedContent,
+          ...(supportsFeedContent ? [sanitizedContent] : []),
           ...(supportsBodyOrigin ? [bodyOrigin] : []),
           item.imageUrl || '',
           ...(supportsExternalUrl ? [item.externalUrl || ''] : []),

@@ -670,5 +670,36 @@ describe('keyboard-shortcuts utilities', () => {
       );
       expect(isModalTargetOrOpen({ tagName: 'DIV' })).toBe(true);
     });
+
+    it('lets active view shortcut handler claim / before falling back to global search routing', () => {
+      const onGlobalShortcut = vi.fn();
+      let claimSlash = true;
+      const onViewShortcut = vi.fn((event: ShortcutKeyEvent) => {
+        if (event.key === '/' && claimSlash) {
+          event.preventDefault();
+          return true;
+        }
+        return false;
+      });
+      const dispatcher = createShortcutDispatcher({
+        chordRoutes: routes,
+        onChordNavigate: vi.fn(),
+        onGlobalShortcut,
+      });
+      dispatcher.registerViewHandler({ onShortcut: onViewShortcut });
+
+      const claimedEvent = createKeyEvent('/');
+      expect(dispatcher.handleKeydown(claimedEvent)).toBe(true);
+      expect(onViewShortcut).toHaveBeenCalledTimes(1);
+      expect(claimedEvent.preventDefault).toHaveBeenCalledOnce();
+      expect(onGlobalShortcut).not.toHaveBeenCalled();
+
+      claimSlash = false;
+      const fallbackEvent = createKeyEvent('/');
+      expect(dispatcher.handleKeydown(fallbackEvent)).toBe(true);
+      expect(onViewShortcut).toHaveBeenCalledTimes(2);
+      expect(fallbackEvent.preventDefault).toHaveBeenCalledOnce();
+      expect(onGlobalShortcut).toHaveBeenCalledWith('search', fallbackEvent);
+    });
   });
 });

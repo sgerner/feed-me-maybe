@@ -1088,7 +1088,9 @@ const migrations: Migration[] = [
       );
       for (const row of rows) {
         const candidateSort: SearchSort | undefined =
-          row.sort === 'recent' || row.sort === 'relevance'
+          row.sort === 'recent' ||
+          row.sort === 'oldest' ||
+          row.sort === 'relevance'
             ? row.sort
             : undefined;
         let normalizedSort: SearchSort = 'recent';
@@ -2156,6 +2158,23 @@ const migrations: Migration[] = [
         CREATE INDEX IF NOT EXISTS idx_jobs_prunable_completed
           ON jobs (completed_at)
           WHERE type IN ('feed_fetch', 'article_crawl', 'ai_process', 'webhook_deliver', 'jev_process') AND status IN ('completed', 'failed');
+      `);
+    },
+  },
+  {
+    version: 228,
+    name: 'preserve_feed_and_archive_html',
+    apply: (db) => {
+      ensureColumn(db, 'articles', 'feed_content', "TEXT DEFAULT ''");
+      ensureColumn(db, 'articles', 'archive_content', "TEXT DEFAULT ''");
+      ensureColumn(db, 'articles', 'archive_title', "TEXT DEFAULT ''");
+      ensureColumn(db, 'articles', 'archive_url', "TEXT DEFAULT ''");
+      db.exec(`
+        UPDATE articles
+        SET feed_content = content
+        WHERE body_origin IN ('summary', 'full')
+          AND COALESCE(feed_content, '') = ''
+          AND COALESCE(content, '') != '';
       `);
     },
   },

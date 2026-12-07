@@ -148,6 +148,7 @@ export const GET: RequestHandler = async ({ locals, url }) => {
     parseInt(url.searchParams.get('page') || '1', 10) || 1,
   );
   const feedId = url.searchParams.get('feedId');
+  const showHiddenContent = url.searchParams.get('showHidden') === '1';
   const unreadOnly = url.searchParams.get('unread') === '1';
   const savedOnly = url.searchParams.get('saved') === '1';
   const historyOnly = url.searchParams.get('history') === '1';
@@ -274,7 +275,9 @@ export const GET: RequestHandler = async ({ locals, url }) => {
     ? 'saved'
     : historyOnly
       ? 'history'
-      : 'live';
+      : showHiddenContent && feedId
+        ? 'hidden'
+        : 'live';
 
   let sort: ArticleSort;
   let decodedCursor: ArticleCursor | undefined;
@@ -573,6 +576,7 @@ export const GET: RequestHandler = async ({ locals, url }) => {
       page,
       limit,
       offset: effectiveOffset,
+      showHiddenContent,
       unreadOnly,
       sort,
       snapshotAt,
@@ -582,7 +586,10 @@ export const GET: RequestHandler = async ({ locals, url }) => {
       excludeIds,
     });
     return Response.json({
-      articles: mergeRequestedArticles(feedPage.articles),
+      articles: showHiddenContent
+        ? feedPage.articles
+        : mergeRequestedArticles(feedPage.articles),
+      totalArticles: feedPage.totalArticles,
       nextCursor: afterSnapshotAt !== undefined ? null : feedPage.nextCursor,
       snapshotAt: feedPage.snapshotAt,
       snapshotRevision: feedPage.snapshotRevision,

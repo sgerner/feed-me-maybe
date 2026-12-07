@@ -1,102 +1,84 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
-import { build } from 'esbuild';
-import { parseHTML } from 'linkedom';
-import { compile, preprocess } from 'svelte/compiler';
-import { vitePreprocess } from '@sveltejs/vite-plugin-svelte';
-import {
-  afterAll,
-  afterEach,
-  beforeAll,
-  beforeEach,
-  describe,
-  expect,
-  it,
-  vi,
-  type Mock,
-} from 'vitest';
+import { flushSync, mount, tick, unmount } from 'svelte';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { OpmlImportResult } from '#lib/feeds.ts';
+import { setupDomTestEnv, type DomTestEnv } from '#lib/test-utils/dom.ts';
 
-type OpmlViewsMocks = {
-  refreshAll: Mock<(...args: any[]) => any>;
-  goto: Mock<(...args: any[]) => any>;
-  fetchWithCsrf: Mock<(...args: any[]) => any>;
-  importOpmlWithToasts: Mock<(...args: any[]) => any>;
-  importOpmlUrlWithToasts: Mock<(...args: any[]) => any>;
-  openOpmlImportPicker: Mock<(...args: any[]) => any>;
-  importOpmlUrl: Mock<(...args: any[]) => any>;
-  reconcileOpmlOfflineCache: Mock<(...args: any[]) => any>;
-  pageData: Record<string, unknown>;
-};
+const mocks = vi.hoisted(() => ({
+  refreshAll: vi.fn<(...args: any[]) => any>(),
+  goto: vi.fn<(...args: any[]) => any>(),
+  fetchWithCsrf: vi.fn<(...args: any[]) => any>(),
+  importOpmlWithToasts: vi.fn<(...args: any[]) => any>(),
+  importOpmlUrlWithToasts: vi.fn<(...args: any[]) => any>(),
+  openOpmlImportPicker: vi.fn<(...args: any[]) => any>(),
+  importOpmlUrl: vi.fn<(...args: any[]) => any>(),
+  reconcileOpmlOfflineCache: vi.fn<(...args: any[]) => any>(),
+  pageData: { feedCategories: ['Tech'], userId: 'admin' } as Record<
+    string,
+    unknown
+  >,
+}));
 
-declare global {
-  var __opmlViewsTestMocks: OpmlViewsMocks | undefined;
-}
+vi.mock('$app/navigation', () => ({
+  refreshAll: (...args: any[]) => mocks.refreshAll(...args),
+  goto: (...args: any[]) => mocks.goto(...args),
+}));
 
-interface ViewsBundleModule {
-  mount: (
-    component: unknown,
-    options: { target: Element; props?: Record<string, unknown> },
-  ) => Record<string, unknown>;
-  unmount: (component: Record<string, unknown>) => Promise<void> | void;
-  flushSync: (fn?: () => void) => void;
-  tick: () => Promise<void>;
-  SettingsPage: unknown;
-  OnboardingPage: unknown;
-}
+vi.mock('$app/forms', () => ({
+  enhance: () => ({ destroy() {} }),
+}));
 
-const GLOBAL_DOM_KEYS = [
-  'window',
-  'document',
-  'Element',
-  'HTMLElement',
-  'HTMLMediaElement',
-  'SVGElement',
-  'Node',
-  'Text',
-  'Comment',
-  'DocumentFragment',
-  'Event',
-  'CustomEvent',
-  'MutationObserver',
-  'localStorage',
-  'getComputedStyle',
-  'requestAnimationFrame',
-  'cancelAnimationFrame',
-] as const;
-
-function installLinkedomDom() {
-  const savedDescriptors = new Map<string, PropertyDescriptor | undefined>();
-  for (const key of GLOBAL_DOM_KEYS) {
-    savedDescriptors.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
-  }
-
-  const parsed = parseHTML(
-    '<!doctype html><html><head></head><body><div id="app"></div></body></html>',
-  );
-  const { window, document, Event, CustomEvent } = parsed;
-  let activeEl: Element | null = document.body;
-
-  Object.defineProperty(document, 'activeElement', {
-    configurable: true,
-    get() {
-      return activeEl;
+vi.mock('$app/state', () => ({
+  page: {
+    get data() {
+      return mocks.pageData;
     },
-  });
+  },
+}));
 
-  const setActiveEl = (el: Element | null) => {
-    activeEl = el;
-  };
+vi.mock('#lib/client/csrf.ts', () => ({
+  FEED_DISCOVERY_TIMEOUT_MS: 30000,
+  fetchWithCsrf: (...args: any[]) => mocks.fetchWithCsrf(...args),
+}));
 
-  window.HTMLElement.prototype.focus = function (this: HTMLElement) {
-    if (!this.isConnected || this.hasAttribute('disabled')) return;
-    setActiveEl(this);
-  };
+vi.mock('#lib/stores/toast.svelte.ts', () => ({
+  addToast: () => {},
+}));
 
-  if (window.HTMLSelectElement?.prototype) {
-    Object.defineProperty(window.HTMLSelectElement.prototype, 'value', {
+vi.mock('#lib/stores/theme.svelte.ts', () => ({
+  THEMES: [
+    { name: 'cerberus', label: 'Cerberus', themeColor: '#121212' },
+    { name: 'modern', label: 'Modern', themeColor: '#292e6e' },
+    { name: 'catppuccin', label: 'Catppuccin', themeColor: '#1e1e2e' },
+    { name: 'rose', label: 'Rose', themeColor: '#252228' },
+    { name: 'pine', label: 'Pine', themeColor: '#1d2218' },
+    { name: 'seafoam', label: 'Seafoam', themeColor: '#1f4052' },
+  ],
+  themeStore: { current: 'cerberus', set() {} },
+}));
+
+vi.mock('#lib/feeds.ts', () => ({
+  importOpmlWithToasts: (...args: any[]) => mocks.importOpmlWithToasts(...args),
+  importOpmlUrlWithToasts: (...args: any[]) =>
+    mocks.importOpmlUrlWithToasts(...args),
+  openOpmlImportPicker: (...args: any[]) => mocks.openOpmlImportPicker(...args),
+  importOpmlUrl: (...args: any[]) => mocks.importOpmlUrl(...args),
+  reconcileOpmlOfflineCache: (...args: any[]) =>
+    mocks.reconcileOpmlOfflineCache(...args),
+}));
+
+vi.mock('#lib/components/ThemeChooser.svelte', () => ({
+  default: () => {},
+}));
+
+import OnboardingPage from './onboarding/+page.svelte';
+import SettingsPage from './settings/+page.svelte';
+
+function installOpmlDom(env: DomTestEnv) {
+  const selectProto = Object.getPrototypeOf(
+    env.document.createElement('select'),
+  ) as object;
+  if (!Object.getOwnPropertyDescriptor(selectProto, 'value')?.set) {
+    Object.defineProperty(selectProto, 'value', {
       configurable: true,
       get(this: HTMLSelectElement) {
         return this.getAttribute('value') ?? '';
@@ -107,80 +89,9 @@ function installLinkedomDom() {
     });
   }
 
-  Object.defineProperty(window.Node.prototype, 'firstChild', {
-    configurable: true,
-    get(this: { childNodes?: unknown[] } | null) {
-      return this?.childNodes?.[0] ?? null;
-    },
-  });
-  Object.defineProperty(window.Node.prototype, 'nextSibling', {
-    configurable: true,
-    get(this: { parentNode?: { childNodes: unknown[] } | null } | null) {
-      const parent = this?.parentNode;
-      if (!parent) return null;
-      const siblings = parent.childNodes;
-      const index = siblings.indexOf(this);
-      return index >= 0 ? (siblings[index + 1] ?? null) : null;
-    },
-  });
-
-  const eventTargetProto = Object.getPrototypeOf(window.Node.prototype) as {
-    addEventListener: (
-      type: string,
-      listener: EventListenerOrEventListenerObject,
-      options?: boolean | AddEventListenerOptions,
-    ) => void;
-    removeEventListener: (
-      type: string,
-      listener: EventListenerOrEventListenerObject,
-      options?: boolean | EventListenerOptions,
-    ) => void;
-  };
-  const origAdd = eventTargetProto.addEventListener;
-  const origRemove = eventTargetProto.removeEventListener;
-  const listenerMap = new WeakMap<
-    EventListener,
-    WeakMap<object, EventListener>
-  >();
-
-  eventTargetProto.addEventListener = function (
-    this: object,
-    type: string,
-    listener: EventListenerOrEventListenerObject,
-    options?: boolean | AddEventListenerOptions,
-  ) {
-    if (typeof listener !== 'function') {
-      return origAdd.call(this, type, listener, options);
-    }
-    let byTarget = listenerMap.get(listener);
-    if (!byTarget) {
-      byTarget = new WeakMap();
-      listenerMap.set(listener, byTarget);
-    }
-    let wrapped = byTarget.get(this);
-    if (!wrapped) {
-      wrapped = (ev: Event) => listener.call(this, ev);
-      byTarget.set(this, wrapped);
-    }
-    const capture =
-      typeof options === 'object' ? Boolean(options?.capture) : options;
-    return origAdd.call(this, type, wrapped, capture);
-  };
-
-  eventTargetProto.removeEventListener = function (
-    this: object,
-    type: string,
-    listener: EventListenerOrEventListenerObject,
-    options?: boolean | EventListenerOptions,
-  ) {
-    const wrapped =
-      typeof listener === 'function'
-        ? (listenerMap.get(listener)?.get(this) ?? listener)
-        : listener;
-    const capture =
-      typeof options === 'object' ? Boolean(options?.capture) : options;
-    return origRemove.call(this, type, wrapped, capture);
-  };
+  (
+    env.window.Element.prototype as unknown as { scrollIntoView?: () => void }
+  ).scrollIntoView ??= () => {};
 
   const storage = new Map<string, string>();
   const localStorageStub = {
@@ -192,243 +103,67 @@ function installLinkedomDom() {
       storage.delete(key);
     },
   };
-
-  const computedStyleStub = () => ({
-    getPropertyValue: () => '',
-    opacity: '1',
-    transform: 'none',
-  });
-  (
-    window as unknown as { getComputedStyle: typeof computedStyleStub }
-  ).getComputedStyle = computedStyleStub;
-  (
-    window.Element.prototype as unknown as {
-      animate?: () => {
-        cancel: () => void;
-        finish: () => void;
-        onfinish: null;
-        finished: Promise<void>;
-      };
-      scrollIntoView?: () => void;
-    }
-  ).animate ??= () => ({
-    cancel() {},
-    finish() {},
-    onfinish: null,
-    finished: Promise.resolve(),
-  });
-  (
-    window.Element.prototype as unknown as { scrollIntoView?: () => void }
-  ).scrollIntoView ??= () => {};
-
-  Object.assign(globalThis, {
-    window,
-    document,
-    Element: window.Element,
-    HTMLElement: window.HTMLElement,
-    HTMLMediaElement:
-      (window as unknown as { HTMLMediaElement?: unknown }).HTMLMediaElement ??
-      class HTMLMediaElement {},
-    SVGElement: window.SVGElement,
-    Node: window.Node,
-    Text: window.Text,
-    Comment: window.Comment,
-    DocumentFragment: window.DocumentFragment,
-    Event,
-    CustomEvent,
-    MutationObserver: parsed.MutationObserver,
-    localStorage: localStorageStub,
-    getComputedStyle: computedStyleStub,
-    requestAnimationFrame: (cb: FrameRequestCallback) =>
-      setTimeout(() => cb(Date.now()), 0),
-    cancelAnimationFrame: (id: ReturnType<typeof setTimeout>) =>
-      clearTimeout(id),
+  vi.stubGlobal('localStorage', localStorageStub);
+  Object.defineProperty(env.window, 'localStorage', {
+    configurable: true,
+    writable: true,
+    value: localStorageStub,
   });
 
-  const target = document.getElementById('app') as unknown as HTMLElement;
+  const timerRaf = (cb: FrameRequestCallback) =>
+    setTimeout(() => cb(Date.now()), 0) as unknown as number;
+  const timerCancelRaf = (id: number) =>
+    clearTimeout(id as unknown as ReturnType<typeof setTimeout>);
+  vi.stubGlobal('requestAnimationFrame', timerRaf);
+  vi.stubGlobal('cancelAnimationFrame', timerCancelRaf);
+  const prevRaf = env.window.requestAnimationFrame;
+  const prevCancelRaf = env.window.cancelAnimationFrame;
+  Object.defineProperty(env.window, 'requestAnimationFrame', {
+    configurable: true,
+    writable: true,
+    value: timerRaf,
+  });
+  Object.defineProperty(env.window, 'cancelAnimationFrame', {
+    configurable: true,
+    writable: true,
+    value: timerCancelRaf,
+  });
 
   return {
-    document: document as unknown as Document,
-    target,
+    document: env.document,
+    target: env.container,
     restore() {
-      for (const key of GLOBAL_DOM_KEYS) {
-        const desc = savedDescriptors.get(key);
-        if (desc) {
-          Object.defineProperty(globalThis, key, desc);
-        } else {
-          Reflect.deleteProperty(globalThis, key);
-        }
-      }
+      Object.defineProperty(env.window, 'requestAnimationFrame', {
+        configurable: true,
+        writable: true,
+        value: prevRaf,
+      });
+      Object.defineProperty(env.window, 'cancelAnimationFrame', {
+        configurable: true,
+        writable: true,
+        value: prevCancelRaf,
+      });
+      env.cleanup();
     },
   };
 }
 
 describe('OPML structured summary and full error disclosure across /settings and /onboarding', () => {
-  let tempDir = '';
-  let bundlePath = '';
-  let bundleMod: ViewsBundleModule | null = null;
-  let mocks: OpmlViewsMocks;
   const cleanupFns: Array<() => Promise<void> | void> = [];
 
-  beforeAll(async () => {
-    tempDir = mkdtempSync(join(tmpdir(), 'fmm-opml-views-test-'));
-    bundlePath = join(tempDir, 'opml-views-bundle.mjs');
-    const settingsPath = resolve(
-      process.cwd(),
-      'src/routes/settings/+page.svelte',
-    );
-    const onboardingPath = resolve(
-      process.cwd(),
-      'src/routes/onboarding/+page.svelte',
-    );
-
-    const wrapperSource = `
-      import { mount, unmount, flushSync, tick } from 'svelte';
-      import SettingsPage from ${JSON.stringify(settingsPath)};
-      import OnboardingPage from ${JSON.stringify(onboardingPath)};
-      export { mount, unmount, flushSync, tick, SettingsPage, OnboardingPage };
-    `;
-
-    const result = await build({
-      stdin: {
-        contents: wrapperSource,
-        resolveDir: process.cwd(),
-        loader: 'ts',
-      },
-      bundle: true,
-      write: false,
-      format: 'esm',
-      platform: 'browser',
-      conditions: ['browser', 'svelte'],
-      plugins: [
-        {
-          name: 'sveltekit-and-feeds-stubs',
-          setup(builder) {
-            builder.onResolve(
-              {
-                filter:
-                  /^(\$app\/(navigation|forms|state)|#lib\/feeds\.ts|#lib\/client\/csrf\.ts|#lib\/stores\/(toast|theme)\.svelte\.ts|#lib\/components\/ThemeChooser\.svelte)$/,
-              },
-              (args) => ({
-                path: args.path,
-                namespace: 'opml-test-stub',
-              }),
-            );
-            builder.onLoad(
-              { filter: /.*/, namespace: 'opml-test-stub' },
-              (args) => {
-                if (args.path === '$app/navigation') {
-                  return {
-                    contents: `
-                      export const refreshAll = (...a) => globalThis.__opmlViewsTestMocks.refreshAll(...a);
-                      export const goto = (...a) => globalThis.__opmlViewsTestMocks.goto(...a);
-                    `,
-                    loader: 'js',
-                  };
-                }
-                if (args.path === '$app/forms') {
-                  return {
-                    contents: `export const enhance = () => ({ destroy() {} });`,
-                    loader: 'js',
-                  };
-                }
-                if (args.path === '$app/state') {
-                  return {
-                    contents: `
-                      export const page = {
-                        get data() {
-                          return globalThis.__opmlViewsTestMocks.pageData;
-                        }
-                      };
-                    `,
-                    loader: 'js',
-                  };
-                }
-                if (args.path === '#lib/client/csrf.ts') {
-                  return {
-                    contents: `export const FEED_DISCOVERY_TIMEOUT_MS = 30000; export const fetchWithCsrf = (...a) => globalThis.__opmlViewsTestMocks.fetchWithCsrf(...a);`,
-                    loader: 'js',
-                  };
-                }
-                if (args.path === '#lib/stores/toast.svelte.ts') {
-                  return {
-                    contents: `export const addToast = () => {};`,
-                    loader: 'js',
-                  };
-                }
-                if (args.path === '#lib/stores/theme.svelte.ts') {
-                  return {
-                    contents: `
-                      export const THEMES = [
-                        { name: 'cerberus', label: 'Cerberus', themeColor: '#121212' },
-                        { name: 'modern', label: 'Modern', themeColor: '#292e6e' },
-                        { name: 'catppuccin', label: 'Catppuccin', themeColor: '#1e1e2e' },
-                        { name: 'rose', label: 'Rose', themeColor: '#252228' },
-                        { name: 'pine', label: 'Pine', themeColor: '#1d2218' },
-                        { name: 'seafoam', label: 'Seafoam', themeColor: '#1f4052' },
-                      ];
-                      export const themeStore = { current: 'cerberus', set() {} };
-                    `,
-                    loader: 'js',
-                  };
-                }
-                if (args.path === '#lib/feeds.ts') {
-                  return {
-                    contents: `
-                      export const importOpmlWithToasts = (...a) => globalThis.__opmlViewsTestMocks.importOpmlWithToasts(...a);
-                      export const importOpmlUrlWithToasts = (...a) => globalThis.__opmlViewsTestMocks.importOpmlUrlWithToasts(...a);
-                      export const openOpmlImportPicker = (...a) => globalThis.__opmlViewsTestMocks.openOpmlImportPicker(...a);
-                      export const importOpmlUrl = (...a) => globalThis.__opmlViewsTestMocks.importOpmlUrl(...a);
-                      export const reconcileOpmlOfflineCache = (...a) => globalThis.__opmlViewsTestMocks.reconcileOpmlOfflineCache(...a);
-                    `,
-                    loader: 'js',
-                  };
-                }
-                return {
-                  contents: `export default function ThemeChooserStub() {}`,
-                  loader: 'js',
-                };
-              },
-            );
-            builder.onLoad({ filter: /\.svelte$/ }, async (args) => {
-              const source = readFileSync(args.path, 'utf8');
-              const preprocessed = await preprocess(source, vitePreprocess(), {
-                filename: args.path,
-              });
-              const compiled = compile(preprocessed.code, {
-                filename: args.path,
-                generate: 'client',
-                css: 'injected',
-              });
-              return {
-                contents: compiled.js.code.replaceAll('<!>', '<!---->'),
-                loader: 'js',
-              };
-            });
-          },
-        },
-      ],
-    });
-
-    writeFileSync(bundlePath, result.outputFiles[0].text, 'utf8');
-  });
-
   beforeEach(() => {
-    mocks = {
-      refreshAll: vi.fn().mockResolvedValue(undefined),
-      goto: vi.fn().mockResolvedValue(undefined),
-      fetchWithCsrf: vi.fn().mockResolvedValue({
-        ok: true,
-        json: async () => ({ success: true }),
-      }),
-      importOpmlWithToasts: vi.fn(),
-      importOpmlUrlWithToasts: vi.fn().mockResolvedValue(undefined),
-      openOpmlImportPicker: vi.fn(),
-      importOpmlUrl: vi.fn().mockResolvedValue(undefined),
-      reconcileOpmlOfflineCache: vi.fn().mockResolvedValue(undefined),
-      pageData: { feedCategories: ['Tech'], userId: 'admin' },
-    };
-    globalThis.__opmlViewsTestMocks = mocks;
+    mocks.refreshAll.mockReset().mockResolvedValue(undefined);
+    mocks.goto.mockReset().mockResolvedValue(undefined);
+    mocks.fetchWithCsrf.mockReset().mockResolvedValue({
+      ok: true,
+      json: async () => ({ success: true }),
+    });
+    mocks.importOpmlWithToasts.mockReset();
+    mocks.importOpmlUrlWithToasts.mockReset().mockResolvedValue(undefined);
+    mocks.openOpmlImportPicker.mockReset();
+    mocks.importOpmlUrl.mockReset().mockResolvedValue(undefined);
+    mocks.reconcileOpmlOfflineCache.mockReset().mockResolvedValue(undefined);
+    mocks.pageData = { feedCategories: ['Tech'], userId: 'admin' };
   });
 
   afterEach(async () => {
@@ -439,37 +174,20 @@ describe('OPML structured summary and full error disclosure across /settings and
     vi.unstubAllGlobals();
   });
 
-  afterAll(() => {
-    globalThis.__opmlViewsTestMocks = undefined;
-    if (tempDir) {
-      rmSync(tempDir, { recursive: true, force: true });
-    }
-  });
-
-  async function ensureBundleLoaded(): Promise<ViewsBundleModule> {
-    if (!bundleMod) {
-      bundleMod = (await import(
-        pathToFileURL(bundlePath).href
-      )) as ViewsBundleModule;
-    }
-    return bundleMod;
-  }
-
-  async function flushUi(mod: ViewsBundleModule) {
-    mod.flushSync();
+  async function flushUi() {
+    flushSync();
     for (let i = 0; i < 4; i++) {
-      await mod.tick();
+      await tick();
       await Promise.resolve();
     }
-    mod.flushSync();
+    flushSync();
   }
 
   it('shows structured counts, untruncated error disclosure, and offline refresh wiring on /settings', async () => {
-    const dom = installLinkedomDom();
+    const dom = installOpmlDom(setupDomTestEnv());
     cleanupFns.push(() => dom.restore());
-    const mod = await ensureBundleLoaded();
 
-    const instance = mod.mount(mod.SettingsPage, {
+    const instance = mount(SettingsPage, {
       target: dom.target,
       props: {
         data: {
@@ -479,19 +197,19 @@ describe('OPML structured summary and full error disclosure across /settings and
           hideOnOpen: false,
           rankingProvider: 'jev',
           rankingProviderConfigured: { jev: true, subq: false },
-        },
+        } as any,
         form: null,
       },
     });
-    cleanupFns.push(() => mod.unmount(instance));
-    await flushUi(mod);
+    cleanupFns.push(() => unmount(instance));
+    await flushUi();
 
     const importBtn = Array.from(dom.target.querySelectorAll('button')).find(
       (btn) => btn.textContent?.replace(/\s+/g, ' ').trim() === 'Import OPML',
     );
     expect(importBtn).toBeDefined();
     importBtn!.click();
-    await flushUi(mod);
+    await flushUi();
 
     expect(mocks.importOpmlWithToasts).toHaveBeenCalledTimes(1);
     const opts = mocks.importOpmlWithToasts.mock.calls[0]?.[0] as {
@@ -520,7 +238,7 @@ describe('OPML structured summary and full error disclosure across /settings and
     opts.onResult?.(summaryResult);
     await opts.onImported?.(summaryResult);
     expect(mocks.refreshAll).toHaveBeenCalledTimes(1);
-    await flushUi(mod);
+    await flushUi();
 
     expect(dom.target.textContent).toContain('3 added');
     expect(dom.target.textContent).toContain('1 updated');
@@ -544,7 +262,7 @@ describe('OPML structured summary and full error disclosure across /settings and
     ).toEqual(errors);
 
     await opts.onInspectErrors?.();
-    await flushUi(mod);
+    await flushUi();
     expect(
       Boolean(errorDetails?.open || errorDetails?.hasAttribute('open')),
     ).toBe(true);
@@ -555,7 +273,7 @@ describe('OPML structured summary and full error disclosure across /settings and
     // Refresh failure does not reject or clear the OPML summary card on /settings
     mocks.refreshAll.mockRejectedValueOnce(new Error('Refresh failed'));
     await expect(opts.onImported?.(summaryResult)).resolves.toBeUndefined();
-    await flushUi(mod);
+    await flushUi();
     expect(dom.target.textContent).toContain('3 added');
 
     // Dismissing the OPML summary card restores focus to Import OPML on /settings
@@ -565,21 +283,20 @@ describe('OPML structured summary and full error disclosure across /settings and
     expect(dismissBtn).toBeDefined();
     dismissBtn!.focus();
     dismissBtn!.click();
-    await flushUi(mod);
+    await flushUi();
     expect(opmlSection?.querySelector('details')).toBeNull();
     expect(dom.document.activeElement).toBe(importBtn);
   });
 
   it('shows validation errors, partial import structured counts, untruncated error disclosure, and offline cache sync on /onboarding', async () => {
-    const dom = installLinkedomDom();
+    const dom = installOpmlDom(setupDomTestEnv());
     cleanupFns.push(() => dom.restore());
-    const mod = await ensureBundleLoaded();
 
-    const instance = mod.mount(mod.OnboardingPage, {
+    const instance = mount(OnboardingPage, {
       target: dom.target,
     });
-    cleanupFns.push(() => mod.unmount(instance));
-    await flushUi(mod);
+    cleanupFns.push(() => unmount(instance));
+    await flushUi();
 
     const findImportButton = () =>
       Array.from(dom.target.querySelectorAll('button')).find(
@@ -588,7 +305,7 @@ describe('OPML structured summary and full error disclosure across /settings and
 
     // 1. Invalid upload surfaces actionable HTTP 400 error on Step 1 instead of empty info state
     findImportButton()!.click();
-    await flushUi(mod);
+    await flushUi();
     const firstCall = mocks.openOpmlImportPicker.mock.calls[0]?.[0] as {
       onStart?: () => void;
       onHttpError?: (msg?: string) => void;
@@ -598,7 +315,7 @@ describe('OPML structured summary and full error disclosure across /settings and
     firstCall.onHttpError?.(
       'This file is an HTML web page, not an OPML subscription list. Export an .opml file from your feed reader, or paste the site URL into Add feed.',
     );
-    await flushUi(mod);
+    await flushUi();
     expect(dom.target.textContent).toContain('Step 1 of 2');
     expect(
       dom.target.querySelector('#opml-error')?.textContent?.trim(),
@@ -606,7 +323,7 @@ describe('OPML structured summary and full error disclosure across /settings and
 
     // 2. Partial import with added + updated + unchanged + multiple errors reconciles offline cache, advances to Step 2, and renders every error in a disclosure panel
     findImportButton()!.click();
-    await flushUi(mod);
+    await flushUi();
     const secondCall = mocks.openOpmlImportPicker.mock.calls[1]?.[0] as {
       onStart?: () => void;
       onSuccess?: (res: OpmlImportResult) => Promise<void>;
@@ -631,7 +348,7 @@ describe('OPML structured summary and full error disclosure across /settings and
     };
     secondCall.onStart?.();
     await secondCall.onSuccess?.(partialResult);
-    await flushUi(mod);
+    await flushUi();
 
     expect(mocks.reconcileOpmlOfflineCache).toHaveBeenCalledWith(
       'admin',
@@ -656,9 +373,8 @@ describe('OPML structured summary and full error disclosure across /settings and
   });
 
   it('reconciles multi-feed onboarding subscriptions with a full-backup OPML import across Step 1 and Step 2', async () => {
-    const dom = installLinkedomDom();
+    const dom = installOpmlDom(setupDomTestEnv());
     cleanupFns.push(() => dom.restore());
-    const mod = await ensureBundleLoaded();
 
     // Seed two feeds added during multi-feed onboarding (or server load) before OPML backup import
     mocks.pageData = {
@@ -711,11 +427,11 @@ describe('OPML structured summary and full error disclosure across /settings and
     });
     vi.stubGlobal('fetch', fetchMock);
 
-    const instance = mod.mount(mod.OnboardingPage, {
+    const instance = mount(OnboardingPage, {
       target: dom.target,
     });
-    cleanupFns.push(() => mod.unmount(instance));
-    await flushUi(mod);
+    cleanupFns.push(() => unmount(instance));
+    await flushUi();
 
     // Step 1 initially shows the 2 multi-feed onboarding subscriptions and Continue (2)
     expect(dom.target.textContent).toContain('Added feeds (2)');
@@ -728,7 +444,7 @@ describe('OPML structured summary and full error disclosure across /settings and
     );
     expect(importBtn).toBeDefined();
     importBtn!.click();
-    await flushUi(mod);
+    await flushUi();
 
     const pickerOpts = mocks.openOpmlImportPicker.mock.calls[0]?.[0] as {
       onStart?: () => void;
@@ -752,7 +468,7 @@ describe('OPML structured summary and full error disclosure across /settings and
 
     pickerOpts.onStart?.();
     await pickerOpts.onSuccess?.(backupResult);
-    await flushUi(mod);
+    await flushUi();
 
     expect(mocks.reconcileOpmlOfflineCache).toHaveBeenCalledWith(
       'admin',
@@ -776,7 +492,7 @@ describe('OPML structured summary and full error disclosure across /settings and
     );
     expect(backBtn).toBeDefined();
     backBtn!.click();
-    await flushUi(mod);
+    await flushUi();
 
     expect(dom.target.textContent).toContain('Step 1 of 2');
     expect(dom.target.textContent).toContain('Added feeds (3)');
@@ -808,7 +524,7 @@ describe('OPML structured summary and full error disclosure across /settings and
       (btn) => btn.textContent?.replace(/\s+/g, ' ').trim() === 'Import OPML',
     );
     importBtnAgain!.click();
-    await flushUi(mod);
+    await flushUi();
 
     const secondPickerOpts = mocks.openOpmlImportPicker.mock.calls[1]?.[0] as {
       onStart?: () => void;
@@ -825,7 +541,7 @@ describe('OPML structured summary and full error disclosure across /settings and
     };
     secondPickerOpts.onStart?.();
     await secondPickerOpts.onSuccess?.(partialOnOfflineRefresh);
-    await flushUi(mod);
+    await flushUi();
 
     const step2AfterRefreshError =
       dom.target.textContent?.replace(/\s+/g, ' ') ?? '';
@@ -843,7 +559,7 @@ describe('OPML structured summary and full error disclosure across /settings and
       (btn) => btn.textContent?.replace(/\s+/g, ' ').trim() === 'Back',
     );
     backBtnAgain!.click();
-    await flushUi(mod);
+    await flushUi();
 
     fetchMock.mockResolvedValueOnce({
       ok: true,
@@ -883,7 +599,7 @@ describe('OPML structured summary and full error disclosure across /settings and
       (btn) => btn.textContent?.replace(/\s+/g, ' ').trim() === 'Import OPML',
     );
     importBtnThird!.click();
-    await flushUi(mod);
+    await flushUi();
     const thirdPickerOpts = mocks.openOpmlImportPicker.mock.calls[2]?.[0] as {
       onStart?: () => void;
       onSuccess?: (res: OpmlImportResult) => Promise<void>;
@@ -896,7 +612,7 @@ describe('OPML structured summary and full error disclosure across /settings and
       unchanged: 4,
       errors: [],
     });
-    await flushUi(mod);
+    await flushUi();
     expect(dom.target.textContent).toContain('Step 1 of 2');
     expect(dom.target.textContent).toContain('Added feeds (4)');
     expect(dom.target.textContent).toContain('Continue (4)');
@@ -907,20 +623,18 @@ describe('OPML structured summary and full error disclosure across /settings and
     ) as HTMLInputElement | null;
     expect(onboardingUrlInput).not.toBeNull();
     onboardingUrlInput!.value = 'https://remote.example/onboarding.opml';
-    onboardingUrlInput!.dispatchEvent(
-      new dom.document.defaultView!.Event('input', { bubbles: true }),
-    );
-    await flushUi(mod);
+    onboardingUrlInput!.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
 
     const onboardingForm = onboardingUrlInput!.closest('form');
     expect(onboardingForm).not.toBeNull();
     onboardingForm!.dispatchEvent(
-      new dom.document.defaultView!.Event('submit', {
+      new Event('submit', {
         bubbles: true,
         cancelable: true,
       }),
     );
-    await flushUi(mod);
+    await flushUi();
     expect(mocks.importOpmlUrl).toHaveBeenCalledWith(
       'https://remote.example/onboarding.opml',
       expect.any(Object),
@@ -928,14 +642,10 @@ describe('OPML structured summary and full error disclosure across /settings and
   });
 
   it('submits inline remote OPML URLs from /settings Data and privacy section', async () => {
-    const dom = installLinkedomDom();
+    const dom = installOpmlDom(setupDomTestEnv());
     cleanupFns.push(() => dom.restore());
 
-    const mod = (await import(
-      pathToFileURL(bundlePath).href
-    )) as ViewsBundleModule;
-    bundleMod = mod;
-    const instance = mod.mount(mod.SettingsPage, {
+    const instance = mount(SettingsPage, {
       target: dom.target,
       props: {
         data: {
@@ -945,35 +655,33 @@ describe('OPML structured summary and full error disclosure across /settings and
           hideOnOpen: false,
           rankingProvider: 'jev',
           rankingProviderConfigured: { jev: true, subq: false },
-        },
+        } as any,
         form: null,
       },
     });
-    cleanupFns.push(() => mod.unmount(instance));
-    await mod.tick();
-    mod.flushSync();
+    cleanupFns.push(() => unmount(instance));
+    await tick();
+    flushSync();
 
     const settingsUrlInput = dom.document.getElementById(
       'settings-remote-opml-url',
     ) as HTMLInputElement | null;
     expect(settingsUrlInput).not.toBeNull();
     settingsUrlInput!.value = 'https://remote.example/settings-feeds.opml';
-    settingsUrlInput!.dispatchEvent(
-      new dom.document.defaultView!.Event('input', { bubbles: true }),
-    );
-    await mod.tick();
-    mod.flushSync();
+    settingsUrlInput!.dispatchEvent(new Event('input', { bubbles: true }));
+    await tick();
+    flushSync();
 
     const settingsForm = settingsUrlInput!.closest('form');
     expect(settingsForm).not.toBeNull();
     settingsForm!.dispatchEvent(
-      new dom.document.defaultView!.Event('submit', {
+      new Event('submit', {
         bubbles: true,
         cancelable: true,
       }),
     );
-    await mod.tick();
-    mod.flushSync();
+    await tick();
+    flushSync();
 
     expect(mocks.importOpmlUrlWithToasts).toHaveBeenCalledWith(
       'https://remote.example/settings-feeds.opml',

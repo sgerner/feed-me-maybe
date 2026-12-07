@@ -488,4 +488,90 @@ describe('Reader mode switches WCAG 2.5.3 label-in-name across open modes', () =
       }
     }
   });
+
+  it('renders three-state source switcher, linked feed badge with F shortcut, KeyboardShortcuts F entry, and Edit CSS selectors link on selector errors', () => {
+    const appHelp = render(KeyboardShortcuts, {
+      props: { open: true, reader: true, readerMode: 'app' },
+    }).body;
+    expect(appHelp).toContain('Open parent feed');
+
+    mockPage.url = new URL('http://localhost/articles/art-sources?mode=app');
+    const { body } = render(ReaderPage, {
+      props: {
+        data: {
+          effectiveMode: 'app',
+          archiveFailed: false,
+          article: {
+            id: 'art-sources',
+            feed_id: 'feed-42',
+            feed_title: 'Engineering Blog',
+            url: 'https://example.com/sources',
+            title: 'Multi-Source Article',
+            summary: 'Short 500-char plain summary.',
+            feed_content:
+              '<p>Full sanitized <strong>Feed HTML</strong> with rich markup.</p>',
+            content: '<p>Extracted publisher full text body.</p>',
+            archive_content: '<p>Archived mirror snapshot body.</p>',
+            archive_title: 'Archived Mirror Headline',
+            archive_url: 'https://archive.ph/sources-1',
+            body_origin: 'crawled',
+          },
+        },
+      },
+    });
+    const doc = parseHTML(
+      `<!doctype html><html><body>${body}</body></html>`,
+    ).document;
+
+    const feedBadgeLink = doc.querySelector('a[href="/feeds/feed-42"]');
+    expect(feedBadgeLink).not.toBeNull();
+    expect(feedBadgeLink?.textContent).toContain('Engineering Blog');
+    expect(feedBadgeLink?.querySelector('kbd')?.textContent?.trim()).toBe('F');
+
+    const tabs = Array.from(
+      doc.querySelectorAll(
+        '[role="tablist"][aria-label="Article content source"] [role="tab"]',
+      ),
+    ).map((el) => ({
+      text: el.textContent?.trim(),
+      selected: el.getAttribute('aria-selected'),
+    }));
+    expect(tabs).toEqual([
+      { text: 'Feed HTML', selected: 'false' },
+      { text: 'Full text', selected: 'true' },
+      { text: 'Archive', selected: 'false' },
+    ]);
+
+    // Archive failure banner links to feed CSS selector settings
+    mockPage.url = new URL(
+      'http://localhost/articles/art-arch-err?mode=archive',
+    );
+    const errDoc = parseHTML(
+      `<!doctype html><html><body>${
+        render(ReaderPage, {
+          props: {
+            data: {
+              effectiveMode: 'archive',
+              archiveFailed: true,
+              article: {
+                id: 'art-arch-err',
+                feed_id: 'feed-99',
+                feed_title: 'Paywalled News',
+                url: 'https://example.com/paywalled',
+                title: 'Paywalled Story',
+                feed_content: '<p>Saved feed HTML fallback.</p>',
+                content: '<p>Saved feed HTML fallback.</p>',
+                body_origin: 'summary',
+              },
+            },
+          },
+        }).body
+      }</body></html>`,
+    ).document;
+    const editCssLink = errDoc.querySelector(
+      'a[href="/feeds/feed-99?settings=1#feed-css-selector-help"]',
+    );
+    expect(editCssLink).not.toBeNull();
+    expect(editCssLink?.textContent?.trim()).toBe('Edit CSS selectors');
+  });
 });

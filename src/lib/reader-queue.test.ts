@@ -252,25 +252,25 @@ describe('stale-queue rejection and cross-page reader queues', () => {
       }),
     ).not.toBeNull();
 
-    // Normalizes /search default sort=relevance across from and referrer URLs
-    const searchRelevanceRaw = serializeReaderQueue({
+    // Normalizes /search default sort=recent for filter-only queries across from and referrer URLs
+    const searchFilterRecentRaw = serializeReaderQueue({
       ids: ['s1', 's2', 's3'],
-      source: '/search?q=is%3Aunread&sort=relevance',
+      source: '/search?q=is%3Aunread&sort=recent',
       pagination: {
         kind: 'search',
         nextCursor: 'cursor-1',
         query: 'is:unread',
-        sort: 'relevance',
+        sort: 'recent',
       },
     });
     expect(
-      parseStoredReaderQueue(searchRelevanceRaw, {
+      parseStoredReaderQueue(searchFilterRecentRaw, {
         articleId: 's2',
         rawFrom: '/search?q=is%3Aunread',
       }),
     ).not.toBeNull();
     expect(
-      parseStoredReaderQueue(searchRelevanceRaw, {
+      parseStoredReaderQueue(searchFilterRecentRaw, {
         articleId: 's2',
         rawFrom: null,
         referrer: 'http://localhost/search?q=is%3Aunread',
@@ -278,16 +278,56 @@ describe('stale-queue rejection and cross-page reader queues', () => {
       }),
     ).not.toBeNull();
     expect(
-      parseStoredReaderQueue(searchRelevanceRaw, {
+      parseStoredReaderQueue(searchFilterRecentRaw, {
         articleId: 's2',
-        rawFrom: '/search?q=is%3Aunread&sort=recent',
+        rawFrom: '/search?q=is%3Aunread&sort=relevance',
       }),
     ).toBeNull();
     expect(
-      parseStoredReaderQueue(searchRelevanceRaw, {
+      parseStoredReaderQueue(searchFilterRecentRaw, {
         articleId: 's2',
         rawFrom: null,
-        referrer: 'http://localhost/search?q=is%3Aunread&sort=recent',
+        referrer: 'http://localhost/search?q=is%3Aunread&sort=relevance',
+        currentOrigin: 'http://localhost',
+      }),
+    ).toBeNull();
+
+    // Normalizes /search default sort=relevance for keyword queries across from and referrer URLs
+    const searchKeywordRelevanceRaw = serializeReaderQueue({
+      ids: ['s1', 's2', 's3'],
+      source: '/search?q=rust&sort=relevance',
+      pagination: {
+        kind: 'search',
+        nextCursor: 'cursor-1',
+        query: 'rust',
+        sort: 'relevance',
+      },
+    });
+    expect(
+      parseStoredReaderQueue(searchKeywordRelevanceRaw, {
+        articleId: 's2',
+        rawFrom: '/search?q=rust',
+      }),
+    ).not.toBeNull();
+    expect(
+      parseStoredReaderQueue(searchKeywordRelevanceRaw, {
+        articleId: 's2',
+        rawFrom: null,
+        referrer: 'http://localhost/search?q=rust',
+        currentOrigin: 'http://localhost',
+      }),
+    ).not.toBeNull();
+    expect(
+      parseStoredReaderQueue(searchKeywordRelevanceRaw, {
+        articleId: 's2',
+        rawFrom: '/search?q=rust&sort=recent',
+      }),
+    ).toBeNull();
+    expect(
+      parseStoredReaderQueue(searchKeywordRelevanceRaw, {
+        articleId: 's2',
+        rawFrom: null,
+        referrer: 'http://localhost/search?q=rust&sort=recent',
         currentOrigin: 'http://localhost',
       }),
     ).toBeNull();

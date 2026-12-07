@@ -14,7 +14,10 @@
     OFFLINE_PRIVATE_DATA_CLEARED_EVENT,
     shouldIgnoreStaleOfflineFallback,
   } from '#lib/offline/index.ts';
-  import { buildCategoryStreamHref } from '#lib/utils/sidebar-state.ts';
+  import {
+    buildCategorySearchHref,
+    buildCategoryStreamHref,
+  } from '#lib/utils/sidebar-state.ts';
 
   type Article = {
     id: string;
@@ -234,6 +237,12 @@
       {#if activeCategory}
         <a href="/feeds" class="btn preset-tonal no-underline">
           Manage feeds
+        </a>
+        <a
+          href={buildCategorySearchHref(activeCategory)}
+          class="btn preset-tonal no-underline"
+        >
+          Search category
         </a>
       {/if}
     {/snippet}

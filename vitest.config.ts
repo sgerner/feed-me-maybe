@@ -1,5 +1,4 @@
 import fs from 'node:fs/promises';
-import path from 'node:path';
 import { configDefaults, defineConfig, type Plugin } from 'vitest/config';
 import { sveltekit } from '@sveltejs/kit/vite';
 import { compile, compileModule, preprocess } from 'svelte/compiler';
@@ -161,20 +160,12 @@ export default defineConfig({
         extends: true,
         plugins: [svelteClientDomPlugin()],
         resolve: {
-          alias: [
-            {
-              find: /^svelte$/,
-              replacement: path.resolve(
-                'node_modules/svelte/src/index-client.js',
-              ),
-            },
-            {
-              find: /^svelte\/reactivity$/,
-              replacement: path.resolve(
-                'node_modules/svelte/src/reactivity/index-client.js',
-              ),
-            },
-          ],
+          conditions: ['browser'],
+        },
+        ssr: {
+          resolve: {
+            conditions: ['browser'],
+          },
         },
         test: {
           name: 'dom',

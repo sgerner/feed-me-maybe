@@ -2,6 +2,7 @@
   import { tick } from 'svelte';
   import { fly, fade } from 'svelte/transition';
   import { refreshAll } from '$app/navigation';
+  import { page as pageStore } from '$app/state';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import {
     createFocusGuard,
@@ -74,6 +75,80 @@
   let confirmingReset = $state(false);
   let confirmingClearArchived = $state(false);
   let trainingResetLocally = $state(false);
+  let highlightedPrefId = $state<string | null>(null);
+  let lastFocusedQueryPrefId = $state<string | null>(null);
+
+  const queryPrefId = $derived.by(() => {
+    try {
+      return pageStore.url.searchParams.get('pref')?.trim() || null;
+    } catch {
+      if (typeof window !== 'undefined' && window.location?.search) {
+        return (
+          new URLSearchParams(window.location.search).get('pref')?.trim() ||
+          null
+        );
+      }
+      return null;
+    }
+  });
+
+  $effect(() => {
+    const targetId = queryPrefId;
+    if (!targetId || targetId === lastFocusedQueryPrefId) return;
+
+    const activeMatch = preferences.find((p) => p.id === targetId);
+    if (activeMatch) {
+      lastFocusedQueryPrefId = targetId;
+      highlightedPrefId = targetId;
+      if (polarityFilter !== 'all' && polarityFilter !== activeMatch.polarity) {
+        polarityFilter = 'all';
+      }
+      if (activeMatch.type === 'phrase') {
+        showPhrases = true;
+        const allPhrases = preferences.filter((p) => p.type === 'phrase');
+        const phraseIndex = allPhrases.findIndex((p) => p.id === targetId);
+        if (phraseIndex >= phraseLimit) {
+          phraseLimit = phraseIndex + 1;
+        }
+      }
+      void tick().then(() => {
+        const el = findElementById(`pref-card-${targetId}`);
+        if (el) {
+          if (el instanceof HTMLElement) {
+            el.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+          }
+          focusElement(() => el);
+        }
+      });
+      return;
+    }
+
+    const archivedMatch = archivedPreferences.find(
+      (item) => item.id === targetId || item.original_id === targetId,
+    );
+    if (archivedMatch) {
+      lastFocusedQueryPrefId = targetId;
+      highlightedPrefId = archivedMatch.id;
+      if (archiveSearchQuery.trim() !== '') {
+        archiveSearchQuery = '';
+      }
+      const archivedIndex = archivedPreferences.findIndex(
+        (item) => item.id === archivedMatch.id,
+      );
+      if (archivedIndex >= archivedLimit) {
+        archivedLimit = archivedIndex + 1;
+      }
+      void tick().then(() => {
+        const el = findElementById(`archived-pref-card-${archivedMatch.id}`);
+        if (el) {
+          if (el instanceof HTMLElement) {
+            el.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+          }
+          focusElement(() => el);
+        }
+      });
+    }
+  });
 
   $effect(() => {
     if (pageData !== undefined) {
@@ -760,7 +835,13 @@
       p.displayType || formatPreferenceType(p.type, p.polarity)}
     {@const reinforcedAgo = formatReinforcedAgo(p.last_reinforced)}
     <div
-      class="glass-card glass-card-hover p-4"
+      id="pref-card-{p.id}"
+      tabindex="-1"
+      data-highlighted={highlightedPrefId === p.id ? 'true' : undefined}
+      class="glass-card glass-card-hover scroll-mt-24 p-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-warning-400/70 {highlightedPrefId ===
+      p.id
+        ? 'ring-2 ring-warning-400/60'
+        : ''}"
       in:fly={{ y: 10, duration: 280, delay: Math.min(i * 30, 300) }}
     >
       <div class="flex flex-wrap items-start justify-between gap-3">
@@ -1261,7 +1342,15 @@
             item.displayType || formatPreferenceType(item.type, item.polarity)}
           {@const archivedAgo = formatReinforcedAgo(item.archived_at)}
           <div
-            class="glass-card p-4"
+            id="archived-pref-card-{item.id}"
+            tabindex="-1"
+            data-highlighted={highlightedPrefId === item.id
+              ? 'true'
+              : undefined}
+            class="glass-card scroll-mt-24 p-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-warning-400/70 {highlightedPrefId ===
+            item.id
+              ? 'ring-2 ring-warning-400/60'
+              : ''}"
             in:fly={{ y: 8, duration: 240, delay: Math.min(i * 25, 240) }}
           >
             <div class="flex flex-wrap items-start justify-between gap-3">

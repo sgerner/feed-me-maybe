@@ -429,10 +429,16 @@ export function createShortcutDispatcher<T = string>(options: {
         options.onGlobalShortcut('sync', event);
         return true;
       }
-      if (event.key === '/' && options.onGlobalShortcut) {
-        event.preventDefault();
-        options.onGlobalShortcut('search', event);
-        return true;
+      if (event.key === '/') {
+        if (activeView?.onShortcut?.(event)) {
+          return true;
+        }
+        if (options.onGlobalShortcut) {
+          event.preventDefault();
+          options.onGlobalShortcut('search', event);
+          return true;
+        }
+        return false;
       }
       if (event.key === '\\' && options.onGlobalShortcut) {
         if (options.onGlobalShortcut('toggle-unread', event) !== false) {

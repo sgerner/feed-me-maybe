@@ -96,7 +96,7 @@ describe('/articles/[id]/+page.server load', () => {
     );
   });
 
-  it('fetches archive mirrors for summary-only articles, settles queued crawl jobs, and skips mirrors on revisit', async () => {
+  it('fetches archive mirrors for summary-only articles into isolated archive columns, leaves queued crawl jobs untouched, and skips mirrors on revisit', async () => {
     const archiveMod = await import('#lib/server/archive.ts');
     const { getDb } = await import('#lib/server/db/index.ts');
     const { load } = await import('./+page.server');
@@ -153,33 +153,32 @@ describe('/articles/[id]/+page.server load', () => {
       locals: { sessionId: 'sess-1' },
       url: new URL('http://localhost/articles/art-summary-only?mode=archive'),
     } as never)) as {
-      article: { content: string; image_url: string; archive_url?: string };
+      article: {
+        content: string;
+        archive_content?: string | null;
+        image_url: string;
+        archive_url?: string;
+      };
       archiveFailed: boolean;
     };
 
     expect(archiveSpy).toHaveBeenCalledTimes(1);
     expect(firstVisit.archiveFailed).toBe(false);
-    expect(firstVisit.article.content).toContain(
+    expect(firstVisit.article.archive_content).toContain(
       'Complete archived article body retrieved from mirror',
+    );
+    expect(firstVisit.article.content).toBe(
+      '<p>Brief teaser from RSS feed.</p>',
     );
     expect(firstVisit.article.image_url).toBe(
       'https://example.com/archive-hero.jpg',
     );
     expect(
       db
-        .prepare(
-          "SELECT status, result FROM jobs WHERE id = 'queued-crawl-arch'",
-        )
+        .prepare("SELECT status FROM jobs WHERE id = 'queued-crawl-arch'")
         .get(),
     ).toEqual({
-      status: 'completed',
-      result: JSON.stringify({
-        upgraded: true,
-        status: 'upgraded',
-        source: 'archive',
-        archiveUrl:
-          'https://archive.is/newest/https://example.com/summary-story',
-      }),
+      status: 'queued',
     });
 
     archiveSpy.mockClear();
@@ -189,7 +188,11 @@ describe('/articles/[id]/+page.server load', () => {
       locals: { sessionId: 'sess-1' },
       url: new URL('http://localhost/articles/art-summary-only?mode=archive'),
     } as never)) as {
-      article: { content: string; archive_url?: string };
+      article: {
+        content: string;
+        archive_content?: string | null;
+        archive_url?: string;
+      };
       archiveFailed: boolean;
     };
 
@@ -198,8 +201,11 @@ describe('/articles/[id]/+page.server load', () => {
     expect(secondVisit.article.archive_url).toBe(
       'https://archive.is/newest/https://example.com/summary-story',
     );
-    expect(secondVisit.article.content).toContain(
+    expect(secondVisit.article.archive_content).toContain(
       'Complete archived article body retrieved from mirror',
+    );
+    expect(secondVisit.article.content).toBe(
+      '<p>Brief teaser from RSS feed.</p>',
     );
   });
 
@@ -249,13 +255,15 @@ describe('/articles/[id]/+page.server load', () => {
       locals: { sessionId: 'sess-1' },
       url: new URL('http://localhost/articles/art-garbage-stored?mode=archive'),
     } as never)) as {
-      article: { content: string };
+      article: { content: string; archive_content?: string | null };
       archiveFailed: boolean;
     };
 
     expect(archiveSpy).toHaveBeenCalledTimes(1);
     expect(loaded.archiveFailed).toBe(false);
-    expect(loaded.article.content).toContain('Recovered valid archived body');
+    expect(loaded.article.archive_content).toContain(
+      'Recovered valid archived body',
+    );
   });
 
   it('fetches trimmed external_url in archive mode, normalizes snapshot and original anchors, and preserves hide_on_open state', async () => {
@@ -316,6 +324,7 @@ describe('/articles/[id]/+page.server load', () => {
     } as never)) as {
       article: {
         content: string;
+        archive_content?: string | null;
         archive_url?: string;
         read: number | boolean;
         hidden: number | boolean;
@@ -335,9 +344,16 @@ describe('/articles/[id]/+page.server load', () => {
     expect(Boolean(loaded.article.read)).toBe(true);
     expect(Boolean(loaded.article.hidden)).toBe(true);
     expect(loaded.article.ai_summary).toBe('Existing concise AI summary.');
-    expect(loaded.article.content).toContain('href="#user-content-fn1"');
-    expect(loaded.article.content).toContain('href="#user-content-fnref1"');
-    expect(loaded.article.content).toContain('id="user-content-fn1"');
+    expect(loaded.article.archive_content).toContain(
+      'href="#user-content-fn1"',
+    );
+    expect(loaded.article.archive_content).toContain(
+      'href="#user-content-fnref1"',
+    );
+    expect(loaded.article.archive_content).toContain('id="user-content-fn1"');
+    expect(loaded.article.content).toBe(
+      '<p><a href="https://news.ycombinator.com/item?id=99999">Comments</a></p>',
+    );
   });
 
   it('maps tab open_mode to app effectiveMode for automatic extraction and skips neighbor SQL on queued=1 data requests', async () => {
@@ -759,7 +775,11 @@ describe('/articles/[id]/+page.server load', () => {
         'http://localhost/articles/art-crawled-paywall?mode=archive',
       ),
     } as never)) as {
-      article: { content: string; archive_url?: string };
+      article: {
+        content: string;
+        archive_content?: string | null;
+        archive_url?: string;
+      };
       archiveFailed: boolean;
     };
 
@@ -768,34 +788,20 @@ describe('/articles/[id]/+page.server load', () => {
     expect(firstPaywallLoad.article.archive_url).toBe(
       'https://archive.ph/paywall-snap-1',
     );
-    expect(firstPaywallLoad.article.content).toContain(
+    expect(firstPaywallLoad.article.archive_content).toContain(
       'Recovered full archived prose with complete methodology',
     );
-    expect(firstPaywallLoad.article.content).toContain(
+    expect(firstPaywallLoad.article.archive_content).toContain(
       'href="#user-content-fn1"',
     );
-    expect(firstPaywallLoad.article.content).not.toContain(
+    expect(firstPaywallLoad.article.archive_content).not.toContain(
+      'for paying subscribers only',
+    );
+    expect(firstPaywallLoad.article.content).toContain(
       'for paying subscribers only',
     );
 
-    const settledArchiveJob = db
-      .prepare(
-        `SELECT result FROM jobs
-         WHERE type = 'article_crawl'
-           AND status = 'completed'
-           AND json_extract(payload, '$.articleId') = 'art-crawled-paywall'
-         ORDER BY COALESCE(completed_at, created_at) DESC, rowid DESC
-         LIMIT 1`,
-      )
-      .get() as { result: string } | undefined;
-    expect(JSON.parse(settledArchiveJob?.result || '{}')).toMatchObject({
-      source: 'archive',
-      status: 'upgraded',
-      upgraded: true,
-      archiveUrl: 'https://archive.ph/paywall-snap-1',
-    });
-
-    // 2. Revisit restores article.archive_url from completed archive job and skips external probes
+    // 2. Revisit restores article.archive_url and archive_content from isolated archive columns and skips external probes
     const revisitPaywallLoad = (await load({
       params: { id: 'art-crawled-paywall' },
       locals: { sessionId: 'sess-1' },
@@ -803,13 +809,20 @@ describe('/articles/[id]/+page.server load', () => {
         'http://localhost/articles/art-crawled-paywall?mode=archive',
       ),
     } as never)) as {
-      article: { content: string; archive_url?: string };
+      article: {
+        content: string;
+        archive_content?: string | null;
+        archive_url?: string;
+      };
       archiveFailed: boolean;
     };
     expect(archiveSpy).toHaveBeenCalledTimes(1);
     expect(revisitPaywallLoad.archiveFailed).toBe(false);
     expect(revisitPaywallLoad.article.archive_url).toBe(
       'https://archive.ph/paywall-snap-1',
+    );
+    expect(revisitPaywallLoad.article.archive_content).toContain(
+      'Recovered full archived prose with complete methodology',
     );
 
     // 3. 30-day operational job pruning retains the latest verified archive job, so archive probes stay skipped
@@ -826,12 +839,12 @@ describe('/articles/[id]/+page.server load', () => {
         'http://localhost/articles/art-crawled-paywall?mode=archive',
       ),
     } as never)) as {
-      article: { content: string };
+      article: { content: string; archive_content?: string | null };
       archiveFailed: boolean;
     };
     expect(archiveSpy).toHaveBeenCalledTimes(1);
     expect(afterPruneLoad.archiveFailed).toBe(false);
-    expect(afterPruneLoad.article.content).toContain(
+    expect(afterPruneLoad.article.archive_content).toContain(
       'Recovered full archived prose with complete methodology',
     );
 
@@ -841,7 +854,11 @@ describe('/articles/[id]/+page.server load', () => {
       locals: { sessionId: 'sess-1' },
       url: new URL('http://localhost/articles/art-full-ellipsis?mode=archive'),
     } as never)) as {
-      article: { content: string; archive_url?: string };
+      article: {
+        content: string;
+        archive_content?: string | null;
+        archive_url?: string;
+      };
       archiveFailed: boolean;
     };
     expect(archiveSpy).toHaveBeenCalledTimes(2);
@@ -849,7 +866,7 @@ describe('/articles/[id]/+page.server load', () => {
     expect(ellipsisLoad.article.archive_url).toBe(
       'https://archive.is/ellipsis-snap-2',
     );
-    expect(ellipsisLoad.article.content).toContain(
+    expect(ellipsisLoad.article.archive_content).toContain(
       'concrete recovery throughput numbers',
     );
   });
@@ -1102,7 +1119,11 @@ describe('/articles/[id]/+page.server load', () => {
         locals: { sessionId: 'sess-1' },
         url: new URL('http://localhost/articles/art-archive-rm?mode=archive'),
       } as never)) as {
-        article: { content: string; archive_url: string };
+        article: {
+          content: string;
+          archive_content?: string | null;
+          archive_url: string;
+        };
         archiveFailed: boolean;
       };
       expect(archiveSpy).toHaveBeenCalledWith(
@@ -1116,10 +1137,13 @@ describe('/articles/[id]/+page.server load', () => {
       expect(openedArchive.article.archive_url).toBe(
         'https://archive.is/snap-clean-3',
       );
-      expect(openedArchive.article.content).toContain(
+      expect(openedArchive.article.archive_content).toContain(
         'Clean publisher article prose',
       );
-      expect(openedArchive.article.content).not.toContain(
+      expect(openedArchive.article.archive_content).not.toContain(
+        'Bloated RSS sponsor footer',
+      );
+      expect(openedArchive.article.content).toContain(
         'Bloated RSS sponsor footer',
       );
     } finally {
@@ -1308,16 +1332,25 @@ describe('/articles/[id]/+page.server load', () => {
         'http://localhost/articles/art-multiblock-teaser?mode=archive',
       ),
     } as never)) as {
-      article: { content: string; archive_url?: string };
+      article: {
+        content: string;
+        archive_content?: string | null;
+        archive_url?: string;
+      };
       archiveFailed: boolean;
     };
 
     expect(archiveSpy).toHaveBeenCalledTimes(1);
-    expect(teaserResult.archiveFailed).toBe(true);
+    expect(teaserResult.archiveFailed).toBe(false);
     expect(teaserResult.article.content).toBe(multiBlockRssTeaser);
-    expect(teaserResult.article.archive_url).toBeUndefined();
+    expect(teaserResult.article.archive_content).toContain(
+      'Shorter mirror snippet.',
+    );
+    expect(teaserResult.article.archive_url).toBe(
+      'https://archive.is/newest/https://example.com/multiblock-teaser',
+    );
 
-    // Unarchived crawled row: mirror returns longer snapshot -> upgrades and stores archiveUrl
+    // Unarchived crawled row: mirror returns longer snapshot -> stores in archive_content without replacing content
     archiveSpy.mockResolvedValueOnce({
       archiveUrl:
         'https://archive.is/20260601/https://example.com/unarchived-crawled',
@@ -1333,7 +1366,11 @@ describe('/articles/[id]/+page.server load', () => {
         'http://localhost/articles/art-unarchived-crawled?mode=archive',
       ),
     } as never)) as {
-      article: { content: string; archive_url?: string };
+      article: {
+        content: string;
+        archive_content?: string | null;
+        archive_url?: string;
+      };
       archiveFailed: boolean;
     };
 
@@ -1342,7 +1379,10 @@ describe('/articles/[id]/+page.server load', () => {
     expect(crawledResult.article.archive_url).toBe(
       'https://archive.is/20260601/https://example.com/unarchived-crawled',
     );
-    expect(crawledResult.article.content).toContain(
+    expect(crawledResult.article.archive_content).toContain(
+      'Full archived investigative report with complete analysis',
+    );
+    expect(crawledResult.article.content).not.toContain(
       'Full archived investigative report with complete analysis',
     );
   });
@@ -1575,5 +1615,55 @@ describe('/articles/[id]/+page.server load', () => {
       publisherSpy.mockRestore();
       archiveSpy.mockRestore();
     }
+  });
+
+  it('exposes canSummarize based on usable provider credentials while keeping reader-open auto-queueing gated on ai_enabled', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const { load } = await import('./+page.server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+       VALUES ('feed-can-summarize', 'https://can-summarize.example/rss', 'Can Summarize Feed', 1, ?, ?)`,
+    ).run(now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, published_at, fetched_at, read, created_at, updated_at)
+       VALUES ('art-can-summarize', 'feed-can-summarize', 'https://can-summarize.example/1', 'Article Title', 'Summary text', '<p>Full readable body text for summarization.</p>', ?, ?, 0, ?, ?)`,
+    ).run(now, now, now, now);
+
+    // Without provider credentials: canSummarize is false
+    const withoutCreds = (await load({
+      params: { id: 'art-can-summarize' },
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/articles/art-can-summarize'),
+    } as never)) as { canSummarize: boolean };
+    expect(withoutCreds.canSummarize).toBe(false);
+
+    // With provider credentials and ai_enabled = 'false': canSummarize is true, but no auto-queued ai_process job
+    const creds = encrypt(JSON.stringify({ OPENAI_API_KEY: 'sk-reader-test' }));
+    db.prepare(
+      `INSERT INTO provider_configs
+         (id, provider_id, model_id, api_key_encrypted, api_key_nonce, custom_base_url, enabled, created_at, updated_at)
+       VALUES ('cfg-reader-paused', 'openai', 'gpt-4o-mini', ?, ?, NULL, 1, ?, ?)`,
+    ).run(creds.encrypted, creds.nonce, now, now);
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'false', ?)",
+    ).run(now);
+
+    const withPausedCreds = (await load({
+      params: { id: 'art-can-summarize' },
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/articles/art-can-summarize'),
+    } as never)) as { canSummarize: boolean };
+    expect(withPausedCreds.canSummarize).toBe(true);
+
+    const queuedAiJobs = db
+      .prepare(
+        "SELECT COUNT(*) AS count FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = 'art-can-summarize'",
+      )
+      .get() as { count: number };
+    expect(queuedAiJobs.count).toBe(0);
   });
 });

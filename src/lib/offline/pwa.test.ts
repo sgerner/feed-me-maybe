@@ -1821,23 +1821,23 @@ describe('offline PWA contract', () => {
         ),
       ).toEqual(['saved-paused']);
 
-      // `-is:hidden` excludes pure hide_on_open hidden stories as well
+      // `-is:hidden` excludes pure hide_on_open hidden stories as well (filter-only defaults to recent)
       env.query.value = '-is:hidden';
       env.query.dispatchEvent(new env.LinkedomEvent('input'));
       expect(
         Array.from(env.results.querySelectorAll('article')).map((el) =>
           el.getAttribute('data-article-id'),
         ),
-      ).toEqual(['read-older', 'unread-1']);
+      ).toEqual(['unread-1', 'read-older']);
 
-      // `is:hidden` and `is:rejected` target recovery scopes explicitly
+      // `is:hidden` and `is:rejected` target recovery scopes explicitly (filter-only defaults to recent)
       env.query.value = 'is:hidden';
       env.query.dispatchEvent(new env.LinkedomEvent('input'));
       expect(
         Array.from(env.results.querySelectorAll('article')).map((el) =>
           el.getAttribute('data-article-id'),
         ),
-      ).toEqual(['manual-hidden', 'read-hide-on-open']);
+      ).toEqual(['read-hide-on-open', 'manual-hidden']);
 
       env.query.value = 'is:rejected';
       env.query.dispatchEvent(new env.LinkedomEvent('input'));
@@ -3481,7 +3481,7 @@ describe('offline PWA contract', () => {
 
       const queriesToCompare: Array<{
         query: string;
-        sort?: 'relevance' | 'recent' | 'newest';
+        sort?: 'relevance' | 'recent' | 'newest' | 'oldest';
       }> = [
         { query: 'consensus' },
         { query: 'cafe naive' },
@@ -3519,6 +3519,8 @@ describe('offline PWA contract', () => {
         { query: 'NOT seccomp' },
         { query: 'consensus OR seccomp', sort: 'recent' },
         { query: 'consensus OR seccomp', sort: 'newest' },
+        { query: 'consensus OR seccomp', sort: 'oldest' },
+        { query: 'after:2026-03-01', sort: 'oldest' },
       ];
 
       for (const testCase of queriesToCompare) {

@@ -194,7 +194,7 @@ describe('/api/searches endpoints', () => {
     });
     expect(invalidSort.status).toBe(400);
     expect(await invalidSort.json()).toEqual({
-      error: 'sort must be recent or relevance',
+      error: 'sort must be recent, oldest, or relevance',
       field: 'sort',
     });
 

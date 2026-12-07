@@ -765,6 +765,7 @@ export function applySettingsMutation(
   changed?: boolean;
   defaultArticleSort?: ArticleSort;
   defaultFeedFilter?: FeedFilter;
+  restoredCount?: number;
 } {
   const db = getDb();
 
@@ -980,6 +981,7 @@ export function applySettingsMutation(
     const prefId = key.slice('delete_pref_'.length);
     if (!prefId) return { success: false, message: 'Preference id missing' };
     const now = Date.now();
+    let restoredCount = 0;
     db.transaction(() => {
       const target = db
         .prepare('SELECT type, label FROM user_preference_memory WHERE id = ?')
@@ -1035,10 +1037,11 @@ export function applySettingsMutation(
           type: target.type,
           label: target.label,
         });
-        refreshRankingAfterGlobalProfileMutation();
+        const refreshResult = refreshRankingAfterGlobalProfileMutation();
+        restoredCount = refreshResult.unhiddenCount;
       }
     }).immediate();
-    return { success: true, message: 'Preference deleted' };
+    return { success: true, message: 'Preference deleted', restoredCount };
   }
 
   if (key.startsWith('restore_pref_') && value === 'true') {

@@ -92,10 +92,20 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     userAgent: authFields.userAgent,
   });
 
+  if (body.use_proxy !== undefined && typeof body.use_proxy !== 'boolean') {
+    return Response.json(
+      { error: 'use_proxy must be a boolean', field: 'use_proxy' },
+      { status: 400 },
+    );
+  }
+
   const proxyBaseUrl = getConfiguredProxyBaseUrl();
+  const requestedUseProxy =
+    body.use_proxy === true && !outboundHeaders.hasSensitiveAuthHeaders;
   const discovered = await discoverAndValidateFeedSource({
     url,
     proxyBaseUrl,
+    requestedUseProxy,
     ...(outboundHeaders.authorization
       ? { authorization: outboundHeaders.authorization }
       : {}),
@@ -110,6 +120,9 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       {
         error: redactUrlCredentials(discovered.error),
         field: 'url',
+        ...(discovered.fetchResult.httpStatus !== undefined
+          ? { httpStatus: discovered.fetchResult.httpStatus }
+          : {}),
       },
       { status: 422 },
     );

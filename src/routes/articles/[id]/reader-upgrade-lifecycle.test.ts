@@ -531,7 +531,6 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
     const { getRankingFeedbackRevision } =
       await import('#lib/server/ranking-freshness.ts');
     const { recordInteraction } = await import('#lib/server/interactions.ts');
-    const { runDueJobs } = await import('#lib/server/feed/job-queue.ts');
     const { load } = await import('./+page.server');
     const db = getDb();
     const now = Date.now();
@@ -606,6 +605,7 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
       archiveFailed: boolean;
       article: {
         content: string;
+        archive_content?: string | null;
         ai_summary: string | null;
         archive_url: string;
       };
@@ -619,14 +619,18 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
     );
     expect(loaded.archiveFailed).toBe(false);
     expect(loaded.article.ai_summary).toBe('Stale paywall teaser summary.');
-    expect(loaded.article.content).toContain(
+    expect(loaded.article.archive_content).toContain(
       'semiconductor supply chain capacity through 2027',
     );
-    expect(loaded.article.content).not.toContain('<script');
+    expect(loaded.article.archive_content).not.toContain('<script');
+    expect(loaded.article.content).toBe(
+      '<p>Subscribe to continue reading.</p>',
+    );
+    expect(loaded.article.archive_url).toBe('https://archive.ph/abc123');
 
     expect(
       db.prepare("SELECT status FROM jobs WHERE id = 'crawl-arch-1'").get(),
-    ).toEqual({ status: 'completed' });
+    ).toEqual({ status: 'queued' });
 
     expect(getRankingFeedbackRevision()).toBe(revisionBefore);
     expect(
@@ -650,20 +654,7 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
         .get(),
     ).toBeCloseTo(0.77, 5);
 
-    await runDueJobs();
-    expect(
-      db
-        .prepare(
-          'SELECT summary, analysis_status FROM article_ai_metadata WHERE article_id = ?',
-        )
-        .get('art-archive'),
-    ).toEqual({
-      summary:
-        'Archived report summary covering semiconductor supply chain capacity through 2027.',
-      analysis_status: 'ready',
-    });
-
-    // Revisit in archive mode reuses stored full text with zero mirror calls
+    // Revisit in archive mode reuses stored archive_content with zero mirror calls
     vi.mocked(fetchArchivedArticle).mockClear();
     const revisited = (await load({
       params: { id: 'art-archive' },
@@ -671,12 +662,21 @@ describe('interactive reader content upgrades & AI enrichment lifecycle', () => 
       url: new URL('http://localhost/articles/art-archive?mode=archive'),
     } as never)) as {
       archiveFailed: boolean;
-      article: { content: string; ai_summary: string | null };
+      article: {
+        content: string;
+        archive_content?: string | null;
+        ai_summary: string | null;
+        archive_url?: string;
+      };
     };
     expect(fetchArchivedArticle).not.toHaveBeenCalled();
     expect(revisited.archiveFailed).toBe(false);
-    expect(revisited.article.ai_summary).toBe(
-      'Archived report summary covering semiconductor supply chain capacity through 2027.',
+    expect(revisited.article.archive_content).toContain(
+      'semiconductor supply chain capacity through 2027',
+    );
+    expect(revisited.article.archive_url).toBe('https://archive.ph/abc123');
+    expect(revisited.article.content).toBe(
+      '<p>Subscribe to continue reading.</p>',
     );
   });
 

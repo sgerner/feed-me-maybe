@@ -1,5 +1,7 @@
 import type { RequestHandler } from './$types';
 import { normalizeCategory } from '#lib/category.ts';
+import { redactSecrets } from '#lib/server/ai/redact.ts';
+import { validatePublicUrl } from '#lib/server/network.ts';
 import {
   clearPendingRedirectMetadata,
   extractPendingRedirectUrlFromMetadata,
@@ -1025,6 +1027,86 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     values.push(nextUseProxy ? 1 : 0);
   }
 
+  const needsLiveTransportValidation =
+    nextEnabled &&
+    !urlChanged &&
+    !validatedUrlResult &&
+    (authOrHeadersChanged || useProxyChanged || resumedSuspended);
+
+  if (needsLiveTransportValidation) {
+    if (unreadableAfterPatchError) {
+      return Response.json(
+        { error: unreadableAfterPatchError, field: unreadableAfterPatchField },
+        { status: 422 },
+      );
+    }
+    let validatedExistingUrl: string;
+    try {
+      validatedExistingUrl = normalizeFeedUrl(
+        validatePublicUrl(existing.url).href,
+      );
+    } catch {
+      return Response.json(
+        { error: 'Enter a public HTTP or HTTPS feed URL', field: 'url' },
+        { status: 400 },
+      );
+    }
+    const rawProxyBaseUrl = getConfiguredProxyBaseUrl();
+    const requestedUseProxy =
+      nextUseProxy !== undefined ? nextUseProxy : Boolean(existing.use_proxy);
+    const hasTargetStoredCiphertext =
+      !stripStoredSecretsForUrlScope &&
+      ((Boolean(existing.auth_password) && passwordUpdateMode !== 'clear') ||
+        (Boolean(existing.cookie_header) && cookieUpdateMode !== 'clear'));
+    const outboundHeaders = resolvePlainFeedOutboundHeaders({
+      authUsername: nextAuthUsername,
+      authPassword: effectivePlainPassword,
+      cookieHeader: effectivePlainCookie,
+      userAgent: nextUserAgent,
+    });
+    const blockProxyForStoredCredentials =
+      outboundHeaders.hasSensitiveAuthHeaders || hasTargetStoredCiphertext;
+    const proxyBaseUrl = blockProxyForStoredCredentials
+      ? undefined
+      : rawProxyBaseUrl;
+    const effectiveRequestedUseProxy =
+      requestedUseProxy && !blockProxyForStoredCredentials;
+
+    const discovered = await discoverAndValidateFeedSource({
+      url: validatedExistingUrl,
+      proxyBaseUrl,
+      requestedUseProxy: effectiveRequestedUseProxy,
+      allowProxyFallback: false,
+      discover: false,
+      authorizeCrossOriginRedirect: targetOriginAuthorized,
+      ...(outboundHeaders.authorization
+        ? { authorization: outboundHeaders.authorization }
+        : {}),
+      ...(outboundHeaders.cookie ? { cookie: outboundHeaders.cookie } : {}),
+      ...(outboundHeaders.userAgent
+        ? { userAgent: outboundHeaders.userAgent }
+        : {}),
+    });
+    if (!discovered.ok) {
+      const secretValues = [
+        effectivePlainPassword,
+        effectivePlainCookie.trim(),
+      ].filter(Boolean);
+      return Response.json(
+        {
+          error: redactSecrets(
+            redactUrlCredentials(discovered.error),
+            secretValues,
+          ),
+          ...(discovered.fetchResult.httpStatus !== undefined
+            ? { httpStatus: discovered.fetchResult.httpStatus }
+            : {}),
+        },
+        { status: 422 },
+      );
+    }
+  }
+
   if (
     !urlChanged &&
     (reloadArticles ||
@@ -1045,7 +1127,9 @@ export const PATCH: RequestHandler = async ({ params, request, locals }) => {
     (reEnabled ||
       resumedSuspended ||
       recoveredUnreadableSuspension ||
-      ((authOrHeadersChanged || useProxyChanged) && !isRedirectSuspended));
+      (nextEnabled &&
+        (authOrHeadersChanged || useProxyChanged) &&
+        !isRedirectSuspended));
 
   if (!urlChanged && canClearSuspensionWithoutUrlChange) {
     if (

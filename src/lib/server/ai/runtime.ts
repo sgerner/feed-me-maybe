@@ -29,6 +29,31 @@ export type AiModelScope = {
   customBaseUrl: string;
 };
 
+function isBackgroundAiEnabled(db = getDb()): boolean {
+  const setting = db
+    .prepare("SELECT value FROM app_settings WHERE key = 'ai_enabled'")
+    .get() as { value: string } | undefined;
+  return setting?.value !== 'false';
+}
+
+function getActiveProviderConfig(db = getDb()): ProviderConfigRow | undefined {
+  return db
+    .prepare(
+      'SELECT * FROM provider_configs WHERE enabled = 1 ORDER BY updated_at DESC, id DESC LIMIT 1',
+    )
+    .get() as ProviderConfigRow | undefined;
+}
+
+function getProviderConfig(
+  db = getDb(),
+  options: { allowWhenBackgroundDisabled?: boolean } = {},
+): ProviderConfigRow | undefined {
+  if (!options.allowWhenBackgroundDisabled && !isBackgroundAiEnabled(db)) {
+    return undefined;
+  }
+  return getActiveProviderConfig(db);
+}
+
 export function isAiProcessingConfigured(db = getDb()): boolean {
   const config = getProviderConfig(db);
   return Boolean(
@@ -41,8 +66,32 @@ export function isAiProcessingConfigured(db = getDb()): boolean {
   );
 }
 
-export function getConfiguredAiModelScope(db = getDb()): AiModelScope {
-  const config = getProviderConfig(db);
+export function isManualAiConfigured(db = getDb()): boolean {
+  const config = getActiveProviderConfig(db);
+  return Boolean(
+    config &&
+    hasUsableProviderAuth(
+      config.api_key_encrypted,
+      config.api_key_nonce,
+      config.custom_base_url,
+    ),
+  );
+}
+
+export function isManualAiCredentialsUnreadable(db = getDb()): boolean {
+  const config = getActiveProviderConfig(db);
+  if (!config) return false;
+  return inspectProviderCredentials(
+    config.api_key_encrypted,
+    config.api_key_nonce,
+  ).isUnreadable;
+}
+
+export function getConfiguredAiModelScope(
+  db = getDb(),
+  options: { allowWhenBackgroundDisabled?: boolean } = {},
+): AiModelScope {
+  const config = getProviderConfig(db, options);
   return {
     providerId: config?.provider_id?.trim() || '',
     modelId: config?.model_id?.trim() || '',
@@ -50,20 +99,14 @@ export function getConfiguredAiModelScope(db = getDb()): AiModelScope {
   };
 }
 
-function getProviderConfig(db = getDb()) {
-  const setting = db
-    .prepare("SELECT value FROM app_settings WHERE key = 'ai_enabled'")
-    .get() as { value: string } | undefined;
-  if (setting?.value === 'false') return undefined;
-  return db
-    .prepare(
-      'SELECT * FROM provider_configs WHERE enabled = 1 ORDER BY updated_at DESC, id DESC LIMIT 1',
-    )
-    .get() as ProviderConfigRow | undefined;
+export function getManualAiModelScope(db = getDb()): AiModelScope {
+  return getConfiguredAiModelScope(db, { allowWhenBackgroundDisabled: true });
 }
 
-export async function getConfiguredAiClient() {
-  const config = getProviderConfig();
+export async function getConfiguredAiClient(
+  options: { allowWhenBackgroundDisabled?: boolean } = {},
+) {
+  const config = getProviderConfig(getDb(), options);
 
   if (!config) return null;
 
@@ -105,4 +148,8 @@ export async function getConfiguredAiClient() {
     supportsTemperature: modelInfo?.temperature !== false,
     allowLoopback,
   });
+}
+
+export async function getManualAiClient() {
+  return getConfiguredAiClient({ allowWhenBackgroundDisabled: true });
 }

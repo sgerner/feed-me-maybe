@@ -602,4 +602,52 @@ describe('AI runtime configuration', () => {
       else process.env.APP_SECRET = previousSecret;
     }
   });
+
+  it('decouples background AI checks from manual AI checks when ai_enabled is false', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { encrypt } = await import('./crypto');
+    const {
+      getConfiguredAiClient,
+      getConfiguredAiModelScope,
+      getManualAiClient,
+      getManualAiModelScope,
+      isAiProcessingConfigured,
+      isManualAiConfigured,
+    } = await import('./runtime');
+    const db = getDb();
+    const now = Date.now();
+    const creds = encrypt(JSON.stringify({ OPENAI_API_KEY: 'sk-manual-test' }));
+
+    db.prepare(
+      'INSERT INTO provider_configs (id, provider_id, model_id, api_key_encrypted, api_key_nonce, custom_base_url, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, NULL, 1, ?, ?)',
+    ).run(
+      'cfg-paused',
+      'openai',
+      'gpt-active',
+      creds.encrypted,
+      creds.nonce,
+      now,
+      now,
+    );
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'false', ?)",
+    ).run(now);
+
+    expect(isAiProcessingConfigured(db)).toBe(false);
+    expect(getConfiguredAiModelScope(db)).toEqual({
+      providerId: '',
+      modelId: '',
+      customBaseUrl: '',
+    });
+    await expect(getConfiguredAiClient()).resolves.toBeNull();
+
+    expect(isManualAiConfigured(db)).toBe(true);
+    expect(getManualAiModelScope(db)).toEqual({
+      providerId: 'openai',
+      modelId: 'gpt-active',
+      customBaseUrl: '',
+    });
+    const manualClient = await getManualAiClient();
+    expect(manualClient).not.toBeNull();
+  });
 });

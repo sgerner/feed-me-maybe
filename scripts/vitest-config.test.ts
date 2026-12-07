@@ -437,4 +437,35 @@ describe('vitest.config.ts serial timing project isolation', () => {
       ),
     ).toBe(false);
   });
+
+  it('uses public Svelte browser export conditions on the dom project with zero private node_modules/svelte/src paths or esbuild imports', () => {
+    const vitestConfigSource = readFileSync(
+      path.join(repoRoot, 'vitest.config.ts'),
+      'utf8',
+    );
+    expect(vitestConfigSource).not.toContain('node_modules/svelte/src');
+
+    const projects = getInlineProjects();
+    const domProject = projects.get('dom') as ResolvedInlineProject & {
+      resolve?: { conditions?: string[] };
+      ssr?: { resolve?: { conditions?: string[] } };
+    };
+    expect(domProject.resolve?.conditions).toContain('browser');
+    expect(domProject.ssr?.resolve?.conditions).toContain('browser');
+
+    const testFiles = discoverWorkspaceTestFiles(projects).filter((relPath) =>
+      relPath.startsWith('src/'),
+    );
+    const offenders: Array<{ relPath: string; reason: string }> = [];
+    for (const relPath of testFiles) {
+      const source = readFileSync(path.join(repoRoot, relPath), 'utf8');
+      if (source.includes('node_modules/svelte/src')) {
+        offenders.push({ relPath, reason: 'node_modules/svelte/src' });
+      }
+      if (/from\s+['"]esbuild['"]/.test(source)) {
+        offenders.push({ relPath, reason: "from 'esbuild'" });
+      }
+    }
+    expect(offenders).toEqual([]);
+  });
 });

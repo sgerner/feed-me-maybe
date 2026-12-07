@@ -1,4 +1,8 @@
 import type { RequestHandler } from './$types';
+import {
+  isArticleOpenMode,
+  type ArticleOpenMode,
+} from '#lib/constants/article-open-modes.ts';
 import { normalizeCategory } from '#lib/category.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import { commitFetchedFeedResult } from '#lib/server/feed/ingester.ts';
@@ -124,6 +128,7 @@ function persistFeedStream(input: {
   stream: ResolvedStreamToPersist;
   requestedTitle: string;
   category: string;
+  openMode: ArticleOpenMode | null;
   fetchFullText: boolean;
   cssSelector: string;
   removeSelector: string;
@@ -135,6 +140,7 @@ function persistFeedStream(input: {
     stream,
     requestedTitle,
     category,
+    openMode,
     fetchFullText,
     cssSelector,
     removeSelector,
@@ -160,12 +166,12 @@ function persistFeedStream(input: {
     db.prepare(
       `INSERT INTO feeds (
         id, url, title, custom_title, description, site_url, icon_url,
-        category, source_type, source_metadata, use_proxy,
+        category, source_type, source_metadata, use_proxy, open_mode,
         fetch_full_text, css_selector, remove_selector, redirected_from_url, last_http_status,
         auth_username, auth_password, cookie_header, user_agent,
         etag, last_modified_header, last_fetch_status, last_fetch_at,
         poll_interval_mins, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'success', ?, NULL, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'success', ?, NULL, ?, ?)`,
     ).run(
       id,
       stream.normalizedUrl,
@@ -178,6 +184,7 @@ function persistFeedStream(input: {
       stream.sourceType,
       stream.sourceMetadata,
       stream.useProxy ? 1 : 0,
+      openMode,
       fetchFullText ? 1 : 0,
       cssSelector,
       removeSelector,
@@ -297,6 +304,32 @@ export const POST: RequestHandler = async ({ request, locals }) => {
         // Ignore invalid keys in optional title map
       }
     }
+  }
+
+  let requestedUseProxy = false;
+  if (body.use_proxy !== undefined) {
+    if (typeof body.use_proxy !== 'boolean') {
+      return Response.json(
+        { error: 'use_proxy must be a boolean', field: 'use_proxy' },
+        { status: 400 },
+      );
+    }
+    requestedUseProxy = body.use_proxy;
+  }
+
+  let openMode: ArticleOpenMode | null = null;
+  if (
+    body.open_mode !== undefined &&
+    body.open_mode !== null &&
+    body.open_mode !== ''
+  ) {
+    if (!isArticleOpenMode(body.open_mode)) {
+      return Response.json(
+        { error: 'Invalid open mode', field: 'open_mode' },
+        { status: 400 },
+      );
+    }
+    openMode = body.open_mode;
   }
 
   let fetchFullText = false;
@@ -426,16 +459,23 @@ export const POST: RequestHandler = async ({ request, locals }) => {
 
     for (const candidateContext of dedupedContexts) {
       if (discover) {
+        const effectiveRequestedUseProxy =
+          requestedUseProxy &&
+          !candidateContext.outboundHeaders.hasSensitiveAuthHeaders;
         const cachedDiscovery = getCachedFeedDiscovery(
           candidateContext.cleanUrl,
           proxyBaseUrl,
           nowMs,
           candidateContext.authFingerprint,
         );
-        if (
-          cachedDiscovery &&
-          (!cachedDiscovery.useProxy || cachedDiscovery.autoEnabledProxy)
-        ) {
+        const canReuseCachedDiscovery =
+          cachedDiscovery !== null &&
+          (candidateContext.outboundHeaders.hasSensitiveAuthHeaders
+            ? !cachedDiscovery.useProxy
+            : effectiveRequestedUseProxy
+              ? cachedDiscovery.useProxy
+              : !cachedDiscovery.useProxy || cachedDiscovery.autoEnabledProxy);
+        if (canReuseCachedDiscovery && cachedDiscovery) {
           return Response.json(
             {
               error:
@@ -458,6 +498,9 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     const seenCanonicalUrls = new Set<string>();
     for (const candidateContext of dedupedContexts) {
       const candidateUrl = candidateContext.cleanUrl;
+      const effectiveRequestedUseProxy =
+        requestedUseProxy &&
+        !candidateContext.outboundHeaders.hasSensitiveAuthHeaders;
       const cached = getCachedFeedPreview(
         candidateUrl,
         proxyBaseUrl,
@@ -466,19 +509,24 @@ export const POST: RequestHandler = async ({ request, locals }) => {
         { discover },
       );
       const canReuseCached =
-        cached !== null && (!cached.useProxy || cached.autoEnabledProxy);
+        cached !== null &&
+        (candidateContext.outboundHeaders.hasSensitiveAuthHeaders
+          ? !cached.useProxy
+          : effectiveRequestedUseProxy
+            ? cached.useProxy
+            : !cached.useProxy || cached.autoEnabledProxy);
       let resolved: ResolvedStreamToPersist;
 
       if (canReuseCached && cached) {
-        resolved = toPersistableStream(
-          candidateContext,
-          cached,
-          originScopeUrl,
-        );
+        resolved = {
+          ...toPersistableStream(candidateContext, cached, originScopeUrl),
+          useProxy: Boolean(requestedUseProxy || cached.useProxy),
+        };
       } else {
         const discovered = await discoverAndValidateFeedSource({
           url: candidateUrl,
           proxyBaseUrl,
+          requestedUseProxy: effectiveRequestedUseProxy,
           discover,
           ...(candidateContext.outboundHeaders.authorization
             ? { authorization: candidateContext.outboundHeaders.authorization }
@@ -555,7 +603,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
               ? (discovered.candidates[0]?.redirectedFromUrl ?? null)
               : null,
           sourceMetadata: discovered.sourceMetadata,
-          useProxy: discovered.useProxy,
+          useProxy: Boolean(requestedUseProxy || discovered.useProxy),
           hasStreamTitle: fallbackTitle.hasStreamTitle,
           fetchResult: discovered.fetchResult,
           defaultTitle: fallbackTitle.defaultTitle,
@@ -598,6 +646,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
           stream,
           requestedTitle: singleCustomTitle,
           category,
+          openMode,
           fetchFullText,
           cssSelector,
           removeSelector,
@@ -668,6 +717,10 @@ export const POST: RequestHandler = async ({ request, locals }) => {
   const url = candidateContext.cleanUrl;
   const id = crypto.randomUUID();
 
+  const singleEffectiveRequestedUseProxy =
+    requestedUseProxy &&
+    !candidateContext.outboundHeaders.hasSensitiveAuthHeaders;
+
   if (discover) {
     const cachedDiscovery = getCachedFeedDiscovery(
       url,
@@ -675,10 +728,14 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       nowMs,
       candidateContext.authFingerprint,
     );
-    if (
-      cachedDiscovery &&
-      (!cachedDiscovery.useProxy || cachedDiscovery.autoEnabledProxy)
-    ) {
+    const canReuseCachedDiscovery =
+      cachedDiscovery !== null &&
+      (candidateContext.outboundHeaders.hasSensitiveAuthHeaders
+        ? !cachedDiscovery.useProxy
+        : singleEffectiveRequestedUseProxy
+          ? cachedDiscovery.useProxy
+          : !cachedDiscovery.useProxy || cachedDiscovery.autoEnabledProxy);
+    if (canReuseCachedDiscovery && cachedDiscovery) {
       return Response.json(
         {
           candidates: buildDiscoveredCandidateOptions(
@@ -707,13 +764,17 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     { discover },
   );
   const canReuseCached =
-    cached !== null && (!cached.useProxy || cached.autoEnabledProxy);
+    cached !== null &&
+    (candidateContext.outboundHeaders.hasSensitiveAuthHeaders
+      ? !cached.useProxy
+      : singleEffectiveRequestedUseProxy
+        ? cached.useProxy
+        : !cached.useProxy || cached.autoEnabledProxy);
   if (canReuseCached && cached) {
-    const candidateStream = toPersistableStream(
-      candidateContext,
-      cached,
-      originScopeUrl,
-    );
+    const candidateStream = {
+      ...toPersistableStream(candidateContext, cached, originScopeUrl),
+      useProxy: Boolean(requestedUseProxy || cached.useProxy),
+    };
     const existingCachedId = findExistingSubscribedFeedId(
       candidateStream.normalizedUrl,
       db,
@@ -734,6 +795,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     const discovered = await discoverAndValidateFeedSource({
       url,
       proxyBaseUrl,
+      requestedUseProxy: singleEffectiveRequestedUseProxy,
       discover,
       ...(candidateContext.outboundHeaders.authorization
         ? { authorization: candidateContext.outboundHeaders.authorization }
@@ -831,7 +893,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       normalizedUrl: discovered.normalizedUrl,
       redirectedFromUrl: discoveredRedirectedFromUrl,
       sourceMetadata: discovered.sourceMetadata,
-      useProxy: discovered.useProxy,
+      useProxy: Boolean(requestedUseProxy || discovered.useProxy),
       hasStreamTitle: fallbackTitle.hasStreamTitle,
       fetchResult: discovered.fetchResult,
       defaultTitle: fallbackTitle.defaultTitle,
@@ -847,6 +909,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       stream: resolvedStream,
       requestedTitle,
       category,
+      openMode,
       fetchFullText,
       cssSelector,
       removeSelector,
