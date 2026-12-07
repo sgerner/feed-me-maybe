@@ -402,6 +402,7 @@
       <FeedSubscriptionForm
         idPrefix="onboarding-feed"
         categories={onboardingCategories}
+        proxyAvailable={Boolean(page.data.proxyAvailable)}
         submitLabel="Add feed"
         submittingLabel="Adding feed..."
         disabled={importing}

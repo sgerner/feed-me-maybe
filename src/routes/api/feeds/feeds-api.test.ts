@@ -855,6 +855,9 @@ describe('POST /api/feeds discovery timeout budgets', () => {
         mimeType: 'application/rss+xml',
         description: 'All feature articles',
         alreadySubscribed: true,
+        feedId: 'sub-1',
+        enabled: true,
+        pollSuspendedReason: null,
       },
       {
         url: 'https://multi.example.com/notes.atom',
@@ -1249,5 +1252,62 @@ describe('POST /api/feeds discovery timeout budgets', () => {
       expect(badRes.status).toBe(400);
       expect((await badRes.json()).field).toBe(expectedField);
     }
+  });
+
+  it('persists use_proxy and open_mode on POST /api/feeds and rejects invalid open_mode', async () => {
+    const { fetchFeed } = await import('#lib/server/feed/fetcher.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+
+    vi.mocked(fetchFeed).mockResolvedValueOnce({
+      success: true,
+      httpStatus: 200,
+      subscriptionUrl: 'https://parity.example.com/rss.xml',
+      title: 'Parity Feed',
+      format: 'rss',
+      items: [],
+    });
+
+    const createRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      request: new Request('http://localhost/api/feeds', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          url: 'https://parity.example.com/rss.xml',
+          use_proxy: true,
+          open_mode: 'archive',
+        }),
+      }),
+    } as Parameters<typeof POST>[0]);
+
+    expect(createRes.status).toBe(201);
+    const created = (await createRes.json()) as {
+      feed: { id: string; use_proxy: number; open_mode: string };
+    };
+    expect(created.feed.use_proxy).toBe(1);
+    expect(created.feed.open_mode).toBe('archive');
+
+    const stored = db
+      .prepare('SELECT use_proxy, open_mode FROM feeds WHERE id = ?')
+      .get(created.feed.id) as { use_proxy: number; open_mode: string };
+    expect(stored).toEqual({ use_proxy: 1, open_mode: 'archive' });
+
+    const invalidModeRes = await POST({
+      locals: { sessionId: 'sess-1' },
+      request: new Request('http://localhost/api/feeds', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          url: 'https://parity-bad.example.com/rss.xml',
+          open_mode: 'invalid-mode',
+        }),
+      }),
+    } as Parameters<typeof POST>[0]);
+    expect(invalidModeRes.status).toBe(400);
+    expect(await invalidModeRes.json()).toEqual({
+      error: 'Invalid open mode',
+      field: 'open_mode',
+    });
   });
 });

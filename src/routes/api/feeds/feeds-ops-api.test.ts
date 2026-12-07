@@ -58,7 +58,16 @@ describe('feed settings, refresh, and batch APIs', () => {
     clearFeedPreviewCache();
     pollerMocks.wakePoller.mockReset();
     pollerMocks.scheduleNextPoll.mockReset();
-    fetcherMocks.fetchFeed.mockReset();
+    fetcherMocks.fetchFeed
+      .mockReset()
+      .mockImplementation(async (url: string) => ({
+        success: true,
+        httpStatus: 200,
+        subscriptionUrl: url,
+        format: 'rss',
+        title: 'Validated Feed',
+        items: [],
+      }));
     redditMocks.fetchRedditSource.mockReset();
     redditMocks.isRedditUrl.mockReset().mockReturnValue(false);
     proxyMocks.getConfiguredProxyBaseUrl.mockReset().mockReturnValue(undefined);
@@ -1816,6 +1825,9 @@ describe('feed settings, refresh, and batch APIs', () => {
         format: 'rss',
         description: 'Already subscribed elsewhere',
         alreadySubscribed: true,
+        feedId: 'feed-other',
+        enabled: true,
+        pollSuspendedReason: null,
       },
       {
         url: 'https://multi-edit.example/notes.atom',
@@ -2173,10 +2185,21 @@ describe('feed settings, refresh, and batch APIs', () => {
           error: 'Direct fetch blocked',
         };
       })
-      .mockImplementationOnce(async (_url, opts) => {
+      .mockImplementationOnce(async (url, opts) => {
         observedProxies.push(opts?.proxyBaseUrl);
         return {
           success: true,
+          httpStatus: 200,
+          subscriptionUrl: url,
+          items: [],
+        };
+      })
+      .mockImplementationOnce(async (url, opts) => {
+        observedProxies.push(opts?.proxyBaseUrl);
+        return {
+          success: true,
+          httpStatus: 200,
+          subscriptionUrl: url,
           items: [],
         };
       });
@@ -2226,7 +2249,11 @@ describe('feed settings, refresh, and batch APIs', () => {
       now: Date.now() + getRetryDelayMs(1) + 5_000,
       maxJobs: 1,
     });
-    expect(observedProxies).toEqual([undefined, 'https://proxy.example']);
+    expect(observedProxies).toEqual([
+      undefined,
+      'https://proxy.example',
+      'https://proxy.example',
+    ]);
     expect(getJob(activeForced.id)?.status).toBe('completed');
   });
 

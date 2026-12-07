@@ -796,11 +796,41 @@ export function findExistingSubscribedFeedId(
   return null;
 }
 
-function collectExistingNonRedditFeedUrls(
+type MatchedSubscribedFeed = {
+  feedId: string;
+  enabled: boolean;
+  pollSuspendedReason: string | null;
+};
+
+function readSubscribedFeedMetadataById(
+  feedId: string | null,
+  db: ReturnType<typeof getDb>,
+): MatchedSubscribedFeed | null {
+  if (!feedId) return null;
+  const row = db
+    .prepare(
+      'SELECT id, enabled, poll_suspended_reason FROM feeds WHERE id = ? LIMIT 1',
+    )
+    .get(feedId) as
+    | {
+        id: string;
+        enabled: number | null;
+        poll_suspended_reason: string | null;
+      }
+    | undefined;
+  if (!row) return null;
+  return {
+    feedId: row.id,
+    enabled: Boolean(row.enabled),
+    pollSuspendedReason: row.poll_suspended_reason ?? null,
+  };
+}
+
+function collectExistingNonRedditFeeds(
   candidateUrls: readonly string[],
   db: ReturnType<typeof getDb>,
   excludeFeedId: string | null,
-): Set<string> {
+): Map<string, MatchedSubscribedFeed> {
   const normalizedUrls = Array.from(
     new Set(
       candidateUrls
@@ -808,7 +838,7 @@ function collectExistingNonRedditFeedUrls(
         .filter((entry) => Boolean(entry) && !isRedditUrl(entry)),
     ),
   );
-  const existing = new Set<string>();
+  const existing = new Map<string, MatchedSubscribedFeed>();
   if (normalizedUrls.length === 0) return existing;
 
   const placeholders = normalizedUrls.map(() => '?').join(', ');
@@ -816,46 +846,53 @@ function collectExistingNonRedditFeedUrls(
     excludeFeedId
       ? db
           .prepare(
-            `SELECT url, redirected_from_url FROM feeds WHERE id != ? AND (url IN (${placeholders}) OR redirected_from_url IN (${placeholders}))`,
+            `SELECT id, url, redirected_from_url, enabled, poll_suspended_reason FROM feeds WHERE id != ? AND (url IN (${placeholders}) OR redirected_from_url IN (${placeholders}))`,
           )
           .all(excludeFeedId, ...normalizedUrls, ...normalizedUrls)
       : db
           .prepare(
-            `SELECT url, redirected_from_url FROM feeds WHERE url IN (${placeholders}) OR redirected_from_url IN (${placeholders})`,
+            `SELECT id, url, redirected_from_url, enabled, poll_suspended_reason FROM feeds WHERE url IN (${placeholders}) OR redirected_from_url IN (${placeholders})`,
           )
           .all(...normalizedUrls, ...normalizedUrls)
   ) as Array<{
+    id: string;
     url: string;
     redirected_from_url: string | null;
+    enabled: number | null;
+    poll_suspended_reason: string | null;
   }>;
   for (const row of rows) {
-    if (row.url) existing.add(normalizeFeedUrl(row.url));
+    const match: MatchedSubscribedFeed = {
+      feedId: row.id,
+      enabled: Boolean(row.enabled),
+      pollSuspendedReason: row.poll_suspended_reason ?? null,
+    };
+    if (row.url) existing.set(normalizeFeedUrl(row.url), match);
     if (row.redirected_from_url) {
-      existing.add(normalizeFeedUrl(row.redirected_from_url));
+      existing.set(normalizeFeedUrl(row.redirected_from_url), match);
     }
   }
   return existing;
 }
 
-function isUrlInSubscribedSet(
+function findMatchedSubscribedFeed(
   rawUrl: string | undefined,
-  existingNonRedditUrls: ReadonlySet<string>,
+  existingNonRedditFeeds: ReadonlyMap<string, MatchedSubscribedFeed>,
   db: ReturnType<typeof getDb>,
   excludeFeedId: string | null,
-): boolean {
-  if (!rawUrl) return false;
+): MatchedSubscribedFeed | null {
+  if (!rawUrl) return null;
   const cleanUrl = redactUrlCredentials(rawUrl.trim());
-  if (!cleanUrl) return false;
+  if (!cleanUrl) return null;
   if (isRedditUrl(cleanUrl)) {
-    return Boolean(
-      findExistingRedditFeedId(
-        normalizeRedditUrl(cleanUrl).normalizedUrl,
-        db,
-        excludeFeedId ? { excludeFeedId } : {},
-      ),
+    const redditFeedId = findExistingRedditFeedId(
+      normalizeRedditUrl(cleanUrl).normalizedUrl,
+      db,
+      excludeFeedId ? { excludeFeedId } : {},
     );
+    return readSubscribedFeedMetadataById(redditFeedId, db);
   }
-  return existingNonRedditUrls.has(normalizeFeedUrl(cleanUrl));
+  return existingNonRedditFeeds.get(normalizeFeedUrl(cleanUrl)) ?? null;
 }
 
 export function buildDiscoveredCandidateOptions(
@@ -884,7 +921,7 @@ export function buildDiscoveredCandidateOptions(
       lookupUrls.push(redactUrlCredentials(candidate.redirectedFromUrl));
     }
   }
-  const existingNonRedditUrls = collectExistingNonRedditFeedUrls(
+  const existingNonRedditFeeds = collectExistingNonRedditFeeds(
     lookupUrls,
     db,
     excludeFeedId,
@@ -895,19 +932,20 @@ export function buildDiscoveredCandidateOptions(
     const cleanRedirectedFromUrl = candidate.redirectedFromUrl
       ? redactUrlCredentials(candidate.redirectedFromUrl)
       : undefined;
-    const alreadySubscribed =
-      isUrlInSubscribedSet(
+    const matchedFeed =
+      findMatchedSubscribedFeed(
         cleanCandidateUrl,
-        existingNonRedditUrls,
+        existingNonRedditFeeds,
         db,
         excludeFeedId,
-      ) ||
-      isUrlInSubscribedSet(
+      ) ??
+      findMatchedSubscribedFeed(
         cleanRedirectedFromUrl,
-        existingNonRedditUrls,
+        existingNonRedditFeeds,
         db,
         excludeFeedId,
       );
+    const alreadySubscribed = Boolean(matchedFeed);
 
     return {
       url: cleanCandidateUrl,
@@ -925,6 +963,13 @@ export function buildDiscoveredCandidateOptions(
         : {}),
       ...(candidate.description ? { description: candidate.description } : {}),
       alreadySubscribed,
+      ...(matchedFeed
+        ? {
+            feedId: matchedFeed.feedId,
+            enabled: matchedFeed.enabled,
+            pollSuspendedReason: matchedFeed.pollSuspendedReason,
+          }
+        : {}),
     };
   });
 }
@@ -972,6 +1017,14 @@ export function buildFeedPreviewCandidates(
     const siteUrl =
       sanitizeExternalHttpUrl(discovered.fetchResult.link) ||
       sanitizeExternalHttpUrl(cleanNormalizedUrl);
+    const matchedRedditFeed = readSubscribedFeedMetadataById(
+      findExistingRedditFeedId(
+        cleanNormalizedUrl,
+        db,
+        excludeFeedId ? { excludeFeedId } : {},
+      ),
+      db,
+    );
 
     return [
       {
@@ -981,13 +1034,14 @@ export function buildFeedPreviewCandidates(
         siteUrl,
         format: 'reddit',
         type: 'reddit',
-        alreadySubscribed: Boolean(
-          findExistingRedditFeedId(
-            cleanNormalizedUrl,
-            db,
-            excludeFeedId ? { excludeFeedId } : {},
-          ),
-        ),
+        alreadySubscribed: Boolean(matchedRedditFeed),
+        ...(matchedRedditFeed
+          ? {
+              feedId: matchedRedditFeed.feedId,
+              enabled: matchedRedditFeed.enabled,
+              pollSuspendedReason: matchedRedditFeed.pollSuspendedReason,
+            }
+          : {}),
         ...activity,
       },
     ];
@@ -1000,7 +1054,7 @@ export function buildFeedPreviewCandidates(
       lookupUrls.push(redactUrlCredentials(candidate.redirectedFromUrl));
     }
   }
-  const existingNonRedditUrls = collectExistingNonRedditFeedUrls(
+  const existingNonRedditFeeds = collectExistingNonRedditFeeds(
     lookupUrls,
     db,
     excludeFeedId,
@@ -1017,19 +1071,20 @@ export function buildFeedPreviewCandidates(
         : cleanPreviewText(candidate.title, 160) || cleanCandidateUrl;
     const activity = computeStreamActivity(candidate.fetchResult.items, nowMs);
     const format: FeedPreviewFormat = candidate.format;
-    const alreadySubscribed =
-      isUrlInSubscribedSet(
+    const matchedFeed =
+      findMatchedSubscribedFeed(
         cleanCandidateUrl,
-        existingNonRedditUrls,
+        existingNonRedditFeeds,
         db,
         excludeFeedId,
-      ) ||
-      isUrlInSubscribedSet(
+      ) ??
+      findMatchedSubscribedFeed(
         cleanRedirectedFromUrl,
-        existingNonRedditUrls,
+        existingNonRedditFeeds,
         db,
         excludeFeedId,
       );
+    const alreadySubscribed = Boolean(matchedFeed);
 
     return {
       url: cleanCandidateUrl,
@@ -1050,6 +1105,13 @@ export function buildFeedPreviewCandidates(
       ...(candidate.mimeType ? { mimeType: candidate.mimeType } : {}),
       ...(candidate.hasStreamTitle ? { hasStreamTitle: true } : {}),
       alreadySubscribed,
+      ...(matchedFeed
+        ? {
+            feedId: matchedFeed.feedId,
+            enabled: matchedFeed.enabled,
+            pollSuspendedReason: matchedFeed.pollSuspendedReason,
+          }
+        : {}),
       ...activity,
     };
   });
