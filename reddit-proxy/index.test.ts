@@ -307,7 +307,8 @@ const config :Workerd.Config = (
       const res = await fetch(
         `${workerdOrigin}/?url=${encodeURIComponent(unsafeTarget)}`,
       );
-      expect(res.status).toBe(500);
+      expect(res.status).toBe(403);
+      expect(res.headers.get('x-proxy-error-code')).toBe('private_network');
       expect(await res.text()).toContain('Unsafe target URL');
     }
     expect(upstreamRequests).toHaveLength(0);
@@ -321,25 +322,182 @@ const config :Workerd.Config = (
 
     const redirectRes = await fetch(
       `${workerdOrigin}/?url=${encodeURIComponent('https://8.8.8.8/r/redirect')}`,
+      { redirect: 'manual' },
     );
-    expect(redirectRes.status).toBe(500);
+    expect(redirectRes.status).toBe(403);
+    expect(redirectRes.headers.get('x-proxy-error-code')).toBe(
+      'unsafe_redirect',
+    );
+    expect(redirectRes.headers.get('location')).toBeNull();
     expect(await redirectRes.text()).toContain('Unsafe redirect target');
     expect(upstreamRequests).toHaveLength(1);
     expect(upstreamRequests[0]?.url).toBe('/r/redirect');
   });
 
-  it('rejects disallowed content types even on non-2xx responses', async () => {
+  it('passes through validated 301, 302, 303, 307, and 308 redirects with resolved Location and empty body', async () => {
+    const cases = [
+      {
+        status: 301,
+        location: '/moved/feed.xml',
+        expectedLocation: 'https://8.8.8.8/moved/feed.xml',
+      },
+      {
+        status: 302,
+        location: 'https://1.1.1.1/temp/feed.xml',
+        expectedLocation: 'https://1.1.1.1/temp/feed.xml',
+      },
+      {
+        status: 303,
+        location: '../other/feed.xml',
+        expectedLocation: 'https://8.8.8.8/other/feed.xml',
+      },
+      {
+        status: 307,
+        location: 'https://1.1.1.1/temp-preserve/feed.xml',
+        expectedLocation: 'https://1.1.1.1/temp-preserve/feed.xml',
+      },
+      {
+        status: 308,
+        location: 'https://1.1.1.1/permanent/feed.xml',
+        expectedLocation: 'https://1.1.1.1/permanent/feed.xml',
+      },
+    ];
+
+    for (const { status, location, expectedLocation } of cases) {
+      upstreamRequests = [];
+      upstreamHandler = (_req, res) => {
+        res.writeHead(status, {
+          location,
+          // Verify 3xx pass-through skips content-type and content-length validation
+          'content-type': 'image/svg+xml',
+          'content-length': String(20 * 1024 * 1024),
+          'set-cookie': 'session=secret',
+          'x-proxy-error-code': 'private_network',
+        });
+        res.end();
+      };
+
+      const res = await fetch(
+        `${workerdOrigin}/?url=${encodeURIComponent('https://8.8.8.8/r/old.xml')}`,
+        { redirect: 'manual' },
+      );
+
+      expect(res.status).toBe(status);
+      expect(res.headers.get('location')).toBe(expectedLocation);
+      expect(res.headers.get('content-length')).toBe('0');
+      expect(res.headers.get('x-proxy-error-code')).toBeNull();
+      expect(res.headers.get('set-cookie')).toBeNull();
+      expect(res.headers.get('access-control-allow-origin')).toBe('*');
+      expect(res.headers.get('x-content-type-options')).toBe('nosniff');
+      expect(res.headers.get('content-security-policy')).toBe(
+        "sandbox; default-src 'none'",
+      );
+      expect(res.headers.get('x-frame-options')).toBe('DENY');
+      expect(res.headers.get('referrer-policy')).toBe('no-referrer');
+      expect(res.headers.get('cross-origin-resource-policy')).toBe(
+        'cross-origin',
+      );
+      expect(await res.text()).toBe('');
+      expect(upstreamRequests).toHaveLength(1);
+    }
+  });
+
+  it('returns typed 403, 413, and 415 errors with X-Proxy-Error-Code and 502 without error code on upstream network failure', async () => {
+    // Missing Location header on 3xx -> 403 unsafe_redirect
+    upstreamHandler = (_req, res) => {
+      res.writeHead(301);
+      res.end();
+    };
+    const missingLocationRes = await fetch(
+      `${workerdOrigin}/?url=${encodeURIComponent('https://8.8.8.8/r/no-loc')}`,
+      { redirect: 'manual' },
+    );
+    expect(missingLocationRes.status).toBe(403);
+    expect(missingLocationRes.headers.get('x-proxy-error-code')).toBe(
+      'unsafe_redirect',
+    );
+    expect(await missingLocationRes.text()).toContain(
+      'Redirect did not include a location',
+    );
+
+    // Oversized response -> 413 response_too_large
+    upstreamHandler = (_req, res) => {
+      res.writeHead(200, {
+        'content-type': 'application/rss+xml',
+        'content-length': String(11 * 1024 * 1024),
+      });
+      res.end();
+    };
+    const oversizedRes = await fetch(
+      `${workerdOrigin}/?url=${encodeURIComponent('https://8.8.8.8/r/large.xml')}`,
+    );
+    expect(oversizedRes.status).toBe(413);
+    expect(oversizedRes.headers.get('x-proxy-error-code')).toBe(
+      'response_too_large',
+    );
+    expect(await oversizedRes.text()).toContain('Response too large');
+
+    // Disallowed content type -> 415 unsupported_content_type
     upstreamHandler = (_req, res) => {
       res.writeHead(404, { 'content-type': 'image/svg+xml' });
       res.end('<svg onload="alert(1)"/>');
     };
-
-    const res = await fetch(
+    const disallowedTypeRes = await fetch(
       `${workerdOrigin}/?url=${encodeURIComponent('https://8.8.8.8/r/test.json')}`,
     );
-    expect(res.status).toBe(500);
-    expect(await res.text()).toContain('Unsupported content type');
-    expect(upstreamRequests).toHaveLength(1);
+    expect(disallowedTypeRes.status).toBe(415);
+    expect(disallowedTypeRes.headers.get('x-proxy-error-code')).toBe(
+      'unsupported_content_type',
+    );
+    expect(await disallowedTypeRes.text()).toContain(
+      'Unsupported content type',
+    );
+
+    // Upstream connection failure -> 502 with no X-Proxy-Error-Code
+    upstreamHandler = (req) => {
+      req.socket.destroy();
+    };
+    const networkFailureRes = await fetch(
+      `${workerdOrigin}/?url=${encodeURIComponent('https://8.8.8.8/r/drop')}`,
+    );
+    expect(networkFailureRes.status).toBe(502);
+    expect(networkFailureRes.headers.get('x-proxy-error-code')).toBeNull();
+  });
+
+  it('strips upstream X-Proxy-Error-Code and non-3xx Location headers to prevent spoofing', async () => {
+    upstreamHandler = (_req, res) => {
+      res.writeHead(404, {
+        'content-type': 'text/plain',
+        'x-proxy-error-code': 'private_network',
+        location: 'https://1.1.1.1/spoofed',
+      });
+      res.end('Not Found');
+    };
+
+    const errorRes = await fetch(
+      `${workerdOrigin}/?url=${encodeURIComponent('https://8.8.8.8/r/missing')}`,
+    );
+    expect(errorRes.status).toBe(404);
+    expect(errorRes.headers.get('x-proxy-error-code')).toBeNull();
+    expect(errorRes.headers.get('location')).toBeNull();
+    expect(await errorRes.text()).toBe('Not Found');
+
+    upstreamHandler = (_req, res) => {
+      res.writeHead(200, {
+        'content-type': 'application/json',
+        'x-proxy-error-code': 'unsupported_content_type',
+        location: 'https://1.1.1.1/ignored',
+      });
+      res.end('{"ok":true}');
+    };
+
+    const okRes = await fetch(
+      `${workerdOrigin}/?url=${encodeURIComponent('https://8.8.8.8/r/ok.json')}`,
+    );
+    expect(okRes.status).toBe(200);
+    expect(okRes.headers.get('x-proxy-error-code')).toBeNull();
+    expect(okRes.headers.get('location')).toBeNull();
+    expect(await okRes.json()).toEqual({ ok: true });
   });
 
   it('drops unsafe upstream headers and attaches security headers', async () => {

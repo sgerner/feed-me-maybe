@@ -1062,4 +1062,259 @@ describe('safe server-side networking', () => {
       ),
     ).toBe(true);
   });
+
+  it('follows proxied 301/308 redirects, tracks finalUrl and permanentRedirect, and enforces maxRedirects and loop detection', async () => {
+    vi.spyOn(dns, 'lookup').mockImplementation(
+      async () => [{ address: '8.8.8.8', family: 4 }] as never,
+    );
+
+    const proxyBaseUrl = 'https://proxy.example.workers.dev';
+
+    // 1. Proxied 301 -> 308 chain marks permanentRedirect and wraps every hop via proxyBaseUrl
+    const permanentFetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 301,
+          headers: { location: 'https://mid.example/feed.xml' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 308,
+          headers: { location: 'https://new.example/atom.xml' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response('<feed/>', {
+          status: 200,
+          headers: { 'content-type': 'application/atom+xml' },
+        }),
+      );
+    vi.stubGlobal('fetch', permanentFetch);
+
+    const permanentResult = await fetchSafe(
+      'https://old.example/rss.xml',
+      {},
+      { proxyBaseUrl },
+    );
+    await permanentResult.response.body?.cancel();
+    expect(permanentResult).toMatchObject({
+      finalUrl: 'https://new.example/atom.xml',
+      permanentRedirect: true,
+      permanentRedirectUrl: 'https://new.example/atom.xml',
+    });
+    expect(
+      permanentFetch.mock.calls.map(([url]) => {
+        const parsed = new URL(String(url));
+        expect(parsed.origin).toBe(proxyBaseUrl);
+        return parsed.searchParams.get('url');
+      }),
+    ).toEqual([
+      'https://old.example/rss.xml',
+      'https://mid.example/feed.xml',
+      'https://new.example/atom.xml',
+    ]);
+
+    // 2. Proxied 302 -> 307 temporary chain updates finalUrl while keeping permanentRedirect false
+    const tempFetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 302,
+          headers: { location: 'https://cdn.example/temp.xml' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 307,
+          headers: { location: 'https://cdn.example/live.xml' },
+        }),
+      )
+      .mockResolvedValueOnce(new Response('<rss/>', { status: 200 }));
+    vi.stubGlobal('fetch', tempFetch);
+
+    const tempResult = await fetchSafe(
+      'https://origin.example/rss.xml',
+      {},
+      { proxyBaseUrl },
+    );
+    await tempResult.response.body?.cancel();
+    expect(tempResult).toMatchObject({
+      finalUrl: 'https://cdn.example/live.xml',
+      permanentRedirect: false,
+    });
+    expect(tempResult.permanentRedirectUrl).toBeUndefined();
+
+    // 3. Proxied maxRedirects limit
+    const tooManyFetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 301,
+          headers: { location: 'https://hop1.example/feed.xml' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 301,
+          headers: { location: 'https://hop2.example/feed.xml' },
+        }),
+      );
+    vi.stubGlobal('fetch', tooManyFetch);
+
+    await expect(
+      fetchSafe(
+        'https://start.example/feed.xml',
+        {},
+        { proxyBaseUrl, maxRedirects: 1 },
+      ),
+    ).rejects.toMatchObject({
+      code: 'too_many_redirects',
+      finalUrl: 'https://hop1.example/feed.xml',
+      permanentRedirect: true,
+      permanentRedirectUrl: 'https://hop1.example/feed.xml',
+    });
+
+    // 4. Proxied redirect loop detection
+    const loopFetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 308,
+          headers: { location: 'https://loop-b.example/feed.xml' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 308,
+          headers: { location: 'https://loop-a.example/feed.xml' },
+        }),
+      );
+    vi.stubGlobal('fetch', loopFetch);
+
+    await expect(
+      fetchSafe(
+        'https://loop-a.example/feed.xml',
+        {},
+        { proxyBaseUrl, maxRedirects: 4 },
+      ),
+    ).rejects.toMatchObject({
+      code: 'too_many_redirects',
+      message: 'Redirect loop detected',
+    });
+    expect(loopFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('translates recognized X-Proxy-Error-Code headers on proxied non-2xx responses into SafeFetchError and ignores them on direct or 2xx responses', async () => {
+    vi.spyOn(dns, 'lookup').mockImplementation(
+      async () => [{ address: '8.8.8.8', family: 4 }] as never,
+    );
+
+    const proxyBaseUrl = 'https://proxy.example.workers.dev';
+
+    // 1. All recognized proxy error codes map to matching SafeFetchError with redirectDetails
+    const errorCases = [
+      { status: 403, code: 'private_network' },
+      { status: 403, code: 'unsafe_redirect' },
+      { status: 413, code: 'response_too_large' },
+      { status: 415, code: 'unsupported_content_type' },
+      { status: 400, code: 'too_many_redirects' },
+    ] as const;
+
+    for (const { status, code } of errorCases) {
+      let bodyCancelled = false;
+      const errorBody = new ReadableStream<Uint8Array>({
+        cancel() {
+          bodyCancelled = true;
+        },
+      });
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(null, {
+            status: 301,
+            headers: { location: 'https://moved.example/feed.xml' },
+          }),
+        )
+        .mockResolvedValueOnce(
+          new Response(errorBody, {
+            status,
+            headers: { 'X-Proxy-Error-Code': code },
+          }),
+        );
+      vi.stubGlobal('fetch', fetchMock);
+
+      await expect(
+        fetchSafe('https://origin.example/feed.xml', {}, { proxyBaseUrl }),
+      ).rejects.toMatchObject({
+        name: 'SafeFetchError',
+        code,
+        finalUrl: 'https://moved.example/feed.xml',
+        permanentRedirect: true,
+        permanentRedirectUrl: 'https://moved.example/feed.xml',
+      });
+      expect(bodyCancelled).toBe(true);
+    }
+
+    // 2. Unrecognized X-Proxy-Error-Code and missing header on proxied non-2xx are returned as normal responses
+    const unknownCodeFetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response('Bad Gateway', {
+          status: 502,
+          headers: { 'X-Proxy-Error-Code': 'unknown_reason' },
+        }),
+      )
+      .mockResolvedValueOnce(new Response('Gateway Timeout', { status: 504 }));
+    vi.stubGlobal('fetch', unknownCodeFetch);
+
+    const unknownRes = await fetchSafe(
+      'https://origin.example/feed.xml',
+      {},
+      { proxyBaseUrl },
+    );
+    expect(unknownRes.response.status).toBe(502);
+    await unknownRes.response.body?.cancel();
+
+    const timeoutRes = await fetchSafe(
+      'https://origin.example/feed.xml',
+      {},
+      { proxyBaseUrl },
+    );
+    expect(timeoutRes.response.status).toBe(504);
+    await timeoutRes.response.body?.cancel();
+
+    // 3. 2xx response with X-Proxy-Error-Code is not treated as an error
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response('<rss/>', {
+          status: 200,
+          headers: { 'X-Proxy-Error-Code': 'private_network' },
+        }),
+      ),
+    );
+    const okRes = await fetchSafe(
+      'https://origin.example/feed.xml',
+      {},
+      { proxyBaseUrl },
+    );
+    expect(okRes.response.status).toBe(200);
+    await okRes.response.body?.cancel();
+
+    // 4. Direct non-proxied request ignores X-Proxy-Error-Code completely
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response('Forbidden', {
+          status: 403,
+          headers: { 'X-Proxy-Error-Code': 'private_network' },
+        }),
+      ),
+    );
+    const directRes = await fetchSafe('https://origin.example/feed.xml');
+    expect(directRes.response.status).toBe(403);
+    await directRes.response.body?.cancel();
+  });
 });
