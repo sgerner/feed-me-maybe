@@ -489,6 +489,30 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
       'utf8',
     );
     const focusBridgeUrl = pathToFileURL(focusBridgePath).href;
+    const realTriageUrl = pathToFileURL(
+      path.join(repoRoot, 'src/lib/client/triage.ts'),
+    ).href;
+    const triageBridgePath = path.join(tempDir, 'triage-bridge.mjs');
+    fs.writeFileSync(
+      triageBridgePath,
+      [
+        `export * from ${JSON.stringify(realTriageUrl)};`,
+        'export async function executeArticleTriage(params) {',
+        '  const res = await fetch(`/api/articles/${params.articleId}/interact`, {',
+        '    method: "POST",',
+        '    headers: { "Content-Type": "application/json" },',
+        '    body: JSON.stringify({ type: params.action }),',
+        '  });',
+        '  if (!res.ok) {',
+        '    throw new Error(`HTTP ${res.status}`);',
+        '  }',
+        '  const payload = await res.json();',
+        '  return { mode: "online", after: payload?.after };',
+        '}',
+      ].join('\n'),
+      'utf8',
+    );
+    const triageBridgeUrl = pathToFileURL(triageBridgePath).href;
     const stubsPath = path.join(tempDir, 'stubs.mjs');
     fs.writeFileSync(
       stubsPath,
@@ -665,6 +689,18 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
           code = code.replaceAll(
             `from "${spec}"`,
             `from ${JSON.stringify(focusBridgeUrl)}`,
+          );
+          continue;
+        }
+
+        if (spec === '#lib/client/triage.ts') {
+          code = code.replaceAll(
+            `from '${spec}'`,
+            `from ${JSON.stringify(triageBridgeUrl)}`,
+          );
+          code = code.replaceAll(
+            `from "${spec}"`,
+            `from ${JSON.stringify(triageBridgeUrl)}`,
           );
           continue;
         }
@@ -4113,6 +4149,244 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
       expect((document.activeElement as HTMLElement | null)?.id).toBe(
         'memory-preferences-heading',
       );
+    });
+  });
+
+  describe('ArticleList in-place triage aria-disabled focus retention', () => {
+    function makeArticle(id: string, overrides: Record<string, unknown> = {}) {
+      return {
+        id,
+        url: `https://example.com/${id}`,
+        title: `Story ${id}`,
+        feed_title: 'Systems Daily',
+        read: true,
+        saved: false,
+        hidden: false,
+        thumbs_up: false,
+        thumbs_down: false,
+        boosted: false,
+        ...overrides,
+      };
+    }
+
+    it('keeps Keep & boost focusable with aria-disabled/aria-busy in flight, blocks duplicate activations, and retains focus after finally', async () => {
+      const target = mountComponent(ArticleListClient, {
+        articles: [makeArticle('b1', { title: 'Boostable Story' })],
+        feedbackMode: 'boost',
+        keepHiddenCards: true,
+        showInfiniteScroll: false,
+      });
+      await flushUi();
+
+      const boostBtn = target.querySelector(
+        'button[aria-label="Keep & boost Boostable Story"]',
+      ) as HTMLButtonElement | null;
+      expect(boostBtn).not.toBeNull();
+      boostBtn!.focus();
+      expect(document.activeElement).toBe(boostBtn);
+
+      const deferred = createDeferred<{
+        ok: boolean;
+        status: number;
+        json: () => Promise<unknown>;
+      }>();
+      fetchMock.mockReturnValueOnce(deferred.promise);
+
+      boostBtn!.click();
+      await flushUi();
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(boostBtn!.hasAttribute('disabled')).toBe(false);
+      expect(boostBtn!.getAttribute('aria-disabled')).toBe('true');
+      expect(boostBtn!.getAttribute('aria-busy')).toBe('true');
+      expect(document.activeElement).toBe(boostBtn);
+
+      // Duplicate pointer, Enter, and Space activations are blocked while pending
+      boostBtn!.click();
+      const enterEvent = pressKey(boostBtn!, 'Enter');
+      const spaceEvent = pressKey(boostBtn!, ' ');
+      await flushUi();
+      expect(enterEvent.defaultPrevented).toBe(true);
+      expect(spaceEvent.defaultPrevented).toBe(true);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      deferred.resolve(
+        new Response(
+          JSON.stringify({
+            after: {
+              read: true,
+              saved: false,
+              hidden: false,
+              thumbsUp: true,
+              thumbsDown: false,
+              boosted: true,
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      await flushUi();
+
+      expect(boostBtn!.getAttribute('aria-disabled')).toBe('false');
+      expect(boostBtn!.getAttribute('aria-busy')).toBe('false');
+      expect(document.activeElement).toBe(boostBtn);
+    });
+
+    it('moves focus across Hide <-> Restore in-place swaps on History cards, blocks duplicates, and restores on rollback', async () => {
+      const target = mountComponent(ArticleListClient, {
+        articles: [
+          makeArticle('h1', { title: 'History Story', hidden: false }),
+        ],
+        historyOnly: true,
+        keepHiddenCards: true,
+        matchesArticleFilter: () => true,
+        showInfiniteScroll: false,
+      });
+      await flushUi();
+
+      const hideBtn = target.querySelector(
+        'button[aria-label="Hide History Story"]',
+      ) as HTMLButtonElement | null;
+      expect(hideBtn).not.toBeNull();
+      hideBtn!.focus();
+      expect(document.activeElement).toBe(hideBtn);
+
+      const hideDeferred = createDeferred<Response>();
+      fetchMock.mockReturnValueOnce(hideDeferred.promise);
+
+      hideBtn!.click();
+      await flushUi();
+
+      // Hide swapped in place to Restore; focus moved to Restore (never document.body)
+      const restoreBtn = target.querySelector(
+        'button[aria-label="Restore History Story"]',
+      ) as HTMLButtonElement | null;
+      expect(restoreBtn).not.toBeNull();
+      expect(document.activeElement).toBe(restoreBtn);
+      expect(restoreBtn!.hasAttribute('disabled')).toBe(false);
+      expect(restoreBtn!.getAttribute('aria-disabled')).toBe('true');
+      expect(restoreBtn!.getAttribute('aria-busy')).toBe('true');
+
+      // Duplicate click/Enter/Space blocked while pending
+      restoreBtn!.click();
+      expect(pressKey(restoreBtn!, 'Enter').defaultPrevented).toBe(true);
+      expect(pressKey(restoreBtn!, ' ').defaultPrevented).toBe(true);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      hideDeferred.resolve(
+        new Response(
+          JSON.stringify({
+            after: {
+              read: true,
+              saved: false,
+              hidden: true,
+              thumbsUp: false,
+              thumbsDown: false,
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      await flushUi();
+
+      expect(document.activeElement).toBe(restoreBtn);
+      expect(restoreBtn!.getAttribute('aria-disabled')).toBe('false');
+      expect(restoreBtn!.getAttribute('aria-busy')).toBe('false');
+
+      // Now activate Restore and fail with HTTP 500 -> rolls back to Restore with focus preserved
+      const restoreDeferred = createDeferred<Response>();
+      fetchMock.mockReturnValueOnce(restoreDeferred.promise);
+
+      restoreBtn!.click();
+      await flushUi();
+
+      const swappedHideBtn = target.querySelector(
+        'button[aria-label="Hide History Story"]',
+      ) as HTMLButtonElement | null;
+      expect(swappedHideBtn).not.toBeNull();
+      expect(document.activeElement).toBe(swappedHideBtn);
+      expect(swappedHideBtn!.getAttribute('aria-disabled')).toBe('true');
+
+      restoreDeferred.resolve(
+        new Response(JSON.stringify({ error: 'Server error' }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      await flushUi();
+
+      const rolledBackRestoreBtn = target.querySelector(
+        'button[aria-label="Restore History Story"]',
+      ) as HTMLButtonElement | null;
+      expect(rolledBackRestoreBtn).not.toBeNull();
+      expect(document.activeElement).toBe(rolledBackRestoreBtn);
+      expect(rolledBackRestoreBtn!.getAttribute('aria-disabled')).toBe('false');
+    });
+
+    it('keeps Dislike and hide focusable with aria-disabled in flight and retains focus on card when card stays mounted', async () => {
+      const target = mountComponent(ArticleListClient, {
+        articles: [
+          makeArticle('d1', { title: 'Dislikeable Story', hidden: false }),
+        ],
+        historyOnly: true,
+        keepHiddenCards: true,
+        matchesArticleFilter: () => true,
+        showInfiniteScroll: false,
+      });
+      await flushUi();
+
+      const dislikeBtn = target.querySelector(
+        'button[aria-label="Dislike and hide Dislikeable Story"]',
+      ) as HTMLButtonElement | null;
+      expect(dislikeBtn).not.toBeNull();
+      dislikeBtn!.focus();
+      expect(document.activeElement).toBe(dislikeBtn);
+
+      const dislikeDeferred = createDeferred<Response>();
+      fetchMock.mockReturnValueOnce(dislikeDeferred.promise);
+
+      dislikeBtn!.click();
+      await flushUi();
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(document.activeElement).not.toBe(document.body);
+      expect(
+        target.querySelector('#article-d1')?.contains(document.activeElement),
+      ).toBe(true);
+      if (dislikeBtn!.isConnected) {
+        expect(dislikeBtn!.hasAttribute('disabled')).toBe(false);
+        expect(dislikeBtn!.getAttribute('aria-disabled')).toBe('true');
+        expect(dislikeBtn!.getAttribute('aria-busy')).toBe('true');
+        dislikeBtn!.click();
+        expect(pressKey(dislikeBtn!, 'Enter').defaultPrevented).toBe(true);
+        expect(pressKey(dislikeBtn!, ' ').defaultPrevented).toBe(true);
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+      }
+
+      dislikeDeferred.resolve(
+        new Response(
+          JSON.stringify({
+            after: {
+              read: true,
+              saved: false,
+              hidden: true,
+              thumbsUp: false,
+              thumbsDown: true,
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+      await flushUi();
+      await flushUi();
+
+      expect(document.activeElement).not.toBe(document.body);
+      expect(
+        target.querySelector('#article-d1')?.contains(document.activeElement),
+      ).toBe(true);
     });
   });
 });
