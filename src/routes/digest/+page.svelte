@@ -91,6 +91,7 @@
     createBriefingRequestSignal,
     createBriefingRequestTracker,
     formatFeedTitle,
+    isAuthoritativeBriefingPayload,
     selectCachedBriefing,
   } from '#lib/client/digest.ts';
 
@@ -1729,7 +1730,11 @@
             () => undefined,
           );
           digest = previousDigest;
-          if (previousDigest.totalArticles > 0) {
+          if (
+            previousDigest.totalArticles > 0 &&
+            previousDigest.synthesisStatus !== 'empty' &&
+            previousDigest.synthesisStatus !== 'fallback'
+          ) {
             void cacheDigest(
               scope,
               buildCacheDigestRecord(
@@ -1745,15 +1750,21 @@
       });
       if (hasResolvedDigest) {
         const snapshotDigest = $state.snapshot(digest);
-        void cacheDigest(
-          scope,
-          buildCacheDigestRecord(
-            snapshotDigest,
-            snapshotDigest.windowDays || selectedDays,
-          ),
-          {},
-          { preserveArticleOrder: true },
-        ).catch(() => undefined);
+        if (
+          snapshotDigest.totalArticles > 0 &&
+          snapshotDigest.synthesisStatus !== 'empty' &&
+          snapshotDigest.synthesisStatus !== 'fallback'
+        ) {
+          void cacheDigest(
+            scope,
+            buildCacheDigestRecord(
+              snapshotDigest,
+              snapshotDigest.windowDays || selectedDays,
+            ),
+            {},
+            { preserveArticleOrder: true },
+          ).catch(() => undefined);
+        }
       }
       void reconcileCachedDigestsInStore(scope).catch(() => undefined);
       if (triageResult.mode === 'online' && cacheSnapshot) {
@@ -2543,7 +2554,11 @@
           ? rawLoaded
           : { ...rawLoaded, windowDays: nextDays };
 
-      if (loaded.synthesisStatus !== 'empty' && loaded.totalArticles > 0) {
+      if (
+        loaded.synthesisStatus !== 'empty' &&
+        loaded.synthesisStatus !== 'fallback' &&
+        loaded.totalArticles > 0
+      ) {
         void cacheDigest(
           offlineScope(),
           buildCacheDigestRecord(loaded, nextDays),
@@ -2552,19 +2567,35 @@
         ).catch(() => undefined);
       }
 
-      usingCachedFallback = false;
-      usingScopedOfflineFallback = false;
-      fallbackWindowNotice = null;
+      const nextCategory = loaded.category ?? query.category;
+      const nextFeedId = !nextCategory ? (loaded.feedId ?? query.feedId) : null;
+      const currentCategory = digest.category ?? null;
+      const currentFeedId = !currentCategory ? (digest.feedId ?? null) : null;
+      const retainActiveBriefing = Boolean(
+        options.force &&
+        loaded.synthesisStatus === 'fallback' &&
+        hasResolvedDigest &&
+        !digest.isHistorical &&
+        isAuthoritativeBriefingPayload(digest) &&
+        (digest.windowDays || DEFAULT_WINDOW_DAYS) === nextDays &&
+        currentCategory === nextCategory &&
+        currentFeedId === nextFeedId,
+      );
+
       snapshotUnavailable = false;
-      resetIncludedPagination();
-      revalidateIncludedFilters(loaded);
-      digest = loaded;
+      if (!retainActiveBriefing) {
+        usingCachedFallback = false;
+        usingScopedOfflineFallback = false;
+        fallbackWindowNotice = null;
+        resetIncludedPagination();
+        revalidateIncludedFilters(loaded);
+        digest = loaded;
+      }
       selectedDays = nextDays;
-      selectedCategory = loaded.category ?? query.category;
-      selectedFeedId = !selectedCategory
-        ? (loaded.feedId ?? query.feedId)
-        : null;
-      selectedSignature = loaded.isHistorical ? loaded.signature : null;
+      selectedCategory = nextCategory;
+      selectedFeedId = nextFeedId;
+      selectedSignature =
+        !retainActiveBriefing && loaded.isHistorical ? loaded.signature : null;
       syncDigestUrl({
         days: nextDays,
         category: selectedCategory,
@@ -2573,7 +2604,7 @@
       });
       hasResolvedDigest = true;
 
-      if (loaded.isHistorical) {
+      if (!retainActiveBriefing && loaded.isHistorical) {
         statusAnnouncement = `Viewing saved briefing snapshot from ${snapshotDateLabel(loaded.generatedAt)}.`;
       } else if (
         loaded.synthesisStatus === 'empty' ||
@@ -2582,10 +2613,14 @@
         statusAnnouncement =
           'No eligible stories arrived in the selected window.';
       } else if (loaded.synthesisStatus === 'fallback') {
-        statusAnnouncement = `AI synthesis unavailable; showing heuristic fallback briefing for ${loaded.totalArticles} eligible stories from ${loaded.totalFeeds} feeds.`;
+        statusAnnouncement = retainActiveBriefing
+          ? 'AI synthesis unavailable; keeping current briefing.'
+          : `AI synthesis unavailable; showing heuristic fallback briefing for ${loaded.totalArticles} eligible stories from ${loaded.totalFeeds} feeds.`;
         if (options.force) {
           addToast(
-            'AI synthesis unavailable — showing heuristic fallback briefing.',
+            retainActiveBriefing
+              ? 'AI synthesis unavailable — keeping current briefing.'
+              : 'AI synthesis unavailable — showing heuristic fallback briefing.',
             'warning',
           );
         }
@@ -2712,6 +2747,7 @@
     if (
       initialState.hasSnapshot &&
       initialState.digest.synthesisStatus !== 'empty' &&
+      initialState.digest.synthesisStatus !== 'fallback' &&
       initialState.digest.totalArticles > 0
     ) {
       void cacheDigest(
