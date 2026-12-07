@@ -68,6 +68,7 @@ const memory = vi.hoisted(() => {
 });
 
 const navMocks = vi.hoisted(() => ({
+  afterNavigate: vi.fn(),
   beforeNavigate: vi.fn(),
   goto: vi.fn(async () => undefined),
   invalidate: vi.fn(async () => undefined),
