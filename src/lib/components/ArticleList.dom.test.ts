@@ -496,11 +496,11 @@ describe('ArticleList tab triage, b shortcut, overflow reader link, and normal c
   });
 
   it('renders Hide on hide_on_open read cards in /search?q=is:read, keeps saved or liked cards mounted, and renders Restore on /search?q=is:hidden', async () => {
-    const { matchesSearchStateFilters, parseSearchStateFilters } =
-      await import('#lib/client/triage.ts');
+    const { matchesSearchStateFilters } = await import('#lib/client/triage.ts');
+    const { parseSearchQuery } = await import('#lib/search-query.ts');
 
     pageState.page.url = new URL('http://localhost/search?q=is%3Aread');
-    const readFilters = parseSearchStateFilters('is:read');
+    const readFilters = parseSearchQuery('is:read').filters;
 
     mounted = mount(ArticleList, {
       target: env.container,
