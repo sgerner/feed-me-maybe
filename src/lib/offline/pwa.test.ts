@@ -4276,6 +4276,203 @@ describe('offline PWA contract', () => {
       expect(fetchSpy).not.toHaveBeenCalled();
     });
 
+    it('uses aria-disabled boundary guards, relocates focus to toggleSpeechBtn on Stop and onend, and includes focus-visible CSS in static/offline.html', async () => {
+      const offlineHtml = readFileSync(
+        resolve(root, 'static/offline.html'),
+        'utf-8',
+      );
+      expect(offlineHtml).toContain("button[aria-disabled='true']");
+      expect(offlineHtml).toContain(
+        "button[aria-disabled='true']:focus-visible",
+      );
+
+      const localMap = new Map<string, string>();
+      const makeStore = (map: Map<string, string>) => ({
+        get length() {
+          return map.size;
+        },
+        clear: () => map.clear(),
+        getItem: (k: string) => map.get(k) ?? null,
+        key: (i: number) => Array.from(map.keys())[i] ?? null,
+        removeItem: (k: string) => {
+          map.delete(k);
+        },
+        setItem: (k: string, v: string) => {
+          map.set(k, String(v));
+        },
+      });
+
+      const utterances: Array<{
+        text: string;
+        rate: number;
+        onend: (() => void) | null;
+        onerror: (() => void) | null;
+      }> = [];
+      const synth = {
+        paused: false,
+        getVoices: () => [],
+        cancel: vi.fn(),
+        pause: vi.fn(),
+        resume: vi.fn(),
+        speak: vi.fn((u) => {
+          utterances.push(u);
+        }),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      };
+      class MockUtterance {
+        text: string;
+        rate = 1;
+        lang = '';
+        voice: unknown = null;
+        onend: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        constructor(text = '') {
+          this.text = text;
+        }
+      }
+
+      const env = await bootOfflinePage({
+        pathname: '/articles/off-focus-1',
+        onLine: false,
+        windowExtras: {
+          localStorage: makeStore(localMap),
+          speechSynthesis: synth,
+          SpeechSynthesisUtterance: MockUtterance,
+          history: { replaceState: vi.fn() },
+        },
+        articles: [
+          {
+            id: 'off-focus-1',
+            title: 'Offline Focus Story',
+            url: 'https://example.com/off-focus-1',
+            content: '<p>One spoken body paragraph.</p>',
+          },
+        ],
+      });
+
+      const toggleBtn = env.results.querySelector(
+        '[data-offline-speech-toggle]',
+      ) as HTMLButtonElement;
+      const stopBtn = env.results.querySelector(
+        '[data-offline-speech-stop]',
+      ) as HTMLButtonElement;
+      const prevBtn = env.results.querySelector(
+        '[data-offline-speech-prev]',
+      ) as HTMLButtonElement;
+      const nextBtn = env.results.querySelector(
+        '[data-offline-speech-next]',
+      ) as HTMLButtonElement;
+      const slowerBtn = env.results.querySelector(
+        '[data-offline-speech-slower]',
+      ) as HTMLButtonElement;
+      const fasterBtn = env.results.querySelector(
+        '[data-offline-speech-faster]',
+      ) as HTMLButtonElement;
+
+      // Track activeElement reliably in LinkeDOM
+      let activeEl: Element | null = env.document.body;
+      Object.defineProperty(env.document, 'activeElement', {
+        configurable: true,
+        get: () => activeEl,
+      });
+      for (const btn of [
+        toggleBtn,
+        stopBtn,
+        prevBtn,
+        nextBtn,
+        slowerBtn,
+        fasterBtn,
+      ]) {
+        btn.focus = () => {
+          activeEl = btn;
+        };
+      }
+
+      // Start playback -> Previous is aria-disabled="true" (never native disabled)
+      toggleBtn.focus();
+      toggleBtn.click();
+      expect(prevBtn.disabled).toBe(false);
+      expect(prevBtn.getAttribute('aria-disabled')).toBe('true');
+      expect(nextBtn.disabled).toBe(false);
+      expect(nextBtn.getAttribute('aria-disabled')).toBe('false');
+
+      // Guarded click/Enter/Space blocked on aria-disabled="true", Tab allowed
+      prevBtn.focus();
+      const countBeforePrev = utterances.length;
+      const clickEv = new env.LinkedomEvent('click', {
+        bubbles: true,
+        cancelable: true,
+      });
+      prevBtn.dispatchEvent(clickEv);
+      expect(clickEv.defaultPrevented).toBe(true);
+      expect(utterances.length).toBe(countBeforePrev);
+
+      const enterEv = new env.LinkedomEvent('keydown', {
+        bubbles: true,
+        cancelable: true,
+      }) as Event & { key?: string };
+      enterEv.key = 'Enter';
+      prevBtn.dispatchEvent(enterEv);
+      expect(enterEv.defaultPrevented).toBe(true);
+
+      const spaceEv = new env.LinkedomEvent('keydown', {
+        bubbles: true,
+        cancelable: true,
+      }) as Event & { key?: string };
+      spaceEv.key = ' ';
+      prevBtn.dispatchEvent(spaceEv);
+      expect(spaceEv.defaultPrevented).toBe(true);
+
+      const tabEv = new env.LinkedomEvent('keydown', {
+        bubbles: true,
+        cancelable: true,
+      }) as Event & { key?: string };
+      tabEv.key = 'Tab';
+      prevBtn.dispatchEvent(tabEv);
+      expect(tabEv.defaultPrevented).toBe(false);
+
+      // Step Slower to minimum speed -> aria-disabled="true" without native disabled
+      slowerBtn.focus();
+      for (let step = 0; step < 8; step += 1) {
+        if (slowerBtn.getAttribute('aria-disabled') === 'true') break;
+        slowerBtn.click();
+      }
+      expect(slowerBtn.disabled).toBe(false);
+      expect(slowerBtn.getAttribute('aria-disabled')).toBe('true');
+      expect(env.document.activeElement).toBe(slowerBtn);
+
+      // Step Faster to maximum speed -> aria-disabled="true" without native disabled
+      fasterBtn.focus();
+      for (let step = 0; step < 12; step += 1) {
+        if (fasterBtn.getAttribute('aria-disabled') === 'true') break;
+        fasterBtn.click();
+      }
+      expect(fasterBtn.disabled).toBe(false);
+      expect(fasterBtn.getAttribute('aria-disabled')).toBe('true');
+      expect(env.document.activeElement).toBe(fasterBtn);
+
+      // Activating Stop relocates focus to toggleSpeechBtn before hiding Stop
+      stopBtn.focus();
+      expect(env.document.activeElement).toBe(stopBtn);
+      stopBtn.click();
+      expect(stopBtn.hidden).toBe(true);
+      expect(env.document.activeElement).toBe(toggleBtn);
+      expect(toggleBtn.textContent).toBe('Listen');
+
+      // Natural playback completion (onend) while focused on Next relocates focus to toggleSpeechBtn
+      toggleBtn.click();
+      nextBtn.focus();
+      nextBtn.click();
+      expect(nextBtn.getAttribute('aria-disabled')).toBe('true');
+      expect(env.document.activeElement).toBe(nextBtn);
+
+      utterances.at(-1)?.onend?.();
+      expect(nextBtn.hidden).toBe(true);
+      expect(env.document.activeElement).toBe(toggleBtn);
+      expect(toggleBtn.textContent).toBe('Listen');
+    });
+
     it('reads hide-on-open:<scope> in offline reader, collapses open -> unread -> read, and updates boosted across reactions', async () => {
       // 1. Default / enabled hide-on-open:<scope> queues 'open' with hideOnOpen: true, hides unsaved article locally,
       // and open -> Mark unread -> Mark read collapses to ['read'] with hidden = false

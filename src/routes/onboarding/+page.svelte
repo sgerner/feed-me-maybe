@@ -429,7 +429,12 @@
               Add another above or continue
             </span>
           </div>
-          <ul class="mt-2.5 max-h-40 space-y-1.5 overflow-y-auto pr-1">
+          <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+          <ul
+            tabindex="0"
+            aria-labelledby="onboarding-added-feeds-heading"
+            class="mt-2.5 max-h-40 space-y-1.5 overflow-y-auto rounded-sm pr-1"
+          >
             {#each addedFeeds as added (added.id)}
               <li
                 class="flex items-center justify-between gap-2 rounded-sm border border-white/8 bg-white/5 px-2.5 py-1.5 text-xs"
@@ -488,7 +493,12 @@
               class="input glass-input min-h-11 min-w-0 flex-1 text-xs"
               bind:value={remoteOpmlUrl}
               placeholder="https://…/feeds.opml"
-              disabled={stepOneBusy}
+              readonly={stepOneBusy}
+              aria-disabled={stepOneBusy ? 'true' : undefined}
+              onkeydown={(event) =>
+                guardAriaDisabledKeydown(event, stepOneBusy, {
+                  keys: ['Enter'],
+                })}
               aria-describedby={opmlError ? 'opml-error' : undefined}
             />
             <button

@@ -30,6 +30,7 @@ import {
   isModalTargetOrOpen,
 } from '#lib/utils/keyboard-shortcuts.ts';
 import {
+  buildFeedSearchHref,
   completeFeedStateMutation,
   emitFeedStateMutation,
   SHELL_FEED_STATE_CONTEXT_KEY,
@@ -61,6 +62,7 @@ type FeedDetailMocks = {
   hasShortcutModifiers: typeof hasShortcutModifiers;
   isEditableTarget: typeof isEditableTarget;
   isModalTargetOrOpen: typeof isModalTargetOrOpen;
+  buildFeedSearchHref: typeof buildFeedSearchHref;
   completeFeedStateMutation: typeof completeFeedStateMutation;
   emitFeedStateMutation: typeof emitFeedStateMutation;
   createToggleLabelInvariant: typeof createToggleLabelInvariant;
@@ -363,6 +365,7 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
         'export const isEditableTarget = (...args) => globalThis.__feedDetailTestMocks.isEditableTarget(...args);',
         'export const isModalTargetOrOpen = (...args) => globalThis.__feedDetailTestMocks.isModalTargetOrOpen(...args);',
         `export const SHELL_FEED_STATE_CONTEXT_KEY = ${JSON.stringify(SHELL_FEED_STATE_CONTEXT_KEY)};`,
+        'export const buildFeedSearchHref = (...args) => globalThis.__feedDetailTestMocks.buildFeedSearchHref(...args);',
         'export const completeFeedStateMutation = (...args) => globalThis.__feedDetailTestMocks.completeFeedStateMutation(...args);',
         'export const emitFeedStateMutation = (...args) => globalThis.__feedDetailTestMocks.emitFeedStateMutation(...args);',
         'export const createToggleLabelInvariant = (...args) => globalThis.__feedDetailTestMocks.createToggleLabelInvariant(...args);',
@@ -630,6 +633,7 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
       hasShortcutModifiers,
       isEditableTarget,
       isModalTargetOrOpen,
+      buildFeedSearchHref,
       completeFeedStateMutation,
       emitFeedStateMutation,
       createToggleLabelInvariant,
@@ -3031,6 +3035,215 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
         type: 'delete',
         articleIds: ['art-del-1', 'art-del-2'],
       },
+    );
+  });
+
+  it('resolves pendingRedirectUrl from source_metadata over truncated last_error, matches redirected_from_url duplicates with direct-match priority, and falls back on null metadata', async () => {
+    const { createTestDb } = await import('#lib/server/db/test-db.ts');
+    const { load: loadFeedDetail } = await import('./+page.server');
+    const testDb = createTestDb('feed-detail-redirect-meta-');
+    try {
+      const db = testDb.db;
+      const now = Date.now();
+      const longTargetUrl = `https://canonical.publisher.example/feeds/${'segment-'.repeat(130)}rss.xml`;
+      const truncatedError = `Permanent redirect target ${longTargetUrl.slice(0, 940)}...`;
+
+      // 1. Suspended feed with full pendingRedirectUrl in source_metadata and truncated last_error
+      db.prepare(
+        `INSERT INTO feeds (
+           id, url, title, category, enabled, error_count,
+           poll_suspended_reason, last_error, source_metadata,
+           created_at, updated_at
+         ) VALUES (?, ?, ?, 'News', 1, 1, 'duplicate_redirect', ?, ?, ?, ?)`,
+      ).run(
+        'feed-susp-long',
+        'https://old.publisher.example/feed.xml',
+        'Old Publisher Feed',
+        truncatedError,
+        JSON.stringify({ pendingRedirectUrl: longTargetUrl }),
+        now,
+        now,
+      );
+
+      // Migrated duplicate whose redirected_from_url matches longTargetUrl (lexicographically smaller id)
+      db.prepare(
+        `INSERT INTO feeds (
+           id, url, redirected_from_url, title, category, enabled,
+           created_at, updated_at
+         ) VALUES (?, ?, ?, ?, 'News', 1, ?, ?)`,
+      ).run(
+        'feed-aaa-migrated',
+        'https://final.publisher.example/feed.xml',
+        longTargetUrl,
+        'Migrated Publisher Feed',
+        now,
+        now,
+      );
+
+      const loadedMigratedMatch = (await loadFeedDetail({
+        locals: { sessionId: 'test-session' },
+        params: { id: 'feed-susp-long' },
+        url: new URL('http://localhost/feeds/feed-susp-long'),
+      } as unknown as Parameters<typeof loadFeedDetail>[0])) as {
+        redirectTargetUrl: string | null;
+        collidingFeed: { id: string; title: string; url: string } | null;
+      };
+
+      expect(loadedMigratedMatch.redirectTargetUrl).toBe(longTargetUrl);
+      expect(loadedMigratedMatch.collidingFeed).toEqual({
+        id: 'feed-aaa-migrated',
+        title: 'Migrated Publisher Feed',
+        url: 'https://final.publisher.example/feed.xml',
+      });
+
+      // 2. Add a direct URL match with a lexicographically larger id; direct match must win
+      db.prepare(
+        `INSERT INTO feeds (
+           id, url, title, category, enabled, created_at, updated_at
+         ) VALUES (?, ?, ?, 'News', 1, ?, ?)`,
+      ).run(
+        'feed-zzz-direct',
+        longTargetUrl,
+        'Direct Canonical Feed',
+        now,
+        now,
+      );
+
+      const loadedDirectMatch = (await loadFeedDetail({
+        locals: { sessionId: 'test-session' },
+        params: { id: 'feed-susp-long' },
+        url: new URL('http://localhost/feeds/feed-susp-long'),
+      } as unknown as Parameters<typeof loadFeedDetail>[0])) as {
+        redirectTargetUrl: string | null;
+        collidingFeed: { id: string; title: string; url: string } | null;
+      };
+
+      expect(loadedDirectMatch.redirectTargetUrl).toBe(longTargetUrl);
+      expect(loadedDirectMatch.collidingFeed).toEqual({
+        id: 'feed-zzz-direct',
+        title: 'Direct Canonical Feed',
+        url: longTargetUrl,
+      });
+
+      // 3. Null and malformed source_metadata fall back to last_error
+      db.prepare(
+        `INSERT INTO feeds (
+           id, url, title, category, enabled, error_count,
+           poll_suspended_reason, last_error, source_metadata,
+           created_at, updated_at
+         ) VALUES (?, ?, ?, 'News', 1, 1, 'auth_redirect', ?, NULL, ?, ?)`,
+      ).run(
+        'feed-null-meta',
+        'https://null-meta.example/feed.xml',
+        'Null Metadata Feed',
+        'Cross-origin permanent redirect to https://fallback.example/rss.xml paused.',
+        now,
+        now,
+      );
+
+      db.prepare(
+        `INSERT INTO feeds (
+           id, url, title, category, enabled, error_count,
+           poll_suspended_reason, last_error, source_metadata,
+           created_at, updated_at
+         ) VALUES (?, ?, ?, 'News', 1, 1, 'auth_redirect', ?, '{broken', ?, ?)`,
+      ).run(
+        'feed-bad-meta',
+        'https://bad-meta.example/feed.xml',
+        'Malformed Metadata Feed',
+        'Cross-origin permanent redirect to https://bad-meta-fallback.example/rss.xml paused.',
+        now,
+        now,
+      );
+
+      const loadedNullMeta = (await loadFeedDetail({
+        locals: { sessionId: 'test-session' },
+        params: { id: 'feed-null-meta' },
+        url: new URL('http://localhost/feeds/feed-null-meta'),
+      } as unknown as Parameters<typeof loadFeedDetail>[0])) as {
+        redirectTargetUrl: string | null;
+        collidingFeed: { id: string; title: string; url: string } | null;
+      };
+      expect(loadedNullMeta.redirectTargetUrl).toBe(
+        'https://fallback.example/rss.xml',
+      );
+      expect(loadedNullMeta.collidingFeed).toBeNull();
+
+      const loadedBadMeta = (await loadFeedDetail({
+        locals: { sessionId: 'test-session' },
+        params: { id: 'feed-bad-meta' },
+        url: new URL('http://localhost/feeds/feed-bad-meta'),
+      } as unknown as Parameters<typeof loadFeedDetail>[0])) as {
+        redirectTargetUrl: string | null;
+        collidingFeed: { id: string; title: string; url: string } | null;
+      };
+      expect(loadedBadMeta.redirectTargetUrl).toBe(
+        'https://bad-meta-fallback.example/rss.xml',
+      );
+      expect(loadedBadMeta.collidingFeed).toBeNull();
+    } finally {
+      testDb.cleanup();
+    }
+  });
+
+  it('prefers feed.source_metadata.pendingRedirectUrl over truncated last_error in client banner fallback', async () => {
+    const longTargetUrl = `https://metadata-target.example/feeds/${'segment-'.repeat(130)}rss.xml`;
+    const truncatedLastError = `Permanent redirect target ${longTargetUrl.slice(0, 940)}...`;
+
+    const targetWithMeta = mountFeedDetail({
+      redirectTargetUrl: null,
+      collidingFeed: {
+        id: 'feed-migrated',
+        title: 'Migrated Duplicate',
+        url: 'https://newest.example/feed.xml',
+      },
+      feed: {
+        id: 'feed-1',
+        title: 'Truncated Banner Feed',
+        url: 'https://old.example/rss.xml',
+        category: 'News',
+        enabled: 1,
+        error_count: 1,
+        poll_suspended_reason: 'duplicate_redirect',
+        last_error: truncatedLastError,
+        source_metadata: JSON.stringify({
+          pendingRedirectUrl: longTargetUrl,
+        }),
+      },
+    });
+
+    const bannerWithMeta = targetWithMeta.querySelector(
+      'section[aria-labelledby="feed-redirect-banner-heading"]',
+    );
+    expect(bannerWithMeta?.textContent).toContain(longTargetUrl);
+    expect(bannerWithMeta?.textContent).toContain('Migrated Duplicate');
+    expect(
+      bannerWithMeta?.querySelector('a[href="/feeds/feed-migrated"]'),
+    ).not.toBeNull();
+  });
+
+  it('falls back to feed.last_error in client banner when feed.source_metadata is null', async () => {
+    const targetNullMeta = mountFeedDetail({
+      redirectTargetUrl: null,
+      feed: {
+        id: 'feed-2',
+        title: 'Null Metadata Banner Feed',
+        url: 'https://old-null.example/rss.xml',
+        category: 'News',
+        enabled: 1,
+        error_count: 1,
+        poll_suspended_reason: 'duplicate_redirect',
+        last_error:
+          'Permanent redirect target https://error-fallback.example/feed.xml is already subscribed.',
+        source_metadata: null,
+      },
+    });
+
+    const bannerNullMeta = targetNullMeta.querySelector(
+      'section[aria-labelledby="feed-redirect-banner-heading"]',
+    );
+    expect(bannerNullMeta?.textContent).toContain(
+      'https://error-fallback.example/feed.xml',
     );
   });
 });

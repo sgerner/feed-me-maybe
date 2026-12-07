@@ -14,7 +14,8 @@ type EnhanceCallbackResult = (args: {
 
 type EnhanceSubmitFn = (input?: {
   formData: FormData;
-}) => EnhanceCallbackResult;
+  cancel: () => void;
+}) => EnhanceCallbackResult | void;
 
 const formEnhancers = vi.hoisted(() => new Map<string, EnhanceSubmitFn>());
 
@@ -32,7 +33,12 @@ const csrfMocks = vi.hoisted(() => ({
 }));
 
 const feedsMocks = vi.hoisted(() => ({
-  importOpmlUrlWithToasts: vi.fn(async () => undefined),
+  importOpmlUrlWithToasts: vi.fn(
+    async (
+      _url?: string,
+      _opts?: { setBusy?: (busy: boolean) => void; trigger?: () => unknown },
+    ) => undefined,
+  ),
   importOpmlWithToasts: vi.fn(),
   retryFailedCrawls: vi.fn(async () => undefined),
   syncFeed: vi.fn(async () => undefined),
@@ -170,7 +176,7 @@ describe('Settings inline feedback, memory archive controls, and status retry in
       detailsBlocks[1]!.querySelector('summary svg')?.getAttribute('class'),
     ).toContain('rotate-180');
 
-    // 3. Reading form use:enhance disables submit while busy and announces polite saved confirmation
+    // 3. Reading form use:enhance marks submit aria-disabled while busy, retains focus, and announces polite saved confirmation
     const readingForm = domEnv.container.querySelector<HTMLFormElement>(
       'form[action="?/updateArticleSettings"]',
     );
@@ -180,15 +186,31 @@ describe('Settings inline feedback, memory archive controls, and status retry in
     const articleEnhancer = formEnhancers.get('?/updateArticleSettings');
     expect(articleEnhancer).toBeDefined();
 
+    readingSubmit?.focus();
+    expect(domEnv.document.activeElement).toBe(readingSubmit);
+
+    const articleCancel = vi.fn();
     const finishArticleSubmit = articleEnhancer!({
       formData: new FormData(),
+      cancel: articleCancel,
     });
+    expect(finishArticleSubmit).toBeTypeOf('function');
     flushSync();
-    expect(readingSubmit?.disabled).toBe(true);
+    expect(readingSubmit?.disabled).toBe(false);
+    expect(readingSubmit?.getAttribute('aria-disabled')).toBe('true');
     expect(readingSubmit?.getAttribute('aria-busy')).toBe('true');
     expect(readingSubmit?.textContent).toContain('Saving…');
+    expect(domEnv.document.activeElement).toBe(readingSubmit);
 
-    await finishArticleSubmit({
+    // Duplicate submission while busy is canceled
+    const duplicateArticleSubmit = articleEnhancer!({
+      formData: new FormData(),
+      cancel: articleCancel,
+    });
+    expect(articleCancel).toHaveBeenCalledTimes(1);
+    expect(duplicateArticleSubmit).toBeUndefined();
+
+    await finishArticleSubmit!({
       result: { type: 'success' },
       update: async () => undefined,
     });
@@ -196,6 +218,9 @@ describe('Settings inline feedback, memory archive controls, and status retry in
     await tick();
 
     expect(readingSubmit?.disabled).toBe(false);
+    expect(readingSubmit?.getAttribute('aria-disabled')).toBe('false');
+    expect(readingSubmit?.getAttribute('aria-busy')).toBe('false');
+    expect(domEnv.document.activeElement).toBe(readingSubmit);
     const readingStatus = domEnv.container.querySelector(
       '#article-settings-status',
     );
@@ -203,7 +228,7 @@ describe('Settings inline feedback, memory archive controls, and status retry in
     expect(readingStatus?.getAttribute('aria-live')).toBe('polite');
     expect(readingStatus?.textContent?.trim()).toBe('Reading settings saved.');
 
-    // 4. Polling form use:enhance disables submit while busy and announces polite saved confirmation
+    // 4. Polling form use:enhance marks submit aria-disabled while busy, retains focus, and announces polite saved confirmation
     const pollingForm = domEnv.container.querySelector<HTMLFormElement>(
       'form[action="?/updatePolling"]',
     );
@@ -213,13 +238,31 @@ describe('Settings inline feedback, memory archive controls, and status retry in
     const pollingEnhancer = formEnhancers.get('?/updatePolling');
     expect(pollingEnhancer).toBeDefined();
 
-    const finishPollingSubmit = pollingEnhancer!();
+    pollingSubmit?.focus();
+    expect(domEnv.document.activeElement).toBe(pollingSubmit);
+
+    const pollingCancel = vi.fn();
+    const finishPollingSubmit = pollingEnhancer!({
+      formData: new FormData(),
+      cancel: pollingCancel,
+    });
+    expect(finishPollingSubmit).toBeTypeOf('function');
     flushSync();
-    expect(pollingSubmit?.disabled).toBe(true);
+    expect(pollingSubmit?.disabled).toBe(false);
+    expect(pollingSubmit?.getAttribute('aria-disabled')).toBe('true');
     expect(pollingSubmit?.getAttribute('aria-busy')).toBe('true');
     expect(pollingSubmit?.textContent).toContain('Saving…');
+    expect(domEnv.document.activeElement).toBe(pollingSubmit);
 
-    await finishPollingSubmit({
+    // Duplicate submission while busy is canceled
+    const duplicatePollingSubmit = pollingEnhancer!({
+      formData: new FormData(),
+      cancel: pollingCancel,
+    });
+    expect(pollingCancel).toHaveBeenCalledTimes(1);
+    expect(duplicatePollingSubmit).toBeUndefined();
+
+    await finishPollingSubmit!({
       result: { type: 'success' },
       update: async () => undefined,
     });
@@ -227,12 +270,34 @@ describe('Settings inline feedback, memory archive controls, and status retry in
     await tick();
 
     expect(pollingSubmit?.disabled).toBe(false);
+    expect(pollingSubmit?.getAttribute('aria-disabled')).toBe('false');
+    expect(pollingSubmit?.getAttribute('aria-busy')).toBe('false');
+    expect(domEnv.document.activeElement).toBe(pollingSubmit);
     const pollingStatus = domEnv.container.querySelector(
       '#poll-interval-status',
     );
     expect(pollingStatus?.getAttribute('role')).toBe('status');
     expect(pollingStatus?.getAttribute('aria-live')).toBe('polite');
     expect(pollingStatus?.textContent?.trim()).toBe('Poll interval saved.');
+
+    // Tabbing away while saving should not steal focus back on completion
+    const pollIntervalInput =
+      domEnv.container.querySelector<HTMLInputElement>('#poll-interval');
+    pollingSubmit?.focus();
+    const finishPollingTabAway = pollingEnhancer!({
+      formData: new FormData(),
+      cancel: vi.fn(),
+    });
+    flushSync();
+    pollIntervalInput?.focus();
+    expect(domEnv.document.activeElement).toBe(pollIntervalInput);
+    await finishPollingTabAway!({
+      result: { type: 'success' },
+      update: async () => undefined,
+    });
+    flushSync();
+    await tick();
+    expect(domEnv.document.activeElement).toBe(pollIntervalInput);
   });
 
   it('handles error alert tokens, empty polarity filter card, disabled Reset All Training, and archive search/delete/clear on /settings/memory', async () => {
@@ -316,12 +381,15 @@ describe('Settings inline feedback, memory archive controls, and status retry in
       domEnv.container.querySelectorAll<HTMLButtonElement>('button'),
     ).find((btn) => btn.textContent?.trim() === 'Clear search');
     expect(clearSearchBtn).toBeDefined();
+    clearSearchBtn!.focus();
+    expect(domEnv.document.activeElement).toBe(clearSearchBtn);
     clearSearchBtn!.click();
     flushSync();
     await tick();
     expect(
       domEnv.container.querySelector('#delete-archived-pref-arch-rust'),
     ).not.toBeNull();
+    expect(domEnv.document.activeElement).toBe(searchInput);
 
     // 4. Failed mutation applies --color-error-500 background and border styles on the alert banner
     csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
@@ -378,22 +446,117 @@ describe('Settings inline feedback, memory archive controls, and status retry in
       'var(--color-success-500)',
     );
 
-    // 6. Confirmed bulk clear calls clear_archived_training
-    csrfMocks.fetchWithCsrf.mockResolvedValueOnce(
-      Response.json({ success: true }, { status: 200 }),
-    );
-    domEnv.container
-      .querySelector<HTMLButtonElement>('#clear-archived-prefs-trigger')!
-      .click();
+    // 6. Confirming bulk clear supports Escape dismissal, guards Cancel via aria-disabled while pending, and calls clear_archived_training
+    const clearArchivedTrigger =
+      domEnv.container.querySelector<HTMLButtonElement>(
+        '#clear-archived-prefs-trigger',
+      );
+    expect(clearArchivedTrigger).not.toBeNull();
+    clearArchivedTrigger!.click();
     flushSync();
     await tick();
-    const confirmClearBtn = domEnv.container.querySelector<HTMLButtonElement>(
+    let confirmClearGroup = domEnv.container.querySelector<HTMLElement>(
+      '[aria-labelledby="confirm-clear-archived-heading"]',
+    );
+    let confirmClearBtn = domEnv.container.querySelector<HTMLButtonElement>(
       '#confirm-clear-archived-prefs',
     );
+    expect(confirmClearGroup).not.toBeNull();
     expect(confirmClearBtn).not.toBeNull();
+    expect(domEnv.document.activeElement).toBe(confirmClearBtn);
+
+    // Escape dismisses confirmation and restores focus to #clear-archived-prefs-trigger
+    confirmClearBtn!.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        key: 'Escape',
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    flushSync();
+    await tick();
+    expect(
+      domEnv.container.querySelector(
+        '[aria-labelledby="confirm-clear-archived-heading"]',
+      ),
+    ).toBeNull();
+    expect(domEnv.document.activeElement).toBe(clearArchivedTrigger);
+
+    // Reopen confirmation and verify Escape + Cancel are blocked while clear_archived_training is pending
+    let resolveClearArchived!: (value: Response) => void;
+    csrfMocks.fetchWithCsrf.mockImplementationOnce(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveClearArchived = resolve;
+        }),
+    );
+    clearArchivedTrigger!.click();
+    flushSync();
+    await tick();
+    confirmClearGroup = domEnv.container.querySelector<HTMLElement>(
+      '[aria-labelledby="confirm-clear-archived-heading"]',
+    );
+    confirmClearBtn = domEnv.container.querySelector<HTMLButtonElement>(
+      '#confirm-clear-archived-prefs',
+    );
+    const cancelClearBtn = Array.from(
+      confirmClearGroup?.querySelectorAll<HTMLButtonElement>('button') ?? [],
+    ).find((btn) => btn.textContent?.trim() === 'Cancel');
+    expect(confirmClearBtn).not.toBeNull();
+    expect(cancelClearBtn).toBeDefined();
+
     confirmClearBtn!.click();
+    flushSync();
+    await tick();
+
+    expect(cancelClearBtn!.disabled).toBe(false);
+    expect(cancelClearBtn!.getAttribute('aria-disabled')).toBe('true');
+
+    // Escape is ignored while pending
+    const pendingEsc = new KeyboardEvent('keydown', {
+      key: 'Escape',
+      bubbles: true,
+      cancelable: true,
+    });
+    cancelClearBtn!.dispatchEvent(pendingEsc);
+    flushSync();
+    await tick();
+    expect(
+      domEnv.container.querySelector(
+        '[aria-labelledby="confirm-clear-archived-heading"]',
+      ),
+    ).not.toBeNull();
+
+    // Pointer click and Enter/Space on Cancel are blocked while pending
+    const blockedCancelClick = new MouseEvent('click', {
+      bubbles: true,
+      cancelable: true,
+    });
+    cancelClearBtn!.dispatchEvent(blockedCancelClick);
+    expect(blockedCancelClick.defaultPrevented).toBe(true);
+    const blockedCancelEnter = new KeyboardEvent('keydown', {
+      key: 'Enter',
+      bubbles: true,
+      cancelable: true,
+    });
+    cancelClearBtn!.dispatchEvent(blockedCancelEnter);
+    expect(blockedCancelEnter.defaultPrevented).toBe(true);
+    expect(
+      domEnv.container.querySelector(
+        '[aria-labelledby="confirm-clear-archived-heading"]',
+      ),
+    ).not.toBeNull();
+
+    resolveClearArchived(Response.json({ success: true }, { status: 200 }));
     await vi.waitFor(() =>
       expect(csrfMocks.fetchWithCsrf).toHaveBeenCalledTimes(3),
+    );
+    await vi.waitFor(() =>
+      expect(
+        domEnv.container.querySelector(
+          'section[aria-labelledby="archived-preferences-heading"]',
+        ),
+      ).toBeNull(),
     );
     flushSync();
     await tick();
@@ -407,11 +570,6 @@ describe('Settings inline feedback, memory archive controls, and status retry in
         }),
       }),
     );
-    expect(
-      domEnv.container.querySelector(
-        'section[aria-labelledby="archived-preferences-heading"]',
-      ),
-    ).toBeNull();
 
     // 7. Remount with positive-only active preferences to verify empty polarity filter card + "Show all preferences"
     await unmount(mounted);
@@ -460,10 +618,15 @@ describe('Settings inline feedback, memory archive controls, and status retry in
       domEnv.container.querySelectorAll<HTMLButtonElement>('button'),
     ).find((btn) => btn.textContent?.trim() === 'Show all preferences');
     expect(showAllBtn).toBeDefined();
+    showAllBtn!.focus();
+    expect(domEnv.document.activeElement).toBe(showAllBtn);
     showAllBtn!.click();
     flushSync();
     await tick();
     expect(domEnv.container.textContent).toContain('SQLite');
+    expect(domEnv.document.activeElement).toBe(
+      domEnv.container.querySelector('#polarity-filter-all'),
+    );
   });
 
   it('triggers POST /api/feeds/jev-retry from #retry-failed-jev-jobs and refreshes status data on /settings/status', async () => {
@@ -528,5 +691,82 @@ describe('Settings inline feedback, memory archive controls, and status retry in
     expect(domEnv.container.textContent).toContain(
       'Queued 2 ranking jobs for retry.',
     );
+  });
+
+  it('keeps Import URL button focusable with aria-disabled and aria-busy on /settings', async () => {
+    let finishImport!: () => void;
+    feedsMocks.importOpmlUrlWithToasts.mockImplementationOnce(
+      async (_url, opts) => {
+        opts?.setBusy?.(true);
+        await new Promise<void>((resolve) => {
+          finishImport = resolve;
+        });
+        opts?.setBusy?.(false);
+      },
+    );
+
+    mounted = mount(SettingsGeneralPage, {
+      target: domEnv.container,
+      props: {
+        data: {
+          userId: 'admin',
+          pollInterval: 30,
+          articleOpenMode: 'inline',
+          hideOnOpen: false,
+          rankingProvider: 'jev',
+          rankingProviderConfigured: { jev: true, subq: false },
+        } as never,
+        form: null,
+      },
+    });
+    flushSync();
+    await tick();
+
+    const urlInput = domEnv.container.querySelector<HTMLInputElement>(
+      '#settings-remote-opml-url',
+    );
+    expect(urlInput).not.toBeNull();
+    const importUrlBtn = Array.from(
+      domEnv.container.querySelectorAll('button'),
+    ).find((btn) => btn.textContent?.trim() === 'Import URL');
+    expect(importUrlBtn).toBeDefined();
+
+    // Empty URL: aria-disabled="true", no native disabled, remains focusable
+    expect(importUrlBtn!.hasAttribute('disabled')).toBe(false);
+    expect(importUrlBtn!.getAttribute('aria-disabled')).toBe('true');
+    importUrlBtn!.focus();
+    expect(document.activeElement).toBe(importUrlBtn);
+
+    // Clicking while empty is guarded and does not submit
+    importUrlBtn!.click();
+    flushSync();
+    await tick();
+    expect(feedsMocks.importOpmlUrlWithToasts).not.toHaveBeenCalled();
+
+    // Entering a URL clears aria-disabled
+    setInputValue(urlInput!, 'https://remote.example/focus-check.opml');
+    flushSync();
+    await tick();
+    expect(importUrlBtn!.getAttribute('aria-disabled')).toBe('false');
+
+    // Submitting keeps focus on Import URL with aria-disabled="true" and aria-busy="true"
+    importUrlBtn!.focus();
+    urlInput!
+      .closest('form')!
+      .dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    flushSync();
+    await tick();
+
+    expect(feedsMocks.importOpmlUrlWithToasts).toHaveBeenCalledTimes(1);
+    expect(importUrlBtn!.hasAttribute('disabled')).toBe(false);
+    expect(importUrlBtn!.getAttribute('aria-disabled')).toBe('true');
+    expect(importUrlBtn!.getAttribute('aria-busy')).toBe('true');
+    expect(document.activeElement).toBe(importUrlBtn);
+
+    finishImport();
+    flushSync();
+    await tick();
+    expect(importUrlBtn!.getAttribute('aria-disabled')).toBe('false');
+    expect(importUrlBtn!.getAttribute('aria-busy')).toBe('false');
   });
 });

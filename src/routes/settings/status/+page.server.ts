@@ -1,5 +1,5 @@
 import type { PageServerLoad } from './$types';
-import { extractRedirectTargetUrlFromError } from '#lib/redirect-banner.ts';
+import { extractPendingRedirectTargetUrl } from '#lib/redirect-banner.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import { redactSecrets } from '#lib/server/ai/redact.ts';
 import { inspectStoredFeedSecrets } from '#lib/server/feed-auth.ts';
@@ -434,7 +434,7 @@ export const load: PageServerLoad = async ({ locals }) => {
   }));
   const rawSuspendedFeeds = db
     .prepare(
-      `SELECT id, title, url, last_error, error_count, poll_suspended_reason, last_http_status, redirected_from_url
+      `SELECT id, title, url, last_error, error_count, poll_suspended_reason, last_http_status, redirected_from_url, source_metadata
      FROM feeds
      WHERE enabled = 1
        AND COALESCE(poll_suspended_reason, '') != ''
@@ -449,11 +449,14 @@ export const load: PageServerLoad = async ({ locals }) => {
     poll_suspended_reason: string;
     last_http_status: number | null;
     redirected_from_url: string | null;
+    source_metadata?: string | null;
   }>;
   const suspendedTargetUrls = Array.from(
     new Set(
       rawSuspendedFeeds
-        .map((row) => extractRedirectTargetUrlFromError(row.last_error))
+        .map((row) =>
+          extractPendingRedirectTargetUrl(row.source_metadata, row.last_error),
+        )
         .filter((value): value is string => Boolean(value)),
     ),
   );
@@ -499,14 +502,18 @@ export const load: PageServerLoad = async ({ locals }) => {
     }
   }
   const suspendedFeeds = rawSuspendedFeeds.map((row) => {
-    const redirectTargetUrl = extractRedirectTargetUrlFromError(row.last_error);
+    const redirectTargetUrl = extractPendingRedirectTargetUrl(
+      row.source_metadata,
+      row.last_error,
+    );
     const collidingFeed = redirectTargetUrl
       ? ((collidingFeedsByUrl.get(redirectTargetUrl) ?? []).find(
           (candidate) => candidate.id !== row.id,
         ) ?? null)
       : null;
     return {
-      ...row,
+      id: row.id,
+      title: row.title,
       url:
         typeof row.url === 'string' && row.url
           ? redactUrlCredentials(row.url)
@@ -515,6 +522,9 @@ export const load: PageServerLoad = async ({ locals }) => {
         typeof row.last_error === 'string' && row.last_error
           ? redactSecrets(row.last_error)
           : row.last_error,
+      error_count: row.error_count,
+      poll_suspended_reason: row.poll_suspended_reason,
+      last_http_status: row.last_http_status,
       redirected_from_url:
         typeof row.redirected_from_url === 'string' && row.redirected_from_url
           ? redactUrlCredentials(row.redirected_from_url)
