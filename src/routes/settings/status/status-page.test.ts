@@ -893,6 +893,9 @@ describe('settings status page load', () => {
     const { render } = await import('svelte/server');
     const { default: StatusPage } = await import('./+page.svelte');
     const memDb = new Database(':memory:');
+    memDb.function('strip_html', (value: unknown) =>
+      String(value ?? '').replace(/<[^>]*>/g, ''),
+    );
 
     try {
       memDb.exec(`
@@ -919,6 +922,8 @@ describe('settings status page load', () => {
           id TEXT PRIMARY KEY,
           feed_id TEXT NOT NULL,
           title TEXT NOT NULL,
+          summary TEXT DEFAULT '',
+          content TEXT DEFAULT '',
           body_origin TEXT DEFAULT 'empty',
           read INTEGER DEFAULT 0,
           saved INTEGER DEFAULT 0,
@@ -939,9 +944,16 @@ describe('settings status page load', () => {
           attempts INTEGER DEFAULT 0,
           max_attempts INTEGER DEFAULT 3,
           scheduled_at INTEGER,
+          started_at INTEGER,
           completed_at INTEGER,
           created_at INTEGER NOT NULL,
           error_message TEXT
+        );
+        CREATE TABLE user_interactions (
+          article_id TEXT,
+          interaction_type TEXT,
+          metadata TEXT,
+          timestamp INTEGER
         );
         CREATE TABLE feed_fetch_logs (
           id TEXT PRIMARY KEY,
@@ -1004,11 +1016,11 @@ describe('settings status page load', () => {
         .run(now, now);
       memDb
         .prepare(
-          `INSERT INTO articles (id, feed_id, title, body_origin, read, saved, hidden, rejected, thumbs_down)
+          `INSERT INTO articles (id, feed_id, title, content, body_origin, read, saved, hidden, rejected, thumbs_down)
            VALUES
-             ('art-rm-full', 'feed-rm-status', 'Uncleaned Full Story', 'full', 0, 0, 0, 0, 0),
-             ('art-rm-saved', 'feed-rm-status', 'Saved Full Snapshot', 'full', 0, 1, 0, 0, 0),
-             ('art-plain-full', 'feed-plain-status', 'Already Full Without Selector', 'full', 0, 0, 0, 0, 0)`,
+             ('art-rm-full', 'feed-rm-status', 'Uncleaned Full Story', '<p>Full body</p>', 'full', 0, 0, 0, 0, 0),
+             ('art-rm-saved', 'feed-rm-status', 'Saved Full Snapshot', '<p>Saved snapshot body</p>', 'full', 0, 1, 0, 0, 0),
+             ('art-plain-full', 'feed-plain-status', 'Already Full Without Selector', '<p>Full body</p>', 'full', 0, 0, 0, 0, 0)`,
         )
         .run();
       memDb

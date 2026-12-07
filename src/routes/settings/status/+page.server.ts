@@ -17,6 +17,10 @@ import {
   JEV_PROCESS_JOB_TYPE,
   WEBHOOK_DELIVER_JOB_TYPE,
 } from '#lib/server/feed/job-queue.ts';
+import {
+  sqlCrawlJobArticleIdExpr,
+  sqlRetryableFailedCrawlWhereClause,
+} from '#lib/server/feed/crawl-eligibility.ts';
 import { sanitizeErrorDetails } from '#lib/server/logging.ts';
 import { getWebhooks } from '#lib/server/webhooks.ts';
 
@@ -98,6 +102,38 @@ export const load: PageServerLoad = async ({ locals }) => {
   const aiCooldownUntil = aiCooldownRaw > now ? aiCooldownRaw : null;
   const jevCooldownUntil = jevCooldownRaw > now ? jevCooldownRaw : null;
 
+  const credentialFeedRows = db
+    .prepare(
+      `SELECT id, title, enabled, poll_suspended_reason, auth_password, cookie_header
+       FROM feeds
+       WHERE COALESCE(auth_password, '') != '' OR COALESCE(cookie_header, '') != ''
+       ORDER BY updated_at DESC, id`,
+    )
+    .all() as Array<{
+    id: string;
+    title: string | null;
+    enabled: number;
+    poll_suspended_reason: string | null;
+    auth_password: string | null;
+    cookie_header: string | null;
+  }>;
+  const unreadableCredentialFeeds = credentialFeedRows.flatMap((row) => {
+    const inspected = inspectStoredFeedSecrets(row);
+    if (!inspected.hasUnreadableSecret) return [];
+    return [
+      {
+        id: row.id,
+        title: row.title || '',
+        enabled: Boolean(row.enabled),
+        poll_suspended_reason: row.poll_suspended_reason || null,
+        auth_password_unreadable: inspected.authPasswordUnreadable,
+        cookie_header_unreadable: inspected.cookieHeaderUnreadable,
+        error: inspected.unreadableError || '',
+      },
+    ];
+  });
+  const unreadableFeedIds = unreadableCredentialFeeds.map((row) => row.id);
+
   const crawlCountsRow = db
     .prepare(
       `SELECT
@@ -121,37 +157,17 @@ export const load: PageServerLoad = async ({ locals }) => {
       `SELECT COUNT(DISTINCT a.id) AS count
        FROM jobs j
        JOIN articles a
-         ON a.id = CASE WHEN json_valid(j.payload) = 1 THEN json_extract(j.payload, '$.articleId') END
+         ON a.id = ${sqlCrawlJobArticleIdExpr('j')}
        JOIN feeds f ON f.id = a.feed_id
-       WHERE j.type = ?
-         AND j.status = 'failed'
-         AND f.enabled = 1
-         AND (
-           COALESCE(f.fetch_full_text, 0) = 1
-           OR COALESCE(TRIM(f.css_selector), '') != ''
-           OR COALESCE(TRIM(f.remove_selector), '') != ''
-         )
-         AND COALESCE(a.read, 0) = 0
-         AND COALESCE(a.hidden, 0) = 0
-         AND COALESCE(a.rejected, 0) = 0
-         AND COALESCE(a.thumbs_down, 0) = 0
-         AND a.cleared_at IS NULL
-         AND (COALESCE(a.saved, 0) = 0 OR COALESCE(a.body_origin, 'empty') IN ('empty', 'summary'))
-         AND COALESCE(a.body_origin, 'empty') != 'crawled'
-         AND (
-           COALESCE(a.body_origin, 'empty') IN ('empty', 'summary')
-           OR COALESCE(TRIM(f.css_selector), '') != ''
-           OR COALESCE(TRIM(f.remove_selector), '') != ''
-         )
-         AND NOT EXISTS (
-           SELECT 1 FROM jobs active
-           WHERE active.type = ?
-             AND active.status IN ('queued', 'processing')
-             AND CASE WHEN json_valid(active.payload) = 1
-                      THEN json_extract(active.payload, '$.articleId') END = a.id
-         )`,
+       WHERE ${sqlRetryableFailedCrawlWhereClause({
+         jobAlias: 'j',
+         articleAlias: 'a',
+         feedAlias: 'f',
+         includePermanent: true,
+         excludeFeedCount: unreadableFeedIds.length,
+       })}`,
     )
-    .get(ARTICLE_CRAWL_JOB_TYPE, ARTICLE_CRAWL_JOB_TYPE) as
+    .get(ARTICLE_CRAWL_JOB_TYPE, ...unreadableFeedIds) as
     { count?: number | null } | undefined;
   const recentCrawlFailureRows = db
     .prepare(
@@ -475,36 +491,6 @@ export const load: PageServerLoad = async ({ locals }) => {
       redirect_target_url: redirectTargetUrl,
       colliding_feed: collidingFeed,
     };
-  });
-  const credentialFeedRows = db
-    .prepare(
-      `SELECT id, title, enabled, poll_suspended_reason, auth_password, cookie_header
-       FROM feeds
-       WHERE COALESCE(auth_password, '') != '' OR COALESCE(cookie_header, '') != ''
-       ORDER BY updated_at DESC, id`,
-    )
-    .all() as Array<{
-    id: string;
-    title: string | null;
-    enabled: number;
-    poll_suspended_reason: string | null;
-    auth_password: string | null;
-    cookie_header: string | null;
-  }>;
-  const unreadableCredentialFeeds = credentialFeedRows.flatMap((row) => {
-    const inspected = inspectStoredFeedSecrets(row);
-    if (!inspected.hasUnreadableSecret) return [];
-    return [
-      {
-        id: row.id,
-        title: row.title || '',
-        enabled: Boolean(row.enabled),
-        poll_suspended_reason: row.poll_suspended_reason || null,
-        auth_password_unreadable: inspected.authPasswordUnreadable,
-        cookie_header_unreadable: inspected.cookieHeaderUnreadable,
-        error: inspected.unreadableError || '',
-      },
-    ];
   });
   const recentJobs = (
     db

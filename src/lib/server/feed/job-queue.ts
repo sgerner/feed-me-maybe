@@ -45,6 +45,16 @@ import {
   resolveArticleBodyOrigin,
   shouldCrawlArticleBody,
 } from '#lib/server/feed/body-origin.ts';
+import {
+  buildRetryArticleCrawlPayload,
+  extractCrawlPayloadFlags,
+  isCrawlResultBlockedFromRetry,
+  isSavedArticleBlockedFromCrawlRetry,
+  sqlCrawlJobArticleIdExpr,
+  sqlEligibleCrawlJobPredicate,
+  sqlFailedCrawlNeedsRetryBody,
+  sqlIsLatestArticleCrawlJob,
+} from '#lib/server/feed/crawl-eligibility.ts';
 import { stripHtml } from '#lib/server/normalization.ts';
 import * as preferencesMod from '#lib/server/preferences.ts';
 import { hasExplicitHide } from '#lib/server/preferences.ts';
@@ -5214,6 +5224,69 @@ export function enqueueUnreadStubCrawlsForFeeds(
   return txResult.totalQueuedOrUpdated;
 }
 
+type CrawlBackfillCandidateRow = {
+  id: string;
+  feed_id: string;
+  summary: string | null;
+  content: string | null;
+  body_origin: string | null;
+  saved: number | null;
+  css_selector: string | null;
+  remove_selector: string | null;
+  use_proxy: number | null;
+  auth_username: string | null;
+  auth_password: string | null;
+  cookie_header: string | null;
+  poll_suspended_reason: string | null;
+};
+
+function evaluateCrawlBackfillCandidate(
+  candidate: CrawlBackfillCandidateRow,
+  db: DbConnection,
+  now: number,
+): {
+  settings: CrawlExtractionSettings;
+  origin: ReturnType<typeof resolveArticleBodyOrigin>;
+} | null {
+  if (candidate.saved && stripHtml(candidate.content || '').length > 0) {
+    return null;
+  }
+  if (inspectStoredFeedSecrets(candidate).hasUnreadableSecret) {
+    return null;
+  }
+  const settings = normalizeCrawlSettings({
+    cssSelector: candidate.css_selector,
+    removeSelector: candidate.remove_selector,
+    useProxy: candidate.use_proxy,
+    authUsername: candidate.auth_username,
+    authPassword: candidate.auth_password,
+    cookieHeader: candidate.cookie_header,
+    pollSuspendedReason: candidate.poll_suspended_reason,
+  });
+  if (hasBlockingArticleCrawlJob(candidate.id, settings, db, now)) {
+    return null;
+  }
+  const origin = resolveArticleBodyOrigin({
+    bodyOrigin: candidate.body_origin,
+    summary: candidate.summary,
+    content: candidate.content,
+  });
+  // Loose check: whether a crawled body may need selector re-extraction is
+  // confirmed against settled jobs inside the write transaction.
+  const mayReextractSelector = origin === 'crawled';
+  if (
+    !mayReextractSelector &&
+    !shouldCrawlArticleBody(
+      origin,
+      settings.cssSelector,
+      settings.removeSelector,
+    )
+  ) {
+    return null;
+  }
+  return { settings, origin };
+}
+
 /**
  * Queue a bounded batch of visible unread articles in enabled full-text feeds
  * that still need publisher extraction, interleaved across feeds while stamping
@@ -5238,18 +5311,99 @@ export function enqueueArticleCrawlBackfill(
     .get();
   if (!hasFullTextFeed) return 0;
 
-  if (
-    getRemainingQueueCapacity(
-      db,
-      ARTICLE_CRAWL_JOB_TYPE,
-      DEFAULT_ARTICLE_CRAWL_QUEUE_CAPACITY,
-      limit,
-    ) === 0
-  ) {
+  const prelockBatchSize = getRemainingQueueCapacity(
+    db,
+    ARTICLE_CRAWL_JOB_TYPE,
+    DEFAULT_ARTICLE_CRAWL_QUEUE_CAPACITY,
+    limit,
+  );
+  if (prelockBatchSize === 0) {
     return 0;
   }
 
   const now = options.now ?? Date.now();
+  const preCandidates = db
+    .prepare(
+      `SELECT id, feed_id, summary, content, body_origin, saved,
+              css_selector, remove_selector, use_proxy, auth_username, auth_password,
+              cookie_header, poll_suspended_reason
+       FROM (
+         SELECT u.id, u.feed_id, u.fetched_at, u.summary, u.content,
+                u.body_origin, u.saved, u.css_selector, u.remove_selector, u.use_proxy,
+                u.auth_username, u.auth_password, u.cookie_header,
+                u.poll_suspended_reason,
+                ROW_NUMBER() OVER (
+                  PARTITION BY u.feed_id
+                  ORDER BY u.fetched_at DESC, u.id DESC
+                ) AS feed_rank
+         FROM (
+           SELECT a.id, a.feed_id, a.fetched_at, a.summary, a.content,
+                  a.body_origin, a.saved, f.css_selector, f.remove_selector, f.use_proxy,
+                  f.auth_username, f.auth_password, f.cookie_header,
+                  f.poll_suspended_reason
+           FROM feeds f
+           CROSS JOIN articles a ON a.feed_id = f.id
+           WHERE f.enabled = 1
+             AND f.fetch_full_text = 1
+             AND COALESCE(f.poll_suspended_reason, '') != ?
+             AND a.read = 0
+             AND a.hidden = 0
+             AND a.rejected = 0
+             AND a.thumbs_down = 0
+             AND a.saved = 0
+             AND a.cleared_at IS NULL
+             AND NOT EXISTS (
+               SELECT 1 FROM jobs crawl_active
+               WHERE crawl_active.type = 'article_crawl'
+                 AND crawl_active.status IN ('queued', 'processing')
+                 AND CASE WHEN json_valid(crawl_active.payload) = 1
+                          THEN json_extract(crawl_active.payload, '$.articleId') END = +a.id
+             )
+             AND ${sqlArticleNeedsEligibleCrawl('a', 'f')}
+           UNION ALL
+           SELECT a.id, a.feed_id, a.fetched_at, a.summary, a.content,
+                  a.body_origin, a.saved, f.css_selector, f.remove_selector, f.use_proxy,
+                  f.auth_username, f.auth_password, f.cookie_header,
+                  f.poll_suspended_reason
+           FROM articles a
+           CROSS JOIN feeds f ON f.id = a.feed_id
+           WHERE a.saved = 1
+             AND +a.hidden = 0
+             AND a.rejected = 0
+             AND a.thumbs_down = 0
+             AND a.cleared_at IS NULL
+             AND f.enabled = 1
+             AND f.fetch_full_text = 1
+             AND COALESCE(f.poll_suspended_reason, '') != ?
+             AND NOT EXISTS (
+               SELECT 1 FROM jobs crawl_active
+               WHERE crawl_active.type = 'article_crawl'
+                 AND crawl_active.status IN ('queued', 'processing')
+                 AND CASE WHEN json_valid(crawl_active.payload) = 1
+                          THEN json_extract(crawl_active.payload, '$.articleId') END = +a.id
+             )
+             AND ${sqlArticleNeedsEligibleCrawl('a', 'f')}
+         ) u
+       ) ranked
+       ORDER BY ranked.feed_rank ASC, ranked.fetched_at DESC, ranked.id DESC
+       LIMIT ?`,
+    )
+    .all(
+      CREDENTIALS_UNREADABLE_SUSPENDED_REASON,
+      CREDENTIALS_UNREADABLE_SUSPENDED_REASON,
+      prelockBatchSize * 2,
+    ) as CrawlBackfillCandidateRow[];
+
+  if (preCandidates.length === 0) return 0;
+
+  const matchedIds: string[] = [];
+  for (const candidate of preCandidates) {
+    if (evaluateCrawlBackfillCandidate(candidate, db, now)) {
+      matchedIds.push(candidate.id);
+    }
+  }
+  if (matchedIds.length === 0) return 0;
+
   return db
     .transaction(() => {
       const batchSize = getRemainingQueueCapacity(
@@ -5260,58 +5414,29 @@ export function enqueueArticleCrawlBackfill(
       );
       if (batchSize === 0) return 0;
 
-      const candidates = db
-        .prepare(
-          `SELECT id, feed_id, summary, content, body_origin, saved,
-                  css_selector, remove_selector, use_proxy, auth_username, auth_password,
-                  cookie_header, poll_suspended_reason
-           FROM (
-             SELECT a.id, a.feed_id, a.fetched_at, a.summary, a.content,
-                    a.body_origin, a.saved, f.css_selector, f.remove_selector, f.use_proxy,
-                    f.auth_username, f.auth_password, f.cookie_header,
-                    f.poll_suspended_reason,
-                    ROW_NUMBER() OVER (
-                      PARTITION BY a.feed_id
-                      ORDER BY a.fetched_at DESC, a.id DESC
-                    ) AS feed_rank
-             FROM articles a
-             JOIN feeds f ON f.id = a.feed_id
-             WHERE f.enabled = 1
-               AND COALESCE(f.poll_suspended_reason, '') != ?
-               AND a.cleared_at IS NULL
-               AND COALESCE(a.hidden, 0) = 0
-               AND COALESCE(a.rejected, 0) = 0
-               AND COALESCE(a.thumbs_down, 0) = 0
-               AND NOT EXISTS (
-                 SELECT 1 FROM jobs crawl_active
-                 WHERE crawl_active.type = 'article_crawl'
-                   AND crawl_active.status IN ('queued', 'processing')
-                   AND CASE WHEN json_valid(crawl_active.payload) = 1
-                            THEN json_extract(crawl_active.payload, '$.articleId') END = +a.id
-               )
-               AND ${sqlArticleNeedsEligibleCrawl('a', 'f')}
-           ) ranked
-           ORDER BY ranked.feed_rank ASC, ranked.fetched_at DESC, ranked.id DESC
-           LIMIT ?`,
-        )
-        .all(CREDENTIALS_UNREADABLE_SUSPENDED_REASON, batchSize * 2) as Array<{
-        id: string;
-        feed_id: string;
-        summary: string | null;
-        content: string | null;
-        body_origin: string | null;
-        saved: number | null;
-        css_selector: string | null;
-        remove_selector: string | null;
-        use_proxy: number | null;
-        auth_username: string | null;
-        auth_password: string | null;
-        cookie_header: string | null;
-        poll_suspended_reason: string | null;
-      }>;
-
-      if (candidates.length === 0) return 0;
-
+      const recheckStmt = db.prepare(
+        `SELECT a.id, a.feed_id, a.summary, a.content, a.body_origin, a.saved,
+                f.css_selector, f.remove_selector, f.use_proxy, f.auth_username, f.auth_password,
+                f.cookie_header, f.poll_suspended_reason
+         FROM articles a
+         JOIN feeds f ON f.id = a.feed_id
+         WHERE a.id = ?
+           AND f.enabled = 1
+           AND f.fetch_full_text = 1
+           AND COALESCE(f.poll_suspended_reason, '') != ?
+           AND a.cleared_at IS NULL
+           AND a.hidden = 0
+           AND a.rejected = 0
+           AND a.thumbs_down = 0
+           AND NOT EXISTS (
+             SELECT 1 FROM jobs crawl_active
+             WHERE crawl_active.type = 'article_crawl'
+               AND crawl_active.status IN ('queued', 'processing')
+               AND CASE WHEN json_valid(crawl_active.payload) = 1
+                        THEN json_extract(crawl_active.payload, '$.articleId') END = +a.id
+           )
+           AND ${sqlArticleNeedsEligibleCrawl('a', 'f')}`,
+      );
       const insertStmt = db.prepare(
         `
           INSERT INTO jobs (
@@ -5336,45 +5461,32 @@ export function enqueueArticleCrawlBackfill(
           WHERE id = ? AND status IN ('completed', 'failed')
         `,
       );
+      const settledStmt = db.prepare(
+        `
+          SELECT id, status, payload, result FROM jobs
+          WHERE type = ?
+            AND status IN ('completed', 'failed')
+            AND CASE WHEN json_valid(payload) = 1
+                     THEN json_extract(payload, '$.articleId') END = ?
+          ORDER BY COALESCE(completed_at, created_at) DESC, rowid DESC
+        `,
+      );
 
       let queued = 0;
-      for (const candidate of candidates) {
+      for (const candidateId of matchedIds) {
         if (queued >= batchSize) break;
-        if (candidate.saved && stripHtml(candidate.content || '').length > 0) {
-          continue;
-        }
-        if (inspectStoredFeedSecrets(candidate).hasUnreadableSecret) {
-          continue;
-        }
-        const settings = normalizeCrawlSettings({
-          cssSelector: candidate.css_selector,
-          removeSelector: candidate.remove_selector,
-          useProxy: candidate.use_proxy,
-          authUsername: candidate.auth_username,
-          authPassword: candidate.auth_password,
-          cookieHeader: candidate.cookie_header,
-          pollSuspendedReason: candidate.poll_suspended_reason,
-        });
-        if (hasBlockingArticleCrawlJob(candidate.id, settings, db, now)) {
-          continue;
-        }
-        const origin = resolveArticleBodyOrigin({
-          bodyOrigin: candidate.body_origin,
-          summary: candidate.summary,
-          content: candidate.content,
-        });
-        const settledRows = db
-          .prepare(
-            `
-              SELECT id, status, payload, result FROM jobs
-              WHERE type = ?
-                AND status IN ('completed', 'failed')
-                AND CASE WHEN json_valid(payload) = 1
-                         THEN json_extract(payload, '$.articleId') END = ?
-              ORDER BY COALESCE(completed_at, created_at) DESC, rowid DESC
-            `,
-          )
-          .all(ARTICLE_CRAWL_JOB_TYPE, candidate.id) as Array<{
+        const candidate = recheckStmt.get(
+          candidateId,
+          CREDENTIALS_UNREADABLE_SUSPENDED_REASON,
+        ) as CrawlBackfillCandidateRow | undefined;
+        if (!candidate) continue;
+        const evaluated = evaluateCrawlBackfillCandidate(candidate, db, now);
+        if (!evaluated) continue;
+        const { settings, origin } = evaluated;
+        const settledRows = settledStmt.all(
+          ARTICLE_CRAWL_JOB_TYPE,
+          candidate.id,
+        ) as Array<{
           id: string;
           status: string;
           payload: string | null;
@@ -5522,6 +5634,12 @@ export function retryFailedArticleCrawls(
     feed_poll_suspended_reason: string | null;
   };
 
+  const eligibleRetryWhere = sqlEligibleCrawlJobPredicate({
+    jobAlias: 'j',
+    articleAlias: 'a',
+    feedAlias: 'f',
+    includePermanent: Boolean(options.includePermanent),
+  });
   const runRetry = (): number => {
     const failedRows = (
       targetFeedId !== null
@@ -5540,24 +5658,12 @@ export function retryFailedArticleCrawls(
                 CROSS JOIN articles a ON a.feed_id = f.id
                 CROSS JOIN jobs j
                   ON j.type = ?
-                 AND CASE WHEN json_valid(j.payload) = 1
-                          THEN json_extract(j.payload, '$.articleId') END = +a.id
+                 AND ${sqlCrawlJobArticleIdExpr('j')} = +a.id
                  AND j.status = 'failed'
                 WHERE f.id = ?
-                  AND f.enabled = 1
-                  AND f.fetch_full_text = 1
-                  AND a.cleared_at IS NULL
-                  AND (a.hidden = 0 OR COALESCE(a.saved, 0) = 1)
-                  AND COALESCE(a.rejected, 0) = 0
-                  AND COALESCE(a.thumbs_down, 0) = 0
-                  AND j.rowid = (
-                    SELECT j2.rowid FROM jobs j2
-                    WHERE j2.type = j.type
-                      AND CASE WHEN json_valid(j2.payload) = 1
-                               THEN json_extract(j2.payload, '$.articleId') END = +a.id
-                    ORDER BY COALESCE(j2.completed_at, j2.created_at) DESC, j2.rowid DESC
-                    LIMIT 1
-                  )
+                  AND ${eligibleRetryWhere}
+                  AND ${sqlFailedCrawlNeedsRetryBody('a', 'f')}
+                  AND ${sqlIsLatestArticleCrawlJob('j', 'a')}
                 ORDER BY COALESCE(j.completed_at, j.created_at) DESC, j.rowid DESC
               `,
             )
@@ -5575,25 +5681,13 @@ export function retryFailedArticleCrawls(
                        f.cookie_header AS feed_cookie_header, f.poll_suspended_reason AS feed_poll_suspended_reason
                 FROM jobs j
                 JOIN articles a
-                  ON a.id = CASE WHEN json_valid(j.payload) = 1
-                                 THEN json_extract(j.payload, '$.articleId') END
+                  ON a.id = ${sqlCrawlJobArticleIdExpr('j')}
                 JOIN feeds f ON f.id = a.feed_id
                 WHERE j.type = ?
                   AND j.status = 'failed'
-                  AND f.enabled = 1
-                  AND f.fetch_full_text = 1
-                  AND a.cleared_at IS NULL
-                  AND (COALESCE(a.hidden, 0) = 0 OR COALESCE(a.saved, 0) = 1)
-                  AND COALESCE(a.rejected, 0) = 0
-                  AND COALESCE(a.thumbs_down, 0) = 0
-                  AND j.rowid = (
-                    SELECT j2.rowid FROM jobs j2
-                    WHERE j2.type = j.type
-                      AND CASE WHEN json_valid(j2.payload) = 1
-                               THEN json_extract(j2.payload, '$.articleId') END = +a.id
-                    ORDER BY COALESCE(j2.completed_at, j2.created_at) DESC, j2.rowid DESC
-                    LIMIT 1
-                  )
+                  AND ${eligibleRetryWhere}
+                  AND ${sqlFailedCrawlNeedsRetryBody('a', 'f')}
+                  AND ${sqlIsLatestArticleCrawlJob('j', 'a')}
                 ORDER BY COALESCE(j.completed_at, j.created_at) DESC, j.rowid DESC
               `,
             )
@@ -5608,25 +5702,30 @@ export function retryFailedArticleCrawls(
       if (seenArticleIds.has(row.article_id)) continue;
       seenArticleIds.add(row.article_id);
 
+      const payloadFlags = extractCrawlPayloadFlags(row.payload);
       const origin = resolveArticleBodyOrigin({
         bodyOrigin: row.body_origin,
         summary: row.summary,
         content: row.content,
       });
       if (
-        row.saved &&
-        stripHtml(row.content || '').length > 0 &&
-        (origin === 'full' || origin === 'crawled')
+        isSavedArticleBlockedFromCrawlRetry(
+          {
+            saved: row.saved,
+            bodyOrigin: row.body_origin,
+            summary: row.summary,
+            content: row.content,
+          },
+          payloadFlags,
+        )
       ) {
         continue;
       }
       const parsedResult = parseJsonObject(row.result);
-      if (parsedResult.ssrfBlocked === true) {
-        continue;
-      }
       if (
-        !options.includePermanent &&
-        (parsedResult.permanent === true || parsedResult.retryable === false)
+        isCrawlResultBlockedFromRetry(parsedResult, {
+          includePermanent: options.includePermanent,
+        })
       ) {
         continue;
       }
@@ -5655,28 +5754,14 @@ export function retryFailedArticleCrawls(
         cookieHeader: row.feed_cookie_header,
         pollSuspendedReason: row.feed_poll_suspended_reason,
       });
-      const existingPayload = parseJsonObject(row.payload);
-      const nextPayload: ArticleCrawlJobPayload = {
+      const nextPayload = buildRetryArticleCrawlPayload({
         articleId: row.article_id,
         feedId: row.feed_id,
-        cssSelector: settings.cssSelector,
-        removeSelector: settings.removeSelector,
-        useProxy: settings.useProxy,
-        ...(existingPayload.forceOverwrite === true && !row.saved
-          ? { forceOverwrite: true }
-          : {}),
-        ...(settings.authFingerprint
-          ? { authFingerprint: settings.authFingerprint }
-          : {}),
-        ...(existingPayload.force === true ||
-        Boolean(
-          (settings.cssSelector || settings.removeSelector) &&
-          origin === 'full',
-        )
-          ? { force: true }
-          : {}),
-        ...(row.saved ? { interactive: true } : {}),
-      };
+        settings,
+        existingPayload: row.payload,
+        saved: Boolean(row.saved),
+        origin,
+      });
       const retryFloor = parseRetryAt(parsedResult.retryAt) ?? 0;
       const scheduledAt = Math.max(
         now + getArticleCrawlBatchDelayMs(retried),
@@ -10929,19 +11014,20 @@ async function runDueJobsInternal(
   const recovered = recoverAbandonedJobs(initialNow);
   const { flushRankingRefreshQueue } =
     await import('#lib/server/ranking-freshness.ts');
+  control.dirtyBackfill = false;
+  const startupNow = getNow();
   if (isTypeAllowed(ARTICLE_CRAWL_JOB_TYPE)) {
-    enqueueArticleCrawlBackfill({ now: initialNow });
+    enqueueArticleCrawlBackfill({ now: startupNow });
   }
   if (isTypeAllowed(AI_PROCESS_JOB_TYPE)) {
-    refillAiBackfillWave({ now: initialNow });
+    refillAiBackfillWave({ now: startupNow });
   }
   if (isTypeAllowed(JEV_PROCESS_JOB_TYPE)) {
     // Preference refreshes use their own durable lane and claim Jev capacity
     // before ordinary unscored-article backfill.
-    await flushRankingRefreshQueue(initialNow, DEFAULT_JEV_QUEUE_CAPACITY);
-    enqueueJevBackfill({ now: initialNow });
+    await flushRankingRefreshQueue(startupNow, DEFAULT_JEV_QUEUE_CAPACITY);
+    enqueueJevBackfill({ now: getNow() });
   }
-  control.dirtyBackfill = false;
   const result: RunJobsResult = {
     processed: 0,
     completed: 0,
@@ -11105,6 +11191,7 @@ async function runDueJobsInternal(
           result.recovered.jobsFailed += midRecovered.jobsFailed;
           result.recovered.fetchLogsRecovered +=
             midRecovered.fetchLogsRecovered;
+          crawlBackfillDirty = true;
           const db = getDb();
           for (const task of activeTasks.values()) {
             if (!task.released && !isActiveJobAttempt(task.job, db)) {
@@ -11300,6 +11387,13 @@ async function runDueJobsInternal(
     await Promise.allSettled(pending);
   }
   if (workerFailure) throw workerFailure.error;
+
+  if (control.dirtyBackfill) {
+    control.dirtyBackfill = false;
+    crawlBackfillDirty ||= isTypeAllowed(ARTICLE_CRAWL_JOB_TYPE);
+    aiBackfillDirty ||= isTypeAllowed(AI_PROCESS_JOB_TYPE);
+    jevBackfillDirty ||= isTypeAllowed(JEV_PROCESS_JOB_TYPE);
+  }
 
   const needExitCrawlBackfill =
     isTypeAllowed(ARTICLE_CRAWL_JOB_TYPE) &&

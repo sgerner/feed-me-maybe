@@ -22,6 +22,7 @@ import {
   toAsciiLowerCase,
 } from '#lib/utils/format.ts';
 import * as fetcherModule from './feed/fetcher';
+import { isSameHttpOrigin } from '#lib/server/feed-auth.ts';
 import {
   BROWSER_USER_AGENT,
   MAX_HTML_RESPONSE_BYTES,
@@ -81,28 +82,7 @@ type OutboundHeaderOptions = {
   cookie?: string;
 };
 
-function getHttpOrigin(value: string | null | undefined): string | null {
-  if (!value) return null;
-  try {
-    const parsed = new URL(value.trim());
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      return null;
-    }
-    return parsed.origin;
-  } catch {
-    return null;
-  }
-}
-
-export function isSamePublisherOrigin(
-  candidateUrl: string | null | undefined,
-  referenceUrl: string | null | undefined,
-): boolean {
-  const candidateOrigin = getHttpOrigin(candidateUrl);
-  const referenceOrigin = getHttpOrigin(referenceUrl);
-  if (!candidateOrigin || !referenceOrigin) return false;
-  return candidateOrigin === referenceOrigin;
-}
+export { isSameHttpOrigin as isSamePublisherOrigin };
 
 function resolvePublisherRequestAuth(
   targetUrl: string,
@@ -119,7 +99,7 @@ function resolvePublisherRequestAuth(
     };
   }
   const allowCredentials =
-    !options.feedOrigin || isSamePublisherOrigin(targetUrl, options.feedOrigin);
+    !options.feedOrigin || isSameHttpOrigin(targetUrl, options.feedOrigin);
   const authorization = allowCredentials
     ? options.authorization?.trim() || undefined
     : undefined;

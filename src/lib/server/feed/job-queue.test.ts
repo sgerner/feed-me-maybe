@@ -8349,6 +8349,715 @@ describe('feed job queue', () => {
     });
   });
 
+  it('uses partial indexes in enqueueArticleCrawlBackfill EXPLAIN QUERY PLAN, takes zero IMMEDIATE locks on empty backfills, gates worker backfill on dirty state, and preserves crawl retry scheduling', async () => {
+    const archiveMod = await import('#lib/server/archive.ts');
+    const { pollFeeds } = await import('#lib/server/poller.ts');
+    const {
+      AI_PROCESS_LEASE_MS,
+      ARTICLE_CRAWL_LEASE_MS,
+      enqueueAiProcess,
+      enqueueArticleCrawlBackfill,
+      enqueueJevProcess,
+      getJob,
+      runDueJobs,
+      wakeActiveWorker,
+    } = await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = 500_000_000;
+
+    // Seed 6 feeds (2 full-text enabled, 4 non-full-text enabled) and 240 articles
+    // so both unanalyzed and ANALYZE'd SQLite planners have realistic table/index cardinalities.
+    const insertFeed = db.prepare(
+      `INSERT INTO feeds (
+         id, url, title, enabled, fetch_full_text, css_selector,
+         poll_interval_mins, last_fetch_at, created_at, updated_at
+       ) VALUES (?, ?, ?, 1, ?, ?, 60, ?, ?, ?)`,
+    );
+    const insertArticle = db.prepare(
+      `INSERT INTO articles (
+         id, feed_id, url, title, summary, content, body_origin,
+         read, saved, hidden, rejected, thumbs_down, jev_score,
+         published_at, fetched_at, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0.5, ?, ?, ?, ?)`,
+    );
+    const insertSettledMeta = db.prepare(
+      `INSERT INTO article_ai_metadata (id, article_id, analysis_status, summary, processed_at, created_at)
+       VALUES (?, ?, 'ready', 'Settled summary', ?, ?)`,
+    );
+
+    const longBody = `<p>${'Complete extracted article paragraph text. '.repeat(20)}</p>`;
+    db.transaction(() => {
+      for (let f = 0; f < 6; f += 1) {
+        const isFullText = f < 2 ? 1 : 0;
+        const selector = f === 1 ? '.entry-content' : '';
+        insertFeed.run(
+          `ft-plan-feed-${f}`,
+          `https://plan-${f}.example/rss`,
+          `Plan Feed ${f}`,
+          isFullText,
+          selector,
+          now,
+          now,
+          now,
+        );
+        for (let i = 0; i < 40; i += 1) {
+          const artId = `ft-plan-art-${f}-${i}`;
+          const ts = now - (f * 100 + i) * 1_000;
+          // In full-text feeds, mark historical items read (unsaved) or saved with full content;
+          // in non-full-text feeds, keep many unread stubs to ensure unread partial index filters by feed_id.
+          const isRead = isFullText ? 1 : i < 20 ? 0 : 1;
+          const isSaved = isFullText && i === 0 ? 1 : 0;
+          const body = isSaved ? longBody : '<p>Short stub</p>';
+          const origin = isSaved ? 'crawled' : 'summary';
+          insertArticle.run(
+            artId,
+            `ft-plan-feed-${f}`,
+            `https://plan-${f}.example/items/${i}`,
+            `Item ${f}-${i}`,
+            'Short stub',
+            body,
+            origin,
+            isRead,
+            isSaved,
+            0,
+            ts,
+            ts,
+            now,
+            now,
+          );
+          insertSettledMeta.run(`meta-${artId}`, artId, now, now);
+        }
+      }
+    })();
+
+    const assertNoFullArticlesScan = (details: string[]) => {
+      expect(
+        details.some((detail) => detail.includes('idx_articles_search_counts')),
+      ).toBe(true);
+      expect(
+        details.some((detail) =>
+          detail.includes('idx_articles_saved_published'),
+        ),
+      ).toBe(true);
+      for (const detail of details) {
+        expect(detail).not.toMatch(/^SCAN a$/);
+        expect(detail).not.toContain('idx_articles_feed_id');
+        expect(detail).not.toContain('idx_articles_visible_order');
+        expect(detail).not.toContain('idx_articles_feed_visible_order');
+        expect(detail).not.toContain('idx_articles_visible_rank');
+        expect(detail).not.toContain('idx_articles_feed_visible_rank');
+      }
+    };
+
+    const origPrepare = db.prepare.bind(db);
+    const origTransaction = db.transaction.bind(db);
+    let immediateLocks = 0;
+    let backfillImmediateLocks = 0;
+    let candidateQueries = 0;
+    const candidatePlans: string[][] = [];
+    const recheckPlans: string[][] = [];
+    let beforeImmediateHook: (() => void) | null = null;
+
+    const txSpy = vi.spyOn(db, 'transaction').mockImplementation(((
+      fn: (...args: unknown[]) => unknown,
+    ) => {
+      const wrapped = origTransaction(fn);
+      const isBackfillTx = fn
+        .toString()
+        .includes('evaluateCrawlBackfillCandidate');
+      const wrapper = ((...args: unknown[]) =>
+        wrapped(...args)) as typeof wrapped;
+      wrapper.deferred = ((...args: unknown[]) =>
+        wrapped.deferred(...args)) as typeof wrapped.deferred;
+      wrapper.immediate = ((...args: unknown[]) => {
+        if (beforeImmediateHook) {
+          const hook = beforeImmediateHook;
+          beforeImmediateHook = null;
+          hook();
+        }
+        immediateLocks += 1;
+        if (isBackfillTx) {
+          backfillImmediateLocks += 1;
+        }
+        return wrapped.immediate(...args);
+      }) as typeof wrapped.immediate;
+      wrapper.exclusive = ((...args: unknown[]) =>
+        wrapped.exclusive(...args)) as typeof wrapped.exclusive;
+      return wrapper;
+    }) as typeof db.transaction);
+
+    const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation(((
+      sql: string,
+    ) => {
+      const trimmed = sql.trim();
+      const stmt = origPrepare(sql);
+      if (
+        !trimmed.startsWith('EXPLAIN') &&
+        trimmed.includes('PARTITION BY u.feed_id') &&
+        trimmed.includes('UNION ALL')
+      ) {
+        const eqpStmt = origPrepare(`EXPLAIN QUERY PLAN ${sql}`);
+        return new Proxy(stmt, {
+          get(target, prop, receiver) {
+            const val = Reflect.get(target, prop, receiver);
+            if (prop === 'all') {
+              return (...args: unknown[]) => {
+                candidateQueries += 1;
+                const details = (
+                  eqpStmt.all(...args) as Array<{ detail: string }>
+                ).map((entry) => entry.detail);
+                candidatePlans.push(details);
+                return (val as (...a: unknown[]) => unknown).apply(
+                  target,
+                  args,
+                );
+              };
+            }
+            return typeof val === 'function' ? val.bind(target) : val;
+          },
+        });
+      }
+      if (
+        !trimmed.startsWith('EXPLAIN') &&
+        trimmed.includes('WHERE a.id = ?') &&
+        trimmed.includes('AND f.fetch_full_text = 1')
+      ) {
+        const eqpStmt = origPrepare(`EXPLAIN QUERY PLAN ${sql}`);
+        return new Proxy(stmt, {
+          get(target, prop, receiver) {
+            const val = Reflect.get(target, prop, receiver);
+            if (prop === 'get') {
+              return (...args: unknown[]) => {
+                const details = (
+                  eqpStmt.all(...args) as Array<{ detail: string }>
+                ).map((entry) => entry.detail);
+                recheckPlans.push(details);
+                return (val as (...a: unknown[]) => unknown).apply(
+                  target,
+                  args,
+                );
+              };
+            }
+            return typeof val === 'function' ? val.bind(target) : val;
+          },
+        });
+      }
+      return stmt;
+    }) as typeof db.prepare);
+
+    const crawlSpy = vi.spyOn(archiveMod, 'fetchPublisherArticle');
+
+    try {
+      // 1. Empty backfill before and after ANALYZE uses partial indexes and takes ZERO IMMEDIATE locks.
+      immediateLocks = 0;
+      candidateQueries = 0;
+      candidatePlans.length = 0;
+      expect(enqueueArticleCrawlBackfill({ now })).toBe(0);
+      expect(immediateLocks).toBe(0);
+      expect(candidateQueries).toBe(1);
+      assertNoFullArticlesScan(candidatePlans[0]);
+
+      db.exec('ANALYZE');
+      immediateLocks = 0;
+      candidateQueries = 0;
+      candidatePlans.length = 0;
+      expect(enqueueArticleCrawlBackfill({ now })).toBe(0);
+      expect(immediateLocks).toBe(0);
+      expect(candidateQueries).toBe(1);
+      assertNoFullArticlesScan(candidatePlans[0]);
+
+      // Background poll cycle with no due feeds checks crawl backfill only once at worker startup
+      // and takes zero crawl-backfill IMMEDIATE locks.
+      await pollFeeds(now + 500);
+      candidateQueries = 0;
+      backfillImmediateLocks = 0;
+      const idlePoll = await pollFeeds(now + 1_000);
+      expect(idlePoll.due).toBe(0);
+      expect(candidateQueries).toBe(1);
+      expect(backfillImmediateLocks).toBe(0);
+
+      // Untyped worker run executing multiple AI jobs while activeCrawls === 0 does NOT re-run
+      // enqueueArticleCrawlBackfill on loop passes or at exit when crawl backfill is clean.
+      insertArticle.run(
+        'ai-only-1',
+        'ft-plan-feed-2',
+        'https://plan-2.example/ai-1',
+        'AI Only 1',
+        'Stub 1',
+        longBody,
+        'full',
+        0,
+        0,
+        0,
+        now,
+        now,
+        now,
+        now,
+      );
+      insertArticle.run(
+        'ai-only-2',
+        'ft-plan-feed-2',
+        'https://plan-2.example/ai-2',
+        'AI Only 2',
+        'Stub 2',
+        longBody,
+        'full',
+        0,
+        0,
+        0,
+        now - 500,
+        now - 500,
+        now,
+        now,
+      );
+      enqueueAiProcess('ai-only-1', { feedId: 'ft-plan-feed-2', now });
+      enqueueAiProcess('ai-only-2', { feedId: 'ft-plan-feed-2', now });
+      aiMocks.processArticle.mockImplementation(async (...args: unknown[]) => {
+        const articleId = String(args[0] ?? '');
+        origPrepare(
+          `INSERT INTO article_ai_metadata (id, article_id, analysis_status, summary, processed_at, created_at)
+           VALUES (?, ?, 'ready', 'Processed', ?, ?)
+           ON CONFLICT(article_id) DO UPDATE SET analysis_status = 'ready', processed_at = excluded.processed_at`,
+        ).run(`meta-${articleId}`, articleId, now + 2_000, now + 2_000);
+      });
+
+      candidateQueries = 0;
+      backfillImmediateLocks = 0;
+      await runDueJobs({ now: now + 2_000, maxJobs: 4 });
+      expect(candidateQueries).toBe(1);
+      expect(backfillImmediateLocks).toBe(0);
+
+      // 2. Concurrent hide/read race before IMMEDIATE lock is skipped by primary-key recheck,
+      // while eligible unread and saved empty-body stubs still queue interleaved across feeds.
+      insertArticle.run(
+        'race-hidden-0',
+        'ft-plan-feed-0',
+        'https://plan-0.example/race-hidden',
+        'Race Hidden',
+        'Stub',
+        '<p>Stub</p>',
+        'summary',
+        0,
+        0,
+        0,
+        now + 5_000,
+        now + 5_000,
+        now,
+        now,
+      );
+      insertArticle.run(
+        'race-read-1',
+        'ft-plan-feed-1',
+        'https://plan-1.example/race-read',
+        'Race Read',
+        'Stub',
+        '<p>Stub</p>',
+        'summary',
+        0,
+        0,
+        0,
+        now + 4_900,
+        now + 4_900,
+        now,
+        now,
+      );
+      insertArticle.run(
+        'keep-unread-0',
+        'ft-plan-feed-0',
+        'https://plan-0.example/keep-unread',
+        'Keep Unread 0',
+        'Stub',
+        '<p>Stub</p>',
+        'summary',
+        0,
+        0,
+        0,
+        now + 4_800,
+        now + 4_800,
+        now,
+        now,
+      );
+      insertArticle.run(
+        'keep-saved-empty-1',
+        'ft-plan-feed-1',
+        'https://plan-1.example/keep-saved',
+        'Keep Saved Empty 1',
+        'Stub',
+        '',
+        'empty',
+        1,
+        1,
+        0,
+        now + 4_700,
+        now + 4_700,
+        now,
+        now,
+      );
+      // Hidden saved empty-body item must also be excluded by +a.hidden = 0 on the saved branch.
+      insertArticle.run(
+        'hidden-saved-empty-1',
+        'ft-plan-feed-1',
+        'https://plan-1.example/hidden-saved',
+        'Hidden Saved Empty',
+        'Stub',
+        '',
+        'empty',
+        1,
+        1,
+        1,
+        now + 4_950,
+        now + 4_950,
+        now,
+        now,
+      );
+
+      recheckPlans.length = 0;
+      immediateLocks = 0;
+      beforeImmediateHook = () => {
+        origPrepare(
+          `UPDATE articles SET hidden = 1 WHERE id = 'race-hidden-0'`,
+        ).run();
+        origPrepare(
+          `UPDATE articles SET read = 1 WHERE id = 'race-read-1'`,
+        ).run();
+      };
+
+      expect(enqueueArticleCrawlBackfill({ now: now + 6_000 })).toBe(2);
+      expect(immediateLocks).toBe(1);
+      expect(recheckPlans.length).toBeGreaterThanOrEqual(4);
+      for (const plan of recheckPlans) {
+        expect(
+          plan.some((detail) =>
+            detail.includes('SEARCH a USING INDEX sqlite_autoindex_articles_1'),
+          ),
+        ).toBe(true);
+      }
+
+      const queuedCrawlArticles = (
+        origPrepare(
+          `SELECT json_extract(payload, '$.articleId') AS article_id
+           FROM jobs
+           WHERE type = 'article_crawl' AND status = 'queued'
+           ORDER BY rowid ASC`,
+        ).all() as Array<{ article_id: string }>
+      ).map((row) => row.article_id);
+      expect(queuedCrawlArticles).toEqual([
+        'keep-unread-0',
+        'keep-saved-empty-1',
+      ]);
+
+      // 3. Crawl retries preserve Retry-After scheduling, and settled crawl reuse on css_selector
+      // updates keeps upstream retryAt floors.
+      const retryAtDeadline = now + 90_000;
+      crawlSpy
+        .mockRejectedValueOnce(
+          new archiveMod.PublisherFetchError('HTTP 429 rate limited', {
+            retryable: true,
+            httpStatus: 429,
+            retryAt: retryAtDeadline,
+          }),
+        )
+        .mockResolvedValueOnce({
+          title: 'Keep Saved Empty 1',
+          content: '<p>Saved extracted content body.</p>',
+          selectorMatched: true,
+        });
+
+      await runDueJobs({ now: now + 7_000, maxJobs: 4 });
+      const retryRow = origPrepare(
+        `SELECT id, status, attempts, scheduled_at
+         FROM jobs
+         WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = 'keep-unread-0'`,
+      ).get() as {
+        id: string;
+        status: string;
+        attempts: number;
+        scheduled_at: number;
+      };
+      expect(retryRow).toMatchObject({
+        status: 'queued',
+        attempts: 1,
+        scheduled_at: retryAtDeadline,
+      });
+
+      // An untyped worker run before retryAtDeadline leaves the retry untouched.
+      await runDueJobs({ now: now + 20_000, maxJobs: 4 });
+      expect(getJob(retryRow.id)?.scheduledAt).toBe(retryAtDeadline);
+
+      // Settled failed crawl with retryAt floor preserves retryAt when feed css_selector changes.
+      const selectorRetryFloor = now + 180_000;
+      insertArticle.run(
+        'selector-reuse-0',
+        'ft-plan-feed-0',
+        'https://plan-0.example/selector-reuse',
+        'Selector Reuse',
+        'Short summary',
+        longBody,
+        'full',
+        0,
+        0,
+        0,
+        now + 8_000,
+        now + 8_000,
+        now,
+        now,
+      );
+      origPrepare(
+        `INSERT INTO jobs (id, type, status, payload, result, error_message, attempts, max_attempts, completed_at, created_at)
+         VALUES ('settled-floor-job', 'article_crawl', 'failed', ?, ?, 'HTTP 429', 3, 3, ?, ?)`,
+      ).run(
+        JSON.stringify({
+          articleId: 'selector-reuse-0',
+          feedId: 'ft-plan-feed-0',
+          cssSelector: '',
+          useProxy: false,
+        }),
+        JSON.stringify({
+          retryable: true,
+          httpStatus: 429,
+          retryAt: selectorRetryFloor,
+        }),
+        now + 8_000,
+        now + 8_000,
+      );
+      origPrepare(
+        `UPDATE feeds SET css_selector = '.main-prose' WHERE id = 'ft-plan-feed-0'`,
+      ).run();
+
+      expect(enqueueArticleCrawlBackfill({ now: now + 25_000 })).toBe(1);
+      expect(getJob('settled-floor-job')).toMatchObject({
+        status: 'queued',
+        attempts: 0,
+        scheduledAt: selectorRetryFloor,
+        payload: {
+          articleId: 'selector-reuse-0',
+          feedId: 'ft-plan-feed-0',
+          cssSelector: '.main-prose',
+          useProxy: false,
+          force: true,
+        },
+        result: { retryAt: selectorRetryFloor },
+      });
+
+      // 4. wakeActiveWorker (widening restricted types) and mid-run lease expiry mark crawlBackfillDirty.
+      origPrepare(
+        `UPDATE articles SET read = 1 WHERE id IN ('keep-unread-0', 'selector-reuse-0')`,
+      ).run();
+      origPrepare(`DELETE FROM jobs WHERE status = 'queued'`).run();
+      let releaseAiGate!: () => void;
+      const aiGate = new Promise<void>((resolve) => {
+        releaseAiGate = resolve;
+      });
+      insertArticle.run(
+        'ai-park-item',
+        'ft-plan-feed-2',
+        'https://plan-2.example/ai-park',
+        'AI Park',
+        'Stub',
+        longBody,
+        'full',
+        0,
+        0,
+        0,
+        now + 30_000,
+        now + 30_000,
+        now,
+        now,
+      );
+      enqueueAiProcess('ai-park-item', {
+        feedId: 'ft-plan-feed-2',
+        now: now + 30_000,
+      });
+      aiMocks.processArticle.mockImplementationOnce(async () => {
+        await aiGate;
+        origPrepare(
+          `INSERT INTO article_ai_metadata (id, article_id, analysis_status, summary, processed_at, created_at)
+           VALUES ('meta-ai-park', 'ai-park-item', 'ready', 'Done', ?, ?)`,
+        ).run(now + 31_000, now + 31_000);
+      });
+      crawlSpy.mockResolvedValue({
+        title: 'Woken Crawl Item',
+        content: longBody,
+        selectorMatched: true,
+      });
+
+      const parkedWorker = runDueJobs({
+        now: now + 30_000,
+        maxJobs: 2,
+        types: ['ai_process'],
+      });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      insertArticle.run(
+        'woken-crawl-item',
+        'ft-plan-feed-1',
+        'https://plan-1.example/woken-crawl',
+        'Woken Crawl Item',
+        'Stub',
+        '<p>Stub</p>',
+        'summary',
+        0,
+        0,
+        0,
+        now + 30_500,
+        now + 30_500,
+        now,
+        now,
+      );
+      expect(wakeActiveWorker({ now: now + 31_000, maxJobs: 4 })).toBe(true);
+      releaseAiGate();
+      await parkedWorker;
+
+      expect(
+        origPrepare(
+          `SELECT body_origin FROM articles WHERE id = 'woken-crawl-item'`,
+        ).get(),
+      ).toEqual({ body_origin: 'crawled' });
+
+      // Mid-run expired AI lease (with an external abandoned crawl lease) marks crawlBackfillDirty
+      // even when woken by another completing task rather than wakeActiveWorker.
+      vi.useFakeTimers();
+      try {
+        const leaseBase = now + 40_000;
+        vi.setSystemTime(leaseBase);
+
+        let releaseHungAi!: () => void;
+        const hungAiGate = new Promise<void>((resolve) => {
+          releaseHungAi = resolve;
+        });
+        let releaseJevGate!: () => void;
+        const jevGate = new Promise<void>((resolve) => {
+          releaseJevGate = resolve;
+        });
+
+        insertArticle.run(
+          'lease-hung-ai',
+          'ft-plan-feed-2',
+          'https://plan-2.example/lease-hung-ai',
+          'Lease Hung AI',
+          'Stub',
+          longBody,
+          'full',
+          0,
+          0,
+          0,
+          leaseBase,
+          leaseBase,
+          now,
+          now,
+        );
+        enqueueAiProcess('lease-hung-ai', {
+          feedId: 'ft-plan-feed-2',
+          now: leaseBase,
+        });
+
+        insertArticle.run(
+          'lease-tick-jev',
+          'ft-plan-feed-2',
+          'https://plan-2.example/lease-tick-jev',
+          'Lease Tick Jev',
+          'Stub',
+          longBody,
+          'full',
+          0,
+          0,
+          0,
+          leaseBase - 100,
+          leaseBase - 100,
+          now,
+          now,
+        );
+        insertSettledMeta.run(
+          'meta-lease-tick-jev',
+          'lease-tick-jev',
+          leaseBase,
+          leaseBase,
+        );
+        origPrepare(
+          `UPDATE articles SET jev_score = NULL WHERE id = 'lease-tick-jev'`,
+        ).run();
+        enqueueJevProcess('lease-tick-jev', {
+          feedId: 'ft-plan-feed-2',
+          now: leaseBase,
+        });
+
+        jevMocks.processJevArticle.mockImplementationOnce(async () => {
+          await jevGate;
+          origPrepare(
+            `UPDATE articles SET jev_score = 0.8 WHERE id = 'lease-tick-jev'`,
+          ).run();
+        });
+
+        aiMocks.processArticle
+          .mockImplementationOnce(async () => {
+            await hungAiGate;
+          })
+          .mockImplementation(async (...args: unknown[]) => {
+            const articleId = String(args[0] ?? '');
+            origPrepare(
+              `INSERT INTO article_ai_metadata (id, article_id, analysis_status, summary, processed_at, created_at)
+               VALUES (?, ?, 'ready', 'Recovered AI', ?, ?)
+               ON CONFLICT(article_id) DO UPDATE SET analysis_status = 'ready', processed_at = excluded.processed_at`,
+            ).run(`meta-${articleId}`, articleId, Date.now(), Date.now());
+          });
+
+        crawlSpy.mockResolvedValue({
+          title: 'Recovered Crawl',
+          content: longBody,
+          selectorMatched: true,
+        });
+
+        // Run with live (unpinned) worker clock so advancing system time triggers anyLeaseExpired
+        // when the Jev task finishes, without calling wakeActiveWorker.
+        const leaseRun = runDueJobs({ maxJobs: 4 });
+        await vi.advanceTimersByTimeAsync(0);
+
+        insertArticle.run(
+          'lease-refill-crawl',
+          'ft-plan-feed-1',
+          'https://plan-1.example/lease-refill',
+          'Lease Refill Crawl',
+          'Stub',
+          '<p>Stub</p>',
+          'summary',
+          0,
+          0,
+          0,
+          leaseBase + 1_000,
+          leaseBase + 1_000,
+          now,
+          now,
+        );
+
+        vi.setSystemTime(
+          leaseBase +
+            Math.max(AI_PROCESS_LEASE_MS, ARTICLE_CRAWL_LEASE_MS) +
+            1_000,
+        );
+        releaseJevGate();
+        await vi.advanceTimersByTimeAsync(50);
+
+        expect(
+          origPrepare(
+            `SELECT body_origin FROM articles WHERE id = 'lease-refill-crawl'`,
+          ).get(),
+        ).toEqual({ body_origin: 'crawled' });
+
+        releaseHungAi();
+        await vi.advanceTimersByTimeAsync(0);
+        await leaseRun;
+      } finally {
+        vi.useRealTimers();
+      }
+    } finally {
+      crawlSpy.mockRestore();
+      prepareSpy.mockRestore();
+      txSpy.mockRestore();
+      db.exec('DELETE FROM sqlite_stat1; ANALYZE sqlite_master;');
+    }
+  });
+
   it('retries failed jev_process jobs and unscored jev_error articles on enabled visible feeds via retryFailedJevJobs and POST /api/feeds/jev-retry', async () => {
     const { getJob, retryFailedJevJobs } = await import('./job-queue');
     const { POST: jevRetryPost } =
