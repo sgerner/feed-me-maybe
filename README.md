@@ -180,11 +180,15 @@ database location.
 
 CapRover runs each app as a Docker Swarm service (`srv-captain--feed` for an app
 named `feed`). During offline file-copy backups or SQLite restores, do **not**
-run `docker stop` on a task container because Swarm immediately respawns a
-replacement task. Instead, scale the service down with
-`docker service scale srv-captain--feed=0`, confirm zero running
-`srv-captain--feed` containers before copying `/app/data` or deleting `-wal` and
-`-shm` sidecars, and scale back up with
+run `docker stop` on a task container (Swarm immediately respawns a replacement
+task) and do **not** rely on a node-local `docker ps` check alone (on a
+multi-node cluster, a task can still be running on another node and a helper
+container can mount a local volume on the wrong node). Instead, from a Swarm
+manager, record the active task's node and exact `/app/data` mount before
+scaling down, run `docker service scale srv-captain--feed=0` and confirm
+cluster-wide task shutdown via `docker service ps`, verify that exact mount on
+that task node before copying `/app/data` or deleting `-wal` and `-shm`
+sidecars, and scale back up from the manager with
 `docker service scale srv-captain--feed=1` — see
 [Backup & Restore](docs/backup-restore.md) and the
 [Deployment Guide](docs/deployment.md) for complete workflows.

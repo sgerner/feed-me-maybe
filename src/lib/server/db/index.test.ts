@@ -3267,6 +3267,9 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
       expect(doc).toContain('docker service scale srv-captain--feed=0');
       expect(doc).toContain('docker service scale srv-captain--feed=1');
       expect(doc).toContain('com.docker.swarm.service.name=srv-captain--feed');
+      expect(doc).toContain('Swarm.ControlAvailable');
+      expect(doc).toContain('docker service ps');
+      expect(doc).toContain('docker volume inspect');
       expect(doc).toContain('[Deployment Guide](deployment.md)');
 
       const deploymentDoc = readFileSync(
@@ -3279,6 +3282,8 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
       expect(deploymentDoc).toContain(
         'docker service scale srv-captain--feed=1',
       );
+      expect(deploymentDoc).toContain('docker service ps');
+      expect(deploymentDoc).toMatch(/Swarm\s+manager/);
       expect(deploymentDoc).toContain('[Backup & Restore](backup-restore.md)');
       expect(deploymentDoc).toMatch(/APP_SECRET[\s\S]*?feeds/);
 
@@ -3288,6 +3293,8 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
       );
       expect(readmeDoc).toContain('docker service scale srv-captain--feed=0');
       expect(readmeDoc).toContain('docker service scale srv-captain--feed=1');
+      expect(readmeDoc).toContain('docker service ps');
+      expect(readmeDoc).toMatch(/Swarm\s+manager/);
       expect(readmeDoc).toContain('(docs/backup-restore.md)');
       expect(readmeDoc).toContain('(docs/deployment.md)');
       expect(readmeDoc).toMatch(/APP_SECRET[\s\S]*?feeds/);
@@ -3364,6 +3371,809 @@ Database.prototype.prepare = function patchedPrepare(sql, ...rest) {
       rmSync(directory, { recursive: true, force: true });
     }
   });
+
+  it('executes CapRover / Docker Swarm offline backup and restore runbooks safely across multi-node and single-node clusters', () => {
+    const directory = mkdtempSync(join(tmpdir(), 'feed-db-swarm-runbook-'));
+    try {
+      const doc = readFileSync(
+        resolve(process.cwd(), 'docs/backup-restore.md'),
+        'utf8',
+      );
+      const offlineSection = doc.split(
+        '### CapRover / Docker Swarm (Offline File Copy)',
+      )[1];
+      const offlineBackupSnippet = offlineSection?.match(
+        /```bash\n([\s\S]*?)```/,
+      )?.[1];
+      const restoreSection = doc
+        .split('## Restore Procedure')[1]
+        ?.split('### CapRover / Docker Swarm')[1];
+      const swarmRestoreSnippet = restoreSection?.match(
+        /```bash\n([\s\S]*?)```/,
+      )?.[1];
+      expect(offlineBackupSnippet).toBeDefined();
+      expect(swarmRestoreSnippet).toBeDefined();
+
+      const hostBinDir = join(directory, 'mock-host-bin');
+      const containerBinDir = join(directory, 'mock-container-bin');
+      mkdirSync(hostBinDir);
+      mkdirSync(containerBinDir);
+
+      // Fast no-op sleep so 30-attempt Swarm shutdown timeout checks complete in <50ms.
+      const sleepWrapper = join(hostBinDir, 'sleep');
+      writeFileSync(sleepWrapper, '#!/bin/sh\nexit 0\n', 'utf8');
+      chmodSync(sleepWrapper, 0o755);
+
+      // Rootless mock container chown records ownership resets without EPERM under non-root Vitest.
+      const chownLogPath = join(directory, 'mock-chown.jsonl');
+      const chownWrapper = join(containerBinDir, 'chown');
+      writeFileSync(
+        chownWrapper,
+        `#!/bin/sh\nprintf '%s\\n' "$*" >> "${chownLogPath}"\nexit 0\n`,
+        'utf8',
+      );
+      chmodSync(chownWrapper, 0o755);
+
+      const statePath = join(directory, 'swarm-state.json');
+      const swarmShimMjs = join(hostBinDir, 'swarm-docker-shim.mjs');
+      writeFileSync(
+        swarmShimMjs,
+        `import { spawnSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+
+const statePath = process.env.MOCK_SWARM_STATE;
+const state = JSON.parse(readFileSync(statePath, 'utf8'));
+const saveState = () => writeFileSync(statePath, JSON.stringify(state, null, 2));
+
+let args = process.argv.slice(2);
+let contextName = state.defaultContext;
+if (args[0] === '--context') {
+  contextName = args[1] ?? '';
+  args = args.slice(2);
+} else if (args[0]?.startsWith('--context=')) {
+  contextName = args[0].slice('--context='.length);
+  args = args.slice(1);
+}
+
+const node = state.nodes[contextName];
+if (!node) {
+  process.stderr.write('Unknown docker context: ' + contextName + '\\n');
+  process.exit(1);
+}
+
+state.invocations.push({ contextName, argv: args });
+saveState();
+
+const requireManager = () => {
+  if (node.localNodeState !== 'active' || !node.controlAvailable) {
+    process.stderr.write('Error response from daemon: This node is not a swarm manager.\\n');
+    process.exit(1);
+  }
+};
+
+const sub = args[0];
+
+if (sub === 'info') {
+  const fmtIdx = args.findIndex((a) => a === '-f' || a === '--format');
+  const fmt = fmtIdx !== -1 ? args[fmtIdx + 1] : '';
+  if (fmt === '{{.Swarm.LocalNodeState}}:{{.Swarm.ControlAvailable}}') {
+    process.stdout.write(node.localNodeState + ':' + String(node.controlAvailable) + '\\n');
+    process.exit(0);
+  }
+  if (fmt === '{{.Swarm.NodeID}}') {
+    process.stdout.write(node.nodeId + '\\n');
+    process.exit(0);
+  }
+  process.stderr.write('Unsupported docker info format: ' + fmt + '\\n');
+  process.exit(2);
+}
+
+if (sub === 'node' && args[1] === 'inspect') {
+  requireManager();
+  const targetNodeId = args.at(-1);
+  const found = Object.values(state.nodes).find((n) => n.nodeId === targetNodeId);
+  if (!found) {
+    process.stderr.write('No such node: ' + targetNodeId + '\\n');
+    process.exit(1);
+  }
+  process.stdout.write(found.hostname + '\\n');
+  process.exit(0);
+}
+
+if (sub === 'service') {
+  requireManager();
+  const action = args[1];
+  const svc = state.service;
+
+  if (action === 'ps') {
+    const isQuiet = args.includes('-q') || args.includes('--quiet');
+    const desiredRunningOnly = args.some((a, idx) =>
+      (a === '-f' || a === '--filter') && args[idx + 1] === 'desired-state=running',
+    );
+    const fmtIdx = args.findIndex((a) => a === '--format');
+    const fmt = fmtIdx !== -1 ? args[fmtIdx + 1] : '';
+
+    if (state.shutdownDelayPolls > 0 && svc.replicas === 0) {
+      state.shutdownDelayPolls -= 1;
+      if (state.shutdownDelayPolls === 0) {
+        for (const t of state.tasks) {
+          if (!t.stuckActive) {
+            t.currentState = 'Shutdown 1 second ago';
+            for (const n of Object.values(state.nodes)) {
+              const c = n.containers[t.containerId];
+              if (c) c.running = false;
+            }
+          }
+        }
+      }
+      saveState();
+    }
+
+    const tasks = desiredRunningOnly
+      ? state.tasks.filter((t) => t.desiredState === 'Running')
+      : state.tasks;
+
+    if (isQuiet) {
+      for (const t of tasks) {
+        process.stdout.write(t.id + '\\n');
+      }
+      process.exit(0);
+    }
+    if (fmt === '{{.DesiredState}}|{{.CurrentState}}|{{.Node}}|{{.ID}}') {
+      for (const t of tasks) {
+        const taskNode = Object.values(state.nodes).find((n) => n.nodeId === t.nodeId);
+        process.stdout.write(
+          [t.desiredState, t.currentState, taskNode?.hostname ?? '', t.id].join('|') + '\\n',
+        );
+      }
+      process.exit(0);
+    }
+    process.stderr.write('Unsupported docker service ps flags: ' + args.join(' ') + '\\n');
+    process.exit(2);
+  }
+
+  if (action === 'inspect') {
+    const fmtIdx = args.findIndex((a) => a === '-f' || a === '--format');
+    const fmt = fmtIdx !== -1 ? args[fmtIdx + 1] : '';
+    if (fmt.includes('.Spec.TaskTemplate.ContainerSpec.Mounts')) {
+      process.stdout.write(svc.mount.type + ':' + svc.mount.source + '\\n');
+      process.exit(0);
+    }
+    if (fmt === '{{.Spec.Mode.Replicated.Replicas}}') {
+      process.stdout.write(String(svc.replicas) + '\\n');
+      process.exit(0);
+    }
+    process.stderr.write('Unsupported docker service inspect format: ' + fmt + '\\n');
+    process.exit(2);
+  }
+
+  if (action === 'scale') {
+    const spec = args[2] ?? '';
+    const [name, countStr] = spec.split('=');
+    if (name !== 'srv-captain--feed') {
+      process.stderr.write('Unexpected service name: ' + name + '\\n');
+      process.exit(2);
+    }
+    const replicas = Number.parseInt(countStr ?? '', 10);
+    svc.replicas = replicas;
+    if (replicas === 0) {
+      for (const t of state.tasks) {
+        t.desiredState = 'Shutdown';
+        if (state.shutdownDelayPolls === 0 && !t.stuckActive) {
+          t.currentState = 'Shutdown 1 second ago';
+          for (const n of Object.values(state.nodes)) {
+            const c = n.containers[t.containerId];
+            if (c) c.running = false;
+          }
+        }
+      }
+    } else if (replicas === 1) {
+      const targetNodeKey = state.resumeContext ?? svc.pinnedContext;
+      const targetNode = state.nodes[targetNodeKey];
+      const newTaskId = 'task-resumed-' + String(state.tasks.length + 1);
+      const newContainerId = 'ctr-resumed-' + String(state.tasks.length + 1);
+      targetNode.containers[newContainerId] = {
+        running: true,
+        serviceLabel: 'srv-captain--feed',
+        mount: { ...svc.mount },
+      };
+      state.tasks.unshift({
+        id: newTaskId,
+        nodeId: targetNode.nodeId,
+        containerId: newContainerId,
+        desiredState: 'Running',
+        currentState: 'Running 1 second ago',
+        mount: { ...svc.mount },
+        stuckActive: false,
+      });
+    }
+    saveState();
+    process.stdout.write('srv-captain--feed scaled to ' + String(replicas) + '\\n');
+    process.exit(0);
+  }
+}
+
+if (sub === 'inspect') {
+  const typeIdx = args.findIndex((a) => a === '--type');
+  const objType = typeIdx !== -1 ? args[typeIdx + 1] : '';
+  const fmtIdx = args.findIndex((a) => a === '-f' || a === '--format');
+  const fmt = fmtIdx !== -1 ? args[fmtIdx + 1] : '';
+  const targetId = args.at(-1);
+
+  if (objType === 'task') {
+    requireManager();
+    const task = state.tasks.find((t) => t.id === targetId);
+    if (!task) {
+      process.stderr.write('No such task: ' + targetId + '\\n');
+      process.exit(1);
+    }
+    if (fmt === '{{.NodeID}}') {
+      process.stdout.write(task.nodeId + '\\n');
+      process.exit(0);
+    }
+    if (fmt === '{{.Status.ContainerStatus.ContainerID}}') {
+      process.stdout.write((task.containerId ?? '') + '\\n');
+      process.exit(0);
+    }
+    if (fmt.includes('.Spec.ContainerSpec.Mounts')) {
+      process.stdout.write(task.mount.type + ':' + task.mount.source + '\\n');
+      process.exit(0);
+    }
+  }
+
+  if (objType === 'container') {
+    const ctr = node.containers[targetId];
+    if (!ctr) {
+      process.stderr.write('No such container on ' + contextName + ': ' + targetId + '\\n');
+      process.exit(1);
+    }
+    if (!fmt) {
+      process.stdout.write(JSON.stringify([ctr]) + '\\n');
+      process.exit(0);
+    }
+    if (fmt.includes('.Mounts')) {
+      if (ctr.running) {
+        process.stdout.write('RUNNING\\n');
+      } else {
+        process.stdout.write(ctr.mount.type + ':' + ctr.mount.source + '\\n');
+      }
+      process.exit(0);
+    }
+  }
+  process.stderr.write('Unsupported docker inspect invocation: ' + args.join(' ') + '\\n');
+  process.exit(2);
+}
+
+if (sub === 'ps') {
+  // Node-local container listing ONLY inspects the target context node!
+  const runningIds = Object.entries(node.containers)
+    .filter(([, c]) => c.running && c.serviceLabel === 'srv-captain--feed')
+    .map(([id]) => id);
+  for (const id of runningIds) {
+    process.stdout.write(id + '\\n');
+  }
+  process.exit(0);
+}
+
+if (sub === 'volume' && args[1] === 'inspect') {
+  const volName = args.at(-1);
+  const hostDir = node.volumes[volName];
+  if (!hostDir) {
+    process.stderr.write('Error response from daemon: get ' + volName + ': no such volume\\n');
+    process.exit(1);
+  }
+  process.stdout.write(hostDir + '\\n');
+  process.exit(0);
+}
+
+if (sub === 'run') {
+  const mountIdx = args.findIndex((a) => a === '--mount');
+  if (mountIdx === -1) {
+    process.stderr.write('Expected --mount in docker run\\n');
+    process.exit(2);
+  }
+  const mountSpec = args[mountIdx + 1] ?? '';
+  const kv = {};
+  let readonly = false;
+  for (const part of mountSpec.split(',')) {
+    if (part === 'readonly' || part === 'ro') {
+      readonly = true;
+    } else {
+      const eq = part.indexOf('=');
+      if (eq !== -1) kv[part.slice(0, eq)] = part.slice(eq + 1);
+    }
+  }
+  const mountType = kv.type;
+  const mountSrc = kv.src ?? kv.source;
+  let hostMountDir = '';
+  if (mountType === 'volume') {
+    if (!node.volumes[mountSrc]) {
+      // Real Docker auto-creates missing named volumes on docker run; record if ever reached!
+      const autoDir = process.env.MOCK_AUTO_VOL_ROOT + '/' + contextName + '-' + mountSrc;
+      mkdirSync(autoDir, { recursive: true });
+      node.volumes[mountSrc] = autoDir;
+      state.autoCreatedVolumes.push({ contextName, mountSrc });
+      saveState();
+    }
+    hostMountDir = node.volumes[mountSrc];
+  } else if (mountType === 'bind') {
+    if (!existsSync(mountSrc)) {
+      process.stderr.write('bind source path does not exist: ' + mountSrc + '\\n');
+      process.exit(1);
+    }
+    hostMountDir = mountSrc;
+  } else {
+    process.stderr.write('Unsupported mount type: ' + mountType + '\\n');
+    process.exit(2);
+  }
+
+  const imgIdx = args.indexOf('alpine');
+  const cmd = args[imgIdx + 1];
+  const cmdArgs = args
+    .slice(imgIdx + 2)
+    .map((a) => a.replaceAll('/app/data', hostMountDir));
+
+  if (readonly) chmodSync(hostMountDir, 0o555);
+  let exitCode = 1;
+  try {
+    const res = spawnSync(cmd, cmdArgs, {
+      env: {
+        ...process.env,
+        PATH: process.env.MOCK_CONTAINER_BIN + ':' + (process.env.PATH ?? ''),
+      },
+      stdio: 'inherit',
+    });
+    if (res.error) throw res.error;
+    exitCode = res.status ?? 1;
+  } finally {
+    if (readonly) chmodSync(hostMountDir, 0o755);
+  }
+  process.exit(exitCode);
+}
+
+process.stderr.write('Unsupported docker command: ' + args.join(' ') + '\\n');
+process.exit(2);
+`,
+        'utf8',
+      );
+
+      const dockerWrapper = join(hostBinDir, 'docker');
+      writeFileSync(
+        dockerWrapper,
+        `#!/bin/sh\nexec "${process.execPath}" "${swarmShimMjs}" "$@"\n`,
+        'utf8',
+      );
+      chmodSync(dockerWrapper, 0o755);
+
+      // Run snippets with /bin/sh -c (WITHOUT -e) so the snippet's own ( set -eu ... )
+      // subshell is verified to abort immediately on any failed prerequisite.
+      const runSwarmSnippet = (
+        snippet: string,
+        extraEnv: Record<string, string | undefined> = {},
+      ) => {
+        const env: NodeJS.ProcessEnv = {
+          ...process.env,
+          PATH: `${hostBinDir}:${process.env.PATH ?? ''}`,
+          MOCK_SWARM_STATE: statePath,
+          MOCK_CONTAINER_BIN: containerBinDir,
+          MOCK_AUTO_VOL_ROOT: join(directory, 'auto-volumes'),
+        };
+        delete env.TASK_DOCKER_CONTEXT;
+        delete env.BACKUP_DIR;
+        delete env.BACKUP_SOURCE;
+        for (const [k, v] of Object.entries(extraEnv)) {
+          if (v === undefined) {
+            delete env[k];
+          } else {
+            env[k] = v;
+          }
+        }
+        return execFileSync('/bin/sh', ['-c', snippet], {
+          cwd: directory,
+          env,
+          encoding: 'utf8',
+          stdio: 'pipe',
+        });
+      };
+
+      const createPopulatedWalDir = (label: string, markerValue: string) => {
+        const dir = join(directory, label);
+        mkdirSync(dir, { recursive: true });
+        const dbFile = join(dir, 'feed-me-maybe.db');
+        const walDb = new Database(dbFile);
+        try {
+          walDb.pragma('journal_mode = WAL');
+          walDb.pragma('wal_autocheckpoint = 0');
+          walDb.exec(
+            'CREATE TABLE IF NOT EXISTS markers (id TEXT PRIMARY KEY, val TEXT);',
+          );
+          walDb
+            .prepare('INSERT OR REPLACE INTO markers VALUES (?, ?)')
+            .run('node-marker', markerValue);
+          const snapDir = join(directory, `${label}-live`);
+          mkdirSync(snapDir, { recursive: true });
+          copyFileSync(dbFile, join(snapDir, 'feed-me-maybe.db'));
+          copyFileSync(`${dbFile}-wal`, join(snapDir, 'feed-me-maybe.db-wal'));
+          writeFileSync(join(snapDir, 'feed-me-maybe.db-shm'), 'live-shm');
+          return snapDir;
+        } finally {
+          walDb.close();
+        }
+      };
+
+      // Seed worker-2 with live WAL DB ("worker-2-live-row") and manager-1 with
+      // a stale same-named local volume ("manager-1-stale-wrong-node")!
+      const workerVolDir = createPopulatedWalDir(
+        'seed-worker',
+        'worker-2-live-row',
+      );
+      const managerStaleVolDir = createPopulatedWalDir(
+        'seed-manager-stale',
+        'manager-1-stale-wrong-node',
+      );
+
+      const writeSwarmState = (overrides: Record<string, unknown> = {}) => {
+        const initial = {
+          defaultContext: 'manager-1',
+          shutdownDelayPolls: 2,
+          resumeContext: null,
+          autoCreatedVolumes: [],
+          invocations: [],
+          service: {
+            replicas: 1,
+            pinnedContext: 'worker-2',
+            mount: { type: 'volume', source: 'captain--feed-data' },
+          },
+          nodes: {
+            'manager-1': {
+              nodeId: 'node-mgr-1',
+              hostname: 'caprover-mgr-1',
+              localNodeState: 'active',
+              controlAvailable: true,
+              volumes: { 'captain--feed-data': managerStaleVolDir },
+              containers: {},
+            },
+            'worker-2': {
+              nodeId: 'node-wrk-2',
+              hostname: 'caprover-wrk-2',
+              localNodeState: 'active',
+              controlAvailable: false,
+              volumes: { 'captain--feed-data': workerVolDir },
+              containers: {
+                'ctr-worker-1': {
+                  running: true,
+                  serviceLabel: 'srv-captain--feed',
+                  mount: { type: 'volume', source: 'captain--feed-data' },
+                },
+              },
+            },
+            'worker-3': {
+              nodeId: 'node-wrk-3',
+              hostname: 'caprover-wrk-3',
+              localNodeState: 'active',
+              controlAvailable: false,
+              volumes: {},
+              containers: {},
+            },
+          },
+          tasks: [
+            {
+              id: 'task-worker-1',
+              nodeId: 'node-wrk-2',
+              containerId: 'ctr-worker-1',
+              desiredState: 'Running',
+              currentState: 'Running 2 hours ago',
+              mount: { type: 'volume', source: 'captain--feed-data' },
+              stuckActive: false,
+            },
+          ],
+          ...overrides,
+        };
+        writeFileSync(statePath, JSON.stringify(initial, null, 2));
+      };
+
+      const readState = () =>
+        JSON.parse(readFileSync(statePath, 'utf8')) as {
+          service: { replicas: number };
+          autoCreatedVolumes: unknown[];
+          invocations: Array<{ contextName: string; argv: string[] }>;
+        };
+
+      // 1) Wrong-node guard: running on manager-1 without TASK_DOCKER_CONTEXT
+      //    when the task lives on worker-2 fails BEFORE scaling down or touching
+      //    manager-1's same-named local volume.
+      writeSwarmState();
+      const wrongNodeBackupDir = join(directory, 'wrong-node-backup');
+      expect(() =>
+        runSwarmSnippet(offlineBackupSnippet as string, {
+          BACKUP_DIR: wrongNodeBackupDir,
+        }),
+      ).toThrow(/Target daemon is not task node caprover-wrk-2/);
+      expect(readState().service.replicas).toBe(1);
+      expect(readState().invocations.some((c) => c.argv[0] === 'run')).toBe(
+        false,
+      );
+
+      // 2) Non-manager guard: running from worker-2 directly fails immediately.
+      writeSwarmState({ defaultContext: 'worker-2' });
+      expect(() =>
+        runSwarmSnippet(offlineBackupSnippet as string, {
+          BACKUP_DIR: wrongNodeBackupDir,
+        }),
+      ).toThrow(/Run this procedure from an active Docker Swarm manager/);
+
+      // 3) Multi-node active-task guard: even when worker-2's local `docker ps`
+      //    is already empty, a stuck Running (or Orphaned) task on worker-3 in
+      //    `docker service ps` aborts BEFORE copying data or deleting -wal/-shm!
+      writeSwarmState({
+        tasks: [
+          {
+            id: 'task-worker-1',
+            nodeId: 'node-wrk-2',
+            containerId: 'ctr-worker-1',
+            desiredState: 'Running',
+            currentState: 'Running 2 hours ago',
+            mount: { type: 'volume', source: 'captain--feed-data' },
+            stuckActive: false,
+          },
+          {
+            id: 'task-stuck-worker-3',
+            nodeId: 'node-wrk-3',
+            containerId: 'ctr-worker-3',
+            desiredState: 'Shutdown',
+            currentState: 'Running 15 seconds ago',
+            mount: { type: 'volume', source: 'captain--feed-data' },
+            stuckActive: true,
+          },
+        ],
+      });
+      expect(() =>
+        runSwarmSnippet(offlineBackupSnippet as string, {
+          TASK_DOCKER_CONTEXT: 'worker-2',
+          BACKUP_DIR: join(directory, 'stuck-backup'),
+        }),
+      ).toThrow(/Tasks still active across Swarm/);
+      expect(readState().invocations.some((c) => c.argv[0] === 'run')).toBe(
+        false,
+      );
+
+      // Prepare a standalone replacement .db snapshot to verify restore refuses
+      // to unlink worker-2's -wal/-shm when another node's task is Orphaned.
+      const standaloneSnapshot = join(directory, 'standalone-restore.db');
+      const snapBuilder = new Database(standaloneSnapshot);
+      try {
+        snapBuilder.pragma('journal_mode = DELETE');
+        snapBuilder.exec(
+          'CREATE TABLE markers (id TEXT PRIMARY KEY, val TEXT);',
+        );
+        snapBuilder
+          .prepare('INSERT INTO markers VALUES (?, ?)')
+          .run('node-marker', 'restored-from-standalone');
+      } finally {
+        snapBuilder.close();
+      }
+
+      writeSwarmState({
+        tasks: [
+          {
+            id: 'task-worker-1',
+            nodeId: 'node-wrk-2',
+            containerId: 'ctr-worker-1',
+            desiredState: 'Running',
+            currentState: 'Running 2 hours ago',
+            mount: { type: 'volume', source: 'captain--feed-data' },
+            stuckActive: false,
+          },
+          {
+            id: 'task-orphaned-worker-3',
+            nodeId: 'node-wrk-3',
+            containerId: 'ctr-worker-3',
+            desiredState: 'Shutdown',
+            currentState: 'Orphaned 1 minute ago',
+            mount: { type: 'volume', source: 'captain--feed-data' },
+            stuckActive: true,
+          },
+        ],
+      });
+      expect(() =>
+        runSwarmSnippet(swarmRestoreSnippet as string, {
+          TASK_DOCKER_CONTEXT: 'worker-2',
+          BACKUP_SOURCE: standaloneSnapshot,
+        }),
+      ).toThrow(/Tasks still active across Swarm/);
+      expect(readdirSync(workerVolDir).sort()).toEqual([
+        'feed-me-maybe.db',
+        'feed-me-maybe.db-shm',
+        'feed-me-maybe.db-wal',
+      ]);
+
+      // 4) Missing-volume guard: if the named volume does not exist on worker-2,
+      //    `docker volume inspect` aborts instead of letting `docker run`
+      //    auto-create an empty volume.
+      writeSwarmState();
+      const missingVolState = JSON.parse(readFileSync(statePath, 'utf8'));
+      missingVolState.nodes['worker-2'].volumes = {};
+      writeFileSync(statePath, JSON.stringify(missingVolState, null, 2));
+      expect(() =>
+        runSwarmSnippet(swarmRestoreSnippet as string, {
+          TASK_DOCKER_CONTEXT: 'worker-2',
+          BACKUP_SOURCE: standaloneSnapshot,
+        }),
+      ).toThrow(/no such volume/);
+      expect(readState().autoCreatedVolumes).toEqual([]);
+      expect(readState().service.replicas).toBe(1);
+
+      // 5) Happy-path multi-node offline backup (manager-1 + TASK_DOCKER_CONTEXT=worker-2):
+      //    polls `docker service ps` until worker-2 transitions to Shutdown, reads
+      //    worker-2's volume (ignoring manager-1's stale volume!), and confirms
+      //    scale=1 resumes on worker-2.
+      writeSwarmState({ shutdownDelayPolls: 2 });
+      const goodBackupDir = join(directory, 'good-multinode-backup');
+      runSwarmSnippet(offlineBackupSnippet as string, {
+        TASK_DOCKER_CONTEXT: 'worker-2',
+        BACKUP_DIR: goodBackupDir,
+      });
+      expect(readState().service.replicas).toBe(1);
+      expect(readState().autoCreatedVolumes).toEqual([]);
+      expect(readdirSync(goodBackupDir).sort()).toEqual([
+        'feed-me-maybe.db',
+        'feed-me-maybe.db-shm',
+        'feed-me-maybe.db-wal',
+      ]);
+
+      // Mutate worker-2's live DB so we can verify multi-node restore rolls it back
+      // to the offline file-copy backup (including uncheckpointed .db-wal rows!).
+      const mutateWorkerDb = new Database(
+        join(workerVolDir, 'feed-me-maybe.db'),
+      );
+      try {
+        mutateWorkerDb
+          .prepare('UPDATE markers SET val = ? WHERE id = ?')
+          .run('mutated-after-backup', 'node-marker');
+      } finally {
+        mutateWorkerDb.close();
+      }
+      writeFileSync(join(workerVolDir, 'feed-me-maybe.db-shm'), 'stale-shm');
+
+      // 6) Happy-path multi-node restore from the offline file-copy backup directory:
+      //    replaces worker-2's DB + .db-wal, removes stale .db-shm, leaves
+      //    manager-1's same-named local volume untouched, and scales back to 1.
+      writeSwarmState({ shutdownDelayPolls: 1 });
+      runSwarmSnippet(swarmRestoreSnippet as string, {
+        TASK_DOCKER_CONTEXT: 'worker-2',
+        BACKUP_SOURCE: goodBackupDir,
+      });
+      expect(readState().service.replicas).toBe(1);
+      expect(readdirSync(workerVolDir).sort()).toEqual([
+        'feed-me-maybe.db',
+        'feed-me-maybe.db-wal',
+      ]);
+      const restoredWorkerDb = new Database(
+        join(workerVolDir, 'feed-me-maybe.db'),
+        { readonly: true },
+      );
+      try {
+        expect(
+          restoredWorkerDb
+            .prepare('SELECT val FROM markers WHERE id = ?')
+            .pluck()
+            .get('node-marker'),
+        ).toBe('worker-2-live-row');
+      } finally {
+        restoredWorkerDb.close();
+      }
+      const untouchedManagerDb = new Database(
+        join(managerStaleVolDir, 'feed-me-maybe.db'),
+        { readonly: true },
+      );
+      try {
+        expect(
+          untouchedManagerDb
+            .prepare('SELECT val FROM markers WHERE id = ?')
+            .pluck()
+            .get('node-marker'),
+        ).toBe('manager-1-stale-wrong-node');
+      } finally {
+        untouchedManagerDb.close();
+      }
+
+      // 7) Single-node Swarm with a host bind mount (TASK_DOCKER_CONTEXT unset)
+      //    restoring a standalone .db backup removes stale -wal and -shm sidecars
+      //    and detects if scale=1 ever reschedules onto the wrong node.
+      const singleNodeBindDir = createPopulatedWalDir(
+        'single-node-bind',
+        'before-single-node-restore',
+      );
+      writeFileSync(
+        statePath,
+        JSON.stringify(
+          {
+            defaultContext: 'manager-1',
+            shutdownDelayPolls: 0,
+            resumeContext: null,
+            autoCreatedVolumes: [],
+            invocations: [],
+            service: {
+              replicas: 1,
+              pinnedContext: 'manager-1',
+              mount: { type: 'bind', source: singleNodeBindDir },
+            },
+            nodes: {
+              'manager-1': {
+                nodeId: 'node-mgr-1',
+                hostname: 'caprover-single',
+                localNodeState: 'active',
+                controlAvailable: true,
+                volumes: {},
+                containers: {
+                  'ctr-single-1': {
+                    running: true,
+                    serviceLabel: 'srv-captain--feed',
+                    mount: { type: 'bind', source: singleNodeBindDir },
+                  },
+                },
+              },
+              'worker-3': {
+                nodeId: 'node-wrk-3',
+                hostname: 'caprover-wrk-3',
+                localNodeState: 'active',
+                controlAvailable: false,
+                volumes: {},
+                containers: {},
+              },
+            },
+            tasks: [
+              {
+                id: 'task-single-1',
+                nodeId: 'node-mgr-1',
+                containerId: 'ctr-single-1',
+                desiredState: 'Running',
+                currentState: 'Running 10 minutes ago',
+                mount: { type: 'bind', source: singleNodeBindDir },
+                stuckActive: false,
+              },
+            ],
+          },
+          null,
+          2,
+        ),
+      );
+
+      runSwarmSnippet(swarmRestoreSnippet as string, {
+        BACKUP_SOURCE: standaloneSnapshot,
+      });
+      expect(readdirSync(singleNodeBindDir)).toEqual(['feed-me-maybe.db']);
+      const restoredSingleDb = new Database(
+        join(singleNodeBindDir, 'feed-me-maybe.db'),
+        { readonly: true },
+      );
+      try {
+        expect(
+          restoredSingleDb
+            .prepare('SELECT val FROM markers WHERE id = ?')
+            .pluck()
+            .get('node-marker'),
+        ).toBe('restored-from-standalone');
+      } finally {
+        restoredSingleDb.close();
+      }
+      expect(readFileSync(chownLogPath, 'utf8')).toContain(
+        `-hR 1000:1000 ${singleNodeBindDir}`,
+      );
+
+      // If scale=1 schedules onto worker-3 instead of manager-1, step 4 fails loudly.
+      const driftState = JSON.parse(readFileSync(statePath, 'utf8'));
+      driftState.resumeContext = 'worker-3';
+      writeFileSync(statePath, JSON.stringify(driftState, null, 2));
+      expect(() =>
+        runSwarmSnippet(offlineBackupSnippet as string, {
+          BACKUP_DIR: join(directory, 'drift-backup'),
+        }),
+      ).toThrow();
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  }, 60_000);
 
   it('upgrades a v13 schema database cleanly to include migration 222 columns', async () => {
     const upgradeDir = mkdtempSync(join(tmpdir(), 'feed-db-v13-upgrade-'));

@@ -4,12 +4,12 @@ Feed Me Maybe stores all data in a single SQLite database file. Backup and resto
 
 ## Database Location
 
-| Deployment              | Path                                                                                           |
-| ----------------------- | ---------------------------------------------------------------------------------------------- |
-| Local development       | `./data/feed-me-maybe.db`                                                                      |
-| Docker (named volume)   | `/app/data/feed-me-maybe.db` inside the container                                              |
-| Docker (bind mount)     | The host path you specified                                                                    |
-| CapRover / Docker Swarm | `/app/data/feed-me-maybe.db` on the `srv-captain--feed` service's persistent `/app/data` mount |
+| Deployment              | Path                                                                                             |
+| ----------------------- | ------------------------------------------------------------------------------------------------ |
+| Local development       | `./data/feed-me-maybe.db`                                                                        |
+| Docker (named volume)   | `/app/data/feed-me-maybe.db` inside the container                                                |
+| Docker (bind mount)     | The host path you specified                                                                      |
+| CapRover / Docker Swarm | `/app/data/feed-me-maybe.db` on the `srv-captain--feed` task node's persistent `/app/data` mount |
 
 ## SQLite WAL Mode
 
@@ -63,25 +63,117 @@ docker start feed-me-maybe
 
 On CapRover, the `feed` app runs as the Docker Swarm service
 `srv-captain--feed` (replace `feed` if your CapRover app name differs; see
-[Deployment Guide](deployment.md)). Scale the service to `0` and confirm zero
-running `srv-captain--feed` containers before copying `/app/data` so Swarm
-never respawns a container mid-copy:
+[Deployment Guide](deployment.md)). On a multi-node Swarm cluster, a node-local
+`docker ps` check can pass on one node while a task on another node is still
+running, and a helper container on the wrong node can resolve or create a
+different node-local volume with the same name. Persistent SQLite services on
+multi-node Swarm clusters should also carry a node placement constraint (for
+example CapRover's persistent-app `node.id == ...` or `node.hostname == ...`
+constraint) so scaling back to `1` schedules onto the same storage node.
+
+Run the procedure below from an active **Swarm manager**. Before scaling down,
+it records the active task's Swarm node and exact `/app/data` mount (`volume`
+or `bind`) and verifies the target node daemon (`TASK_DOCKER_CONTEXT` when the
+task ran on another node; unset on a single-node Swarm or when the task ran on
+this manager). After scaling to `0`, it confirms cluster-wide shutdown across
+all Swarm nodes via `docker service ps`, then verifies the node ID, zero local
+service containers, and existing `/app/data` mount on that task node before
+copying `/app/data`:
 
 ```bash
-data_mount=$(docker service inspect -f '{{range .Spec.TaskTemplate.ContainerSpec.Mounts}}{{if eq .Target "/app/data"}}{{.Source}}{{end}}{{end}}' srv-captain--feed)
-test -n "$data_mount"
+(
+  set -eu
 
-docker service scale srv-captain--feed=0
-test -z "$(docker ps -q --filter label=com.docker.swarm.service.name=srv-captain--feed)"
+  # 1. Confirm an active Swarm manager and identify the task node + exact /app/data mount BEFORE scaling down.
+  if [ "$(docker info -f '{{.Swarm.LocalNodeState}}:{{.Swarm.ControlAvailable}}')" != "active:true" ]; then
+    echo "Run this procedure from an active Docker Swarm manager." >&2
+    exit 1
+  fi
 
-backup_dir="$(pwd)/backups/feed-me-maybe-$(date +%Y%m%d-%H%M%S)"
-mkdir -p "$backup_dir"
-docker run --rm \
-  -v "$data_mount:/app/data:ro" \
-  -v "$backup_dir:/backup" \
-  alpine sh -ec 'test -s /app/data/feed-me-maybe.db; cp -a /app/data/. /backup/'
+  running_tasks=$(docker service ps -q --no-trunc -f desired-state=running srv-captain--feed)
+  running_count=$(printf '%s\n' "$running_tasks" | sed '/^$/d' | wc -l | tr -d ' ')
+  test "$running_count" -le 1
+  task_id=$(printf '%s\n' "$running_tasks" | sed -n '1p')
+  if [ -z "$task_id" ]; then
+    task_id=$(docker service ps -q --no-trunc srv-captain--feed | head -n 1)
+  fi
+  test -n "$task_id"
 
-docker service scale srv-captain--feed=1
+  task_node_id=$(docker inspect --type task -f '{{.NodeID}}' "$task_id")
+  task_node_host=$(docker node inspect -f '{{.Description.Hostname}}' "$task_node_id")
+  task_container_id=$(docker inspect --type task -f '{{.Status.ContainerStatus.ContainerID}}' "$task_id")
+  task_mount=$(docker inspect --type task -f '{{range .Spec.ContainerSpec.Mounts}}{{if eq .Target "/app/data"}}{{.Type}}:{{.Source}}{{end}}{{end}}' "$task_id")
+  service_mount=$(docker service inspect -f '{{range .Spec.TaskTemplate.ContainerSpec.Mounts}}{{if eq .Target "/app/data"}}{{.Type}}:{{.Source}}{{end}}{{end}}' srv-captain--feed)
+  test -n "$task_node_id" && test -n "$task_mount" && test "$task_mount" = "$service_mount"
+
+  mount_type=${task_mount%%:*}
+  data_mount=${task_mount#*:}
+  case "$mount_type" in volume|bind) ;; *) echo "Unsupported /app/data mount type: $mount_type" >&2; exit 1 ;; esac
+  case "$data_mount" in ''|*,*) echo "Invalid /app/data mount source: $data_mount" >&2; exit 1 ;; esac
+
+  node_docker() {
+    if [ -n "${TASK_DOCKER_CONTEXT:-}" ]; then
+      docker --context "$TASK_DOCKER_CONTEXT" "$@"
+    else
+      docker "$@"
+    fi
+  }
+  if [ "$(node_docker info -f '{{.Swarm.NodeID}}')" != "$task_node_id" ]; then
+    printf 'Target daemon is not task node %s (%s); set TASK_DOCKER_CONTEXT for %s.\n' "$task_node_host" "$task_node_id" "$task_node_host" >&2
+    exit 1
+  fi
+  if [ "$mount_type" = "volume" ]; then
+    test -n "$(node_docker volume inspect -f '{{.Mountpoint}}' "$data_mount")"
+  else
+    node_docker run --rm --mount "type=bind,src=$data_mount,dst=/app/data,readonly" alpine test -d /app/data
+  fi
+
+  # 2. Scale to 0 and confirm cluster-wide task shutdown from the Swarm manager.
+  docker service scale srv-captain--feed=0
+  test "$(docker service inspect -f '{{.Spec.Mode.Replicated.Replicas}}' srv-captain--feed)" = "0"
+  attempt=0
+  while :; do
+    cluster_tasks=$(docker service ps --no-trunc --format '{{.DesiredState}}|{{.CurrentState}}|{{.Node}}|{{.ID}}' srv-captain--feed)
+    active_cluster_tasks=$(printf '%s\n' "$cluster_tasks" | sed '/^$/d' | awk -F '|' '$1 != "Shutdown" || $2 !~ /^(Shutdown|Complete|Failed|Rejected|Remove)([[:space:]]|$)/ { print }')
+    [ -z "$active_cluster_tasks" ] && break
+    attempt=$((attempt + 1))
+    if [ "$attempt" -ge 30 ]; then
+      printf 'Tasks still active across Swarm for srv-captain--feed:\n%s\n' "$active_cluster_tasks" >&2
+      exit 1
+    fi
+    sleep 1
+  done
+
+  # 3. Re-verify the task node, zero local containers, and exact /app/data mount on that node before copying data.
+  test "$(node_docker info -f '{{.Swarm.NodeID}}')" = "$task_node_id"
+  test -z "$(node_docker ps -q --filter label=com.docker.swarm.service.name=srv-captain--feed)"
+  if [ "$mount_type" = "volume" ]; then
+    test -n "$(node_docker volume inspect -f '{{.Mountpoint}}' "$data_mount")"
+  else
+    node_docker run --rm --mount "type=bind,src=$data_mount,dst=/app/data,readonly" alpine test -d /app/data
+  fi
+  if [ -n "$task_container_id" ] && node_docker inspect --type container "$task_container_id" >/dev/null 2>&1; then
+    observed_mount=$(node_docker inspect --type container -f '{{if .State.Running}}RUNNING{{else}}{{range .Mounts}}{{if eq .Destination "/app/data"}}{{.Type}}:{{if eq .Type "volume"}}{{.Name}}{{else}}{{.Source}}{{end}}{{end}}{{end}}{{end}}' "$task_container_id")
+    test "${observed_mount%/}" = "$mount_type:${data_mount%/}"
+  fi
+
+  backup_tar=$(mktemp)
+  trap 'rm -f "$backup_tar"' EXIT
+  node_docker run --rm \
+    --mount "type=$mount_type,src=$data_mount,dst=/app/data,readonly" \
+    alpine sh -ec 'test -s /app/data/feed-me-maybe.db; tar -C /app/data -cf - .' > "$backup_tar"
+  backup_dir="${BACKUP_DIR:-$(pwd)/backups/feed-me-maybe-$(date +%Y%m%d-%H%M%S)}"
+  mkdir -p "$backup_dir"
+  tar -C "$backup_dir" -xf "$backup_tar"
+  chmod u+w "$backup_dir"
+  test -s "$backup_dir/feed-me-maybe.db"
+
+  # 4. Scale back to 1 from the Swarm manager and confirm placement on the same data node.
+  docker service scale srv-captain--feed=1
+  resumed_task_id=$(docker service ps -q --no-trunc -f desired-state=running srv-captain--feed | head -n 1)
+  test -n "$resumed_task_id"
+  test "$(docker inspect --type task -f '{{.NodeID}}' "$resumed_task_id")" = "$task_node_id"
+)
 ```
 
 ### Method 3: SQLite Online Backup (No Downtime)
@@ -94,7 +186,10 @@ so the resulting standalone snapshot can be verified from a read-only mount.
 
 Save the following as `backup-feed-me-maybe.sh` and run
 `sh backup-feed-me-maybe.sh ./backups`. Set `CONTAINER` if your container has a
-different name (on CapRover Swarm, pass
+different name (on CapRover Swarm, check
+`docker service ps -f desired-state=running srv-captain--feed` on a manager to
+locate the running task's node, then run the script against that node's Docker
+daemon with
 `CONTAINER=$(docker ps -q --filter label=com.docker.swarm.service.name=srv-captain--feed | head -n 1)`).
 
 ```sh
@@ -186,17 +281,21 @@ path below. Add this line with `crontab -e` to back up daily at 2 AM and retain
 
 Stop every process using the destination database and keep it stopped until
 the restore completes. On CapRover / Docker Swarm (`srv-captain--feed`, see
-[Deployment Guide](deployment.md)), do **not** use `docker stop` — Swarm
-immediately respawns stopped task containers. Instead, scale the service to `0`
-(`docker service scale srv-captain--feed=0`) and confirm zero running
-`srv-captain--feed` containers before deleting `-wal` or `-shm` sidecars on
-`/app/data`. Keep a separate copy of the current database and any
-matching WAL file before replacing them. A WAL is part of its original
-database snapshot and must never be reused with a standalone backup. The
-restore commands set ownership on `/app/data` recursively to UID and GID 1000
-for the standard image’s `node` user so fresh host bind mounts allow WAL and
-SHM file creation on startup. Adjust those IDs if you run the container with a
-custom user.
+[Deployment Guide](deployment.md)), do **not** use `docker stop` (Swarm
+immediately respawns stopped task containers) and do **not** rely on a
+node-local `docker ps` check alone (which can pass on one node while a task is
+still running on another node, or mount a different node's local volume).
+Instead, from a Swarm manager, identify the active task's node and exact
+`/app/data` mount before scaling down, run
+`docker service scale srv-captain--feed=0` and confirm cluster-wide task
+shutdown via `docker service ps`, and verify that exact mount on that task node
+before deleting `-wal` or `-shm` sidecars on `/app/data`. Keep a separate copy
+of the current database and any matching WAL file before replacing them. A WAL
+is part of its original database snapshot and must never be reused with a
+standalone backup. The restore commands set ownership on `/app/data`
+recursively to UID and GID 1000 for the standard image’s `node` user so fresh
+host bind mounts allow WAL and SHM file creation on startup. Adjust those IDs
+if you run the container with a custom user.
 
 ### From File Copy
 
@@ -245,34 +344,140 @@ docker start feed-me-maybe
 
 ### CapRover / Docker Swarm
 
-Scale `srv-captain--feed` down to `0` replicas and confirm zero running
-`srv-captain--feed` containers before unlinking `-wal` or `-shm` sidecars on
-`/app/data`, then scale back to `1` once the database replacement finishes
-(adjust `srv-captain--feed` if your CapRover app name differs from `feed`; see
-[Deployment Guide](deployment.md)):
+Run the restore workflow from an active **Swarm manager** (adjust
+`srv-captain--feed` if your CapRover app name differs from `feed`; see
+[Deployment Guide](deployment.md)). On multi-node clusters where the task ran
+on a separate worker node, set `TASK_DOCKER_CONTEXT` to a Docker context
+targeting that node's daemon before running (and ensure `srv-captain--feed`
+carries a node placement constraint for node-local storage so scaling back to
+`1` schedules onto the same node). The procedure below accepts either a
+standalone `.db` snapshot or an offline file-copy backup directory (via
+`BACKUP_SOURCE`), confirms cluster-wide task shutdown from the Swarm manager,
+and verifies the task node and existing `/app/data` mount on that node before
+unlinking `-wal` or `-shm` sidecars or replacing `feed-me-maybe.db`:
 
 ```bash
-# Inspect the persistent /app/data volume or host directory configured on the Swarm service
-data_mount=$(docker service inspect -f '{{range .Spec.TaskTemplate.ContainerSpec.Mounts}}{{if eq .Target "/app/data"}}{{.Source}}{{end}}{{end}}' srv-captain--feed)
-test -n "$data_mount"
+(
+  set -eu
 
-# Scale the Swarm service to 0 and confirm zero running srv-captain--feed containers
-docker service scale srv-captain--feed=0
-test -z "$(docker ps -q --filter label=com.docker.swarm.service.name=srv-captain--feed)"
+  # Point BACKUP_SOURCE (or edit the default path) to a standalone .db file or an offline file-copy backup directory.
+  backup_source="${BACKUP_SOURCE:-$(pwd)/feed-me-maybe-20250101.db}"
+  if [ -d "$backup_source" ]; then
+    backup_db="$backup_source/feed-me-maybe.db"
+    backup_wal="$backup_source/feed-me-maybe.db-wal"
+  else
+    backup_db="$backup_source"
+    backup_wal=""
+  fi
+  test -s "$backup_db"
 
-# Replace /app/data/feed-me-maybe.db (for a file-copy directory, mount :/source:ro and copy feed-me-maybe.db-wal if present)
-docker run --rm \
-  -v "$data_mount:/app/data" \
-  -v "$(pwd)/feed-me-maybe-20250101.db:/backup.db:ro" \
-  alpine sh -ec 'test -s /backup.db
-    mkdir -p /app/data
-    cp /backup.db /app/data/feed-me-maybe.db.restore
-    rm -f /app/data/feed-me-maybe.db-wal /app/data/feed-me-maybe.db-shm
-    mv /app/data/feed-me-maybe.db.restore /app/data/feed-me-maybe.db
-    chown -hR 1000:1000 /app/data'
+  # 1. Confirm an active Swarm manager and identify the task node + exact /app/data mount BEFORE scaling down.
+  if [ "$(docker info -f '{{.Swarm.LocalNodeState}}:{{.Swarm.ControlAvailable}}')" != "active:true" ]; then
+    echo "Run this procedure from an active Docker Swarm manager." >&2
+    exit 1
+  fi
 
-# Scale the Swarm service back to 1
-docker service scale srv-captain--feed=1
+  running_tasks=$(docker service ps -q --no-trunc -f desired-state=running srv-captain--feed)
+  running_count=$(printf '%s\n' "$running_tasks" | sed '/^$/d' | wc -l | tr -d ' ')
+  test "$running_count" -le 1
+  task_id=$(printf '%s\n' "$running_tasks" | sed -n '1p')
+  if [ -z "$task_id" ]; then
+    task_id=$(docker service ps -q --no-trunc srv-captain--feed | head -n 1)
+  fi
+  test -n "$task_id"
+
+  task_node_id=$(docker inspect --type task -f '{{.NodeID}}' "$task_id")
+  task_node_host=$(docker node inspect -f '{{.Description.Hostname}}' "$task_node_id")
+  task_container_id=$(docker inspect --type task -f '{{.Status.ContainerStatus.ContainerID}}' "$task_id")
+  task_mount=$(docker inspect --type task -f '{{range .Spec.ContainerSpec.Mounts}}{{if eq .Target "/app/data"}}{{.Type}}:{{.Source}}{{end}}{{end}}' "$task_id")
+  service_mount=$(docker service inspect -f '{{range .Spec.TaskTemplate.ContainerSpec.Mounts}}{{if eq .Target "/app/data"}}{{.Type}}:{{.Source}}{{end}}{{end}}' srv-captain--feed)
+  test -n "$task_node_id" && test -n "$task_mount" && test "$task_mount" = "$service_mount"
+
+  mount_type=${task_mount%%:*}
+  data_mount=${task_mount#*:}
+  case "$mount_type" in volume|bind) ;; *) echo "Unsupported /app/data mount type: $mount_type" >&2; exit 1 ;; esac
+  case "$data_mount" in ''|*,*) echo "Invalid /app/data mount source: $data_mount" >&2; exit 1 ;; esac
+
+  node_docker() {
+    if [ -n "${TASK_DOCKER_CONTEXT:-}" ]; then
+      docker --context "$TASK_DOCKER_CONTEXT" "$@"
+    else
+      docker "$@"
+    fi
+  }
+  if [ "$(node_docker info -f '{{.Swarm.NodeID}}')" != "$task_node_id" ]; then
+    printf 'Target daemon is not task node %s (%s); set TASK_DOCKER_CONTEXT for %s.\n' "$task_node_host" "$task_node_id" "$task_node_host" >&2
+    exit 1
+  fi
+  if [ "$mount_type" = "volume" ]; then
+    test -n "$(node_docker volume inspect -f '{{.Mountpoint}}' "$data_mount")"
+  else
+    node_docker run --rm --mount "type=bind,src=$data_mount,dst=/app/data,readonly" alpine test -d /app/data
+  fi
+
+  # 2. Scale to 0 and confirm cluster-wide task shutdown from the Swarm manager.
+  docker service scale srv-captain--feed=0
+  test "$(docker service inspect -f '{{.Spec.Mode.Replicated.Replicas}}' srv-captain--feed)" = "0"
+  attempt=0
+  while :; do
+    cluster_tasks=$(docker service ps --no-trunc --format '{{.DesiredState}}|{{.CurrentState}}|{{.Node}}|{{.ID}}' srv-captain--feed)
+    active_cluster_tasks=$(printf '%s\n' "$cluster_tasks" | sed '/^$/d' | awk -F '|' '$1 != "Shutdown" || $2 !~ /^(Shutdown|Complete|Failed|Rejected|Remove)([[:space:]]|$)/ { print }')
+    [ -z "$active_cluster_tasks" ] && break
+    attempt=$((attempt + 1))
+    if [ "$attempt" -ge 30 ]; then
+      printf 'Tasks still active across Swarm for srv-captain--feed:\n%s\n' "$active_cluster_tasks" >&2
+      exit 1
+    fi
+    sleep 1
+  done
+
+  # 3. Re-verify the task node, zero local containers, and exact /app/data mount on that node before removing SQLite sidecars.
+  test "$(node_docker info -f '{{.Swarm.NodeID}}')" = "$task_node_id"
+  test -z "$(node_docker ps -q --filter label=com.docker.swarm.service.name=srv-captain--feed)"
+  if [ "$mount_type" = "volume" ]; then
+    test -n "$(node_docker volume inspect -f '{{.Mountpoint}}' "$data_mount")"
+  else
+    node_docker run --rm --mount "type=bind,src=$data_mount,dst=/app/data,readonly" alpine test -d /app/data
+  fi
+  if [ -n "$task_container_id" ] && node_docker inspect --type container "$task_container_id" >/dev/null 2>&1; then
+    observed_mount=$(node_docker inspect --type container -f '{{if .State.Running}}RUNNING{{else}}{{range .Mounts}}{{if eq .Destination "/app/data"}}{{.Type}}:{{if eq .Type "volume"}}{{.Name}}{{else}}{{.Source}}{{end}}{{end}}{{end}}{{end}}' "$task_container_id")
+    test "${observed_mount%/}" = "$mount_type:${data_mount%/}"
+  fi
+
+  stage_dir=$(mktemp -d)
+  trap 'rm -rf "$stage_dir"' EXIT
+  cp "$backup_db" "$stage_dir/feed-me-maybe.db"
+  stage_tar="$stage_dir/restore.tar"
+  if [ -n "$backup_wal" ] && [ -f "$backup_wal" ]; then
+    cp "$backup_wal" "$stage_dir/feed-me-maybe.db-wal"
+    tar -C "$stage_dir" -cf "$stage_tar" feed-me-maybe.db feed-me-maybe.db-wal
+  else
+    tar -C "$stage_dir" -cf "$stage_tar" feed-me-maybe.db
+  fi
+
+  # Omit "test -f /app/data/feed-me-maybe.db" below only when seeding a brand-new empty mount before first boot.
+  node_docker run --rm -i \
+    --mount "type=$mount_type,src=$data_mount,dst=/app/data" \
+    alpine sh -ec 'test -f /app/data/feed-me-maybe.db
+      trap "rm -rf /app/data/.restore-stage" EXIT
+      rm -rf /app/data/.restore-stage
+      mkdir -p /app/data/.restore-stage
+      tar -C /app/data/.restore-stage -xf -
+      test -s /app/data/.restore-stage/feed-me-maybe.db
+      rm -f /app/data/feed-me-maybe.db-wal /app/data/feed-me-maybe.db-shm
+      mv /app/data/.restore-stage/feed-me-maybe.db /app/data/feed-me-maybe.db
+      if [ -f /app/data/.restore-stage/feed-me-maybe.db-wal ]; then
+        mv /app/data/.restore-stage/feed-me-maybe.db-wal /app/data/feed-me-maybe.db-wal
+      fi
+      rmdir /app/data/.restore-stage
+      chown -hR 1000:1000 /app/data' < "$stage_tar"
+
+  # 4. Scale back to 1 from the Swarm manager and confirm placement on the same data node.
+  docker service scale srv-captain--feed=1
+  resumed_task_id=$(docker service ps -q --no-trunc -f desired-state=running srv-captain--feed | head -n 1)
+  test -n "$resumed_task_id"
+  test "$(docker inspect --type task -f '{{.NodeID}}' "$resumed_task_id")" = "$task_node_id"
+)
 ```
 
 The database backup does not contain `APP_SECRET`. Back up `APP_SECRET`
@@ -321,7 +526,9 @@ decryption (`feeds`, `webhooks`, and `provider_configs`, requiring a
 32+-character `APP_SECRET` in the container environment only when stored
 ciphertexts exist), and `article_search` FTS5 parity and query health inside a
 single `BEGIN DEFERRED` read transaction against `/app/data/feed-me-maybe.db`
-(on CapRover Swarm, replace `feed-me-maybe` with
+(on CapRover Swarm, check
+`docker service ps -f desired-state=running srv-captain--feed` on a manager to
+locate the running task's node, then on that node replace `feed-me-maybe` with
 `"$(docker ps -q --filter label=com.docker.swarm.service.name=srv-captain--feed | head -n 1)"`)
 — never run destructive checks against a live production database or rotate
 `APP_SECRET` during verification.
