@@ -130,7 +130,8 @@ Tip: If `feed-me-maybe:ci` has not been built yet, `npm run test:container` buil
 - Vitest projects (`vitest.config.ts`):
   - `node` and `dom` run non-timing suites in parallel (`sequence.groupOrder: 0`).
   - `node-serial` runs wall-clock timing suites serially (`fileParallelism: false`, `sequence.groupOrder: 1`) after `node` and `dom` finish so CPU contention does not skew latency or scaling-ratio gates.
-  - Name new test files that call `performance.now()` as `*.timing.test.ts` (matched automatically by `SERIAL_TIMING_TESTS`), or register existing suite paths in `SERIAL_TIMING_TESTS` in `vitest.config.ts`.
+  - Name test files that call `performance.now()` as `*.timing.{test,spec}.{js,ts}` (matched automatically by `SERIAL_TIMING_TESTS`), or register non-DOM suite paths in `SERIAL_TIMING_TESTS` in `vitest.config.ts`.
+  - `src/**/*.dom.{test,spec}.{js,ts}` and `*.timing.dom.{test,spec}.{js,ts}` suites always run in `dom` for client compilation of Svelte and cannot call `performance.now()`.
 - Run a single Vitest file:
   ```bash
   APP_SECRET=ci-only-test-key-not-for-production npx vitest run reddit-proxy/index.test.ts
