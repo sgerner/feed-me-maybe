@@ -297,15 +297,19 @@ export function mapCachedToRecoveryArticle(
   const hideReason: HideReason =
     resolveOfflineHideReason(item) ?? (rejected ? 'rejected' : 'manual_hide');
   const feedMeta = item.feed_id ? feedMetaById?.get(item.feed_id) : undefined;
-  const plainAuthor = stripSearchHtml(item.author);
   return {
     id: item.id,
     title: item.title,
     url: item.url,
     externalUrl: item.external_url?.trim() || null,
     commentsUrl: item.comments_url?.trim() || null,
-    author: plainAuthor || null,
-    summary: formatRecoveryExcerpt(item.summary),
+    // Lazy so title:/author: scoped offline queries never read summary or body.
+    get author() {
+      return stripSearchHtml(item.author) || null;
+    },
+    get summary() {
+      return formatRecoveryExcerpt(item.summary);
+    },
     feedId: item.feed_id ?? undefined,
     feedTitle: item.feed_title || feedMeta?.title || 'Unknown source',
     read: Boolean(item.read),

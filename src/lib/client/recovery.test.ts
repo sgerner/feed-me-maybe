@@ -624,7 +624,6 @@ describe('recovery client helpers', () => {
     expect(unsupportedState.errorMessage).toBe('Unsupported is:starred filter');
   });
 
-<<<<<<< HEAD
   it('forwards scope/updatedAt/updated_at, skips HTML bodies on title:/author: recovery queries, reuses tokens across debounced pauses, and clears on sign-out', () => {
     clearOfflineSearchTokenCache();
 
@@ -847,7 +846,8 @@ describe('recovery client helpers', () => {
       vi.unstubAllGlobals();
       clearOfflineSearchTokenCache();
     }
-=======
+  });
+
   it('maps summary, author, externalUrl, commentsUrl, and boosted in offline helpers and scopes kind=hidden projections and empty states', () => {
     const liveItem: RecoveryArticle = {
       id: 'rec-enriched',
@@ -960,6 +960,5 @@ describe('recovery client helpers', () => {
     });
     expect(hiddenEmptyState.showResetFilters).toBe(true);
     expect(hiddenEmptyState.heading).toBe('No matching recovery articles');
->>>>>>> pr/323
   });
 });
