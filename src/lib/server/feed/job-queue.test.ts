@@ -6909,7 +6909,8 @@ describe('feed job queue', () => {
         now: tBExpired + 500,
       });
       expect(wokenSame.id).toBe(sameFeedJob.id);
-      void runDueJobs({ now: tBExpired + 500, maxJobs: 2 });
+      const sameFeedRun2 = runDueJobs({ now: tBExpired + 500, maxJobs: 2 });
+      activeRunsToDrain.push(sameFeedRun2);
       await same2Entered;
       expect(getJob(sameFeedJob.id)).toMatchObject({
         status: 'processing',
@@ -6934,6 +6935,7 @@ describe('feed job queue', () => {
 
       releaseSame2();
       await sameFeedRun;
+      await sameFeedRun2;
       expect(getJob(sameFeedJob.id)).toMatchObject({
         status: 'completed',
         attempts: 2,
@@ -7044,7 +7046,8 @@ describe('feed job queue', () => {
         });
 
         const tAiAttempt2 = tAiExpired + 60_000;
-        void runDueJobs({ now: tAiAttempt2, maxJobs: 2 });
+        const aiRun2Promise = runDueJobs({ now: tAiAttempt2, maxJobs: 2 });
+        activeRunsToDrain.push(aiRun2Promise);
         await ai2Entered;
         expect(getJob(sameAiJob.id)).toMatchObject({
           status: 'processing',
@@ -7065,8 +7068,11 @@ describe('feed job queue', () => {
         );
 
         releaseAi2();
-        const aiRun = await aiRunPromise;
-        expect(aiRun).toMatchObject({ processed: 2, completed: 1, failed: 0 });
+        const aiRun1 = await aiRunPromise;
+        const aiRun2 = await aiRun2Promise;
+        expect(aiRun1.processed + aiRun2.processed).toBe(2);
+        expect(aiRun1.completed + aiRun2.completed).toBe(1);
+        expect(aiRun1.failed + aiRun2.failed).toBe(0);
         expect(getJob(sameAiJob.id)).toMatchObject({
           status: 'completed',
           attempts: 2,
@@ -7399,7 +7405,8 @@ describe('feed job queue', () => {
         scheduledAt: tEResume,
       });
 
-      void runDueJobs({ now: tEResume, maxJobs: 2 });
+      const pauseWorker2 = runDueJobs({ now: tEResume, maxJobs: 2 });
+      activeRunsToDrain.push(pauseWorker2);
       await pause2Entered;
       expect(getJob(pauseLeaseJob.id)).toMatchObject({
         status: 'processing',
@@ -7424,6 +7431,7 @@ describe('feed job queue', () => {
 
       releasePause2();
       await pauseWorker;
+      await pauseWorker2;
       expect(getJob(pauseLeaseJob.id)).toMatchObject({
         status: 'completed',
         attempts: 1,
@@ -9089,9 +9097,9 @@ describe('feed job queue', () => {
           ).get(),
         ).toEqual({ body_origin: 'crawled' });
 
-        releaseHungAi();
         await vi.advanceTimersByTimeAsync(0);
         await leaseRun;
+        releaseHungAi();
       } finally {
         vi.useRealTimers();
       }
@@ -12197,6 +12205,296 @@ describe('feed job queue', () => {
       db.function('strip_html', { deterministic: true }, (html: unknown) =>
         typeof html === 'string' ? stripHtml(html) : '',
       );
+    }
+  });
+
+  it('detaches a hung ai_process job past its lease so runDueJobs, pollFeeds, webhook runDueJobs, poller rescheduling, and late rejections stay healthy', async () => {
+    const {
+      AI_PROCESS_LEASE_MS,
+      WEBHOOK_DELIVER_JOB_TYPE,
+      enqueueAiProcess,
+      getJob,
+      runDueJobs,
+      setFeedFetchSettledHandler,
+    } = await import('./job-queue');
+    const { pollFeeds, startPolling, stopPolling } =
+      await import('#lib/server/poller.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+
+    vi.useFakeTimers();
+    const baseNow = Date.UTC(2026, 5, 1, 12, 0, 0);
+    vi.setSystemTime(baseNow);
+
+    const unhandledRejections: unknown[] = [];
+    const onUnhandledRejection = (reason: unknown) => {
+      unhandledRejections.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandledRejection);
+
+    let rejectHungAi!: (reason?: unknown) => void;
+    const hungAiPromise = new Promise<void>((_resolve, reject) => {
+      rejectHungAi = reject;
+    });
+
+    const settledCalls: number[] = [];
+
+    try {
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, enabled, last_fetch_at, created_at, updated_at)
+         VALUES ('feed-hung-recovery', 'https://hung-recovery.example/rss', 'Hung Recovery Feed', 1, ?, ?, ?)`,
+      ).run(baseNow, baseNow, baseNow);
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, published_at, fetched_at, created_at, updated_at)
+         VALUES ('art-hung-ai', 'feed-hung-recovery', 'https://hung-recovery.example/a1', 'Hung AI Article', 'Long enough body text for AI processing.', '<p>Long enough body text for AI processing.</p>', 'feed', ?, ?, ?, ?)`,
+      ).run(baseNow, baseNow, baseNow, baseNow);
+
+      const hungJob = enqueueAiProcess('art-hung-ai', {
+        feedId: 'feed-hung-recovery',
+        now: baseNow,
+      })!;
+      expect(hungJob).toBeTruthy();
+
+      aiMocks.processArticle
+        .mockImplementationOnce(async () => {
+          await hungAiPromise;
+        })
+        .mockResolvedValue(undefined);
+
+      // Start polling before launching the hung job so startup reclaim does not
+      // prematurely reclaim the in-flight attempt before AI_PROCESS_LEASE_MS.
+      startPolling();
+
+      const initialRun = runDueJobs({ maxJobs: 4 });
+      await vi.advanceTimersByTimeAsync(0);
+
+      // Trigger multiple overlapping pollFeeds calls plus a webhook runDueJobs call
+      // while the hung AI job is still wedged.
+      const poll1 = pollFeeds();
+      const poll2 = pollFeeds();
+      const webhookRun = runDueJobs({
+        maxJobs: 4,
+        types: [WEBHOOK_DELIVER_JOB_TYPE],
+      });
+
+      // Advance past AI_PROCESS_LEASE_MS without resolving hungAiPromise.
+      await vi.advanceTimersByTimeAsync(AI_PROCESS_LEASE_MS + 1_000);
+
+      const [initialResult, poll1Result, poll2Result, webhookResult] =
+        await Promise.all([initialRun, poll1, poll2, webhookRun]);
+
+      expect(initialResult).toBeDefined();
+      expect(poll1Result.worker).toBeDefined();
+      expect(poll2Result.worker).toBeDefined();
+      expect(webhookResult).toBeDefined();
+      expect(getJob(hungJob.id)?.status).toBe('queued');
+
+      // Verify activePollCycles returned to zero and setFeedFetchSettledHandler resumes rescheduling:
+      // calling pollFeeds again should settle cleanly and trigger the settled handler.
+      setFeedFetchSettledHandler(() => {
+        settledCalls.push(Date.now());
+      });
+      await runDueJobs({ maxJobs: 2 });
+      expect(settledCalls.length).toBeGreaterThanOrEqual(1);
+
+      // Also verify poller's own setFeedFetchSettledHandler reschedules after recovery.
+      stopPolling();
+      startPolling();
+      expect(vi.getTimerCount()).toBeGreaterThan(0);
+
+      // Reject the detached hung promise AFTER runDueJobs has already resolved.
+      rejectHungAi(new Error('late detached timeout'));
+      await vi.advanceTimersByTimeAsync(0);
+      await Promise.resolve();
+
+      expect(unhandledRejections).toEqual([]);
+
+      // Subsequent runDueJobs calls succeed and can process the requeued AI job once due.
+      const recoveredRow = getJob(hungJob.id);
+      expect(recoveredRow?.status).toBe('queued');
+      const retryDueAt = (recoveredRow?.scheduledAt ?? Date.now()) + 1_000;
+      vi.setSystemTime(retryDueAt);
+      const followUpRun = await runDueJobs({ maxJobs: 4 });
+      expect(followUpRun.completed).toBeGreaterThanOrEqual(1);
+      expect(getJob(hungJob.id)?.status).toBe('completed');
+    } finally {
+      stopPolling();
+      setFeedFetchSettledHandler(null);
+      process.off('unhandledRejection', onUnhandledRejection);
+      vi.useRealTimers();
+    }
+  });
+
+  it('wakes a parked worker via the lease timer for a single hung job without an external wakeActiveWorker call', async () => {
+    const { AI_PROCESS_LEASE_MS, enqueueAiProcess, getJob, runDueJobs } =
+      await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+
+    vi.useFakeTimers();
+    const baseNow = Date.UTC(2026, 5, 2, 12, 0, 0);
+    vi.setSystemTime(baseNow);
+
+    const unhandledRejections: unknown[] = [];
+    const onUnhandledRejection = (reason: unknown) => {
+      unhandledRejections.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandledRejection);
+
+    let rejectHung!: (reason?: unknown) => void;
+    const hungPromise = new Promise<void>((_resolve, reject) => {
+      rejectHung = reject;
+    });
+
+    try {
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+         VALUES ('feed-single-hung', 'https://single-hung.example/rss', 'Single Hung Feed', 1, ?, ?)`,
+      ).run(baseNow, baseNow);
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, published_at, fetched_at, created_at, updated_at)
+         VALUES ('art-single-hung', 'feed-single-hung', 'https://single-hung.example/a1', 'Single Hung Article', 'Body text for single hung AI job.', '<p>Body text for single hung AI job.</p>', 'feed', ?, ?, ?, ?)`,
+      ).run(baseNow, baseNow, baseNow, baseNow);
+
+      const job = enqueueAiProcess('art-single-hung', {
+        feedId: 'feed-single-hung',
+        now: baseNow,
+      })!;
+
+      aiMocks.processArticle.mockImplementationOnce(async () => {
+        await hungPromise;
+      });
+
+      const runPromise = runDueJobs({ maxJobs: 4 });
+      await vi.advanceTimersByTimeAsync(0);
+
+      // No other active tasks and no external wakeActiveWorker call; advancing past
+      // AI_PROCESS_LEASE_MS must trigger the parked lease timer, recover the job, detach
+      // the promise, and exit runDueJobs cleanly.
+      await vi.advanceTimersByTimeAsync(AI_PROCESS_LEASE_MS + 100);
+      const result = await runPromise;
+
+      expect(result.recovered.jobsRequeued).toBe(1);
+      expect(getJob(job.id)?.status).toBe('queued');
+
+      rejectHung(new Error('late rejection after single-job lease recovery'));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(unhandledRejections).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandledRejection);
+      vi.useRealTimers();
+    }
+  });
+
+  it('extends jevBudget on wakeActiveWorker so a 5th queued jev_process job completes after DEFAULT_JEV_JOBS_PER_RUN', async () => {
+    const {
+      DEFAULT_JEV_JOBS_PER_RUN,
+      enqueueAiProcess,
+      enqueueJevProcess,
+      getJob,
+      runDueJobs,
+      wakeActiveWorker,
+    } = await import('./job-queue');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+
+    const now = Date.now();
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+       VALUES ('feed-jev-budget', 'https://jev-budget.example/rss', 'Jev Budget Feed', 1, ?, ?)`,
+    ).run(now, now);
+
+    // Insert 1 AI article (already Jev-scored) to keep the worker active while 5 Jev jobs run.
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, jev_score, published_at, fetched_at, created_at, updated_at)
+       VALUES ('art-jev-holder', 'feed-jev-budget', 'https://jev-budget.example/holder', 'Holder', 'Holder body text', '<p>Holder body text</p>', 'feed', 0.5, ?, ?, ?, ?)`,
+    ).run(now, now, now, now);
+
+    const jevJobIds: string[] = [];
+    for (let i = 1; i <= DEFAULT_JEV_JOBS_PER_RUN + 1; i++) {
+      const articleId = `art-jev-budget-${i}`;
+      db.prepare(
+        `INSERT INTO articles (id, feed_id, url, title, summary, content, body_origin, jev_score, published_at, fetched_at, created_at, updated_at)
+         VALUES (?, 'feed-jev-budget', ?, ?, 'Jev article body', '<p>Jev article body</p>', 'feed', NULL, ?, ?, ?, ?)`,
+      ).run(
+        articleId,
+        `https://jev-budget.example/a${i}`,
+        `Jev Article ${i}`,
+        now - i * 1_000,
+        now,
+        now,
+        now,
+      );
+      db.prepare(
+        `INSERT INTO article_ai_metadata (id, article_id, summary, analysis_status, processed_at, created_at)
+         VALUES (?, ?, 'Ready for Jev', 'ready', ?, ?)`,
+      ).run(`meta-jev-budget-${i}`, articleId, now, now);
+      if (i <= DEFAULT_JEV_JOBS_PER_RUN) {
+        const jevJob = enqueueJevProcess(articleId, {
+          feedId: 'feed-jev-budget',
+          now,
+        })!;
+        jevJobIds.push(jevJob.id);
+      }
+    }
+
+    enqueueAiProcess('art-jev-holder', {
+      feedId: 'feed-jev-budget',
+      now,
+    });
+
+    let releaseHolder!: () => void;
+    const holderGate = new Promise<void>((resolve) => {
+      releaseHolder = resolve;
+    });
+    aiMocks.processArticle.mockImplementationOnce(async () => {
+      await holderGate;
+    });
+
+    const processedJevArticles: string[] = [];
+    let wokeOnce = false;
+    let fifthJobId = '';
+    jevMocks.processJevArticle.mockImplementation(
+      async (...args: unknown[]) => {
+        const articleId = String(args[0] ?? '');
+        processedJevArticles.push(articleId);
+        db.prepare('UPDATE articles SET jev_score = 0.75 WHERE id = ?').run(
+          articleId,
+        );
+        if (processedJevArticles.length === DEFAULT_JEV_JOBS_PER_RUN) {
+          setTimeout(() => {
+            if (wokeOnce) return;
+            wokeOnce = true;
+            const fifthJob = enqueueJevProcess(
+              `art-jev-budget-${DEFAULT_JEV_JOBS_PER_RUN + 1}`,
+              { feedId: 'feed-jev-budget', now },
+            )!;
+            fifthJobId = fifthJob.id;
+            // Before waking, the 5th job must remain queued because jevBudget (4) is exhausted.
+            expect(getJob(fifthJobId)?.status).toBe('queued');
+            expect(wakeActiveWorker({ maxJobs: 16 })).toBe(true);
+          }, 10);
+        } else if (
+          processedJevArticles.length ===
+          DEFAULT_JEV_JOBS_PER_RUN + 1
+        ) {
+          releaseHolder();
+        }
+      },
+    );
+
+    const runPromise = runDueJobs({
+      now,
+      maxJobs: 16,
+    });
+
+    await runPromise;
+
+    expect(wokeOnce).toBe(true);
+    expect(fifthJobId).toBeTruthy();
+    expect(processedJevArticles).toHaveLength(DEFAULT_JEV_JOBS_PER_RUN + 1);
+    for (const jobId of [...jevJobIds, fifthJobId]) {
+      expect(getJob(jobId)?.status).toBe('completed');
     }
   });
 });
