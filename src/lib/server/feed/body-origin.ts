@@ -1,11 +1,6 @@
 import { stripHtml } from '#lib/server/normalization.ts';
 
-export const ARTICLE_BODY_ORIGINS = [
-  'empty',
-  'summary',
-  'full',
-  'crawled',
-] as const;
+const ARTICLE_BODY_ORIGINS = ['empty', 'summary', 'full', 'crawled'] as const;
 
 export type ArticleBodyOrigin = (typeof ARTICLE_BODY_ORIGINS)[number];
 
@@ -321,10 +316,8 @@ export function isArticleBodyOrigin(
   value: unknown,
 ): value is ArticleBodyOrigin {
   return (
-    value === 'empty' ||
-    value === 'summary' ||
-    value === 'full' ||
-    value === 'crawled'
+    typeof value === 'string' &&
+    (ARTICLE_BODY_ORIGINS as readonly string[]).includes(value)
   );
 }
 
@@ -333,7 +326,7 @@ export function isArticleBodyOrigin(
  * `content_source` values `'extracted'`, `'feed'`, `'feed_full'`,
  * `'feed_summary'`, and `'feed_excerpt'`) into `ArticleBodyOrigin`.
  */
-export function normalizeLegacyBodyOrigin(
+function normalizeLegacyBodyOrigin(
   origin: unknown,
   summary?: unknown,
   content?: unknown,
@@ -359,23 +352,6 @@ export function normalizeLegacyBodyOrigin(
       : 'summary';
   }
   return null;
-}
-
-export function hasStoredArticleBody(
-  content: unknown,
-  summary?: unknown,
-): boolean {
-  if (typeof content === 'string' && content.length > 0) {
-    if (stripHtml(content).length > 0 || RICH_MEDIA_RE.test(content)) {
-      return true;
-    }
-  }
-  if (typeof summary === 'string' && summary.length > 0) {
-    if (stripHtml(summary).length > 0) {
-      return true;
-    }
-  }
-  return false;
 }
 
 export function inferBodyOriginFromText(

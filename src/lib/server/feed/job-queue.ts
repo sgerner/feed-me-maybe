@@ -53,8 +53,6 @@ import {
 } from '#lib/server/ranking-freshness.ts';
 import { broadcast } from '#lib/server/realtime.ts';
 
-export { hasInteractiveCrawlUpgrade } from '#lib/server/ai/eligibility.ts';
-
 export const FEED_FETCH_JOB_TYPE = 'feed_fetch';
 export const ARTICLE_CRAWL_JOB_TYPE = 'article_crawl';
 export const AI_PROCESS_JOB_TYPE = 'ai_process';
@@ -64,34 +62,34 @@ export const WEBHOOK_DELIVER_JOB_TYPE = 'webhook_deliver';
 export const DEFAULT_FEED_FETCH_MAX_ATTEMPTS = 4;
 const MAX_CONCURRENT_FEED_FETCHES = 3;
 export const DEFAULT_ARTICLE_CRAWL_MAX_ATTEMPTS = 3;
-export const DEFAULT_FEED_CRAWL_BACKFILL_LIMIT = 25;
+const DEFAULT_FEED_CRAWL_BACKFILL_LIMIT = 25;
 export const MAX_CONCURRENT_ARTICLE_CRAWLS = 3;
-export const DEFAULT_ARTICLE_CRAWL_QUEUE_CAPACITY = 8;
-export const DEFAULT_ARTICLE_CRAWL_BACKFILL_BATCH_SIZE = 8;
-export const ARTICLE_CRAWL_BATCH_STAGGER_MS = 2_000;
+const DEFAULT_ARTICLE_CRAWL_QUEUE_CAPACITY = 8;
+const DEFAULT_ARTICLE_CRAWL_BACKFILL_BATCH_SIZE = 8;
+const ARTICLE_CRAWL_BATCH_STAGGER_MS = 2_000;
 export const ARTICLE_CRAWL_TRANSIENT_COOLDOWN_MS = 5 * 60 * 1000;
 export const MAX_MANUAL_CRAWL_RETRY_BATCH = 25;
 export const MAX_MANUAL_JEV_RETRY_BATCH = 25;
 export const DEFAULT_AI_PROCESS_MAX_ATTEMPTS = 3;
 export const DEFAULT_AI_QUEUE_CAPACITY = 25;
 export const DEFAULT_AI_BACKFILL_BATCH_SIZE = 25;
-export const DEFAULT_JEV_PROCESS_MAX_ATTEMPTS = 4;
+const DEFAULT_JEV_PROCESS_MAX_ATTEMPTS = 4;
 export const DEFAULT_WEBHOOK_DELIVER_MAX_ATTEMPTS = 4;
 const MAX_CONCURRENT_WEBHOOK_DELIVERIES = 4;
 export const DEFAULT_JEV_QUEUE_CAPACITY = 4;
-export const DEFAULT_JEV_BACKFILL_BATCH_SIZE = 4;
+const DEFAULT_JEV_BACKFILL_BATCH_SIZE = 4;
 export const DEFAULT_JEV_JOBS_PER_RUN = 4;
 export const FEED_FETCH_LEASE_MS = 10 * 60 * 1000;
 export const ARTICLE_CRAWL_LEASE_MS = 2 * 60 * 1000;
 export const AI_PROCESS_LEASE_MS = 5 * 60 * 1000;
 export const JEV_PROCESS_LEASE_MS = 5 * 60 * 1000;
 export const WEBHOOK_DELIVER_LEASE_MS = 2 * 60 * 1000;
-export const DEFAULT_RETRY_BASE_MS = 30 * 1000;
+const DEFAULT_RETRY_BASE_MS = 30 * 1000;
 export const MAX_RETRY_DELAY_MS = DEFAULT_MAX_RETRY_DELAY_MS;
 const FAILED_JEV_BACKFILL_COOLDOWN_MS = MAX_RETRY_DELAY_MS;
 export const FAILED_AI_BACKFILL_COOLDOWN_MS = MAX_RETRY_DELAY_MS;
 
-export type JobStatus = 'queued' | 'processing' | 'completed' | 'failed';
+type JobStatus = 'queued' | 'processing' | 'completed' | 'failed';
 
 export type FeedFetchJobPayload = {
   feedId: string;
@@ -118,7 +116,7 @@ export function getArticleCrawlBatchDelayMs(batchIndex: number): number {
   );
 }
 
-export function getArticleCrawlJobCooldownUntil(
+function getArticleCrawlJobCooldownUntil(
   resultRaw: string | Record<string, unknown> | null | undefined,
   completedAt: number | null | undefined,
 ): number | null {
@@ -218,7 +216,7 @@ export type AiProcessJobPayload = {
   interactive?: boolean;
 };
 
-export type JevProcessJobPayload = {
+type JevProcessJobPayload = {
   articleId: string;
   feedId?: string;
   backfill?: boolean;
@@ -226,14 +224,14 @@ export type JevProcessJobPayload = {
   feedback?: boolean;
 };
 
-export type WebhookDeliverJobPayload = {
+type WebhookDeliverJobPayload = {
   deliveryId: string;
   webhookId: string;
   replay?: boolean;
   feedId?: undefined;
 };
 
-export type JobPayload =
+type JobPayload =
   | FeedFetchJobPayload
   | ArticleCrawlJobPayload
   | AiProcessJobPayload
@@ -313,9 +311,6 @@ export type CrawlBatchClaimState = {
   processedByFeed: Map<string, number>;
   crawlBudget: number;
 };
-
-export type AppModeArticleCrawlDecision =
-  'extract_queued' | 'extract_missing' | 'skip';
 
 type DbConnection = ReturnType<typeof getDb>;
 
@@ -5606,67 +5601,6 @@ export function retryFailedArticleCrawlsForFeed(
   });
 }
 
-export function shouldExtractArticleCrawlInAppMode(
-  articleId: string,
-  now = Date.now(),
-  db: DbConnection = getDb(),
-): AppModeArticleCrawlDecision {
-  const row = db
-    .prepare(
-      `
-        SELECT status, result, completed_at
-        FROM jobs
-        WHERE type = 'article_crawl'
-          AND CASE WHEN json_valid(payload) = 1
-                   THEN json_extract(payload, '$.articleId') END = ?
-        ORDER BY CASE status
-                   WHEN 'processing' THEN 0
-                   WHEN 'queued' THEN 1
-                   ELSE 2
-                 END ASC,
-                 COALESCE(completed_at, started_at, created_at) DESC,
-                 created_at DESC,
-                 rowid DESC
-        LIMIT 1
-      `,
-    )
-    .get(articleId) as
-    | {
-        status: string;
-        result: string | null;
-        completed_at: number | null;
-      }
-    | undefined;
-
-  if (!row) return 'extract_missing';
-
-  const result = parseJsonObject(row.result);
-  if (row.status === 'processing') {
-    return 'skip';
-  }
-  if (row.status === 'queued') {
-    const retryAt = parseRetryAt(result.retryAt);
-    return retryAt !== undefined && retryAt > now ? 'skip' : 'extract_queued';
-  }
-  if (row.status === 'completed') {
-    return result.status === 'skipped' ? 'extract_missing' : 'skip';
-  }
-  if (row.status === 'failed') {
-    if (result.permanent === true || result.retryable === false) {
-      return 'skip';
-    }
-    if (result.retryable === true) {
-      const retryFloor = Math.max(
-        parseRetryAt(result.retryAt) ?? 0,
-        parseRetryAt(result.cooldownUntil) ?? 0,
-      );
-      return retryFloor > now ? 'skip' : 'extract_missing';
-    }
-    return 'skip';
-  }
-  return 'extract_missing';
-}
-
 export function enqueueFeedCrawlBackfill(
   feedId: string,
   options: { limit?: number; now?: number; db?: Database.Database } = {},
@@ -9529,7 +9463,7 @@ function completeJob(
   return { settled: true, upgraded: result.upgraded === true };
 }
 
-export class FeedJobError extends Error {
+class FeedJobError extends Error {
   readonly permanent: boolean;
   readonly retryAt?: number;
   readonly httpStatus?: number;
