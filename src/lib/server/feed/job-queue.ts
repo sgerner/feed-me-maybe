@@ -38,6 +38,7 @@ import {
   markTrackedReadyRowsWithChangedPromptsStale,
   serializePromptSnapshotModelScope,
 } from '#lib/server/ai/prompt-snapshots.ts';
+import * as aiRuntime from '#lib/server/ai/runtime.ts';
 import {
   getConfiguredAiModelScope,
   isAiProcessingConfigured,
@@ -307,6 +308,7 @@ export type AiProcessJobPayload = {
   feedId?: string;
   aiBackfillRecovery?: boolean;
   interactive?: boolean;
+  manual?: boolean;
   secretFingerprint?: string;
 };
 
@@ -7758,6 +7760,7 @@ export type AiRetryBatchCandidate = {
   articleId: string;
   feedId?: string;
   interactive?: boolean;
+  manual?: boolean;
 };
 
 export function enqueueAiRetryBatch(
@@ -7881,6 +7884,7 @@ export function enqueueAiRetryBatch(
         articleId: item.articleId,
         ...(resolvedFeedId ? { feedId: resolvedFeedId } : {}),
         ...(includeInteractive ? { interactive: true } : {}),
+        ...(item.manual ? { manual: true } : {}),
       });
       queuedIds.push(item.articleId);
       if (queuedIds.length >= maxQueued) break;
@@ -9295,6 +9299,11 @@ export function getNextQueuedJobAt(now = Date.now()): number | null {
   clampQueuedJobSchedules(db, now);
   const rankingProviderConfigured = isRankingProviderConfigured();
   const aiConfigured = isAiProcessingConfigured();
+  const manualAiConfigured =
+    'isManualAiConfigured' in aiRuntime &&
+    typeof aiRuntime.isManualAiConfigured === 'function'
+      ? aiRuntime.isManualAiConfigured()
+      : aiConfigured;
   const aiCooldown = getProviderCooldown(AI_PROCESS_JOB_TYPE, db, now);
   const jevCooldown = getProviderCooldown(JEV_PROCESS_JOB_TYPE, db, now);
   const row = db
@@ -9321,7 +9330,15 @@ export function getNextQueuedJobAt(now = Date.now()): number | null {
           FROM jobs
           WHERE status = 'queued' AND attempts < max_attempts
             AND (? = 1 OR type != ?)
-            AND (? = 1 OR type != ?)
+            AND (
+              ? = 1
+              OR type != ?
+              OR (
+                ? = 1
+                AND json_valid(jobs.payload) = 1
+                AND json_extract(jobs.payload, '$.manual') = 1
+              )
+            )
             AND (
               type != ?
               OR NOT EXISTS (
@@ -9483,6 +9500,7 @@ export function getNextQueuedJobAt(now = Date.now()): number | null {
       JEV_PROCESS_JOB_TYPE,
       aiConfigured ? 1 : 0,
       AI_PROCESS_JOB_TYPE,
+      manualAiConfigured ? 1 : 0,
       FEED_FETCH_JOB_TYPE,
       FEED_FETCH_JOB_TYPE,
       FEED_FETCH_JOB_TYPE,
@@ -9676,12 +9694,17 @@ export function claimNextJob(
   const allowCrawl = options.allowCrawl !== false;
   const allowWebhook = options.allowWebhook !== false;
   const aiConfigured = isAiProcessingConfigured();
+  const manualAiConfigured =
+    'isManualAiConfigured' in aiRuntime &&
+    typeof aiRuntime.isManualAiConfigured === 'function'
+      ? aiRuntime.isManualAiConfigured()
+      : aiConfigured;
+  const aiCooldownReady =
+    getProviderCooldown(AI_PROCESS_JOB_TYPE, db, now) <= now;
   const jevReady =
     allowJev && getProviderCooldown(JEV_PROCESS_JOB_TYPE, db, now) <= now;
-  const aiReady =
-    allowAi &&
-    getProviderCooldown(AI_PROCESS_JOB_TYPE, db, now) <= now &&
-    aiConfigured;
+  const aiReady = allowAi && aiCooldownReady && aiConfigured;
+  const manualAiReady = allowAi && aiCooldownReady && manualAiConfigured;
 
   const claimTx = db.transaction(() => {
     if (allowFeed) {
@@ -9931,7 +9954,11 @@ export function claimNextJob(
       }
     }
 
-    if (!chosenRow && !options.jobId && (aiReady || jevReady)) {
+    if (
+      !chosenRow &&
+      !options.jobId &&
+      (aiReady || manualAiReady || jevReady)
+    ) {
       type ScoringCandidateRow = RawJobRow & {
         job_rowid: number;
         resolved_feed_id: string;
@@ -9986,7 +10013,15 @@ export function claimNextJob(
                 AND j.attempts < j.max_attempts
                 AND j.type NOT IN (?, ?, ?)
                 AND (? = 1 OR j.type != ?)
-                AND (? = 1 OR j.type != ?)
+                AND (
+                  ? = 1
+                  OR j.type != ?
+                  OR (
+                    ? = 1
+                    AND json_valid(j.payload) = 1
+                    AND json_extract(j.payload, '$.manual') = 1
+                  )
+                )
                 AND (
                   j.type NOT IN (?, ?)
                   OR (
@@ -10062,6 +10097,7 @@ export function claimNextJob(
           JEV_PROCESS_JOB_TYPE,
           aiReady ? 1 : 0,
           AI_PROCESS_JOB_TYPE,
+          manualAiReady ? 1 : 0,
           AI_PROCESS_JOB_TYPE,
           JEV_PROCESS_JOB_TYPE,
           ARTICLE_CRAWL_JOB_TYPE,
@@ -10907,15 +10943,21 @@ async function executeJob(
     if (!articleId) throw new Error('AI process job is missing articleId');
     const interactive =
       payload.interactive === true || payload.interactive === 1;
+    const manual = payload.manual === true || payload.manual === 1;
     const db = getDb();
     if (!canAnalyzeExistingArticle(articleId, { interactive, db })) {
       settlePendingAiMetadataAsSkipped(articleId, getJobNow(), db);
       return { articleId, processed: false, skipped: true };
     }
     const { processArticle } = await import('#lib/server/ai/processor.ts');
-    const telemetry = interactive
-      ? await processArticle(articleId, { interactive: true })
-      : await processArticle(articleId);
+    const processOptions = {
+      ...(interactive ? { interactive: true } : {}),
+      ...(manual ? { manual: true } : {}),
+    };
+    const telemetry =
+      Object.keys(processOptions).length > 0
+        ? await processArticle(articleId, processOptions)
+        : await processArticle(articleId);
     const settledAt = getJobNow();
     clampRankingRefreshQueueNotBefore(db, articleId, settledAt);
     const metaRow = db

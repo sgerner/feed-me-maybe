@@ -840,6 +840,7 @@ export function broadcastArticleUpdated(payload: {
   content?: string;
   imageUrl?: string;
   bodyOrigin?: string;
+  aiSummary?: string | null;
   error?: string;
   retryable?: boolean;
 }): void {

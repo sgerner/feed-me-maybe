@@ -10,6 +10,7 @@ export type ArticleUpdatedEventDetail = {
   bodyOrigin?: string | null;
   content?: string | null;
   imageUrl?: string | null;
+  aiSummary?: string | null;
   error?: string | null;
   retryable?: boolean;
 };
@@ -54,6 +55,11 @@ export function parseArticleUpdatedPayload(
     ...(typeof candidate.imageUrl === 'string'
       ? { imageUrl: candidate.imageUrl }
       : {}),
+    ...(typeof candidate.aiSummary === 'string'
+      ? { aiSummary: candidate.aiSummary }
+      : candidate.aiSummary === null
+        ? { aiSummary: null }
+        : {}),
     ...(typeof candidate.error === 'string' ? { error: candidate.error } : {}),
     ...(typeof candidate.retryable === 'boolean'
       ? { retryable: candidate.retryable }

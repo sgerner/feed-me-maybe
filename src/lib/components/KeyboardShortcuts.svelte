@@ -120,6 +120,10 @@
                     : 'Fetch full or archived text',
             },
             { key: '[', description: 'Toggle table of contents' },
+            {
+              key: 'Shift+G',
+              description: 'Summarize or regenerate AI summary',
+            },
             { key: 'p', description: 'Listen, pause, or resume speech' },
             { key: 'Shift+P', description: 'Stop speech playback' },
             { key: ',', description: 'Decrease speech speed' },

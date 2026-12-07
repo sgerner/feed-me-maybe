@@ -8,6 +8,7 @@ import {
   getAiConfigRevision,
   parseAiConfigRevision,
 } from '#lib/server/ai/config-revision.ts';
+import * as aiRuntime from '#lib/server/ai/runtime.ts';
 import { getConfiguredAiClient } from '#lib/server/ai/runtime.ts';
 import { parseLlmJsonObject } from '#lib/server/ai/client.ts';
 import { ProviderHttpError } from '#lib/server/ai/provider-error.ts';
@@ -762,9 +763,10 @@ function hashArticles(
 
 function getAiCacheState(
   db: ReturnType<typeof getDb>,
-  options: { skipCredentialDecryption?: boolean } = {},
+  options: { skipCredentialDecryption?: boolean; allowManualAi?: boolean } = {},
 ): {
   enabled: boolean;
+  manualEnabled: boolean;
   credentialsUnreadable: boolean;
   revision: number;
   signature: string;
@@ -800,7 +802,7 @@ function getAiCacheState(
     config?.api_key_encrypted?.trim() && config?.api_key_nonce?.trim(),
   );
   const credentialsUnreadable = Boolean(
-    aiEnabledSetting &&
+    (aiEnabledSetting || options.allowManualAi) &&
     config &&
     !options.skipCredentialDecryption &&
     isProviderCredentialsUnreadable(
@@ -808,17 +810,16 @@ function getAiCacheState(
       config.api_key_nonce,
     ),
   );
-  const enabled =
-    aiEnabledSetting &&
-    (options.skipCredentialDecryption
-      ? Boolean(config) &&
-        (hasStoredEncryptedCredentials ||
-          isLoopbackUrl(config?.custom_base_url))
-      : hasUsableProviderAuth(
-          config?.api_key_encrypted,
-          config?.api_key_nonce,
-          config?.custom_base_url,
-        ));
+  const hasUsableCredentials = options.skipCredentialDecryption
+    ? Boolean(config) &&
+      (hasStoredEncryptedCredentials || isLoopbackUrl(config?.custom_base_url))
+    : hasUsableProviderAuth(
+        config?.api_key_encrypted,
+        config?.api_key_nonce,
+        config?.custom_base_url,
+      );
+  const enabled = aiEnabledSetting && hasUsableCredentials;
+  const manualEnabled = hasUsableCredentials;
   const normalizedBaseUrl = (config?.custom_base_url ?? '')
     .trim()
     .replace(/\/+$/, '');
@@ -844,6 +845,7 @@ function getAiCacheState(
 
   return {
     enabled,
+    manualEnabled,
     credentialsUnreadable,
     revision,
     signature: JSON.stringify({
@@ -3505,7 +3507,9 @@ export async function getWeeklyDigestArticles(
     windowEndLabel,
     now,
   );
-  const aiState = getAiCacheState(db);
+  const aiState = getAiCacheState(db, { allowManualAi: forceRefresh });
+  const allowAiSynthesis =
+    aiState.enabled || (forceRefresh && aiState.manualEnabled);
   const signature = hashArticles(
     promptCandidate.includedArticles,
     clusterLookup(clusters),
@@ -3602,19 +3606,25 @@ export async function getWeeklyDigestArticles(
 
   const startedRevision = aiState.revision;
   const startedConfigRevision = aiState.configRevision;
-  const flightKey = `${activeCacheKey}:${aiState.enabled ? `ai:rev-${startedConfigRevision}` : `heuristic:rev-${startedRevision}`}:${signature}`;
+  const flightKey = `${activeCacheKey}:${allowAiSynthesis ? `ai:rev-${startedConfigRevision}` : `heuristic:rev-${startedRevision}`}:${signature}`;
   const runGeneration = async (
     flightController: AbortController,
   ): Promise<WeeklyDigestResult> => {
     let digestClient: Awaited<ReturnType<typeof getConfiguredAiClient>> = null;
     if (
       !isEmptyWindow &&
-      aiState.enabled &&
+      allowAiSynthesis &&
       getAiConfigRevision(db) === startedRevision &&
       getProviderCooldown(AI_PROCESS_JOB_TYPE, db, now) <= now
     ) {
       try {
-        digestClient = await getConfiguredAiClient();
+        digestClient =
+          !aiState.enabled &&
+          forceRefresh &&
+          'getManualAiClient' in aiRuntime &&
+          typeof aiRuntime.getManualAiClient === 'function'
+            ? await aiRuntime.getManualAiClient()
+            : await getConfiguredAiClient();
       } catch (error) {
         if (flightController.signal.aborted) {
           throw flightController.signal.reason instanceof Error
@@ -3644,7 +3654,7 @@ export async function getWeeklyDigestArticles(
       digestClient,
       startedRevision,
       flightController.signal,
-      aiState.enabled ? startedConfigRevision : undefined,
+      allowAiSynthesis ? startedConfigRevision : undefined,
     );
     if (flightController.signal.aborted) {
       throw flightController.signal.reason instanceof Error
@@ -3677,7 +3687,7 @@ export async function getWeeklyDigestArticles(
         windowDays,
         false,
         now,
-        aiState.enabled,
+        allowAiSynthesis,
         candidateAiGenerated,
         inclusionCounts,
         clusters,
@@ -3694,7 +3704,7 @@ export async function getWeeklyDigestArticles(
       .transaction(() => {
         const configStillCurrent =
           getAiConfigRevision(db) === startedRevision &&
-          (!aiState.enabled ||
+          (!allowAiSynthesis ||
             isAiConfigRevisionCurrent(db, startedConfigRevision));
         const latestHistory = loadHistory(db);
         if (!configStillCurrent) {
@@ -3748,8 +3758,8 @@ export async function getWeeklyDigestArticles(
             raw: persistedRaw,
             source,
             revision: startedRevision,
-            aiAttempted: aiState.enabled,
-            ...(aiState.enabled && source === 'fallback'
+            aiAttempted: allowAiSynthesis,
+            ...(allowAiSynthesis && source === 'fallback'
               ? { aiConfigRevision: startedConfigRevision }
               : {}),
           },

@@ -1576,4 +1576,54 @@ describe('/articles/[id]/+page.server load', () => {
       archiveSpy.mockRestore();
     }
   });
+
+  it('exposes canSummarize based on usable provider credentials while keeping reader-open auto-queueing gated on ai_enabled', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { encrypt } = await import('#lib/server/ai/crypto.ts');
+    const { load } = await import('./+page.server');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+       VALUES ('feed-can-summarize', 'https://can-summarize.example/rss', 'Can Summarize Feed', 1, ?, ?)`,
+    ).run(now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, summary, content, published_at, fetched_at, read, created_at, updated_at)
+       VALUES ('art-can-summarize', 'feed-can-summarize', 'https://can-summarize.example/1', 'Article Title', 'Summary text', '<p>Full readable body text for summarization.</p>', ?, ?, 0, ?, ?)`,
+    ).run(now, now, now, now);
+
+    // Without provider credentials: canSummarize is false
+    const withoutCreds = (await load({
+      params: { id: 'art-can-summarize' },
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/articles/art-can-summarize'),
+    } as never)) as { canSummarize: boolean };
+    expect(withoutCreds.canSummarize).toBe(false);
+
+    // With provider credentials and ai_enabled = 'false': canSummarize is true, but no auto-queued ai_process job
+    const creds = encrypt(JSON.stringify({ OPENAI_API_KEY: 'sk-reader-test' }));
+    db.prepare(
+      `INSERT INTO provider_configs
+         (id, provider_id, model_id, api_key_encrypted, api_key_nonce, custom_base_url, enabled, created_at, updated_at)
+       VALUES ('cfg-reader-paused', 'openai', 'gpt-4o-mini', ?, ?, NULL, 1, ?, ?)`,
+    ).run(creds.encrypted, creds.nonce, now, now);
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('ai_enabled', 'false', ?)",
+    ).run(now);
+
+    const withPausedCreds = (await load({
+      params: { id: 'art-can-summarize' },
+      locals: { sessionId: 'sess-1' },
+      url: new URL('http://localhost/articles/art-can-summarize'),
+    } as never)) as { canSummarize: boolean };
+    expect(withPausedCreds.canSummarize).toBe(true);
+
+    const queuedAiJobs = db
+      .prepare(
+        "SELECT COUNT(*) AS count FROM jobs WHERE type = 'ai_process' AND json_extract(payload, '$.articleId') = 'art-can-summarize'",
+      )
+      .get() as { count: number };
+    expect(queuedAiJobs.count).toBe(0);
+  });
 });

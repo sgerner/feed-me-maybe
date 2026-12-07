@@ -315,15 +315,6 @@ export const POST: RequestHandler = async ({ request, locals }) => {
 
   if (body.retryFailed === true && Object.keys(body).length === 1) {
     const db = getDb();
-    const enabled = db
-      .prepare("SELECT value FROM app_settings WHERE key = 'ai_enabled'")
-      .get() as { value: string } | undefined;
-    if (enabled?.value === 'false') {
-      return Response.json(
-        { error: 'Enable background AI processing before retrying.' },
-        { status: 409 },
-      );
-    }
 
     const activeConfig = db
       .prepare(
@@ -598,6 +589,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
           retryBatchItems.push({
             articleId: article.article_id,
             feedId: article.feed_id,
+            manual: true,
             ...(interactive && isHiddenUnsaved ? { interactive: true } : {}),
           });
           if (retryBatchItems.length >= 25) break;

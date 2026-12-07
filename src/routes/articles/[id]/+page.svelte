@@ -251,6 +251,7 @@
       archiveFailed?: boolean;
       markedReadOnOpen?: boolean;
       crawlStatus?: ReaderCrawlStatus;
+      canSummarize?: boolean;
       previousServerStateAt?: number | null;
       serverStateAt?: number | null;
       previousServerRevision?: number;
@@ -403,6 +404,11 @@
   let fetchingContent = $state(false);
   let fetchContentError = $state('');
   let fetchContentUnauthorized = $state(false);
+  let summarizing = $state(false);
+  let summarizeError = $state('');
+  let summarizeUnauthorized = $state(false);
+  let lastSummarizeForce = $state(false);
+  let summarizeController: AbortController | null = null;
   const readerSignInHref = $derived(
     buildSignInHref(page.url.pathname, page.url.search, page.url.hash),
   );
@@ -664,6 +670,24 @@
       : bodyUpgradedClientSide
         ? null
         : article.ai_summary,
+  );
+  const hasReadableArticleText = $derived(
+    Boolean(
+      stripHtmlToText(articleContent).trim() ||
+      stripHtmlToText(article.summary).trim(),
+    ),
+  );
+  const canManualSummarize = $derived(
+    Boolean(pageData.canSummarize) &&
+      mode !== 'iframe' &&
+      mode !== 'proxy' &&
+      hasReadableArticleText,
+  );
+  const hasStaleSummaryAfterUpgrade = $derived(
+    bodyUpgradedClientSide &&
+      canManualSummarize &&
+      !visibleAiSummary &&
+      Boolean(article.ai_summary),
   );
 
   let fontScale = $state(1);
@@ -1752,6 +1776,8 @@
       failedPrefetchKey = null;
       loadFullTextController?.abort();
       loadFullTextController = null;
+      summarizeController?.abort();
+      summarizeController = null;
       fetchedContent = null;
       fetchedAiSummary = undefined;
       crawledImageUrl = null;
@@ -1759,6 +1785,10 @@
       fetchingContent = false;
       fetchContentError = '';
       fetchContentUnauthorized = false;
+      summarizing = false;
+      summarizeError = '';
+      summarizeUnauthorized = false;
+      lastSummarizeForce = false;
       fullTextConfirmed = article.body_origin === 'crawled';
       archiveSnapshotConfirmed = false;
       fetchedArchiveUrl = null;
@@ -2082,6 +2112,15 @@
     detail: ArticleUpdatedEventDetail,
   ): Promise<void> {
     if (detail.articleId !== article.id) return;
+    if (typeof detail.aiSummary === 'string' && detail.aiSummary.trim()) {
+      fetchedAiSummary = detail.aiSummary;
+      summarizeError = '';
+      summarizeUnauthorized = false;
+      summarizing = false;
+      if (!detail.upgraded && !detail.content) {
+        return;
+      }
+    }
     if (detail.status === 'failed') {
       if (!hasLoadedFullText) {
         crawlStatus = 'failed';
@@ -2559,6 +2598,8 @@
       document.documentElement.style.removeProperty('--fmm-reader-more-offset');
       loadFullTextController?.abort();
       loadFullTextController = null;
+      summarizeController?.abort();
+      summarizeController = null;
       stopSpeech({ restoreFocus: false });
     };
   });
@@ -4569,6 +4610,21 @@
       return true;
     }
 
+    if (
+      event.shiftKey &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.altKey &&
+      event.key.toLowerCase() === 'g'
+    ) {
+      if (!canManualSummarize || lightboxOpen) return false;
+      event.preventDefault();
+      void summarizeArticle({
+        force: Boolean(visibleAiSummary) || bodyUpgradedClientSide,
+      });
+      return true;
+    }
+
     if (event.shiftKey) return false;
 
     const key = event.key;
@@ -5571,6 +5627,70 @@
     }
   }
 
+  async function summarizeArticle(options: { force?: boolean } = {}) {
+    if (summarizing || !canManualSummarize) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      summarizeError = 'You are offline. Reconnect to generate an AI summary.';
+      return;
+    }
+    const requestedId = article.id;
+    const force = options.force === true;
+    lastSummarizeForce = force;
+    summarizeController?.abort();
+    const controller = new AbortController();
+    summarizeController = controller;
+    summarizing = true;
+    summarizeError = '';
+    summarizeUnauthorized = false;
+
+    try {
+      const response = await fetchWithCsrf(
+        `/api/articles/${encodeURIComponent(requestedId)}/summarize`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ force }),
+          signal: controller.signal,
+        },
+      );
+      if (response.status === 401) {
+        markSessionExpired();
+        if (controller.signal.aborted || article.id !== requestedId) return;
+        summarizeUnauthorized = true;
+        summarizeError = 'Session expired — sign in to summarize this article.';
+        return;
+      }
+      const result = (await response.json().catch(() => ({}))) as {
+        ai_summary?: string | null;
+        error?: string;
+      };
+      if (controller.signal.aborted || article.id !== requestedId) return;
+      if (!response.ok) {
+        throw new Error(result.error || 'Could not generate AI summary.');
+      }
+      if (typeof result.ai_summary === 'string' && result.ai_summary.trim()) {
+        clearSessionExpired();
+        fetchedAiSummary = result.ai_summary;
+        summarizeError = '';
+      } else {
+        throw new Error('AI provider returned an empty summary.');
+      }
+    } catch (error) {
+      if (controller.signal.aborted || article.id !== requestedId) return;
+      summarizeError =
+        error instanceof Error && error.message
+          ? error.message
+          : 'Could not generate AI summary.';
+    } finally {
+      if (summarizeController === controller) {
+        summarizeController = null;
+      }
+      if (article.id === requestedId) {
+        summarizing = false;
+      }
+    }
+  }
+
   const iframeUrl = $derived(
     mode === 'proxy'
       ? `/api/proxy?url=${encodeURIComponent(primaryExternalHref)}`
@@ -5968,6 +6088,41 @@
             {showSummaryInstead ? 'Show full text' : 'Show feed summary'}
           </button>
         {/if}
+        {#if canManualSummarize}
+          <button
+            type="button"
+            data-summarize-article
+            class="btn preset-outlined-surface-300-700 inline-flex items-center gap-2 {summarizing
+              ? 'cursor-not-allowed opacity-65'
+              : ''}"
+            aria-disabled={summarizing}
+            aria-busy={summarizing}
+            onclick={(event) =>
+              runGuardedButtonClick(event, summarizing, () => {
+                void summarizeArticle({
+                  force: Boolean(visibleAiSummary) || bodyUpgradedClientSide,
+                });
+              })}
+            onkeydown={(event) => {
+              guardAriaDisabledKeydown(event, summarizing);
+            }}
+          >
+            {#if summarizing}
+              <span
+                class="inline-block h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-current border-t-transparent"
+                aria-hidden="true"
+              ></span>
+              <span>{visibleAiSummary ? 'Regenerating…' : 'Summarizing…'}</span>
+            {:else}
+              <span>Summarize</span>
+              <kbd
+                class="rounded border border-white/15 bg-white/5 px-1.5 py-0.5 font-mono text-[11px] opacity-75"
+              >
+                Shift+G
+              </kbd>
+            {/if}
+          </button>
+        {/if}
         {#if mode === 'app' && crawlStatus === 'pending' && !hasLoadedFullText && !fetchingContent}
           <p
             role="status"
@@ -6233,30 +6388,63 @@
         {/if}
 
         {#if visibleAiSummary}
-          <div
+          <section
+            data-ai-summary-card
             class="mb-6 border p-5"
             style="background: color-mix(in oklch, var(--color-secondary-500) 6%, transparent); border-color: color-mix(in oklch, var(--color-secondary-500) 15%, transparent); border-radius: 2px;"
           >
-            <div
-              class="mb-2 flex items-center gap-2 text-sm font-semibold"
-              style="color: var(--color-secondary-300);"
-            >
-              <svg
-                xmlns="http://www.w3.org/2000/svg"
-                width="16"
-                height="16"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2"
+            <div class="mb-2 flex items-center justify-between gap-3">
+              <div
+                class="flex items-center gap-2 text-sm font-semibold"
+                style="color: var(--color-secondary-300);"
               >
-                <path
-                  d="M12 2a10 10 0 1 0 10 10 4 4 0 0 1-5-5 4 4 0 0 1-5-5"
-                /><path d="M8.5 8.5v.01" /><path d="M16 15.5v.01" /><path
-                  d="M12 12v.01"
-                /><path d="M11 17v.01" /><path d="M7 14v.01" />
-              </svg>
-              AI Summary
+                <svg
+                  xmlns="http://www.w3.org/2000/svg"
+                  width="16"
+                  height="16"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  aria-hidden="true"
+                >
+                  <path
+                    d="M12 2a10 10 0 1 0 10 10 4 4 0 0 1-5-5 4 4 0 0 1-5-5"
+                  /><path d="M8.5 8.5v.01" /><path d="M16 15.5v.01" /><path
+                    d="M12 12v.01"
+                  /><path d="M11 17v.01" /><path d="M7 14v.01" />
+                </svg>
+                AI Summary
+              </div>
+              {#if canManualSummarize}
+                <button
+                  type="button"
+                  data-regenerate-summary
+                  class="btn btn-sm border px-2.5 py-1 text-xs font-medium transition-colors {summarizing
+                    ? 'cursor-not-allowed opacity-65'
+                    : 'hover:bg-white/[0.06]'}"
+                  style="border-color: color-mix(in oklch, var(--color-secondary-400) 35%, transparent); color: var(--color-secondary-200);"
+                  aria-disabled={summarizing}
+                  aria-busy={summarizing}
+                  onclick={(event) =>
+                    runGuardedButtonClick(event, summarizing, () => {
+                      void summarizeArticle({ force: true });
+                    })}
+                  onkeydown={(event) => {
+                    guardAriaDisabledKeydown(event, summarizing);
+                  }}
+                >
+                  {#if summarizing}
+                    <span
+                      class="inline-block h-3 w-3 shrink-0 animate-spin rounded-full border-2 border-current border-t-transparent"
+                      aria-hidden="true"
+                    ></span>
+                    <span>Regenerating…</span>
+                  {:else}
+                    Regenerate
+                  {/if}
+                </button>
+              {/if}
             </div>
             <div
               class="prose prose-sm prose-glass max-w-none leading-relaxed"
@@ -6271,6 +6459,95 @@
                 article.archive_url ?? undefined,
               )}
             </div>
+            {#if summarizeError}
+              <div
+                role="alert"
+                data-summarize-error
+                class="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-sm border px-3 py-2 text-xs"
+                style="color: var(--color-error-200); border-color: color-mix(in oklch, var(--color-error-400) 30%, transparent); background: color-mix(in oklch, var(--color-error-500) 12%, transparent);"
+              >
+                <span>{summarizeError}</span>
+                {#if summarizeUnauthorized}
+                  <a
+                    href={readerSignInHref}
+                    class="btn btn-sm preset-tonal-surface"
+                  >
+                    Sign in
+                  </a>
+                {:else}
+                  <button
+                    type="button"
+                    data-retry-summarize
+                    class="btn btn-sm preset-tonal-surface"
+                    onclick={() =>
+                      void summarizeArticle({ force: lastSummarizeForce })}
+                  >
+                    Retry
+                  </button>
+                {/if}
+              </div>
+            {/if}
+          </section>
+        {:else if summarizing}
+          <div
+            role="status"
+            aria-live="polite"
+            data-summarize-loading
+            class="mb-6 flex items-center gap-2.5 border px-4 py-3 text-sm"
+            style="background: color-mix(in oklch, var(--color-secondary-500) 6%, transparent); border-color: color-mix(in oklch, var(--color-secondary-500) 18%, transparent); color: var(--color-secondary-200); border-radius: 2px;"
+          >
+            <span
+              class="inline-block h-4 w-4 shrink-0 animate-spin rounded-full border-2 border-current border-t-transparent"
+              aria-hidden="true"
+            ></span>
+            <span>Generating AI summary…</span>
+          </div>
+        {:else if summarizeError}
+          <div
+            role="alert"
+            data-summarize-error
+            class="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-sm border px-4 py-3 text-xs"
+            style="color: var(--color-error-200); border-color: color-mix(in oklch, var(--color-error-400) 30%, transparent); background: color-mix(in oklch, var(--color-error-500) 12%, transparent);"
+          >
+            <span>{summarizeError}</span>
+            {#if summarizeUnauthorized}
+              <a
+                href={readerSignInHref}
+                class="btn btn-sm preset-tonal-surface"
+              >
+                Sign in
+              </a>
+            {:else if canManualSummarize}
+              <button
+                type="button"
+                data-retry-summarize
+                class="btn btn-sm preset-tonal-surface"
+                onclick={() =>
+                  void summarizeArticle({ force: lastSummarizeForce })}
+              >
+                Retry
+              </button>
+            {/if}
+          </div>
+        {:else if hasStaleSummaryAfterUpgrade}
+          <div
+            data-ai-summary-stale
+            class="mb-6 flex flex-wrap items-center justify-between gap-3 border px-4 py-3 text-xs"
+            style="background: color-mix(in oklch, var(--color-secondary-500) 6%, transparent); border-color: color-mix(in oklch, var(--color-secondary-500) 18%, transparent); color: var(--color-secondary-200); border-radius: 2px;"
+          >
+            <span>
+              Full article text loaded. Regenerate the AI summary to cover the
+              full body.
+            </span>
+            <button
+              type="button"
+              data-regenerate-summary
+              class="btn btn-sm border px-2.5 py-1 text-xs font-medium transition-colors hover:bg-white/[0.06]"
+              style="border-color: color-mix(in oklch, var(--color-secondary-400) 35%, transparent); color: var(--color-secondary-200);"
+              onclick={() => void summarizeArticle({ force: true })}
+            >
+              Regenerate
+            </button>
           </div>
         {/if}
 

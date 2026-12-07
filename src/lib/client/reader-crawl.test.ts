@@ -48,6 +48,22 @@ describe('reader-crawl client helpers', () => {
       error: 'Publisher returned HTTP 429',
       retryable: true,
     });
+
+    expect(
+      parseArticleUpdatedPayload({
+        articleId: 'art-3',
+        feedId: 'feed-3',
+        status: 'unchanged',
+        upgraded: false,
+        aiSummary: 'Concise AI summary pushed over SSE.',
+      }),
+    ).toEqual({
+      articleId: 'art-3',
+      feedId: 'feed-3',
+      status: 'unchanged',
+      upgraded: false,
+      aiSummary: 'Concise AI summary pushed over SSE.',
+    });
   });
 
   it('accepts upgraded shorter CSS-selector replacements (#170) while rejecting non-upgraded shorter payloads', () => {
