@@ -135,6 +135,7 @@
           </div>
         </div>
         <button
+          type="button"
           class="btn-icon -mr-2 -mt-2 opacity-60 hover:opacity-100"
           onclick={dismiss}
           aria-label="Dismiss"
@@ -228,6 +229,7 @@
       </div>
 
       <button
+        type="button"
         class="btn preset-filled-primary-500 w-full text-xs font-bold"
         onclick={handleInstall}
       >

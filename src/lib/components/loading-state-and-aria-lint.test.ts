@@ -457,4 +457,144 @@ describe('ESLint guardrail against unroled aria-label and aria-labelledby', () =
       ).toHaveLength(0);
     }
   }, 15_000);
+
+  it('enforces Svelte block-lang, no-var, svelte/prefer-const, button-has-type, and no-target-blank while permitting pure-markup components', async () => {
+    const [untypedScriptResult] = await eslint.lintText(
+      '<script>\n  const ready = true;\n</script>\n<p>{ready}</p>\n',
+      { filePath: 'src/routes/login/+page.svelte' },
+    );
+    expect(
+      untypedScriptResult.messages.some(
+        (msg) => msg.ruleId === 'svelte/block-lang',
+      ),
+    ).toBe(true);
+
+    const [jsLangScriptResult] = await eslint.lintText(
+      '<script lang="js">\n  const ready = true;\n</script>\n<p>{ready}</p>\n',
+      { filePath: 'src/routes/login/+page.svelte' },
+    );
+    expect(
+      jsLangScriptResult.messages.some(
+        (msg) => msg.ruleId === 'svelte/block-lang',
+      ),
+    ).toBe(true);
+
+    const [pureMarkupResult] = await eslint.lintText(
+      '<p>Pure markup snippet without a script block</p>\n',
+      { filePath: 'src/routes/login/+page.svelte' },
+    );
+    expect(pureMarkupResult.messages).toHaveLength(0);
+
+    const [violationsResult] = await eslint.lintText(
+      [
+        '<script lang="ts">',
+        "  import { SvelteSet } from 'svelte/reactivity';",
+        '  var legacyCount = 1;',
+        '  let selectedIds = new SvelteSet<string>();',
+        '  let mutableCount = $state(0);',
+        '  function bump() {',
+        '    mutableCount += 1;',
+        '    selectedIds.add(String(mutableCount + legacyCount));',
+        '  }',
+        '</script>',
+        '<button onclick={bump}>{mutableCount} ({selectedIds.size})</button>',
+        '<a href="https://example.com/a" target="_blank">No rel</a>',
+        '<a href="https://example.com/b" target="_blank" rel="noopener">Missing noreferrer</a>',
+        '<a href="https://example.com/c" target="_blank" rel="noreferrer">Missing noopener</a>',
+        '',
+      ].join('\n'),
+      { filePath: 'src/routes/login/+page.svelte' },
+    );
+
+    expect(
+      violationsResult.messages.filter((msg) => msg.ruleId === 'no-var'),
+    ).toHaveLength(1);
+    const preferConstMessages = violationsResult.messages.filter(
+      (msg) => msg.ruleId === 'svelte/prefer-const',
+    );
+    expect(preferConstMessages).toHaveLength(1);
+    expect(preferConstMessages[0]?.message).toContain("'selectedIds'");
+    expect(
+      violationsResult.messages.filter(
+        (msg) => msg.ruleId === 'svelte/button-has-type',
+      ),
+    ).toHaveLength(1);
+    expect(
+      violationsResult.messages.filter(
+        (msg) => msg.ruleId === 'svelte/no-target-blank',
+      ),
+    ).toHaveLength(3);
+
+    const [cleanSvelteResult] = await eslint.lintText(
+      [
+        '<script lang="ts">',
+        "  import { SvelteSet } from 'svelte/reactivity';",
+        '  const selectedIds = new SvelteSet<string>();',
+        '  let mutableCount = $state(0);',
+        '  const anyPayload: any = { ok: true };',
+        '  function bump() {',
+        '    mutableCount += 1;',
+        '    selectedIds.add(String(mutableCount));',
+        '  }',
+        '</script>',
+        '<button type="button" onclick={bump}>{mutableCount} ({selectedIds.size}) {anyPayload.ok}</button>',
+        '<a href="https://example.com" target="_blank" rel="noopener noreferrer">Docs</a>',
+        '',
+      ].join('\n'),
+      { filePath: 'src/routes/login/+page.svelte' },
+    );
+    expect(cleanSvelteResult.messages).toHaveLength(0);
+  }, 15_000);
+
+  it('parses static/offline.js as a classic script rejecting import, export, and top-level await while enforcing no-var/prefer-const and keeping no-explicit-any off', async () => {
+    const [offlineFileResult] = await eslint.lintFiles(['static/offline.js']);
+    expect(offlineFileResult.messages).toHaveLength(0);
+
+    for (const moduleSyntaxSnippet of [
+      'export const leaked = 1;\n',
+      "import { parseSearchQuery } from '../src/lib/search-query.ts';\nvoid parseSearchQuery;\n",
+      'await Promise.resolve();\n',
+    ]) {
+      const [syntaxResult] = await eslint.lintText(moduleSyntaxSnippet, {
+        filePath: 'static/offline.js',
+      });
+      expect(
+        syntaxResult.messages.some((msg) => msg.fatal === true),
+        `expected fatal classic-script parse error for:\n${moduleSyntaxSnippet}`,
+      ).toBe(true);
+    }
+
+    const [jsRulesResult] = await eslint.lintText(
+      [
+        '(function () {',
+        '  var legacyFlag = true;',
+        '  let neverMutated = 42;',
+        '  /** @type {any} */',
+        '  const untypedValue = { legacyFlag, neverMutated };',
+        '  window.addEventListener("online", () => {',
+        '    void untypedValue;',
+        '  });',
+        '})();',
+        '',
+      ].join('\n'),
+      { filePath: 'static/offline.js' },
+    );
+    expect(
+      jsRulesResult.messages.filter((msg) => msg.ruleId === 'no-var'),
+    ).toHaveLength(1);
+    expect(
+      jsRulesResult.messages.filter((msg) => msg.ruleId === 'prefer-const'),
+    ).toHaveLength(1);
+    expect(
+      jsRulesResult.messages.filter(
+        (msg) => msg.ruleId === '@typescript-eslint/no-explicit-any',
+      ),
+    ).toHaveLength(0);
+
+    const [tsExplicitAnyResult] = await eslint.lintText(
+      'export const allowExplicitAny = (input: any): any => input;\n',
+      { filePath: 'src/lib/search-query.ts' },
+    );
+    expect(tsExplicitAnyResult.messages).toHaveLength(0);
+  }, 15_000);
 });

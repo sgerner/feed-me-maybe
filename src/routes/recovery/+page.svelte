@@ -103,7 +103,7 @@
   let selectedFeedId = $state('');
   let searchInput = $state('');
   let appliedQuery = $state('');
-  let selectedIds = new SvelteSet<string>();
+  const selectedIds = new SvelteSet<string>();
 
   let loading = $state(true);
   let loadingMore = $state(false);
