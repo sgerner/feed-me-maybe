@@ -1174,4 +1174,157 @@ describe('settings status page load', () => {
       'aria-label="Retry Legacy Duplicate Blog"',
     );
   });
+
+  it('redacts pre-existing plain-text secrets in jev.errors, jev.recentJobs, recentJobs, and recentErrors on load and SSR render', async () => {
+    const { render } = await import('svelte/server');
+    const { default: StatusPage } = await import('./+page.svelte');
+
+    const urlCreds = ['legacyuser', 'legacypass88'].join(':');
+    const groqKey = ['gsk', 'legacyGroqSecret12345'].join('_');
+    const hfKey = ['hf', 'legacyHfSecret67890'].join('_');
+    const pplxKey = ['pplx', 'legacyPplxSecret112233'].join('-');
+    const xaiKey = ['xai', 'legacyXaiSecret445566'].join('-');
+
+    mockGetDb.mockReturnValue({
+      prepare: vi.fn((sql: string) => ({
+        get: vi.fn(() => {
+          if (sql.includes('AS retryable_count')) return { retryable_count: 1 };
+          if (sql.includes('FROM feeds')) return { c: 2 };
+          if (sql.includes('COUNT(jev_score)')) {
+            return { total: 4, scored: 3, missing: 1 };
+          }
+          if (sql.includes('FROM articles')) return { c: 4 };
+          if (sql.includes("status = 'queued'")) return { c: 0 };
+          return undefined;
+        }),
+        all: vi.fn((param?: string) => {
+          if (param === 'article_crawl') {
+            return [
+              {
+                id: 'crawl-legacy-1',
+                status: 'failed',
+                payload: '{"articleId":"art-legacy-1"}',
+                result: '{"httpStatus":403,"retryable":false}',
+                attempts: 2,
+                max_attempts: 2,
+                scheduled_at: null,
+                completed_at: 90_000,
+                created_at: 85_000,
+                error_message: `HTTP 403 at https://${urlCreds}@crawl.example/post?auth=crawl_auth_99`,
+                article_id: 'art-legacy-1',
+                article_title: 'Legacy Crawl Item',
+                feed_id: 'feed-legacy-1',
+                feed_title: 'Legacy Feed',
+              },
+            ];
+          }
+          if (sql.includes('SELECT id, title, jev_error')) {
+            return [
+              {
+                id: 'art-legacy-1',
+                title: 'Legacy Ranking Error Story',
+                jev_error: `TypeSafe HTTP 401 with ${groqKey} and https://gw.example/v1?auth=jev_err_auth&access_token=jev_err_at`,
+                jev_processed_at: 91_000,
+              },
+            ];
+          }
+          if (
+            sql.includes("WHERE type = 'jev_process'") &&
+            sql.includes('LEFT JOIN articles')
+          ) {
+            return [
+              {
+                id: 'jev-job-legacy-1',
+                status: 'failed',
+                attempts: 3,
+                max_attempts: 3,
+                scheduled_at: null,
+                error_message: `SubQ HTTP 502 with ${hfKey} and {"client_secret":"jev_job_cs"}`,
+                article_id: 'art-legacy-1',
+                article_title: 'Legacy Ranking Error Story',
+              },
+            ];
+          }
+          if (sql.includes('FROM feed_fetch_logs')) {
+            return [
+              {
+                id: 'fetch-legacy-1',
+                feed_id: 'feed-legacy-1',
+                feed_title: 'Legacy Feed',
+                status: 'error',
+                articles_found: 0,
+                articles_new: 0,
+                error_message: `Feed HTTP 401 at https://${urlCreds}@feeds.example/rss?sig=fetch_sig_77 (${pplxKey})`,
+                created_at: 92_000,
+              },
+            ];
+          }
+          if (sql.includes('FROM app_error_logs')) {
+            return [
+              {
+                id: 'app-err-legacy-1',
+                source: 'ai.gateway',
+                message: `Provider HTTP 429 for ${xaiKey} at https://llm.example/v1?refresh_token=app_rt_66`,
+                path: '/api/digest?auth=app_path_auth_55',
+                method: 'GET',
+                details: JSON.stringify({
+                  httpStatus: 429,
+                  client_secret: 'app_detail_cs_44',
+                }),
+                created_at: 93_000,
+              },
+            ];
+          }
+          return [];
+        }),
+      })),
+    });
+    mockIsJevConfigured.mockReturnValue(true);
+    mockIsRankingProviderConfigured.mockReturnValue(true);
+    mockIsSubqConfigured.mockReturnValue(true);
+    mockGetRankingProvider.mockReturnValue('jev');
+
+    const result = (await load(eventWithSession('user-session'))) as Exclude<
+      Awaited<ReturnType<typeof load>>,
+      void
+    > &
+      import('svelte').ComponentProps<typeof StatusPage>['data'];
+
+    expect(result.jev?.errors?.[0]?.jev_error).toContain('TypeSafe HTTP 401');
+    expect(result.jev?.errors?.[0]?.jev_error).toContain('[REDACTED]');
+    expect(result.jev?.recentJobs?.[0]?.error_message).toContain(
+      'SubQ HTTP 502',
+    );
+    expect(result.jev?.recentJobs?.[0]?.error_message).toContain('[REDACTED]');
+    expect(result.recentJobs?.[0]?.error_message).toContain('[REDACTED]');
+    expect(result.recentErrors?.[0]?.message).toContain('[REDACTED]');
+    expect(result.crawl?.recentFailures?.[0]?.errorMessage).toContain(
+      '[REDACTED]',
+    );
+
+    const rendered = render(StatusPage, { props: { data: result } });
+    const fullOutput = `${JSON.stringify(result)} || ${rendered.body}`;
+    expect(rendered.body).toContain('TypeSafe HTTP 401');
+    expect(rendered.body).toContain('SubQ HTTP 502');
+    expect(rendered.body).toContain('[REDACTED]');
+
+    for (const secret of [
+      'legacyuser',
+      'legacypass88',
+      'crawl_auth_99',
+      groqKey,
+      'jev_err_auth',
+      'jev_err_at',
+      hfKey,
+      'jev_job_cs',
+      'fetch_sig_77',
+      pplxKey,
+      xaiKey,
+      'app_rt_66',
+      'app_path_auth_55',
+      'app_detail_cs_44',
+    ]) {
+      expect(fullOutput).not.toContain(secret);
+    }
+  });
 });

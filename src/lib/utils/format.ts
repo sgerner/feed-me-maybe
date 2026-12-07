@@ -92,12 +92,100 @@ const USER_CONTENT_ID_ATTR_RE = new RegExp(
   'gi',
 );
 
+function isWhitespaceCodeUnit(code: number): boolean {
+  if (code <= 0x7f) {
+    return code === 0x20 || (code >= 0x09 && code <= 0x0d);
+  }
+  return (
+    code === 0x00a0 ||
+    code === 0xfeff ||
+    (code >= 0x2000 && code <= 0x200a) ||
+    code === 0x2028 ||
+    code === 0x2029 ||
+    code === 0x202f ||
+    code === 0x205f ||
+    code === 0x1680 ||
+    code === 0x3000
+  );
+}
+
+function appendCollapsedSegment(
+  chunks: string[],
+  source: string,
+  start: number,
+  end: number,
+  state: { hasOutput: boolean; pendingSpace: boolean },
+): void {
+  let i = start;
+  while (i < end) {
+    if (isWhitespaceCodeUnit(source.charCodeAt(i))) {
+      if (state.hasOutput) {
+        state.pendingSpace = true;
+      }
+      i++;
+      while (i < end && isWhitespaceCodeUnit(source.charCodeAt(i))) {
+        i++;
+      }
+      continue;
+    }
+
+    const runStart = i;
+    i++;
+    while (i < end && !isWhitespaceCodeUnit(source.charCodeAt(i))) {
+      i++;
+    }
+    if (state.pendingSpace) {
+      chunks.push(' ');
+      state.pendingSpace = false;
+    }
+    chunks.push(
+      runStart === 0 && i === source.length
+        ? source
+        : source.slice(runStart, i),
+    );
+    state.hasOutput = true;
+  }
+}
+
 export function stripHtmlToText(value: unknown): string {
   if (typeof value !== 'string' || !value) return '';
-  return value
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
+
+  const chunks: string[] = [];
+  const state = { hasOutput: false, pendingSpace: false };
+  let cursor = 0;
+
+  while (cursor < value.length) {
+    const lt = value.indexOf('<', cursor);
+    if (lt === -1) {
+      appendCollapsedSegment(chunks, value, cursor, value.length, state);
+      break;
+    }
+
+    if (lt > cursor) {
+      appendCollapsedSegment(chunks, value, cursor, lt, state);
+    }
+
+    const gt = value.indexOf('>', lt + 1);
+    if (gt === -1) {
+      appendCollapsedSegment(chunks, value, lt, value.length, state);
+      break;
+    }
+
+    if (gt === lt + 1) {
+      appendCollapsedSegment(chunks, value, lt, gt + 1, state);
+      cursor = gt + 1;
+      continue;
+    }
+
+    if (state.hasOutput) {
+      state.pendingSpace = true;
+    }
+    cursor = gt + 1;
+  }
+
+  if (chunks.length === 0) return '';
+  if (chunks.length === 1) return chunks[0];
+  return chunks.join('');
 }
 
 export function countUserContentIds(html: unknown): number {
@@ -310,7 +398,7 @@ export function normalizeFragmentHref(
 }
 
 const ALLOWED_ATTRIBUTES: Record<string, Set<string>> = {
-  a: new Set(['href', 'target', 'rel', 'id', 'aria-label', 'data-image-link']),
+  a: new Set(['href', 'target', 'rel', 'id', 'aria-label']),
   col: new Set(['span', 'width']),
   colgroup: new Set(['span', 'width']),
   details: new Set(['open']),
@@ -1109,58 +1197,220 @@ export function parseOpeningTagAttributes(
   return attrs;
 }
 
+function stripHtmlTagsToSpaces(html: string): string {
+  let lt = html.indexOf('<');
+  if (lt === -1) return html;
+
+  const parts: string[] = [];
+  let cursor = 0;
+
+  while (lt !== -1) {
+    if (lt > cursor) {
+      parts.push(html.slice(cursor, lt));
+    }
+    const gt = html.indexOf('>', lt + 1);
+    if (gt === -1) {
+      parts.push(html.slice(lt));
+      cursor = html.length;
+      break;
+    }
+    parts.push(' ');
+    cursor = gt + 1;
+    lt = html.indexOf('<', cursor);
+  }
+
+  if (cursor < html.length) {
+    parts.push(html.slice(cursor));
+  }
+  return parts.join('');
+}
+
+function findNextAnchorStart(
+  lowerHtml: string,
+  html: string,
+  fromIndex: number,
+): number {
+  let pos = fromIndex;
+  while (pos < lowerHtml.length) {
+    const idx = lowerHtml.indexOf('<a', pos);
+    if (idx === -1) return -1;
+    const afterName = idx + 2;
+    if (afterName < html.length && isHtmlOpenTagDelimiter(html[afterName])) {
+      return idx;
+    }
+    pos = afterName;
+  }
+  return -1;
+}
+
 function addImageLinkAriaLabels(sanitizedHtml: string): string {
-  if (!/<a\b/i.test(sanitizedHtml)) return sanitizedHtml;
-  return sanitizedHtml.replace(
-    /<a\b([^>]*)>([\s\S]*?)<\/a>/gi,
-    (fullMatch, rawAttrs: string, innerHtml: string) => {
-      const cleanedAttrs = rawAttrs.replace(/\s+data-image-link="[^"]*"/gi, '');
-      if (!/<img\b/i.test(innerHtml)) {
-        return cleanedAttrs === rawAttrs
-          ? fullMatch
-          : `<a${cleanedAttrs}>${innerHtml}</a>`;
-      }
-      const textContent = decodeHtmlEntities(
-        innerHtml.replace(/<[^>]*>/g, ' '),
-      ).trim();
-      if (textContent) {
-        return cleanedAttrs === rawAttrs
-          ? fullMatch
-          : `<a${cleanedAttrs}>${innerHtml}</a>`;
-      }
+  if (
+    !sanitizedHtml ||
+    (sanitizedHtml.indexOf('<a') === -1 && sanitizedHtml.indexOf('<A') === -1)
+  ) {
+    return sanitizedHtml;
+  }
 
-      const hrefMatch = cleanedAttrs.match(/\bhref="([^"]*)"/i);
-      const hrefText = hrefMatch ? decodeHtmlEntities(hrefMatch[1]).trim() : '';
-      if (!hrefText) {
-        return cleanedAttrs === rawAttrs
-          ? fullMatch
-          : `<a${cleanedAttrs}>${innerHtml}</a>`;
-      }
-      const hasRenderableImage = /<img\b[^>]*?\b(?:src|srcset)=/i.test(
-        innerHtml,
-      );
-      const isStandaloneImageLink = Boolean(
-        hasRenderableImage &&
-        hrefText &&
-        !hrefText.startsWith('#') &&
-        !/^(?:mailto|tel):/i.test(hrefText),
-      );
+  const lowerHtml =
+    sanitizedHtml.indexOf('<A') === -1 && sanitizedHtml.indexOf('</A') === -1
+      ? sanitizedHtml
+      : toAsciiLowerCase(sanitizedHtml);
 
-      let nextAttrs = cleanedAttrs;
-      if (!/\baria-label\s*=/i.test(nextAttrs)) {
-        const altMatch = innerHtml.match(/<img\b[^>]*?\balt="([^"]*)"/i);
-        const altText = altMatch ? decodeHtmlEntities(altMatch[1]).trim() : '';
-        const label = altText || hrefText || 'Linked image';
-        nextAttrs += ` aria-label="${escapeHtmlAttribute(label)}"`;
+  let openIndex = findNextAnchorStart(lowerHtml, sanitizedHtml, 0);
+  if (openIndex === -1) {
+    return sanitizedHtml;
+  }
+
+  let cursor = 0;
+  let cachedCloseIndex = -1;
+  let parts: string[] | null = null;
+
+  while (openIndex !== -1) {
+    const afterName = openIndex + 2;
+    const { tagEnd, nextIndex } = scanOpeningTagEnd(sanitizedHtml, afterName);
+    if (tagEnd === -1) {
+      openIndex = findNextAnchorStart(lowerHtml, sanitizedHtml, nextIndex);
+      continue;
+    }
+
+    const rawAttrs = sanitizedHtml.slice(afterName, tagEnd);
+    let trimmedAttrEnd = rawAttrs.length;
+    while (
+      trimmedAttrEnd > 0 &&
+      isHtmlWhitespace(rawAttrs[trimmedAttrEnd - 1])
+    ) {
+      trimmedAttrEnd--;
+    }
+    if (trimmedAttrEnd > 0 && rawAttrs[trimmedAttrEnd - 1] === '/') {
+      openIndex = findNextAnchorStart(lowerHtml, sanitizedHtml, nextIndex);
+      continue;
+    }
+
+    const innerStart = tagEnd + 1;
+    const nextOpenIndex = findNextAnchorStart(
+      lowerHtml,
+      sanitizedHtml,
+      innerStart,
+    );
+
+    if (cachedCloseIndex < innerStart) {
+      cachedCloseIndex = lowerHtml.indexOf('</a>', innerStart);
+      if (cachedCloseIndex === -1) {
+        break;
       }
-      if (isStandaloneImageLink) {
-        nextAttrs += ' data-image-link="true"';
+    }
+
+    if (nextOpenIndex !== -1 && nextOpenIndex < cachedCloseIndex) {
+      openIndex = nextOpenIndex;
+      continue;
+    }
+
+    const closeIndex = cachedCloseIndex;
+    const nextOpenAfterClose =
+      nextOpenIndex === -1 || nextOpenIndex >= closeIndex + 4
+        ? nextOpenIndex
+        : findNextAnchorStart(lowerHtml, sanitizedHtml, closeIndex + 4);
+
+    const innerHtml = sanitizedHtml.slice(innerStart, closeIndex);
+    if (
+      innerHtml.indexOf('<img') === -1 &&
+      innerHtml.indexOf('<I') === -1 &&
+      innerHtml.indexOf('<i') === -1
+    ) {
+      openIndex = nextOpenAfterClose;
+      continue;
+    }
+
+    const innerLower =
+      lowerHtml === sanitizedHtml
+        ? toAsciiLowerCase(innerHtml)
+        : lowerHtml.slice(innerStart, closeIndex);
+
+    if (innerLower.indexOf('<img') === -1) {
+      openIndex = nextOpenAfterClose;
+      continue;
+    }
+
+    const textContent = decodeHtmlEntities(
+      stripHtmlTagsToSpaces(innerHtml),
+    ).trim();
+    if (textContent) {
+      openIndex = nextOpenAfterClose;
+      continue;
+    }
+
+    const anchorAttrs = parseOpeningTagAttributes(rawAttrs);
+    const hrefText = (anchorAttrs.href ?? '').trim();
+    if (!hrefText) {
+      openIndex = nextOpenAfterClose;
+      continue;
+    }
+
+    let sawImgTag = false;
+    let hasRenderableImage = false;
+    let firstAltText = '';
+    let capturedAlt = false;
+
+    scanNamedOpeningTags(
+      innerHtml,
+      'img',
+      (imgAttrSource) => {
+        sawImgTag = true;
+        const imgAttrs = parseOpeningTagAttributes(imgAttrSource);
+        if (imgAttrs.src?.trim() || imgAttrs.srcset?.trim()) {
+          hasRenderableImage = true;
+        }
+        if (!capturedAlt && 'alt' in imgAttrs) {
+          capturedAlt = true;
+          firstAltText = imgAttrs.alt.trim();
+        }
+        if (hasRenderableImage && capturedAlt) {
+          return false;
+        }
+      },
+      { lowerHtml: innerLower },
+    );
+
+    if (!sawImgTag) {
+      openIndex = nextOpenAfterClose;
+      continue;
+    }
+
+    const isStandaloneImageLink = Boolean(
+      hasRenderableImage &&
+      hrefText &&
+      !hrefText.startsWith('#') &&
+      !/^(?:mailto|tel):/i.test(hrefText),
+    );
+
+    let appendedAttrs = '';
+    if (!('aria-label' in anchorAttrs)) {
+      const label = firstAltText || hrefText || 'Linked image';
+      appendedAttrs += ` aria-label="${escapeHtmlAttribute(label)}"`;
+    }
+    if (isStandaloneImageLink && anchorAttrs['data-image-link'] !== 'true') {
+      appendedAttrs += ' data-image-link="true"';
+    }
+
+    if (appendedAttrs) {
+      parts ??= [];
+      if (tagEnd > cursor) {
+        parts.push(sanitizedHtml.slice(cursor, tagEnd));
       }
-      return nextAttrs === rawAttrs
-        ? fullMatch
-        : `<a${nextAttrs}>${innerHtml}</a>`;
-    },
-  );
+      parts.push(appendedAttrs);
+      cursor = tagEnd;
+    }
+
+    openIndex = nextOpenAfterClose;
+  }
+
+  if (!parts) {
+    return sanitizedHtml;
+  }
+  if (cursor < sanitizedHtml.length) {
+    parts.push(sanitizedHtml.slice(cursor));
+  }
+  return parts.join('');
 }
 
 const LAZY_IMG_SRC_ATTRS = [
@@ -1940,7 +2190,8 @@ function sanitizeHtmlInternal(
     out.push(`</${openStack.pop()!}>`);
   }
 
-  return addImageLinkAriaLabels(out.join(''));
+  const joined = out.join('');
+  return allowNoscriptUnwrap ? addImageLinkAriaLabels(joined) : joined;
 }
 
 const HTML_TAG_PATTERN =

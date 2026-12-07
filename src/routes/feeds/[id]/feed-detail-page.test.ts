@@ -47,6 +47,7 @@ type FeedDetailMocks = {
   cancelFeedSync: Mock<(...args: any[]) => any>;
   getCachedArticles: Mock<(...args: any[]) => any>;
   hasSyntheticOfflineFallback: typeof hasSyntheticOfflineFallback;
+  replayOfflineMutations: Mock<(...args: any[]) => any>;
   syncOfflineFeedAction: Mock<(...args: any[]) => any>;
   addToast: Mock<(...args: any[]) => any>;
   pageStore: {
@@ -351,6 +352,7 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
         'export const retryFailedCrawls = (...args) => globalThis.__feedDetailTestMocks.retryFailedCrawls ? globalThis.__feedDetailTestMocks.retryFailedCrawls(...args) : Promise.resolve({ ok: true, retried: 0 });',
         'export const getCachedArticles = (...args) => globalThis.__feedDetailTestMocks.getCachedArticles(...args);',
         'export const hasSyntheticOfflineFallback = (...args) => globalThis.__feedDetailTestMocks.hasSyntheticOfflineFallback(...args);',
+        'export const replayOfflineMutations = (...args) => globalThis.__feedDetailTestMocks.replayOfflineMutations(...args);',
         'export const syncOfflineFeedAction = (...args) => globalThis.__feedDetailTestMocks.syncOfflineFeedAction(...args);',
         'export const addToast = (...args) => globalThis.__feedDetailTestMocks.addToast(...args);',
         'export const buildFeedFirstPageHref = (...args) => globalThis.__feedDetailTestMocks.buildFeedFirstPageHref(...args);',
@@ -605,6 +607,13 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
       cancelFeedSync: vi.fn(),
       getCachedArticles: vi.fn().mockResolvedValue([]),
       hasSyntheticOfflineFallback,
+      replayOfflineMutations: vi.fn().mockResolvedValue({
+        state: 'idle',
+        synced: 0,
+        failed: 0,
+        conflicts: 0,
+        remaining: 0,
+      }),
       syncOfflineFeedAction: vi.fn().mockResolvedValue(undefined),
       addToast: vi.fn(),
       pageStore: {
@@ -2925,6 +2934,103 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
           candidateTitle: 'TED — Shorts',
         }),
       }),
+    );
+  });
+
+  it('drains outbox via replayOfflineMutations before POST /api/feeds/[id]/clear when online and forwards deletedArticleIds from DELETE /api/feeds/[id]', async () => {
+    const target = mountFeedDetail({
+      feed: { saved_count: 1, enabled: 1 },
+    });
+
+    const settingsBtn = target.querySelector(
+      'button[aria-label="Settings"]',
+    ) as HTMLButtonElement;
+    settingsBtn.click();
+    await flushUi();
+
+    const callOrder: string[] = [];
+    mocks.replayOfflineMutations.mockImplementationOnce(async () => {
+      callOrder.push('replayOfflineMutations');
+      return {
+        state: 'idle',
+        synced: 2,
+        failed: 0,
+        conflicts: 0,
+        remaining: 0,
+      };
+    });
+    mocks.fetchWithCsrf.mockImplementationOnce(async (url: string) => {
+      callOrder.push(`fetch:${url}`);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ cleared: 4, preservedSaved: 1 }),
+      };
+    });
+
+    findButtonByText(target, 'Clear Items').click();
+    await flushUi();
+    let dialog = target.querySelector('[role="alertdialog"]') as HTMLElement;
+    findButtonByText(dialog, 'Confirm clear').click();
+    await flushUi();
+
+    expect(callOrder).toEqual([
+      'replayOfflineMutations',
+      'fetch:/api/feeds/feed-1/clear',
+    ]);
+    expect(mocks.replayOfflineMutations).toHaveBeenCalledWith('reader', {
+      fetchImpl: expect.any(Function),
+    });
+
+    // When navigator.onLine === false, skips replayOfflineMutations before clear attempt
+    mocks.replayOfflineMutations.mockClear();
+    Object.defineProperty(navigator, 'onLine', {
+      value: false,
+      configurable: true,
+    });
+    try {
+      mocks.fetchWithCsrf.mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ cleared: 1, preservedSaved: 1 }),
+      });
+      findButtonByText(target, 'Clear Items').click();
+      await flushUi();
+      dialog = target.querySelector('[role="alertdialog"]') as HTMLElement;
+      findButtonByText(dialog, 'Confirm clear').click();
+      await flushUi();
+      expect(mocks.replayOfflineMutations).not.toHaveBeenCalled();
+    } finally {
+      Object.defineProperty(navigator, 'onLine', {
+        value: true,
+        configurable: true,
+      });
+    }
+
+    // Confirm delete forwards deletedArticleIds to syncOfflineFeedAction
+    mocks.syncOfflineFeedAction.mockClear();
+    mocks.fetchWithCsrf.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        success: true,
+        deletedArticleIds: ['art-del-1', 'art-del-2'],
+      }),
+    });
+
+    findButtonByText(target, 'Delete Feed').click();
+    await flushUi();
+    dialog = target.querySelector('[role="alertdialog"]') as HTMLElement;
+    findButtonByText(dialog, 'Confirm delete').click();
+    await flushUi();
+
+    expect(mocks.syncOfflineFeedAction).toHaveBeenCalledWith(
+      'reader',
+      ['feed-1'],
+      {
+        type: 'delete',
+        articleIds: ['art-del-1', 'art-del-2'],
+      },
     );
   });
 });

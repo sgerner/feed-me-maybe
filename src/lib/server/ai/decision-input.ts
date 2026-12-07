@@ -3,6 +3,8 @@
  * minimal variants remain opt-in inputs for offline evaluation.
  */
 
+import { sanitizeOutboundUrl } from '#lib/server/ai/redact.ts';
+
 export type DecisionState = {
   reader_profile: Record<string, unknown>;
   candidate: Record<string, unknown>;
@@ -141,6 +143,31 @@ function omitEmptyFields(value: unknown): void {
   }
 }
 
+function sanitizeSourceListInPlace(value: unknown): void {
+  if (!Array.isArray(value)) return;
+  for (const item of value) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const record = item as Record<string, unknown>;
+    if (typeof record.source === 'string') {
+      record.source = sanitizeOutboundUrl(record.source);
+    }
+  }
+}
+
+function sanitizeDecisionStateSourcesInPlace(state: DecisionState): void {
+  if (state.reader_profile && typeof state.reader_profile === 'object') {
+    sanitizeSourceListInPlace(state.reader_profile.preferred_sources);
+    sanitizeSourceListInPlace(state.reader_profile.avoided_sources);
+  }
+  if (
+    state.candidate &&
+    typeof state.candidate === 'object' &&
+    typeof state.candidate.source === 'string'
+  ) {
+    state.candidate.source = sanitizeOutboundUrl(state.candidate.source);
+  }
+}
+
 /**
  * Remove only structurally empty fields and full excerpt sentences already
  * represented in the summary. This preserves text bounds and all profile and
@@ -148,6 +175,7 @@ function omitEmptyFields(value: unknown): void {
  */
 export function buildSafeDecisionInput(state: DecisionState): DecisionState {
   const safe = structuredClone(state);
+  sanitizeDecisionStateSourcesInPlace(safe);
   omitEmptyFields(safe);
 
   if (
@@ -434,9 +462,11 @@ function makeVariant(
 export function buildDecisionInputVariants(
   state: DecisionState,
 ): DecisionInputVariants {
+  const sanitized = structuredClone(state);
+  sanitizeDecisionStateSourcesInPlace(sanitized);
   return {
-    full: structuredClone(state),
-    compact: makeVariant(state, COMPACT, false),
-    minimal: makeVariant(state, MINIMAL, true),
+    full: sanitized,
+    compact: makeVariant(sanitized, COMPACT, false),
+    minimal: makeVariant(sanitized, MINIMAL, true),
   };
 }

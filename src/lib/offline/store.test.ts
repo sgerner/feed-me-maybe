@@ -3667,17 +3667,30 @@ describe('offline article cache', () => {
         'u-unsaved',
       ]);
 
-      // 4. Bulk delete across ['feed-a', 'feed-b', 'feed-c'] purges all target feed items in 1 pass, leaving feed-untouched intact
+      // 4. Bulk delete across ['feed-a', 'feed-b', 'feed-c'] purges all target feed items in 1 pass and prunes outbox entries for cached articles on those feeds even when articleIds is omitted
       dispatchedEvents.length = 0;
       replaceSpy.mockClear();
       await syncOfflineFeedAction('reader', ['feed-a', 'feed-b', 'feed-c'], {
         type: 'delete',
       });
-      expect(replaceSpy).toHaveBeenCalledTimes(1);
+      expect(replaceSpy.mock.calls.map(([store]) => store)).toEqual([
+        'outbox',
+        'articles',
+      ]);
+      expect(outbox.has('bulk-pending-save')).toBe(false);
+      expect(outbox.has('bulk-auth-blocked-save')).toBe(false);
+      expect(outbox.size).toBe(3);
       expect(dispatchedEvents).toEqual([OFFLINE_ARTICLES_CHANGED_EVENT]);
       expect(
         (await getCachedArticles('reader')).map((item) => item.id),
       ).toEqual(['u-unsaved']);
+
+      // Passing explicit deleted articleIds also prunes outbox entries for uncached articles that belonged to the deleted feeds
+      await syncOfflineFeedAction('reader', ['feed-a', 'feed-b'], {
+        type: 'delete',
+        articleIds: ['a-conflict-save', 'b-bad-blocked-save', 'a-server-saved'],
+      });
+      expect(outbox.size).toBe(0);
     } finally {
       replaceSpy.mockRestore();
       vi.unstubAllGlobals();
@@ -5346,5 +5359,102 @@ describe('offline article cache', () => {
     });
 
     expect(await getCachedArticles('reader')).toEqual([]);
+  });
+
+  it('preserves existing outbox save records and prior saved state during failed online save rollback while reverting optimistic saved: false when no outbox save exists', async () => {
+    const { enqueueOfflineMutation, getOfflineMutations } =
+      await import('./outbox');
+    const { recordSettledOnlineSave } = await import('./online-saves');
+
+    await activateOfflineUser('reader');
+
+    // 1. Pre-existing 'save' record in outbox: failed online save rollback must keep outbox 'save' and saved: true
+    await enqueueOfflineMutation('reader', {
+      articleId: 'art-queued-save',
+      type: 'save',
+      articleSnapshot: {
+        id: 'art-queued-save',
+        url: 'https://example.com/art-queued-save',
+        title: 'Queued Offline Save',
+        saved: true,
+      },
+    });
+    expect(
+      (await getOfflineMutations('reader')).map(
+        (m) => `${m.articleId}:${m.type}`,
+      ),
+    ).toEqual(['art-queued-save:save']);
+
+    await applyMutationToCachedArticle('reader', 'art-queued-save', 'unsave', {
+      rollbackFailedSave: true,
+      previousSaved: false,
+    });
+
+    expect(
+      (await getOfflineMutations('reader')).map(
+        (m) => `${m.articleId}:${m.type}`,
+      ),
+    ).toEqual(['art-queued-save:save']);
+    expect(await getCachedSavedArticles('reader')).toMatchObject([
+      {
+        id: 'art-queued-save',
+        saved: true,
+      },
+    ]);
+
+    // 2. Prior settled online save without an outbox record: failed duplicate online save rollback preserves saved: true and settled tracking
+    await cacheArticles('reader', [
+      {
+        id: 'art-settled-save',
+        url: 'https://example.com/art-settled-save',
+        title: 'Settled Online Save',
+        saved: true,
+      },
+    ]);
+    recordSettledOnlineSave('reader', 'art-settled-save');
+
+    await applyMutationToCachedArticle('reader', 'art-settled-save', 'unsave', {
+      rollbackFailedSave: true,
+      previousSaved: true,
+    });
+
+    expect(
+      (await getCachedSavedArticles('reader')).map((item) => item.id),
+    ).toContain('art-settled-save');
+
+    // 3. Optimistic online save with NO outbox 'save' record and NO prior saved state: reverts saved: false
+    await cacheArticles('reader', [
+      {
+        id: 'art-fresh-failed-save',
+        url: 'https://example.com/art-fresh-failed-save',
+        title: 'Fresh Optimistic Failed Save',
+        saved: true,
+      },
+    ]);
+
+    await applyMutationToCachedArticle(
+      'reader',
+      'art-fresh-failed-save',
+      'unsave',
+      {
+        rollbackFailedSave: true,
+        previousSaved: false,
+      },
+    );
+
+    const freshAfterRollback = (await getCachedArticles('reader')).find(
+      (item) => item.id === 'art-fresh-failed-save',
+    );
+    expect(freshAfterRollback?.saved).toBe(false);
+    expect(
+      (await getCachedSavedArticles('reader')).map((item) => item.id),
+    ).not.toContain('art-fresh-failed-save');
+
+    // 4. Explicit user 'unsave' still removes the queued 'save' from outbox and sets saved: false
+    await applyMutationToCachedArticle('reader', 'art-queued-save', 'unsave');
+    expect(await getOfflineMutations('reader')).toEqual([]);
+    expect(
+      (await getCachedSavedArticles('reader')).map((item) => item.id),
+    ).not.toContain('art-queued-save');
   });
 });

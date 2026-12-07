@@ -1325,14 +1325,14 @@ describe('offline PWA contract', () => {
       expect(env.heading.textContent).toBe('Deep Dive Into Offline Readers');
       expect(env.document.activeElement).toBe(env.document.body);
 
-      // Opening the unread article auto-queued 'read' once and shows 'Mark unread'
+      // Opening the unread article auto-queued 'open' once and shows 'Mark unread'
       const initialReadBtn = env.results.querySelector(
         'button[data-action="read"]',
       ) as HTMLButtonElement;
       expect(initialReadBtn.textContent).toBe('Mark unread');
       expect(
         Array.from(env.outboxStore.values()).map((item) => item.type),
-      ).toEqual(['read']);
+      ).toEqual(['open']);
 
       // Explicit 'Mark unread' must persist as 'unread' and keep focus on [data-action="read"]
       initialReadBtn.focus();
@@ -4272,6 +4272,542 @@ describe('offline PWA contract', () => {
       expect(mediaSession.playbackState).toBe('none');
       expect(mediaSession.metadata).toBeNull();
       expect(fetchSpy).not.toHaveBeenCalled();
+    });
+
+    it('reads hide-on-open:<scope> in offline reader, collapses open -> unread -> read, and updates boosted across reactions', async () => {
+      // 1. Default / enabled hide-on-open:<scope> queues 'open' with hideOnOpen: true, hides unsaved article locally,
+      // and open -> Mark unread -> Mark read collapses to ['read'] with hidden = false
+      const hideEnabledEnv = await bootOfflinePage({
+        pathname: '/articles/open-hide-1',
+        metaEntries: [{ key: 'hide-on-open:admin', value: 'true' }],
+        articles: [
+          {
+            id: 'open-hide-1',
+            title: 'Auto-Hidden Reader Story',
+            read: false,
+            saved: false,
+            hidden: false,
+          },
+        ],
+      });
+
+      const initialMutations = Array.from(hideEnabledEnv.outboxStore.values());
+      expect(initialMutations).toMatchObject([
+        {
+          articleId: 'open-hide-1',
+          type: 'open',
+          hideOnOpen: true,
+        },
+      ]);
+      expect(
+        hideEnabledEnv.articleStore.get('admin\u0000open-hide-1'),
+      ).toMatchObject({
+        read: true,
+        hidden: true,
+        hide_on_open: true,
+        hide_reason: 'hide_on_open',
+      });
+
+      // Mark unread -> clears hide_on_open and supersedes open (cancelledOpen: true)
+      (
+        hideEnabledEnv.results.querySelector(
+          'button[data-action="read"]',
+        ) as HTMLButtonElement
+      ).click();
+      await hideEnabledEnv.flush();
+      expect(
+        Array.from(hideEnabledEnv.outboxStore.values()).map((m) => m.type),
+      ).toEqual(['unread']);
+      expect(
+        hideEnabledEnv.articleStore.get('admin\u0000open-hide-1'),
+      ).toMatchObject({
+        read: false,
+        hidden: false,
+        hide_on_open: false,
+        hide_reason: null,
+      });
+
+      // Mark read -> collapses [open, unread, read] to ['read'] instead of ['unread', 'read']
+      (
+        hideEnabledEnv.results.querySelector(
+          'button[data-action="read"]',
+        ) as HTMLButtonElement
+      ).click();
+      await hideEnabledEnv.flush();
+      expect(
+        Array.from(hideEnabledEnv.outboxStore.values()).map((m) => m.type),
+      ).toEqual(['read']);
+      expect(
+        hideEnabledEnv.articleStore.get('admin\u0000open-hide-1'),
+      ).toMatchObject({
+        read: true,
+        hidden: false,
+      });
+
+      // 2. hide-on-open:<scope> = 'false' queues 'open' with hideOnOpen: false and keeps article visible
+      const hideDisabledEnv = await bootOfflinePage({
+        pathname: '/articles/open-keep-1',
+        metaEntries: [{ key: 'hide-on-open:admin', value: 'false' }],
+        articles: [
+          {
+            id: 'open-keep-1',
+            title: 'Visible Reader Story',
+            read: false,
+            saved: false,
+            hidden: false,
+          },
+        ],
+      });
+      expect(Array.from(hideDisabledEnv.outboxStore.values())).toMatchObject([
+        {
+          articleId: 'open-keep-1',
+          type: 'open',
+          hideOnOpen: false,
+        },
+      ]);
+      expect(
+        hideDisabledEnv.articleStore.get('admin\u0000open-keep-1'),
+      ).toMatchObject({
+        read: true,
+        hidden: false,
+      });
+
+      // 3. Reaction folding updates article.boosted across boost, thumbs_up (from rejected), unthumbs_up, and thumbs_down,
+      // and Restore on a queued thumbs_down retains ['unthumbs_up', 'restore']
+      const reactionEnv = await bootOfflinePage({
+        pathname: '/recovery',
+        articles: [
+          {
+            id: 'rx-boost',
+            title: 'Boosted Story',
+            boosted: false,
+            thumbs_up: false,
+          },
+          {
+            id: 'rx-unboost',
+            title: 'Unboosted Story',
+            boosted: true,
+            thumbs_up: true,
+          },
+          {
+            id: 'rx-rejected-up',
+            title: 'Rejected Then Liked',
+            boosted: true,
+            thumbs_down: true,
+            rejected: true,
+            hidden: true,
+          },
+          {
+            id: 'rx-down-restore',
+            title: 'Disliked Pending Restore',
+            boosted: true,
+            thumbs_up: true,
+            hidden: false,
+          },
+        ],
+        outbox: [
+          {
+            id: 'm-boost',
+            articleId: 'rx-boost',
+            type: 'boost',
+            dedupeKey: 'rx-boost:thumbs_up',
+            sequence: 1,
+            queuedAt: 100,
+            attempts: 0,
+            nextAttemptAt: 100,
+            state: 'pending',
+          },
+          {
+            id: 'm-unboost',
+            articleId: 'rx-unboost',
+            type: 'unthumbs_up',
+            dedupeKey: 'rx-unboost:thumbs_up',
+            sequence: 2,
+            queuedAt: 101,
+            attempts: 0,
+            nextAttemptAt: 101,
+            state: 'pending',
+          },
+          {
+            id: 'm-rej-up',
+            articleId: 'rx-rejected-up',
+            type: 'thumbs_up',
+            dedupeKey: 'rx-rejected-up:thumbs_up',
+            sequence: 3,
+            queuedAt: 102,
+            attempts: 0,
+            nextAttemptAt: 102,
+            state: 'pending',
+          },
+          {
+            id: 'm-down',
+            articleId: 'rx-down-restore',
+            type: 'thumbs_down',
+            dedupeKey: 'rx-down-restore:hide',
+            sequence: 4,
+            queuedAt: 103,
+            attempts: 0,
+            nextAttemptAt: 103,
+            state: 'pending',
+          },
+        ],
+      });
+
+      // Clicking Restore on rx-down-restore in /recovery replaces thumbs_down and emits companion unthumbs_up
+      const restoreCard = reactionEnv.results.querySelector(
+        'article[data-article-id="rx-down-restore"]',
+      ) as HTMLElement;
+      expect(restoreCard).not.toBeNull();
+      (
+        restoreCard.querySelector(
+          'button[data-action="hide"]',
+        ) as HTMLButtonElement
+      ).click();
+      await reactionEnv.flush();
+
+      const rxDownMutations = Array.from(reactionEnv.outboxStore.values())
+        .filter((item) => item.articleId === 'rx-down-restore')
+        .sort((a, b) => Number(a.sequence) - Number(b.sequence));
+      expect(rxDownMutations.map((item) => item.type)).toEqual([
+        'unthumbs_up',
+        'restore',
+      ]);
+      expect(
+        reactionEnv.articleStore.get('admin\u0000rx-down-restore')?.boosted,
+      ).toBe(false);
+    });
+
+    it('prevents an in-flight HTTP 502 save failure from reviving save after clicking Unsave', async () => {
+      let resolveInFlightSave!: (response: Response) => void;
+      const seenRequests: Array<{ articleId: string; type: string }> = [];
+      let lockQueue = Promise.resolve();
+      const fakeLocks = {
+        request: (_name: string, callback: () => Promise<unknown>) => {
+          const next = lockQueue.then(callback, callback);
+          lockQueue = next.then(
+            () => undefined,
+            () => undefined,
+          );
+          return next;
+        },
+      };
+
+      const env = await bootOfflinePage({
+        pathname: '/',
+        onLine: true,
+        cookie: 'feed-me-maybe-csrf=csrf-ok',
+        navigatorExtras: { locks: fakeLocks },
+        articles: [
+          {
+            id: 'race-save-1',
+            title: 'Save Unsave Race Story',
+            saved: false,
+          },
+        ],
+        fetchImpl: async (_input, init) => {
+          const body = JSON.parse(String(init?.body || '{}')) as {
+            articleId: string;
+            type: string;
+          };
+          seenRequests.push({ articleId: body.articleId, type: body.type });
+          if (body.type === 'save') {
+            return await new Promise<Response>((resolve) => {
+              resolveInFlightSave = resolve;
+            });
+          }
+          // Hold unsave in retry/pending or fail 503 so we can inspect outbox contents deterministically
+          return new Response(JSON.stringify({ error: 'Temporary outage' }), {
+            status: 503,
+            headers: { 'content-type': 'application/json' },
+          });
+        },
+      });
+
+      const saveBtn = env.results.querySelector(
+        'article[data-article-id="race-save-1"] button[data-action="save"]',
+      ) as HTMLButtonElement;
+      expect(saveBtn.textContent).toBe('Save');
+
+      // 1. Click Save -> queues 'save' and starts in-flight fetch
+      saveBtn.click();
+      await env.flush();
+      expect(seenRequests).toEqual([
+        { articleId: 'race-save-1', type: 'save' },
+      ]);
+
+      // 2. While 'save' fetch is still in-flight under withOutboxLock, click Unsave -> queues behind lock
+      const unsaveBtn = env.results.querySelector(
+        'article[data-article-id="race-save-1"] button[data-action="save"]',
+      ) as HTMLButtonElement;
+      expect(unsaveBtn.textContent).toBe('Unsave');
+      unsaveBtn.click();
+      await env.flush();
+
+      // 3. Resolve the earlier in-flight 'save' with HTTP 502: Unsave runs after lock release, supersedes save, and leaves only ['unsave']
+      resolveInFlightSave(
+        new Response(JSON.stringify({ error: 'Bad Gateway' }), {
+          status: 502,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+      await env.flush();
+      await env.flush();
+
+      const remainingTypes = Array.from(env.outboxStore.values()).map(
+        (item) => item.type,
+      );
+      expect(remainingTypes).toEqual(['unsave']);
+    });
+
+    it('probes GET /login when CSRF cookie is missing on 403 and auto-resets blockedStatus: 403 on online, focus, and visibilitychange without Sign-in prompt', async () => {
+      const allowCsrfMintOnLogin = true;
+      let rejectInteractionsWith403 = false;
+      const calls: Array<{ method: string; url: string; csrf: string | null }> =
+        [];
+
+      const env = await bootOfflinePage({
+        pathname: '/',
+        onLine: false,
+        cookie: '',
+        articles: [
+          { id: 'csrf-1', title: 'CSRF Probe Story 1', offline_rank_score: 30 },
+          { id: 'csrf-2', title: 'CSRF Probe Story 2', offline_rank_score: 20 },
+          { id: 'csrf-3', title: 'CSRF Probe Story 3', offline_rank_score: 10 },
+        ],
+        fetchImpl: async (input, init) => {
+          const url = String(input);
+          const method = (init?.method ?? 'GET').toUpperCase();
+          const headers = new Headers(init?.headers);
+          const csrf = headers.get('x-csrf-token');
+          calls.push({ method, url, csrf });
+          if (url === '/login') {
+            if (allowCsrfMintOnLogin) {
+              env.setCookie('feed-me-maybe-csrf=minted-from-login');
+            }
+            return new Response('<html>login</html>', { status: 200 });
+          }
+          if (rejectInteractionsWith403 || csrf !== 'minted-from-login') {
+            return new Response(JSON.stringify({ error: 'Invalid CSRF' }), {
+              status: 403,
+              headers: { 'content-type': 'application/json' },
+            });
+          }
+          return new Response(JSON.stringify({ success: true }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        },
+      });
+
+      // 1. Missing CSRF cookie on reconnect: initial POST returns 403 -> probes GET /login -> retries once with minted token and drains
+      const cards = env.results.querySelectorAll('article');
+      (
+        cards[0].querySelector(
+          'button[data-action="save"]',
+        ) as HTMLButtonElement
+      ).click();
+      await env.flush();
+
+      env.setOnline(true);
+      await env.flush();
+      await env.flush();
+
+      expect(calls).toEqual([
+        { method: 'POST', url: '/api/interactions', csrf: null },
+        { method: 'GET', url: '/login', csrf: null },
+        {
+          method: 'POST',
+          url: '/api/interactions',
+          csrf: 'minted-from-login',
+        },
+      ]);
+      expect(env.outboxStore.size).toBe(0);
+
+      // 2. When 403 persists, item blocks with blockedStatus: 403 WITHOUT showing the 401 Sign-in link,
+      // and automatically resets and drains on focus, visibilitychange, and online
+      for (const trigger of ['focus', 'visibilitychange', 'online'] as const) {
+        calls.length = 0;
+        env.setOnline(false);
+        rejectInteractionsWith403 = true;
+        const targetCard = env.results.querySelectorAll('article')[1]!;
+        (
+          targetCard.querySelector(
+            'button[data-action="read"]',
+          ) as HTMLButtonElement
+        ).click();
+        await env.flush();
+
+        env.setOnline(true);
+        await env.flush();
+        await env.flush();
+
+        const blockedItems = Array.from(env.outboxStore.values());
+        expect(blockedItems).toMatchObject([
+          {
+            state: 'blocked',
+            blockedStatus: 403,
+          },
+        ]);
+        expect(env.status.querySelector('a')).toBeNull();
+        expect(env.status.textContent).toBe(
+          'Some offline actions need attention. Reload online to review.',
+        );
+
+        rejectInteractionsWith403 = false;
+        if (trigger === 'focus') {
+          env.fakeWindow.dispatch('focus');
+        } else if (trigger === 'visibilitychange') {
+          env.setVisibilityState('hidden');
+          env.setVisibilityState('visible');
+        } else {
+          env.fakeWindow.dispatch('online');
+        }
+        await env.flush();
+        await env.flush();
+
+        expect(env.outboxStore.size).toBe(0);
+      }
+    });
+
+    it('inherits blockedStatus: 401 across dedupe groups and companion rewrites in offline.js while preserving Sign-in prompt', async () => {
+      const fetchCalls: string[] = [];
+      let sessionValid = false;
+
+      // 1. thumbs_down (blockedStatus: 401) on /recovery -> clicking Restore emits companion unthumbs_up + restore
+      // across dedupe groups; BOTH inherit blockedStatus: 401 and Sign-in banner stays active with 0 fetches
+      const recovery401Env = await bootOfflinePage({
+        pathname: '/recovery',
+        onLine: true,
+        articles: [
+          {
+            id: 'auth-down-1',
+            title: 'Blocked Disliked Story',
+            thumbs_down: false,
+            hidden: false,
+          },
+        ],
+        outbox: [
+          {
+            id: 'mut-401-down',
+            articleId: 'auth-down-1',
+            type: 'thumbs_down',
+            dedupeKey: 'auth-down-1:hide',
+            sequence: 1,
+            queuedAt: 600,
+            attempts: 1,
+            nextAttemptAt: 600,
+            state: 'blocked',
+            blockedStatus: 401,
+            lastError: 'Unauthorized (401)',
+          },
+        ],
+        fetchImpl: async (input) => {
+          fetchCalls.push(String(input));
+          if (!sessionValid) {
+            return new Response(
+              JSON.stringify({ error: 'Unauthorized (401)' }),
+              {
+                status: 401,
+                headers: { 'content-type': 'application/json' },
+              },
+            );
+          }
+          return new Response(JSON.stringify({ success: true }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        },
+      });
+      await recovery401Env.flush();
+
+      expect(recovery401Env.status.textContent).toBe(
+        'Session expired — queued actions need sign-in to sync. Sign in when online to continue.',
+      );
+      expect(
+        recovery401Env.status.querySelector('a')?.getAttribute('href'),
+      ).toBe('/login?returnTo=%2Frecovery');
+
+      // Flip sessionValid = true without focus/online trigger: clicking Restore must NOT fire any network request
+      // because both unthumbs_up and restore inherit state: 'blocked', blockedStatus: 401
+      sessionValid = true;
+      fetchCalls.length = 0;
+
+      (
+        recovery401Env.results.querySelector(
+          'button[data-action="hide"]',
+        ) as HTMLButtonElement
+      ).click();
+      await recovery401Env.flush();
+      await recovery401Env.flush();
+
+      const inherited = Array.from(recovery401Env.outboxStore.values()).sort(
+        (a, b) => Number(a.sequence) - Number(b.sequence),
+      );
+      expect(inherited).toMatchObject([
+        {
+          articleId: 'auth-down-1',
+          type: 'unthumbs_up',
+          dedupeKey: 'auth-down-1:thumbs_up',
+          state: 'blocked',
+          blockedStatus: 401,
+          lastError: 'Unauthorized (401)',
+        },
+        {
+          articleId: 'auth-down-1',
+          type: 'restore',
+          dedupeKey: 'auth-down-1:hide',
+          state: 'blocked',
+          blockedStatus: 401,
+          lastError: 'Unauthorized (401)',
+        },
+      ]);
+      expect(fetchCalls).toEqual([]);
+      expect(recovery401Env.status.textContent).toBe(
+        'Session expired — queued actions need sign-in to sync. Sign in when online to continue.',
+      );
+
+      // 2. unread (blockedStatus: 401, read group) -> navigating to /articles/<id> queues 'open' (open group)
+      // across dedupe groups and inherits blockedStatus: 401
+      const unreadToOpenEnv = await bootOfflinePage({
+        pathname: '/articles/auth-unread-open',
+        onLine: false,
+        articles: [
+          {
+            id: 'auth-unread-open',
+            title: 'Unread Blocked To Open',
+            read: true,
+            saved: false,
+            hidden: false,
+          },
+        ],
+        outbox: [
+          {
+            id: 'mut-401-unread',
+            articleId: 'auth-unread-open',
+            type: 'unread',
+            dedupeKey: 'auth-unread-open:read',
+            sequence: 1,
+            queuedAt: 700,
+            attempts: 1,
+            nextAttemptAt: 700,
+            state: 'blocked',
+            blockedStatus: 401,
+            lastError: 'Expired session',
+          },
+        ],
+      });
+      await unreadToOpenEnv.flush();
+
+      expect(Array.from(unreadToOpenEnv.outboxStore.values())).toMatchObject([
+        {
+          articleId: 'auth-unread-open',
+          type: 'open',
+          dedupeKey: 'auth-unread-open:open',
+          state: 'blocked',
+          blockedStatus: 401,
+          lastError: 'Expired session',
+        },
+      ]);
     });
   });
 

@@ -9,10 +9,12 @@ import {
   validateCustomBaseUrl,
 } from '#lib/server/ai/config-validation.ts';
 import {
-  decryptProviderCredentials,
   hasProviderCredentials,
+  inspectProviderCredentials,
   mergeProviderCredentials,
+  resolveCanonicalCredential,
   resolveProviderApiKey,
+  UNREADABLE_AI_CREDENTIALS_ERROR,
 } from '#lib/server/ai/credentials.ts';
 import { getProvider } from '#lib/server/ai/models-dev.ts';
 import { ProviderHttpError } from '#lib/server/ai/provider-error.ts';
@@ -175,10 +177,11 @@ export const POST: RequestHandler = async ({ request, locals }) => {
       hasProviderCredentials(row.api_key_encrypted, row.api_key_nonce),
     ) ?? existingRows[0];
 
-  const existingCredentials = decryptProviderCredentials(
+  const inspectedExisting = inspectProviderCredentials(
     existing?.api_key_encrypted,
     existing?.api_key_nonce,
   );
+  const existingCredentials = inspectedExisting.credentials;
   const incomingSecretCandidates = [
     ...Object.values(safeConfig),
     ...Object.values(existingCredentials),
@@ -293,6 +296,22 @@ export const POST: RequestHandler = async ({ request, locals }) => {
         error: 'Enter a valid model ID for the selected provider.',
       } satisfies AiConnectionTestResult,
       { status: 400 },
+    );
+  }
+
+  if (
+    inspectedExisting.isUnreadable &&
+    !resolveCanonicalCredential(safeConfig, provider?.requiredEnvVars ?? [])
+  ) {
+    return Response.json(
+      {
+        ok: false,
+        status: null,
+        durationMs: 0,
+        model: null,
+        error: UNREADABLE_AI_CREDENTIALS_ERROR,
+      } satisfies AiConnectionTestResult,
+      { status: 409 },
     );
   }
 

@@ -763,4 +763,81 @@ describe('processArticleCrawlJob origin-scoped feed auth and headers', () => {
         'https://archive.is/20260101/https://example.com/stories/keep',
     });
   });
+
+  it('unblocks hidden saved empty-body stubs in isArticleBlockedForBackgroundCrawl while blocking hidden saved snapshots and hidden unsaved stubs', async () => {
+    const { isArticleBlockedForBackgroundCrawl } =
+      await import('./article-crawl');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    db.prepare(
+      `INSERT INTO feeds (id, url, title, enabled, fetch_full_text, created_at, updated_at)
+       VALUES ('feed-block-check', 'https://example.com/rss', 'Block Check', 1, 1, ?, ?)`,
+    ).run(now, now);
+    db.prepare(
+      `INSERT INTO articles (id, feed_id, url, title, content, read, saved, hidden, fetched_at, created_at, updated_at)
+       VALUES ('art-explicit-hide-saved', 'feed-block-check', 'https://example.com/1', 'Saved Stub', '', 1, 1, 1, ?, ?, ?)`,
+    ).run(now, now, now);
+    db.prepare(
+      `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+       VALUES ('ui-explicit-hide', 'art-explicit-hide-saved', 'hide', ?, '{"auto":false}')`,
+    ).run(now);
+
+    // Hidden saved empty-body stub is NOT blocked, even with an explicit hide interaction
+    expect(
+      isArticleBlockedForBackgroundCrawl({
+        id: 'art-explicit-hide-saved',
+        read: 1,
+        saved: 1,
+        hidden: 1,
+        content: '',
+        rejected: 0,
+        thumbs_down: 0,
+        cleared_at: null,
+      }),
+    ).toBe(false);
+
+    // Hidden saved article with non-empty body and explicit hide remains blocked
+    expect(
+      isArticleBlockedForBackgroundCrawl({
+        id: 'art-explicit-hide-saved',
+        read: 1,
+        saved: 1,
+        hidden: 1,
+        content: '<p>Preserved saved snapshot prose.</p>',
+        rejected: 0,
+        thumbs_down: 0,
+        cleared_at: null,
+      }),
+    ).toBe(true);
+
+    // Unread hidden unsaved stub remains blocked
+    expect(
+      isArticleBlockedForBackgroundCrawl({
+        id: 'art-unread-hidden-unsaved',
+        read: 0,
+        saved: 0,
+        hidden: 1,
+        content: '',
+        rejected: 0,
+        thumbs_down: 0,
+        cleared_at: null,
+      }),
+    ).toBe(true);
+
+    // Cleared saved stub remains blocked
+    expect(
+      isArticleBlockedForBackgroundCrawl({
+        id: 'art-explicit-hide-saved',
+        read: 1,
+        saved: 1,
+        hidden: 1,
+        content: '',
+        rejected: 0,
+        thumbs_down: 0,
+        cleared_at: now,
+      }),
+    ).toBe(true);
+  });
 });

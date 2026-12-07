@@ -22,11 +22,15 @@
   } from '#lib/client/watermark-sync.ts';
   import LoadingState from '#lib/components/LoadingState.svelte';
   import {
+    applyCompensatingUndoToRecoveryArticle,
+    buildCompensatingRecoveryUndoMutations,
     buildRecoveryUrlSearch,
     compareRecoveryOrder,
     describeRecoveryEmptyState,
     effectiveHideReason,
     EMPTY_COUNTS,
+    isTransientHttpStatus,
+    isTransientNetworkError,
     mapCachedToRecoveryArticle,
     matchesActiveRecoveryFilter,
     matchesOfflineRecoveryQuery,
@@ -99,7 +103,7 @@
   let selectedFeedId = $state('');
   let searchInput = $state('');
   let appliedQuery = $state('');
-  let selectedIds = new SvelteSet<string>();
+  const selectedIds = new SvelteSet<string>();
 
   let loading = $state(true);
   let loadingMore = $state(false);
@@ -622,15 +626,22 @@
       if (response.status === 401) {
         markSessionExpired();
         recoveryUnauthorized = true;
-        const authError = new Error(
-          append
-            ? 'Session expired — sign in to load more recovery articles.'
-            : 'Session expired — sign in to view recovery articles.',
-        );
-        (authError as Error & { isHttpError?: boolean }).isHttpError = true;
-        throw authError;
+        if (sequence === requestSequence) {
+          if (!append && articles.length === 0) {
+            await loadCachedRecoveryFallback();
+          }
+          loading = false;
+          loadingMore = false;
+        }
+        await redirectToLoginOnUnauthorized();
+        return;
       }
       if (!response.ok) {
+        if (isTransientHttpStatus(response.status)) {
+          if (!append && (await loadCachedRecoveryFallback())) {
+            return;
+          }
+        }
         const message = await responseErrorMessage(
           response,
           append
@@ -720,7 +731,11 @@
         'isHttpError' in error &&
         (error as { isHttpError?: boolean }).isHttpError,
       );
-      if (!append && !isHttpError && (await loadCachedRecoveryFallback())) {
+      if (
+        !append &&
+        (!isHttpError || isTransientNetworkError(error)) &&
+        (await loadCachedRecoveryFallback())
+      ) {
         return;
       }
       if (!append) {
@@ -1090,8 +1105,90 @@
     },
     actionKind: 'restore' | 'boost' = 'restore',
   ) {
+    const scope = offlineScope();
+    const notifyOutboxChanged = () => {
+      if (
+        typeof window !== 'undefined' &&
+        typeof window.dispatchEvent === 'function'
+      ) {
+        window.dispatchEvent(
+          new CustomEvent('feed-me-maybe:outbox-changed', {
+            detail: { scope },
+          }),
+        );
+      }
+    };
+    const queueCompensatingUndo = async (blockedStatus?: number) => {
+      const compensating = buildCompensatingRecoveryUndoMutations(
+        snapshotArticles,
+        actionKind,
+        blockedStatus !== undefined ? { blockedStatus } : undefined,
+      );
+      if (compensating.length === 0) return;
+      await enqueueOfflineMutations(scope, compensating);
+      notifyOutboxChanged();
+
+      if (blockedStatus === 401) {
+        markSessionExpired();
+        recoveryUnauthorized = true;
+        const count = snapshotArticles.length;
+        statusAnnouncement =
+          count === 1
+            ? 'Session expired — queued undo for sign-in.'
+            : `Session expired — queued undo for ${count} articles for sign-in.`;
+        await redirectToLoginOnUnauthorized();
+        return;
+      }
+
+      const revertedItems = snapshotArticles.map((item) =>
+        applyCompensatingUndoToRecoveryArticle(item, actionKind),
+      );
+      const filtersChanged =
+        selectedKind !== restoreFilters.kind ||
+        selectedReason !== restoreFilters.reason ||
+        selectedFeedId !== restoreFilters.feedId ||
+        appliedQuery.trim() !== restoreFilters.query;
+      if (filtersChanged) {
+        selectedIds.clear();
+        await loadCachedRecoveryFallback();
+        writeRecoveryReaderQueue();
+      } else {
+        const matchingItems = revertedItems.filter((item) =>
+          matchesActiveRecoveryFilter(item, {
+            reason: selectedKind === 'hidden' ? 'all' : selectedReason,
+            kind: selectedKind,
+          }),
+        );
+        const existingIds = new SvelteSet(articles.map((item) => item.id));
+        const merged = [
+          ...articles,
+          ...matchingItems.filter((item) => !existingIds.has(item.id)),
+        ].sort(compareRecoveryOrder);
+        articles = merged;
+        adjustLocalCounts(revertedItems, 1);
+        writeRecoverySnapshot();
+        writeRecoveryReaderQueue();
+      }
+
+      const count = snapshotArticles.length;
+      const actionNoun = actionKind === 'boost' ? 'boost' : 'restore';
+      statusAnnouncement =
+        count === 1
+          ? `Queued undo of 1 article ${actionNoun} for sync.`
+          : `Queued undo of ${count} article ${actionNoun}s for sync.`;
+      addToast(
+        count === 1
+          ? 'Undo queued — will sync when you’re online'
+          : `Queued undo for ${count} articles — will sync when you’re online`,
+        'info',
+      );
+    };
+
     try {
-      const scope = offlineScope();
+      if (navigator.onLine === false) {
+        await queueCompensatingUndo();
+        return;
+      }
       const anchorHeaders = await getStoredStateAnchorHeader(scope);
       const undoRes = await fetchWithCsrf('/api/article-state/undo', {
         method: 'POST',
@@ -1102,10 +1199,14 @@
         body: JSON.stringify({ operationId }),
       });
       if (undoRes.status === 401) {
-        await redirectToLoginOnUnauthorized();
+        await queueCompensatingUndo(401);
         return;
       }
       if (!undoRes.ok) {
+        if (isTransientHttpStatus(undoRes.status)) {
+          await queueCompensatingUndo();
+          return;
+        }
         const errPayload = (await undoRes
           .clone()
           .json()
@@ -1232,7 +1333,15 @@
           'success',
         );
       }
-    } catch {
+    } catch (error) {
+      if (navigator.onLine === false || isTransientNetworkError(error)) {
+        try {
+          await queueCompensatingUndo();
+          return;
+        } catch {
+          // Fall through to error toast below.
+        }
+      }
       addToast(
         actionKind === 'boost'
           ? 'Could not undo this boost'
@@ -1361,21 +1470,12 @@
         markSessionExpired();
         recoveryUnauthorized = true;
         const scope = offlineScope();
-        const knownFeeds = [...feeds, ...layoutFeedMetadata()];
         await enqueueOfflineMutations(
           scope,
-          pendingArticles.map((item) => ({
-            articleId: item.id,
-            type: 'restore' as const,
+          targetIds.map((articleId) => ({
+            articleId,
+            type: action,
             blockedStatus: 401,
-            articleSnapshot: {
-              ...toOfflineCacheArticle(item, knownFeeds),
-              hidden: false,
-              hide_on_open: false,
-              hide_reason: null,
-              thumbs_down: false,
-              rejected: false,
-            },
           })),
         );
         if (
@@ -1393,13 +1493,21 @@
           skipAutoAppend: true,
         });
         statusAnnouncement =
-          targetIds.length === 1
-            ? 'Session expired — queued 1 article restore for sign-in.'
-            : `Session expired — queued ${targetIds.length} article restores for sign-in.`;
+          action === 'boost'
+            ? targetIds.length === 1
+              ? 'Session expired — queued 1 article boost for sign-in.'
+              : `Session expired — queued ${targetIds.length} article boosts for sign-in.`
+            : targetIds.length === 1
+              ? 'Session expired — queued 1 article restore for sign-in.'
+              : `Session expired — queued ${targetIds.length} article restores for sign-in.`;
         await redirectToLoginOnUnauthorized();
         return;
       }
       if (!response.ok) {
+        if (isTransientHttpStatus(response.status)) {
+          await queueOfflineMutation();
+          return;
+        }
         const errPayload = (await response
           .clone()
           .json()
@@ -1511,10 +1619,7 @@
         addToast(toastLabel, 'success');
       }
     } catch (error) {
-      if (
-        error instanceof TypeError ||
-        (error instanceof DOMException && error.name === 'TimeoutError')
-      ) {
+      if (navigator.onLine === false || isTransientNetworkError(error)) {
         try {
           await queueOfflineMutation();
           return;

@@ -159,8 +159,9 @@ replace the container.
 to a different location. Overriding it to a path outside the persistent volume
 (e.g. `/data/feed-me-maybe.db`) will cause data loss on every redeploy.
 
-If you change `APP_SECRET` after storing AI provider credentials, previously saved
-encrypted values may no longer be readable.
+If you change `APP_SECRET` after storing private feed passwords or cookies (`feeds`),
+webhook secrets or custom headers (`webhooks`), or AI provider credentials
+(`provider_configs`), previously saved encrypted values may no longer be readable.
 
 ### CapRover
 
@@ -189,19 +190,29 @@ keeping `ORIGIN` unset (blank `ORIGIN=""` values are cleared at startup).
 do not need to set these manually unless you want a different database location
 or want to pin a canonical `ORIGIN` (e.g. `https://feed.example.com`).
 
+CapRover runs each app as a Docker Swarm service (`srv-captain--feed` for an app
+named `feed`). The offline file-copy backup and restore workflow in
+[Backup & Restore](docs/backup-restore.md) supports a single-node Swarm only:
+the workflow verifies that the one manager node is local, captures the running
+task's `/app/data` mount, scales the service to zero, and verifies the helper
+container uses that same mount before copying files. Do not use that workflow
+on a multi-node cluster, where a manager-local `docker ps` cannot establish
+cluster-wide quiescence. See the [Deployment Guide](docs/deployment.md) for
+the same prerequisite.
+
 ## Environment Variables
 
-| Variable            | Required                        | Default                                                                   | Description                                                                                                                                                                                                              |
-| ------------------- | ------------------------------- | ------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `APP_PASSWORD`      | Yes                             | -                                                                         | Password for application access                                                                                                                                                                                          |
-| `APP_SECRET`        | Required for AI/webhook secrets | -                                                                         | Random secret used to encrypt provider and webhook credentials; generate with `openssl rand -hex 32`. There is no fallback key.                                                                                          |
-| `ORIGIN`            | Recommended                     | `-` (`http://localhost:${PORT:-3000}` in Docker Compose)                  | Browser-facing URL (e.g. `http://localhost:3000`, `http://192.168.1.50:3000`, or `https://feed.example.com`). Required for plain-HTTP `docker run` and non-`localhost` access; unset in the image to use `X-Forwarded-*` |
-| `COOKIE_SECURE`     | No                              | Request protocol (`true` on `https:`, `false` on `http:`)                 | Explicit `true` or `false` override for the `Secure` attribute on session and CSRF cookies                                                                                                                               |
-| `DATABASE_URL`      | No                              | `./data/feed-me-maybe.db` locally, `/app/data/feed-me-maybe.db` in Docker | Path to the SQLite database file. Already set in the Docker image; do not override unless you need a different location                                                                                                  |
-| `HOST`              | No                              | `0.0.0.0`                                                                 | Server bind address                                                                                                                                                                                                      |
-| `PORT`              | No                              | `3000`                                                                    | Server port                                                                                                                                                                                                              |
-| `REDDIT_USER_AGENT` | No                              | `web:feed-me-maybe:v1.0 (by /u/sgerner)`                                  | Custom User-Agent for Reddit requests; use this to bypass 403 Forbidden blocks                                                                                                                                           |
-| `PROXY_BASE_URL`    | No                              | `https://feed-me-maybe-proxy.your-name.workers.dev`                       | Generic proxy worker used for per-feed proxying, Reddit comments, and other blocked fetches. `REDDIT_BASE_URL` is still accepted as a legacy alias.                                                                      |
+| Variable            | Required                                   | Default                                                                   | Description                                                                                                                                                                                                                                                             |
+| ------------------- | ------------------------------------------ | ------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `APP_PASSWORD`      | Yes                                        | -                                                                         | Password for application access                                                                                                                                                                                                                                         |
+| `APP_SECRET`        | Required for feed, AI, and webhook secrets | -                                                                         | Random secret (at least 32 characters) used to encrypt private feed passwords and cookies (`feeds`), webhook secrets and custom headers (`webhooks`), and AI provider credentials (`provider_configs`); generate with `openssl rand -hex 32`. There is no fallback key. |
+| `ORIGIN`            | Recommended                                | `-` (`http://localhost:${PORT:-3000}` in Docker Compose)                  | Browser-facing URL (e.g. `http://localhost:3000`, `http://192.168.1.50:3000`, or `https://feed.example.com`). Required for plain-HTTP `docker run` and non-`localhost` access; unset in the image to use `X-Forwarded-*`                                                |
+| `COOKIE_SECURE`     | No                                         | Request protocol (`true` on `https:`, `false` on `http:`)                 | Explicit `true` or `false` override for the `Secure` attribute on session and CSRF cookies                                                                                                                                                                              |
+| `DATABASE_URL`      | No                                         | `./data/feed-me-maybe.db` locally, `/app/data/feed-me-maybe.db` in Docker | Path to the SQLite database file. Already set in the Docker image; do not override unless you need a different location                                                                                                                                                 |
+| `HOST`              | No                                         | `0.0.0.0`                                                                 | Server bind address                                                                                                                                                                                                                                                     |
+| `PORT`              | No                                         | `3000`                                                                    | Server port                                                                                                                                                                                                                                                             |
+| `REDDIT_USER_AGENT` | No                                         | `web:feed-me-maybe:v1.0 (by /u/sgerner)`                                  | Custom User-Agent for Reddit requests; use this to bypass 403 Forbidden blocks                                                                                                                                                                                          |
+| `PROXY_BASE_URL`    | No                                         | `https://feed-me-maybe-proxy.your-name.workers.dev`                       | Generic proxy worker used for per-feed proxying, Reddit comments, and other blocked fetches. `REDDIT_BASE_URL` is still accepted as a legacy alias.                                                                                                                     |
 
 AI providers are configured in **Settings > AI** and stored in SQLite (`provider_configs`).
 
@@ -314,7 +325,7 @@ Install the Python check tools in a virtual environment (so `ruff` and `mypy` re
 ```bash
 python3 -m venv .venv
 . .venv/bin/activate
-python -m pip install -r requirements-dev.txt
+python -m pip install --require-hashes --only-binary :all: -r requirements-dev.txt
 ```
 
 Run the full local verification suite matching `.github/workflows/ci.yml`:

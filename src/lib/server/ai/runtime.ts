@@ -1,8 +1,8 @@
 import { getDb } from '#lib/server/db/index.ts';
 import { isLoopbackUrl } from '#lib/server/network.ts';
 import {
-  decryptProviderCredentials,
   hasUsableProviderAuth,
+  inspectProviderCredentials,
   resolveProviderApiKey,
 } from './credentials';
 import { createAiClient } from './client';
@@ -69,10 +69,14 @@ export async function getConfiguredAiClient() {
 
   const customBaseUrl = config.custom_base_url?.trim() || '';
   const allowLoopback = Boolean(customBaseUrl) && isLoopbackUrl(customBaseUrl);
-  const decryptedConfig = decryptProviderCredentials(
+  const inspectedCredentials = inspectProviderCredentials(
     config.api_key_encrypted,
     config.api_key_nonce,
   );
+  if (inspectedCredentials.isUnreadable) {
+    return null;
+  }
+  const decryptedConfig = inspectedCredentials.credentials;
   if (Object.keys(decryptedConfig).length === 0 && !allowLoopback) {
     return null;
   }

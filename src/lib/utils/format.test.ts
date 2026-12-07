@@ -1,9 +1,14 @@
+import dns from 'node:dns/promises';
 import { readFileSync } from 'node:fs';
+import http from 'node:http';
 import { resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { parseHTML } from 'linkedom';
 import { marked } from 'marked';
+import { render } from 'svelte/server';
 import { describe, expect, it, vi } from 'vitest';
+import { createTestDb } from '#lib/server/db/test-db.ts';
+import LoginPage from '../../routes/login/+page.svelte';
 import {
   MAX_OPEN_TAG_DEPTH,
   countUserContentIds,
@@ -358,6 +363,341 @@ describe('formatContent', () => {
     const headersMatch = cappedHeadersResult.match(/headers="([^"]+)"/);
     expect(headersMatch).not.toBeNull();
     expect(headersMatch![1].split(' ')).toHaveLength(64);
+  });
+
+  it('runs sanitizeHtml, renderContent, and stripHtmlToText in linear time on 40,000-space <a> attributes and 40,000 unclosed < runs', () => {
+    const spaces40k = ' '.repeat(40_000);
+    const unclosedLt10k = '<'.repeat(10_000);
+    const unclosedLt40k = '<'.repeat(40_000);
+
+    const textAnchor40k = `<p><a href="https://fixture.example/post-large" title="${spaces40k}" data-image-link="true">marker-large</a></p>`;
+    const standaloneImageAnchor40k = `<p><a href="https://fixture.example/full.jpg" title="${spaces40k}" ${spaces40k}><img src="https://fixture.example/thumb.jpg" alt="Diagram"></a></p>`;
+    const authoredAriaAnchor40k = `<p><a href="https://fixture.example/authored.jpg" aria-label="Custom label" title="${spaces40k}"><img src="https://fixture.example/thumb.jpg" alt="Ignored fallback"></a></p>`;
+    const nonImageSchemeAnchors40k = [
+      `<a href="#section-target" title="${spaces40k}"><img src="https://fixture.example/jump.png" alt="Jump"></a>`,
+      `<a href="mailto:ops@fixture.example" title="${spaces40k}"><img src="https://fixture.example/mail.png" alt="Mail"></a>`,
+      `<a href="tel:+15551234567" title="${spaces40k}"><img src="https://fixture.example/phone.png" alt="Call"></a>`,
+    ].join('');
+
+    // Warm up JIT paths before timing assertions.
+    sanitizeHtml(
+      '<p><a href="https://fixture.example/w" title="   "><img src="https://fixture.example/w.jpg" alt="w"></a></p>',
+    );
+    renderContent('<p><a href="https://fixture.example/w">w</a></p>');
+    stripHtmlToText('<p>warmup</p><<<');
+
+    const tSanitizeTextStart = performance.now();
+    const sanitizedTextOnce = sanitizeHtml(textAnchor40k);
+    const sanitizeTextMs = performance.now() - tSanitizeTextStart;
+
+    const tRenderTextStart = performance.now();
+    const renderedTextTwice = renderContent(sanitizedTextOnce);
+    const renderTextMs = performance.now() - tRenderTextStart;
+
+    expect(sanitizedTextOnce).toContain(
+      'href="https://fixture.example/post-large"',
+    );
+    expect(sanitizedTextOnce).toContain('>marker-large</a>');
+    expect(sanitizedTextOnce).not.toContain('data-image-link');
+    expect(renderedTextTwice).toBe(sanitizedTextOnce);
+    expect(sanitizeTextMs).toBeLessThan(150);
+    expect(renderTextMs).toBeLessThan(150);
+
+    const tSanitizeImgStart = performance.now();
+    const sanitizedImgOnce = sanitizeHtml(standaloneImageAnchor40k);
+    const sanitizedImgTwice = sanitizeHtml(sanitizedImgOnce);
+    const sanitizeImgMs = performance.now() - tSanitizeImgStart;
+
+    expect(sanitizedImgOnce).toContain('aria-label="Diagram"');
+    expect(sanitizedImgOnce).toContain('data-image-link="true"');
+    expect(sanitizedImgTwice).toBe(sanitizedImgOnce);
+    expect(sanitizeImgMs).toBeLessThan(150);
+
+    const sanitizedAuthored = sanitizeHtml(authoredAriaAnchor40k);
+    expect(sanitizedAuthored).toContain('aria-label="Custom label"');
+    expect(sanitizedAuthored).toContain('data-image-link="true"');
+    expect(sanitizeHtml(sanitizedAuthored)).toBe(sanitizedAuthored);
+
+    const sanitizedNonWeb = sanitizeHtml(nonImageSchemeAnchors40k);
+    expect(sanitizedNonWeb).not.toContain('data-image-link');
+    expect(sanitizedNonWeb).toContain('aria-label="Jump"');
+    expect(sanitizedNonWeb).toContain('aria-label="Mail"');
+    expect(sanitizedNonWeb).toContain('aria-label="Call"');
+    expect(sanitizeHtml(sanitizedNonWeb)).toBe(sanitizedNonWeb);
+
+    const tStripSmallStart = performance.now();
+    const strippedSmall = stripHtmlToText(unclosedLt10k);
+    const stripSmallMs = performance.now() - tStripSmallStart;
+
+    const tStripLargeStart = performance.now();
+    const strippedLarge = stripHtmlToText(unclosedLt40k);
+    const stripLargeMs = performance.now() - tStripLargeStart;
+
+    expect(strippedSmall).toBe(unclosedLt10k);
+    expect(strippedLarge).toBe(unclosedLt40k);
+    expect(stripHtmlToText(`<p>Alpha</p>   \n\t  ${unclosedLt40k}`)).toBe(
+      `Alpha ${unclosedLt40k}`,
+    );
+    expect(stripLargeMs).toBeLessThan(100);
+    expect(stripLargeMs).toBeLessThan(Math.max(stripSmallMs, 5) * 8);
+
+    const tHtmlLtStart = performance.now();
+    const sanitizedLt = sanitizeHtml(`<p>${unclosedLt40k}</p>`);
+    const renderedLt = renderContent(`<p>${unclosedLt40k}</p>`);
+    const htmlLtMs = performance.now() - tHtmlLtStart;
+
+    expect(sanitizedLt).toBe(`<p>${'&lt;'.repeat(40_000)}</p>`);
+    expect(renderedLt).toBe(sanitizedLt);
+    expect(htmlLtMs).toBeLessThan(200);
+
+    const nextWithIds = `<h2 id="user-content-sec">Heading</h2><p>Body   text</p>${unclosedLt40k}`;
+    const prevWithoutIds = `<h2>Heading</h2><p>Body text</p>${unclosedLt40k}`;
+    expect(restoresUserContentIds(nextWithIds, prevWithoutIds)).toBe(true);
+  });
+
+  it('scales linearly across POST /api/feeds and keeps GET /login responsive during OPML background polling on 40k-45k space <a> attributes', async () => {
+    const buildRssXml = (slug: string, spaceCount: number, marker: string) =>
+      `<?xml version="1.0" encoding="UTF-8"?>` +
+      `<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">` +
+      `<channel><title>Fixture ${slug}</title><link>https://fixture.example/${slug}</link>` +
+      `<item><guid>guid-${slug}</guid><title>Post ${slug}</title>` +
+      `<link>https://fixture.example/post-${slug}</link>` +
+      `<content:encoded><![CDATA[<p><a href="https://fixture.example/post-${slug}" title="${' '.repeat(spaceCount)}">${marker}</a></p>]]></content:encoded>` +
+      `</item></channel></rss>`;
+
+    const feedFixtures: Record<string, string> = {
+      'https://fixture.example/warmup.xml': buildRssXml(
+        'warmup',
+        1_000,
+        'marker-warmup',
+      ),
+      'https://fixture.example/small.xml': buildRssXml(
+        'small',
+        10_000,
+        'marker-small',
+      ),
+      'https://fixture.example/large.xml': buildRssXml(
+        'large',
+        40_000,
+        'marker-large',
+      ),
+      'https://fixture.example/opml-poll.xml': buildRssXml(
+        'large',
+        45_000,
+        'marker-opml-poll',
+      ),
+    };
+
+    const testDb = createTestDb('feed-me-maybe-format-redos-');
+    const dnsSpy = vi
+      .spyOn(dns, 'lookup')
+      .mockResolvedValue([{ address: '93.184.216.34', family: 4 }] as never);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL | Request) => {
+        const href =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        const xml = feedFixtures[href];
+        if (!xml) {
+          return new Response('Not found', { status: 404 });
+        }
+        return new Response(xml, {
+          status: 200,
+          headers: { 'content-type': 'application/rss+xml; charset=utf-8' },
+        });
+      }),
+    );
+
+    const { POST: postFeeds } = await import('../../routes/api/feeds/+server');
+    const { load: loadLogin } = await import('../../routes/login/+page.server');
+    const { clearFeedPreviewCache } =
+      await import('#lib/server/feed-preview.ts');
+    const { importOpml } = await import('#lib/server/opml.ts');
+    const { pollFeeds, stopPolling } = await import('#lib/server/poller.ts');
+
+    try {
+      clearFeedPreviewCache();
+
+      const server = http.createServer((req, res) => {
+        void (async () => {
+          const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
+          if (req.method === 'GET' && reqUrl.pathname === '/login') {
+            const data = await loadLogin({
+              cookies: { get: () => undefined, set: () => undefined },
+              url: reqUrl,
+              request: new Request(reqUrl),
+            } as unknown as Parameters<typeof loadLogin>[0]);
+            const rendered = render(LoginPage, {
+              props: { data: data as never, form: null },
+            });
+            res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+            res.end(rendered.body);
+            return;
+          }
+
+          if (req.method === 'POST' && reqUrl.pathname === '/api/feeds') {
+            const chunks: Buffer[] = [];
+            for await (const chunk of req) {
+              chunks.push(Buffer.from(chunk as Uint8Array));
+            }
+            const rawBody = Buffer.concat(chunks).toString('utf8');
+            const response = await postFeeds({
+              locals: { sessionId: 'sess-redos' },
+              request: new Request('http://127.0.0.1/api/feeds', {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: rawBody,
+              }),
+            } as unknown as Parameters<typeof postFeeds>[0]);
+            const responseText = await response.text();
+            res.writeHead(response.status, {
+              'content-type':
+                response.headers.get('content-type') || 'application/json',
+            });
+            res.end(responseText);
+            return;
+          }
+
+          res.writeHead(404);
+          res.end();
+        })().catch((err) => {
+          res.writeHead(500);
+          res.end(String(err));
+        });
+      });
+
+      await new Promise<void>((resolveServer) => {
+        server.listen(0, '127.0.0.1', () => resolveServer());
+      });
+
+      try {
+        const address = server.address();
+        const port = typeof address === 'object' && address ? address.port : 0;
+
+        const postFeedRequest = (feedUrl: string) =>
+          new Promise<{ statusCode?: number; elapsed: number; body: string }>(
+            (resolveReq, rejectReq) => {
+              const payload = JSON.stringify({ url: feedUrl });
+              const startedAt = performance.now();
+              const req = http.request(
+                `http://127.0.0.1:${port}/api/feeds`,
+                {
+                  method: 'POST',
+                  headers: {
+                    'content-type': 'application/json',
+                    'content-length': Buffer.byteLength(payload),
+                  },
+                },
+                (res) => {
+                  const chunks: Buffer[] = [];
+                  res.on('data', (chunk: Buffer) => chunks.push(chunk));
+                  res.on('end', () => {
+                    resolveReq({
+                      statusCode: res.statusCode,
+                      elapsed: performance.now() - startedAt,
+                      body: Buffer.concat(chunks).toString('utf8'),
+                    });
+                  });
+                },
+              );
+              req.on('error', rejectReq);
+              req.end(payload);
+            },
+          );
+
+        const getLoginRequest = () =>
+          new Promise<{ statusCode?: number; elapsed: number; body: string }>(
+            (resolveReq, rejectReq) => {
+              const startedAt = performance.now();
+              const req = http.get(`http://127.0.0.1:${port}/login`, (res) => {
+                const chunks: Buffer[] = [];
+                res.on('data', (chunk: Buffer) => chunks.push(chunk));
+                res.on('end', () => {
+                  resolveReq({
+                    statusCode: res.statusCode,
+                    elapsed: performance.now() - startedAt,
+                    body: Buffer.concat(chunks).toString('utf8'),
+                  });
+                });
+              });
+              req.on('error', rejectReq);
+            },
+          );
+
+        // Warm up server routes and SSR pipeline
+        const warmupRun = await postFeedRequest(
+          'https://fixture.example/warmup.xml',
+        );
+        expect(warmupRun.statusCode).toBe(201);
+        const warmupLogin = await getLoginRequest();
+        expect(warmupLogin.statusCode).toBe(200);
+
+        const smallRun = await postFeedRequest(
+          'https://fixture.example/small.xml',
+        );
+        const largeRun = await postFeedRequest(
+          'https://fixture.example/large.xml',
+        );
+
+        expect(smallRun.statusCode).toBe(201);
+        expect(largeRun.statusCode).toBe(201);
+
+        const scalingRatio = largeRun.elapsed / Math.max(smallRun.elapsed, 1);
+
+        const opmlSummary = importOpml(
+          `<?xml version="1.0" encoding="UTF-8"?>` +
+            `<opml version="2.0"><body>` +
+            `<outline text="OPML Poll Fixture" type="rss" xmlUrl="https://fixture.example/opml-poll.xml" />` +
+            `</body></opml>`,
+        );
+        expect(opmlSummary.added).toBe(1);
+
+        const [pollResult, pollLogin] = await Promise.all([
+          pollFeeds(Date.now() + 60 * 60_000),
+          getLoginRequest(),
+        ]);
+        const pollLoginMs = pollLogin.elapsed;
+
+        expect(pollLogin.statusCode).toBe(200);
+        expect(pollLogin.body).toContain('Feed Me');
+        expect(pollResult.due).toBeGreaterThanOrEqual(1);
+
+        const storedContents = testDb.db
+          .prepare('SELECT content FROM articles')
+          .all() as Array<{ content: string }>;
+        expect(
+          storedContents.some((row) => row.content.includes('marker-small')),
+        ).toBe(true);
+        expect(
+          storedContents.some((row) => row.content.includes('marker-large')),
+        ).toBe(true);
+        expect(
+          storedContents.some((row) =>
+            row.content.includes('marker-opml-poll'),
+          ),
+        ).toBe(true);
+
+        expect(
+          (scalingRatio < 6.0 || largeRun.elapsed < 200) &&
+            largeRun.elapsed < 400 &&
+            pollLoginMs < 400,
+        ).toBe(true);
+      } finally {
+        await new Promise<void>((resolveClose, rejectClose) => {
+          server.close((err) => (err ? rejectClose(err) : resolveClose()));
+        });
+      }
+    } finally {
+      stopPolling();
+      clearFeedPreviewCache();
+      dnsSpy.mockRestore();
+      vi.unstubAllGlobals();
+      testDb.cleanup();
+    }
   });
 
   it('guards against DOM clobbering of main-content, app-sidebar, and window properties and drops invalid IDs', () => {
