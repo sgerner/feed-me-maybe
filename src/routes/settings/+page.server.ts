@@ -3,8 +3,10 @@ import type { PageServerLoad, Actions } from './$types';
 import { getDb } from '#lib/server/db/index.ts';
 import { fail } from '@sveltejs/kit';
 import { isArticleOpenMode } from '#lib/constants/article-open-modes.ts';
+import { isArticleSort, isFeedFilter } from '#lib/constants/article-sort.ts';
 import { isJevConfigured, isSubqConfigured } from '#lib/server/ai/jev.ts';
 import { getRankingProvider } from '#lib/server/ranking-provider.ts';
+import { getGlobalStreamDefaults } from '#lib/server/settings.ts';
 
 export const load: PageServerLoad = async ({ locals }) => {
   if (!locals.sessionId) return {};
@@ -19,11 +21,14 @@ export const load: PageServerLoad = async ({ locals }) => {
   const hideOnOpen = db
     .prepare("SELECT value FROM app_settings WHERE key = 'hide_on_open'")
     .get() as { value: string } | undefined;
+  const streamDefaults = getGlobalStreamDefaults(db);
 
   return {
     pollInterval: parseInt(pollInterval?.value || '15', 10),
     articleOpenMode: openMode?.value || 'app',
     hideOnOpen: hideOnOpen?.value === 'true',
+    defaultArticleSort: streamDefaults.defaultArticleSort,
+    defaultFeedFilter: streamDefaults.defaultFeedFilter,
     rankingProvider: getRankingProvider(),
     rankingProviderConfigured: {
       jev: isJevConfigured(),
@@ -67,6 +72,8 @@ export const actions: Actions = {
     const data = await request.formData();
     const openMode = data.get('openMode');
     const hideOnOpen = data.get('hideOnOpen') === 'on';
+    const defaultArticleSort = data.get('defaultArticleSort');
+    const defaultFeedFilter = data.get('defaultFeedFilter');
 
     if (!openMode || !isArticleOpenMode(openMode)) {
       return fail(400, {
@@ -76,13 +83,45 @@ export const actions: Actions = {
       });
     }
 
+    if (
+      defaultArticleSort !== null &&
+      (typeof defaultArticleSort !== 'string' ||
+        !isArticleSort(defaultArticleSort))
+    ) {
+      return fail(400, {
+        action: 'updateArticleSettings',
+        field: 'defaultArticleSort',
+        error: 'Choose a valid default article sort.',
+      });
+    }
+
+    if (
+      defaultFeedFilter !== null &&
+      (typeof defaultFeedFilter !== 'string' ||
+        !isFeedFilter(defaultFeedFilter))
+    ) {
+      return fail(400, {
+        action: 'updateArticleSettings',
+        field: 'defaultFeedFilter',
+        error: 'Choose a valid default feed filter.',
+      });
+    }
+
     const db = getDb();
-    db.prepare(
-      "UPDATE app_settings SET value = ?, updated_at = ? WHERE key = 'article_open_mode'",
-    ).run(String(openMode), Date.now());
-    db.prepare(
-      "UPDATE app_settings SET value = ?, updated_at = ? WHERE key = 'hide_on_open'",
-    ).run(hideOnOpen ? 'true' : 'false', Date.now());
+    const now = Date.now();
+    const upsertSetting = db.prepare(
+      'INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
+    );
+    db.transaction(() => {
+      upsertSetting.run('article_open_mode', String(openMode), now);
+      upsertSetting.run('hide_on_open', hideOnOpen ? 'true' : 'false', now);
+      if (typeof defaultArticleSort === 'string') {
+        upsertSetting.run('default_article_sort', defaultArticleSort, now);
+      }
+      if (typeof defaultFeedFilter === 'string') {
+        upsertSetting.run('default_feed_filter', defaultFeedFilter, now);
+      }
+    }).immediate();
 
     return { action: 'updateArticleSettings', success: true };
   },

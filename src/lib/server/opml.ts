@@ -1831,6 +1831,7 @@ export function importOpml(xml: string): OpmlImportSummary {
     const disabledCancelFeedIds: string[] = [];
     const fullTextDisabledCancelFeedIds: string[] = [];
     const forceOverwriteBackfillFeedIds: string[] = [];
+    const forceOverwritePreserveCompletedFeedIds: string[] = [];
     const legacyStampEntries: Array<{
       feedId: string;
       previousSettings: LegacyCrawlSettingsInput;
@@ -1952,6 +1953,29 @@ export function importOpml(xml: string): OpmlImportSummary {
         suspendedFetchCancelFeedIds.push(feedId);
       }
 
+      if (
+        isEnabled &&
+        !netDisabledNow &&
+        !netFullTextDisabledNow &&
+        (netCssSelectorChanged ||
+          netRemoveSelectorChanged ||
+          netUseProxyChanged ||
+          netAuthOrHeadersChanged)
+      ) {
+        legacyStampEntries.push({
+          feedId,
+          previousSettings: {
+            cssSelector: initial.css_selector ?? '',
+            removeSelector: initial.remove_selector ?? '',
+            useProxy: initial.use_proxy ? 1 : 0,
+            authUsername: initial.auth_username,
+            authPassword: initial.auth_password,
+            cookieHeader: initial.cookie_header,
+            pollSuspendedReason: initial.poll_suspended_reason,
+          },
+        });
+      }
+
       if (isEnabled && netAuthOrHeadersChanged) {
         authClearTombstoneFeedIds.push(feedId);
       }
@@ -1964,23 +1988,19 @@ export function importOpml(xml: string): OpmlImportSummary {
       } else if (netFullTextDisabledNow) {
         fullTextDisabledCancelFeedIds.push(feedId);
       } else if (netShouldForceOverwriteBackfill) {
-        forceOverwriteBackfillFeedIds.push(feedId);
+        if (netAuthOrHeadersChanged) {
+          forceOverwritePreserveCompletedFeedIds.push(feedId);
+        } else {
+          forceOverwriteBackfillFeedIds.push(feedId);
+        }
         if (netFullTextEnabledNow) {
           shouldWakePoller = true;
         }
       } else if (shouldBackfillCrawls) {
-        if (netCssSelectorChanged || netUseProxyChanged) {
-          legacyStampEntries.push({
-            feedId,
-            previousSettings: {
-              cssSelector: initial.css_selector ?? '',
-              useProxy: initial.use_proxy ? 1 : 0,
-            },
-          });
-        }
         stubCrawlEntries.push({
           feedId,
           clearTombstones:
+            netFullTextEnabledNow ||
             netCssSelectorChanged ||
             netUseProxyChanged ||
             netAuthOrHeadersChanged,
@@ -2122,6 +2142,10 @@ export function importOpml(xml: string): OpmlImportSummary {
       cancelQueuedCrawlWorkForFeeds(fullTextDisabledCancelFeedIds, db);
     }
 
+    if (legacyStampEntries.length > 0) {
+      stampLegacyCrawlJobSettingsForFeeds(legacyStampEntries, db);
+    }
+
     if (authClearTombstoneFeedIds.length > 0) {
       clearFailedArticleCrawlTombstonesForFeeds(authClearTombstoneFeedIds, {
         now: reconcileNow,
@@ -2129,18 +2153,28 @@ export function importOpml(xml: string): OpmlImportSummary {
       });
     }
 
-    if (legacyStampEntries.length > 0) {
-      stampLegacyCrawlJobSettingsForFeeds(legacyStampEntries, db);
+    if (forceOverwritePreserveCompletedFeedIds.length > 0) {
+      clearFailedArticleCrawlTombstonesForFeeds(
+        forceOverwritePreserveCompletedFeedIds,
+        { now: reconcileNow, preserveCompleted: true, db },
+      );
+    }
+    if (forceOverwriteBackfillFeedIds.length > 0) {
+      clearFailedArticleCrawlTombstonesForFeeds(forceOverwriteBackfillFeedIds, {
+        now: reconcileNow,
+        db,
+      });
     }
 
-    if (forceOverwriteBackfillFeedIds.length > 0) {
-      const queuedCrawls = enqueueFeedsCrawlBackfill(
-        forceOverwriteBackfillFeedIds,
-        {
-          now: reconcileNow,
-          db,
-        },
-      );
+    const allForceOverwriteIds = [
+      ...forceOverwriteBackfillFeedIds,
+      ...forceOverwritePreserveCompletedFeedIds,
+    ];
+    if (allForceOverwriteIds.length > 0) {
+      const queuedCrawls = enqueueFeedsCrawlBackfill(allForceOverwriteIds, {
+        now: reconcileNow,
+        db,
+      });
       if (queuedCrawls > 0) {
         shouldWakePoller = true;
       }
