@@ -2802,4 +2802,516 @@ describe('AI configuration API', () => {
     ]);
     expect(JSON.stringify(getPublic)).not.toContain('sk-custom-secret-1234');
   });
+
+  it('resets failed and skipped metadata only for eligible readable articles on model or key updates and leaves zero paused, cleared, disliked, hidden, or read rows in analysisCounts.pending', async () => {
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { runDueJobs } = await import('#lib/server/feed/job-queue.ts');
+    const db = getDb();
+    const now = Date.now();
+
+    const initial = await post({
+      providerId: 'test-provider',
+      modelId: 'test-model',
+      config: { TEST_API_KEY: 'sk-initial-cfg' },
+    });
+    expect(initial.status).toBe(200);
+
+    db.transaction(() => {
+      db.prepare(
+        `INSERT INTO feeds (id, url, title, enabled, created_at, updated_at)
+         VALUES ('cfg-feed-enabled', 'https://example.com/cfg-on.xml', 'Enabled Feed', 1, ?, ?),
+                ('cfg-feed-paused', 'https://example.com/cfg-off.xml', 'Paused Feed', 0, ?, ?)`,
+      ).run(now, now, now, now);
+
+      const insArt = db.prepare(
+        `INSERT INTO articles (
+           id, feed_id, url, title, summary, content,
+           read, saved, hidden, rejected, thumbs_down, cleared_at,
+           fetched_at, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      const insMeta = db.prepare(
+        `INSERT INTO article_ai_metadata (
+           id, article_id, summary, analysis_status, analysis_error, processed_at, created_at
+         ) VALUES (?, ?, '', ?, ?, ?, ?)`,
+      );
+
+      // Ineligible rows across paused, cleared, disliked, rejected, hidden, historical read, and textless stubs
+      const ineligibleSeeds: Array<{
+        id: string;
+        feedId: string;
+        summary: string;
+        content: string;
+        read: number;
+        saved: number;
+        hidden: number;
+        rejected: number;
+        thumbsDown: number;
+        clearedAt: number | null;
+        status: 'failed' | 'skipped' | 'pending';
+        interaction?: { type: string; metadata: string };
+      }> = [
+        {
+          id: 'inelig-paused-failed',
+          feedId: 'cfg-feed-paused',
+          summary: 'Readable',
+          content: '<p>Readable paused failed</p>',
+          read: 0,
+          saved: 0,
+          hidden: 0,
+          rejected: 0,
+          thumbsDown: 0,
+          clearedAt: null,
+          status: 'failed',
+        },
+        {
+          id: 'inelig-paused-pending',
+          feedId: 'cfg-feed-paused',
+          summary: 'Readable',
+          content: '<p>Readable paused pending</p>',
+          read: 0,
+          saved: 0,
+          hidden: 0,
+          rejected: 0,
+          thumbsDown: 0,
+          clearedAt: null,
+          status: 'pending',
+        },
+        {
+          id: 'inelig-cleared-failed',
+          feedId: 'cfg-feed-enabled',
+          summary: 'Readable',
+          content: '<p>Cleared failed</p>',
+          read: 0,
+          saved: 0,
+          hidden: 0,
+          rejected: 0,
+          thumbsDown: 0,
+          clearedAt: now - 1_000,
+          status: 'failed',
+        },
+        {
+          id: 'inelig-cleared-pending',
+          feedId: 'cfg-feed-enabled',
+          summary: 'Readable',
+          content: '<p>Cleared pending</p>',
+          read: 0,
+          saved: 0,
+          hidden: 0,
+          rejected: 0,
+          thumbsDown: 0,
+          clearedAt: now - 1_000,
+          status: 'pending',
+        },
+        {
+          id: 'inelig-disliked-skipped',
+          feedId: 'cfg-feed-enabled',
+          summary: 'Readable',
+          content: '<p>Disliked skipped</p>',
+          read: 0,
+          saved: 0,
+          hidden: 0,
+          rejected: 0,
+          thumbsDown: 1,
+          clearedAt: null,
+          status: 'skipped',
+        },
+        {
+          id: 'inelig-disliked-pending',
+          feedId: 'cfg-feed-enabled',
+          summary: 'Readable',
+          content: '<p>Disliked pending</p>',
+          read: 0,
+          saved: 0,
+          hidden: 0,
+          rejected: 0,
+          thumbsDown: 1,
+          clearedAt: null,
+          status: 'pending',
+        },
+        {
+          id: 'inelig-rejected-failed',
+          feedId: 'cfg-feed-enabled',
+          summary: 'Readable',
+          content: '<p>Rejected failed</p>',
+          read: 0,
+          saved: 0,
+          hidden: 0,
+          rejected: 1,
+          thumbsDown: 0,
+          clearedAt: null,
+          status: 'failed',
+        },
+        {
+          id: 'inelig-hidden-manual-saved',
+          feedId: 'cfg-feed-enabled',
+          summary: 'Readable',
+          content: '<p>Saved manually hidden</p>',
+          read: 0,
+          saved: 1,
+          hidden: 1,
+          rejected: 0,
+          thumbsDown: 0,
+          clearedAt: null,
+          status: 'failed',
+          interaction: { type: 'hide', metadata: '{}' },
+        },
+        {
+          id: 'inelig-hidden-hoo-read',
+          feedId: 'cfg-feed-enabled',
+          summary: 'Readable',
+          content: '<p>Hide-on-open unsaved read</p>',
+          read: 1,
+          saved: 0,
+          hidden: 1,
+          rejected: 0,
+          thumbsDown: 0,
+          clearedAt: null,
+          status: 'failed',
+          interaction: {
+            type: 'hide',
+            metadata: '{"auto":true,"reason":"hide_on_open"}',
+          },
+        },
+        {
+          id: 'inelig-hidden-pref-pending',
+          feedId: 'cfg-feed-enabled',
+          summary: 'Readable',
+          content: '<p>Preference model hidden</p>',
+          read: 0,
+          saved: 0,
+          hidden: 1,
+          rejected: 0,
+          thumbsDown: 0,
+          clearedAt: null,
+          status: 'pending',
+          interaction: {
+            type: 'hide',
+            metadata: '{"auto":true,"reason":"preference_model"}',
+          },
+        },
+        {
+          id: 'inelig-read-failed',
+          feedId: 'cfg-feed-enabled',
+          summary: 'Readable',
+          content: '<p>Historical read failed</p>',
+          read: 1,
+          saved: 0,
+          hidden: 0,
+          rejected: 0,
+          thumbsDown: 0,
+          clearedAt: null,
+          status: 'failed',
+        },
+        {
+          id: 'inelig-read-skipped',
+          feedId: 'cfg-feed-enabled',
+          summary: 'Readable',
+          content: '<p>Historical read skipped</p>',
+          read: 1,
+          saved: 0,
+          hidden: 0,
+          rejected: 0,
+          thumbsDown: 0,
+          clearedAt: null,
+          status: 'skipped',
+        },
+        {
+          id: 'inelig-read-pending',
+          feedId: 'cfg-feed-enabled',
+          summary: 'Readable',
+          content: '<p>Historical read pending</p>',
+          read: 1,
+          saved: 0,
+          hidden: 0,
+          rejected: 0,
+          thumbsDown: 0,
+          clearedAt: null,
+          status: 'pending',
+        },
+        {
+          id: 'inelig-textless-skipped',
+          feedId: 'cfg-feed-enabled',
+          summary: '',
+          content: '<img src="https://example.com/only-image.jpg" />',
+          read: 0,
+          saved: 0,
+          hidden: 0,
+          rejected: 0,
+          thumbsDown: 0,
+          clearedAt: null,
+          status: 'skipped',
+        },
+        {
+          id: 'inelig-textless-pending',
+          feedId: 'cfg-feed-enabled',
+          summary: '',
+          content: '<img src="https://example.com/only-image-2.jpg" />',
+          read: 0,
+          saved: 0,
+          hidden: 0,
+          rejected: 0,
+          thumbsDown: 0,
+          clearedAt: null,
+          status: 'pending',
+        },
+      ];
+
+      for (const [idx, row] of ineligibleSeeds.entries()) {
+        const ts = now - idx * 100;
+        insArt.run(
+          row.id,
+          row.feedId,
+          `https://example.com/${row.id}`,
+          row.id,
+          row.summary,
+          row.content,
+          row.read,
+          row.saved,
+          row.hidden,
+          row.rejected,
+          row.thumbsDown,
+          row.clearedAt,
+          ts,
+          ts,
+          ts,
+        );
+        insMeta.run(
+          `meta-${row.id}`,
+          row.id,
+          row.status,
+          row.status === 'failed' ? 'HTTP 503' : '',
+          row.status === 'pending' ? null : ts,
+          ts,
+        );
+        if (row.interaction) {
+          db.prepare(
+            `INSERT INTO user_interactions (id, article_id, interaction_type, timestamp, metadata)
+             VALUES (?, ?, ?, ?, ?)`,
+          ).run(
+            `ui-${row.id}`,
+            row.id,
+            row.interaction.type,
+            ts,
+            row.interaction.metadata,
+          );
+        }
+      }
+
+      // Eligible readable unread, saved, and permanent-truncation rows
+      insArt.run(
+        'elig-unread-failed',
+        'cfg-feed-enabled',
+        'https://example.com/euf',
+        'Eligible Unread Failed',
+        'Readable summary',
+        '<p>Readable unread failed body</p>',
+        0,
+        0,
+        0,
+        0,
+        0,
+        null,
+        now,
+        now,
+        now,
+      );
+      insMeta.run(
+        'meta-euf',
+        'elig-unread-failed',
+        'failed',
+        'HTTP 502',
+        now,
+        now,
+      );
+
+      insArt.run(
+        'elig-unread-skipped',
+        'cfg-feed-enabled',
+        'https://example.com/eus',
+        'Eligible Unread Skipped',
+        'Readable summary',
+        '<p>Readable unread skipped body</p>',
+        0,
+        0,
+        0,
+        0,
+        0,
+        null,
+        now - 10,
+        now - 10,
+        now - 10,
+      );
+      insMeta.run(
+        'meta-eus',
+        'elig-unread-skipped',
+        'skipped',
+        '',
+        now - 10,
+        now - 10,
+      );
+
+      insArt.run(
+        'elig-saved-read-failed',
+        'cfg-feed-enabled',
+        'https://example.com/esrf',
+        'Eligible Saved Read Failed',
+        'Readable summary',
+        '<p>Readable saved bookmark body</p>',
+        1,
+        1,
+        0,
+        0,
+        0,
+        null,
+        now - 20,
+        now - 20,
+        now - 20,
+      );
+      insMeta.run(
+        'meta-esrf',
+        'elig-saved-read-failed',
+        'failed',
+        'HTTP 500',
+        now - 20,
+        now - 20,
+      );
+
+      insArt.run(
+        'elig-unread-trunc',
+        'cfg-feed-enabled',
+        'https://example.com/eut',
+        'Eligible Unread Truncated',
+        'Readable summary',
+        '<p>Readable truncated body</p>',
+        0,
+        0,
+        0,
+        0,
+        0,
+        null,
+        now - 30,
+        now - 30,
+        now - 30,
+      );
+      insMeta.run(
+        'meta-eut',
+        'elig-unread-trunc',
+        'failed',
+        'Truncated output token limit',
+        now - 30,
+        now - 30,
+      );
+      db.prepare(
+        `INSERT INTO jobs (id, type, status, payload, result, attempts, max_attempts, completed_at, created_at)
+         VALUES ('job-eut-trunc', 'ai_process', 'failed', ?, '{"truncation":true}', 1, 3, ?, ?)`,
+      ).run(
+        JSON.stringify({
+          articleId: 'elig-unread-trunc',
+          feedId: 'cfg-feed-enabled',
+        }),
+        now - 30,
+        now - 30,
+      );
+    })();
+
+    // 1. Same-model credential rotation preserves truncation tombstones and leaves ZERO ineligible pending rows
+    const keyRotateRes = await post({
+      providerId: 'test-provider',
+      modelId: 'test-model',
+      config: { TEST_API_KEY: 'sk-rotated-cfg' },
+    });
+    expect(keyRotateRes.status).toBe(200);
+
+    const pendingAfterKeyRotate = db
+      .prepare(
+        "SELECT article_id FROM article_ai_metadata WHERE analysis_status = 'pending' ORDER BY article_id",
+      )
+      .pluck()
+      .all() as string[];
+    expect(pendingAfterKeyRotate).toEqual([
+      'elig-saved-read-failed',
+      'elig-unread-failed',
+      'elig-unread-skipped',
+    ]);
+
+    const statusAfterKeyRotate = await (
+      await GET({ locals: { sessionId: 'test-session' } } as Parameters<
+        typeof GET
+      >[0])
+    ).json();
+    expect(statusAfterKeyRotate.analysisCounts.pending).toBe(3);
+
+    // 2. Model switch also resets permanent truncation on eligible readable items, still leaving ZERO ineligible pending rows
+    const modelSwitchRes = await post({
+      providerId: 'test-provider',
+      modelId: 'test-model-v2',
+      config: { TEST_API_KEY: 'sk-rotated-cfg' },
+    });
+    expect(modelSwitchRes.status).toBe(200);
+
+    const pendingAfterModelSwitch = db
+      .prepare(
+        "SELECT article_id FROM article_ai_metadata WHERE analysis_status = 'pending' ORDER BY article_id",
+      )
+      .pluck()
+      .all() as string[];
+    expect(pendingAfterModelSwitch).toEqual([
+      'elig-saved-read-failed',
+      'elig-unread-failed',
+      'elig-unread-skipped',
+      'elig-unread-trunc',
+    ]);
+
+    const statusAfterModelSwitch = await (
+      await GET({ locals: { sessionId: 'test-session' } } as Parameters<
+        typeof GET
+      >[0])
+    ).json();
+    expect(statusAfterModelSwitch.analysisCounts.pending).toBe(4);
+
+    // 3. Once active AI jobs complete, analysisCounts.pending drops to 0
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        Response.json({
+          id: 'chatcmpl-cfg',
+          model: 'test-model-v2',
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: {
+                content: JSON.stringify({
+                  summary: 'Enriched summary after config update.',
+                  topics: ['ai'],
+                  entities: [],
+                  contentType: 'news',
+                  relevanceScore: 0.85,
+                  noveltyScore: 0.7,
+                  qualityScore: 0.8,
+                  signals: ['primary_source'],
+                  explanation: 'Completed cleanly.',
+                }),
+              },
+            },
+          ],
+          usage: {
+            prompt_tokens: 90,
+            completion_tokens: 35,
+            total_tokens: 125,
+          },
+        }),
+      ),
+    );
+
+    await runDueJobs({ maxJobs: 10 });
+
+    const finalStatus = await (
+      await GET({ locals: { sessionId: 'test-session' } } as Parameters<
+        typeof GET
+      >[0])
+    ).json();
+    expect(finalStatus.analysisCounts.pending).toBe(0);
+    expect(finalStatus.analysisCounts.ready).toBe(4);
+  });
 });

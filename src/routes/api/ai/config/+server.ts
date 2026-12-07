@@ -32,7 +32,14 @@ import { advanceAiConfigRevision } from '#lib/server/ai/config-revision.ts';
 import {
   canAnalyzeExistingArticle,
   hasInteractiveCrawlUpgrade,
+  settlePendingAiMetadataAsSkipped,
+  settlePendingAiMetadataIfIneligibleForArticles,
 } from '#lib/server/ai/eligibility.ts';
+import {
+  sqlArticleCrawlUnsettled,
+  sqlArticleHasReadableText,
+  sqlHasPermanentTruncationFailure,
+} from '#lib/server/feed/enrichment-sql.ts';
 import {
   clearPersistedPromptSnapshots,
   hasMatchingPersistedPromptSnapshot,
@@ -41,6 +48,194 @@ import {
 import { hasArticleAnalysisText } from '#lib/server/ai/prompts.ts';
 import { hasExplicitHide } from '#lib/server/preferences.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
+
+function resetEligibleFailedAndSkippedAiMetadata(
+  db: ReturnType<typeof getDb>,
+  now: number,
+  options: { preservePermanentTruncation: boolean },
+): void {
+  const cheapArticleEligibleClause = `a.cleared_at IS NULL
+    AND COALESCE(a.rejected, 0) = 0
+    AND COALESCE(a.thumbs_down, 0) = 0
+    AND (
+      (COALESCE(a.hidden, 0) = 0 AND COALESCE(a.read, 0) = 0)
+      OR COALESCE(a.saved, 0) = 1
+    )`;
+
+  const truncationFilterSql = options.preservePermanentTruncation
+    ? `AND NOT ${sqlHasPermanentTruncationFailure('a', 'am')}`
+    : '';
+
+  const candidateRows = db
+    .prepare(
+      `SELECT a.id, a.hidden, f.enabled AS feed_enabled, am.analysis_status
+       FROM article_ai_metadata am
+       JOIN articles a ON a.id = am.article_id
+       JOIN feeds f ON f.id = a.feed_id
+       WHERE am.analysis_status IN ('failed', 'skipped')
+         AND ${cheapArticleEligibleClause}
+         ${truncationFilterSql}
+         AND CASE
+               WHEN ${cheapArticleEligibleClause}
+               THEN ${sqlArticleHasReadableText('a')}
+               ELSE 0
+             END = 1`,
+    )
+    .all() as Array<{
+    id: string;
+    hidden: number | null;
+    feed_enabled: number | null;
+    analysis_status: string;
+  }>;
+
+  const enabledResetIds: string[] = [];
+  const pausedRecoverableFailedIds: string[] = [];
+  for (const row of candidateRows) {
+    if (row.hidden && hasExplicitHide(row.id, db)) {
+      continue;
+    }
+    if (row.feed_enabled) {
+      if (canAnalyzeExistingArticle(row.id, { interactive: false, now, db })) {
+        enabledResetIds.push(row.id);
+      }
+    } else if (row.analysis_status === 'failed') {
+      pausedRecoverableFailedIds.push(row.id);
+    }
+  }
+
+  if (enabledResetIds.length > 0) {
+    db.prepare(
+      `UPDATE article_ai_metadata
+       SET analysis_status = 'pending',
+           analysis_error = '',
+           processed_at = NULL
+       WHERE article_id IN (SELECT value FROM json_each(?))
+         AND analysis_status IN ('failed', 'skipped')`,
+    ).run(JSON.stringify(enabledResetIds));
+  }
+
+  if (pausedRecoverableFailedIds.length > 0) {
+    db.prepare(
+      `UPDATE article_ai_metadata
+       SET analysis_status = 'skipped',
+           analysis_error = '',
+           processed_at = COALESCE(processed_at, ?)
+       WHERE article_id IN (SELECT value FROM json_each(?))
+         AND analysis_status = 'failed'`,
+    ).run(now, JSON.stringify(pausedRecoverableFailedIds));
+  }
+
+  const failedJobRows = db
+    .prepare(
+      `SELECT j.id AS job_id,
+              a.id AS article_id,
+              a.hidden AS hidden
+       FROM jobs j
+       LEFT JOIN articles a ON a.id = CASE
+         WHEN json_valid(j.payload) = 1
+         THEN json_extract(j.payload, '$.articleId')
+       END
+       LEFT JOIN feeds f ON f.id = a.feed_id
+       LEFT JOIN article_ai_metadata am ON am.article_id = a.id
+       WHERE j.type = 'ai_process'
+         AND j.status = 'failed'
+         ${
+           options.preservePermanentTruncation
+             ? `AND COALESCE(
+                  CASE WHEN json_valid(j.result) = 1
+                       THEN json_extract(j.result, '$.truncation') END,
+                  0
+                ) != 1
+                AND COALESCE(
+                  CASE WHEN json_valid(j.result) = 1
+                       THEN json_extract(j.result, '$.permanentTruncation') END,
+                  0
+                ) != 1
+                AND lower(COALESCE(j.error_message, '')) NOT LIKE '%truncat%'
+                AND lower(COALESCE(j.error_message, '')) NOT LIKE '%output limit%'
+                AND lower(COALESCE(j.error_message, '')) NOT LIKE '%token limit%'
+                AND (a.id IS NULL OR NOT ${sqlHasPermanentTruncationFailure('a', 'am')})`
+             : ''
+         }
+         AND (
+           a.id IS NULL
+           OR (
+             ${cheapArticleEligibleClause}
+             AND CASE
+                   WHEN ${cheapArticleEligibleClause}
+                   THEN ${sqlArticleHasReadableText('a')}
+                   ELSE 0
+                 END = 1
+           )
+         )`,
+    )
+    .all() as Array<{
+    job_id: string;
+    article_id: string | null;
+    hidden: number | null;
+  }>;
+
+  const deletableJobIds = failedJobRows
+    .filter(
+      (row) =>
+        row.article_id == null ||
+        !row.hidden ||
+        !hasExplicitHide(row.article_id, db),
+    )
+    .map((row) => row.job_id);
+
+  if (deletableJobIds.length > 0) {
+    db.prepare(
+      `DELETE FROM jobs
+       WHERE type = 'ai_process'
+         AND status = 'failed'
+         AND id IN (SELECT value FROM json_each(?))`,
+    ).run(JSON.stringify(deletableJobIds));
+  }
+}
+
+function settleRemainingIneligiblePendingMetadata(
+  db: ReturnType<typeof getDb>,
+  now: number,
+): void {
+  const pendingRows = db
+    .prepare(
+      `SELECT article_id
+       FROM article_ai_metadata
+       WHERE analysis_status = 'pending'`,
+    )
+    .all() as Array<{ article_id: string }>;
+  if (pendingRows.length === 0) return;
+
+  settlePendingAiMetadataIfIneligibleForArticles(
+    pendingRows.map((row) => row.article_id),
+    now,
+    db,
+  );
+
+  const textlessPendingRows = db
+    .prepare(
+      `SELECT am.article_id
+       FROM article_ai_metadata am
+       JOIN articles a ON a.id = am.article_id
+       JOIN feeds f ON f.id = a.feed_id
+       WHERE am.analysis_status = 'pending'
+         AND NOT EXISTS (
+           SELECT 1 FROM jobs j
+           WHERE j.type = 'ai_process'
+             AND j.status IN ('queued', 'processing')
+             AND CASE WHEN json_valid(j.payload) = 1
+                      THEN json_extract(j.payload, '$.articleId') END = am.article_id
+         )
+         AND NOT ${sqlArticleCrawlUnsettled('a', 'f')}
+         AND NOT ${sqlArticleHasReadableText('a')}`,
+    )
+    .all() as Array<{ article_id: string }>;
+
+  for (const row of textlessPendingRows) {
+    settlePendingAiMetadataAsSkipped(row.article_id, now, db);
+  }
+}
 
 export const POST: RequestHandler = async ({ request, locals }) => {
   if (!locals.sessionId)
@@ -389,6 +584,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     if (enabled) {
       enqueueAiBackfill({ now, limit: 25 });
     }
+    settleRemainingIneligiblePendingMetadata(db, now);
     wakePoller();
     return Response.json({ success: true, aiEnabled: enabled });
   }
@@ -424,6 +620,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
           "DELETE FROM app_settings WHERE key = 'provider_cooldown_ai_process'",
         ).run();
       }
+      settleRemainingIneligiblePendingMetadata(db, now);
     })();
     wakePoller();
     return Response.json({ success: true, cleared: true });
@@ -701,67 +898,23 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     }
 
     if (modelChanged) {
-      db.prepare(
-        `UPDATE article_ai_metadata
-         SET analysis_status = 'pending', analysis_error = '', processed_at = NULL
-         WHERE analysis_status IN ('failed', 'skipped')`,
-      ).run();
-      db.prepare(
-        "DELETE FROM jobs WHERE type = 'ai_process' AND status = 'failed'",
-      ).run();
+      resetEligibleFailedAndSkippedAiMetadata(db, now, {
+        preservePermanentTruncation: false,
+      });
     } else if (
       configChanged ||
       Object.keys(safeConfig).length > 0 ||
       (previousActive &&
         (previousActive.custom_base_url ?? null) !== validatedBaseUrl)
     ) {
-      db.prepare(
-        `UPDATE article_ai_metadata
-         SET analysis_status = 'pending', analysis_error = '', processed_at = NULL
-         WHERE analysis_status IN ('failed', 'skipped')
-           AND NOT (
-             analysis_status = 'failed'
-             AND (
-               lower(COALESCE(analysis_error, '')) LIKE '%truncat%'
-               OR lower(COALESCE(analysis_error, '')) LIKE '%output limit%'
-               OR lower(COALESCE(analysis_error, '')) LIKE '%token limit%'
-             )
-           )
-           AND NOT EXISTS (
-             SELECT 1 FROM jobs ai_trunc
-             WHERE ai_trunc.type = 'ai_process'
-               AND ai_trunc.status = 'failed'
-               AND CASE WHEN json_valid(ai_trunc.payload) = 1
-                        THEN json_extract(ai_trunc.payload, '$.articleId') END = +article_ai_metadata.article_id
-               AND (
-                 COALESCE(
-                   CASE WHEN json_valid(ai_trunc.result) = 1
-                        THEN json_extract(ai_trunc.result, '$.truncation') END,
-                   0
-                 ) = 1
-                 OR lower(COALESCE(ai_trunc.error_message, '')) LIKE '%truncat%'
-                 OR lower(COALESCE(ai_trunc.error_message, '')) LIKE '%output limit%'
-                 OR lower(COALESCE(ai_trunc.error_message, '')) LIKE '%token limit%'
-               )
-           )`,
-      ).run();
-      db.prepare(
-        `DELETE FROM jobs
-         WHERE type = 'ai_process'
-           AND status = 'failed'
-           AND COALESCE(
-             CASE WHEN json_valid(result) = 1
-                  THEN json_extract(result, '$.truncation') END,
-             0
-           ) != 1
-           AND lower(COALESCE(error_message, '')) NOT LIKE '%truncat%'
-           AND lower(COALESCE(error_message, '')) NOT LIKE '%output limit%'
-           AND lower(COALESCE(error_message, '')) NOT LIKE '%token limit%'`,
-      ).run();
+      resetEligibleFailedAndSkippedAiMetadata(db, now, {
+        preservePermanentTruncation: true,
+      });
     }
   })();
 
-  enqueueAiBackfill({ limit: 25 });
+  enqueueAiBackfill({ now, limit: 25 });
+  settleRemainingIneligiblePendingMetadata(db, now);
   wakePoller();
 
   return Response.json({ success: true });

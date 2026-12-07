@@ -3444,7 +3444,7 @@ describe('synchronous feed resume reconciliation', () => {
         ).status,
       ).toBe(200);
 
-      // Keyless loopback re-save on same model resets transient failures while preserving truncation tombstones
+      // Keyless loopback re-save on same model settles paused transient failures to skipped (zero paused pending rows) while preserving truncation tombstones
       expect(
         db
           .prepare(
@@ -3455,9 +3455,9 @@ describe('synchronous feed resume reconciliation', () => {
           )
           .all(),
       ).toEqual([
-        { article_id: 'prov-bulk-1-transient', analysis_status: 'pending' },
+        { article_id: 'prov-bulk-1-transient', analysis_status: 'skipped' },
         { article_id: 'prov-bulk-2-trunc', analysis_status: 'failed' },
-        { article_id: 'prov-single-transient', analysis_status: 'pending' },
+        { article_id: 'prov-single-transient', analysis_status: 'skipped' },
         { article_id: 'prov-single-trunc', analysis_status: 'failed' },
       ]);
 
@@ -3685,7 +3685,7 @@ describe('synchronous feed resume reconciliation', () => {
         ).status,
       ).toBe(200);
 
-      // Model change while paused cleared truncation tombstones to pending without queueing paused feeds yet
+      // Model change while paused settled truncation tombstones to skipped (zero paused pending rows) without queueing paused feeds yet
       expect(
         db
           .prepare(
@@ -3704,8 +3704,8 @@ describe('synchronous feed resume reconciliation', () => {
           )
           .all(),
       ).toEqual([
-        { article_id: 'prov-bulk-2-trunc', analysis_status: 'pending' },
-        { article_id: 'prov-single-trunc', analysis_status: 'pending' },
+        { article_id: 'prov-bulk-2-trunc', analysis_status: 'skipped' },
+        { article_id: 'prov-single-trunc', analysis_status: 'skipped' },
       ]);
 
       // Single + bulk resume now queues and enriches both previously truncated items on the new model

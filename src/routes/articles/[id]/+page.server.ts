@@ -729,10 +729,12 @@ export const load: PageServerLoad = async ({
 
   if (
     !upgradedReaderContent &&
-    Boolean(article.hidden) &&
     (Boolean(article.read) || Boolean(article.saved)) &&
-    !article.explicitly_hidden &&
-    !hasPreferenceModelAutoHide(params.id, db) &&
+    (!article.hidden ||
+      (!article.explicitly_hidden &&
+        (Boolean(article.saved) ||
+          !hasPreferenceModelAutoHide(params.id, db)))) &&
+    !article.cleared_at &&
     !article.rejected &&
     !article.thumbs_down &&
     isAiProcessingConfigured() &&
@@ -742,19 +744,30 @@ export const load: PageServerLoad = async ({
     ) &&
     isArticleEligibleForInteractiveAi(params.id, db)
   ) {
-    const hasActiveCrawl = db
+    const settledReadyMeta = db
       .prepare(
-        `
-          SELECT 1 FROM jobs
-          WHERE type = ?
-            AND status IN ('queued', 'processing')
-            AND CASE WHEN json_valid(payload) = 1
-                     THEN json_extract(payload, '$.articleId') END = ?
-          LIMIT 1
-        `,
+        `SELECT 1 FROM article_ai_metadata
+         WHERE article_id = ?
+           AND analysis_status = 'ready'
+           AND processed_at IS NOT NULL
+         LIMIT 1`,
       )
-      .get(ARTICLE_CRAWL_JOB_TYPE, params.id);
-    if (!hasActiveCrawl) {
+      .get(params.id);
+    const hasActiveCrawl = settledReadyMeta
+      ? true
+      : db
+          .prepare(
+            `
+              SELECT 1 FROM jobs
+              WHERE type = ?
+                AND status IN ('queued', 'processing')
+                AND CASE WHEN json_valid(payload) = 1
+                         THEN json_extract(payload, '$.articleId') END = ?
+              LIMIT 1
+            `,
+          )
+          .get(ARTICLE_CRAWL_JOB_TYPE, params.id);
+    if (!settledReadyMeta && !hasActiveCrawl) {
       db.prepare(
         `
           UPDATE article_ai_metadata

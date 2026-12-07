@@ -732,6 +732,9 @@ describe('article enrichment', () => {
 
     try {
       await processArticle('hide-open-missing-ai');
+      expect(analyzeMock).toHaveBeenCalledTimes(0);
+
+      await processArticle('hide-open-missing-ai', { interactive: true });
       expect(analyzeMock).toHaveBeenCalledTimes(1);
       expect(
         db
@@ -752,8 +755,8 @@ describe('article enrichment', () => {
           .get(),
       ).toBe(0);
 
-      await processArticle('hide-open-ready-ai');
-      await processArticle('manual-hide-read');
+      await processArticle('hide-open-ready-ai', { interactive: true });
+      await processArticle('manual-hide-read', { interactive: true });
       expect(analyzeMock).toHaveBeenCalledTimes(1);
     } finally {
       applySettingsMutation('auto_hide_low_affinity', 'false');
@@ -1486,6 +1489,8 @@ describe('article enrichment', () => {
       now,
     });
     await processArticle('already-read-art');
+    expect(analyzeWithMetaMock).toHaveBeenCalledTimes(1);
+    await processArticle('already-read-art', { interactive: true });
     expect(analyzeWithMetaMock).toHaveBeenCalledTimes(2);
     expect(
       db
