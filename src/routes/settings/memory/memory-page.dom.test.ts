@@ -65,9 +65,9 @@ describe('/settings/memory optimistic mixed-polarity parity', () => {
     );
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     if (mounted) {
-      unmount(mounted);
+      await unmount(mounted);
       mounted = null;
     }
     domEnv.cleanup();

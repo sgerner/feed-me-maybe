@@ -399,9 +399,9 @@ describe('Reader speech controls, Settings sync, MediaSession, paragraph tap, au
     domEnv = setupDomTestEnv();
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     if (mounted) {
-      unmount(mounted);
+      await unmount(mounted);
       mounted = null;
     }
     domEnv.cleanup();

@@ -14,6 +14,7 @@ import {
   expect,
   it,
   vi,
+  type Mock,
 } from 'vitest';
 
 interface ClientBundleModule {
@@ -45,10 +46,10 @@ function createDeferred<T>(): Deferred<T> {
 type SearchTestRuntime = {
   url: URL;
   pageData: Record<string, unknown>;
-  goto: ReturnType<typeof vi.fn>;
-  replaceState: ReturnType<typeof vi.fn>;
-  invalidate: ReturnType<typeof vi.fn>;
-  refreshAll: ReturnType<typeof vi.fn>;
+  goto: Mock<(...args: any[]) => any>;
+  replaceState: Mock<(...args: any[]) => any>;
+  invalidate: Mock<(...args: any[]) => any>;
+  refreshAll: Mock<(...args: any[]) => any>;
 };
 
 declare global {

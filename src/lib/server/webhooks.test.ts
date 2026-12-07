@@ -7,6 +7,7 @@ import {
   beforeEach,
   afterEach,
   vi,
+  type Mock,
 } from 'vitest';
 import dns from 'node:dns/promises';
 import {
@@ -37,7 +38,7 @@ import { createTestDb, type TestDbHandle } from './db/test-db';
 
 describe('Webhooks', () => {
   let receivedRequest: any = null;
-  let fetchMock: ReturnType<typeof vi.fn>;
+  let fetchMock: Mock<(...args: any[]) => any>;
   const WEBHOOK_URL = 'https://1.1.1.1/webhook';
   let testDb: TestDbHandle;
 

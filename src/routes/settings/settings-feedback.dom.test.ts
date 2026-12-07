@@ -108,9 +108,9 @@ describe('Settings inline feedback, memory archive controls, and status retry in
       '<meta name="theme-color" content="#121212" />';
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     if (mounted) {
-      unmount(mounted);
+      await unmount(mounted);
       mounted = null;
     }
     domEnv.cleanup();
@@ -414,7 +414,7 @@ describe('Settings inline feedback, memory archive controls, and status retry in
     ).toBeNull();
 
     // 7. Remount with positive-only active preferences to verify empty polarity filter card + "Show all preferences"
-    unmount(mounted);
+    await unmount(mounted);
     mounted = mount(SettingsMemoryPage, {
       target: domEnv.container,
       props: {

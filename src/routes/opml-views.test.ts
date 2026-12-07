@@ -15,18 +15,19 @@ import {
   expect,
   it,
   vi,
+  type Mock,
 } from 'vitest';
 import type { OpmlImportResult } from '#lib/feeds.ts';
 
 type OpmlViewsMocks = {
-  refreshAll: ReturnType<typeof vi.fn>;
-  goto: ReturnType<typeof vi.fn>;
-  fetchWithCsrf: ReturnType<typeof vi.fn>;
-  importOpmlWithToasts: ReturnType<typeof vi.fn>;
-  importOpmlUrlWithToasts: ReturnType<typeof vi.fn>;
-  openOpmlImportPicker: ReturnType<typeof vi.fn>;
-  importOpmlUrl: ReturnType<typeof vi.fn>;
-  reconcileOpmlOfflineCache: ReturnType<typeof vi.fn>;
+  refreshAll: Mock<(...args: any[]) => any>;
+  goto: Mock<(...args: any[]) => any>;
+  fetchWithCsrf: Mock<(...args: any[]) => any>;
+  importOpmlWithToasts: Mock<(...args: any[]) => any>;
+  importOpmlUrlWithToasts: Mock<(...args: any[]) => any>;
+  openOpmlImportPicker: Mock<(...args: any[]) => any>;
+  importOpmlUrl: Mock<(...args: any[]) => any>;
+  reconcileOpmlOfflineCache: Mock<(...args: any[]) => any>;
   pageData: Record<string, unknown>;
 };
 

@@ -4290,7 +4290,7 @@
                   onpointerup={(e) => e.stopPropagation()}
                   onclick={(e) => {
                     e.stopPropagation();
-                    interact(article.id, 'save');
+                    void interact(article.id, 'save');
                   }}
                   title={isSaved ? 'Remove from Saved (s)' : 'Save (s)'}
                 >
@@ -4331,7 +4331,7 @@
                   onpointerup={(e) => e.stopPropagation()}
                   onclick={(e) => {
                     e.stopPropagation();
-                    interact(article.id, 'boost');
+                    void interact(article.id, 'boost');
                   }}
                   aria-label="Keep &amp; boost {article.title}"
                   title="Restore to feeds and strongly boost relevance"
@@ -4373,7 +4373,7 @@
                     onpointerup={(e) => e.stopPropagation()}
                     onclick={(e) => {
                       e.stopPropagation();
-                      interact(article.id, 'restore');
+                      void interact(article.id, 'restore');
                     }}
                     aria-label="Restore {article.title}"
                     title="Restore article"
@@ -4405,7 +4405,7 @@
                     onpointerup={(e) => e.stopPropagation()}
                     onclick={(e) => {
                       e.stopPropagation();
-                      interact(article.id, 'hide');
+                      void interact(article.id, 'hide');
                     }}
                     aria-label="Hide {article.title}"
                     title="Hide article (h)"
@@ -4442,7 +4442,7 @@
                   onpointerup={(e) => e.stopPropagation()}
                   onclick={(e) => {
                     e.stopPropagation();
-                    interact(article.id, 'save');
+                    void interact(article.id, 'save');
                   }}
                   title={isSaved ? 'Remove from Saved (s)' : 'Save (s)'}
                 >
@@ -4510,7 +4510,7 @@
                   onpointerup={(e) => e.stopPropagation()}
                   onclick={(e) => {
                     e.stopPropagation();
-                    interact(article.id, 'thumbs_up');
+                    void interact(article.id, 'thumbs_up');
                   }}
                   pressed={Boolean(article.thumbs_up)}
                   label={`Like ${article.title}`}
@@ -4548,7 +4548,7 @@
                     onpointerup={(e) => e.stopPropagation()}
                     onclick={(e) => {
                       e.stopPropagation();
-                      interact(article.id, 'thumbs_down');
+                      void interact(article.id, 'thumbs_down');
                     }}
                     aria-label="Dislike and hide {article.title}"
                     title="Dislike and hide article"
@@ -4675,7 +4675,7 @@
                         disabled={isPending}
                         onclick={(e) => {
                           closeDisclosureMenu(e.currentTarget);
-                          interact(article.id, 'restore');
+                          void interact(article.id, 'restore');
                         }}
                       >
                         <svg
@@ -4704,7 +4704,7 @@
                         disabled={isPending}
                         onclick={(e) => {
                           closeDisclosureMenu(e.currentTarget);
-                          interact(article.id, 'hide');
+                          void interact(article.id, 'hide');
                         }}
                       >
                         <svg
@@ -4825,7 +4825,10 @@
                       disabled={isPending}
                       onclick={(e) => {
                         closeDisclosureMenu(e.currentTarget);
-                        interact(article.id, article.read ? 'unread' : 'read');
+                        void interact(
+                          article.id,
+                          article.read ? 'unread' : 'read',
+                        );
                       }}
                     >
                       <svg

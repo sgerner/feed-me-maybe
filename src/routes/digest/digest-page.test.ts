@@ -15,6 +15,7 @@ import {
   expect,
   it,
   vi,
+  type Mock,
 } from 'vitest';
 import PaginationControl from '#lib/components/PaginationControl.svelte';
 import {
@@ -78,7 +79,7 @@ interface DigestPageBridge {
     shallow: { url: URL } | null;
     data: Record<string, unknown>;
   };
-  syncFeeds: ReturnType<typeof vi.fn>;
+  syncFeeds: Mock<(...args: any[]) => any>;
   gotoCalls: string[];
 }
 

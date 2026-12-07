@@ -1,4 +1,12 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+  type Mock,
+} from 'vitest';
 
 const mocks = vi.hoisted(() => ({
   goto: vi.fn<() => Promise<void>>(async () => undefined),
@@ -48,7 +56,7 @@ type MockFileInput = {
   accept: string;
   files: Array<MockFileEntry> | null;
   onchange: (() => Promise<void>) | null;
-  click: ReturnType<typeof vi.fn>;
+  click: Mock<(...args: any[]) => any>;
 };
 
 function setupMockDocument() {
@@ -629,7 +637,7 @@ describe('shared OPML import client helpers', () => {
       activeElement: unknown;
       body: typeof body;
       documentElement: { tagName: string; isConnected: boolean };
-      createElement: ReturnType<typeof vi.fn>;
+      createElement: Mock<(...args: any[]) => any>;
     } = {
       activeElement: body,
       body,
@@ -1379,7 +1387,7 @@ describe('unified feed sync, URL, dialog, and health helpers', () => {
     const inputs: Array<{
       files: Array<{ text: () => Promise<string> }> | null;
       onchange: (() => Promise<void> | void) | null;
-      click: ReturnType<typeof vi.fn>;
+      click: Mock<(...args: any[]) => any>;
     }> = [];
     vi.stubGlobal('document', {
       activeElement: null,

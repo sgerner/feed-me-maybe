@@ -1,4 +1,12 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+  type Mock,
+} from 'vitest';
 import {
   canTriggerSingleKeyShortcut,
   createGChordTracker,
@@ -40,7 +48,7 @@ function createKeyEvent(
 
 describe('keyboard-shortcuts utilities', () => {
   let storageMap: Map<string, string>;
-  let dispatchEventMock: ReturnType<typeof vi.fn>;
+  let dispatchEventMock: Mock<(...args: any[]) => any>;
 
   beforeEach(() => {
     vi.useFakeTimers();
@@ -481,7 +489,7 @@ describe('keyboard-shortcuts utilities', () => {
       let openMenuEl: {
         tagName: string;
         open: boolean;
-        removeAttribute: ReturnType<typeof vi.fn>;
+        removeAttribute: Mock<(...args: any[]) => any>;
       } | null = null;
       let activeElement: unknown = { tagName: 'MAIN' };
 
