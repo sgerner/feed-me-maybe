@@ -2687,8 +2687,8 @@ describe('Calm Daily Briefing consolidated client controls, snapshots, offline b
           });
         }
         if (shouldFailTriage) {
-          return new Response(JSON.stringify({ error: 'Server failure' }), {
-            status: 500,
+          return new Response(JSON.stringify({ error: 'Validation failure' }), {
+            status: 400,
             headers: { 'Content-Type': 'application/json' },
           });
         }

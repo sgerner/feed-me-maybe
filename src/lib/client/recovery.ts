@@ -634,3 +634,80 @@ export function describeRecoveryEmptyState(options: {
     showHiddenOnOpen: false,
   };
 }
+
+export {
+  isTransientHttpStatus,
+  isTransientNetworkError,
+} from '#lib/offline/transient.ts';
+
+export type RecoveryCompensatingMutationInput = {
+  articleId: string;
+  type: 'hide' | 'thumbs_down' | 'unthumbs_up';
+  blockedStatus?: number;
+};
+
+export function buildCompensatingRecoveryUndoMutations(
+  snapshotArticles: ReadonlyArray<RecoveryArticle>,
+  actionKind: 'restore' | 'boost' = 'restore',
+  options?: { blockedStatus?: number },
+): RecoveryCompensatingMutationInput[] {
+  const blockedStatus = options?.blockedStatus;
+  const mutations: RecoveryCompensatingMutationInput[] = [];
+  for (const item of snapshotArticles) {
+    const wasRejected = Boolean(
+      item.rejected ||
+      item.thumbsDown ||
+      effectiveHideReason(item) === 'rejected',
+    );
+    if (wasRejected) {
+      mutations.push({
+        articleId: item.id,
+        type: 'thumbs_down',
+        ...(blockedStatus !== undefined ? { blockedStatus } : {}),
+      });
+      continue;
+    }
+    if (actionKind === 'boost' && !item.thumbsUp) {
+      mutations.push({
+        articleId: item.id,
+        type: 'unthumbs_up',
+        ...(blockedStatus !== undefined ? { blockedStatus } : {}),
+      });
+    }
+    mutations.push({
+      articleId: item.id,
+      type: 'hide',
+      ...(blockedStatus !== undefined ? { blockedStatus } : {}),
+    });
+  }
+  return mutations;
+}
+
+export function applyCompensatingUndoToRecoveryArticle(
+  item: RecoveryArticle,
+  actionKind: 'restore' | 'boost' = 'restore',
+): RecoveryArticle {
+  const wasRejected = Boolean(
+    item.rejected ||
+    item.thumbsDown ||
+    effectiveHideReason(item) === 'rejected',
+  );
+  if (wasRejected) {
+    return {
+      ...item,
+      hidden: true,
+      rejected: true,
+      thumbsDown: true,
+      thumbsUp: false,
+      hideReason: 'rejected',
+    };
+  }
+  return {
+    ...item,
+    hidden: true,
+    rejected: false,
+    thumbsDown: false,
+    ...(actionKind === 'boost' && !item.thumbsUp ? { thumbsUp: false } : {}),
+    hideReason: 'manual_hide',
+  };
+}

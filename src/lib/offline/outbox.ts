@@ -13,6 +13,11 @@ import {
   supersedesMutationType,
 } from './state';
 import {
+  isTransientHttpStatus,
+  isTransientNetworkError,
+  isTransientResponse,
+} from './transient';
+import {
   OFFLINE_CACHE_VERSION,
   OUTBOX_PROCESSING_LEASE_MS,
   OUTBOX_RETRY_BASE_MS,
@@ -405,15 +410,7 @@ export function coalesceMutations(
   return orderMutations(kept);
 }
 
-function isTransientResponse(response: ReplayResponse): boolean {
-  return (
-    response.status === 408 ||
-    response.status === 425 ||
-    response.status === 429 ||
-    response.status >= 500 ||
-    response.status === 0
-  );
-}
+export { isTransientHttpStatus, isTransientNetworkError, isTransientResponse };
 
 function recoverLeasedMutation(
   mutation: OfflineMutation,
