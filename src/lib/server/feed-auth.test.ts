@@ -3,7 +3,6 @@ import { describe, expect, it } from 'vitest';
 import {
   buildBasicAuthorizationHeader,
   buildFeedAuthCacheFingerprint,
-  buildPublisherArticleRequestOptions,
   buildStoredFeedCrawlAuthFingerprint,
   extractFeedUrlCredentials,
   getHttpOrigin,
@@ -15,7 +14,7 @@ import {
   protectFeedSecret,
   redactFeedSecrets,
   redactUrlCredentials,
-  resolveFeedPublisherArticleAuth,
+  resolveDraftOrStoredFeedPublisherAuth,
   resolveStoredFeedOutboundHeaders,
   revealFeedSecret,
   validateFeedAuthPassword,
@@ -222,35 +221,49 @@ describe('feed-auth encryption, URL extraction, validation, and redaction', () =
 
     // Same-origin article receives Authorization, Cookie, User-Agent, and feedOrigin
     expect(
-      buildPublisherArticleRequestOptions(
+      resolveDraftOrStoredFeedPublisherAuth(
         feedRow,
         'https://members.example.com/articles/42',
       ),
     ).toEqual({
-      authorization: authHeader,
-      cookie: 'session=xyz',
-      userAgent: 'CustomReader/1.0',
-      feedOrigin: 'https://members.example.com',
+      options: {
+        authorization: authHeader,
+        cookie: 'session=xyz',
+        userAgent: 'CustomReader/1.0',
+        feedOrigin: 'https://members.example.com',
+      },
+      hasSensitiveHeaders: true,
+      hasStoredCredentials: true,
+      secrets: ['s3cr3t', 'session=xyz'],
     });
 
     // Cross-origin article never receives Authorization or Cookie, only User-Agent
     expect(
-      buildPublisherArticleRequestOptions(
+      resolveDraftOrStoredFeedPublisherAuth(
         feedRow,
         'https://external.attacker.example/articles/42',
       ),
     ).toEqual({
-      userAgent: 'CustomReader/1.0',
-      feedOrigin: 'https://members.example.com',
+      options: {
+        userAgent: 'CustomReader/1.0',
+        feedOrigin: 'https://members.example.com',
+      },
+      hasSensitiveHeaders: false,
+      hasStoredCredentials: true,
+      secrets: ['s3cr3t', 'session=xyz'],
     });
 
-    // Cross-origin article on a feed with no custom User-Agent returns undefined
+    // Cross-origin article on a feed with no custom User-Agent returns no request options
     expect(
-      buildPublisherArticleRequestOptions(
+      resolveDraftOrStoredFeedPublisherAuth(
         { ...feedRow, user_agent: '' },
         'https://external.attacker.example/articles/42',
       ),
-    ).toBeUndefined();
+    ).toEqual({
+      hasSensitiveHeaders: false,
+      hasStoredCredentials: true,
+      secrets: ['s3cr3t', 'session=xyz'],
+    });
   });
 
   it('redacts secret columns into boolean status flags without leaking plaintext or ciphertext', () => {
@@ -309,18 +322,21 @@ describe('feed-auth encryption, URL extraction, validation, and redaction', () =
       expect(JSON.stringify(redacted)).not.toContain('secret-cookie');
       expect(JSON.stringify(redacted)).not.toContain('v1:');
 
-      expect(() =>
-        buildPublisherArticleRequestOptions(
-          {
-            url: 'https://member.example.com/rss.xml',
-            auth_username: 'alice',
-            auth_password: encryptedPass,
-            cookie_header: encryptedCookie,
-            user_agent: 'CustomUA/1.0',
-          },
-          'https://member.example.com/posts/1',
-        ),
-      ).toThrow(/unreadable/i);
+      const publisherAuth = resolveDraftOrStoredFeedPublisherAuth(
+        {
+          url: 'https://member.example.com/rss.xml',
+          auth_username: 'alice',
+          auth_password: encryptedPass,
+          cookie_header: encryptedCookie,
+          user_agent: 'CustomUA/1.0',
+        },
+        'https://member.example.com/posts/1',
+      );
+      expect(publisherAuth.options).toBeUndefined();
+      expect(publisherAuth.hasSensitiveHeaders).toBe(true);
+      expect(publisherAuth.hasStoredCredentials).toBe(true);
+      expect(publisherAuth.unreadableError).toMatch(/unreadable/i);
+      expect(publisherAuth.secrets).toEqual([]);
     } finally {
       if (previousSecret === undefined) {
         delete process.env.APP_SECRET;
@@ -461,7 +477,7 @@ describe('feed-auth encryption, URL extraction, validation, and redaction', () =
     ).toBe(false);
   });
 
-  it('supports configurable username trimming and auth_redirect gating in resolveFeedPublisherArticleAuth while preserving buildPublisherArticleRequestOptions outputs', () => {
+  it('trims stored credentials and gates auth_redirect rows in resolveDraftOrStoredFeedPublisherAuth unless draft credentials authorize the origin', () => {
     const row = {
       url: '  https://members.example.com/feed.xml  ',
       auth_username: '  alice  ',
@@ -471,35 +487,11 @@ describe('feed-auth encryption, URL extraction, validation, and redaction', () =
       poll_suspended_reason: 'auth_redirect',
     };
 
-    // buildPublisherArticleRequestOptions preserves untrimmed usernames on active rows and blocks credentials on auth_redirect rows
+    // Active rows trim username, cookie, and user-agent for same-origin publisher requests
     expect(
-      buildPublisherArticleRequestOptions(
+      resolveDraftOrStoredFeedPublisherAuth(
         { ...row, poll_suspended_reason: null },
         'https://members.example.com/posts/1',
-      ),
-    ).toEqual({
-      authorization: buildBasicAuthorizationHeader('  alice  ', 's3cr3t'),
-      cookie: 'sid=xyz',
-      userAgent: 'CustomReader/2.0',
-      feedOrigin: 'https://members.example.com',
-    });
-
-    expect(
-      buildPublisherArticleRequestOptions(
-        row,
-        'https://members.example.com/posts/1',
-      ),
-    ).toEqual({
-      userAgent: 'CustomReader/2.0',
-      feedOrigin: 'https://members.example.com',
-    });
-
-    // Parameterized helper toggles username trimming and auth_redirect checks independently
-    expect(
-      resolveFeedPublisherArticleAuth(
-        row,
-        'https://members.example.com/posts/1',
-        { trimUsername: true, blockAuthRedirect: false },
       ),
     ).toEqual({
       options: {
@@ -513,11 +505,11 @@ describe('feed-auth encryption, URL extraction, validation, and redaction', () =
       secrets: ['s3cr3t', 'sid=xyz'],
     });
 
+    // auth_redirect rows withhold stored Authorization and Cookie headers when no draft credentials are provided
     expect(
-      resolveFeedPublisherArticleAuth(
+      resolveDraftOrStoredFeedPublisherAuth(
         row,
         'https://members.example.com/posts/1',
-        { trimUsername: true, blockAuthRedirect: true },
       ),
     ).toEqual({
       options: {
@@ -525,6 +517,42 @@ describe('feed-auth encryption, URL extraction, validation, and redaction', () =
         feedOrigin: 'https://members.example.com',
       },
       hasSensitiveHeaders: true,
+      hasStoredCredentials: true,
+      secrets: ['s3cr3t', 'sid=xyz'],
+    });
+
+    // Explicit draft credentials authorize the origin even when the stored row was suspended for auth_redirect
+    expect(
+      resolveDraftOrStoredFeedPublisherAuth(
+        row,
+        'https://members.example.com/posts/1',
+        { authPassword: 'fresh-password' },
+      ),
+    ).toEqual({
+      options: {
+        authorization: buildBasicAuthorizationHeader('alice', 'fresh-password'),
+        cookie: 'sid=xyz',
+        userAgent: 'CustomReader/2.0',
+        feedOrigin: 'https://members.example.com',
+      },
+      hasSensitiveHeaders: true,
+      hasStoredCredentials: true,
+      secrets: ['s3cr3t', 'sid=xyz', 'fresh-password'],
+    });
+
+    // Cross-origin draft feed URLs never reuse stored credentials from the previous origin
+    expect(
+      resolveDraftOrStoredFeedPublisherAuth(
+        row,
+        'https://other.example.com/posts/1',
+        { feedUrl: 'https://other.example.com/feed.xml' },
+      ),
+    ).toEqual({
+      options: {
+        userAgent: 'CustomReader/2.0',
+        feedOrigin: 'https://other.example.com',
+      },
+      hasSensitiveHeaders: false,
       hasStoredCredentials: true,
       secrets: ['s3cr3t', 'sid=xyz'],
     });
