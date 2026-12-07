@@ -1124,21 +1124,36 @@ export function markTrackedReadyRowsWithChangedPromptsStale(
     }
   }
 
+  let newlyStaleCount = 0;
   if (staleArticleIds.length > 0) {
-    db.prepare(
-      `UPDATE article_ai_metadata
+    // Exhausted mid-flight prompt mismatches already settled the last-good row.
+    const result = db
+      .prepare(
+        `UPDATE article_ai_metadata
        SET analysis_error = '',
            processed_at = NULL
        WHERE article_id IN (SELECT value FROM json_each(?))
-         AND analysis_status = 'ready'`,
-    ).run(JSON.stringify(staleArticleIds));
+         AND analysis_status = 'ready'
+         AND NOT EXISTS (
+           SELECT 1
+           FROM jobs j
+           WHERE j.type = 'ai_process'
+             AND j.status = 'failed'
+             AND instr(j.error_message, 'Article content changed while AI analysis was running') > 0
+             AND CASE WHEN json_valid(j.payload) = 1
+                      THEN json_extract(j.payload, '$.articleId') END = article_ai_metadata.article_id
+             AND COALESCE(j.completed_at, j.created_at) >= article_ai_metadata.processed_at
+         )`,
+      )
+      .run(JSON.stringify(staleArticleIds));
+    newlyStaleCount = result.changes;
   }
 
   if (deltaOps.length > 0) {
     persistDeltaOps(db, state, deltaOps, now);
   }
 
-  return staleArticleIds.length;
+  return newlyStaleCount;
 }
 
 export function clearPersistedPromptSnapshots(db = getDb()): void {
