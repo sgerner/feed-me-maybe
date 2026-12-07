@@ -543,38 +543,36 @@ describe('selected ranking provider', () => {
 
   it('aligns decayed preference weights, polarity evidence counts, source signals, and blank feed title fallback', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
-    const { getDecayedStrength } = await import('#lib/server/preferences.ts');
+    const { getDecayMultiplier, readStoredStrengthAndMass } =
+      await import('#lib/server/preferences.ts');
     const { processJevArticle } = await import('./jev');
     const db = getDb();
     const now = Date.now();
     const fortyFiveDaysMs = 45 * 24 * 60 * 60 * 1000;
 
-    expect(getDecayedStrength(0.8, now - fortyFiveDaysMs)).toBeCloseTo(0.4, 2);
-    expect(getDecayedStrength(0.8, 0)).toBe(0.8);
-    expect(getDecayedStrength(0.8, Number.NaN)).toBe(0.8);
+    expect(0.8 * getDecayMultiplier(now - fortyFiveDaysMs, now)).toBeCloseTo(
+      0.4,
+      2,
+    );
+    expect(0.8 * getDecayMultiplier(0, now)).toBe(0.8);
+    expect(0.8 * getDecayMultiplier(Number.NaN, now)).toBe(0.8);
     expect(
-      getDecayedStrength(0.8, now - fortyFiveDaysMs, {
-        decayMissingFromEpoch: true,
-      }),
+      0.8 * getDecayMultiplier(now - fortyFiveDaysMs, now, true),
     ).toBeCloseTo(0.4, 2);
     expect(
-      getDecayedStrength(1.4, now, { now, decayMissingFromEpoch: true }),
+      readStoredStrengthAndMass(1.4, null).storedStrength *
+        getDecayMultiplier(now, now, true),
     ).toBe(1);
     expect(
-      getDecayedStrength(1.4, now - fortyFiveDaysMs, {
-        now,
-        decayMissingFromEpoch: true,
-      }),
+      readStoredStrengthAndMass(1.4, null).storedStrength *
+        getDecayMultiplier(now - fortyFiveDaysMs, now, true),
     ).toBeCloseTo(0.5, 5);
-    expect(getDecayedStrength(-0.2, now, { decayMissingFromEpoch: true })).toBe(
-      0,
-    );
     expect(
-      getDecayedStrength(0.8, 0, { decayMissingFromEpoch: true }),
-    ).toBeCloseTo(0, 6);
-    expect(
-      getDecayedStrength(0.8, Number.NaN, { decayMissingFromEpoch: true }),
-    ).toBeCloseTo(0, 6);
+      readStoredStrengthAndMass(-0.2, null).storedStrength *
+        getDecayMultiplier(now, now, true),
+    ).toBe(0);
+    expect(0.8 * getDecayMultiplier(0, now, true)).toBeCloseTo(0, 6);
+    expect(0.8 * getDecayMultiplier(Number.NaN, now, true)).toBeCloseTo(0, 6);
 
     db.prepare('DELETE FROM user_preference_memory').run();
     db.prepare('DELETE FROM user_interactions').run();
@@ -1081,7 +1079,7 @@ describe('selected ranking provider', () => {
   it('retains positive AI preference in reader profile after eight boosts and three rejects', async () => {
     await insertArticle('asymmetric-ai-candidate');
     const { getDb } = await import('#lib/server/db/index.ts');
-    const { updatePreferenceMemoryFromInteraction } =
+    const { updatePreferenceMemoryFromInteractions } =
       await import('#lib/server/preferences.ts');
     const { refreshRankingAfterGlobalProfileMutation } =
       await import('#lib/server/ranking-freshness.ts');
@@ -1109,12 +1107,16 @@ describe('selected ranking provider', () => {
       ).run(`meta-${id}`, id, JSON.stringify(['AI']), now, now);
     }
 
-    for (let i = 1; i <= 8; i++) {
-      updatePreferenceMemoryFromInteraction(`jev-asym-${i}`, 'boost');
-    }
-    for (let i = 9; i <= 11; i++) {
-      updatePreferenceMemoryFromInteraction(`jev-asym-${i}`, 'thumbs_down');
-    }
+    updatePreferenceMemoryFromInteractions([
+      ...Array.from({ length: 8 }, (_, idx) => ({
+        articleId: `jev-asym-${idx + 1}`,
+        type: 'boost' as const,
+      })),
+      ...Array.from({ length: 3 }, (_, idx) => ({
+        articleId: `jev-asym-${idx + 9}`,
+        type: 'thumbs_down' as const,
+      })),
+    ]);
 
     refreshRankingAfterGlobalProfileMutation();
     let sentState: Record<string, unknown> | null = null;

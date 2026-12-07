@@ -822,14 +822,15 @@ describe('ranking freshness after explicit feedback', () => {
     ).toBeUndefined();
     expect(fb.revision).toBeGreaterThan(0);
 
-    const {
-      refreshRankingAfterProfileMutation,
-      refreshRankingAfterProfileMutations,
-      getRankingFeedbackRevision,
-    } = await import('./ranking-freshness');
+    const { refreshRankingAfterReversal, getRankingFeedbackRevision } =
+      await import('./ranking-freshness');
     const { wakePoller } = await import('#lib/server/poller.ts');
     vi.mocked(wakePoller).mockClear();
-    refreshRankingAfterProfileMutation('paused-art');
+    refreshRankingAfterReversal({
+      articleIds: ['paused-art'],
+      changedFeatureKeys: [],
+      includeFeedSiblings: false,
+    });
     expect(wakePoller).not.toHaveBeenCalled();
     expect(
       db
@@ -842,7 +843,20 @@ describe('ranking freshness after explicit feedback', () => {
     // Empty or nonexistent inputs skip revision updates and wakePoller
     const revBeforeEmpty = getRankingFeedbackRevision();
     expect(
-      refreshRankingAfterProfileMutations(['nonexistent-article']),
+      refreshRankingAfterReversal({
+        articleIds: ['nonexistent-article'],
+        changedFeatureKeys: [],
+      }),
+    ).toEqual({
+      revision: revBeforeEmpty,
+      refreshedArticleIds: [],
+      enabledArticleIds: [],
+    });
+    expect(
+      refreshRankingAfterFeedback({
+        articleIds: ['nonexistent-article'],
+        type: 'read',
+      }),
     ).toEqual({
       revision: revBeforeEmpty,
       refreshedArticleIds: [],
@@ -1374,9 +1388,9 @@ describe('ranking freshness after explicit feedback', () => {
     expect(queuedAfterBoost.has('sib-unscored-cross-feed')).toBe(true);
   });
 
-  it('batches 500 profile mutations into one revision bump, queues only enabled feeds, and honors wakePoller option', async () => {
+  it('batches 500 reversal refreshes into one revision bump, queues only enabled feeds, and honors wakePoller option', async () => {
     const { getDb } = await import('#lib/server/db/index.ts');
-    const { getRankingFeedbackRevision, refreshRankingAfterProfileMutations } =
+    const { getRankingFeedbackRevision, refreshRankingAfterReversal } =
       await import('./ranking-freshness');
     const { wakePoller } = await import('#lib/server/poller.ts');
     const db = getDb();
@@ -1430,10 +1444,11 @@ describe('ranking freshness after explicit feedback', () => {
 
     vi.mocked(wakePoller).mockClear();
     const beforeRev = getRankingFeedbackRevision();
-    const result = refreshRankingAfterProfileMutations([
-      ...enabledIds,
-      ...pausedIds,
-    ]);
+    const result = refreshRankingAfterReversal({
+      articleIds: [...enabledIds, ...pausedIds],
+      changedFeatureKeys: [],
+      includeFeedSiblings: false,
+    });
 
     expect(result.revision).toBe(beforeRev + 1);
     expect(getRankingFeedbackRevision()).toBe(beforeRev + 1);
@@ -1477,12 +1492,12 @@ describe('ranking freshness after explicit feedback', () => {
 
     // Deferred wakePoller option leaves waking to outer transaction caller
     vi.mocked(wakePoller).mockClear();
-    const deferred = refreshRankingAfterProfileMutations(
-      enabledIds.slice(0, 5),
-      {
-        wakePoller: false,
-      },
-    );
+    const deferred = refreshRankingAfterReversal({
+      articleIds: enabledIds.slice(0, 5),
+      changedFeatureKeys: [],
+      includeFeedSiblings: false,
+      wakePoller: false,
+    });
     expect(deferred.revision).toBe(result.revision + 1);
     expect(deferred.enabledArticleIds).toHaveLength(5);
     expect(wakePoller).not.toHaveBeenCalled();

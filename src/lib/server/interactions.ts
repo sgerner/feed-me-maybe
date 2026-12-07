@@ -40,7 +40,7 @@ function normalizeOptionalHeadingField(
   return trimmed.slice(0, maxLength);
 }
 
-export function normalizeReadingCheckpoint(
+function normalizeReadingCheckpoint(
   raw: unknown,
   fallbackTimestamp?: number,
 ): ReadingCheckpoint | null {
