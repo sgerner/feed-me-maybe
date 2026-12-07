@@ -706,4 +706,63 @@ describe('shared client triage helper', () => {
     expect(mocks.addToast).toHaveBeenCalledWith('Saved', 'success');
     expect(mocks.addToast).toHaveBeenCalledWith(credentialWarning, 'warning');
   });
+
+  it('queues offline mutations and settles in-flight save markers on silent link drops while navigator.onLine remains true', async () => {
+    vi.stubGlobal('navigator', { onLine: true });
+
+    const saveSnapshot = {
+      id: 'a-silent-save',
+      url: 'https://example.com/a-silent-save',
+      title: 'Saved During Link Drop',
+      saved: true,
+    };
+    mocks.fetchWithCsrf.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+
+    const saveOutcome = await executeArticleTriage({
+      articleId: 'a-silent-save',
+      action: 'save',
+      scope: 'user-1',
+      cacheSnapshot: saveSnapshot,
+    });
+
+    expect(saveOutcome).toEqual({ mode: 'offline' });
+    expect(hasInFlightOnlineSaves('user-1')).toBe(false);
+    expect([...getProtectedOnlineSaveIds('user-1')]).toEqual([]);
+    expect(mocks.cacheArticles).toHaveBeenCalledWith('user-1', [saveSnapshot]);
+    expect(mocks.enqueueOfflineMutation).toHaveBeenCalledWith('user-1', {
+      articleId: 'a-silent-save',
+      type: 'save',
+    });
+    expect(mocks.addToast).toHaveBeenLastCalledWith(
+      'Action queued — will sync when you’re online',
+      'info',
+    );
+
+    mocks.fetchWithCsrf.mockRejectedValueOnce(
+      new DOMException('Request timed out', 'TimeoutError'),
+    );
+    const dislikeOutcome = await executeArticleTriage({
+      articleId: 'a-silent-dislike',
+      action: 'thumbs_down',
+      scope: 'user-1',
+      visibleArticleIds: ['a-silent-dislike', 'a-next'],
+    });
+    expect(dislikeOutcome).toEqual({ mode: 'offline' });
+    expect(mocks.applyMutationToCachedArticle).not.toHaveBeenCalled();
+    expect(mocks.enqueueOfflineMutation).toHaveBeenCalledWith('user-1', {
+      articleId: 'a-silent-dislike',
+      type: 'thumbs_down',
+      visibleArticleIds: ['a-silent-dislike', 'a-next'],
+    });
+
+    // Non-network runtime errors are still rethrown
+    mocks.fetchWithCsrf.mockRejectedValueOnce(new SyntaxError('Bad JSON'));
+    await expect(
+      executeArticleTriage({
+        articleId: 'a-syntax-err',
+        action: 'hide',
+        scope: 'user-1',
+      }),
+    ).rejects.toThrow(SyntaxError);
+  });
 });

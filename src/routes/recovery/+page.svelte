@@ -5,7 +5,14 @@
   import { page as pageStore } from '$app/state';
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import PaginationControl from '#lib/components/PaginationControl.svelte';
-  import { redirectToLoginOnUnauthorized } from '#lib/client/auth.ts';
+  import {
+    buildSignInHref,
+    clearSessionExpired,
+    isSessionExpired,
+    markSessionExpired,
+    redirectToLoginOnUnauthorized,
+    subscribeSessionAuth,
+  } from '#lib/client/auth.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
   import {
     extractMutationWatermarkMetadata,
@@ -102,6 +109,14 @@
   let nextCursor = $state<string | null>(null);
   let boundedNextCursor = $state<string | null>(null);
   let offlineFallback = $state(false);
+  let recoveryUnauthorized = $state(false);
+  const recoverySignInHref = $derived(
+    buildSignInHref(
+      pageStore.url.pathname,
+      pageStore.url.search,
+      pageStore.url.hash,
+    ),
+  );
 
   let lastAppliedUrlSearch: string | null = null;
   let requestSequence = 0;
@@ -549,7 +564,14 @@
     }
 
     try {
-      if (navigator.onLine === false && !append) {
+      if (
+        (navigator.onLine === false ||
+          Boolean(
+            (pageStore.data as { offlineFallback?: boolean } | null | undefined)
+              ?.offlineFallback,
+          )) &&
+        !append
+      ) {
         if (await loadCachedRecoveryFallback()) return;
       }
       const params = new SvelteURLSearchParams({
@@ -573,6 +595,17 @@
           AbortSignal.timeout(12_000),
         ]),
       });
+      if (response.status === 401) {
+        markSessionExpired();
+        recoveryUnauthorized = true;
+        const authError = new Error(
+          append
+            ? 'Session expired — sign in to load more recovery articles.'
+            : 'Session expired — sign in to view recovery articles.',
+        );
+        (authError as Error & { isHttpError?: boolean }).isHttpError = true;
+        throw authError;
+      }
       if (!response.ok) {
         const message = await responseErrorMessage(
           response,
@@ -584,6 +617,8 @@
         (httpError as Error & { isHttpError?: boolean }).isHttpError = true;
         throw httpError;
       }
+      clearSessionExpired();
+      recoveryUnauthorized = false;
 
       const payload = (await response.json()) as {
         articles?: RecoveryArticle[];
@@ -959,22 +994,33 @@
   async function removeArticlesAndRefocus(
     removedArticles: RecoveryArticle[],
     focusGuard: FocusGuard,
+    options?: { skipAutoAppend?: boolean },
   ) {
     if (removedArticles.length === 0) return;
     const removedSet = new SvelteSet(removedArticles.map((item) => item.id));
     const firstIndex = articles.findIndex((item) => removedSet.has(item.id));
+    const actuallyPresent = articles.filter((item) => removedSet.has(item.id));
 
     for (const id of removedSet) {
       selectedIds.delete(id);
     }
     articles = articles.filter((item) => !removedSet.has(item.id));
-    adjustLocalCounts(removedArticles, -1);
+    if (actuallyPresent.length > 0) {
+      adjustLocalCounts(actuallyPresent, -1);
+    }
     if (articles.length <= MAX_SNAPSHOT_ITEMS) {
       boundedNextCursor = nextCursor;
     }
     writeRecoverySnapshot();
 
-    if (articles.length === 0 && nextCursor && !offlineFallback) {
+    if (
+      articles.length === 0 &&
+      nextCursor &&
+      !offlineFallback &&
+      !options?.skipAutoAppend &&
+      !recoveryUnauthorized &&
+      !isSessionExpired()
+    ) {
       if (navigator.onLine === false) {
         loadMoreError = 'You appear to be offline. Load more when reconnected.';
       } else {
@@ -1221,6 +1267,44 @@
         }),
       });
       if (response.status === 401) {
+        markSessionExpired();
+        recoveryUnauthorized = true;
+        const scope = offlineScope();
+        const knownFeeds = [...feeds, ...layoutFeedMetadata()];
+        await enqueueOfflineMutations(
+          scope,
+          pendingArticles.map((item) => ({
+            articleId: item.id,
+            type: 'restore' as const,
+            blockedStatus: 401,
+            articleSnapshot: {
+              ...toOfflineCacheArticle(item, knownFeeds),
+              hidden: false,
+              hide_on_open: false,
+              hide_reason: null,
+              thumbs_down: false,
+              rejected: false,
+            },
+          })),
+        );
+        if (
+          typeof window !== 'undefined' &&
+          typeof window.dispatchEvent === 'function'
+        ) {
+          window.dispatchEvent(
+            new CustomEvent('feed-me-maybe:outbox-changed', {
+              detail: { scope },
+            }),
+          );
+        }
+        clearPending();
+        await removeArticlesAndRefocus(pendingArticles, focusGuard, {
+          skipAutoAppend: true,
+        });
+        statusAnnouncement =
+          targetIds.length === 1
+            ? 'Session expired — queued 1 article restore for sign-in.'
+            : `Session expired — queued ${targetIds.length} article restores for sign-in.`;
         await redirectToLoginOnUnauthorized();
         return;
       }
@@ -1251,6 +1335,8 @@
         (httpError as Error & { isHttpError?: boolean }).isHttpError = true;
         throw httpError;
       }
+      clearSessionExpired();
+      recoveryUnauthorized = false;
 
       const result = (await response.json()) as {
         operationId?: string;
@@ -1381,7 +1467,13 @@
   });
 
   function tryRestoreRecoveryFromSnapshot(): boolean {
-    if (typeof window === 'undefined') {
+    if (
+      typeof window === 'undefined' ||
+      Boolean(
+        (pageStore.data as { offlineFallback?: boolean } | null | undefined)
+          ?.offlineFallback,
+      )
+    ) {
       return false;
     }
     const urlOrigin = validateStreamOrigin(
@@ -1568,6 +1660,11 @@
   });
 
   onMount(() => {
+    const unsubscribeSessionAuth = subscribeSessionAuth((expired) => {
+      if (!expired) {
+        recoveryUnauthorized = false;
+      }
+    });
     scrollContainerEl = document.querySelector<HTMLElement>(
       '#main-content, main',
     );
@@ -1614,7 +1711,9 @@
           if (
             articles.length === 0 &&
             nextCursor &&
-            navigator.onLine !== false
+            navigator.onLine !== false &&
+            !recoveryUnauthorized &&
+            !isSessionExpired()
           ) {
             void loadRecovery({ append: true, silent: true });
           }
@@ -1682,6 +1781,7 @@
       handleOfflineArticleUpdated,
     );
     return () => {
+      unsubscribeSessionAuth();
       scrollContainerEl?.removeEventListener('scroll', onScroll);
       window.removeEventListener('pagehide', onPageHide);
       window.removeEventListener(
@@ -1842,16 +1942,27 @@
   {:else if errorMessage && !nextCursor && articles.length === 0}
     <div class="glass-card p-8 text-center">
       <p class="text-error-300" role="alert">{errorMessage}</p>
-      <button
-        type="button"
-        class="btn preset-tonal mt-4"
-        onclick={() => {
-          resetPaginationAndSelection();
-          void loadRecovery();
-        }}
-      >
-        Try again
-      </button>
+      <div class="mt-4 flex flex-wrap items-center justify-center gap-2">
+        {#if recoveryUnauthorized}
+          <a
+            href={recoverySignInHref}
+            data-recovery-signin
+            class="btn preset-filled-primary-500 no-underline"
+          >
+            Sign in
+          </a>
+        {/if}
+        <button
+          type="button"
+          class="btn preset-tonal"
+          onclick={() => {
+            resetPaginationAndSelection();
+            void loadRecovery();
+          }}
+        >
+          Try again
+        </button>
+      </div>
     </div>
   {:else if articles.length === 0}
     {@const emptyState = describeRecoveryEmptyState({
@@ -2093,5 +2204,16 @@
       error={loadMoreError}
       onActivate={(button) => loadRecovery({ append: true, trigger: button })}
     />
+    {#if recoveryUnauthorized && loadMoreError}
+      <div class="mt-2 flex justify-center">
+        <a
+          href={recoverySignInHref}
+          data-recovery-signin
+          class="btn preset-filled-primary-500 text-xs no-underline"
+        >
+          Sign in
+        </a>
+      </div>
+    {/if}
   {/if}
 </div>

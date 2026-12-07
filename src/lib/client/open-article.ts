@@ -6,6 +6,10 @@ import {
   recordMutationWatermarkAndRefreshIfRolledBack,
 } from '#lib/client/watermark-sync.ts';
 import {
+  clearSessionExpired,
+  markSessionExpired,
+} from '#lib/client/session-auth.ts';
+import {
   applyMutationToCachedArticle,
   enqueueOfflineMutation,
   type OfflineArticle,
@@ -225,6 +229,7 @@ export async function submitArticleOpenIntent(options: {
       keepalive: true,
     });
     if (res.status === 401) {
+      markSessionExpired();
       await enqueueMutation(scope, {
         articleId: article.id,
         type: 'open',
@@ -255,6 +260,7 @@ export async function submitArticleOpenIntent(options: {
       }
       throw new Error(`HTTP ${res.status}`);
     }
+    clearSessionExpired();
     const payload = (await res
       .clone()
       .json()

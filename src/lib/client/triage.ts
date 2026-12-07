@@ -1,5 +1,9 @@
 import { invalidate } from '$app/navigation';
-import { redirectToLoginOnUnauthorized } from '#lib/client/auth.ts';
+import {
+  clearSessionExpired,
+  markSessionExpired,
+  redirectToLoginOnUnauthorized,
+} from '#lib/client/auth.ts';
 import { fetchWithCsrf } from '#lib/client/csrf.ts';
 import {
   extractMutationWatermarkMetadata,
@@ -586,6 +590,29 @@ export async function executeArticleTriage(options: {
       }),
     });
   } catch (error) {
+    const isNetworkFailure =
+      error instanceof TypeError ||
+      (typeof DOMException !== 'undefined' &&
+        error instanceof DOMException &&
+        error.name === 'TimeoutError');
+    if (isNetworkFailure) {
+      if (finishOnlineSave) {
+        finishOnlineSave({ committed: false });
+      }
+      if (cacheSnapshot && snapshotPersistedViaCacheArticles) {
+        await cacheArticles(scope, [cacheSnapshot]).catch(() => undefined);
+      }
+      await enqueueOfflineMutation(scope, {
+        articleId,
+        type: offlineType,
+        ...(cacheSnapshot && !snapshotPersistedViaCacheArticles
+          ? { articleSnapshot: cacheSnapshot }
+          : {}),
+        ...(sendVisibility ? { visibleArticleIds } : {}),
+      });
+      addToast('Action queued — will sync when you’re online', 'info');
+      return { mode: 'offline' };
+    }
     if (finishOnlineSave) {
       finishOnlineSave({ committed: false });
       void applyMutationToCachedArticle(scope, articleId, 'unsave').catch(
@@ -596,6 +623,7 @@ export async function executeArticleTriage(options: {
   }
 
   if (res.status === 401) {
+    markSessionExpired();
     if (finishOnlineSave) {
       finishOnlineSave({ committed: false });
     }
@@ -694,6 +722,7 @@ export async function executeArticleTriage(options: {
   }
 
   const changes = Array.isArray(result?.changes) ? result.changes : [];
+  clearSessionExpired();
   const change = changes[0];
   const after = change?.after;
   const changed = changes.some((item) => item.changed);

@@ -30,6 +30,7 @@ describe('StreamHeader', () => {
         badges,
         actions,
       },
+      context: new Map([['openQuickJump', () => undefined]]),
     });
 
     expect(body).toContain('flex-col');
@@ -46,11 +47,26 @@ describe('StreamHeader', () => {
     );
     expect(body).toContain('data-badge="proxy"');
     expect(body).toContain('Refresh feed');
+    expect(body).toContain('data-quick-jump-trigger');
+    expect(body).toContain('title="Quick jump (⌘K)"');
+    expect(body).toContain('<span>Jump</span>');
+  });
+
+  it('omits mobile Quick jump button when showQuickJump is false', () => {
+    const { body } = render(StreamHeader, {
+      props: {
+        title: 'Inbox',
+        showQuickJump: false,
+      },
+      context: new Map([['openQuickJump', () => undefined]]),
+    });
+
+    expect(body).not.toContain('data-quick-jump-trigger');
   });
 });
 
 describe('FeedToolbar', () => {
-  it('renders mb-3 md:mb-5 spacing without border-b wrapper and supports actions and secondary filter row', () => {
+  it('renders mb-3 md:mb-5 spacing without border-b wrapper and supports actions, mobile Jump button, and secondary filter row', () => {
     const children = createRawSnippet(() => ({
       render: () =>
         '<div class="feed-sort-tabs" role="group" aria-label="Sort search results"><button type="button" class="feed-sort-tab feed-sort-tab-active">Relevance</button></div>',
@@ -66,6 +82,7 @@ describe('FeedToolbar', () => {
 
     const { body } = render(FeedToolbar, {
       props: { children, actions, filters },
+      context: new Map([['openQuickJump', () => undefined]]),
     });
 
     expect(body).toContain('mb-3');
@@ -74,6 +91,9 @@ describe('FeedToolbar', () => {
     expect(body).not.toContain('-mx-3');
     expect(body).toContain('aria-label="Sort search results"');
     expect(body).toContain('Search unread');
+    expect(body).toContain('data-quick-jump-trigger');
+    expect(body).toContain('title="Quick jump (⌘K)"');
+    expect(body).toContain('<span>Jump</span>');
     expect(body).toContain('id="search-filter-group"');
   });
 });

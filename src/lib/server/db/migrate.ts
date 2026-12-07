@@ -2522,6 +2522,12 @@ export function initializeDatabase(): void {
   db.prepare(
     "INSERT OR IGNORE INTO app_settings (key, value, updated_at) VALUES ('state_lineage_id', ?, ?)",
   ).run(crypto.randomUUID(), Date.now());
+  db.prepare(
+    "INSERT OR IGNORE INTO app_settings (key, value, updated_at) VALUES ('default_article_sort', 'ranked', ?)",
+  ).run(Date.now());
+  db.prepare(
+    "INSERT OR IGNORE INTO app_settings (key, value, updated_at) VALUES ('default_feed_filter', 'all', ?)",
+  ).run(Date.now());
 
   initializedConnections.add(db);
   console.log('[db] Database initialized. First run:', !row);

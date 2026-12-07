@@ -1,6 +1,7 @@
 import { error } from '@sveltejs/kit';
 import type { PageServerLoad } from './$types';
 import { extractRedirectTargetUrlFromError } from '#lib/redirect-banner.ts';
+import { resolveFeedUnreadOnly } from '#lib/constants/article-sort.ts';
 import { getDb } from '#lib/server/db/index.ts';
 import { redactFeedSecrets } from '#lib/server/feed-auth.ts';
 import { getFeedHealth } from '#lib/server/feed-management.ts';
@@ -8,6 +9,7 @@ import { hasConfiguredProxy } from '#lib/server/proxy.ts';
 import { getFeedArticles } from '#lib/server/feed/articles.ts';
 import { redactUrlCredentials } from '#lib/server/opml.ts';
 import { parseArticleSort } from '#lib/server/ranking.ts';
+import { getGlobalStreamDefaults } from '#lib/server/settings.ts';
 
 type PreviewSampleArticle = {
   id: string;
@@ -29,11 +31,18 @@ export const load: PageServerLoad = async ({ locals, params, url }) => {
   }
 
   const db = getDb();
+  const streamDefaults = getGlobalStreamDefaults(db);
   const feedId = params.id;
   const page = parseInt(url.searchParams.get('page') || '1', 10);
   const showHiddenContent = url.searchParams.get('showHidden') === '1';
-  const unreadOnly = url.searchParams.get('unread') === '1';
-  const sort = parseArticleSort(url.searchParams.get('sort'));
+  const unreadOnly = resolveFeedUnreadOnly(
+    url.searchParams.get('unread'),
+    streamDefaults.defaultFeedFilter,
+  );
+  const sort = parseArticleSort(
+    url.searchParams.get('sort'),
+    streamDefaults.defaultArticleSort,
+  );
   const snapshotAt = Date.now();
 
   // Verify feed exists and load saved bookmark count for delete/clear confirmations

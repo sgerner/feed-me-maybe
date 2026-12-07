@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { getContext, onDestroy, tick, untrack } from 'svelte';
+  import { getContext, onDestroy, onMount, tick, untrack } from 'svelte';
   import { addToast } from '#lib/stores/toast.svelte.ts';
   import PullToRefresh from '#lib/components/PullToRefresh.svelte';
   import ArticleList from '#lib/components/ArticleList.svelte';
@@ -32,6 +32,12 @@
     sanitizeDisplayHttpUrl,
   } from '#lib/redirect-banner.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
+  import {
+    clearSessionExpired,
+    markSessionExpired,
+    subscribeSessionAuth,
+  } from '#lib/client/session-auth.ts';
+  import { buildLoginHref } from '#lib/redirect.ts';
   import {
     getCachedArticles,
     syncOfflineFeedAction,
@@ -288,6 +294,20 @@
   let lastSyncedFeedId = untrack(() => pageData.feedId ?? '');
   let lastSettingsQuerySearch = untrack(() => pageStore.url?.search ?? '');
   let unmounted = false;
+  let sessionExpired = $state(false);
+  const signInHref = $derived(
+    buildLoginHref(
+      pageStore.url
+        ? `${pageStore.url.pathname}${pageStore.url.search}${pageStore.url.hash}`
+        : `/feeds/${pageData.feedId}`,
+    ),
+  );
+
+  onMount(() => {
+    return subscribeSessionAuth((expired) => {
+      sessionExpired = expired;
+    });
+  });
 
   onDestroy(() => {
     unmounted = true;
@@ -563,7 +583,52 @@
     ),
   );
 
-  const currentSort = $derived<ArticleSort>(pageData.sort || 'ranked');
+  const defaultArticleSort = $derived<ArticleSort>(
+    pageStore.data?.globalSettings?.defaultArticleSort === 'newest' ||
+      pageStore.data?.globalSettings?.defaultArticleSort === 'oldest'
+      ? pageStore.data.globalSettings.defaultArticleSort
+      : 'ranked',
+  );
+  const serverDefaultFeedFilter = $derived<'all' | 'unread'>(
+    pageStore.data?.globalSettings?.defaultFeedFilter === 'unread'
+      ? 'unread'
+      : 'all',
+  );
+  let savedDefaultFeedFilterOverride = $state<'all' | 'unread' | null>(null);
+
+  $effect(() => {
+    void serverDefaultFeedFilter;
+    savedDefaultFeedFilterOverride = null;
+  });
+
+  $effect(() => {
+    if (typeof window === 'undefined') return;
+    const handleStreamDefaultsSaved = (event: Event) => {
+      const detail = (
+        event as CustomEvent<{ feedFilter?: unknown } | undefined>
+      ).detail;
+      if (detail?.feedFilter === 'all' || detail?.feedFilter === 'unread') {
+        savedDefaultFeedFilterOverride = detail.feedFilter;
+      }
+    };
+    window.addEventListener(
+      'feed-me-maybe:stream-defaults-saved',
+      handleStreamDefaultsSaved,
+    );
+    return () => {
+      window.removeEventListener(
+        'feed-me-maybe:stream-defaults-saved',
+        handleStreamDefaultsSaved,
+      );
+    };
+  });
+
+  const effectiveDefaultFeedFilter = $derived<'all' | 'unread'>(
+    savedDefaultFeedFilterOverride ?? serverDefaultFeedFilter,
+  );
+  const currentSort = $derived<ArticleSort>(
+    pageData.sort || defaultArticleSort,
+  );
   const currentUnreadOnly = $derived(Boolean(pageData.unreadOnly));
   const loadMoreSearchParams = $derived.by(() => {
     const params: Record<string, string> = {};
@@ -577,9 +642,20 @@
   });
 
   function setUnreadFilter(nextUnreadOnly: boolean) {
-    const next = new URL(window.location.href);
+    const baseHref =
+      typeof window !== 'undefined' && window.location?.href
+        ? window.location.href
+        : pageStore.url.href;
+    const next = new URL(baseHref);
+    const defaultIsUnread = effectiveDefaultFeedFilter === 'unread';
     if (nextUnreadOnly) {
-      next.searchParams.set('unread', '1');
+      if (defaultIsUnread) {
+        next.searchParams.delete('unread');
+      } else {
+        next.searchParams.set('unread', '1');
+      }
+    } else if (defaultIsUnread) {
+      next.searchParams.set('unread', '0');
     } else {
       next.searchParams.delete('unread');
     }
@@ -632,14 +708,16 @@
 
   $effect(() => {
     if (typeof navigator === 'undefined' || navigator.onLine !== false) return;
-    if (loadedArticles.length > 0 || pageData.showHiddenContent) return;
+    if (loadedArticles.length > 0) return;
     const targetFeedId = pageData.feedId;
     const unreadOnly = currentUnreadOnly;
     const sort = currentSort;
+    const showHidden = Boolean(pageData.showHiddenContent);
     const scope = offlineScope;
     let cancelled = false;
     void getCachedArticles(scope, {
       visibleOnly: true,
+      ...(showHidden ? { showHidden: true } : {}),
       feedId: targetFeedId,
       unreadOnly,
       sort,
@@ -684,6 +762,24 @@
           url: offlineFallbackFeed.url ?? rawIncomingFeed.url,
           category: offlineFallbackFeed.category ?? rawIncomingFeed.category,
           enabled: offlineFallbackFeed.enabled ?? rawIncomingFeed.enabled,
+          poll_suspended_reason:
+            offlineFallbackFeed.poll_suspended_reason ??
+            rawIncomingFeed.poll_suspended_reason,
+          last_http_status:
+            offlineFallbackFeed.last_http_status ??
+            rawIncomingFeed.last_http_status,
+          redirected_from_url:
+            offlineFallbackFeed.redirected_from_url ??
+            rawIncomingFeed.redirected_from_url,
+          error_count:
+            offlineFallbackFeed.error_count ?? rawIncomingFeed.error_count,
+          last_fetch_status:
+            offlineFallbackFeed.last_fetch_status ??
+            rawIncomingFeed.last_fetch_status,
+          last_error:
+            offlineFallbackFeed.last_error ?? rawIncomingFeed.last_error,
+          saved_count:
+            offlineFallbackFeed.saved_count ?? rawIncomingFeed.saved_count,
         }
       : rawIncomingFeed;
     const previousFeedId = lastSyncedFeedId;
@@ -748,6 +844,20 @@
         if (!removeSelectorDirty) removeSelector = nextBaseline.removeSelector;
         if (!authUsernameDirty) authUsername = nextBaseline.authUsername;
         if (!userAgentDirty) userAgent = nextBaseline.userAgent;
+        if (
+          clearAuthPassword &&
+          !incomingFeed.has_auth_password &&
+          !incomingFeed.auth_password_unreadable
+        ) {
+          clearAuthPassword = false;
+        }
+        if (
+          clearCookieHeader &&
+          !incomingFeed.has_cookie_header &&
+          !incomingFeed.cookie_header_unreadable
+        ) {
+          clearCookieHeader = false;
+        }
         baseline = nextBaseline;
       });
     }
@@ -807,6 +917,8 @@
               unreadOnly: pageData.unreadOnly,
               sort: pageData.sort,
               showHiddenContent: pageData.showHiddenContent,
+              defaultSort: defaultArticleSort,
+              defaultFeedFilter: effectiveDefaultFeedFilter,
               currentSearch:
                 pageStore.url?.search ||
                 (typeof window !== 'undefined' ? window.location.search : ''),
@@ -907,9 +1019,16 @@
         feed?: FeedData;
         queuedCrawls?: number;
       } | null;
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        throw new Error('Session expired — sign in to manage feeds.');
+      }
       if (!res.ok || !data?.feed) {
         throw new Error(data?.error || 'Failed to authorize redirect');
       }
+      clearSessionExpired();
+      sessionExpired = false;
       if (!unmounted) {
         applySavedFeedState(data.feed);
       }
@@ -1035,9 +1154,16 @@
         error?: string;
         feed?: FeedData;
       } | null;
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        throw new Error('Session expired — sign in to manage feeds.');
+      }
       if (!res.ok || !data?.feed) {
         throw new Error(data?.error || 'Failed to pause feed');
       }
+      clearSessionExpired();
+      sessionExpired = false;
       cancelActiveClientSync();
       syncStatusAnnouncement = 'Feed is paused. Enable it to sync.';
       if (!unmounted) {
@@ -1258,6 +1384,11 @@
         body: JSON.stringify(payload),
         timeoutMs: null,
       });
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        throw new Error('Session expired — sign in to manage feeds.');
+      }
       if (!res.ok) {
         const result = (await res.json().catch(() => null)) as {
           error?: string;
@@ -1267,6 +1398,8 @@
         saveErrorField = inferSaveErrorField(result?.field, message);
         throw new Error(message);
       }
+      clearSessionExpired();
+      sessionExpired = false;
 
       const data = await res.json();
       if (Array.isArray(data?.candidates) && data.candidates.length > 1) {
@@ -1411,9 +1544,16 @@
         feed?: FeedData;
         queuedCrawls?: number;
       } | null;
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        throw new Error('Session expired — sign in to manage feeds.');
+      }
       if (!res.ok) {
         throw new Error(data?.error || 'Failed to reload unread articles');
       }
+      clearSessionExpired();
+      sessionExpired = false;
       if (data?.feed) {
         const nextFetchFullText = Boolean(data.feed.fetch_full_text);
         const nextCssSelector = String(data.feed.css_selector ?? '');
@@ -1569,12 +1709,20 @@
       );
       const data = (await res.json().catch(() => null)) as
         (SelectorPreviewResponse & { error?: string }) | null;
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        previewResult = null;
+        throw new Error('Session expired — sign in to preview selectors.');
+      }
       if (!res.ok || !data?.content) {
         previewResult = null;
         throw new Error(
           data?.error || 'Could not preview selectors for this article.',
         );
       }
+      clearSessionExpired();
+      sessionExpired = false;
       previewResult = data;
     } catch (error) {
       previewError =
@@ -1655,7 +1803,14 @@
       const res = await fetchWithCsrf(`/api/feeds/${pageData.feedId}`, {
         method: 'DELETE',
       });
-      if (res.ok) {
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        deleteFailed = true;
+        addToast('Session expired — sign in to manage feeds.', 'error');
+      } else if (res.ok) {
+        clearSessionExpired();
+        sessionExpired = false;
         cancelActiveClientSync();
         deleteMutationId = emitFeedStateMutation({
           type: 'delete_feeds',
@@ -1715,7 +1870,13 @@
       const res = await fetchWithCsrf(`/api/feeds/${pageData.feedId}/clear`, {
         method: 'POST',
       });
-      if (res.ok) {
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        addToast('Session expired — sign in to manage feeds.', 'error');
+      } else if (res.ok) {
+        clearSessionExpired();
+        sessionExpired = false;
         const result = (await res.json().catch(() => ({}))) as {
           cleared?: unknown;
           preservedSaved?: unknown;
@@ -1777,7 +1938,10 @@
   disabled={!feed.enabled}
   statusMessage={syncStatusAnnouncement}
 >
-  <StreamHeader title={feed.title || 'Untitled Feed'}>
+  <StreamHeader
+    title={feed.title || 'Untitled Feed'}
+    showQuickJump={Boolean(pageData.showHiddenContent)}
+  >
     {#snippet badges()}
       {#if feed.source_type === 'reddit'}
         {@const meta = parseRedditMeta(feed.source_metadata)}
@@ -2071,6 +2235,19 @@
       </button>
     {/snippet}
   </StreamHeader>
+
+  {#if sessionExpired}
+    <div
+      data-feed-signin-notice
+      role="alert"
+      class="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-warning-400/35 bg-warning-500/10 px-4 py-3 text-sm text-warning-100"
+    >
+      <span>Session expired — sign in to manage this feed.</span>
+      <a href={signInHref} class="btn btn-sm preset-filled-primary-500">
+        Sign in
+      </a>
+    </div>
+  {/if}
 
   {#if showRedirectBanner}
     <section
@@ -3370,9 +3547,13 @@
       {#snippet actions()}
         <ArticleSortPills
           sort={currentSort}
+          defaultSort={defaultArticleSort}
+          feedFilter={currentUnreadOnly ? 'unread' : 'all'}
+          defaultFeedFilter={effectiveDefaultFeedFilter}
           ariaLabel="Sort feed articles"
           replace
           urlSource="window"
+          enableSaveDefault
         />
       {/snippet}
     </FeedToolbar>
@@ -3387,7 +3568,9 @@
       initialNextCursor={pageData.nextCursor}
       feedId={pageData.feedId}
       unreadOnly={currentUnreadOnly}
-      liveUpdates={!pageData.showHiddenContent && Boolean(feed.enabled)}
+      liveUpdates={!pageData.showHiddenContent &&
+        Boolean(feed.enabled) &&
+        !showPreviewDrawer}
       {loadMoreSearchParams}
       showInfiniteScroll={!pageData.showHiddenContent}
       feedbackMode={pageData.showHiddenContent ? 'boost' : 'standard'}

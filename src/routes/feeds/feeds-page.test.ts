@@ -813,6 +813,12 @@ describe('feeds page batch delete alertdialog accessibility', () => {
     const focusModuleUrl = pathToFileURL(
       path.join(repoRoot, 'src/lib/utils/focus.ts'),
     ).href;
+    const sessionAuthModuleUrl = pathToFileURL(
+      path.join(repoRoot, 'src/lib/client/session-auth.ts'),
+    ).href;
+    const redirectModuleUrl = pathToFileURL(
+      path.join(repoRoot, 'src/lib/redirect.ts'),
+    ).href;
 
     svelteClient = (await import(svelteClientUrl)) as typeof import('svelte');
 
@@ -911,6 +917,14 @@ describe('feeds page batch delete alertdialog accessibility', () => {
           `from ${JSON.stringify(stubsUrl)}`,
         )
         .replace(
+          /from\s+['"]#lib\/client\/session-auth\.ts['"]/g,
+          `from ${JSON.stringify(sessionAuthModuleUrl)}`,
+        )
+        .replace(
+          /from\s+['"]#lib\/redirect\.ts['"]/g,
+          `from ${JSON.stringify(redirectModuleUrl)}`,
+        )
+        .replace(
           /from\s+['"]#lib\/client\/article-card\.ts['"]/g,
           `from ${JSON.stringify(stubsUrl)}`,
         )
@@ -964,6 +978,10 @@ describe('feeds page batch delete alertdialog accessibility', () => {
       'src/lib/components/OpmlImportSummary.svelte',
       'OpmlImportSummary.mjs',
     );
+    const streamHeaderUrl = await compileSvelteToMjs(
+      'src/lib/components/StreamHeader.svelte',
+      'StreamHeader.mjs',
+    );
     const feedsPageUrl = await compileSvelteToMjs(
       'src/routes/feeds/+page.svelte',
       'FeedsPage.mjs',
@@ -971,6 +989,7 @@ describe('feeds page batch delete alertdialog accessibility', () => {
         '#lib/components/FeedConfirmDialog.svelte': feedConfirmDialogUrl,
         '#lib/components/FeedIcon.svelte': feedIconUrl,
         '#lib/components/OpmlImportSummary.svelte': opmlImportSummaryUrl,
+        '#lib/components/StreamHeader.svelte': streamHeaderUrl,
       },
     );
 
@@ -2999,5 +3018,131 @@ describe('feeds page batch delete alertdialog accessibility', () => {
     expect(target.textContent).toContain(
       'Stripped invalid cssSelector on Active Dispatch: unsupported combinator',
     );
+  });
+
+  it('renders paused and suspended feeds offline from SHELL_FEED_STATE_CONTEXT_KEY with accurate statusCounts, lifecycle badges, and mobile Jump button', async () => {
+    vi.stubGlobal('navigator', { userAgent: 'node', onLine: false });
+    const openQuickJump = vi.fn();
+    const target = document.getElementById('app') as HTMLElement;
+    mountedInstance = svelteClient.mount(FeedsPageComponent, {
+      target,
+      props: { data: { feeds: [], userId: 'offline-admin' } },
+      context: new Map<unknown, unknown>([
+        ['openAddFeed', mocks.openAddFeed],
+        ['openQuickJump', openQuickJump],
+        [
+          SHELL_FEED_STATE_CONTEXT_KEY,
+          {
+            getFeeds: () => [
+              {
+                id: 'f-migrated',
+                url: 'https://new.example/rss.xml',
+                title: 'Migrated Feed',
+                category: 'Tech',
+                enabled: 1,
+                redirected_from_url: 'https://old.example/rss.xml',
+                error_count: 0,
+                last_fetch_status: 'success',
+                unread_count: 3,
+                saved_count: 0,
+                visible_count: 5,
+              },
+              {
+                id: 'f-reauth',
+                url: 'https://private.example/rss.xml',
+                title: 'Suspended Auth Feed',
+                category: 'Tech',
+                enabled: 1,
+                poll_suspended_reason: 'auth_redirect',
+                error_count: 1,
+                last_error: 'Cross-origin redirect requires authorization',
+                unread_count: 1,
+                saved_count: 0,
+                visible_count: 2,
+              },
+              {
+                id: 'f-errored',
+                url: 'https://flaky.example/rss.xml',
+                title: 'Flaky Active Feed',
+                category: 'News',
+                enabled: 1,
+                error_count: 3,
+                last_fetch_status: 'error',
+                last_error: 'HTTP 502 Bad Gateway',
+                unread_count: 0,
+                saved_count: 0,
+                visible_count: 1,
+              },
+              {
+                id: 'f-retired',
+                url: 'https://gone.example/rss.xml',
+                title: 'Retired Feed',
+                category: 'Archive',
+                enabled: 1,
+                poll_suspended_reason: 'gone_410',
+                last_http_status: 410,
+                error_count: 0,
+                unread_count: 0,
+                saved_count: 2,
+                visible_count: 2,
+              },
+              {
+                id: 'f-autopaused',
+                url: 'https://dead.example/rss.xml',
+                title: 'Auto Paused Feed',
+                category: 'Archive',
+                enabled: 1,
+                poll_suspended_reason: 'error_threshold',
+                error_count: 12,
+                last_error: 'Repeated upstream timeouts',
+                unread_count: 0,
+                saved_count: 0,
+                visible_count: 1,
+              },
+              {
+                id: 'f-manual-paused',
+                url: 'https://paused.example/rss.xml',
+                title: 'Manually Paused Feed',
+                category: 'Archive',
+                enabled: 0,
+                error_count: 0,
+                unread_count: 0,
+                saved_count: 1,
+                visible_count: 1,
+              },
+            ],
+            getFeedCategories: () => ['Tech', 'News', 'Archive'],
+            getSavedSearches: () => [],
+            getUserId: () => 'offline-admin',
+            getTotalFeeds: () => 6,
+            getPausedFeeds: () => 1,
+          },
+        ],
+      ]),
+    });
+    svelteClient.flushSync();
+    await flushUi();
+
+    // Verify statusCounts: All (6), Active (2), Suspended (3), Paused (1), Errored (1)
+    expect(findButtonByText(target, 'All (6)')).toBeDefined();
+    expect(findButtonByText(target, 'Active (2)')).toBeDefined();
+    expect(findButtonByText(target, 'Suspended (3)')).toBeDefined();
+    expect(findButtonByText(target, 'Paused (1)')).toBeDefined();
+    expect(findButtonByText(target, 'Errored (1)')).toBeDefined();
+
+    // Verify lifecycle, suspension, paused, and redirect badges
+    expect(target.textContent).toContain('Migrated from old.example');
+    expect(target.textContent).toContain('Reauth needed');
+    expect(target.textContent).toContain('Retired (410)');
+    expect(target.textContent).toContain('Auto-paused');
+    expect(target.textContent).toContain('Manually Paused Feed');
+
+    // Verify mobile Jump button in StreamHeader invokes openQuickJump
+    const jumpBtn = target.querySelector<HTMLButtonElement>(
+      '[data-quick-jump-trigger]',
+    );
+    expect(jumpBtn).not.toBeNull();
+    jumpBtn!.click();
+    expect(openQuickJump).toHaveBeenCalledTimes(1);
   });
 });

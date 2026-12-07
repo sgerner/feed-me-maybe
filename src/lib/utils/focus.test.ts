@@ -1,8 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+  captureArticleCardControl,
   createFocusGuard,
   escapeDismiss,
   findArticleCardAnchor,
+  findArticleCardControl,
   findElementById,
   focusContentElement,
   focusFirstAvailable,
@@ -28,6 +30,7 @@ type MockElement = FocusableElement & {
   children?: MockElement[];
   attributes?: Record<string, string>;
   querySelector?: (selector: string) => unknown;
+  querySelectorAll?: (selector: string) => Iterable<unknown>;
   dispatchEventType?: (type: string) => void;
 };
 
@@ -60,6 +63,7 @@ function createMockDom() {
       closestMap?: Record<string, MockElement | null>;
       children?: MockElement[];
       queryMap?: Record<string, MockElement | null>;
+      queryAllMap?: Record<string, MockElement[]>;
     } = {},
   ): MockElement {
     const children = options.children ?? [];
@@ -156,6 +160,8 @@ function createMockDom() {
         );
       },
       querySelector: (selector: string) => options.queryMap?.[selector] ?? null,
+      querySelectorAll: (selector: string) =>
+        options.queryAllMap?.[selector] ?? [],
     };
     if (options.id) {
       elements.set(options.id, el);
@@ -446,6 +452,131 @@ describe('focus utilities', () => {
       expect(findArticleCardAnchor('a2', doc)).toBe(cardLink);
       expect(findArticleCardAnchor('missing', doc)).toBeNull();
       expect(findElementById('recovery-title-r2', doc)).toBe(recoveryTitle);
+    });
+
+    it('captures and resolves card links, action links, action buttons, overflow summary, and menu items across card re-renders', () => {
+      const { doc, makeElement } = createMockDom();
+      const cardLink = makeElement('A', {
+        attributes: {
+          class: 'article-card-link article-card-title',
+          href: '/articles/a1',
+        },
+      });
+      const discussLink = makeElement('A', {
+        attributes: {
+          'data-card-action': '',
+          'aria-label': 'Discuss Story One',
+          href: 'https://news.ycombinator.com/item?id=1',
+        },
+      });
+      const hideBtn = makeElement('BUTTON', {
+        attributes: {
+          'aria-label': 'Hide Story One',
+          title: 'Hide article (h)',
+        },
+      });
+      const saveBtn = makeElement('BUTTON', {
+        attributes: {
+          'aria-label': 'Save Story One',
+          title: 'Save (s)',
+        },
+      });
+      const summary = makeElement('SUMMARY', {
+        attributes: { 'aria-label': 'More actions for Story One' },
+      });
+      const shareItem = makeElement('BUTTON', {
+        attributes: {
+          class: 'article-menu-item',
+          'aria-label': 'Share Story One',
+        },
+      });
+      const markReadItem = makeElement('BUTTON', {
+        attributes: {
+          class: 'article-menu-item',
+          'aria-label': 'Mark as read Story One',
+        },
+      });
+      const overflowDetails = makeElement('DETAILS', {
+        attributes: { 'data-article-overflow': '', open: '' },
+        queryMap: { summary },
+        queryAllMap: { '.article-menu-item': [shareItem, markReadItem] },
+      });
+      for (const overflowChild of [summary, shareItem, markReadItem]) {
+        overflowChild.closest = (selector: string) =>
+          selector === '[data-article-overflow]' ? overflowDetails : null;
+      }
+      const card = makeElement('ARTICLE', {
+        id: 'article-a1',
+        attributes: { 'data-article-id': 'a1' },
+        queryMap: {
+          '.article-card-link': cardLink,
+          'a[data-card-action]': discussLink,
+          '[data-article-overflow]': overflowDetails,
+          '[data-article-overflow] > summary': summary,
+          '[data-article-overflow] summary': summary,
+        },
+        queryAllMap: {
+          'a[data-card-action]': [discussLink],
+          button: [hideBtn, saveBtn, shareItem, markReadItem],
+          '[data-article-overflow] .article-menu-item': [
+            shareItem,
+            markReadItem,
+          ],
+        },
+      });
+      for (const child of [
+        cardLink,
+        discussLink,
+        hideBtn,
+        saveBtn,
+        summary,
+        shareItem,
+        markReadItem,
+      ]) {
+        (child as Record<string, unknown>).parentElement = card;
+      }
+
+      const linkDesc = captureArticleCardControl(cardLink, doc);
+      expect(linkDesc).toEqual({ articleId: 'a1', kind: 'anchor' });
+      expect(findArticleCardControl('a1', linkDesc, doc)).toBe(cardLink);
+
+      const discussDesc = captureArticleCardControl(discussLink, doc);
+      expect(discussDesc?.kind).toBe('action-link');
+      expect(findArticleCardControl('a1', discussDesc, doc)).toBe(discussLink);
+
+      const saveDesc = captureArticleCardControl(saveBtn, doc);
+      expect(saveDesc).toMatchObject({
+        articleId: 'a1',
+        kind: 'action-button',
+        slot: 'save',
+      });
+      expect(findArticleCardControl('a1', saveDesc, doc)).toBe(saveBtn);
+
+      // Hide -> Restore button swap resolves cleanly via slot 'hide-restore'
+      const hideDesc = captureArticleCardControl(hideBtn, doc);
+      hideBtn.setAttribute?.('aria-label', 'Restore Story One');
+      hideBtn.setAttribute?.('title', 'Restore article');
+      expect(findArticleCardControl('a1', hideDesc, doc)).toBe(hideBtn);
+
+      const summaryDesc = captureArticleCardControl(summary, doc);
+      expect(summaryDesc?.kind).toBe('summary');
+      expect(findArticleCardControl('a1', summaryDesc, doc)).toBe(summary);
+
+      // Mark as read -> Mark as unread resolves via slot 'toggle-read' while open
+      const markReadDesc = captureArticleCardControl(markReadItem, doc);
+      expect(markReadDesc).toMatchObject({
+        articleId: 'a1',
+        kind: 'menu-item',
+        slot: 'toggle-read',
+      });
+      markReadItem.setAttribute?.('aria-label', 'Mark as unread Story One');
+      expect(findArticleCardControl('a1', markReadDesc, doc)).toBe(
+        markReadItem,
+      );
+
+      // When overflow disclosure closes, menu-item falls back to <summary>
+      overflowDetails.removeAttribute?.('open');
+      expect(findArticleCardControl('a1', markReadDesc, doc)).toBe(summary);
     });
 
     it('moves focus to the first newly appended item on pagination success', () => {

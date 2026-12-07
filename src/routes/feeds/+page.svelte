@@ -1,14 +1,21 @@
 <script lang="ts">
-  import { getContext, tick } from 'svelte';
+  import { getContext, onMount, tick } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
   import { fade, fly } from 'svelte/transition';
   import { refreshAll } from '$app/navigation';
   import { normalizeCategory, normalizeCategoryKey } from '#lib/category.ts';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
+  import {
+    clearSessionExpired,
+    markSessionExpired,
+    subscribeSessionAuth,
+  } from '#lib/client/session-auth.ts';
+  import { buildLoginHref } from '#lib/redirect.ts';
   import FeedConfirmDialog from '#lib/components/FeedConfirmDialog.svelte';
   import FeedIcon from '#lib/components/FeedIcon.svelte';
   import OpmlImportSummary from '#lib/components/OpmlImportSummary.svelte';
   import { isConfigSuspendedReason } from '#lib/redirect-banner.ts';
+  import StreamHeader from '#lib/components/StreamHeader.svelte';
   import {
     cancelFeedSync,
     formatSavedBookmarkDeleteWarning,
@@ -28,6 +35,8 @@
     findElementById,
     focusElement,
     focusFirstAvailable,
+    guardAriaDisabledClick,
+    guardAriaDisabledKeydown,
     isFocusWithin,
   } from '#lib/utils/focus.ts';
   import {
@@ -142,6 +151,21 @@
     null,
   );
   let ungroupConfirmDialogEl = $state<HTMLDivElement | null>(null);
+
+  let sessionExpired = $state(false);
+  const signInHref = $derived(
+    buildLoginHref(
+      typeof window !== 'undefined' && window.location?.pathname
+        ? `${window.location.pathname}${window.location.search || ''}${window.location.hash || ''}`
+        : '/feeds',
+    ),
+  );
+
+  onMount(() => {
+    return subscribeSessionAuth((expired) => {
+      sessionExpired = expired;
+    });
+  });
   type PendingLocalFeedMutation = {
     id: number;
     mutation: FeedStateMutation;
@@ -162,8 +186,12 @@
   );
   const openAddFeed = getContext<() => void>('openAddFeed');
 
-  async function handleRetryFeedCrawls(feedId: string) {
+  async function handleRetryFeedCrawls(
+    feedId: string,
+    triggerEl?: HTMLElement | null,
+  ) {
     if (retryingCrawlFeedId) return;
+    const focusGuard = createFocusGuard(triggerEl);
     retryingCrawlFeedId = feedId;
     try {
       const queued = await retryFailedCrawls({ feedId });
@@ -176,6 +204,12 @@
       }
     } finally {
       retryingCrawlFeedId = null;
+      await tick();
+      focusGuard.retain([
+        () => findElementById(`feed-card-link-${feedId}`),
+        () => searchInputEl,
+        () => feedsHeadingEl,
+      ]);
     }
   }
 
@@ -191,23 +225,37 @@
     if (data.feeds.length > 0 || !isOffline() || !shellFeedState) {
       return data.feeds;
     }
-    return shellFeedState.getFeeds().map((feed) => ({
-      id: feed.id,
-      url: feed.url ?? '',
-      title: feed.title ?? null,
-      category: feed.category ?? null,
-      icon_url: feed.icon_url ?? null,
-      enabled: feed.enabled ?? 1,
-      error_count: Number(feed.error_count ?? 0),
-      last_fetch_status: feed.last_fetch_status ?? null,
-      last_fetch_at: feed.last_fetch_at ?? null,
-      last_error: feed.last_error ?? null,
-      health_status: feed.health_status,
-      health_stale: feed.health_stale,
-      unread_count: Number(feed.unread_count ?? 0),
-      saved_count: Number(feed.saved_count ?? 0),
-      visible_count: Number(feed.visible_count ?? feed.unread_count ?? 0),
-    }));
+    return shellFeedState.getFeeds().map((feed) => {
+      const enabled = feed.enabled ?? 1;
+      const pollSuspendedReason = feed.poll_suspended_reason ?? null;
+      const derivedHealthStatus =
+        feed.health_status ??
+        (!enabled
+          ? 'disabled'
+          : pollSuspendedReason?.trim()
+            ? 'suspended'
+            : undefined);
+      return {
+        id: feed.id,
+        url: feed.url ?? '',
+        title: feed.title ?? null,
+        category: feed.category ?? null,
+        icon_url: feed.icon_url ?? null,
+        enabled,
+        error_count: Number(feed.error_count ?? 0),
+        poll_suspended_reason: pollSuspendedReason,
+        last_http_status: feed.last_http_status ?? null,
+        redirected_from_url: feed.redirected_from_url ?? null,
+        last_fetch_status: feed.last_fetch_status ?? null,
+        last_fetch_at: feed.last_fetch_at ?? null,
+        last_error: feed.last_error ?? null,
+        health_status: derivedHealthStatus,
+        health_stale: feed.health_stale,
+        unread_count: Number(feed.unread_count ?? 0),
+        saved_count: Number(feed.saved_count ?? 0),
+        visible_count: Number(feed.visible_count ?? feed.unread_count ?? 0),
+      };
+    });
   });
 
   const effectiveFeeds = $derived.by(() => {
@@ -725,9 +773,16 @@
         }),
       });
       const result = await res.json().catch(() => null);
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        throw new Error('Session expired — sign in to manage feeds.');
+      }
       if (!res.ok) {
         throw new Error(result?.error || 'Failed to rename category');
       }
+      clearSessionExpired();
+      sessionExpired = false;
       const hasExplicitUpdated = typeof result?.updated === 'number';
       const affectedFeedIds = Array.isArray(result?.feedIds)
         ? result.feedIds.filter(
@@ -930,9 +985,16 @@
         }),
       });
       const result = await res.json().catch(() => null);
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        throw new Error('Session expired — sign in to manage feeds.');
+      }
       if (!res.ok) {
         throw new Error(result?.error || 'Failed to ungroup category');
       }
+      clearSessionExpired();
+      sessionExpired = false;
       const hasExplicitUpdated = typeof result?.updated === 'number';
       const affectedFeedIds = Array.isArray(result?.feedIds)
         ? result.feedIds.filter(
@@ -1131,9 +1193,16 @@
         body: JSON.stringify(payload),
       });
       const result = await res.json().catch(() => null);
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        throw new Error('Session expired — sign in to manage feeds.');
+      }
       if (!res.ok) {
         throw new Error(result?.error || 'Batch update failed');
       }
+      clearSessionExpired();
+      sessionExpired = false;
 
       if (action === 'delete') {
         mutationId = beginLocalFeedMutation({
@@ -1291,9 +1360,16 @@
         body: JSON.stringify({ category: nextCategoryValue }),
       });
       const result = await res.json().catch(() => null);
+      if (res.status === 401) {
+        markSessionExpired();
+        sessionExpired = true;
+        throw new Error('Session expired — sign in to manage feeds.');
+      }
       if (!res.ok) {
         throw new Error(result?.error || 'Failed to update category');
       }
+      clearSessionExpired();
+      sessionExpired = false;
       mutationId = beginLocalFeedMutation({
         type: 'update_feed',
         feedId,
@@ -1529,11 +1605,20 @@
 </datalist>
 
 <div class="mx-auto max-w-7xl">
-  <div
-    class="mb-6 flex flex-col gap-5 md:flex-row md:items-end md:justify-between"
-  >
-    <div>
-      <p class="eyebrow text-primary-300">Manage your feeds</p>
+  {#if sessionExpired}
+    <div
+      data-feed-signin-notice
+      role="alert"
+      class="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-warning-400/35 bg-warning-500/10 px-4 py-3 text-sm text-warning-100"
+    >
+      <span>Session expired — sign in to manage your feeds.</span>
+      <a href={signInHref} class="btn btn-sm preset-filled-primary-500">
+        Sign in
+      </a>
+    </div>
+  {/if}
+  <StreamHeader eyebrow="Manage your feeds">
+    {#snippet heading()}
       <h1
         id="feeds-heading"
         class="section-title"
@@ -1542,6 +1627,8 @@
       >
         Feeds
       </h1>
+    {/snippet}
+    {#snippet subtitle()}
       <p
         class="section-subtitle"
         role="status"
@@ -1555,8 +1642,8 @@
           {effectiveFeeds.length} feeds · {totalUnread} unread stories.
         {/if}
       </p>
-    </div>
-    <div class="flex flex-wrap items-center gap-2">
+    {/snippet}
+    {#snippet actions()}
       <button
         type="button"
         class="btn preset-filled-primary-500"
@@ -1601,8 +1688,8 @@
           placeholder="Search feeds"
         />
       </label>
-    </div>
-  </div>
+    {/snippet}
+  </StreamHeader>
 
   <OpmlImportSummary
     result={opmlImportResult}
@@ -1833,6 +1920,7 @@
             aria-label="Select {feedLabel(feed)}"
           />
           <a
+            id="feed-card-link-{feed.id}"
             href="/feeds/{feed.id}"
             class="flex min-w-0 items-center gap-3 no-underline"
           >
@@ -1996,8 +2084,16 @@
             aria-label={retryingCrawlFeedId === feed.id
               ? `Retrying crawls for ${feedLabel(feed)}`
               : `Retry crawls for ${feedLabel(feed)}`}
-            disabled={retryingCrawlFeedId !== null}
-            onclick={() => void handleRetryFeedCrawls(feed.id)}
+            aria-disabled={retryingCrawlFeedId !== null}
+            aria-busy={retryingCrawlFeedId === feed.id}
+            onclick={(event) => {
+              if (guardAriaDisabledClick(event, retryingCrawlFeedId !== null)) {
+                return;
+              }
+              void handleRetryFeedCrawls(feed.id, event.currentTarget);
+            }}
+            onkeydown={(event) =>
+              guardAriaDisabledKeydown(event, retryingCrawlFeedId !== null)}
           >
             {retryingCrawlFeedId === feed.id
               ? 'Retrying crawls'

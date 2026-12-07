@@ -128,7 +128,20 @@ const sampleShellFeeds = [
     category: 'AI',
     unread_count: 2,
   },
-];
+].map((feed) => ({
+  url: `https://example.com/${feed.id}.xml`,
+  enabled: 1,
+  poll_suspended_reason: null,
+  last_http_status: null,
+  redirected_from_url: null,
+  error_count: 0,
+  last_fetch_status: null,
+  last_fetch_at: null,
+  last_error: null,
+  saved_count: 0,
+  visible_count: feed.unread_count,
+  ...feed,
+}));
 
 describe('sidebar split folder rows, active category navigation, and Manage feeds stream links', () => {
   let domEnv: DomTestEnv;

@@ -27,8 +27,12 @@
    *   database: IDBDatabase,
    *   scope: string | null,
    *   articles: CachedArticle[],
+   *   hideOnOpen: boolean,
    *   digests: CachedDigest[],
-   *   feeds: SearchFeedMetadata[]
+   *   outbox: OfflineMutation[],
+   *   feeds: SearchFeedMetadata[],
+   *   defaultSort: 'ranked' | 'newest' | 'oldest',
+   *   defaultFeedFilter: 'all' | 'unread'
    * }} OfflineLibraryData
    */
 
@@ -66,6 +70,67 @@
     if (retryTimer !== undefined) clearTimeout(retryTimer);
     retryTimer = undefined;
   };
+
+  /**
+   * @param {string} value
+   * @returns {boolean}
+   */
+  function hasControlChars(value) {
+    for (let index = 0; index < value.length; index += 1) {
+      const code = value.charCodeAt(index);
+      if (code <= 0x1f || code === 0x7f) return true;
+    }
+    return false;
+  }
+
+  /**
+   * @param {unknown} value
+   * @returns {string}
+   */
+  function safeReturnTo(value) {
+    if (
+      typeof value !== 'string' ||
+      !value.startsWith('/') ||
+      value.startsWith('//') ||
+      value.includes('\\') ||
+      hasControlChars(value)
+    ) {
+      return '/';
+    }
+
+    try {
+      const target = new URL(value, 'http://feed-me-maybe.local');
+      if (
+        target.origin !== 'http://feed-me-maybe.local' ||
+        target.pathname.startsWith('//') ||
+        target.pathname.includes('\\')
+      ) {
+        return '/';
+      }
+      if (
+        target.pathname === '/login' ||
+        target.pathname.startsWith('/login/') ||
+        target.pathname === '/api' ||
+        target.pathname.startsWith('/api/')
+      ) {
+        return '/';
+      }
+      return `${target.pathname}${target.search}${target.hash}`;
+    } catch {
+      return '/';
+    }
+  }
+
+  /**
+   * @param {unknown} [returnTo]
+   * @returns {string}
+   */
+  function buildLoginHref(returnTo) {
+    const sanitized = safeReturnTo(returnTo);
+    const loginUrl = new URL('/login', 'http://feed-me-maybe.local');
+    loginUrl.searchParams.set('returnTo', sanitized);
+    return `${loginUrl.pathname}${loginUrl.search}`;
+  }
 
   /**
    * @returns {string | null}
@@ -1310,6 +1375,9 @@
       const activePending = remaining.filter(
         (item) => item.state === 'pending' && item.blockedStatus !== 404,
       );
+      const needsSignIn = remaining.some(
+        (item) => item.state === 'blocked' && item.blockedStatus === 401,
+      );
       const hasAuthBlock = remaining.some(
         (item) =>
           item.state === 'blocked' &&
@@ -1333,6 +1401,7 @@
 
       return {
         state,
+        needsSignIn,
         ...(newlyRetainedSaves > 0 || watermarkRollbackDetected
           ? { rollbackDetected: true }
           : {}),
@@ -1386,6 +1455,22 @@
       result.state === 'blocked' || (result.blocked || 0) > 0,
     );
     clearRetryTimer();
+    if (result.needsSignIn) {
+      if (status) {
+        const returnTarget = `${window.location.pathname || '/'}${window.location.search || ''}${window.location.hash || ''}`;
+        const loginLink = document.createElement('a');
+        loginLink.href = buildLoginHref(returnTarget);
+        loginLink.textContent = 'Sign in';
+        status.replaceChildren(
+          document.createTextNode(
+            'Session expired — queued actions need sign-in to sync. ',
+          ),
+          loginLink,
+          document.createTextNode(' when online to continue.'),
+        );
+      }
+      return;
+    }
     if (
       result.state === 'blocked' ||
       (result.blocked || 0) > 0 ||
@@ -1662,16 +1747,20 @@
         resolve({
           database,
           scope: null,
+          hideOnOpen: false,
           articles: [],
           digests: [],
+          outbox: [],
           feeds: [],
+          defaultSort: 'ranked',
+          defaultFeedFilter: 'all',
         });
         return;
       }
-      const transaction = database.transaction(
-        ['meta', 'articles', 'digests'],
-        'readonly',
-      );
+      const hasOutbox = database.objectStoreNames.contains('outbox');
+      const storeNames = ['meta', 'articles', 'digests'];
+      if (hasOutbox) storeNames.push('outbox');
+      const transaction = database.transaction(storeNames, 'readonly');
       const metaStore = transaction.objectStore('meta');
       const scopeRequest =
         /** @type {IDBRequest<OfflineMetaEntry | undefined>} */ (
@@ -1687,31 +1776,94 @@
       const digestRequest = /** @type {IDBRequest<CachedDigest[]>} */ (
         transaction.objectStore('digests').getAll()
       );
+      const outboxRequest = hasOutbox
+        ? /** @type {IDBRequest<OfflineMutation[]>} */ (
+            transaction.objectStore('outbox').getAll()
+          )
+        : null;
       transaction.oncomplete = () => {
         const rawScope = scopeRequest.result && scopeRequest.result.value;
         const trimmedScope =
           typeof rawScope === 'string' ? rawScope.trim() : '';
         /** @type {SearchFeedMetadata[]} */
         let feeds = [];
+        /** @type {'ranked' | 'newest' | 'oldest'} */
+        let defaultSort = 'ranked';
+        /** @type {'all' | 'unread'} */
+        let defaultFeedFilter = 'all';
         if (
           trimmedScope &&
           allMetaRequest &&
           Array.isArray(allMetaRequest.result)
         ) {
-          const feedMetaEntry = allMetaRequest.result.find(
-            (entry) =>
-              entry && entry.key === 'layout-feed-summary:' + trimmedScope,
+          const metaMap = new Map(
+            allMetaRequest.result
+              .filter((entry) => entry && typeof entry.key === 'string')
+              .map((entry) => [entry.key, entry.value]),
           );
-          if (feedMetaEntry) {
-            feeds = parseStoredFeedMetadata(feedMetaEntry.value);
+          const storedSort = metaMap.get(
+            'default-article-sort:' + trimmedScope,
+          );
+          const storedFilter = metaMap.get(
+            'default-feed-filter:' + trimmedScope,
+          );
+          const rawSummary = metaMap.get('layout-feed-summary:' + trimmedScope);
+          /** @type {{ globalSettings?: { defaultArticleSort?: string, defaultFeedFilter?: string } } | null} */
+          let parsedSummary = null;
+          if (typeof rawSummary === 'string' && rawSummary) {
+            try {
+              parsedSummary = JSON.parse(rawSummary);
+            } catch {
+              parsedSummary = null;
+            }
+          }
+          const candidateSort =
+            storedSort !== undefined
+              ? storedSort
+              : parsedSummary?.globalSettings?.defaultArticleSort;
+          if (
+            candidateSort === 'newest' ||
+            candidateSort === 'oldest' ||
+            candidateSort === 'ranked'
+          ) {
+            defaultSort = candidateSort;
+          } else if (candidateSort === 'latest') {
+            defaultSort = 'newest';
+          }
+          const candidateFilter =
+            storedFilter !== undefined
+              ? storedFilter
+              : parsedSummary?.globalSettings?.defaultFeedFilter;
+          if (candidateFilter === 'unread' || candidateFilter === 'all') {
+            defaultFeedFilter = candidateFilter;
+          }
+          const feedMetaValue = metaMap.get(
+            'layout-feed-summary:' + trimmedScope,
+          );
+          if (feedMetaValue !== undefined) {
+            feeds = parseStoredFeedMetadata(feedMetaValue);
           }
         }
+        const hideEntry =
+          trimmedScope && allMetaRequest && Array.isArray(allMetaRequest.result)
+            ? allMetaRequest.result.find(
+                (entry) =>
+                  entry && entry.key === `hide-on-open:${trimmedScope}`,
+              )
+            : undefined;
+        const rawHide = hideEntry && hideEntry.value;
+        const hideOnOpen =
+          rawHide === 1 || rawHide === '1' || rawHide === 'true';
         resolve({
           database,
           scope: trimmedScope || null,
+          hideOnOpen,
           articles: articleRequest.result || [],
           digests: digestRequest.result || [],
+          outbox: outboxRequest ? outboxRequest.result || [] : [],
           feeds,
+          defaultSort,
+          defaultFeedFilter,
         });
       };
       transaction.onerror = () => reject(transaction.error);
@@ -2906,7 +3058,8 @@
     return bar;
   }
 
-  const path = window.location.pathname;
+  let path = window.location.pathname;
+  const isLoginPath = path === '/login' || path.startsWith('/login/');
   const results = document.getElementById('results');
   const searchLabel = document.getElementById('search-label');
   const queryElement = document.getElementById('query');
@@ -2931,9 +3084,68 @@
     '/recovery': 'Offline recovery',
   };
   if (heading) {
-    heading.textContent = path.startsWith('/articles/')
-      ? 'Offline article'
-      : titles[path] || 'Offline library';
+    heading.textContent = isLoginPath
+      ? 'Sign in unavailable offline'
+      : path.startsWith('/articles/')
+        ? 'Offline article'
+        : titles[path] || 'Offline library';
+  }
+
+  function renderOfflineLoginNotice() {
+    if (searchLabel) {
+      searchLabel.hidden = true;
+    }
+    const returnHref = safeReturnTo(
+      new URLSearchParams(window.location.search).get('returnTo'),
+    );
+    if (status) {
+      status.textContent =
+        'Sign-in needs network access. Reconnect to sign in, or return to your cached views.';
+    }
+    if (!results) return;
+    results.replaceChildren();
+
+    const card = document.createElement('section');
+    card.setAttribute('data-offline-login-notice', '');
+    card.className = 'card';
+
+    const title = document.createElement('h2');
+    title.textContent = 'Sign-in needs network access';
+
+    const message = document.createElement('p');
+    message.textContent =
+      'You are currently offline, so password verification and session sign-in cannot reach your server. Reconnect and reload to sign in, or browse your cached views below.';
+
+    const actions = document.createElement('p');
+    const backLink = document.createElement('a');
+    backLink.href = returnHref;
+    backLink.textContent =
+      returnHref === '/'
+        ? 'Return to cached stream'
+        : `Return to cached view (${returnHref})`;
+    actions.append(backLink);
+
+    const cachedNav = document.createElement('p');
+    /** @type {Array<[string, string]>} */
+    const cachedViews = [
+      ['/', 'Stream'],
+      ['/inbox', 'Inbox'],
+      ['/saved', 'Saved'],
+      ['/digest', 'Briefing'],
+      ['/history', 'History'],
+    ];
+    cachedViews.forEach(([href, label], index) => {
+      if (index > 0) {
+        cachedNav.append(document.createTextNode(' · '));
+      }
+      const viewLink = document.createElement('a');
+      viewLink.href = href;
+      viewLink.textContent = label;
+      cachedNav.append(viewLink);
+    });
+
+    card.append(title, message, actions, cachedNav);
+    results.append(card);
   }
   for (const link of document.querySelectorAll('nav a')) {
     if (
@@ -3173,13 +3385,1093 @@
     return true;
   }
 
+  const OFFLINE_SPEECH_RATE_KEY = 'feed-me-maybe:speech-rate';
+  const OFFLINE_SPEECH_VOICE_KEY = 'feed-me-maybe:speech-voice';
+  const OFFLINE_SPEECH_AUTO_ADVANCE_KEY = 'feed-me-maybe:speech-auto-advance';
+  const OFFLINE_READER_QUEUE_KEY = 'feed-me-maybe:reader-queue';
+  const OFFLINE_MIN_SPEECH_RATE = 0.75;
+  const OFFLINE_MAX_SPEECH_RATE = 2;
+  const OFFLINE_SPEECH_RATE_STEP = 0.25;
+  const OFFLINE_DEFAULT_SPEECH_RATE = 1;
+  const OFFLINE_MAX_SPEECH_CHUNK_LENGTH = 1800;
+
+  const OFFLINE_SPEECH_SKIPPED_TAGS = new Set([
+    'audio',
+    'button',
+    'canvas',
+    'embed',
+    'hr',
+    'iframe',
+    'img',
+    'input',
+    'math',
+    'noscript',
+    'object',
+    'picture',
+    'pre',
+    'script',
+    'select',
+    'source',
+    'style',
+    'svg',
+    'table',
+    'template',
+    'textarea',
+    'video',
+  ]);
+
+  const OFFLINE_SPEECH_BLOCK_TAGS = new Set([
+    'article',
+    'aside',
+    'blockquote',
+    'dd',
+    'details',
+    'div',
+    'dl',
+    'dt',
+    'figcaption',
+    'figure',
+    'footer',
+    'h1',
+    'h2',
+    'h3',
+    'h4',
+    'h5',
+    'h6',
+    'header',
+    'li',
+    'main',
+    'nav',
+    'ol',
+    'p',
+    'section',
+    'summary',
+    'ul',
+  ]);
+
+  /**
+   * @typedef {{
+   *   index: number,
+   *   text: string,
+   *   element: HTMLElement | null,
+   *   isTitle: boolean
+   * }} OfflineSpeechBlock
+   */
+
+  /**
+   * @typedef {{
+   *   id: string,
+   *   level: number,
+   *   text: string
+   * }} OfflineOutlineHeading
+   */
+
+  /** @type {(() => void) | null} */
+  let activeOfflineReaderCleanup = null;
+
+  function cleanupOfflineReaderController() {
+    if (activeOfflineReaderCleanup) {
+      const fn = activeOfflineReaderCleanup;
+      activeOfflineReaderCleanup = null;
+      fn();
+    }
+  }
+
+  window.addEventListener('pagehide', () => {
+    cleanupOfflineReaderController();
+  });
+
+  /**
+   * @returns {Storage | null}
+   */
+  function getOfflineLocalStorage() {
+    try {
+      if (
+        typeof window !== 'undefined' &&
+        'localStorage' in window &&
+        window.localStorage
+      ) {
+        return window.localStorage;
+      }
+      return 'localStorage' in globalThis && globalThis.localStorage
+        ? globalThis.localStorage
+        : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * @returns {Storage | null}
+   */
+  function getOfflineSessionStorage() {
+    try {
+      if (
+        typeof window !== 'undefined' &&
+        'sessionStorage' in window &&
+        window.sessionStorage
+      ) {
+        return window.sessionStorage;
+      }
+      return 'sessionStorage' in globalThis && globalThis.sessionStorage
+        ? globalThis.sessionStorage
+        : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * @param {number} value
+   * @returns {number}
+   */
+  function clampOfflineSpeechRate(value) {
+    if (!Number.isFinite(value) || value <= 0) {
+      return OFFLINE_DEFAULT_SPEECH_RATE;
+    }
+    const clamped = Math.max(
+      OFFLINE_MIN_SPEECH_RATE,
+      Math.min(OFFLINE_MAX_SPEECH_RATE, value),
+    );
+    return Number(clamped.toFixed(2));
+  }
+
+  /**
+   * @param {number} rate
+   * @returns {string}
+   */
+  function formatOfflineSpeechRate(rate) {
+    const normalized = clampOfflineSpeechRate(rate);
+    return `${Number(normalized.toFixed(2))}x`;
+  }
+
+  /**
+   * @returns {number}
+   */
+  function readOfflineSpeechRate() {
+    const store = getOfflineLocalStorage();
+    if (!store) return OFFLINE_DEFAULT_SPEECH_RATE;
+    try {
+      const raw = store.getItem(OFFLINE_SPEECH_RATE_KEY);
+      if (!raw || !raw.trim()) return OFFLINE_DEFAULT_SPEECH_RATE;
+      const parsed = Number(raw);
+      return clampOfflineSpeechRate(parsed);
+    } catch {
+      return OFFLINE_DEFAULT_SPEECH_RATE;
+    }
+  }
+
+  /**
+   * @param {number} rate
+   */
+  function writeOfflineSpeechRate(rate) {
+    const store = getOfflineLocalStorage();
+    if (!store) return;
+    try {
+      store.setItem(
+        OFFLINE_SPEECH_RATE_KEY,
+        String(clampOfflineSpeechRate(rate)),
+      );
+    } catch {
+      // Ignore storage quota or privacy errors.
+    }
+  }
+
+  /**
+   * @returns {string}
+   */
+  function readOfflineSpeechVoice() {
+    const store = getOfflineLocalStorage();
+    if (!store) return '';
+    try {
+      const raw = store.getItem(OFFLINE_SPEECH_VOICE_KEY);
+      if (!raw) return '';
+      const trimmed = raw.trim();
+      return trimmed.length <= 512 ? trimmed : '';
+    } catch {
+      return '';
+    }
+  }
+
+  /**
+   * @param {string} voiceURI
+   */
+  function writeOfflineSpeechVoice(voiceURI) {
+    const store = getOfflineLocalStorage();
+    if (!store) return;
+    try {
+      const trimmed = voiceURI.trim();
+      if (!trimmed) {
+        store.removeItem(OFFLINE_SPEECH_VOICE_KEY);
+      } else if (trimmed.length <= 512) {
+        store.setItem(OFFLINE_SPEECH_VOICE_KEY, trimmed);
+      }
+    } catch {
+      // Ignore storage quota or privacy errors.
+    }
+  }
+
+  /**
+   * @returns {boolean}
+   */
+  function readOfflineSpeechAutoAdvance() {
+    const store = getOfflineLocalStorage();
+    if (!store) return false;
+    try {
+      const raw = store.getItem(OFFLINE_SPEECH_AUTO_ADVANCE_KEY);
+      if (!raw) return false;
+      const normalized = raw.trim().toLowerCase();
+      return normalized === 'true' || normalized === '1';
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * @param {boolean} enabled
+   */
+  function writeOfflineSpeechAutoAdvance(enabled) {
+    const store = getOfflineLocalStorage();
+    if (!store) return;
+    try {
+      store.setItem(
+        OFFLINE_SPEECH_AUTO_ADVANCE_KEY,
+        enabled ? 'true' : 'false',
+      );
+    } catch {
+      // Ignore storage quota or privacy errors.
+    }
+  }
+
+  /**
+   * @returns {string[]}
+   */
+  function readOfflineQueueIds() {
+    const store = getOfflineSessionStorage();
+    if (!store) return [];
+    try {
+      const raw = store.getItem(OFFLINE_READER_QUEUE_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.ids)) {
+        return [];
+      }
+      return parsed.ids.filter(
+        /** @param {unknown} item @returns {item is string} */ (item) =>
+          typeof item === 'string' && item.length > 0,
+      );
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * @returns {(new (text?: string) => SpeechSynthesisUtterance) | null}
+   */
+  function getOfflineUtteranceConstructor() {
+    if (
+      typeof window !== 'undefined' &&
+      'SpeechSynthesisUtterance' in window &&
+      typeof window.SpeechSynthesisUtterance === 'function'
+    ) {
+      return /** @type {new (text?: string) => SpeechSynthesisUtterance} */ (
+        window.SpeechSynthesisUtterance
+      );
+    }
+    if (
+      'SpeechSynthesisUtterance' in globalThis &&
+      typeof globalThis.SpeechSynthesisUtterance === 'function'
+    ) {
+      return globalThis.SpeechSynthesisUtterance;
+    }
+    return null;
+  }
+
+  /**
+   * @returns {SpeechSynthesis | null}
+   */
+  function getOfflineSpeechSynthesis() {
+    if (
+      typeof window === 'undefined' ||
+      !('speechSynthesis' in window) ||
+      !getOfflineUtteranceConstructor() ||
+      !window.speechSynthesis
+    ) {
+      return null;
+    }
+    return window.speechSynthesis;
+  }
+
+  /**
+   * @param {SpeechSynthesis | null} synth
+   * @returns {SpeechSynthesisVoice[]}
+   */
+  function getOfflineSpeechVoices(synth) {
+    if (!synth || typeof synth.getVoices !== 'function') return [];
+    try {
+      const rawVoices = synth.getVoices();
+      if (!Array.isArray(rawVoices)) return [];
+      /** @type {Set<string>} */
+      const seen = new Set();
+      /** @type {SpeechSynthesisVoice[]} */
+      const result = [];
+      for (const voice of rawVoices) {
+        if (!voice || typeof voice.name !== 'string') continue;
+        const key = (
+          voice.voiceURI || `${voice.name}:${voice.lang || ''}`
+        ).trim();
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        result.push(voice);
+      }
+      return result;
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * @param {string | null | undefined} lang
+   * @returns {string}
+   */
+  function normalizeOfflineLangTag(lang) {
+    if (!lang) return '';
+    const cleaned = String(lang).trim().replace(/_/g, '-');
+    if (!cleaned) return '';
+    const parts = cleaned.split('-').filter(Boolean);
+    if (parts.length === 0) return '';
+    return parts
+      .map((part, idx) => {
+        if (idx === 0) return part.toLowerCase();
+        if (part.length === 2 || /^\d{3}$/.test(part)) {
+          return part.toUpperCase();
+        }
+        if (part.length === 4) {
+          return part[0].toUpperCase() + part.slice(1).toLowerCase();
+        }
+        return part.toLowerCase();
+      })
+      .join('-');
+  }
+
+  /**
+   * @param {string | null | undefined} lang
+   * @returns {string}
+   */
+  function getOfflinePrimaryLang(lang) {
+    const normalized = normalizeOfflineLangTag(lang);
+    if (!normalized) return '';
+    return normalized.split('-')[0]?.toLowerCase() || '';
+  }
+
+  /**
+   * @param {string} langTag
+   * @returns {string}
+   */
+  function formatOfflineLanguageLabel(langTag) {
+    const normalized = normalizeOfflineLangTag(langTag);
+    if (!normalized) return 'System default';
+    try {
+      if (
+        typeof Intl !== 'undefined' &&
+        typeof Intl.DisplayNames === 'function'
+      ) {
+        const uiLang =
+          normalizeOfflineLangTag(
+            (typeof document !== 'undefined' &&
+              document.documentElement?.lang) ||
+              (typeof navigator !== 'undefined' ? navigator.language : 'en'),
+          ) || 'en';
+        const display = new Intl.DisplayNames([uiLang], { type: 'language' });
+        const label = display.of(normalized);
+        if (label && label.trim()) {
+          return `${label} (${normalized})`;
+        }
+      }
+    } catch {
+      // Fall back to normalized BCP-47 tag.
+    }
+    return normalized;
+  }
+
+  /**
+   * @param {SpeechSynthesisVoice[]} voices
+   * @returns {{ lang: string, label: string, voices: SpeechSynthesisVoice[] }[]}
+   */
+  function groupOfflineVoicesByLanguage(voices) {
+    /** @type {Map<string, SpeechSynthesisVoice[]>} */
+    const map = new Map();
+    for (const voice of voices) {
+      const tag = normalizeOfflineLangTag(voice.lang) || 'und';
+      const bucket = map.get(tag);
+      if (bucket) {
+        bucket.push(voice);
+      } else {
+        map.set(tag, [voice]);
+      }
+    }
+    const uiPrimary = getOfflinePrimaryLang(
+      (typeof document !== 'undefined' && document.documentElement?.lang) ||
+        (typeof navigator !== 'undefined' ? navigator.language : ''),
+    );
+    const groups = Array.from(map.entries()).map(([lang, list]) => ({
+      lang,
+      label:
+        lang === 'und' ? 'System default' : formatOfflineLanguageLabel(lang),
+      voices: [...list].sort(
+        (a, b) =>
+          Number(Boolean(b.default)) - Number(Boolean(a.default)) ||
+          a.name.localeCompare(b.name),
+      ),
+    }));
+    groups.sort((a, b) => {
+      const aPrimary = getOfflinePrimaryLang(a.lang);
+      const bPrimary = getOfflinePrimaryLang(b.lang);
+      const aMatchesUi = Boolean(uiPrimary && aPrimary === uiPrimary);
+      const bMatchesUi = Boolean(uiPrimary && bPrimary === uiPrimary);
+      if (aMatchesUi !== bMatchesUi) return aMatchesUi ? -1 : 1;
+      return a.label.localeCompare(b.label);
+    });
+    return groups;
+  }
+
+  /**
+   * @param {SpeechSynthesisVoice[]} voices
+   * @param {string} preferredVoiceURI
+   * @param {string | null | undefined} blockLang
+   * @param {string | null | undefined} articleLang
+   * @returns {{ voice: SpeechSynthesisVoice | null, lang: string }}
+   */
+  function resolveOfflineSpeechVoice(
+    voices,
+    preferredVoiceURI,
+    blockLang,
+    articleLang,
+  ) {
+    const docLang =
+      typeof document !== 'undefined' ? document.documentElement?.lang : '';
+    const navLang = typeof navigator !== 'undefined' ? navigator.language : '';
+    const candidateLangs = [blockLang, articleLang, docLang, navLang]
+      .map((item) => normalizeOfflineLangTag(item))
+      .filter(Boolean);
+    const fallbackLang = candidateLangs[0] || '';
+
+    if (voices.length === 0) {
+      return { voice: null, lang: fallbackLang };
+    }
+
+    const trimmedUri = preferredVoiceURI.trim();
+    if (trimmedUri) {
+      const direct = voices.find(
+        (v) => v.voiceURI === trimmedUri || v.name === trimmedUri,
+      );
+      if (direct) {
+        return {
+          voice: direct,
+          lang: normalizeOfflineLangTag(direct.lang) || fallbackLang,
+        };
+      }
+    }
+
+    for (const candidate of candidateLangs) {
+      const lower = candidate.toLowerCase();
+      const exactMatches = voices.filter(
+        (v) => normalizeOfflineLangTag(v.lang).toLowerCase() === lower,
+      );
+      if (exactMatches.length > 0) {
+        const picked =
+          exactMatches.find((v) => v.default) ||
+          exactMatches.find((v) => v.localService) ||
+          exactMatches[0];
+        return {
+          voice: picked,
+          lang: normalizeOfflineLangTag(picked.lang) || candidate,
+        };
+      }
+      const primary = getOfflinePrimaryLang(candidate);
+      if (primary) {
+        const primaryMatches = voices.filter(
+          (v) => getOfflinePrimaryLang(v.lang) === primary,
+        );
+        if (primaryMatches.length > 0) {
+          const picked =
+            primaryMatches.find((v) => v.default) ||
+            primaryMatches.find((v) => v.localService) ||
+            primaryMatches[0];
+          return {
+            voice: picked,
+            lang: normalizeOfflineLangTag(picked.lang) || candidate,
+          };
+        }
+      }
+    }
+
+    const defaultVoice = voices.find((v) => v.default) || voices[0] || null;
+    return {
+      voice: defaultVoice,
+      lang:
+        (defaultVoice ? normalizeOfflineLangTag(defaultVoice.lang) : '') ||
+        fallbackLang,
+    };
+  }
+
+  /**
+   * @param {HTMLElement | null} element
+   * @param {HTMLElement | null} boundary
+   * @returns {string}
+   */
+  function findNearestElementLang(element, boundary) {
+    /** @type {HTMLElement | null} */
+    let current = element;
+    while (current) {
+      const lang = (current.getAttribute('lang') || '').trim();
+      if (lang) return lang;
+      if (current === boundary) break;
+      current = current.parentElement;
+    }
+    return '';
+  }
+
+  /**
+   * @param {Element} el
+   * @returns {boolean}
+   */
+  function isSkippedOfflineSpeechElement(el) {
+    const tag = el.tagName.toLowerCase();
+    if (OFFLINE_SPEECH_SKIPPED_TAGS.has(tag)) return true;
+    if (el.hasAttribute('hidden')) return true;
+    if (
+      (el.getAttribute('aria-hidden') || '').trim().toLowerCase() === 'true'
+    ) {
+      return true;
+    }
+    if (tag === 'a') {
+      const href = (el.getAttribute('href') || '').trim();
+      const text = (el.textContent || '').trim();
+      if (/^#(?:user-content-)?fnref/i.test(href)) return true;
+      if (/^(?:\u21a9[\ufe0e\ufe0f]?)+$/u.test(text)) return true;
+    }
+    return false;
+  }
+
+  /**
+   * @param {string} raw
+   * @returns {string}
+   */
+  function normalizeOfflineSpeechText(raw) {
+    return raw
+      .replace(/\u21a9[\ufe0e\ufe0f]?/gu, '')
+      .replace(/\s+/gu, ' ')
+      .trim();
+  }
+
+  /**
+   * @param {string} rawText
+   * @returns {string[]}
+   */
+  function splitOfflineSpeechChunks(rawText) {
+    const normalized = normalizeOfflineSpeechText(rawText);
+    if (!normalized) return [];
+    const hardLimit = OFFLINE_MAX_SPEECH_CHUNK_LENGTH - 1;
+    if (normalized.length <= hardLimit) return [normalized];
+
+    const sentenceMatches = normalized.match(
+      /[^.!?。！？]+(?:[.!?。！？]+['"”’)\]]*)?\s*/gu,
+    );
+    const sentences = sentenceMatches
+      ? sentenceMatches.map((part) => part.trim()).filter(Boolean)
+      : [normalized];
+    /** @type {string[]} */
+    const chunks = [];
+    let current = '';
+    for (const sentence of sentences) {
+      if (sentence.length > hardLimit) {
+        if (current) {
+          chunks.push(current);
+          current = '';
+        }
+        const words = sentence.split(/\s+/u).filter(Boolean);
+        let wordChunk = '';
+        for (const word of words) {
+          if (word.length > hardLimit) {
+            if (wordChunk) {
+              chunks.push(wordChunk);
+              wordChunk = '';
+            }
+            for (let i = 0; i < word.length; i += hardLimit) {
+              chunks.push(word.slice(i, i + hardLimit));
+            }
+            continue;
+          }
+          const nextCandidate = wordChunk ? `${wordChunk} ${word}` : word;
+          if (nextCandidate.length <= hardLimit) {
+            wordChunk = nextCandidate;
+          } else {
+            if (wordChunk) chunks.push(wordChunk);
+            wordChunk = word;
+          }
+        }
+        if (wordChunk) chunks.push(wordChunk);
+        continue;
+      }
+      const candidate = current ? `${current} ${sentence}` : sentence;
+      if (candidate.length <= hardLimit) {
+        current = candidate;
+      } else {
+        if (current) chunks.push(current);
+        current = sentence;
+      }
+    }
+    if (current) chunks.push(current);
+    return chunks;
+  }
+
+  /**
+   * @param {Node} node
+   * @returns {string}
+   */
+  function collectOfflineSpeechInlineText(node) {
+    if (node.nodeType === 3) {
+      return node.nodeValue || '';
+    }
+    if (!isElementNode(node)) return '';
+    if (isSkippedOfflineSpeechElement(node)) return '';
+    if (node.tagName.toLowerCase() === 'br') return ' ';
+    let out = '';
+    for (const child of Array.from(node.childNodes)) {
+      out += collectOfflineSpeechInlineText(child);
+    }
+    return out;
+  }
+
+  /**
+   * @param {HTMLElement} contentRoot
+   * @param {string | null | undefined} title
+   * @param {HTMLElement | null} titleElement
+   * @returns {OfflineSpeechBlock[]}
+   */
+  function extractOfflineSpeechBlocks(contentRoot, title, titleElement) {
+    /** @type {OfflineSpeechBlock[]} */
+    const blocks = [];
+    /**
+     * @param {string} rawText
+     * @param {HTMLElement | null} element
+     * @param {boolean} isTitle
+     */
+    const pushChunks = (rawText, element, isTitle) => {
+      for (const chunk of splitOfflineSpeechChunks(rawText)) {
+        blocks.push({
+          index: blocks.length,
+          text: chunk,
+          element,
+          isTitle,
+        });
+      }
+    };
+
+    if (title) {
+      const cleanTitle = normalizeOfflineSpeechText(title);
+      if (cleanTitle) {
+        pushChunks(cleanTitle, titleElement, true);
+      }
+    }
+
+    /**
+     * @param {ParentNode} parent
+     * @param {HTMLElement | null} fallbackEl
+     */
+    const walk = (parent, fallbackEl) => {
+      /** @type {ChildNode[]} */
+      let inlineRun = [];
+      const flush = () => {
+        if (inlineRun.length === 0) return;
+        const run = inlineRun;
+        inlineRun = [];
+        let raw = '';
+        for (const item of run) {
+          raw += collectOfflineSpeechInlineText(item);
+        }
+        const clean = normalizeOfflineSpeechText(raw);
+        if (!clean) return;
+        let targetEl = fallbackEl;
+        if (!targetEl || targetEl === contentRoot) {
+          const firstEl = run.find(
+            /** @param {ChildNode} n @returns {n is HTMLElement} */ (n) =>
+              n instanceof HTMLElement,
+          );
+          if (firstEl) targetEl = firstEl;
+        }
+        pushChunks(clean, targetEl, false);
+      };
+
+      for (const child of Array.from(parent.childNodes)) {
+        if (isElementNode(child)) {
+          if (isSkippedOfflineSpeechElement(child)) {
+            const skippedTag = child.tagName.toLowerCase();
+            if (
+              skippedTag === 'pre' ||
+              skippedTag === 'table' ||
+              skippedTag === 'hr' ||
+              OFFLINE_SPEECH_BLOCK_TAGS.has(skippedTag)
+            ) {
+              flush();
+            }
+            continue;
+          }
+          const tag = child.tagName.toLowerCase();
+          if (OFFLINE_SPEECH_BLOCK_TAGS.has(tag)) {
+            flush();
+            if (child instanceof HTMLElement) {
+              walk(child, child);
+            }
+            continue;
+          }
+        }
+        inlineRun.push(child);
+      }
+      flush();
+    };
+
+    walk(contentRoot, contentRoot);
+    return blocks;
+  }
+
+  /**
+   * @param {OfflineSpeechBlock[]} blocks
+   * @param {Element | null} target
+   * @param {HTMLElement} contentRoot
+   * @returns {number}
+   */
+  function findOfflineClickedSpeechBlockIndex(blocks, target, contentRoot) {
+    if (!target || blocks.length === 0) return -1;
+    try {
+      if (typeof window.getSelection === 'function') {
+        const sel = window.getSelection();
+        if (sel && !sel.isCollapsed && String(sel).trim().length > 0) {
+          return -1;
+        }
+      }
+    } catch {
+      // Ignore selection inspection errors.
+    }
+
+    if (!isNodeWithin(contentRoot, target)) return -1;
+    if (
+      target.closest(
+        'a[href], button, summary, input, select, textarea, label, audio, video, iframe, pre, table, nav, [role="button"], [role="link"], [data-offline-outline]',
+      )
+    ) {
+      return -1;
+    }
+
+    /** @type {Element | null} */
+    let current = target;
+    while (current && isNodeWithin(contentRoot, current)) {
+      const idx = blocks.findIndex(
+        (block) => !block.isTitle && block.element === current,
+      );
+      if (idx >= 0) return idx;
+      if (current === contentRoot) break;
+      current = current.parentElement;
+    }
+    return -1;
+  }
+
+  /**
+   * @param {CachedArticle} article
+   * @param {'playing' | 'paused' | 'none'} playbackState
+   * @param {{
+   *   onPlay: () => void,
+   *   onPause: () => void,
+   *   onStop: () => void,
+   *   onSeekBackward: () => void,
+   *   onSeekForward: () => void,
+   *   onPreviousTrack: (() => void) | null,
+   *   onNextTrack: (() => void) | null
+   * }} handlers
+   */
+  function syncOfflineMediaSession(article, playbackState, handlers) {
+    if (
+      typeof navigator === 'undefined' ||
+      !('mediaSession' in navigator) ||
+      !navigator.mediaSession
+    ) {
+      return;
+    }
+    const session = navigator.mediaSession;
+    try {
+      const MetadataCtor =
+        typeof window !== 'undefined' &&
+        'MediaMetadata' in window &&
+        typeof window.MediaMetadata === 'function'
+          ? window.MediaMetadata
+          : 'MediaMetadata' in globalThis && typeof MediaMetadata === 'function'
+            ? MediaMetadata
+            : null;
+      if (MetadataCtor) {
+        /** @type {MediaImage[]} */
+        const artwork = [];
+        const safeImage = resolveSafeHttpHref(article.image_url);
+        if (safeImage) {
+          artwork.push({ src: safeImage });
+        }
+        const origin =
+          typeof window !== 'undefined' && window.location?.origin
+            ? window.location.origin
+            : '';
+        if (origin) {
+          artwork.push(
+            {
+              src: `${origin}/android-chrome-192x192.png`,
+              sizes: '192x192',
+              type: 'image/png',
+            },
+            {
+              src: `${origin}/android-chrome-512x512.png`,
+              sizes: '512x512',
+              type: 'image/png',
+            },
+          );
+        }
+        session.metadata = new MetadataCtor({
+          title: article.title || 'Untitled story',
+          artist:
+            (article.author && article.author.trim()) ||
+            (article.feed_title && article.feed_title.trim()) ||
+            'Feed Me Maybe',
+          album:
+            (article.feed_title && article.feed_title.trim()) ||
+            'Feed Me Maybe',
+          artwork,
+        });
+      }
+    } catch {
+      // Ignore MediaMetadata constructor failures on partial implementations.
+    }
+    try {
+      session.playbackState = playbackState;
+    } catch {
+      // Ignore read-only playbackState errors.
+    }
+    /** @type {[MediaSessionAction, MediaSessionActionHandler | null][]} */
+    const bindings = [
+      ['play', handlers.onPlay],
+      ['pause', handlers.onPause],
+      ['stop', handlers.onStop],
+      ['seekbackward', handlers.onSeekBackward],
+      ['seekforward', handlers.onSeekForward],
+      ['previoustrack', handlers.onPreviousTrack],
+      ['nexttrack', handlers.onNextTrack],
+    ];
+    for (const [action, handler] of bindings) {
+      try {
+        session.setActionHandler(action, handler);
+      } catch {
+        // Ignore unsupported MediaSession actions.
+      }
+    }
+  }
+
+  function clearOfflineMediaSession() {
+    if (
+      typeof navigator === 'undefined' ||
+      !('mediaSession' in navigator) ||
+      !navigator.mediaSession
+    ) {
+      return;
+    }
+    const session = navigator.mediaSession;
+    try {
+      session.playbackState = 'none';
+    } catch {
+      // Ignore playbackState errors.
+    }
+    try {
+      session.metadata = null;
+    } catch {
+      // Ignore metadata reset errors.
+    }
+    /** @type {MediaSessionAction[]} */
+    const actions = [
+      'play',
+      'pause',
+      'stop',
+      'seekbackward',
+      'seekforward',
+      'previoustrack',
+      'nexttrack',
+    ];
+    for (const action of actions) {
+      try {
+        session.setActionHandler(action, null);
+      } catch {
+        // Ignore unsupported MediaSession actions.
+      }
+    }
+  }
+
+  /**
+   * @param {HTMLElement} container
+   * @param {string | null | undefined} articleTitle
+   * @returns {OfflineOutlineHeading[]}
+   */
+  function extractOfflineOutlineHeadings(container, articleTitle) {
+    const normalizedTitle = String(articleTitle || '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toLowerCase();
+    /** @type {OfflineOutlineHeading[]} */
+    const headings = [];
+    let seenLeadingHeading = false;
+
+    for (const el of Array.from(
+      container.querySelectorAll('h1[id], h2[id], h3[id], h4[id]'),
+    )) {
+      if (!(el instanceof HTMLElement)) continue;
+      let insideBlockquote = false;
+      /** @type {HTMLElement | null} */
+      let parent = el.parentElement;
+      while (parent && parent !== container) {
+        if (parent.tagName.toUpperCase() === 'BLOCKQUOTE') {
+          insideBlockquote = true;
+          break;
+        }
+        parent = parent.parentElement;
+      }
+      if (insideBlockquote) continue;
+
+      const id = (el.getAttribute('id') || '').trim();
+      const text = (el.textContent || '').replace(/\s+/g, ' ').trim();
+      if (!id || !text) continue;
+      const level = Number(el.tagName.slice(1)) || 2;
+
+      if (!seenLeadingHeading) {
+        if (
+          level === 1 &&
+          normalizedTitle.length > 0 &&
+          text.toLowerCase() === normalizedTitle
+        ) {
+          continue;
+        }
+        seenLeadingHeading = true;
+      }
+      headings.push({ id, level, text });
+    }
+    return headings;
+  }
+
+  /**
+   * @param {OfflineOutlineHeading[]} headings
+   * @param {HTMLElement} body
+   * @param {string | null | undefined} readerBaseUrl
+   * @returns {{ nav: HTMLElement, toggle: () => void } | null}
+   */
+  function createOfflineOutlineNav(headings, body, readerBaseUrl) {
+    if (headings.length < 2) return null;
+    const minLevel = headings.reduce(
+      (min, item) => Math.min(min, item.level),
+      6,
+    );
+    const nav = document.createElement('nav');
+    nav.className = 'offline-outline';
+    nav.setAttribute('aria-label', 'Table of contents');
+    nav.setAttribute('data-offline-outline', 'true');
+
+    const toggleBtn = document.createElement('button');
+    toggleBtn.type = 'button';
+    toggleBtn.className = 'offline-outline-toggle';
+    toggleBtn.setAttribute('aria-expanded', 'false');
+    toggleBtn.setAttribute('aria-controls', 'offline-reader-outline-list');
+    toggleBtn.setAttribute('data-offline-outline-toggle', 'true');
+    toggleBtn.textContent = `Table of contents (${headings.length})`;
+
+    const list = document.createElement('ol');
+    list.id = 'offline-reader-outline-list';
+    list.className = 'offline-outline-list';
+    list.hidden = true;
+
+    for (const item of headings) {
+      const li = document.createElement('li');
+      const indentRem = Math.max(0, item.level - minLevel) * 0.75;
+      if (indentRem > 0) {
+        li.style.paddingLeft = `${indentRem}rem`;
+      }
+      const link = document.createElement('a');
+      link.href = `#${item.id}`;
+      link.textContent = item.text;
+      link.addEventListener('click', (event) => {
+        event.preventDefault();
+        scrollOfflineAnchor(body, `#${item.id}`, readerBaseUrl, true);
+      });
+      li.append(link);
+      list.append(li);
+    }
+
+    const toggleOutline = () => {
+      const nextExpanded = list.hidden;
+      list.hidden = !nextExpanded;
+      toggleBtn.setAttribute('aria-expanded', nextExpanded ? 'true' : 'false');
+    };
+    toggleBtn.addEventListener('click', toggleOutline);
+
+    nav.append(toggleBtn, list);
+    return { nav, toggle: toggleOutline };
+  }
+
+  /**
+   * @param {CachedArticle[]} articles
+   * @param {CachedArticle} currentArticle
+   * @returns {{ prev: CachedArticle | null, next: CachedArticle | null }}
+   */
+  function resolveOfflineNeighborArticles(articles, currentArticle) {
+    /** @type {Map<string, CachedArticle>} */
+    const byId = new Map();
+    for (const item of articles) {
+      byId.set(item.id, item);
+    }
+    const queueIds = readOfflineQueueIds();
+    if (queueIds.length > 1) {
+      const queuePool = queueIds
+        .map((id) => byId.get(id))
+        .filter(
+          /** @param {CachedArticle | undefined} item @returns {item is CachedArticle} */ (
+            item,
+          ) => Boolean(item),
+        );
+      const qIdx = queuePool.findIndex((item) => item.id === currentArticle.id);
+      if (qIdx >= 0) {
+        return {
+          prev: qIdx > 0 ? queuePool[qIdx - 1] : null,
+          next: qIdx + 1 < queuePool.length ? queuePool[qIdx + 1] : null,
+        };
+      }
+    }
+    const visiblePool = articles.filter(
+      (item) => item.id === currentArticle.id || isVisibleInFeed(item),
+    );
+    const idx = visiblePool.findIndex((item) => item.id === currentArticle.id);
+    if (idx < 0) return { prev: null, next: null };
+    return {
+      prev: idx > 0 ? visiblePool[idx - 1] : null,
+      next: idx + 1 < visiblePool.length ? visiblePool[idx + 1] : null,
+    };
+  }
+
   /**
    * @param {CachedArticle[]} articles
    * @param {IDBDatabase} database
    * @param {string | null} scope
    * @param {boolean} [autoRead]
+   * @param {{ autoStartSpeech?: boolean }} [readerOptions]
    */
-  function renderReader(articles, database, scope, autoRead = true) {
+  function renderReader(
+    articles,
+    database,
+    scope,
+    autoRead = true,
+    readerOptions = {},
+  ) {
+    cleanupOfflineReaderController();
     if (!results) return;
     const guard = createFocusGuard(results);
     const active = guard.hadFocus ? document.activeElement : null;
@@ -3221,6 +4513,573 @@
     const body = document.createElement('div');
     body.className = 'article-body';
     renderRichBody(body, article.content || article.summary, readerBaseUrl);
+
+    const outlineHeadings = extractOfflineOutlineHeadings(body, article.title);
+    const outlineControl = createOfflineOutlineNav(
+      outlineHeadings,
+      body,
+      readerBaseUrl,
+    );
+
+    const neighbors = resolveOfflineNeighborArticles(articles, article);
+    /**
+     * @param {CachedArticle} targetArticle
+     * @param {boolean} autoStart
+     */
+    const navigateToOfflineNeighbor = (targetArticle, autoStart) => {
+      path = '/articles/' + encodeURIComponent(targetArticle.id);
+      if (window.location) {
+        try {
+          window.location.pathname = path;
+        } catch {
+          // Ignore read-only location.pathname in real browsers.
+        }
+      }
+      try {
+        const hist =
+          typeof window !== 'undefined' && 'history' in window && window.history
+            ? window.history
+            : 'history' in globalThis && globalThis.history
+              ? globalThis.history
+              : null;
+        if (hist && typeof hist.replaceState === 'function') {
+          hist.replaceState(null, '', path);
+        }
+      } catch {
+        // Ignore history update errors in sandboxed/test contexts.
+      }
+      renderReader(articles, database, scope, true, {
+        autoStartSpeech: autoStart,
+      });
+    };
+
+    const synth = getOfflineSpeechSynthesis();
+    const speechBlocks = synth
+      ? extractOfflineSpeechBlocks(body, article.title, heading)
+      : [];
+    /** @type {'idle' | 'speaking' | 'paused'} */
+    let speechState = 'idle';
+    let speechBlockIndex = -1;
+    let speechRate = readOfflineSpeechRate();
+    let preferredVoiceURI = readOfflineSpeechVoice();
+    let speechAutoAdvance = readOfflineSpeechAutoAdvance();
+    let utteranceSession = 0;
+    /** @type {HTMLElement | null} */
+    let highlightedEl = null;
+    /** @type {SpeechSynthesisVoice[]} */
+    let availableVoices = synth ? getOfflineSpeechVoices(synth) : [];
+
+    const clearHighlight = () => {
+      if (!highlightedEl) return;
+      highlightedEl.removeAttribute('data-tts-active');
+      if (highlightedEl.getAttribute('aria-current') === 'step') {
+        highlightedEl.removeAttribute('aria-current');
+      }
+      highlightedEl = null;
+    };
+
+    /**
+     * @param {HTMLElement | null} targetEl
+     */
+    const applyHighlight = (targetEl) => {
+      if (highlightedEl === targetEl) return;
+      clearHighlight();
+      if (!targetEl) return;
+      targetEl.setAttribute('data-tts-active', 'true');
+      if (!targetEl.hasAttribute('aria-current')) {
+        targetEl.setAttribute('aria-current', 'step');
+      }
+      highlightedEl = targetEl;
+      if (typeof targetEl.scrollIntoView === 'function') {
+        const prefersReduced = Boolean(
+          typeof window.matchMedia === 'function' &&
+          window.matchMedia('(prefers-reduced-motion: reduce)').matches,
+        );
+        targetEl.scrollIntoView({
+          behavior: prefersReduced ? 'auto' : 'smooth',
+          block: 'nearest',
+        });
+      }
+    };
+
+    /** @type {HTMLDivElement | null} */
+    let ttsBar = null;
+    /** @type {HTMLButtonElement | null} */
+    let toggleSpeechBtn = null;
+    /** @type {HTMLButtonElement | null} */
+    let stopSpeechBtn = null;
+    /** @type {HTMLButtonElement | null} */
+    let prevBlockBtn = null;
+    /** @type {HTMLButtonElement | null} */
+    let nextBlockBtn = null;
+    /** @type {HTMLButtonElement | null} */
+    let slowerBtn = null;
+    /** @type {HTMLSpanElement | null} */
+    let rateBadge = null;
+    /** @type {HTMLButtonElement | null} */
+    let fasterBtn = null;
+    /** @type {HTMLSelectElement | null} */
+    let voiceSelect = null;
+    /** @type {HTMLButtonElement | null} */
+    let autoAdvanceBtn = null;
+
+    const populateVoiceOptions = () => {
+      if (!voiceSelect || !synth) return;
+      availableVoices = getOfflineSpeechVoices(synth);
+      const hasSavedVoice =
+        preferredVoiceURI.length > 0 &&
+        availableVoices.some((v) => v.voiceURI === preferredVoiceURI);
+      const selectedValue = hasSavedVoice ? preferredVoiceURI : '';
+
+      voiceSelect.replaceChildren();
+      const autoOption = document.createElement('option');
+      autoOption.value = '';
+      autoOption.textContent = 'Automatic (match article language)';
+      autoOption.selected = selectedValue === '';
+      voiceSelect.append(autoOption);
+
+      const groups = groupOfflineVoicesByLanguage(availableVoices);
+      for (const group of groups) {
+        const optgroup = document.createElement('optgroup');
+        optgroup.label = group.label;
+        for (const voice of group.voices) {
+          const option = document.createElement('option');
+          option.value = voice.voiceURI;
+          option.textContent = voice.name;
+          option.selected = voice.voiceURI === selectedValue;
+          optgroup.append(option);
+        }
+        voiceSelect.append(optgroup);
+      }
+      if (voiceSelect.value !== selectedValue) {
+        try {
+          voiceSelect.value = selectedValue;
+        } catch {
+          // LinkeDOM HTMLSelectElement.value is getter-only; option.selected updates it.
+        }
+      }
+    };
+
+    const updateTtsControlsUi = () => {
+      const isActive = speechState === 'speaking' || speechState === 'paused';
+      if (toggleSpeechBtn) {
+        if (speechState === 'speaking') {
+          toggleSpeechBtn.textContent = 'Pause';
+          toggleSpeechBtn.setAttribute('aria-pressed', 'true');
+        } else if (speechState === 'paused') {
+          toggleSpeechBtn.textContent = 'Resume';
+          toggleSpeechBtn.setAttribute('aria-pressed', 'false');
+        } else {
+          toggleSpeechBtn.textContent = 'Listen';
+          toggleSpeechBtn.removeAttribute('aria-pressed');
+        }
+      }
+      if (stopSpeechBtn) {
+        stopSpeechBtn.hidden = !isActive;
+      }
+      if (prevBlockBtn) {
+        prevBlockBtn.hidden = !isActive;
+        prevBlockBtn.disabled = !isActive || speechBlockIndex <= 0;
+      }
+      if (nextBlockBtn) {
+        nextBlockBtn.hidden = !isActive;
+        nextBlockBtn.disabled =
+          !isActive || speechBlockIndex >= speechBlocks.length - 1;
+      }
+      if (slowerBtn) {
+        slowerBtn.disabled = speechRate <= OFFLINE_MIN_SPEECH_RATE;
+      }
+      if (fasterBtn) {
+        fasterBtn.disabled = speechRate >= OFFLINE_MAX_SPEECH_RATE;
+      }
+      if (rateBadge) {
+        rateBadge.textContent = formatOfflineSpeechRate(speechRate);
+      }
+      if (autoAdvanceBtn) {
+        autoAdvanceBtn.setAttribute(
+          'aria-pressed',
+          speechAutoAdvance ? 'true' : 'false',
+        );
+      }
+    };
+
+    const refreshOfflineMediaSession = () => {
+      if (speechState === 'idle') {
+        clearOfflineMediaSession();
+        return;
+      }
+      syncOfflineMediaSession(
+        article,
+        speechState === 'speaking' ? 'playing' : 'paused',
+        {
+          onPlay: () => {
+            if (speechState === 'paused') {
+              resumeOfflineSpeech();
+            } else if (speechState === 'idle') {
+              speakOfflineBlockAt(0);
+            }
+          },
+          onPause: () => {
+            if (speechState === 'speaking') {
+              pauseOfflineSpeech();
+            }
+          },
+          onStop: () => {
+            stopOfflineSpeech();
+          },
+          onSeekBackward: () => {
+            if (speechBlockIndex > 0) {
+              speakOfflineBlockAt(speechBlockIndex - 1);
+            }
+          },
+          onSeekForward: () => {
+            if (speechBlockIndex + 1 < speechBlocks.length) {
+              speakOfflineBlockAt(speechBlockIndex + 1);
+            }
+          },
+          onPreviousTrack: neighbors.prev
+            ? () => {
+                const prevTarget = neighbors.prev;
+                if (!prevTarget) return;
+                const shouldSpeak = speechState !== 'idle';
+                stopOfflineSpeech();
+                navigateToOfflineNeighbor(prevTarget, shouldSpeak);
+              }
+            : null,
+          onNextTrack: neighbors.next
+            ? () => {
+                const nextTarget = neighbors.next;
+                if (!nextTarget) return;
+                const shouldSpeak = speechState !== 'idle';
+                stopOfflineSpeech();
+                navigateToOfflineNeighbor(nextTarget, shouldSpeak);
+              }
+            : null,
+        },
+      );
+    };
+
+    const stopOfflineSpeech = () => {
+      utteranceSession += 1;
+      if (synth) {
+        try {
+          synth.cancel();
+        } catch {
+          // Ignore SpeechSynthesis cancel errors.
+        }
+      }
+      speechState = 'idle';
+      speechBlockIndex = -1;
+      clearHighlight();
+      clearOfflineMediaSession();
+      updateTtsControlsUi();
+    };
+
+    const pauseOfflineSpeech = () => {
+      if (!synth || speechState !== 'speaking') return;
+      try {
+        synth.pause();
+      } catch {
+        // Fall through to state update when pause is unsupported.
+      }
+      speechState = 'paused';
+      updateTtsControlsUi();
+      refreshOfflineMediaSession();
+    };
+
+    const resumeOfflineSpeech = () => {
+      if (!synth || speechState !== 'paused') return;
+      if (synth.paused) {
+        try {
+          synth.resume();
+          speechState = 'speaking';
+          updateTtsControlsUi();
+          refreshOfflineMediaSession();
+          return;
+        } catch {
+          // Re-speak current block if native resume fails.
+        }
+      }
+      speakOfflineBlockAt(speechBlockIndex >= 0 ? speechBlockIndex : 0);
+    };
+
+    /**
+     * @param {number} index
+     */
+    const speakOfflineBlockAt = (index) => {
+      if (!synth || index < 0 || index >= speechBlocks.length) {
+        stopOfflineSpeech();
+        return;
+      }
+      const block = speechBlocks[index];
+      const session = ++utteranceSession;
+      try {
+        synth.cancel();
+      } catch {
+        // Ignore cancel errors.
+      }
+
+      speechBlockIndex = index;
+      speechState = 'speaking';
+      applyHighlight(block.element);
+      updateTtsControlsUi();
+      refreshOfflineMediaSession();
+
+      const UtteranceCtor = getOfflineUtteranceConstructor();
+      if (!UtteranceCtor) {
+        stopOfflineSpeech();
+        return;
+      }
+      const utterance = new UtteranceCtor(block.text);
+      utterance.rate = clampOfflineSpeechRate(speechRate);
+      availableVoices = getOfflineSpeechVoices(synth);
+      const blockLang = findNearestElementLang(block.element, body);
+      const articleLang = findNearestElementLang(body, body);
+      const resolved = resolveOfflineSpeechVoice(
+        availableVoices,
+        preferredVoiceURI,
+        blockLang,
+        articleLang,
+      );
+      if (resolved.voice) {
+        utterance.voice = resolved.voice;
+      }
+      if (resolved.lang) {
+        utterance.lang = resolved.lang;
+      }
+
+      utterance.onend = () => {
+        if (session !== utteranceSession) return;
+        const nextIdx = index + 1;
+        if (nextIdx < speechBlocks.length) {
+          speakOfflineBlockAt(nextIdx);
+          return;
+        }
+        if (speechAutoAdvance && neighbors.next) {
+          const nextArticle = neighbors.next;
+          stopOfflineSpeech();
+          navigateToOfflineNeighbor(nextArticle, true);
+          return;
+        }
+        stopOfflineSpeech();
+      };
+
+      utterance.onerror = () => {
+        if (session !== utteranceSession) return;
+        stopOfflineSpeech();
+      };
+
+      try {
+        synth.speak(utterance);
+      } catch {
+        stopOfflineSpeech();
+      }
+    };
+
+    const toggleOfflineSpeech = () => {
+      if (speechState === 'speaking') {
+        pauseOfflineSpeech();
+      } else if (speechState === 'paused') {
+        resumeOfflineSpeech();
+      } else {
+        speakOfflineBlockAt(0);
+      }
+    };
+
+    /**
+     * @param {number} delta
+     */
+    const adjustOfflineSpeechRate = (delta) => {
+      const nextRate = clampOfflineSpeechRate(speechRate + delta);
+      if (nextRate === speechRate) return;
+      speechRate = nextRate;
+      writeOfflineSpeechRate(nextRate);
+      updateTtsControlsUi();
+      if (speechState === 'speaking' && speechBlockIndex >= 0) {
+        speakOfflineBlockAt(speechBlockIndex);
+      }
+    };
+
+    if (synth && speechBlocks.length > 0) {
+      ttsBar = document.createElement('div');
+      ttsBar.className = 'offline-tts-controls';
+      ttsBar.setAttribute('role', 'group');
+      ttsBar.setAttribute('aria-label', 'Read aloud controls');
+      ttsBar.setAttribute('data-offline-tts-controls', 'true');
+
+      toggleSpeechBtn = document.createElement('button');
+      toggleSpeechBtn.type = 'button';
+      toggleSpeechBtn.setAttribute('data-offline-speech-toggle', 'true');
+      toggleSpeechBtn.textContent = 'Listen';
+      toggleSpeechBtn.addEventListener('click', toggleOfflineSpeech);
+
+      stopSpeechBtn = document.createElement('button');
+      stopSpeechBtn.type = 'button';
+      stopSpeechBtn.setAttribute('data-offline-speech-stop', 'true');
+      stopSpeechBtn.textContent = 'Stop';
+      stopSpeechBtn.hidden = true;
+      stopSpeechBtn.addEventListener('click', stopOfflineSpeech);
+
+      prevBlockBtn = document.createElement('button');
+      prevBlockBtn.type = 'button';
+      prevBlockBtn.setAttribute('data-offline-speech-prev', 'true');
+      prevBlockBtn.textContent = 'Previous';
+      prevBlockBtn.hidden = true;
+      prevBlockBtn.addEventListener('click', () => {
+        if (speechBlockIndex > 0) {
+          speakOfflineBlockAt(speechBlockIndex - 1);
+        }
+      });
+
+      nextBlockBtn = document.createElement('button');
+      nextBlockBtn.type = 'button';
+      nextBlockBtn.setAttribute('data-offline-speech-next', 'true');
+      nextBlockBtn.textContent = 'Next';
+      nextBlockBtn.hidden = true;
+      nextBlockBtn.addEventListener('click', () => {
+        if (speechBlockIndex + 1 < speechBlocks.length) {
+          speakOfflineBlockAt(speechBlockIndex + 1);
+        }
+      });
+
+      slowerBtn = document.createElement('button');
+      slowerBtn.type = 'button';
+      slowerBtn.setAttribute('data-offline-speech-slower', 'true');
+      slowerBtn.textContent = 'Slower';
+      slowerBtn.addEventListener('click', () => {
+        adjustOfflineSpeechRate(-OFFLINE_SPEECH_RATE_STEP);
+      });
+
+      rateBadge = document.createElement('span');
+      rateBadge.className = 'offline-tts-rate';
+      rateBadge.setAttribute('role', 'status');
+      rateBadge.setAttribute('aria-live', 'polite');
+      rateBadge.setAttribute('data-offline-speech-rate', 'true');
+
+      fasterBtn = document.createElement('button');
+      fasterBtn.type = 'button';
+      fasterBtn.setAttribute('data-offline-speech-faster', 'true');
+      fasterBtn.textContent = 'Faster';
+      fasterBtn.addEventListener('click', () => {
+        adjustOfflineSpeechRate(OFFLINE_SPEECH_RATE_STEP);
+      });
+
+      const voiceLabel = document.createElement('label');
+      voiceLabel.className = 'offline-tts-voice-label';
+      voiceLabel.textContent = 'Voice ';
+      voiceSelect = document.createElement('select');
+      voiceSelect.setAttribute('data-offline-speech-voice', 'true');
+      populateVoiceOptions();
+      voiceSelect.addEventListener('change', () => {
+        if (!voiceSelect) return;
+        preferredVoiceURI = voiceSelect.value;
+        writeOfflineSpeechVoice(preferredVoiceURI);
+        if (
+          (speechState === 'speaking' || speechState === 'paused') &&
+          speechBlockIndex >= 0
+        ) {
+          speakOfflineBlockAt(speechBlockIndex);
+        }
+      });
+      voiceLabel.append(voiceSelect);
+
+      autoAdvanceBtn = document.createElement('button');
+      autoAdvanceBtn.type = 'button';
+      autoAdvanceBtn.setAttribute('data-offline-speech-auto-advance', 'true');
+      autoAdvanceBtn.textContent = 'Auto-advance';
+      autoAdvanceBtn.addEventListener('click', () => {
+        speechAutoAdvance = !speechAutoAdvance;
+        writeOfflineSpeechAutoAdvance(speechAutoAdvance);
+        updateTtsControlsUi();
+      });
+
+      ttsBar.append(
+        toggleSpeechBtn,
+        stopSpeechBtn,
+        prevBlockBtn,
+        nextBlockBtn,
+        slowerBtn,
+        rateBadge,
+        fasterBtn,
+        voiceLabel,
+        autoAdvanceBtn,
+      );
+      updateTtsControlsUi();
+    }
+
+    const onVoicesChanged = () => {
+      populateVoiceOptions();
+    };
+    if (synth && typeof synth.addEventListener === 'function') {
+      synth.addEventListener('voiceschanged', onVoicesChanged);
+    }
+
+    /**
+     * @param {KeyboardEvent} event
+     */
+    const onReaderKeydown = (event) => {
+      if (
+        event.defaultPrevented ||
+        event.ctrlKey ||
+        event.metaKey ||
+        event.altKey
+      ) {
+        return;
+      }
+      const activeEl = document.activeElement;
+      if (
+        activeEl &&
+        (activeEl.tagName === 'INPUT' ||
+          activeEl.tagName === 'SELECT' ||
+          activeEl.tagName === 'TEXTAREA' ||
+          (activeEl instanceof HTMLElement && activeEl.isContentEditable))
+      ) {
+        return;
+      }
+      if (event.key === '[' && !event.shiftKey && outlineControl) {
+        event.preventDefault();
+        outlineControl.toggle();
+        return;
+      }
+      if (!synth || speechBlocks.length === 0) return;
+      if (event.key === 'p' && !event.shiftKey) {
+        event.preventDefault();
+        toggleOfflineSpeech();
+      } else if (
+        event.key === 'P' &&
+        event.shiftKey &&
+        speechState !== 'idle'
+      ) {
+        event.preventDefault();
+        stopOfflineSpeech();
+      } else if (event.key === ',' && !event.shiftKey) {
+        event.preventDefault();
+        adjustOfflineSpeechRate(-OFFLINE_SPEECH_RATE_STEP);
+      } else if (event.key === '.' && !event.shiftKey) {
+        event.preventDefault();
+        adjustOfflineSpeechRate(OFFLINE_SPEECH_RATE_STEP);
+      } else if (event.key === 'ArrowLeft' && speechState !== 'idle') {
+        if (speechBlockIndex > 0) {
+          event.preventDefault();
+          speakOfflineBlockAt(speechBlockIndex - 1);
+        }
+      } else if (event.key === 'ArrowRight' && speechState !== 'idle') {
+        if (speechBlockIndex + 1 < speechBlocks.length) {
+          event.preventDefault();
+          speakOfflineBlockAt(speechBlockIndex + 1);
+        }
+      }
+    };
+    document.addEventListener('keydown', onReaderKeydown);
+
+    activeOfflineReaderCleanup = () => {
+      stopOfflineSpeech();
+      if (synth && typeof synth.removeEventListener === 'function') {
+        synth.removeEventListener('voiceschanged', onVoicesChanged);
+      }
+      document.removeEventListener('keydown', onReaderKeydown);
+    };
+
     body.addEventListener('click', (event) => {
       if (
         event.defaultPrevented ||
@@ -3240,15 +5099,33 @@
           ? event.target
           : null;
       const anchor = target ? target.closest('a[href]') : null;
-      if (!anchor) return;
-      const href = anchor.getAttribute('href') || '';
-      if (extractSameDocumentFragment(href, readerBaseUrl) !== null) {
-        event.preventDefault();
-        scrollOfflineAnchor(body, href, readerBaseUrl, true);
+      if (anchor) {
+        const href = anchor.getAttribute('href') || '';
+        if (extractSameDocumentFragment(href, readerBaseUrl) !== null) {
+          event.preventDefault();
+          scrollOfflineAnchor(body, href, readerBaseUrl, true);
+        }
+        return;
+      }
+      if (speechState !== 'idle' && target) {
+        const clickedIndex = findOfflineClickedSpeechBlockIndex(
+          speechBlocks,
+          target,
+          body,
+        );
+        if (clickedIndex >= 0) {
+          speakOfflineBlockAt(clickedIndex);
+        }
       }
     });
     const rerenderReader = () => renderReader(articles, database, scope, false);
     const actionBar = createActionBar(database, scope, article, rerenderReader);
+    if (ttsBar) {
+      results.append(ttsBar);
+    }
+    if (outlineControl) {
+      results.append(outlineControl.nav);
+    }
     results.append(body, actionBar);
     const matchingButton = findByAttribute(
       actionBar,
@@ -3259,6 +5136,9 @@
     guard.restore([matchingButton, heading]);
     if (autoRead && window.location.hash) {
       scrollOfflineAnchor(body, window.location.hash, readerBaseUrl, false);
+    }
+    if (readerOptions.autoStartSpeech && synth && speechBlocks.length > 0) {
+      speakOfflineBlockAt(0);
     }
   }
 
@@ -5973,461 +7853,578 @@
     }
   }
 
+  /**
+   * @param {CachedArticle} article
+   * @param {OfflineMutation[]} mutations
+   * @param {boolean} defaultHideOnOpen
+   */
+  function applyOutboxMutationsToRecord(article, mutations, defaultHideOnOpen) {
+    for (const mutation of mutations) {
+      if (mutation.type === 'open') {
+        const shouldHide =
+          typeof mutation.hideOnOpen === 'boolean'
+            ? mutation.hideOnOpen
+            : defaultHideOnOpen;
+        applyActionToRecord(article, 'open');
+        if (
+          shouldHide &&
+          article.cleared_at == null &&
+          !article.thumbs_down &&
+          !article.rejected &&
+          article.hide_reason !== 'manual_hide' &&
+          article.hide_reason !== 'preference_model'
+        ) {
+          article.hidden = true;
+          article.hide_on_open = true;
+          article.hide_reason = 'hide_on_open';
+        }
+      } else {
+        applyActionToRecord(article, mutation.type);
+      }
+    }
+  }
+
   openDatabase()
     .then(readLibrary)
-    .then(({ database, scope, articles, digests, feeds }) => {
-      activeDatabase = database;
-      activeScope = scope;
-      /**
-       * @template {{ scope: string, cacheVersion: string }} T
-       * @param {T} item
-       * @returns {boolean}
-       */
-      const isOwned = (item) =>
-        Boolean(scope) &&
-        item.scope === scope &&
-        item.cacheVersion === cacheVersion;
+    .then(
+      ({
+        database,
+        scope,
+        hideOnOpen,
+        articles,
+        digests,
+        outbox,
+        feeds,
+        defaultSort,
+        defaultFeedFilter,
+      }) => {
+        activeDatabase = database;
+        activeScope = scope;
+        /**
+         * @template {{ scope: string, cacheVersion: string }} T
+         * @param {T} item
+         * @returns {boolean}
+         */
+        const isOwned = (item) =>
+          Boolean(scope) &&
+          item.scope === scope &&
+          item.cacheVersion === cacheVersion;
 
-      /**
-       * @param {CachedArticle[]} items
-       * @param {string | null} sortMode
-       * @returns {CachedArticle[]}
-       */
-      const sortStreamArticles = (items, sortMode) =>
-        [...items].sort((left, right) => {
-          if (sortMode === 'newest' || sortMode === 'recent') {
-            return (
-              (right.published_at || right.fetched_at || right.updatedAt || 0) -
-                (left.published_at || left.fetched_at || left.updatedAt || 0) ||
-              right.id.localeCompare(left.id)
-            );
-          }
-          if (sortMode === 'oldest') {
-            return (
-              (left.published_at || left.fetched_at || left.updatedAt || 0) -
+        /**
+         * @param {CachedArticle[]} items
+         * @param {string | null} sortMode
+         * @returns {CachedArticle[]}
+         */
+        const sortStreamArticles = (items, sortMode) =>
+          [...items].sort((left, right) => {
+            if (sortMode === 'newest' || sortMode === 'recent') {
+              return (
                 (right.published_at ||
                   right.fetched_at ||
                   right.updatedAt ||
-                  0) || left.id.localeCompare(right.id)
-            );
-          }
-          return (
-            (right.offline_rank_score ?? -Infinity) -
-              (left.offline_rank_score ?? -Infinity) ||
-            (right.published_at || right.fetched_at || 0) -
-              (left.published_at || left.fetched_at || 0)
-          );
-        });
-
-      const initialSearchParams = new URLSearchParams(location.search);
-      const ownArticles = sortStreamArticles(
-        articles.filter(isOwned),
-        initialSearchParams.get('sort'),
-      );
-
-      if (status) {
-        status.textContent =
-          'Showing cached content. Reconnect to refresh your feeds.';
-      }
-
-      const initialRecoveryFilters =
-        parseRecoveryUrlFiltersWithKind(initialSearchParams);
-      /** @type {RecoveryReasonFilter} */
-      let recoveryReason = initialRecoveryFilters.reason;
-      /** @type {'hidden' | null} */
-      let recoveryKind = initialRecoveryFilters.kind;
-      let recoveryFeedId = initialRecoveryFilters.feedId;
-      let recoveryAppliedQuery = initialRecoveryFilters.appliedQuery;
-      /** @type {RecoveryFeedOption[]} */
-      let previousRecoveryFeeds = [];
-
-      const syncRecoveryLocation = () => {
-        const nextSearch = buildRecoveryUrlSearch({
-          reason: recoveryReason,
-          kind: recoveryKind,
-          feedId: recoveryFeedId,
-          appliedQuery: recoveryAppliedQuery,
-        });
-        replaceOfflineUrl(`/recovery${nextSearch}`);
-      };
-
-      const renderRecoveryView = () => {
-        if (recoveryControls) {
-          recoveryControls.hidden = false;
-        }
-        const projected = projectOfflineRecoveryArticles(
-          ownArticles,
-          {
-            reason: recoveryKind === 'hidden' ? 'all' : recoveryReason,
-            feedId: recoveryFeedId,
-            appliedQuery: recoveryAppliedQuery,
-          },
-          previousRecoveryFeeds,
-          feeds,
-        );
-        previousRecoveryFeeds = projected.feeds;
-        const recoveryItems =
-          recoveryKind === 'hidden'
-            ? projected.articles.filter((item) => item.hidden)
-            : projected.articles;
-
-        if (recoveryFeed) {
-          recoveryFeed.replaceChildren();
-          const allOpt = document.createElement('option');
-          allOpt.value = '';
-          allOpt.textContent = 'All feeds';
-          recoveryFeed.append(allOpt);
-          for (const feedOpt of projected.feeds) {
-            const option = document.createElement('option');
-            option.value = feedOpt.id;
-            option.textContent = `${feedOpt.title}${feedOpt.enabled ? '' : ' (Paused)'} (${feedOpt.count})`;
-            recoveryFeed.append(option);
-          }
-          recoveryFeed.value = recoveryFeedId;
-        }
-
-        if (recoveryReasons) {
-          if (
-            recoveryReasons.children.length !== RECOVERY_REASON_OPTIONS.length
-          ) {
-            recoveryReasons.replaceChildren();
-            for (const option of RECOVERY_REASON_OPTIONS) {
-              const btn = document.createElement('button');
-              btn.type = 'button';
-              btn.setAttribute('data-reason', option.value);
-              btn.addEventListener('click', () => {
-                recoveryKind = null;
-                recoveryReason = option.value;
-                syncRecoveryLocation();
-                renderCurrentRoute();
-              });
-              recoveryReasons.append(btn);
+                  0) -
+                  (left.published_at ||
+                    left.fetched_at ||
+                    left.updatedAt ||
+                    0) || right.id.localeCompare(left.id)
+              );
             }
-          }
-          for (const option of RECOVERY_REASON_OPTIONS) {
-            const btn = findByAttribute(
-              recoveryReasons,
-              'button',
-              'data-reason',
-              option.value,
+            if (sortMode === 'oldest') {
+              return (
+                (left.published_at || left.fetched_at || left.updatedAt || 0) -
+                  (right.published_at ||
+                    right.fetched_at ||
+                    right.updatedAt ||
+                    0) || left.id.localeCompare(right.id)
+              );
+            }
+            return (
+              (right.offline_rank_score ?? -Infinity) -
+                (left.offline_rank_score ?? -Infinity) ||
+              (right.published_at || right.fetched_at || 0) -
+                (left.published_at || left.fetched_at || 0)
             );
-            if (!btn) continue;
-            const count = projected.reasonCounts[option.value] ?? 0;
-            btn.textContent = `${option.label} (${count})`;
-            const isPressed =
-              recoveryKind === null && recoveryReason === option.value;
-            btn.setAttribute('aria-pressed', isPressed ? 'true' : 'false');
+          });
+
+        const initialSearchParams = new URLSearchParams(location.search);
+        const isStreamPath =
+          path === '/' || path === '/inbox' || path.startsWith('/feeds/');
+        /**
+         * @param {string | null} rawSort
+         * @returns {string | null}
+         */
+        const resolveEffectiveSort = (rawSort) =>
+          rawSort === 'ranked'
+            ? 'ranked'
+            : rawSort === 'newest' || rawSort === 'latest'
+              ? 'newest'
+              : rawSort === 'oldest'
+                ? 'oldest'
+                : rawSort === 'recent' || rawSort === 'relevance'
+                  ? rawSort
+                  : isStreamPath
+                    ? defaultSort
+                    : rawSort;
+        const activeOutbox = (outbox || [])
+          .filter(
+            (item) =>
+              Boolean(scope) &&
+              item.scope === scope &&
+              (item.state === undefined ||
+                item.state === 'pending' ||
+                item.state === 'processing' ||
+                item.state === 'blocked'),
+          )
+          .sort(compareMutations);
+        /** @type {Map<string, OfflineMutation[]>} */
+        const outboxByArticleId = new Map();
+        for (const mutation of activeOutbox) {
+          if (!mutation.articleId) continue;
+          const list = outboxByArticleId.get(mutation.articleId);
+          if (list) list.push(mutation);
+          else outboxByArticleId.set(mutation.articleId, [mutation]);
+        }
+        const ownedArticles = articles.filter(isOwned);
+        for (const article of ownedArticles) {
+          const pendingForArticle = outboxByArticleId.get(article.id);
+          if (pendingForArticle && pendingForArticle.length > 0) {
+            applyOutboxMutationsToRecord(
+              article,
+              pendingForArticle,
+              hideOnOpen,
+            );
           }
         }
+        const ownArticles = sortStreamArticles(
+          ownedArticles,
+          resolveEffectiveSort(initialSearchParams.get('sort')),
+        );
 
         if (status) {
-          if (projected.errorMessage) {
-            status.textContent = projected.errorMessage;
-          } else {
-            const activeOption = RECOVERY_REASON_OPTIONS.find(
-              (opt) => opt.value === recoveryReason,
-            );
-            const reasonDesc =
-              recoveryKind === 'hidden'
-                ? 'hidden'
-                : (activeOption?.label || 'Actionable').toLowerCase();
-            status.textContent = `${recoveryItems.length} cached ${reasonDesc} recovery ${recoveryItems.length === 1 ? 'story' : 'stories'}`;
+          status.textContent =
+            'Showing cached content. Reconnect to refresh your feeds.';
+        }
+
+        const initialRecoveryFilters =
+          parseRecoveryUrlFiltersWithKind(initialSearchParams);
+        /** @type {RecoveryReasonFilter} */
+        let recoveryReason = initialRecoveryFilters.reason;
+        /** @type {'hidden' | null} */
+        let recoveryKind = initialRecoveryFilters.kind;
+        let recoveryFeedId = initialRecoveryFilters.feedId;
+        let recoveryAppliedQuery = initialRecoveryFilters.appliedQuery;
+        /** @type {RecoveryFeedOption[]} */
+        let previousRecoveryFeeds = [];
+
+        const syncRecoveryLocation = () => {
+          const nextSearch = buildRecoveryUrlSearch({
+            reason: recoveryReason,
+            kind: recoveryKind,
+            feedId: recoveryFeedId,
+            appliedQuery: recoveryAppliedQuery,
+          });
+          replaceOfflineUrl(`/recovery${nextSearch}`);
+        };
+
+        const renderRecoveryView = () => {
+          if (recoveryControls) {
+            recoveryControls.hidden = false;
           }
-        }
-
-        if (!results) return;
-        const guard = createFocusGuard(results);
-        const active = guard.hadFocus ? document.activeElement : null;
-        const previousCards = guard.hadFocus
-          ? Array.from(results.querySelectorAll('article'))
-          : [];
-        const previousIndex = active
-          ? previousCards.findIndex((card) => isNodeWithin(card, active))
-          : -1;
-        const focusedCard =
-          previousIndex >= 0 ? previousCards[previousIndex] : null;
-        const focusedArticleId = focusedCard
-          ? focusedCard.getAttribute('data-article-id')
-          : null;
-        const focusedAction = active ? findActionName(active, results) : null;
-
-        results.replaceChildren();
-        if (!recoveryItems.length) {
-          const empty = document.createElement('p');
-          empty.tabIndex = -1;
-          empty.textContent = 'No cached stories in this view.';
-          results.append(empty);
-          guard.restore([empty, heading]);
-          return;
-        }
-
-        /** @type {HTMLElement[]} */
-        const renderedCards = [];
-        for (const item of recoveryItems) {
-          const article = item.cached;
-          const card = document.createElement('article');
-          card.setAttribute('data-article-id', article.id);
-
-          const title = document.createElement('h2');
-          title.append(makeArticleLink(article));
-          card.append(title);
-
-          const reason = effectiveRecoveryHideReason(item);
-          const metaParts = [
-            item.feedTitle || 'Unknown source',
-            recoveryReasonLabel(reason),
-          ];
-          const relTime = formatRelativeRecoveryTime(item.stateChangedAt);
-          if (relTime) metaParts.push(relTime);
-
-          const meta = document.createElement('p');
-          meta.className = 'feed';
-          meta.setAttribute('data-hide-reason', reason);
-          meta.textContent = metaParts.join(' · ');
-          card.append(meta);
-
-          const excerpt = document.createElement('p');
-          excerpt.textContent = readableText(
-            article.summary || article.content,
-          ).slice(0, 280);
-          card.append(excerpt);
-
-          card.append(
-            createActionBar(database, scope, article, renderCurrentRoute),
-          );
-          results.append(card);
-          renderedCards.push(card);
-        }
-
-        if (guard.shouldRestore()) {
-          const keptCard = findByAttribute(
-            results,
-            'article',
-            'data-article-id',
-            focusedArticleId,
-          );
-          if (keptCard) {
-            const matchingButton = findByAttribute(
-              keptCard,
-              'button',
-              'data-action',
-              focusedAction,
-            );
-            guard.restore([
-              matchingButton,
-              keptCard.querySelector('a'),
-              heading,
-            ]);
-          } else {
-            const neighborIndex =
-              previousIndex >= 0
-                ? Math.min(previousIndex, renderedCards.length - 1)
-                : 0;
-            const neighborCard = renderedCards[neighborIndex] || null;
-            guard.restore([
-              neighborCard ? neighborCard.querySelector('a') : null,
-              heading,
-            ]);
-          }
-        }
-      };
-
-      const renderCurrentRoute = () => {
-        const liveParams = new URLSearchParams(location.search);
-        const liveSort = liveParams.get('sort');
-        const orderedStream = sortStreamArticles(ownArticles, liveSort);
-        const visible = orderedStream.filter(isVisibleInFeed);
-
-        if (path.startsWith('/articles/')) {
-          renderReader(ownArticles, database, scope);
-        } else if (path === '/digest') {
-          renderDigest(
-            digests.filter(isOwned),
+          const projected = projectOfflineRecoveryArticles(
             ownArticles,
-            database,
-            scope,
-            renderCurrentRoute,
+            {
+              reason: recoveryKind === 'hidden' ? 'all' : recoveryReason,
+              feedId: recoveryFeedId,
+              appliedQuery: recoveryAppliedQuery,
+            },
+            previousRecoveryFeeds,
+            feeds,
           );
-        } else if (path === '/search') {
-          if (searchLabel) {
-            searchLabel.hidden = false;
+          previousRecoveryFeeds = projected.feeds;
+          const recoveryItems =
+            recoveryKind === 'hidden'
+              ? projected.articles.filter((item) => item.hidden)
+              : projected.articles;
+
+          if (recoveryFeed) {
+            recoveryFeed.replaceChildren();
+            const allOpt = document.createElement('option');
+            allOpt.value = '';
+            allOpt.textContent = 'All feeds';
+            recoveryFeed.append(allOpt);
+            for (const feedOpt of projected.feeds) {
+              const option = document.createElement('option');
+              option.value = feedOpt.id;
+              option.textContent = `${feedOpt.title}${feedOpt.enabled ? '' : ' (Paused)'} (${feedOpt.count})`;
+              recoveryFeed.append(option);
+            }
+            recoveryFeed.value = recoveryFeedId;
           }
-          const rawSearch = query ? query.value.trim() : '';
-          try {
-            const preParsed = parseOfflineSearchQuery(rawSearch);
-            /** @type {SearchSort | undefined} */
-            let requestedSort;
-            if (liveSort === 'recent' || liveSort === 'newest') {
-              requestedSort = 'recent';
-            } else if (liveSort === 'relevance') {
-              requestedSort = 'relevance';
-            } else if (
-              preParsed.filters.read &&
-              !preParsed.filters.unread &&
-              !preParsed.text
+
+          if (recoveryReasons) {
+            if (
+              recoveryReasons.children.length !== RECOVERY_REASON_OPTIONS.length
             ) {
-              requestedSort = 'recent';
+              recoveryReasons.replaceChildren();
+              for (const option of RECOVERY_REASON_OPTIONS) {
+                const btn = document.createElement('button');
+                btn.type = 'button';
+                btn.setAttribute('data-reason', option.value);
+                btn.addEventListener('click', () => {
+                  recoveryKind = null;
+                  recoveryReason = option.value;
+                  syncRecoveryLocation();
+                  renderCurrentRoute();
+                });
+                recoveryReasons.append(btn);
+              }
             }
-            const searchResult = searchOfflineCachedArticles(ownArticles, {
-              query: rawSearch,
-              sort: requestedSort,
-              feeds,
-              constrainToVisibleStream: true,
-              preserveRankTieBreakWhenUnqueried: !liveSort,
-            });
-            if (status) {
-              status.textContent = `${searchResult.total} cached ${searchResult.total === 1 ? 'match' : 'matches'}`;
+            for (const option of RECOVERY_REASON_OPTIONS) {
+              const btn = findByAttribute(
+                recoveryReasons,
+                'button',
+                'data-reason',
+                option.value,
+              );
+              if (!btn) continue;
+              const count = projected.reasonCounts[option.value] ?? 0;
+              btn.textContent = `${option.label} (${count})`;
+              const isPressed =
+                recoveryKind === null && recoveryReason === option.value;
+              btn.setAttribute('aria-pressed', isPressed ? 'true' : 'false');
             }
-            renderArticles(
-              searchResult.articles,
+          }
+
+          if (status) {
+            if (projected.errorMessage) {
+              status.textContent = projected.errorMessage;
+            } else {
+              const activeOption = RECOVERY_REASON_OPTIONS.find(
+                (opt) => opt.value === recoveryReason,
+              );
+              const reasonDesc =
+                recoveryKind === 'hidden'
+                  ? 'hidden'
+                  : (activeOption?.label || 'Actionable').toLowerCase();
+              status.textContent = `${recoveryItems.length} cached ${reasonDesc} recovery ${recoveryItems.length === 1 ? 'story' : 'stories'}`;
+            }
+          }
+
+          if (!results) return;
+          const guard = createFocusGuard(results);
+          const active = guard.hadFocus ? document.activeElement : null;
+          const previousCards = guard.hadFocus
+            ? Array.from(results.querySelectorAll('article'))
+            : [];
+          const previousIndex = active
+            ? previousCards.findIndex((card) => isNodeWithin(card, active))
+            : -1;
+          const focusedCard =
+            previousIndex >= 0 ? previousCards[previousIndex] : null;
+          const focusedArticleId = focusedCard
+            ? focusedCard.getAttribute('data-article-id')
+            : null;
+          const focusedAction = active ? findActionName(active, results) : null;
+
+          results.replaceChildren();
+          if (!recoveryItems.length) {
+            const empty = document.createElement('p');
+            empty.tabIndex = -1;
+            empty.textContent = 'No cached stories in this view.';
+            results.append(empty);
+            guard.restore([empty, heading]);
+            return;
+          }
+
+          /** @type {HTMLElement[]} */
+          const renderedCards = [];
+          for (const item of recoveryItems) {
+            const article = item.cached;
+            const card = document.createElement('article');
+            card.setAttribute('data-article-id', article.id);
+
+            const title = document.createElement('h2');
+            title.append(makeArticleLink(article));
+            card.append(title);
+
+            const reason = effectiveRecoveryHideReason(item);
+            const metaParts = [
+              item.feedTitle || 'Unknown source',
+              recoveryReasonLabel(reason),
+            ];
+            const relTime = formatRelativeRecoveryTime(item.stateChangedAt);
+            if (relTime) metaParts.push(relTime);
+
+            const meta = document.createElement('p');
+            meta.className = 'feed';
+            meta.setAttribute('data-hide-reason', reason);
+            meta.textContent = metaParts.join(' · ');
+            card.append(meta);
+
+            const excerpt = document.createElement('p');
+            excerpt.textContent = readableText(
+              article.summary || article.content,
+            ).slice(0, 280);
+            card.append(excerpt);
+
+            card.append(
+              createActionBar(database, scope, article, renderCurrentRoute),
+            );
+            results.append(card);
+            renderedCards.push(card);
+          }
+
+          if (guard.shouldRestore()) {
+            const keptCard = findByAttribute(
+              results,
+              'article',
+              'data-article-id',
+              focusedArticleId,
+            );
+            if (keptCard) {
+              const matchingButton = findByAttribute(
+                keptCard,
+                'button',
+                'data-action',
+                focusedAction,
+              );
+              guard.restore([
+                matchingButton,
+                keptCard.querySelector('a'),
+                heading,
+              ]);
+            } else {
+              const neighborIndex =
+                previousIndex >= 0
+                  ? Math.min(previousIndex, renderedCards.length - 1)
+                  : 0;
+              const neighborCard = renderedCards[neighborIndex] || null;
+              guard.restore([
+                neighborCard ? neighborCard.querySelector('a') : null,
+                heading,
+              ]);
+            }
+          }
+        };
+
+        const renderCurrentRoute = () => {
+          const liveParams = new URLSearchParams(location.search);
+          const liveSort = resolveEffectiveSort(liveParams.get('sort'));
+          const orderedStream = sortStreamArticles(ownArticles, liveSort);
+          const visible = orderedStream.filter(isVisibleInFeed);
+          if (!path.startsWith('/articles/')) {
+            cleanupOfflineReaderController();
+          }
+
+          if (path.startsWith('/articles/')) {
+            renderReader(ownArticles, database, scope);
+          } else if (path === '/digest') {
+            renderDigest(
+              digests.filter(isOwned),
+              ownArticles,
               database,
               scope,
               renderCurrentRoute,
             );
-          } catch (error) {
-            if (status) {
-              status.textContent =
-                error instanceof OfflineSearchQueryError
-                  ? error.message
-                  : 'Offline search is unavailable right now.';
+          } else if (path === '/search') {
+            if (searchLabel) {
+              searchLabel.hidden = false;
             }
-            renderArticles([], database, scope, renderCurrentRoute);
-          }
-        } else if (path === '/saved') {
-          renderArticles(
-            orderedStream.filter((article) => article.saved),
-            database,
-            scope,
-            renderCurrentRoute,
-          );
-        } else if (path === '/history') {
-          const historyItems = orderedStream
-            .filter(
-              (article) =>
-                Boolean(article.read) &&
-                article.cleared_at == null &&
-                !article.thumbs_down &&
-                !article.rejected &&
-                (!article.hidden ||
-                  (Boolean(
-                    article.hide_on_open ||
-                    article.hide_reason === 'hide_on_open',
-                  ) &&
-                    article.hide_reason !== 'manual_hide' &&
-                    article.hide_reason !== 'preference_model')),
-            )
-            .sort(
-              (left, right) =>
-                (right.read_at ||
-                  right.updated_at ||
-                  right.fetched_at ||
-                  right.updatedAt ||
-                  0) -
-                  (left.read_at ||
-                    left.updated_at ||
-                    left.fetched_at ||
-                    left.updatedAt ||
-                    0) ||
-                String(right.id || '').localeCompare(String(left.id || '')),
+            const rawSearch = query ? query.value.trim() : '';
+            try {
+              const preParsed = parseOfflineSearchQuery(rawSearch);
+              /** @type {SearchSort | undefined} */
+              let requestedSort;
+              if (liveSort === 'recent' || liveSort === 'newest') {
+                requestedSort = 'recent';
+              } else if (liveSort === 'relevance') {
+                requestedSort = 'relevance';
+              } else if (
+                preParsed.filters.read &&
+                !preParsed.filters.unread &&
+                !preParsed.text
+              ) {
+                requestedSort = 'recent';
+              }
+              const searchResult = searchOfflineCachedArticles(ownArticles, {
+                query: rawSearch,
+                sort: requestedSort,
+                feeds,
+                constrainToVisibleStream: true,
+                preserveRankTieBreakWhenUnqueried: !liveSort,
+              });
+              if (status) {
+                status.textContent = `${searchResult.total} cached ${searchResult.total === 1 ? 'match' : 'matches'}`;
+              }
+              renderArticles(
+                searchResult.articles,
+                database,
+                scope,
+                renderCurrentRoute,
+              );
+            } catch (error) {
+              if (status) {
+                status.textContent =
+                  error instanceof OfflineSearchQueryError
+                    ? error.message
+                    : 'Offline search is unavailable right now.';
+              }
+              renderArticles([], database, scope, renderCurrentRoute);
+            }
+          } else if (path === '/saved') {
+            renderArticles(
+              orderedStream.filter((article) => article.saved),
+              database,
+              scope,
+              renderCurrentRoute,
             );
-          renderArticles(historyItems, database, scope, renderCurrentRoute);
-        } else if (path === '/recovery') {
-          renderRecoveryView();
-        } else if (path.startsWith('/feeds/')) {
-          const unreadOnly = liveParams.get('unread') === '1';
-          renderArticles(
-            visible.filter(
-              (article) =>
-                typeof article.feed_id === 'string' &&
-                article.feed_id.length > 0 &&
-                '/feeds/' + encodeURIComponent(article.feed_id) === path &&
-                (!unreadOnly || !article.read),
-            ),
-            database,
-            scope,
-            renderCurrentRoute,
-          );
-        } else {
-          const rawCategory = (liveParams.get('category') || '').trim();
-          const categoryFilter = rawCategory.toLowerCase();
-          if (heading && rawCategory) {
-            heading.textContent =
-              path === '/inbox' ? rawCategory + ' inbox' : rawCategory;
-          }
-          const categoryVisible = categoryFilter
-            ? visible.filter(
+          } else if (path === '/history') {
+            const historyItems = orderedStream
+              .filter(
                 (article) =>
-                  String(article.feed_category || '')
-                    .trim()
-                    .toLowerCase() === categoryFilter,
+                  Boolean(article.read) &&
+                  article.cleared_at == null &&
+                  !article.thumbs_down &&
+                  !article.rejected &&
+                  (!article.hidden ||
+                    (Boolean(
+                      article.hide_on_open ||
+                      article.hide_reason === 'hide_on_open',
+                    ) &&
+                      article.hide_reason !== 'manual_hide' &&
+                      article.hide_reason !== 'preference_model')),
               )
-            : visible;
-          renderArticles(
-            path === '/inbox'
-              ? categoryVisible.filter((article) => !article.read)
-              : categoryVisible,
-            database,
-            scope,
-            renderCurrentRoute,
-          );
-        }
-      };
-
-      if (path === '/search' && query) {
-        query.value = initialSearchParams.get('q') || '';
-        query.addEventListener('input', () => {
-          const params = new URLSearchParams(location.search);
-          const trimmedQ = query.value.trim();
-          if (trimmedQ) {
-            params.set('q', trimmedQ);
+              .sort(
+                (left, right) =>
+                  (right.read_at ||
+                    right.updated_at ||
+                    right.fetched_at ||
+                    right.updatedAt ||
+                    0) -
+                    (left.read_at ||
+                      left.updated_at ||
+                      left.fetched_at ||
+                      left.updatedAt ||
+                      0) ||
+                  String(right.id || '').localeCompare(String(left.id || '')),
+              );
+            renderArticles(historyItems, database, scope, renderCurrentRoute);
+          } else if (path === '/recovery') {
+            renderRecoveryView();
+          } else if (path.startsWith('/feeds/')) {
+            const rawUnread = liveParams.get('unread');
+            const unreadOnly =
+              rawUnread === '1' || rawUnread === 'true'
+                ? true
+                : rawUnread === '0' || rawUnread === 'false'
+                  ? false
+                  : defaultFeedFilter === 'unread';
+            const showHidden = liveParams.get('showHidden') === '1';
+            renderArticles(
+              orderedStream.filter(
+                (article) =>
+                  (article.cleared_at == null || Boolean(article.saved)) &&
+                  typeof article.feed_id === 'string' &&
+                  article.feed_id.length > 0 &&
+                  '/feeds/' + encodeURIComponent(article.feed_id) === path &&
+                  (showHidden ||
+                    (!article.hidden &&
+                      !article.thumbs_down &&
+                      !article.rejected)) &&
+                  (!unreadOnly || !article.read),
+              ),
+              database,
+              scope,
+              renderCurrentRoute,
+            );
+          } else if (isLoginPath) {
+            renderOfflineLoginNotice();
           } else {
-            params.delete('q');
+            const rawCategory = (liveParams.get('category') || '').trim();
+            const categoryFilter = rawCategory.toLowerCase();
+            if (heading && rawCategory) {
+              heading.textContent =
+                path === '/inbox' ? rawCategory + ' inbox' : rawCategory;
+            }
+            const categoryVisible = categoryFilter
+              ? visible.filter(
+                  (article) =>
+                    String(article.feed_category || '')
+                      .trim()
+                      .toLowerCase() === categoryFilter,
+                )
+              : visible;
+            renderArticles(
+              path === '/inbox'
+                ? categoryVisible.filter((article) => !article.read)
+                : categoryVisible,
+              database,
+              scope,
+              renderCurrentRoute,
+            );
           }
-          const qs = params.toString();
-          replaceOfflineUrl(qs ? `/search?${qs}` : '/search');
-          renderCurrentRoute();
-        });
-        window.addEventListener('popstate', () => {
-          query.value = new URLSearchParams(location.search).get('q') || '';
-          renderCurrentRoute();
-        });
-      } else if (path === '/recovery') {
-        if (recoveryQuery) {
-          recoveryQuery.value = initialRecoveryFilters.searchInput;
-          recoveryQuery.addEventListener('input', () => {
-            recoveryAppliedQuery = recoveryQuery.value.trim();
-            syncRecoveryLocation();
-            renderCurrentRoute();
-          });
-        }
-        if (recoveryFeed) {
-          recoveryFeed.addEventListener('change', () => {
-            recoveryFeedId = recoveryFeed.value;
-            syncRecoveryLocation();
-            renderCurrentRoute();
-          });
-        }
-        window.addEventListener('popstate', () => {
-          const nextFilters = parseRecoveryUrlFiltersWithKind(
-            new URLSearchParams(location.search),
-          );
-          recoveryReason = nextFilters.reason;
-          recoveryKind = nextFilters.kind;
-          recoveryFeedId = nextFilters.feedId;
-          recoveryAppliedQuery = nextFilters.appliedQuery;
-          if (recoveryQuery) {
-            recoveryQuery.value = nextFilters.searchInput;
-          }
-          renderCurrentRoute();
-        });
-      }
+        };
 
-      renderCurrentRoute();
-      if (navigator.onLine !== false && scope) {
-        void syncOnReconnect(true, false);
-      }
-    })
+        if (path === '/search' && query) {
+          query.value = initialSearchParams.get('q') || '';
+          query.addEventListener('input', () => {
+            const params = new URLSearchParams(location.search);
+            const trimmedQ = query.value.trim();
+            if (trimmedQ) {
+              params.set('q', trimmedQ);
+            } else {
+              params.delete('q');
+            }
+            const qs = params.toString();
+            replaceOfflineUrl(qs ? `/search?${qs}` : '/search');
+            renderCurrentRoute();
+          });
+          window.addEventListener('popstate', () => {
+            query.value = new URLSearchParams(location.search).get('q') || '';
+            renderCurrentRoute();
+          });
+        } else if (path === '/recovery') {
+          if (recoveryQuery) {
+            recoveryQuery.value = initialRecoveryFilters.searchInput;
+            recoveryQuery.addEventListener('input', () => {
+              recoveryAppliedQuery = recoveryQuery.value.trim();
+              syncRecoveryLocation();
+              renderCurrentRoute();
+            });
+          }
+          if (recoveryFeed) {
+            recoveryFeed.addEventListener('change', () => {
+              recoveryFeedId = recoveryFeed.value;
+              syncRecoveryLocation();
+              renderCurrentRoute();
+            });
+          }
+          window.addEventListener('popstate', () => {
+            const nextFilters = parseRecoveryUrlFiltersWithKind(
+              new URLSearchParams(location.search),
+            );
+            recoveryReason = nextFilters.reason;
+            recoveryKind = nextFilters.kind;
+            recoveryFeedId = nextFilters.feedId;
+            recoveryAppliedQuery = nextFilters.appliedQuery;
+            if (recoveryQuery) {
+              recoveryQuery.value = nextFilters.searchInput;
+            }
+            renderCurrentRoute();
+          });
+        }
+
+        renderCurrentRoute();
+        if (!isLoginPath && navigator.onLine !== false && scope) {
+          void syncOnReconnect(true, false);
+        }
+      },
+    )
     .catch(() => {
+      if (isLoginPath) {
+        renderOfflineLoginNotice();
+        return;
+      }
       if (status) {
         status.textContent =
           'The offline library could not be opened on this device.';

@@ -163,13 +163,18 @@ vi.mock('./db', () => ({
   ),
 }));
 
-import type { CachedLayoutFeedSummary } from './types';
+import {
+  OFFLINE_CACHE_VERSION,
+  type CachedLayoutFeedSummary,
+  type OfflineArticle,
+} from './types';
 
 type BuildOfflineSvelteKitDataResponse = (
   url: URL,
   options?: {
     scope?: string;
     layoutSummary?: CachedLayoutFeedSummary | null;
+    cachedArticle?: OfflineArticle | null;
   },
 ) => Response | null;
 
@@ -315,6 +320,104 @@ describe('service worker synthetic SvelteKit __data.json fallback', () => {
     expect(devalue.unflatten(json.nodes[1].data)).toMatchObject({
       snapshotAt: 0,
       offlineFallback: true,
+    });
+  });
+
+  it('mirrors saved stream defaults in offline __data.json envelopes and honors explicit ?sort=ranked and ?unread=0', async () => {
+    const dataRoute = workerMocks.routes.find((entry) =>
+      entry.match({
+        request: new Request('https://reader.example.com/inbox/__data.json'),
+        url: new URL('https://reader.example.com/inbox/__data.json'),
+      }),
+    );
+    const runDataHandler = dataRoute!.handler as (ctx: {
+      request: Request;
+      url: URL;
+    }) => Promise<Response>;
+
+    workerMocks.meta.set('active-scope', 'admin');
+    workerMocks.meta.set('default-article-sort:admin', 'newest');
+    workerMocks.meta.set('default-feed-filter:admin', 'unread');
+    workerMocks.meta.set(
+      'layout-feed-summary:admin',
+      JSON.stringify({
+        totalFeeds: 3,
+        pausedFeeds: 0,
+        feedCategories: ['AI', 'Systems'],
+        globalSettings: {
+          articleOpenMode: 'app',
+          hideOnOpen: true,
+          defaultArticleSort: 'newest',
+          defaultFeedFilter: 'unread',
+        },
+      }),
+    );
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        throw new TypeError('Failed to fetch');
+      }),
+    );
+
+    const bareInboxRes = await runDataHandler({
+      request: new Request(
+        'https://reader.example.com/inbox/__data.json?x-sveltekit-invalidated=11',
+      ),
+      url: new URL(
+        'https://reader.example.com/inbox/__data.json?x-sveltekit-invalidated=11',
+      ),
+    });
+    const bareInboxJson = (await bareInboxRes.json()) as {
+      nodes: Array<{ data: unknown[] }>;
+    };
+    expect(devalue.unflatten(bareInboxJson.nodes[0].data)).toMatchObject({
+      feedCategories: ['AI', 'Systems'],
+      globalSettings: {
+        articleOpenMode: 'app',
+        hideOnOpen: true,
+        defaultArticleSort: 'newest',
+        defaultFeedFilter: 'unread',
+      },
+      offlineFallback: true,
+    });
+    expect(devalue.unflatten(bareInboxJson.nodes[1].data)).toMatchObject({
+      sort: 'newest',
+      offlineFallback: true,
+    });
+
+    const bareFeedRes = await runDataHandler({
+      request: new Request(
+        'https://reader.example.com/feeds/f-1/__data.json?x-sveltekit-invalidated=01',
+      ),
+      url: new URL(
+        'https://reader.example.com/feeds/f-1/__data.json?x-sveltekit-invalidated=01',
+      ),
+    });
+    const bareFeedJson = (await bareFeedRes.json()) as {
+      nodes: Array<{ data: unknown[] } | null>;
+    };
+    expect(bareFeedJson.nodes[0]).toBeNull();
+    expect(devalue.unflatten(bareFeedJson.nodes[1]!.data)).toMatchObject({
+      feedId: 'f-1',
+      sort: 'newest',
+      unreadOnly: true,
+    });
+
+    const overrideFeedRes = await runDataHandler({
+      request: new Request(
+        'https://reader.example.com/feeds/f-1/__data.json?unread=0&sort=ranked&x-sveltekit-invalidated=01',
+      ),
+      url: new URL(
+        'https://reader.example.com/feeds/f-1/__data.json?unread=0&sort=ranked&x-sveltekit-invalidated=01',
+      ),
+    });
+    const overrideFeedJson = (await overrideFeedRes.json()) as {
+      nodes: Array<{ data: unknown[] } | null>;
+    };
+    expect(devalue.unflatten(overrideFeedJson.nodes[1]!.data)).toMatchObject({
+      feedId: 'f-1',
+      sort: 'ranked',
+      unreadOnly: false,
     });
   });
 
@@ -581,5 +684,199 @@ describe('service worker synthetic SvelteKit __data.json fallback', () => {
       articleId: 'art-post-404',
       blockedStatus: 404,
     });
+  });
+
+  it('serves synthetic __data.json envelopes for cached /articles/[id] on silent link drops and returns network error when uncached unless x-sveltekit-invalidated=10', async () => {
+    const sampleArticle: OfflineArticle = {
+      id: 'art-1',
+      url: 'https://example.com/art-1',
+      title: 'Cached Commuter Story',
+      author: 'Ada',
+      summary: 'Short teaser',
+      content: '<p>Full cached body</p>',
+      body_origin: 'crawled',
+      feed_id: 'feed-1',
+      feed_title: 'Systems Weekly',
+      feed_category: 'Tech',
+      read: false,
+      saved: true,
+      hidden: false,
+      hide_reason: null,
+      thumbs_up: false,
+      thumbs_down: false,
+    };
+
+    const directResponse = buildOfflineSvelteKitDataResponse(
+      new URL(
+        'https://reader.example.com/articles/art-1/__data.json?from=%2Fdigest%3Fwindow%3D24h&mode=archive&x-sveltekit-invalidated=01',
+      ),
+      {
+        scope: 'admin',
+        cachedArticle: sampleArticle,
+      },
+    );
+    expect(directResponse).not.toBeNull();
+    const directPayload = (await directResponse!.json()) as {
+      type: string;
+      nodes: Array<{ type: string; data?: unknown[] } | null>;
+    };
+    expect(directPayload.nodes[0]).toBeNull();
+    expect(devalue.unflatten(directPayload.nodes[1]!.data!)).toEqual({
+      article: expect.objectContaining({
+        id: 'art-1',
+        title: 'Cached Commuter Story',
+        content: '<p>Full cached body</p>',
+        saved: true,
+        read: false,
+        explicitly_hidden: false,
+      }),
+      effectiveMode: 'app',
+      neighbors: { previous: null, next: null },
+      returnPath: '/digest?window=24h',
+      archiveFailed: true,
+      markedReadOnOpen: false,
+      crawlStatus: 'idle',
+      offlineFallback: true,
+    });
+
+    //Unsafe external from= query falls back to '/'
+    const sanitizedResponse = buildOfflineSvelteKitDataResponse(
+      new URL(
+        'https://reader.example.com/articles/art-1/__data.json?from=%2F%2Fevil.example%2Fphish&x-sveltekit-invalidated=01',
+      ),
+      {
+        scope: 'admin',
+        cachedArticle: sampleArticle,
+      },
+    );
+    const sanitizedPayload = (await sanitizedResponse!.json()) as {
+      nodes: Array<{ type: string; data?: unknown[] } | null>;
+    };
+    expect(devalue.unflatten(sanitizedPayload.nodes[1]!.data!)).toMatchObject({
+      returnPath: '/',
+      archiveFailed: false,
+      offlineFallback: true,
+    });
+
+    // Silent link drop via registered __data.json route handler (navigator.onLine === true)
+    workerMocks.navigatorState.onLine = true;
+    workerMocks.meta.set('active-scope', 'admin');
+    workerMocks.stores.get('articles')!.set('admin\u0000art-1', {
+      ...sampleArticle,
+      key: 'admin\u0000art-1',
+      scope: 'admin',
+      cacheVersion: OFFLINE_CACHE_VERSION,
+      cachedAt: 1700000000000,
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        throw new TypeError('Failed to fetch');
+      }),
+    );
+
+    const dataRoute = workerMocks.routes.find((entry) =>
+      entry.match({
+        request: new Request(
+          'https://reader.example.com/articles/art-1/__data.json',
+        ),
+        url: new URL('https://reader.example.com/articles/art-1/__data.json'),
+      }),
+    );
+    expect(dataRoute).toBeDefined();
+    const runDataHandler = dataRoute!.handler as (ctx: {
+      request: Request;
+      url: URL;
+    }) => Promise<Response>;
+
+    const cachedRes = await runDataHandler({
+      request: new Request(
+        'https://reader.example.com/articles/art-1/__data.json?from=%2Finbox&x-sveltekit-invalidated=11',
+      ),
+      url: new URL(
+        'https://reader.example.com/articles/art-1/__data.json?from=%2Finbox&x-sveltekit-invalidated=11',
+      ),
+    });
+    expect(cachedRes.status).toBe(200);
+    const cachedJson = (await cachedRes.json()) as {
+      nodes: Array<{ type: string; data?: unknown[] }>;
+    };
+    expect(devalue.unflatten(cachedJson.nodes[1].data!)).toMatchObject({
+      effectiveMode: 'app',
+      returnPath: '/inbox',
+      offlineFallback: true,
+    });
+
+    // Uncached article returns Response.error() unless only layout was invalidated (x-sveltekit-invalidated=10)
+    const uncachedRes = await runDataHandler({
+      request: new Request(
+        'https://reader.example.com/articles/art-missing/__data.json?x-sveltekit-invalidated=01',
+      ),
+      url: new URL(
+        'https://reader.example.com/articles/art-missing/__data.json?x-sveltekit-invalidated=01',
+      ),
+    });
+    expect(uncachedRes.status).toBe(0);
+
+    const layoutOnlyRes = await runDataHandler({
+      request: new Request(
+        'https://reader.example.com/articles/art-missing/__data.json?x-sveltekit-invalidated=10',
+      ),
+      url: new URL(
+        'https://reader.example.com/articles/art-missing/__data.json?x-sveltekit-invalidated=10',
+      ),
+    });
+    expect(layoutOnlyRes.status).toBe(200);
+    const layoutOnlyJson = (await layoutOnlyRes.json()) as {
+      nodes: Array<{ type: string; data?: unknown[] } | null>;
+    };
+    expect(layoutOnlyJson.nodes[0]?.type).toBe('data');
+    expect(layoutOnlyJson.nodes[1]).toEqual({ type: 'skip' });
+  });
+
+  it('serves synthetic __data.json envelopes for /digest and /recovery streams offline', async () => {
+    const digestResponse = buildOfflineSvelteKitDataResponse(
+      new URL(
+        'https://reader.example.com/digest/__data.json?days=1&category=Tech&x-sveltekit-invalidated=11',
+      ),
+      { scope: 'admin' },
+    );
+    expect(digestResponse).not.toBeNull();
+    const digestJson = (await digestResponse!.json()) as {
+      nodes: Array<{ type: string; data?: unknown[] } | null>;
+    };
+    expect(devalue.unflatten(digestJson.nodes[1]!.data!)).toEqual({
+      windowDays: 1,
+      category: 'Tech',
+      feedId: null,
+      offlineFallback: true,
+    });
+
+    const recoveryResponse = buildOfflineSvelteKitDataResponse(
+      new URL(
+        'https://reader.example.com/recovery/__data.json?reason=manual_hide&x-sveltekit-invalidated=11',
+      ),
+      { scope: 'admin' },
+    );
+    expect(recoveryResponse).not.toBeNull();
+    const recoveryJson = (await recoveryResponse!.json()) as {
+      nodes: Array<{ type: string; data?: unknown[] } | null>;
+    };
+    expect(devalue.unflatten(recoveryJson.nodes[0]!.data!)).toMatchObject({
+      userId: 'admin',
+      offlineFallback: true,
+    });
+    expect(recoveryJson.nodes[1]).toBeNull();
+
+    const recoveryLayoutSkip = buildOfflineSvelteKitDataResponse(
+      new URL(
+        'https://reader.example.com/recovery/__data.json?x-sveltekit-invalidated=10',
+      ),
+      { scope: 'admin' },
+    );
+    const recoverySkipJson = (await recoveryLayoutSkip!.json()) as {
+      nodes: Array<{ type: string; data?: unknown[] } | null>;
+    };
+    expect(recoverySkipJson.nodes[1]).toEqual({ type: 'skip' });
   });
 });

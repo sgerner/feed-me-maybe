@@ -1,5 +1,7 @@
 export type ArticleSort = 'ranked' | 'newest' | 'oldest';
 
+export type FeedFilter = 'all' | 'unread';
+
 export const ARTICLE_SORT_OPTIONS: ReadonlyArray<{
   value: ArticleSort;
   label: string;
@@ -8,6 +10,22 @@ export const ARTICLE_SORT_OPTIONS: ReadonlyArray<{
   { value: 'newest', label: 'Newest' },
   { value: 'oldest', label: 'Oldest' },
 ];
+
+export const FEED_FILTER_OPTIONS: ReadonlyArray<{
+  value: FeedFilter;
+  label: string;
+}> = [
+  { value: 'all', label: 'All' },
+  { value: 'unread', label: 'Unread' },
+];
+
+export function isArticleSort(value: unknown): value is ArticleSort {
+  return value === 'ranked' || value === 'newest' || value === 'oldest';
+}
+
+export function isFeedFilter(value: unknown): value is FeedFilter {
+  return value === 'all' || value === 'unread';
+}
 
 export class ArticleCursorError extends Error {
   constructor(message = 'Invalid article cursor') {
@@ -33,10 +51,30 @@ export type ArticleCursor = {
 
 export function parseArticleSort(
   value: string | null | undefined,
+  fallback: ArticleSort = 'ranked',
 ): ArticleSort {
+  if (value === 'ranked') return 'ranked';
   if (value === 'newest' || value === 'latest') return 'newest';
   if (value === 'oldest') return 'oldest';
-  return 'ranked';
+  return fallback;
+}
+
+export function parseFeedFilter(
+  value: string | null | undefined,
+  fallback: FeedFilter = 'all',
+): FeedFilter {
+  if (value === 'all') return 'all';
+  if (value === 'unread') return 'unread';
+  return fallback;
+}
+
+export function resolveFeedUnreadOnly(
+  rawUnread: string | null | undefined,
+  defaultFeedFilter: FeedFilter = 'all',
+): boolean {
+  if (rawUnread === '1' || rawUnread === 'true') return true;
+  if (rawUnread === '0' || rawUnread === 'false') return false;
+  return defaultFeedFilter === 'unread';
 }
 
 export function parseStrictArticleSort(

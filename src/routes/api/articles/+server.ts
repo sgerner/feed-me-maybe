@@ -43,6 +43,52 @@ const SAFE_UI_META_SQL =
   "CASE WHEN json_valid(ui.metadata) THEN ui.metadata ELSE '{}' END";
 const SAFE_PRIOR_UI_META_SQL =
   "CASE WHEN json_valid(prior_ui.metadata) THEN prior_ui.metadata ELSE '{}' END";
+const MAX_STATE_SYNC_IDS = 1000;
+const STATE_SYNC_CHUNK_SIZE = 400;
+
+function queryArticleStatesByIds(
+  db: ReturnType<typeof getDb>,
+  ids: readonly string[],
+): Array<Record<string, unknown>> {
+  if (ids.length === 0) return [];
+  const hideReasonExpr = buildOptionalHideReasonExpression('a');
+  const hideOnOpenExpr = buildPureHideOnOpenWhereClause('a');
+  const results: Array<Record<string, unknown>> = [];
+  for (let index = 0; index < ids.length; index += STATE_SYNC_CHUNK_SIZE) {
+    const chunk = ids.slice(index, index + STATE_SYNC_CHUNK_SIZE);
+    const placeholders = chunk.map(() => '?').join(', ');
+    const rows = db
+      .prepare(
+        `
+        SELECT a.id,
+               a.read,
+               a.read_at,
+               a.saved,
+               CASE
+                 WHEN a.hidden = 1 THEN 1
+                 WHEN a.cleared_at IS NOT NULL AND COALESCE(a.saved, 0) = 0 THEN 1
+                 ELSE 0
+               END AS hidden,
+               CASE WHEN ${hideOnOpenExpr} THEN 1 ELSE 0 END AS hide_on_open,
+               CASE
+                 WHEN a.hidden = 1 THEN (${hideReasonExpr})
+                 WHEN a.cleared_at IS NOT NULL AND COALESCE(a.saved, 0) = 0 THEN 'cleared'
+                 ELSE NULL
+               END AS hide_reason,
+               a.thumbs_up,
+               a.boosted,
+               a.thumbs_down,
+               COALESCE(a.rejected, 0) AS rejected,
+               a.fetched_at
+        FROM articles a
+        WHERE a.id IN (${placeholders})
+      `,
+      )
+      .all(...chunk) as Array<Record<string, unknown>>;
+    results.push(...rows);
+  }
+  return results;
+}
 
 function buildPostWatermarkSaveExclusionClause(
   alias: string,
@@ -174,6 +220,56 @@ export const GET: RequestHandler = async ({ locals, url }) => {
       ? parsedSnapshotRevision
       : undefined;
 
+  const rawAfterSnapshotAt = url.searchParams.get('afterSnapshotAt');
+  if (
+    rawAfterSnapshotAt !== null &&
+    rawAfterSnapshotAt !== '' &&
+    !/^\d{1,13}$/.test(rawAfterSnapshotAt)
+  ) {
+    return Response.json({ error: 'Invalid afterSnapshotAt' }, { status: 400 });
+  }
+  const parsedAfterSnapshotAt =
+    rawAfterSnapshotAt !== null && rawAfterSnapshotAt !== ''
+      ? Number(rawAfterSnapshotAt)
+      : undefined;
+  const afterSnapshotAt =
+    parsedAfterSnapshotAt !== undefined &&
+    Number.isSafeInteger(parsedAfterSnapshotAt) &&
+    parsedAfterSnapshotAt >= 0
+      ? parsedAfterSnapshotAt
+      : undefined;
+  if (rawCursor !== null && afterSnapshotAt !== undefined) {
+    return Response.json(
+      { error: 'Cannot combine cursor with afterSnapshotAt' },
+      { status: 400 },
+    );
+  }
+
+  const rawStateIds = [
+    ...url.searchParams.getAll('stateIds'),
+    ...url.searchParams.getAll('stateId'),
+  ];
+  const stateIds = Array.from(
+    new Set(
+      rawStateIds
+        .flatMap((value) => value.split(','))
+        .map((id) => id.trim())
+        .filter((id) => id.length > 0 && id.length <= 128),
+    ),
+  ).slice(0, MAX_STATE_SYNC_IDS);
+  const stateOnly = url.searchParams.get('stateOnly') === '1';
+  const articleStates =
+    stateIds.length > 0 ? queryArticleStatesByIds(db, stateIds) : undefined;
+  const statePayload = articleStates !== undefined ? { articleStates } : {};
+
+  if (stateOnly && !isArticleIdRequest && afterSnapshotAt === undefined) {
+    return Response.json({
+      articles: [],
+      nextCursor: null,
+      ...statePayload,
+    });
+  }
+
   const expectedScope: ArticleCursorScope = savedOnly
     ? 'saved'
     : historyOnly
@@ -265,7 +361,11 @@ export const GET: RequestHandler = async ({ locals, url }) => {
         new Set(requestedIds.filter((id) => id.length > 0 && id.length <= 128)),
       ).slice(0, 100);
       if (articleIds.length === 0) {
-        return Response.json({ articles: [], nextCursor: null });
+        return Response.json({
+          articles: [],
+          nextCursor: null,
+          ...statePayload,
+        });
       }
       const placeholders = articleIds.map(() => '?').join(', ');
       const articles = db
@@ -279,7 +379,7 @@ export const GET: RequestHandler = async ({ locals, url }) => {
         `,
         )
         .all(...savedParams, ...articleIds);
-      return Response.json({ articles, nextCursor: null });
+      return Response.json({ articles, nextCursor: null, ...statePayload });
     }
 
     const currentServerRevision = getServerStateRevision(db);
@@ -288,7 +388,10 @@ export const GET: RequestHandler = async ({ locals, url }) => {
       : captureStateSnapshot(db, snapshotAt);
     const savedSnapshotAt = decodedCursor?.snapshotAt ?? snapshotAt;
     const cursorSnapshotAt = savedSnapshotAt ?? initialSnapshot!.snapshotAt;
-    if (
+    if (!decodedCursor && afterSnapshotAt !== undefined) {
+      savedWhere += ` AND ${savedTimestampExpression('a')} > ?`;
+      savedParams.push(afterSnapshotAt);
+    } else if (
       savedSnapshotAt !== undefined &&
       (!decodedCursor || sort !== 'newest')
     ) {
@@ -383,13 +486,14 @@ export const GET: RequestHandler = async ({ locals, url }) => {
       nextCursor,
       snapshotAt: cursorSnapshotAt,
       snapshotRevision: cursorRevision,
+      ...statePayload,
     });
   }
 
   if (historyOnly) {
     try {
-      return Response.json(
-        listHistoryArticles({
+      return Response.json({
+        ...listHistoryArticles({
           page,
           limit,
           offset: effectiveOffset,
@@ -399,7 +503,8 @@ export const GET: RequestHandler = async ({ locals, url }) => {
           excludeIds,
           requestedIds: isArticleIdRequest ? requestedIds : undefined,
         }),
-      );
+        ...statePayload,
+      });
     } catch (err: unknown) {
       return Response.json(
         {
@@ -413,33 +518,14 @@ export const GET: RequestHandler = async ({ locals, url }) => {
     }
   }
 
-  if (feedId && !isArticleIdRequest) {
-    const feedPage = getFeedArticles({
-      feedId,
-      page,
-      limit,
-      offset: effectiveOffset,
-      unreadOnly,
-      sort,
-      snapshotAt,
-      snapshotRevision,
-      cursor: decodedCursor,
-      excludeIds,
-    });
-    return Response.json({
-      articles: feedPage.articles,
-      nextCursor: feedPage.nextCursor,
-      snapshotAt: feedPage.snapshotAt,
-      snapshotRevision: feedPage.snapshotRevision,
-    });
-  }
-
   const category = normalizeCategory(url.searchParams.get('category'));
+  const cleanRequestedIds = isArticleIdRequest
+    ? Array.from(
+        new Set(requestedIds.filter((id) => id.length > 0 && id.length <= 128)),
+      ).slice(0, 100)
+    : [];
 
-  if (isArticleIdRequest) {
-    const articleIds = Array.from(
-      new Set(requestedIds.filter((id) => id.length > 0 && id.length <= 128)),
-    ).slice(0, 100);
+  if (isArticleIdRequest && afterSnapshotAt === undefined) {
     const { whereClause, params } = buildGlobalStreamFilter({
       category,
       unreadOnly,
@@ -451,19 +537,66 @@ export const GET: RequestHandler = async ({ locals, url }) => {
         db,
         feedId ? `f.enabled = 1 AND (${whereClause})` : whereClause,
         params,
-        articleIds,
+        cleanRequestedIds,
         sort,
       ),
       nextCursor: null,
+      ...statePayload,
     });
   }
 
-  const pageResult = queryGlobalArticlePage(db, {
+  const mergeRequestedArticles = <T extends { id: string }>(
+    baseArticles: T[],
+  ): T[] => {
+    if (cleanRequestedIds.length === 0) return baseArticles;
+    const seen = new Set(baseArticles.map((article) => article.id));
+    const missingIds = cleanRequestedIds.filter((id) => !seen.has(id));
+    if (missingIds.length === 0) return baseArticles;
+    const { whereClause, params } = buildGlobalStreamFilter({
+      category,
+      unreadOnly,
+      feedId,
+    });
+    const extra = queryGlobalArticleRankingByIds(
+      db,
+      feedId ? `f.enabled = 1 AND (${whereClause})` : whereClause,
+      params,
+      missingIds,
+      sort,
+    ) as T[];
+    return extra.length > 0 ? [...baseArticles, ...extra] : baseArticles;
+  };
+
+  if (feedId) {
+    const feedPage = getFeedArticles({
+      feedId,
+      page,
+      limit,
+      offset: effectiveOffset,
+      unreadOnly,
+      sort,
+      snapshotAt,
+      afterSnapshotAt,
+      snapshotRevision,
+      cursor: decodedCursor,
+      excludeIds,
+    });
+    return Response.json({
+      articles: mergeRequestedArticles(feedPage.articles),
+      nextCursor: afterSnapshotAt !== undefined ? null : feedPage.nextCursor,
+      snapshotAt: feedPage.snapshotAt,
+      snapshotRevision: feedPage.snapshotRevision,
+      ...statePayload,
+    });
+  }
+
+  const pageResult = queryGlobalArticlePage<{ id: string }>(db, {
     category: category ?? undefined,
     unreadOnly,
     feedId,
     sort,
     snapshotAt,
+    afterSnapshotAt,
     snapshotRevision,
     cursor: decodedCursor,
     limit,
@@ -472,10 +605,11 @@ export const GET: RequestHandler = async ({ locals, url }) => {
   });
 
   return Response.json({
-    articles: pageResult.articles,
-    nextCursor: pageResult.nextCursor,
+    articles: mergeRequestedArticles(pageResult.articles),
+    nextCursor: afterSnapshotAt !== undefined ? null : pageResult.nextCursor,
     snapshotAt: pageResult.snapshotAt,
     snapshotRevision: pageResult.snapshotRevision,
+    ...statePayload,
   });
 };
 

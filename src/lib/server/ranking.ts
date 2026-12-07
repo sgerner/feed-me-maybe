@@ -734,6 +734,7 @@ export type GlobalStreamFilterOptions = {
   anchorVisibility?: boolean;
   feedId?: string | null;
   snapshotAt?: number;
+  afterSnapshotAt?: number;
   excludeIds?: readonly string[];
 };
 
@@ -804,6 +805,13 @@ export function buildGlobalStreamFilter(
   }
 
   if (
+    options.afterSnapshotAt !== undefined &&
+    Number.isSafeInteger(options.afterSnapshotAt) &&
+    options.afterSnapshotAt >= 0
+  ) {
+    parts.push('a.fetched_at > ?');
+    params.push(options.afterSnapshotAt);
+  } else if (
     options.snapshotAt !== undefined &&
     Number.isSafeInteger(options.snapshotAt)
   ) {
@@ -835,6 +843,7 @@ export type GlobalArticlePageOptions = {
   unreadOnly?: boolean;
   sort?: ArticleSort | string | null;
   snapshotAt?: number;
+  afterSnapshotAt?: number;
   snapshotRevision?: number;
   cursor?: string | ArticleCursor;
   limit?: number;
@@ -1083,6 +1092,13 @@ export function queryGlobalArticlePage<
     );
   }
 
+  const afterSnapshotAt = isNonNegativeSafeInt(options.afterSnapshotAt)
+    ? options.afterSnapshotAt
+    : undefined;
+  if (decodedCursor && afterSnapshotAt !== undefined) {
+    throw new ArticleCursorError('Cannot combine cursor with afterSnapshotAt');
+  }
+
   const currentServerRevision = getServerStateRevision(db);
   const initialSnapshot = decodedCursor
     ? null
@@ -1111,11 +1127,13 @@ export function queryGlobalArticlePage<
       : undefined;
 
   const unreadOnly = Boolean(options.unreadOnly);
-  const useSnapshotRetention = Boolean(
-    decodedCursor ||
-    (options.offset ?? 0) > 0 ||
-    (options.excludeIds?.length ?? 0) > 0,
-  );
+  const useSnapshotRetention =
+    afterSnapshotAt === undefined &&
+    Boolean(
+      decodedCursor ||
+      (options.offset ?? 0) > 0 ||
+      (options.excludeIds?.length ?? 0) > 0,
+    );
   const reconstructScoreWatermark =
     sort === 'ranked' &&
     useSnapshotRetention &&
@@ -1136,7 +1154,7 @@ export function queryGlobalArticlePage<
         sort === 'ranked' && useSnapshotRetention ? snapshotAt : undefined,
       watermarks:
         sort === 'ranked' && useSnapshotRetention ? watermarks : undefined,
-      snapshotAt,
+      ...(afterSnapshotAt !== undefined ? { afterSnapshotAt } : { snapshotAt }),
     });
 
   let partitionReadExpr = 'a.read';
@@ -1164,7 +1182,7 @@ export function queryGlobalArticlePage<
     postWindowUnreadOnly: unreadOnly,
     retainSnapshotRanks: useSnapshotRetention,
     sort,
-    referenceTimeMs: snapshotAt,
+    referenceTimeMs: afterSnapshotAt !== undefined ? Date.now() : snapshotAt,
     scoreWatermark: reconstructScoreWatermark,
     decodedCursor,
     excludeIds: options.excludeIds,

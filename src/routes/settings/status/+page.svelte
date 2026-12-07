@@ -1,9 +1,12 @@
 <script lang="ts">
+  import { tick } from 'svelte';
   import { refreshAll } from '$app/navigation';
   import { fly } from 'svelte/transition';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
+  import SpinnerButton from '#lib/components/SpinnerButton.svelte';
   import { retryFailedCrawls, syncFeed } from '#lib/feeds.ts';
   import { isConfigSuspendedReason } from '#lib/redirect-banner.ts';
+  import { createFocusGuard, findElementById } from '#lib/utils/focus.ts';
   type RecentJob = {
     id?: string;
     feed_id?: string | null;
@@ -284,8 +287,9 @@
     return badges;
   }
 
-  async function retryFeed(id: string) {
+  async function retryFeed(id: string, trigger?: HTMLElement | null) {
     if (refreshing) return;
+    const focusGuard = createFocusGuard(trigger);
     refreshing = id;
     try {
       const result = await syncFeed(id);
@@ -296,13 +300,21 @@
           // Preserve feed sync toast even if background reload fails.
         }
       }
+    } catch {
+      // Ensure unexpected sync rejections do not prevent focus restoration.
     } finally {
       refreshing = null;
+      await tick();
+      focusGuard.retain([
+        () => findElementById(`status-feed-link-${id}`),
+        () => findElementById('main-content'),
+      ]);
     }
   }
 
-  async function handleRetryFailedCrawls() {
-    if (retryingCrawls) return;
+  async function handleRetryFailedCrawls(trigger?: HTMLElement | null) {
+    if (retryingCrawls || !pageData.crawl?.retryableFailedCount) return;
+    const focusGuard = createFocusGuard(trigger);
     retryingCrawls = true;
     try {
       const queued = await retryFailedCrawls();
@@ -313,13 +325,18 @@
           // Preserve retry toast even if background reload fails.
         }
       }
+    } catch {
+      // Ensure unexpected crawl retry rejections do not prevent focus restoration.
     } finally {
       retryingCrawls = false;
+      await tick();
+      focusGuard.retain(() => findElementById('main-content'));
     }
   }
 
-  async function handleRetryFailedJevJobs() {
+  async function handleRetryFailedJevJobs(trigger?: HTMLElement | null) {
     if (retryingJev) return;
+    const focusGuard = createFocusGuard(trigger);
     retryingJev = true;
     jevRetryMessage = '';
     jevRetryFailed = false;
@@ -359,6 +376,8 @@
           : 'Could not retry failed ranking jobs.';
     } finally {
       retryingJev = false;
+      await tick();
+      focusGuard.retain(() => findElementById('main-content'));
     }
   }
 </script>
@@ -478,7 +497,11 @@
       {@const displayErrorCount = Math.max(1, Number(feed.error_count || 0))}
       <li class="flex items-center justify-between gap-3 py-3 text-sm">
         <div class="min-w-0 break-words">
-          <a class="underline" href="/feeds/{feed.id}">
+          <a
+            id="status-feed-link-{feed.id}"
+            class="underline"
+            href="/feeds/{feed.id}"
+          >
             {feed.title || 'Untitled feed'}
           </a>
           <p class="text-error-300">
@@ -487,15 +510,15 @@
               : 'attempts'}{feed.last_error ? ` · ${feed.last_error}` : ''}
           </p>
         </div>
-        <button
-          type="button"
-          class="btn preset-filled-surface-200-800"
+        <SpinnerButton
+          baseClass="btn preset-filled-surface-200-800"
           aria-label="Retry {feed.title || 'Untitled feed'}"
-          disabled={refreshing !== null}
-          onclick={() => retryFeed(feed.id)}
-        >
-          {refreshing === feed.id ? 'Queuing…' : 'Retry'}
-        </button>
+          busy={refreshing === feed.id}
+          ariaDisabled={refreshing !== null}
+          label="Retry"
+          busyLabel="Queuing…"
+          onclick={(event) => void retryFeed(feed.id, event.currentTarget)}
+        />
       </li>
     {/each}
   </ul>
@@ -510,7 +533,11 @@
       >
         <div class="min-w-0 break-words">
           <div class="flex flex-wrap items-center gap-2">
-            <a class="underline" href="/feeds/{feed.id}">
+            <a
+              id="status-feed-link-{feed.id}"
+              class="underline"
+              href="/feeds/{feed.id}"
+            >
               {feed.title || 'Untitled feed'}
             </a>
             <span
@@ -560,15 +587,15 @@
             >
               Open settings
             </a>
-            <button
-              type="button"
-              class="btn preset-filled-surface-200-800"
+            <SpinnerButton
+              baseClass="btn preset-filled-surface-200-800"
               aria-label="Retry {feed.title || 'Untitled feed'}"
-              disabled={refreshing !== null}
-              onclick={() => retryFeed(feed.id)}
-            >
-              {refreshing === feed.id ? 'Queuing…' : 'Retry'}
-            </button>
+              busy={refreshing === feed.id}
+              ariaDisabled={refreshing !== null}
+              label="Retry"
+              busyLabel="Queuing…"
+              onclick={(event) => void retryFeed(feed.id, event.currentTarget)}
+            />
           {/if}
         </div>
       </li>
@@ -586,19 +613,16 @@
         <span class="mr-3">{pageData.crawl.counts.completed} completed</span>
         <span>{pageData.crawl.counts.failed} failed</span>
       </p>
-      <button
-        type="button"
-        class="btn preset-filled-surface-200-800 px-3 py-1.5 text-xs"
-        disabled={retryingCrawls || pageData.crawl.retryableFailedCount === 0}
-        aria-busy={retryingCrawls}
-        onclick={handleRetryFailedCrawls}
-      >
-        {retryingCrawls
-          ? 'Queuing crawl retries…'
-          : pageData.crawl.retryableFailedCount > 0
-            ? `Retry failed crawls (${pageData.crawl.retryableFailedCount})`
-            : 'Retry failed crawls'}
-      </button>
+      <SpinnerButton
+        baseClass="btn preset-filled-surface-200-800 px-3 py-1.5 text-xs"
+        busy={retryingCrawls}
+        ariaDisabled={pageData.crawl.retryableFailedCount === 0}
+        label={pageData.crawl.retryableFailedCount > 0
+          ? `Retry failed crawls (${pageData.crawl.retryableFailedCount})`
+          : 'Retry failed crawls'}
+        busyLabel="Queuing crawl retries…"
+        onclick={(event) => void handleRetryFailedCrawls(event.currentTarget)}
+      />
     </div>
     <p style="color: var(--color-surface-300);">
       Publisher full-text crawls run separately from feed polling so extraction
@@ -810,20 +834,17 @@
           <span class="text-surface-300">No queued ranking jobs</span>
         {/if}
       </p>
-      <button
-        type="button"
+      <SpinnerButton
         id="retry-failed-jev-jobs"
-        class="btn preset-filled-surface-200-800 px-3 py-1.5 text-xs"
-        disabled={retryingJev || retryableJevCount === 0}
-        aria-busy={retryingJev}
-        onclick={handleRetryFailedJevJobs}
-      >
-        {retryingJev
-          ? 'Queuing ranking retries…'
-          : retryableJevCount > 0
-            ? `Retry failed ranking jobs (${retryableJevCount})`
-            : 'Retry failed ranking jobs'}
-      </button>
+        baseClass="btn preset-filled-surface-200-800 px-3 py-1.5 text-xs"
+        busy={retryingJev}
+        ariaDisabled={retryableJevCount === 0}
+        label={retryableJevCount > 0
+          ? `Retry failed ranking jobs (${retryableJevCount})`
+          : 'Retry failed ranking jobs'}
+        busyLabel="Queuing ranking retries…"
+        onclick={(event) => void handleRetryFailedJevJobs(event.currentTarget)}
+      />
     </div>
     {#if jevRetryMessage}
       <p

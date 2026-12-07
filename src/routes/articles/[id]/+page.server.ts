@@ -45,6 +45,7 @@ import {
   getServerStateWatermark,
   verifyClientStateAnchor,
 } from '#lib/server/article-state.ts';
+import { consumePostLoginReaderReturn } from '#lib/server/auth/session.ts';
 import { getReadingCheckpoint } from '#lib/server/interactions.ts';
 import { fetchArchivedArticle, isGarbageContent } from '#lib/server/archive.ts';
 import { wakePoller } from '#lib/server/poller.ts';
@@ -390,6 +391,40 @@ async function resolveAppModeCrawl(
   };
 }
 
+const RECENT_READER_LOAD_TTL_MS = 6 * 60 * 60 * 1000;
+const MAX_RECENT_READER_LOADS = 2_000;
+const recentReaderLoads = new Map<string, number>();
+
+function recordRecentReaderLoad(key: string, nowMs: number): void {
+  for (const [entryKey, loadedAt] of recentReaderLoads) {
+    if (nowMs - loadedAt > RECENT_READER_LOAD_TTL_MS) {
+      recentReaderLoads.delete(entryKey);
+    }
+  }
+  recentReaderLoads.delete(key);
+  recentReaderLoads.set(key, nowMs);
+  while (recentReaderLoads.size > MAX_RECENT_READER_LOADS) {
+    const oldestKey = recentReaderLoads.keys().next().value;
+    if (oldestKey === undefined) break;
+    recentReaderLoads.delete(oldestKey);
+  }
+}
+
+function resolveSameOriginRefererPathname(
+  request: Request | undefined,
+  currentOrigin: string,
+): string | null {
+  const rawReferer = request?.headers?.get?.('referer');
+  if (!rawReferer) return null;
+  try {
+    const parsed = new URL(rawReferer);
+    if (parsed.origin !== currentOrigin) return null;
+    return parsed.pathname;
+  } catch {
+    return null;
+  }
+}
+
 export const load: PageServerLoad = async ({
   params,
   locals,
@@ -453,8 +488,31 @@ export const load: PageServerLoad = async ({
         rawFrom,
       );
 
+  const nowMs = Date.now();
+  const readerLoadKey = `${locals.sessionId}:${params.id}:${Number(article.created_at ?? 0)}`;
+  const loadedAt = recentReaderLoads.get(readerLoadKey);
+  const wasLoadedInSession =
+    loadedAt !== undefined && nowMs - loadedAt <= RECENT_READER_LOAD_TTL_MS;
+  const refererPathname = resolveSameOriginRefererPathname(request, url.origin);
+  const consumedPostLoginGate = consumePostLoginReaderReturn(
+    locals.sessionId,
+    params.id,
+    nowMs,
+  );
+  const isSameArticleDataRefresh =
+    Boolean(isDataRequest) &&
+    (refererPathname !== null
+      ? refererPathname === url.pathname || refererPathname === '/login'
+      : wasLoadedInSession && Number(article.state_version ?? 0) > 0);
+  const shouldSkipPassiveOpen =
+    url.searchParams.get('skipOpen') === '1' ||
+    consumedPostLoginGate ||
+    isSameArticleDataRefresh;
+  recordRecentReaderLoad(readerLoadKey, nowMs);
+
   const wasOpenable =
     !article.saved &&
+    !shouldSkipPassiveOpen &&
     !article.read &&
     !article.hidden &&
     !article.rejected &&
