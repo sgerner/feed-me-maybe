@@ -1,11 +1,22 @@
-import { globSync, readFileSync } from 'node:fs';
+import { existsSync, globSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
+import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
-import vitestConfig, { SERIAL_TIMING_TESTS } from '../vitest.config.ts';
+import vitestConfig, {
+  BASE_PROJECT_EXCLUDES,
+  SERIAL_TIMING_TESTS,
+} from '../vitest.config.ts';
 
 const repoRoot = path.resolve(import.meta.dirname, '..');
 const GUARDRAIL_TEST_REL_PATH = 'scripts/vitest-config.test.ts';
 const PERFORMANCE_NOW_CALL = 'performance.now(';
+const REQUIRED_PROJECT_EXCLUDES = [
+  '**/node_modules/**',
+  '**/.git/**',
+  '**/dist/**',
+  '**/.wrangler/**',
+  '**/.venv/**',
+];
 
 interface ResolvedInlineProject {
   extends?: boolean;
@@ -22,7 +33,7 @@ interface ResolvedInlineProject {
   };
 }
 
-function getInlineProjects(): Map<string, ResolvedInlineProject> {
+function getRootConfig() {
   if (
     typeof vitestConfig !== 'object' ||
     vitestConfig === null ||
@@ -32,8 +43,11 @@ function getInlineProjects(): Map<string, ResolvedInlineProject> {
       'Expected vitest.config.ts to export a plain config object',
     );
   }
+  return vitestConfig;
+}
 
-  const rawProjects = vitestConfig.test?.projects ?? [];
+function getInlineProjects(): Map<string, ResolvedInlineProject> {
+  const rawProjects = getRootConfig().test?.projects ?? [];
   const projects = new Map<string, ResolvedInlineProject>();
 
   for (const entry of rawProjects) {
@@ -80,7 +94,26 @@ function matchingProjectNames(
   return matches;
 }
 
-function discoverWorkspaceTestFiles(): string[] {
+function getSharedProjectExcludes(
+  projects: Map<string, ResolvedInlineProject>,
+): string[] {
+  const rootExcludes = getRootConfig().test?.exclude ?? [];
+  const inlineProjects = [...projects.values()];
+  if (inlineProjects.length === 0) {
+    return [];
+  }
+  return BASE_PROJECT_EXCLUDES.filter(
+    (pattern) =>
+      rootExcludes.includes(pattern) &&
+      inlineProjects.every((project) =>
+        (project.test.exclude ?? []).includes(pattern),
+      ),
+  );
+}
+
+function discoverWorkspaceTestFiles(
+  projects: Map<string, ResolvedInlineProject>,
+): string[] {
   return globSync(
     [
       'src/**/*.{test,spec}.{js,ts}',
@@ -89,26 +122,42 @@ function discoverWorkspaceTestFiles(): string[] {
     ],
     {
       cwd: repoRoot,
-      exclude: ['**/node_modules/**', '**/dist/**', '**/.wrangler/**'],
+      exclude: getSharedProjectExcludes(projects),
     },
   )
     .map((relPath) => relPath.replaceAll('\\', '/'))
     .sort();
 }
 
+function stripComments(source: string, fileName = 'suite.test.ts'): string {
+  return ts.transpileModule(source, {
+    fileName,
+    compilerOptions: {
+      target: ts.ScriptTarget.ESNext,
+      module: ts.ModuleKind.ESNext,
+      verbatimModuleSyntax: true,
+      removeComments: true,
+    },
+  }).outputText;
+}
+
+function containsPerformanceNowCall(
+  source: string,
+  fileName = 'suite.test.ts',
+): boolean {
+  if (!source.includes('performance')) {
+    return false;
+  }
+  return stripComments(source, fileName).includes(PERFORMANCE_NOW_CALL);
+}
+
+function isGlobPattern(entry: string): boolean {
+  return /[*?{}]/.test(entry);
+}
+
 describe('vitest.config.ts serial timing project isolation', () => {
   it('configures node-serial with fileParallelism: false, groupOrder after node and dom, and >=15_000ms timeouts', () => {
-    if (
-      typeof vitestConfig !== 'object' ||
-      vitestConfig === null ||
-      'then' in vitestConfig
-    ) {
-      throw new Error(
-        'Expected vitest.config.ts to export a plain config object',
-      );
-    }
-
-    const rootTest = vitestConfig.test;
+    const rootTest = getRootConfig().test;
     expect(rootTest?.testTimeout).toBeGreaterThanOrEqual(15_000);
     expect(rootTest?.hookTimeout).toBeGreaterThanOrEqual(15_000);
 
@@ -145,9 +194,62 @@ describe('vitest.config.ts serial timing project isolation', () => {
     }
   });
 
+  it('applies default and scratch directory exclusions across root, node, dom, and node-serial', () => {
+    const rootExcludes = getRootConfig().test?.exclude ?? [];
+    const projects = getInlineProjects();
+
+    expect(BASE_PROJECT_EXCLUDES).toEqual(
+      expect.arrayContaining(REQUIRED_PROJECT_EXCLUDES),
+    );
+    expect(rootExcludes).toEqual(
+      expect.arrayContaining(REQUIRED_PROJECT_EXCLUDES),
+    );
+
+    for (const projectName of ['node', 'dom', 'node-serial']) {
+      const project = projects.get(projectName);
+      expect(project).toBeDefined();
+      expect(project!.test.exclude ?? []).toEqual(
+        expect.arrayContaining(REQUIRED_PROJECT_EXCLUDES),
+      );
+    }
+
+    const syntheticIgnoredPaths = [
+      'node_modules/pkg/index.test.js',
+      'src/node_modules/pkg/example.test.ts',
+      'src/node_modules/pkg/example.dom.test.ts',
+      'src/node_modules/pkg/example.timing.test.ts',
+      '.git/hooks/pre-commit.test.js',
+      'src/.git/hooks/example.test.ts',
+      'src/.git/hooks/example.dom.test.ts',
+      'scripts/.git/hooks/example.timing.test.ts',
+      'dist/reddit-proxy/index.test.js',
+      'reddit-proxy/dist/reddit-proxy/worker.test.js',
+      'src/dist/Component.dom.test.ts',
+      'reddit-proxy/dist/reddit-proxy/worker.timing.test.js',
+      '.wrangler/tmp/bundle.test.js',
+      'reddit-proxy/.wrangler/tmp/bundle.test.js',
+      'src/.wrangler/tmp/Component.dom.test.ts',
+      'reddit-proxy/.wrangler/tmp/bundle.timing.test.js',
+      '.venv/lib/python3.12/site-packages/pkg.test.js',
+      'scripts/.venv/lib/python3.12/site-packages/pkg.test.js',
+      'src/.venv/lib/Component.dom.test.ts',
+      'scripts/.venv/lib/python3.12/site-packages/pkg.timing.test.ts',
+    ];
+
+    for (const syntheticPath of syntheticIgnoredPaths) {
+      expect({
+        syntheticPath,
+        matched: matchingProjectNames(syntheticPath, projects),
+      }).toEqual({
+        syntheticPath,
+        matched: [],
+      });
+    }
+  });
+
   it('assigns every workspace test file to exact one project and isolates all performance.now() suites in node-serial', () => {
     const projects = getInlineProjects();
-    const testFiles = discoverWorkspaceTestFiles();
+    const testFiles = discoverWorkspaceTestFiles(projects);
 
     expect(testFiles).toContain(GUARDRAIL_TEST_REL_PATH);
     expect(matchingProjectNames(GUARDRAIL_TEST_REL_PATH, projects)).toEqual([
@@ -165,26 +267,131 @@ describe('vitest.config.ts serial timing project isolation', () => {
     const timingSuites = testFiles
       .filter((relPath) => relPath !== GUARDRAIL_TEST_REL_PATH)
       .filter((relPath) =>
-        readFileSync(path.join(repoRoot, relPath), 'utf8').includes(
-          PERFORMANCE_NOW_CALL,
+        containsPerformanceNowCall(
+          readFileSync(path.join(repoRoot, relPath), 'utf8'),
+          relPath,
         ),
       );
 
-    expect(timingSuites).toEqual([
-      'src/lib/components/RedditComments.test.ts',
-      'src/lib/server/archive.test.ts',
-      'src/lib/server/feed/fetcher.test.ts',
-      'src/lib/server/feed/resume.test.ts',
-      'src/lib/server/normalization.test.ts',
-      'src/lib/server/preferences.test.ts',
-      'src/lib/server/sources/reddit.test.ts',
-      'src/lib/utils/article-images.test.ts',
-      'src/lib/utils/format.test.ts',
-    ]);
+    expect(timingSuites.length).toBeGreaterThan(0);
 
     for (const relPath of timingSuites) {
-      expect(matchingProjectNames(relPath, projects)).toEqual(['node-serial']);
+      expect({
+        relPath,
+        matched: matchingProjectNames(relPath, projects),
+      }).toEqual({
+        relPath,
+        matched: ['node-serial'],
+      });
     }
+
+    const literalSerialPaths = SERIAL_TIMING_TESTS.filter(
+      (entry) => !isGlobPattern(entry),
+    );
+    expect(literalSerialPaths.length).toBeGreaterThan(0);
+
+    for (const relPath of literalSerialPaths) {
+      const fullPath = path.join(repoRoot, relPath);
+      expect(
+        existsSync(fullPath) && statSync(fullPath).isFile(),
+        `Expected SERIAL_TIMING_TESTS entry "${relPath}" to exist on disk`,
+      ).toBe(true);
+      expect({
+        relPath,
+        matched: matchingProjectNames(relPath, projects),
+      }).toEqual({
+        relPath,
+        matched: ['node-serial'],
+      });
+    }
+  });
+
+  it('strips comments before scanning for performance.now( while preserving template expressions, regex literals, and real calls', () => {
+    // Line comments (including trailing comments after URLs containing //)
+    expect(
+      containsPerformanceNowCall('// Measure latency with performance.now()\n'),
+    ).toBe(false);
+    expect(
+      containsPerformanceNowCall(
+        'const url = "https://example.com/a//b"; // performance.now()\n',
+      ),
+    ).toBe(false);
+    expect(
+      containsPerformanceNowCall(
+        'const url = "https://example.com/a//b"; // comment\nconst t0 = performance.now();\n',
+      ),
+    ).toBe(true);
+
+    // Block comments and JSDoc comments
+    expect(
+      containsPerformanceNowCall('/* performance.now() */\nconst value = 1;\n'),
+    ).toBe(false);
+    expect(
+      containsPerformanceNowCall(
+        '/**\n * Avoid wall-clock performance.now() assertions in parallel suites.\n */\nexport function helper(): number {\n  return 42;\n}\n',
+      ),
+    ).toBe(false);
+    expect(
+      containsPerformanceNowCall(
+        'const t0 = performance /* inline comment */ .now /* call */ ();\n',
+      ),
+    ).toBe(true);
+
+    // Template expressions
+    expect(
+      containsPerformanceNowCall(
+        'const label = `elapsed: ${/* performance.now() */ 0}ms`;\n',
+      ),
+    ).toBe(false);
+    expect(
+      containsPerformanceNowCall(
+        'const label = `elapsed: ${\n  // performance.now()\n  0\n}ms`;\n',
+      ),
+    ).toBe(false);
+    expect(
+      containsPerformanceNowCall(
+        'const label = `elapsed: ${performance.now()}ms`;\n',
+      ),
+    ).toBe(true);
+
+    // Regex literals
+    expect(
+      containsPerformanceNowCall(
+        String.raw`const urlPattern = /https:\/\/example\.com/; // performance.now()`,
+      ),
+    ).toBe(false);
+    expect(
+      containsPerformanceNowCall(
+        String.raw`const escapedCallPattern = /performance\.now\(/;`,
+      ),
+    ).toBe(false);
+    expect(
+      containsPerformanceNowCall(
+        String.raw`const fakeBlockOpen = /\/\*not-a-comment/; const t0 = performance.now();`,
+      ),
+    ).toBe(true);
+    expect(
+      containsPerformanceNowCall(
+        String.raw`const slashClass = /[/*]/; const t0 = performance.now();`,
+      ),
+    ).toBe(true);
+
+    // Real performance.now( calls across .ts and .js suites
+    expect(containsPerformanceNowCall('const start = performance.now();')).toBe(
+      true,
+    );
+    expect(
+      containsPerformanceNowCall('const start = performance.now ();'),
+    ).toBe(true);
+    expect(
+      containsPerformanceNowCall(
+        '// performance.now()\nconst start = performance.now();',
+        'suite.test.js',
+      ),
+    ).toBe(true);
+    expect(
+      containsPerformanceNowCall('// performance.now()', 'suite.test.js'),
+    ).toBe(false);
   });
 
   it('routes *.timing.{test,spec}.{js,ts} to node-serial while keeping *.dom.{test,spec}.{js,ts} strictly in dom', () => {
