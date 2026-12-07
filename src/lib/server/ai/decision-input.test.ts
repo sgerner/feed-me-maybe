@@ -276,4 +276,51 @@ describe('experimental Jev decision inputs', () => {
       },
     });
   });
+
+  it('sanitizes fallback feed URLs in preferred_sources, avoided_sources, and candidate.source while preserving non-URL titles', () => {
+    const state = makeState();
+    const creds = ['subscriber', 'tokenPass99'].join(':');
+    const rawPreferredUrl = `https://${creds}@private.example.com/preferred.xml?auth=pref_tok_1#top`;
+    const rawAvoidedUrl = `feed:https://${creds}@noisy.example.com/avoided.xml?access_token=avoid_tok_2#sec`;
+    const rawCandidateUrl = `https://${creds}@candidate.example.com/feed.rss?sig=cand_sig_3#item`;
+
+    state.reader_profile.preferred_sources = [
+      { source: rawPreferredUrl, interactions: 5 },
+      { source: 'Human Title: Q&A? #1', interactions: 3 },
+    ];
+    state.reader_profile.avoided_sources = [
+      { source: rawAvoidedUrl, interactions: 2 },
+    ];
+    state.candidate.source = rawCandidateUrl;
+    const snapshot = structuredClone(state);
+
+    const safe = buildSafeDecisionInput(state);
+    const variants = buildDecisionInputVariants(state);
+
+    expect(state).toEqual(snapshot);
+    expect(safe.reader_profile.preferred_sources).toEqual([
+      { source: 'https://private.example.com/preferred.xml', interactions: 5 },
+      { source: 'Human Title: Q&A? #1', interactions: 3 },
+    ]);
+    expect(safe.reader_profile.avoided_sources).toEqual([
+      {
+        source: 'feed:https://noisy.example.com/avoided.xml',
+        interactions: 2,
+      },
+    ]);
+    expect(safe.candidate.source).toBe(
+      'https://candidate.example.com/feed.rss',
+    );
+
+    for (const variant of Object.values(variants)) {
+      const serialized = JSON.stringify(variant);
+      expect(serialized).not.toContain('tokenPass99');
+      expect(serialized).not.toContain('pref_tok_1');
+      expect(serialized).not.toContain('avoid_tok_2');
+      expect(serialized).not.toContain('cand_sig_3');
+      expect(variant.candidate.source).toBe(
+        'https://candidate.example.com/feed.rss',
+      );
+    }
+  });
 });

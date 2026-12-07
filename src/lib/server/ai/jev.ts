@@ -24,6 +24,7 @@ import {
   buildSafeDecisionInput,
   JEV_DECISION_QUESTIONS,
 } from '#lib/server/ai/decision-input.ts';
+import { redactSecrets, sanitizeOutboundUrl } from '#lib/server/ai/redact.ts';
 import {
   getRankingProviderSnapshot,
   type RankingProvider,
@@ -370,11 +371,11 @@ function getReaderProfile(): Record<string, unknown> {
     positive_preferences: positivePreferences,
     negative_preferences: negativePreferences,
     preferred_sources: sourceRows.map((row) => ({
-      source: compactText(row.source, 100),
+      source: compactText(sanitizeOutboundUrl(row.source), 100),
       interactions: Number(row.interaction_count || 0),
     })),
     avoided_sources: avoidedSourceRows.map((row) => ({
-      source: compactText(row.source, 100),
+      source: compactText(sanitizeOutboundUrl(row.source), 100),
       interactions: Number(row.interaction_count || 0),
     })),
   };
@@ -435,7 +436,7 @@ function buildState(article: ArticleJevRow): Record<string, unknown> {
       candidate: {
         title: compactText(article.title, 240),
         author: compactText(article.author, 120),
-        source: compactText(article.feed_title, 120),
+        source: compactText(sanitizeOutboundUrl(article.feed_title || ''), 120),
         source_category: compactText(article.feed_category, 80),
         summary: compactText(
           (hasReadyAnalysis && article.ai_summary) || article.summary,
@@ -455,10 +456,15 @@ function buildState(article: ArticleJevRow): Record<string, unknown> {
   );
 }
 
-function truncateError(error: unknown): string {
+function truncateError(
+  error: unknown,
+  extraSecrets: Array<string | null | undefined> = [],
+): string {
   const message = error instanceof Error ? error.message : String(error);
+  const redacted = redactSecrets(message, extraSecrets);
   return (
-    message.replace(/\s+/g, ' ').trim().slice(0, 500) || 'Unknown ranking error'
+    redacted.replace(/\s+/g, ' ').trim().slice(0, 500) ||
+    'Unknown ranking error'
   );
 }
 
@@ -668,7 +674,7 @@ async function scoreArticleWithJevInternal(
         }
       : null;
   } catch (error) {
-    const message = truncateError(error);
+    const message = truncateError(error, [apiKey]);
     const recordError = db
       .transaction(() => {
         const currentRevision = getRankingFeedbackRevision();
