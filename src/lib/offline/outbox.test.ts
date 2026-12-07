@@ -2257,12 +2257,12 @@ describe('offline mutation outbox', () => {
           offlineSteps: [{ type: 'boost' }, { type: 'unthumbs_up' }],
           expectedCompacted: ['restore', 'unthumbs_up'],
         },
-        // 2a. [thumbs_up, unthumbs_up] on rejected article (unrejects + unhides)
+        // 2a. [thumbs_up, unthumbs_up] -> [restore, unthumbs_up] on rejected article (unrejects + unhides without keeping positive vote)
         {
           id: 'seq-2a-thumbs-up-unthumbs-up-rejected',
           seedActions: [{ action: 'reject' }],
           offlineSteps: [{ type: 'thumbs_up' }, { type: 'unthumbs_up' }],
-          expectedCompacted: ['thumbs_up', 'unthumbs_up'],
+          expectedCompacted: ['restore', 'unthumbs_up'],
         },
         // 2b. [thumbs_up, unthumbs_up] on manually hidden article (preserves manual hide)
         {
@@ -2315,6 +2315,16 @@ describe('offline mutation outbox', () => {
             { type: 'unread' },
           ],
           expectedCompacted: ['unread'],
+        },
+        {
+          id: 'seq-open-unread-read',
+          seedActions: [],
+          offlineSteps: [
+            { type: 'open', hideOnOpen: true },
+            { type: 'unread' },
+            { type: 'read' },
+          ],
+          expectedCompacted: ['read'],
         },
         {
           id: 'seq-open-thumbs-down',
@@ -2406,7 +2416,7 @@ describe('offline mutation outbox', () => {
 
       // Clear seed user_interactions for clean webhook/preference verification on rewritten sequences
       db.prepare(
-        `DELETE FROM user_interactions WHERE article_id IN ('seq-1-boost-unthumbs-up', 'seq-6a-thumbs-down-restore', 'seq-6b-thumbs-down-unhide')`,
+        `DELETE FROM user_interactions WHERE article_id IN ('seq-1-boost-unthumbs-up', 'seq-2a-thumbs-up-unthumbs-up-rejected', 'seq-6a-thumbs-down-restore', 'seq-6b-thumbs-down-unhide')`,
       ).run();
 
       await cacheArticles('test-user', initialCached);
@@ -2512,10 +2522,10 @@ describe('offline mutation outbox', () => {
         });
       }
 
-      // Verify [boost, unthumbs_up] -> [restore, unthumbs_up] emitted zero positive vote interactions
+      // Verify [boost|thumbs_up, unthumbs_up] -> [restore, unthumbs_up] on rejected stories emitted zero positive vote interactions
       const boostUnthumbsInteractions = db
         .prepare(
-          `SELECT interaction_type FROM user_interactions WHERE article_id = 'seq-1-boost-unthumbs-up'`,
+          `SELECT interaction_type FROM user_interactions WHERE article_id IN ('seq-1-boost-unthumbs-up', 'seq-2a-thumbs-up-unthumbs-up-rejected')`,
         )
         .all() as Array<{ interaction_type: string }>;
       expect(
@@ -2525,6 +2535,13 @@ describe('offline mutation outbox', () => {
             row.interaction_type === 'thumbs_up',
         ),
       ).toEqual([]);
+
+      // Verify [open(hideOnOpen: true), unread, read] -> [read] leaves read = 1 and hidden = 0
+      expect(getArticleState('seq-open-unread-read')).toMatchObject({
+        read: true,
+        hidden: false,
+        rejected: false,
+      });
 
       // Verify [thumbs_down, restore|unhide] -> [unthumbs_up, restore|unhide] emitted zero negative vote interactions
       const thumbsDownRestoreInteractions = db
@@ -3060,5 +3077,489 @@ describe('offline mutation outbox', () => {
     );
 
     expect(await getCachedArticles('test-user')).toEqual([]);
+  });
+
+  it('suppresses companion restore when a newer hide or thumbs_down exists and collapses queued thumbs_down -> thumbs_up -> unthumbs_up to restore + unthumbs_up', () => {
+    const compacted = coalesceMutations([
+      mutation(1, 'art-boost-hide', 'boost'),
+      mutation(2, 'art-boost-hide', 'hide'),
+      mutation(3, 'art-boost-hide', 'unthumbs_up'),
+      mutation(4, 'art-td-tu-un', 'thumbs_down'),
+      mutation(5, 'art-td-tu-un', 'thumbs_up'),
+      mutation(6, 'art-td-tu-un', 'unthumbs_up'),
+      mutation(7, 'art-td-tu-hide-un', 'thumbs_down'),
+      mutation(8, 'art-td-tu-hide-un', 'thumbs_up'),
+      mutation(9, 'art-td-tu-hide-un', 'hide'),
+      mutation(10, 'art-td-tu-hide-un', 'unthumbs_up'),
+      mutation(11, 'art-open-unread-read', 'open', { hideOnOpen: true }),
+      mutation(12, 'art-open-unread-read', 'unread'),
+      mutation(13, 'art-open-unread-read', 'read'),
+    ]);
+
+    expect(compacted.map((item) => `${item.articleId}:${item.type}`)).toEqual([
+      'art-boost-hide:hide',
+      'art-boost-hide:unthumbs_up',
+      'art-td-tu-un:restore',
+      'art-td-tu-un:unthumbs_up',
+      'art-td-tu-hide-un:hide',
+      'art-td-tu-hide-un:unthumbs_up',
+      'art-open-unread-read:read',
+    ]);
+  });
+
+  it('inherits blockedStatus: 401 across dedupe groups and onto companion replacements while preserving needsSignIn: true', async () => {
+    const crossGroupPairs: Array<{
+      id: string;
+      initial: OfflineMutationType;
+      replacement: OfflineMutationType;
+      expectedTypes: OfflineMutationType[];
+    }> = [
+      {
+        id: 'auth-td-to-tu',
+        initial: 'thumbs_down',
+        replacement: 'thumbs_up',
+        expectedTypes: ['thumbs_up'],
+      },
+      {
+        id: 'auth-hide-to-boost',
+        initial: 'hide',
+        replacement: 'boost',
+        expectedTypes: ['boost'],
+      },
+      {
+        id: 'auth-tu-to-td',
+        initial: 'thumbs_up',
+        replacement: 'thumbs_down',
+        expectedTypes: ['thumbs_down'],
+      },
+      {
+        id: 'auth-read-to-open',
+        initial: 'read',
+        replacement: 'open',
+        expectedTypes: ['open'],
+      },
+      {
+        id: 'auth-boost-to-unthumbs',
+        initial: 'boost',
+        replacement: 'unthumbs_up',
+        expectedTypes: ['restore', 'unthumbs_up'],
+      },
+      {
+        id: 'auth-td-to-restore',
+        initial: 'thumbs_down',
+        replacement: 'restore',
+        expectedTypes: ['unthumbs_up', 'restore'],
+      },
+    ];
+
+    for (const pair of crossGroupPairs) {
+      memory.reset();
+      await enqueueOfflineMutation('test-user', {
+        articleId: pair.id,
+        type: pair.initial,
+        queuedAt: 1_000,
+        blockedStatus: 401,
+        lastError: 'Session expired',
+      });
+      expect((await getOfflineSyncStatus('test-user')).needsSignIn).toBe(true);
+
+      await enqueueOfflineMutation('test-user', {
+        articleId: pair.id,
+        type: pair.replacement,
+        ...(pair.replacement === 'open' ? { hideOnOpen: true } : {}),
+        queuedAt: 2_000,
+      });
+
+      const stored = await getOfflineMutations('test-user');
+      expect(stored.map((item) => item.type)).toEqual(pair.expectedTypes);
+      for (const item of stored) {
+        expect(item).toMatchObject({
+          state: 'blocked',
+          blockedStatus: 401,
+          lastError: 'Session expired',
+        });
+      }
+      expect(await getOfflineSyncStatus('test-user')).toMatchObject({
+        state: 'blocked',
+        needsSignIn: true,
+        pendingCount: 0,
+      });
+    }
+  });
+
+  it('reconciles dismissed conflicted save and unsave mutations online against SQLite (including bookmarks beyond SAVED_ARTICLE_LIMIT = 100) and retains confirmed server bookmarks on programmatic offline dismissal', async () => {
+    const { createTestDb } = await import('#lib/server/db/test-db.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { applyArticleState } = await import('#lib/server/article-state.ts');
+    const { POST: postInteractions } =
+      await import('../../routes/api/interactions/+server');
+    const { GET: getOfflineArticles, POST: postOfflineArticles } =
+      await import('../../routes/api/offline/articles/+server');
+    const { cacheArticles, cacheOfflineSnapshot, getCachedSavedArticles } =
+      await import('./store');
+    const { clearOnlineSaves } = await import('./online-saves');
+
+    clearOnlineSaves();
+    const testDb = createTestDb('feed-me-maybe-outbox-dismiss-reconcile-');
+    try {
+      const db = getDb();
+      const baseTime = Date.now() - 200_000;
+      db.prepare(
+        'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+      ).run(
+        'feed-dismiss-105',
+        'https://example.com/dismiss-105.xml',
+        'Dismiss 105 Feed',
+        baseTime,
+        baseTime,
+      );
+      const insertArt = db.prepare(
+        `INSERT INTO articles
+          (id, feed_id, url, title, saved, saved_at, fetched_at, created_at, updated_at)
+         VALUES (?, 'feed-dismiss-105', ?, ?, ?, ?, ?, ?, ?)`,
+      );
+
+      // Seed 105 saved bookmarks on the server (exceeding SAVED_ARTICLE_LIMIT = 100).
+      // 'bm-105-oldest' has the oldest saved_at so GET /api/offline/articles omits it from savedArticles (top 100) while including it in savedArticleIds.
+      insertArt.run(
+        'bm-105-oldest',
+        'https://example.com/bm-105-oldest',
+        'Oldest Server Bookmark #105',
+        1,
+        baseTime + 1_000,
+        baseTime + 1_000,
+        baseTime + 1_000,
+        baseTime + 1_000,
+      );
+      for (let i = 1; i <= 104; i += 1) {
+        insertArt.run(
+          `bm-${i}`,
+          `https://example.com/bm-${i}`,
+          `Bookmark ${i}`,
+          1,
+          baseTime + 10_000 + i * 100,
+          baseTime + 10_000 + i * 100,
+          baseTime + 10_000 + i * 100,
+          baseTime + 10_000 + i * 100,
+        );
+      }
+      // Also seed an unsaved article whose offline save will conflict with a newer server unsave
+      insertArt.run(
+        'art-server-unsaved',
+        'https://example.com/art-server-unsaved',
+        'Server Unsaved Story',
+        0,
+        null,
+        baseTime + 2_000,
+        baseTime + 2_000,
+        baseTime + 2_000,
+      );
+
+      const fetchImpl: typeof fetch = async (input, init) => {
+        const url = String(input);
+        if (url === '/api/interactions') {
+          return postInteractions({
+            request: new Request('http://localhost/api/interactions', init),
+            locals: { sessionId: 'sess-dismiss' },
+          } as never);
+        }
+        if (url.startsWith('/api/offline/articles')) {
+          if ((init?.method ?? 'GET').toUpperCase() === 'POST') {
+            return postOfflineArticles({
+              request: new Request(
+                'http://localhost/api/offline/articles',
+                init,
+              ),
+              locals: { sessionId: 'sess-dismiss' },
+            } as never);
+          }
+          return getOfflineArticles({
+            request: new Request('http://localhost/api/offline/articles', init),
+            url: new URL('http://localhost/api/offline/articles'),
+            locals: { sessionId: 'sess-dismiss' },
+          } as never);
+        }
+        throw new Error(`Unexpected fetch URL: ${url}`);
+      };
+
+      // Hydrate initial offline cache + seed 'bm-105-oldest' as a confirmed server bookmark in IndexedDB
+      const initialSnap = await (
+        await fetchImpl('/api/offline/articles')
+      ).json();
+      await cacheOfflineSnapshot('test-user', initialSnap);
+      await cacheArticles(
+        'test-user',
+        [
+          {
+            id: 'bm-105-oldest',
+            feed_id: 'feed-dismiss-105',
+            url: 'https://example.com/bm-105-oldest',
+            title: 'Oldest Server Bookmark #105',
+            saved: true,
+            saved_at: baseTime + 1_000,
+            local_only: false,
+            syncedServerStateAt: baseTime + 50_000,
+          },
+        ],
+        { savedArticles: 200 },
+      );
+
+      // 1. Programmatic offline dismissal: retains confirmed server bookmark while reverting local_only save with syncedServerStateAt == null
+      await cacheArticles(
+        'test-user',
+        [
+          {
+            id: 'local-only-draft-save',
+            feed_id: 'feed-dismiss-105',
+            url: 'https://example.com/local-only',
+            title: 'Local Only Unconfirmed Save',
+            saved: true,
+            local_only: true,
+            syncedServerStateAt: null,
+          },
+        ],
+        { savedArticles: 200 },
+      );
+      const now = Date.now();
+      memory.stores.get('outbox')!.set('blocked-confirmed-save', {
+        id: 'blocked-confirmed-save',
+        idempotencyKey: 'offline:blocked-confirmed-save',
+        scope: 'test-user',
+        articleId: 'bm-105-oldest',
+        type: 'save',
+        dedupeKey: 'bm-105-oldest:save',
+        sequence: 1,
+        queuedAt: now - 30_000,
+        attempts: 1,
+        nextAttemptAt: now,
+        state: 'conflict',
+        blockedStatus: 409,
+      });
+      memory.stores.get('outbox')!.set('blocked-local-only-save', {
+        id: 'blocked-local-only-save',
+        idempotencyKey: 'offline:blocked-local-only-save',
+        scope: 'test-user',
+        articleId: 'local-only-draft-save',
+        type: 'save',
+        dedupeKey: 'local-only-draft-save:save',
+        sequence: 2,
+        queuedAt: now - 29_000,
+        attempts: 1,
+        nextAttemptAt: now,
+        state: 'conflict',
+        blockedStatus: 409,
+      });
+
+      vi.stubGlobal('navigator', { onLine: false });
+      try {
+        const offlineDismiss = await dismissBlockedOfflineMutations(
+          'test-user',
+          { fetchImpl },
+        );
+        expect(offlineDismiss).toEqual({
+          dismissed: 2,
+          remaining: 0,
+          refreshed: false,
+        });
+        const savedAfterOfflineDismiss = new Set(
+          (await getCachedSavedArticles('test-user')).map((a) => a.id),
+        );
+        expect(savedAfterOfflineDismiss.has('bm-105-oldest')).toBe(true);
+        expect(savedAfterOfflineDismiss.has('local-only-draft-save')).toBe(
+          false,
+        );
+      } finally {
+        vi.unstubAllGlobals();
+      }
+
+      // 2. Online conflict dismissal:
+      // - User queued offline `unsave` on 'bm-105-oldest' AND offline `save` on 'art-server-unsaved' at staleQueuedAt
+      // - Server later re-saved 'bm-105-oldest' (keeping its old saved_at below top 100) and explicitly unsaved 'art-server-unsaved'
+      const staleQueuedAt = Date.now() - 20_000;
+      await enqueueOfflineMutation('test-user', {
+        articleId: 'bm-105-oldest',
+        type: 'unsave',
+        queuedAt: staleQueuedAt,
+      });
+      await enqueueOfflineMutation('test-user', {
+        articleId: 'art-server-unsaved',
+        type: 'save',
+        queuedAt: staleQueuedAt,
+      });
+
+      applyArticleState({ articleIds: ['bm-105-oldest'], action: 'unsave' });
+      applyArticleState({ articleIds: ['bm-105-oldest'], action: 'save' });
+      // Backdate saved_at on bm-105-oldest so it remains rank #105 (outside top-100 GET savedArticles) while keeping its newer interaction timestamp
+      db.prepare('UPDATE articles SET saved_at = ? WHERE id = ?').run(
+        baseTime + 1_000,
+        'bm-105-oldest',
+      );
+      applyArticleState({
+        articleIds: ['art-server-unsaved'],
+        action: 'save',
+      });
+      applyArticleState({
+        articleIds: ['art-server-unsaved'],
+        action: 'unsave',
+      });
+
+      const replay = await replayOfflineMutations('test-user', {
+        fetchImpl: async (input, init) => {
+          if (String(input).startsWith('/api/offline/articles')) {
+            return new Response(null, { status: 503 });
+          }
+          return fetchImpl(input, init);
+        },
+      });
+      expect(replay).toMatchObject({
+        state: 'blocked',
+        conflicts: 2,
+        remaining: 2,
+      });
+
+      // Before dismissal, optimistic local unsave had flipped bm-105-oldest to saved=false and optimistic save had art-server-unsaved as saved=true
+      const savedBeforeDismiss = new Set(
+        (await getCachedSavedArticles('test-user')).map((a) => a.id),
+      );
+      expect(savedBeforeDismiss.has('bm-105-oldest')).toBe(false);
+      expect(savedBeforeDismiss.has('art-server-unsaved')).toBe(true);
+
+      const onlineDismiss = await dismissBlockedOfflineMutations('test-user', {
+        fetchImpl,
+      });
+      expect(onlineDismiss).toEqual({
+        dismissed: 2,
+        remaining: 0,
+        refreshed: true,
+      });
+
+      const savedAfterOnlineDismiss = new Set(
+        (await getCachedSavedArticles('test-user')).map((a) => a.id),
+      );
+      expect(savedAfterOnlineDismiss.has('bm-105-oldest')).toBe(true);
+      expect(savedAfterOnlineDismiss.has('art-server-unsaved')).toBe(false);
+    } finally {
+      clearOnlineSaves();
+      testDb.cleanup();
+    }
+  });
+
+  it('prunes queued outbox mutations on DELETE /api/feeds/[id], leaves save-404-rollback unset on replay, and avoids false performLogout prompts', async () => {
+    const { createTestDb } = await import('#lib/server/db/test-db.ts');
+    const { getDb } = await import('#lib/server/db/index.ts');
+    const { DELETE: deleteFeed } =
+      await import('../../routes/api/feeds/[id]/+server');
+    const { POST: postInteractions } =
+      await import('../../routes/api/interactions/+server');
+    const { cacheArticles, syncOfflineFeedAction } = await import('./store');
+    const { performLogout } = await import('#lib/client/auth.ts');
+
+    const testDb = createTestDb('feed-me-maybe-single-feed-delete-outbox-');
+    try {
+      const db = getDb();
+      const now = Date.now();
+      db.prepare(
+        'INSERT INTO feeds (id, url, title, enabled, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)',
+      ).run(
+        'feed-to-delete',
+        'https://example.com/delete-me.xml',
+        'Delete Me',
+        now,
+        now,
+      );
+      db.prepare(
+        'INSERT INTO articles (id, feed_id, url, title, fetched_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      ).run(
+        'art-on-deleted-feed',
+        'feed-to-delete',
+        'https://example.com/art-del',
+        'Queued Save On Deleted Feed',
+        now,
+        now,
+        now,
+      );
+
+      await cacheArticles('test-user', [
+        {
+          id: 'art-on-deleted-feed',
+          feed_id: 'feed-to-delete',
+          url: 'https://example.com/art-del',
+          title: 'Queued Save On Deleted Feed',
+          saved: false,
+        },
+        {
+          id: 'art-cached-only-on-deleted-feed',
+          feed_id: 'feed-to-delete',
+          url: 'https://example.com/art-cached-only',
+          title: 'Cached Only On Deleted Feed',
+          saved: false,
+        },
+      ]);
+
+      await enqueueOfflineMutation('test-user', {
+        articleId: 'art-on-deleted-feed',
+        type: 'save',
+      });
+      await enqueueOfflineMutation('test-user', {
+        articleId: 'art-cached-only-on-deleted-feed',
+        type: 'save',
+      });
+      expect(await getOfflineMutations('test-user')).toHaveLength(2);
+
+      const delRes = await deleteFeed({
+        params: { id: 'feed-to-delete' },
+        locals: { sessionId: 'sess-del' },
+      } as never);
+      expect(delRes.status).toBe(200);
+      const delPayload = (await delRes.json()) as {
+        success: boolean;
+        deletedArticleIds: string[];
+      };
+      expect(delPayload).toEqual({
+        success: true,
+        deletedArticleIds: ['art-on-deleted-feed'],
+      });
+
+      // syncOfflineFeedAction unions server deletedArticleIds with cached articles for feed-to-delete
+      await syncOfflineFeedAction('test-user', ['feed-to-delete'], {
+        type: 'delete',
+        articleIds: delPayload.deletedArticleIds,
+      });
+
+      expect(await getOfflineMutations('test-user')).toEqual([]);
+
+      const replay = await replayOfflineMutations('test-user', {
+        fetchImpl: async (_input, init) =>
+          postInteractions({
+            request: new Request('http://localhost/api/interactions', init),
+            locals: { sessionId: 'sess-del' },
+          } as never),
+      });
+      expect(replay).toMatchObject({
+        state: 'idle',
+        synced: 0,
+        remaining: 0,
+      });
+      expect(memory.meta.has('save-404-rollback:test-user')).toBe(false);
+
+      // performLogout completes without prompting window.confirm about unsynced changes
+      const confirmSpy = vi.fn(() => false);
+      vi.stubGlobal('window', {
+        confirm: confirmSpy,
+        location: { assign: vi.fn() },
+      });
+      try {
+        const logoutOutcome = await performLogout({
+          scope: 'test-user',
+          fetchImpl: async () => new Response(null, { status: 200 }),
+        });
+        expect(logoutOutcome).toBe(true);
+        expect(confirmSpy).not.toHaveBeenCalled();
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    } finally {
+      testDb.cleanup();
+    }
   });
 });

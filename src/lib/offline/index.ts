@@ -88,6 +88,11 @@ export {
 } from './outbox';
 export { installOfflineSync } from './sync';
 export {
+  isTransientHttpStatus,
+  isTransientNetworkError,
+  isTransientResponse,
+} from './transient';
+export {
   applyMutationToArticle,
   buildOfflineDataEnvelope,
   hasSyntheticOfflineFallback,

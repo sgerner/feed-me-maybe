@@ -15,6 +15,7 @@ import {
   type OfflineArticle,
   type ServerMutationWatermarkMetadata,
 } from '#lib/offline/index.ts';
+import { isTransientHttpStatus } from '#lib/offline/transient.ts';
 import { streamIncludesHiddenOrRejectedSearch } from '#lib/search-query.ts';
 import { addToast } from '#lib/stores/toast.svelte.ts';
 
@@ -33,13 +34,7 @@ async function recordOpenMutationWatermark(
 }
 
 function isTransientOpenStatus(status: number): boolean {
-  return (
-    status === 0 ||
-    status === 408 ||
-    status === 425 ||
-    status === 429 ||
-    status >= 500
-  );
+  return isTransientHttpStatus(status);
 }
 
 export type OpenCardArticle = {

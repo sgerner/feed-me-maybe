@@ -142,4 +142,52 @@ describe('fetchWithCsrf', () => {
     expect(unretried.status).toBe(403);
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
+
+  it('probes GET /login to refresh a missing CSRF cookie on HTTP 403 and retries once with the issued token', async () => {
+    const cookieDoc = { cookie: '' };
+    vi.stubGlobal('document', cookieDoc);
+
+    fetchMock
+      .mockResolvedValueOnce(new Response('Missing CSRF', { status: 403 }))
+      .mockImplementationOnce(async (input, init) => {
+        expect(input).toBe('/login');
+        expect(init?.method).toBe('GET');
+        expect(init?.credentials).toBe('include');
+        expect(init?.cache).toBe('no-store');
+        cookieDoc.cookie = 'feed-me-maybe-csrf=issued-from-login-probe';
+        return new Response('<html>login</html>', { status: 200 });
+      })
+      .mockResolvedValueOnce(Response.json({ success: true }, { status: 200 }));
+
+    const response = await fetchWithCsrf('/api/interactions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ articleId: 'art-csrf-probe', type: 'save' }),
+    });
+
+    expect(response.status).toBe(200);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(
+      new Headers(fetchMock.mock.calls[0]?.[1]?.headers).get('x-csrf-token'),
+    ).toBeNull();
+    expect(
+      new Headers(fetchMock.mock.calls[2]?.[1]?.headers).get('x-csrf-token'),
+    ).toBe('issued-from-login-probe');
+
+    // If GET /login probe still leaves CSRF cookie absent, does not retry the POST
+    cookieDoc.cookie = '';
+    fetchMock.mockReset();
+    fetchMock
+      .mockResolvedValueOnce(new Response('Missing CSRF', { status: 403 }))
+      .mockResolvedValueOnce(
+        new Response('<html>login</html>', { status: 200 }),
+      );
+
+    const stillForbidden = await fetchWithCsrf('/api/interactions', {
+      method: 'POST',
+      body: JSON.stringify({ articleId: 'art-csrf-probe', type: 'save' }),
+    });
+    expect(stillForbidden.status).toBe(403);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
 });

@@ -516,7 +516,8 @@ export const load: PageServerLoad = async ({
     !article.read &&
     !article.hidden &&
     !article.rejected &&
-    !article.thumbs_down;
+    !article.thumbs_down &&
+    !article.cleared_at;
   const clientAnchor =
     request?.headers?.get('x-offline-state-anchor') ??
     url?.searchParams?.get('stateAnchor') ??
