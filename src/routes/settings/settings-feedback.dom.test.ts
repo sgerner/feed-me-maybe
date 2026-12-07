@@ -32,7 +32,12 @@ const csrfMocks = vi.hoisted(() => ({
 }));
 
 const feedsMocks = vi.hoisted(() => ({
-  importOpmlUrlWithToasts: vi.fn(async () => undefined),
+  importOpmlUrlWithToasts: vi.fn(
+    async (
+      _url?: string,
+      _opts?: { setBusy?: (busy: boolean) => void; trigger?: () => unknown },
+    ) => undefined,
+  ),
   importOpmlWithToasts: vi.fn(),
   retryFailedCrawls: vi.fn(async () => undefined),
   syncFeed: vi.fn(async () => undefined),
@@ -528,5 +533,82 @@ describe('Settings inline feedback, memory archive controls, and status retry in
     expect(domEnv.container.textContent).toContain(
       'Queued 2 ranking jobs for retry.',
     );
+  });
+
+  it('keeps Import URL button focusable with aria-disabled and aria-busy on /settings', async () => {
+    let finishImport!: () => void;
+    feedsMocks.importOpmlUrlWithToasts.mockImplementationOnce(
+      async (_url, opts) => {
+        opts?.setBusy?.(true);
+        await new Promise<void>((resolve) => {
+          finishImport = resolve;
+        });
+        opts?.setBusy?.(false);
+      },
+    );
+
+    mounted = mount(SettingsGeneralPage, {
+      target: domEnv.container,
+      props: {
+        data: {
+          userId: 'admin',
+          pollInterval: 30,
+          articleOpenMode: 'inline',
+          hideOnOpen: false,
+          rankingProvider: 'jev',
+          rankingProviderConfigured: { jev: true, subq: false },
+        } as never,
+        form: null,
+      },
+    });
+    flushSync();
+    await tick();
+
+    const urlInput = domEnv.container.querySelector<HTMLInputElement>(
+      '#settings-remote-opml-url',
+    );
+    expect(urlInput).not.toBeNull();
+    const importUrlBtn = Array.from(
+      domEnv.container.querySelectorAll('button'),
+    ).find((btn) => btn.textContent?.trim() === 'Import URL');
+    expect(importUrlBtn).toBeDefined();
+
+    // Empty URL: aria-disabled="true", no native disabled, remains focusable
+    expect(importUrlBtn!.hasAttribute('disabled')).toBe(false);
+    expect(importUrlBtn!.getAttribute('aria-disabled')).toBe('true');
+    importUrlBtn!.focus();
+    expect(document.activeElement).toBe(importUrlBtn);
+
+    // Clicking while empty is guarded and does not submit
+    importUrlBtn!.click();
+    flushSync();
+    await tick();
+    expect(feedsMocks.importOpmlUrlWithToasts).not.toHaveBeenCalled();
+
+    // Entering a URL clears aria-disabled
+    setInputValue(urlInput!, 'https://remote.example/focus-check.opml');
+    flushSync();
+    await tick();
+    expect(importUrlBtn!.getAttribute('aria-disabled')).toBe('false');
+
+    // Submitting keeps focus on Import URL with aria-disabled="true" and aria-busy="true"
+    importUrlBtn!.focus();
+    urlInput!
+      .closest('form')!
+      .dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    flushSync();
+    await tick();
+
+    expect(feedsMocks.importOpmlUrlWithToasts).toHaveBeenCalledTimes(1);
+    expect(importUrlBtn!.hasAttribute('disabled')).toBe(false);
+    expect(importUrlBtn!.getAttribute('aria-disabled')).toBe('true');
+    expect(importUrlBtn!.getAttribute('aria-busy')).toBe('true');
+    expect(document.activeElement).toBe(importUrlBtn);
+
+    finishImport();
+    flushSync();
+    await tick();
+    expect(importUrlBtn!.getAttribute('aria-disabled')).toBe('false');
+    expect(importUrlBtn!.getAttribute('aria-busy')).toBe('false');
   });
 });

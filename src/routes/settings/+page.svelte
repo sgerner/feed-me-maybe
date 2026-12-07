@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { refreshAll } from '$app/navigation';
   import { onMount, tick } from 'svelte';
   import { enhance } from '$app/forms';
   import ThemeChooser from '#lib/components/ThemeChooser.svelte';
@@ -12,11 +11,8 @@
   } from '#lib/constants/article-sort.ts';
   import { fly } from 'svelte/transition';
   import { fetchWithCsrf } from '#lib/client/csrf.ts';
-  import {
-    importOpmlUrlWithToasts,
-    importOpmlWithToasts,
-    type OpmlImportResult,
-  } from '#lib/feeds.ts';
+  import { createOpmlImportController } from '#lib/client/opml-import.ts';
+  import type { OpmlImportResult } from '#lib/feeds.ts';
   import {
     createFocusGuard,
     escapeDismiss,
@@ -201,94 +197,36 @@
   let remoteOpmlUrl = $state('');
   let remoteOpmlInputEl = $state<HTMLInputElement | null>(null);
   let remoteOpmlSubmitEl = $state<HTMLButtonElement | null>(null);
-  let opmlDismissRestoreTarget = $state<'file' | 'url'>('file');
+  let dataPrivacySummaryEl = $state<HTMLElement | null>(null);
 
-  async function dismissOpmlSummary(trigger?: HTMLElement | null) {
-    const focusGuard = createFocusGuard(trigger);
-    opmlImportResult = null;
-    opmlImportError = '';
-    opmlErrorsOpen = false;
-    await tick();
-    focusGuard.restore([
-      () =>
-        opmlDismissRestoreTarget === 'url'
-          ? (remoteOpmlInputEl ?? importOpmlButtonEl)
-          : importOpmlButtonEl,
-      () => importOpmlButtonEl,
-    ]);
-  }
-
-  function buildSettingsOpmlImportOptions(
-    triggerTarget: () => HTMLElement | null,
-    clearUrlOnCleanSuccess = false,
-  ) {
-    return {
-      userScope: String(data.userId || 'admin'),
-      isBusy: () => importingOpml,
-      setBusy: (busy: boolean) => {
-        importingOpml = busy;
-      },
-      onStart: () => {
-        opmlImportResult = null;
-        opmlImportError = '';
-        opmlErrorsOpen = false;
-      },
-      onError: (message: string) => {
-        dataPrivacyOpen = true;
-        opmlImportError = message;
-      },
-      onResult: (result: OpmlImportResult) => {
-        dataPrivacyOpen = true;
-        opmlImportResult = result;
-        opmlErrorsOpen =
-          result.added + result.updated === 0 && result.errors.length > 0;
-        if (clearUrlOnCleanSuccess && result.errors.length === 0) {
-          remoteOpmlUrl = '';
-        }
-      },
-      onInspectErrors: async () => {
-        dataPrivacyOpen = true;
-        opmlErrorsOpen = true;
-        await tick();
-        opmlErrorsDetailsEl?.scrollIntoView?.({
-          behavior: 'smooth',
-          block: 'nearest',
-        });
-        (
-          opmlErrorsDetailsEl?.querySelector('summary') as HTMLElement | null
-        )?.focus();
-      },
-      onImported: async () => {
-        try {
-          await refreshAll();
-        } catch {
-          // Keep post-import summary and error disclosure if background refresh fails.
-        }
-      },
-      trigger: triggerTarget,
-    };
-  }
-
-  function importOpml() {
-    opmlDismissRestoreTarget = 'file';
-    importOpmlWithToasts(
-      buildSettingsOpmlImportOptions(() => importOpmlButtonEl),
-    );
-  }
-
-  async function importRemoteOpml(event: SubmitEvent) {
-    event.preventDefault();
-    const trimmed = remoteOpmlUrl.trim();
-    if (importingOpml || !trimmed) return;
-    opmlDismissRestoreTarget = 'url';
-    await importOpmlUrlWithToasts(
-      trimmed,
-      buildSettingsOpmlImportOptions(
-        () => remoteOpmlSubmitEl ?? remoteOpmlInputEl ?? importOpmlButtonEl,
-        true,
-      ),
-    );
-  }
+  const opmlImport = createOpmlImportController({
+    getUserScope: () => String(data.userId || 'admin'),
+    isBusy: () => importingOpml,
+    setBusy: (busy) => {
+      importingOpml = busy;
+    },
+    setResult: (result) => {
+      opmlImportResult = result;
+    },
+    setError: (message) => {
+      opmlImportError = message;
+    },
+    setErrorsOpen: (open) => {
+      opmlErrorsOpen = open;
+    },
+    getErrorsDetailsEl: () => opmlErrorsDetailsEl,
+    getRemoteUrl: () => remoteOpmlUrl,
+    setRemoteUrl: (value) => {
+      remoteOpmlUrl = value;
+    },
+    getFileTriggerEl: () => importOpmlButtonEl,
+    getRemoteInputEl: () => remoteOpmlInputEl,
+    getRemoteSubmitEl: () => remoteOpmlSubmitEl,
+    fallbackFocus: [() => importOpmlButtonEl, () => dataPrivacySummaryEl],
+    onRevealSummary: () => {
+      dataPrivacyOpen = true;
+    },
+  });
 </script>
 
 <svelte:head>
@@ -861,6 +799,7 @@
     in:fly={{ y: 12, duration: 300, delay: 140 }}
   >
     <summary
+      bind:this={dataPrivacySummaryEl}
       class="flex min-h-11 cursor-pointer list-none items-center justify-between gap-4"
     >
       <span>
@@ -948,8 +887,7 @@
             aria-disabled={importingOpml}
             aria-busy={importingOpml}
             onclick={(event) => {
-              if (guardAriaDisabledClick(event, importingOpml)) return;
-              importOpml();
+              opmlImport.importFile(event);
             }}
             onkeydown={(event) =>
               guardAriaDisabledKeydown(event, importingOpml)}
@@ -972,7 +910,7 @@
           </button>
           <form
             class="flex flex-1 items-center gap-2 sm:min-w-64"
-            onsubmit={(event) => void importRemoteOpml(event)}
+            onsubmit={(event) => void opmlImport.importRemoteUrl(event)}
           >
             <label class="sr-only" for="settings-remote-opml-url">
               Remote OPML URL
@@ -990,7 +928,18 @@
               bind:this={remoteOpmlSubmitEl}
               type="submit"
               class="action-btn min-h-11 shrink-0 px-3 py-2 text-xs"
-              disabled={importingOpml || !remoteOpmlUrl.trim()}
+              aria-disabled={importingOpml || !remoteOpmlUrl.trim()}
+              aria-busy={importingOpml}
+              onclick={(event) =>
+                guardAriaDisabledClick(
+                  event,
+                  importingOpml || !remoteOpmlUrl.trim(),
+                )}
+              onkeydown={(event) =>
+                guardAriaDisabledKeydown(
+                  event,
+                  importingOpml || !remoteOpmlUrl.trim(),
+                )}
             >
               Import URL
             </button>
@@ -1021,7 +970,7 @@
           errorMessage={opmlImportError}
           bind:errorsOpen={opmlErrorsOpen}
           bind:detailsEl={opmlErrorsDetailsEl}
-          onDismiss={dismissOpmlSummary}
+          onDismiss={(trigger) => void opmlImport.dismissSummary(trigger)}
         />
       </section>
     </div>

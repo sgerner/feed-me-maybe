@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { transform as esbuildTransform } from 'esbuild';
 import { parseHTML } from 'linkedom';
 import { compile, preprocess } from 'svelte/compiler';
 import { render } from 'svelte/server';
@@ -1181,6 +1182,40 @@ describe('feeds page batch delete alertdialog accessibility', () => {
       return pathToFileURL(compiledPath).href;
     };
 
+    const compileTsToMjs = async (relPath: string, outFile: string) => {
+      const fullPath = path.join(repoRoot, relPath);
+      const rawSource = fs.readFileSync(fullPath, 'utf8');
+      const transformed = await esbuildTransform(rawSource, {
+        loader: 'ts',
+        format: 'esm',
+        sourcefile: fullPath,
+      });
+      const rewrittenCode = transformed.code
+        .replace(
+          /from\s+['"]svelte['"]/g,
+          `from ${JSON.stringify(svelteClientUrl)}`,
+        )
+        .replace(
+          /from\s+['"]\$app\/navigation['"]/g,
+          `from ${JSON.stringify(stubsUrl)}`,
+        )
+        .replace(
+          /from\s+['"]#lib\/feeds\.ts['"]/g,
+          `from ${JSON.stringify(stubsUrl)}`,
+        )
+        .replace(
+          /from\s+['"]#lib\/utils\/focus\.ts['"]/g,
+          `from ${JSON.stringify(focusModuleUrl)}`,
+        );
+      const compiledPath = path.join(tempDir, outFile);
+      fs.writeFileSync(compiledPath, rewrittenCode, 'utf8');
+      return pathToFileURL(compiledPath).href;
+    };
+
+    const opmlImportModuleUrl = await compileTsToMjs(
+      'src/lib/client/opml-import.ts',
+      'opml-import.mjs',
+    );
     const feedConfirmDialogUrl = await compileSvelteToMjs(
       'src/lib/components/FeedConfirmDialog.svelte',
       'FeedConfirmDialog.mjs',
@@ -1201,6 +1236,7 @@ describe('feeds page batch delete alertdialog accessibility', () => {
       'src/routes/feeds/+page.svelte',
       'FeedsPage.mjs',
       {
+        '#lib/client/opml-import.ts': opmlImportModuleUrl,
         '#lib/components/FeedConfirmDialog.svelte': feedConfirmDialogUrl,
         '#lib/components/FeedIcon.svelte': feedIconUrl,
         '#lib/components/OpmlImportSummary.svelte': opmlImportSummaryUrl,
@@ -3762,5 +3798,127 @@ describe('feeds page batch delete alertdialog accessibility', () => {
     expect(bulkExportLink?.getAttribute('href')).toBe(
       '/api/opml/export?status=active&id=feed-active-tech&id=feed-paused-tech&id=feed-410-news',
     );
+  });
+
+  it('blocks batch and single-feed category mutations while offline and prevents concurrent batch actions while category save is pending', async () => {
+    const target = mountFeedsPage([
+      {
+        id: 'feed-1',
+        url: 'https://alpha.example/rss.xml',
+        title: 'Alpha Feed',
+        category: 'Tech',
+        enabled: true,
+        error_count: 0,
+        unread_count: 2,
+        visible_count: 2,
+      },
+    ]);
+    await flushUi();
+
+    const originalOnLine = navigator.onLine;
+    Object.defineProperty(navigator, 'onLine', {
+      configurable: true,
+      get: () => false,
+    });
+
+    try {
+      // 1. Offline single-feed category edit is blocked without network call and restores focus
+      const editBtn = document.getElementById(
+        'feed-edit-category-feed-1',
+      ) as HTMLButtonElement;
+      editBtn.click();
+      await flushUi();
+
+      const catInput = document.getElementById(
+        'feed-category-input-feed-1',
+      ) as HTMLInputElement;
+      catInput.focus();
+      catInput.value = 'Security';
+      catInput.dispatchEvent(new Event('input', { bubbles: true }));
+      await flushUi();
+
+      catInput
+        .closest('form')!
+        .dispatchEvent(
+          new Event('submit', { bubbles: true, cancelable: true }),
+        );
+      await flushUi();
+
+      expect(mocks.fetchWithCsrf).not.toHaveBeenCalled();
+      expect(mocks.addToast).toHaveBeenCalledWith(
+        'Cannot update category while offline. Reconnect and try again.',
+        'error',
+      );
+      expect(document.activeElement).toBe(catInput);
+
+      // Cancel inline edit so we can test offline batch action
+      findButtonByText(catInput.closest('form')!, 'Cancel').click();
+      await flushUi();
+
+      // 2. Offline batch action is blocked without network call and preserves selection
+      findButtonByText(target, 'Select shown').click();
+      await flushUi();
+      const bulkRegion = target.querySelector(
+        '[aria-label="Bulk feed actions"]',
+      ) as HTMLElement;
+      const pauseBtn = findButtonByText(bulkRegion, 'Pause');
+      pauseBtn.focus();
+      pauseBtn.click();
+      await flushUi();
+
+      expect(mocks.fetchWithCsrf).not.toHaveBeenCalled();
+      expect(mocks.addToast).toHaveBeenCalledWith(
+        'Cannot update feeds while offline. Reconnect and try again.',
+        'error',
+      );
+      expect(document.activeElement).toBe(pauseBtn);
+    } finally {
+      Object.defineProperty(navigator, 'onLine', {
+        configurable: true,
+        get: () => originalOnLine,
+      });
+    }
+
+    // 3. Concurrent batch action is blocked while a single-feed category save is in flight
+    let resolvePatch!: (value: unknown) => void;
+    mocks.fetchWithCsrf.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolvePatch = resolve;
+        }),
+    );
+
+    const editBtn = document.getElementById(
+      'feed-edit-category-feed-1',
+    ) as HTMLButtonElement;
+    editBtn.click();
+    await flushUi();
+    const catInput = document.getElementById(
+      'feed-category-input-feed-1',
+    ) as HTMLInputElement;
+    catInput.value = 'Engineering';
+    catInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await flushUi();
+
+    catInput
+      .closest('form')!
+      .dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await flushUi();
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledTimes(1);
+
+    // Attempt batch Pause while savingCategory is true -> must be ignored
+    const bulkRegion = target.querySelector(
+      '[aria-label="Bulk feed actions"]',
+    ) as HTMLElement;
+    findButtonByText(bulkRegion, 'Pause').click();
+    await flushUi();
+    expect(mocks.fetchWithCsrf).toHaveBeenCalledTimes(1);
+
+    resolvePatch({
+      ok: true,
+      status: 200,
+      json: async () => ({ success: true }),
+    });
+    await flushUi();
   });
 });
