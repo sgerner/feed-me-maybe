@@ -3374,7 +3374,7 @@ describe('feed ingester identity and duplicate handling', () => {
        WHERE type = 'article_crawl' AND json_extract(payload, '$.articleId') = ?`,
     ).run(fortyDaysAgo, fortyDaysAgo, crawledRow.id);
 
-    // Prune >30-day job history: upgraded crawl job row is deleted, leaving body_origin='crawled' as sole provenance
+    // Prune >30-day job history: unread crawled article on full-text feed retains its newest crawl tombstone while body_origin='crawled' stays durable
     pruneOperationalHistory(now);
     expect(
       db
@@ -3384,7 +3384,7 @@ describe('feed ingester identity and duplicate handling', () => {
         )
         .pluck()
         .get(crawledRow.id),
-    ).toBe(0);
+    ).toBe(1);
 
     // 2. Repoll with shorter RSS retraction (where summary === content -> bodyOrigin='summary') + <a href> repair +
     //    JSON Feed metadata updates on guid-editable, and an edited teaser + new RSS thumbnail on guid-crawled
@@ -4770,7 +4770,7 @@ describe('feed ingester identity and duplicate handling', () => {
           .get(idByGuid['crawl-unchanged']),
       ).toBe('<p>Shortened correction.</p>');
 
-      // Prune jobs after 31 days: crawled-ok's job is pruned while body_origin = 'crawled' stays durable
+      // Prune jobs after 31 days: unread crawled-ok retains its newest crawl tombstone while body_origin = 'crawled' stays durable
       const thirtyOneDaysMs = 31 * 24 * 60 * 60 * 1000;
       pruneOperationalHistory(now + 10 + thirtyOneDaysMs);
       expect(
@@ -4780,7 +4780,7 @@ describe('feed ingester identity and duplicate handling', () => {
           )
           .pluck()
           .get(idByGuid['crawled-ok']),
-      ).toBe(0);
+      ).toBe(1);
       expect(
         db
           .prepare('SELECT body_origin FROM articles WHERE id = ?')
