@@ -358,6 +358,11 @@ export function mutationDedupeKey(
   return `${articleId}:${offlineMutationGroup(type)}`;
 }
 
+export function createOfflineId(prefix: string): string {
+  const uuid = globalThis.crypto?.randomUUID?.();
+  return `${prefix}-${uuid || `${Date.now()}-${Math.random().toString(36).slice(2)}`}`;
+}
+
 export function supersedesMutationType(
   incoming: OfflineMutationType,
   prior: OfflineMutationType,
@@ -385,6 +390,23 @@ export function supersedesMutationType(
     return prior === 'thumbs_down';
   }
   return false;
+}
+
+function stampHistoryCachedIfEligible(next: OfflineArticle): OfflineArticle {
+  return !next.saved && matchesOfflineVisibility(next, 'history')
+    ? { ...next, history_cached: true }
+    : next;
+}
+
+function clearHiddenAndRejectedFields(article: OfflineArticle): OfflineArticle {
+  return stampHistoryCachedIfEligible({
+    ...article,
+    thumbs_down: false,
+    rejected: false,
+    hidden: false,
+    hide_on_open: false,
+    ...(article.hide_reason !== undefined ? { hide_reason: null } : {}),
+  });
 }
 
 export function applyMutationToArticle(
@@ -462,19 +484,8 @@ export function applyMutationToArticle(
         hide_reason:
           article.thumbs_down || article.rejected ? 'rejected' : 'manual_hide',
       };
-    case 'unhide': {
-      const next = {
-        ...article,
-        hidden: false,
-        thumbs_down: false,
-        rejected: false,
-        hide_on_open: false,
-        ...(article.hide_reason !== undefined ? { hide_reason: null } : {}),
-      };
-      return !next.saved && matchesOfflineVisibility(next, 'history')
-        ? { ...next, history_cached: true }
-        : next;
-    }
+    case 'unhide':
+      return clearHiddenAndRejectedFields(article);
     case 'thumbs_up': {
       const wasRejected = Boolean(article.thumbs_down || article.rejected);
       const next: OfflineArticle = {
@@ -494,9 +505,7 @@ export function applyMutationToArticle(
             ? { hide_reason: article.hidden ? 'manual_hide' : null }
             : {}),
       };
-      return !next.saved && matchesOfflineVisibility(next, 'history')
-        ? { ...next, history_cached: true }
-        : next;
+      return stampHistoryCachedIfEligible(next);
     }
     case 'unthumbs_up':
       return {
@@ -504,21 +513,12 @@ export function applyMutationToArticle(
         thumbs_up: false,
         ...(article.boosted !== undefined ? { boosted: false } : {}),
       };
-    case 'boost': {
-      const next = {
+    case 'boost':
+      return clearHiddenAndRejectedFields({
         ...article,
         thumbs_up: true,
         ...(article.boosted !== undefined ? { boosted: true } : {}),
-        thumbs_down: false,
-        rejected: false,
-        hidden: false,
-        hide_on_open: false,
-        ...(article.hide_reason !== undefined ? { hide_reason: null } : {}),
-      };
-      return !next.saved && matchesOfflineVisibility(next, 'history')
-        ? { ...next, history_cached: true }
-        : next;
-    }
+      });
     case 'thumbs_down':
       return {
         ...article,
@@ -531,18 +531,7 @@ export function applyMutationToArticle(
         history_cached: false,
         hide_reason: 'rejected',
       };
-    case 'restore': {
-      const next = {
-        ...article,
-        thumbs_down: false,
-        rejected: false,
-        hidden: false,
-        hide_on_open: false,
-        ...(article.hide_reason !== undefined ? { hide_reason: null } : {}),
-      };
-      return !next.saved && matchesOfflineVisibility(next, 'history')
-        ? { ...next, history_cached: true }
-        : next;
-    }
+    case 'restore':
+      return clearHiddenAndRejectedFields(article);
   }
 }

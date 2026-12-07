@@ -5070,4 +5070,176 @@ describe('offline article cache', () => {
     });
     expect(await getCachedDigests('reader')).toEqual([]);
   });
+
+  it('uses timestamp-random fallback IDs when requeuing rollback saves without crypto.randomUUID', async () => {
+    vi.stubGlobal('crypto', undefined);
+    try {
+      await cacheSavedArticles(
+        'reader',
+        [
+          {
+            id: 'post-backup-save',
+            url: 'https://example.com/post-backup-save',
+            title: 'Post-backup Bookmark',
+            saved: true,
+            saved_at: 2_000,
+          },
+        ],
+        { serverStateAt: 2_000, snapshotAt: 2_000 },
+      );
+
+      await cacheSavedArticles('reader', [], {
+        serverStateAt: 1_000,
+        snapshotAt: 1_500,
+      });
+
+      const outbox = [
+        ...(memory.stores.get('outbox')!.values() as Iterable<OfflineMutation>),
+      ];
+      expect(outbox).toHaveLength(1);
+      expect(outbox[0]?.articleId).toBe('post-backup-save');
+      expect(outbox[0]?.id).toMatch(/^offline-mutation-\d+-[a-z0-9]+$/);
+      expect(outbox[0]?.idempotencyKey).toMatch(
+        /^offline-idempotency-\d+-[a-z0-9]+$/,
+      );
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('drops stale cacheSavedArticles payloads while letting cacheOfflineSnapshot cache unread items without regressing last-saved-snapshot-at', async () => {
+    await cacheSavedArticles(
+      'reader',
+      [
+        {
+          id: 'newer-saved',
+          url: 'https://example.com/newer-saved',
+          title: 'Newer Saved',
+          saved: true,
+        },
+      ],
+      { snapshotAt: 5_000 },
+    );
+
+    await cacheSavedArticles(
+      'reader',
+      [
+        {
+          id: 'older-saved',
+          url: 'https://example.com/older-saved',
+          title: 'Older Saved',
+          saved: true,
+        },
+      ],
+      { snapshotAt: 4_000 },
+    );
+    expect((await getCachedSavedArticles('reader')).map((a) => a.id)).toEqual([
+      'newer-saved',
+    ]);
+    expect(memory.meta.get('last-saved-snapshot-at:reader')).toBe(5_000);
+
+    await cacheOfflineSnapshot('reader', {
+      snapshotAt: 4_500,
+      articles: [
+        {
+          id: 'unread-from-snapshot',
+          url: 'https://example.com/unread-from-snapshot',
+          title: 'Unread From Snapshot',
+          read: false,
+          saved: false,
+        },
+      ],
+      savedArticles: [
+        {
+          id: 'newer-saved',
+          url: 'https://example.com/newer-saved',
+          title: 'Newer Saved',
+          saved: true,
+        },
+      ],
+    });
+
+    expect(memory.meta.get('last-snapshot-at:reader')).toBe(4_500);
+    expect(memory.meta.get('last-saved-snapshot-at:reader')).toBe(5_000);
+    expect(
+      (await getCachedArticles('reader', { unreadOnly: true })).map(
+        (a) => a.id,
+      ),
+    ).toContain('unread-from-snapshot');
+  });
+
+  it('aborts cacheArticles, cacheSavedArticles, and cacheOfflineSnapshot when clearOfflinePrivateData triggers mid-write', async () => {
+    const outboxStore = memory.stores.get('outbox')!;
+    const articlesStore = memory.stores.get('articles')!;
+
+    const runWithMidFlightClear = async (writeOp: () => Promise<void>) => {
+      await activateOfflineUser('reader');
+      const originalValues = outboxStore.values.bind(outboxStore);
+      let clearDone: Promise<void> | undefined;
+      vi.spyOn(outboxStore, 'values').mockImplementationOnce(() => {
+        const snapshot = [...originalValues()];
+        clearDone = clearOfflinePrivateData();
+        return snapshot.values();
+      });
+      await writeOp();
+      await clearDone;
+      vi.restoreAllMocks();
+    };
+
+    await runWithMidFlightClear(() =>
+      cacheArticles('reader', [
+        {
+          id: 'fenced-feed-article',
+          url: 'https://example.com/fenced-feed-article',
+          title: 'Fenced Feed Article',
+        },
+      ]),
+    );
+    expect(articlesStore.size).toBe(0);
+
+    await runWithMidFlightClear(() =>
+      cacheSavedArticles(
+        'reader',
+        [
+          {
+            id: 'fenced-saved-article',
+            url: 'https://example.com/fenced-saved-article',
+            title: 'Fenced Saved Article',
+            saved: true,
+          },
+        ],
+        { snapshotAt: 1_000 },
+      ),
+    );
+    expect(articlesStore.size).toBe(0);
+
+    await runWithMidFlightClear(() =>
+      cacheOfflineSnapshot('reader', {
+        snapshotAt: 2_000,
+        articles: [
+          {
+            id: 'fenced-snapshot-article',
+            url: 'https://example.com/fenced-snapshot-article',
+            title: 'Fenced Snapshot Article',
+          },
+        ],
+        savedArticles: [],
+        digests: [
+          {
+            id: 'briefing-7',
+            generatedAt: 2_000,
+            payload: {
+              windowDays: 7,
+              aiGenerated: true,
+              synthesisStatus: 'ai',
+              totalArticles: 1,
+              allArticles: [{ id: 'fenced-snapshot-article', title: 'Story' }],
+            },
+          },
+        ],
+      }),
+    );
+    expect(articlesStore.size).toBe(0);
+    expect(memory.stores.get('digests')!.size).toBe(0);
+  });
 });

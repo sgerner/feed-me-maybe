@@ -7,7 +7,11 @@ import {
   replaceRecords,
   settleOutboxReplay,
 } from './db';
-import { mutationDedupeKey, supersedesMutationType } from './state';
+import {
+  createOfflineId,
+  mutationDedupeKey,
+  supersedesMutationType,
+} from './state';
 import {
   OFFLINE_CACHE_VERSION,
   OUTBOX_PROCESSING_LEASE_MS,
@@ -390,11 +394,6 @@ function emitOutboxChange(scope: string, mutations: OfflineMutation[]): void {
   );
 }
 
-function createId(prefix: string): string {
-  const uuid = globalThis.crypto?.randomUUID?.();
-  return `${prefix}-${uuid || `${Date.now()}-${Math.random().toString(36).slice(2)}`}`;
-}
-
 export function requeueBlockedMutations(
   mutations: OfflineMutation[],
   now = Date.now(),
@@ -412,7 +411,7 @@ export function requeueBlockedMutations(
           ...(mutation.state === 'conflict'
             ? {
                 ...(mutation.type !== 'open'
-                  ? { idempotencyKey: createId('offline-idempotency') }
+                  ? { idempotencyKey: createOfflineId('offline-idempotency') }
                   : {}),
                 queuedAt: conflictQueuedAt,
               }
@@ -533,10 +532,10 @@ function buildMutation(
     idempotencyKey.trim().length > 0 &&
     idempotencyKey.trim().length <= 180
       ? idempotencyKey.trim()
-      : createId('offline-idempotency');
+      : createOfflineId('offline-idempotency');
   const isBlocked = blockedStatus !== undefined;
   return {
-    id: createId('offline-mutation'),
+    id: createOfflineId('offline-mutation'),
     idempotencyKey: normalizedKey,
     scope,
     articleId,
@@ -836,6 +835,57 @@ export async function enqueueOfflineMutation(
   return mutation;
 }
 
+async function mutateScopedOutbox<T>(
+  userScope: string,
+  fallback: T,
+  mutate: (
+    existing: OfflineMutation[],
+    generation: number,
+  ) => Promise<{ value: T; nextMutations: OfflineMutation[] } | null>,
+): Promise<T> {
+  const generation = getClearGeneration();
+  return serializeEnqueue(async () => {
+    const scope = await resolveWritableScope(userScope, generation);
+    if (!scope || generation !== getClearGeneration()) return fallback;
+    return withOutboxLock(scope, async () => {
+      const fenced = await runFencedScopeWrite(
+        scope,
+        generation,
+        async (writableScope) => {
+          const existing = await getScopedMutations(writableScope);
+          if (generation !== getClearGeneration()) return null;
+          return mutate(existing, generation);
+        },
+      );
+      if (!fenced.ok || !fenced.value) return fallback;
+      emitOutboxChange(scope, fenced.value.nextMutations);
+      return fenced.value.value;
+    });
+  });
+}
+
+async function removeScopedOutboxMutations(
+  userScope: string,
+  shouldRemove: (mutation: OfflineMutation) => boolean,
+): Promise<string[]> {
+  return mutateScopedOutbox(userScope, [], async (existing, generation) => {
+    const removedIds = existing
+      .filter(shouldRemove)
+      .map((mutation) => mutation.id);
+    if (removedIds.length === 0 || generation !== getClearGeneration()) {
+      return null;
+    }
+    const removedSet = new Set(removedIds);
+    await replaceRecords('outbox', [], removedIds);
+    return {
+      value: removedIds,
+      nextMutations: existing.filter(
+        (mutation) => !removedSet.has(mutation.id),
+      ),
+    };
+  });
+}
+
 export async function clearSupersededOfflineMutations(
   userScope: string,
   articleId: string,
@@ -843,78 +893,34 @@ export async function clearSupersededOfflineMutations(
 ): Promise<string[]> {
   const normalizedArticleId = articleId.trim();
   if (!normalizedArticleId) return [];
-  const generation = getClearGeneration();
-  return serializeEnqueue(async () => {
-    const scope = await resolveWritableScope(userScope, generation);
-    if (!scope || generation !== getClearGeneration()) return [];
-    return withOutboxLock(scope, async () => {
-      const fenced = await runFencedScopeWrite(
-        scope,
-        generation,
-        async (writableScope) => {
-          const existing = await getScopedMutations(writableScope);
-          const incomingDedupeKey = mutationDedupeKey(
-            normalizedArticleId,
-            incomingType,
-          );
-          const removedIds = existing
-            .filter(
-              (mutation) =>
-                mutation.articleId === normalizedArticleId &&
-                mutation.state !== 'processing' &&
-                (mutation.dedupeKey === incomingDedupeKey ||
-                  supersedesMutationType(incomingType, mutation.type)),
-            )
-            .map((mutation) => mutation.id);
-          if (removedIds.length === 0 || generation !== getClearGeneration()) {
-            return null;
-          }
-          const removedSet = new Set(removedIds);
-          await replaceRecords('outbox', [], removedIds);
-          return {
-            removedIds,
-            remaining: existing.filter(
-              (mutation) => !removedSet.has(mutation.id),
-            ),
-          };
-        },
-      );
-      if (!fenced.ok || !fenced.value) return [];
-      emitOutboxChange(scope, fenced.value.remaining);
-      return fenced.value.removedIds;
-    });
-  });
+  const incomingDedupeKey = mutationDedupeKey(
+    normalizedArticleId,
+    incomingType,
+  );
+  return removeScopedOutboxMutations(
+    userScope,
+    (mutation) =>
+      mutation.articleId === normalizedArticleId &&
+      mutation.state !== 'processing' &&
+      (mutation.dedupeKey === incomingDedupeKey ||
+        supersedesMutationType(incomingType, mutation.type)),
+  );
 }
 
 export async function resetPendingOfflineMutations(
   userScope: string,
   now = Date.now(),
 ): Promise<number> {
-  const generation = getClearGeneration();
-  return serializeEnqueue(async () => {
-    const scope = await resolveWritableScope(userScope, generation);
-    if (!scope || generation !== getClearGeneration()) return 0;
-    return withOutboxLock(scope, async () => {
-      const fenced = await runFencedScopeWrite(
-        scope,
-        generation,
-        async (writableScope) => {
-          const existing = await getScopedMutations(writableScope);
-          const nextMutations = resetPendingMutations(existing, now);
-          const reset = nextMutations.filter(
-            (mutation, index) => mutation !== existing[index],
-          );
-          if (reset.length === 0 || generation !== getClearGeneration()) {
-            return null;
-          }
-          await putRecords('outbox', reset);
-          return { resetCount: reset.length, nextMutations };
-        },
-      );
-      if (!fenced.ok || !fenced.value) return 0;
-      emitOutboxChange(scope, fenced.value.nextMutations);
-      return fenced.value.resetCount;
-    });
+  return mutateScopedOutbox(userScope, 0, async (existing, generation) => {
+    const nextMutations = resetPendingMutations(existing, now);
+    const reset = nextMutations.filter(
+      (mutation, index) => mutation !== existing[index],
+    );
+    if (reset.length === 0 || generation !== getClearGeneration()) {
+      return null;
+    }
+    await putRecords('outbox', reset);
+    return { value: reset.length, nextMutations };
   });
 }
 
@@ -922,44 +928,17 @@ export async function removeOfflineMutationsForArticles(
   userScope: string,
   articleIds: string[],
 ): Promise<number> {
-  const generation = getClearGeneration();
-  return serializeEnqueue(async () => {
-    const targetIds = new Set(
-      articleIds
-        .filter((id): id is string => typeof id === 'string')
-        .map((id) => id.trim())
-        .filter(Boolean),
-    );
-    if (targetIds.size === 0) return 0;
-    const scope = await resolveWritableScope(userScope, generation);
-    if (!scope || generation !== getClearGeneration()) return 0;
-    return withOutboxLock(scope, async () => {
-      const fenced = await runFencedScopeWrite(
-        scope,
-        generation,
-        async (writableScope) => {
-          const existing = await getScopedMutations(writableScope);
-          const removedIds = existing
-            .filter((mutation) => targetIds.has(mutation.articleId))
-            .map((mutation) => mutation.id);
-          if (removedIds.length === 0 || generation !== getClearGeneration()) {
-            return null;
-          }
-          const removedSet = new Set(removedIds);
-          await replaceRecords('outbox', [], removedIds);
-          return {
-            removedCount: removedIds.length,
-            remaining: existing.filter(
-              (mutation) => !removedSet.has(mutation.id),
-            ),
-          };
-        },
-      );
-      if (!fenced.ok || !fenced.value) return 0;
-      emitOutboxChange(scope, fenced.value.remaining);
-      return fenced.value.removedCount;
-    });
-  });
+  const targetIds = new Set(
+    articleIds
+      .filter((id): id is string => typeof id === 'string')
+      .map((id) => id.trim())
+      .filter(Boolean),
+  );
+  if (targetIds.size === 0) return 0;
+  const removedIds = await removeScopedOutboxMutations(userScope, (mutation) =>
+    targetIds.has(mutation.articleId),
+  );
+  return removedIds.length;
 }
 
 export async function getOfflineMutations(
