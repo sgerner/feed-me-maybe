@@ -1563,11 +1563,43 @@ describe('preference learning model', () => {
         "SELECT article_id, metadata FROM user_interactions WHERE article_id LIKE 'bp-%' AND interaction_type = 'hide'",
       )
       .all() as Array<{ article_id: string; metadata: string }>;
-    expect(autoHideInteractions).toEqual([
-      {
-        article_id: 'bp-unread',
-        metadata: '{"auto":true,"reason":"preference_model"}',
-      },
+    expect(autoHideInteractions).toHaveLength(1);
+    expect(autoHideInteractions[0].article_id).toBe('bp-unread');
+    const parsedMeta = JSON.parse(autoHideInteractions[0].metadata) as {
+      auto: boolean;
+      reason: string;
+      matchedFeatures: Array<{
+        id: string;
+        type: string;
+        label: string;
+        contribution: number;
+      }>;
+    };
+    expect(parsedMeta.auto).toBe(true);
+    expect(parsedMeta.reason).toBe('preference_model');
+    expect(parsedMeta.matchedFeatures).toEqual([
+      expect.objectContaining({
+        id: expect.any(String),
+        type: 'topic',
+        label: 'topic:casino_promo',
+        contribution: expect.any(Number),
+      }),
+      expect.objectContaining({
+        id: expect.any(String),
+        type: 'topic',
+        label: 'topic:sweepstakes_spam',
+        contribution: expect.any(Number),
+      }),
+      expect.objectContaining({
+        id: expect.any(String),
+        type: 'phrase',
+        label: 'phrase:giveaway:sweepstakes',
+        contribution: expect.any(Number),
+      }),
     ]);
+    for (const feature of parsedMeta.matchedFeatures) {
+      expect(feature.id.length).toBeGreaterThan(0);
+      expect(feature.contribution).toBeLessThan(0);
+    }
   });
 });
