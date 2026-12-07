@@ -1,6 +1,7 @@
 import type { RequestHandler } from './$types';
 import { hasReadApiAuth } from '#lib/server/auth/tokens.ts';
 import {
+  isSearchSort,
   searchArticles,
   SearchQueryError,
   type SearchSort,
@@ -21,8 +22,8 @@ export const GET: RequestHandler = async ({ locals, url }) => {
   try {
     const sortValue = url.searchParams.get('sort');
     const sort = sortValue ? (sortValue as SearchSort) : undefined;
-    if (sortValue && sortValue !== 'recent' && sortValue !== 'relevance') {
-      throw new SearchQueryError('sort must be recent or relevance');
+    if (sortValue && !isSearchSort(sortValue)) {
+      throw new SearchQueryError('sort must be recent, oldest, or relevance');
     }
 
     const result = searchArticles({

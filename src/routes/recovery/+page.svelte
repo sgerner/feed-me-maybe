@@ -1760,6 +1760,19 @@
       return false;
     }
 
+    if (event.key === '/') {
+      const input = searchInputEl ?? findElementById('recovery-search');
+      if (input) {
+        event.preventDefault();
+        input.focus();
+        if (input instanceof HTMLInputElement) {
+          input.select();
+        }
+        return true;
+      }
+      return false;
+    }
+
     const currentIndex = syncFocusedArticleFromDom();
 
     if (event.key === 'j' || event.key === 'k') {

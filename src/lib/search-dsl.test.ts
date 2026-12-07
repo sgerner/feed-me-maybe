@@ -36,7 +36,7 @@ describe('search-dsl two-way toolbar sync, suggestions, and offline matcher', ()
     expect(initial).toEqual({
       stateFilter: 'unread',
       scope: 'title',
-      feedValue: 'Nature Briefing',
+      feedValue: 'feed-nature',
       categoryValue: 'Science',
       datePreset: '7d',
       activeFilterCount: 6,

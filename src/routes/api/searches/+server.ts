@@ -1,7 +1,7 @@
 import type { RequestHandler } from './$types';
 import { hasReadApiAuth } from '#lib/server/auth/tokens.ts';
 import { readJsonObject } from '#lib/server/request-body.ts';
-import type { SearchSort } from '#lib/server/search.ts';
+import { isSearchSort, type SearchSort } from '#lib/search-query.ts';
 import {
   createSavedSearch,
   deleteSavedSearch,
@@ -14,8 +14,12 @@ import {
 
 function parseSortField(value: unknown): SearchSort | undefined {
   if (value === undefined) return undefined;
-  if (value === 'recent' || value === 'relevance') return value;
-  throw new SavedSearchError('sort must be recent or relevance', 400, 'sort');
+  if (isSearchSort(value)) return value;
+  throw new SavedSearchError(
+    'sort must be recent, oldest, or relevance',
+    400,
+    'sort',
+  );
 }
 
 function parseOptionalString(

@@ -52,6 +52,7 @@
   } from '#lib/utils/focus.ts';
   import { attachFocusTrap } from '#lib/utils/focus-trap.ts';
   import {
+    buildFeedSearchHref,
     completeFeedStateMutation,
     emitFeedStateMutation,
     SHELL_FEED_STATE_CONTEXT_KEY,
@@ -4129,6 +4130,15 @@
           urlSource="window"
           enableSaveDefault
         />
+        <a
+          href={buildFeedSearchHref(
+            pageData.feedId ?? feed.id,
+            currentUnreadOnly,
+          )}
+          class="btn preset-tonal no-underline"
+        >
+          Search feed
+        </a>
       {/snippet}
     </FeedToolbar>
   {/if}

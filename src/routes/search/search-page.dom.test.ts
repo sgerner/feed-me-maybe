@@ -56,7 +56,7 @@ const offlineMocks = vi.hoisted(() => ({
   searchCachedArticles: vi.fn(
     (
       articles: unknown[],
-      options: { query: string; sort: 'recent' | 'relevance' },
+      options: { query: string; sort: 'recent' | 'oldest' | 'relevance' },
     ) => ({
       articles,
       total: articles.length,
@@ -739,6 +739,119 @@ describe('/search +page.svelte fallback, live updates, pin toggle, and undo dele
     expect(
       mainEl.querySelector('[data-saved-search-row="ss-restored-new"]'),
     ).not.toBeNull();
+  });
+
+  it('binds #search-feed-select to feed.id with duplicate host labels, defaults filter-only queries to Newest, supports Oldest sort, and shows Back to stream link', async () => {
+    const afterNavigateCallbacks: Array<
+      (nav: { from: { url: URL } | null; to: { url: URL } | null }) => void
+    > = [];
+    navMocks.afterNavigate.mockImplementation((cb: any) => {
+      afterNavigateCallbacks.push(cb);
+    });
+
+    setTestUrl('http://localhost/search?q=is%3Asaved');
+    reactivePage.current = {
+      ...reactivePage.current,
+      data: {
+        ...reactivePage.current.data,
+        feeds: [
+          {
+            id: 'feed-go',
+            title: 'Golang Weekly',
+            url: 'https://golangweekly.com/rss',
+            site_url: 'https://golangweekly.com',
+            category: 'Engineering',
+          },
+          {
+            id: 'feed-rel-a',
+            title: 'Releases',
+            url: 'https://alpha.example/feed.xml',
+            site_url: 'https://alpha.example',
+            category: 'Engineering',
+          },
+          {
+            id: 'feed-rel-b',
+            title: 'Releases',
+            url: 'https://beta.example/feed.xml',
+            site_url: 'https://beta.example',
+            category: 'Engineering',
+          },
+        ],
+      },
+    };
+
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input), 'http://localhost');
+      const requestedSort = url.searchParams.get('sort') || 'recent';
+      return jsonResponse({
+        articles: [],
+        total: 0,
+        sort: requestedSort,
+        nextCursor: null,
+      });
+    });
+
+    mounted = mount(SearchPage, {
+      target: mainEl,
+      props: { data: { savedSearches: [], pinnedSearches: [] } as any },
+    });
+    flushSync();
+    await flushAsync();
+
+    // Filter-only query is:saved defaults to recent (Newest)
+    expect(fetchMock).toHaveBeenCalledWith(
+      expect.stringContaining('/api/search?q=is%3Asaved&sort=recent'),
+      expect.anything(),
+    );
+
+    // Duplicate titles in #search-feed-select use feed.id values and include host labels
+    const feedSelect = mainEl.querySelector<HTMLSelectElement>(
+      '#search-feed-select',
+    );
+    expect(feedSelect).not.toBeNull();
+    const options = Array.from(feedSelect!.querySelectorAll('option')).map(
+      (opt) => ({ value: opt.value, text: opt.textContent?.trim() }),
+    );
+    expect(options).toContainEqual({
+      value: 'feed-go',
+      text: 'Golang Weekly',
+    });
+    expect(options).toContainEqual({
+      value: 'feed-rel-a',
+      text: 'Releases (alpha.example)',
+    });
+    expect(options).toContainEqual({
+      value: 'feed-rel-b',
+      text: 'Releases (beta.example)',
+    });
+
+    // Oldest sort tab triggers sort=oldest request
+    const oldestBtn = Array.from(mainEl.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.trim() === 'Oldest',
+    );
+    expect(oldestBtn).toBeDefined();
+    oldestBtn!.click();
+    flushSync();
+    await flushAsync();
+    expect(fetchMock).toHaveBeenCalledWith(
+      expect.stringContaining('sort=oldest'),
+      expect.anything(),
+    );
+
+    // Navigating from /feeds/feed-go renders Back to Golang Weekly link
+    for (const cb of afterNavigateCallbacks) {
+      cb({
+        from: { url: new URL('http://localhost/feeds/feed-go') },
+        to: { url: new URL('http://localhost/search?q=feed%3Afeed-go') },
+      });
+    }
+    flushSync();
+    const backLink = mainEl.querySelector<HTMLAnchorElement>(
+      '[data-search-return-link]',
+    );
+    expect(backLink).not.toBeNull();
+    expect(backLink?.getAttribute('href')).toBe('/feeds/feed-go');
+    expect(backLink?.textContent).toContain('Back to Golang Weekly');
   });
 
   it('guards focus across Refresh results loading and restores to the first result anchor or retry button', async () => {

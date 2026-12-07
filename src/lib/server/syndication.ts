@@ -539,10 +539,11 @@ export async function resolveSyndicationFeed(
     if (
       rawSortParam &&
       rawSortParam !== 'recent' &&
+      rawSortParam !== 'oldest' &&
       rawSortParam !== 'relevance'
     ) {
       throw new SyndicationRequestError(
-        'sort must be recent or relevance',
+        'sort must be recent, oldest, or relevance',
         400,
       );
     }
@@ -577,7 +578,10 @@ export async function resolveSyndicationFeed(
       }
       queryText = savedRow.query;
       if (!searchSort) {
-        searchSort = savedRow.sort === 'recent' ? 'recent' : 'relevance';
+        searchSort =
+          savedRow.sort === 'recent' || savedRow.sort === 'oldest'
+            ? savedRow.sort
+            : 'relevance';
       }
       streamTitle = `Feed Me Maybe · ${savedRow.name}`;
       streamDescription = savedRow.description?.trim()

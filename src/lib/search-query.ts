@@ -4,7 +4,15 @@ export const MAX_SEARCH_LENGTH = 500;
 export const EMPTY_SEARCH_QUERY_MESSAGE =
   'Enter a search word or supported filter.';
 
-export type SearchSort = 'relevance' | 'recent';
+export type SearchSort = 'relevance' | 'recent' | 'oldest';
+
+export function isSearchSort(value: unknown): value is SearchSort {
+  return value === 'relevance' || value === 'recent' || value === 'oldest';
+}
+
+export function parseSearchSort(value: unknown): SearchSort | undefined {
+  return isSearchSort(value) ? value : undefined;
+}
 
 export type SearchScope =
   'all' | 'title' | 'content' | 'author' | 'domain' | 'url';
@@ -163,7 +171,7 @@ function unquoteSearchValue(value: string): string {
   return trimmed;
 }
 
-function quoteSearchTokenIfNeeded(value: string): string {
+export function quoteSearchTokenIfNeeded(value: string): string {
   const trimmed = value.trim();
   if (!trimmed) return '';
   if (/[\s"]/u.test(trimmed)) {
@@ -1041,17 +1049,16 @@ export function resolveSearchSort(
   parsed: Pick<ParsedSearchQuery, 'text' | 'filters'>,
   requestedSort?: SearchSort,
 ): SearchSort {
-  if (
-    requestedSort !== undefined &&
-    requestedSort !== 'recent' &&
-    requestedSort !== 'relevance'
-  ) {
-    throw new SearchQueryError('sort must be recent or relevance');
+  if (requestedSort !== undefined && !isSearchSort(requestedSort)) {
+    throw new SearchQueryError('sort must be recent, oldest, or relevance');
   }
   if (!hasSearchCriteria(parsed)) {
-    return 'recent';
+    return requestedSort === 'oldest' ? 'oldest' : 'recent';
   }
-  return requestedSort ?? 'relevance';
+  if (requestedSort !== undefined) {
+    return requestedSort;
+  }
+  return parsed.text ? 'relevance' : 'recent';
 }
 
 export function resolveEffectiveSearchSort(
@@ -1059,9 +1066,21 @@ export function resolveEffectiveSearchSort(
   requestedSort?: string | null,
 ): SearchSort {
   if (!hasSearchCriteria(rawQuery)) {
+    return requestedSort === 'oldest' ? 'oldest' : 'recent';
+  }
+  if (isSearchSort(requestedSort)) {
+    return requestedSort;
+  }
+  const trimmed = rawQuery.trim();
+  if (!trimmed) {
     return 'recent';
   }
-  return requestedSort === 'recent' ? 'recent' : 'relevance';
+  try {
+    const parsed = parseSearchQuery(trimmed);
+    return parsed.text ? 'relevance' : 'recent';
+  } catch {
+    return 'relevance';
+  }
 }
 
 export const resolveClientSearchSort = resolveEffectiveSearchSort;
@@ -1636,7 +1655,29 @@ export type FeedPickerOption = {
   id: string;
   title: string;
   category?: string | null;
+  url?: string | null;
+  site_url?: string | null;
 };
+
+export function formatFeedPickerLabel(
+  feed: FeedPickerOption,
+  allFeeds: readonly FeedPickerOption[],
+): string {
+  const title = feed.title.trim() || feed.id;
+  const normalizedTitle = title.toLowerCase();
+  let duplicateCount = 0;
+  for (const candidate of allFeeds) {
+    if (
+      (candidate.title.trim() || candidate.id).toLowerCase() === normalizedTitle
+    ) {
+      duplicateCount += 1;
+      if (duplicateCount > 1) break;
+    }
+  }
+  if (duplicateCount <= 1) return title;
+  const host = extractUrlHost(feed.site_url || feed.url || '');
+  return host ? `${title} (${host})` : title;
+}
 
 export type DerivedSearchToolbarState = {
   stateFilter: SearchStateFilterValue;
@@ -1716,16 +1757,18 @@ function resolveMatchedFeedOption(
 ): string {
   const needle = rawFeedTokenValue.trim().toLowerCase();
   if (!needle) return '';
-  const exact = feeds.find(
-    (feed) =>
-      feed.id.trim().toLowerCase() === needle ||
-      feed.title.trim().toLowerCase() === needle,
+  const exactId = feeds.find((feed) => feed.id.trim().toLowerCase() === needle);
+  if (exactId) return exactId.id;
+  const exactTitles = feeds.filter(
+    (feed) => feed.title.trim().toLowerCase() === needle,
   );
-  if (exact) return exact.title || exact.id;
-  const partial = feeds.find((feed) =>
+  if (exactTitles.length === 1) return exactTitles[0].id;
+  if (exactTitles.length > 1) return rawFeedTokenValue.trim();
+  const partialMatches = feeds.filter((feed) =>
     feed.title.toLowerCase().includes(needle),
   );
-  return partial ? partial.title || partial.id : rawFeedTokenValue.trim();
+  if (partialMatches.length === 1) return partialMatches[0].id;
+  return rawFeedTokenValue.trim();
 }
 
 function resolveMatchedCategoryOption(
@@ -1909,10 +1952,20 @@ export function setQueryFeedFilter(rawQuery: string, nextFeed: string): string {
 
 export function toggleQueryFeedExclusion(
   rawQuery: string,
-  feedLabel: string,
+  feedId: string,
+  legacyFeedTitle?: string,
 ): string {
-  const targetLower = feedLabel.trim().toLowerCase();
+  const targetId = feedId.trim();
+  const targetLower = targetId.toLowerCase();
   if (!targetLower) return rawQuery.trim();
+  const legacyLower = legacyFeedTitle?.trim().toLowerCase() || '';
+  const matchesTarget = (value: string): boolean => {
+    const normalized = value.trim().toLowerCase();
+    return (
+      normalized === targetLower ||
+      (Boolean(legacyLower) && normalized === legacyLower)
+    );
+  };
   const tokens = tokenizeSearchInput(rawQuery);
   const kept: string[] = [];
   let removedExclusion = false;
@@ -1924,7 +1977,7 @@ export function toggleQueryFeedExclusion(
       if (
         nextOp &&
         (nextOp.name === 'feed' || nextOp.name === 'from') &&
-        nextOp.value.trim().toLowerCase() === targetLower
+        matchesTarget(nextOp.value)
       ) {
         removedExclusion = true;
         i += 1;
@@ -1935,7 +1988,7 @@ export function toggleQueryFeedExclusion(
     if (
       op &&
       (op.name === 'feed' || op.name === 'from') &&
-      op.value.trim().toLowerCase() === targetLower
+      matchesTarget(op.value)
     ) {
       if (op.negated) {
         removedExclusion = true;
@@ -1946,7 +1999,7 @@ export function toggleQueryFeedExclusion(
   }
 
   if (!removedExclusion) {
-    kept.push(`-feed:${quoteSearchTokenIfNeeded(feedLabel.trim())}`);
+    kept.push(`-feed:${quoteSearchTokenIfNeeded(targetId)}`);
   }
   return kept.join(' ').trim();
 }
@@ -2657,17 +2710,57 @@ function matchesDomainHost(articleUrl: string, domainFilter: string): boolean {
   return host === target || host.endsWith(`.${target}`);
 }
 
+type FeedPredicateMatchMode = 'id' | 'exact' | 'substring';
+
+function trimFeedUrlSlash(value: string): string {
+  return value.length > 1 ? value.replace(/\/+$/, '') : value;
+}
+
+function resolveFeedPredicateMatchMode(
+  needleRaw: string,
+  catalog: readonly {
+    id: string;
+    title: string;
+    url: string;
+    siteUrl: string;
+  }[],
+): FeedPredicateMatchMode {
+  const needle = needleRaw.trim().toLowerCase();
+  if (!needle) return 'substring';
+  if (catalog.some((entry) => entry.id === needle)) {
+    return 'id';
+  }
+  const normalizedNeedleUrl = trimFeedUrlSlash(needle);
+  if (
+    catalog.some(
+      (entry) =>
+        entry.title === needle ||
+        entry.url === needle ||
+        (Boolean(entry.url) &&
+          trimFeedUrlSlash(entry.url) === normalizedNeedleUrl) ||
+        entry.siteUrl === needle ||
+        (Boolean(entry.siteUrl) &&
+          trimFeedUrlSlash(entry.siteUrl) === normalizedNeedleUrl),
+    )
+  ) {
+    return 'exact';
+  }
+  return 'substring';
+}
+
 function matchesFeedPredicate(
   article: CachedSearchableArticle,
   needleRaw: string,
   fallbackFeed?: SearchFeedMetadata,
+  matchMode?: FeedPredicateMatchMode,
 ): boolean {
   const needle = needleRaw.trim().toLowerCase();
   if (!needle) return false;
   const feedId = (article.feed_id ?? '').trim().toLowerCase();
-  const trimUrlSlash = (value: string) =>
-    value.length > 1 ? value.replace(/\/+$/, '') : value;
-  const normalizedNeedleUrl = trimUrlSlash(needle);
+  if (matchMode === 'id') {
+    return feedId === needle;
+  }
+  const normalizedNeedleUrl = trimFeedUrlSlash(needle);
   const feedTitle = (article.feed_title ?? fallbackFeed?.title ?? '')
     .trim()
     .toLowerCase();
@@ -2677,16 +2770,20 @@ function matchesFeedPredicate(
   const feedSiteUrl = (article.feed_site_url ?? fallbackFeed?.site_url ?? '')
     .trim()
     .toLowerCase();
-  return (
-    feedId === needle ||
+  const matchesExactMeta =
     feedTitle === needle ||
     feedUrl === needle ||
-    (Boolean(feedUrl) && trimUrlSlash(feedUrl) === normalizedNeedleUrl) ||
+    (Boolean(feedUrl) && trimFeedUrlSlash(feedUrl) === normalizedNeedleUrl) ||
     feedSiteUrl === needle ||
     (Boolean(feedSiteUrl) &&
-      trimUrlSlash(feedSiteUrl) === normalizedNeedleUrl) ||
-    feedTitle.includes(needle)
-  );
+      trimFeedUrlSlash(feedSiteUrl) === normalizedNeedleUrl);
+  if (matchMode === 'exact') {
+    return matchesExactMeta;
+  }
+  if (matchMode === 'substring') {
+    return feedTitle.includes(needle);
+  }
+  return feedId === needle || matchesExactMeta || feedTitle.includes(needle);
 }
 
 function matchesCategoryPredicate(
@@ -3240,6 +3337,7 @@ function evaluateSingleArticleMatch(
     nowMs: number;
     constrainToVisibleStream: boolean;
     ftsPlan?: CompiledOfflineFtsPlan;
+    feedMatchModes?: ReadonlyMap<string, FeedPredicateMatchMode>;
   },
 ): { matched: boolean; score: number; sortTimestamp: number } {
   const { filters } = parsed;
@@ -3308,13 +3406,23 @@ function evaluateSingleArticleMatch(
 
   if (
     filters.feed &&
-    !matchesFeedPredicate(article, filters.feed, fallbackFeed)
+    !matchesFeedPredicate(
+      article,
+      filters.feed,
+      fallbackFeed,
+      options.feedMatchModes?.get(filters.feed.trim().toLowerCase()),
+    )
   ) {
     return { matched: false, score: 0, sortTimestamp: 0 };
   }
   if (
     filters.excludeFeeds?.some((f) =>
-      matchesFeedPredicate(article, f, fallbackFeed),
+      matchesFeedPredicate(
+        article,
+        f,
+        fallbackFeed,
+        options.feedMatchModes?.get(f.trim().toLowerCase()),
+      ),
     )
   ) {
     return { matched: false, score: 0, sortTimestamp: 0 };
@@ -3461,6 +3569,66 @@ export function searchCachedArticles<T extends CachedSearchableArticle>(
     }
   }
 
+  let feedMatchModes: Map<string, FeedPredicateMatchMode> | undefined;
+  const feedNeedles: string[] = [];
+  if (parsed.filters.feed) feedNeedles.push(parsed.filters.feed);
+  if (parsed.filters.excludeFeeds?.length) {
+    feedNeedles.push(...parsed.filters.excludeFeeds);
+  }
+  if (feedNeedles.length > 0) {
+    const catalogByKey = new Map<
+      string,
+      { id: string; title: string; url: string; siteUrl: string }
+    >();
+    const addCatalogEntry = (entry: {
+      id?: string | null;
+      title?: string | null;
+      url?: string | null;
+      siteUrl?: string | null;
+    }) => {
+      const id = (entry.id ?? '').trim().toLowerCase();
+      const title = (entry.title ?? '').trim().toLowerCase();
+      const url = (entry.url ?? '').trim().toLowerCase();
+      const siteUrl = (entry.siteUrl ?? '').trim().toLowerCase();
+      if (!id && !title && !url && !siteUrl) return;
+      const key = id || `meta:${title}|${url}|${siteUrl}`;
+      const existing = catalogByKey.get(key);
+      if (existing) {
+        if (!existing.title && title) existing.title = title;
+        if (!existing.url && url) existing.url = url;
+        if (!existing.siteUrl && siteUrl) existing.siteUrl = siteUrl;
+      } else {
+        catalogByKey.set(key, { id, title, url, siteUrl });
+      }
+    };
+    for (const feed of options.feeds ?? []) {
+      addCatalogEntry({
+        id: feed.id,
+        title: feed.title,
+        url: feed.url,
+        siteUrl: feed.site_url,
+      });
+    }
+    for (const article of articles) {
+      const fallbackFeed = article.feed_id
+        ? feedMap.get(article.feed_id)
+        : undefined;
+      addCatalogEntry({
+        id: article.feed_id,
+        title: article.feed_title ?? fallbackFeed?.title,
+        url: article.feed_url ?? fallbackFeed?.url,
+        siteUrl: article.feed_site_url ?? fallbackFeed?.site_url,
+      });
+    }
+    const catalog = Array.from(catalogByKey.values());
+    feedMatchModes = new Map<string, FeedPredicateMatchMode>();
+    for (const needle of feedNeedles) {
+      const key = needle.trim().toLowerCase();
+      if (!key || feedMatchModes.has(key)) continue;
+      feedMatchModes.set(key, resolveFeedPredicateMatchMode(needle, catalog));
+    }
+  }
+
   const matched: Array<{ article: T; score: number; timestamp: number }> = [];
 
   for (const article of articles) {
@@ -3473,6 +3641,7 @@ export function searchCachedArticles<T extends CachedSearchableArticle>(
       nowMs,
       constrainToVisibleStream,
       ftsPlan,
+      feedMatchModes,
     });
     if (!evaluation.matched) continue;
     matched.push({
@@ -3485,6 +3654,12 @@ export function searchCachedArticles<T extends CachedSearchableArticle>(
   matched.sort((left, right) => {
     if (sort === 'relevance' && right.score !== left.score) {
       return right.score - left.score;
+    }
+    if (sort === 'oldest') {
+      if (left.timestamp !== right.timestamp) {
+        return left.timestamp - right.timestamp;
+      }
+      return (left.article.id ?? '').localeCompare(right.article.id ?? '');
     }
     if (right.timestamp !== left.timestamp) {
       return right.timestamp - left.timestamp;

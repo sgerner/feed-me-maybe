@@ -3,6 +3,7 @@ import {
   markSessionExpired,
 } from '#lib/client/session-auth.ts';
 import {
+  parseSearchSort,
   resolveEffectiveSearchSort,
   type SearchSort,
 } from '#lib/search-query.ts';
@@ -24,15 +25,14 @@ export function normalizeSavedSearchItem(
   raw: Partial<SavedSearchItem>,
 ): SavedSearchItem {
   const query = String(raw.query || '');
-  const requestedSort: SearchSort =
-    raw.sort === 'recent' ? 'recent' : 'relevance';
+  const requestedSort = parseSearchSort(raw.sort);
   return {
     id: String(raw.id || ''),
     name: String(raw.name || ''),
     query,
     sort: query.trim()
       ? resolveEffectiveSearchSort(query, requestedSort)
-      : requestedSort,
+      : (requestedSort ?? 'recent'),
     pinned: Boolean(raw.pinned),
     unreadCount: Number(raw.unreadCount ?? 0),
     totalCount: Number(raw.totalCount ?? 0),

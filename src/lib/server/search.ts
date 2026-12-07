@@ -18,8 +18,10 @@ import {
   EMPTY_SEARCH_QUERY_MESSAGE,
   extractStandaloneNegation,
   hasPositiveSearchTerms,
+  isSearchSort,
   MAX_SEARCH_LENGTH,
   parseSearchQuery,
+  parseSearchSort,
   resolveSearchSort,
   SearchQueryError,
   type ParsedSearchQuery,
@@ -29,8 +31,10 @@ import {
 
 export {
   EMPTY_SEARCH_QUERY_MESSAGE,
+  isSearchSort,
   MAX_SEARCH_LENGTH,
   parseSearchQuery,
+  parseSearchSort,
   resolveSearchSort,
   SearchQueryError,
   type ParsedSearchQuery,
@@ -154,7 +158,27 @@ function escapeLikePattern(value: string): string {
 }
 
 function feedPredicateSql(): string {
-  return "(LOWER(TRIM(f.id)) = LOWER(TRIM(?)) OR LOWER(TRIM(COALESCE(f.title, ''))) = LOWER(TRIM(?)) OR LOWER(TRIM(f.url)) = LOWER(TRIM(?)) OR LOWER(TRIM(COALESCE(f.site_url, ''))) = LOWER(TRIM(?)) OR LOWER(COALESCE(f.title, '')) LIKE ? ESCAPE '\\')";
+  return `(
+    CASE
+      WHEN EXISTS (
+        SELECT 1 FROM feeds f_exact
+        WHERE LOWER(TRIM(f_exact.id)) = LOWER(TRIM(?))
+      )
+        THEN LOWER(TRIM(f.id)) = LOWER(TRIM(?))
+      WHEN EXISTS (
+        SELECT 1 FROM feeds f_exact
+        WHERE LOWER(TRIM(COALESCE(f_exact.title, ''))) = LOWER(TRIM(?))
+           OR LOWER(TRIM(f_exact.url)) = LOWER(TRIM(?))
+           OR LOWER(TRIM(COALESCE(f_exact.site_url, ''))) = LOWER(TRIM(?))
+      )
+        THEN (
+          LOWER(TRIM(COALESCE(f.title, ''))) = LOWER(TRIM(?))
+          OR LOWER(TRIM(f.url)) = LOWER(TRIM(?))
+          OR LOWER(TRIM(COALESCE(f.site_url, ''))) = LOWER(TRIM(?))
+        )
+      ELSE LOWER(COALESCE(f.title, '')) LIKE ? ESCAPE '\\'
+    END
+  )`;
 }
 
 function pushFeedPredicateParams(
@@ -163,6 +187,10 @@ function pushFeedPredicateParams(
 ): void {
   const trimmedLower = feedValue.trim().toLowerCase();
   params.push(
+    feedValue,
+    feedValue,
+    feedValue,
+    feedValue,
     feedValue,
     feedValue,
     feedValue,
@@ -843,10 +871,14 @@ export function searchArticles(
     : null;
   const snapshotAt = decodedCursor?.snapshotAt ?? Date.now();
 
-  const recentCursorWhere = decodedCursor
-    ? ` AND ${expression} <= ? AND (${expression}, a.id) < (?, ?)`
+  const isOldest = sort === 'oldest';
+  const chronoDirection = isOldest ? 'ASC' : 'DESC';
+  const chronoCursorWhere = decodedCursor
+    ? isOldest
+      ? ` AND ${expression} >= ? AND (${expression}, a.id) > (?, ?)`
+      : ` AND ${expression} <= ? AND (${expression}, a.id) < (?, ?)`
     : '';
-  const recentCursorParams = decodedCursor
+  const chronoCursorParams = decodedCursor
     ? [decodedCursor.timestamp, decodedCursor.timestamp, decodedCursor.id]
     : [];
 
@@ -924,8 +956,8 @@ export function searchArticles(
                     a.id,
                     ${expression} AS effective_date
              ${parts.from}
-             WHERE ${parts.where}${recentCursorWhere}
-             ORDER BY effective_date DESC, a.id DESC
+             WHERE ${parts.where}${chronoCursorWhere}
+             ORDER BY effective_date ${chronoDirection}, a.id ${chronoDirection}
              LIMIT ?
            )
            SELECT ${BASE_ARTICLE_COLUMNS},
@@ -942,11 +974,11 @@ export function searchArticles(
            JOIN feeds f ON f.id = a.feed_id
            JOIN article_search ON article_search.rowid = m.search_rowid
            WHERE article_search MATCH ?
-           ORDER BY m.effective_date DESC, a.id DESC`,
+           ORDER BY m.effective_date ${chronoDirection}, a.id ${chronoDirection}`,
         )
         .all(
           ...parts.params,
-          ...recentCursorParams,
+          ...chronoCursorParams,
           limit + 1,
           parsed.text,
         ) as Record<string, unknown>[];
@@ -998,8 +1030,8 @@ export function searchArticles(
            SELECT a.id,
                   ${expression} AS effective_date
            ${recentFrom}
-           WHERE ${parts.where}${recentCursorWhere}
-           ORDER BY effective_date DESC, a.id DESC
+           WHERE ${parts.where}${chronoCursorWhere}
+           ORDER BY effective_date ${chronoDirection}, a.id ${chronoDirection}
            LIMIT ?
          )
          SELECT ${BASE_ARTICLE_COLUMNS},
@@ -1014,9 +1046,9 @@ export function searchArticles(
          FROM matched m
          JOIN articles a ON a.id = m.id
          JOIN feeds f ON f.id = a.feed_id
-         ORDER BY m.effective_date DESC, a.id DESC`,
+         ORDER BY m.effective_date ${chronoDirection}, a.id ${chronoDirection}`,
       )
-      .all(...parts.params, ...recentCursorParams, limit + 1) as Record<
+      .all(...parts.params, ...chronoCursorParams, limit + 1) as Record<
       string,
       unknown
     >[];
@@ -1230,10 +1262,7 @@ export function findSearchNeighbors(
     const liveParts = buildQueryParts(parsed);
     const anchoredParts = buildQueryParts(parsed, articleId);
     const rawSort = options.sort;
-    const sort = resolveSearchSort(
-      parsed,
-      rawSort === 'recent' || rawSort === 'relevance' ? rawSort : undefined,
-    );
+    const sort = resolveSearchSort(parsed, parseSearchSort(rawSort));
     const expression = sortDateExpression(parsed);
 
     const target = db
@@ -1380,7 +1409,9 @@ export function findSearchNeighbors(
          )`;
     const orderBy = scoreExpr
       ? 'relevance DESC, effective_date DESC, id DESC'
-      : 'effective_date DESC, id DESC';
+      : sort === 'oldest'
+        ? 'effective_date ASC, id ASC'
+        : 'effective_date DESC, id DESC';
 
     return queryWindowNeighbors(db, {
       withCtes: [matchedCte],

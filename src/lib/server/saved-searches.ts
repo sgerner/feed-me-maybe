@@ -2,7 +2,9 @@ import crypto from 'node:crypto';
 import { getDb } from '#lib/server/db/index.ts';
 import {
   countSearchMatchesBatch,
+  isSearchSort,
   parseSearchQuery,
+  parseSearchSort,
   resolveSearchSort,
   SearchQueryError,
   type BatchCountOptions,
@@ -64,8 +66,7 @@ function parseSavedRowQuery(
   query: string,
   rawSort: string | null,
 ): { parsed: ParsedSearchQuery | null; sort: SearchSort } {
-  const candidate: SearchSort | undefined =
-    rawSort === 'recent' || rawSort === 'relevance' ? rawSort : undefined;
+  const candidate: SearchSort | undefined = parseSearchSort(rawSort);
   if (!query.trim()) {
     return { parsed: null, sort: 'recent' };
   }
@@ -217,8 +218,12 @@ function normalizeSort(
   sort: unknown,
   fallback?: SearchSort,
 ): SearchSort {
-  if (sort !== undefined && sort !== 'recent' && sort !== 'relevance') {
-    throw new SavedSearchError('sort must be recent or relevance', 400, 'sort');
+  if (sort !== undefined && !isSearchSort(sort)) {
+    throw new SavedSearchError(
+      'sort must be recent, oldest, or relevance',
+      400,
+      'sort',
+    );
   }
   const requested = (sort as SearchSort | undefined) ?? fallback;
   try {
@@ -339,7 +344,7 @@ export function updateSavedSearch(
       ? existing.description || ''
       : normalizeDescription(input.description);
   const existingSort: SearchSort =
-    existing.sort === 'recent' ? 'recent' : 'relevance';
+    parseSearchSort(existing.sort) ?? 'relevance';
   const sort = normalizeSort(parsed, input.sort, existingSort);
   const pinned =
     input.pinned === undefined ? Boolean(existing.pinned) : input.pinned;

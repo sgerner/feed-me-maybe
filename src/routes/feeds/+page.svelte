@@ -46,9 +46,12 @@
     isFocusWithin,
   } from '#lib/utils/focus.ts';
   import {
+    canTriggerSingleKeyShortcut,
     hasShortcutModifiers,
     isEditableTarget,
     isModalTargetOrOpen,
+    SHORTCUT_SHELL_CONTEXT_KEY,
+    type ShortcutShellContext,
   } from '#lib/utils/keyboard-shortcuts.ts';
   import {
     applyFeedStateMutationToFeeds,
@@ -123,7 +126,7 @@
     id: string;
     name: string;
     query: string;
-    sort?: 'relevance' | 'recent';
+    sort?: 'relevance' | 'recent' | 'oldest';
     pinned?: boolean;
   };
 
@@ -190,10 +193,36 @@
     ),
   );
 
+  const shortcutShell = getContext<ShortcutShellContext | undefined>(
+    SHORTCUT_SHELL_CONTEXT_KEY,
+  );
+
   onMount(() => {
-    return subscribeSessionAuth((expired) => {
+    const unsubscribeSessionAuth = subscribeSessionAuth((expired) => {
       sessionExpired = expired;
     });
+    const unregisterShortcuts = shortcutShell?.registerViewHandler({
+      onShortcut: (event) => {
+        if (
+          event.key !== '/' ||
+          event.shiftKey ||
+          !canTriggerSingleKeyShortcut(event)
+        ) {
+          return false;
+        }
+        if (searchInputEl) {
+          event.preventDefault();
+          searchInputEl.focus();
+          searchInputEl.select();
+          return true;
+        }
+        return false;
+      },
+    });
+    return () => {
+      unsubscribeSessionAuth();
+      unregisterShortcuts?.();
+    };
   });
   type PendingLocalFeedMutation = {
     id: number;

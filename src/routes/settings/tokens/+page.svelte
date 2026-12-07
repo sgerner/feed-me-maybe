@@ -28,7 +28,7 @@
     id: string;
     name: string;
     query: string;
-    sort: 'recent' | 'relevance';
+    sort: 'recent' | 'oldest' | 'relevance';
   };
 
   let {
@@ -171,8 +171,12 @@
     initialSearchIdParam || initialSearches[0]?.id || '',
   );
   let builderSearchQuery = $state(initialQueryParam || 'is:saved');
-  let builderSearchSort = $state<'recent' | 'relevance'>(
-    initialParams.get('sort') === 'relevance' ? 'relevance' : 'recent',
+  let builderSearchSort = $state<'recent' | 'oldest' | 'relevance'>(
+    initialParams.get('sort') === 'relevance'
+      ? 'relevance'
+      : initialParams.get('sort') === 'oldest'
+        ? 'oldest'
+        : 'recent',
   );
   let builderBriefingDays = $state<number>(
     parseInitialDays(initialParams.get('days')),
@@ -927,6 +931,7 @@
                   class="select glass-input text-sm"
                 >
                   <option value="recent">Newest</option>
+                  <option value="oldest">Oldest</option>
                   <option value="relevance">Relevance</option>
                 </select>
               </label>

@@ -30,6 +30,7 @@ import {
   isModalTargetOrOpen,
 } from '#lib/utils/keyboard-shortcuts.ts';
 import {
+  buildFeedSearchHref,
   completeFeedStateMutation,
   emitFeedStateMutation,
   SHELL_FEED_STATE_CONTEXT_KEY,
@@ -61,6 +62,7 @@ type FeedDetailMocks = {
   hasShortcutModifiers: typeof hasShortcutModifiers;
   isEditableTarget: typeof isEditableTarget;
   isModalTargetOrOpen: typeof isModalTargetOrOpen;
+  buildFeedSearchHref: typeof buildFeedSearchHref;
   completeFeedStateMutation: typeof completeFeedStateMutation;
   emitFeedStateMutation: typeof emitFeedStateMutation;
   createToggleLabelInvariant: typeof createToggleLabelInvariant;
@@ -363,6 +365,7 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
         'export const isEditableTarget = (...args) => globalThis.__feedDetailTestMocks.isEditableTarget(...args);',
         'export const isModalTargetOrOpen = (...args) => globalThis.__feedDetailTestMocks.isModalTargetOrOpen(...args);',
         `export const SHELL_FEED_STATE_CONTEXT_KEY = ${JSON.stringify(SHELL_FEED_STATE_CONTEXT_KEY)};`,
+        'export const buildFeedSearchHref = (...args) => globalThis.__feedDetailTestMocks.buildFeedSearchHref(...args);',
         'export const completeFeedStateMutation = (...args) => globalThis.__feedDetailTestMocks.completeFeedStateMutation(...args);',
         'export const emitFeedStateMutation = (...args) => globalThis.__feedDetailTestMocks.emitFeedStateMutation(...args);',
         'export const createToggleLabelInvariant = (...args) => globalThis.__feedDetailTestMocks.createToggleLabelInvariant(...args);',
@@ -630,6 +633,7 @@ describe('/feeds/[id] unified sync, confirm dialogs, and settings controls', () 
       hasShortcutModifiers,
       isEditableTarget,
       isModalTargetOrOpen,
+      buildFeedSearchHref,
       completeFeedStateMutation,
       emitFeedStateMutation,
       createToggleLabelInvariant,

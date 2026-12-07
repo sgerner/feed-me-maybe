@@ -1268,7 +1268,10 @@ describe('personal search engine', () => {
     expect(resolveSearchSort(parseSearchQuery('is:unread'), 'relevance')).toBe(
       'relevance',
     );
-    expect(resolveSearchSort(parseSearchQuery('is:saved'))).toBe('relevance');
+    expect(resolveSearchSort(parseSearchQuery('is:saved'))).toBe('recent');
+    expect(resolveSearchSort(parseSearchQuery('is:saved'), 'relevance')).toBe(
+      'relevance',
+    );
     expect(
       resolveSearchSort(parseSearchQuery('category:science'), 'relevance'),
     ).toBe('relevance');
@@ -2017,6 +2020,194 @@ describe('personal search engine', () => {
         db,
       }),
     ).toEqual({ previous: null, next: null });
+  });
+
+  it('matches feed IDs and exact titles strictly without leaking substring feeds, defaults filter-only queries to recent, and paginates oldest deterministically', async () => {
+    const { getDb } = await import('./db');
+    const { countSearchMatchesBatch, parseSearchQuery, searchArticles } =
+      await import('./search');
+    const db = getDb();
+    const now = Date.now();
+
+    const insertFeed = db.prepare(
+      'INSERT INTO feeds (id, url, site_url, title, category, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)',
+    );
+    insertFeed.run(
+      'feed-go',
+      'https://go.dev/blog/feed.atom',
+      'https://go.dev',
+      'Go',
+      'Engineering',
+      now,
+      now,
+    );
+    insertFeed.run(
+      'feed-golang-weekly',
+      'https://golangweekly.com/rss',
+      'https://golangweekly.com',
+      'Golang Weekly',
+      'Engineering',
+      now,
+      now,
+    );
+    insertFeed.run(
+      'feed-polygon',
+      'https://polygon.com/rss',
+      'https://polygon.com',
+      'Polygon',
+      'Gaming',
+      now,
+      now,
+    );
+
+    const insertArticle = db.prepare(
+      `INSERT INTO articles
+        (id, feed_id, url, title, summary, content, published_at, fetched_at,
+         read, saved, hidden, rejected, thumbs_down, heuristic_score, combined_score,
+         created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?)`,
+    );
+    insertArticle.run(
+      'art-go-1',
+      'feed-go',
+      'https://go.dev/blog/compiler-1',
+      'Compiler optimizations in Go',
+      'Go compiler notes',
+      'Go compiler details',
+      now - 30_000,
+      now - 30_000,
+      0,
+      1,
+      10,
+      10,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'art-go-2',
+      'feed-go',
+      'https://go.dev/blog/compiler-2',
+      'Compiler SSA improvements in Go',
+      'SSA compiler notes',
+      'SSA compiler details',
+      now - 20_000,
+      now - 20_000,
+      0,
+      1,
+      90,
+      90,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'art-go-3',
+      'feed-go',
+      'https://go.dev/blog/compiler-3',
+      'Compiler release notes in Go',
+      'Release compiler notes',
+      'Release compiler details',
+      now - 10_000,
+      now - 10_000,
+      0,
+      1,
+      20,
+      20,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'art-golang-weekly',
+      'feed-golang-weekly',
+      'https://golangweekly.com/issues/1',
+      'Compiler roundup in Golang Weekly',
+      'Weekly compiler roundup',
+      'Weekly compiler roundup',
+      now - 5_000,
+      now - 5_000,
+      0,
+      0,
+      50,
+      50,
+      now,
+      now,
+    );
+    insertArticle.run(
+      'art-polygon',
+      'feed-polygon',
+      'https://polygon.com/compiler-story',
+      'Compiler easter egg on Polygon',
+      'Polygon compiler article',
+      'Polygon compiler article',
+      now - 4_000,
+      now - 4_000,
+      0,
+      0,
+      50,
+      50,
+      now,
+      now,
+    );
+
+    // Exact feed ID and exact feed title return zero leaked rows from Golang Weekly or Polygon
+    const byId = searchArticles({ query: 'compiler feed:feed-go' });
+    expect(byId.sort).toBe('relevance');
+    expect(byId.articles.map((a) => a.feedId)).toEqual([
+      'feed-go',
+      'feed-go',
+      'feed-go',
+    ]);
+
+    const byExactTitle = searchArticles({ query: 'compiler feed:Go' });
+    expect(byExactTitle.articles.map((a) => a.feedId)).toEqual([
+      'feed-go',
+      'feed-go',
+      'feed-go',
+    ]);
+
+    // Batch counts apply the same strict matching
+    const counts = countSearchMatchesBatch([
+      parseSearchQuery('compiler feed:feed-go'),
+      parseSearchQuery('compiler feed:Go'),
+      parseSearchQuery('compiler -feed:feed-go'),
+    ]);
+    expect(counts[0]?.totalCount).toBe(3);
+    expect(counts[1]?.totalCount).toBe(3);
+    expect(counts[2]?.totalCount).toBe(2);
+
+    // Excluding -feed:feed-go removes only feed-go and preserves Golang Weekly & Polygon
+    const excluded = searchArticles({ query: 'compiler -feed:feed-go' });
+    expect(excluded.articles.map((a) => a.feedId).sort()).toEqual([
+      'feed-golang-weekly',
+      'feed-polygon',
+    ]);
+
+    // Filter-only query defaults to chronological 'recent' (Newest) rather than preference score
+    const savedDefault = searchArticles({ query: 'is:saved feed:feed-go' });
+    expect(savedDefault.sort).toBe('recent');
+    expect(savedDefault.articles.map((a) => a.id)).toEqual([
+      'art-go-3',
+      'art-go-2',
+      'art-go-1',
+    ]);
+
+    // Explicit sort='oldest' orders ascending and paginates deterministically without duplicates
+    const page1 = searchArticles({
+      query: 'compiler feed:feed-go',
+      sort: 'oldest',
+      limit: 2,
+    });
+    expect(page1.sort).toBe('oldest');
+    expect(page1.articles.map((a) => a.id)).toEqual(['art-go-1', 'art-go-2']);
+    expect(page1.nextCursor).toBeTruthy();
+
+    const page2 = searchArticles({
+      query: 'compiler feed:feed-go',
+      sort: 'oldest',
+      limit: 2,
+      cursor: page1.nextCursor!,
+    });
+    expect(page2.articles.map((a) => a.id)).toEqual(['art-go-3']);
+    expect(page2.nextCursor).toBeNull();
   });
 
   it('upgrades a populated v16/v17 database to v18/v19 with HTML normalization before the single FTS rebuild, stays idempotent on second startup, and preserves FTS and read-scope ordering across rowid churn', async () => {
