@@ -612,6 +612,34 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
       '#lib/offline/index.ts',
     ]);
 
+    const opmlImportBridgePath = path.join(tempDir, 'opml-import-bridge.ts');
+    fs.writeFileSync(
+      opmlImportBridgePath,
+      fs
+        .readFileSync(
+          path.join(repoRoot, 'src/lib/client/opml-import.ts'),
+          'utf8',
+        )
+        .replace(
+          /from\s+['"]svelte['"]/g,
+          `from ${JSON.stringify(svelteClientUrl)}`,
+        )
+        .replace(
+          /from\s+['"]\$app\/navigation['"]/g,
+          `from ${JSON.stringify(stubsUrl)}`,
+        )
+        .replace(
+          /from\s+['"]#lib\/feeds\.ts['"]/g,
+          `from ${JSON.stringify(stubsUrl)}`,
+        )
+        .replace(
+          /from\s+['"]#lib\/utils\/focus\.ts['"]/g,
+          `from ${JSON.stringify(focusBridgeUrl)}`,
+        ),
+      'utf8',
+    );
+    const opmlImportBridgeUrl = pathToFileURL(opmlImportBridgePath).href;
+
     const compiledSvelteCache = new Map<string, string>();
     let fileCounter = 0;
 
@@ -691,6 +719,18 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
           code = code.replaceAll(
             `from "${spec}"`,
             `from ${JSON.stringify(focusBridgeUrl)}`,
+          );
+          continue;
+        }
+
+        if (spec === '#lib/client/opml-import.ts') {
+          code = code.replaceAll(
+            `from '${spec}'`,
+            `from ${JSON.stringify(opmlImportBridgeUrl)}`,
+          );
+          code = code.replaceAll(
+            `from "${spec}"`,
+            `from ${JSON.stringify(opmlImportBridgeUrl)}`,
           );
           continue;
         }
@@ -4876,13 +4916,12 @@ describe('Unified async buttons on aria-disabled and PaginationControl', () => {
       expect(settingsInput.readOnly).toBe(true);
       expect(settingsInput.getAttribute('aria-disabled')).toBe('true');
 
-      // Verify fallbackFocus includes remoteOpmlInputEl and importOpmlButtonEl
+      // Verify fallbackFocus resolves to the settings import button
       expect(Array.isArray(capturedFallbackFocus)).toBe(true);
       const fallbackResolvers = capturedFallbackFocus as Array<
         () => HTMLElement | null
       >;
-      expect(fallbackResolvers[0]?.()).toBe(settingsInput);
-      expect(fallbackResolvers[1]?.()).toBe(settingsImportOpmlBtn);
+      expect(fallbackResolvers[0]?.()).toBe(settingsImportOpmlBtn);
 
       // Clean success clears remoteOpmlUrl without dropping focus to BODY
       settingsDeferred.resolve();

@@ -1578,9 +1578,6 @@
       } finally {
         skipEffectFocusCapture = false;
       }
-      if (inPlaceFocusGuard?.hadFocus) {
-        await restoreInPlaceFocus();
-      }
     }
 
     try {
